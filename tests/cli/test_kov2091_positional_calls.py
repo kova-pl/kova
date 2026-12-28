@@ -78,6 +78,13 @@ fn main() -> i64 {
         for arg in ("n", "move n", "id(move n)"):
             self.check(prefix + "fn ok(mut n: i64) { update(mut n, " + arg + ") }")
 
+    def test_projection_transfers(self):
+        prefix = "struct Box { value: String, other: String }\nfn take(move s: String) {}\n"
+        self.check(prefix + "fn bad(b: Box) { take(b.value) }", "E0713")
+        self.check(prefix + "fn bad(move b: Box) { take(b.value); take(b.value) }", "E0208")
+        self.check(prefix + "fn ok(move b: Box) { take(b.value); take(b.other) }")
+        self.check(prefix + "fn bad(xs: []String) { take(xs[0]) }", "E0713")
+
     def test_packages(self):
         for remote in (False, True):
             header = "import api.{Item, set, take}\n" if remote else API

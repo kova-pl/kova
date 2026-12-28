@@ -129,13 +129,10 @@ impl BorrowState {
         let starts = DomainVec[i64].with_capacity(count + 1)
         let names = DomainVec[SymId].new()
         let owners = DomainVec[i64].new()
-        let is_trusted_std = borrow_is_trusted_std_fn(hir, body.fn_id)
         for li in 0..count {
             starts.push(names.len())
             let local = hir.locals.index_get(hir_i64(body.local_start) + li)
-            let is_unknown_copy = !is_trusted_std && !local.is_unique &&
-                hir_copy_capability_in_fn(hir, body.fn_id, local.type_id) == HIR_COPY_UNKNOWN
-            if !local.is_unique && !is_unknown_copy { continue }
+            if !local.is_unique && hir_is_proven_copy_in_fn(hir, body.fn_id, local.type_id) { continue }
             let did = hir_base_type_def_id(hir, local.type_id)
             if did != HIR_NONE {
                 let td = hir.types.index_get(hir_i64(did))
@@ -144,7 +141,7 @@ impl BorrowState {
                     owners.push(li)
                     states.push(if local.is_param { OWN_ALIVE } else { OWN_UNINIT })
                 }
-            } else if is_unknown_copy {
+            } else {
                 let lrow = hir.pool.type_row(local.type_id)
                 if lrow.kind == HIR_TY_TUPLE {
                     for ti in 0..hir_i64(lrow.extra_len) {
@@ -2109,7 +2106,7 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
 // A declared move also transfers non-unique non-Copy values (e.g. String).
 fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, index: i64, eid: ExprId) -> BorrowState {
     let consume = call_arg_should_consume(hir, call, index, eid)
-    bs = borrow_check_expr(hir, bs, eid, consume)
+    bs = borrow_walk_expr(hir, bs, eid, consume, HIR_EFLAG_MOVE, consume && (call.flags & HIR_EFLAG_BUILTIN) == 0)
     if !consume || eid == HIR_NONE || (call.flags & HIR_EFLAG_BUILTIN) != 0 { return bs }
     let arg = hir.exprs.index_get(hir_i64(eid))
     if arg.kind != HIR_EXPR_LOCAL || bs.slot(arg.data0) < 0 || is_once_fn_expr(hir, eid) { return bs }
@@ -4332,6 +4329,12 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
 
 fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                           consume_value: bool, move_flag: u16) -> BorrowState {
+    return borrow_walk_expr(hir, bs, expr_id, consume_value, move_flag, false)
+}
+
+// A transfer slot consumes even non-affine non-Copy projections such as String.
+fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
+                    consume_value: bool, move_flag: u16, transfer: bool) -> BorrowState {
     if expr_id == HIR_NONE { return bs }
     let e = hir.exprs.index_get(hir_i64(expr_id))
 
@@ -4451,10 +4454,10 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_FIELD {
-        // Field projection `s.f` borrows `s` unless consuming a `@unique` or unknown-Copy generic field.
+        let transfers_field = transfer && !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), e.type_id)
         let field_is_unique = hir.pool.is_unique(e.type_id)
         let field_is_unknown = !field_is_unique && borrow_is_unknown_copy(hir, bs, e.type_id)
-        let is_field_move = consume_value && (field_is_unique || field_is_unknown)
+        let is_field_move = consume_value && (field_is_unique || field_is_unknown || transfers_field)
         let base = hir.exprs.index_get(hir_i64(e.data0))
         if base.kind == HIR_EXPR_LOCAL {
             let slot = bs.slot(base.data0)
@@ -4466,7 +4469,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                         hir.diags.error("E0208", e.span, "use of moved field `" + hir.pool.sym_text(e.data1) + "`")
                     }
                     if is_field_move {
-                        if field_is_unique {
+                        if field_is_unique || transfers_field {
                             if bs.borrowed_param_kind.index_get(slot) != BORROW_PARAM_NONE {
                                 let bname = hir.pool.sym_text(hir.locals.index_get(hir_i64(base.data0)).name_sym)
                                 hir.diags.error("E0713", e.span,
@@ -4499,11 +4502,12 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 }
             }
         }
-        return borrow_check_expr_mode(hir, bs, e.data0, is_field_move, move_flag)
+        return borrow_walk_expr(hir, bs, e.data0, is_field_move, move_flag, transfer && is_field_move)
     }
 
     if e.kind == HIR_EXPR_INDEX {
-        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value && hir.pool.is_unique(e.type_id) {
+        if (e.flags & HIR_EFLAG_SUBSLICE) == 0 && consume_value &&
+           (hir.pool.is_unique(e.type_id) || (transfer && !hir_is_proven_copy_in_fn(hir, borrow_body_fn_id(hir, bs), e.type_id))) {
             hir.diags.error("E0713", e.span,
                 "cannot move non-Copy element out of indexed container; access `container[i].field` in place or use a `[]T` / `[]mut T` view via `.as_slice()`; help: run 'kova query --recipe zero-copy-view --format=agent'; use `.clone()` only if you need a deep copy")
         }
