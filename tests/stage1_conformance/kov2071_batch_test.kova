@@ -1,6 +1,6 @@
 package kov2071_batch_test
 
-import std.collections.{Vec}
+import std.collections.{CollectionErrorKind, Vec}
 import std.par
 import std.par.{ParExecutor}
 import std.time.{now_mono_ns}
@@ -24,18 +24,18 @@ fn write_once(mut slots: Vec[Option[Item]], i: i64, id: i64, p: *mut i64) -> boo
 }
 
 // Exclusive logical interval [lo, hi). Even offsets first, then odd.
-fn partition(lo: i64, hi: i64, stop: i64, p: *mut i64) -> Vec[Option[Item]] {
-    let mut slots = Vec[Option[Item]].with_capacity(hi - lo)
+fn partition(lo: i64, hi: i64, stop: i64, p: *mut i64, capacity: i64) -> Result[Vec[Option[Item]], CollectionErrorKind] {
+    let mut slots = Vec[Option[Item]].try_with_capacity(capacity) catch e { return Err(e) }
     for i in lo..hi { slots.push(None) }
     for parity in 0..2 {
         let mut i = parity
         while i < hi - lo {
-            if lo + i == stop { return move slots }
+            if lo + i == stop { return Ok(move slots) }
             assert(write_once(mut slots, hi - lo - 1 - i, lo + i + 1, p))
             i += 2
         }
     }
-    return move slots
+    return Ok(move slots)
 }
 
 fn complete(slots: Vec[Option[Item]]) -> bool {
@@ -54,14 +54,21 @@ fn transfer(mut dst: Vec[Item], move mut slots: Vec[Option[Item]]) {
 }
 
 fn batch(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64) -> bool {
+    return batch_with_capacity(mut dst, n, stop, p, n / 2) catch { false }
+}
+
+fn batch_with_capacity(mut dst: Vec[Item], n: i64, stop: i64, p: *mut i64, left_capacity: i64) -> Result[bool, CollectionErrorKind] {
     let mid = n / 2
-    let (left, right) = par.join[Vec[Option[Item]], Vec[Option[Item]]](
-        || { partition(0, mid, stop, p) }, || { partition(mid, n, stop, p) })
-    if !complete(left) || !complete(right) { return false }
-    dst.try_reserve(builtin.to[usize](n)) catch { return false }
+    let (a, b) = par.join[Result[Vec[Option[Item]], CollectionErrorKind], Result[Vec[Option[Item]], CollectionErrorKind]](
+        || { partition(0, mid, stop, p, left_capacity) },
+        || { partition(mid, n, stop, p, n - mid) })
+    let left = move a catch e { return Err(e) }
+    let right = move b catch e { return Err(e) }
+    if !complete(left) || !complete(right) { return Ok(false) }
+    dst.try_reserve(builtin.to[usize](n)) catch e { return Err(e) }
     transfer(mut dst, move left)
     transfer(mut dst, move right)
-    return true
+    return Ok(true)
 }
 
 // Same warmed pool, same pre-reserved destination. Time construction only.
@@ -89,6 +96,12 @@ fn exercise() -> i64 {
     let p = out.as_mut_ptr()
     let mut dst = Vec[Item].with_capacity(6)
     assert(batch(mut dst, 0, -1, p))
+    // Exceed the checked buffer limit without attempting a huge allocation.
+    let Err(kind) = batch_with_capacity(mut dst, 6, -1, p, 9223372036854775807) else { return 1 }
+    assert(kind == CollectionErrorKind.CapacityExceeded)
+    assert_eq(dst.len(), 0)
+    assert_eq(unsafe { *p }, 456)
+    unsafe { *p = 0 }
     assert(!batch(mut dst, 6, 1, p))
     assert_eq(dst.len(), 0)
     // Both workers settle. The cancelled left side owns 1 and 3 only.
@@ -99,7 +112,7 @@ fn exercise() -> i64 {
     assert_eq(unsafe { *p }, 4123)
     unsafe { *p = 0 }
     {
-        let mut sparse = partition(0, 3, 1, p)
+        let mut sparse = partition(0, 3, 1, p, 3) catch { return 2 }
         assert(!complete(sparse))
         assert(!write_once(mut sparse, 2, 9, p))
         assert(!write_once(mut sparse, 3, 9, p))
