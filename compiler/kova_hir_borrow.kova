@@ -558,6 +558,23 @@ fn check_loans_across_suspend(hir: TypedHir, bs: BorrowState,
         if !hir_type_contains_borrowed_slice(hir, hloc.type_id, 0) &&
            !hir.pool.is_callable(hloc.type_id) { continue }
         let oloc = hir.locals.index_get(loan.owner)
+        // A fresh, immutable ArenaMgr owned by this frame survives a carrier
+        // handoff. Keep its reset/destroy loans in the ordinary liveness pass.
+        let owner_slot = bs.slot(oloc.local_id)
+        let holder_slot = bs.slot(hloc.local_id)
+        if !oloc.is_mut && !oloc.is_param && owner_slot >= 0 && holder_slot >= 0 &&
+           hir.pool.canonical_type_key(oloc.type_id) == "std.mem.ArenaMgr" &&
+           fresh_manager_init(hir, bs.local_init_expr.index_get(owner_slot)) {
+            let init = bs.local_init_expr.index_get(holder_slot)
+            if init != HIR_NONE && hir_i64(init) < hir.exprs.len() {
+                let allocation = hir.exprs.index_get(hir_i64(init))
+                if allocation.kind == HIR_EXPR_NEW && allocation.data1 != HIR_NONE &&
+                   hir_i64(allocation.data1) < hir.exprs.len() {
+                    let placement = hir.exprs.index_get(hir_i64(allocation.data1))
+                    if placement.kind == HIR_EXPR_LOCAL && placement.data0 == oloc.local_id { continue }
+                }
+            }
+        }
         let is_short_local_or_mut = !oloc.is_param || oloc.is_mut ||
             hir_type_contains_mut_slice(hir, hloc.type_id) ||
             hir_type_contains_mut_slice(hir, oloc.type_id)
