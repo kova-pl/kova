@@ -147,6 +147,44 @@ fn project(a: View, flag: bool) -> View {{
     }}, true)
 }}""")
 
+    def test_while_and_scalar_try_sources(self):
+        extra = """enum Failure { Invalid }
+fn inspect_views(a: View, b: View) -> Result[i64, Failure] {
+    return Ok(1)
+}
+fn advance(a: View, b: View) -> Result[View, Failure] {
+    let mut i = 0
+    while i < 2 {
+        let x = a
+        i += inspect_views(x, b)?
+    }
+    return Ok(a)
+}"""
+        for owner in ("left", "right"):
+            with self.subTest(owner=owner):
+                self.check(f"""let v = advance(a, b)
+{owner}[0] = 9
+return match v {{ Ok(x) => x.bytes[0], Err(_) => 0 }}""", owner == "left", extra=extra)
+
+        self.check("""let v = advance(a, b)
+right[0] = 9
+return match v { Ok(x) => x.bytes[0], Err(_) => 0 }""", True,
+                   extra=extra.replace("inspect_views(x, b)", "inspect_views(x, { return Ok(b)\na })"))
+
+    def test_while_carried_return_source(self):
+        self.check("let v = rotate(a, b)\nright[0] = 9\n" + READ, True,
+                   extra="""fn rotate(a: View, b: View) -> View {
+    let mut x = a
+    let mut y = a
+    let mut i = 0
+    while i < 2 {
+        y = x
+        x = b
+        i += 1
+    }
+    return y
+}""")
+
     def test_try_error_survives_reassignment(self):
         self.check("""let r: Result[View, View] = Err(b)
 let v = propagate(a, r, true)
