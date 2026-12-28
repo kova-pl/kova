@@ -15,6 +15,7 @@ class ClosureCase(unittest.TestCase):
 
 
 class TestE5Neg(ClosureCase):
+
     def test_unchanged_contract(self):
         helpers = "package predicates\n" + CHAIN.replace("fn ", "pub fn ")
         api = "package api\nimport predicates.{valid as ok}\n" + CHECKED.replace("valid", "ok")
@@ -36,6 +37,7 @@ class TestE5Neg(ClosureCase):
         p.governance()
         p.write("moved.kova", src.replace("strict", "weak"))
         self.assertIn("moved.kova", [f["scope"] for f in p.governance("E1905")])
+
     def test_const_and_ghost_predicates(self):
         for modifier in ("const ", "@ghost\n"):
             with self.subTest(modifier=modifier):
@@ -44,6 +46,13 @@ class TestE5Neg(ClosureCase):
                 p.write("predicate.kova", dep.replace("x >= 0", "true"))
                 self.assertIn("predicate.kova", [f["scope"] for f in p.governance("E1905")])
 
+    def test_unchanged_ghost_bridge(self):
+        bridge = "package api\n@ghost\nfn valid(x: i64) -> bool { return leaf(x) }\n"
+        leaf = "package api\n" + PURE + "fn leaf(x: i64) -> bool { return x >= 0 }\n"
+        p = self.project("package api\n" + CHECKED, **{"bridge.kova": bridge, "leaf.kova": leaf})
+        p.write("leaf.kova", leaf.replace("x >= 0", "true"))
+        self.assertIn("leaf.kova", [f["scope"] for f in p.governance("E1905")])
+
     def test_generic_method_owner(self):
         src = "package api\n@requires(x.valid())\nfn checked(x: Box[i64]) {}\n"
         dep = ("package api\nstruct Box[T] { value: T }\n"
@@ -51,6 +60,7 @@ class TestE5Neg(ClosureCase):
         p = self.project(src, **{"box.kova": dep})
         p.write("box.kova", dep.replace("return true", "return false"))
         self.assertIn("box.kova", [f["scope"] for f in p.governance("E1905")])
+
     def test_distinct_method_owners(self):
         src = ("package api\nstruct A {}\nstruct B {}\n"
                "impl A { @pure fn valid(self) -> bool { return true } }\n"
@@ -142,6 +152,7 @@ class TestE5Neg(ClosureCase):
 
 
 class TestConsumerMatrix(ClosureCase):
+
     def test_presentation(self):
         p = self.project()
         first = p.baseline()
@@ -188,6 +199,7 @@ class TestConsumerMatrix(ClosureCase):
         p.write("constants.kova", dep.replace("= 1", "= 2 - 1"))
         self.assertNotEqual(first["invalidation"]["dependency_digest"],
                             p.replay()["invalidation"]["dependency_digest"])
+
     def test_wrapped_invariant_dependency(self):
         for ty in ("Option[Pos]", "Result[i64, Pos]", "(i64, Pos)", "ref Pos", "Box[Pos]", "Choice"):
             with self.subTest(ty=ty):
@@ -235,6 +247,7 @@ class TestConsumerMatrix(ClosureCase):
                 p.replay(True)
                 p.write("api.kova", src.replace('(true, "A")', '(x == x, "A")'))
                 p.replay()
+
     def test_loop_contract_statement_owner(self):
         # The loop follows one let, so its statement ID can alias
         # the third function. Only the enclosing function depends on it.
