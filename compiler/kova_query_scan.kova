@@ -3066,6 +3066,31 @@ pub fn scan_bind_files(db: QueryDb, fids: DomainVec[u32], pkg: String, bindings:
     }
 }
 
+// Query graphs must prove the same provider identity as check before
+// authorizing manager dispatch. A search root alone confers no trust.
+fn scan_verified_std_package(db: QueryDb, fids: DomainVec[u32], std_dir: String,
+                             deps: DomainVec[LockedDependency]) -> bool {
+    if fids.len() == 0 || std_dir == "" { return false }
+    let exe = unsafe { keel_rt_host_realpath(keel_rt_host_executable()) }
+    let dist = host_executable_distribution(exe)
+    let reference = if dist != "" { dist } else { host_source_ancestor(exe) }
+    let root = unsafe { keel_rt_host_realpath(std_dir) }
+    if reference == "" || root == "" { return false }
+    let prefix = scan_normalize_path(root) + "/"
+    for fid in fids {
+        let file = db.files.index_get(qdb_i64(fid))
+        if scan_owner(file.path, deps).is_some() || scan_ends_with(file.path, ".bmeta") { return false }
+        let path = scan_normalize_path(unsafe { keel_rt_host_realpath(file.path) })
+        if !scan_starts_with(path, prefix) { return false }
+        let rel = str_slice(path, str_len(prefix), str_len(path))
+        let source = scan_path_join(scan_path_join(reference, "std"), rel)
+        if path != source && (!scan_file_exists(source) || unsafe { keel_read_file(source) } != file.content) {
+            return false
+        }
+    }
+    return true
+}
+
 pub fn scan_load_package_graph_into_db(
     db: QueryDb,
     target_input: String,
@@ -3344,6 +3369,9 @@ pub fn scan_load_package_graph_into_db(
                 }
             }
             ki += 1
+        }
+        if scan_starts_with(pname, "std.") && scan_verified_std_package(db, fids, roots.std_dir, locked_deps) {
+            bindings = bindings + "#source=verified\n"
         }
         scan_bind_files(db, fids, pname, bindings)
         qscan_sort_u32_vec(dep_pids)
@@ -3661,6 +3689,9 @@ pub fn scan_load_workspace_packages_into_db(
                 }
             }
             ki += 1
+        }
+        if scan_starts_with(pname, "std.") && scan_verified_std_package(db, fids, roots.std_dir, locked_deps) {
+            bindings = bindings + "#source=verified\n"
         }
         scan_bind_files(db, fids, pname, bindings)
         qscan_sort_u32_vec(dep_pids)

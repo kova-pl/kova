@@ -27,8 +27,47 @@ pub struct BoundaryDefinition {
     pub col: u16,
 }
 
+// Imported manager signatures have no session-local spans. Resolve the
+// authorized owner and member against the provider AST, even after eviction.
+fn qdb_manager_declaration(db: QueryDb, operation: String) -> Option[AstSpan] {
+    let pid = db.pkg_by_name.get("std.mem") ?? HIR_NONE
+    if pid == HIR_NONE { return None }
+    for fid in db.pkgs.index_get(hir_i64(pid)).file_ids {
+        let _ = db.query_file_ast(fid)
+        let arena = db.asts.index_get(hir_i64(fid)).arena
+        if arena.root == AST_NONE { continue }
+        let root = arena.node(arena.root)
+        for i in 0..hir_i64(root.data2) {
+            let decl = arena.node(arena.extra_at(root.data1 + hir_u32(i)))
+            if decl.kind == AST_FN_DECL && arena.str_at(decl.data0) == operation { return Some(decl.span) }
+            let mut owner = ""
+            let mut hdr = decl.data1
+            if decl.kind == AST_TRAIT_DECL {
+                owner = arena.str_at(decl.data0)
+            } else if decl.kind == AST_IMPL_DECL {
+                hdr = decl.data0
+                let target = arena.node(arena.extra_at(hdr + 3))
+                if target.kind != AST_TYPE_NAMED { continue }
+                owner = arena.str_at(target.data0)
+            } else { continue }
+            if !starts_with(operation, owner + ".") { continue }
+            let start = arena.extra_at(hdr + 4)
+            for j in 0..hir_i64(arena.extra_at(hdr + 5)) {
+                let method = arena.node(arena.extra_at(start + hir_u32(j)))
+                if method.kind == AST_FN_DECL && owner + "." + arena.str_at(method.data0) == operation {
+                    return Some(method.span)
+                }
+            }
+        }
+    }
+    return None
+}
+
 pub fn qdb_boundary_definition(db: QueryDb, hir: TypedHir, d: HirDiag) -> BoundaryDefinition {
-    if let Some(at) = d.definition {
+    let definition = if d.code == "E0223" && d.definition.is_none() {
+        qdb_manager_declaration(db, d.operation)
+    } else { d.definition }
+    if let Some(at) = definition {
         let idx = builtin.to[i64](at.file_id)
         if idx < db.files.len() && at.line != 0 {
             return BoundaryDefinition { file: db.files.index_get(idx).path, line: at.line, col: at.col }
