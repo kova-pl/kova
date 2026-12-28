@@ -98,7 +98,7 @@ fn probe(w: Wire, e: Event) {
             with self.subTest(fields=fields):
                 self.check(f"""
 import std.derive.{{derive_eq}}
-@derive(Eq)
+@derive(PartialEq, Eq)
 struct Cycle {{ {fields} }}
 struct Link {{ back: Cycle }}
 """, "E0826")
@@ -109,7 +109,7 @@ struct Link {{ back: Cycle }}
                 self.check(f"""
 import std.derive.{{derive_eq}}
 struct {name}[T] {{ value: T }}
-@derive(Eq)
+@derive(PartialEq, Eq)
 struct Cycle {{ next: {name}[Cycle] }}
 """, "E0826")
 
@@ -117,7 +117,7 @@ struct Cycle {{ next: {name}[Cycle] }}
         self.check("""
 import std.collections.{Vec}
 import std.derive.{derive_eq}
-@derive(Eq)
+@derive(PartialEq, Eq)
 struct Node { children: Vec[Node] }
 """)
 
@@ -128,9 +128,9 @@ struct Node { children: Vec[Node] }
 import std.cmp.{{Ord, Ordering}}
 import std.derive.{{derive_ord}}
 struct Missing {{ id: i64 }}
-@derive(Ord)
+@derive(PartialEq, Eq, PartialOrd, Ord)
 struct Member {{ id: i64 }}
-@derive(Ord)
+@derive(PartialEq, Eq, PartialOrd, Ord)
 struct Pair[A, B] {{ a: A, b: B }}
 fn compare(p: Pair[{args}]) -> Ordering {{ return p.cmp(p) }}
 """, "E0210")
@@ -138,10 +138,12 @@ fn compare(p: Pair[{args}]) -> Ordering {{ return p.cmp(p) }}
                 self.assertIn("Ord", output)
 
     def test_eq_member_bound(self):
-        # Give the prelude recipe a nominal trait for bound checking.
+        # The local Eq has its own companion, independent of the standard marker.
         output = self.check("""
-import std.derive.{derive_eq}
+import std.derive.{comptime_derive}
 trait Eq { fn eq(self, other: Self) -> bool }
+@comptime_derive
+fn derive_eq[T](a: T, b: T) -> bool { return true }
 struct Missing { id: i64 }
 @derive(Eq)
 struct Pair[A, B] { a: A, b: B }
@@ -387,7 +389,7 @@ import std.cmp.{Ordering}
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 
-@derive(Eq)
+@derive(PartialEq, Eq)
 pub struct CmpPoint { pub x: i64, pub y: i64 }
 
 @derive(Clone)

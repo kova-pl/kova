@@ -384,7 +384,7 @@ fn skip_balanced_until(p: SyntaxParser, close_tok: i64, stop_on_comma: bool) -> 
 
 // ── Call Arguments, Subscripts, Initializers ──────────────────────────────────
 
-fn parse_arg_list(p: SyntaxParser, close: i64, allow_named_and_mut: bool) -> (u32, u32, i64) {
+fn parse_arg_list(p: SyntaxParser, close: i64, allow_named_and_mut: bool, allow_slice_range: bool) -> (u32, u32, i64) {
     let args = DomainVec[u32].with_capacity(4)
     defer args.destroy()
     let mut max_h: i64 = 0
@@ -407,9 +407,31 @@ fn parse_arg_list(p: SyntaxParser, close: i64, allow_named_and_mut: bool) -> (u3
             val_h = if vh >= EXPR_HEIGHT_OVERFLOW { EXPR_HEIGHT_OVERFLOW } else { vh + 1 }
             args.push(p.arena.alloc_node(AST_EXPR_ARG, AST_FLAG_MUT, p.span_from(astart), AST_NONE, val, 0, 0))
         } else {
+            if allow_slice_range && p.peek_kind() == TOK_DOTDOT {
+                p.error_at(astart, "E0101", "slice requires a start offset before '..'")
+            }
             let (val, vh) = parse_expr_with_height(p, 1, false, false)
             val_h = vh
-            args.push(val)
+            if allow_slice_range && p.consume_kind(TOK_DOTDOT) {
+                if p.consume_kind(TOK_EQ) {
+                    p.error_at(astart, "E0101", "slice requires a half-open start..end range")
+                }
+                if args.len() != 0 || p.peek_kind() == close || p.peek_kind() == TOK_COMMA {
+                    p.error_at(astart, "E0101", "slice expects one range with both endpoints")
+                    break
+                }
+                let (end, eh) = parse_expr_with_height(p, 1, false, false)
+                val_h = max_i64(vh, eh) + 1
+                // Keep a contiguous argument list for ordinary method checking.
+                let pair = p.arena.push_extra(val)
+                let _end_arg = p.arena.push_extra(end)
+                args.push(p.arena.alloc_node(AST_EXPR_RANGE, AST_FLAG_NONE, p.span_from(astart), val, end, pair, 0))
+                if p.peek_kind() == TOK_COMMA && p.peek_kind_at(1) != close {
+                    p.error_at(astart, "E0101", "slice expects just one range")
+                }
+            } else {
+                args.push(val)
+            }
         }
         if val_h >= EXPR_HEIGHT_OVERFLOW {
             max_h = EXPR_HEIGHT_OVERFLOW
@@ -1005,7 +1027,7 @@ fn parse_select_expr(p: SyntaxParser, start: i64) -> (u32, i64) {
         let mut args_len: u32 = 0
         let mut args_h: i64 = 0
         if !str_eq(op_text, "canceled") && p.consume_kind(TOK_LPAREN) {
-            let (s, l, ah) = parse_arg_list(p, TOK_RPAREN, false)
+            let (s, l, ah) = parse_arg_list(p, TOK_RPAREN, false, false)
             args_start = s
             args_len = l
             args_h = ah
@@ -1501,7 +1523,8 @@ fn parse_prefix_and_postfix(p: SyntaxParser, before_block: bool, match_subject: 
                 }
                 let _close = p.expect_kind(TOK_RPAREN, "closing delimiter after arguments")
             } else {
-                let (args_start, args_len, args_h) = parse_arg_list(p, TOK_RPAREN, true)
+                let slice_call = last_kind == AST_EXPR_FIELD && str_eq(p.arena.str_at(p.arena.node(value).data1), "slice")
+                let (args_start, args_len, args_h) = parse_arg_list(p, TOK_RPAREN, true, slice_call)
                 if args_h >= EXPR_HEIGHT_OVERFLOW {
                     depth_exceeded = true
                     leave_expr_n(p, entered)

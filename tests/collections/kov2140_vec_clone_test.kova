@@ -1,0 +1,461 @@
+package collections.kov2140_vec_clone
+
+import std.collections.{BoundedVec, CapacityRejected, CollectionErrorKind, Vec}
+import std.derive.{Clone, derive_clone}
+import std.sync.arc.{Arc}
+import std.mem.{__alloc_state, __free_state}
+import rt.atomic.{atomic_store_i64, atomic_fetch_add_i64_ordered, atomic_load_i64}
+
+fn slot_addr(base: usize, index: i64) -> usize {
+    if base == 0 { return 0 }
+    return base + builtin.lossy_to[usize](index * 8)
+}
+
+fn bump(base: usize, index: i64) -> i64 {
+    return unsafe { atomic_fetch_add_i64_ordered(slot_addr(base, index), 1, .SeqCst) }
+}
+
+fn load(base: usize, index: i64) -> i64 {
+    return unsafe { atomic_load_i64(slot_addr(base, index), .SeqCst) }
+}
+
+@unique
+struct Tracked {
+    id: i64,
+    generation: i64,
+    clone_addr: usize,
+    drop_addr: usize,
+}
+
+impl Clone for Tracked {
+    fn clone(self) -> Tracked {
+        if self.clone_addr != 0 { let _ = bump(self.clone_addr, 0) }
+        return Tracked {
+            id: self.id,
+            generation: self.generation + 1,
+            clone_addr: self.clone_addr,
+            drop_addr: self.drop_addr,
+        }
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(move self) -> void {
+        if self.drop_addr == 0 { return }
+        let log = if self.generation == 0 { 0 } else { 6 }
+        let position = bump(self.drop_addr, log)
+        assert(position < 5)
+        atomic_store_i64(slot_addr(self.drop_addr, log + 1 + position), self.id, .SeqCst)
+    }
+}
+
+@unique
+struct Guard {
+    id: i64,
+    drop_addr: usize,
+}
+
+impl Drop for Guard {
+    fn drop(move self) -> void {
+        if self.drop_addr == 0 { return }
+        let _ = bump(self.drop_addr, 0)
+    }
+}
+
+fn tracked(id: i64, counters: usize) -> Tracked {
+    return Tracked {
+        id: id,
+        generation: 0,
+        clone_addr: counters,
+        drop_addr: slot_addr(counters, 1),
+    }
+}
+
+fn guard(id: i64, counters: usize) -> Guard {
+    return Guard { id: id, drop_addr: slot_addr(counters, id) }
+}
+
+fn duplicate[T: Clone](value: T) -> T {
+    return value.clone()
+}
+
+@test("Vec[i64] clone is independent and empty clones grow separately")
+fn test_copy_clone_independent_and_empty() -> void {
+    let mut source = Vec[i64].new()
+    let mut value = 11
+    source.push(value)
+    value = 90
+    assert(source.index_get(0) == 11 && value == 90)
+    source.push(22)
+    source.push(33)
+    let mut copy = source.clone()
+    copy.set(0, 99)
+    source.set(1, 88)
+    assert(source.index_get(0) == 11 && source.index_get(1) == 88 && source.index_get(2) == 33)
+    assert(copy.index_get(0) == 99 && copy.index_get(1) == 22 && copy.index_get(2) == 33)
+    copy.push(44)
+    source.push(55)
+    assert(copy.len() == 4 && source.len() == 4)
+    assert(copy.index_get(3) == 44 && source.index_get(3) == 55)
+
+    let mut empty = Vec[i64].new()
+    let mut empty_copy = empty.clone()
+    assert(empty.is_empty() && empty_copy.is_empty())
+    empty_copy.push(7)
+    assert(empty.is_empty() && empty_copy.len() == 1)
+    empty.push(8)
+    assert(empty_copy.index_get(0) == 7)
+}
+
+@test("Vec[Vec[i64]] clone owns independent inner vectors")
+fn test_nested_vec_clone_independent() -> void {
+    let mut outer = Vec[Vec[i64]].new()
+    let mut first_inner = Vec[i64].new()
+    first_inner.push(10)
+    first_inner.push(20)
+    let mut second_inner = Vec[i64].new()
+    second_inner.push(30)
+    outer.push(move first_inner)
+    outer.push(move second_inner)
+
+    let mut copied = outer.clone()
+    if let Some(mut slot) = copied.get_mut(0) {
+        slot[0].index_set(0, 99)
+    }
+    assert(outer.as_slice()[0].as_slice()[0] == 10)
+    assert(copied.as_slice()[0].as_slice()[0] == 99)
+    assert(outer.as_slice()[1].as_slice()[0] == 30)
+    assert(copied.as_slice()[1].as_slice()[0] == 30)
+}
+
+@test("Nested Vec clone survives source or clone destruction first")
+fn test_nested_clone_survives_drop() -> void {
+    let mut outer = Vec[Vec[i64]].new()
+    let mut inner = Vec[i64].new()
+    inner.push(41)
+    outer.push(move inner)
+    let copy = outer.clone()
+    let mut second = duplicate(outer)
+    let first = outer.clone()
+    first.drop()
+    assert(outer.as_slice()[0].len() == 1)
+
+    outer.drop()
+    assert(copy.as_slice()[0].as_slice()[0] == 41)
+    copy.drop()
+    assert(second.as_slice()[0].as_slice()[0] == 41)
+    if let Some(mut slot) = second.get_mut(0) { slot[0].push(42) }
+    assert(second.as_slice()[0].len() == 2)
+    second.drop()
+}
+
+// Slots 0 and 13 hold the clone count and failure index. Slots 1..6
+// and 7..12 each hold a drop count followed by five IDs.
+fn clone_until_failure(slot: []Tracked) -> Result[Tracked, CollectionErrorKind] {
+    assert(slot.len() == 1)
+    if slot[0].id == load(slot[0].clone_addr, 13) {
+        return Err(CollectionErrorKind.IndexOutOfRange)
+    }
+    return Ok(slot[0].clone())
+}
+
+fn assert_drops(base: usize, start: i64, count: i64) {
+    assert(load(base, start) == count)
+    for i in 0..count { assert(load(base, start + i + 1) == count - i - 1) }
+}
+
+fn check_rollback(k: i64) {
+    let memory = __alloc_state(112)
+    assert(memory != 0)
+    defer __free_state(memory)
+    let base = builtin.lossy_to[usize](memory)
+    for i in 0..14 { atomic_store_i64(slot_addr(base, i), 0, .SeqCst) }
+    atomic_store_i64(slot_addr(base, 13), k, .SeqCst)
+    let mut source = Vec[Tracked].new()
+    for i in 0..5 { source.push(tracked(i, base)) }
+    let result = source.try_clone_with(clone_until_failure)
+    assert(source.len() == 5)
+    for i in 0..5 {
+        assert(source.as_slice()[i].id == i)
+        assert(source.as_slice()[i].generation == 0)
+    }
+    assert(load(base, 0) == k)
+    assert_drops(base, 1, 0)
+    match move result {
+        Err(kind) => {
+            assert(k < 5 && kind == CollectionErrorKind.IndexOutOfRange)
+            assert_drops(base, 7, k)
+            source.drop()
+        }
+        Ok(move copy) => {
+            assert(k == 5 && copy.len() == 5)
+            assert_drops(base, 7, 0)
+            source.drop()
+            for i in 0..5 {
+                assert(copy.as_slice()[i].id == i)
+                assert(copy.as_slice()[i].generation == 1)
+            }
+            copy.drop()
+        }
+    }
+    assert_drops(base, 1, 5)
+    assert_drops(base, 7, k)
+}
+
+@test("Fallible clone rolls back every prefix in reverse without dropping the source")
+fn test_rollback() {
+    for k in 0..6 { check_rollback(k) }
+}
+
+@test("Arc elements retain shared ownership through Vec clone")
+fn test_arc_vec_clone() -> void {
+    let mut source = Vec[Arc[i64]].new()
+    source.push(Arc[i64].new(77))
+    assert(source.as_slice()[0].strong_count() == 1)
+    let copy = source.clone()
+    assert(source.as_slice()[0].strong_count() == 2)
+    assert(copy.as_slice()[0].strong_count() == 2)
+    assert(copy.as_slice()[0].read() == 77)
+    copy.drop()
+    assert(source.as_slice()[0].strong_count() == 1)
+    source.drop()
+}
+
+@test("Derived and generic clone entry points dispatch element hooks")
+fn test_derived_and_generic_clone() -> void {
+    let mut source = Vec[Tracked].new()
+    source.push(tracked(7, 0))
+    source.push(tracked(8, 0))
+    let direct = derive_clone(source)
+    let d0 = direct.as_slice()[0].generation
+    let d1 = direct.as_slice()[1].generation
+    assert(d0 == 1 && d1 == 1)
+    direct.drop()
+
+    let mut nested_source = Vec[Vec[Tracked]].new()
+    let mut inner = Vec[Tracked].new()
+    inner.push(tracked(9, 0))
+    nested_source.push(move inner)
+    let nested = derive_clone(nested_source)
+    let n0 = nested.as_slice()[0].as_slice()[0].generation
+    assert(n0 == 1)
+    nested.drop()
+    nested_source.drop()
+
+    let generic_int = duplicate(42)
+    assert(generic_int == 42)
+    let generic_tracked = duplicate(tracked(10, 0))
+    assert(generic_tracked.generation == 1)
+    generic_tracked.drop()
+}
+
+@test("Vec[String] clone uses the recognized string implementation")
+fn test_string_clone() -> void {
+    let mut source = Vec[String].new()
+    source.push("alpha")
+    source.push("beta")
+    let copy = source.clone()
+    assert(copy.as_slice()[0] == "alpha" && copy.as_slice()[1] == "beta")
+    copy.drop()
+    source.drop()
+}
+
+@test("BoundedVec copy access and rejected owner recovery")
+fn test_bounded_vec_access() -> void {
+    let mut bounded = BoundedVec[i64].with_capacity(2)
+    assert(bounded.push(1).is_ok())
+    assert(bounded.push(2).is_ok())
+    assert((bounded.get(0) ?? { -1 }) == 1)
+    assert((bounded.get(1) ?? { -1 }) == 2)
+    assert(bounded.get(2).is_none())
+    assert(bounded.iter_get(1) == 2)
+    bounded.drop()
+
+    let mut owners = BoundedVec[Guard].with_capacity(1)
+    assert(owners.push(guard(3, 0)).is_ok())
+    let overflow: Result[void, CapacityRejected[Guard]] = owners.push(guard(4, 0))
+    let Err(move rejected) = overflow else { assert_msg(false, "overflow must be rejected"); return }
+    let recovered = move rejected.value
+    assert(recovered.id == 4)
+    assert(owners.as_slice()[0].id == 3)
+    owners.drop()
+}
+
+fn by_id(a: Guard, b: Guard) -> bool { return a.id < b.id }
+fn observe_guard(item: Guard) { assert(item.id >= 0) }
+
+fn exercise_guards(base: usize) {
+    let mut values = Vec[Guard].with_capacity(1)
+    for id in 0..257 { values.push(guard(id, base)) }
+    values.reserve(512)
+    for i in 0..257 { assert(values.as_slice()[i].id == i) }
+    assert(values.len() == 257)
+    values.reverse()
+    assert(values.as_slice()[0].id == 256)
+    assert(values.as_slice()[256].id == 0)
+    assert(values.swap(0, 0))
+    assert(values.swap(3, 9))
+    assert(values.swap(-1, 0) == false)
+    assert(values.swap(0, 257) == false)
+
+    values.sort_by(by_id)
+    assert(values.for_each_range(0, 257, observe_guard).is_ok())
+    for i in 0..257 {
+        assert(values.as_slice()[i].id == i)
+        assert(load(base, i) == 0)
+    }
+    let Ok(move old) = values.replace(1, guard(257, base)) else { assert(false); return }
+    assert(old.id == 1)
+    let removed = values.remove(4)
+    let Some(move removed_item) = removed else { assert_msg(false, "remove missing"); return }
+    let swapped = values.swap_remove(4)
+    let Some(move swapped_item) = swapped else { assert_msg(false, "swap_remove missing"); return }
+    let taken = values.take(0)
+    let Some(move taken_item) = taken else { assert_msg(false, "take missing"); return }
+    let popped = values.pop()
+    let Some(move popped_item) = popped else { assert_msg(false, "pop missing"); return }
+    assert(removed_item.id == 4 && swapped_item.id == 5)
+    assert(taken_item.id == 0 && popped_item.id == 255)
+    values.drop()
+}
+
+@test("Every Guard is transferred and dropped exactly once")
+fn test_unique_guard_movement() {
+    let memory = __alloc_state(258 * 8)
+    assert(memory != 0)
+    defer __free_state(memory)
+    let base = builtin.lossy_to[usize](memory)
+    for i in 0..258 { atomic_store_i64(slot_addr(base, i), 0, .SeqCst) }
+    exercise_guards(base)
+    for i in 0..258 { assert(load(base, i) == 1) }
+}
+
+@test("A rejected push_reserved returns the original owner")
+fn test_rejected_push() -> void {
+    let mut values = Vec[Guard].with_capacity(1)
+    let capacity = values.capacity()
+    for i in 0..capacity { values.push(guard(1, 0)) }
+    let overflow: Result[void, CapacityRejected[Guard]] = values.push_reserved(guard(2, 0))
+    let Err(move rejected) = overflow else { assert_msg(false, "capacity rejection expected"); return }
+    let recovered = move rejected.value
+    assert(recovered.id == 2)
+    assert(values.len() == capacity)
+    values.drop()
+}
+
+struct PlainRecord { value: i64 }
+
+@test("Proven Copy records clone through generic dispatch without an inherent method")
+fn test_copy_record() {
+    let mut source = Vec[PlainRecord].new()
+    source.push(PlainRecord { value: 4 })
+    let copy = source.clone()
+    assert(copy.as_slice()[0].value == 4)
+}
+
+@derive(Clone)
+struct Batch { items: Vec[Tracked] }
+
+@test("Relocation skips Clone and direct and derived clones each call it once")
+fn test_clone_counts() {
+    let memory = __alloc_state(112)
+    assert(memory != 0)
+    defer __free_state(memory)
+    let base = builtin.lossy_to[usize](memory)
+    for i in 0..14 { atomic_store_i64(slot_addr(base, i), 0, .SeqCst) }
+    exercise_clone_counts(base)
+    assert(load(base, 1) == 5 && load(base, 7) == 5)
+}
+
+fn exercise_clone_counts(base: usize) {
+    let mut items = Vec[Tracked].with_capacity(1)
+    for i in 0..5 { items.push(tracked(i, base)) }
+    items.reserve(512)
+    items.reverse()
+    assert(items.swap(0, 2))
+    let Some(move item) = items.remove(1) else { assert(false); return }
+    items.push(move item)
+    let compact = items.shrink_to_fit()
+    assert(load(base, 0) == 0)
+    let direct = compact.clone()
+    assert(load(base, 0) == 5)
+    direct.drop()
+    assert(load(base, 7) == 5)
+    atomic_store_i64(slot_addr(base, 7), 0, .SeqCst)
+    let batch = Batch { items: move compact }
+    let copy = batch.clone()
+    assert(load(base, 0) == 10)
+    for i in 0..5 {
+        assert(batch.items.as_slice()[i].generation == 0)
+        assert(copy.items.as_slice()[i].generation == 1)
+    }
+}
+
+@test("Empty unique vectors can reserve, clear and shrink")
+fn test_empty_owners() {
+    let mut values = Vec[Guard].new()
+    values.reserve(4)
+    values.clear()
+    let compact = values.shrink_to_fit()
+    assert(compact.is_empty() && compact.capacity() == 0)
+    let mut bounded = BoundedVec[Guard].new(0)
+    bounded.clear()
+    assert(bounded.is_empty() && bounded.as_slice().len() == 0)
+}
+
+fn same(a: i64, b: i64) -> bool { return a == b }
+fn even(a: i64) -> bool { return a % 2 == 0 }
+fn twice(a: i64) -> i64 { return 2 * a }
+fn add(a: i64, b: i64) -> i64 { return a + b }
+
+@test("Scalar bulk operations preserve independent values")
+fn test_bulk_copy() {
+    let mut values = Vec[i64].filled(3, 1)
+    values.resize(5, 2)
+    let more = Vec[i64].filled(2, 4)
+    values.extend(more)
+    values.dedup_by(same)
+    assert(values.len() == 3 && (values.get_copy(1) ?? -1) == 2)
+    assert(values.get_or(4, 99) == 99)
+    let filtered = values.filter(even)
+    let mapped = filtered.map[i64](twice)
+    assert(mapped.fold[i64](0, add) == 12)
+    assert(more.len() == 2 && more.index_get(0) == 4)
+}
+
+@test("Vec clone preserves both Option and Result variants and owns nested vectors")
+fn test_clone_variants() {
+    let mut names = Vec[Option[String]].new()
+    names.push(Some("alpha"))
+    names.push(None)
+    let labels = names.clone()
+    names.drop()
+    assert((labels.as_slice()[0] ?? "") == "alpha")
+    assert(labels.as_slice()[1].is_none())
+
+    let mut results = Vec[Result[Vec[i64], i64]].new()
+    results.push(Ok(Vec[i64].filled(1, 42)))
+    results.push(Err(7))
+    let copied = results.clone()
+    results.drop()
+    match copied.as_slice()[0] {
+        Ok(inner) => assert(inner.index_get(0) == 42),
+        Err(_) => assert(false),
+    }
+    match copied.as_slice()[1] {
+        Ok(_) => assert(false),
+        Err(code) => assert(code == 7),
+    }
+}
+
+@test("Vec clone visits every array and tuple field")
+fn test_clone_products() {
+    let mut source: Vec[([2]Tracked, Tracked)] = Vec.new()
+    source.push(([tracked(1, 0), tracked(2, 0)], tracked(3, 0)))
+    let copied = source.clone()
+    source.drop()
+    let values = copied.as_slice()
+    assert(values[0].0[0].generation == 1 && values[0].0[0].id == 1)
+    assert(values[0].0[1].generation == 1 && values[0].0[1].id == 2)
+    assert(values[0].1.generation == 1 && values[0].1.id == 3)
+}

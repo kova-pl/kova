@@ -39,12 +39,76 @@ pub fn copy_string(s: String) -> String {
     return unsafe { keel_str_slice_cstr(s, 0, keel_str_byte_len(s)) }
 }
 
-@pure // A byte slice may cut through a UTF-8 sequence.
+/// Range errors take precedence over UTF-8 alignment, even for empty ranges.
+pub enum TextSliceError {
+    OutOfRange,
+    InvalidBoundary,
+}
+
+/// A read-only UTF-8 subrange. Copies borrow the same original String.
+pub struct TextView {
+    data: []u8,
+}
+
+@no_alloc
+@no_suspend
+fn is_text_boundary(data: []u8, index: i64) -> bool {
+    return index == 0 || index == data.len() || (builtin.to[i64](data[index]) & 192) != 128
+}
+
+@no_alloc
+@no_suspend
+fn checked_text_view(data: []u8, start: i64, end: i64) -> Result[TextView, TextSliceError] {
+    if start < 0 || end < start || end > data.len() {
+        return Err(TextSliceError.OutOfRange)
+    }
+    if !is_text_boundary(data, start) || !is_text_boundary(data, end) {
+        return Err(TextSliceError.InvalidBoundary)
+    }
+    return Ok(TextView { data: data[start..end] })
+}
+
+@no_suspend
+extern "C" fn keel_str_value_copy(out: *mut String, data: *const u8, size: usize, require_backing: u32) -> void
+
+impl TextView {
+    @no_alloc
+    @no_suspend
+    pub fn bytes(self) -> []u8 { return self.data }
+
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 { return self.data.len() }
+
+    /// Both endpoints are byte offsets relative to this view.
+    @no_alloc
+    @no_suspend
+    pub fn checked_slice(self, start: i64, end: i64) -> Result[TextView, TextSliceError] {
+        return checked_text_view(self.data, start, end)
+    }
+
+    /// Copy only this range into the active memory domain. Allocation failure traps.
+    @no_suspend
+    pub fn to_owned(self) -> String {
+        if self.data.len() == 0 { return "" }
+        let mut result = ""
+        let Some(size) = builtin.try_to[usize](self.data.len()) else { return "" }
+        unsafe {
+            keel_str_value_copy(builtin.stack_addr(result), self.data.as_ptr(), size, 0)
+        }
+        return result
+    }
+}
+
+/// Copy a UTF-8 byte range. Invalid ranges and cuts inside a scalar return "".
+/// Use String.slice(start..end) to distinguish errors from empty ranges.
 pub fn byte_slice(s: String, start: i64, end: i64) -> String {
     let size = byte_len(s)
     if start < 0 || end > size || start >= end {
         return ""
     }
+    let data = s.as_bytes()
+    if !is_text_boundary(data, start) || !is_text_boundary(data, end) { return "" }
     return byte_slice_raw(s, start, end)
 }
 

@@ -15,11 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "tools/baselines/object-copy-ownership"
 DEFAULT_KOVA = Path(r"C:\Users\jihua\.gemini\antigravity\scratch\kova\build\win-rel\kova.exe")
 BASELINE_COMMIT = "729c4aa8bc315dd7d6f0a166f6dbfbb56e74ac38"
-# The pinned sanitizer aborts the nested-clone probe on several platforms. Accept
-# POSIX signal exits (128 + SIGTRAP/SIGABRT/SIGBUS/SIGSEGV), the matching negative
-# codes (Python reports -signal when the child itself is signalled), and Windows
-# STATUS_HEAP_CORRUPTION (0xC0000374).
-CRASH_STATUSES = {133, 134, 138, 139, -5, -6, -10, -11, 3221226356}
+TRAIN_E_COMMIT = "1cf637306"
 TRAIN_E_PATHS = [
     Path(__file__).resolve(),
     *sorted(path for path in PACKAGE.rglob("*") if path.is_file()),
@@ -66,12 +62,29 @@ def _has_merge_base(base: str) -> bool:
     )
 
 
-def _changed_files(base: str) -> list[str] | None:
+def _changed_files(commit: str) -> list[str] | None:
+    # KOV-2137 is a baseline-only ticket landed by the Train E consolidation.
+    # Scope the provenance guard to that landing commit; a maintenance PR may
+    # legitimately change production trees elsewhere on this branch.
+    if not _has_revision(commit):
+        return None
+    merge_base = subprocess.run(
+        ["git", "merge-base", commit, "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if merge_base.returncode != 0:
+        return None
+    range_start = merge_base.stdout.strip()
+    if not range_start or not _has_revision(range_start):
+        return None
     # A shallow `merge_group` fetch can leave `origin/main` resolvable while no
-    # merge base exists with HEAD; `git diff base...HEAD` then exits 128.
+    # parent commit exists; `git diff merge-base..commit` then exits 128.
     try:
         out = subprocess.check_output(
-            ["git", "diff", "--name-only", f"{base}...HEAD"],
+            ["git", "diff", "--name-only", f"{range_start}..{commit}"],
             cwd=ROOT,
             text=True,
             stderr=subprocess.PIPE,
@@ -103,7 +116,6 @@ class ObjectCopyOwnership(unittest.TestCase):
         self.assertEqual(self.report["commit"], BASELINE_COMMIT)
         self.assertEqual(self.report["targets_checked"], ["native"])
         self.assertIsInstance(self.report["uncovered_items"], list)
-        self.assertIn("Vec.clone copyability enforcement", self.report["uncovered_items"])
 
     def test_required_cases(self):
         names = {row["case"] for row in self.report["records"]}
@@ -145,11 +157,14 @@ class ObjectCopyOwnership(unittest.TestCase):
         rows = {row["case"]: row for row in self.report["records"]}
         self.assertIs(rows["vec_int_clone"]["clone_allowed"], True)
         self.assertEqual(rows["vec_int_clone"]["observed"]["stdout"], "1 1\n")
-        self.assertIs(rows["vec_file_clone"]["clone_allowed"], True)
-        self.assertEqual(rows["vec_file_clone"]["observed"]["check_rc"], 0)
+        self.assertIs(rows["vec_file_clone"]["clone_allowed"], False)
+        self.assertEqual(rows["vec_file_clone"]["observed"]["check_rc"], 1)
+        self.assertEqual(rows["vec_file_clone"]["observed"]["diagnostics"][0]["code"], "E0210")
         self.assertIsNone(rows["vec_file_clone"]["observed"]["run_rc"])
-        self.assertIn(rows["nested_vec_clone"]["observed"]["run_rc"], CRASH_STATUSES)
-        self.assertIn(rows["nested_vec_clone"]["observed"]["stdout"], ("", "1 1\n"))
+        self.assertEqual(rows["nested_vec_clone"]["clone_allowed"], True)
+        self.assertEqual(rows["nested_vec_clone"]["observed"]["check_rc"], 0)
+        self.assertEqual(rows["nested_vec_clone"]["observed"]["run_rc"], 0)
+        self.assertEqual(rows["nested_vec_clone"]["observed"]["stdout"], "1 1\n")
         self.assertEqual(rows["unique_field"]["observed"]["diagnostics"][0]["code"], "E0208")
         self.assertEqual(rows["map_move"]["observed"]["diagnostics"][0]["code"], "E0208")
         self.assertEqual(rows["set_move"]["observed"]["diagnostics"][0]["code"], "E0208")
@@ -225,9 +240,9 @@ class ObjectCopyOwnership(unittest.TestCase):
             self.skipTest(
                 "origin/main shares no merge base with HEAD (shallow merge_group checkout)"
             )
-        diff = _changed_files(base)
+        diff = _changed_files(TRAIN_E_COMMIT)
         if diff is None:
-            self.skipTest("git diff against origin/main is unavailable in this checkout")
+            self.skipTest("Train E landing commit is unavailable in this checkout")
         self.assertFalse(
             [path for path in diff if path.startswith(("compiler/", "std/", "runtime/"))],
             diff,

@@ -27,6 +27,18 @@ struct MapRecord[K, V] {
     revision: i64,
 }
 
+// Copy fields under the lock without dispatching user Clone hooks.
+fn copy_record[K: Copy, V: Copy](record: MapRecord[K, V]) -> MapRecord[K, V] {
+    return MapRecord[K, V] { key: record.key, value: record.value, revision: record.revision }
+}
+
+fn copy_records[K: Copy, V: Copy](items: Vec[MapRecord[K, V]]) -> Vec[MapRecord[K, V]] {
+    let mut result = Vec[MapRecord[K, V]].with_capacity(items.len())
+    let source = items.as_slice()
+    for i in 0..source.len() { result.push(copy_record(source[i])) }
+    return result
+}
+
 // A full hash is the key of the internal table. Collision equality is
 // evaluated on copies after unlocking, including for custom key types.
 struct MapBucket[K, V] {
@@ -48,9 +60,10 @@ impl[K, V] MapBucket[K, V] {
         if self.first.revision == revision { return 0 }
         if let Some(collisions) = self.collisions {
             return collisions.read[i64](|items| {
+                let source = items.as_slice()
                 let mut i = 0
-                while i < items.len() {
-                    if items.index_get(i).revision == revision { return i + 1 }
+                while i < source.len() {
+                    if source[i].revision == revision { return i + 1 }
                     i += 1
                 }
                 return -1
@@ -87,7 +100,9 @@ impl[K: Eq + Hash + Copy, V: Copy] MapShard[K, V] {
             sequence: LockSlot[i64].new(0),
         }
     }
+}
 
+impl[K: HashKey + Copy, V: Copy] MapShard[K, V] {
     fn bucket_locked(self, hash: i64) -> Option[MapBucket[K, V]] {
         return self.buckets.read[Option[MapBucket[K, V]]](|table| {
             let Some(view) = table.get(hash) else { return None }
@@ -103,7 +118,7 @@ impl[K: Eq + Hash + Copy, V: Copy] MapShard[K, V] {
         let Some(bucket) = self.bucket_locked(hash) else { return None }
         let collisions: Option[Vec[MapRecord[K, V]]] = match bucket.collisions {
             Some(slot) => {
-                let copy = slot.read[Vec[MapRecord[K, V]]](|items| { return items.clone() })
+                let copy = slot.read[Vec[MapRecord[K, V]]](|items| { return copy_records(items) })
                 Some(move copy)
             },
             None => None,
@@ -145,10 +160,10 @@ impl[K: Eq + Hash + Copy, V: Copy] MapShard[K, V] {
             observation.record = Some(first)
             observation.index = 0
         } else if let Some(items) = collisions {
-            let count = items.len()
+            let source = items.as_slice()
             let mut i = 0
-            while i < count {
-                let record = items.index_get(i)
+            while i < source.len() {
+                let record = copy_record(source[i])
                 if record.key.eq(key) {
                     observation.record = Some(record)
                     observation.index = i + 1
@@ -281,21 +296,18 @@ impl[K: Eq + Hash + Copy, V: Copy] MapShard[K, V] {
                 let bucket = table.iter_get(i).value
                 result.push(bucket.first)
                 if let Some(collisions) = bucket.collisions {
-                    let copy = collisions.read[Vec[MapRecord[K, V]]](|items| { return items.clone() })
-                    defer copy.drop()
-                    let count = copy.len()
-                    let mut j = 0
-                    while j < count {
-                        result.push(copy.index_get(j))
-                        j += 1
-                    }
+                    let mut copy = collisions.read[Vec[MapRecord[K, V]]](|items| { return copy_records(items) })
+                    copy.reverse()
+                    while let Some(move record) = copy.pop() { result.push(move record) }
                 }
                 i += 1
             }
             return result
         })
     }
+}
 
+impl[K: HashKey, V] MapShard[K, V] {
     fn destroy(self) -> void {
         self.buckets.read[void](|table| {
             let mut i = 0
@@ -361,7 +373,9 @@ impl[K: Eq + Hash + Copy, V: Copy] ConcurrentMap[K, V] {
     fn shard_at(self, index: i64) -> MapShard[K, V] {
         return self.shards.read[MapShard[K, V]](|items| { return items.index_get(index) })
     }
+}
 
+impl[K: HashKey + Copy, V: Copy] ConcurrentMap[K, V] {
     // Return a value copy that can outlive its slot in the map.
     pub fn get_cloned(self, key: K) -> Option[V] {
         let hash = self.hash(key)
@@ -449,7 +463,7 @@ impl[K: Eq + Hash + Copy, V: Copy] ConcurrentMap[K, V] {
         defer records.drop()
         let mut i = 0
         while i < records.len() {
-            let record = records.index_get(i)
+            let record = records.as_slice()[i]
             if !keep(record.key, record.value) {
                 let hash = self.hash(record.key)
                 let _ = shard.remove_revision(hash, record.revision)
@@ -457,7 +471,9 @@ impl[K: Eq + Hash + Copy, V: Copy] ConcurrentMap[K, V] {
             i += 1
         }
     }
+}
 
+impl[K: HashKey, V] ConcurrentMap[K, V] {
     pub fn destroy(self) -> void {
         let mut i = 0
         while i < self.count {

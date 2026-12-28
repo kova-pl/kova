@@ -143,11 +143,11 @@ fn work() {}
 
     def test_duplicate_impl_is_rejected(self):
         source = """\
-import std.derive.{Eq}
+import std.cmp.{PartialEq}
 
-@derive(Eq)
+@derive(PartialEq)
 struct Key { n: i64 }
-impl Eq for Key { fn eq(self, rhs: Key) -> bool { return false } }
+impl PartialEq for Key { fn eq(self, rhs: Key) -> bool { return false } }
 """
         result = self.compile(source, "check", status=1)
         self.assertIn("E0721", result)
@@ -235,6 +235,24 @@ fn main() { let _ = Positive.default() }
         result = self.compile(source, "check", status=1)
         self.assertIn("cannot prove a valid default", result)
 
+    def test_inherent_default_does_not_authorize_checked_derive(self):
+        source = '''
+import std.derive.{Default}
+@derive(Default)
+struct Positive { n: i64 }
+impl Positive {
+    fn try_new(n: i64) -> Result[Positive, String] {
+        if n <= 0 { return Err("not positive") }
+        return Ok(Positive { n: n })
+    }
+    fn default() -> Positive { return Positive { n: 1 } }
+}
+fn main() { let _ = Positive.default() }
+'''
+        result = self.compile(source, "check", status=1)
+        self.assertIn("E0827", result)
+        self.assertIn("cannot prove a valid default", result)
+
     def test_codec_cannot_bypass_checked_constructor(self):
         source = r"""
 import std.derive.{Codec}
@@ -267,10 +285,26 @@ impl Positive {
 }
 fn main() { let _ = derive_default[Result[Positive, String]]() }
 '''
-        self.assertIn("checked constructor", self.compile(source, "check", status=1))
+        for target in ("Result[Positive, String]", "Positive"):
+            with self.subTest(target=target):
+                result = self.compile(source.replace("Result[Positive, String]]()", target + "]()"), "check", status=1)
+                self.assertIn("E0210", result)
+                self.assertIn(target.split("[")[0], result)
+                self.assertIn("Default", result)
+
+    def test_result_has_no_generic_default(self):
+        source = '''
+import std.derive.{derive_default}
+fn main() { let _ = derive_default[Result[i64, String]]() }
+'''
+        result = self.compile(source, "check", status=1)
+        self.assertIn("E0210", result)
+        self.assertIn("Result[i64,String]", result)
+        self.assertIn("Default", result)
 
     def test_checked_constructor_only_guards_its_impl_head(self):
         domain = """
+import std.derive.{Default}
 pub struct Value[T] { pub n: T }
 impl Value[i64] {
     fn try_new(n: i64) -> Result[Value[i64], String] {
@@ -278,13 +312,17 @@ impl Value[i64] {
         return Ok(Value[i64] { n: n })
     }
 }
+impl Default for Value[bool] {
+    fn default() -> Self { return Value[bool] { n: false } }
+}
 """
         imports = "import std.derive.{derive_default}\n"
         valid = "fn main() { assert(!derive_default[Value[bool]]().n) }\n"
         invalid = "fn main() { let _ = derive_default[Value[i64]]() }\n"
         self.compile(imports + domain + valid, "run")
         checked = self.compile(imports + domain + invalid, "check", status=1)
-        self.assertIn("checked constructor", checked)
+        self.assertIn("Value[i64]", checked)
+        self.assertIn("E0210", checked)
         with tempfile.TemporaryDirectory(prefix="kova-rfc0033-specialized-head-") as tmp:
             root = Path(tmp)
             (root / "mod.kova").write_text('Mod { name: "app", version: "0.1.0" }\n', encoding="utf-8", newline="\n")
@@ -295,7 +333,8 @@ impl Value[i64] {
             self.invoke(root, "check")
             main.write_text(header + invalid, encoding="utf-8", newline="\n")
             checked = self.invoke(root, "check", status=1)
-            self.assertIn("checked constructor", checked)
+            self.assertIn("Value[i64]", checked)
+            self.assertIn("E0210", checked)
 
     def test_custom_clone_recipe_can_use_checked_constructor(self):
         self.compile("""
@@ -321,8 +360,9 @@ fn main() {
 
     def test_first_variant_is_no_default_proof_for_checked_enum(self):
         result = self.compile('''
-import std.derive.{derive_default}
-enum Mode { Reserved, Active }
+import std.derive.{Default, derive_default}
+@derive(Default)
+enum Mode { Reserved, @default Active }
 impl Mode {
     fn try_new(active: bool) -> Result[Mode, String] {
         if !active { return Err("reserved") }
@@ -336,7 +376,10 @@ fn main() { let _ = derive_default[Mode]() }
     def test_json_default_metadata_cannot_construct_domain(self):
         source = (ROOT / "tests/cli/rfc0033_checked_decode.kova").read_text(encoding="utf-8")
         source = source.replace('@json(decoder: "decode_field")', '@json(decoder: "decode_field", default: true)')
-        self.assertIn("checked constructor", self.compile(source, "check", status=1))
+        result = self.compile(source, "check", status=1)
+        self.assertIn("E0210", result)
+        self.assertIn("Positive", result)
+        self.assertIn("Default", result)
 
     def test_clone_checks_payloads_after_first_variant(self):
         result = self.compile('''
@@ -361,6 +404,17 @@ impl Positive {
 '''
         self.assertIn("checked decoder adapter", self.compile(source, "check", status=1))
 
+    def test_custom_marker_recipe_registers_an_impl(self):
+        self.compile('''
+import std.derive.{comptime_derive}
+@comptime_derive
+trait Marker {}
+@derive(Marker)
+struct Subject { value: i64 }
+fn require_marker[T: Marker](value: T) -> void {}
+fn main() -> void { require_marker[Subject](Subject { value: 1 }) }
+''', "check")
+
     def test_derive_read_set_and_invalidation(self):
         source = '''
 import std.derive.{comptime_derive}
@@ -375,6 +429,7 @@ fn main() -> i64 { return Subject { field: 1 }.number() }
         self.assertEqual(exported["owner_visibility"], "public")
         self.assertEqual(exported["requested_recipes"], "Recipe")
         self.assertTrue(exported["file"].endswith("main.kova"))
+        self.assertGreater(exported["column"], 0)
         self.assertIn("field and variant types, defaults and metadata", exported["read_set"])
         with tempfile.TemporaryDirectory(prefix="kova-rfc0033-invalidate-") as tmp:
             path = Path(tmp) / "main.kova"

@@ -1,5 +1,4 @@
 //! Bounded multi-producer/multi-consumer broadcast channel.
-//! verify_cmd: python3 -B scripts/audit_std_raii_ratchet.py && python3 -B -m unittest -v tests/tooling/test_std_raii_ratchet.py tests/tooling/test_with_capability_corpus.py && cc -std=c11 -fsyntax-only -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c && git diff --check
 
 package std.sync.broadcast
 
@@ -128,17 +127,35 @@ impl[T] GateVec[T] {
         unsafe { ptr_store[Vec[T]](self.address, 0, move items) }
         return count
     }
+}
 
+fn clone_payload[T: Clone](value: T) -> T {
+    return value.clone()
+}
+
+impl[T: Clone] GateVec[T] {
+    // The gate keeps the slot alive until the subscriber owns its clone.
+    fn clone_at(self, index: i64) -> T {
+        let items = unsafe { ptr_load[Vec[T]](self.address, 0) }
+        let value = clone_payload[T](items.as_slice()[index])
+        unsafe { ptr_store[Vec[T]](self.address, 0, move items) }
+        return move value
+    }
+}
+
+impl[T: Copy] GateVec[T] {
     fn iter_get(self, index: i64) -> T {
         let items = unsafe { ptr_load[Vec[T]](self.address, 0) }
         let value = items.iter_get(index)
         unsafe { ptr_store[Vec[T]](self.address, 0, move items) }
         return value
     }
+}
 
-    fn push_back(self, value: T) -> void {
+impl[T] GateVec[T] {
+    fn push_back(self, move value: T) -> void {
         let mut items = unsafe { ptr_load[Vec[T]](self.address, 0) }
-        items.push(value)
+        items.push(move value)
         unsafe { ptr_store[Vec[T]](self.address, 0, move items) }
     }
 
@@ -149,9 +166,9 @@ impl[T] GateVec[T] {
         return move value
     }
 
-    fn set(self, index: i64, value: T) -> bool {
+    fn set(self, index: i64, move value: T) -> bool {
         let mut items = unsafe { ptr_load[Vec[T]](self.address, 0) }
-        let replaced = items.set(index, value)
+        let replaced = items.set(index, move value)
         unsafe { ptr_store[Vec[T]](self.address, 0, move items) }
         return replaced
     }
@@ -296,7 +313,7 @@ impl[T] Broadcast[T] {
         self.signal_locked(false)
     }
 
-    pub fn send(self, value: T) -> Result[void, BroadcastErr] {
+    pub fn send(self, move value: T) -> Result[void, BroadcastErr] {
         self.lock_gate()
         if self.state.iter_get(state_closed_word()) != 0 {
             self.gate.unlock()
@@ -310,9 +327,9 @@ impl[T] Broadcast[T] {
             return Err(BroadcastErr.Closed)
         }
         if head < width {
-            self.ring.push_back(value)
+            self.ring.push_back(move value)
         } else {
-            let _ = self.ring.set(head % width, value)
+            let _ = self.ring.set(head % width, move value)
         }
         let _ = self.state.set(state_head_word(), head + 1)
         self.signal_locked(true)
@@ -426,7 +443,9 @@ impl[T] Receiver[T] {
         retired.wake.destroy()
         self.broadcast.free.push_back(self.index)
     }
+}
 
+impl[T: Clone] Receiver[T] {
     fn take_locked(self) -> Result[T, BroadcastErr] {
         let mut slot = self.slot()
         // A receive delayed at entry can find its slot reused by a subscriber.
@@ -446,7 +465,7 @@ impl[T] Receiver[T] {
             let sequence = slot.cursor
             slot.cursor = sequence + 1
             self.store_slot(slot)
-            return Ok(self.broadcast.ring.iter_get(sequence % width))
+            return Ok(self.broadcast.ring.clone_at(sequence % width))
         }
         if self.broadcast.state.iter_get(state_closed_word()) != 0 {
             return Err(BroadcastErr.Closed)
@@ -542,7 +561,9 @@ impl[T] Receiver[T] {
     pub fn recv_timeout(self, timeout: Duration) -> Result[T, BroadcastErr] {
         return self.recv_with_timeout(Deadline.after(timeout))
     }
+}
 
+impl[T] Receiver[T] {
     pub fn is_waiting(self) -> bool {
         self.broadcast.lock_gate()
         defer self.broadcast.gate.unlock()

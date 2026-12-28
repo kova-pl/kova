@@ -31,6 +31,7 @@ import kova_hir_model
 import kova_hir_derive.{hir_requires_checked_construction}
 import stage1.kova_hir_manager_authorization.{manager_storage_provider}
 import kova_hir_resolve_exports.{hir_bound_import, hir_parse_int_literal}
+import sema_json.{sema_emit_derived}
 import kova_query_model
 import kova_query_graph
 import kova_query_scan
@@ -264,9 +265,9 @@ fn qv3_eval_evidence(
     let ls = to_lower(short_sym)
     let mut i: i64 = 0
     while i < ev.sym_names.len() && i < ev.sym_statuses.len() {
-        let nm = to_lower(qv3_normalize_query(ev.sym_names.index_get(i)))
+        let nm = to_lower(qv3_normalize_query(ev.sym_names.as_slice()[i]))
         if str_eq(nm, lf) || (!str_eq(lo, "") && str_eq(nm, lo)) || (!str_eq(ls, "") && str_eq(nm, ls)) {
-            let st = ev.sym_statuses.index_get(i)
+            let st = ev.sym_statuses.as_slice()[i]
             let stl = to_lower(st)
             if str_eq(st, "") {
                 return ("FRESH", false, "NOT_CHECKED", true)
@@ -1430,7 +1431,7 @@ fn qv3_emit_effects_json(
         let mut i: i64 = 0
         while i < poly_over.len() {
             if i > 0 { summary = summary + "," }
-            summary = summary + poly_over.index_get(i)
+            summary = summary + poly_over.as_slice()[i]
             i += 1
         }
         summary = summary + ")"
@@ -1555,9 +1556,10 @@ fn qv3_build_func_match(
     let short_sym = if str_eq(owner_name, "") { fname } else { "" }
     let kind = if f.is_method { "method" } else { "fn" }
     let sig = lspq_format_func_signature(hir, f)
-    let file = qv3_span_file(db, f.span)
-    let line = qv3_span_line(f.span)
-    let cur_digest = qv3_span_digest(db, f.span, fallback_digest)
+    let origin = hir_derived_origin_for_span(hir, f.span) ?? f.span
+    let file = qv3_span_file(db, origin)
+    let line = qv3_span_line(origin)
+    let cur_digest = qv3_span_digest(db, origin, fallback_digest)
 
     // AST annotations for @budget, @secret, @untrusted, @sanitizes, @lock_order, @layer, and contract error spans
     let mut budget_info = Qv3BudgetInfo {
@@ -1735,6 +1737,13 @@ fn qv3_build_func_match(
     b.field_str("file", file)
     b.field_i64("line", line)
     let rejections = if include_private { qv3_rejections(mut b, db, hir, f.span) } else { "" }
+    if let Some(d) = hir_derived_declaration_for_impl(hir, f.impl_id) {
+        b.field_str("origin", "derived")
+        b.field_str("recipe", hir.pool.sym_text(d.recipe_sym))
+        b.field_i64("column", builtin.to[i64](d.request_span.col))
+    } else if hir_is_synthetic_span(f.span) {
+        b.field_str("origin", "unavailable")
+    }
 
     qv3_emit_evidence_json(
         mut b, "live_hir", freshness, is_stale, coverage, cur_digest, ev,
@@ -2164,6 +2173,18 @@ fn qv3_emit_type_construction(
     return (if checked_required { "\n  checked_constructor_required" } else { "" }) + rejected + declarations + summary
 }
 
+fn qv3_emit_derived_impls(mut b: JsonBuilder, db: QueryDb, hir: TypedHir,
+                           td: HirTypeDef, root: String, include_private: bool) {
+    let decls = hir_derived_declarations_for_owner(hir, td.type_id)
+    defer decls.destroy()
+    b.begin_field_array("derived_impls")
+    for d in decls {
+        let file = qv3_relative_source_path(root, qv3_span_file(db, d.request_span))
+        sema_emit_derived(mut b, hir, d, file, "", include_private)
+    }
+    b.end_array()
+}
+
 fn qv3_build_type_match(
     entry: u32,
     db: QueryDb,
@@ -2294,6 +2315,7 @@ fn qv3_build_type_match(
     let mut construction_text = ""
     if td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM {
         construction_text = qv3_emit_type_construction(mut b, db, hir, td, full_sym, source_root, include_private, has_invs, entry)
+        qv3_emit_derived_impls(mut b, db, hir, td, source_root, include_private)
     }
 
     qv3_emit_evidence_json(

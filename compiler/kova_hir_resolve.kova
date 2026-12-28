@@ -1152,6 +1152,66 @@ struct PendingTraitImplCheck {
     span: AstSpan,
 }
 
+pub fn hir_expand_parent_bounds(hir: TypedHir, ctx: HirResolveContext, bounds: DomainVec[HirTypeParamBound], start: i64) {
+    let mut bound_index = start
+    while bound_index < bounds.len() {
+        let mut bound = bounds.index_get(bound_index)
+        let mut trait_index: i64 = 0
+        while trait_index < hir.traits.len() {
+            let tr = hir.traits.index_get(trait_index)
+            if tr.def_id == bound.trait_id {
+                let parents = DomainVec[String].with_capacity(4)
+                defer parents.destroy()
+                hir_parse_csv_names(tr.parents, parents)
+                let mut parent_index: i64 = 0
+                while parent_index < parents.len() {
+                    let pname = parents.index_get(parent_index)
+                    bound.trait_id = hir_resolve_trait_id(ctx, pname)
+                    bound.trait_sym = if bound.trait_id != HIR_NONE {
+                        hir.traits.index_get(hir_i64(bound.trait_id)).name_sym
+                    } else {
+                        hir.pool.intern_sym(pname)
+                    }
+                    let mut existing: i64 = 0
+                    while existing < bounds.len() {
+                        let candidate = bounds.index_get(existing)
+                        if candidate.owner_fn_id == bound.owner_fn_id && candidate.param_idx == bound.param_idx &&
+                           candidate.trait_id == bound.trait_id &&
+                           (bound.trait_id != HIR_NONE || candidate.trait_sym == bound.trait_sym) { break }
+                        existing += 1
+                    }
+                    if existing == bounds.len() { bounds.push(bound) }
+                    parent_index += 1
+                }
+                break
+            }
+            trait_index += 1
+        }
+        bound_index += 1
+    }
+}
+
+pub fn hir_validate_supertraits(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef,
+                                 target: TypeId, tr: HirTraitDef, only_parent: DefId) {
+    if tr.parents == "" { return }
+    let target_desc = hir.pool.canonical_type_key(target)
+    let parents = DomainVec[String].with_capacity(4)
+    defer parents.destroy()
+    hir_parse_csv_names(tr.parents, parents)
+    let mut parent_index: i64 = 0
+    while parent_index < parents.len() {
+        let name = parents.index_get(parent_index)
+        let parent_id = hir_resolve_trait_id(ctx, name)
+        // Built-in parents such as NoDrop have no nominal trait ID.
+        if (only_parent == HIR_NONE || only_parent == parent_id) &&
+           ((parent_id == HIR_NONE && hir_str_has_dot(name)) ||
+            !impl_satisfies_trait_bound(hir, ctx, im.def_id, target, parent_id)) {
+            hir.diags.error("E0723", im.span, "missing supertrait " + name + " for " + target_desc)
+        }
+        parent_index += 1
+    }
+}
+
 fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                            hir: TypedHir, ctx: HirResolveContext, chk: PendingTraitImplCheck,
                            all_pending_trait_args: DomainVec[u32],
@@ -1171,18 +1231,7 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     let tr = hir.traits.index_get(hir_i64(chk.trait_id))
     let mut im = hir.impls.index_get(hir_i64(chk.impl_id))
     let target_desc = hir.pool.canonical_type_key(chk.target_tid)
-    let parents = DomainVec[String].with_capacity(4)
-    hir_parse_csv_names(tr.parents, parents)
-    let mut parent_index: i64 = 0
-    while parent_index < parents.len() {
-        let name = parents.index_get(parent_index)
-        let parent_id = hir_resolve_trait_id(ctx, name)
-        if !type_satisfies_trait_bound_for_impl(hir, ctx, im.def_id, chk.target_tid, parent_id) {
-            hir.diags.error("E0723", chk.span, "missing supertrait " + name + " for " + target_desc)
-        }
-        parent_index += 1
-    }
-    parents.destroy()
+    hir_validate_supertraits(hir, ctx, im, chk.target_tid, tr, HIR_NONE)
     let trait_tp_len = trait_tp_lens.get(hir_i64(chk.trait_id)) ?? hir_u32(0)
 
     let trait_args = DomainVec[u32].with_capacity(chk.trait_arg_len)
@@ -2317,6 +2366,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     span: decl.span,
                 })
                 let _old = ctx.trait_by_name.insert(tname, def_id)
+                if hir.module.pkg_name != "" {
+                    let _ = ctx.trait_by_name.insert(hir.module.pkg_name + "." + tname, def_id)
+                }
             } else if decl.kind == AST_FN_DECL {
                 let fname = arena.str_at(decl.data0)
                 let hdr = hir_i64(decl.data1)
@@ -2328,6 +2380,30 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             i += 1
         }
         fi += 1
+    }
+
+    // Resolve forward references and aliases once in the declaring file.
+    // The same qualified parent list is used locally and in package exports.
+    for ti in 0..hir.traits.len() {
+        let mut tr = hir.traits.index_get(ti)
+        if tr.is_imported || tr.parents == "" { continue }
+        let names = DomainVec[String].with_capacity(4)
+        defer names.destroy()
+        hir_parse_csv_names(tr.parents, names)
+        tr.parents = ""
+        for raw in names {
+            let lookup = ctx.resolve_import_alias(tr.span.file_id, raw)
+            let id = hir_resolve_trait_id(ctx, lookup)
+            let mut name = lookup
+            if id != HIR_NONE {
+                let pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(id)) ?? hir.module.pkg_name
+                let short = hir.pool.sym_text(hir.traits.index_get(hir_i64(id)).name_sym)
+                name = if pkg == "" { short } else { pkg + "." + short }
+            }
+            tr.parents = tr.parents + name + ","
+        }
+        let mut traits = hir.traits
+        traits.index_set(ti, tr)
     }
 
     // Pass 2: Type aliases, struct fields, enum variants, globals/consts, traits/impls, function signatures
@@ -2660,6 +2736,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let (tp_s, tp_l) = collect_type_params_into_map(arena, hir, tparams_node, tmap)
                 let v_start = hir_u32(hir.variants.len())
                 let mut v_count: u32 = 0
+                let mut next_discriminant: Option[i64] = Some(0)
                 let mut any_unique = (td.sema_flags & HIR_TSEMA_UNIQUE) != 0
                 let mut all_copy = (td.sema_flags & HIR_TSEMA_COPY) != 0 && !any_unique
                 let mut any_tparam_field = false
@@ -2670,6 +2747,15 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     let vn = arena.node(arena.extra_at(hir_u32(v_ast_start + j)))
                     if vn.kind != AST_VARIANT_DECL { j += 1; continue }
                     let vname = arena.str_at(vn.data0)
+                    let discriminant = if (vn.flags & AST_FLAG_VARIANT_DISCRIMINANT) != 0 {
+                        hir_eval_const_int(arena, ctx, vn.data1)
+                    } else { next_discriminant }
+                    if let Some(value) = discriminant {
+                        let _ = hir.attributes.insert(hir_attr_prefix(hir, td, vname) + "=discriminant", hir_fmt_i64(value))
+                        next_discriminant = if value == 9223372036854775807 { None } else { Some(value + 1) }
+                    } else {
+                        next_discriminant = None
+                    }
                     let vann = hir_parse_annotations(arena, stream_opt, vn.data3, hir)
                     hir_validate_decl_annotations(arena, ctx, vn.data3, hir, HIR_ANN_TGT_VARIANT)
 
@@ -2928,7 +3014,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     while seed_ii < hir.impls.len() {
         let sim = hir.impls.index_get(seed_ii)
         if sim.trait_sym != HIR_NONE {
-            let stname = hir.pool.sym_text(sim.trait_sym)
+            let stname = if sim.is_imported { hir.pool.sym_text(sim.trait_sym) } else {
+                ctx.resolve_import_alias(sim.span.file_id, hir.pool.sym_text(sim.trait_sym))
+            }
             let mut stid = hir.impl_trait_ids.get(hir_i64(sim.def_id)) ?? HIR_NONE
             if stid == HIR_NONE && hir_last_dot_segment(stname) != "MemManager" {
                 stid = hir_resolve_trait_id(ctx, stname)
@@ -3338,8 +3426,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     // after all local trait and function declarations are available.
     hir_hydrate_imported_impls(hir, ctx, imports, true)
     hir_rebind_imported_private_bounds(hir)
-    hir_expand_supertrait_bounds(hir, ctx, hir.type_param_bounds)
-    hir_expand_supertrait_bounds(hir, ctx, hir.impl_type_param_bounds)
+    hir_expand_parent_bounds(hir, ctx, hir.type_param_bounds, 0)
+    hir_expand_parent_bounds(hir, ctx, hir.impl_type_param_bounds, 0)
 
     // Validate all local trait impls now that every trait in the package has been collected
     let mut tci: i64 = 0

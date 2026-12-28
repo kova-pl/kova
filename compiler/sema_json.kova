@@ -14,7 +14,7 @@ import doc_tags.{
 }
 import kova_query_graph.{QueryDb}
 import kova_query_model.{HIR_DIAG_ERROR, qdb_i64}
-import kova_hir_model.{hir_attr_prefix, hir_is_synthetic_span}
+import kova_hir_model.{TypedHir, HirDerivedDeclaration, hir_attr_prefix, hir_derived_trait_name, hir_derived_origin_for_span}
 import kova_hir_pool.{HIR_NONE}
 import std.bytes.{Bytes}
 import std.collections.{HashSet, Vec}
@@ -101,6 +101,63 @@ fn sema_digest_records(reports: []DocTagReport) -> String {
         doc_tags_append_canonical_records(r, "", false, mut records)
     }
     return doc_tags_hash_canonical_records(mut records)
+}
+
+fn sema_derive_file(db: QueryDb, d: HirDerivedDeclaration, fallback: String) -> String {
+    let i = builtin.to[i64](d.request_span.file_id)
+    return if i < db.files.len() { db.files.index_get(i).path } else { fallback }
+}
+
+// The compatibility method view and the live query view share the exact
+// registered impl range. Never enumerate specializations or imported copies.
+pub fn sema_emit_derived(mut json: JsonBuilder, hir: TypedHir, d: HirDerivedDeclaration,
+                          file: String, method: String, include_private: bool) {
+    let td = hir.types.index_get(qdb_i64(hir.pool.type_row(d.owner_type_id).def_id))
+    if !include_private && !td.is_pub { return }
+    let recipes = hir.attributes.get(hir_attr_prefix(hir, td, "") + "=derive_recipes") ?? ""
+    json.begin_object()
+    if method != "" {
+        json.field_str("name", method)
+        json.field_str("trait", hir.pool.sym_text(hir.impls.index_get(qdb_i64(d.impl_id)).trait_sym))
+    } else {
+        json.field_str("kind", "impl")
+        json.field_str("trait", hir_derived_trait_name(hir, d))
+        json.begin_field_array("methods")
+        for i in 0..qdb_i64(d.method_len) {
+            let id = hir.extra_u32.index_get(qdb_i64(d.method_start) + i)
+            let f = hir.funcs.index_get(qdb_i64(id))
+            if include_private || f.is_pub { json.elem_str(hir.pool.sym_text(f.name_sym)) }
+        }
+        json.end_array()
+        if include_private {
+            json.begin_field_array("members")
+            for i in 0..qdb_i64(d.member_origin_len) {
+                let m = hir.derived_member_origins.index_get(qdb_i64(d.member_origin_start) + i)
+                json.begin_object()
+                if m.variant_sym != HIR_NONE { json.field_str("variant", hir.pool.sym_text(m.variant_sym)) }
+                json.field_str("name", hir.pool.sym_text(m.member_sym))
+                json.field_i64("index", qdb_i64(m.member_index))
+                json.field_i64("line", qdb_i64(m.source_span.line))
+                json.field_i64("column", builtin.to[i64](m.source_span.col))
+                json.end_object()
+            }
+            json.end_array()
+        }
+    }
+    json.field_str("recipe", hir.pool.sym_text(d.recipe_sym))
+    json.field_str("owner", hir.pool.canonical_type_key(td.type_id))
+    json.field_str("owner_visibility", if td.is_pub { "public" } else { "private" })
+    json.field_str("requested_recipes", recipes)
+    json.field_str("file", file)
+    json.field_i64("line", qdb_i64(d.request_span.line))
+    json.field_i64("column", builtin.to[i64](d.request_span.col))
+    json.field_i64("target_line", qdb_i64(d.target_span.line))
+    json.begin_field_array("read_set")
+    json.elem_str("target declaration and type parameters")
+    json.elem_str("field and variant types, defaults and metadata")
+    json.elem_str("recipe and resolved declaration signatures")
+    json.end_array()
+    json.end_object()
 }
 
 pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) -> String {
@@ -262,32 +319,19 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
     json.end_array()
     json.end_object()
 
-    if he.has_hir && he.hir.synthetic_span_origins.len() > 0 {
+    if he.has_hir && he.hir.derived_declarations.len() > 0 {
+        json.begin_field_array("derived_impls")
+        for d in he.hir.derived_declarations {
+            sema_emit_derived(mut json, he.hir, d, sema_derive_file(db, d, input), "", true)
+        }
+        json.end_array()
         json.begin_field_array("derived_declarations")
-        for f in he.hir.funcs {
-            if f.impl_id == HIR_NONE || f.owner_type_id == HIR_NONE || f.is_imported ||
-               !hir_is_synthetic_span(f.span) { continue }
-            let row = he.hir.pool.type_row(f.owner_type_id)
-            if row.def_id == HIR_NONE { continue }
-            let td = he.hir.types.index_get(qdb_i64(row.def_id))
-            let Some(recipes) = he.hir.attributes.get(hir_attr_prefix(he.hir, td, "") + "=derive_recipes") else { continue }
-            let Some(origin) = he.hir.resolve_synthetic_origin(f.span) else { continue }
-            let origin_file = builtin.to[i64](origin.file_id)
-            let im = he.hir.impls.index_get(qdb_i64(f.impl_id))
-            json.begin_object()
-            json.field_str("name", he.hir.pool.sym_text(f.name_sym))
-            json.field_str("owner", he.hir.pool.canonical_type_key(td.type_id))
-            json.field_str("owner_visibility", if td.is_pub { "public" } else { "private" })
-            json.field_str("trait", he.hir.pool.sym_text(im.trait_sym))
-            json.field_str("requested_recipes", recipes)
-            json.field_str("file", if origin_file < db.files.len() { db.files.index_get(origin_file).path } else { input })
-            json.field_i64("line", builtin.to[i64](origin.line))
-            json.begin_field_array("read_set")
-            json.elem_str("target declaration and type parameters")
-            json.elem_str("field and variant types, defaults and metadata")
-            json.elem_str("recipe and resolved declaration signatures")
-            json.end_array()
-            json.end_object()
+        for d in he.hir.derived_declarations {
+            for i in 0..qdb_i64(d.method_len) {
+                let id = he.hir.extra_u32.index_get(qdb_i64(d.method_start) + i)
+                let f = he.hir.funcs.index_get(qdb_i64(id))
+                sema_emit_derived(mut json, he.hir, d, sema_derive_file(db, d, input), he.hir.pool.sym_text(f.name_sym), true)
+            }
         }
         json.end_array()
     }
@@ -299,10 +343,11 @@ pub fn sema_json_emit_entry(db: QueryDb, graph: QbuildGraphInfo, input: String) 
         while di < he.hir.diags.items.len() {
             let d = he.hir.diags.items.index_get(di)
             let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
-            let dfid = builtin.to[i64](d.span.file_id)
+            let at = hir_derived_origin_for_span(he.hir, d.span) ?? d.span
+            let dfid = builtin.to[i64](at.file_id)
             let dfile = if dfid >= 0 && dfid < db.files.len() { db.files.index_get(dfid).path } else { input }
-            let dline = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
-            let dcol = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
+            let dline = if builtin.to[i64](at.line) > 0 { builtin.to[i64](at.line) } else { 1 }
+            let dcol = if builtin.to[i64](at.col) > 0 { builtin.to[i64](at.col) } else { 1 }
             json.begin_object()
             json.field_str("code", d.code)
             json.field_str("severity", sev)

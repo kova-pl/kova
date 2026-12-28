@@ -458,6 +458,7 @@ foreach(_suite IN ITEMS
     kov1794_const_match
     kov2035_numeric_typing
     kov2036_numeric_conversions
+    kov2140_vec_clone_bounds
     kov2039_strict_numeric
     kov1796_sync_hof_recursion
     obs_export_lifecycle_and_redaction
@@ -883,6 +884,20 @@ set_tests_properties(kova_kov1907_concurrent_retry_shrink PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;PYTHONUTF8=1"
     TIMEOUT 240)
+
+add_test(NAME kova_derive_expansion_provenance
+    COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/kov2057/provenance.py"
+        "${_keel_public_exe}")
+set_tests_properties(kova_derive_expansion_provenance PROPERTIES
+    TIMEOUT 300 ENVIRONMENT "${_keel_depfile_test_environment}")
+
+add_test(NAME kova_kov2049_text_view_borrow
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov2049_text_view_borrow.py")
+set_tests_properties(kova_kov2049_text_view_borrow PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+    TIMEOUT 300)
 
 add_test(NAME kova_verify_z3_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_kova_verify_z3.py)

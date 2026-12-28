@@ -51,7 +51,7 @@ fn json_write_elem[T](val: T, mut builder: JsonBuilder) -> void {
             builder.begin_array()
             let mut i: i64 = 0
             while i < val.len() {
-                json_write_elem[k.Element](val.index_get(i), mut builder)
+                json_write_elem[k.Element](val.as_slice()[i], mut builder)
                 i += 1
             }
             builder.end_array()
@@ -93,7 +93,7 @@ fn json_write_field[T](val: T, key: String, mut builder: JsonBuilder) -> void {
             builder.begin_field_array(key)
             let mut i: i64 = 0
             while i < val.len() {
-                json_write_elem[k.Element](val.index_get(i), mut builder)
+                json_write_elem[k.Element](val.as_slice()[i], mut builder)
                 i += 1
             }
             builder.end_array()
@@ -196,6 +196,23 @@ pub fn derive_json_to_string[T](val: T) -> String {
     return builder.finish()
 }
 
+fn json_member_matches[T](key: String) -> i64 {
+    let mut matches: i64 = 0
+    comptime for f in meta.fields[T]() {
+        comptime if !f.attr_bool("json", "skip") && !f.attr_bool("json", "skip_deserializing") {
+            comptime if f.flatten && !f.sensitive {
+                matches += json_member_matches[f.Type](key)
+            } else {
+                let alias = f.attr_str("json", "alias") ?? ""
+                if key == f.wire_name || (alias != "" && key == alias) || alias_matches(f.aliases_json, key) {
+                    matches += 1
+                }
+            }
+        }
+    }
+    return matches
+}
+
 fn json_decode_struct_from_members[T](members: []JsonMember) -> Result[T, JsonDecodeErr] {
     let mut out = meta.builder[T]()
     comptime for f in meta.fields[T]() {
@@ -208,10 +225,9 @@ fn json_decode_struct_from_members[T](members: []JsonMember) -> Result[T, JsonDe
                 let single_alias = f.attr_str("json", "alias") ?? ""
                 let mut i: i64 = 0
                 while i < members.len() {
-                    let item = members[i]
-                    if item.key == f.wire_name || (single_alias != "" && item.key == single_alias) || alias_matches(f.aliases_json, item.key) {
+                    if members[i].key == f.wire_name || (single_alias != "" && members[i].key == single_alias) || alias_matches(f.aliases_json, members[i].key) {
                         if !found.is_none() { return Err(JsonDecodeErr.InvalidSyntax) }
-                        found = Some(item.raw)
+                        found = Some(members[i].raw)
                     }
                     i += 1
                 }
@@ -303,6 +319,9 @@ pub fn derive_json_decode[T](cursor: JsonCursor) -> Result[T, JsonDecodeErr] {
         } else comptime if meta.kind[T]() == TypeKind.Struct {
             let members = json_read_object_members(cursor)?
             defer members.drop()
+            for i in 0..members.len() {
+                if json_member_matches[T](members[i].key) != 1 { return Err(JsonDecodeErr.TypeMismatch) }
+            }
             return json_decode_struct_from_members[T](members.as_slice())
         } else comptime if meta.is_unit_only_enum[T]() {
             let mut tag = ""
