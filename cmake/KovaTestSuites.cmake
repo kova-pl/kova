@@ -1876,6 +1876,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_emit_analysis_closures_and_filter
         kova_fact_wire_find_item
         kova_verify_g1_enum_termination_ghost
+        kova_pack2_default_uninit
+        kova_pack2_numeric_signoff
+        kova_pack2_openness_patterns
+        kova_pack2_text_signoff
+        kova_pack2_traits_collections
     )
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)

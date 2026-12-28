@@ -937,6 +937,21 @@ set_tests_properties(kova_p1_66_joint_acceptance PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_ACCEPTANCE_DELTA=${CMAKE_CURRENT_BINARY_DIR}/p1_66_delta.json"
     TIMEOUT 300)
 
+foreach(_pack2_suite IN ITEMS
+    default_uninit
+    numeric_signoff
+    openness_patterns
+    text_signoff
+    traits_collections)
+    add_test(NAME kova_pack2_${_pack2_suite}
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v
+            tests/cli/test_pack2_${_pack2_suite}.py)
+    set_tests_properties(kova_pack2_${_pack2_suite} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};PYTHONPATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/cli"
+        TIMEOUT 300)
+endforeach()
+
 add_test(NAME kova_shared_evidence_interop_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_shared_evidence_interop.py)
 set_tests_properties(kova_shared_evidence_interop_tests PROPERTIES
