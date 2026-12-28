@@ -114,6 +114,12 @@ fn good() -> fn() -> u8 {
     return move || byte
 }""")
 
+    def test_forwarded_cleanup_callback(self):
+        self.check("""import std.collections
+fn clear(mut items: HashSet[i64], cleanup: fn(i64) -> void) {
+    items.clear_with(|value| { cleanup(value) })
+}""")
+
     def test_owned_clone(self):
         self.check(HEADER + """fn good() {
     let mut src = Vec[u8].new()

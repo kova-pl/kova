@@ -2633,7 +2633,7 @@ fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: Loc
 }
 
 fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan) -> void {
-    if check_closure_escape(hir, bs, val_e, span, "return") { return }
+    if check_closure_escape(hir, bs, val_e, span, "return", false) { return }
     let owners = DomainVec[LocalId].with_capacity(4)
     defer owners.destroy()
     collect_expr_loan_owners(hir, bs, val_e, false, true, owners, 0)
@@ -2678,7 +2678,7 @@ fn capture_contains_borrow(hir: TypedHir, cap: HirCapture) -> bool {
     return cap.place_len == 0
 }
 
-fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan, action: String) -> bool {
+fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: AstSpan, action: String, views_only: bool) -> bool {
     let cids = DomainVec[u32].with_capacity(4)
     defer cids.destroy()
     collect_closure_ids_for_expr_b(hir, bs, val_e, cids, 0)
@@ -2696,7 +2696,10 @@ fn check_closure_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, span: Ast
                         " closure that captures a borrowed slice or reference from `" + hir.pool.sym_text(cap.name_sym) + "` for use beyond its source lifetime")
                     return true
                 }
-                if !cap.by_move {
+                if !cap.by_move && type_may_hold_callable(hir, cap.type_id) {
+                    collect_callback_links(bs.own_states.callbacks, cap.local_id, cids)
+                }
+                if !views_only && !cap.by_move {
                     let qualifier = if cap.is_unique { "non-Copy " } else { "" }
                     hir.diags.error("E0713", span, "cannot " + action + " closure that borrows " + qualifier +
                         "`" + hir.pool.sym_text(cap.name_sym) + "`; capture it explicitly with `move` or keep it within the enclosing scope")
@@ -3969,14 +3972,17 @@ fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i
     let arg_ty = hir.exprs.index_get(hir_i64(arg)).type_id
     if !hir_type_can_hide_callback(hir, arg_ty) { return }
     if call_is_task_spawn(hir, call, name) {
-        check_closure_escape(hir, bs, arg, call.span, "spawn task with")
+        check_closure_escape(hir, bs, arg, call.span, "spawn task with", false)
         return
     }
     if callback_is_scoped(hir, call, idx) { return }
     let mut retains = hir_type_can_hide_callback(hir, call.type_id)
+    // A possible writeback is evidence for retaining a view, not proof
+    // of an ownership transfer of an ordinary synchronous callback.
+    let mut writes_view = false
     if idx > 0 && call.kind == HIR_EXPR_METHOD_CALL && call_receiver_is_mut_self(hir, call) &&
        call_may_retain_view_arg(hir, call, name, idx, 0) {
-        retains = true
+        writes_view = true
     }
     // A free function can write through any mutable argument, regardless
     // of the position of the callback in its signature.
@@ -3988,7 +3994,7 @@ fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i
             let place = hir.exprs.index_get(hir_i64(target))
             if (place.flags & HIR_EFLAG_MUT_ARG) != 0 && hir_type_can_hide_callback(hir, place.type_id) &&
                call_may_retain_view_arg(hir, call, name, idx, dest) {
-                retains = true
+                writes_view = true
                 break
             }
         }
@@ -4005,7 +4011,9 @@ fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i
         retains = true
     }
     if retains || str_eq(name, "$spawn") || str_eq(name, "spawn") || contains(name, ".spawn") {
-        check_closure_escape(hir, bs, arg, call.span, "transfer")
+        check_closure_escape(hir, bs, arg, call.span, "transfer", false)
+    } else if writes_view {
+        check_closure_escape(hir, bs, arg, call.span, "transfer", true)
     }
 }
 
@@ -7344,7 +7352,7 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
     if is_capture_destination(hir, bs, lhs_root) || lhs.kind == HIR_EXPR_GLOBAL ||
        lhs.kind == HIR_EXPR_UNARY || (lhs.kind != HIR_EXPR_LOCAL &&
        (lhs_root == HIR_NONE || bs.is_borrowed_param(lhs_root))) {
-        check_closure_escape(hir, bs, rhs_e, st.span, "store")
+        check_closure_escape(hir, bs, rhs_e, st.span, "store", false)
     }
     if lhs_root != HIR_NONE {
         record_callback_assignment(hir, bs, lhs_root, rhs_e, lhs.kind == HIR_EXPR_LOCAL)
