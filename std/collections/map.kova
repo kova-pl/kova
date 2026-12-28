@@ -359,6 +359,7 @@ impl[K: HashKey, V] HashMap[K, V] {
             observer.reject(CollectionResourceOp.AllocationRejected)
             return Err(kind)
         }
+        map_store_header(self.header, rebuilt)
         observer.complete(CollectionResourceOp.Rehash, started)
         return Ok(rebuilt)
     }
@@ -381,8 +382,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         let state = map_load_header(self.header)
         let needed = map_buckets_for_items(state.length)?
         let capacity = if needed > state.capacity { needed } else { state.capacity }
-        let rebuilt = self.rehash_observed_state(state, capacity, observer)?
-        map_store_header(self.header, rebuilt)
+        let _ = self.rehash_observed_state(state, capacity, observer)?
         return Ok(void)
     }
 
@@ -457,24 +457,32 @@ impl[K: HashKey, V] HashMap[K, V] {
             return Err(CollectionErrorKind.BudgetExceeded)
         }
         let started = observer.begin()
-        let mut slots = state.slots
+        let old_slots = state.slots
+        let mut slots = old_slots
+        let mut guard: [4]u64 = [0; 4]
+        let node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
         if replace {
             slots = unsafe { keel_typed_buf_create_owned(width, builtin.align_of[MapSlot](), buckets) }
             if slots == 0 {
                 observer.reject(CollectionResourceOp.AllocationRejected)
                 return Err(CollectionErrorKind.AllocationFailed)
             }
+            // A sink can trap even on rejection. Keep the replacement owned
+            // by the isolation cleanup stack until the header takes it.
+            let cleanup: extern "C" fn(usize, i32) = |address: usize, reason: i32| {
+                unsafe { keel_typed_buf_destroy(*ptr.from_addr[*const i64](address)) }
+            }
+            unsafe { keel_cleanup_register_owned(node, cleanup, builtin.addr(builtin.stack_addr(slots))) }
         }
         reserve_observed_storage(state.entries, items, stride, observer) catch kind {
-            if replace { unsafe { keel_typed_buf_destroy(slots) } }
+            if replace { unsafe { keel_cleanup_remove(node); keel_typed_buf_destroy(slots) } }
             return Err(kind)
         }
-        if replace {
-            unsafe { keel_typed_buf_destroy(state.slots) }
+        if replace || rebuild || buckets > state.capacity {
             state.slots = slots
-        }
-        if rebuild || buckets > state.capacity {
             state = self.rebuild_slots(state, buckets)
+            map_store_header(self.header, state)
+            if replace { unsafe { keel_cleanup_remove(node); keel_typed_buf_destroy(old_slots) } }
             observer.complete(CollectionResourceOp.Rehash, started)
         }
         return Ok(state)
@@ -561,6 +569,7 @@ impl[K: HashKey, V] HashMap[K, V] {
                 assert_eq(0, 1)
                 state
             }
+            map_store_header(self.header, state)
             bucket = self.probe(state, key, hash)
             dense = map_read_slot(state.slots, bucket)
         }
