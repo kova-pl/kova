@@ -247,7 +247,7 @@ set_tests_properties(kova_kov2091_positional_calls_cli PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 300)
 
-foreach(_case IN ITEMS transfer)
+foreach(_case IN ITEMS transfer suspend)
     add_test(NAME kova_kov2092_${_case}
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/kov2092/test_parity.py"
                 "${_keel_public_exe}" "${_case}")
