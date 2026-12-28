@@ -36,6 +36,7 @@ import stage1.verify.hir_to_smt.{
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
 import stage1.verify.verify_receipt.{
+    FrameworkEvidence, empty_framework_evidence, write_framework_fields, framework_digest, format_framework_text,
     ParsedVerifyReceipt, VERIFY_RECEIPT_SCHEMA, VERIFY_VERIFIER_VERSION,
     VerifyIdentity, VerifyInvalidation, VerifyLiveCounts,
     verify_axiom_definition_digest, verify_check_cached_axioms,
@@ -43,7 +44,7 @@ import stage1.verify.verify_receipt.{
     verify_compute_receipt_digest, verify_compute_tcb_evidence_digest,
     verify_fmt_debug_guard_line, verify_fmt_target_line,
     verify_fmt_tcb_axiom_line, verify_fmt_tcb_tep_line,
-    verify_parse_receipt_json, verify_write_shared_receipt_fields,
+    verify_parse_receipt_json, verify_parse_receipt_json_for_check, verify_write_shared_receipt_fields,
 }
 import stage1.verify.z3_runner.{
     CounterexampleBinding,
@@ -139,6 +140,7 @@ pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
 }
 
 pub struct VerifyOptions {
+    pub revoked_rules: DomainVec[String],
     pub json_output: bool,
     pub output_format: String,
     pub emit_smt2_dir: String,
@@ -308,6 +310,7 @@ impl VerifyGoalReport {
 }
 
 pub struct VerifyReport {
+    pub framework: FrameworkEvidence,
     pub exit_code: i64,
     pub solver_resolved: String,
     pub solver_version: String,
@@ -323,6 +326,10 @@ pub struct VerifyReport {
     pub goals_unsupported: i64,
     pub goals_emitted: i64,
     pub goals_infra_error: i64,
+    pub g2_obligations_count: i64,
+    pub g2_obligations_proven: i64,
+    pub g2_obligations_violated: i64,
+    pub g2_obligations_digest: String,
     pub builtin_assume_count: i64,
     pub replay_confirmed: i64,
     pub replay_diverged: i64,
@@ -360,6 +367,7 @@ pub struct VerifyReport {
 impl VerifyReport {
     pub fn new() -> VerifyReport {
         return VerifyReport {
+            framework: empty_framework_evidence(),
             exit_code: VERIFY_EXIT_OK,
             solver_resolved: "",
             solver_version: "none",
@@ -375,6 +383,10 @@ impl VerifyReport {
             goals_unsupported: 0,
             goals_emitted: 0,
             goals_infra_error: 0,
+            g2_obligations_count: 0,
+            g2_obligations_proven: 0,
+            g2_obligations_violated: 0,
+            g2_obligations_digest: "",
             builtin_assume_count: 0,
             replay_confirmed: 0,
             replay_diverged: 0,
@@ -973,13 +985,18 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract], graph: S
             }
 
             let zres = z3_run_smt2(report.solver_resolved, g.smt2, g.value_smt2, g.params, timeout_ms)
+            // A satisfying entry model witnesses consistency, never a counterexample.
             // A failing safety check traps before any result is returned.
-            let ce_copy = clone_ce(zres.counterexample, g.kind != "safety")
-            let st_code = zres.status
+            let premise = g.kind == "premise_consistency"
+            let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample, g.kind != "safety") }
+            let contradictory = premise && zres.status == VERIFY_STATUS_PROVED
+            let st_code = if contradictory { VERIFY_STATUS_FAILED }
+                else if premise && zres.status == VERIFY_STATUS_FAILED { VERIFY_STATUS_PROVED }
+                else { zres.status }
             let raw_v = zres.raw_verdict
             let raw_out = zres.raw_output
             let el_ms = zres.elapsed_ms
-            let emsg = zres.error_msg
+            let emsg = if contradictory { "contradictory_premise: vacuous proof rejected" } else { zres.error_msg }
             zres.destroy()
 
             let mut g_verdict = "unknown"
@@ -1160,7 +1177,7 @@ pub fn verify_finalize_report(
     if opts.check_receipt_path != "" {
         let raw_opt = read_file(opts.check_receipt_path)
         if let Ok(raw) = raw_opt {
-            let parsed_res = verify_parse_receipt_json(raw)
+            let parsed_res = verify_parse_receipt_json_for_check(raw)
             if let Ok(cached) = parsed_res {
                 if report.error_message != "" {
                     // Even if removing a depended axiom caused a compile error, pinpoint affected targets!
@@ -1168,6 +1185,7 @@ pub fn verify_finalize_report(
                     cached.destroy()
                 } else {
                     let live = VerifyLiveCounts {
+                        goals_failed: report.goals_failed, revoked_rules: opts.revoked_rules,
                         functions_checked: report.functions_checked,
                         goals_total: report.goals_total,
                         goals_unsupported: report.goals_unsupported,
@@ -1242,6 +1260,10 @@ fn verify_trust_mode_and_classification(report: VerifyReport, verdict: i64) -> (
 }
 
 pub fn verify_format_human(report: VerifyReport) -> String {
+    return verify_solver_text(report) + format_framework_text(report.framework)
+}
+
+fn verify_solver_text(report: VerifyReport) -> String {
     let verdict = verify_compute_verdict(report)
     let vname = verify_verdict_name(verdict)
     if report.error_message != "" {
@@ -1508,6 +1530,10 @@ fn verify_write_tcb_and_evidence(mut jb: JsonBuilder, report: VerifyReport) -> v
     jb.field_i64("goals_unknown", report.goals_unknown)
     jb.field_i64("goals_unsupported", report.goals_unsupported)
     jb.field_i64("goals_emitted", report.goals_emitted)
+    jb.field_i64("g2_obligations_count", report.g2_obligations_count)
+    jb.field_i64("g2_obligations_proven", report.g2_obligations_proven)
+    jb.field_i64("g2_obligations_violated", report.g2_obligations_violated)
+    jb.field_str("g2_obligations_digest", report.g2_obligations_digest)
     jb.field_i64("mode_a_targets", mode_a_cnt)
     jb.field_i64("mode_b_targets", mode_b_cnt)
     jb.field_i64("unverified_targets", unverified_cnt)
@@ -1607,6 +1633,10 @@ fn verify_write_summary_and_audits(mut jb: JsonBuilder, report: VerifyReport) ->
     jb.field_i64("goals_unsupported", report.goals_unsupported)
     jb.field_i64("goals_emitted", report.goals_emitted)
     jb.field_i64("goals_infra_error", report.goals_infra_error)
+    jb.field_i64("g2_obligations_count", report.g2_obligations_count)
+    jb.field_i64("g2_obligations_proven", report.g2_obligations_proven)
+    jb.field_i64("g2_obligations_violated", report.g2_obligations_violated)
+    jb.field_str("g2_obligations_digest", report.g2_obligations_digest)
     jb.field_i64("skipped_targets", report.skipped_targets.len())
     jb.field_i64("trusted_premise_count", report.trusted_premises.len())
     jb.field_i64("builtin_assume_count", report.builtin_assume_count)
@@ -1811,6 +1841,8 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", "kova.verify.v1")
+    write_framework_fields(jb, report.framework)
+    jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)
     jb.field_str("solver", report.solver_resolved)
     jb.field_str("solver_version", report.solver_version)
@@ -2044,6 +2076,10 @@ fn verify_agent_page(report: VerifyReport, verdict: i64, elide: bool) -> String 
     jb.field_i64("goals_unsupported", report.goals_unsupported)
     jb.field_i64("goals_emitted", report.goals_emitted)
     jb.field_i64("goals_infra_error", report.goals_infra_error)
+    jb.field_i64("g2_obligations_count", report.g2_obligations_count)
+    jb.field_i64("g2_obligations_proven", report.g2_obligations_proven)
+    jb.field_i64("g2_obligations_violated", report.g2_obligations_violated)
+    jb.field_str("g2_obligations_digest", report.g2_obligations_digest)
     jb.field_i64("skipped_targets", report.skipped_targets.len())
     jb.field_i64("trusted_premise_count", report.trusted_premises.len())
     jb.field_i64("builtin_assume_count", report.builtin_assume_count)
@@ -2156,6 +2192,8 @@ pub fn verify_format_receipt_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", VERIFY_RECEIPT_SCHEMA)
+    write_framework_fields(jb, report.framework)
+    jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)
     jb.field_str("solver", report.solver_resolved)
     jb.field_str("solver_version", report.solver_version)

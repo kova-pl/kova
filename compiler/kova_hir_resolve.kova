@@ -3,6 +3,7 @@
 //! Zero global state; zero KIR / legacy `state_core` / `state_types` imports.
 package kova_stage1
 
+import stage1.hir_facts.fact_contract.{FACT_CLONE_NONE, FACT_CLONE_DERIVED, FACT_CLONE_CONDITIONAL, FACT_CLONE_UNCONDITIONAL}
 import runtime_abi
 import kinds
 import kova_syntax_arena
@@ -3561,6 +3562,47 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
 
 // ── Extract `PkgExports` & Compute Red-Green `exports_digest: u64` ────────────
 
+pub fn hdrv_clone_kind_and_bounds(hir: TypedHir, target_tid: TypeId) -> (i64, String) {
+    let mut kind: i64 = FACT_CLONE_NONE
+    let mut bounds = ""
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        i += 1
+        if im.trait_sym == HIR_NONE { continue }
+        let tname = hir.pool.sym_text(im.trait_sym)
+        if !str_eq(tname, "Clone") && !str_eq(hir_last_dot_segment(tname), "Clone") { continue }
+        if im.target_type_id != target_tid { continue }
+        if hir.pool.type_row(im.target_type_id).kind == HIR_TY_STRUCT ||
+           hir.pool.type_row(im.target_type_id).kind == HIR_TY_ENUM {
+            let target_row = hir.pool.type_row(im.target_type_id)
+            let target_def = hir.pool.type_row(target_tid)
+            if target_row.def_id != target_def.def_id { continue }
+        }
+        kind = FACT_CLONE_UNCONDITIONAL
+        let mut b: i64 = 0
+        while b < hir.impl_type_param_bounds.len() {
+            let bound = hir.impl_type_param_bounds.index_get(b)
+            if bound.owner_fn_id == im.def_id {
+                if bounds != "" { bounds = bounds + "," }
+                bounds = bounds + hir_fmt_u32(bound.param_idx) + ":" + hir_format_bound_trait_with_args(hir, bound)
+                kind = FACT_CLONE_CONDITIONAL
+            }
+            b += 1
+        }
+        if kind == FACT_CLONE_UNCONDITIONAL &&
+           (hir.impl_type_param_lens.get(hir_i64(im.def_id)) ?? 0) > 0 {
+            kind = FACT_CLONE_CONDITIONAL
+        }
+        if kind == FACT_CLONE_UNCONDITIONAL &&
+           (hir_is_derive_impl_placeholder(hir, im) || (hir.attributes.get("$derive$" + hir_fmt_u32(im.def_id)) ?? "") == "Clone" ||
+            (hir.attributes.get("$derive_clone$" + hir_fmt_u32(im.def_id)) ?? "") == "true") {
+            kind = FACT_CLONE_DERIVED
+        }
+    }
+    return (kind, bounds)
+}
+
 pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     hir_disambiguate_colliding_method_links(hir)
     hir.exports.destroy()
@@ -3638,6 +3680,16 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                     exp.str_pool.push(hir.pool.canonical_type_key(head))
                 }
             }
+            let (clone_kind, bounds) = hdrv_clone_kind_and_bounds(hir, td.type_id)
+            let mut own = fnv_mix_str(0xcbf29ce484222325, bounds)
+            own = fnv_mix_u64(own, builtin.bitcast[u64](clone_kind))
+            own = fnv_mix_u64(own, hir_u64(hir_copy_capability(hir, td.type_id)))
+            if hir_type_has_explicit_drop(hir, td.type_id) { own = fnv_mix_str(own, "Drop") }
+            let mut origin = td
+            if td.kind == 255 {
+                let id = hir.pool.type_row(td.type_id).def_id
+                if id != HIR_NONE && hir_i64(id) < hir.types.len() { origin = hir.types.index_get(hir_i64(id)) }
+            }
             exp.types.push(ExportedType {
                 pkg_name: hir.module.pkg_name,
                 name: hir.pool.sym_text(td.name_sym),
@@ -3652,6 +3704,10 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 variant_len: td.variant_len,
                 checked_head_start: checked_head_start,
                 checked_head_len: hir_u32(exp.str_pool.len()) - checked_head_start,
+                tparam_value_mask: (hir.pool.tparam_value_masks.get(hir_i64(td.type_id)) ?? 0),
+                ownership_digest: own,
+                defining_pkg: hir.pool.sym_text(origin.pkg_sym),
+                defining_sym: hir.pool.sym_text(origin.name_sym),
             })
         }
         i += 1
@@ -3866,6 +3922,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     // 6. Export `pub`-reachable shared monomorphizations (`share-generics`)
     hir_collect_pub_reachable_shared_monos(hir, exp.shared_monos)
 
+    exp.ownership_digest = exp.compute_ownership_digest()
     let digest = exp.compute_digest()
     exp.exports_digest = digest
     hir.exports = exp
