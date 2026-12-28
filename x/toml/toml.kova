@@ -8,6 +8,7 @@ import x.config_core.{ConfigLayer, ConfigValue, config_bind_file, config_wire_js
 import x.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
 import std.fmt.{fmt_bool, fmt_i64}
 import std.bytes.{Bytes}
+import std.text.{byte_slice}
 
 fn toml_buf_push_byte(mut buf: Bytes, value: i64) -> void {
     buf.push_byte(builtin.truncate[u8](value)) catch {
@@ -506,11 +507,12 @@ impl TomlDoc {
     pub fn get_path(self, dotted: String) -> Option[TomlValue] {
         let mut current = TomlValue.Table(self.root)
         let mut start = 0
-        let n = dotted.len()
+        let db = dotted.as_bytes()
+        let n = db.len()
         while start <= n {
             let mut end = start
-            while end < n && dotted[end] != 46 { end += 1 }
-            let seg = dotted[start..end]
+            while end < n && db[end] != 46 { end += 1 }
+            let seg = byte_slice(dotted, start, end)
             match current {
                 .Table(tbl) => {
                     let Some(value) = tbl.get(seg) else { return None }
@@ -601,7 +603,7 @@ impl TomlScan {
     @no_alloc
     @no_suspend
     fn skip_hspace(mut self, text: String) -> void {
-        while self.pos < text.len() && toml_ws(text[self.pos]) {
+        while self.pos < text.len() && toml_ws(text.as_bytes()[self.pos]) {
             self.pos += 1
             self.col += 1
         }
@@ -611,14 +613,14 @@ impl TomlScan {
     @no_alloc
     @no_suspend
     fn skip_comment(mut self, text: String) -> Result[void, TomlError] {
-        if self.pos < text.len() && text[self.pos] == 35 {
+        if self.pos < text.len() && text.as_bytes()[self.pos] == 35 {
             self.pos += 1
             self.col += 1
             while self.pos < text.len() {
-                let b = text[self.pos]
+                let b = text.as_bytes()[self.pos]
                 if b == 10 { break }
                 if b == 13 {
-                    if self.pos + 1 < text.len() && text[self.pos + 1] == 10 {
+                    if self.pos + 1 < text.len() && text.as_bytes()[self.pos + 1] == 10 {
                         break
                     }
                     return Err(toml_err(TomlErrKind.InvalidControlChar, self.pos, self.pos + 1,
@@ -641,7 +643,7 @@ impl TomlScan {
     fn skip_ws_comments_newlines(mut self, text: String) -> Result[void, TomlError] {
         let n = text.len()
         while self.pos < n {
-            let b = text[self.pos]
+            let b = text.as_bytes()[self.pos]
             if toml_ws(b) {
                 self.pos += 1
                 self.col += 1
@@ -658,7 +660,7 @@ impl TomlScan {
                 continue
             }
             if b == 13 {
-                if self.pos + 1 < n && text[self.pos + 1] == 10 {
+                if self.pos + 1 < n && text.as_bytes()[self.pos + 1] == 10 {
                     self.pos += 2
                     self.line += 1
                     self.col = 1
@@ -679,14 +681,14 @@ impl TomlScan {
         self.skip_hspace(text)
         self.skip_comment(text)?
         if self.pos >= text.len() { return Ok(void) }
-        let b = text[self.pos]
+        let b = text.as_bytes()[self.pos]
         if b == 10 {
             self.pos += 1
             self.line += 1
             self.col = 1
             return Ok(void)
         }
-        if b == 13 && self.pos + 1 < text.len() && text[self.pos + 1] == 10 {
+        if b == 13 && self.pos + 1 < text.len() && text.as_bytes()[self.pos + 1] == 10 {
             self.pos += 2
             self.line += 1
             self.col = 1
@@ -711,7 +713,7 @@ fn toml_parse_unicode_escape(text: String, mut scan: TomlScan, digits: i64, mut 
     let mut code: i64 = 0
     let mut i = 0
     while i < digits {
-        let hv = toml_hex_val(text[scan.pos + i])
+        let hv = toml_hex_val(text.as_bytes()[scan.pos + i])
         if hv < 0 {
             return Err(toml_err(TomlErrKind.InvalidUnicodeScalar, esc_start, scan.pos + i + 1,
                 esc_line, esc_col, "non-hex digit in TOML Unicode escape"))
@@ -736,14 +738,14 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
     let open_col = scan.col
 
     // Multi-line basic string `"""..."""`.
-    if scan.pos + 2 < n && text[scan.pos + 1] == 34 && text[scan.pos + 2] == 34 {
+    if scan.pos + 2 < n && text.as_bytes()[scan.pos + 1] == 34 && text.as_bytes()[scan.pos + 2] == 34 {
         scan.pos += 3
         scan.col += 3
-        if scan.pos < n && text[scan.pos] == 10 {
+        if scan.pos < n && text.as_bytes()[scan.pos] == 10 {
             scan.pos += 1
             scan.line += 1
             scan.col = 1
-        } else if scan.pos + 1 < n && text[scan.pos] == 13 && text[scan.pos + 1] == 10 {
+        } else if scan.pos + 1 < n && text.as_bytes()[scan.pos] == 13 && text.as_bytes()[scan.pos + 1] == 10 {
             scan.pos += 2
             scan.line += 1
             scan.col = 1
@@ -752,10 +754,10 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
         defer { buf.drop() }
 
         while scan.pos < n {
-            let b = text[scan.pos]
+            let b = text.as_bytes()[scan.pos]
             if b == 34 {
                 let mut quotes = 0
-                while scan.pos + quotes < n && text[scan.pos + quotes] == 34 && quotes < 6 {
+                while scan.pos + quotes < n && text.as_bytes()[scan.pos + quotes] == 34 && quotes < 6 {
                     quotes += 1
                 }
                 if quotes >= 6 {
@@ -791,12 +793,12 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
                 }
                 // Line-ending backslash trims trailing spaces/tabs + newline + all subsequent whitespace/newlines.
                 let mut look = scan.pos
-                while look < n && toml_ws(text[look]) { look += 1 }
-                if look < n && (text[look] == 10 ||
-                    (text[look] == 13 && look + 1 < n && text[look + 1] == 10)) {
+                while look < n && toml_ws(text.as_bytes()[look]) { look += 1 }
+                if look < n && (text.as_bytes()[look] == 10 ||
+                    (text.as_bytes()[look] == 13 && look + 1 < n && text.as_bytes()[look + 1] == 10)) {
                     scan.pos = look
                     while scan.pos < n {
-                        let wb = text[scan.pos]
+                        let wb = text.as_bytes()[scan.pos]
                         if toml_ws(wb) {
                             scan.pos += 1
                             scan.col += 1
@@ -804,7 +806,7 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
                             scan.pos += 1
                             scan.line += 1
                             scan.col = 1
-                        } else if wb == 13 && scan.pos + 1 < n && text[scan.pos + 1] == 10 {
+                        } else if wb == 13 && scan.pos + 1 < n && text.as_bytes()[scan.pos + 1] == 10 {
                             scan.pos += 2
                             scan.line += 1
                             scan.col = 1
@@ -815,7 +817,7 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
                     continue
                 }
 
-                let esc = text[scan.pos]
+                let esc = text.as_bytes()[scan.pos]
                 scan.pos += 1
                 scan.col += 1
                 if esc == 117 {
@@ -851,7 +853,7 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
                 continue
             }
             if b == 13 {
-                if scan.pos + 1 < n && text[scan.pos + 1] == 10 {
+                if scan.pos + 1 < n && text.as_bytes()[scan.pos + 1] == 10 {
                      toml_buf_push_byte(mut buf, 10)
                     scan.pos += 2
                     scan.line += 1
@@ -879,7 +881,7 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
     let mut buf =  Bytes.new()
     defer { buf.drop() }
     while scan.pos < n {
-        let b = text[scan.pos]
+        let b = text.as_bytes()[scan.pos]
         if b == 34 {
             scan.pos += 1
             scan.col += 1
@@ -896,7 +898,7 @@ fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, 
                 return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, n,
                     open_line, open_col, "unterminated TOML basic string"))
             }
-            let esc = text[scan.pos]
+            let esc = text.as_bytes()[scan.pos]
             scan.pos += 1
             scan.col += 1
             if esc == 117 {
@@ -944,14 +946,14 @@ fn toml_parse_literal_string(text: String, mut scan: TomlScan) -> Result[(String
     let open_col = scan.col
 
     // Multi-line literal string `'''...'''`.
-    if scan.pos + 2 < n && text[scan.pos + 1] == 39 && text[scan.pos + 2] == 39 {
+    if scan.pos + 2 < n && text.as_bytes()[scan.pos + 1] == 39 && text.as_bytes()[scan.pos + 2] == 39 {
         scan.pos += 3
         scan.col += 3
-        if scan.pos < n && text[scan.pos] == 10 {
+        if scan.pos < n && text.as_bytes()[scan.pos] == 10 {
             scan.pos += 1
             scan.line += 1
             scan.col = 1
-        } else if scan.pos + 1 < n && text[scan.pos] == 13 && text[scan.pos + 1] == 10 {
+        } else if scan.pos + 1 < n && text.as_bytes()[scan.pos] == 13 && text.as_bytes()[scan.pos + 1] == 10 {
             scan.pos += 2
             scan.line += 1
             scan.col = 1
@@ -959,10 +961,10 @@ fn toml_parse_literal_string(text: String, mut scan: TomlScan) -> Result[(String
         let mut buf =  Bytes.new()
         defer { buf.drop() }
         while scan.pos < n {
-            let b = text[scan.pos]
+            let b = text.as_bytes()[scan.pos]
             if b == 39 {
                 let mut quotes = 0
-                while scan.pos + quotes < n && text[scan.pos + quotes] == 39 && quotes < 6 {
+                while scan.pos + quotes < n && text.as_bytes()[scan.pos + quotes] == 39 && quotes < 6 {
                     quotes += 1
                 }
                 if quotes >= 6 {
@@ -997,7 +999,7 @@ fn toml_parse_literal_string(text: String, mut scan: TomlScan) -> Result[(String
                 continue
             }
             if b == 13 {
-                if scan.pos + 1 < n && text[scan.pos + 1] == 10 {
+                if scan.pos + 1 < n && text.as_bytes()[scan.pos + 1] == 10 {
                      toml_buf_push_byte(mut buf, 10)
                     scan.pos += 2
                     scan.line += 1
@@ -1024,9 +1026,9 @@ fn toml_parse_literal_string(text: String, mut scan: TomlScan) -> Result[(String
     scan.col += 1
     let start = scan.pos
     while scan.pos < n {
-        let b = text[scan.pos]
+        let b = text.as_bytes()[scan.pos]
         if b == 39 {
-            let out = text[start..scan.pos]
+            let out = byte_slice(text, start, scan.pos)
             scan.pos += 1
             scan.col += 1
             return Ok((out, scan))
@@ -1079,23 +1081,23 @@ fn toml_parse_simple_key(text: String, mut scan: TomlScan) -> Result[(String, To
         return Err(toml_err(TomlErrKind.InvalidKey, scan.pos, scan.pos,
             scan.line, scan.col, "expected TOML key"))
     }
-    let b = text[scan.pos]
+    let b = text.as_bytes()[scan.pos]
     if b == 34 {
-        if scan.pos + 2 < text.len() && text[scan.pos + 1] == 34 && text[scan.pos + 2] == 34 {
+        if scan.pos + 2 < text.len() && text.as_bytes()[scan.pos + 1] == 34 && text.as_bytes()[scan.pos + 2] == 34 {
             return Err(toml_err(TomlErrKind.InvalidKey, scan.pos, scan.pos + 3,
                 scan.line, scan.col, "multi-line strings cannot be used as TOML keys"))
         }
         return toml_parse_basic_string(text, scan)
     }
     if b == 39 {
-        if scan.pos + 2 < text.len() && text[scan.pos + 1] == 39 && text[scan.pos + 2] == 39 {
+        if scan.pos + 2 < text.len() && text.as_bytes()[scan.pos + 1] == 39 && text.as_bytes()[scan.pos + 2] == 39 {
             return Err(toml_err(TomlErrKind.InvalidKey, scan.pos, scan.pos + 3,
                 scan.line, scan.col, "multi-line literal strings cannot be used as TOML keys"))
         }
         return toml_parse_literal_string(text, scan)
     }
     let start = scan.pos
-    while scan.pos < text.len() && toml_bare_key_char(text[scan.pos]) {
+    while scan.pos < text.len() && toml_bare_key_char(text.as_bytes()[scan.pos]) {
         scan.pos += 1
         scan.col += 1
     }
@@ -1103,7 +1105,7 @@ fn toml_parse_simple_key(text: String, mut scan: TomlScan) -> Result[(String, To
         return Err(toml_err(TomlErrKind.InvalidKey, scan.pos, scan.pos + 1,
             scan.line, scan.col, "invalid bare TOML key character"))
     }
-    return Ok((text[start..scan.pos], scan))
+    return Ok((byte_slice(text, start, scan.pos), scan))
 }
 
 @pure
@@ -1121,7 +1123,7 @@ fn toml_parse_key_path(text: String, mut scan: TomlScan, max_depth: i64) -> Resu
         last = Some(node)
         count += 1
         scan.skip_hspace(text)
-        if scan.pos < text.len() && text[scan.pos] == 46 {
+        if scan.pos < text.len() && text.as_bytes()[scan.pos] == 46 {
             scan.pos += 1
             scan.col += 1
             continue
@@ -1163,7 +1165,7 @@ fn toml_fixed_digits(s: String, start: i64, width: i64) -> i64 {
     let mut val: i64 = 0
     let mut i = 0
     while i < width {
-        let b = s[start + i]
+        let b = s.as_bytes()[start + i]
         if b < 48 || b > 57 { return -1 }
         val = val * 10 + builtin.lossy_to[i64]((b - 48))
         i += 1
@@ -1176,20 +1178,20 @@ fn toml_fixed_digits(s: String, start: i64, width: i64) -> i64 {
 @no_suspend
 fn toml_try_parse_local_time_part(s: String, start: i64) -> Option[(u8, u8, u8, u32, i64)] {
     if start + 8 > s.len() { return None }
-    if s[start + 2] != 58 || s[start + 5] != 58 { return None }
+    if s.as_bytes()[start + 2] != 58 || s.as_bytes()[start + 5] != 58 { return None }
     let hh = toml_fixed_digits(s, start, 2)
     let mm = toml_fixed_digits(s, start + 3, 2)
     let ss = toml_fixed_digits(s, start + 6, 2)
     if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 { return None }
     let mut pos = start + 8
     let mut nanos: u32 = 0
-    if pos < s.len() && s[pos] == 46 {
+    if pos < s.len() && s.as_bytes()[pos] == 46 {
         pos += 1
         let frac_start = pos
         let mut digits = 0
-        while pos < s.len() && s[pos] >= 48 && s[pos] <= 57 {
+        while pos < s.len() && s.as_bytes()[pos] >= 48 && s.as_bytes()[pos] <= 57 {
             if digits < 9 {
-                nanos = nanos * 10 + builtin.lossy_to[u32]((s[pos] - 48))
+                nanos = nanos * 10 + builtin.lossy_to[u32]((s.as_bytes()[pos] - 48))
             }
             digits += 1
             pos += 1
@@ -1206,7 +1208,7 @@ fn toml_try_parse_local_time_part(s: String, start: i64) -> Option[(u8, u8, u8, 
 @pure
 fn toml_parse_datetime(raw: String, offset: i64, line: i64, col: i64) -> Result[TomlDateTime, TomlError] {
     // Local Time `HH:MM:SS[.fff]`
-    if raw.len() >= 8 && raw[2] == 58 {
+    if raw.len() >= 8 && raw.as_bytes()[2] == 58 {
         let Some(time) = toml_try_parse_local_time_part(raw, 0) else {
             return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len(),
                 line, col, "invalid TOML local time literal"))
@@ -1225,7 +1227,7 @@ fn toml_parse_datetime(raw: String, offset: i64, line: i64, col: i64) -> Result[
     }
 
     // Date prefix `YYYY-MM-DD`
-    if raw.len() < 10 || raw[4] != 45 || raw[7] != 45 {
+    if raw.len() < 10 || raw.as_bytes()[4] != 45 || raw.as_bytes()[7] != 45 {
         return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len(),
             line, col, "invalid TOML date literal"))
     }
@@ -1249,7 +1251,7 @@ fn toml_parse_datetime(raw: String, offset: i64, line: i64, col: i64) -> Result[
         })
     }
 
-    let sep = raw[10]
+    let sep = raw.as_bytes()[10]
     if sep != 84 && sep != 116 && sep != 32 {
         return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len(),
             line, col, "invalid date-time separator in TOML literal"))
@@ -1268,7 +1270,7 @@ fn toml_parse_datetime(raw: String, offset: i64, line: i64, col: i64) -> Result[
         })
     }
 
-    let zch = raw[zone_pos]
+    let zch = raw.as_bytes()[zone_pos]
     if zch == 90 || zch == 122 {
         if zone_pos + 1 != raw.len() {
             return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len(),
@@ -1282,7 +1284,7 @@ fn toml_parse_datetime(raw: String, offset: i64, line: i64, col: i64) -> Result[
         })
     }
 
-    if (zch != 43 && zch != 45) || zone_pos + 6 != raw.len() || raw[zone_pos + 3] != 58 {
+    if (zch != 43 && zch != 45) || zone_pos + 6 != raw.len() || raw.as_bytes()[zone_pos + 3] != 58 {
         return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len(),
             line, col, "invalid UTC offset in TOML datetime literal"))
     }
@@ -1311,7 +1313,7 @@ fn toml_validate_digits_with_underscores(s: String, start: i64, end: i64, radix:
     let mut prev_underscore = true
     let mut i = start
     while i < end {
-        let b = s[i]
+        let b = s.as_bytes()[i]
         if b == 95 {
             if prev_underscore || i + 1 == end { return None }
             prev_underscore = true
@@ -1343,7 +1345,7 @@ fn toml_parse_radix_i64(clean: String, radix: u64, negative: bool,
     let mut acc: u64 = 0
     let mut i = 0
     while i < clean.len() {
-        let digit = builtin.lossy_to[u64](toml_hex_val(clean[i]))
+        let digit = builtin.lossy_to[u64](toml_hex_val(clean.as_bytes()[i]))
         if acc > (limit - digit) / radix {
             return Err(toml_err(TomlErrKind.IntegerOverflow, offset, end_offset,
                 line, col, "TOML integer literal overflows signed 64-bit range"))
@@ -1367,25 +1369,25 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
     let start_col = scan.col
     let n = text.len()
 
-    while scan.pos < n && !toml_is_delimiter(text[scan.pos]) {
+    while scan.pos < n && !toml_is_delimiter(text.as_bytes()[scan.pos]) {
         scan.pos += 1
         scan.col += 1
     }
     // Space-separated TOML datetime (`1979-05-27 07:32:00Z`): look ahead across a single space if followed by `HH:MM`.
-    if scan.pos - start == 10 && text[start + 4] == 45 && text[start + 7] == 45 &&
-        scan.pos + 6 <= n && text[scan.pos] == 32 &&
-        text[scan.pos + 1] >= 48 && text[scan.pos + 1] <= 57 &&
-        text[scan.pos + 2] >= 48 && text[scan.pos + 2] <= 57 &&
-        text[scan.pos + 3] == 58 {
+    if scan.pos - start == 10 && text.as_bytes()[start + 4] == 45 && text.as_bytes()[start + 7] == 45 &&
+        scan.pos + 6 <= n && text.as_bytes()[scan.pos] == 32 &&
+        text.as_bytes()[scan.pos + 1] >= 48 && text.as_bytes()[scan.pos + 1] <= 57 &&
+        text.as_bytes()[scan.pos + 2] >= 48 && text.as_bytes()[scan.pos + 2] <= 57 &&
+        text.as_bytes()[scan.pos + 3] == 58 {
         scan.pos += 1
         scan.col += 1
-        while scan.pos < n && !toml_is_delimiter(text[scan.pos]) {
+        while scan.pos < n && !toml_is_delimiter(text.as_bytes()[scan.pos]) {
             scan.pos += 1
             scan.col += 1
         }
     }
 
-    let raw = text[start..scan.pos]
+    let raw = byte_slice(text, start, scan.pos)
     let end_pos = scan.pos
     if raw == "true" { return Ok((TomlValue.Bool(true), scan)) }
     if raw == "false" { return Ok((TomlValue.Bool(false), scan)) }
@@ -1400,19 +1402,20 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
     }
 
     // Detect TOML temporal literal (`YYYY-MM-DD...` or `HH:MM:SS...`).
-    if (raw.len() >= 10 && raw[4] == 45 && raw[7] == 45 &&
-        raw[0] >= 48 && raw[0] <= 57) ||
-        (raw.len() >= 8 && raw[2] == 58 && raw[5] == 58 &&
-        raw[0] >= 48 && raw[0] <= 57) {
+    let rb = raw.as_bytes()
+    if (rb.len() >= 10 && rb[4] == 45 && rb[7] == 45 &&
+        rb[0] >= 48 && rb[0] <= 57) ||
+        (rb.len() >= 8 && rb[2] == 58 && rb[5] == 58 &&
+        rb[0] >= 48 && rb[0] <= 57) {
         let dt = toml_parse_datetime(raw, start, start_line, start_col)?
         return Ok((TomlValue.DateTime(dt), scan))
     }
 
     // Base-prefixed integers (`0x`, `0o`, `0b` — no leading `+` or `-` allowed per TOML v1.0).
-    if raw.len() >= 3 && raw[0] == 48 &&
-        (raw[1] == 120 || raw[1] == 111 || raw[1] == 98) {
-        let radix = if raw[1] == 120 { 16 } else if raw[1] == 111 { 8 } else { 2 }
-        let Some(clean) = toml_validate_digits_with_underscores(raw, 2, raw.len(), radix) else {
+    if rb.len() >= 3 && rb[0] == 48 &&
+        (rb[1] == 120 || rb[1] == 111 || rb[1] == 98) {
+        let radix = if rb[1] == 120 { 16 } else if rb[1] == 111 { 8 } else { 2 }
+        let Some(clean) = toml_validate_digits_with_underscores(raw, 2, rb.len(), radix) else {
             return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
                 start_line, start_col, "invalid base-prefixed TOML integer `" + raw + "`"))
         }
@@ -1422,11 +1425,11 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
 
     let mut idx = 0
     let mut neg = false
-    if raw.len() > 0 && (raw[0] == 43 || raw[0] == 45) {
-        neg = raw[0] == 45
+    if rb.len() > 0 && (rb[0] == 43 || rb[0] == 45) {
+        neg = rb[0] == 45
         idx = 1
     }
-    if idx >= raw.len() {
+    if idx >= rb.len() {
         return Err(toml_err(TomlErrKind.InvalidSyntax, start, end_pos,
             start_line, start_col, "unexpected bare token `" + raw + "`"))
     }
@@ -1435,8 +1438,8 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
     let mut dot_pos = -1
     let mut exp_pos = -1
     let mut k = idx
-    while k < raw.len() {
-        let b = raw[k]
+    while k < rb.len() {
+        let b = rb[k]
         if b == 46 {
             if dot_pos >= 0 || exp_pos >= 0 {
                 return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
@@ -1454,11 +1457,11 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
     }
 
     if dot_pos < 0 && exp_pos < 0 {
-        let Some(int_clean) = toml_validate_digits_with_underscores(raw, idx, raw.len(), 10) else {
+        let Some(int_clean) = toml_validate_digits_with_underscores(raw, idx, rb.len(), 10) else {
             return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
                 start_line, start_col, "invalid TOML integer `" + raw + "`"))
         }
-        if int_clean.len() > 1 && int_clean[0] == 48 {
+        if int_clean.len() > 1 && int_clean.as_bytes()[0] == 48 {
             return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
                 start_line, start_col, "leading zeros are forbidden in TOML decimal integers"))
         }
@@ -1472,14 +1475,14 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
         return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
             start_line, start_col, "invalid integer part in TOML float `" + raw + "`"))
     }
-    if int_part.len() > 1 && int_part[0] == 48 {
+    if int_part.len() > 1 && int_part.as_bytes()[0] == 48 {
         return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
             start_line, start_col, "leading zeros are forbidden in TOML floats"))
     }
 
     let mut frac_part = ""
     if dot_pos >= 0 {
-        let frac_end = if exp_pos >= 0 { exp_pos } else { raw.len() }
+        let frac_end = if exp_pos >= 0 { exp_pos } else { rb.len() }
         let Some(f) = toml_validate_digits_with_underscores(raw, dot_pos + 1, frac_end, 10) else {
             return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
                 start_line, start_col, "invalid fractional part in TOML float `" + raw + "`"))
@@ -1491,8 +1494,8 @@ fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue
     let mut exp_part = ""
     if exp_pos >= 0 {
         let mut exp_start = exp_pos + 1
-        if exp_start < raw.len() && (raw[exp_start] == 43 || raw[exp_start] == 45) {
-            if raw[exp_start] == 45 { exp_sign = "-" } else { exp_sign = "+" }
+        if exp_start < rb.len() && (rb[exp_start] == 43 || rb[exp_start] == 45) {
+            if rb[exp_start] == 45 { exp_sign = "-" } else { exp_sign = "+" }
             exp_start += 1
         }
         let Some(ep) = toml_validate_digits_with_underscores(raw, exp_start, raw.len(), 10) else {
@@ -1718,7 +1721,7 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
             scan.line, scan.col, "expected TOML value before end of input"))
     }
 
-    let b = text[scan.pos]
+    let b = text.as_bytes()[scan.pos]
     if b == 34 {
         let (s, next_scan) = toml_parse_basic_string(text, scan)?
         return Ok((TomlValue.Str(s), next_scan))
@@ -1738,7 +1741,7 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
                 return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos,
                     scan.line, scan.col, "unclosed TOML array `[`"))
             }
-            if text[scan.pos] == 93 {
+            if text.as_bytes()[scan.pos] == 93 {
                 scan.pos += 1
                 scan.col += 1
                 return Ok((TomlValue.Array(arr), scan))
@@ -1747,12 +1750,12 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
             scan = after_elem
             arr = arr.push(elem)
             scan.skip_ws_comments_newlines(text)?
-            if scan.pos < text.len() && text[scan.pos] == 44 {
+            if scan.pos < text.len() && text.as_bytes()[scan.pos] == 44 {
                 scan.pos += 1
                 scan.col += 1
                 continue
             }
-            if scan.pos < text.len() && text[scan.pos] == 93 {
+            if scan.pos < text.len() && text.as_bytes()[scan.pos] == 93 {
                 scan.pos += 1
                 scan.col += 1
                 return Ok((TomlValue.Array(arr), scan))
@@ -1768,14 +1771,14 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
         scan.col += 1
         scan.skip_hspace(text)
         let mut tbl = TomlTable.empty(TOML_TABLE_DOTTED_IMPLICIT, inline_epoch)
-        if scan.pos < text.len() && text[scan.pos] == 125 {
+        if scan.pos < text.len() && text.as_bytes()[scan.pos] == 125 {
             scan.pos += 1
             scan.col += 1
             return Ok((TomlValue.Table(tbl.with_state(TOML_TABLE_INLINE_SEALED, inline_epoch)), scan))
         }
         while true {
             scan.skip_hspace(text)
-            if scan.pos >= text.len() || text[scan.pos] == 10 || text[scan.pos] == 13 {
+            if scan.pos >= text.len() || text.as_bytes()[scan.pos] == 10 || text.as_bytes()[scan.pos] == 13 {
                 return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
                     scan.line, scan.col, "newlines are forbidden inside TOML v1.0 inline tables"))
             }
@@ -1785,7 +1788,7 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
             let (kpath, after_key) = toml_parse_key_path(text, scan, limits.max_depth - depth)?
             scan = after_key
             scan.skip_hspace(text)
-            if scan.pos >= text.len() || text[scan.pos] != 61 {
+            if scan.pos >= text.len() || text.as_bytes()[scan.pos] != 61 {
                 return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
                     scan.line, scan.col, "expected `=` after key in TOML inline table"))
             }
@@ -1795,17 +1798,17 @@ fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLi
             scan = after_val
             tbl = toml_insert_dotted_in_table(tbl, kpath, 0, val, inline_epoch, key_pos, key_line, key_col)?
             scan.skip_hspace(text)
-            if scan.pos < text.len() && text[scan.pos] == 44 {
+            if scan.pos < text.len() && text.as_bytes()[scan.pos] == 44 {
                 scan.pos += 1
                 scan.col += 1
                 scan.skip_hspace(text)
-                if scan.pos < text.len() && text[scan.pos] == 125 {
+                if scan.pos < text.len() && text.as_bytes()[scan.pos] == 125 {
                     return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos - 1, scan.pos + 1,
                         scan.line, scan.col, "trailing commas are forbidden in TOML v1.0 inline tables"))
                 }
                 continue
             }
-            if scan.pos < text.len() && text[scan.pos] == 125 {
+            if scan.pos < text.len() && text.as_bytes()[scan.pos] == 125 {
                 scan.pos += 1
                 scan.col += 1
                 return Ok((TomlValue.Table(toml_seal_inline_tables(tbl)), scan))
@@ -1826,7 +1829,7 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
             "TOML document exceeds max_bytes limit"))
     }
     let mut start_pos = 0
-    if n >= 3 && text[0] == 239 && text[1] == 187 && text[2] == 191 {
+    if n >= 3 && text.as_bytes()[0] == 239 && text.as_bytes()[1] == 187 && text.as_bytes()[2] == 191 {
         start_pos = 3
     }
     let mut scan = TomlScan { pos: start_pos, line: 1, col: 1 }
@@ -1838,11 +1841,11 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
         scan.skip_ws_comments_newlines(text)?
         if scan.pos >= n { break }
 
-        if text[scan.pos] == 91 {
+        if text.as_bytes()[scan.pos] == 91 {
             let hdr_pos = scan.pos
             let hdr_line = scan.line
             let hdr_col = scan.col
-            let is_aot = scan.pos + 1 < n && text[scan.pos + 1] == 91
+            let is_aot = scan.pos + 1 < n && text.as_bytes()[scan.pos + 1] == 91
             if is_aot {
                 scan.pos += 2
                 scan.col += 2
@@ -1854,14 +1857,14 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
             scan = after_hdr
             scan.skip_hspace(text)
             if is_aot {
-                if scan.pos + 1 >= n || text[scan.pos] != 93 || text[scan.pos + 1] != 93 {
+                if scan.pos + 1 >= n || text.as_bytes()[scan.pos] != 93 || text.as_bytes()[scan.pos + 1] != 93 {
                     return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 2,
                         scan.line, scan.col, "expected closing `]]` after TOML array-of-tables header"))
                 }
                 scan.pos += 2
                 scan.col += 2
             } else {
-                if scan.pos >= n || text[scan.pos] != 93 {
+                if scan.pos >= n || text.as_bytes()[scan.pos] != 93 {
                     return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
                         scan.line, scan.col, "expected closing `]` after TOML table header"))
                 }
@@ -1881,7 +1884,7 @@ pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDo
         let (kpath, after_key) = toml_parse_key_path(text, scan, limits.max_depth)?
         scan = after_key
         scan.skip_hspace(text)
-        if scan.pos >= n || text[scan.pos] != 61 {
+        if scan.pos >= n || text.as_bytes()[scan.pos] != 61 {
             return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
                 scan.line, scan.col, "expected `=` after TOML key"))
         }
@@ -1910,7 +1913,7 @@ fn toml_push_json_escaped(mut buf: Bytes, s: String) -> void {
     let hex = "0123456789abcdef"
     let mut i = 0
     while i < s.len() {
-        let b = builtin.lossy_to[i64](s[i])
+        let b = builtin.lossy_to[i64](s.as_bytes()[i])
         if b == 34 {
              toml_buf_push_str(mut buf, "\\\"")
         } else if b == 92 {
@@ -1928,8 +1931,8 @@ fn toml_push_json_escaped(mut buf: Bytes, s: String) -> void {
         } else if b < 32 {
 
                 toml_buf_push_str(mut buf, "\\u00")
-                toml_buf_push_byte(mut buf, builtin.lossy_to[i64](hex[b / 16]))
-                toml_buf_push_byte(mut buf, builtin.lossy_to[i64](hex[b % 16]))
+                toml_buf_push_byte(mut buf, builtin.lossy_to[i64](hex.as_bytes()[b / 16]))
+                toml_buf_push_byte(mut buf, builtin.lossy_to[i64](hex.as_bytes()[b % 16]))
 
         } else {
              toml_buf_push_byte(mut buf, b)
@@ -2131,7 +2134,7 @@ fn toml_is_valid_bare_key(key: String) -> bool {
     if key.len() == 0 { return false }
     let mut i = 0
     while i < key.len() {
-        if !toml_bare_key_char(key[i]) { return false }
+        if !toml_bare_key_char(key.as_bytes()[i]) { return false }
         i += 1
     }
     return true
@@ -2308,10 +2311,11 @@ fn toml_from_json_cursor(cursor: JsonCursor) -> Result[Option[TomlValue], TomlEr
     let raw = cursor.read_raw_value() catch {
         return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON number"))
     }
+    let rb = raw.as_bytes()
     let mut has_dot_or_exp = false
     let mut i = 0
-    while i < raw.len() {
-        let ch = raw[i]
+    while i < rb.len() {
+        let ch = rb[i]
         if ch == 46 || ch == 101 || ch == 69 {
             has_dot_or_exp = true
         }

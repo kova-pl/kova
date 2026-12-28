@@ -14,6 +14,14 @@ if platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64"):
     MODES.append(("--backend=direct",))
 
 
+def llvm_definitions(ir, name_fragment):
+    pattern = re.compile(
+        rf"^define\b[^\n]*@[^\s(]*{re.escape(name_fragment)}[^\s(]*\([^\n]*\n.*?\n\}}",
+        re.MULTILINE | re.DOTALL,
+    )
+    return pattern.findall(ir)
+
+
 class ShareGenerics(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="share-generics-")
@@ -28,8 +36,17 @@ class ShareGenerics(unittest.TestCase):
         path.parent.mkdir(exist_ok=True)
         path.write_text(src, encoding="utf-8")
 
+    def cache_env(self, **options):
+        # These tests inspect objects and warm hits in a private temporary
+        # cache, even when the parent conformance suite disables caching.
+        env = dict(os.environ, **options)
+        for prefix in ("KEEL", "KOVA"):
+            for flag in ("NO_CACHE", "FRONTEND_CACHE", "CGU_CACHE"):
+                env.pop(f"{prefix}_{flag}", None)
+        return env
+
     def build(self, flags, expected, *, sharing=True, prune=True):
-        env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_ZERO_KIR_TRACE="1",
+        env = self.cache_env(KOVA_SOURCE_ROOT=str(ROOT), KOVA_ZERO_KIR_TRACE="1",
                    KOVA_SHARE_GENERICS=str(int(sharing)), KOVA_PRUNE_REACHABLE=str(int(prune)),
                    KOVA_CGU_TIMINGS="1", KOVA_CACHE_GC_INTERVAL_SECONDS="disabled")
         result = subprocess.run(
@@ -40,6 +57,18 @@ class ShareGenerics(unittest.TestCase):
         run = subprocess.run([self.exe], capture_output=True, text=True, timeout=240)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout.split(), expected)
+        return result.stderr
+
+    def check(self, flags, *, sharing=True, ir_dir=None):
+        options = dict(KOVA_SOURCE_ROOT=str(ROOT), KOVA_SHARE_GENERICS=str(int(sharing)),
+                       KOVA_CACHE_GC_INTERVAL_SECONDS="disabled")
+        if ir_dir is not None:
+            options["KOVA_EMIT_LLVM_DIR"] = str(ir_dir)
+        env = self.cache_env(**options)
+        result = subprocess.run(
+            [KOVA, "check", self.root / "main.kova", *flags, "--emit-llvm"], env=env,
+            capture_output=True, text=True, timeout=240)
+        self.assertEqual(result.returncode, 0, result.stderr)
         return result.stderr
 
     def objects(self, kind="m22-mono"):
@@ -76,7 +105,7 @@ class ShareGenerics(unittest.TestCase):
             return total
 
         expected = [str(evaluate(1) + evaluate(2))]
-        pattern = r" [TtWw] _?kova_fn_\w+__mix\d+\$m\$bool$"
+        pattern = r" [TtWw] _?kova_fn_\w+__(?:provider\$)?mix\d+\$m\$bool$"
         for flags in MODES:
             with self.subTest(flags=flags):
                 self.write("main.kova", main)
@@ -108,6 +137,59 @@ class ShareGenerics(unittest.TestCase):
                 self.assertEqual(self.objects(), mono)
                 self.assertNotRegex(trace, r"cgu emit pkg=(left|right) ")
                 self.assertRegex(trace, r"cas_hits=[1-9]")
+
+    def test_shared_generic_fp_is_strict(self):
+        self.write("provider/lib.kova", """package provider
+@inline(never)
+pub fn strict_mix[T](a: f64, b: f64, c: f64, tag: T) -> f64 {
+    return a * b + c
+}
+pub fn local() -> f64 {
+    return strict_mix[bool](1.0000000000000002, 0.9999999999999998, -1.0, true)
+}
+""")
+        self.write("main.kova", """package main
+import provider
+fn main() {
+    let a: f64 = 1.0000000000000002
+    let b: f64 = 0.9999999999999998
+    let x = provider.strict_mix[bool](a, b, -1.0, true)
+    let y = provider.strict_mix[i64](a, b, -1.0, 7)
+    print_i64(builtin.bitcast[i64](x))
+    print_i64(builtin.bitcast[i64](y))
+    print_i64(builtin.bitcast[i64](provider.local()))
+}
+""")
+        prohibited = re.compile(r"\b(?:fast|reassoc|contract|nnan|ninf|nsz|arcp|afn)\b")
+        fused = re.compile(r"llvm\.(?:fmuladd|fma)\.")
+        traces = {}
+        objects = {}
+        for sharing in (False, True):
+            with self.subTest(sharing=sharing):
+                self.cache = self.root / ("shared-fp" if sharing else "local-fp")
+                ir_dir = self.root / ("ir-shared" if sharing else "ir-local")
+                self.check(("--backend=llvm",), sharing=sharing, ir_dir=ir_dir)
+                for cold in (True, False):
+                    trace = self.build(("--backend=llvm",), ["0", "0", "0"], sharing=sharing)
+                    key = (sharing, cold)
+                    traces[key] = trace
+                    objects[key] = self.objects()
+                if sharing:
+                    symbols = self.symbols(self.objects())
+                    self.assertRegex(symbols, r"strict_mix\$m\$bool")
+                    self.assertRegex(symbols, r"strict_mix\$m\$i64")
+                    self.assertEqual(len(self.objects()), 2, traces[(True, False)])
+                    self.assertEqual(objects[(True, True)], objects[(True, False)])
+                    self.assertRegex(traces[(True, False)], r"cas_hits=[1-9]")
+                    ir = "\n".join(path.read_text(encoding="utf-8") for path in sorted(ir_dir.glob("*.ll")))
+                    self.assertTrue(ir, f"no emitted LLVM IR under {ir_dir}")
+                    for name in ("strict_mix$m$bool", "strict_mix$m$i64"):
+                        definitions = llvm_definitions(ir, name)
+                        self.assertEqual(len(definitions), 1, (name, ir))
+                        self.assertEqual(sum("fmul" in item for item in definitions), 1, definitions)
+                        self.assertIn("fadd", definitions[0], definitions)
+                        self.assertNotRegex(definitions[0], prohibited)
+                        self.assertNotRegex(definitions[0], fused)
 
     def test_warm_content_and_backend_keys(self):
         self.write("main.kova", """package main
@@ -151,7 +233,7 @@ fn main() {
 }
 """)
         source = """package provider
-pub struct Pair { a: i64, b: i64 }
+pub struct Pair { pub a: i64, pub b: i64 }
 pub fn select_value[T](p: Pair, tag: T) -> i64 { return p.b }
 """
         self.write("provider/lib.kova", source)
@@ -159,16 +241,16 @@ pub fn select_value[T](p: Pair, tag: T) -> i64 { return p.b }
         self.build(flags, ["22"])
         first = self.objects()
         self.assertEqual(len(first), 1)
-        sidecar, = (self.cache / "m22-qdb").glob("provider-*.exports")
+        sidecar, = (self.cache / "m22-qdb-rel").glob("provider-*.exports")
         data = sidecar.read_bytes()
-        self.assertEqual(data[:6], b"KQEX\x02\x00")
-        self.assertIn(b"KGTM", data)
+        self.assertEqual(data[:6], b"KQEX\x08\x00")
+        self.assertIn(b"KGT2", data)
         main = (self.root / "main.kova").read_text()
         self.write("main.kova", main.replace("b: 22", "b: 33"))
         trace = self.build(flags, ["33"])
         self.assertIn("recomputed=1 green=1", trace)
         seen = self.objects()
-        self.write("provider/lib.kova", source.replace("a: i64, b: i64", "b: i64, a: i64"))
+        self.write("provider/lib.kova", source.replace("pub a: i64, pub b: i64", "pub b: i64, pub a: i64"))
         self.build(flags, ["33"])
         self.assertEqual(len(self.objects() - seen), 1)
 

@@ -5,10 +5,20 @@ import std.mem
 import std.encoding.{ByteString}
 
 @unique
-struct Ticket { id: i64 }
+struct Ticket { id: i64, log: usize }
 
 impl Drop for Ticket {
-    fn drop(move self) -> void { println(f"drop {self.id}") }
+    @no_alloc
+    @no_suspend
+    fn drop(move self) -> void {
+        unsafe {
+            let count = ptr.from_addr[*mut i64](self.log)
+            assert(*count < 8)
+            *count = *count + 1
+            let slot = ptr.from_addr[*mut i64](self.log + (builtin.try_to[usize](*count) ?? 0) * 8)
+            *slot = self.id
+        }
+    }
 }
 
 @no_alloc
@@ -53,9 +63,8 @@ fn vector_capacity() {
     v.reserve(4)
     assert(v.capacity() >= 7 && v.len() == 3)
     let cap = v.capacity()
-    let zero: usize = 0
-    assert(v.try_reserve(~zero).is_err())
-    assert(v.try_reserve_total(~zero).is_err())
+    assert(v.try_reserve(-1).is_err())
+    assert(v.try_reserve_total(9223372036854775807).is_err())
     assert(v.capacity() == cap && v.len() == 3)
     let mut s = v.as_mut_slice()
     s[1] = 42
@@ -84,9 +93,8 @@ fn byte_capacity() {
     b.reserve(4)
     assert(b.capacity() >= 7 && b.len() == 3)
     let cap = b.capacity()
-    let zero: usize = 0
-    assert(b.try_reserve(~zero).is_err())
-    assert(b.try_reserve_total(~zero).is_err())
+    assert(b.try_reserve(-1).is_err())
+    assert(b.try_reserve_total(9223372036854775807).is_err())
     assert(b.capacity() == cap && b.len() == 3)
     let mut s = b.as_mut_slice()
     s[0] = 120
@@ -168,24 +176,24 @@ fn custom_storage() {
     }
 }
 
-fn tickets() -> Vec[Ticket] {
+fn tickets(log: usize) -> Vec[Ticket] {
     let mut v = Vec[Ticket].new()
-    v.push(Ticket { id: 1 })
-    v.push(Ticket { id: 2 })
+    v.push(Ticket { id: 1, log: log })
+    v.push(Ticket { id: 2, log: log })
     let Some(view) = v.get(0) else { assert(false); return v }
     assert(view[0].id == 1)
     assert(v.first().is_some() && v.last().is_some())
     v.clear()
-    v.push(Ticket { id: 3 })
-    v.try_push(Ticket { id: 4 }) catch { assert(false) }
+    v.push(Ticket { id: 3, log: log })
+    v.try_push(Ticket { id: 4, log: log }) catch { assert(false) }
     let popped = v.pop()
     assert(v.len() == 1)
     return v
 }
 
-fn owners() {
+fn owners(log: usize) {
     let mut outer = Vec[Vec[Ticket]].new()
-    let inner = tickets()
+    let inner = tickets(log)
     outer.push(move inner)
     assert(outer.len() == 1)
     let mut nested = Vec[Bytes].new()
@@ -194,15 +202,15 @@ fn owners() {
     assert(nested.len() == 2)
     nested.clear()
     let mut explicit = Vec[Ticket].new()
-    explicit.push(Ticket { id: 5 })
+    explicit.push(Ticket { id: 5, log: log })
     explicit.drop()
 }
 
-fn rejection() {
+fn rejection(log: usize) {
     let mgr = QuotaArenaMgr.new(ByteSize.b(128))
     let mut v = Vec[Ticket].with_capacity_in(1, mgr)
-    v.push(Ticket { id: 6 })
-    let Err(move rejection) = v.replace(1, Ticket { id: 7 }) else { assert(false); return }
+    v.push(Ticket { id: 6, log: log })
+    let Err(move rejection) = v.replace(1, Ticket { id: 7, log: log }) else { assert(false); return }
     assert(rejection.value.id == 7)
     let full = v.push_reserved(move rejection.value)
     assert(full.is_err())
@@ -213,7 +221,7 @@ fn rejection() {
 
     let tiny = QuotaArenaMgr.new(ByteSize.b(1))
     let mut empty = Vec[Ticket].new_in(tiny)
-    let rejected = empty.try_push(Ticket { id: 8 })
+    let rejected = empty.try_push(Ticket { id: 8, log: log })
     assert(rejected.is_err() && empty.is_empty())
     empty.drop()
     unsafe { tiny.destroy() }
@@ -242,6 +250,10 @@ fn main() {
     byte_capacity()
     pool_reuse()
     custom_storage()
-    owners()
-    rejection()
+    let trace: []mut i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let log = builtin.addr(trace.as_ptr())
+    owners(log)
+    rejection(log)
+    assert(trace[0] == 8)
+    for i in 1..9 { println(f"drop {trace[i]}") }
 }

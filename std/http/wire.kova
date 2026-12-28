@@ -9,7 +9,9 @@ import std.io.{Reader, Writer, IoErr}
 import std.mem.{ArenaMgr}
 import std.net
 import std.net.address.{AddrPort}
+import std.task.{is_canceled}
 import std.text
+import std.time.{Deadline, now_mono_ns}
 import std.tls
 
 import octets
@@ -62,7 +64,7 @@ fn http_wire_error(status: i64) -> HttpErr {
 
 fn http_wire_read(handle: i64, mut dst: Bytes, count: i64) -> Result[i64, HttpErr] {
     let end = dst.len()
-    dst.try_reserve(builtin.lossy_to[usize](count)) catch { return Err(HttpErr.OutOfMemory) }
+    dst.try_reserve(count) catch { return Err(HttpErr.OutOfMemory) }
     let target = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)
     let received = http_wire_take(handle, target, count)?
     dst.set_len(end + received)
@@ -118,6 +120,8 @@ extern "C" fn kova_pal_http_shutdown_write(fd: i64) -> void
 const HTTP_FLAG_KEEP_ALIVE: i64 = 1
 const HTTP_FLAG_HEAD_ONLY: i64 = 2
 const HTTP_FLAG_BODY_INCOMPLETE: i64 = 4
+const HTTP_FLAG_SEND_DEADLINE: i64 = 8
+const HTTP_FLAG_CLOSE_DEADLINE: i64 = 16
 
 fn is_interim_response(status: i64) -> bool {
     return status >= 100 && status < 200 && status != 101
@@ -130,6 +134,10 @@ struct HttpSocket {
     limits: HttpLimits,
     managed: bool,
     plain_fd: i64 = -1,
+    base_header_ns: u64 = 0,
+    base_idle_ns: u64 = 0,
+    op_deadline_ns: i64 = 0,
+    check_cancel: bool = false,
 }
 
 impl HttpSocket {
@@ -185,6 +193,85 @@ impl HttpSocket {
         ) }
     }
 
+    fn restore_base_timeouts(self, timeouts: HttpTimeouts) -> void {
+        unsafe { keel_http_wire_timeouts(
+            self.handle.raw(),
+            timeouts.read_header_ns,
+            timeouts.idle_ns,
+        ) }
+        let flags = self.request_flags()
+        if flags >= 0 { unsafe { keel_http_wire_set_flags(self.handle.raw(), flags & ~HTTP_FLAG_SEND_DEADLINE) } }
+    }
+
+    fn set_absolute_send_deadline(self, deadline_ns: u64) -> void {
+        if deadline_ns == 0 { return }
+        unsafe { keel_http_wire_timeouts(self.handle.raw(), self.base_header_ns, deadline_ns) }
+        let flags = self.request_flags()
+        if flags >= 0 { unsafe { keel_http_wire_set_flags(self.handle.raw(), flags | HTTP_FLAG_SEND_DEADLINE) } }
+    }
+
+    fn clear_absolute_send_deadline(self, header_ns: u64, idle_ns: u64) -> void {
+        unsafe { keel_http_wire_timeouts(self.handle.raw(), header_ns, idle_ns) }
+        let flags = self.request_flags()
+        if flags >= 0 { unsafe { keel_http_wire_set_flags(self.handle.raw(), flags & ~HTTP_FLAG_SEND_DEADLINE) } }
+    }
+
+    fn current_wire_header_ns(self) -> u64 {
+        let now = now_mono_ns()
+        if self.op_deadline_ns != 0 && self.op_deadline_ns > now {
+            return http_deadline_clamp_ns(self.base_header_ns, builtin.bitcast[u64](self.op_deadline_ns - now))
+        }
+        return self.base_header_ns
+    }
+
+    fn with_op_budget(self, timeouts: HttpTimeouts, deadline: Deadline, limits: HttpLimits) -> HttpSocket {
+        return HttpSocket {
+            handle: self.handle,
+            limits: limits,
+            managed: self.managed,
+            plain_fd: self.plain_fd,
+            base_header_ns: timeouts.read_header_ns,
+            base_idle_ns: timeouts.idle_ns,
+            op_deadline_ns: deadline.as_ns(),
+            check_cancel: true,
+        }
+    }
+
+    fn with_limits(move self, limits: HttpLimits) -> HttpSocket {
+        let mut next = self
+        next.limits = limits
+        return next
+    }
+
+    fn prepare_op_wire(self) -> Result[void, HttpErr] {
+        if self.op_deadline_ns == 0 && !self.check_cancel { return Ok(void) }
+        let now = now_mono_ns()
+        let status = http_check_deadline_at(self.op_deadline_ns, now, is_canceled())
+        if status < 0 { return Err(http_wire_error(status)) }
+        if self.op_deadline_ns != 0 {
+            let rem = builtin.bitcast[u64](self.op_deadline_ns - now)
+            unsafe { keel_http_wire_timeouts(
+                self.handle.raw(),
+                http_deadline_clamp_ns(self.base_header_ns, rem),
+                http_deadline_clamp_ns(self.base_idle_ns, rem),
+            ) }
+        } else {
+            unsafe { keel_http_wire_timeouts(
+                self.handle.raw(),
+                self.base_header_ns,
+                self.base_idle_ns,
+            ) }
+        }
+        return Ok(void)
+    }
+
+    fn check_op_after_io(self) -> Result[void, HttpErr] {
+        if self.op_deadline_ns == 0 && !self.check_cancel { return Ok(void) }
+        let status = http_check_deadline_at(self.op_deadline_ns, now_mono_ns(), is_canceled())
+        if status < 0 { return Err(http_wire_error(status)) }
+        return Ok(void)
+    }
+
     fn set_request(self, keep_alive: bool, head_only: bool) -> void {
         let existing = self.request_flags()
         let body_incomplete = existing >= 0 && (existing & HTTP_FLAG_BODY_INCOMPLETE) != 0
@@ -232,6 +319,13 @@ impl HttpSocket {
         unsafe { keel_http_wire_disconnect(self.handle.raw()) }
     }
 
+    fn set_close_deadline(self, deadline_ns: i64) -> void {
+        if deadline_ns <= 0 { return }
+        unsafe { keel_http_wire_timeouts(self.handle.raw(), 0, builtin.bitcast[u64](deadline_ns)) }
+        let flags = self.request_flags()
+        if flags >= 0 { unsafe { keel_http_wire_set_flags(self.handle.raw(), flags | HTTP_FLAG_CLOSE_DEADLINE) } }
+    }
+
     @no_suspend
     fn close(self) -> void {
         unsafe { keel_http_wire_destroy(self.handle.raw()) }
@@ -245,12 +339,23 @@ impl HttpSocket {
     // Keep bounded scanning separate from header parsing so request errors can
     // be sent before the connection is closed.
     fn receive_raw_head(self, request: bool) -> Result[Option[String], HttpErr] {
+        self.prepare_op_wire()?
         let handle = self.handle.raw()
         let limit = max_head_bytes()
         let used = unsafe { keel_http_wire_scan_begin(handle, if request { 1 } else { 0 }, limit) }
         if used < 0 { return Err(http_wire_error(used)) }
         if used == 0 { return Ok(None) }
-        let mut state = HttpScanState { handle: handle, used: used }
+        // Re-clamp immediately after the first byte arrives (especially on reused wires
+        // where scan_begin anchors header_ns at first byte).
+        self.prepare_op_wire()?
+        let mut state = HttpScanState {
+            handle: handle,
+            used: used,
+            op_deadline_ns: self.op_deadline_ns,
+            base_header_ns: self.base_header_ns,
+            base_idle_ns: self.base_idle_ns,
+            check_cancel: self.check_cancel,
+        }
         let mut pos = 0
         while true {
             let end = state.line(pos, true, limit)
@@ -262,6 +367,7 @@ impl HttpSocket {
                 break
             }
         }
+        self.check_op_after_io()?
         let mut head_bytes = Bytes.try_with_capacity(pos) catch { return Err(HttpErr.OutOfMemory) }
         defer head_bytes.drop()
         let _ = http_wire_read(handle, mut head_bytes, pos)?
@@ -292,16 +398,79 @@ impl HttpSocket {
     }
 
     fn read_block(self, dst: usize, max_bytes: ByteSize) -> Result[i64, HttpErr] {
+        self.prepare_op_wire()?
         let limit = builtin.try_to[i64](max_bytes.as_bytes()) ?? 9223372036854775807
         let handle = self.handle.raw()
         let count = unsafe { keel_http_wire_read_to_close(handle, limit) }
         if count < 0 { return Err(http_wire_error(count)) }
         if count == 0 { return Ok(0) }
-        return http_wire_take(handle, dst, count)
+        let taken = http_wire_take(handle, dst, count)?
+        self.check_op_after_io()?
+        return Ok(taken)
     }
 
     fn send_spans(self, head: String, address: i64, size: i64) -> Result[void, HttpErr] {
+        self.prepare_op_wire()?
         let head_size = byte_len(head)
+        let abs_send = self.op_deadline_ns != 0
+        let saved_header_ns = self.current_wire_header_ns()
+        // After the operation, restore the bounded per-phase timeout retained by
+        // the operation, not the original registry value.
+        let saved_idle_ns = self.base_idle_ns
+        defer {
+            if abs_send { self.clear_absolute_send_deadline(saved_header_ns, saved_idle_ns) }
+        }
+        // Under an active total operation deadline, the runtime reuses the
+        // existing wire flag/idle slot as an absolute send Deadline (no new
+        // exported C ABI), so partial writes and TLS records cannot reset it.
+        // 4 KiB slices re-anchor that absolute Deadline before each runtime
+        // call; one blocking kernel write/TLS record is still bounded only by
+        // the absolute Deadline passed to the runtime wait, not preempted
+        // mid-syscall without an ABI change.
+        if self.op_deadline_ns != 0 && size > 4096 {
+            let abs = builtin.bitcast[u64](self.op_deadline_ns)
+            self.set_absolute_send_deadline(abs)
+            let first = 4096
+            let sent0 = unsafe { keel_http_wire_send_parts(
+                self.handle.raw(),
+                head,
+                head_size,
+                address,
+                first,
+            ) }
+            if sent0 != head_size + first {
+                self.disconnect()
+                return Err(http_wire_error(sent0))
+            }
+            let mut offset = first
+            while offset < size {
+                self.prepare_op_wire() catch error {
+                    self.disconnect()
+                    return Err(error)
+                }
+                self.set_absolute_send_deadline(builtin.bitcast[u64](self.op_deadline_ns))
+                let remaining = size - offset
+                let chunk = if remaining < 4096 { remaining } else { 4096 }
+                let sent = unsafe { keel_http_wire_send_parts(
+                    self.handle.raw(),
+                    "",
+                    0,
+                    address + offset,
+                    chunk,
+                ) }
+                if sent != chunk {
+                    self.disconnect()
+                    return Err(http_wire_error(sent))
+                }
+                offset += chunk
+            }
+            self.check_op_after_io() catch error {
+                self.disconnect()
+                return Err(error)
+            }
+            return Ok(void)
+        }
+        if abs_send { self.set_absolute_send_deadline(builtin.bitcast[u64](self.op_deadline_ns)) }
         let sent = unsafe { keel_http_wire_send_parts(
             self.handle.raw(),
             head,
@@ -312,6 +481,10 @@ impl HttpSocket {
         if sent != head_size + size {
             self.disconnect()
             return Err(http_wire_error(sent))
+        }
+        self.check_op_after_io() catch error {
+            self.disconnect()
+            return Err(error)
         }
         return Ok(void)
     }
@@ -363,6 +536,7 @@ impl HttpBodyReader {
         let handle = self.socket.handle.raw()
         let max_line = scan_min(max_head_bytes(), self.overhead_budget + 1)
         while true {
+            self.socket.prepare_op_wire()?
             let room = max_line - line.len()
             if room <= 0 { return Err(HttpErr.MessageTooLarge) }
             let used = unsafe { keel_http_wire_read_to_close(handle, room) }
@@ -371,6 +545,7 @@ impl HttpBodyReader {
             let address = unsafe { keel_http_wire_scan_data(handle) }
             let lf = scan_find(address, 0, used, 10)
             let _ = http_wire_read(handle, mut line, if lf < 0 { used } else { lf + 1 })?
+            self.socket.check_op_after_io()?
             if lf >= 0 {
                 if line.len() < 2 || line.at(line.len() - 2) != Some(13) { return Err(HttpErr.Malformed) }
                 if line.len() > self.overhead_budget { return Err(HttpErr.MessageTooLarge) }
@@ -424,6 +599,7 @@ impl HttpBodyReader {
             if self.done { return Ok(0) }
         }
         if self.close_delimited && self.budget == 0 {
+            self.socket.prepare_op_wire()?
             let count = unsafe { keel_http_wire_read_to_close(self.socket.handle.raw(), 1) }
             if count < 0 { return Err(http_wire_error(count)) }
             if count > 0 { return Err(HttpErr.MessageTooLarge) }
@@ -449,7 +625,7 @@ impl HttpBodyReader {
         if self.done || max_bytes.as_bytes() == 0 { return Ok(0) }
         let end = dst.len()
         let limit = http_byte_limit(max_bytes, 16384)
-        dst.try_reserve(builtin.lossy_to[usize](limit)) catch { return Err(HttpErr.OutOfMemory) }
+        dst.try_reserve(limit) catch { return Err(HttpErr.OutOfMemory) }
         let target = builtin.addr(dst.as_mut_ptr()) + builtin.lossy_to[usize](end)
         let count = self.read_span(target, limit)?
         dst.set_len(end + count)
@@ -470,7 +646,7 @@ impl HttpBodyReader {
             None => Bytes.new(),
         }
         let capacity = http_initial_body_capacity(self.remaining)
-        body.try_reserve_total(builtin.lossy_to[usize](capacity)) catch {
+        body.try_reserve_total(capacity) catch {
             body.drop()
             self.socket.disconnect()
             return Err(HttpErr.OutOfMemory)

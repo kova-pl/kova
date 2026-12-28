@@ -28,10 +28,36 @@
 - Never pull Protobuf or heavy HTTP export dependencies into Core-23 or the C runtime.
 - Never build proprietary service discovery, cluster autoscaling algorithms, or cross-node feedback protocols that oscillate with Envoy or Kubernetes HPA.
 
-## Running Tests & Demo
+## Bounded Defaults & Platform Contract (KOV-1971 Pilot)
+
+Machine-readable manifest: [`contracts/x_otel_pilot_manifest.json`](../../contracts/x_otel_pilot_manifest.json) (reuses `contracts/std_api_manifest.json`, `contracts/std_core_manifest.json`, `contracts/targets/host-target-matrix.json`, and `kova query --json` `api_contract`). Only this pilot package is modified; no ecosystem-wide version bump is required.
+
+| Resource Cap | Default | Unit | Over-Limit Result | Explicit Relaxation Path |
+| --- | ---: | --- | --- | --- |
+| Response body (`OTLP_DEFAULT_MAX_RESPONSE_BYTES`) | `65536` | `bytes` | `OtlpExportErr.ResponseTooLarge` | `OtlpExportBounds.with_max_response_bytes(bytes)` |
+| Queue (`OTLP_DEFAULT_MAX_QUEUE_SPANS`) | `64` | `spans` | `OtlpExportErr.BatchFull` | `OtlpExportBounds.with_max_queue_spans(spans)` |
+| Concurrency (`OTLP_DEFAULT_MAX_CONCURRENT_EXPORTS`) | `4` | `inflight_exports` | `OtlpExportErr.ConcurrencyLimitExceeded` | `OtlpExportBounds.with_max_concurrent_exports(limit)` |
+| Retries (`OTLP_DEFAULT_MAX_RETRIES`) | `1` | `retries` | `OtlpExportErr.RetryLimitExceeded` | `OtlpExportBounds.with_max_retries(retries)` |
+| Total timeout (`OTLP_DEFAULT_TOTAL_TIMEOUT_MS`) | `5000` | `ms` | `OtlpExportErr.TimedOut` | `OtlpExportBounds.with_total_timeout_ms(timeout_ms)` |
+
+Non-positive bounds (or negative `max_retries`) fail closed with `OtlpExportErr.InvalidBounds`. Retries apply only to retryable collector/transport failures (`429`, `502`, `503`, `504`, `Network`, `Incomplete`) within the single-operation `Deadline`; `4xx`, `ResponseTooLarge`, `TimedOut`, and `Canceled` are never retried.
+
+### Applicable Platforms & Unsupported/Unknown Capabilities
+
+- **Supported native targets** (declared against `contracts/targets/host-target-matrix.json`): `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`.
+- **Unsupported / unknown** (never presented as supported):
+  - `wasm32-wasip2` live HTTP export: **unsupported** (`std.http` live TCP sockets are native-only; pure encoding on `wasm32-wasip2` is **unknown** / unqualified in this pilot).
+  - `grpc_protobuf_transport`: **unsupported** (OTLP/HTTP JSON only).
+  - `persistent_disk_spool`: **unsupported** (in-memory bounded queue only).
+  - `tail_sampling`: **unknown** (not implemented or audited).
+
+## Running Tests & Offline Example
 
 ```bash
 kova check x/otel/otel.kova
+kova query x.otel.OtlpBatchExporter.with_bounds --json
+kova std x.otel --compact
 kova test tests/x_otel/x_otel_test.kova
-kova run tests/x_otel/slo_goodput_demo.kova
+kova test tests/x_otel/x_otel_pilot_bounds_test.kova
+kova run examples/x_otel_pilot/main.kova
 ```

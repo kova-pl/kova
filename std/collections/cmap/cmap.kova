@@ -2,8 +2,10 @@
 
 package std.collections.cmap
 
+import std.hash.{Hash}
+import std.cmp.{Eq}
 import std.sync.{LockSlot}
-import std.collections.{HashSeed, HashKey, HashMap, Vec}
+import std.collections.{HashSeed, HashMap, Vec}
 import std.internal.sync.{CoMutex}
 import std.internal.task.{is_canceled}
 import gate.{lock_upsert_gate}
@@ -26,7 +28,7 @@ struct MapRecord[K, V] {
 }
 
 // A full hash is the key of the internal table. Collision equality is
-// evaluated on copies after unlocking, including for custom HashKey types.
+// evaluated on copies after unlocking, including for custom key types.
 struct MapBucket[K, V] {
     first: MapRecord[K, V],
     collisions: Option[LockSlot[Vec[MapRecord[K, V]]]],
@@ -77,7 +79,7 @@ struct MapShard[K, V] {
     sequence: LockSlot[i64],
 }
 
-impl[K: HashKey, V] MapShard[K, V] {
+impl[K: Eq + Hash + Copy, V: Copy] MapShard[K, V] {
     fn create() -> MapShard[K, V] {
         return MapShard[K, V] {
             gate: CoMutex.create(),
@@ -139,7 +141,7 @@ impl[K: HashKey, V] MapShard[K, V] {
         defer {
             if let Some(move owned) = move collisions { owned.drop() }
         }
-        if first.key.equal(key) {
+        if first.key.eq(key) {
             observation.record = Some(first)
             observation.index = 0
         } else if let Some(items) = collisions {
@@ -147,7 +149,7 @@ impl[K: HashKey, V] MapShard[K, V] {
             let mut i = 0
             while i < count {
                 let record = items.index_get(i)
-                if record.key.equal(key) {
+                if record.key.eq(key) {
                     observation.record = Some(record)
                     observation.index = i + 1
                     return observation
@@ -326,7 +328,7 @@ pub struct ConcurrentMap[K, V] {
     count: i64,
 }
 
-impl[K: HashKey, V] ConcurrentMap[K, V] {
+impl[K: Eq + Hash + Copy, V: Copy] ConcurrentMap[K, V] {
     pub fn new() -> ConcurrentMap[K, V] {
         return ConcurrentMap[K, V].with_shards(16)
     }
@@ -349,7 +351,7 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
     }
 
     fn hash(self, key: K) -> i64 {
-        return HashSeed.from_bits(0).mix(key.hash())
+        return HashSeed.from_bits(0).hash_key(key)
     }
 
     fn shard(self, hash: i64) -> MapShard[K, V] {

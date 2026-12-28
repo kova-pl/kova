@@ -30,6 +30,7 @@ import driver_sysroot
 import host_platform
 import host_project_build
 import kova_emit_analysis
+import kova_comptime_check
 import kova_hir_borrow.{hir_run_borrow_pass_for_target, hir_validate_unsafe_policy}
 import kova_hir_check.{hir_run_check_pass_with_templates}
 import kova_hir_check_closures.{FnCheckState}
@@ -337,7 +338,7 @@ const QBUILD_MONO_SHARD: u32 = 0x80000000
 // additionally identify the exact ordered subset selected for this link.
 fn qbuild_mono_fn_cache_key(cfg: QbuildBackendConfig, digest: String, is_entry: bool,
                             subset: String, shard_fn_digest: u64) -> String {
-    let key = qbuild_shard_cache_key_ext(cfg, "m22-mono-v3", digest, QBUILD_MONO_SHARD, 1, is_entry, 0, false)
+    let key = qbuild_shard_cache_key_ext(cfg, "m22-mono-v4", digest, QBUILD_MONO_SHARD, 1, is_entry, 0, false)
     return blake3_hex(key + "\n" + query_u64_hex(shard_fn_digest) + "\n" + subset)
 }
 
@@ -3567,7 +3568,7 @@ fn qbuild_loan_site(kind: String, file: String, span: AstSpan) -> String {
         ",\"col\":" + fmt_u64(builtin.to[u64](span.col)) + "}"
 }
 
-fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[QbuildImportDiag], input: String) {
+fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[QbuildImportDiag], input: String, cc_rep: ComptimeCheckReport) {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
     // Report independent errors in sibling sources under their own targets.
@@ -3633,7 +3634,20 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[Qb
         if i > 0 { buf_push_str(out, ",") }
         buf_push_str(out, "{\"path\":" + bmeta_quote(path) + ",\"diagnostics\":[")
         buf_push_str(out, buf_as_str(group))
-        buf_push_str(out, "]}")
+        buf_push_str(out, "]")
+        if i == 0 && cc_rep.status_ids.len() > 0 {
+            buf_push_str(out, ",\"comptime_checks\":[")
+            let mut ci: i64 = 0
+            while ci < cc_rep.status_ids.len() {
+                if ci > 0 { buf_push_str(out, ",") }
+                buf_push_str(out, "{\"id\":" + bmeta_quote(cc_rep.status_ids.index_get(ci)) +
+                    ",\"status\":" + bmeta_quote(cc_rep.status_kinds.index_get(ci)) +
+                    ",\"reason\":" + bmeta_quote(cc_rep.status_reasons.index_get(ci)) + "}")
+                ci += 1
+            }
+            buf_push_str(out, "]")
+        }
+        buf_push_str(out, "}")
         buf_free(group)
     }
     buf_push_str(out, "]}")
@@ -4467,7 +4481,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let qdb_cache_dir = if cas_root != "" { host_path_join(cas_root, qdb_namespace) } else { "" }
     if !str_eq(qdb_cache_dir, "") { let _ = qbuild_ensure_dir(qdb_cache_dir) }
-    if !str_eq(qdb_cache_dir, "") && str_eq(emit_analysis_path, "") && !has_pco_facts {
+    let need_comptime_check_hir = plan.command == "check" && !driver_has_option(plan, "--syntax-only") && has_comptime_check_candidates(db, input)
+    if !str_eq(qdb_cache_dir, "") && str_eq(emit_analysis_path, "") && !has_pco_facts && !need_comptime_check_hir {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }
 
@@ -4543,7 +4558,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.emit_contracts = emit_contracts
     exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
-    exec_opts.cache_dir = if !str_eq(emit_analysis_path, "") || has_pco_facts || inspect || metadata || ends_with(input, ".bmeta") { "" } else { qdb_cache_dir }
+    exec_opts.cache_dir = if !str_eq(emit_analysis_path, "") || has_pco_facts || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir { "" } else { qdb_cache_dir }
     // Any artifact-producing build needs verified BPIR blobs. Eagerly hydrate
     // and validate cache hits on DAG workers so corrupt .bpir files fall back
     // to cold recompilation instead of failing late during object collection,
@@ -4557,7 +4572,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let dag_start_ns = unsafe { keel_monotonic_now_ns() }
     let hir_start = kova_obs_phase_begin(3, db.pkgs.len())
-    let rep = execute_dag_incremental(db, exec_opts) catch err_msg {
+    let mut rep = execute_dag_incremental(db, exec_opts) catch err_msg {
         kova_obs_phase_end(3, hir_start)
         return qbuild_err(err_msg)
     }
@@ -4591,9 +4606,25 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     host_set_build_timing_metric(timings, 14, rep.total_pkgs)
     host_set_build_timing_metric(timings, 15, if no_cache { 1 } else { 0 })
     let check_json = plan.command == "check" && (driver_option(plan, "--format") == Some("json") || driver_has_option(plan, "--json"))
+    let mut cc_report = empty_comptime_check_report()
     if rep.total_errors > 0 {
+        if plan.command == "check" && !driver_has_option(plan, "--syntax-only") {
+            cc_report = run_comptime_check_sandbox_audit(db, input)
+            if !check_json && !driver_has_option(plan, "--emit-sema-json") {
+                let mut cdi: i64 = 0
+                while cdi < cc_report.formatted_lines.len() {
+                    let _ = stage1_stderr(cc_report.formatted_lines.index_get(cdi) + "\n")
+                    cdi += 1
+                }
+                let mut csi: i64 = 0
+                while csi < cc_report.status_lines.len() {
+                    let _ = stage1_stderr(cc_report.status_lines.index_get(csi) + "\n")
+                    csi += 1
+                }
+            }
+        }
         if driver_has_option(plan, "--emit-sema-json") { qbuild_sema_json(db, graph, input); return 1 }
-        if check_json { qbuild_check_json(db, rep, graph.import_diags, input); return 1 }
+        if check_json { qbuild_check_json(db, rep, graph.import_diags, input, cc_report); return 1 }
         let mut di: i64 = 0
         while di < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(di) + "\n"); di += 1 }
         return 1
@@ -4624,7 +4655,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if policy_errors > 0 {
             if driver_has_option(plan, "--emit-sema-json") {
                 qbuild_sema_json(db, graph, input)
-            } else if check_json { qbuild_check_json(db, rep, graph.import_diags, input) }
+            } else if check_json { qbuild_check_json(db, rep, graph.import_diags, input, cc_report) }
             return 1
         }
     }
@@ -4668,6 +4699,30 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             )
         }
     }
+    if plan.command == "check" && !driver_has_option(plan, "--syntax-only") {
+        cc_report = run_comptime_checks(db, input)
+        if !check_json && !driver_has_option(plan, "--emit-sema-json") {
+            let mut cdi: i64 = 0
+            while cdi < cc_report.formatted_lines.len() {
+                let _ = stage1_stderr(cc_report.formatted_lines.index_get(cdi) + "\n")
+                cdi += 1
+            }
+            let mut csi: i64 = 0
+            while csi < cc_report.status_lines.len() {
+                let _ = stage1_stderr(cc_report.status_lines.index_get(csi) + "\n")
+                csi += 1
+            }
+        }
+        if cc_report.error_count > 0 {
+            rep.total_errors += cc_report.error_count
+            if driver_has_option(plan, "--emit-sema-json") {
+                qbuild_sema_json(db, graph, input)
+            } else if check_json {
+                qbuild_check_json(db, rep, graph.import_diags, input, cc_report)
+            }
+            return 1
+        }
+    }
     if prove_stats {
         let entry = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
         if !entry.has_artifact { return qbuild_err("missing CBPIR artifact for --prove-stats") }
@@ -4696,7 +4751,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if driver_has_option(plan, "--emit-sema-json") {
         qbuild_sema_json(db, graph, input)
     } else if check_json {
-        qbuild_check_json(db, rep, graph.import_diags, input)
+        qbuild_check_json(db, rep, graph.import_diags, input, cc_report)
     } else if plan.command == "check" {
         for idi in 0..graph.import_diags.len() {
             let d = graph.import_diags.index_get(idi)

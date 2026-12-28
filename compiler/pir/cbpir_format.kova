@@ -159,8 +159,14 @@ pub const CBPIR_FN_MV_ARM64_DOTPROD: u32 = 0x10000000
 pub const CBPIR_FN_MV_ARM64_CRC32: u32 = 0x20000000
 pub const CBPIR_FN_MV_ARM64_SVE: u32 = 0x40000000
 pub const CBPIR_FN_MV_TARGET_MASK: u32 = 0x7F000000
-pub const CBPIR_FN_FAST_MATH: u32 = 0x00400000
 pub const CBPIR_FN_OPTSIZE: u32 = 0x00800000
+
+// Bit 22 is the in-memory shared-monomorphization marker. On the LLVM
+// bridge wire it enables reassociation and contraction, even for strict FP.
+// Reserve the high bit of the wire effect word for CGU ownership metadata.
+// Decode it before exposing the effect set to Kova consumers.
+const CBPIR_LOCAL_SHARED_MONO: u32 = 0x00400000
+const CBPIR_WIRE_SHARED_MONO: u64 = 0x8000000000000000
 
 // Block Flags (CbpirBlock.flags)
 pub const CBPIR_BLKF_ENTRY: u32 = 0x00000001
@@ -1050,9 +1056,13 @@ impl CbpirInternPool {
             cbpir_append_u32(mut out, fd.params_len)?
             cbpir_append_u32(mut out, fd.decl_span)?
             cbpir_append_u32(mut out, fd.tls_dtor_fn)?
-            cbpir_append_u32(mut out, fd.flags)?
+            if (fd.effect_mask & CBPIR_WIRE_SHARED_MONO) != 0 {
+                return Err("cbpir: reserved function effect bit")
+            }
+            let shared = (fd.flags & CBPIR_LOCAL_SHARED_MONO) != 0
+            cbpir_append_u32(mut out, fd.flags & ~CBPIR_LOCAL_SHARED_MONO)?
             cbpir_append_u32(mut out, fd.pod_index)?
-            cbpir_append_u64(mut out, fd.effect_mask)?
+            cbpir_append_u64(mut out, if shared { fd.effect_mask | CBPIR_WIRE_SHARED_MONO } else { fd.effect_mask })?
         }
         cbpir_pad8(mut out)?
 
@@ -1446,6 +1456,8 @@ pub fn cbpir_read_func(bytes: DomainBytes, fn_id: u32) -> Result[CbpirFuncDecl, 
     let idx = builtin.to[u64](fn_id)
     if idx >= dir.count { return Err("cbpir: fn_id out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 48
+    let effects = cbpir_read_u64(base, at + 40)
+    let shared_flag: u32 = if (effects & CBPIR_WIRE_SHARED_MONO) != 0 { CBPIR_LOCAL_SHARED_MONO } else { 0 }
     return Ok(CbpirFuncDecl {
         name_sym: cbpir_read_u32(base, at),
         link_sym: cbpir_read_u32(base, at + 4),
@@ -1455,9 +1467,9 @@ pub fn cbpir_read_func(bytes: DomainBytes, fn_id: u32) -> Result[CbpirFuncDecl, 
         params_len: cbpir_read_u32(base, at + 20),
         decl_span: cbpir_read_u32(base, at + 24),
         tls_dtor_fn: cbpir_read_u32(base, at + 28),
-        flags: cbpir_read_u32(base, at + 32),
+        flags: cbpir_read_u32(base, at + 32) | shared_flag,
         pod_index: cbpir_read_u32(base, at + 36),
-        effect_mask: cbpir_read_u64(base, at + 40),
+        effect_mask: effects & ~CBPIR_WIRE_SHARED_MONO,
     })
 }
 

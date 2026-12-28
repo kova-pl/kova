@@ -10,6 +10,7 @@ import x.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
 import std.fmt.{fmt_i64}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str}
 import std.os.{EnvPairs, EnvSnapshot}
+import std.text.{byte_slice}
 
 pub enum DotenvErrKind {
     InputTooLarge,
@@ -266,7 +267,7 @@ fn dotenv_contains_upper_pattern(key: String, pattern: String) -> bool {
         let mut j = 0
         let mut matched = true
         while j < pattern.len() {
-            if dotenv_ascii_upper(key[i + j]) != pattern[j] {
+            if dotenv_ascii_upper(key.as_bytes()[i + j]) != pattern.as_bytes()[j] {
                 matched = false
                 break
             }
@@ -298,43 +299,45 @@ fn dotenv_resolve_var(text: String, dollar_pos: i64, end_limit: i64, doc: Dotenv
     if dollar_pos + 1 >= end_limit {
         return Ok(("$", dollar_pos + 1))
     }
-    if text[dollar_pos + 1] == 123 {
+    if text.as_bytes()[dollar_pos + 1] == 123 {
         let mut close = dollar_pos + 2
-        while close < end_limit && text[close] != 125 {
+        while close < end_limit && text.as_bytes()[close] != 125 {
             close += 1
         }
         if close >= end_limit {
             return Err(dotenv_err(DotenvErrKind.InvalidVariableSyntax, dollar_pos, end_limit,
                 line, col, key, "unclosed `${...}` variable interpolation"))
         }
-        let expr = text[dollar_pos + 2..close]
+        let expr = byte_slice(text, dollar_pos + 2, close)
+        let eb = expr.as_bytes()
         let mut sep = -1
         let mut k = 0
-        while k + 1 < expr.len() {
-            if expr[k] == 58 && expr[k + 1] == 45 {
+        while k + 1 < eb.len() {
+            if eb[k] == 58 && eb[k + 1] == 45 {
                 sep = k
                 break
             }
             k += 1
         }
-        let var_name = if sep >= 0 { expr[0..sep] } else { expr }
-        if var_name.len() == 0 || !dotenv_is_key_start(var_name[0]) {
+        let var_name = if sep >= 0 { byte_slice(expr, 0, sep) } else { expr }
+        let vb = var_name.as_bytes()
+        if vb.len() == 0 || !dotenv_is_key_start(vb[0]) {
             return Err(dotenv_err(DotenvErrKind.InvalidVariableSyntax, dollar_pos, close + 1,
                 line, col, key, "invalid variable identifier in `${...}`"))
         }
         let mut v = 1
-        while v < var_name.len() {
-            if !dotenv_is_key_continue(var_name[v]) {
+        while v < vb.len() {
+            if !dotenv_is_key_continue(vb[v]) {
                 return Err(dotenv_err(DotenvErrKind.InvalidVariableSyntax, dollar_pos, close + 1,
                     line, col, key, "invalid variable identifier in `${...}`"))
             }
             v += 1
         }
         let resolved = match doc.get(var_name) {
-            Some(found) => if sep >= 0 && found == "" { expr[sep + 2..expr.len()] } else { found },
+            Some(found) => if sep >= 0 && found == "" { byte_slice(expr, sep + 2, expr.len()) } else { found },
             None => {
                 if sep >= 0 {
-                    expr[sep + 2..expr.len()]
+                    byte_slice(expr, sep + 2, expr.len())
                 } else if opts.strict_variables {
                     return Err(dotenv_err(DotenvErrKind.UnresolvedVariable, dollar_pos, close + 1,
                         line, col, key, "unresolved `.env` variable `" + var_name + "`"))
@@ -346,12 +349,12 @@ fn dotenv_resolve_var(text: String, dollar_pos: i64, end_limit: i64, doc: Dotenv
         return Ok((resolved, close + 1))
     }
 
-    if dotenv_is_key_start(text[dollar_pos + 1]) {
+    if dotenv_is_key_start(text.as_bytes()[dollar_pos + 1]) {
         let mut end_var = dollar_pos + 2
-        while end_var < end_limit && dotenv_is_key_continue(text[end_var]) {
+        while end_var < end_limit && dotenv_is_key_continue(text.as_bytes()[end_var]) {
             end_var += 1
         }
-        let var_name = text[dollar_pos + 1..end_var]
+        let var_name = byte_slice(text, dollar_pos + 1, end_var)
         let resolved = match doc.get(var_name) {
             Some(found) => found,
             None => {
@@ -373,7 +376,7 @@ fn dotenv_expand_unquoted(text: String, raw_start: i64, raw_end: i64, doc: Doten
                           opts: DotenvOptions, key: String, line: i64, col: i64,
                           mut total_expanded: i64) -> Result[(String, i64), DotenvError] {
     if !opts.expand_variables {
-        let slice = text[raw_start..raw_end]
+        let slice = byte_slice(text, raw_start, raw_end)
         total_expanded += slice.len()
         if total_expanded > opts.max_expanded_bytes {
             return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, raw_start, raw_end,
@@ -386,7 +389,7 @@ fn dotenv_expand_unquoted(text: String, raw_start: i64, raw_end: i64, doc: Doten
     let mut i = raw_start
     let mut cur_len = 0
     while i < raw_end {
-        if text[i] == 36 {
+        if text.as_bytes()[i] == 36 {
             let (part, next_i) = dotenv_resolve_var(text, i, raw_end, doc, opts, key, line, col)?
             cur_len += part.len()
             if total_expanded + cur_len > opts.max_expanded_bytes {
@@ -401,7 +404,7 @@ fn dotenv_expand_unquoted(text: String, raw_start: i64, raw_end: i64, doc: Doten
                 return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, i, i + 1,
                     line, col, key, "`.env` variable interpolation exceeded max_expanded_bytes"))
             }
-            unsafe { keel_buf_push_byte(buf, builtin.lossy_to[i64](text[i])) }
+            unsafe { keel_buf_push_byte(buf, builtin.lossy_to[i64](text.as_bytes()[i])) }
             i += 1
         }
     }
@@ -418,7 +421,7 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
     }
 
     let mut pos = 0
-    if n >= 3 && text[0] == 239 && text[1] == 187 && text[2] == 191 {
+    if n >= 3 && text.as_bytes()[0] == 239 && text.as_bytes()[1] == 187 && text.as_bytes()[2] == 191 {
         pos = 3
     }
     let mut line = 1
@@ -428,13 +431,13 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
 
     while pos < n {
         while pos < n {
-            let b = text[pos]
+            let b = text.as_bytes()[pos]
             if dotenv_is_horizontal_space(b) {
                 pos += 1
                 col += 1
                 continue
             }
-            if b == 13 && pos + 1 < n && text[pos + 1] == 10 {
+            if b == 13 && pos + 1 < n && text.as_bytes()[pos + 1] == 10 {
                 pos += 2
                 line += 1
                 col = 1
@@ -447,7 +450,7 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
                 continue
             }
             if b == 35 {
-                while pos < n && text[pos] != 10 {
+                while pos < n && text.as_bytes()[pos] != 10 {
                     pos += 1
                 }
                 continue
@@ -460,43 +463,43 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
         let key_start_col = col
         let mut key_start = pos
 
-        if opts.allow_export_prefix && pos + 7 <= n && text[pos..pos + 6] == "export" &&
-            dotenv_is_horizontal_space(text[pos + 6]) {
+        if opts.allow_export_prefix && pos + 7 <= n && byte_slice(text, pos, pos + 6) == "export" &&
+            dotenv_is_horizontal_space(text.as_bytes()[pos + 6]) {
             pos += 6
             col += 6
-            while pos < n && dotenv_is_horizontal_space(text[pos]) {
+            while pos < n && dotenv_is_horizontal_space(text.as_bytes()[pos]) {
                 pos += 1
                 col += 1
             }
             key_start = pos
         }
 
-        if pos >= n || !dotenv_is_key_start(text[pos]) {
+        if pos >= n || !dotenv_is_key_start(text.as_bytes()[pos]) {
             return Err(dotenv_err(DotenvErrKind.InvalidKey, pos, pos + 1,
                 line, col, "", "expected environment variable identifier `[A-Za-z_][A-Za-z0-9_.]*`"))
         }
-        while pos < n && dotenv_is_key_continue(text[pos]) {
+        while pos < n && dotenv_is_key_continue(text.as_bytes()[pos]) {
             pos += 1
             col += 1
         }
-        let key = text[key_start..pos]
+        let key = byte_slice(text, key_start, pos)
 
         if opts.reject_duplicate_keys && doc.has(key) {
             return Err(dotenv_err(DotenvErrKind.DuplicateKey, key_start, pos,
                 entry_line, key_start_col, key, "duplicate `.env` key `" + key + "`"))
         }
 
-        while pos < n && dotenv_is_horizontal_space(text[pos]) {
+        while pos < n && dotenv_is_horizontal_space(text.as_bytes()[pos]) {
             pos += 1
             col += 1
         }
-        if pos >= n || text[pos] != 61 {
+        if pos >= n || text.as_bytes()[pos] != 61 {
             return Err(dotenv_err(DotenvErrKind.MissingEquals, pos, pos + 1,
                 line, col, key, "expected `=` after `.env` key `" + key + "`"))
         }
         pos += 1
         col += 1
-        while pos < n && dotenv_is_horizontal_space(text[pos]) {
+        while pos < n && dotenv_is_horizontal_space(text.as_bytes()[pos]) {
             pos += 1
             col += 1
         }
@@ -506,23 +509,23 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
         let val_col = col
         let mut value = ""
 
-        if pos >= n || text[pos] == 10 ||
-            (text[pos] == 13 && pos + 1 < n && text[pos + 1] == 10) ||
-            text[pos] == 35 {
-            if pos < n && text[pos] == 35 {
-                while pos < n && text[pos] != 10 { pos += 1 }
+        if pos >= n || text.as_bytes()[pos] == 10 ||
+            (text.as_bytes()[pos] == 13 && pos + 1 < n && text.as_bytes()[pos + 1] == 10) ||
+            text.as_bytes()[pos] == 35 {
+            if pos < n && text.as_bytes()[pos] == 35 {
+                while pos < n && text.as_bytes()[pos] != 10 { pos += 1 }
             }
             value = ""
-        } else if text[pos] == 39 {
+        } else if text.as_bytes()[pos] == 39 {
             // Single-quoted literal `'...'`: multi-line, zero escapes, literal `$(...)`.
             pos += 1
             col += 1
             let content_start = pos
             let mut closed = false
             while pos < n {
-                let b = text[pos]
+                let b = text.as_bytes()[pos]
                 if b == 39 {
-                    value = text[content_start..pos]
+                    value = byte_slice(text, content_start, pos)
                     pos += 1
                     col += 1
                     closed = true
@@ -545,18 +548,18 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
                 return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, val_offset, pos,
                     val_line, val_col, key, "`.env` expanded output exceeded max_expanded_bytes"))
             }
-            while pos < n && dotenv_is_horizontal_space(text[pos]) {
+            while pos < n && dotenv_is_horizontal_space(text.as_bytes()[pos]) {
                 pos += 1
                 col += 1
             }
-            if pos < n && text[pos] == 35 {
-                while pos < n && text[pos] != 10 { pos += 1 }
-            } else if pos < n && text[pos] != 10 &&
-                !(text[pos] == 13 && pos + 1 < n && text[pos + 1] == 10) {
+            if pos < n && text.as_bytes()[pos] == 35 {
+                while pos < n && text.as_bytes()[pos] != 10 { pos += 1 }
+            } else if pos < n && text.as_bytes()[pos] != 10 &&
+                !(text.as_bytes()[pos] == 13 && pos + 1 < n && text.as_bytes()[pos + 1] == 10) {
                 return Err(dotenv_err(DotenvErrKind.TrailingCharacters, pos, pos + 1,
                     line, col, key, "unexpected trailing characters after single-quoted `.env` value"))
             }
-        } else if text[pos] == 34 {
+        } else if text.as_bytes()[pos] == 34 {
             // Double-quoted `"..."`: multi-line, standard escapes, explicit `$(...)`/backtick rejection.
             pos += 1
             col += 1
@@ -566,7 +569,7 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
             let mut closed = false
 
             while pos < n {
-                let b = text[pos]
+                let b = text.as_bytes()[pos]
                 if b == 34 {
                     pos += 1
                     col += 1
@@ -578,7 +581,7 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
                         return Err(dotenv_err(DotenvErrKind.UnterminatedQuote, val_offset, n,
                             val_line, val_col, key, "dangling backslash at end of double-quoted `.env` value"))
                     }
-                    let esc = text[pos + 1]
+                    let esc = text.as_bytes()[pos + 1]
                     let decoded_byte: i64 = match builtin.lossy_to[i64](esc) {
                         110 => 10,
                         114 => 13,
@@ -608,7 +611,7 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
                         return Err(dotenv_err(DotenvErrKind.CommandSubstitutionForbidden, pos, pos + 1,
                             line, col, key, "backtick shell command substitution is forbidden in `.env`"))
                     }
-                    if b == 36 && pos + 1 < n && text[pos + 1] == 40 {
+                    if b == 36 && pos + 1 < n && text.as_bytes()[pos + 1] == 40 {
                         return Err(dotenv_err(DotenvErrKind.CommandSubstitutionForbidden, pos, pos + 2,
                             line, col, key, "`$(...)` shell command substitution is forbidden in `.env`"))
                     }
@@ -616,7 +619,7 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
                 if opts.expand_variables && b == 36 {
                     // Find closing unescaped `"` or end of text as upper bound for `${...}`.
                     let mut limit = pos + 1
-                    while limit < n && text[limit] != 34 && text[limit] != 10 {
+                    while limit < n && text.as_bytes()[limit] != 34 && text.as_bytes()[limit] != 10 {
                         limit += 1
                     }
                     let (part, next_pos) = dotenv_resolve_var(
@@ -653,14 +656,14 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
             value = dotenv_buf_snapshot(buf)
             total_expanded += cur_len
 
-            while pos < n && dotenv_is_horizontal_space(text[pos]) {
+            while pos < n && dotenv_is_horizontal_space(text.as_bytes()[pos]) {
                 pos += 1
                 col += 1
             }
-            if pos < n && text[pos] == 35 {
-                while pos < n && text[pos] != 10 { pos += 1 }
-            } else if pos < n && text[pos] != 10 &&
-                !(text[pos] == 13 && pos + 1 < n && text[pos + 1] == 10) {
+            if pos < n && text.as_bytes()[pos] == 35 {
+                while pos < n && text.as_bytes()[pos] != 10 { pos += 1 }
+            } else if pos < n && text.as_bytes()[pos] != 10 &&
+                !(text.as_bytes()[pos] == 13 && pos + 1 < n && text.as_bytes()[pos + 1] == 10) {
                 return Err(dotenv_err(DotenvErrKind.TrailingCharacters, pos, pos + 1,
                     line, col, key, "unexpected trailing characters after double-quoted `.env` value"))
             }
@@ -668,12 +671,12 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
             let raw_start = pos
             let mut raw_end = pos
             while pos < n {
-                let b = text[pos]
-                if b == 10 || (b == 13 && pos + 1 < n && text[pos + 1] == 10) {
+                let b = text.as_bytes()[pos]
+                if b == 10 || (b == 13 && pos + 1 < n && text.as_bytes()[pos + 1] == 10) {
                     break
                 }
-                if b == 35 && pos > raw_start && dotenv_is_horizontal_space(text[pos - 1]) {
-                    while pos < n && text[pos] != 10 { pos += 1 }
+                if b == 35 && pos > raw_start && dotenv_is_horizontal_space(text.as_bytes()[pos - 1]) {
+                    while pos < n && text.as_bytes()[pos] != 10 { pos += 1 }
                     break
                 }
                 if opts.forbid_command_substitution {
@@ -681,7 +684,7 @@ pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[Do
                         return Err(dotenv_err(DotenvErrKind.CommandSubstitutionForbidden, pos, pos + 1,
                             line, col, key, "backtick shell command substitution is forbidden in `.env`"))
                     }
-                    if b == 36 && pos + 1 < n && text[pos + 1] == 40 {
+                    if b == 36 && pos + 1 < n && text.as_bytes()[pos + 1] == 40 {
                         return Err(dotenv_err(DotenvErrKind.CommandSubstitutionForbidden, pos, pos + 2,
                             line, col, key, "`$(...)` shell command substitution is forbidden in `.env`"))
                     }
@@ -729,7 +732,7 @@ fn dotenv_escape_double_quoted(value: String) -> String {
     unsafe { keel_buf_push_byte(buf, 34) }
     let mut i = 0
     while i < value.len() {
-        let b = value[i]
+        let b = value.as_bytes()[i]
         let esc = match builtin.lossy_to[i64](b) {
             10 => "\\n",
             13 => "\\r",

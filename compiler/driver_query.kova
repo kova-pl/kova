@@ -6,7 +6,7 @@ import session_config.{compile_session_config_from_env}
 import query_fingerprints.{QUERY_SYMBOLS, QUERY_RECIPES}
 import driver_query_reindex.{driver_query_argv_is_reindex, driver_query_reindex_cli}
 import driver_query_v3.{QUERY_V3_SCHEMA_ID, driver_query_v3_from_file, driver_query_v3_from_index_miss, driver_query_v3_from_index_record, driver_query_v3_encode_items_envelope}
-import driver_query_workspace.{WsIndexHandle, ws_ensure_workspace_index, ws_index_read_v3_item, driver_inspect_api_surface_cli}
+import driver_query_workspace.{WsIndexHandle, ws_ensure_workspace_index, ws_index_read_v3_item, driver_inspect_api_surface_cli, driver_api_diff_cli}
 import driver_cli.{driver_write}
 import host_platform.{driver_tool_read}
 import stage1.storage.vec.{DomainVec}
@@ -21,6 +21,12 @@ pub fn driver_query_inspect_api_surface(args: DomainVec[String], compiler_exe: S
     let mut argv = Vec[String].with_capacity(args.len())
     for a in args { argv.push(a) }
     return driver_inspect_api_surface_cli(argv.as_slice(), compiler_exe, out, err)
+}
+
+pub fn driver_query_api_diff(args: DomainVec[String], compiler_exe: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut argv = Vec[String].with_capacity(args.len())
+    for a in args { argv.push(a) }
+    return driver_api_diff_cli(argv.as_slice(), compiler_exe, out, err)
 }
 
 struct QueryIndex {
@@ -694,16 +700,16 @@ fn query_api_spec_by_primary(primary: String) -> Option[QueryApiContractSpec] {
         return Some(query_api_spec_make("std.unicode.text.utf16", "std.unicode.text.utf16", "utf16", "String", "borrow", "", "", "", "utf16_code_unit"))
     }
     if primary == "std.cmp.Eq" {
-        return Some(query_api_spec_cmp_trait("std.cmp.Eq", "equality", "std.derive.derive_eq", 32, "pub trait Eq", "import std.cmp.{Eq}"))
+        return Some(query_api_spec_cmp_trait("std.cmp.Eq", "equality", "std.derive.derive_eq", 74, "pub trait Eq", "import std.cmp.{Eq}"))
     }
     if primary == "std.cmp.Ord" {
-        return Some(query_api_spec_cmp_trait("std.cmp.Ord", "total_order", "std.derive.derive_ord", 41, "pub trait Ord", "import std.cmp.{Ord}"))
+        return Some(query_api_spec_cmp_trait("std.cmp.Ord", "total_order", "std.derive.derive_ord", 81, "pub trait Ord", "import std.cmp.{Ord}"))
     }
     if primary == "std.cmp.PartialOrd" {
-        return Some(query_api_spec_cmp_trait("std.cmp.PartialOrd", "partial_order", "", 37, "pub trait PartialOrd", "import std.cmp.{PartialOrd}"))
+        return Some(query_api_spec_cmp_trait("std.cmp.PartialOrd", "partial_order", "", 76, "pub trait PartialOrd", "import std.cmp.{PartialOrd}"))
     }
     if primary == "std.hash.Hasher" {
-        return Some(query_api_spec_make("std.hash.Hasher", "std.hash.hasher", "hash", "generic", "borrow", "", "std.hash.BuildHasher,std.derive.derive_hash", "", ""))
+        return Some(query_api_spec_make("std.hash.Hasher", "std.hash.hasher", "hash", "generic", "borrow", "", "std.hash.BuildHasher,std.hash.Hash,std.derive.derive_hash", "", ""))
     }
     if primary == "std.collections.Vec.iter_get" {
         return Some(query_api_spec_make("std.collections.Vec.iter_get", "std.collections.vec.iter_get", "traverse", "Vec", "borrow", "collection", "std.collections.Vec.iter_len", "", ""))
@@ -722,6 +728,19 @@ fn query_api_spec_by_primary(primary: String) -> Option[QueryApiContractSpec] {
     }
     if primary == "std.iter.generic.collect" {
         return Some(query_api_spec_make("std.iter.generic.collect", "std.iter.generic.collect", "collect", "iterator", "move", "terminal", "", "", ""))
+    }
+    if primary == "x.otel.OtlpBatchExporter.with_bounds" {
+        return Some(query_api_spec_make(
+            "x.otel.OtlpBatchExporter.with_bounds",
+            "x.otel.otlpbatchexporter.with_bounds",
+            "export_otlp_traces",
+            "otel",
+            "owned",
+            "",
+            "x.otel.OtlpBatchExporter.new,x.otel.OtlpExportBounds.defaults",
+            "",
+            "",
+        ))
     }
     return None
 }
@@ -753,6 +772,10 @@ fn query_api_spec_by_intent(key: String) -> Option[QueryApiContractSpec] {
     if key == "traverse set" || norm == "traverse set" { return query_api_spec_by_primary("std.collections.HashSet.iter_get") }
     if key == "transform iterator" || norm == "transform iterator" { return query_api_spec_by_primary("std.iter.generic.map") }
     if key == "collect iterator" || norm == "collect iterator" { return query_api_spec_by_primary("std.iter.generic.collect") }
+    if key == "export_otlp_traces otel" || norm == "export otlp traces otel" ||
+        norm == "export otlp traces" || norm == "bounded otlp export" {
+        return query_api_spec_by_primary("x.otel.OtlpBatchExporter.with_bounds")
+    }
     return None
 }
 
@@ -832,7 +855,7 @@ fn query_api_spec_for_symbol(symbol: String) -> Option[(QueryApiContractSpec, bo
         let spec = query_api_spec_by_primary("std.cmp.Ord") ?? { return None }
         return Some((spec, true))
     }
-    if symbol == "std.hash.BuildHasher" || symbol == "std.derive.derive_hash" {
+    if symbol == "std.hash.BuildHasher" || symbol == "std.hash.Hash" || symbol == "std.derive.derive_hash" {
         let spec = query_api_spec_by_primary("std.hash.Hasher") ?? { return None }
         return Some((spec, true))
     }
@@ -848,6 +871,10 @@ fn query_api_spec_for_symbol(symbol: String) -> Option[(QueryApiContractSpec, bo
         let spec = query_api_spec_by_primary("std.collections.HashSet.iter_get") ?? { return None }
         return Some((spec, true))
     }
+    if symbol == "x.otel.OtlpBatchExporter.new" || symbol == "x.otel.OtlpExportBounds.defaults" {
+        let spec = query_api_spec_by_primary("x.otel.OtlpBatchExporter.with_bounds") ?? { return None }
+        return Some((spec, true))
+    }
     return None
 }
 
@@ -860,10 +887,8 @@ fn query_api_is_compat_alias_symbol(symbol: String) -> bool {
 }
 
 fn query_api_is_legacy_key_symbol(symbol: String) -> bool {
-    return symbol == "std.collections.HashKey" ||
-        symbol == "std.collections.StableHashKey" ||
-        symbol == "std.collections.btree.BTreeKey" ||
-        symbol == "std.collections.btree.StableOrdKey"
+    return symbol == "std.collections.StableHashKey" ||
+        symbol == "std.collections.StableOrdKey"
 }
 
 fn query_api_is_internal_symbol(symbol: String) -> bool {
@@ -1115,7 +1140,12 @@ fn query_build_api_contract_json(
         b.field_str("reexport_of", spec.primary)
         b.field_str("queried_reexport", matched_reexport)
     }
-    b.field_str("source", if from_index { "offline_index+contracts/std_api_manifest.json" } else { "contracts/std_api_manifest.json" })
+    let is_x_otel_pilot = starts_with(spec.primary, "x.otel.")
+    if is_x_otel_pilot {
+        b.field_str("source", if from_index { "offline_index+contracts/x_otel_pilot_manifest.json" } else { "contracts/x_otel_pilot_manifest.json" })
+    } else {
+        b.field_str("source", if from_index { "offline_index+contracts/std_api_manifest.json" } else { "contracts/std_api_manifest.json" })
+    }
     b.field_str("evidence_source", if from_index { "static_fact" } else { "declared" })
 
     b.begin_field_object("evidence_sources")
@@ -1190,6 +1220,65 @@ fn query_build_api_contract_json(
     query_emit_provenance_field(mut b, "execute", "", "unknown")
     query_emit_provenance_field(mut b, "destroy", "", "unknown")
     b.end_object()
+    if is_x_otel_pilot {
+        b.field_str("reuses_std_manifest", "contracts/std_api_manifest.json")
+        b.begin_field_object("applicable_platforms")
+        b.begin_field_array("native_targets")
+        b.elem_str("x86_64-apple-darwin")
+        b.elem_str("aarch64-apple-darwin")
+        b.elem_str("x86_64-unknown-linux-gnu")
+        b.elem_str("x86_64-unknown-linux-musl")
+        b.elem_str("aarch64-unknown-linux-musl")
+        b.elem_str("x86_64-pc-windows-msvc")
+        b.end_array()
+        b.field_str("wasm32-wasip2_live_http", "unsupported")
+        b.field_str("wasm32-wasip2_pure_encode", "unknown")
+        b.field_str("evidence_source", "declared")
+        b.end_object()
+        b.begin_field_object("bounded_defaults")
+        b.begin_field_object("response_body")
+        b.field_i64("default", 65536)
+        b.field_str("unit", "bytes")
+        b.field_str("over_limit_error", "x.otel.OtlpExportErr.ResponseTooLarge")
+        b.field_str("relaxation", "x.otel.OtlpExportBounds.with_max_response_bytes")
+        b.field_str("evidence_source", "declared")
+        b.end_object()
+        b.begin_field_object("queue")
+        b.field_i64("default", 64)
+        b.field_str("unit", "spans")
+        b.field_str("over_limit_error", "x.otel.OtlpExportErr.BatchFull")
+        b.field_str("relaxation", "x.otel.OtlpExportBounds.with_max_queue_spans")
+        b.field_str("evidence_source", "declared")
+        b.end_object()
+        b.begin_field_object("concurrency")
+        b.field_i64("default", 4)
+        b.field_str("unit", "inflight_exports")
+        b.field_str("over_limit_error", "x.otel.OtlpExportErr.ConcurrencyLimitExceeded")
+        b.field_str("relaxation", "x.otel.OtlpExportBounds.with_max_concurrent_exports")
+        b.field_str("evidence_source", "declared")
+        b.end_object()
+        b.begin_field_object("retries")
+        b.field_i64("default", 1)
+        b.field_str("unit", "retries")
+        b.field_str("over_limit_error", "x.otel.OtlpExportErr.RetryLimitExceeded")
+        b.field_str("relaxation", "x.otel.OtlpExportBounds.with_max_retries")
+        b.field_str("evidence_source", "declared")
+        b.end_object()
+        b.begin_field_object("total_timeout")
+        b.field_i64("default", 5000)
+        b.field_str("unit", "ms")
+        b.field_str("over_limit_error", "x.otel.OtlpExportErr.TimedOut")
+        b.field_str("relaxation", "x.otel.OtlpExportBounds.with_total_timeout_ms")
+        b.field_str("evidence_source", "declared")
+        b.end_object()
+        b.end_object()
+        b.begin_field_object("unsupported_capabilities")
+        query_emit_provenance_field(mut b, "grpc_protobuf_transport", "unsupported", "declared")
+        query_emit_provenance_field(mut b, "persistent_disk_spool", "unsupported", "declared")
+        query_emit_provenance_field(mut b, "wasm32_wasip2_live_http_export", "unsupported", "declared")
+        query_emit_provenance_field(mut b, "tail_sampling", "", "unknown")
+        b.end_object()
+    }
     b.end_object()
 
     b.end_object()
@@ -1383,7 +1472,7 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     // Reserve envelope bytes, counting worst-case JSON escapes in the query.
     let mut used = if options.json { 155 + 6 * str_len(input.text) } else { 0 }
     if has_fallback_spec {
-        if options.json && budget < 4096 { budget = 4096 }
+        if options.json && budget < 6144 { budget = 6144 }
         let (row, rendered) = query_synthesize_manifest_row(fallback_spec, index.version, options, matched_alias)
         if options.json {
             builder.elem_raw(row)
@@ -1423,8 +1512,8 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
                     query_enrich_row_with_contract(raw_row, index.version, c2, intent, options.json, matched_alias, matched_reexport)
                 }
                 if row == "" { continue }
-                if has_contract && options.json && layer != "l0" && budget < 4096 {
-                    budget = 4096
+                if has_contract && options.json && layer != "l0" && budget < 6144 {
+                    budget = 6144
                 }
                 if options.code {
                     if !is_recipe || str_len(rendered) > 8192 { return None }

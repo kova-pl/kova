@@ -7,17 +7,28 @@ import std.io.{IoErr, Reader}
 
 @no_alloc
 @no_suspend
-extern "C" fn memmove(dst: i64, src: i64, bytes: i64) -> i64
+extern "C" fn memmove(dst: *mut u8, src: *const u8, bytes: usize) -> *mut u8
 
 @no_alloc
 @no_suspend
-extern "C" fn memset(address: i64, byte: i32, bytes: i64) -> i64
+extern "C" fn memset(address: *mut u8, byte: i32, bytes: usize) -> *mut u8
 
 @inline
 @no_alloc
 @no_suspend
-fn write_buf_slice(data: usize, count: usize) -> []u8 {
-    let words: [2]usize = [data, count]
+fn write_buf_offset(count: i64) -> usize {
+    let Some(offset) = builtin.try_to[usize](count) else {
+        assert_msg(false, "invalid WriteBuf extent")
+        return 0
+    }
+    return offset
+}
+
+@inline
+@no_alloc
+@no_suspend
+fn write_buf_slice(data: usize, count: i64) -> []u8 {
+    let words: [2]usize = [data, write_buf_offset(count)]
     let header = words[0..2]
     let address = unsafe { builtin.addr(header.as_ptr()) }
     return unsafe { *ptr.from_addr[*const []u8](address) }
@@ -26,8 +37,8 @@ fn write_buf_slice(data: usize, count: usize) -> []u8 {
 @inline
 @no_alloc
 @no_suspend
-fn write_buf_slice_mut(data: usize, count: usize) -> []mut u8 {
-    let words: [2]usize = [data, count]
+fn write_buf_slice_mut(data: usize, count: i64) -> []mut u8 {
+    let words: [2]usize = [data, write_buf_offset(count)]
     let header = words[0..2]
     let address = unsafe { builtin.addr(header.as_ptr()) }
     return unsafe { *ptr.from_addr[*const []mut u8](address) }
@@ -38,9 +49,9 @@ fn write_buf_slice_mut(data: usize, count: usize) -> []mut u8 {
 /// (`0 <= filled <= initialized <= capacity`).
 pub struct WriteBuf {
     data: usize,
-    cap: usize,
-    filled: usize,
-    initialized: usize,
+    cap: i64,
+    filled: i64,
+    initialized: i64,
 }
 
 impl WriteBuf {
@@ -49,7 +60,7 @@ impl WriteBuf {
     @no_alloc
     @no_suspend
     pub fn uninit(buf: []mut MaybeUninit[u8]) -> WriteBuf {
-        let cap = builtin.lossy_to[usize](buf.len())
+        let cap = buf.len()
         let data = unsafe { builtin.addr(buf.as_mut_ptr()) }
         return WriteBuf {
             data: data,
@@ -64,7 +75,7 @@ impl WriteBuf {
     @no_alloc
     @no_suspend
     pub fn new(buf: []mut u8) -> WriteBuf {
-        let cap = builtin.lossy_to[usize](buf.len())
+        let cap = buf.len()
         let data = unsafe { builtin.addr(buf.as_mut_ptr()) }
         return WriteBuf {
             data: data,
@@ -78,7 +89,7 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn capacity(self) -> usize {
+    pub fn capacity(self) -> i64 {
         return self.cap
     }
 
@@ -86,7 +97,7 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn len(self) -> usize {
+    pub fn len(self) -> i64 {
         return self.filled
     }
 
@@ -94,7 +105,7 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn filled_len(self) -> usize {
+    pub fn filled_len(self) -> i64 {
         return self.filled
     }
 
@@ -102,7 +113,7 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn initialized_len(self) -> usize {
+    pub fn initialized_len(self) -> i64 {
         return self.initialized
     }
 
@@ -110,7 +121,7 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn remaining(self) -> usize {
+    pub fn remaining(self) -> i64 {
         return self.cap - self.filled
     }
 
@@ -143,15 +154,13 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn append(mut self, src: []u8) -> usize {
-        let src_len = builtin.lossy_to[usize](src.len())
+    pub fn append(mut self, src: []u8) -> i64 {
+        let src_len = src.len()
         let rem = self.cap - self.filled
         let n = if src_len < rem { src_len } else { rem }
         if n > 0 {
-            let dst_addr = builtin.lossy_to[i64](self.data + self.filled)
-            let src_addr = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
-            let count = builtin.lossy_to[i64](n)
-            unsafe { let _ = memmove(dst_addr, src_addr, count) }
+            let dst = unsafe { ptr.from_addr[*mut u8](self.data + write_buf_offset(self.filled)) }
+            unsafe { let _ = memmove(dst, src.as_ptr(), write_buf_offset(n)) }
             self.filled += n
             if self.filled > self.initialized {
                 self.initialized = self.filled
@@ -168,7 +177,7 @@ impl WriteBuf {
         if self.filled >= self.cap {
             return false
         }
-        let slot = unsafe { ptr.from_addr[*mut u8](self.data + self.filled) }
+        let slot = unsafe { ptr.from_addr[*mut u8](self.data + write_buf_offset(self.filled)) }
         unsafe { *slot = b }
         self.filled += 1
         if self.filled > self.initialized {
@@ -195,23 +204,23 @@ impl WriteBuf {
     pub fn unfilled_mut(mut self) -> []mut u8 {
         if self.initialized < self.cap {
             let uninit_len = self.cap - self.initialized
-            let dst_addr = builtin.lossy_to[i64](self.data + self.initialized)
-            let count = builtin.lossy_to[i64](uninit_len)
-            unsafe { let _ = memset(dst_addr, 0, count) }
+            let dst = unsafe { ptr.from_addr[*mut u8](self.data + write_buf_offset(self.initialized)) }
+            unsafe { let _ = memset(dst, 0, write_buf_offset(uninit_len)) }
             self.initialized = self.cap
         }
-        return write_buf_slice_mut(self.data + self.filled, self.cap - self.filled)
+        return write_buf_slice_mut(self.data + write_buf_offset(self.filled), self.cap - self.filled)
     }
 
     /// Read bytes from `reader` into the unfilled portion of this buffer and
     /// advance `filled_len()` by the number of bytes read.
-    pub fn read_from[R: Reader](mut self, mut reader: R) -> Result[usize, IoErr] {
+    pub fn read_from[R: Reader](mut self, mut reader: R) -> Result[i64, IoErr] {
         let rem = self.remaining()
         if rem == 0 {
             return Ok(0)
         }
         let dst = self.unfilled_mut()
-        let n = reader.read(dst)?
+        let native = reader.read(dst)?
+        let Some(n) = builtin.try_to[i64](native) else { return Err(IoErr.InvalidInput) }
         if n > rem {
             return Err(IoErr.InvalidInput)
         }
@@ -227,7 +236,7 @@ impl WriteBuf {
     @no_alloc
     @no_suspend
     pub fn unfilled_ptr(mut self) -> *mut u8 {
-        return unsafe { ptr.from_addr[*mut u8](self.data + self.filled) }
+        return unsafe { ptr.from_addr[*mut u8](self.data + write_buf_offset(self.filled)) }
     }
 
     /// Advance `filled_len()` by `n` bytes after writing directly through `unfilled_ptr()`.
@@ -237,8 +246,8 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn advance(mut self, n: usize) -> void {
-        assert_msg(n <= self.cap - self.filled, "WriteBuf.advance exceeds remaining capacity")
+    pub fn advance(mut self, n: i64) -> void {
+        assert_msg(n >= 0 && n <= self.cap - self.filled, "WriteBuf.advance exceeds remaining capacity")
         self.filled += n
         if self.filled > self.initialized {
             self.initialized = self.filled
@@ -253,8 +262,8 @@ impl WriteBuf {
     @inline
     @no_alloc
     @no_suspend
-    pub fn set_init(mut self, n: usize) -> void {
-        assert_msg(n <= self.cap, "WriteBuf.set_init exceeds capacity")
+    pub fn set_init(mut self, n: i64) -> void {
+        assert_msg(n >= 0 && n <= self.cap, "WriteBuf.set_init exceeds capacity")
         if n > self.initialized {
             self.initialized = n
         }

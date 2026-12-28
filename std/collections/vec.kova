@@ -98,12 +98,9 @@ impl[T] Vec[T] {
     }
 
     @no_suspend
-    pub fn reserve(mut self, additional: usize) -> void {
-        let delta = checked_usize_to_i64(additional) catch {
-            assert_msg(false, "Vec capacity exceeded")
-            return
-        }
-        if delta > self.capacity() - self.count { self.grow_slow(delta) }
+    pub fn reserve(mut self, additional: i64) -> void {
+        assert_msg(additional >= 0, "Vec capacity exceeded")
+        if additional > self.capacity() - self.count { self.grow_slow(additional) }
     }
 
     @no_suspend
@@ -114,28 +111,27 @@ impl[T] Vec[T] {
     }
 
     @no_suspend
-    pub fn reserve_total(mut self, capacity: usize) -> void {
+    pub fn reserve_total(mut self, capacity: i64) -> void {
         self.try_reserve_total(capacity) catch { assert_msg(false, "Vec reserve_total failed") }
     }
 
     @no_suspend
-    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
-        let delta = checked_usize_to_i64(additional) catch kind { return Err(kind) }
-        if delta > CUSTOM_MEM_BIT - 1 - self.count { return Err(CollectionErrorKind.CapacityExceeded) }
-        return self.reserve_total_plain(self.count + delta)
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        let target = checked_reserve_target(self.count, additional, CUSTOM_MEM_BIT - 1)?
+        return self.reserve_total_plain(target)
     }
 
     /// At most one allocation. Move the prefix only after allocation succeeds.
     @no_suspend
-    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
-        let total = checked_usize_to_i64(capacity) catch kind { return Err(kind) }
-        return self.reserve_total_plain(total)
+    pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
+        return self.reserve_total_plain(capacity)
     }
 
     // Both paths use the same checked growth policy. Zero means no allocation.
     @no_alloc
     @no_suspend
-    fn next_growth_capacity(self, capacity: i64) -> Result[i64, CollectionErrorKind] {
+    @internal
+    pub fn next_growth_capacity(self, capacity: i64) -> Result[i64, CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
         let cap = self.capacity()
         if capacity <= cap { return Ok(0) }
@@ -143,6 +139,25 @@ impl[T] Vec[T] {
         if capacity > limit { return Err(CollectionErrorKind.CapacityExceeded) }
         let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
         return Ok(next)
+    }
+
+    // Composite owners stage only empty global buffers. Swap allocations
+    // after the last fallible operation. The temporary frees the old bytes
+    // with a zero initialized count, so only self owns the moved prefix.
+    @internal
+    @no_alloc
+    @no_suspend
+    pub fn commit_growth(mut self, mut staged: Vec[T]) -> void {
+        if staged.capacity() == 0 { return }
+        assert(staged.count == 0 && staged.capacity() >= self.count)
+        assert(!self.is_arena_backed() && !staged.is_arena_backed())
+        buffer_copy(staged.data, self.data, self.count * contiguous_stride[T]())
+        let data = self.data
+        let tagged = self.tagged
+        self.data = staged.data
+        self.tagged = staged.tagged
+        staged.data = data
+        staged.tagged = tagged
     }
 
     // Only move the initialized prefix after the new allocation succeeds.
@@ -168,14 +183,22 @@ impl[T] Vec[T] {
         return Ok(void)
     }
 
+    @internal
+    @no_alloc
     @no_suspend
-    pub fn reserve_total_observed(mut self, capacity: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+    pub fn next_growth_capacity_observed(self, capacity: i64, observer: CollectionObserver) -> Result[i64, CollectionErrorKind] {
         let next = self.next_growth_capacity(capacity) catch kind {
             if let CollectionErrorKind.CapacityExceeded = kind {
                 observer.reject(CollectionResourceOp.CapacityRejected)
             }
             return Err(kind)
         }
+        return Ok(next)
+    }
+
+    @no_suspend
+    pub fn reserve_total_observed(mut self, capacity: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        let next = self.next_growth_capacity_observed(capacity, observer)?
         if next == 0 { return Ok(void) }
         if !observer.permits_elements[T](next) {
             observer.reject(CollectionResourceOp.BudgetRejected)
@@ -586,6 +609,38 @@ impl[T] Vec[T] {
         return Some(self.as_mut_slice()[index..index + 1])
     }
 
+    /// Lexical non-escaping zero-copy read view of `self[index]` (zero `'a` lifetimes).
+    ///
+    /// Borrows the element in place for the lexical scope of `visit` without copying,
+    /// allocating, or suspending—even when `T` is a `NonCopy` / `@unique` aggregate.
+    /// Returns `None` without invoking `visit` when `index` is out of bounds.
+    @no_suspend
+    @effects_of(visit)
+    @scoped(visit)
+    @callback_sync(visit)
+    @inline(always)
+    pub fn view_at[R](self, index: i64, visit: @no_suspend fn(T) -> R) -> Option[R] {
+        if !self.contains_index(index) { return None }
+        let items = self.as_slice()
+        return Some(visit(items[index]))
+    }
+
+    /// Lexical non-escaping zero-copy mutable view of `self[index]` (zero `'a` lifetimes).
+    ///
+    /// Mutates `self[index]` in place for the lexical scope of `visit` with zero heap
+    /// allocations, zero deep copies, and zero suspension points while the exclusive
+    /// borrow is held. Returns `None` without invoking `visit` when `index` is out of bounds.
+    @no_suspend
+    @effects_of(visit)
+    @scoped(visit)
+    @callback_sync(visit)
+    @inline(always)
+    pub fn view_mut_at[R](mut self, index: i64, visit: @no_suspend fn(mut T) -> R) -> Option[R] {
+        if !self.contains_index(index) { return None }
+        let items = self.as_mut_slice()
+        return Some(visit(mut items[index]))
+    }
+
     /// Copy elements only. Use replace for owners and recover the input on rejection.
     @no_suspend
     @inline(always)
@@ -736,7 +791,7 @@ impl[T: BitwiseCopy] Vec[T] {
             self.truncate(new_len)
             return
         }
-        self.reserve_total(builtin.lossy_to[usize](new_len))
+        self.reserve_total(new_len)
         while self.count < new_len { self.push(value) }
     }
 

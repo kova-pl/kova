@@ -12,13 +12,13 @@ Its schema-1 tier and target_repo describe older extraction plans. The B0
 (`4cc440ad9`) baseline froze 60 package keys (`24` `TIER1_FREEZE`, `15`
 `STD_EXPERIMENTAL`, `17` `MOVE_TO_X` — correcting the prior count-column
 typo of `18` while listing `17` — and `4` `INTERNAL_ONLY`). The table below
-aligns with the 66 live manifest keys after 6 post-B0 package additions.
+aligns with the 67 live manifest keys after 7 post-B0 package additions.
 Internal visibility always takes precedence.
 
 | Tier | Count | Cutover imports |
 | --- | ---: | --- |
 | TIER1_FREEZE | 27 | std.bytes, std.cmp, std.collections, std.core, std.encoding, std.err, std.ffi, std.fmt, std.fs, std.hash, std.io, std.iter, std.json, std.math, std.mem, std.net, std.os, std.par, std.path, std.process, std.rand, std.regex, std.sync, std.task, std.text, std.time, std.url |
-| STD_EXPERIMENTAL | 18 | std.alloc, std.bits, std.cli, std.compress, std.crypto, std.derive, std.dev, std.http, std.meta, std.obs, std.serde, std.signal, std.simd, std.testing, std.tls, std.unicode, std.uuid, std.validate |
+| STD_EXPERIMENTAL | 19 | std.alloc, std.bits, std.check, std.cli, std.compress, std.crypto, std.derive, std.dev, std.http, std.meta, std.obs, std.serde, std.signal, std.simd, std.testing, std.tls, std.unicode, std.uuid, std.validate |
 | MOVE_TO_X | 17 | x.archive, x.cache, x.config, x.config_core, x.csv, x.decimal, x.diag, x.dotenv, x.fs, x.otel, x.resilience, x.schema, x.semver, x.tls, x.toml, x.validate, x.yaml |
 | INTERNAL_ONLY | 4 | std.sys, std.contracts, std.internal, std.recipes |
 
@@ -57,6 +57,7 @@ disputes below remain open for `KOV-1653`:
 | std.bits | STD_EXPERIMENTAL | absent | Classified `STD_EXPERIMENTAL` in manifest, but `std/bits/bits.kova` omits `@experimental(...)` (no W0113) — add marker or formally review tier in `KOV-1653`. |
 | std.derive | STD_EXPERIMENTAL | absent | Classified `STD_EXPERIMENTAL` in manifest, but `std/derive/*.kova` omit `@experimental(...)` (no W0113) — add marker or formally review tier in `KOV-1653`. |
 | std.simd | STD_EXPERIMENTAL | absent | Classified `STD_EXPERIMENTAL` in manifest, but `std/simd/simd.kova` omits `@experimental(...)` (no W0113) — add marker or formally review tier in `KOV-1653`. |
+| std.check | STD_EXPERIMENTAL | present | Added by RFC-0029 v2 (`KOV-1809`); `std/check/*.kova` carry package-level `@experimental(...)` markers. |
 
 ## Capacity and ownership
 

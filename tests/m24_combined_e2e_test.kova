@@ -4,7 +4,7 @@
 //! top-level std.collections.IndexMap together under --sanitize=mem (0 leaks).
 package m24_combined_e2e
 
-import std.collections.{IndexMap, MapEntryView, Vec}
+import std.collections.{IndexMap, MapEntryRef, Vec}
 import std.err.{AnyError, ErrorDisplay}
 import std.ffi.{out_i64}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, decode}
@@ -268,19 +268,20 @@ fn execute_pipeline(
     let parsed_meta = decode[ItemMeta](raw_meta, |c: JsonCursor| ItemMeta.decode_json(c))?
 
     // 4. Populate IndexMap in deterministic insertion order, mutate, sort
-    let _ = scope.index.insert("beta", 20)
     let _ = scope.index.insert("alpha", item.id)
+    let _ = scope.index.insert("beta", 20)
     let _ = scope.index.insert("gamma", 5)
     if let Some(mut v) = scope.index.get_mut("beta") {
         v[0] = 25
     }
     let _ = scope.index.shift_remove("gamma")
-    scope.index.sort_by(|a: MapEntryView[String, i64], b: MapEntryView[String, i64]| -> bool {
-        return a.value < b.value
+    scope.index.sort_by_borrowed(|a: MapEntryRef[String, i64], b: MapEntryRef[String, i64]| -> bool {
+        return a.value[0] < b.value[0]
     })
     assert_eq(scope.index.len(), 2)
-    let Some(first) = scope.index.get_index(0) else { return Err(ServiceErr.Invalid("missing first")) }
-    let Some(second) = scope.index.get_index(1) else { return Err(ServiceErr.Invalid("missing second")) }
+    // Pop from the end to transfer both owned keys into the response.
+    let Some(second) = scope.index.pop() else { return Err(ServiceErr.Invalid("missing second")) }
+    let Some(first) = scope.index.pop() else { return Err(ServiceErr.Invalid("missing first")) }
     assert_msg(first.key == "beta" && first.value == 25, "sorted index[0]")
     assert_msg(second.key == "alpha" && second.value == 101, "sorted index[1]")
 

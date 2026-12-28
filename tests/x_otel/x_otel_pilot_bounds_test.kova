@@ -1,0 +1,479 @@
+//! Runnable verification tests for KOV-1971 (`x.otel` bounded defaults pilot).
+//! Verifies BOTH over-limit rejections AND explicit relaxation paths for:
+//! - Response body cap (default 64 KiB -> ResponseTooLarge; relaxed -> 200 OK)
+//! - Queue cap (default 64 spans -> BatchFull; relaxed -> succeeds)
+//! - Concurrency cap (default 4 inflight -> ConcurrencyLimitExceeded; relaxed -> succeeds)
+//! - Retry cap (default 1 retry -> RetryLimitExceeded; relaxed -> succeeds; 400 never retried)
+//! - Invalid bounds rejection (InvalidBounds)
+
+package tests.x_otel.x_otel_pilot_bounds_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.io.{write_all}
+import std.net.{TcpListener}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{repeat}
+import std.time.{Deadline, Duration}
+import x.otel.{
+    OTLP_DEFAULT_MAX_CONCURRENT_EXPORTS,
+    OTLP_DEFAULT_MAX_QUEUE_SPANS,
+    OTLP_DEFAULT_MAX_RESPONSE_BYTES,
+    OTLP_DEFAULT_MAX_RETRIES,
+    OTLP_DEFAULT_TOTAL_TIMEOUT_MS,
+    OTLP_SPAN_KIND_SERVER,
+    OTLP_STATUS_OK,
+    OtlpBatchExporter,
+    OtlpExportBounds,
+    OtlpExportErr,
+    OtlpSpan,
+    SpanGranularity,
+}
+
+fn make_span(id: u64) -> OtlpSpan {
+    return OtlpSpan {
+        trace_id_hi: 0x4bf92f3577b34da6,
+        trace_id_lo: 0xa3ce929d0e0e4736,
+        span_id: id,
+        parent_span_id: 0,
+        name: "POST /v1/traces",
+        kind: OTLP_SPAN_KIND_SERVER,
+        start_time_unix_ns: 1734240000000000000,
+        end_time_unix_ns: 1734240000010000000,
+        status_code: OTLP_STATUS_OK,
+        status_message: "",
+        granularity: SpanGranularity.HttpBoundary,
+        attr1_key: "http.method",
+        attr1_val: "POST",
+        attr2_key: "",
+        attr2_val: "",
+        attr3_key: "",
+        attr3_val: "",
+    }
+}
+
+@test("invalid bounds fail closed with OtlpExportErr.InvalidBounds")
+fn test_invalid_bounds_rejected() {
+    let base = OtlpExportBounds.defaults()
+    assert_eq(base.max_response_bytes, OTLP_DEFAULT_MAX_RESPONSE_BYTES)
+    assert_eq(base.max_queue_spans, OTLP_DEFAULT_MAX_QUEUE_SPANS)
+    assert_eq(base.max_concurrent_exports, OTLP_DEFAULT_MAX_CONCURRENT_EXPORTS)
+    assert_eq(base.max_retries, OTLP_DEFAULT_MAX_RETRIES)
+    assert_eq(base.total_timeout_ms, OTLP_DEFAULT_TOTAL_TIMEOUT_MS)
+
+    assert(match base.with_max_response_bytes(0) { Err(OtlpExportErr.InvalidBounds) => true, _ => false })
+    assert(match base.with_max_queue_spans(0) { Err(OtlpExportErr.InvalidBounds) => true, _ => false })
+    assert(match base.with_max_concurrent_exports(0) { Err(OtlpExportErr.InvalidBounds) => true, _ => false })
+    assert(match base.with_max_retries(-1) { Err(OtlpExportErr.InvalidBounds) => true, _ => false })
+    assert(match base.with_total_timeout_ms(0) { Err(OtlpExportErr.InvalidBounds) => true, _ => false })
+
+    // Zero retries is a valid explicit tightening.
+    let zero_retry = base.with_max_retries(0) catch { assert(false); return }
+    assert_eq(zero_retry.max_retries, 0)
+}
+
+@test("queue cap: default 64 rejects overflow with BatchFull and explicit relaxation admits larger batch")
+fn test_queue_cap_rejection_and_relaxation() {
+    let defaults = OtlpExportBounds.defaults()
+    let mut exp = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", defaults) catch {
+        assert(false)
+        return
+    }
+    let mut i: i64 = 0
+    while i < 64 {
+        assert(exp.record_span(make_span(builtin.bitcast[u64](i + 1))).is_ok())
+        i += 1
+    }
+    assert(match exp.record_span(make_span(65)) {
+        Err(OtlpExportErr.BatchFull) => true,
+        _ => false,
+    })
+    assert_eq(exp.pending_len(), 64)
+    assert_eq(exp.dropped_overflow, 1)
+
+    let relaxed = defaults.with_max_queue_spans(80) catch { assert(false); return }
+    let mut wide = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", relaxed) catch {
+        assert(false)
+        return
+    }
+    let mut j: i64 = 0
+    while j < 75 {
+        assert(wide.record_span(make_span(builtin.bitcast[u64](j + 1))).is_ok())
+        j += 1
+    }
+    assert_eq(wide.pending_len(), 75)
+    assert_eq(wide.dropped_overflow, 0)
+}
+
+@test("concurrency cap: default 4 rejects 5th inflight export and explicit relaxation admits 6")
+fn test_concurrency_cap_rejection_and_relaxation() {
+    let defaults = OtlpExportBounds.defaults()
+    let mut exp = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", defaults) catch {
+        assert(false)
+        return
+    }
+    let mut i: i64 = 0
+    while i < 4 {
+        assert(exp.try_begin_export().is_ok())
+        i += 1
+    }
+    assert(match exp.try_begin_export() {
+        Err(OtlpExportErr.ConcurrencyLimitExceeded) => true,
+        _ => false,
+    })
+    assert_eq(exp.rejected_concurrency, 1)
+    assert_eq(exp.inflight_exports, 4)
+
+    // Flushing while all 4 slots are occupied also fails closed with ConcurrencyLimitExceeded.
+    assert(exp.record_span(make_span(1)).is_ok())
+    assert(match exp.flush_http_url("http://127.0.0.1:1/v1/traces") {
+        Err(OtlpExportErr.ConcurrencyLimitExceeded) => true,
+        _ => false,
+    })
+
+    while i > 0 {
+        exp.end_export()
+        i -= 1
+    }
+    assert_eq(exp.inflight_exports, 0)
+
+    let relaxed = defaults.with_max_concurrent_exports(6) catch { assert(false); return }
+    let mut wide = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", relaxed) catch {
+        assert(false)
+        return
+    }
+    let mut k: i64 = 0
+    while k < 6 {
+        assert(wide.try_begin_export().is_ok())
+        k += 1
+    }
+    assert_eq(wide.inflight_exports, 6)
+    assert_eq(wide.rejected_concurrency, 0)
+    while k > 0 {
+        wide.end_export()
+        k -= 1
+    }
+}
+
+@test("response body cap: default 64 KiB rejects 70 KiB reply and explicit relaxation accepts it")
+fn test_response_body_cap_rejection_and_relaxation() {
+    let payload_size: i64 = 70000
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let hits = Channel[i64].new(2)
+    defer hits.destroy()
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+
+    let out_hits = hits
+    assert(mgr.spawn(move mut || {
+        defer listener.close()
+        let mut body = Bytes.try_with_capacity(payload_size) catch { return }
+        defer body.drop()
+        let mut b: i64 = 0
+        while b < payload_size {
+            body.push_byte(97) catch { return }
+            b += 1
+        }
+        let head = Bytes.from_str(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+            fmt_i64(payload_size) + "\r\nConnection: close\r\n\r\n"
+        ) catch { return }
+        defer head.drop()
+
+        // Serve 2 connections: first hits default 64 KiB cap (no retries!), second uses relaxed 128 KiB cap.
+        let mut count: i64 = 0
+        while count < 2 {
+            let mut peer = listener.accept() catch { break }
+            let _ = peer.recv_bounded(ByteSize.b(16384)) catch { "" }
+            write_all(mut peer, head.as_slice()) catch {}
+            write_all(mut peer, body.as_slice()) catch {}
+            peer.close()
+            count += 1
+        }
+        let _ = out_hits.send(count)
+    }).is_ok())
+
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/v1/traces"
+
+    // 1. Default 64 KiB cap rejects 70 KiB body with ResponseTooLarge (0 retries, batch retained).
+    let mut strict = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", OtlpExportBounds.defaults()) catch {
+        assert(false)
+        return
+    }
+    assert(strict.record_span(make_span(1)).is_ok())
+    assert(match strict.flush_http_url(url) {
+        Err(OtlpExportErr.ResponseTooLarge) => true,
+        _ => false,
+    })
+    assert_eq(strict.rejected_response_too_large, 1)
+    assert_eq(strict.retry_attempts, 0)
+    assert_eq(strict.pending_len(), 1)
+    assert_eq(strict.inflight_exports, 0)
+
+    // 2. Explicit relaxation to 128 KiB accepts the same 70 KiB response and drains the batch.
+    let relaxed = OtlpExportBounds.defaults().with_max_response_bytes(131072) catch {
+        assert(false)
+        return
+    }
+    let mut wide = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", relaxed) catch {
+        assert(false)
+        return
+    }
+    assert(wide.record_span(make_span(2)).is_ok())
+    let ok_status = wide.flush_http_url(url) catch {
+        assert_msg(false, "relaxed response cap should succeed")
+        return
+    }
+    assert_eq(ok_status, 200)
+    assert_eq(wide.pending_len(), 0)
+    assert_eq(wide.exported_spans, 1)
+
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    assert_eq(hits.recv() catch { -1 }, 2)
+}
+
+@test("retry cap: default 1 retry rejects 3rd failure with RetryLimitExceeded, relaxation succeeds, 400 never retried")
+fn test_retry_cap_rejection_relaxation_and_non_retryable() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let counts = Channel[i64].new(4)
+    defer counts.destroy()
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+
+    let out_counts = counts
+    assert(mgr.spawn(move mut || {
+        defer listener.close()
+        let resp_503 = Bytes.from_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy") catch { return }
+        defer resp_503.drop()
+        let resp_200 = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch { return }
+        defer resp_200.drop()
+        let resp_400 = Bytes.from_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad") catch { return }
+        defer resp_400.drop()
+
+        // Group 1 (default max_retries=1): 2 requests both get 503 -> RetryLimitExceeded.
+        let mut g1: i64 = 0
+        while g1 < 2 {
+            let mut p = listener.accept() catch { return }
+            let _ = p.recv_bounded(ByteSize.b(16384)) catch { "" }
+            write_all(mut p, resp_503.as_slice()) catch {}
+            p.close()
+            g1 += 1
+        }
+
+        // Group 2 (relaxed max_retries=2): 503, 503, then 200 OK -> succeeds in 3 attempts.
+        let mut g2: i64 = 0
+        while g2 < 3 {
+            let mut p = listener.accept() catch { return }
+            let _ = p.recv_bounded(ByteSize.b(16384)) catch { "" }
+            if g2 < 2 {
+                write_all(mut p, resp_503.as_slice()) catch {}
+            } else {
+                write_all(mut p, resp_200.as_slice()) catch {}
+            }
+            p.close()
+            g2 += 1
+        }
+
+        // Group 3 (400 Bad Request): must NOT retry even when max_retries=3 (only 1 request).
+        let mut p3 = listener.accept() catch { return }
+        let _ = p3.recv_bounded(ByteSize.b(16384)) catch { "" }
+        write_all(mut p3, resp_400.as_slice()) catch {}
+        p3.close()
+
+        let _ = out_counts.send(g1)
+        let _ = out_counts.send(g2)
+        let _ = out_counts.send(1)
+    }).is_ok())
+
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/v1/traces"
+
+    // 1. Default max_retries=1: 503 + 503 hits RetryLimitExceeded after 1 retry.
+    let mut strict = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", OtlpExportBounds.defaults()) catch {
+        assert(false)
+        return
+    }
+    assert(strict.record_span(make_span(1)).is_ok())
+    assert(match strict.flush_http_url(url) {
+        Err(OtlpExportErr.RetryLimitExceeded) => true,
+        _ => false,
+    })
+    assert_eq(strict.retry_attempts, 1)
+    assert_eq(strict.pending_len(), 1)
+
+    // 2. Relaxed max_retries=2: 503 + 503 + 200 succeeds after 2 retries.
+    let relaxed = OtlpExportBounds.defaults().with_max_retries(2) catch { assert(false); return }
+    let mut wide = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", relaxed) catch {
+        assert(false)
+        return
+    }
+    assert(wide.record_span(make_span(2)).is_ok())
+    let status = wide.flush_http_url(url) catch {
+        assert_msg(false, "relaxed retry cap should succeed on 3rd attempt")
+        return
+    }
+    assert_eq(status, 200)
+    assert_eq(wide.retry_attempts, 2)
+    assert_eq(wide.exported_spans, 1)
+
+    // 3. Non-retryable 400 Bad Request fails immediately with TransportFailed (0 retries).
+    let high_retry = OtlpExportBounds.defaults().with_max_retries(3) catch { assert(false); return }
+    let mut bad_req = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", high_retry) catch {
+        assert(false)
+        return
+    }
+    assert(bad_req.record_span(make_span(3)).is_ok())
+    assert(match bad_req.flush_http_url(url) {
+        Err(OtlpExportErr.TransportFailed) => true,
+        _ => false,
+    })
+    assert_eq(bad_req.retry_attempts, 0)
+
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+    assert_eq(counts.recv() catch { -1 }, 2)
+    assert_eq(counts.recv() catch { -1 }, 3)
+    assert_eq(counts.recv() catch { -1 }, 1)
+}
+
+@test("queue cap honors a mutated max_batch_size as one authoritative queue limit")
+fn test_queue_cap_honors_mutated_max_batch_size() {
+    let mut exp = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", OtlpExportBounds.defaults()) catch {
+        assert(false)
+        return
+    }
+    exp.max_batch_size = 2
+    assert(exp.record_span(make_span(1)).is_ok())
+    assert(exp.record_span(make_span(2)).is_ok())
+    assert(match exp.record_span(make_span(3)) {
+        Err(OtlpExportErr.BatchFull) => true,
+        _ => false,
+    })
+    assert_eq(exp.pending_len(), 2)
+    assert_eq(exp.dropped_overflow, 1)
+}
+
+@test("OTLP retry honors Retry-After and returns TimedOut before exceeding deadline")
+fn test_retry_after_respects_deadline() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+
+    assert(mgr.spawn(move mut || {
+        defer listener.close()
+        let mut p = listener.accept() catch { return }
+        let _ = p.recv_bounded(ByteSize.b(16384)) catch { "" }
+        let resp = Bytes.from_str(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ) catch { p.close(); return }
+        defer resp.drop()
+        write_all(mut p, resp.as_slice()) catch {}
+        p.close()
+    }).is_ok())
+
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/v1/traces"
+    let mut exp = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", OtlpExportBounds.defaults()) catch {
+        assert(false)
+        return
+    }
+    assert(exp.record_span(make_span(7)).is_ok())
+    let res = exp.flush_http_until(url, Deadline.after(Duration.from_ms(80)))
+    assert_msg(match res {
+        Err(OtlpExportErr.TimedOut) => true,
+        _ => false,
+    }, "Retry-After: 1 must not sleep or retry past an 80ms deadline")
+    assert_eq(exp.retry_attempts, 0)
+    assert_eq(exp.pending_len(), 1)
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}
+
+@test("oversized outbound OTLP payload is PayloadTooLarge and does not bump response rejection")
+fn test_oversized_outbound_payload_is_distinct_error() {
+    let mut exp = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", OtlpExportBounds.defaults()) catch {
+        assert(false)
+        return
+    }
+    let mut giant = make_span(9)
+    giant.name = repeat("x", 9 * 1024 * 1024)
+    assert(exp.record_span(giant).is_ok())
+    let res = exp.flush_http_url("http://127.0.0.1:1/v1/traces")
+    assert_msg(match res {
+        Err(OtlpExportErr.PayloadTooLarge) => true,
+        _ => false,
+    }, "outbound payload over the HTTP body limit must report PayloadTooLarge")
+    assert_eq(exp.rejected_response_too_large, 0)
+    assert_eq(exp.retry_attempts, 0)
+    assert_eq(exp.pending_len(), 1)
+}
+
+@test("shared concurrency gate rejects a real concurrent OTLP flush")
+fn test_shared_concurrency_gate_real_flushes() {
+    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = listener.port
+    let seen = Channel[i64].new(1)
+    defer seen.destroy()
+    let release = Channel[i64].new(1)
+    defer release.destroy()
+    let results = Channel[i64].new(1)
+    defer results.destroy()
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+
+    let s_seen = seen
+    let s_release = release
+    assert(mgr.spawn(move mut || {
+        defer listener.close()
+        let mut p = listener.accept() catch { let _ = s_seen.send(-1); return }
+        let _ = p.recv_bounded(ByteSize.b(16384)) catch { "" }
+        let _ = s_seen.send(1)
+        let _ = s_release.recv()
+        let resp = Bytes.from_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch {
+            p.close()
+            return
+        }
+        defer resp.drop()
+        write_all(mut p, resp.as_slice()) catch {}
+        p.close()
+    }).is_ok())
+
+    let one = OtlpExportBounds.defaults().with_max_concurrent_exports(1) catch { assert(false); return }
+    let mut first = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", one) catch { assert(false); return }
+    let gate = first.shared_gate()
+    let mut second = OtlpBatchExporter.with_bounds("svc", "0.5.1", "test", one) catch { assert(false); return }
+    second = second.with_shared_gate(gate)
+    assert(first.record_span(make_span(11)).is_ok())
+    assert(second.record_span(make_span(12)).is_ok())
+
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/v1/traces"
+    let first_url = url
+    let out_results = results
+    assert(mgr.spawn(move mut || {
+        let code: i64 = match first.flush_http_url(first_url) {
+            Ok(200) => 1,
+            Ok(other) => 1000 + other,
+            Err(OtlpExportErr.ConcurrencyLimitExceeded) => 2,
+            Err(OtlpExportErr.TransportFailed) => -1,
+            Err(OtlpExportErr.ResponseTooLarge) => -2,
+            Err(OtlpExportErr.RetryLimitExceeded) => -3,
+            Err(OtlpExportErr.TimedOut) => -4,
+            Err(OtlpExportErr.Canceled) => -5,
+            Err(OtlpExportErr.PayloadTooLarge) => -6,
+            _ => 0,
+        }
+        let _ = out_results.send(code)
+    }).is_ok())
+
+    assert_eq(seen.recv() catch { 0 }, 1)
+    let second_url = url
+    let second_res = second.flush_http_url(second_url)
+    assert_msg(match second_res {
+        Err(OtlpExportErr.ConcurrencyLimitExceeded) => true,
+        _ => false,
+    }, "shared gate must reject a second exporter while the first export is in flight")
+    let _ = release.send(1)
+    assert_eq(results.recv() catch { 0 }, 1)
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)))
+}

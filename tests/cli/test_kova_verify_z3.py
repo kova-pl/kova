@@ -318,6 +318,7 @@ class TestKovaVerifyZ3(unittest.TestCase):
             (
                 "payload_enum_rejected",
                 "package r9\n"
+                "@derive(PartialEq)\n"
                 "pub enum Msg { Val(i32), Empty }\n"
                 "@ensures(res => res == true)\n"
                 "pub fn f(a: i32, b: i32) -> bool {\n"

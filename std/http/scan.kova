@@ -3,6 +3,8 @@
 package std.http
 
 import std.bytes.bytesize.{ByteSize}
+import std.task.{is_canceled}
+import std.time.{now_mono_ns}
 import octets
 import parse
 import types
@@ -26,9 +28,24 @@ fn scan_min(left: i64, right: i64) -> i64 {
     return if left < right { left } else { right }
 }
 
+fn http_deadline_clamp_ns(stage_ns: u64, remaining_ns: u64) -> u64 {
+    return if stage_ns == 0 || remaining_ns < stage_ns { remaining_ns } else { stage_ns }
+}
+
+fn http_check_deadline_at(deadline_ns: i64, now_ns: i64, canceled: bool) -> i64 {
+    if deadline_ns != 0 && now_ns > deadline_ns { return -4 }
+    if canceled { return -10 }
+    if deadline_ns != 0 && now_ns >= deadline_ns { return -4 }
+    return 0
+}
+
 struct HttpScanState {
     handle: i64,
     used: i64,
+    op_deadline_ns: i64 = 0,
+    base_header_ns: u64 = 0,
+    base_idle_ns: u64 = 0,
+    check_cancel: bool = false,
 }
 
 impl HttpScanState {
@@ -36,22 +53,55 @@ impl HttpScanState {
         return unsafe { keel_http_wire_scan_data(self.handle) }
     }
 
+    fn apply_deadline(self) -> i64 {
+        if self.op_deadline_ns == 0 && !self.check_cancel { return 0 }
+        let now = now_mono_ns()
+        let status = http_check_deadline_at(self.op_deadline_ns, now, is_canceled())
+        if status < 0 { return status }
+        if self.op_deadline_ns != 0 {
+            let rem = builtin.bitcast[u64](self.op_deadline_ns - now)
+            unsafe { keel_http_wire_timeouts(
+                self.handle,
+                http_deadline_clamp_ns(self.base_header_ns, rem),
+                http_deadline_clamp_ns(self.base_idle_ns, rem),
+            ) }
+        }
+        return 0
+    }
+
+    fn check_after_io(self) -> i64 {
+        if self.op_deadline_ns == 0 && !self.check_cancel { return 0 }
+        return http_check_deadline_at(self.op_deadline_ns, now_mono_ns(), is_canceled())
+    }
+
     fn read(mut self, header: bool, limit: i64) -> i64 {
+        let guard = self.apply_deadline()
+        if guard < 0 { return guard }
         self.used = unsafe { keel_http_wire_scan_next(
             self.handle,
             if header { SCAN_NEXT_HEADER } else { SCAN_NEXT_BODY },
             limit,
         ) }
+        if self.used >= 0 {
+            let after = self.check_after_io()
+            if after < 0 { return after }
+        }
         return self.used
     }
 
     fn read_close_delimited(mut self, limit: i64) -> i64 {
+        let guard = self.apply_deadline()
+        if guard < 0 { return guard }
         let count = unsafe { keel_http_wire_scan_next(
             self.handle,
             SCAN_NEXT_CLOSE_DELIMITED,
             limit,
         ) }
         if count > 0 { self.used = count }
+        if count >= 0 {
+            let after = self.check_after_io()
+            if after < 0 { return after }
+        }
         return count
     }
 
