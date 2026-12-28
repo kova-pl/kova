@@ -169,6 +169,42 @@ def exercise(root, backend, opt):
         reject(root, "identity mismatch", backend)
 
 
+def trait_origins(root, backend, opt):
+    # Both generic providers import a different trait at local ID zero.
+    # The consumer must resolve each call using its own trait table.
+    root.mkdir()
+    (root / "keys.kova").write_text("""package keys
+pub trait Key { fn value(self) -> i64 }
+""")
+    (root / "other.kova").write_text("""package other
+pub trait Other { fn unrelated(self) -> i64 }
+""")
+    (root / "generic.kova").write_text("""package generic
+import keys
+pub struct Reader[T] { pub k: T }
+impl[T: Key] Reader[T] {
+    pub fn read(self) -> i64 { return self.k.value() }
+}
+""")
+    (root / "extra.kova").write_text("""package extra
+import other
+pub struct Box[T] { pub n: T }
+impl[T: Other] Box[T] { pub fn get(self) -> i64 { return self.n.unrelated() } }
+""")
+    (root / "main.kova").write_text("""package main
+import generic.{Reader}
+import extra.{Box}
+struct Item {}
+impl Key for Item { pub fn value(self) -> i64 { return 42 } }
+impl Other for Item { pub fn unrelated(self) -> i64 { return 0 } }
+fn main() -> i64 {
+    println(Reader[Item] { k: Item {} }.read() + Box[Item] { n: Item {} }.get())
+    return 0
+}
+""")
+    parity(root, backend, opt)
+
+
 def diamond(root, backend, opt, cross=False):
     root.mkdir()
     flags = [f"--backend={backend}", f"--opt={opt}"]
@@ -212,6 +248,7 @@ def main():
             root = Path(tmp).resolve() / (backend + str(opt))
             print(root.name, flush=True)
             exercise(root, backend, opt)
+            trait_origins(root / "origins", backend, opt)
             diamond(root / "diamond", backend, opt)
             if (backend == "direct-strict" and sys.platform == "darwin" and shutil.which("ld.lld")
                     and shutil.which("llvm-objcopy") and shutil.which("llvm-readelf")):
