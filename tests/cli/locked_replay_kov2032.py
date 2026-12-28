@@ -166,6 +166,8 @@ def replay(root, row):
     try:
         hit = cache.is_dir()
         run("offline", "fetch", "--offline", error=reject)
+        run("locked_build", "build", "main.kova", "-o", "consumer.exe", error=reject)
+        require((app / "consumer.exe").is_file() == (reject is None), "unexpected build output state")
         if not reject:
             run("locked_check", "check", "main.kova")
         if case == "capability":

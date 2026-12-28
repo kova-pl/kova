@@ -37,6 +37,13 @@ class LockedReplay(unittest.TestCase):
                 self.assertEqual(steps["offline"]["exit"] == 0, offline_ok)
                 self.assertEqual(steps["update"]["exit"] == 0, update_ok)
                 self.assertEqual("locked_check" in steps, offline_ok)
+                build = steps["locked_build"]
+                self.assertEqual(build["argv"], ["build", "main.kova", "-o", "consumer.exe"])
+                self.assertEqual(build["exit"] == 0, offline_ok)
+                self.assertEqual(build.get("diagnostic"), steps["offline"].get("diagnostic"))
+                self.assertTrue(build["lock_unchanged"])
+                self.assertFalse(build["git"])
+                self.assertEqual((base / name / "after/consumer.exe").is_file(), offline_ok)
                 self.assertFalse(any(step["checker_executed"] for step in steps.values()))
                 for side in ("old", "new"):
                     provenance = row["provenance"][side]

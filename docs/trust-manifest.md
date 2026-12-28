@@ -98,8 +98,9 @@ A case passes when the observed exits, diagnostics and side effects match the
 table. Unexpected outcomes produce `status: fail` and a nonzero runner exit.
 Inspect `steps` for per-command evidence. Unsupported fetch/build flags are
 recorded as `unimplemented` under `source_swap` and require new expectations
-when implemented. The matrix covers resolution and checking, without compiling
-a native artifact. Git Trace2 must see the seed and explicit update and remain
+when implemented. Each case independently runs `kova build main.kova -o consumer.exe`
+and requires the same dependency rejection as offline fetch or a native
+artifact on success. Git Trace2 must see the seed and explicit update and remain
 silent during replay. On macOS the runner also denies network access with
 `sandbox-exec`. Elsewhere `network_sandbox: false` means only Git transport
 is monitored. Cache presence, verified provenance and update authorization
