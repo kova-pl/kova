@@ -82,6 +82,8 @@ def main(exe, mode):
                 assert result.returncode == 1 and error in log, (src.read_text(), log[:2000])
             else:
                 assert result.returncode == 0, log[:2000]
+            if error == "E0721":
+                assert "candidates at " in log and " and " in log, log
             return result.stdout
 
         shutil.copytree(HERE / "provider", root / "provider")
