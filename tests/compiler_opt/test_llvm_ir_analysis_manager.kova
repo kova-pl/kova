@@ -1026,3 +1026,57 @@ fn wildcard_collapsed_heap_index_read_reports_e0240_and_e0241() {
     assert_eq(saw_e0240, true)
     assert_eq(saw_e0241_at_sink, true)
 }
+
+fn run_for_range_shadowing_case(store_after_loop: bool) {
+    let m = setup_policy_module()
+    defer lia_module_destroy(m)
+
+    // let request = ArenaMgr__create()
+    let create = mgr_call(m, "std.mem.ArenaMgr__create", 0)
+    let req_mgr = mgr_let(m, "request", create)
+
+    // Outer binding: let i = new(request) Node {}
+    let outer_i = mgr_let(m, "i", mgr_new(m, 1, mgr_var(m, "request")))
+
+    // let global_holder = new Node {}
+    let global_holder = mgr_let(m, "global_holder", mgr_new(m, 1, -1))
+
+    // for i in 0..2 { global_holder.held = i }
+    let in_loop_field = mgr_field(m, mgr_var(m, "global_holder"), "held", 1)
+    let in_loop_assign = mgr_assign(m, in_loop_field, mgr_var(m, "i"), LiaSpan { offset: 300, length: 22 })
+    let loop_body = mgr_block(m, mgr_ids(m.ids, [in_loop_assign]))
+    let loop_node = mgr_node(
+        m, LiaKind.ForRange, -1, "i", mgr_int(m, 3, 0), mgr_int(m, 3, 2),
+        loop_body, empty_range(), 0, empty_span(),
+    )
+
+    let body = if store_after_loop {
+        let after_field = mgr_field(m, mgr_var(m, "global_holder"), "held", 1)
+        let after_assign = mgr_assign(m, after_field, mgr_var(m, "i"), LiaSpan { offset: 360, length: 22 })
+        mgr_ids(m.ids, [req_mgr, outer_i, global_holder, loop_node, after_assign])
+    } else {
+        mgr_ids(m.ids, [req_mgr, outer_i, global_holder, loop_node])
+    }
+    m.functions.push(mgr_function("main", "example", body))
+
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+
+    if store_after_loop {
+        assert_eq(report.edges.len(), 1)
+        assert_eq(report.diagnostics.len(), 1)
+        assert_eq(report.diagnostics.index_get(0).code, "E0241")
+        assert_eq(report.diagnostics.index_get(0).span.offset, 360)
+    } else {
+        assert_eq(report.edges.len(), 0)
+        assert_eq(report.diagnostics.len(), 0)
+    }
+}
+
+@test("for-range loop variable shadows outer manager binding without false E0241 and restores after loop")
+fn for_range_loop_var_shadows_outer_manager_binding() {
+    run_for_range_shadowing_case(false)
+    run_for_range_shadowing_case(true)
+}
