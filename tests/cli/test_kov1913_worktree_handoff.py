@@ -267,8 +267,26 @@ class Kov1913WorktreeHandoffTests(unittest.TestCase):
     def test_budget_and_unrun_acceptance(self):
         a = self.capture(self.a)
         lease = self.co.claim(a, 'a', 'id', 0)
+        tight = replace(a, task=copy.deepcopy(a.task))
+        tight.task['budget']['max_tokens'] = tight.task['budget']['estimated_tokens']
+        self.assertEqual(self.publish(lease, tight, tight, runs=tight.task['acceptance_commands'],
+                                      tokens=tight.task['budget']['max_tokens'] + 1).status, 'over_budget')
         self.assertEqual(self.publish(lease, a, a, runs=[]).status, 'unrun_acceptance')
         self.assertEqual(self.publish(lease, a, a, tokens=a.task['budget']['max_tokens'] + 1).status, 'over_budget')
+
+    def test_publish_uses_persisted_claim_budget(self):
+        a = self.capture(self.a)
+        claim_limit = a.task['budget']['estimated_tokens'] + 1
+        self.assertLess(claim_limit, a.task['budget']['max_tokens'])
+        low = replace(a, task=copy.deepcopy(a.task))
+        low.task['budget']['max_tokens'] = claim_limit
+        lease = self.co.claim(low, 'a', 'low', 0)
+        # A fresh task budget does not enlarge this claim's spending authority.
+        self.assertEqual(self.publish(lease, a, a, tokens=claim_limit + 1).status, 'over_budget')
+        renewed = self.co.reclaim(lease, a, 'renewed', 'renewed', 10)
+        self.assertEqual(renewed.generation, lease.generation + 1)
+        self.assertEqual(self.publish(renewed, a, a, op='after-renewal', now=11,
+                                      tokens=claim_limit + 1).status, 'published')
 
     def test_independent_replay(self):
         a = self.capture(self.a)

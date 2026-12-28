@@ -362,7 +362,8 @@ class LocalCoordinator:
                 return Decision('rejected', forbidden, candidate_check.semantic_diff, candidate_check.acceptance_diff)
             if acceptance_run != current.task['acceptance_commands']:
                 return Decision('unrun_acceptance')
-            if not isinstance(tokens_used, int) or tokens_used < 0 or tokens_used > current.task['budget']['max_tokens']:
+            effective_budget = min(base.task['budget']['max_tokens'], current.task['budget']['max_tokens'])
+            if not isinstance(tokens_used, int) or tokens_used < 0 or tokens_used > effective_budget:
                 return Decision('over_budget')
             version = row['result_version'] + 1
             db.execute('INSERT OR REPLACE INTO results VALUES (?,?,?,?,?)', (keystr, version, lease.generation, encode(asdict(candidate)), (result['publishes'] if result else 0) + 1))
