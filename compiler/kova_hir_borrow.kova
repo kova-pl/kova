@@ -4892,7 +4892,7 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
         }
     }
 
-    if is_consuming_use && loc.is_unique && bs.is_borrowed_pat(lid) {
+    if is_consuming_use && bs.is_borrowed_pat(lid) && borrow_is_move_or_unknown_copy(hir, bs, loc.type_id) {
         hir.diags.error("E0713", span,
             "cannot move borrowed match binding `" + hir.pool.sym_text(loc.name_sym) +
             "` out of borrowed scrutinee")
@@ -7136,15 +7136,6 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             // For `for` loops, evaluate range start (`data0`) and end (`data2`) ONCE before the loop header.
             if !is_while {
                 bs = borrow_check_expr(hir, bs, st.data0, false)
-                // A slice loop materializes its binding by value on each pull.
-                if st.data2 == HIR_NONE && st.data0 != HIR_NONE {
-                    let source = hir.pool.type_row(hir.exprs.index_get(hir_i64(st.data0)).type_id)
-                    if (source.kind == HIR_TY_SLICE || source.kind == HIR_TY_SLICE_MUT) &&
-                       borrow_is_move_or_unknown_copy(hir, bs, source.first) {
-                        hir.diags.error("E0713", st.span,
-                            "cannot move non-Copy element out of indexed container in a for loop; iterate over views")
-                    }
-                }
                 if st.data2 != HIR_NONE {
                     bs = borrow_check_expr(hir, bs, st.data2, false)
                 }
@@ -7216,6 +7207,15 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     })
                     if st.data2 == HIR_NONE {
                         let fl_loc = hir.locals.index_get(hir_i64(st.data3))
+                        // Slice iteration lends the binding. Reading its fields is
+                        // valid, but moving the element would leave a hole.
+                        if st.data0 != HIR_NONE {
+                            let source = hir.pool.type_row(hir.exprs.index_get(hir_i64(st.data0)).type_id)
+                            if (source.kind == HIR_TY_SLICE || source.kind == HIR_TY_SLICE_MUT) &&
+                               borrow_is_move_or_unknown_copy(hir, bs, fl_loc.type_id) {
+                                bs.set_borrowed_pat(st.data3, true)
+                            }
+                        }
                         if hir_type_may_hold_borrow(hir, fl_loc.type_id, 0) {
                             let fowners = DomainVec[LocalId].with_capacity(4)
                             if fl_loc.loan_owner_local != HIR_NONE {
