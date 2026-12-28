@@ -1,0 +1,191 @@
+// KOV-2014. A single reusable slot, synchronous callbacks and a manually
+// pumped completion queue. Only owners hold resources, never tree snapshots.
+import std.fmt.{fmt_i64}
+
+fn event(kind: String, id: i64) {
+    println(kind + ":" + fmt_i64(id))
+}
+
+struct State { id: i64 }
+impl Drop for State {
+    fn drop(move self) { event("drop", self.id) }
+}
+
+struct Binding { store: i64, generation: i64, group: i64 }
+struct NoticeTree {
+    store: i64, generation: i64, parent: i64, value: i64, version: i64,
+}
+
+impl NoticeTree {
+    fn mount(mut self, parent: i64) {
+        self.generation += 1
+        self.parent = parent
+        self.version = 0
+        self.value = 0
+        event("mount", parent)
+        event("publish", self.value)
+    }
+
+    fn bind(self, group: i64) -> Binding {
+        return Binding { store: self.store, generation: self.generation, group: group }
+    }
+
+    fn live(self, b: Binding) -> bool {
+        return self.parent != 0 && self.store == b.store && self.generation == b.generation
+    }
+}
+
+struct SubscriptionOwnerGroup {
+    binding: Binding, depth: i64, closing: bool, state: Option[State],
+}
+
+fn subscribe(b: Binding) -> SubscriptionOwnerGroup {
+    return SubscriptionOwnerGroup {
+        binding: b, depth: 0, closing: false,
+        state: Some(State { id: b.generation * 10 + b.group }),
+    }
+}
+
+impl SubscriptionOwnerGroup {
+    fn request_close(mut self) {
+        self.closing = true
+        if self.depth == 0 { self.state = None }
+    }
+
+    fn route(mut self, tree: NoticeTree, parent: i64) {
+        if tree.parent != parent { return }
+        event("route", parent)
+        self.with_callback(tree, tree.bind(1), false)
+    }
+
+    fn with_callback(mut self, tree: NoticeTree, b: Binding, nested: bool) {
+        if self.closing || !tree.live(b) || self.binding.group != b.group ||
+            self.binding.generation != b.generation || self.binding.store != b.store { return }
+        self.depth += 1
+        event("callback", b.generation * 10 + b.group)
+        if nested {
+            self.with_callback(tree, b, false)
+        } else if self.depth == 2 {
+            self.request_close()
+            self.request_close()
+            self.with_callback(tree, b, false)
+        }
+        if self.closing {
+            match self.state { Some(s) => event("unwind", s.id), None => assert(false) }
+        }
+        self.depth -= 1
+        if self.closing && self.depth == 0 { self.state = None }
+    }
+}
+
+struct TaskOwner {
+    token: Binding, version: i64, value: i64, pending: Option[State],
+}
+
+fn submit(mut tree: NoticeTree, value: i64) -> TaskOwner {
+    tree.version += 1
+    return TaskOwner {
+        token: tree.bind(1), version: tree.version, value: value,
+        pending: Some(State { id: tree.generation * 10 + 5 + tree.version }),
+    }
+}
+
+impl TaskOwner {
+    fn cancel(mut self) { self.pending = None }
+
+    fn pump(mut self, mut tree: NoticeTree) {
+        match self.pending { Some(job) => event("complete", job.id), None => return }
+        if tree.live(self.token) && tree.version == self.version {
+            tree.value = self.value
+            event("publish", tree.value)
+        }
+        self.pending = None
+    }
+}
+
+fn drain(mut tree: NoticeTree, mut group: SubscriptionOwnerGroup,
+         old: Binding, mut task: TaskOwner) {
+    event("drain", tree.generation)
+    group.with_callback(tree, old, false)
+    task.pump(mut tree)
+    task.pump(mut tree)
+}
+
+fn snapshot() -> i64 {
+    let label = "Badge"
+    let first = label.as_bytes()[0]
+    let _ = select { tick_ns(0) => 0 }
+    return builtin.to[i64](first)
+}
+
+fn scenario(row: i64, timing: i64) {
+    println("case:" + fmt_i64(row) + ":" + fmt_i64(timing))
+    let mut tree = NoticeTree { store: 1, generation: 0, parent: 0, value: 0, version: 0 }
+    tree.mount(1)
+    let old = tree.bind(1)
+    let mut group = subscribe(old)
+    let mut value: i64 = 7
+    if row == 6 { value = snapshot() }
+    let mut task = submit(mut tree, value)
+    if row == 2 {
+        let sibling = tree.bind(2)
+        let mut other = subscribe(sibling)
+        other.with_callback(tree, old, false)
+        group.with_callback(tree, sibling, false)
+        other.with_callback(tree, sibling, false)
+        other.request_close()
+        other.with_callback(tree, sibling, false)
+        group.with_callback(tree, old, false)
+    }
+    if row == 3 { group.with_callback(tree, old, true) }
+    if row == 4 { task.cancel(); task.cancel() }
+    if row == 5 {
+        let mut latest = submit(mut tree, 8)
+        latest.pump(mut tree)
+    }
+    if timing == 0 { drain(mut tree, mut group, old, mut task) }
+    tree.parent = 0
+    if timing == 1 { drain(mut tree, mut group, old, mut task) }
+    // Slot reuse keeps the old owner open to isolate its generation check.
+    if row != 7 { group.request_close() }
+    let mut parent: i64 = 1
+    if row == 1 { parent = 2 }
+    tree.mount(parent)
+    let mut current = subscribe(tree.bind(1))
+    let mut fresh = submit(mut tree, 4)
+    fresh.pump(mut tree)
+    if timing == 2 { drain(mut tree, mut current, old, mut task) }
+    if row == 7 {
+        current.with_callback(tree, old, false)
+        group.with_callback(tree, tree.bind(1), false)
+        group.request_close()
+    }
+    if row == 1 {
+        current.route(tree, 1)
+        current.route(tree, 2)
+    } else {
+        current.with_callback(tree, tree.bind(1), false)
+    }
+    assert_eq(tree.value, 4)
+    current.request_close()
+    tree.parent = 0
+    if timing == 3 || row == 7 {
+        tree.mount(parent)
+        let mut last = subscribe(tree.bind(1))
+        let mut newest = submit(mut tree, 9)
+        newest.pump(mut tree)
+        if timing == 3 { drain(mut tree, mut last, old, mut task) }
+        last.with_callback(tree, old, false)
+        last.with_callback(tree, tree.bind(1), false)
+        assert_eq(tree.value, 9)
+        last.request_close()
+        tree.parent = 0
+    }
+}
+
+fn main() -> i64 {
+    for row in 1..8 {
+        for timing in 0..4 { scenario(row, timing) }
+    }
+    return 0
+}

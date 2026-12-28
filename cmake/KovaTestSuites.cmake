@@ -1804,6 +1804,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1997_goosedb_numeric_perf
         kova_kov2012_goosedb_view
         kova_kov2013_goosedb_scan
+        kova_kov2014_ui_cross_generation
         kova_kov2025_dev_ci_release_matrix
         kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
