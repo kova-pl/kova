@@ -9,6 +9,11 @@ import kova_hir_resolve_exports
 import stage1.kova_hir_manager_authorization
 
 fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence) -> void {
+    manager_require_at(hir, span, operation, evidence, "", None)
+}
+
+fn manager_require_at(hir: TypedHir, span: AstSpan, operation: u32, evidence: ManagerEvidence,
+                      name: String, definition: Option[AstSpan]) -> void {
     let reason = manager_authorize(operation, evidence)
     if reason == MANAGER_ALLOWED { return }
     let mut detail = "unverified manager definition"
@@ -20,11 +25,13 @@ fn manager_require(hir: TypedHir, span: AstSpan, operation: u32, evidence: Manag
     // A template and its specializations can reject the same source call.
     if reason == MANAGER_NEEDS_UNSAFE || operation >= STORAGE_CREATE {
         for d in hir.diags.items {
-            if d.code == "E0223" && d.msg == detail && d.span.file_id == span.file_id &&
+            if d.code == "E0223" && (d.msg == detail || d.operation == name && name != "") && d.span.file_id == span.file_id &&
                d.span.tok_start == span.tok_start && d.span.tok_end == span.tok_end { return }
         }
     }
-    hir.diags.error("E0223", span, detail)
+    if name == "" { hir.diags.error("E0223", span, detail); return }
+    let boundary = if reason == MANAGER_NEEDS_UNSAFE { "missing_protection" } else { "restricted_operation" }
+    hir.diags.reject("E0223", span, boundary, name, definition, detail + ": " + name)
 }
 
 // Run after derive expansion. Revalidate imported impls against their own
@@ -195,62 +202,65 @@ pub fn check_manager_function(hir: TypedHir, local_unsafe: bool, span: AstSpan, 
     })
 }
 
-fn reject_empty_storage(hir: TypedHir, span: AstSpan, op: u32) -> void {
-    manager_require(hir, span, op, ManagerEvidence {
+fn reject_empty_storage_at(hir: TypedHir, span: AstSpan, op: u32, name: String, definition: Option[AstSpan]) -> void {
+    manager_require_at(hir, span, op, ManagerEvidence {
         defining_package: "", owner_package: "", verified: false, owner: "",
         caller: "", entry: 0, escapes: false, local_unsafe: false,
-    })
+    }, name, definition)
 }
 
 // Storage authority is local to the body being checked. Imported templates
 // are checked at their definition. Never borrow the consumer's identity.
 fn require_storage(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
-                   span: AstSpan, op: u32, escapes: bool) -> void {
-    if caller == HIR_NONE || hir_i64(caller) >= hir.funcs.len() { reject_empty_storage(hir, span, op); return }
+                   span: AstSpan, op: u32, escapes: bool, name: String) -> void {
+    let definition = if caller != HIR_NONE && hir_i64(caller) < hir.funcs.len() {
+        hir.resolve_synthetic_origin(hir.funcs.index_get(hir_i64(caller)).span)
+    } else { None }
+    if caller == HIR_NONE || hir_i64(caller) >= hir.funcs.len() { reject_empty_storage_at(hir, span, op, name, definition); return }
     let f = hir.funcs.index_get(hir_i64(caller))
     if f.def_id != caller || f.is_imported || f.is_extern ||
-       !arena.verified_source || !hir.attributes.contains("#verified." + hir.module.pkg_name) { reject_empty_storage(hir, span, op); return }
+       !arena.verified_source || !hir.attributes.contains("#verified." + hir.module.pkg_name) { reject_empty_storage_at(hir, span, op, name, definition); return }
     let pkg = hir.module.pkg_name
-    let name = hir.pool.sym_text(f.name_sym)
+    let fname = hir.pool.sym_text(f.name_sym)
     let mut owner = ""
     let mut owner_pkg = ""
-    let mut key = name
+    let mut key = fname
     if f.is_method {
-        if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { reject_empty_storage(hir, span, op); return }
+        if f.impl_id == HIR_NONE || hir_i64(f.impl_id) >= hir.impls.len() { reject_empty_storage_at(hir, span, op, name, definition); return }
         let im = hir.impls.index_get(hir_i64(f.impl_id))
         if im.is_imported || im.def_id != f.impl_id ||
-           im.target_type_id != f.owner_type_id { reject_empty_storage(hir, span, op); return }
+           im.target_type_id != f.owner_type_id { reject_empty_storage_at(hir, span, op, name, definition); return }
         let mut member = false
         for i in 0..hir_i64(im.method_len) {
             let idx = hir_i64(im.method_start) + i
             if idx < hir.extra_u32.len() && hir.extra_u32.index_get(idx) == caller { member = true }
         }
-        if !member { reject_empty_storage(hir, span, op); return }
+        if !member { reject_empty_storage_at(hir, span, op, name, definition); return }
         let row = hir.pool.type_row(f.owner_type_id)
         owner = hir.pool.sym_text(row.name_sym)
         owner_pkg = hir.pool.sym_text(row.pkg_sym)
-        if owner == "" { reject_empty_storage(hir, span, op); return }
+        if owner == "" { reject_empty_storage_at(hir, span, op, name, definition); return }
         // Only the built-in destructor may unpack the pin for release.
-        let dma_drop = op == STORAGE_DMA_FIELD && owner == "ArenaDmaBuffer" && name == "drop"
+        let dma_drop = op == STORAGE_DMA_FIELD && owner == "ArenaDmaBuffer" && fname == "drop"
         let once_drop = (op == STORAGE_ONCE_DESTROY || op == STORAGE_ONCE_SLOT) &&
-            pkg == "std.sync.once_lock" && name == "drop"
+            pkg == "std.sync.once_lock" && fname == "drop"
         if dma_drop || once_drop {
             if hir.pool.sym_text(im.trait_sym) != "Drop" ||
-               (hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) != HIR_NONE { reject_empty_storage(hir, span, op); return }
-        } else if im.trait_sym != HIR_NONE { reject_empty_storage(hir, span, op); return }
-        key = owner + "." + name
-    } else if f.impl_id != HIR_NONE || f.owner_type_id != HIR_NONE { reject_empty_storage(hir, span, op); return }
-    manager_require(hir, span, op, ManagerEvidence {
-        defining_package: pkg, owner_package: owner_pkg, owner: owner, caller: name, entry: op,
+               (hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) != HIR_NONE { reject_empty_storage_at(hir, span, op, name, definition); return }
+        } else if im.trait_sym != HIR_NONE { reject_empty_storage_at(hir, span, op, name, definition); return }
+        key = owner + "." + fname
+    } else if f.impl_id != HIR_NONE || f.owner_type_id != HIR_NONE { reject_empty_storage_at(hir, span, op, name, definition); return }
+    manager_require_at(hir, span, op, ManagerEvidence {
+        defining_package: pkg, owner_package: owner_pkg, owner: owner, caller: fname, entry: op,
         verified: hir.pool.sym_text(f.link_sym) == hir_mangle_fn_link(pkg, key, false, f.is_method, f.is_generic),
         local_unsafe: local_unsafe, escapes: escapes,
-    })
+    }, name, definition)
 }
 
 pub fn check_storage_primitive(hir: TypedHir, arena: AstArena, caller: DefId, local_unsafe: bool,
                               span: AstSpan, primitive: String, result: TypeId, arg: ExprId) -> void {
     let op = storage_primitive(hir, primitive, result, arg)
-    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false) }
+    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false, primitive) }
 }
 
 fn storage_primitive(hir: TypedHir, primitive: String, result: TypeId, arg: ExprId) -> u32 {
@@ -292,7 +302,7 @@ pub fn check_specialized_storage(hir: TypedHir, span: AstSpan, primitive: String
                                  original: TypeId, concrete: TypeId, original_arg: ExprId, concrete_arg: ExprId) -> void {
     let op = storage_primitive(hir, primitive, concrete, concrete_arg)
     if op != 0 && op != storage_primitive(hir, primitive, original, original_arg) {
-        reject_empty_storage(hir, span, op)
+        reject_empty_storage_at(hir, span, op, primitive, hir.resolve_synthetic_origin(span))
     }
 }
 
@@ -309,7 +319,7 @@ pub fn check_once_field(hir: TypedHir, arena: AstArena, caller: DefId, local_uns
     if owner == "OnceLock" && field == "slot" {
         op = if construct { STORAGE_ONCE_NEW } else { STORAGE_ONCE_SLOT }
     }
-    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false) }
+    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, false, owner + "." + field) }
 }
 
 fn storage_target(hir: TypedHir, f: HirFunc) -> u32 {
@@ -364,7 +374,10 @@ pub fn check_storage_call(hir: TypedHir, arena: AstArena, caller: DefId, local_u
        (op == STORAGE_BYTES_PTR || op == STORAGE_HANDLE || op == STORAGE_COMMIT) {
         hir.diags.error("E0925", span, "cannot access internal symbol `std.bytes.Bytes." + hir.pool.sym_text(f.name_sym) + "`")
     }
-    if op != 0 { require_storage(hir, arena, caller, local_unsafe, span, op, escapes) }
+    if op != 0 {
+        let owner = if f.owner_type_id == HIR_NONE { "std.mem.maybe_uninit" } else { hir.pool.canonical_type_key(f.owner_type_id) }
+        require_storage(hir, arena, caller, local_unsafe, span, op, escapes, owner + "." + hir.pool.sym_text(f.name_sym))
+    }
 }
 
 // Private fields are package-visible. Guard projections and literals too,
@@ -381,5 +394,5 @@ pub fn check_io_representation(hir: TypedHir, arena: AstArena, caller: DefId, sp
     if op == 0 { return }
     // A projection is not itself an unsafe call. Only the defining body
     // may access the representation, never a nested closure.
-    require_storage(hir, arena, caller, !closure, span, op, false)
+    require_storage(hir, arena, caller, !closure, span, op, false, owner)
 }

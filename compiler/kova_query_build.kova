@@ -3556,6 +3556,31 @@ fn qbuild_check_json_import_diags(import_diags: DomainVec[QbuildImportDiag], inp
     println(buf_as_str(out))
 }
 
+fn qbuild_boundary_json(db: QueryDb, hir: TypedHir, d: HirDiag) -> String {
+    if d.reason == "" { return "" }
+    let mut out = ",\"reason\":" + bmeta_quote(d.reason) + ",\"operation\":" + bmeta_quote(d.operation)
+    let mut file = ""
+    let mut line: u32 = 0
+    let mut col: u16 = 0
+    if let Some(at) = d.definition {
+        let idx = builtin.to[i64](at.file_id)
+        if idx < db.files.len() { file = db.files.index_get(idx).path }
+        line = at.line
+        col = at.col
+    } else if d.construction_type != HIR_NONE {
+        // Imported spans are session-local. Use exported nominal provenance.
+        let td = hir.types.index_get(hir_i64(d.construction_type))
+        file = td.origin_file
+        line = td.origin_line
+        col = td.origin_col
+    }
+    if file != "" && line != 0 {
+        out = out + ",\"definition\":{\"file\":" + bmeta_quote(file) +
+            ",\"line\":" + fmt_u64(builtin.to[u64](line)) + ",\"col\":" + fmt_u64(builtin.to[u64](col)) + "}"
+    }
+    return out
+}
+
 fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[QbuildImportDiag], input: String, cc_rep: ComptimeCheckReport) {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
@@ -3590,13 +3615,13 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[Qb
             } else { input }
             let dline = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
             let dcol = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
-            let dhint = diagnostic_recipe_hint(d.code)
+            let dhint = hir_diagnostic_hint(d, diagnostic_recipe_hint(d.code), (env_get("KOVA_SUGGESTIONS") ?? "") != "0")
             buf_push_str(out, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
                 ",\"file\":" + bmeta_quote(dfile) +
                 ",\"line\":" + fmt_u64(builtin.bitcast[u64](dline)) +
                 ",\"col\":" + fmt_u64(builtin.bitcast[u64](dcol)) +
                 ",\"package\":" + bmeta_quote(db.pkgs.index_get(pid).pkg_name) +
-                ",\"message\":" + bmeta_quote(d.msg) +
+                ",\"message\":" + bmeta_quote(d.msg) + qbuild_boundary_json(db, he.hir, d) +
                 (if dhint != "" { ",\"hint\":" + bmeta_quote(dhint) } else { "" }) + "}")
         }
     }
