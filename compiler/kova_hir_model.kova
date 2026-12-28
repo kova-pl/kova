@@ -168,6 +168,9 @@ pub const HIR_EFLAG_LIKELY: u16 = 8
 pub const HIR_EFLAG_UNLIKELY: u16 = 16
 pub const HIR_EFLAG_BORROW_LOAN: u16 = 32
 pub const HIR_EFLAG_CALLBACK_LOAN: u16 = 64
+// Call-only bit. Preserved by template cloning, never inferred from the
+// caller that happens to instantiate a generic.
+pub const HIR_EFLAG_CALL_LOCAL_UNSAFE: u16 = 4096
 pub const HIR_EFLAG_TLS_ADDR: u16 = 128
 pub const HIR_EFLAG_BUILTIN: u16 = 256
 pub const HIR_EFLAG_BUILTIN_HAS_TARG: u16 = 512
@@ -326,6 +329,8 @@ pub struct HirExternCallbackRef {
 }
 
 pub struct HirImplDef {
+    // Import provenance, independent of both the trait and target packages.
+    pub defining_pkg_sym: SymId = HIR_NONE,
     pub def_id: DefId,
     pub trait_sym: SymId,
     pub trait_arg_type_id: TypeId,
@@ -1021,8 +1026,30 @@ impl TypedHir {
         return fallback
     }
 
+    pub fn trait_origin(self, tid: DefId) -> String {
+        if tid == HIR_NONE || hir_i64(tid) >= self.traits.len() { return "" }
+        let tr = self.traits.index_get(hir_i64(tid))
+        if tr.def_id != tid { return "" }
+        if !tr.is_imported { return self.module.pkg_name }
+        return self.attributes.get("$tr_pkg$" + hir_fmt_u32(tid)) ?? ""
+    }
+
+    // Missing provenance is still a candidate for rejection, never a grant.
+    pub fn manager_candidate(self, tid: DefId) -> bool {
+        if tid == HIR_NONE || hir_i64(tid) >= self.traits.len() { return false }
+        let name = self.pool.sym_text(self.traits.index_get(hir_i64(tid)).name_sym)
+        if name != "MemManager" && name != "std.mem.MemManager" { return false }
+        let origin = self.trait_origin(tid)
+        return origin == "std.mem" || origin == ""
+    }
+
     pub fn impl_matches_trait(self, im: HirImplDef, trait_id: DefId) -> bool {
         if im.trait_sym == HIR_NONE || trait_id == HIR_NONE { return false }
+        if self.manager_candidate(trait_id) {
+            return self.trait_origin(trait_id) == "std.mem" &&
+                self.attributes.contains("#verified.std.mem") &&
+                (self.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE) == trait_id
+        }
         if let Some(resolved_tid) = self.impl_trait_ids.get(hir_i64(im.def_id)) {
             if resolved_tid != HIR_NONE {
                 return resolved_tid == trait_id
@@ -1305,27 +1332,11 @@ impl TypedHir {
         return HIR_NONE
     }
 
-    pub fn find_trait_bound_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> i64 {
-        let mut bi: i64 = 0
-        while bi < self.type_param_bounds.len() {
+    pub fn find_trait_bound_for_param(self, owner_fn_id: DefId, param_idx: u32, trait_id: DefId) -> i64 {
+        if trait_id == HIR_NONE { return -1 }
+        for bi in 0..self.type_param_bounds.len() {
             let b = self.type_param_bounds.index_get(bi)
-            if b.owner_fn_id == owner_fn_id && b.param_idx == param_idx && b.trait_id != HIR_NONE {
-                let tidx = hir_i64(b.trait_id)
-                if tidx >= 0 && tidx < self.traits.len() {
-                    let tr = self.traits.index_get(tidx)
-                    let mut mi: i64 = 0
-                    while mi < hir_i64(tr.method_len) {
-                        let tm_idx = tr.method_start + hir_u32(mi)
-                        if hir_i64(tm_idx) >= self.trait_methods.len() { break }
-                        let tm = self.trait_methods.index_get(hir_i64(tm_idx))
-                        if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
-                            return bi
-                        }
-                        mi += 1
-                    }
-                }
-            }
-            bi += 1
+            if b.owner_fn_id == owner_fn_id && b.param_idx == param_idx && b.trait_id == trait_id { return bi }
         }
         return -1
     }

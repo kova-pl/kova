@@ -383,6 +383,7 @@ impl QueryDb {
         let b3 = query_hash_blake3_hex(content)
         let source_id = scan_source_identity(content)
         self.files.push(FileTextEntry {
+            verified_source: false,
             file_id: fid,
             path: path,
             content: content,
@@ -984,7 +985,8 @@ impl QueryDb {
         }
 
         // RED: re-parse file via `kova_syntax.parse_source`
-        let arena = parse_source(ft.content, ft.path, builtin.truncate[u16](idx))
+        let mut arena = parse_source(ft.content, ft.path, builtin.truncate[u16](idx))
+        arena.verified_source = ft.verified_source
         let new_digest = query_compute_ast_digest(arena)
         let approx = arena.nodes.len() * 24 + arena.extra.len() * 4 + arena.strings.len() * 32 + 256
         let deps = DomainVec[QueryDep].with_capacity(1)
@@ -1317,7 +1319,9 @@ impl QueryDb {
             let fid = rec.file_ids.index_get(fi)
             let ad = self.query_file_ast(fid)
             ast_digests.push(ad)
-            asts.push(self.asts.index_get(qdb_i64(fid)).arena)
+            let mut source_ast = self.asts.index_get(qdb_i64(fid)).arena
+            source_ast.verified_source = self.files.index_get(qdb_i64(fid)).verified_source
+            asts.push(source_ast)
             deps.push(QueryDep {
                 key: DepKey { kind: QK_FILE_TEXT, id: fid },
                 digest: self.files.index_get(qdb_i64(fid)).content_hash,
@@ -1507,9 +1511,12 @@ impl QueryDb {
             let ae = self.asts.index_get(fidx)
             if ae.has_arena &&
                (ae.meta.verified_at == rev || (ae.meta.deps.len() > 0 && self.verify_deps_green(ae.meta.deps))) {
-                u_asts.push(ae.arena)
+                let mut cached = ae.arena
+                cached.verified_source = ft.verified_source
+                u_asts.push(cached)
             } else {
-                let a = parse_source(ft.content, ft.path, builtin.truncate[u16](fidx))
+                let mut a = parse_source(ft.content, ft.path, builtin.truncate[u16](fidx))
+                a.verified_source = ft.verified_source
                 u_asts.push(a)
                 owned_asts.push(a)
             }

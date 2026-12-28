@@ -81,11 +81,14 @@ impl IntIter {
         return IntIter { source: IntSource.Values(values, cursor) }
     }
 
+    // Each Err advances the cursor just like Ok. IterErr is passed through
+    // verbatim, including an upstream OutputFull.
     pub fn from_results(values: []Result[i64, IterErr]) -> IntIter {
         let cursor: []mut i64 = [0]
         return IntIter { source: IntSource.Results(values, cursor) }
     }
 
+    // Ok(None) is permanent. After Err, resume at the next source event.
     pub fn next(self) -> Result[Option[i64], IterErr] {
         return match self.source {
             IntSource.Range(cursor, end) => {
@@ -137,6 +140,8 @@ impl IntIter {
 }
 
 // Emit the sum of each consecutive chunk, including a short final chunk.
+// A source error or arithmetic overflow consumes through the failing input.
+// The next pull starts a fresh chunk. Invalid sizes consume nothing.
 pub fn chunk_sum(source: IntIter, size: i64) -> Result[IntIter, IterErr] {
     if size <= 0 { return Err(IterErr.InvalidChunkSize) }
     return Ok(IntIter { source: IntSource.ChunkSum(Adapter { input: [source], count: [size] }) })
@@ -162,6 +167,8 @@ fn next_chunk(source: IntIter, size: i64) -> Result[Option[i64], IterErr] {
 
 // A balanced merge tree advances only the winning branch after lookahead.
 // Inputs must be ascending. Equal values from earlier inputs are emitted first.
+// Retry on the merged cursor: other branches retain their prefetched heads
+// across a source error, even though their input cursors have advanced.
 pub fn kmerge_sorted(sources: []IntIter) -> IntIter {
     return merge_between(sources, 0, sources.len())
 }
@@ -198,8 +205,11 @@ fn next_merge(merge: Merge) -> Result[Option[i64], IterErr] {
     return Ok(Some(merge.heads[winner]))
 }
 
-// Fill caller-owned storage and return the number written. Stop at the first
-// source error. OutputFull consumes the first item that did not fit.
+// Pull before checking capacity, even for an empty output. End returns the
+// count and a source error propagates unchanged, even at exact capacity.
+// Only a further value triggers local OutputFull. That value is consumed
+// and discarded. Both errors preserve the written prefix and untouched tail.
+// Retry on the same cursor with fresh space to continue after that event.
 pub fn try_collect(source: IntIter, output: []mut i64) -> Result[i64, IterErr] {
     let mut count = 0
     while true {

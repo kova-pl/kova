@@ -15,6 +15,7 @@ import kinds
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
+import kova_hir_manager
 import kova_hir_resolve_exports
 import kova_hir_check_closures
 import kova_hir_mono
@@ -829,6 +830,10 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         ret_ty = HIR_TID_VOID
     }
 
+    if bname != "builtin.uninit" || (targs.len() == 1 && a_len == 0) {
+        check_storage_primitive(hir, arena, cur_st.fn_def_id, cur_st.unsafe_mem_level == 0 && cur_st.closure_level == 0,
+                                node.span, bname, ret_ty, if args_out.len() > 0 { args_out.index_get(0) } else { HIR_NONE })
+    }
     let n_args = hir_u32(args_out.len())
     if (flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0 {
         args_out.push(if str_eq(bname, "ptr.from_addr") || str_eq(bname, "ptr.null") || str_eq(bname, "ptr.null_mut") { ret_ty } else { targ0 })
@@ -1229,6 +1234,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 let tm_idx = hir.find_trait_method_for_param(st.fn_def_id, tp_idx, mname)
                 if tm_idx != HIR_NONE && hir_i64(tm_idx) < hir.trait_methods.len() {
                     let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
+                    check_manager_slot(hir, st.unsafe_mem_level == st.closure_level, node.span, tm_idx)
                     let args_out = DomainVec[u32].with_capacity(a_len)
                     defer args_out.destroy()
                     let mut cur_st = st
@@ -1277,6 +1283,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         ret_ty = static_owner_tid
                     }
                     let mut stfl: u16 = HIR_EFLAG_TRAIT_METHOD
+                    if st.unsafe_mem_level == st.closure_level { stfl = stfl | HIR_EFLAG_CALL_LOCAL_UNSAFE }
                     if args_out.len() >= 1 && hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
                        hir_trait_call_has_borrowable_arg(hir, tm_idx, args_out) {
                         stfl = stfl | HIR_EFLAG_BORROW_LOAN
@@ -1424,6 +1431,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             args_out.push(recv_e)
             args_out.push(dst_ty)
             let as_ = hir.push_extra_vec(args_out)
+            check_storage_primitive(hir, arena, cur_st.fn_def_id, cur_st.unsafe_mem_level == 0 && cur_st.closure_level == 0,
+                                    node.span, bname_m, dst_ty, recv_e)
             let bsym = hir.pool.intern_sym(bname_m)
             let ret_ty = if str_eq(mname, "try_to") { hir.pool.intern_opt(dst_ty) } else { dst_ty }
             let eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN | HIR_EFLAG_BUILTIN_HAS_TARG, ret_ty, node.span, HIR_NONE, as_, 1, bsym)
@@ -1447,6 +1456,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 }
             } else {
                 let tr_name = hir.pool.sym_text(rrow.name_sym)
+                if hir.pool.restricted_dyn(rty) && !hir.pool.manager_accepts(rrow.def_id, rty) {
+                    hir.diags.error("E0223", node.span, "unverified dynamic manager identity")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+                }
                 let tr_id = if rrow.def_id != HIR_NONE { rrow.def_id } else { ctx.trait_by_name.get(tr_name) ?? HIR_NONE }
                 if tr_id != HIR_NONE && hir_i64(tr_id) < hir.traits.len() {
                     let tr = hir.traits.index_get(hir_i64(tr_id))
@@ -1463,6 +1476,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             if tm_idx != HIR_NONE {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
+                check_manager_slot(hir, cur_st.unsafe_mem_level == cur_st.closure_level, node.span, tm_idx)
                 if rrow.kind == HIR_TY_DYN {
                     let mut dyn_uses_self = hir_type_mentions_self(hir, tm.ret_type, 0)
                     let mut dpi: i64 = if tm.has_self { 1 } else { 0 }
@@ -1552,6 +1566,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 let tm_ret_kind = hir.pool.type_row(tm_ret_ty).kind
                 let dyn_sync_ok = tm.is_no_suspend || (tm.effects_of_param_mask != 0 && tm_cb_susp_mask == 0)
                 let mut tfl: u16 = if rrow.kind == HIR_TY_DYN && dyn_sync_ok { HIR_EFLAG_TRAIT_METHOD | HIR_EFLAG_DYN_SYNC } else { HIR_EFLAG_TRAIT_METHOD }
+                if cur_st.unsafe_mem_level == cur_st.closure_level { tfl = tfl | HIR_EFLAG_CALL_LOCAL_UNSAFE }
                 if (tm.has_self && (hir_type_contains_mut_slice_call(hir, tm_ret_ty, 0) ||
                     (tm_ret_kind == HIR_TY_SLICE && (str_eq(mname, "as_slice") || str_eq(mname, "as_bytes"))) ||
                     (hir_ret_type_is_borrowed_slice(hir, tm_ret_ty) &&
@@ -1914,6 +1929,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 hir_check_scoped_fn_escape(hir, args_out.index_get(1), node.span, "copied into a slice via `copy_from_slice`")
             }
             let as_ = hir.push_extra_vec(args_out)
+            check_storage_primitive(hir, arena, cur_st.fn_def_id, cur_st.unsafe_mem_level == 0 && cur_st.closure_level == 0,
+                                    node.span, prim_bname, prim_ret, recv_e)
             let bsym = hir.pool.intern_sym(prim_bname)
             let pflags = HIR_EFLAG_BUILTIN | (if prim_is_borrow_loan { HIR_EFLAG_BORROW_LOAN } else { 0 })
             let eid = hir.alloc_expr(HIR_EXPR_CALL, pflags, prim_ret, node.span, HIR_NONE, as_, hir_u32(args_out.len()), bsym)
@@ -2463,6 +2480,7 @@ fn resolve_impl_trait_id(hir: TypedHir, ctx: HirResolveContext, trait_sym: SymId
         lookup = mapped
     }
     let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+    if hir_last_dot_segment(lookup) == "MemManager" { return HIR_NONE }
     if tr_id == HIR_NONE {
         tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
     }
@@ -2518,7 +2536,8 @@ fn ensure_impls_by_trait_indexed(hir: TypedHir, ctx: HirResolveContext) -> void 
         if im.trait_sym != HIR_NONE {
             let mut tr_id = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
             if tr_id == HIR_NONE {
-                tr_id = resolve_impl_trait_id(hir, ctx, im.trait_sym)
+                let fallback = resolve_impl_trait_id(hir, ctx, im.trait_sym)
+                if !hir.manager_candidate(fallback) { tr_id = fallback }
             }
             if tr_id != HIR_NONE {
                 let key = hir_i64(tr_id)
@@ -2715,6 +2734,9 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
     if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return true }
     let arow = hir.pool.type_row(actual_ty)
 
+    if hir.manager_candidate(trait_id) && arow.kind != HIR_TY_PARAM {
+        return hir.pool.manager_accepts(trait_id, actual_ty)
+    }
     if arow.kind == HIR_TY_PARAM {
         return owner_param_has_trait_bound(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id)
     }
@@ -3328,6 +3350,9 @@ pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_
                             tname + "` required by `" + callee_name + "`")
                         all_ok = false
                     }
+                } else if hir_last_dot_segment(hir.pool.sym_text(b.trait_sym)) == "MemManager" {
+                    hir.diags.error("E0223", span, "unresolved imported manager bound")
+                    all_ok = false
                 } else {
                     let bname = hir_builtin_capability_bound_name(hir, b)
                     if !str_eq(bname, "") {
@@ -3721,6 +3746,8 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
                               mut targs: DomainVec[u32], a_start: i64, a_len: i64,
                               expected: TypeId) -> (ExprId, FnCheckState) {
     let mf = hir.funcs.index_get(hir_i64(method_fid))
+    check_manager_function(hir, cur_st.unsafe_mem_level == cur_st.closure_level, node.span, method_fid, false)
+    check_storage_call(hir, arena, cur_st.fn_def_id, cur_st.unsafe_mem_level == 0 && cur_st.closure_level == 0, node.span, method_fid, false)
     let recv_ty = if allow_self { hir.exprs.index_get(hir_i64(recv_e)).type_id } else { HIR_NONE }
     let variable = hir_receiver_variable(hir, recv_ty)
     let result = hir.pool.type_row(mf.ret_type)
@@ -3805,7 +3832,8 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         }
         if p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(p_exp) && !hir.pool.is_error_or_unknown(aty) &&
            hir.pool.type_row(p_exp).kind != HIR_TY_PARAM && !hir.pool.types_compatible(p_exp, aty) {
-            let ecode = if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
+            let ecode = if hir.pool.restricted_dyn(p_exp) { "E0223" }
+                else if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
                 else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
                 else { "E0202" }
             hir.diags.error(ecode, node.span,
@@ -3931,6 +3959,8 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
                               direct_name: String, fid: DefId, explicit_targs_ast: u32,
                               a_start: i64, a_len: i64, expected: TypeId) -> (ExprId, FnCheckState) {
     let f = hir.funcs.index_get(hir_i64(fid))
+    check_manager_function(hir, st.unsafe_mem_level == st.closure_level, node.span, fid, false)
+    check_storage_call(hir, arena, st.fn_def_id, st.unsafe_mem_level == 0 && st.closure_level == 0, node.span, fid, false)
     if !st.in_ghost && hir_fn_is_ghost(hir, f) {
         hir.diags.error("E0988", node.span,
             "cannot call @ghost function `" + direct_name + "` in non-ghost runtime code")
@@ -4026,7 +4056,8 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
         }
         if p_exp != HIR_NONE && !hir.pool.types_compatible(p_exp, aty) {
-            let ecode = if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
+            let ecode = if hir.pool.restricted_dyn(p_exp) { "E0223" }
+                else if hir.pool.is_callable_scoped_escape(p_exp, aty) { "E0933" }
                 else if hir.pool.is_callable_effect_mismatch(p_exp, aty) { "E0729" }
                 else { "E0202" }
             hir.diags.error(ecode, node.span,

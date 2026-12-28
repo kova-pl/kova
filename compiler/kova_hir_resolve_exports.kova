@@ -2328,8 +2328,13 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         let tname = if inner_node.kind == AST_TYPE_NAMED { arena.str_at(inner_node.data0) } else { "Trait" }
         let lookup_t = ctx.resolve_import_alias(arena.file_id, tname)
         let mut tr_id = ctx.trait_by_name.get(lookup_t) ?? HIR_NONE
-        if tr_id == HIR_NONE {
+        if tr_id == HIR_NONE && hir_last_dot_segment(lookup_t) != "MemManager" {
             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup_t)) ?? HIR_NONE
+        }
+        if hir_last_dot_segment(lookup_t) == "MemManager" {
+            let origin = hir.trait_origin(tr_id)
+            if origin == "" { hir.diags.error("E0223", node.span, "unresolved dynamic manager trait") }
+            else { return hir.pool.intern_dyn(origin + ".MemManager", tr_id) }
         }
         return hir.pool.intern_dyn(lookup_t, tr_id)
     }
@@ -2458,7 +2463,7 @@ pub fn hir_parse_bound_trait_and_args(hir: TypedHir, ctx: HirResolveContext, tra
     let mut lookup = base_raw
     if let Some(mapped) = ctx.import_aliases.get(base_raw) { lookup = mapped }
     let mut trait_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
-    if trait_id == HIR_NONE {
+    if trait_id == HIR_NONE && hir_last_dot_segment(lookup) != "MemManager" {
         trait_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
     }
     return (base_raw, trait_id)
@@ -2487,7 +2492,9 @@ pub fn hir_record_type_param_bounds(arena: AstArena, stream_opt: Option[SyntaxTo
                         let raw_b = arena.str_at(bnode.data0)
                         let lookup = ctx.resolve_import_alias(arena.file_id, raw_b)
                         let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
-                        if tr_id == HIR_NONE {
+                        if tr_id == HIR_NONE && hir_last_dot_segment(lookup) == "MemManager" {
+                            hir.diags.error("E0223", bnode.span, "missing manager bound identity")
+                        } else if tr_id == HIR_NONE {
                             tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
                         }
                         let b_args = DomainVec[u32].with_capacity(hir_i64(bnode.data2))
@@ -2629,6 +2636,15 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             }
         }
         i += 1
+    }
+
+    // Fields precede trait hydration. Reserve the exact IDs used by pass C
+    // so a dyn field never binds to a later same-name import.
+    for ti in 0..imports.traits.len() {
+        let tr = imports.traits.index_get(ti)
+        if tr.name == "MemManager" && tr.pkg_name != "" {
+            let _ = ctx.trait_by_name.insert(tr.pkg_name + "." + tr.name, hir_u32(hir.traits.len() + ti))
+        }
     }
 
     // Pass B: Populate fields & variants on imported types
@@ -2877,10 +2893,10 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         } else if !str_eq(ei.pkg_name, "") {
             trait_id = ctx.trait_by_name.get(ei.pkg_name + "." + ei.trait_name) ?? HIR_NONE
         }
-        if trait_id == HIR_NONE {
+        if trait_id == HIR_NONE && short_tr != "MemManager" {
             trait_id = ctx.trait_by_name.get(ei.trait_name) ?? HIR_NONE
         }
-        if trait_id == HIR_NONE && !str_eq(short_tr, ei.trait_name) {
+        if trait_id == HIR_NONE && short_tr != "MemManager" && !str_eq(short_tr, ei.trait_name) {
             trait_id = ctx.trait_by_name.get(short_tr) ?? HIR_NONE
         }
         if target_tid != HIR_NONE && trait_id != HIR_NONE {
@@ -2917,6 +2933,9 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                         ak += 1
                     }
                     if args_same {
+                        if hir.manager_candidate(trait_id) {
+                            hir.diags.error("E0223", existing.span, "duplicate imported manager provider")
+                        }
                         duplicate = true
                         break
                     }
@@ -2930,6 +2949,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
                 hir.impls.push(HirImplDef {
                     def_id: impl_id,
                     trait_sym: hir.pool.intern_sym(ei.trait_name),
+                    defining_pkg_sym: hir.pool.intern_sym_opt(ei.pkg_name),
                     trait_arg_type_id: first_targ,
                     trait_arg_start: ta_start,
                     trait_arg_len: hir_u32(imp_targs.len()),

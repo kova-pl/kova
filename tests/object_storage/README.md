@@ -101,3 +101,25 @@ independent of the allocator by design. Real-adapter evidence covers the public
 `ArenaDmaBuffer`/`DmaTransfer` path (the ownership handoff consumed by
 downstream object and storage work); it does not substitute for a platform
 kernel DMA driver test.
+
+## KOV-2072 · confirmed 16 KiB reads
+
+`kova_kov2072_page` reads a seekable temporary file. The positional syscall
+finishes synchronously. Its result remains private until DmaTransfer accepts
+the final event. The test delays delivery and injects a stale event after
+cancellation. The runtime pin ledger must stay at one until final delivery.
+Only a complete page with KV magic, version 1, six-byte header and matching
+payload checksum becomes a Page. The additive checksum is a fixture format.
+`kova_kov2072_write_buf_cli` needs a compiler built from this checkout.
+
+Run `python3 -B tests/cli/test_kov2072_page_bench.py "$KOVA_BIN"` or
+`kova_kov2072_page_bench_cli`. The harness checks optimized LLVM IR for
+the conditional payload memset and shared read destination. A full read
+writes 16,384 page bytes directly, or 32,768 including pre-zeroing. Counts
+are logical payload writes inferred from IR and checked read lengths.
+Cursor metadata, allocator traffic and physical device writes are excluded.
+
+The median covers ten batches of 64 reads per mode after two warm-up pairs,
+alternating order. Timing includes the cached positional read and submission.
+Allocation, notification and validation are outside the interval. Timings are
+observations only and can vary with cache residency and system load.

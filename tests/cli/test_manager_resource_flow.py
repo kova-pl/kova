@@ -1,4 +1,4 @@
-"""Compare live diagnostics to the snapshot, not to future enforcement goals."""
+"""Preserve the 301 snapshot and enforce the 302 restricted-operation contract."""
 
 import json
 from pathlib import Path
@@ -30,10 +30,21 @@ def cases(directory, baseline):
     paths['public_wrapper'] = generate(
         directory, 'public_wrapper', read(FIXTURES / 'missing_unsafe.kova').replace(
             '{uninit}', '{uninit, assume_init}'), 'slot.assume_init()', 'assume_init(slot)')
-    provider = 'impl MemManager for PolicyMgr {'
-    paths['unrelated'] = generate(
-        directory, 'mem', read(ROOT / 'std/mem/mem.kova'), provider,
-        provider + '\n    pub fn unrelated(self, slot: MaybeUninit[i64]) -> i64 { return slot.assume_init() }')
+    # Keep the historical snapshot intact. Isolate the unrelated method
+    # from reserved-package and missing-sibling diagnostics of a copied std.
+    paths['unrelated'] = directory / 'unrelated.kova'
+    paths['unrelated'].write_text("""package unrelated
+import std.mem.{MemManager}
+import std.mem.maybe_uninit.{MaybeUninit}
+struct PolicyMgr {}
+impl MemManager for PolicyMgr {
+    pub fn unrelated(self, slot: MaybeUninit[i64]) -> i64 { return slot.assume_init() }
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 { return 0 }
+    pub fn reset(self) -> void {}
+    pub fn used_bytes(self) -> i64 { return 0 }
+}
+fn main() -> i64 { return 0 }
+""", encoding='utf-8')
     paths['concrete_policy'] = generate(
         directory, 'concrete_policy', read(FIXTURES / 'policy.kova'), '    let gate = Gate {}',
         '''    let gate = Gate {}
@@ -51,7 +62,7 @@ def cases(directory, baseline):
     for name, body in blocks:
         path = directory / f'{name}.kova'
         path.write_text(re.sub(r'^//\| ?', '', body, flags=re.M), encoding='utf-8')
-        yield name, path, {'expected': snapshot['expected'], 'observed': snapshot['observed'][name]}
+        yield name, path, {'expected': snapshot['expected'], 'observed': [snapshot['expected']]}
 
 
 def main(compiler):
@@ -68,9 +79,22 @@ def main(compiler):
             result = subprocess.run([compiler, 'check', path, '--format=json'], cwd=temp,
                                     capture_output=True, encoding='utf-8', timeout=60)
             data = json.loads(result.stdout)
-            codes = [item['code'] for part in [data, *data.get('targets', [])]
-                     for item in part.get('diagnostics', [])]
+            diagnostics = [item for part in [data, *data.get('targets', [])]
+                           for item in part.get('diagnostics', [])]
+            codes = [item['code'] for item in diagnostics]
             print(f"{name}: expected {case['expected']}, check rc={result.returncode} {codes}")
+            # Preserve the pre-enforcement snapshot. Creation and extraction
+            # are two separate restricted operations, even via a free function.
+            if name in {'missing_unsafe', 'spoof', 'public_wrapper'}:
+                case = dict(case, observed=[*case['observed'], 'E0223', 'E0223'])
+            if name == 'unrelated':
+                expected = [('E0223', 5), ('E0223', 6), ('E0224', 6), ('E0724', 6)]
+                actual = sorted((d['code'], d['line']) for d in diagnostics)
+                if actual != expected or any(Path(d['file']).resolve() != path.resolve()
+                                             or d['package'] != 'unrelated' for d in diagnostics):
+                    print('FAIL', result.stdout, result.stderr)
+                    continue
+                case = dict(case, observed=[code for code, _ in expected])
             if result.returncode != int(bool(case['observed'])) or sorted(codes) != sorted(case['observed']):
                 print('FAIL', result.stdout, result.stderr)
                 continue

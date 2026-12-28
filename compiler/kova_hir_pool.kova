@@ -322,6 +322,9 @@ pub struct HirInternPool {
     pub extra_u32: DomainVec[u32],
     infer_counter: DomainVec[u32],
     tparam_value_masks: DomainMap[i64, u64],
+    // Session-local evidence. Keys are resolved Trait and concrete Type IDs.
+    pub manager_traits: DomainMap[i64, bool],
+    pub manager_impls: DomainMap[i64, DefId],
 }
 
 pub fn prim_row(kind: u8, sema: u32, name_sym: SymId, align: u32) -> HirTypeRow {
@@ -366,6 +369,8 @@ impl HirInternPool {
             type_index: DomainMap[String, u32].with_capacity(64),
             extra_u32: DomainVec[u32].with_capacity(64),
             infer_counter: DomainVec[u32].with_capacity(1),
+            manager_traits: DomainMap[i64, bool].with_capacity(2),
+            manager_impls: DomainMap[i64, DefId].with_capacity(8),
             tparam_value_masks: DomainMap[i64, u64].with_capacity(16),
         }
         pool.infer_counter.push(0)
@@ -406,6 +411,8 @@ impl HirInternPool {
         self.type_index.destroy()
         self.extra_u32.destroy()
         self.infer_counter.destroy()
+        self.manager_traits.destroy()
+        self.manager_impls.destroy()
         self.tparam_value_masks.destroy()
     }
 
@@ -1116,7 +1123,7 @@ impl HirInternPool {
     }
 
     pub fn intern_dyn(self, trait_name: String, def_id: DefId) -> TypeId {
-        let key = "dyn:" + trait_name
+        let key = "dyn:" + hir_fmt_u32(def_id) + ":" + trait_name
         return self.intern_raw(key, HirTypeRow {
             kind: HIR_TY_DYN,
             cbpir_flags: 0,
@@ -1421,6 +1428,9 @@ impl HirInternPool {
             }
             return true
         }
+        if ar.kind == HIR_TY_DYN && (self.restricted_dyn(a) || self.restricted_dyn(b)) {
+            return self.restricted_dyn(a) && self.manager_accepts(ar.def_id, b)
+        }
         if ar.kind == HIR_TY_DYN || ar.kind == HIR_TY_TRAIT {
             if ar.def_id != HIR_NONE && br.def_id != HIR_NONE {
                 return ar.def_id == br.def_id
@@ -1430,7 +1440,34 @@ impl HirInternPool {
         return false
     }
 
+    pub fn restricted_dyn(self, ty: TypeId) -> bool {
+        if ty == HIR_NONE { return false }
+        let row = self.type_row(ty)
+        if row.kind != HIR_TY_DYN { return false }
+        if self.manager_traits.contains(hir_i64(row.def_id)) { return true }
+        let name = self.sym_text(row.name_sym)
+        return name == "std.mem.MemManager" || (row.def_id == HIR_NONE && name == "MemManager")
+    }
+
+    pub fn manager_impl_key(self, tid: DefId, actual: TypeId) -> i64 {
+        return (hir_i64(tid) << 32) | hir_i64(actual)
+    }
+
+    pub fn manager_impl(self, tid: DefId, actual: TypeId) -> DefId {
+        return self.manager_impls.get(self.manager_impl_key(tid, actual)) ?? HIR_NONE
+    }
+
+    pub fn manager_accepts(self, tid: DefId, actual: TypeId) -> bool {
+        if !(self.manager_traits.get(hir_i64(tid)) ?? false) || actual == HIR_NONE { return false }
+        let row = self.type_row(actual)
+        if row.kind == HIR_TY_DYN { return row.def_id == tid }
+        return self.manager_impl(tid, actual) != HIR_NONE
+    }
+
     pub fn types_compatible(self, expected: TypeId, actual: TypeId) -> bool {
+        if expected != HIR_NONE && self.type_row(expected).kind == HIR_TY_DYN && self.restricted_dyn(expected) {
+            return self.manager_accepts(self.type_row(expected).def_id, actual)
+        }
         if expected == actual { return true }
         if self.is_error_or_unknown(expected) || self.is_error_or_unknown(actual) { return true }
         let er = self.type_row(expected)
@@ -1991,6 +2028,8 @@ pub struct ExportedConst {
 }
 
 pub struct PkgExports {
+    // In-memory source evidence only. Do not trust a serialized package claim.
+    pub verified_packages: DomainVec[String],
     pub pkg_name: String,
     pub exports_digest: u64,
     pub types: DomainVec[ExportedType],
@@ -2031,6 +2070,7 @@ impl PkgExports {
 
     pub fn new(pkg_name: String) -> PkgExports {
         return PkgExports {
+            verified_packages: DomainVec[String].new(),
             pkg_name: pkg_name,
             exports_digest: 0,
             types: DomainVec[ExportedType].with_capacity(8),
@@ -2054,6 +2094,7 @@ impl PkgExports {
         self.traits.destroy()
         self.impls.destroy()
         self.consts.destroy()
+        self.verified_packages.destroy()
         self.str_pool.destroy()
         self.shared_monos.destroy()
         self.generic_templates.drop()
@@ -2204,6 +2245,7 @@ impl PkgExports {
     }
 
     pub fn merge_from(self, other: PkgExports) -> void {
+        for pkg in other.verified_packages { self.verified_packages.push(pkg) }
         let mut i: i64 = 0
         while i < other.types.len() {
             let t = other.types.index_get(i)

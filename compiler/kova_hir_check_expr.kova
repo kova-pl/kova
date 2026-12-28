@@ -16,6 +16,7 @@ import kova_hir_derive.{hir_wire_kind, hir_wire_shape, hdrv_extract_quoted_args,
 import stage1.storage.map.{DomainMap}
 import std.text.{to_upper, replace_all}
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
+import kova_hir_manager
 import kova_hir_check_call
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
@@ -616,6 +617,23 @@ fn check_config_keys(hir: TypedHir, tid: TypeId, parent: String, path: String,
             }
         }
     }
+}
+
+fn meta_field_read(hir: TypedHir, arena: AstArena, st: FnCheckState, span: AstSpan,
+                   recv: ExprId, d: MetaBinding) -> ExprId {
+    // Descriptor.get can supply a descriptor from a different type. Authorize
+    // the field projected by index on the actual receiver.
+    if hir.module.pkg_name == "std.sync.once_lock" {
+        let def = hir_base_type_def_id(hir, hir.exprs.index_get(hir_i64(recv)).type_id)
+        if def != HIR_NONE {
+            let td = hir.types.index_get(hir_i64(def))
+            if d.index < td.field_len {
+                let fd = hir.fields.index_get(hir_i64(td.field_start + d.index))
+                check_once_read(hir, arena, st, span, td, hir.pool.sym_text(fd.name_sym))
+            }
+        }
+    }
+    return hir.alloc_expr(HIR_EXPR_FIELD, 0, d.type_id, span, recv, hir.pool.intern_sym(d.member), d.index, 0)
 }
 
 fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> ExprId {
@@ -1321,8 +1339,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                         if prop == "get" && node.kind == AST_EXPR_CALL && node.data2 == 1 {
                             let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
                             let (recv, next) = check_expr(arena, stream_opt, hir, ctx, st, arg, HIR_NONE)
-                            let sym = hir.pool.intern_sym(d.member)
-                            return (hir.alloc_expr(HIR_EXPR_FIELD, 0, d.type_id, node.span, recv, sym, d.index, 0), next)
+                            return (meta_field_read(hir, arena, next, node.span, recv, d), next)
                         }
                         if prop == "default_value" || prop == "default_expr" {
                             if let Some(raw) = hir.attributes.get(d.prefix + "=expr") {
@@ -1546,6 +1563,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             return meta_error(hir, st, node.span, "legacy aspect factory `" + name + "` cannot escape into runtime code")
         }
         if let Some(fid) = ctx.func_by_name.get(name) {
+            check_manager_function(hir, st.unsafe_mem_level == st.closure_level, node.span, fid, true)
+            check_storage_call(hir, arena, st.fn_def_id, st.unsafe_mem_level == 0 && st.closure_level == 0, node.span, fid, true)
             let f = hir.funcs.index_get(hir_i64(fid))
             if !st.in_ghost && hir_fn_is_ghost(hir, f) {
                 hir.diags.error("E0988", node.span,
@@ -1950,11 +1969,13 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     hir.diags.error("E0988", node.span,
                         "cannot access @ghost field `" + fname + "` in non-ghost runtime code")
                 }
-                let foreign = if let Some(pkg) = st.template_pkg { hir.pool.sym_text(td.pkg_sym) != pkg } else { td.is_imported }
+                let foreign = (if let Some(pkg) = st.template_pkg { hir.pool.sym_text(td.pkg_sym) != pkg } else { td.is_imported })
+                check_once_read(hir, arena, st, node.span, td, fname)
                 if foreign && !fd.is_pub {
                     hir.diags.error("E0961", node.span,
                         "field `" + fname + "` of imported struct `" + hir.pool.sym_text(td.name_sym) + "` is private")
                 }
+                if !foreign { check_io_representation(hir, arena, st.fn_def_id, node.span, td, false, st.closure_level != 0) }
                 if st.descriptors.len() > 0 && hir_literal_record(hir, recv) {
                     let lit = hir.exprs.index_get(hir_i64(recv))
                     for j in 0..hir_i64(lit.data2) {
@@ -2115,7 +2136,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let total_def_fields: i64 = if has_def_fields { hir_i64(hir.types.index_get(hir_i64(def_id)).field_len) } else { 0 }
         let foreign = if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
             let td = hir.types.index_get(hir_i64(def_id))
-            if let Some(pkg) = st.template_pkg { hir.pool.sym_text(td.pkg_sym) != pkg } else { td.is_imported }
+            let external = if let Some(pkg) = st.template_pkg { hir.pool.sym_text(td.pkg_sym) != pkg } else { td.is_imported }
+            if !external { check_io_representation(hir, arena, st.fn_def_id, node.span, td, true, st.closure_level != 0) }
+            external
         } else { false }
         let field_vals = DomainVec[u32].with_capacity(if has_def_fields { total_def_fields } else { f_len })
         defer field_vals.destroy()
@@ -2199,6 +2222,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     while fk < hir_i64(td.field_len) {
                         let fd = hir.fields.index_get(hir_i64(td.field_start) + fk)
                         if str_eq(hir.pool.sym_text(fd.name_sym), fname) {
+                            if !foreign && hir.module.pkg_name == "std.sync.once_lock" && td.pkg_sym == hir.module.pkg_sym {
+                                check_once_field(hir, arena, st.fn_def_id, st.unsafe_mem_level == 0 && st.closure_level == 0,
+                                                 sf.span, hir.pool.sym_text(td.name_sym), fname, true)
+                            }
                             if foreign && !fd.is_pub {
                                 let pkg_name = hir.pool.sym_text(td.pkg_sym)
                                 let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
@@ -2790,7 +2817,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 if let Some(d) = meta_descriptor(arena, st, meta_arg(arena, node, 1)) {
                     let (recv, next) = check_expr(arena, stream_opt, hir, ctx, st, meta_arg(arena, node, 0), d.owner)
                     if hir.pool.type_row(d.owner).kind == HIR_TY_STRUCT && hir.pool.types_compatible(d.owner, hir.exprs.index_get(hir_i64(recv)).type_id) {
-                        return (hir.alloc_expr(HIR_EXPR_FIELD, 0, d.type_id, node.span, recv, hir.pool.intern_sym(d.member), d.index, 0), next)
+                        return (meta_field_read(hir, arena, next, node.span, recv, d), next)
                     }
                 }
             }
@@ -3150,6 +3177,13 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 is_mem_with = 1
                 if bn.data1 != AST_NONE {
                     let (me, st_m) = check_expr(arena, stream_opt, hir, ctx, cur_st, bn.data1, HIR_TID_UNKNOWN)
+                    if me != HIR_NONE {
+                        let ty = hir.exprs.index_get(hir_i64(me)).type_id
+                        let row = hir.pool.type_row(ty)
+                        if row.kind == HIR_TY_DYN && !hir.pool.manager_accepts(row.def_id, ty) {
+                            hir.diags.error("E0223", bn.span, "unverified dynamic memory provider")
+                        }
+                    }
                     mem_expr_id = me
                     cur_st = st_m
                 }

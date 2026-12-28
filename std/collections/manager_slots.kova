@@ -1,0 +1,110 @@
+//! Reusable, single-owner construction guard. Vec owns exactly 0..initialized
+//! in every phase. No spare storage, raw slot or length setter escapes.
+package std.collections
+
+import std.mem.buffer.{BufferManager, buffer_limit}
+
+const SLOT_IDLE: i64 = 0
+const SLOT_BUILDING: i64 = 1
+const SLOT_COMMITTED: i64 = 2
+const SLOT_DRAINING: i64 = 3
+
+@unique
+pub struct ManagerSlots[T] {
+    values: Vec[T],
+    epoch: i64,
+    phase: i64,
+    expected: i64,
+}
+
+impl[T] ManagerSlots[T] {
+    /// As for Vec.new_in, the manager must outlive the owner.
+    pub fn new_in[M: BufferManager](mgr: M) -> ManagerSlots[T] {
+        return ManagerSlots[T] { values: Vec[T].new_in(mgr), epoch: 1, phase: SLOT_IDLE, expected: 0 }
+    }
+
+    pub fn generation(self) -> i64 { return self.epoch }
+
+    pub fn initialized(self) -> i64 { return self.values.len() }
+
+    /// Only a successful append advances the prefix. Rejection returns ownership.
+    pub fn write(mut self, generation: i64, move value: T) -> Result[void, CapacityRejected[T]] {
+        if generation != self.epoch || self.phase != SLOT_BUILDING {
+            return Err(CapacityRejected[T] { kind: CollectionErrorKind.InvalidHandle, value: move value })
+        }
+        if self.values.len() >= self.expected {
+            return Err(CapacityRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: move value })
+        }
+        return self.values.push_reserved(move value)
+    }
+
+    // Close access before running user Drop. truncate decrements the live
+    // prefix before each destructor. Retire instead of wrapping the epoch.
+    fn drain(mut self) -> void {
+        self.phase = SLOT_DRAINING
+        self.values.truncate(0)
+        self.expected = 0
+        if self.epoch < 9223372036854775807 {
+            self.epoch += 1
+            self.phase = SLOT_IDLE
+        }
+    }
+
+    /// The callback may request commit, never certify initialization.
+    /// Keep the guard exclusively borrowed and stationary through trap cleanup.
+    @effects_of(fill)
+    pub fn construct(mut self, generation: i64, len: i64, fill: fn(mut ManagerSlots[T]) -> Result[void, CollectionErrorKind]) -> Result[void, CollectionErrorKind] {
+        if generation != self.epoch || self.phase != SLOT_IDLE { return Err(CollectionErrorKind.InvalidHandle) }
+        if len < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+        if len > buffer_limit(contiguous_stride[T](), contiguous_align[T]()) {
+            return Err(CollectionErrorKind.CapacityExceeded)
+        }
+        let Some(total) = builtin.try_to[usize](len) else { return Err(CollectionErrorKind.CapacityExceeded) }
+        self.values.try_reserve_total(total)?
+        self.expected = len
+        self.phase = SLOT_BUILDING
+
+        // Native isolation may bypass lexical cleanup (as in ObjectPool).
+        let rollback: extern "C" fn(usize, i32) = |addr: usize, _reason: i32| {
+            unsafe {
+                let owner = ptr.from_addr[*mut ManagerSlots[T]](addr)
+                (*owner).drain()
+            }
+        }
+        let mut node: [4]u64 = [0; 4]
+        let key = unsafe { builtin.addr(builtin.stack_addr(node)) }
+        let owner = unsafe { builtin.addr(builtin.stack_addr(self)) }
+        unsafe { keel_cleanup_register_owned(key, rollback, owner) }
+        let result = fill(mut self)
+        unsafe { keel_cleanup_remove(key) }
+        result catch kind {
+            self.drain()
+            return Err(kind)
+        }
+        if self.phase != SLOT_BUILDING || self.epoch != generation || self.values.len() != len {
+            self.drain()
+            return Err(CollectionErrorKind.RangeMismatch)
+        }
+        self.phase = SLOT_COMMITTED
+        return Ok(void)
+    }
+
+    /// Transfer the last live value. No outstanding slot borrows or pins.
+    pub fn take_last(mut self, generation: i64) -> Option[T] {
+        if generation != self.epoch || self.phase != SLOT_COMMITTED { return None }
+        return self.values.pop()
+    }
+
+    pub fn recycle(mut self, generation: i64) -> bool {
+        if generation != self.epoch || self.phase != SLOT_COMMITTED { return false }
+        self.drain()
+        return true
+    }
+}
+
+impl[T] Drop for ManagerSlots[T] {
+    // Vec owns only the surviving prefix, including after partial transfer.
+    fn drop(move self) -> void {
+        let ManagerSlots { values: move values, .. } = move self
+    }
+}

@@ -79,7 +79,7 @@ class UninitArithFastMathTests(unittest.TestCase):
             )
         return result
 
-    def test_maybe_uninit_emits_zero_memset(self):
+    def test_raw_storage_rejected_before_llvm(self):
         source = r'''
 import std.mem.maybe_uninit.{array_as_mut_slice, uninit, uninit_array, write, assume_init, slice_assume_init}
 import std.io.{WriteBuf}
@@ -123,16 +123,8 @@ fn main() -> i64 {
             entry.write_text(source, encoding="utf-8")
             for opt in ("--opt=0", "--opt=2"):
                 with self.subTest(opt=opt):
-                    ir = self.run_kova(work, "check", opt, "--emit-llvm", entry).stdout
-                    for fn_name in (
-                        "make_uninit_slot",
-                        "make_uninit_array",
-                        "make_repeat_array",
-                        "use_write_buf_uninit",
-                    ):
-                        fn_ir = extract_llvm_fn(ir, fn_name)
-                        self.assertNotIn("llvm.memset", fn_ir, f"unexpected memset in {fn_name} ({opt}):\n{fn_ir}")
-                        self.assertNotIn("@memset", fn_ir, f"unexpected @memset in {fn_name} ({opt}):\n{fn_ir}")
+                    result = self.run_kova(work, "check", opt, "--emit-llvm", entry, status=1)
+                    self.assertIn("E0223", result.stdout + result.stderr)
 
     def test_maybe_uninit_assume_init_requires_unsafe(self):
         source = r'''
@@ -154,7 +146,7 @@ fn main() -> i64 {
             self.assertIn("E0224", combined)
 
     def test_maybe_uninit_assume_init_unsafe_boundaries(self):
-        # assume_init inside unsafe(mem) is allowed
+        # Local unsafe(mem) does not admit a business caller.
         mem_source = r'''
 import std.mem.maybe_uninit.{uninit}
 
@@ -170,7 +162,8 @@ fn main() -> i64 {
             work = Path(directory)
             entry = work / "main.kova"
             entry.write_text(mem_source, encoding="utf-8")
-            self.run_kova(work, "check", entry, status=0)
+            result = self.run_kova(work, "check", entry, status=1)
+            self.assertIn("E0223", result.stdout + result.stderr)
 
         # assume_init inside unsafe(ffi) or inside a closure within unsafe is rejected with E0224
         rejected_cases = {
@@ -317,75 +310,22 @@ fn main() -> i64 {
                     combined = result.stdout + result.stderr
                     self.assertIn("E0202", combined, f"expected E0202 for {name}:\n{combined}")
 
-    def test_write_buf_oob_advance_and_set_init_trap(self):
-        cases = {
-            "advance_oob": (
-                r'''
-import std.io.{WriteBuf}
-import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
-
-fn main() -> i64 {
-    let mut raw = uninit_array[u8, 4]()
-    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 4](mut raw))
-    wb.advance(5)
-    return 0
-}
-''',
-                "WriteBuf.advance exceeds remaining capacity",
-            ),
-            "set_init_oob": (
-                r'''
-import std.io.{WriteBuf}
-import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
-
-fn main() -> i64 {
-    let mut raw = uninit_array[u8, 4]()
-    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 4](mut raw))
-    wb.set_init(5)
-    return 0
-}
-''',
-                "WriteBuf.set_init exceeds capacity",
-            ),
-            "zero_cap_advance_oob": (
-                r'''
-import std.io.{WriteBuf}
-import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
-
-fn main() -> i64 {
-    let mut raw = uninit_array[u8, 1]()
-    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 1](mut raw)[0..0])
-    wb.advance(1)
-    return 0
-}
-''',
-                "WriteBuf.advance exceeds remaining capacity",
-            ),
-            "zero_cap_set_init_oob": (
-                r'''
-import std.io.{WriteBuf}
-import std.mem.maybe_uninit.{array_as_mut_slice, uninit_array}
-
-fn main() -> i64 {
-    let mut raw = uninit_array[u8, 1]()
-    let mut wb = WriteBuf.uninit(array_as_mut_slice[u8, 1](mut raw)[0..0])
-    wb.set_init(1)
-    return 0
-}
-''',
-                "WriteBuf.set_init exceeds capacity",
-            ),
-        }
-        for name, (source, expected_msg) in cases.items():
-            with self.subTest(case=name):
-                with tempfile.TemporaryDirectory(prefix=f"kova-p4-wb-{name}-") as directory:
-                    work = Path(directory)
+    def test_write_buf_oob_rejected_before_execution(self):
+        for method in ("advance", "set_init"):
+            for capacity in (0, 4):
+                with self.subTest(method=method, capacity=capacity), tempfile.TemporaryDirectory() as temp:
+                    work = Path(temp)
                     entry = work / "main.kova"
-                    entry.write_text(source, encoding="utf-8")
-                    result = self.run_kova(work, "run", entry, status=None)
-                    self.assertNotEqual(result.returncode, 0, f"{name} should trap at runtime")
-                    combined = result.stdout + result.stderr
-                    self.assertIn(expected_msg, combined, f"expected {expected_msg!r} for {name}:\n{combined}")
+                    entry.write_text(f"""import std.io.{{WriteBuf}}
+fn main() -> i64 {{
+    let mut raw: []mut u8 = [0; 4]
+    let mut wb = WriteBuf.new(raw[0..{capacity}])
+    unsafe {{ wb.{method}({capacity + 1}) }}
+    return 0
+}}
+""", encoding="utf-8")
+                    result = self.run_kova(work, "check", entry, status=1)
+                    self.assertIn("E0201", result.stdout + result.stderr)
 
     def test_arith_llvm_intrinsics_and_no_nsw_nuw_for_wrapping(self):
         source = r'''

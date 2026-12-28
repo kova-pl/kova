@@ -81,6 +81,28 @@ to produce one result.
 
 `any`, `all`, and `find` short-circuit immediately after the deciding item.
 
+## Bounded fallible collection
+
+`collect` consumes its iterator and stores every item, including any `Result`
+values. Other ordinary consumers also treat a source error carried as an item
+as data. For `Item = Result[T, E]`, use
+`try_collect_into[T, E, I](source, output)` with a mutable iterator and a
+caller-owned `BoundedVec[T]`. It appends without growing or clearing the buffer.
+
+| Next event | Result | Cursor and ownership |
+| --- | --- | --- |
+| None | `Ok(written)` | Count for this call, including zero at end |
+| Err(e) | `Err(CollectErr.Source(e))` | Error transferred to caller even if full |
+| Ok(value) without room | `Err(CollectErr.OutputFull)` | Rejected value dropped once |
+
+The output keeps its prefix. Retry with space on the same iterator to read
+the event **after** the failure. To recover a rejected value, pull manually
+and use `BoundedVec.try_push`, which returns ownership in `CapacityRejected`.
+
+The integer slice API `std.iter.try_collect` retains its shared `IterErr`
+channel. An upstream `IterErr.OutputFull` passes through unchanged and has
+the same tag as local capacity exhaustion.
+
 ## Example
 
 ```kova

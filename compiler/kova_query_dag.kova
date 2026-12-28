@@ -175,6 +175,7 @@ struct DagQueueSlot {
 }
 
 struct DagFileInput {
+    verified_source: bool,
     file_id: u32,
     path: String,
     content: String,
@@ -558,11 +559,14 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
 
     let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len)
     fi = 0
+    let mut verified_source = inp.file_len > 0 && sidecar.exports.pkg_name == inp.pkg_name
     while fi < inp.file_len {
         let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_in_stride, 0) }
+        if !f.verified_source { verified_source = false }
         deps.push(QueryDep { key: DepKey { kind: QK_FILE_TEXT, id: f.file_id }, digest: f.content_hash })
         fi += 1
     }
+    if verified_source { sidecar.exports.verified_packages.push(inp.pkg_name) }
     di = 0
     while di < inp.upstream_len {
         let dep_pid = inp.upstream.index_get(di)
@@ -794,9 +798,12 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
         let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (u_in.file_start + fi) * file_in_stride, 0) }
         if starts_with(f.path, "<sysroot>:") { return None }
         if f.has_cached_ast && f.cached_ast_text_hash == f.content_hash {
-            u_asts.push(f.cached_ast)
+            let mut cached = f.cached_ast
+            cached.verified_source = f.verified_source
+            u_asts.push(cached)
         } else {
-            let a = parse_source(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)))
+            let mut a = parse_source(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)))
+            a.verified_source = f.verified_source
             u_asts.push(a)
             owned_asts.push(a)
         }
@@ -898,11 +905,14 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         let slot = inp.file_start + fi
         let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + slot * file_in_stride, 0) }
         if f.has_cached_ast && f.cached_ast_text_hash == f.content_hash {
-            asts.push(f.cached_ast)
+            let mut cached = f.cached_ast
+            cached.verified_source = f.verified_source
+            asts.push(cached)
             ast_digests.push(f.cached_ast_digest)
             fe_out.reused_ast_files += 1
         } else {
-            let arena = parse_source(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)))
+            let mut arena = parse_source(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)))
+            arena.verified_source = f.verified_source
             let ad = query_compute_ast_digest(arena)
             asts.push(arena)
             ast_digests.push(ad)
@@ -1405,6 +1415,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             unsafe {
                 ptr_store[DagFileInput](file_inputs_addr + f_cursor * file_in_stride, 0, DagFileInput {
                     file_id: fid,
+                    verified_source: ft.verified_source,
                     path: ft.path,
                     content: ft.content,
                     content_hash: ft.content_hash,

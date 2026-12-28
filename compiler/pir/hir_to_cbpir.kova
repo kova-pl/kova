@@ -313,7 +313,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         let tr = ctx.hir.traits.index_get(i)
         if tr.method_len > 0 {
             let tname = ctx.hir.pool.sym_text(tr.name_sym)
-            if let Some(tr_tid) = ctx.trait_type_map.get(tname) {
+            if let Some(tr_tid) = ctx.trait_type_map.get("#" + hir_fmt_u32(tr.def_id)) {
                 let tr_row = ctx.pool.types.index_get(h2c_i64(tr_tid))
                 if tr_row.extra_len == 0 {
                     let vstart = h2c_u32(ctx.pool.variants.len())
@@ -410,9 +410,13 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
 
         // Resolve HirTraitDef for im.trait_sym; built-in traits (e.g. Drop, Eq, Clone, Debug)
         // have no HirTraitDef and no `dyn Trait` vtable.
+        let resolved = ctx.hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
         let mut trait_def_idx: i64 = -1
+        if resolved != HIR_NONE && hir_i64(resolved) < ctx.hir.traits.len() {
+            trait_def_idx = hir_i64(resolved)
+        }
         let mut ti: i64 = 0
-        while ti < ctx.hir.traits.len() {
+        while trait_def_idx < 0 && ti < ctx.hir.traits.len() {
             let tr = ctx.hir.traits.index_get(ti)
             if tr.name_sym == im.trait_sym || ctx.hir.pool.sym_text(tr.name_sym) == trait_name {
                 trait_def_idx = ti
@@ -439,7 +443,12 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         }
         if trait_def_idx < 0 { i += 1; continue }
         let trait_def = ctx.hir.traits.index_get(trait_def_idx)
-        let trait_def_name = ctx.hir.pool.sym_text(trait_def.name_sym)
+        if ctx.hir.manager_candidate(trait_def.def_id) &&
+           (resolved != trait_def.def_id ||
+            ctx.hir.pool.manager_impl(resolved, im.target_type_id) != im.def_id) {
+            return Err("hir_to_cbpir: unverified manager vtable")
+        }
+        let trait_def_name = "#" + hir_fmt_u32(trait_def.def_id)
         let mut trait_cb_tid = CBPIR_NONE
         if let Some(found_tr_tid) = ctx.trait_type_map.get(trait_def_name) {
             trait_cb_tid = found_tr_tid

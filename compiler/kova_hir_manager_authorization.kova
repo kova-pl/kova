@@ -1,0 +1,229 @@
+//! Closed operation set. No operation represents ambient memory, scheduling
+//! or thread privileges. Ordinary policy callbacks never enter this gate.
+package stage1.kova_hir_manager_authorization
+
+pub const MANAGER_PROVIDER: u32 = 1
+pub const MANAGER_RESET: u32 = 2
+pub const MANAGER_DESTROY: u32 = 3
+pub const MANAGER_FREE_SLOT: u32 = 4
+pub const MANAGER_BRIDGE_DESTROY: u32 = 5
+pub const MANAGER_BRIDGE_ALLOC: u32 = 6
+pub const MANAGER_BRIDGE_USED: u32 = 7
+
+pub const MANAGER_ALLOWED: u32 = 0
+pub const MANAGER_UNVERIFIED: u32 = 1
+pub const MANAGER_OUT_OF_SCOPE: u32 = 2
+pub const MANAGER_WRONG_OPERATION: u32 = 3
+pub const MANAGER_ESCAPE: u32 = 4
+pub const MANAGER_NEEDS_UNSAFE: u32 = 5
+
+// Compiler-internal evidence, reconstructed from resolved definitions at each
+// use. Never deserialize an authorization decision from provider metadata.
+pub struct ManagerEvidence {
+    pub defining_package: String = "",
+    pub owner_package: String = "",
+    pub verified: bool = false,
+    pub owner: String = "",
+    pub caller: String = "",
+    pub entry: u32 = 0,
+    pub escapes: bool = false,
+    pub local_unsafe: bool = false,
+}
+
+pub fn manager_storage_provider(owner: String) -> bool {
+    return owner == "QuotaArenaMgr" || owner == "BudgetArenaMgr" ||
+        owner == "PoolMgr" || owner == "GenPool64Mgr" || owner == "PolicyMgr"
+}
+
+// Closed table keyed by the definition's link, independent of call syntax.
+// A reset slot is distinct from an inherent method with the same spelling.
+pub fn manager_entry(link: String, owner: String, trait_slot: bool) -> u32 {
+    if trait_slot {
+        if manager_storage_provider(owner) && link == owner + ".reset" { return MANAGER_RESET }
+        return 0
+    }
+    if owner == "" {
+        if link == "custom_mem_destroy" { return MANAGER_BRIDGE_DESTROY }
+        if link == "custom_mem_alloc" { return MANAGER_BRIDGE_ALLOC }
+        if link == "custom_mem_used" { return MANAGER_BRIDGE_USED }
+    }
+    if owner == "PoolMgr" && link == "PoolMgr.free_slot" { return MANAGER_FREE_SLOT }
+    if manager_storage_provider(owner) && owner != "PolicyMgr" && link == owner + ".destroy" {
+        return MANAGER_DESTROY
+    }
+    return 0
+}
+
+pub fn manager_authorize(op: u32, evidence: ManagerEvidence) -> u32 {
+    if op >= STORAGE_CREATE && op <= STORAGE_ONCE_NEW {
+        if !evidence.verified { return MANAGER_UNVERIFIED }
+        if op != evidence.entry { return MANAGER_WRONG_OPERATION }
+        if evidence.owner != "" && evidence.owner_package != evidence.defining_package { return MANAGER_OUT_OF_SCOPE }
+        if !storage_admitted(op, evidence.defining_package, evidence.owner, evidence.caller) { return MANAGER_OUT_OF_SCOPE }
+        if evidence.escapes { return MANAGER_ESCAPE }
+        if !evidence.local_unsafe { return MANAGER_NEEDS_UNSAFE }
+        return MANAGER_ALLOWED
+    }
+    if evidence.defining_package != "std.mem" || !evidence.verified { return MANAGER_UNVERIFIED }
+    if op != evidence.entry { return MANAGER_WRONG_OPERATION }
+    let owner = evidence.owner
+    if owner != "" && evidence.owner_package != "std.mem" { return MANAGER_OUT_OF_SCOPE }
+    let provider = manager_storage_provider(owner)
+    let mut allowed = false
+    if op == MANAGER_PROVIDER {
+        allowed = provider
+    } else if op == MANAGER_RESET {
+        // Erased and bounded dispatch use the sealed trait slot.
+        allowed = provider || owner == "MemManager"
+    } else if op == MANAGER_DESTROY {
+        allowed = provider && owner != "PolicyMgr"
+    } else if op == MANAGER_FREE_SLOT {
+        allowed = owner == "PoolMgr"
+    } else if op == MANAGER_BRIDGE_DESTROY || op == MANAGER_BRIDGE_ALLOC || op == MANAGER_BRIDGE_USED {
+        allowed = owner == ""
+    } else { return MANAGER_WRONG_OPERATION }
+    if !allowed { return MANAGER_OUT_OF_SCOPE }
+    if evidence.escapes { return MANAGER_ESCAPE }
+    if op != MANAGER_PROVIDER && !evidence.local_unsafe { return MANAGER_NEEDS_UNSAFE }
+    return MANAGER_ALLOWED
+}
+
+// Storage grants belong to the enclosing definition, never to its callers.
+// The raw adapter surface itself has no admitted external consumer.
+pub const STORAGE_CREATE: u32 = 8
+pub const STORAGE_WRITE: u32 = 9
+pub const STORAGE_ASSUME: u32 = 10
+pub const STORAGE_SLOT_PTR: u32 = 11
+pub const STORAGE_SLICE_PTR: u32 = 12
+pub const STORAGE_BYTES_PTR: u32 = 13
+pub const STORAGE_HANDLE: u32 = 14
+pub const STORAGE_COMMIT: u32 = 15
+pub const STORAGE_PUBLISH: u32 = 16
+pub const STORAGE_RAW_ADAPTER: u32 = 17
+pub const STORAGE_CURSOR_PTR: u32 = 18
+pub const STORAGE_CURSOR_ADVANCE: u32 = 19
+pub const STORAGE_LOAD_SLOTS: u32 = 20
+pub const STORAGE_TYPED_POINTER: u32 = 21
+pub const STORAGE_SLOT_CAST: u32 = 22
+pub const STORAGE_SLOT_ADDRESS: u32 = 23
+pub const STORAGE_CURSOR_INIT: u32 = 24
+pub const STORAGE_CURSOR_FIELD: u32 = 25
+pub const STORAGE_CURSOR_CONSTRUCT: u32 = 26
+pub const STORAGE_READ_FIELD: u32 = 27
+pub const STORAGE_READ_CONSTRUCT: u32 = 28
+pub const STORAGE_PREFIX_FIELD: u32 = 29
+pub const STORAGE_PREFIX_CONSTRUCT: u32 = 30
+pub const STORAGE_PINNED_FILL: u32 = 31
+pub const STORAGE_CURSOR_VIEW: u32 = 32
+pub const STORAGE_CURSOR_VIEW_MUT: u32 = 33
+pub const STORAGE_DMA_FIELD: u32 = 34
+pub const STORAGE_DMA_CONSTRUCT: u32 = 35
+
+pub const STORAGE_ONCE_BASE: u32 = 36
+pub const STORAGE_ONCE_ADDRESS: u32 = 37
+pub const STORAGE_ONCE_WORD: u32 = 38
+pub const STORAGE_ONCE_POINTER: u32 = 39
+pub const STORAGE_ONCE_CLAIM: u32 = 40
+pub const STORAGE_ONCE_ARM: u32 = 41
+pub const STORAGE_ONCE_ROLLBACK: u32 = 42
+pub const STORAGE_ONCE_PUBLISH: u32 = 43
+pub const STORAGE_ONCE_READ_OWNED: u32 = 44
+pub const STORAGE_ONCE_DESTROY: u32 = 45
+pub const STORAGE_ONCE_CONSTRUCT: u32 = 46
+pub const STORAGE_ONCE_ALLOCATE: u32 = 47
+pub const STORAGE_ONCE_SLOT: u32 = 48
+pub const STORAGE_ONCE_NEW: u32 = 49
+
+fn storage_admitted(op: u32, pkg: String, owner: String, name: String) -> bool {
+    if pkg == "std.sync.once_lock" {
+        if owner == "OnceManager" {
+            if op == STORAGE_ONCE_CONSTRUCT { return name == "allocate" }
+            let consume = name == "read_owned" || name == "destroy"
+            if op == STORAGE_ONCE_BASE { return name == "word" || consume }
+            if op == STORAGE_ONCE_ADDRESS { return name == "pointer" }
+            if op == STORAGE_ONCE_POINTER { return name == "publish" || consume }
+            return op == STORAGE_ONCE_WORD && (consume || name == "is_initialized" ||
+                name == "claim" || name == "arm" || name == "rollback" || name == "publish")
+        }
+        if owner != "OnceLock" { return false }
+        let lazy = name == "with_or_init" || name == "try_get_or_init"
+        if op == STORAGE_ONCE_NEW || op == STORAGE_ONCE_ALLOCATE { return name == "new" }
+        if op == STORAGE_ONCE_SLOT {
+            return lazy || name == "set" || name == "is_initialized" || name == "with_get" ||
+                name == "get_cloned" || name == "into_inner" || name == "drop"
+        }
+        if op == STORAGE_ONCE_CLAIM || op == STORAGE_ONCE_PUBLISH { return lazy || name == "set" }
+        if op == STORAGE_ONCE_ARM { return lazy }
+        if op == STORAGE_ONCE_ROLLBACK { return name == "try_get_or_init" }
+        if op == STORAGE_ONCE_POINTER { return lazy || name == "with_get" || name == "get_cloned" }
+        if op == STORAGE_ONCE_READ_OWNED { return name == "into_inner" }
+        return op == STORAGE_ONCE_DESTROY && (name == "into_inner" || name == "drop")
+    }
+    if pkg == "std.mem.maybe_uninit" && owner == "" {
+        if op == STORAGE_CREATE { return name == "uninit" || name == "uninit_array" || name == "init" }
+        if op == STORAGE_WRITE { return name == "init" || name == "write" }
+        if op == STORAGE_ASSUME { return name == "assume_init" }
+        if op == STORAGE_SLOT_PTR { return name == "as_ptr" || name == "as_mut_ptr" }
+        if op == STORAGE_SLOT_CAST { return name == "slice_as_ptr" || name == "slice_as_mut_ptr" }
+        if op == STORAGE_SLOT_ADDRESS {
+            return name == "array_as_mut_slice" || name == "slice_assume_init" || name == "slice_assume_init_mut"
+        }
+        if op == STORAGE_SLICE_PTR {
+            return name == "slice_as_ptr" || name == "slice_as_mut_ptr" || name == "array_as_mut_slice" ||
+                name == "slice_assume_init" || name == "slice_assume_init_mut"
+        }
+    }
+    if pkg == "std.collections" {
+        if owner == "" && name == "inline_address" { return op == STORAGE_SLICE_PTR || op == STORAGE_SLOT_ADDRESS }
+        return owner == "" && name == "empty_slots" && op == STORAGE_LOAD_SLOTS
+    }
+    if pkg == "std.io" {
+        if owner == "ArenaDmaBuffer" {
+            if op == STORAGE_DMA_CONSTRUCT { return name == "allocate" }
+            return op == STORAGE_DMA_FIELD && (name == "address" || name == "len" || name == "drop")
+        }
+        if owner == "PinnedRead" {
+            if op == STORAGE_PINNED_FILL { return name == "start" }
+            if op == STORAGE_READ_CONSTRUCT { return name == "start" || name == "complete" }
+            if op == STORAGE_PREFIX_CONSTRUCT { return name == "complete" }
+            return op == STORAGE_READ_FIELD && (name == "operation_id" || name == "cancel" || name == "complete")
+        }
+        if owner == "PinnedBytes" { return (op == STORAGE_PREFIX_FIELD || op == STORAGE_CURSOR_VIEW) && name == "filled" }
+        if owner == "WriteBuf" {
+            if op == STORAGE_CURSOR_VIEW { return name == "filled" || name == "initialized" }
+            if op == STORAGE_CURSOR_VIEW_MUT { return name == "filled_mut" || name == "unfilled_mut" }
+            if op == STORAGE_CURSOR_CONSTRUCT { return name == "uninit" || name == "new" || name == "fill_pinned" }
+            if op == STORAGE_CURSOR_FIELD {
+                return name == "scratch" || name == "capacity" || name == "len" || name == "filled_len" ||
+                    name == "initialized_len" || name == "remaining" || name == "filled" || name == "filled_mut" ||
+                    name == "initialized" || name == "clear" || name == "unfilled_mut" ||
+                    name == "unfilled_ptr" || name == "advance" || name == "set_init"
+            }
+            if name == "uninit" { return op == STORAGE_SLICE_PTR || op == STORAGE_SLOT_ADDRESS }
+            if name == "advance" { return op == STORAGE_CURSOR_INIT }
+            if name == "read_from" { return op == STORAGE_CURSOR_ADVANCE }
+            if name == "append" || name == "put_byte" || name == "fill_pinned" {
+                return op == STORAGE_CURSOR_PTR || op == STORAGE_CURSOR_ADVANCE
+            }
+            return false
+        }
+        return owner == "" && (name == "write_buffer" || name == "io_buffered_drain") && op == STORAGE_BYTES_PTR
+    }
+    if pkg == "std.bytes" && owner == "Bytes" {
+        return op == STORAGE_PUBLISH && (name == "from_slice" || name == "resize" || name == "set_len" ||
+            name == "__assume_init_set_len" || name == "push_byte" || name == "append")
+    }
+    let tcp = pkg == "std.net" && owner == "TcpStream"
+    let tls = pkg == "std.tls" && owner == "TlsStream"
+    if tcp || tls {
+        if name == "send_bytes" { return op == STORAGE_HANDLE }
+        if name == "recv_into_buffer" { return op == STORAGE_HANDLE || op == STORAGE_COMMIT }
+    }
+    if (tcp && name == "recv_frame") || (tls && name == "selected_alpn") ||
+       (pkg == "std.net" && owner == "UdpSocket" && name == "recv_from") ||
+       (pkg == "std.tls.sansio" && owner == "SansIoTlsSession" &&
+        (name == "drain_ciphertext_max" || name == "read_plaintext" || name == "selected_alpn")) {
+        return op == STORAGE_BYTES_PTR || op == STORAGE_COMMIT
+    }
+    return false
+}
