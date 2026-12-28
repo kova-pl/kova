@@ -1144,7 +1144,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     unary_input = hir.exprs.index_get(hir_i64(probe_e)).type_id
                 }
             }
-            let (method_fid, ambiguous) = hir.method_candidate(static_owner_tid, mname, a_len, false, unary_input)
+            let (method_fid, ambiguous) = hir.method_candidate(static_owner_tid, mname, a_len, false, false, unary_input)
             if ambiguous {
                 hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
                 return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
@@ -1477,7 +1477,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Standard struct/enum method call (or callable struct field `s.cb(args...)`)
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
-        let (method_fid, ambiguous) = hir.method_candidate(owner_tid, mname, a_len + 1, true, HIR_NONE)
+        let (method_fid, ambiguous) = hir.method_candidate(owner_tid, mname, a_len + 1, true, false, HIR_NONE)
         if ambiguous {
             hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
             return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
@@ -1531,15 +1531,18 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             validate_explicit_call_targs(arena, hir, meth_targs_ast, m_targs, mt_start, node.span)
         }
 
-        if method_fid != HIR_NONE {
+        if method_fid != HIR_NONE && hir_i64(hir.funcs.index_get(hir_i64(method_fid)).param_len) == a_len + 1 {
             return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, method_fid, recv_e, true, m_targs, a_start, a_len, expected)
         }
-        // Existing code also qualifies associated functions through values
-        // (e.g. task-local cleanup). Only try this after receiver and field lookup.
-        let (associated_fid, associated_ambiguous) = hir.method_candidate(owner_tid, mname, a_len, false, HIR_NONE)
+        // An exact associated call beats a receiver kept for arity diagnostics.
+        let (associated_fid, associated_ambiguous) = hir.method_candidate(owner_tid, mname, a_len, false, true, HIR_NONE)
         if associated_ambiguous {
             hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
             return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+        }
+        if method_fid != HIR_NONE && (associated_fid == HIR_NONE ||
+            hir_i64(hir.funcs.index_get(hir_i64(associated_fid)).param_len) != a_len) {
+            return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, method_fid, recv_e, true, m_targs, a_start, a_len, expected)
         }
         if associated_fid != HIR_NONE {
             return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, mname, associated_fid, recv_e, false, m_targs, a_start, a_len, expected)

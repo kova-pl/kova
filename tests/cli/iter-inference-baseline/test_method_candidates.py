@@ -23,6 +23,7 @@ impl Make for Rows { pub fn iter(n: i64) -> i64 { return n + 1 } }
 fn main() {
     let xs = Rows { n: 42 }
     assert_eq(xs.iter(), 42)
+    assert_eq(xs.iter(1), 2)
     assert_eq(Rows.iter(xs), 42)
     assert_eq(Rows.iter(1), 2)
 }
