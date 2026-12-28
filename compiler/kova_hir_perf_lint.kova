@@ -2,6 +2,7 @@
 package kova_stage1
 
 import kinds
+import stage1.storage.map.{DomainSet}
 import stage1.storage.vec.{DomainVec}
 import kova_hir_check_call.{builtin_layout_of_target}
 import kova_hir_model
@@ -22,9 +23,14 @@ pub struct CopyCost {
     pub suppressed: bool,
 }
 
-struct PerfContext {
-    costs: Option[DomainVec[CopyCost]],
+struct CopyCollector {
+    rows: DomainVec[CopyCost],
     target: HirTargetLayout,
+    address_taken: DomainSet[u32],
+}
+
+struct PerfContext {
+    costs: Option[CopyCollector],
     suppressed: bool,
     deferred: bool,
     in_loop: bool = false,
@@ -34,11 +40,11 @@ struct PerfContext {
 
 fn record_copy(hir: TypedHir, ctx: PerfContext, ty: TypeId, span: AstSpan,
                site: String, subject: String, snapshot: bool, indirect: bool, borrow_large: bool) {
-    let Some(rows) = ctx.costs else { return }
+    let Some(collector) = ctx.costs else { return }
     if ty == HIR_NONE || hir.pool.copy_evidence(ty) != HIR_COPY_PROVEN_COPY { return }
     let kind = hir.pool.type_row(ty).kind
     if kind != HIR_TY_STRUCT && kind != HIR_TY_ENUM && kind != HIR_TY_ARRAY && kind != HIR_TY_TUPLE { return }
-    let (size, alignment) = builtin_layout_of_target(hir, ctx.target, ty, 0)
+    let (size, alignment) = builtin_layout_of_target(hir, collector.target, ty, 0)
     if alignment <= 0 || size <= 0 { return }
     // BORROW_LARGE is permission, not proof of the final ABI. For example
     // LLVM can still disable it if a function address is taken.
@@ -47,7 +53,7 @@ fn record_copy(hir: TypedHir, ctx: PerfContext, ty: TypeId, span: AstSpan,
     if snapshot { backend = "cbpir_copy" }
     else if address { backend = "pass_by_address_candidate" }
     else if site == "capture" { backend = "closure_environment" }
-    rows.push(CopyCost {
+    collector.rows.push(CopyCost {
         span: span, site: site, subject: subject, logical_bytes: size,
         repetition: if ctx.in_loop { "loop" } else if indirect || ctx.deferred { "unknown" } else { "single" },
         backend: backend, passing: if address { "by_address_candidate" } else { "unknown" },
@@ -60,6 +66,8 @@ fn copy_operand(hir: TypedHir, ctx: PerfContext, id: ExprId, site: String, subje
     if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(id))
     if (e.flags & (HIR_EFLAG_MUT_ARG | HIR_EFLAG_MOVE)) != 0 { return }
+    // ARRAY_REPEAT shares the snapshot bit. A literal constructs a fresh value.
+    if e.kind == HIR_EXPR_ARRAY_LIT { return }
     let snapshot = (e.flags & HIR_EFLAG_COPY_SNAPSHOT) != 0
     if !snapshot && e.kind != HIR_EXPR_LOCAL && e.kind != HIR_EXPR_GLOBAL &&
         e.kind != HIR_EXPR_FIELD && e.kind != HIR_EXPR_INDEX { return }
@@ -67,6 +75,7 @@ fn copy_operand(hir: TypedHir, ctx: PerfContext, id: ExprId, site: String, subje
 }
 
 fn copy_call(hir: TypedHir, ctx: PerfContext, e: HirExpr) {
+    let Some(collector) = ctx.costs else { return }
     let indirect = e.kind == HIR_EXPR_INDIRECT_CALL
     if !indirect && ((e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 ||
         hir_i64(e.data0) >= hir.funcs.len()) { return }
@@ -75,7 +84,7 @@ fn copy_call(hir: TypedHir, ctx: PerfContext, e: HirExpr) {
     if !indirect {
         let f = hir.funcs.index_get(hir_i64(e.data0))
         name = hir.pool.sym_text(f.name_sym)
-        borrow_large = !f.is_extern && !f.is_pub && !f.is_imported &&
+        borrow_large = !f.is_extern && !f.is_pub && !f.is_imported && !collector.address_taken.contains(e.data0) &&
             (f.effect_flags & HIR_EFF_MAY_SUSPEND) == 0 && !hir_has_writer_param(hir, f)
     }
     for i in 0..hir_i64(e.data2) {
@@ -286,7 +295,7 @@ pub fn hir_run_perf_lint_pass(hir: TypedHir) -> TypedHir {
         let f = hir.funcs.index_get(hir_i64(body.fn_id))
         if f.is_imported || contains(hir.pool.sym_text(f.name_sym), "$m$") { continue }
         let ctx = PerfContext {
-            costs: None, target: HirTargetLayout.host_default(), suppressed: false, deferred: false, in_loop: false,
+            costs: None, suppressed: false, deferred: false, in_loop: false,
             skip_clone: hir.attributes.contains(hir_perf_allow_key(f.span, "W0960")),
             skip_alloc: hir.attributes.contains(hir_perf_allow_key(f.span, "W0961")),
         }
@@ -296,11 +305,17 @@ pub fn hir_run_perf_lint_pass(hir: TypedHir) -> TypedHir {
 }
 
 pub fn hir_collect_copy_costs(hir: TypedHir, target: HirTargetLayout, rows: DomainVec[CopyCost]) {
+    let taken = DomainSet[u32].new()
+    defer taken.drop()
+    for expr in hir.exprs {
+        if expr.kind == HIR_EXPR_FN_REF { let _ = taken.insert(expr.data0) }
+    }
+    let collector = CopyCollector { rows: rows, target: target, address_taken: taken }
     for body in hir.bodies {
         let f = hir.funcs.index_get(hir_i64(body.fn_id))
         if f.is_imported || contains(hir.pool.sym_text(f.name_sym), "$m$") { continue }
         let ctx = PerfContext {
-            costs: Some(rows), target: target, deferred: false, in_loop: false,
+            costs: Some(collector), deferred: false, in_loop: false,
             suppressed: hir.attributes.contains(hir_perf_allow_key(f.span, "W1207")),
             skip_clone: true, skip_alloc: true,
         }
