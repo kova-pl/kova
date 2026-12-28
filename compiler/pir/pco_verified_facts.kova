@@ -23,7 +23,7 @@
 package stage1.pir.pco_verified_facts
 
 import kova_hir_model.{
-    HIR_CONTRACT_INVARIANT, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN,
+    HIR_CONTRACT_INVARIANT, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_SUBSLICE,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR,
     HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR, HIR_EXPR_ERROR, HIR_EXPR_FIELD,
@@ -34,7 +34,6 @@ import kova_hir_model.{
     HIR_EXPR_SELECT, HIR_EXPR_STR, HIR_EXPR_STRUCT_LIT, HIR_EXPR_SUSPEND,
     HIR_EXPR_TEMPLATE, HIR_EXPR_TRY, HIR_EXPR_TUPLE_LIT, HIR_EXPR_UNARY,
     HIR_EXPR_UNSAFE, HIR_EXPR_VOID, HIR_EXPR_WITH,
-    HIR_FOP_SET, HIR_FOP_WRITE,
     HIR_PAT_LIT, HIR_PAT_OR, HIR_PAT_STRUCT, HIR_PAT_TUPLE, HIR_PAT_VARIANT,
     HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_DEFER,
     HIR_STMT_DROP, HIR_STMT_EMPTY, HIR_STMT_ERRDEFER, HIR_STMT_ERROR,
@@ -42,7 +41,7 @@ import kova_hir_model.{
     HIR_STMT_WHILE,
     HirContract, HirFunc, TypedHir,
 }
-import kova_hir_pool.{HIR_NONE, HIR_TY_PARAM, hir_i64, hir_mangle_fn_link}
+import kova_hir_pool.{HIR_NONE, HIR_TY_OPT, HIR_TY_PARAM, HIR_TY_RES, hir_i64, hir_mangle_fn_link}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonCursor, JsonDecodeErr}
@@ -920,8 +919,12 @@ fn pco_expr_has_taint(hir: TypedHir, contracts: DomainVec[HirContract], visited_
     if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_STR ||
        e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_BOOL || e.kind == HIR_EXPR_VOID ||
        e.kind == HIR_EXPR_LOCAL ||
-       e.kind == HIR_EXPR_FIELD_PROJ || e.kind == HIR_EXPR_FIELD_COMPOSE {
+       e.kind == HIR_EXPR_FIELD_PROJ {
         return false
+    }
+    if e.kind == HIR_EXPR_FIELD_COMPOSE {
+        return pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1) ||
+            pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1)
     }
     if e.kind == HIR_EXPR_FN_REF {
         if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.funcs.len() { return true }
@@ -964,7 +967,17 @@ fn pco_expr_has_taint(hir: TypedHir, contracts: DomainVec[HirContract], visited_
         }
         return false
     }
-    if e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
+    if e.kind == HIR_EXPR_INDEX {
+        if pco_expr_has_taint(hir, contracts, visited_fns, e.data0, depth + 1) ||
+           pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1) {
+            return true
+        }
+        if (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+            return pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1)
+        }
+        return false
+    }
+    if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH {
         return pco_expr_has_taint(hir, contracts, visited_fns, e.data0, depth + 1) ||
             pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1)
     }
@@ -972,15 +985,45 @@ fn pco_expr_has_taint(hir: TypedHir, contracts: DomainVec[HirContract], visited_
         return pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1) ||
             pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1)
     }
-    if e.kind == HIR_EXPR_UNARY || e.kind == HIR_EXPR_ENUM_CTOR {
+    if e.kind == HIR_EXPR_UNARY {
         return pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1)
+    }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        if e.data2 > 1 {
+            let start = hir_i64(e.data1)
+            let count = hir_i64(e.data2)
+            if start < 0 || count < 0 || start + count > hir.extra_u32.len() { return true }
+            let mut i: i64 = 0
+            while i < count {
+                if pco_expr_has_taint(hir, contracts, visited_fns, hir.extra_u32.index_get(start + i), depth + 1) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        if e.data2 == 1 {
+            return pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1)
+        }
+        if e.type_id != HIR_NONE {
+            let ek = hir.pool.type_row(e.type_id).kind
+            let tag = hir.pool.sym_text(e.data0)
+            if (ek == HIR_TY_OPT && tag == "Some") ||
+               (ek == HIR_TY_RES && (tag == "Ok" || tag == "Err")) {
+                return pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1)
+            }
+        }
+        return false
     }
     if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_NEW {
         return pco_expr_has_taint(hir, contracts, visited_fns, e.data0, depth + 1)
     }
     if e.kind == HIR_EXPR_FIELD_OP {
-        if pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1) { return true }
-        if e.data3 == HIR_FOP_SET || e.data3 == HIR_FOP_WRITE {
+        if pco_expr_has_taint(hir, contracts, visited_fns, e.data0, depth + 1) ||
+           pco_expr_has_taint(hir, contracts, visited_fns, e.data1, depth + 1) {
+            return true
+        }
+        if e.data2 != HIR_NONE {
             return pco_expr_has_taint(hir, contracts, visited_fns, e.data2, depth + 1)
         }
         return false
