@@ -3573,6 +3573,30 @@ fn qbuild_boundary_json(db: QueryDb, hir: TypedHir, d: HirDiag) -> String {
         file = td.origin_file
         line = td.origin_line
         col = td.origin_col
+        // Resolve through the producer when its HIR is resident. Exported
+        // field rows deliberately carry no foreign session file IDs.
+        for provider in db.pkg_hirs {
+            if !provider.has_hir || provider.hir.module.pkg_name != hir.pool.sym_text(td.pkg_sym) { continue }
+            let src = provider.hir
+            for decl in src.types {
+                if decl.is_imported || src.pool.sym_text(decl.name_sym) != hir.pool.sym_text(td.name_sym) { continue }
+                let mut at = decl.span
+                if d.reason == "missing_field" {
+                    for k in 0..hir_i64(decl.field_len) {
+                        let field = src.fields.index_get(hir_i64(decl.field_start) + k)
+                        if field.is_pub && src.pool.sym_text(field.name_sym) == d.operation { at = field.span; break }
+                    }
+                }
+                let idx = builtin.to[i64](at.file_id)
+                if idx < db.files.len() && at.line != 0 {
+                    file = db.files.index_get(idx).path
+                    line = at.line
+                    col = at.col
+                }
+                break
+            }
+            break
+        }
     }
     if file != "" && line != 0 {
         out = out + ",\"definition\":{\"file\":" + bmeta_quote(file) +

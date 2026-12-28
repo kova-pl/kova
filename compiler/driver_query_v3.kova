@@ -1494,6 +1494,32 @@ fn qv3_pkg_name(hir: TypedHir) -> String {
     return if !str_eq(hir.module.pkg_name, "") { hir.module.pkg_name } else { "main" }
 }
 
+fn qv3_rejections(mut b: JsonBuilder, db: QueryDb, hir: TypedHir, owner: AstSpan) -> String {
+    let mut text = ""
+    b.begin_field_array("construction_rejections")
+    for d in hir.diags.items {
+        if d.reason == "" || !qv3_span_within(d.span, owner) { continue }
+        b.begin_object()
+        b.field_str("code", d.code)
+        b.field_str("reason", d.reason)
+        b.field_str("operation", d.operation)
+        b.field_str("message", d.msg)
+        qv3_emit_construction_location(mut b, db, "", hir.resolve_synthetic_origin(d.span))
+        b.begin_field_object("definition")
+        qv3_emit_construction_location(mut b, db, "", d.definition)
+        b.end_object()
+        text = text + "\n  " + d.reason + " " + d.operation + ": " + d.msg
+        if let Some(at) = d.definition {
+            text = text + " defined " + qv3_span_file(db, at) + ":" + hir_fmt_u32(at.line)
+        }
+        let hint = hir_diagnostic_hint(d, "", (env_get("KOVA_SUGGESTIONS") ?? "") != "0")
+        if hint != "" { b.field_str("hint", hint); text = text + "\n    " + hint }
+        b.end_object()
+    }
+    b.end_array()
+    return text
+}
+
 fn qv3_build_func_match(
     db: QueryDb,
     pkg_id: u32,
@@ -1701,6 +1727,7 @@ fn qv3_build_func_match(
     b.field_str("signature", sig)
     b.field_str("file", file)
     b.field_i64("line", line)
+    let rejections = if include_private { qv3_rejections(mut b, db, hir, f.span) } else { "" }
 
     qv3_emit_evidence_json(
         mut b, "live_hir", freshness, is_stale, coverage, cur_digest, ev,
@@ -1758,7 +1785,7 @@ fn qv3_build_func_match(
         item_json: b.finish(),
         effects_summary: eff_summary,
         ownership_summary: own_kind + (if !str_eq(destructor, "") { " destructor=" + destructor } else { "" }),
-        construction_summary: "",
+        construction_summary: rejections,
         contracts_summary: contracts_summary,
         budgets_summary: budgets_summary,
         state_machine_summary: if !str_eq(smir_json, "") { "state_machine(" + owner_name + ")" } else { "none" },
@@ -1878,7 +1905,14 @@ fn qv3_site_fields(mut b: JsonBuilder, db: QueryDb, hir: TypedHir, td: HirTypeDe
         b.begin_object()
         b.field_str("field", name)
         b.field_str("construction_origin", origin)
-        if !hidden { qv3_emit_construction_location(mut b, db, "", Some(field.span)) }
+        if !hidden {
+            qv3_emit_construction_location(mut b, db, "", Some(field.span))
+            if origin == "field_default" {
+                let key = hir_attr_prefix(hir, td, name)
+                let raw = hir.attributes.get(key + "=default") ?? (hir.attributes.get(key + "=expr") ?? "")
+                b.field_str("default_digest", query_hash_blake3_hex(raw))
+            }
+        }
         text = text + "\n    " + name + " = " + origin
         if !hidden { text = text + " declared " + qv3_span_file(db, field.span) + ":" + hir_fmt_u32(field.span.line) }
         b.end_object()
@@ -2031,8 +2065,9 @@ fn qv3_emit_type_construction(
             if !trusted && f.is_pub { new_entry = symbol }
         }
     }
+    let checked_required = hir_requires_checked_construction(hir, td, td.type_id)
     let recommended = if checked_entry != "" { checked_entry }
-        else if new_entry != "" && !has_invariant { new_entry }
+        else if new_entry != "" && !checked_required && !has_invariant { new_entry }
         else { "unknown" }
     let error_type = if checked_entry != "" { checked_error }
         else if recommended != "unknown" { "none" }
@@ -2061,8 +2096,8 @@ fn qv3_emit_type_construction(
     qv3_emit_construction_sites(mut b, db, root, "infallible_constructors", infallible.as_slice())
     qv3_emit_construction_sites(mut b, db, root, "trusted_promises", promises.as_slice())
 
-    let checked_required = hir_requires_checked_construction(hir, td, td.type_id)
     b.field_bool("requires_checked_constructor", checked_required)
+    let rejected = if include_private && entry != HIR_NONE { qv3_rejections(mut b, db, hir, td.span) } else { "" }
     let summary = qv3_emit_uses(mut b, db, hir, td, entry, !include_private, recommended)
     b.begin_field_array("defaults")
     let mut has_private_default = false
@@ -2095,7 +2130,7 @@ fn qv3_emit_type_construction(
     if recommended == "unknown" { b.elem_str("public_constructor") }
     b.end_array()
     b.end_object()
-    return (if checked_required { "\n  checked_constructor_required" } else { "" }) + summary
+    return (if checked_required { "\n  checked_constructor_required" } else { "" }) + rejected + summary
 }
 
 fn qv3_build_type_match(
