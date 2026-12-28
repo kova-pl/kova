@@ -3882,6 +3882,36 @@ fn hir_call_has_borrowable_arg(hir: TypedHir, fid: DefId, args_out: DomainVec[u3
     return hir_call_has_borrowable_arg_from(hir, fid, args_out, 0)
 }
 
+// Native task admission takes a literal environment. For a named
+// exclusive job, move it to a worker-local owner through the same path
+// as `move || { let mut job = move f; job() }`. Never evaluate f twice.
+fn task_owner_body(a: AstArena, hir: TypedHir, st: FnCheckState, arg: u32) -> u32 {
+    let expr = a.node(arg)
+    if expr.kind != AST_EXPR_UNARY || a.str_at(expr.data2) != "move" { return arg }
+    let src = a.node(expr.data1)
+    if src.kind != AST_EXPR_IDENT { return arg }
+    let Some(entry) = st.lookup_local(a.str_at(src.data0)) else { return arg }
+    let ty = hir.locals.index_get(hir_i64(entry.local_id)).type_id
+    if !hir.pool.is_callable(ty) { return arg }
+    let row = hir.pool.type_row(ty)
+    if (row.tag_bits & HIR_FN_KIND_MUT_FN) == 0 || row.extra_len != 0 || row.first != HIR_TID_VOID { return arg }
+    let span = expr.span
+    let name = a.intern_str("$task_job")
+    let pat = a.alloc_node(AST_PAT_BIND, AST_FLAG_MUT, span, name, 0, 0, 0)
+    let init = a.alloc_node(AST_STMT_LET, 0, span, pat, AST_NONE, arg, AST_NONE)
+    let job = a.alloc_node(AST_EXPR_IDENT, 0, span, name, 0, 0, 0)
+    let call = a.alloc_node(AST_EXPR_CALL, 0, span, job, 0, 0, 0)
+    let run = a.alloc_node(AST_STMT_EXPR, 0, span, call, AST_NONE, 0, 0)
+    let start = a.push_extra(init)
+    let _ = a.push_extra(run)
+    let block = a.alloc_node(AST_BLOCK, 0, span, start, 2, 0, 0)
+    let hdr = a.push_extra(0)
+    let _ = a.push_extra(0)
+    let _ = a.push_extra(AST_NONE)
+    let _ = a.push_extra(block)
+    return a.alloc_node(AST_EXPR_CLOSURE, AST_FLAG_MOVE, span, hdr, 0, 0, 0)
+}
+
 fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                               ctx: HirResolveContext, mut cur_st: FnCheckState, node: AstNode,
                               mname: String, method_fid: DefId, recv_e: ExprId, allow_self: bool, first_arg: ExprId,
@@ -3961,7 +3991,15 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         } else { HIR_NONE }
         let mut ae = first_arg
         if ai != 0 || ae == HIR_NONE {
-            let (checked, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
+            let mut actual = arg_ast
+            if has_self && mname == "spawn" && a_len == 1 && !is_mut_arg {
+                let link = hir.pool.sym_text(mf.link_sym)
+                if link == "kova_fn_std_task__TaskMgr.spawn" || link == "kova_fn_std_task__TaskScope.spawn" ||
+                   link == "kova_fn_std_task__LimitMgr.spawn" {
+                    actual = task_owner_body(arena, hir, cur_st, arg_ast)
+                }
+            }
+            let (checked, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, actual, p_exp)
             cur_st = next_st
             ae = checked
         }
