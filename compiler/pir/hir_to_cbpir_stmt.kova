@@ -281,6 +281,16 @@ pub fn h2c_once_type(hir: TypedHir, ty: u32) -> bool {
         (hir.pool.type_row(ty).tag_bits & HIR_FN_KIND_ONCE_FN) != 0
 }
 
+// Invocation consumes only once receivers. Cleanup follows the storage
+// obligation instead, including read-only owners with a repeatable body.
+fn h2c_env_owner(hir: TypedHir, ty: u32) -> bool {
+    if ty == HIR_NONE || !hir.pool.is_callable(ty) { return false }
+    let row = hir.pool.type_row(ty)
+    if (row.tag_bits & HIR_FN_KIND_EXTERN_C) != 0 { return false }
+    return hir.pool.is_unique(ty) || (row.tag_bits & HIR_FN_KIND_MUT_FN) != 0 ||
+        (row.kind == HIR_TY_CLOSURE && hir.pool.copy_evidence_at(ty, 0, true) != HIR_COPY_PROVEN_COPY)
+}
+
 fn h2c_env_drop_sig(mut ctx: H2cCtx) -> Result[u32, String] {
     let ptr = h2c_ptr_mut_void_ty(mut ctx)?
     let start = ctx.pool.push_extra(ptr)?
@@ -1560,7 +1570,7 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
             return Ok(pb)
         }
         if ctx.hir.pool.type_row(hir_ty).kind != HIR_TY_STRUCT { return Ok(pb) }
-    } else if !ctx.hir.pool.is_unique(hir_ty) && !h2c_once_type(ctx.hir, hir_ty) { return Ok(pb) }
+    } else if !ctx.hir.pool.is_unique(hir_ty) && !h2c_env_owner(ctx.hir, hir_ty) { return Ok(pb) }
     let drop_fn = h2c_find_drop_fn(ctx, hir_ty)
     if drop_fn != CBPIR_NONE {
         if !registering { return Ok(pb) }
@@ -1602,7 +1612,7 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
     // Top-level composite locals rely on the enclosing local's drop flag, whereas
     // composite struct fields need per-field drop flags so partial moves
     // (e.g. `if let Some(move m) = move s.field`) disarm only the moved field.
-    if h2c_once_type(ctx.hir, hir_ty) || trow.kind == HIR_TY_ENUM || trow.kind == HIR_TY_OPT ||
+    if h2c_env_owner(ctx.hir, hir_ty) || trow.kind == HIR_TY_ENUM || trow.kind == HIR_TY_OPT ||
        trow.kind == HIR_TY_RES || trow.kind == HIR_TY_TUPLE || trow.kind == HIR_TY_ARRAY {
         if !at_root {
             let sub_drops = DomainVec[u32].with_capacity(4)
@@ -1636,7 +1646,7 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
             let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
             let fty = h2c_subst_type_for_owner(ctx.hir, hir_ty, fd.type_id)
-            if ctx.hir.pool.is_unique(fty) || h2c_once_type(ctx.hir, fty) {
+            if ctx.hir.pool.is_unique(fty) || h2c_env_owner(ctx.hir, fty) {
                 let fname = ctx.hir.pool.sym_text(fd.name_sym)
                 let fsym = ctx.pool.intern_sym(fname)?
                 let fcb_ty = h2c_map_ty(ctx, fty)
@@ -1652,7 +1662,7 @@ fn h2c_emit_guarded_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32,
 
 pub fn h2c_has_drop_glue(hir: TypedHir, hir_ty: u32, depth: i64) -> bool {
     if hir_i64(hir_ty) >= hir.pool.types.len() || depth > 16 || h2c_is_ghost_type_id(hir, hir_ty) { return false }
-    if h2c_once_type(hir, hir_ty) || h2c_find_hir_drop_fn(hir, hir_ty) != HIR_NONE { return true }
+    if h2c_env_owner(hir, hir_ty) || h2c_find_hir_drop_fn(hir, hir_ty) != HIR_NONE { return true }
     let row = hir.pool.type_row(hir_ty)
     if row.kind == HIR_TY_OPT {
         let inner = if row.extra_len > 0 && row.first != hir_ty { hir.pool.extra_at(row.extra_start) } else { row.first }
@@ -1722,8 +1732,7 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
     let drop_insts = DomainVec[u32].with_capacity(4)
     defer drop_insts.drop()
     let lval = pb.local_place(lid, lsym, cb_ty, span)
-    if h2c_once_type(ctx.hir, hir_ty) || (ctx.hir.pool.is_callable(hir_ty) &&
-        (ctx.hir.pool.type_row(hir_ty).tag_bits & HIR_FN_KIND_MUT_FN) != 0) {
+    if h2c_env_owner(ctx.hir, hir_ty) {
         pb = h2c_drop_environment(mut ctx, pb, lval, drop_insts, span)?
         return h2c_emit_guarded_local_defer(mut ctx, pb, lid, drop_insts, span, stmt_insts, block_cleanups)
     }
@@ -1809,7 +1818,7 @@ fn h2c_register_struct_field_drops(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32
         let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
         if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
         let ftid = if trow.extra_len > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
-        if ctx.hir.pool.is_unique(ftid) || h2c_once_type(ctx.hir, ftid) {
+        if ctx.hir.pool.is_unique(ftid) || h2c_env_owner(ctx.hir, ftid) {
             let fname = ctx.hir.pool.sym_text(fd.name_sym)
             let fsym = ctx.pool.intern_sym(fname)?
             let fcb_ty = h2c_map_ty(ctx, ftid)
@@ -1879,7 +1888,7 @@ fn h2c_emit_drop_match_arm(mut ctx: H2cCtx, mut pb: PodBuilder, pat_kind: u32, p
 
 pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir_ty: u32,
                        out_insts: DomainVec[u32], span: AstSpan, depth: i64) -> Result[PodBuilder, String] {
-    if h2c_once_type(ctx.hir, hir_ty) { return h2c_drop_environment(mut ctx, pb, val_id, out_insts, span) }
+    if h2c_env_owner(ctx.hir, hir_ty) { return h2c_drop_environment(mut ctx, pb, val_id, out_insts, span) }
     if depth > 16 || hir_ty == HIR_NONE ||
        (!ctx.hir.pool.is_unique(hir_ty) && !h2c_has_drop_glue(ctx.hir, hir_ty, depth)) { return Ok(pb) }
     let drop_fn = h2c_find_drop_fn(ctx, hir_ty)
@@ -1902,7 +1911,7 @@ pub fn h2c_emit_drop_insts(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, hir
             let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
             let fty = h2c_subst_type_for_owner(ctx.hir, hir_ty, fd.type_id)
-            if ctx.hir.pool.is_unique(fty) || h2c_once_type(ctx.hir, fty) {
+            if ctx.hir.pool.is_unique(fty) || h2c_env_owner(ctx.hir, fty) {
                 let fname = ctx.hir.pool.sym_text(fd.name_sym)
                 let fsym = ctx.pool.intern_sym(fname)?
                 let fcb_ty = h2c_map_ty(ctx, fty)
@@ -2531,7 +2540,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                             let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + dfi)
                             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
                             let ftid = if strow.extra_len > 0 { hir_subst_type_list(ctx.hir, fd.type_id, targs) } else { fd.type_id }
-                            if ctx.hir.pool.is_unique(ftid) || h2c_once_type(ctx.hir, ftid) {
+                            if ctx.hir.pool.is_unique(ftid) || h2c_env_owner(ctx.hir, ftid) {
                                 let fname = ctx.hir.pool.sym_text(fd.name_sym)
                                 let phys_fidx = h2c_resolve_struct_field_idx(ctx, bind_ty, fname)
                                 if phys_fidx == CBPIR_NONE { continue }
@@ -2728,7 +2737,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             pb = sr_dt.1
             let sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp_sym, init_id, bind_ty, st.span)
             stmt_insts.push(sid)
-            if ctx.hir.pool.is_unique(st.type_id) || h2c_once_type(ctx.hir, st.type_id) {
+            if ctx.hir.pool.is_unique(st.type_id) || h2c_env_owner(ctx.hir, st.type_id) {
                 let tmp_val = pb.emit_val(CBPIR_OP_VAR, 0, bind_ty, tmp_sym, 0, 0, st.span)
                 pb = h2c_emit_drop_insts(mut ctx, pb, tmp_val, st.type_id, stmt_insts, st.span, 0)?
                 stmt_insts.push(pb.emit_stmt(CBPIR_OP_NOP, CBPIR_IF_AUX_A, ctx.void_tid, tmp_val, CBPIR_NONE, CBPIR_NONE, st.span))
@@ -2866,7 +2875,11 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let expr_hir_ty = if st.data0 != HIR_NONE && hir_i64(st.data0) < ctx.hir.exprs.len() {
             ctx.hir.exprs.index_get(hir_i64(st.data0)).type_id
         } else { HIR_NONE }
-        if expr_hir_ty != HIR_NONE && ctx.hir.pool.is_unique(expr_hir_ty) {
+        // An unused closure literal owns its captures. Merely mentioning a
+        // repeatable local does not transfer its environment.
+        let discarded_closure = h2c_env_owner(ctx.hir, expr_hir_ty) &&
+            ctx.hir.exprs.index_get(hir_i64(st.data0)).kind == HIR_EXPR_CLOSURE
+        if expr_hir_ty != HIR_NONE && (ctx.hir.pool.is_unique(expr_hir_ty) || discarded_closure) {
             let expr_cb_ty = h2c_map_ty(ctx, expr_hir_ty)
             let sr_de = h2c_fresh_tmp_sym(mut ctx, pb, "$drop_expr_")?
             let tmp_sym = sr_de.0
@@ -3319,7 +3332,8 @@ pub fn h2c_register_owned_params(mut ctx: H2cCtx, mut pb: PodBuilder, start: i64
                                   block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
     while pi < hir_i64(count) {
         let pm = ctx.hir.params.index_get(start + pi)
-        if pm.local_id != HIR_NONE && ((pm.is_move && ctx.hir.pool.is_unique(pm.type_id)) || h2c_once_type(ctx.hir, pm.type_id)) {
+        if pm.local_id != HIR_NONE && ((pm.is_move && ctx.hir.pool.is_unique(pm.type_id)) || h2c_once_type(ctx.hir, pm.type_id) ||
+            (pm.is_move && h2c_env_owner(ctx.hir, pm.type_id))) {
             let sr_pm = h2c_local_sym(mut ctx, pb, pm.local_id)?
             let pm_sym = sr_pm.0
             pb = sr_pm.1
