@@ -74,7 +74,7 @@ import std.text.{contains, starts_with}
 
 import stage1.pir.hir_to_cbpir_builtin.{h2c_emit_runtime_trap, h2c_lower_builtin_call, h2c_try_lower_atomic_call}
 import stage1.pir.hir_to_cbpir_stmt.{
-    h2c_emit_drop_insts, h2c_emit_match_arm, h2c_emit_set_bool_sym,
+    h2c_emit_guarded_drop_branch, h2c_emit_drop_insts, h2c_emit_match_arm, h2c_emit_set_bool_sym,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_expr_as_block,
     h2c_lower_expr_with_expected, h2c_lower_selected_arm, h2c_or_choice_sym,
 }
@@ -665,6 +665,31 @@ pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32
     let scrut_sym = ctx.pool.intern_sym("$mscrut_" + tag_id)?
     let matched_sym = ctx.pool.intern_sym("$mmatch_" + tag_id)?
     outer_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, scrut_sym, subj_id, scrut_cb_ty, span))
+    // A guard can leave through return or ?. Keep the whole value live
+    // across failed guards until the selected arm installs its own defers.
+    let mut pending = CBPIR_NONE
+    let mut cleanup = CBPIR_NONE
+    if owns_source {
+        let drops = DomainVec[u32].new()
+        defer drops.drop()
+        let value = pb.emit_val(CBPIR_OP_VAR, 0, scrut_cb_ty, scrut_sym, 0, 0, span)
+        pb = h2c_emit_drop_insts(mut ctx, pb, value, scrut_hir_ty, drops, span, 0)?
+        if drops.len() > 0 {
+            pending = ctx.pool.intern_sym("$mpending_" + tag_id)?
+            let one = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
+            let armed = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, one, 0, 0, span)
+            outer_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, pending, armed, ctx.bool_tid, span))
+            let br = h2c_emit_guarded_drop_branch(mut ctx, pb, pending, drops, span)?
+            pb = br.1
+            pb.has_defer = true
+            cleanup = pb.reserve_block(CBPIR_BLKF_DEFERRED)
+            let at = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = ctx.pool.push_extra(br.0)?
+            pb.patch_block(cleanup, CbpirBlock { insts_start: at, insts_len: 1, tail_inst: CBPIR_NONE,
+                cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_DEFERRED })
+            outer_insts.push(pb.emit_stmt(CBPIR_OP_DEFER, 0, ctx.void_tid, cleanup, 0, 0, span))
+        }
+    }
     let fcid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_BOOL, ctx.bool_tid)?
     let fval = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, fcid, 0, 0, span)
     outer_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, matched_sym, fval, ctx.bool_tid, span))
@@ -696,7 +721,7 @@ pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32
         let sm_r = h2c_emit_set_bool_sym(mut ctx, pb, matched_sym, true, span)?
         exec_insts.push(sm_r.0)
         pb = sm_r.1
-        let rb = h2c_lower_selected_arm(mut ctx, pb, scrut_id, pat_id, arm_body_e, false, scrut_sym, owns_source, span)?
+        let rb = h2c_lower_selected_arm(mut ctx, pb, scrut_id, pat_id, arm_body_e, false, scrut_sym, owns_source, pending, span)?
         let body_blk = rb.0
         pb = rb.1
         let body_ty = if has_res { cb_ty } else { ctx.void_tid }
@@ -769,9 +794,11 @@ pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32
     let ostart = h2c_u32(ctx.pool.extra_u32.len())
     let mut oi: i64 = 0
     while oi < outer_insts.len() { let _ = ctx.pool.push_extra(outer_insts.index_get(oi))?; oi += 1 }
+    let cleanup_start = h2c_u32(ctx.pool.extra_u32.len())
+    if cleanup != CBPIR_NONE { let _ = ctx.pool.push_extra(cleanup)? }
     pb.patch_block(outer_blk, CbpirBlock {
         insts_start: ostart, insts_len: h2c_u32(outer_insts.len()), tail_inst: tail_inst,
-        cleanups_start: 0, cleanups_len: 0, flags: 0,
+        cleanups_start: cleanup_start, cleanups_len: if cleanup == CBPIR_NONE { 0 } else { 1 }, flags: 0,
     })
     let wstart = h2c_u32(ctx.pool.extra_u32.len())
     let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
