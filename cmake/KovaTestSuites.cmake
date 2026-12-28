@@ -1756,6 +1756,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2148_call_access_cli
         kova_kov2149_copy_snapshot_o0
         kova_kov2149_copy_snapshot_o2
+        kova_kov2149_argument_order_llvm_o0
+        kova_kov2149_argument_order_llvm_o2
+        kova_kov2149_argument_order_direct-strict_o0
+        kova_kov2149_argument_order_direct-strict_o2
         kova_kov1994_scoped_cb_contract
         kova_kov1994_ordinary_pkg_par_callbacks
         kova_effects_core_5d_scc
