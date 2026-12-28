@@ -1571,6 +1571,12 @@ set_tests_properties(kova_inspect_profile_tests PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     TIMEOUT 120)
 
+add_test(NAME kova_comparison_lint_evidence
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/kov2061/evidence.py"
+            "${_keel_public_exe}" lint)
+set_tests_properties(kova_comparison_lint_evidence PROPERTIES
+    TIMEOUT 300 ENVIRONMENT "${_keel_library_conformance_env}")
+
 add_test(NAME kova_kov1968_query_api_contracts_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kov1968_query_api_contracts.py)
 set_tests_properties(kova_kov1968_query_api_contracts_tests PROPERTIES
@@ -1705,6 +1711,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         kova_comparison_reject
         kova_comparison_dispatch
+        kova_comparison_query_evidence
+        kova_comparison_lint_evidence
         kova_stage1_boundary_audit
         kova_http_outbound
         kova_m22_zero_kir_build
