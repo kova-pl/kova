@@ -2224,6 +2224,8 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
     }
     let is_mac = host_os() == "macos" || host_os() == "darwin"
     if !is_wasm && is_mac {
+        // Preserve hidden package symbols for consumers of the merged object.
+        args.push("-keep_private_externs")
         args.push("-arch")
         let ha = host_arch()
         args.push(if ha == "aarch64" || ha == "arm64" { "arm64" } else { ha })
@@ -3325,7 +3327,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
 
 struct QbuildWasmPackage { pid: u32, start: i64, end: i64 }
 
-fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport,
+fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport, library_object: bool,
                               cfg: QbuildBackendConfig, qdb_cache_dir: String, packages: DomainVec[QbuildWasmPackage],
                               out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
     let dispatch = DomainVec[DispatchSymbol].new()
@@ -3341,7 +3343,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
         let pkg_rep = rep.pkgs.index_get(qdb_i64(pid))
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
-        let is_entry = pid == graph.entry_pkg_id
+        let is_entry = !library_object && pid == graph.entry_pkg_id
         let lazy_loaded = ae.cbpir_bytes.len() == 0
         let blob = if lazy_loaded {
             qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)?
@@ -4542,7 +4544,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata) catch err_msg { return qbuild_err(err_msg) }
     let abi_target = qbuild_resolve_direct_triple(target_triple)
     let mut package_abi = ""
-    if metadata || (emit_obj && !export_only) {
+    // Only library objects need to match a separately emitted metadata header.
+    let mut library_object = emit_obj && !export_only
+    if library_object {
+        for fid in db.pkgs.index_get(qdb_i64(graph.entry_pkg_id)).file_ids {
+            if scan_file_defines_top_level_main(db.files.index_get(qdb_i64(fid)).path) {
+                library_object = false
+                break
+            }
+        }
+    }
+    if metadata || library_object {
         package_abi = qbuild_package_abi(db, graph, abi_target)
         let producer = db.pkgs.index_get(qdb_i64(graph.entry_pkg_id))
         scan_bind_files(db, producer.file_ids, producer.pkg_name, "#abi=" + package_abi + "\n")
@@ -4678,7 +4690,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     exec_opts.worker_arenas_addr = worker_arenas_addr
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.emit_contracts = emit_contracts
-    exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
+    exec_opts.entry_pkg_id = if library_object { -1 } else { qdb_i64(graph.entry_pkg_id) }
     exec_opts.cache_dir = if needs_hir { "" } else { qdb_cache_dir }
     // Any artifact-producing build needs verified BPIR blobs. Eagerly hydrate
     // and validate cache hits on DAG workers so corrupt .bpir files fall back
@@ -4925,7 +4937,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let (extra_hits, extra_misses) = if whole_program_prune {
         qbuild_collect_pruned_objects(db, graph, cfg, qdb_cache_dir, is_test_cmd, base, packages, objects) catch cerr { return qbuild_err(cerr) }
     } else {
-        qbuild_collect_pkg_objects(db, graph, rep, cfg, qdb_cache_dir, packages, objects) catch cerr { return qbuild_err(cerr) }
+        qbuild_collect_pkg_objects(db, graph, rep, library_object, cfg, qdb_cache_dir, packages, objects) catch cerr { return qbuild_err(cerr) }
     }
     host_set_build_timing_metric(timings, 4, (unsafe { keel_monotonic_now_ns() } - lower_start_ns) / 1000)
     let total_hits = rep.cas_hits + extra_hits
