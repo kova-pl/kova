@@ -75,7 +75,6 @@ class Consumer(unittest.TestCase):
             (pkg / "helper/helper.kova").write_text(
                 "package rules.helper\n@pure\n@no_io\npub fn decide() -> i64 { return 1 }\n")
             src = src.replace("package rules", "package rules\nimport rules.helper.{decide}")
-            src = src.replace("items.len() > 0", "items.len() >= decide()")
         if unsafe:
             src = src.replace("let items =", "let _ = unsafe { 7 }\n    let items =")
         if subpackage:
@@ -188,9 +187,18 @@ pub fn duplicate(ctx: AnalysisCtx) -> void {
                 self.check(app, "NOT_CHECKED", "incompatible checker")
 
     def test_imported_helper(self):
-        app, pin = self.workspace("delegated", helper=True)
+        rule = RULE.replace("items.len() > 0", "items.len() >= decide()")
+        app, pin = self.workspace("delegated", rule=rule, helper=True)
         self.configure(app, pin)
         self.check(app, "SANDBOX_VIOLATION", "unsupported imported checker helper")
+
+    def test_imported_function_reference(self):
+        for name, use in (("reference", "let _ = callback"), ("indirect", "let _ = callback()")):
+            with self.subTest(name=name):
+                rule = RULE.replace("let items =", f"let callback: fn() -> i64 = decide\n    {use}\n    let items =")
+                app, pin = self.workspace(name, rule=rule, helper=True)
+                self.configure(app, pin)
+                self.check(app, "SANDBOX_VIOLATION", "unsupported function reference")
 
     def test_subpackage_owner(self):
         app, pin = self.workspace("subpkg", subpackage=True)
