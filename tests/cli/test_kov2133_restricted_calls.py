@@ -224,7 +224,7 @@ def diamond(root, backend, opt, cross=False):
         invoke(root, KOVA, "build", src, *flags, "--emit-obj", "-o", obj)
         src.unlink()
         (root / (name + ".bmeta")).write_text(raw)
-        if backend == "direct-strict" and (cross or sys.platform == "linux"):
+        if cross or sys.platform == "linux":
             target = json.loads(raw)["summary"]["fns"][0]["restricted_call"]["target"]
             reader = shutil.which("llvm-readelf") or "readelf"
             symbols = invoke(root, reader, "-Ws", obj).splitlines()
@@ -250,7 +250,7 @@ def main():
             exercise(root, backend, opt)
             trait_origins(root / "origins", backend, opt)
             diamond(root / "diamond", backend, opt)
-            if (backend == "direct-strict" and sys.platform == "darwin" and shutil.which("ld.lld")
+            if (sys.platform == "darwin" and shutil.which("ld.lld")
                     and shutil.which("llvm-objcopy") and shutil.which("llvm-readelf")):
                 print("cross Linux arm64 ELF diamond", flush=True)
                 diamond(root / "elf", backend, opt, cross=True)
