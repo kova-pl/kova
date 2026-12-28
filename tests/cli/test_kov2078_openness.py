@@ -20,8 +20,9 @@ class Openness(unittest.TestCase):
         self.source = self.work / "seed.kova"
         shutil.copyfile(SEED, self.source)
 
-    def cli(self, *args, strict=False, ok=True):
+    def cli(self, *args, strict=False, ok=True, fast=False):
         env = dict(os.environ, KOVA_REQUIRE_TYPE_OPENNESS="1" if strict else "0")
+        env["KOVA_QUERY_CHECK"] = "1" if fast else "0"
         result = subprocess.run([env["KOVA_BIN"], *args], cwd=self.work, env=env,
                                 text=True, capture_output=True, timeout=90)
         self.assertGreaterEqual(result.returncode, 0, result)
@@ -39,8 +40,9 @@ class Openness(unittest.TestCase):
             self.source.write_text("package seed\n" + decl + "\n")
             self.assertEqual(self.emit()["summary"]["wire"]["types"][0]["openness"],
                              "unspecified")
-            err = self.cli("check", self.source.name, strict=True, ok=False)
-            self.assertIn("requires @open or @closed", err)
+            for fast in (False, True):
+                err = self.cli("check", self.source.name, strict=True, ok=False, fast=fast)
+                self.assertIn("requires @open or @closed", err)
 
     def test_invalid_annotations(self):
         for decl in ("@open @open struct S {}", "@closed @closed enum E { A }",
