@@ -3,8 +3,36 @@ package std.task
 import std.sync.permit_pool.{PermitErr, PermitLease, PermitPool}
 import std.mem.{__alloc_state, __free_state}
 import std.internal.rt.{keel_monotonic_now_ns}
+import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock}
 
 pub enum AdmitErr { Overloaded, Backpressure, ShuttingDown, Canceled }
+
+pub enum AdmissionMode { Fixed = 0, Adaptive = 1 }
+
+pub struct AdaptiveConfig {
+    pub mode: AdmissionMode,
+    pub min_limit: u32,
+    pub max_limit: u32,
+    pub initial_limit: u32,
+    pub target_rtt_us: u64,
+    pub backoff_num: u32,
+    pub backoff_den: u32,
+    pub sample_window: u32,
+}
+
+pub struct AdaptiveState {
+    pub current_limit: u32,
+    pub smoothed_rtt_us: u64,
+    pub min_rtt_us: u64,
+    pub samples: u32,
+    pub in_fallback: bool,
+}
+
+pub struct AdmissionSample {
+    pub rtt_us: u64,
+    pub dropped: bool,
+    pub queue_depth: u32,
+}
 
 pub struct AdmissionPolicy {
     pub max_inflight: i64,
@@ -26,6 +54,19 @@ pub trait ProgressProvider {
 
 struct AdmissionState {
     policy: AdmissionPolicy,
+    adaptive_mode: bool,
+    adaptive_min_limit: u32,
+    adaptive_max_limit: u32,
+    adaptive_initial_limit: u32,
+    adaptive_target_rtt_us: u64,
+    adaptive_backoff_num: u32,
+    adaptive_backoff_den: u32,
+    adaptive_sample_window: u32,
+    current_limit: u32,
+    smoothed_rtt_us: u64,
+    min_rtt_us: u64,
+    samples: u32,
+    in_fallback: bool,
     inflight: i64,
     rejected: i64,
     admitted: i64,
@@ -36,6 +77,30 @@ struct AdmissionState {
     free_on_zero: bool,
 }
 
+fn admission_lock(address: i64) -> usize {
+    return unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+}
+
+fn admission_state(address: i64) -> AdmissionState {
+    return unsafe { ptr_load[AdmissionState](address, 0) }
+}
+
+fn admission_store(address: i64, state: AdmissionState) -> void {
+    unsafe { ptr_store[AdmissionState](address, 0, state) }
+}
+
+fn admission_record_release(address: i64, started: i64, permits: i64) -> void {
+    let gate = admission_lock(address)
+    let mut state = admission_state(address)
+    state.inflight -= permits
+    state.admitted += 1
+    state.ewma_ns = started
+    state.progress_seq += 1
+    admission_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+}
+
+@unique
 pub struct LocalPermit {
     pool: PermitPool,
     lease: PermitLease,
@@ -46,13 +111,9 @@ impl LocalPermit {
     pub fn release_permit(move self) -> Result[void, PermitErr] {
         if self.state == 0 { return Err(PermitErr.InvalidRelease) }
         let started = unsafe { keel_monotonic_now_ns() }
+        let permits = self.lease.permits
+        admission_record_release(self.state, started, permits)
         let pool_ok = self.pool.release(move self.lease, started) catch error { return Err(error) }
-        let mut state = unsafe { ptr_load[AdmissionState](self.state, 0) }
-        state.inflight -= 1
-        state.admitted += 1
-        state.ewma_ns = started
-        state.progress_seq += 1
-        unsafe { ptr_store[AdmissionState](self.state, 0, state) }
         return Ok(void)
     }
 
@@ -61,6 +122,7 @@ impl LocalPermit {
     }
 }
 
+@unique
 pub struct AdmissionMgr {
     pool: PermitPool,
     state: i64,
@@ -69,12 +131,26 @@ pub struct AdmissionMgr {
 impl AdmissionMgr {
     pub fn new(policy: AdmissionPolicy) -> AdmissionMgr {
         assert_msg(policy.max_inflight > 0, "AdmissionMgr requires positive max_inflight")
+        let capacity = builtin.lossy_to[u32](policy.max_inflight)
         let pool = PermitPool.new(policy.max_inflight)
         let raw = __alloc_state(builtin.size_of[AdmissionState]())
         assert_msg(raw != 0, "AdmissionMgr state allocation failed")
         unsafe {
             ptr_store[AdmissionState](raw, 0, AdmissionState {
                 policy: policy,
+                adaptive_mode: false,
+                adaptive_min_limit: 1,
+                adaptive_max_limit: capacity,
+                adaptive_initial_limit: capacity,
+                adaptive_target_rtt_us: 0,
+                adaptive_backoff_num: 1,
+                adaptive_backoff_den: 1,
+                adaptive_sample_window: 1,
+                current_limit: capacity,
+                smoothed_rtt_us: 0,
+                min_rtt_us: 0,
+                samples: 0,
+                in_fallback: false,
                 inflight: 0,
                 rejected: 0,
                 admitted: 0,
@@ -88,23 +164,76 @@ impl AdmissionMgr {
         return AdmissionMgr { pool: pool, state: raw }
     }
 
+    pub fn new_with_adaptive(cfg: AdaptiveConfig) -> AdmissionMgr {
+        assert_msg(cfg.min_limit > 0, "AdmissionMgr adaptive min_limit must be positive")
+        assert_msg(cfg.max_limit >= cfg.min_limit, "AdmissionMgr adaptive max_limit below min_limit")
+        assert_msg(cfg.initial_limit >= cfg.min_limit && cfg.initial_limit <= cfg.max_limit,
+            "AdmissionMgr adaptive initial_limit out of range")
+        assert_msg(cfg.backoff_den > 0, "AdmissionMgr adaptive backoff denominator is zero")
+        let policy = AdmissionPolicy {
+            max_inflight: builtin.lossy_to[i64](cfg.max_limit),
+            soft_queue_depth: 0,
+            hard_queue_depth: 0,
+            max_reclaim_backlog: 0,
+        }
+        let mut manager = AdmissionMgr.new(policy)
+        let mut state = unsafe { ptr_load[AdmissionState](manager.state, 0) }
+        state.adaptive_mode = cfg.mode == AdmissionMode.Adaptive
+        state.adaptive_min_limit = cfg.min_limit
+        state.adaptive_max_limit = cfg.max_limit
+        state.adaptive_initial_limit = cfg.initial_limit
+        state.adaptive_target_rtt_us = cfg.target_rtt_us
+        state.adaptive_backoff_num = cfg.backoff_num
+        state.adaptive_backoff_den = cfg.backoff_den
+        state.adaptive_sample_window = cfg.sample_window
+        state.current_limit = cfg.initial_limit
+        state.smoothed_rtt_us = 0
+        state.min_rtt_us = 0
+        state.samples = 0
+        state.in_fallback = false
+        unsafe { ptr_store[AdmissionState](manager.state, 0, state) }
+        return manager
+    }
+
     pub fn policy(self) -> AdmissionPolicy {
         if self.state == 0 { return AdmissionPolicy { max_inflight: 0, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0 } }
-        return unsafe { ptr_load[AdmissionState](self.state, 0).policy }
+        let gate = admission_lock(self.state)
+        let policy = admission_state(self.state).policy
+        unsafe { keel_sync_resource_unlock(gate) }
+        return policy
     }
 
     pub fn try_acquire(mut self) -> Result[LocalPermit, AdmitErr] {
+        return self.try_acquire_n(1)
+    }
+
+    fn try_acquire_n(mut self, requested: u32) -> Result[LocalPermit, AdmitErr] {
         if self.state == 0 { return Err(AdmitErr.ShuttingDown) }
-        let mut state = unsafe { ptr_load[AdmissionState](self.state, 0) }
-        if state.retiring { return Err(AdmitErr.ShuttingDown) }
-        if state.policy.max_reclaim_backlog > 0 && state.inflight + 1 > state.policy.max_reclaim_backlog {
+        let permits = if requested == 0 { 1 } else { requested }
+        let permit_count = builtin.lossy_to[i64](permits)
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        if state.retiring {
+            unsafe { keel_sync_resource_unlock(gate) }
+            return Err(AdmitErr.ShuttingDown)
+        }
+        if state.adaptive_mode && !state.in_fallback
+            && state.inflight + permit_count > builtin.lossy_to[i64](state.current_limit) {
             state.rejected += 1
-            unsafe { ptr_store[AdmissionState](self.state, 0, state) }
+            admission_store(self.state, state)
+            unsafe { keel_sync_resource_unlock(gate) }
+            return Err(AdmitErr.Overloaded)
+        }
+        if state.policy.max_reclaim_backlog > 0 && state.inflight + permit_count > state.policy.max_reclaim_backlog {
+            state.rejected += 1
+            admission_store(self.state, state)
+            unsafe { keel_sync_resource_unlock(gate) }
             return Err(AdmitErr.Backpressure)
         }
-        let lease = self.pool.try_acquire(1) catch error {
+        let lease = self.pool.try_acquire(permit_count) catch error {
             state.rejected += 1
-            unsafe { ptr_store[AdmissionState](self.state, 0, state) }
+            admission_store(self.state, state)
+            unsafe { keel_sync_resource_unlock(gate) }
             return Err(match error {
                 PermitErr.Exhausted(_) => AdmitErr.Overloaded,
                 PermitErr.Closed => AdmitErr.ShuttingDown,
@@ -112,19 +241,112 @@ impl AdmissionMgr {
                 _ => AdmitErr.Overloaded,
             })
         }
-        state.inflight += 1
-        unsafe { ptr_store[AdmissionState](self.state, 0, state) }
+        state.inflight += permit_count
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
         return Ok(LocalPermit { pool: self.pool, lease: lease, state: self.state })
+    }
+
+    pub fn record_sample(mut self, sample: AdmissionSample) -> u32 {
+        if self.state == 0 { return 0 }
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        if !state.adaptive_mode || state.in_fallback {
+            let limit = state.adaptive_initial_limit
+            unsafe { keel_sync_resource_unlock(gate) }
+            return limit
+        }
+        let mut current = state.current_limit
+        let mut samples = state.samples
+        let max_limit = state.adaptive_max_limit
+        let min_limit = state.adaptive_min_limit
+        let backoff_num = state.adaptive_backoff_num
+        let backoff_den = state.adaptive_backoff_den
+        let window = state.adaptive_sample_window
+        let target = state.adaptive_target_rtt_us
+        let over_target = target > 0 && sample.rtt_us > target * 2
+        if sample.dropped || over_target {
+            let scaled = builtin.lossy_to[i64](current) * builtin.lossy_to[i64](backoff_num)
+            let reduced = scaled / builtin.lossy_to[i64](backoff_den)
+            current = if reduced < builtin.lossy_to[i64](min_limit) {
+                min_limit
+            } else if reduced > builtin.lossy_to[i64](max_limit) {
+                max_limit
+            } else {
+                builtin.lossy_to[u32](reduced)
+            }
+            samples = 0
+        } else {
+            samples += 1
+            if samples >= window {
+                samples = 0
+                if current < max_limit {
+                    current += 1
+                }
+            }
+        }
+        state.current_limit = current
+        state.samples = samples
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return current
+    }
+
+    pub fn fallback_to_fixed(mut self) -> void {
+        if self.state == 0 { return }
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        state.in_fallback = true
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+    }
+
+    pub fn restore_adaptive(mut self) -> void {
+        if self.state == 0 { return }
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        state.in_fallback = false
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+    }
+
+    pub fn adaptive_state(self) -> AdaptiveState {
+        if self.state == 0 {
+            return AdaptiveState { current_limit: 0, smoothed_rtt_us: 0, min_rtt_us: 0, samples: 0, in_fallback: false }
+        }
+        let gate = admission_lock(self.state)
+        let state = admission_state(self.state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return AdaptiveState {
+            current_limit: state.current_limit,
+            smoothed_rtt_us: state.smoothed_rtt_us,
+            min_rtt_us: state.min_rtt_us,
+            samples: state.samples,
+            in_fallback: state.in_fallback,
+        }
+    }
+
+    pub fn with_permit[T](mut self, cost: u32, body: fn() -> T) -> Option[T] {
+        let permit = self.try_acquire_n(cost) catch { return None }
+        let value = body()
+        permit.complete()
+        return Some(value)
     }
 
     pub fn rejected(self) -> i64 {
         if self.state == 0 { return 0 }
-        return unsafe { ptr_load[AdmissionState](self.state, 0).rejected }
+        let gate = admission_lock(self.state)
+        let state = admission_state(self.state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return state.rejected
     }
 
     pub fn admitted(self) -> i64 {
         if self.state == 0 { return 0 }
-        return unsafe { ptr_load[AdmissionState](self.state, 0).admitted }
+        let gate = admission_lock(self.state)
+        let state = admission_state(self.state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return state.admitted
     }
 
     pub fn close(mut self) -> void {

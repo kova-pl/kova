@@ -1,0 +1,70 @@
+package tests.std_units.task
+
+import std.task.{
+    AdmissionMgr, AdmissionMode, AdmissionPolicy, AdmissionSample, AdaptiveConfig,
+}
+
+fn adaptive_config(mode: AdmissionMode, initial: u32) -> AdaptiveConfig {
+    return AdaptiveConfig {
+        mode: mode,
+        min_limit: 1,
+        max_limit: 8,
+        initial_limit: initial,
+        target_rtt_us: 100,
+        backoff_num: 1,
+        backoff_den: 2,
+        sample_window: 2,
+    }
+}
+
+@test("fixed mode ignores rtt and drops")
+fn kov2161_fixed_mode_ignores_rtt_and_drops() {
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 4, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0,
+    })
+    defer mgr.close()
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 100000, dropped: true, queue_depth: 99 }), 4)
+    assert_eq(mgr.adaptive_state().current_limit, 4)
+}
+
+@test("adaptive aimd backoff and recovery")
+fn kov2161_adaptive_aimd_backoff_and_recovery() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 8))
+    defer mgr.close()
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 500, dropped: false, queue_depth: 0 }), 4)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 4)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 5)
+}
+
+@test("fallback to fixed and restore")
+fn kov2161_fallback_to_fixed_and_restore() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 8))
+    defer mgr.close()
+    mgr.fallback_to_fixed()
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 5000, dropped: true, queue_depth: 0 }), 8)
+    mgr.restore_adaptive()
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 5000, dropped: true, queue_depth: 0 }), 4)
+}
+
+@test("with permit releases after mut closure")
+fn kov2161_with_permit_releases_after_mut_closure() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 2))
+    defer mgr.close()
+    let value = mgr.with_permit[void](1, || {})
+    assert(value.is_some())
+    let value2 = mgr.with_permit[void](1, || {})
+    assert(value2.is_some())
+}
+
+@test("with permit rejection skips the closure")
+fn kov2161_with_permit_rejection_skips_closure() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 1))
+    defer mgr.close()
+    let permit = mgr.try_acquire() catch { assert(false); return }
+    let value = mgr.with_permit[i64](1, || 7)
+    match value {
+        Some(_) => assert(false),
+        None => {},
+    }
+    permit.complete()
+}
