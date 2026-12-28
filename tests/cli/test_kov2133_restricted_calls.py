@@ -169,6 +169,40 @@ def exercise(root, backend, opt):
         reject(root, "identity mismatch", backend)
 
 
+def diamond(root, backend, opt, cross=False):
+    root.mkdir()
+    flags = [f"--backend={backend}", f"--opt={opt}"]
+    if cross:
+        flags.append("--target=aarch64-unknown-linux-gnu")
+    (root / "common.kova").write_text(
+        "package common\n@inline(never)\npub fn diamond_helper(n: i64) -> i64 { return n + 1 }\n")
+    sources = {
+        "provider": "pub fn safe(n: i64) -> i64 { return diamond_helper(n) }\n",
+        "relay": "import provider.{safe}\npub fn via(n: i64) -> i64 { return diamond_helper(safe(n)) }\n",
+    }
+    for name, body in sources.items():
+        src = root / (name + ".kova")
+        src.write_text(f"package {name}\nimport common.{{diamond_helper}}\n" + body)
+        raw = invoke(root, KOVA, "check", src, *flags, "--emit-bmeta")
+        obj = name + ".o"
+        invoke(root, KOVA, "build", src, *flags, "--emit-obj", "-o", obj)
+        src.unlink()
+        (root / (name + ".bmeta")).write_text(raw)
+        if backend == "direct-strict" and (cross or sys.platform == "linux"):
+            target = json.loads(raw)["summary"]["fns"][0]["restricted_call"]["target"]
+            reader = shutil.which("llvm-readelf") or "readelf"
+            symbols = invoke(root, reader, "-Ws", obj).splitlines()
+            for symbol, binding in (("kova_fn_common__diamond_helper", "LOCAL"), (target, "GLOBAL")):
+                rows = [line.split() for line in symbols if line.split()[-1:] == [symbol]]
+                assert len(rows) == 1 and rows[0][3:5] == ["FUNC", binding] and rows[0][6] != "UND", rows
+    if cross:
+        invoke(root, "ld.lld", "-r", "provider.o", "relay.o", "-o", "diamond.o")
+    else:
+        (root / "main.kova").write_text(
+            "package main\nimport relay.{via}\nfn main() -> i64 { println(via(40)); return 0 }\n")
+        parity(root, backend, opt, "--link-lib=relay.o", "--link-lib=provider.o")
+
+
 def main():
     cases = [("llvm", 0), ("llvm", 2)]
     if platform.machine().lower() in ("arm64", "aarch64") and sys.platform in ("darwin", "linux"):
@@ -178,6 +212,11 @@ def main():
             root = Path(tmp).resolve() / (backend + str(opt))
             print(root.name, flush=True)
             exercise(root, backend, opt)
+            diamond(root / "diamond", backend, opt)
+            if (backend == "direct-strict" and sys.platform == "darwin" and shutil.which("ld.lld")
+                    and shutil.which("llvm-objcopy") and shutil.which("llvm-readelf")):
+                print("cross Linux arm64 ELF diamond", flush=True)
+                diamond(root / "elf", backend, opt, cross=True)
             if opt == 0:
                 probe = root / "negative"
                 probe.mkdir()
