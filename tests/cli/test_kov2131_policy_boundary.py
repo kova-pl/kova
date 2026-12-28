@@ -99,8 +99,36 @@ fn main() -> i64 {
 """)
 
 
+POLICY = """
+import std.mem.{MemPolicy}
+pub struct Gate { pub limit: i64 }
+impl MemPolicy for Gate {
+    pub fn admit(self, size: i64, align: i64) -> bool { return size <= self.limit }
+    pub fn record(self, size: i64, align: i64, success: bool) -> void {}
+}
+"""
+
+
+def imported_policy(compiler):
+    run_packages(compiler, {"gates": POLICY}, """
+import gates.{Gate}
+import std.mem.{ByteSize, MemPolicy, PolicyMgr, QuotaArenaMgr}
+fn main() -> i64 {
+    let arena = QuotaArenaMgr.create(ByteSize.b(1024))
+    let gate = Gate { limit: 16 }
+    let manager = PolicyMgr.new(arena, gate)
+    assert_eq(manager.alloc_bytes(32, 8), 0)
+    assert_eq(manager.used_bytes(), 0)
+    if manager.alloc_bytes(16, 8) == 0 { return 1 }
+    unsafe { arena.destroy() }
+    return 0
+}
+""")
+
+
 def main(compiler):
     same_names(compiler)
+    imported_policy(compiler)
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         probe(compiler, root, "std.mem.extension", FORGERY, "package ", "E0925")
