@@ -73,3 +73,20 @@ fn probe(p: Pair) -> i64 {
     return match p { Pair.A(move x) | Pair.B(move x) => x.id }
 }
 """, "E0713")
+
+    def test_field_join(self):
+        template = """
+@unique
+struct Item { id: i64 }
+impl Drop for Item { fn drop(move self) {} }
+struct Pair { a: Item, b: Item }
+fn probe(move p: Pair, ok: bool) -> i64 {
+    match p { Pair { a: move x, .. } if ok => { BODY }, _ => {} }
+    return p.FIELD.id
+}
+"""
+        normal = template.replace("BODY", "drop(move x)")
+        self.check(normal.replace("FIELD", "b"))
+        self.check(normal.replace("FIELD", "a"), "E0208")
+        self.check(template.replace("BODY", "return x.id").replace("FIELD", "a"))
+        self.check(normal.replace("FIELD", "b") + "impl Drop for Pair { fn drop(move self) {} }", "E0713")

@@ -1123,11 +1123,16 @@ fn h2c_find_partial_move_field_idx(ctx: H2cCtx, lid: u32, span: AstSpan) -> i64 
 
 pub fn h2c_clear_move_flags(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, span: AstSpan,
                             set_ids: DomainVec[u32]) -> Result[PodBuilder, String] {
+    return h2c_clear_projected_move(mut ctx, pb, lid, span, set_ids, -1)
+}
+
+fn h2c_clear_projected_move(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, span: AstSpan,
+                            set_ids: DomainVec[u32], field: i64) -> Result[PodBuilder, String] {
     if lid != HIR_NONE {
         let syms_to_clear = DomainVec[u32].with_capacity(4)
         defer syms_to_clear.drop()
         if let Some(_fcnt_u32) = pb.drop_flag_syms.get(h2c_field_df_count_key(lid)) {
-            let pfi = h2c_find_partial_move_field_idx(ctx, lid, span)
+            let pfi = if field >= 0 { field } else { h2c_find_partial_move_field_idx(ctx, lid, span) }
             let df_keys = pb.drop_field_flag_syms.keys()
             defer df_keys.drop()
             if pfi >= 0 {
@@ -3618,7 +3623,24 @@ pub fn h2c_lower_pat_arm_block(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u3
         source = ctx.hir.exprs.index_get(hir_i64(source.data0))
     }
     if source.kind == HIR_EXPR_LOCAL && (source.flags & HIR_EFLAG_ARM_MOVE) != 0 {
-        pb = h2c_clear_move_flags(mut ctx, pb, source.data0, source.span, stmt_insts)?
+        let pat = ctx.hir.pats.index_get(hir_i64(pat_id))
+        if pat.kind == HIR_PAT_STRUCT && ctx.hir.exprs.index_get(hir_i64(scrut_id)).kind == HIR_EXPR_LOCAL {
+            let lids = DomainVec[u32].new()
+            let tys = DomainVec[u32].new()
+            defer lids.drop()
+            defer tys.drop()
+            for i in 0..builtin.to[i64](pat.flags) {
+                let at = hir_i64(pat.data0) + 2 * i
+                let before = lids.len()
+                h2c_collect_unique_pat_binds(ctx, ctx.hir.extra_u32.index_get(at + 1), lids, tys)
+                if lids.len() == before { continue }
+                let fi = h2c_field_idx_in_def(ctx, pat.data1, ctx.hir.extra_u32.index_get(at))
+                if fi < 0 { return Err("unknown moved match field") }
+                pb = h2c_clear_projected_move(mut ctx, pb, source.data0, source.span, stmt_insts, fi)?
+            }
+        } else {
+            pb = h2c_clear_move_flags(mut ctx, pb, source.data0, source.span, stmt_insts)?
+        }
     }
     let mut bi: i64 = 0
     while bi < bind_lids.len() {

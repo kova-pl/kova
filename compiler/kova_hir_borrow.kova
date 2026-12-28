@@ -5114,6 +5114,33 @@ fn pat_has_explicit_move_unique_bind(hir: TypedHir, bs: BorrowState, pat_id: Pat
     return false
 }
 
+// A struct place has independently tracked field slots. Other aggregates
+// transfer as a unit and the selected arm cleans up the residual payload.
+fn commit_match_moves(hir: TypedHir, mut bs: BorrowState, source: ExprId, pat_id: PatId) -> BorrowState {
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    let root = hir.exprs.index_get(hir_i64(source))
+    if p.kind == HIR_PAT_STRUCT && root.kind == HIR_EXPR_LOCAL && bs.slot(root.data0) >= 0 {
+        let slot = bs.slot(root.data0)
+        let mut states = bs.own_states
+        for i in 0..builtin.to[i64](p.flags) {
+            let at = hir_i64(p.data0) + i * 2
+            if !pat_has_explicit_move_unique_bind(hir, bs, hir.extra_u32.index_get(at + 1)) { continue }
+            for fi in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
+                if bs.field_names.index_get(fi) == hir.extra_u32.index_get(at) {
+                    states.index_set(hir_i64(bs.local_len) + fi, OWN_MOVED)
+                }
+            }
+        }
+        let mut moved = root
+        moved.flags = moved.flags | HIR_EFLAG_ARM_MOVE
+        let mut exprs = hir.exprs
+        exprs.index_set(hir_i64(source), moved)
+        let _ = bs.emit_cfg_event(HirLifetimeEvent { binding: hir_i64(root.data0), invalidates: true })
+        return bs
+    }
+    return borrow_check_expr_mode(hir, bs, source, true, HIR_EFLAG_ARM_MOVE)
+}
+
 fn mark_match_pat_bindings(hir: TypedHir, bs: BorrowState, pat_id: PatId,
                            borrowed: bool, allow_moves: bool) -> void {
     if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() { return }
@@ -6078,6 +6105,10 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_SUSPEND || e.kind == HIR_EXPR_SELECT {
+        if bs.guard_depth > 0 {
+            guard_effect_error(hir, e.span)
+            return bs
+        }
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
         if e.kind == HIR_EXPR_SUSPEND {
@@ -6485,7 +6516,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         let match_owns_scrutinee = !is_place || (!is_borrowed_root && has_exp_move)
         bs = borrow_check_expr(hir, bs, e.data0, match_owns_scrutinee && is_place)
         if a_len > 0 {
-            let scrut_blk = bs.cur_cfg_block
+            let mut dispatch = bs.cur_cfg_block
             let join_blk = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
             let before = clone_own_states(bs.own_states)
             defer before.destroy()
@@ -6496,7 +6527,7 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let mut i: i64 = 0
             while i < a_len {
                 restore_own_states(bs.own_states, before)
-                bs.cur_cfg_block = scrut_blk
+                bs.cur_cfg_block = dispatch
                 bs.diverged = false
                 let pat_id = hir.extra_u32.index_get(a_start + i * 3)
                 let guard_e = hir.extra_u32.index_get(a_start + i * 3 + 1)
@@ -6513,13 +6544,32 @@ fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 if guard_e != HIR_NONE {
                     // A failed guard must leave the payload available for later arms.
                     mark_match_pat_bindings(hir, bs, pat_id, true, false)
+                    let guard_entry = clone_own_states(bs.own_states)
+                    defer guard_entry.destroy()
                     bs.guard_depth += 1
                     bs = borrow_check_expr(hir, bs, guard_e, false)
                     bs.guard_depth -= 1
+                    restore_own_states(bs.own_states, guard_entry)
+                    // Pattern mismatch and guard failure both resume dispatch.
+                    // Only the true edge passes through the move events below.
+                    let next = bs.new_cfg_block(HirLifetimeEvent { binding: -1 })
+                    bs.add_cfg_edge(dispatch, next)
+                    bs.add_cfg_edge(bs.cur_cfg_block, next)
+                    dispatch = next
                 }
-                let arm_moves = pat_moves && !is_borrowed_root
-                if arm_moves {
-                    bs = borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
+                let partial_drop = pat_id != HIR_NONE &&
+                    hir.pats.index_get(hir_i64(pat_id)).kind == HIR_PAT_STRUCT &&
+                    (pat_moves || match_owns_scrutinee) && hir_type_has_explicit_drop(hir, hir.exprs.index_get(hir_i64(e.data0)).type_id) &&
+                    pat_has_explicit_move_unique_bind(hir, bs, pat_id)
+                if partial_drop {
+                    hir.diags.error("E0713", hir.pats.index_get(hir_i64(pat_id)).span,
+                        "cannot partially move a value with an explicit Drop implementation")
+                }
+                let arm_moves = pat_moves && !is_borrowed_root && !partial_drop
+                if arm_moves && bs.guard_depth > 0 {
+                    guard_effect_error(hir, hir.pats.index_get(hir_i64(pat_id)).span)
+                } else if arm_moves {
+                    bs = commit_match_moves(hir, bs, e.data0, pat_id)
                 }
                 mark_match_pat_bindings(hir, bs, pat_id, !match_owns_scrutinee, arm_moves)
                 bs = borrow_check_expr(hir, bs, body_e, consume_value)
