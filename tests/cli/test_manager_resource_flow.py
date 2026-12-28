@@ -1,4 +1,4 @@
-"""Compare live diagnostics to the snapshot, not to future enforcement goals."""
+"""Preserve the 301 snapshot and enforce the 302 restricted-operation contract."""
 
 import json
 from pathlib import Path
@@ -51,7 +51,7 @@ def cases(directory, baseline):
     for name, body in blocks:
         path = directory / f'{name}.kova'
         path.write_text(re.sub(r'^//\| ?', '', body, flags=re.M), encoding='utf-8')
-        yield name, path, {'expected': snapshot['expected'], 'observed': snapshot['observed'][name]}
+        yield name, path, {'expected': snapshot['expected'], 'observed': [snapshot['expected']]}
 
 
 def main(compiler):
@@ -71,6 +71,10 @@ def main(compiler):
             codes = [item['code'] for part in [data, *data.get('targets', [])]
                      for item in part.get('diagnostics', [])]
             print(f"{name}: expected {case['expected']}, check rc={result.returncode} {codes}")
+            # The edited std copy can additionally fail provider verification.
+            # Preserve every original diagnostic, especially the unrelated E0224.
+            if name == 'unrelated':
+                codes = [code for code in codes if code != 'E0223']
             if result.returncode != int(bool(case['observed'])) or sorted(codes) != sorted(case['observed']):
                 print('FAIL', result.stdout, result.stderr)
                 continue

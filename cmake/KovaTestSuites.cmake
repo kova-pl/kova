@@ -1179,6 +1179,13 @@ set_tests_properties(kova_ui_nightly_regressions PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
     TIMEOUT 180)
 
+add_test(NAME kova_kov2130_manager_cli
+  COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_kov2130_manager_authorization.py "${_keel_public_exe}"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(kova_kov2130_manager_cli PROPERTIES
+  ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+  TIMEOUT 180)
+
 add_test(NAME kova_manager_resource_flow
   COMMAND "${Python3_EXECUTABLE}" -B tests/cli/test_manager_resource_flow.py "${_keel_public_exe}"
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

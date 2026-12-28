@@ -1,0 +1,84 @@
+"""Check only. Never execute raw or uninitialized probes."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+MEM = "import std.mem.{MemManager, PoolMgr, QuotaArenaMgr}\n"
+MAIN = "fn main() -> i64 { return 0 }\n"
+CASES = {
+    "deferred": ("", """trait MemManager { pub fn reset(self) -> void }
+struct PoolMgr {}
+impl MemManager for PoolMgr { pub fn reset(self) -> void {} }
+impl PoolMgr { fn destroy(self) -> void { self.reset() } }
+fn release(m: PoolMgr) -> void { defer { m.destroy() } }
+"""),
+    "local_unsafe": ("", MEM + """
+fn clean(m: PoolMgr, address: i64) -> void {
+    unsafe { m.free_slot(address) }
+    unsafe { m.reset() }
+    unsafe { m.destroy() }
+}
+fn clean_dyn(m: dyn MemManager) -> void { unsafe { m.reset() } }
+fn clean_generic[T: MemManager](m: T) -> void { unsafe { m.reset() } }
+"""),
+    "alias": ("E0223", """import std.mem as storage
+type Alias = storage.PoolMgr
+fn release(m: Alias) -> void { m.destroy() }
+"""),
+    "reexport": ("E0223", """import relay.{Handle}
+fn release(m: Handle) -> void { m.destroy() }
+"""),
+    "wrapper": ("E0223", MEM + """
+fn unrelated(m: PoolMgr) -> void { m.reset() }
+fn wrapper(m: PoolMgr) -> void { unsafe { unrelated(m) } }
+"""),
+    "derived": ("E0223", MEM + """
+@derive(Debug)
+struct Manager { config: i64 }
+impl Manager { fn accept(self, m: PoolMgr) -> void { m.free_slot(self.config) } }
+"""),
+    "bridge": ("E0223", """import std.mem.{custom_mem_destroy}
+fn reclaim(address: i64) -> void { custom_mem_destroy(address) }
+"""),
+    "policy": ("E0224", """import std.mem.{MemPolicy}
+import std.mem.maybe_uninit.{uninit}
+struct Gate {}
+impl MemPolicy for Gate {
+    pub fn admit(self, size: i64, align: i64) -> bool {
+        let slot = uninit[i64]()
+        return slot.assume_init() == size
+    }
+    pub fn record(self, size: i64, align: i64, success: bool) -> void {}
+}
+"""),
+}
+
+
+def check(compiler, directory, name, source):
+    path = directory / f"{name}.kova"
+    path.write_text(f"package probe_{name}\n{source}\n{MAIN}", encoding="utf-8")
+    result = subprocess.run([compiler, "check", path, "--format=json"], cwd=directory,
+                            capture_output=True, text=True, timeout=60,
+                            env=dict(os.environ, Z3_BIN=str(directory / "absent-z3")))
+    data = json.loads(result.stdout)
+    codes = [d["code"] for part in [data, *data.get("targets", [])]
+             for d in part.get("diagnostics", []) if d["code"].startswith("E")]
+    return result.returncode, codes
+
+
+def main():
+    compiler = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        (directory / "relay.kova").write_text(
+            "package relay\nimport std.mem.{PoolMgr}\npub type Handle = PoolMgr\n", encoding="utf-8")
+        for name, (expected, source) in CASES.items():
+            actual = check(compiler, directory, name, source)
+            assert actual == (int(bool(expected)), [expected] if expected else []), (name, actual)
+
+
+if __name__ == "__main__":
+    main()
