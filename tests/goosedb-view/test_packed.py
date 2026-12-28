@@ -91,7 +91,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="kov2012-") as tmp:
         binary = Path(tmp) / ("packed.exe" if os.name == "nt" else "packed")
         flags = allocator_flags()
-        invoke(kova, "build", SOURCE, "--release", "-o", binary, *flags)
+        source = SOURCE
+        if not flags:
+            # KovaRuntimeTargets omits rt_bench_native.c on these platforms.
+            source = Path(tmp) / "portable.kova"
+            code = SOURCE.read_text(encoding="utf-8")
+            code = code.replace('extern "C" fn keel_bench_native_start() -> void',
+                                'fn keel_bench_native_start() {}')
+            code = code.replace('extern "C" fn keel_bench_thread_native_calls() -> i64',
+                                'fn keel_bench_thread_native_calls() -> i64 { return 0 }')
+            source.write_text(code, encoding="utf-8")
+        invoke(kova, "build", source, "--release", "-o", binary, *flags)
         for case, code in NEGATIVE.items():
             source = Path(tmp) / (case + ".kova")
             source.write_text(SOURCE.read_text(encoding="utf-8") + code, encoding="utf-8")
