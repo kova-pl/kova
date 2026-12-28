@@ -1,8 +1,13 @@
 """Exercise the two-word callable ABI at real storage and invocation sites."""
 
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
-from tests.cli.test_kov2111_once_cleanup import PROBE, TASK_IMPORTS, invoke
+from tests.cli.test_kov2111_once_cleanup import BIN, PROBE, ROOT, TASK_IMPORTS, invoke
 
 
 class Lifecycle(unittest.TestCase):
@@ -194,6 +199,58 @@ fn main() {
 }
 """, "check", ())
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_producer_changes_recheck_unchanged_consumer(self):
+        cases = [
+            ("cb: fn() -> i64", "cb: send fn() -> i64", "",
+             "fn main() { let cb: fn() -> i64 = || 42; println(queue(cb)) }", "E0729"),
+            ("move cb: once fn() -> i64", "cb: fn() -> i64", "", PROBE + """
+fn main() {
+    let p = Probe { id: 7 }
+    let cb: fn() -> i64 = move || p.id
+    println(queue(cb))
+}
+""", "E0202"),
+            ("move cb: send @no_suspend once fn() -> i64",
+             "move cb: send @no_suspend once fn() -> i64", "yield(); ", """
+@no_suspend
+fn consume() -> i64 {
+    let cb: send @no_suspend fn() -> i64 = || 42
+    return queue(cb)
+}
+fn main() { println(consume()) }
+""", "E0971"),
+        ]
+        for before, after, prefix, consumer, code in cases:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                src = root / "project" / "src"
+                src.mkdir(parents=True)
+                (src.parent / "mod.kova").write_text('Mod { name: "suite", paths: ["src"] }\n', encoding="utf8")
+                (src / "main.kova").write_text("import provider.{queue}\n" + consumer, encoding="utf8")
+                producer = src / "provider.kova"
+                env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                           KOVA_CACHE_DIR=str(root / "cache"), KEEL_FRONTEND_CACHE="1", KEEL_CGU_CACHE="1")
+                env.pop("KEEL_NO_CACHE", None)
+
+                def build(**options):
+                    return subprocess.run(
+                        [BIN, "build", src.parent, "--opt=0", "--timings", "--format=json",
+                         "-o", root / ("app.exe" if os.name == "nt" else "app")],
+                        cwd=root, env=dict(env, **options), capture_output=True, text=True, timeout=180)
+
+                template = "package provider\npub fn queue(%s) -> i64 { %sreturn cb() }\n"
+                producer.write_text(template % (before, ""), encoding="utf8")
+                cold = build()
+                self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+                warm = build()
+                self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
+                metrics = json.loads(warm.stdout.splitlines()[-1])
+                self.assertTrue(metrics["noop_fastpath"] or metrics["frontend_whole_hits"] > 0, metrics)
+                producer.write_text(template % (after, prefix), encoding="utf8")
+                for result in (build(), build(KEEL_NO_CACHE="1")):
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertRegex(result.stderr, r"main\.kova:\d+:\d+: error\[" + code + r"\]")
 
     def test_owned_copy_and_clone(self):
         for trait in ("Copy", "Clone"):
