@@ -1,4 +1,3 @@
-// verify_cmd: "${KOVA_BIN:-./build/kova}" test tests/conformance/io_bufreader_overflow_test.kova && uv run --with pytest pytest -q tests/cli/test_kov1791_borrowed_match_drop.py && python3 -B scripts/check_cpp_loc_guard.py
 //! Compact dense-ID `TypedHir` data model and annotation stripping helpers.
 //! Frontend-only annotations (`@allow`, `@expect`, `@deprecated`, `@must_use`,
 //! `@doc`, `@schema`, `@derive`, `@invariant`, etc.) are consumed in HIR and
@@ -52,6 +51,19 @@ pub const HIR_EFF_LATTICE_CONTRACT_MASK: u64 =
 pub const HIR_CAP_BORROW: u8 = 0
 pub const HIR_CAP_BORROW_MUT: u8 = 1
 pub const HIR_CAP_MOVE: u8 = 2
+
+// Per-place access and authorization are independent of the closure-wide mode.
+pub const HIR_CAPTURE_READ: u8 = 0
+pub const HIR_CAPTURE_MUT: u8 = 1
+pub const HIR_CAPTURE_MOVE: u8 = 2
+pub const HIR_CAPTURE_MOVE_MUT: u8 = 3
+pub const HIR_CAPTURE_CONSUME: u8 = 4
+
+pub const HIR_CAPTURE_USE_READ: u8 = 1
+pub const HIR_CAPTURE_USE_WRITE: u8 = 2
+pub const HIR_CAPTURE_USE_CONSUME: u8 = 4
+pub const HIR_CAPTURE_USE_DEFERRED_CONSUME: u8 = 8
+pub const HIR_CAPTURE_USE_DEFERRED_LINEAR: u8 = 16
 
 pub const HIR_INVOKE_SHARED: u8 = 0
 pub const HIR_INVOKE_EXCLUSIVE: u8 = 1
@@ -216,7 +228,12 @@ pub const HIR_DIAG_WARNING: u8 = 2
 
 // ── Core TypedHir Records ─────────────────────────────────────────────────────
 
+pub const HIR_SOURCE_USER: u8 = 0
+pub const HIR_SOURCE_STD: u8 = 1
+pub const HIR_SOURCE_COMPILER: u8 = 2
+
 pub struct HirModule {
+    pub sdk_origin: u8,
     pub pkg_name: String,
     pub pkg_sym: SymId,
     pub file_count: u32,
@@ -480,6 +497,57 @@ pub struct HirCapture {
     pub by_mut: bool,
     pub is_unique: bool,
     pub is_consumed: bool,
+    pub mode: u8,
+    pub copy_capability: u32,
+    pub env_type_id: TypeId,
+    pub place_start: u32,
+    pub place_len: u32,
+    pub span: AstSpan,
+}
+
+pub struct HirCapturePlace {
+    pub local_id: LocalId,
+    pub type_id: TypeId,
+    pub step_start: u32,
+    pub step_len: u32,
+    pub uses: u8,
+    pub mode: u8,
+    pub imprecise: bool,
+    pub span: AstSpan,
+}
+
+pub const PROJ_FIELD: u8 = 1
+pub const PROJ_INDEX_CONST: u8 = 2
+pub const PROJ_INDEX_LOCAL: u8 = 3
+pub const PROJ_INDEX_DYNAMIC: u8 = 4
+pub const PROJ_DEREF: u8 = 5
+pub const PROJ_SUBSLICE: u8 = 6
+
+pub struct HirPlaceStep {
+    pub kind: u8,
+    pub sym_or_local: u32,
+    pub const_idx: i64,
+    pub has_start: bool,
+    pub start_idx: i64,
+    pub has_end: bool,
+    pub end_idx: i64,
+}
+
+// A non-owning view into TypedHir. A method binds one already checked
+// receiver expression. A lambda binds the ordered capture rows (including
+// their place provenance) behind one anonymous environment parameter.
+// Keep the target ID so later effect propagation and specialization are visible.
+pub struct HirBoundFields {
+    pub receiver: ExprId,
+    pub capture_start: u32,
+    pub capture_len: u32,
+}
+
+pub struct HirCallableBinding {
+    pub target: DefId,
+    pub bound_fields: HirBoundFields,
+    pub remaining_start: u32,
+    pub remaining_len: u32,
 }
 
 pub struct HirClosureInfo {
@@ -726,6 +794,8 @@ pub struct TypedHir {
     pub locals: DomainVec[HirLocal],
     pub closures: DomainVec[HirClosureInfo],
     pub captures: DomainVec[HirCapture],
+    pub capture_places: DomainVec[HirCapturePlace],
+    pub capture_steps: DomainVec[HirPlaceStep],
     pub field_projs: DomainVec[HirFieldProjInfo],
     pub drops: DomainVec[HirDropSite],
     pub call_edges: DomainVec[HirCallEdge],
@@ -752,6 +822,7 @@ impl TypedHir {
             meta_templates: DomainVec[HirMetaTemplate].new(),
             pool: pool,
             module: HirModule {
+                sdk_origin: HIR_SOURCE_USER,
                 pkg_name: pkg_name,
                 pkg_sym: pkg_sym,
                 file_count: 0,
@@ -791,6 +862,8 @@ impl TypedHir {
             locals: DomainVec[HirLocal].with_capacity(64),
             closures: DomainVec[HirClosureInfo].with_capacity(16),
             captures: DomainVec[HirCapture].with_capacity(32),
+            capture_places: DomainVec[HirCapturePlace].with_capacity(32),
+            capture_steps: DomainVec[HirPlaceStep].with_capacity(32),
             field_projs: DomainVec[HirFieldProjInfo].with_capacity(16),
             drops: DomainVec[HirDropSite].with_capacity(32),
             call_edges: DomainVec[HirCallEdge].with_capacity(32),
@@ -845,6 +918,8 @@ impl TypedHir {
         self.locals.destroy()
         self.closures.destroy()
         self.captures.destroy()
+        self.capture_places.destroy()
+        self.capture_steps.destroy()
         self.field_projs.destroy()
         self.drops.destroy()
         self.call_edges.destroy()
@@ -1343,15 +1418,51 @@ impl TypedHir {
         return -1
     }
 
-    // Lifted parameters end with the source slots, with or without an environment.
+    // Both self and $env occupy one leading slot. A captureless extern C
+    // callback has no such slot. Never infer that offset from capture count.
+    pub fn callable_binding(self, target: DefId, fields: HirBoundFields) -> HirCallableBinding {
+        if target == HIR_NONE || hir_i64(target) >= self.funcs.len() {
+            return HirCallableBinding {
+                target: target, bound_fields: fields, remaining_start: 0, remaining_len: 0,
+            }
+        }
+        let f = self.funcs.index_get(hir_i64(target))
+        let has_self = f.param_len > 0 && hir_i64(f.param_start) + hir_i64(f.param_len) <= self.params.len() &&
+            self.params.index_get(hir_i64(f.param_start)).is_self
+        return self.bind_signature(target, fields, f.param_start, f.param_len, has_self)
+    }
+
+    fn bind_signature(self, target: DefId, fields: HirBoundFields, start: u32, count: u32, has_self: bool) -> HirCallableBinding {
+        let prefix: u32 = if has_self && count > 0 { 1 } else { 0 }
+        return HirCallableBinding {
+            target: target, bound_fields: fields,
+            remaining_start: start + prefix,
+            remaining_len: if hir_i64(start) + hir_i64(count) <= self.params.len() { count - prefix } else { 0 },
+        }
+    }
+
+    // For HIR_EFLAG_TRAIT_METHOD the target indexes trait_methods, not funcs.
+    pub fn trait_binding(self, target: DefId, receiver: ExprId) -> HirCallableBinding {
+        let tm = self.trait_methods.index_get(hir_i64(target))
+        return self.bind_signature(target, HirBoundFields {
+            receiver: if tm.has_self { receiver } else { HIR_NONE }, capture_start: 0, capture_len: 0,
+        }, tm.param_start, tm.param_len, tm.has_self)
+    }
+
+    pub fn closure_binding(self, ci: HirClosureInfo) -> HirCallableBinding {
+        return self.callable_binding(ci.lifted_fn_id, HirBoundFields {
+            receiver: HIR_NONE, capture_start: ci.capture_start, capture_len: ci.capture_len,
+        })
+    }
+
     pub fn closure_slot_moves(self, ty: TypeId, index: i64) -> bool {
         let row = self.pool.type_row(ty)
         if row.kind != HIR_TY_CLOSURE || (row.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) == 0 ||
            index >= hir_i64(row.extra_len) || hir_i64(row.second) >= self.closures.len() { return false }
         let ci = self.closures.index_get(hir_i64(row.second))
-        let lifted = self.funcs.index_get(hir_i64(ci.lifted_fn_id))
-        let start = hir_i64(lifted.param_start) + hir_i64(lifted.param_len) - hir_i64(row.extra_len)
-        return self.params.index_get(start + index).is_move
+        let binding = self.closure_binding(ci)
+        if index < 0 || index >= hir_i64(binding.remaining_len) { return false }
+        return self.params.index_get(hir_i64(binding.remaining_start) + index).is_move
     }
 
     pub fn append_bound_args(self, index: i64, args: DomainVec[u32]) {
@@ -1974,7 +2085,8 @@ pub fn hir_subst_closure_type(hir: TypedHir, tid: TypeId, new_closure_id: u32, t
         i += 1
     }
     let ret_ty = hir_subst_type_list(hir, r.first, targs)
-    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync, (r.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) != 0)
+    return hir.pool.intern_closure_type(new_closure_id, r.tag_bits, ps, ret_ty, is_send, is_sync,
+        (r.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) != 0, (r.sema_flags & HIR_TSEMA_COPY) != 0)
 }
 
 pub fn hir_type_contains_param(pool: HirInternPool, tid: TypeId) -> bool {

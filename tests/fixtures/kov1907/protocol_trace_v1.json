@@ -1,0 +1,1038 @@
+{
+  "schema": "kova.protocol_trace.kov1907.v1",
+  "schema_version": 1,
+  "ticket": "KOV-1907",
+  "upstream": {
+    "kov_1904": "tests/fixtures/kov1904/protocol_trace_v1.json",
+    "kov_1897": "tests/outcomes/test_kov1897.py",
+    "kov_1823": "tests/std_units/sim/sim_replay_shrink_envelope_test.kova"
+  },
+  "count_contract": {
+    "fields": [
+      "attempt",
+      "ack",
+      "commit",
+      "cleanup"
+    ],
+    "rules": [
+      "attempt counts protocol attempts, including retries",
+      "ack counts delivered acknowledgements, never payout events",
+      "commit counts committed operations, never duplicate acks",
+      "cleanup counts explicit cleanup/rollback operations"
+    ]
+  },
+  "cases": [
+    {
+      "id": "single_attempt_committed",
+      "purpose": "One attempt, one charge commit, one callback commit; no retry.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 2,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 3,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 4,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 5,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "commit-callback-1",
+          "op": "commit",
+          "seq": 6,
+          "operation": "callback",
+          "cause": "ack-charge-1",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-1",
+          "op": "ack",
+          "seq": 7,
+          "operation": "callback",
+          "cause": "commit-callback-1",
+          "commit_id": "commit-callback-1"
+        },
+        {
+          "id": "cleanup-1",
+          "op": "cleanup",
+          "seq": 8,
+          "operation": "charge",
+          "cause": "ack-callback-1"
+        }
+      ],
+      "expected": {
+        "verdict": "Pass",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 1,
+          "ack": 3,
+          "commit": 3,
+          "cleanup": 1
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "pass",
+          "cancellation_exception": "not_applicable"
+        }
+      }
+    },
+    {
+      "id": "out_of_order_ack_before_commit",
+      "purpose": "An ACK arrives in sequence before the commit it acknowledges.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 2,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 3,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 4,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 5,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "commit-callback-1",
+          "op": "commit",
+          "seq": 6,
+          "operation": "callback",
+          "cause": "ack-charge-1",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-1",
+          "op": "ack",
+          "seq": 7,
+          "operation": "callback",
+          "cause": "commit-callback-1",
+          "commit_id": "commit-callback-1"
+        }
+      ],
+      "expected": {
+        "verdict": "OutOfOrder",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 1,
+          "ack": 3,
+          "commit": 3,
+          "cleanup": 0
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "pass",
+          "cancellation_exception": "not_applicable"
+        }
+      }
+    },
+    {
+      "id": "duplicate_ack_single_commit",
+      "purpose": "The same charge ACK is delivered twice for one commit; only one payout is real.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 2,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 3,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 4,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 5,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "ack-charge-1-retry-delivery",
+          "op": "ack",
+          "seq": 6,
+          "operation": "charge",
+          "cause": "ack-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "commit-callback-1",
+          "op": "commit",
+          "seq": 7,
+          "operation": "callback",
+          "cause": "ack-charge-1-retry-delivery",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-1",
+          "op": "ack",
+          "seq": 8,
+          "operation": "callback",
+          "cause": "commit-callback-1",
+          "commit_id": "commit-callback-1"
+        }
+      ],
+      "expected": {
+        "verdict": "DuplicateAck",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 1,
+          "ack": 4,
+          "commit": 3,
+          "cleanup": 0
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "pass",
+          "cancellation_exception": "not_applicable"
+        }
+      }
+    },
+    {
+      "id": "duplicate_callback_commit",
+      "purpose": "Two callback commits for one attempt.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 2,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 3,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 4,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 5,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "commit-callback-1",
+          "op": "commit",
+          "seq": 6,
+          "operation": "callback",
+          "cause": "ack-charge-1",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-1",
+          "op": "ack",
+          "seq": 7,
+          "operation": "callback",
+          "cause": "commit-callback-1",
+          "commit_id": "commit-callback-1"
+        },
+        {
+          "id": "commit-callback-2",
+          "op": "commit",
+          "seq": 8,
+          "operation": "callback",
+          "cause": "attempt-1",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        }
+      ],
+      "expected": {
+        "verdict": "DuplicateCommit",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 1,
+          "ack": 3,
+          "commit": 4,
+          "cleanup": 0
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "violated",
+          "cancellation_exception": "not_applicable"
+        }
+      }
+    },
+    {
+      "id": "cancel_wait_no_rollback",
+      "purpose": "A waiter cancels a wait; the operation is NOT rolled back and no commit arrives.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "attempt-1-cancel",
+          "op": "attempt",
+          "seq": 2,
+          "operation": "charge",
+          "outcome": "CancelObserved",
+          "cause": "attempt-1",
+          "rolls_back": false
+        },
+        {
+          "id": "cleanup-wait-1",
+          "op": "cleanup",
+          "seq": 3,
+          "operation": "charge",
+          "cause": "attempt-1-cancel"
+        }
+      ],
+      "expected": {
+        "verdict": "CancellationException",
+        "retryability": "Permitted",
+        "counts": {
+          "attempt": 2,
+          "ack": 0,
+          "commit": 0,
+          "cleanup": 1
+        },
+        "checks": {
+          "save_before_charge": "indeterminate",
+          "at_most_once_callback": "indeterminate",
+          "cancellation_exception": "pass"
+        }
+      }
+    },
+    {
+      "id": "late_commit_ack_after_cancel",
+      "purpose": "The waiter was cancelled, then the commit ACK arrived; the operation DID commit.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "attempt-1-cancel",
+          "op": "attempt",
+          "seq": 2,
+          "operation": "charge",
+          "outcome": "CancelObserved",
+          "cause": "attempt-1",
+          "rolls_back": false
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 3,
+          "operation": "save",
+          "cause": "attempt-1-cancel"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 4,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 5,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 6,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        }
+      ],
+      "expected": {
+        "verdict": "LateCommitAfterCancel",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 2,
+          "ack": 2,
+          "commit": 2,
+          "cleanup": 0
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "indeterminate",
+          "cancellation_exception": "violated"
+        }
+      }
+    },
+    {
+      "id": "cancel_after_commit_opportunity_missed",
+      "purpose": "A cancellation observed after the commit is too late to undo the committed charge; the outcome stays Pass/Forbidden.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 2,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 3,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 4,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 5,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "attempt-1-cancel",
+          "op": "attempt",
+          "seq": 6,
+          "operation": "charge",
+          "outcome": "CancelObserved",
+          "cause": "attempt-1",
+          "rolls_back": false
+        },
+        {
+          "id": "commit-callback-1",
+          "op": "commit",
+          "seq": 7,
+          "operation": "callback",
+          "cause": "ack-charge-1",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-1",
+          "op": "ack",
+          "seq": 8,
+          "operation": "callback",
+          "cause": "commit-callback-1",
+          "commit_id": "commit-callback-1"
+        }
+      ],
+      "expected": {
+        "verdict": "Pass",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 2,
+          "ack": 3,
+          "commit": 3,
+          "cleanup": 0
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "pass",
+          "cancellation_exception": "not_applicable"
+        }
+      }
+    },
+    {
+      "id": "two_attempts_two_commits_two_payouts",
+      "purpose": "A genuine retry: two attempts, two charge commits, two callback commits.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 2,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 3,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 4,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 5,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "commit-callback-1",
+          "op": "commit",
+          "seq": 6,
+          "operation": "callback",
+          "cause": "ack-charge-1",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-1",
+          "op": "ack",
+          "seq": 7,
+          "operation": "callback",
+          "cause": "commit-callback-1",
+          "commit_id": "commit-callback-1"
+        },
+        {
+          "id": "attempt-2",
+          "op": "attempt",
+          "seq": 8,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": "ack-callback-1"
+        },
+        {
+          "id": "commit-save-2",
+          "op": "commit",
+          "seq": 9,
+          "operation": "save",
+          "cause": "attempt-2"
+        },
+        {
+          "id": "ack-save-2",
+          "op": "ack",
+          "seq": 10,
+          "operation": "save",
+          "cause": "commit-save-2",
+          "commit_id": "commit-save-2"
+        },
+        {
+          "id": "commit-charge-2",
+          "op": "commit",
+          "seq": 11,
+          "operation": "charge",
+          "cause": "ack-save-2",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-2",
+          "op": "ack",
+          "seq": 12,
+          "operation": "charge",
+          "cause": "commit-charge-2",
+          "commit_id": "commit-charge-2"
+        },
+        {
+          "id": "commit-callback-2",
+          "op": "commit",
+          "seq": 13,
+          "operation": "callback",
+          "cause": "ack-charge-2",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-2",
+          "op": "ack",
+          "seq": 14,
+          "operation": "callback",
+          "cause": "commit-callback-2",
+          "commit_id": "commit-callback-2"
+        }
+      ],
+      "expected": {
+        "verdict": "DuplicateCommit",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 2,
+          "ack": 6,
+          "commit": 6,
+          "cleanup": 0
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "violated",
+          "cancellation_exception": "not_applicable"
+        }
+      }
+    },
+    {
+      "id": "multiple_attempts_single_commit",
+      "purpose": "Retries were attempted, but only the first attempt really committed once.",
+      "trace": [
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "attempt-1-cancel",
+          "op": "attempt",
+          "seq": 2,
+          "operation": "charge",
+          "outcome": "CancelObserved",
+          "cause": "attempt-1",
+          "rolls_back": false
+        },
+        {
+          "id": "attempt-2",
+          "op": "attempt",
+          "seq": 3,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": "attempt-1-cancel"
+        },
+        {
+          "id": "commit-save-2",
+          "op": "commit",
+          "seq": 4,
+          "operation": "save",
+          "cause": "attempt-2"
+        },
+        {
+          "id": "ack-save-2",
+          "op": "ack",
+          "seq": 5,
+          "operation": "save",
+          "cause": "commit-save-2",
+          "commit_id": "commit-save-2"
+        },
+        {
+          "id": "commit-charge-2",
+          "op": "commit",
+          "seq": 6,
+          "operation": "charge",
+          "cause": "ack-save-2",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-2",
+          "op": "ack",
+          "seq": 7,
+          "operation": "charge",
+          "cause": "commit-charge-2",
+          "commit_id": "commit-charge-2"
+        },
+        {
+          "id": "commit-callback-2",
+          "op": "commit",
+          "seq": 8,
+          "operation": "callback",
+          "cause": "ack-charge-2",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-2",
+          "op": "ack",
+          "seq": 9,
+          "operation": "callback",
+          "cause": "commit-callback-2",
+          "commit_id": "commit-callback-2"
+        }
+      ],
+      "expected": {
+        "verdict": "LateCommitAfterCancel",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 3,
+          "ack": 3,
+          "commit": 3,
+          "cleanup": 0
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "pass",
+          "cancellation_exception": "violated"
+        }
+      }
+    },
+    {
+      "id": "noise_padded_duplicate_commit",
+      "purpose": "A duplicate callback commit buried under unrelated events; shrinking must keep the exact predicate and its causal ancestors only.",
+      "trace": [
+        {
+          "id": "noise-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "save",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 2,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": "noise-1"
+        },
+        {
+          "id": "noise-2",
+          "op": "cleanup",
+          "seq": 3,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 4,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "noise-3",
+          "op": "ack",
+          "seq": 5,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "noise-commit"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 6,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 7,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 9,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "commit-callback-1",
+          "op": "commit",
+          "seq": 10,
+          "operation": "callback",
+          "cause": "ack-charge-1",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "ack-callback-1",
+          "op": "ack",
+          "seq": 11,
+          "operation": "callback",
+          "cause": "commit-callback-1",
+          "commit_id": "commit-callback-1"
+        },
+        {
+          "id": "commit-callback-2",
+          "op": "commit",
+          "seq": 13,
+          "operation": "callback",
+          "cause": "attempt-1",
+          "commit_state": {
+            "enum": "CallbackCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "noise-6",
+          "op": "cleanup",
+          "seq": 14,
+          "operation": "save",
+          "cause": "commit-callback-2"
+        }
+      ],
+      "expected": {
+        "verdict": "DuplicateCommit",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 2,
+          "ack": 4,
+          "commit": 4,
+          "cleanup": 2
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "violated",
+          "cancellation_exception": "not_applicable"
+        }
+      }
+    },
+    {
+      "id": "out_of_order_ack_with_noise",
+      "purpose": "An out-of-order ACK padded with unrelated cleanup/attempt noise; shrinking keeps the ACK, its late commit and their causal closure only.",
+      "trace": [
+        {
+          "id": "noise-1",
+          "op": "attempt",
+          "seq": 1,
+          "operation": "save",
+          "outcome": "Started",
+          "cause": null
+        },
+        {
+          "id": "attempt-1",
+          "op": "attempt",
+          "seq": 2,
+          "operation": "charge",
+          "outcome": "Started",
+          "cause": "noise-1"
+        },
+        {
+          "id": "commit-save-1",
+          "op": "commit",
+          "seq": 3,
+          "operation": "save",
+          "cause": "attempt-1"
+        },
+        {
+          "id": "ack-save-1",
+          "op": "ack",
+          "seq": 4,
+          "operation": "save",
+          "cause": "commit-save-1",
+          "commit_id": "commit-save-1"
+        },
+        {
+          "id": "noise-2",
+          "op": "cleanup",
+          "seq": 5,
+          "operation": "save",
+          "cause": "ack-save-1"
+        },
+        {
+          "id": "ack-charge-1",
+          "op": "ack",
+          "seq": 6,
+          "operation": "charge",
+          "cause": "commit-charge-1",
+          "commit_id": "commit-charge-1"
+        },
+        {
+          "id": "commit-charge-1",
+          "op": "commit",
+          "seq": 7,
+          "operation": "charge",
+          "cause": "ack-save-1",
+          "commit_state": {
+            "enum": "ChargeCommitState",
+            "value": "CommittedBeforeTimeout"
+          }
+        },
+        {
+          "id": "noise-3",
+          "op": "cleanup",
+          "seq": 8,
+          "operation": "callback",
+          "cause": "commit-charge-1"
+        }
+      ],
+      "expected": {
+        "verdict": "OutOfOrder",
+        "retryability": "Forbidden",
+        "counts": {
+          "attempt": 2,
+          "ack": 2,
+          "commit": 2,
+          "cleanup": 2
+        },
+        "checks": {
+          "save_before_charge": "pass",
+          "at_most_once_callback": "indeterminate",
+          "cancellation_exception": "not_applicable"
+        }
+      }
+    }
+  ]
+}

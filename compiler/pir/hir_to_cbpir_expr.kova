@@ -80,7 +80,7 @@ import stage1.pir.hir_to_cbpir_builtin.{
 }
 import stage1.pir.hir_to_cbpir_stmt.{
     h2c_clear_move_flags, h2c_emit_drop_insts, h2c_emit_ensures_and_return, h2c_emit_guarded_drop_branch, h2c_emit_match_arm, h2c_emit_move_var,
-    h2c_emit_set_bool_sym, h2c_field_idx_in_def, h2c_find_drop_fn, h2c_drop_field_key, h2c_has_drop_glue,
+    h2c_emit_set_bool_sym, h2c_field_drop_key, h2c_find_drop_fn, h2c_has_drop_glue,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_closure_impl, h2c_lower_expr_as_block,
     h2c_mut_arg_ptr_type, h2c_lower_expr_with_expected, h2c_lower_pat_arm_block, h2c_register_local_drop,
 }
@@ -288,24 +288,6 @@ fn h2c_immediate_payload(hir: TypedHir, e: HirExpr) -> u32 {
     return id
 }
 
-fn h2c_field_drop_key(ctx: H2cCtx, expr_id: u32) -> String {
-    if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() { return "" }
-    let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
-    if e.kind == HIR_EXPR_LOCAL { return h2c_drop_field_key(e.data0, "") }
-    if e.kind == HIR_EXPR_FIELD {
-        let prefix = h2c_field_drop_key(ctx, e.data0)
-        if prefix == "" { return "" }
-        if e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.exprs.len() {
-            let btrow = ctx.hir.pool.type_row(ctx.hir.exprs.index_get(hir_i64(e.data0)).type_id)
-            if btrow.kind == HIR_TY_STRUCT && btrow.def_id != HIR_NONE {
-                let fi = h2c_field_idx_in_def(ctx, btrow.def_id, e.data1)
-                if fi >= 0 { return prefix + "." + hir_fmt_i64(fi) }
-            }
-        }
-        return prefix + "." + hir_fmt_i64(hir_i64(e.data2))
-    }
-    return ""
-}
 
 fn h2c_mark_consumed_field(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, key: String,
                            cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
@@ -361,6 +343,9 @@ fn h2c_lower_field_receiver(mut ctx: H2cCtx, mut pb: PodBuilder, receiver_eid: u
     let receiver = ctx.hir.exprs.index_get(hir_i64(receiver_eid))
     if receiver.kind == HIR_EXPR_LOCAL && (receiver.flags & HIR_EFLAG_MUT_ARG) == 0 {
         let cb_ty = h2c_map_ty(ctx, receiver.type_id)
+        if let Some(addr) = pb.capture_addr.get(hir_i64(receiver.data0)) {
+            return Ok((pb.emit_val(CBPIR_OP_DEREF, 0, cb_ty, addr, 0, 0, receiver.span), pb))
+        }
         let sr = h2c_local_sym(mut ctx, pb, receiver.data0)?
         pb = sr.1
         return Ok((pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, sr.0, 0, 0, receiver.span), pb))
@@ -388,6 +373,9 @@ fn h2c_lower_consumed_arg(mut ctx: H2cCtx, mut pb: PodBuilder, arg_eid: u32) -> 
     let ae = ctx.hir.exprs.index_get(hir_i64(arg_eid))
     if ae.kind == HIR_EXPR_LOCAL && (ae.flags & HIR_EFLAG_MUT_ARG) == 0 {
         let cb_ty = h2c_map_ty(ctx, ae.type_id)
+        if let Some(addr) = pb.capture_addr.get(hir_i64(ae.data0)) {
+            return Ok((pb.emit_val(CBPIR_OP_DEREF, 0, cb_ty, addr, 0, 0, ae.span), pb))
+        }
         if h2c_is_affine_cbpir_ty(ctx, cb_ty) {
             pb.pinned = true
         }
@@ -518,17 +506,21 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         let cid = ctx.pool.intern_const_scalar(bval, CBPIR_CONST_BOOL, ctx.bool_tid)?
         out_id = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, cid, 0, 0, e.span)
     } else if e.kind == HIR_EXPR_LOCAL {
-        let sr = h2c_local_sym(mut ctx, pb, e.data0)?
-        let lsym = sr.0
-        pb = sr.1
-        if (e.flags & HIR_EFLAG_MOVE) != 0 {
-            let rmv = h2c_emit_move_var(mut ctx, pb, e.data0, lsym, cb_ty, e.span)?
-            out_id = rmv.0
-            pb = rmv.1
-        } else if let Some(place) = pb.builder_places.get(hir_i64(e.data0)) {
-            out_id = place
+        if let Some(addr) = pb.capture_addr.get(hir_i64(e.data0)) {
+            out_id = pb.emit_val(CBPIR_OP_DEREF, 0, cb_ty, addr, 0, 0, e.span)
         } else {
-            out_id = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, e.span)
+            let sr = h2c_local_sym(mut ctx, pb, e.data0)?
+            let lsym = sr.0
+            pb = sr.1
+            if (e.flags & HIR_EFLAG_MOVE) != 0 {
+                let rmv = h2c_emit_move_var(mut ctx, pb, e.data0, lsym, cb_ty, e.span)?
+                out_id = rmv.0
+                pb = rmv.1
+            } else if let Some(place) = pb.builder_places.get(hir_i64(e.data0)) {
+                out_id = place
+            } else {
+                out_id = pb.emit_val(CBPIR_OP_VAR, 0, cb_ty, lsym, 0, 0, e.span)
+            }
         }
     } else if e.kind == HIR_EXPR_GLOBAL {
         if e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.globals.len() {
@@ -570,7 +562,10 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         let op = hir_i64(e.data0)
         if op == H2C_TOK_AMP {
             let inner_row = ctx.hir.exprs.index_get(hir_i64(e.data1))
-            if inner_row.kind == HIR_EXPR_LOCAL {
+            let captured = if inner_row.kind == HIR_EXPR_LOCAL { pb.capture_addr.get(hir_i64(inner_row.data0)) ?? CBPIR_NONE } else { CBPIR_NONE }
+            if captured != CBPIR_NONE {
+                out_id = captured
+            } else if inner_row.kind == HIR_EXPR_LOCAL {
                 let sr = h2c_local_sym(mut ctx, pb, inner_row.data0)?
                 let lsym = sr.0
                 pb = sr.1

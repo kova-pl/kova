@@ -186,7 +186,7 @@ fn assign_place_root_local(hir: TypedHir, expr_id: ExprId) -> LocalId {
     return HIR_NONE
 }
 
-fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
+fn analyze_assign_place(hir: TypedHir, st: FnCheckState, eid: ExprId) -> AssignPlaceInfo {
     if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() {
         return assign_place_ok_no_capture()
     }
@@ -200,7 +200,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
             return assign_place_ok_no_capture()
         }
         let loc = hir.locals.index_get(hir_i64(ex.data0))
-        if !loc.is_mut {
+        if !loc.is_mut && !owned_mut_slot(st, ex.data0) {
             return assign_place_err("cannot assign to immutable `" + hir.pool.sym_text(loc.name_sym) + "`; help: add 'mut' to binding")
         }
         return AssignPlaceInfo {
@@ -233,7 +233,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
         if inner.kind == HIR_EXPR_ERROR || inner.type_id == HIR_TID_ERROR {
             return assign_place_ok_no_capture()
         }
-        let inner_place = analyze_assign_place(hir, inner_id)
+        let inner_place = analyze_assign_place(hir, st, inner_id)
         let irow = hir.pool.type_row(inner.type_id)
         if irow.kind == HIR_TY_PTR_MUT || irow.kind == HIR_TY_PTR || irow.kind == HIR_TY_REF {
             return step_deref_place(inner_place, irow)
@@ -257,7 +257,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
         if recv.kind == HIR_EXPR_ERROR || recv.type_id == HIR_TID_ERROR {
             return assign_place_ok_no_capture()
         }
-        let recv_place = analyze_assign_place(hir, recv_id)
+        let recv_place = analyze_assign_place(hir, st, recv_id)
         let (_inner_ty, _crossed, after_deref) = apply_assign_deref_chain(hir, recv_place, recv.type_id)
         return after_deref
     }
@@ -277,7 +277,7 @@ fn analyze_assign_place(hir: TypedHir, eid: ExprId) -> AssignPlaceInfo {
             }
             return assign_place_ok_no_capture()
         }
-        let base_place = analyze_assign_place(hir, base_id)
+        let base_place = analyze_assign_place(hir, st, base_id)
         let (target_ty, _crossed, cur_place) = apply_assign_deref_chain(hir, base_place, base.type_id)
         if (ex.flags & HIR_EFLAG_SUBSLICE) != 0 {
             return AssignPlaceInfo {
@@ -971,7 +971,11 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         st1.allow_builder_init = false
         let init_row = hir.exprs.index_get(hir_i64(init_e))
         let init_ty = init_row.type_id
-        if declared_ty != HIR_NONE && !hir.pool.types_compatible(declared_ty, init_ty) &&
+        let linear_env = callable_has_linear_env(hir, init_e)
+        let bind_ty = if declared_ty == HIR_NONE { init_ty }
+            else if linear_env { hir.pool.intern_owned_callable(declared_ty) }
+            else { declared_ty }
+        if declared_ty != HIR_NONE && !hir.pool.types_compatible(bind_ty, init_ty) &&
            !(st1.is_comptime && hir.pool.is_int(declared_ty) && hir.pool.is_int(init_ty)) {
             let ecode = if hir.pool.is_callable_scoped_escape(declared_ty, init_ty) { "E0933" }
                 else if hir.pool.is_callable_effect_mismatch(declared_ty, init_ty) { "E0729" }
@@ -980,7 +984,6 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "`let` initializer type mismatch: expected `" + hir.pool.canonical_type_key(declared_ty) +
                 "`, got `" + hir.pool.canonical_type_key(init_ty) + "`")
         }
-        let bind_ty = if declared_ty != HIR_NONE { declared_ty } else { init_ty }
         if !is_ghost_let && hir_type_contains_ghost(hir, bind_ty, 0) {
             hir.diags.error("E0988", sn.span,
                 "non-ghost `let` binding cannot have @ghost type; mark it `@ghost let`")
@@ -1032,6 +1035,13 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 let _ = st2.shape_calls.insert(pat_row.local_id, if init.kind == AST_EXPR_COMPTIME { init.data0 } else { sn.data2 })
             }
             loc.closure_id = find_closure_id_for_expr(hir, init_e)
+            // Repeatability does not make an owned environment duplicable.
+            if linear_env {
+                loc.is_unique = true
+                if init_row.kind == HIR_EXPR_LOCAL && (init_row.flags & HIR_EFLAG_MOVE) == 0 {
+                    hir.diags.error("E0713", init_row.span, "cannot copy a closure owning a non-Copy capture; transfer it with `move`")
+                }
+            }
             loc.field_proj_id = find_proj_id_for_expr(hir, init_e)
             if (init_row.flags & HIR_EFLAG_TLS_ADDR) != 0 { loc.is_tls_ref = true }
             if init_row.kind == HIR_EXPR_LOCAL {
@@ -1062,15 +1072,15 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         } else if !st1.in_ghost && targets_ghost {
             hir.diags.error("E0988", sn.span, "cannot assign to @ghost state outside a ghost block")
         }
-        // Validate projected assignment place writability and upgrade outer local captures by LocalId.
-        let place = analyze_assign_place(hir, lhs_e)
+        // Validate projected assignment place writability and discover outer locals.
+        let place = analyze_assign_place(hir, st1, lhs_e)
         let mut assigned_outer_capture = false
         if !place.writable {
             hir.diags.error("E0203", sn.span, place.diag_msg)
         } else if place.capture_local_id != HIR_NONE {
             if let Some(ent) = lookup_scope_entry_by_local_id(st1, place.capture_local_id) {
                 if ent.closure_level < st1.closure_level {
-                    st1.record_capture(hir, ent, true, false)
+                    st1.record_capture(hir, ent)
                     assigned_outer_capture = true
                 }
             }
@@ -1084,7 +1094,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 else { "E0202" }
             hir.diags.error(ecode, sn.span,
                 "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
-                "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
+                "` vs " + hir.pool.mismatch_actual(lhs_row.type_id, rhs_ty))
         }
         let mut assigned_mut_param = false
         if lhs_row.kind == HIR_EXPR_LOCAL && lhs_row.data0 != HIR_NONE && hir_i64(lhs_row.data0) < hir.locals.len() {
@@ -1164,7 +1174,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                     else { "E0202" }
                 hir.diags.error(ecode, sn.span,
                     "return type mismatch: expected `" + hir.pool.canonical_type_key(st1.ret_type) +
-                    "`, got `" + hir.pool.canonical_type_key(vty) + "`")
+                    "`, got " + hir.pool.mismatch_actual(st1.ret_type, vty))
             } else {
                 hir_check_scoped_fn_escape(hir, val_e, sn.span, "returned from function")
             }
