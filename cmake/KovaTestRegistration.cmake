@@ -866,7 +866,7 @@ function(kova_add_verify_suite name)
     set_tests_properties(kova_verify_${name} PROPERTIES
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300 PROCESSORS 2
         LABELS "verify"
-        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_CGU_JOBS=2;${_keel_native_test_runtime_env}")
+        ENVIRONMENT "KOVA_BIN=${_keel_public_alias};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_CGU_JOBS=2;${_keel_native_test_runtime_env}")
     list(APPEND _kova_verify_tests kova_verify_${name})
     set(_kova_verify_tests "${_kova_verify_tests}" PARENT_SCOPE)
 endfunction()
@@ -890,13 +890,13 @@ foreach(_case IN ITEMS
     dogfood_regressions/private_generic/collision dogfood_regressions/private_closure/collision
     dogfood_regressions/vec_abi/diff dogfood_regressions/path_dep/tests/unit/tests/web_test)
     string(REPLACE "/" "_" _name "${_case}")
-    kova_add_verify_suite(${_name} "${_keel_public_exe}" test "tests/verify/${_case}.kova")
+    kova_add_verify_suite(${_name} "${_keel_public_alias}" test "tests/verify/${_case}.kova")
 endforeach()
 
 add_test(NAME kova_std_config_codecs
     COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/075_codec_config/verify.py"
-        --kova "${_keel_public_exe}")
+        --kova "${_keel_public_alias}")
 set_tests_properties(kova_std_config_codecs PROPERTIES TIMEOUT 240
     ENVIRONMENT "${_keel_library_conformance_env}")
 
