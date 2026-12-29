@@ -28,9 +28,10 @@ compiler error, unsupported probe instruction or solver timeout fails the test.
   Flag and assumption checks use only preceding path conditions. The fixed
   four-iteration loop executes through its exit on both branch arms.
 * Lifetime proofs cover marked, directly addressed stack slots. They consider
-  all CFG edges, including infeasible paths. An error for any one slot has a
-  shortest path within twice the block count, since the slot is live or dead
-  at each block entry. Function exit implicitly ends remaining lifetimes.
+  all CFG edges, including infeasible paths. Each slot is dead, live without
+  a store, or initialized at block entry. A shortest path to an error for one
+  slot therefore takes at most three times the block count. Function exit
+  implicitly ends remaining lifetimes.
 * The direct comparison models cover Win64 high-word comparisons with unsigned
   ties and AArch64 subtraction with borrow. A host helper compiles this
   checkout's Win64 lowering and consumes the seed compiler's CBPIR. The COFF

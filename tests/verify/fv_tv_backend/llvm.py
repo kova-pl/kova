@@ -107,7 +107,11 @@ def evaluate(inst, env, predecessor, path):
     if op == "getelementptr":
         return inst  # only the accompanying length is observed
     if op == "load":
-        return env[rest.split(", ptr ")[1].split(",")[0]]
+        slot = rest.split(", ptr ")[1].split(",")[0]
+        if slot not in env:
+            prove(f"uninitialized load from {slot}", path)
+            raise ValueError(f"no stored value for {slot}")
+        return env[slot]
     if op == "extractvalue":
         arg, index = rest.rsplit(", ", 1)
         return typed(arg, env)[int(index)]
@@ -165,6 +169,8 @@ def parse_blocks(body):
     return blocks
 
 
+MARKER = re.compile(r"call void @llvm\.lifetime\.(start|end)\.p0\(ptr ([^)]+)\)")
+
 # Kova lowers explicit panics and checked operations to the runtime trap ABI.
 TRAP = re.compile(r"call void @(?:llvm\.trap\(\)|keel_trap(?:\(|_with_kind\(i32 \d+, )"
                   r"ptr (?:[@%][\w.]+|null)\))")
@@ -193,7 +199,10 @@ def execute(function, inputs):
                     raise ValueError(f"unsupported trap block {label}")
                 yield Exit(path, None)
                 break
-            if inst.startswith(("alloca ", "call void @llvm.lifetime.")):
+            marker = MARKER.fullmatch(line)
+            if marker or inst.startswith("alloca "):
+                # The next load must observe a store in this lifetime.
+                env.pop(marker[2] if marker else dst, None)
                 continue
             if inst.startswith("call void @llvm.assume("):
                 # Never use the assumption itself as a premise.

@@ -55,7 +55,6 @@ def check_arithmetic(ir):
             raise AssertionError(f"missing or uncovered {keyword}: {counts}")
 
 
-MARKER = re.compile(r"call void @llvm\.lifetime\.(start|end)\.p0\(ptr ([^)]+)\)")
 POINTER = re.compile(r'\bptr (%(?:"[^"]+"|[\w.$]+))')
 
 
@@ -63,14 +62,16 @@ def check_lifetimes(name, body):
     """Search the product of CFG and slot liveness, overapproximating branches.
 
     Each violation concerns a single slot. Projecting onto that slot gives
-    2 * block_count states, so a shortest failing walk needs no more steps,
-    even for arbitrary backedges. Check all slots in parallel with a BV mask.
+    3 * block_count states (dead, uninitialized, initialized) at block entry,
+    so even with backedges a shortest failing walk needs no more steps.
+    Check all slots in parallel with liveness and initialization masks.
     Returning implicitly ends any remaining live slots.
     """
     blocks = llvm.parse_blocks(body)
     ids = {label: i for i, label in enumerate(blocks)}
-    slots = sorted({slot for _, slot in MARKER.findall(body)})
-    if body.count("@llvm.lifetime.") != len(MARKER.findall(body)):
+    markers = llvm.MARKER.findall(body)
+    slots = sorted({slot for _, slot in markers})
+    if body.count("@llvm.lifetime.") != len(markers):
         raise ValueError("unknown lifetime marker")
     if not slots:
         return 0
@@ -82,7 +83,7 @@ def check_lifetimes(name, body):
     for lines in blocks.values():
         events = []
         for line in lines:
-            marker = MARKER.fullmatch(line)
+            marker = llvm.MARKER.fullmatch(line)
             if marker:
                 action, slot = marker.groups()
                 events.append((action, masks[slot]))
@@ -91,7 +92,7 @@ def check_lifetimes(name, body):
                     if slot in masks:
                         if not (line.startswith("store ") or " = load " in line):
                             raise ValueError(f"unsupported alias or escape: {line}")
-                        events.append(("use", masks[slot]))
+                        events.append(("store" if line.startswith("store ") else "load", masks[slot]))
         term = lines[-1]
         if not term.startswith(("br ", "ret ", "unreachable")):
             raise ValueError(term)
@@ -109,27 +110,35 @@ def prove_graph(graph, entry, width):
     # Reuse proofs only for identical CFGs with identical per-slot events.
     pc = z.BitVecVal(entry, len(graph).bit_length())
     live = z.BitVecVal(0, width)
+    initialized = z.BitVecVal(0, width)
     errors = []
-    for step in range(2 * len(graph)):
+    for step in range(3 * len(graph)):
         successor = z.BitVecVal(len(graph), pc.size())  # absorbing exit
-        updated = live
+        next_live, next_initialized = live, initialized
         branch = z.BitVec(f"edge_{step}", 1)
         for index, (events, targets) in enumerate(graph):
             here = pc == index
-            state = live
+            state, stored = live, initialized
             for action, mask in events:
                 if action == "start":
                     errors.append(z.And(here, state & mask != 0))
                     state = state | mask
+                    stored = stored & ~mask
+                elif action == "load":
+                    errors.append(z.And(here, stored & mask == 0))
                 else:
                     errors.append(z.And(here, state & mask == 0))
                     if action == "end":
                         state = state & ~mask
-            updated = z.If(here, state, updated)
+                        stored = stored & ~mask
+                    elif action == "store":
+                        stored = stored | mask
+            next_live = z.If(here, state, next_live)
+            next_initialized = z.If(here, stored, next_initialized)
             if targets:
                 target = z.BitVecVal(targets[0], pc.size())
                 if len(targets) == 2:
                     target = z.If(branch == 1, target, z.BitVecVal(targets[1], pc.size()))
                 successor = z.If(here, target, successor)
-        pc, live = successor, updated
+        pc, live, initialized = successor, next_live, next_initialized
     llvm.prove("lifetime", z.Or(*errors))

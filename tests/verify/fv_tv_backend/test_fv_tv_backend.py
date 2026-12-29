@@ -151,9 +151,15 @@ class ContractTests(MutantChecks):
     def test_lifetime_mutants(self):
         _, body = llvm.functions(self.ir)["branch"]
         # Insert a premature end before the load on just one arm.
-        early = self.mutate(body, r'(  %\w+ = load i64, ptr (%"y\$\w+"), align 8\n  %\w+ = add i64 .*?, 1\n)',
-                            r'  call void @llvm.lifetime.end.p0(ptr \2)\n\1')
+        load = r'(  %\w+ = load i64, ptr (%"y\$\w+"), align 8\n  %\w+ = add i64 .*?, 1\n)'
+        end = r'  call void @llvm.lifetime.end.p0(ptr \2)\n'
+        early = self.mutate(body, load, end + r'\1')
         self.witness(contracts.check_lifetimes, "early", early)
+        # Restarting restores liveness, but the previous value of y is gone.
+        restart = self.mutate(body, load, end + r'  call void @llvm.lifetime.start.p0(ptr \2)\n\1')
+        self.witness(contracts.check_lifetimes, "restart", restart)
+        model = self.witness(contracts.check_arithmetic, self.ir.replace(body, restart))
+        self.assertEqual(model["take"], 1)
         # Delete the loop-local end. The second iteration now starts a live slot.
         overlap = self.mutate(body, r'  call void @llvm\.lifetime\.end\.p0\(ptr %"temp\$\w+"\)\n', "")
         self.witness(contracts.check_lifetimes, "overlap", overlap)
