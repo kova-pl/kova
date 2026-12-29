@@ -163,7 +163,7 @@ struct keel_local_sched {
     ready_sched_t ready;
     keel_sched_obs_worker_t obs;
     keel_os_thread_id_t owner;
-    bool draining;
+    bool draining, owner_only;
 };
 struct keel_os_sched { admission_t admission; };
 
@@ -969,8 +969,9 @@ static keel_spawn_err_t ready_sched_spawn(keel_ws_sched_t* ws, keel_local_sched_
     keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, lane, &task);
     if (status == KEEL_SPAWN_OVERLOADED && !lane) ++sched->admission.overload_rejections;
     if (status == KEEL_SPAWN_OK) {
-        /* Local closure reservations can carry non-Send captures. */
-        task->owner_only = local && (reservation || lane || sched->chaos);
+        /* Only raw local C peers can use a compensation carrier. Managed
+         * callbacks, including direct native spawns, may be non-Send. */
+        task->owner_only = local && (local->owner_only || reservation || lane || sched->chaos);
         if (reservation) *reservation = task;
         else ready_sched_commit_locked(task);
     }
@@ -1503,6 +1504,12 @@ keel_local_sched_t* keel_local_sched_create(size_t max_tasks) {
 fail:
     free(sched);
     return NULL;
+}
+
+keel_local_sched_t* kova_local_create_for_owner(size_t max_tasks) {
+    keel_local_sched_t* local = keel_local_sched_create(max_tasks);
+    if (local) local->owner_only = true;
+    return local;
 }
 
 keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg) {
