@@ -149,6 +149,7 @@ struct ready_sched {
     uint64_t obs_wait_key[2];
     bool obs_wait_key_ready;
     size_t num_workers, started;
+    _Atomic size_t native_workers;
     bool startup_failed, stopped;
     bool local_budget_turn;
     int32_t (*local_step)(void*);
@@ -678,6 +679,7 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     for (; initialized < sizeof(queues) / sizeof(*queues); ++initialized)
         if (!ready_queue_init(queues[initialized])) goto fail;
     atomic_init(&sched->local_peer, NULL);
+    atomic_init(&sched->native_workers, 0);
     atomic_init(&sched->park.epoch, 0);
     atomic_init(&sched->park.sleepers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
@@ -1158,10 +1160,23 @@ static ready_task_t* worker_take_run_next(ws_worker_t* worker) {
     return atomic_exchange_explicit(&worker->run_next, NULL, memory_order_acq_rel);
 }
 
-static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
+/* Leave native peers for available workers without letting a native
+ * deque entry hide a continuation. Never publish to a foreign bottom. */
+static ready_task_t* take_deque(ws_worker_t* worker, bool steal, bool native) {
+    ready_task_t* task = (ready_task_t*)(steal ? kova_sched_deque_steal(&worker->deque)
+                                               : kova_sched_deque_pop(&worker->deque));
+    if (task && !native && !((uintptr_t)task & SL_TAG)) {
+        ready_push(&worker->sched->injection, task, false);
+        publish_work_fast(worker->sched, false);
+        return NULL;
+    }
+    return task;
+}
+
+static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native) {
     ready_sched_t* sched = worker->sched;
     ++worker->pops;
-    ready_task_t* cleanup = ready_pop(&sched->cleanup, true);
+    ready_task_t* cleanup = native ? ready_pop(&sched->cleanup, true) : NULL;
     if (cleanup) return cleanup;
     /* Bypass the direct slot periodically so injected, queued, and
      * expired work cannot be starved by a wake-handoff ping-pong. */
@@ -1178,17 +1193,17 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     ready_task_t* task = NULL;
     if ((worker->pops & 1) != 0) task = take_mail(worker, 1);
     if (!task && (fair || (worker->pops & 15) == 0)) {
-        task = ready_pop(&sched->injection, true);
+        task = native ? ready_pop(&sched->injection, true) : NULL;
         if (!task) task = take_mail(worker, 0);
     }
     /* Periodically take the oldest item so one self-yielding continuation
      * cannot monopolize the bottom of a single-worker deque. */
     if (!task && (worker->pops & 15) == 0)
-        task = (ready_task_t*)kova_sched_deque_steal(&worker->deque);
-    if (!task) task = (ready_task_t*)kova_sched_deque_pop(&worker->deque);
+        task = take_deque(worker, true, native);
+    if (!task) task = take_deque(worker, false, native);
     if (!task) task = take_mail(worker, 1);
     if (!task) task = take_mail(worker, 0);
-    if (!task) task = ready_pop(&sched->injection, true);
+    if (!task) task = native ? ready_pop(&sched->injection, true) : NULL;
     if (task) return task;
     /* The fair turn skipped the direct slot above; drain it before sleep. */
     task = worker_take_run_next(worker);
@@ -1198,7 +1213,7 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     for (size_t i = 1; i < sched->num_workers; ++i) {
         if (++victim == sched->num_workers) victim = 0;
         ws_worker_t* target = &sched->workers[victim];
-        task = (ready_task_t*)kova_sched_deque_steal(&target->deque);
+        task = take_deque(target, true, native);
         if ((uintptr_t)task & SL_TAG) kova_record_sl_steal();
         if (!task) task = take_mail(target, 0);
         if (!task) task = worker_take_run_next(target);
@@ -1234,7 +1249,7 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
     bool stolen = false;
     for (;;) {
         if ((worker->pops & 15) != 0) {
-            ready_task_t* fast = worker_take(worker, &stolen);
+            ready_task_t* fast = worker_take(worker, &stolen, true);
             if (fast) {
                 worker_count_dispatch(worker, stolen);
                 return fast;
@@ -1250,7 +1265,7 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
         uint32_t epoch = kova_sched_park_begin(&sched->park);
         uint64_t deadline = tick_stackless_locked(sched);
         keel_os_mutex_unlock(&sched->admission.gate);
-        ready_task_t* task = worker_take(worker, &stolen);
+        ready_task_t* task = worker_take(worker, &stolen, true);
         if (!task) {
             atomic_fetch_add_explicit(&worker->idle_wait_count, 1, memory_order_relaxed);
             atomic_store_explicit(&worker->sleeping, true, memory_order_relaxed);
@@ -1279,7 +1294,11 @@ static void worker_main(void* arg) {
         obs_boundary(&worker->obs);
         ready_task_t* task = worker_wait_for_work(worker);
         if (!task) break;
+        /* Count occupied worker stacks, never queued jobs or reservations. */
+        bool native = !((uintptr_t)task & SL_TAG);
+        if (native) atomic_fetch_add_explicit(&sched->native_workers, 1, memory_order_relaxed);
         dispatch_task(sched, worker, task);
+        if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
     }
     current_worker = NULL;
     keel_heartbeat_detach();
@@ -1542,16 +1561,9 @@ bool kova_sched_help_one(void) {
         tick_stackless_locked(sched);
         keel_os_mutex_unlock(&sched->admission.gate);
     }
-    // Nesting a synchronous peer that waits for the caller would strand
-    // both callbacks. Let a spare worker take it. Pinned continuations
-    // are the exception because only this worker can run them.
     bool stolen = false;
-    ready_task_t* task;
-    if (!worker) task = local_take(sched);
-    else if (sched->num_workers > 1 &&
-             admission_stats(&sched->admission).active_tasks <= sched->num_workers)
-        task = take_mail(worker, 1);
-    else task = worker_take(worker, &stolen);
+    bool saturated = atomic_load_explicit(&sched->native_workers, memory_order_relaxed) == sched->num_workers;
+    ready_task_t* task = worker ? worker_take(worker, &stolen, saturated) : local_take(sched);
     if (!task) {
         void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
         return peer && sched->local_step(peer) > 0;
