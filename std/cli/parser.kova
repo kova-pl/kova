@@ -128,7 +128,10 @@ fn descendant_slot(child: Matches, index: i64) -> MatchSlot {
 }
 
 fn merge_child_options(scope: CliScope, slots_in: MatchTable, child: Matches, child_fields: i64, usage: String) -> Result[MatchTable, CommandError] {
-    let mut slots = slots_in
+    // Each descendant can contribute at most one additional named slot.
+    let mut slots = MatchTable.create(slots_in.len + child.slots.len)
+    for i in 0..slots_in.len { slots.data[i] = slots_in.data[i].detached() }
+    slots.len = slots_in.len
     // CliScope.child lays out this scope's globals in slot order after the child's own fields.
     let mut inherited = child_fields
     let mut index = 0
@@ -137,12 +140,11 @@ fn merge_child_options(scope: CliScope, slots_in: MatchTable, child: Matches, ch
         if field.global {
             let slot = child.slots.data[inherited]
             if slot.source != None {
-                let mut current = slots.data[index]
+                let mut current = slots_in.data[index].detached()
                 ensure_not_duplicate(current, field, usage)?
-                if option_source_rank(current.source) >= option_source_rank(slot.source) {
-                    slots.data[index] = current
-                } else {
-                    slots.data[index] = current.merge(slot)
+                if option_source_rank(current.source) < option_source_rank(slot.source) {
+                    let merged = current.merge(slot)
+                    slots.data[index] = merged
                 }
             }
             inherited += 1
@@ -172,7 +174,9 @@ fn merge_child_options(scope: CliScope, slots_in: MatchTable, child: Matches, ch
                     slots.data[existing] = winner
                 }
             } else {
-                slots = slots.push(descendant_slot(child, index))
+                let added = descendant_slot(child, index)
+                slots.data[slots.len] = added
+                slots.len += 1
             }
         }
         index += 1
@@ -190,7 +194,8 @@ fn parse_level(scope: CliScope, args: []String, start: i64,
     while field_index < scope.field_count() {
         let field = scope.field(field_index)
         let kind = if field.is_option() { MatchKind.NamedOption } else { MatchKind.Positional }
-        slots = slots.push(MatchSlot.empty(field.name, kind))
+        slots.data[field_index] = MatchSlot.empty(field.name, kind)
+        slots.len += 1
         field_index += 1
     }
     let mut positionals = MatchStrings.empty()
@@ -245,7 +250,8 @@ fn parse_level(scope: CliScope, args: []String, start: i64,
                     ParseResult.ExitText(text) => { return Ok(ParseResult.ExitText(text)) },
                 }
                 let mut slot = MatchSlot.empty(sub.name, MatchKind.Subcommand)
-                slots = slots.push(slot.record(Some(sub.name), 1, ValueSource.Subcommand))
+                slots.data[slots.len] = slot.record(Some(sub.name), 1, ValueSource.Subcommand)
+                slots.len += 1
                 slots = merge_child_options(scope, slots, child, sub.fields.len(), usage)?
                 sub_index = Some(selected)
                 sub_name = sub.name
