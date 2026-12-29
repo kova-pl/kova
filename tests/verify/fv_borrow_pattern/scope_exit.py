@@ -201,6 +201,20 @@ fn main() -> i64 {{ return 0 }}
     }}
     return v[0]""", expected)
 
+    def test_loop_tail_before_defer(self):
+        self.check_probe("""{
+        let inner: [2]i64 = [1, 2]
+        let mut a = outer[..]
+        let mut b = outer[..]
+        for i in 0..2 {
+            let saved = { defer { b = outer[..] }; b }
+            a = saved
+            b = inner[..]
+        }
+        v = a
+    }
+    return v[0]""")
+
     def test_tagged_descriptor(self):
         self.check_program("""enum Tag { A, B }
 struct Node { kind: Tag, next: []mut Node }

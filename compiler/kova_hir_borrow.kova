@@ -112,6 +112,7 @@ struct LoopViewDef {
 
 struct TailLoans {
     expr: ExprId,
+    block: i64,
     direct: DomainVec[LocalId],
     escape: DomainVec[LocalId],
 }
@@ -4392,17 +4393,37 @@ fn close_loop_views_b(hir: TypedHir, state: BorrowState, ctx: LoopContext, start
     }
     for i in header..blocks.len() { incoming.push(DomainVec[LocalId].new()) }
     restore_owner_links(incoming.index_get(0), backedge)
+    // Replay nested tails in evaluation order. A lookup must see earlier
+    // snapshots, never the first iteration's snapshot of the tail itself.
+    let mut first_tail = state.tail_loans.len()
+    while first_tail > 0 && state.tail_loans.index_get(first_tail - 1).block >= header {
+        first_tail -= 1
+    }
+    bs.tail_loans = DomainVec[TailLoans].new()
+    defer bs.tail_loans.destroy()
     let outgoing = DomainVec[LocalId].new()
     defer outgoing.destroy()
     let mut changed = true
     while changed {
         changed = false
         let mut view = start
+        let mut tail_idx = first_tail
+        bs.tail_loans.clear()
         for block in header..blocks.len() {
             let input = incoming.index_get(block - header)
+            bs.own_states.loans = input
+            if tail_idx < state.tail_loans.len() && state.tail_loans.index_get(tail_idx).block == block {
+                let tail = state.tail_loans.index_get(tail_idx)
+                let roots = snapshot_tail_owners(hir, bs, tail.expr, false)
+                let before = tail.direct.len()
+                for root in roots { push_unique_local_b(tail.direct, root) }
+                roots.destroy()
+                if before != tail.direct.len() { changed = true }
+                bs.tail_loans.push(tail)
+                tail_idx += 1
+            }
             let mut result = input
             if view < bs.loop_views.len() && bs.loop_views.index_get(view).issued == block {
-                bs.own_states.loans = input
                 restore_owner_links(outgoing, input)
                 replay_loop_view(hir, bs, bs.loop_views.index_get(view), loan_start, outgoing)
                 result = outgoing
@@ -10745,7 +10766,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                    hir_type_may_hold_borrow(hir, trow.type_id, 0) {
                     let direct = snapshot_tail_owners(hir, bs, blk.tail_expr, false)
                     let escape = snapshot_tail_owners(hir, bs, blk.tail_expr, true)
-                    bs.tail_loans.push(TailLoans { expr: blk.tail_expr, direct: direct, escape: escape })
+                    // Give loop replay a point before any deferred writes.
+                    let site = if bs.loop_depth > 0 { bs.emit_cfg_event(empty_lifetime_event()) } else { -1 }
+                    bs.tail_loans.push(TailLoans { expr: blk.tail_expr, block: site, direct: direct, escape: escape })
                 }
             }
         }
