@@ -3496,6 +3496,8 @@ pub fn kova_query_build_eligible(plan: DriverCommandPlan) -> bool {
     return true
 }
 
+extern "C" fn keel_rt_host_file_size(path: String) -> i64
+
 // Shared only by test binaries selected by one project invocation.
 pub struct ReplayProgress {
     pub matches: DomainVec[bool],
@@ -4994,19 +4996,24 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             defer result.drop()
             let mut status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
             let mut diagnostic = ""
-            if multi_filter {
-                // Only a successful harness can acknowledge an unmatched target.
-                let matched_this = status != 0 || unsafe { keel_read_file(zero_ack) } != "unmatched"
-                let fmatches = progress.filter_matches
-                fmatches.push(matched_this)
-                if fmatches.len() == progress.target_count {
-                    let mut any_matched = false
-                    for fi_m in 0..fmatches.len() {
-                        if fmatches.index_get(fi_m) { any_matched = true; break }
-                    }
-                    if !any_matched {
-                        diagnostic = diagnostic + "kova test: 0 tests matched filter\n"
-                        if status == 0 { status = 1 }
+            if multi_filter && status == 0 {
+                let token = unsafe { keel_read_file(zero_ack) }
+                // The C string alone cannot distinguish a valid token from a NUL-terminated prefix.
+                if (token != "matched" && token != "zero_match") || unsafe { keel_rt_host_file_size(zero_ack) } != token.len() {
+                    diagnostic = "kova test: missing or invalid filter acknowledgment\n"
+                    status = 1
+                } else {
+                    let fmatches = progress.filter_matches
+                    fmatches.push(token == "matched")
+                    if fmatches.len() == progress.target_count {
+                        let mut any_matched = false
+                        for fi_m in 0..fmatches.len() {
+                            if fmatches.index_get(fi_m) { any_matched = true; break }
+                        }
+                        if !any_matched {
+                            diagnostic = "kova test: 0 tests matched filter\n"
+                            status = 1
+                        }
                     }
                 }
             }
@@ -5019,7 +5026,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                         if matches.index_get(i) { matched = true; break }
                     }
                     if !matched {
-                        diagnostic = "kova: invalid --replay token or no matching test\n"
+                        diagnostic = diagnostic + "kova: invalid --replay token or no matching test\n"
                         if status == 0 { status = 1 }
                     }
                 }
