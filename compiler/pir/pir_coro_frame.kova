@@ -27,6 +27,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_U8, CBPIR_TY_VOID, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
+import stage1.pir.pir_coro_layout.{cleanup_word_count}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -79,7 +80,6 @@ pub const CORO_CLEANUP_DEFER: u32 = 0
 pub const CORO_CLEANUP_MEM_POP: u32 = 1
 pub const CORO_CLEANUP_CTX_POP: u32 = 2
 pub const CORO_CLEANUP_ERRDEFER: u32 = 3
-pub const CORO_MAX_CLEANUP_SITES: i64 = 64
 
 pub const CORO_SLOT_PARAM: u32 = 1
 pub const CORO_SLOT_LOCAL: u32 = 2
@@ -469,6 +469,11 @@ impl PirCoroPlan {
         return None
     }
 
+    pub fn cleanup_field(self, site: u32) -> u32 {
+        if site < 64 { return CORO_FLD_CLEANUP_MASK }
+        return CORO_FLD_FIRST_PAYLOAD + cf_u32(self.slots.len()) + site / 64 - 1
+    }
+
     pub fn slot_at(self, field_idx: u32) -> CoroFrameSlot {
         let idx = cf_i64(field_idx) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
         return self.slots.index_get(idx)
@@ -509,11 +514,8 @@ fn add_payload_slot(pool: CbpirInternPool, slots: DomainVec[CoroFrameSlot],
     return Ok(fidx)
 }
 
-fn add_cleanup_site(cleanups: DomainVec[CoroCleanupSite], fn_name: String,
+fn add_cleanup_site(cleanups: DomainVec[CoroCleanupSite],
                     kind: u32, blk_local: u32, orig_inst: u32) -> Result[u32, String] {
-    if cleanups.len() >= CORO_MAX_CLEANUP_SITES {
-        return Err("pir_coro_frame: coroutine '" + fn_name + "' exceeds maximum of 64 cleanup sites")
-    }
     let bit = cf_u32(cleanups.len())
     cleanups.try_push(CoroCleanupSite {
         bit_idx: bit, kind: kind, blk_local: blk_local, orig_inst: orig_inst,
@@ -873,13 +875,13 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         if op == CBPIR_OP_DEFER {
             let ckind = if (ins.flags & CBPIR_IF_AUX_A) != 0 { CORO_CLEANUP_ERRDEFER } else { CORO_CLEANUP_DEFER }
             if ckind == CORO_CLEANUP_ERRDEFER { has_errdefer = true }
-            let bit = add_cleanup_site(cleanups, fn_name, ckind, ins.op0, i_u32)?
+            let bit = add_cleanup_site(cleanups, ckind, ins.op0, i_u32)?
             inst_cleanup_idx.index_set(i, bit)
             continue
         }
 
         if op == CBPIR_OP_WITH_MEM {
-            let bit = add_cleanup_site(cleanups, fn_name, CORO_CLEANUP_MEM_POP, CBPIR_NONE, i_u32)?
+            let bit = add_cleanup_site(cleanups, CORO_CLEANUP_MEM_POP, CBPIR_NONE, i_u32)?
             inst_cleanup_idx.index_set(i, bit)
             continue
         }
@@ -910,7 +912,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             next_slot_seq += 1
             inst_slot_by_local.index_set(i, hdr_f)
             inst_loop_end_slot.index_set(i, val_f)
-            let bit = add_cleanup_site(cleanups, fn_name, CORO_CLEANUP_CTX_POP, hdr_f, i_u32)?
+            let bit = add_cleanup_site(cleanups, CORO_CLEANUP_CTX_POP, hdr_f, i_u32)?
             inst_cleanup_idx.index_set(i, bit)
             continue
         }
@@ -932,7 +934,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                 }
             }
             if has_mem_push {
-                let bit = add_cleanup_site(cleanups, fn_name, CORO_CLEANUP_MEM_POP, CBPIR_NONE, i_u32)?
+                let bit = add_cleanup_site(cleanups, CORO_CLEANUP_MEM_POP, CBPIR_NONE, i_u32)?
                 inst_cleanup_idx.index_set(i, bit)
             }
         }
@@ -963,7 +965,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             next_slot_seq += 1
             inst_slot_by_local.index_set(i, hdr_f)
             inst_loop_end_slot.index_set(i, val_f)
-            let bit = add_cleanup_site(cleanups, fn_name, CORO_CLEANUP_CTX_POP, hdr_f, i_u32)?
+            let bit = add_cleanup_site(cleanups, CORO_CLEANUP_CTX_POP, hdr_f, i_u32)?
             inst_cleanup_idx.index_set(i, bit)
             continue
         }
@@ -1189,6 +1191,11 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     }
 
     // 4. Materialize `@repr(.c)` `F$Frame` struct type in pool.fields & pool.types.
+    for word in 1..cleanup_word_count(cleanups.len()) {
+        field_rows.push(CbpirField {
+            name_sym: pool.intern_sym("$cleanup_" + fmt_i64(word))?, type_id: abi.t_u64, align: 8, flags: 0,
+        })
+    }
     let fstart = cf_u32(pool.fields.len())
     for fi in 0..field_rows.len() {
         pool.fields.try_push(field_rows.index_get(fi)) catch {

@@ -49,7 +49,7 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.pir.pir_coro_frame.{
     CORO_CLEANUP_CTX_POP, CORO_CLEANUP_DEFER, CORO_CLEANUP_ERRDEFER, CORO_CLEANUP_MEM_POP,
-    CORO_FLD_CLEANUP_MASK, CORO_FLD_OUT_PTR, CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE,
+    CORO_FLD_OUT_PTR, CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE,
     CORO_HDR_PARENT, CORO_HDR_RESUME_FN, CORO_HDR_STATE, CORO_HDR_SUSPEND_PT,
     CTX_FLD_FRAME_HEAD, CoroAbiTypes, PirCoroPlan, CoroRtFns, KOVA_CORO_HDR_CANCELLING,
     KOVA_CORO_HDR_COMPLETED, KOVA_CORO_STATE_DONE, KOVA_POLL_READY,
@@ -57,6 +57,7 @@ import stage1.pir.pir_coro_frame.{
     coro_get_or_declare_rt_init, coro_inst_is_suspend_point_with_abi, coro_intern_ptr_mut,
     coro_is_void_ty, coro_runtime_sl_init_name, coro_suspend_opcode_init_name,
 }
+import stage1.pir.pir_coro_layout.{cleanup_bit}
 import stage1.storage.vec.{DomainVec}
 
 pub struct LoopTarget {
@@ -117,10 +118,9 @@ fn coro_is_ptr_or_ref_ty(pool: CbpirInternPool, tid: u32) -> bool {
 }
 
 pub fn emit_cleanup_bit_set(pool: CbpirInternPool, abi: CoroAbiTypes, b: RawPodBuilder,
-                        fp: u32, bit_idx: u32, enable: bool) -> Result[void, String] {
-    let cur = b.load_field(fp, CORO_FLD_CLEANUP_MASK, abi.t_u64)
-    let one: u64 = 1
-    let bit_mask: u64 = one << builtin.to[u64](bit_idx)
+                        plan: PirCoroPlan, fp: u32, bit_idx: u32, enable: bool) -> Result[void, String] {
+    let cur = b.load_field(fp, plan.cleanup_field(bit_idx), abi.t_u64)
+    let bit_mask: u64 = cleanup_bit(bit_idx)
     let next = if enable {
         let mc = b.c_scalar(pool, bit_mask, abi.t_u64)?
         b.emit(CBPIR_OP_BIT_OR, 0, abi.t_u64, cur, mc, 0)
@@ -128,7 +128,7 @@ pub fn emit_cleanup_bit_set(pool: CbpirInternPool, abi: CoroAbiTypes, b: RawPodB
         let mc = b.c_scalar(pool, ~bit_mask, abi.t_u64)?
         b.emit(CBPIR_OP_BIT_AND, 0, abi.t_u64, cur, mc, 0)
     }
-    b.store_field(fp, CORO_FLD_CLEANUP_MASK, abi.t_u64, abi.t_ptr_u64, next, abi.t_void)
+    b.store_field(fp, plan.cleanup_field(bit_idx), abi.t_u64, abi.t_ptr_u64, next, abi.t_void)
     return Ok(void)
 }
 
@@ -167,9 +167,8 @@ pub fn emit_drain_cleanups(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtF
     let mut k = plan.cleanups.len() - 1
     while k >= 0 {
         let cs = plan.cleanups.index_get(k)
-        let mask = b.load_field(rctx.fp, CORO_FLD_CLEANUP_MASK, abi.t_u64)
-        let one: u64 = 1
-        let bit_c = b.c_scalar(pool, one << builtin.to[u64](cs.bit_idx), abi.t_u64)?
+        let mask = b.load_field(rctx.fp, plan.cleanup_field(cs.bit_idx), abi.t_u64)
+        let bit_c = b.c_scalar(pool, cleanup_bit(cs.bit_idx), abi.t_u64)?
         let masked = b.emit(CBPIR_OP_BIT_AND, 0, abi.t_u64, mask, bit_c, 0)
         let c0 = b.c_scalar(pool, 0, abi.t_u64)?
         let active = b.emit(CBPIR_OP_NE, 0, abi.t_bool, masked, c0, 0)
@@ -181,7 +180,7 @@ pub fn emit_drain_cleanups(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtF
             pool.insts.index_get(cf_i64(rctx.orig_pod.insts_start) + cf_i64(cs.orig_inst)).span_id
         } else { CBPIR_NONE }
         let prev_span = b.set_span(cs_span)
-        emit_cleanup_bit_set(pool, abi, b, rctx.fp, cs.bit_idx, false)?
+        emit_cleanup_bit_set(pool, abi, b, plan, rctx.fp, cs.bit_idx, false)?
         if cs.kind == CORO_CLEANUP_ERRDEFER && cs.blk_local != CBPIR_NONE {
             if is_err_val == CBPIR_NONE {
                 let _ = lower_struct_block(pool, abi, rt, plan, mut rctx, mut b, cs.blk_local, false)?
@@ -216,15 +215,14 @@ fn emit_unwind_defers_to(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
         let ad = rctx.active_defers.index_get(k)
         if ad.is_errdefer || ad.kind == CORO_CLEANUP_ERRDEFER {
             if ad.bit != CBPIR_NONE {
-                emit_cleanup_bit_set(pool, abi, b, rctx.fp, ad.bit, false)?
+                emit_cleanup_bit_set(pool, abi, b, plan, rctx.fp, ad.bit, false)?
             }
             k -= 1
             continue
         }
         if ad.bit != CBPIR_NONE {
-            let mask = b.load_field(rctx.fp, CORO_FLD_CLEANUP_MASK, abi.t_u64)
-            let one: u64 = 1
-            let bit_c = b.c_scalar(pool, one << builtin.to[u64](ad.bit), abi.t_u64)?
+            let mask = b.load_field(rctx.fp, plan.cleanup_field(ad.bit), abi.t_u64)
+            let bit_c = b.c_scalar(pool, cleanup_bit(ad.bit), abi.t_u64)?
             let masked = b.emit(CBPIR_OP_BIT_AND, 0, abi.t_u64, mask, bit_c, 0)
             let c0 = b.c_scalar(pool, 0, abi.t_u64)?
             let active = b.emit(CBPIR_OP_NE, 0, abi.t_bool, masked, c0, 0)
@@ -232,7 +230,7 @@ fn emit_unwind_defers_to(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
             let next_bb = b.new_block()
             b.branch(active, run_bb, next_bb, abi.t_void)
             b.set_block(run_bb)
-            emit_cleanup_bit_set(pool, abi, b, rctx.fp, ad.bit, false)?
+            emit_cleanup_bit_set(pool, abi, b, plan, rctx.fp, ad.bit, false)?
             emit_cleanup_action(pool, abi, rt, plan, mut rctx, mut b, ad.kind, ad.blk_local)?
             b.jump(next_bb, abi.t_void)
             b.set_block(next_bb)
@@ -1204,7 +1202,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     if op == CBPIR_OP_DEFER {
         let bit = plan.inst_cleanup_idx.index_get(li)
         let is_ed = (ins.flags & CBPIR_IF_AUX_A) != 0
-        if bit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, rctx.fp, bit, true)? }
+        if bit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, plan, rctx.fp, bit, true)? }
         rctx.active_defers.push(ActiveDefer {
             kind: if is_ed { CORO_CLEANUP_ERRDEFER } else { CORO_CLEANUP_DEFER },
             bit: bit,
@@ -1243,7 +1241,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                 let ns = cf_u32(pool.extra_u32.len())
                 for i in 0..nw.len() { let _ = pool.push_extra(nw.index_get(i))? }
                 let _ = b.emit_void(CBPIR_OP_MEM_OP, ins.flags | CBPIR_IF_AUX_A, abi.t_void, ns, cf_u32(nw.len()), CBPIR_MEM_CTX_PUSH)
-                if bit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, rctx.fp, bit, true)? }
+                if bit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, plan, rctx.fp, bit, true)? }
                 rctx.active_defers.push(ActiveDefer { kind: CORO_CLEANUP_CTX_POP, bit: bit, blk_local: hdr_f, is_errdefer: false })
             }
         } else {
@@ -1259,7 +1257,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                         let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
                         let _ = pool.push_extra(mv)?
                         let _ = b.emit_void(CBPIR_OP_MEM_OP, 0, abi.t_void, mstart, 2, CBPIR_MEM_PUSH)
-                        if bit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, rctx.fp, bit, true)? }
+                        if bit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, plan, rctx.fp, bit, true)? }
                         rctx.active_defers.push(ActiveDefer { kind: CORO_CLEANUP_MEM_POP, bit: bit, blk_local: CBPIR_NONE, is_errdefer: false })
                     } else {
                         let _ = lower_val(pool, abi, rt, plan, mut rctx, mut b, pay)?
@@ -1268,7 +1266,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                         if cf_i64(sub_local) >= 0 && cf_i64(sub_local) < cf_i64(rctx.orig_pod.insts_len) {
                             let sub = pool.insts.index_get(cf_i64(rctx.orig_pod.insts_start) + cf_i64(sub_local))
                             if sub.opcode == CBPIR_OP_MEM_OP && sub.op2 == CBPIR_MEM_PUSH {
-                                if bit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, rctx.fp, bit, true)? }
+                                if bit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, plan, rctx.fp, bit, true)? }
                                 rctx.active_defers.push(ActiveDefer { kind: CORO_CLEANUP_MEM_POP, bit: bit, blk_local: CBPIR_NONE, is_errdefer: false })
                             } else if sub.opcode == CBPIR_OP_MEM_OP && sub.op2 == CBPIR_MEM_CTX_PUSH {
                                 let sb = plan.inst_cleanup_idx.index_get(cf_i64(sub_local))
@@ -2010,7 +2008,7 @@ fn lower_non_suspend_expr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFn
             for i in 0..nw.len() { let _ = pool.push_extra(nw.index_get(i))? }
             let _ = b.emit_void(CBPIR_OP_MEM_OP, ins.flags | CBPIR_IF_AUX_A, abi.t_void, ns, cf_u32(nw.len()), CBPIR_MEM_CTX_PUSH)
             let cbit = plan.inst_cleanup_idx.index_get(li)
-            if cbit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, rctx.fp, cbit, true)? }
+            if cbit != CBPIR_NONE { emit_cleanup_bit_set(pool, abi, b, plan, rctx.fp, cbit, true)? }
             return Ok(CBPIR_NONE)
         }
     }
