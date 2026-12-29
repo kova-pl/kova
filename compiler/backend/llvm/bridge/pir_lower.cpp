@@ -564,7 +564,8 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     };
     if (view_.header->entry_fn_id != CBPIR_NONE) enqueue_fn(view_.header->entry_fn_id);
     for (uint32_t i = 0; i < view_.func_count; ++i) {
-        if (!is_prunable_local(i)) enqueue_fn(i);
+        // Only emitted roots may pull private specializations into this shard.
+        if (config_.has_shard ? config_.shard_fns.count(i) != 0 : !is_prunable_local(i)) enqueue_fn(i);
         if (view_.funcs[i].tls_dtor_fn != CBPIR_NONE) enqueue_fn(view_.funcs[i].tls_dtor_fn);
     }
     for (uint32_t gi = 0; gi < view_.global_count; ++gi) {
@@ -734,9 +735,8 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
         const bool is_extern = (f.flags & CBPIR_FN_EXTERN) != 0u;
         const bool is_imported = (f.flags & CBPIR_FN_IMPORTED) != 0u;
-        if (!fn_reachable[i]) {
-            continue;
-        }
+        // Keep declarations for non-local references, including runtime adapters.
+        if (!fn_reachable[i] && is_prunable_local(i)) continue;
         const bool in_shard = !config_.has_shard || expanded_shard_fns.count(i) > 0u || is_prunable_local(i);
         const bool avail_ext = !in_shard && avail_ext_inline_fns.count(i) > 0u;
         const bool defined = !is_extern && !is_imported && f.pod_index != CBPIR_NONE && (in_shard || avail_ext);
