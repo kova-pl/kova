@@ -90,6 +90,23 @@ class Dependencies(unittest.TestCase):
                    "fn test_both() -> void { assert(answer() == 11); assert(beta.answer() == 22) }")
         self.kova("test", "both.kova")
 
+    def test_dependency_suffix_cannot_cross_nested_root(self):
+        self.package("app", 'deps: { middle: { path: "../middle" } }')
+        self.package("middle", 'deps: { leaf: { path: "src/leaf" } }',
+                     "import leaf.{answer}\npub fn via_middle() -> i64 { return answer() }")
+        self.write("middle/src/leaf/mod.kova", 'Mod { name: "leaf", version: "0.1.0" }')
+        self.write("middle/src/leaf/leaf.kova", "package leaf\npub fn answer() -> i64 { return 7 }")
+        self.write("middle/src/helper.kova", "package helper\npub fn value() -> i64 { return 7 }")
+        self.write("app/ok.kova", "import middle.{via_middle}\nimport middle.helper.{value}\n"
+                   "@test\nfn test_allowed() -> void { assert(via_middle() == value()) }")
+        self.write("app/leak.kova", "import middle.leaf.{answer}\n@test\n"
+                   "fn test_leak() -> void { assert(answer() == 7) }")
+        for locked in (False, True):
+            if locked:
+                self.kova("fetch")
+            self.kova("test", "ok.kova")
+            self.kova("test", "leak.kova", error="cannot resolve imported module `middle.leaf`")
+
     def test_nested_transitive_dependency(self):
         self.package("app", 'deps: { middle: { path: "../middle" } }')
         self.package("middle", 'deps: { leaf: { path: "../app/leaf" } }',

@@ -1275,6 +1275,14 @@ fn qbuild_dependency_owner(path: String, providers: DomainMap[String, bool]) -> 
     return dir
 }
 
+fn qbuild_candidate_allowed(path: String, providers: DomainMap[String, bool],
+                            importer: String, binding: Option[DependencyRoot]) -> bool {
+    let owner = qbuild_dependency_owner(path, providers)
+    // A suffix may descend into another manifest, even under the bound source directory.
+    if let Some(dep) = binding { return owner == dep.root }
+    return owner == "" || owner == importer
+}
+
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
                          has_locked_deps: bool, dep_roots: DomainVec[DependencyRoot]) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
@@ -1483,13 +1491,14 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 let header = scan_path_join(cur_dir, imp + ".bmeta")
                 if scan_file_exists(header) { resolved_files.push(header) }
             }
-            // Only a manifest binding can cross into another dependency.
-            // Check all fallback paths before recording or enqueueing any file.
-            if binding.is_none() && dep_roots.len() > 0 {
+            // Check every candidate before recording or enqueueing any file.
+            if dep_roots.len() > 0 {
                 let mut denied = false
                 for candidate in resolved_files {
-                    let owner = qbuild_dependency_owner(candidate, providers)
-                    if owner != "" && owner != importer { denied = true; break }
+                    if !qbuild_candidate_allowed(candidate, providers, importer, binding) {
+                        denied = true
+                        break
+                    }
                 }
                 if denied {
                     qbuild_push_import_diag(import_diags, QbuildImportDiag {
