@@ -1,6 +1,7 @@
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_conc.h"
+#include "../../../runtime/native/rt_stackless_internal.h"
 #include <assert.h>
 #include <pthread.h>
 #include <sched.h>
@@ -86,15 +87,53 @@ static keel_coro_frame_hdr_t *start(keel_task_ctx_t *ctx, void *p, void *out) {
     return p;
 }
 
+static int32_t peer(keel_coro_frame_hdr_t *f, keel_task_ctx_t *ctx) {
+    (void)ctx;
+    assert(pthread_equal(pthread_self(), owner));
+    // FIFO admission puts the hot frame first. The peer must run after
+    // exactly one quantum, while that frame is still live.
+    keel_coro_frame_hdr_t *first = f - 1;
+    assert(first->state == 128);
+    f->state = 1;
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t *start_peer(keel_task_ctx_t *ctx, void *p, void *out) {
+    (void)out;
+    keel_coro_frame_link(ctx, p, peer, NULL, "peer", sizeof(keel_coro_frame_hdr_t), 0);
+    return p;
+}
+
 static void test_local(void) {
     owner = pthread_self();
     keel_sl_sched_t *s = keel_sl_sched_create_local(2);
-    keel_coro_frame_hdr_t f = {0};
+    keel_coro_frame_hdr_t frames[2] = {0};
     uint64_t before = keel_execution_stats().budget_yields;
-    assert(s && keel_sl_sched_spawn_frame(s, start, &f, NULL) == 0);
+    assert(s && keel_sl_sched_spawn_frame(s, start, frames, NULL) == 0);
+    assert(keel_sl_sched_spawn_frame(s, start_peer, frames + 1, NULL) == 0);
     assert(keel_sl_sched_wait_idle(s, 0));
-    assert(f.state == 512 && keel_execution_stats().budget_yields > before);
+    assert(frames[0].state == 512 && frames[1].state == 1);
+    assert(keel_execution_stats().budget_yields - before == 3);
     keel_sl_sched_destroy(s);
+}
+
+static void test_arena(void) {
+    keel_task_ctx_t *ctx = keel_task_ctx_create(1536);
+    assert(ctx);
+    uint32_t flags = 0;
+    void *base = keel_task_frame_alloc(ctx, 512, &flags);
+    assert(base && !flags && ctx->arena.live == 512);
+    void *child = keel_task_frame_alloc(ctx, 513, &flags);
+    assert(child && !flags && ctx->arena.live == 1536 && ctx->arena.peak == 1536);
+    keel_sl_stats_t stats = keel_sl_global_stats();
+    assert(stats.frame_bytes_live == 1536 && stats.frame_bytes_peak == 1536);
+    keel_task_frame_free(ctx, child, 513, flags);
+    keel_task_frame_free(ctx, base, 512, flags);
+    assert(ctx->arena.live == 512 && ctx->arena.current->used == 0);
+    assert(keel_sl_global_stats().frame_bytes_live == 512);
+    keel_task_ctx_free(ctx);
+    stats = keel_sl_global_stats();
+    assert(stats.frame_bytes_live == 0 && stats.frame_bytes_peak == 1536);
 }
 
 static void test_ready(void) {
@@ -163,6 +202,7 @@ static void test_cancel(void) {
 
 int main(void) {
     test_ready();
+    test_arena();
     test_pool();
     test_local();
     test_cancel();
