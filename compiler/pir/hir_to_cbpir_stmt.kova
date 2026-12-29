@@ -1333,13 +1333,14 @@ pub fn h2c_lower_expr_with_expected(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id
             }
         }
     }
-    return pb.invoke_lower_expr(mut ctx, expr_id)
+    return pb.invoke_lower_expr_with_tail_type(mut ctx, expr_id, dst_hir_ty)
 }
 
 
-pub fn h2c_lower_expr_as_block(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32, bflags: u32) -> Result[(u32, PodBuilder), String] {
+pub fn h2c_lower_expr_as_block(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32, bflags: u32,
+                               tail_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
     let bid = pb.reserve_block(bflags)
-    let r = pb.invoke_lower_expr(mut ctx, expr_id)?
+    let r = h2c_lower_expr_with_expected(mut ctx, pb, expr_id, tail_hir_ty)?
     let tail_id = r.0
     pb = r.1
     pb.patch_block(bid, CbpirBlock {
@@ -2885,7 +2886,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             if prow.kind == HIR_PAT_VARIANT && st.data3 != HIR_NONE && hir_i64(st.data3) < ctx.hir.blocks.len() {
                 let sub_len = builtin.to[i64](prow.flags)
                 let vname = ctx.hir.pool.sym_text(prow.data0)
-                let re_blk = h2c_lower_block(mut ctx, pb, st.data3, 0)?
+                let re_blk = h2c_lower_block(mut ctx, pb, st.data3, 0, HIR_NONE)?
                 let else_blk = re_blk.0
                 pb = re_blk.1
                 if ctx.hir.pool.is_unique(st.type_id) {
@@ -3268,7 +3269,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             let rs = pb.invoke_lower_expr(mut ctx, st.data0)?
             let subj_id = rs.0
             pb = rs.1
-            let rb = h2c_lower_pat_arm_block(mut ctx, pb, st.data0, st.data2, st.data1, true, st.span)?
+            let rb = h2c_lower_pat_arm_block(mut ctx, pb, st.data0, st.data2, st.data1, true, HIR_NONE, st.span)?
             let ok_blk = rb.0
             pb = rb.1
             let scrut_hir_ty = ctx.hir.exprs.index_get(hir_i64(st.data0)).type_id
@@ -3311,7 +3312,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let rc = pb.invoke_lower_expr(mut ctx, st.data0)?
         let cond_id = rc.0
         pb = rc.1
-        let rb = h2c_lower_block(mut ctx, pb, st.data1, CBPIR_BLKF_LOOP)?
+        let rb = h2c_lower_block(mut ctx, pb, st.data1, CBPIR_BLKF_LOOP, HIR_NONE)?
         let body_blk = rb.0
         pb = rb.1
         let estart = h2c_u32(ctx.pool.extra_u32.len())
@@ -3334,7 +3335,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             end_id = re.0
             pb = re.1
         }
-        let rb = h2c_lower_block(mut ctx, pb, st.data1, CBPIR_BLKF_LOOP)?
+        let rb = h2c_lower_block(mut ctx, pb, st.data1, CBPIR_BLKF_LOOP, HIR_NONE)?
         let body_blk = rb.0
         pb = rb.1
         let bsym = if st.data3 != HIR_NONE && hir_i64(st.data3) < ctx.hir.locals.len() {
@@ -3437,7 +3438,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
 
     if st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
         pb.has_defer = true
-        let rd = h2c_lower_expr_as_block(mut ctx, pb, st.data0, CBPIR_BLKF_DEFERRED)?
+        let rd = h2c_lower_expr_as_block(mut ctx, pb, st.data0, CBPIR_BLKF_DEFERRED, HIR_NONE)?
         let def_blk = rd.0
         pb = rd.1
         let dfl: u16 = if st.kind == HIR_STMT_ERRDEFER { CBPIR_IF_AUX_A } else { 0 }
@@ -3672,7 +3673,8 @@ pub fn h2c_register_owned_params(mut ctx: H2cCtx, mut pb: PodBuilder, start: i64
     return Ok(pb)
 }
 
-pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bflags: u32) -> Result[(u32, PodBuilder), String] {
+pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bflags: u32,
+                        tail_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
     let bid = pb.reserve_block(bflags)
     if hir_blk_id == HIR_NONE || hir_i64(hir_blk_id) >= ctx.hir.blocks.len() {
         return Ok((bid, pb))
@@ -3760,7 +3762,7 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
 
     let mut tail_inst = CBPIR_NONE
     if blk.tail_expr != HIR_NONE {
-        let rt = pb.invoke_lower_expr(mut ctx, blk.tail_expr)?
+        let rt = h2c_lower_expr_with_expected(mut ctx, pb, blk.tail_expr, tail_hir_ty)?
         tail_inst = rt.0
         pb = rt.1
         if (bflags & CBPIR_BLKF_ENTRY) != 0 {
@@ -4067,12 +4069,13 @@ fn h2c_collect_unique_pat_binds(ctx: H2cCtx, pat_id: u32, bind_lids: DomainVec[u
 }
 
 pub fn h2c_lower_pat_arm_block(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32, pat_id: u32, body_id: u32,
-                           body_is_block: bool, span: AstSpan) -> Result[(u32, PodBuilder), String] {
-    return h2c_lower_selected_arm(mut ctx, pb, scrut_id, pat_id, body_id, body_is_block, CBPIR_NONE, false, CBPIR_NONE, span)
+                           body_is_block: bool, tail_hir_ty: TypeId, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    return h2c_lower_selected_arm(mut ctx, pb, scrut_id, pat_id, body_id, body_is_block, CBPIR_NONE, false, CBPIR_NONE, tail_hir_ty, span)
 }
 
 pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32, pat_id: u32, body_id: u32,
-                           body_is_block: bool, scrut_sym: u32, owns_source: bool, pending: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+                           body_is_block: bool, scrut_sym: u32, owns_source: bool, pending: u32,
+                           tail_hir_ty: TypeId, span: AstSpan) -> Result[(u32, PodBuilder), String] {
     let bind_lids = DomainVec[u32].with_capacity(4)
     let bind_hir_tys = DomainVec[u32].with_capacity(4)
     defer bind_lids.drop()
@@ -4080,9 +4083,9 @@ pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32
     h2c_collect_unique_pat_binds(ctx, pat_id, bind_lids, bind_hir_tys)
     if bind_lids.len() == 0 && !owns_source {
         if body_is_block {
-            return h2c_lower_block(mut ctx, pb, body_id, 0)
+            return h2c_lower_block(mut ctx, pb, body_id, 0, tail_hir_ty)
         }
-        return h2c_lower_expr_as_block(mut ctx, pb, body_id, 0)
+        return h2c_lower_expr_as_block(mut ctx, pb, body_id, 0, tail_hir_ty)
     }
     let wrap_blk = pb.reserve_block(0)
     let stmt_insts = DomainVec[u32].with_capacity(4)
@@ -4139,7 +4142,7 @@ pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32
     }
     let mut tail_inst: u32 = CBPIR_NONE
     if body_is_block {
-        let rb = h2c_lower_block(mut ctx, pb, body_id, 0)?
+        let rb = h2c_lower_block(mut ctx, pb, body_id, 0, tail_hir_ty)?
         let inner_blk = rb.0
         pb = rb.1
         let inner_tail_ty = if hir_i64(body_id) < ctx.hir.blocks.len() && ctx.hir.blocks.index_get(hir_i64(body_id)).tail_expr != HIR_NONE {
@@ -4158,7 +4161,7 @@ pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32
             tail_inst = wval
         }
     } else {
-        let re = pb.invoke_lower_expr(mut ctx, body_id)?
+        let re = h2c_lower_expr_with_expected(mut ctx, pb, body_id, tail_hir_ty)?
         tail_inst = re.0
         pb = re.1
     }

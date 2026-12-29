@@ -483,10 +483,11 @@ fn h2c_lower_consumed_arg(mut ctx: H2cCtx, mut pb: PodBuilder, arg_eid: u32) -> 
     return h2c_lower_expr(mut ctx, pb, arg_eid)
 }
 
-pub fn h2c_lower_expr_hook_cb(ctx: H2cCtx, pb: PodBuilder, expr_id: u32) -> Result[(u32, PodBuilder), String] {
+pub fn h2c_lower_expr_hook_cb(ctx: H2cCtx, pb: PodBuilder, expr_id: u32,
+                             tail_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
     let mut mctx = ctx
     let mut mpb = pb
-    return h2c_lower_expr(mut mctx, mpb, expr_id)
+    return h2c_lower_expr_with_tail_type(mut mctx, mpb, expr_id, tail_hir_ty)
 }
 
 // The bridge checks the count after coercing it to the value type. Bind
@@ -633,6 +634,11 @@ fn h2c_stage_call_arg(mut ctx: H2cCtx, mut pb: PodBuilder, scope: u32, ai: i64, 
 }
 
 pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Result[(u32, PodBuilder), String] {
+    return h2c_lower_expr_with_tail_type(mut ctx, pb, expr_id, HIR_NONE)
+}
+
+fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
+                                 tail_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() {
         let vid = pb.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 })
         return Ok((vid, pb))
@@ -662,7 +668,8 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         }
     }
     if selected != HIR_NONE {
-        let r = h2c_lower_expr_with_expected(mut ctx, pb, selected, e.type_id)?
+        let expected = if e.kind == HIR_EXPR_IF && tail_hir_ty != HIR_NONE { tail_hir_ty } else { e.type_id }
+        let r = h2c_lower_expr_with_expected(mut ctx, pb, selected, expected)?
         out_id = r.0
         pb = r.1
     } else if e.kind == HIR_EXPR_VOID || e.kind == HIR_EXPR_ERROR {
@@ -1294,7 +1301,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             })
             hbid = wrap_blk
         } else {
-            let rh = h2c_lower_expr_as_block(mut ctx, pb, e.data1, 0)?
+            let rh = h2c_lower_expr_as_block(mut ctx, pb, e.data1, 0, HIR_NONE)?
             hbid = rh.0
             pb = rh.1
         }
@@ -1569,9 +1576,9 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             }
         }
         let rt = if is_let_form {
-            h2c_lower_pat_arm_block(mut ctx, pb, e.data0, e.data3, e.data1, true, e.span)?
+            h2c_lower_pat_arm_block(mut ctx, pb, e.data0, e.data3, e.data1, true, tail_hir_ty, e.span)?
         } else {
-            h2c_lower_block(mut ctx, pb, e.data1, 0)?
+            h2c_lower_block(mut ctx, pb, e.data1, 0, tail_hir_ty)?
         }
         let then_blk = rt.0
         pb = rt.1
@@ -1579,11 +1586,11 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         if e.data2 != HIR_NONE && hir_i64(e.data2) < ctx.hir.exprs.len() {
             let ee = ctx.hir.exprs.index_get(hir_i64(e.data2))
             if ee.kind == HIR_EXPR_BLOCK {
-                let re = h2c_lower_block(mut ctx, pb, ee.data0, 0)?
+                let re = h2c_lower_block(mut ctx, pb, ee.data0, 0, tail_hir_ty)?
                 else_blk = re.0
                 pb = re.1
             } else {
-                let re = h2c_lower_expr_as_block(mut ctx, pb, e.data2, 0)?
+                let re = h2c_lower_expr_as_block(mut ctx, pb, e.data2, 0, tail_hir_ty)?
                 else_blk = re.0
                 pb = re.1
             }
@@ -1647,7 +1654,8 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             ci += 1
         }
         if needs_complex {
-            let rcm = h2c_lower_complex_match(mut ctx, pb, subj_id, e.data0, scrut_hir_ty, scrut_cb_ty, astart, alen, cb_ty, owns_source, e.span)?
+            let rcm = h2c_lower_complex_match(mut ctx, pb, subj_id, e.data0, scrut_hir_ty, scrut_cb_ty,
+                astart, alen, cb_ty, owns_source, tail_hir_ty, e.span)?
             out_id = rcm.0
             pb = rcm.1
         } else {
@@ -1657,7 +1665,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             while ai < alen {
                 let pat_id = ctx.hir.extra_u32.index_get(astart + ai * 3)
                 let arm_body_e = ctx.hir.extra_u32.index_get(astart + ai * 3 + 2)
-                let rb = h2c_lower_pat_arm_block(mut ctx, pb, e.data0, pat_id, arm_body_e, false, e.span)?
+                let rb = h2c_lower_pat_arm_block(mut ctx, pb, e.data0, pat_id, arm_body_e, false, tail_hir_ty, e.span)?
                 let arm_blk = rb.0
                 pb = rb.1
                 let ar = h2c_emit_match_arm(mut ctx, pb, pat_id, scrut_hir_ty, arm_blk, e.span)?
@@ -1703,7 +1711,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         if with_unreach != CBPIR_NONE {
             out_id = with_unreach
         } else {
-            let rb = h2c_lower_block(mut ctx, pb, e.data0, 0)?
+            let rb = h2c_lower_block(mut ctx, pb, e.data0, 0, tail_hir_ty)?
             let blk_id = rb.0
             pb = rb.1
             let estart = h2c_u32(ctx.pool.extra_u32.len())
@@ -2092,7 +2100,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                         if h2c_is_unreachable_inst(ctx, pb, cond_id) {
                             out_id = cond_id
                         } else {
-                            let rt = h2c_lower_expr_as_block(mut ctx, pb, b_eid, 0)?
+                            let rt = h2c_lower_expr_as_block(mut ctx, pb, b_eid, 0, HIR_NONE)?
                             let then_blk = rt.0
                             pb = rt.1
                             let else_blk = pb.reserve_block(0)
