@@ -27,11 +27,23 @@ NATIVE_SOURCE_SUFFIXES = (
 MACOS_MARKERS = ("macos", "darwin", "metal", "apple", "macho", "cocoa")
 MERGE_GROUP_MACOS_ONLY_MARKERS = ("arm64", "aarch64", "dylib", "codesign")
 WINDOWS_MARKERS = ("windows", "win32", "msvc", "mingw", "pe_coff", "d3d")
-# Inputs rewritten by cmake/prepare_stage0_std.py for the portable seed.
+# Files rewritten or removed by the 0.5.0 and key-adapter staging modes
+# in cmake/prepare_stage0_std.py (including the manifest default).
 STAGE0_ADAPTER_INPUTS = frozenset({
-    "std/collections/map.kova",
-    "std/collections/key.kova",
+    "compiler/llvm_ir_analysis_types.kova",
     "compiler/storage/map.kova",
+    "std/bytes/bytes.kova",
+    "std/cmp/relations.kova",
+    "std/collections/index_map.kova",
+    "std/collections/key.kova",
+    "std/collections/map.kova",
+    "std/collections/relations.kova",
+    "std/compress/lz4.kova",
+    "std/fs/mem/mem.kova",
+    "std/hash/relations.kova",
+    "std/sync/locks.kova",
+    "std/sys/workspace/workspace.kova",
+    "std/task/task.kova",
 })
 HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | STAGE0_ADAPTER_INPUTS | frozenset({
     "compiler/target_abi.kova",
