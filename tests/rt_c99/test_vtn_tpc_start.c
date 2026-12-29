@@ -6,6 +6,7 @@ int main(void) {
     kova_tpc_group_t* g = kova_tpc_start(2, 4, false);
     if (!g || kova_tpc_affinity(g, 2) != -1) return 2;
     for (unsigned i = 0; i < 2; ++i) {
+        if (kova_sched_shard_drive(kova_tpc_endpoint(g, i), 0) != -1) return 7;
         if ((kova_tpc_cpu(g, i) >= 0) != (kova_tpc_affinity(g, i) == KOVA_TPC_PINNED)) return 3;
     }
     kova_tpc_shutdown(g);

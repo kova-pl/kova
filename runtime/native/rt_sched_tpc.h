@@ -1,5 +1,6 @@
 #pragma once
 #include "rt_sched_internal.h"
+#include "kova/runtime/rt_io.h"
 #include "rt_tpc_affinity.h"
 
 typedef struct kova_tpc_group kova_tpc_group_t;
@@ -14,9 +15,12 @@ int64_t kova_tpc_current_id(void);
 int32_t kova_tpc_cpu(kova_tpc_group_t* group, uint32_t id);
 int32_t kova_tpc_affinity(kova_tpc_group_t* group, uint32_t id);
 
-#include "kova/runtime/rt_io.h"
 /* limit_ns is relative, zero is a nonblocking poll. Signal is sticky even
  * before the owner enters the kernel. Only signal may run off-owner. */
 keel_reactor_t* kova_reactor_local_create(void);
 bool kova_reactor_local_turn(keel_reactor_t* reactor, uint64_t limit_ns);
 bool kova_reactor_local_signal(keel_reactor_t* reactor);
+
+int64_t kova_tpc_local_manager(void);
+keel_reactor_t* kova_tpc_local_reactor(void);
+keel_sched_tpc_t* kova_tpc_endpoint(kova_tpc_group_t* group, uint32_t id);

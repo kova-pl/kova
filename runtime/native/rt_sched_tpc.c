@@ -1,7 +1,12 @@
 #include "rt_sched_tpc.h"
 #include <stdlib.h>
 
+extern int64_t kova_tpc_pump(int64_t manager);
+
 struct keel_sched_tpc {
+    int64_t manager;
+    keel_reactor_t* reactor;
+    bool driving;
     kova_tpc_group_t* group;
     keel_os_thread_t thread;
     uint32_t id;
@@ -13,7 +18,8 @@ struct kova_tpc_group {
     keel_os_mutex_t gate;
     keel_os_cond_t changed;
     uint32_t count, started, capacity;
-    bool strict, failed, stopping, joined;
+    bool strict, failed, joined;
+    atomic_bool stopping;
     keel_sched_tpc_t shards[];
 };
 
@@ -31,24 +37,75 @@ int32_t kova_tpc_affinity(kova_tpc_group_t* g, uint32_t id) {
     return g && id < g->count ? (int32_t)g->shards[id].affinity : -1;
 }
 
+int64_t kova_tpc_local_manager(void) {
+    return current ? current->manager : 0;
+}
+
+keel_reactor_t* kova_tpc_local_reactor(void) {
+    return current ? current->reactor : NULL;
+}
+
+keel_sched_tpc_t* kova_tpc_endpoint(kova_tpc_group_t* g, uint32_t id) {
+    return g && id < g->count ? &g->shards[id] : NULL;
+}
+
+int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
+    if (!s || current != s || s->driving) return -1;
+    s->driving = true;
+    int64_t delay = kova_tpc_pump(s->manager);
+    bool done = delay == -1 && atomic_load(&s->group->stopping);
+    if (!done) {
+        uint64_t ns = delay < 0 ? UINT64_MAX : (uint64_t)delay;
+        if (deadline_ns) {
+            uint64_t now = keel_monotonic_now_ns();
+            uint64_t left = deadline_ns > now ? deadline_ns - now : 0;
+            if (ns > left) ns = left;
+        }
+        if (delay == -2 || !kova_reactor_local_turn(s->reactor, ns)) {
+            s->driving = false;
+            return -1;
+        }
+    }
+    s->driving = false;
+    return done ? 0 : 1;
+}
+
 static void carrier(void* arg) {
-    current = arg;
-    kova_tpc_group_t* g = current->group;
-    current->affinity = kova_tpc_bind(current->id, &current->cpu);
+    keel_sched_tpc_t* s = current = arg;
+    kova_tpc_group_t* g = s->group;
+    s->affinity = kova_tpc_bind(s->id, &s->cpu);
+    if (!g->strict || s->affinity == KOVA_TPC_PINNED) {
+        s->reactor = kova_reactor_local_create();
+        if (s->reactor) s->manager = keel_vthread_local_create(0);
+    }
     keel_os_mutex_lock(&g->gate);
-    if (g->strict && current->affinity != KOVA_TPC_PINNED) g->failed = true;
+    if (!s->manager) g->failed = true;
     ++g->started;
     keel_os_cond_broadcast(&g->changed);
-    while (!g->stopping) keel_os_cond_wait(&g->changed, &g->gate, 0);
     keel_os_mutex_unlock(&g->gate);
+
+    if (s->manager) {
+        while (kova_sched_shard_drive(s, 0) > 0) {}
+        keel_vthread_destroy(s->manager);
+    }
+    // Serialize teardown with the shutdown broadcast, never with submission.
+    keel_os_mutex_lock(&g->gate);
+    keel_reactor_t* reactor = s->reactor;
+    s->reactor = NULL;
+    keel_os_mutex_unlock(&g->gate);
+    if (reactor) keel_reactor_destroy(reactor);
     current = NULL;
 }
 
 void kova_tpc_shutdown(kova_tpc_group_t* g) {
     if (!g) return;
     keel_os_mutex_lock(&g->gate);
-    g->stopping = true;
-    keel_os_cond_broadcast(&g->changed);
+    if (!atomic_exchange(&g->stopping, true)) {
+        for (uint32_t i = 0; i < g->started; ++i) {
+            keel_reactor_t* r = g->shards[i].reactor;
+            if (r) kova_reactor_local_signal(r);
+        }
+    }
     keel_os_mutex_unlock(&g->gate);
 }
 
@@ -80,6 +137,7 @@ kova_tpc_group_t* kova_tpc_start(uint32_t count, uint32_t capacity, bool strict)
         free(g);
         return NULL;
     }
+    atomic_init(&g->stopping, false);
     g->count = count;
     g->capacity = capacity;
     g->strict = strict;

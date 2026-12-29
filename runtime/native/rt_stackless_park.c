@@ -193,6 +193,13 @@ void keel_sl_park_clear(keel_task_ctx_t* ctx) {
     ctx->park_cancel_arg = NULL;
 }
 
+extern keel_reactor_t* kova_tpc_local_reactor(void);
+
+static keel_reactor_t* sl_default_reactor(void) {
+    keel_reactor_t* local = kova_tpc_local_reactor();
+    return local ? local : keel_default_reactor();
+}
+
 static void reactor_notify_cb(void* arg, int32_t status) {
     keel_sl_park_notify((keel_task_ctx_t*)arg, (int64_t)status, 0);
 }
@@ -387,7 +394,7 @@ static int32_t sl_reactor_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx
 
 keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* reactor, uint64_t ns,
                                                   void* cancel, int32_t* out) {
-    if (!reactor) reactor = keel_default_reactor();
+    if (!reactor) reactor = sl_default_reactor();
     keel_reactor_timer_t* timer = NULL;
     kova_sl_ctx_park_link(ctx);
     keel_io_err_t st = keel_reactor_sleep_async((keel_reactor_t*)reactor, ns, (keel_cancel_state_t*)cancel,
@@ -418,7 +425,7 @@ keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* re
 keel_coro_frame_hdr_t* keel_sl_reactor_wait_fd_init(keel_task_ctx_t* ctx, void* reactor, int64_t fd,
                                                     uint32_t events, void* cancel, uint64_t deadline_ns,
                                                     int32_t* out) {
-    if (!reactor) reactor = keel_default_reactor();
+    if (!reactor) reactor = sl_default_reactor();
     void* handle = NULL;
     kova_sl_ctx_park_link(ctx);
     int32_t st = keel_reactor_wait_fd_async(reactor, fd, events, cancel, deadline_ns,
@@ -1213,7 +1220,7 @@ static void sl_io_step_cancel_hook(void* arg) {
 
 static int32_t sl_io_park_fd(sl_io_step_frame_t* f, keel_task_ctx_t* ctx, int64_t fd,
                              uint32_t events, void* cancel, uint64_t deadline, int32_t* imm_status) {
-    void* reactor = keel_default_reactor();
+    void* reactor = sl_default_reactor();
     void* handle = NULL;
     kova_sl_ctx_park_link(ctx);
     int32_t st = keel_reactor_wait_fd_async(reactor, fd, events, cancel ? cancel : keel_cancel_current(),
@@ -2255,7 +2262,7 @@ keel_coro_frame_hdr_t* keel_sl_io_reactor_sleep_init(keel_task_ctx_t* ctx, int64
     if (ns <= 0) { if (out) *out = 0; return NULL; }
     sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.io_reactor_sleep", out);
     if (!wf) { if (out) *out = -1; return NULL; }
-    void* r = reactor ? (void*)(uintptr_t)reactor : keel_default_reactor();
+    void* r = reactor ? (void*)(uintptr_t)reactor : sl_default_reactor();
     keel_coro_frame_hdr_t* child = keel_sl_reactor_sleep_init(ctx, r, (uint64_t)ns, keel_task_ambient_cancel(), &wf->tmp_out);
     return sl_widen_finish(ctx, wf, child);
 }
