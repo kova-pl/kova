@@ -26,6 +26,9 @@ MUTANTS = {
     "skip_old": "generation",
     "stale_field": "guard",
     "dead_uninit": "uninit",
+    "skip_dead": "storage",
+    "double_dead": "storage",
+    "early_dead": "storage",
     "old_on_unwind": "generation",
     "unstarted_drop": "frame",
     "store_first": "generation",
@@ -67,13 +70,17 @@ class Machine:
         self.solver.set(timeout=60000)
         self.actions = [z.BitVec(f"op_{i}", 6) for i in range(depth)]
         self.bad = {key: [] for key in ("double", "leak", "uninit", "generation",
-                                        "frame", "guard", "defer", "errdefer", "order")}
+                                        "frame", "guard", "defer", "errdefer", "order", "storage")}
         self.events = []
         self.masks = []
         zero = z.BitVecVal(0, depth)
 
         def pos(n):
             return z.BitVecVal(n, depth.bit_length())
+
+        def execution(rank):
+            # Reserve the following position for storage.dead.
+            return z.Concat(rank, z.BitVecVal(0, 1))
 
         # A push takes the front slot. Shift earlier entries down each
         # step, allowing holes for actions that do not push anything.
@@ -85,6 +92,8 @@ class Machine:
         done = suspended = pair_armed = False
         markers = []
         pending = pending_error = zero
+        storage = zero
+        temporary_in_loop = False
         for i, action in enumerate(self.actions, 1):
             self.solver.add(z.ULT(action, len(OPS)))
 
@@ -100,6 +109,12 @@ class Machine:
                             z.Implies(has("loop"), loop == 0),
                             z.Implies(local, loop != 0))
             fresh = z.BitVecVal(1 << (i - 1), depth)
+            # Track the lifetime from the source actions independently of
+            # the guard and destructor. SET reuses the existing storage.
+            temporary_in_loop = z.If(has("init tmp"), loop != 0, temporary_in_loop)
+            storage_exit = z.Or(end, z.And(local, temporary_in_loop))
+            storage = z.If(has("init tmp", "set tmp"), fresh,
+                           z.If(has("move tmp", "give tmp"), zero, storage))
             events = []
             drops = {}
             # PartialInit(mask) is the set of independently owned fields.
@@ -160,17 +175,22 @@ class Machine:
                 # A store that precedes settlement changes what glue sees.
                 before_store = z.And(old, mutant != "store_first")
                 payload = z.If(before_store, s.token, target)
-                dead = z.And(p == "tmp", unwind)
-                if mutant == "dead_uninit" and p == "tmp":
-                    dead = z.Or(dead, z.And(end, s.phase == UNINIT))
-                drops[p] = Event(unwind, rank, "drop", p, target, reg)
+                drops[p] = Event(unwind, execution(rank), "drop", p, target, reg)
                 events.extend((Event(before_store, pos(0), "drop", p, s.token),
                                Event(write, pos(0), "store", p, fresh),
                                Event(z.And(old, z.Not(before_store)), pos(0), "drop", p, token),
                                Event(move, pos(0), "move", p, s.token),
                                Event(give, pos(0), "give", p, s.token),
-                               drops[p],
-                               Event(dead, rank, "dead", p, target)))
+                               drops[p]))
+                if p == "tmp":
+                    dead = z.And(unwind, mutant != "skip_dead")
+                    if mutant == "dead_uninit":
+                        dead = z.Or(dead, z.And(end, s.phase == UNINIT))
+                    offset = -1 if mutant == "early_dead" else 1
+                    events.append(Event(dead, execution(rank) + offset, "dead", p, target))
+                    if mutant == "double_dead":
+                        events.append(Event(dead, execution(rank) + 1, "dead", p, target))
+                    self.bad["uninit"].append(z.And(dead, z.Or(z.Not(live), z.Not(unwind), target != s.token)))
 
                 # Independent ledger: every issued generation must be discharged
                 # exactly once by a transfer or a real destructor invocation.
@@ -180,9 +200,7 @@ class Machine:
                 outstanding = issued & ~(moved | dropped)
                 self.bad["double"].append(z.And(dropping, (payload & (s.dropped | moved)) != 0))
                 self.bad["leak"].append(z.And(pop, outstanding != 0))
-                self.bad["uninit"].append(z.Or(
-                    z.And(dropping, z.Or(payload == 0, (payload & s.issued) != payload)),
-                    z.And(dead, z.Or(z.Not(live), z.Not(unwind), target != s.token))))
+                self.bad["uninit"].append(z.And(dropping, z.Or(payload == 0, (payload & s.issued) != payload)))
                 self.bad["generation"].append(z.Or(
                     z.And(store, z.Or(before_store != live, outstanding != fresh)),
                     z.And(unwind, target != s.token)))
@@ -209,7 +227,7 @@ class Machine:
                 fire = z.And(active, pop, z.Or(z.Not(error_only), has("error")),
                              mutant != "skip_defer",
                              z.Not(z.And(error_only, mutant == "skip_errdefer")))
-                events.append(Event(fire, rank, "defer", "", zero, stamp))
+                events.append(Event(fire, execution(rank), "defer", "", zero, stamp))
                 bit = z.BitVecVal(1 << j, depth)
                 # Check discharge at this scope boundary, even on an open
                 # prefix. A normal pop retires error-only registrations.
@@ -227,14 +245,22 @@ class Machine:
                 swap = z.And(x.enabled, y.enabled)
                 x.order, y.order = z.If(swap, y.order, x.order), z.If(swap, x.order, y.order)
 
-            # Registration j must execute in reverse slot i-j. Comparing
-            # exact slots enforces strict LIFO even with inactive entries.
             for event in events:
+                # Only the first termination can consume the live token.
+                if event.kind == "dead":
+                    drop = drops["tmp"]
+                    self.bad["storage"].append(z.And(event.enabled, z.Or(
+                        z.Not(storage_exit), storage == 0, event.token != storage,
+                        z.Not(drop.enabled), drop.token != storage, event.order != drop.order + 1)))
+                    storage = z.If(event.enabled, zero, storage)
                 if event.registered is None:
                     continue
+                # Registration j must execute in reverse slot i-j. Comparing
+                # exact slots enforces strict LIFO even with inactive entries.
                 stamp = z.ZeroExt(depth - event.registered.size(), event.registered)
                 reverse_slot = z.BitVecVal(1, depth) << (i - stamp)
-                self.bad["order"].append(z.And(event.enabled, event.order != reverse_slot))
+                self.bad["order"].append(z.And(event.enabled, event.order != execution(reverse_slot)))
+            self.bad["storage"].append(z.And(storage_exit, storage != 0))
             self.events.append(events)
             loop = z.If(has("loop"), pos(i), z.If(local, pos(0), loop))
             done = z.Or(done, end)

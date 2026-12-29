@@ -64,6 +64,17 @@ class BoundedTests(unittest.TestCase):
         self.assertEqual(Machine().replay(path)[-1][2],
                          [("drop", "y", 3), ("defer", "", 0), ("drop", "x", 1)])
 
+    def test_temporary_termination(self):
+        path = ["init tmp", "fall"]
+        drop, dead = ("drop", "tmp", 1), ("dead", "tmp", 1)
+        self.assertEqual(Machine().replay(path)[-1][2], [drop, dead])
+        for fault, edges in (("skip_dead", [drop]), ("early_dead", [dead, drop]),
+                             ("double_dead", [drop, dead, dead])):
+            with self.subTest(fault=fault):
+                m = Machine(mutant=fault)
+                self.assertEqual(m.solver.check(m.path(path), m.violation("storage")), z.sat)
+                self.assertEqual(m.replay(path)[-1][2], edges)
+
     def test_mutants(self):
         clean = Machine()
         for fault, property_name in MUTANTS.items():

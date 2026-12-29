@@ -36,8 +36,9 @@ replacement and scope exit. There is no termination assumption.
   Z3 checks every enabled cleanup against its reverse source position,
   including holes for skipped entries. `break` and `continue` pop only the
   current iteration. A deferred marker observes ordering, and
-  `errdefer` runs only on error. The temporary's `storage.dead` follows its
-  destructor and performs no implicit release.
+  `errdefer` runs only on error. A separate lifetime token requires
+  exactly one `storage.dead` immediately after the temporary's scope-exit
+  destructor. SET reuses its storage and transfer ends the local obligation.
 
 The solver must return UNSAT for the disjunction of all violations. Each
 mutant must return SAT for its designated violation and the same action
