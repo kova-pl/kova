@@ -12,7 +12,7 @@ import driver_check.{driver_discover_sources, driver_sources_destroy}
 import driver_cli.{DRIVER_SUCCESS, DRIVER_USAGE, driver_unsigned, driver_write}
 import host_frontend_cache.{hfc_read_bytes}
 import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
-import kinds.{TOK_IDENT, TOK_STR}
+import kinds.{TOK_AT, TOK_IDENT, TOK_STR}
 import kova_obs_core.{kova_obs_header}
 import kova_comptime_check.{cc_has_project_rules}
 import kova_hir_borrow.{hir_run_borrow_pass_for_target}
@@ -671,8 +671,23 @@ fn verify_external_inputs(norm: String, report: VerifyReport) -> Result[void, St
     return verify_external(host_path_join(root, "contract.lock"), report.lock_digests)
 }
 
+// Inspect lexer tokens so comments and strings cannot trigger dependency work.
+fn verify_has_contract(stream: SyntaxTokenStream) -> bool {
+    let mut i: i64 = 1
+    while i < stream.len() {
+        if stream.kinds.index_get(i - 1) == TOK_AT {
+            let name = stream.texts.index_get(i)
+            if name == "requires" || name == "ensures" || name == "invariant" ||
+               name == "loop_invariant" || name == "decreases" ||
+               name == "trusted_premise" || name == "axiom" { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
 fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
-                               opts: VerifyOptions, mut report: VerifyReport) -> VerifyReport {
+                               opts: VerifyOptions, framework: bool, mut report: VerifyReport) -> VerifyReport {
     let norm = scan_normalize_path(target_file)
     let src = driver_tool_read(norm) catch err {
         report.exit_code = VERIFY_EXIT_USAGE
@@ -680,6 +695,40 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         return report
     }
     report.target_files.push(norm)
+    let file_paths = DomainVec[String].with_capacity(2)
+    defer file_paths.destroy()
+    file_paths.push(norm)
+
+    let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
+    let asts = DomainVec[AstArena].with_capacity(1)
+    let stream = lex_syntax_source(src, norm, 0)
+    let arena = parse_syntax_tokens(stream, 0, 0)
+    streams.push(stream)
+    asts.push(arena)
+    defer {
+        arena.destroy()
+        stream.destroy()
+        asts.destroy()
+        streams.destroy()
+    }
+
+    if arena.error_count() > 0 {
+        let mut msg = "syntax error(s) in `" + target_file + "`"
+        if arena.diagnostics.len() > 0 {
+            let d = arena.diagnostics.index_get(0)
+            msg = norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
+                ": error[" + d.code + "]: " + d.msg
+        }
+        report.exit_code = VERIFY_EXIT_USAGE
+        report.error_message = msg
+        return report
+    }
+
+    if opts.fn_filter == "" && opts.check_receipt_path == "" && opts.emit_receipt_path == "" &&
+       !framework && !verify_has_contract(stream) {
+        return report
+    }
+
     let loop_owners = DomainMap[i64, u32].new()
     defer loop_owners.destroy()
     let graph = SemanticGraph.new()
@@ -912,36 +961,6 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             if !entry.has_hir { continue }
             proof_collect(graph, entry.hir, entry.hir.contracts, upstream_streams, loop_owners)
         }
-    }
-
-    // Parse and compile entry target file directly into real TypedHir + HirContract!
-    let file_paths = DomainVec[String].with_capacity(2)
-    defer file_paths.destroy()
-    file_paths.push(norm)
-
-    let streams = DomainVec[SyntaxTokenStream].with_capacity(1)
-    let asts = DomainVec[AstArena].with_capacity(1)
-    let stream = lex_syntax_source(src, norm, 0)
-    let arena = parse_syntax_tokens(stream, 0, 0)
-    streams.push(stream)
-    asts.push(arena)
-    defer {
-        arena.destroy()
-        stream.destroy()
-        asts.destroy()
-        streams.destroy()
-    }
-
-    if arena.error_count() > 0 {
-        let mut msg = "syntax error(s) in `" + target_file + "`"
-        if arena.diagnostics.len() > 0 {
-            let d = arena.diagnostics.index_get(0)
-            msg = norm + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
-                ": error[" + d.code + "]: " + d.msg
-        }
-        report.exit_code = VERIFY_EXIT_USAGE
-        report.error_message = msg
-        return report
     }
 
     let target = HirTargetLayout.host_default()
@@ -2769,7 +2788,7 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     while si < sources.files.len() {
         let fpath = sources.files.index_get(si)
         si += 1
-        report = verify_compile_and_run_file(fpath, compiler_exe, opts, report)
+        report = verify_compile_and_run_file(fpath, compiler_exe, opts, framework_gate || framework_path != "", report)
         if report.error_message != "" { break }
     }
 
