@@ -169,9 +169,11 @@ def identify(profile):
     return info
 
 
-def build(profile, workload, tools, work):
+def build(profile, workload, cfg, tools, work):
     info = tools[profile]
     name = (PROBES.get(workload) or SOURCES[workload]) if profile == "kova" else profile
+    if workload == "L1" and cfg["mode"] == "tpc":
+        name = "shard_ping"
     binary = work / name
     if binary.exists():
         return binary
@@ -200,7 +202,7 @@ def build(profile, workload, tools, work):
             "--manifest-path",
             HERE / "adapters/rust/Cargo.toml",
         ]
-    elif workload in PROBES:
+    elif workload in PROBES or name == "shard_ping":
         cc = tools.setdefault(
             "cc", tool(require("cc"), ["-std=gnu11", "-pthread", "-O3"], "--version")
         )
@@ -285,7 +287,7 @@ def measure(binary, w, cfg, pos):
                     raise RuntimeError(f"loadgen exited {client.returncode}")
             _, status, usage = os.wait4(child.pid, 0)
             child.returncode = os.waitstatus_to_exitcode(status)
-            if child.returncode == 77 and w in FEATURES:
+            if child.returncode == 77 and (w in FEATURES or cfg["shards"]):
                 raise Skip("feature_unavailable")
             if child.returncode:
                 raise RuntimeError(f"probe exited {child.returncode}")
@@ -344,6 +346,7 @@ def configurations(args):
             counts = [4 if smoke else 100]
         elif w == "L1":
             workers = [1, 2]
+            modes = ["ws", "tpc"]
         elif w == "W1":
             workers = args.worker_grid or grid
         elif w in ("M1", "M2"):
@@ -353,6 +356,8 @@ def configurations(args):
         for n, k, p, policy, mode in itertools.product(
             counts, workers, producers, policies, modes
         ):
+            if w == "L1" and mode == "tpc" and k != 2:
+                continue
             yield (
                 w,
                 dict(
@@ -372,7 +377,8 @@ def configurations(args):
 def preflight(profile, w, cfg, host_info):
     if profile != "kova" and (w not in ADAPTERS or (w == "L1" and cfg["workers"] != 1)):
         raise Skip("unsupported_profile: no matched adapter")
-    if w in FEATURES and not (STD.parent / "runtime/native" / FEATURES[w]).is_file():
+    provider = FEATURES.get("T1" if cfg["shards"] else w)
+    if provider and not (STD.parent / "runtime/native" / provider).is_file():
         raise Skip("feature_unavailable")
     n = cfg["size"]
     if w in ECHO and 0 <= host_info["fd_limit"] < n + 64:
@@ -404,6 +410,8 @@ def implementation(profile, w, cfg):
             if (STD.parent / "runtime/native/rt_sched_internal.h").exists()
             else "pre-extraction mutex lane"
         )
+    if w == "L1" and cfg["shards"]:
+        return "scalar channel between two TPC shard callbacks"
     if w == "L1" and cfg["workers"] == 2:
         return "Kova two isolated single-worker managers"
     return "Kova TaskMgr"
@@ -419,7 +427,7 @@ def run_case(report, work, w, cfg):
             preflight(profile, w, cfg, report["host"])
             if profile not in report["tools"]:
                 report["tools"][profile] = identify(profile)
-            binary = build(profile, w, report["tools"], work)
+            binary = build(profile, w, cfg, report["tools"], work)
             row.update(
                 implementation=implementation(profile, w, cfg),
                 binary_sha256=digest(binary),
