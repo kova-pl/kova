@@ -2095,11 +2095,45 @@ fn lower_non_suspend_expr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFn
             return Ok(CBPIR_NONE)
         }
     }
+    if op == CBPIR_OP_ARRAY_SUB {
+        // The base is a borrowed place. Only its address is evaluated, so
+        // the base expression's SSA spill cannot be used after a bound.
+        let es = cf_i64(ins.op0)
+        let base_ref = pool.extra_u32.index_get(es + 1)
+        let lo_ref = pool.extra_u32.index_get(es + 3)
+        let hi_ref = pool.extra_u32.index_get(es + 5)
+        let (address, ty) = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, base_ref)?
+        if b.is_term() { return Ok(CBPIR_NONE) }
+        let site = rctx.next_site
+        let slot = plan.place_addr_slot.index_get(li)
+        let sl = plan.slot_at(slot)
+        let raw = b.emit(CBPIR_OP_BITCAST, 0, abi.t_ptr_void, address, 0, 0)
+        b.store_field(rctx.fp, slot, sl.type_id, sl.ptr_type_id, raw, abi.t_void)
+
+        let lo = lower_val(pool, abi, rt, plan, mut rctx, mut b, lo_ref)?
+        if b.is_term() { return Ok(CBPIR_NONE) }
+        let lo_blk = b.cur_blk
+        let hi = lower_val(pool, abi, rt, plan, mut rctx, mut b, hi_ref)?
+        if b.is_term() { return Ok(CBPIR_NONE) }
+        let ptr = if site != rctx.next_site {
+            let saved = b.load_field(rctx.fp, slot, abi.t_ptr_void)
+            b.emit(CBPIR_OP_BITCAST, 0, coro_intern_ptr_mut(pool, ty)?, saved, 0, 0)
+        } else { address }
+        let base = b.emit_expr(CBPIR_OP_DEREF, 0, ty, ptr, 0, 0)
+        let nes = cf_u32(pool.extra_u32.len())
+        let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = pool.push_extra(base)?
+        let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = pool.push_extra(reload_if_moved(pool, plan, rctx, b, lo_ref, lo, lo_blk))?
+        let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+        let _ = pool.push_extra(hi)?
+        return Ok(b.emit(op, ins.flags, ins.type_id, nes, 6, ins.op2))
+    }
     if op == CBPIR_OP_PTR_LOAD || op == CBPIR_OP_PTR_STORE || op == CBPIR_OP_ASSERT ||
        op == CBPIR_OP_SLICE_LEN || op == CBPIR_OP_SLICE_LIT || op == CBPIR_OP_SLICE_INDEX ||
        op == CBPIR_OP_SLICE_SUB || op == CBPIR_OP_STRING_SUB ||
        op == CBPIR_OP_ARRAY_LIT || op == CBPIR_OP_ARRAY_REPEAT || op == CBPIR_OP_ARRAY_GET ||
-       op == CBPIR_OP_ARRAY_SET || op == CBPIR_OP_ARRAY_WITH || op == CBPIR_OP_ARRAY_SUB ||
+       op == CBPIR_OP_ARRAY_SET || op == CBPIR_OP_ARRAY_WITH ||
        op == CBPIR_OP_DYN_CALL || op == CBPIR_OP_STRUCT_SPREAD || op == CBPIR_OP_ENUM_CTOR ||
        op == CBPIR_OP_NEW || op == CBPIR_OP_TYPED_ALLOC || op == CBPIR_OP_BOX_OP ||
        op == CBPIR_OP_CHANNEL_OP || op == CBPIR_OP_CTX_ID || op == CBPIR_OP_CTX_GET ||
@@ -2115,13 +2149,7 @@ fn lower_non_suspend_expr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFn
             let tag = pool.extra_u32.index_get(es + k); let pay = pool.extra_u32.index_get(es + k + 1)
             nw.push(tag)
             if tag == CBPIR_XTAG_VALUE {
-                // ARRAY_SUB borrows the original place. Loading a frame array
-                // as an SSA value here would redirect writes into a copy.
-                let lv = if op == CBPIR_OP_ARRAY_SUB && k == 0 {
-                    let (address, ty) = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, pay)?
-                    if b.is_term() { return Ok(CBPIR_NONE) }
-                    b.emit_expr(CBPIR_OP_DEREF, 0, ty, address, 0, 0)
-                } else { lower_val(pool, abi, rt, plan, mut rctx, mut b, pay)? }
+                let lv = lower_val(pool, abi, rt, plan, mut rctx, mut b, pay)?
                 if b.is_term() { return Ok(CBPIR_NONE) }
                 v_idx.push(nw.len()); v_ref.push(pay)
                 nw.push(lv); v_blk.push(b.cur_blk); k += 2
