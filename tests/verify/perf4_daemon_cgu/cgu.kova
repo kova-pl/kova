@@ -1,0 +1,82 @@
+package tests.verify.perf4_daemon_cgu.cgu
+
+import stage1.pir.cbpir_format
+import stage1.pir.cbpir_cgu
+
+fn add_body(pool: CbpirInternPool, name: String, flags: u32, start: u32) -> Result[void, String] {
+    let id = builtin.truncate[u32](pool.funcs.len())
+    let sym = pool.intern_sym(name)?
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, flags: flags,
+        ret_type: 0, params_start: 0, params_len: 0, decl_span: id,
+        tls_dtor_fn: CBPIR_NONE, pod_index: id, effect_mask: 0,
+    })
+    pool.spans.push(CbpirSpan { line: 1, col: 1, file_id: builtin.truncate[u16](id) })
+    pool.pods.push(CbpirPod {
+        fn_id: id, insts_start: start, insts_len: builtin.truncate[u32](pool.insts.len()) - start,
+        blocks_start: 0, blocks_len: 0, spans_start: id, spans_len: 1, scopes_start: 0,
+        scopes_len: 0, decl_span_id: id, entry_block: CBPIR_NONE, reserved: 0,
+    })
+    return Ok(void)
+}
+
+fn call(pool: CbpirInternPool, target: u32, flags: u16) {
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_CALL, flags: flags, result_id: CBPIR_NONE, type_id: 0,
+        op0: 0, op1: 0, op2: target, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+}
+
+fn check_view(pool: CbpirInternPool, checksum: bool) -> Result[void, String] {
+    let blob = pool.serialize(0, CBPIR_NONE, 0, checksum)?
+    defer blob.drop()
+    let view = cbpir_validate_view(blob)?
+    let (decoded, hdr) = cbpir_decode_view_to_pool(view)?
+    defer decoded.destroy()
+    let copy = decoded.serialize(hdr.module_flags, hdr.pkg_name_sym, hdr.entry_fn_id, checksum)?
+    defer copy.drop()
+    assert(copy.eq(blob))
+    assert(cbpir_view_inst(view, CBPIR_NONE).is_err())
+    assert(cbpir_view_pod(view, CBPIR_NONE).is_err())
+    let mut opts = CbpirCguOptions.defaults()
+    opts.mode = CBPIR_CGU_MODE_PER_FILE
+    let shards = cbpir_partition_view(view, 4, opts)?
+    defer cbpir_destroy_cgu_shards(shards)
+    let raw = cbpir_partition_cgus(blob, 4, opts)?
+    defer cbpir_destroy_cgu_shards(raw)
+    assert(shards.len() == 2 && raw.len() == shards.len())
+    for i in 0..shards.len() {
+        let sh = shards.index_get(i)
+        let other = raw.index_get(i)
+        assert(sh.inst_weight == other.inst_weight)
+        assert(cbpir_shard_body_digest(view, sh)? ==
+               cbpir_shard_fn_digest_with_blob(blob, other.fn_ids, other.defines_vtables))
+    }
+    // End the view lifetime before corrupting the checksum or directory.
+    let at: i64 = if checksum { 40 } else { 64 }
+    blob.set(at, (blob.at(at) ?? 0) ^ 1) catch { return Err("mutation failed") }
+    assert(cbpir_validate_blob(blob).is_err())
+    assert(cbpir_partition_cgus(blob, 4, opts).is_err())
+    assert(cbpir_decode_to_pool(blob).is_err())
+    return Ok(void)
+}
+
+fn check() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    pool.types.push(CbpirType {
+        kind: CBPIR_TY_VOID, flags: 0, tag_bits: 0, align: 1,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: 0, second: 0, extra_start: 0, extra_len: 0,
+    })
+    call(pool, 1, 0)
+    add_body(pool, "main", 0, 0)?
+    add_body(pool, "helper", 0, 1)?
+    check_view(pool, true)?
+    check_view(pool, false)?
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    check() catch msg { println(msg); return 1 }
+    return 0
+}

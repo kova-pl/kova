@@ -21,6 +21,10 @@ class Perf4Tests(unittest.TestCase):
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             self.assertEqual(result.returncode, 0, result.stdout[-4000:])
 
+    def test_cgu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_probe("cgu", Path(tmp))
+
     def test_suspend(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.run_probe("suspend", Path(tmp))
