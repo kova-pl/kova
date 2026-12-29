@@ -68,6 +68,7 @@ class Dependencies(unittest.TestCase):
     def test_workspace_override(self):
         self.write("kova.work", 'Workspace { members: ["app"], overrides: { helper: "helper" } }')
         self.check_local('deps: { helper: { version: "0.1.0" } }')
+
     def test_invalid_declaration(self):
         self.package("app", 'deps: { helper: { typo: "../helper" } }')
         self.write("app/helper.kova", "package helper\npub fn answer() -> i64 { return 42 }")
@@ -84,6 +85,24 @@ class Dependencies(unittest.TestCase):
         self.kova("test", "check.kova")
         self.package("app", legacy + 'dev_deps: { helper: { path: "../helper" } }')
         self.kova("test", "check.kova", error="fingerprint checksum mismatch")
+
+    def test_missing_entry_is_terminal(self):
+        self.package("app", 'deps: { local: { package: "provider", path: "../provider" } }')
+        self.package("provider")
+        fallback = "package local\npub fn answer() -> i64 { return 1 }"
+        self.write("app/local.kova", fallback)
+        self.write("app/.kova-cache/other/local.kova", fallback)
+        self.write("app/check.kova", "import local.{answer}\n@test\n"
+                   "fn test_entry() -> void { assert(answer() == 1) }")
+        diagnostic = "cannot resolve imported module `local` from dependency `provider`"
+        self.kova("test", "check.kova", error=diagnostic)
+        self.package("provider", 'entry: "code/start.kova"', "pub fn answer() -> i64 { return 0 }")
+        self.kova("test", "check.kova", error=diagnostic)
+        self.write("provider/code/start.kova", "package provider\npub fn answer() -> i64 { return 1 }")
+        self.kova("test", "check.kova")
+        self.package("provider", 'entry: "../app/local.kova"')
+        self.kova("test", "check.kova", error=diagnostic)
+
 
 if __name__ == "__main__":
     unittest.main()
