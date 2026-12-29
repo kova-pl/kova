@@ -2,6 +2,7 @@
 #include "pir_lower_internal.h"
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/ADT/APInt.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -151,6 +152,13 @@ llvm::Type* resolve_struct_field_type(llvm::Type* struct_ty, const PirStructFiel
         }
     }
     return field_ty;
+}
+// Keep the original array GEP visible to alignment analysis through SSA subslices.
+llvm::Value* slice_data_ptr(llvm::IRBuilder<>& builder, llvm::Value* slice) {
+    auto* ptr = llvm::FindInsertedValue(slice, {0u});
+    if (!ptr) ptr = builder.CreateExtractValue(slice, {0u});
+    // Vector-backed slices carry a word address.
+    return ptr->getType()->isIntegerTy() ? builder.CreateIntToPtr(ptr, builder.getPtrTy()) : ptr;
 }
 // Direct field lowering bypasses the extractvalue/insertvalue rewrites.
 // Include every enclosing GEP: two packed offsets of one byte can together
@@ -710,18 +718,10 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             elem_ty = llvm::Type::getInt8Ty(ctx_);
         } else {
             if (!elem_ty) return false;
-            base_ptr = builder_.CreateExtractValue(sv.v, {0u});
-            // Vector-backed places carry a word address, just like value indexing.
-            if (base_ptr->getType()->isIntegerTy()) {
-                base_ptr = builder_.CreateIntToPtr(base_ptr, types_.ptr_type());
-            }
+            base_ptr = slice_data_ptr(builder_, sv.v);
         }
         auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr, {widx});
-        PirTypeLayout el{};
-        uint64_t ealign = 1u;
-        if (types_.get_layout(elem_tid, el, err)) ealign = std::max<uint64_t>(1u, el.align);
-        else err.clear();
-        out = {gep, elem_tid, ealign};
+        out = {gep, elem_tid, llvm::getKnownAlignment(gep, mod_.getDataLayout()).value()};
         return true;
     }
     if (ins.opcode == CBPIR_OP_ARRAY_GET) {
@@ -1503,13 +1503,12 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             record_ssa({byte_phi, ins.type_id, 0});
             return true;
         } else {
-            base_ptr = builder_.CreateExtractValue(sv.v, {0u});
-            if (base_ptr->getType()->isIntegerTy()) {
-                base_ptr = builder_.CreateIntToPtr(base_ptr, types_.ptr_type());
-            }
+            base_ptr = slice_data_ptr(builder_, sv.v);
         }
         auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr, {widx});
-        record_ssa({builder_.CreateLoad(elem_ty, gep), ins.type_id, 0});
+        // Packed fields and unknown slice bases may only guarantee byte alignment.
+        auto align = llvm::getKnownAlignment(gep, mod_.getDataLayout());
+        record_ssa({builder_.CreateAlignedLoad(elem_ty, gep, align), ins.type_id, 0});
         return true;
     }
     case CBPIR_OP_SLICE_SUB:
@@ -1564,7 +1563,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 total_len = l.v;
                 elem_ty = llvm::Type::getInt8Ty(ctx_);
             } else {
-                base_ptr = builder_.CreateExtractValue(sv.v, {0u});
+                base_ptr = slice_data_ptr(builder_, sv.v);
                 PirVal l{};
                 if (!emit_slice_len(fctx, sv, l, err)) return false;
                 total_len = l.v;

@@ -74,7 +74,11 @@ class Perf3(unittest.TestCase):
         ir = self.check_fixture("slice")
         window = body(ir, "window")
         self.assertEqual(window.count("call void @keel_trap_with_kind"), 2)
-        self.assertRegex(window, r"load i64, ptr %\d+, align 8")
+        for name, align in (("packed_slice", 1), ("aligned_slice", 8), ("window", 1)):
+            with self.subTest(name=name):
+                self.assertRegex(body(ir, name),
+                                 r"(%\d+) = getelementptr inbounds i64, [^\n]+\n"
+                                 rf"\s*%\d+ = load i64, ptr \1, align {align}\b")
         array = body(ir, "indexed")
         self.assertRegex(array, r"store i64 %\d+, ptr %\d+, align 8")
         self.assertRegex(array, r"load i64, ptr %\d+, align 8")
