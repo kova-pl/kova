@@ -1598,8 +1598,8 @@ static bool start_native_peer(ready_sched_t* sched, ready_task_t* task) {
     return true;
 }
 
-/* Cooperative yields run peers inline. Only a blocking park can require
- * a native peer to keep running independently after the caller wakes. */
+/* Local yields serialize native callbacks. On a work-stealing worker a
+ * native peer may park waiting for the yielding callback to resume. */
 bool kova_sched_help_one(void) {
     static KEEL_THREAD_LOCAL unsigned depth;
     ready_task_t* caller = current_ready_task();
@@ -1628,7 +1628,7 @@ bool kova_sched_help_one(void) {
         void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
         return peer && sched->local_step(peer) > 0;
     }
-    if (caller->park_committed && !((uintptr_t)task & SL_TAG) && !task->owner_only) {
+    if ((worker || caller->park_committed) && !((uintptr_t)task & SL_TAG) && !task->owner_only) {
         if (!start_native_peer(sched, task)) return false;
         if (worker) worker_count_dispatch(worker, stolen);
         return true;

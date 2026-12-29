@@ -1154,7 +1154,8 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec) {
     rec->phase = KEEL_CARRIER_RUNNING;
     keel_os_mutex_unlock(&rec->gate);
 
-    /* Unlowered C callbacks run to return on the dispatching worker. */
+    /* Unlowered C callbacks run to return on this stack. The scheduler
+     * must dispatch independently when a peer can wait on its caller. */
     keel_task_ctx_t* saved = keel_sl_swap_ctx(NULL);
     keel_exec_run_thread(rec);
     keel_sl_swap_ctx(saved);
