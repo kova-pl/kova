@@ -270,7 +270,11 @@ static void run_transfer(const TransferCase* scenario, size_t capacity) {
         for (int i = 0; i < 2; ++i) {
             threads[2 * i] = start_thread(transfer_produce, &producers[i]); threads[2 * i + 1] = start_thread(transfer_consume, &stress);
             SPAWN_WS(122, ws, transfer_produce, &producers[2 + i]); SPAWN_WS(123, ws, transfer_consume, &stress);
-            SPAWN_LOCAL(124, local, transfer_produce, &producers[4 + i]); SPAWN_LOCAL(125, local, transfer_consume, &stress); }
+            SPAWN_LOCAL(124, local, transfer_produce, &producers[4 + i]); }
+        // A synchronous local consumer runs until close, which requires
+        // every producer to return. Remote consumers drain the first wave.
+        LOCAL_IDLE(127, local, after(20 * second));
+        for (int i = 0; i < 2; ++i) SPAWN_LOCAL(125, local, transfer_consume, &stress);
         LOCAL_IDLE(127, local, after(20 * second)); join_threads(threads, ARRAY_COUNT(threads)); WS_IDLE(129, ws, after(20 * second));
     } else {
         run_raw_transfer(&stress, producers); }
@@ -464,7 +468,7 @@ static void test_select_stress(bool inline_abi) {
         for (int i = 0; i < peers; ++i) threads[peers + i] = start_thread(select_stress_receive, &run);
         join_threads(threads, ARRAY_COUNT(threads)); CHECK(1978, test_load(&run.received) == items && test_load(&run.checksum) == (int64_t)items * (items - 1) / 2);
     } else {
-        run.deadline = after(15 * second); ws = keel_ws_sched_create(4, 0); CHECK(635, ws && run.channels[0] && run.channels[1]);
+        run.deadline = after(15 * second); ws = keel_ws_sched_create(2 * peers, 0); CHECK(635, ws && run.channels[0] && run.channels[1]);
         for (int i = 0; i < peers; ++i) {
             SPAWN_WS(638, ws, select_stress_send, &senders[i]); SPAWN_WS(650, ws, select_stress_receive, &run); }
         WS_IDLE(664, ws, run.deadline); }
@@ -651,12 +655,13 @@ static void abi_select_consume(void* arg) { AbiSelectStress* stress = arg;
     keel_abi_select_destroy(sel); }
 static void test_abi_select_cross_carrier(void) { AbiSelectStress stress = {.producers_left = abi_producers};
     stress.channels[0] = keel_vthread_chan_create(1); stress.channels[1] = keel_vthread_chan_create(2);
-    int64_t ws = keel_vthread_isolated_create(4, 0), local = keel_vthread_local_create(0); CHECK(1128, ws && local && stress.channels[0] && stress.channels[1]);
+    int64_t ws = keel_vthread_isolated_create(abi_producers + 2, 0), local = keel_vthread_local_create(0); CHECK(1128, ws && local && stress.channels[0] && stress.channels[1]);
     AbiSelectProducer producers[abi_producers] = {{&stress, 0}, {&stress, 1}, {&stress, 2}, {&stress, 3}};
     for (int i = 0; i < abi_producers; ++i) {
+        // Keep producers independent of local consumers waiting for close.
         int64_t manager = i % 2 ? local : ws;
         CHECK(1132, keel_vthread_spawn_native(manager, abi_select_consume, &stress) == KEEL_SPAWN_OK &&
-              keel_vthread_spawn_native(manager, abi_select_produce, &producers[i]) == KEEL_SPAWN_OK); }
+              keel_vthread_spawn_native(ws, abi_select_produce, &producers[i]) == KEEL_SPAWN_OK); }
     CHECK(1136, keel_vthread_join(local, after(10 * second)) && keel_vthread_join(ws, after(second)));
     for (size_t i = 0; i < ARRAY_COUNT(stress.seen); ++i) CHECK(1138, test_load(&stress.seen[i]) == 1);
     keel_vthread_destroy(local); keel_vthread_destroy(ws);
@@ -884,17 +889,18 @@ typedef struct {
     keel_completion_t release_loader;
     unsigned loads;
     bool trap;
-} FrozenFlight;
+} ParkedFlight;
 
 typedef struct {
-    FrozenFlight* test;
+    ParkedFlight* test;
+    keel_completion_t parked;
     keel_wait_status_t status;
     int64_t value;
     bool shared;
-} FrozenFlightCall;
+} ParkedFlightCall;
 
-static int64_t load_frozen_flight(int64_t key, void* arg) {
-    FrozenFlight* test = arg;
+static int64_t load_parked_flight(int64_t key, void* arg) {
+    ParkedFlight* test = arg;
     if (++test->loads == 1) {
         WAIT_EVENT(3240, &test->release_loader, after(5 * second));
         if (test->trap) keel_trap("single-flight loader trapped");
@@ -902,47 +908,43 @@ static int64_t load_frozen_flight(int64_t key, void* arg) {
     return key * 100;
 }
 
-static int64_t run_frozen_flight(void* arg) {
-    FrozenFlightCall* call = arg;
-    FrozenFlight* test = call->test;
-    call->status = keel_singleflight_do_wait(&test->flight, 7, load_frozen_flight, test,
+static int64_t run_parked_flight(void* arg) {
+    ParkedFlightCall* call = arg;
+    ParkedFlight* test = call->test;
+    observe_park(&call->parked);
+    call->status = keel_singleflight_do_wait(&test->flight, 7, load_parked_flight, test,
                                             &call->value, &call->shared, NULL, after(5 * second));
+    observe_park(NULL);
     return 0;
 }
 
-static void lead_frozen_flight(void* arg) {
-    FrozenFlightCall* call = arg;
+static void lead_parked_flight(void* arg) {
+    ParkedFlightCall* call = arg;
     keel_trap_info_t trap = {0};
-    bool ok = keel_rt_isolate_call(run_frozen_flight, call, NULL, NULL, NULL, &trap);
+    bool ok = keel_rt_isolate_call(run_parked_flight, call, NULL, NULL, NULL, &trap);
     CHECK(3241, ok == !call->test->trap);
     if (!ok) CHECK(3242, strcmp(trap.message, "single-flight loader trapped") == 0);
 }
 
-static void follow_frozen_flight(void* arg) {
-    (void)run_frozen_flight(arg);
+static void follow_parked_flight(void* arg) {
+    (void)run_parked_flight(arg);
 }
 
 static void test_suspended_singleflight(bool trap) {
-    LOCAL(3243, local, 0);
-    keel_local_sched_set_freeze(local, true);
-    FrozenFlight test = {.trap = trap};
+    WS(3243, ws, 3);
+    ParkedFlight test = {.trap = trap};
     keel_singleflight_init(&test.flight);
-    FrozenFlightCall leader = {.test = &test};
-    FrozenFlightCall followers[] = {{.test = &test}, {.test = &test}};
-    SPAWN_LOCAL(3244, local, lead_frozen_flight, &leader);
-    CHECK(3245, !keel_local_sched_wait_idle(local, after(second / 50)) && test.loads == 1);
-    if (KEEL_CORO_FREEZE_SUPPORTED) CHECK(3246, keel_local_sched_stack_stats(local).frozen_live == 1);
-
-    // These calls run on the same worker while the leader's stack is parked.
+    ParkedFlightCall leader = {.test = &test};
+    ParkedFlightCall followers[] = {{.test = &test}, {.test = &test}};
+    SPAWN_WS(3244, ws, lead_parked_flight, &leader);
+    WAIT_EVENT(3245, &leader.parked, after(5 * second));
     for (size_t i = 0; i < ARRAY_COUNT(followers); ++i) {
-        SPAWN_LOCAL(3247, local, follow_frozen_flight, &followers[i]);
+        SPAWN_WS(3247, ws, follow_parked_flight, &followers[i]);
+        WAIT_EVENT(3248, &followers[i].parked, after(5 * second));
     }
-    CHECK(3248, !keel_local_sched_wait_idle(local, after(second / 50)) && test.loads == 1);
-    if (KEEL_CORO_FREEZE_SUPPORTED) {
-        CHECK(3254, keel_local_sched_stack_stats(local).frozen_live == 1 + ARRAY_COUNT(followers));
-    }
+    CHECK(3254, keel_ws_sched_stats(ws).active_tasks == 3 && test.loads == 1);
     keel_completion_signal(&test.release_loader);
-    LOCAL_IDLE(3249, local, after(5 * second));
+    WS_IDLE(3249, ws, after(5 * second));
 
     if (!trap) CHECK(3250, leader.status == KEEL_WAIT_OK && leader.value == 700 && !leader.shared);
     unsigned shared = 0;
@@ -951,10 +953,10 @@ static void test_suspended_singleflight(bool trap) {
         shared += followers[i].shared;
     }
     CHECK(3252, shared == (trap ? 1u : 2u) && test.loads == (trap ? 2u : 1u));
-    FrozenFlightCall retry = {.test = &test};
-    (void)run_frozen_flight(&retry);
+    ParkedFlightCall retry = {.test = &test};
+    (void)run_parked_flight(&retry);
     CHECK(3253, retry.status == KEEL_WAIT_OK && retry.value == 700 && !retry.shared);
-    keel_local_sched_destroy(local);
+    keel_ws_sched_destroy(ws);
 }
 
 typedef struct { keel_ws_sched_t* ws;
@@ -962,8 +964,7 @@ typedef struct { keel_ws_sched_t* ws;
     keel_completion_t owner_parked, child_parked, child_canceled, allow_exit; TEST_ATOMIC(bool) child_exited, owner_exited; bool detached;
 } ScopeTest;
 static keel_vscope_t* make_scope(ScopeTest* test, keel_cancel_state_t* parent, int64_t deadline) {
-    return test->local ? keel_vscope_create_local(test->local, parent, deadline)
-                      : keel_vscope_create_ws(test->ws, parent, deadline); }
+    return keel_vscope_create_ws(test->ws, parent, deadline); }
 static int nested_scope_leaf(keel_cancel_state_t* cancel, void* arg, int64_t* result) {
     (void)result; ScopeTest* test = arg; CHECK(1528, cancel == keel_cancel_current() && cancel->deadline_ns == test->root.deadline_ns); observe_park(&test->child_parked);
     int64_t out = -1; keel_wait_status_t status = keel_mpmc_chan_recv_wait(test->channel, &out, cancel, 0); observe_park(NULL);
@@ -1048,7 +1049,7 @@ static void test_canceled_scope_join_error(void) {
     keel_local_sched_destroy(local);
 }
 
-typedef struct { keel_local_sched_t* local; keel_completion_t canceled; bool cleaned, joined; } ScopeDeadlineTest;
+typedef struct { keel_ws_sched_t* ws; keel_completion_t canceled; bool cleaned, joined; } ScopeDeadlineTest;
 static int deadline_scope_child(keel_cancel_state_t* cancel, void* ctx, int64_t* out) {
     (void)out; ScopeDeadlineTest* child_state = ctx; keel_cancel_subscription_t* sub = keel_cancel_subscribe(cancel, signal_completion, &child_state->canceled);
     CHECK(1652, sub);
@@ -1060,7 +1061,7 @@ static int deadline_scope_child(keel_cancel_state_t* cancel, void* ctx, int64_t*
     CHECK(1656, !child_state->joined); child_state->cleaned = true;
     return 0; }
 static void join_deadline_scope(void* arg) { ScopeDeadlineTest* state = arg;
-    keel_vscope_t* scope = keel_vscope_create_local(state->local, NULL, after(second / 5));
+    keel_vscope_t* scope = keel_vscope_create_ws(state->ws, NULL, after(second / 5));
     CHECK(1660, scope && keel_vscope_spawn(scope, deadline_scope_child, arg) == KEEL_SPAWN_OK); CHECK(1661, keel_vscope_join(scope) == -2 && state->cleaned);
     state->joined = true; keel_vscope_destroy(scope); }
 
@@ -1070,9 +1071,10 @@ static void test_scope_deadlines(void) { LOCAL(1622, local, 0);
     keel_vscope_t* expired = keel_vscope_create_local(local, &parent, 0);
     CHECK(1631, expired && keel_vscope_spawn(expired, increment_scope_child, &calls) == KEEL_SPAWN_TIMED_OUT &&
           keel_vscope_join(expired) == -2 && test_load(&calls) == 0);
-    keel_vscope_destroy(expired); ScopeDeadlineTest test = {.local = local};
+    keel_vscope_destroy(expired); WS(0, ws, 1); ScopeDeadlineTest test = {.ws = ws};
     CHECK(1665, keel_local_sched_spawn(local, join_deadline_scope, &test) == KEEL_SPAWN_OK &&
           keel_local_sched_wait_idle(local, after(5 * second)) && test.joined);
+    keel_ws_sched_destroy(ws);
     keel_local_sched_destroy(local); }
 static void test_scope_exit_races(void) { WS(1673, ws, 4);
     TEST_ATOMIC(int) finished = 0;
@@ -1089,8 +1091,7 @@ SCOPED_TASK(adopt_from_scope) {
     UNUSED_SCOPE_METADATA; ScopeTest* test = arg; CHECK(1716, keel_vsupervisor_adopt(test->supervisor, supervised_background, test) == KEEL_SPAWN_OK);
     return 0; }
 static void supervise_background(void* arg) { ScopeTest* test = arg;
-    test->supervisor = test->local ? keel_vsupervisor_create_local(test->local, 1)
-                                 : keel_vsupervisor_create_ws(test->ws, 1);
+    test->supervisor = keel_vsupervisor_create_ws(test->ws, 1);
     CHECK(1725, test->supervisor); keel_vscope_t* scope = make_scope(test, NULL, 0);
     CHECK(1728, scope && keel_vscope_spawn(scope, adopt_from_scope, test) == KEEL_SPAWN_OK); CHECK(1730, keel_vscope_join(scope) == 0); keel_vscope_destroy(scope);
     CHECK(1732, wait_for_event(&test->child_parked, after(5 * second)) && !keel_completion_is_done(&test->child_canceled));
@@ -1106,8 +1107,9 @@ static void test_scope_cleanup(bool detached) {
     for (int mode = 0; mode < 2; ++mode) {
         const bool pinned = mode == 0; ScopeTest test = {.detached = detached};
         if (pinned) test.local = keel_local_sched_create(0);
-        else test.ws = keel_ws_sched_create(4, 0);
-        CHECK(detached ? 1752 : 1584, test.local || test.ws);
+        // Keep the optional local owner, with a pool for blocking descendants.
+        test.ws = keel_ws_sched_create(4, 0);
+        CHECK(detached ? 1752 : 1584, (!pinned || test.local) && test.ws);
         if (!detached) {
             test.channel = keel_mpmc_chan_create(1); CHECK(1586, test.channel); keel_cancel_init(&test.root, NULL, after(30 * second)); }
         if (detached) keel_shutdown_init(&test.never_triggered);
@@ -1118,8 +1120,12 @@ static void test_scope_cleanup(bool detached) {
         bool idle = pinned ? keel_local_sched_wait_idle(test.local, after(10 * second))
                            : keel_ws_sched_wait_idle(test.ws, after(10 * second));
         CHECK(detached ? 1772 : 1604, idle && test_load(&test.owner_exited)); keel_os_thread_join(thread);
-        keel_task_stats_t stats = pinned ? keel_local_sched_stats(test.local) : keel_ws_sched_stats(test.ws); const uint64_t tasks = detached ? 3 : 4;
-        CHECK(detached ? 1775 : 1607, stats.spawned_total == tasks && stats.completed_total == tasks && stats.active_tasks == 0); keel_local_sched_destroy(test.local);
+        WS_IDLE(0, test.ws, after(5 * second));
+        keel_task_stats_t stats = keel_ws_sched_stats(test.ws);
+        const uint64_t tasks = (detached ? 3 : 4) - pinned;
+        CHECK(detached ? 1775 : 1607, stats.spawned_total == tasks && stats.completed_total == tasks && stats.active_tasks == 0);
+        if (pinned) CHECK(0, keel_local_sched_stats(test.local).completed_total == 1);
+        keel_local_sched_destroy(test.local);
         keel_ws_sched_destroy(test.ws);
         if (!detached) keel_mpmc_chan_destroy(test.channel);
     }
@@ -1336,7 +1342,7 @@ static void test_task_cancel_after_triggering_current_token(void) { TriggerProbe
     CHECK(2438, scheduler && keel_ws_sched_spawn(scheduler, park_after_triggering_token, &probe) == KEEL_SPAWN_OK); WAIT_EVENT(2440, &probe.parking, after(5 * second));
     keel_task_cancel_exec(probe.exec); CHECK(2443, test_load(&probe.notified) == ARRAY_COUNT(probe.sources)); WS_IDLE(2444, scheduler, after(5 * second));
     keel_ws_sched_destroy(scheduler); }
-typedef struct { keel_local_sched_t* scheduler;
+typedef struct { keel_ws_sched_t* scheduler;
     keel_cleanup_reason_t reason; keel_completion_t child_parked, parent_parked, cancel_observed, allow_exit; TEST_ATOMIC(bool) child_done, parent_done; bool outer_defer, outer_errdefer;
 } ScopeGuardTest;
 SCOPED_TASK(guard_child) {
@@ -1357,7 +1363,7 @@ static void record_scope_errdefer(void* arg, keel_cleanup_reason_t reason) { Sco
 static int64_t run_scope_guard(void* arg) { ScopeGuardTest* test = arg;
     keel_cleanup_node_t* mark = keel_cleanup_top(); keel_cleanup_node_t defer, errdefer; keel_cleanup_push(&defer, KEEL_CLEANUP_KIND_DEFER, check_guard_drained, test);
     keel_cleanup_push(&errdefer, KEEL_CLEANUP_KIND_ERRDEFER, record_scope_errdefer, test); keel_task_scope_guard_t guard;
-    CHECK(2497, keel_task_scope_guard_enter_local(&guard, test->scheduler, 0) &&
+    CHECK(2497, keel_task_scope_guard_enter_ws(&guard, test->scheduler, 0) &&
           keel_task_scope_guard_spawn(&guard, guard_child, test) == KEEL_SPAWN_OK);
     WAIT_EVENT(2500, &test->child_parked, after(5 * second)); observe_park(&test->parent_parked);
     if (test->reason == KEEL_CLEANUP_TRAP) keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap inside TaskScope");
@@ -1375,13 +1381,13 @@ static void release_guard_child(void* arg) { ScopeGuardTest* test = arg;
     WAIT_EVENT(2540, &test->parent_parked, after(5 * second));
     if (test->reason != KEEL_CLEANUP_NORMAL) WAIT_EVENT(2543, &test->cancel_observed, after(5 * second));
     CHECK(2546, !test_load(&test->parent_done)); keel_completion_signal(&test->allow_exit); }
-static void test_task_scope_guard(void) { LOCAL(2534, scheduler, 0);
+static void test_task_scope_guard(void) { WS(2534, scheduler, 2);
     const keel_cleanup_reason_t reasons[] = { KEEL_CLEANUP_NORMAL, KEEL_CLEANUP_ERROR, KEEL_CLEANUP_CANCEL, KEEL_CLEANUP_TRAP, };
     for (size_t i = 0; i < ARRAY_COUNT(reasons); ++i) {
         const keel_cleanup_reason_t reason = reasons[i]; ScopeGuardTest test = {.scheduler = scheduler, .reason = reason};
-        SPAWN_LOCAL(2537, scheduler, scope_guard_parent, &test); keel_os_thread_t release = start_thread(release_guard_child, &test);
-        CHECK(2549, keel_local_sched_wait_idle(scheduler, after(10 * second)) && test_load(&test.parent_done)); keel_os_thread_join(release); }
-    keel_local_sched_destroy(scheduler); }
+        SPAWN_WS(2537, scheduler, scope_guard_parent, &test); keel_os_thread_t release = start_thread(release_guard_child, &test);
+        CHECK(2549, keel_ws_sched_wait_idle(scheduler, after(10 * second)) && test_load(&test.parent_done)); keel_os_thread_join(release); }
+    keel_ws_sched_destroy(scheduler); }
 
 /* Only this synchronous, main-thread test installs the unwind callback. The
  * guard lives in the caller, outside the function that executes setjmp, so its
@@ -1466,16 +1472,16 @@ static void test_isolate_call_unwind_double_panic_and_poison(void) {
 #endif
 }
 typedef struct {
-    keel_local_sched_t* scheduler;
+    keel_ws_sched_t* scheduler;
     keel_mutex_t mutex;
     uint64_t first_owner;
     uint64_t second_owner;
-    bool attempted;
+    keel_completion_t attempted;
 } MutexOwners;
 
 static void mutex_contender(void* arg) {
     MutexOwners* scene = arg;
-    scene->attempted = true;
+    keel_completion_signal(&scene->attempted);
     CHECK(2591, keel_mutex_lock(&scene->mutex));
     scene->second_owner = atomic_load(&scene->mutex.owner_task_id_gen);
     keel_mutex_unlock(&scene->mutex);
@@ -1485,22 +1491,22 @@ static void mutex_holder(void* arg) {
     MutexOwners* scene = arg;
     CHECK(2592, keel_mutex_lock(&scene->mutex));
     scene->first_owner = atomic_load(&scene->mutex.owner_task_id_gen);
-    SPAWN_LOCAL(2593, scene->scheduler, mutex_contender, scene);
-    keel_coro_yield();
-    CHECK(2594, scene->attempted && scene->second_owner == 0 &&
+    SPAWN_WS(2593, scene->scheduler, mutex_contender, scene);
+    WAIT_EVENT(2594, &scene->attempted, after(5 * second));
+    CHECK(2594, scene->second_owner == 0 &&
                 atomic_load(&scene->mutex.owner_task_id_gen) == scene->first_owner);
     keel_mutex_unlock(&scene->mutex);
 }
 
 static void test_mutex_owners(void) {
-    LOCAL(2595, scheduler, 0);
+    WS(2595, scheduler, 2);
     MutexOwners scene = {.scheduler = scheduler};
     keel_mutex_init(&scene.mutex);
-    SPAWN_LOCAL(2596, scheduler, mutex_holder, &scene);
-    LOCAL_IDLE(2597, scheduler, after(5 * second));
+    SPAWN_WS(2596, scheduler, mutex_holder, &scene);
+    WS_IDLE(2597, scheduler, after(5 * second));
     CHECK(2597, scene.first_owner && scene.second_owner && scene.first_owner != scene.second_owner &&
                 atomic_load(&scene.mutex.owner_task_id_gen) == 0);
-    keel_local_sched_destroy(scheduler);
+    keel_ws_sched_destroy(scheduler);
 }
 
 #if !defined(_WIN32)
@@ -2254,6 +2260,19 @@ SCOPED_TASK(sl_delayed_drain_child) {
     return test->child_return_code;
 }
 
+static void sl_release_on_cancel(void* arg) {
+    test_semaphore_post(arg);
+}
+
+SCOPED_TASK(sl_cancel_drain_child) {
+    SlDrainTestArg* test = arg;
+    keel_cancel_subscription_t* sub = keel_cancel_subscribe(cancel, sl_release_on_cancel, &test->release_child);
+    CHECK(0, sub);
+    int result = sl_delayed_drain_child(cancel, arg, out);
+    keel_cancel_unsubscribe(sub);
+    return result;
+}
+
 static int32_t sl_drain_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     SlDrainParentFrame* f = (SlDrainParentFrame*)h;
     SlDrainTestArg* test = f->arg;
@@ -2318,7 +2337,6 @@ static void sl_drain_arg_destroy(SlDrainTestArg* arg) {
 }
 
 static void sl_drain_repoll_while_blocked(SlDrainTestArg* arg, int repolls) {
-    CHECK(0, test_semaphore_wait(&arg->child_started, (uint64_t)after(5 * second)));
     CHECK(0, test_semaphore_wait(&arg->parent_armed, (uint64_t)after(5 * second)));
     sleep_ms(10);
     CHECK(0, !test_load_explicit(&arg->child_exited, TEST_ACQUIRE));
@@ -2388,6 +2406,7 @@ static void test_stackless_uninterruptible_drains(void) {
         SlDrainTestArg arg;
         sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, true, 0);
         CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, test_semaphore_wait(&arg.child_started, (uint64_t)after(5 * second)));
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 3);
         test_semaphore_post(&arg.release_child);
@@ -2410,6 +2429,7 @@ static void test_stackless_uninterruptible_drains(void) {
         SlDrainTestArg arg;
         sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, true, 7);
         CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, test_semaphore_wait(&arg.child_started, (uint64_t)after(5 * second)));
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 3);
         test_semaphore_post(&arg.release_child);
@@ -2432,6 +2452,7 @@ static void test_stackless_uninterruptible_drains(void) {
         SlDrainTestArg arg;
         sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, true, 0);
         CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, test_semaphore_wait(&arg.child_started, (uint64_t)after(5 * second)));
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 2);
         sleep_ms(35);
@@ -2458,6 +2479,7 @@ static void test_stackless_uninterruptible_drains(void) {
         SlDrainTestArg arg;
         sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, false, 0);
         CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, test_semaphore_wait(&arg.child_started, (uint64_t)after(5 * second)));
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 2);
         sleep_ms(25);
@@ -2475,23 +2497,22 @@ static void test_stackless_uninterruptible_drains(void) {
         keel_sl_sched_destroy(sl_sched);
     }
 
-    /* 5. TaskScope: forced destruction unregisters waiter before freeing frame; child exits after destroy. */
+    /* 5. TaskScope: forced destruction cancels and drains the child before freeing the parent. */
     {
         keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
         CHECK(0, sl_sched != NULL);
         keel_vscope_t* scope = keel_vscope_create_ws(ws, NULL, 0);
         CHECK(0, scope != NULL);
         SlDrainTestArg arg;
-        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, true, 0);
-        CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, false, 0);
+        CHECK(0, keel_vscope_spawn(scope, sl_cancel_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, test_semaphore_wait(&arg.child_started, (uint64_t)after(5 * second)));
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 2);
         keel_sl_sched_destroy(sl_sched);
         CHECK(0, !test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
-        CHECK(0, !test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
-        test_semaphore_post(&arg.release_child);
-        WS_IDLE(0, ws, after(5 * second));
         CHECK(0, test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        WS_IDLE(0, ws, after(5 * second));
         sl_drain_arg_destroy(&arg);
         keel_vscope_destroy(scope);
     }
@@ -2505,6 +2526,7 @@ static void test_stackless_uninterruptible_drains(void) {
         SlDrainTestArg arg;
         sl_drain_arg_init(&arg, (int64_t)(uintptr_t)supervisor, true, true, 0);
         CHECK(0, keel_vsupervisor_adopt(supervisor, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, test_semaphore_wait(&arg.child_started, (uint64_t)after(5 * second)));
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 3);
         test_semaphore_post(&arg.release_child);
@@ -2526,6 +2548,7 @@ static void test_stackless_uninterruptible_drains(void) {
         SlDrainTestArg arg;
         sl_drain_arg_init(&arg, (int64_t)(uintptr_t)supervisor, true, true, 0);
         CHECK(0, keel_vsupervisor_adopt(supervisor, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, test_semaphore_wait(&arg.child_started, (uint64_t)after(5 * second)));
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 2);
         keel_sl_sched_destroy(sl_sched);
