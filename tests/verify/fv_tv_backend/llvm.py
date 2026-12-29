@@ -35,7 +35,7 @@ def prove(label, violation):
 
 def functions(ir):
     return {name: (args, body) for name, args, body in re.findall(
-        r"^define .*?@kova_fn_(\w+)\((.*?)\).*? \{\n([\s\S]*?)^\}", ir, re.M)}
+        r"^define .*?@kova_fn_(?:stage1_fv_backend__)?(\w+)\((.*?)\).*? \{\n([\s\S]*?)^\}", ir, re.M)}
 
 
 def overflow_pair(op, a, b, signed):

@@ -34,7 +34,7 @@ def functions(obj):
             "<IIIhHBB", obj, table + index * 18)
         if section == 1 and kind == 0x20 and zero == 0:
             name = obj[strings + offset:].split(b"\0", 1)[0].decode("utf-8")
-            symbols.append((addr, name.removeprefix("kova_fn_")))
+            symbols.append((addr, name.removeprefix("kova_fn_stage1_fv_backend__")))
         index += 1 + aux
     symbols.sort()
     ends = [addr for addr, _ in symbols[1:]] + [size]
