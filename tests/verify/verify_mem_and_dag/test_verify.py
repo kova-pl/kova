@@ -166,6 +166,21 @@ pub fn other() -> i64 { return broken() }
 """)
         self.assert_proved(self.verify(target), "identity")
 
+    def test_standalone_main_follows_explicit_helper_imports(self):
+        target = self.write("entry.kova", """package main
+import helper.{answer}
+@ensures(res => res == 42)
+pub fn read_answer() -> i64 { return answer() }
+""")
+        self.write("helper.kova", """package main
+import values.{ANSWER}
+@pure @no_suspend
+pub fn answer() -> i64 { return ANSWER }
+""")
+        self.write("values.kova", "package main\npub const ANSWER: i64 = 42\n")
+        self.write("unrelated.kova", "package main\nimport std.missing_sibling_module.{broken}\n")
+        self.assert_proved(self.verify(target), "read_answer")
+
     def test_fn_selects_inductive_proof_and_replays_receipt(self):
         target = self.write("loops.kova", """package loops
 @requires(n >= 0 && n <= 10)
