@@ -409,7 +409,8 @@ impl AdmissionMgr {
         assert_msg(cfg.max_limit >= cfg.min_limit, "AdmissionMgr adaptive max_limit below min_limit")
         assert_msg(cfg.initial_limit >= cfg.min_limit && cfg.initial_limit <= cfg.max_limit,
             "AdmissionMgr adaptive initial_limit out of range")
-        assert_msg(cfg.backoff_den > 0, "AdmissionMgr adaptive backoff denominator is zero")
+        assert_msg(cfg.backoff_num > 0 && cfg.backoff_den > 0 && cfg.backoff_num <= cfg.backoff_den,
+            "AdmissionMgr adaptive backoff must be in (0, 1]")
         let policy = AdmissionPolicy {
             max_inflight: builtin.lossy_to[i64](if cfg.mode == AdmissionMode.Fixed { cfg.initial_limit } else { cfg.max_limit }),
             soft_queue_depth: 0,
@@ -530,17 +531,13 @@ impl AdmissionMgr {
         let backoff_den = state.adaptive_backoff_den
         let window = state.adaptive_sample_window
         let target = state.adaptive_target_rtt_us
-        let over_target = target > 0 && sample.rtt_us > target * 2
+        let over_target = target > 0 && sample.rtt_us > target && sample.rtt_us - target > target
         if sample.dropped || over_target {
-            let scaled = builtin.lossy_to[i64](current) * builtin.lossy_to[i64](backoff_num)
-            let reduced = scaled / builtin.lossy_to[i64](backoff_den)
-            current = if reduced < builtin.lossy_to[i64](min_limit) {
-                min_limit
-            } else if reduced > builtin.lossy_to[i64](max_limit) {
-                max_limit
-            } else {
-                builtin.lossy_to[u32](reduced)
-            }
+            // The product of two u32 values fits in u64. The validated ratio
+            // guarantees the quotient cannot exceed current.
+            let scaled = builtin.to[u64](current) * builtin.to[u64](backoff_num)
+            let reduced = builtin.lossy_to[u32](scaled / builtin.to[u64](backoff_den))
+            current = if reduced < min_limit { min_limit } else { reduced }
             samples = 0
         } else {
             samples += 1
