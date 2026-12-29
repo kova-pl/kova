@@ -5,7 +5,7 @@ package kova_stage1
 import driver_check
 import driver_cli
 import driver_fmt.{driver_format_diff}
-import host_platform.{driver_tool_read, driver_tool_write}
+import host_platform.{driver_tool_read, driver_tool_replace, driver_tool_snapshot, driver_tool_snapshot_drop}
 import kova_fix_rules
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
@@ -18,6 +18,7 @@ struct FixFile {
     path: String,
     before: String,
     after: String,
+    snapshot: usize,
     deferred: String
 }
 
@@ -78,7 +79,7 @@ fn fix_key(edit: FixSuggestion, shift: i64) -> String {
     return edit.code + "@" + i64_text(edit.start_byte + shift) + ";"
 }
 
-fn fix_plan(path: String, include_semantic: bool, mut json: JsonBuilder, as_json: bool) -> Result[FixFile, String] {
+fn fix_plan(path: String, snapshot: usize, include_semantic: bool, mut json: JsonBuilder, as_json: bool) -> Result[FixFile, String] {
     let source = driver_tool_read(path)?
     let outcome = fix_check(path)?
     defer driver_check_outcome_destroy(outcome)
@@ -100,20 +101,24 @@ fn fix_plan(path: String, include_semantic: bool, mut json: JsonBuilder, as_json
         pos = edit.end_byte
     }
     let after = text + str_slice(source, pos, str_len(source))
-    return Ok(FixFile { path: path, before: source, after: after, deferred: deferred })
+    return Ok(FixFile { path: path, snapshot: snapshot, before: source, after: after, deferred: deferred })
 }
 
-// Atomic rename per file. On a failed batch restore every published file
-// still holding our edit, never overwriting a concurrent editor's changes.
+fn fix_write_error(path: String, status: i32) -> String {
+    if status == 9 { return "concurrent change in " + path }
+    if status == 15 { return "atomic exchange unavailable for " + path }
+    if status < 0 { return "cannot finish publication of " + path }
+    return "cannot replace " + path + " (check for a displaced version in .keel-* beside the source)"
+}
+
+// Rollback uses the same compare-and-exchange as publication.
 fn fix_rollback(files: DomainVec[FixFile], count: i64, reason: String) -> String {
     let mut error = reason
     for i in 0..count {
         let file = files.index_get(i)
         if file.before == file.after { continue }
-        let current = driver_tool_read(file.path) catch { error += "\ncannot read " + file.path; continue }
-        if current == file.before { continue }
-        if current != file.after { error += "\nconcurrent change in " + file.path; continue }
-        driver_tool_write(file.path, file.before) catch failure { error += "\n" + failure }
+        let status = driver_tool_replace(file.path, file.snapshot, file.after, file.before)
+        if status != 0 { error += "\nrollback: " + fix_write_error(file.path, status) }
     }
     return error
 }
@@ -142,15 +147,17 @@ fn fix_rechecked(file: FixFile, outcome: DriverCheckOutcome, allow_semantic: boo
 fn fix_publish(files: DomainVec[FixFile], allow_semantic: bool) -> Result[void, String] {
     for i in 0..files.len() {
         let file = files.index_get(i)
-        let current = driver_tool_read(file.path) catch failure { return Err(fix_rollback(files, i, failure)) }
-        if current != file.before { return Err(fix_rollback(files, i, "source changed in " + file.path)) }
-        if file.before == file.after { continue }
-        // A failed parent-directory sync can be reported after rename.
-        driver_tool_write(file.path, file.after) catch failure { return Err(fix_rollback(files, i + 1, failure)) }
+        let status = driver_tool_replace(file.path, file.snapshot, file.before, file.after)
+        if status != 0 {
+            let count = if status < 0 { i + 1 } else { i }
+            return Err(fix_rollback(files, count, fix_write_error(file.path, status)))
+        }
     }
     for file in files {
         let outcome = fix_check(file.path) catch failure { return Err(fix_rollback(files, files.len(), failure)) }
         defer driver_check_outcome_destroy(outcome)
+        let status = driver_tool_replace(file.path, file.snapshot, file.after, file.after)
+        if status != 0 { return Err(fix_rollback(files, files.len(), fix_write_error(file.path, status))) }
         if !fix_rechecked(file, outcome, allow_semantic) {
             return Err(fix_rollback(files, files.len(), "errors remain in " + file.path + ", batch rejected"))
         }
@@ -162,13 +169,20 @@ fn fix_run(inputs: DomainVec[String], apply: bool, allow_semantic: bool, as_json
     let sources = driver_discover_sources(inputs)?
     defer driver_sources_destroy(sources)
     let files = DomainVec[FixFile].new()
-    defer files.drop()
+    defer {
+        for file in files { driver_tool_snapshot_drop(file.snapshot) }
+        files.drop()
+    }
     let mut json = JsonBuilder.create()
     defer json.close()
     if as_json { json.begin_array() }
     let mut output = ""
     for path in sources.files {
-        let file = fix_plan(path, !apply || allow_semantic, mut json, as_json)?
+        let snapshot = driver_tool_snapshot(path)?
+        let file = fix_plan(path, snapshot, !apply || allow_semantic, mut json, as_json) catch failure {
+            driver_tool_snapshot_drop(snapshot)
+            return Err(failure)
+        }
         files.push(file)
         if !as_json {
             if file.deferred != "" && !allow_semantic {

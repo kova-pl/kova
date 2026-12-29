@@ -253,6 +253,18 @@ const char *keel_fs_os_read_dir(int64_t fs, const char *path) {
     free(names);
     return result ? result : "";
 }
+/* The private bootstrap compiler never runs source migrations. */
+uintptr_t keel_fs_os_snapshot(int64_t fs, const char *path) {
+    (void)fs; (void)path;
+    return 0;
+}
+void keel_fs_os_snapshot_drop(uintptr_t snapshot) { (void)snapshot; }
+int32_t keel_fs_os_replace_checked(int64_t fs, const char *path, uintptr_t snapshot,
+                                   const char *expected, const char *replacement) {
+    (void)fs; (void)path; (void)snapshot; (void)expected; (void)replacement;
+    return PAL_FS_UNSUPPORTED;
+}
+
 int64_t keel_fs_os_rename(int64_t fs, const char *from, const char *to) {
     (void)fs; (void)from; (void)to; return KEEL_IO_CLOSED;
 }

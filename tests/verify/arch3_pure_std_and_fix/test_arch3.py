@@ -148,6 +148,44 @@ fn first(items: []Item) -> Item {
             ".clone()",
         )
 
+    def fault_env(self, root):
+        shim = root / "fault.so"
+        mac = sys.platform == "darwin"
+        subprocess.run(["cc", "-dynamiclib" if mac else "-shared", "-fPIC",
+                        Path(__file__).with_name("fix_fault.c"), "-o", shim,
+                        *([] if mac else ["-ldl"])], check=True, timeout=240)
+        env = os.environ.copy()
+        env["DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD"] = str(shim)
+        env["FIX_TEST_DIR"] = str(root)
+        return env
+
+    @unittest.skipUnless(sys.platform == "darwin", "interposes renameatx_np")
+    def test_racing_save_at_exchange(self):
+        for swap in (1, 2):
+            with self.subTest(swap=swap), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                path = root / "sample.kova"
+                path.write_text("pub fn add(n: i64) -> i64 { n = n + 1; return n }\n",
+                                encoding="utf-8", newline="\n")
+                editor = root / "editor-save"
+                editor.write_text("// concurrent save\n", encoding="utf-8", newline="\n")
+                saved = editor.stat()
+                args = [KOVA, "fix", "--apply", path]
+                if swap == 2:
+                    bad = root / "uncertain.kova"
+                    bad.write_text("pub fn local() -> i64 { let n = 0; n = 1; return n }\n",
+                                   encoding="utf-8", newline="\n")
+                    args.append(bad)
+                env = self.fault_env(root)
+                env["FIX_TEST_SWAP"] = str(swap)
+                result = subprocess.run(args, cwd=ROOT, env=env, capture_output=True,
+                                        encoding="utf-8", timeout=240)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("concurrent change", result.stderr)
+                self.assertEqual(path.read_bytes(), b"// concurrent save\n")
+                self.assertEqual(path.stat().st_ino, saved.st_ino)
+                self.assertEqual(list(root.glob(".keel-*")), [])
+
     @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX fault injection")
     def test_parent_sync_failure_restores_current_file(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -156,14 +194,7 @@ fn first(items: []Item) -> Item {
             path.write_text("pub fn add(n: i64) -> i64 { n = n + 1; return n }\n",
                             encoding="utf-8", newline="\n")
             original = path.read_bytes()
-            shim = root / "fault.so"
-            mac = sys.platform == "darwin"
-            subprocess.run(["cc", "-dynamiclib" if mac else "-shared", "-fPIC",
-                            Path(__file__).with_name("fix_fault.c"), "-o", shim,
-                            *([] if mac else ["-ldl"])], check=True, timeout=240)
-            env = os.environ.copy()
-            env["DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD"] = str(shim)
-            env["FIX_TEST_DIR"] = str(root)
+            env = self.fault_env(root)
             result = subprocess.run([KOVA, "fix", "--apply", path], cwd=ROOT, env=env,
                                     capture_output=True, encoding="utf-8", timeout=240)
             self.assertEqual(result.returncode, 1, result.stderr)
