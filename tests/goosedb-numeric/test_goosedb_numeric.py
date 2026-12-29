@@ -28,6 +28,8 @@ import tempfile
 import time
 import unittest
 
+from run_test_env import environment as compatible_environment
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -62,15 +64,9 @@ def _env(cache: Path | None = None) -> dict[str, str]:
     env = dict(os.environ)
     if platform.system() == "Windows" and LLVM_SDK.is_dir():
         env["PATH"] = str(LLVM_SDK) + os.pathsep + env.get("PATH", "")
-    env["KOVA_STD_DIR"] = str(ROOT / "std")
-    env["KEEL_STD_DIR"] = str(ROOT / "std")
-    env["KOVA_SOURCE_ROOT"] = str(ROOT)
-    env["KEEL_SOURCE_ROOT"] = str(ROOT)
-    env["KOVA_INSTALLED_ROOT"] = str(ROOT)
+    env.update(compatible_environment(cache))
     env["KEEL_FRONTEND_CACHE"] = "0"
     env.pop("KOVA_MONO_MAX_SPECS", None)
-    if cache is not None:
-        env["KEEL_GLOBAL_CACHE_DIR"] = str(cache)
     return env
 
 
@@ -131,7 +127,7 @@ def _parse_bench_lines(text: str) -> list[dict]:
 def _target_triple(kova: Path) -> str:
     try:
         result = subprocess.run([str(kova), "print-link-args", "--json"],
-                                env=_env(), text=True, capture_output=True, timeout=60)
+                                env=_env(), text=True, encoding="utf-8", capture_output=True, timeout=60)
         if result.returncode == 0:
             return json.loads(result.stdout)["target"]
     except Exception:
@@ -159,13 +155,13 @@ class GooseDbNumericTest(unittest.TestCase):
     def _head() -> str:
         try:
             return subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ROOT),
-                                  text=True, capture_output=True, timeout=30).stdout.strip()
+                                  text=True, encoding="utf-8", capture_output=True, timeout=30).stdout.strip()
         except Exception:
             return "unknown"
 
     @classmethod
     def _version(cls) -> str:
-        result = subprocess.run([str(cls.kova), "--version"], text=True,
+        result = subprocess.run([str(cls.kova), "--version"], text=True, encoding="utf-8",
                                 capture_output=True, timeout=30)
         return (result.stdout + result.stderr).strip()
 
@@ -175,7 +171,7 @@ class GooseDbNumericTest(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run([str(self.kova), *args], cwd=str(ROOT), env=env,
-                              text=True, capture_output=True, encoding="utf8",
+                              text=True, capture_output=True, encoding="utf-8",
                               errors="replace", timeout=timeout)
 
     # ── corpus ───────────────────────────────────────────────────────────
@@ -243,7 +239,7 @@ class GooseDbNumericTest(unittest.TestCase):
         # (the counters are pure functions of the deterministic xorshift batch).
         first = self.run_kova("run", str(KERNEL), extra_env={"KOV_BENCH_BATCH_ROWS": "4096"})
         second = self.run_kova("run", str(KERNEL), extra_env={"KOV_BENCH_BATCH_ROWS": "4096"})
-        expected_count = json.loads(BASELINE_PATH.read_text(encoding="utf8"))["kernel"]["error_delta"]["row_count"]
+        expected_count = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))["kernel"]["error_delta"]["row_count"]
         for run in (first, second):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             counts = [line.strip() for line in run.stdout.splitlines() if line.strip().isdigit()]
@@ -280,7 +276,7 @@ class GooseDbNumericTest(unittest.TestCase):
         analysis = self.temp / "analysis.json"
         proc = self.run_kova("check", str(KERNEL), f"--emit-analysis={analysis}")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        document = json.loads(analysis.read_text(encoding="utf8"))
+        document = json.loads(analysis.read_text(encoding="utf-8"))
         synthetic = [s["link_name"] for s in document["symbols"]
                      if s.get("synthetic") and s.get("package") == "goosedb.numeric"]
         self.facts["r21"] = {
@@ -302,9 +298,9 @@ class GooseDbNumericTest(unittest.TestCase):
     def test_zz_baseline(self):
         actual = json.dumps(self.facts, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         if RECORD:
-            BASELINE_PATH.write_text(actual, encoding="utf8", newline="\n")
+            BASELINE_PATH.write_text(actual, encoding="utf-8", newline="\n")
             return
-        frozen = json.loads(BASELINE_PATH.read_text(encoding="utf8"))
+        frozen = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
         self.assertEqual(frozen["schema"], self.facts["schema"])
         self.assertEqual(frozen["corpus"], self.facts["corpus"])
         # Replay parameters are portable; the target triple is host-specific.
