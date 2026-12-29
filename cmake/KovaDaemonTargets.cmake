@@ -74,6 +74,7 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
     CONTENT "@_kova_std_index_sources@\n" @ONLY)
 add_custom_command(OUTPUT "${_kova_std_index}" "${_kova_std_index_files}"
     COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${_keel_stage1_exe}"
+        "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
         "${Python3_EXECUTABLE}" "${_kova_std_index_script}" --out "${_kova_std_index_dir}"
     DEPENDS "${_keel_stage1_exe}" "${_kova_std_index_script}" "${_kova_std_policy}" ${_kova_query_inputs}
         scripts/std_visibility.py compiler/driver_std.kova
