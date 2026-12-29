@@ -4,9 +4,10 @@ package stage1.pir.abi_consistency_gate
 
 import stage1.direct_common.direct_cbpir.{CbpirCursor, StructPhysicalField}
 import stage1.direct_common.direct_types.{DirectError}
+import stage1.pir.cbpir_cgu.{cgu_is_prunable_local}
 import stage1.pir.cbpir_format.{
     CbpirFuncDecl, CbpirInst, CbpirPod, CbpirType, CBPIR_NONE, cbpir_section_stride,
-    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
+    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_MULTIVERSION,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_RUNTIME, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR,
     CBPIR_FIELDF_BORROW_LARGE, CBPIR_FIELDF_BORROW_REF, CBPIR_FIELDF_SCOPED_MUT,
@@ -337,7 +338,21 @@ fn record(table: DomainMap[String, String], name: String, fp: String) -> Result[
     return Ok(void)
 }
 
+fn internal_linkage(s: AbiScan, f: CbpirFuncDecl, name: String) -> bool {
+    if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { return false }
+    if s.opts.export_only && !s.opts.package_object { return true }
+    if (f.flags & CBPIR_FN_ALWAYSINLINE) != 0 && (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_WEAK_ODR)) == 0 {
+        return true
+    }
+    // The raw cursor retains the wire shared-mono bit in the effect mask.
+    if (f.effect_mask >> 63) != 0 || !cgu_is_prunable_local(f.flags, f.export_sym, name) { return false }
+    return !s.names.contains(name + "$sl_init") && !s.names.contains(name + "$sl_vinit") &&
+        !s.names.contains(name + "$sl_sync_thunk") && !s.names.contains(name + "$sl_raw_init")
+}
+
 fn verify(s: AbiScan, table: DomainMap[String, String]) -> Result[void, DirectError] {
+    let local = DomainMap[String, String].with_capacity(s.ir.func_count + 1)
+    defer local.drop()
     collect_facts(s)?
     for i in 0..s.ir.func_count {
         let f = s.ir.func_row(i)?
@@ -346,9 +361,14 @@ fn verify(s: AbiScan, table: DomainMap[String, String]) -> Result[void, DirectEr
         if (f.flags & CBPIR_FN_EXTERN) != 0 &&
            (starts_with(name, "$scoped_mut.address.") || starts_with(name, "$ffi.slice_ptr.")) { continue }
         let link = link_name(s.ir, f)?
-        record(table, link, signature(s, i, f, name, false)?)?
+        let fp = signature(s, i, f, name, false)?
+        record(local, link, fp)?
+        if !internal_linkage(s, f, name) { record(table, link, fp)? }
         if f.export_sym != CBPIR_NONE {
-            record(table, s.ir.sym_str(f.export_sym)?, signature(s, i, f, name, true)?)?
+            let alias = s.ir.sym_str(f.export_sym)?
+            let exported = signature(s, i, f, name, true)?
+            record(local, alias, exported)?
+            record(table, alias, exported)?
         }
     }
     return Ok(void)

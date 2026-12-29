@@ -75,6 +75,24 @@ fn main() -> i64 { return step0(52) }
                                     log[-3000:])
             self.assertEqual(subprocess.run([self.exe], timeout=240).returncode, expected)
 
+    def test_cross_package_cached_export(self):
+        (self.work / "provider.kova").write_text(
+            'package provider\npub fn anchor() -> i64 { return 0 }\n'
+            '@export("abi_probe")\nfn provide(x: i64) -> i64 { return x }\n',
+            encoding="utf-8", newline="\n")
+        src = self.work / "caller.kova"
+        for ty in ("i64", "i32"):
+            src.write_text('import provider.{anchor}\n'
+                           f'extern "C" fn abi_probe(x: {ty}) -> i64\n'
+                           'fn main() -> i64 { return anchor() + unsafe { abi_probe(0) } }\n',
+                           encoding="utf-8", newline="\n")
+            log = self.invoke(KOVA, "build", src, "--release", "-o", self.exe, success=ty == "i64")
+            if ty == "i64":
+                self.invoke(self.exe)
+                self.exe.unlink()
+        self.assertRegex(log, r"abi_consistency_gate.*abi_probe.*caller fingerprint.*callee fingerprint")
+        self.assertFalse(self.exe.exists())
+
     def test_reject_before_emission(self):
         src = self.fixture("collision.kova")
         obj = self.work / "probe.o"

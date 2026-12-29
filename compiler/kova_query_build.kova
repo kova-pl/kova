@@ -72,6 +72,7 @@ import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasSto
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_pco_apply_blob}
 import stage1.pir.pco_verified_facts.{PCO_HIR_CONTRACT_LOOP_INVARIANT, PcoElideStats, PcoVerifiedFacts, pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
+import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
     cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_is_local_inline, cbpir_partition_view, cbpir_partition_cgus_filtered,
@@ -3182,9 +3183,19 @@ fn qbuild_exec_shard_tasks_parallel(cfg: QbuildBackendConfig, tasks: DomainVec[Q
     return Ok(void)
 }
 
+fn qbuild_check_abi(table: DomainMap[String, String], cfg: QbuildBackendConfig,
+                    blob: DomainBytes, entry: bool, sharded: bool) -> Result[void, String] {
+    return abi_consistency_gate(table, lil_bytes_addr(blob), blob.len(), AbiOptions {
+        target: qbuild_resolve_direct_triple(cfg.target_triple), optimized: cfg.opt_level > 0,
+        shared: cfg.shared, sharded: sharded, export_only: cfg.export_only, package_object: !entry
+    })
+}
+
 fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: QbuildBackendConfig,
                                  qdb_cache_dir: String, is_test_cmd: bool, base: QbuildStaticBase, packages: DomainVec[QbuildWasmPackage],
                                  out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+    let fingerprints = DomainMap[String, String].create()
+    defer fingerprints.drop()
     let pkgs = DomainVec[QbuildPrunedPkg].new()
     pkgs.reserve(graph.topo_order.len())
     defer {
@@ -3270,6 +3281,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         if let Some(pack) = base.packs.get(pkg.pkg_name) {
             if pkg.is_entry { return Err("Wasm entry cannot be supplied by a static manifest") }
             if reach.pkg_live.index_get(pi) {
+                qbuild_check_abi(fingerprints, cfg, pkg.blob, false, false)?
                 qbuild_static_symbols(pkg.blob, pack.id, base.providers)?
                 packages.push(QbuildWasmPackage { pid: pkg.pid, start: all_paths.len(), end: all_paths.len() })
             }
@@ -3298,6 +3310,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let split = (pkg.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 &&
             qbuild_batch_monos(pkg.blob, shards, owners)?
         let shard_count = shards.len()
+        qbuild_check_abi(fingerprints, cfg, pkg.blob, pkg.is_entry, shard_count > 1 || is_pruned || split)?
         let mut si: i64 = 0
         while si < shard_count {
             let sh = shards.index_get(si)
@@ -3366,6 +3379,8 @@ struct QbuildWasmPackage { pid: u32, start: i64, end: i64 }
 fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport, library_object: bool,
                               cfg: QbuildBackendConfig, qdb_cache_dir: String, packages: DomainVec[QbuildWasmPackage],
                               out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+    let fingerprints = DomainMap[String, String].create()
+    defer fingerprints.drop()
     let dispatch = DomainVec[DispatchSymbol].new()
     defer dispatch.drop()
     let mut extra_hits: i64 = 0
@@ -3402,6 +3417,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             defer owners.destroy()
             let _ = qbuild_batch_monos(blob, expected_shards, owners)?
         }
+        qbuild_check_abi(fingerprints, cfg, blob, is_entry, cfg.hot_reload || expected_shards.len() > 1)?
         let mut all_valid = (!pkg_rep.was_green || qbuild_cgu_cache_enabled(cfg)) && ae.cgu_handles.len() > 0
         let start = out_objects.len()
         if all_valid {
