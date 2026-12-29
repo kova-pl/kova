@@ -272,7 +272,16 @@ static void test_socket_reactor(size_t workers) {
                      (const char*)&receive_buffer, sizeof(receive_buffer)) == 0);
 #endif
     const int socket_buffer = 16 * 1024; CHECK(setsockopt((test_socket_t)state.client, SOL_SOCKET, SO_SNDBUF, (const char*)&socket_buffer, sizeof(socket_buffer)) == 0);
-    CHECK(ws_spawned(sched, tcp_write_transfer, &state) && signal_take(&state.sending, 2 * SECOND_NS)); CHECK(ws_spawned(sched, tcp_read_transfer, &state));
+    CHECK(ws_spawned(sched, tcp_write_transfer, &state) && signal_take(&state.sending, 2 * SECOND_NS));
+    if (workers == 1) {
+        // Both halves need repeated progress. A nested synchronous reader
+        // would block the writer beneath it, so drain from the test thread.
+        test_signal_t beat = 0;
+        CHECK(ws_spawned(sched, heartbeat, &beat) && signal_take(&beat, 2 * SECOND_NS));
+        tcp_read_transfer(&state);
+    } else {
+        CHECK(ws_spawned(sched, tcp_read_transfer, &state));
+    }
     CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
 #if !defined(_WIN32)
     // Force a short send, then close with unread data while the retry is parked.
