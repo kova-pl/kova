@@ -39,7 +39,12 @@ FEATURES = {
     "C1": "rt_sched_sysmon.c",
     "P1": "rt_sched_policy.c",
 }
-PROBES = {"M1": "mail_contention", "C1": "carrier_blocking"}
+PROBES = {
+    "M1": "mail_contention",
+    "C1": "carrier_blocking",
+    "P1": "policy",
+    "E1": "edf",
+}
 WORKLOADS = (*SOURCES, *FEATURES)
 ECHO = ("I1", "I2")
 ADAPTERS = ("S1", "S2", "L1", "I1")
@@ -324,7 +329,13 @@ def configurations(args):
         )
         workers = [args.workers]
         producers = [0]
-        if w == "C1":
+        policies = ["default"]
+        if w == "P1":
+            policies = ["default", "custom", "batch"]
+        elif w == "E1":
+            workers = [1]
+            policies = ["edf"]
+        elif w == "C1":
             workers = [1]
             counts = [4 if smoke else 100]
         elif w == "L1":
@@ -335,7 +346,7 @@ def configurations(args):
             producers = args.producer_grid or grid
             if w == "M1":
                 workers = [1]
-        for n, k, p in itertools.product(counts, workers, producers):
+        for n, k, p, policy in itertools.product(counts, workers, producers, policies):
             yield (
                 w,
                 dict(
@@ -344,7 +355,7 @@ def configurations(args):
                     producers=p,
                     shards=0,
                     mode="ws",
-                    policy="default",
+                    policy=policy,
                     channel_capacity=int(w == "L1"),
                     payload_bytes=32 if w in ECHO else 0,
                     requests=args.requests if w in ECHO else 1,
@@ -373,6 +384,10 @@ def implementation(profile, w, cfg):
         return "Rust Tokio async executor"
     if profile == "go":
         return "Go goroutines"
+    if w == "E1":
+        return "single-owner EDF queue, priorities 0..3, deadlines 0.1..3.2 ms"
+    if w == "P1":
+        return "policy selection calls"
     if w == "C1":
         return "controlled 30 ms stall, one permitted spare"
     if w == "M1":

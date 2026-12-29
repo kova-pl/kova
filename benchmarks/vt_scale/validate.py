@@ -1,4 +1,5 @@
 """Validate a vt_scale v1 report, including every measured round."""
+
 from __future__ import annotations
 
 import argparse
@@ -13,13 +14,23 @@ from statistics import median
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.dont_write_bytecode = True
-from benchmark_discipline import abba_schedule, ensure_unique_profiles, verify_stdout_sha256
+from benchmark_discipline import (
+    abba_schedule,
+    ensure_unique_profiles,
+    verify_stdout_sha256,
+)
 
 SCHEMA = json.loads((HERE / "schema.json").read_text(encoding="utf-8"))
 LATENCY = {"L1", "I1", "I2", "M1", "M2", "C1", "T1", "E1"}
-EXTRA = {"S1": ["teardown_ns"], "S2": ["teardown_ns"], "W1": ["steals"],
-         "M1": ["enqueue_ns", "empty_polls"], "C1": ["spares_observed", "recovery_ns"],
-         "E1": ["misses", "background_completed"], "P1": ["policy_calls"]}
+EXTRA = {
+    "S1": ["teardown_ns"],
+    "S2": ["teardown_ns"],
+    "W1": ["steals"],
+    "M1": ["enqueue_ns", "empty_polls"],
+    "C1": ["spares_observed", "recovery_ns"],
+    "E1": ["misses", "background_completed"],
+    "P1": ["policy_calls"],
+}
 
 
 def check(condition, message):
@@ -38,8 +49,15 @@ def shape(value, spec, path="$"):
     if "type" not in spec:
         return
     types = spec["type"] if isinstance(spec["type"], list) else [spec["type"]]
-    kind = {int: "integer", str: "string", list: "array", dict: "object",
-            float: "number", bool: "boolean", type(None): "null"}.get(type(value))
+    kind = {
+        int: "integer",
+        str: "string",
+        list: "array",
+        dict: "object",
+        float: "number",
+        bool: "boolean",
+        type(None): "null",
+    }.get(type(value))
     check(kind in types or (kind == "integer" and "number" in types), path)
     if kind == "object":
         rules = spec.get("properties", {})
@@ -57,7 +75,10 @@ def shape(value, spec, path="$"):
             check(rule is not False, f"unexpected {path}.{key}")
             shape(item, rule, f"{path}.{key}")
     elif kind == "array":
-        check(spec.get("minItems", 0) <= len(value) <= spec.get("maxItems", math.inf), path)
+        check(
+            spec.get("minItems", 0) <= len(value) <= spec.get("maxItems", math.inf),
+            path,
+        )
         for i, item in enumerate(value):
             shape(item, spec["items"], f"{path}[{i}]")
         if spec.get("uniqueItems"):
@@ -67,8 +88,12 @@ def shape(value, spec, path="$"):
         if "pattern" in spec:
             check(re.fullmatch(spec["pattern"], value), path)
     elif kind in ("integer", "number"):
-        check(math.isfinite(value) and value >= spec.get("minimum", -math.inf)
-              and value > spec.get("exclusiveMinimum", -math.inf), path)
+        check(
+            math.isfinite(value)
+            and value >= spec.get("minimum", -math.inf)
+            and value > spec.get("exclusiveMinimum", -math.inf),
+            path,
+        )
 
 
 def schedule(profiles, rounds):
@@ -84,16 +109,22 @@ def expected(workload, n):
     # Evaluate the affine recurrence independently of the timed loop.
     a, b = 1, 0
     for _ in range(512):
-        a, b = 17*a % 1000003, (17*b+3) % 1000003
-    return sum((a*i+b) % 1000003 for i in range(1, n+1))
+        a, b = 17 * a % 1000003, (17 * b + 3) % 1000003
+    return sum((a * i + b) % 1000003 for i in range(1, n + 1))
 
 
 def verification(workload, submitted, completed, checksum):
     check(completed == submitted, f"{workload}: incomplete {completed}/{submitted}")
     check(checksum == expected(workload, submitted), f"{workload}: checksum {checksum}")
     digest = verify_stdout_sha256(f"{completed} {checksum}\n")
-    return dict(submitted=submitted, completed=completed, checksum=checksum,
-                valid=True, failures=0, sha256=digest)
+    return dict(
+        submitted=submitted,
+        completed=completed,
+        checksum=checksum,
+        valid=True,
+        failures=0,
+        sha256=digest,
+    )
 
 
 def metrics(workload, n, elapsed, rss, cpu, extra, samples):
@@ -101,13 +132,17 @@ def metrics(workload, n, elapsed, rss, cpu, extra, samples):
     names = EXTRA.get(workload, [])
     check(len(extra) == len(names), "unexpected probe fields")
     result = dict(zip(names, extra))
-    result.update(elapsed_ns=elapsed, peak_rss_bytes=rss, cpu_ns=cpu,
-                  operations_per_second=n * 1e9 / elapsed)
+    result.update(
+        elapsed_ns=elapsed,
+        peak_rss_bytes=rss,
+        cpu_ns=cpu,
+        operations_per_second=n * 1e9 / elapsed,
+    )
     check(len(samples) == (n if workload in LATENCY else 0), "wrong sample count")
     if samples:
         ordered = sorted(samples)
         for label, permille in (("p50_ns", 500), ("p99_ns", 990), ("p999_ns", 999)):
-            result[label] = ordered[(permille*n + 999)//1000 - 1]
+            result[label] = ordered[(permille * n + 999) // 1000 - 1]
     if workload == "S1":
         check(result.pop("teardown_ns") == 0, "unexpected barrier")
     if workload == "S2":
@@ -118,7 +153,11 @@ def metrics(workload, n, elapsed, rss, cpu, extra, samples):
     if workload == "M1":
         check(0 < result["enqueue_ns"] <= elapsed, "invalid enqueue window")
         result["enqueues_per_second"] = n * 1e9 / result["enqueue_ns"]
+    if workload == "P1":
+        result["ns_per_selection"] = elapsed / n
     if workload == "E1":
+        check(result["background_completed"] == (n + 3) // 4, "background count")
+        check(result["misses"] == sum(t > 0 for t in samples), "deadline misses")
         result["miss_ratio"] = result["misses"] / n
     return result
 
@@ -129,9 +168,12 @@ def parse_round(workload, cfg, stdout, rss, cpu, position):
     elapsed, completed, checksum, *extra = map(int, lines[0].split()[1:])
     n = cfg["size"] * cfg["requests"]
     samples = list(map(int, lines[1:]))
-    return dict(position=position, latencies_ns=samples,
-                verification=verification(workload, n, completed, checksum),
-                metrics=metrics(workload, n, elapsed, rss, cpu, extra, samples))
+    return dict(
+        position=position,
+        latencies_ns=samples,
+        verification=verification(workload, n, completed, checksum),
+        metrics=metrics(workload, n, elapsed, rss, cpu, extra, samples),
+    )
 
 
 def scaling(cases, assign=False):
@@ -141,7 +183,9 @@ def scaling(cases, assign=False):
             cfg = case["configuration"]
             for name, row in case["results"].items():
                 if row["status"] == "ok":
-                    rate = median(r["metrics"]["operations_per_second"] for r in row["raw_rounds"])
+                    rate = median(
+                        r["metrics"]["operations_per_second"] for r in row["raw_rounds"]
+                    )
                     rates[name, cfg["size"], cfg["workers"]] = (rate, row)
     for (name, size, workers), (rate, row) in rates.items():
         if (name, size, 1) in rates:
@@ -167,20 +211,40 @@ def validate(report):
             if result["status"] == "ok":
                 check(profile in report["tools"], "missing tool provenance")
                 if profile == "kova":
-                    check(report["tools"][profile].get("runtime_archives"), "missing runtime hashes")
+                    check(
+                        report["tools"][profile].get("runtime_archives"),
+                        "missing runtime hashes",
+                    )
                 check(len(raw) == plan["rounds"], "missing rounds")
             if result["status"] == "skipped":
                 check(not raw, "skipped measurement")
             positions = [i for i, p in enumerate(order) if p == profile]
-            check([r["position"] for r in raw] == positions[:len(raw)], "invalid ABBA order")
+            check(
+                [r["position"] for r in raw] == positions[: len(raw)],
+                "invalid ABBA order",
+            )
             for r in raw:
                 v, m = r["verification"], r["metrics"]
                 n = cfg["size"] * cfg["requests"]
-                check(v == verification(w, n, v["completed"], v["checksum"]), "verification mismatch")
+                check(
+                    v == verification(w, n, v["completed"], v["checksum"]),
+                    "verification mismatch",
+                )
                 extra = [0] if w == "S1" else [m.get(k) for k in EXTRA.get(w, [])]
                 check(all(type(x) is int for x in extra), "missing probe counters")
-                check(m == metrics(w, n, m["elapsed_ns"], m["peak_rss_bytes"], m["cpu_ns"],
-                                   extra, r["latencies_ns"]), "metric mismatch")
+                check(
+                    m
+                    == metrics(
+                        w,
+                        n,
+                        m["elapsed_ns"],
+                        m["peak_rss_bytes"],
+                        m["cpu_ns"],
+                        extra,
+                        r["latencies_ns"],
+                    ),
+                    "metric mismatch",
+                )
     scaling(report["cases"])
     return report
 
