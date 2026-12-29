@@ -1520,55 +1520,11 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             auto* join_bb = llvm::BasicBlock::Create(ctx_, "str.idx.join", fctx.fn);
             builder_.CreateCondBr(is_inline, sso_bb, heap_bb);
             builder_.SetInsertPoint(sso_bb);
-            auto emit_sso_byte = [&](unsigned offset) -> llvm::Value* {
-                llvm::Value* word = nullptr;
-                unsigned shift = 0u;
-                if (config_.is_wasm32) {
-                    if (offset < 4u) {
-                        word = builder_.CreatePtrToInt(builder_.CreateExtractValue(sv.v, {0u}),
-                                                       llvm::Type::getInt32Ty(ctx_));
-                        shift = offset;
-                    } else if (offset < 8u) {
-                        word = builder_.CreateExtractValue(sv.v, {1u});
-                        shift = offset - 4u;
-                    } else if (offset < 12u) {
-                        word = builder_.CreatePtrToInt(builder_.CreateExtractValue(sv.v, {2u}),
-                                                       llvm::Type::getInt32Ty(ctx_));
-                        shift = offset - 8u;
-                    } else if (offset < 16u) {
-                        word = builder_.CreateExtractValue(sv.v, {3u});
-                        shift = offset - 12u;
-                    } else if (offset < 20u) {
-                        word = builder_.CreateExtractValue(sv.v, {4u});
-                        shift = offset - 16u;
-                    } else {
-                        return builder_.CreateExtractValue(sv.v, {5u, offset - 20u});
-                    }
-                } else if (offset < 8u) {
-                    word = builder_.CreatePtrToInt(builder_.CreateExtractValue(sv.v, {0u}),
-                                                   llvm::Type::getInt64Ty(ctx_));
-                    shift = offset;
-                } else if (offset < 16u) {
-                    word = builder_.CreatePtrToInt(builder_.CreateExtractValue(sv.v, {1u}),
-                                                   llvm::Type::getInt64Ty(ctx_));
-                    shift = offset - 8u;
-                } else if (offset < 20u) {
-                    word = builder_.CreateExtractValue(sv.v, {2u});
-                    shift = offset - 16u;
-                } else {
-                    return builder_.CreateExtractValue(sv.v, {3u, offset - 20u});
-                }
-                if (shift != 0u) {
-                    word = builder_.CreateLShr(word, llvm::ConstantInt::get(word->getType(), shift * 8u));
-                }
-                return builder_.CreateTrunc(word, llvm::Type::getInt8Ty(ctx_));
-            };
-            llvm::Value* sso_byte = emit_sso_byte(0u);
-            for (unsigned byte = 1u; byte < 23u; ++byte) {
-                auto* matches = builder_.CreateICmpEQ(
-                    widx, llvm::ConstantInt::get(widx->getType(), byte));
-                sso_byte = builder_.CreateSelect(matches, emit_sso_byte(byte), sso_byte);
-            }
+            if (!fctx.inline_string)
+                fctx.inline_string = create_entry_alloca(fctx, sv.v->getType(), 8, "str.inline");
+            builder_.CreateAlignedStore(sv.v, fctx.inline_string, llvm::Align(8));
+            auto* sso_byte = builder_.CreateAlignedLoad(
+                elem_ty, builder_.CreateInBoundsGEP(elem_ty, fctx.inline_string, {widx}), llvm::Align(1));
             auto* sso_done = builder_.GetInsertBlock();
             builder_.CreateBr(join_bb);
             builder_.SetInsertPoint(heap_bb);
