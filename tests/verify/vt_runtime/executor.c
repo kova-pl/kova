@@ -312,6 +312,83 @@ static void test_cancel(void) {
     keel_sl_sched_destroy(s);
 }
 
+extern int32_t kova_sl_local_step(keel_sl_sched_t *);
+
+typedef struct {
+    race receiver;
+    keel_task_ctx_t *ctx;
+    keel_carrier_waker_t original;
+    void (*cancel_wait)(void *);
+    void *cancel_arg;
+    atomic_bool canceling, claimed;
+} teardown;
+
+static void retain_target(keel_wake_target_t *p) {
+    keel_waker_retain(((teardown *)p)->original);
+}
+
+static void release_target(keel_wake_target_t *p) {
+    keel_waker_release(((teardown *)p)->original);
+}
+
+static void delay_delivery(keel_wake_target_t *p) {
+    teardown *t = (void *)p;
+    atomic_store(&t->claimed, true);
+    while (!atomic_load(&t->receiver.drops)) sched_yield();
+    for (int i = 0; i < 100; ++i) {
+        sched_yield();
+        assert(keel_sl_global_stats().active == 1);
+    }
+    keel_waker_wake(t->original);
+}
+
+static keel_coro_frame_hdr_t *park_receiver(keel_task_ctx_t *ctx, void *p, void *out) {
+    teardown *t = p;
+    t->ctx = ctx;
+    return receive(ctx, &t->receiver, out);
+}
+
+static void begin_cancel(void *p) {
+    teardown *t = p;
+    atomic_store(&t->canceling, true);
+    while (!atomic_load(&t->claimed)) sched_yield();
+    t->cancel_wait(t->cancel_arg);
+}
+
+static void *send_during_cancel(void *p) {
+    teardown *t = p;
+    while (!atomic_load(&t->canceling)) sched_yield();
+    keel_wait_status_t status;
+    assert(keel_mpmc_chan_try_send_status(t->receiver.ch, 42, &status) && status == KEEL_WAIT_OK);
+    return NULL;
+}
+
+static void test_claimed_teardown(void) {
+    static const keel_wake_ops_t ops = {retain_target, release_target, delay_delivery};
+    for (int i = 0; i < 64; ++i) {
+        teardown t = {.receiver = {.ch = keel_mpmc_chan_create(1), .release = true}};
+        keel_cancel_init(&t.receiver.cancel, NULL, 0);
+        keel_sl_sched_t *s = keel_sl_sched_create_local(1);
+        assert(s && t.receiver.ch && keel_sl_sched_spawn_frame(s, park_receiver, &t, NULL) == 0);
+        assert(kova_sl_local_step(s) == 1);
+        // No sender exists yet. Interpose on the claimed wake and start
+        // the sender only once destruction has passed its initial drain.
+        t.original = t.ctx->wait_op.waker;
+        t.ctx->wait_op.waker = (keel_carrier_waker_t){(void *)&t, &ops};
+        t.cancel_wait = t.ctx->park_cancel_fn;
+        t.cancel_arg = t.ctx->park_cancel_arg;
+        t.ctx->park_cancel_fn = begin_cancel;
+        t.ctx->park_cancel_arg = &t;
+        pthread_t sender;
+        assert(!pthread_create(&sender, NULL, send_during_cancel, &t));
+        keel_sl_sched_destroy(s);
+        assert(!pthread_join(sender, NULL));
+        assert(t.receiver.drops == 1 && !t.receiver.resumes && t.receiver.value == 42);
+        assert(keel_sl_global_stats().active == 0);
+        keel_mpmc_chan_destroy(t.receiver.ch);
+    }
+}
+
 int main(void) {
     test_ready();
     test_arena();
@@ -319,5 +396,6 @@ int main(void) {
     test_local();
     test_budget_wake();
     test_cancel();
+    test_claimed_teardown();
     return 0;
 }
