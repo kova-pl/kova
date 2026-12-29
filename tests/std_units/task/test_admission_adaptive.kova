@@ -1,9 +1,11 @@
 package tests.std_units.task
 
+import std.sync.{Channel}
+import std.time.{Deadline}
 import std.mem.{ScopeArena}
-import std.task.{ProviderRegistration}
 import std.task.{
-    AdmissionMgr, AdmissionMode, AdmissionPolicy, AdmissionSample, AdaptiveConfig, ProgressProvider, DomainPressure,
+    AdmissionMgr, AdmissionMode, AdmissionPolicy, AdmissionSample, AdaptiveConfig,
+    DomainPressure, ProgressProvider, ProviderRegistration, TaskMgr,
 }
 
 fn adaptive_config(mode: AdmissionMode, initial: u32) -> AdaptiveConfig {
@@ -161,4 +163,45 @@ fn admission_provider_arena() {
     assert_eq(mgr.snapshot().reclaim_backlog, 37)
     token.unregister()
     assert_eq(mgr.snapshot().provider_count, 0)
+}
+
+struct PausedPressure {
+    entered: Channel[i64],
+    resume: Channel[i64],
+    pending: i64,
+}
+
+impl ProgressProvider for PausedPressure {
+    pub fn sample_pressure(self) -> DomainPressure {
+        self.entered.send(1) catch { assert(false) }
+        let _ = self.resume.recv() catch { assert(false); 0 }
+        return DomainPressure { pending_reclaim: self.pending, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
+    }
+}
+
+@test("sampling allows concurrent detach and validates the replacement before admission")
+fn admission_concurrent_detach() {
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let entered = Channel[i64].create(1)
+    defer entered.destroy()
+    let resume = Channel[i64].create(1)
+    defer resume.destroy()
+    let mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 2, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 2,
+    })
+    let source = PausedPressure { entered: entered, resume: resume, pending: 1 }
+    let Some(move token) = mgr.register_provider(source) else { assert(false); return }
+    let handle = mgr.handle()
+    assert(workers.spawn(move || {
+        assert(handle.try_acquire().is_err())
+    }).is_ok())
+    assert_eq(entered.recv() catch { 0 }, 1)
+    token.unregister()
+    let Some(move replacement) = mgr.register_provider(PressureSource { pending: 3 }) else { assert(false); return }
+    resume.send(1) catch { assert(false) }
+    assert(workers.join(Deadline.none()))
+    assert_eq(mgr.snapshot().reclaim_backlog, 3)
+    assert_eq(mgr.rejected(), 1)
+    replacement.unregister()
 }

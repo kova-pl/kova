@@ -123,7 +123,7 @@ struct AdmissionState {
     ewma_ns: i64,
     progress_seq: u64,
     providers: usize,
-    provider_next_generation: u64,
+    provider_revision: u64,
 }
 
 @unique
@@ -153,6 +153,9 @@ impl ProviderRegistration {
             detached = slot.provider
             slot.provider = None
             admission_provider_write(self.providers, self.slot, slot)
+            let mut state = admission_state(self.state)
+            state.provider_revision += 1
+            admission_store(self.state, state)
         }
         unsafe { keel_sync_resource_publish(gate, builtin.lossy_to[usize](self.state), 0) }
         if let Some(cell) = detached { provider_release(cell) }
@@ -204,35 +207,45 @@ fn admission_provider_write(address: usize, index: i64, slot: ProviderSlot) -> v
     unsafe { ptr_store[ProviderSlot](builtin.lossy_to[i64](admission_provider_slot(address, index)), 0, slot) }
 }
 
-fn admission_provider_count(address: usize) -> i64 {
-    if address == 0 { return 0 }
-    let mut count: i64 = 0
-    let mut index: i64 = 0
-    while index < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
-        if admission_provider_read(address, index).state == PROVIDER_LIVE { count += 1 }
-        index += 1
-    }
-    return count
-}
-
 fn admission_limit(state: AdmissionState) -> i64 {
     if !state.adaptive_mode { return state.policy.max_inflight }
     if state.in_fallback { return builtin.lossy_to[i64](state.adaptive_initial_limit) }
     return builtin.lossy_to[i64](state.current_limit)
 }
 
-fn admission_provider_pressure_locked(providers: usize) -> i64 {
-    if providers == 0 { return 0 }
-    let mut total: i64 = 0
-    let mut index: i64 = 0
-    while index < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
-        let slot = admission_provider_read(providers, index)
-        if let Some(cell) = slot.provider {
-            total += cell.source.sample_pressure().pending_reclaim
+// Enter and return with the gate held. A registration may detach or reuse
+// its slot during sampling, so pin each box and validate the set on return.
+fn admission_pressure(address: i64, mut gate: usize, mut state: AdmissionState) -> (i64, i64) {
+    if state.providers == 0 { return (0, 0) }
+    while true {
+        let revision = state.provider_revision
+        let mut cells: [ADMISSION_PROVIDER_SLOTS]Option[ProviderCell] = [None; ADMISSION_PROVIDER_SLOTS]
+        let mut count: usize = 0
+        for index in 0..ADMISSION_PROVIDER_SLOTS {
+            let slot = admission_provider_read(state.providers, builtin.lossy_to[i64](index))
+            if let Some(cell) = slot.provider {
+                let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](cell.refs), 1)
+                cells[count] = Some(cell)
+                count += 1
+            }
         }
-        index += 1
+        if count == 0 { return (0, 0) }
+        unsafe { keel_sync_resource_unlock(gate) }
+        let mut total: i64 = 0
+        for index in 0..count {
+            if let Some(cell) = cells[index] {
+                let pending = cell.source.sample_pressure().pending_reclaim
+                provider_release(cell)
+                if pending > 0 {
+                    total = total.checked_add(pending) ?? { 9223372036854775807 }
+                }
+            }
+        }
+        gate = admission_lock(address)
+        state = admission_state(address)
+        if revision == state.provider_revision { return (total, builtin.lossy_to[i64](count)) }
     }
-    return total
+    return (0, 0)
 }
 
 fn admission_record_release(address: i64, started: i64, permits: i64) -> void {
@@ -325,13 +338,17 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
     if state_addr == 0 { return Err(AdmitErr.ShuttingDown) }
     let permits = if requested == 0 { 1 } else { requested }
     let permit_count = builtin.lossy_to[i64](permits)
-    let gate = admission_lock(state_addr)
+    let mut gate = admission_lock(state_addr)
     let mut state = admission_state(state_addr)
     if state.closed {
         unsafe { keel_sync_resource_unlock(gate) }
         return Err(AdmitErr.ShuttingDown)
     }
-    let pressure = admission_provider_pressure_locked(state.providers)
+    let (pressure, _) = admission_pressure(state_addr, mut gate, mut state)
+    if state.closed {
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(AdmitErr.ShuttingDown)
+    }
     if permit_count > admission_limit(state) - state.inflight {
         state.rejected += 1
         admission_store(state_addr, state)
@@ -375,10 +392,9 @@ fn admission_snapshot(state_addr: i64) -> AdmissionSnapshot {
             rejected: 0, admitted: 0, progress_seq: 0, provider_count: 0,
         }
     }
-    let gate = admission_lock(state_addr)
-    let projection = admission_state(state_addr)
-    let pressure = admission_provider_pressure_locked(projection.providers)
-    let provider_count = admission_provider_count(projection.providers)
+    let mut gate = admission_lock(state_addr)
+    let mut projection = admission_state(state_addr)
+    let (pressure, provider_count) = admission_pressure(state_addr, mut gate, mut projection)
     unsafe { keel_sync_resource_unlock(gate) }
     return AdmissionSnapshot {
         max_inflight: admission_limit(projection),
@@ -434,7 +450,7 @@ impl AdmissionMgr {
                 ewma_ns: 0,
                 progress_seq: 0,
                 providers: 0,
-                provider_next_generation: 1,
+                provider_revision: 1,
             })
         }
         return AdmissionMgr { pool: pool, state: raw }
@@ -539,8 +555,8 @@ impl AdmissionMgr {
             unsafe { keel_sync_resource_unlock(gate) }
             return None
         }
-        let generation = state.provider_next_generation
-        state.provider_next_generation += 1
+        let generation = state.provider_revision
+        state.provider_revision += 1
         admission_provider_write(state.providers, found, ProviderSlot {
             state: PROVIDER_LIVE, generation: generation, provider: Some(cell),
         })
