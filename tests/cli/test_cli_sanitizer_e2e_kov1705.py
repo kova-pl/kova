@@ -589,31 +589,26 @@ extern "C" fn malloc(size: usize) -> *mut u8
 
 @inline(never)
 fn allocate_and_leak() -> void {
-    let p = unsafe { malloc(256) }
-    let addr = builtin.lossy_to[i64](builtin.addr(p))
-    unsafe { ptr_store[i64](addr, 0, 999) }
-}
-
-@inline(never)
-fn scrub_stack() -> i64 {
-    let mut buf: [64]i64 = [0; 64]
+    // Reuse the same pointer and address slots so a stale copy of the last
+    // allocation cannot keep the first alive. ASan can put a separate
+    // scrub buffer on the fake stack, leaving native spills untouched.
     let mut i: i64 = 0
-    while i < 64 {
-        buf[i] = i
+    while i < 2 {
+        let p = unsafe { malloc(256) }
+        let addr = builtin.lossy_to[i64](builtin.addr(p))
+        unsafe { ptr_store[i64](addr, 0, 999) }
         i += 1
     }
-    return buf[63] - 63
 }
 
 fn main() -> i64 {
     allocate_and_leak()
-    return scrub_stack()
+    return 0
 }
 
 @test("controlled heap leak")
 fn test_leak() -> void {
     allocate_and_leak()
-    assert_eq(scrub_stack(), 0)
 }
 """, "leak_fixture.kova")
 
@@ -660,6 +655,7 @@ fn test_leak() -> void {
         )
         if not self._lsan_unavailable_message(test_combo.stderr):
             self.assertIn("LeakSanitizer: detected memory leaks", test_combo.stderr)
+            self.assertIn("allocate_and_leak", test_combo.stderr)
             self.assertEqual(test_combo.returncode, 29, test_combo.stderr)
 
         # Explicit user ASAN_OPTIONS=detect_leaks=0 must be passed through without override.
