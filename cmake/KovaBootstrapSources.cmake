@@ -769,7 +769,10 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$"
     elseif(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
         # This seed needs the explicit BuildManifest.lint initializer and the
         # KOV-2058 key-adapter rewrites.
-        set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-0.5.0")
+        # The seed compares source paths against resolved stage1/rt links.
+        # A symlinked build root (notably /tmp on Darwin) splits type identity.
+        file(REAL_PATH "${CMAKE_CURRENT_BINARY_DIR}" _keel_seed_build_root)
+        set(_keel_bootstrap_inputs "${_keel_seed_build_root}/stage0-sources-0.5.0")
         list(APPEND _keel_bootstrap_prepare_args --seed-0-5-0)
     else()
         # Keep outputs separate when reconfiguring between bootstrap modes.
@@ -844,6 +847,13 @@ endif()
 set(_keel_bootstrap_std_env
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"
     "KOVA_STD_DIR=${_keel_bootstrap_std_dir}" "KEEL_STD_DIR=${_keel_bootstrap_std_dir}")
+if(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")
+    # This seed still reads cached SDK facts with KOVA_NO_CACHE enabled.
+    # Scope those facts to the staged SDK, which is replaced on restaging.
+    list(APPEND _keel_bootstrap_std_env
+        "KOVA_GLOBAL_CACHE_DIR=${_keel_bootstrap_inputs}/cache"
+        "KEEL_GLOBAL_CACHE_DIR=${_keel_bootstrap_inputs}/cache")
+endif()
 set(_kova_bootstrap_compat_deps)
 if(KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     # The checked-in portable bitcode seed predates the libkova_rt rename and
