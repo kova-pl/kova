@@ -1,3 +1,8 @@
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+from cli import test_kov1906_verify_obs_conflict as native
 import unittest
 
 from tools.fv_verify.bmc_obs import compare, refund_capture, review
@@ -40,3 +45,45 @@ class ObservationTests(unittest.TestCase):
             self.assertFalse(review(held, *args, capture)["proved"])
         with self.assertRaises(ValueError):
             compare(variant, dict(trace, steps=[]), capture["build"], capture)
+
+        self.native_reconciliation(good, trace, capture["build"])
+
+    def native_reconciliation(self, evidence, trace, build):
+        # Pin the trace to a failed fact. A corroborating runtime failure cannot
+        # contradict a proof that was never established.
+        ledger = json.loads(native.BASE_LEDGER_PATH.read_text(encoding="utf-8"))
+        fn = "bmc::" + evidence["case"]
+        fact_id = "fact:" + fn
+        fact = dict(ledger["facts"][-1], fact_id=fact_id, function=fn, goal=trace["goal"],
+                    proposition=trace["goal"], verify_verdict=trace["verdict"],
+                    verify_status=trace["status"], proof_mode="bounded", model_id=fn,
+                    build_id=build, file="replay.kova", line=1, col=1,
+                    fn_hir_fingerprint=evidence["trace"][:16])
+        ledger["facts"].append(fact)
+        observations = []
+        for name in ("matched", "dropped", "drift"):
+            witness = native.make_witness(witness_id=name + evidence["trace"],
+                                          build_id=fact["build_id"], fn=fn, loc="replay.kova:1:1",
+                                          bindings=[], bundle="sim", seq=evidence["depth"])
+            observations.append(native.make_obs(
+                observation_id=name, fact_id=fact_id, build_id=fact["build_id"], model_id=fn,
+                input_domain="any", witness=witness, dropped_events=int(name == "dropped"),
+                spec_version="spec-v2" if name == "drift" else "spec-v1"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ledger.json"
+            obs = Path(tmp) / "obs.json"
+            path.write_text(json.dumps(ledger), encoding="utf-8")
+            obs.write_text(json.dumps(dict(schema="kova.obs.verify.observation.v1",
+                                           observations=observations)), encoding="utf-8")
+            run = subprocess.run([native.find_kova_bin(), "verify", "reconcile", "--json",
+                                  "--ledger", path, "--obs", obs], capture_output=True,
+                                 encoding="utf-8", timeout=240)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        rows = {r["observation_id"]: r for r in result["decisions"]}
+        self.assertEqual(rows["matched"]["proof_evidence_kind"], "counterexample")
+        self.assertEqual(rows["matched"]["classification"], "non_proved_claim")
+        self.assertTrue(rows["dropped"]["probe_degraded"])
+        self.assertTrue(rows["drift"]["auto_inherit_blocked"])
+        self.assertFalse(result["proved"])
+        self.assertEqual(result["summary"]["quarantined_total"], 0)
