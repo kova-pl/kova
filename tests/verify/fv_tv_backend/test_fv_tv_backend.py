@@ -71,6 +71,21 @@ class NumericTests(MutantChecks):
             with self.subTest(inst=inst), self.assertRaises(ValueError):
                 list(llvm.execute(("", f"entry:\n  {inst}\n  unreachable\n"), ()))
 
+    def test_shift_no_wrap(self):
+        x, y = z.BitVecs("x y", 64)
+        env = {"%x": x, "%y": y}
+        for flag, value, count in (("nsw", 1, 63), ("nuw", 1 << 63, 1)):
+            with self.subTest(flag=flag):
+                path = z.And(x == value, y == count)
+                model = self.witness(llvm.evaluate, f"shl {flag} i64 %x, %y", env, None, path)
+                self.assertEqual((model["x"], model["y"]), (value, count))
+        # The same high bit is valid for an unsigned 1 or a signed -1.
+        for flag, value in (("nuw", 1), ("nsw", -1)):
+            with self.subTest(flag=flag):
+                path = z.And(x == value, y == 63)
+                result = llvm.evaluate(f"shl {flag} i64 %x, %y", env, None, path)
+                llvm.prove(flag, z.And(path, result != 1 << 63))
+
     def test_numeric_ir_mutants(self):
         edits = {
             "i64_shl": ("icmp uge i64", "icmp ugt i64"),

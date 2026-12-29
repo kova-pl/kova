@@ -40,6 +40,11 @@ def functions(ir):
 
 def overflow_pair(op, a, b, signed):
     w = a.size()
+    if op == "shl":
+        # For a count below w, 2w bits retain every shifted-out bit.
+        value = a << b
+        exact = widen(a, signed, w) << z.ZeroExt(w, b)
+        return value, widen(value, signed, w) != exact
     value = ARITH[op](a, b)
     if op == "mul":
         # The discarded limbs must be the extension of the low limb.
@@ -135,11 +140,11 @@ def evaluate(inst, env, predecessor, path):
         flags.append(flag)
     ty, args = rest.split(" ", 1)
     a, b = (operand(t, ty, env) for t in args.split(", "))
+    if op in ("shl", "lshr", "ashr"):
+        prove(inst, z.And(path, z.UGE(b, a.size())))
     for flag in flags:
         _, overflows = overflow_pair(op, a, b, flag == "nsw")
         prove(inst, z.And(path, overflows))
-    if op in ("shl", "lshr", "ashr"):
-        prove(inst, z.And(path, z.UGE(b, a.size())))
     return fn(a, b)
 
 
@@ -170,7 +175,7 @@ def execute(function, inputs):
     env = dict(zip(re.findall(r"%[\w.]+", args), inputs, strict=True))
     blocks = parse_blocks(body)
     obligations = {(label, line): [] for label, lines in blocks.items() for line in lines
-                   if " nsw " in line or "@llvm.assume(" in line}
+                   if " nsw " in line or " nuw " in line or "@llvm.assume(" in line}
     pending = [("entry", None, z.BoolVal(True), env, 0)]
     while pending:
         label, pred, path, env, depth = pending.pop()
