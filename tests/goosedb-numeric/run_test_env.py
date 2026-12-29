@@ -24,6 +24,8 @@ def stage_std(root: Path) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     std = root / "std"
     shutil.copytree(source_std_dir(), std, dirs_exist_ok=True)
+    # The staged SDK must provide the matching rt.* modules for std imports.
+    shutil.copytree(ROOT / "runtime", root / "runtime", dirs_exist_ok=True)
     civil = std / "time/civil/civil.kova"
     source = civil.read_text(encoding="utf-8").replace(
         'let mut bytes: [RFC3339_MAX_LEN]u8 = [builtin.truncate[u8](0); 35]\n        let mut i = 0\n        while i < length {\n            bytes[i] = builtin.to[u8](text[i])',
