@@ -37,19 +37,20 @@ pub struct EpochReader[T] { control: i64 }
 pub struct EpochLease[T] { node: i64 }
 
 // Control words: current node, acquisitions in progress, owner + readers,
-// retired list. Closing the acquisition gate makes current immutable.
+// retired list, reclamation progress. Closing the acquisition gate makes current immutable.
 const EPOCH_CLOSED: u64 = 9223372036854775808
 
 fn epoch_address(p: i64) -> usize { return builtin.lossy_to[usize](p) }
 
 fn epoch_control(node: i64) -> i64 {
-    let ctrl = __alloc_state(32)
+    let ctrl = __alloc_state(40)
     if ctrl != 0 {
         unsafe {
             ptr_store[i64](ctrl, 0, node)
             ptr_store[i64](ctrl, 1, 0)
             ptr_store[i64](ctrl, 2, 1)
             ptr_store[i64](ctrl, 3, 0)
+            ptr_store[u64](ctrl, 4, 0)
         }
     }
     return ctrl
@@ -155,7 +156,7 @@ impl[T] EpochDomain[T] {
             pending_reclaim: self.pending,
             soft_limit: self.limit - (self.limit / 4),
             hard_limit: self.limit,
-            progress_seq: unsafe { ptr_load[u64](self.control + 16, 0) },
+            progress_seq: atomic_load_u64(epoch_address(self.control + 32), .Acquire),
         }
     }
 
@@ -212,6 +213,9 @@ impl[T] EpochDomain[T] {
             }
             node = next
             scanned += 1
+        }
+        if reclaimed > 0 {
+            let _ = atomic_fetch_add_u64(epoch_address(self.control + 32), builtin.lossy_to[u64](reclaimed))
         }
         self.cursor = if node == 0 { 0 } else { scanned }
         return ReclaimReport { reclaimed: reclaimed, scanned: scanned, remaining: self.pending }
