@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 
 
@@ -21,11 +22,11 @@ CORES = {
 
 
 class Arch3Tests(unittest.TestCase):
-    def kova(self, *args):
+    def kova(self, *args, status=0):
         result = subprocess.run(
             [KOVA, *args], cwd=ROOT, capture_output=True, encoding="utf-8", timeout=240
         )
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(result.returncode, status, result.stderr + result.stdout)
         return result.stdout
 
     def test_production_cores(self):
@@ -47,3 +48,88 @@ class Arch3Tests(unittest.TestCase):
                     and Path(goal["file"]).resolve() == source
                 }
                 self.assertLessEqual(functions, proved)
+
+    def check_migration(self, code, source, old_line, new_line, replacement):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory).resolve() / "sample.kova"
+            path.write_text(source, encoding="utf-8", newline="\n")
+            original = source.encode("utf-8")
+            expected = source.replace(old_line, new_line).encode("utf-8")
+
+            before = json.loads(self.kova("check", "--format=json", path, status=1))
+            [diagnostic] = before["targets"][0]["diagnostics"]
+            self.assertEqual(diagnostic["severity"], "error")
+            self.assertEqual(diagnostic["code"], code)
+
+            preview = self.kova("fix", "--dry-run", path)
+            self.assertIn("-" + old_line, preview.splitlines())
+            self.assertIn("+" + new_line, preview.splitlines())
+            self.assertEqual(path.read_bytes(), original)
+
+            [edit] = json.loads(self.kova("fix", "--json", path))
+            self.assertEqual(path.read_bytes(), original)
+            for key in ("code", "file", "line", "col", "message"):
+                self.assertEqual(edit[key], diagnostic[key], key)
+            self.assertEqual(Path(edit["file"]), path)
+            self.assertEqual(edit["applicability"], "MachineApplicable")
+            self.assertEqual(edit["replacement"], replacement)
+            start, end = edit["start_byte"], edit["end_byte"]
+            self.assertTrue(0 <= start <= end <= len(original))
+            self.assertEqual(
+                original[:start] + replacement.encode("utf-8") + original[end:], expected
+            )
+
+            self.assertEqual(self.kova("fix", "--apply", path), preview)
+            self.assertEqual(path.read_bytes(), expected)
+            after = json.loads(self.kova("check", "--format=json", path))
+            self.assertEqual(after["targets"][0]["diagnostics"], [])
+
+            self.assertEqual(self.kova("fix", "--dry-run", path), "")
+            self.assertEqual(json.loads(self.kova("fix", "--json", path)), [])
+            self.assertEqual(self.kova("fix", "--apply", path), "")
+            self.assertEqual(path.read_bytes(), expected)
+
+    def test_e0203_shadow_scalar_parameter(self):
+        self.check_migration(
+            "E0203",
+            """pub fn add_one(n: i64) -> i64 {
+    n = n + 1
+    return n
+}
+""",
+            "pub fn add_one(n: i64) -> i64 {",
+            "pub fn add_one(n: i64) -> i64 { let mut n = n;",
+            " let mut n = n;",
+        )
+
+    def test_e0202_narrow_conversion_at_utf8_byte_offset(self):
+        self.check_migration(
+            "E0202",
+            """// Preserve π and the nested expression.
+pub fn narrow(n: i64) -> u8 {
+    return builtin.to[u8](n + 1)
+}
+""",
+            "    return builtin.to[u8](n + 1)",
+            "    return builtin.lossy_to[u8](n + 1)",
+            "lossy_to",
+        )
+
+    def test_e0713_clone_indexed_element(self):
+        self.check_migration(
+            "E0713",
+            """@unique
+struct Item { id: i64 }
+
+impl Item {
+    fn clone(self) -> Item { return Item { id: self.id } }
+}
+
+fn first(items: []Item) -> Item {
+    return items[0]
+}
+""",
+            "    return items[0]",
+            "    return items[0].clone()",
+            ".clone()",
+        )
