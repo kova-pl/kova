@@ -37,7 +37,7 @@ class SmtGaps(unittest.TestCase):
             self.assertIn("(set-logic QF_BV)", script)
         self.verify("loop_mutants", [
             "wrong_return::ensures_2", "wrong_break::ensures_1",
-            "wrong_continue::loop_invariant_step",
+            "wrong_continue::loop_invariant_step", "wrong_deep_return::ensures_1",
         ])
 
     def test_bounded_ranges(self):

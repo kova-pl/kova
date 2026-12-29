@@ -3964,61 +3964,70 @@ fn push_unique_local(out: DomainVec[u32], lid: u32) -> void {
     out.push(lid)
 }
 
-fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, out: DomainVec[u32], depth: i64) -> void {
-    if depth > 64 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+struct ModifiedLocals {
+    ids: DomainVec[u32],
+    complete: bool,
+}
+
+fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, mut out: ModifiedLocals, depth: i64) -> void {
+    if !out.complete || expr_id == HIR_NONE { return }
+    if depth > 64 || hir_i64(expr_id) >= hir.exprs.len() {
+        out.complete = false
+        return
+    }
     let ex = hir.exprs.index_get(hir_i64(expr_id))
     if ex.kind == HIR_EXPR_IF {
-        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
-        collect_modified_locals_block_rec(hir, ex.data1, out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
+        collect_modified_locals_block(hir, ex.data1, mut out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_BLOCK || ex.kind == HIR_EXPR_WITH || ex.kind == HIR_EXPR_UNSAFE || ex.kind == HIR_EXPR_GHOST {
-        collect_modified_locals_block_rec(hir, ex.data0, out, depth + 1)
+        collect_modified_locals_block(hir, ex.data0, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_MATCH {
-        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
         let astart = hir_i64(ex.data1)
         let alen = hir_i64(ex.data2)
         let mut ai: i64 = 0
         while ai < alen {
             let guard_id = hir.extra_u32.index_get(astart + ai * 3 + 1)
             let body_eid = hir.extra_u32.index_get(astart + ai * 3 + 2)
-            collect_modified_locals_expr(hir, guard_id, out, depth + 1)
-            collect_modified_locals_expr(hir, body_eid, out, depth + 1)
+            collect_modified_locals_expr(hir, guard_id, mut out, depth + 1)
+            collect_modified_locals_expr(hir, body_eid, mut out, depth + 1)
             ai += 1
         }
         return
     }
     if ex.kind == HIR_EXPR_ORELSE || ex.kind == HIR_EXPR_CATCH || ex.kind == HIR_EXPR_INDEX {
-        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_BINARY {
-        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_UNARY {
-        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_ENUM_CTOR {
         if ex.data2 > 1 {
             let mut ai: i64 = 0
             while ai < hir_i64(ex.data2) {
-                collect_modified_locals_expr(hir, hir.extra_u32.index_get(hir_i64(ex.data1) + ai), out, depth + 1)
+                collect_modified_locals_expr(hir, hir.extra_u32.index_get(hir_i64(ex.data1) + ai), mut out, depth + 1)
                 ai += 1
             }
         } else {
-            collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
         }
         return
     }
     if ex.kind == HIR_EXPR_CAST || ex.kind == HIR_EXPR_FIELD {
-        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL || ex.kind == HIR_EXPR_STRUCT_LIT {
@@ -4036,13 +4045,15 @@ fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, out: DomainVec[u32]
                     d += 1
                 }
                 if target.kind == HIR_EXPR_LOCAL {
-                    push_unique_local(out, target.data0)
+                    push_unique_local(out.ids, target.data0)
+                } else if target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX {
+                    out.complete = false
                 }
             }
         }
         let mut ai: i64 = 0
         while ai < alen {
-            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
             ai += 1
         }
         return
@@ -4052,34 +4063,38 @@ fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, out: DomainVec[u32]
         let alen = hir_i64(ex.data1)
         let mut ai: i64 = 0
         while ai < alen {
-            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
             ai += 1
         }
         return
     }
     if ex.kind == HIR_EXPR_ARRAY_LIT {
         if (ex.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
-            collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+            collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
         } else {
             let astart = hir_i64(ex.data0)
             let alen = hir_i64(ex.data1)
             let mut ai: i64 = 0
             while ai < alen {
-                collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+                collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
                 ai += 1
             }
         }
     }
 }
 
-fn collect_modified_locals_block_rec(hir: TypedHir, blk_id: u32, out: DomainVec[u32], depth: i64) -> void {
-    if depth > 64 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return }
+fn collect_modified_locals_block(hir: TypedHir, blk_id: u32, mut out: ModifiedLocals, depth: i64) -> void {
+    if !out.complete || blk_id == HIR_NONE { return }
+    if depth > 64 || hir_i64(blk_id) >= hir.blocks.len() {
+        out.complete = false
+        return
+    }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
     let mut si: i64 = 0
     while si < hir_i64(blk.stmt_len) {
         let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
         si += 1
-        if hir_i64(sid) >= hir.stmts.len() { continue }
+        if hir_i64(sid) >= hir.stmts.len() { out.complete = false; return }
         let st = hir.stmts.index_get(hir_i64(sid))
         if st.kind == HIR_STMT_ASSIGN {
             if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
@@ -4091,33 +4106,31 @@ fn collect_modified_locals_block_rec(hir: TypedHir, blk_id: u32, out: DomainVec[
                     d += 1
                 }
                 if target.kind == HIR_EXPR_LOCAL {
-                    push_unique_local(out, target.data0)
+                    push_unique_local(out.ids, target.data0)
+                } else if target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX {
+                    out.complete = false
                 }
             }
-            collect_modified_locals_expr(hir, st.data1, out, depth + 1)
-            collect_modified_locals_expr(hir, st.data2, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data1, mut out, depth + 1)
+            collect_modified_locals_expr(hir, st.data2, mut out, depth + 1)
         } else if st.kind == HIR_STMT_LET {
-            collect_modified_locals_expr(hir, st.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data1, mut out, depth + 1)
             if st.data3 != HIR_NONE {
-                collect_modified_locals_block_rec(hir, st.data3, out, depth + 1)
+                collect_modified_locals_block(hir, st.data3, mut out, depth + 1)
             }
         } else if st.kind == HIR_STMT_WHILE {
-            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
-            collect_modified_locals_block_rec(hir, st.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
+            collect_modified_locals_block(hir, st.data1, mut out, depth + 1)
         } else if st.kind == HIR_STMT_FOR {
-            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
-            collect_modified_locals_expr(hir, st.data2, out, depth + 1)
-            push_unique_local(out, st.data3)
-            collect_modified_locals_block_rec(hir, st.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
+            collect_modified_locals_expr(hir, st.data2, mut out, depth + 1)
+            push_unique_local(out.ids, st.data3)
+            collect_modified_locals_block(hir, st.data1, mut out, depth + 1)
         } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN {
-            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
         }
     }
-    collect_modified_locals_expr(hir, blk.tail_expr, out, depth + 1)
-}
-
-fn collect_modified_locals_block(hir: TypedHir, blk_id: u32, out: DomainVec[u32]) -> void {
-    collect_modified_locals_block_rec(hir, blk_id, out, 0)
+    collect_modified_locals_expr(hir, blk.tail_expr, mut out, depth + 1)
 }
 
 fn compound_assign_binop(op: i64) -> i64 {
@@ -4224,16 +4237,26 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         ctx.add_vc("loop_invariant_base", "loop_invariant_base",
             "loop invariant must hold on loop entry", s.span, smt_implies(active, inv_base))
 
-        let mod_locals = DomainVec[u32].with_capacity(8)
-        defer mod_locals.destroy()
-        collect_modified_locals_expr(ctx.hir, s.data0, mod_locals, 0)
-        collect_modified_locals_block(ctx.hir, s.data1, mod_locals)
+        let mut writes = ModifiedLocals { ids: DomainVec[u32].with_capacity(8), complete: true }
+        defer writes.ids.destroy()
+        collect_modified_locals_expr(ctx.hir, s.data0, mut writes, 0)
+        collect_modified_locals_block(ctx.hir, s.data1, mut writes, 0)
+        if !writes.complete {
+            // A partial write set could rule out reachable returns. Havoc every bound local.
+            writes.ids.clear()
+            let mut li: i64 = 0
+            while li < ctx.hir.locals.len() {
+                let lid = builtin.truncate[u32](li)
+                if st.get(local_key(lid)).is_some() { writes.ids.push(lid) }
+                li += 1
+            }
+        }
 
         // Inductive step: havoc modified locals, assume invariant && guard, run body, prove invariant'.
         let mut step_st = st.clone_state()
         let mut mi: i64 = 0
-        while mi < mod_locals.len() {
-            let lid = mod_locals.index_get(mi)
+        while mi < writes.ids.len() {
+            let lid = writes.ids.index_get(mi)
             mi += 1
             let loc = ctx.hir.locals.index_get(hir_i64(lid))
             let lname = ctx.hir.pool.sym_text(loc.name_sym)
