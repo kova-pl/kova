@@ -1,4 +1,5 @@
 #include "rt_sched_mail.h"
+#include "rt_sched_idle.h"
 
 /* Physical worker TLS. kova_sched_active_worker may also identify a
  * compensation carrier, which cannot consume pinned work. */
@@ -92,6 +93,8 @@ static inline size_t drain(ws_worker_t* worker, unsigned lane, keel_sl_task_layo
         unsigned state = atomic_exchange_explicit(&mail->claim, FREE, memory_order_acq_rel);
         if ((restored || state == CONTENDED) && atomic_load_explicit(hint, memory_order_acquire))
             kova_sched_idle_publish(worker->sched, worker, false);
+    } else if (count) {
+        kova_sched_idle_took_pinned(worker);
     }
     return count;
 }

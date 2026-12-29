@@ -30,6 +30,7 @@ bool kova_sched_idle_init(ws_worker_t* worker) {
     idle->woke = false;
     idle->dispatches = 0;
     idle->generation = 0;
+    idle->redirect_pending = false;
     worker->idle = idle;
     return true;
 }
@@ -141,8 +142,14 @@ void kova_sched_idle_wait(ws_worker_t* worker, uint32_t epoch, uint64_t deadline
 void kova_sched_idle_cancel(ws_worker_t* worker) {
     keel_sched_idle_t* idle = worker->idle;
     uint32_t word = atomic_exchange_explicit(&idle->word, KOVA_IDLE_ACTIVE, memory_order_acq_rel);
+    if (idle->waited) {
+        /* Selection happens after cancel. Keep the wake until we know
+         * whether pinned mail displaces the undirected work. */
+        idle->redirect_pending = word == KOVA_IDLE_REDIRECT;
+        return;
+    }
     /* The final probe found a task before we could wait. Pass a racing
      * undirected signal on before entering potentially blocking user code. */
-    if (!idle->waited && word == KOVA_IDLE_REDIRECT)
+    if (word == KOVA_IDLE_REDIRECT)
         kova_sched_idle_publish(worker->sched, NULL, false);
 }
