@@ -104,6 +104,8 @@ fn require_type(pool: CbpirInternPool, op: String, want: u32, got: u32) -> Resul
     return Ok(void)
 }
 
+struct BindingScope { owner: i64, parent: i64 }
+
 struct PodTypes {
     pod: CbpirPod,
     start: i64,
@@ -112,7 +114,7 @@ struct PodTypes {
     // IDs need storage, including sparse IDs well beyond the pod length.
     remap: DomainMap[u32, i64],
     bindings: DomainMap[i64, u32],
-    parents: DomainMap[i64, i64],
+    scopes: DomainVec[BindingScope],
     scope: i64,
 }
 
@@ -135,13 +137,29 @@ impl PodTypes {
         let _ = self.bindings.insert((scope << 32) | ix(sym), tid)
     }
 
+    // Different paths (e.g. OR patterns) can share a body. Keep the
+    // declaration owner and its incoming lexical environment separate.
+    fn enter(self, owner: i64, parent: i64) -> Result[i64, String] {
+        let mut at = parent
+        while at > 0 {
+            let frame = self.scopes.index_get(at - 1)
+            if frame.owner == owner { return Err("cyclic binding scope") }
+            at = frame.parent
+        }
+        self.scopes.push(BindingScope { owner: owner, parent: parent })
+        return Ok(self.scopes.len())
+    }
+
     fn check_binding(self, pool: CbpirInternPool, op: String, sym: u32, tid: u32) -> Result[void, String] {
         if ix(tid) >= pool.types.len() { return Err(op + " invalid binding type") }
         let mut scope = self.scope
         while true {
-            let decl = self.bindings.get((scope << 32) | ix(sym)) ?? {
+            let frame = if scope > 0 { self.scopes.index_get(scope - 1) } else {
+                BindingScope { owner: scope, parent: 0 }
+            }
+            let decl = self.bindings.get((frame.owner << 32) | ix(sym)) ?? {
                 if scope == 0 { break }
-                scope = self.parents.get(scope) ?? 0
+                scope = frame.parent
                 continue
             }
             if decl == tid { return Ok(void) }
@@ -161,12 +179,18 @@ impl PodTypes {
         if op == "VAR" && ix(sym) < pool.syms.len() && starts_with(pool.sym_str(sym), "$drop_") {
             return Ok(void)
         }
-        return Err(op + " undeclared symbol " + fmt_i64(ix(sym)))
+        let name = if ix(sym) < pool.syms.len() { pool.sym_str(sym) } else { fmt_i64(ix(sym)) }
+        return Err(op + " undeclared symbol " + name)
     }
 }
 
 fn collect_bindings(pool: CbpirInternPool, p: PodTypes, owner: i64, ins: CbpirInst) -> Result[void, String] {
-    if ins.opcode == CBPIR_OP_MATCH_ARM {
+    if ins.opcode == CBPIR_OP_LET {
+        // Lowering can leave unused temporary reads outside the executable
+        // graph. Only detached instructions consult this separate LET index.
+        let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { p.value_type(pool, ins.op1)? }
+        p.bind(-1, ins.op0, tid)
+    } else if ins.opcode == CBPIR_OP_MATCH_ARM {
         let pos = ix(ins.op2)
         if pos + 4 > pool.extra_u32.len() { return Err("MATCH_ARM missing metadata") }
         let count = ix(pool.extra_u32.index_get(pos + 3))
@@ -518,24 +542,22 @@ fn queue_block(pool: CbpirInternPool, p: PodTypes, work: DomainVec[ScopedInst],
     if start + ix(block.insts_len) > pool.extra_u32.len() { return Err("truncated binding block") }
     // Block scopes follow the instruction-owned scopes. Register local
     // declarations before visiting any expressions, including the tail.
-    let body = if id == p.pod.entry_block { 0 } else { p.count + 1 + ix(id) }
-    if body != 0 {
-        if let Some(parent) = p.parents.get(body) {
-            if parent != scope { return Err("conflicting block scopes") }
-            return Ok(void)
+    let owner = p.count + 1 + ix(id)
+    let mut body = scope
+    for j in 0..ix(block.insts_len) {
+        let i = ix(pool.extra_u32.index_get(start + j))
+        if i >= p.count { return Err("invalid block instruction") }
+        let ins = pool.insts.index_get(p.start + i)
+        if ins.opcode == CBPIR_OP_LET {
+            if body == scope { body = p.enter(owner, scope)? }
+            let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { p.value_type(pool, ins.op1)? }
+            p.bind(owner, ins.op0, tid)
         }
-        let _ = p.parents.insert(body, scope)
     }
     // Push in reverse so diagnostics follow statement order.
     queue_value(p, work, body, block.tail_inst)
     for j in 0..ix(block.insts_len) {
         let i = ix(pool.extra_u32.index_get(start + ix(block.insts_len) - 1 - j))
-        if i >= p.count { return Err("invalid block instruction") }
-        let ins = pool.insts.index_get(p.start + i)
-        if ins.opcode == CBPIR_OP_LET {
-            let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { p.value_type(pool, ins.op1)? }
-            p.bind(body, ins.op0, tid)
-        }
         work.push(ScopedInst { index: i, scope: body })
     }
     return Ok(void)
@@ -545,12 +567,9 @@ fn queue_children(pool: CbpirInternPool, p: PodTypes, work: DomainVec[ScopedInst
                   item: ScopedInst, ins: CbpirInst) -> Result[void, String] {
     let op = ins.opcode
     let scope = item.scope
-    let child = item.index + 1
-    if op == CBPIR_OP_MATCH_ARM || op == CBPIR_OP_CATCH || op == CBPIR_OP_FOR {
-        if let Some(parent) = p.parents.get(child) {
-            if parent != scope { return Err("conflicting binding scopes") }
-        } else { let _ = p.parents.insert(child, scope) }
-    }
+    let child = if op == CBPIR_OP_MATCH_ARM || op == CBPIR_OP_CATCH || op == CBPIR_OP_FOR {
+        p.enter(item.index + 1, scope)?
+    } else { scope }
     if op == CBPIR_OP_MATCH_ARM {
         if (ins.flags & CBPIR_IF_AUX_A) != 0 { queue_value(p, work, child, ins.op0) }
         else { queue_block(pool, p, work, child, ins.op0)? }
@@ -615,11 +634,11 @@ fn verify_pod(pool: CbpirInternPool, pod: CbpirPod, fd: CbpirFuncDecl) -> Result
     let mut p = PodTypes {
         pod: pod, start: ix(pod.insts_start), count: ix(pod.insts_len),
         remap: DomainMap[u32, i64].new(), bindings: DomainMap[i64, u32].new(),
-        parents: DomainMap[i64, i64].new(), scope: 0
+        scopes: DomainVec[BindingScope].new(), scope: 0
     }
     defer p.remap.drop()
     defer p.bindings.drop()
-    defer p.parents.drop()
+    defer p.scopes.drop()
     if p.start + p.count > pool.insts.len() { return Err("invalid instruction range") }
     if ix(fd.params_start) + ix(fd.params_len) > pool.fields.len() { return Err("invalid parameter range") }
     for i in 0..ix(fd.params_len) {
@@ -673,7 +692,7 @@ fn verify_pod(pool: CbpirInternPool, pod: CbpirPod, fd: CbpirFuncDecl) -> Result
             }
             queue_children(pool, p, work, item, ins)?
         }
-        p.scope = 0
+        p.scope = -1
     }
     // Detached instructions cannot inherit declarations from sibling arms.
     for i in 0..p.count {
