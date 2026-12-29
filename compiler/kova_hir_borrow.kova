@@ -58,7 +58,17 @@ impl BorrowFlow {
     }
 }
 
+// A defer can precede later declarations in its block. Keep the block's
+// live declaration list so an early exit sees exactly the locals in scope.
+struct DeferredExit {
+    stmt: u32,
+    local_mark: i64,
+    declared: DomainVec[LocalId],
+}
+
 struct LoopContext {
+    local_mark: i64,
+    defer_mark: i64,
     depth: i64,
     header_block: i64,
     exit_block: i64,
@@ -127,6 +137,7 @@ struct BorrowState {
     field_owners: DomainVec[i64],
     decl_loop_depth: DomainVec[i64],
     active_locals: DomainVec[LocalId],
+    active_defers: DomainVec[DeferredExit],
     loop_stack: DomainVec[LoopContext],
     loop_depth: i64,
     diverged: bool,
@@ -277,6 +288,7 @@ impl BorrowState {
             field_starts: starts, field_names: names, field_owners: owners,
             decl_loop_depth: ldepths,
             active_locals: DomainVec[LocalId].with_capacity(16),
+            active_defers: DomainVec[DeferredExit].with_capacity(4),
             loop_stack: DomainVec[LoopContext].with_capacity(4),
             loop_depth: 0,
             diverged: false,
@@ -344,6 +356,7 @@ impl BorrowState {
         self.borrowed_param_kind.destroy()
         self.borrowed_pat_roots.destroy()
         self.active_locals.destroy()
+        self.active_defers.destroy()
         let mut li: i64 = 0
         while li < self.loop_stack.len() {
             let lctx = self.loop_stack.index_get(li)
@@ -9683,14 +9696,6 @@ fn emit_block_drops(hir: TypedHir, bs: BorrowState, declared: DomainVec[LocalId]
     }
 }
 
-fn emit_scope_drops_from(hir: TypedHir, bs: BorrowState, start_idx: i64, span: AstSpan, is_err: bool) -> void {
-    let mut i = bs.active_locals.len()
-    while i > start_idx {
-        i -= 1
-        emit_local_exit(hir, bs, bs.active_locals.index_get(i), span, is_err)
-    }
-}
-
 // Include pattern and induction bindings, even when they have no drop glue.
 fn invalidate_loop_captures(mut bs: BorrowState, span: AstSpan) -> BorrowState {
     if bs.closure_loans.len() == 0 || bs.loop_stack.len() == 0 { return bs }
@@ -9809,17 +9814,47 @@ fn finish_bindings(hir: TypedHir, mut bs: BorrowState, mark: i64, result: ExprId
     return bs
 }
 
-fn emit_loop_drops(hir: TypedHir, mut bs: BorrowState, target_loop_depth: i64, span: AstSpan) -> BorrowState {
+fn check_deferred_exit(hir: TypedHir, mut bs: BorrowState, sid: u32) -> BorrowState {
+    let st = hir.stmts.index_get(hir_i64(sid))
+    if st.kind == HIR_STMT_ERRDEFER {
+        let before = clone_own_states(bs.own_states)
+        let links = clone_manager_links(bs.manager_links)
+        defer before.destroy()
+        defer links.destroy()
+        bs = borrow_check_expr(hir, bs, st.data0, false)
+        join_own_states(bs.own_states, before)
+        join_manager_links(bs.manager_links, links)
+        return bs
+    }
+    return borrow_check_expr(hir, bs, st.data0, false)
+}
+
+// Unwind on the actual jump edge, even when another branch falls through.
+// Defers in the same block run in LIFO order before any of its locals die.
+// Restore the lexical stack for siblings, keeping the CFG events on this path.
+fn unwind_jump(hir: TypedHir, mut bs: BorrowState, local_mark: i64, defer_mark: i64, span: AstSpan) -> BorrowState {
+    let pending = DomainVec[DeferredExit].with_capacity(bs.active_defers.len() - defer_mark)
+    defer pending.destroy()
     let mut i = bs.active_locals.len()
-    while i > 0 {
+    while i > local_mark || bs.active_defers.len() > defer_mark {
+        if bs.active_defers.len() > defer_mark {
+            let action = bs.active_defers.index_get(bs.active_defers.len() - 1)
+            if i <= action.local_mark + action.declared.len() {
+                pending.push(action)
+                let _ = bs.active_defers.pop()
+                bs = check_deferred_exit(hir, bs, action.stmt)
+                continue
+            }
+        }
         i -= 1
         let lid = bs.active_locals.index_get(i)
-        let sl = bs.slot(lid)
-        if sl < 0 || bs.decl_loop_depth.index_get(sl) < target_loop_depth {
-            break
-        }
         bs = end_local_storage(hir, bs, lid, span)
         emit_local_exit(hir, bs, lid, span, false)
+    }
+    let mut j = pending.len()
+    while j > 0 {
+        j -= 1
+        bs.active_defers.push(pending.index_get(j))
     }
     return bs
 }
@@ -10122,10 +10157,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
     let s_len = hir_i64(blk.stmt_len)
     let declared = DomainVec[LocalId].with_capacity(8)
     defer declared.destroy()
-    let block_defers = DomainVec[ExprId].with_capacity(4)
-    defer block_defers.destroy()
-    let block_defer_is_err = DomainVec[bool].with_capacity(4)
-    defer block_defer_is_err.destroy()
+    let defer_mark = bs.active_defers.len()
     let active_mark = bs.active_locals.len()
 
     let mut returned = false
@@ -10312,14 +10344,15 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs = borrow_check_expr(hir, bs, val_e, true)
                 check_return_borrow_escape(hir, bs, val_e, st.span)
             }
-            emit_scope_drops_from(hir, bs, 0, st.span, false)
+            if !bs.diverged { bs = unwind_jump(hir, bs, 0, 0, st.span) }
             bs.diverged = true
             returned = true
             break
         } else if st.kind == HIR_STMT_BREAK {
             if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
-                bs = emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+                let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
+                bs = unwind_jump(hir, bs, ctx.local_mark, ctx.defer_mark, st.span)
                 bs_record_loop_break(bs)
             }
             bs.diverged = true
@@ -10328,7 +10361,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         } else if st.kind == HIR_STMT_CONTINUE {
             if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
-                bs = emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+                let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
+                bs = unwind_jump(hir, bs, ctx.local_mark, ctx.defer_mark, st.span)
                 bs_record_loop_continue(bs)
             }
             bs.diverged = true
@@ -10449,6 +10483,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
 
             bs.loop_stack.push(LoopContext {
+                local_mark: binding_mark, defer_mark: bs.active_defers.len(),
                 depth: bs.loop_depth,
                 header_block: header_blk,
                 exit_block: exit_blk,
@@ -10551,8 +10586,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     "loop inside `with (mem: ...)` allocates into the enclosing arena without resetting or scoping per iteration; help: wrap each iteration in a short-lived ScopeArena.scoped(...) or call scratch.step(...) / arena.reset() per iteration")
             }
         } else if st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
-            block_defers.push(st.data0)
-            block_defer_is_err.push(st.kind == HIR_STMT_ERRDEFER)
+            bs.active_defers.push(DeferredExit {
+                stmt: sid, local_mark: active_mark, declared: declared,
+            })
         }
         i += 1
     }
@@ -10571,23 +10607,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
         }
     }
-    let mut di = block_defers.len()
-    while di > 0 {
-        di -= 1
-        let defer_e = block_defers.index_get(di)
-        if block_defer_is_err.index_get(di) {
-            let before_errdefer = clone_own_states(bs.own_states)
-            let before_errdefer_links = clone_manager_links(bs.manager_links)
-            defer before_errdefer_links.destroy()
-            bs = borrow_check_expr(hir, bs, defer_e, false)
-            join_own_states(bs.own_states, before_errdefer)
-            join_manager_links(bs.manager_links, before_errdefer_links)
-            before_errdefer.destroy()
-        } else {
-            bs = borrow_check_expr(hir, bs, defer_e, false)
-        }
+    while bs.active_defers.len() > defer_mark {
+        let action = bs.active_defers.index_get(bs.active_defers.len() - 1)
+        let _ = bs.active_defers.pop()
+        if !returned && !bs.diverged { bs = check_deferred_exit(hir, bs, action.stmt) }
     }
-    if !returned {
+    if !returned && !bs.diverged {
         // End-of-scope invalidates even a Copy source. A later use of a
         // holder defined outside this block must not dereference its slot.
         if bs.closure_loans.len() > 0 && declared.len() > 0 && blk.scope_depth > 1 {
@@ -10687,7 +10712,7 @@ fn hir_run_borrow_pass_for_target(input: TypedHir, target: HirTargetLayout) -> T
         bs = borrow_check_block(body_hir, bs, body.root_block)
 
         // Check parameter linearity (`once fn` params dropped without invocation) & param `@unique` drops
-        // only on non-diverging fallthrough; explicit `return` already ran `emit_scope_drops_from`.
+        // only on non-diverging fallthrough; explicit `return` already ran `unwind_jump`.
         if !bs.diverged {
             emit_block_drops(hir, bs, param_locals, f.span)
         }

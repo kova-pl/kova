@@ -61,6 +61,24 @@ fn main() -> i64 {{ return 0 }}
             with self.subTest(body=body):
                 self.check_probe(f"let item: Option[[2]i64] = Some([1, 2])\n    {body}\n    return v[0]")
 
+    def test_return_unwind(self):
+        for path in ("return 0", "if flag { return 0 }"):
+            with self.subTest(path=path):
+                self.check_probe(f"""defer {{ let _ = v[0] }}
+    {{
+        let a: [2]i64 = [1, 2]
+        v = a[..]
+        {path}
+        v = outer[..]
+    }}
+    return 0""")
+        self.check_probe("""{
+        defer { let _ = v[0] }
+        let a: [2]i64 = [1, 2]
+        v = a[..]
+        return 0
+    }""", ())
+
     def test_deep_inline_storage(self):
         types = """struct A { data: [2]i64 }
 struct B { a: A }
