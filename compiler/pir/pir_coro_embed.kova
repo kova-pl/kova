@@ -1,0 +1,174 @@
+//! Bottom-up planning of serialized, statically dispatched child activations.
+package stage1.pir.pir_coro_embed
+
+import stage1.pir.cbpir_format.{
+    CBPIR_CONST_INT, CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
+    CBPIR_TY_ARRAY, CbpirField, CbpirInternPool, CbpirType,
+}
+import stage1.pir.pir_coro_frame.{CoroAbiTypes, PirCoroPlan, cf_i64, cf_u32}
+import stage1.pir.pir_coro_layout.{append_frame_field, storage_shape}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+// Includes recursively embedded regions. The limit controls the cost of a
+// cold branch in its parent, never the size of an arena-allocated activation.
+const EMBED_BUDGET: i64 = 512
+
+struct CallEdge {
+    caller: i64,
+    callee: i64,
+    next: i64,
+    reverse: i64,
+}
+
+pub struct EmbedGraph {
+    pub order: DomainVec[i64],
+    forward: DomainVec[i64],
+    reverse: DomainVec[i64],
+    edges: DomainVec[CallEdge],
+    recursive: DomainVec[bool],
+    sizes: DomainVec[i64],
+    inits: DomainVec[u32],
+}
+
+impl EmbedGraph {
+    pub fn build(pool: CbpirInternPool, resumes: DomainVec[u32]) -> EmbedGraph {
+        let n = resumes.len()
+        let graph = EmbedGraph {
+            order: DomainVec[i64].with_capacity(n),
+            forward: DomainVec[i64].with_capacity(n), reverse: DomainVec[i64].with_capacity(n),
+            edges: DomainVec[CallEdge].new(), recursive: DomainVec[bool].with_capacity(n),
+            sizes: DomainVec[i64].with_capacity(n), inits: DomainVec[u32].with_capacity(n),
+        }
+        for _ in 0..n {
+            graph.forward.push(-1)
+            graph.reverse.push(-1)
+            graph.recursive.push(false)
+            graph.sizes.push(0)
+            graph.inits.push(CBPIR_NONE)
+        }
+        for i in 0..n {
+            if resumes.index_get(i) == CBPIR_NONE { continue }
+            let pod = pool.pods.index_get(cf_i64(pool.funcs.index_get(i).pod_index))
+            for k in 0..cf_i64(pod.insts_len) {
+                let ins = pool.insts.index_get(cf_i64(pod.insts_start) + k)
+                if (ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED) ||
+                    (ins.flags & CBPIR_IF_AUX_A) != 0 { continue }
+                let child = cf_i64(ins.op2)
+                if child >= n || resumes.index_get(child) == CBPIR_NONE { continue }
+                let idx = graph.edges.len()
+                graph.edges.push(CallEdge {
+                    caller: i, callee: child, next: graph.forward.index_get(i),
+                    reverse: graph.reverse.index_get(child),
+                })
+                let _ = graph.forward.set(i, idx)
+                let _ = graph.reverse.set(child, idx)
+                if i == child { let _ = graph.recursive.set(i, true) }
+            }
+        }
+        graph.components()
+        return graph
+    }
+
+    // Iterative Kosaraju. Neither a deep call chain nor a recursive SCC
+    // consumes compiler native stack. Finish order visits children first.
+    fn components(self) {
+        let n = self.forward.len()
+        let work = DomainVec[i64].new(); defer work.drop()
+        let seen = DomainVec[bool].with_capacity(n); defer seen.drop()
+        for _ in 0..n { seen.push(false) }
+        for root in 0..n {
+            if seen.index_get(root) { continue }
+            work.push(root)
+            while let Some(i) = work.pop() {
+                if i < 0 { self.order.push(-1 - i); continue }
+                if seen.index_get(i) { continue }
+                let _ = seen.set(i, true)
+                work.push(-1 - i)
+                let mut e = self.forward.index_get(i)
+                while e >= 0 {
+                    let edge = self.edges.index_get(e)
+                    work.push(edge.callee)
+                    e = edge.next
+                }
+            }
+        }
+        let mut k = n
+        while k > 0 {
+            k -= 1
+            let root = self.order.index_get(k)
+            if !seen.index_get(root) { continue }
+            work.push(root)
+            while let Some(i) = work.pop() {
+                if !seen.index_get(i) { continue }
+                let _ = seen.set(i, false)
+                if i != root {
+                    let _ = self.recursive.set(i, true)
+                    let _ = self.recursive.set(root, true)
+                }
+                let mut e = self.reverse.index_get(i)
+                while e >= 0 {
+                    let edge = self.edges.index_get(e)
+                    work.push(edge.caller)
+                    e = edge.reverse
+                }
+            }
+        }
+    }
+
+    pub fn destroy(self) {
+        self.order.drop()
+        self.forward.drop()
+        self.reverse.drop()
+        self.edges.drop()
+        self.recursive.drop()
+        self.sizes.drop()
+        self.inits.drop()
+    }
+
+    pub fn publish(self, fn_id: i64, init: u32) { let _ = self.inits.set(fn_id, init) }
+
+    pub fn reserve(self, pool: CbpirInternPool, abi: CoroAbiTypes, mut plan: PirCoroPlan) -> Result[bool, String] {
+        let id = cf_i64(plan.fn_id)
+        let mut e = self.forward.index_get(id)
+        let mut largest: i64 = 0
+        while e >= 0 {
+            let edge = self.edges.index_get(e)
+            let init = self.inits.index_get(edge.callee)
+            if init != CBPIR_NONE {
+                let bytes = self.sizes.index_get(edge.callee)
+                if bytes > largest { largest = bytes }
+                let _ = plan.children.insert(cf_u32(edge.callee), init)
+            }
+            e = edge.next
+        }
+        // A transferred parent cannot run (including cancellation) until
+        // its active child has been popped. All sites share this one region.
+        if largest > 0 {
+            let count = pool.intern_const_scalar(builtin.lossy_to[u64](largest), CBPIR_CONST_INT, abi.t_u64)?
+            let tid = pool.intern_type("$coro.child." + fmt_i64(largest), CbpirType {
+                kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 0,
+                name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: abi.t_u8, second: count,
+                extra_start: 0, extra_len: 0,
+            })?
+            let name = pool.intern_sym("$child")?
+            plan.child_field = append_frame_field(pool, plan.frame_type_id, CbpirField {
+                name_sym: name, type_id: tid, align: 16, flags: 0,
+            })
+        }
+        if self.recursive.index_get(id) || self.reverse.index_get(id) < 0 { return Ok(false) }
+        let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
+        if ty.align > 16 { return Ok(false) }
+        let mut bytes: i64 = 0
+        for i in 0..cf_i64(ty.extra_len) {
+            let f = pool.fields.index_get(cf_i64(ty.extra_start) + i)
+            let item = storage_shape(pool, f.type_id, 0)
+            if item.bytes < 0 || item.bytes > EMBED_BUDGET { return Ok(false) }
+            let a = cf_i64(if f.align > item.alignment { f.align } else { item.alignment })
+            bytes = ((bytes + a - 1) / a) * a + item.bytes
+            if bytes > EMBED_BUDGET { return Ok(false) }
+        }
+        let _ = self.sizes.set(id, ((bytes + 15) / 16) * 16)
+        return Ok(true)
+    }
+}

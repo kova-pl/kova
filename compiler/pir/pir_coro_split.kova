@@ -19,11 +19,12 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_UNREACHABLE,
     CbpirField, CbpirFuncDecl, CbpirInternPool, cbpir_decode_to_pool,
 }
+import stage1.pir.pir_coro_embed.{EmbedGraph}
 import stage1.pir.pir_coro_frame.{
     CORO_FLD_FIRST_PAYLOAD, CORO_FLD_OUT_PTR, CORO_HDR_DESTROY_FN, CORO_HDR_FLAGS,
     CORO_HDR_FN_NAME, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CORO_HDR_RESUME_FN,
     CORO_HDR_STATE, CORO_HDR_SUSPEND_PT, CTX_FLD_ACTIVE_FRAME, CTX_FLD_FRAME_HEAD,
-    CoroAbiTypes, CoroSplitAbiFacts, PirCoroPlan, CoroRtFns, KOVA_CORO_HDR_HAS_DEFER, KOVA_CORO_HDR_PINNED,
+    CoroAbiTypes, CoroSplitAbiFacts, PirCoroPlan, CoroRtFns, KOVA_CORO_HDR_EMBEDDED, KOVA_CORO_HDR_HAS_DEFER, KOVA_CORO_HDR_PINNED,
     RawPodBuilder, cf_i64, cf_u32, coro_build_plan_with_abi, coro_collect_split_abi_facts,
     coro_declare_extern, coro_declare_rt_fns, coro_inst_is_suspend_point_with_abi, coro_intern_abi_types,
     coro_intern_ptr_mut, coro_is_void_ty,
@@ -101,12 +102,17 @@ fn declare_sl_init_with_suffix(pool: CbpirInternPool, abi: CoroAbiTypes, orig_fd
     pool.fields.try_push(CbpirField { name_sym: pool.intern_sym("$out")?, type_id: abi.t_ptr_void, align: 8, flags: 0 }) catch {
         return Err("pir_coro_split: oom sl_init out param")
     }
+    let in_place = suffix == "$sl_init_in_place"
+    if in_place {
+        let storage = pool.intern_sym("$storage")?
+        pool.fields.push(CbpirField { name_sym: storage, type_id: abi.t_ptr_void, align: 8, flags: 0 })
+    }
     let mut flags = CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SUSPEND
     if is_extern { flags = flags | CBPIR_FN_EXTERN }
     let fid = cf_u32(pool.funcs.len())
     pool.funcs.try_push(CbpirFuncDecl {
         name_sym: name_sym, link_sym: link_sym, export_sym: CBPIR_NONE,
-        ret_type: abi.t_ptr_void, params_start: pstart, params_len: cf_u32(orig_pl + 2),
+        ret_type: abi.t_ptr_void, params_start: pstart, params_len: cf_u32(orig_pl + (if in_place { 3 } else { 2 })),
         decl_span: orig_fd.decl_span, tls_dtor_fn: CBPIR_NONE,
         flags: flags, pod_index: CBPIR_NONE, effect_mask: 0,
     }) catch { return Err("pir_coro_split: oom sl_init decl") }
@@ -164,7 +170,7 @@ fn emit_alloc_fail_trap(pool: CbpirInternPool, abi: CoroAbiTypes, b: RawPodBuild
 
 fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                 plan: PirCoroPlan, sl_init_fn: u32, sl_resume_fn: u32,
-                sl_destroy_fn: u32, fatal_trap_fn: u32) -> Result[void, String] {
+                sl_destroy_fn: u32, fatal_trap_fn: u32, in_place: bool) -> Result[void, String] {
     let orig_fd = pool.funcs.index_get(cf_i64(plan.fn_id))
     let orig_pod = pool.pods.index_get(cf_i64(plan.pod_idx))
     let fn_name = pool.sym_str(orig_fd.name_sym)
@@ -184,25 +190,33 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let reservation = if ty.align > 16 {
         b.emit(CBPIR_OP_ADD, 0, abi.t_u64, sz_aligned, b.c_scalar(pool, builtin.to[u64](ty.align), abi.t_u64)?, 0)
     } else { sz_aligned }
-    let flags_alloca = b.emit(CBPIR_OP_ALLOCA, 0, abi.t_ptr_u32, 0, 0, 0)
     let c0_u32 = b.c_scalar(pool, 0, abi.t_u32)?
-    let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, flags_alloca, c0_u32, 0)
-    let alloc_args = DomainVec[u32].with_capacity(3); defer alloc_args.drop()
-    alloc_args.push(p_ctx); alloc_args.push(reservation); alloc_args.push(flags_alloca)
-    let alloc_ret_tid = pool.funcs.index_get(cf_i64(rt.fn_frame_alloc)).ret_type
-    let raw_call = b.call_fn(pool, rt.fn_frame_alloc, alloc_args, alloc_ret_tid, false)?
-    let allocation = if alloc_ret_tid != abi.t_ptr_void {
-        b.emit(CBPIR_OP_CAST, 0, abi.t_ptr_void, raw_call, 0, 0)
-    } else { raw_call }
-
     let c_null = b.c_scalar(pool, 0, abi.t_ptr_void)?
-    let alloc_ok_bb = b.new_block(); let alloc_fail_bb = b.new_block()
-    b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, allocation, c_null, 0), alloc_ok_bb, alloc_fail_bb, abi.t_void)
+    let mut allocation = CBPIR_NONE
+    let mut alloc_flg = CBPIR_NONE
+    if in_place {
+        allocation = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, cf_u32(2 + plen), 0, 0)
+        alloc_flg = b.c_scalar(pool, KOVA_CORO_HDR_EMBEDDED, abi.t_u32)?
+    } else {
+        let flags_alloca = b.emit(CBPIR_OP_ALLOCA, 0, abi.t_ptr_u32, 0, 0, 0)
+        let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, flags_alloca, c0_u32, 0)
+        let alloc_args = DomainVec[u32].with_capacity(3); defer alloc_args.drop()
+        alloc_args.push(p_ctx); alloc_args.push(reservation); alloc_args.push(flags_alloca)
+        let alloc_ret_tid = pool.funcs.index_get(cf_i64(rt.fn_frame_alloc)).ret_type
+        let raw_call = b.call_fn(pool, rt.fn_frame_alloc, alloc_args, alloc_ret_tid, false)?
+        allocation = if alloc_ret_tid != abi.t_ptr_void {
+            b.emit(CBPIR_OP_CAST, 0, abi.t_ptr_void, raw_call, 0, 0)
+        } else { raw_call }
 
-    b.set_block(alloc_fail_bb)
-    emit_alloc_fail_trap(pool, abi, b, fatal_trap_fn, "coroutine frame allocation failed")?
+        let alloc_ok_bb = b.new_block(); let alloc_fail_bb = b.new_block()
+        b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, allocation, c_null, 0), alloc_ok_bb, alloc_fail_bb, abi.t_void)
 
-    b.set_block(alloc_ok_bb)
+        b.set_block(alloc_fail_bb)
+        emit_alloc_fail_trap(pool, abi, b, fatal_trap_fn, "coroutine frame allocation failed")?
+
+        b.set_block(alloc_ok_bb)
+        alloc_flg = b.emit(CBPIR_OP_LOAD, 0, abi.t_u32, flags_alloca, 0, 0)
+    }
     // The arena guarantees 16 bytes. For a stricter alignment keep the
     // original allocation so destroy can still perform the exact LIFO free.
     let raw = if ty.align > 16 {
@@ -245,7 +259,6 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let mut static_flags: u64 = 0
     if plan.cleanups.len() > 0 { static_flags = static_flags | KOVA_CORO_HDR_HAS_DEFER }
     if (orig_fd.flags & CBPIR_FN_PINNED) != 0 { static_flags = static_flags | KOVA_CORO_HDR_PINNED }
-    let alloc_flg = b.emit(CBPIR_OP_LOAD, 0, abi.t_u32, flags_alloca, 0, 0)
     let final_flg = if static_flags != 0 {
         b.emit(CBPIR_OP_BIT_OR, 0, abi.t_u32, alloc_flg, b.c_scalar(pool, static_flags, abi.t_u32)?, 0)
     } else { alloc_flg }
@@ -396,6 +409,10 @@ fn plan_storage(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns, plan: P
     }
     while pool.extra_u32.len() > start { let _ = pool.extra_u32.pop() }
     color_frame(pool, plan.frame_type_id, CORO_FLD_FIRST_PAYLOAD, plan.live, plan.physical)
+    return Ok(void)
+}
+
+fn reserve_allocation_ptr(pool: CbpirInternPool, abi: CoroAbiTypes, plan: PirCoroPlan) -> Result[void, String] {
     if pool.types.index_get(cf_i64(plan.frame_type_id)).align > 16 {
         let sym = pool.intern_sym("$allocation")?
         let _ = append_frame_field(pool, plan.frame_type_id, CbpirField {
@@ -474,7 +491,10 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool) -> Re
         }
     }
 
-    for fi in 0..orig_fn_count {
+    let graph = EmbedGraph.build(pool, sl_resume_map)
+    defer graph.destroy()
+    for order_idx in 0..graph.order.len() {
+        let fi = graph.order.index_get(order_idx)
         let sl_res = sl_resume_map.index_get(fi)
         let sl_init_fn = sl_init_map.index_get(fi)
         let vinit_fn = sl_vinit_map.index_get(fi)
@@ -489,10 +509,17 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool) -> Re
             continue
         }
         let fd = pool.funcs.index_get(fi)
-        let plan = coro_build_plan_with_abi(pool, abi, cf_u32(fi), fd.pod_index, may_susp, abi_facts)?; defer plan.destroy()
+        let mut plan = coro_build_plan_with_abi(pool, abi, cf_u32(fi), fd.pod_index, may_susp, abi_facts)?; defer plan.destroy()
         plan_storage(pool, abi, rt, plan, may_susp, sl_init_map)?
+        let eligible = graph.reserve(pool, abi, mut plan)?
+        reserve_allocation_ptr(pool, abi, plan)?
         verify_frame_layout(pool, plan)?
-        emit_sl_init(pool, abi, rt, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi), fatal_trap_fn)?
+        if eligible {
+            let entry = declare_sl_init_with_suffix(pool, abi, fd, false, "$sl_init_in_place")?
+            emit_sl_init(pool, abi, rt, plan, entry, sl_res, sl_destroy_map.index_get(fi), fatal_trap_fn, true)?
+            graph.publish(fi, entry)
+        }
+        emit_sl_init(pool, abi, rt, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi), fatal_trap_fn, false)?
         if vinit_fn != CBPIR_NONE { emit_sl_vinit_forwarder(pool, abi, vinit_fn, sl_init_fn)? }
         let cinit_fn = sl_cinit_map.index_get(fi)
         if cinit_fn != CBPIR_NONE { emit_sl_vinit_forwarder(pool, abi, cinit_fn, sl_init_fn)? }

@@ -5,7 +5,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST,
     CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR, CBPIR_OP_JUMP, CBPIR_OP_MATCH,
     CBPIR_OP_MATCH_ARM, CBPIR_OP_NE, CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH,
-    CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_XTAG_VALUE, CbpirInst, CbpirInternPool, CbpirPod,
+    CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_TY_ARRAY, CBPIR_XTAG_VALUE, CbpirInst, CbpirInternPool, CbpirPod,
 }
 import stage1.pir.pir_coro_frame.{
     CORO_CLEANUP_DEFER, CORO_FLD_FIRST_PAYLOAD, CORO_HDR_DESTROY_FN, CORO_HDR_STATE,
@@ -269,6 +269,15 @@ pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init:
 // logical slot remains typed even when the physical field is a larger union.
 pub fn verify_frame_layout(pool: CbpirInternPool, plan: PirCoroPlan) -> Result[void, String] {
     let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
+    if !plan.children.is_empty() {
+        if plan.child_field < CORO_FLD_FIRST_PAYLOAD || plan.child_field >= ty.extra_len {
+            return Err("pir_coro: missing embedded activation")
+        }
+        let child = pool.fields.index_get(cf_i64(ty.extra_start + plan.child_field))
+        if child.align < 16 || pool.types.index_get(cf_i64(child.type_id)).kind != CBPIR_TY_ARRAY {
+            return Err("pir_coro: invalid embedded activation region")
+        }
+    }
     let n = plan.slots.len()
     if plan.physical.len() != n + cleanup_word_count(plan.cleanups.len()) - 1 {
         return Err("pir_coro: incomplete frame mapping")
@@ -283,7 +292,7 @@ pub fn verify_frame_layout(pool: CbpirInternPool, plan: PirCoroPlan) -> Result[v
             if i >= n || plan.live.persistent.index_get(i) { return Err("pir_coro: missing live frame value") }
             continue
         }
-        if idx < CORO_FLD_FIRST_PAYLOAD || idx >= ty.extra_len { return Err("pir_coro: invalid storage field") }
+        if idx == plan.child_field || idx < CORO_FLD_FIRST_PAYLOAD || idx >= ty.extra_len { return Err("pir_coro: invalid storage field") }
         let field = pool.fields.index_get(cf_i64(ty.extra_start + idx))
         if i < n {
             let logical = plan.slots.index_get(i)
