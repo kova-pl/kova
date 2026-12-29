@@ -68,6 +68,16 @@ class FrameTests(unittest.TestCase):
         self.assertNotIn("alloca [512 x i64]", self.body("scratch", "destroy"))
         self.assertEqual(self.frame_size("scratch"), self.frame_size("baseline"))
 
+    def test_enum_match_scratch(self):
+        # Both the enum and its bound array exceed 4 KiB. Only scalar
+        # scratch is needed here. Check every alloca regardless of its name.
+        for entry in ("resume", "destroy"):
+            with self.subTest(entry=entry):
+                slots = re.findall(r"= alloca (.+)", self.body("enum_match", entry))
+                for slot in slots:
+                    self.assertRegex(slot, r"^(?:i(?:1|8|16|32|64)|ptr), align (?:1|2|4|8|16)$")
+                self.assertLessEqual(len(slots) * 16, 8192)
+
     def test_bounded_scratch(self):
         baseline = self.frame_size("baseline")
         # Both oversized branches can share one physical field.
