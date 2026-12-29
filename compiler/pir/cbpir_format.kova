@@ -1812,3 +1812,86 @@ pub fn cbpir_decode_to_pool(blob: DomainBytes) -> Result[(CbpirInternPool, Cbpir
 
     return Ok((pool, hdr))
 }
+
+// A nonzero pod.reserved is a one-based ExtraU32 offset. The header holds
+// magic, record count, then sorted fixed-width rows. Paths are separate
+// vectors of field ordinals, independent of local/temporary spellings.
+// Zero remains the v1 encoding for a producer without cleanup metadata.
+pub const CBPIR_CLEANUP_MAGIC: u32 = 0x314e4c43
+pub const CBPIR_CLEANUP_WORDS: i64 = 8
+pub const CBPIR_BIND_INIT: u32 = 1
+pub const CBPIR_BIND_MOVE: u32 = 2
+pub const CBPIR_BIND_GUARD: u32 = 3
+pub const CBPIR_BIND_WRITE: u32 = 4
+
+pub struct CbpirCleanupBinding {
+    pub inst: u32,
+    pub role: u32,
+    pub destination: u32,
+    pub root: u32,
+    pub owner: u32,
+    pub kind: u32,
+    pub path_start: u32,
+    pub path_len: u32
+}
+
+pub fn cbpir_emit_cleanup(pool: CbpirInternPool, rows: DomainVec[CbpirCleanupBinding]) -> Result[u32, String] {
+    let at = pool.push_extra(CBPIR_CLEANUP_MAGIC)?
+    let count = cbpir_u32_id(rows.len())?
+    let _ = pool.push_extra(count)?
+    for i in 0..rows.len() {
+        let row = rows.index_get(i)
+        let _ = pool.push_extra(row.inst)?
+        let _ = pool.push_extra(row.role)?
+        let _ = pool.push_extra(row.destination)?
+        let _ = pool.push_extra(row.root)?
+        let _ = pool.push_extra(row.owner)?
+        let _ = pool.push_extra(row.kind)?
+        let _ = pool.push_extra(row.path_start)?
+        let _ = pool.push_extra(row.path_len)?
+    }
+    return Ok(at + 1)
+}
+
+pub fn cbpir_cleanup_count(blob: DomainBytes, handle: u32) -> Result[i64, String] {
+    if handle == 0 { return Ok(0) }
+    if cbpir_read_extra_u32(blob, handle - 1)? != CBPIR_CLEANUP_MAGIC {
+        return Err("cbpir: bad cleanup metadata magic")
+    }
+    let count = builtin.to[i64](cbpir_read_extra_u32(blob, handle)?)
+    let dir = cbpir_read_section_dir(blob, 10)?
+    if builtin.to[i64](handle) + 1 + count * CBPIR_CLEANUP_WORDS > builtin.bitcast[i64](dir.count) {
+        return Err("cbpir: truncated cleanup metadata")
+    }
+    return Ok(count)
+}
+
+pub fn cbpir_cleanup_row(blob: DomainBytes, handle: u32, index: i64) -> Result[CbpirCleanupBinding, String] {
+    let dir = cbpir_read_section_dir(blob, 10)?
+    let word = builtin.to[i64](handle) + 1 + index * CBPIR_CLEANUP_WORDS
+    if handle == 0 || index < 0 || index >= builtin.to[i64](cbpir_read_extra_u32(blob, handle)?) ||
+       word + CBPIR_CLEANUP_WORDS > builtin.bitcast[i64](dir.count) {
+        return Err("cbpir: invalid cleanup record index")
+    }
+    let base = cbpir_base_ptr(blob)?
+    let at = builtin.bitcast[i64](dir.offset) + word * 4
+    return Ok(CbpirCleanupBinding {
+        inst: cbpir_read_u32(base, at), role: cbpir_read_u32(base, at + 4),
+        destination: cbpir_read_u32(base, at + 8), root: cbpir_read_u32(base, at + 12),
+        owner: cbpir_read_u32(base, at + 16), kind: cbpir_read_u32(base, at + 20),
+        path_start: cbpir_read_u32(base, at + 24), path_len: cbpir_read_u32(base, at + 28)
+    })
+}
+
+pub fn cbpir_cleanup_lookup(blob: DomainBytes, handle: u32, inst: u32) -> Option[CbpirCleanupBinding] {
+    if handle == 0 { return None }
+    let mut lo: i64 = 0
+    let mut hi = cbpir_cleanup_count(blob, handle) catch { return None }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = cbpir_cleanup_row(blob, handle, mid) catch { return None }
+        if row.inst == inst { return Some(row) }
+        if row.inst < inst { lo = mid + 1 } else { hi = mid }
+    }
+    return None
+}
