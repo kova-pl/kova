@@ -51,6 +51,49 @@ class Arch3Tests(unittest.TestCase):
                 }
                 self.assertLessEqual(functions, proved)
 
+    def test_contracts_reject_incorrect_transitions(self):
+        # These implementations satisfy the old bounds. Require a failed
+        # postcondition for each mutation, not just a nonzero verifier exit.
+        mutations = {
+            "collections/ring_core.kova": {
+                "physical": ("index - tail", "0"),
+                "advance": ("head + 1", "head"),
+                "retreat": ("head - 1", "head"),
+                "pushed": ("length + 1", "cap"),
+                "popped": ("length - 1", "0"),
+                "remaining": ("cap - length", "if length == cap { 0 } else { cap }"),
+            },
+            "sync/queue_core.kova": {
+                "reserve": ("held + charge", "held"),
+                "bucket": ("sequence % width", "0"),
+                "publish": ("head + 1", "9223372036854775807"),
+            },
+            "http/hpack/integer_core.kova": {
+                "accumulate": ("value + addend", "value"),
+                "continuation": ("weight * 128", "-1"),
+            },
+            "mem/region_core.kova": {
+                "growth": ("262144", "remaining"),
+                "chunk": ("size", "remaining"),
+                "activate": ("active + size", "active"),
+            },
+        }
+        for core, changes in mutations.items():
+            with self.subTest(core=core), tempfile.TemporaryDirectory() as directory:
+                source = (ROOT / "std" / core).read_text(encoding="utf-8")
+                for old, new in changes.values():
+                    self.assertEqual(source.count("return " + old), 1)
+                    source = source.replace("return " + old, "return " + new)
+                mutant = Path(directory) / Path(core).name
+                mutant.write_text(source, encoding="utf-8", newline="\n")
+                report = json.loads(self.kova("verify", "--json", mutant, status=10))
+                failed = {
+                    goal["function"]
+                    for goal in report["results"]
+                    if goal["kind"] == "ensures" and goal["goal_verdict"] == "failed"
+                }
+                self.assertEqual(failed, set(changes))
+
     def check_migration(self, code, source, old_line, new_line, replacement):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory).resolve() / "sample.kova"
