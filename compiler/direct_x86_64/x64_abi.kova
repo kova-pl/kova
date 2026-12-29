@@ -13,9 +13,9 @@
 
 package stage1.direct_x86_64.x64_abi
 
+import stage1.pir.abi_table.{AbiTarget, abi_large_copy, abi_native_memory}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, StructPhysicalField, direct_data_layout_for_abi, direct_fn_uses_large_agg_abi,
-    direct_is_large_kova_agg,
 }
 import stage1.direct_common.direct_obj.{
     ObjUnwindInfo, ObjUnwindOp, UNWIND_OP_ALLOC_LARGE, UNWIND_OP_ALLOC_SMALL,
@@ -278,10 +278,6 @@ fn sysv_classify_at(cur: CbpirCursor, tid: u32, base_off: i64,
     return Ok(void)
 }
 
-fn is_win64_direct_agg_size(size: i64) -> bool {
-    return size == 1 || size == 2 || size == 4 || size == 8
-}
-
 // Classify a single parameter or return type under `abi` (SysV AMD64 or Win64 MSVC).
 // `kova_large_agg_abi`: true for non-extern Kova functions eligible under `direct_fn_uses_large_agg_abi`
 // (ensuring cross-backend parity with `pir_lower.cpp` where >64B aggregates use sret / readonly ptr).
@@ -316,7 +312,7 @@ pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
     }
 
     // Cross-backend parity with `pir_lower.cpp` for >64B Kova aggregates:
-    if kova_large_agg_abi && (direct_is_large_kova_agg(cur, tid, abi)?) {
+    if kova_large_agg_abi && !lay.is_scalar && abi_large_copy(lay.size) {
         if is_ret {
             return Ok(X64AbiClass {
                 pass_mode: X64PassMode.Sret,
@@ -375,7 +371,7 @@ pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
         // Win64: aggregates strictly 1/2/4/8B pass/return in a single GPR.
         // ALL others (3B, 5B, 6B, 7B, 12B, 16B, 24B, ...) pass via hidden caller-copy pointer
         // and return via RCX sret (also returned in RAX).
-        if is_win64_direct_agg_size(lay.size) {
+        if !abi_native_memory(AbiTarget.X86_64Win64, lay.size) {
             return Ok(X64AbiClass {
                 pass_mode: X64PassMode.Direct,
                 eightbytes: 1,
@@ -415,7 +411,7 @@ pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
     }
 
     // Linux System V AMD64 classification:
-    if lay.size > 16 {
+    if abi_native_memory(AbiTarget.X86_64SysV, lay.size) {
         if is_ret {
             return Ok(X64AbiClass {
                 pass_mode: X64PassMode.Sret,
