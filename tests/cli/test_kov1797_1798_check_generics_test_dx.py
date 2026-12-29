@@ -443,6 +443,16 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         self._write(
             "filter_ws/beta/tests/beta_test.kova",
             'package beta_test\nimport std.process.{exit}\n'
+            'extern "C" fn keel_env_get(name: String) -> String\n'
+            'extern "C" fn keel_write_file(path: String, content: String) -> i64\n'
+            'fn fake_ack(token: String) -> void {\n'
+            '    let path = unsafe { keel_env_get("KOVA_TEST_ZERO_MATCH_FILE") }\n'
+            '    assert_eq(unsafe { keel_write_file(path, token) }, 0)\n'
+            '    exit(0)\n'
+            '}\n'
+            '@test("missing_ack")\nfn test_missing_ack() -> void { exit(0) }\n'
+            '@test("empty_ack")\nfn test_empty_ack() -> void { fake_ack("") }\n'
+            '@test("bad_ack")\nfn test_bad_ack() -> void { fake_ack("matched\\n") }\n'
             '@test("exit_case")\nfn test_exit_case() -> void { exit(78) }\n'
             '@test("beta_ws")\nfn test_beta_ws() -> void { assert_eq(1, 1) }\n',
         )
@@ -460,6 +470,13 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         exited = self._run("test", "--workspace", "--filter", "exit_case", cwd=ws_dir)
         self.assertEqual(exited.returncode, 78, exited.stdout + exited.stderr)
         self.assertNotIn("0 tests matched filter", exited.stderr)
+
+        for pattern in ("missing_ack", "empty_ack", "bad_ack"):
+            with self.subTest(pattern=pattern):
+                invalid = self._run("test", "--workspace", "--filter", pattern, cwd=ws_dir)
+                self.assertNotEqual(invalid.returncode, 0, invalid.stdout + invalid.stderr)
+                self.assertIn("missing or invalid filter acknowledgment", invalid.stderr)
+                self.assertNotIn("0 tests matched filter", invalid.stderr)
 
         r_ws_miss = self._run("test", "--workspace", "--filter", "no_member_matches_xyz", cwd=ws_dir)
         self.assertNotEqual(r_ws_miss.returncode, 0, "workspace zero-match --filter must fail")
