@@ -9,45 +9,158 @@ pub fn grow_table(cap: i64) -> i64 {
     return cap * 2
 }
 
+// map_read_slot resolves stale generations to -1. A live index or a
+// tombstone (-2) contributes one to occupancy.
+@requires(used >= 0 && used < 9223372036854775807)
+@ensures(old == -1 || result == used)
+@ensures(old != -1 || result == used + 1)
+@pure
+@no_suspend
+pub fn next_used(used: i64, old: i64) -> i64 {
+    return if old == -1 { used + 1 } else { used }
+}
+
+pub struct Counts {
+    pub before: i64,
+    pub after: i64,
+    pub used: i64
+}
+
+// Count actual logical slots before and after a single write. The prefix
+// counts can diverge only after passing a previously empty destination.
+// Includes insertion, tombstone reuse, live -> tombstone and dense repair.
+@requires(slots.len() >= 8 && slots.len() <= 4611686018427387904)
+@requires(used >= 0 && used < slots.len() && bucket >= 0 && bucket < slots.len())
+@requires(value >= 0 || (value == -2 && slots[bucket] >= 0))
+@ensures(result.before >= 0 && result.before <= slots.len() && result.after <= slots.len())
+@ensures(result.after == next_used(result.before, slots[bucket]))
+@ensures(result.before != used || result.after == result.used)
+@ensures(slots[bucket] == -1 || result.used == used)
+pub fn slot_write(slots: []i64, bucket: i64, value: i64, used: i64) -> Counts {
+    let mut pos: i64 = 0
+    let mut before: i64 = 0
+    let mut after: i64 = 0
+    @loop_invariant(pos >= 0 && pos <= slots.len())
+    @loop_invariant(before >= 0 && before <= pos && after >= 0 && after <= pos)
+    @loop_invariant((pos > bucket && slots[bucket] == -1) || after == before)
+    @loop_invariant(pos <= bucket || slots[bucket] != -1 || after == before + 1)
+    @decreases(slots.len() - pos)
+    while pos < slots.len() {
+        let old = slots[pos]
+        let updated = if pos == bucket { value } else { old }
+        if old != -1 { before += 1 }
+        if updated != -1 { after += 1 }
+        pos += 1
+    }
+    return Counts { before: before, after: after, used: next_used(used, slots[bucket]) }
+}
+
+// Filling with -1 is also the logical effect of invalidating all slots
+// on last removal. During rebuild only live dense entries reach the write.
+// Each destination is empty on exit from the inner probe, so slot_write
+// gives next_used(occupied, -1) regardless of collision order.
+@requires(cap >= 8 && cap <= 4611686018427387904 && (cap & (cap - 1)) == 0)
+@requires(length >= 0 && length < cap - cap / 4)
+@ensures(result == length && result < cap - cap / 4)
+pub fn rebuild_slots(length: i64, cap: i64) -> i64 {
+    let mut occupied: i64 = 0
+    let mut placed: i64 = 0
+    @loop_invariant(placed >= 0 && placed <= length && occupied == placed)
+    @loop_invariant(occupied < cap - cap / 4)
+    @decreases(length - placed)
+    while placed < length {
+        occupied = next_used(occupied, -1)
+        placed += 1
+    }
+    return occupied
+}
+
 pub struct Load {
     pub length: i64,
     pub used: i64,
-    pub capacity: i64
+    pub capacity: i64,
+    // If the incoming count agrees with used, so does the outgoing count.
+    pub consistent: bool
 }
 
-// Successful upsert of a new hash. Reusing a tombstone requires one to
-// exist. A rebuild clears all tombstones before the new write.
-@requires(cap >= 8 && cap <= 4611686018427387903 && (cap & (cap - 1)) == 0)
+// The probe runs before deciding whether to rebuild. On a rebuild
+// re-probing a new key must find an empty destination (no tombstones).
+@requires(cap == slots.len() && cap >= 8 && cap <= 4611686018427387903 && (cap & (cap - 1)) == 0)
 @requires(length >= 0 && length <= used && used < cap - cap / 4)
-@requires(empty || used > length)
+@requires(bucket >= 0 && bucket < cap && (slots[bucket] == -1 || (slots[bucket] == -2 && used > length)))
 @ensures(result.length == length + 1 && result.length <= result.used)
 @ensures(result.used < result.capacity - result.capacity / 4)
 @ensures(result.capacity - result.used >= 1 && result.length < result.capacity)
-pub fn insert_hash(length: i64, used: i64, cap: i64, empty: bool) -> Load {
-    if empty && used + 1 >= cap - cap / 4 {
-        let next = if length * 2 >= cap { cap * 2 } else { cap }
-        return Load { length: length + 1, used: length + 1, capacity: next }
+@ensures(result.consistent)
+pub fn insert_hash(length: i64, used: i64, cap: i64, slots: []i64, bucket: i64) -> Load {
+    if slots[bucket] == -1 && used + 1 >= cap - cap / 4 {
+        let next = if length * 2 >= cap { grow_table(cap) } else { cap }
+        let rebuilt = rebuild_slots(length, next)
+        let occupied = next_used(rebuilt, -1)
+        return Load { length: length + 1, used: length + 1, capacity: next, consistent: occupied == length + 1 }
     }
-    let next_used = if empty { used + 1 } else { used }
-    return Load { length: length + 1, used: next_used, capacity: cap }
+    let write = slot_write(slots, bucket, length, used)
+    return Load { length: length + 1, used: write.used, capacity: cap,
+                  consistent: write.before != used || write.after == write.used }
 }
 
-// Since used counts every non-empty cell, cap - used > 0 gives an
-// empty bucket. Choose ANY such index. Ignore earlier successful hits
-// and other empty buckets to model the longest possible probe walk.
-// Distance modulo cap decreases even at the last-to-first wrap.
-@requires(cap >= 8 && (cap & (cap - 1)) == 0 && empty >= 0 && empty < cap)
-@ensures(result == empty && result >= 0 && result < cap)
-pub fn probe(hash: i64, cap: i64, empty: i64) -> i64 {
+// finish_remove first writes a tombstone without reducing used. On
+// last removal generation invalidation makes every logical slot empty.
+@requires(cap == slots.len() && cap >= 8 && cap <= 4611686018427387904 && (cap & (cap - 1)) == 0)
+@requires(length > 0 && length <= used && used < cap - cap / 4)
+@requires(bucket >= 0 && bucket < cap && slots[bucket] >= 0)
+@ensures(result.length == length - 1 && result.length <= result.used)
+@ensures(result.used < cap - cap / 4 && result.consistent)
+@ensures(length != 1 || result.used == 0)
+@ensures(length == 1 || result.used == used)
+pub fn remove_hash(length: i64, used: i64, cap: i64, slots: []i64, bucket: i64) -> Load {
+    let write = slot_write(slots, bucket, -2, used)
+    if length == 1 {
+        let cleared = rebuild_slots(0, cap)
+        return Load { length: 0, used: 0, capacity: cap, consistent: cleared == 0 }
+    }
+    return Load { length: length - 1, used: used, capacity: cap,
+                  consistent: write.before != used || write.after == used }
+}
+
+pub struct Walk {
+    pub occupied: i64,
+    pub index: i64
+}
+
+// Ghost scan of map_read_slot values. Only -1 is empty, including
+// generation misses. -2 (tombstone) counts towards used.
+@requires(slots.len() >= 8 && (slots.len() & (slots.len() - 1)) == 0)
+@requires(used >= 0 && used < slots.len() - slots.len() / 4)
+@ensures(result.occupied >= 0 && result.occupied <= slots.len())
+@ensures((result.index == -1) == (result.occupied != used))
+@ensures(result.occupied != used || (result.index >= 0 && result.index < slots.len() && slots[result.index] == -1))
+pub fn probe(hash: i64, slots: []i64, used: i64) -> Walk {
+    let cap = slots.len()
+    let mut occupied: i64 = 0
+    let mut empty: i64 = -1
+    let mut pos: i64 = 0
+    @loop_invariant(pos >= 0 && pos <= cap && occupied >= 0 && occupied <= pos)
+    @loop_invariant(occupied == pos || (empty >= 0 && empty < pos && slots[empty] == -1))
+    @decreases(cap - pos)
+    while pos < cap {
+        if slots[pos] == -1 { empty = pos } else { occupied += 1 }
+        pos += 1
+    }
+    // Expose malformed snapshots separately. slot_write and rebuild_slots
+    // preserve occupied == used starting from the all-empty table.
+    if occupied != used { return Walk { occupied: occupied, index: -1 } }
+    assert(empty >= 0 && empty < cap && slots[empty] == -1)
+    // Ignore matching keys for a worst-case walk. Any empty slot stops it.
     let mask = cap - 1
     let mut index = hash & mask
     let mut distance = (empty - index) & mask
     @loop_invariant(index >= 0 && index < cap)
     @loop_invariant(distance == ((empty - index) & mask))
     @decreases(distance)
-    while index != empty {
+    while index >= 0 && index < cap && slots[index] != -1 {
         index = (index + 1) & mask
         distance = (empty - index) & mask
     }
-    return index
+    return Walk { occupied: occupied, index: index }
 }

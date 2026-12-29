@@ -26,7 +26,18 @@ PROOFS = {
     "handles": "pool_release pool_acquire bump pool_validate pool_accepts_old slot_resolve_old slot_insert_inverse slot_inverse",
     "sequences": "physical power_two_tail inline_tail ring_push ring_pop inline_pop vector_push",
     "btree": "split_counts merge_counts split_order merge_order",
-    "cmap": "grow_table insert_hash probe",
+    "cmap": "grow_table next_used slot_write rebuild_slots insert_hash remove_hash probe",
+}
+
+# Includes the loops of inlined callees. Probe proves both the witness
+# scan and the masked walk terminate.
+INDUCTIVE_LOOPS = {
+    "slot_write": 1,
+    "rebuild_slots": 1,
+    "insert_hash": 2,
+    "remove_hash": 2,
+    "probe": 2,
+    "probe_stalls": 1,
 }
 
 # Check the solver's actual values against the intended violation. A type
@@ -63,6 +74,8 @@ MUTANTS = {
     },
     "cmap": {
         "map_late_rehash": lambda used, cap, result: used + 1 == result == cap - cap // 4,
+        "map_uncounts_tombstone": lambda length, used, cap, result:
+            1 < length <= used < cap - cap // 4 and result == used - 1,
         # A non-empty starting bucket already reproduces the stalled step.
         "probe_stalls": lambda hash, cap, empty, result:
             cap >= 8 and cap & (cap - 1) == 0 and 0 <= empty < cap and hash & (cap - 1) != empty,
@@ -99,7 +112,7 @@ class Verification(unittest.TestCase):
             name = target["function"]
             with self.subTest(function=name):
                 self.assertEqual(target["verdict"], "failed" if mutants else "proved")
-                self.assertEqual(target["proof_mode"], "inductive" if name in ("probe", "probe_stalls") else "exact")
+                self.assertEqual(target["proof_mode"], "inductive" if name in INDUCTIVE_LOOPS else "exact")
                 goals = [g for g in report["results"] if g["function"] == name]
                 self.assertEqual(len(goals), target["goals_total"])
                 self.assertIn("ensures", {g["kind"] for g in goals})
@@ -118,8 +131,9 @@ class Verification(unittest.TestCase):
                 if not mutants:
                     self.assertFalse(failures)
                     self.assertEqual(target["goals_proved"], len(goals))
-                    if name == "probe":
-                        self.assertIn("loop_termination_decreases", {g["goal"] for g in goals})
+                    if name in INDUCTIVE_LOOPS:
+                        decreases = [g for g in goals if g["goal"] == "loop_termination_decreases"]
+                        self.assertEqual(len(decreases), INDUCTIVE_LOOPS[name])
                     continue
                 self.assertTrue(failures)
                 for goal in failures:
@@ -311,18 +325,37 @@ class SourceAnchors(unittest.TestCase):
                      "nodes[left_index].keys.push(move rk)", "index += 1", function="merge_children")
 
     def test_cmap(self):
-        self.anchors("std/collections/cmap/cmap.kova", "buckets: LockSlot[HashMap[i64, MapBucket[K, V]]]")
+        shard = "std/collections/cmap/cmap.kova"
+        self.anchors(shard, "buckets: LockSlot[HashMap[i64, MapBucket[K, V]]]")
+        self.anchors(shard, "table.insert(hash, bucket)", function="store_locked")
         table = "std/collections/map.kova"
         self.anchors(table, "fn map_min_capacity() -> i64 { return 8 }", "buckets = buckets * 2")
+        self.anchors(table, "fn map_empty_slot() -> i64 { return -1 }", "fn map_tombstone_slot() -> i64 { return -2 }")
+        self.anchors(table, "return if slot.generation == generation { slot.index } else { map_empty_slot() }",
+                     function="map_read_slot")
+        self.anchors(table, "map_fill_slots(slots, buckets, map_empty_slot())",
+                     "capacity: buckets, length: 0, holes: 0, used: 0", function="initialize")
         self.anchors(table, "return used < capacity - capacity / 4", function="map_has_probe_headroom")
         self.anchors(table, "let mask = state.capacity - 1", "let mut index = hash & mask", "while true",
-                     "if slot == map_empty_slot() { return", "index = (index + 1) & mask", function="probe")
-        self.anchors(table, "state.used = state.length", function="rebuild_slots")
-        self.anchors(table, "dense == map_empty_slot() && !map_has_probe_headroom(state.used + 1, state.capacity)",
+                     "let slot = map_read_slot(state.slots, index)",
+                     "if slot == map_empty_slot() { return if deleted >= 0 { deleted } else { index } }",
+                     "if slot == map_tombstone_slot()", "if deleted < 0 { deleted = index }",
+                     "index = (index + 1) & mask", function="probe")
+        self.anchors(table, "map_fill_slots(state.slots, capacity, map_empty_slot())",
+                     "while index < state.length + state.holes", "if unsafe { (*slot_ptr).alive }",
+                     "while map_read_slot(state.slots, dest) != map_empty_slot()", "dest = (dest + 1) & mask",
+                     "map_write_slot(state.slots, dest, index)", "state.used = state.length", function="rebuild_slots")
+        self.anchors(table, "map_write_slot(state.slots, bucket, map_tombstone_slot())", "state.length -= 1",
+                     "if state.length == 0 { map_invalidate_slots(state.slots) state.used = 0 }", function="finish_remove")
+        self.anchors(table, "let mut bucket = self.probe(state, key, hash)",
+                     "let mut dense = map_read_slot(state.slots, bucket)",
+                     "dense == map_empty_slot() && !map_has_probe_headroom(state.used + 1, state.capacity)",
                      "if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }",
-                     "self.rehash_checked(state, next_cap)",
+                     "self.rehash_checked(state, next_cap)", "bucket = self.probe(state, key, hash)",
+                     "dense = map_read_slot(state.slots, bucket)",
                      "if dense == map_empty_slot() { state.used + 1 } else { state.used }", function="upsert_hashed")
-        self.anchors(table, "state.used = next_used", "state.length += 1", function="write_new_entry")
+        self.anchors(table, "map_write_slot(state.slots, bucket, next)",
+                     "state.used = next_used", "state.length += 1", function="write_new_entry")
 
 
 if __name__ == "__main__":
