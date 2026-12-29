@@ -26,15 +26,15 @@ PROOFS = {
     "handles": "pool_release pool_acquire bump pool_validate pool_accepts_old slot_resolve_old slot_insert_inverse slot_inverse",
     "sequences": "physical power_two_tail inline_tail ring_push ring_pop inline_pop vector_push",
     "btree": "split_counts merge_counts split_order merge_order",
-    "cmap": "grow_table next_used slot_write rebuild_slots insert_hash remove_hash probe",
+    "cmap": "grow_table next_used slot_write walk insert_hash remove_hash probe",
 }
 
-# Includes the loops of inlined callees. Probe proves both the witness
-# scan and the masked walk terminate.
+# Includes inlined callees. insert_hash checks the ordinary write, fill,
+# reinsertion loop and walk, recount, and final walk on the rebuilt table.
 INDUCTIVE_LOOPS = {
     "slot_write": 1,
-    "rebuild_slots": 1,
-    "insert_hash": 2,
+    "walk": 1,
+    "insert_hash": 6,
     "remove_hash": 2,
     "probe": 2,
     "probe_stalls": 1,
