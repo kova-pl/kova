@@ -415,6 +415,8 @@ static void capture_trap_summary(keel_fatal_trap_summary_t* out, keel_trap_kind_
 }
 #endif
 
+static const char budget_trap_prefix[] = "MemManager budget exceeded";
+
 static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_trap_info_t* info,
                                  uint64_t domain_id, uint64_t task_id,
                                  const keel_fatal_trap_summary_t* summary) {
@@ -428,6 +430,14 @@ static _Noreturn void fatal_trap(const char* kind, const char* text, const keel_
         keel_trap_write(prefix, sizeof(prefix) - 1);
         keel_trap_write(packet->message, strlen(packet->message));
         keel_trap_write("\n", 1);
+        if (info && !strncmp(text, budget_trap_prefix, sizeof(budget_trap_prefix) - 1)) {
+            for (uint32_t i = 0; i < info->pc_count && i < sizeof(info->pcs) / sizeof(info->pcs[0]); ++i) {
+                char frame[64];
+                snprintf(frame, sizeof(frame), "  #%u pc=0x%llx\n", (unsigned)i,
+                         (unsigned long long)info->pcs[i]);
+                keel_trap_write(frame, strlen(frame));
+            }
+        }
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
         if (keel_debug_crash_output_requested()) {
             keel_fatal_trap_summary_t current;
@@ -514,7 +524,7 @@ static _Noreturn void raise_trap_info(keel_trap_info_t info) {
         if (keel_debug_crash_output_requested())
             capture_trap_summary(&summary, info.kind, info.holding_shared_lock);
 #endif
-        fatal_trap(trap_kind_name(info.kind), info.message, NULL, default_domain_id(), 0, &summary);
+        fatal_trap(trap_kind_name(info.kind), info.message, &info, default_domain_id(), 0, &summary);
     }
 
     const keel_context_frame_t* context = keel_current_frame();
@@ -1451,6 +1461,17 @@ void keel_mem_pop(void) {
     if (scopes->mem_top == &binding->frame) evidence_pop(&binding->frame, &binding->cleanup);
 }
 
+static void trap_mem_budget(int64_t requested, int64_t used, const keel_chunk_mgr_t* chunk) {
+    char message[320], budget[32] = "unknown";
+    if (chunk) snprintf(budget, sizeof(budget), "%lld", (long long)chunk->budget_bytes);
+    snprintf(message, sizeof(message),
+             "%s manager=%s requested_bytes=%lld used_bytes=%lld budget_bytes=%s task=%p%s%s",
+             budget_trap_prefix, chunk ? "chunk" : "custom", (long long)requested,
+             (long long)used, budget, (void*)keel_carrier_bound(),
+             g_keel_current_test_name[0] ? " test=" : "", g_keel_current_test_name);
+    keel_trap(message);
+}
+
 void* keel_arena_alloc(void* mgr, int64_t size) {
     void* target = mgr ? mgr : keel_mem_current();
     if (size <= 0) size = 8;
@@ -1460,15 +1481,16 @@ void* keel_arena_alloc(void* mgr, int64_t size) {
         void* ptr = custom_mem_alloc(custom, size);
         if (!ptr) {
             int64_t used = custom->used_fn ? custom->used_fn(custom->state) : 0;
-            keel_trap(used ? "MemManager budget exceeded" : "allocation from destroyed MemManager");
+            trap_mem_budget(size, used, NULL);
         }
         return ptr;
     }
     keel_chunk_mgr_t* m = (keel_chunk_mgr_t*)target;
     keel_managed_ref_t ref = keel_chunk_mgr_alloc(m, (size_t)size);
     if (!ref.ptr) {
-        keel_trap(keel_chunk_mgr_stats(m).used_bytes ? "MemManager budget exceeded"
-                                                    : "allocation from destroyed MemManager");
+        const int64_t used = keel_chunk_mgr_stats(m).used_bytes;
+        if (!used) keel_trap("allocation from destroyed MemManager");
+        trap_mem_budget(size, used, m);
     }
     return ref.ptr;
 }
