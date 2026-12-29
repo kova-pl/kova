@@ -46,6 +46,9 @@ class Arch2Tests(unittest.TestCase):
     def test_place_state(self):
         self.run_suite("cfg", "test_edges", "test_transfers")
 
+    def test_loop_defer(self):
+        self.run_suite("loop_defer", "test_loop_defer")
+
     def test_cleanup_metadata(self):
         self.run_suite("metadata", "test_metadata", "test_rebind", "test_contradictions")
 

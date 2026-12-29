@@ -59,6 +59,7 @@ impl BorrowFlow {
 }
 
 struct LoopContext {
+    defer_mark: i64,
     depth: i64,
     bindings: DomainVec[LocalId],
     header_block: i64,
@@ -128,6 +129,7 @@ struct BorrowState {
     field_owners: DomainVec[i64],
     decl_loop_depth: DomainVec[i64],
     active_locals: DomainVec[LocalId],
+    active_defers: DomainVec[u32],
     loop_stack: DomainVec[LoopContext],
     loop_depth: i64,
     diverged: bool,
@@ -282,6 +284,7 @@ impl BorrowState {
             field_starts: starts, field_names: names, field_owners: owners,
             decl_loop_depth: ldepths,
             active_locals: DomainVec[LocalId].with_capacity(16),
+            active_defers: DomainVec[u32].new(),
             loop_stack: DomainVec[LoopContext].with_capacity(4),
             loop_depth: 0,
             diverged: false,
@@ -352,6 +355,7 @@ impl BorrowState {
         self.borrowed_param_kind.destroy()
         self.borrowed_pat_roots.destroy()
         self.active_locals.destroy()
+        self.active_defers.destroy()
         let mut li: i64 = 0
         while li < self.loop_stack.len() {
             let lctx = self.loop_stack.index_get(li)
@@ -5039,13 +5043,7 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
                 if arg_idx < hir_i64(crow.extra_len) {
                     has_param = true
                     param_ty = hir.pool.extra_at(crow.extra_start + hir_u32(arg_idx))
-                    if crow.kind == HIR_TY_CLOSURE && (crow.sema_flags & HIR_TSEMA_TRANSFER_PARAMS) != 0 &&
-                       hir_i64(crow.second) < hir.closures.len() {
-                        let binding = hir.closure_binding(hir.closures.index_get(hir_i64(crow.second)))
-                        if arg_idx >= 0 && arg_idx < hir_i64(binding.remaining_len) {
-                            param_is_move = hir.params.index_get(hir_i64(binding.remaining_start) + arg_idx).is_move
-                        }
-                    }
+                    param_is_move = hir.closure_slot_moves(cty, arg_idx)
                 }
             }
         }
@@ -7635,6 +7633,10 @@ fn hir_expr_is_unbounded_arena_call(hir: TypedHir, expr_id: ExprId) -> bool {
 
 // ── Borrow / Move-Flow Expression Walker ──────────────────────────────────────
 
+fn own_is_moved(state: u8) -> bool {
+    return state == OWN_MOVED || state == OWN_MAYBE_MOVED
+}
+
 fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstSpan,
                     is_consuming_use: bool, is_mut_invalidation: bool) -> BorrowState {
     let s = bs.slot(lid)
@@ -7642,7 +7644,9 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     let loc = hir.locals.index_get(hir_i64(lid))
     let mut cur = bs.get_own(lid)
     for i in bs.field_starts.index_get(s)..bs.field_starts.index_get(s + 1) {
-        if bs.own_states.slots.index_get(hir_i64(bs.local_len) + i) >= OWN_MOVED { cur = OWN_MAYBE_MOVED }
+        let field = bs.own_states.slots.index_get(hir_i64(bs.local_len) + i)
+        if field == OWN_DEAD { cur = OWN_DEAD; break }
+        if own_is_moved(field) { cur = OWN_MAYBE_MOVED }
     }
     let is_once = is_once_fn_local(hir, lid)
 
@@ -7670,7 +7674,9 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     }
 
     let is_unknown_copy = !loc.is_unique && borrow_is_unknown_copy(hir, bs, loc.type_id)
-    if cur == OWN_MOVED || cur == OWN_MAYBE_MOVED {
+    if cur == OWN_DEAD {
+        hir.diags.error("E0208", span, "use of local after its storage ended: `" + hir.pool.sym_text(loc.name_sym) + "`")
+    } else if own_is_moved(cur) {
         if is_once {
             hir.diags.error("E0941", span,
                 "use of already-consumed `once fn` closure `" + hir.pool.sym_text(loc.name_sym) + "`")
@@ -9099,7 +9105,10 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 for i in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
                     if bs.field_names.index_get(i) != e.data1 { continue }
                     let index = hir_i64(bs.local_len) + i
-                    if bs.own_states.slots.index_get(index) >= OWN_MOVED {
+                    let state = bs.own_states.slots.index_get(index)
+                    if state == OWN_DEAD {
+                        hir.diags.error("E0208", e.span, "use of field after its storage ended: `" + hir.pool.sym_text(e.data1) + "`")
+                    } else if own_is_moved(state) {
                         hir.diags.error("E0208", e.span, "use of moved field `" + hir.pool.sym_text(e.data1) + "`")
                     }
                     if is_field_move {
@@ -10556,7 +10565,9 @@ fn check_assignment_inputs(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
     if plain && lhs.kind == HIR_EXPR_FIELD {
         let base = hir.exprs.index_get(hir_i64(lhs.data0))
         if base.kind == HIR_EXPR_LOCAL && bs.slot(base.data0) >= 0 {
-            if bs.get_own(base.data0) >= OWN_MOVED {
+            if bs.get_own(base.data0) == OWN_DEAD {
+                hir.diags.error("E0208", lhs.span, "assignment after parent storage ended")
+            } else if own_is_moved(bs.get_own(base.data0)) {
                 hir.diags.error("E0208", lhs.span, "assignment through moved parent")
             }
             let sl = bs.slot(base.data0)
@@ -10771,6 +10782,37 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
     return bs
 }
 
+fn borrow_check_defers(hir: TypedHir, mut bs: BorrowState, mark: i64, loop_exit: bool) -> BorrowState {
+    if bs.active_defers.len() <= mark { return bs }
+    // Temporarily remove each registration while walking its expression.
+    // A sibling branch still needs the original stack.
+    let pending = DomainVec[u32].with_capacity(bs.active_defers.len() - mark)
+    defer pending.destroy()
+    while bs.active_defers.len() > mark {
+        let id = bs.active_defers.pop() ?? { break }
+        pending.push(id)
+        let stmt = hir.stmts.index_get(hir_i64(id))
+        let defer_e = stmt.data0
+        if stmt.kind == HIR_STMT_ERRDEFER {
+            if loop_exit { continue }
+            let before_errdefer = clone_own_states(bs.own_states)
+            let before_errdefer_links = clone_manager_links(bs.manager_links)
+            defer before_errdefer_links.destroy()
+            bs = borrow_check_expr(hir, bs, defer_e, false)
+            join_own_states(bs.own_states, before_errdefer)
+            join_manager_links(bs.manager_links, before_errdefer_links)
+            before_errdefer.destroy()
+        } else {
+            bs = borrow_check_expr(hir, bs, defer_e, false)
+        }
+    }
+    while !pending.is_empty() {
+        let id = pending.pop() ?? { break }
+        bs.active_defers.push(id)
+    }
+    return bs
+}
+
 fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> BorrowState {
     if block_id == HIR_NONE { return bs }
     let blk = hir.blocks.index_get(hir_i64(block_id))
@@ -10778,10 +10820,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
     let s_len = hir_i64(blk.stmt_len)
     let declared = DomainVec[LocalId].with_capacity(8)
     defer declared.destroy()
-    let block_defers = DomainVec[ExprId].with_capacity(4)
-    defer block_defers.destroy()
-    let block_defer_is_err = DomainVec[bool].with_capacity(4)
-    defer block_defer_is_err.destroy()
+    let defer_mark = bs.active_defers.len()
     let active_mark = bs.active_locals.len()
 
     let mut returned = false
@@ -10980,24 +11019,19 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs = borrow_check_expr(hir, bs, val_e, true)
                 check_return_borrow_escape(hir, bs, val_e, st.span)
             }
+            bs = borrow_check_defers(hir, bs, 0, false)
             emit_scope_drops_from(hir, bs, 0, st.span, false)
             bs.diverged = true
             returned = true
             break
-        } else if st.kind == HIR_STMT_BREAK {
+        } else if st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
             if bs.loop_depth > 0 {
+                let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
+                bs = borrow_check_defers(hir, bs, ctx.defer_mark, true)
                 bs = invalidate_loop_captures(bs, st.span)
                 bs = emit_loop_drops(hir, bs, st.span)
-                bs_record_loop_break(bs)
-            }
-            bs.diverged = true
-            returned = true
-            break
-        } else if st.kind == HIR_STMT_CONTINUE {
-            if bs.loop_depth > 0 {
-                bs = invalidate_loop_captures(bs, st.span)
-                bs = emit_loop_drops(hir, bs, st.span)
-                bs_record_loop_continue(bs)
+                if st.kind == HIR_STMT_BREAK { bs_record_loop_break(bs) }
+                else { bs_record_loop_continue(bs) }
             }
             bs.diverged = true
             returned = true
@@ -11128,7 +11162,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             if is_while_let { collect_pat_locals_b(hir, st.data2, bindings, 0) }
             if !is_while && st.data3 != HIR_NONE { bindings.push(st.data3) }
             bs.loop_stack.push(LoopContext {
-                depth: bs.loop_depth, bindings: bindings,
+                depth: bs.loop_depth, bindings: bindings, defer_mark: bs.active_defers.len(),
                 header_block: header_blk,
                 exit_block: exit_blk,
                 has_continue: false,
@@ -11180,7 +11214,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     }
                     if entry_own.slots.index_get(si) == OWN_ALIVE &&
                        bs.decl_loop_depth.index_get(owner) < bs.loop_depth &&
-                       (backedge_own.slots.index_get(si) == OWN_MOVED || backedge_own.slots.index_get(si) == OWN_MAYBE_MOVED) {
+                       own_is_moved(backedge_own.slots.index_get(si)) {
                         let lid = bs.local_start + hir_u32(owner)
                         let loc = hir.locals.index_get(hir_i64(lid))
                         if is_once_fn_local(hir, lid) {
@@ -11234,8 +11268,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     "loop inside `with (mem: ...)` allocates into the enclosing arena without resetting or scoping per iteration; help: wrap each iteration in a short-lived ScopeArena.scoped(...) or call scratch.step(...) / arena.reset() per iteration")
             }
         } else if st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
-            block_defers.push(st.data0)
-            block_defer_is_err.push(st.kind == HIR_STMT_ERRDEFER)
+            bs.active_defers.push(sid)
         }
         i += 1
     }
@@ -11252,21 +11285,11 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
         }
     }
-    let mut di = block_defers.len()
-    while di > 0 {
-        di -= 1
-        let defer_e = block_defers.index_get(di)
-        if block_defer_is_err.index_get(di) {
-            let before_errdefer = clone_own_states(bs.own_states)
-            let before_errdefer_links = clone_manager_links(bs.manager_links)
-            defer before_errdefer_links.destroy()
-            bs = borrow_check_expr(hir, bs, defer_e, false)
-            join_own_states(bs.own_states, before_errdefer)
-            join_manager_links(bs.manager_links, before_errdefer_links)
-            before_errdefer.destroy()
-        } else {
-            bs = borrow_check_expr(hir, bs, defer_e, false)
-        }
+    if !bs.diverged {
+        bs = borrow_check_defers(hir, bs, defer_mark, false)
+    }
+    while bs.active_defers.len() > defer_mark {
+        let _ = bs.active_defers.pop()
     }
     if !returned {
         // End-of-scope invalidates even a Copy source. A later use of a
