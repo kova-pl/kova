@@ -276,17 +276,40 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     return Ok(void)
 }
 
-pub fn host_load_locked_dependency_roots(input: String) -> Result[(bool, DomainVec[String]), String] {
-    let locked_roots = DomainVec[String].new()
+pub struct DependencyRoot {
+    pub root: String,
+    pub package: String,
+    pub entry: String
+}
+
+fn hpb_collect_dependency_roots(sources: DomainVec[DependencySource], roots: DomainVec[DependencyRoot]) {
+    for dep in sources {
+        let entry = hpb_dependency_entry(dep, hpb_dependency_source(dep))
+        roots.push(DependencyRoot { root: dep.root, package: dep.package, entry: entry })
+    }
+}
+
+fn hpb_has_path_deps(root: String) -> bool {
+    let doc = hpb_read_mod_kova(root) catch { return false }
+    defer domain_document_release(doc)
+    if let Some(m) = doc.package {
+        for dep in m.deps {
+            if dep.path != "" { return true }
+        }
+    }
+    return false
+}
+
+pub fn host_load_dependency_roots(input: String) -> Result[(bool, DomainVec[DependencyRoot]), String] {
+    let roots = DomainVec[DependencyRoot].new()
     let mut ok = false
-    defer { if !ok { locked_roots.drop() } }
-    if input == "" { ok = true; return Ok((false, locked_roots)) }
+    defer { if !ok { roots.drop() } }
+    if input == "" { ok = true; return Ok((false, roots)) }
     let dir = hpb_real(input)
-    if dir == "" { ok = true; return Ok((false, locked_roots)) }
+    if dir == "" { ok = true; return Ok((false, roots)) }
     let location = hpb_discover(dir)?
-    if location.root == "" || location.file == "" { ok = true; return Ok((false, locked_roots)) }
-    // Fast-path unlocked projects without eagerly running full manifest validation
-    // inside `hpb_find_workspace` (which parses `mod.kova` via `hpb_read_mod_kova`).
+    if location.root == "" || location.file == "" { ok = true; return Ok((false, roots)) }
+    // Unlocked single-file builds need workspace resolution only for local dependencies.
     let mut has_any_lock = false
     let mut probe = location.root
     let mut depth: i64 = 0
@@ -298,17 +321,26 @@ pub fn host_load_locked_dependency_roots(input: String) -> Result[(bool, DomainV
         probe = parent
         depth += 1
     }
-    if !has_any_lock {
+    let has_paths = hpb_has_path_deps(location.root)
+    if !has_any_lock && !has_paths {
         ok = true
-        return Ok((false, locked_roots))
+        return Ok((false, roots))
     }
     let workspace = hpb_find_workspace(location.root)?
     defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
     let owner = match workspace { Some(w) => w.root, None => location.root }
     let lock_path = host_path_join(owner, "kova.lock")
     if !hpb_is_file(lock_path) && !fetch_path_exists(lock_path) {
+        if has_paths {
+            let parsed = hpb_manifest(location.root, location.file, workspace)?
+            defer fetch_manifest_destroy(parsed)
+            let sources = DomainVec[DependencySource].new()
+            defer dependency_sources_destroy(sources)
+            hpb_load_dependencies(location.root, parsed, workspace, sources)?
+            hpb_collect_dependency_roots(sources, roots)
+        }
         ok = true
-        return Ok((false, locked_roots))
+        return Ok((false, roots))
     }
     let lock = read_fetch_lock(lock_path)?
     defer fetch_lock_destroy(lock)
@@ -328,14 +360,9 @@ pub fn host_load_locked_dependency_roots(input: String) -> Result[(bool, DomainV
     let dependencies = fetch_visit(state, location.root, parsed.manifest, parsed.git_sources, "")?
     dependencies.drop()
     fetch_solver_apply(state)?
-    for i in 0..state.sources.len() {
-        let dep_root = state.sources.index_get(i).root
-        if dep_root != "" && !hpb_contains(locked_roots, dep_root) {
-            locked_roots.push(dep_root)
-        }
-    }
+    hpb_collect_dependency_roots(state.sources, roots)
     ok = true
-    return Ok((true, locked_roots))
+    return Ok((true, roots))
 }
 
 fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> Result[HpbScript, String] {

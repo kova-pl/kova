@@ -1257,17 +1257,16 @@ fn qbuild_push_import_diag(diags: DomainVec[QbuildImportDiag], d: QbuildImportDi
 }
 
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
-                         has_locked_deps: bool, locked_dep_roots: DomainVec[String]) -> Result[QbuildGraphInfo, String] {
+                         has_locked_deps: bool, dep_roots: DomainVec[DependencyRoot]) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
     defer kova_obs_phase_end(1, scan_start)
     let target_input = if str_eq(input, "") { "." } else { input }
     let roots = scan_discover_search_roots_locked(target_input, compiler_exe, has_locked_deps)
     defer roots.destroy()
-    if has_locked_deps {
-        let mut li: i64 = 0
-        while li < locked_dep_roots.len() {
-            let dep_root = scan_normalize_path(locked_dep_roots.index_get(li))
-            li += 1
+    for dep in dep_roots {
+        let _ = roots.dependency_entries.insert(dep.package, dep.entry)
+        if has_locked_deps {
+            let dep_root = scan_normalize_path(dep.root)
             if str_eq(dep_root, "") { continue }
             let dep_src = scan_normalize_path(scan_path_join(dep_root, "src"))
             if scan_dir_exists(dep_src) && !vec_contains_str(roots.source_dirs, dep_src) {
@@ -1527,7 +1526,8 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                         queue.push(epath)
                     }
                 }
-            } else if (starts_with(imp, "std.") && !scan_is_compiler_virtual_std_module(imp)) || starts_with(imp, "x.") {
+            } else if (starts_with(imp, "std.") && !scan_is_compiler_virtual_std_module(imp)) ||
+                      starts_with(imp, "x.") || roots.dependency_entries.contains(imp) {
                 let imp_line = qbuild_find_import_line(content, imp)
                 let redirect = qbuild_import_redirect(imp)
                 let msg = if !str_eq(redirect, "") {
@@ -3857,13 +3857,13 @@ fn qbuild_wire_input(target: String) -> Result[String, String] {
     return Err("cannot find package " + target)
 }
 
-fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[String]), String] {
-    let loaded = host_load_locked_dependency_roots(root)?
-    let (has_locked, locked_roots) = loaded
-    if has_locked { return Ok((true, locked_roots)) }
+fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[DependencyRoot]), String] {
+    let loaded = host_load_dependency_roots(root)?
+    let (has_locked, dep_roots) = loaded
+    if has_locked { return Ok((true, dep_roots)) }
     let mut ok = false
-    defer { if !ok { locked_roots.destroy() } }
-    if root == "" { ok = true; return Ok((false, locked_roots)) }
+    defer { if !ok { dep_roots.destroy() } }
+    if root == "" { ok = true; return Ok((false, dep_roots)) }
     // Also validate orphan or enclosing workspace lockfile OIDs when no `mod.kova` exists.
     let path = scan_path_join(root, "kova.lock")
     if scan_file_exists(path) {
@@ -3871,7 +3871,7 @@ fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[String]
         defer fetch_lock_destroy(lock)
         fetch_validate_lock_oids(lock)?
         ok = true
-        return Ok((false, locked_roots))
+        return Ok((false, dep_roots))
     }
     let mut cur = scan_path_dirname(root)
     let mut depth: i64 = 0
@@ -3891,7 +3891,7 @@ fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[String]
         depth += 1
     }
     ok = true
-    return Ok((false, locked_roots))
+    return Ok((false, dep_roots))
 }
 
 fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
@@ -4214,8 +4214,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let lock_probe = if !str_eq(project_root, "") { project_root } else { roots.entry_dir }
     let lock_result = qbuild_validate_project_lock(lock_probe)
     roots.destroy()
-    let (has_locked_deps, locked_dep_roots) = lock_result catch error { return qbuild_err(error) }
-    defer locked_dep_roots.destroy()
+    let (has_locked_deps, dep_roots) = lock_result catch error { return qbuild_err(error) }
+    defer dep_roots.destroy()
     let prove_stats = driver_has_option(plan, "--prove-stats")
     let emit_analysis_raw = driver_option(plan, "--emit-analysis") ?? { "" }
     let emit_analysis_path = if emit_analysis_raw != "" && plan.session.cwd != "" && !path_is_abs(emit_analysis_raw) {
@@ -4460,7 +4460,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
-    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots) catch err_msg { return qbuild_err(err_msg) }
+    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, dep_roots) catch err_msg { return qbuild_err(err_msg) }
     if !str_eq(graph.trusted_pure_ffi_csv, "") {
         let mut st_cfg = db.state.index_get(0)
         st_cfg.config.target.trusted_pure_ffi_csv = graph.trusted_pure_ffi_csv
@@ -5161,9 +5161,9 @@ pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result
     qdb_cfg.max_memory_bytes = 0
     let db = QueryDb.with_config(qdb_cfg)
     defer db.destroy()
-    let locked_dep_roots = DomainVec[String].new()
-    defer locked_dep_roots.destroy()
-    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots) catch err_msg {
+    let (has_lock, dep_roots) = qbuild_validate_project_lock(scan_find_project_root(path))?
+    defer dep_roots.destroy()
+    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, has_lock, dep_roots) catch err_msg {
         let mut fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
             bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"
