@@ -269,6 +269,33 @@ fn main() -> i64 {{ return 0 }}
     }
     return v[0]""")
 
+    def test_loop_deferred_tail_before_defer(self):
+        for edge, expected in [
+            ("", ("E0712",)),
+            ("if flag { b = outer[..]; continue }", ("E0712",)),
+            ("b = outer[..]; if flag { continue }", ()),
+        ]:
+            with self.subTest(edge=edge):
+                rhs = "{ defer { b = outer[..] }; b }"
+                # On multiple exits, keep the reset outside a's assignment
+                # reservation so the probe isolates the snapshot of b.
+                store = f"let saved = {rhs}; a = saved" if edge else f"a = {rhs}"
+                self.check_probe(f"""let initial: [2]i64 = [5, 6]
+    {{
+        let inner: [2]i64 = [1, 2]
+        let mut a = initial[..]
+        let mut b = outer[..]
+        for i in 0..2 {{
+            {{
+                defer {{ {store} }}
+                {edge}
+            }}
+            b = inner[..]
+        }}
+        v = a
+    }}
+    return v[0]""", expected)
+
     def test_tagged_descriptor(self):
         self.check_program("""enum Tag { A, B }
 struct Node { kind: Tag, next: []mut Node }

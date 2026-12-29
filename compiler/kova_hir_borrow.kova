@@ -103,6 +103,7 @@ fn empty_lifetime_event() -> HirLifetimeEvent {
 }
 
 struct LoopViewDef {
+    cleanup_site: i64,
     holder: LocalId,
     rhs: ExprId,
     issued: i64,
@@ -111,6 +112,7 @@ struct LoopViewDef {
 }
 
 struct TailLoans {
+    cleanup_site: i64,
     expr: ExprId,
     block: i64,
     direct: DomainVec[LocalId],
@@ -157,6 +159,7 @@ struct BorrowState {
     invocation_mem: ExprId,
     // Pairs of (call, manager expression) survive a with-block tail.
     invocation_loans: DomainVec[ExprId],
+    cleanup_site: i64,
     tail_loans: DomainVec[TailLoans],
     arena_loop_mem_depth: i64,
     arena_loop_has_alloc: bool,
@@ -308,6 +311,7 @@ impl BorrowState {
             mem_with_depth: 0,
             invocation_mem: HIR_NONE,
             invocation_loans: DomainVec[ExprId].with_capacity(0),
+            cleanup_site: -1,
             tail_loans: DomainVec[TailLoans].new(),
             arena_loop_mem_depth: 0,
             arena_loop_has_alloc: false,
@@ -3342,7 +3346,7 @@ fn discard_tail_loans(tails: DomainVec[TailLoans], mark: i64) -> void {
 
 fn collect_tail_owners(bs: BorrowState, expr: ExprId, escape: bool, out: DomainVec[LocalId]) -> bool {
     for tail in bs.tail_loans {
-        if tail.expr == expr {
+        if tail.expr == expr && tail.cleanup_site == bs.cleanup_site {
             let owners = if escape { tail.escape } else { tail.direct }
             for lid in owners { push_unique_local_b(out, lid) }
             return true
@@ -4362,7 +4366,7 @@ fn remember_loop_view_b(hir: TypedHir, bs: BorrowState, holder: LocalId, rhs: Ex
     if bs.loop_depth == 0 { return }
     let ty = hir.locals.index_get(hir_i64(holder)).type_id
     if !hir_type_is_pure_ro_view_carrier(hir, ty) && hir.pool.type_row(ty).kind != HIR_TY_SLICE { return }
-    bs.loop_views.push(LoopViewDef { holder: holder, rhs: rhs, issued: issued,
+    bs.loop_views.push(LoopViewDef { holder: holder, rhs: rhs, issued: issued, cleanup_site: bs.cleanup_site,
         condition: bs.condition, evidence: bs.evidence })
 }
 
@@ -4370,6 +4374,7 @@ fn remember_loop_view_b(hir: TypedHir, bs: BorrowState, holder: LocalId, rhs: Ex
 // issue site even when a subsequent definition kills it before loop exit.
 fn replay_loop_view(hir: TypedHir, mut bs: BorrowState, d: LoopViewDef,
                     loan_start: i64, outgoing: DomainVec[LocalId]) -> void {
+    bs.cleanup_site = d.cleanup_site
     bs.condition = d.condition
     bs.evidence = d.evidence
     let owners = DomainVec[LocalId].with_capacity(4)
@@ -4435,11 +4440,15 @@ fn close_loop_views_b(hir: TypedHir, state: BorrowState, ctx: LoopContext, start
             bs.own_states.loans = input
             if tail_idx < state.tail_loans.len() && state.tail_loans.index_get(tail_idx).block == block {
                 let tail = state.tail_loans.index_get(tail_idx)
-                let roots = snapshot_tail_owners(hir, bs, tail.expr, false)
-                let before = tail.direct.len()
-                for root in roots { push_unique_local_b(tail.direct, root) }
-                roots.destroy()
-                if before != tail.direct.len() { changed = true }
+                bs.cleanup_site = tail.cleanup_site
+                let direct = snapshot_tail_owners(hir, bs, tail.expr, false)
+                let escape = snapshot_tail_owners(hir, bs, tail.expr, true)
+                let before = tail.direct.len() + tail.escape.len()
+                for root in direct { push_unique_local_b(tail.direct, root) }
+                for root in escape { push_unique_local_b(tail.escape, root) }
+                direct.destroy()
+                escape.destroy()
+                if before != tail.direct.len() + tail.escape.len() { changed = true }
                 protect_tail_storage(hir, bs, tail, loan_start)
                 bs.tail_loans.push(tail)
                 tail_idx += 1
@@ -9966,11 +9975,13 @@ fn return_outcome(hir: TypedHir, value: ExprId) -> u8 {
 }
 
 fn check_deferred_exit(hir: TypedHir, mut bs: BorrowState, sid: u32, outcome: u8) -> BorrowState {
-    // The same cleanup expression can be visited on several exit edges.
-    let mark = bs.tail_loans.len()
-    defer discard_tail_loans(bs.tail_loans, mark)
     let st = hir.stmts.index_get(hir_i64(sid))
     if st.kind == HIR_STMT_ERRDEFER && outcome == EXIT_KNOWN_SUCCESS { return bs }
+    // Repeated visits share HIR expression IDs but have distinct CFG sites.
+    // Keep snapshots until the outermost loop has replayed all exit edges.
+    let mark = bs.tail_loans.len()
+    let parent = bs.cleanup_site
+    bs.cleanup_site = bs.emit_cfg_event(empty_lifetime_event())
     if st.kind == HIR_STMT_ERRDEFER && outcome == EXIT_UNKNOWN {
         let before = clone_own_states(bs.own_states)
         let links = clone_owner_links(bs.manager_links)
@@ -9992,9 +10003,12 @@ fn check_deferred_exit(hir: TypedHir, mut bs: BorrowState, sid: u32, outcome: u8
             bs.add_cfg_edge(bypass, join)
         }
         bs.diverged = prev_div
-        return bs
+    } else {
+        bs = borrow_check_expr(hir, bs, st.data0, false)
     }
-    return borrow_check_expr(hir, bs, st.data0, false)
+    bs.cleanup_site = parent
+    if bs.loop_depth == 0 { discard_tail_loans(bs.tail_loans, mark) }
+    return bs
 }
 
 // Unwind on the actual jump edge, even when another branch falls through.
@@ -10585,6 +10599,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
 
             bs.loop_depth += 1
             let view_start = bs.loop_views.len()
+            let tail_start = bs.tail_loans.len()
             let loan_start = bs.cfg_loans.len()
             let header_blk = bs.new_cfg_block(empty_lifetime_event())
             let exit_blk = bs.new_cfg_block(empty_lifetime_event())
@@ -10727,7 +10742,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if !body_div && ctx.has_continue {
                     join_own_states(backedge_own, ctx.continue_own)
                 }
-                if view_start < bs.loop_views.len() {
+                if view_start < bs.loop_views.len() || tail_start < bs.tail_loans.len() {
                     close_loop_views_b(hir, bs, ctx, view_start, loan_start, backedge_own.loans, after_header.loans)
                 }
                 let mut si: i64 = 0
@@ -10777,7 +10792,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
 
             bs.cur_cfg_block = exit_blk
             bs.loop_depth -= 1
-            if bs.loop_depth == 0 { bs.loop_views.clear() }
+            if bs.loop_depth == 0 {
+                bs.loop_views.clear()
+                discard_tail_loans(bs.tail_loans, tail_start)
+            }
             bs.diverged = prev_div
             let cur_al_depth = bs.arena_loop_mem_depth
             let cur_al_alloc = bs.arena_loop_has_alloc
@@ -10821,7 +10839,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     issue.line = trow.span.line
                     issue.col = trow.span.col
                     let site = bs.emit_cfg_event(issue)
-                    let tail = TailLoans { expr: blk.tail_expr, block: site, direct: direct, escape: escape }
+                    let tail = TailLoans { expr: blk.tail_expr, block: site, cleanup_site: bs.cleanup_site,
+                        direct: direct, escape: escape }
                     bs.tail_loans.push(tail)
                     protect_tail_storage(hir, bs, tail, bs.cfg_loans.len())
                 }
