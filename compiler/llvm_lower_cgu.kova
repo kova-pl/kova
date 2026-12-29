@@ -215,15 +215,25 @@ fn lil_check_abi(cur: CbpirCursor, target: AbiTarget) -> Result[void, String] {
         } else if rt.kind != CBPIR_TY_PTR && rt.kind != CBPIR_TY_PTR_MUT && rt.kind != CBPIR_TY_REF {
             return Err("stackless init must return a frame pointer")
         }
-        // init(ctx, ..., out), step(frame, ctx). The output pointer is
-        // present even for an erased payload and never shifts the status.
+        // Raw init(ctx, ..., out) and step(frame, ctx) start with a pointer.
+        // A thunk(self/env, ctx, ..., out) can take its receiver by value.
         let start = builtin.to[i64](fd.params_start)
         let end = start + builtin.to[i64](sig.parameter_count) - 1
+        let mut first = start
+        if sig.parameter_count >= 3 {
+            let second = cur.field_row(start + 1) catch e { return Err(e.message()) }
+            if second.name_sym != CBPIR_NONE &&
+               (cur.sym_eq_ascii(second.name_sym, "$sl_ctx") catch e { return Err(e.message()) }) {
+                first = start + 1
+            }
+        }
         for j in 0..2 {
-            let field = cur.field_row(if j == 0 { start } else { end }) catch e { return Err(e.message()) }
+            let index = if j == 0 { first } else { end }
+            let field = cur.field_row(index) catch e { return Err(e.message()) }
             let slot = cur.type_row(field.type_id) catch e { return Err(e.message()) }
             if slot.kind != CBPIR_TY_PTR && slot.kind != CBPIR_TY_PTR_MUT && slot.kind != CBPIR_TY_REF {
-                return Err("stackless entry requires explicit frame, context or output pointer")
+                let name = cur.sym_str(fd.name_sym) catch e { return Err(e.message()) }
+                return Err("stackless entry " + name + " requires a pointer at parameter " + i64_text(index - start))
             }
         }
     }
