@@ -81,6 +81,8 @@ CASES = [
      ["init x", "loop", "init y", "break", "return"], [1, 2]),
     ("iteration", {"again": True, "stop": False},
      ["init x", "loop", "init y", "continue", "return"], [1, 2]),
+    ("rebuild", {"change": True}, ["init p.a", "init p.b", "set p.a", "give p"], [1, 2, 3]),
+    ("rebuild", {"change": False}, ["init p.a", "init p.b", "error"], [1, 2]),
     ("temporary", {}, ["init tmp", "fall"], [5]),
 ]
 
@@ -123,7 +125,6 @@ class CompilerTests(unittest.TestCase):
                 guards = {i for i, ins in enumerate(module.pods[name].inst)
                           if ins.op == 19 and ins.flags & AUX}
                 self.assertEqual(visited, guards, (opt, name))
-
 
     def test_frame(self):
         paths = [

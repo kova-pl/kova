@@ -15,7 +15,7 @@ K = 8
 PLACES = ("x", "y", "z", "p.a", "p.b", "tmp")
 UNINIT, LIVE, MOVED, DROPPED = range(4)
 OPS = ("fall", "return", "error", "loop", "break", "continue", "suspend",
-       "resume", "cancel", "unstarted", "defer", "errdefer", "idle") + tuple(
+       "resume", "cancel", "unstarted", "defer", "errdefer", "give p", "idle") + tuple(
     f"{op} {p}" for p in PLACES for op in ("init", "set", "move", "give")
 )
 MUTANTS = {
@@ -30,6 +30,7 @@ MUTANTS = {
     "unstarted_drop": "frame",
     "store_first": "generation",
     "skip_defer": "defer",
+    "consume_parent": "leak",
 }
 
 
@@ -76,7 +77,7 @@ class Machine:
         # A single lexical loop scope can be entered repeatedly. Its timestamp
         # partitions the active stack on a break or continue.
         loop = pos(0)
-        done = suspended = False
+        done = suspended = pair_armed = False
         markers = []
         pending = zero
         for i, action in enumerate(self.actions, 1):
@@ -85,7 +86,7 @@ class Machine:
             def has(*names):
                 return z.Or(*(action == OPS.index(n) for n in names))
 
-            end = has("fall", "return", "error", "cancel", "unstarted",
+            end = has("fall", "return", "error", "cancel", "unstarted", "give p",
                       *(f"give {p}" for p in PLACES))
             local = has("break", "continue")
             destroy = has("cancel", "unstarted")
@@ -105,8 +106,18 @@ class Machine:
             constructing = z.And(a.registered != 0, b.registered == 0)
             self.solver.add(z.Implies(constructing,
                                       has("init p.b", "error", "suspend", "resume", "cancel")))
+            # KOV-2070 transfers rollback ownership to the aggregate on
+            # commit. Its root gates all field arms until the whole is moved
+            # or unwound. KOV-2142 settlement of a projection only tests it.
+            self.solver.add(z.Implies(has("give p"), mask == 3))
+            committed = b.registered != 0
+            parent = z.And(z.Or(pair_armed, has("init p.b")), z.Not(has("give p")))
+            replace_field = has("set p.a", "set p.b")
             for p, s in slots.items():
                 init, store, move, give = (has(f"{verb} {p}") for verb in ("init", "set", "move", "give"))
+                field = p in ("p.a", "p.b")
+                if field:
+                    give = z.Or(give, has("give p"))
                 write = z.Or(init, store)
                 transfer = z.Or(move, give)
                 live = s.phase == LIVE
@@ -116,13 +127,14 @@ class Machine:
                                 z.Implies(transfer, live))
                 # KOV-2142: settle the old payload, SET, then rearm. A moved
                 # place may be reinitialized without settling it again.
-                old = z.And(store, s.armed, mutant != "skip_old")
+                gate = z.Or(not field, z.Not(committed), parent)
+                old = z.And(store, gate, s.armed, mutant != "skip_old")
                 disarm = give if mutant == "stale_field" and p == "p.a" else transfer
                 armed = z.If(write, True, z.And(s.armed, z.Not(disarm)))
                 reg = z.If(init, pos(i), s.registered)
                 pop = z.Or(end, z.And(local, z.UGT(reg, loop)))
                 selected = z.If(destroy, s.saved, reg != 0)
-                unwind = z.And(pop, selected, armed)
+                unwind = z.And(pop, selected, gate, armed)
                 if mutant == "skip_error" and p == "x":
                     unwind = z.And(unwind, z.Not(has("error")))
                 if mutant == "double_after_move" and p == "x":
@@ -175,6 +187,9 @@ class Machine:
                 slots[p] = Slot(phase, z.If(pop, pos(0), reg), guard,
                                 z.If(has("suspend"), active, s.saved),
                                 token, issued, dropped, moved)
+
+            pair_armed = z.And(parent, z.Not(end), z.Not(z.And(local, z.UGT(b.registered, loop))),
+                               z.Not(z.And(replace_field, mutant == "consume_parent")))
 
             # DEFER registers when reached. Unwind runs in reverse order and
             # skips AUX_A (errdefer) except on the error arm of TRY.

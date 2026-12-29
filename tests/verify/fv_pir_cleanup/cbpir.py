@@ -236,8 +236,10 @@ class Structured:
             return b, self.value(a)
         elif op == 20:
             val = self.value(a)
-            if isinstance(val, Item) and val.place:
-                self.edges.append(("give", val.place, val.number))
+            returned = val[1] if isinstance(val, tuple) else val
+            for item in returned if isinstance(returned, list) else [returned]:
+                if isinstance(item, Item) and item.place:
+                    self.edges.append(("give", item.place, item.number))
             raise Exit("error" if isinstance(val, tuple) and val[0] == 4 else "return", val)
         elif op in (61, 67, 115):  # TRY, WITH_EXPR, EXPR_STMT
             tag, arg = self.module.args(ins)
