@@ -743,15 +743,20 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         const bool expand_mut_slice =
             !uses_c_abi(f) && !was_may_suspend && !is_sl_entry && exclusive && !fn_in_vtable[i];
         fn_expands_mut_slice_[i] = expand_mut_slice;
-        const bool compact_res = !fn_addr_taken[i] && !is_sl_entry && types_.is_compact_result_eligible(i, err);
+        // Weak specializations can be coalesced with a copy from another package.
+        // Both copies must use the package ABI, irrespective of sharding, local
+        // address uses, or whether this compilation has a body to optimize.
+        const bool local_abi = !fn_addr_taken[i] && !is_sl_entry &&
+            !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec_name(logical_name));
+        const bool compact_res = local_abi && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
-        const bool dps_sret = !fn_addr_taken[i] && !is_sl_entry && !compact_res && types_.is_dps_sret_eligible(i, err);
+        const bool dps_sret = local_abi && !compact_res && types_.is_dps_sret_eligible(i, err);
         if (!err.empty()) return false;
         fn_is_compact_res_[i] = compact_res;
         fn_is_dps_sret_[i] = dps_sret;
         // Every shard sees the same pods and address-taken set. Never base the
         // signature on whether this shard happens to define the function.
-        bool allow_borrow = !uses_c_abi(f) && !is_sl_entry && !fn_addr_taken[i] &&
+        bool allow_borrow = local_abi && !uses_c_abi(f) &&
             !config_.export_only() && !config_.package_object() && f.export_sym == CBPIR_NONE &&
             (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI |
                         CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_MULTIVERSION)) == 0u &&
