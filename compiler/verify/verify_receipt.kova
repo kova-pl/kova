@@ -104,6 +104,7 @@ impl VerifyInvalidation {
 
 pub struct ParsedVerifyReceipt {
     pub verified_fact_digest: String = "",
+    pub publication_mismatch: bool = false,
     pub schema: String,
     pub verifier_version: String,
     pub verdict: String,
@@ -838,6 +839,7 @@ pub fn verify_compute_receipt_digest(
 
 struct ParsedReceiptScalars {
     verified_fact_digest: String = "",
+    publication_mismatch: bool = false,
     schema: String,
     verifier_version: String,
     verdict: String,
@@ -1131,7 +1133,7 @@ fn parse_receipt_fields(
                             else { cursor.skip_value()? }
                         }
                         if tep_kind == "proof_service" && tep_name == "VerifiedFactTable" {
-                            if publication != "" || tep_ver.len() != 64 { return Err(JsonDecodeErr.InvalidSyntax) }
+                            if publication != "" || tep_ver.len() != 64 { s.publication_mismatch = true }
                             publication = tep_ver
                         }
                         tcb_tep_lines.push(verify_fmt_tcb_tep_line(tep_kind, tep_name, tep_ver, tep_cnt))
@@ -1221,7 +1223,7 @@ fn parse_receipt_fields(
     cursor.expect_eof()?
     // Existing v2 readers already bind all trusted entry points. Legacy
     // receipts have neither a publication entry nor a projected digest.
-    if publication != s.verified_fact_digest { return Err(JsonDecodeErr.InvalidSyntax) }
+    if publication != s.verified_fact_digest { s.publication_mismatch = true }
     return Ok(s)
 }
 
@@ -1278,6 +1280,7 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
         receipt_digest: s.receipt_digest,
         tcb_evidence_digest: te_dig,
         verified_fact_digest: s.verified_fact_digest,
+        publication_mismatch: s.publication_mismatch,
         has_tcb: s.has_tcb,
         has_evidence: s.has_evidence,
         has_targets: s.has_targets,
@@ -1315,6 +1318,10 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
 fn verify_parse_receipt_json_impl(text: String, strict_framework: bool) -> Result[ParsedVerifyReceipt, String] {
     let mut rec = parse_receipt_inner(text) catch {
         return Err("malformed verification receipt JSON")
+    }
+    if rec.publication_mismatch && strict_framework {
+        rec.destroy()
+        return Err("verified_fact_digest mismatch")
     }
     if rec.schema != VERIFY_RECEIPT_SCHEMA && rec.schema != "kova.verify.v1" {
         let bad_schema = rec.schema
@@ -1398,6 +1405,9 @@ pub fn verify_check_receipt_freshness(
     affected_targets: DomainVec[String],
 ) -> bool {
     if live.goals_failed > 0 { reasons.push("live counterexample overrides cached verdict") }
+    if cached.publication_mismatch {
+        reasons.push("verified_fact_digest mismatch: receipt does not bind the fact projection")
+    }
     if cached.framework_digest_mismatch {
         reasons.push("framework_digest mismatch: receipt framework evidence does not match live receipt_digest")
     }
