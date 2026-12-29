@@ -569,11 +569,7 @@ impl File {
             return Err(FsErr.Other)
         }
         defer unsafe { free(data) }
-        let header: [5]usize = [builtin.lossy_to[usize](data), 0, builtin.lossy_to[usize](capacity), 0, 0]
-        let words = header[..]
-        let count = unsafe {
-            keel_fs_stream_read(self.handle.raw(), offset, capacity, builtin.lossy_to[i64](builtin.addr(words.as_ptr())))
-        }
+        let count = file_transfer_raw(self.handle.raw(), offset, builtin.lossy_to[usize](data), capacity, false)
         if count < 0 {
             buffer.drop()
             return Err(fs_error(-count))
@@ -736,6 +732,13 @@ pub struct FileIoView {
 @cfg(target_family: "native")
 fn file_transfer(handle: i64, offset: i64, address: usize, size: i64, writing: bool) -> Result[usize, IoErr] {
     if size == 0 { return Ok(0) }
+    let count = file_transfer_raw(handle, offset, address, size, writing)
+    if count < 0 { return Err(file_io_error(fs_error(-count))) }
+    return Ok(builtin.lossy_to[usize](count))
+}
+
+@cfg(target_family: "native")
+fn file_transfer_raw(handle: i64, offset: i64, address: usize, size: i64, writing: bool) -> i64 {
     // rt.collections.bytes.Bytes is repr(C). stream_transfer only
     // borrows data, length and capacity until its blocking job completes.
     // Never commit, resize or release this stack descriptor.
@@ -743,12 +746,10 @@ fn file_transfer(handle: i64, offset: i64, address: usize, size: i64, writing: b
     let header: [5]usize = [address, if writing { n } else { 0 }, n, 0, 0]
     let words = header[..]
     let buffer = builtin.lossy_to[i64](builtin.addr(words.as_ptr()))
-    let count = unsafe {
+    return unsafe {
         if writing { keel_fs_stream_write(handle, offset, buffer) }
         else { keel_fs_stream_read(handle, offset, size, buffer) }
     }
-    if count < 0 { return Err(file_io_error(fs_error(-count))) }
-    return Ok(builtin.lossy_to[usize](count))
 }
 
 @cfg(target_family: "native")
