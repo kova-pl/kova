@@ -1431,6 +1431,10 @@ fn h2c_clear_projected_move(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, span:
     if lid != HIR_NONE {
         let syms_to_clear = DomainVec[u32].with_capacity(4)
         defer syms_to_clear.drop()
+        // Moving the callable transfers both retained and consuming captures.
+        if let Some(guard) = pb.drop_flag_syms.get(h2c_capture_guard_key(lid)) {
+            syms_to_clear.push(guard)
+        }
         if let Some(_fcnt_u32) = pb.drop_flag_syms.get(h2c_field_df_count_key(lid)) {
             let pfi = if field >= 0 { field } else { h2c_find_partial_move_field_idx(ctx, lid, span) }
             let df_keys = pb.drop_field_flag_syms.keys()
@@ -1884,9 +1888,11 @@ pub fn h2c_register_closure_drops(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: 
             let mut bound = closure
             bound.op1 = addr
             pb.insts.index_set(h2c_i64(init_id), bound)
-            env = pb.emit_val(CBPIR_OP_DEREF, 0, h2c_map_ty(ctx, ci.env_struct_type_id), addr, 0, 0, span)
+            env = addr
         }
-        let field = pb.emit_val(CBPIR_OP_EXTRACT, 0, h2c_map_ty(ctx, cap.type_id), env, h2c_u32(i), 0, span)
+        // Field zero holds the environment destructor, as in h2c_env_drop_fn.
+        let sym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(cap.name_sym))?
+        let field = pb.emit_val(CBPIR_OP_FIELD, 0, h2c_map_ty(ctx, cap.type_id), env, h2c_u32(i + 1), sym, span)
         pb = h2c_emit_drop_insts(mut ctx, pb, field, cap.type_id,
             if cap.is_consumed { consumed } else { drops }, span, 0)?
     }
@@ -1906,6 +1912,9 @@ pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, ls
                            stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
     if lid == HIR_NONE { return Ok(pb) }
     if let Some(_) = pb.drop_flag_syms.get(hir_i64(lid)) { return Ok(pb) }
+    // Per-capture cleanup already owns this environment, even when all
+    // captures are consuming and there is no ordinary local drop flag.
+    if let Some(_) = pb.drop_flag_syms.get(h2c_capture_guard_key(lid)) { return Ok(pb) }
     if let Some(_) = pb.drop_flag_syms.get(h2c_field_df_count_key(lid)) { return Ok(pb) }
     if !ctx.hir.pool.is_unique(hir_ty) &&
        h2c_find_drop_fn(ctx, hir_ty) == CBPIR_NONE &&
