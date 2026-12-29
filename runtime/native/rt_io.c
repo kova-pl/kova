@@ -274,10 +274,13 @@ static bool linear_uring_flush(linear_uring_t* ring, kova_pal_io_cqe* failure) {
             head = consumed;
             continue;
         }
-        /* No progress. Retract only an unconsumed entry. The caller already
-         * owns an accepted request, so return exactly one terminal result
-         * (id zero for a cancel ack). The next pop retries the remaining SQ. */
-        uint64_t id = ring->sqes[(tail - 1) & ring->sq_mask].user_data;
+        /* The kernel made no progress. Fail the first unconsumed SQE,
+         * never a later cancel or a request outside this enter. With no
+         * SQPOLL and the gate held we can compact the unconsumed suffix
+         * in place. Keep the identity sq_array mapping across wraparound. */
+        uint64_t id = ring->sqes[head & ring->sq_mask].user_data;
+        for (unsigned i = head; i + 1 != tail; ++i)
+            ring->sqes[i & ring->sq_mask] = ring->sqes[(i + 1) & ring->sq_mask];
         atomic_store_explicit(ring->sq_tail, tail - 1, memory_order_release);
         *failure = (kova_pal_io_cqe){id, 0, 0, linear_io_errno(error)};
         return false;

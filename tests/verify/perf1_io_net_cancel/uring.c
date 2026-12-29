@@ -11,7 +11,7 @@ static long mock_enter(long number, ...);
 
 static _Atomic unsigned head, tail;
 static unsigned wakes, calls;
-static bool fail;
+static unsigned fail_call;
 
 bool kova_pal_poll_signal(const intptr_t handles[3]) {
     (void)handles;
@@ -28,8 +28,8 @@ static long mock_enter(long number, ...) {
     va_end(args);
     assert(n > 0 && n <= 16 && n <= tail - head);
     ++calls;
-    if (fail || calls == 1) {
-        errno = fail ? EBADF : EINTR;
+    if (calls == fail_call || calls == 1) {
+        errno = calls == fail_call ? EBADF : EINTR;
         return -1;
     }
     if (calls == 2) n = 3;
@@ -57,11 +57,22 @@ int main(void) {
         assert(indices[slot] == slot);
         assert(entries[slot].user_data == (i == 31 ? 0 : i + 1));
     }
-    fail = true;
-    assert(kova_pal_file_submit(&backend, &file, 0, 0, 0, 55, false) == 0);
-    assert(kova_pal_file_cancel(&backend, &file, 55));
+    // A short enter followed by a hard error must retire only the first
+    // unconsumed ticket, leaving the rest (including a cancel) in order.
+    calls = 1;
+    fail_call = 3;
+    for (unsigned i = 1; i <= 31; ++i)
+        assert(kova_pal_file_submit(&backend, &file, 0, 0, 0, 100 + i, false) == 0);
+    assert(kova_pal_file_cancel(&backend, &file, 131));
     assert(wakes == 2);
+    assert(kova_pal_uring_pop(&backend, &result) && result.id == 104);
+    assert(result.error == KEEL_IO_CLOSED && tail - head == 28);
+    for (unsigned i = 0; i < 27; ++i)
+        assert(entries[(head + i) & 31].user_data == 105 + i);
+    assert(entries[(tail - 1) & 31].addr == 131);
+    assert(linear_uring_flush(&backend.ring, &result) && head == tail);
+    fail_call = calls + 1;
+    assert(kova_pal_file_cancel(&backend, &file, 105));
     assert(kova_pal_uring_pop(&backend, &result) && result.id == 0);
-    assert(kova_pal_uring_pop(&backend, &result) && result.id == 55);
     assert(result.error == KEEL_IO_CLOSED && head == tail);
 }
