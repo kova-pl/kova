@@ -252,7 +252,7 @@ int64_t kova_http_step_scan_next(int64_t handle, int32_t header, int64_t limit,
                                  int64_t* out_fd, uint32_t* out_events, uint64_t* out_deadline);
 int64_t kova_http_step_send_parts(int64_t handle, const void* head, int64_t head_size,
                                   const void* body, int64_t body_size,
-                                  int64_t* sent_inout, int64_t* out_fd,
+                                  int64_t* sent_inout, uint64_t pending_deadline, int64_t* out_fd,
                                   uint32_t* out_events, uint64_t* out_deadline);
 
 static const char* receive_frame(int64_t wire, int64_t limit, int32_t mode) {
@@ -1634,9 +1634,8 @@ static void test_https_send_partial_write_refresh(const certs_t* certs, bool use
         uint64_t out_deadline = 0;
         int pending_steps = 0;
         for (;;) {
-            out_deadline = 0;
             sent = kova_http_step_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size,
-                                             &step_sent, &out_fd, &out_events, &out_deadline);
+                                             &step_sent, out_deadline, &out_fd, &out_events, &out_deadline);
             if (sent != -2) break;
             pending_steps++;
             require(out_fd >= 0 && (out_events == KEEL_REACTOR_READ || out_events == KEEL_REACTOR_WRITE),
@@ -1818,15 +1817,15 @@ static void test_plain_step_send_no_progress_deadline(void) {
     uint32_t out_events = 0;
     uint64_t out_deadline = 1; /* Expired non-zero sentinel; out_deadline must be write-only. */
     require(kova_http_step_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size,
-                                      NULL, &out_fd, &out_events, &out_deadline) == KEEL_HTTP_IO_FAILED,
+                                      NULL, 0, &out_fd, &out_events, &out_deadline) == KEEL_HTTP_IO_FAILED,
             "plaintext step send rejects non-empty payload with null sent_inout");
     require(kova_http_step_send_parts(wire, NULL, 0, NULL, 0,
-                                      NULL, &out_fd, &out_events, &out_deadline) == 0,
+                                      NULL, 0, &out_fd, &out_events, &out_deadline) == 0,
             "plaintext step send allows empty payload with null sent_inout");
 
     const int64_t r1 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                  body, (int64_t)body_size,
-                                                 &step_sent, &out_fd, &out_events, &out_deadline);
+                                                 &step_sent, 0, &out_fd, &out_events, &out_deadline);
     require(r1 == -2, "plaintext step send yields SOCKET_PENDING under backpressure");
     require(out_fd >= 0 && out_events == KEEL_REACTOR_WRITE && out_deadline > 1,
             "plaintext step send reports WRITE_READY and fresh deadline");
@@ -1836,10 +1835,10 @@ static void test_plain_step_send_no_progress_deadline(void) {
     for (int attempt = 0; attempt < 8 && !observed_no_progress; ++attempt) {
         const int64_t saved_sent = step_sent;
         const uint64_t saved_deadline = out_deadline;
-        out_deadline = 0; /* Mirror rt_stackless_park.c re-entry passing fresh zeroed wdl. */
+        out_deadline = 0;
         const int64_t r2 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                      body, (int64_t)body_size,
-                                                     &step_sent, &out_fd, &out_events, &out_deadline);
+                                                     &step_sent, saved_deadline, &out_fd, &out_events, &out_deadline);
         require(r2 == -2, "plaintext no-progress re-entry still yields SOCKET_PENDING");
         require(step_sent >= saved_sent, "plaintext step send offset never retreats");
         require(step_sent < expected_total, "plaintext step send remains pending before total");
@@ -1852,10 +1851,20 @@ static void test_plain_step_send_no_progress_deadline(void) {
     require(observed_no_progress, "plaintext no-progress re-entry keeps offset and deadline");
 
     sleep_us(260000);
+    const uint64_t last_deadline = out_deadline;
+    /* A fresh operation at the same offset must not inherit an abandoned
+     * frame's deadline, even before the old operation reports its timeout. */
+    int64_t fresh_sent = step_sent;
+    const int64_t fresh = kova_http_step_send_parts(wire, head, (int64_t)head_len,
+                                                   body, (int64_t)body_size,
+                                                   &fresh_sent, 0, &out_fd, &out_events, &out_deadline);
+    require(fresh == -2 && out_deadline > last_deadline,
+            "fresh send does not inherit an expired pending deadline");
+
     out_deadline = 0;
     const int64_t r3 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                  body, (int64_t)body_size,
-                                                 &step_sent, &out_fd, &out_events, &out_deadline);
+                                                 &step_sent, last_deadline, &out_fd, &out_events, &out_deadline);
     require(r3 == KEEL_HTTP_TIMED_OUT, "plaintext step send times out after preserved deadline expires");
 
     keel_http_wire_destroy(wire);
@@ -1884,10 +1893,9 @@ static void test_plain_step_send_no_progress_deadline(void) {
     size_t ka_drained = 0;
     char drain_buf[16384];
     for (;;) {
-        ka_dl = 0;
         const int64_t step = kova_http_step_send_parts(ka_wire, ka_first, (int64_t)ka_first_head,
                                                        body, (int64_t)ka_first_body,
-                                                       &ka_sent, &ka_fd, &ka_ev, &ka_dl);
+                                                       &ka_sent, ka_dl, &ka_fd, &ka_ev, &ka_dl);
         if (step != -2) {
             require(step == ka_first_total && ka_sent == ka_first_total,
                     "plaintext keep-alive first step send completes");
@@ -1926,7 +1934,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
     ka_dl = stale_dl; /* Deliberately pass expired deadline from previous send. */
     const char ka_second[] = "PING";
     const int64_t ka_r2 = kova_http_step_send_parts(ka_wire, ka_second, 4, NULL, 0,
-                                                    &ka_sent, &ka_fd, &ka_ev, &ka_dl);
+                                                    &ka_sent, 0, &ka_fd, &ka_ev, &ka_dl);
     require(ka_r2 == 4 && ka_sent == 4,
             "plaintext keep-alive second send ignores stale out_deadline after idle pause");
     char ping_buf[4] = {0};
@@ -1995,12 +2003,12 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         uint32_t out_events = 0;
         uint64_t out_deadline = 1; /* Expired non-zero sentinel; out_deadline must be write-only. */
         require(kova_http_step_send_parts(wire, head, (int64_t)head_len, body, (int64_t)body_size,
-                                          NULL, &out_fd, &out_events, &out_deadline) == KEEL_HTTP_IO_FAILED,
+                                          NULL, 0, &out_fd, &out_events, &out_deadline) == KEEL_HTTP_IO_FAILED,
                 "TLS step send rejects non-empty payload with null sent_inout");
 
         const int64_t r1 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                      body, (int64_t)body_size,
-                                                     &step_sent, &out_fd, &out_events, &out_deadline);
+                                                     &step_sent, 0, &out_fd, &out_events, &out_deadline);
         require(r1 == -2, "TLS step send yields SOCKET_PENDING without blocking carrier");
         require(out_fd >= 0 && out_events == KEEL_REACTOR_WRITE && out_deadline > 1,
                 "TLS step send reports WRITE_READY and fresh deadline on WANT_WRITE");
@@ -2008,10 +2016,10 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
 
         const int64_t saved_sent = step_sent;
         const uint64_t saved_deadline = out_deadline;
-        out_deadline = 0; /* Mirror rt_stackless_park.c re-entry passing fresh zeroed wdl. */
+        out_deadline = 0;
         const int64_t r2 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                      body, (int64_t)body_size,
-                                                     &step_sent, &out_fd, &out_events, &out_deadline);
+                                                     &step_sent, saved_deadline, &out_fd, &out_events, &out_deadline);
         require(r2 == -2, "TLS step send no-progress re-entry still yields SOCKET_PENDING");
         require(step_sent == saved_sent, "TLS step send no-progress re-entry keeps offset");
         require(out_deadline == saved_deadline, "TLS step send no-progress re-entry does not renew deadline");
@@ -2020,7 +2028,7 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         out_deadline = 0;
         const int64_t r3 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                      body, (int64_t)body_size,
-                                                     &step_sent, &out_fd, &out_events, &out_deadline);
+                                                     &step_sent, saved_deadline, &out_fd, &out_events, &out_deadline);
         require(r3 == KEEL_HTTP_TIMED_OUT, "TLS step send returns KEEL_HTTP_TIMED_OUT after deadline expiry");
         require(keel_tls_write_step(tls, "x", 1, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_TLS_IO_FAILED,
                 "TLS stream rejects further writes after error until closed");
@@ -2148,10 +2156,9 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
         uint64_t stale_deadline = 0;
         bool signaled = false;
         for (;;) {
-            out_deadline = 0;
             const int64_t r = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                         body, (int64_t)body_size,
-                                                        &step_sent, &out_fd, &out_events, &out_deadline);
+                                                        &step_sent, out_deadline, &out_fd, &out_events, &out_deadline);
             if (r != -2) {
                 require(r == (int64_t)first_total && step_sent == (int64_t)first_total,
                         "TLS keep-alive first step send completes");
@@ -2170,16 +2177,17 @@ static void test_https_step_send_backpressure_and_deadline(const certs_t* certs)
 
         sleep_us(70000);
         step_sent = 0;
+        uint64_t pending_deadline = 0;
         out_deadline = stale_deadline; /* Deliberately reuse expired deadline from first send. */
         for (;;) {
             const int64_t r = kova_http_step_send_parts(wire, second_msg, 4, NULL, 0,
-                                                        &step_sent, &out_fd, &out_events, &out_deadline);
+                                                        &step_sent, pending_deadline, &out_fd, &out_events, &out_deadline);
             if (r != -2) {
                 require(r == 4 && step_sent == 4,
                         "TLS keep-alive second step send succeeds despite stale out_deadline");
                 break;
             }
-            out_deadline = 0;
+            pending_deadline = out_deadline;
             require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)out_fd, out_events,
                                          NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
                     "reactor wait completes for TLS keep-alive second send");
@@ -2520,7 +2528,7 @@ static void test_https_step_send_want_read(const certs_t* certs) {
     uint64_t out_deadline = 1;
     const int64_t r1 = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                                  body, (int64_t)body_len,
-                                                 &step_sent, &out_fd, &out_events, &out_deadline);
+                                                 &step_sent, 0, &out_fd, &out_events, &out_deadline);
     require(r1 == -2, "kova_http_step_send_parts yields SOCKET_PENDING on TLS WANT_READ");
     require(out_fd == client_fd && out_events == KEEL_REACTOR_READ,
             "kova_http_step_send_parts maps TLS_WANT_READ to KEEL_REACTOR_READ");
@@ -2536,10 +2544,9 @@ static void test_https_step_send_want_read(const certs_t* certs) {
 
     int64_t sent = -2;
     for (;;) {
-        out_deadline = 0;
         sent = kova_http_step_send_parts(wire, head, (int64_t)head_len,
                                          body, (int64_t)body_len,
-                                         &step_sent, &out_fd, &out_events, &out_deadline);
+                                         &step_sent, out_deadline, &out_fd, &out_events, &out_deadline);
         if (sent != -2) break;
         require(out_fd == client_fd &&
                 (out_events == KEEL_REACTOR_READ || out_events == KEEL_REACTOR_WRITE),
@@ -2595,7 +2602,7 @@ static void test_https_send_empty_parts(const certs_t* certs) {
     require(keel_http_wire_send_parts(wire, "", 0, "", 0) == 0,
             "TLS send with empty head and body returns 0");
     require(kova_http_step_send_parts(wire, NULL, 0, NULL, 0,
-                                      &step_sent, &out_fd, &out_events, &out_deadline) == 0,
+                                      &step_sent, 0, &out_fd, &out_events, &out_deadline) == 0,
             "TLS step send with empty head and body returns 0");
     require(keel_http_wire_send_parts(wire, NULL, 0, "body", 4) == 4,
             "TLS send with empty head returns body length");
