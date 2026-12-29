@@ -61,6 +61,18 @@ fn main() -> i64 { return part() + rest() }
         self.assertGreater(check("bad", 1)["total_errors"], 0)
         self.assertEqual(check("good", 0)["total_errors"], 0)
 
+    def test_standalone_mod_source_is_not_a_manifest(self):
+        self.write("mod.kova", """
+// entry: "not-a-file.kova"
+/* Mod { /* deps */ } */
+package demo
+pub fn entry_count() -> i64 {
+    println("deps")
+    return 42
+}
+""")
+        self.invoke(KOVA, "check", "mod.kova")
+
     def test_invalid_dependency_entry_does_not_fall_back(self):
         self.write("app/mod.kova", 'Mod { name: "app", deps: { helper: { path: "../helper" } } }\n')
         self.write("app/src/main.kova", "package app\nimport helper\nfn main() -> i64 { return part() }\n")

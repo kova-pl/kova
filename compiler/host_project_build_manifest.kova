@@ -1,7 +1,7 @@
 // verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -m pytest -q tests/cli/test_pubgrub_supply_chain_caps.py && git diff --check
 package kova_stage1
 
-import build_workspace_resolver.{workspace_source}
+import build_workspace_resolver.{workspace_is_source_module, workspace_source}
 
 import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
@@ -156,10 +156,14 @@ fn hpb_read(path: String, limit: i64) -> Result[String, String] {
     return Ok(text)
 }
 
-fn hpb_read_mod_kova(root: String) -> Result[DomainDocument, String] {
+fn hpb_read_mod_text(root: String) -> Result[String, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open manifest directory " + root) }
     defer fs.destroy()
-    return domain_parse_document((workspace_source(fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT)?)?).source)
+    return fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT)
+}
+
+fn hpb_read_mod_kova(root: String) -> Result[DomainDocument, String] {
+    return domain_parse_document((workspace_source(hpb_read_mod_text(root)?)?).source)
 }
 
 fn hpb_mkdir(path: String) -> Result[void, String] {
@@ -280,9 +284,12 @@ fn hpb_discover(path: String) -> Result[HpbLocation, String] {
 fn hpb_workspace_at(root: String) -> Result[Option[HpbWorkspace], String] {
     let modern = host_path_join(root, "mod.kova")
     if hpb_is_file(modern) {
-        let parsed = hpb_read_mod_kova(root)?
-        if let Some(m) = parsed.package { domain_manifest_release(m) }
-        if let Some(w) = parsed.workspace { return Ok(Some(HpbWorkspace { root: root, manifest: w })) }
+        let text = hpb_read_mod_text(root)?
+        if !workspace_is_source_module(text) {
+            let parsed = domain_parse_document((workspace_source(text)?).source)?
+            if let Some(m) = parsed.package { domain_manifest_release(m) }
+            if let Some(w) = parsed.workspace { return Ok(Some(HpbWorkspace { root: root, manifest: w })) }
+        }
     }
     let separate = host_path_join(root, "kova.work")
     if hpb_is_file(separate) {
