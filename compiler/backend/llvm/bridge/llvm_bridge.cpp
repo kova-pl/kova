@@ -127,6 +127,7 @@ LLD_HAS_DRIVER(elf)
 struct kova_llvm_bridge_cgu {
     enum class State { Created, Loaded, Optimized, Finished };
     State state = State::Created;
+    bool thin_lto = false;
     std::string triple;
     std::string data_layout;
     std::string split_dwarf_name;
@@ -1285,7 +1286,9 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
     }
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
-    pipeline.addPass(level == llvm::OptimizationLevel::O0
+    cgu.thin_lto &= (opt == 2 || opt == 3) && !sanitizer;
+    pipeline.addPass(cgu.thin_lto ? builder.buildThinLTOPreLinkDefaultPipeline(level)
+        : level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
         : builder.buildPerModuleDefaultPipeline(level));
     if (level != llvm::OptimizationLevel::O0 && sanitizer == KOVA_LLVM_BRIDGE_SANITIZER_NONE &&
@@ -1324,6 +1327,16 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
         std::make_unique<VectorizationRemarkHandler>(cgu.llvm_error), /*RespectFilters=*/true);
     run_with_const_promotion();
     cgu.context.setDiagnosticHandler(std::move(prior));
+}
+
+void write_thin_lto(kova_llvm_bridge_cgu& cgu, llvm::Module& module, llvm::raw_ostream& out) {
+    llvm::PassBuilder builder(cgu.machine.get());
+    llvm::ModulePassManager pipeline;
+    pipeline.addPass(llvm::CanonicalizeAliasesPass());
+    pipeline.addPass(llvm::NameAnonGlobalPass());
+    pipeline.addPass(llvm::AssignGUIDPass());
+    pipeline.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
+    run_pipeline(module, builder, pipeline);
 }
 
 template <typename Write>
@@ -1593,6 +1606,18 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         cfg.data_layout = cgu->data_layout;
         cfg.split_dwarf_name = cgu->split_dwarf_name;
         cfg.module_name = nonempty(options->module_name) ? options->module_name : "<pir>";
+        // LLD recognizes ThinLTO summaries in ordinary .o inputs. Only opt
+        // native release shards in, never debug, split DWARF or sanitizer CGUs.
+        const char* thin = std::getenv("KOVA_THINLTO");
+        if (thin && std::strcmp(thin, "1") == 0 && options->shard_fn_count && !cfg.is_wasm &&
+            (cfg.opt_level == 2 || cfg.opt_level == 3) && !options->sanitizer &&
+            !(cfg.flags & KOVA_LLVM_BRIDGE_PIR_FLAG_SANITIZE_MEM) && cfg.split_dwarf_name.empty()) {
+            // The frontend object key does not encode this bridge-only option.
+            const char* uncached = std::getenv("KOVA_NO_CACHE");
+            if (!uncached || std::strcmp(uncached, "1") != 0)
+                return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "KOVA_THINLTO=1 requires KOVA_NO_CACHE=1");
+            cgu->thin_lto = true;
+        }
         if (options->shard_fn_count > 0) {
             cfg.has_shard = true;
             cfg.shard_fns.reserve(options->shard_fn_count);
@@ -1782,13 +1807,7 @@ Status kova_llvm_bridge_cgu_emit_bitcode(kova_llvm_bridge_cgu* cgu, const char* 
             // LTO preparation can rewrite symbols and metadata. Preserve the
             // loaded module for subsequent IR and object emission.
             const auto clone = llvm::CloneModule(module);
-            llvm::PassBuilder builder(cgu->machine.get());
-            llvm::ModulePassManager pipeline;
-            pipeline.addPass(llvm::CanonicalizeAliasesPass());
-            pipeline.addPass(llvm::NameAnonGlobalPass());
-            pipeline.addPass(llvm::AssignGUIDPass());
-            pipeline.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
-            run_pipeline(*clone, builder, pipeline);
+            write_thin_lto(*cgu, *clone, out);
         }, error);
     });
 }
@@ -1816,6 +1835,12 @@ Status kova_llvm_bridge_cgu_emit_object(kova_llvm_bridge_cgu* cgu, const char* o
             pipeline.addPass(llvm::GlobalDCEPass());
             run_pipeline(*cgu->module, builder, pipeline);
         }
+        if (cgu->thin_lto)
+            return run_with_worker_stack([&] {
+                return write_output_file(output_path, [&](llvm::raw_ostream& out) {
+                    write_thin_lto(*cgu, *cgu->module, out);
+                }, error);
+            });
         return emit_in_worker(*cgu, output_path, split_dwarf_output_path, error);
     });
 }

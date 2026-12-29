@@ -1,4 +1,8 @@
-"""Run with KOVA_BIN=build-perf3/kova python3 -B tests/verify/perf3_llvm_opt/test_perf3.py."""
+"""Run with LLVM tools on PATH and KOVA_BIN pointing to the built compiler.
+
+Use KOVA_THINLTO=1 KOVA_NO_CACHE=1 KOVA_CGU_COUNT=4 kova build --release
+for native ThinLTO. The frontend caches do not yet distinguish LTO modes.
+"""
 
 import os
 from pathlib import Path
@@ -34,6 +38,27 @@ class Perf3(unittest.TestCase):
             subprocess.run([self.exe], check=True, timeout=240)
         self.build(name, "-O0", "--emit-llvm")
         return self.exe.read_text()
+
+    def test_thin_lto(self):
+        source = self.exe.with_suffix(".kova")
+        source.write_text("fn f0(x: i64) -> i64 { return x }\n" + "".join(
+            f"fn f{i}(x: i64) -> i64 {{ return f{i-1}(x) + 1 }}\n" for i in range(1, 65)
+        ) + "fn main() -> i32 { if f64(3) != 67 { return 1 }; return 0 }\n")
+        archive = self.exe.with_suffix(".a")
+        for opt, enabled in (("-O0", "1"), ("--release", "0"), ("--release", "1")):
+            env = dict(self.env, KOVA_THINLTO=enabled, KOVA_CGU_COUNT="4")
+            subprocess.run([KOVA, "build", source, opt, "--backend=llvm", "--verify-llvm",
+                            f"--keep-obj={archive}", "-o", self.exe], env=env, check=True, timeout=240)
+            subprocess.run([self.exe], check=True, timeout=240)
+            members = subprocess.check_output(["llvm-ar", "t", archive], timeout=240).splitlines()
+            self.assertGreaterEqual(len(members), 4)
+            for member in members:
+                obj = subprocess.check_output(["llvm-ar", "p", archive, member], timeout=240)
+                if opt == "--release" and enabled == "1":
+                    dump = subprocess.check_output(["llvm-bcanalyzer", "-dump", "-"], input=obj, timeout=240)
+                    self.assertIn(b"<GLOBALVAL_SUMMARY_BLOCK ", dump)
+                else:
+                    self.assertFalse(obj.startswith((b"BC\xc0\xde", b"\xde\xc0\x17\x0b")))
 
     def test_cleanup(self):
         ir = self.check_fixture("cleanup")
