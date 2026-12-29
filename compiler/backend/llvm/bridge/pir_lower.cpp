@@ -912,7 +912,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                         fn->addParamAttr(llvm_arg, llvm::Attribute::getWithDereferenceableBytes(ctx_, pl.size));
                         if (!byref) fn->addParamAttr(llvm_arg, llvm::Attribute::Writable);
                     }
-                    if (pl.align > 1u)
+                    if (byref && pl.align > 1u)
                         fn->addParamAttr(llvm_arg, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(pl.align)));
                 } else if (!is_borrow_mut && expand_mut_slice && is_mut_slice_type(p.type_id)) {
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);

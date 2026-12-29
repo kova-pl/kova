@@ -90,20 +90,21 @@ class LLVMAttrsEffects(unittest.TestCase):
         self.assertIsNotNone(attrs, header)
         return header, set(attrs[1].split()), body
 
-    def check_slot(self, header, size, writable):
+    def check_slot(self, header, size, writable, aligned=True):
         self.assertRegex(header, r"captures\(none\)|\bnocapture\b")
-        for attr in ("nonnull", "align 8", f"dereferenceable({size})"):
+        for attr in ("nonnull", f"dereferenceable({size})"):
             self.assertIn(attr, header)
+        self.assertEqual("align 8" in header, aligned, header)
         self.assertEqual("writable" in header, writable, header)
 
     def check_unoptimized(self, ir):
         make, _, _ = self.function(ir, "make")
         self.assertIn("sret(", make)
-        self.check_slot(make, 72, True)
+        self.check_slot(make, 72, True, aligned=True)
         take, _, _ = self.function(ir, "take")
         self.assertIn("readonly", take)
-        self.check_slot(take, 72, False)
-        self.check_slot(self.function(ir, "bump")[0], 72, True)
+        self.check_slot(take, 72, False, aligned=True)
+        self.check_slot(self.function(ir, "bump")[0], 72, True, aligned=False)
 
         identity, effects, _ = self.function(ir, "identity")
         self.assertIn("returned", identity)
