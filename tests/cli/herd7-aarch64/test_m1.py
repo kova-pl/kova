@@ -1,11 +1,17 @@
 """M1 contract tests run without a system Herd7 installation."""
+import hashlib
+import subprocess
 import sys
+import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[3] / "tools/baselines/herd7-aarch64"
 sys.path.insert(0, str(BASE))
 import matrix
+import m1
+from evidence import envelope, parse_exists
 
 
 class InventoryTests(unittest.TestCase):
@@ -27,8 +33,6 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 matrix.validate(data)
 
-
-from evidence import envelope, parse_exists
 
 SAMPLE = """Test P Allowed
 States 2
@@ -79,3 +83,55 @@ class EvidenceTests(unittest.TestCase):
             self.assertFalse(result["verify"]["proved"])
             self.assertFalse(result["optimization_allowed"])
             self.assertFalse(result["hardware_verified"])
+
+
+class DifferentialTests(unittest.TestCase):
+    def setUp(self):
+        self.matrix = BASE / "matrix-v1.json"
+        self.cases = matrix.validate(matrix.read_json(self.matrix))
+        self.capture = matrix.read_json(Path(__file__).with_name("m1-capture.json"))
+
+    def test_locked_replay(self):
+        self.assertEqual(self.capture["kind"], "model-replay")
+        self.assertEqual(self.capture["matrix_sha256"], matrix.digest(self.matrix))
+        self.assertEqual(self.capture["runs"].keys(), self.cases.keys())
+        for name, row in self.cases.items():
+            run = self.capture["runs"][name]
+            self.assertEqual(hashlib.sha256(run["stdout"].encode("utf-8")).hexdigest(),
+                             run["sha256"])
+            result = m1.assess(row, run["stdout"])
+            self.assertEqual(result["model_status"], "ok", name)
+            self.assertTrue(result["observation"]["reachable_witnesses"])
+            if row["role"] == "both-relaxed":
+                self.assertGreater(result["observation"]["positive"], 0)
+
+    def test_dead_premise_and_wrong_verdict(self):
+        name = "MP+rel+acq"
+        for change in (dict(reachable="1:X0=2"), dict(expected="Sometimes")):
+            row = {**self.cases[name], **change}
+            result = m1.assess(row, self.capture["runs"][name]["stdout"])
+            self.assertEqual(result["model_status"], "conflict")
+
+    def test_special_gate_requires_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "report.json"
+            process = subprocess.run(
+                [sys.executable, "-B", str(BASE / "m1.py"), "--herd7",
+                 str(Path(tmp) / "missing"), "--output", str(output)],
+                capture_output=True, encoding="utf-8", timeout=60)
+            self.assertNotEqual(process.returncode, 0)
+            report = matrix.read_json(output)
+            self.assertFalse(report["passed"])
+            self.assertEqual(len(report["cases"]), len(self.cases))
+            self.assertEqual({c["evidence"]["model_status"] for c in report["cases"]},
+                             {"missing_tool"})
+
+    def test_cancelled_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "cancelled.json"
+            with mock.patch.object(sys, "argv", ["m1", "--output", str(output)]), \
+                    mock.patch.object(m1, "execute", side_effect=KeyboardInterrupt):
+                self.assertNotEqual(m1.main(), 0)
+            report = matrix.read_json(output)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["error"]["model_status"], "cancelled")
