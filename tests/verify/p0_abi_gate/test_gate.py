@@ -1,0 +1,74 @@
+"""Exercise real release codegen and the pre-emission CBPIR verifier."""
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build-mac-rel/kova")).resolve()
+
+
+class AbiGate(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.env = dict(os.environ, KOVA_CGU_COUNT="4", KOVA_CGU_TIMINGS="1",
+                        KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
+                        KOVA_GLOBAL_CACHE_DIR=str(self.work / "cache"))
+        self.exe = self.work / "probe"
+
+    def fixture(self, name, extra=""):
+        path = self.work / name
+        path.write_text((HERE / name).read_text(encoding="utf-8") + extra,
+                        encoding="utf-8", newline="\n")
+        return path
+
+    def invoke(self, *args, success=True):
+        with tempfile.TemporaryFile() as log:
+            result = subprocess.run(args, cwd=self.work, env=self.env, stdout=log,
+                                    stderr=subprocess.STDOUT, timeout=240)
+            log.seek(0)
+            output = log.read().decode("utf-8", errors="replace")
+        self.assertEqual(result.returncode == 0, success, output[-4000:])
+        return output
+
+    def test_private_specializations_and_vector(self):
+        libs = []
+        for module in ("left", "right"):
+            obj = self.work / f"{module}.o"
+            self.invoke(KOVA, "build", self.fixture(f"{module}.kova"), "--release",
+                        "--emit-obj", "-o", obj)
+            self.assertNotIn("pick_value", self.invoke("nm", "-g", obj))
+            libs.append(f"--link-lib={obj}")
+        # Keep at least 48 live functions in the entry package. Smaller release
+        # inputs are automatically folded into a single CGU, even with count=4.
+        body = "\nfn check_shards() -> i64 { return step0(0) - 52 }\n"
+        for i in range(52):
+            expr = f"step{i + 1}(x + 1)" if i < 51 else "x + 1"
+            body += f"@inline(never)\nfn step{i}(x: i64) -> i64 {{ return {expr} }}\n"
+        source = self.fixture("main.kova", body)
+        log = self.invoke(KOVA, "build", source, "--release", *libs, "-o", self.exe)
+        self.assertGreaterEqual(len(re.findall(r"kova cgu emit pkg=.*main\.kova backend=llvm", log)), 4, log[-3000:])
+        self.invoke(self.exe)
+
+    def test_reject_before_emission(self):
+        src = self.fixture("collision.kova")
+        obj = self.work / "probe.o"
+        errors = []
+        for _ in range(2):
+            log = self.invoke(KOVA, "build", src, "--release", f"--keep-obj={obj}",
+                              "-o", self.exe, success=False)
+            self.assertNotRegex(log, r"kova cgu emit pkg=.*collision\.kova")
+            self.assertFalse(obj.exists())
+            self.assertFalse(self.exe.exists())
+            self.assertRegex(log, r"abi_consistency_gate.*kova_fn_main.*caller fingerprint.*callee fingerprint")
+            errors.append(next(line for line in log.splitlines() if "abi_consistency_gate" in line))
+        self.assertEqual(*errors)
+
+
+if __name__ == "__main__":
+    unittest.main()
