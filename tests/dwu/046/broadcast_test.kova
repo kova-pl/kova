@@ -5,7 +5,7 @@ package std.sync.broadcast
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.sync.broadcast.{Broadcast, BroadcastErr}
-import std.sync.{Channel, Completion, Mutex}
+import std.sync.{Channel, CoMutex, Completion, Mutex}
 import std.task.{
     SpawnErr,
     TaskMgr,
@@ -903,6 +903,32 @@ fn test_concurrent_senders_and_receivers() -> void {
     }
 }
 
+@unique
+struct GateProbe {
+    gate: CoMutex,
+}
+
+impl Clone for GateProbe {
+    pub fn clone(self) -> GateProbe {
+        let acquired = self.gate.try_lock()
+        require("payload clone runs outside broadcast gate", acquired)
+        if acquired { self.gate.unlock() }
+        return GateProbe { gate: self.gate }
+    }
+}
+
+fn test_clone_outside_gate() -> void {
+    let channel = Broadcast[GateProbe].create(1)
+    defer channel.destroy()
+    let first = channel.subscribe()
+    defer first.destroy()
+    let second = channel.subscribe()
+    defer second.destroy()
+    let _ = channel.send(GateProbe { gate: channel.gate })
+    require("try_recv clones probe", first.try_recv().is_ok())
+    require("recv clones probe", second.recv().is_ok())
+}
+
 fn test_owned_payload() -> void {
     let channel = Broadcast[Vec[i64]].create(1)
     defer channel.destroy()
@@ -916,7 +942,8 @@ fn test_owned_payload() -> void {
     let other = second.recv() catch _ { require("second vector", false) return }
     let _ = channel.send(Vec[i64].filled(1, 99))
     require("independent subscriber vectors after overwrite",
-        received.index_get(0) == 7 && other.index_get(0) == 42)
+        received.index_get(0) == 7 && other.index_get(0) == 42,
+    )
 }
 
 fn test_generic_payload() -> void {
@@ -1063,6 +1090,7 @@ fn main() -> i64 {
     test_close_wakes_after_drain()
     test_concurrent_senders_and_receivers()
     test_generic_payload()
+    test_clone_outside_gate()
     test_owned_payload()
     test_stale_receiver_generation_isolation()
     require("no live runtime resources", domain.audit())
