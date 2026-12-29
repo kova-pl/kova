@@ -21,6 +21,13 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("migration-local", data["unmapped"])
         self.assertIn("channel-match", data["unmapped"])
 
+    def test_failed_trial_requires_held_gate(self):
+        data = matrix.read_json(BASE / "matrix-v1.json")
+        row = next(r for r in data["cases"] if r["visibility"] == "try-lock-failed")
+        row["reachable"] = r"1:X3=0 /\ 1:X4=1"
+        with self.assertRaisesRegex(ValueError, "failed trial"):
+            matrix.validate(data)
+
     def test_missing_duplicate_drift_conflict(self):
         for mutate in (lambda rows: rows.pop(),
                        lambda rows: rows.append(rows[0]),

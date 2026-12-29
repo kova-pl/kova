@@ -74,6 +74,15 @@ def validate(data):
             raise ValueError(f"{name}: expectation or visibility ID conflict")
         if name in mapped:
             rule = criteria[mapped[name]]
+            if row["visibility"] == "try-lock-failed":
+                # Both outcomes must observe the held gate, without acquiring it.
+                if (rule["events"] != ["a:write:x", "a:unlock:m", "b:try_lock_failed:m", "b:read:x"]
+                        or rule["sync"] or row["initial"] != "m=1; 0:X1=m; 0:X2=p; 1:X1=m; 1:X2=p;"
+                        or events != ("P0 | P1 ; MOV W0,#1 | LDXR W3,[X1] ; STR W0,[X2] | "
+                                      "LDR W4,[X2] ; MOV W0,#0 | ; STLR W0,[X1] | ;")
+                        or row["predicate"] != r"exists (1:X3=1 /\ 1:X4=0)"
+                        or row["reachable"] != r"1:X3=1 /\ 1:X4=1"):
+                    raise ValueError(f"{name}: failed trial visibility conflict")
             forbidden = row["expected"] == "Never"
             if ("fresh" not in rule["allowed"] or ("stale" in rule["forbidden"]) != forbidden
                     or ("stale" in rule["allowed"]) == forbidden):
