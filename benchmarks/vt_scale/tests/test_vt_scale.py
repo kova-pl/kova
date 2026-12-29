@@ -239,6 +239,32 @@ class SmokeTests(unittest.TestCase):
             result = run.measure(binary, "S1", cfg, 0, launcher)
             self.assertLess(result["metrics"]["peak_rss_bytes"], len(parent) // 2)
 
+    def test_policy_callback_mismatch_is_a_failure(self):
+        cfg = fixture()["cases"][0]["configuration"]
+        with tempfile.TemporaryDirectory() as d:
+            launcher = run.build_launcher(Path(d), {})
+            binary = Path(d) / "policy"
+            run.compile_binary(
+                [
+                    "cc",
+                    "-std=c11",
+                    "-I",
+                    HERE / "tests/policy_stub",
+                    HERE / "probes/policy.c",
+                    "-o",
+                    binary,
+                ],
+                binary,
+            )
+            for mode in ("custom", "batch"):
+                with self.subTest(mode=mode), self.assertRaisesRegex(
+                    RuntimeError, "probe exited 4"
+                ):
+                    run.measure(binary, "P1", dict(cfg, policy=mode), 0, launcher)
+            with mock.patch.dict(os.environ, VT_TEST_UNSUPPORTED="1"):
+                with self.assertRaisesRegex(run.Skip, "feature_unavailable"):
+                    run.measure(binary, "P1", dict(cfg, policy="custom"), 0, launcher)
+
     @unittest.skipUnless(run.BIN.is_file(), "set KOVA_BIN for native smoke")
     def test_native_workloads(self):
         required = {"S1", "S2", "L1", "W1", "M1", "M2", "I1", "I2"}

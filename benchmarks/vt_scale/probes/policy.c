@@ -43,7 +43,12 @@ int main(void) {
     }
     uint64_t elapsed = keel_monotonic_now_ns() - start;
     kova_sched_policy_destroy(&sched);
-    if (custom && calls != n * (batching ? 2 : 1)) return 77;
+    uint64_t expected = custom ? n * (batching ? 2 : 1) : 0;
+    if (calls != expected) {
+        fprintf(stderr, "expected %" PRIu64 " policy callbacks, got %" PRIu64 "\n",
+                expected, calls);
+        return 4;
+    }
     printf("result %" PRIu64 " %zu %" PRIu64 " %" PRIu64 "\n", elapsed, n, sum, calls);
     return 0;
 }
