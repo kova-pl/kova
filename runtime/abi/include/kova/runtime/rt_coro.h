@@ -39,7 +39,6 @@ typedef void (*keel_coro_fn_t)(void* arg);
 typedef struct keel_coro {
     keel_coro_fn_t fn;
     void* arg;
-    bool finished;
 } keel_coro_t;
 
 typedef struct {

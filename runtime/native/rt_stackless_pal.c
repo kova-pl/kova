@@ -756,40 +756,12 @@ void kova_vthread_stackful_stats(void* sched, bool isolated, keel_task_stats_t* 
     *out = isolated ? keel_ws_sched_stats(sched) : keel_local_sched_stats(sched);
 }
 
-typedef struct {
-    keel_task_mgr_t* manager;
-    void* parent;
-    keel_os_mutex_t* gate;
-    keel_os_cond_t* changed;
-    keel_deadline_queue_t* deadlines;
-    const keel_exec_scheduler_ops_t* ops;
-} kova_legacy_drain_t;
-
-extern void kova_legacy_drain_run(kova_legacy_drain_t*);
-extern void kova_legacy_drain_ready(void*, keel_exec_rec_t*);
-extern void kova_legacy_drain_deadline_add(void*, keel_wake_target_t*, uint64_t);
-extern void kova_legacy_drain_deadline_remove(void*, keel_wake_target_t*);
 extern void kova_legacy_task_mgr_stats(const keel_task_mgr_t*, keel_task_stats_t*);
 
 keel_task_stats_t keel_task_mgr_stats(const keel_task_mgr_t* manager) {
     keel_task_stats_t stats;
     kova_legacy_task_mgr_stats(manager, &stats);
     return stats;
-}
-
-void kova_legacy_drain_on_stack(keel_task_mgr_t* manager, void* parent) {
-    static const keel_exec_scheduler_ops_t ops = {
-        kova_legacy_drain_ready, kova_legacy_drain_deadline_add, kova_legacy_drain_deadline_remove, NULL,
-    };
-    keel_os_mutex_t gate;
-    keel_os_cond_t changed;
-    keel_deadline_queue_t deadlines = {0};
-    if (!keel_os_mutex_init(&gate) ||
-        !keel_os_cond_init(&changed)) abort();
-    kova_legacy_drain_t drain = {manager, parent, &gate, &changed, &deadlines, &ops};
-    kova_legacy_drain_run(&drain);
-    keel_os_cond_destroy(&changed);
-    keel_os_mutex_destroy(&gate);
 }
 
 /* Link-time fallback for kova_fn_keel_vthread_entry when app does not define one. */

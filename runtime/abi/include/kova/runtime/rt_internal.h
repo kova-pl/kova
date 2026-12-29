@@ -537,35 +537,15 @@ uint64_t keel_deadline_next(keel_deadline_queue_t* queue);
 keel_wake_target_t* keel_deadline_pop(keel_deadline_queue_t* queue, uint64_t now_ns);
 void keel_deadline_deliver(keel_wake_target_t* target);
 
-typedef struct {
-    /* Only called once per READY transition, after releasing the carrier
-     * gate. Publish before notifying workers. May run on a foreign thread. */
-    void (*ready)(void* owner, keel_exec_rec_t* rec);
-    /* Called with the carrier gate held. Scheduler gate must never nest
-     * outside the carrier gate. */
-    void (*deadline_add)(void* owner, keel_wake_target_t* target, uint64_t deadline_ns);
-    void (*deadline_remove)(void* owner, keel_wake_target_t* target);
-    void (*parked)(void* owner); /* Before releasing the carrier gate to wakers. */
-} keel_exec_scheduler_ops_t;
-
-/* Coalesce ready work from a batch of native reactor notifications. End the
- * batch before invoking any callback that can wait on the published work. */
-void keel_sched_wake_batch_begin(void);
-void keel_sched_wake_batch_end(void);
-
-
 keel_exec_rec_t* keel_exec_create(keel_coro_fn_t fn, void* arg);
 uint64_t keel_exec_owner_id(keel_exec_rec_t* rec);
-void keel_exec_attach(keel_exec_rec_t* rec, void* owner, const keel_exec_scheduler_ops_t* ops);
 bool keel_carrier_is_coroutine(void);
 keel_coro_t* keel_exec_legacy_coro(keel_exec_rec_t* rec);
 /* Returns true when the task has terminated, granting permission to dispose.
  * On a nonterminal return another worker may already have acquired the stack. */
 void keel_carrier_warn_stall(uint64_t started_ns);
-void keel_carrier_set_dispatch_context(keel_exec_rec_t* rec, void* worker, void* obs_task, void* obs_running);
-void* keel_carrier_dispatch_worker(void);
-void* keel_carrier_dispatch_obs_task(void);
-void* keel_carrier_dispatch_obs_running(void);
+bool kova_sched_help_one(void);
+void kova_sched_blocked(bool blocked);
 bool keel_exec_dispatch(keel_exec_rec_t* rec);
 keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg);
 void keel_exec_run_thread(keel_exec_rec_t* rec);
