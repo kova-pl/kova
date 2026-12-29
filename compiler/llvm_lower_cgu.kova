@@ -6,13 +6,9 @@ import session_config.{CompileSessionConfig, compile_session_config_from_env, co
 import build_dag
 import build_cas
 import pir_abi_image
-import stage1.pir.abi_table.{AbiTarget, abi_classify_fn, abi_target, abi_windows, abi_wire_flags}
-import stage1.pir.cbpir_format.{
-    CBPIR_NONE, CBPIR_FN_SL_ENTRY, CBPIR_FN_DPS_SRET, CBPIR_FN_COMPACT_RESULT,
-    CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_I32,
-    CBPIR_FN_PACKAGE_ABI, CBPIR_FIELDF_BORROW_LARGE, CBPIR_FIELDF_BORROW_REF
-}
+import stage1.pir.abi_table.{abi_target, abi_windows}
 import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.llvm_abi.{lil_check_abi}
 import stage1.pir.cbpir_cgu.{CbpirBackendShard, cbpir_coro_mode_enables_stackless}
 import std.mem.{ArenaMgr}
 import std.alloc.{SystemAllocator, Layout}
@@ -174,70 +170,6 @@ fn lil_bridge_check(status: i32, error: DomainBytes, operation: String) -> Resul
     let message = lil_read_cstr(builtin.addr(error.as_mut_ptr()), 512)
     return Err(operation + " (bridge status " + i64_text(builtin.to[i64](status)) + ")" +
                if message == "" { "" } else { ": " + message })
-}
-
-// The package builder, whole-module path and shard workers all enter here.
-// Check the same immutable rows, independent of this worker's definition set.
-// Old fixtures have no metadata and retain the legacy bridge conventions.
-fn lil_check_abi(cur: CbpirCursor, target: AbiTarget) -> Result[void, String] {
-    for i in 0..cur.func_count {
-        let fd = cur.func_row(i) catch e { return Err(e.message()) }
-        if (fd.flags & CBPIR_FN_SL_ENTRY) == 0 {
-            if fd.pod_index == CBPIR_NONE || (fd.flags & CBPIR_FN_PACKAGE_ABI) != 0 { continue }
-            let pod = cur.pod_row(builtin.to[i64](fd.pod_index)) catch e { return Err(e.message()) }
-            if pod.reserved == 0 { continue }
-            let mut kind: u8 = 0
-            if fd.ret_type != CBPIR_NONE {
-                let rt = cur.type_row(fd.ret_type) catch e { return Err(e.message()) }
-                kind = rt.kind
-            }
-            let mut borrow = false
-            for j in 0..builtin.to[i64](fd.params_len) {
-                let field = cur.field_row(builtin.to[i64](fd.params_start) + j) catch e { return Err(e.message()) }
-                if (field.flags & (CBPIR_FIELDF_BORROW_LARGE | CBPIR_FIELDF_BORROW_REF)) != 0 {
-                    borrow = true
-                    break
-                }
-            }
-            if abi_wire_flags(fd.flags, kind, borrow) != fd.flags {
-                return Err("unclassified aggregate ABI at LLVM boundary")
-            }
-            continue
-        }
-        let rt = cur.type_row(fd.ret_type) catch e { return Err(e.message()) }
-        let word: i64 = match target { AbiTarget.Wasm32 => 4, _ => 8 }
-        let sig = abi_classify_fn(target, fd.flags, fd.params_len, if rt.kind == CBPIR_TY_I32 { 4 } else { word }, true)
-        if sig.parameter_count < 2 || (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
-            return Err("invalid stackless calling convention")
-        }
-        if rt.kind == CBPIR_TY_I32 {
-            if sig.parameter_count != 2 { return Err("invalid stackless step signature") }
-        } else if rt.kind != CBPIR_TY_PTR && rt.kind != CBPIR_TY_PTR_MUT && rt.kind != CBPIR_TY_REF {
-            return Err("stackless init must return a frame pointer")
-        }
-        // Raw init(ctx, ..., out) and step(frame, ctx) start with a pointer.
-        // A thunk(self/env, ctx, ..., out) can take its receiver by value.
-        let start = builtin.to[i64](fd.params_start)
-        let end = start + builtin.to[i64](sig.parameter_count) - 1
-        let mut first = start
-        if sig.parameter_count >= 3 {
-            let second = cur.field_row(start + 1) catch e { return Err(e.message()) }
-            if second.name_sym != CBPIR_NONE &&
-               (cur.sym_eq_ascii(second.name_sym, "$sl_ctx") catch e { return Err(e.message()) }) {
-                first = start + 1
-            }
-        }
-        for j in 0..2 {
-            let index = if j == 0 { first } else { end }
-            let field = cur.field_row(index) catch e { return Err(e.message()) }
-            let slot = cur.type_row(field.type_id) catch e { return Err(e.message()) }
-            if slot.kind != CBPIR_TY_PTR && slot.kind != CBPIR_TY_PTR_MUT && slot.kind != CBPIR_TY_REF {
-                let name = cur.sym_str(fd.name_sym) catch e { return Err(e.message()) }
-                return Err("stackless entry " + name + " requires a pointer at parameter " + i64_text(index - start))
-            }
-        }
-    }
-    return Ok(void)
 }
 
 pub fn lil_target_kind(triple: String) -> u32 {

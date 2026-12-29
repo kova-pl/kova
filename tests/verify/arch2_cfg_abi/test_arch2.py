@@ -43,6 +43,9 @@ class Arch2Tests(unittest.TestCase):
     def test_abi_table(self):
         self.run_suite("abi", "test_profiles", "test_private_aggregate")
 
+    def test_stackless_thunks(self):
+        self.run_suite("thunk", "test_thunks")
+
     def test_place_state(self):
         self.run_suite("cfg", "test_edges", "test_transfers")
 

@@ -1,0 +1,59 @@
+package arch2_thunk
+
+import stage1.direct_common.llvm_abi.{lil_check_abi}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.pir.abi_table.{AbiTarget}
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_FN_SL_ENTRY, CBPIR_TY_I32, CBPIR_TY_PTR_MUT,
+    CbpirInternPool, CbpirType, CbpirField, CbpirFuncDecl
+}
+
+fn check_thunk(entry: String, receiver_ptr: bool, ctx_name: String, ctx_ptr: bool,
+               valid: bool) -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let name = pool.intern_sym(entry)?
+    let value = pool.intern_type("i32", CbpirType {
+        kind: CBPIR_TY_I32, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0
+    })?
+    let ptr = pool.intern_type("*mut i32", CbpirType {
+        kind: CBPIR_TY_PTR_MUT, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: value, second: CBPIR_NONE, extra_start: 0, extra_len: 0
+    })?
+    pool.fields.push(CbpirField {
+        name_sym: CBPIR_NONE, type_id: if receiver_ptr { ptr } else { value }, align: 0, flags: 0
+    })
+    let ctx = pool.intern_sym_opt(ctx_name)?
+    pool.fields.push(CbpirField {
+        name_sym: ctx, type_id: if ctx_ptr { ptr } else { value }, align: 0, flags: 0
+    })
+    pool.fields.push(CbpirField { name_sym: CBPIR_NONE, type_id: ptr, align: 0, flags: 0 })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: name, link_sym: name, export_sym: CBPIR_NONE, ret_type: ptr, params_start: 0,
+        params_len: 3, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE, flags: CBPIR_FN_SL_ENTRY,
+        pod_index: CBPIR_NONE, effect_mask: 0
+    })
+    let blob = pool.serialize(0, name, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch e { return Err(e.message()) }
+    lil_check_abi(cur, AbiTarget.Aarch64Darwin) catch err {
+        if valid { return Err(err) }
+        assert_eq(err, "stackless entry " + entry + " requires a pointer at parameter 1")
+        return Ok(void)
+    }
+    assert(valid)
+    return Ok(void)
+}
+
+@test("stackless context position follows the entry ABI")
+fn test_thunks() -> Result[void, String] {
+    check_thunk("f$sl_vinit", true, "", false, false)?
+    check_thunk("f$sl_vinit", false, "context", false, false)?
+    check_thunk("f$sl_sync_thunk", true, "other", false, false)?
+    check_thunk("f$sl_sync_thunk", false, "", false, false)?
+    check_thunk("f$sl_vinit", false, "", true, true)?
+    check_thunk("f$sl_sync_thunk", false, "context", true, true)?
+    check_thunk("f$sl_raw_init", true, "$sl_ctx", false, true)?
+    return Ok(void)
+}

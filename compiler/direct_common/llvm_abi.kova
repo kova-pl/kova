@@ -1,0 +1,76 @@
+//! Validate the immutable CBPIR signature before lowering any LLVM shard.
+package stage1.direct_common.llvm_abi
+
+import std.text.{ends_with, starts_with}
+import std.fmt.{fmt_i64}
+import stage1.pir.abi_table.{AbiTarget, abi_classify_fn, abi_wire_flags}
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR, CBPIR_FN_DPS_SRET, CBPIR_FN_COMPACT_RESULT,
+    CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_I32,
+    CBPIR_FN_PACKAGE_ABI, CBPIR_FIELDF_BORROW_LARGE, CBPIR_FIELDF_BORROW_REF
+}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+
+// The package builder, whole-module path and shard workers all enter here.
+// Check the same immutable rows, independent of this worker's definition set.
+// Old fixtures have no metadata and retain the legacy bridge conventions.
+pub fn lil_check_abi(cur: CbpirCursor, target: AbiTarget) -> Result[void, String] {
+    for i in 0..cur.func_count {
+        let fd = cur.func_row(i) catch e { return Err(e.message()) }
+        if (fd.flags & CBPIR_FN_SL_ENTRY) == 0 {
+            if fd.pod_index == CBPIR_NONE || (fd.flags & CBPIR_FN_PACKAGE_ABI) != 0 { continue }
+            let pod = cur.pod_row(builtin.to[i64](fd.pod_index)) catch e { return Err(e.message()) }
+            if pod.reserved == 0 { continue }
+            let mut kind: u8 = 0
+            if fd.ret_type != CBPIR_NONE {
+                let rt = cur.type_row(fd.ret_type) catch e { return Err(e.message()) }
+                kind = rt.kind
+            }
+            let mut borrow = false
+            for j in 0..builtin.to[i64](fd.params_len) {
+                let field = cur.field_row(builtin.to[i64](fd.params_start) + j) catch e { return Err(e.message()) }
+                if (field.flags & (CBPIR_FIELDF_BORROW_LARGE | CBPIR_FIELDF_BORROW_REF)) != 0 {
+                    borrow = true
+                    break
+                }
+            }
+            if abi_wire_flags(fd.flags, kind, borrow) != fd.flags {
+                return Err("unclassified aggregate ABI at LLVM boundary")
+            }
+            continue
+        }
+        let rt = cur.type_row(fd.ret_type) catch e { return Err(e.message()) }
+        let word: i64 = match target { AbiTarget.Wasm32 => 4, _ => 8 }
+        let sig = abi_classify_fn(target, fd.flags, fd.params_len, if rt.kind == CBPIR_TY_I32 { 4 } else { word }, true)
+        if sig.parameter_count < 2 || (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
+            return Err("invalid stackless calling convention")
+        }
+        let name = cur.sym_str(fd.name_sym) catch e { return Err(e.message()) }
+        // Vtable and sync thunks take (receiver, ctx, ..., out). Closure
+        // forwarders use the weak $sl_init declaration, while the split
+        // pass emits non-weak raw initializers taking (ctx, ..., out).
+        let thunk = ends_with(name, "$sl_vinit") || ends_with(name, "$sl_sync_thunk") ||
+            starts_with(name, "$sync_pair_") ||
+            (ends_with(name, "$sl_init") && (fd.flags & CBPIR_FN_WEAK_ODR) != 0)
+        if thunk && sig.parameter_count < 3 { return Err("missing stackless thunk parameter") }
+        if rt.kind == CBPIR_TY_I32 {
+            if sig.parameter_count != 2 { return Err("invalid stackless step signature") }
+        } else if rt.kind != CBPIR_TY_PTR && rt.kind != CBPIR_TY_PTR_MUT && rt.kind != CBPIR_TY_REF {
+            return Err("stackless init must return a frame pointer")
+        }
+        // Step entries take (frame, ctx). Only the thunk receiver may be
+        // passed by value. Parameter symbols are optional debug information.
+        let start = builtin.to[i64](fd.params_start)
+        let end = start + builtin.to[i64](sig.parameter_count) - 1
+        let first = if thunk { start + 1 } else { start }
+        for j in 0..2 {
+            let index = if j == 0 { first } else { end }
+            let field = cur.field_row(index) catch e { return Err(e.message()) }
+            let slot = cur.type_row(field.type_id) catch e { return Err(e.message()) }
+            if slot.kind != CBPIR_TY_PTR && slot.kind != CBPIR_TY_PTR_MUT && slot.kind != CBPIR_TY_REF {
+                return Err("stackless entry " + name + " requires a pointer at parameter " + fmt_i64(index - start))
+            }
+        }
+    }
+    return Ok(void)
+}
