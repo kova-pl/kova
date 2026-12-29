@@ -201,6 +201,23 @@ class Dependencies(unittest.TestCase):
         self.package("app", legacy + 'dev_deps: { helper: { path: "../helper" } }')
         self.kova("test", "check.kova", error="fingerprint checksum mismatch")
 
+    def test_warm_build_dependency_entry_change(self):
+        self.package("app", 'deps: { provider: { path: "../provider" } }')
+        self.write("app/main.kova", "import provider.{value}\nfn main() -> void { println(value()) }")
+        for name in ("first", "other"):
+            self.write(f"provider/{name}/lib.kova", "package provider\n"
+                       f'pub fn value() -> String {{ return "{name}" }}')
+        self.package("provider", 'entry: "first/lib.kova"')
+        self.kova("build", "main.kova", "-o", "demo")
+
+        def rebuild_and_run():
+            self.kova("build", "main.kova", "-o", "demo")
+            return subprocess.check_output([self.root / "app/demo"], timeout=300, encoding="utf-8").strip()
+
+        self.assertEqual(rebuild_and_run(), "first")
+        self.package("provider", 'entry: "other/lib.kova"')
+        self.assertEqual(rebuild_and_run(), "other")
+
     def test_missing_entry_is_terminal(self):
         self.package("app", 'deps: { local: { package: "provider", path: "../provider" } }')
         self.package("provider")

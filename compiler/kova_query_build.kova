@@ -2035,9 +2035,14 @@ fn qnoop_read_str(bytes: DomainBytes, base: i64, pos: i64, limit: i64) -> Option
     return Some((txt, start + n))
 }
 
+fn qnoop_binding_field(b: i64, value: String) {
+    buf_push_str(b, i64_text(str_len(value)) + ":")
+    buf_push_str(b, value)
+}
+
 fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: String,
                             link_kind: u32, cfg: QbuildBackendConfig, libraries_str: String,
-                            libc_mode: String) -> String {
+                            libc_mode: String, dep_roots: DomainVec[DependencyRoot]) -> String {
     let target_input = if str_eq(input, "") { "." } else { input }
     let input_real = unsafe { keel_rt_host_realpath(target_input) }
     let input_canon = if !str_eq(input_real, "") { input_real } else { target_input }
@@ -2077,6 +2082,17 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\ne_prune=" + cfg.session.prune_reachable)
     buf_push_str(b, "\ne_src=" + cfg.session.source_root)
     buf_push_str(b, "\ne_inst=" + cfg.session.installed_root)
+    // Resolution runs before this fast path. Include every importer-specific
+    // binding so a changed entry or workspace redirect cannot reuse old output.
+    for dep in dep_roots {
+        buf_push_str(b, "\ndep=")
+        qnoop_binding_field(b, dep.importer)
+        qnoop_binding_field(b, dep.alias)
+        qnoop_binding_field(b, dep.package)
+        qnoop_binding_field(b, dep.root)
+        qnoop_binding_field(b, dep.source)
+        qnoop_binding_field(b, dep.entry)
+    }
     return blake3_hex(buf_as_str(b))
 }
 
@@ -4523,7 +4539,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
         let mf_key_early = qbuild_noop_manifest_key(
-            input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode,
+            input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode, dep_roots,
         )
         if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early, sess) {
             kova_obs_cache_stat(mf_hits, 0)
@@ -5176,7 +5192,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let link_kind: u32 = link_kind_early
     let out_abs = qbuild_canonical_output_path(output)
     let noop_mf_key = if cache_single_output {
-        qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
+        qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
     } else { "" }
     let link_fp = if cache_single_output {
         qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects)
@@ -5239,7 +5255,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let mf_key_post = if str_eq(out_abs_post, out_abs) {
             noop_mf_key
         } else {
-            qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
+            qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
         }
         qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len())
     }
