@@ -80,7 +80,7 @@ import stage1.pir.hir_to_cbpir_builtin.{
     h2c_try_lower_atomic_call,
 }
 import stage1.pir.hir_to_cbpir_stmt.{
-    h2c_capture_guard_key, h2c_drop_env_ptr, h2c_once_type, h2c_clear_move_flags, h2c_emit_drop_insts, h2c_emit_ensures_and_return, h2c_emit_guarded_drop_branch, h2c_emit_match_arm, h2c_emit_move_var,
+    h2c_polymorphic_callable, h2c_capture_guard_key, h2c_drop_env_ptr, h2c_once_type, h2c_clear_move_flags, h2c_emit_drop_insts, h2c_emit_ensures_and_return, h2c_emit_guarded_drop_branch, h2c_emit_match_arm, h2c_emit_move_var,
     h2c_emit_set_bool_sym, h2c_field_drop_key, h2c_find_drop_fn, h2c_has_drop_glue,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_closure_impl, h2c_lower_expr_as_block,
     h2c_mut_arg_ptr_type, h2c_lower_expr_with_expected, h2c_lower_pat_arm_block, h2c_register_closure_drops, h2c_register_local_drop,
@@ -1815,16 +1815,42 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     staged.push(clear.0)
                     pb = clear.1
                 }
-                let estart = h2c_u32(ctx.pool.extra_u32.len())
-                ai = 0
-                while ai < arg_vals.len() {
-                    let _ = ctx.pool.push_extra(arg_vals.index_get(ai))?
-                    ai += 1
+                // Resolve literals and immutable closure bindings only. Even a
+                // known lifted target must receive the evaluated environment.
+                let mut direct = CBPIR_NONE
+                if callee.kind == HIR_EXPR_FN_REF {
+                    direct = ctx.fn_map.index_get(hir_i64(callee.data0))
+                } else if (callee_row.tag_bits & HIR_FN_KIND_EXTERN_C) == 0 {
+                    let mut cid = HIR_NONE
+                    if callee.kind == HIR_EXPR_CLOSURE { cid = callee.data0 }
+                    if callee.kind == HIR_EXPR_LOCAL {
+                        let loc = ctx.hir.locals.index_get(hir_i64(callee.data0))
+                        if !loc.is_mut { cid = loc.closure_id }
+                    }
+                    if cid != HIR_NONE && hir_i64(cid) < ctx.hir.closures.len() {
+                        let cl = ctx.hir.closures.index_get(hir_i64(cid))
+                        direct = ctx.fn_map.index_get(hir_i64(cl.lifted_fn_id))
+                    }
                 }
-                let is_sync = (callee_row.tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 ||
-                    (e.flags & HIR_EFLAG_DYN_SYNC) != 0
-                let ifl: u16 = if is_sync { CBPIR_IF_DYN_SYNC } else { 0 }
-                out_id = pb.emit_val(CBPIR_OP_INVOKE, ifl, cb_ty, estart, h2c_u32(arg_vals.len()), callee_val, e.span)
+                let estart = h2c_u32(ctx.pool.extra_u32.len())
+                if direct != CBPIR_NONE {
+                    let fd = ctx.pool.funcs.index_get(h2c_i64(direct))
+                    if h2c_i64(fd.params_len) == alen + 1 {
+                        let env_ty = ctx.pool.fields.index_get(h2c_i64(fd.params_start)).type_id
+                        let env = pb.emit_val(CBPIR_OP_EXTRACT, 0, env_ty, callee_val, 1, 0, e.span)
+                        let _ = ctx.pool.push_extra(env)?
+                    } else if h2c_i64(fd.params_len) != alen { direct = CBPIR_NONE }
+                }
+                for arg in arg_vals { let _ = ctx.pool.push_extra(arg)? }
+                if direct != CBPIR_NONE {
+                    let argc = ctx.pool.funcs.index_get(h2c_i64(direct)).params_len
+                    out_id = pb.emit_val(CBPIR_OP_CALL_RESOLVED, 0, cb_ty, estart, argc, direct, e.span)
+                } else {
+                    let is_sync = (callee_row.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) != 0 ||
+                        ((e.flags & HIR_EFLAG_DYN_SYNC) != 0 && !h2c_polymorphic_callable(ctx.hir, callee_hir_ty))
+                    let ifl: u16 = if is_sync { CBPIR_IF_DYN_SYNC } else { 0 }
+                    out_id = pb.emit_val(CBPIR_OP_INVOKE, ifl, cb_ty, estart, h2c_u32(arg_vals.len()), callee_val, e.span)
+                }
             }
             if guarded {
                 out_id = h2c_finish_operands(mut ctx, pb, scope, staged, cleanups, out_id, cb_ty, e.span)?

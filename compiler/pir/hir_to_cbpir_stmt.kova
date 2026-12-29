@@ -28,7 +28,7 @@ import stage1.kova_hir_model.{
     hir_closure_may_escape, hir_scoped_cb_mask, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_ONCE_FN, HIR_FN_KIND_MUT_FN, HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
+    HIR_FN_KIND_SEND, HIR_FN_KIND_SYNC, HIR_FN_KIND_ONCE_FN, HIR_FN_KIND_MUT_FN, HIR_COPY_PROVEN_COPY, HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERRUNION, HIR_TY_FNPTR, HIR_TY_MAYBE_UNINIT,
     HIR_TY_OPT, HIR_TY_PARAM, HIR_TY_PTR, HIR_TY_PTR_MUT,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
@@ -249,6 +249,14 @@ pub fn h2c_expr_mentions_ghost(hir: TypedHir, eid: u32, depth: i64) -> bool {
         return false
     }
     return false
+}
+
+// Capability-bearing erased values cross compilation units. Their ABI must
+// not depend on which other callbacks happen to be present in this module.
+pub fn h2c_polymorphic_callable(hir: TypedHir, tid: TypeId) -> bool {
+    if !h2c_is_suspend_fn_type(hir, tid) { return false }
+    let bits = hir.pool.type_row(tid).tag_bits
+    return (bits & (HIR_FN_KIND_SEND | HIR_FN_KIND_SYNC | HIR_FN_KIND_ONCE_FN)) != 0
 }
 
 pub fn h2c_is_suspend_fn_type(hir: TypedHir, tid: TypeId) -> bool {
@@ -519,7 +527,7 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
     if env_only { return Ok((env_ptr, pb)) }
 
     // M23 2-word Suspend ABI closure binding:
-    //  - may_suspend closure -> bind `$sl_init(env, ctx, A..., out) -> *mut Frame`
+    //  - may_suspend closure -> bind `$sl_vinit(env, ctx, A..., out) -> *mut Frame`
     //  - @no_suspend closure coerced to `fn(...)` -> bind zero-alloc `$sl_sync_thunk(env, ctx, A..., out) -> NULL`
     //  - @no_suspend closure -> bind sync `$closure_fn_N(env, A...) -> R` directly
     let mut target_fn = lifted_cb_fn
@@ -1255,7 +1263,9 @@ fn h2c_adapt_sync_pair(mut ctx: H2cCtx, pb: PodBuilder, src: u32, ty: u32,
 
 pub fn h2c_lower_expr_with_expected(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
                                 dst_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
-    if ctx.uses_suspend_closures && expr_id != HIR_NONE && hir_i64(expr_id) < ctx.hir.exprs.len() && h2c_is_suspend_fn_type(ctx.hir, dst_hir_ty) && h2c_fn_sig_uses_suspend_abi(ctx, dst_hir_ty) {
+    if expr_id != HIR_NONE && hir_i64(expr_id) < ctx.hir.exprs.len() &&
+       (h2c_polymorphic_callable(ctx.hir, dst_hir_ty) ||
+        (h2c_is_suspend_fn_type(ctx.hir, dst_hir_ty) && h2c_fn_sig_uses_suspend_abi(ctx, dst_hir_ty))) {
         let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
         if e.kind == HIR_EXPR_CLOSURE {
             return h2c_lower_closure_expr(mut ctx, pb, expr_id, true)
