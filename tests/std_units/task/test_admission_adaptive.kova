@@ -206,7 +206,17 @@ fn admission_concurrent_detach() {
     replacement.unregister()
 }
 
-@test("detaching a peer preserves the first provider's sample")
+struct CountingPressure { calls: Channel[i64] }
+
+impl ProgressProvider for CountingPressure {
+    pub fn sample_pressure(self) -> DomainPressure {
+        let count = self.calls.recv() catch { assert(false); 0 }
+        self.calls.send(count + 1) catch { assert(false) }
+        return DomainPressure { pending_reclaim: 3, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
+    }
+}
+
+@test("detaching a peer skips its callback and preserves the first provider's sample")
 fn admission_preserves_unchanged_sample() {
     let workers = TaskMgr.isolated(1, 2)
     defer workers.destroy()
@@ -219,7 +229,10 @@ fn admission_preserves_unchanged_sample() {
     })
     let source = PausedPressure { entered: entered, resume: resume, pending: 1 }
     let Some(move first) = mgr.register_provider(source) else { assert(false); return }
-    let Some(move peer) = mgr.register_provider(PressureSource { pending: 3 }) else { assert(false); return }
+    let calls = Channel[i64].create(1)
+    defer calls.destroy()
+    calls.send(0) catch { assert(false) }
+    let Some(move peer) = mgr.register_provider(CountingPressure { calls: calls }) else { assert(false); return }
     let handle = mgr.handle()
     assert(workers.spawn(move || {
         let snapshot = handle.snapshot()
@@ -232,6 +245,7 @@ fn admission_preserves_unchanged_sample() {
     resume.send(1) catch { assert(false) }
     resume.send(1) catch { assert(false) }
     assert(workers.join(Deadline.none()))
+    assert_eq(calls.recv() catch { -1 }, 0)
     entered.send(2) catch { assert(false) }
     assert_eq(entered.recv() catch { 0 }, 2)
     first.unregister()
