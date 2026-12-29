@@ -420,6 +420,14 @@ bool PirLowerer::expands_mut_slice_params(uint32_t fn_id) const noexcept {
     return fn_id < fn_expands_mut_slice_.size() && fn_expands_mut_slice_[fn_id];
 }
 
+// Synthetic ABI slots are only used as copy sources or destinations.
+static void mark_copy_slot(llvm::Argument* arg, uint64_t size, bool output) {
+    using A = llvm::Attribute;
+    arg->addAttr(A::getWithCaptureInfo(arg->getContext(), llvm::CaptureInfo::none()));
+    if (size) arg->addAttr(A::getWithDereferenceableBytes(arg->getContext(), size));
+    if (output && size) arg->addAttr(A::Writable);
+}
+
 bool PirLowerer::predeclare_functions(std::string& err) {
     funcs_.assign(view_.func_count, nullptr);
     fn_is_defined_.assign(view_.func_count, false);
@@ -897,9 +905,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 fn->addParamAttr(0, llvm::Attribute::NonNull);
                 fn->addParamAttr(0, llvm::Attribute::NoUndef);
                 fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, sret_ty));
-                if (sl.align > 1u) {
+                mark_copy_slot(fn->getArg(0), sl.size, true);
+                if (sl.align > 1u)
                     fn->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(sl.align)));
-                }
                 arg_idx = 1u;
             }
             unsigned llvm_arg = arg_idx;
@@ -909,15 +917,19 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 const bool is_borrow_mut =
                     (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
                     (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-                if (is_borrow_byref_param(i, pi)) {
-                    fn->addParamAttr(llvm_arg, llvm::Attribute::ReadOnly);
+                const bool byref = is_borrow_byref_param(i, pi);
+                if (byref || (is_borrow_mut && !was_may_suspend && !is_sl_entry && exclusive)) {
+                    fn->addParamAttr(llvm_arg, byref ? llvm::Attribute::ReadOnly : llvm::Attribute::NoAlias);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
                     PirTypeLayout pl{};
                     if (!types_.get_layout(p.type_id, pl, err)) return false;
-                    if (pl.align > 1u) {
-                        fn->addParamAttr(llvm_arg, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(pl.align)));
+                    if (pl.size) {
+                        fn->addParamAttr(llvm_arg, llvm::Attribute::getWithDereferenceableBytes(ctx_, pl.size));
+                        if (!byref) fn->addParamAttr(llvm_arg, llvm::Attribute::Writable);
                     }
+                    if (pl.align > 1u)
+                        fn->addParamAttr(llvm_arg, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(pl.align)));
                 } else if (!is_borrow_mut && expand_mut_slice && is_mut_slice_type(p.type_id)) {
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
@@ -926,12 +938,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     }
                     llvm_arg += 2u;
                     continue;
-                } else if (is_borrow_mut && !may_suspend && !is_sl_entry) {
-                    if (exclusive) {
-                        fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
-                    }
-                    fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
-                    fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
                 } else if (is_borrow_mut) {
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
@@ -2208,6 +2214,7 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
             const uint64_t ret_align = std::max<uint64_t>(1u, dl.getABITypeAlign(old_ret_ty).value());
             new_fn->addParamAttr(0, llvm::Attribute::NoAlias);
             new_fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+            mark_copy_slot(new_fn->getArg(0), dl.getTypeAllocSize(old_ret_ty), true);
             new_fn->addParamAttr(0, llvm::Attribute::NonNull);
             new_fn->addParamAttr(0, llvm::Attribute::NoUndef);
             new_fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, old_ret_ty));
@@ -2224,6 +2231,7 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
                 new_fn->addParamAttr(ni, llvm::Attribute::NonNull);
                 new_fn->addParamAttr(ni, llvm::Attribute::NoUndef);
                 new_fn->addParamAttr(ni, llvm::Attribute::ReadOnly);
+                mark_copy_slot(new_fn->getArg(ni), dl.getTypeAllocSize(old_ft->getParamType(pi)), false);
                 if (p_align > 1u) {
                     new_fn->addParamAttr(ni, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(p_align)));
                 }
@@ -2666,6 +2674,41 @@ bool PirLowerer::run(std::string& err) {
     if (!lower_all_pods(err)) return false;
     if (!emit_entry_wrapper(err)) return false;
     if (!rewrite_large_aggregates(err)) return false;
+    for (auto& fn : mod_) {
+        if (!fn.hasExactDefinition()) continue;
+        using A = llvm::Attribute;
+        for (auto& arg : fn.args())
+            if (arg.getType()->isPointerTy() && arg.getDereferenceableBytes() && !arg.hasAttribute(A::Captures) &&
+                !llvm::PointerMayBeCaptured(&arg, true))
+                arg.addAttr(A::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none()));
+        // Allocation and suspension contracts do not exclude drops or synchronization.
+        bool nofree = true, nosync = true, leaf = true;
+        for (auto& bb : fn) for (auto& inst : bb) {
+            nosync &= !inst.isAtomic() && !inst.isVolatile() && !llvm::isa<llvm::FenceInst>(inst);
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+                nofree &= call->hasFnAttr(A::NoFree);
+                nosync &= call->hasFnAttr(A::NoSync);
+                leaf = false;
+            }
+        }
+        if (nofree) fn.addFnAttr(A::NoFree);
+        if (nosync) fn.addFnAttr(A::NoSync);
+        if (fn.size() != 1) continue;
+        auto* ret = llvm::dyn_cast<llvm::ReturnInst>(fn.front().getTerminator());
+        if (ret && leaf) fn.addFnAttr(A::WillReturn);
+        llvm::Value* value = ret ? ret->getReturnValue() : nullptr;
+        if (!value || value->getType()->isAggregateType()) continue;
+        // At O0 a parameter may round-trip through a private stack slot.
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+            auto* slot = load->getPointerOperand();
+            auto* store = llvm::dyn_cast_or_null<llvm::StoreInst>(load->getPrevNode());
+            if (!llvm::isa<llvm::AllocaInst>(slot) || !slot->hasNUses(2) || !store ||
+                store->getPointerOperand() != slot || !store->isSimple() || !load->isSimple()) continue;
+            value = store->getValueOperand();
+        }
+        auto* arg = llvm::dyn_cast<llvm::Argument>(value);
+        if (arg && !arg->hasByValAttr() && arg->getType() == fn.getReturnType()) arg->addAttr(A::Returned);
+    }
     for (auto& f : mod_) if (!f.isDeclaration()) mark_lifetimes(f);
     if (config_.is_windows) {
         // Multiple runtime roots can include the same package. COFF weak
