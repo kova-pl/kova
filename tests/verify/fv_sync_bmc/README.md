@@ -71,3 +71,14 @@ operation at the two cell accesses and retains the gate across both.
 Both readers must reach the latest version, with matching value and version
 even if a reader skips an intermediate update. Controls allow a send between
 the two reads or omit the version increment.
+
+## Broadcast
+
+At k=12 four sends can overwrite both slots in a width-two ring. Under the
+gate, send writes the sequence tag and advances head. One representative
+subscriber may lag independently, drain after close or drop at any time.
+Its cursor must equal delivered items plus the sum of Lagged reports. The
+checker compares the actual slot tag with the requested sequence. One receive
+may park and holds a temporary reference. Drop during a wait defers retirement
+to the return path. The publisher remains alive. Controls bypass lag handling,
+miscount skipped items, retire a live completion or omit the close wake.

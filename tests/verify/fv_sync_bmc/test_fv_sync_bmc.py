@@ -36,3 +36,7 @@ class SyncTests(unittest.TestCase):
     def test_watch_snapshots(self):
         from .watch import Watch
         verify(self, workload(Watch()))
+
+    def test_ring_lag_and_retirement(self):
+        from .ring import Ring
+        verify(self, workload(Ring()))
