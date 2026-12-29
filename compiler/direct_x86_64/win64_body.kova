@@ -330,6 +330,15 @@ fn binary_op(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slot, 
     let r = reg_rcx()
     let bits = x.size * 8
     if b.cur.is_float(x.tid) { return float_binary(b, op, x, y, dst) }
+    if (op == CBPIR_OP_EQ || op == CBPIR_OP_NE) && b.cur.is_text(x.tid) && b.cur.is_text(y.tid) {
+        c.lea_mem(reg_rcx(), reg_rsp(), x.off)
+        c.lea_mem(reg_rdx(), reg_rsp(), y.off)
+        c.call_sym(b.unit.intern_sym("keel_str_value_eq"))
+        c.cmp_ri(a, 0, 8)
+        c.setcc_zx64(if op == CBPIR_OP_EQ { X64Cond.Ne } else { X64Cond.E }, a)
+        c.store_mem(a, reg_rsp(), dst.off, 1)
+        return Ok(void)
+    }
     if bits == 128 && x.tid == y.tid && (op == CBPIR_OP_EQ || op == CBPIR_OP_NE ||
             op == CBPIR_OP_LT || op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE) {
         let t = b.cur.type_row(x.tid)?
@@ -565,16 +574,28 @@ fn emit_index(b: Win64Body, ins: CbpirInst, dst: Win64Slot, address: bool) -> Re
         b.homes.index_get(value_index(b, base))
     } else { value(b, base)? }
     let t = cur.type_row(v.tid)?
-    if t.kind != CBPIR_TY_ARRAY && t.kind != CBPIR_TY_SLICE && t.kind != CBPIR_TY_SLICE_MUT {
+    let text = cur.is_text(v.tid)
+    if !text && t.kind != CBPIR_TY_ARRAY && t.kind != CBPIR_TY_SLICE && t.kind != CBPIR_TY_SLICE_MUT {
         return Err(DirectError.Fallback("non-slice index"))
     }
-    let n = (home(cur, t.first, 0)?).size
+    let n = if text { 1 } else { (home(cur, t.first, 0)?).size }
     if n == 0 { return Err(DirectError.Fallback("zero-size array element")) }
     let mut first = dst
     let mut last = dst
     if need >= 2 { first = value(b, args.index_get(1).payload)? }
     if range { last = value(b, args.index_get(2).payload)? }
-    if t.kind == CBPIR_TY_ARRAY {
+    if text {
+        c.lea_mem(reg_rcx(), sp, v.off)
+        c.call_sym(b.unit.intern_sym("keel_str_value_byte_len"))
+        if op == CBPIR_OP_SLICE_LEN {
+            c.store_mem(a, sp, dst.off, 8)
+            return Ok(dst)
+        }
+        c.store_mem(a, sp, v.off + WIN64_TEXT_SCRATCH_OFF, 8)
+        c.lea_mem(reg_rcx(), sp, v.off)
+        c.call_sym(b.unit.intern_sym("keel_str_data"))
+        c.load_mem(reg_rdx(), sp, v.off + WIN64_TEXT_SCRATCH_OFF, 8, false)
+    } else if t.kind == CBPIR_TY_ARRAY {
         if array_address { load(c, a, dst) }
         else { c.lea_mem(a, sp, v.off) }
         c.mov_ri64(reg_rdx(), builtin.bitcast[u64](v.size / n))
