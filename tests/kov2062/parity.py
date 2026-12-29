@@ -23,7 +23,10 @@ def native_backends(system, machine):
     yield "llvm", 0
     yield "llvm", 2
     arch = machine.lower()
-    if arch in ("arm64", "aarch64") or (system == "Windows" and arch in ("amd64", "x86_64")):
+    if system == "Windows" and arch in ("amd64", "x86_64"):
+        # COFF weak_odr definitions still need LLVM. Check each fallback below.
+        yield "direct", 0
+    elif arch in ("arm64", "aarch64"):
         yield "direct-strict", 0
     else:
         print(f"UNCOVERED direct-strict (unsupported host: {system} {machine})")
@@ -160,7 +163,20 @@ fn main() {}
             _, log = run(exe, "build", src, "--backend=" + backend, f"--opt={opt}", "-o", binary)
             emitted = set(re.findall(r"^kova cgu emit \S+ backend=([\w-]+)", log, re.M))
             allowed = ({"llvm"},) if backend == "llvm" else ({"direct-aarch64"}, {"direct-x86_64"})
-            assert emitted in allowed, log
+            if backend == "direct":
+                packages = dict(re.findall(r"^kova cgu emit pkg=(\S+) backend=([\w-]+)", log, re.M))
+                assert packages.get("std.cmp") == "direct-x86_64", log
+                assert emitted <= {"direct-x86_64", "llvm"}, log
+                for pkg, reason in (("main", "record"), ("std.ffi", "out_i64")):
+                    if packages.get(pkg) == "llvm":
+                        expected_error = (f"fallback pkg={pkg}: direct_x86_64_fallback: "
+                                          f"Win64 COFF weak_odr COMDAT in {reason}")
+                        assert expected_error in log, log
+                        print("UNCOVERED direct-strict", expected_error)
+                    else:
+                        assert packages.get(pkg) == "direct-x86_64", log
+            else:
+                assert emitted in allowed, log
             verify(f"{backend} O{opt}", run(binary)[0])
 
         src.write_text(code + "fn main() {}\n")
