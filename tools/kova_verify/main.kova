@@ -1,10 +1,11 @@
 package kova_verify
 
 import std.fs.{read_to_string}
-import tlc_diag.{diagnose}
 import std.mem.{ArenaMgr, ByteSize}
 import std.os.{args}
 import std.err.{Report, ErrorStatus, ErrorStatusProvider, ErrorDisplay}
+import json_ast.{str_has_prefix}
+import tlc_diag.{diagnose}
 import tla_emit.{render, emit, save}
 import sys_receipt.{prepare, receipt}
 import tlc_runner.{Budget, incomplete, doctor, check_model, decimal}
@@ -21,7 +22,20 @@ fn failure(code: String, message: String) -> Report[VerifyError] {
     return Report.from_status(VerifyError { code: code, message: message, status: ErrorStatus.Permanent })
 }
 
+fn usage() -> String {
+    return "kova-verify doctor\n" +
+        "kova-verify validate [model] [--analysis file]\n" +
+        "kova-verify check [model] [--analysis file] [--out dir] [--emit-only] " +
+        "[--workers N] [--timeout-ms N] [--cancel-file path]\n" +
+        "kova-verify diagnose <tlc.log> <sourcemap.json>\n" +
+        "The default model directory is verify/ and the default output is verify-out/."
+}
+
 fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
+    if argv.len() == 2 && (argv[1] == "--help" || argv[1] == "-h") {
+        println(usage())
+        return Ok(0)
+    }
     if argv.len() == 4 && argv[1] == "diagnose" {
         let log = read_to_string(argv[2]) catch { return Err(failure("SV_TRACE", "cannot read log")) }
         let map = read_to_string(argv[3]) catch { return Err(failure("SV_TRACE", "cannot read source map")) }
@@ -36,19 +50,22 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         println("{\"status\":" + quote(status) + ",\"tlc_version\":" + quote(probe.version) + ",\"message\":" + quote(probe.message) + "}")
         return Ok(if ok { 0 } else { 3 })
     }
-    if argv.len() < 3 || (argv[1] != "validate" && argv[1] != "check") {
-        return Err(failure("SV_USAGE", "usage: kova-verify validate|check <descriptor> [--analysis file] [--out dir] [--emit-only]"))
+    if argv.len() < 2 || (argv[1] != "validate" && argv[1] != "check") {
+        return Err(failure("SV_USAGE", usage()))
     }
+    let mut path = ""
     let mut analysis = ""
     let mut dir = "verify-out"
     let mut emit_only = false
     let mut workers = 1
     let mut timeout_ms = 60000
     let mut cancel = ""
-    let mut i = 3
+    let mut i = 2
     while i < argv.len() {
-        if argv[i] == "--emit-only" { emit_only = true }
+        if !str_has_prefix(argv[i], "-") && path == "" { path = argv[i] + "" }
         else if argv[i] == "--analysis" && i + 1 < argv.len() { i += 1; analysis = argv[i] + "" }
+        else if argv[1] == "validate" { return Err(failure("SV_USAGE", usage())) }
+        else if argv[i] == "--emit-only" { emit_only = true }
         else if argv[i] == "--out" && i + 1 < argv.len() { i += 1; dir = argv[i] + "" }
         else if argv[i] == "--workers" && i + 1 < argv.len() { i += 1; workers = decimal(argv[i], 64) }
         else if argv[i] == "--timeout-ms" && i + 1 < argv.len() { i += 1; timeout_ms = decimal(argv[i], 86400000) }
@@ -56,15 +73,16 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         else { return Err(failure("SV_USAGE", "unknown or incomplete option " + argv[i])) }
         i += 1
     }
+    if path == "" { path = "verify" }
     if argv[1] == "validate" {
-        let model = load_model(argv[2], analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
+        let model = load_model(path, analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
         println("{\"model\":" + quote(model.name) + "}")
         return Ok(0)
     }
     if workers <= 0 || timeout_ms <= 0 { return Err(failure("SV_USAGE", "invalid worker or time budget")) }
     let lock = prepare(dir) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     defer lock.unlock()
-    let model = load_model(argv[2], analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
+    let model = load_model(path, analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
     let files = render(model)
     emit(dir, model, files) catch msg { return Err(failure("SV_EMIT", msg)) }
     let budget = Budget { workers: workers, timeout_ms: timeout_ms, cancel: cancel }

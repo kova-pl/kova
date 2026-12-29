@@ -90,6 +90,10 @@ class SystemVerification(unittest.TestCase):
                          "INVARIANT I_Exclusive\nPROPERTY L_FreeAgain\n")
         self.assertEqual(first, self.check(MODEL.parent, "--emit-only"))
         self.assertEqual(first, self.check(MODEL, "--emit-only"))
+        (self.root / "verify").mkdir()
+        shutil.copyfile(MODEL, self.root / "verify/default.verify.json")
+        self.assertEqual(first, self.invoke("check", "--emit-only"))
+        self.assertTrue((self.root / "verify-out/receipt.json").exists())
 
     def test_source_from_compiler_analysis(self):
         rule = self.model["actions"][0]
