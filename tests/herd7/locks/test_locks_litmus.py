@@ -56,7 +56,7 @@ MOCK = {
         'Forbidden', 'Never', 0, 3, '~exists (1:X3=1 /\\ 1:X4=0)'
     ),
     'failed-trylock-with-atomic-proxy': (
-        'Allowed', 'Sometimes', 2, 6, 'exists (2:X1=0 /\\ 2:X2=0)'
+        'Allowed', 'Sometimes', 1, 3, 'exists (1:X3=1 /\\ 1:X4=0)'
     ),
     'different-locks-no-edge': (
         'Allowed', 'Sometimes', 1, 6, 'exists (2:X1=1 /\\ 2:X2=0)'
@@ -187,9 +187,12 @@ class LockLitmusTests(unittest.TestCase):
         self.assertIn('p', non_race['observed'])
         self.assertIn('m', non_race['atomic'])
         text = (HERE / spec['path']).read_text(encoding='utf-8')
-        self.assertRegex(text, r'LDR W2,\[X2\]')
+        self.assertRegex(text, r'LDR W4,\[X2\]')
         self.assertNotIn('[X3]', text.split('locations')[0])
-        self.assertIn('LDXR W1,[X1]', text)
+        self.assertLess(text.index("STR W0,[X2]"), text.index("STLR W0,[X1]"))
+        self.assertLess(text.index("LDXR W3,[X1]"), text.index("LDR W4,[X2]"))
+        self.assertIn("m=1;", text)
+        self.assertIn(MOCK[spec["name"]][-1], text)
 
     def test_mock_and_optional_herd7_runner(self):
         herd7 = os.environ.get('KOVA_HERD7') or shutil.which('herd7')
