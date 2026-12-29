@@ -28,3 +28,7 @@ class SyncTests(unittest.TestCase):
         for limit in (2, 3):
             with self.subTest(limit=limit):
                 verify(self, workload(Quota(limit)))
+
+    def test_recursive_flight(self):
+        from .retries import Flight
+        verify(self, workload(Flight()))

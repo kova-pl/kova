@@ -48,3 +48,14 @@ until Closed. Destruction follows the join. The checker tracks the individual
 frees separately from byte charges and requires every sent node to be taken.
 Controls omit notification, double-free a popped node, check closure before
 pop or omit outstanding reservations from the capacity check.
+
+## SingleFlight
+
+At k=10 the key has a leader and two registered followers. Each semaphore
+acquire and each gate-protected copy/decrement are separate actions. Success
+returns a shared value. Panic and cancellation are modeled as unwind through
+the deferred failed finish. Assuming subsequent work succeeds, both followers
+must finish, either by sharing a retry or leading successive calls. Epoch
+numbers tag values. A new call may start before the old slot can be retired.
+The model projects away allocator indices and other keys. Controls release
+too few permits, retire a referenced entry or return an earlier epoch.
