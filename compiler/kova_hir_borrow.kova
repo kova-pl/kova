@@ -9704,7 +9704,23 @@ fn invalidate_loop_captures(mut bs: BorrowState, span: AstSpan) -> BorrowState {
     return bs
 }
 
-fn emit_loop_drops(hir: TypedHir, bs: BorrowState, target_loop_depth: i64, span: AstSpan) -> void {
+fn end_local_storage(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstSpan) -> BorrowState {
+    if bs.cfg_loans.len() == 0 { return bs }
+    // A copied slice descriptor does not own the storage it designates.
+    // Its backing owners have their own transitive CFG loans.
+    let loc = hir.locals.index_get(hir_i64(lid))
+    if !loc.is_unique && hir_type_contains_any_slice_depth(hir, loc.type_id, 0) &&
+       !hir_type_contains_array_depth(hir, loc.type_id, 0) { return bs }
+    // Kill this binding as a holder without synthesizing a last read.
+    // As an owner it invalidates views still live on the outgoing edge.
+    let _ = bs.emit_cfg_event(HirLifetimeEvent {
+        projection: 0, owner_field: 0, field_root: -1, line: span.line, col: span.col,
+        binding: hir_i64(lid), defines: true, reads: false, invalidates: true,
+    })
+    return bs
+}
+
+fn emit_loop_drops(hir: TypedHir, mut bs: BorrowState, target_loop_depth: i64, span: AstSpan) -> BorrowState {
     let mut i = bs.active_locals.len()
     while i > 0 {
         i -= 1
@@ -9713,8 +9729,10 @@ fn emit_loop_drops(hir: TypedHir, bs: BorrowState, target_loop_depth: i64, span:
         if sl < 0 || bs.decl_loop_depth.index_get(sl) < target_loop_depth {
             break
         }
+        bs = end_local_storage(hir, bs, lid, span)
         emit_local_exit(hir, bs, lid, span, false)
     }
+    return bs
 }
 
 fn expr_uses_only_immutable_locals(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
@@ -10212,7 +10230,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         } else if st.kind == HIR_STMT_BREAK {
             if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
-                emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+                bs = emit_loop_drops(hir, bs, bs.loop_depth, st.span)
                 bs_record_loop_break(bs)
             }
             bs.diverged = true
@@ -10221,7 +10239,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         } else if st.kind == HIR_STMT_CONTINUE {
             if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
-                emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+                bs = emit_loop_drops(hir, bs, bs.loop_depth, st.span)
                 bs_record_loop_continue(bs)
             }
             bs.diverged = true
@@ -10489,6 +10507,11 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     event: end, writes: true, span: blk.span,
                     place: LoanedPlace { root_id: lid, step_start: 0, step_len: 0 },
                 })
+            }
+        }
+        if blk.scope_depth > 1 && bs.cfg_loans.len() > 0 {
+            for i in 0..declared.len() {
+                bs = end_local_storage(hir, bs, declared.index_get(i), blk.span)
             }
         }
         emit_block_drops(hir, bs, declared, blk.span)

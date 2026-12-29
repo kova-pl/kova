@@ -1,0 +1,51 @@
+"""Run directly with KOVA_BIN set to a compiler rebuilt with the scope fix.
+
+The prebuilt compiler accepts all three dangling reads. A slice assigned to
+an outer holder can remain live after a block-local array's storage ends.
+Returning a scalar hides the escape from return-view checking. The CFG must
+invalidate the owner on fallthrough, break and continue, including Copy arrays
+that have no destructor.
+"""
+
+import unittest
+
+if __package__:
+    from . import live
+else:
+    import live
+
+
+class ScopeExit(unittest.TestCase):
+    def test_backing_storage(self):
+        for edge, start, end in [
+            ("fallthrough", "{", "}"),
+            ("break", "while again {", "break\n}"),
+            ("continue", "while again {", "again = false\ncontinue\n}"),
+        ]:
+            for case, binding, after, expected in [
+                ("dangling", "let a: [2]i64 = [1, 2]", "", ["E0712"]),
+                ("replaced", "let a: [2]i64 = [1, 2]", "v = outer[..]", []),
+                ("descriptor", "let a = outer[..]", "", []),
+            ]:
+                source = f"""fn probe(flag: bool) -> i64 {{
+    let mut again = flag
+    let outer: [2]i64 = [3, 4]
+    let mut v = outer[..]
+    {start}
+        {binding}
+        v = a[..]
+        let _ = v[0]
+        {end}
+    {after}
+    return v[0]
+}}
+fn main() -> i64 {{ return 0 }}
+"""
+                with self.subTest(edge=edge, case=case):
+                    diagnostics = live.check(source)
+                    errors = [d["code"] for d in diagnostics if d["severity"] == "error"]
+                    self.assertEqual(errors, expected, (source, diagnostics))
+
+
+if __name__ == "__main__":
+    unittest.main()
