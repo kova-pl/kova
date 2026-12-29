@@ -45,3 +45,7 @@ class DiagnosticTests(KovaCase):
         errors = self.diagnostics(main, expect=1)
         self.assertTrue(any(d["package"] == "std.probe" and "missing" in d["message"] and d["severity"] == "error"
                             for d in errors), errors)
+
+    def test_json_path_clean_with_std_warnings_enabled(self):
+        diagnostics = self.diagnostics(STD / "json/path.kova", "--lint-std")
+        self.assertEqual([d for d in diagnostics if Path(d["file"]).name == "path.kova"], [])
