@@ -91,9 +91,12 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: DomainVec[S
     return Ok(void)
 }
 
-fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
-    if hpb_manifest_file(root) == "" { return Err("dependency has no package manifest: " + root) }
-    if hpb_os() != "windows" && hpb_manifest_file(root) != "" { return fetch_package_digest(root, git) }
+fn hpb_dependency_digest(root: String, git: bool, package: String) -> Result[String, String] {
+    let has_manifest = hpb_manifest_file(root) != ""
+    if !has_manifest && (git || !script_extension_package(package)) {
+        return Err("dependency has no package manifest: " + root)
+    }
+    if hpb_os() != "windows" && has_manifest { return fetch_package_digest(root, git) }
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency tree " + root) }
     defer fs.destroy()
     let files = DomainVec[String].new()
@@ -128,7 +131,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
         root = hpb_real(hpb_absolute(declaring, dep.path))
         if root == "" { return Err("cannot find path dependency " + dep.alias + " at " + dep.path) }
         if git_root != "" && !fetch_within(git_root, root) { return Err("dependency escapes Git checkout: " + dep.alias) }
-        if dep.hash != "" && dep.hash != (hpb_dependency_digest(root, false)?) {
+        if dep.hash != "" && dep.hash != (hpb_dependency_digest(root, false, dep.package)?) {
             return Err("manifest digest mismatch for " + dep.alias)
         }
     } else if dep.git != "" {
@@ -150,7 +153,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
             return Err("offline Git dependency is missing or invalid: " + dep.alias)
         }
         let package_root = if fetch.global && dep.subdir != "" { cached } else { fetch_subdir_root(cached, dep.subdir)? }
-        let digest = hpb_dependency_digest(package_root, true)?
+        let digest = hpb_dependency_digest(package_root, true, dep.package)?
         if digest != locked.hash || (dep.hash != "" && digest != dep.hash) {
             return Err("cached Git digest mismatch for " + dep.alias)
         }
@@ -363,7 +366,7 @@ pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, Dom
                 }
             }
             let root = hpb_import_root(src)?
-            let digest = hpb_dependency_digest(src.root, false)?
+            let digest = hpb_dependency_digest(src.root, false, src.package)?
             let id = blake3_hex("kova.path.v1\n" + src.package + "\n" + digest)
             locked_roots.push(LockedDependency {
                 root: root, package: hpb_import_name(src.package), importer: hpb_import_name(src.importer), alias: src.alias,
