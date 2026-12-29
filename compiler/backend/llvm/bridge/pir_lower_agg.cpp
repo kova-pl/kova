@@ -530,13 +530,17 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
         }
         return true;
     }
-    const bool large_res = is_large_agg_type(res_ty);
-    if (wrap_kind == CBPIR_WRAP_SOME) {
-        const auto* rt = types_.raw_type(res_tid);
-        PirVal coerced = payload;
-        if (rt && rt->kind == CBPIR_TY_OPT && payload.v) {
-            if (!coerce_val(fctx, payload, rt->first, coerced, err)) return false;
-        }
+    const bool some = wrap_kind == CBPIR_WRAP_SOME;
+    const bool success = some || wrap_kind == CBPIR_WRAP_OK;
+    if (!success && wrap_kind != CBPIR_WRAP_ERR) {
+        err = "cbpir: unknown wrap kind " + std::to_string(wrap_kind);
+        return false;
+    }
+    const auto* rt = types_.raw_type(res_tid);
+    PirVal coerced = payload;
+    if (rt && rt->kind == (some ? CBPIR_TY_OPT : CBPIR_TY_RES) && payload.v &&
+        !coerce_val(fctx, payload, success ? rt->first : rt->second, coerced, err)) return false;
+    if (some) {
         if (types_.is_niche_opt(res_tid)) {
             const auto* inner = types_.raw_type(rt->first);
             llvm::Value* niche = coerced.v;
@@ -552,87 +556,25 @@ bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
             out = {coerced.v ? coerced.v : zero, res_tid, 0};
             return true;
         }
-        if (large_res) {
-            PirPlace slot = alloc_local(fctx, res_tid, err, "wrap.some");
-            if (!slot.ptr) return false;
-            const uint64_t total_sz = mod_.getDataLayout().getTypeAllocSize(res_ty).getFixedValue();
-            builder_.CreateMemSet(slot.ptr, builder_.getInt8(0), total_sz, llvm::Align(slot.align));
-            auto* tag_ptr = builder_.CreateStructGEP(res_ty, slot.ptr, 0u);
-            builder_.CreateAlignedStore(llvm::ConstantInt::getTrue(ctx_), tag_ptr, llvm::Align(1));
-            if (coerced.v) {
-                auto* pay_ptr = builder_.CreateStructGEP(res_ty, slot.ptr, 1u);
-                const uint64_t pay_align = std::max<uint64_t>(
-                    1u, mod_.getDataLayout().getABITypeAlign(coerced.v->getType()).value());
-                emit_store_val(fctx, coerced.v, pay_ptr, pay_align);
-            }
-            out = {builder_.CreateAlignedLoad(res_ty, slot.ptr, llvm::Align(slot.align)), res_tid, 0};
-            return true;
-        }
-        llvm::Value* v = builder_.CreateInsertValue(zero, llvm::ConstantInt::getTrue(ctx_), {0u});
-        if (coerced.v) {
-            v = builder_.CreateInsertValue(v, coerced.v, {1u});
-        }
-        out = {v, res_tid, 0};
-        return true;
     }
-    if (wrap_kind == CBPIR_WRAP_OK) {
-        const auto* rt = types_.raw_type(res_tid);
-        PirVal coerced = payload;
-        if (rt && rt->kind == CBPIR_TY_RES && payload.v) {
-            if (!coerce_val(fctx, payload, rt->first, coerced, err)) return false;
-        }
-        if (large_res) {
-            PirPlace slot = alloc_local(fctx, res_tid, err, "wrap.ok");
-            if (!slot.ptr) return false;
-            const uint64_t total_sz = mod_.getDataLayout().getTypeAllocSize(res_ty).getFixedValue();
-            builder_.CreateMemSet(slot.ptr, builder_.getInt8(0), total_sz, llvm::Align(slot.align));
-            auto* tag_ptr = builder_.CreateStructGEP(res_ty, slot.ptr, 0u);
-            builder_.CreateAlignedStore(llvm::ConstantInt::getTrue(ctx_), tag_ptr, llvm::Align(1));
-            if (coerced.v) {
-                auto* pay_ptr = builder_.CreateStructGEP(res_ty, slot.ptr, 1u);
-                const uint64_t pay_align = std::max<uint64_t>(
-                    1u, mod_.getDataLayout().getABITypeAlign(coerced.v->getType()).value());
-                emit_store_val(fctx, coerced.v, pay_ptr, pay_align);
-            }
-            out = {builder_.CreateAlignedLoad(res_ty, slot.ptr, llvm::Align(slot.align)), res_tid, 0};
-            return true;
-        }
-        llvm::Value* v = builder_.CreateInsertValue(zero, llvm::ConstantInt::getTrue(ctx_), {0u});
+    const unsigned field = success ? 1u : 2u;
+    if (is_large_agg_type(res_ty)) {
+        PirPlace slot = alloc_local(fctx, res_tid, err, some ? "wrap.some" : success ? "wrap.ok" : "wrap.err");
+        if (!slot.ptr) return false;
+        const auto& dl = mod_.getDataLayout();
+        builder_.CreateMemSet(slot.ptr, builder_.getInt8(0), dl.getTypeAllocSize(res_ty), llvm::Align(slot.align));
+        if (success) builder_.CreateStore(builder_.getTrue(), builder_.CreateStructGEP(res_ty, slot.ptr, 0));
         if (coerced.v) {
-            v = builder_.CreateInsertValue(v, coerced.v, {1u});
+            auto* ptr = builder_.CreateStructGEP(res_ty, slot.ptr, field);
+            emit_store_val(fctx, coerced.v, ptr, field_access_align(dl, ptr, coerced.v->getType()).value());
         }
+        out = {builder_.CreateAlignedLoad(res_ty, slot.ptr, llvm::Align(slot.align)), res_tid, 0};
+    } else {
+        auto* v = success ? builder_.CreateInsertValue(zero, builder_.getTrue(), {0u}) : zero;
+        if (coerced.v) v = builder_.CreateInsertValue(v, coerced.v, {field});
         out = {v, res_tid, 0};
-        return true;
     }
-    if (wrap_kind == CBPIR_WRAP_ERR) {
-        const auto* rt = types_.raw_type(res_tid);
-        PirVal coerced = payload;
-        if (rt && rt->kind == CBPIR_TY_RES && payload.v) {
-            if (!coerce_val(fctx, payload, rt->second, coerced, err)) return false;
-        }
-        if (large_res) {
-            PirPlace slot = alloc_local(fctx, res_tid, err, "wrap.err");
-            if (!slot.ptr) return false;
-            const uint64_t total_sz = mod_.getDataLayout().getTypeAllocSize(res_ty).getFixedValue();
-            builder_.CreateMemSet(slot.ptr, builder_.getInt8(0), total_sz, llvm::Align(slot.align));
-            if (coerced.v) {
-                auto* err_ptr = builder_.CreateStructGEP(res_ty, slot.ptr, 2u);
-                const uint64_t err_align = std::max<uint64_t>(
-                    1u, mod_.getDataLayout().getABITypeAlign(coerced.v->getType()).value());
-                emit_store_val(fctx, coerced.v, err_ptr, err_align);
-            }
-            out = {builder_.CreateAlignedLoad(res_ty, slot.ptr, llvm::Align(slot.align)), res_tid, 0};
-            return true;
-        }
-        llvm::Value* v = zero;
-        if (coerced.v) {
-            v = builder_.CreateInsertValue(v, coerced.v, {2u});
-        }
-        out = {v, res_tid, 0};
-        return true;
-    }
-    err = "cbpir: unknown wrap kind " + std::to_string(wrap_kind);
-    return false;
+    return true;
 }
 bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std::string& err) {
     if (inst_local < fctx.result_to_inst.size() && fctx.result_to_inst[inst_local] != CBPIR_NONE) {

@@ -96,13 +96,15 @@ class Perf3(unittest.TestCase):
     def test_aggregate(self):
         ir = self.check_fixture("aggregate")
         make, forward, main = (body(ir, name) for name in ("make_large", "forward", "main"))
+        for fn in (make, forward, body(ir, "wrap"), body(ir, "build_big")):
+            self.assertNotRegex(fn, r"llvm\.mem(cpy|move)|load \[10 x i64\]|alloca %struct.Big")
+            self.assertNotIn("alloca [10 x i64]", fn)
         for fn in (make, forward):
             self.assertIn("sret([10 x i64])", fn)
-            self.assertNotIn("alloca [10 x i64]", fn)
         self.assertIn("getelementptr inbounds [10 x i64], ptr %__dps.out", make)
         self.assertRegex(forward, r"call void @kova_fn_make_large\(.*%__dps.out,")
         self.assertEqual(main.count("alloca [10 x i64]"), 1)
-        self.assertNotRegex(make + forward + main, r"llvm\.mem(cpy|move)|load \[10 x i64\]")
+        self.assertNotRegex(main, r"llvm\.mem(cpy|move)|load \[10 x i64\]")
 
 
 if __name__ == "__main__":

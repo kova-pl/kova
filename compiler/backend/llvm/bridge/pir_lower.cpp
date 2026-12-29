@@ -2000,6 +2000,27 @@ bool PirLowerer::emit_entry_wrapper(std::string& err) {
     return true;
 }
 
+// A final store into the only sret destination can also absorb construction
+// loops. For a struct field, prove that every sibling uses a distinct field.
+static bool exclusive_result(llvm::MemCpyInst& copy) {
+    using namespace llvm;
+    auto* fn = copy.getFunction();
+    if (!fn->hasStructRetAttr() || !isa<ReturnInst>(copy.getNextNode())) return false;
+    auto* out = fn->getArg(0);
+    if (copy.getRawDest() == out) return out->hasOneUse();
+    auto* field = dyn_cast<GetElementPtrInst>(copy.getRawDest());
+    if (!field || field->getPointerOperand() != out || !field->hasOneUse() ||
+        !field->getSourceElementType()->isStructTy()) return false;
+    for (auto* u : out->users()) {
+        auto* gep = dyn_cast<GetElementPtrInst>(u);
+        if (!gep || gep->getSourceElementType() != field->getSourceElementType() ||
+            gep->getNumIndices() != 2 || !gep->hasAllConstantIndices() ||
+            !cast<ConstantInt>(gep->getOperand(1))->isZero() ||
+            (gep != field && gep->getOperand(2) == field->getOperand(2))) return false;
+    }
+    return true;
+}
+
 // Only sink a private, write-only construction into its final destination.
 // Check uses after SSA lowering so a later read cannot lose its snapshot.
 static void forward_destination(llvm::MemCpyInst& copy, const llvm::DataLayout& dl) {
@@ -2010,19 +2031,31 @@ static void forward_destination(llvm::MemCpyInst& copy, const llvm::DataLayout& 
     if (!src || !len || copy.isVolatile() || src->isArrayAllocation() ||
         !len->equalsInt(dl.getTypeAllocSize(src->getAllocatedType())) ||
         copy.getDestAlign().valueOrOne() < src->getAlign()) return;
+    auto* base = strip_ptr_base(dst);
+    if (base == src || (!isa<AllocaInst>(base) && (!copy.getFunction()->hasStructRetAttr() ||
+        base != copy.getFunction()->getArg(0) || !copy.getFunction()->getArg(0)->hasNoAliasAttr()))) return;
+    bool exclusive = exclusive_result(copy);
+    auto* field = dyn_cast<GetElementPtrInst>(dst);
+    SmallVector<Instruction*, 8> delayed;
     if (auto* slot = dyn_cast<AllocaInst>(dst)) {
         if (slot->getAllocatedType() != src->getAllocatedType() || PointerMayBeCaptured(slot, true)) return;
         for (auto* u : slot->users()) {
             auto* i = cast<Instruction>(u);
             if (i->getParent() == copy.getParent() && i->comesBefore(&copy)) return;
         }
-    } else if (!copy.getFunction()->hasStructRetAttr() || dst != copy.getFunction()->getArg(0)) return;
+    } else if (!field && dst != base) return;
     SmallVector<Value*, 8> work{src};
     while (!work.empty()) {
         for (auto& use : work.pop_back_val()->uses()) {
             auto* i = cast<Instruction>(use.getUser());
             if (i == &copy) continue;
-            if (i->getParent() != copy.getParent() || !i->comesBefore(&copy)) return;
+            if (!exclusive && (i->getParent() != copy.getParent() || !i->comesBefore(&copy))) return;
+            if (field && !exclusive) {
+                // Preserve earlier initialization (e.g. zeroing an Option)
+                // by sinking only private address computations and stores.
+                if (!isa<GetElementPtrInst, StoreInst>(i)) return;
+                delayed.push_back(i);
+            }
             if (isa<GetElementPtrInst>(i)) work.push_back(i);
             else if (auto* st = dyn_cast<StoreInst>(i)) {
                 if (!st->isSimple() || use.getOperandNo() != 1) return;
@@ -2034,6 +2067,9 @@ static void forward_destination(llvm::MemCpyInst& copy, const llvm::DataLayout& 
             } else return;
         }
     }
+    if (field && exclusive) field->moveAfter(src);
+    llvm::sort(delayed, [](auto* a, auto* b) { return a->comesBefore(b); });
+    for (auto* i : delayed) i->moveBefore(copy.getIterator());
     src->replaceAllUsesWith(dst);
     src->eraseFromParent();
     copy.eraseFromParent();
@@ -2158,7 +2194,7 @@ bool PirLowerer::rewrite_large_aggregates(std::string&) {
                 if (src && large(src->getAllocatedType())) copies.push_back(copy);
             }
         }
-        for (auto* copy : copies) forward_destination(*copy, dl);
+        for (auto* copy : llvm::reverse(copies)) forward_destination(*copy, dl);
     }
     return true;
 }
