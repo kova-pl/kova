@@ -214,7 +214,7 @@ fn check() -> Result[void, String] {
     let catch_type = pool.push_extra(error)?
     let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
     let _ = pool.push_extra(payload)?
-    let _ = b.emit(CBPIR_OP_CATCH, 0, vector, handler, 7, 0)
+    let catch_id = b.emit(CBPIR_OP_CATCH, 0, vector, handler, 7, 0)
     b.ret(CBPIR_NONE, abi.t_void)
     b.set_block(ok_block)
     let ok_read = b.emit(CBPIR_OP_VAR, 0, vector, sym, 0, 0)
@@ -248,6 +248,28 @@ fn check() -> Result[void, String] {
     expect_rejection(pool, "MATCH_ARM payload")?
     extra.index_set(builtin.to[i64](start) + 6, vector)
     let mut insts = pool.insts
+    // Resume lowering initializes only the first error binding, regardless of encoding.
+    let original_catch = insts.index_get(builtin.to[i64](catch_id))
+    let other = pool.intern_sym("other")?
+    for first in [CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM] {
+        for second in [CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM] {
+            let mut bad = original_catch
+            bad.op0 = pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = pool.push_extra(value)?
+            let _ = pool.push_extra(first)?
+            let _ = pool.push_extra(sym)?
+            if first == CBPIR_XTAG_BINDING { let _ = pool.push_extra(error)? }
+            let _ = pool.push_extra(second)?
+            let _ = pool.push_extra(other)?
+            if second == CBPIR_XTAG_BINDING { let _ = pool.push_extra(error)? }
+            let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = pool.push_extra(payload)?
+            bad.op1 = builtin.truncate[u32](pool.extra_u32.len()) - bad.op0
+            insts.index_set(builtin.to[i64](catch_id), bad)
+            expect_rejection(pool, "CATCH multiple error bindings")?
+        }
+    }
+    insts.index_set(builtin.to[i64](catch_id), original_catch)
     let read = insts.index_get(builtin.to[i64](ok_read))
     let mut cross_arm = read
     cross_arm.type_id = error
