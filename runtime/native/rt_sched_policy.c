@@ -174,7 +174,7 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
     bool outside = atomic_load(&worker->has_mail[KEEL_MAIL_PINNED]) ||
                    atomic_load(&worker->has_mail[KEEL_MAIL_STEALABLE]) ||
                    atomic_load(&sched->injection.has_tasks) || atomic_load(&worker->run_next) ||
-                   kova_sched_deque_pending((uintptr_t)&worker->deque);
+                   kova_sched_deque_depth((uintptr_t)&worker->deque);
     /* Alternate ordinary turns across the two queue families. Otherwise a
      * permanent native backlog could consume every gap in a deadline burst. */
     if (q->served_outside && (q->queue[NORMAL].head || q->queue[HIGH].head)) outside = false;

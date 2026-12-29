@@ -26,7 +26,7 @@ static bool pending(ws_worker_t* worker) {
     ready_sched_t* sched = worker->sched;
     return atomic_load(&sched->injection.has_tasks) || atomic_load(&sched->cleanup.has_tasks) ||
            atomic_load(&worker->run_next) || atomic_load(&worker->has_mail[KEEL_MAIL_STEALABLE]) ||
-           kova_sched_deque_pending((uintptr_t)&worker->deque) || kova_sched_edf_pending(worker);
+           kova_sched_deque_depth((uintptr_t)&worker->deque) || kova_sched_edf_pending(worker);
 }
 
 /* Only the monitor owns thread handles. A permit cannot be recycled until

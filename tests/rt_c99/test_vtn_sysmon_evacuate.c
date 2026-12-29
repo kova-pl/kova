@@ -11,7 +11,14 @@ void kova_ws_submit(keel_ws_sched_t*, keel_sl_task_layout_t*, bool);
 
 static keel_ws_sched_t* pool;
 static atomic_bool blocked, released;
-static atomic_uint seen[5];
+static atomic_uint seen[5], batches;
+
+static uint32_t batch_limit(void* ctx, const keel_sched_batch_view_t* view) {
+    (void)ctx;
+    CHECK(view->worker_count == 1 && view->worker == 0 && view->available == 1);
+    atomic_fetch_add(&batches, 1);
+    return 1;
+}
 static keel_sl_task_layout_t direct, mail, pinned;
 #if !defined(_WIN32)
 static int channel[2];
@@ -57,7 +64,10 @@ int main(void) {
 #if !defined(_WIN32)
     CHECK(pipe(channel) == 0);
 #endif
-    pool = kova_ws_create_with_options(1, 8, &(keel_sched_options_t){.compensation_limit = 4});
+    keel_sched_policy_t policy = {.abi_version = 1, .struct_size = sizeof(policy),
+                                  .batch_limit = batch_limit};
+    pool = kova_ws_create_with_options(1, 8, &(keel_sched_options_t){
+        .compensation_limit = 4, .policy = &policy});
     CHECK(pool);
     pool->ready.poll = poll_task;
     CHECK(keel_ws_sched_spawn(pool, block, NULL) == KEEL_SPAWN_OK);
@@ -68,7 +78,7 @@ int main(void) {
     for (unsigned i = 0; i < 4; ++i)
         while (!atomic_load(&seen[i])) CHECK(keel_monotonic_now_ns() - start < 1000000000);
     fprintf(stderr, "evacuation ns %llu\n", (unsigned long long)(keel_monotonic_now_ns() - start));
-    CHECK(!atomic_load(&seen[4]));
+    CHECK(!atomic_load(&seen[4]) && atomic_load(&batches) == 1);
     CHECK(atomic_load(&pool->ready.sysmon->suspected));
     atomic_store(&released, true);
 #if !defined(_WIN32)

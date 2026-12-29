@@ -38,6 +38,6 @@ struct keel_sched_sysmon {
 void kova_sched_blocking_enter(void);
 void kova_sched_blocking_leave(void);
 bool kova_sched_edf_pending(ws_worker_t* worker);
-bool kova_sched_deque_pending(uintptr_t deque);
+uint32_t kova_sched_deque_depth(uintptr_t deque);
 void kova_sched_compensate(void* arg);
 extern KEEL_THREAD_LOCAL kova_spare_t* kova_running_spare;

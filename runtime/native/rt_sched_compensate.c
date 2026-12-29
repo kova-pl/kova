@@ -39,7 +39,9 @@ static ready_task_t* claim(ws_worker_t* victim) {
     return task;
 }
 
-static ready_task_t* evacuate(kova_spare_t* spare) {
+/* A batch is a bounded preference for the same victim, never a reservation.
+ * Revalidate eligibility before every claim and poll pinned work first. */
+static ready_task_t* evacuate(kova_spare_t* spare, uint32_t* remaining) {
     keel_sched_sysmon_t* m = spare->monitor;
     ready_sched_t* sched = m->sched;
     keel_sl_task_layout_t* pinned = kova_sched_mail_try_pop(spare->physical, KEEL_MAIL_PINNED);
@@ -49,9 +51,27 @@ static ready_task_t* evacuate(kova_spare_t* spare) {
         spare->cursor = (index + 1) % sched->num_workers;
         kova_carrier_progress_t* p = &m->carriers[index];
         uint64_t gen = atomic_load_explicit(&p->eligible, memory_order_acquire);
-        if (!gen || gen != atomic_load_explicit(&p->generation, memory_order_acquire)) continue;
-        ready_task_t* task = claim(&sched->workers[index]);
-        if (task) return task;
+        if (!gen || gen != atomic_load_explicit(&p->generation, memory_order_acquire)) {
+            *remaining = 0;
+            continue;
+        }
+        ws_worker_t* victim = &sched->workers[index];
+        if (!*remaining && sched->policy && sched->policy->batch_limit) {
+            uint32_t depth = kova_sched_deque_depth((uintptr_t)&victim->deque);
+            if (depth) {
+                keel_sched_batch_view_t view = {
+                    .worker_count = (uint32_t)sched->num_workers, .worker = (uint32_t)index,
+                    .available = depth, .default_limit = 8,
+                };
+                *remaining = kova_sched_policy_batch(sched, &view);
+            }
+        }
+        ready_task_t* task = claim(victim);
+        if (task) {
+            if (*remaining && --*remaining) spare->cursor = index;
+            return task;
+        }
+        *remaining = 0;
     }
     return NULL;
 }
@@ -87,8 +107,9 @@ void kova_sched_compensate(void* arg) {
     kova_running_spare = spare;
     keel_heartbeat_attach();
     uint64_t quiet = 0;
+    uint32_t remaining = 0;
     while (!atomic_load(&m->stopping)) {
-        ready_task_t* task = evacuate(spare);
+        ready_task_t* task = evacuate(spare, &remaining);
         if (task) {
             quiet = 0;
             kova_sched_dispatch_task(m->sched, NULL, task);
