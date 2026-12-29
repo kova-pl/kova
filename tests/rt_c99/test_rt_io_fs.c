@@ -368,23 +368,6 @@ static void test_reactor_deadlines_and_cancel(void) {
     read_wait_t timer = make_read_wait(reactor, -1, NULL); keel_os_thread_t sleeper = start_thread(wait_for_reactor_shutdown, &timer); CHECK(signal_take(&timer.parking, 2 * SECOND_NS));
     keel_reactor_destroy(reactor); keel_os_thread_join(sleeper); CHECK(timer.result == KEEL_IO_CLOSED);
 }
-static void test_reactor_watch_rehash_stress(void) {
-    enum { watch_count = 160 };
-    struct watch {
-        io_pair_t pair; read_wait_t wait;
-    } watches[watch_count]; keel_reactor_t* reactor = keel_reactor_create(); CHECK(reactor); keel_ws_sched_t* sched = keel_ws_sched_create(4, 0); CHECK(sched);
-    for (size_t i = 0; i < watch_count; ++i) {
-        struct watch* watch = &watches[i]; watch->pair = make_io_pair(); watch->wait = make_read_wait(reactor, watch->pair.reader, NULL); CHECK(ws_spawned(sched, wait_for_read, &watch->wait));
-    }
-    for (size_t i = 0; i < watch_count; ++i) CHECK(signal_take(&watches[i].wait.parking, 2 * SECOND_NS));
-    for (size_t i = 0; i < watch_count; ++i) write_payload(watches[i].pair.writer, reactor_payload);
-    CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
-    for (size_t i = 0; i < watch_count; ++i) {
-        struct watch* watch = &watches[i]; CHECK(signal_take(&watch->wait.done, 0) && watch->wait.result == KEEL_IO_OK);
-        CHECK(close_watched_fd(reactor, watch->pair.reader) && close_watched_fd(reactor, watch->pair.writer));
-    }
-    keel_ws_sched_destroy(sched); keel_reactor_destroy(reactor);
-}
 typedef struct { _Atomic int calls; keel_io_err_t result; uint64_t completed_at; test_signal_t done; } async_watch_t;
 static bool watch_finished(async_watch_t* watch, keel_io_err_t expected) {
     return signal_take(&watch->done, 2 * SECOND_NS) && watch->result == expected && atomic_load(&watch->calls) == 1;
@@ -392,6 +375,29 @@ static bool watch_finished(async_watch_t* watch, keel_io_err_t expected) {
 static void async_watch_cb(void* ctx, keel_io_err_t status) {
     async_watch_t* watch = ctx; watch->completed_at = keel_monotonic_now_ns(); watch->result = status;
     atomic_fetch_add_explicit(&watch->calls, 1, memory_order_relaxed); signal_post(&watch->done);
+}
+static void test_reactor_watch_rehash_stress(void) {
+    enum { watch_count = 160 };
+    struct watch {
+        io_pair_t pair;
+        async_watch_t ready;
+    } watches[watch_count] = {0};
+    keel_reactor_t* reactor = keel_reactor_create(); CHECK(reactor);
+    // Keep every watch live through rehash without nesting blocking readers.
+    for (size_t i = 0; i < watch_count; ++i) {
+        struct watch* watch = &watches[i];
+        watch->pair = make_io_pair();
+        CHECK(keel_reactor_watch_fd_async(reactor, watch->pair.reader, KEEL_REACTOR_READ,
+                                          deadline_after(4), async_watch_cb, &watch->ready) == KEEL_IO_OK);
+    }
+    for (size_t i = 0; i < watch_count; ++i) write_payload(watches[i].pair.writer, reactor_payload);
+    for (size_t i = 0; i < watch_count; ++i) {
+        struct watch* watch = &watches[i];
+        CHECK(watch_finished(&watch->ready, KEEL_IO_OK));
+        read_payload(watch->pair.reader);
+        CHECK(close_watched_fd(reactor, watch->pair.reader) && close_watched_fd(reactor, watch->pair.writer));
+    }
+    keel_reactor_destroy(reactor);
 }
 typedef struct {
     keel_reactor_t* reactor;
