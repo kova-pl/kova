@@ -85,6 +85,8 @@ class Arch3Tests(unittest.TestCase):
                     self.assertEqual(source.count("return " + old), 1)
                     source = source.replace("return " + old, "return " + new)
                 mutant = Path(directory) / Path(core).name
+                # Scratch files cannot claim a trusted SDK package identity.
+                source = source.replace("package std.", "package mutant.", 1)
                 mutant.write_text(source, encoding="utf-8", newline="\n")
                 report = json.loads(self.kova("verify", "--json", mutant, status=10))
                 failed = {
