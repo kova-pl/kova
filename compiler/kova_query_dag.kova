@@ -12,6 +12,8 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_mono
 import kova_hir_borrow
+import kova_hir_perf_lint.{hir_run_perf_lint_pass}
+import kova_hir_resolve_exports.{hir_is_trusted_std_pkg}
 import kova_query_model
 import kova_query_graph
 import kova_query_scan
@@ -71,6 +73,7 @@ pub struct DagExecOptions {
     pub workers: i64,
     pub emit_artifacts: bool,
     pub emit_contracts: bool,
+    pub lint_std: bool,
     pub has_ready_cb: bool,
     pub ready_cb: extern "C" fn(i64, *const PkgReadyEvent) -> void,
     pub ready_ctx: i64,
@@ -91,6 +94,7 @@ impl DagExecOptions {
             workers: if workers <= 0 { 1 } else { workers },
             emit_artifacts: true,
             emit_contracts: true,
+            lint_std: false,
             has_ready_cb: false,
             ready_cb: dag_noop_ready_cb,
             ready_ctx: 0,
@@ -271,6 +275,7 @@ struct DagSharedContext {
     target_layout: HirTargetLayout,
     emit_artifacts: bool,
     emit_contracts: bool,
+    lint_std: bool,
     has_ready_cb: bool,
     ready_cb: extern "C" fn(i64, *const PkgReadyEvent) -> void,
     ready_ctx: i64,
@@ -1024,6 +1029,22 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     }
     on_demand_hirs.destroy()
 
+    // Human and JSON output consume the same diagnostics. Keep errors even
+    // when the caller has not requested warnings from the standard library.
+    if hir_is_trusted_std_pkg(hir.module.pkg_name) {
+        if shared.lint_std {
+            hir = hir_run_perf_lint_pass(hir)
+        } else {
+            let mut i = hir.diags.items.len()
+            while i > 0 {
+                i -= 1
+                if hir.diags.items.index_get(i).severity == HIR_DIAG_WARNING {
+                    let _ = hir.diags.items.remove(i)
+                }
+            }
+        }
+    }
+
     let hir_digest = query_compute_hir_digest(hir, ast_digests)
     let exp_clone = query_clone_pkg_exports(hir.exports)
     let new_exp_digest = exp_clone.exports_digest
@@ -1664,6 +1685,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             target_layout: cfg.target,
             emit_artifacts: opts.emit_artifacts,
             emit_contracts: opts.emit_contracts,
+            lint_std: opts.lint_std,
             has_ready_cb: opts.has_ready_cb,
             ready_cb: opts.ready_cb,
             ready_ctx: opts.ready_ctx,
