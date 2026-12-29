@@ -1,0 +1,79 @@
+package kova_stage1
+
+import runtime_abi.{host_path_basename, host_path_join, host_env_get, keel_file_exists}
+import stage1.storage.text.{domain_split}
+import stage1.storage.vec.{DomainVec}
+import std.text.{to_lower, replace_all, contains}
+
+pub struct HostToolchain {
+    pub program: String,
+    pub msvc: bool,
+    pub gcc: bool
+}
+
+pub fn host_toolchain(configured: String, windows: bool, cxx: bool) -> HostToolchain {
+    let mut tool = configured
+    if tool == "" {
+        tool = if cxx { "clang++" } else { "clang" }
+        if windows {
+            let paths = domain_split(host_env_get("PATH"), ";")
+            defer paths.drop()
+            let mut found = false
+            for dir in paths {
+                if dir != "" && unsafe { keel_file_exists(host_path_join(dir, tool + ".exe")) } != 0 {
+                    found = true
+                    break
+                }
+            }
+            if !found { tool = "cl.exe" }
+        }
+    }
+    let name = to_lower(host_path_basename(replace_all(tool, "\\", "/")))
+    return HostToolchain { program: tool, msvc: name == "cl" || name == "cl.exe",
+        gcc: !contains(name, "clang") && (contains(name, "gcc") || contains(name, "g++")) }
+}
+
+pub fn host_crt_flag(msvc: bool, crt: String) -> String {
+    if msvc {
+        if crt == "MultiThreaded" { return "/MT" }
+        if crt == "MultiThreadedDebug" { return "/MTd" }
+        if crt == "MultiThreadedDebugDLL" { return "/MDd" }
+        return "/MD"
+    }
+    let runtime = if crt == "MultiThreaded" { "static" }
+        else if crt == "MultiThreadedDebug" { "static_dbg" }
+        else if crt == "MultiThreadedDebugDLL" { "dll_dbg" }
+        else { "dll" }
+    return "-fms-runtime-lib=" + runtime
+}
+
+pub fn host_preprocess_args(tc: HostToolchain, args: DomainVec[String], source: String, expanded: String) {
+    if tc.msvc {
+        args.push("/P")
+        args.push("/Fi" + expanded)
+        args.push(source)
+    } else {
+        args.push("-E")
+        args.push(source)
+        args.push("-o")
+        args.push(expanded)
+    }
+}
+
+pub fn host_object_args(tc: HostToolchain, args: DomainVec[String], expanded: String,
+    object: String, language: String, version: String) {
+    if tc.msvc {
+        args.push("/c")
+        args.push("/Fo" + object)
+        args.push(expanded)
+        return
+    }
+    if !tc.gcc && !contains(version, "Free Software Foundation") { args.push("-Qunused-arguments") }
+    if contains(version, "clang version") { args.push("-Wno-gnu-line-marker") }
+    args.push("-x")
+    args.push(language)
+    args.push("-c")
+    args.push(expanded)
+    args.push("-o")
+    args.push(object)
+}

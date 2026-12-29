@@ -15,6 +15,7 @@ import build_engine
 import build_fetch
 import build_script
 import host_cache_accel
+import host_toolchain
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.bytes.{DomainBytes}
@@ -228,7 +229,9 @@ pub fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainV
     let objc = build_text_ends(source, ".m") || build_text_ends(source, ".mm")
     let override_tool = if cxx { link.cxx_override } else { link.cc_override }
     let configured = if override_tool != "" { override_tool } else { hpb_env(if cxx { "CXX" } else { "CC" }) }
-    let tool = if configured != "" { configured } else if cxx { "clang++" } else { "clang" }
+    let tc = host_toolchain(configured, hpb_os() == "windows", cxx)
+    let tool = tc.program
+    if tc.msvc && objc { return Err("Objective-C requires Clang") }
     if objc && hpb_os() == "macos" { hpb_library(link, "objc")? }
     if cxx { hpb_cxx_libraries(tool, root, link)? }
 
@@ -238,20 +241,19 @@ pub fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainV
     let version = if let Some(cached) = link.tool_versions.get(tool) {
         cached
     } else {
-        args.push("--version")
+        args.push(if tc.msvc { "/?" } else { "--version" })
         let probed = hpb_run(args, root, false)?
         let _version_flag = args.pop()
         let _ = link.tool_versions.insert(tool, probed)
         probed
     }
-    if hpb_os() == "windows" {
-        let crt = unsafe { keel_rt_host_win_crt() }
-        let runtime = if crt == "MultiThreaded" { "static" }
-            else if crt == "MultiThreadedDebug" { "static_dbg" }
-            else if crt == "MultiThreadedDebugDLL" { "dll_dbg" }
-            else { "dll" }
-        args.push("-fms-runtime-lib=" + runtime)
-    } else { args.push("-fPIC") }
+    if tc.msvc {
+        args.push("/nologo")
+        args.push(if cxx { "/TP" } else { "/TC" })
+    }
+    if tc.msvc || (hpb_os() == "windows" && !tc.gcc) {
+        args.push(host_crt_flag(tc.msvc, unsafe { keel_rt_host_win_crt() }))
+    } else if hpb_os() != "windows" { args.push("-fPIC") }
     if cxx && hpb_os() == "macos" && hpb_cxx_supports_no_typed_new_delete(tool, root, link) {
         args.push("-fno-typed-cxx-new-delete")
     }
@@ -265,14 +267,14 @@ pub fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainV
             args.push(host_path_join(sysroot, "include/c++/v1"))
             args.push("-D_LIBCPP_HAS_MUSL_LIBC=1")
         }
-    } else if hpb_os() == "macos" {
+    } else if !tc.msvc && hpb_os() == "macos" {
         let min_version = hpb_env("MACOS_PROGRAM_MIN_VERSION")
         let deployment = unsafe { keel_env_get("MACOSX_DEPLOYMENT_TARGET") }
         args.push("-mmacosx-version-min=" +
             (if min_version != "" { min_version } else if deployment != "" { deployment } else { "14.0" }))
     }
     let mut i = 0
-    while i < includes.len() { args.push("-I" + includes.index_get(i)); i += 1 }
+    while i < includes.len() { args.push((if tc.msvc { "/I" } else { "-I" }) + includes.index_get(i)); i += 1 }
     args.extend(flags)
     let suffix = if objc { if cxx { ".mii" } else { ".mi" } }
         else { if cxx { ".ii" } else { ".i" } }
@@ -280,10 +282,7 @@ pub fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainV
     let expanded = host_path_join(scratch, expanded_name)
     let preprocess = args.clone()
     defer preprocess.drop()
-    preprocess.push("-E")
-    preprocess.push(source)
-    preprocess.push("-o")
-    preprocess.push(expanded)
+    host_preprocess_args(tc, preprocess, source, expanded)
     let _preprocessed = hpb_run(preprocess, root, false)?
     let fs = BuildCacheFs.open(scratch) catch { return Err("cannot open native staging directory") }
     defer fs.destroy()
@@ -297,25 +296,18 @@ pub fn hpb_compile_c(source: String, flags: DomainVec[String], includes: DomainV
     build_frame(key, source)
     build_engine_strings(key, args)
     build_frame(key, build_blake3_bytes(contents))
-    let leaf = build_blake3_bytes(key) + ".o"
+    let leaf = build_blake3_bytes(key) + (if tc.msvc { ".obj" } else { ".o" })
     let object = host_path_join(cache, leaf)
     if !hpb_is_file(object) {
-        let temporary = host_path_join(scratch, "native.o")
+        let object_name = if tc.msvc { "native.obj" } else { "native.o" }
+        let temporary = host_path_join(scratch, object_name)
         let language = if objc { if cxx { "objective-c++-cpp-output" } else { "objective-c-cpp-output" } }
             else { if cxx { "c++-cpp-output" } else { "cpp-output" } }
-        args.push("-Qunused-arguments")
-        // These line markers come from Clang's own preprocessing pass.
-        if build_text_contains(version, "clang version") { args.push("-Wno-gnu-line-marker") }
-        args.push("-x")
-        args.push(language)
-        args.push("-c")
-        args.push(expanded)
-        args.push("-o")
-        args.push(temporary)
+        host_object_args(tc, args, expanded, temporary, language, version)
         let _compiled = hpb_run(args, root, false)?
         let parent = BuildCacheFs.open(cache) catch { return Err("cannot open native object cache") }
         defer parent.destroy()
-        let relative = host_path_join(host_path_basename(scratch), "native.o")
+        let relative = host_path_join(host_path_basename(scratch), object_name)
         if unsafe { keel_fs_os_rename(parent.handle, relative, leaf) } != 0 && !hpb_is_file(object) {
             return Err("cannot publish native object " + object)
         }
