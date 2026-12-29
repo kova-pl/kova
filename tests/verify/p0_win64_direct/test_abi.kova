@@ -1,0 +1,336 @@
+// Host-independent Win64 emission. Run with kova test on this file.
+package win64_direct_abi_tests
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOptions, DirectTarget, str_starts_with_ascii}
+import stage1.direct_x86_64.win64_body.{win64_lower}
+import stage1.direct_x86_64.x64_abi.{X64ArgLoc, x64_assign_call_plan, x64_assign_call_plan_with_env}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_AGGREGATE, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST,
+    CBPIR_OP_EQ, CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_TY_BOOL, CBPIR_TY_BYTES,
+    CBPIR_TYF_C_ABI, CBPIR_TY_F32, CBPIR_TY_FNPTR, CBPIR_TY_I64, CBPIR_TY_STRING, CBPIR_TY_STRUCT,
+    CBPIR_TY_VOID, CbpirBlock, CbpirField,
+    CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn primitive(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0
+    }
+}
+
+fn inst(op: u16, id: u32, tid: u32, a: u32, b: u32) -> CbpirInst {
+    return CbpirInst {
+        opcode: op, flags: 0, result_id: id, type_id: tid, op0: a, op1: b,
+        op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE
+    }
+}
+
+fn add_fn(pool: CbpirInternPool, name: String, ret: u32, params: u32, count: u32,
+          start: u32, len: u32) -> Result[void, String] {
+    let sym = pool.intern_sym(name)?
+    let id = builtin.truncate[u32](pool.funcs.len())
+    let body = pool.push_extra(len - 1)?
+    pool.blocks.push(CbpirBlock {
+        insts_start: body, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: ret,
+        params_start: params, params_len: count, decl_span: CBPIR_NONE,
+        tls_dtor_fn: CBPIR_NONE, flags: 0, pod_index: id, effect_mask: 0
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: id, blocks_start: id, blocks_len: 1, insts_start: start, insts_len: len,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0
+    })
+    return Ok(void)
+}
+
+fn contains(code: DomainBytes, pattern: []u8) -> bool {
+    for i in 0..(code.len() - pattern.len() + 1) {
+        let mut j = 0
+        while j < pattern.len() && (code.at(i + j) ?? 0) == pattern[j] { j += 1 }
+        if j == pattern.len() { return true }
+    }
+    return false
+}
+
+@test("Win64 preserves embedded NUL and the LLVM text fields across a Kova call")
+fn win64_text_call() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let none = pool.intern_type("void", primitive(CBPIR_TY_VOID))?
+    let text = pool.intern_type("String", primitive(CBPIR_TY_STRING))?
+    let bytes = pool.intern_type("Bytes", primitive(CBPIR_TY_BYTES))?
+    let flag = pool.intern_type("bool", primitive(CBPIR_TY_BOOL))?
+    let fp = pool.intern_type("f32", primitive(CBPIR_TY_F32))?
+    let a = pool.intern_sym("a")?
+    let b = pool.intern_sym("b")?
+    let x = pool.intern_sym("x")?
+    pool.fields.push(CbpirField { name_sym: a, type_id: text, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: b, type_id: text, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: x, type_id: fp, align: 0, flags: 0 })
+
+    // equal(a, b, x) returns a == b. The caller passes ("a\0b", "a", x + x).
+    pool.insts.push(inst(CBPIR_OP_VAR, 0, text, a, 0))
+    pool.insts.push(inst(CBPIR_OP_VAR, 1, text, b, 0))
+    pool.insts.push(inst(CBPIR_OP_EQ, 2, flag, 0, 1))
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, 2, 0))
+    add_fn(pool, "equal", flag, 0, 3, 0, 4)?
+    let embedded = pool.intern_const_str("a\0b", text)?
+    let prefix = pool.intern_const_str("a", text)?
+    let args = pool.push_extra(0)?
+    let _ = pool.push_extra(1)?
+    let _ = pool.push_extra(3)?
+    pool.insts.push(inst(CBPIR_OP_CONST, 0, text, embedded, 0))
+    pool.insts.push(inst(CBPIR_OP_CONST, 1, text, prefix, 0))
+    pool.insts.push(inst(CBPIR_OP_VAR, 2, fp, x, 0))
+    pool.insts.push(inst(CBPIR_OP_ADD, 3, fp, 2, 2))
+    pool.insts.push(inst(CBPIR_OP_CALL_RESOLVED, 4, flag, args, 3))
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, 4, 0))
+    add_fn(pool, "caller", flag, 2, 1, 4, 6)?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    win64_lower(cur, unit, DirectLowerOptions {
+        target: DirectTarget.WindowsX86_64, source_name: "text.kova",
+        emit_entry: false, export_only: false, shard_fns: None
+    }, true) catch err { return Err(err.message()) }
+
+    assert_eq(unit.rodata.len(), 6)
+    assert_eq(unit.rodata.at(1) ?? 1, 0)
+    assert_eq(unit.rodata.at(2) ?? 0, 98)
+    assert_msg(unit.sym_by_name.get("keel_str_value_eq").is_some(), "missing value equality")
+    assert_msg(unit.sym_by_name.get("keel_str_value_cstr").is_none(), "lossy C string conversion")
+    let code = unit.text
+    // First field of the second value is slot 7. The callee saved RBP.
+    assert_msg(contains(code, [0x4c, 0x8b, 0x5d, 0x48]), "mov r11, [rbp+72]")
+    assert_msg(contains(code, [0x4c, 0x89, 0x5c, 0x24, 0x38]), "mov [rsp+56], r11")
+    assert_msg(contains(code, [0x44, 0x88, 0x5c, 0x24, 0x68]), "slot 13 carries the second tag")
+    assert_msg(contains(code, [0xf3, 0x0f, 0x10]), "missing movss load")
+    assert_msg(contains(code, [0xf3, 0x0f, 0x11]), "missing movss store")
+    assert_msg(!contains(code, [0xf2, 0x0f, 0x10]), "unexpected movsd load")
+    assert_msg(!contains(code, [0xf2, 0x0f, 0x11]), "unexpected movsd store")
+
+    // The hidden result pointer consumes slot 0 in a text-returning variant.
+    let tids = DomainVec[u32].new()
+    defer tids.drop()
+    tids.push(text)
+    tids.push(bytes)
+    tids.push(fp)
+    let plan = x64_assign_call_plan(cur, DirectAbi.Win64, tids, text, true) catch err { return Err(err.message()) }
+    defer plan.destroy()
+    assert_msg(plan.has_sret, "text return needs sret")
+    assert_msg(match plan.param_locs.index_get(0) { X64ArgLoc.Win64Text(1) => true, _ => false }, "String after sret")
+    assert_msg(match plan.param_locs.index_get(1) { X64ArgLoc.Win64Text(8) => true, _ => false }, "Bytes after String")
+    assert_msg(match plan.param_locs.index_get(2) { X64ArgLoc.StackByVal(120, _, _) => true, _ => false }, "f32 slot 15")
+    assert_eq(plan.outgoing_stack_bytes, 128)
+
+    // A closure's hidden environment is a pointer even though the closure itself is a pair.
+    let invoke = x64_assign_call_plan_with_env(cur, DirectAbi.Win64, tids, text, true, true) catch err {
+        return Err(err.message())
+    }
+    defer invoke.destroy()
+    assert_msg(match invoke.param_locs.index_get(0) {
+        X64ArgLoc.Gpr(r) => r.raw == 2, _ => false
+    }, "environment in RDX after sret")
+    assert_msg(match invoke.param_locs.index_get(1) {
+        X64ArgLoc.Win64Text(2) => true, _ => false
+    }, "String after environment")
+
+    // Native functions still receive pointers in the first two argument slots.
+    let native = x64_assign_call_plan(cur, DirectAbi.Win64, tids, flag, false) catch err { return Err(err.message()) }
+    defer native.destroy()
+    for i in 0..2 {
+        assert_msg(match native.param_locs.index_get(i) {
+            X64ArgLoc.IndirectReg(_) => true, _ => false
+        }, "native text argument must remain indirect")
+    }
+    assert_eq(native.outgoing_stack_bytes, 32)
+    return Ok(void)
+}
+
+@test("Win64 extern C function pointers receive one pointer per String and Bytes")
+fn win64_c_text_invoke() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let none = pool.intern_type("void", primitive(CBPIR_TY_VOID))?
+    let text = pool.intern_type("String", primitive(CBPIR_TY_STRING))?
+    let bytes = pool.intern_type("Bytes", primitive(CBPIR_TY_BYTES))?
+    let flag = pool.intern_type("bool", primitive(CBPIR_TY_BOOL))?
+    let fp = pool.intern_type("f32", primitive(CBPIR_TY_F32))?
+    let mut ty = primitive(CBPIR_TY_FNPTR)
+    ty.flags = CBPIR_TYF_C_ABI
+    ty.first = flag
+    ty.extra_start = pool.push_extra(text)?
+    let _ = pool.push_extra(bytes)?
+    let _ = pool.push_extra(fp)?
+    ty.extra_len = 3
+    let callback = pool.intern_type("extern C fn(String, Bytes, f32) -> bool", ty)?
+    let f = pool.intern_sym("f")?
+    let a = pool.intern_sym("a")?
+    let b = pool.intern_sym("b")?
+    let x = pool.intern_sym("x")?
+    pool.fields.push(CbpirField { name_sym: f, type_id: callback, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: a, type_id: text, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: b, type_id: bytes, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: x, type_id: fp, align: 0, flags: 0 })
+    let args = pool.push_extra(1)?
+    let _ = pool.push_extra(2)?
+    let _ = pool.push_extra(3)?
+    pool.insts.push(inst(CBPIR_OP_VAR, 0, callback, f, 0))
+    pool.insts.push(inst(CBPIR_OP_VAR, 1, text, a, 0))
+    pool.insts.push(inst(CBPIR_OP_VAR, 2, bytes, b, 0))
+    pool.insts.push(inst(CBPIR_OP_VAR, 3, fp, x, 0))
+    // inst sets op2 to zero, the callback's result ID.
+    pool.insts.push(inst(CBPIR_OP_INVOKE, 4, flag, args, 3))
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, 4, 0))
+    add_fn(pool, "call_c", flag, 0, 4, 0, 6)?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    win64_lower(cur, unit, DirectLowerOptions {
+        target: DirectTarget.WindowsX86_64, source_name: "invoke.kova",
+        emit_entry: false, export_only: false, shard_fns: None
+    }, true) catch err { return Err(err.message()) }
+
+    let cstr = unit.sym_by_name.get("keel_str_value_cstr") ?? { return Err("missing C text conversion") }
+    let mut conversions = 0
+    for i in 0..unit.text_relocs.len() {
+        if unit.text_relocs.index_get(i).sym_id == cstr { conversions += 1 }
+    }
+    assert_eq(conversions, 2)
+    assert_msg(contains(unit.text, [0xf3, 0x0f, 0x10, 0x94, 0x24]), "f32 must follow two pointers in XMM2")
+    assert_msg(contains(unit.text, [0x41, 0xff, 0xd2]), "missing indirect call through R10")
+    return Ok(void)
+}
+
+@test("Win64 FN_ADDR defers a Kova String callback to LLVM for an extern C thunk")
+fn win64_c_text_fn_addr() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let none = pool.intern_type("void", primitive(CBPIR_TY_VOID))?
+    let text = pool.intern_type("String", primitive(CBPIR_TY_STRING))?
+    let mut ty = primitive(CBPIR_TY_FNPTR)
+    ty.flags = CBPIR_TYF_C_ABI
+    ty.first = none
+    ty.extra_start = pool.push_extra(text)?
+    ty.extra_len = 1
+    let callback = pool.intern_type("extern C fn(String) -> void", ty)?
+
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("s")?, type_id: text, align: 0, flags: 0 })
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, CBPIR_NONE, 0))
+    add_fn(pool, "take_text", none, 0, 1, 0, 1)?
+
+    // Returning the pointer must trigger fallback even without an INVOKE.
+    pool.insts.push(inst(CBPIR_OP_FN_ADDR, 0, callback, 0, pool.intern_sym("take_text")?))
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, 0, 0))
+    add_fn(pool, "get_callback", callback, 0, 0, 1, 2)?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    win64_lower(cur, unit, DirectLowerOptions {
+        target: DirectTarget.WindowsX86_64, source_name: "fn_addr.kova",
+        emit_entry: false, export_only: false, shard_fns: None
+    }, true) catch err {
+        if let DirectError.Fallback(reason) = err {
+            assert_msg(str_starts_with_ascii(reason, "Win64 C callback"), reason)
+            return Ok(void)
+        }
+        return Err(err.message())
+    }
+    return Err("expected LLVM fallback for the Kova String callback")
+}
+
+@test("Win64 defers a three-i64 Kova aggregate to LLVM on both sides of a CGU boundary")
+fn win64_aggregate_fallback() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let none = pool.intern_type("void", primitive(CBPIR_TY_VOID))?
+    let word = pool.intern_type("i64", primitive(CBPIR_TY_I64))?
+    let mut ty = primitive(CBPIR_TY_STRUCT)
+    ty.name_sym = pool.intern_sym("Triple")?
+    ty.extra_len = 3
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("a")?, type_id: word, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("b")?, type_id: word, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("c")?, type_id: word, align: 8, flags: 0 })
+    let triple = pool.intern_type("Triple", ty)?
+    let x = pool.intern_sym("x")?
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("t")?, type_id: triple, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: x, type_id: word, align: 0, flags: 0 })
+
+    // take(t: Triple, x: i64) returns the argument following the aggregate.
+    pool.insts.push(inst(CBPIR_OP_VAR, 0, word, x, 0))
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, 0, 0))
+    add_fn(pool, "take", word, 3, 2, 0, 2)?
+
+    // The caller's own signature is scalar. Only the outgoing call can trigger fallback.
+    let fields = pool.push_extra(0)?
+    let _ = pool.push_extra(0)?
+    let _ = pool.push_extra(0)?
+    let args = pool.push_extra(1)?
+    let _ = pool.push_extra(0)?
+    pool.insts.push(inst(CBPIR_OP_VAR, 0, word, x, 0))
+    pool.insts.push(inst(CBPIR_OP_AGGREGATE, 1, triple, fields, 3))
+    pool.insts.push(inst(CBPIR_OP_CALL_RESOLVED, 2, word, args, 2))
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, 2, 0))
+    add_fn(pool, "caller", word, 4, 1, 2, 4)?
+
+    // Check the return convention independently of aggregate parameters.
+    pool.insts.push(inst(CBPIR_OP_VAR, 0, word, x, 0))
+    pool.insts.push(inst(CBPIR_OP_AGGREGATE, 1, triple, fields, 3))
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, 1, 0))
+    add_fn(pool, "make_triple", triple, 4, 1, 6, 3)?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let layout = cur.type_layout_for_abi(triple, DirectAbi.Win64) catch err { return Err(err.message()) }
+    assert_eq(layout.size, 24)
+    for i in 0..3 {
+        let shard = DomainVec[u32].new()
+        defer shard.drop()
+        shard.push(builtin.truncate[u32](i))
+        let unit = ObjUnit.create() catch err { return Err(err.message()) }
+        defer unit.destroy()
+        win64_lower(cur, unit, DirectLowerOptions {
+            target: DirectTarget.WindowsX86_64, source_name: "triple.kova",
+            emit_entry: false, export_only: false, shard_fns: Some(shard)
+        }, true) catch err {
+            if let DirectError.Fallback(reason) = err {
+                assert_msg(str_starts_with_ascii(reason, "Win64 by-value Kova aggregate"), reason)
+                continue
+            }
+            return Err(err.message())
+        }
+        return Err("expected LLVM fallback for Triple")
+    }
+
+    // Win64 C still passes the same struct indirectly and returns it via sret.
+    let tids = DomainVec[u32].new()
+    defer tids.drop()
+    tids.push(triple)
+    let native = x64_assign_call_plan(cur, DirectAbi.Win64, tids, triple, false) catch err { return Err(err.message()) }
+    defer native.destroy()
+    assert_msg(native.has_sret, "native Triple return needs sret")
+    assert_msg(match native.param_locs.index_get(0) {
+        X64ArgLoc.IndirectReg(_) => true, _ => false
+    }, "native Triple parameter must remain indirect")
+    return Ok(void)
+}

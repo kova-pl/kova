@@ -12,7 +12,8 @@ import stage1.direct_common.direct_types.{
     str_starts_with_ascii, u32_to_i64,
 }
 import stage1.direct_x86_64.x64_abi.{
-    X64ArgLoc, X64CallPlan, X64ProloguePlan, X64RetLoc, x64_assign_call_plan,
+    WIN64_TEXT_SLOTS, X64ArgLoc, X64CallPlan, X64ProloguePlan, X64RetLoc,
+    x64_arg_gpr, x64_arg_xmm, x64_assign_call_plan_with_env,
     x64_assign_func_plan, x64_emit_epilogue, x64_emit_prologue, x64_finalize_unwind,
 }
 import stage1.direct_x86_64.x64_isa.{
@@ -42,10 +43,10 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SHR, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
     CBPIR_OP_SUB, CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP, CBPIR_TY_ARRAY,
-    CBPIR_TY_I128, CBPIR_TY_U128, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
+    CBPIR_TYF_C_ABI, CBPIR_TY_FNPTR, CBPIR_TY_I128, CBPIR_TY_U128, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
     CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_WRAP_ERR, CBPIR_WRAP_NONE,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirFuncDecl,
-    CbpirInst, CbpirPod,
+    CbpirInst, CbpirPod, CbpirType,
 }
 import stage1.storage.vec.{
     DomainVec,
@@ -130,15 +131,45 @@ fn load(c: X64CodeBuf, dst: X64Reg, v: Win64Slot) {
     c.load_mem(dst, reg_rsp(), v.off, v.size, v.signed)
 }
 
+fn load_xmm(c: X64CodeBuf, dst: X64Xmm, v: Win64Slot) {
+    if v.size == 8 { c.movsd_load(dst, reg_rsp(), v.off) }
+    else { c.movss_load(dst, reg_rsp(), v.off) }
+}
+
+fn store_xmm(c: X64CodeBuf, src: X64Xmm, v: Win64Slot) {
+    if v.size == 8 { c.movsd_store(src, reg_rsp(), v.off) }
+    else { c.movss_store(src, reg_rsp(), v.off) }
+}
+
+// Preserve every byte, including inline data in the length and padding fields.
+// The body saves only RBP, so caller slot N is at [RBP + 16 + 8*N].
+fn transfer_text(c: X64CodeBuf, first: i64, base: X64Reg, off: i64, incoming: bool) {
+    let mut pos = off
+    for i in 0..WIN64_TEXT_SLOTS {
+        let width = if i < 2 { 8 } else if i == 2 { 4 } else { 1 }
+        let slot = first + i
+        if let Some(r) = x64_arg_gpr(DirectAbi.Win64, slot) {
+            if incoming { c.store_mem(r, base, pos, width) }
+            else { c.load_mem(r, base, pos, width, false) }
+        } else if incoming {
+            copy_bytes(c, base, pos, reg_rbp(), 16 + slot * 8, width)
+        } else {
+            copy_bytes(c, reg_rsp(), slot * 8, base, pos, width)
+        }
+        pos += width
+    }
+}
+
 fn transfer(c: X64CodeBuf, loc: X64ArgLoc, v: Win64Slot, incoming: bool, pointer_value: bool) -> Result[void, DirectError] {
     let sp = reg_rsp()
     match loc {
+        X64ArgLoc.Win64Text(first) => { transfer_text(c, first, sp, v.off, incoming) },
         X64ArgLoc.Gpr(r) => {
             if incoming { c.store_mem(r, sp, v.off, v.size) } else { load(c, r, v) }
         },
         X64ArgLoc.Xmm(r) => {
-            if incoming { c.movsd_store(r, sp, v.off) }
-            else { c.movsd_load(r, sp, v.off) }
+            if incoming { store_xmm(c, r, v) }
+            else { load_xmm(c, r, v) }
         },
         X64ArgLoc.IndirectReg(r) => {
             if incoming { copy_bytes(c, sp, v.off, r, 0, v.size) }
@@ -180,8 +211,12 @@ fn is_internal_body(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_intern
         f.export_sym == CBPIR_NONE && f.pod_index != CBPIR_NONE
 }
 
+fn has_special_abi(f: CbpirFuncDecl) -> bool {
+    return (f.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT | CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_TLS_CELL)) != 0
+}
+
 fn supported(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak: bool) -> Result[void, DirectError] {
-    if (f.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT | CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_TLS_CELL)) != 0 {
+    if has_special_abi(f) {
         return Err(DirectError.Fallback("special function ABI"))
     }
     if (f.flags & CBPIR_FN_WEAK_ODR) != 0 && !is_internal_body(cur, fn_id, f, allow_internal_weak) {
@@ -192,6 +227,34 @@ fn supported(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak
         }
     }
     return Ok(void)
+}
+
+fn uses_c_abi(f: CbpirFuncDecl) -> bool {
+    return (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY)) == CBPIR_FN_EXTERN
+}
+
+fn is_c_fn_ptr(ty: CbpirType) -> bool {
+    return ty.kind == CBPIR_TY_FNPTR && (ty.flags & CBPIR_TYF_C_ABI) != 0
+}
+
+fn shared_scalar_abi(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
+    let layout = cur.type_layout_for_abi(tid, DirectAbi.Win64)?
+    return Ok(layout.is_scalar && layout.size <= 8)
+}
+
+fn needs_c_thunk(cur: CbpirCursor, f: CbpirFuncDecl) -> Result[bool, DirectError] {
+    if uses_c_abi(f) { return Ok(false) }
+    // Only ordinary scalar signatures can use the Kova entry point directly.
+    // In particular, a C string pointer cannot fill seven Kova text slots.
+    if has_special_abi(f) { return Ok(true) }
+    if !cur.is_void(f.ret_type) && !(shared_scalar_abi(cur, f.ret_type)?) { return Ok(true) }
+    for i in 0..u32_to_i64(f.params_len) {
+        let field = cur.field_row(u32_to_i64(f.params_start) + i)?
+        if (field.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 || !(shared_scalar_abi(cur, field.type_id)?) {
+            return Ok(true)
+        }
+    }
+    return Ok(false)
 }
 
 fn is_length_aware_text_primitive(name: String) -> bool {
@@ -212,9 +275,10 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
     let mut callable = home(cur, CBPIR_NONE, 0)?
     let mut closure = false
     if invoke {
-        external = false
         callable = value(b, ins.op2)?
-        closure = (cur.type_row(callable.tid)?).kind == CBPIR_TY_CLOSURE
+        let ty = cur.type_row(callable.tid)?
+        external = is_c_fn_ptr(ty)
+        closure = ty.kind == CBPIR_TY_CLOSURE
     } else if external {
         name = cur.sym_str(ins.op2)?
         if name == "println" || name == "print_str" || name == "print_i64" || name == "print_bool" ||
@@ -222,7 +286,7 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
     } else {
         let f = cur.func_row(u32_to_i64(ins.op2))?
         supported(cur, ins.op2, f, b.allow_internal_weak)?
-        external = (f.flags & CBPIR_FN_EXTERN) != 0
+        external = uses_c_abi(f)
         name = link_name(cur, f)?
     }
     if str_starts_with_ascii(name, "$") || str_starts_with_ascii(name, "llvm.") ||
@@ -232,18 +296,18 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
     let tids = DomainVec[u32].new()
     defer tids.drop()
     if closure {
-        // The environment is already a pointer. Reserve the same single
-        // positional slot as an indirect aggregate, without taking its address.
         args.push(Win64Slot { off: callable.off + 8, tid: callable.tid, size: 8, signed: false })
-        tids.push(callable.tid)
     }
     for i in 0..u32_to_i64(ins.op1) {
         let v = value(b, cur.extra_at(u32_to_i64(ins.op0) + i)?)?
         args.push(v)
         tids.push(v.tid)
     }
-    let plan = x64_assign_call_plan(cur, DirectAbi.Win64, tids, dst.tid, false)?
+    let plan = x64_assign_call_plan_with_env(cur, DirectAbi.Win64, tids, dst.tid, !external, closure)?
     defer plan.destroy()
+    if plan.outgoing_stack_bytes > b.hidden {
+        return Err(DirectError.Fallback("Win64 outgoing arguments exceed frame"))
+    }
     if external {
         let mut has_text_arg = false
         for i in 0..args.len() {
@@ -269,7 +333,7 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
         let arg = if ext_text {
             Win64Slot { off: v.off + WIN64_TEXT_CSTR_PTR_OFF, tid: v.tid, size: 8, signed: false }
         } else { v }
-        transfer(c, plan.param_locs.index_get(i), arg, false, (closure && i == 0) || ext_text)?
+        transfer(c, plan.param_locs.index_get(i), arg, false, ext_text)?
     }
     if invoke {
         c.load_mem(reg_r10(), reg_rsp(), callable.off, 8, false)
@@ -277,7 +341,7 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
     } else { c.call_sym(b.unit.intern_sym(name)) }
     match plan.ret_loc {
         X64RetLoc.Gpr(r) => { c.store_mem(r, reg_rsp(), dst.off, dst.size) },
-        X64RetLoc.Xmm(r) => { c.movsd_store(r, reg_rsp(), dst.off) },
+        X64RetLoc.Xmm(r) => { store_xmm(c, r, dst) },
         X64RetLoc.Void => {},
         X64RetLoc.Sret(_) => {},
         _ => { return Err(DirectError.Fallback("Win64 call result")) },
@@ -285,17 +349,17 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
     return Ok(void)
 }
 
-fn value_index(b: Win64Body, id: u32) -> i64 {
+fn result_index(values: DomainVec[u32], id: u32) -> i64 {
     let i = u32_to_i64(id)
-    if i < b.values.len() && b.values.index_get(i) != CBPIR_NONE {
-        return u32_to_i64(b.values.index_get(i))
+    if i < values.len() && values.index_get(i) != CBPIR_NONE {
+        return u32_to_i64(values.index_get(i))
     }
     return i
 }
 
 fn value(b: Win64Body, id: u32) -> Result[Win64Slot, DirectError] {
     if id == CBPIR_NONE { return home(b.cur, id, 0) }
-    return instruction(b, value_index(b, id))
+    return instruction(b, result_index(b.values, id))
 }
 
 fn block(b: Win64Body, id: u32) -> Result[Win64Slot, DirectError] {
@@ -458,8 +522,8 @@ fn float_binary(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slo
     let v = xmm_1()
     if x.size != y.size { return Err(DirectError.Fallback("mixed float widths")) }
     let wide = x.size == 8
-    c.movsd_load(u, sp, x.off)
-    c.movsd_load(v, sp, y.off)
+    load_xmm(c, u, x)
+    load_xmm(c, v, y)
     if op == CBPIR_OP_ADD { if wide { c.addsd(u, v) } else { c.addss(u, v) } }
     else if op == CBPIR_OP_SUB { if wide { c.subsd(u, v) } else { c.subss(u, v) } }
     else if op == CBPIR_OP_MUL { if wide { c.mulsd(u, v) } else { c.mulss(u, v) } }
@@ -483,7 +547,7 @@ fn float_binary(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slo
         c.store_mem(a, sp, dst.off, 1)
         return Ok(void)
     }
-    c.movsd_store(u, sp, dst.off)
+    store_xmm(c, u, dst)
     return Ok(void)
 }
 
@@ -517,7 +581,7 @@ fn win64_emit_return(b: Win64Body, v: Win64Slot) -> Result[void, DirectError] {
     let a = reg_rax()
     match b.ret.ret_loc {
         X64RetLoc.Gpr(r) => { load(c, r, v) },
-        X64RetLoc.Xmm(r) => { c.movsd_load(r, sp, v.off) },
+        X64RetLoc.Xmm(r) => { load_xmm(c, r, v) },
         X64RetLoc.Sret(_) => {
             c.load_mem(a, sp, b.hidden, 8, false)
             copy_bytes(c, a, 0, sp, v.off, v.size)
@@ -540,7 +604,7 @@ fn local_index(b: Win64Body, id: u32, param: bool) -> i64 {
 }
 
 fn place_address(b: Win64Body, id: u32, dst: Win64Slot) -> Result[Win64Slot, DirectError] {
-    let idx = value_index(b, id)
+    let idx = result_index(b.values, id)
     if idx >= b.homes.len() { return Err(DirectError.InvalidCbpir("address operand")) }
     let ins = b.cur.inst_row(u32_to_i64(b.pod.insts_start) + idx)?
     let op = ins.opcode
@@ -556,7 +620,7 @@ fn place_address(b: Win64Body, id: u32, dst: Win64Slot) -> Result[Win64Slot, Dir
     } else if op == CBPIR_OP_DEREF || op == CBPIR_OP_LOAD {
         load(c, a, value(b, ins.op0)?)
     } else if op == CBPIR_OP_FIELD {
-        let base = value_index(b, ins.op0)
+        let base = result_index(b.values, ins.op0)
         if base >= b.homes.len() { return Err(DirectError.InvalidCbpir("field base")) }
         let tid = b.homes.index_get(base).tid
         let t = b.cur.type_row(tid)?
@@ -589,7 +653,7 @@ fn emit_index(b: Win64Body, ins: CbpirInst, dst: Win64Slot, address: bool) -> Re
     let array_address = address && op == CBPIR_OP_ARRAY_GET
     let v = if array_address {
         let _ = place_address(b, base, dst)?
-        b.homes.index_get(value_index(b, base))
+        b.homes.index_get(result_index(b.values, base))
     } else { value(b, base)? }
     let t = cur.type_row(v.tid)?
     let text = cur.is_text(v.tid)
@@ -776,11 +840,11 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
                 c.alu_rr(ALU_XOR, a, reg_rcx(), 64)
                 c.store_mem(a, sp, dst.off, dst.size)
             } else if cur.is_float(v.tid) {
-                c.movsd_load(u, sp, v.off)
+                load_xmm(c, u, v)
                 if cur.is_float(dst.tid) {
                     if v.size < dst.size { c.cvtss2sd(u, u) }
                     if v.size > dst.size { c.cvtsd2ss(u, u) }
-                    c.movsd_store(u, sp, dst.off)
+                    store_xmm(c, u, dst)
                 } else {
                     if !dst.signed || dst.size > 8 { return Err(DirectError.Fallback("float to unsigned or wide")) }
                     if v.size == 8 { c.cvttsd2si(a, u) } else { c.cvttss2si(a, u) }
@@ -790,7 +854,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
                 if v.size > 8 || (!v.signed && v.size == 8) { return Err(DirectError.Fallback("wide integer to float")) }
                 load(c, a, v)
                 if dst.size == 8 { c.cvtsi2sd(u, a) } else { c.cvtsi2ss(u, a) }
-                c.movsd_store(u, sp, dst.off)
+                store_xmm(c, u, dst)
             }
             return Ok(dst)
         }
@@ -1074,6 +1138,12 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         c.bind_label(end)
     } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR {
         let f = cur.func_row(u32_to_i64(ins.op0))?
+        if op == CBPIR_OP_FN_ADDR {
+            let ty = cur.type_row(dst.tid)?
+            if is_c_fn_ptr(ty) && (needs_c_thunk(cur, f)?) {
+                return Err(DirectError.Fallback("Win64 C callback requires a Kova ABI thunk"))
+            }
+        }
         c.lea_rip_sym(a, b.unit.intern_sym(link_name(cur, f)?), 0)
         c.store_mem(a, sp, dst.off, 8)
         if op == CBPIR_OP_CLOSURE {
@@ -1189,11 +1259,27 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
     let mut outgoing: i64 = 32
     for i in 0..n {
         let ins = cur.inst_row(u32_to_i64(pod.insts_start) + i)?
-        if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED || ins.opcode == CBPIR_OP_INVOKE {
-            let bytes = (2 + u32_to_i64(ins.op1)) * 8
-            if bytes > outgoing { outgoing = bytes }
+        if ins.result_id != CBPIR_NONE {
+            let id = u32_to_i64(ins.result_id)
+            if id > n + 1 { return Err(DirectError.Fallback("sparse result ids")) }
+            while values.len() <= id { values.push(CBPIR_NONE) }
+            values.index_set(id, i64_to_u32(i))
         }
-        values.push(CBPIR_NONE)
+    }
+    for i in 0..n {
+        let ins = cur.inst_row(u32_to_i64(pod.insts_start) + i)?
+        if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED || ins.opcode == CBPIR_OP_INVOKE {
+            // Allow for sret and a closure environment before the explicit args.
+            let mut slots: i64 = 2
+            for j in 0..u32_to_i64(ins.op1) {
+                let id = cur.extra_at(u32_to_i64(ins.op0) + j)?
+                let idx = result_index(values, id)
+                if idx >= n { return Err(DirectError.InvalidCbpir("call argument out of bounds")) }
+                let arg = cur.inst_row(u32_to_i64(pod.insts_start) + idx)?
+                slots += if cur.is_text(arg.type_id) { WIN64_TEXT_SLOTS } else { 1 }
+            }
+            if slots * 8 > outgoing { outgoing = slots * 8 }
+        }
     }
     let hidden = align_up(outgoing, 16)
     let mut off = hidden + (if ret.has_sret { 16 } else { 0 })
@@ -1206,12 +1292,6 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
     }
     for i in 0..n {
         let ins = cur.inst_row(u32_to_i64(pod.insts_start) + i)?
-        if ins.result_id != CBPIR_NONE {
-            let id = u32_to_i64(ins.result_id)
-            if id > n + 1 { return Err(DirectError.Fallback("sparse result ids")) }
-            while values.len() <= id { values.push(CBPIR_NONE) }
-            values.index_set(id, i64_to_u32(i))
-        }
         let v = home(cur, ins.type_id, off)?
         homes.push(v)
         off += if cur.is_text(v.tid) { WIN64_TEXT_HOME_BYTES } else { align_up(v.size, 16) }
@@ -1244,8 +1324,46 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
     return Ok(void)
 }
 
-// A trait receiver arrives boxed. On Win64 each argument retains its
-// positional slot, so unbox just self and tail-call with the original stack.
+// A boxed text receiver occupies one slot at the trait boundary. Move the
+// trailing arguments past the expanded receiver before reusing their registers.
+fn text_vtable_method(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, name: String,
+                      target: u32, plan: X64CallPlan, first: i64, receiver: X64Reg) -> Result[u32, DirectError] {
+    let mut c = X64CodeBuf.with_capacity(128)?
+    defer c.destroy()
+    c.base_offset = unit.text.len()
+    let sym = unit.intern_sym(name)
+    let frame = x64_emit_prologue(c, DirectAbi.Win64, sym, plan.outgoing_stack_bytes - 32,
+                                  0, 0, unit.intern_sym("__chkstk"))?
+    defer frame.destroy()
+    let mut slot = first + 1
+    for i in 1..plan.param_locs.len() {
+        let loc = plan.param_locs.index_get(i)
+        if let X64ArgLoc.Void = loc { continue }
+        let field = cur.field_row(u32_to_i64(f.params_start) + i)?
+        let count = if cur.is_text(field.type_id) { WIN64_TEXT_SLOTS } else { 1 }
+        for j in 0..count {
+            let dst = (slot + WIN64_TEXT_SLOTS - 1) * 8
+            if slot >= 4 {
+                copy_bytes(c, reg_rsp(), dst, reg_rbp(), 16 + slot * 8, 8)
+            } else if cur.is_float(field.type_id) {
+                let xmm = x64_arg_xmm(DirectAbi.Win64, slot) ?? { return Err(DirectError.Encode("Win64 thunk XMM")) }
+                let arg = home(cur, field.type_id, dst)?
+                store_xmm(c, xmm, arg)
+            } else {
+                let r = x64_arg_gpr(DirectAbi.Win64, slot) ?? { return Err(DirectError.Encode("Win64 thunk GPR")) }
+                c.store_mem(r, reg_rsp(), dst, 8)
+            }
+            slot += 1
+        }
+    }
+    c.mov_rr64(reg_r10(), receiver)
+    transfer_text(c, first, reg_r10(), 0, false)
+    c.call_sym(target)
+    finish(unit, c, frame, name, false)?
+    return Ok(sym)
+}
+
+// Single-slot receivers can tail-call with the original stack.
 fn vtable_method(cur: CbpirCursor, unit: ObjUnit, id: u32, name: String) -> Result[u32, DirectError] {
     if id == CBPIR_NONE { return Ok(CBPIR_NONE) }
     let f = cur.func_row(u32_to_i64(id))?
@@ -1261,6 +1379,7 @@ fn vtable_method(cur: CbpirCursor, unit: ObjUnit, id: u32, name: String) -> Resu
     defer c.destroy()
     c.base_offset = unit.text.len()
     match plan.param_locs.index_get(0) {
+        X64ArgLoc.Win64Text(first) => { return text_vtable_method(cur, unit, f, name, target, plan, first, receiver) },
         X64ArgLoc.Gpr(r) => { c.load_mem(r, receiver, 0, v.size, v.signed) },
         X64ArgLoc.Xmm(r) => {
             if v.size == 4 { c.movss_load(r, receiver, 0) }
