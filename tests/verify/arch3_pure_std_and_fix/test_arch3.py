@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -213,6 +214,27 @@ fn first(items: []Item) -> Item {
             self.assertIn("--allow-semantic", self.kova("fix", "--apply", first, second))
             self.assertIn(b"let mut n = n;", first.read_bytes())
             self.assertEqual(second.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX mode bits")
+    def test_modes_survive_apply_and_failed_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            modes = {root / "readable.kova": 0o644, root / "executable.kova": 0o755}
+            original = "pub fn add(n: i64) -> i64 { n = n + 1; return n }\n"
+            for path, mode in modes.items():
+                path.write_text(original, encoding="utf-8", newline="\n")
+                path.chmod(mode)
+            bad = root / "uncertain.kova"
+            bad.write_text("pub fn local() -> i64 { let n = 0; n = 1; return n }\n",
+                           encoding="utf-8", newline="\n")
+            self.kova("fix", "--apply", *modes, bad, status=1)
+            for path, mode in modes.items():
+                self.assertEqual(path.read_bytes(), original.encode("utf-8"))
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+            self.kova("fix", "--apply", *modes)
+            for path, mode in modes.items():
+                self.assertIn(b"let mut n = n;", path.read_bytes())
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
 
     def test_apply_rolls_back_batch_with_uncertain_local_edit(self):
         with tempfile.TemporaryDirectory() as directory:
