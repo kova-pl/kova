@@ -67,7 +67,7 @@ class Arch2Tests(unittest.TestCase):
 
     def test_cleanup_metadata(self):
         self.run_suite("metadata", "test_metadata", "test_rebind", "test_contradictions",
-                       "test_missing_guard", "test_copied_guard", "test_call_rebind",
+                       "test_missing_guard", "test_copied_guard", "test_result_guard", "test_call_rebind",
                        "test_early_call_operand")
 
     def run_cleanup(self, name):
