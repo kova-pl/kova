@@ -105,7 +105,7 @@ import stage1.verify.verify_obs_conflict.{
 import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
 import stage1.verify.semantic_hir.{proof_collect, proof_collect_file, proof_expression, proof_symbol}
 import std.crypto.{blake3_hex}
-import std.fmt.{fmt_i64, fmt_u64}
+import std.fmt.{fmt_i64}
 import std.mem.buffer.{buffer_slice}
 import std.process.{Cmd, env_get}
 import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, ends_with, find_byte_offset, starts_with, trim}
@@ -1126,87 +1126,6 @@ fn replay_is_scalar_type(ty: String) -> bool {
         ty == "bool"
 }
 
-fn replay_parse_dec_u64(s: String) -> Option[u64] {
-    let n = byte_len(s)
-    if n == 0 { return None }
-    let max_u64: u64 = 18446744073709551615
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(s, i)
-        if c < 48 || c > 57 { return None }
-        let ud: u64 = builtin.lossy_to[u64](c - 48)
-        if acc > (max_u64 - ud) / 10 { return None }
-        acc = acc * 10 + ud
-        i += 1
-    }
-    return Some(acc)
-}
-
-fn replay_format_literal(ty: String, raw_val: String) -> Option[String] {
-    let v = trim(raw_val)
-    if v == "" { return None }
-    if ty == "bool" {
-        if v == "true" || v == "false" { return Some(v) }
-        return None
-    }
-    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
-        let Some(uval) = replay_parse_dec_u64(v) else { return None }
-        if ty == "u8" && uval > 255 { return None }
-        if ty == "u16" && uval > 65535 { return None }
-        if ty == "u32" && uval > 4294967295 { return None }
-        return Some(fmt_u64(uval))
-    }
-    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" {
-        let neg = byte_at(v, 0) == 45
-        let mag_str = if neg { byte_slice(v, 1, byte_len(v)) } else { v }
-        let Some(mag) = replay_parse_dec_u64(mag_str) else { return None }
-        if ty == "i8" {
-            if neg {
-                if mag > 128 { return None }
-                if mag == 128 { return Some("builtin.lossy_to[i8](-128)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 127 { return None }
-            return Some(fmt_u64(mag))
-        }
-        if ty == "i16" {
-            if neg {
-                if mag > 32768 { return None }
-                if mag == 32768 { return Some("builtin.lossy_to[i16](-32768)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 32767 { return None }
-            return Some(fmt_u64(mag))
-        }
-        if ty == "i32" {
-            if neg {
-                if mag > 2147483648 { return None }
-                if mag == 2147483648 { return Some("builtin.lossy_to[i32](-2147483648)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 2147483647 { return None }
-            return Some(fmt_u64(mag))
-        }
-        // i64 / isize
-        if neg {
-            if mag > 9223372036854775808 { return None }
-            if mag == 9223372036854775808 {
-                if ty == "isize" { return Some("builtin.lossy_to[isize](-9223372036854775807 - 1)") }
-                return Some("(-9223372036854775807 - 1)")
-            }
-            if mag == 0 { return Some("0") }
-            return Some("-" + fmt_u64(mag))
-        }
-        if mag > 9223372036854775807 { return None }
-        return Some(fmt_u64(mag))
-    }
-    return None
-}
-
 fn replay_is_ident_char(c: i64) -> bool {
     return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
 }
@@ -1592,56 +1511,14 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             }
             ci += 1
         }
-        // Validate all target inputs are scalar, present, and strictly valid concrete literals.
-        let mut can_replay = true
-        let mut skip_reason = ""
-        let arg_decls = DomainVec[String].with_capacity(tgt.inputs.len())
-        let arg_names = DomainVec[String].with_capacity(tgt.inputs.len())
-        let mut ini: i64 = 0
-        while ini < tgt.inputs.len() {
-            let inp = tgt.inputs.index_get(ini)
-            ini += 1
-            if !replay_is_scalar_type(inp.kova_type) {
-                can_replay = false
-                skip_reason = "parameter `" + inp.name + "` has non-scalar type `" + inp.kova_type + "`"
-                break
-            }
-            let mut found_val = ""
-            let mut found = false
-            ci = 0
-            while ci < r.counterexample.len() {
-                let b = r.counterexample.index_get(ci)
-                if b.name == inp.name && b.kind == "param" {
-                    found_val = b.value
-                    found = true
-                    break
-                }
-                ci += 1
-            }
-            if !found {
-                can_replay = false
-                skip_reason = "counterexample missing concrete value for parameter `" + inp.name + "`"
-                break
-            }
-            let Some(lit_expr) = replay_format_literal(inp.kova_type, found_val) else {
-                can_replay = false
-                skip_reason = "counterexample value for parameter `" + inp.name + "` is not a valid concrete `" + inp.kova_type + "` literal"
-                break
-            }
-            let vname = "__rp_" + fmt_i64(ini)
-            arg_decls.push("    let " + vname + ": " + inp.kova_type + " = " + lit_expr + "\n")
-            arg_names.push(vname)
-        }
-        if !can_replay {
-            arg_decls.destroy()
-            arg_names.destroy()
+        if !r.arguments_ready {
             r.replay = TargetReplayReport {
                 status: "skipped_unreplayable",
                 model_divergence: false,
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: skip_reason
+                detail: "missing or invalid typed input, or collection exceeds replay bound"
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1649,8 +1526,6 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
         }
         let sut_src_res = driver_tool_read(r.file)
         if let Err(rerr) = sut_src_res {
-            arg_decls.destroy()
-            arg_names.destroy()
             r.replay = TargetReplayReport {
                 status: "replay_error",
                 model_divergence: false,
@@ -1671,21 +1546,8 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
         let harness_path = host_path_join(replay_dir, "replay_harness.kova")
         let bin_path = host_path_join(replay_dir, bin_name)
         let (sut_rewritten_base, renamed_main, line_delta) = replay_rewrite_sut_source(sut_raw)
-        let mut invoke_body = ""
-        let mut ai: i64 = 0
-        while ai < arg_decls.len() {
-            invoke_body = invoke_body + arg_decls.index_get(ai)
-            ai += 1
-        }
-        let mut call_args = ""
-        ai = 0
-        while ai < arg_names.len() {
-            if ai > 0 { call_args = call_args + ", " }
-            call_args = call_args + arg_names.index_get(ai)
-            ai += 1
-        }
-        arg_decls.destroy()
-        arg_names.destroy()
+        let invoke_body = r.argument_decls
+        let call_args = r.call_args
         let call_fn = if r.fn_name == "main" && renamed_main { "__kova_replay_sut_main" } else { r.fn_name }
         let ret_is_scalar = replay_is_scalar_type(tgt.ret_type)
         // Expose a `pub` wrapper inside `replay_sut` so even private (non-`pub`) target functions can be replayed!

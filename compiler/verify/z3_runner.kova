@@ -510,6 +510,34 @@ fn z3_inject_step_constraint(value_smt2: String, step_sym: String, k: i64) -> St
 
 pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                    params: DomainVec[SmtParamInfo], timeout_ms: i64) -> Z3RunResult {
+    return z3_run_with_witness(solver, smt2, need_model, params, timeout_ms, "", false)
+}
+
+// Lexicographic optimization on the original assertion prefix preserves
+// entry conditions and the negated goal. Prefer smaller magnitudes, then
+// nonnegative values. Lengths precede array selects in declaration order.
+fn shrink_query(smt: String, definitions: String, params: DomainVec[SmtParamInfo]) -> String {
+    let pos = find_byte_offset(smt, "(check-sat)", 0) ?? { return smt }
+    let mut query = byte_slice(smt, 0, pos) + definitions
+    for p in params {
+        if p.kind == "result" || p.bits <= 0 { continue }
+        let sym = p.smt_name
+        if p.is_bool {
+            query = query + "(minimize (ite " + sym + " (_ bv1 1) (_ bv0 1)))\n"
+        } else if p.signed {
+            let neg = "(bvslt " + sym + " (_ bv0 " + fmt_i64(p.bits) + "))"
+            query = query + "(minimize (ite " + neg + " (bvneg " + sym + ") " + sym + "))\n" +
+                "(minimize (ite " + neg + " (_ bv1 1) (_ bv0 1)))\n"
+        } else {
+            query = query + "(minimize " + sym + ")\n"
+        }
+    }
+    return query + byte_slice(smt, pos, smt.len())
+}
+
+pub fn z3_run_with_witness(solver: String, smt2: String, need_model: bool,
+                           params: DomainVec[SmtParamInfo], timeout_ms: i64,
+                           definitions: String, shrink: bool) -> Z3RunResult {
     let deadline = VcDeadline.new(timeout_ms)
     let ce = DomainVec[CounterexampleBinding].with_capacity(4)
     let (code, stdout_s, stderr_s, timed_out) = z3_exec_stdin(solver, smt2, deadline) catch err {
@@ -621,11 +649,12 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
         }
         let mut model_err = ""
         if need_model && params.len() > 0 {
+            if shrink { query_base = shrink_query(query_base, definitions, params) }
             let query_smt2 = smt_append_model_query(query_base, params)
             if let Ok((c2, model_out, e2, to2)) = z3_exec_stdin(solver, query_smt2, deadline) {
                 if to2 {
                     model_err = "counterexample model extraction timed out"
-                } else if c2 != 0 || z3_has_error_expr(model_out) || z3_has_error_expr(e2) {
+                } else if c2 != 0 || z3_first_verdict_token(model_out) != "sat" || z3_has_error_expr(model_out) || z3_has_error_expr(e2) {
                     let mdetail = if trim(e2) != "" { trim(e2) } else { z3_truncate_raw(model_out) }
                     model_err = "counterexample model extraction failed: " + mdetail
                 } else {

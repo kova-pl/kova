@@ -113,6 +113,26 @@ fn bump(x: i32) -> i32 { return x + 1 }
         self.assertIn("contradictory_premise", str(bad["results"]))
         self.assertEqual(json.loads(path.read_bytes())["functions"], [])
 
+    def test_aggregate_replay(self):
+        report = self.verify("""
+struct Point { x: i32, y: bool }
+enum Color { Red(i32), Blue }
+@requires(xs.len() >= 1)
+@ensures(result == 42)
+fn wrong(p: Point, c: Color, v: Option[i32], a: [2]i32, xs: []i32) -> i32 {
+    return xs[0]
+}
+""", "--replay-counterexamples", code=10)
+        goal = next(r for r in report["results"] if r["status"] == "failed")
+        self.assertEqual(goal["replay"]["status"], "confirmed")
+        model = {b["name"]: b["value"] for b in goal["counterexample"]}
+        self.assertEqual(model["xs.len"], "1")
+        self.assertEqual(model["xs[0]"], "0")
+        self.assertEqual(model["a[1]"], "0")
+        self.assertEqual(model["p.x"], "0")
+        self.assertEqual(model["v.is_some"], "false")
+        self.assertEqual(model["c.Red.0"], "0")
+
     def test_deadline(self):
         self.install("""case "$(cat)" in
   *product*) sleep 0.09; echo unknown ;;
