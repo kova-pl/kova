@@ -231,6 +231,35 @@ static keel_coro_frame_hdr_t *receive(keel_task_ctx_t *ctx, void *p, void *out) 
     return wait;
 }
 
+static keel_coro_frame_hdr_t *exhaust_then_receive(keel_task_ctx_t *ctx, void *p, void *out) {
+    int32_t slept;
+    for (int i = 0; i < 128; ++i)
+        assert(!keel_sl_sleep_init(ctx, 0, &slept) && slept == 0);
+    return receive(ctx, p, out);
+}
+
+static void test_budget_wake(void) {
+    keel_sl_sched_t *s = keel_sl_sched_create(1, 1);
+    race r = {.ch = keel_mpmc_chan_create(1), .value = -1};
+    keel_cancel_init(&r.cancel, NULL, 0);
+    uint64_t before = keel_execution_stats().budget_yields;
+    uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
+    assert(s && r.ch && keel_sl_sched_spawn_frame(s, exhaust_then_receive, &r, NULL) == 0);
+    while (!atomic_load(&r.armed)) {
+        assert(keel_monotonic_now_ns() < limit);
+        sched_yield();
+    }
+    // Complete on this thread before the worker's first trampoline poll.
+    keel_wait_status_t status;
+    assert(keel_mpmc_chan_try_send_status(r.ch, 42, &status) && status == KEEL_WAIT_OK);
+    atomic_store(&r.release, true);
+    assert(keel_sl_sched_wait_idle(s, limit));
+    assert(keel_execution_stats().budget_yields == before + 1);
+    assert(r.resumes == 1 && r.drops == 1 && r.status == KEEL_WAIT_OK && r.value == 42);
+    keel_sl_sched_destroy(s);
+    keel_mpmc_chan_destroy(r.ch);
+}
+
 static void *cancel(void *p) {
     keel_cancel_trigger(p);
     return NULL;
@@ -288,6 +317,7 @@ int main(void) {
     test_arena();
     test_pool();
     test_local();
+    test_budget_wake();
     test_cancel();
     return 0;
 }
