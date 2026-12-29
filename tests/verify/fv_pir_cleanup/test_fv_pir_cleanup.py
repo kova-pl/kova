@@ -10,10 +10,10 @@ import unittest
 import z3 as z
 
 if __package__:
-    from .cbpir import AUX, Module, Structured
+    from .cbpir import AUX, Frame, Module, Structured
     from .model import K, MUTANTS, OPS, Machine
 else:
-    from cbpir import AUX, Module, Structured
+    from cbpir import AUX, Frame, Module, Structured
     from model import K, MUTANTS, OPS, Machine
 
 HERE = Path(__file__).resolve().parent
@@ -124,6 +124,22 @@ class CompilerTests(unittest.TestCase):
                           if ins.op == 19 and ins.flags & AUX}
                 self.assertEqual(visited, guards, (opt, name))
 
+
+    def test_frame(self):
+        paths = [
+            ["unstarted"],
+            ["init x", "suspend", "cancel"],
+            ["init x", "suspend", "resume", "init y", "suspend", "cancel"],
+            ["init x", "suspend", "resume", "init y", "suspend", "resume", "init z", "return"],
+        ]
+        for opt, module in self.modules.items():
+            for count, path in enumerate(paths):
+                with self.subTest(opt=opt, resumes=count):
+                    frame = Frame(module)
+                    for step in range(1, count + 1):
+                        frame.resume(step)
+                    frame.destroy()
+                    self.assertEqual(frame.edges, expected(self.machine, path, range(1, count + 1)))
 
     def test_reserved_field_store(self):
         # The bootstrap binary predates the fix. Run the checkout's verifier

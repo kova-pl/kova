@@ -256,3 +256,145 @@ class Structured:
             self.edges.append(("dead", item.place, item.number))
         else:
             raise AssertionError(f"unsupported structured instruction {ins}")
+
+
+# Frozen stackless ABI in pir_coro_frame.kova.
+RESUME, DESTROY, POINT, STATE, FLAGS, MASK = 0, 1, 4, 6, 7, 9
+COMPLETED = 16
+
+
+class Frame:
+    """Execute the split pods as SSA, retaining only frame memory across calls.
+
+    Use a successful allocation, null context/out pointer and a scheduler that
+    returns a child for each yield. No uninitialized frame field defaults to 0.
+    """
+
+    def __init__(self, module):
+        self.module = module
+        self.fields = {}
+        self.edges = []
+        self.runtime = []
+        self.pointer = object()
+        require(self.execute("frame$sl_init", (0, 0)) is self.pointer, "frame allocation")
+        require(self.fields[RESUME] == "frame$sl_resume" and
+                self.fields[DESTROY] == "frame$sl_destroy", "frame dispatch")
+        require(self.fields[STATE] == self.fields[MASK] == 0, "unstarted frame")
+
+    def call(self, fn, args):
+        name, flags = self.module.fn[fn]
+        if name == "Item.drop":
+            require(not flags & MAY_SUSPEND, name)
+            item, = args
+            require(self.runtime[-1] == "cleanup_enter", "drop outside cleanup")
+            require(not self.fields[MASK] & (1 << (item.number - 1)), "drop before mask clear")
+            self.edges.append(("drop", item.place, item.number))
+        elif name == "keel_task_frame_alloc":
+            return self.pointer
+        elif name == "keel_sl_yield_init":
+            return 1
+        elif name == "keel_task_frame_free":
+            require(args[1] is self.pointer, name)
+            self.runtime.append("free")
+        elif name in ("keel_sl_cleanup_claim", "keel_sl_cleanup_enter",
+                      "keel_sl_cleanup_leave", "keel_sl_cleanup_finish"):
+            self.runtime.append(name.removeprefix("keel_sl_"))
+        else:
+            raise AssertionError(name)
+
+    def execute(self, name, params):
+        pod = self.module.pods[name]
+        bid = pod.entry
+        values = {}
+        scratch = {}
+        seen = set()
+        while bid not in seen:
+            seen.add(bid)
+            block = pod.blocks[bid]
+            require(block.tail == NONE and not block.cleanups, block)
+            for i in block.roots:
+                ins = pod.inst[i]
+                op, a, b, c = ins.op, ins.a, ins.b, ins.c
+                if op == 2:  # PARAM
+                    val = params[a]
+                elif op == 3:
+                    val = self.module.const[a]
+                elif op == 48:  # SIZEOF affects only the stubbed allocator
+                    val = 256
+                elif op == 23:
+                    val = ("scratch", i)
+                elif op == 92:
+                    val = self.module.fn[a][0]
+                elif op in (24, 46):  # CAST, BITCAST
+                    val = values[a]
+                elif op == 44:
+                    field = pod.inst[a]
+                    require(field.op == 71 and values[field.a] is self.pointer, field)
+                    val = ("frame", field.b)
+                elif op == 6:  # STORE
+                    area, index = values[a]
+                    dest = self.fields if area == "frame" else scratch
+                    dest[index] = values[b]
+                    continue
+                elif op == 5:
+                    val = scratch[values[a][1]]
+                elif op == 71:  # FIELD
+                    base = values[a]
+                    if base is self.pointer:
+                        require(b in self.fields, f"uninitialized frame field {b} in {name}")
+                        val = self.fields[b]
+                    else:
+                        require(isinstance(base, Item) and b == 0, ins)
+                        val = base.number
+                elif op == 15:
+                    # One construction can be spilled to multiple frame fields.
+                    # Preserve object identity through every STORE and FIELD.
+                    source, = self.module.args(ins)
+                    number = values[source]
+                    require(1 <= number <= 3, number)
+                    val = Item(number, "xyz"[number - 1])
+                    self.edges.append(("store", val.place, number))
+                elif op == 7:
+                    val = values[a] + values[b]
+                elif op == 28:
+                    val = values[a] != values[b]
+                elif op == 32:
+                    val = values[a] & values[b]
+                elif op == 33:
+                    val = values[a] | values[b]
+                elif op in (13, 26):
+                    val = self.call(c, [values[v] for v in self.module.args(ins)])
+                elif op == 20:
+                    return values[a]
+                elif op == 14:  # SWITCH: default, (constant ID, block ID)*
+                    default, *cases = self.module.args(ins)
+                    targets = {self.module.const[k]: v for k, v in zip(cases[::2], cases[1::2], strict=True)}
+                    bid = targets.get(values[c], default)
+                    break
+                elif op == 19:
+                    bid = b if values[a] else c
+                    break
+                elif op == 18:
+                    bid = a
+                    break
+                else:
+                    raise AssertionError(f"unsupported frame instruction {ins}")
+                values[i] = val
+            else:
+                raise AssertionError(f"unterminated {name} block {bid}")
+        raise AssertionError(f"unexpected cycle in {name}")
+
+    def resume(self, step):
+        status = self.execute(self.fields[RESUME], (self.pointer, 0))
+        if step <= 2:
+            require(status == 2 and self.fields[POINT] == self.fields[STATE] == step, "yield")
+            require(self.fields[MASK] == (1 << step) - 1, "suspended cleanup mask")
+            require(not self.runtime, "cleanup before cancellation")
+        else:
+            require(status == 0 and self.fields[FLAGS] & COMPLETED, "completion")
+
+    def destroy(self):
+        self.execute(self.fields[DESTROY], (self.pointer, 0))
+        require(self.fields[MASK] == 0 and self.fields[STATE] == NONE, "unfinished frame")
+        require(self.runtime == ["cleanup_claim", "cleanup_enter", "cleanup_leave",
+                                 "cleanup_finish", "free"], self.runtime)
