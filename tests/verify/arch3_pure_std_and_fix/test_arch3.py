@@ -133,3 +133,25 @@ fn first(items: []Item) -> Item {
             "    return items[0].clone()",
             ".clone()",
         )
+
+    def test_apply_rolls_back_batch_with_uncertain_local_edit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            first = root / "convert.kova"
+            second = root / "local.kova"
+            first.write_text(
+                "pub fn narrow(n: i64) -> u8 { return builtin.to[u8](n) }\n",
+                encoding="utf-8", newline="\n",
+            )
+            second.write_text(
+                "pub fn local() -> i64 {\n    let n = 0\n    n = 1\n    return n\n}\n",
+                encoding="utf-8", newline="\n",
+            )
+            original = (first.read_bytes(), second.read_bytes())
+            edits = json.loads(self.kova("fix", "--json", first, second))
+            self.assertEqual(
+                [(Path(e["file"]), e["code"], e["applicability"]) for e in edits],
+                [(first, "E0202", "MachineApplicable"), (second, "E0203", "MaybeIncorrect")],
+            )
+            self.kova("fix", "--apply", first, second, status=1)
+            self.assertEqual((first.read_bytes(), second.read_bytes()), original)
