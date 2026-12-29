@@ -1,0 +1,92 @@
+package fv_handles
+
+// At operation boundaries free includes the intrusive list and unused
+// backing slots. Usable capacity excludes permanently retired slots.
+pub struct Pool {
+    pub live: i64,
+    pub free: i64,
+    pub usable: i64
+}
+
+@requires(usable >= 1 && usable <= 2147483647)
+@requires(live > 0 && live <= usable && free == usable - live && gen > 0)
+@ensures(result.live >= 0 && result.free >= 0 && result.live + result.free == result.usable)
+@ensures(result.live == live - 1)
+@ensures(gen == 4294967295 || (result.usable == usable && result.free == free + 1))
+@ensures(gen != 4294967295 || (result.usable == usable - 1 && result.free == free))
+pub fn pool_release(live: i64, free: i64, usable: i64, gen: u32) -> Pool {
+    let next = bump(gen)
+    let retire = if next == 0 { 1 } else { 0 }
+    return Pool { live: live - 1, free: free + 1 - retire, usable: usable - retire }
+}
+
+// After any necessary backing growth, prefer a recycled slot. Otherwise
+// advance slot_count and charge one previously uninitialized slot.
+@requires(usable >= 1 && usable <= 2147483647 && live >= 0 && live < usable)
+@requires(list >= 0 && list <= usable - live && unused == usable - live - list)
+@ensures(result.live == live + 1 && result.free >= 0 && result.live + result.free == usable)
+pub fn pool_acquire(live: i64, list: i64, unused: i64, usable: i64) -> Pool {
+    let left = if list > 0 { (list - 1) + unused } else { unused - 1 }
+    return Pool { live: live + 1, free: left, usable: usable }
+}
+
+// Shared ObjectPool.bump_and_recycle and SlotMap.bump policy. Only a
+// nonzero successor can return to the free list.
+@requires(gen > 0)
+@ensures((result == 0) == (gen == 4294967295))
+@ensures(result == 0 || result > gen)
+pub fn bump(gen: u32) -> u32 {
+    return if gen == 4294967295 { 0 } else { gen + 1 }
+}
+
+// Same pool and index, even after the occupied bit is set again. Any
+// previously issued generation remains stale, not just the last one.
+@requires(stale > 0 && stale <= gen)
+@ensures(!result)
+pub fn pool_accepts_old(gen: u32, stale: u32) -> bool {
+    let reused = bump(gen)
+    return reused != 0 && reused == stale
+}
+
+@requires(stale > 0 && stale <= gen && dense >= 0 && dense < 4294967296)
+@ensures(result == -1)
+pub fn slot_resolve_old(gen: u32, stale: u32, dense: i64) -> i64 {
+    let raw = bump(gen)
+    let entry = if raw == 0 { 0 } else { dense + 1 }
+    if entry == 0 || raw == 0 || raw != stale { return -1 }
+    return entry - 1
+}
+
+// owners.push(slot) and occupied[slot] = length + 1. For any old
+// owner the new cell cannot alias it, since the chosen slot was vacant.
+@requires(length >= 0 && length < occupied.len() && occupied.len() <= 4294967296)
+@requires(slot >= 0 && slot < occupied.len() && occupied[slot] == 0)
+@requires(pos >= 0 && pos <= length)
+@requires(old_owner >= 0 && old_owner < occupied.len())
+@requires(pos == length || occupied[old_owner] == pos + 1)
+@ensures(result >= 0 && result <= length && result == pos)
+pub fn slot_insert_inverse(length: i64, occupied: []i64, slot: i64, pos: i64, old_owner: i64) -> i64 {
+    let owner = if pos == length { slot } else { old_owner }
+    let entry = if owner == slot { length + 1 } else { occupied[owner] }
+    return entry - 1
+}
+
+// Pointwise inverse proof. Pick any dense position in the shorter vector.
+// Its previous owner is either unchanged or the old last owner. Read the
+// corresponding sparse cell after both writes (repair, then clear).
+@requires(owners.len() >= 2 && owners.len() <= occupied.len())
+@requires(hole >= 0 && hole < owners.len() && pos >= 0 && pos < owners.len() - 1)
+@requires(owners[hole] >= 0 && owners[hole] < occupied.len() && occupied[owners[hole]] == hole + 1)
+@requires(owners[pos] >= 0 && owners[pos] < occupied.len() && occupied[owners[pos]] == pos + 1)
+@requires(owners[owners.len() - 1] >= 0 && owners[owners.len() - 1] < occupied.len())
+@requires(occupied[owners[owners.len() - 1]] == owners.len())
+@ensures(result >= 0 && result < owners.len() - 1 && result == pos)
+pub fn slot_inverse(owners: []i64, occupied: []i64, hole: i64, pos: i64) -> i64 {
+    let last = owners.len() - 1
+    let removed = owners[hole]
+    let moved = owners[last]
+    let owner = if pos == hole { moved } else { owners[pos] }
+    if owner == removed { return -1 }
+    let entry = if hole < last && owner == moved { hole + 1 } else { occupied[owner] }
+    return entry - 1
+}
