@@ -7,6 +7,13 @@ import subprocess
 import tempfile
 import unittest
 
+import z3 as z
+
+if __package__:
+    from .model import K, MUTANTS, OPS, Machine
+else:
+    from model import K, MUTANTS, OPS, Machine
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / ("kova.exe" if os.name == "nt" else "kova"))).resolve()
@@ -23,6 +30,36 @@ def invoke(tmp, *args, **settings):
     if result.returncode:
         tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
         raise AssertionError("\n".join(tail))
+
+
+class BoundedTests(unittest.TestCase):
+    def test_all_prefixes(self):
+        self.assertGreaterEqual(K, 8)
+        m = Machine()
+        result = m.solver.check(m.violation())
+        self.assertEqual(result, z.unsat, m.trace(m.solver.model()) if result == z.sat
+                         else m.solver.reason_unknown())
+
+    def test_mutants(self):
+        clean = Machine()
+        for fault, property_name in MUTANTS.items():
+            with self.subTest(fault=fault):
+                m = Machine(mutant=fault)
+                # Ask for the shortest completed witness. The action sequence
+                # itself is unconstrained, including the fault's trigger.
+                for length in range(1, K + 1):
+                    suffix = [a == OPS.index("idle") for a in m.actions[length:]]
+                    result = m.solver.check(m.done, m.violation(property_name), *suffix)
+                    self.assertNotEqual(result, z.unknown, m.solver.reason_unknown())
+                    if result == z.sat:
+                        break
+                self.assertEqual(result, z.sat)
+                witness = m.trace(m.solver.model())
+                names = [step[0] for step in witness]
+                self.assertNotEqual(witness, clean.replay(names))
+                self.assertEqual(clean.solver.check(clean.path(names), clean.violation()), z.unsat)
+                if os.environ.get("FV_TRACE"):
+                    print(f"{fault} ({property_name}) SAT {witness}")
 
 
 class CompilerTests(unittest.TestCase):
