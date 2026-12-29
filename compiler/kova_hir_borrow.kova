@@ -211,6 +211,8 @@ struct BorrowState {
     closure_depth: i64,
     local_closure_depth: DomainVec[i64],
     cfg_param_mut_views: DomainVec[HirLoan],
+    frame_calls: DomainVec[ExprId],
+    frame_unsafe: bool,
     // Container-pushed borrow escape provenance (KOV-1822).
     container_escape_holder: DomainVec[LocalId],
     container_escape_owner: DomainVec[LocalId],
@@ -364,6 +366,8 @@ impl BorrowState {
             closure_depth: 0,
             local_closure_depth: cdepths,
             cfg_param_mut_views: DomainVec[HirLoan].with_capacity(4),
+            frame_calls: DomainVec[ExprId].new(),
+            frame_unsafe: false,
             container_escape_holder: DomainVec[LocalId].with_capacity(4),
             container_escape_owner: DomainVec[LocalId].with_capacity(4)
         }
@@ -421,6 +425,7 @@ impl BorrowState {
         self.suspend_param_cb.destroy()
         self.local_closure_depth.destroy()
         self.cfg_param_mut_views.destroy()
+        self.frame_calls.destroy()
         self.container_escape_holder.destroy()
         self.container_escape_owner.destroy()
     }
@@ -7395,6 +7400,86 @@ fn vec_rebases_source(hir: TypedHir, e: HirExpr) -> bool {
         hir.pool.sym_text(owner.pkg_sym) == pkg
 }
 
+// Frame only values whose storage is the place itself. A nominal owner
+// (even @unique) is not a proof about addresses reachable through it.
+fn frame_value_type(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 12 || tid == HIR_NONE { return false }
+    if hir_type_is_scalar_non_borrow_b(hir, tid) { return true }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_ARRAY { return hir_type_is_scalar_non_borrow_b(hir, row.first) }
+    if row.kind != HIR_TY_STRUCT || hir_i64(row.def_id) >= hir.types.len() || hir.pool.is_unique(tid) { return false }
+    let td = hir.types.index_get(hir_i64(row.def_id))
+    if td.is_imported || td.type_param_len != 0 { return false }
+    for i in 0..hir_i64(td.field_len) {
+        if !frame_value_type(hir, hir.fields.index_get(hir_i64(td.field_start) + i).type_id, depth + 1) { return false }
+    }
+    return true
+}
+
+// Restrict the snapshot to direct, non-escaping places. Only the exact
+// argument projections checked here are valid, and only for this call.
+fn record_frame_call(hir: TypedHir, bs: BorrowState, id: ExprId, e: HirExpr) -> void {
+    if (e.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD | HIR_EFLAG_CALL_LOCAL_UNSAFE)) != 0 ||
+       hir_i64(e.data0) >= hir.funcs.len() || e.data2 == 0 || bs.frame_unsafe { return }
+    let target = hir.funcs.index_get(hir_i64(e.data0))
+    if target.is_extern || target.is_imported || target.param_len != e.data2 ||
+       (target.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 { return }
+    let mut writes = false
+    for i in 0..hir_i64(e.data2) {
+        let pm = hir.params.index_get(hir_i64(target.param_start) + i)
+        if pm.is_mut || hir.pool.type_row(pm.type_id).kind == HIR_TY_SLICE_MUT { writes = true }
+    }
+    if !writes || !frame_value_type(hir, target.ret_type, 0) { return }
+    let steps = DomainVec[HirPlaceStep].new()
+    defer steps.destroy()
+    let places = DomainVec[LoanedPlace].new()
+    defer places.destroy()
+    let mut view_root = HIR_NONE
+    for i in 0..hir_i64(e.data2) {
+        let pm = hir.params.index_get(hir_i64(target.param_start) + i)
+        let arg_id = hir.extra_u32.index_get(hir_i64(e.data1) + i)
+        if hir_i64(arg_id) >= hir.exprs.len() || pm.is_move { return }
+        let arg = hir.exprs.index_get(hir_i64(arg_id))
+        let slice = hir.pool.type_row(pm.type_id).kind == HIR_TY_SLICE_MUT
+        if !pm.is_mut && !slice {
+            // No nested writes during reservation, or live view aliases.
+            if !hir_type_is_scalar_non_borrow_b(hir, pm.type_id) ||
+               (arg.kind != HIR_EXPR_LOCAL && arg.kind != HIR_EXPR_INT && arg.kind != HIR_EXPR_BOOL) { return }
+            continue
+        }
+        if call_arg_access(hir, bs, e, i, arg_id, arg, call_receiver_is_mut_self(hir, e)) != CALL_EXCLUSIVE { return }
+        let start = steps.len()
+        let root = extract_slice_place_path(hir, arg_id, steps)
+        if hir_i64(root) >= hir.locals.len() || bs.slot(root) < 0 { return }
+        let loc = hir.locals.index_get(hir_i64(root))
+        if loc.is_tls_ref || loc.loan_owner_local != HIR_NONE || loc.field_proj_id != HIR_NONE { return }
+        if slice {
+            // Do not infer independence from distinct slice descriptors.
+            let row = hir.pool.type_row(loc.type_id)
+            if !loc.is_param || row.kind != HIR_TY_SLICE_MUT || !hir_type_is_scalar_non_borrow_b(hir, row.first) ||
+               (view_root != HIR_NONE && view_root != root) { return }
+            view_root = root
+            if arg.kind != HIR_EXPR_LOCAL {
+                if arg.kind != HIR_EXPR_INDEX || steps.len() != start + 1 { return }
+                let step = steps.index_get(start)
+                if step.kind != PROJ_SUBSLICE || !step.has_start || !step.has_end ||
+                   step.start_idx < 0 || step.end_idx < step.start_idx || (arg.data3 & hir_u32(builtin.to[i64](AST_FLAG_INCLUSIVE))) != 0 { return }
+            }
+        } else {
+            if !frame_value_type(hir, loc.type_id, 0) { return }
+            for j in start..steps.len() {
+                if steps.index_get(j).kind != PROJ_FIELD { return }
+            }
+        }
+        let place = LoanedPlace { text_source: false, root_id: root, step_start: start, step_len: steps.len() - start }
+        for other in places {
+            if loaned_places_overlap(hir, bs, place, other, steps) { return }
+        }
+        places.push(place)
+    }
+    bs.frame_calls.push(id)
+}
+
 fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_start: i64, a_len: i64) -> void {
     if a_len < 2 && e.kind != HIR_EXPR_INDIRECT_CALL { return }
     let caller = borrow_body_fn_id(hir, bs)
@@ -9686,6 +9771,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             }
         }
         check_call_exclusive_loans(hir, bs, e, a_start, a_len)
+        record_frame_call(hir, bs, expr_id, e)
         // Offload lends the invocation arena even for an opaque callback.
         // Use the lifted allocation effect when the callback is a literal.
         if bs.invocation_mem != HIR_NONE && type_contains_borrow(hir, e.type_id, 0) &&
@@ -9966,6 +10052,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
     }
 
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+        if e.kind == HIR_EXPR_UNSAFE { bs.frame_unsafe = true }
         return borrow_check_block(hir, bs, e.data0)
     }
 
@@ -11734,6 +11821,13 @@ fn hir_run_borrow_pass_for_target(input: TypedHir, target: HirTargetLayout) -> T
 
         // Run `hir_facts.lifetime_flow.check_live_loans` over the packed CSR body CFG!
         validate_live_loans(hir, bs, f.span)
+        if !bs.frame_unsafe && !body.may_suspend && bs.suspend_blocks.len() == 0 && hir.error_count() == 0 {
+            for id in bs.frame_calls {
+                let call = hir.exprs.index_get(hir_i64(id))
+                let key = "$borrow_frame_v1$" + hir_fmt_u32(body.fn_id) + "/" + hir_fmt_u32(id)
+                let _ = hir.attributes.insert(key, hir_fmt_u32(call.data0) + "/" + hir_fmt_u32(call.data1))
+            }
+        }
 
         body.drop_start = drop_start
         body.drop_len = hir_u32(hir.drops.len()) - drop_start

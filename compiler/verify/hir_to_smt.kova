@@ -41,7 +41,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{
     SmtParamInfo, SmtScript, SmtType,
     smt_and, smt_array_map_and, smt_array_map_not, smt_array_map_or,
-    smt_array_sort, smt_bv_from_lit, smt_bv_i64, smt_bv_u64,
+    smt_array_sort, smt_slice_frame, smt_slice_view, smt_bv_from_lit, smt_bv_i64, smt_bv_u64,
     smt_bv64_range_guard, smt_quantify_bv64,
     smt_cast_bv, smt_const_array, smt_conversion_fits, smt_safe_rem, smt_default_scalar, smt_exists_bv64_range,
     smt_forall_bv64_range, smt_implies, smt_ite,
@@ -381,6 +381,7 @@ struct VerifyCtx {
     root_fn_id: u32,
     entry_measure: DomainVec[String],
     evaluating_measure: bool,
+    frame_depth: i64,
     bounded_step_sym: String,
     cur_file_path: String,
     cur_param_line: i64,
@@ -2870,7 +2871,53 @@ fn loop_rank(mut ctx: VerifyCtx, st: SymState, sid: u32, guard: String,
     return ctx
 }
 
-fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
+fn frame_place_key(hir: TypedHir, id: ExprId) -> String {
+    if hir_i64(id) >= hir.exprs.len() { return "" }
+    let e = hir.exprs.index_get(hir_i64(id))
+    if e.kind == HIR_EXPR_LOCAL { return local_key(e.data0) }
+    if e.kind == HIR_EXPR_FIELD {
+        let base = frame_place_key(hir, e.data0)
+        if base != "" { return field_key(base, hir.pool.sym_text(e.data1)) }
+    }
+    return ""
+}
+
+struct FrameSlot {
+    key: String,
+    param: u32,
+    lo: String,
+    hi: String,
+}
+
+// A framed inline call computes the exact post-state of each exclusive
+// argument. No assertion about the addresses of different roots is needed.
+fn apply_frame(mut ctx: VerifyCtx, mut caller: SymState, post: SymState,
+               slots: DomainVec[FrameSlot]) -> VerifyCtx {
+    for slot in slots {
+        let Some(value) = post.get(local_key(slot.param)) else { return ctx.fail_unsupported("missing frame output") }
+        if slot.lo != "" {
+            let Some(prior) = caller.get(slot.key) else { return ctx.fail_unsupported("missing frame input") }
+            let sort = smt_array_sort(prior.ty.elem_bits, prior.ty.elem_is_bool)
+            let (array, nc) = ctx.bind_ssa("frame", sort, smt_slice_frame(prior.expr, value.expr, slot.lo, slot.hi))
+            ctx = nc
+            let mut updated = prior
+            updated.expr = array
+            ctx = assign_sym_val_guarded(ctx, mut caller, slot.key, updated, "frame")
+        } else {
+            let mut bound = value
+            if value.prefix != "" {
+                let (tmp, nc) = ctx.fresh_name("frame_value")
+                ctx = nc
+                copy_aggregate_fields_between(caller, tmp, post, value.prefix)
+                bound = rebase_sym_val_prefix(value, value.prefix, tmp)
+            }
+            ctx = assign_sym_val_guarded(ctx, mut caller, slot.key, bound, "frame")
+        }
+    }
+    return ctx
+}
+
+fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, callee_id: u32,
                     astart: i64, alen: i64) -> (SymVal, VerifyCtx) {
     if callee_id == HIR_NONE || hir_i64(callee_id) >= ctx.hir.funcs.len() {
         return (sym_void(), ctx.fail_unsupported("unresolved function call"))
@@ -2887,33 +2934,56 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
     if !is_modular_rec && ctx.inline_depth >= 6 {
         return (sym_void(), ctx.fail_unsupported("deeply nested call to `" + cname + "` exceeds inline limit"))
     }
-    // Reject inlining calls that mutate caller state via `mut` / `[]mut` / `&mut` / `*mut` parameters.
-    let mut chk_pi: i64 = 0
-    while chk_pi < hir_i64(callee.param_len) {
-        let pm = ctx.hir.params.index_get(hir_i64(callee.param_start) + chk_pi)
-        let prow = ctx.hir.pool.type_row(pm.type_id)
-        if pm.is_mut || prow.kind == HIR_TY_SLICE_MUT || prow.kind == HIR_TY_PTR_MUT ||
-           (prow.kind == HIR_TY_REF && prow.second != 0) {
-            return (sym_void(), ctx.fail_unsupported("inlining call to `" + cname + "` with mutable slice/reference parameter is not yet supported"))
-        }
-        chk_pi += 1
-    }
+    let slots = DomainVec[FrameSlot].new()
+    defer slots.destroy()
     let arg_vals = DomainVec[SymVal].with_capacity(alen)
     defer arg_vals.destroy()
-    let mut ai: i64 = 0
-    while ai < alen {
+    if alen != hir_i64(callee.param_len) { return (sym_void(), ctx.fail_unsupported("call arity mismatch")) }
+    for ai in 0..alen {
         let arg_eid = ctx.hir.extra_u32.index_get(astart + ai)
-        if arg_eid != HIR_NONE && hir_i64(arg_eid) < ctx.hir.exprs.len() {
-            let ae = ctx.hir.exprs.index_get(hir_i64(arg_eid))
-            if (ae.flags & HIR_EFLAG_MUT_ARG) != 0 {
-                return (sym_void(), ctx.fail_unsupported("inlining call to `" + cname + "` with `mut` argument is not yet supported"))
+        if hir_i64(arg_eid) >= ctx.hir.exprs.len() { return (sym_void(), ctx.fail_unsupported("missing argument")) }
+        let ae = ctx.hir.exprs.index_get(hir_i64(arg_eid))
+        let pm = ctx.hir.params.index_get(hir_i64(callee.param_start) + ai)
+        let prow = ctx.hir.pool.type_row(pm.type_id)
+        let mut input = arg_eid
+        let mut lo = ""
+        let mut hi = ""
+        if pm.is_mut || prow.kind == HIR_TY_SLICE_MUT || prow.kind == HIR_TY_PTR_MUT ||
+           (prow.kind == HIR_TY_REF && prow.second != 0) || (ae.flags & HIR_EFLAG_MUT_ARG) != 0 {
+            let caller = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
+            let fact = "$borrow_frame_v1$" + fmt_i64(hir_i64(caller)) + "/" + fmt_i64(hir_i64(site))
+            if is_modular_rec || ctx.in_contract_eval || ctx.in_ghost_eval ||
+               (ctx.hir.attributes.get(fact) ?? "") != fmt_i64(hir_i64(callee_id)) + "/" + fmt_i64(astart) {
+                return (sym_void(), ctx.fail_unsupported("no exclusive borrow frame for `" + cname + "`"))
             }
+            if ae.kind == HIR_EXPR_INDEX && (ae.flags & HIR_EFLAG_SUBSLICE) != 0 {
+                input = ae.data0
+                lo = smt_zero(64)
+                if ae.data1 != HIR_NONE {
+                    let (lv, nl) = eval_expr(ctx, mut caller_st, ae.data1)
+                    ctx = nl
+                    lo = smt_cast_bv(lv.expr, lv.ty.bits, lv.ty.signed, false, 64, false)
+                }
+                let (hv, nh) = eval_expr(ctx, mut caller_st, ae.data2)
+                ctx = nh
+                hi = smt_cast_bv(hv.expr, hv.ty.bits, hv.ty.signed, false, 64, false)
+            }
+            let key = frame_place_key(ctx.hir, input)
+            if key == "" { return (sym_void(), ctx.fail_unsupported("unresolved frame projection")) }
+            slots.push(FrameSlot { key: key, param: pm.local_id, lo: lo, hi: hi })
         }
-        let (av, nc) = eval_expr(ctx, mut caller_st, arg_eid)
+        let (mut av, nc) = eval_expr(ctx, mut caller_st, input)
         ctx = nc
         if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if lo != "" {
+            let safe = smt_and("(bvule " + lo + " " + hi + ")", "(bvule " + hi + " " + av.len_expr + ")")
+            ctx.add_vc("frame_bounds", "safety", "exclusive subrange must fit its owner", ae.span,
+                smt_implies(caller_st.active(), safe))
+            ctx.script.uses_ext_arrays = true
+            av.expr = smt_slice_view(av.expr, lo)
+            av.len_expr = "(bvsub " + hi + " " + lo + ")"
+        }
         arg_vals.push(av)
-        ai += 1
     }
 
     let mut callee_st = SymState.new()
@@ -3099,18 +3169,22 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
     }
 
     ctx.inline_depth += 1
+    if slots.len() > 0 { ctx.frame_depth += 1 }
     ctx.call_stack.push(callee_id)
     let body = ctx.hir.bodies.index_get(hir_i64(callee.body_id))
     let (bval, end_st, nc) = eval_block(ctx, callee_st.clone_state(), body.root_block)
     ctx = nc
     let _ = ctx.call_stack.pop()
     ctx.inline_depth -= 1
+    if slots.len() > 0 { ctx.frame_depth -= 1 }
     ctx.has_self_override = saved_self_ov
     ctx.has_param_result = saved_res_ov
     ctx.in_ghost_eval = saved_ghost_eval
     ctx.has_entry_state = saved_entry_st
     ctx.in_old_eval = saved_in_old
     defer end_st.destroy()
+    if ctx.unsupported != "" { return (sym_void(), ctx) }
+    ctx = apply_frame(ctx, mut caller_st, end_st, slots)
     if ctx.unsupported != "" { return (sym_void(), ctx) }
     caller_st.aborted = smt_or(caller_st.aborted, smt_and(caller_st.active(), end_st.aborted))
 
@@ -3765,6 +3839,9 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         end_st.destroy()
         return (bv, ctx)
     }
+    if e.kind == HIR_EXPR_UNSAFE && ctx.frame_depth > 0 {
+        return (sym_void(), ctx.fail_unsupported("unsafe code invalidates exclusive borrow frame"))
+    }
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE {
         let (bv, end_st, nc) = eval_block(ctx, st.clone_state(), e.data0)
         ctx = nc
@@ -3780,7 +3857,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         if sc_handled { return (sc_val, nsc) }
         let (handled, gval, ng) = eval_ghost_or_axiom_call(nsc, mut st, e)
         if handled { return (gval, ng) }
-        return eval_inline_call(ng, mut st, e.data0, hir_i64(e.data1), hir_i64(e.data2))
+        return eval_inline_call(ng, mut st, expr_id, e.data0, hir_i64(e.data1), hir_i64(e.data2))
     }
     return (sym_void(), ctx.fail_unsupported("unsupported HIR expression kind " + fmt_i64(builtin.to[i64](e.kind))))
 }
@@ -3882,6 +3959,18 @@ fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, mut out: ModifiedLo
                 } else if target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX {
                     out.complete = false
                 }
+            }
+        }
+        // A mutating call is also a write at the inductive loop head.
+        if ex.kind != HIR_EXPR_STRUCT_LIT && (ex.flags & HIR_EFLAG_BUILTIN) == 0 && hir_i64(ex.data0) < hir.funcs.len() {
+            let target = hir.funcs.index_get(hir_i64(ex.data0))
+            for pi in 0..hir_i64(target.param_len) {
+                let pm = hir.params.index_get(hir_i64(target.param_start) + pi)
+                if !pm.is_mut && hir.pool.type_row(pm.type_id).kind != HIR_TY_SLICE_MUT { continue }
+                if pi >= alen { out.complete = false; continue }
+                let id = hir.extra_u32.index_get(astart + pi)
+                let root = place_root_local(hir, id)
+                if root == HIR_NONE { out.complete = false } else { push_unique_local(out.ids, root) }
             }
         }
         let mut ai: i64 = 0
@@ -4394,6 +4483,9 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
         let (iv, nc) = eval_expr(ctx, mut st, s.data1)
         ctx = nc
         if ctx.unsupported != "" { return (st, ctx) }
+        if ctx.hir.pool.type_row(iv.hir_tid).kind == HIR_TY_SLICE_MUT {
+            return (st, ctx.fail_unsupported("mutable slice aliases require view provenance"))
+        }
         // Handle `let Pat = init else { else_blk }` soundly!
         if s.data3 != HIR_NONE {
             let mut match_st = st.clone_state()
@@ -4472,6 +4564,9 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
             new_val = comp
         }
         if lhs_e.kind == HIR_EXPR_LOCAL {
+            if ctx.hir.pool.type_row(lhs_e.type_id).kind == HIR_TY_SLICE_MUT {
+                return (st, ctx.fail_unsupported("mutable slice rebinding invalidates frame provenance"))
+            }
             let lk = local_key(lhs_e.data0)
             let loc = ctx.hir.locals.index_get(hir_i64(lhs_e.data0))
             let lname = ctx.hir.pool.sym_text(loc.name_sym)
@@ -5630,6 +5725,7 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
         root_fn_id: fn_id,
         entry_measure: DomainVec[String].with_capacity(2),
         evaluating_measure: false,
+        frame_depth: 0,
         bounded_step_sym: "",
         cur_file_path: file_path,
         cur_param_line: builtin.to[i64](f.span.line),
