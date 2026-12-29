@@ -9948,12 +9948,30 @@ fn finish_bindings(hir: TypedHir, mut bs: BorrowState, mark: i64, result: ExprId
     return bs
 }
 
-fn check_deferred_exit(hir: TypedHir, mut bs: BorrowState, sid: u32, known_error: bool) -> BorrowState {
+const EXIT_KNOWN_SUCCESS: u8 = 0
+const EXIT_KNOWN_ERROR: u8 = 1
+const EXIT_UNKNOWN: u8 = 2
+
+fn return_outcome(hir: TypedHir, value: ExprId) -> u8 {
+    if value == HIR_NONE { return EXIT_KNOWN_SUCCESS }
+    let e = hir.exprs.index_get(hir_i64(value))
+    if e.type_id == HIR_NONE || hir.pool.is_error_or_unknown(e.type_id) { return EXIT_UNKNOWN }
+    if hir.pool.type_row(e.type_id).kind != HIR_TY_RES { return EXIT_KNOWN_SUCCESS }
+    if e.kind == HIR_EXPR_ENUM_CTOR {
+        let tag = hir.pool.sym_text(e.data0)
+        if str_eq(tag, "Err") { return EXIT_KNOWN_ERROR }
+        if str_eq(tag, "Ok") { return EXIT_KNOWN_SUCCESS }
+    }
+    return EXIT_UNKNOWN
+}
+
+fn check_deferred_exit(hir: TypedHir, mut bs: BorrowState, sid: u32, outcome: u8) -> BorrowState {
     // The same cleanup expression can be visited on several exit edges.
     let mark = bs.tail_loans.len()
     defer discard_tail_loans(bs.tail_loans, mark)
     let st = hir.stmts.index_get(hir_i64(sid))
-    if st.kind == HIR_STMT_ERRDEFER && !known_error {
+    if st.kind == HIR_STMT_ERRDEFER && outcome == EXIT_KNOWN_SUCCESS { return bs }
+    if st.kind == HIR_STMT_ERRDEFER && outcome == EXIT_UNKNOWN {
         let before = clone_own_states(bs.own_states)
         let links = clone_owner_links(bs.manager_links)
         defer before.destroy()
@@ -9983,7 +10001,7 @@ fn check_deferred_exit(hir: TypedHir, mut bs: BorrowState, sid: u32, known_error
 // Defers in the same block run in LIFO order before any of its locals die.
 // Restore the lexical stack for siblings, keeping the CFG events on this path.
 fn unwind_jump(hir: TypedHir, mut bs: BorrowState, local_mark: i64, defer_mark: i64,
-               span: AstSpan, known_error: bool) -> BorrowState {
+               span: AstSpan, outcome: u8) -> BorrowState {
     let pending = DomainVec[DeferredExit].with_capacity(bs.active_defers.len() - defer_mark)
     defer pending.destroy()
     let mut i = bs.active_locals.len()
@@ -9993,7 +10011,7 @@ fn unwind_jump(hir: TypedHir, mut bs: BorrowState, local_mark: i64, defer_mark: 
             if i <= action.local_mark + action.declared.len() {
                 pending.push(action)
                 let _ = bs.active_defers.pop()
-                bs = check_deferred_exit(hir, bs, action.stmt, known_error)
+                bs = check_deferred_exit(hir, bs, action.stmt, outcome)
                 continue
             }
         }
@@ -10016,7 +10034,7 @@ fn unwind_try_error(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     let mut failure = bs
     let _ = failure.emit_cfg_event(empty_lifetime_event())
     if bs.active_defers.len() == 0 {
-        let _ = unwind_jump(hir, failure, 0, 0, span, true)
+        let _ = unwind_jump(hir, failure, 0, 0, span, EXIT_KNOWN_ERROR)
         return
     }
     failure.own_states = clone_own_states(bs.own_states)
@@ -10026,7 +10044,7 @@ fn unwind_try_error(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     // Like CFG events, loop definitions belong to their issue sites.
     // Replay must revisit cleanup on later iterations, even though its
     // outgoing ownership never reaches the success continuation.
-    let _ = unwind_jump(hir, failure, 0, 0, span, true)
+    let _ = unwind_jump(hir, failure, 0, 0, span, EXIT_KNOWN_ERROR)
     failure.assignments.destroy()
     failure.local_init_expr.destroy()
     failure.manager_links.destroy()
@@ -10527,7 +10545,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs = borrow_check_expr(hir, bs, val_e, true)
                 check_return_borrow_escape(hir, bs, val_e, st.span)
             }
-            if !bs.diverged { bs = unwind_jump(hir, bs, 0, 0, st.span, false) }
+            if !bs.diverged {
+                bs = unwind_jump(hir, bs, 0, 0, st.span, return_outcome(hir, val_e))
+            }
             bs.diverged = true
             returned = true
             break
@@ -10535,7 +10555,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
                 let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
-                bs = unwind_jump(hir, bs, ctx.local_mark, ctx.defer_mark, st.span, false)
+                bs = unwind_jump(hir, bs, ctx.local_mark, ctx.defer_mark, st.span, EXIT_KNOWN_SUCCESS)
                 bs_record_loop_break(bs)
             }
             bs.diverged = true
@@ -10545,7 +10565,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
                 let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
-                bs = unwind_jump(hir, bs, ctx.local_mark, ctx.defer_mark, st.span, false)
+                bs = unwind_jump(hir, bs, ctx.local_mark, ctx.defer_mark, st.span, EXIT_KNOWN_SUCCESS)
                 bs_record_loop_continue(bs)
             }
             bs.diverged = true
@@ -10811,7 +10831,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
     while bs.active_defers.len() > defer_mark {
         let action = bs.active_defers.index_get(bs.active_defers.len() - 1)
         let _ = bs.active_defers.pop()
-        if !returned && !bs.diverged { bs = check_deferred_exit(hir, bs, action.stmt, false) }
+        if !returned && !bs.diverged {
+            let outcome = if blk.scope_depth <= 1 { return_outcome(hir, blk.tail_expr) } else { EXIT_KNOWN_SUCCESS }
+            bs = check_deferred_exit(hir, bs, action.stmt, outcome)
+        }
     }
     if !returned && !bs.diverged {
         if result_holder >= 0 {

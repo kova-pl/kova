@@ -175,9 +175,14 @@ fn main() -> i64 {{ return 0 }}
 """, expected)
 
     def test_errdefer_bypass(self):
-        for cleanup, expected in [("errdefer", ("E0712",)), ("defer", ())]:
-            with self.subTest(cleanup=cleanup):
-                self.check_program(f"""fn probe() -> Result[i64, i64] {{
+        for cleanup, result, expected in [
+            ("errdefer", "Ok(0)", ("E0712",)),
+            ("errdefer", "Err(1)", ()),
+            ("errdefer", "input", ("E0712",)),
+            ("defer", "Ok(0)", ()),
+        ]:
+            with self.subTest(cleanup=cleanup, result=result):
+                self.check_program(f"""fn probe(input: Result[i64, i64]) -> Result[i64, i64] {{
     let outer: [2]i64 = [3, 4]
     let mut v = outer[..]
     defer {{ let _ = v[0] }}
@@ -185,7 +190,7 @@ fn main() -> i64 {{ return 0 }}
         let inner: [2]i64 = [1, 2]
         v = inner[..]
         {cleanup} {{ v = outer[..] }}
-        return Ok(0)
+        return {result}
     }}
 }}
 fn main() -> i64 {{ return 0 }}
