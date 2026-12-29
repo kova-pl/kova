@@ -20,8 +20,17 @@ class BootstrapSourceModesTest(unittest.TestCase):
         self.assertIn("return BuildManifest { lint: None,", source)
         self.assertEqual(source.replace(" lint: None,", "", 1),
                          (ROOT / workspace).read_text(encoding="utf-8"))
-        for name in ("compiler/kova_s1.kova", "runtime/atomic.kova", "std/bytes/bytes.kova"):
+        for name in ("compiler/kova_s1.kova", "runtime/atomic.kova"):
             self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
+        for name, original, adapted in (
+            ("std/bytes/bytes.kova", b"fn eq(self, other: []u8)", b"fn eq_slice(self, other: []u8)"),
+            ("std/fs/mem/mem.kova", b".name.eq(name.as_bytes())", b".name.eq_slice(name.as_bytes())"),
+            ("std/compress/lz4.kova", b"out.eq(expected)", b"out.eq_slice(expected)"),
+        ):
+            expected = (ROOT / name).read_bytes()
+            if operator_equality:
+                expected = expected.replace(original, adapted)
+            self.assertEqual((staged / name).read_bytes(), expected, name)
         self.assertTrue((staged / "rt/atomic.kova").is_file())
         self.assertTrue((staged / "stage1/kova_s1.kova").is_file())
         self.assertTrue(any((staged / "std/bits").glob("*.kova")))
