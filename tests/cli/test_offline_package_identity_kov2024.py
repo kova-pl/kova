@@ -200,6 +200,18 @@ class OfflinePackageIdentity(unittest.TestCase):
         src.write_text("package std.contracts\npub fn forall_range() -> i64 { return 1 }\n")
         assert "E0925" in cli(tmp_path, "check", str(src), ok=False)
 
+    def test_standalone_library_filename_differs_from_package(self):
+        producer, consumer = self.workspace(), self.workspace()
+        (producer / "impl.kova").write_text(
+            "package library\npub fn answer() -> i64 { return 42 }\n", encoding="utf-8")
+        header = cli(producer, "check", "--emit-bmeta", "impl.kova")
+        (consumer / "library.bmeta").write_text(header, encoding="utf-8")
+        cli(producer, "build", "impl.kova", "--emit-obj", "-o", str(consumer / "library.o"))
+        (consumer / "main.kova").write_text(
+            "package app\nimport library\nfn main() -> i64 { return library.answer() - 42 }\n",
+            encoding="utf-8")
+        cli(consumer, "run", "main.kova", "--link-lib=library.o")
+
     def test_offline_metadata_object(self):
         tmp_path = self.workspace()
         producer, consumer, other = [tmp_path / p for p in ("producer", "consumer", "other")]
