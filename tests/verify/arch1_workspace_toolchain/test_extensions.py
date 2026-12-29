@@ -19,6 +19,20 @@ class ExtensionTests(KovaCase):
         self.write("extensions/widget/mod.kova", 'Mod { name: "x/widget" }\n')
         self.invoke(KOVA, "run", "app", expect=42)
 
+    def test_locked_extension_uses_dotted_package_name(self):
+        self.write("app/mod.kova", """Mod {
+    name: "app", version: "0.1.0",
+    deps: { widget: { package: "x/widget", path: "../extensions/widget" } }
+}
+""")
+        self.write("app/src/main.kova", "package app\nimport x.widget\nfn main() -> i64 { return answer() }\n")
+        self.write("extensions/widget/mod.kova", 'Mod { name: "x/widget", version: "0.1.0" }\n')
+        self.write("extensions/widget/widget.kova", "package x.widget\npub fn answer() -> i64 { return 42 }\n")
+        self.invoke(KOVA, "fetch", "app")
+        self.assertTrue((self.root / "app/kova.lock").is_file())
+        self.invoke(KOVA, "check", "app")
+        self.invoke(KOVA, "run", "app", expect=42)
+
     def test_ordinary_dependency_still_requires_manifest(self):
         self.write("app/mod.kova", 'Mod { name: "app", deps: { widget: { path: "../widget" } } }\n')
         self.write("app/src/main.kova", "package app\nimport widget\nfn main() -> i64 { return answer() }\n")
