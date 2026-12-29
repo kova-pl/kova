@@ -655,6 +655,11 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let hdr = cbpir_validate_blob(cbpir_bytes)?
+    // The erased axiom kernel has no runtime object. Even an empty Mach-O
+    // contributes section-local symbols to a relocatable link.
+    if !is_entry_pkg && pkg_name == "std.contracts.axioms" {
+        return Ok((DomainVec[CguObjectHandle].new(), 0, 0))
+    }
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
     let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(cbpir_bytes))
@@ -3347,6 +3352,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         if !vec_contains_u32(graph.user_pkg_ids, pid) || qbuild_is_sysroot_pkg(db, pid) { continue }
         let rec = db.pkgs.index_get(qdb_i64(pid))
         let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
+        if pid != graph.entry_pkg_id && rec.pkg_name == "std.contracts.axioms" { continue }
         let pkg_rep = rep.pkgs.index_get(qdb_i64(pid))
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
         let is_entry = pid == graph.entry_pkg_id
@@ -4440,6 +4446,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_hir_entries = 0
         qdb_cfg.max_memory_bytes = 0
     }
+    let emit_llvm = driver_has_option(plan, "--emit-llvm")
+    let check_bundle = wasm_layered && plan.command == "check" && !emit_llvm && !inspect && !metadata
+    let llvm_only = plan.command == "build" && emit_llvm && !emit_obj
+    let need_objects = check_bundle || (plan.command == "build" && !llvm_only) || plan.command == "run" || is_test_cmd
+    // Object collection consumes every package artifact after DAG execution.
+    // The daemon LRU must not evict early dependencies from this one-shot build.
+    if need_objects {
+        qdb_cfg.max_artifact_entries = 0
+        qdb_cfg.max_memory_bytes = 0
+    }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
     let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots) catch err_msg { return qbuild_err(err_msg) }
     if !str_eq(graph.trusted_pure_ffi_csv, "") {
@@ -4534,10 +4550,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
 
-    let emit_llvm = driver_has_option(plan, "--emit-llvm")
-    let check_bundle = wasm_layered && plan.command == "check" && !emit_llvm && !inspect && !metadata
-    let llvm_only = plan.command == "build" && emit_llvm && !emit_obj
-    let need_objects = check_bundle || (plan.command == "build" && !llvm_only) || plan.command == "run" || is_test_cmd
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }

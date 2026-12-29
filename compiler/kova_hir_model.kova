@@ -1638,6 +1638,29 @@ pub fn hir_mangle_fn_link(pkg_name: String, full_name: String, is_extern: bool, 
     return base
 }
 
+// Only fold the resolved standard scalar implementation. User-defined
+// PartialEq/PartialOrd calls must retain their own semantics.
+pub fn hir_scalar_comparison(hir: TypedHir, e: HirExpr, eq_op: i64) -> HirExpr {
+    if (e.flags & HIR_EFLAG_COMPARISON) == 0 ||
+       (e.kind != HIR_EXPR_MATCH && e.kind != HIR_EXPR_METHOD_CALL) { return e }
+    let ordered = e.kind == HIR_EXPR_MATCH
+    let call = if ordered { hir.exprs.index_get(hir_i64(e.data0)) } else { e }
+    if call.kind != HIR_EXPR_METHOD_CALL || (call.flags & HIR_EFLAG_TRAIT_METHOD) != 0 ||
+       call.data2 != 2 || hir_i64(call.data0) >= hir.funcs.len() { return e }
+    let target = hir.funcs.index_get(hir_i64(call.data0))
+    if !target.is_imported || target.is_generic || target.is_extern { return e }
+    let lhs = hir.extra_u32.index_get(hir_i64(call.data1))
+    let rhs = hir.extra_u32.index_get(hir_i64(call.data1) + 1)
+    let ty = hir.exprs.index_get(hir_i64(lhs)).type_id
+    let kind = hir.pool.type_row(ty).kind
+    if !hir.pool.is_numeric(ty) && kind != HIR_TY_CHAR && (ordered || (kind != HIR_TY_BOOL && kind != HIR_TY_STRING)) { return e }
+    let method = if ordered { ".partial_cmp" } else { ".eq" }
+    let link = hir_mangle_fn_link("std.cmp", hir.pool.canonical_type_key(ty) + method, false, true, false)
+    if hir.pool.sym_text(target.link_sym) != link { return e }
+    return HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: e.type_id, span: e.span,
+        data0: if ordered { e.data3 } else { hir_u32(eq_op) }, data1: lhs, data2: rhs, data3: 0 }
+}
+
 pub const HIR_CONST_I64_MAX: i64 = 9223372036854775807
 pub const HIR_CONST_I64_MIN: i64 = -9223372036854775807 - 1
 

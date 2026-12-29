@@ -13,7 +13,7 @@ import stage1.kova_hir_model.{
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
     HIR_CONTRACT_TRUSTED_PREMISE,
     HIR_EFF_GHOST, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_MUT_ARG,
-    HIR_EFLAG_SUBSLICE, HIR_EFLAG_COMPARISON, HIR_EFLAG_TRAIT_METHOD, hir_mangle_fn_link,
+    HIR_EFLAG_SUBSLICE, hir_scalar_comparison,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR,
     HIR_EXPR_FIELD, HIR_EXPR_FLOAT, HIR_EXPR_FN_REF, HIR_EXPR_GHOST, HIR_EXPR_GLOBAL, HIR_EXPR_IF, HIR_EXPR_INDEX,
@@ -1086,8 +1086,10 @@ fn merge_states(mut ctx: VerifyCtx, cond: String, then_st: SymState, else_st: Sy
     let (cnt_s, n2b) = if cnt_e == "true" || cnt_e == "false" { (cnt_e, ctx) } else { ctx.bind_ssa("cnt_flag", "Bool", cnt_e) }
     ctx = n2b
     out.continued = cnt_s
+    // A short-circuit expression in a ghost assertion can join two paths
+    // with the same pre-existing abort flag. Preserve its SSA identity.
     let abt_e = smt_ite(cond, then_st.aborted, else_st.aborted)
-    let (abt_s, n2c) = if abt_e == "true" || abt_e == "false" { (abt_e, ctx) } else { ctx.bind_ssa("abt_flag", "Bool", abt_e) }
+    let (abt_s, n2c) = if then_st.aborted == else_st.aborted || abt_e == "true" || abt_e == "false" { (abt_e, ctx) } else { ctx.bind_ssa("abt_flag", "Bool", abt_e) }
     ctx = n2c
     out.aborted = abt_s
 
@@ -3307,34 +3309,11 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
     return (final_val, ctx)
 }
 
-// Only fold the resolved standard scalar implementation. User-defined
-// PartialEq/PartialOrd calls must still be verified through their bodies.
-fn scalar_comparison(hir: TypedHir, e: HirExpr) -> HirExpr {
-    if (e.flags & HIR_EFLAG_COMPARISON) == 0 ||
-       (e.kind != HIR_EXPR_MATCH && e.kind != HIR_EXPR_METHOD_CALL) { return e }
-    let ordered = e.kind == HIR_EXPR_MATCH
-    let call = if ordered { hir.exprs.index_get(hir_i64(e.data0)) } else { e }
-    if call.kind != HIR_EXPR_METHOD_CALL || (call.flags & HIR_EFLAG_TRAIT_METHOD) != 0 ||
-       call.data2 != 2 || hir_i64(call.data0) >= hir.funcs.len() { return e }
-    let target = hir.funcs.index_get(hir_i64(call.data0))
-    if !target.is_imported || target.is_generic || target.is_extern { return e }
-    let lhs = hir.extra_u32.index_get(hir_i64(call.data1))
-    let rhs = hir.extra_u32.index_get(hir_i64(call.data1) + 1)
-    let ty = hir.exprs.index_get(hir_i64(lhs)).type_id
-    let kind = hir.pool.type_row(ty).kind
-    if !hir.pool.is_numeric(ty) && kind != HIR_TY_CHAR && (ordered || kind != HIR_TY_BOOL) { return e }
-    let method = if ordered { ".partial_cmp" } else { ".eq" }
-    let link = hir_mangle_fn_link("std.cmp", hir.pool.canonical_type_key(ty) + method, false, true, false)
-    if hir.pool.sym_text(target.link_sym) != link { return e }
-    return HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: e.type_id, span: e.span,
-        data0: if ordered { e.data3 } else { hir_u32(V_TOK_EQEQ) }, data1: lhs, data2: rhs, data3: 0 }
-}
-
 fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, VerifyCtx) {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() {
         return (sym_void(), ctx)
     }
-    let e = scalar_comparison(ctx.hir, ctx.hir.exprs.index_get(hir_i64(expr_id)))
+    let e = hir_scalar_comparison(ctx.hir, ctx.hir.exprs.index_get(hir_i64(expr_id)), V_TOK_EQEQ)
 
     if e.kind == HIR_EXPR_FLOAT {
         return (sym_void(), ctx.fail_unsupported("floating-point expression requires exact FP encoding"))
@@ -6220,7 +6199,7 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
                     "ensures",
                     "@ensures(" + cl.source_text + ")",
                     cl.span,
-                    smt_implies(clause_st.active(), ev.expr),
+                    smt_implies(smt_not(fn_aborted), ev.expr),
                 )
                 clause_st.path_cond = smt_and(clause_st.path_cond, ev.expr)
                 ki += 1
