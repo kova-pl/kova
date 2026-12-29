@@ -157,7 +157,13 @@ struct QbuildBackendConfig {
     session: CompileSessionConfig,
 }
 
-struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports: DomainVec[String], }
+struct QbuildImport {
+    file_id: u32,
+    path: String,
+    dependency_file: String,
+}
+
+struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports: DomainVec[QbuildImport], }
 
 struct QbuildImportDiag {
     code: String,
@@ -1384,7 +1390,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let d_idx = if let Some(ex) = disc_by_name.get(pname) { ex } else {
             let idx = discovered.len()
             discovered.push(QbuildDiscoveredPkg {
-                pkg_name: pname, file_ids: DomainVec[u32].new(), imports: DomainVec[String].new()
+                pkg_name: pname, file_ids: DomainVec[u32].new(), imports: DomainVec[QbuildImport].new()
             })
             let _ = disc_by_name.insert(pname, idx)
             idx
@@ -1494,7 +1500,11 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     continue
                 }
             }
-            if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
+            // Keep manifest targets per importing file until their package headers are known.
+            drec.imports.push(QbuildImport {
+                file_id: fid, path: imp,
+                dependency_file: if binding.is_some() { resolved_files.index_get(0) } else { "" }
+            })
             if resolved || resolved_files.len() > 0 {
                 if !cur_is_trusted && !file_allows_exp && starts_with(imp, "std.") && resolved_files.len() > 0 {
                     let top_pkg = qbuild_top_package_name(imp)
@@ -1647,10 +1657,19 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         dep_pids.reserve(dp.imports.len())
         let mut k: i64 = 0
         while k < dp.imports.len() {
-            let imp = dp.imports.index_get(k); k += 1
+            let edge = dp.imports.index_get(k); k += 1
+            let imp = edge.path
             let mut dep_opt: Option[u32] = None
             let imp_key = dp.pkg_name + "\n" + imp
-            if let Some(fpath) = import_file_map.get(imp_key) {
+            if edge.dependency_file != "" {
+                let Some(target) = file_pkg_map.get(edge.dependency_file) else {
+                    return Err("missing package for dependency import " + imp)
+                }
+                db.pkgs.index_get(qdb_i64(my_pid)).dependency_imports.push(HirDependencyImport {
+                    file_id: builtin.truncate[u16](qdb_i64(edge.file_id)), path: imp, package: target
+                })
+                dep_opt = db.pkg_by_name.get(target)
+            } else if let Some(fpath) = import_file_map.get(imp_key) {
                 if let Some(target_pname) = file_pkg_map.get(fpath) {
                     dep_opt = db.pkg_by_name.get(target_pname)
                 }
@@ -4161,7 +4180,8 @@ fn qbuild_pco_apply_pkg_with_loop_invariants(db: QueryDb, pid: u32, blob: Domain
     let target = db.config().target
     let mut vhir = TypedHir.new(rec.pkg_name)
     vhir.module.sdk_origin = db.sdk_origin(rec)
-    let ctx = HirResolveContext.new(target)
+    let mut ctx = HirResolveContext.new(target)
+    ctx.dependency_imports = Some(rec.dependency_imports)
     vhir = hir_run_resolve_passes(asts, streams, vhir, ctx, merged_exports)
     let (vhir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, vhir, ctx)
     vhir = vhir2

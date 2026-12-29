@@ -49,6 +49,31 @@ class Dependencies(unittest.TestCase):
             self.kova("test", "ok.kova")
             self.kova("test", "leak.kova", error="cannot resolve imported module `leaf`")
 
+    def test_alias_collisions(self):
+        self.package("alpha", source="pub fn answer() -> i64 { return 11 }")
+        self.package("beta", source="pub fn answer() -> i64 { return 22 }")
+        self.package("app", 'deps: { left: { package: "alpha", path: "../alpha" }, '
+                     'right: { package: "beta", path: "../beta" } }')
+        self.write("app/selective.kova", "import left.{answer}\nimport right.{answer as other}\n"
+                   "@test\nfn test_selective() -> void { assert(answer() == 11); assert(other() == 22) }")
+        self.write("app/qualified.kova", "import left\nimport right\n"
+                   "@test\nfn test_qualified() -> void { assert(left.answer() == 11); assert(right.answer() == 22) }")
+        for locked in (False, True):
+            if locked:
+                self.kova("fetch")
+            for source in ("selective.kova", "qualified.kova"):
+                with self.subTest(locked=locked, source=source):
+                    self.kova("test", source)
+
+    def test_missing_alias_export(self):
+        self.package("alpha", source="pub fn value() -> i64 { return 11 }")
+        self.package("beta", source="pub fn answer() -> i64 { return 22 }")
+        self.package("app", 'deps: { left: { package: "alpha", path: "../alpha" }, '
+                     'right: { package: "beta", path: "../beta" } }')
+        self.write("app/missing.kova", "import left.{answer}\nimport right\n"
+                   "@test\nfn test_missing() -> void { assert(answer() == 22) }")
+        self.kova("test", "missing.kova", error="unresolved identifier `alpha.answer`")
+
     def test_nested_transitive_dependency(self):
         self.package("app", 'deps: { middle: { path: "../middle" } }')
         self.package("middle", 'deps: { leaf: { path: "../app/leaf" } }',

@@ -195,6 +195,7 @@ struct DagFileOutput {
 }
 
 struct DagPkgInput {
+    dependency_imports: DomainVec[HirDependencyImport],
     sdk_origin: u8,
     pkg_id: u32,
     pkg_name: String,
@@ -516,7 +517,8 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
         di += 1
     }
 
-    let input_digest = query_compute_pkg_input_digest_salted(inp.pkg_name, fhashes, dep_digests, shared.cache_salt)
+    let input_digest = query_compute_pkg_input_digest_salted(inp.pkg_name, fhashes, dep_digests,
+        query_import_salt(shared.cache_salt, inp.dependency_imports))
     let stem = cache_pkg_stem(inp.pkg_name, input_digest)
     let bpir_rel = stem + ".bpir"
     let exp_rel = stem + ".exports"
@@ -834,7 +836,8 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
 
     let empty_up = DomainVec[TypedHir].new()
     defer empty_up.destroy()
-    return Some(lower_package_hir(u_asts, u_merged, empty_up, shared.target_layout, u_in.sdk_origin))
+    return Some(lower_package_hir_with_imports(u_asts, u_merged, empty_up, shared.target_layout, u_in.sdk_origin,
+        u_in.dependency_imports))
 }
 
 fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) -> void {
@@ -979,7 +982,8 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
 
     // Isolated per-package HIR lowering with on-demand generic template hydration
     // for green/disk-hydrated upstream providers (ZERO shared mutable state!)
-    let mut hir = lower_package_hir(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin)
+    let mut hir = lower_package_hir_with_imports(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin,
+        inp.dependency_imports)
     let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
     let mut tpl_iter: i64 = 0
     while tpl_iter < dep_q.len() + 1 {
@@ -1007,7 +1011,8 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         missing_pids.destroy()
         if !added_any { break }
         hir.destroy()
-        hir = lower_package_hir(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin)
+        hir = lower_package_hir_with_imports(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin,
+            inp.dependency_imports)
         tpl_iter += 1
     }
     let mut odi: i64 = 0
@@ -1559,6 +1564,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             ptr_store[u64](pending_deps_addr + i * 8, 0, builtin.bitcast[u64](rec.dep_pkg_ids.len()))
             ptr_store[DagPkgInput](pkg_inputs_addr + i * pkg_in_stride, 0, DagPkgInput {
                 sdk_origin: db.sdk_origin(rec),
+                dependency_imports: rec.dependency_imports,
                 pkg_id: rec.pkg_id,
                 pkg_name: rec.pkg_name,
                 file_start: f_start,
