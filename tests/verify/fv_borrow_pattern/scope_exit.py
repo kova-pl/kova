@@ -125,6 +125,23 @@ fn main() -> i64 {{ return 0 }}
 fn main() -> i64 {{ return 0 }}
 """, expected)
 
+    def test_errdefer_bypass(self):
+        for cleanup, expected in [("errdefer", ("E0712",)), ("defer", ())]:
+            with self.subTest(cleanup=cleanup):
+                self.check_program(f"""fn probe() -> Result[i64, i64] {{
+    let outer: [2]i64 = [3, 4]
+    let mut v = outer[..]
+    defer {{ let _ = v[0] }}
+    {{
+        let inner: [2]i64 = [1, 2]
+        v = inner[..]
+        {cleanup} {{ v = outer[..] }}
+        return Ok(0)
+    }}
+}}
+fn main() -> i64 {{ return 0 }}
+""", expected)
+
     def test_descriptor_reassignment(self):
         for update, expected in [
             ("tmp = outer[..]", ()),

@@ -9873,9 +9873,22 @@ fn check_deferred_exit(hir: TypedHir, mut bs: BorrowState, sid: u32, known_error
         let links = clone_owner_links(bs.manager_links)
         defer before.destroy()
         defer links.destroy()
+        // A definition inside errdefer kills loans only on the error path.
+        // Keep a CFG path from the bypass to the next cleanup or scope exit.
+        let bypass = bs.cur_cfg_block
+        let prev_div = bs.diverged
         bs = borrow_check_expr(hir, bs, st.data0, false)
-        join_own_states(bs.own_states, before)
-        join_owner_links(bs.manager_links, links)
+        if bs.diverged {
+            restore_own_states(bs.own_states, before)
+            restore_owner_links(bs.manager_links, links)
+            bs.cur_cfg_block = bypass
+        } else {
+            join_own_states(bs.own_states, before)
+            join_owner_links(bs.manager_links, links)
+            let join = bs.emit_cfg_event(empty_lifetime_event())
+            bs.add_cfg_edge(bypass, join)
+        }
+        bs.diverged = prev_div
         return bs
     }
     return borrow_check_expr(hir, bs, st.data0, false)
