@@ -3,6 +3,13 @@ package stage1.pir.verify_types
 
 import stage1.pir.cbpir_format.{
     CbpirInternPool, CbpirInst, CbpirPod, CbpirFuncDecl,
+    CBPIR_IF_SCOPED, CBPIR_OP_BRANCH, CBPIR_OP_IF_EXPR, CBPIR_OP_DEFER, CBPIR_OP_CLOSURE,
+    CBPIR_OP_AGGREGATE, CBPIR_OP_TRY, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_ENUM_CTOR,
+    CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_DYN_CALL,
+    CBPIR_OP_ASSERT, CBPIR_OP_FMT_SPEC, CBPIR_OP_MEM_OP, CBPIR_OP_SIMD, CBPIR_OP_LT,
+    CBPIR_OP_REM, CBPIR_OP_STR_CONCAT, CBPIR_OP_INTOP, CBPIR_OP_ATOMIC_STORE, CBPIR_OP_ATOMIC_RMW,
+    CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_COPY, CBPIR_OP_WIDEN, CBPIR_OP_MAKE_DYN,
+    CBPIR_OP_BRANCH_HINT, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_NEG, CBPIR_OP_DEREF,
     CBPIR_NONE, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC,
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FIELDF_SCOPED_MUT,
     CBPIR_OP_NOP, CBPIR_OP_EXPR_STMT, CBPIR_OP_LET, CBPIR_OP_VAR, CBPIR_OP_SET, CBPIR_OP_PARAM,
@@ -19,6 +26,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_ARRAY, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_DYN,
     CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_CLOSURE, CBPIR_TY_FNPTR,
 }
+import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.text.{starts_with}
 import std.fmt.{fmt_i64}
@@ -104,6 +112,8 @@ struct PodTypes {
     // IDs need storage, including sparse IDs well beyond the pod length.
     remap: DomainMap[u32, i64],
     bindings: DomainMap[i64, u32],
+    parents: DomainMap[i64, i64],
+    scope: i64,
 }
 
 impl PodTypes {
@@ -120,19 +130,21 @@ impl PodTypes {
         return Ok(v.type_id)
     }
 
-    fn bind(self, sym: u32, tid: u32) {
+    fn bind(self, scope: i64, sym: u32, tid: u32) {
         if sym == CBPIR_NONE || tid == CBPIR_NONE { return }
-        let base = ix(sym) << 32
-        let _ = self.bindings.insert(base | ix(tid), tid)
-        let _ = self.bindings.insert(base | ix(CBPIR_NONE), tid)
+        let _ = self.bindings.insert((scope << 32) | ix(sym), tid)
     }
 
     fn check_binding(self, pool: CbpirInternPool, op: String, sym: u32, tid: u32) -> Result[void, String] {
-        // CBPIR_NONE is the per-symbol lookup key, never a declared type.
         if ix(tid) >= pool.types.len() { return Err(op + " invalid binding type") }
-        let base = ix(sym) << 32
-        if self.bindings.contains(base | ix(tid)) { return Ok(void) }
-        if let Some(decl) = self.bindings.get(base | ix(CBPIR_NONE)) {
+        let mut scope = self.scope
+        while true {
+            let decl = self.bindings.get((scope << 32) | ix(sym)) ?? {
+                if scope == 0 { break }
+                scope = self.parents.get(scope) ?? 0
+                continue
+            }
+            if decl == tid { return Ok(void) }
             // C callback addresses are exposed to the closure body as usize.
             if op == "VAR" && kind(pool, decl) == CBPIR_TY_PTR && kind(pool, tid) == CBPIR_TY_USIZE {
                 return Ok(void)
@@ -153,11 +165,8 @@ impl PodTypes {
     }
 }
 
-fn collect_bindings(pool: CbpirInternPool, p: PodTypes, ins: CbpirInst) -> Result[void, String] {
-    if ins.opcode == CBPIR_OP_LET {
-        let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { p.value_type(pool, ins.op1)? }
-        p.bind(ins.op0, tid)
-    } else if ins.opcode == CBPIR_OP_MATCH_ARM {
+fn collect_bindings(pool: CbpirInternPool, p: PodTypes, owner: i64, ins: CbpirInst) -> Result[void, String] {
+    if ins.opcode == CBPIR_OP_MATCH_ARM {
         let pos = ix(ins.op2)
         if pos + 4 > pool.extra_u32.len() { return Err("MATCH_ARM missing metadata") }
         let count = ix(pool.extra_u32.index_get(pos + 3))
@@ -165,7 +174,7 @@ fn collect_bindings(pool: CbpirInternPool, p: PodTypes, ins: CbpirInst) -> Resul
         for i in 0..count {
             let at = pos + 4 + i * 3
             if pool.extra_u32.index_get(at) != CBPIR_XTAG_BINDING { return Err("MATCH_ARM invalid binding") }
-            p.bind(pool.extra_u32.index_get(at + 1), pool.extra_u32.index_get(at + 2))
+            p.bind(owner, pool.extra_u32.index_get(at + 1), pool.extra_u32.index_get(at + 2))
         }
     } else if ins.opcode == CBPIR_OP_FOR || ins.opcode == CBPIR_OP_CATCH {
         let mut at = ix(ins.op0)
@@ -190,7 +199,7 @@ fn collect_bindings(pool: CbpirInternPool, p: PodTypes, ins: CbpirInst) -> Resul
                 if ins.opcode == CBPIR_OP_CATCH && tid != err_tid {
                     return Err(mismatch(pool, "CATCH binding", err_tid, tid))
                 }
-                p.bind(pool.extra_u32.index_get(at + 1), tid)
+                p.bind(owner, pool.extra_u32.index_get(at + 1), tid)
                 at += 3
             } else { at += 2 }
         }
@@ -488,18 +497,134 @@ fn verify_inst(pool: CbpirInternPool, p: PodTypes, fd: CbpirFuncDecl, ins: Cbpir
     return Ok(void)
 }
 
+// Scope zero holds parameters. Each structured binding owns a child
+// scope, entered only on its body edge. Value IDs and statement indices
+// have different encodings, so resolve only value edges through remap.
+struct ScopedInst { index: i64, scope: i64 }
+
+fn queue_value(p: PodTypes, work: DomainVec[ScopedInst], scope: i64, id: u32) {
+    if id == CBPIR_NONE { return }
+    let i = p.remap.get(id) ?? { ix(id) }
+    if i < p.count { work.push(ScopedInst { index: i, scope: scope }) }
+}
+
+fn queue_block(pool: CbpirInternPool, p: PodTypes, work: DomainVec[ScopedInst],
+               scope: i64, id: u32) -> Result[void, String] {
+    if id == CBPIR_NONE { return Ok(void) }
+    let at = ix(p.pod.blocks_start) + ix(id)
+    if id >= p.pod.blocks_len || at >= pool.blocks.len() { return Err("invalid binding block") }
+    let block = pool.blocks.index_get(at)
+    let start = ix(block.insts_start)
+    if start + ix(block.insts_len) > pool.extra_u32.len() { return Err("truncated binding block") }
+    // Block scopes follow the instruction-owned scopes. Register local
+    // declarations before visiting any expressions, including the tail.
+    let body = if id == p.pod.entry_block { 0 } else { p.count + 1 + ix(id) }
+    if body != 0 {
+        if let Some(parent) = p.parents.get(body) {
+            if parent != scope { return Err("conflicting block scopes") }
+            return Ok(void)
+        }
+        let _ = p.parents.insert(body, scope)
+    }
+    // Push in reverse so diagnostics follow statement order.
+    queue_value(p, work, body, block.tail_inst)
+    for j in 0..ix(block.insts_len) {
+        let i = ix(pool.extra_u32.index_get(start + ix(block.insts_len) - 1 - j))
+        if i >= p.count { return Err("invalid block instruction") }
+        let ins = pool.insts.index_get(p.start + i)
+        if ins.opcode == CBPIR_OP_LET {
+            let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { p.value_type(pool, ins.op1)? }
+            p.bind(body, ins.op0, tid)
+        }
+        work.push(ScopedInst { index: i, scope: body })
+    }
+    return Ok(void)
+}
+
+fn queue_children(pool: CbpirInternPool, p: PodTypes, work: DomainVec[ScopedInst],
+                  item: ScopedInst, ins: CbpirInst) -> Result[void, String] {
+    let op = ins.opcode
+    let scope = item.scope
+    let child = item.index + 1
+    if op == CBPIR_OP_MATCH_ARM || op == CBPIR_OP_CATCH || op == CBPIR_OP_FOR {
+        if let Some(parent) = p.parents.get(child) {
+            if parent != scope { return Err("conflicting binding scopes") }
+        } else { let _ = p.parents.insert(child, scope) }
+    }
+    if op == CBPIR_OP_MATCH_ARM {
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 { queue_value(p, work, child, ins.op0) }
+        else { queue_block(pool, p, work, child, ins.op0)? }
+    } else if op == CBPIR_OP_MATCH {
+        queue_value(p, work, scope, ins.op0)
+        for j in 0..ix(ins.op2) {
+            let i = ix(pool.extra_u32.index_get(ix(ins.op1) + j))
+            work.push(ScopedInst { index: i, scope: scope })
+        }
+    } else if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
+        queue_value(p, work, scope, ins.op0)
+        if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_AUX_A) != 0 { queue_value(p, work, scope, ins.op1) }
+        else { queue_block(pool, p, work, scope, ins.op1)? }
+        if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_SCOPED) != 0 { queue_value(p, work, scope, ins.op2) }
+        else { queue_block(pool, p, work, scope, ins.op2)? }
+    } else if op == CBPIR_OP_DEFER {
+        queue_block(pool, p, work, scope, ins.op0)?
+    } else if op == CBPIR_OP_LET || op == CBPIR_OP_CLOSURE {
+        queue_value(p, work, scope, ins.op1)
+    } else if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_INVOKE ||
+              op == CBPIR_OP_ATOMIC_CMPXCHG || (op == CBPIR_OP_AGGREGATE && (ins.flags & CBPIR_IF_AUX_A) == 0) {
+        if op == CBPIR_OP_INVOKE { queue_value(p, work, scope, ins.op2) }
+        let count = if op == CBPIR_OP_ATOMIC_CMPXCHG { 4 } else { ix(ins.op1) }
+        if ix(ins.op0) + count > pool.extra_u32.len() { return Err("truncated operands") }
+        for j in 0..count { queue_value(p, work, scope, pool.extra_u32.index_get(ix(ins.op0) + j)) }
+    } else if op == CBPIR_OP_EXPR_STMT || (op >= CBPIR_OP_SET && op <= CBPIR_OP_FOR) ||
+              (op >= CBPIR_OP_TRY && op <= CBPIR_OP_MUST_TAIL_CALL) || op == CBPIR_OP_AGGREGATE ||
+              op == CBPIR_OP_ENUM_CTOR || (op >= CBPIR_OP_STRUCT_SPREAD && op <= CBPIR_OP_SELECT_WAIT) ||
+              op == CBPIR_OP_SPAWN_CLOSURE || (op >= CBPIR_OP_DYN_CALL && op <= CBPIR_OP_ASSERT) ||
+              op == CBPIR_OP_FMT_SPEC || op == CBPIR_OP_MEM_OP || op == CBPIR_OP_SIMD {
+        let mut at = ix(ins.op0)
+        let end = at + ix(ins.op1)
+        if end > pool.extra_u32.len() { return Err("truncated tagged operands") }
+        while at + 1 < end {
+            let tag = pool.extra_u32.index_get(at)
+            let arg = pool.extra_u32.index_get(at + 1)
+            if tag == CBPIR_XTAG_VALUE {
+                let handler = op == CBPIR_OP_CATCH && at > ix(ins.op0)
+                queue_value(p, work, if handler { child } else { scope }, arg)
+            } else if tag == CBPIR_XTAG_BLOCK {
+                let body = op == CBPIR_OP_CATCH || op == CBPIR_OP_FOR
+                queue_block(pool, p, work, if body { child } else { scope }, arg)?
+            }
+            at += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+        }
+    } else if (op >= CBPIR_OP_STORE && op <= CBPIR_OP_LT) || (op >= CBPIR_OP_REM && op <= CBPIR_OP_STR_CONCAT) ||
+              op == CBPIR_OP_INTOP || op == CBPIR_OP_ATOMIC_STORE || op == CBPIR_OP_ATOMIC_RMW {
+        queue_value(p, work, scope, ins.op0)
+        queue_value(p, work, scope, ins.op1)
+    } else if op == CBPIR_OP_COPY || op == CBPIR_OP_LOAD || op == CBPIR_OP_FIELD || op == CBPIR_OP_RETURN ||
+              op == CBPIR_OP_EXTRACT || op == CBPIR_OP_INSERT || op == CBPIR_OP_WRAP || op == CBPIR_OP_CAST ||
+              op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN || op == CBPIR_OP_MAKE_DYN ||
+              op == CBPIR_OP_BRANCH_HINT || op == CBPIR_OP_ATOMIC_LOAD || (op >= CBPIR_OP_NEG && op <= CBPIR_OP_DEREF) ||
+              (op == CBPIR_OP_ADDR_LOCAL && ins.op1 != 0) {
+        queue_value(p, work, scope, ins.op0)
+        if op == CBPIR_OP_INSERT || op == CBPIR_OP_WRAP { queue_value(p, work, scope, ins.op2) }
+    }
+    return Ok(void)
+}
+
 fn verify_pod(pool: CbpirInternPool, pod: CbpirPod, fd: CbpirFuncDecl) -> Result[void, String] {
-    let p = PodTypes {
+    let mut p = PodTypes {
         pod: pod, start: ix(pod.insts_start), count: ix(pod.insts_len),
-        remap: DomainMap[u32, i64].new(), bindings: DomainMap[i64, u32].new()
+        remap: DomainMap[u32, i64].new(), bindings: DomainMap[i64, u32].new(),
+        parents: DomainMap[i64, i64].new(), scope: 0
     }
     defer p.remap.drop()
     defer p.bindings.drop()
+    defer p.parents.drop()
     if p.start + p.count > pool.insts.len() { return Err("invalid instruction range") }
     if ix(fd.params_start) + ix(fd.params_len) > pool.fields.len() { return Err("invalid parameter range") }
     for i in 0..ix(fd.params_len) {
         let param = pool.fields.index_get(ix(fd.params_start) + i)
-        p.bind(param.name_sym, param.type_id)
+        p.bind(0, param.name_sym, param.type_id)
     }
     for i in 0..p.count {
         let ins = pool.insts.index_get(p.start + i)
@@ -517,12 +642,42 @@ fn verify_pod(pool: CbpirInternPool, pod: CbpirPod, fd: CbpirFuncDecl) -> Result
     }
     // Structured expressions may precede the arm or LET that introduces
     // their binding. Collect declarations before checking uses.
+    let mut scoped = false
     for i in 0..p.count {
-        collect_bindings(pool, p, pool.insts.index_get(p.start + i)) catch msg {
+        let ins = pool.insts.index_get(p.start + i)
+        if ins.opcode == CBPIR_OP_LET || ins.opcode == CBPIR_OP_MATCH_ARM ||
+           ins.opcode == CBPIR_OP_CATCH || ins.opcode == CBPIR_OP_FOR {
+            scoped = true
+        }
+        collect_bindings(pool, p, i + 1, ins) catch msg {
             return Err("inst " + fmt_i64(i) + " " + msg)
         }
     }
+    let checked = DomainMap[i64, bool].new()
+    defer checked.drop()
+    if scoped {
+        let work = DomainVec[ScopedInst].new()
+        defer work.drop()
+        queue_block(pool, p, work, 0, pod.entry_block)?
+        while work.len() > 0 {
+            let item = work.pop() ?? { break }
+            let i = item.index
+            let key = (item.scope << 32) | i
+            if checked.contains(key) { continue }
+            let _ = checked.insert(key, true)
+            if item.scope != 0 { let _ = checked.insert(-1 - i, true) }
+            p.scope = item.scope
+            let ins = pool.insts.index_get(p.start + i)
+            verify_inst(pool, p, fd, ins) catch msg {
+                return Err("inst " + fmt_i64(i) + " " + msg)
+            }
+            queue_children(pool, p, work, item, ins)?
+        }
+        p.scope = 0
+    }
+    // Detached instructions cannot inherit declarations from sibling arms.
     for i in 0..p.count {
+        if scoped && (checked.contains(i) || checked.contains(-1 - i)) { continue }
         let ins = pool.insts.index_get(p.start + i)
         verify_inst(pool, p, fd, ins) catch msg {
             return Err("inst " + fmt_i64(i) + " opcode " + fmt_i64(builtin.to[i64](ins.opcode)) + " " + msg)

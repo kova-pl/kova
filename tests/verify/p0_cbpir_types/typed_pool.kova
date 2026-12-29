@@ -28,7 +28,7 @@ fn named_type(pool: CbpirInternPool, name: String, kind: u8) -> Result[u32, Stri
     })
 }
 
-fn arm(pool: CbpirInternPool, b: RawPodBuilder, tag: u32, pat: u32, sym: u32, tid: u32, vt: u32) {
+fn arm(pool: CbpirInternPool, b: RawPodBuilder, tag: u32, pat: u32, sym: u32, tid: u32, vt: u32, block: u32) {
     let start = builtin.truncate[u32](pool.extra_u32.len())
     pool.extra_u32.push(tag)
     pool.extra_u32.push(0)
@@ -37,7 +37,7 @@ fn arm(pool: CbpirInternPool, b: RawPodBuilder, tag: u32, pat: u32, sym: u32, ti
     pool.extra_u32.push(CBPIR_XTAG_BINDING)
     pool.extra_u32.push(sym)
     pool.extra_u32.push(tid)
-    let _ = b.emit_void(CBPIR_OP_MATCH_ARM, 0, vt, 0, pat, start)
+    let _ = b.emit_expr(CBPIR_OP_MATCH_ARM, 0, vt, block, pat, start)
 }
 
 fn check_aliases(pool: CbpirInternPool, sym: u32, tid: u32) {
@@ -193,12 +193,14 @@ fn check() -> Result[void, String] {
     })?
     params.push(result_ty)
     let fid = coro_declare_extern(pool, "probe", params, abi.t_void)?
-    let b = RawPodBuilder.create()
+    let mut b = RawPodBuilder.create()
     defer b.destroy()
+    let ok_block = b.new_block()
+    let err_block = b.new_block()
     let value = b.emit(CBPIR_OP_PARAM, 0, result_ty, 0, 0, 0)
     let start = builtin.truncate[u32](pool.extra_u32.len())
-    arm(pool, b, 1, CBPIR_PAT_OK, sym, vector, abi.t_void)
-    arm(pool, b, 0, CBPIR_PAT_ERR, sym, error, abi.t_void)
+    arm(pool, b, 1, CBPIR_PAT_OK, sym, vector, abi.t_void, ok_block)
+    arm(pool, b, 0, CBPIR_PAT_ERR, sym, error, abi.t_void, err_block)
     let arms = pool.push_extra(1)?
     let _ = pool.push_extra(2)?
     let _ = b.emit(CBPIR_OP_MATCH, 0, abi.t_void, value, arms, 2)
@@ -214,6 +216,10 @@ fn check() -> Result[void, String] {
     let _ = pool.push_extra(payload)?
     let _ = b.emit(CBPIR_OP_CATCH, 0, vector, handler, 7, 0)
     b.ret(CBPIR_NONE, abi.t_void)
+    b.set_block(ok_block)
+    let ok_read = b.emit(CBPIR_OP_VAR, 0, vector, sym, 0, 0)
+    b.set_block(err_block)
+    let _ = b.emit(CBPIR_OP_VAR, 0, error, sym, 0, 0)
     let pod = b.finalize(pool, fid, CBPIR_NONE)?
     let suspend = DomainVec[bool].new()
     defer suspend.drop()
@@ -242,6 +248,12 @@ fn check() -> Result[void, String] {
     expect_rejection(pool, "MATCH_ARM payload")?
     extra.index_set(builtin.to[i64](start) + 6, vector)
     let mut insts = pool.insts
+    let read = insts.index_get(builtin.to[i64](ok_read))
+    let mut cross_arm = read
+    cross_arm.type_id = error
+    insts.index_set(builtin.to[i64](ok_read), cross_arm)
+    expect_rejection(pool, "VAR expected Vector")?
+    insts.index_set(builtin.to[i64](ok_read), read)
     for id in [payload, insert, cast] {
         let i = builtin.to[i64](id)
         let original = insts.index_get(i)
