@@ -126,6 +126,15 @@ class Dependencies(unittest.TestCase):
                    'fn test_source() -> void { assert(label() == "Mod and Workspace") }')
         self.kova("test", "mod.kova")
 
+    def test_source_leading_declarations(self):
+        for declaration in ("@no_suspend\nfn helper() -> void {}",
+                            "let value: i64 = 42",
+                            'extern "C" fn keel_rt_audit_live_bytes() -> i64'):
+            with self.subTest(declaration=declaration):
+                self.write("app/mod.kova", "/* Mod {} */\n" + declaration +
+                           "\n@test\nfn test_source() -> void { assert(true) }")
+                self.kova("test", "mod.kova")
+
     def test_standalone_fingerprint(self):
         legacy = "fingerprint: 0x0123456789abcdef, "
         self.package("app", legacy + "deps: .{}")
