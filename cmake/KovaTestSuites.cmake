@@ -1834,6 +1834,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_std_http_wire_demo
         kova_lsp_semantic_tokens_positions
         kova_fmt_layout_and_imports_regressions
+        kova_fmt_w23_regressions
         kova_lsp_batch_multiline_and_pruning
         kova_rt_atomic_nosuspend
         kova_rt_sys_posix

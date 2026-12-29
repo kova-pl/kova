@@ -1,7 +1,8 @@
 package agent_decoder_test
 
 import stage1.driver_diag_agent.{agent_report}
-import std.text.{contains}
+import std.json.{JsonCursor}
+import std.text.{byte_len, byte_slice, contains, split}
 
 @test("agent decoder reads shuffled target, diagnostic and governance keys")
 fn shuffled_agent_keys() {
@@ -20,4 +21,88 @@ fn shuffled_agent_keys() {
     let failed = agent_report(governance, false, 0)
     assert_msg(contains(failed, "\"loc\":\"src:1:1\""), "lost governance scope")
     assert_msg(contains(failed, "\"total_errors\":1"), "lost governance error")
+}
+
+@test("agent pager handles orphaned utf8 continuation bytes safely within 1024-byte budget")
+fn orphaned_utf8_continuation_bytes_bounded() {
+    // Byte 1 of the 3-byte UTF-8 sequence for "中" (0xE4 0xB8 0xAD) is 0xB8, a continuation byte.
+    let cont = byte_slice("中", 1, 2)
+    let mut msg = ""
+    for _ in 0..200 {
+        msg = msg + cont
+    }
+    let entry = "{\"code\":\"E0101\",\"severity\":\"error\",\"file\":\"bad.kova\",\"line\":1,\"col\":1,\"message\":\"" + msg + "\"}"
+    let envelope = "{\"error_count\":1,\"diagnostics\":[" + entry + "],\"file\":\"bad.kova\"}"
+
+    let compact = agent_report(envelope, false, 0)
+    assert_msg(byte_len(compact) <= 1024, "compact page exceeded 1024 bytes")
+    assert_msg(!contains(compact, "\"offset\":-"), "compact page emitted negative offset")
+
+    let mut page: i64 = 1
+    let mut finished = false
+    while page <= 16 {
+        let out = agent_report(envelope, false, page)
+        assert_msg(byte_len(out) <= 1024, "continuation page exceeded 1024 bytes")
+        assert_msg(!contains(out, "\"offset\":-"), "continuation page emitted negative offset")
+        if contains(out, "\"complete\":true") {
+            assert_msg(!contains(out, "\"next_page\":"), "completed page still had next_page")
+            finished = true
+            break
+        }
+        page += 1
+    }
+    assert_msg(finished, "pager failed to converge on orphaned continuation bytes")
+}
+
+@test("agent pager reassembles oversized multibyte utf8 diagnostic losslessly")
+fn multibyte_utf8_pagination_reassembly() {
+    let unit = "错误诊断信息测试"
+    let mut msg = ""
+    for _ in 0..80 {
+        msg = msg + unit
+    }
+    let entry = "{\"code\":\"E0201\",\"severity\":\"error\",\"file\":\"utf8.kova\",\"line\":7,\"col\":2,\"message\":\"" + msg + "\"}"
+    let envelope = "{\"error_count\":1,\"diagnostics\":[" + entry + "],\"file\":\"utf8.kova\"}"
+
+    // Compact page 0 must truncate multibyte UTF-8 cleanly within 1024 bytes.
+    let compact = agent_report(envelope, false, 0)
+    assert_msg(byte_len(compact) <= 1024, "compact multibyte page exceeded 1024 bytes")
+    assert_msg(contains(compact, "\"code\":\"E0201\""), "compact multibyte page missing code")
+    assert_msg(contains(compact, "…"), "compact multibyte page missing ellipsis truncation")
+
+    let mut reassembled = ""
+    let mut page: i64 = 1
+    let mut finished = false
+    while page <= 16 {
+        let out = agent_report(envelope, false, page)
+        assert_msg(byte_len(out) <= 1024, "multibyte page exceeded 1024 bytes")
+        assert_msg(!contains(out, "\"offset\":-"), "multibyte page emitted negative offset")
+        let mut lines = split(out, "\n")
+        while let Some(part) = lines.next() {
+            lines = part.rest
+            if contains(part.value, "\"fragment\":") {
+                let cursor = JsonCursor.create(part.value)
+                cursor.expect_object_start() catch { assert_msg(false, "invalid fragment json") }
+                while true {
+                    let field = cursor.next_object_field() catch { break }
+                    let Some(key) = field else { break }
+                    if key == "fragment" {
+                        let frag = cursor.read_string() catch { "" }
+                        reassembled = reassembled + frag
+                    } else {
+                        cursor.skip_value() catch { break }
+                    }
+                }
+            }
+        }
+        if contains(out, "\"complete\":true") {
+            assert_msg(!contains(out, "\"next_page\":"), "completed multibyte page still had next_page")
+            finished = true
+            break
+        }
+        page += 1
+    }
+    assert_msg(finished, "multibyte pager failed to converge")
+    assert_msg(page >= 2, "expected multibyte diagnostic to span multiple pages")
+    assert_msg(contains(reassembled, "\"msg\":\"" + msg + "\""), "reassembled multibyte message mismatch")
 }
