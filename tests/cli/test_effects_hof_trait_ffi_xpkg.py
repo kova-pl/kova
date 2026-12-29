@@ -239,7 +239,7 @@ class TestKov1860ConditionalHofForwarding(EffectsTestBase):
         # Positive: both callbacks pure passes all 5 restrictions and executes!
         self.assert_check_ok(
             """@effects_of(first, second)
-fn dual_apply(x: i64, first: fn(i64) -> i64, second: fn(i64) -> i64) -> i64 {
+fn dual_apply(x: i64, first: fn(i64) -> i64, second: send fn(i64) -> i64) -> i64 {
     return first(x) + second(x)
 }
 
@@ -274,7 +274,7 @@ fn main() -> i64 {
                     b_cb = dirty_cb if slot == "second" else "|v| v * 2"
                     other = "second" if slot == "first" else "first"
                     code = f"""@effects_of(first, second)
-fn dual_apply(x: i64, first: fn(i64) -> i64, second: fn(i64) -> i64) -> i64 {{
+fn dual_apply(x: i64, first: fn(i64) -> i64, second: send fn(i64) -> i64) -> i64 {{
     return first(x) + second(x)
 }}
 
@@ -886,7 +886,7 @@ fn run_worker(x: i64, worker: @no_alloc fn(i64) -> i64) -> i64 {
 
 @scoped(reader)
 @callback_sync(shared_fn)
-fn split_caps(x: i64, reader: fn(i64) -> i64, shared_fn: fn(i64) -> i64) -> i64 {
+fn split_caps(x: i64, reader: @no_suspend fn(i64) -> i64, shared_fn: fn(i64) -> i64) -> i64 {
     return reader(x) + shared_fn(x)
 }
 
@@ -948,7 +948,7 @@ fn main() -> i64 {
             self.assertNotIn("@callback_sync", migrated)
             self.assertIn("borrow_cb: scoped fn(i64) -> i64", migrated)
             self.assertIn("worker: send @no_alloc fn(i64) -> i64", migrated)
-            self.assertIn("reader: scoped fn(i64) -> i64", migrated)
+            self.assertIn("reader: scoped @no_suspend fn(i64) -> i64", migrated)
             self.assertIn("shared_fn: sync fn(i64) -> i64", migrated)
             self.assertIn("local_rd: scoped fn(i64) -> i64", migrated)
             self.assertIn("bg_worker: send fn(i64) -> i64", migrated)
