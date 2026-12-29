@@ -1,7 +1,7 @@
 package tests.std_units.task
 
 import std.task.{
-    AdmissionMgr, AdmissionMode, AdmissionPolicy, AdmissionSample, AdaptiveConfig,
+    AdmissionMgr, AdmissionMode, AdmissionPolicy, AdmissionSample, AdaptiveConfig, ProgressProvider, DomainPressure,
 }
 
 fn adaptive_config(mode: AdmissionMode, initial: u32) -> AdaptiveConfig {
@@ -67,4 +67,37 @@ fn kov2161_with_permit_rejection_skips_closure() {
         None => {},
     }
     permit.complete()
+}
+
+@test("handles and permits survive manager shutdown")
+fn admission_retained_storage() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Fixed, 2))
+    let handle = mgr.handle()
+    let lease = handle.try_acquire() catch { assert(false); return }
+    mgr.close()
+    drop(move mgr)
+    assert_eq(handle.snapshot().inflight, 1)
+    assert(handle.try_acquire().is_err())
+    drop(move handle)
+    lease.complete()
+}
+
+struct PressureSource { pending: i64 }
+
+impl ProgressProvider for PressureSource {
+    pub fn sample_pressure(self) -> DomainPressure {
+        return DomainPressure { pending_reclaim: self.pending, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
+    }
+}
+
+@test("registration can detach after manager drops")
+fn admission_registration_lifetime() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Fixed, 2))
+    let source = PressureSource { pending: 1 }
+    let Some(move registration) = mgr.register_provider(source) else { assert(false); return }
+    let handle = mgr.handle()
+    drop(move mgr)
+    assert_eq(handle.snapshot().provider_count, 1)
+    registration.unregister()
+    assert_eq(handle.snapshot().provider_count, 0)
 }

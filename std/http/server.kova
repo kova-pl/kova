@@ -108,7 +108,7 @@ impl HttpServer {
     pub fn serve_with_admission[H: HttpPeerHandler + Send + Sync](self, shutdown: ServerShutdown, manager: TaskMgr,
         timeouts: HttpTimeouts, admission: AdmissionHandle, handler: H) -> Result[void, HttpErr] {
         return http_serve_listener_fd_admitted(self.listener.fd, self.limits, None, shutdown, manager, timeouts,
-            Some(admission), handler)
+            Some(admission.clone()), handler)
     }
 
     pub fn accept_request(self) -> Result[HttpConn, HttpErr] {
@@ -183,7 +183,7 @@ impl HttpsServer {
     pub fn serve_with_admission[H: HttpPeerHandler + Send + Sync](self, shutdown: ServerShutdown, manager: TaskMgr,
         timeouts: HttpTimeouts, admission: AdmissionHandle, handler: H) -> Result[void, HttpErr] {
         return http_serve_listener_fd_admitted(self.server.listener.fd, self.server.limits, Some(self.config), shutdown,
-            manager, timeouts, Some(admission), handler)
+            manager, timeouts, Some(admission.clone()), handler)
     }
 
     pub fn close(mut self) -> void {
@@ -396,7 +396,11 @@ fn http_admit_peers_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limit
         let peer = shutdown.accept_peer(listener_fd)?
         if peer == 0 { return Ok(void) }
         let pending = PendingHttpPeer { raw: peer }
-        peers.spawn(move || { http_serve_peer(move pending, tls, limits, manager, timeouts, admission, handler) }) catch error {
+        let peer_admission = match admission {
+            Some(handle) => Some(handle.clone()),
+            None => None,
+        }
+        peers.spawn(move || { http_serve_peer(move pending, tls, limits, manager, timeouts, peer_admission, handler) }) catch error {
             unsafe { keel_http_peer_close(peer) }
             if error != SpawnErr.Overloaded { return Err(http_spawn_error(error)) }
         }
