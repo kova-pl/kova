@@ -2,7 +2,7 @@
 
 import unittest
 
-from . import harness, llvm, numeric
+from . import contracts, harness, llvm, numeric
 
 
 class NumericTests(unittest.TestCase):
@@ -17,7 +17,9 @@ class NumericTests(unittest.TestCase):
         self.assertEqual(len(self.probes), 172)
         for probe in self.probes:
             with self.subTest(name=probe[0]):
-                llvm.refine(self.ir[probe[0]], probe)
+                function = self.ir[probe[0]]
+                llvm.refine(function, probe)
+                contracts.check_lifetimes(probe[0], function[1])
 
     def test_direct_comparisons(self):
         for name, body, args, expected, _ in self.probes:
@@ -27,3 +29,28 @@ class NumericTests(unittest.TestCase):
                     with self.subTest(name=name, arch=backend.__name__):
                         actual = backend(rel, *args, ty == "i128")
                         llvm.prove(name, actual != expected)
+
+
+class ContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ir = harness.emit(harness.read(harness.HERE / "contracts.kova"))
+
+    def test_range(self):
+        contracts.check_ranges(self.ir)
+        contracts.check_interval(8, 0, 2, 2)  # plain bool, emitted as i1
+        contracts.check_interval(64, 0, 1 << 63, 1 << 63)  # nonnegative lengths
+
+    def test_no_overflow_and_assumptions(self):
+        contracts.check_arithmetic(self.ir)
+
+    def test_lifetimes(self):
+        functions = llvm.functions(self.ir)
+        for name, (_, body) in functions.items():
+            with self.subTest(name=name):
+                slots = contracts.check_lifetimes(name, body)
+                if name != "main":
+                    self.assertGreater(slots, 0)
+        self.assertEqual(self.ir.count("call void @llvm.lifetime."),
+                         sum(body.count("@llvm.lifetime.") for _, body in functions.values()))
+        self.assertRegex(functions["branch"][1], r"for\.body\.[^:]+:[^:]+@llvm.lifetime.start")

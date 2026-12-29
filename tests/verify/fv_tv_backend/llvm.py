@@ -72,6 +72,8 @@ def intrinsic(inst, env):
 def operand(token, ty, env):
     if token.startswith("%"):
         return env[token]
+    if ty == "ptr":
+        return token  # opaque, never dereferenced by the slice probe
     if token == "zeroinitializer":
         return tuple(operand("0", t, env) for t in ty[2:-2].split(", "))
     if token.startswith("{ "):
@@ -94,6 +96,8 @@ def evaluate(inst, env, predecessor, path):
     op, _, rest = inst.partition(" ")
     if op == "call":
         return intrinsic(inst, env)
+    if op == "getelementptr":
+        return inst  # only the accompanying length is observed
     if op == "load":
         return env[rest.split(", ptr ")[1].split(",")[0]]
     if op == "extractvalue":
@@ -114,14 +118,23 @@ def evaluate(inst, env, predecessor, path):
         x = typed(arg, env)
         if op == "trunc":
             return z.Extract(int(width) - 1, 0, x)
+        if z.is_bool(x):
+            x = z.If(x, z.BitVecVal(1, 1), z.BitVecVal(0, 1))
         return widen(x, op == "sext", int(width) - x.size())
     if op == "icmp":
         pred, rest = rest.split(" ", 1)
         fn = (UNSIGNED if pred.startswith("u") else REL)[pred[-2:]]
     else:
         fn = BINARY[op]
+    flags = []
+    while rest.startswith(("nsw ", "nuw ")):
+        flag, rest = rest.split(" ", 1)
+        flags.append(flag)
     ty, args = rest.split(" ", 1)
     a, b = (operand(t, ty, env) for t in args.split(", "))
+    for flag in flags:
+        _, overflows = overflow_pair(op, a, b, flag == "nsw")
+        prove(inst, z.And(path, overflows))
     if op in ("shl", "lshr", "ashr"):
         prove(inst, z.And(path, z.UGE(b, a.size())))
     return fn(a, b)
@@ -133,9 +146,7 @@ class Exit:
     value: object  # None denotes an explicit trap
 
 
-def execute(function, inputs):
-    args, body = function
-    env = dict(zip(re.findall(r"%[\w.]+", args), inputs, strict=True))
+def parse_blocks(body):
     blocks = {}
     for line in body.splitlines():
         line = line.partition(";")[0].strip()
@@ -143,16 +154,31 @@ def execute(function, inputs):
             block = blocks[line[:-1]] = []
         elif line:
             block.append(line)
+    return blocks
+
+
+def execute(function, inputs):
+    args, body = function
+    env = dict(zip(re.findall(r"%[\w.]+", args), inputs, strict=True))
+    blocks = parse_blocks(body)
+    obligations = {(label, line): [] for label, lines in blocks.items() for line in lines
+                   if " nsw " in line or "@llvm.assume(" in line}
     pending = [("entry", None, z.BoolVal(True), env, 0)]
     while pending:
         label, pred, path, env, depth = pending.pop()
         if depth > 64:
             raise AssertionError(f"unresolved backedge at {label}")
         for line in blocks[label]:
+            if (label, line) in obligations:
+                obligations[label, line].append(path)
             dst, _, inst = line.rpartition(" = ")
             if inst.startswith(("alloca ", "call void @llvm.lifetime.", "call void @keel_trap_")):
                 continue
-            if inst.startswith("store "):
+            if inst.startswith("call void @llvm.assume("):
+                # Never use the assumption itself as a premise.
+                condition = typed(inst.split("(", 1)[1].removesuffix(")"), env)
+                prove(inst, z.And(path, z.Not(condition)))
+            elif inst.startswith("store "):
                 item, addr = inst[6:].split(", ptr ")
                 env[addr.split(",")[0]] = typed(item, env)
             elif inst.startswith("br "):
@@ -177,6 +203,12 @@ def execute(function, inputs):
                 env[dst] = evaluate(inst, env, pred, path)
         else:
             raise ValueError(f"unterminated block {label}")
+    for site, paths in obligations.items():
+        solver = z.SolverFor("QF_BV")
+        solver.set(timeout=15000)
+        solver.add(z.Or(*paths))
+        if solver.check() != z.sat:
+            raise AssertionError(f"unwitnessed precondition site: {site}")
 
 
 def refine(function, probe):
