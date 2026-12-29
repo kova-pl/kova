@@ -1,0 +1,170 @@
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_conc.h"
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+
+enum { TASKS = 10000 };
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    atomic_int polls, drops;
+} frame;
+
+static frame children[TASKS];
+static atomic_bool admitted, stolen;
+static keel_sl_sched_t *pool;
+static pthread_t producer, owner;
+static void *entry(void *p) { return p; }
+
+static void dispose(void *p) {
+    frame *f = p;
+    assert(atomic_fetch_add(&f->drops, 1) == 0);
+}
+
+static void child(void *p) {
+    frame *f = p;
+    int n = atomic_fetch_add(&f->polls, 1);
+    if (n == 0) {
+        if (!pthread_equal(pthread_self(), producer)) atomic_store(&stolen, true);
+        while (!atomic_load(&admitted)) sched_yield();
+        assert(keel_sl_yield_arm() == 1);
+    } else {
+        assert(n == 1);
+        f->resume = NULL;
+    }
+}
+
+static void produce(void *p) {
+    producer = pthread_self();
+    for (int i = 0; i < TASKS; ++i) {
+        children[i].resume = child;
+        children[i].destroy = dispose;
+        assert(keel_sl_sched_spawn(pool, entry, &children[i]) == 0);
+        // Require a steal from the producer before the deque can overflow.
+        if (i == 15) {
+            uint64_t until = keel_monotonic_now_ns() + 5000000000ULL;
+            while (!atomic_load(&stolen)) {
+                assert(keel_monotonic_now_ns() < until);
+                sched_yield();
+            }
+        }
+    }
+    assert(keel_sl_sched_stats(pool).active == TASKS + 1);
+    atomic_store(&admitted, true);
+    ((frame *)p)->resume = NULL;
+}
+
+static void test_pool(void) {
+    keel_execution_stats_t before = keel_execution_stats();
+    pool = keel_sl_sched_create(4, TASKS + 1);
+    frame root = {produce, dispose, 0, 0};
+    assert(pool && keel_sl_sched_spawn(pool, entry, &root) == 0);
+    assert(keel_sl_sched_wait_idle(pool, keel_monotonic_now_ns() + 20000000000ULL));
+    assert(keel_sl_sched_stats(pool).completed == TASKS + 1);
+    keel_sl_sched_destroy(pool);
+    assert(root.drops == 1);
+    for (int i = 0; i < TASKS; ++i)
+        assert(children[i].polls == 2 && children[i].drops == 1);
+    keel_execution_stats_t after = keel_execution_stats();
+    assert(after.stackless_tasks_started - before.stackless_tasks_started == TASKS + 1);
+    assert(after.native_os_thread_tasks_started == 0);
+    assert(after.stackless_steals > before.stackless_steals);
+}
+
+static int32_t hot(keel_coro_frame_hdr_t *f, keel_task_ctx_t *ctx) {
+    (void)ctx;
+    assert(pthread_equal(pthread_self(), owner));
+    return ++f->state < 512 ? KEEL_POLL_TAILCALL : KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t *start(keel_task_ctx_t *ctx, void *p, void *out) {
+    (void)out;
+    keel_coro_frame_link(ctx, p, hot, NULL, "hot", sizeof(keel_coro_frame_hdr_t), 0);
+    return p;
+}
+
+static void test_local(void) {
+    owner = pthread_self();
+    keel_sl_sched_t *s = keel_sl_sched_create_local(2);
+    keel_coro_frame_hdr_t f = {0};
+    uint64_t before = keel_execution_stats().budget_yields;
+    assert(s && keel_sl_sched_spawn_frame(s, start, &f, NULL) == 0);
+    assert(keel_sl_sched_wait_idle(s, 0));
+    assert(f.state == 512 && keel_execution_stats().budget_yields > before);
+    keel_sl_sched_destroy(s);
+}
+
+static void test_ready(void) {
+    keel_task_ctx_t *ctx = keel_task_ctx_create(1);
+    keel_mpmc_chan_t *ch = keel_mpmc_chan_create(1);
+    keel_comutex_t lock;
+    keel_comutex_init(&lock);
+    assert(ctx && ch);
+    keel_task_ctx_t *prev = keel_sl_swap_ctx(ctx);
+    uint64_t before = keel_execution_stats().ready_fastpath_hits;
+    for (int i = 0; i < TASKS; ++i) {
+        int64_t result = 0, value = -1;
+        int32_t slept = -1;
+        assert(!keel_sl_chan_send_init(ctx, (intptr_t)ch, i, &result) && result == 1);
+        assert(!keel_sl_chan_recv_init(ctx, (intptr_t)ch, (intptr_t)&value, &result));
+        assert(result == 1 && value == i);
+        assert(!keel_sl_sync_mutex_lock_init(ctx, (intptr_t)&lock, &result) && result == 1);
+        keel_comutex_unlock(&lock);
+        assert(!keel_sl_sleep_init(ctx, 0, &slept) && slept == 0);
+    }
+    assert(keel_execution_stats().ready_fastpath_hits - before == 4 * TASKS);
+    assert(keel_sl_global_stats().frame_bytes_peak == 0);
+    keel_sl_swap_ctx(prev);
+    keel_mpmc_chan_destroy(ch);
+    keel_task_ctx_free(ctx);
+}
+
+typedef struct {
+    keel_mpmc_chan_t *ch;
+    keel_cancel_state_t cancel;
+    int64_t value;
+    int32_t status;
+} race;
+
+static keel_coro_frame_hdr_t *receive(keel_task_ctx_t *ctx, void *p, void *out) {
+    (void)out;
+    race *r = p;
+    return keel_sl_mpmc_chan_recv_wait_init(ctx, r->ch, &r->value, &r->cancel, 0, &r->status);
+}
+
+static void *cancel(void *p) {
+    keel_cancel_trigger(p);
+    return NULL;
+}
+
+static void test_cancel(void) {
+    keel_sl_sched_t *s = keel_sl_sched_create(2, 1);
+    assert(s);
+    for (int i = 0; i < 128; ++i) {
+        race r = {.ch = keel_mpmc_chan_create(1), .value = -1};
+        keel_cancel_init(&r.cancel, NULL, 0);
+        assert(r.ch && keel_sl_sched_spawn_frame(s, receive, &r, NULL) == 0);
+        pthread_t thread;
+        assert(!pthread_create(&thread, NULL, cancel, &r.cancel));
+        keel_wait_status_t status;
+        assert(keel_mpmc_chan_try_send_status(r.ch, i, &status) && status == KEEL_WAIT_OK);
+        assert(!pthread_join(thread, NULL));
+        assert(keel_sl_sched_wait_idle(s, keel_monotonic_now_ns() + 5000000000ULL));
+        assert((r.status == KEEL_WAIT_OK && r.value == i) ||
+               (r.status == KEEL_SYNC_WAIT_CANCELED && r.value == -1));
+        keel_mpmc_chan_destroy(r.ch);
+    }
+    assert(keel_sl_sched_stats(s).completed == 128);
+    keel_sl_sched_destroy(s);
+}
+
+int main(void) {
+    test_ready();
+    test_pool();
+    test_local();
+    test_cancel();
+    return 0;
+}
