@@ -21,7 +21,7 @@ class Perf3(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.exe = Path(tmp.name) / "program"
-        self.env = dict(os.environ, KEEL_CGU_CACHE="0", KOVA_CGU_CACHE="0")
+        self.env = dict(os.environ, KOVA_NO_CACHE="1", KEEL_CGU_CACHE="0", KOVA_CGU_CACHE="0")
 
     def build(self, name, *flags):
         source = Path(__file__).with_name(name + ".kova")
@@ -34,6 +34,16 @@ class Perf3(unittest.TestCase):
             subprocess.run([self.exe], check=True, timeout=240)
         self.build(name, "-O0", "--emit-llvm")
         return self.exe.read_text()
+
+    def test_cleanup(self):
+        ir = self.check_fixture("cleanup")
+        for name, count in (("choose", 2), ("cycle", 1), ("checked", 2)):
+            fn = body(ir, name)
+            self.assertEqual(len(re.findall(r"^defer\.tail\d*:", fn, re.M)), count)
+            self.assertEqual(fn.count("call void @kova_fn_record"), count)
+            self.assertEqual(fn.count("call void @keel_cancel_shield_leave"), 1)
+        self.assertIn("phi i1", body(ir, "cycle"))
+        self.assertEqual(body(ir, "choose").count("ret i64"), 1)
 
     def test_slice(self):
         ir = self.check_fixture("slice")
