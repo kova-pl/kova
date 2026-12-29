@@ -645,9 +645,15 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
     return (cgu_opts, eff_max_cgus)
 }
 
-fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
+fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let view = cbpir_validate_view(cbpir_bytes)?
+    return qbuild_lower_view_to_cas(cfg, pkg_name, view, is_entry_pkg)
+}
+
+fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
+                            view: CbpirView, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
+    let cbpir_bytes = view.blob
     let hdr = view.header
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
@@ -774,7 +780,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
     let mut hits: i64 = 0
     let mut misses: i64 = 0
     with (mem: lower_arena) {
-        match qbuild_lower_pkg_to_cas(cfg, inp.pkg_name, blake3_hex_bytes(domain_byte_string(inp.cbpir_bytes)), inp.cbpir_bytes, inp.is_entry_pkg) {
+        match qbuild_lower_pkg_to_cas(cfg, inp.pkg_name, inp.cbpir_bytes, inp.is_entry_pkg) {
             Ok(res) => {
                 ok = true
                 tmp_handles = res.0
@@ -3248,7 +3254,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         }
         let start = all_paths.len()
         // Only live packages need an object cache key.
-        let digest = blake3_hex_bytes(domain_byte_string(pkg.blob))
+        let owner_digest = qbuild_body_neutral_owner_digest(pkg.blob)
         let allowed = reach.pkg_fn_reachable.index_get(pi)
         let total_def = reach.pkg_total_defined.index_get(pi)
         let reach_def = reach.pkg_reachable_defined.index_get(pi)
@@ -3268,9 +3274,9 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
                 let subset = buf_new()
                 defer { unsafe { keel_buf_free(subset) } }
                 for fid in sh.fn_ids { buf_push_str(subset, "/" + i64_text(qdb_i64(fid))) }
-                qbuild_mono_fn_cache_key(cfg, qbuild_body_neutral_owner_digest(pkg.blob), pkg.is_entry, buf_as_str(subset), fn_dig)
+                qbuild_mono_fn_cache_key(cfg, owner_digest, pkg.is_entry, buf_as_str(subset), fn_dig)
             } else {
-                qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, qbuild_body_neutral_owner_digest(pkg.blob), sh.shard_id, shard_count, pkg.is_entry, fn_dig, true)
+                qbuild_shard_cache_key_ext(cfg, pkg.pkg_name, owner_digest, sh.shard_id, shard_count, pkg.is_entry, fn_dig, true)
             }
             let mut hit_path = ""
             if use_cas {
@@ -3351,7 +3357,6 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             defer linked.drop()
             collect_dispatch(blob, rec.pkg_name, linked, dispatch) catch e { return Err(e.message()) }
         }
-        let digest = blake3_hex_bytes(domain_byte_string(blob))
         let view = cbpir_validate_view(blob)?
         let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(view))
         let expected_shards = cbpir_partition_view(view, eff_max_cgus, cgu_opts)?
@@ -3366,6 +3371,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let mut all_valid = (!pkg_rep.was_green || qbuild_cgu_cache_enabled(cfg)) && ae.cgu_handles.len() > 0
         let start = out_objects.len()
         if all_valid {
+            let owner_digest = qbuild_body_neutral_owner_digest(blob)
             let mut ci: i64 = 0
             while ci < ae.cgu_handles.len() {
                 let h = ae.cgu_handles.index_get(ci)
@@ -3389,9 +3395,9 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
                     si2 += 1
                 }
                 let expected_key = if mono {
-                    qbuild_mono_fn_cache_key(cfg, qbuild_body_neutral_owner_digest(blob), is_entry, subset, sh_digest)
+                    qbuild_mono_fn_cache_key(cfg, owner_digest, is_entry, subset, sh_digest)
                 } else {
-                    qbuild_shard_cache_key_ext(cfg, rec.pkg_name, qbuild_body_neutral_owner_digest(blob), h.cgu_index, ae.cgu_handles.len(), is_entry, sh_digest, true)
+                    qbuild_shard_cache_key_ext(cfg, rec.pkg_name, owner_digest, h.cgu_index, ae.cgu_handles.len(), is_entry, sh_digest, true)
                 }
                 if h.cgu_digest != query_hash_fnv64(expected_key) ||
                    !qbuild_cached_object_valid(h.object_path, qbuild_want_split_dwarf(cfg)) {
@@ -3406,7 +3412,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             while ci < ae.cgu_handles.len() { out_objects.push(ae.cgu_handles.index_get(ci).object_path); ci += 1 }
             if pkg_rep.was_green { extra_hits += ae.cgu_handles.len() }
         } else {
-            let lower_res = qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, digest, blob, is_entry)
+            let lower_res = qbuild_lower_view_to_cas(cfg, rec.pkg_name, view, is_entry)
             let (fresh_handles, h, m) = lower_res?
             extra_hits += h; extra_misses += m
             let mut ci: i64 = 0
