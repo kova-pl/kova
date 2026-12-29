@@ -1,0 +1,95 @@
+#include "rt_sched_mail.h"
+
+/* Physical worker TLS. kova_sched_active_worker may also identify a
+ * compensation carrier, which cannot consume pinned work. */
+extern uintptr_t kova_ws_owner(void);
+
+enum { FREE, CLAIMED, CONTENDED };
+
+struct keel_sched_mail {
+    _Alignas(64) kova_mail_queue_t queue;
+    atomic_uint claim;
+};
+
+bool kova_sched_mail_init(ws_worker_t* worker) {
+    worker->mail = keel_task_aligned_alloc(2 * sizeof(*worker->mail));
+    if (!worker->mail) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+        keel_sched_mail_t* mail = &worker->mail[i];
+        kova_mail_queue_init(&mail->queue);
+        atomic_init(&mail->claim, FREE);
+        atomic_init(&worker->has_mail[i], false);
+        if (!atomic_is_lock_free(&mail->queue.head) || !atomic_is_lock_free(&mail->claim)) {
+            kova_sched_mail_destroy(worker);
+            return false;
+        }
+    }
+    return true;
+}
+
+void kova_sched_mail_destroy(ws_worker_t* worker) {
+    keel_task_aligned_free(worker->mail);
+    worker->mail = NULL;
+}
+
+void kova_sched_mail_push(ws_worker_t* worker, unsigned lane, keel_sl_task_layout_t* task) {
+    kova_mail_enqueue(&worker->mail[lane].queue, task);
+    /* No task access after the release link. The submitter notifies after
+     * this store, including when it closes a publication gap. */
+    atomic_store_explicit(&worker->has_mail[lane], true, memory_order_release);
+}
+
+static bool try_claim(ws_worker_t* worker, keel_sched_mail_t* mail) {
+    unsigned state = FREE;
+    if (atomic_compare_exchange_strong_explicit(&mail->claim, &state, CLAIMED,
+                                                 memory_order_acquire, memory_order_relaxed))
+        return true;
+    /* A worker doing its final probe can lose to a consumer about to
+     * dispatch a blocking task. Ask that consumer to wake a replacement.
+     * If it already released the cursor, send the notification ourselves. */
+    if (state == CLAIMED &&
+        !atomic_compare_exchange_strong_explicit(&mail->claim, &state, CONTENDED,
+                                                  memory_order_release, memory_order_relaxed) &&
+        state == FREE)
+        kova_sched_idle_publish(worker->sched, worker, false);
+    return false;
+}
+
+size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
+                             keel_sl_task_layout_t** out, size_t limit) {
+    atomic_bool* hint = &worker->has_mail[lane];
+    if (!limit || !atomic_load_explicit(hint, memory_order_acquire)) return 0;
+    keel_sched_mail_t* mail = &worker->mail[lane];
+    if (lane == KEEL_MAIL_PINNED) {
+        if (kova_ws_owner() != (uintptr_t)worker) return 0;
+    } else if (!try_claim(worker, mail)) {
+        return 0;
+    }
+
+    size_t count = 0;
+    while (count < limit) {
+        uintptr_t link = kova_mail_poll(&mail->queue);
+        if (link == KOVA_MAIL_EMPTY) {
+            /* Acquire any publication racing the clear, then recheck.
+             * A later publisher will set the hint and notify normally. */
+            atomic_exchange_explicit(hint, false, memory_order_acq_rel);
+            link = kova_mail_poll(&mail->queue);
+            if (link == KOVA_MAIL_EMPTY) break;
+            atomic_store_explicit(hint, true, memory_order_release);
+        }
+        /* A suspended producer can delay this lane. Leave the hint set
+         * and let its post-link notification drive the retry. */
+        if (link == KOVA_MAIL_GAP) break;
+        out[count++] = kova_mail_task(link);
+    }
+    if (lane == KEEL_MAIL_STEALABLE &&
+        atomic_exchange_explicit(&mail->claim, FREE, memory_order_acq_rel) == CONTENDED &&
+        atomic_load_explicit(hint, memory_order_acquire))
+        kova_sched_idle_publish(worker->sched, worker, false);
+    return count;
+}
+
+keel_sl_task_layout_t* kova_sched_mail_try_pop(ws_worker_t* worker, unsigned lane) {
+    keel_sl_task_layout_t* task;
+    return kova_sched_mail_drain(worker, lane, &task, 1) ? task : NULL;
+}

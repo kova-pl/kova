@@ -42,3 +42,7 @@ static inline uintptr_t kova_mail_poll(kova_mail_queue_t* queue) {
 static inline keel_sl_task_layout_t* kova_mail_task(uintptr_t link) {
     return (keel_sl_task_layout_t*)(link - offsetof(keel_sl_task_layout_t, mail_next));
 }
+
+/* At most limit detached tasks. No consumer claim survives the call. */
+size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
+                             keel_sl_task_layout_t** out, size_t limit);
