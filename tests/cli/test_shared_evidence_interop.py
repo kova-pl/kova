@@ -249,9 +249,9 @@ class TestSharedEvidenceInterop(unittest.TestCase):
         self.assertEqual(adoc["exit_code"], expected_exit)
         self.assertIs(adoc["proved"], expected_proved)
         self.assertIs(adoc["ok"], expected_exit == 0)
-        self.assertEqual(jdoc["receipt_digest"], adoc["receipt_digest"])
-        self.assertEqual(jdoc["invalidation"]["invalidation_digest"], adoc["invalidation_digest"])
         self.assertEqual(jdoc["summary"], adoc["summary"])
+        self.assertEqual(jdoc["invalidation"]["invalidation_digest"], adoc["invalidation_digest"])
+        self.assertEqual(jdoc["receipt_digest"], adoc["receipt_digest"])
 
         human_all = r_human.stdout + r_human.stderr
         self.assertIn(expected_verdict, human_all)
@@ -493,8 +493,18 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
+            # A wall-clock deadline can expire on different goals in each run.
+            # Keep the live deadline check, then compare receipts with a fixed
+            # Z3 work budget so all three invocations have the same evidence.
+            live = self.run_kova(["verify", "--json", "--solver", self.z3,
+                                  "--timeout-ms", "1", str(p_to)])
+            self.assertEqual(live.returncode, spec["exit_code"], live.stdout + live.stderr)
+            deadline = json.loads(live.stdout)
+            self.assertEqual(deadline["verdict"], spec["verdict"])
+            self.assertGreaterEqual(deadline["summary"]["goals_timeout"], 1)
+
             h, j, a = self.assert_verify_surfaces(
-                ["--solver", self.z3, "--timeout-ms", "1", str(p_to)],
+                ["--solver", self.z3, "--rlimit", "1", str(p_to)],
                 expected_verdict=spec["verdict"],
                 expected_status=spec["status"],
                 expected_class=spec["evidence_class"],
