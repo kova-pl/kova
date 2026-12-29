@@ -36,5 +36,8 @@ class TypedCbpirTests(unittest.TestCase):
     def test_same_name_result_arms(self):
         self.run_fixture("same_name", "--coro-mode=stackless", "--release")
 
+    def test_reassign_slice_pointer(self):
+        self.run_fixture("reassign")
+
     def test_typed_pool(self):
         self.run_fixture("typed_pool")
