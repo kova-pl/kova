@@ -50,6 +50,17 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 10, run.stderr)
                 self.assertEqual(run.stdout.splitlines(), [b"body"])
 
+    def test_grounding_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "typed.json"
+            doc = contracts()
+            inputs = doc["contracts"]["step"]["inputs"]
+            for upper, code, status in ((9999, 10, "budget_exceeded"), (65536, 2, "invalid_model")):
+                inputs["extra"] = ["u16", 0, upper]
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                report = self.invoke(code, "--depth=1", "--solver=/missing/z3", model=path)
+                self.assertEqual(report["status"], status)
+
     def test_errors(self):
         for args in ([], ["--depth=-1"], ["--depth=1.0"], ["--depth=1", "--emit-facts", "x"],
                      ["--depth=1", "--depth=0"]):

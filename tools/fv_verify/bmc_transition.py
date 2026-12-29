@@ -5,6 +5,10 @@ from operator import eq, ne, lt, le, gt, ge
 from . import bmc_model
 
 
+class GroundingBudgetExceeded(Exception):
+    """The cumulative state and input product exceeds the grounding limit."""
+
+
 class Trap(Exception):
     """A well-definedness condition failed on an evaluated path."""
 
@@ -121,7 +125,8 @@ def lower(document, obligations=None):
             domains[k] = range(lo, hi + 1)
             count *= hi - lo + 1
         work += count
-        require(work <= 50000, "grounding budget exceeded")
+        if work > 50000:
+            raise GroundingBudgetExceeded("grounding budget exceeded")
         ty, guard = compile_expr(clause["requires"], env_types)
         require(ty == "bool")
         writes = {}

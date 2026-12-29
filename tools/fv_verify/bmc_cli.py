@@ -18,7 +18,7 @@ from tools.fv_verify.bmc_evidence import decode
 from tools.fv_verify.bmc_receipt import digest, encode, matches, receipt
 from tools.fv_verify.bmc_schedule import Schedule
 from tools.fv_verify.bmc_solver import Failure, MAX_MS, MAX_DEPTH, solve, supervised
-from tools.fv_verify.bmc_transition import lower, Trap, require
+from tools.fv_verify.bmc_transition import GroundingBudgetExceeded, lower, Trap, require
 
 
 class Options(argparse.ArgumentParser):
@@ -152,6 +152,8 @@ def run(compiler, opts):
 def main(compiler, args):
     try:
         report = run(compiler, parse(args))
+    except GroundingBudgetExceeded:
+        report = dict(status="budget_exceeded")
     except Trap as trap:
         report = dict(status="trap", reason=str(trap))
     except Failure as exc:
