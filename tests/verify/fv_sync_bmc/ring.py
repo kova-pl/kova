@@ -9,17 +9,22 @@ class Ring:
     initial = dict(head=0, even=-1, odd=-1, cursor=0, lag=0, reads=0, received=-1,
                    expected=-1, prev_head=0, prev_cursor=0, prev_lag=0, closed=0,
                    active=1, wait=IDLE, prev_wait=IDLE, retired=0, refs=2)
-    anchors = {"std/sync/broadcast/broadcast.kova": (
+    anchors = {"std/sync/queue_core.kova": (
+        "fn oldest(", "if head > width { return head - width }", "return 0",
+        "fn bucket(", "return sequence % width", "fn publish(",
+        "if closed || head == 9223372036854775807 { return -1 }", "return head + 1"),
+        "std/sync/broadcast/broadcast.kova": (
         "fn signal_locked(", "slot.active == 1 && (!only_waiting || slot.waiting != 0)",
         "slot.wake.complete()", "fn close_locked(", "self.signal_locked(false)",
-        "pub fn send(", "state_closed_word()) != 0", "self.ring.set(head % width, value)",
-        "state_head_word(), head + 1", "self.signal_locked(true)",
+        "pub fn send(", "state_closed_word()) != 0", "let next = queue_core.publish(head, closed)",
+        "if next < 0", "self.ring.set(queue_core.bucket(head, width), move entry)",
+        "state_head_word(), next", "self.signal_locked(true)",
         "fn retire_locked(", "retired.wake.destroy()", "fn take_locked(",
         "slot.active != 1 || slot.generation != self.generation",
-        "if slot.cursor < oldest", "let skipped = oldest - slot.cursor", "slot.cursor = oldest",
-        "if slot.cursor < head", "slot.cursor = sequence + 1", "ring.iter_get(sequence % width)",
+        "queue_core.oldest(head, width)", "if slot.cursor < oldest", "let skipped = oldest - slot.cursor", "slot.cursor = oldest",
+        "if slot.cursor < head", "slot.cursor = sequence + 1", "retain_entry[T](self.broadcast.ring, queue_core.bucket(sequence, width))",
         "state_closed_word()) != 0", "fn recv_with_timeout(", "broadcast.retain()",
-        "defer broadcast.release()", "while true", "match self.take_locked()",
+        "defer broadcast.release()", "while true", "let result = self.take_locked()",
         "slot.waiting = 1", "wake.wait_deadline(limit)", "broadcast.lock_gate()",
         "if slot.active == -1", "self.retire_locked(slot)", "broadcast.release()",
         "slot.waiting = 0", "slot.wake = Completion.create()", "slot.active = -1",

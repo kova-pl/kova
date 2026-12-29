@@ -10,12 +10,16 @@ class Quota:
     initial = dict(p1=NEW, p2=NEW, free1=0, free2=0, used=0, reserved=0,
                    head=0, tail=0, closed=0, reader=READY, canceled=0, sent=0, taken=0,
                    claimed=0, first_sent=0, second_sent=0)
-    anchors = {"std/sync/byte_channel.kova": (
-        "fn byte_reserve(", "node.bytes > state.limit_bytes - state.used_bytes - state.reserved_bytes",
-        "node.held = true", "state.reserved_bytes += node.bytes",
-        "fn byte_pop_head(", "state.used_bytes -= node.bytes", "fn byte_claim_node(",
+    anchors = {"std/sync/queue_core.kova": (
+        "fn reserve(", "if closed || charge > available - held { return -1 }",
+        "return held + charge", "fn release(", "return used - charge"),
+        "std/sync/byte_channel.kova": (
+        "fn byte_reserve(", "queue_core.reserve(state.closed, state.limit_bytes - state.used_bytes, state.reserved_bytes, node.bytes)",
+        "if held < 0",
+        "node.held = true", "state.reserved_bytes = held",
+        "fn byte_pop_head(", "state.used_bytes = queue_core.release(state.used_bytes, node.bytes)", "fn byte_claim_node(",
         "if claimed != 0", "if state.closed { return BYTE_WAIT_CLOSED }",
-        "fn byte_unlink_reservation(", "state.reserved_bytes -= node.bytes",
+        "fn byte_unlink_reservation(", "state.reserved_bytes = queue_core.release(state.reserved_bytes, node.bytes)",
         "fn byte_release_claim(", "keel_sync_resource_publish(gate, owner, 0)",
         "fn finish_request(", "if status != BYTE_WAIT_OK", "__free_state(address)",
         "fn try_send_reserved(", "if current.closed", "__free_state(address)",

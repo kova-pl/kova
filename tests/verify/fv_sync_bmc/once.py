@@ -13,12 +13,14 @@ class Once:
         self.atomic = atomic
         if atomic:
             self.anchors = {"std/sync/once_lock.kova": (
-                "fn claim(", "atomic_load_i64(word, .Acquire)", "if state == INIT",
-                "atomic_cmpxchg_i64_relaxed_failure(word, UNINIT, INITIALIZING, 0, .Acquire)",
-                "fn publish(", "self.slot.write(move value)",
-                "atomic_store_i64(self.slot.word(), INIT, .Release)",
-                "errdefer atomic_store_i64(self.slot.word(), UNINIT, .Release)",
-                "self.publish(init())")}
+                "fn claim(", "let lease = -builtin.lossy_to[i64](id)", "atomic_load_i64(word, .Acquire)", "if state == INIT",
+                "atomic_cmpxchg_i64_relaxed_failure(word, UNINIT, lease, 0, .Acquire)",
+                "fn arm(", "atomic_store_i64(word, UNINIT, .Release)",
+                "keel_cleanup_register_owned(key, rollback, self.word())",
+                "fn publish(", "*storage = move value",
+                "atomic_store_i64(unsafe { self.word() }, INIT, .Release)",
+                "fn with_or_init", "self.slot.arm(key)", "let value = init()",
+                "keel_cleanup_remove(key)", "self.slot.publish(move value)")}
         else:
             self.anchors = {"std/sync/locks.kova": (
                 "struct OnceState", "fn is_ready(", "self.state.ready.address), .Acquire",

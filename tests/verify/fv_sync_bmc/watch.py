@@ -11,8 +11,8 @@ class Watch:
     mutants = {"split_read": "coherent", "forget_version": "deadlock",
                "retry_changed": "completion"}
     anchors = {"std/sync/watch_flight.kova": (
-        "pub struct Watch[T]", "pub fn send(self, value: T)", "self.gate.lock()",
-        "defer self.gate.unlock()", "self.value_cell.set(value)",
+        "pub struct Watch[T]", "pub fn send(self, move value: T)", "self.gate.lock()",
+        "defer self.gate.unlock()", "self.value_cell.set(move value)",
         "self.version_cell.set(self.version_cell.get() + 1)",
         "pub fn recv_if_changed(", "self.gate.lock()", "defer self.gate.unlock()",
         "let current = self.version_cell.get()", "if current == seen_version",
