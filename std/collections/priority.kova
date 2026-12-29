@@ -73,30 +73,42 @@ impl[T] PriorityQueue[T] {
 
     pub fn try_with_capacity(capacity: i64) -> Result[PriorityQueue[T], CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
-        let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
         let mut out = PriorityQueue[T].new()
-        out.try_reserve_total(total)?
+        out.try_reserve_total(capacity)?
         return Ok(out)
     }
 
-    pub fn reserve(mut self, additional: usize) -> void {
+    pub fn reserve(mut self, additional: i64) -> void {
         self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
     }
 
-    pub fn reserve_total(mut self, capacity: usize) -> void {
+    pub fn reserve_total(mut self, capacity: i64) -> void {
         self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
     }
 
-    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
-        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
-        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
-        return self.try_reserve_total(count + additional)
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        let target = checked_reserve_target(self.len(), additional, 9223372036854775807)?
+        return self.try_reserve_total(target)
     }
 
-    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
-        self.priorities.try_reserve_total(capacity)?
-        self.sequences.try_reserve_total(capacity)?
-        return self.values.try_reserve_total(capacity)
+    pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
+        return self.reserve_backings(capacity, CollectionObserver.disabled())
+    }
+
+    fn reserve_backings(mut self, target: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        let priorities_cap = self.priorities.next_growth_capacity_observed(target, observer)?
+        let sequences_cap = self.sequences.next_growth_capacity_observed(target, observer)?
+        let values_cap = self.values.next_growth_capacity_observed(target, observer)?
+        let mut priorities = Vec[i64].new()
+        let mut sequences = Vec[u64].new()
+        let mut values = Vec[T].new()
+        priorities.reserve_total_observed(priorities_cap, observer)?
+        sequences.reserve_total_observed(sequences_cap, observer)?
+        values.reserve_total_observed(values_cap, observer)?
+        self.priorities.commit_growth(mut priorities)
+        self.sequences.commit_growth(mut sequences)
+        self.values.commit_growth(mut values)
+        return Ok(void)
     }
 
     fn before(self, left: i64, right: i64) -> bool {
@@ -176,11 +188,13 @@ impl[T] PriorityQueue[T] {
     }
 
     fn reserve_push_observed(mut self, count: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
-        let target = count + 1
-        self.priorities.reserve_total_observed(target, observer)?
-        self.sequences.reserve_total_observed(target, observer)?
-        self.values.reserve_total_observed(target, observer)?
-        return Ok(void)
+        let target = checked_reserve_target(count, 1, 9223372036854775807) catch kind {
+            if let CollectionErrorKind.CapacityExceeded = kind {
+                observer.reject(CollectionResourceOp.CapacityRejected)
+            }
+            return Err(kind)
+        }
+        return self.reserve_backings(target, observer)
     }
 
     /// COL-00 / COL-13 `push_reserved`: strictly prohibits container backing growth.

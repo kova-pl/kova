@@ -3,6 +3,7 @@
 //! Zero global state; zero KIR / legacy `state_core` / `state_types` imports.
 package kova_stage1
 
+import stage1.hir_facts.fact_contract.{FACT_CLONE_NONE, FACT_CLONE_DERIVED, FACT_CLONE_CONDITIONAL, FACT_CLONE_UNCONDITIONAL}
 import runtime_abi
 import kinds
 import kova_syntax_arena
@@ -17,7 +18,7 @@ import stage1.abi_flags.{
     CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT,
     CBPIR_TYF_THREAD_BOUND,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_EXTERN, CBPIR_FN_BORROW_MUT_SELF,
-    CBPIR_FN_NO_SUSPEND, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_FAST_MATH,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI,
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -29,12 +30,6 @@ fn hir_e0204_watch(sname: String) -> bool {
 fn hir_e0204_trace(message: String) -> void {
     if unsafe { keel_env_get("KOVA_DEBUG_E0204") } == "1" {
         let _ = stage1_stderr(message + "\n")
-    }
-}
-
-fn hir_reject_fast_math(hir: TypedHir, cbpir_fn_flags: u32, span: AstSpan) -> void {
-    if (cbpir_fn_flags & CBPIR_FN_FAST_MATH) != 0 {
-        hir.diags.error("E0201", span, "@fast_math is only valid on functions")
     }
 }
 
@@ -1183,11 +1178,12 @@ fn hir_validate_trait_impl(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
     while parent_index < parents.len() {
         let name = parents.index_get(parent_index)
         let parent_id = hir_resolve_trait_id(ctx, name)
-        if !type_satisfies_trait_bound(hir, ctx, im.def_id, chk.target_tid, parent_id) {
+        if !type_satisfies_trait_bound_for_impl(hir, ctx, im.def_id, chk.target_tid, parent_id) {
             hir.diags.error("E0723", chk.span, "missing supertrait " + name + " for " + target_desc)
         }
         parent_index += 1
     }
+    parents.destroy()
     let trait_tp_len = trait_tp_lens.get(hir_i64(chk.trait_id)) ?? hir_u32(0)
 
     let trait_args = DomainVec[u32].with_capacity(chk.trait_arg_len)
@@ -1934,6 +1930,40 @@ fn hir_rebind_imported_private_bounds(hir: TypedHir) {
     }
 }
 
+fn hir_expand_supertrait_bounds(hir: TypedHir, ctx: HirResolveContext, bounds: DomainVec[HirTypeParamBound]) {
+    let mut bound_index: i64 = 0
+    while bound_index < bounds.len() {
+        let mut bound = bounds.index_get(bound_index)
+        let mut trait_index: i64 = 0
+        while trait_index < hir.traits.len() {
+            let tr = hir.traits.index_get(trait_index)
+            if tr.def_id == bound.trait_id {
+                let parents = DomainVec[String].with_capacity(4)
+                hir_parse_csv_names(tr.parents, parents)
+                let mut parent_index: i64 = 0
+                while parent_index < parents.len() {
+                    let parent_id = hir_resolve_trait_id(ctx, parents.index_get(parent_index))
+                    if parent_id != HIR_NONE {
+                        bound.trait_id = parent_id
+                        let mut existing: i64 = 0
+                        while existing < bounds.len() {
+                            let candidate = bounds.index_get(existing)
+                            if candidate.owner_fn_id == bound.owner_fn_id && candidate.param_idx == bound.param_idx && candidate.trait_id == bound.trait_id { break }
+                            existing += 1
+                        }
+                        if existing == bounds.len() { bounds.push(bound) }
+                    }
+                    parent_index += 1
+                }
+                parents.destroy()
+                break
+            }
+            trait_index += 1
+        }
+        bound_index += 1
+    }
+}
+
 fn hir_disambiguate_colliding_method_links(hir: TypedHir) {
     let counts = DomainMap[String, i64].with_capacity(64)
     defer counts.destroy()
@@ -2076,7 +2106,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     hir.exports.pkg_name = pname
                 }
                 let pann = hir_parse_annotations(arena, stream_opt, decl.data1, hir)
-                hir_reject_fast_math(hir, pann.cbpir_fn_flags, decl.span)
+
                 total_stripped += pann.stripped_count
                 total_abi += pann.abi_count
                 pann.destroy()
@@ -2102,7 +2132,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 let mut sema = ann.sema_flags
@@ -2179,7 +2209,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 let mut sema = ann.sema_flags
@@ -2243,7 +2273,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let hdr = hir_i64(decl.data1)
                 let ann_list = arena.extra_at(hir_u32(hdr))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 let trait_eff = ann.effect_flags
@@ -2318,7 +2348,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let tparams_node = arena.extra_at(hir_u32(hdr + 1))
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
                 hir_validate_decl_annotations(arena, ctx, ann_list, hir, HIR_ANN_TGT_TYPE)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 ann.destroy()
@@ -2358,7 +2388,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let gname = if pat.kind == AST_PAT_BIND { arena.str_at(pat.data0) } else { "" }
                 let ann = hir_parse_annotations(arena, stream_opt, decl.data3, hir)
                 hir_validate_decl_annotations(arena, ctx, decl.data3, hir, HIR_ANN_TGT_CONST)
-                hir_reject_fast_math(hir, ann.cbpir_fn_flags, decl.span)
+
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
                 let mut gty = if decl.data1 != AST_NONE {
@@ -2475,7 +2505,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     let fname = arena.str_at(fn_ast.data0)
                     let fann = hir_parse_annotations(arena, stream_opt, fn_ast.data3, hir)
                     hir_validate_decl_annotations(arena, ctx, fn_ast.data3, hir, HIR_ANN_TGT_FIELD)
-                    hir_reject_fast_math(hir, fann.cbpir_fn_flags, fn_ast.span)
+
                     total_stripped += fann.stripped_count
                     total_abi += fann.abi_count
                     let fty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, td.type_id, fn_ast.data1)
@@ -2625,7 +2655,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     let vname = arena.str_at(vn.data0)
                     let vann = hir_parse_annotations(arena, stream_opt, vn.data3, hir)
                     hir_validate_decl_annotations(arena, ctx, vn.data3, hir, HIR_ANN_TGT_VARIANT)
-                    hir_reject_fast_math(hir, vann.cbpir_fn_flags, vn.span)
+
                     total_stripped += vann.stripped_count
                     total_abi += vann.abi_count
                     vann.destroy()
@@ -2976,7 +3006,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let m_start = hir_i64(arena.extra_at(hir_u32(hdr + 4)))
                 let m_len = hir_i64(arena.extra_at(hir_u32(hdr + 5)))
                 let iann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
-                hir_reject_fast_math(hir, iann.cbpir_fn_flags, decl.span)
+
                 total_stripped += iann.stripped_count
                 total_abi += iann.abi_count
                 let impl_cfg_off = iann.cfg_disabled
@@ -3286,33 +3316,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     // after all local trait and function declarations are available.
     hir_hydrate_imported_impls(hir, ctx, imports, true)
     hir_rebind_imported_private_bounds(hir)
-    let mut bound_index: i64 = 0
-    while bound_index < hir.type_param_bounds.len() {
-        let mut bound = hir.type_param_bounds.index_get(bound_index)
-        let mut trait_index: i64 = 0
-        while trait_index < hir.traits.len() {
-            let tr = hir.traits.index_get(trait_index)
-            if tr.def_id == bound.trait_id {
-                let parents = DomainVec[String].with_capacity(4)
-                hir_parse_csv_names(tr.parents, parents)
-                let mut parent_index: i64 = 0
-                while parent_index < parents.len() {
-                    bound.trait_id = hir_resolve_trait_id(ctx, parents.index_get(parent_index))
-                    let mut existing: i64 = 0
-                    while existing < hir.type_param_bounds.len() {
-                        let candidate = hir.type_param_bounds.index_get(existing)
-                        if candidate.owner_fn_id == bound.owner_fn_id && candidate.param_idx == bound.param_idx && candidate.trait_id == bound.trait_id { break }
-                        existing += 1
-                    }
-                    if existing == hir.type_param_bounds.len() { hir.type_param_bounds.push(bound) }
-                    parent_index += 1
-                }
-                break
-            }
-            trait_index += 1
-        }
-        bound_index += 1
-    }
+    hir_expand_supertrait_bounds(hir, ctx, hir.type_param_bounds)
+    hir_expand_supertrait_bounds(hir, ctx, hir.impl_type_param_bounds)
 
     // Validate all local trait impls now that every trait in the package has been collected
     let mut tci: i64 = 0
@@ -3552,6 +3557,47 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
 
 // ── Extract `PkgExports` & Compute Red-Green `exports_digest: u64` ────────────
 
+pub fn hdrv_clone_kind_and_bounds(hir: TypedHir, target_tid: TypeId) -> (i64, String) {
+    let mut kind: i64 = FACT_CLONE_NONE
+    let mut bounds = ""
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        i += 1
+        if im.trait_sym == HIR_NONE { continue }
+        let tname = hir.pool.sym_text(im.trait_sym)
+        if !str_eq(tname, "Clone") && !str_eq(hir_last_dot_segment(tname), "Clone") { continue }
+        if im.target_type_id != target_tid { continue }
+        if hir.pool.type_row(im.target_type_id).kind == HIR_TY_STRUCT ||
+           hir.pool.type_row(im.target_type_id).kind == HIR_TY_ENUM {
+            let target_row = hir.pool.type_row(im.target_type_id)
+            let target_def = hir.pool.type_row(target_tid)
+            if target_row.def_id != target_def.def_id { continue }
+        }
+        kind = FACT_CLONE_UNCONDITIONAL
+        let mut b: i64 = 0
+        while b < hir.impl_type_param_bounds.len() {
+            let bound = hir.impl_type_param_bounds.index_get(b)
+            if bound.owner_fn_id == im.def_id {
+                if bounds != "" { bounds = bounds + "," }
+                bounds = bounds + hir_fmt_u32(bound.param_idx) + ":" + hir_format_bound_trait_with_args(hir, bound)
+                kind = FACT_CLONE_CONDITIONAL
+            }
+            b += 1
+        }
+        if kind == FACT_CLONE_UNCONDITIONAL &&
+           (hir.impl_type_param_lens.get(hir_i64(im.def_id)) ?? 0) > 0 {
+            kind = FACT_CLONE_CONDITIONAL
+        }
+        if kind == FACT_CLONE_UNCONDITIONAL &&
+           (hir_is_derive_impl_placeholder(hir, im) || (hir.attributes.get("$derive$" + hir_fmt_u32(im.def_id)) ?? "") == "Clone" ||
+            (hir.attributes.get("$derive_clone$" + hir_fmt_u32(im.def_id)) ?? "") == "true") {
+            kind = FACT_CLONE_DERIVED
+        }
+    }
+    return (kind, bounds)
+}
+
 pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     hir_disambiguate_colliding_method_links(hir)
     hir.exports.destroy()
@@ -3629,6 +3675,16 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                     exp.str_pool.push(hir.pool.canonical_type_key(head))
                 }
             }
+            let (clone_kind, bounds) = hdrv_clone_kind_and_bounds(hir, td.type_id)
+            let mut own = fnv_mix_str(0xcbf29ce484222325, bounds)
+            own = fnv_mix_u64(own, builtin.bitcast[u64](clone_kind))
+            own = fnv_mix_u64(own, hir_u64(hir_copy_capability(hir, td.type_id)))
+            if hir_type_has_explicit_drop(hir, td.type_id) { own = fnv_mix_str(own, "Drop") }
+            let mut origin = td
+            if td.kind == 255 {
+                let id = hir.pool.type_row(td.type_id).def_id
+                if id != HIR_NONE && hir_i64(id) < hir.types.len() { origin = hir.types.index_get(hir_i64(id)) }
+            }
             exp.types.push(ExportedType {
                 pkg_name: hir.module.pkg_name,
                 name: hir.pool.sym_text(td.name_sym),
@@ -3643,6 +3699,10 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
                 variant_len: td.variant_len,
                 checked_head_start: checked_head_start,
                 checked_head_len: hir_u32(exp.str_pool.len()) - checked_head_start,
+                tparam_value_mask: (hir.pool.tparam_value_masks.get(hir_i64(td.type_id)) ?? 0),
+                ownership_digest: own,
+                defining_pkg: hir.pool.sym_text(origin.pkg_sym),
+                defining_sym: hir.pool.sym_text(origin.name_sym),
             })
         }
         i += 1
@@ -3857,6 +3917,7 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     // 6. Export `pub`-reachable shared monomorphizations (`share-generics`)
     hir_collect_pub_reachable_shared_monos(hir, exp.shared_monos)
 
+    exp.ownership_digest = exp.compute_ownership_digest()
     let digest = exp.compute_digest()
     exp.exports_digest = digest
     hir.exports = exp

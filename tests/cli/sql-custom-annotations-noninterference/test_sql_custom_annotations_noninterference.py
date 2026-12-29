@@ -4,8 +4,7 @@ Test/example only. No `compiler/`, `std/`, `runtime/`, or C++ edits, no new
 keywords, and no relaxed safety checks.
 
 The named sample `examples/sql_demo/v1_spring_aop_replacement.kova` cannot run
-on this baseline: its pure-Kova SQL engine still calls retired std APIs
-(`Bytes.create`, `Bytes.owned_with_capacity`, `Vec.try_owned_with_capacity`).
+on this baseline: its pure-Kova SQL engine still calls the retired `Bytes.create`.
 The executable twin `v1_spring_aop_replacement_noninterference.kova` keeps the
 sample's annotation block verbatim and its admission/transaction/retry
 contract while staying self-contained, so the differential controls below
@@ -29,12 +28,6 @@ HERE = Path(__file__).resolve().parent
 FIXTURES = HERE / "fixtures"
 EXAMPLE = ROOT / "examples/sql_demo/v1_spring_aop_replacement.kova"
 TWIN = ROOT / "examples/sql_demo/v1_spring_aop_replacement_noninterference.kova"
-
-RETIRED_SQL_ENGINE_APIS = (
-    "Bytes.create",
-    "owned_with_capacity",
-    "try_owned_with_capacity",
-)
 
 # Six explicit admission probes, in source order:
 #   path, method, permission, remaining, admitted, permission-before-budget.
@@ -285,19 +278,16 @@ class NonInterferenceTest(unittest.TestCase):
 
     def test_example_currently_fails_only_on_retired_sql_engine(self):
         errors = self.errors(EXAMPLE)
-        self.assertNotEqual(errors, [])
-        engine = [item for item in errors if "std.bytes.Bytes" in item["message"] or "std.collections.Vec" in item["message"]]
-        self.assertTrue(engine, errors[:5])
-        engine_sources = "\n\n".join(
-            (ROOT / relative).read_text(encoding="utf-8")
-            for relative in (
-                "examples/sql_demo/parser.kova",
-                "examples/sql_demo/storage.kova",
-                "examples/sql_demo/wal.kova",
-            )
+        self.assertTrue(
+            any(
+                item["package"] == "sql_demo.sql"
+                and item["code"] == "E0201"
+                and "`create`" in item["message"]
+                and "`std.bytes.Bytes`" in item["message"]
+                for item in errors
+            ),
+            errors[:5],
         )
-        for api in RETIRED_SQL_ENGINE_APIS:
-            self.assertIn(api, engine_sources)
         self.assertNotEqual(self.run_kova("run", str(EXAMPLE), "--opt=0").returncode, 0)
 
     def test_twin_keeps_annotation_block_verbatim(self):

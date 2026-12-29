@@ -1,0 +1,845 @@
+//! KOV-2059 comprehensive verification matrix for BTreeMap/BTreeSet Ord migration:
+//! - Extreme values across i64/u64/i8/u8/i16/u16/i32/u32/i128/u128/bool/char/String/PairKey/StableKey
+//! - Duplicate key replacement & exact drop semantics
+//! - Empty & degenerate ranges, node splits, sibling borrows, merges, deletions, reverse iteration
+//! - Independent sorted-list differential oracle for BTreeMap and BTreeSet
+//! - R20 mutable value access cannot change key ordering; version invalidation on splits/merges
+//! - R25 non-Copy/non-Clone `@unique` keys AND `@unique` values through splits/borrows/merges/drops
+//! - Reproducible cyclic and oscillating inconsistent `Ord` negative cases with exact drop safety
+
+package main
+
+import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
+import std.collections.{ByteKey, PairKey, StableKey, StableEqKey, StableOrdKey, Vec}
+import std.collections.btree.{BTreeEntryView, BTreeMap, BTreeSet, btree_get_bytes, ordered_key_laws}
+import std.contracts.collections.{KeyDependencies}
+
+// ---------------------------------------------------------------------------
+// Custom key and value types for R20, R25, reverse order, and cyclic tests
+// ---------------------------------------------------------------------------
+
+struct RevI64 {
+    value: i64,
+}
+
+impl PartialEq for RevI64 {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn eq(self, other: RevI64) -> bool { return self.value == other.value }
+}
+
+impl Eq for RevI64 {}
+
+impl PartialOrd for RevI64 {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn partial_cmp(self, other: RevI64) -> Option[Ordering] { return Some(self.cmp(other)) }
+}
+
+impl Ord for RevI64 {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cmp(self, other: RevI64) -> Ordering {
+        return self.value.cmp(other.value).reverse()
+    }
+}
+
+struct TaggedIdentity {
+    id: i64,
+    origin: i64,
+}
+
+impl StableEqKey for TaggedIdentity {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stable_equal(self, other: TaggedIdentity) -> bool { return self.id == other.id }
+}
+
+impl StableOrdKey for TaggedIdentity {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn stable_cmp(self, other: TaggedIdentity) -> Ordering {
+        return self.id.cmp(other.id)
+    }
+}
+
+// Non-Copy, non-Clone `@unique` key implementing `Ord` (R25).
+@unique
+struct UniqueOrdKey {
+    id: i64,
+    slot_id: i64,
+    drops_addr: usize,
+}
+
+impl Drop for UniqueOrdKey {
+    fn drop(move self) -> void {
+        if self.drops_addr == 0 { return }
+        let slot = unsafe {
+            ptr.from_addr[*mut i64](self.drops_addr + builtin.lossy_to[usize](self.slot_id * 8))
+        }
+        unsafe { *slot = *slot + 1 }
+    }
+}
+
+impl PartialEq for UniqueOrdKey {
+    @no_suspend
+    pub fn eq(self, other: UniqueOrdKey) -> bool { return self.id == other.id }
+}
+
+impl Eq for UniqueOrdKey {}
+
+impl PartialOrd for UniqueOrdKey {
+    @no_suspend
+    pub fn partial_cmp(self, other: UniqueOrdKey) -> Option[Ordering] {
+        return Some(self.cmp(other))
+    }
+}
+
+impl Ord for UniqueOrdKey {
+    @no_suspend
+    pub fn cmp(self, other: UniqueOrdKey) -> Ordering {
+        return self.id.cmp(other.id)
+    }
+}
+
+@unique
+struct UniqueVal {
+    slot_id: i64,
+    payload: i64,
+    drops_addr: usize,
+}
+
+impl Drop for UniqueVal {
+    fn drop(move self) -> void {
+        if self.drops_addr == 0 { return }
+        let slot = unsafe {
+            ptr.from_addr[*mut i64](self.drops_addr + builtin.lossy_to[usize](self.slot_id * 8))
+        }
+        unsafe { *slot = *slot + 1 }
+    }
+}
+
+// Reproducible cyclic Ord: 0 < 1 < 2 < 0 (violates transitivity).
+struct CyclicKey {
+    id: i64,
+}
+
+impl PartialEq for CyclicKey {
+    @no_suspend
+    pub fn eq(self, other: CyclicKey) -> bool { return self.id == other.id }
+}
+
+impl Eq for CyclicKey {}
+
+impl PartialOrd for CyclicKey {
+    @no_suspend
+    pub fn partial_cmp(self, other: CyclicKey) -> Option[Ordering] {
+        return Some(self.cmp(other))
+    }
+}
+
+impl Ord for CyclicKey {
+    @no_suspend
+    pub fn cmp(self, other: CyclicKey) -> Ordering {
+        if self.id == other.id { return Ordering.Equal }
+        let a = ((self.id % 3) + 3) % 3
+        let b = ((other.id % 3) + 3) % 3
+        if a == b { return self.id.cmp(other.id) }
+        return if (a + 1) % 3 == b { Ordering.Less } else { Ordering.Greater }
+    }
+}
+
+// Non-Copy `@unique` cyclic & oscillating key to prove memory safety + exact
+// single-drop accounting even under adversarial/inconsistent `Ord`.
+@unique
+struct AdversarialKey {
+    id: i64,
+    slot_id: i64,
+    drops_addr: usize,
+    tick_addr: usize,
+    oscillate: bool,
+}
+
+impl Drop for AdversarialKey {
+    fn drop(move self) -> void {
+        if self.drops_addr == 0 { return }
+        let slot = unsafe {
+            ptr.from_addr[*mut i64](self.drops_addr + builtin.lossy_to[usize](self.slot_id * 8))
+        }
+        unsafe { *slot = *slot + 1 }
+    }
+}
+
+impl PartialEq for AdversarialKey {
+    @no_suspend
+    pub fn eq(self, other: AdversarialKey) -> bool { return self.id == other.id }
+}
+
+impl Eq for AdversarialKey {}
+
+impl PartialOrd for AdversarialKey {
+    @no_suspend
+    pub fn partial_cmp(self, other: AdversarialKey) -> Option[Ordering] {
+        return Some(self.cmp(other))
+    }
+}
+
+impl Ord for AdversarialKey {
+    @no_suspend
+    pub fn cmp(self, other: AdversarialKey) -> Ordering {
+        if self.id == other.id { return Ordering.Equal }
+        if self.oscillate && self.tick_addr != 0 {
+            let p = unsafe { ptr.from_addr[*mut i64](self.tick_addr) }
+            let n = unsafe { *p }
+            unsafe { *p = n + 1 }
+            let base = self.id.cmp(other.id)
+            return if (n & 1) == 0 { base } else { base.reverse() }
+        }
+        let a = ((self.id % 3) + 3) % 3
+        let b = ((other.id % 3) + 3) % 3
+        if a == b { return self.id.cmp(other.id) }
+        return if (a + 1) % 3 == b { Ordering.Less } else { Ordering.Greater }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Independent sorted reference list oracle helpers
+// ---------------------------------------------------------------------------
+
+fn oracle_lower_bound(keys: []i64, key: i64) -> i64 {
+    let mut lo = 0
+    let mut hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if keys[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+fn oracle_insert_pair(mut keys: Vec[i64], mut vals: Vec[i64], key: i64, val: i64) -> Option[i64] {
+    let pos = oracle_lower_bound(keys.as_slice(), key)
+    if pos < keys.len() && keys.index_get(pos) == key {
+        let old = vals.index_get(pos)
+        vals.index_set(pos, val)
+        return Some(old)
+    }
+    keys.push(key)
+    vals.push(val)
+    let mut i = keys.len() - 1
+    while i > pos {
+        keys.index_set(i, keys.index_get(i - 1))
+        vals.index_set(i, vals.index_get(i - 1))
+        i -= 1
+    }
+    keys.index_set(pos, key)
+    vals.index_set(pos, val)
+    return None
+}
+
+fn oracle_remove_pair(mut keys: Vec[i64], mut vals: Vec[i64], key: i64) -> Option[i64] {
+    let pos = oracle_lower_bound(keys.as_slice(), key)
+    if pos >= keys.len() || keys.index_get(pos) != key { return None }
+    let old = vals.index_get(pos)
+    let _ = keys.remove(pos)
+    let _ = vals.remove(pos)
+    return Some(old)
+}
+
+fn verify_map_against_oracle(map: BTreeMap[i64, i64], keys: []i64, vals: []i64) -> void {
+    assert(map.validate())
+    assert_eq(map.len(), keys.len())
+    assert_eq(map.is_empty(), keys.len() == 0)
+
+    let asc = map.entries()
+    defer asc.drop()
+    assert_eq(asc.len(), keys.len())
+    for i in 0..keys.len() {
+        let e = asc.index_get(i)
+        assert_eq(e.key, keys[i])
+        assert_eq(e.value, vals[i])
+        let by_rank = map.iter_get(i)
+        assert_eq(by_rank.key, keys[i])
+        assert_eq(by_rank.value, vals[i])
+    }
+
+    let desc = map.rev_entries()
+    defer desc.drop()
+    assert_eq(desc.len(), keys.len())
+    let desc_keys = map.rev_keys()
+    defer desc_keys.drop()
+    assert_eq(desc_keys.len(), keys.len())
+    for i in 0..keys.len() {
+        let rev_idx = keys.len() - 1 - i
+        let e = desc.index_get(i)
+        assert_eq(e.key, keys[rev_idx])
+        assert_eq(e.value, vals[rev_idx])
+        assert_eq(desc_keys.index_get(i), keys[rev_idx])
+    }
+}
+
+fn verify_range_against_oracle(
+    map: BTreeMap[i64, i64],
+    set: BTreeSet[i64],
+    keys: []i64,
+    vals: []i64,
+    start: i64,
+    end: i64,
+) -> void {
+    let r = map.range(start, end)
+    defer r.drop()
+    let sr = set.range(start, end)
+    defer sr.drop()
+    let mut count = 0
+    for i in 0..keys.len() {
+        if keys[i] >= start && keys[i] < end {
+            assert(count < r.len())
+            assert_eq(r.index_get(count).key, keys[i])
+            assert_eq(r.index_get(count).value, vals[i])
+            assert_eq(sr.index_get(count), keys[i])
+            count += 1
+        }
+    }
+    assert_eq(r.len(), count)
+    assert_eq(sr.len(), count)
+
+    let ri = map.range_inclusive(start, end)
+    defer ri.drop()
+    let sri = set.range_inclusive(start, end)
+    defer sri.drop()
+    count = 0
+    for i in 0..keys.len() {
+        if keys[i] >= start && keys[i] <= end {
+            assert(count < ri.len())
+            assert_eq(ri.index_get(count).key, keys[i])
+            assert_eq(ri.index_get(count).value, vals[i])
+            assert_eq(sri.index_get(count), keys[i])
+            count += 1
+        }
+    }
+    assert_eq(ri.len(), count)
+    assert_eq(sri.len(), count)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+@test("extreme values across signed, unsigned, char, bool, String, PairKey, and StableKey")
+fn test_extreme_values_and_all_ord_primitives() -> void {
+    let i64_min: i64 = -9223372036854775807 - 1
+    let i64_max: i64 = 9223372036854775807
+    let mut imap = BTreeMap[i64, i64].new()
+    defer imap.drop()
+    let extremes: [7]i64 = [i64_max, 0, i64_min, 1, -1, i64_max - 1, i64_min + 1]
+    for k in extremes {
+        assert(imap.insert(k, k ^ 7).is_none())
+    }
+    assert(imap.validate())
+    assert_eq(imap.len(), 7)
+    assert_eq(imap.first_key() ?? 0, i64_min)
+    assert_eq(imap.last_key() ?? 0, i64_max)
+
+    let ikeys = imap.keys()
+    defer ikeys.drop()
+    assert_eq(ikeys.index_get(0), i64_min)
+    assert_eq(ikeys.index_get(1), i64_min + 1)
+    assert_eq(ikeys.index_get(2), -1)
+    assert_eq(ikeys.index_get(3), 0)
+    assert_eq(ikeys.index_get(4), 1)
+    assert_eq(ikeys.index_get(5), i64_max - 1)
+    assert_eq(ikeys.index_get(6), i64_max)
+
+    // Full extreme range vs inverted extreme range vs point ranges.
+    let full = imap.range_inclusive(i64_min, i64_max)
+    defer full.drop()
+    assert_eq(full.len(), 7)
+    let half = imap.range(i64_min, i64_max)
+    defer half.drop()
+    assert_eq(half.len(), 6)
+    let inverted = imap.range_inclusive(i64_max, i64_min)
+    defer inverted.drop()
+    assert_eq(inverted.len(), 0)
+    let min_only = imap.range_inclusive(i64_min, i64_min)
+    defer min_only.drop()
+    assert_eq(min_only.len(), 1)
+    assert_eq(min_only.index_get(0).key, i64_min)
+    let min_half = imap.range(i64_min, i64_min)
+    defer min_half.drop()
+    assert_eq(min_half.len(), 0)
+
+    // u64 extremes including > i64::MAX and u64::MAX.
+    let u64_mid_hi: u64 = 9223372036854775808
+    let u64_max: u64 = 18446744073709551615
+    let mut uset = BTreeSet[u64].new()
+    defer uset.drop()
+    assert(uset.insert(u64_max))
+    assert(uset.insert(0))
+    assert(uset.insert(u64_mid_hi))
+    assert(uset.insert(9223372036854775807))
+    assert(uset.insert(u64_max - 1))
+    assert(uset.validate())
+    let ukeys = uset.keys()
+    defer ukeys.drop()
+    assert_eq(ukeys.len(), 5)
+    assert_eq(ukeys.index_get(0), 0 as u64)
+    assert_eq(ukeys.index_get(1), 9223372036854775807 as u64)
+    assert_eq(ukeys.index_get(2), u64_mid_hi)
+    assert_eq(ukeys.index_get(3), u64_max - 1)
+    assert_eq(ukeys.index_get(4), u64_max)
+    let urev = uset.rev_keys()
+    defer urev.drop()
+    assert_eq(urev.index_get(0), u64_max)
+    assert_eq(urev.index_get(4), 0 as u64)
+
+    // Newly enabled std.cmp.Ord primitives: i8, u8, char, i128, u128.
+    let mut cmap = BTreeMap[char, i64].new()
+    defer cmap.drop()
+    let _ = cmap.insert('z', 3)
+    let _ = cmap.insert('a', 1)
+    let _ = cmap.insert('m', 2)
+    assert(cmap.validate())
+    assert_eq(cmap.first_key() ?? ' ', 'a')
+    assert_eq(cmap.last_key() ?? ' ', 'z')
+
+    let mut bmap = BTreeMap[u8, i64].new()
+    defer bmap.drop()
+    let _ = bmap.insert(255 as u8, 255)
+    let _ = bmap.insert(0 as u8, 0)
+    let _ = bmap.insert(128 as u8, 128)
+    assert(bmap.validate())
+    assert_eq(bmap.first_key() ?? (1 as u8), 0 as u8)
+    assert_eq(bmap.last_key() ?? (1 as u8), 255 as u8)
+
+    // Strings: empty, embedded NUL, prefixes, UTF-8, and borrowed byte lookup.
+    let mut smap = BTreeMap[String, i64].new()
+    defer smap.drop()
+    let words: [8]String = ["雪", "a\0c", "", "a", "a\0b", "\0", "aa", "ä"]
+    for i in 0..8 {
+        assert(smap.insert(words[i], i + 100).is_none())
+    }
+    assert(smap.validate())
+    let skeys = smap.keys()
+    defer skeys.drop()
+    assert_eq(skeys.index_get(0), "")
+    assert_eq(skeys.index_get(1), "\0")
+    assert_eq(skeys.index_get(2), "a")
+    assert_eq(skeys.index_get(3), "a\0b")
+    assert_eq(skeys.index_get(4), "a\0c")
+    assert_eq(skeys.index_get(5), "aa")
+    assert_eq(skeys.index_get(6), "ä")
+    assert_eq(skeys.index_get(7), "雪")
+    for i in 0..8 {
+        assert_eq(btree_get_bytes[i64](mut smap, words[i].as_bytes()) ?? -1, i + 100)
+    }
+    assert(btree_get_bytes[i64](mut smap, "missing".as_bytes()).is_none())
+    let empty_srange = smap.range("", "")
+    defer empty_srange.drop()
+    assert_eq(empty_srange.len(), 0)
+    let nul_range = smap.range_inclusive("", "\0")
+    defer nul_range.drop()
+    assert_eq(nul_range.len(), 2)
+    assert_eq(nul_range.index_get(0).key, "")
+    assert_eq(nul_range.index_get(1).key, "\0")
+
+    // PairKey and StableKey[TaggedIdentity] duplicate replacement preserves stored key.
+    let mut pmap = BTreeMap[PairKey[String, i64], i64].new()
+    defer pmap.drop()
+    let _ = pmap.insert(PairKey[String, i64].new("b", 1), 10)
+    let _ = pmap.insert(PairKey[String, i64].new("a", 2), 20)
+    let _ = pmap.insert(PairKey[String, i64].new("a", 1), 30)
+    assert(pmap.validate())
+    assert_eq(pmap.first_value() ?? 0, 30)
+    assert_eq(pmap.last_value() ?? 0, 10)
+
+    let k1 = StableKey[TaggedIdentity].new(TaggedIdentity { id: 5, origin: 111 }, KeyDependencies.ImmutableValue) catch {
+        assert(false); return
+    }
+    let k1_dup = StableKey[TaggedIdentity].new(TaggedIdentity { id: 5, origin: 222 }, KeyDependencies.ImmutableValue) catch {
+        assert(false); return
+    }
+    let mut tmap = BTreeMap[StableKey[TaggedIdentity], i64].new()
+    defer tmap.drop()
+    assert(tmap.insert(k1, 10).is_none())
+    let Some(rep) = tmap.upsert(k1_dup, 20) else { assert(false); return }
+    assert_eq(rep.old_value, 10)
+    assert_eq(rep.unadopted_key.value().origin, 222)
+    assert_eq((tmap.first_key() ?? k1_dup).value().origin, 111)
+}
+
+@test("reverse insertion, reverse deletion, reverse iteration, and Ordering.reverse wrapper")
+fn test_reverse_order_and_iteration() -> void {
+    let mut map = BTreeMap[i64, i64].new()
+    defer map.drop()
+    let mut i = 100
+    while i > 0 {
+        i -= 1
+        assert(map.insert(i, i * 10).is_none())
+    }
+    assert(map.validate())
+    assert(map.height() >= 3)
+
+    let rev = map.rev_entries()
+    defer rev.drop()
+    assert_eq(rev.len(), 100)
+    for idx in 0..100 {
+        let want = 99 - idx
+        assert_eq(rev.index_get(idx).key, want)
+        assert_eq(rev.index_get(idx).value, want * 10)
+        assert_eq(map.iter_get(want).key, want)
+    }
+
+    // Delete in reverse order to exercise right-edge borrows, merges, and root collapse.
+    i = 100
+    while i > 0 {
+        i -= 1
+        assert_eq(map.remove(i) ?? -1, i * 10)
+        assert(map.validate())
+    }
+    assert(map.is_empty())
+
+    // Custom reversed Ord wrapper using `Ordering.reverse()`.
+    let mut rmap = BTreeMap[RevI64, i64].new()
+    defer rmap.drop()
+    for k in 0..48 {
+        assert(rmap.insert(RevI64 { value: k }, k + 1000).is_none())
+    }
+    assert(rmap.validate())
+    let rkeys = rmap.keys()
+    defer rkeys.drop()
+    assert_eq(rkeys.len(), 48)
+    for idx in 0..48 {
+        assert_eq(rkeys.index_get(idx).value, 47 - idx)
+    }
+    let rrange = rmap.range(RevI64 { value: 30 }, RevI64 { value: 25 })
+    defer rrange.drop()
+    assert_eq(rrange.len(), 5)
+    assert_eq(rrange.index_get(0).key.value, 30)
+    assert_eq(rrange.index_get(4).key.value, 26)
+}
+
+@test("differential oracle compares BTreeMap and BTreeSet iteration, queries, and ranges against sorted list")
+fn test_differential_oracle_randomized_and_edge() -> void {
+    let mut map = BTreeMap[i64, i64].new()
+    defer map.drop()
+    let mut set = BTreeSet[i64].new()
+    defer set.drop()
+    let mut ref_keys = Vec[i64].new()
+    defer ref_keys.drop()
+    let mut ref_vals = Vec[i64].new()
+    defer ref_vals.drop()
+
+    let i64_min: i64 = -9223372036854775807 - 1
+    let i64_max: i64 = 9223372036854775807
+    let mut state: u64 = 0x9e3779b97f4a7c15 as u64
+
+    for step in 0..1200 {
+        state = state.wrapping_mul(6364136223846793005 as u64).wrapping_add(1442695040888963407 as u64)
+        let sel = builtin.lossy_to[i64]((state >> (32 as u64)) & (127 as u64))
+        let key: i64 = if sel == 0 { i64_min }
+            else if sel == 1 { i64_max }
+            else if sel == 2 { i64_min + 1 }
+            else if sel == 3 { i64_max - 1 }
+            else { sel - 64 }
+        let op = builtin.lossy_to[i64]((state >> (16 as u64)) % (100 as u64))
+        if op < 58 {
+            let val = step * 7 + 3
+            let want = oracle_insert_pair(mut ref_keys, mut ref_vals, key, val)
+            let got = map.insert(key, val)
+            assert(got == want)
+            let set_changed = set.insert(key)
+            assert_eq(set_changed, want.is_none())
+        } else if op < 86 {
+            let want = oracle_remove_pair(mut ref_keys, mut ref_vals, key)
+            let got = map.remove(key)
+            assert(got == want)
+            let set_removed = set.remove(key)
+            assert_eq(set_removed, want.is_some())
+        } else {
+            // R20: mutate value via `get_mut`, verify key ordering stays intact.
+            let pos = oracle_lower_bound(ref_keys.as_slice(), key)
+            let present = pos < ref_keys.len() && ref_keys.index_get(pos) == key
+            if let Some(slot) = map.get_mut(key) {
+                assert(present)
+                let updated = slot[0] + 11
+                slot[0] = updated
+                ref_vals.index_set(pos, updated)
+            } else {
+                assert(!present)
+            }
+        }
+        if step % 60 == 0 {
+            verify_map_against_oracle(map, ref_keys.as_slice(), ref_vals.as_slice())
+            assert(set.validate())
+            assert_eq(set.len(), ref_keys.len())
+            verify_range_against_oracle(map, set, ref_keys.as_slice(), ref_vals.as_slice(), -40, 40)
+            verify_range_against_oracle(map, set, ref_keys.as_slice(), ref_vals.as_slice(), i64_min, i64_max)
+            verify_range_against_oracle(map, set, ref_keys.as_slice(), ref_vals.as_slice(), 20, -20)
+            verify_range_against_oracle(map, set, ref_keys.as_slice(), ref_vals.as_slice(), 0, 0)
+        }
+    }
+
+    verify_map_against_oracle(map, ref_keys.as_slice(), ref_vals.as_slice())
+    let probes: [9]i64 = [i64_min, i64_min + 1, -65, -20, 0, 20, 64, i64_max - 1, i64_max]
+    for si in 0..9 {
+        for ei in 0..9 {
+            verify_range_against_oracle(map, set, ref_keys.as_slice(), ref_vals.as_slice(), probes[si], probes[ei])
+        }
+    }
+
+    // Set algebra check against oracle.
+    let mut other = BTreeSet[i64].new()
+    defer other.drop()
+    for k in -20..20 { let _ = other.insert(k) }
+    let uni = set.union(other)
+    defer uni.drop()
+    let inter = set.intersection(other)
+    defer inter.drop()
+    let diff = set.difference(other)
+    defer diff.drop()
+    assert(uni.validate() && inter.validate() && diff.validate())
+    assert_eq(inter.len() + diff.len(), set.len())
+}
+
+@test("R25: non-Copy/non-Clone @unique Ord keys and @unique values transfer cleanly through splits, borrows, merges, and drops")
+fn test_unique_non_copy_ord_keys_and_values() -> void {
+    let mut k_drops: [128]i64 = [0; 128]
+    let mut v_drops: [128]i64 = [0; 128]
+    let k_addr = unsafe { builtin.addr(builtin.stack_addr(k_drops)) }
+    let v_addr = unsafe { builtin.addr(builtin.stack_addr(v_drops)) }
+
+    {
+        let mut map = BTreeMap[UniqueOrdKey, UniqueVal].new()
+
+        // 1. Insert 80 unique keys & values (triggers multiple root and internal splits).
+        for i in 0..80 {
+            let key_id = (i * 29) % 80
+            assert(map.insert(
+                UniqueOrdKey { id: key_id, slot_id: key_id, drops_addr: k_addr },
+                UniqueVal { slot_id: key_id, payload: key_id * 10, drops_addr: v_addr },
+            ).is_none())
+        }
+        assert(map.validate())
+        assert_eq(map.len(), 80)
+        assert(map.height() >= 3)
+        // Zero drops during all inserts and splits!
+        for i in 0..80 {
+            assert_eq(k_drops[i], 0)
+            assert_eq(v_drops[i], 0)
+        }
+
+        // 2. Borrowed lookup & R20 mutable value mutation with @unique probe key (reused multiple times).
+        let probe = UniqueOrdKey { id: 42, slot_id: 100, drops_addr: k_addr }
+        assert(map.contains(probe))
+        {
+            let Some(view) = map.get(probe) else { assert(false); return }
+            assert_eq(view[0].payload, 420)
+        }
+        {
+            let Some(mview) = map.get_mut(probe) else { assert(false); return }
+            mview[0].payload = 4200
+        }
+        assert(map.contains(probe))
+        {
+            let Some(view) = map.get(probe) else { assert(false); return }
+            assert_eq(view[0].payload, 4200)
+        }
+        assert(map.validate())
+        assert_eq(k_drops[100], 0)
+
+        // 3. Duplicate key replacement via insert: incoming key (slot 101) drops once,
+        //    original key (slot 42) stays alive, old value (slot 42) returned and dropped once.
+        {
+            let old = map.insert(
+                UniqueOrdKey { id: 42, slot_id: 101, drops_addr: k_addr },
+                UniqueVal { slot_id: 101, payload: 9999, drops_addr: v_addr },
+            )
+            let Some(move ov) = old else { assert(false); return }
+            assert_eq(ov.payload, 4200)
+        }
+        assert_eq(k_drops[42], 0)
+        assert_eq(k_drops[101], 1)
+        assert_eq(v_drops[42], 1)
+        assert_eq(v_drops[101], 0)
+
+        // 4. Duplicate replacement via upsert: unadopted incoming key (slot 102) is returned.
+        {
+            let Some(move rep) = map.upsert(
+                UniqueOrdKey { id: 42, slot_id: 102, drops_addr: k_addr },
+                UniqueVal { slot_id: 102, payload: 8888, drops_addr: v_addr },
+            ) else { assert(false); return }
+            assert_eq(rep.unadopted_key.slot_id, 102)
+            assert_eq(rep.old_value.slot_id, 101)
+            assert_eq(k_drops[102], 0)
+            assert_eq(v_drops[101], 0)
+        }
+        assert_eq(k_drops[42], 0)
+        assert_eq(k_drops[102], 1)
+        assert_eq(v_drops[101], 1)
+        assert_eq(v_drops[102], 0)
+
+        // 5. Remove 50 keys across edges and interior (borrows, merges, predecessor/successor rotations).
+        for i in 0..50 {
+            let rm_id = (i * 17) % 80
+            let rm_probe = UniqueOrdKey { id: rm_id, slot_id: 103, drops_addr: k_addr }
+            if i % 2 == 0 {
+                let Some(move entry) = map.remove_entry(rm_probe) else { assert(false); return }
+                assert_eq(entry.key.id, rm_id)
+                // entry.key and entry.value drop here at end of branch
+            } else {
+                let Some(move val) = map.remove(rm_probe) else { assert(false); return }
+                assert(val.payload >= 0)
+            }
+            assert(map.validate())
+        }
+        assert_eq(map.len(), 30)
+        assert_eq(k_drops[103], 50)
+    }
+
+    // After map leaves scope: every single key & value slot created must have been dropped EXACTLY ONCE!
+    for i in 0..80 {
+        assert_eq(k_drops[i], 1)
+        assert_eq(v_drops[i], 1)
+    }
+    assert_eq(k_drops[100], 1)
+    assert_eq(k_drops[101], 1)
+    assert_eq(k_drops[102], 1)
+    assert_eq(v_drops[101], 1)
+    assert_eq(v_drops[102], 1)
+
+    // 6. BTreeSet[UniqueOrdKey] across splits, duplicates (insert + insert_or_return), merges, and drop.
+    let mut s_drops: [64]i64 = [0; 64]
+    let s_addr = unsafe { builtin.addr(builtin.stack_addr(s_drops)) }
+    {
+        let mut set = BTreeSet[UniqueOrdKey].new()
+        for i in 0..40 {
+            assert(set.insert(UniqueOrdKey { id: i, slot_id: i, drops_addr: s_addr }))
+        }
+        assert(set.validate())
+        // Duplicate insert drops incoming key once, keeps stored key.
+        assert(!set.insert(UniqueOrdKey { id: 10, slot_id: 50, drops_addr: s_addr }))
+        assert_eq(s_drops[10], 0)
+        assert_eq(s_drops[50], 1)
+        // Duplicate insert_or_return returns incoming key unconsumed.
+        {
+            let Some(move ret) = set.insert_or_return(UniqueOrdKey { id: 10, slot_id: 51, drops_addr: s_addr }) else {
+                assert(false); return
+            }
+            assert_eq(ret.slot_id, 51)
+            assert_eq(s_drops[51], 0)
+        }
+        assert_eq(s_drops[51], 1)
+        // Remove half the set via remove and remove_value.
+        for i in 0..20 {
+            let probe = UniqueOrdKey { id: i * 2, slot_id: 52, drops_addr: s_addr }
+            if i % 2 == 0 {
+                let Some(move out) = set.remove_value(probe) else { assert(false); return }
+                assert_eq(out.id, i * 2)
+            } else {
+                assert(set.remove(probe))
+            }
+            assert(set.validate())
+        }
+        assert_eq(set.len(), 20)
+        assert_eq(s_drops[52], 20)
+    }
+    for i in 0..40 {
+        assert_eq(s_drops[i], 1)
+    }
+    assert_eq(s_drops[50], 1)
+    assert_eq(s_drops[51], 1)
+}
+
+@test("cyclic and oscillating inconsistent Ord remain reproducible and memory-safe with exact single-drop accounting")
+fn test_cyclic_and_inconsistent_ord_memory_safety() -> void {
+    // 1. Reproducible law rejection on cyclic order.
+    assert(!ordered_key_laws[CyclicKey](CyclicKey { id: 0 }, CyclicKey { id: 1 }, CyclicKey { id: 2 }, false))
+
+    // 2. Copy cyclic keys: exercise splits, queries, ranges, merges, removals, and clear without UB/hang.
+    {
+        let mut cmap = BTreeMap[CyclicKey, i64].new()
+        defer cmap.drop()
+        for i in 0..64 {
+            let _ = cmap.insert(CyclicKey { id: i }, i * 3)
+        }
+        let entries = cmap.entries()
+        assert_eq(entries.len(), cmap.len())
+        entries.drop()
+        let rev = cmap.rev_entries()
+        assert_eq(rev.len(), cmap.len())
+        rev.drop()
+        let r = cmap.range(CyclicKey { id: 0 }, CyclicKey { id: 2 })
+        r.drop()
+        let ri = cmap.range_inclusive(CyclicKey { id: 1 }, CyclicKey { id: 0 })
+        ri.drop()
+        let _ = cmap.first_ge(CyclicKey { id: 1 })
+        let _ = cmap.first_gt(CyclicKey { id: 1 })
+        let _ = cmap.last_le(CyclicKey { id: 1 })
+        let _ = cmap.last_lt(CyclicKey { id: 1 })
+        for i in 0..64 {
+            let _ = cmap.remove(CyclicKey { id: i })
+        }
+        cmap.clear()
+        assert(cmap.is_empty())
+    }
+
+    // 3. Adversarial `@unique` cyclic & oscillating keys with `@unique` values:
+    //    prove ZERO leaks, ZERO double-frees, ZERO stale SlotKey panics, and bounded termination!
+    let mut k_drops: [128]i64 = [0; 128]
+    let mut v_drops: [128]i64 = [0; 128]
+    let mut tick: i64 = 0
+    let k_addr = unsafe { builtin.addr(builtin.stack_addr(k_drops)) }
+    let v_addr = unsafe { builtin.addr(builtin.stack_addr(v_drops)) }
+    let t_addr = unsafe { builtin.addr(builtin.stack_addr(tick)) }
+
+    // 3a. Cyclic @unique keys (slots 0..48)
+    {
+        let mut map = BTreeMap[AdversarialKey, UniqueVal].new()
+        for i in 0..48 {
+            let _ = map.insert(
+                AdversarialKey { id: i, slot_id: i, drops_addr: k_addr, tick_addr: t_addr, oscillate: false },
+                UniqueVal { slot_id: i, payload: i, drops_addr: v_addr },
+            )
+        }
+        // Trigger internal deletions, borrows, merges, and root collapse.
+        for i in 0..48 {
+            let p = AdversarialKey { id: (i * 7) % 48, slot_id: 120, drops_addr: k_addr, tick_addr: t_addr, oscillate: false }
+            let _ = map.get(p)
+            let _ = map.remove_entry(p)
+        }
+        // Remaining entries drop automatically when `map` leaves scope.
+    }
+    for i in 0..48 {
+        assert_eq(k_drops[i], 1)
+        assert_eq(v_drops[i], 1)
+    }
+    assert_eq(k_drops[120], 48)
+
+    // 3b. Oscillating inconsistent @unique keys (slots 48..96)
+    {
+        let mut map = BTreeMap[AdversarialKey, UniqueVal].new()
+        for i in 0..48 {
+            let slot = 48 + i
+            let _ = map.insert(
+                AdversarialKey { id: i, slot_id: slot, drops_addr: k_addr, tick_addr: t_addr, oscillate: true },
+                UniqueVal { slot_id: slot, payload: slot, drops_addr: v_addr },
+            )
+        }
+        for i in 0..48 {
+            let p = AdversarialKey { id: i, slot_id: 121, drops_addr: k_addr, tick_addr: t_addr, oscillate: true }
+            let _ = map.get(p)
+            let _ = map.remove(p)
+        }
+        map.clear()
+        assert_eq(map.len(), 0)
+    }
+    for i in 48..96 {
+        assert_eq(k_drops[i], 1)
+        assert_eq(v_drops[i], 1)
+    }
+    assert_eq(k_drops[121], 48)
+}

@@ -1,13 +1,17 @@
 package stage1.hir_facts.fact_wire
 
+import stage1.hir_facts.cross_pkg_facts
+import stage1.hir_facts.function_snapshot.{HirSourceAnchor}
 import stage1.build_dag_json
 
 import stage1.hir_facts.fact_contract.{
     AccessKeepaliveFact, AccessModalityKind, CanonicalPlaceIntervalFact, FnEffectCostFact,
     HirCaptureEnvFact, HirCrossPkgCallCheck, HirFunctionFacts, HirItemProjectionSummary,
+    HirOwnershipDiffResult, HirTypeOwnershipSummary,
     HirValueFacts, KeepaliveKind, LayoutWitnessFact, PrefixCleanupQuiescenceFact,
     FACT_CALL_PERM_FN_ONCE_MOVE, FACT_CALL_PERM_UNKNOWN,
     FACT_EXIT_DROP_VALID_MASK, FACT_IDENTITY_HANDLE, FACT_INV_ALL_MASK,
+    FACT_CLONE_NONE, FACT_COPY_UNKNOWN,
     FACT_PARAM_ROLE_BORROW_EXCLUSIVE, FACT_PARAM_ROLE_BORROW_SHARED,
     FACT_PARAM_ROLE_COPY_VALUE, FACT_PARAM_ROLE_EXTERNAL_PROJECTION_CARRIER,
     FACT_PARAM_ROLE_MOVE_HANDOFF, FACT_PARAM_ROLE_UNKNOWN,
@@ -75,6 +79,205 @@ pub fn bmeta_fact_fingerprint(facts: BmetaSemanticFacts) -> String { return fact
 pub fn bmeta_fact_layout_target(facts: BmetaSemanticFacts) -> String { return facts.target }
 
 pub fn bmeta_fact_wire_version(facts: BmetaSemanticFacts) -> i64 { return facts.wire_version }
+
+pub const FACT_OWNERSHIP_WIRE_VERSION: i64 = 1
+pub const FACT_OWNERSHIP_ERROR: String = "KFCT0005: stale or missing cross-package ownership summary"
+
+fn ownership_bool_text(value: bool) -> String {
+    if value { return "true" }
+    return "false"
+}
+
+fn ownership_parse_uint(text: String) -> Option[u64] {
+    if build_str_eq(text, "") { return None }
+    let mut value: u64 = 0
+    let mut i: i64 = 0
+    while i < build_str_len(text) {
+        let ch = build_str_at(text, i)
+        if ch < 48 || ch > 57 { return None }
+        let digit = builtin.bitcast[u64](ch - 48)
+        if value > (0xffffffffffffffff - digit) / 10 { return None }
+        value = value * 10 + digit
+        i += 1
+    }
+    return Some(value)
+}
+
+fn ownership_parse_i64(text: String) -> Option[i64] {
+    let Some(value) = ownership_parse_uint(text) else { return None }
+    return Some(builtin.lossy_to[i64](value))
+}
+
+fn ownership_mask_text(mask: u64) -> String {
+    if mask < 10 { return build_i64_text(builtin.bitcast[i64](mask)) }
+    return ownership_mask_text(mask / 10) + build_i64_text(builtin.bitcast[i64](mask % 10))
+}
+
+fn ownership_summary_json(item: HirTypeOwnershipSummary) -> String {
+    return "{" +
+        "\"pkg\":" + build_quote(item.pkg) + "," +
+        "\"symbol\":" + build_quote(item.symbol) + "," +
+        "\"defining_package\":" + build_quote(item.defining_package) + "," +
+        "\"defining_symbol\":" + build_quote(item.defining_symbol) + "," +
+        "\"copy_cap\":" + build_i64_text(item.copy_cap) + "," +
+        "\"is_unique\":" + ownership_bool_text(item.is_unique) + "," +
+        "\"has_top_level_drop\":" + ownership_bool_text(item.has_top_level_drop) + "," +
+        "\"has_hidden_non_copy\":" + ownership_bool_text(item.has_hidden_non_copy) + "," +
+        "\"tparam_value_mask\":" + ownership_mask_text(item.tparam_value_mask) + "," +
+        "\"clone_kind\":" + build_i64_text(item.clone_kind) + "," +
+        "\"clone_bounds\":" + build_quote(item.clone_bounds) + "," +
+        "\"passing_mode\":" + build_i64_text(item.passing_mode) + "," +
+        "\"semantic_digest\":" + build_quote(item.semantic_digest) + "," +
+        "\"layout_digest\":" + build_quote(item.layout_digest) + "," +
+        "\"evidence_complete\":" + ownership_bool_text(item.evidence_complete) +
+        "}"
+}
+
+fn ownership_types_json(items: DomainVec[HirTypeOwnershipSummary]) -> String {
+    let out = build_buf_new()
+    build_buf_push_str(out, "[")
+    let mut i: i64 = 0
+    while i < items.len() {
+        if i > 0 { build_buf_push_str(out, ",") }
+        build_buf_push_str(out, ownership_summary_json(items.index_get(i)))
+        i += 1
+    }
+    build_buf_push_str(out, "]")
+    return build_buf_as_str(out)
+}
+
+fn ownership_fnv_mix_str(h: u64, text: String) -> u64 {
+    let prime: u64 = 0x00000100000001b3
+    let mut acc = h
+    let mut i: i64 = 0
+    while i < build_str_len(text) {
+        acc = (acc ^ builtin.bitcast[u64](build_str_at(text, i) & 255)).wrapping_mul(prime)
+        i += 1
+    }
+    return acc
+}
+
+fn ownership_fingerprint(owner: String, target: String, types_json: String) -> String {
+    let mut h: u64 = 0xcbf29ce484222325
+    h = ownership_fnv_mix_str(h, "KOVA_OWNERSHIP_V1")
+    h = ownership_fnv_mix_str(h, owner)
+    h = ownership_fnv_mix_str(h, target)
+    h = ownership_fnv_mix_str(h, types_json)
+    return build_i64_text(builtin.bitcast[i64](h))
+}
+
+fn ownership_semantic(items: DomainVec[HirTypeOwnershipSummary], owner: String) -> String {
+    let mut keys = ""
+    for item in items { keys = keys + "|" + item.symbol + "=" + item.semantic_digest }
+    return ownership_fingerprint(owner, "", keys)
+}
+
+pub fn bmeta_encode_ownership_summary(items: DomainVec[HirTypeOwnershipSummary],
+                                      owner: String, target: String) -> String {
+    // Canonicalize a private copy so encoding cannot reorder caller facts.
+    let mut sorted = DomainVec[HirTypeOwnershipSummary].with_capacity(items.len())
+    defer sorted.destroy()
+    for row in items {
+        let mut j = sorted.len()
+        sorted.push(row)
+        while j > 0 && build_less(row.symbol, sorted.index_get(j - 1).symbol) {
+            sorted.index_set(j, sorted.index_get(j - 1))
+            j -= 1
+        }
+        sorted.index_set(j, row)
+    }
+    let owned = ownership_types_json(sorted)
+    let digest = ownership_fingerprint(owner, target, owned)
+    return "{" +
+        "\"version\":" + build_i64_text(FACT_OWNERSHIP_WIRE_VERSION) + "," +
+        "\"owner\":" + build_quote(owner) + "," +
+        "\"target\":" + build_quote(target) + "," +
+        "\"semantic_fingerprint\":" + build_quote(ownership_semantic(sorted, owner)) + "," +
+        "\"layout_fingerprint\":" + build_quote(digest) + "," +
+        "\"types\":" + owned +
+        "}"
+}
+
+pub fn bmeta_decode_ownership_summary(json: String, expected_owner: String) ->
+        Result[DomainVec[HirTypeOwnershipSummary], String] {
+    if build_str_eq(json, "") { return Err(FACT_OWNERSHIP_ERROR) }
+    if build_json_text(json, "owner") != expected_owner { return Err(FACT_OWNERSHIP_ERROR) }
+    if build_json_raw(json, "version") != build_i64_text(FACT_OWNERSHIP_WIRE_VERSION) {
+        return Err(FACT_OWNERSHIP_ERROR)
+    }
+    let target = build_json_text(json, "target")
+    let recorded = build_json_text(json, "semantic_fingerprint")
+    if recorded == "" { return Err(FACT_OWNERSHIP_ERROR) }
+    let rows = build_json_array(build_json_raw(json, "types")) catch { return Err(FACT_OWNERSHIP_ERROR) }
+    let result = DomainVec[HirTypeOwnershipSummary].with_capacity(rows.len())
+    let mut ok = false
+    defer { if !ok { rows.destroy(); result.destroy() } }
+    let mut i: i64 = 0
+    while i < rows.len() {
+        let row = rows.index_get(i)
+        let pkg = build_json_text(row, "pkg")
+        let symbol = build_json_text(row, "symbol")
+        if pkg != expected_owner || symbol == "" || !build_json_flag(row, "evidence_complete") { return Err(FACT_OWNERSHIP_ERROR) }
+        if i > 0 && !build_less(result.index_get(i - 1).symbol, symbol) { return Err(FACT_OWNERSHIP_ERROR) }
+        for key in ["is_unique", "has_top_level_drop", "has_hidden_non_copy"] {
+            let flag = build_json_raw(row, key)
+            if flag != "true" && flag != "false" { return Err(FACT_OWNERSHIP_ERROR) }
+        }
+        if build_json_text(row, "defining_symbol") == "" || build_json_text(row, "defining_package") == "" ||
+            build_json_text(row, "semantic_digest") == "" || build_json_text(row, "layout_digest") == "" ||
+            build_json_raw(row, "clone_bounds") == "" { return Err(FACT_OWNERSHIP_ERROR) }
+        let copy_raw = build_json_raw(row, "copy_cap")
+        if copy_raw == "" { return Err(FACT_OWNERSHIP_ERROR) }
+        let mask_raw = build_json_raw(row, "tparam_value_mask")
+        let Some(mask_text) = ownership_parse_uint(mask_raw) else { return Err(FACT_OWNERSHIP_ERROR) }
+        let Some(clone_kind) = ownership_parse_i64(build_json_raw(row, "clone_kind")) else {
+            return Err(FACT_OWNERSHIP_ERROR)
+        }
+        let Some(passing_mode) = ownership_parse_i64(build_json_raw(row, "passing_mode")) else {
+            return Err(FACT_OWNERSHIP_ERROR)
+        }
+        let Some(copy_cap) = ownership_parse_i64(copy_raw) else { return Err(FACT_OWNERSHIP_ERROR) }
+        if copy_cap < 1 || copy_cap > 2 || clone_kind < 0 || clone_kind > 3 ||
+            passing_mode != copy_cap { return Err(FACT_OWNERSHIP_ERROR) }
+        result.push(HirTypeOwnershipSummary {
+            pkg: pkg,
+            symbol: symbol,
+            defining_package: build_json_text(row, "defining_package"),
+            defining_symbol: build_json_text(row, "defining_symbol"),
+            copy_cap: copy_cap,
+            is_unique: build_json_flag(row, "is_unique"),
+            has_top_level_drop: build_json_flag(row, "has_top_level_drop"),
+            has_hidden_non_copy: build_json_flag(row, "has_hidden_non_copy"),
+            tparam_value_mask: mask_text,
+            clone_kind: clone_kind,
+            clone_bounds: build_json_text(row, "clone_bounds"),
+            passing_mode: passing_mode,
+            semantic_digest: build_json_text(row, "semantic_digest"),
+            layout_digest: build_json_text(row, "layout_digest"),
+            evidence_complete: build_json_flag(row, "evidence_complete"),
+        })
+        i += 1
+    }
+    let owned = ownership_types_json(result)
+    if recorded != ownership_semantic(result, expected_owner) ||
+       build_json_text(json, "layout_fingerprint") != ownership_fingerprint(expected_owner, target, owned) {
+        return Err(FACT_OWNERSHIP_ERROR)
+    }
+    ok = true
+    rows.destroy()
+    return Ok(result)
+}
+
+pub fn bmeta_ownership_summary_for(items: DomainVec[HirTypeOwnershipSummary],
+                                   symbol: String) -> Option[HirTypeOwnershipSummary] {
+    let mut i: i64 = 0
+    while i < items.len() {
+        let item = items.index_get(i)
+        if build_str_eq(item.symbol, symbol) { return Some(item) }
+        i += 1
+    }
+    return None
+}
 
 pub fn bmeta_close_facts(move facts: BmetaSemanticFacts) {
     let BmetaSemanticFacts {
@@ -305,7 +508,7 @@ pub fn bmeta_fact_digest_version(version: i64, owner: String, target: String, ro
 pub fn bmeta_fact_before(left: String, right: String) -> bool {
     for i in 0..left.len() {
         if i >= right.len() { return false }
-        if left[i] != right[i] { return left[i] < right[i] }
+        if left.as_bytes()[i] != right.as_bytes()[i] { return left.as_bytes()[i] < right.as_bytes()[i] }
     }
     return left.len() < right.len()
 }
@@ -403,7 +606,7 @@ pub fn bmeta_fact_letter(byte: u8) -> bool {
 pub fn bmeta_fact_name(name: String) -> bool {
     let mut start = true
     for i in 0..name.len() {
-        let byte = name[i]
+        let byte = name.as_bytes()[i]
         if start {
             if !bmeta_fact_alpha(byte) { return false }
             start = false
@@ -419,7 +622,7 @@ pub fn bmeta_fact_name(name: String) -> bool {
 fn path_starts_with(text: String, offset: i64, prefix: String) -> bool {
     if offset + prefix.len() > text.len() { return false }
     for i in 0..prefix.len() {
-        if text[offset + i] != prefix[i] { return false }
+        if text.as_bytes()[offset + i] != prefix.as_bytes()[i] { return false }
     }
     return true
 }
@@ -431,7 +634,7 @@ pub fn bmeta_fact_public_path(path: String) -> bool {
     if path.len() == 0 { return true }
     let mut start = true
     for i in 0..path.len() {
-        let byte = path[i]
+        let byte = path.as_bytes()[i]
         if start {
             if !bmeta_fact_letter(byte) { return false }
             if path_starts_with(path, i, "expr_") || path_starts_with(path, i, "cfg_") ||
@@ -450,9 +653,9 @@ pub fn bmeta_fact_public_path(path: String) -> bool {
 }
 
 pub fn bmeta_fact_target_text(target: String) -> bool {
-    if target.len() == 0 || !bmeta_fact_alpha(target[0]) { return false }
+    if target.len() == 0 || !bmeta_fact_alpha(target.as_bytes()[0]) { return false }
     for i in 0..target.len() {
-        let byte = target[i]
+        let byte = target.as_bytes()[i]
         if !bmeta_fact_alpha(byte) && !(byte >= 48 && byte <= 57) &&
             byte != 32 && byte != 45 && byte != 46 { return false }
     }
@@ -462,7 +665,7 @@ pub fn bmeta_fact_target_text(target: String) -> bool {
 pub fn bmeta_fact_valid_digest(digest: String) -> bool {
     if digest.len() != 64 { return false }
     for i in 0..digest.len() {
-        let byte = digest[i]
+        let byte = digest.as_bytes()[i]
         if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) { return false }
     }
     return true
@@ -1109,4 +1312,74 @@ pub fn bmeta_decode_fact_section(summary: String, owner: String, required: bool)
 pub fn bmeta_validate_fact_section(summary: String, owner: String, required: bool) -> Result[void, String] {
     if let Some(move facts) = bmeta_decode_fact_section(summary, owner, required)? { bmeta_close_facts(move facts) }
     return Ok(void)
+}
+
+// Separate, closed sidecar. Capability grants and adjudicated status never
+// travel with an untrusted package. Re-project after decoding.
+fn anchor_wire(a: HirSourceAnchor) -> String {
+    return build_quote(a.file) + "," + build_i64_text(a.line) + "," + build_i64_text(a.column)
+}
+
+pub fn encode_cross_pkg_wire(s: PublicPkgSummary) -> String {
+    let mut out = "[\"KFACT_V2\"," + build_quote(s.owner) + "," + build_quote(s.version) + "," + build_quote(s.digest)
+    out += "," + build_i64_text(s.resources.len())
+    for r in s.resources {
+        out += "," + anchor_wire(r.origin) + "," + build_i64_text(r.generation) + "," + build_i64_text(r.alias_group)
+        out += if r.invalidated { ",1," } else { ",0," }
+        out += anchor_wire(r.invalidation)
+    }
+    out += "," + build_i64_text(s.calls.len())
+    for c in s.calls {
+        let sym = c.callee
+        out += "," + anchor_wire(c.site) + "," + build_quote(sym.pkg_id) + "," + build_quote(sym.pkg_ver)
+        out += "," + build_quote(sym.canonical_path) + "," + build_quote(sym.export_digest) + "," + build_quote(c.kind)
+        out += "," + build_i64_text(c.receiver) + "," + build_i64_text(c.result) + "," + build_quote(c.write_effect)
+        out += "," + build_i64_text(c.args.len())
+        for arg in c.args { out += "," + build_i64_text(arg) }
+    }
+    out += "," + build_i64_text(s.edges.len())
+    for e in s.edges {
+        out += "," + build_i64_text(e.src) + "," + build_i64_text(e.dst) + "," + build_quote(e.label) + "," + anchor_wire(e.site)
+    }
+    return out + "]"
+}
+
+fn read_anchor(c: JsonCursor) -> Result[HirSourceAnchor, JsonDecodeErr] {
+    return Ok(HirSourceAnchor { file: bmeta_fact_text(c)?, line: bmeta_fact_int(c, FACT_WIRE_MAX_INT)?,
+        column: bmeta_fact_int(c, FACT_WIRE_MAX_INT)? })
+}
+
+pub fn decode_cross_pkg_wire(raw: String) -> Result[PublicPkgSummary, JsonDecodeErr] {
+    let c = JsonCursor.create(raw)
+    c.expect_array_start()?
+    if bmeta_fact_text(c)? != "KFACT_V2" { return Err(JsonDecodeErr.InvalidSyntax) }
+    let s = PublicPkgSummary { owner: bmeta_fact_text(c)?, version: bmeta_fact_text(c)?, digest: bmeta_fact_text(c)?,
+        resources: DomainVec[ResourceIdentityFact].new(), calls: DomainVec[ResolvedCallFact].new(),
+        edges: DomainVec[LabeledCfgEdge].new() }
+    let n = bmeta_fact_int(c, raw.len())?
+    for _ in 0..n {
+        s.resources.push(ResourceIdentityFact { origin: read_anchor(c)?, generation: bmeta_fact_int(c, FACT_WIRE_MAX_INT)?,
+            alias_group: bmeta_fact_int(c, FACT_WIRE_MAX_INT)?, invalidated: bmeta_fact_int(c, 1)? == 1,
+            invalidation: read_anchor(c)? })
+    }
+    let count = bmeta_fact_int(c, raw.len())?
+    for _ in 0..count {
+        let site = read_anchor(c)?
+        let sym = OpaqueSymbolRef { pkg_id: bmeta_fact_text(c)?, pkg_ver: bmeta_fact_text(c)?,
+            canonical_path: bmeta_fact_text(c)?, export_digest: bmeta_fact_text(c)? }
+        let call = ResolvedCallFact { site: site, callee: sym, kind: bmeta_fact_text(c)?,
+            receiver: bmeta_fact_int(c, n)?, result: bmeta_fact_int(c, n)?, write_effect: bmeta_fact_text(c)?,
+            args: DomainVec[i64].new() }
+        let argc = bmeta_fact_int(c, raw.len())?
+        for _ in 0..argc { call.args.push(bmeta_fact_int(c, n)?) }
+        s.calls.push(call)
+    }
+    let edges = bmeta_fact_int(c, raw.len())?
+    for _ in 0..edges {
+        s.edges.push(LabeledCfgEdge { src: bmeta_fact_int(c, count)?, dst: bmeta_fact_int(c, count)?,
+            label: bmeta_fact_text(c)?, site: read_anchor(c)? })
+    }
+    bmeta_fact_end(c)?
+    c.expect_eof()?
+    return Ok(s)
 }

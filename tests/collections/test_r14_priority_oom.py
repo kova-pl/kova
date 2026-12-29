@@ -121,8 +121,10 @@ void r14_inject_free(void *ptr) {
 KOVA_OOM_HARNESS = r"""
 package main
 
-import std.collections.{PriorityItem, PriorityQueue, Vec}
+import std.collections.{PriorityItem, PriorityQueue, SlotMap, Vec, CollectionObserver}
 import std.err.{isolate}
+import std.collections.btree.{BTreeMap}
+import std.collections.lru.{LruCache}
 
 extern "C" fn r14_oom_arm(fail_after: i64) -> void
 extern "C" fn r14_oom_disarm() -> void
@@ -132,7 +134,7 @@ extern "C" fn r14_oom_alloc_count() -> i64
 extern "C" fn r14_oom_reset_count() -> void
 extern "C" fn r14_oom_live_blocks() -> i64
 
-fn make_queue(is_max: bool, cap: usize) -> PriorityQueue[i64] {
+fn make_queue(is_max: bool, cap: i64) -> PriorityQueue[i64] {
     let mut pq = if is_max { PriorityQueue[i64].create_max() } else { PriorityQueue[i64].new() }
     if cap > 0 {
         pq.reserve_total(cap)
@@ -202,10 +204,10 @@ fn test_full_capacity_oom(is_max: bool, fail_after: i64) -> void {
         assert_eq(pq.capacity(), 4)
         assert_peek_matches(pq, ref_pq)
 
-        // Recovery push must only allocate the remaining un-grown Vecs (3 - fail_after).
+        // All three allocations were rolled back.
         unsafe { r14_oom_reset_count() }
         pq.push(20, 1005)
-        assert_eq(unsafe { r14_oom_alloc_count() }, 3 - fail_after)
+        assert_eq(unsafe { r14_oom_alloc_count() }, 3)
         ref_pq.push(20, 1005)
         assert_eq(pq.len(), 5)
         assert_eq(pq.capacity(), 8)
@@ -313,7 +315,88 @@ fn test_non_growing_push_zero_alloc() -> void {
     assert_eq(unsafe { r14_oom_live_blocks() }, live_before)
 }
 
+@unique
+struct Token { id: i64, counter: usize }
+
+impl Drop for Token {
+    @no_alloc
+    @no_suspend
+    fn drop(move self) {
+        unsafe {
+            let count = ptr.from_addr[*mut i64](self.counter)
+            *count += 1
+        }
+    }
+}
+
+fn retry_owner(counter: usize) {
+    let mut slots = SlotMap[Token].with_capacity(1)
+    let first = slots.insert(Token { id: 12, counter: counter })
+    let observer = CollectionObserver.disabled()
+    unsafe { r14_oom_arm(4) }
+    let result = slots.insert_observed(Token { id: 19, counter: counter }, observer)
+    unsafe { r14_oom_disarm() }
+    let Err(move rejected) = move result else { assert(false); return }
+    assert(rejected.value.id == 19 && slots.len() == 1 && slots.capacity() == 1)
+    assert(unsafe { *ptr.from_addr[*mut i64](counter) } == 0)
+    let second = slots.insert(move rejected.value)
+    let Some(move old) = slots.remove(first) else { assert(false); return }
+    let Some(move new_value) = slots.remove(second) else { assert(false); return }
+    assert(old.id == 12 && new_value.id == 19)
+}
+
+fn rollback() {
+    let count: []mut i64 = [0]
+    retry_owner(builtin.addr(count.as_ptr()))
+    assert(count[0] == 2)
+    let mut q = PriorityQueue[i64].with_capacity(1)
+    q.push(2, 17)
+    for n in 0..3 {
+        unsafe { r14_oom_arm(n) }
+        let failed = q.try_reserve_total(8).is_err()
+        unsafe { r14_oom_disarm() }
+        assert(failed && q.capacity() == 1 && q.len() == 1)
+    }
+    q.reserve(1)
+    let Some(item) = q.pop() else { assert(false); return }
+    assert(item.value == 17)
+    let mut slots = SlotMap[i64].with_capacity(1)
+    let key = slots.insert(23)
+    for n in 0..5 {
+        unsafe { r14_oom_arm(n) }
+        let failed = slots.try_reserve_total(8).is_err()
+        unsafe { r14_oom_disarm() }
+        assert(failed && slots.capacity() == 1 && slots.len() == 1)
+    }
+    slots.reserve(1)
+    assert(slots.remove(key) == Some(23))
+
+    let mut tree = BTreeMap[i64, i64].with_capacity(1)
+    let _ = tree.insert(3, 11)
+    let cap = tree.capacity()
+    for n in 0..6 {
+        unsafe { r14_oom_arm(n) }
+        let failed = tree.try_reserve_total(32).is_err()
+        unsafe { r14_oom_disarm() }
+        assert(failed && tree.capacity() == cap && tree.len() == 1)
+    }
+    tree.reserve(31)
+    assert(tree.remove(3) == Some(11))
+
+    let mut cache = LruCache[i64, i64].with_capacity(1)
+    let _ = cache.put(4, 29)
+    for n in 0..2 {
+        unsafe { r14_oom_arm(n) }
+        let failed = cache.try_reserve_total(32).is_err()
+        unsafe { r14_oom_disarm() }
+        assert(failed && cache.capacity() == 1 && cache.contains(4))
+    }
+    cache.reserve(31)
+    assert(cache.remove(4) == Some(29))
+}
+
 fn main() -> void {
+    rollback()
     for fail_after in 0..3 {
         test_full_capacity_oom(false, fail_after)
         test_full_capacity_oom(true, fail_after)
@@ -354,6 +437,8 @@ class PriorityQueueOomTests(unittest.TestCase):
         objcopy = find_objcopy()
         cc = shutil.which("clang") or shutil.which("cc")
         build_dir = COMPILER.parent
+        if build_dir.name == "stage1-bin":
+            build_dir = build_dir.parent
         libraries = [build_dir / lib for lib in ("libkova_rt.a", "libkova_rt_core.a")]
         if not COMPILER.exists() or not objcopy or not cc or not all(p.exists() for p in libraries):
             self.skipTest("requires kova compiler, objcopy, C compiler, and native runtime archives")

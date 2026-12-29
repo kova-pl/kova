@@ -21,10 +21,6 @@ def probe():
         yield 'let mut buf = Bytes.new()'
         for value in raw:
             yield f'buf.push_byte({value} as u8) catch {{ return 1 }}'
-        if name == 'nul':
-            yield 'let rejected = buf.to_str() catch { return 0 }'
-            yield 'return 12\n}'
-            continue
         yield 'let text = buf.to_str() catch { return 2 }'
         yield f'if byte_len(text) != {len(raw)} {{ return 3 }}'
         for offset, value in enumerate(raw):

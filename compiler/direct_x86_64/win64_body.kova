@@ -960,6 +960,30 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             let arg = args.index_get(i)
             if arg.tag == CBPIR_XTAG_VALUE { let _ = value(b, arg.payload)? }
         }
+    } else if op == CBPIR_OP_ASSERT {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        if args.len() < 2 { return Err(DirectError.InvalidCbpir("assert operands")) }
+        let cond = value(b, args.index_get(0).payload)?
+        let ok = c.new_label()
+        load(c, a, cond)
+        c.cmp_ri(a, 0, 64)
+        c.jcc_label(X64Cond.Ne, ok)
+        let msg = value(b, args.index_get(1).payload)?
+        if cur.is_text(msg.tid) {
+            c.lea_mem(reg_rcx(), sp, msg.off)
+            c.lea_mem(reg_rdx(), sp, msg.off + WIN64_TEXT_SCRATCH_OFF)
+            c.call_sym(b.unit.intern_sym("keel_str_value_cstr"))
+            c.mov_rr64(reg_rdx(), a)
+        } else {
+            if msg.size != 8 { return Err(DirectError.Fallback("assert message")) }
+            load(c, reg_rdx(), msg)
+        }
+        c.mov_ri64(reg_rcx(), 8)
+        c.call_sym(b.unit.intern_sym("keel_trap_with_kind"))
+        c.ud2()
+        c.bind_label(ok)
     } else if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_INVOKE {
         emit_call(b, ins, dst)?
     } else if op == CBPIR_OP_RETURN {

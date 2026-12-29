@@ -1,0 +1,49 @@
+import std.collections.{CollectionObserver, CollectionResourceOp, CollectionResourceSink, HashMap}
+import std.err.{isolate}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+struct TrapSink { reject: bool }
+
+impl CollectionResourceSink for TrapSink {
+    @no_alloc
+    @no_suspend
+    fn publish(self, operation: CollectionResourceOp, timestamp_ns: i64, elapsed_ns: i64) {
+        match operation {
+            CollectionResourceOp.Grow => assert_msg(false, "duplicate growth interval"),
+            CollectionResourceOp.Rehash => assert_msg(self.reject, "rehash trap"),
+            CollectionResourceOp.BudgetRejected => assert_msg(!self.reject, "budget trap"),
+            _ => {},
+        }
+    }
+}
+
+fn check_trap(reject: bool) {
+    let mut map = HashMap[i64, i64].with_capacity(5)
+    for i in 0..5 { let _ = map.insert(i, i + 10) }
+    // Six entries require sixteen buckets (256 bytes) and dense growth.
+    let address = unsafe { builtin.addr(builtin.stack_addr(map)) }
+    let before = unsafe { keel_rt_audit_live_handles() }
+    let result = isolate(|| -> void {
+        let sink: dyn CollectionResourceSink = TrapSink { reject: reject }
+        let limit: u64 = if reject { 256 } else { 4096 }
+        let observer = CollectionObserver.with_sink(sink, limit)
+        unsafe {
+            let target = ptr.from_addr[*mut HashMap[i64, i64]](address)
+            let _ = (*target).upsert_observed(5, 15, observer)
+        }
+    })
+    let Err(failure) = result else { assert(false); return }
+    assert(failure.message == if reject { "budget trap" } else { "rehash trap" })
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+    assert_eq(map.len(), 5)
+    assert_eq(map.bucket_capacity(), if reject { 8 } else { 16 })
+    for i in 0..5 { assert_eq((map.get(i) ?? { assert(false); return })[0], i + 10) }
+    assert(map.insert(5, 15).is_none())
+    assert_eq(map.len(), 6)
+}
+
+fn main() {
+    check_trap(false)
+    check_trap(true)
+}

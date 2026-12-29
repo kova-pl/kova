@@ -1,0 +1,104 @@
+import std.collections.{CollectionErrorKind, CollectionObserver, CollectionResourceOp, CollectionResourceSink, HashMap, SlotMap, Vec}
+import std.bytes.{Bytes}
+import std.fmt.{Buf}
+
+struct RejectionSink { counts: []mut i64 }
+
+impl CollectionResourceSink for RejectionSink {
+    @no_alloc
+    @no_suspend
+    fn publish(self, operation: CollectionResourceOp, timestamp_ns: i64, elapsed_ns: i64) {
+        match operation {
+            CollectionResourceOp.CapacityRejected => { self.counts[0] += 1 },
+            _ => { self.counts[1] += 1 },
+        }
+    }
+}
+
+fn observed_limits() {
+    let mut counts: []mut i64 = [0, 0]
+    let sink: dyn CollectionResourceSink = RejectionSink { counts: counts }
+    let observer = CollectionObserver.with_sink(sink, 0)
+    let v = Vec[i64].new()
+    let Err(kind) = v.next_growth_capacity_observed(9223372036854775807, observer) else { assert(false); return }
+    assert(match kind { CollectionErrorKind.CapacityExceeded => true, _ => false })
+    assert(counts[0] == 1 && counts[1] == 0)
+    let mut slots = SlotMap[i64].new()
+    let Err(kind) = slots.reserve_total_observed(4294967297, observer) else { assert(false); return }
+    assert(match kind { CollectionErrorKind.CapacityExceeded => true, _ => false })
+    assert(counts[0] == 2 && counts[1] == 0)
+}
+
+fn signed_limits() {
+    let minimum: i64 = -9223372036854775807 - 1
+    let maximum: i64 = 9223372036854775807
+    let mut v = Vec[i64].new()
+    let mut bytes = Bytes.new()
+    let mut buf = Buf.new()
+    assert(Buf.try_with_capacity(-1).is_err())
+    assert(v.try_reserve_total(minimum).is_err())
+    assert(bytes.try_reserve(minimum).is_err())
+    assert(buf.try_reserve_total(minimum).is_err())
+    assert(v.try_reserve(0).is_ok() && v.capacity() == 0)
+    assert(bytes.try_reserve(0).is_ok() && bytes.capacity() == 0)
+    assert(buf.try_reserve(0).is_ok() && buf.capacity() == 0)
+    // The checked growth calculation never allocates the maximum block.
+    let limit = (4611686018427387903 - 8 - 16) / 8
+    if builtin.size_of[usize]() == 8 {
+        assert(v.next_growth_capacity(limit).is_ok())
+        assert(v.next_growth_capacity(limit + 1).is_err())
+    }
+    v.push(9)
+    bytes.push_byte(11) catch { assert(false) }
+    buf.push_str("a\0界")
+    let snapshot = buf.finish()
+    assert(v.try_reserve(maximum).is_err() && v[0] == 9)
+    assert(bytes.try_reserve(maximum).is_err() && bytes.len() == 1)
+    assert(buf.try_reserve(maximum).is_err() && buf.len() == 5)
+    buf.clear()
+    assert(snapshot == "a\0界")
+
+    // Exercise the 32-bit unsigned range even on a 64-bit host.
+    let wide: i64 = 4294967296
+    assert(builtin.try_to[u32](wide).is_none())
+    assert(builtin.try_to[u32](wide + 1).is_none())
+    assert(builtin.try_to[u32](wide - 1).is_some())
+}
+
+extern "C" fn keel_rt_audit_oom_arm(after: i64)
+extern "C" fn keel_rt_audit_oom_disarm()
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn map_rollback() {
+    let mut map = HashMap[i64, i64].with_capacity(1)
+    let _ = map.insert(1, 19)
+    let before = map.capacity()
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    for n in 0..3 {
+        unsafe { keel_rt_audit_oom_arm(n) }
+        let failed = map.try_reserve_total(32).is_err()
+        unsafe { keel_rt_audit_oom_disarm() }
+        assert(failed && map.len() == 1 && map.capacity() == before)
+        assert(unsafe { keel_rt_audit_live_handles() } == handles)
+        assert(map.contains(1))
+    }
+    map.reserve_total(32)
+    assert(map.remove(1) == Some(19))
+}
+
+fn main() {
+    observed_limits()
+    signed_limits()
+    map_rollback()
+    let mut v = Vec[i64].with_capacity(4)
+    v.push(1)
+    v.push(2)
+    v.push(3)
+    let before = v.capacity()
+    v.reserve_total(4)
+    v.reserve(0)
+    assert(v.capacity() == before)
+    v.reserve(4)
+    assert(v.capacity() >= 7)
+    assert(v.len() == 3)
+}

@@ -1,10 +1,7 @@
 // Reference-only Kova surface for std.collections.btree.
 // The compilable implementation lives in btree.kova.
 
-trait BTreeKey {
-    @no_suspend
-    fn compare(self, other: Self) -> i64
-}
+import std.cmp.{Ord, Ordering}
 
 struct BTreeEntryView[K, V] {
     pub key: K
@@ -17,27 +14,37 @@ struct BTreeStats {
     pub height: i64
 }
 
-struct BTreeMap[K: BTreeKey, V] {
+// Keys require total order `std.cmp.Ord` (`Eq + PartialOrd`); `PartialOrd`-only
+// types (e.g. `f32`/`f64`) are rejected at compile time. `Ord` does not imply
+// `Copy` or `Clone`; keys and values move uniquely through splits and merges.
+struct BTreeMap[K: Ord, V] {
     fn new() -> BTreeMap[K, V]
     fn with_capacity(capacity: i64) -> BTreeMap[K, V]
+    fn try_with_capacity(capacity: i64) -> Result[BTreeMap[K, V], CollectionErrorKind]
     fn len(self) -> i64
     fn is_empty(self) -> bool
     fn is_arena_backed(self) -> bool
-    fn insert(mut self, key: K, value: V) -> Option[V]
+    fn insert(mut self, move key: K, move value: V) -> Option[V]
+    fn upsert(mut self, move key: K, move value: V) -> Option[UpsertReplaced[K, V]]
+    fn replace(mut self, move key: K, move value: V) -> Result[UpsertReplaced[K, V], ReplaceRejected[BTreeEntryView[K, V]]]
     fn get(self, key: K) -> Option[[]V]
+    // Mutable projection exposes values only; stored key order cannot be mutated.
     fn get_mut(mut self, key: K) -> Option[[]mut V]
-    fn get_or_insert(mut self, key: K, fallback: V) -> V
+    fn get_or_insert(mut self, move key: K, fallback: V) -> V
     fn contains(self, key: K) -> bool
     fn index_get(self, key: K) -> V
-    fn index_set(mut self, key: K, value: V) -> void
+    fn index_set(mut self, move key: K, move value: V) -> void
     fn remove(mut self, key: K) -> Option[V]
     fn remove_entry(mut self, key: K) -> Option[BTreeEntryView[K, V]]
     fn remove_with(mut self, key: K, on_key: fn(K) -> void) -> Option[V]
     fn clear(mut self) -> void
     fn entries(self) -> Vec[BTreeEntryView[K, V]]
+    fn rev_entries(self) -> Vec[BTreeEntryView[K, V]]
     fn keys(self) -> Vec[K]
+    fn rev_keys(self) -> Vec[K]
     fn values(self) -> Vec[V]
-    // Native for loops advance a value copy and check the shared version.
+    // Explicit cursors check `state.version`; structural mutations (insert/remove/clear,
+    // including splits and merges) invalidate active cursors and borrowed projections.
     fn next(mut self) -> Option[BTreeEntryView[K, V]]
     fn iter_get(self, index: i64) -> BTreeEntryView[K, V]
     fn range(self, start: K, end: K) -> Vec[BTreeEntryView[K, V]]
@@ -52,6 +59,8 @@ struct BTreeMap[K: BTreeKey, V] {
     fn first_gt(self, key: K) -> Option[BTreeEntryView[K, V]]
     fn last_le(self, key: K) -> Option[BTreeEntryView[K, V]]
     fn last_lt(self, key: K) -> Option[BTreeEntryView[K, V]]
+    fn lower_bound(self, key: K) -> Option[BTreeEntryView[K, V]]
+    fn upper_bound(self, key: K) -> Option[BTreeEntryView[K, V]]
     fn clear_with(mut self, on_value: fn(V) -> void) -> void
     fn clear_with_keyed(mut self, on_key: fn(K) -> void, on_value: fn(V) -> void) -> void
     fn clear_keys_with(mut self, on_key: fn(K) -> void) -> void
@@ -64,16 +73,18 @@ struct BTreeMap[K: BTreeKey, V] {
     fn validate(self) -> bool
 }
 
-struct BTreeSet[T: BTreeKey] {
+struct BTreeSet[T: Ord] {
     fn new() -> BTreeSet[T]
     fn create() -> BTreeSet[T]
     fn with_capacity(capacity: i64) -> BTreeSet[T]
     fn len(self) -> i64
     fn is_empty(self) -> bool
     fn is_arena_backed(self) -> bool
-    fn insert(mut self, value: T) -> bool
+    fn insert(mut self, move value: T) -> bool
+    fn insert_or_return(mut self, move value: T) -> Option[T]
     fn contains(self, value: T) -> bool
     fn remove(mut self, value: T) -> bool
+    fn remove_value(mut self, value: T) -> Option[T]
     fn clear(mut self) -> void
     fn clear_with(mut self, on_key: fn(T) -> void) -> void
     fn drop(move self) -> void
@@ -86,11 +97,17 @@ struct BTreeSet[T: BTreeKey] {
     fn first_gt(self, value: T) -> Option[T]
     fn last_le(self, value: T) -> Option[T]
     fn last_lt(self, value: T) -> Option[T]
+    fn lower_bound(self, value: T) -> Option[T]
+    fn upper_bound(self, value: T) -> Option[T]
     fn keys(self) -> Vec[T]
+    fn rev_keys(self) -> Vec[T]
     fn next(mut self) -> Option[T]
     fn iter_get(self, index: i64) -> T
     fn range(self, start: T, end: T) -> Vec[T]
     fn range_inclusive(self, start: T, end: T) -> Vec[T]
+    fn union(self, other: BTreeSet[T]) -> BTreeSet[T]
+    fn intersection(self, other: BTreeSet[T]) -> BTreeSet[T]
+    fn difference(self, other: BTreeSet[T]) -> BTreeSet[T]
     fn validate(self) -> bool
     fn stats(self) -> BTreeStats
 }

@@ -1,0 +1,309 @@
+//! Resource-fact semantic summaries and bounded cache identity for KOV-2003.
+//!
+//! The cache key is intentionally independent from
+//! `compiler/query_fingerprints.kova`. Comments and whitespace are normalized
+//! away for the semantic digest, while lease/range edits remain observable.
+package stage1.kova_resource_facts
+
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, find_byte_offset, starts_with, trim}
+
+pub const RESOURCE_FACT_SCHEMA: String = "resource_fact_summary_v1"
+pub const RESOURCE_FACT_CACHE_EVICTION_REASON: String = "evicted"
+
+pub struct ResourceFactSummary {
+    pub schema: String,
+    pub module_path: String,
+    pub semantic_ast_hash: String,
+    pub lease_facts_hash: String,
+    pub range_facts_hash: String,
+    pub dep_summaries_hash: String,
+    pub cache_key: String,
+    pub cache_hit: bool,
+    pub invalidation_reason: String,
+}
+
+pub struct ResourceFactInputs {
+    pub module_path: String,
+    pub source_text: String,
+    pub dep_summaries: String,
+}
+
+impl ResourceFactInputs {
+    pub fn new(module_path: String, source_text: String) -> ResourceFactInputs {
+        return ResourceFactInputs {
+            module_path: module_path,
+            source_text: source_text,
+            dep_summaries: "",
+        }
+    }
+}
+
+pub struct ResourceFactCacheEntry {
+    pub cache_key: String,
+    pub summary_json: String,
+}
+
+fn fwa_rf_strip_comments_and_ws(source: String) -> String {
+    let mut out = ""
+    let mut chunk_start: i64 = 0
+    let mut i: i64 = 0
+    let n = byte_len(source)
+    while i < n {
+        let ch = byte_at(source, i)
+        if ch == 34 {
+            i += 1
+            while i < n {
+                let sc = byte_at(source, i)
+                if sc == 92 { i += 2; continue }
+                if sc == 34 { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if ch == 39 {
+            i += 1
+            while i < n {
+                let sc = byte_at(source, i)
+                if sc == 92 { i += 2; continue }
+                if sc == 39 { i += 1; break }
+                i += 1
+            }
+            continue
+        }
+        if ch == 47 && i + 1 < n && byte_at(source, i + 1) == 47 {
+            if i > chunk_start { out = out + byte_slice(source, chunk_start, i) }
+            i += 2
+            while i < n && byte_at(source, i) != 10 { i += 1 }
+            chunk_start = i
+            continue
+        }
+        if ch == 47 && i + 1 < n && byte_at(source, i + 1) == 42 {
+            if i > chunk_start { out = out + byte_slice(source, chunk_start, i) }
+            i += 2
+            let mut depth: i64 = 1
+            while i < n && depth > 0 {
+                if byte_at(source, i) == 47 && i + 1 < n && byte_at(source, i + 1) == 42 {
+                    depth += 1
+                    i += 2
+                    continue
+                }
+                if byte_at(source, i) == 42 && i + 1 < n && byte_at(source, i + 1) == 47 {
+                    depth -= 1
+                    i += 2
+                    continue
+                }
+                i += 1
+            }
+            chunk_start = i
+            continue
+        }
+        i += 1
+    }
+    if chunk_start < n { out = out + byte_slice(source, chunk_start, n) }
+
+    let mut normalized = ""
+    i = 0
+    while i < byte_len(out) {
+        let c = byte_at(out, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if byte_len(normalized) > 0 && byte_at(normalized, byte_len(normalized) - 1) != 32 {
+                normalized = normalized + " "
+            }
+        } else {
+            normalized = normalized + byte_slice(out, i, i + 1)
+        }
+        i += 1
+    }
+    return trim(normalized)
+}
+
+fn fwa_rf_lines_of(source: String, needle: String) -> String {
+    let lines = DomainVec[String].with_capacity(16)
+    defer lines.destroy()
+    let mut from: i64 = 0
+    while from < byte_len(source) {
+        let found = find_byte_offset(source, needle, from)
+        let Some(pos) = found else { break }
+        from = pos + byte_len(needle)
+        let line_start_pos = find_byte_offset(byte_slice(source, 0, pos), "\n", 0)
+        let mut line_start: i64 = 0
+        if let Some(last_nl) = line_start_pos {
+            let _ = last_nl
+        }
+        let mut back = pos
+        while back > 0 && byte_at(source, back - 1) != 10 { back -= 1 }
+        line_start = back
+        let mut end = pos
+        while end < byte_len(source) && byte_at(source, end) != 10 { end += 1 }
+        let line_text = copy_string(trim(byte_slice(source, line_start, end)))
+        if !contains(line_text, needle) { continue }
+        lines.push(line_text)
+    }
+    let mut result = ""
+    let mut i: i64 = 0
+    while i < lines.len() {
+        if i > 0 { result = result + "\n" }
+        result = result + lines.index_get(i)
+        i += 1
+    }
+    return sha256_hex(result)
+}
+
+fn fwa_rf_imports(source: String) -> String {
+    let clean = fwa_rf_strip_comments_and_ws(source)
+    let mut result = ""
+    let mut from: i64 = 0
+    while from < byte_len(clean) {
+        let found = find_byte_offset(clean, "import ", from)
+        let Some(pos) = found else { break }
+        from = pos + 7
+        let mut end = from
+        while end < byte_len(clean) && byte_at(clean, end) != 59 {
+            end += 1
+        }
+        if end >= byte_len(clean) { break }
+        result = result + trim(byte_slice(clean, pos, end + 1)) + "\n"
+        from = end + 1
+    }
+    return sha256_hex(result)
+}
+
+fn fwa_rf_source_has_needle(source: String, needle: String) -> bool {
+    return contains(source, needle)
+}
+
+pub fn resource_fact_summary_field(summary_json: String, field_name: String) -> String {
+    let c = JsonCursor.create(summary_json)
+    c.expect_object_start() catch { return "" }
+    while true {
+        let next = c.next_object_field() catch { return "" }
+        let key = next ?? { return "" }
+        if key == field_name { return c.read_string() catch { "" } }
+        c.skip_value() catch { return "" }
+    }
+    return ""
+}
+
+fn fwa_rf_summary_bool(summary_json: String, field_name: String) -> bool {
+    let c = JsonCursor.create(summary_json)
+    c.expect_object_start() catch { return false }
+    while true {
+        let next = c.next_object_field() catch { return false }
+        let key = next ?? { return false }
+        if key == field_name { return c.read_bool() catch { false } }
+        c.skip_value() catch { return false }
+    }
+    return false
+}
+
+pub fn resource_fact_parse_summary(summary_json: String) -> ResourceFactSummary {
+    return ResourceFactSummary {
+        schema: resource_fact_summary_field(summary_json, "schema"),
+        module_path: resource_fact_summary_field(summary_json, "module_path"),
+        semantic_ast_hash: resource_fact_summary_field(summary_json, "semantic_ast_hash"),
+        lease_facts_hash: resource_fact_summary_field(summary_json, "lease_facts_hash"),
+        range_facts_hash: resource_fact_summary_field(summary_json, "range_facts_hash"),
+        dep_summaries_hash: resource_fact_summary_field(summary_json, "dep_summaries_hash"),
+        cache_key: resource_fact_summary_field(summary_json, "cache_key"),
+        cache_hit: fwa_rf_summary_bool(summary_json, "cache_hit"),
+        invalidation_reason: resource_fact_summary_field(summary_json, "invalidation_reason"),
+    }
+}
+
+pub fn resource_fact_summary(inputs: ResourceFactInputs) -> ResourceFactSummary {
+    let clean = fwa_rf_strip_comments_and_ws(inputs.source_text)
+    let semantic_ast_hash = sha256_hex(RESOURCE_FACT_SCHEMA + "\nast\n" + clean)
+    let lease_facts_hash = sha256_hex(RESOURCE_FACT_SCHEMA + "\nlease\n" +
+        fwa_rf_lines_of(clean, "lease_") + "\n" + fwa_rf_lines_of(clean, "@lease"))
+    let range_facts_hash = sha256_hex(RESOURCE_FACT_SCHEMA + "\nrange\n" +
+        fwa_rf_lines_of(clean, "..") + "\n" + fwa_rf_lines_of(clean, "@range_bound"))
+    let dep_summaries_hash = sha256_hex(
+        RESOURCE_FACT_SCHEMA + "\ndeps\n" + fwa_rf_imports(inputs.source_text) +
+        "\n" + inputs.dep_summaries)
+    let cache_key = sha256_hex(semantic_ast_hash + "\n" + lease_facts_hash + "\n" +
+        range_facts_hash + "\n" + dep_summaries_hash)
+    return ResourceFactSummary {
+        schema: RESOURCE_FACT_SCHEMA,
+        module_path: inputs.module_path,
+        semantic_ast_hash: semantic_ast_hash,
+        lease_facts_hash: lease_facts_hash,
+        range_facts_hash: range_facts_hash,
+        dep_summaries_hash: dep_summaries_hash,
+        cache_key: cache_key,
+        cache_hit: false,
+        invalidation_reason: "cold",
+    }
+}
+
+pub fn resource_fact_format(summary: ResourceFactSummary) -> String {
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", summary.schema)
+    jb.field_str("module_path", summary.module_path)
+    jb.field_str("semantic_ast_hash", summary.semantic_ast_hash)
+    jb.field_str("lease_facts_hash", summary.lease_facts_hash)
+    jb.field_str("range_facts_hash", summary.range_facts_hash)
+    jb.field_str("dep_summaries_hash", summary.dep_summaries_hash)
+    jb.field_str("cache_key", summary.cache_key)
+    jb.field_bool("cache_hit", summary.cache_hit)
+    jb.field_str("invalidation_reason", summary.invalidation_reason)
+    jb.end_object()
+    return jb.finish() + "\n"
+}
+
+pub fn resource_fact_cache_file_name(cache_key: String) -> String {
+    return "fwa_" + cache_key + ".json"
+}
+
+pub fn resource_fact_with_cache_status(summary: ResourceFactSummary, cache_hit: bool,
+                                       invalidation_reason: String) -> ResourceFactSummary {
+    return ResourceFactSummary {
+        schema: summary.schema,
+        module_path: summary.module_path,
+        semantic_ast_hash: summary.semantic_ast_hash,
+        lease_facts_hash: summary.lease_facts_hash,
+        range_facts_hash: summary.range_facts_hash,
+        dep_summaries_hash: summary.dep_summaries_hash,
+        cache_key: summary.cache_key,
+        cache_hit: cache_hit,
+        invalidation_reason: invalidation_reason,
+    }
+}
+
+pub fn resource_fact_invalidation_reason(previous: ResourceFactSummary,
+                                         current: ResourceFactSummary) -> String {
+    if previous.cache_key == current.cache_key { return "none" }
+    if previous.dep_summaries_hash != current.dep_summaries_hash { return "dep_changed" }
+    if previous.lease_facts_hash != current.lease_facts_hash { return "lease_fact_changed" }
+    if previous.range_facts_hash != current.range_facts_hash { return "range_fact_changed" }
+    return "cold"
+}
+
+pub fn resource_fact_cache_lookup(entries: DomainVec[ResourceFactCacheEntry],
+                                  cache_key: String) -> Option[ResourceFactCacheEntry] {
+    let mut i: i64 = 0
+    while i < entries.len() {
+        if entries.index_get(i).cache_key == cache_key { return Some(entries.index_get(i)) }
+        i += 1
+    }
+    return None
+}
+
+pub fn resource_fact_cache_insert(entries: DomainVec[ResourceFactCacheEntry],
+                                  entry: ResourceFactCacheEntry, max_entries: i64) -> bool {
+    if max_entries <= 0 { return false }
+    while entries.len() >= max_entries {
+        let _ = entries.remove(0)
+    }
+    entries.push(entry)
+    return true
+}
+
+pub fn resource_fact_cache_evicted(max_entries: i64, observed_distinct: i64) -> bool {
+    return observed_distinct > max_entries
+}

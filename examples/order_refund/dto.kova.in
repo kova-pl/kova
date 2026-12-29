@@ -1,0 +1,67 @@
+// Boundary example: error messages are constants and never contain input values.
+pub struct OrderInput {
+    pub email: String,
+    pub token: String,
+    pub amount: i64,
+}
+
+pub fn convert_order(input: OrderInput) -> Result[Order, ValidationErrors] {
+    let mut errors = ValidationErrors.new()
+    if !is_valid_email(input.email) {
+        errors.add("email", "format", "invalid email format")
+    }
+    if input.token.len() < 8 {
+        errors.add("token", "min_len", "token is too short")
+    }
+    if !errors.is_empty() { return Err(move errors) }
+    if input.amount <= 0 {
+        errors.add("amount", "non_positive", "amount must be positive")
+        return Err(move errors)
+    }
+    let total = money(input.amount, Currency.USD) catch {
+        errors.add("amount", "non_positive", "amount must be positive")
+        return Err(move errors)
+    }
+    errors.errors.drop()
+    return Ok(open_order(OrderId { value: 11 }, UserId { value: 22 }, total))
+}
+
+fn dto_checks() -> void {
+    let invalid = OrderInput { email: "private-email", token: "secret", amount: 5 }
+    match convert_order(invalid) {
+        Ok(_) => { assert(false) },
+        Err(move errors) => {
+            assert(errors.len() == 2)
+            let a = errors.get(0)
+            let b = errors.get(1)
+            assert(a.path == "email" && a.code == "format" && a.message == "invalid email format")
+            assert(b.path == "token" && b.code == "min_len" && b.message == "token is too short")
+            let serialized = errors.to_json()
+            assert(!contains(serialized, "private-email") && !contains(serialized, "secret"))
+            errors.errors.drop()
+        },
+    }
+    let invalid_domain = OrderInput { email: "a@example.com", token: "longsecret", amount: 0 }
+    match convert_order(invalid_domain) {
+        Ok(_) => { assert(false) },
+        Err(move errors) => {
+            assert(errors.len() == 1)
+            let item = errors.get(0)
+            assert(item.path == "amount" && item.code == "non_positive")
+            assert(!contains(errors.to_json(), "longsecret"))
+            errors.errors.drop()
+        },
+    }
+    let valid = OrderInput { email: "a@example.com", token: "longsecret", amount: 5 }
+    match convert_order(valid) {
+        Ok(order) => {
+            assert(order.status() == Status.Unpaid && order.version() == 0)
+            let payment = money(5, Currency.USD) catch { assert(false); return }
+            assert(match handle(order, OrderId { value: 11 }, UserId { value: 22 }, 0, Command.Pay(payment)) {
+                Ok(_) => true,
+                Err(_) => false,
+            })
+        },
+        Err(move errors) => { errors.errors.drop(); assert(false) },
+    }
+}

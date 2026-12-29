@@ -2,6 +2,8 @@
 
 package std.collections
 
+import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
+import std.hash.{BuildHasher, Hash, Hasher, hash_with}
 import std.contracts.collections.{
     KeyDependencies, spec_eq_laws, spec_hash_eq_law, spec_key_dependencies_stable,
 }
@@ -31,6 +33,59 @@ impl HashSeed {
     }
 }
 
+impl HashSeed {
+    /// Hash the canonical byte stream using this seed.
+    pub fn hash_key[T: Hash](self, key: T) -> i64 {
+        return builtin.bitcast[i64](self.hash_one[T](key))
+    }
+}
+
+/// Streaming FNV-1a with a seed-dependent final mix for collection buckets.
+@doc(hidden)
+pub struct CollectionHasher {
+    seed: HashSeed,
+    fingerprint: u64,
+}
+
+impl Hasher for CollectionHasher {
+    fn finish(self) -> u64 {
+        return builtin.bitcast[u64](self.seed.mix(builtin.bitcast[i64](self.fingerprint)))
+    }
+
+    fn write(mut self, bytes: []u8) -> void {
+        for byte in bytes {
+            self.fingerprint = (self.fingerprint ^ builtin.to[u64](byte)).wrapping_mul(1099511628211)
+        }
+    }
+
+    fn write_u64(mut self, value: u64) -> void {
+        let mut bits = value
+        for index in 0..8 {
+            self.fingerprint = (self.fingerprint ^ (bits & 255)).wrapping_mul(1099511628211)
+            bits >>= 8
+        }
+    }
+}
+
+impl BuildHasher for HashSeed {
+    type H = CollectionHasher
+
+    fn build_hasher(self) -> CollectionHasher {
+        return CollectionHasher { seed: self, fingerprint: 0xcbf29ce484222325 }
+    }
+
+    fn hash_one[T: Hash](self, value: T) -> u64 {
+        let mut stream = self.build_hasher()
+        return hash_with[T, CollectionHasher](value, mut stream)
+    }
+}
+
+/// A non-owning query for K. An equivalent query and stored key must write
+/// the same bytes to the hasher. Lookup never retains the query.
+pub trait BorrowKey[K]: Hash {
+    fn equivalent(self, key: K) -> bool
+}
+
 /// Custom key methods on this path must carry all three effect guarantees.
 /// Implementations must also satisfy the algebraic laws in std.contracts.collections.
 pub trait StableHashKey {
@@ -38,11 +93,24 @@ pub trait StableHashKey {
     @no_alloc
     @no_suspend
     fn stable_hash(self) -> i64
+}
 
+/// Shared equality for hashed and ordered adapters. Equal keys must hash
+/// alike and compare equal whenever both operations are provided.
+pub trait StableEqKey {
     @pure
     @no_alloc
     @no_suspend
     fn stable_equal(self, other: Self) -> bool
+}
+
+/// Custom ordered-key methods on this path must carry all three effect guarantees.
+/// Implementations must also satisfy the algebraic laws in std.contracts.collections.
+pub trait StableOrdKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn stable_cmp(self, other: Self) -> Ordering
 }
 
 /// Captures a key whose comparison and hashing inputs are immutable values.
@@ -55,49 +123,70 @@ impl[T] StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
-    pub fn new(item: T, dependencies: KeyDependencies) -> Result[StableKey[T], CollectionErrorKind] {
-        return StableKey[T].try_create(item, dependencies)
+    pub fn new(move item: T, dependencies: KeyDependencies) -> Result[StableKey[T], CollectionErrorKind] {
+        return StableKey[T].try_create(move item, dependencies)
     }
 
     @pure
     @no_alloc
     @no_suspend
-    pub fn try_create(item: T, dependencies: KeyDependencies) -> Result[StableKey[T], CollectionErrorKind] {
+    pub fn try_create(move item: T, dependencies: KeyDependencies) -> Result[StableKey[T], CollectionErrorKind] {
         if !spec_key_dependencies_stable(dependencies) {
             return Err(CollectionErrorKind.UnsupportedCapability)
         }
-        return Ok(StableKey[T] { item: item })
+        return Ok(StableKey[T] { item: move item })
     }
 
+    pub fn into_value(move self) -> T { return move self.item }
+}
+
+impl[T: Copy] StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
     pub fn value(self) -> T { return self.item }
 }
 
-impl[T: StableHashKey] HashKey for StableKey[T] {
+impl[T: StableEqKey] PartialEq for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
-    fn hash(self) -> i64 { return self.item.stable_hash() }
-
-    @pure
-    @no_alloc
-    @no_suspend
-    fn equal(self, other: StableKey[T]) -> bool {
+    fn eq(self, other: StableKey[T]) -> bool {
         return self.item.stable_equal(other.item)
     }
 }
 
-/// Samples the actual equality and hash implementations. Check each ordered
-/// triple of a representative domain, including distinct equal keys.
-pub fn hash_key_laws[T: HashKey](a: T, b: T, c: T, seed: HashSeed) -> bool {
-    let equal = a.equal(b)
-    let a_hash = a.hash()
-    let b_hash = b.hash()
-    return spec_eq_laws(a.equal(a), equal, b.equal(a), b.equal(c), a.equal(c)) &&
-        spec_hash_eq_law(equal, a_hash, b_hash) &&
-        spec_hash_eq_law(equal, seed.mix(a_hash), seed.mix(b_hash))
+impl[T: StableOrdKey + StableEqKey] PartialOrd for StableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn partial_cmp(self, other: StableKey[T]) -> Option[Ordering] {
+        return Some(self.item.stable_cmp(other.item))
+    }
+}
+
+impl[T: StableOrdKey + StableEqKey] Ord for StableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cmp(self, other: StableKey[T]) -> Ordering {
+        return self.item.stable_cmp(other.item)
+    }
+}
+
+impl[T: StableEqKey] Eq for StableKey[T] {}
+
+impl[T: StableHashKey] Hash for StableKey[T] {
+    fn hash_into[H: Hasher](self, mut state: H) -> void {
+        state.write_u64(builtin.bitcast[u64](self.item.stable_hash()))
+    }
+}
+
+/// Sample reflexivity, symmetry, transitivity and equal-key hashing.
+pub fn hash_key_laws[T: Eq + Hash](a: T, b: T, c: T, seed: HashSeed) -> bool {
+    let equal = a.eq(b)
+    return spec_eq_laws(a.eq(a), equal, b.eq(a), b.eq(c), a.eq(c)) &&
+        spec_hash_eq_law(equal, seed.hash_key(a), seed.hash_key(b))
 }
 
 /// Borrow immutable bytes without cloning. Keep the backing storage live
@@ -106,31 +195,54 @@ pub struct ByteKey {
     pub bytes: []u8,
 }
 
-// FNV-1a over the complete byte range, including embedded zeroes.
-@pure
-@no_suspend
-@no_alloc
-pub fn hash_key_bytes(bytes: []u8) -> i64 {
-    let mut hash: u64 = 0xcbf29ce484222325
-    for byte in bytes {
-        hash = (hash ^ builtin.to[u64](byte)).wrapping_mul(1099511628211)
-    }
-    return builtin.bitcast[i64](hash)
-}
-
-impl HashKey for ByteKey {
+impl PartialEq for ByteKey {
     @no_suspend
     @no_alloc
-    fn hash(self) -> i64 { return hash_key_bytes(self.bytes) }
-
-    @no_suspend
-    @no_alloc
-    fn equal(self, other: ByteKey) -> bool {
+    fn eq(self, other: ByteKey) -> bool {
         if self.bytes.len() != other.bytes.len() { return false }
         for index in 0..self.bytes.len() {
             if self.bytes[index] != other.bytes[index] { return false }
         }
         return true
+    }
+}
+
+impl Eq for ByteKey {}
+
+impl Hash for ByteKey {
+    fn hash_into[H: Hasher](self, mut state: H) -> void {
+        state.write(self.bytes)
+    }
+}
+
+impl BorrowKey[String] for ByteKey {
+    fn equivalent(self, key: String) -> bool {
+        return self.eq(ByteKey { bytes: key.as_bytes() })
+    }
+}
+
+impl PartialOrd for ByteKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn partial_cmp(self, other: ByteKey) -> Option[Ordering] {
+        return Some(self.cmp(other))
+    }
+}
+
+impl Ord for ByteKey {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cmp(self, other: ByteKey) -> Ordering {
+        let left = self.bytes
+        let right = other.bytes
+        let shared = if left.len() < right.len() { left.len() } else { right.len() }
+        for index in 0..shared {
+            if left[index] < right[index] { return Ordering.Less }
+            if left[index] > right[index] { return Ordering.Greater }
+        }
+        return left.len().cmp(right.len())
     }
 }
 
@@ -141,15 +253,39 @@ pub struct PairKey[A, B] {
     pub second: B,
 }
 
-impl[A: HashKey, B: HashKey] HashKey for PairKey[A, B] {
-    @no_suspend
-    fn hash(self) -> i64 {
-        return HashSeed.new(HashSeed.new(0).mix(self.first.hash())).mix(self.second.hash())
+impl[A: Hash, B: Hash] Hash for PairKey[A, B] {
+    fn hash_into[H: Hasher](self, mut state: H) -> void {
+        // Frame the first component so variable-length key streams cannot
+        // alias merely by changing the boundary between components.
+        state.write_u64(builtin.bitcast[u64](HashSeed.new(0).hash_key(self.first)))
+        self.second.hash_into(mut state)
     }
+}
 
+impl[A: PartialEq, B: PartialEq] PartialEq for PairKey[A, B] {
     @no_suspend
-    fn equal(self, other: PairKey[A, B]) -> bool {
-        return self.first.equal(other.first) && self.second.equal(other.second)
+    pub fn eq(self, other: PairKey[A, B]) -> bool {
+        return self.first.eq(other.first) && self.second.eq(other.second)
+    }
+}
+
+impl[A: Eq, B: Eq] Eq for PairKey[A, B] {}
+
+impl[A: PartialOrd, B: PartialOrd] PartialOrd for PairKey[A, B] {
+    @no_suspend
+    pub fn partial_cmp(self, other: PairKey[A, B]) -> Option[Ordering] {
+        let Some(first_order) = self.first.partial_cmp(other.first) else { return None }
+        if first_order.is_ne() { return Some(first_order) }
+        return self.second.partial_cmp(other.second)
+    }
+}
+
+impl[A: Ord, B: Ord] Ord for PairKey[A, B] {
+    @no_suspend
+    pub fn cmp(self, other: PairKey[A, B]) -> Ordering {
+        let order = self.first.cmp(other.first)
+        if order.is_ne() { return order }
+        return self.second.cmp(other.second)
     }
 }
 
@@ -170,26 +306,9 @@ impl[A, B] PairKey[A, B] {
 }
 
 /// Probe a String map with borrowed UTF-8 bytes. No allocation or retention.
-/// Expected O(key length) with well-distributed hashes, linear probes at worst.
-pub fn hash_get_bytes[V](mut map: HashMap[String, V], bytes: []u8) -> Option[V] {
-    let key = ByteKey { bytes: bytes }
-    let state = map_load_header(map.header)
-    if state.capacity == 0 { return None }
-    let hash = state.seed.mix(key.hash())
-    let mask = state.capacity - 1
-    let mut bucket = hash & mask
-    while true {
-        let slot = map_read_slot(state.slots, bucket)
-        if slot == map_empty_slot() { return None }
-        if slot >= 0 {
-            let slot_ptr = map_entry_ptr[String, V](state.entries, slot)
-            if unsafe { (*slot_ptr).hash } == hash {
-                let text = unsafe { (*slot_ptr).key }
-                let candidate = ByteKey { bytes: text.as_bytes() }
-                if key.equal(candidate) { return Some(unsafe { (*slot_ptr).value }) }
-            }
-        }
-        bucket = (bucket + 1) & mask
-    }
-    return None
+pub fn hash_get_bytes[V: Copy](mut map: HashMap[String, V], bytes: []u8) -> Option[V] {
+    let query = ByteKey { bytes: bytes }
+    let address = map.borrowed_value_address[ByteKey](query, map.seed.hash_key(query))
+    if address == 0 { return None }
+    return Some(unsafe { ptr_load[V](address, 0) })
 }

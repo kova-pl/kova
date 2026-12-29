@@ -25,12 +25,14 @@ pub struct LogFieldView {
 // The first eight distinct keys stay in the inline stack buffer. A ninth
 // distinct key promotes all entries into an insertion-ordered HashMap index;
 // later insertions and overrides use that index instead of rescanning a list.
+// `spill_keys` keeps the non-Copy keys addressable by iteration rank.
 // Copies alias spill storage, so one owner destroys the fields after last use.
 @unique
 pub struct LogFields {
     inline: [8]InlineField,
     count: i64,
     spill: HashMap[String, LogValue],
+    spill_keys: HashMap[i64, String],
     spill_count_address: i64,
 }
 
@@ -45,6 +47,7 @@ impl LogFields {
             }; 8],
             count: 0,
             spill: HashMap[String, LogValue].new(),
+            spill_keys: HashMap[i64, String].new(),
             spill_count_address: 0,
         }
     }
@@ -118,6 +121,8 @@ impl LogFields {
         let inserted = !self.spill.contains(key)
         self.spill.insert(key, value)
         if inserted {
+            let spill_index = self.spill.len() - 1
+            self.spill_keys.insert(spill_index, key)
             self.count = self.spill.len()
             unsafe { ptr_store[i64](self.spill_count_address, 0, self.count) }
         }
@@ -139,31 +144,34 @@ impl LogFields {
             return true
         }
         let mut map = HashMap[String, LogValue].with_capacity(INLINE_CAPACITY * 2)
+        let mut keys = HashMap[i64, String].with_capacity(INLINE_CAPACITY * 2)
         let mut index = 0
         let inline = self.inline[..]
         while index < self.count {
             if inline[index].occupied {
+                let position = map.len()
                 map.insert(inline[index].key, inline[index].value)
+                keys.insert(position, inline[index].key)
             }
             index += 1
         }
         let spill_count_address = __alloc_state(builtin.size_of[i64]())
         if spill_count_address == 0 {
             map.drop()
+            keys.drop()
             return false
         }
         unsafe { ptr_store[i64](spill_count_address, 0, self.count) }
         self.spill = move map
+        self.spill_keys = move keys
         self.spill_count_address = spill_count_address
         return true
     }
 
     pub fn get(self, key: String) -> Option[LogValue] {
         if self.has_spilled() {
-            if !self.spill.contains(key) {
-                return None
-            }
-            return Some(self.spill.index_get(key))
+            let Some(value) = self.spill.get(key) else { return None }
+            return Some(value[0])
         }
         let mut index = 0
         while index < self.count {
@@ -182,11 +190,10 @@ impl LogFields {
             return None
         }
         if self.has_spilled() {
-            if position >= self.spill.len() {
-                return None
-            }
-            let entry = self.spill.iter_get(position)
-            return Some(LogFieldView { key: entry.key, value: entry.value })
+            let Some(key) = self.spill_keys.get(position) else { return None }
+            let stored_key = key[0]
+            let Some(value) = self.spill.get(stored_key) else { return None }
+            return Some(LogFieldView { key: stored_key, value: value[0] })
         }
         if position >= self.count {
             return None
@@ -214,8 +221,10 @@ impl LogFields {
 impl Drop for LogFields {
     // Destroy the owning handle once, after all copies and borrowed views.
     fn drop(move self) -> void {
-        let LogFields { spill: move spill, spill_count_address: spill_count_address, .. } = move self
+        let LogFields { spill: move spill, spill_keys: move spill_keys,
+            spill_count_address: spill_count_address, .. } = move self
         spill.drop()
+        spill_keys.drop()
         if spill_count_address != 0 {
             __free_state(spill_count_address)
         }

@@ -32,6 +32,41 @@ class M24DeriveTests(unittest.TestCase):
             timeout=120,
         )
 
+    def test_private_trait_metadata_does_not_overwrite_exported_method(self):
+        with tempfile.TemporaryDirectory(prefix="m24-trait-meta-") as tmp:
+            root = Path(tmp)
+            # Both methods occupy slot zero in their own HIR. The private
+            # trait contributes no method to the imported signature table.
+            (root / "leaf").mkdir()
+            (root / "leaf/leaf.kova").write_text(
+                """package leaf
+trait Foreign {
+    @no_alloc
+    fn other[T](self, x: T) -> String
+}
+pub fn value() -> i64 { return 1 }
+""", encoding="utf-8")
+            (root / "api").mkdir()
+            (root / "api/api.kova").write_text(
+                """package api
+import leaf.{value}
+pub trait Display {
+    fn message(self) -> String
+}
+pub fn id() -> i64 { return value() }
+""", encoding="utf-8")
+            (root / "main.kova").write_text(
+                """package main
+import api.{Display}
+struct Item { text: String }
+impl Display for Item {
+    pub fn message(self) -> String { return self.text + "!" }
+}
+fn main() {}
+""", encoding="utf-8")
+            res = self.run_kova(["check", "main.kova"], tmp, env={"KOVA_NO_CACHE": "1"})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
     def test_conformance_json_error_sqlrow_e2e(self):
         with tempfile.TemporaryDirectory(prefix="m24-derive-e2e-") as tmp:
             src = Path(tmp) / CONFORMANCE_FIXTURE.name

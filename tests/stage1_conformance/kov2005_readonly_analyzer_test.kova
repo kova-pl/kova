@@ -1,0 +1,48 @@
+package kov2005_readonly_analyzer_test
+
+import stage1.hir_facts.readonly_analyzer
+import stage1.hir_facts.function_snapshot.{HirBodySnapshot, HirSourceAnchor}
+import stage1.hir_facts.lifetime_flow.{HirResourceResult, HirResourceWitness}
+
+fn main() -> i64 {
+    let anchor = HirSourceAnchor { file: "lib.kova", line: 2, column: 3 }
+    let body = HirBodySnapshot {
+        package_path: "lib", name: "f", declaration: anchor, closure: false, captures: 0,
+        blocks: 3, edges: 2, reachable: 3, cleanup_sites: 0, first_cleanup: anchor,
+        gap: false, first_gap: anchor, explicit_cleanup: None,
+    }
+    let witness = HirResourceWitness {
+        block: 2, creation: 0, invalidation: -1, reuse: -1, reservation: -1, reader: -1,
+        active_readers: 0, persistent: false, moved_field: -1, moved_mask: 0, read_end: -1,
+        activation: -1, conflict: -1, abnormal_exit: -1, exit_kind: 0, guard_fallthrough: -1,
+        unknown_write: -1, rebound: false, owner_live: true,
+    }
+    let mut flow = HirResourceResult {
+        complete: true, must_valid: true, must_origin: 0, budget_exhausted: false, unknown_reason: 0,
+        steps: 3, peak_states: 1, peak_bytes: 128, failure: witness,
+    }
+    let packet = build_readonly_fact_packet(Some(body), flow)
+    let id = ResourceIdentity { source: anchor, slot: 7, generation: 1 }
+    let mut next = id
+    if !resource_guard_matches(packet, id, next) || packet.shortest_witness.block != 2 { return 1 }
+    next.generation = 2
+    if resource_guard_matches(packet, id, next) { return 2 }
+    flow.budget_exhausted = true
+    if resource_guard_matches(build_readonly_fact_packet(Some(body), flow), id, id) { return 3 }
+    let required = PropertyScopeKind.SelectedRequiredProperty
+    let advisory = PropertyScopeKind.UndeclaredBusinessGoal
+    let active = PluginLifecycleState.Active
+    for state in [PluginLifecycleState.Absent, PluginLifecycleState.Disabled,
+        PluginLifecycleState.FailedTimeout, PluginLifecycleState.FailedError,
+        PluginLifecycleState.FailedForgedSuccess, active] {
+        let core = evaluate_analyzer_boundary(true, "E0713", advisory, state, true, true, true, false, true)
+        if !core.final_rejected || core.core_diag != "E0713" { return 4 }
+        if evaluate_analyzer_boundary(false, "", advisory, state, false, false, false, false, true).final_rejected { return 5 }
+        let selected = evaluate_analyzer_boundary(false, "", required, state, true, true, false, false, true)
+        if selected.final_rejected == (state == active) { return 6 }
+    }
+    if !evaluate_analyzer_boundary(false, "", required, active, true, false, false, false, false).final_rejected { return 7 }
+    if !evaluate_analyzer_boundary(false, "", required, active, true, true, false, true, false).final_rejected { return 8 }
+    println("KOV-2005 PASS")
+    return 0
+}

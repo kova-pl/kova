@@ -3,7 +3,7 @@ package x.config_core
 
 import std.json
 import std.meta
-import std.text.{parse_i64, replace_all, to_upper}
+import std.text.{byte_slice, parse_i64, replace_all, to_upper}
 import std.time.{Duration}
 
 pub struct SecretString {
@@ -68,11 +68,11 @@ struct ConfigRow {
 @pure
 @no_alloc
 fn config_decimal(text: String, start: i64, end: i64) -> i64 {
-    let negative = start < end && text[start] == 45
+    let negative = start < end && text.as_bytes()[start] == 45
     let mut i = if negative { start + 1 } else { start }
     let mut value = 0
     while i < end {
-        value = value * 10 - (builtin.to[i64](text[i]) - 48)
+        value = value * 10 - (builtin.to[i64](text.as_bytes()[i]) - 48)
         i += 1
     }
     return if negative { value } else { -value }
@@ -82,14 +82,14 @@ fn config_decimal(text: String, start: i64, end: i64) -> i64 {
 @no_alloc
 fn config_row(rows: String, start: i64) -> ConfigRow {
     let mut split = start + 1
-    while rows[split] != 58 { split += 1 }
+    while rows.as_bytes()[split] != 58 { split += 1 }
     let mut key = split + 1
-    while rows[key] != 58 { key += 1 }
+    while rows.as_bytes()[key] != 58 { key += 1 }
     let key_len = config_decimal(rows, start + 1, split)
     let value_len = config_decimal(rows, split + 1, key)
     key += 1
     return ConfigRow { start: start, key: key, value: key + key_len,
-        end: key + key_len + value_len, tag: builtin.to[i64](rows[start]) }
+        end: key + key_len + value_len, tag: builtin.to[i64](rows.as_bytes()[start]) }
 }
 
 @pure
@@ -98,7 +98,7 @@ fn config_row_matches(rows: String, row: ConfigRow, key: String) -> bool {
     if row.value - row.key != key.len() { return false }
     let mut i = 0
     while i < key.len() {
-        if rows[row.key + i] != key[i] { return false }
+        if rows.as_bytes()[row.key + i] != key.as_bytes()[i] { return false }
         i += 1
     }
     return true
@@ -123,7 +123,7 @@ impl ConfigLayer {
         }
         let entry = f"{tag}{key.len()}:{text.len()}:" + key + text
         if let Some(row) = self.find(key) {
-            return ConfigLayer { rows: self.rows[0..row.start] + entry + self.rows[row.end..self.rows.len()] }
+            return ConfigLayer { rows: byte_slice(self.rows, 0, row.start) + entry + byte_slice(self.rows, row.end, self.rows.len()) }
         }
         return ConfigLayer { rows: self.rows + entry }
     }
@@ -156,11 +156,11 @@ impl ConfigLayer {
         let Some(row) = self.find(key) else { return None }
         return Some(match row.tag {
             105 => ConfigValue.Int(config_decimal(self.rows, row.value, row.end)),
-            98 => ConfigValue.Bool(self.rows[row.value] == 49),
+            98 => ConfigValue.Bool(self.rows.as_bytes()[row.value] == 49),
             110 => ConfigValue.Null,
-            120 => ConfigValue.Secret(SecretString.create(self.rows[row.value..row.end])),
-            106 => ConfigValue.Json(self.rows[row.value..row.end]),
-            _ => ConfigValue.Text(self.rows[row.value..row.end]),
+            120 => ConfigValue.Secret(SecretString.create(byte_slice(self.rows, row.value, row.end))),
+            106 => ConfigValue.Json(byte_slice(self.rows, row.value, row.end)),
+            _ => ConfigValue.Text(byte_slice(self.rows, row.value, row.end)),
         })
     }
 }
@@ -478,22 +478,22 @@ fn config_json_ws(ch: i64) -> bool {
 // whitespace. Return the bare token for the existing range checks.
 fn config_json_integer(raw: String) -> Result[String, void] {
     let mut i = 0
-    while i < raw.len() && config_json_ws(builtin.to[i64](raw[i])) { i += 1 }
+    while i < raw.len() && config_json_ws(builtin.to[i64](raw.as_bytes()[i])) { i += 1 }
     let start = i
-    if i < raw.len() && raw[i] == 45 { i += 1 }
+    if i < raw.len() && raw.as_bytes()[i] == 45 { i += 1 }
     if i >= raw.len() { return Err(void) }
-    let first = raw[i]
+    let first = raw.as_bytes()[i]
     if first < 48 || first > 57 { return Err(void) }
     if first == 48 {
         i += 1
-        if i < raw.len() && raw[i] >= 48 && raw[i] <= 57 { return Err(void) }
+        if i < raw.len() && raw.as_bytes()[i] >= 48 && raw.as_bytes()[i] <= 57 { return Err(void) }
     } else {
-        while i < raw.len() && raw[i] >= 48 && raw[i] <= 57 { i += 1 }
+        while i < raw.len() && raw.as_bytes()[i] >= 48 && raw.as_bytes()[i] <= 57 { i += 1 }
     }
     let end = i
-    while i < raw.len() && config_json_ws(builtin.to[i64](raw[i])) { i += 1 }
+    while i < raw.len() && config_json_ws(builtin.to[i64](raw.as_bytes()[i])) { i += 1 }
     if i != raw.len() { return Err(void) }
-    return Ok(raw[start..end])
+    return Ok(byte_slice(raw, start, end))
 }
 
 fn config_integer_text(value: ConfigValue) -> Result[String, void] {
@@ -505,11 +505,11 @@ fn config_integer_text(value: ConfigValue) -> Result[String, void] {
 
 fn config_unsigned(raw: String) -> Result[u64, void] {
     if raw.len() == 0 { return Err(void) }
-    let mut i = if raw[0] == 43 { 1 } else { 0 }
+    let mut i = if raw.as_bytes()[0] == 43 { 1 } else { 0 }
     if i == raw.len() { return Err(void) }
     let mut n: u64 = 0
     while i < raw.len() {
-        let ch = raw[i]
+        let ch = raw.as_bytes()[i]
         if ch < 48 || ch > 57 { return Err(void) }
         let digit = builtin.to[u64](ch - 48)
         if n > (18446744073709551615 - digit) / 10 { return Err(void) }
@@ -521,11 +521,12 @@ fn config_unsigned(raw: String) -> Result[u64, void] {
 
 fn config_duration(value: ConfigValue) -> Result[Duration, void] {
     let raw = config_text(value)?
-    if raw.len() == 0 { return Err(void) }
-    let mut split = if raw[0] == 45 || raw[0] == 43 { 1 } else { 0 }
-    while split < raw.len() && raw[split] >= 48 && raw[split] <= 57 { split += 1 }
-    let Some(number) = parse_i64(raw[0..split]) else { return Err(void) }
-    let unit = raw[split..raw.len()]
+    let rb = raw.as_bytes()
+    if rb.len() == 0 { return Err(void) }
+    let mut split = if rb[0] == 45 || rb[0] == 43 { 1 } else { 0 }
+    while split < rb.len() && rb[split] >= 48 && rb[split] <= 57 { split += 1 }
+    let Some(number) = parse_i64(byte_slice(raw, 0, split)) else { return Err(void) }
+    let unit = byte_slice(raw, split, rb.len())
     let factor = if unit == "ns" { 1 }
         else if unit == "us" { 1000 }
         else if unit == "ms" { 1000000 }

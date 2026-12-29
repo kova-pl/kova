@@ -125,7 +125,8 @@ struct Node { children: Vec[Node] }
         for args in ("Missing, Member", "Member, Missing"):
             with self.subTest(args=args):
                 output = self.check(f"""
-import std.derive.{{Ord, Ordering, derive_ord}}
+import std.cmp.{{Ord, Ordering}}
+import std.derive.{{derive_ord}}
 struct Missing {{ id: i64 }}
 @derive(Ord)
 struct Member {{ id: i64 }}

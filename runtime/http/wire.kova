@@ -22,6 +22,7 @@ const ENTRY_HEADER: usize = 16
 const MAX_HANDLE: u64 = 9223372036854775807
 const MAX_GENERATION: u64 = 18446744073709551615
 const WIRE_FLAG_BODY_INCOMPLETE: i64 = 4
+const WIRE_FLAG_CLOSE_DEADLINE: i64 = 16
 
 @repr(.c)
 pub struct Wire {
@@ -99,8 +100,8 @@ fn wire_register(entry: usize) -> i64 {
     return handle
 }
 
-fn close_transport(fd: i64, tls: i64, peer: usize) {
-    let mut deadline = deadline_after(CLOSE_NS)
+fn close_transport(fd: i64, tls: i64, peer: usize, close_deadline: u64) {
+    let mut deadline = if close_deadline != 0 { close_deadline } else { deadline_after(CLOSE_NS) }
     if peer != 0 { deadline = earlier_deadline(deadline, retire_peer(peer)) }
     unsafe {
         if tls != 0 { let _ = keel_tls_close_graceful(tls, deadline) }
@@ -115,7 +116,7 @@ pub fn wire_try_open(fd: i64, tls: i64, host_name: usize, peer: usize) -> i64 {
     let size = wire_struct_size() + length
     let entry = http_audit_alloc(size)
     if entry == 0 {
-        close_transport(fd, tls, peer)
+        close_transport(fd, tls, peer, 0)
         return HTTP_OUT_OF_MEMORY as i64
     }
 
@@ -130,7 +131,7 @@ pub fn wire_try_open(fd: i64, tls: i64, host_name: usize, peer: usize) -> i64 {
     let handle = wire_register(entry)
     if handle == 0 {
         http_audit_free(entry, size)
-        close_transport(fd, tls, peer)
+        close_transport(fd, tls, peer, 0)
         return HTTP_OUT_OF_MEMORY as i64
     }
     unsafe { keel_rt_audit_change_handles(1) }
@@ -169,7 +170,8 @@ fn wire_close(wire: usize) {
     if wire == 0 { return }
     let mut state = http_read[Wire](wire)
     if state.fd >= 0 {
-        close_transport(state.fd, state.tls, state.peer)
+        let close_deadline = if (state.flags & WIRE_FLAG_CLOSE_DEADLINE) != 0 { state.idle_ns } else { 0 }
+        close_transport(state.fd, state.tls, state.peer, close_deadline)
         state.fd = -1
         state.error = 0
         state.peer = 0

@@ -84,15 +84,21 @@ pub fn main() -> i64 {
     let mut sin = BufReader[Stdin].new(stdin(), 4096)
     let mut saw_get_value = false
     let mut saw_reason = false
+    let mut saw_premise = false
     while true {
         let line_opt = sin.read_line(65536) catch { break }
         let Some(line) = line_opt else { break }
         if contains(line, "(get-value ") { saw_get_value = true }
         if contains(line, "(get-info :reason-unknown)") { saw_reason = true }
+        if contains(line, "premise_consistency") || contains(line, "(assert (not false))") { saw_premise = true }
     }
     let mode = env_or("MOCK_SOLVER_MODE", "unsat")
     if mode == "unsat" {
-        println("unsat")
+        if saw_premise {
+            println("sat")
+        } else {
+            println("unsat")
+        }
         return 0
     }
     if mode == "timeout" {

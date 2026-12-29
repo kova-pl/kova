@@ -7,12 +7,15 @@
 
 package std.collections
 
+import std.cmp.{Eq}
+import std.hash.{Hash}
+
 @unique
 pub struct IndexMap[K, V] {
     entries: HashMap[K, V],
 }
 
-impl[K: HashKey, V] IndexMap[K, V] {
+impl[K: Eq + Hash, V] IndexMap[K, V] {
     pub fn new() -> IndexMap[K, V] {
         return IndexMap[K, V] { entries: HashMap[K, V].new() }
     }
@@ -24,29 +27,31 @@ impl[K: HashKey, V] IndexMap[K, V] {
         return IndexMap[K, V] { entries: HashMap[K, V].with_capacity(capacity) }
     }
 
+    pub fn with_capacity_and_seed(capacity: i64, seed: HashSeed) -> IndexMap[K, V] {
+        return IndexMap[K, V] { entries: HashMap[K, V].with_capacity_and_seed(capacity, seed) }
+    }
+
     pub fn try_with_capacity(capacity: i64) -> Result[IndexMap[K, V], CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
-        let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
         let mut out = IndexMap[K, V].new()
-        out.try_reserve_total(total)?
+        out.try_reserve_total(capacity)?
         return Ok(out)
     }
 
-    pub fn reserve(mut self, additional: usize) -> void {
+    pub fn reserve(mut self, additional: i64) -> void {
         self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
     }
 
-    pub fn reserve_total(mut self, capacity: usize) -> void {
+    pub fn reserve_total(mut self, capacity: i64) -> void {
         self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
     }
 
-    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
-        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
-        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
-        return self.try_reserve_total(count + additional)
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        let target = checked_reserve_target(self.len(), additional, 9223372036854775807)?
+        return self.try_reserve_total(target)
     }
 
-    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
+    pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
         return self.entries.try_reserve_total(capacity)
     }
 
@@ -74,12 +79,26 @@ impl[K: HashKey, V] IndexMap[K, V] {
         return self.entries.index_of(key)
     }
 
-    pub fn get_index(self, index: i64) -> Option[MapEntryView[K, V]] {
-        return self.entries.get_index(index)
+    pub fn key_at(mut self, index: i64) -> Option[MapKeyView[K]] {
+        return self.entries.key_at(index)
+    }
+
+    pub fn value_at_mut(mut self, index: i64) -> Option[[]mut V] {
+        return self.entries.value_at_mut(index)
     }
 
     pub fn get(self, key: K) -> Option[[]V] {
         return self.entries.get(key)
+    }
+
+    pub fn hash_key(self, key: K) -> i64 { return self.entries.hash_key(key) }
+
+    pub fn get_prehashed(self, key: K, hash: i64) -> Option[[]V] {
+        return self.entries.get_prehashed(key, hash)
+    }
+
+    pub fn get_borrowed[Q: BorrowKey[K] + Hash](self, query: Q) -> Option[[]V] {
+        return self.entries.get_borrowed[Q](query)
     }
 
     pub fn get_mut(mut self, key: K) -> Option[[]mut V] {
@@ -90,20 +109,24 @@ impl[K: HashKey, V] IndexMap[K, V] {
         return self.entries.contains(key)
     }
 
-    pub fn insert(mut self, key: K, move value: V) -> Option[V] {
-        return self.entries.insert(key, move value)
+    pub fn insert(mut self, move key: K, move value: V) -> Option[V] {
+        return self.entries.insert(move key, move value)
     }
 
-    pub fn insert_reserved(mut self, key: K, move value: V) -> Result[Option[UpsertReplaced[K, V]], CapacityRejected[MapEntryView[K, V]]] {
-        return self.entries.insert_reserved(key, move value)
+    pub fn insert_reserved(mut self, move key: K, move value: V) -> Result[Option[UpsertReplaced[K, V]], CapacityRejected[MapEntryView[K, V]]] {
+        return self.entries.insert_reserved(move key, move value)
     }
 
-    pub fn upsert(mut self, key: K, move value: V) -> Option[UpsertReplaced[K, V]] {
-        return self.entries.upsert(key, move value)
+    pub fn upsert(mut self, move key: K, move value: V) -> Option[UpsertReplaced[K, V]] {
+        return self.entries.upsert(move key, move value)
     }
 
-    pub fn replace(mut self, key: K, move value: V) -> Result[UpsertReplaced[K, V], ReplaceRejected[MapEntryView[K, V]]] {
-        return self.entries.replace(key, move value)
+    pub fn upsert_prehashed(mut self, move key: K, move value: V, hash: i64) -> Result[Option[UpsertReplaced[K, V]], MapEntryView[K, V]] {
+        return self.entries.upsert_prehashed(move key, move value, hash)
+    }
+
+    pub fn replace(mut self, move key: K, move value: V) -> Result[UpsertReplaced[K, V], ReplaceRejected[MapEntryView[K, V]]] {
+        return self.entries.replace(move key, move value)
     }
 
     /// Remove and return the last live entry in insertion order.
@@ -133,24 +156,8 @@ impl[K: HashKey, V] IndexMap[K, V] {
         return self.entries.swap_remove_entry(key)
     }
 
-    pub fn keys(self) -> Vec[K] {
-        return self.entries.keys()
-    }
-
-    pub fn values(self) -> Vec[V] {
-        return self.entries.values()
-    }
-
-    pub fn get_or_insert(mut self, key: K, fallback: V) -> V {
-        return self.entries.get_or_insert(key, fallback)
-    }
-
-    pub fn index_get(self, key: K) -> V {
-        return self.entries.index_get(key)
-    }
-
-    pub fn index_set(mut self, key: K, move value: V) -> void {
-        self.entries.index_set(key, move value)
+    pub fn index_set(mut self, move key: K, move value: V) -> void {
+        self.entries.index_set(move key, move value)
     }
 
     pub fn clear(mut self) -> void {
@@ -170,6 +177,21 @@ impl[K: HashKey, V] IndexMap[K, V] {
         return self.entries.iter_len()
     }
 
+    /// Stable sort over borrowed keys and values, including move-only entries.
+    pub fn sort_by_borrowed(mut self, less: @no_suspend fn(MapEntryRef[K, V], MapEntryRef[K, V]) -> bool) {
+        self.entries.sort_entries_borrowed(less)
+    }
+}
+
+impl[K: Eq + Hash + Copy, V: Copy] IndexMap[K, V] {
+    pub fn get_index(self, index: i64) -> Option[MapEntryView[K, V]] {
+        return self.entries.get_index(index)
+    }
+
+    pub fn get_or_insert(mut self, key: K, fallback: V) -> V {
+        return self.entries.get_or_insert(key, fallback)
+    }
+
     pub fn iter_get(self, index: i64) -> MapEntryView[K, V] {
         return self.entries.iter_get(index)
     }
@@ -179,7 +201,23 @@ impl[K: HashKey, V] IndexMap[K, V] {
     }
 }
 
-impl[K: HashKey, V] Drop for IndexMap[K, V] {
+impl[K: Eq + Hash + Copy, V] IndexMap[K, V] {
+    pub fn keys(self) -> Vec[K] {
+        return self.entries.keys()
+    }
+}
+
+impl[K: Eq + Hash, V: Copy] IndexMap[K, V] {
+    pub fn values(self) -> Vec[V] {
+        return self.entries.values()
+    }
+
+    pub fn index_get(self, key: K) -> V {
+        return self.entries.index_get(key)
+    }
+}
+
+impl[K: Eq + Hash, V] Drop for IndexMap[K, V] {
     fn drop(move self) -> void {
         let IndexMap { entries: move entries } = move self
     }
@@ -190,7 +228,7 @@ pub struct IndexSet[K] {
     map: IndexMap[K, bool],
 }
 
-impl[K: HashKey] IndexSet[K] {
+impl[K: Eq + Hash] IndexSet[K] {
     pub fn new() -> IndexSet[K] {
         return IndexSet[K].with_capacity(0)
     }
@@ -207,19 +245,19 @@ impl[K: HashKey] IndexSet[K] {
         return Ok(IndexSet[K] { map: move map })
     }
 
-    pub fn reserve(mut self, additional: usize) -> void {
+    pub fn reserve(mut self, additional: i64) -> void {
         self.map.reserve(additional)
     }
 
-    pub fn reserve_total(mut self, capacity: usize) -> void {
+    pub fn reserve_total(mut self, capacity: i64) -> void {
         self.map.reserve_total(capacity)
     }
 
-    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
         return self.map.try_reserve(additional)
     }
 
-    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
+    pub fn try_reserve_total(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
         return self.map.try_reserve_total(capacity)
     }
 
@@ -230,20 +268,23 @@ impl[K: HashKey] IndexSet[K] {
     pub fn contains(self, key: K) -> bool { return self.map.contains(key) }
     pub fn index_of(self, key: K) -> Option[i64] { return self.map.index_of(key) }
 
-    pub fn get_index(self, index: i64) -> Option[K] {
-        let Some(entry) = self.map.get_index(index) else { return None }
-        return Some(entry.key)
+    pub fn contains_borrowed[Q: BorrowKey[K] + Hash](self, query: Q) -> bool {
+        return self.map.get_borrowed[Q](query).is_some()
     }
 
-    pub fn insert(mut self, key: K) -> bool { return self.map.insert(key, true).is_none() }
+    pub fn key_at(mut self, index: i64) -> Option[MapKeyView[K]] {
+        return self.map.key_at(index)
+    }
 
-    pub fn insert_reserved(mut self, key: K) -> Result[Option[K], CapacityRejected[K]] {
-        return match self.map.insert_reserved(key, true) {
-            Ok(Some(rep)) => Ok(Some(rep.unadopted_key)),
+    pub fn insert(mut self, move key: K) -> bool { return self.map.insert(move key, true).is_none() }
+
+    pub fn insert_reserved(mut self, move key: K) -> Result[Option[K], CapacityRejected[K]] {
+        return match self.map.insert_reserved(move key, true) {
+            Ok(Some(move rep)) => Ok(Some(move rep.unadopted_key)),
             Ok(None) => Ok(None),
-            Err(rej) => Err(CapacityRejected[K] {
+            Err(move rej) => Err(CapacityRejected[K] {
                 kind: rej.kind,
-                value: rej.value.key,
+                value: move rej.value.key,
             }),
         }
     }
@@ -251,7 +292,7 @@ impl[K: HashKey] IndexSet[K] {
     /// Remove and return the last live key in insertion order.
     pub fn pop(mut self) -> Option[K] {
         return match self.map.pop() {
-            Some(entry) => Some(entry.key),
+            Some(move entry) => Some(move entry.key),
             None => None,
         }
     }
@@ -260,17 +301,8 @@ impl[K: HashKey] IndexSet[K] {
     pub fn shift_remove(mut self, key: K) -> bool { return self.map.shift_remove(key).is_some() }
     pub fn swap_remove(mut self, key: K) -> bool { return self.map.swap_remove(key).is_some() }
 
-    pub fn keys(self) -> Vec[K] { return self.map.keys() }
-
-    pub fn sort_by(mut self, less: @no_suspend fn(K, K) -> bool) -> void {
-        self.map.sort_by(|left: MapEntryView[K, bool], right: MapEntryView[K, bool]| -> bool {
-            return less(left.key, right.key)
-        },
-        )
-    }
-
     pub fn iter_len(self) -> i64 { return self.len() }
-    pub fn iter_get(self, index: i64) -> K { return self.map.iter_get(index).key }
+
     pub fn clear(mut self) -> void { self.map.clear() }
 
     pub fn clear_with(mut self, cleanup: fn(K) -> void) -> void {
@@ -282,28 +314,46 @@ impl[K: HashKey] IndexSet[K] {
         map.destroy_with(|value, _| { cleanup(value) })
     }
 
-    pub fn insert_or_return(mut self, key: K) -> Option[K] {
-        return match self.map.upsert(key, true) {
-            Some(rep) => Some(rep.unadopted_key),
+    pub fn insert_or_return(mut self, move key: K) -> Option[K] {
+        return match self.map.upsert(move key, true) {
+            Some(move rep) => Some(move rep.unadopted_key),
             None => None,
         }
     }
 
     pub fn remove_value(mut self, key: K) -> Option[K] {
         return match self.map.remove_entry(key) {
-            Some(entry) => Some(entry.key),
+            Some(move entry) => Some(move entry.key),
             None => None,
         }
     }
 
     pub fn swap_remove_value(mut self, key: K) -> Option[K] {
         return match self.map.swap_remove_entry(key) {
-            Some(entry) => Some(entry.key),
+            Some(move entry) => Some(move entry.key),
             None => None,
         }
     }
 }
 
-impl[K: HashKey] Drop for IndexSet[K] {
+impl[K: Eq + Hash + Copy] IndexSet[K] {
+    pub fn get_index(self, index: i64) -> Option[K] {
+        let Some(entry) = self.map.get_index(index) else { return None }
+        return Some(entry.key)
+    }
+
+    pub fn keys(self) -> Vec[K] { return self.map.keys() }
+
+    pub fn sort_by(mut self, less: @no_suspend fn(K, K) -> bool) -> void {
+        self.map.sort_by(|left: MapEntryView[K, bool], right: MapEntryView[K, bool]| -> bool {
+            return less(left.key, right.key)
+        },
+        )
+    }
+
+    pub fn iter_get(self, index: i64) -> K { return self.map.iter_get(index).key }
+}
+
+impl[K: Eq + Hash] Drop for IndexSet[K] {
     fn drop(move self) -> void { let IndexSet { map: move map } = move self }
 }

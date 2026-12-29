@@ -14,20 +14,56 @@ SCRIPT = ROOT / "cmake/prepare_stage0_std.py"
 
 
 class BootstrapSourceModesTest(unittest.TestCase):
+    def assert_seed_0_5_0_staging(self, staged, *, operator_equality):
+        workspace = Path("std/sys/workspace/workspace.kova")
+        source = (staged / workspace).read_text(encoding="utf-8")
+        self.assertIn("return BuildManifest { lint: None,", source)
+        self.assertEqual(source.replace(" lint: None,", "", 1),
+                         (ROOT / workspace).read_text(encoding="utf-8"))
+        for name in ("compiler/kova_s1.kova", "runtime/atomic.kova", "std/bytes/bytes.kova"):
+            self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
+        self.assertTrue((staged / "rt/atomic.kova").is_file())
+        self.assertTrue((staged / "stage1/kova_s1.kova").is_file())
+        self.assertTrue(any((staged / "std/bits").glob("*.kova")))
+        for name in ("std/hash/blake3.kova", "std/hash/crc.kova",
+                     "std/hash/hash.kova", "std/hash/xxh3.kova"):
+            self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
+        self.assertIn("pub fn hash_with", (staged / "std/hash/hash.kova").read_text(encoding="utf-8"))
+        keys = (staged / "std/collections/key.kova").read_text(encoding="utf-8")
+        map_source = (staged / "std/collections/map.kova").read_text(encoding="utf-8")
+        self.assertNotIn("impl[T: StableEqKey] Eq for StableKey[T]", keys)
+        self.assertNotIn("impl[A: Eq, B: Eq] Eq for PairKey[A, B]", keys)
+        self.assertNotIn("@no_suspend scoped fn(i64, i64, i64)", map_source)
+        for name, guard, call, comparison in (
+            ("compiler/storage/map.kova", "entry.hash == hash && ",
+             "key.eq(entry.key)", "key == entry.key"),
+            ("std/collections/map.kova", "unsafe { (*slot_ptr).hash } == hash && unsafe { ",
+             "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key"),
+        ):
+            source = (staged / name).read_text(encoding="utf-8")
+            self.assertIn(guard + (comparison if operator_equality else call), source)
+            self.assertNotIn(call if operator_equality else comparison, source)
+        for name in ("std/collections/map.kova", "std/collections/index_map.kova",
+                     "compiler/storage/map.kova", "compiler/llvm_ir_analysis_types.kova"):
+            source = (staged / name).read_text(encoding="utf-8")
+            self.assertIn("import std.cmp.{Eq, PartialEq}", source)
+            self.assertIn("PartialEq + Eq + Hash", source)
+            self.assertNotIn("impl[K: Eq + Hash", source)
+            self.assertNotIn("impl[T: Eq + Hash", source)
+
     def test_seed_0_5_0_explicit_manifest_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             staged = Path(tmp) / "stage0-sources-0.5.0"
             subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(staged),
                             "mem.kova", "--seed-0-5-0"], check=True)
-            workspace = Path("std/sys/workspace/workspace.kova")
-            source = (staged / workspace).read_text(encoding="utf-8")
-            self.assertIn("return BuildManifest { lint: None,", source)
-            self.assertEqual(source.replace(" lint: None,", "", 1),
-                             (ROOT / workspace).read_text(encoding="utf-8"))
-            for name in ("compiler/kova_s1.kova", "runtime/atomic.kova", "std/bytes/bytes.kova"):
-                self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
-            self.assertTrue((staged / "rt/atomic.kova").is_file())
-            self.assertTrue(any((staged / "std/bits").glob("*.kova")))
+            self.assert_seed_0_5_0_staging(staged, operator_equality=True)
+
+    def test_seed_key_adapters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "stage0-key-adapters"
+            subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(staged),
+                            "mem.kova", "--seed-key-adapters"], check=True)
+            self.assert_seed_0_5_0_staging(staged, operator_equality=True)
 
     def test_staging_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -36,24 +72,42 @@ class BootstrapSourceModesTest(unittest.TestCase):
                 subprocess.run([sys.executable, str(SCRIPT), str(ROOT), str(dest),
                                 "mem.kova", *flags], check=True)
 
-            # Every staged native std file must match the current source.
+            prepare = runpy.run_path(str(SCRIPT))
+
+            # Native Tier 0 drops annotations the pinned Stage-0 compiler
+            # predates; Stage-1 reads the untouched source tree directly.
             for path in (native / "std").rglob("*"):
                 if path.is_file():
-                    self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(native)).read_bytes(), str(path))
+                    source_path = ROOT / path.relative_to(native)
+                    if path.suffix != ".kova":
+                        self.assertEqual(path.read_bytes(), source_path.read_bytes(), str(path))
+                        continue
+                    source = source_path.read_text(encoding="utf-8")
+                    expected = prepare["rewrite_stage0_cfg_predicates"](
+                        prepare["strip_stage0_policy_annotations"](
+                            prepare["strip_stage0_lang_annotations"](source)))
+                    self.assertEqual(path.read_text(encoding="utf-8"), expected, str(path))
             for name in ("std/bytes/bytes.kova", "std/collections/vec.kova"):
                 self.assertIn("Drop for", (native / name).read_text())
                 self.assertNotIn("Drop for", (seed / name).read_text())
             with zipfile.ZipFile(ROOT / "cmake/stage0_std.zip") as archive:
                 legacy_vec = archive.read("std/collections/vec.kova").decode()
             self.assertNotEqual(legacy_vec, (native / "std/collections/vec.kova").read_text())
-            lowered_vec = runpy.run_path(str(SCRIPT))["seed_std_source"](legacy_vec)
+            lowered_vec = prepare["seed_std_source"](legacy_vec)
             self.assertEqual(lowered_vec, (seed / "std/collections/vec.kova").read_text())
 
             for directory in ("compiler", "runtime"):
                 for path in (native / directory).rglob("*"):
                     if path.is_file():
-                        self.assertEqual(path.read_bytes(), (ROOT / path.relative_to(native)).read_bytes(), str(path))
-            for name in ("build_fetch", "driver_doc_runner", "host_macho_hotpatch", "host_project_native_ownership"):
+                        source_path = ROOT / path.relative_to(native)
+                        if path.suffix != ".kova":
+                            self.assertEqual(path.read_bytes(), source_path.read_bytes(), str(path))
+                            continue
+                        source = source_path.read_text(encoding="utf-8")
+                        expected = prepare["rewrite_stage0_cfg_predicates"](
+                            prepare["strip_stage0_policy_annotations"](source))
+                        self.assertEqual(path.read_text(encoding="utf-8"), expected, str(path))
+            for name in ("build_fetch", "driver_doc_runner", "host_project_native_ownership"):
                 path = Path("compiler") / (name + ".kova")
                 self.assertIn(".timeout(Duration.from_ms(", (native / path).read_text())
                 self.assertIn(".timeout_ms(", (seed / path).read_text())
@@ -72,6 +126,12 @@ class BootstrapSourceModesTest(unittest.TestCase):
             self.assertNotIn(".as_slice()", client)
             cli = (seed / "compiler/host_obs_cli.kova").read_text()
             self.assertIn("obs_json_redact(text, false, paths[0..0])", cli)
+            self.assertIn("import std.sys.workspace.{manifest_cpu}",
+                          (seed / "compiler/compile_session.kova").read_text())
+            self.assertIn("Bytes.owned_with_capacity(0) catch { unreachable() }",
+                          (seed / "compiler/kova_query_build.kova").read_text())
+            self.assertIn("Bytes.owned_with_capacity(0) catch { unreachable() }",
+                          (seed / "compiler/doc_tags.kova").read_text())
             self.assertIn("let mut wire = move input", cli)
             self.assertIn("(client.exchange)(move request)", client)
             self.assertIn("exchange(move wire)", cli)

@@ -34,10 +34,8 @@ items.push_reserved(move ticket) catch rejected {
 
 `push_reserved` does not grow. Rejection leaves existing elements and length unchanged. For `Bytes`, retain the copyable byte and handle `BytesErr` instead. Do not substitute overwrite for rejection: on a full nonempty ring it replaces the oldest element without extending length.
 
-Check signed inputs before conversion to `usize`; reject negative counts, overflowing sums and impossible byte sizes before allocating. Signature migration belongs to 205 (KOV-2037), construction slots to 239, and projection invalidation on reserve/grow/clear to 268 (KOV-2100).
+Reservation arguments use `i64`. Negative requests fail before the spare-capacity check. An additional request must fit in the remaining count range before addition. The backing layout bounds the result before multiplication. See [KOV-2037](../../docs/numeric-counts.md) for allocation rollback and verification. Construction slots remain with 239 and projection invalidation with 268 (KOV-2100).
 
 ## Native verification limits
 
-The native containers_unique.kova test verifies that overwriting a full dynamic ring returns the old owner, leaves the replacement available to pop, and drops each ticket exactly once. Import std.collections.ring_buf.{RingBuf} explicitly rather than the fixed-size RingBuf[T, N] from std.collections.
-
-With the win-rel compiler, vec_bytes_unique.kova still reports E0219 because Ticket.drop uses string interpolation under Vec.push_reserved's no-allocation contract. The independent container_capacity_reject.kova uses a nonallocating drop counter instead.
+The dynamic ring overwrite and per-owner drop assertions remain in `containers_unique.kova`. The prebuilt compiler type-checked this fixture but timed out during native compilation. The separate `vec_bytes_unique.kova` test now records drop order without allocating in Drop. The native allocation fault harness checks queue, slot, tree and cache rollback and retry.
