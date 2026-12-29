@@ -26,8 +26,8 @@ pub struct Counts {
     pub used: i64
 }
 
-// Count actual logical slots before and after a single write. The prefix
-// counts can diverge only after passing a previously empty destination.
+// A single write leaves every other logical slot unchanged. Count those
+// slots once and add the destination's old and new contributions separately.
 // Includes insertion, tombstone reuse, live -> tombstone and dense repair.
 @requires(slots.len() >= 8 && slots.len() <= 4611686018427387904)
 @requires(used >= 0 && used < slots.len() && bucket >= 0 && bucket < slots.len())
@@ -38,21 +38,18 @@ pub struct Counts {
 @ensures(slots[bucket] == -1 || result.used == used)
 pub fn slot_write(slots: []i64, bucket: i64, value: i64, used: i64) -> Counts {
     let mut pos: i64 = 0
-    let mut before: i64 = 0
-    let mut after: i64 = 0
+    let mut others: i64 = 0
     @loop_invariant(pos >= 0 && pos <= slots.len())
-    @loop_invariant(before >= 0 && before <= pos && after >= 0 && after <= pos)
-    @loop_invariant((pos > bucket && slots[bucket] == -1) || after == before)
-    @loop_invariant(pos <= bucket || slots[bucket] != -1 || after == before + 1)
+    @loop_invariant(others >= 0 && others <= pos && (pos <= bucket || others < pos))
     @decreases(slots.len() - pos)
     while pos < slots.len() {
-        let old = slots[pos]
-        let updated = if pos == bucket { value } else { old }
-        if old != -1 { before += 1 }
-        if updated != -1 { after += 1 }
+        if pos != bucket && slots[pos] != -1 { others += 1 }
         pos += 1
     }
-    return Counts { before: before, after: after, used: next_used(used, slots[bucket]) }
+    let old = slots[bucket]
+    let before = if old == -1 { others } else { others + 1 }
+    let after = if value == -1 { others } else { others + 1 }
+    return Counts { before: before, after: after, used: next_used(used, old) }
 }
 
 // Filling with -1 is also the logical effect of invalidating all slots
