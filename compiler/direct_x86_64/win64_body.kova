@@ -34,7 +34,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DEREF, CBPIR_OP_DIV, CBPIR_OP_EQ,
     CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR, CBPIR_OP_GT,
     CBPIR_OP_IF_EXPR, CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_LE, CBPIR_OP_LET,
-    CBPIR_OP_LOAD, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL,
+    CBPIR_OP_LOAD, CBPIR_OP_STORE, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL,
     CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_ORELSE,
     CBPIR_OP_PARAM, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL,
     CBPIR_OP_SHR, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
@@ -89,6 +89,16 @@ struct Win64Body {
 fn home(cur: CbpirCursor, tid: u32, off: i64) -> Result[Win64Slot, DirectError] {
     let l = cur.type_layout_for_abi(tid, DirectAbi.Win64)?
     return Ok(Win64Slot { off: off, tid: tid, size: l.size, signed: l.is_signed })
+}
+
+fn alloca_size(cur: CbpirCursor, tid: u32) -> Result[i64, DirectError] {
+    let pt = cur.type_row(tid)?
+    if (pt.kind != CBPIR_TY_PTR && pt.kind != CBPIR_TY_PTR_MUT) || pt.first == CBPIR_NONE {
+        return Err(DirectError.InvalidCbpir("alloca pointer type"))
+    }
+    let elem = cur.type_layout_for_abi(pt.first, DirectAbi.Win64)?
+    if elem.align > 16 { return Err(DirectError.Fallback("overaligned alloca")) }
+    return Ok(elem.size)
 }
 
 fn copy_bytes(c: X64CodeBuf, dst: X64Reg, to: i64, src: X64Reg, from: i64, size: i64) {
@@ -931,10 +941,21 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             c.store_mem(a, sp, dst.off + 8, 8)
         }
     } else if op == CBPIR_OP_ALLOCA {
-        if (ins.flags & CBPIR_IF_AUX_A) == 0 { return Err(DirectError.Fallback("uninitialized alloca")) }
-        let init = value(b, ins.op0)?
-        c.lea_mem(a, sp, init.off)
+        // The pointee follows the pointer home, independent of the initializer.
+        let storage = dst.off + 16
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 && ins.op0 != CBPIR_NONE {
+            let init = value(b, ins.op0)?
+            let size = alloca_size(cur, dst.tid)?
+            if init.size != size { return Err(DirectError.Fallback("alloca conversion")) }
+            copy_bytes(c, sp, storage, sp, init.off, size)
+        }
+        c.lea_mem(a, sp, storage)
         c.store_mem(a, sp, dst.off, 8)
+    } else if op == CBPIR_OP_STORE {
+        let addr = value(b, ins.op0)?
+        let v = value(b, ins.op1)?
+        load(c, a, addr)
+        copy_bytes(c, a, 0, sp, v.off, v.size)
     } else if op == CBPIR_OP_LOAD || op == CBPIR_OP_DEREF {
         let addr = value(b, ins.op0)?
         load(c, a, addr)
@@ -1049,6 +1070,10 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
         let v = home(cur, ins.type_id, off)?
         homes.push(v)
         off += if cur.is_text(v.tid) { WIN64_TEXT_HOME_BYTES } else { align_up(v.size, 16) }
+        if ins.opcode == CBPIR_OP_ALLOCA {
+            let size = alloca_size(cur, v.tid)?
+            off += align_up(size, 16)
+        }
     }
     let failure = home(cur, f.ret_type, off)?
     off += align_up(failure.size, 16)
