@@ -35,6 +35,9 @@ int main(void) {
     keel_io_err_t status;
     if (p.callbacks != 1 || !keel_reactor_timer_poll(timer, &status) || status) return 7;
     keel_reactor_timer_release(timer);
+    start = keel_monotonic_now_ns();
+    if (keel_reactor_sleep_ns(p.reactor, 1000000, NULL) != KEEL_IO_OK ||
+        keel_monotonic_now_ns() - start < 1000000) return 8;
     keel_reactor_destroy(p.reactor);
     return 0;
 }
