@@ -1,4 +1,4 @@
-//! Fast, zero-copy binary verifier directly over CBPIR v1 tables.
+//! Zero-copy structural checks followed by typed verification of valid CBPIR v1 tables.
 //! Standalone binary table verifier with zero legacy text-IR dependency.
 //! Verifies:
 //! 1. Header, section directory, alignment, and optional BLAKE3 digest (`cbpir_validate_blob`)
@@ -7,6 +7,7 @@
 //! 4. Closure env ABI (`CBPIR_OP_CLOSURE` -> lifted fn with `$env` pointer first param)
 //! 5. Cleanup / defer balance (`CBPIR_OP_DEFER`, block cleanups, `CBPIR_FN_HAS_DEFER`, no entry self-defer)
 //! 6. Suspend-effect consistency (`CBPIR_OP_SUSPEND_*`, `SELECT_WAIT`, `MAY_SUSPEND` vs `NO_SUSPEND`, direct call graph, `CBPIR_MOD_HAS_CORO`)
+//! 7. Instruction, binding, and frame field types in the decoded pool
 package stage1.pir.cbpir_verify
 
 import stage1.pir.cbpir_format.{
@@ -29,11 +30,12 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT, CBPIR_TY_VOID,
     CBPIR_OP_STRUCT_SPREAD,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
-    cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
+    cbpir_decode_to_pool, cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
     cbpir_read_field, cbpir_read_func, cbpir_read_global, cbpir_read_inst, cbpir_read_pod,
     cbpir_read_section_dir, cbpir_read_sym_str, cbpir_read_type, cbpir_validate_blob,
     CbpirInst, CbpirType,
 }
+import stage1.pir.verify_types.{verify_types}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainSet}
 import stage1.storage.vec.{DomainVec}
@@ -976,6 +978,15 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
         pi += 1
     }
 
+    // The compiler verifies its live pool directly on both sides of the
+    // split. Standalone blob consumers must enforce the same contracts.
+    if rep.ok {
+        let decoded = cbpir_decode_to_pool(blob) catch msg {
+            return (ver_add_err(rep, msg), val_idx_stats)
+        }
+        defer decoded.0.destroy()
+        verify_types(decoded.0) catch msg { rep = ver_add_err(rep, msg) }
+    }
     return (rep, val_idx_stats)
 }
 

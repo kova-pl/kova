@@ -1,0 +1,519 @@
+//! Type contracts shared by structured CBPIR and split, raw SSA pods.
+package stage1.pir.verify_types
+
+import stage1.pir.cbpir_format.{
+    CbpirInternPool, CbpirInst, CbpirPod, CbpirFuncDecl,
+    CBPIR_NONE, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC,
+    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FIELDF_SCOPED_MUT,
+    CBPIR_OP_NOP, CBPIR_OP_EXPR_STMT, CBPIR_OP_LET, CBPIR_OP_VAR, CBPIR_OP_SET, CBPIR_OP_PARAM,
+    CBPIR_OP_WITH_EXPR, CBPIR_XTAG_BLOCK, CBPIR_OP_CONST, CBPIR_OP_FOR, CBPIR_OP_CATCH,
+    CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_WRAP, CBPIR_OP_EXTRACT, CBPIR_OP_INSERT,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_INVOKE, CBPIR_OP_LOAD, CBPIR_OP_STORE,
+    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_RETURN, CBPIR_OP_CAST, CBPIR_OP_BITCAST,
+    CBPIR_OP_UNREACHABLE, CBPIR_XTAG_VALUE, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM,
+    CBPIR_PAT_OK, CBPIR_PAT_ERR, CBPIR_PAT_SOME, CBPIR_PAT_DEFAULT, CBPIR_PAT_VARIANT, CBPIR_PAT_NONE_OPT, CBPIR_PAT_ERRUNION,
+    CBPIR_WRAP_OK, CBPIR_WRAP_ERR, CBPIR_WRAP_SOME, CBPIR_WRAP_NONE,
+    CBPIR_TY_VOID, CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_USIZE, CBPIR_TY_ISIZE,
+    CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64,
+    CBPIR_TY_STRUCT, CBPIR_TY_ENUM, CBPIR_TY_RES, CBPIR_TY_OPT, CBPIR_TY_ERRUNION,
+    CBPIR_TY_ARRAY, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_DYN,
+    CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_CLOSURE, CBPIR_TY_FNPTR,
+}
+import stage1.storage.map.{DomainMap}
+import std.text.{starts_with}
+import std.fmt.{fmt_i64}
+
+fn ix(id: u32) -> i64 { return builtin.to[i64](id) }
+
+fn kind(pool: CbpirInternPool, tid: u32) -> u8 {
+    if ix(tid) >= pool.types.len() { return 0 }
+    return pool.types.index_get(ix(tid)).kind
+}
+
+fn pointer(k: u8) -> bool {
+    return k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF
+}
+
+fn scalar(k: u8) -> bool { return k >= CBPIR_TY_BOOL && k <= CBPIR_TY_CHAR }
+
+// Target-sized integers can be 32 or 64 bits at this stage.
+fn scalar_bits(k: u8) -> i64 {
+    if k == CBPIR_TY_BOOL { return 1 }
+    if k == CBPIR_TY_I8 || k == CBPIR_TY_U8 { return 8 }
+    if k == CBPIR_TY_I16 || k == CBPIR_TY_U16 { return 16 }
+    if k == CBPIR_TY_I32 || k == CBPIR_TY_U32 || k == CBPIR_TY_CHAR || k == CBPIR_TY_F32 { return 32 }
+    if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 || k == CBPIR_TY_F64 { return 64 }
+    if k == CBPIR_TY_USIZE || k == CBPIR_TY_ISIZE { return 0 }
+    return 128
+}
+
+fn describe(pool: CbpirInternPool, tid: u32) -> String {
+    if ix(tid) >= pool.types.len() { return "invalid type " + fmt_i64(ix(tid)) }
+    let t = pool.types.index_get(ix(tid))
+    let name = if ix(t.name_sym) < pool.syms.len() { pool.sym_str(t.name_sym) } else { "" }
+    return name + "#" + fmt_i64(ix(tid)) + " (kind " + fmt_i64(builtin.to[i64](t.kind)) + ")"
+}
+
+fn mismatch(pool: CbpirInternPool, op: String, want: u32, got: u32) -> String {
+    return op + " expected " + describe(pool, want) + ", got " + describe(pool, got)
+}
+
+// The splitter interns its own primitive and pointer rows. Named aggregates
+// retain their nominal identity even when two layouts happen to coincide.
+fn compatible(pool: CbpirInternPool, want: u32, got: u32) -> bool {
+    if want == got { return ix(want) < pool.types.len() }
+    let a = kind(pool, want)
+    let b = kind(pool, got)
+    if a == 0 || b == 0 { return false }
+    if a == b && a < CBPIR_TY_STRUCT { return true }
+    if a == b && (a == CBPIR_TY_CLOSURE || a == CBPIR_TY_FNPTR) {
+        let x = pool.types.index_get(ix(want))
+        let y = pool.types.index_get(ix(got))
+        if x.first != y.first || x.extra_len != y.extra_len ||
+           ix(x.extra_start) + ix(x.extra_len) > pool.extra_u32.len() ||
+           ix(y.extra_start) + ix(y.extra_len) > pool.extra_u32.len() { return false }
+        for i in 0..ix(x.extra_len) {
+            if pool.extra_u32.index_get(ix(x.extra_start) + i) != pool.extra_u32.index_get(ix(y.extra_start) + i) {
+                return false
+            }
+        }
+        return true
+    }
+    if pointer(a) && pointer(b) {
+        let x = pool.types.index_get(ix(want)).first
+        let y = pool.types.index_get(ix(got)).first
+        return x == y || kind(pool, x) == CBPIR_TY_VOID || kind(pool, y) == CBPIR_TY_VOID ||
+            (scalar(kind(pool, x)) && kind(pool, x) == kind(pool, y))
+    }
+    if a == CBPIR_TY_SLICE && b == CBPIR_TY_SLICE_MUT {
+        return pool.types.index_get(ix(want)).first == pool.types.index_get(ix(got)).first
+    }
+    return false
+}
+
+fn require_type(pool: CbpirInternPool, op: String, want: u32, got: u32) -> Result[void, String] {
+    if !compatible(pool, want, got) { return Err(mismatch(pool, op, want, got)) }
+    return Ok(void)
+}
+
+struct PodTypes {
+    pod: CbpirPod,
+    start: i64,
+    count: i64,
+    // The common case is result_id == instruction index. Only remapped
+    // IDs need storage, including sparse IDs well beyond the pod length.
+    remap: DomainMap[u32, i64],
+    bindings: DomainMap[i64, u32],
+}
+
+impl PodTypes {
+    fn value(self, pool: CbpirInternPool, id: u32) -> Result[CbpirInst, String] {
+        let i = if self.remap.len() == 0 { ix(id) } else { self.remap.get(id) ?? { ix(id) } }
+        if i >= self.count { return Err("missing value " + fmt_i64(ix(id))) }
+        let v = pool.insts.index_get(self.start + i)
+        if v.result_id != id || ix(v.type_id) >= pool.types.len() { return Err("invalid result reference " + fmt_i64(ix(id))) }
+        return Ok(v)
+    }
+
+    fn value_type(self, pool: CbpirInternPool, id: u32) -> Result[u32, String] {
+        let v = self.value(pool, id)?
+        return Ok(v.type_id)
+    }
+
+    fn bind(self, sym: u32, tid: u32) {
+        if sym == CBPIR_NONE || tid == CBPIR_NONE { return }
+        let base = ix(sym) << 32
+        let _ = self.bindings.insert(base | ix(tid), tid)
+        let _ = self.bindings.insert(base | ix(CBPIR_NONE), tid)
+    }
+
+    fn check_binding(self, pool: CbpirInternPool, op: String, sym: u32, tid: u32) -> Result[void, String] {
+        // CBPIR_NONE is the per-symbol lookup key, never a declared type.
+        if ix(tid) >= pool.types.len() { return Err(op + " invalid binding type") }
+        let base = ix(sym) << 32
+        if self.bindings.contains(base | ix(tid)) { return Ok(void) }
+        if let Some(decl) = self.bindings.get(base | ix(CBPIR_NONE)) {
+            // C callback addresses are exposed to the closure body as usize.
+            if op == "VAR" && kind(pool, decl) == CBPIR_TY_PTR && kind(pool, tid) == CBPIR_TY_USIZE {
+                return Ok(void)
+            }
+            return Err(mismatch(pool, op, decl, tid))
+        }
+        // A VAR can also denote a module global.
+        for i in 0..pool.globals.len() {
+            let g = pool.globals.index_get(i)
+            if g.name_sym == sym { return require_type(pool, op, g.type_id, tid) }
+        }
+        // Drop synthesis speculatively emits a payload VAR even if no
+        // remaining fields need destruction and the arm is discarded.
+        if op == "VAR" && ix(sym) < pool.syms.len() && starts_with(pool.sym_str(sym), "$drop_") {
+            return Ok(void)
+        }
+        return Err(op + " undeclared symbol " + fmt_i64(ix(sym)))
+    }
+}
+
+fn collect_bindings(pool: CbpirInternPool, p: PodTypes, ins: CbpirInst) -> Result[void, String] {
+    if ins.opcode == CBPIR_OP_LET {
+        let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { p.value_type(pool, ins.op1)? }
+        p.bind(ins.op0, tid)
+    } else if ins.opcode == CBPIR_OP_MATCH_ARM {
+        let pos = ix(ins.op2)
+        if pos + 4 > pool.extra_u32.len() { return Err("MATCH_ARM missing metadata") }
+        let count = ix(pool.extra_u32.index_get(pos + 3))
+        if pos + 4 + count * 3 > pool.extra_u32.len() { return Err("MATCH_ARM truncated bindings") }
+        for i in 0..count {
+            let at = pos + 4 + i * 3
+            if pool.extra_u32.index_get(at) != CBPIR_XTAG_BINDING { return Err("MATCH_ARM invalid binding") }
+            p.bind(pool.extra_u32.index_get(at + 1), pool.extra_u32.index_get(at + 2))
+        }
+    } else if ins.opcode == CBPIR_OP_FOR || ins.opcode == CBPIR_OP_CATCH {
+        let mut at = ix(ins.op0)
+        let end = at + ix(ins.op1)
+        if end > pool.extra_u32.len() { return Err("invalid tagged operands") }
+        while at + 1 < end {
+            if pool.extra_u32.index_get(at) == CBPIR_XTAG_BINDING {
+                if at + 2 >= end { return Err("truncated binding") }
+                p.bind(pool.extra_u32.index_get(at + 1), pool.extra_u32.index_get(at + 2))
+                at += 3
+            } else { at += 2 }
+        }
+    }
+    return Ok(void)
+}
+
+fn verify_set(pool: CbpirInternPool, p: PodTypes, ins: CbpirInst) -> Result[void, String] {
+    let at = ix(ins.op0)
+    if ins.op1 < 4 || at + ix(ins.op1) > pool.extra_u32.len() { return Err("SET truncated operands") }
+    let tag = pool.extra_u32.index_get(at)
+    let target = pool.extra_u32.index_get(at + 1)
+    let rhs = at + (if tag == CBPIR_XTAG_BINDING { 3 } else { 2 })
+    if rhs + 2 != at + ix(ins.op1) || pool.extra_u32.index_get(rhs) != CBPIR_XTAG_VALUE {
+        return Err("SET invalid RHS")
+    }
+    let got = p.value_type(pool, pool.extra_u32.index_get(rhs + 1))?
+    if tag == CBPIR_XTAG_VALUE { return require_type(pool, "SET", p.value_type(pool, target)?, got) }
+    if tag == CBPIR_XTAG_BINDING {
+        require_type(pool, "SET binding", pool.extra_u32.index_get(at + 2), got)?
+    } else if tag != CBPIR_XTAG_SYM { return Err("SET invalid target") }
+    return p.check_binding(pool, "SET", target, got)
+}
+
+fn verify_match(pool: CbpirInternPool, p: PodTypes, ins: CbpirInst) -> Result[void, String] {
+    let tid: u32 = p.value_type(pool, ins.op0)?
+    let ty = pool.types.index_get(ix(tid))
+    if ix(ins.op1) + ix(ins.op2) > pool.extra_u32.len() { return Err("MATCH truncated arms") }
+    for i in 0..ix(ins.op2) {
+        let id = ix(pool.extra_u32.index_get(ix(ins.op1) + i))
+        if id >= p.count { return Err("MATCH arm outside pod") }
+        let arm = pool.insts.index_get(p.start + id)
+        if arm.opcode != CBPIR_OP_MATCH_ARM { return Err("MATCH expected MATCH_ARM") }
+        let pos = ix(arm.op2)
+        let count = ix(pool.extra_u32.index_get(pos + 3))
+        let pat = arm.op1
+        let mut payload = CBPIR_NONE
+        if pat == CBPIR_PAT_OK || pat == CBPIR_PAT_ERR {
+            if ty.kind != CBPIR_TY_RES { return Err("MATCH_ARM Ok/Err requires Result") }
+            let tag = pool.extra_u32.index_get(pos)
+            if (pat == CBPIR_PAT_OK && tag != 1) || (pat == CBPIR_PAT_ERR && tag != 0) {
+                return Err("MATCH_ARM inconsistent Result tag")
+            }
+            payload = if pat == CBPIR_PAT_OK { ty.first } else { ty.second }
+        } else if pat == CBPIR_PAT_SOME {
+            if ty.kind != CBPIR_TY_OPT { return Err("MATCH_ARM Some requires Option") }
+            payload = ty.first
+        } else if pat == CBPIR_PAT_NONE_OPT {
+            if ty.kind != CBPIR_TY_OPT || count != 0 { return Err("MATCH_ARM invalid None pattern") }
+        } else if pat == CBPIR_PAT_ERRUNION {
+            let member = pool.extra_u32.index_get(pos + 2)
+            let at = ix(ty.extra_start) + ix(member)
+            if ty.kind != CBPIR_TY_ERRUNION || member >= ty.extra_len || at >= pool.extra_u32.len() {
+                return Err("MATCH_ARM invalid error union member")
+            }
+            payload = pool.extra_u32.index_get(at)
+        } else if pat == CBPIR_PAT_DEFAULT {
+            payload = tid
+        } else if pat == CBPIR_PAT_VARIANT {
+            if ty.kind != CBPIR_TY_ENUM { return Err("MATCH_ARM variant requires enum") }
+            let tag = pool.extra_u32.index_get(pos)
+            if ix(ty.extra_start) + ix(ty.extra_len) > pool.variants.len() { return Err("invalid enum variants") }
+            let mut found = false
+            for j in 0..ix(ty.extra_len) {
+                let v = pool.variants.index_get(ix(ty.extra_start) + j)
+                if v.tag != tag { continue }
+                found = true
+                if count > ix(v.params_len) || ix(v.params_start) + count > pool.fields.len() {
+                    return Err("MATCH_ARM invalid variant arity")
+                }
+                for k in 0..count {
+                    let got = pool.extra_u32.index_get(pos + 6 + k * 3)
+                    let want = pool.fields.index_get(ix(v.params_start) + k).type_id
+                    require_type(pool, "MATCH_ARM variant", want, got)?
+                }
+                break
+            }
+            if !found { return Err("MATCH_ARM unknown variant") }
+        }
+        if payload != CBPIR_NONE && count > 0 {
+            if count != 1 { return Err("MATCH_ARM expected one payload") }
+            require_type(pool, "MATCH_ARM payload", payload, pool.extra_u32.index_get(pos + 6))?
+        }
+    }
+    return Ok(void)
+}
+
+fn verify_projection(pool: CbpirInternPool, p: PodTypes, ins: CbpirInst) -> Result[void, String] {
+    let mut base = p.value_type(pool, ins.op0)?
+    let field = ins.opcode == CBPIR_OP_FIELD
+    let insert = ins.opcode == CBPIR_OP_INSERT
+    let op = if field { "FIELD" } else if insert { "INSERT" } else { "EXTRACT" }
+    if insert { require_type(pool, "INSERT aggregate", base, ins.type_id)? }
+    let got = if insert { p.value_type(pool, ins.op2)? } else { ins.type_id }
+    if field {
+        for _ in 0..8 {
+            if !pointer(kind(pool, base)) { break }
+            base = pool.types.index_get(ix(base)).first
+        }
+    }
+    if ix(base) >= pool.types.len() { return Err(op + " invalid base type") }
+    let t = pool.types.index_get(ix(base))
+    let idx = ins.op1
+    if t.kind == CBPIR_TY_STRUCT {
+        let at = ix(t.extra_start) + ix(idx)
+        if idx >= t.extra_len || at >= pool.fields.len() { return Err(op + " field out of range") }
+        return require_type(pool, op, pool.fields.index_get(at).type_id, got)
+    }
+    if t.kind == CBPIR_TY_RES || t.kind == CBPIR_TY_OPT {
+        if idx == 0 {
+            if kind(pool, got) != CBPIR_TY_BOOL { return Err(op + " expected boolean tag") }
+            return Ok(void)
+        }
+        if idx == 1 { return require_type(pool, op, t.first, got) }
+        if idx == 2 && t.kind == CBPIR_TY_RES { return require_type(pool, op, t.second, got) }
+        return Err(op + " invalid payload index")
+    }
+    if t.kind == CBPIR_TY_ARRAY {
+        if ix(t.second) >= pool.consts.len() || builtin.to[u64](idx) >= pool.consts.index_get(ix(t.second)).bits_or_off {
+            return Err(op + " array index out of range")
+        }
+        return require_type(pool, op, t.first, got)
+    }
+    if t.kind == CBPIR_TY_ENUM || t.kind == CBPIR_TY_ERRUNION {
+        if idx != 0 || kind(pool, got) != CBPIR_TY_I32 { return Err(op + " invalid enum tag") }
+        return Ok(void)
+    }
+    if t.kind == CBPIR_TY_SLICE || t.kind == CBPIR_TY_SLICE_MUT || t.kind == CBPIR_TY_CLOSURE || t.kind == CBPIR_TY_DYN {
+        if idx > 1 { return Err(op + " invalid pair index") }
+        let k = kind(pool, got)
+        if idx == 1 && (t.kind == CBPIR_TY_SLICE || t.kind == CBPIR_TY_SLICE_MUT) {
+            if k != CBPIR_TY_I64 && k != CBPIR_TY_U64 && k != CBPIR_TY_USIZE { return Err(op + " invalid slice length") }
+        } else if !pointer(k) && k != CBPIR_TY_FNPTR { return Err(op + " expected pointer field") }
+        return Ok(void)
+    }
+    return Err(op + " on " + describe(pool, base))
+}
+
+fn verify_call(pool: CbpirInternPool, p: PodTypes, ins: CbpirInst) -> Result[void, String] {
+    let invoke = ins.opcode == CBPIR_OP_INVOKE
+    let op = if invoke { "INVOKE" } else { "CALL" }
+    let n = ix(ins.op1)
+    if ix(ins.op0) + n > pool.extra_u32.len() { return Err(op + " truncated arguments") }
+    let mut start: i64 = 0
+    let mut flags: u32 = 0
+    let mut typed = true
+    if invoke {
+        let target = p.value(pool, ins.op2)?
+        let sig = pool.types.index_get(ix(target.type_id))
+        if sig.kind == CBPIR_TY_FNPTR || sig.kind == CBPIR_TY_CLOSURE {
+            if n != ix(sig.extra_len) { return Err("INVOKE wrong argument count") }
+            require_type(pool, "INVOKE result", sig.first, ins.type_id)?
+            start = ix(sig.extra_start)
+            if start + n > pool.extra_u32.len() { return Err("INVOKE truncated signature") }
+        } else if pointer(sig.kind) && (ins.flags & CBPIR_IF_DYN_SYNC) != 0 {
+            // Split vtable calls have an erased ABI.
+            typed = false
+        } else { return Err("INVOKE target is not callable") }
+    } else if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+        if ix(ins.op2) >= pool.syms.len() { return Err("CALL invalid external symbol") }
+        typed = false
+    } else {
+        if ix(ins.op2) >= pool.funcs.len() { return Err("CALL invalid function") }
+        let fd = pool.funcs.index_get(ix(ins.op2))
+        if n != ix(fd.params_len) { return Err("CALL wrong argument count for " + pool.sym_str(fd.name_sym)) }
+        require_type(pool, "CALL result", fd.ret_type, ins.type_id)?
+        start = ix(fd.params_start)
+        flags = fd.flags
+        if start + n > pool.fields.len() { return Err("CALL truncated signature") }
+    }
+    for i in 0..n {
+        let arg = p.value(pool, pool.extra_u32.index_get(ix(ins.op0) + i))?
+        if !typed { continue }
+        let want = if invoke { pool.extra_u32.index_get(start + i) } else { pool.fields.index_get(start + i).type_id }
+        if compatible(pool, want, arg.type_id) { continue }
+        // Mutable arguments become addresses when materialized by the splitter.
+        if pointer(kind(pool, arg.type_id)) && (invoke ||
+            (i == 0 && (flags & CBPIR_FN_BORROW_MUT_SELF) != 0) ||
+            (pool.fields.index_get(start + i).flags & CBPIR_FIELDF_SCOPED_MUT) != 0) {
+            if compatible(pool, want, pool.types.index_get(ix(arg.type_id)).first) { continue }
+        }
+        return Err(mismatch(pool, op + " argument " + fmt_i64(i), want, arg.type_id))
+    }
+    return Ok(void)
+}
+
+// A closure with an explicit return is represented as RETURN(WITH_EXPR
+// { ... RETURN(value) }). The outer return has no reachable value edge.
+fn returns_inside(pool: CbpirInternPool, p: PodTypes, v: CbpirInst) -> bool {
+    if v.opcode == CBPIR_OP_UNREACHABLE { return true }
+    if v.opcode != CBPIR_OP_WITH_EXPR || v.op1 != 2 || ix(v.op0) + 2 > pool.extra_u32.len() { return false }
+    if pool.extra_u32.index_get(ix(v.op0)) != CBPIR_XTAG_BLOCK { return false }
+    let id = pool.extra_u32.index_get(ix(v.op0) + 1)
+    let at = ix(p.pod.blocks_start) + ix(id)
+    if id >= p.pod.blocks_len || at >= pool.blocks.len() { return false }
+    let block = pool.blocks.index_get(at)
+    let end = ix(block.insts_start) + ix(block.insts_len)
+    if block.insts_len == 0 || end > pool.extra_u32.len() { return false }
+    let last = ix(pool.extra_u32.index_get(end - 1))
+    if last >= p.count { return false }
+    let op = pool.insts.index_get(p.start + last).opcode
+    return op == CBPIR_OP_RETURN || op == CBPIR_OP_UNREACHABLE
+}
+
+fn verify_inst(pool: CbpirInternPool, p: PodTypes, fd: CbpirFuncDecl, ins: CbpirInst) -> Result[void, String] {
+    let op = ins.opcode
+    let tid = ins.type_id
+    if op == CBPIR_OP_LET {
+        let init = p.value(pool, ins.op1)?
+        if ins.op2 != CBPIR_NONE && init.opcode != CBPIR_OP_UNREACHABLE {
+            return require_type(pool, "LET", ins.op2, init.type_id)
+        }
+    } else if op == CBPIR_OP_PARAM {
+        if ins.op0 >= fd.params_len { return Err("PARAM index out of range") }
+        let param = pool.fields.index_get(ix(fd.params_start) + ix(ins.op0))
+        if kind(pool, tid) == CBPIR_TY_PTR_MUT &&
+           ((param.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 ||
+            (ins.op0 == 0 && (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0)) &&
+           pool.types.index_get(ix(tid)).first == param.type_id { return Ok(void) }
+        return require_type(pool, "PARAM", param.type_id, tid)
+    } else if op == CBPIR_OP_VAR {
+        return p.check_binding(pool, "VAR", ins.op0, tid)
+    } else if op == CBPIR_OP_SET {
+        return verify_set(pool, p, ins)
+    } else if op == CBPIR_OP_MATCH {
+        return verify_match(pool, p, ins)
+    } else if op == CBPIR_OP_FIELD || op == CBPIR_OP_EXTRACT || op == CBPIR_OP_INSERT {
+        return verify_projection(pool, p, ins)
+    } else if op == CBPIR_OP_WRAP {
+        let t = pool.types.index_get(ix(tid))
+        if ins.op1 == CBPIR_WRAP_OK || ins.op1 == CBPIR_WRAP_ERR {
+            if t.kind != CBPIR_TY_RES { return Err("WRAP Ok/Err requires Result") }
+        } else if ins.op1 == CBPIR_WRAP_NONE || ins.op1 == CBPIR_WRAP_SOME {
+            if t.kind != CBPIR_TY_OPT { return Err("WRAP Some/None requires Option") }
+            if ins.op1 == CBPIR_WRAP_NONE { return Ok(void) }
+        } else { return Err("WRAP invalid variant") }
+        let want = if ins.op1 == CBPIR_WRAP_ERR { t.second } else { t.first }
+        if ins.op0 == CBPIR_NONE && kind(pool, want) == CBPIR_TY_VOID { return Ok(void) }
+        return require_type(pool, "WRAP payload", want, p.value_type(pool, ins.op0)?)
+    } else if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_INVOKE {
+        return verify_call(pool, p, ins)
+    } else if op == CBPIR_OP_LOAD || op == CBPIR_OP_STORE || op == CBPIR_OP_ADDR_LOCAL {
+        let addr = if op == CBPIR_OP_ADDR_LOCAL { tid } else { p.value_type(pool, ins.op0)? }
+        if !pointer(kind(pool, addr)) { return Err("expected pointer for memory access, got " + describe(pool, addr)) }
+        let elem = pool.types.index_get(ix(addr)).first
+        if op == CBPIR_OP_ADDR_LOCAL && ins.op1 == 0 {
+            return p.check_binding(pool, "ADDR_LOCAL", ins.op0, elem)
+        }
+        let got = if op == CBPIR_OP_LOAD { tid } else if op == CBPIR_OP_STORE {
+            p.value_type(pool, ins.op1)?
+        } else { p.value_type(pool, ins.op0)? }
+        if kind(pool, elem) == CBPIR_TY_VOID { return Ok(void) }
+        // Integer literals in a split conditional may retain the signed
+        // word type until the store into an unsigned result slot.
+        if op == CBPIR_OP_STORE && kind(pool, elem) == CBPIR_TY_U64 && kind(pool, got) == CBPIR_TY_I64 {
+            let value = p.value(pool, ins.op1)?
+            if value.opcode == CBPIR_OP_CONST { return Ok(void) }
+        }
+        let label = if op == CBPIR_OP_LOAD { "LOAD" } else if op == CBPIR_OP_STORE { "STORE" } else { "ADDR_LOCAL" }
+        return require_type(pool, label, elem, got)
+    } else if op == CBPIR_OP_RETURN {
+        if ins.op0 == CBPIR_NONE {
+            if kind(pool, fd.ret_type) != CBPIR_TY_VOID { return Err("RETURN missing value") }
+        } else {
+            let val = p.value(pool, ins.op0)?
+            if !returns_inside(pool, p, val) { return require_type(pool, "RETURN", fd.ret_type, val.type_id) }
+        }
+    } else if op == CBPIR_OP_CAST || op == CBPIR_OP_BITCAST {
+        let src = p.value_type(pool, ins.op0)?
+        let a = kind(pool, src)
+        let b = kind(pool, tid)
+        let ap = pointer(a) || a == CBPIR_TY_FNPTR
+        let bp = pointer(b) || b == CBPIR_TY_FNPTR
+        if ap && bp { return Ok(void) }
+        if scalar(a) && scalar(b) {
+            let x = scalar_bits(a)
+            let y = scalar_bits(b)
+            if op == CBPIR_OP_CAST || x == y || (x == 0 && (y == 32 || y == 64)) ||
+               (y == 0 && (x == 32 || x == 64)) { return Ok(void) }
+        }
+        if op == CBPIR_OP_CAST && compatible(pool, tid, src) { return Ok(void) }
+        if op == CBPIR_OP_CAST && ((ap && scalar(b) && b < CBPIR_TY_F32) ||
+            (bp && scalar(a) && a < CBPIR_TY_F32)) { return Ok(void) }
+        return Err("incompatible CAST " + describe(pool, src) + " -> " + describe(pool, tid))
+    }
+    return Ok(void)
+}
+
+fn verify_pod(pool: CbpirInternPool, pod: CbpirPod, fd: CbpirFuncDecl) -> Result[void, String] {
+    let p = PodTypes {
+        pod: pod, start: ix(pod.insts_start), count: ix(pod.insts_len),
+        remap: DomainMap[u32, i64].new(), bindings: DomainMap[i64, u32].new()
+    }
+    defer p.remap.drop()
+    defer p.bindings.drop()
+    if p.start + p.count > pool.insts.len() { return Err("invalid instruction range") }
+    if ix(fd.params_start) + ix(fd.params_len) > pool.fields.len() { return Err("invalid parameter range") }
+    for i in 0..ix(fd.params_len) {
+        let param = pool.fields.index_get(ix(fd.params_start) + i)
+        p.bind(param.name_sym, param.type_id)
+    }
+    for i in 0..p.count {
+        let ins = pool.insts.index_get(p.start + i)
+        if ix(ins.type_id) >= pool.types.len() && !(ins.type_id == CBPIR_NONE &&
+           (ins.opcode == CBPIR_OP_NOP || ins.opcode == CBPIR_OP_EXPR_STMT)) {
+            return Err("invalid type at inst " + fmt_i64(i))
+        }
+        if ins.result_id != CBPIR_NONE && ix(ins.result_id) != i {
+            if p.remap.contains(ins.result_id) || (ix(ins.result_id) < p.count &&
+                pool.insts.index_get(p.start + ix(ins.result_id)).result_id == ins.result_id) {
+                return Err("duplicate result ID at inst " + fmt_i64(i))
+            }
+            let _ = p.remap.insert(ins.result_id, i)
+        }
+    }
+    // Structured expressions may precede the arm or LET that introduces
+    // their binding. Collect declarations before checking uses.
+    for i in 0..p.count {
+        collect_bindings(pool, p, pool.insts.index_get(p.start + i)) catch msg {
+            return Err("inst " + fmt_i64(i) + " " + msg)
+        }
+    }
+    for i in 0..p.count {
+        let ins = pool.insts.index_get(p.start + i)
+        verify_inst(pool, p, fd, ins) catch msg {
+            return Err("inst " + fmt_i64(i) + " opcode " + fmt_i64(builtin.to[i64](ins.opcode)) + " " + msg)
+        }
+    }
+    return Ok(void)
+}
+
+pub fn verify_types(pool: CbpirInternPool) -> Result[void, String] {
+    for i in 0..pool.pods.len() {
+        let pod = pool.pods.index_get(i)
+        if ix(pod.fn_id) >= pool.funcs.len() { return Err("cbpir types: invalid function for pod " + fmt_i64(i)) }
+        let fd = pool.funcs.index_get(ix(pod.fn_id))
+        verify_pod(pool, pod, fd) catch msg {
+            return Err("cbpir types: pod " + fmt_i64(i) + " " + pool.sym_str(fd.name_sym) + " " + msg)
+        }
+    }
+    return Ok(void)
+}
