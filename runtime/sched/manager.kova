@@ -1,6 +1,7 @@
 // Virtual-thread handles coordinate stackful and stackless schedulers.
 package rt.sync.vthread_manager
 
+import rt.sync.wait_core.{normal_admission_active}
 import rt.atomic.{atomic_load_bool, atomic_store_bool, atomic_load_usize, atomic_store_usize,
                   atomic_exchange_usize, atomic_exchange_u32, atomic_load_u32, atomic_store_u32,
                   atomic_spin_hint}
@@ -645,15 +646,15 @@ fn manager_pressure_snapshot(handle: i64, out: usize) {
     }
     if manager != 0 {
         let cap = manager_read[usize](manager, M_MAX_TASKS)
-        let stackful = manager_stats_stackful(manager)
         let sl = manager_stackless(manager)
-        snapshot.active = builtin.lossy_to[i64](stackful.active)
-        snapshot.limit = builtin.lossy_to[i64](cap)
         if sl != 0 {
             unsafe { kova_sl_pressure_snapshot(sl, builtin.addr(builtin.stack_addr(snapshot))) }
-            snapshot.active += builtin.lossy_to[i64](stackful.active)
-            snapshot.limit = builtin.lossy_to[i64](cap)
         }
+        // Both schedulers reserve from this lane. Sampling them separately
+        // could count the same capacity twice during a handoff.
+        let slots = unsafe { kova_sched_admission_slots(manager_sched(manager), manager_isolated(manager)) }
+        snapshot.active = builtin.lossy_to[i64](normal_admission_active(slots))
+        snapshot.limit = builtin.lossy_to[i64](cap)
     }
     if out != 0 {
         manager_write[SlPressureSnapshot](out, 0, snapshot)
