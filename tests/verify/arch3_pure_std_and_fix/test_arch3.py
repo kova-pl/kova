@@ -94,6 +94,9 @@ class Arch3Tests(unittest.TestCase):
                 }
                 self.assertEqual(failed, set(changes))
 
+    def test_collection_transitions(self):
+        self.kova("run", Path(__file__).with_name("collection_transitions.kova"))
+
     def check_migration(self, code, source, old_line, new_line, replacement):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory).resolve() / "sample.kova"

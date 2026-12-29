@@ -627,7 +627,8 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         let mut dense = map_read_slot(state.slots, bucket)
         if dense >= 0 { return Some(self.update_entry(state, dense, move key, move value)) }
         state = self.prepare_dense_insert(state)
-        if dense == map_empty_slot() && !map_has_probe_headroom(state.used + 1, state.capacity) {
+        let mut next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())
+        if dense == map_empty_slot() && !map_has_probe_headroom(next_used, state.capacity) {
             let next_cap = if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
             state = self.rehash_checked(state, next_cap) catch {
                 assert_eq(0, 1)
@@ -636,10 +637,10 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
             map_store_header(self.header, state)
             bucket = self.probe(state, key, hash)
             dense = map_read_slot(state.slots, bucket)
+            next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())
         }
 
         typed_buffer_reserve(state.entries, state.length + state.holes + 1)
-        let next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())
         self.write_new_entry(mut state, move key, move value, hash, bucket, next_used)
         return None
     }
@@ -667,7 +668,8 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         let mut bucket = self.probe(state, key, hash)
         let mut dense = map_read_slot(state.slots, bucket)
         if dense >= 0 { return Ok(Some(self.update_entry(state, dense, move key, move value))) }
-        let rebuild = dense == map_empty_slot() && !map_has_probe_headroom(state.used + 1, state.capacity)
+        let mut next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())
+        let rebuild = dense == map_empty_slot() && !map_has_probe_headroom(next_used, state.capacity)
         let buckets = if rebuild && state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
         state = self.grow_backings(state, state.length + 1, buckets, rebuild, observer) catch kind {
             return Err(CapacityRejected[MapEntryView[K, V]] { kind: kind, value: MapEntryView[K, V] { key: move key, value: move value } })
@@ -676,8 +678,8 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         if rebuild {
             bucket = self.probe(state, key, hash)
             dense = map_read_slot(state.slots, bucket)
+            next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())
         }
-        let next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())
         self.write_new_entry(mut state, move key, move value, hash, bucket, next_used)
         return Ok(None)
     }
@@ -709,10 +711,14 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         // A different hash may miss all reusable bucket tombstones. Rebuild
         // within the existing allocation when the live entries still fit.
         if next < entries_cap && !map_has_probe_headroom(next_used, state.capacity) &&
-            state.used > state.length && map_has_probe_headroom(state.length + 1, state.capacity) {
-            state = self.rebuild_slots(state, state.capacity)
-            bucket = self.probe(state, key, hash)
-            next_used = state.used + 1
+            state.used > state.length {
+            // Rebuilding leaves only live entries and an empty insertion bucket.
+            let rebuilt_used = slot_core.after_insert(state.length, state.capacity, true)
+            if map_has_probe_headroom(rebuilt_used, state.capacity) {
+                state = self.rebuild_slots(state, state.capacity)
+                bucket = self.probe(state, key, hash)
+                next_used = rebuilt_used
+            }
         }
         if !map_can_insert_reserved(next, entries_cap, next_used, state.capacity) {
             return Err(CapacityRejected[MapEntryView[K, V]] {
