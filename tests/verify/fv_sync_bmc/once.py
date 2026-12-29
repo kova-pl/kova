@@ -1,14 +1,11 @@
 """Two contenders, one optional unwind, then a terminating initializer."""
-from collections import namedtuple
 
 NEW, SLOW, INIT, WRITTEN, UNLOCK, DONE = range(6)
-
-State = namedtuple("State", "owner payload ready writes failed pc0 pc1 observed")
 
 
 class Once:
     depth = 10
-    initial = State(0, 0, 0, 0, 0, 0, 0, 0)
+    initial = dict(owner=0, payload=0, ready=0, writes=0, failed=0, pc0=0, pc1=0, observed=0)
     mutants = {"publish_first": "publication", "strand_owner": "deadlock",
                "skip_recheck": "single_write"}
 
@@ -36,7 +33,7 @@ class Once:
             pc = getattr(s, field)
 
             def advance(next_pc, **updates):
-                return s._replace(**{field: next_pc}, **updates)
+                return {field: next_pc, **updates}
 
             yield f"acquire{actor}", (pc == NEW) & (s.ready == 1), advance(
                 DONE, observed=s.payload)
@@ -61,7 +58,7 @@ class Once:
                 yield f"early{actor}", pc == INIT, advance(INIT, ready=1)
             if not self.atomic:
                 yield f"unlock{actor}", pc == UNLOCK, advance(DONE, owner=0)
-        yield "complete", self.terminal(s), s
+        yield "complete", self.terminal(s), {}
 
     @staticmethod
     def terminal(s):

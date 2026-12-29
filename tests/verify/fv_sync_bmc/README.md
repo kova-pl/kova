@@ -8,19 +8,18 @@ Run from the repository root with Python 3 and the Python bindings from
 Each model specifies guarded commands, invariants, reachability goals and
 named transition mutations. Like Track 3A, the checker searches prefixes
 incrementally. It uses Z3 directly to unroll the symbolic state updates and
-frame conditions. At every depth the frontier must be SAT and the disjunction
-of property violations and deadlock UNSAT. Where a terminal predicate is
-specified, an unfinished execution at the bound must also be UNSAT. Only
+frame conditions. At every depth the frontier must be SAT and each property violation
+UNSAT. For finite workloads, deadlock and an unfinished execution at
+the bound must also be UNSAT. Only
 terminal executions may idle in these finite workloads.
 
 Concrete Python BFS uses the same protocol definitions with unbounded
-integers. It checks shortest fault distances and supplies reachability depths
-for symbolic witness queries. This cross-check tests the encoding and search,
-not the specification itself. Eight-bit signed words suffice for these small
+integers. It checks shortest fault distances and reachability of scenarios. The cross-check
+tests the encoding and search. The specification requires separate review. Eight-bit signed words suffice for these small
 domains (all counters and action indices stay below 128). Each mutant must
 produce a shortest SAT trace with its designated fault. Call
-`verify(model, mutation)` for the replayed list of action names and states.
-Ordered source fragments guard against implementation drift. They do not
+`symbolic(protocol, mutation)` for the replayed list of action names and states.
+Source fragments guard against implementation drift. They do not
 establish equivalence to compiled code.
 
 Bounds count productive protocol steps. We assume scheduling of enabled

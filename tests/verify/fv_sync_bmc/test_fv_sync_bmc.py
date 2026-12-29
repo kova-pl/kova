@@ -1,6 +1,8 @@
 import unittest
 
-from .engine import Protocol, explore, symbolic
+from .engine import Protocol, explore, symbolic, verify
+from .once import Once
+from .progress import workload
 
 
 class SyncTests(unittest.TestCase):
@@ -14,3 +16,9 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(explore(protocol, None)[0], {"limit": 6})
         trace = symbolic(protocol, None)["limit"]
         self.assertEqual([v["x"] for _, v in trace], list(range(1, 7)))
+
+    def test_atomic_once_progress(self):
+        verify(self, workload(Once(atomic=True)))
+
+    def test_lazy_once_progress(self):
+        verify(self, workload(Once(atomic=False)))
