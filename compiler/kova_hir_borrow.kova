@@ -110,6 +110,12 @@ struct LoopViewDef {
     evidence: i64,
 }
 
+struct TailLoans {
+    expr: ExprId,
+    direct: DomainVec[LocalId],
+    escape: DomainVec[LocalId],
+}
+
 struct BranchRange {
     condition: LocalId,
     evidence: i64,
@@ -150,6 +156,7 @@ struct BorrowState {
     invocation_mem: ExprId,
     // Pairs of (call, manager expression) survive a with-block tail.
     invocation_loans: DomainVec[ExprId],
+    tail_loans: DomainVec[TailLoans],
     arena_loop_mem_depth: i64,
     arena_loop_has_alloc: bool,
     arena_loop_has_guard: bool,
@@ -300,6 +307,7 @@ impl BorrowState {
             mem_with_depth: 0,
             invocation_mem: HIR_NONE,
             invocation_loans: DomainVec[ExprId].with_capacity(0),
+            tail_loans: DomainVec[TailLoans].new(),
             arena_loop_mem_depth: 0,
             arena_loop_has_alloc: false,
             arena_loop_has_guard: false,
@@ -379,6 +387,11 @@ impl BorrowState {
         self.loop_views.destroy()
         self.cfg_mut_loans.destroy()
         self.invocation_loans.destroy()
+        for tail in self.tail_loans {
+            tail.direct.destroy()
+            tail.escape.destroy()
+        }
+        self.tail_loans.destroy()
         self.manager_links.destroy()
         self.cfg_suspend_blocks.destroy()
         self.local_init_expr.destroy()
@@ -3279,6 +3292,40 @@ struct LoanOwnerQuery {
     destination: ExprId,
 }
 
+// A block evaluates its tail before cleanup. Keep both loan queries so
+// assignment and escape checking see the same value through if/match joins.
+fn snapshot_tail_owners(hir: TypedHir, bs: BorrowState, expr: ExprId, escape: bool) -> DomainVec[LocalId] {
+    let owners = DomainVec[LocalId].new()
+    defer owners.destroy()
+    collect_expr_loan_owners(hir, bs, expr, !escape, escape, owners, 0)
+    let roots = DomainVec[LocalId].new()
+    let mut i: i64 = 0
+    while i < owners.len() {
+        let lid = owners.index_get(i)
+        i += 1
+        // A reslice can name a mutable descriptor. Freeze its backing
+        // storage now, before the deferred store replaces its links.
+        if bs.slot(lid) >= 0 && hir.locals.index_get(hir_i64(lid)).is_mut &&
+           !bs.is_borrowed_param(lid) && local_is_descriptor_only(hir, lid) {
+            collect_local_direct_owners(hir, bs, lid, owners)
+        } else {
+            roots.push(lid)
+        }
+    }
+    return roots
+}
+
+fn collect_tail_owners(bs: BorrowState, expr: ExprId, escape: bool, out: DomainVec[LocalId]) -> bool {
+    for tail in bs.tail_loans {
+        if tail.expr == expr {
+            let owners = if escape { tail.escape } else { tail.direct }
+            for lid in owners { push_unique_local_b(out, lid) }
+            return true
+        }
+    }
+    return false
+}
+
 fn match_guard_is_false(hir: TypedHir, guard: ExprId) -> bool {
     if guard == HIR_NONE || hir_i64(guard) >= hir.exprs.len() { return false }
     let g = hir.exprs.index_get(hir_i64(guard))
@@ -3289,6 +3336,7 @@ fn collect_expr_borrow_roots(hir: TypedHir, bs: BorrowState, expr_id: ExprId, ou
                              mark_temp: bool, follow_wrapper_calls: bool, depth: i64) -> void {
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
+    if collect_tail_owners(bs, expr_id, follow_wrapper_calls, out.owners) { return }
     // Reusing a slice descriptor carries forward its backing loans. The
     // descriptor itself is not storage borrowed by the replacement.
     if out.destination != HIR_NONE && e.type_id == hir.exprs.index_get(hir_i64(out.destination)).type_id &&
@@ -3661,6 +3709,7 @@ fn collect_loan_owners(hir: TypedHir, bs: BorrowState, expr_id: ExprId,
                        out: LoanOwnerQuery, depth: i64) -> void {
     if depth > 16 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
     let e = hir.exprs.index_get(hir_i64(expr_id))
+    if collect_tail_owners(bs, expr_id, follow_wrapper_calls, out.owners) { return }
     // A child descriptor read through a slice lives in the slice backing
     // storage. A loan through the old descriptor follows its owners, while
     // an aggregate with inline array storage still needs the overlap check.
@@ -10609,6 +10658,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 check_return_borrow_escape(hir, bs, blk.tail_expr, blk.span)
             } else {
                 check_scope_result(hir, bs, blk.tail_expr, active_mark)
+                if !bs.diverged && bs.active_defers.len() > defer_mark &&
+                   hir_type_may_hold_borrow(hir, trow.type_id, 0) {
+                    let direct = snapshot_tail_owners(hir, bs, blk.tail_expr, false)
+                    let escape = snapshot_tail_owners(hir, bs, blk.tail_expr, true)
+                    bs.tail_loans.push(TailLoans { expr: blk.tail_expr, direct: direct, escape: escape })
+                }
             }
         }
     }

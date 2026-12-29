@@ -51,6 +51,23 @@ fn main() -> i64 {{ return 0 }}
     }
     return result.0.0.0.0.0[0]""")
 
+    def test_tail_before_defer(self):
+        for initial, replacement, expected in [
+            ("inner", "outer", ("E0712",)),
+            ("outer", "inner", ()),
+        ]:
+            block = f"{{ defer {{ tmp = {replacement}[..] }}; tmp }}"
+            for result in [block, f"if flag {block} else {{ outer[..] }}",
+                           f"match flag {{ true => {block}, false => outer[..] }}"]:
+                with self.subTest(initial=initial, result=result):
+                    transfer = f"v = {result}" if expected else f"let saved = {result}; v = saved"
+                    self.check_probe(f"""{{
+        let inner: [2]i64 = [1, 2]
+        let mut tmp = {initial}[..]
+        {transfer}
+    }}
+    return v[0]""", expected)
+
     def test_iteration_bindings(self):
         for edge in ("", "break", "continue"):
             with self.subTest(edge=edge):
