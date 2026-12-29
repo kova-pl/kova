@@ -1,5 +1,6 @@
 package protocol_test
 
+import rt.coro.stackless.{wake_decision, ready_decision, park_decision, owner_decision}
 import rt.sched.deque.{pop_decision}
 import rt.sched.park.{sleep_decision}
 import rt.sync.wait_core.{identity_decision, settle_decision, completion_decision, reuse_decision}
@@ -83,4 +84,39 @@ fn late_delivery_after_rearm() {
     assert(completion_decision(false, 2, true) == 0)
     assert(!reuse_decision(2, false, false))
     assert(!settle_decision(true, 1, 0, false))
+}
+
+// The gated park commit observes either the notified poll or the wake
+// observes the committed idle task. A second wake cannot enqueue it again.
+@requires(before || after)
+@requires(!before || next == 3)
+@requires(next != 3 || action == 1)
+@requires(!after || queued)
+@ensures(r => r)
+pub fn wake_progress(before: bool, after: bool, next: u32, action: u32, queued: bool) -> bool {
+    return action == 1 || queued
+}
+
+@test
+fn racing_wakes() {
+    for i in 0..6 {
+        let kind = builtin.lossy_to[u32](i)
+        for flags in 0..4 {
+            let wait = flags % 2 == 1
+            let timer = flags >= 2
+            let notified = wake_decision(2)
+            assert(notified == 3 && wake_decision(notified) == notified)
+            assert(park_decision(notified, kind, wait, timer) == 1)
+            let action = park_decision(2, kind, wait, timer)
+            let state: u32 = if action == 0 || action == 1 { 1 } else { 0 }
+            let scheduled = wake_decision(state)
+            assert(scheduled == 1 && wake_decision(scheduled) == scheduled)
+            assert(!ready_decision(scheduled))
+        }
+    }
+    assert(ready_decision(0) && ready_decision(2) && ready_decision(3))
+    assert(!ready_decision(4) && !ready_decision(5))
+    assert(wake_decision(4) == 4 && wake_decision(5) == 5)
+    assert(owner_decision(0, 2) && owner_decision(2, 2))
+    assert(!owner_decision(2, 3))
 }
