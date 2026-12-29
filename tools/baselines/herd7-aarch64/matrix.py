@@ -14,7 +14,7 @@ def read_json(path):
 
 
 def inventory():
-    return {str(path.relative_to(ROOT)) for path in SUITE.rglob("*.litmus")}
+    return {path.relative_to(ROOT).as_posix() for path in SUITE.rglob("*.litmus")}
 
 
 def digest(path):
