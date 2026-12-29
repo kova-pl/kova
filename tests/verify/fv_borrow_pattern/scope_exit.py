@@ -148,6 +148,32 @@ fn main() -> i64 {{ return 0 }}
 fn main() -> i64 {{ return 0 }}
 """, expected)
 
+    def test_loop_try_cleanup(self):
+        for source, expected in [("inner", ("E0712",)), ("outer", ())]:
+            with self.subTest(source=source):
+                self.check_program(f"""fn step(i: i64) -> Result[i64, i64] {{
+    if i == 0 {{ return Ok(0) }}
+    return Err(1)
+}}
+fn probe() -> Result[i64, i64] {{
+    let outer: [2]i64 = [3, 4]
+    let mut v = outer[..]
+    defer {{ let _ = v[0] }}
+    {{
+        let inner: [2]i64 = [1, 2]
+        let mut b = outer[..]
+        for i in 0..2 {{
+            errdefer {{ v = b }}
+            let _ = step(i)?
+            b = {source}[..]
+        }}
+        v = outer[..]
+    }}
+    return Ok(0)
+}}
+fn main() -> i64 {{ return 0 }}
+""", expected)
+
     def test_errdefer_bypass(self):
         for cleanup, expected in [("errdefer", ("E0712",)), ("defer", ())]:
             with self.subTest(cleanup=cleanup):
