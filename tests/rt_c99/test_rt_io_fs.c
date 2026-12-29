@@ -273,15 +273,7 @@ static void test_socket_reactor(size_t workers) {
 #endif
     const int socket_buffer = 16 * 1024; CHECK(setsockopt((test_socket_t)state.client, SOL_SOCKET, SO_SNDBUF, (const char*)&socket_buffer, sizeof(socket_buffer)) == 0);
     CHECK(ws_spawned(sched, tcp_write_transfer, &state) && signal_take(&state.sending, 2 * SECOND_NS));
-    if (workers == 1) {
-        // Both halves need repeated progress. A nested synchronous reader
-        // would block the writer beneath it, so drain from the test thread.
-        test_signal_t beat = 0;
-        CHECK(ws_spawned(sched, heartbeat, &beat) && signal_take(&beat, 2 * SECOND_NS));
-        tcp_read_transfer(&state);
-    } else {
-        CHECK(ws_spawned(sched, tcp_read_transfer, &state));
-    }
+    CHECK(ws_spawned(sched, tcp_read_transfer, &state));
     CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
 #if !defined(_WIN32)
     // Force a short send, then close with unread data while the retry is parked.
@@ -788,30 +780,29 @@ static void test_legacy_offload(void) {
     CHECK(keel_ffi_offload_blocking(NULL, NULL) == 0); keel_local_sched_t* sched = keel_local_sched_create(1); CHECK(sched && local_spawned(sched, submit_offload, &raw));
     CHECK(keel_local_sched_wait_idle(sched, deadline_after(2)) && raw.result == KEEL_IO_OK && raw.value == 42); keel_local_sched_destroy(sched);
 }
-static void single_carrier_destroy_offload(void* arg) { keel_offload_pool_destroy(arg); }
-static void single_carrier_destroy_reactor(void* arg) { keel_reactor_destroy(arg); }
+static void single_carrier_sleep(void* arg) {
+    read_wait_t* wait = arg; keel_carrier_set_switch_observer(before_park, &wait->parking); wait->result = keel_reactor_sleep_ns(wait->reactor, 10 * SECOND_NS, NULL);
+    keel_carrier_set_switch_observer(NULL, NULL);
+}
+static void single_carrier_destroy_offload(void* arg) {
+    offload_call_t* task = arg; CHECK(signal_take(&task->parking, 0)); keel_offload_pool_destroy(task->pool);
+}
+static void single_carrier_destroy_reactor(void* arg) {
+    read_wait_t* wait = arg; CHECK(signal_take(&wait->parking, 0)); keel_reactor_destroy(wait->reactor);
+}
 static void single_carrier_watchdog(void* arg) { CHECK(signal_take(arg, 5 * SECOND_NS)); }
 static void test_single_carrier_destroy(void) {
     keel_local_sched_t* sched = keel_local_sched_create(3); CHECK(sched);
     for (int offload = 0; offload < 2; ++offload) {
         keel_reactor_t* reactor = offload ? NULL : keel_reactor_create(); keel_offload_pool_t* pool = offload ? keel_offload_pool_create(1, 1) : NULL; CHECK(reactor || pool);
         read_wait_t sleeper = make_read_wait(reactor, -1, NULL); offload_call_t call = offload_call(pool, NULL, true); test_signal_t destroyed = 0;
-        // Destruction drains synchronous users. A waiter below the destroy
-        // callback on the same native stack could never return to release it.
-        keel_os_thread_t waiter = offload ? start_thread(submit_offload, &call)
-                                          : start_thread(wait_for_reactor_shutdown, &sleeper);
-        CHECK(signal_take(offload ? &call.parking : &sleeper.parking, 2 * SECOND_NS));
-        if (offload) {
-            CHECK(local_spawned(sched, single_carrier_destroy_offload, pool));
-            CHECK(local_spawned(sched, heartbeat, &call.release));
-        } else {
-            CHECK(local_spawned(sched, single_carrier_destroy_reactor, reactor));
-        }
-        keel_os_thread_t watchdog = start_thread(single_carrier_watchdog, &destroyed);
-        CHECK(keel_local_sched_wait_idle(sched, deadline_after(4)));
-        keel_os_thread_join(waiter);
-        signal_post(&destroyed);
+        void* arg = offload ? (void*)&call : (void*)&sleeper;
+        CHECK(local_spawned(sched, offload ? submit_offload : single_carrier_sleep, arg) &&
+              local_spawned(sched, offload ? single_carrier_destroy_offload : single_carrier_destroy_reactor, arg));
+        if (offload) CHECK(local_spawned(sched, heartbeat, &call.release));
+        keel_os_thread_t watchdog = start_thread(single_carrier_watchdog, &destroyed); CHECK(keel_local_sched_wait_idle(sched, deadline_after(4))); signal_post(&destroyed);
         keel_os_thread_join(watchdog);
+        // The two callbacks may return in either order. Inspect their results after drain.
         if (offload) CHECK(signal_take(&call.done, 0) && call.result == KEEL_IO_OK && call.value == 42);
         else CHECK(sleeper.result == KEEL_IO_CLOSED);
     }

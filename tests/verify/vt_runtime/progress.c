@@ -77,8 +77,39 @@ static void test_saturated_workers(void) {
     keel_vthread_destroy(manager);
 }
 
+typedef struct {
+    keel_completion_t request, reply;
+    int64_t deadline;
+} exchange;
+
+static void requester(void *arg) {
+    exchange *x = arg;
+    assert(keel_completion_wait(&x->request, NULL, x->deadline) == KEEL_WAIT_OK);
+    keel_completion_complete(&x->reply);
+}
+
+static void responder(void *arg) {
+    exchange *x = arg;
+    keel_completion_complete(&x->request);
+    // The first callback must return from its park before this one returns.
+    assert(keel_completion_wait(&x->reply, NULL, x->deadline) == KEEL_WAIT_OK);
+}
+
+static void test_native_exchange(void) {
+    int64_t manager = keel_vthread_isolated_create(1, 2);
+    exchange x = {.deadline = keel_monotonic_now_ns() + 5000000000LL};
+    keel_completion_init(&x.request);
+    keel_completion_init(&x.reply);
+    assert(manager && keel_vthread_spawn_native(manager, requester, &x) == KEEL_SPAWN_OK);
+    assert(keel_vthread_spawn_native(manager, responder, &x) == KEEL_SPAWN_OK);
+    assert(keel_vthread_join(manager, x.deadline));
+    assert(keel_vthread_completed(manager) == 2);
+    keel_vthread_destroy(manager);
+}
+
 int main(void) {
     test_timer_assistance();
     test_saturated_workers();
+    test_native_exchange();
     return 0;
 }

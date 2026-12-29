@@ -37,7 +37,8 @@ typedef struct ready_task {
     uint16_t resource_wait;
     uintptr_t resource_addr;
     uint64_t obs_wait_gen;
-    bool obs_park_committed;
+    bool obs_park_committed, owner_only;
+    bool* handoff; /* Protected by admission.gate until the first boundary. */
     keel_sched_obs_worker_t* obs_owner;
     obs_slot_t* obs_slot;
     uint64_t request_tag;
@@ -334,7 +335,7 @@ void kova_sched_consume_op(void) {
     if (!task || --task->ops) return;
     if (!keel_carrier_on_coro_stack() || keel_trap_policy_active()) { task->ops = 1; return; }
     task->ops = 128;
-    if (task->sched->local_obs) task->sched->local_budget_turn = true;
+    if (obs_running && task->sched->local_obs) task->sched->local_budget_turn = true;
     keel_coro_yield();
 }
 
@@ -518,6 +519,10 @@ void keel_sim_chaos_checkpoint(unsigned points) {
 }
 
 static ws_worker_t* active_worker(void) {
+    /* Compensation carriers share a logical worker, never its deque bottom. */
+    ready_task_t* task = current_ready_task();
+    if (task && !obs_running && !task->sched->local_obs)
+        return &task->sched->workers[task->obs_owner->worker_id];
     return current_worker;
 }
 
@@ -964,6 +969,8 @@ static keel_spawn_err_t ready_sched_spawn(keel_ws_sched_t* ws, keel_local_sched_
     keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, lane, &task);
     if (status == KEEL_SPAWN_OVERLOADED && !lane) ++sched->admission.overload_rejections;
     if (status == KEEL_SPAWN_OK) {
+        /* Local closure reservations can carry non-Send captures. */
+        task->owner_only = local && (reservation || lane || sched->chaos);
         if (reservation) *reservation = task;
         else ready_sched_commit_locked(task);
     }
@@ -991,13 +998,21 @@ void keel_sched_commit_spawn(void* reservation) {
     keel_os_mutex_unlock(&sched->admission.gate);
 }
 
+static void finish_handoff_locked(ready_task_t* task) {
+    if (!task->handoff) return;
+    *task->handoff = true;
+    task->handoff = NULL;
+    keel_os_cond_broadcast(&task->sched->admission.drained);
+}
+
 static void ready_task_retire(ready_task_t* task, bool completed) {
     ready_sched_t* sched = task->sched;
     keel_os_mutex_lock(&sched->admission.gate);
+    finish_handoff_locked(task);
     *task->active_link = task->active_next;
     if (task->active_next) task->active_next->active_link = task->active_link;
     retire_locked(&sched->admission, task->admission_lane, completed);
-    if (!completed && !sched->admission.stats.active_tasks) publish_work_fast(sched, false);
+    if ((!completed || sched->local_obs) && !sched->admission.stats.active_tasks) publish_work_fast(sched, false);
     if (sched->cached_tasks < READY_TASK_CACHE_CAPACITY) {
         task->next = sched->free_tasks;
         sched->free_tasks = task;
@@ -1089,7 +1104,7 @@ static ready_task_t* take_mail(ws_worker_t* w, unsigned lane) {
     return task ? sl_item(task) : NULL;
 }
 
-static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_t* task) {
+static void dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task) {
     if ((uintptr_t)task & SL_TAG) {
         sched->poll((void*)((uintptr_t)task & ~SL_TAG));
         return;
@@ -1104,13 +1119,12 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     }
     keel_sched_obs_worker_t* owner = task->obs_owner;
     obs_slot_t* slot = task->obs_slot;
-    keel_sched_obs_worker_t* running = worker ? &worker->obs : sched->local_obs;
     const uint64_t now = keel_monotonic_now_ns();
     uint32_t sites[KEEL_OBS_ASYNC_SITES];
     keel_os_mutex_lock(&owner->gate);
     phase_locked(task, KEEL_OBS_WAIT_RUNNING);
     task->progress.since_mono_ns = now;
-    task->progress.worker_id = running->worker_id;
+    task->progress.worker_id = running ? running->worker_id : owner->worker_id;
     uint32_t site = task->progress.last_site_id;
     memcpy(sites, task->progress.async_sites, sizeof(sites));
     keel_os_mutex_unlock(&owner->gate);
@@ -1118,13 +1132,15 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     keel_sched_obs_worker_t* previous_obs_running = obs_running;
     obs_task = task;
     obs_running = running;
-    atomic_store_explicit(&running->last_site_id, site, memory_order_relaxed);
-    atomic_store_explicit(&running->running_since_mono_ns, now, memory_order_release);
+    if (running) {
+        atomic_store_explicit(&running->last_site_id, site, memory_order_relaxed);
+        atomic_store_explicit(&running->running_since_mono_ns, now, memory_order_release);
+    }
     keel_heartbeat_snapshot_t previous = keel_heartbeat_enter(now, site, sites);
     keel_sched_carrier_hb128_step(keel_carrier_hb128_current(), site);
     bool finished = keel_exec_dispatch(rec);
     keel_heartbeat_leave(previous);
-    atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
+    if (running) atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
     keel_carrier_warn_stall(now);
     obs_task = previous_obs_task;
     obs_running = previous_obs_running;
@@ -1297,7 +1313,7 @@ static void worker_main(void* arg) {
         /* Count occupied worker stacks, never queued jobs or reservations. */
         bool native = !((uintptr_t)task & SL_TAG);
         if (native) atomic_fetch_add_explicit(&sched->native_workers, 1, memory_order_relaxed);
-        dispatch_task(sched, worker, task);
+        dispatch_task(sched, &worker->obs, task);
         if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
     }
     current_worker = NULL;
@@ -1544,12 +1560,48 @@ void kova_local_attach(keel_local_sched_t* manager, void* peer, int32_t (*step)(
     atomic_store_explicit(&manager->ready.local_peer, peer, memory_order_release);
 }
 
-/* Synchronous callbacks have no resume PC. Bound nested assistance
- * independently of the poll budget to protect the native worker stack. */
+/* The original admission owns this task until dispatch retires it. The
+ * carrier has its own TLS and heartbeat and never drives owner-only queues. */
+static void run_native_peer(void* arg) {
+    ready_task_t* task = arg;
+    keel_heartbeat_attach();
+    dispatch_task(task->sched, NULL, task);
+    keel_heartbeat_detach();
+}
+
+bool kova_os_sched_start(keel_os_thread_fn_t fn, void* arg);
+
+static bool start_native_peer(ready_sched_t* sched, ready_task_t* task) {
+    bool handed_off = false;
+    task->handoff = &handed_off;
+    if (!kova_os_sched_start(run_native_peer, task)) {
+        task->handoff = NULL;
+        ready_push(task->admission_lane ? &sched->cleanup : &sched->injection, task, true);
+        publish_work_fast(sched, false);
+        return false;
+    }
+    /* Give a short callback its turn through return, yield or park. Bound
+     * the handoff as foreign blocking calls need not reach a runtime park.
+     * Once signalled the task itself may already have been recycled. */
+    uint64_t until = keel_monotonic_now_ns() + 1000000;
+    keel_os_mutex_lock(&sched->admission.gate);
+    while (!handed_off && keel_os_cond_wait(&sched->admission.drained, &sched->admission.gate, until)) {}
+    if (!handed_off) task->handoff = NULL;
+    keel_os_mutex_unlock(&sched->admission.gate);
+    return true;
+}
+
+/* Only continuations and explicitly owner-bound local work may nest. */
 bool kova_sched_help_one(void) {
     static KEEL_THREAD_LOCAL unsigned depth;
     ready_task_t* caller = current_ready_task();
     if (!caller) return false;
+    if (!obs_running) {
+        keel_os_mutex_lock(&caller->sched->admission.gate);
+        finish_handoff_locked(caller);
+        keel_os_mutex_unlock(&caller->sched->admission.gate);
+        return false;
+    }
     // A synchronous park can keep this worker out of the dispatch loop
     // indefinitely. Service snapshot requests even at the nesting limit.
     obs_boundary(obs_running);
@@ -1568,9 +1620,14 @@ bool kova_sched_help_one(void) {
         void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
         return peer && sched->local_step(peer) > 0;
     }
+    if (!((uintptr_t)task & SL_TAG) && !task->owner_only) {
+        if (!start_native_peer(sched, task)) return false;
+        if (worker) worker_count_dispatch(worker, stolen);
+        return true;
+    }
     if (worker) worker_count_dispatch(worker, stolen);
     ++depth;
-    dispatch_task(sched, worker, task);
+    dispatch_task(sched, obs_running, task);
     --depth;
     return true;
 }
@@ -1600,7 +1657,7 @@ static int32_t local_drive(keel_local_sched_t* manager, uint64_t deadline_ns, bo
         }
         if (task) {
             keel_os_mutex_unlock(&sched->admission.gate);
-            dispatch_task(sched, NULL, task);
+            dispatch_task(sched, sched->local_obs, task);
             keel_os_mutex_lock(&sched->admission.gate);
             progressed = true;
             if (single) break;
