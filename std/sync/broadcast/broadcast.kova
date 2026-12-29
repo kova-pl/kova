@@ -2,6 +2,7 @@
 
 package std.sync.broadcast
 
+import std.sync.queue_core
 import std.time.{Duration, Deadline}
 
 import std.collections.{Vec}
@@ -311,14 +312,12 @@ impl[T] Broadcast[T] {
 
     pub fn send(self, move value: T) -> Result[void, BroadcastErr] {
         self.lock_gate()
-        if self.state.iter_get(state_closed_word()) != 0 {
-            self.gate.unlock()
-            return Err(BroadcastErr.Closed)
-        }
+        let closed = self.state.iter_get(state_closed_word()) != 0
         let head = self.state.iter_get(state_head_word())
         let width = self.capacity()
-        if head == 9223372036854775807 {
-            self.close_locked()
+        let next = queue_core.publish(head, closed)
+        if next < 0 {
+            if !closed { self.close_locked() }
             self.gate.unlock()
             return Err(BroadcastErr.Closed)
         }
@@ -326,9 +325,9 @@ impl[T] Broadcast[T] {
         if head < width {
             self.ring.push_back(move entry)
         } else {
-            let _ = self.ring.set(head % width, move entry)
+            let _ = self.ring.set(queue_core.bucket(head, width), move entry)
         }
-        let _ = self.state.set(state_head_word(), head + 1)
+        let _ = self.state.set(state_head_word(), next)
         self.signal_locked(true)
         self.gate.unlock()
         return Ok(void)
@@ -451,7 +450,7 @@ impl[T: Clone] Receiver[T] {
         }
         let head = self.broadcast.state.iter_get(state_head_word())
         let width = self.broadcast.capacity()
-        let oldest = if head > width { head - width } else { 0 }
+        let oldest = queue_core.oldest(head, width)
         if slot.cursor < oldest {
             let skipped = oldest - slot.cursor
             slot.cursor = oldest
@@ -462,7 +461,7 @@ impl[T: Clone] Receiver[T] {
             let sequence = slot.cursor
             slot.cursor = sequence + 1
             self.store_slot(slot)
-            return Ok(retain_entry[T](self.broadcast.ring, sequence % width))
+            return Ok(retain_entry[T](self.broadcast.ring, queue_core.bucket(sequence, width)))
         }
         if self.broadcast.state.iter_get(state_closed_word()) != 0 {
             return Err(BroadcastErr.Closed)

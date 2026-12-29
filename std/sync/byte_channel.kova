@@ -3,6 +3,7 @@
 
 package std.sync
 
+import std.sync.queue_core
 import std.time.{Deadline}
 import std.bytes.bytesize.{ByteSize}
 import std.internal.rt.{keel_resource_next_incarnation, keel_task_ambient_cancel}
@@ -122,9 +123,10 @@ fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waite
     let address = builtin.lossy_to[i64](owner)
     let claim = builtin.lossy_to[i64](request)
     let mut state = byte_state_load(address)
-    if state.closed { return BYTE_WAIT_CLOSED }
     let mut node = byte_node_load(claim)
-    if node.bytes > state.limit_bytes - state.used_bytes - state.reserved_bytes ||
+    let held = queue_core.reserve(state.closed, state.limit_bytes - state.used_bytes, state.reserved_bytes, node.bytes)
+    if state.closed { return BYTE_WAIT_CLOSED }
+    if held < 0 ||
         unsafe { keel_sync_resource_preceded(owner, waiter, BYTE_RESERVE_MODES) } {
         node.held = true
         byte_node_store(claim, node)
@@ -135,7 +137,7 @@ fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waite
     node.next = state.reservations
     state.next_reservation_seq += 1
     state.reservations = claim
-    state.reserved_bytes += node.bytes
+    state.reserved_bytes = held
     state.live_reservations += 1
     byte_node_store(claim, node)
     byte_state_store(address, state)
@@ -150,7 +152,7 @@ fn byte_pop_head(initial: ByteQuotaState) -> (ByteQuotaState, i64) {
     let node = byte_node_load(address)
     state.head = node.next
     if state.head == 0 { state.tail = 0 }
-    state.used_bytes -= node.bytes
+    state.used_bytes = queue_core.release(state.used_bytes, node.bytes)
     return (state, address)
 }
 
@@ -182,7 +184,7 @@ fn byte_unlink_reservation(initial: ByteQuotaState, sequence: u64) -> (ByteQuota
                 prior.next = node.next
                 byte_node_store(previous, prior)
             }
-            state.reserved_bytes -= node.bytes
+            state.reserved_bytes = queue_core.release(state.reserved_bytes, node.bytes)
             state.live_reservations -= 1
             return (state, address)
         }
