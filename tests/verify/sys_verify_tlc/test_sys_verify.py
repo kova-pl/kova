@@ -175,6 +175,61 @@ class SystemVerification(unittest.TestCase):
             self.assertEqual(temporal["source"]["line"], 20)
             self.assertEqual(temporal["states"][-1]["action"], "Stuttering")
 
+    def stub_tlc(self):
+        java = self.root / "java"
+        java.write_text("""#!/bin/sh
+case "$*" in
+    *tla2sany.SANY*) echo 'Semantic processing of module System'; exit 0 ;;
+esac
+echo 'TLC2 Version stub'
+case "$*" in
+    *System.cfg*)
+        if [ "$STAGE" = cover ]; then
+            echo 'Model checking completed. No error has been found.'
+            echo '5 states generated, 3 distinct states found, 0 states left on queue.'
+            exit 0
+        fi ;;
+esac
+echo "Error: $VIOLATION"
+case "$STATUS" in
+    137) kill -KILL "$$" ;;
+    143) kill -TERM "$$" ;;
+    *) exit "$STATUS" ;;
+esac
+""")
+        java.chmod(0o755)
+        return dict(ENV, KOVA_TLC_JAR=str(java), PATH=str(self.root))
+
+    def test_tlc_exit_must_match_violation(self):
+        stub = self.stub_tlc()
+        cases = (("main", "Invariant I_Exclusive is violated.", 12),
+                 ("main", "Deadlock reached.", 11),
+                 ("main", "Temporal property L_FreeAgain was violated.", 13),
+                 ("cover", "Invariant C_BobOwns is violated.", 12))
+        for stage, violation, expected in cases:
+            for status in (0, 10, 11, 12, 13, 14, 42, 137, 143):
+                with self.subTest(stage=stage, violation=violation, status=status):
+                    env = dict(stub, STAGE=stage, VIOLATION=violation, STATUS=str(status))
+                    if status != expected:
+                        result = self.check(MODEL, env=env, code=3)
+                        self.assertEqual(result["evidence_level"], "TOOL_ERROR")
+                        self.assertEqual(result["cover"], {})
+                        self.assertNotIn("diagnostic", result)
+                    elif stage == "main":
+                        result = self.check(MODEL, env=env, code=1)
+                        self.assertEqual(result["evidence_level"], "COUNTEREXAMPLE")
+                    else:
+                        result = self.check(MODEL, env=env)
+                        self.assertEqual(result["cover"], {"C_BobOwns": True})
+
+    def test_cover_requires_its_own_invariant(self):
+        env = dict(self.stub_tlc(), STAGE="cover", STATUS="12", VIOLATION="Invariant C_Other is violated.")
+        result = self.check(MODEL, env=env, code=3)
+        self.assertEqual(result["evidence_level"], "TOOL_ERROR")
+        self.assertEqual(result["cover"], {})
+        env["VIOLATION"] = "Invariant C_BobOwns is violated by the initial state:"
+        self.assertEqual(self.check(MODEL, env=env)["cover"], {"C_BobOwns": True})
+
     def test_live_tlc(self):
         env = ENV.copy()
         # The runner searches the working directory as well as install paths.

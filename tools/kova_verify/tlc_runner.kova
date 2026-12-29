@@ -8,7 +8,7 @@ import std.os.{SignalWatcher, home_dir, temp_dir}
 import std.process.{Child, env_or}
 import std.time.{now_mono_ns, Deadline}
 import std.fmt.{fmt_i64}
-import json_ast.{str_contains, str_has_prefix, str_byte, str_sub, str_trim}
+import json_ast.{str_contains, str_has_prefix, str_has_suffix, str_byte, str_sub, str_trim}
 import sys_model.{SystemModel, quote}
 import tla_emit.{Artifacts, save, emit, operator_name}
 
@@ -100,16 +100,20 @@ fn invoke(s: Session, config: String) -> Result[Output, String] {
     return Err("TOOL_ERROR")
 }
 
-pub fn version_of(log: String) -> String {
+fn first_line(log: String, prefix: String) -> String {
     let mut start = 0
-    for i in 0..log.len() {
-        if str_byte(log, i) == 10 {
-            let line = str_trim(str_sub(log, start, i))
-            if str_has_prefix(line, "TLC2 Version ") { return line }
-            start = i + 1
-        }
+    while start < log.len() {
+        let mut end = start
+        while end < log.len() && str_byte(log, end) != 10 { end += 1 }
+        let line = str_trim(str_sub(log, start, end))
+        if str_has_prefix(line, prefix) { return line }
+        start = end + 1
     }
     return ""
+}
+
+pub fn version_of(log: String) -> String {
+    return first_line(log, "TLC2 Version ")
 }
 
 pub struct Counts {
@@ -160,12 +164,22 @@ fn completed(out: Output) -> bool {
         str_contains(out.text, "0 states left on queue") && !str_contains(out.text, "Error:")
 }
 
-fn counterexample(out: Output) -> bool {
-    if out.code == 0 { return false }
-    return str_contains(out.text, "Error: Deadlock reached") ||
-        (str_contains(out.text, "Error: Invariant ") && str_contains(out.text, " is violated")) ||
-        (str_contains(out.text, "Error: Temporal property ") && str_contains(out.text, " was violated")) ||
-        str_contains(out.text, "Error: Temporal properties were violated")
+// Only the EC.ExitStatus violations emitted by our configurations are evidence.
+// A cover run must violate its own negated invariant, even in the initial state.
+fn counterexample(out: Output, goal: String) -> bool {
+    if out.code < 11 || out.code > 13 { return false }
+    let line = first_line(out.text, "Error: ")
+    if goal != "" {
+        let prefix = "Error: Invariant " + goal
+        return out.code == 12 && (line == prefix + " is violated." || line == prefix + " is violated by the initial state:")
+    }
+    if out.code == 11 { return line == "Error: Deadlock reached." }
+    if out.code == 12 {
+        return str_has_prefix(line, "Error: Invariant ") && (str_has_suffix(line, " is violated.") ||
+            str_has_suffix(line, " is violated by the initial state:"))
+    }
+    return line == "Error: Temporal properties were violated." ||
+        (str_has_prefix(line, "Error: Temporal property ") && str_has_suffix(line, " was violated."))
 }
 
 fn execute_tools(s: Session, goals: []String) -> Result[Outcome, String] {
@@ -180,10 +194,10 @@ fn execute_tools(s: Session, goals: []String) -> Result[Outcome, String] {
     let mut level = "TOOL_ERROR"
     let mut message = "TLC did not complete"
     let mut covers = ""
-    if version == "" {
+    if version == "" && out.code == 0 {
         level = "UNAVAILABLE"
         message = "Install Java and set KOVA_TLC_JAR to a jar containing TLC and SANY"
-    } else if counterexample(out) {
+    } else if version != "" && counterexample(out, "") {
         level = "COUNTEREXAMPLE"
         message = "TLC found a counterexample"
     } else if str_contains(out.text, ", 0 distinct states found,") {
@@ -193,7 +207,7 @@ fn execute_tools(s: Session, goals: []String) -> Result[Outcome, String] {
         message = ""
         for i in 0..goals.len() {
             let witness = invoke(s, goals[i] + ".cfg")?
-            let hit = witness.code != 0 && str_contains(witness.text, "Error: Invariant " + goals[i] + " is violated")
+            let hit = counterexample(witness, goals[i])
             if !hit && !completed(witness) { return Err("TOOL_ERROR") }
             if i > 0 { covers = covers + "," }
             covers = covers + quote(goals[i]) + ":" + (if hit { "true" } else { "false" })
