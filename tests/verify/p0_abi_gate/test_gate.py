@@ -76,6 +76,9 @@ fn main() -> i64 { return step0(52) }
             self.assertEqual(subprocess.run([self.exe], timeout=240).returncode, expected)
 
     def test_cross_package_cached_export(self):
+        self.check_cached_export()
+
+    def check_cached_export(self):
         (self.work / "provider.kova").write_text(
             'package provider\npub fn anchor() -> i64 { return 0 }\n'
             '@export("abi_probe")\nfn provide(x: i64) -> i64 { return x }\n',
@@ -91,6 +94,25 @@ fn main() -> i64 { return step0(52) }
                 self.invoke(self.exe)
                 self.exe.unlink()
         self.assertRegex(log, r"abi_consistency_gate.*abi_probe.*caller fingerprint.*callee fingerprint")
+        self.assertFalse(self.exe.exists())
+
+    def test_direct_rejects_before_object_write(self):
+        self.env.update(KOVA_PRUNE_REACHABLE="0", KOVA_DIRECT_TRACE="1")
+        src = self.fixture("collision.kova")
+        log = self.invoke(KOVA, "build", src, "--backend=direct-strict", "-o", self.exe, success=False)
+        self.assertRegex(log, r"abi_consistency_gate.*kova_fn_main")
+        self.assertNotIn("kova cgu emit pkg=", log)
+        self.assertFalse(self.exe.exists())
+
+    def test_cached_objects_still_checked(self):
+        # The unpruned DAG lowers packages independently. Both objects are
+        # cached before the first link fails, so the retry needs no emission.
+        self.env.update(KOVA_PRUNE_REACHABLE="0", KOVA_DIRECT_TRACE="1")
+        self.check_cached_export()
+        log = self.invoke(KOVA, "build", self.work / "caller.kova", "--release",
+                          "-o", self.exe, success=False)
+        self.assertRegex(log, r"abi_consistency_gate.*abi_probe")
+        self.assertNotIn("kova cgu emit pkg=", log)
         self.assertFalse(self.exe.exists())
 
     def test_reject_before_emission(self):
