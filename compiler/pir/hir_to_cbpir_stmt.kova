@@ -468,7 +468,13 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
     let cid = e.data0
     let ci = ctx.hir.closures.index_get(hir_i64(cid))
     let lifted_cb_fn = ctx.fn_map.index_get(hir_i64(ci.lifted_fn_id))
-    if (ctx.hir.pool.type_row(e.type_id).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 && ci.capture_len == 0 {
+    let lifted_decl = ctx.pool.funcs.index_get(h2c_i64(lifted_cb_fn))
+    let empty = ci.capture_len == 0 && ci.invoke_mode != HIR_INVOKE_EXCLUSIVE
+    let suspends = ci.may_suspend || (lifted_decl.flags & CBPIR_FN_MAY_SUSPEND) != 0
+    // FN_ADDR carries the plain ABI. A stackless adapter always takes an
+    // environment argument, even when it forwards to a plain function.
+    if ((ctx.hir.pool.type_row(e.type_id).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 && ci.capture_len == 0) ||
+       (empty && !env_only && !force_suspend_abi && !suspends) {
         let lsym = ctx.pool.funcs.index_get(h2c_i64(lifted_cb_fn)).name_sym
         let fn_addr = pb.emit_val(CBPIR_OP_FN_ADDR, 0, cb_ty, lifted_cb_fn, lsym, 0, e.span)
         return Ok((fn_addr, pb))
@@ -521,8 +527,6 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
         k += 1
     }
     let env_agg = pb.emit_val(CBPIR_OP_AGGREGATE, 0, env_cb_ty, estart, h2c_u32(cap_vals.len()), 0, e.span)
-    let lifted_decl = ctx.pool.funcs.index_get(h2c_i64(lifted_cb_fn))
-    let empty = ci.capture_len == 0 && ci.invoke_mode != HIR_INVOKE_EXCLUSIVE
     let env_ptr_ty = if empty {
         h2c_mut_arg_ptr_type(mut ctx, env_cb_ty)?
     } else {
@@ -552,7 +556,7 @@ pub fn h2c_lower_closure_impl(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
     //  - @no_suspend closure coerced to `fn(...)` -> bind zero-alloc `$sl_sync_thunk(env, ctx, A..., out) -> NULL`
     //  - @no_suspend closure -> bind sync `$closure_fn_N(env, A...) -> R` directly
     let mut target_fn = lifted_cb_fn
-    if ci.may_suspend || (lifted_decl.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+    if suspends {
         target_fn = h2c_get_or_emit_sl_vinit_decl(mut ctx, lifted_cb_fn, false)?
     } else if force_suspend_abi {
         target_fn = h2c_get_or_emit_sl_sync_thunk(mut ctx, lifted_cb_fn, false)?
