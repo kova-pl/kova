@@ -50,7 +50,8 @@ def replay(mode):
     unmapped = [s for s, e in zip(steps, events) if e not in ("claim", "suspend", "cancel", "return")]
     cleanup = "\n                    ".join("left -= 1" for e in events if e == "return")
     source = TEMPLATE.read_text(encoding="utf-8").replace("// CLEANUP", cleanup)
-    lines, sim = run_sim(source)
+    records = [f"expected.ledger.record(7003, 1, {i + 1})" for i in range(events.count("return"))]
+    lines, sim = run_sim(source.replace("// EXPECTED_RETURNS", "\n    ".join(records)))
     observed = [line[4:] for line in lines if line.startswith("OBS ")]
     outcome, = [line[7:] for line in lines if line.startswith("RESULT ")]
     decisions = sim["data"]["decisions"]

@@ -27,7 +27,10 @@ def refund_capture(variant, report):
         commands.extend([f"sim.ledger.record(7010, {subject}, {code})",
                          f'println("OBS {actor} {event}")'])
     template = bmc_cancel.TEMPLATE.with_name("refund_replay.kova.in").read_text(encoding="utf-8")
-    lines, sim = bmc_cancel.run_sim(template.replace("// EVENTS", "\n    ".join(commands)))
+    source = template.replace("// EVENTS", "\n    ".join(commands))
+    expected = [f"expected.ledger.record(7010, {('a', 'b').index(actor) + 1}, {CODES.index(event) + 1})"
+                for actor, event in report["events"]]
+    lines, sim = bmc_cancel.run_sim(source.replace("// EXPECTED", "\n    ".join(expected)))
     return dict(build=sim["build_id"], dropped=sim["coverage"]["dropped"], decisions=sim["data"]["decisions"],
                 events=[line[4:] for line in lines if line.startswith("OBS ")],
                 outcome="overpaid" if "RESULT overpaid" in lines else "within_limit")

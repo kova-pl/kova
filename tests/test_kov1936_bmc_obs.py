@@ -87,3 +87,10 @@ class ObservationTests(unittest.TestCase):
         self.assertTrue(rows["drift"]["auto_inherit_blocked"])
         self.assertFalse(result["proved"])
         self.assertEqual(result["summary"]["quarantined_total"], 0)
+
+    def test_missing_ledger_event_despite_intact_stdout(self):
+        source = bmc_cancel.TEMPLATE.read_text(encoding="utf-8")
+        damaged = source.replace("sim.ledger.record(7002, 1, 1)", "")
+        self.assertNotEqual(source, damaged)
+        with self.assertRaises(ValueError):
+            bmc_cancel.run_sim(damaged)
