@@ -453,6 +453,12 @@ class UiNightlyRegressionTests(unittest.TestCase):
         lib_build = self._run([str(KOVA), "build", "src/lib.kova", "--emit-obj", "-o", str(proj / "bug6.o")], cwd=proj, env=env)
         self.assertEqual(lib_build.returncode, 0, lib_build.stdout + lib_build.stderr)
 
+        obj = (proj / "bug6.o").read_bytes()
+        self.assertTrue(obj)
+        if os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"):
+            # A single AMD64 COFF object or an archive of multiple objects.
+            self.assertTrue(obj.startswith((b"\x64\x86", b"!<arch>\n")), obj[:8])
+
         # 2. Run `kova test src/lib.kova` against the exact same shared cache.
         first_test = self._run([str(KOVA), "test", "src/lib.kova"], cwd=proj, env=env)
         first_out = first_test.stdout + first_test.stderr
