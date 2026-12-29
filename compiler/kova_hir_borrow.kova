@@ -4345,43 +4345,81 @@ fn remember_loop_view_b(hir: TypedHir, bs: BorrowState, holder: LocalId, rhs: Ex
         condition: bs.condition, evidence: bs.evidence })
 }
 
-// Replay only owner collection, never CFG events or move diagnostics. Links
-// grow monotonically over a finite set of locals, including nested loops.
-fn close_loop_views_b(hir: TypedHir, state: BorrowState, start: i64, loan_start: i64) -> void {
-    if start == state.loop_views.len() { return }
-    let mut bs = state
+// Replay a definition against its incoming owners. Keep the loan at its
+// issue site even when a subsequent definition kills it before loop exit.
+fn replay_loop_view(hir: TypedHir, mut bs: BorrowState, d: LoopViewDef,
+                    loan_start: i64, outgoing: DomainVec[LocalId]) -> void {
+    bs.condition = d.condition
+    bs.evidence = d.evidence
     let owners = DomainVec[LocalId].with_capacity(4)
     defer owners.destroy()
+    collect_expr_loan_owners(hir, bs, d.rhs, false, false, owners, 0)
+    clear_owner_links(outgoing, d.holder)
+    let mut j: i64 = 0
+    while j < owners.len() {
+        let owner = owners.index_get(j)
+        j += 1
+        if bs.slot(owner) < 0 { continue }
+        collect_local_direct_owners(hir, bs, owner, owners)
+        if owner == d.holder { continue }
+        add_owner_link(outgoing, d.holder, owner)
+        let mut found = false
+        for k in loan_start..bs.cfg_loans.len() {
+            let loan = bs.cfg_loans.index_get(k)
+            if loan.issued == d.issued && loan.owner == hir_i64(owner) { found = true; break }
+        }
+        if !found {
+            bs.cfg_loans.push(HirLoan { projection: 0, origin: 0, merged_origin: false,
+                owner: hir_i64(owner), holder: hir_i64(d.holder), issued: d.issued })
+        }
+    }
+}
+
+// Seed the next iteration with the first backedge. Incoming sets grow
+// monotonically, but each transfer kills its old holder before the union.
+// Following CFG edges preserves bypasses, breaks and nested backedges.
+fn close_loop_views_b(hir: TypedHir, state: BorrowState, ctx: LoopContext, start: i64,
+                      loan_start: i64, backedge: DomainVec[LocalId], exits: DomainVec[LocalId]) -> void {
+    let mut bs = state
+    let header = ctx.header_block
+    let (blocks, edges) = build_packed_cfg(bs.cfg_events, bs.cfg_edge_from, bs.cfg_edge_to)
+    defer blocks.destroy()
+    defer edges.destroy()
+    let incoming = DomainVec[DomainVec[LocalId]].with_capacity(blocks.len() - header)
+    defer {
+        for links in incoming { links.destroy() }
+        incoming.destroy()
+    }
+    for i in header..blocks.len() { incoming.push(DomainVec[LocalId].new()) }
+    restore_owner_links(incoming.index_get(0), backedge)
+    let outgoing = DomainVec[LocalId].new()
+    defer outgoing.destroy()
     let mut changed = true
     while changed {
-        let before = bs.own_states.loans.len()
-        for i in start..bs.loop_views.len() {
-            let d = bs.loop_views.index_get(i)
-            bs.condition = d.condition
-            bs.evidence = d.evidence
-            owners.clear()
-            collect_expr_loan_owners(hir, bs, d.rhs, false, false, owners, 0)
-            let mut j: i64 = 0
-            while j < owners.len() {
-                let owner = owners.index_get(j)
-                j += 1
-                if owner == d.holder || bs.slot(owner) < 0 { continue }
-                collect_local_direct_owners(hir, bs, owner, owners)
-                let mut found = false
-                for k in loan_start..bs.cfg_loans.len() {
-                    let loan = bs.cfg_loans.index_get(k)
-                    if loan.issued == d.issued && loan.owner == hir_i64(owner) { found = true; break }
-                }
-                // Only propagate newly discovered loop-carried loans. Replaying
-                // the first pass would restore owners killed by later stores.
-                if !found {
-                    bs_add_loan_link(bs, d.holder, owner)
-                    bs.cfg_loans.push(HirLoan { projection: 0, origin: 0, merged_origin: false, owner: hir_i64(owner), holder: hir_i64(d.holder), issued: d.issued })
-                }
+        changed = false
+        let mut view = start
+        for block in header..blocks.len() {
+            let input = incoming.index_get(block - header)
+            let mut result = input
+            if view < bs.loop_views.len() && bs.loop_views.index_get(view).issued == block {
+                bs.own_states.loans = input
+                restore_owner_links(outgoing, input)
+                replay_loop_view(hir, bs, bs.loop_views.index_get(view), loan_start, outgoing)
+                result = outgoing
+                view += 1
+            }
+            let begin = blocks.index_get(block - 1).successor_end
+            for edge in begin..blocks.index_get(block).successor_end {
+                let next = edges.index_get(edge)
+                if next < header { continue }
+                let target = incoming.index_get(next - header)
+                let before = target.len()
+                join_owner_links(target, result)
+                if target.len() != before { changed = true }
             }
         }
-        changed = before != bs.own_states.loans.len()
     }
+    join_owner_links(exits, incoming.index_get(ctx.exit_block - header))
 }
 
 fn bs_record_loans_for_holder_list(hir: TypedHir, bs: BorrowState, holder_lid: LocalId,
@@ -10622,10 +10660,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     join_own_states(backedge_own, ctx.continue_own)
                 }
                 if view_start < bs.loop_views.len() {
-                    let mut replay = bs
-                    replay.own_states = backedge_own
-                    close_loop_views_b(hir, replay, view_start, loan_start)
-                    join_owner_links(after_header.loans, backedge_own.loans)
+                    close_loop_views_b(hir, bs, ctx, view_start, loan_start, backedge_own.loans, after_header.loans)
                 }
                 let mut si: i64 = 0
                 while si < bs.own_states.slots.len() {

@@ -181,6 +181,26 @@ fn main() -> i64 {{ return 0 }}
     }
     return v[0]""")
 
+    def test_loop_overwrite(self):
+        for update, expected in [
+            ("a = outer[..]", ()),
+            ("if flag { a = outer[..] }", ("E0712",)),
+            ("", ("E0712",)),
+        ]:
+            with self.subTest(update=update):
+                self.check_probe(f"""{{
+        let inner: [2]i64 = [1, 2]
+        let mut a = outer[..]
+        let mut b = outer[..]
+        for i in 0..2 {{
+            a = b
+            {update}
+            b = inner[..]
+        }}
+        v = a
+    }}
+    return v[0]""", expected)
+
     def test_tagged_descriptor(self):
         self.check_program("""enum Tag { A, B }
 struct Node { kind: Tag, next: []mut Node }
