@@ -61,7 +61,7 @@ reject("""import std.cmp.{PartialEq}
 @derive(PartialEq)
 struct Bad[T] { x: T }
 impl[T] PartialEq for Bad[T] {
-    pub fn eq(self, other: Bad[T]) -> bool { return true }
+    @no_suspend pub fn eq(self, other: Bad[T]) -> bool { return true }
 }""", "E0721")
 reject("@derive(Hash)\nstruct Cycle { x: Cycle }", "E0826")
 reject("""import std.derive.{comptime_derive}
@@ -126,7 +126,7 @@ impl PartialEq for Local {{}}
 conditional = """import std.cmp.{PartialEq}
 struct Inner[T] { value: T }
 impl[T: Copy] PartialEq for Inner[T] {
-    pub fn eq(self, other: Inner[T]) -> bool { return true }
+    @no_suspend pub fn eq(self, other: Inner[T]) -> bool { return true }
 }
 @derive(PartialEq)
 struct Outer[T: Copy] { inner: Inner[T] }

@@ -38,7 +38,7 @@ pub struct Subject[T] { pub field: T }
 @derive(Hash)
 struct Hidden { item: i64 }
 struct Manual {}
-impl PartialEq for Manual { pub fn eq(self, other: Manual) -> bool { return true } }
+impl PartialEq for Manual { @no_suspend pub fn eq(self, other: Manual) -> bool { return true } }
 fn main() {}
 """, encoding="utf-8")
     other = root / "other.kova"
