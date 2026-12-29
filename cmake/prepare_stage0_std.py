@@ -446,6 +446,17 @@ def rewrite_seed_0_5_0_probe_equality(destination):
             stream.write(source.replace(call, comparison))
 
 
+def separate_seed_bytes_equality(destination):
+    # The 0.5.0 seed gives the slice overload and PartialEq.eq the same
+    # LLVM symbol. Tier 0 has no callers of the slice overload.
+    path = destination / "std/bytes/bytes.kova"
+    source = path.read_text(encoding="utf-8")
+    signature = "pub fn eq(self, other: []u8)"
+    if source.count(signature) != 1:
+        raise ValueError("expected one Bytes slice equality method")
+    path.write_text(source.replace(signature, "pub fn eq_slice(self, other: []u8)"), encoding="utf-8")
+
+
 def stage_seed_distribution(source, destination):
     for name in ("compiler", "runtime"):
         shutil.copytree(source / name, destination / name)
@@ -504,6 +515,7 @@ def main():
     if args.seed_0_5_0:
         stage_seed_distribution(args.source, args.destination)
         rewrite_seed_0_5_0_probe_equality(args.destination)
+        separate_seed_bytes_equality(args.destination)
         return
     if args.portable_seed:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map
