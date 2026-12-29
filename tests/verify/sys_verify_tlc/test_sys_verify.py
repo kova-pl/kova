@@ -163,7 +163,13 @@ class SystemVerification(unittest.TestCase):
         self.assertEqual(deadlock["source"], {"file": "lock.kova", "line": 9, "col": 1})
         self.assertEqual(len(deadlock["states"]), 2)
         self.invoke("diagnose", MODEL, mapping, code=2)
-
+        for message in ("Temporal properties were violated.", "Temporal property L_FreeAgain was violated."):
+            log = self.root / "liveness.log"
+            log.write_text(f"Error: {message}\nState 1: <Initial predicate>\nState 2: Stuttering\n")
+            temporal = self.invoke("diagnose", log, mapping)
+            self.assertEqual(temporal["operator"], "L_FreeAgain")
+            self.assertEqual(temporal["source"]["line"], 20)
+            self.assertEqual(temporal["states"][-1]["action"], "Stuttering")
 
     def test_live_tlc(self):
         env = ENV.copy()
