@@ -14,6 +14,7 @@ import host_frontend_cache.{hfc_read_bytes}
 import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
 import kinds.{TOK_IDENT, TOK_STR}
 import kova_obs_core.{kova_obs_header}
+import kova_comptime_check.{cc_check_table}
 import kova_hir_borrow.{hir_run_borrow_pass_for_target}
 import kova_hir_check.{hir_run_check_pass_with_templates}
 import kova_hir_check_closures.{FnCheckState}
@@ -60,7 +61,7 @@ import kova_rfc_signoff.{
 }
 import kova_query_scan.{
     scan_collect_pkg_siblings, scan_discover_search_roots, scan_file_exists,
-    scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
+    scan_find_project_root, scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
     scan_resolve_import_files_from, scan_resolve_same_package_import,
 }
 import kova_syntax_arena.{
@@ -147,6 +148,78 @@ fn driver_verify_wave_a_value(argv: DomainVec[String], mut i: i64, name: String)
     let value = argv.index_get(i)
     i += 1
     return Ok(value)
+}
+
+// Before a source proof or even export-only run, honor project-mandatory
+// third-party rules. The existing check pipeline owns grant parsing,
+// lock/package identity validation, advisory/required policy, KOV-1809
+// isolation, and fuel; verify only routes into it and never runs a checker.
+fn verify_enforce_project_rules(sources: DomainVec[String], compiler_exe: String,
+                                out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    for source in sources {
+        let project = scan_find_project_root(source)
+        if project == "" { continue }
+        let config = host_path_join(project, "kova.toml")
+        let text = driver_tool_read(config) catch { continue }
+        let mut start: i64 = 0
+        let mut has_rule_grants = false
+        let mut i: i64 = 0
+        while i <= byte_len(text) {
+            if i == byte_len(text) || byte_at(text, i) == 10 {
+                let line = trim(byte_slice(text, start, i))
+                start = i + 1
+                if line == "" || starts_with(line, "#") {
+                    i += 1
+                    continue
+                }
+                let table = cc_check_table(line)
+                if table == "checks.rules" { has_rule_grants = true }
+            }
+            i += 1
+        }
+        if !has_rule_grants { continue }
+        let mut check = Cmd.new(compiler_exe) catch {
+            return driver_write("kova verify: error: cannot start rule check\n", err, VERIFY_EXIT_USAGE)
+        }
+        check.set_timeout(Duration.from_millis(240000))
+        check.set_max_output_bytes(16777216)
+        check.push_arg("check")
+        check.push_arg(source)
+        check.push_arg("--format=json")
+        let checked = (move check).output() catch {
+            return driver_write("kova verify: error: check pipeline unavailable for project rules\n", err, VERIFY_EXIT_USAGE)
+        }
+        defer checked.drop()
+        let raw = checked.stdout_str() catch { "" }
+        let detail = trim(checked.stderr_str() catch { "" })
+        if checked.exit_code != 0 {
+            if detail != "" {
+                let mut message = detail
+                let budget = byte_len(message)
+                if budget > 4096 { message = byte_slice(message, 0, 4096) }
+                return driver_write("kova verify: INFRA_ERROR: " + message + "\n",
+                                    err, VERIFY_EXIT_USAGE)
+            }
+            if raw == "" {
+                return driver_write("kova verify: INFRA_ERROR: project rule check failed\n",
+                                    err, VERIFY_EXIT_USAGE)
+            }
+            if contains(raw, "severity\":\"warning") && !contains(raw, "severity\":\"error") {
+                return DRIVER_SUCCESS
+            }
+            let mut message = raw
+            let budget = byte_len(message)
+            message = if budget > 4096 { byte_slice(message, 0, 4096) } else { message }
+            return driver_write("kova verify: INFRA_ERROR: " + message + "\n", err, VERIFY_EXIT_USAGE)
+        }
+        if detail != "" {
+            let mut message = detail
+            let budget = byte_len(message)
+            if budget > 4096 { message = byte_slice(message, 0, 4096) }
+            return driver_write("kova verify: INFRA_ERROR: " + message + "\n", err, VERIFY_EXIT_USAGE)
+        }
+    }
+    return DRIVER_SUCCESS
 }
 
 // ── Verifier Loop Invariant Extraction (`@loop_invariant` on `while`) ─────────
@@ -2569,6 +2642,8 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         return driver_write("kova verify: error: " + msg + "\n", err, DRIVER_USAGE)
     }
     defer driver_sources_destroy(sources)
+    let rule_status = verify_enforce_project_rules(sources.files, compiler_exe, out, err)
+    if rule_status != DRIVER_SUCCESS { return rule_status }
 
     let mut report = VerifyReport.new()
     defer report.destroy()
