@@ -223,6 +223,22 @@ pub fn create() -> Account { return Account { balance: -1 } }
         self.assertEqual([t["function"] for t in report["targets"]], ["create"])
         self.assertIn("struct_invariant", [r["kind"] for r in report["results"]])
 
+    def test_dotted_import_inherits_leaf_directory_invariant(self):
+        self.write("helpers/account.kova", """package main
+@invariant(self.balance >= 0)
+pub struct Account { pub balance: i64, }
+""")
+        target = self.write("create.kova", """package main
+import accounts.helpers
+pub fn create() -> Account { return Account { balance: -1 } }
+""")
+        report = self.verify(target, code=10)
+        self.assertEqual(report["verdict"], "FAILED")
+        self.assertEqual([t["function"] for t in report["targets"]], ["create"])
+        self.assertIn(("create", "struct_invariant", "failed"), [
+            (r["function"], r["kind"], r["goal_verdict"]) for r in report["results"]
+        ])
+
     def test_sibling_comments_and_strings_do_not_force_discovery(self):
         self.write("comments.kova", """package accounts
 // @invariant(self.balance >= 0)
