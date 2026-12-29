@@ -13,7 +13,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY,
     CBPIR_GLOBALF_SUSPEND_VTABLE, CBPIR_GLOBAL_RODATA, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
-    CBPIR_IF_AGG_PARTIAL, CBPIR_IF_AUX_A, CBPIR_IF_HAS_CLEANUPS,
+    CBPIR_IF_AGG_PARTIAL, CBPIR_IF_AUX_A, CBPIR_IF_HAS_CLEANUPS, CBPIR_IF_SCOPED,
     CBPIR_OP_NOP, CBPIR_OP_BOX_OP, CBPIR_BOX_FREE,
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
@@ -857,19 +857,42 @@ pub fn cbpir_verify_detailed_with_value_index_stats(blob: DomainBytes) -> (Cbpir
                 } else if ins.op0 == pod.entry_block {
                     rep = ver_add_err(rep, "cbpir_verify: DEFER target block cannot be pod entry_block")
                 }
-            } else if ins.opcode == CBPIR_OP_BRANCH || ins.opcode == CBPIR_OP_IF_EXPR {
+            } else if ins.opcode == CBPIR_OP_BRANCH {
                 if ins.op1 != CBPIR_NONE && ver_i64(ins.op1) >= p_blocks_len {
                     rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR then-block out of pod bounds")
                 }
                 if ins.op2 != CBPIR_NONE && ver_i64(ins.op2) >= p_blocks_len {
                     rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR else-block out of pod bounds")
                 }
+            } else if ins.opcode == CBPIR_OP_IF_EXPR {
+                if ins.op1 != CBPIR_NONE {
+                    if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                        if !pod_val_idx.has_value_id(blob, ins.op1) {
+                            rep = ver_add_err(rep, "cbpir_verify: IF_EXPR then-value out of pod bounds")
+                        }
+                    } else if ver_i64(ins.op1) >= p_blocks_len {
+                        rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR then-block out of pod bounds")
+                    }
+                }
+                if ins.op2 != CBPIR_NONE {
+                    if (ins.flags & CBPIR_IF_SCOPED) != 0 {
+                        if !pod_val_idx.has_value_id(blob, ins.op2) {
+                            rep = ver_add_err(rep, "cbpir_verify: IF_EXPR else-value out of pod bounds")
+                        }
+                    } else if ver_i64(ins.op2) >= p_blocks_len {
+                        rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR else-block out of pod bounds")
+                    }
+                }
             } else if ins.opcode == CBPIR_OP_MATCH {
                 if ver_i64(ins.op1) + ver_i64(ins.op2) > ext_count {
                     rep = ver_add_err(rep, "cbpir_verify: MATCH arms slice out of ExtraU32Tab bounds")
                 }
             } else if ins.opcode == CBPIR_OP_MATCH_ARM {
-                if ver_i64(ins.op0) >= p_blocks_len {
+                if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                    if ins.op0 == CBPIR_NONE || !pod_val_idx.has_value_id(blob, ins.op0) {
+                        rep = ver_add_err(rep, "cbpir_verify: MATCH_ARM inline value out of pod bounds")
+                    }
+                } else if ver_i64(ins.op0) >= p_blocks_len {
                     rep = ver_add_err(rep, "cbpir_verify: MATCH_ARM block out of pod bounds")
                 }
             } else if ins.opcode == CBPIR_OP_SWITCH {

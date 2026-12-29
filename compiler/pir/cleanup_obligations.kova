@@ -634,10 +634,38 @@ fn co_check_drop_target(blob: DomainBytes, t: CoPodView, br: CbpirInst, site: Cl
         seen.index_set(v, true)
         let ins = co_inst_at(blob, t, v)
         if ins.opcode == CBPIR_OP_CALL_RESOLVED || ins.opcode == CBPIR_OP_CALL {
-            let f = cbpir_read_func(blob, ins.op2) catch { continue }
-            if (f.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
-                rep.moving_destructors += 1
-                co_add(mut rep, site, CLEANUP_ERR_IMPLICIT_SUSPEND, "destructor call target is MAY_SUSPEND (R27)")
+            if (ins.flags & CBPIR_IF_AUX_A) == 0 {
+                let f_opt: Option[CbpirFuncDecl] = match cbpir_read_func(blob, ins.op2) {
+                    Ok(f) => Some(f),
+                    Err(_) => None,
+                }
+                if let Some(f) = f_opt {
+                    if (f.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                        rep.moving_destructors += 1
+                        co_add(mut rep, site, CLEANUP_ERR_IMPLICIT_SUSPEND, "destructor call target is MAY_SUSPEND (R27)")
+                    }
+                }
+            } else {
+                let fn_count = match cbpir_read_section_dir(blob, 6) {
+                    Ok(d) => co_u64_i64(d.count),
+                    Err(_) => 0,
+                }
+                let mut fi: i64 = 0
+                while fi < fn_count {
+                    let f_opt: Option[CbpirFuncDecl] = match cbpir_read_func(blob, co_u32(fi)) {
+                        Ok(f) => Some(f),
+                        Err(_) => None,
+                    }
+                    if let Some(f) = f_opt {
+                        if (f.name_sym == ins.op2 || f.link_sym == ins.op2) &&
+                           (f.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                            rep.moving_destructors += 1
+                            co_add(mut rep, site, CLEANUP_ERR_IMPLICIT_SUSPEND, "destructor call target is MAY_SUSPEND (R27)")
+                            break
+                        }
+                    }
+                    fi += 1
+                }
             }
         } else if co_is_suspend_op(ins.opcode) {
             co_add(mut rep, site, CLEANUP_ERR_IMPLICIT_SUSPEND, "suspend op inside synchronous cleanup block (R27)")
