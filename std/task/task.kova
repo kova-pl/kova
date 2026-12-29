@@ -392,7 +392,7 @@ impl TaskScope {
         return TaskScope { handle: handle, guarded: false }
     }
 
-    pub fn handle(mut self) -> TaskScopeHandle {
+    pub fn handle(self) -> TaskScopeHandle {
         return TaskScopeHandle { handle: self.handle }
     }
 
@@ -888,8 +888,9 @@ fn register_scope_cleanup(address: i64) -> void {
 // isolated manager or call from within a running local manager. The borrowed
 // scope is valid during body. Return values may be used after all children join.
 @scoped(body)
+@callback_send(body)
 pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
-    return with_task_scope_handle[Result[T, SpawnErr]](mgr.handle, limit, |children| {
+    return with_task_scope_handle[Result[T, SpawnErr]](mgr.handle, limit, move |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
         children.join() catch error {
             match result { Ok(_) => {}, Err(_) => {} };
@@ -903,11 +904,12 @@ pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Resu
 // admission cancels the workers already running before the scope joins them.
 // Zero workers is an empty batch. A negative count is invalid.
 @scoped(worker)
+@callback_send(worker)
 @callback_sync(worker)
 pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScopeHandle) -> void) -> Result[void, SpawnErr] {
     if count < 0 { return Err(SpawnErr.Other) }
     if count == 0 { return Ok(void) }
-    return with_task_scope_handle[Result[void, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    return with_task_scope_handle[Result[void, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
         for _ in 0..count {
             children.spawn(move || { worker(child_handle) }) catch error {
@@ -945,7 +947,7 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
     let mut children = TaskScope { handle: handle, guarded: true }
     unsafe {
         ptr_store[ScopeCleanup](guard, 0, ScopeCleanup {
-            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle,
+            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle
         })
     }
     // Children can borrow addresses from the parent's stack until join.
@@ -1097,7 +1099,7 @@ fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E]
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
     let start = par_start(batch)
-    return with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    return with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
         children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, if fail_fast { 1 } else { 0 }, first) })?
         children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, if fail_fast { 2 } else { 0 }, second) })?
@@ -1151,7 +1153,7 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
     let start = par_start(batch)
-    let winner = (with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    let winner = (with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
         children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, 1, first) })?
         children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, 2, second) })?
