@@ -271,8 +271,13 @@ fn test_result_guard() -> Result[void, String] {
     return check_double_drop(Guard.ResultTag)
 }
 
+@test("a false payload initializer cannot disarm a Result-guarded destructor")
+fn test_false_payload() -> Result[void, String] {
+    return check_double_drop(Guard.ResultFalsePayload)
+}
+
 @derive(PartialEq)
-enum Guard { Direct, Copied, ResultTag }
+enum Guard { Direct, Copied, ResultTag, ResultFalsePayload }
 
 fn check_double_drop(guard_kind: Guard) -> Result[void, String] {
     let mut pool = CbpirInternPool.create()?
@@ -288,10 +293,16 @@ fn check_double_drop(guard_kind: Guard) -> Result[void, String] {
     let rows = DomainVec[CbpirCleanupBinding].new()
     defer rows.drop()
     let start = builtin.lossy_to[u32](pool.extra_u32.len())
+    let result_guard = guard_kind == Guard.ResultTag || guard_kind == Guard.ResultFalsePayload
+    if guard_kind == Guard.ResultFalsePayload {
+        let zero = pool.intern_const_scalar(0, CBPIR_CONST_BOOL, ty)?
+        let value = emit(pool, CBPIR_OP_CONST, zero, 0)
+        let _ = pool.push_extra(emit(pool, CBPIR_OP_LET, root, value))?
+    }
     for i in 0..2 {
         let read = emit(pool, CBPIR_OP_VAR, guard, 0)
         let mut condition = read
-        if guard_kind == Guard.ResultTag {
+        if result_guard {
             let mut result = pool.insts.index_get(builtin.to[i64](read))
             result.type_id = result_ty
             pool.insts.index_set(builtin.to[i64](read), result)
@@ -311,7 +322,8 @@ fn check_double_drop(guard_kind: Guard) -> Result[void, String] {
         })
     }
     pool.blocks.push(CbpirBlock {
-        insts_start: start, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0,
+        insts_start: start, insts_len: builtin.lossy_to[u32](pool.extra_u32.len()) - start,
+        tail_inst: CBPIR_NONE, cleanups_start: 0,
         cleanups_len: 0, flags: CBPIR_BLKF_ENTRY
     })
     let payload = emit(pool, CBPIR_OP_VAR, root, 0)
@@ -334,10 +346,10 @@ fn check_double_drop(guard_kind: Guard) -> Result[void, String] {
     let cleanup = cleanup_verify(blob)
     defer cleanup.destroy()
     assert_eq(cleanup.error_code, CLEANUP_ERR_DOUBLE_DROP)
-    if guard_kind == Guard.ResultTag {
+    if result_guard {
         // The same ordinary guard with just one drop is valid.
         let mut entry = pool.blocks.index_get(0)
-        entry.insts_len = 1
+        entry.insts_len -= 1
         pool.blocks.index_set(0, entry)
         return verify_rows(pool, name, true)
     }

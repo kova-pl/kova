@@ -703,6 +703,7 @@ struct CoOrder {
     pod: CoPodView,
     site: CleanupSite,
     payload: CoPlaceValue,
+    mutable_guard: bool,
     active_blocks: DomainVec[bool],
 }
 
@@ -785,7 +786,7 @@ fn co_order_problem(blob: DomainBytes, ctx: CoOrder, id: u32, mut rep: CleanupRe
 
 fn co_order_write(blob: DomainBytes, ctx: CoOrder, id: u32, ins: CbpirInst, state: i64) -> i64 {
     if let Some(row) = cbpir_cleanup_lookup(blob, ctx.pod.metadata, id) {
-        if co_i64(row.kind) != PLACE_TEMP && ctx.site.edge == EDGE_DROP_OBLIGATION &&
+        if co_i64(row.kind) != PLACE_TEMP && ctx.mutable_guard &&
            co_parse_sym(blob, row.destination) == ctx.site.place {
             if row.role == CBPIR_BIND_MOVE { return place_transfer(state, Transfer.Disarm) }
             if row.role == CBPIR_BIND_INIT && ins.opcode != CBPIR_OP_LET {
@@ -804,7 +805,7 @@ fn co_order_write(blob: DomainBytes, ctx: CoOrder, id: u32, ins: CbpirInst, stat
         return state
     }
     let sym = co_assignment_sym(blob, ctx.pod, ins)
-    if ctx.site.edge == EDGE_DROP_OBLIGATION && sym == ctx.site.place {
+    if ctx.mutable_guard && sym == ctx.site.place {
         if let Some(bits) = co_const_bits(blob, ctx.pod, co_assignment_value(blob, ins)) {
             if bits == 0 {
                 return place_transfer(state, Transfer.Disarm)
@@ -1045,7 +1046,13 @@ pub fn cleanup_verify_order(blob: DomainBytes, mut rep: CleanupReport) -> Cleanu
         let payload = if site.edge == EDGE_DROP_OBLIGATION {
             co_drop_payload(blob, t, co_inst_at(blob, t, site.inst).op1)
         } else { co_place_of_value(blob, t, site.value) }
-        let ctx = CoOrder { pod: t, site: site, payload: payload, active_blocks: active }
+        // A Result predicate identifies the destructor payload. Only a flag
+        // read (possibly copied) interprets a write of false as a disarm.
+        let op = co_inst_at(blob, t, site.value).opcode
+        let mutable_guard = site.edge == EDGE_DROP_OBLIGATION && (op == CBPIR_OP_VAR || op == CBPIR_OP_COPY)
+        let ctx = CoOrder {
+            pod: t, site: site, payload: payload, mutable_guard: mutable_guard, active_blocks: active
+        }
         let _ = co_order_block(blob, ctx, co_u32(t.entry), LIVE, mut rep, 0)
     }
     return rep
