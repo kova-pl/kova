@@ -11,7 +11,7 @@ impl Drop for Tracked {
     }
 }
 
-fn redirect(raw: *mut Tracked, drops: *mut i64) {
+fn reassign(raw: *mut Tracked, drops: *mut i64) {
     let mut source = [Tracked { id: 1, drops: drops }]
     unsafe {
         let mut p = source.as_mut_slice().as_mut_ptr()
@@ -26,12 +26,40 @@ fn redirect(raw: *mut Tracked, drops: *mut i64) {
     }
 }
 
-fn main() -> i64 {
+fn redirect(mut p: *mut Tracked, raw: *mut Tracked) {
+    p = raw
+}
+
+fn reassign_by_call(raw: *mut Tracked, drops: *mut i64) {
+    let mut source = [Tracked { id: 1, drops: drops }]
+    unsafe {
+        let mut p = source.as_mut_slice().as_mut_ptr()
+        let mut other = p
+        redirect(mut p, raw)
+        // Snapshot the unaffected pointer before the indirect store.
+        let saved = other
+        *p = Tracked { id: 2, drops: drops }
+        assert_msg(*drops == 0, "redirected store dropped raw contents")
+        *saved = Tracked { id: 3, drops: drops }
+        assert_msg(*drops == 1, "unrelated pointer lost slice cleanup")
+    }
+}
+
+fn exercise(by_call: bool) {
     let mut log = out_i64()
     let drops = log.as_mut_ptr()
     let mut storage = [Tracked { id: 9, drops: drops }]
-    unsafe { redirect(storage.as_mut_slice().as_mut_ptr(), drops) }
+    unsafe {
+        let raw = storage.as_mut_slice().as_mut_ptr()
+        if by_call { reassign_by_call(raw, drops) }
+        else { reassign(raw, drops) }
+    }
     assert(storage[0].id == 2)
     assert(log.get() == 13)
+}
+
+fn main() -> i64 {
+    exercise(false)
+    exercise(true)
     return 0
 }

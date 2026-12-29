@@ -574,6 +574,26 @@ fn h2c_finish_operands(mut ctx: H2cCtx, pb: PodBuilder, wrap_blk: u32,
     return Ok(pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, wstart, 2, 0, span))
 }
 
+// A callee can replace a borrowed pointer slot. After evaluating the arguments,
+// use their HIR places because staged operands may refer to temporaries.
+fn h2c_invalidate_mut_args(ctx: H2cCtx, pb: PodBuilder, start: i64, count: i64) {
+    if pb.address_aliases.is_empty() { return }
+    for i in 0..count {
+        let arg = ctx.hir.exprs.index_get(hir_i64(ctx.hir.extra_u32.index_get(start + i)))
+        if (arg.flags & HIR_EFLAG_MUT_ARG) == 0 { continue }
+        if arg.kind == HIR_EXPR_LOCAL {
+            if let Some(sym) = pb.local_syms.get(hir_i64(arg.data0)) {
+                let _ = pb.address_aliases.remove(sym)
+            }
+        } else if arg.kind == HIR_EXPR_UNARY && hir_i64(arg.data0) == H2C_TOK_STAR &&
+                  ctx.hir.pool.type_row(arg.type_id).kind == HIR_TY_PTR_MUT {
+            // An indirect pointer slot can alias any tracked local.
+            pb.address_aliases.clear()
+            return
+        }
+    }
+}
+
 fn h2c_call_needs_guard(ctx: H2cCtx, call: HirExpr, start: i64, count: i64) -> bool {
     let mut i: i64 = 0
     while i + 1 < count {
@@ -1824,6 +1844,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 let is_sync = (callee_row.tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 ||
                     (e.flags & HIR_EFLAG_DYN_SYNC) != 0
                 let ifl: u16 = if is_sync { CBPIR_IF_DYN_SYNC } else { 0 }
+                h2c_invalidate_mut_args(ctx, pb, astart, alen)
                 out_id = pb.emit_val(CBPIR_OP_INVOKE, ifl, cb_ty, estart, h2c_u32(arg_vals.len()), callee_val, e.span)
             }
             if guarded {
@@ -2033,6 +2054,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     ai += 1
                 }
                 let dfl: u16 = if is_dyn_sync { CBPIR_IF_DYN_SYNC } else { 0 }
+                h2c_invalidate_mut_args(ctx, pb, astart, alen)
                 out_id = pb.emit_val(CBPIR_OP_DYN_CALL, dfl, cb_ty, estart, h2c_u32(6 + arg_vals.len() * 2), 0, e.span)
             }
         } else {
@@ -2257,6 +2279,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                         cfl = CBPIR_IF_AUX_A
                         op2 = ctx.pool.intern_sym("$unresolved_call")?
                     }
+                    h2c_invalidate_mut_args(ctx, pb, astart, alen)
                     out_id = pb.emit_val(call_op, cfl, cb_ty, estart, h2c_u32(arg_vals.len()), op2, e.span)
                 }
                 if guarded {
