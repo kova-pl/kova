@@ -3,7 +3,8 @@ package kova_verify
 import std.mem.{ArenaMgr, ByteSize}
 import std.os.{args}
 import std.err.{Report, ErrorStatus, ErrorStatusProvider, ErrorDisplay}
-import tla_emit.{render, emit}
+import tla_emit.{render, emit, save}
+import tlc_runner.{Budget, doctor, check_model, decimal}
 import sys_model.{load_model, quote}
 
 @derive(Error)
@@ -18,17 +19,30 @@ fn failure(code: String, message: String) -> Report[VerifyError] {
 }
 
 fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
+    if argv.len() == 2 && argv[1] == "doctor" {
+        let probe = doctor()
+        let ok = probe.level == "FINITE_MODEL_CHECKED"
+        let status = if ok { "AVAILABLE" } else { probe.level }
+        println("{\"status\":" + quote(status) + ",\"tlc_version\":" + quote(probe.version) + ",\"message\":" + quote(probe.message) + "}")
+        return Ok(if ok { 0 } else { 3 })
+    }
     if argv.len() < 3 || (argv[1] != "validate" && argv[1] != "check") {
         return Err(failure("SV_USAGE", "usage: kova-verify validate|check <descriptor> [--analysis file] [--out dir] [--emit-only]"))
     }
     let mut analysis = ""
     let mut dir = "verify-out"
     let mut emit_only = false
+    let mut workers = 1
+    let mut timeout_ms = 60000
+    let mut cancel = ""
     let mut i = 3
     while i < argv.len() {
         if argv[i] == "--emit-only" { emit_only = true }
         else if argv[i] == "--analysis" && i + 1 < argv.len() { i += 1; analysis = argv[i] + "" }
         else if argv[i] == "--out" && i + 1 < argv.len() { i += 1; dir = argv[i] + "" }
+        else if argv[i] == "--workers" && i + 1 < argv.len() { i += 1; workers = decimal(argv[i], 64) }
+        else if argv[i] == "--timeout-ms" && i + 1 < argv.len() { i += 1; timeout_ms = decimal(argv[i], 86400000) }
+        else if argv[i] == "--cancel-file" && i + 1 < argv.len() { i += 1; cancel = argv[i] + "" }
         else { return Err(failure("SV_USAGE", "unknown or incomplete option " + argv[i])) }
         i += 1
     }
@@ -37,11 +51,15 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         println("{\"model\":" + quote(model.name) + "}")
         return Ok(0)
     }
-    if !emit_only { return Err(failure("SV_USAGE", "check requires --emit-only")) }
+    if workers <= 0 || timeout_ms <= 0 { return Err(failure("SV_USAGE", "invalid worker or time budget")) }
     let files = render(model)
     emit(dir, model, files) catch msg { return Err(failure("SV_EMIT", msg)) }
-    println(files.manifest)
-    return Ok(0)
+    if emit_only { println(files.manifest); return Ok(0) }
+    let result = check_model(model, files, Budget { workers: workers, timeout_ms: timeout_ms, cancel: cancel })
+    save(dir, "tlc.log", result.log) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+    println("{\"status\":" + quote(result.level) + ",\"message\":" + quote(result.message) + ",\"cover\":" + result.covers + "}")
+    if result.level == "COUNTEREXAMPLE" { return Ok(1) }
+    return Ok(if result.level == "FINITE_MODEL_CHECKED" { 0 } else { 3 })
 }
 
 @io
