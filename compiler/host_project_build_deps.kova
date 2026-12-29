@@ -302,13 +302,14 @@ pub fn hpb_import_name(name: String) -> String {
 }
 
 fn hpb_import_paths(src: DependencySource) -> Result[(String, String), String] {
-    let entry = hpb_resolve_entry(src.root, src.package, true)?
+    let failure = "cannot resolve imported module `" + src.alias + "` from dependency `" + src.package + "`: "
+    let entry = hpb_resolve_entry(src.root, src.package, true) catch err { return Err(failure + err) }
     if entry == "" {
         // Namespaces and native-only packages do not expose a root module.
         if script_extension_package(src.package) || src.manifest.links_native != "" || hpb_is_file(host_path_join(src.root, "build.kova")) {
             return Ok((src.root, ""))
         }
-        return Err("mod.kova: dependency `" + src.alias + "` has no entry at " + src.root +
+        return Err(failure + "mod.kova: dependency `" + src.alias + "` has no entry at " + src.root +
             " (expected entry, src/lib.kova or src/" + src.package + ".kova)")
     }
     let dir = host_path_dirname(entry)
@@ -353,7 +354,7 @@ pub struct DependencyRoot {
 // The lock solver keeps one source per package. Recover every edge (including
 // multiple aliases for a shared provider) from the selected manifests.
 fn hpb_collect_dependency_roots(root: String, manifest: DomainBuildManifest,
-    sources: DomainVec[DependencySource], roots: DomainVec[DependencyRoot]) {
+    sources: DomainVec[DependencySource], roots: DomainVec[DependencyRoot]) -> Result[void, String] {
     let selected = DomainMap[String, i64].new()
     defer selected.destroy()
     for i in 0..sources.len() {
@@ -367,13 +368,15 @@ fn hpb_collect_dependency_roots(root: String, manifest: DomainBuildManifest,
                 let Some(idx) = selected.get(dep.package) else { continue }
                 let provider = sources.index_get(idx)
                 let source = hpb_dependency_source(provider)
+                let (_, entry) = hpb_import_paths(provider)?
                 roots.push(DependencyRoot {
-                    importer: importer, root: provider.root, alias: dep.alias, package: dep.package, source: source,
-                    entry: hpb_dependency_entry(provider, source)
+                    importer: importer, root: provider.root, alias: dep.alias, package: hpb_import_name(dep.package), source: source,
+                    entry: entry
                 })
             }
         }
     }
+    return Ok(void)
 }
 
 // Some standalone projects predate checksummed fingerprints. Only accept
@@ -472,7 +475,7 @@ pub fn host_load_dependency_roots(input: String, locked_roots: DomainVec[LockedD
         let sources = DomainVec[DependencySource].new()
         defer dependency_sources_destroy(sources)
         hpb_load_dependencies(location.root, parsed, workspace, sources)?
-        hpb_collect_dependency_roots(location.root, parsed.manifest, sources, roots)
+        hpb_collect_dependency_roots(location.root, parsed.manifest, sources, roots)?
         for src in sources {
             // A declared SDK extension keeps its distribution identity.
             // External trees use the same importer-scoped edges as other paths.
@@ -535,7 +538,7 @@ pub fn host_load_dependency_roots(input: String, locked_roots: DomainVec[LockedD
             })
         }
     }
-    hpb_collect_dependency_roots(location.root, parsed.manifest, state.sources, roots)
+    hpb_collect_dependency_roots(location.root, parsed.manifest, state.sources, roots)?
     ok = true
     return Ok((true, root_entry, roots))
 }
