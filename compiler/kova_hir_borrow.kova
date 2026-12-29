@@ -112,6 +112,7 @@ struct LoopViewDef {
 }
 
 struct TailLoans {
+    is_mut_loan: bool,
     cleanup_site: i64,
     expr: ExprId,
     block: i64,
@@ -3331,7 +3332,7 @@ fn protect_tail_storage(hir: TypedHir, bs: BorrowState, tail: TailLoans, loan_st
         collect_local_direct_owners(hir, bs, owner, owners)
         collect_local_container_escape_owners(bs, owner, owners)
         if local_is_descriptor_only(hir, owner) { continue }
-        record_view_loan(bs, loan_start, tail.block, owner)
+        record_view_loan(bs, loan_start, tail.block, owner, tail.is_mut_loan)
     }
 }
 
@@ -4389,17 +4390,19 @@ fn replay_loop_view(hir: TypedHir, mut bs: BorrowState, d: LoopViewDef,
         collect_local_direct_owners(hir, bs, owner, owners)
         if owner == d.holder { continue }
         add_owner_link(outgoing, d.holder, owner)
-        record_view_loan(bs, loan_start, d.issued, owner)
+        record_view_loan(bs, loan_start, d.issued, owner, false)
     }
 }
 
-fn record_view_loan(bs: BorrowState, loan_start: i64, issued: i64, owner: LocalId) -> void {
+fn record_view_loan(bs: BorrowState, loan_start: i64, issued: i64, owner: LocalId, is_mut_loan: bool) -> void {
     for k in loan_start..bs.cfg_loans.len() {
         let loan = bs.cfg_loans.index_get(k)
         if loan.issued == issued && loan.owner == hir_i64(owner) { return }
     }
-    bs.cfg_loans.push(HirLoan { projection: 0, origin: 0, merged_origin: false,
-        owner: hir_i64(owner), holder: bs.cfg_events.index_get(issued).binding, issued: issued })
+    let loan = HirLoan { projection: 0, origin: 0, merged_origin: false,
+        owner: hir_i64(owner), holder: bs.cfg_events.index_get(issued).binding, issued: issued }
+    bs.cfg_loans.push(loan)
+    if is_mut_loan { bs.cfg_mut_loans.push(loan) }
 }
 
 // Seed the next iteration with the first backedge. Incoming sets grow
@@ -10842,6 +10845,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     issue.col = trow.span.col
                     let site = bs.emit_cfg_event(issue)
                     let tail = TailLoans { expr: blk.tail_expr, block: site, cleanup_site: bs.cleanup_site,
+                        is_mut_loan: expr_creates_mut_slice_loan(hir, blk.tail_expr, trow.type_id),
                         direct: direct, escape: escape }
                     bs.tail_loans.push(tail)
                     protect_tail_storage(hir, bs, tail, bs.cfg_loans.len())

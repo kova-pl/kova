@@ -91,6 +91,36 @@ fn main() -> i64 {{ return 0 }}
 fn main() -> i64 {{ return 0 }}
 """, expected)
 
+    def test_mutable_tail_read_during_cleanup(self):
+        for target, expected in [("owner", ("E0712",)), ("other", ())]:
+            with self.subTest(target=target):
+                self.check_program(f"""fn probe() -> i64 {{
+    let mut owner: [2]i64 = [1, 2]
+    let other: [2]i64 = [3, 4]
+    let saved: []mut i64 = {{ defer {{ let _ = {target}[0] }}; owner.as_mut_slice() }}
+    return saved[0]
+}}
+fn main() -> i64 {{ return 0 }}
+""", expected)
+
+    def test_loop_mutable_tail_read_during_cleanup(self):
+        for target, expected in [("owner", ("E0712",)), ("other", ())]:
+            with self.subTest(target=target):
+                self.check_program(f"""fn probe() -> i64 {{
+    let mut initial: [2]i64 = [1, 2]
+    let mut owner: [2]i64 = [3, 4]
+    let other: [2]i64 = [5, 6]
+    let mut cursor = initial.as_mut_slice()
+    for i in 0..2 {{
+        let saved = {{ defer {{ let _ = {target}[0] }}; cursor }}
+        let _ = saved[0]
+        cursor = owner.as_mut_slice()
+    }}
+    return 0
+}}
+fn main() -> i64 {{ return 0 }}
+""", expected)
+
     def test_iteration_bindings(self):
         for edge in ("", "break", "continue"):
             with self.subTest(edge=edge):
