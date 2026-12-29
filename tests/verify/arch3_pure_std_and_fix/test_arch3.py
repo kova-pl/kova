@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -146,6 +147,28 @@ fn first(items: []Item) -> Item {
             "    return items[0].clone()",
             ".clone()",
         )
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX fault injection")
+    def test_parent_sync_failure_restores_current_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            path = root / "sample.kova"
+            path.write_text("pub fn add(n: i64) -> i64 { n = n + 1; return n }\n",
+                            encoding="utf-8", newline="\n")
+            original = path.read_bytes()
+            shim = root / "fault.so"
+            mac = sys.platform == "darwin"
+            subprocess.run(["cc", "-dynamiclib" if mac else "-shared", "-fPIC",
+                            Path(__file__).with_name("fix_fault.c"), "-o", shim,
+                            *([] if mac else ["-ldl"])], check=True, timeout=240)
+            env = os.environ.copy()
+            env["DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD"] = str(shim)
+            env["FIX_TEST_DIR"] = str(root)
+            result = subprocess.run([KOVA, "fix", "--apply", path], cwd=ROOT, env=env,
+                                    capture_output=True, encoding="utf-8", timeout=240)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertTrue((root / "injected").exists(), result.stderr)
+            self.assertEqual(path.read_bytes(), original)
 
     def test_mixed_batch_applies_only_mechanical_edits(self):
         with tempfile.TemporaryDirectory() as directory:
