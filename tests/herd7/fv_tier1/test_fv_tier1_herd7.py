@@ -10,6 +10,8 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+STACKLESS = ROOT / "runtime" / "coro" / "stackless.kova"
+RUNNING_REARM = "if state == RUNNING { sl_write[bool](task, T_REARM, true) }"
 FAMILIES = {
     # state, data, negative variant, successful handoff, stale observation
     "lazy": ("ready", "value", "relaxed", "1:X3=1", "1:X4=0"),
@@ -162,7 +164,35 @@ class HerdTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_report(row, invalid)
 
+    def assert_scheduler_order(self, lines):
+        # Cancellation excludes destroying tasks, which have their own rearm.
+        text = "\n".join(lines)
+        anchors = [
+            "fn sl_wake_locked(", "if sl_read[bool](task, T_DESTROYING) {",
+            "else if state == DESTROY_PARKED {", "return\n    }",
+            "if state == PARKED {", "kova_obs_ready(sched, task, reason)",
+            "fn sl_wait_wake(", "sl_lock(sched)", "if status == CANCEL_WAKE_STATUS",
+            "if !sl_read[bool](task, T_DESTROYING) && (state == RUNNING || state == PARKED)",
+            "sl_wake_locked(sched, task, 1)", "sl_unlock(sched)", "sl_lock(sched)",
+            "let park_kind =", "if sl_read[bool](task, T_REARM)",
+            "sl_write[bool](task, T_REARM, false)", "sl_ready_push(sched, task)",
+            "sl_write[i32](task, T_STATE, PARKED)", "sl_wait_link(sched, task)",
+        ]
+        for anchor in anchors:
+            before, found, text = text.partition(anchor)
+            self.assertTrue(found, (STACKLESS, anchor))
+            if anchor == "if state == PARKED {":
+                self.assertIn("    " + RUNNING_REARM, before.splitlines())
+
+    def test_missing_running_rearm(self):
+        lines = read(STACKLESS).splitlines()
+        lines.remove("    " + RUNNING_REARM)
+        self.assertIn("        " + RUNNING_REARM, lines)
+        with self.assertRaisesRegex(AssertionError, "T_REARM"):
+            self.assert_scheduler_order(lines)
+
     def test_source_order(self):
+        self.assert_scheduler_order(read(STACKLESS).splitlines())
         sources = {
             "std/sync/locks.kova": ["self.state.ready.address), .Acquire", "pub fn get_or_init(",
                                     "slot.cell.set(Some(value))", "self.state.ready.address), 1, .Release",
@@ -176,16 +206,6 @@ class HerdTests(unittest.TestCase):
             "runtime/native/rt_stackless_park.c": ["&ctx->canceled, memory_order_acquire",
                                                    "&ctx->canceled, 1, memory_order_acq_rel",
                                                    "kova_sl_wait_wake(ctx->sched_task_view, SL_CANCEL_WAKE_STATUS)"],
-            "runtime/coro/stackless.kova": [
-                "fn sl_wake_locked(", "if state == RUNNING { sl_write[bool](task, T_REARM, true) }",
-                "if state == PARKED", "kova_obs_ready(sched, task, reason)",
-                "fn sl_wait_wake(", "sl_lock(sched)", "if status == CANCEL_WAKE_STATUS",
-                "(state == RUNNING || state == PARKED)", "sl_wake_locked(sched, task, 1)",
-                "sl_unlock(sched)", "sl_lock(sched)", "let park_kind =",
-                "if sl_read[bool](task, T_REARM)", "sl_write[bool](task, T_REARM, false)",
-                "sl_ready_push(sched, task)", "sl_write[i32](task, T_STATE, PARKED)",
-                "sl_wait_link(sched, task)",
-            ],
         }
         for path, anchors in sources.items():
             text = read(ROOT / path)
