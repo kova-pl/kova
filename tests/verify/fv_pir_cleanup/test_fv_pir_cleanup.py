@@ -120,6 +120,23 @@ CASES = [
 ]
 
 
+# Static sites by (whole, field, rollback). An Item has an outer and
+# a field guard. A Pair adds a second field and a construction rollback.
+# Each replacement repeats the outer guard and the affected field guard.
+GUARD_COUNTS = {
+    "consume": (1, 1, 0),
+    "normal": (2, 2, 0),
+    "replace": (3, 3, 0),
+    "reinit": (2, 2, 0),
+    "transfer": (1, 2, 1),
+    "field": (1, 2, 1),
+    "partial": (2, 3, 1),
+    "iteration": (2, 2, 0),
+    "rebuild": (2, 3, 1),
+    "temporary": (0, 0, 0),
+}
+
+
 def expected(machine, path, ids):
     writes = [i for i, op in enumerate(path, 1) if op.startswith(("init ", "set "))]
     numbers = {0: 0, **dict(zip(writes, ids, strict=True))}
@@ -144,20 +161,48 @@ class CompilerTests(unittest.TestCase):
             invoke(cls.tmp, "check", HERE / "probe.kova", f"--opt={opt}", f"--emit-cbpir={output}")
             cls.modules[opt] = Module(output.read_bytes())
 
+    def check_guards(self, module, name, visited):
+        pod = module.pods[name]
+        sites = {i: kind for i, ins in enumerate(pod.inst)
+                 if (kind := module.guard_kind(pod, ins))}
+        kinds = list(sites.values())
+        counts = tuple(kinds.count(k) for k in ("whole", "field", "rollback"))
+        self.assertEqual(counts, GUARD_COUNTS[name], name)
+        annotated = {i for i, ins in enumerate(pod.inst) if ins.op == 19 and ins.flags & AUX}
+        self.assertEqual(annotated, set(sites), f"{name} drop.obligation metadata")
+        self.assertEqual({i for fn, i in visited if fn == name}, set(sites), name)
+
     def test_structured(self):
+        self.assertEqual(set(GUARD_COUNTS), {name for name, *_ in CASES} | {"consume"})
         for opt, module in self.modules.items():
-            seen = {}
+            seen = set()
             for name, inputs, actions, ids in CASES:
                 with self.subTest(opt=opt, function=name, inputs=inputs):
                     run = Structured(module, name, **inputs)
                     run.run()
-                    seen.setdefault(name, set()).update(run.guards)
+                    seen.update(run.guards)
                     self.assertEqual(run.exit, "return" if actions[-1].startswith("give ") else actions[-1])
                     self.assertEqual(run.edges, expected(self.machine, actions, ids))
-            for name, visited in seen.items():
-                guards = {i for i, ins in enumerate(module.pods[name].inst)
-                          if ins.op == 19 and ins.flags & AUX}
-                self.assertEqual(visited, guards, (opt, name))
+            for name in GUARD_COUNTS:
+                with self.subTest(opt=opt, function=name):
+                    self.check_guards(module, name, seen)
+
+    def test_missing_guard_metadata(self):
+        for opt, module in self.modules.items():
+            with self.subTest(opt=opt):
+                blob = bytearray((self.tmp / f"probe{opt}.cbpir").read_bytes())
+                pod = module.pods["normal"]
+                i = next(i for i, ins in enumerate(pod.inst) if module.guard_kind(pod, ins) == "field")
+                self.assertTrue(pod.inst[i].flags & AUX)
+                struct.pack_into("<H", blob, pod.offset + 32*i + 2, pod.inst[i].flags & ~AUX)
+                mutated = Module(blob)
+                original, run = Structured(module, "normal"), Structured(mutated, "normal")
+                original.run()
+                run.run()
+                self.assertEqual((run.exit, run.edges, run.guards),
+                                 (original.exit, original.edges, original.guards))
+                with self.assertRaisesRegex(AssertionError, "drop.obligation metadata"):
+                    self.check_guards(mutated, "normal", run.guards)
 
     def test_frame(self):
         paths = [

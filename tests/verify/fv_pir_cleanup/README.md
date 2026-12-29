@@ -50,8 +50,11 @@ The suite compiles `probe.kova` with `KOVA_CLEANUP_VERIFY=1` at optimization
 levels 0 and 2. At each level it compares 14 structured paths and four frame
 paths against constrained replays of the same Z3 model. Literal item IDs bind
 generation tokens to concrete payloads. The reader executes block roots,
-nested expressions, registrations, branches, and resolved calls. It checks
-guard coverage across the input cases for each structured probe.
+nested expressions, registrations, branches, and resolved calls. For each
+probe, guard conditions identify the sites independently of AUX. The suite
+checks their counts against the source obligations, compares their IDs with
+the annotated branches and requires coverage across inputs. Removing AUX
+must fail this comparison even when all destructor effects are unchanged.
 
 The split-frame interpreter follows the emitted init, resume and destroy
 functions with successful allocation, a null context and output pointer, and

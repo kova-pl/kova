@@ -78,6 +78,19 @@ class Module:
             require(name not in self.pods and entry < nb, name)
             self.pods[name] = Pod(entry, flags, blocks[b:b+nb], inst[i:i+ni], offsets[9] + 32*i)
 
+    def guard_kind(self, pod, ins):
+        """Identify probe guard branches from their condition, ignoring AUX."""
+        if ins.op != 19 or pod.inst[ins.a].op != 50:
+            return None
+        name = self.sym[pod.inst[ins.a].a]
+        if name.startswith("$df_agg_"):
+            return "rollback"
+        if name.startswith("$df_f_"):
+            return "field"
+        if name.startswith("$df_"):
+            return "whole"
+        return None
+
     def args(self, ins):
         args = self.extra[ins.a:ins.a + ins.b]
         require(len(args) == ins.b, f"truncated operands {ins}")
@@ -98,6 +111,7 @@ class Exit(Exception):
 class Structured:
     def __init__(self, module, name, **params):
         self.module = module
+        self.name = name
         self.pod = module.pods[name]
         self.env = params
         self.edges = []
@@ -161,6 +175,7 @@ class Structured:
                 # Check the receiving pod really consumes this generation.
                 receiver = Structured(self.module, name, x=item)
                 receiver.run()
+                self.guards.update(receiver.guards)
                 require(receiver.edges == [("drop", item.place, item.number)], receiver.edges)
         elif name == "marker":
             self.edges.append(("defer", "", 0))
@@ -217,9 +232,9 @@ class Structured:
         elif op == 101:  # BRANCH_HINT
             return self.value(a)
         elif op == 19:  # BRANCH, including drop.obligation
-            if ins.flags & AUX:
-                require(self.pod.inst[a].op == 50 and c == NONE, ins)
-                self.guards.add(i)
+            if self.module.guard_kind(self.pod, ins):
+                require(c == NONE, ins)
+                self.guards.add((self.name, i))
             return self.block(b if self.value(a) else c)
         elif op == 54:  # WHILE
             vtag, cond, btag, body = self.module.args(ins)
