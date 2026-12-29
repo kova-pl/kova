@@ -24,6 +24,26 @@ typedef struct keel_sl_sync_wait {
     struct keel_cancel_state* saved_cancel;
 } keel_sl_sync_wait_t;
 
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_task_ctx_t* owner;
+    uint64_t state[46]; /* SlWaitState, checked before registration */
+    uint64_t deadline_ns;
+    int32_t* out;
+    int64_t* wide_out;
+    void* extra_ptr;
+    void* sf_flight;
+    void** token_out;
+    int64_t* value_out;
+    bool* shared_out;
+    int64_t scope_handle;
+    int32_t phase;
+    uint32_t kind;
+    bool armed;
+    bool draining;
+    bool uninterruptible;
+} sl_waitop_frame_t;
+
 /* Unified TaskLocalCtx: embedded inside sl_task_platform_t for scheduled tasks,
  * or stack-allocated inside keel_sl_block_on_frame for sync dual-entry callers.
  * Travels with the task across carrier worker migrations via one TLS pointer swap. */
@@ -56,6 +76,7 @@ struct keel_task_ctx {
     /* Unified non-blocking park state. */
     keel_wait_op_t            wait_op;            /*      reusable wait_op (with sl_wait_ops / block_on waker) */
     keel_carrier_wait_node_t  wait_node;          /*      reusable intrusive wait node */
+    sl_waitop_frame_t         single_wait;
     uint32_t                  park_kind;          /*      keel_sl_park_kind_t */
     uint32_t                  draining_frames;    /*      active managed defer frame count */
     uint32_t                  cleanup_depth;      /*      nested cleanup shield depth */
@@ -258,5 +279,7 @@ struct keel_task_ctx {
 #if !defined(KEEL_WASM_MINIMAL)
 void kova_record_task_thread(void);
 void kova_record_sl_steal(void);
+void kova_sl_record_ready(void);
+void kova_sl_ctx_wait_drain(keel_task_ctx_t* ctx);
 void keel_async_slab_read_stats(keel_sl_stats_t* stats);
 #endif

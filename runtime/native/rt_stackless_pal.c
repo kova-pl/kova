@@ -379,6 +379,17 @@ void kova_sl_task_free(sl_task_view_t* view) {
  * (including cooperative destruction) and restore before parking or exit. */
 static _Atomic uint64_t sl_starts, thread_starts, sl_steals, ready_hits;
 
+void kova_sl_record_ready(void) {
+    atomic_fetch_add_explicit(&ready_hits, 1, memory_order_relaxed);
+}
+
+void* kova_sl_channel_storage(void* op, void* node, size_t bytes) {
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    if (!ctx || op != &ctx->wait_op || node != &ctx->wait_node || ctx->single_wait.owner ||
+        bytes > sizeof(ctx->single_wait.state)) return NULL;
+    return ctx->single_wait.state;
+}
+
 void kova_record_sl_steal(void) {
     atomic_fetch_add_explicit(&sl_steals, 1, memory_order_relaxed);
 }
