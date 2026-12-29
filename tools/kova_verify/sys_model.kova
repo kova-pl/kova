@@ -44,6 +44,18 @@ pub fn field(a: JsonArena, obj: i64, i: i64) -> String {
     return a.edge_keys.as_slice()[a.child_start.index_get(obj) + i] + ""
 }
 
+fn reject_unknown(a: JsonArena, node: i64, allowed: []String) -> Result[void, String] {
+    for i in 0..j_len(a, node) {
+        let key = field(a, node, i)
+        let mut known = false
+        for k in 0..allowed.len() {
+            if allowed[k] == key { known = true; break }
+        }
+        if !known { return Err("unsupported field " + key) }
+    }
+    return Ok(void)
+}
+
 fn identifier(s: String) -> bool {
     if s.len() == 0 { return false }
     for i in 0..s.len() {
@@ -101,11 +113,20 @@ fn validate_expr(a: JsonArena, vars: i64, node: i64, assignment: bool) -> Result
 }
 
 pub fn location(a: JsonArena, node: i64) -> Location {
+    if j_kind(a, j_get(a, node, "file")) != J_STR || j_kind(a, j_get(a, node, "line")) != J_INT ||
+        j_kind(a, j_get(a, node, "col")) != J_INT {
+        return Location { file: "", line: 0, col: 0 }
+    }
     return Location { file: j_get_str(a, node, "file"), line: j_get_int(a, node, "line"), col: j_get_int(a, node, "col") }
 }
 
 fn resolve(a: JsonArena, node: i64, analysis: JsonArena) -> Result[Location, String] {
     let symbol = j_get_str(a, node, "symbol")
+    if j_get(a, node, "symbol") >= 0 {
+        if j_kind(a, j_get(a, node, "symbol")) != J_STR || symbol == "" || j_get(a, node, "source") >= 0 {
+            return Err("expected either a qualified symbol or an explicit source")
+        }
+    }
     let mut span = location(a, j_get(a, node, "source"))
     if symbol != "" {
         let functions = j_get(analysis, analysis.root, "functions")
@@ -130,8 +151,14 @@ fn add_rules(a: JsonArena, root: i64, vars: i64, analysis: JsonArena, kind: Stri
     if j_kind(a, items) != J_ARR || (kind == "actions" && j_len(a, items) == 0) { return Err("invalid " + kind) }
     for i in 0..j_len(a, items) {
         let node = j_at(a, items, i)
+        if j_kind(a, node) != J_OBJ { return Err("expected object in " + kind) }
+        if kind == "actions" {
+            reject_unknown(a, node, ["name", "guard", "set", "fair", "source", "symbol"])?
+        } else {
+            reject_unknown(a, node, ["name", "predicate", "source", "symbol"])?
+        }
         let name = j_get_str(a, node, "name")
-        if !identifier(name) { return Err("invalid " + kind + " name") }
+        if j_kind(a, j_get(a, node, "name")) != J_STR || !identifier(name) { return Err("invalid " + kind + " name") }
         for k in 0..rules.len() {
             if rules.as_slice()[k].name == name { return Err("duplicate rule " + name) }
         }
@@ -172,8 +199,9 @@ pub fn load_model(path: String, analysis_path: String) -> Result[SystemModel, St
     let embedded = j_get_str(a, a.root, "schema") == "keel.analysis.v1"
     let root = if embedded { j_get(a, a.root, "system_model") } else { a.root }
     if j_get_str(a, root, "schema") != "kova.system.v1" { return Err("expected kova.system.v1 descriptor") }
+    reject_unknown(a, root, ["schema", "name", "variables", "init", "actions", "invariants", "deadlock", "liveness", "cover"])?
     let name = j_get_str(a, root, "name")
-    if !identifier(name) { return Err("invalid system name") }
+    if j_kind(a, j_get(a, root, "name")) != J_STR || !identifier(name) { return Err("invalid system name") }
     let mut metadata = "{}"
     if embedded { metadata = raw + "" }
     if analysis_path != "" {
