@@ -53,7 +53,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
     CBPIR_OP_INVOKE, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
     CBPIR_OP_NEG, CBPIR_OP_NEW, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_ORELSE,
-    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET,
+    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT,
     CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
     CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB,
     CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
@@ -1369,7 +1369,7 @@ pub fn h2c_emit_set_bool_sym(mut ctx: H2cCtx, mut pb: PodBuilder, sym: u32, val:
     let _ = ctx.pool.push_extra(sym)?
     let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
     let _ = ctx.pool.push_extra(cinst)?
-    let sid = pb.emit_stmt(CBPIR_OP_SET, 0, ctx.void_tid, estart, 4, 0, span)
+    let sid = pb.emit_set(ctx.pool, ctx.void_tid, estart, 4, span)
     return Ok((sid, pb))
 }
 
@@ -2620,6 +2620,9 @@ fn h2c_slice_pointer(ctx: H2cCtx, pb: PodBuilder, id: u32) -> bool {
     if id == HIR_NONE { return false }
     let ptr_expr = ctx.hir.exprs.index_get(hir_i64(id))
     if ptr_expr.kind == HIR_EXPR_LOCAL {
+        if let Some(sym) = pb.local_syms.get(hir_i64(ptr_expr.data0)) {
+            if pb.address_aliases.contains(sym) { return true }
+        }
         for i in 0..pb.slice_ptr_locals.len() {
             if pb.slice_ptr_locals.index_get(i) == ptr_expr.data0 { return true }
         }
@@ -2750,7 +2753,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
                     let _ = ctx.pool.push_extra(field)?
                     let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
                     let _ = ctx.pool.push_extra(value.0)?
-                    stmt_insts.push(pb.emit_stmt(CBPIR_OP_SET, 0, ctx.void_tid, start, 4, 0, st.span))
+                    stmt_insts.push(pb.emit_set(ctx.pool, ctx.void_tid, start, 4, st.span))
                     if let Some(flag) = pb.drop_field_flag_syms.get(h2c_field_df_key(st.data2, fi)) {
                         let arm = h2c_emit_set_bool_sym(mut ctx, pb, flag, true, st.span)?
                         stmt_insts.push(arm.0)
@@ -3071,8 +3074,12 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, lsym, init_id, bind_ty, st.span)
         stmt_insts.push(sid)
         if ctx.hir.pool.type_row(st.type_id).kind == HIR_TY_PTR_MUT &&
-           !ctx.hir.locals.index_get(hir_i64(st.data2)).is_mut && h2c_slice_pointer(ctx, pb, st.data1) {
-            pb.slice_ptr_locals.push(st.data2)
+           h2c_slice_pointer(ctx, pb, st.data1) {
+            if ctx.hir.locals.index_get(hir_i64(st.data2)).is_mut {
+                let _ = pb.address_aliases.insert(lsym, init_id)
+            } else {
+                pb.slice_ptr_locals.push(st.data2)
+            }
         }
         pb = h2c_register_local_drop(mut ctx, pb, st.data2, lsym, st.type_id, bind_ty, st.span, stmt_insts, block_cleanups)?
         return Ok(pb)
@@ -3158,7 +3165,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             let _ = ctx.pool.push_extra(place_val)?
             let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
             let _ = ctx.pool.push_extra(rhs_id)?
-            let sid = pb.emit_stmt(CBPIR_OP_SET, 0, ctx.void_tid, estart, 4, 0, st.span)
+            let sid = pb.emit_set(ctx.pool, ctx.void_tid, estart, 4, st.span)
             stmt_insts.push(sid)
             for i in 0..rearm.len() {
                 let sr = h2c_emit_set_bool_sym(mut ctx, pb, rearm.index_get(i), true, st.span)?
@@ -3256,6 +3263,8 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         return Ok(pb)
     }
 
+    // A back edge may carry an address assigned later in the loop.
+    if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR { pb.address_aliases.clear() }
     if st.kind == HIR_STMT_WHILE {
         if (st.flags & AST_FLAG_LET_FORM) != 0 && st.data2 != HIR_NONE && hir_i64(st.data2) < ctx.hir.pats.len() {
             // `while let pat = scrut { body }` -> `while true { match scrut { pat => body, _ => break } }`
