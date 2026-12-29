@@ -1,0 +1,77 @@
+// Offsets within the active chunk. The extent includes alignment padding.
+package fv_region
+
+@requires(used >= 0 && used <= budget && need >= 0)
+@ensures(result >= used && result <= budget)
+@ensures(need > budget - used || result - used == need)
+@ensures(need <= budget - used || result == used)
+pub fn arena_bump(used: i64, budget: i64, need: i64) -> i64 {
+    if need > budget - used { return used }
+    return used + need
+}
+
+// Slow path. Check the padded request, then charge the chunk against the
+// remaining budget. A reused chunk is already included in reserved <= limit.
+// Applying arena_bump with budget = activated + size bounds total bytes used.
+@requires(size >= 0 && pad >= 0 && pad <= size && bytes >= 0 && bytes <= size - pad)
+@ensures(result >= bytes && result <= size)
+pub fn padded_need(size: i64, pad: i64, bytes: i64) -> i64 {
+    return pad + bytes
+}
+
+@requires(used >= 0 && used <= activated && activated <= limit)
+@requires(size >= 0 && size <= limit - activated)
+@ensures(result >= used && result - used >= size && result <= limit)
+pub fn arena_activate(used: i64, activated: i64, limit: i64, size: i64) -> i64 {
+    return activated + size
+}
+
+// FixedBufferAllocator after layout validation. A checked_add failure also
+// exceeds the (at most 512 byte) capacity. Reject without advancing used.
+@requires(used >= 0 && used <= capacity && capacity <= 512)
+@requires(start >= used && size >= 0)
+@ensures(result >= used && result <= capacity)
+@ensures(start > capacity || size > capacity - start || result == start + size)
+@ensures((start <= capacity && size <= capacity - start) || result == used)
+pub fn buffer_alloc(used: i64, capacity: i64, start: i64, size: i64) -> i64 {
+    if size > 9223372036854775807 - start { return used }
+    let end = start + size
+    if end > capacity { return used }
+    return end
+}
+
+// Specification extension for a saved cursor in the same epoch. Neither
+// FixedBufferAllocator nor ScopeArena currently exposes a public rewind.
+@requires(used >= 0 && used <= budget)
+@ensures(result >= 0 && result <= used && result <= budget)
+@ensures(mark < 0 || mark > used || result == mark)
+@ensures((mark >= 0 && mark <= used) || result == used)
+pub fn rewind(used: i64, budget: i64, mark: i64) -> i64 {
+    if mark < 0 || mark > used { return used }
+    return mark
+}
+
+@requires(used >= 0 && used <= budget && need >= 0)
+@ensures(result == used)
+pub fn mark_round_trip(used: i64, budget: i64, need: i64) -> i64 {
+    let mark = used
+    let after = arena_bump(used, budget, need)
+    return rewind(after, budget, mark)
+}
+
+pub struct Epoch {
+    pub used: i64,
+    pub generation: u64
+}
+
+// Successful same-thread reset. tls_next is the last issued id or the
+// base of a fresh block. The native allocator traps on exhaustion.
+// Cross-thread issuance promises uniqueness only, not numeric order.
+@requires(used >= 0 && used <= budget && generation > 0)
+@requires(cursor >= generation && cursor < 18446744073709551615)
+@ensures(result.used == 0 && result.used <= budget && result.generation > generation)
+pub fn arena_reset(used: i64, budget: i64, generation: u64, cursor: u64) -> Epoch {
+    let completed = 0
+    let offset = 0
+    return Epoch { used: completed + offset, generation: cursor + 1 }
+}
