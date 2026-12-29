@@ -1,0 +1,74 @@
+package vtn_tpc.disposal
+
+import std.task.{ShardConfig, ShardGroup, ShardRejected, ShardSendErr}
+import std.sync.{Channel}
+
+// A unique capture consumes its only ticket when the callable is dropped.
+@unique
+struct Ticket {
+    owner: i64,
+    marks: Channel[i64],
+}
+
+impl Drop for Ticket {
+    fn drop(move self) {
+        assert_eq(ShardGroup.current_id(), self.owner)
+        assert_eq(self.marks.try_recv() ?? 0, 1)
+    }
+}
+
+fn exercise(cancel: bool) {
+    let Some(group) = ShardGroup.start(ShardConfig { shards: 1, capacity: 1, strict_affinity: false }) else {
+        assert(false)
+        return
+    }
+    let entered = Channel[i64].new(1)
+    let release = Channel[i64].new(1)
+    let ran = Channel[i64].new(1)
+    defer ran.destroy()
+    let accepted = Channel[i64].new(1)
+    let rejected = Channel[i64].new(1)
+    defer entered.destroy()
+    defer release.destroy()
+    defer accepted.destroy()
+    defer rejected.destroy()
+    assert(accepted.send(1).is_ok())
+    assert(rejected.send(1).is_ok())
+    assert(group.submit_to(0, move || {
+        assert(entered.send(1).is_ok())
+        while release.try_recv().is_none() {}
+    }).is_ok())
+    assert(entered.recv().is_ok())
+    let first = Ticket { owner: 0, marks: accepted }
+    assert(group.submit_to(0, move || {
+        assert(!cancel)
+        assert_eq(first.owner, 0)
+        assert(ran.send(1).is_ok())
+    }).is_ok())
+    let second = Ticket { owner: -1, marks: rejected }
+    let full = group.submit_to(0, move || { assert_eq(second.owner, -1) })
+    match move full {
+        Err(move failure) => {
+            let ShardRejected { reason: reason, message: message } = move failure
+            match reason {
+                ShardSendErr.Full => {},
+                _ => assert(false),
+            }
+            let retry = message.into_job()
+            retry()
+        },
+        Ok(_) => assert(false),
+    }
+    if cancel { group.cancel_pending() } else { group.shutdown() }
+    assert(release.send(1).is_ok())
+    assert(group.join())
+    assert_eq(ran.try_recv() ?? 0, if cancel { 0 } else { 1 })
+    assert(accepted.try_recv().is_none())
+    assert(rejected.try_recv().is_none())
+}
+
+fn main() -> i64 {
+    exercise(false)
+    exercise(true)
+    return 0
+}

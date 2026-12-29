@@ -14,11 +14,12 @@ def main(build):
     env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
                KOVA_RT_LIB=str(build / "libkova_rt.a"), KOVA_CGU_JOBS="2")
     with tempfile.TemporaryDirectory(prefix="vtn-tpc-") as tmp:
-        exe = Path(tmp) / "owner"
-        subprocess.run([compiler, "build", HERE / "owner.kova", "--coro-mode=stackless",
-                        "--verify-llvm", "--opt=2", "-o", exe],
-                       check=True, timeout=240, cwd=ROOT, env=env)
-        subprocess.run([exe], check=True, timeout=240, cwd=ROOT, env=env)
+        for source in (HERE / "owner.kova", HERE / "disposal/main.kova"):
+            exe = Path(tmp) / source.stem
+            subprocess.run([compiler, "build", source, "--coro-mode=stackless",
+                            "--verify-llvm", "--opt=2", "-o", exe],
+                           check=True, timeout=240, cwd=ROOT, env=env)
+            subprocess.run([exe], check=True, timeout=240, cwd=ROOT, env=env)
     for case in ("reject", "reject_job"):
         result = subprocess.run([compiler, "check", HERE / case / "local.kova"],
                                 capture_output=True, text=True, timeout=240, cwd=ROOT, env=env)
