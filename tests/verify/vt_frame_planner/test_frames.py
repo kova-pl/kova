@@ -1,5 +1,6 @@
 """End-to-end tests for stackless coroutine activation storage."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -14,9 +15,9 @@ ROOT = HERE.parents[2]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build-mac-rel/kova")).resolve()
 
 
-def run(*args):
+def run(*args, **env):
     result = subprocess.run(
-        args, cwd=ROOT, env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_CGU_JOBS="2"),
+        args, cwd=ROOT, env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_CGU_JOBS="2", **env),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=240,
     )
     if result.returncode:
@@ -97,6 +98,34 @@ class FrameTests(unittest.TestCase):
         self.assertIn('__recursive$sl_init"(', resume)
         self.assertNotIn("__recursive$sl_init_in_place", resume)
         self.assertGreater(self.frame_size("recursive"), 0)
+
+
+class LayoutTests(unittest.TestCase):
+    def test_shared_type_graph(self):
+        lines = ["package vt_dag", 'extern "C" fn keel_coro_yield()', "struct S0 {}"]
+        for i in range(1, 25):
+            lines.append(f"struct S{i} {{ a: S{i-1}, b: S{i-1} }}")
+        lines.extend([
+            '@export("hold")',
+            "pub fn hold(value: S24) -> i64 {",
+            "    unsafe { keel_coro_yield() }",
+            "    return 7",
+            "}",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "dag.kova"
+            source.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            llvm = source.with_suffix(".ll")
+            timings = json.loads(run(
+                KOVA, "build", source, "--coro-mode=stackless", "--opt=0", "--shared",
+                "--emit-llvm", "--verify-llvm", "--timings", "--json", "-o", llvm,
+                KOVA_NO_CACHE="1",
+            ))
+            self.assertRegex(llvm.read_text(encoding="utf-8"), r'"struct\.hold\$Frame" = type .*%struct\.S24')
+        # Measure from the start of compilation through verified LLVM
+        # emission. Driver startup includes hashing the compiler executable.
+        start = min(span["ts_us"] for span in timings["spans"])
+        self.assertLess(timings["total_wall_us"] - start, 1_000_000)
 
 
 class CleanupTests(unittest.TestCase):

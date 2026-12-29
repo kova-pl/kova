@@ -10,6 +10,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_ISIZE, CBPIR_TY_USIZE, CbpirField, CbpirInternPool,
 }
 import stage1.pir.pir_coro_liveness.{CoroLive}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 
 pub fn cleanup_word_count(sites: i64) -> i64 {
@@ -35,8 +36,24 @@ fn shape(size: i64, alignment: u32, exact: bool) -> StorageShape {
     return StorageShape { bytes: size, alignment: alignment, exact: exact }
 }
 
-pub fn storage_shape(pool: CbpirInternPool, tid: u32, depth: i64) -> StorageShape {
-    if tid == CBPIR_NONE || depth > 48 { return shape(-1, 1, false) }
+// Only payload types are cached. The frame itself changes during planning.
+// Install the conservative result before descending so a by-value cycle
+// immediately returns an unknown size and cannot qualify for reuse by size.
+pub fn storage_shape(pool: CbpirInternPool, shapes: DomainMap[u32, StorageShape],
+                     tid: u32, depth: i64) -> StorageShape {
+    if tid == CBPIR_NONE || builtin.to[i64](tid) >= pool.types.len() { return shape(-1, 1, false) }
+    if let Some(cached) = shapes.get(tid) { return cached }
+    let align = pool.types.index_get(builtin.to[i64](tid)).align
+    let unknown = shape(-1, if align > 0 { align } else { 1 }, false)
+    if depth > 48 { return unknown }
+    let _ = shapes.insert(tid, unknown)
+    let result = compute_shape(pool, shapes, tid, depth)
+    let _ = shapes.insert(tid, result)
+    return result
+}
+
+fn compute_shape(pool: CbpirInternPool, shapes: DomainMap[u32, StorageShape],
+                 tid: u32, depth: i64) -> StorageShape {
     let t = pool.types.index_get(builtin.to[i64](tid))
     let k = t.kind
     if k == CBPIR_TY_I8 || k == CBPIR_TY_U8 || k == CBPIR_TY_BOOL { return shape(1, 1, true) }
@@ -52,11 +69,11 @@ pub fn storage_shape(pool: CbpirInternPool, tid: u32, depth: i64) -> StorageShap
     if k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES { return shape(24, 8, false) }
     if k == CBPIR_TY_OPT && t.tag_bits >= 1 && t.tag_bits <= 5 {
         // Niche options such as Option[Ordering] need no separate tag.
-        let inner = storage_shape(pool, t.first, depth + 1)
+        let inner = storage_shape(pool, shapes, t.first, depth + 1)
         return shape(inner.bytes, inner.alignment, false)
     }
     if k == CBPIR_TY_ARRAY {
-        let elem = storage_shape(pool, t.first, depth + 1)
+        let elem = storage_shape(pool, shapes, t.first, depth + 1)
         if elem.bytes < 0 || builtin.to[i64](t.second) >= pool.consts.len() {
             return shape(-1, elem.alignment, false)
         }
@@ -79,7 +96,7 @@ pub fn storage_shape(pool: CbpirInternPool, tid: u32, depth: i64) -> StorageShap
     let mut bytes: i64 = 0
     for i in 0..builtin.to[i64](t.extra_len) {
         let f = pool.fields.index_get(builtin.to[i64](t.extra_start) + i)
-        let item = storage_shape(pool, f.type_id, depth + 1)
+        let item = storage_shape(pool, shapes, f.type_id, depth + 1)
         let a = if item.alignment > f.align { item.alignment } else { f.align }
         if a > alignment { alignment = a }
         if bytes < 0 || item.bytes < 0 || item.bytes > 0x7fffffff { bytes = -1 }
@@ -113,7 +130,7 @@ const SCRATCH_TOTAL_BYTES: i64 = 8192
 // Greedy coloring over logical binding/SSA indices. Each linked list contains
 // all occupants of a color, not just the most recently assigned one.
 pub fn color_frame(pool: CbpirInternPool, frame: u32, first: u32, live: CoroLive,
-                   physical: DomainVec[u32]) {
+                   physical: DomainVec[u32], shapes: DomainMap[u32, StorageShape]) {
     let mut ty = pool.types.index_get(builtin.to[i64](frame))
     let base = builtin.to[i64](ty.extra_start + first)
     let n = live.persistent.len()
@@ -128,7 +145,7 @@ pub fn color_frame(pool: CbpirInternPool, frame: u32, first: u32, live: CoroLive
         let transient = !live.persistent.index_get(i)
         if transient && !live.resume_read.index_get(i) && !live.destroy_read.index_get(i) { continue }
         let f = pool.fields.index_get(base + i)
-        let item = storage_shape(pool, f.type_id, 0)
+        let item = storage_shape(pool, shapes, f.type_id, 0)
         if transient && item.bytes > 0 && item.bytes <= SCRATCH_SLOT_BYTES && item.alignment <= 16 {
             let cost = ((item.bytes + 15) / 16) * 16
             if cost <= remaining {
