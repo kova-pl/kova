@@ -57,13 +57,26 @@ class ProbeStackLoopTests(unittest.TestCase):
                            "--emit-llvm", "-O0", *flags)
 
     def test_targets(self):
+        checked = 0
         for target in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
                        "x86_64-apple-macosx", "arm64-apple-macosx",
                        "x86_64-pc-windows-msvc", "wasm32-unknown-unknown", "wasm64-unknown-unknown"):
             with self.subTest(target=target):
-                ir = self.emit("--target=" + target)
+                result = subprocess.run(
+                    (KOVA, "check", self.src, "--backend=llvm", "--verify-llvm",
+                     "--emit-llvm", "-O0", "--target=" + target),
+                    cwd=self.root, capture_output=True, encoding="utf-8", timeout=240,
+                    env=dict(os.environ, KOVA_NO_CACHE="1", KOVA_NO_DAEMON="1",
+                             KOVA_GLOBAL_CACHE_DIR=str(self.root / "cache")),
+                )
+                if result.returncode != 0 and "No available targets are compatible with triple" in result.stderr:
+                    self.skipTest(f"LLVM SDK does not include target {target}")
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout[-2000:])
+                ir = result.stdout
                 self.assertIn("alloca [16384 x i8]", ir)
                 self.assertEqual(PROBE in ir, "linux" in target or "apple" in target)
+                checked += 1
+        self.assertGreaterEqual(checked, 4)
 
     def test_backedges(self):
         ir = self.emit()
