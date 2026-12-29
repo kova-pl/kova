@@ -78,6 +78,13 @@ class Dependencies(unittest.TestCase):
         self.package("app", 'invalid_key: "oops"')
         self.kova("test", "check.kova", error="unknown field `invalid_key`")
 
+    def test_source_named_mod(self):
+        self.write("app/mod.kova", "// Mod { }\n\n/* Workspace { } */\npackage app\n"
+                   "struct Model { value: i64 }\nstruct WorkspaceState { model: Model }\n"
+                   'pub fn label() -> String { return "Mod and Workspace" }\n@test\n'
+                   'fn test_source() -> void { assert(label() == "Mod and Workspace") }')
+        self.kova("test", "mod.kova")
+
     def test_standalone_fingerprint(self):
         legacy = "fingerprint: 0x0123456789abcdef, "
         self.package("app", legacy + "deps: .{}")
