@@ -74,6 +74,9 @@ MUTANTS = {
     },
     "cmap": {
         "map_late_rehash": lambda used, cap, result: used + 1 == result == cap - cap // 4,
+        "rebuild_overwrites_collision": lambda first, second, cap, result, **fields:
+            fields["slots.len"] == cap == 16 and first != second
+            and (first & (cap - 1)) == (second & (cap - 1)) and result == 1,
         "map_uncounts_tombstone": lambda length, used, cap, result:
             1 < length <= used < cap - cap // 4 and result == used - 1,
         # A non-empty starting bucket already reproduces the stalled step.
