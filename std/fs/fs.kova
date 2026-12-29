@@ -9,6 +9,8 @@ import std.collections.{Vec}
 import std.fs.capability.{DirEntry, FileKind, FsErr, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
+import std.internal.allocation.{malloc, free}
+import std.mem.buffer.{buffer_slice}
 import std.internal.fd.{park_retry}
 import std.internal.io_manifest.{
     io_manifest_check_write_fence,
@@ -558,18 +560,35 @@ impl File {
         // Match the maximum single native transfer size.
         let capacity = file_read_capacity(max)
         let mut buffer = Bytes.try_with_capacity(capacity) catch { return Err(FsErr.Other) }
-        let empty: [5]usize = [0, 0, 0, 0, 0]
-        let words = empty[..]
-        let raw = buffer.runtime_handle()
-        let bytes_handle = if raw != 0 { raw } else { builtin.lossy_to[i64](builtin.addr(words.as_ptr())) }
+        // Bytes' uninitialized handle is restricted to audited storage providers.
+        // Reserve the result before advancing the cursor, but only touch the
+        // returned prefix. The runtime borrows this descriptor until completion.
+        let data = if capacity == 0 { 0 } else { unsafe { malloc(capacity) } }
+        if data == 0 && capacity > 0 {
+            buffer.drop()
+            return Err(FsErr.Other)
+        }
+        defer unsafe { free(data) }
+        let header: [5]usize = [builtin.lossy_to[usize](data), 0, builtin.lossy_to[usize](capacity), 0, 0]
+        let words = header[..]
         let count = unsafe {
-            keel_fs_stream_read(self.handle.raw(), offset, capacity, bytes_handle)
+            keel_fs_stream_read(self.handle.raw(), offset, capacity, builtin.lossy_to[i64](builtin.addr(words.as_ptr())))
         }
         if count < 0 {
             buffer.drop()
             return Err(fs_error(-count))
         }
-        buffer.set_len(count)
+        if count > capacity {
+            buffer.drop()
+            return Err(FsErr.Other)
+        }
+        if count > 0 {
+            let [..prefix] = buffer_slice[u8](data, count)
+            buffer.append(prefix) catch {
+                buffer.drop()
+                return Err(FsErr.Other)
+            }
+        }
         return Ok(buffer)
     }
 
