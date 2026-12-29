@@ -32,3 +32,7 @@ class SyncTests(unittest.TestCase):
     def test_recursive_flight(self):
         from .retries import Flight
         verify(self, workload(Flight()))
+
+    def test_watch_snapshots(self):
+        from .watch import Watch
+        verify(self, workload(Watch()))

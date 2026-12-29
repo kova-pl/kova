@@ -59,3 +59,12 @@ must finish, either by sharing a retry or leading successive calls. Epoch
 numbers tag values. A new call may start before the old slot can be retired.
 The model projects away allocator indices and other keys. Controls release
 too few permits, retire a referenced entry or return an earlier epoch.
+
+## Watch
+
+At k=12 one sender publishes two tagged values and two readers poll
+`recv_if_changed`. Unchanged polls are omitted. The model splits each
+operation at the two cell accesses and retains the gate across both.
+Both readers must reach the latest version, with matching value and version
+even if a reader skips an intermediate update. Controls allow a send between
+the two reads or omit the version increment.
