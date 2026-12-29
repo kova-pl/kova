@@ -205,3 +205,34 @@ fn admission_concurrent_detach() {
     assert_eq(mgr.rejected(), 1)
     replacement.unregister()
 }
+
+@test("detaching a peer preserves the first provider's sample")
+fn admission_preserves_unchanged_sample() {
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let entered = Channel[i64].create(2)
+    defer entered.destroy()
+    let resume = Channel[i64].create(2)
+    defer resume.destroy()
+    let mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 2, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 2,
+    })
+    let source = PausedPressure { entered: entered, resume: resume, pending: 1 }
+    let Some(move first) = mgr.register_provider(source) else { assert(false); return }
+    let Some(move peer) = mgr.register_provider(PressureSource { pending: 3 }) else { assert(false); return }
+    let handle = mgr.handle()
+    assert(workers.spawn(move || {
+        let snapshot = handle.snapshot()
+        assert_eq(snapshot.provider_count, 1)
+        assert_eq(snapshot.reclaim_backlog, 1)
+    }).is_ok())
+    assert_eq(entered.recv() catch { 0 }, 1)
+    peer.unregister()
+    // Allow a duplicate callback to finish so it fails the assertion without hanging.
+    resume.send(1) catch { assert(false) }
+    resume.send(1) catch { assert(false) }
+    assert(workers.join(Deadline.none()))
+    entered.send(2) catch { assert(false) }
+    assert_eq(entered.recv() catch { 0 }, 2)
+    first.unregister()
+}
