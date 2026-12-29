@@ -20,6 +20,35 @@ enum Retryability { Permitted, Forbidden, Unknown }
 enum Judgement { Pass, DuplicateCommit, OutOfOrder, Indeterminate, Unknown, CancellationException }
 enum CheckState { Pass, Violated, Indeterminate, NotApplicable }
 
+fn operation_matches(actual: Operation, expected: Operation) -> bool {
+    return match (actual, expected) {
+        (Operation.Save, Operation.Save) => true,
+        (Operation.Charge, Operation.Charge) => true,
+        (Operation.Callback, Operation.Callback) => true,
+        _ => false,
+    }
+}
+
+fn trace_kind_matches(actual: TraceKind, expected: TraceKind) -> bool {
+    return match (actual, expected) {
+        (TraceKind.Attempt, TraceKind.Attempt) => true,
+        (TraceKind.Ack, TraceKind.Ack) => true,
+        (TraceKind.Commit, TraceKind.Commit) => true,
+        (TraceKind.Cleanup, TraceKind.Cleanup) => true,
+        _ => false,
+    }
+}
+
+fn check_state_matches(actual: CheckState, expected: CheckState) -> bool {
+    return match (actual, expected) {
+        (CheckState.Pass, CheckState.Pass) => true,
+        (CheckState.Violated, CheckState.Violated) => true,
+        (CheckState.Indeterminate, CheckState.Indeterminate) => true,
+        (CheckState.NotApplicable, CheckState.NotApplicable) => true,
+        _ => false,
+    }
+}
+
 struct TraceOp {
     kind: TraceKind,
     seq: i64,
@@ -111,18 +140,18 @@ fn cleanup_op(seq: i64, cause: i64, operation: Operation) -> TraceOp {
 
 fn is_operation(op: TraceOp, operation: Operation) -> bool {
     match op.operation {
-        Operation.Save => return operation == Operation.Save,
-        Operation.Charge => return operation == Operation.Charge,
-        Operation.Callback => return operation == Operation.Callback,
+        Operation.Save => return operation_matches(operation, Operation.Save),
+        Operation.Charge => return operation_matches(operation, Operation.Charge),
+        Operation.Callback => return operation_matches(operation, Operation.Callback),
     }
 }
 
 fn is_kind(op: TraceOp, kind: TraceKind) -> bool {
     match op.kind {
-        TraceKind.Attempt => return kind == TraceKind.Attempt,
-        TraceKind.Ack => return kind == TraceKind.Ack,
-        TraceKind.Commit => return kind == TraceKind.Commit,
-        TraceKind.Cleanup => return kind == TraceKind.Cleanup,
+        TraceKind.Attempt => return trace_kind_matches(kind, TraceKind.Attempt),
+        TraceKind.Ack => return trace_kind_matches(kind, TraceKind.Ack),
+        TraceKind.Commit => return trace_kind_matches(kind, TraceKind.Commit),
+        TraceKind.Cleanup => return trace_kind_matches(kind, TraceKind.Cleanup),
     }
 }
 
@@ -391,25 +420,25 @@ fn judge(ops: []TraceOp) -> Judgement {
     }
 
     let cancellation = cancellation_exception(ops)
-    if cancellation == CheckState.Indeterminate {
+    if check_state_matches(cancellation, CheckState.Indeterminate) {
         return Judgement.Indeterminate
     }
-    if cancellation == CheckState.Violated {
+    if check_state_matches(cancellation, CheckState.Violated) {
         return Judgement.OutOfOrder
     }
-    if cancellation == CheckState.Pass {
+    if check_state_matches(cancellation, CheckState.Pass) {
         return Judgement.CancellationException
     }
 
     let save_order = save_before_charge(ops)
     let callback_once = one_callback_at_most(ops)
-    if save_order == CheckState.Violated {
+    if check_state_matches(save_order, CheckState.Violated) {
         return Judgement.OutOfOrder
     }
-    if callback_once == CheckState.Violated {
+    if check_state_matches(callback_once, CheckState.Violated) {
         return Judgement.DuplicateCommit
     }
-    if save_order == CheckState.Indeterminate || callback_once == CheckState.Indeterminate {
+    if check_state_matches(save_order, CheckState.Indeterminate) || check_state_matches(callback_once, CheckState.Indeterminate) {
         return Judgement.Indeterminate
     }
     let charge_index = find_op(ops, TraceKind.Commit, Operation.Charge)
@@ -423,10 +452,10 @@ fn judge(ops: []TraceOp) -> Judgement {
     if has_unknown_commit_state(ops) {
         return Judgement.Unknown
     }
-    if commit_state_check(ops, TraceKind.Commit, Operation.Charge) == CheckState.Indeterminate {
+    if check_state_matches(commit_state_check(ops, TraceKind.Commit, Operation.Charge), CheckState.Indeterminate) {
         return Judgement.Indeterminate
     }
-    if commit_state_check(ops, TraceKind.Commit, Operation.Callback) != CheckState.Pass {
+    if !check_state_matches(commit_state_check(ops, TraceKind.Commit, Operation.Callback), CheckState.Pass) {
         return Judgement.Indeterminate
     }
     return Judgement.Pass

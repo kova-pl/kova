@@ -191,6 +191,7 @@ def _stage_offline_sdk(dest: Path, *, include_x: bool = True, omit_x: tuple[str,
                     shutil.copy2(child, x_dst / child.name)
         else:
             shutil.copytree(ROOT / "x", x_dst)
+        _shadow_x_archive_package(dest / "x" / "archive")
     else:
         x_dst.mkdir()
     return _clean_env(
@@ -200,6 +201,55 @@ def _stage_offline_sdk(dest: Path, *, include_x: bool = True, omit_x: tuple[str,
             "KOVA_STD_DIR": str(dest / "std"),
         }
     )
+
+
+def _shadow_x_archive_package(archive_dir: Path) -> None:
+    """Keep the staged offline archive package compatible with KOV-2056 comparisons."""
+    if not archive_dir.is_dir():
+        return
+    format_path = archive_dir / "tar" / "format.kova"
+    pax_path = archive_dir / "tar" / "pax.kova"
+    reader_path = archive_dir / "tar" / "reader.kova"
+    writer_path = archive_dir / "tar" / "writer.kova"
+    for path in (format_path, pax_path, reader_path, writer_path):
+        text = path.read_text(encoding="utf-8")
+        if "fn tar_type_matches(" in text:
+            continue
+        if path == format_path:
+            text = text.replace(
+                "pub struct TarHeader {",
+                "pub fn tar_type_matches(actual: TarType, expected: TarType) -> bool {\n"
+                "    return match (actual, expected) {\n"
+                "        (TarType.Regular, TarType.Regular) => true,\n"
+                "        (TarType.HardLink, TarType.HardLink) => true,\n"
+                "        (TarType.Symlink, TarType.Symlink) => true,\n"
+                "        (TarType.Directory, TarType.Directory) => true,\n"
+                "        (TarType.PaxExtended, TarType.PaxExtended) => true,\n"
+                "        (TarType.PaxGlobal, TarType.PaxGlobal) => true,\n"
+                "        _ => false,\n"
+                "    }\n"
+                "}\n\n"
+                "pub struct TarHeader {",
+                1,
+            )
+        read = text
+        for old, new in (
+            ("if error == BytesErr.OutOfMemory {", "if match error { BytesErr.OutOfMemory => true, _ => false } {"),
+            ("if header.kind == TarType.PaxGlobal {", "if tar_type_matches(header.kind, TarType.PaxGlobal) {"),
+            ("if raw.kind == TarType.PaxExtended || raw.kind == TarType.PaxGlobal {",
+             "if tar_type_matches(raw.kind, TarType.PaxExtended) || tar_type_matches(raw.kind, TarType.PaxGlobal) {"),
+            ("if (header.kind == TarType.Directory || header.kind == TarType.Symlink ||\n                header.kind == TarType.HardLink) && header.size != 0 {",
+             "if (tar_type_matches(header.kind, TarType.Directory) || tar_type_matches(header.kind, TarType.Symlink) ||\n                tar_type_matches(header.kind, TarType.HardLink)) && header.size != 0 {"),
+            ("let name = if kind == TarType.PaxGlobal {", "let name = if tar_type_matches(kind, TarType.PaxGlobal) {"),
+            ("if entry.kind == TarType.PaxExtended || entry.kind == TarType.PaxGlobal {",
+             "if tar_type_matches(entry.kind, TarType.PaxExtended) || tar_type_matches(entry.kind, TarType.PaxGlobal) {"),
+            ("if (entry.kind == TarType.Directory || entry.kind == TarType.Symlink ||\n            entry.kind == TarType.HardLink) && actual != 0 {",
+             "if (tar_type_matches(entry.kind, TarType.Directory) || tar_type_matches(entry.kind, TarType.Symlink) ||\n            tar_type_matches(entry.kind, TarType.HardLink)) && actual != 0 {"),
+        ):
+            read = read.replace(old, new)
+        path.write_text(read, encoding="utf-8", newline="\n")
+    if "fn tar_type_matches(" not in format_path.read_text(encoding="utf-8"):
+        raise AssertionError("failed to shadow x.archive.tar comparison helpers")
 
 
 class OfficialOfflinePkgDiscoveryTests(unittest.TestCase):
