@@ -1,0 +1,211 @@
+//! Option C finite system descriptors. Predicate and assignment nodes remain
+//! in the owned arena after validation. No input is interpreted as TLA+ text.
+package kova_verify
+
+import std.collections.{Vec}
+import std.fs.{OsFs, read_to_string, path_join}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder}
+import json_ast.{JsonArena, json_parse_doc, j_get, j_at, j_len, j_str, j_get_str, j_get_int, j_get_bool, j_kind, j_int, J_STR, J_INT, J_BOOL, J_ARR, J_OBJ, str_byte, str_has_suffix, str_sub}
+
+pub struct Location {
+    pub file: String,
+    pub line: i64,
+    pub col: i64,
+}
+
+pub struct Rule {
+    pub name: String,
+    pub kind: String,
+    pub source: Location,
+    pub predicate: i64,
+    pub updates: i64,
+    pub fair: bool,
+}
+
+pub struct SystemModel {
+    pub doc: JsonArena,
+    pub name: String,
+    pub variables: i64,
+    pub init: i64,
+    pub rules: Vec[Rule],
+    pub deadlock: bool,
+    pub input_sha256: String,
+    pub analysis_sha256: String,
+}
+
+pub fn quote(s: String) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_array()
+    b.elem_str(s)
+    b.end_array()
+    let text = b.finish()
+    return str_sub(text, 1, text.len() - 1)
+}
+
+pub fn field(a: JsonArena, obj: i64, i: i64) -> String {
+    return a.edge_keys.as_slice()[a.child_start.index_get(obj) + i] + ""
+}
+
+fn identifier(s: String) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = str_byte(s, i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if i == 0 || (c != 95 && (c < 48 || c > 57)) { return false }
+    }
+    return true
+}
+
+fn domain_ok(a: JsonArena, domain: i64) -> bool {
+    if j_kind(a, domain) == J_STR { return j_str(a, domain) == "bool" }
+    if j_kind(a, domain) != J_ARR || j_len(a, domain) == 0 { return false }
+    let kind = j_kind(a, j_at(a, domain, 0))
+    for i in 0..j_len(a, domain) {
+        let node = j_at(a, domain, i)
+        if j_kind(a, node) != kind { return false }
+        if kind == J_INT {
+            if j_int(a, node) < 0 || j_int(a, node) > 2147483647 { return false }
+        } else if kind != J_STR || !identifier(j_str(a, node)) { return false }
+        for k in 0..i {
+            if j_str(a, j_at(a, domain, k)) == j_str(a, node) { return false }
+        }
+    }
+    return true
+}
+
+fn member(a: JsonArena, domain: i64, value: i64) -> bool {
+    if j_kind(a, domain) == J_STR { return j_kind(a, value) == J_BOOL }
+    for i in 0..j_len(a, domain) {
+        let item = j_at(a, domain, i)
+        if j_kind(a, value) == j_kind(a, item) && j_str(a, value) == j_str(a, item) { return true }
+    }
+    return false
+}
+
+fn validate_expr(a: JsonArena, vars: i64, node: i64, assignment: bool) -> Result[void, String] {
+    if !assignment && j_kind(a, node) == J_BOOL { return Ok(void) }
+    if j_kind(a, node) != J_OBJ || j_len(a, node) == 0 { return Err("expected nonempty predicate or update") }
+    for i in 0..j_len(a, node) {
+        let key = field(a, node, i)
+        let value = j_at(a, node, i)
+        if !assignment && key == "not" {
+            validate_expr(a, vars, value, false)?
+        } else if !assignment && (key == "all" || key == "any") {
+            if j_kind(a, value) != J_ARR || j_len(a, value) == 0 { return Err("empty predicate list") }
+            for k in 0..j_len(a, value) {
+                validate_expr(a, vars, j_at(a, value, k), false)?
+            }
+        } else if !member(a, j_get(a, vars, key), value) {
+            return Err("unknown variable or out-of-domain value for " + key)
+        }
+    }
+    return Ok(void)
+}
+
+pub fn location(a: JsonArena, node: i64) -> Location {
+    return Location { file: j_get_str(a, node, "file"), line: j_get_int(a, node, "line"), col: j_get_int(a, node, "col") }
+}
+
+fn resolve(a: JsonArena, node: i64, analysis: JsonArena) -> Result[Location, String] {
+    let symbol = j_get_str(a, node, "symbol")
+    let mut span = location(a, j_get(a, node, "source"))
+    if symbol != "" {
+        let functions = j_get(analysis, analysis.root, "functions")
+        let mut found = false
+        for i in 0..j_len(analysis, functions) {
+            let f = j_at(analysis, functions, i)
+            if j_get_str(analysis, f, "qualified_name") == symbol {
+                if found { return Err("ambiguous analysis symbol " + symbol) }
+                span = location(analysis, j_get(analysis, f, "span"))
+                found = true
+            }
+        }
+        if !found { return Err("unresolved analysis symbol " + symbol) }
+    }
+    if span.file == "" || span.line < 1 || span.col < 1 { return Err("invalid source location") }
+    return Ok(span)
+}
+
+fn add_rules(a: JsonArena, root: i64, vars: i64, analysis: JsonArena, kind: String, mut rules: Vec[Rule]) -> Result[void, String] {
+    let items = j_get(a, root, kind)
+    if items < 0 && kind != "actions" { return Ok(void) }
+    if j_kind(a, items) != J_ARR || (kind == "actions" && j_len(a, items) == 0) { return Err("invalid " + kind) }
+    for i in 0..j_len(a, items) {
+        let node = j_at(a, items, i)
+        let name = j_get_str(a, node, "name")
+        if !identifier(name) { return Err("invalid " + kind + " name") }
+        for k in 0..rules.len() {
+            if rules.as_slice()[k].name == name { return Err("duplicate rule " + name) }
+        }
+        let action = kind == "actions"
+        let predicate = j_get(a, node, if action { "guard" } else { "predicate" })
+        validate_expr(a, vars, predicate, false)?
+        let updates = j_get(a, node, "set")
+        if action { validate_expr(a, vars, updates, true)? }
+        let fair = j_get(a, node, "fair")
+        if fair >= 0 && (!action || j_kind(a, fair) != J_BOOL) { return Err("invalid fairness") }
+        let source = resolve(a, node, analysis)?
+        rules.push(Rule { name: name, kind: kind, source: source, predicate: predicate, updates: updates, fair: j_get_bool(a, node, "fair") })
+    }
+    return Ok(void)
+}
+
+fn descriptor(path: String) -> Result[String, String] {
+    if str_has_suffix(path, ".json") { return Ok(path) }
+    let fs = OsFs.open(path) catch { return Err("cannot open " + path) }
+    defer fs.destroy()
+    let dir = if fs.is_dir("verify") { "verify" } else { "." }
+    let entries = fs.walk_dir(dir) catch { return Err("cannot enumerate " + path) }
+    let mut selected = ""
+    for i in 0..entries.len() {
+        if entries.as_slice()[i].is_file() && str_has_suffix(entries.as_slice()[i].path, ".verify.json") {
+            if selected != "" { return Err("multiple models, select a .verify.json file") }
+            selected = path_join(path, entries.as_slice()[i].path)
+        }
+    }
+    if selected == "" { return Err("no .verify.json descriptor found") }
+    return Ok(selected)
+}
+
+pub fn load_model(path: String, analysis_path: String) -> Result[SystemModel, String] {
+    let file = descriptor(path)?
+    let raw = read_to_string(file) catch { return Err("cannot read " + file) }
+    let a = json_parse_doc(raw)?
+    let embedded = j_get_str(a, a.root, "schema") == "keel.analysis.v1"
+    let root = if embedded { j_get(a, a.root, "system_model") } else { a.root }
+    if j_get_str(a, root, "schema") != "kova.system.v1" { return Err("expected kova.system.v1 descriptor") }
+    let name = j_get_str(a, root, "name")
+    if !identifier(name) { return Err("invalid system name") }
+    let mut metadata = "{}"
+    if embedded { metadata = raw + "" }
+    if analysis_path != "" {
+        if embedded { return Err("duplicate analysis") }
+        metadata = read_to_string(analysis_path) catch { return Err("cannot read analysis") }
+    }
+    let analysis = json_parse_doc(metadata)?
+    if (embedded || analysis_path != "") && j_get_str(analysis, analysis.root, "schema") != "keel.analysis.v1" {
+        return Err("expected keel.analysis.v1")
+    }
+    let vars = j_get(a, root, "variables")
+    if j_kind(a, vars) != J_OBJ || j_len(a, vars) == 0 { return Err("missing variables") }
+    for i in 0..j_len(a, vars) {
+        let key = field(a, vars, i)
+        if !identifier(key) || key == "not" || key == "any" || key == "all" || !domain_ok(a, j_at(a, vars, i)) {
+            return Err("invalid variable or domain " + key)
+        }
+    }
+    let init = j_get(a, root, "init")
+    validate_expr(a, vars, init, false)?
+    let check = j_get(a, root, "deadlock")
+    if check >= 0 && j_kind(a, check) != J_BOOL { return Err("deadlock must be boolean") }
+    let mut rules = Vec[Rule].new()
+    add_rules(a, root, vars, analysis, "actions", mut rules)?
+    add_rules(a, root, vars, analysis, "invariants", mut rules)?
+    add_rules(a, root, vars, analysis, "liveness", mut rules)?
+    add_rules(a, root, vars, analysis, "cover", mut rules)?
+    let deadlock = check < 0 || j_get_bool(a, root, "deadlock")
+    return Ok(SystemModel { name: name, variables: vars, init: init, rules: move rules,
+        deadlock: deadlock, input_sha256: sha256_hex(raw),
+        analysis_sha256: if metadata == "{}" { "" } else { sha256_hex(metadata) }, doc: move a })
+}
