@@ -2,6 +2,14 @@
 #include <stdbool.h>
 
 #if defined(__wasm__)
+#include "kova_pal_tls.h"
+
+/* The Zstd cache registers only after native allocation. Wasm never creates
+ * a native context, but its shared call sites still reference this symbol. */
+void keel_tls_register(void* cell, void (*destroy)(void*)) {
+    (void)cell;
+    (void)destroy;
+}
 
 /* Freestanding / WebAssembly stub: zero native library bloat, forces pure-Kova fallback. */
 uint32_t kova_compress_caps(void) { return 0u; }
