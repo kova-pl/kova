@@ -63,8 +63,7 @@ import kova_rfc_signoff.{
 }
 import kova_query_scan.{
     scan_collect_pkg_siblings, scan_file_exists, scan_find_project_root, scan_list_dir_names,
-    scan_collect_dir_kova_files, scan_dir_exists, scan_dots_to_slashes, scan_path_join,
-    scan_resolve_same_package_import,
+    QuerySearchRoots, scan_resolve_import_files_from, scan_resolve_same_package_import,
     scan_discover_search_roots, scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
 }
 import kova_syntax_arena.{
@@ -692,7 +691,7 @@ fn verify_has_contract(stream: SyntaxTokenStream, invariants_only: bool) -> bool
 
 // Unannotated functions can inherit obligations through return and mut
 // parameter types. Follow only same-package sources, without building a DAG.
-fn verify_sibling_invariant(path: String, src: String) -> bool {
+fn verify_sibling_invariant(path: String, src: String, roots: QuerySearchRoots) -> bool {
     let entry = scan_normalize_path(hps_real(path))
     if entry == "" { return true }
     let include_tests = ends_with(entry, "_test.kova")
@@ -701,6 +700,7 @@ fn verify_sibling_invariant(path: String, src: String) -> bool {
     let dirs = DomainSet[String].create()
     defer dirs.destroy()
     files.push(entry)
+    let mut entry_pkg = ""
     let mut standalone = false
     let mut i: i64 = 0
     while i < files.len() {
@@ -709,15 +709,18 @@ fn verify_sibling_invariant(path: String, src: String) -> bool {
         let source = if i == 1 { src } else {
             driver_tool_read(file) catch { return true }
         }
+        let hdr = scan_package_imports_detailed(source)
+        defer hdr.destroy()
+        if i == 1 {
+            entry_pkg = hdr.pkg_name
+            standalone = entry_pkg == "main" && roots.project_root == ""
+        } else if hdr.pkg_name != entry_pkg {
+            continue
+        }
         if i > 1 && contains(source, "invariant") {
             let tokens = lex_syntax_source(source, file, 0)
             defer tokens.destroy()
             if verify_has_contract(tokens, true) { return true }
-        }
-        let hdr = scan_package_imports_detailed(source)
-        defer hdr.destroy()
-        if i == 1 {
-            standalone = hdr.pkg_name == "main" && scan_find_project_root(entry) == ""
         }
         // Scanners append unique paths, including transitive helpers.
         let dir = scan_path_dirname(file)
@@ -727,13 +730,9 @@ fn verify_sibling_invariant(path: String, src: String) -> bool {
         for spec in hdr.imports {
             let imp = spec.path
             if scan_resolve_same_package_import(imp, dir, hdr.pkg_name, include_tests, files) { continue }
-            // Local imports can name a directory without a matching module file.
             if imp == "" || starts_with(imp, "std.") || starts_with(imp, "x.") ||
                starts_with(imp, "rt.") || starts_with(imp, "stage1.") { continue }
-            let imported_dir = scan_path_join(dir, scan_dots_to_slashes(imp))
-            if scan_dir_exists(imported_dir) {
-                let _ = scan_collect_dir_kova_files(imported_dir, hdr.pkg_name, include_tests, files)
-            }
+            let _ = scan_resolve_import_files_from(imp, dir, roots, include_tests, files)
         }
     }
     return false
@@ -829,8 +828,10 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         return report
     }
 
+    let roots = scan_discover_search_roots(norm, compiler_exe)
     if opts.fn_filter == "" && opts.check_receipt_path == "" && opts.emit_receipt_path == "" &&
-       !framework && !verify_has_contract(stream, false) && !verify_sibling_invariant(norm, src) {
+       !framework && !verify_has_contract(stream, false) && !verify_sibling_invariant(norm, src, roots) {
+        roots.destroy()
         return report
     }
 
@@ -841,7 +842,6 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
 
     // Use the check loader for locked instances, selective std demand, and
     // verified SDK origins. Entry file zero is the explicit verification target.
-    let roots = scan_discover_search_roots(norm, compiler_exe)
     let lock_root = if roots.project_root != "" { roots.project_root } else { roots.entry_dir }
     let kernel = if roots.std_dir != "" && !scan_file_exists(host_path_join(roots.std_dir, "collections/vec.kova")) {
         scan_normalize_path(host_path_join(roots.std_dir, "contracts/axioms.kova"))
