@@ -1,9 +1,10 @@
 package certificate_test
 
-import stage1.pir.coro_certificate.{scratch_fits, child_fits, cleanup_location}
+import stage1.storage.vec.{DomainVec}
+import stage1.pir.coro_certificate.{FrameCfg, scratch_fits, child_fits, cleanup_location}
 import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
-import stage1.pir.cbpir_format.{CbpirInternPool}
+import stage1.pir.cbpir_format.{CbpirInternPool, CBPIR_NONE}
 
 @test
 fn no_activations() -> Result[void, String] {
@@ -41,4 +42,38 @@ fn cleanup_word_mutants() {
         assert(!cleanup_location(site, word + 1, cleanup_bit(site)))
         assert(!cleanup_location(site, word, cleanup_bit(site + 1)))
     }
+}
+
+// A loop back-edge must not hide the uninitialized first iteration.
+// Block 3 resumes, block 4 destroys, and both retain the same initial slot.
+fn diamond(alias: bool, missing: bool, scratch: bool, destroy_read: bool) -> bool {
+    let homes = DomainVec[u32].new(); defer homes.drop()
+    homes.push(if scratch { CBPIR_NONE } else { 10 })
+    homes.push(if alias { 10 } else { 11 })
+    let cfg = FrameCfg.create(5); defer cfg.destroy()
+    cfg.edge(0, 1, false); cfg.edge(0, 2, false)
+    cfg.edge(1, 3, true); cfg.edge(2, 3, true)
+    cfg.edge(3, 1, false); cfg.edge(2, 4, true)
+    cfg.access(1, 0, true)
+    if !missing { cfg.access(2, 0, true) }
+    cfg.access(1, 1, true)
+    cfg.access(3, 0, false)
+    cfg.access(4, if destroy_read { 1 } else { 0 }, false)
+    cfg.check(homes, 0) catch { return false }
+    return true
+}
+
+@test
+fn independent_cfg_mutants() {
+    assert(diamond(false, false, false, false))
+    assert(!diamond(true, false, false, false))
+    assert(!diamond(false, true, false, false))
+    assert(!diamond(false, false, true, false))
+    assert(!diamond(false, false, false, true))
+    let homes = DomainVec[u32].new(); defer homes.drop()
+    homes.push(10); homes.push(10)
+    let cfg = FrameCfg.create(1); defer cfg.destroy()
+    cfg.access(0, 0, true); cfg.access(0, 0, false)
+    cfg.access(0, 1, true); cfg.access(0, 1, false)
+    cfg.check(homes, 0) catch { assert(false) }
 }

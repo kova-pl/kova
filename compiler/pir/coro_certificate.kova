@@ -191,3 +191,110 @@ pub fn check_storage(e: EmittedPods) -> Result[i64, String] {
     if !check_children(e, shapes) { return Err("embedded child") }
     return Ok(total)
 }
+
+// A logical value is live at a point if some reachable suffix reads it
+// before its next definition. Walk backwards from uses, stopping at the
+// first definition on each path. A store to a different occupant on that
+// suffix is interference. Reaching entry proves a missing initialization.
+struct Access {
+    slot: u32,
+    write: bool,
+    prev: i64,
+}
+
+struct Edge {
+    source: i64,
+    target: i64,
+    suspend: bool,
+    prev: i64,
+}
+
+pub struct FrameCfg {
+    heads: DomainVec[i64],
+    preds: DomainVec[i64],
+    accesses: DomainVec[Access],
+    edges: DomainVec[Edge],
+}
+
+impl FrameCfg {
+    pub fn create(blocks: i64) -> FrameCfg {
+        let cfg = FrameCfg {
+            heads: DomainVec[i64].with_capacity(blocks), preds: DomainVec[i64].with_capacity(blocks),
+            accesses: DomainVec[Access].new(), edges: DomainVec[Edge].new(),
+        }
+        for _ in 0..blocks { cfg.heads.push(-1); cfg.preds.push(-1) }
+        return cfg
+    }
+
+    pub fn destroy(self) {
+        self.heads.drop(); self.preds.drop(); self.accesses.drop(); self.edges.drop()
+    }
+
+    pub fn access(self, block: i64, slot: u32, write: bool) {
+        self.accesses.push(Access { slot: slot, write: write, prev: self.heads.index_get(block) })
+        let _ = self.heads.set(block, self.accesses.len() - 1)
+    }
+
+    pub fn edge(self, from: i64, to: i64, suspend: bool) {
+        self.edges.push(Edge { source: from, target: to, suspend: suspend, prev: self.preds.index_get(to) })
+        let _ = self.preds.set(to, self.edges.len() - 1)
+    }
+
+    pub fn check(self, homes: DomainVec[u32], entry: i64) -> Result[void, String] {
+        let n = self.heads.len()
+        if entry < 0 || entry >= n { return Err("invalid entry") }
+        let reachable = DomainVec[bool].with_capacity(n); defer reachable.drop()
+        let visited = DomainVec[i64].with_capacity(n); defer visited.drop()
+        let work = DomainVec[i64].new(); defer work.drop()
+        for b in 0..n { reachable.push(b == entry); visited.push(-1) }
+        let mut changed = true
+        while changed {
+            changed = false
+            for j in 0..self.edges.len() {
+                let edge = self.edges.index_get(j)
+                if reachable.index_get(edge.source) && !reachable.index_get(edge.target) {
+                    let _ = reachable.set(edge.target, true)
+                    changed = true
+                }
+            }
+        }
+        for i in 0..self.accesses.len() {
+            if cf_i64(self.accesses.index_get(i).slot) >= homes.len() { return Err("unknown slot") }
+        }
+        for s in 0..homes.len() {
+            let home = homes.index_get(s)
+            // First visit checks every block with empty live-out. Revisit
+            // with live-out set at most once, even for irreducible loops.
+            for b in 0..n {
+                if reachable.index_get(b) { work.push(b) }
+            }
+            while let Some(b) = work.pop() {
+                let mut live = visited.index_get(b) == s
+                let mut k = self.heads.index_get(b)
+                while k >= 0 {
+                    let a = self.accesses.index_get(k)
+                    if cf_i64(a.slot) == s { live = !a.write }
+                    else if live && a.write && home != CBPIR_NONE && homes.index_get(cf_i64(a.slot)) == home {
+                        return Err("store clobbers live slot")
+                    }
+                    k = a.prev
+                }
+                if !live { continue }
+                if b == entry { return Err("read before initialization") }
+                let mut j = self.preds.index_get(b)
+                while j >= 0 {
+                    let edge = self.edges.index_get(j)
+                    if reachable.index_get(edge.source) {
+                        if edge.suspend && home == CBPIR_NONE { return Err("scratch live across suspension") }
+                        if visited.index_get(edge.source) != s {
+                            let _ = visited.set(edge.source, s)
+                            work.push(edge.source)
+                        }
+                    }
+                    j = edge.prev
+                }
+            }
+        }
+        return Ok(void)
+    }
+}
