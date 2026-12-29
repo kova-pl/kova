@@ -240,7 +240,7 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
                 self.assertEqual(verdicts, [] if policy == "disabled" else
                                  (["warning"] if policy == "advisory" else ["error"]), diagnostics)
                 self.cli(app, "verify", "--emit-only", "main.kova",
-                         code=None if policy == "required" else 0)
+                         error=diagnostic if policy == "required" else None)
 
         # Advisory rule findings warn without failing check.
         mod.write_text(original_mod, encoding="utf-8")
@@ -250,12 +250,13 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         self.assertTrue(any(item["severity"] == "warning" and "finding-policy" in item["message"]
                             for item in diagnostics), diagnostics)
 
-        # Required likewise gates project verification after its artifact disappears.
+        # Verification must reject both a required finding and a missing artifact.
         self.configure(app, pin, policy="required")
+        self.cli(app, "verify", "--emit-only", "main.kova", error="finding-policy")
         mod.write_text('Mod { name: "consumer" }\n', encoding="utf-8")
         (app / "main.kova").write_text(NO_RULE_MAIN, encoding="utf-8")
-        self.cli(app, "check", "main.kova", "--format=json", error="missing rule artifact", code=None)
-        self.cli(app, "verify", "--emit-only", "main.kova", code=None)
+        self.cli(app, "check", "main.kova", "--format=json", error="missing rule artifact")
+        self.cli(app, "verify", "--emit-only", "main.kova", error="missing rule artifact")
 
     def test_tamper_fact_version_budget_and_isolation(self) -> None:
         app, pin = self.workspace("guards")
