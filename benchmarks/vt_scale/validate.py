@@ -80,7 +80,7 @@ def shape(value, spec, path="$"):
             path,
         )
         for i, item in enumerate(value):
-            shape(item, spec["items"], f"{path}[{i}]")
+            shape(item, spec.get("items", {}), f"{path}[{i}]")
         if spec.get("uniqueItems"):
             check(len(set(value)) == len(value), path)
     elif kind == "string":
