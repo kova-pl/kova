@@ -56,6 +56,21 @@ class NumericTests(MutantChecks):
                         actual = backend(rel, *args, ty == "i128")
                         llvm.prove(name, actual != expected)
 
+    def test_unexpected_trap(self):
+        probe = next(p for p in self.probes if p[0] == "i64_shl")
+        args, body = self.ir[probe[0]]
+        trap = re.search(r"call void @keel_trap_with_kind\(.*\)", body).group()
+        for call, term in ((trap, r"\1"), ("call void @llvm.trap()", "unreachable")):
+            with self.subTest(call=call):
+                mutant = self.mutate(body, r"(ret i64 %\w+)", f"{call}\n  {term}")
+                model = self.witness(llvm.refine, (args, mutant), probe)
+                self.assertLess(model["y"], 64)
+
+    def test_unsupported_trap(self):
+        for inst in ("call void @keel_trap_unknown()", "call void @llvm.trap(i32 0)", ""):
+            with self.subTest(inst=inst), self.assertRaises(ValueError):
+                list(llvm.execute(("", f"entry:\n  {inst}\n  unreachable\n"), ()))
+
     def test_numeric_ir_mutants(self):
         edits = {
             "i64_shl": ("icmp uge i64", "icmp ugt i64"),

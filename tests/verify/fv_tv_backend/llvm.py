@@ -160,6 +160,11 @@ def parse_blocks(body):
     return blocks
 
 
+# Kova lowers explicit panics and checked operations to the runtime trap ABI.
+TRAP = re.compile(r"call void @(?:llvm\.trap\(\)|keel_trap(?:\(|_with_kind\(i32 \d+, )"
+                  r"ptr (?:[@%][\w.]+|null)\))")
+
+
 def execute(function, inputs):
     args, body = function
     env = dict(zip(re.findall(r"%[\w.]+", args), inputs, strict=True))
@@ -171,11 +176,19 @@ def execute(function, inputs):
         label, pred, path, env, depth = pending.pop()
         if depth > 64:
             raise AssertionError(f"unresolved backedge at {label}")
-        for line in blocks[label]:
+        lines = blocks[label]
+        for index, line in enumerate(lines):
             if (label, line) in obligations:
                 obligations[label, line].append(path)
             dst, _, inst = line.rpartition(" = ")
-            if inst.startswith(("alloca ", "call void @llvm.lifetime.", "call void @keel_trap_")):
+            if TRAP.fullmatch(line):
+                if lines[index + 1:] != ["unreachable"]:
+                    # Report a concrete path if possible, reject the shape in either case.
+                    prove(f"{line} must terminate with unreachable", path)
+                    raise ValueError(f"unsupported trap block {label}")
+                yield Exit(path, None)
+                break
+            if inst.startswith(("alloca ", "call void @llvm.lifetime.")):
                 continue
             if inst.startswith("call void @llvm.assume("):
                 # Never use the assumption itself as a premise.
@@ -198,10 +211,7 @@ def execute(function, inputs):
                 yield Exit(path, typed(inst[4:], env))
                 break
             elif inst == "unreachable":
-                if "@keel_trap_" not in blocks[label][-2]:
-                    raise ValueError("unexplained unreachable")
-                yield Exit(path, None)
-                break
+                raise ValueError("unexplained unreachable")
             else:
                 env[dst] = evaluate(inst, env, pred, path)
         else:
