@@ -498,6 +498,12 @@ set_tests_properties(kova_compiler_and_lint_memory_budget
 set_tests_properties(kova_cgu_shard_direct_fallback PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE COST 310)
 set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
 set_tests_properties(kova_lint_batch_arena_reclaim PROPERTIES TIMEOUT 600)
+add_test(NAME kova_llvm_probestack_loopmd
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_llvm_probestack_loopmd.py")
+set_tests_properties(kova_llvm_probestack_loopmd PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300)
+
 add_test(NAME kova_llvm_zero_ll_stage23_bootstrap
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_llvm_zero_ll_stage23_bootstrap.py)
 set_tests_properties(kova_llvm_zero_ll_stage23_bootstrap PROPERTIES
@@ -664,6 +670,21 @@ set_tests_properties(kova_kov2083_match_parity PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 360)
+
+add_test(NAME kova_llvm_stack_lifetimes
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_llvm_stack_lifetimes.py")
+set_tests_properties(kova_llvm_stack_lifetimes PROPERTIES TIMEOUT 300
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}")
+
+add_test(NAME kova_llvm_attrs_effects
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_llvm_attrs_effects.py")
+set_tests_properties(kova_llvm_attrs_effects PROPERTIES TIMEOUT 300
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}")
+
+add_test(NAME kova_llvm_range_nsw_assume
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_llvm_range_nsw_assume.py")
+set_tests_properties(kova_llvm_range_nsw_assume PROPERTIES TIMEOUT 300
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};${_keel_library_conformance_env}")
 
 add_test(NAME kova_rt_atomic_inline
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_inline_llvm_atomics_kov1432.py"
