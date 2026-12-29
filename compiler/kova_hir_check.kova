@@ -29,6 +29,7 @@ import stage1.abi_flags.{
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
 }
+import stage1.verify.termination.{HIR_CONTRACT_DECREASES, HIR_CONTRACT_LOOP_DECREASES}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
@@ -947,6 +948,96 @@ fn hir_check_trusted_premise_stmt(arena: AstArena, stream_opt: Option[SyntaxToke
     return (sid, HIR_TID_VOID, st)
 }
 
+// Measures are ordered integer clauses. Keep the function owner for the
+// semantic dependency graph. A loop clause also names its exact HIR statement
+// in the otherwise unused binder slot, patched after checking the loop body.
+fn check_decreases(arena: AstArena, stream_opt: Option[SyntaxTokenStream], annotations: u32,
+                   hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState, kind: u32) -> FnCheckState {
+    if annotations == AST_NONE { return st }
+    let list = arena.node(annotations)
+    let mut seen = false
+    for i in 0..hir_i64(list.data1) {
+        let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+        if ann.kind != AST_ANNOTATION || arena.str_at(ann.data0) != "decreases" { continue }
+        if seen {
+            hir.diags.error("E0891", ann.span, "duplicate @decreases, use one lexicographic tuple")
+            return st
+        }
+        seen = true
+        let Some(stream) = stream_opt else {
+            hir.diags.error("E0891", ann.span, "missing @decreases expression")
+            return st
+        }
+        let mut start = hir_i64(ann.data1)
+        let end = hir_i64(ann.data2)
+        if start >= end || end > stream.len() {
+            hir.diags.error("E0891", ann.span, "@decreases requires an integer measure")
+            return st
+        }
+        while start < end {
+            let mut parser = syntax_parser_from_stream(stream, start, ann.span.file_id)
+            defer parser.destroy_state()
+            defer parser.arena.destroy()
+            parser.block_hook = Some(syn_parse_block)
+            parser.expr_hook = Some(parse_expr)
+            let ast = parse_expr(parser, 1, false, false)
+            let stop = parser.pos()
+            if parser.arena.error_count() != 0 || stop <= start || stop > end ||
+               (stop < end && (stream.kinds.index_get(stop) != TOK_COMMA || stop + 1 == end)) {
+                hir.diags.error("E0891", ann.span, "invalid @decreases expression")
+                return st
+            }
+            let es = hir.exprs.len()
+            let ss = hir.stmts.len()
+            let ps = hir.pats.len()
+            let errors = hir.error_count()
+            let ghost = st.in_ghost
+            let block = st.in_ghost_block
+            st.in_ghost = true
+            st.in_ghost_block = true
+            let (eid, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_NONE)
+            st = next
+            st.in_ghost = ghost
+            st.in_ghost_block = block
+            if hir.error_count() != errors || !check_contract_purity(hir, ctx, es, ss, ps, "decreases") { return st }
+            let e = hir.exprs.index_get(hir_i64(eid))
+            let tuple = e.kind == HIR_EXPR_TUPLE_LIT
+            let count = if tuple { hir_i64(e.data1) } else { 1 }
+            if count == 0 {
+                hir.diags.error("E0891", e.span, "empty @decreases tuple")
+                return st
+            }
+            for j in 0..count {
+                let id = if tuple { hir.extra_u32.index_get(hir_i64(e.data0) + j) } else { eid }
+                let item = hir.exprs.index_get(hir_i64(id))
+                if !hir.pool.is_int(item.type_id) {
+                    hir.diags.error("E0891", item.span, "@decreases components must be integers")
+                    return st
+                }
+                hir.contracts.push(HirContract {
+                    kind: kind, owner_id: st.fn_def_id, expr_id: id, result_local: HIR_NONE,
+                    span: item.span, source_text: hir_tokens_slice_text(stream, start, stop),
+                    reason: "", public_source: false,
+                })
+            }
+            start = stop + 1
+        }
+    }
+    return st
+}
+
+fn bind_loop_measure(hir: TypedHir, start: i64, sid: StmtId) -> void {
+    let mut i = start
+    while i < hir.contracts.len() {
+        let mut c = hir.contracts.index_get(i)
+        if c.kind != HIR_CONTRACT_LOOP_DECREASES || c.result_local != HIR_NONE { break }
+        c.result_local = sid
+        let mut contracts = hir.contracts
+        contracts.index_set(i, c)
+        i += 1
+    }
+}
+
 fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, mut st: FnCheckState, stmt_id: u32) -> (StmtId, TypeId, FnCheckState) {
     let sn = arena.node(stmt_id)
@@ -1232,6 +1323,8 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             cur_st = st1
             cond_e = ce
         }
+        let measure_start = hir.contracts.len()
+        cur_st = check_decreases(arena, stream_opt, sn.data3, hir, ctx, cur_st, HIR_CONTRACT_LOOP_DECREASES)
         let while_had_builders = cur_st.builders.len() > 0
         let while_before_builders = if while_had_builders { builders_snapshot(cur_st.builders) } else { DomainVec[String].with_capacity(0) }
         defer while_before_builders.destroy()
@@ -1266,10 +1359,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 })
                 let always = hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, sn.span, 1, 0, 0, 0)
                 let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags & ~AST_FLAG_LET_FORM, HIR_TID_VOID, sn.span, always, loop_blk, HIR_NONE, 0)
+                bind_loop_measure(hir, measure_start, sid)
                 return (sid, HIR_TID_VOID, st_b)
             }
         }
         let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags, HIR_TID_VOID, sn.span, cond_e, body_blk, while_pat_id, 0)
+        bind_loop_measure(hir, measure_start, sid)
         return (sid, HIR_TID_VOID, st_b)
     }
 
@@ -1344,10 +1439,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "refutable pattern in `for` loop binding: pattern is not irrefutable; missing witness: " + for_irref.missing_witness)
         }
         let bind_local = for_pat_row.local_id
+        let measure_start = hir.contracts.len()
+        let measured = check_decreases(arena, stream_opt, for_ann, hir, ctx, st3, HIR_CONTRACT_LOOP_DECREASES)
         let for_had_builders = st3.builders.len() > 0
         let for_before_builders = if for_had_builders { builders_snapshot(st3.builders) } else { DomainVec[String].with_capacity(0) }
         defer for_before_builders.destroy()
-        let (body_blk, _bt, mut st4) = check_block(arena, stream_opt, hir, ctx, st3, body_ast, HIR_TID_VOID)
+        let (body_blk, _bt, mut st4) = check_block(arena, stream_opt, hir, ctx, measured, body_ast, HIR_TID_VOID)
         if for_had_builders { builders_restore(st4.builders, for_before_builders) }
         st4.pop_scope()
         if end_ast == AST_NONE && struct_len_fid != HIR_NONE && struct_get_fid != HIR_NONE {
@@ -1429,6 +1526,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 tail_expr: HIR_NONE, scope_depth: hir_u32(st4.scope_depth + 1), span: sn.span
             })
             let for_s = hir.alloc_stmt(HIR_STMT_FOR, 0, HIR_TID_I64, sn.span, zero_e, wrap_blk, len_call, idx_lid)
+            bind_loop_measure(hir, measure_start, for_s)
             let o_stmts = DomainVec[u32].with_capacity(2)
             defer o_stmts.destroy()
             o_stmts.push(let_iter)
@@ -1444,6 +1542,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             return (sid, HIR_TID_VOID, st4)
         }
         let sid = hir.alloc_stmt(HIR_STMT_FOR, sn.flags, bind_ty, sn.span, iter_e, body_blk, end_e, bind_local)
+        bind_loop_measure(hir, measure_start, sid)
         return (sid, HIR_TID_VOID, st4)
     }
 
@@ -4553,6 +4652,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
             let annotations = arena.extra_at(hir_u32(hdr))
             if annotations != AST_NONE {
                 if let Some(stream) = stream_opt {
+                    st = check_decreases(arena, stream_opt, annotations, hir, ctx, st, HIR_CONTRACT_DECREASES)
                     st = check_fn_contracts(arena, stream, annotations, hir, ctx, st, pb.fn_def_id, f)
                 }
             }
