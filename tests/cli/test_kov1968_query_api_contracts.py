@@ -216,7 +216,7 @@ class QueryApiContractsTests(unittest.TestCase):
 
         for entry in MANIFEST["entries"]:
             prompt = f"{entry['intent']} {entry['target']}"
-            if entry["intent"] == "traverse" and entry["target"] in ("Map", "Set") and entry["ownership"] != "borrow":
+            if entry["intent"] == "traverse" and entry["ownership"] != "borrow":
                 prompt += " " + entry["ownership"]
             with self.subTest(prompt=prompt, primary=entry["primary"]):
                 data = self.query_json("--intent", prompt)

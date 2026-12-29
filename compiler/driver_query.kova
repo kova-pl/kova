@@ -717,11 +717,17 @@ fn query_api_spec_by_primary(primary: String) -> Option[QueryApiContractSpec] {
     if primary == "std.hash.Hasher" {
         return Some(query_api_spec_make("std.hash.Hasher", "std.hash.hasher", "hash_state", "generic", "borrow", "", "std.hash.BuildHasher", "", ""))
     }
-    if primary == "std.collections.Vec.iter_get" {
-        return Some(query_api_spec_make("std.collections.Vec.iter_get", "std.collections.vec.iter_get", "traverse", "Vec", "borrow", "collection", "std.collections.Vec.iter_len", "", ""))
+    if primary == "std.iter.generic.iter" {
+        return Some(query_api_spec_make(primary, primary, "traverse", "Slice", "borrow", "collection", "", "", ""))
+    }
+    if primary == "std.iter.generic.iter_mut" {
+        return Some(query_api_spec_make(primary, primary, "traverse", "Slice", "borrow_mut", "collection", "", "", ""))
+    }
+    if primary == "std.iter.generic.into_iter" {
+        return Some(query_api_spec_make(primary, primary, "traverse", "Vec", "move", "collection", "std.iter.generic.from_vec", "", ""))
     }
     if primary == "std.iter.generic.from_slice" {
-        return Some(query_api_spec_make("std.iter.generic.from_slice", "std.iter.generic.from_slice", "traverse", "Slice", "borrow", "collection", "", "", ""))
+        return Some(query_api_spec_make(primary, primary, "copy_items", "Slice", "borrow", "collection", "std.iter.generic.from_values", "", ""))
     }
     if primary == "std.collections.HashMap.entry_at" {
         return Some(query_api_spec_make("std.collections.HashMap.entry_at", "std.collections.hashmap.entry_at", "traverse", "Map", "borrow", "collection", "std.collections.HashMap.iter_len", "", ""))
@@ -783,8 +789,18 @@ fn query_api_spec_by_intent(key: String) -> Option[QueryApiContractSpec] {
     if key == "partial_order generic" || norm == "partial order generic" { return query_api_spec_by_primary("std.cmp.PartialOrd") }
     if key == "hash generic" || norm == "hash generic" { return query_api_spec_by_primary("std.hash.Hash") }
     if key == "hash_state generic" || norm == "hash state generic" { return query_api_spec_by_primary("std.hash.Hasher") }
-    if key == "traverse vec" || norm == "traverse vec" { return query_api_spec_by_primary("std.collections.Vec.iter_get") }
-    if key == "traverse slice" || norm == "traverse slice" { return query_api_spec_by_primary("std.iter.generic.from_slice") }
+    if norm == "traverse vec" || norm == "traverse vec borrow" {
+        return Some(query_api_spec_make("std.iter.generic.iter", "std.iter.generic.iter", "traverse", "Vec", "borrow", "collection",
+            "std.collections.Vec.as_slice,std.collections.Vec.iter_get,std.collections.Vec.iter_len", "", ""))
+    }
+    if norm == "traverse vec borrow mut" {
+        return Some(query_api_spec_make("std.iter.generic.iter_mut", "std.iter.generic.iter_mut", "traverse", "Vec", "borrow_mut", "collection",
+            "std.collections.Vec.as_mut_slice", "", ""))
+    }
+    if norm == "traverse vec move" { return query_api_spec_by_primary("std.iter.generic.into_iter") }
+    if norm == "traverse slice" || norm == "traverse slice borrow" { return query_api_spec_by_primary("std.iter.generic.iter") }
+    if norm == "traverse slice borrow mut" { return query_api_spec_by_primary("std.iter.generic.iter_mut") }
+    if norm == "copy items slice" { return query_api_spec_by_primary("std.iter.generic.from_slice") }
     if norm == "traverse map" || norm == "traverse map borrow" { return query_api_spec_by_primary("std.collections.HashMap.entry_at") }
     if norm == "traverse map borrow mut" { return query_api_spec_by_primary("std.collections.HashMap.value_at_mut") }
     if norm == "traverse map move" { return query_api_spec_by_primary("std.collections.HashMap.drain") }
@@ -886,8 +902,8 @@ fn query_api_spec_for_symbol(symbol: String) -> Option[(QueryApiContractSpec, bo
         let spec = query_api_spec_by_primary("std.hash.Hasher") ?? { return None }
         return Some((spec, true))
     }
-    if symbol == "std.collections.Vec.iter_len" {
-        let spec = query_api_spec_by_primary("std.collections.Vec.iter_get") ?? { return None }
+    if symbol == "std.collections.Vec.iter_len" || symbol == "std.collections.Vec.iter_get" || symbol == "std.collections.Vec.as_slice" {
+        let spec = query_api_spec_by_intent("traverse vec") ?? { return None }
         return Some((spec, true))
     }
     if symbol == "std.collections.HashMap.iter_len" {
@@ -1321,6 +1337,7 @@ fn query_enrich_row_with_contract(
     index_version: String,
     c2: String,
     intent: bool,
+    intent_key: String,
     json: bool,
     matched_alias: String,
     matched_reexport: String,
@@ -1346,6 +1363,12 @@ fn query_enrich_row_with_contract(
         return (str_slice(row, 0, str_len(row) - 1) + ",\"api_contract\":" + contract_json + "}", true)
     }
     let mut entry = query_api_spec_for_symbol(symbol)
+    // iter and iter_mut serve both slices and Vec views.
+    if intent {
+        if let Some(spec) = query_api_spec_by_intent(intent_key) {
+            if spec.primary == symbol { entry = Some((spec, false)) }
+        }
+    }
     if matched_alias != "" && symbol == matched_alias {
         if let Some((alias_spec, _)) = query_api_alias_lookup(to_lower(matched_alias)) {
             entry = Some((alias_spec, false))
@@ -1540,7 +1563,7 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
                 let (row, has_contract) = if is_recipe {
                     (raw_row, false)
                 } else {
-                    query_enrich_row_with_contract(raw_row, index.version, c2, intent, options.json, matched_alias, matched_reexport)
+                    query_enrich_row_with_contract(raw_row, index.version, c2, intent, key, options.json, matched_alias, matched_reexport)
                 }
                 if row == "" { continue }
                 if has_contract && options.json && layer != "l0" && budget < 6144 {
@@ -1867,7 +1890,7 @@ fn query_answer_workspace(ws_handle: WsIndexHandle, has_std: bool, std_index: Qu
                 } else { raw_row }
                 (enriched, false)
             } else {
-                query_enrich_row_with_contract(raw_row, std_index.version, c2, false, options.json, matched_alias, matched_reexport)
+                query_enrich_row_with_contract(raw_row, std_index.version, c2, false, "", options.json, matched_alias, matched_reexport)
             }
             if row == "" { continue }
             seen.push(span)
