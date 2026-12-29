@@ -49,7 +49,7 @@ def compare(variant, trace, build, observation=None):
     validate_trace(schedule, goal, len(trace["steps"]), trace)
     actions = [(s["actor"], s["action"].split("#")[0]) for s in trace["steps"]]
     if cancellation:
-        events = [e for _, e in actions if e in ("claim", "cancel", "return")]
+        events = [e for _, e in actions if e in ("claim", "suspend", "cancel", "return")]
         decisions = [dict(kind="STEP_TASK", subject=1, value=i) for i in (1, 2, 3)]
         decisions.append(dict(kind="INJECT_CANCEL", subject=1, value=1))
         outcome = variant

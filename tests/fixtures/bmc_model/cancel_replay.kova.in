@@ -1,7 +1,7 @@
 // KOV-1876 controlled cancellation prefix and real cancellable channel receive.
 import std.io.{println}
 import std.sync.{Channel}
-import std.task.{TaskMgr, is_canceled, scope, with_cancel_shield}
+import std.task.{TaskMgr, is_canceled, TaskScope, with_cancel_shield}
 import std.testing.sim.{DecisionLog, STEP_TASK, INJECT_CANCEL}
 import std.testing.sim.concurrency.{
     TASK_A_ID, ConcurrencyFixtureConfig, replay_concurrency_log, outcome_class_name,
@@ -21,33 +21,38 @@ fn main() -> void {
     defer gate.destroy()
     let balance = Channel[i64].create(1)
     defer balance.destroy()
-    let mgr = TaskMgr.isolated(2, 8)
+    let mgr = TaskMgr.local(8)
     defer mgr.destroy()
     with (obs: sim.ledger) {
-        let outcome = scope[i64](mgr, Deadline.none(), |group| {
-            assert(group.spawn(move || {
-                let held: i64 = 1
-                ready.send(held) catch {}
-                let _ = gate.recv() catch { 0 }
-                assert(is_canceled())
-                with_cancel_shield(Duration.from_ms(500), || {
-                    let mut left = held
-                    // CLEANUP
-                    balance.send(left) catch {}
-                })
-            }).is_ok())
-            assert((ready.recv() catch { 0 }) == 1)
-            assert(log.push(STEP_TASK, TASK_A_ID, 1))
-            assert(log.push(STEP_TASK, TASK_A_ID, 2))
-            assert(log.push(STEP_TASK, TASK_A_ID, 3))
-            sim.ledger.record(7001, 1, 1)
-            println("OBS claim")
-            assert(log.push(INJECT_CANCEL, TASK_A_ID, 1))
-            group.cancel()
-            gate.close()
-            return 1
-        })
-        assert(outcome.is_err())
+        let group = TaskScope.new(mgr, Deadline.none())
+        defer group.destroy()
+        assert(group.spawn(move || {
+            let held: i64 = 1
+            ready.send(held) catch {}
+            let _ = gate.recv() catch { 0 }
+            assert(is_canceled())
+            with_cancel_shield(Duration.from_ms(500), || {
+                let mut left = held
+                // CLEANUP
+                balance.send(left) catch {}
+            })
+        }).is_ok())
+        // The sole worker runs until it parks. Its claim fits in the
+        // buffered channel, so only the empty gate can block it.
+        assert(mgr.pump(1) == 1)
+        assert((ready.try_recv() ?? { 0 }) == 1)
+        assert(log.push(STEP_TASK, TASK_A_ID, 1))
+        assert(log.push(STEP_TASK, TASK_A_ID, 2))
+        sim.ledger.record(7001, 1, 1)
+        println("OBS claim")
+        assert(mgr.pump(1) == 0 && mgr.completed() == 0)
+        assert(log.push(STEP_TASK, TASK_A_ID, 3))
+        sim.ledger.record(7004, 1, 1)
+        println("OBS suspend")
+        group.cancel()
+        assert(log.push(INJECT_CANCEL, TASK_A_ID, 1))
+        assert(mgr.pump(1) == 1 && mgr.completed() == 1)
+        assert(group.join().is_err())
         assert(mgr.join(Deadline.none()))
         let left = balance.recv() catch { 99 }
         sim.ledger.record(7002, 1, 1)
@@ -70,6 +75,7 @@ fn main() -> void {
     let expected = SimWorld.seeded(187608)
     defer expected.destroy()
     expected.ledger.record(7001, 1, 1)
+    expected.ledger.record(7004, 1, 1)
     expected.ledger.record(7002, 1, 1)
     // EXPECTED_RETURNS
     assert(sim.transcript_hash() == expected.transcript_hash())

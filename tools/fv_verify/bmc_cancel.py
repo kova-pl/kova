@@ -58,7 +58,7 @@ def replay(mode):
     expected = [dict(kind="STEP_TASK", subject=1, value=i) for i in (1, 2, 3)]
     expected.append(dict(kind="INJECT_CANCEL", subject=1, value=1))
     if (decisions != expected
-            or outcome != mode or observed != [e for e in events if e in ("claim", "cancel", "return")]):
+            or outcome != mode or observed != [e for e in events if e in ("claim", "suspend", "cancel", "return")]):
         raise ValueError("incomplete or divergent Sim replay")
     return dict(report, outcome=outcome, unmapped=unmapped, decisions=decisions,
                 build=sim["build_id"], version=sim["schema_version"],
@@ -70,10 +70,12 @@ def run_sim(source):
         src = Path(tmp) / "main.kova"
         src.write_text(source,
                        encoding="utf-8", newline="\n")
-        run = subprocess.run([os.getenv("KOVA_BIN", ROOT / "build/local-dev/kova"), "run", src],
-                             timeout=240, capture_output=True, encoding="utf-8")
-        if run.returncode:
-            raise ValueError(run.stderr[-2000:])
+        compiler = os.getenv("KOVA_BIN", ROOT / "build/local-dev/kova")
+        binary = Path(tmp) / ("replay.exe" if os.name == "nt" else "replay")
+        for command in ([compiler, "build", src, "-o", binary], [binary]):
+            run = subprocess.run(command, timeout=240, capture_output=True, encoding="utf-8")
+            if run.returncode:
+                raise ValueError(f"{command[0]} exited {run.returncode}: {run.stderr[-2000:]}")
     lines = run.stdout.splitlines()
     sim, = [json.loads(line[4:]) for line in lines if line.startswith("SIM ")]
     if (sim["coverage"]["dropped"] or sim["coverage"]["missing"]

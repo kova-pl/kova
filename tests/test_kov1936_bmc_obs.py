@@ -14,7 +14,12 @@ class ObservationTests(unittest.TestCase):
     def test_cancellation(self):
         for variant in ("leak", "double"):
             capture = bmc_cancel.replay(variant)
-            self.compare_case(variant, capture["counterexamples"]["ownership"], capture)
+            trace = capture["counterexamples"]["ownership"]
+            self.compare_case(variant, trace, capture)
+            missing = dict(capture, events=[e for e in capture["events"] if e != "suspend"])
+            held = compare(variant, trace, capture["build"], missing)
+            self.assertEqual(held["classification"], "unobserved")
+            self.assertTrue(held["quarantined"])
 
     def test_refunds(self):
         cases = bmc_refund.export()["cases"]
@@ -95,7 +100,8 @@ class ObservationTests(unittest.TestCase):
 
     def test_missing_ledger_event_despite_intact_stdout(self):
         source = bmc_cancel.TEMPLATE.read_text(encoding="utf-8")
-        damaged = source.replace("sim.ledger.record(7002, 1, 1)", "")
-        self.assertNotEqual(source, damaged)
-        with self.assertRaises(ValueError):
-            bmc_cancel.run_sim(damaged)
+        for event in (7002, 7004):
+            damaged = source.replace(f"sim.ledger.record({event}, 1, 1)", "")
+            self.assertNotEqual(source, damaged)
+            with self.assertRaises(ValueError):
+                bmc_cancel.run_sim(damaged)

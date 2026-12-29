@@ -10,7 +10,7 @@ class CancellationTests(unittest.TestCase):
         for mode, balance in (("leak", 1), ("double", -1), ("clean", 0)):
             with self.subTest(mode=mode):
                 result = replay(mode)
-                self.assertEqual(result["events"], ["claim", "cancel"] + ["return"] * (1 - balance))
+                self.assertEqual(result["events"], ["claim", "suspend", "cancel"] + ["return"] * (1 - balance))
                 self.assertEqual(result["decisions"][-1]["kind"], "INJECT_CANCEL")
                 if balance:
                     trace = result["counterexamples"]["ownership"]
