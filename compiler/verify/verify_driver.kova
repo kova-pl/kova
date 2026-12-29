@@ -21,7 +21,7 @@
 package stage1.verify.verify_driver
 
 import stage1.verify_cache.{read_proved, publish_proved}
-import stage1.verify.repro.{collection_queries, decode_arguments}
+import stage1.verify.repro.{collection_queries, decode_arguments, ReproSite, repro_site, ReproResult}
 import stage1.verify.proof_api.{VerifiedFactTable}
 import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
 import stage1.verify.proof_session.{FunctionProof, publish_facts, ProofSession, proof_key, verify_function, save_function, verify_vc}
@@ -146,6 +146,7 @@ pub fn verify_exit_code_for_verdict(v: i64) -> i64 {
 }
 
 pub struct VerifyOptions {
+    pub emit_repro_dir: String = "",
     pub revoked_rules: DomainVec[String],
     pub json_output: bool,
     pub output_format: String,
@@ -289,6 +290,10 @@ impl PcoFnFactsReport {
 }
 
 pub struct VerifyGoalReport {
+    pub repro_site: ReproSite = ReproSite {},
+    pub regression_source: String = "",
+    pub exact_replay: bool = false,
+    pub repro: ReproResult = ReproResult {},
     pub arguments_ready: bool = false,
     pub argument_decls: String = "",
     pub call_args: String = "",
@@ -1056,7 +1061,12 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             let (ready, decls, args) = if replay && st_code == VERIFY_STATUS_FAILED {
                 decode_arguments(hir, f, ce_copy)
             } else { (false, "", "") }
+            let site = if opts.emit_repro_dir != "" && st_code == VERIFY_STATUS_FAILED && !premise {
+                repro_site(hir, f, streams, g, sha256_hex(key.format() + semantic_field(g.kind) +
+                    semantic_field(g.goal_name) + fmt_i64(gi) + sha256_hex(g.semantic_smt)))
+            } else { ReproSite {} }
             report.results.push(VerifyGoalReport {
+                repro_site: site,
                 arguments_ready: ready, argument_decls: decls, call_args: args,
                 fn_name: fname,
                 goal_name: g.goal_name,
@@ -1988,6 +1998,14 @@ pub fn verify_format_json(report: VerifyReport) -> String {
             jb.end_object()
         }
         jb.end_array()
+        if r.repro.metadata_file != "" {
+            jb.begin_field_object("repro")
+            jb.field_str("status", r.repro.status)
+            jb.field_str("obligation_id", r.repro_site.id)
+            jb.field_str("test", r.repro.test_file)
+            jb.field_str("metadata", r.repro.metadata_file)
+            jb.end_object()
+        }
         jb.begin_field_object("replay")
         jb.field_str("status", r.replay.status)
         jb.field_bool("model_divergence", r.replay.model_divergence)

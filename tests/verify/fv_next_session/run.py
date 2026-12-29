@@ -133,6 +133,47 @@ fn wrong(p: Point, c: Color, v: Option[i32], a: [2]i32, xs: []i32) -> i32 {
         self.assertEqual(model["v.is_some"], "false")
         self.assertEqual(model["c.Red.0"], "0")
 
+    def test_durable_repro(self):
+        src = """
+@requires(x > 0)
+@ensures(result == x)
+fn wrong(x: i32) -> i32 { return 0 }
+"""
+        out = self.root / "regressions"
+        def generate():
+            r = self.verify(src, "--emit-repro", str(out), code=10)
+            goal = next(x for x in r["results"] if x["status"] == "failed")
+            self.assertEqual(goal["repro"]["status"], "reproduced")
+            meta = out / goal["repro"]["metadata"]
+            test = out / goal["repro"]["test"]
+            self.assertEqual(json.loads(meta.read_bytes())["status"], "reproduced")
+            self.assertIn("let __rp_0: i32 = 1", test.read_text())
+            proc = subprocess.run([KOVA, "test", str(test)], capture_output=True, timeout=260)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b"contract violation: @ensures(result == x)", proc.stderr + proc.stdout)
+            return test.read_bytes(), meta.read_bytes()
+
+        self.assertEqual(generate(), generate())
+
+    def test_exact_site(self):
+        out = self.root / "regressions"
+        report = self.verify("""
+@ensures(result > x)
+fn bump(x: i32) -> i32 { return x + 1 }
+""", "--emit-repro=" + str(out), code=10)
+        failed = next(r for r in report["results"] if r["status"] == "failed")
+        self.assertEqual(failed["goal"], "overflow_add")
+        self.assertEqual(failed["repro"]["status"], "reproduced")
+        # The two failing VCs replay the same input. Only the first guard
+        # actually traps, so the second obligation must remain symbolic.
+        report = self.verify("""
+@ensures(result == 1)
+@ensures(result == 2)
+fn wrong(x: i32) -> i32 { return 0 }
+""", "--emit-repro", str(out), code=10)
+        failed = [r for r in report["results"] if r["status"] == "failed"]
+        self.assertEqual([r["repro"]["status"] for r in failed], ["reproduced", "symbolic_only"])
+
     def test_deadline(self):
         self.install("""case "$(cat)" in
   *product*) sleep 0.09; echo unknown ;;

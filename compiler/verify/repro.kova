@@ -2,7 +2,11 @@
 //! Never splice a solver-supplied identifier, expression or raw literal.
 package stage1.verify.repro
 
-import stage1.kova_hir_model.{TypedHir, HirFunc}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HIR_EXPR_BINARY}
+import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
+import stage1.storage.artifact.{ArtifactRoot}
+import std.json.{JsonBuilder}
+import std.crypto.{blake3_hex}
 import stage1.kova_hir_pool.{hir_i64}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{VerifyVcGoal}
@@ -10,7 +14,7 @@ import stage1.verify.smt_enum.{hir_enum_payload_type}
 import stage1.verify.smt_emit.{smt_type_from_hir, smt_sanitize_ident, smt_scalar_sort, SmtParamInfo}
 import stage1.verify.z3_runner.{CounterexampleBinding}
 import std.fmt.{fmt_i64, fmt_u64}
-import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, trim}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, trim, ends_with, starts_with, contains}
 
 const COLLECTION_LIMIT: i64 = 16
 
@@ -220,4 +224,139 @@ pub fn decode_arguments(hir: TypedHir, f: HirFunc, model: DomainVec[Counterexamp
         decls = decls + "    let " + var_name + ": " + name + " = " + value + "\n"
     }
     return (true, decls, args)
+}
+
+pub struct ReproSite {
+    pub id: String = "",
+    pub start: i64 = 0,
+    pub end: i64 = 0,
+    pub left: String = "",
+    pub right: String = "",
+    pub op: String = "",
+    pub ty: String = "",
+}
+
+fn tokens(stream: SyntaxTokenStream, span: AstSpan) -> String {
+    let mut out = ""
+    for i in hir_i64(span.tok_start)..hir_i64(span.tok_end) {
+        if out != "" { out = out + " " }
+        out = out + stream.texts.index_get(i)
+    }
+    return out
+}
+
+// Arithmetic traps do not carry locations. For binary expressions isolate
+// the exact typed operation after both operands have been evaluated. Matching
+// the entry marker without an exit marker excludes traps elsewhere in the SUT.
+pub fn repro_site(hir: TypedHir, f: HirFunc, streams: DomainVec[SyntaxTokenStream],
+                  g: VerifyVcGoal, id: String) -> ReproSite {
+    let plain = ReproSite { id: id }
+    let file = builtin.to[i64](g.span.file_id)
+    if g.kind != "safety" || f.span.file_id != g.span.file_id || file >= streams.len() ||
+        g.span.tok_start < f.span.tok_start || g.span.tok_end > f.span.tok_end { return plain }
+    let stream = streams.index_get(file)
+    let first = hir_i64(g.span.tok_start)
+    let end = hir_i64(g.span.tok_end)
+    if first >= end || end > stream.len() { return plain }
+    for e in hir.exprs {
+        if e.kind != HIR_EXPR_BINARY || e.span.file_id != g.span.file_id ||
+            e.span.tok_start != g.span.tok_start || e.span.tok_end != g.span.tok_end { continue }
+        let op = if e.data0 == 43 && g.goal_name == "overflow_add" { "+" }
+            else if e.data0 == 45 && g.goal_name == "overflow_sub" { "-" }
+            else if e.data0 == 42 && g.goal_name == "overflow_mul" { "*" }
+            else if e.data0 == 47 && g.goal_name == "div_by_zero" { "/" }
+            else if e.data0 == 37 && g.goal_name == "rem_by_zero" { "%" } else { "" }
+        if op == "" || hir_i64(e.data1) >= hir.exprs.len() || hir_i64(e.data2) >= hir.exprs.len() { return plain }
+        let a = hir.exprs.index_get(hir_i64(e.data1))
+        let b = hir.exprs.index_get(hir_i64(e.data2))
+        if a.type_id != e.type_id || b.type_id != e.type_id || a.span.file_id != g.span.file_id ||
+            b.span.file_id != g.span.file_id || a.span.tok_start < e.span.tok_start ||
+            b.span.tok_end > e.span.tok_end || a.span.tok_end > b.span.tok_start { return plain }
+        return ReproSite { id: id, start: stream.offsets.index_get(first),
+            end: stream.offsets.index_get(end - 1) + stream.lengths.index_get(end - 1),
+            left: tokens(stream, a.span), right: tokens(stream, b.span), op: op,
+            ty: smt_type_from_hir(hir, e.type_id).type_name }
+    }
+    return plain
+}
+
+pub fn instrument_site(src: String, site: ReproSite) -> String {
+    if site.op == "" || site.end > src.len() { return src }
+    let call = "__fv_op(" + site.left + ", " + site.right + ")"
+    let helper = "\nfn __fv_op(a: " + site.ty + ", b: " + site.ty + ") -> " + site.ty + " {\n" +
+        "    println(\"fv-enter-" + site.id + "\")\n" +
+        "    let value = a " + site.op + " b\n" +
+        "    println(\"fv-leave-" + site.id + "\")\n    return value\n}\n"
+    return byte_slice(src, 0, site.start) + call + byte_slice(src, site.end, src.len()) + helper
+}
+
+pub fn regression_test(src: String, site: ReproSite, name: String, decls: String, args: String,
+                       returns_void: bool) -> String {
+    let invoke = if returns_void { "    " } else { "    let _ = " }
+    return src + "\n@test(\"regression " + site.id + "\")\nfn __fv_regression() {\n" +
+        decls + invoke + name + "(" + args + ")\n}\n\nfn main() { __fv_regression() }\n"
+}
+
+pub fn matches_obligation(site: ReproSite, kind: String, detail: String, line: i64,
+                          code: i64, stdout: String, stderr: String) -> bool {
+    if code != 101 { return false }
+    let trap = trim(stderr)
+    if kind == "ensures" {
+        // A conjunct, another guard on the same line, an entry failure or a
+        // generic nonzero exit is insufficient evidence for this obligation.
+        return starts_with(detail, "@ensures(") && !contains(detail, "&&") &&
+            starts_with(trap, "keel runtime trap: contract violation: " + detail + " at ") &&
+            ends_with(trap, "replay_harness.kova:" + fmt_i64(line))
+    }
+    if kind != "safety" || site.op == "" || !ends_with(trim(stdout), "fv-enter-" + site.id) { return false }
+    if site.op == "/" || site.op == "%" {
+        return trap == "keel runtime trap: division by zero" || trap == "keel runtime trap: remainder by zero"
+    }
+    return trap == "keel runtime trap: arithmetic overflow"
+}
+
+pub struct ReproResult {
+    pub status: String = "symbolic_only",
+    pub test_file: String = "",
+    pub metadata_file: String = "",
+}
+
+// Publish the metadata last. Readers can check the digest of the exact source
+// compiled above, including when a previous publication was interrupted.
+pub fn emit_repro(dir: String, site: ReproSite, source: String, matched: bool,
+                  function: String, goal: String, kind: String, line: i64, col: i64,
+                  model: DomainVec[CounterexampleBinding], reason: String) -> Result[ReproResult, String] {
+    let fs = ArtifactRoot.open(dir) catch { return Err("cannot open --emit-repro directory") }
+    defer fs.destroy()
+    let stem = "regression_" + site.id
+    let test = if source != "" { stem + "_test.kova" } else { "" }
+    let meta = stem + ".json"
+    let status = if matched && source != "" { "reproduced" } else { "symbolic_only" }
+    if source != "" && !fs.write_atomic(test, source) { return Err("cannot publish regression test") }
+    let mut jb = JsonBuilder.create()
+    defer jb.close()
+    jb.begin_object()
+    jb.field_str("schema", "kova.verify.repro.v1")
+    jb.field_str("obligation_id", site.id)
+    jb.field_str("function", function)
+    jb.field_str("goal", goal)
+    jb.field_str("kind", kind)
+    jb.field_i64("line", line)
+    jb.field_i64("col", col)
+    jb.field_str("status", status)
+    jb.field_str("test", test)
+    if source != "" { jb.field_str("source_digest", blake3_hex(source)) }
+    if !matched { jb.field_str("reason", reason) }
+    jb.begin_field_array("witness")
+    for binding in model {
+        jb.begin_object()
+        jb.field_str("name", binding.name)
+        jb.field_str("type", binding.kova_type)
+        jb.field_str("value", binding.value)
+        jb.end_object()
+    }
+    jb.end_array()
+    jb.end_object()
+    if !fs.write_atomic(meta, jb.finish() + "\n") { return Err("cannot publish regression metadata") }
+    return Ok(ReproResult { status: status, test_file: test, metadata_file: meta })
 }
