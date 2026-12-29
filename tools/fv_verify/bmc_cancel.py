@@ -49,9 +49,24 @@ def replay(mode):
         raise ValueError("unsupported cancellation prefix")
     unmapped = [s for s, e in zip(steps, events) if e not in ("claim", "suspend", "cancel", "return")]
     cleanup = "\n                    ".join("left -= 1" for e in events if e == "return")
+    source = TEMPLATE.read_text(encoding="utf-8").replace("// CLEANUP", cleanup)
+    lines, sim = run_sim(source)
+    observed = [line[4:] for line in lines if line.startswith("OBS ")]
+    outcome, = [line[7:] for line in lines if line.startswith("RESULT ")]
+    decisions = sim["data"]["decisions"]
+    expected = [dict(kind="STEP_TASK", subject=1, value=i) for i in (1, 2, 3)]
+    expected.append(dict(kind="INJECT_CANCEL", subject=1, value=1))
+    if (decisions != expected
+            or outcome != mode or observed != [e for e in events if e in ("claim", "cancel", "return")]):
+        raise ValueError("incomplete or divergent Sim replay")
+    return dict(report, outcome=outcome, unmapped=unmapped, decisions=decisions,
+                build=sim["build_id"], dropped=sim["coverage"]["dropped"], events=observed)
+
+
+def run_sim(source):
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "main.kova"
-        src.write_text(TEMPLATE.read_text(encoding="utf-8").replace("// CLEANUP", cleanup),
+        src.write_text(source,
                        encoding="utf-8", newline="\n")
         run = subprocess.run([os.getenv("KOVA_BIN", ROOT / "build/local-dev/kova"), "run", src],
                              timeout=240, capture_output=True, encoding="utf-8")
@@ -59,14 +74,8 @@ def replay(mode):
             raise ValueError(run.stderr[-2000:])
     lines = run.stdout.splitlines()
     sim, = [json.loads(line[4:]) for line in lines if line.startswith("SIM ")]
-    observed = [line[4:] for line in lines if line.startswith("OBS ")]
-    outcome, = [line[7:] for line in lines if line.startswith("RESULT ")]
-    decisions = sim["data"]["decisions"]
-    expected = [dict(kind="STEP_TASK", subject=1, value=i) for i in (1, 2, 3)]
-    expected.append(dict(kind="INJECT_CANCEL", subject=1, value=1))
-    if (decisions != expected or sim["coverage"]["dropped"] or sim["coverage"]["missing"]
+    if (sim["coverage"]["dropped"] or sim["coverage"]["missing"]
             or sim["data"]["hash_verified"] is not True or sim["status"] != "ok"
-            or outcome != mode or observed != [e for e in events if e in ("claim", "cancel", "return")]):
-        raise ValueError("incomplete or divergent Sim replay")
-    return dict(report, outcome=outcome, unmapped=unmapped, decisions=decisions,
-                build=sim["build_id"], events=observed)
+            or not sim["build_id"] or sim["schema_version"] != 1):
+        raise ValueError("incomplete Sim replay")
+    return lines, sim
