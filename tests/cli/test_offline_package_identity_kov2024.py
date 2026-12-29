@@ -166,6 +166,25 @@ class OfflinePackageIdentity(unittest.TestCase):
                     "package app\nimport identity\nfn main() -> i64 { return 0 }\n")
                 assert "ambiguous project import" in cli(tmp_path, "check", "main.kova", ok=False)
 
+    def test_hydrated_experimental_provider(self):
+        work = self.workspace()
+        provider = work / "preview.kova"
+        provider.write_text("@experimental\npackage std.pack_preview\npub fn sample() -> i64 { return 42 }\n")
+        bundle = work / "std.sysroot"
+        cli(work, "sysroot", "build", "--strict", "-o", str(bundle), str(provider))
+        provider.unlink()
+        (work / "main.kova").write_text(
+            "package app\nimport std.pack_preview as p\nfn main() -> i64 { return p.sample() }\n")
+        with patch.dict(os.environ, KOVA_QUERY_CHECK="1", KOVA_STD_SYSROOT=str(bundle)):
+            for selection in ("std.pack", "std.pack_preview"):
+                (work / "mod.kova").write_text(
+                    f'Mod {{ name: "app", version: "0.1.0", allow_experimental: ["{selection}"] }}\n')
+                exact = selection == "std.pack_preview"
+                result = cli(work, "check", "main.kova", ok=exact)
+                if not exact:
+                    self.assertIn("E0987", result)
+                    self.assertIn("std.pack_preview", result)
+
     def test_experimental_header_whitespace(self):
         work = self.workspace()
         (work / "labs").mkdir()

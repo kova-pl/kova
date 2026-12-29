@@ -12,6 +12,7 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_borrow
 import kova_query_graph
+import kova_query_scan.{scan_package_experimental}
 import kova_query_dag
 import kova_query_cache
 import stage1.pir.cbpir_format.{cbpir_validate_blob}
@@ -30,10 +31,10 @@ extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
 /// Little-endian encoding of `"KSYS1\0\0\0"`.
 pub const KSYS_MAGIC_U64: u64 = 0x000000315359534b
-pub const KSYS_VERSION: u32 = 1
+pub const KSYS_VERSION: u32 = 2
 pub const KSYS_FLAG_HAS_BLAKE3: u32 = 0x00000001
 pub const KSYS_HEADER_SIZE: i64 = 152       // 19 * 8 bytes (8-byte aligned)
-pub const KSYS_MOD_ENTRY_SIZE: i64 = 72     // 9 * 8 bytes (8-byte aligned)
+pub const KSYS_MOD_ENTRY_SIZE: i64 = 80     // 10 * 8 bytes (8-byte aligned)
 pub const KSYS_DEP_ENTRY_SIZE: i64 = 4      // u32 target module index
 pub const KSYS_MAX_BUNDLE_BYTES: u64 = 268435456 // 256 MiB safety cap
 
@@ -65,6 +66,7 @@ pub struct SysrootModuleEntry {
     pub pkg_name_len: u32,
     pub dep_start: u32,
     pub dep_len: u32,
+    pub experimental: bool,
     pub exports_digest: u64,
     pub hir_digest: u64,
     pub cbpir_digest: u64,
@@ -270,7 +272,10 @@ pub fn sysroot_read_module_entry(bytes: DomainBytes, hdr: SysrootHeader, index: 
     let off = builtin.bitcast[i64](hdr.mod_index_off) + index * KSYS_MOD_ENTRY_SIZE
     if off < KSYS_HEADER_SIZE || off + KSYS_MOD_ENTRY_SIZE > bytes.len() { return Err("sysroot: module entry offset out of bounds") }
     let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+    let experimental = ksys_read_u64_at(base, off + 72)
+    if experimental > 1 { return Err("sysroot: invalid experimental flag") }
     return Ok(SysrootModuleEntry {
+        experimental: experimental == 1,
         pkg_name_sym: ksys_read_u32_at(base, off), pkg_name_len: ksys_read_u32_at(base, off + 4),
         dep_start: ksys_read_u32_at(base, off + 8), dep_len: ksys_read_u32_at(base, off + 12),
         exports_digest: ksys_read_u64_at(base, off + 16), hir_digest: ksys_read_u64_at(base, off + 24),
@@ -413,6 +418,7 @@ impl SysrootPkgGroup {
 }
 
 struct CompiledSysrootMod {
+    experimental: bool,
     pkg_name: String,
     dep_topo_indices: DomainVec[u32],
     exports_digest: u64,
@@ -841,6 +847,7 @@ fn ksys_write_bundle_into(
         ksys_put_u64(out, builtin.bitcast[u64](cm.exports_blob.len()))?
         ksys_put_u64(out, builtin.bitcast[u64](cbp_offs.index_get(i)))?
         ksys_put_u64(out, builtin.bitcast[u64](cm.cbpir_blob.len()))?
+        ksys_put_u64(out, if cm.experimental { 1 } else { 0 })?
         i += 1
     }
     ksys_pad_align8(out)?
@@ -920,7 +927,9 @@ pub fn sysroot_build_bundle_bytes(std_files: DomainVec[(String, String)]) -> Res
         let asts = DomainVec[AstArena].with_capacity(fcount)
         let ast_digests = DomainVec[u64].with_capacity(fcount)
         let mut fi: i64 = 0
+        let mut experimental = false
         while fi < fcount {
+            if scan_package_experimental(g.sources.index_get(fi)) { experimental = true }
             let arena = parse_source(g.sources.index_get(fi), g.paths.index_get(fi), builtin.truncate[u16](next_file_id))
             next_file_id += 1
             ast_digests.push(query_compute_ast_digest(arena))
@@ -998,6 +1007,7 @@ pub fn sysroot_build_bundle_bytes(std_files: DomainVec[(String, String)]) -> Res
         hir.destroy()
 
         compiled.push(CompiledSysrootMod {
+            experimental: experimental,
             pkg_name: g.pkg_name,
             dep_topo_indices: dep_topo_ids,
             exports_digest: exp_digest,
@@ -1126,6 +1136,7 @@ pub fn sysroot_hydrate_query_db_bytes(db: QueryDb, bundle: DomainBytes, sentinel
         let pid = db.register_package(pkg_name, fids, dep_pids)
         dep_pids.destroy()
         mod_pkg_ids.push(pid)
+        if entry.experimental { db.experimental_sysroot_packages.push(pkg_name) }
 
         // Transfer ownership of `sidecar.exports`, `cbpir_blob`, `sidecar.cgus`, `qdeps` into `db`
         db.install_hydrated_pkg(pid, sidecar.exports, entry.hir_digest, cbpir_blob, entry.cbpir_digest, sidecar.cgus, qdeps)
