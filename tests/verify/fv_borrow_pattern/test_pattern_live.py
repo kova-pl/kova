@@ -27,22 +27,31 @@ class PatternDifferential(unittest.TestCase):
         for name, ty, arms in cases():
             with self.subTest(name=name):
                 report = analyze(ty, arms)
-                source, first = program(ty, arms)
-                diagnostics = live.check(source)
-                context = (source, report, diagnostics)
-                errors = [d for d in diagnostics if d["severity"] == "error"]
-                self.assertEqual([d["code"] for d in errors],
-                                 ["E0846"] if report.missing else [], context)
+                self.check_report(name, ty, arms, report)
                 if report.missing:
-                    self.assertIn("missing witness", errors[0]["message"], context)
-                warnings = [d for d in diagnostics if d["code"] == "W0105"]
-                unreachable = sorted(d["line"] - first for d in warnings
-                                     if "unreachable match arm" in d["message"])
-                self.assertEqual(unreachable, list(report.unreachable), context)
+                    # A concrete hole must still be useful after all prior arms.
+                    extended = [*arms, Arm(report.missing.value)]
+                    filled = analyze(ty, extended)
+                    self.assertIsNotNone(filled.selected[-1], report.missing)
+                    self.check_report(name, ty, extended, filled)
 
-                # The partial overlap shadows literals 16 and 17 inside a
-                # reachable OR. Kova uses W0105 for these alternatives too.
-                alternatives = [d["line"] - first for d in warnings
-                                if "unreachable or-pattern alternative" in d["message"]]
-                self.assertEqual(alternatives, [1, 1] if name == "partial_interval" else [], context)
-                self.assertEqual(len(unreachable) + len(alternatives), len(warnings), context)
+    def check_report(self, name, ty, arms, report):
+        source, first = program(ty, arms)
+        diagnostics = live.check(source)
+        context = (source, report, diagnostics)
+        errors = [d for d in diagnostics if d["severity"] == "error"]
+        self.assertEqual([d["code"] for d in errors],
+                         ["E0846"] if report.missing else [], context)
+        if report.missing:
+            self.assertIn("missing witness", errors[0]["message"], context)
+        warnings = [d for d in diagnostics if d["code"] == "W0105"]
+        unreachable = sorted(d["line"] - first for d in warnings
+                             if "unreachable match arm" in d["message"])
+        self.assertEqual(unreachable, list(report.unreachable), context)
+
+        # The partial overlap shadows literals 16 and 17 inside a
+        # reachable OR. Kova uses W0105 for these alternatives too.
+        alternatives = [d["line"] - first for d in warnings
+                        if "unreachable or-pattern alternative" in d["message"]]
+        self.assertEqual(alternatives, [1, 1] if name == "partial_interval" else [], context)
+        self.assertEqual(len(unreachable) + len(alternatives), len(warnings), context)
