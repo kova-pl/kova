@@ -109,6 +109,14 @@ class OfflinePackageIdentity(unittest.TestCase):
         cli(work, "check", source.name)
         self.assertIn("E0986", cli(work, "check", "--emit-bmeta", source.name, ok=False))
 
+    def test_private_error_union_member(self):
+        work = self.workspace()
+        (work / "library.kova").write_text(
+            "package library\npub enum Visible { Bad }\nenum Hidden { Other }\n"
+            "pub fn read() -> Result[i64, Visible | Hidden] { return Ok(1) }\n",
+            encoding="utf-8")
+        self.assertIn("E0986", cli(work, "check", "library.kova", ok=False))
+
     def test_private_representation(self):
         for declaration in [
             "pub type Leak = Hidden",
