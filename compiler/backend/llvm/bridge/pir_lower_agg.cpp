@@ -375,6 +375,46 @@ llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint
     }
     return thunk;
 }
+// Only trust a directly preceding store to this alloca. A type alone
+// cannot validate FFI bytes, and an intervening write could alias the slot.
+llvm::Value* PirLowerer::load_local_tag(const PirPlace& pl, llvm::Type* ty) {
+    const auto* t = types_.raw_type(pl.type_id);
+    const bool opt = types_.is_niche_opt(pl.type_id);
+    if (!t || (!opt && t->kind != CBPIR_TY_ENUM) || !llvm::isa<llvm::AllocaInst>(pl.ptr)) return nullptr;
+    auto ip = builder_.GetInsertPoint();
+    if (ip == builder_.GetInsertBlock()->begin()) return nullptr;
+    auto* store = llvm::dyn_cast<llvm::StoreInst>(&*--ip);
+    if (!store || store->getPointerOperand() != pl.ptr) return nullptr;
+    auto* v = store->getValueOperand();
+    if (v->getType() != ty || (opt && !ty->isIntegerTy())) return nullptr;
+    if (opt) t = types_.raw_type(t->first);
+    if (!t) return nullptr;
+    uint64_t bound = 3; // Option[bool] encodes false, true and None.
+    if (opt && t->kind == CBPIR_TY_BOOL && ty->isIntegerTy(8)) {
+        auto* z = llvm::dyn_cast<llvm::ZExtInst>(v);
+        auto* c = llvm::dyn_cast<llvm::ConstantInt>(v);
+        if (!(z && z->getSrcTy()->isIntegerTy(1)) && !(c && c->getValue().ult(bound))) return nullptr;
+    } else {
+        if (t->kind != CBPIR_TY_ENUM || (t->flags & (CBPIR_TYF_EXPLICIT_TAG | CBPIR_TYF_STRUCT_C | CBPIR_TYF_C_ABI)) ||
+            !t->extra_len || uint64_t(t->extra_start) + t->extra_len > view_.variant_count) return nullptr;
+        auto* c = llvm::dyn_cast<llvm::Constant>(v);
+        if (!c) return nullptr;
+        auto* tag = llvm::dyn_cast_or_null<llvm::ConstantInt>(opt ? c : c->getAggregateElement(0u));
+        bound = uint64_t(t->extra_len) + opt;
+        if (!tag || !llvm::isUIntN(tag->getBitWidth(), bound) || !tag->getValue().ult(bound)) return nullptr;
+        for (unsigned i = 0; i < t->extra_len; ++i) {
+            const auto& variant = view_.variants[t->extra_start + i];
+            if (variant.tag != i || variant.params_len) return nullptr;
+        }
+    }
+    auto* tag_ty = opt ? ty : ty->getStructElementType(0);
+    auto* tag = builder_.CreateAlignedLoad(tag_ty, pl.ptr, llvm::Align(pl.align));
+    const auto bits = tag_ty->getIntegerBitWidth();
+    tag->setMetadata(llvm::LLVMContext::MD_range, llvm::MDBuilder(ctx_).createRange(
+        llvm::APInt(bits, 0), llvm::APInt(bits, bound)));
+    if (opt) return tag;
+    return builder_.CreateInsertValue(llvm::Constant::getNullValue(ty), tag, {0u});
+}
 bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std::string& err) {
     auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
     if (types_.is_text(val.type_id)) {
@@ -386,10 +426,6 @@ bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std
         auto* is_inline = builder_.CreateICmpULT(tag, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 64u));
         auto* sel = builder_.CreateSelect(is_inline, short_len, long_len);
         auto* len64 = builder_.CreateZExt(sel, i64_ty);
-        if (len64->getType()->isIntegerTy(64) && !llvm::isa<llvm::ConstantInt>(len64)) {
-            auto* nonneg = builder_.CreateICmpSGE(len64, llvm::ConstantInt::get(i64_ty, 0));
-            builder_.CreateAssumption(nonneg);
-        }
         out = {len64, CBPIR_NONE, 0};
         return true;
     }
@@ -398,10 +434,6 @@ bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std
     if (val.v->getType()->isStructTy() && val.v->getType()->getStructNumElements() >= 2u) {
         auto* len = builder_.CreateExtractValue(val.v, {1u});
         if (len->getType() != i64_ty) len = builder_.CreateZExt(len, i64_ty);
-        if (len->getType()->isIntegerTy(64) && !llvm::isa<llvm::ConstantInt>(len)) {
-            auto* nonneg = builder_.CreateICmpSGE(len, llvm::ConstantInt::get(i64_ty, 0));
-            builder_.CreateAssumption(nonneg);
-        }
         out = {len, CBPIR_NONE, 0};
         return true;
     }
@@ -1308,9 +1340,10 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 } else {
                     builder_.CreateAlignedStore(val.v, ep, llvm::Align(elem_align));
                 }
-                builder_.CreateAlignedStore(builder_.CreateAdd(ci, llvm::ConstantInt::get(wty, 1), "", true, false),
+                builder_.CreateAlignedStore(builder_.CreateAdd(ci, llvm::ConstantInt::get(wty, 1), "", true,
+                    aty->getNumElements() <= uint64_t(llvm::maxIntN(wty->getIntegerBitWidth()))),
                                             idx_slot, llvm::Align(config_.pointer_bits / 8u));
-                builder_.CreateBr(hbb);
+                emit_finite_backedge(hbb);
                 builder_.SetInsertPoint(ebb);
             }
             record_ssa({builder_.CreateAlignedLoad(aty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
@@ -1630,7 +1663,13 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         emit_trap_if(fctx, checked.oob, 2, "slice range out of bounds");
         llvm::Value* start_w = narrow_checked_index_to_word(builder_, checked.start_cmp, types_.word_type());
         llvm::Value* end_w = narrow_checked_index_to_word(builder_, checked.end_cmp, types_.word_type());
-        llvm::Value* count = builder_.CreateSub(end_w, start_w, "", true, false);
+        // The guard proves 0 <= start <= end. A signed end fitting the word
+        // also bounds the difference by SIGNED_MAX, even for foreign slices.
+        const bool signed_fit = !types_.is_unsigned(end_v.type_id) &&
+            end_v.v->getType()->getIntegerBitWidth() <= types_.word_type()->getIntegerBitWidth();
+        llvm::Value* count = builder_.CreateSub(end_w, start_w, "", true, signed_fit);
+        if (signed_fit && !llvm::isa<llvm::Constant>(count))
+            builder_.CreateAssumption(builder_.CreateICmpSGE(count, llvm::ConstantInt::get(count->getType(), 0)));
         auto* ptr = builder_.CreateGEP(elem_ty, base_ptr, {start_w});
         if (ins.opcode == CBPIR_OP_STRING_SUB) {
             PirPlace out_slot = alloc_local(fctx, ins.type_id, err, "str.sub.out");
