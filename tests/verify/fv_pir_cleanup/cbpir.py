@@ -207,8 +207,12 @@ class Structured:
             if tag == 4:
                 self.store(self.module.sym[dst], val)
             else:
-                require(tag == 1 and self.pod.inst[dst].op == 43, ins)
-                pair, index = self.value(self.pod.inst[dst].a)
+                target = self.pod.inst[dst]
+                require(tag == 1 and target.op in (43, 71), ins)
+                if target.op == 71:  # stable local FIELD projection
+                    pair, index = self.value(target.a), target.b
+                else:  # captured address, DEREF
+                    pair, index = self.value(target.a)
                 place = ("p.a", "p.b")[index]
                 pair[index] = Item(val.number, place)
                 self.edges.append(("store", place, val.number))

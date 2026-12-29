@@ -169,7 +169,16 @@ class CompilerTests(unittest.TestCase):
         counts = tuple(kinds.count(k) for k in ("whole", "field", "rollback"))
         self.assertEqual(counts, GUARD_COUNTS[name], name)
         annotated = {i for i, ins in enumerate(pod.inst) if ins.op == 19 and ins.flags & AUX}
-        self.assertEqual(annotated, set(sites), f"{name} drop.obligation metadata")
+        # A replacement can test the parent without consuming it. Identify
+        # consuming guards by the disarm in their body, independently of AUX.
+        consuming = set()
+        for index in sites:
+            branch = pod.inst[index]
+            guard = pod.inst[branch.a].a
+            first = pod.inst[pod.blocks[branch.b].roots[0]]
+            if first.op == 52 and module.args(first)[:2] == [4, guard]:
+                consuming.add(index)
+        self.assertEqual(annotated, consuming, f"{name} drop.obligation metadata")
         self.assertEqual({i for fn, i in visited if fn == name}, set(sites), name)
 
     def test_structured(self):
@@ -278,31 +287,42 @@ class CompilerTests(unittest.TestCase):
             struct.pack_into("<H", missing, pod.offset + 32*first, 0)  # NOP
             bad.write_text(missing.hex(), encoding="utf-8", newline="\n")
 
-            # Reuse the spare SET to redirect the shared DEREF after dropping
-            # p.a. Leave both guard updates and the store itself intact.
-            def reservation(store):
-                deref = pod.inst[module.args(pod.inst[store])[1]]
-                sym = pod.inst[deref.a].a
-                self.assertTrue(module.sym[sym].startswith("$assign_place_"))
-                return next(i for i in roots if pod.inst[i].op == 51 and pod.inst[i].a == sym)
-
-            a, b = reservation(first), reservation(second)
-            spare, = [i for i in roots if pod.inst[i].op == 52 and module.args(pod.inst[i])[0] == 4
-                      and module.sym[module.args(pod.inst[i])[1]].startswith("spare$")]
             fmt = f"<{len(roots)}I"
             late = blob.copy()
             late_roots = roots.copy()
-            late_roots.remove(a)
-            late_roots.insert(late_roots.index(first) + 1, a)
+            target = pod.inst[module.args(pod.inst[first])[1]]
+            if target.op == 71:
+                # A stable FIELD needs no address reservation. Delay its SET
+                # past return, then independently redirect just the write.
+                late_roots.remove(first)
+                late_roots.append(first)
+                other = module.args(pod.inst[second])[1]
+                self.assertEqual(pod.inst[other].op, 71)
+                struct.pack_into("<I", blob, module.extra_offset + 4*(pod.inst[first].a + 1), other)
+            else:
+                self.assertEqual(target.op, 43)
+                # Reuse the spare SET to redirect the shared DEREF after dropping
+                # p.a. Leave both guard updates and the store itself intact.
+                def reservation(store):
+                    deref = pod.inst[module.args(pod.inst[store])[1]]
+                    sym = pod.inst[deref.a].a
+                    self.assertTrue(module.sym[sym].startswith("$assign_place_"))
+                    return next(i for i in roots if pod.inst[i].op == 51 and pod.inst[i].a == sym)
+
+                a, b = reservation(first), reservation(second)
+                spare, = [i for i in roots if pod.inst[i].op == 52 and module.args(pod.inst[i])[0] == 4
+                          and module.sym[module.args(pod.inst[i])[1]].startswith("spare$")]
+                late_roots.remove(a)
+                late_roots.insert(late_roots.index(first) + 1, a)
+                roots.remove(spare)
+                roots.insert(roots.index(first), spare)
+                struct.pack_into(fmt, blob, block.roots_offset, *roots)
+                struct.pack_into("<4I", blob, module.extra_offset + 4*pod.inst[spare].a,
+                                 4, pod.inst[a].a, 1, pod.inst[b].b)
             struct.pack_into(fmt, late, block.roots_offset, *late_roots)
             late_file = tmp / "late.hex"
             late_file.write_text(late.hex(), encoding="utf-8", newline="\n")
 
-            roots.remove(spare)
-            roots.insert(roots.index(first), spare)
-            struct.pack_into(fmt, blob, block.roots_offset, *roots)
-            struct.pack_into("<4I", blob, module.extra_offset + 4*pod.inst[spare].a,
-                             4, pod.inst[a].a, 1, pod.inst[b].b)
             redirected = Structured(Module(blob), "replace_fields")
             redirected.run()
             self.assertIn(("store", "p.b", 3), redirected.edges)
