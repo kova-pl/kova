@@ -8,10 +8,10 @@ import stage1.pir.cbpir_format.{
     cbpir_read_const, cbpir_read_type, CBPIR_CONST_BOOL, CBPIR_TY_BOOL, CBPIR_OP_CONST,
     CBPIR_PLACE_ROOT_DROP, CBPIR_BIND_INIT, CBPIR_BIND_MOVE, CBPIR_BIND_GUARD, CBPIR_BIND_WRITE,
     CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_VAR, CBPIR_OP_DEREF,
-    CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_BRANCH, CBPIR_OP_SWITCH, CBPIR_OP_JUMP,
-    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_INVOKE, CBPIR_OP_DYN_CALL,
-    CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_SPAWN_CLOSURE,
-    CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_BLOCK, CBPIR_OP_SELECT_WAIT,
+    CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_PARAM, CBPIR_OP_VOID_VAL, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_COPY, CBPIR_OP_LOAD, CBPIR_OP_EXTRACT, CBPIR_OP_CAST, CBPIR_OP_ADDRESS_OF,
+    CBPIR_OP_NEG, CBPIR_OP_BITCAST, CBPIR_OP_WIDEN, CBPIR_OP_WRAP, CBPIR_OP_INTOP,
+    CBPIR_OP_ADD, CBPIR_OP_LT, CBPIR_OP_REM, CBPIR_OP_STR_CONCAT, CBPIR_OP_INSERT,
     CBPIR_XTAG_VALUE, CBPIR_XTAG_SYM, CBPIR_XTAG_BINDING, CbpirInst, CbpirBlock
 }
 import stage1.storage.map.{DomainMap}
@@ -72,19 +72,34 @@ fn cbpir_write_root(insts: DomainVec[CbpirInst], aliases: DomainMap[u32, u32],
     return CBPIR_NONE
 }
 
-// A call inside a LET or SET operand can rebind a pointer by mutable
-// reference, even when the statement itself assigns a different symbol.
-// Argument modes are not available here, so conservatively forget aliases.
-fn cbpir_linear(insts: DomainVec[CbpirInst], prior: i64, at: i64) -> bool {
-    if prior < 0 || prior >= at { return false }
-    for i in (prior + 1)..at {
-        let op = insts.index_get(i).opcode
-        if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_INVOKE ||
-           op == CBPIR_OP_DYN_CALL || op == CBPIR_OP_MUST_TAIL_CALL ||
-           op == CBPIR_OP_SPAWN_CLOSURE { return false }
-        if op == CBPIR_OP_BLOCK || op == CBPIR_OP_BRANCH || op == CBPIR_OP_JUMP ||
-           op == CBPIR_OP_SWITCH || op == CBPIR_OP_SELECT_WAIT ||
-           (op >= CBPIR_OP_WHILE && op <= CBPIR_OP_WITH_EXPR) { return false }
+// An operand can be emitted before an earlier statement and evaluated after
+// it. Follow value edges, treating calls, control flow and opaque encodings as
+// barriers. Only direct, call-free expression trees preserve address aliases.
+fn cbpir_preserves_aliases(insts: DomainVec[CbpirInst], value: u32, at: u32,
+                           work: DomainVec[u32], seen: DomainMap[u32, bool]) -> bool {
+    work.clear()
+    seen.clear()
+    work.push(value)
+    while !work.is_empty() {
+        let id = work.pop() ?? { return false }
+        if id >= at { return false }
+        if seen.insert(id, true).is_some() { continue }
+        let ins = insts.index_get(builtin.to[i64](id))
+        let op = ins.opcode
+        if op == CBPIR_OP_VAR || op == CBPIR_OP_CONST || op == CBPIR_OP_PARAM ||
+           op == CBPIR_OP_VOID_VAL || op == CBPIR_OP_FN_ADDR ||
+           (op == CBPIR_OP_ADDR_LOCAL && ins.op1 == 0) { continue }
+        if op == CBPIR_OP_FIELD || op == CBPIR_OP_COPY || op == CBPIR_OP_LOAD ||
+           op == CBPIR_OP_EXTRACT || op == CBPIR_OP_CAST || op == CBPIR_OP_ADDRESS_OF ||
+           op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN || op == CBPIR_OP_WRAP ||
+           (op >= CBPIR_OP_NEG && op <= CBPIR_OP_DEREF) ||
+           (op == CBPIR_OP_ADDR_LOCAL && ins.op1 == 1) {
+            work.push(ins.op0)
+        } else if (op >= CBPIR_OP_ADD && op <= CBPIR_OP_LT) || op == CBPIR_OP_INSERT ||
+                  (op >= CBPIR_OP_REM && op <= CBPIR_OP_STR_CONCAT) || op == CBPIR_OP_INTOP {
+            work.push(ins.op0)
+            work.push(ins.op1)
+        } else { return false }
     }
     return true
 }
@@ -94,18 +109,22 @@ pub fn cbpir_index_writes(insts: DomainVec[CbpirInst], blocks: DomainVec[CbpirBl
                           extra: DomainVec[u32], fields: DomainVec[u32]) -> DomainMap[u32, CbpirWrite] {
     let writes = DomainMap[u32, CbpirWrite].new()
     let aliases = DomainMap[u32, u32].new()
+    let work = DomainVec[u32].new()
+    let seen = DomainMap[u32, bool].new()
+    defer work.drop()
+    defer seen.drop()
     defer aliases.drop()
     for b in 0..blocks.len() {
         let block = blocks.index_get(b)
         aliases.clear()
-        let mut prior: i64 = -1
         for j in 0..builtin.to[i64](block.insts_len) {
             let id = extra.index_get(builtin.to[i64](block.insts_start) + j)
             let at = builtin.to[i64](id)
             let ins = insts.index_get(at)
-            if !aliases.is_empty() && !cbpir_linear(insts, prior, at) { aliases.clear() }
-            prior = at
             if ins.opcode == CBPIR_OP_LET {
+                if !aliases.is_empty() && !cbpir_preserves_aliases(insts, ins.op1, id, work, seen) {
+                    aliases.clear()
+                }
                 cbpir_rebind_address(insts, aliases, ins.op0, ins.op1, id)
                 continue
             }
@@ -124,11 +143,15 @@ pub fn cbpir_index_writes(insts: DomainVec[CbpirInst], blocks: DomainVec[CbpirBl
             }
             let first = fields.len()
             let mut dst = extra.index_get(es + 1)
+            let rhs = extra.index_get(es + n - 1)
+            if !aliases.is_empty() && (!cbpir_preserves_aliases(insts, rhs, id, work, seen) ||
+               (tag == CBPIR_XTAG_VALUE && !cbpir_preserves_aliases(insts, dst, id, work, seen))) {
+                aliases.clear()
+            }
             if tag == CBPIR_XTAG_VALUE {
                 dst = cbpir_write_root(insts, aliases, dst, id, fields)
             } else if tag != CBPIR_XTAG_SYM && tag != CBPIR_XTAG_BINDING { dst = CBPIR_NONE }
             if dst == CBPIR_NONE { aliases.clear(); continue }
-            let rhs = extra.index_get(es + n - 1)
             if first == fields.len() { cbpir_rebind_address(insts, aliases, dst, rhs, id) }
             let _ = writes.insert(id, CbpirWrite { root: dst, rhs: rhs, first: first, end: fields.len() })
         }
