@@ -1191,8 +1191,13 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 if has_file_alias || (!ctx.global_by_name.contains(rname) && !ctx.type_by_name.contains(rname)) {
                     let qbase = ctx.resolve_import_alias(arena.file_id, rname)
                     let qfn = qbase + "." + mname
-                    if let Some(fid) = ctx.func_by_name.get(qfn) {
+                    let (target, bound) = ctx.lookup_call(hir, arena.file_id, qfn)
+                    if let Some(fid) = target {
                         return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, qfn, fid, meth_targs_ast, a_start, a_len, expected)
+                    }
+                    if bound && !ctx.global_by_name.contains(qfn) {
+                        hir.diags.error("E0200", field_node.span, "unresolved identifier `" + qfn + "`")
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                     }
                 }
             }
@@ -2181,20 +2186,13 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     // 3. Direct function call in `ctx.func_by_name`
     let lookup_fn = ctx.resolve_import_alias(arena.file_id, direct_name)
     if !str_eq(lookup_fn, "") {
-        let mut opt_fid = ctx.func_by_name.get(lookup_fn)
-        if opt_fid.is_none() && !str_eq(lookup_fn, direct_name) {
+        let (mut opt_fid, bound) = ctx.lookup_call(hir, arena.file_id, lookup_fn)
+        if bound && opt_fid.is_none() && !ctx.global_by_name.contains(lookup_fn) {
+            hir.diags.error("E0200", callee_ast.span, "unresolved identifier `" + lookup_fn + "`")
+            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+        }
+        if !bound && opt_fid.is_none() && !str_eq(lookup_fn, direct_name) {
             let short_fn = hir_last_dot_segment(lookup_fn)
-            // A manifest-selected function must not fall through to a homonym
-            // in the merged exports or to an unqualified indirect call.
-            if let Some(imports) = ctx.dependency_imports {
-                for imp in imports {
-                    if imp.file_id == arena.file_id && lookup_fn == imp.package + "." + short_fn &&
-                       !ctx.global_by_name.contains(lookup_fn) {
-                        hir.diags.error("E0200", callee_ast.span, "unresolved identifier `" + lookup_fn + "`")
-                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
-                    }
-                }
-            }
             if !str_eq(short_fn, lookup_fn) {
                 if let Some(sfid) = ctx.func_by_name.get(short_fn) {
                     if !hir.funcs.index_get(hir_i64(sfid)).is_imported {

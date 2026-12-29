@@ -74,6 +74,22 @@ class Dependencies(unittest.TestCase):
                    "@test\nfn test_missing() -> void { assert(answer() == 22) }")
         self.kova("test", "missing.kova", error="unresolved identifier `alpha.answer`")
 
+    def test_short_package_collision(self):
+        self.package("alpha", source="pub fn value() -> i64 { return 11 }")
+        self.package("beta")
+        self.write("beta/src/lib.kova", "package other.alpha\npub fn answer() -> i64 { return 22 }")
+        self.package("app", 'deps: { alpha: { path: "../alpha" }, beta: { path: "../beta" } }')
+        for imports, call in (("import alpha.{answer}\nimport beta", "answer()"),
+                              ("import alpha\nimport beta", "alpha.answer()")):
+            with self.subTest(call=call):
+                self.write("app/missing.kova", imports + "\n@test\nfn test_missing() -> void { "
+                           f"assert({call} == 22) }}")
+                self.kova("test", "missing.kova", error="unresolved identifier `alpha.answer`")
+        self.package("alpha", source="pub fn answer() -> i64 { return 11 }")
+        self.write("app/both.kova", "import alpha.{answer}\nimport beta\n@test\n"
+                   "fn test_both() -> void { assert(answer() == 11); assert(beta.answer() == 22) }")
+        self.kova("test", "both.kova")
+
     def test_nested_transitive_dependency(self):
         self.package("app", 'deps: { middle: { path: "../middle" } }')
         self.package("middle", 'deps: { leaf: { path: "../app/leaf" } }',

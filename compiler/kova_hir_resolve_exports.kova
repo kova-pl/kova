@@ -42,6 +42,7 @@ pub struct HirResolveContext {
     pub type_by_name: DomainMap[String, u32],
     pub alias_by_name: DomainMap[String, u32],
     pub func_by_name: DomainMap[String, u32],
+    pub exact_export_by_name: DomainMap[String, u32],
     pub local_fn_names: DomainMap[String, u32],
     pub global_by_name: DomainMap[String, u32],
     pub trait_by_name: DomainMap[String, u32],
@@ -218,6 +219,7 @@ impl HirResolveContext {
             type_by_name: DomainMap[String, u32].with_capacity(32),
             alias_by_name: DomainMap[String, u32].with_capacity(16),
             func_by_name: DomainMap[String, u32].with_capacity(64),
+            exact_export_by_name: DomainMap[String, u32].with_capacity(64),
             local_fn_names: DomainMap[String, u32].with_capacity(64),
             global_by_name: DomainMap[String, u32].with_capacity(16),
             trait_by_name: DomainMap[String, u32].with_capacity(16),
@@ -247,6 +249,7 @@ impl HirResolveContext {
         self.type_by_name.destroy()
         self.alias_by_name.destroy()
         self.func_by_name.destroy()
+        self.exact_export_by_name.destroy()
         self.local_fn_names.destroy()
         self.global_by_name.destroy()
         self.trait_by_name.destroy()
@@ -285,6 +288,24 @@ impl HirResolveContext {
     pub fn lookup_import_alias(self, file_id: u16, local_name: String) -> Option[String] {
         let key = hir_fmt_i64(builtin.to[i64](file_id)) + ":" + local_name
         return self.import_aliases.get(key)
+    }
+
+    // A manifest binding is authoritative even when its export is missing.
+    // Only the general lookup accepts shortened package names.
+    pub fn lookup_call(self, hir: TypedHir, file_id: u16, name: String) -> (Option[u32], bool) {
+        if let Some(imports) = self.dependency_imports {
+            let member = hir_last_dot_segment(name)
+            for imp in imports {
+                if imp.file_id != file_id || name != imp.package + "." + member { continue }
+                if let Some(fid) = self.exact_export_by_name.get(name) {
+                    if (hir.generic_providers.get(hir_i64(fid)) ?? "") == imp.package {
+                        return (Some(fid), true)
+                    }
+                }
+                return (None, true)
+            }
+        }
+        return (self.func_by_name.get(name), false)
     }
 
     pub fn has_func_named(self, file_id: u16, raw_name: String) -> bool {
@@ -3478,7 +3499,9 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         if str_eq(ef.owner_type, "") {
             let _old = ctx.func_by_name.insert(ef.name, def_id)
             if !str_eq(ef.pkg_name, "") {
-                let _old2 = ctx.func_by_name.insert(ef.pkg_name + "." + ef.name, def_id)
+                let qualified = ef.pkg_name + "." + ef.name
+                let _ = ctx.exact_export_by_name.insert(qualified, def_id)
+                let _old2 = ctx.func_by_name.insert(qualified, def_id)
                 let short_pkg = hir_last_dot_segment(ef.pkg_name)
                 if !str_eq(short_pkg, ef.pkg_name) {
                     let _old3 = ctx.func_by_name.insert(short_pkg + "." + ef.name, def_id)
