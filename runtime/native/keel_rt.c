@@ -1631,7 +1631,7 @@ int64_t keel_write_file(const char* path, const char* content) {
     if (!f) return -1;
     size_t len = strlen(content);
     size_t w = fwrite(content, 1, len, f);
-    fclose(f);
+    if (fclose(f) != 0) return -1;
     return w == len ? 0 : -1;
 }
 
