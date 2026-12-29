@@ -524,18 +524,11 @@ static void close_raw_pair(io_pair_t pair) {
 typedef struct {
     keel_reactor_t* reactor;
     test_barrier_t* barrier;
-    test_signal_t destroying;
-    _Atomic bool destroyed;
 } async_destroy_t;
 static void destroy_reactor_thread(void* arg) {
     async_destroy_t* state = arg;
-    if (state->barrier) {
-        barrier_wait(state->barrier, 2);
-    } else {
-        signal_post(&state->destroying);
-    }
+    barrier_wait(state->barrier, 2);
     keel_reactor_destroy(state->reactor);
-    atomic_store_explicit(&state->destroyed, true, memory_order_release);
 }
 static void test_reactor_async_handle_destroy_release_stress(void) {
     for (unsigned round = 0; round < 16; ++round) {
@@ -562,14 +555,11 @@ static void test_reactor_async_handle_destroy_release_stress(void) {
         CHECK(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
                                           async_watch_cb, &watch_w) == KEEL_IO_OK);
 
-        async_destroy_t destroy_state = {.reactor = reactor, .barrier = NULL};
-        keel_os_thread_t destroyer = start_thread(destroy_reactor_thread, &destroy_state);
-        CHECK(signal_take(&destroy_state.destroying, 2 * SECOND_NS));
-
+        // Published results belong to the handles and outlive the driver.
+        keel_reactor_destroy(reactor);
         CHECK(watch_finished(&sleep_w, KEEL_IO_CLOSED));
         CHECK(watch_finished(&fd_w, KEEL_IO_CLOSED));
         CHECK(watch_finished(&watch_w, KEEL_IO_CLOSED));
-        CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
 
         keel_io_err_t sleep_polled = KEEL_IO_OTHER;
         int32_t fd_polled = KEEL_IO_OTHER;
@@ -578,17 +568,13 @@ static void test_reactor_async_handle_destroy_release_stress(void) {
 
         if ((round & 1u) == 0) {
             keel_reactor_timer_release(h_sleep);
-            CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
             keel_reactor_wait_fd_release(h_fd);
         } else {
             keel_reactor_wait_fd_release(h_fd);
-            CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
             keel_reactor_timer_release(h_sleep);
         }
 
-        keel_os_thread_join(destroyer);
-        CHECK(atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
-        CHECK(atomic_load(&watch_w.calls) == 1);
+        CHECK(atomic_load(&sleep_w.calls) == 1 && atomic_load(&fd_w.calls) == 1);
         close_raw_pair(pair);
     }
 
@@ -644,7 +630,6 @@ static void test_reactor_async_handle_destroy_release_stress(void) {
         }
 
         keel_os_thread_join(destroyer);
-        CHECK(atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
         CHECK(atomic_load(&sleep_w.calls) <= 1);
         CHECK(atomic_load(&fd_w.calls) <= 1);
         CHECK(atomic_load(&watch_w.calls) == 1 && watch_w.result == KEEL_IO_CLOSED);
