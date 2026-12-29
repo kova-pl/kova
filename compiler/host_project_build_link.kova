@@ -396,6 +396,8 @@ fn hpb_prepare(project: HpbProject, entry: HpbEntry, target: String, testing: bo
 fn hpb_finish(project: HpbProject, entry: HpbEntry, output: String) -> Result[void, String] {
     if entry.step < 0 || project.scripts.is_empty() { return Ok(void) }
     let script = project.scripts.index_get(0)
+    let artifact = script.graph.steps.index_get(entry.step)
+    if output != "" { hpb_stage_runtime(project, script, artifact, hpb_absolute(hpb_real("."), output))? }
     let target = script.graph.default_target
     if target < 0 || target == entry.step { return Ok(void) }
     let plan = build_dag_plan(script.dag, target)?
@@ -414,6 +416,7 @@ fn hpb_finish(project: HpbProject, entry: HpbEntry, output: String) -> Result[vo
     if needed {
         let copy = host_path_join(hpb_script_generated(project, script)?, script.graph.steps.index_get(entry.step).output)
         hpb_copy(hpb_absolute(hpb_real("."), output), copy)?
+        hpb_stage_runtime(project, script, artifact, copy)?
     }
     return hpb_execute(project, script, target, entry.step)
 }
@@ -520,6 +523,7 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
         return Ok(void)
     }
     project.cwd = project.root
+    project.running = command == "run"
     unsafe { ptr_store[HpbProject](handle, 0, project) }
     let root = project.root
     let out = host_path_join(root, "kova-out")
@@ -561,7 +565,8 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
                 hpb_script_modules(project, script, step)?
                 if command == "build" && step.kind == "lib" && !build_text_starts(target, "wasm") {
                     project.library_output = if step.shared { 2 } else { 1 }
-                    project.output = host_path_join(out, "lib/lib" + host_path_basename(step.output))
+                    let prefix = if build_text_ends(step.output, ".dll") { "bin/" } else { "lib/lib" }
+                    project.output = host_path_join(out, prefix + host_path_basename(step.output))
                 }
             } else if script.graph.default_target >= 0 {
                 if command == "build" { hpb_execute(project, script, script.graph.default_target, -1)? }
@@ -1329,6 +1334,16 @@ fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: b
     link.musl_libdir = host_native_musl_libdir(shared, project.libc_mode)
     defer hpb_link_destroy(link)
     hpb_prepare(project, entry, target, testing, hpb_cache(project, cache)?, link)?
+    // The run driver allocates its executable directory only at link time.
+    if project.running && entry.step >= 0 {
+        let script = project.scripts.index_get(0)
+        for input in script.graph.steps.index_get(entry.step).inputs {
+            if input.runtime {
+                let file = hpb_input_path(project.root, hpb_script_generated(project, script)?, input)
+                link.libraries.push("--kova-runtime-lib=" + file)
+            }
+        }
+    }
     for path in std_archives { hpb_unique(link.objects, path) }
     project.link_args.push(hpb_link_text(link, libraries, archive)?)
     return Ok(void)

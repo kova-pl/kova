@@ -601,6 +601,17 @@ fn hpb_doc_step(project: HpbProject, script: HpbScript, step: ScriptStep) -> Res
     return Ok(void)
 }
 
+fn hpb_stage_runtime(project: HpbProject, script: HpbScript, step: ScriptStep, output: String) -> Result[void, String] {
+    for input in step.inputs {
+        if !input.runtime { continue }
+        let source = hpb_input_path(project.root, hpb_script_generated(project, script)?, input)
+        let destination = host_path_join(host_path_dirname(output), host_path_basename(source))
+        if destination == output { return Err("runtime library would overwrite " + output) }
+        hpb_copy(source, destination)?
+    }
+    return Ok(void)
+}
+
 fn hpb_execute(project: HpbProject, script: HpbScript, target: i64, skip: i64) -> Result[void, String] {
     let plan = build_dag_plan(script.dag, target)?
     defer build_plan_destroy(plan)
@@ -622,9 +633,16 @@ fn hpb_execute(project: HpbProject, script: HpbScript, target: i64, skip: i64) -
             hpb_system_step(project, hpb_script_generated(project, script)?, step)?
         } else if step.kind == "install" {
             let source = hpb_input_path(project.root, hpb_script_generated(project, script)?, step.inputs.index_get(0))
-            hpb_copy(source, host_path_join(project.root, step.output))?
+            let installed = host_path_join(project.root, step.output)
+            hpb_copy(source, installed)?
+            let producer = step.inputs.index_get(0).producer
+            if producer >= 0 {
+                hpb_stage_runtime(project, script, script.graph.steps.index_get(producer), installed)?
+            }
         } else if script_compile_kind(step.kind) {
             hpb_compile_prerequisite(project, script, id)?
+            let output = host_path_join(hpb_script_generated(project, script)?, step.output)
+            hpb_stage_runtime(project, script, step, output)?
         } else if step.kind == "doc" {
             hpb_doc_step(project, script, step)?
         }

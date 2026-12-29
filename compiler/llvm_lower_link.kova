@@ -1036,7 +1036,27 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         if format == "windows" { args.push("advapi32.lib") }
     }
     if compact { args.push(libs.compact) }
-    lil_append_inputs(args, options.libraries, format)?
+    if contains(options.libraries, "--kova-runtime-lib=") {
+        let lines = domain_split(options.libraries, "\n")
+        defer lines.drop()
+        for line in lines {
+            let prefix = "--kova-runtime-lib="
+            if str_starts_with(line, prefix) {
+                let source = lil_tail(line, str_len(prefix))
+                let leaf = host_path_basename(source)
+                let directory = host_path_dirname(output)
+                if leaf == "" || leaf == host_path_basename(output) { return Err("invalid runtime library " + source) }
+                let from = BuildCacheFs.open(host_path_dirname(source))?
+                defer from.destroy()
+                let bytes = from.read_bytes(leaf, 268435456)?
+                defer bytes.drop()
+                let dest = BuildCacheFs.open(directory)?
+                defer dest.destroy()
+                if dest.is_file(leaf) { return Err("conflicting runtime library " + leaf) }
+                dest.write_bytes_atomic(leaf, bytes)?
+            } else { lil_append_inputs(args, line, format)? }
+        }
+    } else { lil_append_inputs(args, options.libraries, format)? }
     if options.self_link {
         let rsp = lil_backend_rsp(roots, sess)
         if rsp == "" { return Err("self-link requires keel_backend_libs.rsp") }
