@@ -101,6 +101,12 @@ fn main() -> i64 {
         self.check(prefix + "change(n) }", "E0203")
         self.check(prefix + "change(mut n) }")
 
+    def test_copy_array_literal_has_private_storage(self):
+        prefix = "fn set(mut a: [2]i64) { a[0] = 1 }\n"
+        self.check(prefix + "fn ok() { set([0; 2]) }")
+        self.check(prefix + "fn bad() { let a: [2]i64 = [0; 2]; set(a) }", "E0203")
+        self.check(prefix + "fn bad() { set(mut [0; 2]) }", "E0203")
+
     def test_generic_mut_requires_explicit_place(self):
         prefix = "fn assign[T](mut x: T, value: T) { x = value }\n"
         self.check(prefix + "fn forward[T](mut x: T, value: T) { assign(x, value) }",
