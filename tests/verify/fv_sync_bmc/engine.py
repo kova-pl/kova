@@ -32,12 +32,14 @@ def explore(protocol, mutant):
     seen = {tuple(vars(initial).values())}
     queue = [(initial, 0)]
     failures = {}
-    covered = set()
+    covered = {}
     for state, distance in queue:
         for name, holds in protocol.properties(state).items():
             if not holds:
                 failures.setdefault(name, distance)
-        covered.update(k for k, v in protocol.coverage(state).items() if v)
+        for name, reached in protocol.coverage(state).items():
+            if reached:
+                covered.setdefault(name, distance)
         if distance == protocol.depth:
             continue
         for _, enabled, updates in protocol.steps(state, mutant):
@@ -50,8 +52,8 @@ def explore(protocol, mutant):
     return failures, covered
 
 
-def symbolic(protocol, mutant):
-    """Unroll field equations, including frame conditions, without using BFS."""
+def symbolic(protocol, mutant, witnesses=None):
+    """Unroll field equations independently. Optional covers are extra SAT queries."""
     solver = z3.SolverFor("QF_BV")
     solver.set(timeout=20000)
     fields = protocol.initial
@@ -67,15 +69,25 @@ def symbolic(protocol, mutant):
         state = states[i]
         if solver.check() != z3.sat:
             raise AssertionError(f"empty or unknown frontier at {i}")
-        for name, holds in protocol.properties(state).items():
-            if name in traces:
-                continue
-            result = solver.check(z3.Not(holds))
+        for name, distance in (witnesses or {}).items():
+            if distance == i and solver.check(protocol.coverage(state)[name]) != z3.sat:
+                raise AssertionError(f"missing symbolic witness for {name} at {i}")
+        pending = {name: z3.Not(holds) for name, holds in protocol.properties(state).items()
+                   if name not in traces}
+        # One UNSAT answer discharges every remaining goal at this prefix.
+        while pending:
+            result = solver.check(z3.Or(*pending.values()))
             if result == z3.unknown:
                 raise AssertionError(solver.reason_unknown())
-            if result == z3.sat:
-                model = solver.model()
+            if result == z3.unsat:
+                break
+            model = solver.model()
+            violated = [name for name, bad in pending.items() if z3.is_true(model.eval(bad))]
+            if not violated:
+                raise AssertionError("SAT without a violated goal")
+            for name in violated:
                 traces[name] = replay(protocol, mutant, model, states, choices, name)
+                del pending[name]
         if i == protocol.depth:
             break
         action = z3.BitVec(f"action_{i}", 8)
@@ -116,14 +128,15 @@ def verify(test, protocol):
         with (root / path).open(encoding="utf-8", newline="\n") as source:
             body = source.read()
         for fragment in fragments:
-            test.assertIn(fragment, body, f"source drift in {path}: {fragment}")
+            _, found, body = body.partition(fragment)
+            test.assertTrue(found, f"missing or reordered in {path}: {fragment}")
     for mutant in [None, *protocol.mutants]:
         with test.subTest(mutant=mutant):
             failures, covered = explore(protocol, mutant)
-            traces = symbolic(protocol, mutant)
+            traces = symbolic(protocol, mutant, covered if mutant is None else None)
             test.assertEqual(failures, {k: len(v) for k, v in traces.items()}, traces)
             if mutant is None:
                 test.assertEqual(traces, {})
-                test.assertEqual(covered, set(protocol.coverage(SimpleNamespace(**protocol.initial))))
+                test.assertEqual(set(covered), set(protocol.coverage(SimpleNamespace(**protocol.initial))))
             else:
                 test.assertTrue(traces.get(protocol.mutants[mutant]), traces)
