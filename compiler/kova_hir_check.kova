@@ -29,7 +29,6 @@ import stage1.abi_flags.{
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
 }
-import stage1.verify.termination.{HIR_CONTRACT_DECREASES, HIR_CONTRACT_LOOP_DECREASES, hir_fn_is_recursive}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
@@ -947,6 +946,11 @@ fn hir_check_trusted_premise_stmt(arena: AstArena, stream_opt: Option[SyntaxToke
     let sid = hir.alloc_stmt(HIR_STMT_TRUSTED_PREMISE, 0, HIR_TID_VOID, sn.span, cond_eid, rsn_sym, src_sym, 0)
     return (sid, HIR_TID_VOID, st)
 }
+
+// Contract tags shared with verify/termination, following loop invariant (4)
+// and trusted premise (5). HIR must remain independent of the verifier.
+const HIR_CONTRACT_DECREASES: u32 = 6
+const HIR_CONTRACT_LOOP_DECREASES: u32 = 7
 
 // Measures are ordered integer clauses. Keep the function owner for the
 // semantic dependency graph. A loop clause also names its exact HIR statement
@@ -4605,10 +4609,31 @@ fn check_logical_body(hir: TypedHir, f: HirFunc, kind: String, es: i64, ss: i64)
     }
 }
 
+// Use the type checker's call graph here, before the verifier selects goals.
+// A cycle through a forward reference also requires a measure on each member.
+fn logical_is_recursive(hir: TypedHir, root: DefId) -> bool {
+    let work = DomainVec[u32].with_capacity(8)
+    let seen = DomainMap[i64, bool].with_capacity(8)
+    defer work.destroy()
+    defer seen.destroy()
+    work.push(root)
+    while let Some(caller) = work.pop() {
+        for edge in hir.call_edges {
+            if edge.caller_fn_id != caller { continue }
+            let next = edge.callee_fn_id
+            if next == root { return true }
+            if next == HIR_NONE || seen.contains(hir_i64(next)) { continue }
+            let _ = seen.insert(hir_i64(next), true)
+            work.push(next)
+        }
+    }
+    return false
+}
+
 fn check_logical_termination(hir: TypedHir) -> void {
     for f in hir.funcs {
         if (f.effect_flags & HIR_EFF_GHOST) == 0 || !hir.attributes.contains("$logical$" + hir_fmt_u32(f.def_id)) { continue }
-        if !hir_fn_is_recursive(hir, f.def_id) { continue }
+        if !logical_is_recursive(hir, f.def_id) { continue }
         let mut measured = false
         for c in hir.contracts {
             if c.kind == HIR_CONTRACT_DECREASES && c.owner_id == f.def_id { measured = true }
