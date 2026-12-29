@@ -54,6 +54,9 @@ typedef struct {
 
 void keel_task_mgr_init(keel_task_mgr_t* mgr, keel_conc_mode_t mode, size_t max_tasks);
 keel_spawn_err_t keel_task_mgr_spawn(keel_task_mgr_t* mgr, keel_coro_fn_t fn, void* arg);
+/* During a drain, a callback parked in the runtime may start a queued
+ * peer on another thread. Synchronize shared callback data. The outer
+ * drain waits for all admitted callbacks, including their spawned peers. */
 void keel_task_mgr_run_all(keel_task_mgr_t* mgr);
 void keel_task_mgr_shutdown(keel_task_mgr_t* mgr);
 void keel_coro_yield(void);
@@ -222,7 +225,9 @@ keel_quiescence_t keel_local_sched_why_not_quiescent(keel_local_sched_t*, uint64
  * indefinitely. Active tasks include parked tasks. A worker cannot wait for
  * its own manager to drain. Destruction closes admission and drains; owners
  * must serialize destruction with external API calls, including other waits.
- * Retained wakers can still deliver wakes while destruction drains tasks. */
+ * Retained wakers can still deliver wakes while destruction drains tasks.
+ * When all workers are occupied, a parked callback may dispatch a native
+ * peer on an additional thread. The peer retains its admission slot. */
 keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks);
 keel_spawn_err_t keel_ws_sched_spawn(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg);
 bool keel_ws_sched_wait_idle(keel_ws_sched_t* sched, uint64_t deadline_ns);
@@ -230,9 +235,11 @@ void keel_ws_sched_destroy(keel_ws_sched_t* sched);
 keel_task_stats_t keel_ws_sched_stats(keel_ws_sched_t* sched);
 size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched);
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out);
-/* Local tasks run only when the creating OS thread calls wait_idle or
- * destroy. Foreign threads may spawn and wake tasks. Only the owner can
- * call wait_idle or destroy, and neither may be called from one of its tasks. */
+/* Only the creating thread may drive wait_idle or destroy, and neither
+ * may be called from one of its tasks. Foreign threads may spawn and wake
+ * tasks. While driving, a parked C callback may start another C callback
+ * on a separate thread. Keep callback arguments valid until drain finishes.
+ * Managed TaskMgr.local callbacks retain their owner-thread affinity. */
 keel_local_sched_t* keel_local_sched_create(size_t max_tasks);
 keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg);
 bool keel_local_sched_wait_idle(keel_local_sched_t* sched, uint64_t deadline_ns);
