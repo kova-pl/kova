@@ -762,8 +762,6 @@ typedef struct {
     keel_os_mutex_t* gate;
     keel_os_cond_t* changed;
     keel_deadline_queue_t* deadlines;
-    keel_exec_cache_t* fibers;
-    keel_machine_ctx_t* machine;
     const keel_exec_scheduler_ops_t* ops;
 } kova_legacy_drain_t;
 
@@ -786,11 +784,9 @@ void kova_legacy_drain_on_stack(keel_task_mgr_t* manager, void* parent) {
     keel_os_mutex_t gate;
     keel_os_cond_t changed;
     keel_deadline_queue_t deadlines = {0};
-    keel_exec_cache_t fibers;
-    keel_machine_ctx_t machine = {0};
-    if (!keel_exec_cache_init(&fibers) || !keel_os_mutex_init(&gate) ||
+    if (!keel_os_mutex_init(&gate) ||
         !keel_os_cond_init(&changed)) abort();
-    kova_legacy_drain_t drain = {manager, parent, &gate, &changed, &deadlines, &fibers, &machine, &ops};
+    kova_legacy_drain_t drain = {manager, parent, &gate, &changed, &deadlines, &ops};
     kova_legacy_drain_run(&drain);
     keel_os_cond_destroy(&changed);
     keel_os_mutex_destroy(&gate);

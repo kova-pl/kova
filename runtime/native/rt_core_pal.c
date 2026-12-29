@@ -253,7 +253,8 @@ void kova_core_capture_allocation_pcs(uintptr_t* output) {
 size_t kova_core_scheduler_active(keel_ws_sched_t* scheduler) { return keel_ws_sched_stats(scheduler).active_tasks; }
 
 size_t kova_core_scheduler_stacks(keel_ws_sched_t* scheduler) {
-    return keel_ws_sched_stack_stats(scheduler).live_stacks;
+    (void)scheduler;
+    return 0; /* Test-domain reports count private stacks. */
 }
 
 void* kova_core_system_alloc(keel_layout_t layout, keel_alloc_err_t* error) {
@@ -464,17 +465,11 @@ void keel_trap_capture_pcs(keel_trap_info_t* info, uintptr_t fp, uintptr_t pc) {
     low = (uintptr_t)tib->StackLimit;
     high = (uintptr_t)tib->StackBase;
 #endif
-    if (!high) {
-        keel_machine_ctx_t stack = {0};
-        keel_carrier_copy_stack_bounds(&stack);
-        low = (uintptr_t)stack.stack_bottom;
-        high = low + stack.stack_bytes;
-    }
     if (active_stack > low) low = active_stack;
     if (!trap_read_frame(fp, low, high, &record)) return;
     while (info->pc_count < capacity) {
         uintptr_t next = record.prev;
-        if (next <= fp || next - fp > KEEL_CORO_STACK_SIZE) break;
+        if (next <= fp || next - fp > 512u * 1024u) break;
         if (!trap_read_frame(next, low, high, &record) || !record.pc) break;
         info->pcs[info->pc_count++] = trap_raw_pc(record.pc);
         fp = next;
