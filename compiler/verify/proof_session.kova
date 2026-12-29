@@ -11,7 +11,8 @@ import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, Used
     hir_fn_fingerprint}
 import stage1.verify.smt_emit.{SmtParamInfo, smt_type_from_hir}
 import stage1.verify.semantic_closure.{semantic_field}
-import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, z3_run_with_witness, VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED}
+import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, z3_run_with_witness, VERIFY_STATUS_PROVED,
+    VERIFY_STATUS_FAILED, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_UNKNOWN}
 import stage1.verify.proof_api
 import std.collections.{Vec}
 import std.fmt.{Buf, fmt_i64}
@@ -66,7 +67,10 @@ fn encode_axioms(mut out: Buf, items: DomainVec[UsedAxiomRecord]) {
     }
 }
 
-pub fn save_function(session: ProofSession, key: FunctionKey, bundle: FnVerifyBundle) {
+pub fn save_function(session: ProofSession, proof: FunctionProof) {
+    if proof.restored || !proof.complete() { return }
+    let key = proof.key
+    let bundle = proof.bundle
     if session.root == "" || bundle.unsupported_reason != "" || bundle.goals.len() == 0 ||
         bundle.uses_builtin_assume || bundle.trusted_premises.len() != 0 ||
         (bundle.proof_mode != "exact" && bundle.proof_mode != "inductive") { return }
@@ -185,7 +189,7 @@ fn legacy_fingerprint(fp: String, name: String, detail: String, span: AstSpan) -
 
 pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f: HirFunc,
                        contracts: DomainVec[HirContract], file: String,
-                       streams: DomainVec[SyntaxTokenStream], allow_hit: bool) -> (FnVerifyBundle, bool) {
+                       streams: DomainVec[SyntaxTokenStream], allow_hit: bool) -> FunctionProof {
     let file_id = builtin.to[i64](f.span.file_id)
     if allow_hit && file_id < streams.len() {
         let mut reader = Reader { raw: read_proved(session.root, "fn:" + key.format()), pos: 0 }
@@ -209,14 +213,14 @@ pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f
                 uses_builtin_assume: false, inputs: inputs, goals: DomainVec[VerifyVcGoal].new(),
                 used_axioms: DomainVec[UsedAxiomRecord].new(), debug_guards: DomainVec[DebugGuardRecord].new(),
                 builtin_assumes: DomainVec[BuiltinAssumeRecord].new(), trusted_premises: DomainVec[TrustedPremiseRecord].new() }
-            if reader.restore(bundle, streams.index_get(file_id)) { return (bundle, true) }
+            if reader.restore(bundle, streams.index_get(file_id)) { return FunctionProof.new(key, bundle, true) }
             bundle.destroy()
         }
     }
-    return (hir_build_fn_vcs_with_rlimit(hir, contracts, f.def_id, file, session.unroll, session.rlimit), false)
+    return FunctionProof.new(key, hir_build_fn_vcs_with_rlimit(hir, contracts, f.def_id, file, session.unroll, session.rlimit), false)
 }
 
-pub fn verify_vc(session: ProofSession, context: FunctionKey, goal: VerifyVcGoal,
+fn solve_vc(session: ProofSession, context: FunctionKey, goal: VerifyVcGoal,
                  definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
     let premise = goal.kind == "premise_consistency"
     let expected = if premise { "sat" } else { "unsat" }
@@ -285,33 +289,84 @@ fn operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoa
 }
 
 pub struct FunctionProof {
-    pub key: FunctionKey,
-    pub deps: String,
-    pub complete: bool,
-    pub mode_a: bool,
-    pub premises_consistent: bool,
-    pub revoked: bool,
+    key: FunctionKey,
+    pub bundle: FnVerifyBundle,
+    restored: bool,
+    eligible: bool,
+    outcomes: DomainVec[ProofOutcomeV1],
 }
 
-// Applicability here is scoped to the verified entry. Consumers must recheck
-// their own entry conditions and reconstruct the site before using a fact.
+impl FunctionProof {
+    fn new(key: FunctionKey, bundle: FnVerifyBundle, restored: bool) -> FunctionProof {
+        return FunctionProof { key: key, bundle: bundle, restored: restored, eligible: true,
+            outcomes: DomainVec[ProofOutcomeV1].new() }
+    }
+
+    pub fn is_restored(self) -> bool { return self.restored }
+
+    pub fn complete(self) -> bool {
+        return self.eligible && self.bundle.unsupported_reason == "" && self.outcomes.len() > 0 &&
+            self.outcomes.len() == self.bundle.goals.len()
+    }
+
+    pub fn destroy(self) {
+        self.outcomes.destroy()
+        self.bundle.destroy()
+    }
+}
+
+fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal) -> SiteKey {
+    if let Some(site) = operation_site(hir, f, key, goal) { return site }
+    return SiteKey { function_key: key, operation_id: blake3_hex(goal.semantic_smt),
+        operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
+        bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+}
+
+// Consume the next obligation exactly once, in bundle order. The cache can
+// share a logical UNSAT result, but evidence always binds to this typed site.
+pub fn verify_vc(session: ProofSession, context: FunctionKey, mut proof: FunctionProof,
+                 hir: TypedHir, f: HirFunc, definitions: String, shrink: bool) -> (Z3RunResult, ProofOutcomeV1, bool) {
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    let mode_a = !proof.bundle.uses_builtin_assume && proof.bundle.trusted_premises.len() == 0
+    let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
+        else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
+    let (result, hit) = solve_vc(session, context, goal, definitions, shrink, proof.restored,
+        mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
+    let premise = goal.kind == "premise_consistency"
+    let verdict = if result.status == VERIFY_STATUS_PROVED {
+            if premise { Verdict.Counterexample } else { Verdict.Proved }
+        } else if result.status == VERIFY_STATUS_FAILED {
+            if premise { Verdict.Proved } else { Verdict.Counterexample }
+        } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
+        else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
+    let site = evidence_site(hir, f, proof.key, goal)
+    let empty = Vec[String].new()
+    let outcome = ProofOutcomeV1 {
+        vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, "smt.v1", session.policy),
+        verdict: verdict, proof_kind: kind, coverage: Coverage.Complete,
+        trust_mode: if mode_a { TrustMode.ModeA } else { TrustMode.TrustedPremise },
+        solver_id: session.solver, elapsed_ms: result.elapsed_ms, witness_summary: result.error_msg,
+        dep_digest: proof.key.dependency_digest() }
+    proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
+    proof.outcomes.push(outcome)
+    return (result, outcome, hit)
+}
+
+// Completeness includes every entry consistency check in the bundle.
+// Independently reconstruct the site and VC before admitting solver evidence.
 pub fn publish_facts(mut table: VerifiedFactTable, proof: FunctionProof, session: ProofSession,
-                     hir: TypedHir, f: HirFunc, goal: VerifyVcGoal, elapsed_ms: i64) -> Option[VerifiedFactV1] {
-    if !proof.complete || !proof.mode_a || !proof.premises_consistent { return None }
+                     hir: TypedHir, f: HirFunc, index: i64, revoked: bool) -> Option[VerifiedFactV1] {
+    if !proof.complete() { return None }
+    let goal = proof.bundle.goals.index_get(index)
+    let outcome = proof.outcomes.index_get(index)
     let site = operation_site(hir, f, proof.key, goal) ?? { return None }
     let descriptor = VcDescriptorV1.new(goal.goal_name, site, goal.kind, goal.semantic_smt,
         Vec[String].new(), Vec[String].new(), "smt.v1", session.policy, session.timeout_ms)
     let fact = VerifiedFactV1.from_vc(descriptor, true) ?? { return None }
-    let outcome = ProofOutcomeV1 { vc_key: descriptor.vc_key, verdict: Verdict.Proved,
-        proof_kind: if goal.proof_mode == "exact" { ProofKind.Exact }
-            else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded },
-        coverage: Coverage.Complete, trust_mode: TrustMode.ModeA, solver_id: session.solver,
-        elapsed_ms: elapsed_ms, witness_summary: "", dep_digest: proof.deps }
+    if !check_evidence(fact, outcome, site, session.target, true, true).eligible { return None }
     if !table.insert(fact) { return None }
-    if proof.revoked { let _ = table.revoke(site) }
-    if !check_published(table, outcome, site, session.target, true, proof.premises_consistent).eligible {
-        return None
-    }
+    if revoked { let _ = table.revoke(site) }
+    if !check_published(table, outcome, site, session.target, true, true).eligible { return None }
     if let Some(view) = table.lookup(site) { return Some(view[0]) }
     return None
 }

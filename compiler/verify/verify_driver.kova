@@ -24,7 +24,7 @@ import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.verify.repro.{collection_queries, decode_arguments, ReproSite, repro_site, ReproResult}
 import stage1.verify.proof_api.{VerifiedFactTable}
 import stage1.verify.evidence_fallback.{verify_is_rule_revoked}
-import stage1.verify.proof_session.{FunctionProof, publish_facts, ProofSession, proof_key, verify_function, save_function, verify_vc}
+import stage1.verify.proof_session.{publish_facts, ProofSession, proof_key, verify_function, save_function, verify_vc}
 import stage1.verify.semantic_closure.{SemanticGraph, proof_dependencies, semantic_field}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.verify.semantic_hir.{theory_diagnostic, proof_expression, proof_symbol}
@@ -290,6 +290,7 @@ impl PcoFnFactsReport {
 }
 
 pub struct VerifyGoalReport {
+    pub vc_key: String = "",
     pub repro_site: ReproSite = ReproSite {},
     pub regression_source: String = "",
     pub exact_replay: bool = false,
@@ -736,8 +737,10 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         let frame = f"{f.effect_flags}/" + symbol
         let key = proof_key(session, package_id, symbol, fname, cone, deps, frame)
         let context = proof_key(session, package_id, symbol, fname, "canonical-vc", deps, frame)
-        let (bundle, restored) = verify_function(session, key, hir, f, contracts, fpath, streams,
+        let mut proof = verify_function(session, key, hir, f, contracts, fpath, streams,
             !export_only && !checking_receipt && opts.emit_smt2_dir == "")
+        let bundle = proof.bundle
+        let restored = proof.is_restored()
         if restored { report.function_hits += 1 }
         report.target_fn_fingerprints.push(semantic_field(symbol))
         report.dep_digests.push(semantic_field(symbol) + cone)
@@ -922,7 +925,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 used_axioms: target_axioms,
                 trusted_entry_points: target_teps,
             })
-            bundle.destroy()
+            proof.destroy()
             continue
         }
 
@@ -935,7 +938,6 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         let mut fn_goals_emitted: i64 = 0
         let mut fn_raw_verdict = if bundle.goals.len() == 0 { "no_goals" } else if export_only || checking_receipt { "not_run" } else { "unsat" }
         let result_start = report.results.len()
-        let mut consistent = true
         let mut gi: i64 = 0
         while gi < bundle.goals.len() {
             let g = bundle.goals.index_get(gi)
@@ -954,7 +956,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                     target_inputs.destroy()
                     target_axioms.destroy()
                     target_teps.destroy()
-                    bundle.destroy()
+                    proof.destroy()
                     report.exit_code = VERIFY_EXIT_USAGE
                     report.error_message = "failed to write SMT-LIB2 file `" + smt_out_path + "`: " + err
                     return report
@@ -1009,15 +1011,13 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             let premise = g.kind == "premise_consistency"
             let replay = opts.replay_counterexamples && !premise && !restored
             let definitions = if replay { collection_queries(hir, f, g) } else { "" }
-            let (zres, vc_hit) = verify_vc(session, context, g, definitions, replay, restored,
-                fn_trust_mode == "mode_a" && (g.proof_mode == "exact" || g.proof_mode == "inductive"))
+            let (zres, outcome, vc_hit) = verify_vc(session, context, mut proof, hir, f, definitions, replay)
             if vc_hit { report.vc_hits += 1 }
             let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample, g.kind != "safety") }
             let contradictory = premise && zres.status == VERIFY_STATUS_PROVED
             let st_code = if contradictory { VERIFY_STATUS_FAILED }
                 else if premise && zres.status == VERIFY_STATUS_FAILED { VERIFY_STATUS_PROVED }
                 else { zres.status }
-            if premise && st_code != VERIFY_STATUS_PROVED { consistent = false }
             let raw_v = zres.raw_verdict
             let raw_out = zres.raw_output
             let el_ms = zres.elapsed_ms
@@ -1066,7 +1066,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                     semantic_field(g.goal_name) + fmt_i64(gi) + sha256_hex(g.semantic_smt)))
             } else { ReproSite {} }
             report.results.push(VerifyGoalReport {
-                repro_site: site,
+                vc_key: outcome.vc_key.format(), repro_site: site,
                 arguments_ready: ready, argument_decls: decls, call_args: args,
                 fn_name: fname,
                 goal_name: g.goal_name,
@@ -1142,23 +1142,19 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             trusted_entry_points: target_teps,
         })
 
-        if fn_all_proved && !restored { save_function(session, key, bundle) }
-
-        let proof = FunctionProof { key: key, deps: deps, complete: fn_all_proved,
-            mode_a: fn_trust_mode == "mode_a", premises_consistent: consistent,
-            revoked: verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules) }
+        if fn_all_proved { save_function(session, proof) }
+        let revoked = verify_is_rule_revoked(VERIFY_VERIFIER_VERSION, opts.revoked_rules)
         let fn_pco_facts = DomainVec[PcoFactItem].new()
         // Keep the legacy function fingerprint for inlined/synthetic goals.
         // Only a uniquely resolved operation below can populate its facts.
         let mut has_safety_candidate = false
-        if fn_all_proved && proof.mode_a && !proof.revoked &&
-            (bundle.proof_mode == "exact" || bundle.proof_mode == "inductive") {
+        if proof.complete() {
             for i in 0..bundle.goals.len() {
                 let goal = bundle.goals.index_get(i)
                 if goal.pco_fact_kind == "" { continue }
                 has_safety_candidate = true
                 let result = report.results.index_get(result_start + i)
-                if let Some(item) = publish_facts(mut facts, proof, session, hir, f, goal, result.elapsed_ms) {
+                if let Some(item) = publish_facts(mut facts, proof, session, hir, f, i, revoked) {
                     fn_pco_facts.push(PcoFactItem {
                         site_key: item.site_key.format(), vc_key: item.proof_vc_key.format(),
                         bit_width: item.bit_width, signedness: item.signedness, target_id: item.target_id,
@@ -1167,7 +1163,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                 }
             }
         }
-        if has_safety_candidate {
+        if has_safety_candidate && !revoked {
             report.pco_functions.push(PcoFnFactsReport {
                 fn_name: fname,
                 file: fpath,
@@ -1178,7 +1174,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         } else {
             fn_pco_facts.destroy()
         }
-        bundle.destroy()
+        proof.destroy()
     }
 
     let v = verify_compute_verdict(report)
@@ -1952,6 +1948,7 @@ pub fn verify_format_json(report: VerifyReport) -> String {
         jb.begin_object()
         jb.field_str("function", r.fn_name)
         jb.field_str("goal", r.goal_name)
+        if r.vc_key != "" { jb.field_str("vc_key", r.vc_key) }
         jb.field_str("kind", r.kind)
         jb.field_str("proof_mode", r.proof_mode)
         jb.field_str("trust_mode", r.trust_mode)

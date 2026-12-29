@@ -101,6 +101,7 @@ fn bump(x: i32) -> i32 { return x + 1 }
         self.assertEqual(item["bit_width"], 32)
         self.assertEqual(len(item["site_key"]), 64)
         self.assertEqual(len(item["vc_key"]), 64)
+        self.assertIn(item["vc_key"], [r["vc_key"] for r in report["results"]])
         self.assertEqual(json.loads(receipt.read_bytes())["verified_fact_digest"],
                          report["verified_fact_digest"])
         warm = self.verify(src, *args)
