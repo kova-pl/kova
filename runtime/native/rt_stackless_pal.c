@@ -26,14 +26,13 @@ typedef struct {
     keel_os_mutex_t gate;
     kova_sched_park_t park;
     keel_deadline_queue_t timers;
-    keel_os_thread_t workers[];
 } sl_sched_platform_t;
 
 typedef struct {
     keel_os_mutex_t* gate;
     kova_sched_park_t* park;
     keel_deadline_queue_t* timers;
-    keel_os_thread_t* workers;
+    keel_ws_sched_t* pool;
 } sl_sched_view_t;
 
 typedef struct {
@@ -75,7 +74,7 @@ _Static_assert(sizeof(sl_sched_view_t) == KOVA_S_READY_HEAD && _Alignof(sl_sched
 CHECK_OFFSET(sl_sched_view_t, gate, S_GATE);
 CHECK_OFFSET(sl_sched_view_t, park, S_PARK);
 CHECK_OFFSET(sl_sched_view_t, timers, S_TIMERS);
-CHECK_OFFSET(sl_sched_view_t, workers, S_WORKERS);
+CHECK_OFFSET(sl_sched_view_t, pool, S_POOL);
 _Static_assert(sizeof(sl_task_view_t) == KOVA_T_SCHED && _Alignof(sl_task_view_t) == 8,
                "task platform prefix");
 _Static_assert(offsetof(sl_task_view_t, platform) == 32, "task platform pointer");
@@ -300,10 +299,8 @@ void* kova_sl_stat_storage(void) {
 void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     const size_t offset = (bytes + _Alignof(sl_sched_platform_t) - 1) &
                           ~(size_t)(_Alignof(sl_sched_platform_t) - 1);
-    if (workers > (SIZE_MAX - offset - sizeof(sl_sched_platform_t)) / sizeof(keel_os_thread_t))
-        return NULL;
-    sl_sched_view_t* view = calloc(1, offset + sizeof(sl_sched_platform_t) +
-                                     workers * sizeof(keel_os_thread_t));
+    (void)workers;
+    sl_sched_view_t* view = calloc(1, offset + sizeof(sl_sched_platform_t));
     if (!view) return NULL;
     sl_sched_platform_t* platform = (void*)((char*)view + offset);
     if (!keel_os_mutex_init(&platform->gate)) {
@@ -312,16 +309,8 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     }
     atomic_init(&platform->park.epoch, 0);
     atomic_init(&platform->park.sleepers, 0);
-    *view = (sl_sched_view_t){&platform->gate, &platform->park, &platform->timers, platform->workers};
+    *view = (sl_sched_view_t){&platform->gate, &platform->park, &platform->timers, NULL};
     return view;
-}
-
-bool kova_sl_worker_start(keel_os_thread_t* workers, size_t index, keel_os_thread_fn_t fn, void* arg) {
-    return keel_os_thread_start(&workers[index], fn, arg);
-}
-
-void kova_sl_worker_join(keel_os_thread_t* workers, size_t index) {
-    keel_os_thread_join(workers[index]);
 }
 
 void* kova_sl_task_alloc(size_t bytes) {
@@ -389,6 +378,10 @@ void kova_sl_task_free(sl_task_view_t* view) {
 /* Bind TaskLocalCtx into the carrier's TLS slot for the duration of one step
  * (including cooperative destruction) and restore before parking or exit. */
 static _Atomic uint64_t sl_starts, thread_starts, sl_steals, ready_hits;
+
+void kova_record_sl_steal(void) {
+    atomic_fetch_add_explicit(&sl_steals, 1, memory_order_relaxed);
+}
 
 void kova_record_task_thread(void) {
     atomic_fetch_add_explicit(&thread_starts, 1, memory_order_relaxed);

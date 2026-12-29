@@ -100,7 +100,7 @@ typedef struct keel_sl_sched_layout {
     uint64_t gate;
     uint64_t park;
     uint64_t timers;
-    uint64_t workers;
+    uint64_t pool;
     uint64_t ready_head;
     uint64_t ready_tail;
     uint64_t wait_head;
@@ -109,13 +109,13 @@ typedef struct keel_sl_sched_layout {
     uint64_t spawned;
     uint64_t completed;
     uint64_t limit;
-    uint64_t started;
+    uint64_t owns_pool;
     uint8_t local;
     uint8_t shutdown;
     uint8_t draining;
     uint8_t reserved[5];
     uint64_t owner;
-    uint64_t bytes;
+    uint64_t ready_count, rejected_cap, admission, cleanup_count;
 } keel_sl_sched_layout_t;
 
 /* The same intrusive header travels between local, injected, pinned and
@@ -169,7 +169,7 @@ typedef struct keel_sl_reactor_node_layout {
 _Static_assert(offsetof(keel_sl_sched_layout_t, gate) == 0, "StacklessSched.gate @ +0");
 _Static_assert(offsetof(keel_sl_sched_layout_t, park) == 8, "StacklessSched.park @ +8");
 _Static_assert(offsetof(keel_sl_sched_layout_t, timers) == 16, "StacklessSched.timers @ +16");
-_Static_assert(offsetof(keel_sl_sched_layout_t, workers) == 24, "StacklessSched.workers @ +24");
+_Static_assert(offsetof(keel_sl_sched_layout_t, pool) == 24, "StacklessSched.pool @ +24");
 _Static_assert(offsetof(keel_sl_sched_layout_t, ready_head) == 32, "StacklessSched.ready_head @ +32");
 _Static_assert(offsetof(keel_sl_sched_layout_t, ready_tail) == 40, "StacklessSched.ready_tail @ +40");
 _Static_assert(offsetof(keel_sl_sched_layout_t, wait_head) == 48, "StacklessSched.wait_head @ +48");
@@ -178,12 +178,12 @@ _Static_assert(offsetof(keel_sl_sched_layout_t, active) == 64, "StacklessSched.a
 _Static_assert(offsetof(keel_sl_sched_layout_t, spawned) == 72, "StacklessSched.spawned @ +72");
 _Static_assert(offsetof(keel_sl_sched_layout_t, completed) == 80, "StacklessSched.completed @ +80");
 _Static_assert(offsetof(keel_sl_sched_layout_t, limit) == 88, "StacklessSched.limit @ +88");
-_Static_assert(offsetof(keel_sl_sched_layout_t, started) == 96, "StacklessSched.started @ +96");
+_Static_assert(offsetof(keel_sl_sched_layout_t, owns_pool) == 96, "StacklessSched.owns_pool @ +96");
 _Static_assert(offsetof(keel_sl_sched_layout_t, local) == 104, "StacklessSched.local @ +104");
 _Static_assert(offsetof(keel_sl_sched_layout_t, shutdown) == 105, "StacklessSched.shutdown @ +105");
 _Static_assert(offsetof(keel_sl_sched_layout_t, draining) == 106, "StacklessSched.draining @ +106");
 _Static_assert(offsetof(keel_sl_sched_layout_t, owner) == 112, "StacklessSched.owner @ +112");
-_Static_assert(offsetof(keel_sl_sched_layout_t, bytes) == 120, "StacklessSched.bytes @ +120");
+_Static_assert(sizeof(keel_sl_sched_layout_t) == 152, "StacklessSched size");
 
 _Static_assert(offsetof(keel_sl_task_layout_t, slab) == 40, "StacklessTask.slab @ +40");
 _Static_assert(offsetof(keel_sl_task_layout_t, envelope) == 48, "StacklessTask.envelope @ +48");
@@ -257,5 +257,6 @@ struct keel_task_ctx {
 
 #if !defined(KEEL_WASM_MINIMAL)
 void kova_record_task_thread(void);
+void kova_record_sl_steal(void);
 void keel_async_slab_read_stats(keel_sl_stats_t* stats);
 #endif
