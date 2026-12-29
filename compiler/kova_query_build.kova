@@ -69,13 +69,13 @@ import stage1.pir.pco_verified_facts.{PCO_HIR_CONTRACT_LOOP_INVARIANT, PcoElideS
 import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, CbpirCguShard, cbpir_compute_whole_program_reachability,
-    cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_is_local_inline, cbpir_partition_cgus, cbpir_partition_cgus_filtered,
+    cbpir_cluster_hot, cbpir_destroy_cgu_shards, cbpir_is_local_inline, cbpir_partition_view, cbpir_partition_cgus_filtered,
     cbpir_shard_fn_digest, cbpir_body_neutral_owner_digest,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
     CBPIR_MOD_HAS_TLS, CBPIR_MOD_HAS_CORO, cbpir_read_sym_str,
-    cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob,
+    cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob, CbpirView, cbpir_validate_view, cbpir_view_func,
 }
 import stage1.storage.text.{domain_split}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
@@ -604,13 +604,12 @@ fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob
     return Err(err_out)
 }
 
-fn qbuild_defined_fn_count(blob: DomainBytes) -> i64 {
-    let fn_dir = cbpir_read_section_dir(blob, 6) catch { return 0 }
-    let fn_count = builtin.bitcast[i64](fn_dir.count)
+fn qbuild_defined_fn_count(view: CbpirView) -> i64 {
+    let fn_count = view.counts[6]
     let mut defined: i64 = 0
     let mut i: i64 = 0
     while i < fn_count {
-        let fd = cbpir_read_func(blob, qdb_u32(i)) catch { break }
+        let fd = cbpir_view_func(view, qdb_u32(i)) catch { break }
         let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
         let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
         if !is_extern && !is_imported && fd.pod_index != CBPIR_NONE { defined += 1 }
@@ -648,11 +647,12 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
 
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
-    let hdr = cbpir_validate_blob(cbpir_bytes)?
+    let view = cbpir_validate_view(cbpir_bytes)?
+    let hdr = view.header
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
-    let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(cbpir_bytes))
-    let shards = cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)?
+    let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(view))
+    let shards = cbpir_partition_view(view, eff_max_cgus, cgu_opts)?
     defer cbpir_destroy_cgu_shards(shards)
     qbuild_cluster(cfg, pkg_name, is_entry, cbpir_bytes, shards)?
     // Export-only LLVM objects internalize helpers. Keep their bodies with callers.
@@ -3157,9 +3157,9 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         }
         pkgs.destroy()
     }
-    let blobs = DomainVec[DomainBytes].new()
-    blobs.reserve(graph.topo_order.len())
-    defer blobs.drop()
+    let views = DomainVec[CbpirView].new()
+    views.reserve(graph.topo_order.len())
+    defer views.drop()
     let is_entries = DomainVec[bool].new()
     is_entries.reserve(graph.topo_order.len())
     defer is_entries.drop()
@@ -3178,7 +3178,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         } else {
             ae.cbpir_bytes
         }
-        let hdr = cbpir_validate_blob(blob) catch verr {
+        let view = cbpir_validate_view(blob) catch verr {
             if lazy_loaded { blob.drop() }
             return Err(verr)
         }
@@ -3187,14 +3187,14 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let is_entry = pid == graph.entry_pkg_id
         pkgs.push(QbuildPrunedPkg {
             pid: pid, pkg_name: rec.pkg_name, is_entry: is_entry,
-            blob: blob, owned_blob: lazy_loaded, module_flags: hdr.module_flags,
+            blob: blob, owned_blob: lazy_loaded, module_flags: view.header.module_flags
         })
-        blobs.push(blob)
+        views.push(view)
         is_entries.push(is_entry)
     }
 
     let t_reach0 = unsafe { keel_monotonic_now_ns() }
-    let reach = cbpir_compute_whole_program_reachability(blobs, is_entries, is_test_cmd)?
+    let reach = cbpir_compute_whole_program_reachability(views, is_entries, is_test_cmd)?
     let reach_us = (unsafe { keel_monotonic_now_ns() } - t_reach0) / 1000
     if cfg.session.cgu_timings {
         let _ = stage1_stderr(
@@ -3254,7 +3254,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let reach_def = reach.pkg_reachable_defined.index_get(pi)
         let is_pruned = reach_def < total_def
         let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, reach_def)
-        let shards = cbpir_partition_cgus_filtered(pkg.blob, eff_max_cgus, cgu_opts, allowed)?
+        let shards = cbpir_partition_cgus_filtered(views.index_get(pi), eff_max_cgus, cgu_opts, allowed)?
         qbuild_cluster(cfg, pkg.pkg_name, pkg.is_entry, pkg.blob, shards)?
         let split = (pkg.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 &&
             qbuild_batch_monos(pkg.blob, shards, owners)?
@@ -3352,13 +3352,13 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             collect_dispatch(blob, rec.pkg_name, linked, dispatch) catch e { return Err(e.message()) }
         }
         let digest = blake3_hex_bytes(domain_byte_string(blob))
-        let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(blob))
-        let expected_shards = cbpir_partition_cgus(blob, eff_max_cgus, cgu_opts)?
+        let view = cbpir_validate_view(blob)?
+        let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(view))
+        let expected_shards = cbpir_partition_view(view, eff_max_cgus, cgu_opts)?
         defer cbpir_destroy_cgu_shards(expected_shards)
         qbuild_cluster(cfg, rec.pkg_name, is_entry, blob, expected_shards)?
-        let validated = cbpir_validate_blob(blob)?
         if !cfg.export_only && !cfg.hot_reload &&
-            (validated.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 {
+            (view.header.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 {
             let owners = DomainMap[String, bool].with_capacity(8)
             defer owners.destroy()
             let _ = qbuild_batch_monos(blob, expected_shards, owners)?
