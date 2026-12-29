@@ -15,6 +15,7 @@ import signal
 import subprocess as sp
 import sys
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -172,6 +173,32 @@ def identify(profile):
     return info
 
 
+def c_compiler(tools):
+    if "cc" not in tools:
+        tools["cc"] = tool(
+            require("cc"), ["-std=gnu11", "-pthread", "-O3"], "--version"
+        )
+    return tools["cc"]
+
+
+def compile_binary(cmd, binary, env=None):
+    proc = sp.run(cmd, cwd=binary.parent, env=env, capture_output=True, timeout=300)
+    if proc.returncode:
+        binary.unlink(missing_ok=True)
+        raise RuntimeError(
+            (proc.stdout + proc.stderr)[-3000:].decode("utf-8", "replace")
+        )
+
+
+def build_launcher(work, tools):
+    launcher = work / "measure_exec"
+    if not launcher.exists():
+        cc = c_compiler(tools)
+        source = HERE / "probes/measure_exec.c"
+        compile_binary([cc["path"], *cc["flags"], source, "-o", launcher], launcher)
+    return launcher
+
+
 def build(profile, workload, cfg, tools, work):
     info = tools[profile]
     name = (PROBES.get(workload) or SOURCES[workload]) if profile == "kova" else profile
@@ -206,9 +233,7 @@ def build(profile, workload, cfg, tools, work):
             HERE / "adapters/rust/Cargo.toml",
         ]
     elif workload in PROBES or name == "shard_ping":
-        cc = tools.setdefault(
-            "cc", tool(require("cc"), ["-std=gnu11", "-pthread", "-O3"], "--version")
-        )
+        cc = c_compiler(tools)
         runtime = STD.parent / "runtime"
         cmd = [
             cc["path"],
@@ -231,12 +256,7 @@ def build(profile, workload, cfg, tools, work):
             "-o",
             binary,
         ]
-    proc = sp.run(cmd, check=False, cwd=work, env=env, capture_output=True, timeout=300)
-    if proc.returncode:
-        binary.unlink(missing_ok=True)
-        raise RuntimeError(
-            (proc.stdout + proc.stderr)[-3000:].decode("utf-8", "replace")
-        )
+    compile_binary(cmd, binary, env)
     if profile == "rust":
         shutil.copy2(work / "target/release/vt-scale-tokio", binary)
     if profile == "kova" and identify("kova") != info:
@@ -245,7 +265,7 @@ def build(profile, workload, cfg, tools, work):
     return binary
 
 
-def measure(binary, w, cfg, pos):
+def measure(binary, w, cfg, pos, launcher):
     n, workers = cfg["size"], cfg["workers"]
     env = dict(
         os.environ,
@@ -261,11 +281,16 @@ def measure(binary, w, cfg, pos):
     cmd = [binary]
     if w == "M1":
         cmd += [str(n), str(cfg["producers"])]
-    # wait4 returns this process's high-water mark even for sub-ms rounds.
-    # Do not use RUSAGE_CHILDREN: it retains the maximum across earlier builds.
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+    # Keep wait4 data separate from probe output and the echo readiness pipe.
+    with (
+        tempfile.TemporaryFile() as out,
+        tempfile.TemporaryFile() as err,
+        tempfile.TemporaryFile() as usage,
+    ):
         child = sp.Popen(
-            cmd,
+            [launcher, str(usage.fileno()), *cmd],
+            pass_fds=(usage.fileno(),),
+            start_new_session=True,
             env=env,
             cwd=binary.parent,
             stdout=sp.PIPE if w in ECHO else out,
@@ -288,19 +313,22 @@ def measure(binary, w, cfg, pos):
                 client = sp.run(load, check=False, stdout=out, stderr=err, timeout=220)
                 if client.returncode:
                     raise RuntimeError(f"loadgen exited {client.returncode}")
-            _, status, usage = os.wait4(child.pid, 0)
-            child.returncode = os.waitstatus_to_exitcode(status)
-            if child.returncode == 77 and (w in FEATURES or cfg["shards"]):
+            if child.wait():
+                raise RuntimeError(f"launcher exited {child.returncode}")
+            usage.seek(0)
+            status, rss, cpu_us = map(int, usage.read().split())
+            code = os.waitstatus_to_exitcode(status)
+            if code == 77 and (w in FEATURES or cfg["shards"]):
                 raise Skip("feature_unavailable")
-            if child.returncode:
-                raise RuntimeError(f"probe exited {child.returncode}")
+            if code:
+                raise RuntimeError(f"probe exited {code}")
             out.seek(0)
             return parse_round(
                 w,
                 cfg,
                 out.read().decode("utf-8"),
-                usage.ru_maxrss * (1 if MAC else 1024),
-                round((usage.ru_utime + usage.ru_stime) * 1e9),
+                rss * (1 if MAC else 1024),
+                cpu_us * 1000,
                 pos,
             )
         except Skip:
@@ -313,7 +341,9 @@ def measure(binary, w, cfg, pos):
         finally:
             signal.alarm(0)
             if child.returncode is None:
-                child.kill()
+                # A timeout or loadgen failure must also stop the workload.
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
             if child.stdout:
                 child.stdout.close()
@@ -430,6 +460,7 @@ def run_case(report, work, w, cfg):
             preflight(profile, w, cfg, report["host"])
             if profile not in report["tools"]:
                 report["tools"][profile] = identify(profile)
+            launcher = build_launcher(work, report["tools"])
             binary = build(profile, w, cfg, report["tools"], work)
             row.update(
                 implementation=implementation(profile, w, cfg),
@@ -449,7 +480,7 @@ def run_case(report, work, w, cfg):
                 continue
             try:
                 preflight(profile, w, cfg, report["host"])
-                r = measure(binaries[profile], w, cfg, pos)
+                r = measure(binaries[profile], w, cfg, pos, launcher)
                 if not warmup:
                     row["raw_rounds"].append(r)
             except Skip as exc:

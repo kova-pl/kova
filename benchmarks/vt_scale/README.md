@@ -61,8 +61,10 @@ A million live tasks and 10k connections are opt-in via full or explicit sizes.
 
 Each observed process is fresh. Compilations and warmups are outside measured
 rounds. Warmups run the same correctness checks. Each child emits a numeric
-result line and optional nanosecond samples after timing. The parent uses
-`wait4` for **that child's** process-lifetime high-water RSS and CPU time.
+result line and optional nanosecond samples after timing. A small C launcher
+compiled once per run forks each workload and calls `wait4` for **that child's**
+process-lifetime high-water RSS and CPU time. This keeps the Python runner's
+growing sample buffers out of Linux's pre-exec RSS accounting.
 Darwin reports bytes and Linux KiB are multiplied by 1024. RSS includes
 runtime startup, buffers, instrumentation and teardown. CPU includes printing
 samples. Echo uses server RSS and CPU only. Precise CPU migrations and

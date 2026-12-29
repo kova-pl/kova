@@ -227,6 +227,18 @@ class ReportTests(unittest.TestCase):
 
 
 class SmokeTests(unittest.TestCase):
+    def test_child_rss_excludes_python_parent(self):
+        cfg = fixture()["cases"][0]["configuration"]
+        with tempfile.TemporaryDirectory() as d:
+            binary = Path(d) / "tiny"
+            binary.write_text("#!/bin/sh\necho 'result 100 3 6 0'\n", encoding="utf-8")
+            binary.chmod(0o700)
+            launcher = run.build_launcher(Path(d), {})
+            # Fault in the pages and keep them live across the launch.
+            parent = b"x" * (64 * 1024**2)
+            result = run.measure(binary, "S1", cfg, 0, launcher)
+            self.assertLess(result["metrics"]["peak_rss_bytes"], len(parent) // 2)
+
     @unittest.skipUnless(run.BIN.is_file(), "set KOVA_BIN for native smoke")
     def test_native_workloads(self):
         required = {"S1", "S2", "L1", "W1", "M1", "M2", "I1", "I2"}
