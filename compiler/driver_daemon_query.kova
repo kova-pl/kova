@@ -9,6 +9,7 @@ import driver_check.{driver_find_project_root}
 import driver_cli
 import driver_sysroot
 import host_directory
+import host_project_build.{host_load_locked_dependency_instances, hpb_slashes}
 import host_hardening.{host_daemon_rss_exceeded}
 import host_platform
 import kova_query_dag
@@ -261,7 +262,8 @@ pub fn daemon_query_status(state: DaemonQueryState) -> DaemonQueryStatus {
     }
 }
 
-fn daemon_query_resolve_entry(cwd: String, entry_path: String) -> String {
+fn daemon_query_resolve_entry(cwd: String, raw: String) -> String {
+    let entry_path = hpb_slashes(raw)
     if entry_path == "" { return "" }
     if starts_with(entry_path, "/") { return entry_path }
     if str_len(entry_path) >= 3 && str_at(entry_path, 1) == 58 { return entry_path }
@@ -399,6 +401,10 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
             return daemon_query_make_error_resp(entry_abs, "file not found: " + entry_abs, state, started_ns)
         }
 
+        let (_locked, dependencies) = host_load_locked_dependency_instances(roots.project_root) catch err {
+            return daemon_query_make_error_resp(entry_abs, err, state, started_ns)
+        }
+        defer dependencies.drop()
         let include_tests = ends_with(entry_abs, "_test.kova")
 
         let queue = DomainVec[String].with_capacity(16)
@@ -506,7 +512,14 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
                 } else if !disc_by_name.contains(imp) {
                     let resolved_files = DomainVec[String].with_capacity(4)
                     defer resolved_files.destroy()
-                    let resolved = scan_resolve_import_files(imp, roots, include_tests, resolved_files)
+                    let importer = match scan_owner(cur_path, dependencies) {
+                        Some(dep) => dep.package, None => roots.mod_name
+                    }
+                    let bound = scan_bound_import(roots, dependencies, importer, imp, include_tests, resolved_files) catch err {
+                        hdr.destroy()
+                        return daemon_query_make_error_resp(entry_abs, err, state, started_ns)
+                    }
+                    let resolved = bound || scan_resolve_import_files(imp, roots, include_tests, resolved_files)
                     if !resolved && resolved_files.len() == 0 {
                         scan_find_header(scan_path_dirname(cur_path), imp, resolved_files)
                     }
