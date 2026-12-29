@@ -3,8 +3,8 @@
 //!
 //! Covers:
 //! - Parameter & return classification (SysV eightbyte split <=16B + >16B stack/sret;
-//!   Win64 strictly 1/2/4/8B GPR, all others incl. 12B/16B by hidden caller-copy pointer
-//!   or RCX sret also returned in RAX; cross-backend >64B Kova parity with `pir_lower.cpp`).
+//!   Win64 native 1/2/4/8B GPR or indirect, with Kova text expansion and LLVM
+//!   fallback for other Kova aggregates over 8B through 64B).
 //! - Register assignment (SysV 6 GPR RDI..R9 + 8 XMM0..XMM7 vs Win64 4 shared positional
 //!   slots RCX/XMM0..R9/XMM3 + mandatory 32B shadow space + 16B stack alignment).
 //! - Callee-saved GPR/XMM masks and Win64 `>= 4096B` `__chkstk` probe threshold.
@@ -372,6 +372,11 @@ pub fn x64_classify_type(cur: CbpirCursor, abi: DirectAbi, tid: u32,
                 returns_sret_in_rax: false,
             })
         }
+        // LLVM keeps Kova aggregates up to 64 bytes by value. Only text has
+        // a matching slot expansion here. Larger aggregates were handled above.
+        if kova_large_agg_abi && !lay.is_scalar && lay.size > 8 && !cur.is_text(tid) {
+            return Err(DirectError.Fallback("Win64 by-value Kova aggregate"))
+        }
         // Win64: aggregates strictly 1/2/4/8B pass/return in a single GPR.
         // ALL others (3B, 5B, 6B, 7B, 12B, 16B, 24B, ...) pass via hidden caller-copy pointer
         // and return via RCX sret (also returned in RAX).
@@ -554,12 +559,19 @@ fn ret_loc_from_class(abi: DirectAbi, rc: X64AbiClass) -> X64RetLoc {
 pub fn x64_assign_call_plan(cur: CbpirCursor, abi: DirectAbi,
                             param_tids: DomainVec[u32], ret_tid: u32,
                             kova_abi: bool) -> Result[X64CallPlan, DirectError] {
+    return x64_assign_call_plan_with_env(cur, abi, param_tids, ret_tid, kova_abi, false)
+}
+
+pub fn x64_assign_call_plan_with_env(cur: CbpirCursor, abi: DirectAbi,
+                                     param_tids: DomainVec[u32], ret_tid: u32,
+                                     kova_abi: bool, win64_env: bool) -> Result[X64CallPlan, DirectError] {
     let rc = x64_classify_type(cur, abi, ret_tid, true, kova_abi)?
     let ret_loc = ret_loc_from_class(abi, rc)
     let has_sret = match ret_loc { X64RetLoc.Sret(_) => true, _ => false }
     let sret_gpr: Option[X64Reg] = if has_sret { Some(x64_sret_gpr(abi)) } else { None }
 
-    let param_locs = DomainVec[X64ArgLoc].try_with_capacity(param_tids.len()) catch {
+    let count = param_tids.len() + (if win64_env { 1 } else { 0 })
+    let param_locs = DomainVec[X64ArgLoc].try_with_capacity(count) catch {
         return Err(DirectError.Encode("oom x64 param_locs"))
     }
 
@@ -568,6 +580,11 @@ pub fn x64_assign_call_plan(cur: CbpirCursor, abi: DirectAbi,
         // sret consumes slot 0 (RCX). Outgoing stack starts at [RSP + 32].
         let mut slot: i64 = if has_sret { 1 } else { 0 }
         let mut stack_off: i64 = X64_WIN64_SHADOW_BYTES
+        // INVOKE passes just the environment pointer, never the closure pair.
+        if win64_env {
+            param_locs.push(X64ArgLoc.Gpr(if has_sret { reg_rdx() } else { reg_rcx() }))
+            slot += 1
+        }
         for i in 0..param_tids.len() {
             let ptid = param_tids.index_get(i)
             if kova_abi && cur.is_text(ptid) {
