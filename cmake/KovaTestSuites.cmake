@@ -1938,7 +1938,15 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_manager_lifecycle_witness
         kova_shared_evidence_interop_tests
         kova_dual_manager_witness
+        kova_bmc_model_v1
         kova_kov1923_small_domain_enum
+        kova_kov1924_bmc
+        kova_kov1927_bmc
+        kova_kov1928_bmc
+        kova_kov1929_bmc
+        kova_kov1930_bmc
+        kova_kov1931_bmc
+        kova_kov1932_bmc
         kova_emit_analysis_closures_and_filter
         kova_fact_wire_find_item
         kova_verify_g1_enum_termination_ghost

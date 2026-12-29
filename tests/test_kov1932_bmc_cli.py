@@ -1,0 +1,97 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from test_kov1927_bmc_transition import contracts
+
+ROOT = Path(__file__).resolve().parents[1]
+KOVA = Path(os.getenv("KOVA_BIN", ROOT / "build/local-dev/kova")).resolve()
+MODEL = ROOT / "tests/fixtures/bmc_model/counter.json"
+
+
+class CliTests(unittest.TestCase):
+    def invoke(self, code, *args, model=MODEL):
+        p = subprocess.run([KOVA, "verify", "--backend=z3-bmc", "--json", *args, model],
+                           capture_output=True, encoding="utf-8", timeout=240)
+        self.assertEqual(p.returncode, code, (p.stdout, p.stderr))
+        report = json.loads(p.stdout)
+        self.assertEqual(report["exit_code"], code)
+        self.assertFalse(report["proved"])
+        self.assertEqual(report["ok"], code == 0)
+        return report
+
+    def test_errors(self):
+        for args in ([], ["--depth=-1"], ["--depth=1.0"], ["--depth=1", "--emit-facts", "x"],
+                     ["--depth=1", "--depth=0"]):
+            self.invoke(2, *args)
+        for k in (3, 257):
+            self.assertEqual(self.invoke(10, f"--depth={k}")["status"], "budget_exceeded")
+        self.invoke(2, "--depth=0", model=MODEL.with_name("liveness.json"))
+        self.assertEqual(self.invoke(2, "--depth=0", "--solver=/missing/z3")["status"], "solver_unavailable")
+
+    @unittest.skipUnless(shutil.which("z3"), "requires Z3")
+    def test_text_and_default_backend(self):
+        text = subprocess.run([KOVA, "verify", "--backend=z3-bmc", "--depth=2", MODEL],
+                              capture_output=True, encoding="utf-8", timeout=240)
+        self.assertEqual(text.returncode, 10)
+        self.assertIn("counterexample:", text.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "ordinary.kova"
+            source.write_text("package ordinary\n@ensures(res => res == x)\n"
+                              "pub fn identity(x: i64) -> i64 { return x }\n", encoding="utf-8")
+            default = subprocess.run([KOVA, "verify", "--json", source],
+                                     capture_output=True, encoding="utf-8", timeout=240)
+            self.assertEqual(default.returncode, 0, default.stderr)
+            self.assertEqual(json.loads(default.stdout)["schema"], "kova.verify.v1")
+
+    @unittest.skipUnless(os.name == "posix", "shell solver fixture")
+    def test_truncated_solver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "solver"
+            stub.write_text("""#!/bin/sh
+read version
+echo '(:version "1.0")'
+while read line; do
+    if [ "$line" = "(check-sat)" ]; then echo sat; exit 0; fi
+done
+""", encoding="utf-8")
+            stub.chmod(0o755)
+            self.assertEqual(self.invoke(2, "--depth=0", "--solver", stub)["status"], "solver_error")
+
+    @unittest.skipUnless(shutil.which("z3"), "requires Z3")
+    def test_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "receipt.json"
+            report = self.invoke(0, "--depth=1", "--emit-receipt", receipt)
+            self.assertEqual(report["status"], "bounded_safe")
+            self.invoke(0, "--depth=1", "--check-receipt", receipt)
+            self.invoke(11, "--depth=0", "--check-receipt", receipt)
+            self.invoke(11, "--depth=1", "--deadlock", "--check-receipt", receipt)
+            self.invoke(2, "--depth=1", "--check-receipt", receipt, "--solver=/missing/z3")
+            receipt.write_text("{", encoding="utf-8")
+            self.invoke(11, "--depth=1", "--check-receipt", receipt)
+            failed = self.invoke(10, "--depth=2")
+            self.assertEqual(failed["counterexamples"][0]["states"], ["s0", "s1", "s2"])
+
+    @unittest.skipUnless(shutil.which("z3"), "requires Z3")
+    def test_native_contract_and_wd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "typed.json"
+            doc = contracts()
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            self.invoke(0, "--depth=1", model=path)
+            report = self.invoke(10, "--depth=2", model=path)
+            self.assertEqual(report["counterexamples"][0]["steps"][0]["inputs"], {"n": 1})
+            step = doc["contracts"]["step"]
+            step["writes"]["count"] = ["div", ["old", "count"], ["input", "n"]]
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertEqual(self.invoke(10, "--depth=1", model=path)["status"], "trap")
+            step["requires"] = ["const", "bool", False]
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            self.invoke(0, "--depth=1", model=path)
+            self.assertEqual(self.invoke(10, "--depth=1", "--deadlock", model=path)
+                             ["counterexamples"][0]["goal"], "deadlock")
