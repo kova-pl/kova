@@ -1,7 +1,12 @@
 //! Recover static assignment places from CBPIR instructions.
 package stage1.pir.cbpir_places
 
+import stage1.storage.bytes.{DomainBytes}
 import stage1.pir.cbpir_format.{
+    CbpirPod, CbpirCleanupBinding, cbpir_cleanup_count, cbpir_cleanup_row,
+    cbpir_read_inst, cbpir_read_block, cbpir_read_extra_u32, cbpir_read_section_dir,
+    cbpir_read_const, cbpir_read_type, CBPIR_CONST_BOOL, CBPIR_TY_BOOL, CBPIR_OP_CONST,
+    CBPIR_BIND_INIT, CBPIR_BIND_MOVE, CBPIR_BIND_GUARD, CBPIR_BIND_WRITE,
     CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_VAR, CBPIR_OP_DEREF,
     CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_BRANCH, CBPIR_OP_SWITCH, CBPIR_OP_JUMP,
     CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_BLOCK, CBPIR_OP_SELECT_WAIT,
@@ -123,4 +128,158 @@ pub fn cbpir_index_writes(insts: DomainVec[CbpirInst], blocks: DomainVec[CbpirBl
         }
     }
     return writes
+}
+
+// Copy just this pod's statement lists and SET tuples. Pod-local value IDs
+// stay unchanged. Never use a cleanup row to locate a reaching definition.
+fn cbpir_decode_writes(blob: DomainBytes, pod: CbpirPod, insts: DomainVec[CbpirInst],
+                       blocks: DomainVec[CbpirBlock], words: DomainVec[u32]) -> Result[void, String] {
+    for i in 0..builtin.to[i64](pod.insts_len) {
+        let mut ins = cbpir_read_inst(blob, pod.insts_start + builtin.lossy_to[u32](i))?
+        if ins.opcode == CBPIR_OP_SET {
+            if ins.op1 != 4 && ins.op1 != 5 { return Err("cbpir_verify: malformed SET") }
+            let start = ins.op0
+            ins.op0 = builtin.lossy_to[u32](words.len())
+            for j in 0..builtin.to[i64](ins.op1) {
+                words.push(cbpir_read_extra_u32(blob, start + builtin.lossy_to[u32](j))?)
+            }
+        }
+        insts.push(ins)
+    }
+    let seen = DomainMap[u32, bool].new()
+    defer seen.drop()
+    for b in 0..builtin.to[i64](pod.blocks_len) {
+        let mut block = cbpir_read_block(blob, pod.blocks_start + builtin.lossy_to[u32](b))?
+        let start = block.insts_start
+        block.insts_start = builtin.lossy_to[u32](words.len())
+        for j in 0..builtin.to[i64](block.insts_len) {
+            let id = cbpir_read_extra_u32(blob, start + builtin.lossy_to[u32](j))?
+            if id >= pod.insts_len { return Err("cbpir_verify: invalid statement") }
+            if insts.index_get(builtin.to[i64](id)).opcode == CBPIR_OP_SET && seen.insert(id, true).is_some() {
+                return Err("cbpir_verify: ambiguous reaching definition for SET")
+            }
+            words.push(id)
+        }
+        blocks.push(block)
+    }
+    return Ok(void)
+}
+
+fn cbpir_guard_bit(blob: DomainBytes, insts: DomainVec[CbpirInst], rhs: u32, at: u32) -> Result[u64, String] {
+    if rhs >= at { return Err("cbpir_verify: invalid guard value") }
+    let val = insts.index_get(builtin.to[i64](rhs))
+    if val.opcode != CBPIR_OP_CONST { return Err("cbpir_verify: nonconstant guard") }
+    let c = cbpir_read_const(blob, val.op0)?
+    let ty = cbpir_read_type(blob, val.type_id)?
+    if c.type_id != val.type_id || ty.kind != CBPIR_TY_BOOL ||
+       c.len_or_hi != CBPIR_CONST_BOOL || c.bits_or_off > 1 {
+        return Err("cbpir_verify: non-boolean guard")
+    }
+    return Ok(c.bits_or_off)
+}
+
+// Guard places describe the guarded payload, not a projection of the bool.
+// The HIR owns this mapping. Require every use and update to agree with it.
+fn cbpir_same_guard(blob: DomainBytes, a: CbpirCleanupBinding, b: CbpirCleanupBinding) -> Result[bool, String] {
+    if a.kind != b.kind || a.owner != b.owner || a.root != b.root || a.path_len != b.path_len {
+        return Ok(false)
+    }
+    for j in 0..builtin.to[i64](a.path_len) {
+        let k = builtin.lossy_to[u32](j)
+        if cbpir_read_extra_u32(blob, a.path_start + k)? != cbpir_read_extra_u32(blob, b.path_start + k)? {
+            return Ok(false)
+        }
+    }
+    return Ok(true)
+}
+
+pub fn cbpir_verify_cleanup(blob: DomainBytes, pod: CbpirPod) -> Result[void, String] {
+    let count = cbpir_cleanup_count(blob, pod.reserved)?
+    if count == 0 { return Ok(void) }
+    let sym_dir = cbpir_read_section_dir(blob, 1)?
+    let ext_dir = cbpir_read_section_dir(blob, 10)?
+    let symbols = builtin.bitcast[i64](sym_dir.count)
+    let extra = builtin.bitcast[i64](ext_dir.count)
+    let insts = DomainVec[CbpirInst].new()
+    let blocks = DomainVec[CbpirBlock].new()
+    let words = DomainVec[u32].new()
+    let fields = DomainVec[u32].new()
+    let bindings = DomainMap[u32, CbpirCleanupBinding].new()
+    defer insts.drop()
+    defer blocks.drop()
+    defer words.drop()
+    defer fields.drop()
+    defer bindings.drop()
+    cbpir_decode_writes(blob, pod, insts, blocks, words)?
+    let writes = cbpir_index_writes(insts, blocks, words, fields)
+    defer writes.drop()
+    let mut prior: i64 = -1
+    for k in 0..count {
+        let row = cbpir_cleanup_row(blob, pod.reserved, k)?
+        if row.inst >= pod.insts_len || builtin.to[i64](row.inst) <= prior {
+            return Err("cbpir_verify: invalid cleanup instruction order")
+        }
+        prior = builtin.to[i64](row.inst)
+        if builtin.to[i64](row.destination) >= symbols || builtin.to[i64](row.root) >= symbols ||
+           row.kind < 1 || row.kind > 4 || builtin.to[i64](row.path_start) + builtin.to[i64](row.path_len) > extra {
+            return Err("cbpir_verify: invalid cleanup place")
+        }
+        if (row.kind == 1 && row.path_len != 0) || (row.kind == 2 && row.path_len == 0) ||
+           (row.kind == 4 && row.path_len != 1) || (row.kind != 3 && row.owner == CBPIR_NONE) {
+            return Err("cbpir_verify: invalid cleanup projection")
+        }
+        for j in 0..builtin.to[i64](row.path_len) {
+            if cbpir_read_extra_u32(blob, row.path_start + builtin.lossy_to[u32](j))? == CBPIR_NONE {
+                return Err("cbpir_verify: invalid cleanup field")
+            }
+        }
+        let ins = insts.index_get(prior)
+        let guard = row.kind != 3
+        if let Some(binding) = bindings.get(row.destination) {
+            if (guard || binding.kind != 3) && !cbpir_same_guard(blob, binding, row)? {
+                return Err("cbpir_verify: inconsistent guard place")
+            }
+        } else {
+            let _ = bindings.insert(row.destination, row)
+        }
+        if ins.opcode == CBPIR_OP_VAR || ins.opcode == CBPIR_OP_LET {
+            let role = if ins.opcode == CBPIR_OP_VAR { CBPIR_BIND_GUARD } else { CBPIR_BIND_INIT }
+            if ins.op0 != row.destination || row.role != role {
+                return Err("cbpir_verify: invalid cleanup binding role or destination")
+            }
+            if guard {
+                if ins.opcode == CBPIR_OP_LET {
+                    let _ = cbpir_guard_bit(blob, insts, ins.op1, row.inst)?
+                } else {
+                    let ty = cbpir_read_type(blob, ins.type_id)?
+                    if ty.kind != CBPIR_TY_BOOL { return Err("cbpir_verify: non-boolean guard read") }
+                }
+            } else if ins.opcode != CBPIR_OP_LET || row.root != ins.op0 || row.path_len != 0 || row.owner != CBPIR_NONE {
+                return Err("cbpir_verify: invalid local binding")
+            }
+        } else if ins.opcode == CBPIR_OP_SET {
+            let write = writes.get(row.inst) ?? { return Err("cbpir_verify: unproven write destination") }
+            if write.root != row.destination || write.rhs >= row.inst {
+                return Err("cbpir_verify: invalid cleanup destination or RHS")
+            }
+            if guard {
+                let bit = cbpir_guard_bit(blob, insts, write.rhs, row.inst)?
+                let role = if bit == 0 { CBPIR_BIND_MOVE } else { CBPIR_BIND_INIT }
+                if row.role != role || write.first != write.end {
+                    return Err("cbpir_verify: contradictory guard assignment")
+                }
+            } else {
+                if row.role != CBPIR_BIND_WRITE || row.root != write.root || row.owner != CBPIR_NONE ||
+                   builtin.to[i64](row.path_len) != write.end - write.first {
+                    return Err("cbpir_verify: inconsistent write place")
+                }
+                for j in 0..builtin.to[i64](row.path_len) {
+                    if cbpir_read_extra_u32(blob, row.path_start + builtin.lossy_to[u32](j))? != fields.index_get(write.end - j - 1) {
+                        return Err("cbpir_verify: inconsistent write projection")
+                    }
+                }
+            }
+        } else { return Err("cbpir_verify: cleanup binding on unrelated instruction") }
+    }
+    return Ok(void)
 }

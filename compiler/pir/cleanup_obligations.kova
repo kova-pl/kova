@@ -20,6 +20,7 @@ import stage1.hir.cfg_place_state.{
     LIVE, MOVED, DEAD, DEAD_DISARMED, PlaceFlow, Terminator, Transfer,
     flow_exit, flow_join, loop_header, loop_exit, place_transfer
 }
+import stage1.pir.cbpir_places.{cbpir_verify_cleanup}
 import stage1.pir.cbpir_format.{
     CbpirCleanupBinding, cbpir_cleanup_lookup, cbpir_aggregate_key, CBPIR_BIND_MOVE, CBPIR_BIND_INIT,
     CBPIR_BLKF_DEFERRED, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE,
@@ -754,7 +755,8 @@ fn co_order_problem(blob: DomainBytes, ctx: CoOrder, id: u32, mut rep: CleanupRe
 
 fn co_order_write(blob: DomainBytes, ctx: CoOrder, id: u32, ins: CbpirInst, state: i64) -> i64 {
     if let Some(row) = cbpir_cleanup_lookup(blob, ctx.pod.metadata, id) {
-        if ctx.site.edge == EDGE_DROP_OBLIGATION && co_parse_sym(blob, row.destination) == ctx.site.place {
+        if co_i64(row.kind) != PLACE_TEMP && ctx.site.edge == EDGE_DROP_OBLIGATION &&
+           co_parse_sym(blob, row.destination) == ctx.site.place {
             if row.role == CBPIR_BIND_MOVE { return place_transfer(state, Transfer.Disarm) }
             if row.role == CBPIR_BIND_INIT && ins.opcode != CBPIR_OP_LET {
                 return place_transfer(state, Transfer.Arm)
@@ -981,6 +983,21 @@ fn co_order_block(blob: DomainBytes, ctx: CoOrder, bid: u32, state: i64, mut rep
 
 pub fn cleanup_verify_order(blob: DomainBytes, mut rep: CleanupReport) -> CleanupReport {
     let pod_dir = cbpir_read_section_dir(blob, 7) catch { return rep }
+    // Standalone callers need the same evidence as cbpir_verify before any
+    // metadata can disarm a guard or replace a generation.
+    for pi in 0..co_u64_i64(pod_dir.count) {
+        let pod = cbpir_read_pod(blob, co_u32(pi)) catch err {
+            co_add(mut rep, cleanup_site_empty(), CLEANUP_ERR_MALFORMED_EDGE, err)
+            return rep
+        }
+        if pod.reserved == 0 { continue }
+        cbpir_verify_cleanup(blob, pod) catch err {
+            let mut site = cleanup_site_empty()
+            site.pod = pi
+            co_add(mut rep, site, CLEANUP_ERR_MALFORMED_EDGE, err)
+            return rep
+        }
+    }
     for i in 0..rep.sites.len() {
         if !rep.ok { break }
         let site = rep.sites.index_get(i)
