@@ -3959,32 +3959,6 @@ fn is_vec_self_call(hir: TypedHir, call: HirExpr, recv: LocalId, name: String) -
     return receiver.kind == HIR_EXPR_LOCAL && receiver.data0 == recv
 }
 
-// The declaration determines transfer even on the last use. The common
-// expression walker already handles unique, generic and once-only locals.
-// A declared move also transfers non-unique non-Copy values (e.g. String).
-fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, index: i64, eid: ExprId) -> BorrowState {
-    let consume = call_arg_should_consume(hir, call, index, eid) &&
-        !guarded_resize_push(hir, bs, call, index, eid)
-    bs = borrow_check_expr(hir, bs, eid, consume)
-    if !consume || eid == HIR_NONE || (call.flags & HIR_EFLAG_BUILTIN) != 0 { return bs }
-    let arg = hir.exprs.index_get(hir_i64(eid))
-    if arg.kind != HIR_EXPR_LOCAL || bs.slot(arg.data0) < 0 || is_once_fn_expr(hir, eid) { return bs }
-    let loc = hir.locals.index_get(hir_i64(arg.data0))
-    if loc.is_unique { return bs }
-    let caller = borrow_body_fn_id(hir, bs)
-    let capability = hir_copy_capability_in_fn(hir, caller, loc.type_id)
-    if capability == HIR_COPY_PROVEN_COPY { return bs }
-    // The base ABI passes ordinary non-owning values by value. Keep its
-    // borrowed-parameter rules for resolved slots without a drop obligation.
-    if capability != HIR_COPY_UNKNOWN && !hir_type_needs_drop_in_fn(hir, caller, loc.type_id) { return bs }
-    if capability == HIR_COPY_UNKNOWN && borrow_is_trusted_std_fn(hir, caller) { return bs }
-    if bs.is_borrowed_param(arg.data0) || bs.is_borrowed_pat(arg.data0) {
-        hir.diags.error("E0713", arg.span, "cannot transfer borrowed non-Copy value `" + hir.pool.sym_text(loc.name_sym) + "`")
-    }
-    bs.set_own(arg.data0, OWN_MOVED)
-    return bs
-}
-
 fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: ExprId) -> bool {
     if ae_id == HIR_NONE || hir_i64(ae_id) >= hir.exprs.len() { return false }
     let ae = hir.exprs.index_get(hir_i64(ae_id))
@@ -4079,7 +4053,8 @@ fn call_arg_should_consume(hir: TypedHir, call_e: HirExpr, arg_idx: i64, ae_id: 
 // expression walker already handles unique, generic and once-only locals.
 // A declared move also transfers non-unique non-Copy values (e.g. String).
 fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, index: i64, eid: ExprId) -> BorrowState {
-    let consume = call_arg_should_consume(hir, call, index, eid)
+    let consume = call_arg_should_consume(hir, call, index, eid) &&
+        !guarded_resize_push(hir, bs, call, index, eid)
     bs = borrow_walk_expr(hir, bs, eid, consume, HIR_EFLAG_MOVE, consume && (call.flags & HIR_EFLAG_BUILTIN) == 0)
     if !consume || eid == HIR_NONE || (call.flags & HIR_EFLAG_BUILTIN) != 0 { return bs }
     let arg = hir.exprs.index_get(hir_i64(eid))
@@ -4089,6 +4064,7 @@ fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, ind
     let fid = borrow_body_fn_id(hir, bs)
     let copy = hir_copy_capability_in_fn(hir, fid, loc.type_id)
     if copy == HIR_COPY_PROVEN_COPY { return bs }
+    if copy != HIR_COPY_UNKNOWN && !hir_type_needs_drop_in_fn(hir, fid, loc.type_id) { return bs }
     // Captures defer unknown Copy evidence to specialization. SDK collection
     // helpers also check element constraints internally (e.g. Vec.resize).
     // An explicit move to a shared generic slot still invalidates the local,
@@ -4106,7 +4082,7 @@ fn borrow_check_call_slot(hir: TypedHir, mut bs: BorrowState, call: HirExpr, ind
             }
         }
     }
-    if copy == HIR_COPY_UNKNOWN && (bs_is_closure_captured(bs, arg.data0) ||
+    if copy == HIR_COPY_UNKNOWN && (borrow_is_trusted_std_fn(hir, fid) || bs_is_closure_captured(bs, arg.data0) ||
        (hir.module.sdk_origin == HIR_SOURCE_STD && bs.is_borrowed_param(arg.data0) && (arg.flags & HIR_EFLAG_MOVE) == 0)) { return bs }
     // Match capture analysis: implicit String arguments share immutable data.
     if loc.type_id == HIR_TID_STRING && (arg.flags & HIR_EFLAG_MOVE) == 0 && bs_is_closure_captured(bs, arg.data0) { return bs }
