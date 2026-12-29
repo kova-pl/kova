@@ -44,6 +44,13 @@ fn main() -> i64 {{ return 0 }}
                 self.check_probe(f"let result = {result}\n    return result[0]")
         self.check_probe("let result = { let a = outer[..]; a[..] }\n    return result[0]", ())
 
+    def test_deep_tuple_result(self):
+        self.check_probe("""let result = {
+        let inner: [2]i64 = [1, 2]
+        (((((inner[..], 0), 0), 0), 0), 0)
+    }
+    return result.0.0.0.0.0[0]""")
+
     def test_iteration_bindings(self):
         for edge in ("", "break", "continue"):
             with self.subTest(edge=edge):
