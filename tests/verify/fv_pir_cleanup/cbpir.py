@@ -175,6 +175,8 @@ class Structured:
             return None
         ins = self.pod.inst[i]
         op, a, b, c = ins.op, ins.a, ins.b, ins.c
+        if op == 116:  # VOID_VAL
+            return None
         if op == 3:  # CONST
             return self.module.const[a]
         if op == 50:  # VAR
@@ -366,6 +368,8 @@ class Frame:
                     val = values[a] | values[b]
                 elif op in (13, 26):
                     val = self.call(c, [values[v] for v in self.module.args(ins)])
+                elif op == 116:  # VOID_VAL
+                    val = None
                 elif op == 20:
                     return values[a]
                 elif op == 14:  # SWITCH: default, (constant ID, block ID)*

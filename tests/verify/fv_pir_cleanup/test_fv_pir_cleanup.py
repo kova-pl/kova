@@ -142,6 +142,40 @@ class CompilerTests(unittest.TestCase):
                     frame.destroy()
                     self.assertEqual(frame.edges, expected(self.machine, path, range(1, count + 1)))
 
+    def test_emitted_mutants(self):
+        # Patch actual CALL_RESOLVED instructions to VOID_VAL in a private copy.
+        # Only x is active at the first yield. On TRY failure the aggregate
+        # rollback arm must still run, so preserve its separate temporary.
+        blob = bytearray((self.tmp / "probe0.cbpir").read_bytes())
+        module = self.modules[0]
+        for name in ("partial", "frame$sl_destroy"):
+            pod = module.pods[name]
+            patched = 0
+            for i, ins in enumerate(pod.inst):
+                if ins.op != 26 or module.fn[ins.c][0] != "Item.drop":
+                    continue
+                arg = pod.inst[module.args(ins)[0]]
+                if name == "partial" and (arg.op != 50 or not module.sym[arg.a].startswith("x$")):
+                    continue
+                struct.pack_into("<H", blob, pod.offset + 32 * i, 116)
+                patched += 1
+            self.assertEqual(patched, 1 if name == "partial" else 3)
+        mutated = Module(blob)
+        run = Structured(mutated, "partial", fail=True)
+        run.run()
+        frame = Frame(mutated)
+        frame.resume(1)
+        frame.destroy()
+        for fault, actions, ids, actual in [
+            ("skip_error", ["errdefer", "init x", "init p.a", "error"], [1, 2], run.edges),
+            ("skip_cancel", ["init x", "suspend", "cancel"], [1], frame.edges),
+        ]:
+            with self.subTest(fault=fault):
+                mutant = Machine(mutant=fault)
+                self.assertEqual(mutant.solver.check(mutant.path(actions), mutant.violation()), z.sat)
+                self.assertEqual(actual, expected(mutant, actions, ids))
+                self.assertNotEqual(actual, expected(self.machine, actions, ids))
+
     def test_reserved_field_store(self):
         # The bootstrap binary predates the fix. Run the checkout's verifier
         # directly on both its output and a copy without the first store.
