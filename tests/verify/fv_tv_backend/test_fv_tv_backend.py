@@ -5,7 +5,15 @@ import unittest
 
 import z3 as z
 
-from . import contracts, harness, llvm, numeric, vectors, win64
+if __package__:
+    from . import contracts, harness, llvm, numeric, vectors, win64
+else:
+    # Direct invocation and unittest discover -s <this directory>.
+    from pathlib import Path
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from fv_tv_backend import contracts, harness, llvm, numeric, vectors, win64
 
 
 class MutantChecks(unittest.TestCase):
@@ -153,3 +161,7 @@ class Win64Tests(MutantChecks):
         model = self.witness(llvm.prove, "signed low", mutant != (x < y))
         self.assertEqual(model["x"] >> 64, model["y"] >> 64)
         self.assertEqual(((model["x"] ^ model["y"]) >> 63) & 1, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
