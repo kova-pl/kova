@@ -299,24 +299,25 @@ fn hpb_import_name(name: String) -> String {
     return name
 }
 
-fn hpb_import_root(src: DependencySource) -> Result[String, String] {
+fn hpb_import_paths(src: DependencySource) -> Result[(String, String), String] {
     let entry = hpb_resolve_entry(src.root, src.package, true)?
     if entry == "" {
         // Namespaces and native-only packages do not expose a root module.
         if script_extension_package(src.package) || src.manifest.links_native != "" || hpb_is_file(host_path_join(src.root, "build.kova")) {
-            return Ok(src.root)
+            return Ok((src.root, ""))
         }
         return Err("mod.kova: dependency `" + src.alias + "` has no entry at " + src.root +
             " (expected entry, src/lib.kova or src/" + src.package + ".kova)")
     }
     let dir = host_path_dirname(entry)
-    if dir == host_path_join(src.root, "src") { return Ok(src.root) }
-    return Ok(dir)
+    let root = if dir == host_path_join(src.root, "src") { src.root } else { dir }
+    return Ok((root, entry))
 }
 
 // One edge per importer spelling. No manifest vectors survive FetchState.
 pub struct LockedDependency {
     pub root: String,
+    pub entry_file: String,
     pub package: String,
     pub importer: String,
     pub alias: String,
@@ -365,11 +366,11 @@ pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, Dom
                     continue
                 }
             }
-            let root = hpb_import_root(src)?
+            let (root, entry_file) = hpb_import_paths(src)?
             let digest = hpb_dependency_digest(src.root, false, src.package)?
             let id = blake3_hex("kova.path.v1\n" + src.package + "\n" + digest)
             locked_roots.push(LockedDependency {
-                root: root, package: hpb_import_name(src.package), importer: hpb_import_name(src.importer), alias: src.alias,
+                root: root, entry_file: entry_file, package: hpb_import_name(src.package), importer: hpb_import_name(src.importer), alias: src.alias,
                 instance: id, version: src.manifest.version, source: "path:" + path_relative(owner, src.root),
                 digest: digest, revision: "", subdir: ""
             })
@@ -398,7 +399,7 @@ pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, Dom
     for i in 0..state.sources.len() {
         let src = state.sources.index_get(i)
         if src.root == "" { continue }
-        let import_root = hpb_import_root(src)?
+        let (import_root, entry_file) = hpb_import_paths(src)?
         let pin = state.result.entries.index_get(i)
         // Local Git URLs are installation paths. Use the locked revision and
         // tree in that case. Path pins are relative to the declaring manifest.
@@ -409,7 +410,7 @@ pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, Dom
         for edge in state.import_edges {
             if edge.package != src.package { continue }
             locked_roots.push(LockedDependency {
-                root: copy_string(import_root), package: copy_string(src.package),
+                root: copy_string(import_root), entry_file: copy_string(entry_file), package: copy_string(src.package),
                 importer: copy_string(edge.importer), alias: copy_string(edge.alias), instance: id,
                 version: copy_string(src.manifest.version), source: copy_string(pin.url),
                 digest: copy_string(pin.hash), revision: copy_string(pin.git_revision),

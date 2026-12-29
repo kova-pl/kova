@@ -18,6 +18,7 @@ fn main() -> i64 { return part() + rest() }
         self.write("helper/src/lib.kova", "package helper\npub fn part() -> i64 { return 19 }\n")
         self.write("custom/mod.kova", 'Mod { name: "custom", version: "0.1.0", entry: "api/public.kova" }\n')
         self.write("custom/src/lib.kova", "package custom\npub fn rest() -> i64 { return 2 }\n")
+        self.write("custom/api/src/lib.kova", "package custom\npub fn rest() -> i64 { return 3 }\n")
         self.write("custom/api/public.kova", "package custom\npub fn rest() -> i64 { return 23 }\n")
         self.invoke(KOVA, "check", "app")
         self.invoke(KOVA, "run", "app", expect=42)
