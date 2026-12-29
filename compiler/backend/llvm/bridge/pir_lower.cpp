@@ -532,12 +532,13 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     auto is_prunable_local = [&](uint32_t fi) -> bool {
         const auto& fd = view_.funcs[fi];
         if ((fd.flags & CBPIR_FN_WEAK_ODR) == 0u) return false;
-        if ((fd.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_PINNED |
+        if ((fd.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PINNED |
                          CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED |
                          CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0u) {
             return false;
         }
-        if (fd.export_sym != CBPIR_NONE) return false;
+        // CBPIR_WIRE_SHARED_MONO identifies a provider used by other packages.
+        if (fd.export_sym != CBPIR_NONE || (fd.effect_mask >> 63)) return false;
         if (parent_to_sl.count(fi) > 0u) return false;
         std::string_view ln = view_.sym_str(fd.name_sym);
         if (ln == "main" || ln == "keel_vthread_entry") return false;
@@ -581,6 +582,10 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             for (uint32_t sl_id : slit->second) enqueue_fn(sl_id);
         }
         const auto& fd = view_.funcs[fi];
+        // Follow only bodies this shard can emit. Private specializations are
+        // internal copies in the shards that use them, including inline callees.
+        if (config_.has_shard && !config_.shard_fns.count(fi) && !is_prunable_local(fi) &&
+            !(fd.flags & (CBPIR_FN_ALWAYSINLINE | CBPIR_FN_SL_ENTRY))) continue;
         if (fd.pod_index == CBPIR_NONE || fd.pod_index >= view_.pod_count) continue;
         const auto& pod = view_.pods[fd.pod_index];
         for (uint32_t k = 0; k < pod.insts_len; ++k) {
@@ -732,7 +737,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         if (!fn_reachable[i]) {
             continue;
         }
-        const bool in_shard = !config_.has_shard || expanded_shard_fns.count(i) > 0u;
+        const bool in_shard = !config_.has_shard || expanded_shard_fns.count(i) > 0u || is_prunable_local(i);
         const bool avail_ext = !in_shard && avail_ext_inline_fns.count(i) > 0u;
         const bool defined = !is_extern && !is_imported && f.pod_index != CBPIR_NONE && (in_shard || avail_ext);
         fn_is_defined_[i] = defined;
@@ -743,17 +748,21 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         const bool expand_mut_slice =
             !uses_c_abi(f) && !was_may_suspend && !is_sl_entry && exclusive && !fn_in_vtable[i];
         fn_expands_mut_slice_[i] = expand_mut_slice;
-        const bool compact_res = !fn_addr_taken[i] && !is_sl_entry && types_.is_compact_result_eligible(i, err);
+        // A coalesced copy must be callable even when only another package sees its address.
+        const bool local_abi = !fn_addr_taken[i] && !is_sl_entry &&
+            !(f.flags & CBPIR_FN_PACKAGE_ABI) &&
+            !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec_name(logical_name));
+        const bool compact_res = local_abi && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
-        const bool dps_sret = !fn_addr_taken[i] && !is_sl_entry && !compact_res && types_.is_dps_sret_eligible(i, err);
+        const bool dps_sret = local_abi && !compact_res && types_.is_dps_sret_eligible(i, err);
         if (!err.empty()) return false;
         fn_is_compact_res_[i] = compact_res;
         fn_is_dps_sret_[i] = dps_sret;
         // Every shard sees the same pods and address-taken set. Never base the
         // signature on whether this shard happens to define the function.
-        bool allow_borrow = !uses_c_abi(f) && !is_sl_entry && !fn_addr_taken[i] &&
+        bool allow_borrow = local_abi && !uses_c_abi(f) &&
             !config_.export_only() && !config_.package_object() && f.export_sym == CBPIR_NONE &&
-            (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI |
+            (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_IS_PUB |
                         CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_MULTIVERSION)) == 0u &&
             f.pod_index < view_.pod_count;
         if (allow_borrow) {
@@ -823,6 +832,8 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         if (defined) {
             if (avail_ext) {
                 linkage = llvm::GlobalValue::AvailableExternallyLinkage;
+            } else if (is_prunable_local(i)) {
+                linkage = llvm::GlobalValue::InternalLinkage;
             } else if (config_.export_only()) {
                 if (config_.package_object()) {
                     linkage = llvm::GlobalValue::WeakODRLinkage;
@@ -831,18 +842,12 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     linkage = llvm::GlobalValue::InternalLinkage;
                 }
             } else if ((f.flags & CBPIR_FN_ALWAYSINLINE) != 0u &&
-                       (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI |
-                                   CBPIR_FN_WEAK_ODR | CBPIR_FN_EXTERN)) == 0u) {
+                       (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_WEAK_ODR | CBPIR_FN_EXTERN)) == 0u) {
                 // Keep a local fallback when -O0 leaves calls intact and the defining package prunes the body.
                 linkage = llvm::GlobalValue::InternalLinkage;
             } else if ((f.flags & CBPIR_FN_WEAK_ODR) != 0u) {
-                if (!config_.has_shard && is_prunable_local(i)) {
-                    linkage = llvm::GlobalValue::InternalLinkage;
-                    vis = llvm::GlobalValue::DefaultVisibility;
-                } else {
-                    linkage = llvm::GlobalValue::WeakODRLinkage;
-                    vis = llvm::GlobalValue::HiddenVisibility;
-                }
+                linkage = llvm::GlobalValue::WeakODRLinkage;
+                vis = llvm::GlobalValue::HiddenVisibility;
             } else if (runtime_package && config_.has_shard && mod_.getTargetTriple().isOSBinFormatCOFF() && ordinary) {
                 linkage = llvm::GlobalValue::WeakODRLinkage;
                 vis = llvm::GlobalValue::HiddenVisibility;
