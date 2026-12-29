@@ -33,7 +33,13 @@ SOURCES = dict(
     I1="tcp_echo",
     I2="http_echo",
 )
-FEATURES = ("T1", "E1", "C1", "P1")
+FEATURES = {
+    "T1": "rt_sched_tpc.c",
+    "E1": "rt_sched_policy.c",
+    "C1": "rt_sched_sysmon.c",
+    "P1": "rt_sched_policy.c",
+}
+PROBES = {"M1": "mail_contention", "C1": "carrier_blocking"}
 WORKLOADS = (*SOURCES, *FEATURES)
 ECHO = ("I1", "I2")
 ADAPTERS = ("S1", "S2", "L1", "I1")
@@ -159,7 +165,7 @@ def identify(profile):
 
 def build(profile, workload, tools, work):
     info = tools[profile]
-    name = SOURCES[workload] if profile == "kova" else profile
+    name = (PROBES.get(workload) or SOURCES[workload]) if profile == "kova" else profile
     binary = work / name
     if binary.exists():
         return binary
@@ -188,7 +194,7 @@ def build(profile, workload, tools, work):
             "--manifest-path",
             HERE / "adapters/rust/Cargo.toml",
         ]
-    elif workload == "M1":
+    elif workload in PROBES:
         cc = tools.setdefault(
             "cc", tool(require("cc"), ["-std=gnu11", "-pthread", "-O3"], "--version")
         )
@@ -273,6 +279,8 @@ def measure(binary, w, cfg, pos):
                     raise RuntimeError(f"loadgen exited {client.returncode}")
             _, status, usage = os.wait4(child.pid, 0)
             child.returncode = os.waitstatus_to_exitcode(status)
+            if child.returncode == 77 and w in FEATURES:
+                raise Skip("feature_unavailable")
             if child.returncode:
                 raise RuntimeError(f"probe exited {child.returncode}")
             out.seek(0)
@@ -284,6 +292,8 @@ def measure(binary, w, cfg, pos):
                 round((usage.ru_utime + usage.ru_stime) * 1e9),
                 pos,
             )
+        except Skip:
+            raise
         except Exception as exc:
             err.seek(0)
             raise RuntimeError(
@@ -314,7 +324,10 @@ def configurations(args):
         )
         workers = [args.workers]
         producers = [0]
-        if w == "L1":
+        if w == "C1":
+            workers = [1]
+            counts = [4 if smoke else 100]
+        elif w == "L1":
             workers = [1, 2]
         elif w == "W1":
             workers = args.worker_grid or grid
@@ -342,7 +355,7 @@ def configurations(args):
 def preflight(profile, w, cfg, host_info):
     if profile != "kova" and (w not in ADAPTERS or (w == "L1" and cfg["workers"] != 1)):
         raise Skip("unsupported_profile: no matched adapter")
-    if w in FEATURES:
+    if w in FEATURES and not (STD.parent / "runtime/native" / FEATURES[w]).is_file():
         raise Skip("feature_unavailable")
     n = cfg["size"]
     if w in ECHO and 0 <= host_info["fd_limit"] < n + 64:
@@ -360,6 +373,8 @@ def implementation(profile, w, cfg):
         return "Rust Tokio async executor"
     if profile == "go":
         return "Go goroutines"
+    if w == "C1":
+        return "controlled 30 ms stall, one permitted spare"
     if w == "M1":
         return (
             "runtime mailbox"
