@@ -209,32 +209,39 @@ class SourceAnchors(unittest.TestCase):
         self.anchors("std/alloc/alloc.kova", "pub fn reset(mut self) -> void { self.used = 0 }")
         arena = "std/mem/scope_arena.kova"
         self.anchors(arena, "(*st).completed_used + ((*st).cur_ptr - (*st).chunk_start)", function="scope_used")
-        self.anchors(arena, "let need_u = pad_u + builtin.bitcast[u64](bytes)",
+        self.anchors(arena, "let need_u = region_core.advance(pad_u, builtin.bitcast[u64](bytes))",
                      "if need_u > builtin.bitcast[u64]((*st).end_ptr.wrapping_sub(cur))",
                      "(*st).cur_ptr = cur.wrapping_add(builtin.bitcast[i64](need_u))", function="scope_state_bump")
         self.anchors(arena, "const SCOPE_CHUNK_HDR: i64 = 16")
         self.anchors(arena, "limit > 9223372036854775791", function="scope_arena_init")
-        self.anchors(arena, "let mask = builtin.bitcast[u64](alignment) - 1",
-                     "return (0 as u64).wrapping_sub(builtin.bitcast[u64](address)) & mask", function="scope_pad")
+        self.anchors(arena, "region_core.padding(builtin.bitcast[u64](address), builtin.bitcast[u64](alignment))",
+                     function="scope_pad")
+        core = "std/mem/region_core.kova"
+        self.anchors(core, "return (0 as u64).wrapping_sub(address) & (alignment - 1)", function="padding")
+        self.anchors(core, "return pad + bytes", function="advance")
+        self.anchors(core, "if capacity == 65536 && remaining >= 262144 { return 262144 }",
+                     "if capacity == 262144 && remaining >= 1048576 { return 1048576 }",
+                     "if capacity <= remaining / 2 { return capacity * 2 }", "return remaining", function="growth")
+        self.anchors(core, "if remaining - bytes < alignment - 1 { return remaining }",
+                     "if size < bytes || size - bytes < alignment - 1 { return bytes + (alignment - 1) }",
+                     "return size", function="chunk")
+        self.anchors(core, "return active + size", function="activate")
         self.anchors(arena, "let pad_u = scope_pad(base, alignment)",
                      "if pad_u > (0 as u64).wrapping_sub(1) - base_u { return None }",
-                     "if pad_u + builtin.bitcast[u64](bytes) > builtin.bitcast[u64](size) { return None }",
+                     "if region_core.advance(pad_u, builtin.bitcast[u64](bytes)) > builtin.bitcast[u64](size) { return None }",
                      "return Some(builtin.bitcast[i64](pad_u))", function="scope_aligned_pad")
         self.anchors(arena, "let remaining = (*st).limit - (*st).activated", "if bytes > remaining",
                      "let mut next = ptr_load[i64]((*st).head, 0)", "if next != 0",
                      "size = ptr_load[i64](next, 1) - SCOPE_CHUNK_HDR",
                      "match scope_aligned_pad(next.wrapping_add(SCOPE_CHUNK_HDR), bytes, size, alignment)",
                      "Some(p) => { pad = p; reuse_fits = true }", "if !reuse_fits",
-                     "if alignment > 16 && remaining - bytes < alignment - 16", "size = remaining",
-                     "if (*st).capacity == 65536 && remaining >= 262144 { size = 262144 }",
-                     "if (*st).capacity == 262144 && remaining >= 1048576 { size = 1048576 }",
-                     "if (*st).capacity <= remaining / 2 { size = (*st).capacity * 2 }",
-                     "if size < bytes || size - bytes < alignment - 1",
-                     "size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }",
+                     "if alignment > 16 && remaining - bytes < alignment - 16",
+                     "let target = region_core.growth((*st).capacity, remaining)",
+                     "size = region_core.chunk(target, bytes, alignment, remaining)",
                      "let alloc_bytes = size + SCOPE_CHUNK_HDR",
                      "let Some(p) = scope_aligned_pad(next.wrapping_add(SCOPE_CHUNK_HDR), bytes, size, alignment)",
                      "return Err(ArenaErr.BudgetExceeded)", "pad = p", "(*st).reserved += size",
-                     "let address = chunk_start.wrapping_add(pad)", "(*st).activated += size", "(*st).completed_used = scope_used(st)",
+                     "let address = chunk_start.wrapping_add(pad)", "(*st).activated = region_core.activate((*st).activated, size, (*st).limit)", "(*st).completed_used = scope_used(st)",
                      "(*st).cur_ptr = address.wrapping_add(bytes)", function="scope_state_bump_slow")
         self.anchors(arena, "(*st).generation = keel_resource_next_incarnation()", "scope_state_finish_reset",
                      function="scope_state_reset")
@@ -246,10 +253,12 @@ class SourceAnchors(unittest.TestCase):
 
     def test_pool(self):
         pool = "std/mem/object_pool.kova"
-        self.anchors(pool, "POOL_GEN_MAX: u32 = 4294967295", "POOL_MAX_SLOTS: i64 = 2147483647")
+        self.anchors("std/mem/handle_core.kova", "return word == (4294967296 | generation)",
+                     "if current == 4294967295 { return 0 }", "return current + 1")
+        self.anchors(pool, "POOL_MAX_SLOTS: i64 = 2147483647")
         self.anchors(pool, "if self.free_head != POOL_FREE_NONE", "self.free_head = pool_meta_next_free",
                      "generation: slot_gen", "self.slot_count += 1", "generation: 1", function="acquire_slot")
-        self.anchors(pool, "if cur == POOL_GEN_MAX { 0 } else { cur + 1 }",
+        self.anchors(pool, "let next: u32 = handle_core.recycle(cur)",
                      "pool_meta_store_gen(self.meta_addr, idx, next)", "if next != 0",
                      "pool_meta_store_next_free(self.meta_addr, idx, self.free_head)", "self.free_head = idx",
                      "self.retired += 1", function="bump_and_recycle")
@@ -261,9 +270,8 @@ class SourceAnchors(unittest.TestCase):
         self.anchors(pool, "ptr_load[u64](pool_meta_addr(base, idx), 0)", function="pool_meta_gen_and_flags")
         self.anchors(pool, "if h.generation == 0 { return Err(PoolError.StaleHandle) }",
                      "if idx64 >= self.slot_count { return Err(PoolError.InvalidIndex) }",
-                     "let expected = (builtin.to[u64](POOL_FLAG_OCCUPIED) << 32) | builtin.to[u64](h.generation)",
                      "let word = pool_meta_gen_and_flags(self.meta_addr, h.index)",
-                     "if word == expected { return Ok(void) }",
+                     "if handle_core.occupied(word, builtin.to[u64](h.generation)) { return Ok(void) }",
                      "let flags = pool_meta_flags(self.meta_addr, h.index)",
                      "if (flags & POOL_FLAG_OCCUPIED) == 0 { return Err(PoolError.AlreadyRemoved) }",
                      "let cur_gen = pool_meta_gen(self.meta_addr, h.index)",
@@ -278,7 +286,9 @@ class SourceAnchors(unittest.TestCase):
                      "if dense < self.owners.len() { self.occupied.index_set(self.owners.index_get(dense), dense + 1,)",
                      "self.occupied.set(index, 0)", "if self.bump(index) { self.free.push(index) }",
                      "self.values.swap_remove(dense)", function="remove_live")
-        self.anchors(slots, "if current == 4294967295 { 0 } else { current + 1 }",
+        self.anchors("std/collections/slot_core.kova", "if current == 4294967295 { return 0 }",
+                     "return current + 1", function="successor")
+        self.anchors(slots, "let next: u32 = slot_core.successor(current)",
                      "let reusable = next != 0", "self.generations.set(index, next)", "return reusable", function="bump")
         self.anchors(slots, "key.instance != self.tag", "if slot_entry == 0",
                      "if raw_gen == 0 || raw_gen != key.generation { return -1 }",
@@ -288,18 +298,23 @@ class SourceAnchors(unittest.TestCase):
         self.anchors("std/collections/ring_buf/ring_buf.kova", "queue: Deque[T]",
                      "return self.queue.push_back_reserved(move value)", "return self.queue.pop_front()")
         deque = "std/collections/deque_heap.kova"
-        self.anchors(deque, "let tail = self.cap - self.head",
-                     "if index < tail { self.head + index } else { index - tail }", function="physical")
+        self.anchors("std/collections/ring_core.kova", "let tail = cap - head",
+                     "if index < tail { return head + index }", "return index - tail",
+                     "if head == cap - 1 { return 0 }", "return head + 1",
+                     "return length + 1", "return length - 1")
+        self.anchors(deque, "return ring_core.physical(self.head, index, self.cap)", function="physical")
         self.anchors(deque, "if length >= self.capacity()", "self.write(length, move value)",
-                     "self.count = length + 1", function="push_back_reserved")
-        self.anchors(deque, "if length == 0", "if head + 1 == capacity { 0 } else { head + 1 }",
-                     "self.head = next_head", "self.count = length - 1", "if length == 1 { self.head = 0 }",
+                     "self.count = ring_core.pushed(length, self.cap)", function="push_back_reserved")
+        self.anchors(deque, "if length == 0", "let next_head = ring_core.advance(head, capacity)",
+                     "self.head = next_head", "self.count = ring_core.popped(length)", "if length == 1 { self.head = 0 }",
                      function="pop_front")
         self.anchors("std/collections/ring_buf_inline.kova", "if self.is_full()", "self.append_reserved(move value)",
-                     "let tail = (self.head + self.length) % self.capacity()", "self.length += 1")
+                     "let tail = ring_core.physical(self.head, self.length, self.capacity())",
+                     "self.length = ring_core.pushed(self.length, self.capacity())")
         self.anchors("std/collections/ring_buf_inline.kova", "if self.is_empty() { return None }",
                      "let old = self.storage().read(self.head)",
-                     "self.head = (self.head + 1) % self.capacity() self.length -= 1 return Some(move old)",
+                     "self.head = ring_core.advance(self.head, self.capacity())",
+                     "self.length = ring_core.popped(self.length)", "return Some(move old)",
                      function="pop")
 
     def test_small_vec(self):
@@ -328,6 +343,8 @@ class SourceAnchors(unittest.TestCase):
                      "nodes[left_index].keys.push(move rk)", "index += 1", function="merge_children")
 
     def test_cmap(self):
+        self.anchors("std/collections/slot_core.kova", "if empty { return used + 1 }", "return used",
+                     function="after_insert")
         shard = "std/collections/cmap/cmap.kova"
         self.anchors(shard, "buckets: LockSlot[HashMap[i64, MapBucket[K, V]]]")
         self.anchors(shard, "table.insert(hash, bucket)", function="store_locked")
@@ -352,11 +369,12 @@ class SourceAnchors(unittest.TestCase):
                      "if state.length == 0 { map_invalidate_slots(state.slots) state.used = 0 }", function="finish_remove")
         self.anchors(table, "let mut bucket = self.probe(state, key, hash)",
                      "let mut dense = map_read_slot(state.slots, bucket)",
-                     "dense == map_empty_slot() && !map_has_probe_headroom(state.used + 1, state.capacity)",
+                     "next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())",
+                     "dense == map_empty_slot() && !map_has_probe_headroom(next_used, state.capacity)",
                      "if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }",
                      "self.rehash_checked(state, next_cap)", "bucket = self.probe(state, key, hash)",
                      "dense = map_read_slot(state.slots, bucket)",
-                     "if dense == map_empty_slot() { state.used + 1 } else { state.used }", function="upsert_hashed")
+                     "next_used = slot_core.after_insert(state.used, state.capacity, dense == map_empty_slot())", function="upsert_hashed")
         self.anchors(table, "map_write_slot(state.slots, bucket, next)",
                      "state.used = next_used", "state.length += 1", function="write_new_entry")
 
