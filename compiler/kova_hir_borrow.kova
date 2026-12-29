@@ -9704,13 +9704,54 @@ fn invalidate_loop_captures(mut bs: BorrowState, span: AstSpan) -> BorrowState {
     return bs
 }
 
+// A negative bounded array query is not proof that a descriptor owns no
+// storage. Only exempt known leaves and aggregates composed entirely of them.
+fn descriptor_payload_only(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 4 || hir.pool.is_unique(tid) { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || hir_type_is_scalar_non_borrow_b(hir, tid) {
+        return true
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_MAYBE_UNINIT {
+        return descriptor_payload_only(hir, r.first, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return descriptor_payload_only(hir, r.first, depth + 1) &&
+            descriptor_payload_only(hir, r.second, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE {
+        for i in 0..hir_i64(r.extra_len) {
+            if !descriptor_payload_only(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if r.kind != HIR_TY_STRUCT { return false }
+    let def_id = if r.def_id != HIR_NONE { r.def_id } else { hir_base_type_def_id(hir, tid) }
+    if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
+    let td = hir.types.index_get(hir_i64(def_id))
+    if td.field_len == 0 || str_eq(hir.pool.sym_text(td.name_sym), "ChunksMut") { return false }
+    let args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+    defer args.destroy()
+    for i in 0..hir_i64(r.extra_len) { args.push(hir.pool.extra_at(r.extra_start + hir_u32(i))) }
+    for i in 0..hir_i64(td.field_len) {
+        let idx = hir_i64(td.field_start) + i
+        if idx >= hir.fields.len() { return false }
+        let ft = hir.fields.index_get(idx).type_id
+        let ty = if args.len() > 0 { hir_subst_type_list(hir, ft, args) } else { ft }
+        if !descriptor_payload_only(hir, ty, depth + 1) { return false }
+    }
+    return true
+}
+
 fn end_local_storage(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstSpan) -> BorrowState {
     if bs.cfg_loans.len() == 0 { return bs }
     // A copied slice descriptor does not own the storage it designates.
     // Its backing owners have their own transitive CFG loans.
     let loc = hir.locals.index_get(hir_i64(lid))
     if !loc.is_unique && hir_type_contains_any_slice_depth(hir, loc.type_id, 0) &&
-       !hir_type_contains_array_depth(hir, loc.type_id, 0) { return bs }
+       descriptor_payload_only(hir, loc.type_id, 0) { return bs }
     // Kill this binding as a holder without synthesizing a last read.
     // As an owner it invalidates views still live on the outgoing edge.
     let _ = bs.emit_cfg_event(HirLifetimeEvent {

@@ -16,6 +16,32 @@ else:
 
 
 class ScopeExit(unittest.TestCase):
+    def check_probe(self, body, expected=("E0712",), types=""):
+        source = f"""{types}
+fn probe(flag: bool) -> i64 {{
+    let outer: [2]i64 = [3, 4]
+    let mut v = outer[..]
+    {body}
+}}
+fn main() -> i64 {{ return 0 }}
+"""
+        diagnostics = live.check(source)
+        errors = [d["code"] for d in diagnostics if d["severity"] == "error"]
+        self.assertEqual(errors, list(expected), (source, diagnostics))
+
+    def test_deep_inline_storage(self):
+        types = """struct A { data: [2]i64 }
+struct B { a: A }
+struct C { b: B }
+struct D { c: C }
+struct Mixed { view: []i64, d: D }
+"""
+        self.check_probe("""{
+        let m = Mixed { view: outer[..], d: D { c: C { b: B { a: A { data: [1, 2] } } } } }
+        v = m.d.c.b.a.data[..]
+    }
+    return v[0]""", types=types)
+
     def test_backing_storage(self):
         for edge, start, end in [
             ("fallthrough", "{", "}"),
