@@ -9,7 +9,7 @@ import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
     HIR_CONTRACT_ENSURES,
     HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFLAG_DYN_SYNC,
-    HIR_EXPR_CALL, HIR_EXPR_LOCAL, HIR_SOURCE_STD, HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
+    HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
     HIR_INVOKE_ONCE, hir_has_writer_param, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
@@ -40,7 +40,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_enter_exclusive, h2c_drop_permit_env, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_lower_expr_with_expected, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_boundary_uses_suspend_abi}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_enter_exclusive, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_lower_expr_with_expected, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_boundary_uses_suspend_abi}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead, PLACE_AGG, PLACE_TEMP}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -798,29 +798,11 @@ fn h2c_commit_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
 }
 
 fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
-    // Identify the permit discard continuation by ABI slot before lowering
-    // any bodies. Expression hooks operate on private copies of H2cCtx.
-    let native_task = ctx.hir.module.sdk_origin == HIR_SOURCE_STD && ctx.hir.module.pkg_name == "std.task"
-    let mut native_discard_cid = HIR_NONE
     let mut ei: i64 = 0
     while ei < ctx.hir.exprs.len() {
         let ex = ctx.hir.exprs.index_get(ei)
         if ex.kind == HIR_EXPR_CLOSURE {
             let _ = ctx.closure_body_exprs.insert(hir_i64(ex.data0), ex.data1)
-        } else if native_task && ex.kind == HIR_EXPR_CALL && ex.data2 == 3 &&
-                  hir_i64(ex.data0) < ctx.hir.funcs.len() &&
-                  ctx.hir.pool.sym_text(ctx.hir.funcs.index_get(hir_i64(ex.data0)).name_sym) == "keel_vthread_spawn_permit_commit" {
-            let discard = ctx.hir.exprs.index_get(hir_i64(ctx.hir.extra_u32.index_get(hir_i64(ex.data1) + 2)))
-            if discard.kind != HIR_EXPR_LOCAL { return Err("expected native discard callback") }
-            let cid = ctx.hir.locals.index_get(hir_i64(discard.data0)).closure_id
-            if cid == HIR_NONE { return Err("missing native discard closure") }
-            // Only the limiter embeds a NativeTask header. Explicit permits
-            // store an owned callable and run ordinary typed drop glue.
-            let owner = ctx.hir.closures.index_get(hir_i64(cid)).owner_fn_id
-            let origin = ctx.hir.funcs.index_get(hir_i64(owner))
-            if ctx.hir.pool.sym_text(origin.link_sym) == "kova_fn_std_task__LimitMgr.__spawn_native" {
-                native_discard_cid = cid
-            }
         }
         ei += 1
     }
@@ -926,11 +908,6 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) 
 
         let cleanups = DomainVec[u32].with_capacity(hir_i64(cl.capture_len))
         defer cleanups.drop()
-        if cl.closure_id == native_discard_cid {
-            let permit = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start))
-            let arg = pb.emit_val(CBPIR_OP_VAR, 0, permit.type_id, permit.name_sym, 0, 0, cl.span)
-            pb = h2c_drop_permit_env(mut ctx, pb, arg, stmt_insts, cl.span)?
-        }
         let binding = ctx.hir.closure_binding(cl)
         pb = h2c_register_owned_params(mut ctx, pb, hir_i64(binding.remaining_start),
             binding.remaining_len, 0, cl.span, stmt_insts, cleanups)?
