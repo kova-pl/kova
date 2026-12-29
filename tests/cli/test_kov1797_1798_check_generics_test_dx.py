@@ -453,6 +453,14 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         self.assertNotEqual(r_ws_miss.returncode, 0, "workspace zero-match --filter must fail")
         self.assertIn("0 tests matched filter", r_ws_miss.stderr)
 
+        forwarded = self._run("test", "--workspace", "--", "--filter=alpha_ws", cwd=ws_dir)
+        self.assertEqual(forwarded.returncode, 0, forwarded.stdout + forwarded.stderr)
+        self.assertIn("[PASS] test_alpha_ws", forwarded.stdout)
+        self.assertNotIn("test_beta_ws", forwarded.stdout)
+        missed = self._run("test", "--workspace", "--", "--filter=no_member_matches_xyz", cwd=ws_dir)
+        self.assertNotEqual(missed.returncode, 0)
+        self.assertIn("0 tests matched filter", missed.stderr)
+
         # Synthesized test harness must NOT flood compile errors with W0961 warnings
         compile_err_test = self._write(
             "test_compile_err_no_w0961.kova",
