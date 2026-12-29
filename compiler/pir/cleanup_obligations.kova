@@ -20,7 +20,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_BLKF_DEFERRED, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE,
     CBPIR_FN_MAY_SUSPEND,
     CBPIR_NONE, CBPIR_IF_SCOPED,
-    CBPIR_OP_ADDRESS_OF, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ASSERT,
+    CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ASSERT,
     CBPIR_OP_BITCAST, CBPIR_OP_BREAK, CBPIR_OP_CAST, CBPIR_OP_COPY, CBPIR_OP_DEREF,
     CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXTRACT, CBPIR_OP_FMT_SPEC, CBPIR_OP_INSERT,
     CBPIR_OP_INTOP, CBPIR_OP_LOAD, CBPIR_OP_MEM_OP, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_NEG,
@@ -347,6 +347,26 @@ fn co_place_of_value(blob: DomainBytes, t: CoPodView, val: i64) -> CoPlaceValue 
         if ins.opcode == CBPIR_OP_FIELD {
             path = "." + fmt_i64(co_i64(ins.op1)) + path
             cur = co_i64(ins.op0)
+            depth += 1
+            continue
+        }
+        // KOV-2142 reserves a projection once for both the old-value drop
+        // and the SET. Only follow the emitter's private address binding.
+        if ins.opcode == CBPIR_OP_DEREF {
+            let ptr = co_inst_at(blob, t, co_i64(ins.op0))
+            if ptr.opcode != CBPIR_OP_VAR || !str_starts_with(co_parse_sym(blob, ptr.op0), "$assign_place_") { break }
+            let mut i = cur
+            let mut reserved = CBPIR_NONE
+            while i > 0 {
+                i -= 1
+                let binding = co_inst_at(blob, t, i)
+                if binding.opcode != CBPIR_OP_LET || binding.op0 != ptr.op0 { continue }
+                let addr = co_inst_at(blob, t, co_i64(binding.op1))
+                if addr.opcode == CBPIR_OP_ADDR_LOCAL && addr.op1 == 1 { reserved = addr.op0 }
+                break
+            }
+            if reserved == CBPIR_NONE { break }
+            cur = co_i64(reserved)
             depth += 1
             continue
         }
@@ -760,6 +780,20 @@ fn co_order_write(blob: DomainBytes, ctx: CoOrder, ins: CbpirInst, state: i64) -
     return (state & (CO_FRESH | CO_DISARMED)) | ((state & (CO_DROPPED | CO_DROPPED_DISARMED)) >> 2)
 }
 
+// A projected assignment tests its ancestor without consuming it. The
+// nested guards account for the actual drops. Whole-place cleanup also
+// writes the ancestor flag, so it does not match this shape.
+fn co_dispatch_only(blob: DomainBytes, t: CoPodView, target: u32) -> bool {
+    if co_i64(target) >= t.blocks_len { return false }
+    let blk = cbpir_read_block(blob, co_u32(t.blocks_start + co_i64(target))) catch { return false }
+    if blk.insts_len == 0 || blk.tail_inst != CBPIR_NONE || blk.cleanups_len != 0 { return false }
+    for k in 0..co_i64(blk.insts_len) {
+        let ins = co_inst_at(blob, t, co_i64(co_extra(blob, blk.insts_start, k)))
+        if ins.opcode != CBPIR_OP_BRANCH || (ins.flags & CBPIR_IF_AUX_A) == 0 { return false }
+    }
+    return true
+}
+
 fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: CleanupReport, depth: i64) -> CoFlow {
     if state == 0 || co_i64(id) >= ctx.pod.insts_len { return co_flow(state) }
     if depth > ctx.pod.insts_len + ctx.pod.blocks_len {
@@ -824,7 +858,7 @@ fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: 
             if (yes & CO_DROPPED) != 0 {
                 co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_DOUBLE_DROP, "place dropped twice without reinitialization: ")
             }
-            if yes != 0 { yes = CO_DROPPED }
+            if yes != 0 && !co_dispatch_only(blob, t, ins.op1) { yes = CO_DROPPED }
         } else if let Some(bits) = co_const_bits(blob, t, ins.op0) {
             if bits == 0 { yes = 0 } else { no = 0 }
         }
