@@ -3,7 +3,10 @@ package protocol_test
 import rt.coro.stackless.{wake_decision, ready_decision, park_decision, owner_decision, reclaim_decision}
 import rt.sched.deque.{pop_decision}
 import rt.sched.park.{sleep_decision}
-import rt.sync.wait_core.{identity_decision, settle_decision, completion_decision, reuse_decision}
+import rt.sync.wait_core.{
+    identity_decision, settle_decision, completion_decision, reuse_decision, WaitIdentity, WaitSlotCore, WaitSlotData,
+    wait_slot_init, wait_slot_park, wait_slot_settle, wait_slot_complete_io, wait_slot_state,
+}
 import rt.coro.wait_op.{claim_decision}
 
 // The verifier checks imported contracts at their definitions. Compose their
@@ -155,4 +158,29 @@ fn one_publication_across_commit() {
         }
         assert(state == 1 && publications == 1)
     }
+}
+
+// Replay against the gated production slot as well as the pure transitions.
+@test
+fn backend_ledger_replay() {
+    let empty = WaitIdentity { resource_gen: 0, wait_token: 0, in_flight_op_id: 0 }
+    let mut storage = WaitSlotCore { gate: 0, padding: 0,
+        data: WaitSlotData { identity: empty, state: 0, backend_pending: 0 } }
+    let slot = builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(storage)))
+    let first = WaitIdentity { resource_gen: 7, wait_token: 11, in_flight_op_id: 37 }
+    let second = WaitIdentity { resource_gen: 8, wait_token: 12, in_flight_op_id: 38 }
+    assert(wait_slot_init(slot, first))
+    assert(wait_slot_park(slot, first) == 2)
+    assert(wait_slot_settle(slot, first, claim_decision(2)) == 1)
+    assert(wait_slot_settle(slot, first, claim_decision(3)) == 0)
+    assert(!wait_slot_init(slot, second))
+    assert(wait_slot_complete_io(slot, first) == 2)
+    assert(wait_slot_state(slot, first) == 5)
+    assert(wait_slot_init(slot, second))
+    assert(wait_slot_settle(slot, first, 4) == 0)
+    assert(wait_slot_complete_io(slot, first) == 0)
+    assert(wait_slot_complete_io(slot, second) == 1)
+    assert(wait_slot_complete_io(slot, second) == 0)
+    assert(wait_slot_settle(slot, second, 4) == 0)
+    assert(wait_slot_state(slot, second) == 3)
 }
