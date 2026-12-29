@@ -2849,10 +2849,15 @@ static void test_conservative_fallback(char* compiler) {
             "fallback-blocking",
             "fallback blocking ok",
             "package fallback_blocking\n"
-            "import std.task.{TaskMgr, SpawnErr}\n"
+            "import std.task.{TaskMgr, TaskManager, SpawnErr}\n"
             "import std.time.{Deadline}\n"
             "import std.sync.{Mutex}\n"
             "extern \"C\" fn keel_sl_stats_spawned() -> i64\n"
+            "fn keel_vthread_entry(entry: i64, value: i64) {\n"
+            "    let mutex = Mutex[i64].create(value)\n"
+            "    defer mutex.destroy()\n"
+            "    mutex.with_lock(|n: i64| { assert_eq(n, 7) })\n"
+            "}\n"
             "fn main() -> i64 {\n"
             "    let mgr = TaskMgr.isolated(1, 4)\n"
             "    defer mgr.destroy()\n"
@@ -2861,8 +2866,11 @@ static void test_conservative_fallback(char* compiler) {
             "    mgr.spawn(move || {\n"
             "        mutex.with_lock(|value: i64| { assert_eq(value, 7) })\n"
             "    }) catch { assert_eq(0, 1) }\n"
-            "    assert_eq(if mgr.join(Deadline.none()) { 1 } else { 0 }, 1)\n"
-            "    assert_eq(unsafe { keel_sl_stats_spawned() } >= 1, true)\n"
+            "    assert(mgr.join(Deadline.none()))\n"
+            "    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)\n"
+            "    mgr.spawn_entry(0, 7) catch { assert_eq(0, 1) }\n"
+            "    assert(mgr.join(Deadline.none()))\n"
+            "    assert_eq(unsafe { keel_sl_stats_spawned() }, 1)\n"
             "    eprintln(\"fallback blocking ok\")\n"
             "    return 0\n"
             "}\n",
@@ -2874,7 +2882,7 @@ static void test_conservative_fallback(char* compiler) {
         char* const args[] = {compiler, "run", "-O3", "--coro-mode=auto", source.path, NULL};
         const process_result result = run_process(args);
         remove_temp_source(source);
-        require(result.status == 0, "%s must stay on the stackful fallback cleanly:\n%s",
+        require(result.status == 0, "%s failed in auto mode:\n%s",
                 cases[i].stem, result.err);
         require(strstr(result.err, cases[i].marker) != NULL,
                 "%s did not run to completion", cases[i].stem);
