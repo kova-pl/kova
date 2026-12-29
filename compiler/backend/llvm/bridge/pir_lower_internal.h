@@ -442,6 +442,12 @@ private:
     bool bind_local(FnCtx& fctx, uint32_t name_sym, uint32_t type_id, const PirVal& val, std::string& err);
     bool find_local(FnCtx& fctx, uint32_t name_sym, PirPlace& out);
     bool is_block_terminated() const noexcept;
+    void emit_finite_backedge(llvm::BasicBlock* head) {
+        auto* progress = llvm::MDNode::get(ctx_, llvm::MDString::get(ctx_, "llvm.loop.mustprogress"));
+        auto* loop = llvm::MDNode::getDistinct(ctx_, {nullptr, progress});
+        loop->replaceOperandWith(0, loop);
+        builder_.CreateBr(head)->setMetadata(llvm::LLVMContext::MD_loop, loop);
+    }
     void emit_trap_if(FnCtx& fctx, llvm::Value* cond, int32_t kind, std::string_view msg);
 
     bool lower_pod(uint32_t fn_id, const cbpir::CbpirPod& pod, std::string& err);

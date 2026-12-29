@@ -987,14 +987,10 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
             auto* inc_bb = llvm::BasicBlock::Create(ctx_, "for.inc." + std::to_string(fctx.tmp_counter++), fctx.fn);
             builder_.CreateCondBr(done, exit_bb, inc_bb);
             builder_.SetInsertPoint(inc_bb);
-            auto* next = builder_.CreateAdd(cur2, llvm::ConstantInt::get(idx_ty, 1));
-            builder_.CreateAlignedStore(next, slot, llvm::Align(8));
-            builder_.CreateBr(head_bb);
-        } else {
-            auto* next = builder_.CreateAdd(cur2, llvm::ConstantInt::get(idx_ty, 1));
-            builder_.CreateAlignedStore(next, slot, llvm::Align(8));
-            builder_.CreateBr(head_bb);
         }
+        auto* next = builder_.CreateAdd(cur2, llvm::ConstantInt::get(idx_ty, 1));
+        builder_.CreateAlignedStore(next, slot, llvm::Align(8));
+        emit_finite_backedge(head_bb);
 
         builder_.SetInsertPoint(exit_bb);
         out = {};

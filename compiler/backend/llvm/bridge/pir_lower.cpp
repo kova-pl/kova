@@ -1832,6 +1832,11 @@ bool PirLowerer::lower_structured_block(FnCtx& fctx, uint32_t blk_local, PirVal*
 bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err) {
     llvm::Function* fn = funcs_[fn_id];
     if (!fn->empty()) return true;
+    const auto& triple = mod_.getTargetTriple();
+    if (!config_.is_wasm && !triple.isWasm() && !triple.isOSWindows() &&
+        (triple.isOSLinux() || triple.isMacOSX()) &&
+        (triple.getArch() == llvm::Triple::x86_64 || triple.isAArch64()))
+        fn->addFnAttr("probe-stack", "inline-asm");
     const auto& fd = view_.funcs[fn_id];
     std::string_view logical_name = view_.sym_str(fd.name_sym);
 
