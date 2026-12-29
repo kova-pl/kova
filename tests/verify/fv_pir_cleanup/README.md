@@ -1,0 +1,70 @@
+# FV-4 PIR cleanup checks
+
+Use Python 3.10 or newer with the Z3 Python bindings (`z3-solver`) and set
+`KOVA_BIN` to a native Stage-1 compiler. From the repository root run
+
+```sh
+python3 -B tests/verify/fv_pir_cleanup/test_fv_pir_cleanup.py -v
+```
+
+Set `FV_TRACE=1` to print the shortest completed SAT witness found for each
+mutant. Each step shows the action, the two-bit live field mask **before** the
+action (low bit for `a`), and the ordered effects. A nonzero generation number
+identifies the action that initialized the value.
+
+## What the proof covers
+
+`model.py` checks all feasible symbolic action sequences through eight source
+effects. The universe contains three independent locals, two owned fields of a
+pair, a temporary, a function scope and one repeatable loop scope. Each effect
+includes its synchronous cleanup. A suspended execution can only resume or
+cancel. An unstarted frame has no registered actions. Shorter completed paths
+stutter. Open prefixes are checked for safety, with discharge required at
+replacement and scope exit. There is no termination assumption.
+
+- KOV-2002 guarded branches use a registration position and an armed bit.
+  Reassignment preserves the position. Each generation has separate issued,
+  dropped and transferred bits. A move ends the source obligation. The live
+  harness also follows the receiving `consume` pod.
+- KOV-2070 construction registers rollback for `p.a` before evaluating
+  `p.b`. On success the aggregate guard controls the field guards. On
+  `?` failure only already constructed fields participate in rollback.
+- KOV-2142 settlement runs before the store. A projection tests its ancestor
+  without consuming it. The reserved address denotes the same field for the
+  old drop and the new store.
+- Unwind orders effects by reverse registration. `break` and `continue` pop
+  only the current iteration. A deferred marker observes ordering, and
+  `errdefer` runs only on error. The temporary's `storage.dead` follows its
+  destructor and performs no implicit release.
+
+The solver must return UNSAT for the disjunction of all violations. Each
+mutant must return SAT for its designated violation and the same action
+sequence must be safe in the clean model. Unknown or timeout fails the test.
+
+## Live comparison
+
+The suite compiles `probe.kova` with `KOVA_CLEANUP_VERIFY=1` at optimization
+levels 0 and 2. At each level it compares 14 structured paths and four frame
+paths against constrained replays of the same Z3 model. Literal item IDs bind
+generation tokens to concrete payloads. The reader executes block roots,
+nested expressions, registrations, branches, and resolved calls. It checks
+guard coverage across the input cases for each structured probe.
+
+The split-frame interpreter follows the emitted init, resume and destroy
+functions with successful allocation, a null context and output pointer, and
+a scheduler that suspends at both yields. It carries actual field stores,
+dispatch state, flags and cleanup-mask bits across calls. The four cases
+destroy the frame before starting, at each yield, and after normal completion.
+Two additional checks remove destructor calls from copies of the emitted
+binary and compare the resulting traces to the corresponding SAT mutants.
+
+The separate `replacement.kova` regression exercises two sibling stores.
+The bootstrap compiler predates the verifier fix and rejects this valid
+input. Only this regression disables the bootstrap gate to emit the blob
+and build the test harness. The harness imports the checkout's PIR verifier
+and calls `cleanup_verify` on both the original and a copy with a store
+removed. Only the latter must report `double_drop`.
+
+These checks establish bounded properties of the model and agreement for the
+listed compiler paths. They do not prove arbitrary CBPIR programs, arbitrary
+destructor bodies or concurrent scheduler behavior.
