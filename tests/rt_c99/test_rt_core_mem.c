@@ -1392,7 +1392,10 @@ static void test_custom_mem_manager(void) {
     strcpy(text, "custom"); const char* joined = keel_str_concat("cu", "stom!"); assert((uintptr_t)numbers % 16 == 0 && bump.allocs == 3 && *numbers == 7 && strcmp(text, "custom") == 0 && strcmp(joined, "custom!") == 0);
     assert(keel_custom_mem_mgr_used(handle) == bump.used && keel_arena_used(active) == bump.used && keel_arena_live(active) == 0);
     const int64_t remaining = bump.limit - bump.used; assert(!keel_rt_alloc_cstr((size_t)(remaining + 1))); TrapProbe probe = empty_trap_probe; int64_t trapped = -1;
-    assert(keel_rt_trap_try_call(allocate_past_quota, NULL, isolate_handler, &probe, &trapped) == 0 && trapped == 1 && probe.handler_calls == 1 && strcmp(keel_rt_last_trap_message(), "MemManager budget exceeded") == 0);
+    assert(keel_rt_trap_try_call(allocate_past_quota, NULL, isolate_handler, &probe, &trapped) == 0 && trapped == 1 && probe.handler_calls == 1);
+    char expected[160];
+    snprintf(expected, sizeof(expected), "MemManager budget exceeded manager=custom requested_bytes=4096 used_bytes=%lld budget_bytes=unknown", (long long)bump.used);
+    assert(strncmp(keel_rt_last_trap_message(), expected, strlen(expected)) == 0);
     keel_mem_pop(); assert(!keel_mem_has_scoped_arena() && keel_mem_current() != active); keel_custom_mem_mgr_destroy(handle); assert(bump.destroys == 1 && keel_custom_mem_mgr_used(handle) == -1);
     keel_custom_mem_mgr_destroy(handle); assert(bump.destroys == 1); BumpState routed = {.limit = bump_capacity}; const int64_t arena_handle = keel_custom_mem_mgr_create(&routed, bump_alloc, bump_destroy, bump_used);
     keel_arena_destroy((void*)(uintptr_t)arena_handle); assert(arena_handle != 0 && routed.destroys == 1 && keel_custom_mem_mgr_used(arena_handle) == -1);
