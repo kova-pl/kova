@@ -229,6 +229,7 @@ fn cbpir_compute_reachable_fns(view: CbpirView) -> Result[DomainVec[bool], Strin
 }
 
 struct CguBodySet {
+    defines_vtables: bool,
     assigned: DomainVec[bool],
     ids: DomainVec[u32],
 }
@@ -249,10 +250,12 @@ fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainV
     defer queue.drop()
 
     let mut has_prunable = false
+    let mut first_sl = fn_count
     i = 0
     while i < fn_count {
         let fd = cbpir_view_func(view, cgu_u32(i))?
         let name = cbpir_read_sym_str(blob, fd.name_sym)?
+        if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 && first_sl == fn_count { first_sl = i }
         if name != "" { let _ = sym_to_fn.insert(name, i) }
         if fd.link_sym != CBPIR_NONE && fd.link_sym != fd.name_sym {
             let lname = cbpir_read_sym_str(blob, fd.link_sym)?
@@ -278,26 +281,37 @@ fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainV
         }
         i += 1
     }
-    if !has_prunable {
-        return Ok(reachable)
-    }
-    i = 0
+    // LLVM expands the shard filter with its parents' stackless entries.
+    // Do this for the digest even when no specialization needs a graph walk.
+    i = first_sl
     while i < fn_count {
         let fd = cbpir_view_func(view, cgu_u32(i))?
         if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
             let name = cbpir_read_sym_str(blob, fd.name_sym)?
             let base = cgu_strip_sl_suffix(name)
-            if base != "" {
-                if let Some(pid) = sym_to_fn.get(base) {
-                    if pid < fn_count && !reachable.index_get(pid) {
-                        let _ = reachable.set(pid, true)
-                        queue.push(pid)
+            let pid = sym_to_fn.get(base) ?? -1
+            if pid >= 0 && !reachable.index_get(pid) {
+                let _ = reachable.set(pid, true)
+                queue.push(pid)
+            }
+            if let Some(bodies) = shard {
+                if !bodies.assigned.index_get(i) && fd.pod_index != CBPIR_NONE &&
+                   (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 {
+                    // Orphans and thunks of imported parents go to the vtable shard.
+                    let mut include = bodies.defines_vtables
+                    if pid >= 0 {
+                        let parent = cbpir_view_func(view, cgu_u32(pid))?
+                        if parent.pod_index != CBPIR_NONE && (parent.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 {
+                            include = bodies.assigned.index_get(pid)
+                        }
                     }
+                    if include { bodies.ids.push(cgu_u32(i)) }
                 }
             }
         }
         i += 1
     }
+    if !has_prunable { return Ok(reachable) }
     if entry_fn_id != CBPIR_NONE {
         let eid = builtin.to[i64](entry_fn_id)
         if eid < fn_count && !reachable.index_get(eid) {
@@ -512,7 +526,9 @@ pub fn cbpir_shard_body_digest(view: CbpirView, sh: CbpirCguShard) -> Result[u64
         let _ = assigned.set(builtin.to[i64](fid), true)
         ids.push(fid)
     }
-    let reachable = cgu_walk_bodies(view, Some(CguBodySet { assigned: assigned, ids: ids }))?
+    let reachable = cgu_walk_bodies(view, Some(CguBodySet {
+        assigned: assigned, ids: ids, defines_vtables: sh.defines_vtables
+    }))?
     reachable.drop()
     return Ok(cbpir_shard_fn_digest_with_blob(view.blob, ids, sh.defines_vtables))
 }

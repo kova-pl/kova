@@ -107,6 +107,28 @@ fn main() -> i64 { return step0(0) }
         self.invoke(KOVA, "build", self.fixture("operand_tables.kova"), "--release", "-o", self.exe)
         self.invoke(self.exe)
 
+    def test_stackless_resume_invalidates_parent(self):
+        # No generic specializations. Only the arithmetic in the resume body changes.
+        src = self.work / "suspending.kova"
+        body = """@inline(never)
+fn compute(x: i64) -> i64 {
+    yield()
+    return x + 3
+}
+fn main() -> i64 { return compute(11) }
+"""
+        blob = self.work / "suspending.cbpir"
+        build = (KOVA, "build", src, "--release", "--coro-mode=stackless",
+                 "--emit-cbpir", blob, "-o", self.exe)
+        for op, expected in (("+", 14), ("-", 8)):
+            src.write_text(body.replace("x + 3", f"x {op} 3"), encoding="utf-8", newline="\n")
+            log = self.invoke(*build)
+            self.assertIn(b"compute$sl_resume", blob.read_bytes())
+            self.assertEqual(subprocess.run([self.exe], timeout=240).returncode, expected)
+            self.assertRegex(log, r"kova cgu emit pkg=.*suspending\.kova")
+            if op == "+":
+                self.assertNotRegex(self.invoke(*build), r"kova cgu emit pkg=.*suspending\.kova")
+
     def test_cross_package_cached_export(self):
         self.check_cached_export()
 
