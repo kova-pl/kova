@@ -62,7 +62,8 @@ import kova_rfc_signoff.{
     rfc_format_signoff, rfc_parse_dma_evidence,
 }
 import kova_query_scan.{
-    scan_file_exists, scan_find_project_root, scan_list_dir_names,
+    scan_collect_pkg_siblings, scan_file_exists, scan_find_project_root, scan_list_dir_names,
+    scan_resolve_same_package_import,
     scan_discover_search_roots, scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
 }
 import kova_syntax_arena.{
@@ -673,16 +674,58 @@ fn verify_external_inputs(norm: String, report: VerifyReport) -> Result[void, St
 }
 
 // Inspect lexer tokens so comments and strings cannot trigger dependency work.
-fn verify_has_contract(stream: SyntaxTokenStream) -> bool {
+fn verify_has_contract(stream: SyntaxTokenStream, invariants_only: bool) -> bool {
     let mut i: i64 = 1
     while i < stream.len() {
         if stream.kinds.index_get(i - 1) == TOK_AT {
             let name = stream.texts.index_get(i)
-            if name == "requires" || name == "ensures" || name == "invariant" ||
+            if name == "invariant" { return true }
+            if !invariants_only && (name == "requires" || name == "ensures" ||
                name == "loop_invariant" || name == "decreases" ||
-               name == "trusted_premise" || name == "axiom" { return true }
+               name == "trusted_premise" || name == "axiom") { return true }
         }
         i += 1
+    }
+    return false
+}
+
+// Unannotated functions can inherit obligations through return and mut
+// parameter types. Follow only same-package sources, without building a DAG.
+fn verify_sibling_invariant(path: String, src: String) -> bool {
+    let entry = scan_normalize_path(hps_real(path))
+    if entry == "" { return true }
+    let include_tests = ends_with(entry, "_test.kova")
+    let files = DomainVec[String].new()
+    defer files.destroy()
+    let dirs = DomainSet[String].create()
+    defer dirs.destroy()
+    files.push(entry)
+    let mut standalone = false
+    let mut i: i64 = 0
+    while i < files.len() {
+        let file = files.index_get(i)
+        i += 1
+        let source = if i == 1 { src } else {
+            driver_tool_read(file) catch { return true }
+        }
+        if i > 1 && contains(source, "invariant") {
+            let tokens = lex_syntax_source(source, file, 0)
+            defer tokens.destroy()
+            if verify_has_contract(tokens, true) { return true }
+        }
+        let hdr = scan_package_imports_detailed(source)
+        defer hdr.destroy()
+        if i == 1 {
+            standalone = hdr.pkg_name == "main" && scan_find_project_root(entry) == ""
+        }
+        // Both scanners append unique paths, including transitive helpers.
+        let dir = scan_path_dirname(file)
+        if !standalone && dirs.insert(dir) {
+            scan_collect_pkg_siblings(file, hdr.pkg_name, include_tests, files)
+        }
+        for spec in hdr.imports {
+            let _ = scan_resolve_same_package_import(spec.path, dir, hdr.pkg_name, include_tests, files)
+        }
     }
     return false
 }
@@ -778,7 +821,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     }
 
     if opts.fn_filter == "" && opts.check_receipt_path == "" && opts.emit_receipt_path == "" &&
-       !framework && !verify_has_contract(stream) {
+       !framework && !verify_has_contract(stream, false) && !verify_sibling_invariant(norm, src) {
         return report
     }
 

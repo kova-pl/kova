@@ -181,6 +181,45 @@ pub fn answer() -> i64 { return ANSWER }
         self.write("unrelated.kova", "package main\nimport std.missing_sibling_module.{broken}\n")
         self.assert_proved(self.verify(target), "read_answer")
 
+    def test_unannotated_functions_inherit_sibling_invariant(self):
+        self.write("account.kova", """package accounts
+@invariant(self.balance >= 0)
+pub struct Account { pub balance: i64, }
+""")
+        target = self.write("update.kova", """package accounts
+pub fn create() -> Account { return Account { balance: -1 } }
+pub fn overdraw(mut account: Account) -> void { account.balance = -1 }
+""")
+        report = self.verify(target, code=10)
+        self.assertEqual(report["verdict"], "FAILED")
+        self.assertCountEqual([t["function"] for t in report["targets"]], ["create", "overdraw"])
+        self.assertTrue(all(t["verdict"] == "failed" for t in report["targets"]))
+        self.assertIn("struct_invariant", [r["kind"] for r in report["results"]])
+
+    def test_standalone_inherits_explicitly_imported_invariant(self):
+        self.write("account.kova", """package main
+@invariant(self.balance >= 0)
+pub struct Account { pub balance: i64, }
+""")
+        target = self.write("create.kova", """package main
+import account.{Account}
+pub fn create() -> Account { return Account { balance: -1 } }
+""")
+        report = self.verify(target, code=10)
+        self.assertEqual(report["verdict"], "FAILED")
+        self.assertEqual([t["function"] for t in report["targets"]], ["create"])
+
+    def test_sibling_comments_and_strings_do_not_force_discovery(self):
+        self.write("comments.kova", """package accounts
+// @invariant(self.balance >= 0)
+pub fn example() -> String { return "@invariant(false)" }
+""")
+        target = self.write("empty.kova", """package accounts
+import std.missing_module.{broken}
+pub fn empty() -> i64 { return 0 }
+""")
+        self.assertEqual(self.verify(target)["verdict"], "NO_GOALS")
+
     def test_fn_selects_inductive_proof_and_replays_receipt(self):
         target = self.write("loops.kova", """package loops
 @requires(n >= 0 && n <= 10)
