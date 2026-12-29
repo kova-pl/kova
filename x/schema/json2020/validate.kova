@@ -13,7 +13,7 @@ struct ActiveFrame {
 }
 
 struct ValidationBudget {
-    steps: []mut i64,
+    steps: i64,
     max_steps: i64,
 }
 
@@ -38,7 +38,7 @@ fn rollback_errors(mut ctx: ValidationContext, checkpoint: i64) -> void {
 }
 
 fn schema_pointer(registry: RegistryView, doc_index: i64, node: i64) -> String {
-    return registry.docs[doc_index].pointers.index_get(node)
+    return registry.docs[doc_index].pointers.as_slice()[node]
 }
 
 fn fail_keyword(mut ctx: ValidationContext,
@@ -92,18 +92,18 @@ fn active_contains(mut ctx: ValidationContext, doc_index: i64, schema_node: i64,
     return false
 }
 
-fn charge_validation_steps(budget: ValidationBudget, amount: i64) -> Result[void, SchemaError] {
-    if amount > budget.max_steps - budget.steps[0] {
+fn charge_validation_steps(mut budget: ValidationBudget, amount: i64) -> Result[void, SchemaError] {
+    if amount > budget.max_steps - budget.steps {
         return Err(SchemaError.LimitExceeded)
     }
-    budget.steps[0] += amount
+    budget.steps += amount
     return Ok(void)
 }
 
 fn enter_schema(mut ctx: ValidationContext, doc_index: i64, schema_node: i64,
     instance: i64,
 ) -> Result[void, SchemaError] {
-    charge_validation_steps(ctx.budget, 1)?
+    charge_validation_steps(mut ctx.budget, 1)?
     if active_contains(mut ctx, doc_index, schema_node, instance) {
         return Err(SchemaError.CycleDetected("instance schema re-entry"))
     }
@@ -197,8 +197,8 @@ fn resolve_reference(mut ctx: ValidationContext,
         return Ok(SchemaLocation {
             doc: resource.doc,
             node: node,
-            pointer: registry.docs[resource.doc].pointers.index_get(node),
-            base: registry.docs[resource.doc].bases.index_get(node),
+            pointer: registry.docs[resource.doc].pointers.as_slice()[node],
+            base: registry.docs[resource.doc].bases.as_slice()[node],
         })
     }
     let name = check_anchor_name(fragment, raw_fragment)?
@@ -263,7 +263,7 @@ fn visit(mut ctx: ValidationContext, registry: RegistryView, doc_index: i64,
         return Err(SchemaError.InvalidSchema("schema document is unavailable"))
     }
     let schema = registry.docs[doc_index].doc.view()
-    let base = registry.docs[doc_index].bases.index_get(schema_node)
+    let base = registry.docs[doc_index].bases.as_slice()[schema_node]
     enter_schema(mut ctx, doc_index, schema_node, instance)?
     defer leave_schema(mut ctx)
 
@@ -344,7 +344,7 @@ fn apply_ref_keywords(mut ctx: ValidationContext,
     if doc_index < 0 || doc_index >= registry.docs.len() {
         return Err(SchemaError.InvalidSchema("schema document is unavailable"))
     }
-    let base = registry.docs[doc_index].bases.index_get(schema_node)
+    let base = registry.docs[doc_index].bases.as_slice()[schema_node]
     let reference = schema.object_member(schema_node, "$ref")
     if let Some(reference_node) = reference {
         if !schema.is_string(reference_node) {
@@ -470,6 +470,8 @@ fn apply_assertions(mut ctx: ValidationContext,
     doc_index: i64,
     schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
 ) -> Result[void, SchemaError] {
+    // Only uniqueItems charges comparisons to the shared work limit.
+    let mut unmetered = ValidationBudget { steps: 0, max_steps: -1 }
     let type_node = schema.object_member(schema_node, "type")
     if let Some(type_node) = type_node {
         if !type_matches(schema, type_node, ctx.instance.view(), instance)? {
@@ -482,7 +484,7 @@ fn apply_assertions(mut ctx: ValidationContext,
 
     let const_node = schema.object_member(schema_node, "const")
     if let Some(const_node) = const_node {
-        if !json_equal(schema, const_node, ctx.instance.view(), instance, 0, None)? {
+        if !json_equal(schema, const_node, ctx.instance.view(), instance, 0, mut unmetered)? {
             result.valid = false
             fail_keyword(mut ctx, registry, doc_index, schema_node, "const", instance_path,
                 "instance does not equal the const value",
@@ -499,7 +501,7 @@ fn apply_assertions(mut ctx: ValidationContext,
         let mut index = 0
         while index < schema.array_len(enum_node) {
             let Some(candidate) = schema.array_at(enum_node, index) else { break }
-            if json_equal(schema, candidate, ctx.instance.view(), instance, 0, None)? {
+            if json_equal(schema, candidate, ctx.instance.view(), instance, 0, mut unmetered)? {
                 found = true
                 break
             }
@@ -524,7 +526,7 @@ fn apply_assertions(mut ctx: ValidationContext,
             if divisor.negative || divisor.digits == "" {
                 return Err(SchemaError.InvalidSchema("multipleOf must be greater than zero"))
             }
-            if !decimal_is_multiple(ctx.budget, value, divisor)? {
+            if !decimal_is_multiple(mut ctx.budget, value, divisor)? {
                 result.valid = false
                 fail_keyword(mut ctx, registry, doc_index, schema_node, "multipleOf", instance_path,
                     "number is not a multiple of the declared divisor",
@@ -619,7 +621,7 @@ fn apply_assertions(mut ctx: ValidationContext,
                 return Err(SchemaError.InvalidSchema("uniqueItems must be a boolean"))
             }
             if schema.flag_at(unique_node) &&
-            (array_has_duplicates(ctx.instance.view(), instance, ctx.budget)?) {
+            (array_has_duplicates(ctx.instance.view(), instance, mut ctx.budget)?) {
                 result.valid = false
                 fail_keyword(mut ctx,
                     registry,
@@ -697,7 +699,7 @@ fn numeric_bound(mut ctx: ValidationContext,
 }
 
 fn array_has_duplicates(document: JsonView, instance: i64,
-    budget: ValidationBudget,
+    mut budget: ValidationBudget,
 ) -> Result[bool, SchemaError] {
     let length = document.array_len(instance)
     let mut left = 0
@@ -706,7 +708,7 @@ fn array_has_duplicates(document: JsonView, instance: i64,
         let mut right = left + 1
         while right < length {
             let Some(right_node) = document.array_at(instance, right) else { return Ok(false) }
-            if json_equal(document, left_node, document, right_node, 0, Some(budget))? {
+            if json_equal(document, left_node, document, right_node, 0, mut budget)? {
                 return Ok(true)
             }
             right += 1
@@ -1326,7 +1328,7 @@ fn validate_instance_with_limits(registry: RegistryView, schema_uri: String,
         active: Vec[ActiveFrame].new(),
         dynamic_scope: Vec[String].new(),
         limits: limits,
-        budget: ValidationBudget { steps: [0], max_steps: limits.max_steps },
+        budget: ValidationBudget { steps: 0, max_steps: limits.max_steps },
         ref_depth: 0,
     }
     validate_root(mut ctx, registry, schema_uri, root) catch error {
