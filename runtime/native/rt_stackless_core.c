@@ -131,17 +131,19 @@ int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
 
 static void sync_wait_park_once(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
                                 keel_task_ctx_t* prev_ctx, keel_task_envelope_64b_t* prev_env,
-                                bool yield_on_none) {
+                                bool draining) {
     uint32_t pk = ctx->park_kind;
     uint64_t dl = ctx->park_deadline_ns;
     ctx->park_kind = KEEL_SL_PARK_NONE;
     ctx->park_deadline_ns = 0;
-    // A synchronous entry can itself be running on a stackful task.
-    // Park that task, leaving its worker free to run other ready tasks.
+    // Cancellation can arrive after block_on sampled the outer task. Once
+    // forwarded, allow cleanup and uninterruptible drains to park normally.
     if (keel_current_carrier().hooks->is_coro) {
+        bool interruptible = !draining && !ctx->cancel_shield_depth && !ctx->cleanup_depth &&
+                             !atomic_load_explicit(&ctx->canceled, memory_order_acquire);
         keel_task_envelope_swap(prev_env);
         keel_sl_swap_ctx(prev_ctx);
-        if (pk == KEEL_SL_PARK_YIELD || (yield_on_none && pk == KEEL_SL_PARK_NONE)) {
+        if (pk == KEEL_SL_PARK_YIELD || (draining && pk == KEEL_SL_PARK_NONE)) {
             keel_coro_yield();
         } else {
             keel_os_mutex_lock(&sw->gate);
@@ -149,7 +151,8 @@ static void sync_wait_park_once(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
                 keel_carrier_waker_t wake = keel_coro_arm_waker();
                 sw->carrier = wake;
                 keel_os_mutex_unlock(&sw->gate);
-                (void)keel_coro_park_with_waker(wake, dl);
+                if (interruptible) (void)keel_coro_park_interruptible(wake, dl);
+                else (void)keel_coro_park_with_waker(wake, dl);
                 keel_coro_disarm_waker(wake);
                 keel_os_mutex_lock(&sw->gate);
                 sw->carrier = (keel_carrier_waker_t){0};
@@ -158,11 +161,13 @@ static void sync_wait_park_once(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
             sw->notified = false;
             keel_os_mutex_unlock(&sw->gate);
         }
+        bool canceled = interruptible && keel_task_exec_canceled(keel_task_interruptible_exec());
         keel_sl_swap_ctx(ctx);
         keel_task_envelope_swap(&ctx->envelope);
+        if (canceled) keel_task_cancel_current();
         return;
     }
-    if (pk == KEEL_SL_PARK_YIELD || (yield_on_none && pk == KEEL_SL_PARK_NONE)) {
+    if (pk == KEEL_SL_PARK_YIELD || (draining && pk == KEEL_SL_PARK_NONE)) {
         keel_wait_spin_yield();
         return;
     }
