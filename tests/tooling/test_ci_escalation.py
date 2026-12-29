@@ -250,6 +250,10 @@ class EscalationTests(unittest.TestCase):
         self.assert_lane(ordinary, "targeted", cold_seed=False, run_macos=False, run_windows=True)
         compiler = self.run_cli("--event-name", "merge_group", "compiler/foo.kova")
         self.assert_lane(compiler, "full", cold_seed=False, matched=["compiler/foo.kova"])
+        for path in ("std/collections/map.kova", "std/collections/key.kova", "compiler/storage/map.kova"):
+            with self.subTest(path=path):
+                adapted = self.run_cli("--event-name", "merge_group", path)
+                self.assert_lane(adapted, "full", cold_seed=True, matched=[path])
         risky = self.run_cli("--event-name", "merge_group", "bootstrap/SEED_MANIFEST.txt")
         self.assert_lane(risky, "full", cold_seed=True, matched=["bootstrap/SEED_MANIFEST.txt"])
         fallback = self.run_cli("--event-name", "merge_group", "--git-diff", "..HEAD")

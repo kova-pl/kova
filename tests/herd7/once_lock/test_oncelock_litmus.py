@@ -140,6 +140,9 @@ def invariant_cases():
 
 
 def parse_herd7(stdout):
+    observation = re.search(r"^Observation \S+ (Never|Sometimes|Always) ", stdout, re.M)
+    if observation:
+        return "Forbid" if observation.group(1) == "Never" else "Allow"
     verdict = re.search(
         r"(?:Test|Observation)\s+[^\n]*?(Allow|Forbid|Never|Sometimes|Always)",
         stdout,

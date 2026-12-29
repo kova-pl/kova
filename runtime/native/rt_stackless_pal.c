@@ -54,9 +54,41 @@ typedef struct {
     keel_carrier_wait_node_t* node;
 } sl_task_view_t;
 
-_Static_assert(sizeof(sl_sched_view_t) == 32, "Kova stackless scheduler view");
-_Static_assert(sizeof(sl_task_view_t) == 88 && offsetof(sl_task_view_t, platform) == 32,
-               "Kova stackless task view");
+typedef struct {
+    keel_os_mutex_t* cpu_gate;
+    uintptr_t cpu, sched;
+    _Atomic uintptr_t stackless;
+    size_t workers, max_tasks;
+    bool isolated;
+    _Atomic bool shutdown;
+    bool draining, pump_sl, retiring, drained;
+    uint64_t owner, id, next, users, cleanup_failure, offloads;
+    keel_os_mutex_t* sl_gate;
+} sl_manager_view_t;
+
+#define CHECK_OFFSET(type, field, offset) _Static_assert(offsetof(type, field) == KOVA_##offset, #offset)
+_Static_assert(sizeof(sl_sched_view_t) == KOVA_S_READY_HEAD && _Alignof(sl_sched_view_t) == 8,
+               "scheduler platform prefix");
+CHECK_OFFSET(sl_sched_view_t, gate, S_GATE);
+CHECK_OFFSET(sl_sched_view_t, park, S_PARK);
+CHECK_OFFSET(sl_sched_view_t, timers, S_TIMERS);
+CHECK_OFFSET(sl_sched_view_t, workers, S_WORKERS);
+_Static_assert(sizeof(sl_task_view_t) == KOVA_T_SCHED && _Alignof(sl_task_view_t) == 8,
+               "task platform prefix");
+_Static_assert(offsetof(sl_task_view_t, platform) == 32, "task platform pointer");
+CHECK_OFFSET(sl_task_view_t, slab, T_SLAB);
+CHECK_OFFSET(sl_task_view_t, envelope, T_ENVELOPE);
+CHECK_OFFSET(sl_task_view_t, causal, T_CAUSAL);
+CHECK_OFFSET(sl_task_view_t, task_local, T_LOCAL_SLOT);
+CHECK_OFFSET(sl_task_view_t, wait, T_WAIT_OP);
+CHECK_OFFSET(sl_task_view_t, node, T_WAIT_NODE);
+_Static_assert(sizeof(sl_manager_view_t) == KOVA_M_BYTES && _Alignof(sl_manager_view_t) == 8,
+               "virtual thread manager");
+CHECK_OFFSET(sl_manager_view_t, cpu_gate, M_CPU_GATE);
+CHECK_OFFSET(sl_manager_view_t, stackless, M_STACKLESS);
+CHECK_OFFSET(sl_manager_view_t, shutdown, M_SHUTDOWN);
+CHECK_OFFSET(sl_manager_view_t, sl_gate, M_SL_GATE);
+#undef CHECK_OFFSET
 
 typedef struct {
     sl_task_view_t* task;
@@ -664,7 +696,7 @@ size_t kova_sync_malloc_alignment(void) { return KOVA_MALLOC_ALIGNMENT; }
  * the Kova manager in the same allocation. Preserves offsets 0, 24, 49 and
  * writes the per-manager stackless admission gate pointer at offset 104. */
 void* kova_vthread_alloc(size_t bytes) {
-    if (bytes < 112) return NULL;
+    if (bytes < sizeof(sl_manager_view_t)) return NULL;
     const size_t alignment = _Alignof(keel_os_mutex_t);
     const size_t offset = (bytes + alignment - 1) & ~(alignment - 1);
     char* manager = calloc(1, offset + 2 * sizeof(keel_os_mutex_t));
@@ -679,10 +711,11 @@ void* kova_vthread_alloc(size_t bytes) {
         free(manager);
         return NULL;
     }
-    *(keel_os_mutex_t**)(manager + 0) = &gates[0];
-    *(keel_os_mutex_t**)(manager + 104) = &gates[1];
-    atomic_init((_Atomic uintptr_t*)(manager + 24), 0);
-    atomic_init((_Atomic bool*)(manager + 49), false);
+    sl_manager_view_t* view = (void*)manager;
+    view->cpu_gate = &gates[0];
+    view->sl_gate = &gates[1];
+    atomic_init(&view->stackless, 0);
+    atomic_init(&view->shutdown, false);
     return manager;
 }
 

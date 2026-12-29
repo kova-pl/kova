@@ -625,3 +625,58 @@ fn test_lsp_utf8_source_spans_and_invalid_bytes() {
         i += 1
     }
 }
+
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_write_file(path: String, content: String) -> i64
+extern "C" fn keel_remove_file(path: String) -> i64
+extern "C" fn keel_remove_dir(path: String) -> i64
+
+@test("File limit diagnostics distinguish rejected overlays and disk files from missing files")
+fn test_lsp_file_limit() {
+    let tmp = unsafe { keel_make_temp_dir("kova-lsp-limit-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let disk = tmp + "/helper.kova"
+    defer {
+        let _file = unsafe { keel_remove_file(disk) }
+        let _dir = unsafe { keel_remove_dir(tmp) }
+    }
+    assert_eq(unsafe { keel_write_file(disk, "package helper\n") }, 0)
+
+    let engine = LspQueryEngine.new()
+    defer engine.destroy()
+    let root = tmp + "/root.kova"
+    engine.did_open(root, "file://" + root, 1, "package demo\nimport helper\n")
+    // Registration checks files.len() before allocating an ID. Pad only that
+    // table so the graph still visits just the real importer.
+    let files = engine.db.files
+    let seed = files.index_get(0)
+    files.reserve(65535)
+    while files.len() < 65535 { files.push(seed) }
+
+    let overlay = tmp + "/new.kova"
+    engine.did_open(overlay, "file://" + overlay, 1, "package fresh\n")
+    let rejected = lsp_query_diagnostics(engine, overlay)
+    defer rejected.destroy()
+    assert_eq(rejected.len(), 1)
+    let diag = rejected.index_get(0)
+    assert_eq(diag.file, overlay)
+    assert_eq(diag.severity, 1)
+    assert_eq(diag.code, "file-limit")
+    assert_msg(contains(diag.message, "65535"), diag.message)
+    engine.did_close(overlay)
+    let missing = lsp_query_diagnostics(engine, overlay)
+    defer missing.destroy()
+    assert_eq(missing.len(), 0)
+
+    let lazy = lsp_query_diagnostics(engine, disk)
+    defer lazy.destroy()
+    assert_eq(lazy.len(), 1)
+    assert_eq(lazy.index_get(0).file, disk)
+    assert_eq(lazy.index_get(0).code, "file-limit")
+    let imports = lsp_query_diagnostics(engine, root)
+    defer imports.destroy()
+    assert_msg(imports.len() > 0, "missing import diagnostic")
+    let imp = imports.index_get(0)
+    assert_eq(imp.code, "E0151")
+    assert_msg(contains(imp.message, "65535"), imp.message)
+}

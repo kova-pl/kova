@@ -880,6 +880,14 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertGreater(q5["total_errors"], 0)
         self.assertTrue(q5["diagnostics"])
 
+        repeated = subprocess.run(
+            q5_proc.args, cwd=ws, env=denv, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(repeated.returncode, q5_proc.returncode)
+        again = json.loads(repeated.stdout)
+        self.assertEqual(again["total_errors"], q5["total_errors"])
+        self.assertEqual(again["diagnostics"], q5["diagnostics"])
+
     def test_r11_attached_session_protected_from_replacement_and_unregister(self):
         sock = self._sock("r11-own.sock")
         env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))

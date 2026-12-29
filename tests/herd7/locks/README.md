@@ -15,7 +15,7 @@ python3 -B tests/herd7/locks/test_locks_litmus.py --herd7 /path/to/herd7
 Each `.litmus` file is one AArch64 test because herd7 accepts one test per
 file. The three groups are:
 
-- `same-lock/`: `STLR` unlock then `LDAR` payload and `LDR` lock observations; stale payload is forbidden (`Never`).
+- `same-lock/`: `STLR` unlock then `LDAR` lock and `LDR` payload observations; stale payload is forbidden (`Never`).
 - `failed-try/`: failed `LDXR` trials plus atomic proxy observations; the failed attempt may observe a stale proxy (`Sometimes`), with no non-atomic `x` race.
 - `different-lock/`: `m` release and a `n` release/acquire have no matching synchronization edge; stale payload is allowed (`Sometimes`).
 

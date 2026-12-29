@@ -206,7 +206,7 @@ struct DagPkgInput {
     prev_exports: PkgExports,
     had_prev_hir: bool,
     prev_hir: TypedHir,
-    had_prev_hir_meta: bool,
+    prev_hir_errors: i64,
     prev_hir_digest: u64,
     had_prev_artifact: bool,
     prev_artifact_digest: u64,
@@ -320,7 +320,8 @@ fn dag_try_claim_job(slots_addr: i64, head_addr: usize, tail_addr: usize) -> i64
 }
 
 fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
-    if !inp.had_prev_exports { return false }
+    // Green results carry no diagnostics. Recompute failed checks even after HIR eviction.
+    if inp.prev_hir_errors > 0 || !inp.had_prev_exports { return false }
     let expected_deps = inp.file_len + inp.upstream_len
     if expected_deps <= 0 || inp.prev_dep_len != expected_deps { return false }
     if shared.emit_artifacts && !inp.had_prev_artifact { return false }
@@ -868,7 +869,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         inp.body_changed_fns > 0 && dag_upstreams_are_unchanged(shared, inp)
 
     // 1.5. Just-in-time disk cache hydration (enables Red-Green Early Cutoff even across cold CLI builds!)
-    if dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
+    if inp.prev_hir_errors == 0 && dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
         return
     }
 
@@ -1479,7 +1480,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 prev_exports: ee.exports,
                 had_prev_hir: he.has_hir,
                 prev_hir: he.hir,
-                had_prev_hir_meta: he.meta.value_digest != 0,
+                prev_hir_errors: he.error_count,
                 prev_hir_digest: he.meta.value_digest,
                 had_prev_artifact: ae.has_artifact,
                 prev_artifact_digest: ae.cbpir_digest,

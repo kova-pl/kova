@@ -1137,6 +1137,12 @@ foreach(_pack2_suite IN ITEMS
         TIMEOUT 300)
 endforeach()
 
+add_test(NAME kova_herd7_m1_inventory
+    COMMAND "${Python3_EXECUTABLE}" -B tools/baselines/herd7-aarch64/matrix.py)
+set_tests_properties(kova_herd7_m1_inventory PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    TIMEOUT 240)
+
 add_test(NAME kova_shared_evidence_interop_tests
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest -v tests/cli/test_shared_evidence_interop.py)
 set_tests_properties(kova_shared_evidence_interop_tests PROPERTIES

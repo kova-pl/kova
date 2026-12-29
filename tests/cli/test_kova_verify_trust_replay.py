@@ -360,13 +360,17 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             )
 
             # 1. Modify an UNUSED axiom (`axiom_suspend_barrier_valid`): zero targets affected by axiom diff!
-            orig_axioms = axioms_copy.read_text(encoding="utf-8")
-            axioms_copy.write_text(
+            orig_axioms = axioms_copy.read_bytes().decode("utf-8")
+
+            def rewrite_axioms(text: str) -> None:
+                # Keep unchanged definitions byte-identical for receipt digests on Windows.
+                axioms_copy.write_bytes(text.encode("utf-8"))
+
+            rewrite_axioms(
                 orig_axioms.replace(
                     "return inv_restored && held_linear_perms == 0",
                     "return inv_restored && held_linear_perms <= 0",
-                ),
-                encoding="utf-8",
+                )
             )
             r_unused = self.run_kova(
                 ["verify", "--json", "--solver", solver, "--check-receipt", str(rec_path), str(p)],
@@ -382,9 +386,8 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             )
 
             # 2. Modify DEPENDED axiom (`axiom_rc_is_unique`): MUST pinpoint ONLY `target_rc`!
-            axioms_copy.write_text(
-                orig_axioms.replace("return rc == 1", "return rc == 1 && rc > 0"),
-                encoding="utf-8",
+            rewrite_axioms(
+                orig_axioms.replace("return rc == 1", "return rc == 1 && rc > 0")
             )
             r_changed = self.run_kova(
                 ["verify", "--json", "--solver", solver, "--check-receipt", str(rec_path), str(p)],
@@ -400,13 +403,12 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             )
 
             # 3. Remove DEPENDED axiom (`axiom_rc_is_unique`): compile fails AND receipt check pinpoints `target_rc`!
-            axioms_copy.write_text(
+            rewrite_axioms(
                 re.sub(
                     r"@ghost @pure @no_suspend\s*pub fn axiom_rc_is_unique\([^)]*\)\s*->\s*bool\s*\{[^}]*\}",
                     "",
                     orig_axioms,
-                ),
-                encoding="utf-8",
+                )
             )
             r_removed = self.run_kova(
                 ["verify", "--json", "--solver", solver, "--check-receipt", str(rec_path), str(p)],
@@ -1096,16 +1098,20 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
 
             # 2. Deleting `GhostSet.remove` MUST report `"removed"` (NOT fall through to `GhostMap.remove` as `"changed"`)!
             ax_path = std_copy / "contracts" / "axioms.kova"
-            orig_ax = ax_path.read_text(encoding="utf-8")
+            orig_ax = ax_path.read_bytes().decode("utf-8")
+            newline = "\r\n" if "\r\n" in orig_ax else "\n"
+
+            def replace_once(old: str, new: str) -> str:
+                return orig_ax.replace(old.replace("\n", newline), new.replace("\n", newline), 1)
+
             try:
-                no_gset_remove = orig_ax.replace(
+                no_gset_remove = replace_once(
                     "    @ghost @pure @no_suspend\n"
                     "    pub fn remove(self, key: K) -> GhostSet[K] { return GhostSet[K] { _tag: 0 } }\n",
                     "",
-                    1,
                 )
                 self.assertNotEqual(no_gset_remove, orig_ax)
-                ax_path.write_text(no_gset_remove, encoding="utf-8")
+                ax_path.write_bytes(no_gset_remove.encode("utf-8"))
                 r_rem = self.run_kova(
                     ["verify", "--json", "--solver", self.z3, "--check-receipt", str(rec_path), str(p_src)],
                     env_override={"KOVA_STD_DIR": str(std_copy)},
@@ -1119,7 +1125,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 )
 
                 # 3. Comment spoofing old `axiom_rc_is_unique` before a mutated body MUST STILL detect drift!
-                spoofed = orig_ax.replace(
+                spoofed = replace_once(
                     "@ghost @pure @no_suspend\n"
                     "pub fn axiom_rc_is_unique(rc: u64) -> bool {\n"
                     "    return rc == 1\n"
@@ -1129,9 +1135,8 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     "pub fn axiom_rc_is_unique(rc: u64) -> bool {\n"
                     "    return rc <= 2\n"
                     "}",
-                    1,
                 )
-                ax_path.write_text(spoofed, encoding="utf-8")
+                ax_path.write_bytes(spoofed.encode("utf-8"))
                 r_sp = self.run_kova(
                     ["verify", "--json", "--solver", self.z3, "--check-receipt", str(rec_path), str(p_src)],
                     env_override={"KOVA_STD_DIR": str(std_copy)},
@@ -1150,7 +1155,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     "pub fn axiom_rc_is_unique (rc: u64)",
                     1,
                 )
-                ax_path.write_text(spaced, encoding="utf-8")
+                ax_path.write_bytes(spaced.encode("utf-8"))
                 rec_spaced = tdir / "spaced.receipt.json"
                 r_em_sp = self.run_kova(
                     ["verify", "--json", "--solver", self.z3, "--emit-receipt", str(rec_spaced), str(p_src)],
@@ -1162,7 +1167,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 self.assertNotEqual(rc_ax["definition_digest"], "MISSING")
                 self.assertEqual(len(rc_ax["definition_digest"]), 64)
             finally:
-                ax_path.write_text(orig_ax, encoding="utf-8")
+                ax_path.write_bytes(orig_ax.encode("utf-8"))
 
 
 if __name__ == "__main__":
