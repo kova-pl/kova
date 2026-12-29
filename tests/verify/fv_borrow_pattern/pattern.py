@@ -58,6 +58,12 @@ class Witness(NamedTuple):
     guards: tuple[bool, ...]
 
 
+class TreeMismatch(AssertionError):
+    def __init__(self, witness):
+        self.witness = witness
+        super().__init__(f"decision tree disagrees with first match on {witness}")
+
+
 class Coverage(NamedTuple):
     missing: Witness | None
     selected: tuple[Witness | None, ...]
@@ -207,7 +213,7 @@ def analyze(domain, arms, *, tree_arms=None):
                    *((tree == i) != condition for i, condition in enumerate(selected)))
     counterexample = witness(differs)
     if counterexample is not None:
-        raise AssertionError("decision tree disagrees with first match", counterexample)
+        raise TreeMismatch(counterexample)
 
     coverage = Coverage(witness(missing), tuple(witness(query) for query in selected))
     for i, example in enumerate((coverage.missing, *coverage.selected), start=-1):

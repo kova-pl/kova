@@ -3,9 +3,11 @@
 import unittest
 
 if __package__:
-    from .pattern import BOOL, I64, U8, Arm, Domain, Range, analyze, option, product, result
+    from .pattern import (BOOL, I64, U8, Arm, Domain, Range, TreeMismatch,
+                              analyze, option, product, replay, result)
 else:
-    from pattern import BOOL, I64, U8, Arm, Domain, Range, analyze, option, product, result
+    from pattern import (BOOL, I64, U8, Arm, Domain, Range, TreeMismatch,
+                              analyze, option, product, replay, result)
 
 
 class PatternProofs(unittest.TestCase):
@@ -68,3 +70,33 @@ class PatternProofs(unittest.TestCase):
         self.assertEqual(report.missing.value, ("", 128, True))
         self.assertFalse(report.missing.guards[4])
         self.assertTrue(report.selected[4].guards[4])
+
+
+class MutationProofs(unittest.TestCase):
+    def difference(self, ty, arms, mutant, value, expected, actual):
+        analyze(ty, arms)
+        with self.assertRaises(TreeMismatch) as caught:
+            analyze(ty, arms, tree_arms=mutant)
+        witness = caught.exception.witness
+        self.assertEqual(witness.value, value)
+        self.assertEqual(replay(arms, witness), expected)
+        self.assertEqual(replay(mutant, witness), actual)
+        return witness
+
+    def test_dropped_guard(self):
+        for suffix, expected in [([], -1), ([Arm("_")], 1)]:
+            with self.subTest(fallback=bool(suffix)):
+                example = self.difference(BOOL, [Arm(True, guarded=True), *suffix],
+                                          [Arm(True), *suffix], True, expected, 0)
+                self.assertFalse(example.guards[0])
+
+    def test_exclusive_as_inclusive(self):
+        self.difference(U8, [Arm(Range(0, 255))], [Arm(Range(0, 255, True))], 255, -1, 0)
+
+    def test_inclusive_as_exclusive(self):
+        self.difference(I64, [Arm(Range(-8, -1, True)), Arm("_")],
+                        [Arm(Range(-8, -1)), Arm("_")], -1, 0, 1)
+
+    def test_ignored_payload(self):
+        self.difference(option(BOOL), [Arm(("Some", True)), Arm("_")],
+                        [Arm(("Some", "_")), Arm("_")], ("Some", False), 1, 0)
