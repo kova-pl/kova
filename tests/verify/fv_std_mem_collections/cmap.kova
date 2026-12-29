@@ -105,27 +105,6 @@ pub struct Walk {
     pub index: i64
 }
 
-// Count each physical bucket once in permutation order before re-probing.
-fn probe_rebuilt(hash: i64, length: i64, cap: i64, slots: []i64, order: []i64, rank: []i64) -> Walk {
-    assert(slot_count(slots, order, rank, cap, length))
-    let mut occupied: i64 = 0
-    let mut pos: i64 = 0
-    @loop_invariant(pos >= 0 && pos <= cap)
-    @loop_invariant(occupied == (if pos < length { pos } else { length }))
-    @decreases(cap - pos)
-    while pos < cap {
-        let bucket = order[pos]
-        assert(slots[bucket] >= -1)
-        if slots[bucket] != -1 { occupied += 1 }
-        pos += 1
-    }
-    let used = length
-    assert(occupied == used && used < cap - cap / 4)
-    let empty = order[occupied]
-    let dest = walk(slots, cap, empty, hash)
-    return Walk { occupied: occupied, index: dest }
-}
-
 // bucket is the first probe result. hashes lists the live dense entries
 // in scan order, omitting holes. The scratch slices start unconstrained.
 // Keep rebuild_slots here so the verifier sees the same mutable table
@@ -179,10 +158,26 @@ pub fn insert_hash(length: i64, used: i64, old_cap: i64, old_slots: []i64, bucke
         placed += 1
     }
 
-    let found = probe_rebuilt(hash, length, cap, slots, order, rank)
-    let occupied = next_used(found.occupied, slots[found.index])
-    slots[found.index] = length
-    return Load { length: length + 1, used: length + 1, capacity: cap, consistent: occupied == length + 1 }
+    // Recount in the same proof context as the rebuild so the permutation,
+    // bounds and occupancy facts are all available to the collision walk.
+    assert(slot_count(slots, order, rank, cap, length))
+    let mut occupied: i64 = 0
+    let mut pos: i64 = 0
+    @loop_invariant(pos >= 0 && pos <= cap)
+    @loop_invariant(occupied == (if pos < length { pos } else { length }))
+    @decreases(cap - pos)
+    while pos < cap {
+        let bucket = order[pos]
+        assert(slots[bucket] >= -1)
+        if slots[bucket] != -1 { occupied += 1 }
+        pos += 1
+    }
+    assert(occupied == length && length < cap - cap / 4)
+    let empty = order[occupied]
+    let dest = walk(slots, cap, empty, hash)
+    let updated = next_used(occupied, slots[dest])
+    slots[dest] = length
+    return Load { length: length + 1, used: length + 1, capacity: cap, consistent: updated == length + 1 }
 }
 
 // finish_remove first writes a tombstone without reducing used. On
