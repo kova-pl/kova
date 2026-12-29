@@ -71,7 +71,20 @@ class Arch3Tests(unittest.TestCase):
             for key in ("code", "file", "line", "col", "message"):
                 self.assertEqual(edit[key], diagnostic[key], key)
             self.assertEqual(Path(edit["file"]), path)
-            self.assertEqual(edit["applicability"], "MachineApplicable")
+            flags = []
+            if code in ("E0202", "E0713"):
+                self.assertEqual(edit["applicability"], "SemanticOptIn")
+                self.assertEqual(edit["requires"], "--allow-semantic")
+                self.assertIn("--allow-semantic", preview)
+                inode = path.stat().st_ino
+                self.assertIn("--allow-semantic", self.kova("fix", "--apply", path))
+                self.assertEqual(json.loads(self.kova("fix", "--apply", "--json", path)), [edit])
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(path.stat().st_ino, inode)
+                flags = ["--allow-semantic"]
+                preview = self.kova("fix", "--dry-run", *flags, path)
+            else:
+                self.assertEqual(edit["applicability"], "MachineApplicable")
             self.assertEqual(edit["replacement"], replacement)
             start, end = edit["start_byte"], edit["end_byte"]
             self.assertTrue(0 <= start <= end <= len(original))
@@ -79,14 +92,14 @@ class Arch3Tests(unittest.TestCase):
                 original[:start] + replacement.encode("utf-8") + original[end:], expected
             )
 
-            self.assertEqual(self.kova("fix", "--apply", path), preview)
+            self.assertEqual(self.kova("fix", "--apply", *flags, path), preview)
             self.assertEqual(path.read_bytes(), expected)
             after = json.loads(self.kova("check", "--format=json", path))
             self.assertEqual(after["targets"][0]["diagnostics"], [])
 
             self.assertEqual(self.kova("fix", "--dry-run", path), "")
             self.assertEqual(json.loads(self.kova("fix", "--json", path)), [])
-            self.assertEqual(self.kova("fix", "--apply", path), "")
+            self.assertEqual(self.kova("fix", "--apply", *flags, path), "")
             self.assertEqual(path.read_bytes(), expected)
 
     def test_e0203_shadow_scalar_parameter(self):
@@ -134,6 +147,19 @@ fn first(items: []Item) -> Item {
             ".clone()",
         )
 
+    def test_mixed_batch_applies_only_mechanical_edits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            first, second = root / "add.kova", root / "convert.kova"
+            first.write_text("pub fn add(n: i64) -> i64 { n = n + 1; return n }\n",
+                             encoding="utf-8", newline="\n")
+            second.write_text("pub fn narrow(n: i64) -> u8 { return builtin.to[u8](n) }\n",
+                              encoding="utf-8", newline="\n")
+            original = second.read_bytes()
+            self.assertIn("--allow-semantic", self.kova("fix", "--apply", first, second))
+            self.assertIn(b"let mut n = n;", first.read_bytes())
+            self.assertEqual(second.read_bytes(), original)
+
     def test_apply_rolls_back_batch_with_uncertain_local_edit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -151,7 +177,7 @@ fn first(items: []Item) -> Item {
             edits = json.loads(self.kova("fix", "--json", first, second))
             self.assertEqual(
                 [(Path(e["file"]), e["code"], e["applicability"]) for e in edits],
-                [(first, "E0202", "MachineApplicable"), (second, "E0203", "MaybeIncorrect")],
+                [(first, "E0202", "SemanticOptIn"), (second, "E0203", "MaybeIncorrect")],
             )
-            self.kova("fix", "--apply", first, second, status=1)
+            self.kova("fix", "--apply", "--allow-semantic", first, second, status=1)
             self.assertEqual((first.read_bytes(), second.read_bytes()), original)

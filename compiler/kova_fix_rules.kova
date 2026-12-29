@@ -21,11 +21,11 @@ pub struct FixSuggestion {
     replacement: String
 }
 
-fn fix_edit(d: DriverCheckDiagnostic, start: i64, end: i64, text: String, automatic: bool) -> FixSuggestion {
+fn fix_edit(d: DriverCheckDiagnostic, start: i64, end: i64, text: String, applicability: String) -> FixSuggestion {
     return FixSuggestion {
         file: d.file, line: d.line, col: d.col, start_byte: start, end_byte: end,
         code: d.code, message: d.message, replacement: text,
-        applicability: if automatic { "MachineApplicable" } else { "MaybeIncorrect" }
+        applicability: applicability
     }
 }
 
@@ -45,7 +45,7 @@ fn fix_local(d: DriverCheckDiagnostic, ast: AstArena, t: SyntaxTokenStream, at: 
         for i in open..at {
             if t.texts.index_get(i) == "let" && t.texts.index_get(i + 1) == name {
                 let start = t.offsets.index_get(i + 1)
-                return Some(fix_edit(d, start, start, "mut ", false))
+                return Some(fix_edit(d, start, start, "mut ", "MaybeIncorrect"))
             }
         }
         let first = syn_to_i64(ast.extra.index_get(header + 2))
@@ -57,7 +57,7 @@ fn fix_local(d: DriverCheckDiagnostic, ast: AstArena, t: SyntaxTokenStream, at: 
             let ty = t.texts.index_get(pos + 2)
             let scalar = contains(" i8 i16 i32 i64 u8 u16 u32 u64 usize isize f32 f64 bool ", " " + ty + " ")
             let start = t.offsets.index_get(open) + 1
-            return Some(fix_edit(d, start, start, " let mut " + name + " = " + name + ";", scalar))
+            return Some(fix_edit(d, start, start, " let mut " + name + " = " + name + ";", if scalar { "MachineApplicable" } else { "MaybeIncorrect" }))
         }
     }
     return None
@@ -77,7 +77,7 @@ fn fix_rule(d: DriverCheckDiagnostic, ast: AstArena, t: SyntaxTokenStream) -> Op
             if node.kind == AST_EXPR_IDENT && contains(d.message, "requires a mutable place") && at > 0 {
                 let prev = t.texts.index_get(at - 1)
                 if prev == "(" || prev == "," {
-                    return Some(fix_edit(d, start, start, "mut ", true))
+                    return Some(fix_edit(d, start, start, "mut ", "MachineApplicable"))
                 }
             }
         }
@@ -90,13 +90,13 @@ fn fix_rule(d: DriverCheckDiagnostic, ast: AstArena, t: SyntaxTokenStream) -> Op
                 let name = syn_to_i64(ast.node(callee.data0).span.tok_end) - 1
                 if name >= at && name + 1 < end && t.texts.index_get(name) == "to" && t.texts.index_get(name + 1) == "[" {
                     let pos = t.offsets.index_get(name)
-                    return Some(fix_edit(d, pos, pos + 2, "lossy_to", true))
+                    return Some(fix_edit(d, pos, pos + 2, "lossy_to", "SemanticOptIn"))
                 }
             }
         }
         if d.code == "E0713" && node.kind == AST_EXPR_INDEX &&
            str_starts_with(d.message, "cannot move non-Copy element out of indexed container") {
-            return Some(fix_edit(d, last, last, ".clone()", true))
+            return Some(fix_edit(d, last, last, ".clone()", "SemanticOptIn"))
         }
     }
     return None

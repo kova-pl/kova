@@ -12,12 +12,13 @@ import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.process.{Cmd}
 
-const FIX_USAGE: String = "Usage: kova fix <path...> [--dry-run | --apply] [--json]\n"
+const FIX_USAGE: String = "Usage: kova fix <path...> [--dry-run | --apply] [--allow-semantic] [--json]\n"
 
 struct FixFile {
     path: String,
     before: String,
-    after: String
+    after: String,
+    deferred: String
 }
 
 fn fix_target(text: String) -> Result[String, JsonDecodeErr] {
@@ -67,12 +68,17 @@ fn fix_json(mut json: JsonBuilder, e: FixSuggestion) {
     json.field_i64("end_byte", e.end_byte)
     json.field_str("code", e.code)
     json.field_str("applicability", e.applicability)
+    if e.applicability == "SemanticOptIn" { json.field_str("requires", "--allow-semantic") }
     json.field_str("message", e.message)
     json.field_str("replacement", e.replacement)
     json.end_object()
 }
 
-fn fix_plan(path: String, mut json: JsonBuilder, as_json: bool) -> Result[FixFile, String] {
+fn fix_key(edit: FixSuggestion, shift: i64) -> String {
+    return edit.code + "@" + i64_text(edit.start_byte + shift) + ";"
+}
+
+fn fix_plan(path: String, include_semantic: bool, mut json: JsonBuilder, as_json: bool) -> Result[FixFile, String] {
     let source = driver_tool_read(path)?
     let outcome = fix_check(path)?
     defer driver_check_outcome_destroy(outcome)
@@ -81,15 +87,20 @@ fn fix_plan(path: String, mut json: JsonBuilder, as_json: bool) -> Result[FixFil
     if !outcome.passed { fix_collect(outcome, source, edits)? }
     let mut text = ""
     let mut pos = 0
+    let mut deferred = ""
     for edit in edits {
         if as_json { fix_json(mut json, edit) }
-        if edit.applicability != "MachineApplicable" { continue }
+        if edit.applicability == "SemanticOptIn" {
+            // Record the span in the mechanically edited file for rechecking.
+            deferred += fix_key(edit, str_len(text) - pos)
+            if !include_semantic { continue }
+        } else if edit.applicability != "MachineApplicable" { continue }
         if edit.start_byte < pos || edit.end_byte > str_len(source) { return Err("invalid span in " + path) }
         text = text + str_slice(source, pos, edit.start_byte) + edit.replacement
         pos = edit.end_byte
     }
     let after = text + str_slice(source, pos, str_len(source))
-    return Ok(FixFile { path: path, before: source, after: after })
+    return Ok(FixFile { path: path, before: source, after: after, deferred: deferred })
 }
 
 // Atomic rename per file. On a failed batch restore every published file
@@ -106,7 +117,28 @@ fn fix_rollback(files: DomainVec[FixFile], count: i64, reason: String) -> String
     return error
 }
 
-fn fix_publish(files: DomainVec[FixFile]) -> Result[void, String] {
+// Bare --apply may leave precisely the semantic suggestions shown in
+// preview. Any unrelated or newly introduced error still rejects the batch.
+fn fix_rechecked(file: FixFile, outcome: DriverCheckOutcome, allow_semantic: bool) -> bool {
+    if outcome.passed { return true }
+    if allow_semantic || file.deferred == "" { return false }
+    let edits = DomainVec[FixSuggestion].new()
+    defer edits.drop()
+    fix_collect(outcome, file.after, edits) catch { return false }
+    let mut errors = 0
+    for d in outcome.diagnostics {
+        if d.severity == "error" { errors += 1 }
+    }
+    if errors != edits.len() { return false }
+    let mut remaining = ""
+    for edit in edits {
+        if edit.applicability != "SemanticOptIn" { return false }
+        remaining += fix_key(edit, 0)
+    }
+    return remaining == file.deferred
+}
+
+fn fix_publish(files: DomainVec[FixFile], allow_semantic: bool) -> Result[void, String] {
     for i in 0..files.len() {
         let file = files.index_get(i)
         let current = driver_tool_read(file.path) catch failure { return Err(fix_rollback(files, i, failure)) }
@@ -117,14 +149,14 @@ fn fix_publish(files: DomainVec[FixFile]) -> Result[void, String] {
     for file in files {
         let outcome = fix_check(file.path) catch failure { return Err(fix_rollback(files, files.len(), failure)) }
         defer driver_check_outcome_destroy(outcome)
-        if !outcome.passed {
+        if !fix_rechecked(file, outcome, allow_semantic) {
             return Err(fix_rollback(files, files.len(), "errors remain in " + file.path + ", batch rejected"))
         }
     }
     return Ok(void)
 }
 
-fn fix_run(inputs: DomainVec[String], apply: bool, as_json: bool) -> Result[String, String] {
+fn fix_run(inputs: DomainVec[String], apply: bool, allow_semantic: bool, as_json: bool) -> Result[String, String] {
     let sources = driver_discover_sources(inputs)?
     defer driver_sources_destroy(sources)
     let files = DomainVec[FixFile].new()
@@ -134,11 +166,16 @@ fn fix_run(inputs: DomainVec[String], apply: bool, as_json: bool) -> Result[Stri
     if as_json { json.begin_array() }
     let mut output = ""
     for path in sources.files {
-        let file = fix_plan(path, mut json, as_json)?
+        let file = fix_plan(path, !apply || allow_semantic, mut json, as_json)?
         files.push(file)
-        if !as_json { output += driver_format_diff(path, file.before, file.after) }
+        if !as_json {
+            if file.deferred != "" && !allow_semantic {
+                output += path + ": semantic fixes require --allow-semantic\n"
+            }
+            output += driver_format_diff(path, file.before, file.after)
+        }
     }
-    if apply { fix_publish(files)? }
+    if apply { fix_publish(files, allow_semantic)? }
     if as_json { json.end_array(); return Ok(json.finish() + "\n") }
     return Ok(output)
 }
@@ -148,18 +185,20 @@ pub fn driver_fix_cli(argv: DomainVec[String], out: fn(String) -> bool, err: fn(
     defer inputs.drop()
     let mut apply = false
     let mut dry = false
+    let mut allow_semantic = false
     let mut as_json = false
     for i in 2..argv.len() {
         let arg = argv.index_get(i)
         if arg == "--apply" { apply = true }
         else if arg == "--dry-run" { dry = true }
+        else if arg == "--allow-semantic" { allow_semantic = true }
         else if arg == "--json" { as_json = true }
         else if arg == "--help" || arg == "-h" { return driver_write(FIX_USAGE, out, DRIVER_SUCCESS) }
         else if str_starts_with(arg, "-") { return driver_write(FIX_USAGE, err, DRIVER_USAGE) }
         else { inputs.push(arg) }
     }
     if inputs.is_empty() || (apply && dry) { return driver_write(FIX_USAGE, err, DRIVER_USAGE) }
-    let report = fix_run(inputs, apply, as_json) catch failure {
+    let report = fix_run(inputs, apply, allow_semantic, as_json) catch failure {
         return driver_write("kova fix: " + failure + "\n", err, DRIVER_FAILURE)
     }
     return driver_write(report, out, DRIVER_SUCCESS)
