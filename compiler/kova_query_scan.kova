@@ -16,7 +16,8 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.collections.{HashMap, Vec}
 import std.fmt.{fmt_i64}
-import std.text.{copy_string}
+import stage1.storage.text.{domain_split}
+import std.text.{contains, copy_string}
 
 extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
@@ -1383,6 +1384,41 @@ pub struct QuerySearchRoots {
     pub allow_unsafe_ffi: bool,
     pub allow_unsafe_mem: bool,
     pub trusted_pure_ffi_csv: String,
+}
+
+pub fn scan_package_experimental(src: String) -> bool {
+    if !contains(src, "@experimental") { return false }
+    let lines = domain_split(src, "\n")
+    defer lines.drop()
+    let mut saw_exp = false
+    let mut i: i64 = 0
+    while i < lines.len() {
+        let line = lines.index_get(i)
+        if line == "@experimental" || scan_starts_with(line, "@experimental(") { saw_exp = true }
+        if scan_starts_with(line, "package ") { return saw_exp }
+        i += 1
+    }
+    return false
+}
+
+pub fn scan_experimental_allowed(path: String, roots: QuerySearchRoots, defining: String) -> bool {
+    let root = scan_find_project_root(path)
+    if root == "" || defining == "" { return false }
+    if root == roots.project_root { return vec_contains_str(roots.allow_experimental, defining) }
+    let manifest = scan_parse_mod_kova(unsafe { keel_read_file(scan_path_join(root, "mod.kova")) }, root)
+    defer manifest.destroy()
+    return vec_contains_str(manifest.allow_experimental, defining)
+}
+
+// Reserved binding keys follow the defining instance through aliases.
+pub fn scan_experimental_binding(consumer: String, roots: QuerySearchRoots, package_name: String,
+                                 provider: String, experimental: DomainMap[String, String]) -> String {
+    if provider == package_name { return "" }
+    let Some(name) = experimental.get(provider) else { return "" }
+    // Standalone SDK consumers receive W0113 at import.
+    if scan_starts_with(name, "std.") && scan_find_project_root(consumer) == "" { return "" }
+    if scan_experimental_allowed(consumer, roots, name) { return "" }
+    return "!" + provider + "=" + name + "\n"
 }
 
 impl QuerySearchRoots {

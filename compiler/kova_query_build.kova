@@ -1059,15 +1059,6 @@ fn qbuild_import_redirect(imp: String) -> String {
     return ""
 }
 
-fn qbuild_experimental_allowed(path: String, roots: QuerySearchRoots, defining: String) -> bool {
-    let root = scan_find_project_root(path)
-    if root == "" || defining == "" { return false }
-    if root == roots.project_root { return vec_contains_str(roots.allow_experimental, defining) }
-    let manifest = scan_parse_mod_kova(unsafe { keel_read_file(scan_path_join(root, "mod.kova")) }, root)
-    defer manifest.destroy()
-    return vec_contains_str(manifest.allow_experimental, defining)
-}
-
 fn qbuild_is_ws(ch: i64) -> bool {
     return ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 12 || ch == 11
 }
@@ -1218,17 +1209,7 @@ fn qbuild_file_has_package_experimental(path: String) -> bool {
     if !scan_file_exists(path) { return false }
     let raw = unsafe { keel_read_file(path) }
     let src = if ends_with(path, ".bmeta") { build_json_text(raw, "declarations") } else { raw }
-    let lines = domain_split(src, "\n")
-    defer lines.drop()
-    let mut saw_exp = false
-    let mut i: i64 = 0
-    while i < lines.len() {
-        let line = lines.index_get(i)
-        if line == "@experimental" || starts_with(line, "@experimental(") { saw_exp = true }
-        if starts_with(line, "package ") { return saw_exp }
-        i += 1
-    }
-    return false
+    return scan_package_experimental(src)
 }
 
 fn qbuild_push_import_diag(diags: DomainVec[QbuildImportDiag], d: QbuildImportDiag) -> void {
@@ -1399,7 +1380,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 })
             }
         }
-        if contains(content, "@experimental") && qbuild_file_has_package_experimental(cur_path) {
+        if scan_package_experimental(content) {
             let _ = experimental.insert(pname, declared)
         }
         let file_allows_exp = if cur_is_trusted { true } else { qbuild_file_allows_experimental(content) }
@@ -1466,7 +1447,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     for file in resolved_files {
                         if !qbuild_file_has_package_experimental(file) { continue }
                         let defining = std_demand.peek_pkg_name(file)
-                        if !qbuild_experimental_allowed(cur_path, roots, defining) {
+                        if !scan_experimental_allowed(cur_path, roots, defining) {
                             qbuild_push_import_diag(import_diags, QbuildImportDiag {
                                 code: "W0113", is_error: false, file: cur_path,
                                 line: spec.line, col: spec.col, package: pname,
@@ -1635,16 +1616,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             }
             for j in 0..order.len() {
                 let provider = discovered.index_get(order.index_get(j)).pkg_name
-                if provider == dp.pkg_name { continue }
-                if let Some(name) = experimental.get(provider) {
-                    // Standalone SDK consumers already receive W0113 at import.
-                    if !managed && starts_with(name, "std.") { continue }
-                    if !qbuild_experimental_allowed(consumer, roots, name) {
-                        // Reserved keys are outside the import grammar. The policy
-                        // follows the defining package even through a type alias.
-                        bindings = bindings + "!" + provider + "=" + name + "\n"
-                    }
-                }
+                bindings = bindings + scan_experimental_binding(consumer, roots, dp.pkg_name, provider, experimental)
             }
             // A white-box harness can share a package with compiler sources.
             // Preserve file access without granting verified provider status.

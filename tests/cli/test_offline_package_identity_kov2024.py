@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 
 FIX = Path(__file__).parent / "fixtures" / "kov2024"
-EXPECTED = json.loads((FIX / "expected.json").read_text())
+EXPECTED = json.loads((FIX / "expected.json").read_text(encoding="utf-8"))
 
 
 def stage(work, *groups):
@@ -172,9 +172,11 @@ class OfflinePackageIdentity(unittest.TestCase):
                 cli(tmp_path, "check", src.name)
                 src.write_text(header + "fn main() -> i64 { return p.sample() }\n")
                 exact = selection == EXPECTED["experimental"]
-                result = cli(tmp_path, "check", src.name, ok=exact)
-                if not exact:
-                    assert "E0987" in result and "labs.preview" in result
+                for mode in ("0", "1"):
+                    with patch.dict(os.environ, KOVA_QUERY_CHECK=mode):
+                        result = cli(tmp_path, "check", src.name, ok=exact)
+                        if not exact:
+                            assert "E0987" in result and "labs.preview" in result
 
     def test_untrusted_origin(self):
         tmp_path = self.workspace()
