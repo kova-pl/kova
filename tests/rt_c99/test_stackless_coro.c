@@ -2736,24 +2736,20 @@ static void test_end_to_end_parity(char* compiler, char* fixture) {
     free(expected_stdout);
 }
 
-/* Erased callables carry no Send proof. The indirect-call execution case
- * below creates them in the child, while this checks the transfer boundary. */
+/* A local alias of a named function can retain its Send proof. Pass an
+ * erased parameter to isolate the Send check from suspension diagnostics. */
 static void test_erased_capture_rejected(char* compiler) {
     const temp_source source = write_temp_source("capture-indirect",
         "package capture_indirect\n"
         "import std.task.{TaskMgr}\n"
-        "fn plus_one(value: i64) -> i64 { return value + 1 }\n"
-        "fn main() -> i64 {\n"
-        "    let mgr = TaskMgr.isolated(1, 4)\n"
-        "    defer mgr.destroy()\n"
-        "    let callback: fn(i64) -> i64 = plus_one\n"
+        "pub fn launch(mgr: TaskMgr, callback: @no_suspend fn(i64) -> i64) {\n"
         "    assert(mgr.spawn(move || { assert_eq(callback(41), 42) }).is_ok())\n"
-        "    return 0\n"
-        "}\n");
+        "}\n"
+        "fn main() {}\n");
     char* const args[] = {compiler, "check", source.path, NULL};
     process_result result = run_process(args);
     remove_temp_source(source);
-    require(result.status == 1 && strstr(result.err, "E0905") && strstr(result.err, "Send"),
+    require(result.status == 1 && strstr(result.err, "E0945") && strstr(result.err, "Send"),
             "expected Send diagnostic for erased capture:\n%s%s", result.out, result.err);
     free_process_result(result);
 }
