@@ -1,9 +1,10 @@
 import json
 import subprocess
 import tempfile
-from pathlib import Path
-from cli import test_kov1906_verify_obs_conflict as native
 import unittest
+from pathlib import Path
+
+from cli import test_kov1906_verify_obs_conflict as native
 
 from tools.fv_verify.bmc_obs import compare, refund_capture, review
 from tools.fv_verify import bmc_cancel, bmc_refund
@@ -32,6 +33,8 @@ class ObservationTests(unittest.TestCase):
         self.assertFalse(good["quarantined"])
         for changes, kind in ((dict(events=capture["events"][:-1]), "unobserved"),
                               (dict(dropped=1), "unobserved"), (dict(decisions=[]), "unobserved"),
+                              (dict(version=2), "model_deviation"),
+                              (dict(version=None), "unobserved"),
                               (dict(build="another"), "model_deviation"),
                               (dict(outcome="clean"), "model_deviation"),
                               (dict(decisions=capture["decisions"][::-1]), "model_deviation")):
@@ -46,6 +49,8 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(variant, dict(trace, steps=[]), capture["build"], capture)
 
+        with self.assertRaises(ValueError):
+            review(model, variant, trace, "other", dict(capture, build="other"))
         self.native_reconciliation(good, trace, capture["build"])
 
     def native_reconciliation(self, evidence, trace, build):

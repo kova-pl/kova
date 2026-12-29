@@ -31,7 +31,8 @@ def refund_capture(variant, report):
     expected = [f"expected.ledger.record(7010, {('a', 'b').index(actor) + 1}, {CODES.index(event) + 1})"
                 for actor, event in report["events"]]
     lines, sim = bmc_cancel.run_sim(source.replace("// EXPECTED", "\n    ".join(expected)))
-    return dict(build=sim["build_id"], dropped=sim["coverage"]["dropped"], decisions=sim["data"]["decisions"],
+    return dict(build=sim["build_id"], version=sim["schema_version"],
+                dropped=sim["coverage"]["dropped"], decisions=sim["data"]["decisions"],
                 events=[line[4:] for line in lines if line.startswith("OBS ")],
                 outcome="overpaid" if "RESULT overpaid" in lines else "within_limit")
 
@@ -61,11 +62,12 @@ def compare(variant, trace, build, observation=None):
     classification = "model_violation"
     if observation is not None:
         obs = observation
-        if (not build or not all(obs.get(k) for k in ("events", "build", "decisions", "outcome"))
+        if (type(build) is not str or not build or type(obs.get("version")) is not int
+                or not all(obs.get(k) for k in ("events", "build", "decisions", "outcome"))
                 or type(obs.get("dropped")) is not int or obs["dropped"] != 0
                 or len(obs["events"]) < len(events) or len(obs["decisions"]) < len(decisions)):
             classification = "unobserved"
-        elif (obs["build"] != build or obs["outcome"] != outcome
+        elif (obs["version"] != 1 or obs["build"] != build or obs["outcome"] != outcome
               or obs["events"] != events or encode(obs["decisions"]) != encode(decisions)):
             classification = "model_deviation"
         else:
@@ -78,7 +80,8 @@ def compare(variant, trace, build, observation=None):
 def review(previous, variant, trace, build, fresh):
     """Release corroborated evidence only. The original violation remains a failure."""
     current = compare(variant, trace, build, fresh)
-    if (not previous["quarantined"] or current["quarantined"]
+    if (previous["classification"] not in ("model_violation", "model_deviation", "unobserved")
+            or previous["quarantined"] is not True or current["quarantined"]
             or any(current[k] != previous[k] for k in ("case", "trace", "build"))):
         raise ValueError("review lacks matching runtime evidence")
     return dict(current, reviewed_from=previous["classification"])

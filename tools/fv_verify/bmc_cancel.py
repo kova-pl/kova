@@ -61,7 +61,8 @@ def replay(mode):
             or outcome != mode or observed != [e for e in events if e in ("claim", "cancel", "return")]):
         raise ValueError("incomplete or divergent Sim replay")
     return dict(report, outcome=outcome, unmapped=unmapped, decisions=decisions,
-                build=sim["build_id"], dropped=sim["coverage"]["dropped"], events=observed)
+                build=sim["build_id"], version=sim["schema_version"],
+                dropped=sim["coverage"]["dropped"], events=observed)
 
 
 def run_sim(source):
