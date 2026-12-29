@@ -11,6 +11,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_MULTIVERSION,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_RUNTIME, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR,
     CBPIR_FIELDF_BORROW_LARGE, CBPIR_FIELDF_BORROW_REF, CBPIR_FIELDF_SCOPED_MUT,
+    CBPIR_IF_AUX_A, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_MUST_TAIL_CALL,
+    CBPIR_TY_BYTES, CBPIR_TY_STRING, CBPIR_TY_I64, CBPIR_TY_U64,
     CBPIR_GLOBAL_VTABLE, CBPIR_OP_EXTRACT, CBPIR_OP_SPAWN_CLOSURE, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM, CBPIR_OP_ADDRESS_OF, CBPIR_OP_BLOCK, CBPIR_OP_CLOSURE,
     CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_PARAM, CBPIR_OP_PHI,
     CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR,
@@ -37,6 +39,8 @@ struct AbiScan {
     opts: AbiOptions,
     types: DomainMap[i64, String],
     names: DomainMap[String, i64],
+    callbacks: DomainVec[u32],
+    called: DomainSet[i64],
     addressed: DomainSet[i64],
     vtable: DomainSet[i64],
     raw: DomainSet[i64],
@@ -54,7 +58,16 @@ fn mismatch(symbol: String, caller: String, callee: String) -> DirectError {
 fn shape(s: AbiScan, id: u32, depth: i64) -> Result[String, DirectError] {
     if id == CBPIR_NONE { return Ok("void") }
     let key = builtin.to[i64](id)
-    if let Some(found) = s.types.get(key) { return Ok(found) }
+    // A callback can accept the struct that contains it. Encode the back
+    // edge by distance, never by a blob-local TypeId or traversal order.
+    let nesting = s.callbacks.len()
+    if nesting == 0 {
+        if let Some(found) = s.types.get(key) { return Ok(found) }
+    } else {
+        for i in 0..nesting {
+            if s.callbacks.index_get(i) == id { return Ok("callback^" + fmt_i64(nesting - i)) }
+        }
+    }
     if depth > 64 { return Err(DirectError.InvalidCbpir("recursive ABI layout")) }
     let t = s.ir.type_row(id)?
     let k = t.kind
@@ -88,11 +101,15 @@ fn shape(s: AbiScan, id: u32, depth: i64) -> Result[String, DirectError] {
             layout = layout + "*" + fmt_u64(count.bits_or_off)
         }
     } else if k == CBPIR_TY_ERRUNION || k == CBPIR_TY_FNPTR || k == CBPIR_TY_CLOSURE {
-        if k != CBPIR_TY_ERRUNION { layout = shape(s, t.first, depth + 1)? }
+        if k != CBPIR_TY_ERRUNION {
+            s.callbacks.push(id)
+            layout = shape(s, t.first, depth + 1)?
+        }
         for i in 0..builtin.to[i64](t.extra_len) {
             let child = s.ir.extra_at(builtin.to[i64](t.extra_start) + i)?
             layout = layout + "/" + shape(s, child, depth + 1)?
         }
+        if k != CBPIR_TY_ERRUNION { let _ = s.callbacks.pop() }
     }
     if layout != "" || k == CBPIR_TY_STRUCT || k == CBPIR_TY_ENUM {
         // Effect and ownership qualifiers do not change a callback pair's
@@ -102,7 +119,7 @@ fn shape(s: AbiScan, id: u32, depth: i64) -> Result[String, DirectError] {
         } else { fmt_i64(builtin.to[i64](t.flags)) + "/" + fmt_i64(builtin.to[i64](t.tag_bits)) + "/" + num(t.align) }
         repr = repr + "#" + blake3_hex(header + ":" + layout)
     }
-    let _ = s.types.insert(key, repr)
+    if nesting == 0 { let _ = s.types.insert(key, repr) }
     return Ok(repr)
 }
 
@@ -152,6 +169,14 @@ fn collect_facts(s: AbiScan) -> Result[void, DirectError] {
             let op = ir.read_u16(ir.insts_off + at * stride)
             if op == CBPIR_OP_PARAM || op == CBPIR_OP_PHI || op == CBPIR_OP_JUMP || op == CBPIR_OP_BLOCK {
                 let _ = s.raw.insert(builtin.to[i64](pod.fn_id))
+            }
+            if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
+                let call = ir.inst_row(at)?
+                let id = if (call.flags & CBPIR_IF_AUX_A) != 0 {
+                    s.names.get(ir.sym_str(call.op2)?) ?? -1
+                } else { builtin.to[i64](call.op2) }
+                let _ = s.called.insert(id)
+                continue
             }
             if op != CBPIR_OP_INVOKE && op != CBPIR_OP_SPAWN_CLOSURE && op != CBPIR_OP_FN_ADDR &&
                op != CBPIR_OP_CLOSURE && op != CBPIR_OP_ADDRESS_OF { continue }
@@ -221,7 +246,7 @@ fn check_binding(s: AbiScan, ins: CbpirInst, f: CbpirFuncDecl) -> Result[void, D
         if wrapper && i == 0 && arg == "ptr" && t.extra_len > 0 {
             let first = s.ir.extra_at(builtin.to[i64](t.extra_start))?
             let pt = s.ir.type_row(first)?
-            if pt.kind == CBPIR_TY_USIZE || pt.kind == CBPIR_TY_ISIZE { arg = shape(s, first, 0)? }
+            if c_word(s, pt.kind) { arg = shape(s, first, 0)? }
         }
         actual = actual + "/" + arg
     }
@@ -284,6 +309,21 @@ fn check_invoke(s: AbiScan, pod: CbpirPod, ins: CbpirInst) -> Result[void, Direc
     return Ok(void)
 }
 
+// Text and bytes cross the C boundary as pointers. Native runtime bindings
+// also use integer handles in the same pointer-width argument registers.
+fn c_word(s: AbiScan, kind: u8) -> bool {
+    if kind == CBPIR_TY_USIZE || kind == CBPIR_TY_ISIZE { return true }
+    return (kind == CBPIR_TY_I64 || kind == CBPIR_TY_U64) && !starts_with(s.opts.target, "wasm32")
+}
+
+fn c_shape(s: AbiScan, id: u32) -> Result[String, DirectError] {
+    if id == CBPIR_NONE { return Ok("void") }
+    let t = s.ir.type_row(id)?
+    if c_word(s, t.kind) || t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT ||
+       t.kind == CBPIR_TY_REF || t.kind == CBPIR_TY_STRING || t.kind == CBPIR_TY_BYTES { return Ok("word") }
+    return shape(s, id, 0)
+}
+
 fn signature(s: AbiScan, id: i64, f: CbpirFuncDecl, name: String, c_export: bool) -> Result[String, DirectError] {
     let opts = s.opts
     let flags = f.flags
@@ -296,7 +336,7 @@ fn signature(s: AbiScan, id: i64, f: CbpirFuncDecl, name: String, c_export: bool
     let borrow = local && !opts.export_only && !opts.package_object && f.export_sym == CBPIR_NONE &&
         (flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_IS_PUB | CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_MULTIVERSION)) == 0 &&
         f.pod_index != CBPIR_NONE && !s.raw.contains(id)
-    let mut ret = shape(s, f.ret_type, 0)?
+    let mut ret = if c { c_shape(s, f.ret_type)? } else { shape(s, f.ret_type, 0)? }
     let mut hidden = if c { "target-C" } else { "none" }
     if compact {
         ret = "compact:" + ret
@@ -316,7 +356,7 @@ fn signature(s: AbiScan, id: i64, f: CbpirFuncDecl, name: String, c_export: bool
     let mut params = ""
     for j in 0..builtin.to[i64](f.params_len) {
         let p = s.ir.field_row(builtin.to[i64](f.params_start) + j)?
-        let mut repr = shape(s, p.type_id, 0)?
+        let mut repr = if c { c_shape(s, p.type_id)? } else { shape(s, p.type_id, 0)? }
         if !c {
             let t = s.ir.type_row(p.type_id)?
             let layout = s.ir.type_layout(p.type_id)?
@@ -338,12 +378,14 @@ fn signature(s: AbiScan, id: i64, f: CbpirFuncDecl, name: String, c_export: bool
         params = params + "/" + repr
     }
     let cc = if c { "C" } else { "kova" }
+    // MAY_SUSPEND is inferred independently in imports. The ordinary symbol
+    // still returns normally. Its stackless entries have separate link names.
     let protocol = if sl {
         if ends_with(name, "$sl_resume") { "resume" }
         else if ends_with(name, "$sl_destroy") { "destroy" }
         else if ends_with(name, "$sl_raw_init") { "ctx+args+out" }
         else { "env+ctx+args+out" }
-    } else if (flags & CBPIR_FN_MAY_SUSPEND) != 0 { "suspend" } else { "sync" }
+    } else { "sync" }
     return Ok(opts.target + " cc=" + cc + " ret=" + ret + " params=" + params + " hidden=" + hidden + " callback=" + protocol)
 }
 
@@ -363,7 +405,8 @@ fn internal_linkage(s: AbiScan, f: CbpirFuncDecl, name: String) -> bool {
     // The raw cursor retains the wire shared-mono bit in the effect mask.
     if (f.effect_mask >> 63) != 0 || !cgu_is_prunable_local(f.flags, f.export_sym, name) { return false }
     return !s.names.contains(name + "$sl_init") && !s.names.contains(name + "$sl_vinit") &&
-        !s.names.contains(name + "$sl_sync_thunk") && !s.names.contains(name + "$sl_raw_init")
+        !s.names.contains(name + "$sl_sync_thunk") && !s.names.contains(name + "$sl_raw_init") &&
+        !s.names.contains(name + "$sl_resume") && !s.names.contains(name + "$sl_destroy")
 }
 
 fn verify(s: AbiScan, table: DomainMap[String, String]) -> Result[void, DirectError] {
@@ -379,7 +422,12 @@ fn verify(s: AbiScan, table: DomainMap[String, String]) -> Result[void, DirectEr
         let link = link_name(s.ir, f)?
         let fp = signature(s, i, f, name, false)?
         record(local, link, fp)?
-        if !internal_linkage(s, f, name) { record(table, link, fp)? }
+        // An imported package contributes its entire public interface, even
+        // for methods with no reference in this object. Only actual Kova
+        // imports cross the link. Explicit C declarations always participate.
+        let unused_import = (f.flags & (CBPIR_FN_IMPORTED | CBPIR_FN_EXTERN)) == CBPIR_FN_IMPORTED &&
+            !s.called.contains(i) && !s.addressed.contains(i)
+        if !unused_import && !internal_linkage(s, f, name) { record(table, link, fp)? }
         if f.export_sym != CBPIR_NONE {
             let alias = s.ir.sym_str(f.export_sym)?
             let exported = signature(s, i, f, name, true)?
@@ -397,10 +445,13 @@ pub fn abi_consistency_gate(table: DomainMap[String, String], base: i64, size: i
     let s = AbiScan {
         ir: ir, opts: opts, types: DomainMap[i64, String].with_capacity(ir.type_count + 1),
         names: DomainMap[String, i64].with_capacity(ir.func_count * 2 + 1),
+        callbacks: DomainVec[u32].new(), called: DomainSet[i64].new(),
         addressed: DomainSet[i64].new(), vtable: DomainSet[i64].new(), raw: DomainSet[i64].new()
     }
     defer s.types.drop()
     defer s.names.drop()
+    defer s.callbacks.drop()
+    defer s.called.drop()
     defer s.addressed.drop()
     defer s.vtable.drop()
     defer s.raw.drop()
