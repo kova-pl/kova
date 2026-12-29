@@ -3575,9 +3575,13 @@ fn local_borrow_can_escape_return(hir: TypedHir, bs: BorrowState, start_lid: Loc
             (!ult.is_unique && hir_type_contains_any_slice_depth(hir, ult.type_id, 0) &&
              !hir_type_contains_array_depth(hir, ult.type_id, 0))
         let is_self_param = str_eq(hir.pool.sym_text(ult.name_sym), "self")
+        // A borrowed aggregate can forward an arena reference held in a
+        // field. Inline arrays still belong to the parameter snapshot.
+        let ref_carrier = !ult.is_unique && type_contains_borrow(hir, ult.type_id, 0) &&
+            !hir_type_contains_array_depth(hir, ult.type_id, 0)
         let param_ok = is_handle_param ||
             (is_borrowed_param && utk != HIR_TY_STRING &&
-                (ult.is_mut || ult.is_unique || utk == HIR_TY_PARAM || utk == HIR_TY_DYN ||
+                (ref_carrier || ult.is_mut || ult.is_unique || utk == HIR_TY_PARAM || utk == HIR_TY_DYN ||
                  (is_self_param && !hir_type_contains_array_depth(hir, ult.type_id, 0))))
         if !param_ok { return false }
     }
@@ -3618,6 +3622,13 @@ fn check_return_borrow_escape(hir: TypedHir, bs: BorrowState, val_e: ExprId, spa
     let mut i: i64 = 0
     while i < owners.len() {
         let owner = owners.index_get(i)
+        // For a mixed aggregate, distinguish h.view[..] from h.array[..].
+        if val_e != HIR_NONE && owner != BORROW_TEMP_OWNER && owner != UNBOUND_TEXT_OWNER &&
+           is_borrowed_param_slice_return(hir, bs.body_id, owner) {
+            let value = hir.exprs.index_get(hir_i64(val_e))
+            if value.kind == HIR_EXPR_INDEX && (value.flags & HIR_EFLAG_SUBSLICE) != 0 &&
+               place_crosses_slice_storage(hir, val_e) && peel_place_root_local(hir, val_e) == owner { i += 1; continue }
+        }
         if !local_borrow_can_escape_return(hir, bs, owner) {
             if owner == BORROW_TEMP_OWNER || hir_i64(owner) >= hir.locals.len() {
                 hir.diags.error("E0712", span,
