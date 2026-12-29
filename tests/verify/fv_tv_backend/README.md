@@ -21,10 +21,11 @@ compiler error, unsupported probe instruction or solver timeout fails the test.
   substitutes an arbitrary double-width product for matching terms on both
   sides of checked and saturating operations. This proves the overflow and
   payload logic for every product, including the full 256-bit intermediate.
-* The bridge emits range metadata on the four-way enum and three-way
-  `Option[bool]` tags. Plain booleans are i1. The slice length uses an
-  assumption following the bounds check. The suite also tests the interval
-  checker separately on the plain boolean and nonnegative length domains.
+* Parameterized probes reach all four enum tags and all three `Option[bool]`
+  tags. Range proofs use each annotated load's value and path condition.
+  Mutant witnesses replay through the emitted probes. Separate interval tests
+  cover the full tag, plain boolean and nonnegative length domains.
+  Plain booleans are i1. The slice length uses an assumption after the bounds check.
   Flag and assumption checks use only preceding path conditions. The fixed
   four-iteration loop executes through its exit on both branch arms.
 * Lifetime proofs cover marked, directly addressed stack slots. They consider
@@ -40,7 +41,7 @@ compiler error, unsupported probe instruction or solver timeout fails the test.
 * Native execution checks the same generated source with LLVM and direct.
   Nonzero exit codes identify individual failed checks. ARM64 adds checked,
   saturating, narrowing and wide arithmetic cases beyond the common vectors.
-  The 11 injected faults must each yield a concrete, replayable Z3 model.
+  Each semantic mutant must yield a concrete, replayable Z3 model.
 
 These checks cover the selected functions and instruction shapes. They do
 not establish equivalence for arbitrary LLVM programs or all optimization

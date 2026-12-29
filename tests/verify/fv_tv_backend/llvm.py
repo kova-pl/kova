@@ -82,6 +82,15 @@ def operand(token, ty, env):
         return env[token]
     if ty == "ptr":
         return token  # opaque, never dereferenced by the slice probe
+    if ty == "%enum.Color":
+        # The payloadless enum has only one nonempty field, its i8 tag.
+        if token == "zeroinitializer":
+            return z.BitVecVal(0, 8)
+        tag = re.fullmatch(r"\{ i8 (\d+), \[0 x i8\] zeroinitializer, "
+                           r"\[0 x <8 x i8>\] zeroinitializer \}", token)
+        if not tag:
+            raise ValueError(token)
+        return z.BitVecVal(int(tag[1]), 8)
     if token == "zeroinitializer":
         return tuple(operand("0", t, env) for t in ty[2:-2].split(", "))
     if token.startswith("{ "):
@@ -117,6 +126,8 @@ def evaluate(inst, env, predecessor, path):
         return typed(arg, env)[int(index)]
     if op == "insertvalue":
         arg, item, index = rest.rsplit(", ", 2)
+        if arg == "%enum.Color zeroinitializer" and index == "0":
+            return typed(item, env)
         pair = list(typed(arg, env))
         pair[int(index)] = typed(item, env)
         return tuple(pair)
@@ -158,6 +169,14 @@ class Exit:
     value: object  # None denotes an explicit trap
 
 
+@dataclass
+class RangeLoad:
+    dst: str
+    ref: str
+    path: z.BoolRef
+    value: z.BitVecRef
+
+
 def parse_blocks(body):
     blocks = {}
     for line in body.splitlines():
@@ -176,7 +195,7 @@ TRAP = re.compile(r"call void @(?:llvm\.trap\(\)|keel_trap(?:\(|_with_kind\(i32 
                   r"ptr (?:[@%][\w.]+|null)\))")
 
 
-def execute(function, inputs):
+def execute(function, inputs, *, range_loads=None):
     args, body = function
     env = dict(zip(re.findall(r"%[\w.]+", args), inputs, strict=True))
     blocks = parse_blocks(body)
@@ -228,6 +247,11 @@ def execute(function, inputs):
                 raise ValueError("unexplained unreachable")
             else:
                 env[dst] = evaluate(inst, env, pred, path)
+                if range_loads is not None and inst.startswith("load ") and "!range " in inst:
+                    match = re.fullmatch(r"load i8, .*, !range !(\d+)", inst)
+                    if not match or env[dst].size() != 8:
+                        raise ValueError(inst)
+                    range_loads.append(RangeLoad(dst, match[1], path, env[dst]))
         else:
             raise ValueError(f"unterminated block {label}")
     for site, paths in obligations.items():
@@ -238,9 +262,9 @@ def execute(function, inputs):
             raise AssertionError(f"unwitnessed precondition site: {site}")
 
 
-def refine(function, probe):
+def refine(function, probe, *, range_loads=None):
     name, _, inputs, expected, valid = probe
-    exits = list(execute(function, inputs))
+    exits = list(execute(function, inputs, range_loads=range_loads))
     prove(name + " coverage", z.Not(z.Or(*(e.path for e in exits))))
     for e in exits:
         if e.value is None:

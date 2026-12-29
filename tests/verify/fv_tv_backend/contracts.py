@@ -8,32 +8,43 @@ import z3 as z
 from . import llvm
 
 
+def in_interval(value, low, high):
+    """Half-open, potentially wrapping LLVM range."""
+    return z.ULT(value - low, (high - low) % (1 << value.size()))
+
+
 def check_interval(bits, low, high, count):
-    """Half-open, potentially wrapping LLVM range vs the full source domain."""
+    """Standalone specification check over the full source domain."""
     value = z.BitVec("source_tag", bits)
     if not 0 < count <= 1 << bits:
         raise ValueError("source domain does not fit tag")
     reachable = z.ULT(z.ZeroExt(1, value), count)
-    inside = z.ULT(value - low, (high - low) % (1 << bits))
-    llvm.prove("!range", z.And(reachable, z.Not(inside)))
+    llvm.prove("!range", z.And(reachable, z.Not(in_interval(value, low, high))))
 
 
 def check_ranges(ir):
-    # The bridge attaches range to a tag load after a known store. Check
-    # every legal tag, even tags other than the constant in this fixture.
-    domains = {"color": 4, "truth": 3}  # Option[bool] includes None = 2.
-    bit = z.BitVec("source_bool", 1)
-    llvm.refine(llvm.functions(ir)["truth"],
-                ("truth", None, (bit == 1,), z.ZeroExt(7, bit), True))
-    seen = []
-    for name, (_, body) in llvm.functions(ir).items():
-        for width, ref in re.findall(r"load i(\d+), .*?!range !(\d+)", body):
-            match = re.search(rf"^!{ref} = !\{{i{width} (-?\d+), i{width} (-?\d+)\}}$", ir, re.M)
+    functions = llvm.functions(ir)
+    selector = z.BitVec("selector", 8)
+    bit, present = z.BitVecs("source_bool present", 1)
+    probes = (
+        ("color", (selector,), z.If(z.ULT(selector, 4), selector, 0)),
+        ("truth", (bit == 1, present == 1), z.If(present == 1, z.ZeroExt(7, bit), 2)),
+    )
+    seen = set()
+    for name, inputs, expected in probes:
+        loads = []
+        llvm.refine(functions[name], (name, None, inputs, expected, True), range_loads=loads)
+        # Every input must reach an annotated load of its source-level tag.
+        llvm.prove(name + " range coverage", z.Not(z.Or(*(load.path for load in loads))))
+        for load in loads:
+            match = re.search(rf"^!{load.ref} = !\{{i8 (-?\d+), i8 (-?\d+)\}}$", ir, re.M)
             if not match:
-                raise ValueError(f"missing or unsupported !range !{ref}")
-            check_interval(int(width), *map(int, match.groups()), domains[name])
-            seen.append(name)
-    if set(seen) != domains.keys() or len(seen) != ir.count("!range "):
+                raise ValueError(f"missing or unsupported !range !{load.ref}")
+            llvm.prove(name + " tag", z.And(load.path, load.value != expected))
+            inside = in_interval(load.value, *map(int, match.groups()))
+            llvm.prove(f"{name} {load.dst} !range !{load.ref}", z.And(load.path, z.Not(inside)))
+            seen.add((name, load.dst))
+    if len(seen) != ir.count("!range "):
         raise AssertionError(f"missing or uncovered ranges: {seen}")
 
 

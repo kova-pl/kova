@@ -113,8 +113,18 @@ class ContractTests(MutantChecks):
 
     def test_range(self):
         contracts.check_ranges(self.ir)
+        # A range local to the Some arm need not include None.
+        narrower = self.mutate(self.ir, r'(load i8, ptr %"some\$\w+", align 1, !range )!\d+',
+                               r'\1!999')
+        contracts.check_ranges(narrower + "\n!999 = !{i8 0, i8 2}\n")
+
+    def test_interval_domains(self):
+        for count in (3, 4):
+            contracts.check_interval(8, 0, count, count)
         contracts.check_interval(8, 0, 2, 2)  # plain bool, emitted as i1
         contracts.check_interval(64, 0, 1 << 63, 1 << 63)  # nonnegative lengths
+        model = self.witness(contracts.check_interval, 8, 0, 1, 2)
+        self.assertEqual(model["source_tag"], 1)
 
     def test_no_overflow_and_assumptions(self):
         contracts.check_arithmetic(self.ir)
@@ -131,13 +141,21 @@ class ContractTests(MutantChecks):
         self.assertRegex(functions["branch"][1], r"for\.body\.[^:]+:[^:]+@llvm.lifetime.start")
 
     def test_range_mutants(self):
-        for count in (3, 4):
-            with self.subTest(count=count):
+        for name, count in (("truth", 3), ("color", 4)):
+            with self.subTest(name=name):
                 mutant = self.mutate(self.ir, f"i8 0, i8 {count}", f"i8 0, i8 {count - 1}")
                 model = self.witness(contracts.check_ranges, mutant)
-                self.assertEqual(model["source_tag"], count - 1)
-        model = self.witness(contracts.check_interval, 8, 0, 1, 2)
-        self.assertEqual(model["source_tag"], 1)
+                if name == "truth":
+                    self.assertEqual(model["present"], 0)
+                    # None ignores the payload bit.
+                    inputs = (z.BoolVal(False), z.BoolVal(model["present"] == 1))
+                else:
+                    self.assertEqual(model["selector"], 3)
+                    inputs = (z.BitVecVal(model["selector"], 8),)
+                loads = []
+                list(llvm.execute(llvm.functions(mutant)[name], inputs, range_loads=loads))
+                self.assertEqual(len(loads), 1)
+                self.assertEqual(z.simplify(loads[0].value).as_long(), count - 1)
 
     def test_precondition_mutants(self):
         mutant = self.mutate(self.ir, r"add i64 (%\w+), 1\n", r"add nsw i64 \1, 1\n")
