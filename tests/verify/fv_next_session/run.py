@@ -86,6 +86,33 @@ fn positive(x: i32) -> i32 { return x }
                 r = self.verify(src, code=code)
                 self.assertEqual(r["function_cache_hits"] + r["vc_cache_hits"], 0)
 
+    def test_publication(self):
+        src = """
+@requires(x < 100)
+@ensures(result > x)
+fn bump(x: i32) -> i32 { return x + 1 }
+"""
+        path = self.root / "facts.json"
+        receipt = self.root / "receipt.json"
+        args = ["--emit-facts", str(path), "--emit-receipt", str(receipt)]
+        report = self.verify(src, *args)
+        original = path.read_bytes()
+        item = json.loads(original)["functions"][0]["facts"][0]
+        self.assertEqual(item["bit_width"], 32)
+        self.assertEqual(len(item["site_key"]), 64)
+        self.assertEqual(len(item["vc_key"]), 64)
+        self.assertEqual(json.loads(receipt.read_bytes())["verified_fact_digest"],
+                         report["verified_fact_digest"])
+        warm = self.verify(src, *args)
+        self.assertEqual(warm["function_cache_hits"], 1)
+        self.assertEqual(warm["results"][-1]["line"], report["results"][-1]["line"])
+        self.assertEqual(original, path.read_bytes())
+        self.verify(src, *args, "--revoke-rule-version", report["verifier_version"])
+        self.assertEqual(json.loads(path.read_bytes())["functions"], [])
+        bad = self.verify(src.replace("x < 100", "x < 0 && x > 1"), *args, code=10)
+        self.assertIn("contradictory_premise", str(bad["results"]))
+        self.assertEqual(json.loads(path.read_bytes())["functions"], [])
+
     def test_deadline(self):
         self.install("""case "$(cat)" in
   *product*) sleep 0.09; echo unknown ;;

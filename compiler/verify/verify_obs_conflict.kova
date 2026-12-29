@@ -31,7 +31,7 @@ package stage1.verify.verify_obs_conflict
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.verify_receipt.{
-    FrameworkEvidence,
+    projected_fact_digest, FrameworkEvidence,
     VERIFY_RECEIPT_SCHEMA,
     receipt_sort_dedup,
     verify_compute_master_invalidation,
@@ -99,6 +99,11 @@ impl KobsHeaderSummary {
 // ── Core Domain Structures ────────────────────────────────────────────────────
 
 pub struct EmbeddedPcoFact {
+    pub site_key: String = "",
+    pub vc_key: String = "",
+    pub target_id: String = "",
+    pub bit_width: i64 = 0,
+    pub signedness: bool = false,
     pub fact: String,
     pub vc_goal: String,
     pub file: String,
@@ -808,7 +813,7 @@ fn conflict_fact_is_mode_a_proved(f: ProofFactRecord) -> bool {
     if ev != "proof" { return false }
     if f.status != "active" || !f.strong_guarantee_allowed { return false }
     if f.trusted_premise_count > 0 || f.builtin_assume_count > 0 { return false }
-    if f.proof_mode == "bounded" || f.proof_mode == "mode_b" { return false }
+    if f.proof_mode != "exact" && f.proof_mode != "inductive" { return false }
     return true
 }
 
@@ -1131,6 +1136,11 @@ fn parse_embedded_pco_fact(cursor: JsonCursor) -> Result[EmbeddedPcoFact, String
         else if k == "file" { item.file = read_opt_string(cursor, "pco_fact.file")? }
         else if k == "line" { item.line = cursor.read_i64() catch err { return Err("pco_fact.line: " + conflict_json_err_str(err)) } }
         else if k == "col" { item.col = cursor.read_i64() catch err { return Err("pco_fact.col: " + conflict_json_err_str(err)) } }
+        else if k == "site_key" { item.site_key = read_opt_string(cursor, "pco_fact.site_key")? }
+        else if k == "vc_key" { item.vc_key = read_opt_string(cursor, "pco_fact.vc_key")? }
+        else if k == "target_id" { item.target_id = read_opt_string(cursor, "pco_fact.target_id")? }
+        else if k == "bit_width" { item.bit_width = cursor.read_i64() catch { return Err("bad bit width") } }
+        else if k == "signed" { item.signedness = cursor.read_bool() catch { return Err("bad signedness") } }
         else if k == "expr_fingerprint" { item.expr_fingerprint = read_opt_string(cursor, "pco_fact.expr_fingerprint")? }
         else { cursor.skip_value() catch err { return Err("pco_fact." + k + ": " + conflict_json_err_str(err)) } }
     }
@@ -1409,8 +1419,8 @@ pub fn conflict_seed_from_verify_artifacts(
     platform: String,
 ) -> Result[ConflictLedger, String] {
     let ledger = ConflictLedger.new()
-    let mut rec_verdict = "PROVED"
-    let mut rec_status = "proved"
+    let mut rec_verdict = "UNKNOWN"
+    let mut rec_status = "unknown"
     let mut rec_digest = ""
     let mut rec_inv = ""
     let mut rec_tp: i64 = 0
@@ -1436,6 +1446,18 @@ pub fn conflict_seed_from_verify_artifacts(
         if !verify_receipt_digest_integrity(r) {
             ledger.destroy()
             return Err("--receipt failed receipt_digest / invalidation_digest integrity verification")
+        }
+        if facts_json != "" {
+            let parsed_receipt = verify_parse_receipt_json(r.raw_receipt_json) catch {
+                ledger.destroy()
+                return Err("cannot bind --facts to a verification receipt")
+            }
+            defer parsed_receipt.destroy()
+            if parsed_receipt.verified_fact_digest == "" ||
+                parsed_receipt.verified_fact_digest != projected_fact_digest(facts_json) {
+                ledger.destroy()
+                return Err("--facts do not match verified_fact_digest in --receipt")
+            }
         }
         rec_verdict = conflict_canonical_verdict(r.verdict)
         rec_status = conflict_verdict_slug(rec_verdict)
@@ -3141,6 +3163,13 @@ fn write_fact_object(mut jb: JsonBuilder, f: ProofFactRecord) -> void {
         jb.field_str("file", pf.file)
         jb.field_i64("line", pf.line)
         jb.field_i64("col", pf.col)
+        if pf.site_key != "" {
+            jb.field_str("site_key", pf.site_key)
+            jb.field_str("vc_key", pf.vc_key)
+            jb.field_str("target_id", pf.target_id)
+            jb.field_i64("bit_width", pf.bit_width)
+            jb.field_bool("signed", pf.signedness)
+        }
         jb.field_str("expr_fingerprint", pf.expr_fingerprint)
         jb.end_object()
     }
@@ -3266,6 +3295,13 @@ pub fn conflict_format_effective_facts_json(ledger: ConflictLedger) -> String {
             jb.field_str("file", pf.file)
             jb.field_i64("line", pf.line)
             jb.field_i64("col", pf.col)
+            if pf.site_key != "" {
+                jb.field_str("site_key", pf.site_key)
+                jb.field_str("vc_key", pf.vc_key)
+                jb.field_str("target_id", pf.target_id)
+                jb.field_i64("bit_width", pf.bit_width)
+                jb.field_bool("signed", pf.signedness)
+            }
             jb.field_str("expr_fingerprint", pf.expr_fingerprint)
             jb.end_object()
         }

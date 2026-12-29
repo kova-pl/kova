@@ -2,7 +2,7 @@
 package stage1.verify.proof_session
 
 import stage1.verify_cache.{read_proved, publish_proved}
-import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
 import stage1.kova_hir_pool.{hir_i64, hir_u32}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
@@ -237,4 +237,79 @@ pub fn verify_vc(session: ProofSession, context: FunctionKey, goal: VerifyVcGoal
         let _ = publish_proved(session.root, key, expected)
     }
     return (result, false)
+}
+
+// An operation is identified within its function by the typed HIR order,
+// operand nodes and the canonical path condition. Spans only join a goal to
+// its producer. Ambiguous or synthetic operations carry no rewrite authority.
+fn operation_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal) -> Option[SiteKey] {
+    let kind = if goal.pco_fact_kind == "proved_no_overflow" { FactKind.NoOverflow }
+        else if goal.pco_fact_kind == "proved_in_bounds" { FactKind.InBounds }
+        else if goal.pco_fact_kind == "proved_nonzero_div" { FactKind.NonZeroDiv }
+        else { return None }
+    let mut ordinal: i64 = 0
+    let mut first: i64 = -1
+    let mut position: i64 = -1
+    let mut selected: Option[SiteKey] = None
+    for e in hir.exprs {
+        position += 1
+        if e.span.file_id != f.span.file_id || e.span.tok_start < f.span.tok_start ||
+            e.span.tok_end > f.span.tok_end { continue }
+        if first < 0 { first = position }
+        ordinal += 1
+        if e.span.file_id != goal.span.file_id || e.span.tok_start != goal.span.tok_start ||
+            e.span.tok_end != goal.span.tok_end { continue }
+        let mut tid = e.type_id
+        let mut operands = ""
+        let a = hir_i64(e.data0) - first
+        let b = hir_i64(e.data1) - first
+        let c = hir_i64(e.data2) - first
+        if e.kind == HIR_EXPR_INDEX && kind == FactKind.InBounds && hir_i64(e.data1) < hir.exprs.len() {
+            tid = hir.exprs.index_get(hir_i64(e.data1)).type_id
+            operands = f"index:{a}:{b}"
+        } else if e.kind == HIR_EXPR_BINARY && kind != FactKind.InBounds {
+            operands = f"binary:{e.data0}:{b}:{c}"
+        } else if e.kind == HIR_EXPR_UNARY && goal.goal_name == "overflow_neg" {
+            operands = f"unary:{e.data0}:{b}"
+        } else { continue }
+        if selected.is_some() { return None }
+        let ty = smt_type_from_hir(hir, tid)
+        selected = Some(SiteKey { function_key: key, operation_id: f"hir:{ordinal}",
+            operation_kind: goal.goal_name, fact_kind: Some(kind), operand_identity: operands,
+            type_identity: hir.pool.canonical_type_key(tid), bit_width: ty.bits, signedness: ty.signed,
+            control_flow_context: blake3_hex(goal.semantic_smt) })
+    }
+    return selected
+}
+
+pub struct FunctionProof {
+    pub key: FunctionKey,
+    pub deps: String,
+    pub complete: bool,
+    pub mode_a: bool,
+    pub premises_consistent: bool,
+    pub revoked: bool,
+}
+
+// Applicability here is scoped to the verified entry. Consumers must recheck
+// their own entry conditions and reconstruct the site before using a fact.
+pub fn publish_facts(mut table: VerifiedFactTable, proof: FunctionProof, session: ProofSession,
+                     hir: TypedHir, f: HirFunc, goal: VerifyVcGoal, elapsed_ms: i64) -> Option[VerifiedFactV1] {
+    if !proof.complete || !proof.mode_a || !proof.premises_consistent { return None }
+    let site = operation_site(hir, f, proof.key, goal) ?? { return None }
+    let descriptor = VcDescriptorV1.new(goal.goal_name, site, goal.kind, goal.semantic_smt,
+        Vec[String].new(), Vec[String].new(), "smt.v1", session.policy, session.timeout_ms)
+    let fact = VerifiedFactV1.from_vc(descriptor, true) ?? { return None }
+    let outcome = ProofOutcomeV1 { vc_key: descriptor.vc_key, verdict: Verdict.Proved,
+        proof_kind: if goal.proof_mode == "exact" { ProofKind.Exact }
+            else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded },
+        coverage: Coverage.Complete, trust_mode: TrustMode.ModeA, solver_id: session.solver,
+        elapsed_ms: elapsed_ms, witness_summary: "", dep_digest: proof.deps }
+    if !table.insert(fact) { return None }
+    if proof.revoked { let _ = table.revoke(site) }
+    if !check_published(table, outcome, site, session.target, true, proof.premises_consistent).eligible {
+        return None
+    }
+    if let Some(view) = table.lookup(site) { return Some(view[0]) }
+    return None
 }
