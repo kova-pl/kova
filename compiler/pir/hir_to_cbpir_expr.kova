@@ -25,7 +25,7 @@ import stage1.kova_hir_model.{
     hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
-    HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
+    HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_SCOPED, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_ARRAY, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_FNPTR, HIR_TY_OPT, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_RES, HIR_TY_STRUCT, HIR_TY_TUPLE,
     TypeId, hir_fmt_i64, hir_fmt_u32, hir_i64,
 }
@@ -2113,6 +2113,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             }
             // Check atomic intrinsics by callee name before generic call lowering.
             let mut handled_atomic = handled_contract_prim
+            let mut call_target = e.data0
             if !handled_atomic && e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len() {
                 let cname = ctx.hir.pool.sym_text(ctx.hir.funcs.index_get(hir_i64(e.data0)).name_sym)
                 if cname == "spawn" && alen == 2 && e.kind == HIR_EXPR_METHOD_CALL {
@@ -2124,6 +2125,15 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     if body.kind == HIR_EXPR_LOCAL && (body.flags & HIR_EFLAG_MOVE) != 0 {
                         let loc = ctx.hir.locals.index_get(hir_i64(body.data0))
                         if !loc.is_mut { closure = loc.closure_id }
+                    }
+                    if closure == HIR_NONE && link == "kova_fn_std_task__TaskScope.spawn" {
+                        // Only an owned pair can be forwarded without a capture layout.
+                        // Keep ordinary argument staging and its move guards below.
+                        if (ctx.hir.pool.type_row(body.type_id).tag_bits & HIR_FN_KIND_SCOPED) != 0 {
+                            return Err("cannot spawn an erased scoped callback without a capture layout")
+                        }
+                        call_target = ctx.hir.find_method_on_type(f.owner_type_id, "__spawn_owned")
+                        if call_target == HIR_NONE { return Err("missing std.task owned admission helper") }
                     }
                     if closure != HIR_NONE && (link == "kova_fn_std_task__TaskMgr.spawn" || link == "kova_fn_std_task__TaskScope.spawn" || link == "kova_fn_std_task__LimitMgr.spawn") {
                         let helper = ctx.hir.find_method_on_type(f.owner_type_id, "__spawn_stackless")
@@ -2208,8 +2218,8 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 }
             }
             if !handled_atomic {
-                let has_callee = e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.fn_map.len()
-                let cb_callee = if has_callee { ctx.fn_map.index_get(hir_i64(e.data0)) } else { CBPIR_NONE }
+                let has_callee = call_target != HIR_NONE && hir_i64(call_target) < ctx.fn_map.len()
+                let cb_callee = if has_callee { ctx.fn_map.index_get(hir_i64(call_target)) } else { CBPIR_NONE }
                 let arg_vals = DomainVec[u32].with_capacity(alen + 1)
                 defer arg_vals.drop()
                 let guarded = has_callee && alen > 1 && h2c_call_needs_guard(ctx, e, astart, alen)
@@ -2230,7 +2240,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     let mut param_scoped_mut = false
                     let mut mut_receiver = false
                     if has_callee {
-                        let cfn = ctx.hir.funcs.index_get(hir_i64(e.data0))
+                        let cfn = ctx.hir.funcs.index_get(hir_i64(call_target))
                         if ai < hir_i64(cfn.param_len) {
                             let pm = ctx.hir.params.index_get(hir_i64(cfn.param_start) + ai)
                             owns = pm.is_move

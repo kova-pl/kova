@@ -71,6 +71,10 @@ class StacklessSpawn(unittest.TestCase):
         for i in (2, 4, 6, 7):
             self.assertLess(lines.index(f"drop {i}"), lines.index(f"rejected {i}"))
 
+    def test_forwarded_scope_body_can_park(self):
+        log = self.kova("run", HERE / "forward/main.kova")
+        self.assertEqual(log.splitlines().count("resumed"), 1)
+
     def test_http_peer(self):
         llvm, _ = self.ir(HERE / "http/main.kova")
         self.assertRegex(llvm, r"define .*http_admit_peers_fd.*\$sl_resume")
