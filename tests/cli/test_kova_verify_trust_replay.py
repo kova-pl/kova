@@ -187,7 +187,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
     def _build_mock_solver(cls) -> Path:
         src = cls.tmp_dir / "mock_solver.kova"
         out_bin = cls.tmp_dir / f"mock_solver{EXE_SUFFIX}"
-        src.write_text(MOCK_SOLVER_SOURCE, encoding="utf-8")
+        src.write_text(MOCK_SOLVER_SOURCE, encoding="utf-8", newline="\n")
         env = os.environ.copy()
         env["KOVA_SOURCE_ROOT"] = str(ROOT)
         env["KOVA_STD_DIR"] = str(ROOT / "std")
@@ -268,7 +268,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 "@requires(x >= 0 && x <= 10)\n"
                 "@ensures(res => res == x + 1)\n"
                 "pub fn use_none(x: i64) -> i64 { return x + 1 }\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
             receipt_path = tdir / "axiom_usage.receipt.json"
             solver = self.z3 or str(self.mock_solver)
@@ -320,6 +320,9 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             shutil.copytree(ROOT / "std/contracts", custom_std / "contracts")
             axioms_copy = custom_std / "contracts/axioms.kova"
 
+            # Replay a Windows checkout against LF edits, even on Unix.
+            axioms_copy.write_bytes(axioms_copy.read_text(encoding="utf-8").replace("\n", "\r\n").encode("utf-8"))
+
             p = tdir / "dep_targets.kova"
             p.write_text(
                 "package dep_targets\n"
@@ -330,7 +333,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 "@requires(n > 0)\n"
                 "@ensures(res => res == n - 1 && axiom_decreases_step(n, res))\n"
                 "pub fn target_rank(n: i64) -> i64 { return n - 1 }\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
             rec_path = tdir / "dep.receipt.json"
             solver = self.z3 or str(self.mock_solver)
@@ -346,7 +349,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             stripped_path = tdir / "stripped_axioms.receipt.json"
             stripped_doc = json.loads(rec_path.read_text(encoding="utf-8"))
             stripped_doc["tcb"]["used_axioms"] = []
-            stripped_path.write_text(json.dumps(stripped_doc), encoding="utf-8")
+            stripped_path.write_text(json.dumps(stripped_doc), encoding="utf-8", newline="\n")
             r_stripped = self.run_kova(
                 ["verify", "--json", "--solver", solver, "--check-receipt", str(stripped_path), str(p)],
                 env_override=env_std,
@@ -472,7 +475,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 "}\n\n"
                 "@ensures(res => res >= 1)\n"
                 "pub fn case_d_caller_assume(x: i64) -> i64 { return leaf_assume(x) }\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
 
             # Case (a): Mode A (`proved`, zero trusted premises, eligible for Mode A PCO facts).
@@ -616,7 +619,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 "@requires(x >= 0 && x <= 100)\n"
                 "@ensures(res => res == x + 1)\n"
                 "pub fn inc_safe(x: i64) -> i64 { return x + 1 }\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
 
             # 1. Mock solver: `timeout` -> TIMEOUT (exit 10), raw_verdict="timeout", solver_version preserved.
@@ -657,7 +660,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     "@requires(a > 1000000 && b > 1000000 && a < 2000000000 && b < 2000000000)\n"
                     "@ensures(res => res != 1311768467463790321)\n"
                     "pub fn hard_mul(a: u64, b: u64) -> u64 { return a * b }\n",
-                    encoding="utf-8",
+                    encoding="utf-8", newline="\n",
                 )
                 r_z3_rl = self.run_kova(["verify", "--json", "--solver", self.z3, "--rlimit", "50", str(p_hard)])
                 self.assertEqual(r_z3_rl.returncode, 10, f"stdout={r_z3_rl.stdout}\nstderr={r_z3_rl.stderr}")
@@ -723,7 +726,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 "@requires(x >= 0 && x <= 100)\n"
                 "@ensures(res => res == x + 1)\n"
                 "pub fn safe_inc(x: i64) -> i64 { return x + 1 }\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
 
             # 1. Real Z3 counterexample + source location mapping + runtime replay CONFIRMED!
@@ -860,7 +863,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 "@requires(x >= 0 && x <= 100)\n"
                 "@ensures(res => res == x + 1)\n"
                 "pub fn inc_only(x: i64) -> i64 { return x + 1 }\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
             smt_inj = tdir / "smt_inj"
             r_em = self.run_kova(["verify", "--emit-only", "--emit-smt", str(smt_inj), str(p_inj)])
@@ -919,7 +922,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
 
             # Blocker #2: Uncompilable replay harness (missing sibling import in replay tmpdir) -> `replay_error`, NEVER `confirmed`!
             p_dep = tdir / "sib_mod.kova"
-            p_dep.write_text("package sib_mod\npub const K: i64 = 7\n", encoding="utf-8")
+            p_dep.write_text("package sib_mod\npub const K: i64 = 7\n", encoding="utf-8", newline="\n")
             p_uses_dep = tdir / "uses_sib.kova"
             p_uses_dep.write_text(
                 "package uses_sib\n"
@@ -927,7 +930,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 "@requires(x >= 0 && x <= 10)\n"
                 "@ensures(res => res == x + 1)\n"
                 "pub fn bad_with_dep(x: i64) -> i64 { return x + K }\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
             if self.z3:
                 r_uncomp = self.run_kova([
@@ -958,7 +961,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     "pub fn hit_tuple_ret(x: i64) -> (i64, i64) { return (x, x) }\n\n"
                     "@ensures(res => res == 1)\n"
                     "pub fn main() -> i64 { return 0 }\n",
-                    encoding="utf-8",
+                    encoding="utf-8", newline="\n",
                 )
                 for fn_name in ("hit_i32_min", "hit_i8_min", "hit_tuple_ret", "main"):
                     with self.subTest(edge_fn=fn_name):
@@ -991,7 +994,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     "@ensures(res => res >= 0)\n"
                     "@ensures(res => GhostSet[i64].empty().contains(res))\n"
                     "pub fn ghost_ensures_fail(x: i64) -> i64 { return x }\n",
-                    encoding="utf-8",
+                    encoding="utf-8", newline="\n",
                 )
                 for fn_name in ("caller_bad_arg", "ghost_ensures_fail"):
                     with self.subTest(prec_fn=fn_name):
@@ -1026,7 +1029,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     "    }\n"
                     "    return acc\n"
                     "}\n",
-                    encoding="utf-8",
+                    encoding="utf-8", newline="\n",
                 )
                 r_lba = self.run_kova(["verify", "--json", "--solver", self.z3, str(p_loop_ba)])
                 self.assertEqual(r_lba.returncode, 0, f"stdout={r_lba.stdout}\nstderr={r_lba.stderr}")
@@ -1052,7 +1055,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 "pub fn uses_rc(rc: u64) -> bool { return rc == 1 }\n\n"
                 "@ensures(res => !GhostSet[i64].empty().insert(k).remove(k).contains(k))\n"
                 "pub fn uses_gset_remove(k: i64) -> bool { return true }\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
             rec_path = tdir / "tcb_hard.receipt.json"
             r_emit = self.run_kova(
@@ -1087,7 +1090,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             for label, doc in tamper_cases:
                 with self.subTest(tamper=label):
                     tp = tdir / f"tampered_{label}.json"
-                    tp.write_text(json.dumps(doc), encoding="utf-8")
+                    tp.write_text(json.dumps(doc), encoding="utf-8", newline="\n")
                     r_t = self.run_kova(
                         ["verify", "--json", "--solver", self.z3, "--check-receipt", str(tp), str(p_src)],
                         env_override={"KOVA_STD_DIR": str(std_copy)},
@@ -1108,7 +1111,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     1,
                 )
                 self.assertNotEqual(no_gset_remove, orig_ax)
-                ax_path.write_text(no_gset_remove, encoding="utf-8")
+                ax_path.write_text(no_gset_remove, encoding="utf-8", newline="\n")
                 r_rem = self.run_kova(
                     ["verify", "--json", "--solver", self.z3, "--check-receipt", str(rec_path), str(p_src)],
                     env_override={"KOVA_STD_DIR": str(std_copy)},
@@ -1134,7 +1137,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     "}",
                     1,
                 )
-                ax_path.write_text(spoofed, encoding="utf-8")
+                ax_path.write_text(spoofed, encoding="utf-8", newline="\n")
                 r_sp = self.run_kova(
                     ["verify", "--json", "--solver", self.z3, "--check-receipt", str(rec_path), str(p_src)],
                     env_override={"KOVA_STD_DIR": str(std_copy)},
@@ -1153,7 +1156,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                     "pub fn axiom_rc_is_unique (rc: u64)",
                     1,
                 )
-                ax_path.write_text(spaced, encoding="utf-8")
+                ax_path.write_text(spaced, encoding="utf-8", newline="\n")
                 rec_spaced = tdir / "spaced.receipt.json"
                 r_em_sp = self.run_kova(
                     ["verify", "--json", "--solver", self.z3, "--emit-receipt", str(rec_spaced), str(p_src)],
@@ -1165,7 +1168,7 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
                 self.assertNotEqual(rc_ax["definition_digest"], "MISSING")
                 self.assertEqual(len(rc_ax["definition_digest"]), 64)
             finally:
-                ax_path.write_text(orig_ax, encoding="utf-8")
+                ax_path.write_text(orig_ax, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

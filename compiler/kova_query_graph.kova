@@ -17,7 +17,19 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64}
-import std.text.{starts_with}
+import std.text.{starts_with, ends_with}
+import stage1.build_dag_json.{build_json_text, build_json_raw, build_canonical_json}
+
+// Keep the canonical summary in the same immutable file snapshot as the
+// declarations, so refresh, query workers and content hashes agree.
+pub fn query_source_text(path: String, raw: String) -> Result[String, String] {
+    if !ends_with(path, ".bmeta") { return Ok(raw) }
+    let decls = build_json_text(raw, "declarations")
+    if decls == "" { return Err("invalid metadata: " + path) }
+    let summary = build_json_raw(raw, "summary")
+    let canonical = if summary == "" { "{}" } else { build_canonical_json(summary)? }
+    return Ok(decls + "\n//" + canonical)
+}
 
 // ── QueryDb: In-Memory Red-Green Incremental Compiler Database ────────────────
 
@@ -521,9 +533,10 @@ impl QueryDb {
             fm.index_set(idx, entry)
             return Ok(false)
         }
-        let content = unsafe { keel_read_file(entry.path) }
+        let raw = unsafe { keel_read_file(entry.path) }
+        let content = query_source_text(entry.path, raw)?
         let st_after = query_stat_file(entry.path)
-        let trust_identity = query_stat_same_identity(st, st_after) && str_len(content) == st_after.size
+        let trust_identity = query_stat_same_identity(st, st_after) && str_len(raw) == st_after.size
         return Ok(self.apply_disk_file_text(file_id, content, st_after, trust_identity))
     }
 

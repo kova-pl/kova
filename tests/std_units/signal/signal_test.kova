@@ -12,16 +12,34 @@ fn usr_numbers() -> (i64, i64) { return (10, 12) }
 @cfg(target_os: "windows")
 fn usr_numbers() -> (i64, i64) { return (10, 12) }
 
+fn same_error(error: SignalErr, expected: SignalErr) -> bool {
+    return match expected {
+        SignalErr.Busy => match error { SignalErr.Busy => true, _ => false },
+        SignalErr.Canceled => match error { SignalErr.Canceled => true, _ => false },
+        SignalErr.Closed => match error { SignalErr.Closed => true, _ => false },
+        SignalErr.InvalidSignal => match error { SignalErr.InvalidSignal => true, _ => false },
+        SignalErr.System => match error { SignalErr.System => true, _ => false },
+        _ => false,
+    }
+}
+
+fn same_signal(actual: Signal, expected: Signal) -> bool {
+    return match expected {
+        Signal.Other(number) => match actual { Signal.Other(n) => n == number, _ => false },
+        _ => match actual { Signal.Other(_) => false, _ => signal_to_num(actual) == signal_to_num(expected) },
+    }
+}
+
 fn check_signal(sig: Signal, number: i64, name: String) -> void {
     assert_eq(signal_to_num(sig), number)
     assert_msg(signal_name(sig) == name, "wrong name for " + name)
-    assert_msg(signal_from_num(number) == sig, "wrong variant for " + name)
+    assert_msg(same_signal(signal_from_num(number), sig), "wrong variant for " + name)
 }
 
 fn expect_error[T](result: Result[T, SignalErr], expected: SignalErr, message: String) -> void {
     match result {
         Ok(_) => assert_msg(false, "unexpected success: " + message),
-        Err(error) => assert_msg(error == expected, message),
+        Err(error) => assert_msg(same_error(error, expected), message),
     }
 }
 
@@ -34,7 +52,7 @@ fn expect_empty(watcher: ShutdownSignal, timeout_ms: i64) -> void {
 
 fn expect_delivery(watcher: ShutdownSignal, expected: Signal) -> void {
     match watcher.wait_timeout(Duration.from_ms(1000)) {
-        Ok(Some(actual)) => assert_msg(actual == expected, "expected " + signal_name(expected)),
+        Ok(Some(actual)) => assert_msg(same_signal(actual, expected), "expected " + signal_name(expected)),
         _ => assert_msg(false, "no delivery for " + signal_name(expected)),
     }
 }
@@ -140,7 +158,7 @@ fn test_synthetic_signals_retain_order_and_repeated_deliveries() {
         trigger(watcher, Signal.SigInt)
         trigger(watcher, Signal.SigTerm)
         match watcher.wait() {
-            Ok(sig) => assert_msg(sig == Signal.SigInt, "wait returned the wrong signal"),
+            Ok(sig) => assert_msg(match sig { Signal.SigInt => true, _ => false }, "wait returned the wrong signal"),
             Err(_) => assert_msg(false, "wait failed with a queued signal"),
         }
         expect_delivery(watcher, Signal.SigInt)
@@ -214,14 +232,14 @@ fn test_closing_a_subscription_wakes_its_pending_waiter() {
     defer manager.destroy()
     manager.spawn(move || {
         closed.set(match watcher.wait() {
-            Err(error) => error == SignalErr.Closed,
+            Err(error) => match error { SignalErr.Closed => true, _ => false },
             Ok(_) => false,
         })
     }) catch { assert_msg(false, "could not spawn waiter") }
     // The local scheduler runs the first task until it parks, then the second.
     manager.spawn(move || {
         busy.set(match watcher.wait_timeout(Duration.from_ms(0)) {
-            Err(error) => error == SignalErr.Busy,
+            Err(error) => match error { SignalErr.Busy => true, _ => false },
             Ok(_) => false,
         })
         watcher.close()
@@ -246,7 +264,7 @@ fn test_an_already_canceled_task_cannot_wait_for_a_signal() {
         cancel_current()
         match watcher.wait() {
             Err(error) => {
-                if error == SignalErr.Canceled { canceled.complete() }
+                if let SignalErr.Canceled = error { canceled.complete() }
             },
             Ok(_) => {},
         }
@@ -278,7 +296,7 @@ fn test_cancellation_wakes_a_pending_signal_waiter() {
     scope.spawn(move || {
         match watcher.wait() {
             Err(error) => {
-                if error == SignalErr.Canceled { canceled.complete() }
+                if let SignalErr.Canceled = error { canceled.complete() }
             },
             Ok(_) => {},
         }
@@ -424,7 +442,7 @@ fn test_all_signal_wait_exit_paths_leave_watch_reusable() {
         cancel_current()
         match watcher.wait() {
             Err(error) => {
-                if error == SignalErr.Canceled { canceled.complete() }
+                if let SignalErr.Canceled = error { canceled.complete() }
             },
             Ok(_) => {},
         }

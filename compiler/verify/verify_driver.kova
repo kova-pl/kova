@@ -20,9 +20,13 @@
 //!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
+import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
+import stage1.verify.semantic_hir.{proof_expression, proof_symbol}
+
 import runtime_abi.{host_path_join}
 import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, TypedHir}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{
     BuiltinAssumeRecord, DebugGuardRecord, FnParamSpec, FnVerifyBundle,
@@ -355,6 +359,7 @@ pub struct VerifyReport {
     pub source_file_digests: DomainVec[String],
     pub target_fn_fingerprints: DomainVec[String],
     pub dep_digests: DomainVec[String],
+    pub lock_digests: DomainVec[String],
     pub cert_entries: DomainVec[String],
     pub premise_entries: DomainVec[String],
 }
@@ -411,6 +416,7 @@ impl VerifyReport {
             source_file_digests: DomainVec[String].with_capacity(4),
             target_fn_fingerprints: DomainVec[String].with_capacity(16),
             dep_digests: DomainVec[String].with_capacity(8),
+            lock_digests: DomainVec[String].with_capacity(8),
             cert_entries: DomainVec[String].with_capacity(16),
             premise_entries: DomainVec[String].with_capacity(8),
         }
@@ -447,6 +453,7 @@ impl VerifyReport {
         self.source_file_digests.destroy()
         self.target_fn_fingerprints.destroy()
         self.dep_digests.destroy()
+        self.lock_digests.destroy()
         self.cert_entries.destroy()
         self.premise_entries.destroy()
     }
@@ -550,11 +557,12 @@ fn verify_file_for_id(file_paths: DomainVec[String], file_id: u16) -> String {
     return "<input>"
 }
 
-fn clone_ce(src: DomainVec[CounterexampleBinding]) -> DomainVec[CounterexampleBinding] {
+fn clone_ce(src: DomainVec[CounterexampleBinding], include_result: bool) -> DomainVec[CounterexampleBinding] {
     let dst = DomainVec[CounterexampleBinding].with_capacity(src.len())
     let mut i: i64 = 0
     while i < src.len() {
-        dst.push(src.index_get(i))
+        let binding = src.index_get(i)
+        if include_result || binding.kind != "result" { dst.push(binding) }
         i += 1
     }
     return dst
@@ -585,7 +593,7 @@ fn verify_fn_matches_exact_filter(hir: TypedHir, fid: u32, fname: String, fn_fil
     return false
 }
 
-pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
+pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract], graph: SemanticGraph,
                       file_paths: DomainVec[String], opts: VerifyOptions,
                       write_file: fn(String, String) -> Result[void, String],
                       mut report: VerifyReport) -> VerifyReport {
@@ -632,6 +640,8 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         mi += 1
     }
 
+    let components = DomainMap[String, String].new()
+    defer components.destroy()
     let mut fi: i64 = 0
     while fi < hir.funcs.len() {
         let f = hir.funcs.index_get(fi)
@@ -702,7 +712,18 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         report.functions_checked += 1
         report.target_functions.push(fname)
         let bundle = hir_build_fn_vcs_with_rlimit(hir, contracts, fid, fpath, unroll, opts.rlimit)
-        report.target_fn_fingerprints.push(fname + "=" + bundle.fn_hir_fingerprint)
+        let symbol = proof_symbol(hir, f)
+        let cone = graph.digest(symbol, components) catch err {
+            bundle.destroy()
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = err
+            return report
+        }
+        report.target_fn_fingerprints.push(semantic_field(symbol))
+        report.dep_digests.push(semantic_field(symbol) + cone)
+        if let Some(root) = graph.nodes.get(symbol) {
+            for part in root.parts { report.source_file_digests.push(part.digest) }
+        }
 
         let fn_has_tp = bundle.trusted_premises.len() > 0
         let fn_has_assume = bundle.uses_builtin_assume
@@ -742,7 +763,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                     line: tp_line,
                     col: tp_col,
                 })
-                report.premise_entries.push(tp.fn_name + "<-" + tp.origin_fn + ":" + tp.expr + ":" + tp.reason)
+                report.premise_entries.push(tp.fn_name + "<-" + tp.origin_fn + ":" + semantic_field(proof_expression(tp.expr)))
             }
         }
 
@@ -778,7 +799,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                     line: ba_line,
                     col: ba_col,
                 })
-                report.premise_entries.push("assume:" + ba.fn_name + "<-" + ba.origin_fn + ":" + ba_file + ":" + fmt_i64(ba_line))
+                report.premise_entries.push("assume:" + ba.fn_name + "<-" + ba.origin_fn + ":" + ba_file)
             }
         }
 
@@ -901,7 +922,7 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             report.goals_total += 1
             let gpath = verify_file_for_id(file_paths, g.span.file_id)
             report.cert_entries.push(
-                fname + "::" + g.goal_name + "=" + g.expr_fingerprint + ":" + sha256_hex(g.smt2)
+                semantic_field(symbol) + semantic_field(g.kind) + semantic_field(g.proof_mode) + sha256_hex(g.semantic_smt)
             )
             let mut smt_out_path = ""
             if opts.emit_smt2_dir != "" {
@@ -964,9 +985,10 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             }
 
             // A satisfying entry model witnesses consistency, never a counterexample.
+            // A failing safety check traps before any result is returned.
             let premise = g.kind == "premise_consistency"
             let zres = z3_run_smt2(report.solver_resolved, g.smt2, !premise, g.params, timeout_ms)
-            let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample) }
+            let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample, g.kind != "safety") }
             let contradictory = premise && zres.status == VERIFY_STATUS_PROVED
             let st_code = if contradictory { VERIFY_STATUS_FAILED }
                 else if premise && zres.status == VERIFY_STATUS_FAILED { VERIFY_STATUS_PROVED }
@@ -1147,6 +1169,7 @@ pub fn verify_finalize_report(
         report.source_file_digests,
         report.target_fn_fingerprints,
         report.dep_digests,
+        report.lock_digests,
         report.cert_entries,
         report.premise_entries,
     )

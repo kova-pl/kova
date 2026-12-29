@@ -130,6 +130,7 @@ class TestVerifyCoreCorpus(unittest.TestCase):
             "safe_i64_abs_bounds",
             "safe_i64_div",
             "safe_i64_rem",
+            "safe_i64_min_rem_neg_one",
             "safe_slice_read",
             "safe_slice_write_and_read",
             "safe_maybe_uninit_write_then_read",
@@ -150,7 +151,6 @@ class TestVerifyCoreCorpus(unittest.TestCase):
             self.skipTest("z3 not installed in environment")
         negative_cases = [
             ("bug_i64_min_div_neg_one", {"a": "-9223372036854775808", "d": "-1"}),
-            ("bug_i64_min_rem_neg_one", {"a": "-9223372036854775808", "d": "-1"}),
             ("bug_i64_max_add_overflow", {}),
             ("bug_i64_min_neg_overflow", {"x": "-9223372036854775808"}),
             ("bug_div_by_zero", {"b": "0"}),
@@ -634,7 +634,17 @@ class TestVerifyCoreCorpus(unittest.TestCase):
             enum_arr = tdir / "enum_array_not_checked.kova"
             enum_arr.write_text(
                 "package enum_array_not_checked\n"
+                "import std.cmp.{PartialEq}\n"
                 "pub enum Frame { Empty, Data(i64, i64) }\n"
+                "impl PartialEq for Frame {\n"
+                "    @no_suspend\n"
+                "    pub fn eq(self, other: Frame) -> bool {\n"
+                "        match self {\n"
+                "            Frame.Empty => match other { Frame.Empty => true, Frame.Data(_, _) => false },\n"
+                "            Frame.Data(a, b) => match other { Frame.Data(c, d) => a == c && b == d, Frame.Empty => false },\n"
+                "        }\n"
+                "    }\n"
+                "}\n"
                 "@ensures(res => res == true)\n"
                 "pub fn bug_payload_enum_array_eq() -> bool {\n"
                 "    let arr: [2]Frame = [Frame.Data(1, 2), Frame.Data(999, 888)]\n"

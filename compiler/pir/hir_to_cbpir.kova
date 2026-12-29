@@ -7,7 +7,7 @@ import stage1.kova_hir_model.{
     HIR_CONTRACT_ENSURES,
     HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFLAG_DYN_SYNC,
     HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
-    HIR_INVOKE_ONCE, hir_mangle_fn_link,
+    HIR_INVOKE_ONCE, hir_has_writer_param, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
     HIR_NONE, hir_fmt_u32, hir_i64,
@@ -35,7 +35,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_register_param_drops, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -132,6 +132,9 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
 
         let pstart = h2c_u32(ctx.pool.fields.len())
         let plen = f.param_len
+        // BORROW_LARGE changes the function ABI. Decide consistently for
+        // definitions and imports, even when the caller's places are unknown.
+        let has_writer = hir_has_writer_param(ctx.hir, f)
         let mut pinned = h2c_is_affine_cbpir_ty(ctx, ret_tid)
         let mut pi: i64 = 0
         while pi < hir_i64(plen) {
@@ -145,7 +148,7 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
                 let kind = ctx.pool.types.index_get(h2c_i64(ptid)).kind
                 if ctx.hir.pool.is_unique(pm.type_id) {
                     pflags = CBPIR_FIELDF_BORROW_REF
-                } else if kind == CBPIR_TY_STRUCT || kind == CBPIR_TY_ENUM || kind == CBPIR_TY_ARRAY {
+                } else if !has_writer && (kind == CBPIR_TY_STRUCT || kind == CBPIR_TY_ENUM || kind == CBPIR_TY_ARRAY) {
                     // Only the target layout can decide whether a Copy aggregate exceeds 16 bytes.
                     pflags = CBPIR_FIELDF_BORROW_LARGE
                 }
@@ -808,6 +811,12 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             }
         }
 
+        // Lifted closures build their own entry block outside h2c_lower_block.
+        let cleanups = DomainVec[u32].with_capacity(0)
+        defer cleanups.drop()
+        let lifted = ctx.hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
+        pb = h2c_register_param_drops(mut ctx, pb, lifted, 0, cl.span, stmt_insts, cleanups)?
+
         let mut tail_inst = CBPIR_NONE
         if let Some(body_eid) = ctx.closure_body_exprs.get(hir_i64(cl.closure_id)) {
             let rb = h2c_lower_expr(mut ctx, pb, body_eid) catch err {
@@ -836,12 +845,18 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             let _ = ctx.pool.push_extra(stmt_insts.index_get(si))?
             si += 1
         }
+        let cleanups_start = h2c_u32(ctx.pool.extra_u32.len())
+        let mut remaining = cleanups.len()
+        while remaining > 0 {
+            remaining -= 1
+            let _ = ctx.pool.push_extra(cleanups.index_get(remaining))?
+        }
         pb.patch_block(bid, CbpirBlock {
             insts_start: insts_start,
             insts_len: h2c_u32(stmt_insts.len()),
             tail_inst: tail_inst,
-            cleanups_start: 0,
-            cleanups_len: 0,
+            cleanups_start: cleanups_start,
+            cleanups_len: h2c_u32(cleanups.len()),
             flags: CBPIR_BLKF_ENTRY,
         })
         let commit_res = h2c_commit_pod(mut ctx, pb, cl.span)

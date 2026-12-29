@@ -1,0 +1,155 @@
+// test_scan.py prepends the KOV-2012 PackedLanes fixture through decode.
+const WIDTH: i64 = 4
+struct Snapshot { a: i64, b: i64, c: i64, d: i64 }
+struct RowView { bytes: []u8, index: i64 }
+
+fn field(bytes: []u8, row: i64, lane: i64) -> i64 {
+    return decode(bytes, lane * ROWS + row)
+}
+
+fn snapshot(page: PackedLanes, row: i64) -> Snapshot {
+    let data = page.data.as_slice()
+    return Snapshot { a: field(data, row, 0), b: field(data, row, 1),
+                      c: field(data, row, 2), d: field(data, row, 3) }
+}
+
+enum Failure { Consumer }
+
+impl PackedLanes {
+    fn reset(mut self) { self.data.clear() }
+
+    fn scan(mut self, end: i64, mut visit: scoped @no_suspend mut fn(RowView) -> Result[bool, Failure]) -> Result[bool, Failure] {
+        for i in 0..end {
+            let more = visit(RowView { bytes: self.data.as_slice(), index: i })?
+            if !more { return Ok(false) }
+        }
+        return Ok(true)
+    }
+}
+
+struct Report {
+    start: i64, first: i64, rows: i64, checksum: i64, copied: i64,
+    batches: i64, last: i64, stop: i64, fail: i64,
+}
+
+fn consume(mut r: Report, a: i64, b: i64, c: i64, d: i64) -> Result[bool, Failure] {
+    let i = r.rows
+    if i == 0 { r.first = now_mono_ns() - r.start }
+    if i == r.fail { return Err(Failure.Consumer) }
+    assert_eq(a, id(0, i))
+    assert_eq(b, id(1, i))
+    assert_eq(c, id(2, i))
+    assert_eq(d, id(3, i))
+    r.checksum += (i + 1) * a + (ROWS + i + 1) * b + (2 * ROWS + i + 1) * c + (3 * ROWS + i + 1) * d
+    r.rows += 1
+    return Ok(r.rows != r.stop)
+}
+
+fn refill(page: PackedLanes, mut out: Vec[Snapshot], start: i64, end: i64) {
+    out.clear()
+    for i in start..end { out.push(snapshot(page, i)) }
+}
+
+fn owned_batch(page: PackedLanes, start: i64, end: i64) -> Vec[Snapshot] {
+    let mut batch = Vec[Snapshot].with_capacity(WIDTH)
+    refill(page, mut batch, start, end)
+    return move batch
+}
+
+fn deliver(mut r: Report, batch: []Snapshot, limit: i64) -> Result[bool, Failure] {
+    let remaining = limit - r.rows
+    assert_eq(batch.len(), if remaining < WIDTH { remaining } else { WIDTH })
+    if batch.len() == 0 { return Ok(true) }
+    r.batches += 1
+    r.last = batch.len()
+    r.copied += batch.len() * 32
+    for i in 0..batch.len() {
+        let s = batch[i]
+        let more = consume(mut r, s.a, s.b, s.c, s.d)?
+        if !more { return Ok(false) }
+    }
+    return Ok(true)
+}
+
+@unique
+struct ScanPin { pool: PoolMgr, slot: i64 }
+impl Drop for ScanPin {
+    fn drop(move self) {
+        let before = self.pool.live_slots()
+        assert(self.pool.free_slot(self.slot))
+        print_i64(before - self.pool.live_slots())
+    }
+}
+
+fn execute(mut page: PackedLanes, mode: String, limit: i64, take: i64,
+           mut scratch: Vec[Snapshot], pool: PoolMgr, mut r: Report) -> Result[bool, Failure] {
+    let pin = ScanPin { pool: pool, slot: pool.alloc_slot() }
+    assert_eq(pool.live_slots(), 1)
+    if mode == "scan" {
+        let mut state: []mut Report = [r]
+        let result = page.scan(limit, mut |v: RowView| -> Result[bool, Failure] {
+            return consume(mut state[0], field(v.bytes, v.index, 0), field(v.bytes, v.index, 1),
+                           field(v.bytes, v.index, 2), field(v.bytes, v.index, 3))
+        })
+        r = state[0]
+        return result
+    }
+    if mode == "snapshot" {
+        for i in 0..limit {
+            let s = snapshot(page, i)
+            r.copied += 32
+            let more = consume(mut r, s.a, s.b, s.c, s.d)?
+            if !more { return Ok(false) }
+        }
+        return Ok(true)
+    }
+    let mut start: i64 = 0
+    while r.batches < take {
+        let end = if start + WIDTH < limit { start + WIDTH } else { limit }
+        if mode == "owned" {
+            let batch = owned_batch(page, start, end)
+            let more = deliver(mut r, batch.as_slice(), limit)?
+            if !more { return Ok(false) }
+        } else {
+            assert(mode == "reuse")
+            refill(page, mut scratch, start, end)
+            let more = deliver(mut r, scratch.as_slice(), limit)?
+            if !more { return Ok(false) }
+        }
+        if end == limit { break }
+        start = end
+    }
+    return Ok(true)
+}
+
+fn main() {
+    let argv = args()
+    defer argv.drop()
+    let mode = argv.index_get(1)
+    let scenario = argv.index_get(2)
+    let limit = match scenario { "empty" => 0, "limit" => 10, _ => ROWS }
+    let take = if scenario == "take" { 10 } else { ROWS }
+    let pool = PoolMgr.new(64, 1)
+    defer pool.destroy()
+    let mut page = PackedLanes { data: Vec[u8].with_capacity(SIZE) }
+    fill(mut page.data)
+    let mut scratch = Vec[Snapshot].with_capacity(if mode == "reuse" { WIDTH } else { 0 })
+    if mode == "reuse" && limit == 0 {
+        refill(page, mut scratch, 0, WIDTH)
+    }
+    let mut r = Report { start: 0, first: 0, rows: 0, checksum: 0, copied: 0, batches: 0, last: 0,
+                         stop: if scenario == "stop" { 6 } else { -1 },
+                         fail: if scenario == "error" { 6 } else { -1 } }
+    r.start = now_mono_ns()
+    let result = execute(mut page, mode, limit, take, mut scratch, pool, mut r)
+    let peak = unsafe { keel_mem_peak_resident_bytes() }
+    assert_eq(pool.live_slots(), 0)
+    print_i64(match result { Ok(true) => 0, Ok(false) => 1, Err(Failure.Consumer) => 2 })
+    print_i64(r.rows)
+    print_i64(r.checksum)
+    print_i64(r.batches)
+    print_i64(r.last)
+    print_i64(r.copied)
+    print_i64(r.first)
+    print_i64(peak)
+}

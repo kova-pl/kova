@@ -171,6 +171,9 @@ class UiNightlyRegressionTests(unittest.TestCase):
         pkg_a = (
             "package bug2.pkg_a\n"
             "\n"
+            "import std.derive\n"
+            "\n"
+            "@derive(PartialEq)\n"
             "pub enum Availability {\n"
             "    Available,\n"
             "    Unsupported,\n"
@@ -450,6 +453,12 @@ class UiNightlyRegressionTests(unittest.TestCase):
         lib_build = self._run([str(KOVA), "build", "src/lib.kova", "--emit-obj", "-o", str(proj / "bug6.o")], cwd=proj, env=env)
         self.assertEqual(lib_build.returncode, 0, lib_build.stdout + lib_build.stderr)
 
+        obj = (proj / "bug6.o").read_bytes()
+        self.assertTrue(obj)
+        if os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"):
+            # A single AMD64 COFF object or an archive of multiple objects.
+            self.assertTrue(obj.startswith((b"\x64\x86", b"!<arch>\n")), obj[:8])
+
         # 2. Run `kova test src/lib.kova` against the exact same shared cache.
         first_test = self._run([str(KOVA), "test", "src/lib.kova"], cwd=proj, env=env)
         first_out = first_test.stdout + first_test.stderr
@@ -469,8 +478,10 @@ class UiNightlyRegressionTests(unittest.TestCase):
         src.write_text(
             "package reg_struct_spread\n"
             "\n"
+            "import std.derive\n"
             "import std.mem.{UnsafeCell}\n"
             "\n"
+            "@derive(PartialEq)\n"
             "enum Mode {\n"
             "    Off,\n"
             "    Standby,\n"
@@ -899,6 +910,9 @@ class UiNightlyRegressionTests(unittest.TestCase):
         ok_src.write_text(
             "package reg_spread_generic_infer\n"
             "\n"
+            "import std.derive\n"
+            "\n"
+            "@derive(PartialEq)\n"
             "enum Mode {\n"
             "    Off,\n"
             "    Standby,\n"
@@ -1000,6 +1014,9 @@ class UiNightlyRegressionTests(unittest.TestCase):
         pkg_a = (
             "package bug2_shadow.pkg_a\n"
             "\n"
+            "import std.derive\n"
+            "\n"
+            "@derive(PartialEq)\n"
             "pub enum Availability {\n"
             "    Available,\n"
             "    Unsupported,\n"
@@ -1030,11 +1047,11 @@ class UiNightlyRegressionTests(unittest.TestCase):
             "package bug2_shadow.app\n"
             "\n"
             "import pkg_a.{HostReport, is_available, is_unsupported}\n"
-            "import pkg_b.{Availability}\n"
+            "import pkg_b.{Availability as OtherAvailability}\n"
             "\n"
             "fn check_imported_shadow() -> i64 {\n"
-            "    let other = Availability.Online\n"
-            "    assert(other == Availability.Online)\n"
+            "    let other = OtherAvailability.Online\n"
+            "    assert(match other { OtherAvailability.Online => true, _ => false })\n"
             "    let report = HostReport {}\n"
             "    assert(is_unsupported(report))\n"
             "    assert(!is_available(report))\n"
@@ -1081,7 +1098,7 @@ class UiNightlyRegressionTests(unittest.TestCase):
         local_only_main = (
             "package bug2_shadow_local.app\n"
             "\n"
-            "import pkg_a.{Availability, HostReport}\n"
+            "import pkg_a.{Availability as HostAvailability, HostReport}\n"
             "\n"
             "fn build_under_local_shadow() -> HostReport {\n"
             "    let Availability = 99\n"
@@ -1091,8 +1108,8 @@ class UiNightlyRegressionTests(unittest.TestCase):
             "\n"
             "fn main() -> i64 {\n"
             "    let report = build_under_local_shadow()\n"
-            "    assert(report.present == Availability.Unsupported)\n"
-            "    assert(report.present != Availability.Available)\n"
+            "    assert(match report.present { HostAvailability.Unsupported => true, _ => false })\n"
+            "    assert(match report.present { HostAvailability.Available => false, _ => true })\n"
             '    assert(report.label == "ok")\n'
             "    return 0\n"
             "}\n"
@@ -1516,6 +1533,9 @@ class UiNightlyRegressionTests(unittest.TestCase):
         src.write_text(
             "package reg_niche_bool_and_opt_try_match\n"
             "\n"
+            "import std.derive\n"
+            "\n"
+            "@derive(PartialEq)\n"
             "enum Kind { Alpha, Beta, Gamma }\n"
             "\n"
             "struct LargeWithBoolFirst {\n"

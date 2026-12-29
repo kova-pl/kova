@@ -805,6 +805,7 @@ fn hir_decode_imported_trait_meta(hir: TypedHir,
 }
 
 struct SeenImplHead {
+    impl_id: DefId,
     trait_key: String,
     target_tid: TypeId,
     arg_start: i64,
@@ -995,7 +996,7 @@ pub fn hir_derive_impl_conflicts(hir: TypedHir, ctx: HirResolveContext, trait_na
         // A derive on a nominal declaration is a blanket impl over its type
         // parameters, so a concrete existing impl also conflicts.
         if target == owner && args.len() == 0 && im.target_type_id == owner { return true }
-        let prev = SeenImplHead { trait_key: group,
+        let prev = SeenImplHead { impl_id: im.def_id, trait_key: group,
             target_tid: hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id,
             arg_start: hir_i64(im.trait_arg_start), arg_len: hir_i64(im.trait_arg_len) }
         if hir_impl_heads_overlap(hir, prev, hir.extra_u32, target, args) { return true }
@@ -1003,7 +1004,7 @@ pub fn hir_derive_impl_conflicts(hir: TypedHir, ctx: HirResolveContext, trait_na
     return false
 }
 
-fn hir_is_derive_impl_placeholder(hir: TypedHir, im: HirImplDef) -> bool {
+pub fn hir_is_derive_impl_placeholder(hir: TypedHir, im: HirImplDef) -> bool {
     if im.is_imported || im.method_len != 0 { return false }
     let row = hir.pool.type_row(im.target_type_id)
     if row.def_id == HIR_NONE { return false }
@@ -1783,7 +1784,7 @@ fn hir_hydrate_imported_impls(hir: TypedHir, ctx: HirResolveContext, imports: Pk
                 is_imported: true,
                 method_start: ms,
                 method_len: hir_u32(method_ids.len()),
-                span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+                span: AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 },
             })
         } else {
             let mut existing_impl = hir.impls.index_get(existing_impl_i)
@@ -2954,6 +2955,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 }
                 if !any_s_arg_err {
                     seen_impl_heads.push(SeenImplHead {
+                        impl_id: sim.def_id,
                         trait_key: hir_impl_trait_group_key(stid, stname),
                         target_tid: shead,
                         arg_start: s_arg_start,
@@ -3091,7 +3093,9 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     if overlaps {
                         hir.diags.error("E0721", decl.span,
                             "duplicate implementation of trait `" + trait_name + "` for type `" +
-                            hir.pool.canonical_type_key(target_tid) + "`")
+                            hir.pool.canonical_type_key(target_tid) + "` (candidates at " +
+                            hir_impl_location(hir, seen_impl_heads.index_get(si).impl_id) + " and " +
+                            hir_decl_location(hir.module.pkg_name, decl.span) + ")")
                     } else {
                         let a_start = seen_impl_args.len()
                         let mut ai: i64 = 0
@@ -3100,6 +3104,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             ai += 1
                         }
                         seen_impl_heads.push(SeenImplHead {
+                            impl_id: impl_id,
                             trait_key: tgroup,
                             target_tid: target_tid,
                             arg_start: a_start,

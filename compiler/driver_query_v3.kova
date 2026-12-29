@@ -28,6 +28,8 @@ import driver_lsp_query_nav.{lsp_format_hir_type, lspq_format_func_signature, ls
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
+import kova_hir_resolve.{hir_is_derive_impl_placeholder}
+import kova_hir_resolve_exports.{hir_last_dot_segment}
 import kova_query_model
 import kova_query_graph
 import kova_query_scan
@@ -75,6 +77,7 @@ struct Qv3MatchResult {
     signature: String,
     file: String,
     line: i64,
+    comparisons: String,
     item_json: String,
     effects_summary: String,
     ownership_summary: String,
@@ -1746,6 +1749,7 @@ fn qv3_build_func_match(
     let contracts_summary = "requires=" + i64_text(reqs.len()) + " ensures=" + i64_text(enss.len()) +
         " invariants=" + i64_text(invs.len()) + " status=" + verify_status
     return Qv3MatchResult {
+        comparisons: "",
         symbol: full_sym,
         kind: kind,
         signature: sig,
@@ -1954,6 +1958,86 @@ fn qv3_emit_type_construction(
     b.end_object()
 }
 
+// Use nominal impl identities, including marker impls with no method bodies.
+fn comparison_trait(hir: TypedHir, im: HirImplDef) -> String {
+    if im.is_imported || im.trait_sym == HIR_NONE { return "" }
+    let id = hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
+    let lookup = hir.pool.sym_text(im.trait_sym)
+    if id == HIR_NONE {
+        // Prelude derives can lack a declaration. Require the standard companion.
+        if hir_is_synthetic_span(im.span) && (lookup == "Hash" || lookup == "Ord" || lookup == "Eq") &&
+            hir.attributes.contains("$comparison$" + hir_fmt_u32(im.target_type_id) + "." + lookup) { return lookup }
+        return ""
+    }
+    let tr = hir.traits.index_get(hir_i64(id))
+    let pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(id)) ?? hir.module.pkg_name
+    let name = hir_last_dot_segment(hir.pool.sym_text(tr.name_sym))
+    // Resolution can fall back to the last segment of an unknown path.
+    if lookup != name && lookup != pkg + "." + name { return "" }
+    if pkg == "std.cmp" && (name == "PartialEq" || name == "Eq" || name == "PartialOrd" || name == "Ord") { return name }
+    if pkg == "std.derive" && name == "Ord" { return name }
+    if pkg == "std.hash" && name == "Hash" { return name }
+    return ""
+}
+
+fn comparison_derived(hir: TypedHir, im: HirImplDef) -> bool {
+    return hir_is_synthetic_span(im.span) || hir_is_derive_impl_placeholder(hir, im)
+}
+
+fn qv3_comparisons(db: QueryDb, hir: TypedHir, td: HirTypeDef, include_private: bool) -> String {
+    let mut rows = JsonBuilder.create()
+    defer rows.close()
+    rows.begin_array()
+    for im in hir.impls {
+        if im.target_type_id != td.type_id { continue }
+        let name = comparison_trait(hir, im)
+        if name == "" { continue }
+        let derived = comparison_derived(hir, im)
+        let span = hir.resolve_synthetic_origin(im.span) ?? im.span
+        let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+        let mut known = derived && (im.method_len > 0 || name == "Eq") &&
+            hir.attributes.contains("$comparison$" + hir_fmt_u32(td.type_id) + "." + name)
+        if !include_private {
+            for i in 0..hir_i64(td.field_len) {
+                if !hir.fields.index_get(hir_i64(td.field_start) + i).is_pub { known = false }
+            }
+        }
+        rows.begin_object()
+        rows.field_str("trait", name)
+        rows.field_str("target", hir.pool.canonical_type_key(head))
+        // Observed type arguments are context, not proof of conditional bounds.
+        if td.type_param_len > 0 && include_private {
+            rows.begin_field_array("observed_types")
+            for i in 0..hir.pool.types.len() {
+                let ty = hir.pool.types.index_get(i)
+                if ty.first == td.type_id && ty.def_id == td.def_id && ty.extra_len > 0 {
+                    rows.elem_str(hir.pool.canonical_type_key(hir_u32(i)))
+                }
+            }
+            rows.end_array()
+        }
+        rows.field_str("origin", if derived { "derived" } else { "manual" })
+        rows.field_str("file", qv3_span_file(db, span))
+        rows.field_i64("line", qv3_span_line(span))
+        rows.field_i64("col", builtin.to[i64](span.col))
+        rows.field_i64("tok_start", hir_i64(span.tok_start))
+        rows.field_i64("tok_end", hir_i64(span.tok_end))
+        rows.field_str("field_basis", if known { "all_fields" } else { "unknown" })
+        if known {
+            rows.begin_field_array("fields")
+            for i in 0..hir_i64(td.field_len) {
+                rows.elem_str(hir.pool.sym_text(hir.fields.index_get(hir_i64(td.field_start) + i).name_sym))
+            }
+            rows.end_array()
+        } else { rows.field_str("fields", "unknown") }
+        rows.field_str("cost", if known { "linear_in_fields_plus_field_costs" } else { "unknown" })
+        rows.field_str("evidence_status", if known { "structural_recipe" } else { "impl_only" })
+        rows.end_object()
+    }
+    rows.end_array()
+    return rows.finish()
+}
+
 fn qv3_build_type_match(
     db: QueryDb,
     pkg_id: u32,
@@ -2080,6 +2164,8 @@ fn qv3_build_type_match(
     b.field_str("signature", sig)
     b.field_str("file", file)
     b.field_i64("line", line)
+    let comparisons = qv3_comparisons(db, hir, td, include_private)
+    if comparisons != "[]" { b.field_raw("comparisons", comparisons) }
     if td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM {
         qv3_emit_type_construction(mut b, db, hir, td, full_sym, source_root, include_private, has_invs)
     }
@@ -2142,6 +2228,7 @@ fn qv3_build_type_match(
     b.end_object()
 
     return Qv3MatchResult {
+        comparisons: comparisons,
         symbol: full_sym,
         kind: kind,
         signature: sig,
@@ -2261,6 +2348,7 @@ fn qv3_build_trait_match(
     b.end_object()
 
     return Qv3MatchResult {
+        comparisons: "",
         symbol: full_sym,
         kind: "trait",
         signature: sig,
@@ -2514,6 +2602,7 @@ fn qv3_build_trait_method_match(
     b.end_object()
 
     return Qv3MatchResult {
+        comparisons: "",
         symbol: full_sym,
         kind: "trait_method",
         signature: sig,
@@ -2723,6 +2812,7 @@ fn qv3_format_text(query_text: String, matches: []Qv3MatchResult) -> String {
         out = out + m.symbol + " (" + m.kind + ")\n"
         out = out + "  signature: " + m.signature + "\n"
         if !str_eq(m.effects_summary, "") { out = out + "  effects: " + m.effects_summary + "\n" }
+        if m.comparisons != "" && m.comparisons != "[]" { out = out + "  comparisons: " + m.comparisons + "\n" }
         out = out + "  ownership: " + m.ownership_summary + "\n"
         out = out + "  contracts: " + m.contracts_summary + "\n"
         out = out + "  budgets: " + m.budgets_summary + "\n"
@@ -2733,6 +2823,82 @@ fn qv3_format_text(query_text: String, matches: []Qv3MatchResult) -> String {
 }
 
 // ── Public Entrypoint 1: Live TypedHir Query Over Source File / Project ───────
+
+fn qv3_load_live(db: QueryDb, target_path: String, compiler_exe: String) -> Result[u32, String] {
+    let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
+    let bundle = if !str_eq(sysroot_override, "") {
+        sysroot_override
+    } else {
+        sysroot_find_existing_bundle(compiler_exe)
+    }
+    if !str_eq(bundle, "") && scan_file_exists(bundle) {
+        match sysroot_hydrate_query_db(db, bundle) { Ok(_) => {}, Err(_) => {} }
+    }
+
+    let entry_pid = scan_load_package_graph_into_db(db, target_path, compiler_exe, driver_tool_read) catch err_msg {
+        return Err(err_msg)
+    }
+    let _ok = db.query_pkg_hir(entry_pid)
+    return Ok(entry_pid)
+}
+
+// Lint consumes live impls separately from type checking. Never add a warning
+// to the HIR diagnostic bag or mutate the operator selection tables.
+pub fn comparison_lint_snapshot(path: String, compiler_exe: String) -> Result[String, String] {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let pid = qv3_load_live(db, path, compiler_exe)?
+    let entry = db.pkg_hirs.index_get(qdb_i64(pid))
+    if !entry.has_hir { return Ok("{\"lints\":[]}") }
+    let hir = entry.hir
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    b.begin_object()
+    b.begin_field_array("lints")
+    for im in hir.impls {
+        let name = comparison_trait(hir, im)
+        if (name != "Hash" && name != "Ord") || !comparison_derived(hir, im) || im.method_len == 0 { continue }
+        let Some(span) = hir.resolve_synthetic_origin(im.span) else { continue }
+        let mut equality = ""
+        for other in hir.impls {
+            if other.target_type_id != im.target_type_id { continue }
+            let eq = comparison_trait(hir, other)
+            if (eq == "PartialEq" || eq == "Eq") && !comparison_derived(hir, other) {
+                equality = eq
+                if eq == "PartialEq" { break }
+            }
+        }
+        if equality == "" { continue }
+        let file = qv3_span_file(db, span)
+        let source = driver_tool_read(file) catch { continue }
+        // Reflection tokens may already be retired. Lint offsets are byte offsets.
+        let mut offset: i64 = 0
+        let mut line: i64 = 1
+        while line < qv3_span_line(span) && offset < str_len(source) {
+            if str_at(source, offset) == 10 { line += 1 }
+            offset += 1
+        }
+        let col = builtin.to[i64](span.col)
+        if col > 0 { offset += col - 1 }
+        b.begin_object()
+        b.field_str("file", file)
+        b.field_i64("end_line", line)
+        b.field_i64("end_col", col + 1)
+        b.field_i64("line", qv3_span_line(span))
+        b.field_i64("col", builtin.to[i64](span.col))
+        b.field_i64("offset", offset)
+        b.field_i64("length", 1)
+        b.field_str("code", "W1214")
+        b.field_str("severity", "warning")
+        b.field_str("message", hir.pool.canonical_type_key(im.target_type_id) + ": review manual " + equality +
+            " and derived " + name + " for consistency. Equal values must " +
+            (if name == "Hash" { "hash alike." } else { "compare equal." }))
+        b.end_object()
+    }
+    b.end_array()
+    b.end_object()
+    return Ok(b.finish())
+}
 
 fn qv3_run_file_queries(
     target_path: String,
@@ -2747,21 +2913,10 @@ fn qv3_run_file_queries(
 ) -> Result[String, String] {
     let ev = qv3_load_evidence(evidence_path)
     let db = QueryDb.new()
-    let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
-    let bundle = if !str_eq(sysroot_override, "") {
-        sysroot_override
-    } else {
-        sysroot_find_existing_bundle(compiler_exe)
-    }
-    if !str_eq(bundle, "") && scan_file_exists(bundle) {
-        match sysroot_hydrate_query_db(db, bundle) { Ok(_) => {}, Err(_) => {} }
-    }
-
-    let entry_pid = scan_load_package_graph_into_db(db, target_path, compiler_exe, driver_tool_read) catch err_msg {
+    let entry_pid = qv3_load_live(db, target_path, compiler_exe) catch err_msg {
         db.destroy()
         return Err(err_msg)
     }
-    let _ok = db.query_pkg_hir(entry_pid)
     let entry_digest = qv3_pkg_entry_digest(db, entry_pid)
 
     let mut out_text = ""
@@ -3198,6 +3353,7 @@ fn qv3_build_from_index_metadata(
 
     let mut matches = Vec[Qv3MatchResult].with_capacity(1)
     matches.push(Qv3MatchResult {
+        comparisons: "",
         symbol: symbol, kind: kind, signature: sig, file: file, line: line,
         item_json: item_json, effects_summary: "", ownership_summary: contract_0,
         contracts_summary: "NOT_CHECKED", budgets_summary: "NOT_CHECKED",
@@ -3415,6 +3571,7 @@ fn qv3_build_const_match(
     b.field_str("layer", layer)
     b.end_object()
     return Qv3MatchResult {
+        comparisons: "",
         symbol: full_sym, kind: "const", signature: sig, file: file, line: line,
         item_json: b.finish(), effects_summary: "", ownership_summary: "value copy",
         contracts_summary: "none", budgets_summary: "unbounded", state_machine_summary: "none", layer: layer,

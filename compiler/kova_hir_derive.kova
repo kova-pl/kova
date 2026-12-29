@@ -11,6 +11,7 @@ import kova_syntax_arena
 import kova_syntax_decl
 import kova_hir_pool
 import kova_hir_model
+import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
 import kova_hir_resolve_exports
 import kova_hir_resolve
 import kova_hir_aspect.{hir_lower_legacy_aspects}
@@ -303,7 +304,7 @@ fn hdrv_index_checked_constructors(hir: TypedHir) {
     }
 }
 
-fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
+pub fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_I8 { return "i8" }
     if row.kind == HIR_TY_I16 { return "i16" }
@@ -327,6 +328,11 @@ fn hdrv_type_spelling(hir: TypedHir, tid: TypeId) -> String {
     if row.kind == HIR_TY_OPT { return "Option[" + hdrv_type_spelling(hir, row.first) + "]" }
     if row.kind == HIR_TY_RES { return "Result[" + hdrv_type_spelling(hir, row.first) + ", " + hdrv_type_spelling(hir, row.second) + "]" }
     let sname = hir.pool.sym_text(row.name_sym)
+    // The std.derive.Ord companion returns its own Ordering even when
+    // std.cmp.Ordering is also visible in the consumer's synthetic scope.
+    if sname == "Ordering" && hir.pool.sym_text(row.pkg_sym) == "std.derive" && hir.module.pkg_name != "std.derive" {
+        return HDRV_STD_ALIAS + ".Ordering"
+    }
     if row.extra_len > 0 {
         let mut s = sname + "["
         let mut i: i64 = 0
@@ -1475,11 +1481,14 @@ fn hdrv_std_eq_impls(hir: TypedHir, tid: TypeId, bounds: String, target: String,
     }
 }
 
-fn hdrv_std_ord_impls(bounds: String, target: String, out: i64) -> void {
-    buf_push_str(out, "impl" + bounds + " std.cmp.PartialOrd for " + target + " {\n")
-    buf_push_str(out, "    @no_suspend\n")
-    buf_push_str(out, "    pub fn partial_cmp(self, other: " + target + ") -> Option[std.cmp.Ordering] { return Some(self.cmp(other)) }\n")
-    buf_push_str(out, "}\n")
+fn hdrv_std_ord_impls(hir: TypedHir, tid: TypeId, bounds: String, target: String, out: i64) -> void {
+    let (_, has_partial_ord) = hdrv_has_trait_impl_for(hir, tid, "PartialOrd")
+    if !has_partial_ord {
+        buf_push_str(out, "impl" + bounds + " std.cmp.PartialOrd for " + target + " {\n")
+        buf_push_str(out, "    @no_suspend\n")
+        buf_push_str(out, "    pub fn partial_cmp(self, other: " + target + ") -> Option[std.cmp.Ordering] { return Some(self.cmp(other)) }\n")
+        buf_push_str(out, "}\n")
+    }
     buf_push_str(out, "impl" + bounds + " std.cmp.Ord for " + target + " {\n")
     buf_push_str(out, "    @no_suspend\n")
     buf_push_str(out, "    pub fn cmp(self, other: " + target + ") -> std.cmp.Ordering { return derive_ord[" + target + "](self, other) }\n")
@@ -2051,6 +2060,19 @@ fn hdrv_emit_field_by_field_clone(hir: TypedHir, ctx: HirResolveContext, td: Hir
     }
 }
 
+// Only a resolved standard companion establishes structural field participation.
+// User-defined derive recipes can ignore or transform arbitrary fields.
+fn hdrv_record_comparison(hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, name: String, callee: String) {
+    let recipe = if name == "PartialEq" || name == "Eq" { "derive_eq" }
+        else if name == "Ord" { "derive_ord" } else if name == "Hash" { "derive_hash" } else { "" }
+    if recipe == "" || td.kind != HIR_TY_STRUCT { return }
+    let key = ctx.resolve_import_alias(HIR_SYNTHETIC_FILE_ID, callee)
+    let Some(id) = ctx.func_by_name.get("std.derive." + recipe) else { return }
+    if (ctx.func_by_name.get(key) ?? HIR_NONE) == id {
+        let _ = hir.attributes.insert("$comparison$" + hir_fmt_u32(td.type_id) + "." + name, recipe)
+    }
+}
+
 fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params: u32,
                               hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef, tr_name: String,
                               eq_requested: bool, out: i64) {
@@ -2111,8 +2133,19 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
         // An explicit Eq owns its weaker generic bounds, even when Ord comes first.
         if name == "Eq" || !eq_requested {
             hdrv_std_eq_impls(hir, td.type_id, bounds, target, out)
+            if td.kind == HIR_TY_STRUCT {
+                let _ = hir.attributes.insert("$comparison$" + hir_fmt_u32(td.type_id) + ".Eq", "derive_eq")
+                let _ = hir.attributes.insert("$comparison$" + hir_fmt_u32(td.type_id) + ".PartialEq", "derive_eq")
+            }
         }
-        if name == "Ord" { hdrv_std_ord_impls(bounds, target, out) }
+        if name == "Ord" {
+            hdrv_std_ord_impls(hir, td.type_id, bounds, target, out)
+            if td.kind == HIR_TY_STRUCT {
+                let _ = hir.attributes.insert("$comparison$" + hir_fmt_u32(td.type_id) + ".Ord", "derive_ord")
+                let _ = hir.attributes.insert("$comparison$" + hir_fmt_u32(td.type_id) + ".PartialOrd", "derive_ord")
+            }
+        }
+        hdrv_invalidate_placeholder_impl(hir, td.type_id, name)
         return
     }
     if name == "Clone" && std_recipe {
@@ -2163,6 +2196,7 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
             if hdrv_has_method(hir, td.type_id, method) { continue }
             let callee = hdrv_companion(hir, ctx, name, method, tr.method_len == 1, std_recipe)
             if callee == "" { continue }
+            hdrv_record_comparison(hir, ctx, td, name, callee)
             hdrv_forward(hir, target, method, callee, tm.param_start, tm.param_len, tm.ret_type, tm.has_self, body)
             let _ = forwarded.insert(method, true)
         }
@@ -2176,6 +2210,7 @@ fn hdrv_emit_extensible_trait(asts: DomainVec[AstArena], arena: AstArena, params
         let key = ctx.resolve_import_alias(HIR_SYNTHETIC_FILE_ID, callee)
         let Some(id) = ctx.func_by_name.get(key) else { return }
         let f = hir.funcs.index_get(hir_i64(id))
+        hdrv_record_comparison(hir, ctx, td, name, callee)
         hdrv_forward(hir, target, method, callee, f.param_start, f.param_len, f.ret_type, f.param_len > 0, body)
     }
     if trait_id != HIR_NONE && !hir.traits.index_get(hir_i64(trait_id)).is_imported {
@@ -2267,6 +2302,7 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
         let count = if variants { td.variant_len } else { td.field_len }
         let mut body = ""
         let mut hidden = false
+        let mut opaque_borrow = false
         for i in 0..hir_i64(count) {
             let mut name = ""
             let mut item = ""
@@ -2285,7 +2321,11 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
                 }
             } else {
                 let f = hir.fields.index_get(hir_i64(td.field_start) + i)
-                if !f.is_pub { hidden = true; continue }
+                if !f.is_pub {
+                    hidden = true
+                    if hir_type_contains_borrowed_slice(hir, f.type_id, 0) { opaque_borrow = true }
+                    continue
+                }
                 name = hir.pool.sym_text(f.name_sym)
                 ty = f.type_id
                 item = "pub " + name + ": " + hdrv_type_spelling(hir, ty)
@@ -2308,6 +2348,19 @@ pub fn hir_wire_declarations(hir: TypedHir, pkg: String) -> String {
                 if let Some(expr) = hir.attributes.get(prefix + "=expr") { item = item + " = " + expr }
             }
             body = body + item + ",\n"
+        }
+        // A declaration-only private witness carries storage provenance through
+        // ordinary type hydration without exposing provider names or layout.
+        if opaque_borrow {
+            let mut witness = "__kova_borrowed_storage"
+            let mut j: i64 = 0
+            while j < hir_i64(count) {
+                if hir.pool.sym_text(hir.fields.index_get(hir_i64(td.field_start) + j).name_sym) == witness {
+                    witness = witness + "_"
+                    j = 0
+                } else { j += 1 }
+            }
+            body = body + witness + ": []u8,\n"
         }
         let prefix = hir_attr_prefix(hir, td, "")
         if hir.attributes.contains(prefix + "=json_derive") { text = text + "@derive(Json)\n" }

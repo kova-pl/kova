@@ -396,13 +396,14 @@ class BoundedBudgetTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         assert document is not None
         self.assertEqual([Path(source["path"]).name for source in document["sources"]],
-                         ["generic.kova"])
+                         ["generic.kova", "cmp.kova"])
         self.assertEqual([source["package"] for source in document["sources"]],
-                         ["kov1990.families.generic"])
+                         ["kov1990.families.generic", "std.cmp"])
         self.assertEqual(document["target_triple"], document["target_triple"])
         self.facts["traceability"] = {
             "fixture_package": "kov1990.families.generic",
             "fixture_source": FAMILIES["generic"].relative_to(ROOT).as_posix(),
+            "fixture_dependencies": ["std/cmp/cmp.kova (PartialOrd bound)"],
             "budget_input": "KOVA_MONO_MAX_SPECS",
             "budget_source": "compiler/kova_hir_mono.kova:2497",
             "diagnostic_site": "compiler/kova_hir_mono.kova:2663-2665 (E0202)",

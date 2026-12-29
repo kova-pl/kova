@@ -106,6 +106,21 @@ fn eff_parse_trait_method_flags(hir: TypedHir, tm_idx: i64) -> u64 {
     return HIR_EFF_NONE
 }
 
+// Bodyless declarations keep their original call site. Attribute a
+// propagated callback failure to that parameter, not to a function body.
+pub fn published_effect_call(hir: TypedHir, span: AstSpan) -> bool {
+    for site in hir.mono_sites {
+        if site.expr_id == HIR_NONE || hir_i64(site.expr_id) >= hir.exprs.len() ||
+           site.generic_fn_id == HIR_NONE || hir_i64(site.generic_fn_id) >= hir.funcs.len() { continue }
+        let e = hir.exprs.index_get(hir_i64(site.expr_id))
+        if e.span.file_id != span.file_id || e.span.tok_start != span.tok_start { continue }
+        let f = hir.funcs.index_get(hir_i64(site.generic_fn_id))
+        if f.is_imported && f.effects_of_param_mask != 0 &&
+           hir.attributes.contains("$published_effects$" + hir.pool.sym_text(f.link_sym)) { return true }
+    }
+    return false
+}
+
 fn eff_get_effects_of_mask(hir: TypedHir, fn_idx: i64) -> u64 {
     if fn_idx < 0 || fn_idx >= hir.funcs.len() { return 0 }
     let f = hir.funcs.index_get(fn_idx)
@@ -446,7 +461,7 @@ fn eff_target_join(a: EffTargetMask, b: EffTargetMask) -> EffTargetMask {
 }
 
 fn eff_empty_span() -> AstSpan {
-    return AstSpan { file_id: 0, tok_start: 0, tok_end: 0 }
+    return AstSpan { file_id: 0, tok_start: 0, tok_end: 0, col: 0, line: 0 }
 }
 
 fn eff_span_is_valid(sp: AstSpan) -> bool {
@@ -2186,8 +2201,7 @@ fn eff_call_arg_consumes_ownership(hir: TypedHir, e: HirExpr, arg_idx: i64) -> b
     if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
         if e.data3 == HIR_NONE { return false }
         let bname = hir.pool.sym_text(e.data3)
-        return (str_eq(bname, "ptr_store") && arg_idx == 2) ||
-               (str_eq(bname, "builtin.forget") && arg_idx == 0)
+        return hir_builtin_consumes_arg(bname, arg_idx)
     }
     if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 {
         return false
@@ -2752,6 +2766,22 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 let mut ri = reported_impure
                 ri.index_set(i, true)
             }
+            if f.is_pub && (f.effect_flags & (HIR_EFF_IO | HIR_EFF_NO_IO)) == 0 && may_io.index_get(i) {
+                let mut edge = fwd_head.index_get(i)
+                while edge >= 0 {
+                    let dst = fwd_dst.index_get(edge)
+                    let site = fwd_span.index_get(edge)
+                    // Report the suspension contract first when one callback
+                    // violates both constraints (e.g. a timer select).
+                    let suspend_error = (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 && may_suspend.index_get(dst)
+                    if !suspend_error && may_io.index_get(dst) && st.edge_via.contains((i << 32) | dst) &&
+                       published_effect_call(hir, site) {
+                        hir.diags.error("E0238", site, "I/O callback requires an @io public caller")
+                        break
+                    }
+                    edge = fwd_next.index_get(edge)
+                }
+            }
             if (f.effect_flags & HIR_EFF_NO_IO) != 0 && may_io.index_get(i) && !orig_io_reported {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_io, st.direct_io_reason, st.direct_io_span,
@@ -2798,11 +2828,19 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_suspend, st.direct_suspend_reason, st.direct_suspend_span,
                     may_suspend, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
-                if eff_is_closure_fn(hir, i) {
-                    hir.diags.error("E0971", diag_span,
+                let conditional = published_effect_call(hir, diag_span)
+                let mut duplicate = false
+                if conditional {
+                    for d in hir.diags.items {
+                        if d.code == "E0914" && d.span.file_id == diag_span.file_id &&
+                           d.span.tok_start == diag_span.tok_start { duplicate = true; break }
+                    }
+                }
+                if eff_is_closure_fn(hir, i) && !duplicate {
+                    hir.diags.error(if conditional { "E0914" } else { "E0971" }, diag_span,
                         "suspending closure passed where `@no_suspend fn` is required (call chain: " + chain + ")")
-                } else {
-                    hir.diags.error("E0971", diag_span,
+                } else if !duplicate {
+                    hir.diags.error(if conditional { "E0914" } else { "E0971" }, diag_span,
                         "`@no_suspend` function `" + eff_display_fn_name(hir, i) +
                         "` may suspend (call chain: " + chain + ")")
                 }

@@ -7,15 +7,16 @@ package stage1.verify.smt_emit
 
 import stage1.kova_hir_model.{TypedHir}
 import stage1.kova_hir_pool.{
-    HIR_NONE, HIR_TY_ARRAY, HIR_TY_BOOL, HIR_TY_CHAR, HIR_TY_ENUM,
+    HIR_NONE, HIR_TY_ARRAY, HIR_TY_BOOL, HIR_TY_CHAR, HIR_TY_ENUM, HIR_TY_F32, HIR_TY_F64,
     HIR_TY_I16, HIR_TY_I32, HIR_TY_I64, HIR_TY_I8, HIR_TY_ISIZE,
     HIR_TY_MAYBE_UNINIT, HIR_TY_OPT, HIR_TY_PTR, HIR_TY_PTR_MUT, HIR_TY_REF,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
     HIR_TY_U16, HIR_TY_U32, HIR_TY_U64, HIR_TY_U8, HIR_TY_USIZE, HIR_TY_VOID,
     TypeId, hir_i64,
 }
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
-import std.fmt.{fmt_i64, fmt_u64}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
 import std.text.{byte_at, byte_len, byte_slice, contains, starts_with, trim}
 
 pub struct SmtType {
@@ -118,6 +119,8 @@ pub fn smt_type_from_hir(hir: TypedHir, raw_tid: TypeId) -> SmtType {
         return smt_type_unsupported("unknown")
     }
     let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_F32 { return smt_type_unsupported("f32") }
+    if row.kind == HIR_TY_F64 { return smt_type_unsupported("f64") }
     if row.kind == HIR_TY_VOID { return smt_type_void() }
     if row.kind == HIR_TY_BOOL { return smt_type_bool() }
     if row.kind == HIR_TY_I8 { return smt_type_bv(8, true, "i8") }
@@ -523,8 +526,22 @@ pub fn smt_no_overflow_neg(a: String, bits: i64, signed: bool) -> String {
     return "(not (= " + a + " " + smt_signed_min(bits) + "))"
 }
 
+// Compare mathematical values one bit wider than both types. A round trip
+// at the original width alone misses same-width signedness changes.
+pub fn smt_conversion_fits(value: String, src: SmtType, converted: String, dst: SmtType) -> String {
+    let width = if src.bits > dst.bits { src.bits + 1 } else { dst.bits + 1 }
+    let before = smt_cast_bv(value, src.bits, src.signed, false, width, false)
+    let after = smt_cast_bv(converted, dst.bits, dst.signed, false, width, false)
+    return "(= " + before + " " + after + ")"
+}
+
+// MIN % -1 is defined even though the corresponding quotient overflows.
+pub fn smt_safe_rem(b: String, bits: i64) -> String {
+    return "(not (= " + b + " " + smt_zero(bits) + "))"
+}
+
 pub fn smt_safe_div(a: String, b: String, bits: i64, signed: bool) -> String {
-    let nz = "(not (= " + b + " " + smt_zero(bits) + "))"
+    let nz = smt_safe_rem(b, bits)
     if !signed { return nz }
     let no_min_div = "(not (and (= " + a + " " + smt_signed_min(bits) + ") (= " + b + " " + smt_all_ones(bits) + ")))"
     return smt_and(nz, no_min_div)
@@ -681,8 +698,50 @@ impl SmtScript {
             out = out + "; " + self.comments.index_get(i) + "\n"
             i += 1
         }
+        return out + self.render_commands(goal_expr, assert_limit, true)
+    }
+
+    // SSA names carry source spelling for model display. Canonicalize only
+    // complete declared atoms, never substrings, quoted symbols or literals.
+    pub fn render_semantic_prefix(self, goal_expr: String, assert_limit: i64) -> String {
+        let names = DomainMap[String, String].new()
+        let mut out = Buf.new()
+        defer names.destroy()
+        for i in 0..self.decls.len() {
+            let _ = names.insert(self.decls.index_get(i).name, "$decl" + fmt_i64(i))
+        }
+        let text = self.render_commands(goal_expr, assert_limit, false)
+        let n = byte_len(text)
+        let mut pos: i64 = 0
+        while pos < n {
+            let start = pos
+            let ch = byte_at(text, pos)
+            pos += 1
+            if ch == 34 || ch == 124 {
+                while pos < n {
+                    let current = byte_at(text, pos)
+                    pos += 1
+                    if current == ch { break }
+                }
+            } else if ch > 32 && ch != 40 && ch != 41 {
+                while pos < n {
+                    let next = byte_at(text, pos)
+                    if next <= 32 || next == 40 || next == 41 { break }
+                    pos += 1
+                }
+                let atom = byte_slice(text, start, pos)
+                out.append(names.get(atom) ?? atom)
+                continue
+            }
+            out.append(byte_slice(text, start, pos))
+        }
+        return out.finish()
+    }
+
+    fn render_commands(self, goal_expr: String, assert_limit: i64, display: bool) -> String {
+        let mut out = ""
+        let mut i: i64 = 0
         let mut needs_abv = self.uses_arrays
-        i = 0
         while i < self.decls.len() {
             if contains(self.decls.index_get(i).sort, "(Array ") {
                 needs_abv = true
@@ -709,6 +768,17 @@ impl SmtScript {
         if self.rlimit > 0 {
             out = out + "(set-option :rlimit " + fmt_i64(self.rlimit) + ")\n"
         }
+        // BV sorts alone lose signedness. Preserve source types for bounded replay.
+        i = 0
+        while i < self.params.len() {
+            let param = self.params.index_get(i)
+            if param.kind == "param" {
+                let sign = if param.signed { "true" } else { "false" }
+                out = out + "; kova-param smt_name=" + param.smt_name + " kova_type=" + param.kova_type +
+                    " bits=" + fmt_i64(param.bits) + " signed=" + sign + "\n"
+            }
+            i += 1
+        }
         i = 0
         while i < self.decls.len() {
             let d = self.decls.index_get(i)
@@ -720,7 +790,7 @@ impl SmtScript {
             out = out + "(assert " + self.asserts.index_get(i) + ")\n"
             i += 1
         }
-        out = out + "; Verification condition (unsat => proved, sat => counterexample)\n"
+        if display { out = out + "; Verification condition (unsat => proved, sat => counterexample)\n" }
         out = out + "(assert (not " + goal_expr + "))\n"
         out = out + "(check-sat)\n"
         return out

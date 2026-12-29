@@ -59,7 +59,8 @@ import kova_rfc_signoff.{
     rfc_format_signoff, rfc_parse_dma_evidence,
 }
 import kova_query_scan.{
-    scan_collect_pkg_siblings, scan_discover_search_roots, scan_file_exists,
+    scan_collect_pkg_siblings, scan_discover_search_roots, scan_find_project_root,
+    scan_is_compiler_virtual_std_module, scan_list_dir_names, scan_file_exists,
     scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
     scan_resolve_import_files_from, scan_resolve_same_package_import,
 }
@@ -96,7 +97,9 @@ import stage1.verify.verify_obs_conflict.{
     conflict_parse_recovery_json, conflict_reconcile,
     conflict_seed_from_verify_artifacts,
 }
-import std.crypto.{sha256_hex}
+import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
+import stage1.verify.semantic_hir.{proof_collect, proof_expression}
+import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.mem.buffer.{buffer_slice}
 import std.process.{Cmd, env_get}
@@ -326,6 +329,7 @@ fn verify_check_while_annotations(asts: DomainVec[AstArena], streams: DomainVec[
                 span: ann.span,
                 source_text: verify_tokens_source_text(stream, start, end),
                 reason: "",
+                public_source: false,
             })
         }
     }
@@ -537,7 +541,7 @@ fn verify_walk_hir_block(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTok
 
 fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                   file_paths: DomainVec[String], hir: TypedHir,
-                                  ctx: HirResolveContext, loop_contracts: DomainVec[HirContract],
+                                  ctx: HirResolveContext, loop_contracts: DomainVec[HirContract], loop_owners: DomainMap[i64, u32],
                                   errors: DomainVec[String]) -> void {
     let while_map = DomainMap[i64, u32].with_capacity(8)
     defer while_map.drop()
@@ -579,14 +583,43 @@ fn verify_extract_loop_invariants(asts: DomainVec[AstArena], streams: DomainVec[
             }
             pi += 1
         }
+        let first_contract = loop_contracts.len()
         let done_st = verify_walk_hir_block(
             asts, streams, file_paths, hir, ctx, st, body.root_block, while_map, loop_contracts, errors, 0,
         )
         done_st.destroy()
+        // Loop contracts retain statement IDs for SMT lookup.
+        for i in first_contract..loop_contracts.len() {
+            let stmt = loop_contracts.index_get(i).owner_id
+            let _ = loop_owners.insert(hir_i64(stmt), f.def_id)
+        }
     }
 }
 
 // ── Frontend Compilation of Target File to Real TypedHir ──────────────────────
+
+fn verify_external(path: String, entries: DomainVec[String]) -> Result[void, String] {
+    let names = DomainVec[String].new()
+    defer names.destroy()
+    let dir = scan_path_dirname(path)
+    if !scan_list_dir_names(dir, names) { return Err("cannot enumerate " + dir) }
+    let mut present = false
+    for name in names {
+        if host_path_join(dir, name) == path { present = true; break }
+    }
+    let text = if present { driver_tool_read(path)? } else { "" }
+    let digest = semantic_external(path, present, text)?
+    entries.push(semantic_field(path) + digest)
+    return Ok(void)
+}
+
+fn verify_external_inputs(norm: String, report: VerifyReport) -> Result[void, String] {
+    let stem = if ends_with(norm, ".kova") { byte_slice(norm, 0, byte_len(norm) - 5) } else { norm }
+    verify_external(stem + ".verify.json", report.dep_digests)?
+    let project = scan_find_project_root(norm)
+    let root = if project == "" { scan_path_dirname(norm) } else { project }
+    return verify_external(host_path_join(root, "contract.lock"), report.lock_digests)
+}
 
 fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                                opts: VerifyOptions, mut report: VerifyReport) -> VerifyReport {
@@ -597,7 +630,10 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         return report
     }
     report.target_files.push(norm)
-    report.source_file_digests.push(norm + "=" + sha256_hex(src))
+    let loop_owners = DomainMap[i64, u32].new()
+    defer loop_owners.destroy()
+    let graph = SemanticGraph.new()
+    defer graph.destroy()
 
     // Check if the target file imports upstream packages; if so, compile upstream via QueryDb.
     let hdr = scan_package_imports_detailed(src)
@@ -627,15 +663,20 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             defer resolved.destroy()
             let same = scan_resolve_same_package_import(spec.path, cur_dir, hdr.pkg_name, include_tests, resolved)
             let ok = same || scan_resolve_import_files_from(spec.path, cur_dir, roots, include_tests, resolved)
-            if ok {
-                let mut ri: i64 = 0
-                while ri < resolved.len() {
-                    let rp = scan_normalize_path(resolved.index_get(ri))
-                    ri += 1
-                    if !visited.contains(rp) {
-                        let _ = visited.insert(rp, true)
-                        queue.push(rp)
-                    }
+            // Minimal proof sysroots may rely on intrinsic scalar comparisons.
+            // An explicit import still has to resolve.
+            if !ok && !spec.implicit_cmp && !scan_is_compiler_virtual_std_module(spec.path) {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = "cannot resolve proof import " + spec.path
+                return report
+            }
+            let mut ri: i64 = 0
+            while ri < resolved.len() {
+                let rp = scan_normalize_path(resolved.index_get(ri))
+                ri += 1
+                if !visited.contains(rp) {
+                    let _ = visited.insert(rp, true)
+                    queue.push(rp)
                 }
             }
         }
@@ -645,6 +686,12 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         let file_pkg_map = DomainMap[String, String].with_capacity(16)
         let sib_scanned = DomainMap[String, bool].with_capacity(8)
         let pkg_names = DomainVec[String].new()
+        defer {
+            for entry in pkg_files { entry.value.destroy() }
+            for entry in pkg_dep_files { entry.value.destroy() }
+            pkg_files.destroy()
+            pkg_dep_files.destroy()
+        }
         defer pkg_names.destroy()
         defer file_pkg_map.drop()
         defer sib_scanned.drop()
@@ -652,13 +699,21 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         while qi < queue.len() {
             let up_path = queue.index_get(qi)
             qi += 1
-            let up_src = driver_tool_read(up_path) catch { continue }
-            report.dep_digests.push(up_path + "=" + sha256_hex(up_src))
+            let up_src = driver_tool_read(up_path) catch err {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = "cannot read proof dependency " + up_path + ": " + err
+                return report
+            }
             let up_hdr = scan_package_imports_detailed(up_src)
             defer up_hdr.destroy()
             let up_pkg = if up_hdr.pkg_name != "" { up_hdr.pkg_name } else { up_path }
             let _ = file_pkg_map.insert(up_path, up_pkg)
             if up_pkg == "std.contracts.axioms" || ends_with(up_path, "contracts/axioms.kova") || ends_with(up_path, "contracts\\axioms.kova") {
+                // The axiom module is a TCB input in its own right. Only
+                // depended definitions are attributed to individual targets.
+                let manifest = blake3_hex(proof_expression(up_src))
+                report.dep_digests.push("tcb:" + manifest)
+                let _ = graph.add("tcb:std.contracts.axioms", up_path, manifest)
                 report.axioms_source = up_src
                 report.axioms_source_path = up_path
             }
@@ -705,18 +760,21 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                 defer ures.destroy()
                 let usame = scan_resolve_same_package_import(uspec.path, up_dir, up_pkg, include_tests, ures)
                 let uok = usame || scan_resolve_import_files_from(uspec.path, up_dir, roots, include_tests, ures)
-                if uok {
-                    let mut uri: i64 = 0
-                    while uri < ures.len() {
-                        let urp = scan_normalize_path(ures.index_get(uri))
-                        uri += 1
-                        if let Some(dvec) = pkg_dep_files.get(up_pkg) {
-                            dvec.push(urp)
-                        }
-                        if !visited.contains(urp) {
-                            let _ = visited.insert(urp, true)
-                            queue.push(urp)
-                        }
+                if !uok && !uspec.implicit_cmp {
+                    report.exit_code = VERIFY_EXIT_USAGE
+                    report.error_message = "cannot resolve proof dependency " + uspec.path + " from " + up_path
+                    return report
+                }
+                let mut uri: i64 = 0
+                while uri < ures.len() {
+                    let urp = scan_normalize_path(ures.index_get(uri))
+                    uri += 1
+                    if let Some(dvec) = pkg_dep_files.get(up_pkg) {
+                        dvec.push(urp)
+                    }
+                    if !visited.contains(urp) {
+                        let _ = visited.insert(urp, true)
+                        queue.push(urp)
                     }
                 }
             }
@@ -772,31 +830,37 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         if db.pkgs.len() > 0 {
             let mut exec_opts = DagExecOptions.parallel(1)
             exec_opts.emit_artifacts = false
-            if let Ok(dag_rep) = execute_dag_incremental(db, exec_opts) {
-                dag_rep.destroy()
-                let mut hi: i64 = 0
-                while hi < db.pkg_exports.len() {
-                    let pe = db.pkg_exports.index_get(hi)
-                    if pe.has_exports { merged_exports.merge_from(pe.exports) }
-                    hi += 1
-                }
-                hi = 0
-                while hi < db.pkg_hirs.len() {
-                    let he = db.pkg_hirs.index_get(hi)
-                    if he.has_hir { upstream_hirs.push(he.hir) }
-                    hi += 1
-                }
+            let dag_rep = execute_dag_incremental(db, exec_opts) catch {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = "cannot compile proof dependencies for " + norm
+                return report
+            }
+            let failed = dag_rep.total_errors > 0
+            dag_rep.destroy()
+            if failed {
+                report.exit_code = VERIFY_EXIT_USAGE
+                report.error_message = "cannot compile proof dependencies for " + norm
+                return report
+            }
+            for pe in db.pkg_exports {
+                if pe.has_exports { merged_exports.merge_from(pe.exports) }
+            }
+            for he in db.pkg_hirs {
+                if he.has_hir { upstream_hirs.push(he.hir) }
             }
         }
-        let mut ci: i64 = 0
-        while ci < pkg_names.len() {
-            let pn = pkg_names.index_get(ci)
-            ci += 1
-            if let Some(fvec) = pkg_files.get(pn) { fvec.destroy() }
-            if let Some(dvec) = pkg_dep_files.get(pn) { dvec.destroy() }
+        let upstream_streams = DomainVec[SyntaxTokenStream].new()
+        defer {
+            for item in upstream_streams { item.destroy() }
+            upstream_streams.destroy()
         }
-        pkg_files.destroy()
-        pkg_dep_files.destroy()
+        for file in db.files {
+            upstream_streams.push(lex_syntax_source(file.content, file.path, 0))
+        }
+        for entry in db.pkg_hirs {
+            if !entry.has_hir { continue }
+            proof_collect(graph, entry.hir, entry.hir.contracts, upstream_streams, loop_owners)
+        }
     }
 
     // Parse and compile entry target file directly into real TypedHir + HirContract!
@@ -855,7 +919,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     defer loop_contracts.destroy()
     let contract_errors = DomainVec[String].with_capacity(4)
     defer contract_errors.destroy()
-    verify_extract_loop_invariants(asts, streams, file_paths, hir, ctx, loop_contracts, contract_errors)
+    verify_extract_loop_invariants(asts, streams, file_paths, hir, ctx, loop_contracts, loop_owners, contract_errors)
     ctx.destroy()
 
     hir = hir_run_borrow_pass_for_target(hir, target)
@@ -908,9 +972,18 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         }
     }
 
-    return verify_run_hir(hir, contracts, file_paths, opts, |path: String, text: String| -> Result[void, String] {
+    proof_collect(graph, hir, contracts, streams, loop_owners)
+    let selected = report.target_functions.len()
+    report = verify_run_hir(hir, contracts, graph, file_paths, opts, |path: String, text: String| -> Result[void, String] {
         return driver_tool_write(path, text)
     }, report)
+    if selected < report.target_functions.len() && report.error_message == "" {
+        verify_external_inputs(norm, report) catch err {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = "cannot bind verification inputs for " + norm + ": " + err
+        }
+    }
+    return report
 }
 
 // ── Native Counterexample Runtime Replay & `model_divergence` Detector ────────
@@ -2618,8 +2691,11 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         }
         let mut matches = 0
         for target in report.targets { if target.fn_name == f.target { matches += 1 } }
-        let fresh = report.target_files.len() == 1 && report.source_file_digests.len() == 1 &&
-            report.source_file_digests.index_get(0) == report.target_files.index_get(0) + "=" + f.source_digest
+        let mut fresh = false
+        if report.target_files.len() == 1 {
+            let target_src = driver_tool_read(report.target_files.index_get(0)) catch { "" }
+            fresh = target_src != "" && sha256_hex(target_src) == f.source_digest
+        }
         f.state = adjudicate_tripartite(f, matches == 1, fresh, verify_is_rule_revoked(f.rule_version, revoked))
         report.framework = f
         report.cert_entries.push("framework=" + sha256_hex(raw))

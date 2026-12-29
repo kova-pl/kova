@@ -402,6 +402,15 @@ if(KEEL_NODE_EXECUTABLE)
             set_tests_properties(kova_wasm_trace_recorder_tests PROPERTIES
                 ENVIRONMENT "CLANG=${KEEL_WASM_CLANG}")
         endif()
+        set(_kova_match_targets "")
+        foreach(_arch IN ITEMS wasm32 wasm64)
+            if(KEEL_HAS_RUNTIME_${_arch})
+                list(APPEND _kova_match_targets "${_arch}")
+            endif()
+        endforeach()
+        list(JOIN _kova_match_targets " " _kova_match_archs)
+        set_property(TEST kova_kov2083_match_parity APPEND PROPERTY ENVIRONMENT
+            "KOVA_MATCH_NODE=${KEEL_NODE_EXECUTABLE}" "KOVA_MATCH_WASM=${_kova_match_archs}")
         function(kova_add_wasm_node_test name mode)
             add_test(NAME "${name}" COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_cli.mjs"
@@ -1717,6 +1726,16 @@ endforeach()
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        kova_kov2144_copy_cost_cli
+        kova_kov2144_copy_cost_o0
+        kova_kov2144_copy_cost_o2
+        kova_kov2062_comparison_check
+        kova_kov2062_comparison_run
+        kova_comparison_query_evidence
+        kova_comparison_lint_evidence
+        kova_comparison_reject
+        kova_comparison_dispatch
+        kova_kov1913_worktree_handoff
         kova_comptime_check_extensions
         kova_btree_ord_migration_unit
         kova_btree_ord_migration
@@ -1758,6 +1777,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_sim_bounded_conc_cancel
         kova_fixed_int_semantics
         kova_fixed_width_numeric_trap_matrix
+        kova_kov1916_semantic_diff
         kova_kov2098_vec_into_iter_o1
         kova_kov2098_vec_into_iter_o1_sanitize
         kova_kov2099_iter_adapter_trace
@@ -1775,6 +1795,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2077_match_evolution
         kova_kov2079_kov2080_pattern_matching
         kova_kov2080_pattern_coverage_unit_tests
+        kova_kov2081_match_ownership
+        kova_kov2081_match_cancel
+        kova_kov2081_match_cleanup
+        kova_kov2083_match_parity
+        kova_kov2083_match_cancel
         kova_kov1791_borrowed_match_drop
         kova_kov1792_borrowed_escapes
         kova_kov2137_object_copy_ownership
@@ -1874,6 +1899,17 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_http_tls_tests
         kova_rt_select_cancel
         kova_kov1997_goosedb_numeric_perf
+        kova_kov2012_goosedb_view
+        kova_kov2013_goosedb_scan
+        kova_kov2014_ui_cross_generation
+        kova_kov2006_agent_parity
+        kova_kov2116_fastlanes
+        kova_kov2116_closure_evidence
+        kova_kov2149_copy_snapshot_o0
+        kova_kov2149_copy_snapshot_o2
+        kova_kov2149_argument_order_llvm_o0
+        kova_kov2149_argument_order_llvm_o2
+        kova_kov2149_argument_order_direct_cbpir
         kova_kov2025_dev_ci_release_matrix
         kova_kov2087_pattern_coverage_oracle
         kova_kov2000_lifetime_flow_witness
@@ -1882,6 +1918,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_mega2b_borrow_views_conformance
         kova_kov2004_2008_borrow_views_cursor
         kova_kov2009_2011_derived_views_suspend
+        kova_kov2101_cursor_published
+        kova_kov2010_conditional_borrow_views
+        kova_kov2010_conditional_borrow_views_conformance
         kova_kov2002_cleanup_obligations
         kova_kov2002_hir_pir_cleanup_obligations
         kova_kov1910_semantic_diff_caller_impact
@@ -1912,9 +1951,13 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_obs_export_lifecycle_and_redaction
         kova_m23_task_arena_tests
         kova_cross_manager_transfer_cancel
+        kova_kov2041_numeric
         kova_verify_z3_tests
         kova_verify_v2_tests
         kova_verify_honesty_tests
+        kova_ratchet_e1905_tests
+        kova_kov1691_e5_neg
+        kova_kov1691_consumer_matrix
         kova_verify_trust_replay_tests
         kova_verify_ghost_erasure_kov1871
         kova_kov1903_evidence

@@ -110,6 +110,7 @@ pub struct FnCheckState {
     pub has_errdefer: bool,
     pub in_ghost: bool,
     pub in_ghost_block: bool,
+    pub in_match_guard: bool,
     pub default_depth: i64,
     pub allow_builder_init: bool,
     pub local_start: u32,
@@ -152,6 +153,7 @@ impl FnCheckState {
             has_errdefer: false,
             in_ghost: false,
             in_ghost_block: false,
+            in_match_guard: false,
             default_depth: 0,
             allow_builder_init: false,
             local_start: local_start,
@@ -600,23 +602,44 @@ pub fn hir_type_contains_callable(hir: TypedHir, scoped_only: bool, tid: TypeId,
 }
 
 pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if depth > 4 || tid == HIR_NONE { return false }
+    return contains_storage_kind(hir, false, tid, depth, None)
+}
+
+pub fn hir_type_contains_callback(hir: TypedHir, tid: TypeId) -> bool {
+    return contains_storage_kind(hir, true, tid, 0, None)
+}
+
+// Keep shallow queries allocation-free. For deeper storage, follow each
+// type once: a back edge alone is not evidence of a slice or callback.
+fn contains_storage_kind(hir: TypedHir, callbacks: bool, tid: TypeId, depth: i64,
+                         seen: Option[DomainMap[u32, bool]]) -> bool {
+    if tid == HIR_NONE { return false }
+    if depth > 64 { return true }
+    if let Some(visited) = seen {
+        if visited.contains(tid) { return false }
+        let _ = visited.insert(tid, true)
+    } else if depth >= 4 {
+        let visited = DomainMap[u32, bool].new()
+        defer visited.destroy()
+        return contains_storage_kind(hir, callbacks, tid, depth, Some(visited))
+    }
     let r = hir.pool.type_row(tid)
+    if callbacks && hir.pool.is_callable(tid) { return true }
     if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_REF {
-        return true
+        return !callbacks || contains_storage_kind(hir, true, r.first, depth + 1, seen)
     }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
        r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
-        return hir_type_contains_borrowed_slice(hir, r.first, depth + 1)
+        return contains_storage_kind(hir, callbacks, r.first, depth + 1, seen)
     }
     if r.kind == HIR_TY_RES {
-        return hir_type_contains_borrowed_slice(hir, r.first, depth + 1) ||
-               hir_type_contains_borrowed_slice(hir, r.second, depth + 1)
+        return contains_storage_kind(hir, callbacks, r.first, depth + 1, seen) ||
+               contains_storage_kind(hir, callbacks, r.second, depth + 1, seen)
     }
     if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
         let mut ti: i64 = 0
         while ti < hir_i64(r.extra_len) {
-            if hir_type_contains_borrowed_slice(hir, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
+            if contains_storage_kind(hir, callbacks, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1, seen) {
                 return true
             }
             ti += 1
@@ -626,7 +649,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
     if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
         let mut gi: i64 = 0
         while gi < hir_i64(r.extra_len) {
-            if hir_type_contains_borrowed_slice(hir, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
+            if contains_storage_kind(hir, callbacks, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1, seen) {
                 return true
             }
             gi += 1
@@ -639,7 +662,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
                 while fi < hir_i64(td.field_len) {
                     let fidx = hir_i64(td.field_start) + fi
                     if fidx >= hir.fields.len() { break }
-                    if hir_type_contains_borrowed_slice(hir, hir.fields.index_get(fidx).type_id, depth + 1) {
+                    if contains_storage_kind(hir, callbacks, hir.fields.index_get(fidx).type_id, depth + 1, seen) {
                         return true
                     }
                     fi += 1
@@ -654,7 +677,7 @@ pub fn hir_type_contains_borrowed_slice(hir: TypedHir, tid: TypeId, depth: i64) 
                     while pi < hir_i64(vd.payload_len) {
                         let pidx = hir_i64(vd.payload_start) + pi
                         if pidx >= hir.extra_u32.len() { break }
-                        if hir_type_contains_borrowed_slice(hir, hir.extra_u32.index_get(pidx), depth + 1) {
+                        if contains_storage_kind(hir, callbacks, hir.extra_u32.index_get(pidx), depth + 1, seen) {
                             return true
                         }
                         pi += 1
@@ -2570,7 +2593,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             name_sym: param_names.index_get(i),
             type_id: inner,
             is_mut: scoped,
-            is_move: false,
+            is_move: (arena.node(arena.extra_at(hir_u32(p_start + i))).flags & AST_FLAG_MOVE) != 0,
             is_self: false,
             is_callback: hir.pool.is_callable(inner),
             local_id: param_lids.index_get(i),
@@ -3720,7 +3743,7 @@ fn check_pat_slice(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveCon
                 hir.diags.error("E0842", sub_n.span, "slice pattern cannot contain more than one `..` rest pattern")
                 slice_invalid = true
             } else {
-                prefix_len = non_rest_cnt
+                prefix_len = subs.len()
             }
             if sub_n.data0 != AST_NONE {
                 let rname = arena.str_at(sub_n.data0)
@@ -3755,12 +3778,12 @@ fn check_pat_slice(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveCon
                 slice_invalid = true
             }
             let wn = arena.node(sub_n.data1)
-            let mut width_ok = false
+            let mut width: u32 = 0
             if wn.kind == AST_PAT_LIT && hir_i64(wn.data0) == TOK_INT && (wn.flags & 1) == 0 {
                 let wp = hir_parse_int_literal_128(arena.str_at(wn.data1))
-                if wp.ok && (wp.hi != 0 || wp.lo > 0) { width_ok = true }
+                if wp.ok && wp.hi == 0 && wp.lo <= 4294967295 { width = builtin.truncate[u32](wp.lo) }
             }
-            if !width_ok {
+            if width == 0 {
                 hir.diags.error("E0843", sub_n.span, "fixed-width slice pattern requires a positive integer byte width")
                 slice_invalid = true
             }
@@ -3782,8 +3805,8 @@ fn check_pat_slice(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveCon
                 span: sub_n.span,
             })
             cur_st.bind_local(bname, lid)
-            subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, rest_ty, lid, sub_n.span, 0, 0))
-            non_rest_cnt += 1
+            subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, rest_ty, lid, sub_n.span, width, 0))
+            non_rest_cnt += hir_i64(width)
         } else {
             let ety = if slice_invalid { HIR_TID_ERROR } else { elem_ty }
             let (sub, next_st) = check_pattern_inner(arena, hir, ctx_opt, cur_st, sub_id, ety, allow_const_bare, pat_bind_base)

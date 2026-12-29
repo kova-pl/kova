@@ -2,6 +2,7 @@ package kova_stage1
 
 import stage1.verify.verify_receipt.{verify_parse_receipt_json, framework_projection}
 import runtime_abi
+import kova_query_build.{qbuild_hir_report}
 import session_config.{compile_session_config_from_env}
 import query_fingerprints.{QUERY_SYMBOLS, QUERY_RECIPES}
 import driver_query_reindex.{driver_query_argv_is_reindex, driver_query_reindex_cli}
@@ -15,7 +16,7 @@ import std.json.{JsonBuilder, JsonCursor}
 import stage1.storage.text.{domain_split}
 import std.text.{contains, byte_address, ends_with, find_byte_offset, parse_i64, replace_all, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query --framework-receipt <path> [--json]\n       kova query <symbol>... [--workspace[=<dir>]] [--root <dir>] [--refresh-workspace] [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id|p:slug>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
+pub const QUERY_USAGE: String = "Usage: kova query --framework-receipt <path> [--json]\n       kova query <symbol>... [--workspace[=<dir>]] [--root <dir>] [--refresh-workspace] [--file <path>] [--evidence <path>] [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id|p:slug>] [--batch] [--json [--schema=3|--schema=kova.query.v3]|--format=json|agent|code] [--semantic] [--layer=l0|all] [--full] [--limit=N] [--timings]\n       kova query --copy-costs --file <path> [--threshold=<bytes>] [--pointer-width=32|64] [--json]\n       kova query --reindex [--root <dir>] [--out <path>] [--doc-examples <path>] [--update-fingerprints] [--check]\n       kova query --check-index [--root <dir>] [--out <path>] [--doc-examples <path>]\n"
 
 pub fn driver_query_inspect_api_surface(args: DomainVec[String], compiler_exe: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     let mut argv = Vec[String].with_capacity(args.len())
@@ -2093,7 +2094,34 @@ fn query_error(message: String, status: i64, json: bool, schema: i64, out: fn(St
     return driver_write(message, err, status)
 }
 
+fn query_copy_costs(argv: DomainVec[String], out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut path = ""
+    let mut width: i64 = 0
+    let mut threshold: i64 = -1
+    let mut mode = "text"
+    let mut i = 3
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--json" || arg == "--format=json" { mode = "json" }
+        else if arg == "--file" && path == "" && i < argv.len() {
+            path = argv.index_get(i)
+            i += 1
+        } else if starts_with(arg, "--threshold=") && threshold < 0 {
+            threshold = query_number(str_slice(arg, 12, str_len(arg))) ?? { return driver_write(QUERY_USAGE, err, 2) }
+        } else if arg == "--pointer-width=32" && width == 0 { width = 32 }
+        else if arg == "--pointer-width=64" && width == 0 { width = 64 }
+        else { return driver_write(QUERY_USAGE, err, 2) }
+    }
+    if path == "" { return driver_write(QUERY_USAGE, err, 2) }
+    let report = qbuild_hir_report(path, argv.index_get(0), mode, threshold, width) catch msg {
+        return driver_write(msg + "\n", err, 1)
+    }
+    return driver_write(report + (if mode == "json" { "\n" } else { "" }), out, 0)
+}
+
 pub fn driver_query_cli(argv: DomainVec[String], version: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    if argv.len() > 2 && argv.index_get(2) == "--copy-costs" { return query_copy_costs(argv, out, err) }
     if argv.len() >= 3 && argv.index_get(2) == "--framework-receipt" {
         if argv.len() != 4 && !(argv.len() == 5 && argv.index_get(4) == "--json") {
             return driver_write(QUERY_USAGE, err, 2)

@@ -35,6 +35,7 @@ import kova_hir_borrow.{hir_run_borrow_pass_for_target, hir_validate_unsafe_poli
 import kova_hir_check.{hir_run_check_pass_with_templates}
 import kova_hir_check_closures.{FnCheckState}
 import kova_hir_check_expr.{check_expr}
+import kova_hir_bmeta.{hir_publish_callables}
 import kova_hir_model
 import kova_hir_mono.{hir_run_monomorphize_with_templates}
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
@@ -57,6 +58,7 @@ import llvm_ir_lower
 import llvm_lower_cgu
 import llvm_lower_link
 import runtime_abi
+import driver_copy_cost.{driver_copy_cost_report}
 import driver_inspect_hir.{driver_inspect_hir_emit}
 import sema_json.{sema_json_emit_entry}
 import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_domain_args, RtsCliResult}
@@ -91,7 +93,7 @@ import std.mem.{ArenaMgr}
 import stage1.storage.command.{domain_command}
 import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
-import std.text.{contains, copy_string, ends_with, starts_with}
+import std.text.{parse_i64, contains, copy_string, ends_with, starts_with}
 import runtime_abi.{host_path_basename}
 
 extern "C" fn kova_obs_emit(event_kind: u16, flags: u16, task_id: u32, loc_id: u32, arg0: u64, arg1: u64) -> void
@@ -452,6 +454,10 @@ fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOp
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
         direct_backend: cfg.direct_backend, wasm_debug: cfg.wasm_debug, freestanding_archive: cfg.freestanding_archive,
         session: cfg.session,
+        libc_mode: "", keep_object: "", inspect_shared: false, retain_debug_object: false,
+        split_dwarf_name: "", split_dwarf_output: "", verify_llvm: true, wasm_bridge: false,
+        libraries: "", global_cache_dir: "", require_materialization: false, test_heap_budget: false,
+        release_cgus: false, macho_hotpatch: false,
     }
 }
 
@@ -510,7 +516,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
                 }, true, debug_cache)
             } else { direct_emit_cgu_bytes_with_cache(
                 lil_bytes_addr(blob), blob.len(), eff_triple, is_entry && defines_vtables, false, shard_fns,
-                debug_cache,
+                debug_cache, defines_vtables
             ) }
             match emitted {
                 Ok(obj) => {
@@ -655,6 +661,11 @@ fn qbuild_lower_view_to_cas(cfg: QbuildBackendConfig, pkg_name: String,
                             view: CbpirView, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let cbpir_bytes = view.blob
     let hdr = view.header
+    // The erased axiom kernel has no runtime object. Even an empty Mach-O
+    // contributes section-local symbols to a relocatable link.
+    if !is_entry_pkg && pkg_name == "std.contracts.axioms" {
+        return Ok((DomainVec[CguObjectHandle].new(), 0, 0))
+    }
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
     let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(view))
@@ -828,16 +839,17 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, Str
     let st = query_stat_file(path)
     if !st.exists { return Err("file not found: " + path) }
     let raw = copy_string(unsafe { keel_read_file(path) })
-    let content = if ends_with(path, ".bmeta") { build_json_text(raw, "declarations") } else { raw }
+    let content = query_source_text(path, raw)?
     if ends_with(path, ".bmeta") {
+        let decls = build_json_text(raw, "declarations")
         let summary = build_json_raw(raw, "summary")
         let ownership = build_json_raw(summary, "ownership")
         let owner = build_json_text(ownership, "owner")
-        if owner == "" || !str_starts_with(content, "package " + owner + "\n") { return Err(FACT_OWNERSHIP_ERROR) }
+        if owner == "" || !str_starts_with(decls, "package " + owner + "\n") { return Err(FACT_OWNERSHIP_ERROR) }
         let items = bmeta_decode_ownership_summary(ownership, owner)?
         defer items.destroy()
         let layers = build_json_raw(summary, "bmeta_layers")
-        if build_json_text(layers, "ownership_binding") != blake3_hex(content + build_json_text(ownership, "layout_fingerprint")) {
+        if build_json_text(layers, "ownership_binding") != blake3_hex(decls + build_json_text(ownership, "layout_fingerprint")) {
             return Err(FACT_OWNERSHIP_ERROR)
         }
     }
@@ -1941,7 +1953,9 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
 
     let sysroot_override = cfg.session.std_sysroot
     let bundle = if !str_eq(sysroot_override, "") { sysroot_override } else { sysroot_find_existing_bundle(compiler_exe) }
-    let bundle_st = if !str_eq(bundle, "") { query_stat_file(bundle) } else { QueryFileStat { exists: false, size: 0, mtime_ns: 0 } }
+    let bundle_st = if !str_eq(bundle, "") { query_stat_file(bundle) } else { QueryFileStat { exists: false, size: 0, mtime_ns: 0,
+        device: 0, inode: 0, ctime_ns: 0, mode: 0, has_identity: false,
+    } }
 
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
@@ -3350,6 +3364,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         if !vec_contains_u32(graph.user_pkg_ids, pid) || qbuild_is_sysroot_pkg(db, pid) { continue }
         let rec = db.pkgs.index_get(qdb_i64(pid))
         let ae = db.pkg_artifacts.index_get(qdb_i64(pid))
+        if pid != graph.entry_pkg_id && rec.pkg_name == "std.contracts.axioms" { continue }
         let pkg_rep = rep.pkgs.index_get(qdb_i64(pid))
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
         let is_entry = pid == graph.entry_pkg_id
@@ -3553,10 +3568,7 @@ pub fn kova_query_build_target(plan: DriverCommandPlan, compiler_exe: String, pr
     return result
 }
 
-fn qbuild_check_json_import_diags(import_diags: DomainVec[QbuildImportDiag], input: String) {
-    let out = buf_new()
-    defer { unsafe { keel_buf_free(out) } }
-    buf_push_str(out, "{\"targets\":[{\"path\":" + bmeta_quote(input) + ",\"diagnostics\":[")
+fn qbuild_append_json_import_diags(out: i64, import_diags: DomainVec[QbuildImportDiag]) {
     let mut first = true
     for i in 0..import_diags.len() {
         let d = import_diags.index_get(i)
@@ -3572,68 +3584,106 @@ fn qbuild_check_json_import_diags(import_diags: DomainVec[QbuildImportDiag], inp
             ",\"package\":" + bmeta_quote(d.package) +
             ",\"message\":" + bmeta_quote(d.message) + "}")
     }
+}
+
+fn qbuild_check_json_import_diags(import_diags: DomainVec[QbuildImportDiag], input: String) {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    buf_push_str(out, "{\"targets\":[{\"path\":" + bmeta_quote(input) + ",\"diagnostics\":[")
+    qbuild_append_json_import_diags(out, import_diags)
     buf_push_str(out, "]}]}")
     println(buf_as_str(out))
+}
+
+fn qbuild_loan_site(kind: String, file: String, span: AstSpan) -> String {
+    return "{\"kind\":" + bmeta_quote(kind) + ",\"file\":" + bmeta_quote(file) +
+        ",\"line\":" + fmt_u64(builtin.to[u64](span.line)) +
+        ",\"col\":" + fmt_u64(builtin.to[u64](span.col)) + "}"
 }
 
 fn qbuild_check_json(db: QueryDb, rep: DagExecReport, import_diags: DomainVec[QbuildImportDiag], input: String, cc_rep: ComptimeCheckReport) {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
-    buf_push_str(out, "{\"targets\":[{\"path\":" + bmeta_quote(input) + ",\"diagnostics\":[")
-    let mut first = true
-    for ii in 0..import_diags.len() {
-        let id = import_diags.index_get(ii)
-        if !first { buf_push_str(out, ",") }
-        first = false
-        let severity = if id.is_error { "error" } else { "warning" }
-        let dline = if id.line > 0 { id.line } else { 1 }
-        let dcol = if id.col > 0 { id.col } else { 1 }
-        buf_push_str(out, "{\"code\":" + bmeta_quote(id.code) + ",\"severity\":" + bmeta_quote(severity) +
-            ",\"file\":" + bmeta_quote(id.file) +
-            ",\"line\":" + fmt_u64(builtin.bitcast[u64](dline)) +
-            ",\"col\":" + fmt_u64(builtin.bitcast[u64](dcol)) +
-            ",\"package\":" + bmeta_quote(id.package) +
-            ",\"message\":" + bmeta_quote(id.message) + "}")
-    }
+    // Report independent errors in sibling sources under their own targets.
+    // Keep dependency errors with the requested client and never discard a
+    // sibling diagnostic, including when only a sibling failed.
+    let paths = DomainVec[String].new()
+    let groups = DomainMap[String, i64].new()
+    defer paths.destroy()
+    defer groups.destroy()
+    let entry = scan_normalize_path(input)
+    paths.push(input)
+    let _ = groups.insert(input, buf_new())
+    qbuild_append_json_import_diags(groups.index_get(input), import_diags)
     for i in 0..rep.pkgs.len() {
         let pid = qdb_i64(rep.pkgs.index_get(i).pkg_id)
         let he = db.pkg_hirs.index_get(pid)
         if !he.has_hir { continue }
+        let mut has_entry_error = false
+        for diag in he.hir.diags.items {
+            let idx = builtin.to[i64](diag.span.file_id)
+            if diag.severity == HIR_DIAG_ERROR && idx < db.files.len() && db.files.index_get(idx).path == entry {
+                has_entry_error = true
+                break
+            }
+        }
         for j in 0..he.hir.diags.items.len() {
             let d = he.hir.diags.items.index_get(j)
-            if !first { buf_push_str(out, ",") }
-            first = false
             let severity = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
             let dfid = builtin.to[i64](d.span.file_id)
             let dfile = if dfid >= 0 && dfid < db.files.len() {
                 db.files.index_get(dfid).path
             } else { input }
+            let target = if has_entry_error && dfile != entry { dfile } else { input }
+            if !groups.contains(target) {
+                paths.push(target)
+                let _ = groups.insert(target, buf_new())
+            }
+            let group = groups.index_get(target)
+            if buf_as_str(group) != "" { buf_push_str(group, ",") }
             let dline = if builtin.to[i64](d.span.line) > 0 { builtin.to[i64](d.span.line) } else { 1 }
             let dcol = if builtin.to[i64](d.span.col) > 0 { builtin.to[i64](d.span.col) } else { 1 }
+            let mut related = ""
+            if let Some(created) = d.loan_created {
+                if let Some(reused) = d.loan_reused {
+                    related = ",\"related\":[" + qbuild_loan_site("created", dfile, created) + "," +
+                        qbuild_loan_site("invalidated", dfile, d.span) + "," + qbuild_loan_site("reused", dfile, reused) + "]"
+                }
+            }
             let dhint = diagnostic_recipe_hint(d.code)
-            buf_push_str(out, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
+            buf_push_str(group, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
                 ",\"file\":" + bmeta_quote(dfile) +
                 ",\"line\":" + fmt_u64(builtin.bitcast[u64](dline)) +
                 ",\"col\":" + fmt_u64(builtin.bitcast[u64](dcol)) +
                 ",\"package\":" + bmeta_quote(db.pkgs.index_get(pid).pkg_name) +
-                ",\"message\":" + bmeta_quote(d.msg) +
+                ",\"message\":" + bmeta_quote(d.msg) + related +
                 (if dhint != "" { ",\"hint\":" + bmeta_quote(dhint) } else { "" }) + "}")
         }
     }
-    buf_push_str(out, "]")
-    if cc_rep.status_ids.len() > 0 {
-        buf_push_str(out, ",\"comptime_checks\":[")
-        let mut ci: i64 = 0
-        while ci < cc_rep.status_ids.len() {
-            if ci > 0 { buf_push_str(out, ",") }
-            buf_push_str(out, "{\"id\":" + bmeta_quote(cc_rep.status_ids.index_get(ci)) +
-                ",\"status\":" + bmeta_quote(cc_rep.status_kinds.index_get(ci)) +
-                ",\"reason\":" + bmeta_quote(cc_rep.status_reasons.index_get(ci)) + "}")
-            ci += 1
-        }
+    buf_push_str(out, "{\"targets\":[")
+    for i in 0..paths.len() {
+        let path = paths.index_get(i)
+        let group = groups.index_get(path)
+        if i > 0 { buf_push_str(out, ",") }
+        buf_push_str(out, "{\"path\":" + bmeta_quote(path) + ",\"diagnostics\":[")
+        buf_push_str(out, buf_as_str(group))
         buf_push_str(out, "]")
+        if i == 0 && cc_rep.status_ids.len() > 0 {
+            buf_push_str(out, ",\"comptime_checks\":[")
+            let mut ci: i64 = 0
+            while ci < cc_rep.status_ids.len() {
+                if ci > 0 { buf_push_str(out, ",") }
+                buf_push_str(out, "{\"id\":" + bmeta_quote(cc_rep.status_ids.index_get(ci)) +
+                    ",\"status\":" + bmeta_quote(cc_rep.status_kinds.index_get(ci)) +
+                    ",\"reason\":" + bmeta_quote(cc_rep.status_reasons.index_get(ci)) + "}")
+                ci += 1
+            }
+            buf_push_str(out, "]")
+        }
+        buf_push_str(out, "}")
+        buf_free(group)
     }
-    buf_push_str(out, "}]}")
+    buf_push_str(out, "]}")
     println(buf_as_str(out))
 }
 
@@ -3991,6 +4041,7 @@ fn qbuild_pco_extract_while_invariants(arena: AstArena, stream: SyntaxTokenStrea
                         span: ann.span,
                         source_text: qbuild_pco_tokens_source_text(stream, start, end),
                         reason: "",
+                        public_source: false,
                     })
                 }
             } else {
@@ -4144,6 +4195,7 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         coro_mode: cfg.coro_mode,
         optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
         split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
+        coff_executable: false, bench_profile: false, tls_pic: false,
     })
     if result.diagnostic != "" { return Err(result.diagnostic) }
     if cfg.obs_mode != "train" { return Ok(result.ll) }
@@ -4392,10 +4444,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     let mut qdb_cfg = QueryDbConfig.default_config()
     qdb_cfg.target = HirTargetLayout {
-        triple: resolved_analysis_triple,
+        triple: qbuild_resolve_direct_triple(target_triple),
         ptr_size: qdb_u32(resolved_ptr_bytes),
         ptr_align: qdb_u32(resolved_ptr_bytes),
         max_copy_bytes: 64,
+        trusted_pure_ffi_csv: "",
     }
     let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
         "\naspect=" + (env_get("KOVA_ASPECT_MODE") ?? "")
@@ -4403,6 +4456,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     if !str_eq(emit_analysis_path, "") || has_pco_facts {
         qdb_cfg.max_ast_entries = 0
         qdb_cfg.max_hir_entries = 0
+        qdb_cfg.max_memory_bytes = 0
+    }
+    let emit_llvm = driver_has_option(plan, "--emit-llvm")
+    let check_bundle = wasm_layered && plan.command == "check" && !emit_llvm && !inspect && !metadata
+    let llvm_only = plan.command == "build" && emit_llvm && !emit_obj
+    let need_objects = check_bundle || (plan.command == "build" && !llvm_only) || plan.command == "run" || is_test_cmd
+    // Object collection consumes every package artifact after DAG execution.
+    // The daemon LRU must not evict early dependencies from this one-shot build.
+    if need_objects {
+        qdb_cfg.max_artifact_entries = 0
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
@@ -4499,10 +4562,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
     }
 
-    let emit_llvm = driver_has_option(plan, "--emit-llvm")
-    let check_bundle = wasm_layered && plan.command == "check" && !emit_llvm && !inspect && !metadata
-    let llvm_only = plan.command == "build" && emit_llvm && !emit_obj
-    let need_objects = check_bundle || (plan.command == "build" && !llvm_only) || plan.command == "run" || is_test_cmd
     if need_objects && !no_cache && !str_eq(cas_root, "") {
         if let Ok(cas) = build_cas_open(cas_root) { build_cas_close(cas) }
     }
@@ -4585,7 +4644,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     host_set_build_timing_metric(timings, 13, if !no_cache && rep.recomputed_pkgs > 0 && rep.green_skipped_pkgs > 0 { 1 } else { 0 })
     host_set_build_timing_metric(timings, 14, rep.total_pkgs)
     host_set_build_timing_metric(timings, 15, if no_cache { 1 } else { 0 })
-    let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
+    let check_json = plan.command == "check" && (driver_option(plan, "--format") == Some("json") || driver_has_option(plan, "--json"))
     let mut cc_report = empty_comptime_check_report()
     if rep.total_errors > 0 {
         if plan.command == "check" && !driver_has_option(plan, "--syntax-only") {
@@ -4809,17 +4868,20 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let pkg = db.pkgs.index_get(pid).pkg_name
             let wire = qbuild_wire_json(he.hir, pkg)
             if metadata {
-                let decls = hir_wire_declarations(he.hir, pkg)
+                let (calls, fields) = hir_publish_callables(he.hir, pkg, db.config().target) catch err { return qbuild_err(err) }
+                let header = "package " + pkg + "\n"
+                let types = hir_wire_declarations(he.hir, pkg)
+                let decls = header + calls + str_slice(types, header.len(), types.len())
                 let exp_digest = db.pkg_exports.index_get(pid).meta.value_digest
-                let digest = blake3_hex("kova.bmeta.l3.v1\n" + decls + "\n" + wire + "\n" + fmt_u64(exp_digest))
+                let digest = blake3_hex("kova.bmeta.l3.v1\n" + decls + "\n" + wire + "\n" + fields + "\n" + fmt_u64(exp_digest))
                 let items = hir_bmeta_ownership_items(he.hir, pkg)
                 defer items.destroy()
                 let target = qbuild_resolve_direct_triple(target_triple)
                 let ownership = bmeta_encode_ownership_summary(items, pkg, target)
                 let layout = build_json_text(ownership, "layout_fingerprint")
-                println("{\"declarations\":" + bmeta_quote(decls) + ",\"summary\":{\"wire\":" + wire +
+                println("{\"declarations\":" + bmeta_quote(decls) + ",\"summary\":{" + fields + ",\"wire\":" + wire +
                     ",\"ownership\":" + ownership + ",\"facts_v5\":" + bmeta_encode_v5_section(pkg, target, "[]") +
-                    ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(digest) +
+                    ",\"bmeta_layers\":{\"abi\":\"l3_abi_v3\",\"l3_entry_abi\":" + bmeta_quote(digest) +
                     ",\"ownership_semantic\":" + build_json_raw(ownership, "semantic_fingerprint") +
                     ",\"layout_abi\":" + bmeta_quote(layout) +
                     ",\"ownership_binding\":" + bmeta_quote(blake3_hex(decls + layout)) + "}}}")
@@ -4857,6 +4919,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
         session: sess,
+        keep_object: "", inspect_shared: false, freestanding_archive: "", export_only: false,
+        package_object: false, retain_debug_object: false, split_dwarf_name: "", split_dwarf_output: "",
+        verify_llvm: true, require_materialization: false, release_cgus: false, macho_hotpatch: false
     }
 
     if plan.command == "run" || is_test_cmd {
@@ -4995,21 +5060,26 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
         return 0
     }
+    // Both archive paths accept object members only, never linker libraries.
+    let archive_backend_opts = LilBackendOptions {
+        target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level,
+        sanitizer: backend_opts.sanitizer, sanitize_mem: backend_opts.sanitize_mem,
+        obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
+        release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
+        libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
+        session: sess,
+        keep_object: "", inspect_shared: false, freestanding_archive: "", export_only: false,
+        package_object: false, retain_debug_object: false, split_dwarf_name: "", split_dwarf_output: "",
+        verify_llvm: true, wasm_debug: false, wasm_bridge: false, require_materialization: false,
+        test_heap_budget: false, release_cgus: false, macho_hotpatch: false
+    }
     if !str_eq(keep_obj_path, "") {
         if objects.len() == 1 {
             let kbytes = qbuild_read_file_bytes(objects.index_get(0)) catch rerr { return qbuild_err(rerr) }
             defer kbytes.drop()
             qbuild_write_file_bytes(keep_obj_path, kbytes) catch werr { return qbuild_err(werr) }
         } else {
-            let keep_backend_opts = LilBackendOptions {
-                target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level,
-                sanitizer: backend_opts.sanitizer, sanitize_mem: backend_opts.sanitize_mem,
-                obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
-                release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
-                libc_mode: backend_opts.libc_mode, direct_backend: backend_opts.direct_backend,
-                session: sess,
-            }
-            qbuild_link_native_timed(objects, keep_obj_path, 0, keep_backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
+            qbuild_link_native_timed(objects, keep_obj_path, 0, archive_backend_opts, roots, hot_reload, timings) catch lerr { return qbuild_err(lerr) }
         }
     }
     if emit_obj && objects.len() == 1 {
@@ -5017,12 +5087,14 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         defer obj_bytes.drop()
         qbuild_write_file_bytes(output, obj_bytes) catch werr { return qbuild_err(werr) }
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
-    } else if emit_obj && export_only && host_os() == "windows" && !is_wasm_target {
-        // COFF has no ld -r. MSVC LIB flattens these runtime package archives
-        // when assembling the final static library.
-        qbuild_link_native_timed(objects, output, 0, backend_opts, roots, false, timings) catch lerr { return qbuild_err(lerr) }
     } else if emit_obj && objects.len() > 1 {
-        qbuild_merge_relocatable_obj(objects, output, target_triple) catch merr { return qbuild_err(merr) }
+        if host_os() == "windows" && !is_wasm_target {
+            // COFF has no ld -r. Use the native archive writer for both
+            // ordinary and export-only builds, as for --keep-obj.
+            qbuild_link_native_timed(objects, output, 0, archive_backend_opts, roots, false, timings) catch lerr { return qbuild_err(lerr) }
+        } else {
+            qbuild_merge_relocatable_obj(objects, output, target_triple) catch merr { return qbuild_err(merr) }
+        }
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
     } else if wasm_layered {
         let started_ns = unsafe { keel_monotonic_now_ns() }
@@ -5071,6 +5143,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 /// Never writes artifacts or modifies disk caches; preserves strict `body_facts_available: false`
 /// on semantic/syntax errors so broken programs honestly surface `["UNKNOWN"]`.
 pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result[String, String] {
+    return qbuild_hir_report(path, compiler_exe, "inspect", 0, 0)
+}
+
+pub fn qbuild_hir_report(path: String, compiler_exe: String, mode: String,
+                         threshold: i64, width: i64) -> Result[String, String] {
     let sess = compile_session_new("", "", "")
     let mut qdb_cfg = QueryDbConfig.default_config()
     qdb_cfg.max_ast_entries = 0
@@ -5081,6 +5158,7 @@ pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result
     let locked_dep_roots = DomainVec[String].new()
     defer locked_dep_roots.destroy()
     let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots) catch err_msg {
+        if mode != "inspect" { return Err(err_msg) }
         let mut fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
             bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"
@@ -5099,11 +5177,22 @@ pub fn qbuild_inspect_hir_snapshot(path: String, compiler_exe: String) -> Result
     exec_opts.cache_dir = ""
     exec_opts.lazy_bpir = true
     let rep = execute_dag_incremental(db, exec_opts) catch err_msg {
+        if mode != "inspect" { return Err(err_msg) }
         let fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +
             bmeta_quote(path) + ",\"line\":1,\"col\":1,\"message\":" + bmeta_quote(err_msg) + "}]}"
         return Ok(fallback)
     }
     defer rep.destroy()
+    if mode != "inspect" {
+        if rep.total_errors > 0 { return Err("copy costs unavailable, check " + path) }
+        let mut limit = threshold
+        if limit < 0 {
+            let raw = env_get("KOVA_COPY_THRESHOLD_BYTES") ?? { "" }
+            limit = if raw == "" { hir_i64(qdb_cfg.target.max_copy_bytes) } else { parse_i64(raw) ?? { -1 } }
+            if limit < 0 { return Err("invalid KOVA_COPY_THRESHOLD_BYTES") }
+        }
+        return driver_copy_cost_report(db, graph.entry_pkg_id, path, mode, limit, width)
+    }
     return Ok(driver_inspect_hir_emit(db, graph.entry_pkg_id, path, rep.total_errors > 0, rep.diagnostics))
 }

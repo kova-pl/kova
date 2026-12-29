@@ -26,9 +26,9 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.text.{domain_split}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{
-    smt_and, smt_bv_from_lit, smt_ite, smt_no_overflow_add,
+    smt_and, smt_bv_from_lit, smt_implies, smt_ite, smt_no_overflow_add,
     smt_no_overflow_mul, smt_no_overflow_neg, smt_no_overflow_sub,
-    smt_not, smt_or, smt_safe_div,
+    smt_not, smt_or, smt_safe_div, smt_safe_rem,
 }
 import std.text.{byte_at, byte_len, byte_slice, contains, starts_with, trim}
 
@@ -843,8 +843,11 @@ fn mp_parse_or(mut p: MeasureParser) -> (String, bool, MeasureParser) {
         p = p.skip_ws()
         if p.starts_tok("||") {
             p.pos += 2
+            let saved_wd = p.wd
+            p.wd = "true"
             let (rhs, rb, p2) = mp_parse_and(p)
             p = p2
+            p.wd = smt_and(saved_wd, smt_implies(smt_not(lhs), p.wd))
             if !lb || !rb { return ("false", true, p.fail("`||` requires bool operands in `@decreases`")) }
             lhs = smt_or(lhs, rhs)
             lb = true
@@ -862,8 +865,11 @@ fn mp_parse_and(mut p: MeasureParser) -> (String, bool, MeasureParser) {
         p = p.skip_ws()
         if p.starts_tok("&&") {
             p.pos += 2
+            let saved_wd = p.wd
+            p.wd = "true"
             let (rhs, rb, p2) = mp_parse_cmp(p)
             p = p2
+            p.wd = smt_and(saved_wd, smt_implies(lhs, p.wd))
             if !lb || !rb { return ("false", true, p.fail("`&&` requires bool operands in `@decreases`")) }
             lhs = smt_and(lhs, rhs)
             lb = true
@@ -950,7 +956,7 @@ fn mp_parse_mul(mut p: MeasureParser) -> (String, bool, MeasureParser) {
                 p = p.add_wd(smt_safe_div(lhs, rhs, 64, true))
                 lhs = "(bvsdiv " + lhs + " " + rhs + ")"
             } else {
-                p = p.add_wd(smt_safe_div(lhs, rhs, 64, true))
+                p = p.add_wd(smt_safe_rem(rhs, 64))
                 lhs = "(bvsrem " + lhs + " " + rhs + ")"
             }
         } else {

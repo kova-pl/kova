@@ -20,7 +20,7 @@ import kova_hir_check_expr
 import kova_hir_contracts.{check_bodyless_fn_contracts, check_contract_purity, check_contracts_post_effects, check_fn_contracts, check_struct_invariants}
 import kova_hir_budget.{hir_budget_prepare, hir_run_budget_pass}
 import kova_hir_state_machine.{hir_run_state_machine_pass}
-import kova_hir_check_call.{check_call_trait_bounds, check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs}
+import kova_hir_check_call.{ct_getter, check_call_trait_bounds, check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs}
 import std.text.{parse_f32, parse_f64}
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_CORO,
@@ -1226,6 +1226,37 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let (body_blk, _bt, mut st_b) = check_block(arena, stream_opt, hir, ctx, cur_st, sn.data2, HIR_TID_VOID)
         if while_had_builders { builders_restore(st_b.builders, while_before_builders) }
         st_b.pop_scope()
+        // Keep the subject inside the loop, including its final failed test.
+        // Only simple, non-owning tags and bindings can use the flat loop arm.
+        if is_let && while_pat_id != HIR_NONE {
+            let kind = hir.pats.index_get(hir_i64(while_pat_id)).kind
+            if hir_let_needs_match(hir, while_pat_id) ||
+               (kind != HIR_PAT_VARIANT && kind != HIR_PAT_BIND && kind != HIR_PAT_WILDCARD) {
+                let depth = hir_u32(st_b.scope_depth + 1)
+                let exit_stmt = hir.alloc_stmt(HIR_STMT_BREAK, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0)
+                let exit_start = hir_u32(hir.extra_u32.len())
+                hir.extra_u32.push(exit_stmt)
+                let exit_blk = hir_u32(hir.blocks.len())
+                hir.blocks.push(HirBlock {
+                    block_id: exit_blk, stmt_start: exit_start, stmt_len: 1,
+                    tail_expr: HIR_NONE, scope_depth: depth, span: sn.span,
+                })
+                let yes = hir.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_VOID, sn.span, body_blk, 0, 0, 0)
+                let no = hir.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_VOID, sn.span, exit_blk, 0, 0, 0)
+                let dispatch = hir_let_match(hir, sn.span, cond_e, while_pat_id, yes, no, HIR_TID_VOID)
+                let step = hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, sn.span, dispatch, 0, 0, 0)
+                let start = hir_u32(hir.extra_u32.len())
+                hir.extra_u32.push(step)
+                let loop_blk = hir_u32(hir.blocks.len())
+                hir.blocks.push(HirBlock {
+                    block_id: loop_blk, stmt_start: start, stmt_len: 1,
+                    tail_expr: HIR_NONE, scope_depth: depth, span: sn.span,
+                })
+                let always = hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, sn.span, 1, 0, 0, 0)
+                let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags & ~AST_FLAG_LET_FORM, HIR_TID_VOID, sn.span, always, loop_blk, HIR_NONE, 0)
+                return (sid, HIR_TID_VOID, st_b)
+            }
+        }
         let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags, HIR_TID_VOID, sn.span, cond_e, body_blk, while_pat_id, 0)
         return (sid, HIR_TID_VOID, st_b)
     }
@@ -2377,7 +2408,7 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
                 let is_rt_pkg = str_starts_with(hir.module.pkg_name, "rt.") || str_starts_with(hir.module.pkg_name, "runtime.") || (str_eq(hir.module.pkg_name, "kova_stage1") && str_starts_with(hir.pool.sym_text(f.name_sym), "$closure_fn_"))
                 if !is_rt_pkg {
                     let (chain, diag_span) = build_suspend_call_chain_and_span(hir, f.def_id, f.span, direct_susp, direct_reasons, direct_spans, may_susp)
-                    hir.diags.error("E0971", diag_span,
+                    hir.diags.error(if published_effect_call(hir, diag_span) { "E0914" } else { "E0971" }, diag_span,
                         "`@no_suspend` function `" + hir.pool.sym_text(f.name_sym) +
                         "` may suspend (call chain: " + chain + ")")
                 }
@@ -2544,7 +2575,8 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         let mut rfi: i64 = 0
         while rfi < n {
             let fc = hir.funcs.index_get(rfi)
-            let mut rs = fc.is_imported && ((fc.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (fc.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0)
+            // Published declarations have no body from which to rediscover suspension.
+            let mut rs = (fc.is_imported || (fc.body_id == HIR_NONE && !fc.is_extern)) && ((fc.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (fc.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0)
             if !rs && rfi < direct_susp.len() && direct_susp.index_get(rfi) {
                 let reason = if rfi < direct_reasons.len() { direct_reasons.index_get(rfi) } else { "" }
                 // Direct suspend from real primitives (`yield`, `sleep`, `select`, `recv`, `send`, `spawn`, runtime)
@@ -4638,17 +4670,6 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
 
 // Synthetic constant accessors are reads of a global, including forward
 // references whose initializer has not been checked yet.
-fn ct_getter(hir: TypedHir, ctx: HirResolveContext, f: HirFunc) -> u32 {
-    let name = hir.pool.sym_text(f.name_sym)
-    let prefix = "__kova_const_"
-    if !f.is_imported && str_starts_with(name, prefix) {
-        if let Some(id) = ctx.global_by_name.get(str_slice(name, str_len(prefix), str_len(name))) {
-            if hir.globals.index_get(hir_i64(id)).is_const { return id }
-        }
-    }
-    return HIR_NONE
-}
-
 fn ct_conversion(hir: TypedHir, e: HirExpr) -> bool {
     if (e.flags & HIR_EFLAG_BUILTIN) == 0 || e.data2 != 1 { return false }
     let name = hir.pool.sym_text(e.data3)
@@ -5081,12 +5102,42 @@ fn ct_convert(c: CtFrame, bname: String, src_ty: TypeId, dst_ty: TypeId, arg: i6
 
 fn ct_binary(c: CtFrame, t: TypeId, op: i64, a: i64, b: i64) -> Result[i64, String] {
     if ct_is_float(t) { return ct_float_binary(t, op, a, b) }
+    // Aggregate cells contain indices, not values. HIR has already
+    // resolved trait calls separately. Only descend into intrinsic shapes.
+    if op == TOK_EQEQ || op == TOK_NE {
+        let row = c.hir.pool.type_row(t)
+        let different: i64 = if op == TOK_NE { 1 } else { 0 }
+        if row.kind == HIR_TY_OPT {
+            if a < 4 || b < 4 || a > c.cells.len() - 2 || b > c.cells.len() - 2 {
+                return Err("invalid const option")
+            }
+            let tag = c.cells.index_get(a)
+            if tag != c.cells.index_get(b) { return Ok(different) }
+            if tag == 0 { return Ok(1 - different) }
+            return ct_binary(c, row.first, op, c.cells.index_get(a + 1), c.cells.index_get(b + 1))
+        }
+        if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_RES {
+            return Err("unsupported equality in const evaluation")
+        }
+        if row.kind != HIR_TY_ARRAY && row.kind != HIR_TY_TUPLE {
+            // Scalar literals include i128 and u128 even though ct_width returns zero.
+            return Ok(if a == b { 1 - different } else { different })
+        }
+        let n = ct_count(c, t)
+        if a < 4 || b < 4 || a > c.cells.len() - n || b > c.cells.len() - n {
+            return Err("invalid const aggregate")
+        }
+        ct_charge(c, n)?
+        for i in 0..n {
+            let equal = ct_binary(c, ct_member(c, t, i), TOK_EQEQ, c.cells.index_get(a + i), c.cells.index_get(b + i))?
+            if equal == 0 { return Ok(different) }
+        }
+        return Ok(1 - different)
+    }
     let ua = builtin.bitcast[u64](a)
     let ub = builtin.bitcast[u64](b)
     let uns = ct_unsigned(t)
     let lt = if uns { ua < ub } else { a < b }
-    if op == TOK_EQEQ { return Ok(if a == b { 1 } else { 0 }) }
-    if op == TOK_NE { return Ok(if a != b { 1 } else { 0 }) }
     if op == 60 { return Ok(if lt { 1 } else { 0 }) }
     if op == 62 { return Ok(if !lt && a != b { 1 } else { 0 }) }
     if op == TOK_LE { return Ok(if lt || a == b { 1 } else { 0 }) }

@@ -115,6 +115,10 @@ fn scan_skip_quoted(src: String, n: i64, mut i: i64, quote: i64) -> i64 {
 }
 
 fn scan_find_matching_brace(src: String, n: i64, open: i64) -> i64 {
+    return scan_find_matching_group(src, n, open, 123, 125)
+}
+
+fn scan_find_matching_group(src: String, n: i64, open: i64, left: i64, right: i64) -> i64 {
     let mut depth: i64 = 0
     let mut i = open
     while i < n {
@@ -130,8 +134,8 @@ fn scan_find_matching_brace(src: String, n: i64, open: i64) -> i64 {
                 continue
             }
         }
-        if ch == 123 { depth += 1 }
-        else if ch == 125 {
+        if ch == left { depth += 1 }
+        else if ch == right {
             if depth == 0 { return -1 }
             depth -= 1
             if depth == 0 { return i }
@@ -311,6 +315,58 @@ fn vec_contains_str(v: DomainVec[String], target: String) -> bool {
     return false
 }
 
+// The dependency graph is built before operand types are known. A
+// comparison may need std.cmp even when the
+// source never spells the trait. Bootstrap packages use scalar intrinsics
+// and must not gain a dependency on the library they build.
+fn scan_needs_cmp(pkg: String) -> bool {
+    return pkg != "kova_stage1" && !str_starts_with(pkg, "stage1.") &&
+        !str_starts_with(pkg, "std.") && !str_starts_with(pkg, "rt.")
+}
+
+// Skip a balanced proof expression or block without interpreting its operators.
+fn scan_skip_proof_group(src: String, n: i64, i: i64, left: i64, right: i64) -> i64 {
+    let close = scan_find_matching_group(src, n, i, left, right)
+    return if close < 0 { n } else { close + 1 }
+}
+
+// Leave delimiters, strings and comments to the enclosing header scanner.
+fn scan_body_chunk(src: String, n: i64, mut i: i64, mut has_cmp: bool) -> (i64, bool) {
+    let start = i
+    while i < n {
+        let c = unsafe { keel_str_byte_at_known(src, n, i) }
+        if c == 123 || c == 125 || c == 34 || c == 39 || (c == 47 && i != start) {
+            break
+        }
+        if !has_cmp && (c == 64 || c == 103) && (c == 64 || i == 0 || !scan_is_ident_cont(str_at(src, i - 1))) {
+            let begin = if c == 64 { i + 1 } else { i }
+            let mut end = begin
+            while end < n && scan_is_ident_cont(str_at(src, end)) { end += 1 }
+            let word = str_slice(src, begin, end)
+            let pos = scan_skip_ws_and_comments(src, n, end)
+            if word == "ghost" && pos < n && str_at(src, pos) == 123 {
+                i = scan_skip_proof_group(src, n, pos, 123, 125)
+                continue
+            }
+            if c == 64 && pos < n && str_at(src, pos) == 40 &&
+               (word == "requires" || word == "ensures" || word == "invariant" ||
+                word == "loop_invariant" || word == "trusted_premise") {
+                i = scan_skip_proof_group(src, n, pos, 40, 41)
+                continue
+            }
+        }
+        if !has_cmp && (c == 61 || c == 33) && i + 1 < n && str_at(src, i + 1) == 61 {
+            has_cmp = true
+        } else if !has_cmp && (c == 60 || c == 62) {
+            let prev = if i > 0 { str_at(src, i - 1) } else { 0 }
+            if i + 1 < n && str_at(src, i + 1) == c { i += 1 }
+            else if c == 60 || (prev != 45 && prev != 61) { has_cmp = true }
+        }
+        i += 1
+    }
+    return (i, has_cmp)
+}
+
 pub fn scan_package_imports(src: String) -> ScannedPackageHeader {
     return scan_package_header(src, true)
 }
@@ -319,6 +375,8 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
     let n = str_len(src)
     let imports = DomainVec[String].with_capacity(8)
     let mut pkg_name = ""
+    let mut ghost_decl = false
+    let mut has_cmp = false
     let mut depth: i64 = 0
     let mut i: i64 = 0
     while i < n {
@@ -330,6 +388,11 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
             continue
         }
         if ch == 123 { // '{'
+            if ghost_decl {
+                ghost_decl = false
+                i = scan_skip_proof_group(src, n, i, 123, 125)
+                continue
+            }
             depth += 1
             i += 1
             continue
@@ -339,15 +402,10 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
             i += 1
             continue
         }
-        // Inside braces only nesting, strings and comments affect the
-        // header. Leave those delimiters to the normal scanner above.
         if depth > 0 {
-            i += 1
-            while i < n {
-                let c = unsafe { keel_str_byte_at_known(src, n, i) }
-                if c == 123 || c == 125 || c == 34 || c == 39 || c == 47 { break }
-                i += 1
-            }
+            let (end, found) = scan_body_chunk(src, n, i, has_cmp)
+            has_cmp = found
+            i = end
             continue
         }
         if scan_is_ident_start(ch) {
@@ -360,6 +418,7 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
                 continue
             }
             let word = str_slice(src, start, i)
+            if word == "ghost" && start > 0 && str_at(src, start - 1) == 64 { ghost_decl = true }
             if str_eq(word, "package") && str_eq(pkg_name, "") {
                 let (p, next_i) = scan_read_dotted_path(src, n, i)
                 if !str_eq(p, "") {
@@ -397,6 +456,9 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
             continue
         }
         i += 1
+    }
+    if collect_imports && has_cmp && scan_needs_cmp(pkg_name) && !vec_contains_str(imports, "std.cmp") {
+        imports.push("std.cmp")
     }
     return ScannedPackageHeader { pkg_name: pkg_name, imports: imports }
 }
@@ -2095,6 +2157,7 @@ pub fn scan_resolve_import_files_from(imp: String, cur_dir: String, roots: Query
 // ── Selective Import Scanner & Demand-Driven `std.*` Sibling Loader ──────────
 
 pub struct ScannedImportSpec {
+    pub implicit_cmp: bool,
     pub path: String,
     pub is_selective: bool,
     pub symbols: DomainVec[String],
@@ -2126,6 +2189,8 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
     let n = str_len(src)
     let imports = DomainVec[ScannedImportSpec].with_capacity(8)
     let mut pkg_name = ""
+    let mut ghost_decl = false
+    let mut has_cmp = false
     let mut depth: i64 = 0
     let mut i: i64 = 0
     while i < n {
@@ -2137,6 +2202,11 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
             continue
         }
         if ch == 123 { // '{'
+            if ghost_decl {
+                ghost_decl = false
+                i = scan_skip_proof_group(src, n, i, 123, 125)
+                continue
+            }
             depth += 1
             i += 1
             continue
@@ -2147,12 +2217,9 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
             continue
         }
         if depth > 0 {
-            i += 1
-            while i < n {
-                let c = unsafe { keel_str_byte_at_known(src, n, i) }
-                if c == 123 || c == 125 || c == 34 || c == 39 || c == 47 { break }
-                i += 1
-            }
+            let (end, found) = scan_body_chunk(src, n, i, has_cmp)
+            has_cmp = found
+            i = end
             continue
         }
         if scan_is_ident_start(ch) {
@@ -2164,6 +2231,7 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                 continue
             }
             let word = str_slice(src, start, i)
+            if word == "ghost" && start > 0 && str_at(src, start - 1) == 64 { ghost_decl = true }
             if str_eq(word, "package") && str_eq(pkg_name, "") {
                 let (p, next_i) = scan_read_dotted_path(src, n, i)
                 if !str_eq(p, "") { pkg_name = p }
@@ -2177,6 +2245,7 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                         let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
                         if recipe == "Json" && pkg_name != "std.json" {
                             imports.push(ScannedImportSpec {
+                                implicit_cmp: false,
                                 path: "std.json",
                                 is_selective: false,
                                 symbols: DomainVec[String].with_capacity(0),
@@ -2184,6 +2253,7 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                         }
                         if scan_recipe_needs_std_derive(recipe) && scan_can_auto_import_derive(pkg_name) {
                             imports.push(ScannedImportSpec {
+                                implicit_cmp: false,
                                 path: "std.derive",
                                 is_selective: false,
                                 symbols: DomainVec[String].with_capacity(0),
@@ -2240,6 +2310,7 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                 }
                 if !str_eq(imp, "") {
                     imports.push(ScannedImportSpec {
+                        implicit_cmp: false,
                         path: imp,
                         is_selective: is_sel,
                         symbols: syms,
@@ -2253,6 +2324,18 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
             continue
         }
         i += 1
+    }
+    if has_cmp && scan_needs_cmp(pkg_name) {
+        let mut present = false
+        for j in 0..imports.len() {
+            if imports.index_get(j).path == "std.cmp" { present = true; break }
+        }
+        if !present {
+            imports.push(ScannedImportSpec {
+                implicit_cmp: true,
+                path: "std.cmp", is_selective: false, symbols: DomainVec[String].with_capacity(0),
+            })
+        }
     }
     return ScannedPackageDetail { pkg_name: pkg_name, imports: imports }
 }

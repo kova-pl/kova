@@ -9,7 +9,7 @@ Reused assets: the fixture shape follows `tests/kov1990/families/generic.kova`
 schema envelope follows `tools/baselines/numeric-boundaries/schema-v1.json`
 plus the KOV-1990 `reference.json` / budget-record fields
 (`KOVA_MONO_MAX_SPECS`, `--emit-analysis` specialization counts). The FastLanes
-conversion hot loop is deliberately **out of scope** here; it belongs to KOV-284.
+conversion hot loop has a separate [KOV-2116 report and harness](fastlanes.md).
 
 ## Layout
 

@@ -9,9 +9,8 @@ compares live ``run``/``check`` results with ``tests/kov2147/baseline.json``.
   * ``r26_target_verdict``   — the desired MVS behaviour
   * ``live_observed``        — what the supplied compiler actually did
 
-The ``gap`` rows (``gap_implicit24``, ``gap_implicit_1mib``) pin an *observed*
-rejection; they are never asserted as the R26 target. Nothing here edits
-production code or the cross-check tests.
+KOV-2149 keeps both historical gap observations intact. The live compiler
+must now snapshot the plain Copy value and still reject the mutable view.
 
 Usage (worktree root):
     python -B tests/kov2147/test_matrix.py <path/to/kova.exe>
@@ -98,8 +97,8 @@ class SnapshotMatrix(unittest.TestCase):
     def fixture(self, row):
         return str(HERE / row["fixture"])
 
-    def check_positive(self, name, row):
-        observed = row["live_observed"]
+    def check_positive(self, name, row, expected=None):
+        observed = expected or row["live_observed"]
         self.assertEqual(observed["mode"], "run", f"{name}: positives must be observed via run")
         run = self.invoke("run", self.fixture(row))
         self.assertEqual(run.returncode, 0, f"{name}: run failed\n{run.stdout}\n{run.stderr}")
@@ -131,7 +130,11 @@ class SnapshotMatrix(unittest.TestCase):
 
     def run_row(self, name):
         row = self.matrix[name]
-        if row["kind"] == "positive":
+        if name == "gap_implicit24":
+            self.assertTrue(row["pins_gap"])
+            self.assertEqual(row["live_observed"]["diagnostics"][0]["code"], "E0944")
+            self.check_positive(name, row, {"mode": "run", "steps": ["7", "9", "11"]})
+        elif row["kind"] == "positive":
             self.check_positive(name, row)
         else:
             self.check_rejection(name, row)

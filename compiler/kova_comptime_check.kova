@@ -3126,9 +3126,10 @@ fn cc_vm_eval_expr(
 ) -> (CcVal, i64) {
     if !cc_vm_charge_fuel(mut vm) { return (cc_val_void(), CC_FLOW_ABORT) }
     if eid == HIR_NONE || cc_i64(eid) >= hir.exprs.len() { return (cc_val_void(), CC_FLOW_NONE) }
-    let e = hir.exprs.index_get(cc_i64(eid))
+    let e = hir_scalar_comparison(hir, hir.exprs.index_get(cc_i64(eid)), TOK_EQEQ)
 
-    if e.kind == HIR_EXPR_INT {
+    // The lexer stores character literals as decimal Unicode code points.
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_CHAR {
         return (cc_val_int(cc_parse_i64(hir.pool.sym_text(e.data0))), CC_FLOW_NONE)
     }
     if e.kind == HIR_EXPR_STR {
@@ -3150,9 +3151,9 @@ fn cc_vm_eval_expr(
         let (ov, fl) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data1)
         if fl != CC_FLOW_NONE { return (ov, fl) }
         let op = cc_i64(e.data0)
-        if op == TOK_BANG { return (cc_val_bool(!ov.bval), CC_FLOW_NONE) }
-        if op == TOK_MINUS { return (cc_val_int(0 - ov.ival), CC_FLOW_NONE) }
-        return (ov, CC_FLOW_NONE)
+        if op == TOK_BANG && ov.tag == CC_VAL_BOOL { return (cc_val_bool(!ov.bval), CC_FLOW_NONE) }
+        if op == TOK_MINUS && ov.tag == CC_VAL_INT { return (cc_val_int(0 - ov.ival), CC_FLOW_NONE) }
+        return (cc_val_void(), CC_FLOW_NONE)
     }
     if e.kind == HIR_EXPR_BINARY {
         let op = cc_i64(e.data0)
@@ -3170,12 +3171,14 @@ fn cc_vm_eval_expr(
         }
         let (rv, rfl) = cc_vm_eval_expr(db, mut idx, hir, mut vm, mut locals, e.data2)
         if rfl != CC_FLOW_NONE { return (rv, rfl) }
-        if op == TOK_PLUS {
-            if lv.tag == CC_VAL_STR || rv.tag == CC_VAL_STR {
-                return (cc_val_str(lv.sval + rv.sval), CC_FLOW_NONE)
-            }
-            return (cc_val_int(lv.ival + rv.ival), CC_FLOW_NONE)
+        if op == TOK_PLUS && lv.tag == CC_VAL_STR && rv.tag == CC_VAL_STR {
+            return (cc_val_str(lv.sval + rv.sval), CC_FLOW_NONE)
         }
+        let arithmetic = op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == CC_TOK_SLASH || op == CC_TOK_PERCENT
+        if arithmetic && (lv.tag != CC_VAL_INT || rv.tag != CC_VAL_INT) {
+            return (cc_val_void(), CC_FLOW_NONE)
+        }
+        if op == TOK_PLUS { return (cc_val_int(lv.ival + rv.ival), CC_FLOW_NONE) }
         if op == TOK_MINUS { return (cc_val_int(lv.ival - rv.ival), CC_FLOW_NONE) }
         if op == TOK_STAR { return (cc_val_int(lv.ival * rv.ival), CC_FLOW_NONE) }
         if op == CC_TOK_SLASH {
@@ -3185,6 +3188,17 @@ fn cc_vm_eval_expr(
         if op == CC_TOK_PERCENT {
             if rv.ival == 0 { return (cc_val_int(0), CC_FLOW_NONE) }
             return (cc_val_int(lv.ival % rv.ival), CC_FLOW_NONE)
+        }
+        let equality = op == TOK_EQEQ || op == TOK_NE
+        if equality || op == CC_TOK_LT || op == TOK_LE || op == CC_TOK_GT || op == TOK_GE {
+            let supported = lv.tag == CC_VAL_INT || (equality && (lv.tag == CC_VAL_STR || lv.tag == CC_VAL_BOOL))
+            // Unsupported expressions can yield void or an integer placeholder.
+            let lhs_ty = hir.exprs.index_get(cc_i64(e.data1)).type_id
+            if !supported || lv.tag != rv.tag || hir.pool.is_float(lhs_ty) {
+                vm.aborted = true
+                vm.abort_reason = "unsupported comparison operands in @comptime_check"
+                return (cc_val_void(), CC_FLOW_ABORT)
+            }
         }
         if op == TOK_EQEQ {
             if lv.tag == CC_VAL_STR { return (cc_val_bool(lv.sval == rv.sval), CC_FLOW_NONE) }
@@ -3393,14 +3407,12 @@ fn cc_vm_eval_block(
                         if op == TOK_EQ {
                             let _ = locals.insert(lid, rv)
                         } else {
-                            let cur = if let Some(cv) = locals.get(lid) { cv[0] } else { cc_val_int(0) }
-                            if op == TOK_PLUS_EQ {
-                                if cur.tag == CC_VAL_STR || rv.tag == CC_VAL_STR {
-                                    let _ = locals.insert(lid, cc_val_str(cur.sval + rv.sval))
-                                } else {
-                                    let _ = locals.insert(lid, cc_val_int(cur.ival + rv.ival))
-                                }
-                            }
+                            let cur = if let Some(cv) = locals.get(lid) { cv[0] } else { cc_val_void() }
+                            if op == TOK_PLUS_EQ && cur.tag == CC_VAL_STR && rv.tag == CC_VAL_STR {
+                                let _ = locals.insert(lid, cc_val_str(cur.sval + rv.sval))
+                            } else if cur.tag != CC_VAL_INT || rv.tag != CC_VAL_INT {
+                                let _ = locals.insert(lid, cc_val_void())
+                            } else if op == TOK_PLUS_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival + rv.ival)) }
                             else if op == TOK_MINUS_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival - rv.ival)) }
                             else if op == TOK_MUL_EQ { let _ = locals.insert(lid, cc_val_int(cur.ival * rv.ival)) }
                             else if op == TOK_DIV_EQ && rv.ival != 0 { let _ = locals.insert(lid, cc_val_int(cur.ival / rv.ival)) }

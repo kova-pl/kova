@@ -1332,6 +1332,7 @@ fn mono_build_spec_name(hir: TypedHir, orig: HirFunc, targs: DomainVec[u32], eff
 }
 
 struct MonoCloneCtx {
+    resolve_ctx: HirResolveContext,
     orig_fn_id: DefId,
     spec_fn_id: DefId,
     targs: DomainVec[u32],
@@ -1530,6 +1531,21 @@ fn mono_clone_expr_list(hir: TypedHir, mctx: MonoCloneCtx, start: i64, len: i64)
     return hir.push_extra_vec(items)
 }
 
+// Generic exports may carry only the method spelling. Recover the
+// standard trait identity, never an unrelated bound with the same method.
+fn mono_comparison_trait(hir: TypedHir, method: String) -> DefId {
+    let name = if method == "eq" { "PartialEq" } else { "PartialOrd" }
+    for i in 0..hir.traits.len() {
+        let tr = hir.traits.index_get(i)
+        let label = hir.pool.sym_text(tr.name_sym)
+        if label == "std.cmp." + name { return tr.def_id }
+        if label == name && (hir.attributes.get("$tr_pkg$" + hir_fmt_u32(tr.def_id)) ?? hir.module.pkg_name) == "std.cmp" {
+            return tr.def_id
+        }
+    }
+    return HIR_NONE
+}
+
 fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return expr_id }
     let e = hir.exprs.index_get(hir_i64(expr_id))
@@ -1586,6 +1602,22 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
     } else if e.kind == HIR_EXPR_BINARY {
         d1 = mono_clone_expr(hir, mctx, e.data1)
         d2 = mono_clone_expr(hir, mctx, e.data2)
+        if (e.flags & HIR_EFLAG_COMPARISON) != 0 {
+            let actual = hir.exprs.index_get(hir_i64(d1)).type_id
+            if hir_i64(e.data0) == TOK_NE {
+                if !intrinsic_equality(hir, actual) {
+                    hir.diags.error("E0202", e.span, "assert_ne requires intrinsic PartialEq for " +
+                        hir.pool.canonical_type_key(actual) + comparison_declaration(hir, actual))
+                }
+            } else if !hir.pool.is_int(actual) {
+                hir.diags.error("E0202", e.span, "integer comparison requires an integer specialization")
+            } else {
+                let literal = hir.exprs.index_get(hir_i64(d2))
+                d2 = hir.alloc_expr(HIR_EXPR_INT, literal.flags, actual, literal.span,
+                                    literal.data0, literal.data1, literal.data2, literal.data3)
+            }
+            nflags = nflags & ~HIR_EFLAG_COMPARISON
+        }
     } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_INDEX {
         d0 = mono_clone_expr(hir, mctx, e.data0)
         if e.data1 != HIR_NONE { d1 = mono_clone_expr(hir, mctx, e.data1) }
@@ -1769,7 +1801,8 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
             if target_ty != HIR_NONE {
                 let tm = hir.trait_methods.index_get(hir_i64(e.data3))
                 let mname = hir.pool.sym_text(tm.name_sym)
-                let mut resolved_trait_id = tm.trait_id
+                let comparison = e.kind == HIR_EXPR_METHOD_CALL && (e.flags & HIR_EFLAG_COMPARISON) != 0
+                let mut resolved_trait_id = if comparison { mono_comparison_trait(hir, mname) } else { tm.trait_id }
                 let mut orig_param_idx: u32 = HIR_NONE
                 if e.kind == HIR_EXPR_METHOD_CALL && alen >= 1 {
                     let orig_recv_eid = hir.extra_u32.index_get(hir_i64(e.data1))
@@ -1797,7 +1830,8 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     }
                 }
                 let req_trait_args = DomainVec[u32].with_capacity(4)
-                if orig_param_idx != HIR_NONE && mctx.orig_fn_id != HIR_NONE {
+                defer req_trait_args.destroy()
+                if !comparison && orig_param_idx != HIR_NONE && mctx.orig_fn_id != HIR_NONE {
                     let bound_idx = hir.find_trait_bound_for_param(mctx.orig_fn_id, orig_param_idx, mname)
                     if bound_idx >= 0 && bound_idx < hir.type_param_bounds.len() {
                         let b = hir.type_param_bounds.index_get(bound_idx)
@@ -1815,8 +1849,18 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                         }
                     }
                 }
-                let concrete_fid = hir.find_trait_impl_method_with_args(resolved_trait_id, target_ty, mname, req_trait_args)
-                req_trait_args.destroy()
+                let concrete_fid = if comparison {
+                    if hir.pool.type_row(target_ty).kind == HIR_TY_DYN {
+                        hir.diags.error("E0724", e.span, "comparison requires a concrete Self")
+                        HIR_NONE
+                    } else {
+                        let (target, ambiguous) = resolve_comparison_target(hir, mctx.resolve_ctx, mctx.spec_fn_id,
+                            resolved_trait_id, target_ty, mname, e.span, req_trait_args)
+                        if ambiguous { return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, e.span, 0, 0, 0, 0) }
+                        target
+                    }
+                } else { hir.find_trait_impl_method_with_args(resolved_trait_id, target_ty, mname, req_trait_args) }
+
                 if concrete_fid != HIR_NONE {
                     d0 = concrete_fid
                     d3 = 0
@@ -1904,10 +1948,11 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     if tkind != HIR_TY_PARAM && tkind != HIR_TY_DYN && !hir.pool.is_error_or_unknown(target_ty) {
                         let tr_name = if resolved_trait_id != HIR_NONE && hir_i64(resolved_trait_id) < hir.traits.len() {
                             hir.pool.sym_text(hir.traits.index_get(hir_i64(resolved_trait_id)).name_sym)
-                        } else { "<trait>" }
+                        } else if comparison { if mname == "eq" { "PartialEq" } else { "PartialOrd" } } else { "<trait>" }
+                        let location = if comparison { comparison_declaration(hir, target_ty) } else { "" }
                         hir.diags.error("E0210", e.span,
                             "type `" + hir.pool.canonical_type_key(target_ty) +
-                            "` does not implement trait method `" + tr_name + "." + mname + "`")
+                            "` does not implement trait method `" + tr_name + "." + mname + "`" + location)
                     }
                 }
             }
@@ -2737,6 +2782,13 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 }
             }
         }
+        // A verified non-generic declaration has no template to clone.
+        // Leave the call and its effects_of mask intact for effect checking.
+        if missing_body && orig_f.is_imported && has_eff && tlen == 0 && !orig_f.is_generic &&
+           hir.attributes.contains("$published_effects$" + hir.pool.sym_text(orig_f.link_sym)) {
+            targs.destroy()
+            continue
+        }
         if missing_body && !upstream_no_body {
             // `drop_scan_from` speculatively enqueues imported `@unique` `drop` methods with
             // `call_eid == HIR_NONE`; skip silently when the upstream body is not present locally
@@ -2963,6 +3015,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 })
 
                 let mctx = MonoCloneCtx {
+                    resolve_ctx: ctx,
                     orig_fn_id: gen_fid,
                     spec_fn_id: spec_fid,
                     targs: targs,

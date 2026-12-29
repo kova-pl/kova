@@ -21,7 +21,7 @@ import stage1.hir_facts.fact_contract.{
     FACT_RET_ORIGIN_INDEPENDENT_OWNED, FACT_RET_ORIGIN_PARAM_BORROW,
     FACT_RET_ORIGIN_PARAM_EXTERNAL_FORWARD, FACT_RET_ORIGIN_PARAM_LOCAL_FORBIDDEN,
     FACT_RET_ORIGIN_UNKNOWN, FACT_UNIQUE_LINEAR,
-    FACT_UNK_ALL_MASK, FACT_UNK_CAPTURE_ENV, FACT_UNK_EXIT_DROP, FACT_UNK_INDIRECT_OR_DYN,
+    FACT_UNK_BLOCKING, FACT_UNK_ALL_MASK, FACT_UNK_CAPTURE_ENV, FACT_UNK_EXIT_DROP, FACT_UNK_INDIRECT_OR_DYN,
     FACT_UNK_INVALIDATION, FACT_UNK_OLD_FORMAT_V4, FACT_UNK_PRECONDITION,
     FACT_UNK_PROJECTION, FACT_UNK_RECURSIVE_OR_GENERIC, FACT_UNK_TARGET_MISMATCH,
     FACT_VALUE_CLONE, FACT_VALUE_COPY,
@@ -56,6 +56,8 @@ pub struct BmetaFactItem {
         return_origin_kind: FACT_RET_ORIGIN_UNKNOWN,
         return_source_param: None, return_invalidation_mask: None, precondition_mask: None,
         handoff_mask: None, exit_drop_mask: None,
+        defining_package: "", defining_symbol: "", return_public_path: "", captures_known: false,
+        unknown_flags: 0,
     },
     pub first_param_role: i64 = 0,
     pub param_role_count: i64 = 0,
@@ -338,7 +340,9 @@ pub fn bmeta_query_value_facts(facts: BmetaSemanticFacts, identity: StableItemId
         index = ordinal + 1
     }
     let mut value = facts.values.index_get(item.first_value + index)
-    if expected_target == "" || facts.target != expected_target { value.layout = LayoutWitnessFact { size: None, alignment: None, repr_c: None } }
+    if expected_target == "" || facts.target != expected_target { value.layout = LayoutWitnessFact { size: None, alignment: None, repr_c: None,
+        in_bounds: false, aligned: false, bit_valid: false, frozen_backing: false,
+    } }
     return Some(value)
 }
 
@@ -400,6 +404,8 @@ pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableIte
             handoff_mask: None, exit_drop_mask: None,
             unknown_flags: FACT_UNK_PROJECTION | FACT_UNK_PRECONDITION,
             reason: "missing cross-package semantic summary",
+            target_matched: false, return_independent_owned: false, return_copyable: false,
+            defining_package: "", defining_symbol: "", return_public_path: "",
         }
     }
     let target_ok = expected_target != "" && facts.target == expected_target
@@ -410,9 +416,7 @@ pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableIte
     let ret_val = facts.values.index_get(item.first_value)
     let independent = fact_projection_allows_independent_owned(proj)
     let copyable = fact_projection_allows_copy(ret_val)
-    let blocking_unknown = FACT_UNK_PROJECTION | FACT_UNK_OLD_FORMAT_V4 |
-        FACT_UNK_PRECONDITION | FACT_UNK_INDIRECT_OR_DYN | FACT_UNK_RECURSIVE_OR_GENERIC
-    let has_blocking_unknown = (proj.unknown_flags & blocking_unknown) != 0
+    let has_blocking_unknown = (proj.unknown_flags & FACT_UNK_BLOCKING) != 0
     let mut check = HirCrossPkgCallCheck {
         allowed: false,
         is_unknown: has_blocking_unknown,
@@ -1019,6 +1023,7 @@ pub fn bmeta_read_fact_item_version(cursor: JsonCursor, owner: String, version: 
         param_role_count: param_roles_out.len() - first_role,
         first_capture: first_cap,
         capture_count: captures_out.len() - first_cap,
+        effects_of_mask: 0,
     })
 }
 

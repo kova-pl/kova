@@ -2691,6 +2691,244 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
     }
 }
 
+// Each candidate owns a fresh substitution. Never use recovery success for
+// missing evidence or substitute an impl parameter in the caller's scope.
+fn comparison_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
+                      im: HirImplDef, args: DomainVec[u32], subst: DomainVec[u32],
+                      active: DomainVec[u32]) -> bool {
+    if hir_i64(im.trait_arg_len) != args.len() { return false }
+    let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+    if hir.pool.is_error_or_unknown(head) { return false }
+    let bindings = DomainMap[i64, TypeId].with_capacity(4)
+    defer bindings.destroy()
+    if !hir_match_impl_head_rec(hir.pool, head, actual, bindings) { return false }
+    for i in 0..args.len() {
+        let pat = hir.extra_u32.index_get(hir_i64(im.trait_arg_start) + i)
+        if !hir_match_impl_head_rec(hir.pool, pat, args.index_get(i), bindings) { return false }
+    }
+    let n = hir_i64(hir.impl_type_param_lens.get(hir_i64(im.def_id)) ?? 0)
+    for i in 0..n {
+        let ty = bindings.get(i) ?? HIR_NONE
+        if hir.pool.is_error_or_unknown(ty) { return false }
+        subst.push(ty)
+    }
+    let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(im.def_id)) ?? -1
+    while bi >= 0 {
+        let b = hir.impl_type_param_bounds.index_get(bi)
+        bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+        if !comparison_condition_holds(hir, ctx, caller, b, subst, active.len(), active) { return false }
+    }
+    return true
+}
+
+// Direct calls and concrete specializations require the same unique proof.
+// Keep ambiguity distinct from absence so intrinsic fallback cannot mask it.
+pub fn resolve_comparison_target(hir: TypedHir, ctx: HirResolveContext, caller: DefId, tid: DefId,
+                                 ty: TypeId, method: String, span: AstSpan, targs: DomainVec[u32]) -> (DefId, bool) {
+    if tid == HIR_NONE { return (HIR_NONE, false) }
+    let capability = if method == "eq" { "PartialEq" } else { "PartialOrd" }
+    let mut fid = HIR_NONE
+    ensure_impls_by_trait_indexed(hir, ctx)
+    ensure_impl_bounds_indexed(hir, ctx)
+    let active = DomainVec[u32].with_capacity(4)
+    defer active.destroy()
+    let args = DomainVec[u32].with_capacity(0)
+    defer args.destroy()
+    let mut candidate = HIR_NONE
+    let mut ii = ctx.impls_by_trait_head.get(hir_i64(tid)) ?? -1
+    while ii >= 0 {
+        let im = hir.impls.index_get(ii)
+        ii = ctx.impls_by_trait_next.index_get(ii)
+        let subst = DomainVec[u32].with_capacity(2)
+        defer subst.destroy()
+        if !comparison_impl_applies(hir, ctx, caller, ty, im, args, subst, active) { continue }
+        if candidate != HIR_NONE {
+            hir.diags.error("E0202", span, "ambiguous " + capability + " implementations for " + hir.pool.canonical_type_key(ty) +
+                " (candidates at " + hir_impl_location(hir, candidate) + " and " + hir_impl_location(hir, im.def_id) + ")")
+            return (HIR_NONE, true)
+        }
+        candidate = im.def_id
+        for i in 0..hir_i64(im.method_len) {
+            let id = hir.extra_u32.index_get(hir_i64(im.method_start) + i)
+            if hir_i64(id) >= hir.funcs.len() { continue }
+            let f = hir.funcs.index_get(hir_i64(id))
+            if hir.pool.sym_text(f.name_sym) != method { continue }
+            fid = id
+            for j in 0..subst.len() { targs.push(subst.index_get(j)) }
+            break
+        }
+    }
+    return (fid, false)
+}
+
+pub fn ct_getter(hir: TypedHir, ctx: HirResolveContext, f: HirFunc) -> u32 {
+    let name = hir.pool.sym_text(f.name_sym)
+    let prefix = "__kova_const_"
+    if !f.is_imported && str_starts_with(name, prefix) {
+        if let Some(id) = ctx.global_by_name.get(str_slice(name, str_len(prefix), str_len(name))) {
+            if hir.globals.index_get(hir_i64(id)).is_const { return id }
+        }
+    }
+    return HIR_NONE
+}
+
+// Use ordinary let bindings so borrow checking, effect inference and PIR
+// all see the same owner. Each cleanup is armed after its initializer.
+fn comparison_temp(hir: TypedHir, value: ExprId, stmts: DomainVec[u32]) -> ExprId {
+    let e = hir.exprs.index_get(hir_i64(value))
+    let lid = hir_u32(hir.locals.len())
+    hir.locals.push(HirLocal {
+        local_id: lid, name_sym: hir.pool.intern_sym("$cmp"), type_id: e.type_id,
+        is_mut: false, is_param: false, is_unique: hir.pool.is_unique(e.type_id),
+        is_tls_ref: false, is_effects_of_cb: false, closure_id: HIR_NONE,
+        field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: e.span,
+    })
+    let pat = hir.alloc_pat(HIR_PAT_BIND, 0, e.type_id, lid, e.span, 0, 0)
+    stmts.push(hir.alloc_stmt(HIR_STMT_LET, 0, e.type_id, e.span, pat, value, lid, HIR_NONE))
+    return hir.alloc_expr(HIR_EXPR_LOCAL, 0, e.type_id, e.span, lid, 0, 0, 0)
+}
+
+// Preserve places. Evaluate a computed index or pointer before moving on
+// to the next operand, and own a temporary base rather than its field.
+fn comparison_operand(hir: TypedHir, value: ExprId, stmts: DomainVec[u32]) -> ExprId {
+    let e = hir.exprs.index_get(hir_i64(value))
+    if (e.flags & HIR_EFLAG_MOVE) != 0 { return comparison_temp(hir, value, stmts) }
+    if e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_STR ||
+       e.kind == HIR_EXPR_FIELD_OP { return value }
+    if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+        let base = comparison_operand(hir, e.data0, stmts)
+        let index = if e.kind == HIR_EXPR_INDEX { comparison_temp(hir, e.data1, stmts) } else { e.data1 }
+        if base == e.data0 && index == e.data1 { return value }
+        return hir.alloc_expr(e.kind, e.flags, e.type_id, e.span, base, index, e.data2, e.data3)
+    }
+    if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR {
+        let ptr = comparison_temp(hir, e.data1, stmts)
+        return hir.alloc_expr(e.kind, e.flags, e.type_id, e.span, e.data0, ptr, e.data2, e.data3)
+    }
+    return comparison_temp(hir, value, stmts)
+}
+
+// Bind already checked operands. HIR_NONE means the caller may use an
+// intrinsic, never that a nominal value can be compared by representation.
+pub fn bind_comparison(hir: TypedHir, ctx: HirResolveContext, st: FnCheckState,
+                       ty: TypeId, lhs: ExprId, rhs: ExprId, ordered: bool, span: AstSpan) -> ExprId {
+    let row = hir.pool.type_row(ty)
+    let capability = if ordered { "PartialOrd" } else { "PartialEq" }
+    let method = if ordered { "partial_cmp" } else { "eq" }
+    let tid = ctx.trait_by_name.get("std.cmp." + capability) ?? HIR_NONE
+    let mut fid = HIR_NONE
+    let mut tm = HIR_NONE
+    let mut ret = HIR_TID_ERROR
+    let mut flags = HIR_EFLAG_COMPARISON
+    let targs = DomainVec[u32].with_capacity(2)
+    defer targs.destroy()
+    if row.kind == HIR_TY_DYN {
+        hir.diags.error("E0724", span, capability + "." + method + " requires a concrete Self on both sides")
+        return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
+    }
+    if tid != HIR_NONE && row.kind == HIR_TY_PARAM {
+        // Supertrait bounds have already been expanded by resolution.
+        if caller_param_has_trait_bound(hir, ctx, st.fn_def_id, row.first, tid) {
+            let tr = hir.traits.index_get(hir_i64(tid))
+            for i in 0..hir_i64(tr.method_len) {
+                let idx = tr.method_start + hir_u32(i)
+                let def = hir.trait_methods.index_get(hir_i64(idx))
+                if hir.pool.sym_text(def.name_sym) == method {
+                    tm = idx
+                    flags = flags | HIR_EFLAG_TRAIT_METHOD
+                    ret = def.ret_type
+                    break
+                }
+            }
+        }
+    } else if tid != HIR_NONE {
+        let (target, ambiguous) = resolve_comparison_target(hir, ctx, st.fn_def_id, tid, ty, method, span, targs)
+        if ambiguous { return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0) }
+        fid = target
+        if fid != HIR_NONE { ret = hir_subst_type_list(hir, hir.funcs.index_get(hir_i64(fid)).ret_type, targs) }
+    }
+    if fid == HIR_NONE && tm == HIR_NONE { return HIR_NONE }
+    if (ordered && hir.pool.type_row(ret).kind != HIR_TY_OPT) || (!ordered && ret != HIR_TID_BOOL) {
+        hir.diags.error("E0202", span, "invalid result type for " + capability + "." + method)
+        return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
+    }
+    // Keep the const evaluator's binary representation. Decide before
+    // allocating a call: const validation scans even unreachable HIR rows.
+    if fid != HIR_NONE {
+        let mut compile_time = st.descriptors.len() > 0 || st.template_pkg.is_some() || st.fn_def_id == HIR_NONE
+        let mut getter = false
+        if hir_i64(st.fn_def_id) < hir.funcs.len() {
+            let caller = hir.funcs.index_get(hir_i64(st.fn_def_id))
+            getter = ct_getter(hir, ctx, caller) != HIR_NONE
+            compile_time = compile_time || getter || caller.is_const_fn || caller.is_comptime
+        }
+        let f = hir.funcs.index_get(hir_i64(fid))
+        let scalar = hir.pool.is_numeric(ty) || row.kind == HIR_TY_CHAR ||
+                     (!ordered && (row.kind == HIR_TY_BOOL || row.kind == HIR_TY_STRING))
+        // Contracts use binary scalar predicates for purity checking and SMT.
+        if (compile_time || st.in_ghost) && scalar && f.is_imported && !f.is_generic && !f.is_extern &&
+           hir.pool.sym_text(f.link_sym) == hir_mangle_fn_link("std.cmp", hir.pool.canonical_type_key(ty) + "." + method, false, true, false) {
+            return HIR_NONE
+        }
+        // Synthetic getters allow runtime-backed constants and skip const fn
+        // purity checks. Do not defer a non-const operator to runtime.
+        if getter && !f.is_const_fn {
+            hir.diags.error("E0202", span, "const initializer cannot call non-const " + capability + "." + method)
+            return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
+        }
+        // comparison_result expands ordering into a match on Option[Ordering].
+        // CTFE cannot interpret that match, even for a const partial_cmp.
+        if getter && ordered {
+            hir.diags.error("E0202", span, "const evaluation does not support PartialOrd.partial_cmp")
+            return hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0)
+        }
+    }
+    let stmts = DomainVec[u32].with_capacity(0)
+    defer stmts.destroy()
+    let mut left = lhs
+    let mut right = rhs
+    if hir_copy_capability_in_fn(hir, st.fn_def_id, ty) != HIR_COPY_PROVEN_COPY ||
+       ((row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && hir_type_needs_drop_in_fn(hir, st.fn_def_id, ty)) {
+        left = comparison_operand(hir, lhs, stmts)
+        right = comparison_operand(hir, rhs, stmts)
+    }
+    let start = hir_u32(hir.extra_u32.len())
+    hir.extra_u32.push(left)
+    hir.extra_u32.push(right)
+    let call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, flags, ret, span, fid, start, 2, if tm == HIR_NONE { 0 } else { tm })
+    if fid != HIR_NONE {
+        hir_record_call_edge_in_state(hir, st, fid, span)
+        finalize_generic_call_mono(hir, st, call, fid, method, true, targs, 0, false, span)
+    }
+    if stmts.len() == 0 { return call }
+    let block = hir_u32(hir.blocks.len())
+    hir.blocks.push(HirBlock {
+        block_id: block, stmt_start: hir.push_extra_vec(stmts), stmt_len: hir_u32(stmts.len()),
+        tail_expr: call, scope_depth: hir_u32(st.scope_depth + 1), span: span,
+    })
+    return hir.alloc_expr(HIR_EXPR_BLOCK, 0, ret, span, block, 0, 0, 0)
+}
+
+fn comparison_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: DefId,
+                        b: HirTypeParamBound, subst: DomainVec[u32], depth: i64,
+                        active: DomainVec[u32]) -> bool {
+    let idx = hir_i64(b.param_idx)
+
+    if idx >= subst.len() { return false }
+    let ty = subst.index_get(idx)
+    if hir.pool.is_error_or_unknown(ty) { return false }
+    if b.trait_id == HIR_NONE {
+        let cap = hir_builtin_capability_bound_name(hir, b)
+        if cap == "" { return false }
+        return type_satisfies_builtin_capability(hir, ctx, caller, ty, cap, depth, active)
+    }
+    let row = hir.pool.type_row(ty)
+    if row.kind == HIR_TY_PARAM {
+        return caller_param_has_trait_bound(hir, ctx, caller, row.first, b.trait_id)
+    }
+    return type_satisfies_trait_bound_depth(hir, ctx, caller, false, ty, b.trait_id, depth, active)
+}
+
 fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                                     is_impl_owner: bool, actual_ty: TypeId, trait_id: DefId, depth: i64,
                                     active: DomainVec[u32]) -> bool {

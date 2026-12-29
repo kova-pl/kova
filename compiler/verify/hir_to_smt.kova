@@ -13,7 +13,7 @@ import stage1.kova_hir_model.{
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
     HIR_CONTRACT_TRUSTED_PREMISE,
     HIR_EFF_GHOST, HIR_EFLAG_ARRAY_REPEAT, HIR_EFLAG_BUILTIN, HIR_EFLAG_MUT_ARG,
-    HIR_EFLAG_SUBSLICE,
+    HIR_EFLAG_SUBSLICE, hir_scalar_comparison,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE, HIR_EXPR_ENUM_CTOR,
     HIR_EXPR_FIELD, HIR_EXPR_FLOAT, HIR_EXPR_FN_REF, HIR_EXPR_GHOST, HIR_EXPR_GLOBAL, HIR_EXPR_IF, HIR_EXPR_INDEX,
@@ -33,7 +33,7 @@ import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_ARRAY, HIR_TY_ENUM, HIR_TY_MAYBE_UNINIT, HIR_TY_OPT, HIR_TY_PTR_MUT, HIR_TY_REF,
     HIR_TY_RES, HIR_TY_SLICE, HIR_TY_SLICE_MUT, HIR_TY_STRUCT, HIR_TY_TUPLE,
-    ExprId, TypeId, hir_i64,
+    ExprId, TypeId, hir_i64, hir_u32, HIR_TY_BOOL, HIR_TY_CHAR,
 }
 import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AST_FLAG_LET_FORM, AstSpan}
 import stage1.storage.map.{DomainMap}
@@ -42,7 +42,7 @@ import stage1.verify.smt_emit.{
     SmtParamInfo, SmtScript, SmtType,
     smt_and, smt_array_map_and, smt_array_map_not, smt_array_map_or,
     smt_array_sort, smt_bv_from_lit, smt_bv_i64, smt_bv_u64,
-    smt_cast_bv, smt_const_array, smt_default_scalar, smt_exists_bv64_range,
+    smt_cast_bv, smt_const_array, smt_conversion_fits, smt_safe_rem, smt_default_scalar, smt_exists_bv64_range,
     smt_forall_bv64_range, smt_implies, smt_ite,
     smt_no_overflow_add, smt_no_overflow_mul, smt_no_overflow_neg,
     smt_no_overflow_sub, smt_not, smt_or, smt_safe_div, smt_safe_index,
@@ -157,6 +157,7 @@ pub struct VerifyVcGoal {
     pub pco_fact_kind: String,
     pub expr_fingerprint: String,
     pub span: AstSpan,
+    pub semantic_smt: String,
     pub smt2: String,
     pub params: DomainVec[SmtParamInfo],
     pub used_axioms: DomainVec[UsedAxiomRecord],
@@ -333,14 +334,21 @@ impl SymState {
         return None
     }
 
+    // Call only after recording the safety VC on the pre-trap path.
+    fn abort_unless(mut self, safe: String, in_ghost: bool) {
+        // Ghost arithmetic still has a safety VC, but cannot trap at runtime.
+        if in_ghost { return }
+        // Avoid duplicating the accumulated abort expression at each operation.
+        self.aborted = smt_or(self.aborted, smt_and(self.flow_path(), smt_not(safe)))
+    }
+
+    fn flow_path(self) -> String {
+        return smt_and(self.path_cond, smt_and(smt_not(self.returned),
+            smt_and(smt_not(self.broken), smt_not(self.continued))))
+    }
+
     fn active(self) -> String {
-        return smt_and(
-            self.path_cond,
-            smt_and(
-                smt_not(self.returned),
-                smt_and(smt_not(self.broken), smt_and(smt_not(self.continued), smt_not(self.aborted))),
-            ),
-        )
+        return smt_and(self.flow_path(), smt_not(self.aborted))
     }
 }
 
@@ -1077,8 +1085,10 @@ fn merge_states(mut ctx: VerifyCtx, cond: String, then_st: SymState, else_st: Sy
     let (cnt_s, n2b) = if cnt_e == "true" || cnt_e == "false" { (cnt_e, ctx) } else { ctx.bind_ssa("cnt_flag", "Bool", cnt_e) }
     ctx = n2b
     out.continued = cnt_s
+    // A short-circuit expression in a ghost assertion can join two paths
+    // with the same pre-existing abort flag. Preserve its SSA identity.
     let abt_e = smt_ite(cond, then_st.aborted, else_st.aborted)
-    let (abt_s, n2c) = if abt_e == "true" || abt_e == "false" { (abt_e, ctx) } else { ctx.bind_ssa("abt_flag", "Bool", abt_e) }
+    let (abt_s, n2c) = if then_st.aborted == else_st.aborted || abt_e == "true" || abt_e == "false" { (abt_e, ctx) } else { ctx.bind_ssa("abt_flag", "Bool", abt_e) }
     ctx = n2c
     out.aborted = abt_s
 
@@ -1587,6 +1597,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_add", "safety", "integer addition overflow check", span, smt_implies(active, safe))
             }
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         return (sym_scalar("(bvadd " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1598,6 +1609,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_sub", "safety", "integer subtraction overflow check", span, smt_implies(active, safe))
             }
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         return (sym_scalar("(bvsub " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1609,6 +1621,7 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("overflow_mul", "safety", "integer multiplication overflow check", span, smt_implies(active, safe))
             }
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         return (sym_scalar("(bvmul " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
@@ -1620,18 +1633,20 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             } else {
                 ctx.add_vc("div_by_zero", "safety", "division by zero / signed min overflow check", span, smt_implies(active, safe))
             }
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         let sop = if signed { "bvsdiv" } else { "bvudiv" }
         return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
     }
     if op == V_TOK_PERCENT {
         if !ctx.suppress_wd_vcs {
-            let safe = smt_safe_div(lv.expr, rhs_aligned, bits, signed)
+            let safe = smt_safe_rem(rhs_aligned, bits)
             if ctx.in_contract_eval {
-                ctx.add_vc("wd_rem_by_zero", "well_definedness", "contract well-definedness: remainder by zero / signed min overflow check", span, smt_implies(active, safe))
+                ctx.add_vc("wd_rem_by_zero", "well_definedness", "contract well-definedness: remainder by zero check", span, smt_implies(active, safe))
             } else {
-                ctx.add_vc("rem_by_zero", "safety", "remainder by zero / signed min overflow check", span, smt_implies(active, safe))
+                ctx.add_vc("rem_by_zero", "safety", "remainder by zero check", span, smt_implies(active, safe))
             }
+            st.abort_unless(safe, ctx.in_ghost_eval)
         }
         let sop = if signed { "bvsrem" } else { "bvurem" }
         return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
@@ -1856,6 +1871,40 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
         }
         return (tag_v, ctx)
     }
+    if (bname == "builtin.try_to" || bname == "builtin.narrow") && alen == 1 {
+        let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
+        ctx = nc
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        let optional = bname == "builtin.try_to"
+        let result_ty = smt_type_from_hir(ctx.hir, e.type_id)
+        if optional && !result_ty.is_option {
+            return (sym_void(), ctx.fail_unsupported("expected Option for builtin.try_to"))
+        }
+        let tid = if optional { ctx.hir.pool.type_row(e.type_id).first } else { e.type_id }
+        let dst = smt_type_from_hir(ctx.hir, tid)
+        if !av.ty.supported || !dst.supported || av.ty.bits <= 0 || dst.bits <= 0 || av.ty.is_bool || dst.is_bool {
+            return (sym_void(), ctx.fail_unsupported("unsupported checked conversion to " + dst.type_name))
+        }
+        let raw = smt_cast_bv(av.expr, av.ty.bits, av.ty.signed, false, dst.bits, false)
+        let fits = smt_conversion_fits(av.expr, av.ty, raw, dst)
+        let payload = sym_scalar(raw, dst, tid)
+        if optional {
+            let (prefix, next_ctx) = ctx.fresh_name("opt_conv")
+            st.set(prefix + ".tag", sym_bool(fits))
+            st.set(prefix + ".val", payload)
+            return (SymVal { expr: fits, len_expr: "", prefix: prefix, ty: result_ty, hir_tid: e.type_id }, next_ctx)
+        }
+        if !ctx.suppress_wd_vcs {
+            let conversion_path = st.active()
+            if ctx.in_contract_eval {
+                ctx.add_vc("wd_narrow", "well_definedness", "checked conversion out of range", e.span, smt_implies(conversion_path, fits))
+            } else {
+                ctx.add_vc("narrow", "safety", "checked conversion out of range", e.span, smt_implies(conversion_path, fits))
+            }
+            st.abort_unless(fits, ctx.in_ghost_eval)
+        }
+        return (payload, ctx)
+    }
     if (bname == "builtin.to" || bname == "builtin.truncate" || bname == "builtin.lossy_to" || bname == "builtin.bitcast") && alen == 1 {
         let (av, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(astart))
         ctx = nc
@@ -1869,6 +1918,7 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
         return (sym_scalar(casted, dst_ty, e.type_id), ctx)
     }
     if (bname == "$intop.wrapping_add" || bname == "$intop.wrapping_sub" || bname == "$intop.wrapping_mul" ||
+        bname == "builtin.wrapping_add" || bname == "builtin.wrapping_sub" || bname == "builtin.wrapping_mul" ||
         bname == "$intop.saturating_add" || bname == "$intop.saturating_sub" || bname == "$intop.saturating_mul" ||
         bname == "builtin.saturating_add" || bname == "builtin.saturating_sub" || bname == "builtin.saturating_mul" ||
         bname == "$intop.checked_add" || bname == "$intop.checked_sub" || bname == "$intop.checked_mul" ||
@@ -1881,9 +1931,9 @@ fn eval_builtin_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) -> (SymVa
         let bits = lv.ty.bits
         let signed = lv.ty.signed
         let rty = smt_type_from_hir(ctx.hir, e.type_id)
-        if bname == "$intop.wrapping_add" { return (sym_scalar("(bvadd " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
-        if bname == "$intop.wrapping_sub" { return (sym_scalar("(bvsub " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
-        if bname == "$intop.wrapping_mul" { return (sym_scalar("(bvmul " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
+        if bname == "$intop.wrapping_add" || bname == "builtin.wrapping_add" { return (sym_scalar("(bvadd " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
+        if bname == "$intop.wrapping_sub" || bname == "builtin.wrapping_sub" { return (sym_scalar("(bvsub " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
+        if bname == "$intop.wrapping_mul" || bname == "builtin.wrapping_mul" { return (sym_scalar("(bvmul " + lv.expr + " " + rv.expr + ")", rty, e.type_id), ctx) }
         if bname == "$intop.saturating_add" || bname == "builtin.saturating_add" {
             return (sym_scalar(smt_saturating_add(lv.expr, rv.expr, bits, signed), rty, e.type_id), ctx)
         }
@@ -3098,6 +3148,15 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
             ctx.in_ghost_eval = saved_ghost_eval
             return (sym_void(), ctx.fail_unsupported(cscan.error))
         }
+        // An unmeasured recursive predicate has no available definition
+        // for this contract. It is not a failed termination goal in the
+        // checked runtime body, where the measure requirement still applies.
+        if ctx.in_contract_eval && !cscan.found {
+            ctx.has_self_override = saved_self_ov
+            ctx.has_param_result = saved_res_ov
+            ctx.in_ghost_eval = saved_ghost_eval
+            return (sym_void(), ctx.fail_unsupported("recursive contract predicate `" + cname + "` has no termination measure"))
+        }
         if is_mutual_or_self_rec {
             if !ctx.has_entry_measure || !cscan.found {
                 ctx.add_vc(
@@ -3253,8 +3312,11 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
     if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() {
         return (sym_void(), ctx)
     }
-    let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
+    let e = hir_scalar_comparison(ctx.hir, ctx.hir.exprs.index_get(hir_i64(expr_id)), V_TOK_EQEQ)
 
+    if e.kind == HIR_EXPR_FLOAT {
+        return (sym_void(), ctx.fail_unsupported("floating-point expression requires exact FP encoding"))
+    }
     if e.kind == HIR_EXPR_VOID { return (sym_void(), ctx) }
     if e.kind == HIR_EXPR_BOOL { return (sym_bool(if e.data0 != 0 { "true" } else { "false" }), ctx) }
     if e.kind == HIR_EXPR_INT {
@@ -3331,6 +3393,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
                 } else {
                     ctx.add_vc("overflow_neg", "safety", "integer negation overflow check", e.span, smt_implies(st.active(), safe))
                 }
+                st.abort_unless(safe, ctx.in_ghost_eval)
             }
             return (sym_scalar("(bvneg " + v1.expr + ")", v1.ty, e.type_id), ctx)
         }
@@ -4733,12 +4796,14 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
     }
 
     if s.kind == HIR_STMT_RETURN {
-        let active = st.active()
+        let mut active = st.active()
         if active == "false" { return (st, ctx) }
         if s.data0 != HIR_NONE {
             let (rv, nc) = eval_expr(ctx, mut st, s.data0)
             ctx = nc
             if ctx.unsupported != "" { return (st, ctx) }
+            // The expression may itself return on a subset of paths.
+            active = st.active()
             if !ctx.in_contract_eval && ctx.inline_depth == 0 {
                 let ret_tid = ctx.hir.funcs.index_get(hir_i64(ctx.root_fn_id)).ret_type
                 ctx = emit_nested_struct_invariant_vcs(ctx, mut st, ret_tid, rv,
@@ -6082,11 +6147,10 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
         }
     }
 
-    // Reset control-flow exit flags before evaluating post-body contracts (`@ensures` / return `@invariant`)
-    // so pure helper calls inside contracts execute with `end_st.active() == "true"`.
+    // Postconditions and their WD checks run only after a normal exit.
     let fallthrough_guard = end_st.active()
     let fn_aborted = end_st.aborted
-    end_st.path_cond = "true"
+    end_st.path_cond = smt_not(fn_aborted)
     end_st.returned = "false"
     end_st.broken = "false"
     end_st.continued = "false"
@@ -6241,6 +6305,7 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
             pco_fact_kind: vc.pco_fact_kind,
             expr_fingerprint: efp,
             span: vc.span,
+            semantic_smt: ctx.script.render_semantic_prefix(vc.goal_expr, vc.assert_count),
             smt2: smt2,
             params: clone_params(ctx.script.params),
             used_axioms: clone_used_axioms(vc.used_axioms),

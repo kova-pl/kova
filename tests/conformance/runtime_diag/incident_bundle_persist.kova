@@ -215,7 +215,7 @@ fn test_atomic_persistence_and_multi_incident_reload() {
         true,
     )
     let r1 = store.persist_container(b1, 10000, no_redact)
-    check(r1.status == StorePersistStatus.Persisted, "b1 persisted")
+    check(store_persist_status_matches(r1.status, StorePersistStatus.Persisted), "b1 persisted")
     check(r1.store_bundle_count == 1, "count is 1")
 
     // Adversarial incident_id with path traversal must be sanitized inside bundles/.
@@ -232,7 +232,7 @@ fn test_atomic_persistence_and_multi_incident_reload() {
         true,
     )
     let r2 = store.persist_container(b2, 20000, no_redact)
-    check(r2.status == StorePersistStatus.Persisted, "b2 persisted safely")
+    check(store_persist_status_matches(r2.status, StorePersistStatus.Persisted), "b2 persisted safely")
     check(!bundle_contains_substring(r2.file_name, "/"), "sanitized filename has no slash")
     check(!bundle_contains_substring(r2.file_name, ".."), "sanitized filename has no dotdot")
 
@@ -249,7 +249,7 @@ fn test_atomic_persistence_and_multi_incident_reload() {
         true,
     )
     let r3 = store.persist_container(b3, 30000, no_redact)
-    check(r3.status == StorePersistStatus.Persisted, "b3 persisted")
+    check(store_persist_status_matches(r3.status, StorePersistStatus.Persisted), "b3 persisted")
     assert_eq(store.bundle_count(), 3)
     store.destroy()
 
@@ -263,7 +263,7 @@ fn test_atomic_persistence_and_multi_incident_reload() {
 
     let rd1 = reopened.open_bundle("inc-001", BundleReaderLimits.defaults())
     defer rd1.destroy()
-    check(rd1.readability() == BundleReadability.Complete, "reloaded inc-001 COMPLETE")
+    check(bundle_readability_matches(rd1.readability(), BundleReadability.Complete), "reloaded inc-001 COMPLETE")
     check(bundle_readability_name(rd1.readability()) == "COMPLETE", "COMPLETE label")
     let ev1 = rd1.read_trusted_component_payload("ev-0") ?? ""
     check(bundle_contains_substring(ev1, "\"seq\":1"), "inc-001 payload intact")
@@ -271,7 +271,7 @@ fn test_atomic_persistence_and_multi_incident_reload() {
     // Independent file reader directly on the framed .kib file on disk.
     let indep = open_incident_bundle_file(root, "bundles/" + r2.file_name, BundleReaderLimits.defaults())
     defer indep.destroy()
-    check(indep.readability() == BundleReadability.Complete, "independent file reader COMPLETE")
+    check(bundle_readability_matches(indep.readability(), BundleReadability.Complete), "independent file reader COMPLETE")
     check(indep.incident_id_str() == "../../escape/inc-002", "manifest incident_id preserved")
 }
 
@@ -306,7 +306,7 @@ fn test_mid_write_crash_truncation_and_corrupt_recovery() {
         true,
     )
     let res_ok = store.persist_container(complete_b, 1000, no_redact)
-    check(res_ok.status == StorePersistStatus.Persisted, "complete bundle persisted")
+    check(store_persist_status_matches(res_ok.status, StorePersistStatus.Persisted), "complete bundle persisted")
 
     // 2. Healthy PARTIAL bundle (missing optional snapshot + dropped events).
     let mut partial_b = make_bundle(
@@ -331,7 +331,7 @@ fn test_mid_write_crash_truncation_and_corrupt_recovery() {
     partial_b.manifest.completeness = "partial"
     partial_b.manifest.dropped_events = 5
     let res_part = store.persist_container(partial_b, 2000, no_redact)
-    check(res_part.status == StorePersistStatus.Persisted, "partial bundle persisted")
+    check(store_persist_status_matches(res_part.status, StorePersistStatus.Persisted), "partial bundle persisted")
 
     // Capture valid framed text for tampering tests.
     let fs = OsFs.open(root) catch {
@@ -399,11 +399,11 @@ fn test_mid_write_crash_truncation_and_corrupt_recovery() {
     // Verify independent reader clearly distinguishes COMPLETE, PARTIAL, and UNREADABLE!
     let r_comp = open_incident_bundle_file(root, "bundles/" + res_ok.file_name, BundleReaderLimits.defaults())
     defer r_comp.destroy()
-    check(r_comp.readability() == BundleReadability.Complete, "complete file -> COMPLETE")
+    check(bundle_readability_matches(r_comp.readability(), BundleReadability.Complete), "complete file -> COMPLETE")
 
     let r_part = open_incident_bundle_file(root, "bundles/" + res_part.file_name, BundleReaderLimits.defaults())
     defer r_part.destroy()
-    check(r_part.readability() == BundleReadability.Partial, "partial file -> PARTIAL")
+    check(bundle_readability_matches(r_part.readability(), BundleReadability.Partial), "partial file -> PARTIAL")
     let gaps = r_part.gap_reasons()
     defer gaps.drop()
     let mut saw_snap_gap = false
@@ -420,22 +420,22 @@ fn test_mid_write_crash_truncation_and_corrupt_recovery() {
 
     let r_trunc = open_incident_bundle_file(root, "bundles/corrupt-truncated.kib", BundleReaderLimits.defaults())
     defer r_trunc.destroy()
-    check(r_trunc.readability() == BundleReadability.Unreadable, "truncated -> UNREADABLE")
+    check(bundle_readability_matches(r_trunc.readability(), BundleReadability.Unreadable), "truncated -> UNREADABLE")
     check(r_trunc.reject_reason_code() == "container_checksum_mismatch", "truncated checksum fail")
 
     let r_csum = open_incident_bundle_file(root, "bundles/corrupt-checksum.kib", BundleReaderLimits.defaults())
     defer r_csum.destroy()
-    check(r_csum.readability() == BundleReadability.Unreadable, "tampered -> UNREADABLE")
+    check(bundle_readability_matches(r_csum.readability(), BundleReadability.Unreadable), "tampered -> UNREADABLE")
     check(r_csum.reject_reason_code() == "container_checksum_mismatch", "tampered checksum fail")
 
     let r_mag = open_incident_bundle_file(root, "bundles/corrupt-magic.kib", BundleReaderLimits.defaults())
     defer r_mag.destroy()
-    check(r_mag.readability() == BundleReadability.Unreadable, "garbage magic -> UNREADABLE")
+    check(bundle_readability_matches(r_mag.readability(), BundleReadability.Unreadable), "garbage magic -> UNREADABLE")
     check(r_mag.reject_reason_code() == "bad_magic", "bad_magic code")
 
     let r_bin = open_incident_bundle_file(root, "bundles/corrupt-binary.kib", BundleReaderLimits.defaults())
     defer r_bin.destroy()
-    check(r_bin.readability() == BundleReadability.Unreadable, "binary NUL corrupt -> UNREADABLE")
+    check(bundle_readability_matches(r_bin.readability(), BundleReadability.Unreadable), "binary NUL corrupt -> UNREADABLE")
     check(r_bin.reject_reason_code() == "bad_magic", "binary bad_magic code")
 }
 
@@ -496,7 +496,7 @@ fn test_quota_dedup_oversize_and_ttl_eviction() {
         true,
     )
     let p1 = store.persist_container(b1, 1000, no_redact)
-    check(p1.status == StorePersistStatus.Persisted, "p1 persisted")
+    check(store_persist_status_matches(p1.status, StorePersistStatus.Persisted), "p1 persisted")
     assert_eq(store.bundle_count(), 1)
 
     // 2. Exact content duplicate -> Deduplicated (duplicate_count=2).
@@ -513,7 +513,7 @@ fn test_quota_dedup_oversize_and_ttl_eviction() {
         true,
     )
     let p1_dup = store.persist_container(b1_dup, 1200, no_redact)
-    check(p1_dup.status == StorePersistStatus.Deduplicated, "exact content dedup")
+    check(store_persist_status_matches(p1_dup.status, StorePersistStatus.Deduplicated), "exact content dedup")
     assert_eq(p1_dup.duplicate_count, 2)
     assert_eq(store.bundle_count(), 1)
 
@@ -531,7 +531,7 @@ fn test_quota_dedup_oversize_and_ttl_eviction() {
         true,
     )
     let p1_fp = store.persist_container(b1_fp, 2500, no_redact)
-    check(p1_fp.status == StorePersistStatus.Deduplicated, "fingerprint window dedup")
+    check(store_persist_status_matches(p1_fp.status, StorePersistStatus.Deduplicated), "fingerprint window dedup")
     assert_eq(p1_fp.duplicate_count, 3)
     assert_eq(store.bundle_count(), 1)
 
@@ -556,7 +556,7 @@ fn test_quota_dedup_oversize_and_ttl_eviction() {
         false,
     )
     let p_big = store.persist_container(b_big, 2600, no_redact)
-    check(p_big.status == StorePersistStatus.RejectedOversized, "oversized rejected")
+    check(store_persist_status_matches(p_big.status, StorePersistStatus.RejectedOversized), "oversized rejected")
     assert_eq(store.bundle_count(), 1)
 
     // 5. Same fingerprint AFTER dedup_window_ns (5000 - 2500 = 2500 > 2000) -> Persisted!
@@ -573,7 +573,7 @@ fn test_quota_dedup_oversize_and_ttl_eviction() {
         true,
     )
     let p2 = store.persist_container(b2, 5000, no_redact)
-    check(p2.status == StorePersistStatus.Persisted, "post-window persisted")
+    check(store_persist_status_matches(p2.status, StorePersistStatus.Persisted), "post-window persisted")
     assert_eq(store.bundle_count(), 2)
 
     // 6. Third distinct bundle exceeds max_total_bytes (3 * one_size > 2 * one_size + 128) -> FIFO evicts oldest (inc-d1)!
@@ -590,7 +590,7 @@ fn test_quota_dedup_oversize_and_ttl_eviction() {
         true,
     )
     let p3 = store.persist_container(b3, 6000, no_redact)
-    check(p3.status == StorePersistStatus.Persisted, "b3 persisted after quota eviction")
+    check(store_persist_status_matches(p3.status, StorePersistStatus.Persisted), "b3 persisted after quota eviction")
     check(p3.evicted_quota_count == 1, "oldest evicted by byte quota")
     assert_eq(store.bundle_count(), 2)
     check(store.total_bytes() <= policy.max_total_bytes, "total bytes within quota")
@@ -647,7 +647,7 @@ fn test_quota_dedup_oversize_and_ttl_eviction() {
         true,
     )
     let p4 = store.persist_container(b4, 15700, no_redact)
-    check(p4.status == StorePersistStatus.Persisted, "b4 persisted")
+    check(store_persist_status_matches(p4.status, StorePersistStatus.Persisted), "b4 persisted")
     assert_eq(p4.evicted_quota_count, 1)
     check(!fs.exists("bundles/corrupt-bin-quota.kib"), "unreadable file evicted before healthy inc-d3")
     check(fs.exists("bundles/" + p3.file_name), "older healthy inc-d3 preserved over newer unreadable file")
@@ -674,8 +674,8 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
 
     let rd_v12 = open_incident_bundle(raw_v12, BundleReaderLimits.defaults())
     defer rd_v12.destroy()
-    check(rd_v12.readability() == BundleReadability.Complete, "v1.2 minor version readable")
-    check(rd_v12.schema_compatibility() == SchemaCompatibility.MinorCompatibleV1, "MinorCompatibleV1")
+    check(bundle_readability_matches(rd_v12.readability(), BundleReadability.Complete), "v1.2 minor version readable")
+    check(schema_compatibility_matches(rd_v12.schema_compatibility(), SchemaCompatibility.MinorCompatibleV1), "MinorCompatibleV1")
 
     // 2. Breaking major version kov.incident-bundle.v2 -> UNREADABLE (unsupported_schema)!
     let b_v2 = make_bundle(
@@ -695,7 +695,7 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
 
     let rd_v2 = open_incident_bundle(raw_v2, BundleReaderLimits.defaults())
     defer rd_v2.destroy()
-    check(rd_v2.readability() == BundleReadability.Unreadable, "v2 breaking version UNREADABLE")
+    check(bundle_readability_matches(rd_v2.readability(), BundleReadability.Unreadable), "v2 breaking version UNREADABLE")
     check(rd_v2.reject_reason_code() == "unsupported_schema", "v2 unsupported_schema")
 
     // 2b. Minor version kov.incident-bundle.v1.2 with unknown required feature -> UNREADABLE!
@@ -716,13 +716,13 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
     b_v12_feat.destroy()
     let rd_v12_feat = open_incident_bundle(raw_v12_feat, BundleReaderLimits.defaults())
     defer rd_v12_feat.destroy()
-    check(rd_v12_feat.readability() == BundleReadability.Unreadable, "unknown required_feature UNREADABLE")
+    check(bundle_readability_matches(rd_v12_feat.readability(), BundleReadability.Unreadable), "unknown required_feature UNREADABLE")
     check(rd_v12_feat.reject_reason_code() == "unknown_required_feature", "unknown_required_feature code")
 
     // 3. Future KIB2 container framing magic -> UNREADABLE (unsupported_schema)!
     let rd_kib2 = open_incident_bundle("KIB2\n" + sha256_hex("{}") + "\n{}", BundleReaderLimits.defaults())
     defer rd_kib2.destroy()
-    check(rd_kib2.readability() == BundleReadability.Unreadable, "KIB2 framing UNREADABLE")
+    check(bundle_readability_matches(rd_kib2.readability(), BundleReadability.Unreadable), "KIB2 framing UNREADABLE")
     check(rd_kib2.reject_reason_code() == "unsupported_schema", "KIB2 unsupported_schema")
 
     // 4. Multi-CodeEpoch bundle (hot-patched process spanning epoch-1 and epoch-2) -> COMPLETE!
@@ -749,7 +749,7 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
 
     let rd_multi_ep = open_incident_bundle(raw_multi_ep, BundleReaderLimits.defaults())
     defer rd_multi_ep.destroy()
-    check(rd_multi_ep.readability() == BundleReadability.Complete, "multi-epoch bundle COMPLETE")
+    check(bundle_readability_matches(rd_multi_ep.readability(), BundleReadability.Complete), "multi-epoch bundle COMPLETE")
     assert_eq(rd_multi_ep.code_epoch_count(), 2)
 
     // 5. Same-build, same-epoch cross-minor-version diff (v1 vs v1.2).
@@ -772,9 +772,9 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
 
     let diff_minor = diff_incident_bundles(rd_v1, rd_v12)
     defer diff_minor.destroy()
-    check(diff_minor.status == BundleDiffStatus.ComparableWithWarnings, "cross-minor diff warns")
+    check(bundle_diff_status_matches(diff_minor.status, BundleDiffStatus.ComparableWithWarnings), "cross-minor diff warns")
     check(diff_minor.cross_version_schema, "cross_version_schema=true")
-    check(diff_minor.epoch_relation == EpochComparisonRelation.SameBuildSameEpochs, "same build/epochs")
+    check(epoch_comparison_relation_matches(diff_minor.epoch_relation, EpochComparisonRelation.SameBuildSameEpochs), "same build/epochs")
     check(diff_minor.symbol_comparable, "symbol comparable for same build+epoch")
     assert_eq(diff_minor.base_observed_records, 6)
     assert_eq(diff_minor.head_observed_records, 6)
@@ -783,7 +783,7 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
     // 6. Shifted CodeEpoch diff -> disables symbol comparison safely!
     let diff_shifted = diff_incident_bundles(rd_v1, rd_multi_ep)
     defer diff_shifted.destroy()
-    check(diff_shifted.epoch_relation == EpochComparisonRelation.SameBuildShiftedEpochs, "shifted epochs")
+    check(epoch_comparison_relation_matches(diff_shifted.epoch_relation, EpochComparisonRelation.SameBuildShiftedEpochs), "shifted epochs")
     check(!diff_shifted.symbol_comparable, "shifted epoch disables symbol comparability")
     let diff_json = encode_bundle_diff_json(diff_shifted)
     check(
@@ -813,7 +813,7 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
     let diff_dup_vs_multi = diff_incident_bundles(rd_dup_ep, rd_multi_ep)
     defer diff_dup_vs_multi.destroy()
     check(
-        diff_dup_vs_multi.epoch_relation == EpochComparisonRelation.SameBuildShiftedEpochs,
+        epoch_comparison_relation_matches(diff_dup_vs_multi.epoch_relation, EpochComparisonRelation.SameBuildShiftedEpochs),
         "duplicate epoch list vs shifted epoch list must report SameBuildShiftedEpochs",
     )
     check(!diff_dup_vs_multi.symbol_comparable, "asymmetric duplicate epochs must not be symbol comparable")
@@ -838,7 +838,7 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
 
     let diff_cross = diff_incident_bundles(rd_v1, rd_other)
     defer diff_cross.destroy()
-    check(diff_cross.epoch_relation == EpochComparisonRelation.CrossBuildDifferentEpochs, "cross build")
+    check(epoch_comparison_relation_matches(diff_cross.epoch_relation, EpochComparisonRelation.CrossBuildDifferentEpochs), "cross build")
     check(!diff_cross.symbol_comparable, "cross build disables symbol comparability")
     check(
         epoch_comparison_relation_name(diff_cross.epoch_relation) == "cross_build_different_epochs",
@@ -848,7 +848,7 @@ fn test_cross_version_schema_code_epoch_and_diff_safety() {
     // 8. Unreadable bundle in diff -> UnreadableInput, zero fabricated deltas!
     let diff_unreadable = diff_incident_bundles(rd_v1, rd_v2)
     defer diff_unreadable.destroy()
-    check(diff_unreadable.status == BundleDiffStatus.UnreadableInput, "unreadable diff blocked")
+    check(bundle_diff_status_matches(diff_unreadable.status, BundleDiffStatus.UnreadableInput), "unreadable diff blocked")
     check(bundle_diff_status_name(diff_unreadable.status) == "unreadable_input", "unreadable_input name")
     check(!diff_unreadable.symbol_comparable, "unreadable not symbol comparable")
 }
@@ -889,7 +889,7 @@ fn test_redaction_policy_zero_secret_leakage() {
     defer policy.destroy()
 
     let res = store.persist_container(b, 5000, policy)
-    check(res.status == StorePersistStatus.Persisted, "redacted bundle persisted")
+    check(store_persist_status_matches(res.status, StorePersistStatus.Persisted), "redacted bundle persisted")
 
     // Inspect raw bytes on disk: ZERO raw secrets may appear anywhere!
     let fs = OsFs.open(root) catch {
@@ -916,9 +916,9 @@ fn test_redaction_policy_zero_secret_leakage() {
     // Re-open with independent reader: digests must verify cleanly, zero leaks, replayability NotReplayable!
     let rd = open_incident_bundle_file(root, "bundles/" + res.file_name, BundleReaderLimits.defaults())
     defer rd.destroy()
-    check(rd.readability() == BundleReadability.Partial, "redacted bundle is PARTIAL")
+    check(bundle_readability_matches(rd.readability(), BundleReadability.Partial), "redacted bundle is PARTIAL")
     assert_eq(rd.audit_redaction_leaks(policy), 0)
-    check(rd.replayability_verdict() == ReplayabilityVerdict.NotReplayable, "redacted is NotReplayable")
+    check(replayability_verdict_matches(rd.replayability_verdict(), ReplayabilityVerdict.NotReplayable), "redacted is NotReplayable")
     check(!rd.is_replay_material_sufficient(), "redacted cannot claim replay sufficiency")
 
     // Verify read-time redaction protects callers even when reading an older unredacted bundle.
@@ -957,11 +957,11 @@ fn test_redaction_policy_zero_secret_leakage() {
         true,
     )
     let res_clean = store.persist_container(clean_b, 5100, policy)
-    check(res_clean.status == StorePersistStatus.Persisted, "clean bundle persisted under strict_default")
+    check(store_persist_status_matches(res_clean.status, StorePersistStatus.Persisted), "clean bundle persisted under strict_default")
     let rd_clean = open_incident_bundle_file(root, "bundles/" + res_clean.file_name, BundleReaderLimits.defaults())
     defer rd_clean.destroy()
-    check(rd_clean.readability() == BundleReadability.Complete, "clean bundle remains COMPLETE")
-    check(rd_clean.replayability_verdict() == ReplayabilityVerdict.Replayable, "clean bundle remains Replayable")
+    check(bundle_readability_matches(rd_clean.readability(), BundleReadability.Complete), "clean bundle remains COMPLETE")
+    check(replayability_verdict_matches(rd_clean.replayability_verdict(), ReplayabilityVerdict.Replayable), "clean bundle remains Replayable")
     assert_eq(rd_clean.finding_count(), 0)
 
     // Adversarial redaction edge cases: Unicode-escaped key, \u0000 escape bypass, malformed JSON, PEM/AKIA/ghp_.
@@ -980,7 +980,7 @@ fn test_redaction_policy_zero_secret_leakage() {
         true,
     )
     let res_adv = store.persist_container(adv_b, 5200, policy)
-    check(res_adv.status == StorePersistStatus.Persisted, "adversarial redacted bundle persisted")
+    check(store_persist_status_matches(res_adv.status, StorePersistStatus.Persisted), "adversarial redacted bundle persisted")
     let raw_adv = fs.read_to_string("bundles/" + res_adv.file_name, ByteSize.b(1048576)) catch {
         assert_msg(false, "read adv file failed")
         return
@@ -1006,7 +1006,7 @@ fn test_redaction_policy_zero_secret_leakage() {
         false,
     )
     let res_mal = store.persist_container(bad_json_b, 5300, policy)
-    check(res_mal.status == StorePersistStatus.Persisted, "malformed payload bundle persisted safely")
+    check(store_persist_status_matches(res_mal.status, StorePersistStatus.Persisted), "malformed payload bundle persisted safely")
     let raw_mal = fs.read_to_string("bundles/" + res_mal.file_name, ByteSize.b(1048576)) catch {
         assert_msg(false, "read malformed file failed")
         return
@@ -1035,7 +1035,7 @@ fn test_redaction_policy_zero_secret_leakage() {
     tamp_opt.destroy()
     let res_tamp_opt = store.persist_encoded_json(tamp_opt_json, 5400, policy)
     check(
-        res_tamp_opt.status == StorePersistStatus.RejectedInvalidBundle,
+        store_persist_status_matches(res_tamp_opt.status, StorePersistStatus.RejectedInvalidBundle),
         "persist_encoded_json must reject tampered optional component even when redaction is enabled",
     )
 
@@ -1060,7 +1060,7 @@ fn test_redaction_policy_zero_secret_leakage() {
     tamp_req.destroy()
     let res_tamp_req = store.persist_encoded_json(tamp_req_json, 5500, policy)
     check(
-        res_tamp_req.status == StorePersistStatus.RejectedInvalidBundle,
+        store_persist_status_matches(res_tamp_req.status, StorePersistStatus.RejectedInvalidBundle),
         "persist_encoded_json must reject tampered required component",
     )
 }
@@ -1084,7 +1084,7 @@ fn test_rfc0012_honest_replayability_classification() {
     b_ok.destroy()
     let r_ok = open_incident_bundle(raw_ok, BundleReaderLimits.defaults())
     defer r_ok.destroy()
-    check(r_ok.replayability_verdict() == ReplayabilityVerdict.Replayable, "complete inputs -> replayable")
+    check(replayability_verdict_matches(r_ok.replayability_verdict(), ReplayabilityVerdict.Replayable), "complete inputs -> replayable")
     check(replayability_verdict_name(r_ok.replayability_verdict()) == "replayable", "replayable label")
     let assess_ok = r_ok.replayability_assessment()
     defer assess_ok.destroy()
@@ -1109,7 +1109,7 @@ fn test_rfc0012_honest_replayability_classification() {
     b_drop.destroy()
     let r_drop = open_incident_bundle(raw_drop, BundleReaderLimits.defaults())
     defer r_drop.destroy()
-    check(r_drop.replayability_verdict() == ReplayabilityVerdict.Unknown, "dropped events -> UNKNOWN")
+    check(replayability_verdict_matches(r_drop.replayability_verdict(), ReplayabilityVerdict.Unknown), "dropped events -> UNKNOWN")
     check(replayability_verdict_name(r_drop.replayability_verdict()) == "UNKNOWN", "UNKNOWN label")
     check(!r_drop.is_replay_material_sufficient(), "dropped events invalidates sufficiency")
     let assess_drop = r_drop.replayability_assessment()
@@ -1134,8 +1134,8 @@ fn test_rfc0012_honest_replayability_classification() {
     b_clamp.destroy()
     let r_clamp = open_incident_bundle(raw_clamp, BundleReaderLimits.defaults())
     defer r_clamp.destroy()
-    check(r_clamp.readability() == BundleReadability.Partial, "post-window clamped -> PARTIAL")
-    check(r_clamp.replayability_verdict() == ReplayabilityVerdict.Unknown, "clamped window -> UNKNOWN")
+    check(bundle_readability_matches(r_clamp.readability(), BundleReadability.Partial), "post-window clamped -> PARTIAL")
+    check(replayability_verdict_matches(r_clamp.replayability_verdict(), ReplayabilityVerdict.Unknown), "clamped window -> UNKNOWN")
 
     // Case D: Missing EventsChunk (only Snapshot present) -> UNKNOWN!
     let req_feats = DomainVec[String].create()
@@ -1192,7 +1192,7 @@ fn test_rfc0012_honest_replayability_classification() {
     b_no_ev.destroy()
     let r_no_ev = open_incident_bundle(raw_no_ev, BundleReaderLimits.defaults())
     defer r_no_ev.destroy()
-    check(r_no_ev.replayability_verdict() == ReplayabilityVerdict.Unknown, "no events chunk -> UNKNOWN")
+    check(replayability_verdict_matches(r_no_ev.replayability_verdict(), ReplayabilityVerdict.Unknown), "no events chunk -> UNKNOWN")
     check(!r_no_ev.is_replay_material_sufficient(), "no events -> not sufficient")
 
     // Case E: Legacy v1 JSON omitting replay_readiness field -> UNKNOWN!
@@ -1201,8 +1201,8 @@ fn test_rfc0012_honest_replayability_classification() {
     let legacy_json = "{\"manifest\":{\"schema\":\"kov.incident-bundle.v1\",\"required_features\":[\"packed_blobs_v1\"],\"incident_id\":\"inc-leg\",\"process_incarnation\":\"proc-1\",\"build_id\":\"build-600\",\"code_epochs\":[\"epoch-1\"],\"trigger_source\":\"stall\",\"trigger_fingerprint\":1,\"rule_version\":1,\"clock_domain\":\"monotonic_ns\",\"req_window_start_ns\":10,\"req_window_end_ns\":20,\"actual_window_start_ns\":10,\"actual_window_end_ns\":20,\"completeness\":\"complete\",\"missing_reasons\":[],\"dropped_events\":0,\"dropped_intervals\":0,\"components\":[{\"component_id\":\"ev-0\",\"kind\":\"events_chunk\",\"logical_path\":\"events/0.json\",\"storage_mode\":\"inline_packed\",\"build_id\":\"build-600\",\"code_epoch\":\"epoch-1\",\"declared_length\":22,\"sha256_digest\":\"" + ev_dig + "\",\"record_count\":1,\"required\":true,\"external_available\":true,\"claim_basis\":\"observed\",\"fact_refs\":[],\"missing_reason\":\"\"}]},\"blobs\":[{\"component_id\":\"ev-0\",\"content\":\"{\\\"events\\\":[{\\\"seq\\\":1}]}\"}]}"
     let r_leg = open_incident_bundle(legacy_json, BundleReaderLimits.defaults())
     defer r_leg.destroy()
-    check(r_leg.readability() == BundleReadability.Complete, "legacy omitted replay fields still COMPLETE")
-    check(r_leg.replayability_verdict() == ReplayabilityVerdict.Unknown, "omitted replay_readiness -> UNKNOWN")
+    check(bundle_readability_matches(r_leg.readability(), BundleReadability.Complete), "legacy omitted replay fields still COMPLETE")
+    check(replayability_verdict_matches(r_leg.replayability_verdict(), ReplayabilityVerdict.Unknown), "omitted replay_readiness -> UNKNOWN")
 
     // Case F: PARTIAL bundle with completeness="partial" & empty missing_reasons still reports explicit gap_reasons!
     let mut b_part_only = make_bundle(
@@ -1222,7 +1222,7 @@ fn test_rfc0012_honest_replayability_classification() {
     b_part_only.destroy()
     let r_part_only = open_incident_bundle(raw_part_only, BundleReaderLimits.defaults())
     defer r_part_only.destroy()
-    check(r_part_only.readability() == BundleReadability.Partial, "completeness=partial -> PARTIAL")
+    check(bundle_readability_matches(r_part_only.readability(), BundleReadability.Partial), "completeness=partial -> PARTIAL")
     let part_gaps = r_part_only.gap_reasons()
     defer part_gaps.drop()
     check(part_gaps.len() > 0, "PARTIAL bundle always emits explicit non-empty gap_reasons")
@@ -1230,6 +1230,63 @@ fn test_rfc0012_honest_replayability_classification() {
     // Case G: Unreadable bundle -> NotReplayable!
     let r_bad = open_incident_bundle("corrupt!", BundleReaderLimits.defaults())
     defer r_bad.destroy()
-    check(r_bad.readability() == BundleReadability.Unreadable, "corrupt -> UNREADABLE")
-    check(r_bad.replayability_verdict() == ReplayabilityVerdict.NotReplayable, "corrupt -> NotReplayable")
+    check(bundle_readability_matches(r_bad.readability(), BundleReadability.Unreadable), "corrupt -> UNREADABLE")
+    check(replayability_verdict_matches(r_bad.replayability_verdict(), ReplayabilityVerdict.NotReplayable), "corrupt -> NotReplayable")
+}
+
+fn store_persist_status_matches(actual: StorePersistStatus, expected: StorePersistStatus) -> bool {
+    return match (actual, expected) {
+        (StorePersistStatus.Persisted, StorePersistStatus.Persisted) => true,
+        (StorePersistStatus.Deduplicated, StorePersistStatus.Deduplicated) => true,
+        (StorePersistStatus.RejectedOversized, StorePersistStatus.RejectedOversized) => true,
+        (StorePersistStatus.RejectedInvalidBundle, StorePersistStatus.RejectedInvalidBundle) => true,
+        (StorePersistStatus.IoError, StorePersistStatus.IoError) => true,
+        _ => false,
+    }
+}
+
+fn bundle_readability_matches(actual: BundleReadability, expected: BundleReadability) -> bool {
+    return match (actual, expected) {
+        (BundleReadability.Complete, BundleReadability.Complete) => true,
+        (BundleReadability.Partial, BundleReadability.Partial) => true,
+        (BundleReadability.Unreadable, BundleReadability.Unreadable) => true,
+        _ => false,
+    }
+}
+
+fn schema_compatibility_matches(actual: SchemaCompatibility, expected: SchemaCompatibility) -> bool {
+    return match (actual, expected) {
+        (SchemaCompatibility.ExactV1, SchemaCompatibility.ExactV1) => true,
+        (SchemaCompatibility.MinorCompatibleV1, SchemaCompatibility.MinorCompatibleV1) => true,
+        (SchemaCompatibility.UnsupportedBreaking, SchemaCompatibility.UnsupportedBreaking) => true,
+        _ => false,
+    }
+}
+
+fn bundle_diff_status_matches(actual: BundleDiffStatus, expected: BundleDiffStatus) -> bool {
+    return match (actual, expected) {
+        (BundleDiffStatus.Comparable, BundleDiffStatus.Comparable) => true,
+        (BundleDiffStatus.ComparableWithWarnings, BundleDiffStatus.ComparableWithWarnings) => true,
+        (BundleDiffStatus.UnreadableInput, BundleDiffStatus.UnreadableInput) => true,
+        _ => false,
+    }
+}
+
+fn epoch_comparison_relation_matches(actual: EpochComparisonRelation, expected: EpochComparisonRelation) -> bool {
+    return match (actual, expected) {
+        (EpochComparisonRelation.SameBuildSameEpochs, EpochComparisonRelation.SameBuildSameEpochs) => true,
+        (EpochComparisonRelation.SameBuildShiftedEpochs, EpochComparisonRelation.SameBuildShiftedEpochs) => true,
+        (EpochComparisonRelation.CrossBuildDifferentEpochs, EpochComparisonRelation.CrossBuildDifferentEpochs) => true,
+        (EpochComparisonRelation.Unavailable, EpochComparisonRelation.Unavailable) => true,
+        _ => false,
+    }
+}
+
+fn replayability_verdict_matches(actual: ReplayabilityVerdict, expected: ReplayabilityVerdict) -> bool {
+    return match (actual, expected) {
+        (ReplayabilityVerdict.Replayable, ReplayabilityVerdict.Replayable) => true,
+        (ReplayabilityVerdict.NotReplayable, ReplayabilityVerdict.NotReplayable) => true,
+        (ReplayabilityVerdict.Unknown, ReplayabilityVerdict.Unknown) => true,
+        _ => false,
+    }
 }

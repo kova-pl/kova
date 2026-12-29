@@ -40,12 +40,14 @@ fn main() {
     }
     let mut slot0 = uninit[Pair]()
     let pointer0 = write(mut slot0, Pair { first: 0, second: 1 })
-    assert(unsafe { *pointer0 } == Pair { first: 0, second: 1 })
+    let refilled0 = unsafe { *pointer0 }
+    assert(refilled0.first == 0 && refilled0.second == 1)
     let out0 = assume_init[Pair](slot0)
     assert(out0.first == 0)
     let mut slot1 = init[Pair](Pair { first: 2, second: 3 })
     let pointer1 = write(mut slot1, Pair { first: 4, second: 5 })
-    assert(unsafe { *pointer1 } == Pair { first: 4, second: 5 })
+    let refilled1 = unsafe { *pointer1 }
+    assert(refilled1.first == 4 && refilled1.second == 5)
     let out1 = assume_init[Pair](slot1)
     assert(out1.second == 5)
     print(" peak_allocations:2 drop_order:A,B\n")

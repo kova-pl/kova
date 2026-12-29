@@ -23,6 +23,12 @@ import stage1.storage.map.{DomainMap}
 
 // ── Effect & Semantic Bitmasks ────────────────────────────────────────────────
 
+pub fn hir_builtin_consumes_arg(name: String, index: i64) -> bool {
+    if name == "ptr_store" { return index == 2 }
+    return index == 0 && (name == "drop" || name == "builtin.drop_in_place" ||
+        name == "builtin.forget" || name == "$spawn" || name == "$prim.arena_evacuate")
+}
+
 pub const HIR_EFF_NONE: u64 = 0
 pub const HIR_EFF_MAY_SUSPEND: u64 = 1
 pub const HIR_EFF_NO_SUSPEND: u64 = 2
@@ -173,6 +179,10 @@ pub const HIR_EFLAG_BUILTIN: u16 = 256
 pub const HIR_EFLAG_BUILTIN_HAS_TARG: u16 = 512
 pub const HIR_EFLAG_TRAIT_METHOD: u16 = 1024
 pub const HIR_EFLAG_DYN_SYNC: u16 = 2048
+// Comparison method call or bootstrap binary awaiting a concrete type.
+pub const HIR_EFLAG_COMPARISON: u16 = 8192
+// Snapshot applies to non-array operands, including method calls.
+pub const HIR_EFLAG_COPY_SNAPSHOT: u16 = 4096
 pub const HIR_EFLAG_ARRAY_REPEAT: u16 = 4096
 pub const HIR_EFLAG_SLICE_LIT: u16 = 8192
 pub const HIR_EFLAG_SUBSLICE: u16 = 16384
@@ -217,6 +227,7 @@ pub const HIR_PAT_SLICE_PREFIX_MASK: u16 = 16383
 // `HIR_EXPR_MATCH.data3` tags for compiler-desugared matches guaranteed by construction.
 pub const HIR_MATCH_FLAG_DESUGARED_IF_LET: u32 = 1
 pub const HIR_MATCH_FLAG_DESUGARED_SELECT: u32 = 2
+pub const HIR_MATCH_FLAG_OWNS_SOURCE: u32 = 4
 
 // ── Diagnostic Severity ───────────────────────────────────────────────────────
 
@@ -588,7 +599,32 @@ pub struct HirContract {
 
 // ── Diagnostics ───────────────────────────────────────────────────────────────
 
+// Imported summaries can omit coordinates. Keep the defining package
+// instead of reporting a misleading position in the consumer's file.
+pub fn hir_decl_location(pkg: String, span: AstSpan) -> String {
+    if span.line == 0 && span.tok_end == 0 { return pkg + " (source position unavailable)" }
+    let file = pkg + " file " + hir_fmt_i64(builtin.to[i64](span.file_id))
+    if span.line == 0 { return file + " token " + hir_fmt_u32(span.tok_start) }
+    return file + ":" + hir_fmt_u32(span.line) + ":" + hir_fmt_i64(builtin.to[i64](span.col))
+}
+
+pub fn hir_impl_location(hir: TypedHir, id: DefId) -> String {
+    let pkg = hir.attributes.get("$impl_pkg$" + hir_fmt_u32(id)) ?? hir.module.pkg_name
+    return hir_decl_location(pkg, hir.impls.index_get(hir_i64(id)).span)
+}
+
+pub fn comparison_declaration(hir: TypedHir, ty: TypeId) -> String {
+    let row = hir.pool.type_row(ty)
+    if (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && hir_i64(row.def_id) < hir.types.len() {
+        let td = hir.types.index_get(hir_i64(row.def_id))
+        return " (type declared at " + hir_decl_location(hir.pool.sym_text(td.pkg_sym), td.span) + ")"
+    }
+    return ""
+}
+
 pub struct HirDiag {
+    pub loan_created: Option[AstSpan] = None,
+    pub loan_reused: Option[AstSpan] = None,
     pub code: String,
     pub severity: u8,
     pub span: AstSpan,
@@ -609,11 +645,17 @@ impl HirDiagnostics {
     }
 
     pub fn error(self, code: String, span: AstSpan, msg: String) -> void {
-        self.items.push(HirDiag { code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg })
+        self.items.push(HirDiag {
+            code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg,
+            loan_created: None, loan_reused: None,
+        })
     }
 
     pub fn warn(self, code: String, span: AstSpan, msg: String) -> void {
-        self.items.push(HirDiag { code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg })
+        self.items.push(HirDiag {
+            code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg,
+            loan_created: None, loan_reused: None,
+        })
     }
 
     pub fn error_count(self) -> i64 {
@@ -729,11 +771,41 @@ pub struct HirMetaTemplate {
 pub type HirAstList = DomainVec[AstArena]
 pub type HirStreamList = DomainVec[SyntaxTokenStream]
 
+pub fn hir_slice_child_width(child: HirPattern) -> i64 {
+    return if child.kind == HIR_PAT_BIND && child.data0 > 0 { hir_i64(child.data0) } else { 1 }
+}
+
+// A variant is fully consumed only when every payload slot moves to a
+// binding. Wildcards, borrowed bindings and nested projections leave work.
+pub fn hir_pat_takes_variant(hir: TypedHir, pid: PatId) -> bool {
+    let p = hir.pats.index_get(hir_i64(pid))
+    if p.kind != HIR_PAT_VARIANT || p.flags == 0 { return false }
+    for i in 0..builtin.to[i64](p.flags) {
+        let child = hir.extra_u32.index_get(hir_i64(p.data1) + i)
+        if child == HIR_NONE { return false }
+        let bind = hir.pats.index_get(hir_i64(child))
+        if bind.kind != HIR_PAT_BIND || bind.local_id == HIR_NONE || bind.data1 != 0 { return false }
+    }
+    return true
+}
+
+pub fn hir_pat_is_struct_choice(hir: TypedHir, pid: PatId) -> bool {
+    if pid == HIR_NONE { return false }
+    let p = hir.pats.index_get(hir_i64(pid))
+    if p.kind != HIR_PAT_OR { return p.kind == HIR_PAT_STRUCT }
+    for i in 0..hir_i64(p.data1) {
+        if !hir_pat_is_struct_choice(hir, hir.extra_u32.index_get(hir_i64(p.data0) + i)) { return false }
+    }
+    return p.data1 > 0
+}
+
 pub fn hir_attr_prefix(hir: TypedHir, td: HirTypeDef, member: String) -> String {
     return hir.pool.sym_text(td.pkg_sym) + "." + hir.pool.sym_text(td.name_sym) + "." + member + "@"
 }
 
 pub struct TypedHir {
+    // Scratch owned by the borrow pass, never published with the checked HIR.
+    pub borrow_type_queries: Option[DomainMap[i64, bool]],
     pub attributes: DomainMap[String, String],
     pub meta_templates: DomainVec[HirMetaTemplate],
     pub pool: HirInternPool,
@@ -787,10 +859,24 @@ pub struct TypedHir {
 }
 
 impl TypedHir {
+    // A lifted closure may have a hidden environment ahead of its user parameters.
+    pub fn closure_slot_moves(self, ty: TypeId, index: i64) -> bool {
+        let row = self.pool.type_row(ty)
+        if row.kind != HIR_TY_CLOSURE || index >= hir_i64(row.extra_len) ||
+           hir_i64(row.second) >= self.closures.len() { return false }
+        let ci = self.closures.index_get(hir_i64(row.second))
+        if hir_i64(ci.lifted_fn_id) >= self.funcs.len() { return false }
+        let lifted = self.funcs.index_get(hir_i64(ci.lifted_fn_id))
+        if lifted.param_len < row.extra_len { return false }
+        let start = hir_i64(lifted.param_start) + hir_i64(lifted.param_len) - hir_i64(row.extra_len)
+        return self.params.index_get(start + index).is_move
+    }
+
     pub fn new(pkg_name: String) -> TypedHir {
         let pool = HirInternPool.new()
         let pkg_sym = pool.intern_sym_opt(pkg_name)
         return TypedHir {
+            borrow_type_queries: None,
             attributes: DomainMap[String, String].new(),
             meta_templates: DomainVec[HirMetaTemplate].new(),
             pool: pool,
@@ -1552,6 +1638,29 @@ pub fn hir_mangle_fn_link(pkg_name: String, full_name: String, is_extern: bool, 
     return base
 }
 
+// Only fold the resolved standard scalar implementation. User-defined
+// PartialEq/PartialOrd calls must retain their own semantics.
+pub fn hir_scalar_comparison(hir: TypedHir, e: HirExpr, eq_op: i64) -> HirExpr {
+    if (e.flags & HIR_EFLAG_COMPARISON) == 0 ||
+       (e.kind != HIR_EXPR_MATCH && e.kind != HIR_EXPR_METHOD_CALL) { return e }
+    let ordered = e.kind == HIR_EXPR_MATCH
+    let call = if ordered { hir.exprs.index_get(hir_i64(e.data0)) } else { e }
+    if call.kind != HIR_EXPR_METHOD_CALL || (call.flags & HIR_EFLAG_TRAIT_METHOD) != 0 ||
+       call.data2 != 2 || hir_i64(call.data0) >= hir.funcs.len() { return e }
+    let target = hir.funcs.index_get(hir_i64(call.data0))
+    if !target.is_imported || target.is_generic || target.is_extern { return e }
+    let lhs = hir.extra_u32.index_get(hir_i64(call.data1))
+    let rhs = hir.extra_u32.index_get(hir_i64(call.data1) + 1)
+    let ty = hir.exprs.index_get(hir_i64(lhs)).type_id
+    let kind = hir.pool.type_row(ty).kind
+    if !hir.pool.is_numeric(ty) && kind != HIR_TY_CHAR && (ordered || (kind != HIR_TY_BOOL && kind != HIR_TY_STRING)) { return e }
+    let method = if ordered { ".partial_cmp" } else { ".eq" }
+    let link = hir_mangle_fn_link("std.cmp", hir.pool.canonical_type_key(ty) + method, false, true, false)
+    if hir.pool.sym_text(target.link_sym) != link { return e }
+    return HirExpr { kind: HIR_EXPR_BINARY, flags: 0, type_id: e.type_id, span: e.span,
+        data0: if ordered { e.data3 } else { hir_u32(eq_op) }, data1: lhs, data2: rhs, data3: 0 }
+}
+
 pub const HIR_CONST_I64_MAX: i64 = 9223372036854775807
 pub const HIR_CONST_I64_MIN: i64 = -9223372036854775807 - 1
 
@@ -2258,6 +2367,15 @@ pub fn hir_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
         }
         if !matched { return true }
         ui += 1
+    }
+    return false
+}
+
+// Shared BORROW_LARGE exclusion for lowering and read-only cost reports.
+pub fn hir_has_writer_param(hir: TypedHir, f: HirFunc) -> bool {
+    for j in 0..hir_i64(f.param_len) {
+        let param = hir.params.index_get(hir_i64(f.param_start) + j)
+        if param.is_mut && (!param.is_move || param.is_self) { return true }
     }
     return false
 }

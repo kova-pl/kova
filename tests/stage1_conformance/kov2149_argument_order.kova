@@ -1,0 +1,110 @@
+package kov2149_argument_order
+
+import std.ffi.{out_i64}
+
+fn observe(before: i64, after: i64) -> i64 { return before }
+fn change(mut x: i64) -> i64 { x = 9; return 1 }
+
+fn computed(flag: bool) {
+    let mut x: i64 = 7
+    assert_eq(observe({ x }, change(mut x)), 7)
+    assert_eq(x, 9)
+    x = 7
+    assert_eq(observe(x as i64, change(mut x)), 7)
+    x = 7
+    assert_eq(observe(builtin.to[i64](x), change(mut x)), 7)
+    x = 7
+    assert_eq(observe(if flag { x } else { 0 }, change(mut x)), 7)
+    x = 7
+    assert_eq(observe(match flag { true => x, false => 0 }, change(mut x)), 7)
+}
+
+@unique
+struct Token { drops: *mut i64 }
+
+impl Drop for Token {
+    fn drop(move self) {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn step(fail: bool) -> Result[i64, i64] {
+    if fail { return Err(9) }
+    return Ok(7)
+}
+
+fn take(move token: Token, n: i64) -> i64 { return n }
+
+fn attempt(counter: *mut i64, fail: bool) -> Result[i64, i64] {
+    let token = Token { drops: counter }
+    return Ok(take(move token, step(fail)?))
+}
+
+fn transfer(fail: bool) {
+    let mut drops = out_i64()
+    let n = attempt(drops.as_mut_ptr(), fail) catch err { err }
+    assert_eq(n, if fail { 9 } else { 7 })
+    assert_eq(drops.get(), 1)
+}
+
+fn attempt_indirect(counter: *mut i64, fail: bool) -> Result[i64, i64] {
+    let callback = |move token: Token, n: i64| -> i64 { return take(move token, n) }
+    let token = Token { drops: counter }
+    return Ok(callback(move token, step(fail)?))
+}
+
+fn transfer_indirect(fail: bool) {
+    let mut drops = out_i64()
+    let n = attempt_indirect(drops.as_mut_ptr(), fail) catch err { err }
+    assert_eq(n, if fail { 9 } else { 7 })
+    assert_eq(drops.get(), 1)
+}
+
+fn drop_in_callback() {
+    let mut drops = out_i64()
+    let callback = |move token: Token, n: i64| -> i64 { return n }
+    let token = Token { drops: drops.as_mut_ptr() }
+    assert_eq(callback(move token, 7), 7)
+    assert_eq(drops.get(), 1)
+}
+
+fn take_pair(move first: Token, move second: Token, mut x: i64, n: i64) {
+    x = n
+}
+
+fn attempt_pair(counter: *mut i64, fail: bool) -> Result[i64, i64] {
+    let first = Token { drops: counter }
+    let second = Token { drops: counter }
+    let mut x: i64 = 0
+    take_pair(move first, move second, mut x, step(fail)?)
+    return Ok(x)
+}
+
+fn transfer_pair(fail: bool) {
+    let mut drops = out_i64()
+    let n = attempt_pair(drops.as_mut_ptr(), fail) catch err { err }
+    assert_eq(n, if fail { 9 } else { 7 })
+    assert_eq(drops.get(), 2)
+}
+
+fn main() -> i64 {
+    drop_in_callback()
+    transfer_indirect(true)
+    transfer_indirect(false)
+    transfer_pair(true)
+    transfer_pair(false)
+    transfer(true)
+    transfer(false)
+    computed(true)
+    let mut x: i64 = 7
+    assert_eq(x.wrapping_add(change(mut x)), 8)
+    assert_eq(x, 9)
+    x = 7
+    assert_eq(x.saturating_add(change(mut x)), 8)
+    assert_eq(x, 9)
+    x = 7
+    let checked = x.checked_add(change(mut x))
+    assert_eq(match checked { Some(n) => n, None => 0 }, 8)
+    assert_eq(x, 9)
+    return 0
+}
