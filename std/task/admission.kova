@@ -185,45 +185,10 @@ fn admission_provider_count(address: usize) -> i64 {
     return count
 }
 
-struct AdmissionProjection {
-    policy: AdmissionPolicy,
-    adaptive_mode: bool,
-    adaptive_min_limit: u32,
-    adaptive_max_limit: u32,
-    adaptive_initial_limit: u32,
-    adaptive_target_rtt_us: u64,
-    adaptive_backoff_num: u32,
-    adaptive_backoff_den: u32,
-    adaptive_sample_window: u32,
-    current_limit: u32,
-    in_fallback: bool,
-    inflight: i64,
-    rejected: i64,
-    admitted: i64,
-    progress_seq: u64,
-    providers: usize,
-}
-
-fn admission_project(address: i64) -> AdmissionProjection {
-    let state = admission_state(address)
-    return AdmissionProjection {
-        policy: state.policy,
-        adaptive_mode: state.adaptive_mode,
-        adaptive_min_limit: state.adaptive_min_limit,
-        adaptive_max_limit: state.adaptive_max_limit,
-        adaptive_initial_limit: state.adaptive_initial_limit,
-        adaptive_target_rtt_us: state.adaptive_target_rtt_us,
-        adaptive_backoff_num: state.adaptive_backoff_num,
-        adaptive_backoff_den: state.adaptive_backoff_den,
-        adaptive_sample_window: state.adaptive_sample_window,
-        current_limit: state.current_limit,
-        in_fallback: state.in_fallback,
-        inflight: state.inflight,
-        rejected: state.rejected,
-        admitted: state.admitted,
-        progress_seq: state.progress_seq,
-        providers: state.providers,
-    }
+fn admission_limit(state: AdmissionState) -> i64 {
+    if !state.adaptive_mode { return state.policy.max_inflight }
+    if state.in_fallback { return builtin.lossy_to[i64](state.adaptive_initial_limit) }
+    return builtin.lossy_to[i64](state.current_limit)
 }
 
 fn admission_provider_pressure_locked(providers: usize) -> DomainPressure {
@@ -331,8 +296,7 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
         return Err(AdmitErr.ShuttingDown)
     }
     let pressure = admission_provider_pressure_locked(state.providers)
-    if permit_count > state.policy.max_inflight - state.inflight ||
-        (state.adaptive_mode && !state.in_fallback && permit_count > builtin.lossy_to[i64](state.current_limit) - state.inflight) {
+    if permit_count > admission_limit(state) - state.inflight {
         state.rejected += 1
         admission_store(state_addr, state)
         unsafe { keel_sync_resource_unlock(gate) }
@@ -376,12 +340,12 @@ fn admission_snapshot(state_addr: i64) -> AdmissionSnapshot {
         }
     }
     let gate = admission_lock(state_addr)
-    let projection = admission_project(state_addr)
+    let projection = admission_state(state_addr)
     let pressure = admission_provider_pressure_locked(projection.providers)
     let provider_count = admission_provider_count(projection.providers)
     unsafe { keel_sync_resource_unlock(gate) }
     return AdmissionSnapshot {
-        max_inflight: projection.policy.max_inflight,
+        max_inflight: admission_limit(projection),
         inflight: projection.inflight,
         queue_depth: 0,
         reclaim_backlog: pressure.pending_reclaim,
@@ -447,7 +411,7 @@ impl AdmissionMgr {
             "AdmissionMgr adaptive initial_limit out of range")
         assert_msg(cfg.backoff_den > 0, "AdmissionMgr adaptive backoff denominator is zero")
         let policy = AdmissionPolicy {
-            max_inflight: builtin.lossy_to[i64](cfg.max_limit),
+            max_inflight: builtin.lossy_to[i64](if cfg.mode == AdmissionMode.Fixed { cfg.initial_limit } else { cfg.max_limit }),
             soft_queue_depth: 0,
             hard_queue_depth: 0,
             max_reclaim_backlog: 0,
@@ -554,7 +518,7 @@ impl AdmissionMgr {
         let gate = admission_lock(self.state)
         let mut state = admission_state(self.state)
         if !state.adaptive_mode || state.in_fallback {
-            let limit = state.adaptive_initial_limit
+            let limit = builtin.lossy_to[u32](admission_limit(state))
             unsafe { keel_sync_resource_unlock(gate) }
             return limit
         }
@@ -620,7 +584,7 @@ impl AdmissionMgr {
         let state = admission_state(self.state)
         unsafe { keel_sync_resource_unlock(gate) }
         return AdaptiveState {
-            current_limit: state.current_limit,
+            current_limit: builtin.lossy_to[u32](admission_limit(state)),
             smoothed_rtt_us: state.smoothed_rtt_us,
             min_rtt_us: state.min_rtt_us,
             samples: state.samples,
