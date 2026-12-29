@@ -1,0 +1,46 @@
+import std.time.{Deadline}
+import std.fmt.{fmt_i64}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{parse_i64}
+
+extern "C" fn getenv(name: String) -> String
+
+fn main() -> i64 {
+    let count = parse_i64(unsafe { getenv("VT_N") }) ?? 0
+    let workers = parse_i64(unsafe { getenv("VT_WORKERS") }) ?? 0
+    let live = unsafe { getenv("VT_CASE") } == "S2"
+    if count <= 0 || workers <= 0 { return 1 }
+    let ready = Channel[i64].new(if live { count } else { 0 })
+    defer ready.destroy()
+    let gate = Channel[i64].new(0)
+    defer gate.destroy()
+    let out = Channel[i64].new(count)
+    defer out.destroy()
+    let mgr = TaskMgr.isolated(workers, 0)
+    defer mgr.destroy()
+    let start = monotonic_now_ns()
+    for i in 0..count {
+        mgr.spawn(move || {
+            if live {
+                assert(ready.send(1).is_ok())
+                assert(gate.recv().is_err())
+            }
+            assert(out.send(i + 1).is_ok())
+        }) catch { gate.close(); return 2 }
+    }
+    if live {
+        for _ in 0..count { assert(ready.recv().is_ok()) }
+        assert_eq(mgr.active(), count)
+    }
+    let release = monotonic_now_ns()
+    if live { gate.close() }
+    if !mgr.join(Deadline.at_ns(start + 230000000000)) { return 3 }
+    let end = monotonic_now_ns()
+    let completed = mgr.completed()
+    assert_eq(completed, count)
+    let mut sum = 0
+    for _ in 0..count { sum += out.recv() catch { return 4 } }
+    println("result " + fmt_i64(end - start) + " " + fmt_i64(completed) + " " + fmt_i64(sum) + " " + fmt_i64(if live { end - release } else { 0 }))
+    return 0
+}
