@@ -19,11 +19,18 @@ def build(work, source, output, *flags):
     src = work / "probe.kova"
     src.write_text(source, encoding="utf-8", newline="\n")
     env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
+    direct = "--backend=direct" in flags
+    env["KOVA_DEBUG_BACKEND"] = "direct-strict" if direct else ""
+    env["KOVA_DIRECT_TRACE"] = "1" if direct else "0"
     cmd = [compiler, "build", *flags, "--global-cache-dir", work / "cache", src, "-o", output]
     log = work / "build.log"
     with log.open("wb") as stream:
         result = subprocess.run(cmd, cwd=work, env=env, timeout=270,
                                 stdout=stream, stderr=subprocess.STDOUT)
+    if direct and not result.returncode:
+        trace = read(log)
+        if "backend=direct-" not in trace or " fallback " in trace:
+            raise AssertionError(f"no confirmed direct emission: {trace[-2000:]}")
     if result.returncode:
         raise AssertionError(f"{cmd} failed\n" + "\n".join(read(log).splitlines()[-80:]))
 

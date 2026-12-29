@@ -2,7 +2,7 @@
 
 import unittest
 
-from . import contracts, harness, llvm, numeric
+from . import contracts, harness, llvm, numeric, vectors
 
 
 class NumericTests(unittest.TestCase):
@@ -54,3 +54,11 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.ir.count("call void @llvm.lifetime."),
                          sum(body.count("@llvm.lifetime.") for _, body in functions.values()))
         self.assertRegex(functions["branch"][1], r"for\.body\.[^:]+:[^:]+@llvm.lifetime.start")
+
+
+class BackendTests(unittest.TestCase):
+    def test_live_backends(self):
+        source, cases = vectors.program()
+        for backend in ("llvm", "direct"):
+            with self.subTest(backend=backend):
+                self.assertEqual(vectors.run(backend, source, cases), 0)
