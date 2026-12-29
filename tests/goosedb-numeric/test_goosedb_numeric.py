@@ -55,6 +55,8 @@ def _compiler() -> Path:
             sys.argv.pop(index)
             break
     configured = os.environ.get("KOVA_BIN")
+    if configured and sys.platform == "win32" and not Path(configured).suffix:
+        configured += ".exe"
     if configured and Path(configured).is_file():
         return Path(configured).resolve()
     raise unittest.SkipTest("set KOVA_BIN to a kova compiler binary")

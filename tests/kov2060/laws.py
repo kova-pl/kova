@@ -128,10 +128,12 @@ def main():
     if not 0 <= args.seed < 2**64:
         parser.error('seed must fit u64')
     binary = args.binary.absolute()
+    if sys.platform == "win32" and not binary.suffix:
+        binary = binary.with_suffix(".exe")
     version = None
     try:
         tables = collect(binary, args.seed)
-        version = subprocess.check_output([binary, '--version'], text=True, timeout=10).strip()
+        version = subprocess.check_output([binary, '--version'], encoding="utf-8", timeout=10).strip()
     except subprocess.TimeoutExpired:
         tables = {}
     if args.replay:

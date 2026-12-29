@@ -124,11 +124,11 @@ class BatchIndexTest(unittest.TestCase):
         return (result.stdout + result.stderr).strip()
 
     def build(self, source, label, opt="--opt=2"):
-        binary = self.temp / f"{label}.bin"
+        binary = self.temp / (label + (".exe" if sys.platform == "win32" else ".bin"))
         cache = self.temp / f"cache-{label}"
         started = time.monotonic()
-        execute([str(self.kova), "build", str(source), opt,
-                 "--global-cache-dir", str(cache), "-o", str(binary)], self.env)
+        execute([str(self.kova), "build", source.as_posix(), opt,
+                 "--global-cache-dir", cache.as_posix(), "-o", binary.as_posix()], self.env)
         return binary, round((time.monotonic() - started) * 1000.0, 1)
 
     def test_source_contract(self):
@@ -143,7 +143,7 @@ class BatchIndexTest(unittest.TestCase):
         for marker in ("checked_bytes", "count_u32_to_i64", "count_i64_to_u32"):
             self.assertIn(marker, source)
         result = subprocess.run(
-            [str(self.kova), "check", str(BATCH_INDEX), "--emit-llvm"],
+            [str(self.kova), "check", BATCH_INDEX.as_posix(), "--emit-llvm"],
             cwd=ROOT, env=self.env, text=True, capture_output=True,
             encoding="utf-8", errors="replace", timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

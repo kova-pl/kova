@@ -70,7 +70,7 @@ def collect(binary, seed, timeout=120):
               .replace('SEED_LITERAL', f'{seed}u64').replace('// DOMAIN_LOOPS', loops))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / 'laws.kova'
-        path.write_text(source, encoding='utf-8')
+        path.write_text(source, encoding='utf-8', newline="\n")
         env = os.environ.copy()
         env.setdefault('KOVA_SOURCE_ROOT', str(ROOT))
         env.setdefault('KOVA_STD_DIR', str(ROOT / 'std'))

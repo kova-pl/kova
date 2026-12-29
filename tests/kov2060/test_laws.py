@@ -13,6 +13,20 @@ import laws
 from probe import HERE, Observation
 
 
+def replay_args(args, env):
+    if sys.platform != "win32":
+        return args, env
+    # Windows has no env(1). Apply the emitted assignments before CreateProcess.
+    assert args[0] == "env"
+    env = env.copy()
+    i = 1
+    while args[i].partition("=")[0] in laws.REPLAY_ENV:
+        key, value = args[i].split("=", 1)
+        env[key] = value
+        i += 1
+    return args[i:], env
+
+
 class LawTests(unittest.TestCase):
     def test_negative_controls(self):
         # Mutate observations to exercise laws with no broken Kova fixture.
@@ -55,8 +69,8 @@ class LawTests(unittest.TestCase):
 
     def test_replay(self):
         command = [sys.executable, '-B', HERE / 'laws.py', os.environ['KOVA_BIN']]
-        output = subprocess.check_output(command, text=True)
-        self.assertEqual(output, subprocess.check_output(command, text=True))
+        output = subprocess.check_output(command, encoding="utf-8")
+        self.assertEqual(output, subprocess.check_output(command, encoding="utf-8"))
         rows = [json.loads(line) for line in output.splitlines()]
         evidence = {(r['case'], r['law']): r['evidence'] for r in rows}
         self.assertEqual(evidence['f64', 'Eq.reflexivity'], 'unsupported')
@@ -67,7 +81,7 @@ class LawTests(unittest.TestCase):
         self.assertEqual(len(failures), 6)
         self.assertEqual(evidence['PartialCycle', 'Ord.transitivity'], 'unsupported')
         self.assertEqual(evidence['PartialCycle', 'PartialOrd.transitivity'], 'counterexample_found')
-        version = subprocess.check_output([os.environ['KOVA_BIN'], '--version'], text=True).strip()
+        version = subprocess.check_output([os.environ['KOVA_BIN'], '--version'], encoding="utf-8").strip()
         self.assertTrue(version)
         standalone = os.environ.copy()
         for key in laws.REPLAY_ENV:
@@ -92,13 +106,14 @@ class LawTests(unittest.TestCase):
                 args = shlex.split(row['replay'])
                 if 'KOVA_RT_LIB' in os.environ:
                     self.assertIn('KOVA_RT_LIB=' + os.environ['KOVA_RT_LIB'], args)
-                result = json.loads(subprocess.check_output(args, env=standalone, text=True))
+                argv, env = replay_args(args, standalone)
+                result = json.loads(subprocess.check_output(argv, env=env, encoding="utf-8"))
                 self.assertEqual(result['checked'], 1)
                 self.assertEqual(result, dict(row, checked=1))
 
     def test_reject_mismatched_evidence(self):
         command = [sys.executable, '-B', HERE / 'laws.py', os.environ['KOVA_BIN']]
-        rows = subprocess.check_output(command, text=True).splitlines()
+        rows = subprocess.check_output(command, encoding="utf-8").splitlines()
         row = next(r for r in map(json.loads, rows) if r['evidence'] == 'counterexample_found')
         args = shlex.split(row['replay'])
         index = args.index('--verify') + 1
@@ -106,7 +121,8 @@ class LawTests(unittest.TestCase):
         for key in ('observations', 'compiler_version', 'shrink'):
             with self.subTest(key=key):
                 args[index] = json.dumps({**original, key: None})
-                result = subprocess.run(args, capture_output=True, text=True)
+                argv, env = replay_args(args, os.environ)
+                result = subprocess.run(argv, env=env, capture_output=True, encoding="utf-8")
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('counterexample evidence mismatch', result.stderr)
 

@@ -56,12 +56,15 @@ fn main() -> i64 { return 1 }
 
 
 def resolve_kova_bin() -> Path:
+    suffix = ".exe" if sys.platform == "win32" else ""
     value = os.environ.get("KOVA_BIN", "").strip()
     if value:
         path = Path(value).resolve()
+        if suffix and not path.suffix:
+            path = path.with_suffix(suffix)
         if path.is_file():
             return path
-    for candidate in sorted(ROOT.glob("build*/kova")):
+    for candidate in sorted(ROOT.glob("build*/kova" + suffix)):
         if candidate.is_file():
             return candidate.resolve()
     found = shutil.which("kova")
@@ -94,13 +97,13 @@ class Workspace:
             (package / "helper").mkdir()
             (package / "helper/helper.kova").write_text(
                 "package rules.helper\n@pure\n@no_io\npub fn decide() -> i64 { return 1 }\n",
-                encoding="utf-8")
+                encoding="utf-8", newline="\n")
             source = source.replace("package rules", "package rules\nimport rules.helper.{decide}")
         if unsafe:
             source = source.replace("let items =", "let _ = unsafe { 7 }\n    let items =")
-        (package / "rules.kova").write_text(source, encoding="utf-8")
+        (package / "rules.kova").write_text(source, encoding="utf-8", newline="\n")
         (package / "mod.kova").write_text('Mod { name: "rules", version: "1.0.0" }\n',
-                                          encoding="utf-8")
+                                          encoding="utf-8", newline="\n")
         dependency = "rules"
         if transitive:
             dependency = "bridge"
@@ -108,16 +111,16 @@ class Workspace:
             bridge.mkdir()
             (bridge / "mod.kova").write_text(
                 'Mod { name: "bridge", version: "1.0.0", deps: { rules: { path: "../rules" } } }\n',
-                encoding="utf-8")
+                encoding="utf-8", newline="\n")
             (bridge / "bridge.kova").write_text(
                 "package bridge\nimport rules\npub fn marker() -> i64 { return rules.marker() }\n",
-                encoding="utf-8")
+                encoding="utf-8", newline="\n")
         (self.app / "mod.kova").write_text(
             'Mod { name: "consumer", deps: { %s: { path: "./%s" } } }\n' % (dependency, dependency),
-            encoding="utf-8")
+            encoding="utf-8", newline="\n")
         (self.app / "main.kova").write_text(
             "package consumer\nimport %s\nfn main() -> i64 { return %s.marker() }\n" %
-            (dependency, dependency), encoding="utf-8")
+            (dependency, dependency), encoding="utf-8", newline="\n")
 
 
 class Runner:
@@ -186,7 +189,7 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         values = {**pin, **changes}
         fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in values.items())
         (app / "kova.toml").write_text('[checks.rules] # consumer grants\n"vendor.audit" = { ' + fields + ' }\n',
-                                       encoding="utf-8")
+                                       encoding="utf-8", newline="\n")
 
     def check(self, app: Path, status: str, text: str | None = None,
               code: int | None = 0) -> list[dict]:
@@ -200,8 +203,8 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
 
     def test_standalone_subdirectory_checker(self) -> None:
         (self.root / "rules").mkdir()
-        (self.root / "rules/rules.kova").write_text(RULE)
-        (self.root / "main.kova").write_text(MAIN)
+        (self.root / "rules/rules.kova").write_text(RULE, encoding="utf-8", newline="\n")
+        (self.root / "main.kova").write_text(MAIN, encoding="utf-8", newline="\n")
         self.check(self.root, "EXECUTED", "FINDING", code=1)
 
     def test_checker_arity(self) -> None:
@@ -241,8 +244,8 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         app, pin = self.workspace("policy")
         mod = app / "mod.kova"
         original_mod = mod.read_text(encoding="utf-8")
-        mod.write_text('Mod { name: "consumer" }\n', encoding="utf-8")
-        (app / "main.kova").write_text(NO_RULE_MAIN, encoding="utf-8")
+        mod.write_text('Mod { name: "consumer" }\n', encoding="utf-8", newline="\n")
+        (app / "main.kova").write_text(NO_RULE_MAIN, encoding="utf-8", newline="\n")
         for policy, status, diagnostic in (
             ("required", "NOT_CHECKED", "missing rule artifact or locked package identity mismatch"),
             ("advisory", "NOT_CHECKED", "missing rule artifact or locked package identity mismatch"),
@@ -260,8 +263,8 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
                          error=diagnostic if policy == "required" else None)
 
         # Advisory rule findings warn without failing check.
-        mod.write_text(original_mod, encoding="utf-8")
-        (app / "main.kova").write_text(MAIN, encoding="utf-8")
+        mod.write_text(original_mod, encoding="utf-8", newline="\n")
+        (app / "main.kova").write_text(MAIN, encoding="utf-8", newline="\n")
         self.configure(app, pin, policy="advisory")
         diagnostics = self.check(app, "EXECUTED", "finding-policy", code=0)
         self.assertTrue(any(item["severity"] == "warning" and "finding-policy" in item["message"]
@@ -270,8 +273,8 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         # Verification must reject both a required finding and a missing artifact.
         self.configure(app, pin, policy="required")
         self.cli(app, "verify", "--emit-only", "main.kova", error="finding-policy")
-        mod.write_text('Mod { name: "consumer" }\n', encoding="utf-8")
-        (app / "main.kova").write_text(NO_RULE_MAIN, encoding="utf-8")
+        mod.write_text('Mod { name: "consumer" }\n', encoding="utf-8", newline="\n")
+        (app / "main.kova").write_text(NO_RULE_MAIN, encoding="utf-8", newline="\n")
         self.cli(app, "check", "main.kova", "--format=json", error="missing rule artifact")
         self.cli(app, "verify", "--emit-only", "main.kova", error="missing rule artifact")
 
@@ -282,7 +285,7 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         shutil.copytree(app / "rules", app / "mirror")
         manifest = app / "mod.kova"
         manifest.write_text(manifest.read_text(encoding="utf-8").replace("./rules", "./mirror"),
-                            encoding="utf-8")
+                            encoding="utf-8", newline="\n")
         self.cli(app, "check", "main.kova", error="no lockfile pin")
         (app / "kova.lock").unlink()
         self.cli(app, "fetch")
@@ -295,7 +298,7 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         fresh, fresh_pin = self.workspace("tamper")
         self.configure(fresh, fresh_pin)
         (fresh / "rules/rules.kova").write_text(
-            RULE.replace("finding-tamper", "finding-tampered"), encoding="utf-8")
+            RULE.replace("finding-tamper", "finding-tampered"), encoding="utf-8", newline="\n")
         self.cli(fresh, "check", "main.kova", error="does not match kova.lock")
 
         for key in ("fact_version", "facts", "rule_version"):
@@ -331,11 +334,11 @@ fn read_at(i: i64) -> i64 {
 }
 fn main() -> i64 { let _ = rules.marker(); return read_at(3) }
 """
-        (app / "main.kova").write_text(source, encoding="utf-8")
+        (app / "main.kova").write_text(source, encoding="utf-8", newline="\n")
 
         def build() -> tuple[bytes, int]:
-            self.cli(app, "build", "main.kova", "--emit-cbpir", "out.cbpir", "-o", "program")
-            executable = app / ("program.exe" if os.name == "nt" else "program")
+            executable = app / ("program.exe" if sys.platform == "win32" else "program")
+            self.cli(app, "build", "main.kova", "--emit-cbpir", "out.cbpir", "-o", executable.name)
             result = subprocess.run([str(executable)], cwd=app, capture_output=True, timeout=30)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"out of bounds", result.stderr)
