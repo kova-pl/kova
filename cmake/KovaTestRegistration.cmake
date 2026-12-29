@@ -1,3 +1,4 @@
+# verify_cmd: cmake -S . -B build-t3 && cmake --build build-t3 --target kova && ctest --test-dir build-t3 --no-tests=error -R '^kova_llvm_probestack_loopmd$' --output-on-failure && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && git diff --check
 # Several test fixtures use the native SDK's C++ compiler.
 if(NOT CMAKE_CXX_COMPILER_LOADED)
     return()
@@ -498,6 +499,12 @@ set_tests_properties(kova_compiler_and_lint_memory_budget
 set_tests_properties(kova_cgu_shard_direct_fallback PROPERTIES TIMEOUT 900 RUN_SERIAL TRUE COST 310)
 set_tests_properties(kova_progressive_lint_phase2_cfg PROPERTIES TIMEOUT 1200)
 set_tests_properties(kova_lint_batch_arena_reclaim PROPERTIES TIMEOUT 600)
+add_test(NAME kova_llvm_probestack_loopmd
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_llvm_probestack_loopmd.py)
+set_tests_properties(kova_llvm_probestack_loopmd PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_memory_environment}" TIMEOUT 300)
+
 add_test(NAME kova_llvm_zero_ll_stage23_bootstrap
     COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_llvm_zero_ll_stage23_bootstrap.py)
 set_tests_properties(kova_llvm_zero_ll_stage23_bootstrap PROPERTIES

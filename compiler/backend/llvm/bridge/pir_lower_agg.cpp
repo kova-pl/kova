@@ -1310,7 +1310,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 }
                 builder_.CreateAlignedStore(builder_.CreateAdd(ci, llvm::ConstantInt::get(wty, 1), "", true, false),
                                             idx_slot, llvm::Align(config_.pointer_bits / 8u));
-                builder_.CreateBr(hbb);
+                emit_finite_backedge(hbb);
                 builder_.SetInsertPoint(ebb);
             }
             record_ssa({builder_.CreateAlignedLoad(aty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});

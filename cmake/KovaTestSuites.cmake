@@ -1808,6 +1808,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_final_wave_b_noninterference
         kova_call_protocol_classifier_tests
         kova_lint_batch_arena_reclaim
+        kova_llvm_probestack_loopmd
         kova_llvm_zero_ll_stage23_bootstrap
         kova_cgu_shard_direct_fallback
         kova_rt_abi_parity_checker
