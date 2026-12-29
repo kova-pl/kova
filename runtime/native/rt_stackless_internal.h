@@ -118,6 +118,24 @@ typedef struct keel_sl_sched_layout {
     uint64_t bytes;
 } keel_sl_sched_layout_t;
 
+/* The same intrusive header travels between local, injected, pinned and
+ * stolen work. Only the owner mutates budget. The poll state is atomic. */
+typedef struct keel_run_header {
+    uint64_t next_ready;
+    uint64_t prev_wait;
+    uint64_t next_wait;
+    _Atomic uint32_t state;
+    uint8_t budget;
+    uint8_t timer_armed;
+    uint8_t wait_armed;
+    uint8_t destroying;
+    uint8_t wait_linked;
+    uint8_t reserved_link[3];
+    uint32_t obs_wait_gen;
+    uint64_t pin;
+} keel_run_header_t;
+_Static_assert(sizeof(keel_run_header_t) <= 64, "runnable header fits one cache line");
+
 typedef struct keel_sl_task_layout {
     uint64_t reserved_prefix[5];
     uint64_t slab;
@@ -135,18 +153,7 @@ typedef struct keel_sl_task_layout {
     uint64_t deadline;
     uint64_t status;
     uint64_t wait_channel;
-    uint64_t next_ready;
-    uint64_t prev_wait;
-    uint64_t next_wait;
-    int32_t state;
-    uint8_t rearm;
-    uint8_t timer_armed;
-    uint8_t wait_armed;
-    uint8_t destroying;
-    uint8_t wait_linked;
-    uint8_t reserved_link[3];
-    uint32_t obs_wait_gen;
-    uint64_t pin;
+    keel_run_header_t run;
     uint64_t reactor_timer;
     uint64_t reactor_timer_slot;
     uint64_t reactor_timer_extra;
@@ -193,17 +200,17 @@ _Static_assert(offsetof(keel_sl_task_layout_t, carrier) == 128, "StacklessTask.c
 _Static_assert(offsetof(keel_sl_task_layout_t, deadline) == 136, "StacklessTask.deadline @ +136");
 _Static_assert(offsetof(keel_sl_task_layout_t, status) == 144, "StacklessTask.status @ +144");
 _Static_assert(offsetof(keel_sl_task_layout_t, wait_channel) == 152, "StacklessTask.wait_channel @ +152");
-_Static_assert(offsetof(keel_sl_task_layout_t, next_ready) == 160, "StacklessTask.next_ready @ +160");
-_Static_assert(offsetof(keel_sl_task_layout_t, prev_wait) == 168, "StacklessTask.prev_wait @ +168");
-_Static_assert(offsetof(keel_sl_task_layout_t, next_wait) == 176, "StacklessTask.next_wait @ +176");
-_Static_assert(offsetof(keel_sl_task_layout_t, state) == 184, "StacklessTask.state @ +184");
-_Static_assert(offsetof(keel_sl_task_layout_t, rearm) == 188, "StacklessTask.rearm @ +188");
-_Static_assert(offsetof(keel_sl_task_layout_t, timer_armed) == 189, "StacklessTask.timer_armed @ +189");
-_Static_assert(offsetof(keel_sl_task_layout_t, wait_armed) == 190, "StacklessTask.wait_armed @ +190");
-_Static_assert(offsetof(keel_sl_task_layout_t, destroying) == 191, "StacklessTask.destroying @ +191");
-_Static_assert(offsetof(keel_sl_task_layout_t, wait_linked) == 192, "StacklessTask.wait_linked @ +192");
-_Static_assert(offsetof(keel_sl_task_layout_t, obs_wait_gen) == 196, "StacklessTask.obs_wait_gen @ +196");
-_Static_assert(offsetof(keel_sl_task_layout_t, pin) == 200, "StacklessTask.pin @ +200");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.next_ready) == 160, "StacklessTask.next_ready @ +160");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.prev_wait) == 168, "StacklessTask.prev_wait @ +168");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.next_wait) == 176, "StacklessTask.next_wait @ +176");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.state) == 184, "StacklessTask.state @ +184");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.budget) == 188, "StacklessTask.budget @ +188");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.timer_armed) == 189, "StacklessTask.timer_armed @ +189");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.wait_armed) == 190, "StacklessTask.wait_armed @ +190");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.destroying) == 191, "StacklessTask.destroying @ +191");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.wait_linked) == 192, "StacklessTask.wait_linked @ +192");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.obs_wait_gen) == 196, "StacklessTask.obs_wait_gen @ +196");
+_Static_assert(offsetof(keel_sl_task_layout_t, run.pin) == 200, "StacklessTask.pin @ +200");
 _Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer) == 208, "StacklessTask.reactor_timer @ +208");
 _Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer_slot) == 216, "StacklessTask.reactor_timer_slot @ +216");
 _Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer_extra) == 224, "StacklessTask.reactor_timer_extra @ +224");

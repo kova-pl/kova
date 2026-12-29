@@ -3,14 +3,18 @@ package rt.sync.stackless
 
 import rt.sync.obs.{kova_obs_finish_poll, kova_obs_park, kova_obs_unpark, kova_obs_task_id}
 import rt.sync.wait_core.{ADMISSION_NORMAL, ADMIT_OK, cleanup_reserve_admit, cleanup_reserve_release}
-import rt.atomic.{atomic_load_i64, atomic_fetch_add_i64_ordered}
+import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_cmpxchg_u32_raw, atomic_load_i64, atomic_fetch_add_i64_ordered}
 
 const MAX_SIZE: usize = 18446744073709551615
 const MAX_TIME: u64 = 18446744073709551615
-const READY: i32 = 0
-const RUNNING: i32 = 1
-const PARKED: i32 = 2
-const DESTROY_PARKED: i32 = 3
+// Only the poll owner can leave RUNNING/NOTIFIED. Registration,
+// timer removal and committing IDLE are serialized by the scheduler gate.
+const IDLE: u32 = 0
+const SCHEDULED: u32 = 1
+const RUNNING: u32 = 2
+const NOTIFIED: u32 = 3
+const COMPLETED: u32 = 4
+const CANCELLED: u32 = 5
 const PENDING: i32 = 1
 const WAIT_OK: i64 = 1
 const WAIT_CLOSED: i32 = 4
@@ -67,7 +71,6 @@ const T_NEXT_READY: usize = 160
 const T_PREV_WAIT: usize = 168
 const T_NEXT_WAIT: usize = 176
 const T_STATE: usize = 184
-const T_REARM: usize = 188
 const T_TIMER_ARMED: usize = 189
 const T_WAIT_ARMED: usize = 190
 const T_DESTROYING: usize = 191
@@ -293,9 +296,23 @@ fn sl_wait_until(sched: usize, deadline: u64) {
     }
 }
 
+fn sl_state(task: usize) -> u32 {
+    return atomic_load_u32(task + T_STATE, .Acquire)
+}
+
+fn sl_claim(task: usize) {
+    if !atomic_cmpxchg_u32_raw(task + T_STATE, SCHEDULED, RUNNING, 0) { unsafe { abort() } }
+}
+
+fn sl_notify(task: usize) {
+    let _changed = atomic_cmpxchg_u32_raw(task + T_STATE, RUNNING, NOTIFIED, 0)
+}
+
 fn sl_ready_push(sched: usize, task: usize) {
+    let state = sl_state(task)
+    if state == SCHEDULED || state == COMPLETED || state == CANCELLED { return }
+    atomic_store_u32(task + T_STATE, SCHEDULED, .Release)
     sl_write[usize](task, T_NEXT_READY, 0)
-    sl_write[i32](task, T_STATE, READY)
     let tail = sl_read[usize](sched, S_READY_TAIL)
     if tail == 0 { sl_write[usize](sched, S_READY_HEAD, task) }
     else { sl_write[usize](tail, T_NEXT_READY, task) }
@@ -366,7 +383,7 @@ fn sl_ready_pop(sched: usize) -> usize {
     else { sl_write[usize](previous, T_NEXT_READY, next) }
     if next == 0 { sl_write[usize](sched, S_READY_TAIL, previous) }
     sl_write[usize](task, T_NEXT_READY, 0)
-    sl_write[i32](task, T_STATE, RUNNING)
+    sl_claim(task)
     return task
 }
 
@@ -376,7 +393,7 @@ fn sl_ready_cut(sched: usize, previous: usize, task: usize) -> usize {
     else { sl_write[usize](previous, T_NEXT_READY, next) }
     if next == 0 { sl_write[usize](sched, S_READY_TAIL, previous) }
     sl_write[usize](task, T_NEXT_READY, 0)
-    sl_write[i32](task, T_STATE, RUNNING)
+    sl_claim(task)
     return task
 }
 
@@ -417,17 +434,17 @@ fn kova_obs_ready(sched: usize, task: usize, reason: u8) {
 
 fn sl_wake_locked(sched: usize, task: usize, reason: u8) {
     sl_detach_parked_locked(sched, task)
-    let state = sl_read[i32](task, T_STATE)
+    let state = sl_state(task)
     if sl_read[bool](task, T_DESTROYING) {
-        if state == RUNNING { sl_write[bool](task, T_REARM, true) }
-        else if state == DESTROY_PARKED {
+        if state == RUNNING { sl_notify(task) }
+        else if state == IDLE {
             sl_ready_push(sched, task)
             sl_signal(sched)
         }
         return
     }
-    if state == RUNNING { sl_write[bool](task, T_REARM, true) }
-    if state == PARKED {
+    if state == RUNNING { sl_notify(task) }
+    if state == IDLE {
         kova_obs_ready(sched, task, reason)
         sl_signal(sched)
     }
@@ -451,8 +468,8 @@ fn sl_wait_wake(task: usize, status: i32) {
             unsafe { keel_mpmc_chan_wait_op_cancel_recv(channel, op, node) }
             return
         }
-        let state = sl_read[i32](task, T_STATE)
-        if !sl_read[bool](task, T_DESTROYING) && (state == RUNNING || state == PARKED) {
+        let state = sl_state(task)
+        if !sl_read[bool](task, T_DESTROYING) && (state == RUNNING || state == IDLE) {
             sl_wake_locked(sched, task, 1)
         }
         sl_unlock(sched)
@@ -466,15 +483,15 @@ fn sl_wait_wake(task: usize, status: i32) {
 
 fn sl_promote_due_locked(sched: usize, task: usize) {
     sl_wait_unlink(sched, task)
-    let state = sl_read[i32](task, T_STATE)
+    let state = sl_state(task)
     if sl_read[bool](task, T_DESTROYING) {
-        if state == DESTROY_PARKED {
+        if state == IDLE {
             sl_ready_push(sched, task)
             sl_signal(sched)
         }
         return
     }
-    if state == PARKED {
+    if state == IDLE {
         kova_obs_ready(sched, task, 2)
         if sl_read[usize](task, T_PIN) != 0 { sl_signal(sched) }
     }
@@ -504,6 +521,7 @@ fn sl_retire_locked(sched: usize) {
 
 fn sl_complete(sched: usize, task: usize) {
     sl_lock(sched)
+    atomic_store_u32(task + T_STATE, COMPLETED, .Release)
     let armed = sl_read[bool](task, T_WAIT_ARMED)
     let mut channel: i64 = 0
     let mut op: usize = 0
@@ -708,8 +726,7 @@ fn sl_run(task: usize) {
     let mut kova_obs_reason = park_kind
     let park_deadline = unsafe { sl_ffi_kova_sl_task_park_deadline(task) }
     let mut need_signal = false
-    if sl_read[bool](task, T_REARM) {
-        sl_write[bool](task, T_REARM, false)
+    if sl_state(task) == NOTIFIED {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
         sl_detach_parked_locked(sched, task)
         sl_ready_push(sched, task)
@@ -721,14 +738,14 @@ fn sl_run(task: usize) {
         need_signal = true
     } else if park_kind == 2 {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
-        sl_write[i32](task, T_STATE, PARKED)
+        atomic_store_u32(task + T_STATE, IDLE, .Release)
         let timers = sl_read[usize](sched, S_TIMERS)
         let prev_next = unsafe { sl_ffi_kova_timer_next(timers) }
         unsafe { sl_ffi_kova_timer_insert(timers, task, park_deadline) }
         if prev_next == 0 || park_deadline < prev_next { need_signal = true }
     } else if park_kind == 3 || park_kind == 4 || park_kind == 5 {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
-        sl_write[i32](task, T_STATE, PARKED)
+        atomic_store_u32(task + T_STATE, IDLE, .Release)
         sl_wait_link(sched, task)
         if park_deadline != 0 {
             let timers = sl_read[usize](sched, S_TIMERS)
@@ -739,11 +756,11 @@ fn sl_run(task: usize) {
     } else if sl_read[bool](task, T_WAIT_ARMED) || sl_read[bool](task, T_WAIT_LINKED) {
         kova_obs_reason = 3
         if sl_read[bool](task, T_WAIT_ARMED) { sl_wait_link(sched, task) }
-        sl_write[i32](task, T_STATE, PARKED)
+        atomic_store_u32(task + T_STATE, IDLE, .Release)
     } else if sl_read[bool](task, T_TIMER_ARMED) {
         kova_obs_reason = 2
         sl_write[bool](task, T_TIMER_ARMED, false)
-        sl_write[i32](task, T_STATE, PARKED)
+        atomic_store_u32(task + T_STATE, IDLE, .Release)
         let timers = sl_read[usize](sched, S_TIMERS)
         let deadline = sl_read[u64](task, T_DEADLINE)
         let prev_next = unsafe { sl_ffi_kova_timer_next(timers) }
@@ -754,7 +771,7 @@ fn sl_run(task: usize) {
         sl_ready_push(sched, task)
         need_signal = true
     }
-    if sl_read[i32](task, T_STATE) == PARKED {
+    if sl_state(task) == IDLE {
         let gen = sl_read[u32](task, KOVA_OBS_WAIT_GEN).wrapping_add(1)
         sl_write[u32](task, KOVA_OBS_WAIT_GEN, gen)
         if kova_obs_id != 0 {
@@ -779,7 +796,7 @@ fn sl_retire_parked(sched: usize) {
         let next = sl_read[usize](task, T_NEXT_WAIT)
         let pin = sl_read[usize](task, T_PIN)
         if !sl_read[bool](task, T_DESTROYING) &&
-            sl_read[i32](task, T_STATE) == PARKED &&
+            sl_state(task) == IDLE &&
             (pin == 0 || pin == self_tls) {
             sl_detach_parked_locked(sched, task)
             sl_write[bool](task, T_DESTROYING, true)
@@ -793,12 +810,12 @@ fn sl_retire_parked(sched: usize) {
     task = unsafe { sl_ffi_kova_timer_pop(timers, MAX_TIME) }
     while task != 0 {
         sl_wait_unlink(sched, task)
-        let state = sl_read[i32](task, T_STATE)
-        if !sl_read[bool](task, T_DESTROYING) && state == PARKED {
+        let state = sl_state(task)
+        if !sl_read[bool](task, T_DESTROYING) && state == IDLE {
             sl_write[bool](task, T_DESTROYING, true)
             sl_ready_push(sched, task)
             if sl_read[usize](task, T_PIN) != 0 { sl_signal(sched) }
-        } else if sl_read[bool](task, T_DESTROYING) && state == DESTROY_PARKED {
+        } else if sl_read[bool](task, T_DESTROYING) && state == IDLE {
             if sl_read[u64](task, T_DEADLINE) <= now {
                 sl_ready_push(sched, task)
                 sl_signal(sched)
@@ -835,7 +852,6 @@ fn sl_worker(sched: usize) {
                     break
                 }
                 sl_write[bool](task, T_DESTROYING, true)
-                sl_write[bool](task, T_REARM, false)
                 sl_detach_parked_locked(sched, task)
                 let armed = sl_read[bool](task, T_WAIT_ARMED)
                 sl_write[bool](task, T_WAIT_ARMED, false)
@@ -855,7 +871,6 @@ fn sl_worker(sched: usize) {
                 continue
             }
             if sl_read[bool](task, T_DESTROYING) {
-                sl_write[bool](task, T_REARM, false)
                 let armed = sl_read[bool](task, T_WAIT_ARMED)
                 sl_write[bool](task, T_WAIT_ARMED, false)
                 sl_unlock(sched)
@@ -888,12 +903,11 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
             sl_set_current(previous)
             sl_lock(sched)
             sl_ffi_kova_sl_task_clear_park(task)
-            if sl_read[bool](task, T_REARM) || park_kind == 1 {
-                sl_write[bool](task, T_REARM, false)
+            if sl_state(task) == NOTIFIED || park_kind == 1 {
                 sl_detach_parked_locked(sched, task)
                 sl_ready_push(sched, task)
             } else {
-                sl_write[i32](task, T_STATE, DESTROY_PARKED)
+                atomic_store_u32(task + T_STATE, IDLE, .Release)
                 if park_kind == 2 || park_deadline != 0 {
                     sl_write[u64](task, T_DEADLINE, park_deadline)
                     sl_ffi_kova_timer_insert(sl_read[usize](sched, S_TIMERS), task, park_deadline)
@@ -903,6 +917,7 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
             sl_unlock(sched)
             return
         }
+        atomic_store_u32(task + T_STATE, CANCELLED, .Release)
         sl_drop_handle(task)
         sl_ffi_kova_sl_unbind_ctx(task)
         sl_set_current(previous)
@@ -943,8 +958,9 @@ fn sl_destroy(sched: usize) {
             if task == 0 {
                 let mut w = sl_read[usize](sched, S_WAIT_HEAD)
                 while w != 0 {
-                    if sl_read[i32](w, T_STATE) != DESTROY_PARKED {
+                    if !sl_read[bool](w, T_DESTROYING) {
                         task = w
+                        atomic_store_u32(task + T_STATE, RUNNING, .Release)
                         break
                     }
                     w = sl_read[usize](w, T_NEXT_WAIT)
@@ -967,9 +983,7 @@ fn sl_destroy(sched: usize) {
                 abort()
             }
             sl_write[bool](task, T_DESTROYING, true)
-            sl_write[bool](task, T_REARM, false)
             sl_detach_parked_locked(sched, task)
-            sl_write[i32](task, T_STATE, RUNNING)
             let armed = sl_read[bool](task, T_WAIT_ARMED)
             sl_write[bool](task, T_WAIT_ARMED, false)
             sl_unlock(sched)
@@ -1249,7 +1263,7 @@ fn sl_set_status(status: i32) {
 fn sl_yield() -> i32 {
     let task = sl_current()
     if task == 0 { return 0 }
-    sl_write[bool](task, T_REARM, true)
+    sl_notify(task)
     sl_suspend()
     return 1
 }
