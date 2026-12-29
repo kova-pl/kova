@@ -730,7 +730,7 @@ set_tests_properties(kova_kov2142_place_replacement_cleanup PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
     TIMEOUT 300)
 
-foreach(_bmc_ticket IN ITEMS 1924 1927 1928 1929 1930 1931 1932)
+foreach(_bmc_ticket IN ITEMS 1924 1927 1928 1929 1930 1931 1932 1933)
     add_test(NAME kova_kov${_bmc_ticket}_bmc
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests
             -p "test_kov${_bmc_ticket}_bmc*.py")
