@@ -1,0 +1,52 @@
+package arch2_abi
+
+import stage1.pir.abi_table.{
+    AbiCallConv, AbiPassKind, AbiTarget, abi_classify_fn, abi_parameter,
+    abi_wire_flags, abi_frame_slot, abi_target, abi_native_memory
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_SL_ENTRY, CBPIR_FN_PACKAGE_ABI,
+    CBPIR_TY_STRUCT
+}
+
+fn lanes(pass: AbiPassKind) -> i64 {
+    return match pass {
+        AbiPassKind.DirectRegs(n) => n,
+        AbiPassKind.Zst => 0,
+        AbiPassKind.IndirectByRef => -1,
+        AbiPassKind.IndirectSret => -2,
+        AbiPassKind.DirectScalar => -3
+    }
+}
+
+fn verify_profile(target: AbiTarget) {
+    for n in 0..10 {
+        let size = n * 8
+        let flags = abi_wire_flags(0, CBPIR_TY_STRUCT, true)
+        assert((flags & CBPIR_FN_PACKAGE_ABI) != 0)
+        let def = abi_classify_fn(target, flags, 1, size, false)
+        let decl = abi_classify_fn(target, CBPIR_FN_IMPORTED, 1, size, false)
+        assert(def.convention == decl.convention)
+        assert_eq(lanes(def.result), lanes(decl.result))
+        let param = lanes(abi_parameter(def, size, false, false))
+        assert_eq(param, lanes(abi_parameter(decl, size, false, false)))
+        let words = if target == AbiTarget.Wasm32 { n * 2 } else { n }
+        assert_eq(lanes(def.result), if size > 64 { -2 } else { words })
+        assert_eq(param, if size > 64 { -1 } else { words })
+        let sl = abi_classify_fn(target, CBPIR_FN_SL_ENTRY | CBPIR_FN_EXTERN, 1, size, false)
+        assert(sl.convention == AbiCallConv.Stackless)
+        assert_eq(lanes(sl.result), lanes(def.result))
+        assert_eq(lanes(abi_frame_slot(sl.result)), if size == 0 { 0 } else { -1 })
+    }
+}
+
+@test("declarations, definitions and indirect stackless calls agree")
+fn test_profiles() {
+    verify_profile(abi_target("aarch64-apple-darwin"))
+    verify_profile(abi_target("aarch64-unknown-linux-gnu"))
+    verify_profile(abi_target("x86_64-unknown-linux-gnu"))
+    verify_profile(abi_target("x86_64-pc-windows-msvc"))
+    verify_profile(abi_target("wasm32-wasi"))
+    assert(abi_native_memory(AbiTarget.X86_64Win64, 12))
+    assert(!abi_native_memory(AbiTarget.X86_64SysV, 12))
+}
