@@ -53,7 +53,8 @@ class Arch2Tests(unittest.TestCase):
         self.run_suite("loop_defer", "test_loop_defer")
 
     def test_cleanup_metadata(self):
-        self.run_suite("metadata", "test_metadata", "test_rebind", "test_contradictions", "test_missing_guard")
+        self.run_suite("metadata", "test_metadata", "test_rebind", "test_contradictions",
+                       "test_missing_guard", "test_call_rebind")
 
     def run_multi_cgu(self, name):
         exe = self.work / (name + (".exe" if os.name == "nt" else ""))
