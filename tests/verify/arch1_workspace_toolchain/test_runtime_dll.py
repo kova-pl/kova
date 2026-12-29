@@ -69,6 +69,29 @@ fn main() -> i64 {
                 self.assertIn("conflicting runtime library widget.dll", result.stderr.lower())
                 self.assertFalse((self.root / "kova-out/bin").exists())
 
+    def conflicting_installs(self, runtime):
+        self.write("other/widget.dll", "conflict\n")
+        self.write("build.kova", f"""pub fn build(mut b: Build) -> void {{
+    let app = b.add_exe("launcher", b.path("src/main.kova"))
+    b.add_install_file(b.path("vendor/widget.dll"), "bin/widget.dll")
+    b.add_install_file(b.path("other/widget.dll"), "bin/WIDGET.DLL")
+    {runtime}
+    b.install_artifact(app)
+}}
+""")
+        result = self.invoke(KOVA, "build", ".", expect=1)
+        self.assertFalse((self.root / "kova-out/bin").exists())
+        return result.stderr.lower()
+
+    def test_runtime_rejects_second_conflicting_install_owner(self):
+        error = self.conflicting_installs('app.add_runtime_dll("vendor/widget.dll")')
+        self.assertIn("conflicting runtime library widget.dll", error)
+
+    def test_explicit_install_destinations_are_case_insensitive(self):
+        error = self.conflicting_installs("")
+        self.assertIn("conflicting output path", error)
+        self.assertIn("bin/widget.dll", error)
+
     def test_install_shares_identical_runtime_sources(self):
         self.two_executables("vendor/widget.dll")
         self.invoke(KOVA, "build", ".")

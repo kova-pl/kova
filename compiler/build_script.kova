@@ -1011,17 +1011,21 @@ fn script_runtime_install(e: ScriptEvaluator, output: String, input: ScriptInput
     let leaf = script_basename(input.path)
     let destination = build_text_slice(output, 0, output.len() - script_basename(output).len()) + leaf
     let folded = to_lower(destination)
+    let mut shared: i64 = -1
     let mut i = 0
     while i < e.result.steps.len() {
         script_charge(e, 0, 1)?
         let other = e.result.steps.index_get(i)
         if other.kind == "install" && to_lower(other.output) == folded {
             let source = other.inputs.index_get(0)
-            if source.path == input.path && source.producer == input.producer { return Ok(i) }
-            return Err(script_diagnostic(e.script, 0, "conflicting runtime library " + leaf))
+            if source.path != input.path || source.producer != input.producer {
+                return Err(script_diagnostic(e.script, 0, "conflicting runtime library " + leaf))
+            }
+            shared = i
         }
         i += 1
     }
+    if shared >= 0 { return Ok(shared) }
     let path = e.result.values.index_get(script_value(e, "path", input.path, input.producer))
     return Ok(script_install(e, path, destination))
 }
@@ -1049,11 +1053,20 @@ fn script_graph_validate(e: ScriptEvaluator) -> Result[void, String] { let outpu
         while j < step.files.len() { outputs.push(ScriptTarget { name: step.files.index_get(j).name, step: i }); j += 1 }; j = 0
         while j < step.outputs.len() { outputs.push(ScriptTarget { name: step.outputs.index_get(j), step: i }); j += 1 }; i += 1
     }
+    // Install destinations must be unique on case-insensitive filesystems.
+    // Keep the original paths for diagnostics and exact producer checks below.
+    let folded = DomainVec[String].with_capacity(outputs.len())
+    defer folded.drop()
     i = 0; while i < outputs.len() {
         let output = outputs.index_get(i); let mut j = 0
+        let install = e.result.steps.index_get(output.step).kind == "install"
+        folded.push(to_lower(output.name))
         while j < i {
             script_charge(e, 0, 1)?; let other = outputs.index_get(j)
-            if output.step != other.step && (output.name == other.name || build_text_starts(output.name, other.name + "/") || build_text_starts(other.name, output.name + "/")) {
+            let insensitive = install || e.result.steps.index_get(other.step).kind == "install"
+            let a = if insensitive { folded.index_get(i) } else { output.name }
+            let b = if insensitive { folded.index_get(j) } else { other.name }
+            if output.step != other.step && (a == b || build_text_starts(a, b + "/") || build_text_starts(b, a + "/")) {
                 return Err(script_diagnostic(e.script, 0, "conflicting output path `" + output.name + "`"))
             }; j += 1
         }; i += 1
