@@ -6,7 +6,8 @@ import std.mem.{ArenaMgr, ByteSize}
 import std.os.{args}
 import std.err.{Report, ErrorStatus, ErrorStatusProvider, ErrorDisplay}
 import tla_emit.{render, emit, save}
-import tlc_runner.{Budget, doctor, check_model, decimal}
+import sys_receipt.{prepare, receipt}
+import tlc_runner.{Budget, incomplete, doctor, check_model, decimal}
 import sys_model.{load_model, quote}
 
 @derive(Error)
@@ -55,24 +56,32 @@ fn run(argv: []String) -> Result[i64, Report[VerifyError]] {
         else { return Err(failure("SV_USAGE", "unknown or incomplete option " + argv[i])) }
         i += 1
     }
-    let model = load_model(argv[2], analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
     if argv[1] == "validate" {
+        let model = load_model(argv[2], analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
         println("{\"model\":" + quote(model.name) + "}")
         return Ok(0)
     }
     if workers <= 0 || timeout_ms <= 0 { return Err(failure("SV_USAGE", "invalid worker or time budget")) }
+    let lock = prepare(dir) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+    defer lock.unlock()
+    let model = load_model(argv[2], analysis) catch msg { return Err(failure("SV_MODEL", msg)) }
     let files = render(model)
     emit(dir, model, files) catch msg { return Err(failure("SV_EMIT", msg)) }
-    if emit_only { println(files.manifest); return Ok(0) }
-    let result = check_model(model, files, Budget { workers: workers, timeout_ms: timeout_ms, cancel: cancel })
-    save(dir, "tlc.log", result.log) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+    let budget = Budget { workers: workers, timeout_ms: timeout_ms, cancel: cancel }
+    let result = if emit_only { incomplete("EMITTED_ONLY", "") } else { check_model(model, files, budget) }
+    if result.log != "" {
+        save(dir, "tlc.log", result.log) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+    }
+    let mut diag = ""
     if result.level == "COUNTEREXAMPLE" {
-        let diag = diagnose(result.log, files.mapping) catch msg { return Err(failure("SV_TRACE", msg)) }
+        diag = diagnose(result.log, files.mapping) catch msg { return Err(failure("SV_TRACE", msg)) }
         save(dir, "diagnostics.json", diag) catch msg { return Err(failure("SV_OUTPUT", msg)) }
     }
-    println("{\"status\":" + quote(result.level) + ",\"message\":" + quote(result.message) + ",\"cover\":" + result.covers + "}")
+    let record = receipt(model, files, budget, result, diag)
+    save(dir, "receipt.json", record) catch msg { return Err(failure("SV_OUTPUT", msg)) }
+    println(record)
     if result.level == "COUNTEREXAMPLE" { return Ok(1) }
-    return Ok(if result.level == "FINITE_MODEL_CHECKED" { 0 } else { 3 })
+    return Ok(if emit_only || result.level == "FINITE_MODEL_CHECKED" { 0 } else { 3 })
 }
 
 @io
