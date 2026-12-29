@@ -1,0 +1,40 @@
+//! Proof service shared by native verification and incremental consumers.
+package stage1.verify.proof_session
+
+import stage1.storage.artifact.{ArtifactRoot}
+import std.crypto.{blake3_hex}
+import std.text.{byte_slice}
+import stage1.verify.proof_api.{VerifiedFactTable, ProofOutcomeV1, SiteKey, EligibilityDecision, check_evidence}
+
+pub fn check_published(table: VerifiedFactTable, outcome: ProofOutcomeV1, site: SiteKey,
+                       target: String, fresh: bool, consistent: bool) -> EligibilityDecision {
+    if let Some(view) = table.lookup(site) {
+        return check_evidence(view[0], outcome, site, target, fresh, consistent)
+    }
+    return EligibilityDecision { eligible: false, reject_reason: "missing_fact" }
+}
+
+// Private local cache. Bind the complete payload to both its namespace and
+// lookup key. Never parse a partial, misplaced or obsolete record as evidence.
+fn checksum(key: String, payload: String) -> String {
+    return blake3_hex("kova.proved.v1/" + key + "\n" + payload)
+}
+
+pub fn read_proved(root: String, key: String) -> String {
+    if root == "" { return "" }
+    let fs = ArtifactRoot.open(root) catch { return "" }
+    defer fs.destroy()
+    let raw = fs.read_to_string(blake3_hex(key) + ".proof", 16777216) catch { return "" }
+    if raw.len() <= 64 { return "" }
+    let payload = byte_slice(raw, 64, raw.len())
+    if byte_slice(raw, 0, 64) != checksum(key, payload) { return "" }
+    return payload
+}
+
+pub fn publish_proved(root: String, key: String, payload: String) -> bool {
+    if root == "" || payload == "" || payload.len() > 16777152 { return false }
+    let fs = ArtifactRoot.open(root) catch { return false }
+    defer fs.destroy()
+    // ArtifactRoot writes a sibling temporary file and publishes by rename.
+    return fs.write_atomic(blake3_hex(key) + ".proof", checksum(key, payload) + payload)
+}
