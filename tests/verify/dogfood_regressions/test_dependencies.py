@@ -123,6 +123,15 @@ class Dependencies(unittest.TestCase):
             self.kova("test", "ok.kova")
             self.kova("test", "leak.kova", error="cannot resolve imported module `utilities`")
 
+    def test_nested_consumer_local_module(self):
+        self.package("app", source="pub fn answer() -> i64 { return 7 }")
+        self.write("app/tests/unit/mod.kova", 'Mod { name: "unit", version: "0.1.0", '
+                   'deps: { app: { path: "../.." } } }')
+        self.write("app/tests/unit/helper.kova", "package helper\npub fn expected() -> i64 { return 7 }")
+        self.write("app/tests/unit/check.kova", "import app.{answer}\nimport helper.{expected}\n"
+                   "@test\nfn test_local() -> void { assert(answer() == expected()) }")
+        self.kova("test", "tests/unit/check.kova")
+
     def test_nested_transitive_dependency(self):
         self.package("app", 'deps: { middle: { path: "../middle" } }')
         self.package("middle", 'deps: { leaf: { path: "../app/leaf" } }',
