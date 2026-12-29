@@ -1,3 +1,4 @@
+// verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-vtn1 -j 2 --target test_vtn_abi test_vtn_mail_lifetime test_vtn_mail_race test_vtn_mail_overflow test_vtn_idle_target test_vtn_idle_spin test_vtn_idle_timer && ctest --test-dir build-vtn1 -j 2 --output-on-failure --no-tests=error -R '^test_vtn_(abi|mail_.*|idle_.*)$' && python3 -B tests/verify/vt_runtime/run.py build-vtn1 --c-only && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 #include "rt_sched_idle.h"
 
 #if !defined(_WIN32)
