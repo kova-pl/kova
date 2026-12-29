@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
@@ -22,10 +23,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="vt-runtime-") as folder:
         for source in (HERE / "executor.c", ROOT / "runtime/coro/tests/stackless_affinity.c"):
             binary = Path(folder) / source.stem
+            flags = []
+            if source.stem == "executor" and sys.platform != "darwin":
+                flags = ["-Wl,--wrap=" + name for name in ("malloc", "calloc", "realloc")]
             run(os.environ.get("CC", "cc"), "-std=c11", "-O2", "-Wall", "-Wextra",
                 "-pthread", "-I", ROOT / "runtime/abi/include", source,
                 build / "libkova_rt.a", build / "libkova_rt_core.a", build / "libkova_crypto_rt.a",
-                "-o", binary)
+                *flags, "-o", binary)
             run(binary)
         if not args.c_only:
             compiler = build / "kova"

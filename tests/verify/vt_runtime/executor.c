@@ -7,6 +7,32 @@
 #include <sched.h>
 #include <stdatomic.h>
 
+// Count calls from the statically linked runtime, including temporary
+// allocations that would disappear from a live-byte snapshot.
+static _Thread_local size_t allocations;
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+void *malloc(size_t n) {
+    ++allocations;
+    return malloc_zone_malloc(malloc_default_zone(), n);
+}
+void *calloc(size_t n, size_t size) {
+    ++allocations;
+    return malloc_zone_calloc(malloc_default_zone(), n, size);
+}
+void *realloc(void *p, size_t n) {
+    ++allocations;
+    return malloc_zone_realloc(p ? malloc_zone_from_ptr(p) : malloc_default_zone(), p, n);
+}
+#else
+void *__real_malloc(size_t);
+void *__real_calloc(size_t, size_t);
+void *__real_realloc(void *, size_t);
+void *__wrap_malloc(size_t n) { ++allocations; return __real_malloc(n); }
+void *__wrap_calloc(size_t n, size_t size) { ++allocations; return __real_calloc(n, size); }
+void *__wrap_realloc(void *p, size_t n) { ++allocations; return __real_realloc(p, n); }
+#endif
+
 enum { TASKS = 10000 };
 typedef struct {
     keel_sl_resume_fn_t resume;
@@ -136,24 +162,32 @@ static void test_arena(void) {
     assert(stats.frame_bytes_live == 0 && stats.frame_bytes_peak == 1536);
 }
 
+static void ready_round(keel_task_ctx_t *ctx, keel_mpmc_chan_t *ch, keel_comutex_t *lock, int i) {
+    int64_t result = 0, value = -1;
+    int32_t slept = -1;
+    assert(!keel_sl_chan_send_init(ctx, (intptr_t)ch, i, &result) && result == 1);
+    assert(!keel_sl_chan_recv_init(ctx, (intptr_t)ch, (intptr_t)&value, &result));
+    assert(result == 1 && value == i);
+    assert(!keel_sl_sync_mutex_lock_init(ctx, (intptr_t)lock, &result) && result == 1);
+    keel_comutex_unlock(lock);
+    assert(!keel_sl_sleep_init(ctx, 0, &slept) && slept == 0);
+}
+
 static void test_ready(void) {
+    size_t setup = allocations;
     keel_task_ctx_t *ctx = keel_task_ctx_create(1);
     keel_mpmc_chan_t *ch = keel_mpmc_chan_create(1);
     keel_comutex_t lock;
     keel_comutex_init(&lock);
     assert(ctx && ch);
     keel_task_ctx_t *prev = keel_sl_swap_ctx(ctx);
+    // First use initializes the process-wide sync registry and thread root.
+    ready_round(ctx, ch, &lock, -1);
+    size_t initial = allocations;
+    assert(initial > setup);  // Positive control for the allocator hooks.
     uint64_t before = keel_execution_stats().ready_fastpath_hits;
-    for (int i = 0; i < TASKS; ++i) {
-        int64_t result = 0, value = -1;
-        int32_t slept = -1;
-        assert(!keel_sl_chan_send_init(ctx, (intptr_t)ch, i, &result) && result == 1);
-        assert(!keel_sl_chan_recv_init(ctx, (intptr_t)ch, (intptr_t)&value, &result));
-        assert(result == 1 && value == i);
-        assert(!keel_sl_sync_mutex_lock_init(ctx, (intptr_t)&lock, &result) && result == 1);
-        keel_comutex_unlock(&lock);
-        assert(!keel_sl_sleep_init(ctx, 0, &slept) && slept == 0);
-    }
+    for (int i = 0; i < TASKS; ++i) ready_round(ctx, ch, &lock, i);
+    assert(allocations == initial);
     assert(keel_execution_stats().ready_fastpath_hits - before == 4 * TASKS);
     assert(keel_sl_global_stats().frame_bytes_peak == 0);
     keel_sl_swap_ctx(prev);
