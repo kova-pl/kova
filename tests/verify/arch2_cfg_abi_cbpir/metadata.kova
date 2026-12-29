@@ -1,7 +1,7 @@
 package arch2_metadata
 
 import stage1.pir.cbpir_format.{
-    CBPIR_CLEANUP_WORDS, CBPIR_CONST_BOOL, CBPIR_OP_CONST, CBPIR_BIND_INIT, CBPIR_BIND_WRITE,
+    CBPIR_PLACE_ROOT_DROP, CBPIR_CLEANUP_WORDS, CBPIR_CONST_BOOL, CBPIR_OP_CONST, CBPIR_BIND_INIT, CBPIR_BIND_WRITE,
     CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_DEREF, CBPIR_OP_LET, CBPIR_OP_SET,
     CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CBPIR_OP_IF_EXPR,
     CBPIR_NONE, CBPIR_TY_BOOL, CBPIR_OP_VAR, CBPIR_BIND_GUARD, CBPIR_BIND_MOVE,
@@ -11,7 +11,9 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.pir.cbpir_places.{cbpir_index_writes}
 import stage1.pir.cbpir_verify.{cbpir_verify, cbpir_verify_detailed}
-import stage1.pir.cleanup_obligations.{cleanup_collect, cleanup_verify, CLEANUP_ERR_MALFORMED_EDGE, CLEANUP_ERR_DOUBLE_DROP}
+import stage1.pir.cleanup_obligations.{
+    cleanup_collect, cleanup_verify, co_parse_place_sym, CLEANUP_ERR_MALFORMED_EDGE, CLEANUP_ERR_DOUBLE_DROP
+}
 import stage1.storage.vec.{DomainVec}
 
 @test("opaque guard, nested projection and malformed roles")
@@ -41,7 +43,7 @@ fn test_metadata() -> Result[void, String] {
     })
     let start = pool.push_extra(1)?
     pool.blocks.push(CbpirBlock {
-        insts_start: start, insts_len: 1, tail_inst: 0, cleanups_start: 0,
+        insts_start: start, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0,
         cleanups_len: 0, flags: CBPIR_BLKF_ENTRY
     })
     finish(pool, name, ty, handle)
@@ -57,6 +59,18 @@ fn test_metadata() -> Result[void, String] {
     assert_eq(cleanup.sites.len(), 1)
     assert_eq(cleanup.sites.index_get(0).owner_local, 17)
     assert_eq(cleanup.sites.index_get(0).path, ".2.3")
+    let destructor = co_parse_place_sym("$df_field:17")
+    assert_eq(destructor.owner, 17)
+    assert_eq(destructor.kind, builtin.to[i64](CBPIR_PLACE_ROOT_DROP))
+    assert(destructor.kind != co_parse_place_sym("$df_17").kind)
+    let first = builtin.to[i64](handle) + 1
+    pool.extra_u32.index_set(first + 5, CBPIR_PLACE_ROOT_DROP)
+    verify_rows(pool, name, false)?
+    pool.extra_u32.index_set(first + 7, 0)
+    verify_rows(pool, name, true)?
+    pool.extra_u32.index_set(first + 5, 2)
+    verify_rows(pool, name, false)?
+    pool.extra_u32.index_set(first + 7, 2)
     pool.extra_u32.index_set(builtin.to[i64](handle) + 2, CBPIR_BIND_MOVE)
     let bad = pool.serialize(0, name, CBPIR_NONE, false)?
     defer bad.drop()

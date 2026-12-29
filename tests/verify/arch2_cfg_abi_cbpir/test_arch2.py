@@ -62,7 +62,10 @@ class Arch2Tests(unittest.TestCase):
             KOVA, "build", HERE / f"{name}.kova", "--backend=llvm", "--verify-llvm",
             "-O0", "-o", exe, KOVA_CLEANUP_VERIFY="1",
         )
-        self.command(exe)
+        return self.command(exe)
+
+    def test_explicit_root_drop(self):
+        self.assertEqual(self.run_cleanup("root_drop").split(), ["1", "2"])
 
     def test_guarded_field_replace(self):
         self.run_cleanup("field_replace")
