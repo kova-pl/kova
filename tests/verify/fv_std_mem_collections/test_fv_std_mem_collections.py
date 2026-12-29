@@ -21,7 +21,8 @@ COMPILER = os.environ.get("KOVA_BIN") or next(
 
 # An independent manifest prevents silently dropping a target or a fixture.
 PROOFS = {
-    "region": "arena_bump padded_need arena_activate buffer_alloc rewind mark_round_trip arena_reset buffer_reset_reuse",
+    "region": ("arena_bump padded_need reuse_size fresh_size charge_chunk arena_reuse arena_fresh "
+               "buffer_alloc rewind mark_round_trip arena_reset buffer_reset_reuse"),
     "handles": "pool_release pool_acquire bump pool_validate pool_accepts_old slot_resolve_old slot_insert_inverse slot_inverse",
     "sequences": "physical power_two_tail inline_tail ring_push ring_pop inline_pop vector_push",
     "btree": "split_counts merge_counts split_order merge_order",
@@ -33,6 +34,7 @@ PROOFS = {
 MUTANTS = {
     "region": {
         "bump_extra_byte": lambda used, budget, need, result: used + need == budget < result,
+        "reuse_ignores_padding": lambda size, bytes, result: bytes <= size < result == 16 + bytes,
         "buffer_ignores_padding": lambda used, capacity, start, size, result:
             start == (used + 7) // 8 * 8 and used + size <= capacity < result == start + size,
         "buffer_keeps_cursor": lambda used, capacity, result: 0 < used == result < capacity,
@@ -193,8 +195,29 @@ class SourceAnchors(unittest.TestCase):
         self.anchors(arena, "let need_u = pad_u + builtin.bitcast[u64](bytes)",
                      "if need_u > builtin.bitcast[u64]((*st).end_ptr.wrapping_sub(cur))",
                      "(*st).cur_ptr = cur.wrapping_add(builtin.bitcast[i64](need_u))", function="scope_state_bump")
+        self.anchors(arena, "const SCOPE_CHUNK_HDR: i64 = 16")
+        self.anchors(arena, "limit > 9223372036854775791", function="scope_arena_init")
+        self.anchors(arena, "let mask = builtin.bitcast[u64](alignment) - 1",
+                     "return (0 as u64).wrapping_sub(builtin.bitcast[u64](address)) & mask", function="scope_pad")
+        self.anchors(arena, "let pad_u = scope_pad(base, alignment)",
+                     "if pad_u > (0 as u64).wrapping_sub(1) - base_u { return None }",
+                     "if pad_u + builtin.bitcast[u64](bytes) > builtin.bitcast[u64](size) { return None }",
+                     "return Some(builtin.bitcast[i64](pad_u))", function="scope_aligned_pad")
         self.anchors(arena, "let remaining = (*st).limit - (*st).activated", "if bytes > remaining",
-                     "size = remaining", "(*st).activated += size", "(*st).completed_used = scope_used(st)",
+                     "let mut next = ptr_load[i64]((*st).head, 0)", "if next != 0",
+                     "size = ptr_load[i64](next, 1) - SCOPE_CHUNK_HDR",
+                     "match scope_aligned_pad(next.wrapping_add(SCOPE_CHUNK_HDR), bytes, size, alignment)",
+                     "Some(p) => { pad = p; reuse_fits = true }", "if !reuse_fits",
+                     "if alignment > 16 && remaining - bytes < alignment - 16", "size = remaining",
+                     "if (*st).capacity == 65536 && remaining >= 262144 { size = 262144 }",
+                     "if (*st).capacity == 262144 && remaining >= 1048576 { size = 1048576 }",
+                     "if (*st).capacity <= remaining / 2 { size = (*st).capacity * 2 }",
+                     "if size < bytes || size - bytes < alignment - 1",
+                     "size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }",
+                     "let alloc_bytes = size + SCOPE_CHUNK_HDR",
+                     "let Some(p) = scope_aligned_pad(next.wrapping_add(SCOPE_CHUNK_HDR), bytes, size, alignment)",
+                     "return Err(ArenaErr.BudgetExceeded)", "pad = p", "(*st).reserved += size",
+                     "let address = chunk_start.wrapping_add(pad)", "(*st).activated += size", "(*st).completed_used = scope_used(st)",
                      "(*st).cur_ptr = address.wrapping_add(bytes)", function="scope_state_bump_slow")
         self.anchors(arena, "(*st).generation = keel_resource_next_incarnation()", "scope_state_finish_reset",
                      function="scope_state_reset")

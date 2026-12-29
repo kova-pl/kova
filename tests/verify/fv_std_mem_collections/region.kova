@@ -10,20 +10,107 @@ pub fn arena_bump(used: i64, budget: i64, need: i64) -> i64 {
     return used + need
 }
 
-// Slow path. Check the padded request, then charge the chunk against the
-// remaining budget. A reused chunk is already included in reserved <= limit.
-// Applying arena_bump with budget = activated + size bounds total bytes used.
-@requires(size >= 0 && pad >= 0 && pad <= size && bytes >= 0 && bytes <= size - pad)
-@ensures(result >= bytes && result <= size)
-pub fn padded_need(size: i64, pad: i64, bytes: i64) -> i64 {
-    return pad + bytes
+// scope_aligned_pad. The unsigned sum of two nonnegative i64 values
+// fits u64. Only convert the extent back to a cursor after the fit test.
+@requires(bytes >= 0 && size >= 0 && alignment > 0 && (alignment & (alignment - 1)) == 0)
+@ensures(result == -1 || (result >= bytes && result <= size))
+@ensures(alignment != 1 || bytes > size || result == bytes)
+pub fn padded_need(base: u64, alignment: i64, bytes: i64, size: i64) -> i64 {
+    let pad = (0 as u64).wrapping_sub(base) & builtin.bitcast[u64](alignment - 1)
+    if pad > 18446744073709551615 - base { return -1 }
+    let need = pad + builtin.bitcast[u64](bytes)
+    if need > builtin.bitcast[u64](size) { return -1 }
+    return builtin.bitcast[i64](need)
 }
 
-@requires(used >= 0 && used <= activated && activated <= limit)
-@requires(size >= 0 && size <= limit - activated)
-@ensures(result >= used && result - used >= size && result <= limit)
-pub fn arena_activate(used: i64, activated: i64, limit: i64, size: i64) -> i64 {
-    return activated + size
+// The inactive suffix is the next payload plus all later payloads.
+// Recover the payload (stored allocation size minus the 16-byte header)
+// from that partition when a next chunk exists.
+@requires(0 <= activated && activated <= reserved && reserved <= limit)
+@requires(later >= 0 && later <= reserved - activated)
+@ensures(result >= 0 && result <= limit - activated)
+@ensures(result + later == reserved - activated)
+pub fn reuse_size(activated: i64, reserved: i64, later: i64, limit: i64) -> i64 {
+    return reserved - activated - later
+}
+
+// Fresh backing after a reuse miss. -1 denotes budget rejection.
+@requires(capacity > 0 && capacity <= activated && activated <= limit && limit <= 9223372036854775791)
+@requires(bytes >= 0 && alignment > 0 && (alignment & (alignment - 1)) == 0)
+@ensures(result == -1 || (result >= bytes && result <= limit - activated))
+@ensures((result == -1) == (bytes > limit - activated || (alignment > 16 && limit - activated - bytes < alignment - 16)))
+pub fn fresh_size(capacity: i64, activated: i64, limit: i64, bytes: i64, alignment: i64) -> i64 {
+    let remaining = limit - activated
+    if bytes > remaining { return -1 }
+    if alignment > 16 && remaining - bytes < alignment - 16 { return -1 }
+    let mut size = remaining
+    if capacity == 65536 && remaining >= 262144 {
+        size = 262144
+    } else if capacity == 262144 && remaining >= 1048576 {
+        size = 1048576
+    } else if capacity <= remaining / 2 { size = capacity * 2 }
+    if size < bytes || size - bytes < alignment - 1 {
+        size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }
+    }
+    return size
+}
+
+pub struct Activation {
+    pub activated: i64,
+    pub used: i64,
+    pub cursor: i64
+}
+
+// A failed fit keeps the active prefix unchanged. The same final
+// transition applies to both a retained payload and new backing.
+@requires(0 <= used && used <= activated && activated <= limit)
+@requires(size >= -1 && size <= limit - activated && bytes >= 0)
+@requires(alignment > 0 && (alignment & (alignment - 1)) == 0)
+@ensures(result.used >= used && result.used <= result.activated && result.activated <= limit)
+@ensures(result.cursor != -1 || (result.activated == activated && result.used == used))
+@ensures(result.cursor == -1 || (result.cursor >= bytes && result.cursor <= size))
+@ensures(result.cursor == -1 || (result.activated - activated == size && result.used - used == result.cursor))
+@ensures(alignment != 1 || bytes > size || result.cursor == bytes)
+pub fn charge_chunk(used: i64, activated: i64, limit: i64, size: i64, base: u64,
+                    alignment: i64, bytes: i64) -> Activation {
+    let rejected = Activation { activated: activated, used: used, cursor: -1 }
+    if size < 0 { return rejected }
+    let need = padded_need(base, alignment, bytes, size)
+    if need < 0 { return rejected }
+    return Activation { activated: activated + size, used: used + need, cursor: need }
+}
+
+// Reuse miss (including a padded extent too large) falls through to fresh.
+@requires(0 <= used && used <= activated && activated <= reserved && reserved <= limit)
+@requires(later >= 0 && later <= reserved - activated && bytes >= 0)
+@requires(alignment > 0 && (alignment & (alignment - 1)) == 0)
+@ensures(result.used >= used && result.used <= result.activated && result.activated <= reserved)
+@ensures(result.cursor == -1 || (result.cursor >= bytes && result.cursor <= result.activated - activated))
+@ensures(result.cursor == -1 || result.used - used == result.cursor)
+@ensures(alignment != 1 || bytes > reserved - activated - later || result.cursor == bytes)
+pub fn arena_reuse(used: i64, activated: i64, reserved: i64, later: i64, limit: i64,
+                   bytes: i64, alignment: i64, base: u64) -> Activation {
+    let size = reuse_size(activated, reserved, later, limit)
+    return charge_chunk(used, activated, limit, size, base, alignment, bytes)
+}
+
+@requires(0 <= used && used <= activated && activated <= limit && limit <= 9223372036854775791)
+@requires(capacity > 0 && capacity <= activated && bytes >= 0)
+@requires(alignment > 0 && (alignment & (alignment - 1)) == 0)
+@ensures(result.used >= used && result.used <= result.activated && result.activated <= limit)
+@ensures(result.cursor == -1 || (result.cursor >= bytes && result.cursor <= result.activated - activated))
+@ensures(result.cursor == -1 || result.used - used == result.cursor)
+@ensures(alignment != 1 || bytes > limit - activated || result.cursor == bytes)
+pub fn arena_fresh(used: i64, capacity: i64, activated: i64, limit: i64,
+                   bytes: i64, alignment: i64, base: u64) -> Activation {
+    let size = fresh_size(capacity, activated, limit, bytes, alignment)
+    // Split out the impossible case so the solver checks the growth
+    // bound before reasoning about the two cursor additions.
+    if size > limit - activated {
+        assert(false)
+        return Activation { activated: activated, used: used, cursor: -1 }
+    }
+    return charge_chunk(used, activated, limit, size, base, alignment, bytes)
 }
 
 // FixedBufferAllocator after layout validation. A checked_add failure also
