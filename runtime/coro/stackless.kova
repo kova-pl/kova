@@ -3,7 +3,7 @@ package rt.sync.stackless
 
 import rt.sync.obs.{kova_obs_finish_poll, kova_obs_park, kova_obs_unpark, kova_obs_task_id}
 import rt.sync.wait_core.{ADMISSION_NORMAL, ADMIT_OK, cleanup_reserve_admit, cleanup_reserve_release}
-import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_cmpxchg_u32_raw, atomic_load_i64, atomic_fetch_add_i64_ordered}
+import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_cmpxchg_u32_raw, atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered}
 
 const MAX_SIZE: usize = 18446744073709551615
 const MAX_TIME: u64 = 18446744073709551615
@@ -457,7 +457,7 @@ fn sl_wait_wake(task: usize, status: i32) {
         sl_unlock(sched)
         return
     }
-    if status != 0 { sl_write[i64](task, T_STATUS, status as i64) }
+    if status != 0 { atomic_store_i64(task + T_STATUS, status as i64, .Release) }
     sl_write[bool](task, T_WAIT_ARMED, false)
     sl_wake_locked(sched, task, 1)
     sl_unlock(sched)
@@ -666,7 +666,7 @@ fn sl_run(task: usize) {
     let previous_task = sl_current()
     let previous_status = sl_get_status()
     sl_bind(task)
-    sl_set_thread_status(sl_read[i64](task, T_STATUS))
+    sl_set_thread_status(atomic_load_i64(task + T_STATUS, .Acquire))
     let started = unsafe { keel_monotonic_now_ns() }
     let mut heartbeat: [5]u64 = [0; 5]
     let mut kova_obs_id: u32 = 0
@@ -1223,7 +1223,7 @@ fn sl_suspend() {
 fn sl_set_status(status: i32) {
     sl_set_thread_status(status as i64)
     let task = sl_current()
-    if task != 0 { sl_write[i64](task, T_STATUS, status as i64) }
+    if task != 0 { atomic_store_i64(task + T_STATUS, status as i64, .Release) }
 }
 
 @export("keel_sl_yield_arm")
@@ -1391,7 +1391,7 @@ fn sl_channel_arm(channel: i64, argument: i64, send: bool) -> i32 {
     sl_lock(sched)
     sl_write[i64](task, T_WAIT_CHANNEL, channel)
     sl_write[bool](task, T_WAIT_ARMED, true)
-    sl_write[i64](task, T_STATUS, 0)
+    atomic_store_i64(task + T_STATUS, 0, .Release)
     sl_wait_link(sched, task)
     sl_unlock(sched)
 

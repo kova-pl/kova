@@ -73,6 +73,11 @@ static inline keel_coro_frame_hdr_t* frame_parent(const keel_coro_frame_hdr_t* f
 int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
     if (!ctx) return KEEL_POLL_READY;
     while (ctx->active_frame != NULL) {
+        if (kova_sl_poll_due(ctx)) {
+            ctx->park_kind = KEEL_SL_PARK_YIELD;
+            ctx->park_deadline_ns = 0;
+            return KEEL_POLL_PENDING;
+        }
         keel_coro_frame_hdr_t* f = ctx->active_frame;
         ctx->frame_head = &f->async_hdr;
         const bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0u;
@@ -105,6 +110,11 @@ int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
 int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
     if (!ctx) return KEEL_POLL_READY;
     while (ctx->active_frame != NULL) {
+        if (kova_sl_poll_due(ctx)) {
+            ctx->park_kind = KEEL_SL_PARK_YIELD;
+            ctx->park_deadline_ns = 0;
+            return KEEL_POLL_PENDING;
+        }
         keel_coro_frame_hdr_t* f = ctx->active_frame;
         ctx->frame_head = &f->async_hdr;
         f->flags |= KEEL_CORO_HDR_CANCELLING;

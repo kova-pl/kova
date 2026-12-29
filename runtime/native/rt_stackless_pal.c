@@ -377,9 +377,29 @@ void kova_sl_task_free(sl_task_view_t* view) {
 
 /* Bind TaskLocalCtx into the carrier's TLS slot for the duration of one step
  * (including cooperative destruction) and restore before parking or exit. */
-static _Atomic uint64_t sl_starts, thread_starts, sl_steals, ready_hits;
+static _Atomic uint64_t sl_starts, thread_starts, sl_steals, ready_hits, budget_yields, stalls;
+
+void kova_record_carrier_stall(void) {
+    atomic_fetch_add_explicit(&stalls, 1, memory_order_relaxed);
+}
+
+/* Only a continuation boundary can suspend. A ready operation can debit
+ * the current poll, but it must finish writing its result first. */
+bool kova_sl_poll_due(keel_task_ctx_t* ctx) {
+    keel_sl_task_layout_t* task = ctx->sched_task_view;
+    if (!task) return false;
+    if (task->run.budget) {
+        --task->run.budget;
+        return false;
+    }
+    atomic_fetch_add_explicit(&budget_yields, 1, memory_order_relaxed);
+    return true;
+}
 
 void kova_sl_record_ready(void) {
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    keel_sl_task_layout_t* task = ctx ? ctx->sched_task_view : NULL;
+    if (task && task->run.budget) --task->run.budget;
     atomic_fetch_add_explicit(&ready_hits, 1, memory_order_relaxed);
 }
 
@@ -403,15 +423,14 @@ keel_execution_stats_t keel_execution_stats(void) {
         atomic_load_explicit(&sl_starts, memory_order_relaxed),
         atomic_load_explicit(&thread_starts, memory_order_relaxed),
         atomic_load_explicit(&sl_steals, memory_order_relaxed),
-        atomic_load_explicit(&ready_hits, memory_order_relaxed)
+        atomic_load_explicit(&ready_hits, memory_order_relaxed),
+        atomic_load_explicit(&budget_yields, memory_order_relaxed),
+        atomic_load_explicit(&stalls, memory_order_relaxed)
     };
 }
 
 void kova_sl_bind_ctx(sl_task_view_t* view) {
-    if (!view->platform->started) {
-        view->platform->started = true;
-        atomic_fetch_add_explicit(&sl_starts, 1, memory_order_relaxed);
-    }
+    ((keel_sl_task_layout_t*)view)->run.budget = 128;
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
     platform->bound_carrier = keel_task_current_exec();
@@ -612,6 +631,11 @@ _Static_assert(sizeof(keel_heartbeat_snapshot_t) == 40, "Kova heartbeat storage"
 
 void kova_sl_heartbeat_enter(uint64_t now, const keel_async_frame_hdr_t* frame,
                              keel_heartbeat_snapshot_t* previous) {
+    sl_task_view_t* view = keel_sl_current_ctx()->sched_task_view;
+    if (!view->platform->started) {
+        view->platform->started = true;
+        atomic_fetch_add_explicit(&sl_starts, 1, memory_order_relaxed);
+    }
     uint32_t sites[4] = {0};
     keel_sl_heartbeat_flatten_sites(frame, sites);
     *previous = keel_heartbeat_enter(now, sites[0], sites);

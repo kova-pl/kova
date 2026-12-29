@@ -280,6 +280,8 @@ struct keel_task_ctx {
 void kova_record_task_thread(void);
 void kova_record_sl_steal(void);
 void kova_sl_record_ready(void);
+void kova_record_carrier_stall(void);
+bool kova_sl_poll_due(keel_task_ctx_t* ctx);
 void kova_sl_ctx_wait_drain(keel_task_ctx_t* ctx);
 void keel_async_slab_read_stats(keel_sl_stats_t* stats);
 #endif

@@ -93,6 +93,8 @@ typedef struct keel_execution_stats {
     uint64_t native_os_thread_tasks_started;
     uint64_t stackless_steals;
     uint64_t ready_fastpath_hits;
+    uint64_t budget_yields;
+    uint64_t carrier_stalls; /* Poll or synchronous callback exceeded 5 ms. */
 } keel_execution_stats_t;
 
 keel_execution_stats_t keel_execution_stats(void);

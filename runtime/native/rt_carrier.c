@@ -1131,6 +1131,7 @@ void keel_carrier_copy_stack_bounds(keel_machine_ctx_t* ctx) {
 void keel_carrier_warn_stall(uint64_t started_ns) {
     uint64_t elapsed_ns = keel_monotonic_now_ns() - started_ns;
     if (elapsed_ns > UINT64_C(5000000)) {
+        kova_record_carrier_stall();
         fprintf(stderr, "keel: carrier stalled for %" PRIu64 " ns; consider TaskMgr.offload_cpu\n",
                 elapsed_ns);
     }
