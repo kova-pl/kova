@@ -320,19 +320,26 @@ impl MiddlewareChain {
         return MiddlewareChain { hooks: Some(owned), recover: recover }
     }
 
+    // Copy the callback before invoking it so the deque borrow ends before suspension.
+    fn hook_at(self, index: i64) -> Option[HttpMiddleware] {
+        if let Some(hooks) = self.hooks {
+            if index < hooks.len() { return Some(hooks.iter_get(index)) }
+        }
+        return None
+    }
+
     fn run_invoke(self, move request: HttpRequest, route: RouteMatch, invoker: RouteInvoker) -> RoutedResponse {
         let mut state = MiddlewareContext { request: move request, request_id: "", started_ns: monotonic_now_ns() }
         let recover = self.recover
         let mut index = 0
         let mut reply: Option[HttpResponse] = None
-        if let Some(hooks) = self.hooks {
-            while index < hooks.len() {
-                let before = hooks.iter_get(index).before
-                index += 1
-                match before(state) {
-                    MiddlewareStep.Continue(move updated) => { state = move updated },
-                    MiddlewareStep.Reply(move response) => { reply = Some(response); break },
-                }
+        while true {
+            let Some(hook) = self.hook_at(index) else { break }
+            let before = hook.before
+            index += 1
+            match before(state) {
+                MiddlewareStep.Continue(move updated) => { state = move updated },
+                MiddlewareStep.Reply(move response) => { reply = Some(response); break },
             }
         }
         let mut response = reply ?? {
@@ -354,12 +361,11 @@ impl MiddlewareChain {
                 }
             }
         }
-        if let Some(hooks) = self.hooks {
-            while index > 0 {
-                index -= 1
-                let after = hooks.iter_get(index).after
-                response = after(state, response)
-            }
+        while index > 0 {
+            index -= 1
+            let Some(hook) = self.hook_at(index) else { break }
+            let after = hook.after
+            response = after(state, response)
         }
         let allow = if route.status == 405 && response.status == 405 { route.allow() } else { "" }
         return RoutedResponse { response: move response, allow: allow }
