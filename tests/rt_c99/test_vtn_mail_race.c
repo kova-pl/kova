@@ -1,4 +1,5 @@
 #include "rt_sched_mail.h"
+#include "rt_sched_idle.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,7 +94,77 @@ static void race_owner(void* arg) {
     free(producers);
 }
 
+static keel_sl_task_layout_t first, second;
+static atomic_bool cleared, completed;
+
+static void await_park(ws_worker_t* thief) {
+    uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
+    while ((atomic_load(&thief->idle->word) & KOVA_IDLE_MASK) != KOVA_IDLE_PARKED) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+}
+
+static void missed_probe(void* arg) {
+    ws_worker_t* thief = arg;
+    ws_worker_t* owner = thief->sched->workers;
+    uint32_t epoch = kova_sched_idle_prepare(thief);
+    kova_sched_idle_wait(thief, epoch, 0);
+    kova_sched_idle_cancel(thief);
+    while (!atomic_load(&cleared)) keel_wait_spin_yield();
+
+    /* Both the fast and final probes miss the hint and bypass the claim. */
+    CHECK(!atomic_load(&owner->has_mail[KEEL_MAIL_STEALABLE]));
+    CHECK(!kova_sched_mail_try_pop(owner, KEEL_MAIL_STEALABLE));
+    epoch = kova_sched_idle_prepare(thief);
+    CHECK(!kova_sched_mail_try_pop(owner, KEEL_MAIL_STEALABLE));
+    kova_sched_idle_wait(thief, epoch, 0);
+    kova_sched_idle_cancel(thief);
+    CHECK(kova_sched_mail_try_pop(owner, KEEL_MAIL_STEALABLE) == &second);
+    atomic_store(&completed, true);
+}
+
+static void race_clear(ws_worker_t* owner, bool after_clear) {
+    if (!after_clear) {
+        kova_sched_mail_push(owner, KEEL_MAIL_STEALABLE, &first);
+        kova_sched_idle_publish(owner->sched, owner, false);
+        kova_sched_mail_push(owner, KEEL_MAIL_STEALABLE, &second);
+        kova_sched_idle_publish(owner->sched, owner, false);
+    } else {
+        atomic_store(&cleared, true);
+        await_park(&owner->sched->workers[1]);
+    }
+}
+
+static void last_notification(void) {
+    ws_worker_t workers[2] = {0};
+    ready_sched_t sched = {.workers = workers, .num_workers = 2};
+    ws_worker_t *owner = &workers[0], *thief = &workers[1];
+    owner->sched = thief->sched = &sched;
+    thief->index = 1;
+    CHECK(kova_sched_idle_init(owner) && kova_sched_idle_init(thief));
+    CHECK(kova_sched_mail_init(owner));
+
+    /* A limit-one pop leaves the hint set on an empty queue. */
+    keel_sl_task_layout_t seed = {0};
+    kova_sched_mail_push(owner, KEEL_MAIL_STEALABLE, &seed);
+    CHECK(kova_sched_mail_try_pop(owner, KEEL_MAIL_STEALABLE) == &seed);
+    keel_os_thread_t thread;
+    CHECK(keel_os_thread_start(&thread, missed_probe, thief));
+    await_park(thief);
+    CHECK(kova_sched_mail_pop_for_test(owner, race_clear) == &first);
+    /* The first task waits for the second. No more submissions can help. */
+    CHECK(atomic_load(&thief->idle->wake_calls) == 2);
+    keel_os_thread_join(thread);
+    CHECK(atomic_load(&completed));
+    CHECK(!kova_sched_mail_try_pop(owner, KEEL_MAIL_STEALABLE));
+    kova_sched_mail_destroy(owner);
+    kova_sched_idle_destroy(thief);
+    kova_sched_idle_destroy(owner);
+}
+
 int main(void) {
+    last_notification();
     keel_ws_sched_t* pool = keel_ws_sched_create(1, 1);
     CHECK(pool);
     for (unsigned n = 1; n <= 32; n = n == 16 ? 32 : n + 1) {

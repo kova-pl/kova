@@ -46,3 +46,7 @@ static inline keel_sl_task_layout_t* kova_mail_task(uintptr_t link) {
 /* At most limit detached tasks. No consumer claim survives the call. */
 size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
                              keel_sl_task_layout_t** out, size_t limit);
+
+/* Pause a single stealable pop immediately before and after clearing its hint. */
+keel_sl_task_layout_t* kova_sched_mail_pop_for_test(ws_worker_t* worker,
+                                                   void (*on_empty)(ws_worker_t*, bool cleared));

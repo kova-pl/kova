@@ -55,8 +55,8 @@ static bool try_claim(ws_worker_t* worker, keel_sched_mail_t* mail) {
     return false;
 }
 
-size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
-                             keel_sl_task_layout_t** out, size_t limit) {
+static inline size_t drain(ws_worker_t* worker, unsigned lane, keel_sl_task_layout_t** out,
+                           size_t limit, void (*on_empty)(ws_worker_t*, bool)) {
     atomic_bool* hint = &worker->has_mail[lane];
     if (!limit || !atomic_load_explicit(hint, memory_order_acquire)) return 0;
     keel_sched_mail_t* mail = &worker->mail[lane];
@@ -66,15 +66,21 @@ size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
         return 0;
     }
 
+    bool restored = false;
     size_t count = 0;
     while (count < limit) {
         uintptr_t link = kova_mail_poll(&mail->queue);
         if (link == KOVA_MAIL_EMPTY) {
             /* Acquire any publication racing the clear, then recheck.
              * A later publisher will set the hint and notify normally. */
+            if (on_empty) on_empty(worker, false);
             atomic_exchange_explicit(hint, false, memory_order_acq_rel);
+            if (on_empty) on_empty(worker, true);
             link = kova_mail_poll(&mail->queue);
             if (link == KOVA_MAIL_EMPTY) break;
+            /* A thief may have spent its wake while the hint was clear,
+             * bypassing try_claim entirely. Replace it after releasing. */
+            restored = true;
             atomic_store_explicit(hint, true, memory_order_release);
         }
         /* A suspended producer can delay this lane. Leave the hint set
@@ -82,11 +88,23 @@ size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
         if (link == KOVA_MAIL_GAP) break;
         out[count++] = kova_mail_task(link);
     }
-    if (lane == KEEL_MAIL_STEALABLE &&
-        atomic_exchange_explicit(&mail->claim, FREE, memory_order_acq_rel) == CONTENDED &&
-        atomic_load_explicit(hint, memory_order_acquire))
-        kova_sched_idle_publish(worker->sched, worker, false);
+    if (lane == KEEL_MAIL_STEALABLE) {
+        unsigned state = atomic_exchange_explicit(&mail->claim, FREE, memory_order_acq_rel);
+        if ((restored || state == CONTENDED) && atomic_load_explicit(hint, memory_order_acquire))
+            kova_sched_idle_publish(worker->sched, worker, false);
+    }
     return count;
+}
+
+size_t kova_sched_mail_drain(ws_worker_t* worker, unsigned lane,
+                             keel_sl_task_layout_t** out, size_t limit) {
+    return drain(worker, lane, out, limit, NULL);
+}
+
+keel_sl_task_layout_t* kova_sched_mail_pop_for_test(ws_worker_t* worker,
+                                                   void (*on_empty)(ws_worker_t*, bool)) {
+    keel_sl_task_layout_t* task;
+    return drain(worker, KEEL_MAIL_STEALABLE, &task, 1, on_empty) ? task : NULL;
 }
 
 keel_sl_task_layout_t* kova_sched_mail_try_pop(ws_worker_t* worker, unsigned lane) {
