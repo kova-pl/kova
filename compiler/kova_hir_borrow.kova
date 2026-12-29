@@ -30,10 +30,10 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.text.{contains, starts_with}
 
-const OWN_UNINIT: u8 = 0
-const OWN_ALIVE: u8 = 1
-const OWN_MOVED: u8 = 2
-const OWN_MAYBE_MOVED: u8 = 3
+import stage1.hir.cfg_place_state.{
+    OWN_UNINIT, OWN_ALIVE, OWN_MOVED, OWN_MAYBE_MOVED, OWN_DEAD,
+    Terminator, Transfer, loop_edge, own_join, own_mask, own_slot, place_transfer
+}
 
 const BORROW_PARAM_NONE: u8 = 0
 const BORROW_PARAM_ARG: u8 = 1
@@ -60,6 +60,7 @@ impl BorrowFlow {
 
 struct LoopContext {
     depth: i64,
+    bindings: DomainVec[LocalId],
     header_block: i64,
     exit_block: i64,
     has_continue: bool,
@@ -4861,7 +4862,8 @@ fn bs_record_loop_break(bs: BorrowState) -> void {
     let top = bs.loop_stack.len() - 1
     let mut ctx = bs.loop_stack.index_get(top)
     if bs.cur_cfg_block >= 0 {
-        bs.add_cfg_edge(bs.cur_cfg_block, ctx.exit_block)
+        let edge = loop_edge(bs.cur_cfg_block, Terminator.Break, ctx.header_block, ctx.exit_block)
+        bs.add_cfg_edge(edge.id, edge.target)
     }
     if !ctx.has_break {
         restore_own_states(ctx.break_own, bs.own_states)
@@ -4880,7 +4882,8 @@ fn bs_record_loop_continue(bs: BorrowState) -> void {
     let top = bs.loop_stack.len() - 1
     let mut ctx = bs.loop_stack.index_get(top)
     if bs.cur_cfg_block >= 0 {
-        bs.add_cfg_edge(bs.cur_cfg_block, ctx.header_block)
+        let edge = loop_edge(bs.cur_cfg_block, Terminator.Continue, ctx.header_block, ctx.exit_block)
+        bs.add_cfg_edge(edge.id, edge.target)
     }
     if !ctx.has_continue {
         restore_own_states(ctx.continue_own, bs.own_states)
@@ -7523,11 +7526,7 @@ fn join_own_states(dst: BorrowFlow, other: BorrowFlow) -> void {
     while i < dst.slots.len() && i < other.slots.len() {
         let a = dst.slots.index_get(i)
         let b = other.slots.index_get(i)
-        if a != b {
-            if a == OWN_MOVED || b == OWN_MOVED || a == OWN_MAYBE_MOVED || b == OWN_MAYBE_MOVED {
-                d.index_set(i, OWN_MAYBE_MOVED)
-            }
-        }
+        if a != b { d.index_set(i, own_join(a, b)) }
         i += 1
     }
 }
@@ -10416,17 +10415,36 @@ fn invalidate_loop_captures(mut bs: BorrowState, span: AstSpan) -> BorrowState {
     return bs
 }
 
-fn emit_loop_drops(hir: TypedHir, bs: BorrowState, target_loop_depth: i64, span: AstSpan) -> void {
+// Drop glue is conditional on ownership. Storage invalidation also applies to
+// Copy, borrowed, and already moved locals. Publish it before saving the edge.
+fn end_local_storage(mut bs: BorrowState, lid: LocalId, span: AstSpan) -> BorrowState {
+    if bs.slot(lid) < 0 || bs.get_own(lid) == OWN_DEAD { return bs }
+    let state = place_transfer(own_mask(bs.get_own(lid)), Transfer.EndStorage)
+    bs.set_own(lid, own_slot(state))
+    let _ = bs.emit_cfg_event(HirLifetimeEvent {
+        binding: hir_i64(lid), defines: true, reads: false, invalidates: true,
+        projection: 0, owner_field: 0, field_root: -1, line: span.line, col: span.col
+    })
+    return bs
+}
+
+fn emit_loop_drops(hir: TypedHir, mut bs: BorrowState, span: AstSpan) -> BorrowState {
+    let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
     let mut i = bs.active_locals.len()
     while i > 0 {
         i -= 1
         let lid = bs.active_locals.index_get(i)
         let sl = bs.slot(lid)
-        if sl < 0 || bs.decl_loop_depth.index_get(sl) < target_loop_depth {
+        if sl < 0 || bs.decl_loop_depth.index_get(sl) < ctx.depth {
             break
         }
         emit_local_exit(hir, bs, lid, span, false)
+        bs = end_local_storage(bs, lid, span)
     }
+    for j in 0..ctx.bindings.len() {
+        bs = end_local_storage(bs, ctx.bindings.index_get(j), span)
+    }
+    return bs
 }
 
 fn expr_uses_only_immutable_locals(hir: TypedHir, eid: ExprId, depth: i64) -> bool {
@@ -10955,7 +10973,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         } else if st.kind == HIR_STMT_BREAK {
             if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
-                emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+                bs = emit_loop_drops(hir, bs, st.span)
                 bs_record_loop_break(bs)
             }
             bs.diverged = true
@@ -10964,7 +10982,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         } else if st.kind == HIR_STMT_CONTINUE {
             if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
-                emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+                bs = emit_loop_drops(hir, bs, st.span)
                 bs_record_loop_continue(bs)
             }
             bs.diverged = true
@@ -11091,8 +11109,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs_record_pat_bindings_from_expr(hir, bs, st.data2, st.data0, 0)
             }
 
+            let bindings = DomainVec[LocalId].with_capacity(2)
+            defer bindings.destroy()
+            if is_while_let { collect_pat_locals_b(hir, st.data2, bindings, 0) }
+            if !is_while && st.data3 != HIR_NONE { bindings.push(st.data3) }
             bs.loop_stack.push(LoopContext {
-                depth: bs.loop_depth,
+                depth: bs.loop_depth, bindings: bindings,
                 header_block: header_blk,
                 exit_block: exit_blk,
                 has_continue: false,
@@ -11105,6 +11127,11 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
 
             bs = borrow_check_block(hir, bs, st.data1)
             let body_div = bs.diverged
+            if !body_div {
+                for j in 0..bindings.len() {
+                    bs = end_local_storage(bs, bindings.index_get(j), st.span)
+                }
+            }
             let body_end = bs.cur_cfg_block
             let body_end_own = clone_own_states(bs.own_states)
             let body_end_own_links = clone_manager_links(bs.manager_links)
@@ -11244,6 +11271,11 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
         }
         emit_block_drops(hir, bs, declared, blk.span)
+        if blk.scope_depth > 1 {
+            for j in 0..declared.len() {
+                bs = end_local_storage(bs, declared.index_get(j), blk.span)
+            }
+        }
     }
     while bs.active_locals.len() > active_mark {
         let _ = bs.active_locals.pop()
