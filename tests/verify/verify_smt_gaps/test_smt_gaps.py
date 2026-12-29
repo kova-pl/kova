@@ -52,7 +52,7 @@ class SmtGaps(unittest.TestCase):
         self.assertIn("QF_ABV", logics)
         self.verify("range_mutants", [
             "strictly_increasing::ensures_1", "missing_witness::ensures_1",
-            "past_end::wd_index_bounds",
+            "past_end::wd_index_bounds", "wrong_prefix::loop_invariant_step",
         ])
 
     def test_stride(self):
