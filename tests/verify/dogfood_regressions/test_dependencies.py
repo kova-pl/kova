@@ -201,10 +201,29 @@ class Dependencies(unittest.TestCase):
                    'fn test_source() -> void { assert(label() == "Mod and Workspace") }')
         self.kova("test", "mod.kova")
 
+    def test_dependency_source_mod_imports_sibling(self):
+        self.package("app", 'deps: { provider: { path: "../provider" } }')
+        self.package("provider", 'entry: "src/mod.kova"')
+        self.write("provider/src/mod.kova", "package provider\nimport helper.{value}\n"
+                   "pub fn answer() -> i64 { return value() }")
+        self.write("provider/src/helper.kova", "package helper\npub fn value() -> i64 { return 42 }")
+        self.write("app/check.kova", "import provider.{answer}\n@test\n"
+                   "fn test_sibling() -> void { assert(answer() == 42) }")
+        for locked in (False, True):
+            if locked:
+                self.kova("fetch")
+            with self.subTest(locked=locked):
+                self.kova("test", "check.kova")
+
     def test_source_leading_declarations(self):
+        self.write("app/helper.kova", "package helper\npub fn value() -> i64 { return 42 }")
         for declaration in ("@no_suspend\nfn helper() -> void {}",
                             "let value: i64 = 42",
-                            'extern "C" fn keel_rt_audit_live_bytes() -> i64'):
+                            'extern "C" fn keel_rt_audit_live_bytes() -> i64',
+                            "comptime fn value() -> i64 { return 42 }",
+                            "lazy import helper.{value}",
+                            'test "leading test" { assert(true) }',
+                            'bench "leading bench" {}'):
             with self.subTest(declaration=declaration):
                 self.write("app/mod.kova", "/* Mod {} */\n" + declaration +
                            "\n@test\nfn test_source() -> void { assert(true) }")
