@@ -972,11 +972,31 @@ fn declare_symbolic_value(mut ctx: VerifyCtx, st: SymState, base_name: String,
     return (sym_void(), ctx.fail_unsupported("unsupported symbolic type `" + ty.type_name + "`"))
 }
 
+// A symbolic tag requires the payload of every possible non-void variant.
+fn missing_variant_payload(hir: TypedHir, st: SymState, val: SymVal) -> bool {
+    if !val.ty.is_option && !val.ty.is_result { return false }
+    let row = hir.pool.type_row(smt_unwrap_ref(hir, val.hir_tid))
+    let tag = st.get(val.prefix + ".tag") ?? { sym_bool(val.expr) }
+    if tag.expr != "false" && row.first != HIR_TID_VOID {
+        let Some(payload) = st.get(val.prefix + ".val") else { return true }
+        if payload.ty.is_void { return true }
+    }
+    if val.ty.is_result && tag.expr != "true" && row.second != HIR_TID_VOID {
+        let Some(err) = st.get(val.prefix + ".err") else { return true }
+        if err.ty.is_void { return true }
+    }
+    return false
+}
+
 fn merge_sym_val(mut ctx: VerifyCtx, cond: String, a: SymVal, b: SymVal,
                  st_a: SymState, st_b: SymState, dst_st: SymState,
                  dst_prefix: String) -> (SymVal, VerifyCtx) {
     if a.ty.is_void && b.ty.is_void { return (sym_void(), ctx) }
     if a.ty.is_struct || a.ty.is_tuple || a.ty.is_option || a.ty.is_result || a.ty.is_ghost_map || a.ty.is_payload_enum || a.ty.is_maybe_uninit {
+        // A one-sided field copy is valid only when the other variant lacks that field.
+        if missing_variant_payload(ctx.hir, st_a, a) || missing_variant_payload(ctx.hir, st_b, b) {
+            return (sym_void(), ctx.fail_unsupported("missing variant payload at merge"))
+        }
         let mut pfx = dst_prefix
         if pfx == "" {
             let (fnm, n0) = ctx.fresh_name("agg_phi")
@@ -1017,7 +1037,7 @@ fn merge_sym_val(mut ctx: VerifyCtx, cond: String, a: SymVal, b: SymVal,
         }
         if a.ty.is_option || a.ty.is_result {
             let te = smt_ite(cond, a.expr, b.expr)
-            let (ts, nc) = ctx.bind_ssa("phi_tag", "Bool", te)
+            let (ts, nc) = if te == "true" || te == "false" { (te, ctx) } else { ctx.bind_ssa("phi_tag", "Bool", te) }
             ctx = nc
             dst_st.set(pfx + ".tag", sym_bool(ts))
             return (SymVal { expr: ts, len_expr: "", prefix: pfx, ty: a.ty, hir_tid: a.hir_tid }, ctx)
@@ -3293,9 +3313,8 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
         if end_st.returned == "true" || bval.ty.is_void {
             final_val = end_st.ret_val
         } else if end_st.returned != "false" {
-            let (mv, nm) = merge_sym_val(ctx, end_st.returned, end_st.ret_val, bval, end_st, end_st, caller_st, "")
-            ctx = nm
-            final_val = mv
+            // The fresh merge prefix and its fields already belong to the caller.
+            return merge_sym_val(ctx, end_st.returned, end_st.ret_val, bval, end_st, end_st, caller_st, "")
         }
     }
     if final_val.prefix != "" {
@@ -3672,6 +3691,9 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let (rv, n1) = eval_expr(ctx, mut st, e.data0)
         ctx = n1
         if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if missing_variant_payload(ctx.hir, st, rv) {
+            return (sym_void(), ctx.fail_unsupported("missing Result payload in catch"))
+        }
         let tag_v = st.get(rv.prefix + ".tag") ?? { sym_bool(rv.expr) }
         let ok_val = st.get(rv.prefix + ".val") ?? { sym_void() }
         let mut fb_st = st.clone_state()
@@ -3695,7 +3717,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let res_ty = smt_type_from_hir(ctx.hir, e.type_id)
         let mut out_val = sym_void()
         if !res_ty.is_void {
-            if tag_v.expr == "false" || ok_val.ty.is_void {
+            if tag_v.expr == "false" {
                 out_val = fb_val
                 if out_val.prefix != "" {
                     copy_aggregate_fields_between(merged, out_val.prefix, fb_st, out_val.prefix)
@@ -3719,6 +3741,9 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let (ov, n1) = eval_expr(ctx, mut st, e.data0)
         ctx = n1
         if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if missing_variant_payload(ctx.hir, st, ov) {
+            return (sym_void(), ctx.fail_unsupported("missing Option payload in ??"))
+        }
         let tag_v = st.get(ov.prefix + ".tag") ?? { sym_bool(ov.expr) }
         let some_val = st.get(ov.prefix + ".val") ?? { sym_void() }
         let mut fb_st = st.clone_state()
@@ -3732,7 +3757,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let res_ty = smt_type_from_hir(ctx.hir, e.type_id)
         let mut out_val = sym_void()
         if !res_ty.is_void {
-            if tag_v.expr == "false" || some_val.ty.is_void {
+            if tag_v.expr == "false" {
                 out_val = fb_val
                 if out_val.prefix != "" {
                     copy_aggregate_fields_between(merged, out_val.prefix, fb_st, out_val.prefix)
