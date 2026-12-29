@@ -63,7 +63,14 @@ def memory_available():
     if MAC:
         stats = output("vm_stat")
         pages = int(re.search(r"Pages free:\s+(\d+)", stats)[1])
-        return pages * os.sysconf("SC_PAGE_SIZE")
+        # Darwin keeps file cache even when very few pages are truly free.
+        # Credit a quarter of the smaller pool only under normal VM pressure.
+        pressure = output("sysctl", "-n", "kern.memorystatus_vm_pressure_level")
+        if pressure != "1":
+            return 0
+        inactive = int(re.search(r"Pages inactive:\s+(\d+)", stats)[1])
+        files = int(re.search(r"File-backed pages:\s+(\d+)", stats)[1])
+        return (pages + min(inactive, files) // 4) * os.sysconf("SC_PAGE_SIZE")
     info = Path("/proc/meminfo").read_text(encoding="utf-8")
     available = int(re.search(r"MemAvailable:\s+(\d+)", info)[1]) * 1024
     cgroup = Path("/sys/fs/cgroup")
@@ -341,7 +348,7 @@ def preflight(profile, w, cfg, host_info):
     if w in ECHO and 0 <= host_info["fd_limit"] < n + 64:
         raise Skip(f"resource_limit: need {n + 64} descriptors per process")
     if w == "S2" or n >= 100000 or w in ECHO:
-        need = n * (131072 if w in ECHO else 16384) + 512 * 1024**2
+        need = n * (131072 if w in ECHO else 16384) + 256 * 1024**2
         if need > memory_available():
             raise Skip(f"resource_limit: require {need} available bytes")
     if w in ("M1", "M2") and cfg["producers"] > n:
@@ -392,9 +399,14 @@ def run_case(report, work, w, cfg):
             if row["status"] != "ok":
                 continue
             try:
+                preflight(profile, w, cfg, report["host"])
                 r = measure(binaries[profile], w, cfg, pos)
                 if not warmup:
                     row["raw_rounds"].append(r)
+            except Skip as exc:
+                row.update(
+                    status="failed" if row["raw_rounds"] else "skipped", reason=str(exc)
+                )
             except (OSError, RuntimeError, sp.SubprocessError, ValueError) as exc:
                 row.update(
                     status="failed", reason=str(exc).strip() or type(exc).__name__
