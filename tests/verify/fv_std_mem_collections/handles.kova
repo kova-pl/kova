@@ -39,13 +39,30 @@ pub fn bump(gen: u32) -> u32 {
     return if gen == 4294967295 { 0 } else { gen + 1 }
 }
 
+// In-range index. On little-endian targets the u64 metadata load puts
+// generation in the low word and flags in the high word. Extra borrow
+// flags miss the fast path but do not invalidate an occupied slot.
+@requires(current != 0 || flags == 0)
+@ensures(result == (handle != 0 && (flags & 1) != 0 && current == handle))
+pub fn pool_validate(current: u32, flags: u32, handle: u32) -> bool {
+    if handle == 0 { return false }
+    let occupied: u32 = 1
+    let expected = (builtin.to[u64](occupied) << 32) | builtin.to[u64](handle)
+    let word = (builtin.to[u64](flags) << 32) | builtin.to[u64](current)
+    if word == expected { return true }
+    if (flags & occupied) == 0 { return false }
+    if current != handle { return false }
+    return true
+}
+
 // Same pool and index, even after the occupied bit is set again. Any
 // previously issued generation remains stale, not just the last one.
 @requires(stale > 0 && stale <= gen)
 @ensures(!result)
 pub fn pool_accepts_old(gen: u32, stale: u32) -> bool {
     let reused = bump(gen)
-    return reused != 0 && reused == stale
+    let flags: u32 = if reused == 0 { 0 } else { 1 }
+    return pool_validate(reused, flags, stale)
 }
 
 @requires(stale > 0 && stale <= gen && dense >= 0 && dense < 4294967296)

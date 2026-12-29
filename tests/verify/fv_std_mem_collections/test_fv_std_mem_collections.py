@@ -22,7 +22,7 @@ COMPILER = os.environ.get("KOVA_BIN") or next(
 # An independent manifest prevents silently dropping a target or a fixture.
 PROOFS = {
     "region": "arena_bump padded_need arena_activate buffer_alloc rewind mark_round_trip arena_reset buffer_reset_reuse",
-    "handles": "pool_release pool_acquire bump pool_accepts_old slot_resolve_old slot_insert_inverse slot_inverse",
+    "handles": "pool_release pool_acquire bump pool_validate pool_accepts_old slot_resolve_old slot_insert_inverse slot_inverse",
     "sequences": "physical power_two_tail inline_tail ring_push ring_pop inline_pop vector_push",
     "btree": "split_counts merge_counts split_order merge_order",
     "cmap": "grow_table insert_hash probe",
@@ -42,6 +42,7 @@ MUTANTS = {
     "handles": {
         "pool_lost_link": lambda live, free, usable, result: result < usable == live + free,
         "pool_no_bump": lambda gen, stale, result: gen == stale and result is True,
+        "pool_fast_ignores_gen": lambda gen, stale, result: 0 < stale <= gen < 4294967295 and result is True,
         "slot_wraps_to_one": lambda gen, stale, dense, result:
             gen == 4294967295 and stale == 1 and result == dense,
         "slot_missing_repair": lambda length, hole, result: hole < result == length - 1,
@@ -214,7 +215,20 @@ class SourceAnchors(unittest.TestCase):
                      "self.retired += 1", function="bump_and_recycle")
         self.anchors(pool, "self.acquire_slot()", "self.live_len += 1", function="try_insert")
         self.anchors(pool, "self.bump_and_recycle(h.index)", "self.live_len -= 1", function="try_remove")
-        self.anchors(pool, "if cur_gen != h.generation { return Err(PoolError.StaleHandle) }", function="validate")
+        self.anchors(pool, "POOL_FLAG_OCCUPIED: u32 = 1")
+        self.anchors(pool, "ptr_load[u32](pool_meta_addr(base, idx), 0)", function="pool_meta_gen")
+        self.anchors(pool, "ptr_load[u32](pool_meta_addr(base, idx) + 4, 0)", function="pool_meta_flags")
+        self.anchors(pool, "ptr_load[u64](pool_meta_addr(base, idx), 0)", function="pool_meta_gen_and_flags")
+        self.anchors(pool, "if h.generation == 0 { return Err(PoolError.StaleHandle) }",
+                     "if idx64 >= self.slot_count { return Err(PoolError.InvalidIndex) }",
+                     "let expected = (builtin.to[u64](POOL_FLAG_OCCUPIED) << 32) | builtin.to[u64](h.generation)",
+                     "let word = pool_meta_gen_and_flags(self.meta_addr, h.index)",
+                     "if word == expected { return Ok(void) }",
+                     "let flags = pool_meta_flags(self.meta_addr, h.index)",
+                     "if (flags & POOL_FLAG_OCCUPIED) == 0 { return Err(PoolError.AlreadyRemoved) }",
+                     "let cur_gen = pool_meta_gen(self.meta_addr, h.index)",
+                     "if cur_gen != h.generation { return Err(PoolError.StaleHandle) }", "return Ok(void)",
+                     function="validate")
 
     def test_slotmap(self):
         slots = "std/collections/slotmap.kova"
