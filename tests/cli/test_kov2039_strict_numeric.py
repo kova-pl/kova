@@ -36,7 +36,7 @@ ARGV_FIXTURE = ROOT / "tests/cli/kov2039_strict_numeric.kova"
 WASM_FIXTURE = ROOT / "tests/cli/kov2039_strict_numeric_wasm.kova"
 WASM_TARGET = ("--target=wasm32-unknown-unknown",)
 DIRECT_BACKENDS = {"direct-aarch64", "direct-x86_64"}
-EMITTED_BACKEND = re.compile(r"^kova cgu emit (?:pkg|cgu)=\S+ backend=([\w-]+)", re.MULTILINE)
+EMITTED_BACKEND = re.compile(r"^kova cgu emit (?:pkg|cgu)=(\S+) backend=([\w-]+)", re.MULTILINE)
 DIRECT_UNAVAILABLE = (
     "CBPIR body lowering pending on target host",
     "direct-strict requires Debug (-O0), non-shared, supported direct target",
@@ -203,7 +203,10 @@ class StrictNumericParity(unittest.TestCase):
                 "kind": "build_error" if result.returncode else "built",
                 "exe": exe if result.returncode == 0 else None,
                 "text": output,
-                "backends": set(EMITTED_BACKEND.findall(output)),
+                "backends": {
+                    emitted for package, emitted in EMITTED_BACKEND.findall(output)
+                    if package == fixture.stem
+                },
             }
         return self.builds[key]
 
