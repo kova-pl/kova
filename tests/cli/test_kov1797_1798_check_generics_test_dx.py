@@ -451,6 +451,12 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         self.assertIn("[PASS] test_alpha_ws", r_ws_hit.stdout)
         self.assertNotIn("test_beta_ws", r_ws_hit.stdout)
 
+        for args in (("--filter=beta_ws",), ("--filter", "beta_ws")):
+            hit = self._run("test", "--workspace", "--", *args, cwd=ws_dir)
+            self.assertEqual(hit.returncode, 0, hit.stdout + hit.stderr)
+            self.assertIn("[PASS] test_beta_ws", hit.stdout)
+            self.assertNotIn("test_alpha_ws", hit.stdout)
+
         exited = self._run("test", "--workspace", "--filter", "exit_case", cwd=ws_dir)
         self.assertEqual(exited.returncode, 78, exited.stdout + exited.stderr)
         self.assertNotIn("0 tests matched filter", exited.stderr)
