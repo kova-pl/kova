@@ -57,6 +57,11 @@ def check_contracts(compiler, solver, obligations, timeout):
     def verify(process):
         stdout, _ = process.communicate()
         report = bmc_model.loads(stdout)
+        if report.get("status") == "timeout" or report.get("verdict") == "TIMEOUT":
+            raise Failure("solver_timeout")
+        if (process.returncode == 2 or report.get("exit_code") == 2
+                or report.get("status") == "infra_error" or report.get("verdict") == "INFRA_ERROR"):
+            raise Failure("solver_error")
         rows = report["results"]
         if (process.returncode or report["schema"] != "kova.verify.v1"
                 or report["exit_code"] or report["status"] != "proved" or report["skipped_targets"]
@@ -70,8 +75,13 @@ def check_contracts(compiler, solver, obligations, timeout):
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "transition.kova"
         source.write_text("package bmc_contracts\n" + "\n".join(obligations), encoding="utf-8", newline="\n")
-        supervised([compiler, "verify", "--json", "--solver", solver, "--timeout-ms", str(timeout),
-                    str(source)], verify, timeout)
+        try:
+            supervised([compiler, "verify", "--json", "--solver", solver, "--timeout-ms", str(timeout),
+                        str(source)], verify, timeout)
+        except Failure as exc:
+            if str(exc) == "timeout":
+                raise Failure("solver_timeout") from exc
+            raise
 
 
 def identity(path):
@@ -152,7 +162,7 @@ def main(compiler, args):
         report = dict(status="invalid_model")
     status = report["status"]
     code = {"bounded_safe": 0, "stale": 11, "invalid_arguments": 2, "invalid_model": 2,
-            "solver_error": 2, "solver_unavailable": 2}.get(status, 10)
+            "solver_error": 2, "solver_timeout": 2, "solver_unavailable": 2}.get(status, 10)
     report.update(schema="kova.verify.bmc.v1", backend="z3-bmc", proof_scope="bounded_only",
                   disclaimer="Bounded results are not unbounded proofs.", proved=False,
                   ok=code == 0, exit_code=code, verdict=status.upper())

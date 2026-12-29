@@ -66,7 +66,8 @@ weak-memory guarantee. Use `--solver PATH` to override `Z3_BIN` or PATH and
 
 `--json` emits `kova.verify.bmc.v1`. Only complete bounded coverage can exit 0.
 Invalid arguments, invalid models and solver infrastructure errors exit 2.
-Timeout, unknown, exceeded budgets and traps exit 10. `--emit-receipt PATH`
+A native contract verifier timeout exits 2 with `solver_timeout`.
+Bounded search timeout, unknown, exceeded budgets and traps exit 10. `--emit-receipt PATH`
 writes a dedicated bounded receipt. `--check-receipt PATH` runs fresh checks
 and returns 11 for a stale or missing receipt on an otherwise safe run.
 No bounded result authorizes check elimination.

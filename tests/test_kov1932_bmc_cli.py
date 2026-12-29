@@ -75,6 +75,27 @@ class CliTests(unittest.TestCase):
             self.assertEqual(json.loads(default.stdout)["schema"], "kova.verify.v1")
 
     @unittest.skipUnless(os.name == "posix", "shell solver fixture")
+    def test_native_contract_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "typed.json"
+            path.write_text(json.dumps(contracts()), encoding="utf-8")
+            native = Path(tmp) / "native"
+            for status, code, expected, exit_code in (
+                    ("infra_error", 2, "solver_error", 2),
+                    ("timeout", 10, "solver_timeout", 2),
+                    ("failed", 10, "contract_mismatch", 10)):
+                report = dict(schema="kova.verify.v1", status=status, exit_code=code, results=[])
+                native.write_text(f"#!/bin/sh\necho '{json.dumps(report)}'\nexit {code}\n",
+                                  encoding="utf-8")
+                native.chmod(0o755)
+                run = subprocess.run([sys.executable, "-B", ROOT / "tools/fv_verify/bmc_cli.py",
+                                      native, "--backend=z3-bmc", "--json", "--depth=1",
+                                      "--solver", native, path],
+                                     capture_output=True, encoding="utf-8", timeout=240)
+                self.assertEqual(run.returncode, exit_code, run.stderr)
+                self.assertEqual(json.loads(run.stdout.splitlines()[0])["status"], expected)
+
+    @unittest.skipUnless(os.name == "posix", "shell solver fixture")
     def test_truncated_solver(self):
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "solver"
