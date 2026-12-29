@@ -2,6 +2,7 @@
 //! Orchestrates module/decl/vtable/pod emission and exposes `hir_emit_cbpir*`.
 package stage1.pir.hir_to_cbpir
 
+import stage1.pir.abi_table.{abi_wire_flags}
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
     HIR_CONTRACT_ENSURES,
@@ -1131,6 +1132,28 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
     // functions calling runtime suspend primitives (e.g. keel_coro_yield,
     // keel_sync_chan_send/recv, keel_vthread_join) always emit $sl_init/$sl_resume.
     ctx.mod_flags = pir_coro_split_pool_with_cleanup_check(ctx.pool, ctx.mod_flags, verify_cleanup)?
+
+    // Freeze the same wire policy for imported declarations, inline copies,
+    // synthesized thunks and the synchronous wrappers left by the splitter.
+    for i in 0..ctx.pool.funcs.len() {
+        let mut fd = ctx.pool.funcs.index_get(i)
+        let kind: u8 = if fd.ret_type == CBPIR_NONE { 0 } else {
+            ctx.pool.types.index_get(h2c_i64(fd.ret_type)).kind
+        }
+        let mut borrow = false
+        for j in 0..h2c_i64(fd.params_len) {
+            let f = ctx.pool.fields.index_get(h2c_i64(fd.params_start) + j)
+            if (f.flags & (CBPIR_FIELDF_BORROW_LARGE | CBPIR_FIELDF_BORROW_REF)) != 0 {
+                borrow = true
+                break
+            }
+        }
+        let flags = abi_wire_flags(fd.flags, kind, borrow)
+        if flags != fd.flags {
+            fd.flags = flags
+            ctx.pool.funcs.index_set(i, fd)
+        }
+    }
 
     // Offset every pod's scopes_start past the contiguous spans slice in section 13 (SpanScopeTab).
     let span_total = h2c_u32(ctx.pool.spans.len())
