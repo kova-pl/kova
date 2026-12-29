@@ -19,26 +19,31 @@ sys.dont_write_bytecode = True
 import compare
 import run
 import validate as vt
-from loadgen.echo import exchange, FRAME
+from loadgen.echo import FRAME, exchange
 
 
 def fixture(rounds=1):
     # Synthetic test data stays in memory. No round is emitted by the runner.
     profiles = ["kova", "go"]
-    plan = dict(rounds=rounds, warmups=0, profiles=profiles, preset="smoke")
-    cfg = dict(
-        size=3,
-        workers=2,
-        producers=0,
-        shards=0,
-        mode="ws",
-        policy="default",
-        requests=1,
-        payload_bytes=0,
-        channel_capacity=0,
-    )
+    plan = {"rounds": rounds, "warmups": 0, "profiles": profiles, "preset": "smoke"}
+    cfg = {
+        "size": 3,
+        "workers": 2,
+        "producers": 0,
+        "shards": 0,
+        "mode": "ws",
+        "policy": "default",
+        "requests": 1,
+        "payload_bytes": 0,
+        "channel_capacity": 0,
+    }
     rows = {
-        p: dict(status="ok", implementation=p, binary_sha256="a" * 64, raw_rounds=[])
+        p: {
+            "status": "ok",
+            "implementation": p,
+            "binary_sha256": "a" * 64,
+            "raw_rounds": [],
+        }
         for p in profiles
     }
     for i, p in enumerate(vt.schedule(profiles, rounds)):
@@ -46,30 +51,30 @@ def fixture(rounds=1):
         rows[p]["raw_rounds"].append(
             vt.parse_round("S1", cfg, f"result {elapsed} 3 6 0\n", 400, 0, i)
         )
-    tools = {p: dict(version="test", flags=[], sha256="a" * 64) for p in profiles}
+    tools = {p: {"version": "test", "flags": [], "sha256": "a" * 64} for p in profiles}
     tools["kova"]["runtime_archives"] = {"runtime.a": "b" * 64}
-    host = dict(
-        os="test",
-        arch="test",
-        cpu="test",
-        affinity=[0, 1],
-        logical_cpus=2,
-        physical_cpus=2,
-        memory_bytes=1024,
-        fd_limit=1024,
-        address_space_limit=-1,
-        rss_method="test",
-    )
-    return dict(
-        suite="vt_scale",
-        schema_version=1,
-        revision="1" * 40,
-        dirty=False,
-        tools=tools,
-        plan=plan,
-        host=host,
-        cases=[dict(workload="S1", configuration=cfg, results=rows)],
-    )
+    host = {
+        "os": "test",
+        "arch": "test",
+        "cpu": "test",
+        "affinity": [0, 1],
+        "logical_cpus": 2,
+        "physical_cpus": 2,
+        "memory_bytes": 1024,
+        "fd_limit": 1024,
+        "address_space_limit": -1,
+        "rss_method": "test",
+    }
+    return {
+        "suite": "vt_scale",
+        "schema_version": 1,
+        "revision": "1" * 40,
+        "dirty": False,
+        "tools": tools,
+        "plan": plan,
+        "host": host,
+        "cases": [{"workload": "S1", "configuration": cfg, "results": rows}],
+    }
 
 
 class ReportTests(unittest.TestCase):
@@ -101,7 +106,7 @@ class ReportTests(unittest.TestCase):
                 vt.validate(data)
 
     def test_raw_samples_and_teardown(self):
-        cfg = dict(requests=1, size=3)
+        cfg = {"requests": 1, "size": 3}
         r = vt.parse_round("L1", cfg, "result 123 3 6\n7\n2\n3\n", 300, 0, 0)
         self.assertEqual(
             [r["metrics"][k] for k in ("p50_ns", "p99_ns", "p999_ns")], [3, 7, 7]
@@ -134,9 +139,11 @@ class ReportTests(unittest.TestCase):
 
     def test_missing_toolchains_are_skips(self):
         cfg = fixture()["cases"][0]["configuration"]
-        report = dict(
-            plan=dict(profiles=["go", "rust"], warmups=1, rounds=6), host={}, tools={}
-        )
+        report = {
+            "plan": {"profiles": ["go", "rust"], "warmups": 1, "rounds": 6},
+            "host": {},
+            "tools": {},
+        }
         with (
             mock.patch("run.shutil.which", return_value=None),
             redirect_stderr(io.StringIO()),
@@ -158,9 +165,11 @@ class ReportTests(unittest.TestCase):
                     run.preflight("kova", w, cfg, {})
             with self.assertRaisesRegex(run.Skip, "resource_limit"):
                 run.preflight("kova", "I1", cfg, {"fd_limit": 20})
-            with mock.patch.object(run, "memory_available", return_value=0):
-                with self.assertRaisesRegex(run.Skip, "resource_limit"):
-                    run.preflight("kova", "S2", cfg, {})
+            with (
+                mock.patch.object(run, "memory_available", return_value=0),
+                self.assertRaisesRegex(run.Skip, "resource_limit"),
+            ):
+                run.preflight("kova", "S2", cfg, {})
 
     def test_matrix(self):
         args = SimpleNamespace(
@@ -219,6 +228,7 @@ class SmokeTests(unittest.TestCase):
                 ],
                 cwd=d,
                 env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"),
+                check=False,
                 capture_output=True,
                 timeout=300,
             )

@@ -2,10 +2,16 @@
 
 import argparse
 import json
+import sys
+from pathlib import Path
 from statistics import median
 
-from validate import read, validate, write
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.dont_write_bytecode = True
+
 from benchmark_discipline import ensure_unique_profiles, paired_status
+
+from validate import read, validate, write
 
 
 def compare(report):
@@ -14,7 +20,7 @@ def compare(report):
     rows = []
     for case in report["cases"]:
         a, b = (case["results"][p] for p in (left, right))
-        row = dict(workload=case["workload"], configuration=case["configuration"])
+        row = {"workload": case["workload"], "configuration": case["configuration"]}
         rows.append(row)
         if any(side["status"] != "ok" for side in (a, b)):
             row.update(paired_status(0))
@@ -42,8 +48,8 @@ def compare(report):
                 if x["metrics"][metric] > 0
             ]
             if len(ratios) == len(pairs):
-                row[metric] = dict(right_over_left=ratios, median=median(ratios))
-    return dict(left=left, right=right, cases=rows)
+                row[metric] = {"right_over_left": ratios, "median": median(ratios)}
+    return {"left": left, "right": right, "cases": rows}
 
 
 if __name__ == "__main__":

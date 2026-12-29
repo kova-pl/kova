@@ -1,11 +1,14 @@
 """Loopback load generator. One outstanding exchange per persistent stream."""
+
 import asyncio
 import sys
 from time import perf_counter_ns
 
 FRAME = (32).to_bytes(4, "big")
-POST = (b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n"
-        b"Connection: keep-alive\r\n\r\n")
+POST = (
+    b"POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n"
+    b"Connection: keep-alive\r\n\r\n"
+)
 
 
 async def exchange(pair, token, http):
@@ -16,8 +19,10 @@ async def exchange(pair, token, http):
     await writer.drain()
     if http:
         headers = (await reader.readuntil(b"\r\n\r\n")).lower().split(b"\r\n")
-        if (headers[0].split()[:2] != [b"http/1.1", b"200"] or
-                b"content-length: 32" not in headers):
+        if (
+            headers[0].split()[:2] != [b"http/1.1", b"200"]
+            or b"content-length: 32" not in headers
+        ):
             raise ValueError(f"bad response headers {headers!r}")
     elif await reader.readexactly(4) != FRAME:
         raise ValueError("bad frame length")
@@ -55,7 +60,9 @@ async def measure(case, port, count, requests):
     finally:
         for _, writer in pairs:
             writer.close()
-        await asyncio.gather(*(writer.wait_closed() for _, writer in pairs), return_exceptions=True)
+        await asyncio.gather(
+            *(writer.wait_closed() for _, writer in pairs), return_exceptions=True
+        )
 
 
 if __name__ == "__main__":

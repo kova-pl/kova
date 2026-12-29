@@ -23,16 +23,16 @@ from validate import HERE, parse_round, scaling, schedule, validate, write
 ROOT = HERE.parents[1]
 STD = Path(os.environ.get("KOVA_STD_DIR", ROOT / "std")).resolve()
 BIN = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
-SOURCES = dict(
-    S1="spawn_join",
-    S2="spawn_join",
-    L1="ping_pong",
-    W1="work_stealing",
-    M1="mail_contention",
-    M2="cross_core",
-    I1="tcp_echo",
-    I2="http_echo",
-)
+SOURCES = {
+    "S1": "spawn_join",
+    "S2": "spawn_join",
+    "L1": "ping_pong",
+    "W1": "work_stealing",
+    "M1": "mail_contention",
+    "M2": "cross_core",
+    "I1": "tcp_echo",
+    "I2": "http_echo",
+}
 FEATURES = {
     "T1": "rt_sched_tpc.c",
     "E1": "rt_sched_policy.c",
@@ -117,18 +117,18 @@ def host():
         )
         memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         affinity = sorted(os.sched_getaffinity(0))
-    return dict(
-        os=platform.platform(),
-        arch=platform.machine(),
-        cpu=cpu,
-        logical_cpus=os.cpu_count(),
-        physical_cpus=physical,
-        affinity=affinity,
-        memory_bytes=memory,
-        address_space_limit=resource.getrlimit(resource.RLIMIT_AS)[0],
-        fd_limit=resource.getrlimit(resource.RLIMIT_NOFILE)[0],
-        rss_method="wait4 child ru_maxrss " + ("bytes" if MAC else "KiB x 1024"),
-    )
+    return {
+        "os": platform.platform(),
+        "arch": platform.machine(),
+        "cpu": cpu,
+        "logical_cpus": os.cpu_count(),
+        "physical_cpus": physical,
+        "affinity": affinity,
+        "memory_bytes": memory,
+        "address_space_limit": resource.getrlimit(resource.RLIMIT_AS)[0],
+        "fd_limit": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+        "rss_method": "wait4 child ru_maxrss " + ("bytes" if MAC else "KiB x 1024"),
+    }
 
 
 def require(name):
@@ -139,9 +139,12 @@ def require(name):
 
 
 def tool(path, flags, *args):
-    return dict(
-        path=str(path), version=output(path, *args), sha256=digest(path), flags=flags
-    )
+    return {
+        "path": str(path),
+        "version": output(path, *args),
+        "sha256": digest(path),
+        "flags": flags,
+    }
 
 
 def identify(profile):
@@ -228,7 +231,7 @@ def build(profile, workload, cfg, tools, work):
             "-o",
             binary,
         ]
-    proc = sp.run(cmd, cwd=work, env=env, capture_output=True, timeout=300)
+    proc = sp.run(cmd, check=False, cwd=work, env=env, capture_output=True, timeout=300)
     if proc.returncode:
         binary.unlink(missing_ok=True)
         raise RuntimeError(
@@ -282,7 +285,7 @@ def measure(binary, w, cfg, pos):
                     str(n),
                     str(cfg["requests"]),
                 ]
-                client = sp.run(load, stdout=out, stderr=err, timeout=220)
+                client = sp.run(load, check=False, stdout=out, stderr=err, timeout=220)
                 if client.returncode:
                     raise RuntimeError(f"loadgen exited {client.returncode}")
             _, status, usage = os.wait4(child.pid, 0)
@@ -360,17 +363,17 @@ def configurations(args):
                 continue
             yield (
                 w,
-                dict(
-                    size=n,
-                    workers=k,
-                    producers=p,
-                    shards=k if mode == "tpc" else 0,
-                    mode=mode,
-                    policy=policy,
-                    channel_capacity=int(w == "L1"),
-                    payload_bytes=32 if w in ECHO else 0,
-                    requests=args.requests if w in ECHO else 1,
-                ),
+                {
+                    "size": n,
+                    "workers": k,
+                    "producers": p,
+                    "shards": k if mode == "tpc" else 0,
+                    "mode": mode,
+                    "policy": policy,
+                    "channel_capacity": int(w == "L1"),
+                    "payload_bytes": 32 if w in ECHO else 0,
+                    "requests": args.requests if w in ECHO else 1,
+                },
             )
 
 
@@ -422,7 +425,7 @@ def run_case(report, work, w, cfg):
     results = {}
     binaries = {}
     for profile in plan["profiles"]:
-        row = results[profile] = dict(status="ok", raw_rounds=[])
+        row = results[profile] = {"status": "ok", "raw_rounds": []}
         try:
             preflight(profile, w, cfg, report["host"])
             if profile not in report["tools"]:
@@ -469,7 +472,7 @@ def run_case(report, work, w, cfg):
             file=sys.stderr,
             flush=True,
         )
-    return dict(workload=w, configuration=cfg, results=results)
+    return {"workload": w, "configuration": cfg, "results": results}
 
 
 def timeout_error(*_):
@@ -477,22 +480,22 @@ def timeout_error(*_):
 
 
 def run(args):
-    plan = dict(
-        preset=args.preset,
-        warmups=args.warmups,
-        rounds=args.rounds,
-        profiles=args.profiles,
-    )
-    report = dict(
-        schema_version=1,
-        suite="vt_scale",
-        revision=git(ROOT, "rev-parse", "HEAD"),
-        dirty=bool(git(ROOT, "status", "--porcelain")),
-        host=host(),
-        plan=plan,
-        tools={},
-        cases=[],
-    )
+    plan = {
+        "preset": args.preset,
+        "warmups": args.warmups,
+        "rounds": args.rounds,
+        "profiles": args.profiles,
+    }
+    report = {
+        "schema_version": 1,
+        "suite": "vt_scale",
+        "revision": git(ROOT, "rev-parse", "HEAD"),
+        "dirty": bool(git(ROOT, "status", "--porcelain")),
+        "host": host(),
+        "plan": plan,
+        "tools": {},
+        "cases": [],
+    }
     previous = signal.signal(signal.SIGALRM, timeout_error)
     try:
         with tempfile.TemporaryDirectory(prefix="vt-scale-") as scratch:

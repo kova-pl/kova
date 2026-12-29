@@ -117,14 +117,14 @@ def verification(workload, submitted, completed, checksum):
     check(completed == submitted, f"{workload}: incomplete {completed}/{submitted}")
     check(checksum == expected(workload, submitted), f"{workload}: checksum {checksum}")
     digest = verify_stdout_sha256(f"{completed} {checksum}\n")
-    return dict(
-        submitted=submitted,
-        completed=completed,
-        checksum=checksum,
-        valid=True,
-        failures=0,
-        sha256=digest,
-    )
+    return {
+        "submitted": submitted,
+        "completed": completed,
+        "checksum": checksum,
+        "valid": True,
+        "failures": 0,
+        "sha256": digest,
+    }
 
 
 def metrics(workload, n, elapsed, rss, cpu, extra, samples):
@@ -168,12 +168,12 @@ def parse_round(workload, cfg, stdout, rss, cpu, position):
     elapsed, completed, checksum, *extra = map(int, lines[0].split()[1:])
     n = cfg["size"] * cfg["requests"]
     samples = list(map(int, lines[1:]))
-    return dict(
-        position=position,
-        latencies_ns=samples,
-        verification=verification(workload, n, completed, checksum),
-        metrics=metrics(workload, n, elapsed, rss, cpu, extra, samples),
-    )
+    return {
+        "position": position,
+        "latencies_ns": samples,
+        "verification": verification(workload, n, completed, checksum),
+        "metrics": metrics(workload, n, elapsed, rss, cpu, extra, samples),
+    }
 
 
 def scaling(cases, assign=False):
