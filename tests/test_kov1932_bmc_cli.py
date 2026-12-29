@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -23,6 +24,31 @@ class CliTests(unittest.TestCase):
         self.assertFalse(report["proved"])
         self.assertEqual(report["ok"], code == 0)
         return report
+
+    def test_helper_wire_format(self):
+        helper = ROOT / "tools/fv_verify/bmc_cli.py"
+        run = subprocess.run([sys.executable, "-B", helper, KOVA, "--json"],
+                             env=dict(os.environ, PYTHONIOENCODING="utf-16"),
+                             capture_output=True, timeout=240)
+        self.assertEqual(run.returncode, 2)
+        self.assertNotIn(b"\r", run.stdout)
+        body, marker = run.stdout.decode("utf-8").splitlines(keepends=True)
+        self.assertEqual(json.loads(body)["status"], "invalid_arguments")
+        self.assertEqual(marker, "KOVA_BMC_END_2\n")
+
+    def test_native_marker_newlines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "tools/fv_verify/bmc_cli.py"
+            helper.parent.mkdir(parents=True)
+            for newline in (b"\n", b"\r\n"):
+                payload = b"body" + newline + b"KOVA_BMC_END_10" + newline
+                helper.write_text(f"import sys\nsys.stdout.buffer.write({payload!r})\nsys.exit(10)\n",
+                                  encoding="utf-8")
+                run = subprocess.run([KOVA, "verify", "--backend=z3-bmc", "--depth=0", MODEL],
+                                     env=dict(os.environ, KOVA_SOURCE_ROOT=tmp),
+                                     capture_output=True, timeout=240)
+                self.assertEqual(run.returncode, 10, run.stderr)
+                self.assertEqual(run.stdout.splitlines(), [b"body"])
 
     def test_errors(self):
         for args in ([], ["--depth=-1"], ["--depth=1.0"], ["--depth=1", "--emit-facts", "x"],

@@ -169,4 +169,5 @@ def main(compiler, args):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     raise SystemExit(main(sys.argv[1], sys.argv[2:]))
