@@ -1,11 +1,51 @@
 //! @verify via kova verify std/collections/ring_core.kova
 package std.collections.ring_core
 
+// Erased views of the actual scalar metadata used by Deque and RingBuf.
+// The zero-capacity representation is canonical. No allocated slots exist.
+@ghost
+@spec
+@pure
+@no_alloc
+@no_suspend
+pub fn len_spec(length: i64) -> i64 { return length }
+
+@ghost
+@spec
+@pure
+@no_alloc
+@no_suspend
+pub fn cap_spec(cap: i64) -> i64 { return cap }
+
+@ghost
+@spec
+@pure
+@no_alloc
+@no_suspend
+pub fn inv_spec(head: i64, length: i64, cap: i64) -> bool {
+    return len_spec(length) >= 0 && length <= cap_spec(cap) &&
+        head >= 0 && (head < cap || (cap == 0 && head == 0))
+}
+
+/// Map a logical slot to its physical position. Invalid positions have
+/// no storage. Subtract before adding so even a maximum-size ring is safe.
+@ghost
+@spec
+@pure
+@no_alloc
+@no_suspend
+pub fn at_spec(head: i64, index: i64, cap: i64) -> i64 {
+    if head < 0 || head >= cap || index < 0 || index >= cap { return -1 }
+    let gap = cap - index
+    return if head >= gap { head - gap } else { head + index }
+}
+
 @inline(always)
 @pure
 @no_alloc
 @no_suspend
 @requires(cap > 0 && head >= 0 && head < cap && index >= 0 && index < cap)
+@ensures(result == at_spec(head, index, cap))
 @ensures(result >= 0 && result < cap)
 @ensures(index >= cap - head || result == head + index)
 @ensures(index < cap - head || result == index - (cap - head))
@@ -46,6 +86,7 @@ pub fn retreat(head: i64, cap: i64) -> i64 {
 @requires(length >= 0 && length < cap)
 @ensures(result > length && result <= cap)
 @ensures(result == length + 1)
+@ensures(inv_spec(0, result, cap))
 pub fn pushed(length: i64, cap: i64) -> i64 {
     return length + 1
 }
@@ -70,4 +111,45 @@ pub fn popped(length: i64) -> i64 {
 @ensures(result == cap - length)
 pub fn remaining(length: i64, cap: i64) -> i64 {
     return cap - length
+}
+
+// Deque.pop_front canonicalizes the head after removing the final item.
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+@requires(inv_spec(head, length, cap) && length > 0)
+@ensures(inv_spec(result, length - 1, cap))
+@ensures(length != 1 || result == 0)
+@ensures(length == 1 || result == at_spec(head, 1, cap))
+pub fn popped_head(head: i64, length: i64, cap: i64) -> i64 {
+    if length == 1 { return 0 }
+    return advance(head, cap)
+}
+
+// Prove order for an arbitrary surviving logical index using the
+// production operations on both sides of the transition.
+@ghost
+@requires(inv_spec(head, length, cap) && length > 1 && index >= 0 && index < length - 1)
+@ensures(result == physical(head, index + 1, cap))
+pub fn pop_preserves_order(head: i64, length: i64, cap: i64, index: i64) -> i64 {
+    return physical(popped_head(head, length, cap), index, cap)
+}
+
+// Appending at the old length cannot overwrite any live slot.
+@ghost
+@requires(inv_spec(head, length, cap) && length < cap && index >= 0 && index < length)
+@ensures(result != physical(head, index, cap))
+pub fn push_preserves_prefix(head: i64, length: i64, cap: i64, index: i64) -> i64 {
+    return physical(head, length, cap)
+}
+
+@test("wrapped insertion and last removal")
+fn ring_boundary_test() {
+    assert_eq(physical(4, 2, 5), 1)
+    assert_eq(pushed(4, 5), 5)
+    assert_eq(popped_head(4, 2, 5), 0)
+    assert_eq(popped_head(2, 1, 5), 0)
+    assert_eq(popped(1), 0)
+    assert_eq(remaining(0, 0), 0)
 }
