@@ -53,12 +53,12 @@ def words(x):
     return z.Extract(127, 64, x), z.Extract(63, 0, x)
 
 
-def win64(rel, x, y, signed, signed_low=False):
+def win64(rel, x, y, signed):
     # win64_body.kova: compare_cond(op, x.signed), then compare_cond(op, false).
     a, b = words(x)
     c, d = words(y)
     high = (REL if signed else UNSIGNED)[rel](a, c)
-    low = (REL if signed_low else UNSIGNED)[rel](b, d)
+    low = UNSIGNED[rel](b, d)
     return z.If(a == c, low, high)
 
 

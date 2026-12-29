@@ -3,7 +3,6 @@
 import os
 from pathlib import Path
 import platform
-import subprocess
 import tempfile
 
 import z3 as z
@@ -102,12 +101,4 @@ def run(backend, source, cases):
         work = Path(tmp)
         exe = work / ("probe.exe" if os.name == "nt" else "probe")
         harness.build(work, source, exe, f"--backend={backend}")
-        log = work / "run.log"
-        with log.open("wb") as stream:
-            result = subprocess.run([exe], cwd=work, stdout=stream, stderr=subprocess.STDOUT,
-                                    timeout=270)
-        code = result.returncode
-        if code:
-            failed = cases[code - 1] if 0 < code <= len(cases) else "abnormal termination"
-            raise AssertionError(f"{backend} exit {code}: {failed}\n" + harness.read(log)[-2000:])
-        return code
+        harness.run(work, exe, cases)

@@ -15,6 +15,10 @@ def read(path):
 
 
 def build(work, source, output, *flags):
+    compile_source(work, source, "build", *flags, "-o", output)
+
+
+def compile_source(work, source, command, *flags):
     compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
     src = work / "probe.kova"
     src.write_text(source, encoding="utf-8", newline="\n")
@@ -22,7 +26,7 @@ def build(work, source, output, *flags):
     direct = "--backend=direct" in flags
     env["KOVA_DEBUG_BACKEND"] = "direct-strict" if direct else ""
     env["KOVA_DIRECT_TRACE"] = "1" if direct else "0"
-    cmd = [compiler, "build", *flags, "--global-cache-dir", work / "cache", src, "-o", output]
+    cmd = [compiler, command, *flags, "--global-cache-dir", work / "cache", src]
     log = work / "build.log"
     with log.open("wb") as stream:
         result = subprocess.run(cmd, cwd=work, env=env, timeout=270,
@@ -40,3 +44,14 @@ def emit(source):
         output = Path(tmp) / "probe.ll"
         build(Path(tmp), source, output, "--backend=llvm", "--emit-llvm", "--verify-llvm")
         return read(output)
+
+
+def run(work, exe, cases=()):
+    log = work / "run.log"
+    with log.open("wb") as stream:
+        result = subprocess.run([exe], cwd=work, stdout=stream, stderr=subprocess.STDOUT,
+                                timeout=270)
+    code = result.returncode
+    if code:
+        failed = cases[code - 1] if 0 < code <= len(cases) else "abnormal termination"
+        raise AssertionError(f"{exe.name} exit {code}: {failed}\n" + read(log)[-2000:])

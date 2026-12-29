@@ -5,7 +5,7 @@ import unittest
 
 import z3 as z
 
-from . import contracts, harness, llvm, numeric, vectors
+from . import contracts, harness, llvm, numeric, vectors, win64
 
 
 class MutantChecks(unittest.TestCase):
@@ -47,13 +47,6 @@ class NumericTests(MutantChecks):
                     with self.subTest(name=name, arch=backend.__name__):
                         actual = backend(rel, *args, ty == "i128")
                         llvm.prove(name, actual != expected)
-
-    def test_signed_low_mutant(self):
-        x, y = z.BitVecs("x y", 128)
-        mutant = numeric.win64("lt", x, y, True, signed_low=True)
-        model = self.witness(llvm.prove, "signed low", mutant != (x < y))
-        self.assertEqual(model["x"] >> 64, model["y"] >> 64)
-        self.assertEqual(((model["x"] ^ model["y"]) >> 63) & 1, 1)
 
     def test_numeric_ir_mutants(self):
         edits = {
@@ -133,4 +126,30 @@ class BackendTests(unittest.TestCase):
         source, cases = vectors.program()
         for backend in ("llvm", "direct"):
             with self.subTest(backend=backend):
-                self.assertEqual(vectors.run(backend, source, cases), 0)
+                vectors.run(backend, source, cases)
+
+
+class Win64Tests(MutantChecks):
+    @classmethod
+    def setUpClass(cls):
+        cls.code = win64.object_code()
+
+    def test_coff_comparisons(self):
+        self.assertEqual(len(self.code), 12)
+        x, y = z.BitVecs("x y", 128)
+        for ty, ops in (("i128", numeric.REL), ("u128", numeric.UNSIGNED)):
+            for rel, fn in ops.items():
+                name = f"{ty}_{rel}"
+                with self.subTest(name=name):
+                    actual = win64.lift(self.code[name], x, y)
+                    llvm.prove(name, actual != fn(x, y))
+
+    def test_signed_low_mutant(self):
+        x, y = z.BitVecs("x y", 128)
+        code = self.code["i128_lt"]
+        # SETB (unsigned) -> SETL (signed) in the low-word arm.
+        self.assertEqual(code.count(bytes.fromhex("0f 92 c0")), 1)
+        mutant = win64.lift(code.replace(bytes.fromhex("0f 92 c0"), bytes.fromhex("0f 9c c0")), x, y)
+        model = self.witness(llvm.prove, "signed low", mutant != (x < y))
+        self.assertEqual(model["x"] >> 64, model["y"] >> 64)
+        self.assertEqual(((model["x"] ^ model["y"]) >> 63) & 1, 1)
