@@ -2736,24 +2736,20 @@ static void test_end_to_end_parity(char* compiler, char* fixture) {
     free(expected_stdout);
 }
 
-/* Erased callables carry no Send proof. The indirect-call execution case
- * below creates them in the child, while this checks the transfer boundary. */
+/* A local alias of a named function can retain its Send proof. Pass an
+ * erased parameter to isolate the Send check from suspension diagnostics. */
 static void test_erased_capture_rejected(char* compiler) {
     const temp_source source = write_temp_source("capture-indirect",
         "package capture_indirect\n"
         "import std.task.{TaskMgr}\n"
-        "fn plus_one(value: i64) -> i64 { return value + 1 }\n"
-        "fn main() -> i64 {\n"
-        "    let mgr = TaskMgr.isolated(1, 4)\n"
-        "    defer mgr.destroy()\n"
-        "    let callback: fn(i64) -> i64 = plus_one\n"
+        "pub fn launch(mgr: TaskMgr, callback: @no_suspend fn(i64) -> i64) {\n"
         "    assert(mgr.spawn(move || { assert_eq(callback(41), 42) }).is_ok())\n"
-        "    return 0\n"
-        "}\n");
+        "}\n"
+        "fn main() {}\n");
     char* const args[] = {compiler, "check", source.path, NULL};
     process_result result = run_process(args);
     remove_temp_source(source);
-    require(result.status == 1 && strstr(result.err, "E0905") && strstr(result.err, "Send"),
+    require(result.status == 1 && strstr(result.err, "E0945") && strstr(result.err, "Send"),
             "expected Send diagnostic for erased capture:\n%s%s", result.out, result.err);
     free_process_result(result);
 }
@@ -2826,7 +2822,7 @@ static void test_conservative_fallback(char* compiler) {
             "package fallback_err\n"
             "import std.task.{TaskMgr, SpawnErr}\n"
             "import std.time.{Deadline}\n"
-            "import std.err.{ErrorManager, ServiceErrMgr, isolate}\n"
+            "import std.err.{ErrorManager, ServiceErrMgr, TrapDecision, isolate}\n"
             "extern \"C\" fn keel_sl_stats_spawned() -> i64\n"
             "fn main() -> i64 {\n"
             "    let mgr = TaskMgr.isolated(1, 4)\n"
@@ -2834,9 +2830,11 @@ static void test_conservative_fallback(char* compiler) {
             "    mgr.spawn(move || {\n"
             "        let err_mgr = ServiceErrMgr.create()\n"
             "        defer err_mgr.destroy()\n"
-            "        let boundary: dyn ErrorManager = err_mgr\n"
-            "        with (err: boundary) {\n"
-            "            assert(isolate(|| -> void { assert_msg(false, \"handled\") }).is_err())\n"
+            "        let result = isolate(|| -> void { assert_msg(false, \"handled\") })\n"
+            "        let Err(info) = result else { assert(false); return }\n"
+            "        match err_mgr.decide(info, false) {\n"
+            "            TrapDecision.IsolateTask => {},\n"
+            "            _ => { assert(false) },\n"
             "        }\n"
             "        assert_eq(err_mgr.trap_count(), 1)\n"
             "        assert_eq(err_mgr.last_trap() == \"handled\", true)\n"
@@ -2851,10 +2849,15 @@ static void test_conservative_fallback(char* compiler) {
             "fallback-blocking",
             "fallback blocking ok",
             "package fallback_blocking\n"
-            "import std.task.{TaskMgr, SpawnErr}\n"
+            "import std.task.{TaskMgr, TaskManager, SpawnErr}\n"
             "import std.time.{Deadline}\n"
             "import std.sync.{Mutex}\n"
             "extern \"C\" fn keel_sl_stats_spawned() -> i64\n"
+            "fn keel_vthread_entry(entry: i64, value: i64) {\n"
+            "    let mutex = Mutex[i64].create(value)\n"
+            "    defer mutex.destroy()\n"
+            "    mutex.with_lock(|n: i64| { assert_eq(n, 7) })\n"
+            "}\n"
             "fn main() -> i64 {\n"
             "    let mgr = TaskMgr.isolated(1, 4)\n"
             "    defer mgr.destroy()\n"
@@ -2863,8 +2866,11 @@ static void test_conservative_fallback(char* compiler) {
             "    mgr.spawn(move || {\n"
             "        mutex.with_lock(|value: i64| { assert_eq(value, 7) })\n"
             "    }) catch { assert_eq(0, 1) }\n"
-            "    assert_eq(if mgr.join(Deadline.none()) { 1 } else { 0 }, 1)\n"
-            "    assert_eq(unsafe { keel_sl_stats_spawned() } >= 1, true)\n"
+            "    assert(mgr.join(Deadline.none()))\n"
+            "    assert_eq(unsafe { keel_sl_stats_spawned() }, 0)\n"
+            "    mgr.spawn_entry(0, 7) catch { assert_eq(0, 1) }\n"
+            "    assert(mgr.join(Deadline.none()))\n"
+            "    assert_eq(unsafe { keel_sl_stats_spawned() }, 1)\n"
             "    eprintln(\"fallback blocking ok\")\n"
             "    return 0\n"
             "}\n",
@@ -2876,12 +2882,25 @@ static void test_conservative_fallback(char* compiler) {
         char* const args[] = {compiler, "run", "-O3", "--coro-mode=auto", source.path, NULL};
         const process_result result = run_process(args);
         remove_temp_source(source);
-        require(result.status == 0, "%s must stay on the stackful fallback cleanly:\n%s",
+        require(result.status == 0, "%s failed in auto mode:\n%s",
                 cases[i].stem, result.err);
         require(strstr(result.err, cases[i].marker) != NULL,
                 "%s did not run to completion", cases[i].stem);
         free_process_result(result);
     }
+}
+
+static const char* ir_definition(const char* ir, const char* symbol, size_t length) {
+    const char* line = ir;
+    while ((line = strstr(line, "define ")) != NULL) {
+        const char* end = strchr(line, '\n');
+        if (!end) break;
+        const char* name = memchr(line, '@', (size_t)(end - line));
+        if (name && (size_t)(end - name) > length && name[length] == '(' &&
+            memcmp(name, symbol, length) == 0) return line;
+        line = end + 1;
+    }
+    return NULL;
 }
 
 static void test_nested_child_cleanup_ir(char* compiler) {
@@ -2918,13 +2937,24 @@ static void test_nested_child_cleanup_ir(char* compiler) {
     remove_temp_source(source);
     require(result.status == 0, "nested cleanup IR emission failed:\n%s", result.err);
 
-    const char* destroy = strstr(result.out, "@\"kova_fn_parent$sl_destroy\"(");
+    static const char parent[] = "@\"kova_fn_nested_cleanup__parent$sl_destroy\"";
+    const char* destroy = ir_definition(result.out, parent, sizeof(parent) - 1);
     require(destroy != NULL, "parent destruction function is missing");
-    char* function_end = strstr(destroy, "\n}");
-    require(function_end != NULL, "nested child cleanup function is truncated");
-    *function_end = '\0';
-    const char* free_call = strstr(destroy, "@keel_task_frame_free");
-    require(free_call != NULL,
+    const char* end = strstr(destroy, "\n}");
+    require(end != NULL, "nested child cleanup function is truncated");
+    const char* free_call = strstr(destroy, "@keel_task_frame_free(");
+    if (!free_call || free_call >= end) {
+        // LLVM can fold identical destructors into a single shared body at -O3.
+        const char* call = strstr(destroy, "tail call ");
+        const char* target = call && call < end ? strchr(call, '@') : NULL;
+        const char* args = target ? strchr(target, '(') : NULL;
+        require(args && args < end, "parent destructor has no release or forwarding call");
+        destroy = ir_definition(result.out, target, (size_t)(args - target));
+        require(destroy != NULL, "shared destruction function is missing");
+        end = strstr(destroy, "\n}");
+        free_call = strstr(destroy, "@keel_task_frame_free(");
+    }
+    require(end && free_call && free_call < end,
             "destroying a suspended parent frame must release its M23 arena frame");
     free_process_result(result);
 }

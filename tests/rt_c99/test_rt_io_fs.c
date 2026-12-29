@@ -272,7 +272,8 @@ static void test_socket_reactor(size_t workers) {
                      (const char*)&receive_buffer, sizeof(receive_buffer)) == 0);
 #endif
     const int socket_buffer = 16 * 1024; CHECK(setsockopt((test_socket_t)state.client, SOL_SOCKET, SO_SNDBUF, (const char*)&socket_buffer, sizeof(socket_buffer)) == 0);
-    CHECK(ws_spawned(sched, tcp_write_transfer, &state) && signal_take(&state.sending, 2 * SECOND_NS)); CHECK(ws_spawned(sched, tcp_read_transfer, &state));
+    CHECK(ws_spawned(sched, tcp_write_transfer, &state) && signal_take(&state.sending, 2 * SECOND_NS));
+    CHECK(ws_spawned(sched, tcp_read_transfer, &state));
     CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
 #if !defined(_WIN32)
     // Force a short send, then close with unread data while the retry is parked.
@@ -359,23 +360,6 @@ static void test_reactor_deadlines_and_cancel(void) {
     read_wait_t timer = make_read_wait(reactor, -1, NULL); keel_os_thread_t sleeper = start_thread(wait_for_reactor_shutdown, &timer); CHECK(signal_take(&timer.parking, 2 * SECOND_NS));
     keel_reactor_destroy(reactor); keel_os_thread_join(sleeper); CHECK(timer.result == KEEL_IO_CLOSED);
 }
-static void test_reactor_watch_rehash_stress(void) {
-    enum { watch_count = 160 };
-    struct watch {
-        io_pair_t pair; read_wait_t wait;
-    } watches[watch_count]; keel_reactor_t* reactor = keel_reactor_create(); CHECK(reactor); keel_ws_sched_t* sched = keel_ws_sched_create(4, 0); CHECK(sched);
-    for (size_t i = 0; i < watch_count; ++i) {
-        struct watch* watch = &watches[i]; watch->pair = make_io_pair(); watch->wait = make_read_wait(reactor, watch->pair.reader, NULL); CHECK(ws_spawned(sched, wait_for_read, &watch->wait));
-    }
-    for (size_t i = 0; i < watch_count; ++i) CHECK(signal_take(&watches[i].wait.parking, 2 * SECOND_NS));
-    for (size_t i = 0; i < watch_count; ++i) write_payload(watches[i].pair.writer, reactor_payload);
-    CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
-    for (size_t i = 0; i < watch_count; ++i) {
-        struct watch* watch = &watches[i]; CHECK(signal_take(&watch->wait.done, 0) && watch->wait.result == KEEL_IO_OK);
-        CHECK(close_watched_fd(reactor, watch->pair.reader) && close_watched_fd(reactor, watch->pair.writer));
-    }
-    keel_ws_sched_destroy(sched); keel_reactor_destroy(reactor);
-}
 typedef struct { _Atomic int calls; keel_io_err_t result; uint64_t completed_at; test_signal_t done; } async_watch_t;
 static bool watch_finished(async_watch_t* watch, keel_io_err_t expected) {
     return signal_take(&watch->done, 2 * SECOND_NS) && watch->result == expected && atomic_load(&watch->calls) == 1;
@@ -383,6 +367,29 @@ static bool watch_finished(async_watch_t* watch, keel_io_err_t expected) {
 static void async_watch_cb(void* ctx, keel_io_err_t status) {
     async_watch_t* watch = ctx; watch->completed_at = keel_monotonic_now_ns(); watch->result = status;
     atomic_fetch_add_explicit(&watch->calls, 1, memory_order_relaxed); signal_post(&watch->done);
+}
+static void test_reactor_watch_rehash_stress(void) {
+    enum { watch_count = 160 };
+    struct watch {
+        io_pair_t pair;
+        async_watch_t ready;
+    } watches[watch_count] = {0};
+    keel_reactor_t* reactor = keel_reactor_create(); CHECK(reactor);
+    // Keep every watch live through rehash without nesting blocking readers.
+    for (size_t i = 0; i < watch_count; ++i) {
+        struct watch* watch = &watches[i];
+        watch->pair = make_io_pair();
+        CHECK(keel_reactor_watch_fd_async(reactor, watch->pair.reader, KEEL_REACTOR_READ,
+                                          deadline_after(4), async_watch_cb, &watch->ready) == KEEL_IO_OK);
+    }
+    for (size_t i = 0; i < watch_count; ++i) write_payload(watches[i].pair.writer, reactor_payload);
+    for (size_t i = 0; i < watch_count; ++i) {
+        struct watch* watch = &watches[i];
+        CHECK(watch_finished(&watch->ready, KEEL_IO_OK));
+        read_payload(watch->pair.reader);
+        CHECK(close_watched_fd(reactor, watch->pair.reader) && close_watched_fd(reactor, watch->pair.writer));
+    }
+    keel_reactor_destroy(reactor);
 }
 typedef struct {
     keel_reactor_t* reactor;
@@ -509,18 +516,11 @@ static void close_raw_pair(io_pair_t pair) {
 typedef struct {
     keel_reactor_t* reactor;
     test_barrier_t* barrier;
-    test_signal_t destroying;
-    _Atomic bool destroyed;
 } async_destroy_t;
 static void destroy_reactor_thread(void* arg) {
     async_destroy_t* state = arg;
-    if (state->barrier) {
-        barrier_wait(state->barrier, 2);
-    } else {
-        signal_post(&state->destroying);
-    }
+    barrier_wait(state->barrier, 2);
     keel_reactor_destroy(state->reactor);
-    atomic_store_explicit(&state->destroyed, true, memory_order_release);
 }
 static void test_reactor_async_handle_destroy_release_stress(void) {
     for (unsigned round = 0; round < 16; ++round) {
@@ -547,14 +547,11 @@ static void test_reactor_async_handle_destroy_release_stress(void) {
         CHECK(keel_reactor_watch_fd_async(reactor, pair.reader, KEEL_REACTOR_READ, 0,
                                           async_watch_cb, &watch_w) == KEEL_IO_OK);
 
-        async_destroy_t destroy_state = {.reactor = reactor, .barrier = NULL};
-        keel_os_thread_t destroyer = start_thread(destroy_reactor_thread, &destroy_state);
-        CHECK(signal_take(&destroy_state.destroying, 2 * SECOND_NS));
-
+        // Published results belong to the handles and outlive the driver.
+        keel_reactor_destroy(reactor);
         CHECK(watch_finished(&sleep_w, KEEL_IO_CLOSED));
         CHECK(watch_finished(&fd_w, KEEL_IO_CLOSED));
         CHECK(watch_finished(&watch_w, KEEL_IO_CLOSED));
-        CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
 
         keel_io_err_t sleep_polled = KEEL_IO_OTHER;
         int32_t fd_polled = KEEL_IO_OTHER;
@@ -563,17 +560,13 @@ static void test_reactor_async_handle_destroy_release_stress(void) {
 
         if ((round & 1u) == 0) {
             keel_reactor_timer_release(h_sleep);
-            CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
             keel_reactor_wait_fd_release(h_fd);
         } else {
             keel_reactor_wait_fd_release(h_fd);
-            CHECK(!atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
             keel_reactor_timer_release(h_sleep);
         }
 
-        keel_os_thread_join(destroyer);
-        CHECK(atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
-        CHECK(atomic_load(&watch_w.calls) == 1);
+        CHECK(atomic_load(&sleep_w.calls) == 1 && atomic_load(&fd_w.calls) == 1);
         close_raw_pair(pair);
     }
 
@@ -629,7 +622,6 @@ static void test_reactor_async_handle_destroy_release_stress(void) {
         }
 
         keel_os_thread_join(destroyer);
-        CHECK(atomic_load_explicit(&destroy_state.destroyed, memory_order_acquire));
         CHECK(atomic_load(&sleep_w.calls) <= 1);
         CHECK(atomic_load(&fd_w.calls) <= 1);
         CHECK(atomic_load(&watch_w.calls) == 1 && watch_w.result == KEEL_IO_CLOSED);
@@ -794,10 +786,9 @@ static void single_carrier_sleep(void* arg) {
 }
 static void single_carrier_destroy_offload(void* arg) {
     offload_call_t* task = arg; CHECK(signal_take(&task->parking, 0)); keel_offload_pool_destroy(task->pool);
-    CHECK(signal_take(&task->done, 0) && task->result == KEEL_IO_OK && task->value == 42);
 }
 static void single_carrier_destroy_reactor(void* arg) {
-    read_wait_t* wait = arg; CHECK(signal_take(&wait->parking, 0)); keel_reactor_destroy(wait->reactor); CHECK(wait->result == KEEL_IO_CLOSED);
+    read_wait_t* wait = arg; CHECK(signal_take(&wait->parking, 0)); keel_reactor_destroy(wait->reactor);
 }
 static void single_carrier_watchdog(void* arg) { CHECK(signal_take(arg, 5 * SECOND_NS)); }
 static void test_single_carrier_destroy(void) {
@@ -811,6 +802,9 @@ static void test_single_carrier_destroy(void) {
         if (offload) CHECK(local_spawned(sched, heartbeat, &call.release));
         keel_os_thread_t watchdog = start_thread(single_carrier_watchdog, &destroyed); CHECK(keel_local_sched_wait_idle(sched, deadline_after(4))); signal_post(&destroyed);
         keel_os_thread_join(watchdog);
+        // The two callbacks may return in either order. Inspect their results after drain.
+        if (offload) CHECK(signal_take(&call.done, 0) && call.result == KEEL_IO_OK && call.value == 42);
+        else CHECK(sleeper.result == KEEL_IO_CLOSED);
     }
     keel_local_sched_destroy(sched);
 }

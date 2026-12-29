@@ -422,6 +422,8 @@ fn set_arm_status(status: usize, value: i32) {
     if status != 0 { write[i32](status, value) }
 }
 
+extern "C" fn kova_sl_channel_storage(op: usize, node: usize, bytes: usize) -> usize
+
 pub fn arm_channel_ex(ch: usize, value: i64, out: usize, send: bool, reserve: bool, op: usize, node: usize, status: usize) -> bool {
     if ch == 0 || op == 0 || node == 0 {
         set_arm_status(status, WAIT_CLOSED)
@@ -437,7 +439,9 @@ pub fn arm_channel_ex(ch: usize, value: i64, out: usize, send: bool, reserve: bo
         set_arm_status(status, immediate)
         return true
     }
-    let waiter = unsafe { calloc(1, builtin.size_of[ChannelArm]() as usize) }
+    let bytes = builtin.size_of[ChannelArm]() as usize
+    let embedded = unsafe { kova_sl_channel_storage(op, node, bytes) }
+    let waiter = if embedded != 0 { embedded } else { unsafe { calloc(1, bytes) } }
     if waiter == 0 {
         set_arm_status(status, WAIT_CLOSED)
         return true
@@ -452,7 +456,11 @@ pub fn arm_channel_ex(ch: usize, value: i64, out: usize, send: bool, reserve: bo
         write[usize](external + 40, 0)
         unsafe { free(arg) }
     }
-    write[WaitRetire](waiter + WAITER_RETIRE, hook)
+    let unlink: WaitRetire = |arg: usize| {
+        retire_channel(arg)
+        write[usize](node_for(arg) + 40, 0)
+    }
+    write[WaitRetire](waiter + WAITER_RETIRE, if embedded != 0 { unlink } else { hook })
     write[WaitNodeLinks](node, WaitNodeLinks { prev: 0, next: 0, queue: 0 })
     bind_node(waiter, op)
     set_arm_status(status, PENDING)

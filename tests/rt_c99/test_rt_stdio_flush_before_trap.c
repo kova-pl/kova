@@ -248,7 +248,7 @@ static void test_rethrow_flushes_stdout(void) {
 static void test_assert_eq_flushes_stdout_before_stderr(void) {
     char merged[4096];
     int code = run_child_merged_pipe(child_assert_eq_fail, merged, sizeof(merged));
-    require(code == 1, "keel_assert_eq failure should exit with 1");
+    require(code == 101, "uncaught keel_assert_eq panic should exit with 101");
     const char* out_pos = strstr(merged, "[PASS] pre-assert\nbefore assert");
     const char* err_pos = strstr(merged, "assertion failed: 1 != 2\n");
     require(out_pos != NULL, "merged pipe must contain stdout before assert failure");

@@ -1,4 +1,4 @@
-// Wait registrations owned by a caller, or by a heap frame when it can freeze.
+// Blocking registrations live until unregister and cancellation drain.
 package rt.sync.blocking
 
 import rt.atomic.{atomic_load_u8, atomic_store_u8}
@@ -36,9 +36,6 @@ pub struct WaitRequest { pub op: usize, pub limits: WaitLimits }
 pub struct WaitCancellation { pub request: usize, pub arm: usize, pub subscription: [7]usize }
 
 @repr(.c)
-struct WaitFrame { waiter: Waiter, request: WaitRequest, transfer: Transfer }
-
-@repr(.c)
 pub struct SlWaitState {
     pub waiter: Waiter,
     pub request: WaitRequest,
@@ -52,19 +49,13 @@ struct Shield { deadline: u64, depth: u32 }
 pub const WAITER_ARGS: usize = 128
 pub const WAITER_OBSERVER: usize = 152
 pub const WAITER_KIND: usize = 160
-pub const FRAME_REQUEST: usize = 168
 pub const SL_STATE_REQUEST: usize = 168
 pub const SL_STATE_CANCEL: usize = 240
 pub const SL_STATE_TRANSFER: usize = 312
 
-extern "C" fn calloc(count: usize, size: usize) -> usize
-extern "C" fn free(address: usize)
 extern "C" fn keel_task_shield_state() -> Shield
 extern "C" fn keel_task_interruptible_exec() -> usize
 pub extern "C" fn keel_task_is_canceled() -> bool
-pub extern "C" fn keel_carrier_may_freeze() -> bool
-pub extern "C" fn keel_coro_pin_freeze()
-pub extern "C" fn keel_coro_unpin_freeze()
 pub extern "C" fn keel_wait_op_init(op: usize) -> bool
 pub extern "C" fn keel_wait_op_destroy(op: usize)
 pub extern "C" fn keel_wait_op_begin_park(op: usize) -> bool
@@ -72,8 +63,6 @@ pub extern "C" fn keel_wait_op_arm_stackless(op: usize, ctx: usize) -> bool
 pub extern "C" fn keel_wait_op_finish_stackless(op: usize, timed_out: bool, canceled: bool) -> i32
 pub extern "C" fn keel_wait_op_park_resource(op: usize, deadline: u64, interruptible: bool, kind: u16, owner: usize) -> i32
 pub extern "C" fn keel_wait_op_try_complete(op: usize, status: i32, arm: usize, result: usize) -> bool
-extern "C" fn keel_carrier_acquire_wait_op(inline_op: *mut bool) -> usize
-extern "C" fn keel_carrier_release_wait_op(op: usize, inline_op: bool)
 
 pub fn limit_deadline(limits: WaitLimits, deadline: i64, arm: usize) -> WaitLimits {
     let mut updated = limits
@@ -179,53 +168,18 @@ fn run_wait(waiter: usize, request: usize, register: WaitRegister) -> i32 {
     return outcome
 }
 
-pub fn wait_blocking(waiter: usize, limits: WaitLimits, register: WaitRegister, pin_data: bool, transfer: usize) -> i32 {
-    let may_freeze = unsafe { keel_carrier_may_freeze() }
-    let pin = may_freeze && (pin_data || limits.cancel != 0 || limits.count != 0)
-    if !may_freeze || pin {
-        if pin { unsafe { keel_coro_pin_freeze() } }
-        let mut slot: [13]usize = [0; 13]
-        let op = unsafe { builtin.addr(builtin.stack_addr(slot)) }
-        let mut outcome = WAIT_CLOSED
-        if unsafe { keel_wait_op_init(op) } {
-            let mut request = WaitRequest { op: op, limits: limits }
-            outcome = run_wait(waiter, unsafe { builtin.addr(builtin.stack_addr(request)) }, register)
-            unsafe { keel_wait_op_destroy(op) }
-        }
-        if pin { unsafe { keel_coro_unpin_freeze() } }
-        return outcome
+pub fn wait_blocking(waiter: usize, limits: WaitLimits, register: WaitRegister, _pin_data: bool, _transfer: usize) -> i32 {
+    let mut slot: [13]usize = [0; 13]
+    let op = unsafe { builtin.addr(builtin.stack_addr(slot)) }
+    let mut outcome = WAIT_CLOSED
+    if unsafe { keel_wait_op_init(op) } {
+        let mut request = WaitRequest { op: op, limits: limits }
+        outcome = run_wait(waiter, unsafe { builtin.addr(builtin.stack_addr(request)) }, register)
+        unsafe { keel_wait_op_destroy(op) }
     }
-
-    let frame = unsafe { calloc(1, builtin.size_of[WaitFrame]() as usize) }
-    if frame == 0 { return WAIT_CLOSED }
-    let request = frame + FRAME_REQUEST
-    let transfer_slot = request + builtin.size_of[WaitRequest]() as usize
-    write[Waiter](frame, read[Waiter](waiter))
-    write[usize](frame + WAITER_NODE, frame + WAITER_EMBEDDED)
-    let mut destination: usize = 0
-    if transfer != 0 {
-        let mut delivery = read[Transfer](transfer)
-        destination = delivery.out
-        if destination != 0 { delivery.out = transfer_slot + 32 }
-        write[Transfer](transfer_slot, delivery)
-        write[usize](frame + WAITER_DATA, transfer_slot)
-    }
-    let mut inline_op = false
-    let op = unsafe { keel_carrier_acquire_wait_op(builtin.stack_addr(inline_op)) }
-    if op == 0 {
-        unsafe { free(frame) }
-        return WAIT_CLOSED
-    }
-    write[WaitRequest](request, WaitRequest { op: op, limits: limits })
-    let outcome = run_wait(frame, request, register)
-    if outcome == WAIT_READY && destination != 0 {
-        write[i64](destination, read[i64](transfer_slot + 32))
-    }
-    unsafe { keel_carrier_release_wait_op(op, inline_op); free(frame) }
     return outcome
 }
 
-// Apply data must stay accessible to other carriers while the caller is frozen.
 pub fn wait_resource(source: usize, owner: usize, apply: WaitApply, data: usize, cancel: usize, deadline: i64) -> i32 {
     if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
     let mut storage = empty_waiter()

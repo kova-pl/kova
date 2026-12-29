@@ -1,7 +1,7 @@
 //! Conformance suite for KOV-527:
 //! 1. Stage-1 pure-text `.def` parsing, ABI-stable Win32 DLL whitelist, and `E0927` `ntdll.dll` / UCRT rejection.
 //! 2. LLVM 23 `dllimport` IR generation (`x86_64-pc-windows-msvc`) and PE/COFF `IMPORT_OBJECT_HEADER` (`0x8664`) synthesis.
-//! 3. Win64 `CoroContextWin64` (`272B`) 32B shadow-space + TIB (`StackBase`/`StackLimit`/`DeallocationStack`) invariants,
+//! 3. Win64 exception record layout and TIB stack bounds,
 //!    overflow-safe `qpc_ticks_to_ns`, `MoveFileExW` durability flags, `SIO_AF_UNIX_GETPEERPID`, and `@no_suspend` VEH classification.
 
 package tests.conformance.rt_sys_windows
@@ -10,15 +10,16 @@ import std.collections.{Vec}
 import std.text.scan.{byte_len, starts_with}
 
 import rt.sys.windows.{
-    classify_veh_fatal_exception, eval_veh_crash_disposition, init_win64_coro_context,
+    Win64ExceptionPointers, Win64ExceptionRecordHeader,
+    classify_veh_fatal_exception, eval_veh_crash_disposition,
     qpc_ticks_to_ns,
     verify_win64_tib_bounds,
     verify_win_af_unix_peer_pid,
-    win64_coro_ctx_size_bytes,
     win_af_unix_domain, win_atomic_replace_flags, win_bcrypt_system_preferred_rng_flag,
     win_mem_commit_reserve_flags, win_mem_decommit_flag, win_mem_release_flag,
     win_sio_af_unix_getpeerpid,
 }
+import stage1.storage.vec.{DomainVec}
 import stage1.lld_win_iat.{
     append_coff_archive_magic, build_coff_short_import_member_bytes, collect_win32_def_exports,
     emit_win32_core_dllimport_llvm_ir, is_allowed_win32_iat_dll, parse_win32_def_summary,
@@ -84,7 +85,7 @@ fn verify_llvm_ir_and_coff_short_import() -> bool {
         return false
     }
 
-    let mut archive_hdr = Vec[u8].new()
+    let mut archive_hdr = DomainVec[u8].new()
     append_coff_archive_magic(mut archive_hdr)
     let hdr_len = archive_hdr.len()
     let b0 = archive_hdr.index_get(0)
@@ -98,51 +99,29 @@ fn verify_llvm_ir_and_coff_short_import() -> bool {
         "WaitOnAddress",
         "api-ms-win-core-synch-l1-2-0.dll",
     )
-    let ok = verify_coff_short_import_member_bytes(member.as_slice(), 13, 32)
-    member.drop()
-    return ok
+    defer member.drop()
+    let mut bytes = Vec[u8].with_capacity(member.len())
+    for i in 0..member.len() { bytes.push(member.index_get(i)) }
+    return verify_coff_short_import_member_bytes(bytes.as_slice(), 13, 32)
 }
 
 @pure
 @no_alloc
 @no_suspend
-fn verify_win64_coro_and_tib_invariants() -> bool {
-    if win64_coro_ctx_size_bytes() != (builtin.lossy_to[usize](272)) {
+fn verify_win64_exception_and_tib_invariants() -> bool {
+    if builtin.size_of[Win64ExceptionRecordHeader]() != 32 ||
+    builtin.size_of[Win64ExceptionPointers]() != 16 {
         return false
     }
-    let dealloc = builtin.lossy_to[usize](0x100000)
-    let limit = builtin.lossy_to[usize](0x101000)
-    let top = builtin.lossy_to[usize](0x110008)
-    let ctx = init_win64_coro_context(
-        dealloc,
-        limit,
-        top,
-        builtin.lossy_to[u64](0x401000),
-        builtin.lossy_to[u64](0x99),
-        builtin.lossy_to[u64](0x402000),
-    )
-    // aligned_top == 0x110000; initial rsp == 0x110000 - 40 == 0x10ffd8 (after retq pops 8B, rsp == 0x10ffe0, 16B aligned + 32B shadow space).
-    if ctx.tib_stack_base != (builtin.lossy_to[u64](0x110000)) ||
-    ctx.tib_stack_limit != (builtin.lossy_to[u64](limit)) ||
-    ctx.tib_dealloc_stack != (builtin.lossy_to[u64](dealloc)) {
-        return false
-    }
-    if ctx.rsp != (builtin.lossy_to[u64](0x10ffd8)) || ((ctx.rsp + (builtin.lossy_to[u64](8))) % (builtin.lossy_to[u64](16))) != (builtin.lossy_to[u64](0)) {
-        return false
-    }
-    if !verify_win64_tib_bounds(
-        builtin.lossy_to[usize](ctx.tib_dealloc_stack),
-        builtin.lossy_to[usize](ctx.tib_stack_limit),
-        builtin.lossy_to[usize](ctx.tib_stack_base),
-        builtin.lossy_to[usize](ctx.rsp),
-    ) {
-        return false
-    }
-    // Guard-page violation: rsp below StackLimit or StackLimit below DeallocationStack must fail.
-    if verify_win64_tib_bounds(dealloc, limit, builtin.lossy_to[usize](0x110000), builtin.lossy_to[usize](0x100ff8)) {
-        return false
-    }
-    return true
+    let dealloc: usize = 0x100000
+    let limit: usize = 0x101000
+    let top: usize = 0x110000
+    return verify_win64_tib_bounds(dealloc, limit, top, limit) &&
+        verify_win64_tib_bounds(dealloc, limit, top, top) &&
+        !verify_win64_tib_bounds(dealloc, limit, top, limit - 1) &&
+        !verify_win64_tib_bounds(dealloc, limit, top, top + 1) &&
+        !verify_win64_tib_bounds(limit, dealloc, top, top) &&
+        !verify_win64_tib_bounds(dealloc, limit, limit, limit)
 }
 
 @pure
@@ -212,11 +191,11 @@ fn test_llvm_23_dllimport_ir_emission_and_coff_short_import_synthesis() {
     )
 }
 
-@test("win64 coro context shadow space and tib stack bounds")
-fn test_win64_coro_context_shadow_space_and_tib_stack_bounds() {
+@test("win64 exception records and tib stack bounds")
+fn test_win64_exception_records_and_tib_stack_bounds() {
     assert_msg(
-        verify_win64_coro_and_tib_invariants(),
-        "win64 coroutine context or TIB stack-bound invariants failed",
+        verify_win64_exception_and_tib_invariants(),
+        "win64 exception record or TIB stack-bound invariants failed",
     )
 }
 

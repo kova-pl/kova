@@ -88,8 +88,10 @@ extern "C" fn keel_os_mutex_unlock(gate: usize)
 extern "C" fn keel_os_mutex_destroy(gate: usize)
 extern "C" fn keel_ws_sched_create(workers: usize, max_tasks: usize) -> usize
 extern "C" fn kova_local_sched_step(sched: usize) -> i32
+type LocalStep = extern "C" fn(usize) -> i32
+extern "C" fn kova_local_attach(manager: usize, sl: usize, step: LocalStep)
 extern "C" fn kova_sl_local_step(sched: usize) -> i32
-extern "C" fn keel_local_sched_create(max_tasks: usize) -> usize
+extern "C" fn kova_local_create_for_owner(max_tasks: usize) -> usize
 extern "C" fn keel_ws_sched_destroy(sched: usize)
 extern "C" fn keel_local_sched_destroy(sched: usize)
 extern "C" fn keel_ws_sched_wait_idle(sched: usize, deadline: u64) -> bool
@@ -99,7 +101,7 @@ extern "C" fn keel_ws_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
 extern "C" fn keel_local_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
 extern "C" fn kova_sched_admission_slots(sched: usize, isolated: bool) -> usize
 extern "C" fn kova_sl_share_admission(sl: usize, slots: usize)
-extern "C" fn keel_sl_sched_create(workers: usize, max_tasks: usize) -> usize
+extern "C" fn kova_sl_attach(pool: usize, max_tasks: usize) -> usize
 extern "C" fn kova_core_os_thread_id() -> u64
 extern "C" fn kova_sl_create_for_owner(max_tasks: usize, owner: u64) -> usize
 extern "C" fn keel_sl_sched_destroy(sched: usize)
@@ -160,7 +162,7 @@ fn manager_create(workers: i64, max_tasks: i64, isolated: bool) -> i64 {
     let count = builtin.lossy_to[usize](workers)
     let limit = builtin.lossy_to[usize](max_tasks)
     let sched = unsafe {
-        if isolated { keel_ws_sched_create(count, limit) } else { keel_local_sched_create(limit) }
+        if isolated { keel_ws_sched_create(count, limit) } else { kova_local_create_for_owner(limit) }
     }
     if sched == 0 {
         manager_free(manager)
@@ -292,10 +294,14 @@ fn manager_enable_stackless_locked(manager: usize) -> usize {
     if sl == 0 {
         let cap = manager_read[usize](manager, M_MAX_TASKS)
         sl = unsafe {
-            if manager_isolated(manager) { keel_sl_sched_create(manager_read[usize](manager, M_WORKERS), cap) }
+            if manager_isolated(manager) { kova_sl_attach(manager_sched(manager), cap) }
             else { kova_sl_create_for_owner(cap, manager_read[u64](manager, M_OWNER)) }
         }
         if sl != 0 {
+            if !manager_isolated(manager) {
+                let step: LocalStep = |peer: usize| -> i32 { return unsafe { kova_sl_local_step(peer) } }
+                unsafe { kova_local_attach(manager_sched(manager), sl, step) }
+            }
             // Native spawns and prepared permits already reserve this ledger.
             unsafe { kova_sl_share_admission(sl, kova_sched_admission_slots(manager_sched(manager), manager_isolated(manager))) }
             atomic_store_usize(manager + M_STACKLESS, sl, .Release)

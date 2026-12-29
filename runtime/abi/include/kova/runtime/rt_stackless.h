@@ -87,6 +87,18 @@ typedef void* (*keel_sl_entry_fn_t)(void* arg);
 typedef void (*keel_sl_resume_fn_t)(void* handle);
 typedef void (*keel_sl_destroy_fn_t)(void* handle);
 
+/* Monotonic process counters, independent of scheduler lifetime. */
+typedef struct keel_execution_stats {
+    uint64_t stackless_tasks_started;
+    uint64_t native_os_thread_tasks_started;
+    uint64_t stackless_steals;
+    uint64_t ready_fastpath_hits;
+    uint64_t budget_yields;
+    uint64_t carrier_stalls; /* Poll or synchronous callback exceeded 5 ms. */
+} keel_execution_stats_t;
+
+keel_execution_stats_t keel_execution_stats(void);
+
 typedef struct keel_sl_stats {
     int64_t spawned;
     int64_t completed;
@@ -175,6 +187,9 @@ void keel_sl_park_clear(keel_task_ctx_t* ctx);
 
 /* Non-blocking stackless primitives ($sl_init calling convention).
  * Fast-path completions write *out and return NULL with zero frame allocation. */
+keel_coro_frame_hdr_t* keel_sl_chan_send_init(keel_task_ctx_t*, int64_t channel, int64_t value, int64_t* out);
+keel_coro_frame_hdr_t* keel_sl_chan_recv_init(keel_task_ctx_t*, int64_t channel, int64_t slot, int64_t* out);
+keel_coro_frame_hdr_t* keel_sl_sync_mutex_lock_init(keel_task_ctx_t*, int64_t mutex, int64_t* out);
 keel_coro_frame_hdr_t* keel_sl_yield_init(keel_task_ctx_t* ctx, void* out);
 keel_coro_frame_hdr_t* keel_sl_sleep_init(keel_task_ctx_t* ctx, int64_t ns, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* reactor, uint64_t ns,

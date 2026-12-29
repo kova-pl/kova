@@ -1,12 +1,12 @@
 //! Conformance suite for KOV-526:
-//! 1. `rt.arch` SysV / AAPCS64 coroutine frame alignment and initial stack-pointer invariants.
+//! 1. `rt.arch` raw syscall ABI tag rejection.
 //! 2. `rt.sys.mod` `IS_ERR_VALUE` `[-4095, -1]` error normalization vs high unsigned `mmap` addresses.
 //! 3. `rt.sys.posix` 5 syscall groups (`clock_gettime`, `mmap/madvise/munmap`, `AF_UNIX + peercred`,
 //!    `openat/write/fsync/renameat/close`, `futex`/`__ulock_wait`) across Linux `x86_64`/`aarch64` & macOS `aarch64`.
 
 package tests.conformance.rt_sys_posix
 
-import rt.arch.{CoroContextSysV, align_stack_down_16, init_sysv_coro_context}
+import rt.arch.{kovar_posix_syscall7}
 import rt.sys.mod.{
     HostOsKind, PeerCredResult, SysResult, is_page_aligned, round_up_page_size,
     timespec_to_ns_saturated,
@@ -19,30 +19,6 @@ import rt.sys.posix.{
 import rt.sys.{sys_decode_ret, sys_posix_nr, sys_verify_same_uid}
 import std.mem.{__alloc_state, __free_state}
 import std.text.{byte_at, byte_len}
-
-@pure
-@no_alloc
-@no_suspend
-fn verify_arch_coro_context_invariants() -> bool {
-    if align_stack_down_16(builtin.lossy_to[usize](4109)) != (builtin.lossy_to[usize](4096)) {
-        return false
-    }
-    let ctx: CoroContextSysV = init_sysv_coro_context(
-        builtin.lossy_to[usize](65536),
-        builtin.lossy_to[u64](4194304),
-        builtin.lossy_to[u64](99),
-        builtin.lossy_to[u64](4194400),
-    )
-    // SysV ABI: right after `retq` pops the 8-byte return slot, `%rsp % 16` is 0 at trampoline before `callq`,
-    // and our initial saved `%rsp` sits at `aligned_top - 8` (`65528`), storing the trampoline return address.
-    if ctx.rsp != (builtin.lossy_to[u64](65528)) {
-        return false
-    }
-    if ctx.r12 != (builtin.lossy_to[u64](4194304)) || ctx.r13 != (builtin.lossy_to[u64](99)) || ctx.r14 != (builtin.lossy_to[u64](4194400)) {
-        return false
-    }
-    return ctx.mxcsr_fcw == (builtin.lossy_to[u64](0x037f00001f80))
-}
 
 @pure
 @no_alloc
@@ -187,9 +163,11 @@ fn verify_posix_numbers_and_guardrails() -> bool {
     return true
 }
 
-@test("rt_arch_sysv_context_alignment_and_fp_state")
-fn test_rt_arch_sysv_context_alignment_and_fp_state() {
-    assert_msg(verify_arch_coro_context_invariants(), "SysV coro context invariants")
+@test("rt_arch rejects unsupported syscall ABI tags")
+fn test_rt_arch_invalid_syscall_abi() {
+    let raw = unsafe { kovar_posix_syscall7(0, -1, 0, 0, 0, 0, 0, 0, 0) }
+    assert_eq(raw, -38)
+    assert_eq(sys_decode_ret(raw).errno, 38)
 }
 
 @test("rt_sys_error_decoding_and_saturated_timespec")

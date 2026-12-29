@@ -26,14 +26,13 @@ typedef struct {
     keel_os_mutex_t gate;
     kova_sched_park_t park;
     keel_deadline_queue_t timers;
-    keel_os_thread_t workers[];
 } sl_sched_platform_t;
 
 typedef struct {
     keel_os_mutex_t* gate;
     kova_sched_park_t* park;
     keel_deadline_queue_t* timers;
-    keel_os_thread_t* workers;
+    keel_ws_sched_t* pool;
 } sl_sched_view_t;
 
 typedef struct {
@@ -43,6 +42,7 @@ typedef struct {
     keel_task_envelope_64b_t* saved_envelope;
     keel_exec_rec_t* bound_carrier;
     sl_wait_target_t wake_target;
+    bool started;
 } sl_task_platform_t;
 
 typedef struct {
@@ -74,7 +74,7 @@ _Static_assert(sizeof(sl_sched_view_t) == KOVA_S_READY_HEAD && _Alignof(sl_sched
 CHECK_OFFSET(sl_sched_view_t, gate, S_GATE);
 CHECK_OFFSET(sl_sched_view_t, park, S_PARK);
 CHECK_OFFSET(sl_sched_view_t, timers, S_TIMERS);
-CHECK_OFFSET(sl_sched_view_t, workers, S_WORKERS);
+CHECK_OFFSET(sl_sched_view_t, pool, S_POOL);
 _Static_assert(sizeof(sl_task_view_t) == KOVA_T_SCHED && _Alignof(sl_task_view_t) == 8,
                "task platform prefix");
 _Static_assert(offsetof(sl_task_view_t, platform) == 32, "task platform pointer");
@@ -299,10 +299,8 @@ void* kova_sl_stat_storage(void) {
 void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     const size_t offset = (bytes + _Alignof(sl_sched_platform_t) - 1) &
                           ~(size_t)(_Alignof(sl_sched_platform_t) - 1);
-    if (workers > (SIZE_MAX - offset - sizeof(sl_sched_platform_t)) / sizeof(keel_os_thread_t))
-        return NULL;
-    sl_sched_view_t* view = calloc(1, offset + sizeof(sl_sched_platform_t) +
-                                     workers * sizeof(keel_os_thread_t));
+    (void)workers;
+    sl_sched_view_t* view = calloc(1, offset + sizeof(sl_sched_platform_t));
     if (!view) return NULL;
     sl_sched_platform_t* platform = (void*)((char*)view + offset);
     if (!keel_os_mutex_init(&platform->gate)) {
@@ -311,16 +309,8 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     }
     atomic_init(&platform->park.epoch, 0);
     atomic_init(&platform->park.sleepers, 0);
-    *view = (sl_sched_view_t){&platform->gate, &platform->park, &platform->timers, platform->workers};
+    *view = (sl_sched_view_t){&platform->gate, &platform->park, &platform->timers, NULL};
     return view;
-}
-
-bool kova_sl_worker_start(keel_os_thread_t* workers, size_t index, keel_os_thread_fn_t fn, void* arg) {
-    return keel_os_thread_start(&workers[index], fn, arg);
-}
-
-void kova_sl_worker_join(keel_os_thread_t* workers, size_t index) {
-    keel_os_thread_join(workers[index]);
 }
 
 void* kova_sl_task_alloc(size_t bytes) {
@@ -387,7 +377,60 @@ void kova_sl_task_free(sl_task_view_t* view) {
 
 /* Bind TaskLocalCtx into the carrier's TLS slot for the duration of one step
  * (including cooperative destruction) and restore before parking or exit. */
+static _Atomic uint64_t sl_starts, thread_starts, sl_steals, ready_hits, budget_yields, stalls;
+
+void kova_record_carrier_stall(void) {
+    atomic_fetch_add_explicit(&stalls, 1, memory_order_relaxed);
+}
+
+/* Only a continuation boundary can suspend. A ready operation can debit
+ * the current poll, but it must finish writing its result first. */
+bool kova_sl_poll_due(keel_task_ctx_t* ctx) {
+    keel_sl_task_layout_t* task = ctx->sched_task_view;
+    if (!task) return false;
+    if (task->run.budget) {
+        --task->run.budget;
+        return false;
+    }
+    atomic_fetch_add_explicit(&budget_yields, 1, memory_order_relaxed);
+    return true;
+}
+
+void kova_sl_record_ready(void) {
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    keel_sl_task_layout_t* task = ctx ? ctx->sched_task_view : NULL;
+    if (task && task->run.budget) --task->run.budget;
+    atomic_fetch_add_explicit(&ready_hits, 1, memory_order_relaxed);
+}
+
+void* kova_sl_channel_storage(void* op, void* node, size_t bytes) {
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    if (!ctx || op != &ctx->wait_op || node != &ctx->wait_node || ctx->single_wait.owner ||
+        bytes > sizeof(ctx->single_wait.state)) return NULL;
+    return ctx->single_wait.state;
+}
+
+void kova_record_sl_steal(void) {
+    atomic_fetch_add_explicit(&sl_steals, 1, memory_order_relaxed);
+}
+
+void kova_record_task_thread(void) {
+    atomic_fetch_add_explicit(&thread_starts, 1, memory_order_relaxed);
+}
+
+keel_execution_stats_t keel_execution_stats(void) {
+    return (keel_execution_stats_t){
+        atomic_load_explicit(&sl_starts, memory_order_relaxed),
+        atomic_load_explicit(&thread_starts, memory_order_relaxed),
+        atomic_load_explicit(&sl_steals, memory_order_relaxed),
+        atomic_load_explicit(&ready_hits, memory_order_relaxed),
+        atomic_load_explicit(&budget_yields, memory_order_relaxed),
+        atomic_load_explicit(&stalls, memory_order_relaxed)
+    };
+}
+
 void kova_sl_bind_ctx(sl_task_view_t* view) {
+    ((keel_sl_task_layout_t*)view)->run.budget = 128;
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
     platform->bound_carrier = keel_task_current_exec();
@@ -588,6 +631,11 @@ _Static_assert(sizeof(keel_heartbeat_snapshot_t) == 40, "Kova heartbeat storage"
 
 void kova_sl_heartbeat_enter(uint64_t now, const keel_async_frame_hdr_t* frame,
                              keel_heartbeat_snapshot_t* previous) {
+    sl_task_view_t* view = keel_sl_current_ctx()->sched_task_view;
+    if (!view->platform->started) {
+        view->platform->started = true;
+        atomic_fetch_add_explicit(&sl_starts, 1, memory_order_relaxed);
+    }
     uint32_t sites[4] = {0};
     keel_sl_heartbeat_flatten_sites(frame, sites);
     *previous = keel_heartbeat_enter(now, sites[0], sites);
@@ -736,44 +784,12 @@ void kova_vthread_stackful_stats(void* sched, bool isolated, keel_task_stats_t* 
     *out = isolated ? keel_ws_sched_stats(sched) : keel_local_sched_stats(sched);
 }
 
-typedef struct {
-    keel_task_mgr_t* manager;
-    void* parent;
-    keel_os_mutex_t* gate;
-    keel_os_cond_t* changed;
-    keel_deadline_queue_t* deadlines;
-    keel_exec_cache_t* fibers;
-    keel_machine_ctx_t* machine;
-    const keel_exec_scheduler_ops_t* ops;
-} kova_legacy_drain_t;
-
-extern void kova_legacy_drain_run(kova_legacy_drain_t*);
-extern void kova_legacy_drain_ready(void*, keel_exec_rec_t*);
-extern void kova_legacy_drain_deadline_add(void*, keel_wake_target_t*, uint64_t);
-extern void kova_legacy_drain_deadline_remove(void*, keel_wake_target_t*);
 extern void kova_legacy_task_mgr_stats(const keel_task_mgr_t*, keel_task_stats_t*);
 
 keel_task_stats_t keel_task_mgr_stats(const keel_task_mgr_t* manager) {
     keel_task_stats_t stats;
     kova_legacy_task_mgr_stats(manager, &stats);
     return stats;
-}
-
-void kova_legacy_drain_on_stack(keel_task_mgr_t* manager, void* parent) {
-    static const keel_exec_scheduler_ops_t ops = {
-        kova_legacy_drain_ready, kova_legacy_drain_deadline_add, kova_legacy_drain_deadline_remove, NULL,
-    };
-    keel_os_mutex_t gate;
-    keel_os_cond_t changed;
-    keel_deadline_queue_t deadlines = {0};
-    keel_exec_cache_t fibers;
-    keel_machine_ctx_t machine = {0};
-    if (!keel_exec_cache_init(&fibers) || !keel_os_mutex_init(&gate) ||
-        !keel_os_cond_init(&changed)) abort();
-    kova_legacy_drain_t drain = {manager, parent, &gate, &changed, &deadlines, &fibers, &machine, &ops};
-    kova_legacy_drain_run(&drain);
-    keel_os_cond_destroy(&changed);
-    keel_os_mutex_destroy(&gate);
 }
 
 /* Link-time fallback for kova_fn_keel_vthread_entry when app does not define one. */

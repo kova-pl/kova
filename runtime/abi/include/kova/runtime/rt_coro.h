@@ -11,19 +11,7 @@
 extern "C" {
 #endif
 
-#define KEEL_CORO_STACK_SIZE (512ULL * 1024ULL)
-#define KEEL_CORO_GUARD_SIZE 4096ULL
-#define KEEL_CORO_SLAB_SIZE (4ULL * 1024ULL * 1024ULL)
-#define KEEL_CORO_SLAB_SMALL_STACK_SIZE (16ULL * 1024ULL)
-#define KEEL_CORO_SLAB_DEFAULT_STACK_SIZE (32ULL * 1024ULL)
-
-/* Select 16 KiB or 32 KiB for newly created schedulers and legacy task
- * batches. Zero restores the environment default (KEEL_STACK_SLAB=1
- * selects 32 KiB). Returns false for unsupported sizes or backends. */
-bool keel_coro_set_slab_stack_size(size_t bytes);
-
-/* The bound is zero on a native stack or an OS-managed fiber. Call the
- * prologue check before allocating or touching a frame on a coroutine stack. */
+/* Native prologue ABI used by previously compiled callers. */
 uintptr_t keel_coro_current_stack_limit(void);
 void keel_coro_stack_check(size_t frame_bytes);
 
@@ -31,16 +19,6 @@ void keel_coro_stack_check(size_t frame_bytes);
  * must return normally and may call systemstack recursively. It may not
  * suspend the requesting coroutine or unwind across the call boundary. */
 void* keel_systemstack_call(void* (*fn)(void*), void* arg);
-
-typedef struct keel_coro_slab_pool keel_coro_slab_pool_t;
-typedef struct {
-    size_t stack_size;
-    size_t slab_count;
-    size_t vma_count;       /* Slab mappings owned by this pool. The OS may merge adjacent VMAs. */
-    size_t active_stacks;
-    size_t idle_slabs;
-    uint64_t reclaimed_slabs;
-} keel_coro_slab_stats_t;
 
 typedef enum {
     KEEL_CONC_LOCAL = 0,
@@ -58,49 +36,9 @@ typedef enum {
 
 typedef void (*keel_coro_fn_t)(void* arg);
 
-typedef struct keel_coro_ctx {
-#if defined(_WIN32)
-    void* fiber;
-#elif defined(__aarch64__) || defined(__arm64__)
-    void* x19;
-    void* x20;
-    void* x21;
-    void* x22;
-    void* x23;
-    void* x24;
-    void* x25;
-    void* x26;
-    void* x27;
-    void* x28;
-    void* fp;
-    void* lr;
-    void* sp;
-    uint64_t d8;
-    uint64_t d9;
-    uint64_t d10;
-    uint64_t d11;
-    uint64_t d12;
-    uint64_t d13;
-    uint64_t d14;
-    uint64_t d15;
-#else
-    void* rsp;
-    void* rbx;
-    void* rbp;
-    void* r12;
-    void* r13;
-    void* r14;
-    void* r15;
-#endif
-} keel_coro_ctx_t;
-
 typedef struct keel_coro {
-    keel_coro_ctx_t ctx;
-    void* stack_base;      // mmap base (first 4KB is PROT_NONE guard page)
-    size_t stack_size;
     keel_coro_fn_t fn;
     void* arg;
-    bool finished;
 } keel_coro_t;
 
 typedef struct {
@@ -112,11 +50,13 @@ typedef struct {
     size_t q_head;
     size_t q_tail;
     size_t q_count;
-    struct keel_stack_pool* stack_pool;
 } keel_task_mgr_t;
 
 void keel_task_mgr_init(keel_task_mgr_t* mgr, keel_conc_mode_t mode, size_t max_tasks);
 keel_spawn_err_t keel_task_mgr_spawn(keel_task_mgr_t* mgr, keel_coro_fn_t fn, void* arg);
+/* During a drain, a callback parked in the runtime may start a queued
+ * peer on another thread. Synchronize shared callback data. The outer
+ * drain waits for all admitted callbacks, including their spawned peers. */
 void keel_task_mgr_run_all(keel_task_mgr_t* mgr);
 void keel_task_mgr_shutdown(keel_task_mgr_t* mgr);
 void keel_coro_yield(void);
@@ -184,22 +124,6 @@ void keel_cancel_shield_leave(uint64_t prev_deadline_ns);
  * after a false return. Use the transport park for mandatory drains. */
 bool keel_coro_park_interruptible(keel_carrier_waker_t waker, uint64_t deadline_ns);
 
-typedef struct {
-    uint64_t total_allocated;   /* Cumulative mappings or Fiber handles created. */
-    uint64_t pool_reused;
-    size_t live_stacks;        /* Leased stacks, excluding private ranges held by frozen images. */
-    size_t cached_stacks;
-    /* Tier 2 below-SP physical-page reclaim. */
-    uint64_t reclaimed_pages;
-    /* Tier 3 home-worker fixed-VA stack freeze/thaw. */
-    uint64_t freeze_count;
-    uint64_t thaw_count;
-    size_t frozen_live;
-    size_t frozen_bytes_live;
-    size_t frozen_bytes_peak;
-    uint64_t pin_promotions;
-} keel_stack_stats_t;
-
 typedef struct keel_ws_sched keel_ws_sched_t;
 typedef struct keel_local_sched keel_local_sched_t;
 typedef struct keel_os_sched keel_os_sched_t;
@@ -260,7 +184,7 @@ keel_obs_status_t keel_ws_sched_obs_snapshot(void* ctx, uint16_t opcode, uint64_
 
 struct keel_async_frame_hdr;
 /* Current task only. The frame chain must be alive on this thread for this
- * call. Only suspend_point values are retained, including across freeze. */
+ * call. Only suspend_point values are retained. */
 void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
                               uint32_t wait_target_gen, uint32_t last_site_id,
                               uint64_t request_tag, const struct keel_async_frame_hdr* frame);
@@ -301,36 +225,26 @@ keel_quiescence_t keel_local_sched_why_not_quiescent(keel_local_sched_t*, uint64
  * indefinitely. Active tasks include parked tasks. A worker cannot wait for
  * its own manager to drain. Destruction closes admission and drains; owners
  * must serialize destruction with external API calls, including other waits.
- * Retained wakers can still deliver wakes while destruction drains tasks. */
+ * Retained wakers can still deliver wakes while destruction drains tasks.
+ * When all workers are occupied, a parked callback may dispatch a native
+ * peer on an additional thread. The peer retains its admission slot. */
 keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks);
 keel_spawn_err_t keel_ws_sched_spawn(keel_ws_sched_t* sched, keel_coro_fn_t fn, void* arg);
 bool keel_ws_sched_wait_idle(keel_ws_sched_t* sched, uint64_t deadline_ns);
 void keel_ws_sched_destroy(keel_ws_sched_t* sched);
 keel_task_stats_t keel_ws_sched_stats(keel_ws_sched_t* sched);
-keel_stack_stats_t keel_ws_sched_stack_stats(keel_ws_sched_t* sched);
-keel_coro_slab_stats_t keel_ws_sched_slab_stats(keel_ws_sched_t* sched);
 size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched);
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out);
-/* Tier 3 opt-in: frozen images retain their stack addresses until thaw.
- * New peers use private stacks while the worker's home stack is reserved.
- * Disabled by default and unavailable on fibers and sanitizer builds. */
-void keel_ws_sched_set_freeze(keel_ws_sched_t* sched, bool enabled);
-/* Drop cached stack mappings and their physical pages. Returns the number of
- * cached stacks that were reclaimed. */
-size_t keel_ws_sched_reclaim_idle_stacks(keel_ws_sched_t* sched);
-
-/* Local tasks run only when the creating OS thread calls wait_idle or
- * destroy. Foreign threads may spawn and wake tasks. Only the owner can
- * call wait_idle or destroy, and neither may be called from one of its tasks. */
+/* Only the creating thread may drive wait_idle or destroy, and neither
+ * may be called from one of its tasks. Foreign threads may spawn and wake
+ * tasks. While driving, a parked C callback may start another C callback
+ * on a separate thread. Keep callback arguments valid until drain finishes.
+ * Managed TaskMgr.local callbacks retain their owner-thread affinity. */
 keel_local_sched_t* keel_local_sched_create(size_t max_tasks);
 keel_spawn_err_t keel_local_sched_spawn(keel_local_sched_t* sched, keel_coro_fn_t fn, void* arg);
 bool keel_local_sched_wait_idle(keel_local_sched_t* sched, uint64_t deadline_ns);
 void keel_local_sched_destroy(keel_local_sched_t* sched);
 keel_task_stats_t keel_local_sched_stats(keel_local_sched_t* sched);
-keel_stack_stats_t keel_local_sched_stack_stats(keel_local_sched_t* sched);
-keel_coro_slab_stats_t keel_local_sched_slab_stats(keel_local_sched_t* sched);
-size_t keel_local_sched_reclaim_idle_stacks(keel_local_sched_t* sched);
-void keel_local_sched_set_freeze(keel_local_sched_t* sched, bool enabled);
 
 keel_os_sched_t* keel_os_sched_create(size_t max_tasks);
 keel_spawn_err_t keel_os_sched_spawn(keel_os_sched_t* sched, keel_coro_fn_t fn, void* arg);
