@@ -2,11 +2,14 @@
 #include "pir_lower_internal.h"
 
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
@@ -148,7 +151,6 @@ llvm::Align compute_aggregate_field_align(const llvm::DataLayout& dl,
     if (!agg_ty || !field_ty || !agg_ty->isSized() || !field_ty->isSized() || gep_indices.empty()) {
         return llvm::Align(1);
     }
-
     llvm::Type* cur_ty = agg_ty;
     for (size_t i = 0; i < gep_indices.size(); ++i) {
         auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(gep_indices[i]);
@@ -179,16 +181,13 @@ llvm::Align compute_aggregate_field_align(const llvm::DataLayout& dl,
             return llvm::Align(1);
         }
     }
-
     if (cur_ty != field_ty) {
         return llvm::Align(1);
     }
-
     const int64_t byte_offset = dl.getIndexedOffsetInType(agg_ty, gep_indices);
     if (byte_offset < 0) {
         return llvm::Align(1);
     }
-
     const llvm::Align offset_guaranteed =
         llvm::commonAlignment(base_align, static_cast<uint64_t>(byte_offset));
     const llvm::Align field_abi_align = dl.getABITypeAlign(field_ty);
@@ -417,6 +416,27 @@ bool PirLowerer::expands_mut_slice_params(uint32_t fn_id) const noexcept {
     return fn_id < fn_expands_mut_slice_.size() && fn_expands_mut_slice_[fn_id];
 }
 
+// Synthetic ABI slots are only used as copy sources or destinations.
+template <typename Target>
+static void apply_copy_slot_attrs(Target* t, unsigned idx, llvm::Type* ty,
+                                  uint64_t size, uint64_t align, bool is_sret) {
+    using A = llvm::Attribute;
+    auto& ctx = t->getContext();
+    t->addParamAttr(idx, A::NonNull);
+    t->addParamAttr(idx, A::NoUndef);
+    t->addParamAttr(idx, A::getWithCaptureInfo(ctx, llvm::CaptureInfo::none()));
+    if (size) t->addParamAttr(idx, A::getWithDereferenceableBytes(ctx, size));
+    if (is_sret) {
+        t->addParamAttr(idx, A::NoAlias);
+        t->addParamAttr(idx, A::WriteOnly);
+        if (size) t->addParamAttr(idx, A::Writable);
+        t->addParamAttr(idx, A::getWithStructRetType(ctx, ty));
+    } else {
+        t->addParamAttr(idx, A::ReadOnly);
+    }
+    if (align > 1u) t->addParamAttr(idx, A::getWithAlignment(ctx, llvm::Align(align)));
+}
+
 bool PirLowerer::predeclare_functions(std::string& err) {
     funcs_.assign(view_.func_count, nullptr);
     fn_is_defined_.assign(view_.func_count, false);
@@ -424,11 +444,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     fn_is_dps_sret_.assign(view_.func_count, false);
     fn_is_compact_res_.assign(view_.func_count, false);
     fn_expands_mut_slice_.assign(view_.func_count, false);
-
     if ((view_.header->module_flags & CBPIR_MOD_HAS_CORO) != 0u) {
         has_coro_ = true;
     }
-
     // Track address-taken and vtable-referenced functions across the entire CBPIR blob so
     // indirect/closure calls never mismatch a hidden dps_sret or compact_result ABI.
     std::unordered_map<std::string_view, uint32_t> sym_to_fn;
@@ -477,7 +495,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
     }
-
     // Build parent -> $sl_* map and compute intra-package reachability over all pods
     // so unreachable package-local WEAK_ODR helpers are skipped before LLVM lowering.
     auto strip_sl_suffix = [](std::string_view s) -> std::string_view {
@@ -507,13 +524,11 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
     }
-
     auto is_mono_spec_name = [](std::string_view s) -> bool {
         return s.find("$m$") != std::string_view::npos ||
                s.find("$eff_sync") != std::string_view::npos ||
                s.find("$eff_susp_") != std::string_view::npos;
     };
-
     auto is_prunable_local = [&](uint32_t fi) -> bool {
         const auto& fd = view_.funcs[fi];
         if ((fd.flags & CBPIR_FN_WEAK_ODR) == 0u) return false;
@@ -532,7 +547,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         // are strictly internal to this compilation unit.
         return is_mono_spec_name(ln);
     };
-
     std::vector<bool> fn_reachable(view_.func_count, false);
     std::vector<uint32_t> bfs;
     bfs.reserve(view_.func_count);
@@ -614,7 +628,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
     }
-
     // When sharding was computed on pre-split FuncIds, include every synthesized
     // `$sl_*` entry (`CBPIR_FN_SL_ENTRY`) in the shard that owns its parent function.
     std::unordered_set<uint32_t> expanded_shard_fns;
@@ -641,7 +654,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
     }
-
     // Out-of-shard `@inline(always)` functions (including `pub` and `WEAK_ODR`
     // monomorphizations like `Vec.as_slice`, `buffer_slice`, and `std.simd.*`)
     // are intentionally owned by a single CGU shard. When optimizing a sharded
@@ -699,15 +711,12 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
     }
-
     for (uint32_t i = 0; i < view_.func_count; ++i) {
         const auto& f = view_.funcs[i];
         std::string_view logical_name = view_.sym_str(f.name_sym);
         std::string_view link_name = view_.sym_str(f.link_sym);
         if (link_name.empty()) link_name = logical_name;
-
         if ((f.flags & CBPIR_FN_MAY_SUSPEND) != 0u) has_coro_ = true;
-
         // TLS cell accessors are lowered to thread_local globals, not LLVM functions.
         if ((f.flags & CBPIR_FN_TLS_CELL) != 0u || starts_with(logical_name, "$tls.")) {
             continue;
@@ -718,7 +727,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
              starts_with(logical_name, "$ffi.slice_ptr."))) {
             continue;
         }
-
         const bool is_extern = (f.flags & CBPIR_FN_EXTERN) != 0u;
         const bool is_imported = (f.flags & CBPIR_FN_IMPORTED) != 0u;
         if (!fn_reachable[i]) {
@@ -728,7 +736,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         const bool avail_ext = !in_shard && avail_ext_inline_fns.count(i) > 0u;
         const bool defined = !is_extern && !is_imported && f.pod_index != CBPIR_NONE && (in_shard || avail_ext);
         fn_is_defined_[i] = defined;
-
         const bool is_sl_entry = (f.flags & CBPIR_FN_SL_ENTRY) != 0u;
         const bool was_may_suspend =
             (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u || parent_to_sl.count(i) > 0u;
@@ -742,7 +749,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         if (!err.empty()) return false;
         fn_is_compact_res_[i] = compact_res;
         fn_is_dps_sret_[i] = dps_sret;
-
         // Every shard sees the same pods and address-taken set. Never base the
         // signature on whether this shard happens to define the function.
         bool allow_borrow = !uses_c_abi(f) && !is_sl_entry && !fn_addr_taken[i] &&
@@ -760,7 +766,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 }
             }
         }
-
         llvm::FunctionType* ft = nullptr;
         CAbiArg ext_ret_abi{};
         std::vector<CAbiArg> ext_param_abis;
@@ -776,7 +781,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 ret_ty = types_.get_type(f.ret_type, err);
             }
             if (!ret_ty) return false;
-
             llvm::SmallVector<llvm::Type*, 8> param_tys;
             if (dps_sret) {
                 param_tys.push_back(types_.ptr_type());
@@ -848,7 +852,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 vis = llvm::GlobalValue::HiddenVisibility;
             }
         }
-
         llvm::Function* fn = mod_.getFunction(llvm::StringRef(link_name.data(), link_name.size()));
         const bool stub_win32_extern = is_extern && !config_.is_windows &&
             view_.sym_str(view_.header->pkg_name_sym) == "rt.sys.windows";
@@ -888,14 +891,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 if (!sret_ty) return false;
                 PirTypeLayout sl{};
                 if (!types_.get_layout(f.ret_type, sl, err)) return false;
-                fn->addParamAttr(0, llvm::Attribute::NoAlias);
-                fn->addParamAttr(0, llvm::Attribute::WriteOnly);
-                fn->addParamAttr(0, llvm::Attribute::NonNull);
-                fn->addParamAttr(0, llvm::Attribute::NoUndef);
-                fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, sret_ty));
-                if (sl.align > 1u) {
-                    fn->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(sl.align)));
-                }
+                apply_copy_slot_attrs(fn, 0u, sret_ty, sl.size, sl.align, true);
                 arg_idx = 1u;
             }
             unsigned llvm_arg = arg_idx;
@@ -905,15 +901,19 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 const bool is_borrow_mut =
                     (pi == 0u && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u) ||
                     (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0u;
-                if (is_borrow_byref_param(i, pi)) {
-                    fn->addParamAttr(llvm_arg, llvm::Attribute::ReadOnly);
+                const bool byref = is_borrow_byref_param(i, pi);
+                if (byref || (is_borrow_mut && !was_may_suspend && !is_sl_entry && exclusive)) {
+                    fn->addParamAttr(llvm_arg, byref ? llvm::Attribute::ReadOnly : llvm::Attribute::NoAlias);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
                     PirTypeLayout pl{};
                     if (!types_.get_layout(p.type_id, pl, err)) return false;
-                    if (pl.align > 1u) {
-                        fn->addParamAttr(llvm_arg, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(pl.align)));
+                    if (pl.size) {
+                        fn->addParamAttr(llvm_arg, llvm::Attribute::getWithDereferenceableBytes(ctx_, pl.size));
+                        if (!byref) fn->addParamAttr(llvm_arg, llvm::Attribute::Writable);
                     }
+                    if (byref && pl.align > 1u)
+                        fn->addParamAttr(llvm_arg, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(pl.align)));
                 } else if (!is_borrow_mut && expand_mut_slice && is_mut_slice_type(p.type_id)) {
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
@@ -922,12 +922,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     }
                     llvm_arg += 2u;
                     continue;
-                } else if (is_borrow_mut && !may_suspend && !is_sl_entry) {
-                    if (exclusive) {
-                        fn->addParamAttr(llvm_arg, llvm::Attribute::NoAlias);
-                    }
-                    fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
-                    fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
                 } else if (is_borrow_mut) {
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NonNull);
                     fn->addParamAttr(llvm_arg, llvm::Attribute::NoUndef);
@@ -946,7 +940,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 }
             }
         }
-
         if (f.flags & CBPIR_FN_MV_TARGET_MASK) {
             const llvm::Triple tr(mod_.getTargetTriple());
             llvm::StringRef features;
@@ -982,7 +975,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 fn->addFnAttr(llvm::Attribute::OptimizeForSize);
             if (config_.opt_level == 5u) fn->addFnAttr(llvm::Attribute::MinSize);
         }
-
         funcs_[i] = fn;
         // Note: pir_coro_split clears CBPIR_FN_MAY_SUSPEND on defined pods while
         // leaving it set on imported decls, so large-agg ABI eligibility must not
@@ -1053,7 +1045,6 @@ bool PirLowerer::emit_globals(std::string& err) {
             ++it;
         }
     }
-
     for (uint32_t i = 0; i < view_.global_count; ++i) {
         const auto& g = view_.globals[i];
         std::string_view gname = view_.sym_str(g.name_sym);
@@ -1167,7 +1158,6 @@ bool PirLowerer::emit_globals(std::string& err) {
             }
         }
     }
-
     // Also synthesize TLS globals for any CBPIR_FN_TLS_CELL func without an explicit GlobalTab row.
     for (uint32_t fi = 0; fi < view_.func_count; ++fi) {
         const auto& f = view_.funcs[fi];
@@ -1379,12 +1369,10 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
     } ip_guard{builder_, builder_.saveIP()};
     auto* entry_bb = llvm::BasicBlock::Create(ctx_, "entry", wrapper);
     builder_.SetInsertPoint(entry_bb);
-
     FnCtx wctx;
     wctx.fn_id = fn_id;
     wctx.fn = wrapper;
     wctx.entry_bb = entry_bb;
-
     auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
     auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
     auto* ptr_ty = types_.ptr_type();
@@ -1392,7 +1380,6 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
     auto gep_off = [&](llvm::Value* base, uint64_t off) {
         return off ? builder_.CreateInBoundsGEP(i8_ty, base, llvm::ConstantInt::get(i64_ty, off)) : base;
     };
-
     llvm::Function* ffi_exit_fn = nullptr;
     llvm::Value* ffi_guard = nullptr;
     if (guard_ffi_trap) {
@@ -1407,7 +1394,6 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
         if (v) builder_.CreateRet(v);
         else builder_.CreateRetVoid();
     };
-
     unsigned arg_idx = 0u;
     llvm::Value* sret_ptr = nullptr;
     if (ret_abi.mode == CAbiPass::Sret) {
@@ -1415,7 +1401,6 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
         sret_ptr->setName("result");
         arg_idx = 1u;
     }
-
     const bool expand_mut_slice = expands_mut_slice_params(fn_id);
     const bool borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u;
     llvm::SmallVector<llvm::Value*, 8> call_args;
@@ -1424,7 +1409,6 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
         const auto& pa = param_abis[pi];
         llvm::Type* orig_ty = types_.get_type(p.type_id, err);
         if (!orig_ty) return false;
-
         llvm::Value* unpacked = nullptr;
         if (pa.is_text || pa.enum_tag_ty) {
             llvm::SmallVector<unsigned, 4> path;
@@ -1468,7 +1452,6 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
             call_args.push_back(unpacked);
         }
     }
-
     auto* res = builder_.CreateCall(funcs_[fn_id], call_args);
     if (ret_abi.mode == CAbiPass::Sret) {
         builder_.CreateAlignedStore(res, sret_ptr, llvm::Align(ret_abi.layout.align));
@@ -1514,7 +1497,6 @@ bool PirLowerer::emit_c_abi_wrapper_body(uint32_t fn_id, llvm::Function* wrapper
             finish_ret(comb);
         }
     }
-
     return true;
 }
 
@@ -1530,7 +1512,6 @@ bool PirLowerer::emit_export_wrapper(uint32_t fn_id, std::string& err) {
     CAbiArg ret_abi{};
     std::vector<CAbiArg> param_abis;
     if (!build_c_abi_fn_type(fd, true, wrapper_ft, ret_abi, param_abis, err)) return false;
-
     const auto package_name = view_.sym_str(view_.header->pkg_name_sym);
     const bool runtime_package =
         package_name == "rt" || package_name.starts_with("rt.") || package_name.starts_with("rt_") ||
@@ -1627,18 +1608,15 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         }
     } op_guard{fctx, builder_, prev_op, prev_loc, prev_dl};
     dwarf_.set_span_location(builder_, fctx.sp, fctx.fn_file_id, *fctx.pod, ins.span_id);
-
     auto record_ssa = [&](const PirVal& v) {
         record_ssa_val(fctx, inst_local, as_stmt, v, out);
     };
-
     switch (ins.opcode) {
     case CBPIR_OP_NOP:
     case CBPIR_OP_BLOCK:
     case CBPIR_OP_VOID_VAL:
         out = {nullptr, CBPIR_NONE, 0};
         return true;
-
 
     case CBPIR_OP_VAR: {
         PirPlace pl{};
@@ -1661,13 +1639,16 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         llvm::Type* ty = types_.get_type(pl.type_id, err);
         if (!ty) return false;
         if (ty->isVoidTy()) { record_ssa({nullptr, pl.type_id, 0}); return true; }
+        if (auto* value = load_local_tag(pl, ty)) {
+            record_ssa({value, pl.type_id, 0});
+            return true;
+        }
         auto* ld = builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align));
         attach_nonnull_if_ref(ld, pl.type_id);
         if (fctx.stack_slots.count(pl.ptr)) attach_stack_md(ld, pl.ptr);
         record_ssa({ld, pl.type_id, 0});
         return true;
     }
-
     case CBPIR_OP_LET: {
         PirVal init{};
         if (!eval_val(fctx, ins.op1, init, err)) return false;
@@ -1677,7 +1658,6 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         out = {};
         return true;
     }
-
     case CBPIR_OP_SET: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1709,7 +1689,6 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         out = {};
         return true;
     }
-
     case CBPIR_OP_UPDATE: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1760,7 +1739,6 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         out = {};
         return true;
     }
-
     case CBPIR_OP_EXPR_STMT: {
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
@@ -1774,11 +1752,9 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         return true;
     }
 
-
     default:
         break;
     }
-
     bool handled = false;
     if (!lower_expr_op(fctx, ins, inst_local, as_stmt, out, handled, err)) return false;
     if (handled) return true;
@@ -1788,7 +1764,6 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
     if (handled) return true;
     if (!lower_rt_op(fctx, ins, inst_local, as_stmt, out, handled, err)) return false;
     if (handled) return true;
-
     err = "cbpir: unsupported instruction opcode " + std::to_string(ins.opcode);
     return false;
 }
@@ -1804,14 +1779,12 @@ bool PirLowerer::lower_structured_block(FnCtx& fctx, uint32_t blk_local, PirVal*
     const auto& blk = view_.blocks[fctx.pod->blocks_start + blk_local];
     const size_t saved_locals = fctx.locals.size();
     const size_t saved_cleanups = fctx.cleanups.size();
-
     for (uint32_t i = 0; i < blk.insts_len; ++i) {
         if (is_block_terminated()) break;
         uint32_t inst_local = view_.extra_u32[blk.insts_start + i];
         PirVal tmp{};
         if (!lower_stmt_or_expr(fctx, inst_local, /*as_stmt=*/true, tmp, err)) return false;
     }
-
     if (!is_block_terminated() && blk.tail_inst != CBPIR_NONE) {
         PirVal tail_val{};
         if (!eval_val(fctx, blk.tail_inst, tail_val, err)) return false;
@@ -1828,9 +1801,13 @@ bool PirLowerer::lower_structured_block(FnCtx& fctx, uint32_t blk_local, PirVal*
 bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err) {
     llvm::Function* fn = funcs_[fn_id];
     if (!fn->empty()) return true;
+    const auto& triple = mod_.getTargetTriple();
+    if (!config_.is_wasm && !triple.isWasm() && !triple.isOSWindows() &&
+        (triple.isOSLinux() || triple.isMacOSX()) &&
+        (triple.getArch() == llvm::Triple::x86_64 || triple.isAArch64()))
+        fn->addFnAttr("probe-stack", "inline-asm");
     const auto& fd = view_.funcs[fn_id];
     std::string_view logical_name = view_.sym_str(fd.name_sym);
-
     FnCtx fctx;
     fctx.fn_id = fn_id;
     fctx.pod = &pod;
@@ -1841,7 +1818,6 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     fctx.ssa_vals.assign(pod.insts_len, nullptr);
     fctx.ssa_types.assign(pod.insts_len, CBPIR_NONE);
     fctx.ssa_void_done.assign(pod.insts_len, 0u);
-
     // Map result_id -> inst_local and detect raw SSA CFG vs structured PIR pod.
     uint32_t max_res = pod.insts_len;
     bool has_ssa_ctrl = false;
@@ -1860,7 +1836,6 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
             fctx.result_to_inst[ins.result_id] = i;
         }
     }
-
     // DWARF subprogram setup
     uint32_t fn_line = 1u;
     if (fd.decl_span != CBPIR_NONE && fd.decl_span < view_.span_scope_count) {
@@ -1876,7 +1851,6 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
         }
     }
     fctx.sp = dwarf_.create_subprogram(fn, logical_name, fn->getName(), fctx.fn_file_id, fn_line, false);
-
     // Entry block
     llvm::IRBuilderBase::FastMathFlagGuard fmf_guard(builder_);
     llvm::FastMathFlags fmf;
@@ -1888,7 +1862,6 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
     fctx.entry_bb = llvm::BasicBlock::Create(ctx_, "entry", fn);
     builder_.SetInsertPoint(fctx.entry_bb);
     dwarf_.set_location(builder_, fctx.sp, fctx.fn_file_id, fn_line, 1u, fctx.fn_file_id);
-
     // Bind parameters
     unsigned llvm_arg = 0u;
     if (fctx.is_dps_sret) {
@@ -1938,19 +1911,16 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
             }
         }
     }
-
     // Optional bench profile hook
     if (config_.bench_profile() && (fd.flags & CBPIR_FN_MAY_SUSPEND) == 0u) {
         auto* enter = get_runtime_fn("keel_bench_profile_enter", llvm::Type::getInt64Ty(ctx_), {});
         fctx.profile_start = builder_.CreateCall(enter, {});
     }
-
     if (pod.blocks_len == 0u) {
         PirVal zero{make_zero_value(fd.ret_type, err), fd.ret_type, 0};
         if (!err.empty()) return false;
         return emit_return(fctx, zero, false, err);
     }
-
     if (fctx.is_raw_ssa) {
         // Create 1:1 LLVM BasicBlocks for every CbpirBlock in this pod.
         fctx.cfg_bbs.resize(pod.blocks_len, nullptr);
@@ -1962,7 +1932,6 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
             }
         }
         builder_.CreateBr(fctx.cfg_bbs[pod.entry_block]);
-
         for (uint32_t bi = 0; bi < pod.blocks_len; ++bi) {
             builder_.SetInsertPoint(fctx.cfg_bbs[bi]);
             const auto& blk = view_.blocks[pod.blocks_start + bi];
@@ -1978,7 +1947,6 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
                 if (!emit_return(fctx, zero, false, err)) return false;
             }
         }
-
         // Resolve deferred PHI incoming edges.
         for (const auto& pp : fctx.pending_phis) {
             if (static_cast<size_t>(pp.extra_start) + static_cast<size_t>(pp.extra_len) > view_.extra_u32_count) {
@@ -2012,7 +1980,6 @@ bool PirLowerer::lower_pod(uint32_t fn_id, const CbpirPod& pod, std::string& err
             if (!emit_return(fctx, zero, /*run_cleanups=*/true, err)) return false;
         }
     }
-
     builder_.SetCurrentDebugLocation(llvm::DebugLoc());
     return true;
 }
@@ -2051,33 +2018,27 @@ bool PirLowerer::emit_entry_wrapper(std::string& err) {
     const auto& ef = view_.funcs[entry_id];
     llvm::Function* entry_fn = funcs_[entry_id];
     if (mod_.getFunction("main")) return true;
-
     auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
     auto* void_ty = llvm::Type::getVoidTy(ctx_);
     auto* set_args = get_runtime_fn("keel_rt_set_args", void_ty, {i32_ty, types_.ptr_type()});
     auto* boot = get_runtime_fn("keel_rt_domain_boot", void_ty, {});
     auto* shutdown = get_runtime_fn("keel_rt_domain_shutdown", void_ty, {});
-
     auto* main_ft = llvm::FunctionType::get(i32_ty, {i32_ty, types_.ptr_type()}, false);
     auto* main_fn = llvm::Function::Create(main_ft, llvm::GlobalValue::ExternalLinkage, "main", mod_);
     main_fn->addFnAttr(llvm::Attribute::NoUnwind);
     main_fn->getArg(0)->setName("argc");
     main_fn->getArg(1)->setName("argv");
-
     llvm::DISubprogram* sp = nullptr;
     if (dwarf_.enabled() && config_.optimized) {
         sp = dwarf_.create_subprogram(main_fn, "main", "main", 0u, 1u, /*artificial=*/true);
     }
-
     auto* bb = llvm::BasicBlock::Create(ctx_, "entry", main_fn);
     builder_.SetInsertPoint(bb);
     if (sp) dwarf_.set_location(builder_, sp, 0u, 1u, 1u, 0u);
-
     builder_.CreateCall(set_args, {main_fn->getArg(0), main_fn->getArg(1)});
     builder_.CreateCall(boot, {});
     llvm::CallInst* status = builder_.CreateCall(entry_fn, {});
     builder_.CreateCall(shutdown, {});
-
     if (entry_fn->getReturnType()->isIntegerTy(64)) {
         auto* exit_code = builder_.CreateTrunc(status, i32_ty, "exit");
         builder_.CreateRet(exit_code);
@@ -2098,7 +2059,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
     auto* void_ty = llvm::Type::getVoidTy(ctx_);
     auto* ptr_ty = types_.ptr_type();
     auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
-
     struct RewrittenFnInfo {
         llvm::Function* new_fn = nullptr;
         llvm::FunctionType* old_ft = nullptr;
@@ -2106,7 +2066,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
         bool need_sret = false;
         std::vector<bool> param_indirect;
     };
-
     auto emit_copy_val_to_ptr = [&](llvm::IRBuilder<>& b, llvm::Value* val, llvm::Value* dst,
                                     uint64_t dst_align,
                                     llvm::SmallVectorImpl<llvm::Instruction*>& dead_loads) {
@@ -2136,7 +2095,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
         }
         b.CreateAlignedStore(val, dst, llvm::Align(eff_align));
     };
-
     auto needs_rewrite = [&](llvm::FunctionType* ft) {
         if (ft->isVarArg()) return false;
         if (is_large_agg_type(ft->getReturnType())) return true;
@@ -2158,7 +2116,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
         info.new_ft = llvm::FunctionType::get(ret, params, false);
         return info;
     };
-
     // Phase 1: Rewrite eligible Kova functions (defined and declared) with >64B aggregate
     // return values to sret and >64B aggregate by-value parameters to readonly ptr.
     // Deterministic across all packages, shards, Debug (-O0) and Release (-O2/-O3).
@@ -2170,7 +2127,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
         old_fns_ordered.push_back(&f);
         rewritten.emplace(&f, rewrite_signature(f.getFunctionType()));
     }
-
     llvm::SmallVector<llvm::Instruction*, 64> dead_loads;
     for (llvm::Function* old_fn : old_fns_ordered) {
         auto& info = rewritten[old_fn];
@@ -2185,7 +2141,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
         if (old_fn->hasUWTable()) new_fn->setUWTableKind(old_fn->getUWTableKind());
         if (old_fn->hasSection()) new_fn->setSection(old_fn->getSection());
         if (old_fn->hasComdat()) new_fn->setComdat(old_fn->getComdat());
-
         // Copy attributes cleanly (shifting param indices when sret is prepended).
         const llvm::AttributeList old_attrs = old_fn->getAttributes();
         new_fn->addFnAttrs(llvm::AttrBuilder(ctx_, old_attrs.getFnAttrs()));
@@ -2193,32 +2148,19 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
             new_fn->addRetAttrs(llvm::AttrBuilder(ctx_, old_attrs.getRetAttrs()));
         } else {
             const uint64_t ret_align = std::max<uint64_t>(1u, dl.getABITypeAlign(old_ret_ty).value());
-            new_fn->addParamAttr(0, llvm::Attribute::NoAlias);
-            new_fn->addParamAttr(0, llvm::Attribute::WriteOnly);
-            new_fn->addParamAttr(0, llvm::Attribute::NonNull);
-            new_fn->addParamAttr(0, llvm::Attribute::NoUndef);
-            new_fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, old_ret_ty));
-            if (ret_align > 1u) {
-                new_fn->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(ret_align)));
-            }
+            apply_copy_slot_attrs(new_fn, 0u, old_ret_ty, dl.getTypeAllocSize(old_ret_ty), ret_align, true);
         }
         const unsigned shift = info.need_sret ? 1u : 0u;
         for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
             const unsigned ni = pi + shift;
             if (info.param_indirect[pi]) {
-                const uint64_t p_align = std::max<uint64_t>(
-                    1u, dl.getABITypeAlign(old_ft->getParamType(pi)).value());
-                new_fn->addParamAttr(ni, llvm::Attribute::NonNull);
-                new_fn->addParamAttr(ni, llvm::Attribute::NoUndef);
-                new_fn->addParamAttr(ni, llvm::Attribute::ReadOnly);
-                if (p_align > 1u) {
-                    new_fn->addParamAttr(ni, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(p_align)));
-                }
+                llvm::Type* pty = old_ft->getParamType(pi);
+                const uint64_t p_align = std::max<uint64_t>(1u, dl.getABITypeAlign(pty).value());
+                apply_copy_slot_attrs(new_fn, ni, pty, dl.getTypeAllocSize(pty), p_align, false);
             } else {
                 new_fn->addParamAttrs(ni, llvm::AttrBuilder(ctx_, old_attrs.getParamAttrs(pi)));
             }
         }
-
         // Transfer metadata & DWARF subprogram.
         llvm::SmallVector<std::pair<unsigned, llvm::MDNode*>, 4> mds;
         old_fn->getAllMetadata(mds);
@@ -2229,12 +2171,9 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
             new_fn->setSubprogram(sp);
             old_fn->setSubprogram(nullptr);
         }
-
         info.new_fn = new_fn;
-
         if (!old_fn->isDeclaration()) {
             new_fn->splice(new_fn->begin(), old_fn);
-
             for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
                 const unsigned ni = pi + shift;
                 llvm::Argument* old_arg = old_fn->getArg(pi);
@@ -2277,7 +2216,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
                     old_arg->replaceAllUsesWith(ld);
                 }
             }
-
             if (info.need_sret) {
                 llvm::Argument* sret_arg = new_fn->getArg(0);
                 sret_arg->setName("__large.sret");
@@ -2300,7 +2238,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
             }
         }
     }
-
     // Phase 2: Rewrite all direct calls to rewritten functions AND indirect calls
     // with >64B aggregate return or parameter types.
     std::vector<llvm::CallInst*> calls_to_rewrite;
@@ -2318,7 +2255,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
             }
         }
     }
-
     for (auto* ci : calls_to_rewrite) {
         auto* caller = ci->getFunction();
         auto* old_ft = ci->getFunctionType();
@@ -2350,7 +2286,6 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
                 new_args.push_back(ci->getArgOperand(pi));
             }
         }
-
         auto* new_call = cb.CreateCall(info.new_ft, callee_val, new_args);
         new_call->setCallingConv(ci->getCallingConv());
         const llvm::AttributeList old_call_attrs = ci->getAttributes();
@@ -2358,34 +2293,20 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
             new_call->addFnAttr(attr);
         }
         const unsigned shift = need_sret ? 1u : 0u;
-        if (need_sret) {
-            new_call->addParamAttr(0, llvm::Attribute::NoAlias);
-            new_call->addParamAttr(0, llvm::Attribute::WriteOnly);
-            new_call->addParamAttr(0, llvm::Attribute::NonNull);
-            new_call->addParamAttr(0, llvm::Attribute::NoUndef);
-            new_call->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, old_ret_ty));
-            if (ret_align > 1u) {
-                new_call->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(ret_align)));
-            }
-        }
+        if (need_sret)
+            apply_copy_slot_attrs(new_call, 0u, old_ret_ty, dl.getTypeAllocSize(old_ret_ty), ret_align, true);
         for (unsigned pi = 0; pi < ci->arg_size(); ++pi) {
             const unsigned ni = pi + shift;
             if (pi < p_ind.size() && p_ind[pi]) {
-                const uint64_t palign = std::max<uint64_t>(
-                    1u, dl.getABITypeAlign(old_ft->getParamType(pi)).value());
-                new_call->addParamAttr(ni, llvm::Attribute::NonNull);
-                new_call->addParamAttr(ni, llvm::Attribute::NoUndef);
-                new_call->addParamAttr(ni, llvm::Attribute::ReadOnly);
-                if (palign > 1u) {
-                    new_call->addParamAttr(ni, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(palign)));
-                }
+                llvm::Type* pty = old_ft->getParamType(pi);
+                const uint64_t palign = std::max<uint64_t>(1u, dl.getABITypeAlign(pty).value());
+                apply_copy_slot_attrs(new_call, ni, pty, dl.getTypeAllocSize(pty), palign, false);
             } else {
                 for (const llvm::Attribute& attr : old_call_attrs.getParamAttrs(pi)) {
                     new_call->addParamAttr(ni, attr);
                 }
             }
         }
-
         if (need_sret) {
             if (!ci->use_empty()) {
                 auto* ld = cb.CreateAlignedLoad(old_ret_ty, sret_slot, llvm::Align(ret_align));
@@ -2396,14 +2317,12 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
         }
         ci->eraseFromParent();
     }
-
     for (llvm::Instruction* dl_inst : dead_loads) {
         if (dl_inst->getParent() && dl_inst->use_empty()) {
             dl_inst->eraseFromParent();
         }
     }
     dead_loads.clear();
-
     // Phase 3: Replace non-call uses of old_fn (vtables, closures, fn_addr) and erase old_fn.
     for (llvm::Function* old_fn : old_fns_ordered) {
         llvm::Function* new_fn = rewritten[old_fn].new_fn;
@@ -2558,6 +2477,87 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
     return true;
 }
 
+// A restart in a loop must never destroy a value carried around the backedge.
+static void mark_slot(llvm::AllocaInst& slot, llvm::DominatorTree& dom,
+                      const llvm::SmallPtrSetImpl<llvm::BasicBlock*>& cyclic) {
+    using namespace llvm;
+    auto size = slot.getAllocationSize(slot.getModule()->getDataLayout());
+    if (!slot.isStaticAlloca() || slot.isArrayAllocation() ||
+        !size || size->isScalable() || !size->getFixedValue()) return;
+    SmallVector<Value*> work{&slot};
+    SmallDenseMap<BasicBlock*, Instruction*, 4> last;
+    BasicBlock* root = nullptr;
+    Instruction* first = nullptr;
+    while (!work.empty()) {
+        for (Use& u : work.pop_back_val()->uses()) {
+            auto* i = dyn_cast<Instruction>(u.getUser());
+            if (!i || !dom.isReachableFromEntry(i->getParent())) return;
+            if (isa<GetElementPtrInst, BitCastInst>(i)) {
+                work.push_back(i);
+            } else if (auto* call = dyn_cast<CallInst>(i)) {
+                if (!call->isArgOperand(&u) || call->isMustTailCall() || call->isLifetimeStartOrEnd()) return;
+                unsigned n = call->getArgOperandNo(&u);
+                auto* fn = call->getCalledFunction();
+                // For ordinary mut/borrow arguments require a proof from the actual body.
+                bool borrowed = fn && fn->hasExactDefinition() && n < fn->arg_size() &&
+                                fn->getArg(n)->getType()->isPointerTy() &&
+                                !PointerMayBeCaptured(fn->getArg(n), true);
+                StringRef name = fn && fn->isDeclaration() ? fn->getName() : StringRef();
+                // Only the input descriptor of cstr is borrowed. Its scratch buffer can escape.
+                if (!borrowed && !call->doesNotCapture(n) && !call->paramHasAttr(n, Attribute::ByVal) &&
+                    name != "keel_str_value_concat" && name != "keel_str_value_eq" &&
+                    !(n == 0 && (name == "keel_str_value_cstr" || name == "keel_str_value_copy"))) return;
+            } else if (!isa<LoadInst>(i) && !(isa<StoreInst>(i) && u.getOperandNo() == 1)) {
+                return; // Includes pointer stores, PHIs, ptrtoint and returns.
+            }
+            auto* bb = i->getParent();
+            // Once the common dominator moves up, it cannot return to a descendant.
+            root = root ? dom.findNearestCommonDominator(root, bb) : bb;
+            auto*& end = last[bb];
+            if (!end || end->comesBefore(i)) end = i;
+            if (bb == root && (!first || first->getParent() != bb || i->comesBefore(first))) first = i;
+        }
+    }
+    if (!root) return;
+    // A common dominator with no use of its own only needs a start at its branch.
+    if (first->getParent() != root) first = root->getTerminator();
+    if (cyclic.contains(root)) {
+        auto* st = dyn_cast<StoreInst>(first);
+        auto* call = dyn_cast<CallInst>(first);
+        auto* mem = dyn_cast<MemIntrinsic>(first);
+        auto* len = mem ? dyn_cast<ConstantInt>(mem->getLength()) : nullptr;
+        bool store = st && st->getPointerOperand() == &slot &&
+                     st->getValueOperand()->getType() == slot.getAllocatedType();
+        bool copy = len && mem->getRawDest() == &slot && len->equalsInt(size->getFixedValue()) &&
+                    (!isa<MemTransferInst>(mem) || cast<MemTransferInst>(mem)->getRawSource() != &slot);
+        bool result = call && call->hasStructRetAttr() && call->paramHasAttr(0, Attribute::WriteOnly) &&
+                      call->getArgOperand(0) == &slot;
+        if (!store && !copy && !result) return;
+    }
+    // Walk backwards to the start, stopping there even on backedges. End after
+    // the last use only when no successor can reach a use without restarting.
+    SmallPtrSet<BasicBlock*, 16> live;
+    SmallVector<BasicBlock*> todo;
+    for (auto [bb, end] : last) todo.push_back(bb);
+    while (!todo.empty()) {
+        auto* bb = todo.pop_back_val();
+        if (bb != root && live.insert(bb).second) todo.append(pred_begin(bb), pred_end(bb));
+    }
+    IRBuilder<>(first).CreateLifetimeStart(&slot);
+    for (auto [bb, end] : last)
+        if (none_of(successors(bb), [&](BasicBlock* s) { return live.contains(s); }))
+            IRBuilder<>(end->getNextNode()).CreateLifetimeEnd(&slot);
+}
+
+static void mark_lifetimes(llvm::Function& f) {
+    llvm::DominatorTree dom(f);
+    llvm::SmallPtrSet<llvm::BasicBlock*, 32> cyclic;
+    for (auto it = llvm::scc_begin(&f); !it.isAtEnd(); ++it)
+        if (it.hasCycle()) cyclic.insert(it->begin(), it->end());
+    for (auto& i : f.getEntryBlock())
+        if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&i)) mark_slot(*slot, dom, cyclic);
+}
+
 bool PirLowerer::run(std::string& err) {
     if (!validate_tables(err)) return false;
     init_memory_metadata();
@@ -2568,6 +2568,42 @@ bool PirLowerer::run(std::string& err) {
     if (!lower_all_pods(err)) return false;
     if (!emit_entry_wrapper(err)) return false;
     if (!rewrite_large_aggregates(err)) return false;
+    for (auto& fn : mod_) {
+        if (!fn.hasExactDefinition()) continue;
+        using A = llvm::Attribute;
+        for (auto& arg : fn.args())
+            if (arg.getType()->isPointerTy() && arg.getDereferenceableBytes() && !arg.hasAttribute(A::Captures) &&
+                !llvm::PointerMayBeCaptured(&arg, true))
+                arg.addAttr(A::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none()));
+        // Allocation and suspension contracts do not exclude drops or synchronization.
+        bool nofree = true, nosync = true, leaf = true;
+        for (auto& bb : fn) for (auto& inst : bb) {
+            nosync &= !inst.isAtomic() && !inst.isVolatile() && !llvm::isa<llvm::FenceInst>(inst);
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+                nofree &= call->hasFnAttr(A::NoFree);
+                nosync &= call->hasFnAttr(A::NoSync);
+                leaf = false;
+            }
+        }
+        if (nofree) fn.addFnAttr(A::NoFree);
+        if (nosync) fn.addFnAttr(A::NoSync);
+        if (fn.size() != 1) continue;
+        auto* ret = llvm::dyn_cast<llvm::ReturnInst>(fn.front().getTerminator());
+        if (ret && leaf) fn.addFnAttr(A::WillReturn);
+        llvm::Value* value = ret ? ret->getReturnValue() : nullptr;
+        if (!value || value->getType()->isAggregateType()) continue;
+        // At O0 a parameter may round-trip through a private stack slot.
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+            auto* slot = load->getPointerOperand();
+            auto* store = llvm::dyn_cast_or_null<llvm::StoreInst>(load->getPrevNode());
+            if (!llvm::isa<llvm::AllocaInst>(slot) || !slot->hasNUses(2) || !store ||
+                store->getPointerOperand() != slot || !store->isSimple() || !load->isSimple()) continue;
+            value = store->getValueOperand();
+        }
+        auto* arg = llvm::dyn_cast<llvm::Argument>(value);
+        if (arg && !arg->hasByValAttr() && arg->getType() == fn.getReturnType()) arg->addAttr(A::Returned);
+    }
+    for (auto& f : mod_) if (!f.isDeclaration()) mark_lifetimes(f);
     if (config_.is_windows) {
         // Multiple runtime roots can include the same package. COFF weak
         // externals alone give each copy a different fallback symbol.

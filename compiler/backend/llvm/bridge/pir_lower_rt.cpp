@@ -228,6 +228,7 @@ void PirLowerer::apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name
                 name == "keel_buf_capacity" || name == "strlen")) {
         known_runtime = true;
         fn->addFnAttr(llvm::Attribute::NoUnwind); fn->addFnAttr(llvm::Attribute::WillReturn);
+        fn->addFnAttr(llvm::Attribute::NoFree);
         fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
     } else if (name == "keel_arena_alloc" || name == "malloc" || name.starts_with("keel_alloc_")) {
         known_runtime = true;
@@ -1664,12 +1665,14 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                     llvm::Value* arg = tag;
                     if (arg->getType() != i64_ty) arg = builder_.CreateZExtOrTrunc(arg, i64_ty);
                     auto* temp = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, 384), 1, "fmt.tmp");
+                    builder_.CreateLifetimeStart(temp);
                     const char* fname = config_.is_wasm ? "snprintf" : "keel_format_snprintf";
                     auto* snp = get_runtime_fn(fname, i32_ty, {ptr_ty, word_ty, ptr_ty}, /*is_vararg=*/true);
                     const char* fmt = (spec == "x") ? "%llx" : (spec == "X") ? "%llX" : "%llu";
                     builder_.CreateCall(snp->getFunctionType(), snp,
                                         {temp, llvm::ConstantInt::get(word_ty, 384), get_c_string_global(fmt), arg});
                     push_cstr(temp);
+                    builder_.CreateLifetimeEnd(temp);
                 }
             } else {
                 const bool is_fp = types_.is_float(item.type_id) || item.v->getType()->isFloatingPointTy();
@@ -1714,6 +1717,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                         fmt = "%llu";
                     }
                     auto* temp = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, 384), 1, "fmt.tmp");
+                    builder_.CreateLifetimeStart(temp);
                     const char* fname = config_.is_wasm ? "snprintf" : "keel_format_snprintf";
                     auto* snp = get_runtime_fn(fname, i32_ty, {ptr_ty, word_ty, ptr_ty}, /*is_vararg=*/true);
                     auto* fmt_gv = get_c_string_global(fmt);
@@ -1731,6 +1735,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                         text_ptr = builder_.CreateSelect(is_nan, get_c_string_global("nan"), text_ptr);
                     }
                     push_cstr(text_ptr);
+                    builder_.CreateLifetimeEnd(temp);
                 }
             }
         }
