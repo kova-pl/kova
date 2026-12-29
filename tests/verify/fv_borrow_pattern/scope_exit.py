@@ -51,6 +51,17 @@ fn main() -> i64 {{ return 0 }}
     }
     return result.0.0.0.0.0[0]""")
 
+    def test_deep_wrapped_scope_result(self):
+        for prefix, suffix in [("Some(", ")"), ("{ ", " }")]:
+            with self.subTest(wrapper=prefix):
+                tail = prefix * 18 + "inner[..]" + suffix * 18
+                self.check_probe(f"""let result = {{
+        let inner: [2]i64 = [1, 2]
+        {tail}
+    }}
+    let _ = result
+    return 0""")
+
     def test_tail_before_defer(self):
         for initial, replacement, expected in [
             ("inner", "outer", ("E0712",)),
