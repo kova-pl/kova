@@ -36,12 +36,31 @@ typedef struct {
     atomic_bool waiting;
     int32_t slept;
     int64_t deadline;
+    int64_t manager;
 } pair;
 
 static void wait_for_peer(void *arg) {
     pair *p = arg;
     atomic_store(&p->waiting, true);
     assert(keel_completion_wait(&p->done, NULL, p->deadline) == KEEL_WAIT_OK);
+}
+
+static void yield_then_signal(void *arg) {
+    pair *p = arg;
+    // Queue the waiter on the only worker before yielding. It cannot finish inline.
+    assert(keel_vthread_spawn_native(p->manager, wait_for_peer, p) == KEEL_SPAWN_OK);
+    keel_coro_yield();
+    keel_completion_complete(&p->done);
+}
+
+static void test_single_worker_yield_before_signal(void) {
+    pair p = {.manager = keel_vthread_isolated_create(1, 2),
+              .deadline = keel_monotonic_now_ns() + 5000000000LL};
+    keel_completion_init(&p.done);
+    assert(p.manager && keel_vthread_spawn_native(p.manager, yield_then_signal, &p) == KEEL_SPAWN_OK);
+    assert(keel_vthread_join(p.manager, p.deadline));
+    assert(keel_vthread_completed(p.manager) == 2);
+    keel_vthread_destroy(p.manager);
 }
 
 static int32_t signal_peer(keel_coro_frame_hdr_t *frame, keel_task_ctx_t *ctx) {
@@ -178,6 +197,7 @@ static void test_legacy_drain(void) {
 
 int main(void) {
     test_local_yield();
+    test_single_worker_yield_before_signal();
     test_timer_assistance();
     test_saturated_workers();
     test_native_exchange();
