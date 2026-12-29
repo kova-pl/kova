@@ -79,6 +79,19 @@ def identity(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def write_receipt(dest, model_path, record):
+    require(not (dest.exists() and dest.samefile(model_path)))
+    stream = tempfile.NamedTemporaryFile(dir=dest.parent, delete=False, mode="w",
+                                         encoding="utf-8", newline="\n")
+    try:
+        with stream:
+            stream.write(encode(record) + "\n")
+        os.replace(stream.name, dest)
+    except BaseException:
+        Path(stream.name).unlink(missing_ok=True)
+        raise
+
+
 def run(compiler, opts):
     deadline = time.monotonic() + opts.timeout_ms / 1000
 
@@ -121,8 +134,7 @@ def run(compiler, opts):
         if not matches(previous, record):
             status = "stale"
     if opts.emit_receipt and status != "stale":
-        require(opts.emit_receipt.resolve() != opts.model.resolve())
-        opts.emit_receipt.write_text(encode(record) + "\n", encoding="utf-8", newline="\n")
+        write_receipt(opts.emit_receipt, opts.model, record)
     return dict(status=status, requested_depth=opts.depth, results=results,
                 counterexamples=evidence, receipt=record)
 

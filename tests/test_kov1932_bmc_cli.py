@@ -63,6 +63,24 @@ done
             self.assertEqual(self.invoke(2, "--depth=0", "--solver", stub)["status"], "solver_error")
 
     @unittest.skipUnless(shutil.which("z3"), "requires Z3")
+    def test_receipt_hardlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "model.json"
+            dest = Path(tmp) / "receipt.json"
+            shutil.copyfile(MODEL, model)
+            os.link(model, dest)
+            self.invoke(2, "--depth=1", "--emit-receipt", dest, model=model)
+            self.assertEqual(model.read_bytes(), MODEL.read_bytes())
+            self.assertTrue(dest.samefile(model))
+            dest.unlink()
+            old = Path(tmp) / "old.json"
+            old.write_text("old", encoding="utf-8")
+            os.link(old, dest)
+            report = self.invoke(0, "--depth=1", "--emit-receipt", dest, model=model)
+            self.assertEqual(old.read_text(encoding="utf-8"), "old")
+            self.assertEqual(json.loads(dest.read_text(encoding="utf-8")), report["receipt"])
+
+    @unittest.skipUnless(shutil.which("z3"), "requires Z3")
     def test_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             receipt = Path(tmp) / "receipt.json"
