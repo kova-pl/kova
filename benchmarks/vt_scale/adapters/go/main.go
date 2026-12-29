@@ -1,3 +1,4 @@
+// verify_cmd: go test benchmarks/vt_scale/adapters/go/main.go && python3 -B benchmarks/vt_scale/tests/test_vt_scale.py && git diff --check
 // Go goroutines. The harness sets GOMAXPROCS to the worker budget.
 package main
 
