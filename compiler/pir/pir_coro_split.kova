@@ -47,6 +47,16 @@ fn find_existing_decl(pool: CbpirInternPool, orig_fn_count: i64, name: String) -
     return CBPIR_NONE
 }
 
+// Mutable parameters are addresses at the raw frame ABI, including when
+// a vtable entry reorders self and context before forwarding to $sl_init.
+fn frame_param_type(pool: CbpirInternPool, fd: CbpirFuncDecl, pi: i64) -> Result[u32, String] {
+    let pm = pool.fields.index_get(cf_i64(fd.params_start) + pi)
+    if (pi == 0 && (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0) || (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 {
+        return coro_intern_ptr_mut(pool, pm.type_id)
+    }
+    return Ok(pm.type_id)
+}
+
 fn emit_sl_vinit_forwarder(pool: CbpirInternPool, abi: CoroAbiTypes,
                            vinit_fn: u32, sl_init_fn: u32) -> Result[void, String] {
     let vfd = pool.funcs.index_get(cf_i64(vinit_fn))
@@ -59,7 +69,7 @@ fn emit_sl_vinit_forwarder(pool: CbpirInternPool, abi: CoroAbiTypes,
     }
     // vinit signature: (p0=self/env, p1=ctx, p2..p_{plen-2}=args, p_{plen-1}=out)
     // sl_init signature: (ctx, self/env, args..., out)
-    let p0_self = b.emit(CBPIR_OP_PARAM, 0, pool.fields.index_get(cf_i64(vfd.params_start)).type_id, 0, 0, 0)
+    let p0_self = b.emit(CBPIR_OP_PARAM, 0, frame_param_type(pool, vfd, 0)?, 0, 0, 0)
     let p1_ctx = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 1, 0, 0)
     let cargs = DomainVec[u32].with_capacity(plen)
     defer cargs.drop()
@@ -69,8 +79,7 @@ fn emit_sl_vinit_forwarder(pool: CbpirInternPool, abi: CoroAbiTypes,
         cargs.push(p0_self)
     }
     for pi in 2..plen {
-        let pm = pool.fields.index_get(cf_i64(vfd.params_start) + pi)
-        cargs.push(b.emit(CBPIR_OP_PARAM, 0, pm.type_id, cf_u32(pi), 0, 0))
+        cargs.push(b.emit(CBPIR_OP_PARAM, 0, frame_param_type(pool, vfd, pi)?, cf_u32(pi), 0, 0))
     }
     let res = b.call_fn(pool, sl_init_fn, cargs, abi.t_ptr_void, false)?
     b.ret(res, abi.t_void)
@@ -90,12 +99,10 @@ fn declare_sl_init_with_suffix(pool: CbpirInternPool, abi: CoroAbiTypes, orig_fd
         return Err("pir_coro_split: oom sl_init ctx param")
     }
     let orig_ps = cf_i64(orig_fd.params_start); let orig_pl = cf_i64(orig_fd.params_len)
-    let is_bms = (orig_fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     for pi in 0..orig_pl {
         let pm = pool.fields.index_get(orig_ps + pi)
-        let is_mp = (pi == 0 && is_bms) || (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
-        let ptid = if is_mp { coro_intern_ptr_mut(pool, pm.type_id)? } else { pm.type_id }
-        pool.fields.try_push(CbpirField { name_sym: pm.name_sym, type_id: ptid, align: if is_mp { 8 } else { pm.align }, flags: 0 }) catch {
+        let ptid = frame_param_type(pool, orig_fd, pi)?
+        pool.fields.try_push(CbpirField { name_sym: pm.name_sym, type_id: ptid, align: if ptid != pm.type_id { 8 } else { pm.align }, flags: 0 }) catch {
             return Err("pir_coro_split: oom sl_init params")
         }
     }
@@ -310,11 +317,8 @@ fn emit_sync_wrapper(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let out_void = if ret_void { c_null } else { b.emit(CBPIR_OP_BITCAST, 0, abi.t_ptr_void, out_slot, 0, 0) }
     let init_args = DomainVec[u32].with_capacity(plen + 2); defer init_args.drop()
     init_args.push(ctx_ptr)
-    let is_bms = (orig_fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     for pi in 0..plen {
-        let pm = pool.fields.index_get(cf_i64(orig_fd.params_start) + pi)
-        let is_mp = (pi == 0 && is_bms) || (pm.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
-        let ptid = if is_mp { coro_intern_ptr_mut(pool, pm.type_id)? } else { pm.type_id }
+        let ptid = frame_param_type(pool, orig_fd, pi)?
         init_args.push(b.emit(CBPIR_OP_PARAM, 0, ptid, cf_u32(pi), 0, 0))
     }
     init_args.push(out_void)
