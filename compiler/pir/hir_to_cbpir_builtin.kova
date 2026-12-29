@@ -42,7 +42,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BITCAST,
     CBPIR_OP_BIT_XOR, CBPIR_OP_CALL,
     CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_DIV,
-    CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FOR, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_INTOP, CBPIR_OP_LE, CBPIR_OP_LOG_AND,
+    CBPIR_OP_EQ, CBPIR_OP_FIELD, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FOR, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_INTOP, CBPIR_OP_LE, CBPIR_OP_LOG_AND,
     CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOT,
     CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SPAWN_CLOSURE,
     CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_TYPED_ALLOC, CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_SUB, CBPIR_OP_STORE,
@@ -1244,9 +1244,18 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         // The view and its length must come from the same receiver.
         let block = pb.reserve_block(0)
         let sym = ctx.pool.intern_sym("$view_base_" + hir_fmt_u32(block))?
-        let ty = pb.insts.index_get(h2c_i64(r0.0)).type_id
-        let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, r0.0, ty, span)
-        let sv = pb.emit_val(CBPIR_OP_VAR, 0, ty, sym, 0, 0, span)
+        // An inline String stores its bytes in the receiver itself. Bind
+        // the place once so the view cannot point into a temporary copy.
+        let receiver = pb.insts.index_get(h2c_i64(r0.0))
+        let ty = receiver.type_id
+        let op = receiver.opcode
+        let borrow = ty == ctx.str_tid && (op == CBPIR_OP_VAR || op == CBPIR_OP_FIELD ||
+            op == CBPIR_OP_DEREF || op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_SLICE_INDEX)
+        let storage = if borrow { h2c_mut_arg_ptr_type(mut ctx, ty)? } else { ty }
+        let init = if borrow { pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, storage, r0.0, 1, 0, span) } else { r0.0 }
+        let binding = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, init, storage, span)
+        let base = pb.emit_val(CBPIR_OP_VAR, 0, storage, sym, 0, 0, span)
+        let sv = if borrow { pb.emit_val(CBPIR_OP_DEREF, 0, ty, base, 0, 0, span) } else { base }
         let lstart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
         let _ = ctx.pool.push_extra(sv)?
