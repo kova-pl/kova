@@ -87,6 +87,16 @@ typedef void* (*keel_sl_entry_fn_t)(void* arg);
 typedef void (*keel_sl_resume_fn_t)(void* handle);
 typedef void (*keel_sl_destroy_fn_t)(void* handle);
 
+/* Monotonic process counters, independent of scheduler lifetime. */
+typedef struct keel_execution_stats {
+    uint64_t stackless_tasks_started;
+    uint64_t native_os_thread_tasks_started;
+    uint64_t stackless_steals;
+    uint64_t ready_fastpath_hits;
+} keel_execution_stats_t;
+
+keel_execution_stats_t keel_execution_stats(void);
+
 typedef struct keel_sl_stats {
     int64_t spawned;
     int64_t completed;

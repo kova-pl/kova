@@ -43,6 +43,7 @@ typedef struct {
     keel_task_envelope_64b_t* saved_envelope;
     keel_exec_rec_t* bound_carrier;
     sl_wait_target_t wake_target;
+    bool started;
 } sl_task_platform_t;
 
 typedef struct {
@@ -387,7 +388,26 @@ void kova_sl_task_free(sl_task_view_t* view) {
 
 /* Bind TaskLocalCtx into the carrier's TLS slot for the duration of one step
  * (including cooperative destruction) and restore before parking or exit. */
+static _Atomic uint64_t sl_starts, thread_starts, sl_steals, ready_hits;
+
+void kova_record_task_thread(void) {
+    atomic_fetch_add_explicit(&thread_starts, 1, memory_order_relaxed);
+}
+
+keel_execution_stats_t keel_execution_stats(void) {
+    return (keel_execution_stats_t){
+        atomic_load_explicit(&sl_starts, memory_order_relaxed),
+        atomic_load_explicit(&thread_starts, memory_order_relaxed),
+        atomic_load_explicit(&sl_steals, memory_order_relaxed),
+        atomic_load_explicit(&ready_hits, memory_order_relaxed)
+    };
+}
+
 void kova_sl_bind_ctx(sl_task_view_t* view) {
+    if (!view->platform->started) {
+        view->platform->started = true;
+        atomic_fetch_add_explicit(&sl_starts, 1, memory_order_relaxed);
+    }
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
     platform->bound_carrier = keel_task_current_exec();

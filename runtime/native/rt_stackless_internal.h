@@ -249,5 +249,6 @@ struct keel_task_ctx {
 #endif
 
 #if !defined(KEEL_WASM_MINIMAL)
+void kova_record_task_thread(void);
 void keel_async_slab_read_stats(keel_sl_stats_t* stats);
 #endif

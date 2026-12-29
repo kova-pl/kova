@@ -604,6 +604,7 @@ static void exec_thread_main(void* arg) {
 static void exec_resume_thread(keel_exec_rec_t* rec) {
     if (!rec->os_thread_started) {
         if (!keel_os_thread_start(&rec->os_thread, exec_thread_main, rec)) abort();
+        kova_record_task_thread();
         rec->os_thread_started = true;
     }
     keel_os_mutex_lock(&rec->step_gate);
