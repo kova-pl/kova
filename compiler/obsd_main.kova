@@ -141,7 +141,7 @@ fn obsd_discover(directory: ObsdDirectory, limit: i64) -> Result[ObsServerDiscov
     let mut cursor = Bytes.try_with_capacity(8) catch { return Err(ObsMtlsErr.Memory) }
     defer cursor.drop()
     let kind = unsafe { builtin.ptr_cast[*mut i64](cursor.as_mut_ptr()) }
-    let next: fn() -> Result[Option[String], ObsMtlsErr] = move || -> Result[Option[String], ObsMtlsErr] {
+    let next: fn() -> Result[Option[String], ObsMtlsErr] = || -> Result[Option[String], ObsMtlsErr] {
         if !obsd_directory_current(directory) { return Err(ObsMtlsErr.Io) }
         let name = unsafe { keel_rt_host_dir_next(directory.handle, kind) }
         let status = unsafe { *kind }
@@ -149,7 +149,7 @@ fn obsd_discover(directory: ObsdDirectory, limit: i64) -> Result[ObsServerDiscov
         if status == 0 { return Ok(None) }
         return Ok(Some(name))
     }
-    let eligible: fn(String) -> bool = move |name: String| -> bool {
+    let eligible: fn(String) -> bool = |name: String| -> bool {
         let Some(move identity) = obsd_socket_identity(directory, name) else { return false }; identity.drop(); return true
     }
     return obs_server_discover(next, eligible, limit)
@@ -212,15 +212,15 @@ fn obsd_authorize(peer: String) -> Option[ObsServerPermission] {
 }
 fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, mut request: ObsFrame, deadline: u64) -> Option[ObsFrame] {
     let id = ObsRequestId { opcode: request.opcode, request_id: request.request_id }
-    let exchange: fn(String, ObsFrame) -> Option[ObsFrame] = move |name: String, frame: ObsFrame| -> Option[ObsFrame] {
+    let exchange: fn(String, ObsFrame) -> Option[ObsFrame] = |name: String, frame: ObsFrame| -> Option[ObsFrame] {
         let exchange_deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000
         let until = if exchange_deadline < deadline { exchange_deadline } else { deadline }
         let header = ObsStubFrameHeader { opcode: frame.opcode, flags: frame.flags, request_id: frame.request_id, status: frame.status }
         return obsd_exchange(directory, name, header, frame.payload.as_slice(), until)
     }
-    let audit: fn(String) -> bool = move |record: String| -> bool { return obsd_audit(options.audit_log, record) }
+    let audit: fn(String) -> bool = |record: String| -> bool { return obsd_audit(options.audit_log, record) }
     let mut config = ObsServerConfig { targets: Vec[ObsServerTarget].new(), authorize: obsd_authorize, exchange: exchange, audit: audit }
-    let finish: fn(i64) -> Option[ObsFrame] = move |status: i64| -> Option[ObsFrame] {
+    let finish: fn(i64) -> Option[ObsFrame] = |status: i64| -> Option[ObsFrame] {
         let _logged = audit(obs_server_audit_record(peer, "", id, obs_status_name(status)))
         return obs_server_reply(id, status)
     }
@@ -238,8 +238,8 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, m
     let Some(move manifest) = kova_obs_server_dispatch(name, mut manifest_req, options.max_tokens, exchange) else { return finish(OBS_UNAVAILABLE) }; defer manifest.payload.drop()
     if manifest.opcode != 1 || manifest.request_id != request.request_id || manifest.status != OBS_OK || manifest.flags != 0 || manifest.payload.len() != 256 { return finish(OBS_UNAVAILABLE) }
     let build = manifest.payload.slice_copy(0, 32) catch { return None }; config.targets.push(ObsServerTarget { instance: name, build_id: move build })
-    let mut server = obs_server_create(move config) catch { return finish(OBS_UNAVAILABLE) }; defer obs_server_destroy(move server)
-    return kova_obs_server_route(mut server, peer, mut request, options.max_tokens)
+    obs_validate_targets(config) catch { return finish(OBS_UNAVAILABLE) }
+    return obs_route_config(config, peer, mut request, options.max_tokens)
 }
 fn obsd_accept_recoverable(error: ObsMtlsErr) -> bool {
     return error == ObsMtlsErr.Idle || error == ObsMtlsErr.AcceptRetry || error == ObsMtlsErr.Rejected || error == ObsMtlsErr.Identity
