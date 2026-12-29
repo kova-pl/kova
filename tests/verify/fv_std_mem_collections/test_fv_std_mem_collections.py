@@ -21,7 +21,7 @@ COMPILER = os.environ.get("KOVA_BIN") or next(
 
 # An independent manifest prevents silently dropping a target or a fixture.
 PROOFS = {
-    "region": "arena_bump padded_need arena_activate buffer_alloc rewind mark_round_trip arena_reset",
+    "region": "arena_bump padded_need arena_activate buffer_alloc rewind mark_round_trip arena_reset buffer_reset_reuse",
     "handles": "pool_release pool_acquire bump pool_accepts_old slot_resolve_old slot_insert_inverse slot_inverse",
     "sequences": "physical power_two_tail inline_tail ring_push ring_pop vector_push",
     "btree": "split_counts merge_counts split_order merge_order",
@@ -35,6 +35,7 @@ MUTANTS = {
         "bump_extra_byte": lambda used, budget, need, result: used + need == budget < result,
         "buffer_ignores_padding": lambda used, capacity, start, size, result:
             start == (used + 7) // 8 * 8 and used + size <= capacity < result == start + size,
+        "buffer_keeps_cursor": lambda used, capacity, result: 0 < used == result < capacity,
         "rewind_forward": lambda used, budget, mark, result: used <= budget and used < mark == result,
         "reset_keeps_id": lambda generation, cursor, result: result == cursor == generation,
     },
@@ -184,6 +185,7 @@ class SourceAnchors(unittest.TestCase):
                      "impl Allocator for FixedBufferAllocator",
                      "let start = layout_round_up(self.used, layout.align)",
                      "start.checked_add(layout.size)", "if end > self.capacity", "self.used = end")
+        self.anchors("std/alloc/alloc.kova", "pub fn reset(mut self) -> void { self.used = 0 }")
         arena = "std/mem/scope_arena.kova"
         self.anchors(arena, "(*st).completed_used + ((*st).cur_ptr - (*st).chunk_start)", function="scope_used")
         self.anchors(arena, "let need_u = pad_u + builtin.bitcast[u64](bytes)",
