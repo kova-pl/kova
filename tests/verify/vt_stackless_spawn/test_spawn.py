@@ -1,3 +1,4 @@
+# verify_cmd: bash tests/verify/vt_stackless_spawn/verify.sh
 """Run with KOVA_BIN pointing to the compiler under test."""
 
 import os
