@@ -1812,6 +1812,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_cgu_shard_direct_fallback
         kova_rt_abi_parity_checker
         kova_llvm_bridge_abi_tests
+        kova_llvm_attrs_effects
         kova_llvm_bridge_worker_cache
         kova_cli_sanitizer_e2e_kov1705
         kova_stage2_no_stage0

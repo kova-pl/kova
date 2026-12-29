@@ -228,6 +228,7 @@ void PirLowerer::apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name
                 name == "keel_buf_capacity" || name == "strlen")) {
         known_runtime = true;
         fn->addFnAttr(llvm::Attribute::NoUnwind); fn->addFnAttr(llvm::Attribute::WillReturn);
+        fn->addFnAttr(llvm::Attribute::NoFree);
         fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
     } else if (name == "keel_arena_alloc" || name == "malloc" || name.starts_with("keel_alloc_")) {
         known_runtime = true;
