@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -82,6 +83,38 @@ class FrameTests(unittest.TestCase):
         self.assertIn('__recursive$sl_init"(', resume)
         self.assertNotIn("__recursive$sl_init_in_place", resume)
         self.assertGreater(self.frame_size("recursive"), 0)
+
+
+class CleanupTests(unittest.TestCase):
+    def check_drops(self, source, initialized, early_drops, result):
+        """Compare snapshots immediately before and after each cancellation."""
+        yields = len(initialized)
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / "owned.o"
+            exe = Path(tmp) / "drive"
+            build(source, obj, "--emit-obj", "--shared")
+            runtime = KOVA.parent / ("libkova_rt.dylib" if sys.platform == "darwin"
+                                     else "libkova_rt.so")
+            run(os.environ.get("CC", "cc"), "-I", "runtime/abi/include", "-I", "runtime/native",
+                f"-DYIELDS={yields}", HERE / "drive.c", obj, runtime,
+                f"-Wl,-rpath,{runtime.parent}", "-o", exe)
+            rows = [list(map(int, line.split())) for line in run(exe).splitlines()]
+
+        self.assertEqual(len(rows), 2 * (yields + 2))
+        for stop, count in enumerate([0, *initialized, initialized[-1]]):
+            with self.subTest(stop=stop):
+                complete = stop == yields + 1
+                value = result if complete else -1
+                active = range(1, count + 1)
+                dropped = active if complete else early_drops.get(stop, ())
+                before, after = rows[2 * stop:2 * stop + 2]
+                self.assertEqual(before, [value] + [int(i in dropped) for i in range(81)])
+                self.assertEqual(after, [value] + [int(i in active) for i in range(81)])
+
+    def test_destroy_at_every_yield(self):
+        # Token 3 belongs to the embedded child. Its normal return must
+        # retire it before the parent yields again with tokens 1, 2 and 4.
+        self.check_drops(HERE / "owned.kova", [1, 3, 4, 5], {3: [3], 4: [3]}, 12345)
 
 
 if __name__ == "__main__":
