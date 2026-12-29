@@ -442,12 +442,18 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         )
         self._write(
             "filter_ws/beta/tests/beta_test.kova",
-            'package beta_test\n@test("beta_ws")\nfn test_beta_ws() -> void { assert_eq(1, 1) }\n',
+            'package beta_test\nimport std.process.{exit}\n'
+            '@test("exit_case")\nfn test_exit_case() -> void { exit(78) }\n'
+            '@test("beta_ws")\nfn test_beta_ws() -> void { assert_eq(1, 1) }\n',
         )
         r_ws_hit = self._run("test", "--workspace", "--filter", "alpha_ws", cwd=ws_dir)
         self.assertEqual(r_ws_hit.returncode, 0, r_ws_hit.stdout + r_ws_hit.stderr)
         self.assertIn("[PASS] test_alpha_ws", r_ws_hit.stdout)
         self.assertNotIn("test_beta_ws", r_ws_hit.stdout)
+
+        exited = self._run("test", "--workspace", "--filter", "exit_case", cwd=ws_dir)
+        self.assertEqual(exited.returncode, 78, exited.stdout + exited.stderr)
+        self.assertNotIn("0 tests matched filter", exited.stderr)
 
         r_ws_miss = self._run("test", "--workspace", "--filter", "no_member_matches_xyz", cwd=ws_dir)
         self.assertNotEqual(r_ws_miss.returncode, 0, "workspace zero-match --filter must fail")
