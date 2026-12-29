@@ -1,3 +1,7 @@
+import json
+import os
+import unittest
+
 from support import KOVA, KovaCase
 
 
@@ -35,6 +39,27 @@ fn main() -> i64 { return part() + rest() }
         entry.unlink()
         result = self.invoke(KOVA, "check", "app", expect=1)
         self.assertIn("missing or escaping entry cmd/start.kova", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "daemon uses Unix sockets")
+    def test_warm_daemon_rebinds_path_dependency(self):
+        entry = self.write("app/src/main.kova", "package app\nimport helper\nfn main() -> i64 { return part() }\n")
+        for directory, value in (("good", "42"), ("bad", "true")):
+            self.write(f"{directory}/mod.kova", 'Mod { name: "helper" }\n')
+            self.write(f"{directory}/src/lib.kova", f"package helper\npub fn part() -> i64 {{ return {value} }}\n")
+
+        sock = self.root / "d.sock"
+        self.invoke(KOVA, "daemon", "start", "--socket", sock, "--idle-secs", "60")
+        self.addCleanup(self.invoke, KOVA, "daemon", "stop", "--socket", sock, expect=None)
+
+        def check(directory, expect):
+            self.write("app/mod.kova", 'Mod { name: "app", deps: { helper: { path: "../' + directory + '" } } }\n')
+            result = self.invoke(KOVA, "daemon", "query-check", entry, "--socket", sock, "--json", expect=expect)
+            return json.loads(result.stdout)
+
+        self.assertGreater(check("good", 0)["recomputed_pkgs"], 0)
+        self.assertEqual(check("good", 0)["recomputed_pkgs"], 0)
+        self.assertGreater(check("bad", 1)["total_errors"], 0)
+        self.assertEqual(check("good", 0)["total_errors"], 0)
 
     def test_invalid_dependency_entry_does_not_fall_back(self):
         self.write("app/mod.kova", 'Mod { name: "app", deps: { helper: { path: "../helper" } } }\n')

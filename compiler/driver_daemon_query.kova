@@ -44,6 +44,7 @@ struct DaemonQueryMeta {
 pub struct DaemonQueryState {
     pub db: QueryDb,
     qmeta: DomainVec[DaemonQueryMeta],
+    dependency_key: u64 = 0,
 }
 
 pub struct WorkspaceDb {
@@ -97,8 +98,9 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
                 workspaces.set(j, workspaces.index_get(j + 1))
                 j += 1
             }
+            let response = workspace_response(active, req.cwd, path, bundle)
             workspaces.set(j, active)
-            return workspace_response(workspaces.index_get(j), req.cwd, path, bundle)
+            return response
         }
         i += 1
     }
@@ -121,7 +123,7 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
     let shared_hits = if !workspaces.is_empty() && workspaces.index_get(0).shared_sysroot_key == bundle { 1 } else { 0 }
     let query_state = with (mem: workspace_arena) { daemon_query_state_for_bundle(compiler, bundle) }
     let query_meta = query_state.qmeta.index_get(0)
-    let ws = with (mem: workspace_arena) {
+    let mut ws = with (mem: workspace_arena) {
         WorkspaceDb {
             key: WorkspaceKey { root: copy_string(root), target: copy_string(req.target),
                 mode: copy_string(mode), sysroot: copy_string(bundle) },
@@ -141,15 +143,16 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
             rehydrate_events: 0,
         }
     }
+    let response = workspace_response(ws, req.cwd, path, bundle)
     workspaces.push(ws)
-    return workspace_response(workspaces.index_get(workspaces.len() - 1), req.cwd, path, bundle)
+    return response
 }
 
-fn workspace_response(ws: WorkspaceDb, cwd: String, path: String, bundle: String) -> String {
+fn workspace_response(mut ws: WorkspaceDb, cwd: String, path: String, bundle: String) -> String {
     let source = unsafe { keel_read_file(path) }
     let key = flat_cas_key("query_pkg", sha256_hex(source), "", ws.key.target, ws.key.mode)
     let _ = flat_cas_store_contains(ws.flat_cas, key)
-    let resp = daemon_query_check_entry(ws.arena, ws.state, cwd, path, bundle, ws.key.target)
+    let resp = daemon_query_check_entry(ws.arena, ws.state, ws.compiler_exe, cwd, path, bundle, ws.key.target)
     defer daemon_query_check_response_destroy(resp)
     let encoded = daemon_encode_query_check_response(resp)
     if let Ok(blob) = DomainBytes.owned_from_str(encoded) {
@@ -381,7 +384,7 @@ fn daemon_query_make_error_resp(entry: String, msg: String, state: DaemonQuerySt
     }
 }
 
-pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
+pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQueryState, compiler: String,
                                 cwd: String, entry_path: String,
                                 sysroot_override: String, target: String) -> DaemonQueryCheckResponse {
     let started_ns = unsafe { keel_monotonic_now_ns() }
@@ -400,6 +403,18 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
         defer dependencies.drop()
         let roots = scan_discover_search_roots_locked(resolved_input, "", locked, root_entry)
         defer roots.destroy()
+        // The DAG includes every registered package. Retire the old graph when
+        // a binding changes, including removed edges and same-content moves.
+        let mut key = query_hash_fnv64(roots.mod_name + "\n" + root_entry)
+        for dep in dependencies {
+            key = qdb_fnv_mix_str(key, dep.importer + "\n" + dep.alias + "\n" + dep.package + "\n" +
+                dep.instance + "\n" + dep.root + "\n" + dep.entry_file + "\n")
+        }
+        if state.dependency_key != key && state.dependency_key != 0 {
+            daemon_query_state_destroy(state)
+            state = daemon_query_state_for_bundle(compiler, sysroot_override)
+        }
+        state.dependency_key = key
         let entry_abs = copy_string(if !str_eq(roots.entry_file, "") { roots.entry_file } else { resolved_input })
         let st = query_stat_file(entry_abs)
         if !st.exists {
@@ -496,7 +511,18 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
                 let imp = copy_string(hdr.imports.index_get(ii))
                 ii += 1
                 drec.imports.push(imp)
-                if let Some(existing_pid) = resolve_import_to_pkg(imp, state.db.pkg_by_name) {
+                let resolved_files = DomainVec[String].with_capacity(4)
+                defer resolved_files.destroy()
+                let importer = match scan_owner(cur_path, dependencies) {
+                    Some(dep) => dep.package, None => roots.mod_name
+                }
+                let bound = scan_bound_import(roots, dependencies, importer, imp, include_tests, resolved_files) catch err {
+                    hdr.destroy()
+                    return daemon_query_make_error_resp(entry_abs, err, state, started_ns)
+                }
+                let mut cached: Option[u32] = None
+                if !bound { cached = resolve_import_to_pkg(imp, state.db.pkg_by_name) }
+                if let Some(existing_pid) = cached {
                     // Refresh on-disk files of already-known user packages (skipping <sysroot>:* virtual sentinels).
                     let existing_pkg = state.db.pkgs.index_get(qdb_i64(existing_pid))
                     let mut efi: i64 = 0
@@ -510,16 +536,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
                             queue.push(epath)
                         }
                     }
-                } else if !disc_by_name.contains(imp) {
-                    let resolved_files = DomainVec[String].with_capacity(4)
-                    defer resolved_files.destroy()
-                    let importer = match scan_owner(cur_path, dependencies) {
-                        Some(dep) => dep.package, None => roots.mod_name
-                    }
-                    let bound = scan_bound_import(roots, dependencies, importer, imp, include_tests, resolved_files) catch err {
-                        hdr.destroy()
-                        return daemon_query_make_error_resp(entry_abs, err, state, started_ns)
-                    }
+                } else if bound || !disc_by_name.contains(imp) {
                     let resolved = bound || scan_resolve_import_files(imp, roots, include_tests, resolved_files)
                     if !resolved && resolved_files.len() == 0 {
                         scan_find_header(scan_path_dirname(cur_path), imp, resolved_files)
@@ -853,9 +870,9 @@ pub fn daemon_query_check_standalone(compiler_exe: String, cwd: String, entry_pa
     let arena = ArenaMgr.unbounded()
     defer arena.destroy()
     return with (mem: arena) {
-        let state = daemon_query_state_for_bundle(compiler_exe, sysroot_override)
+        let mut state = daemon_query_state_for_bundle(compiler_exe, sysroot_override)
         defer daemon_query_state_destroy(state)
-        let resp = daemon_query_check_entry(arena, state, cwd, entry_path, sysroot_override, target)
+        let resp = daemon_query_check_entry(arena, state, compiler_exe, cwd, entry_path, sysroot_override, target)
         defer daemon_query_check_response_destroy(resp)
         daemon_query_render_check_output(resp, json_mode, out, err)
     }
