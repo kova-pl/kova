@@ -13,7 +13,7 @@ KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build-mac-rel/kova")).resolve()
 
 
 class EvalOnce(unittest.TestCase):
-    def run_case(self, fixture, *, release, coroutine, fail=False):
+    def run_case(self, fixture, *, release, coroutine, replace=None, failure=None):
         source = (HERE / fixture).read_text(encoding="utf-8")
         test_name = "check_" + Path(fixture).stem
         if not coroutine:
@@ -25,9 +25,10 @@ class EvalOnce(unittest.TestCase):
                 f"fn {test_name}()",
                 f"fn {test_name}() {{ sync_body() }}\n\n@no_suspend\n@inline(never)\nfn sync_body()",
             )
-        if fail:
-            self.assertEqual(source.count('"expected"'), 1)
-            source = source.replace('"expected"', '"wrong"')
+        if replace:
+            old, new = replace
+            self.assertEqual(source.count(old), 1)
+            source = source.replace(old, new)
 
         with tempfile.TemporaryDirectory(prefix="kova-eval-once-") as tmp:
             path = Path(tmp) / fixture
@@ -43,9 +44,9 @@ class EvalOnce(unittest.TestCase):
             )
 
         output = result.stdout
-        if fail:
+        if failure:
             self.assertNotEqual(result.returncode, 0, output)
-            self.assertIn('assertion failed: "expected" != "wrong"', output)
+            self.assertIn(failure, output)
         else:
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("[PASS] " + test_name, output)
@@ -57,12 +58,39 @@ class EvalOnce(unittest.TestCase):
             for coroutine in (False, True):
                 for fail in (False, True):
                     with self.subTest(release=release, coroutine=coroutine, fail=fail):
-                        log = self.run_case("owned.kova", release=release,
-                                            coroutine=coroutine, fail=fail)
+                        log = self.run_case(
+                            "owned.kova", release=release, coroutine=coroutine,
+                            replace=('"expected"', '"wrong"') if fail else None,
+                            failure='assertion failed: "expected" != "wrong"' if fail else None,
+                        )
                         events = [line for line in log.splitlines() if line.startswith("event ")]
                         expected = ["event move", "event eval", "event drop"]
                         if not fail:
                             expected.append("event done")
+                        self.assertEqual(events, expected, log)
+
+    def test_direct_operands(self):
+        # Count each operand on stderr, including paths that never return.
+        lhs, rhs, done = "event drop lhs", "event drop rhs", "event done"
+        cases = {
+            "pass": (None, [rhs, lhs, done]),
+            "fresh": (None, [rhs, lhs, done]),
+            "mixed": (None, [lhs, done, rhs]),
+            "fail": ("assertion failed: left != right", [rhs, lhs]),
+            "borrow": (None, [done, rhs, lhs]),
+            "panic": ("rhs panic", ["event panic", lhs]),
+            "early": (None, ["event return", lhs]),
+        }
+        for release in (False, True):
+            for coroutine in (False, True):
+                for mode, (failure, expected) in cases.items():
+                    with self.subTest(release=release, coroutine=coroutine, mode=mode):
+                        log = self.run_case(
+                            "direct.kova", release=release, coroutine=coroutine,
+                            replace=('let mode = "pass"', f'let mode = "{mode}"'),
+                            failure=failure,
+                        )
+                        events = [line for line in log.splitlines() if line.startswith("event ")]
                         self.assertEqual(events, expected, log)
 
     def test_operand_order_and_views(self):
