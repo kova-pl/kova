@@ -21,6 +21,7 @@ import stage1.hir.cfg_place_state.{
     flow_exit, flow_join, loop_header, loop_exit, place_transfer
 }
 import stage1.pir.cbpir_format.{
+    CbpirCleanupBinding, cbpir_cleanup_lookup, cbpir_aggregate_key, CBPIR_BIND_MOVE, CBPIR_BIND_INIT,
     CBPIR_BLKF_DEFERRED, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE,
     CBPIR_FN_MAY_SUSPEND,
     CBPIR_NONE, CBPIR_IF_SCOPED,
@@ -51,7 +52,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.runtime_abi.{str_at, str_len, str_slice, str_starts_with}
 import std.fmt.{fmt_i64}
-import std.text.{find_byte_offset, parse_i64}
+import std.text.{parse_i64}
 
 pub const CLEANUP_OK: i64 = 0
 pub const CLEANUP_ERR_LEAKED: i64 = 1
@@ -236,12 +237,8 @@ pub fn co_parse_place_sym(sym: String) -> CoPlaceHead {
         if parsed.next < str_len(sym) { path = str_slice(sym, parsed.next, str_len(sym)) }
         return CoPlaceHead { owner: parsed.v, kind: PLACE_FIELD, path: path }
     }
-    if str_starts_with(sym, "$df_agg_") {
-        let expr = co_parse_prefix_i64(sym, 8)
-        let field = co_parse_prefix_i64(sym, expr.next + 1)
-        if expr.v >= 0 && field.v >= 0 {
-            return CoPlaceHead { owner: expr.v, kind: PLACE_AGG, path: fmt_i64(field.v) }
-        }
+    if let Some(pair) = cbpir_aggregate_key(sym) {
+        return CoPlaceHead { owner: pair.0, kind: PLACE_AGG, path: fmt_i64(pair.1) }
     } else if str_starts_with(sym, "$df_") {
         let owner = co_parse_prefix_i64(sym, 4)
         if owner.v >= 0 {
@@ -261,6 +258,7 @@ fn co_parse_sym(blob: DomainBytes, sym: u32) -> String {
 }
 
 struct CoPodView {
+    metadata: u32 = 0,
     ok: bool,
     pod: i64,
     blocks_start: i64,
@@ -284,6 +282,7 @@ fn co_pod_view(blob: DomainBytes, pod_index: i64, pod_count: i64) -> CoPodView {
     let pod = cbpir_read_pod(blob, co_u32(pod_index)) catch { return co_pod_view_err(pod_index) }
     return CoPodView {
         ok: true,
+        metadata: pod.reserved,
         pod: pod_index,
         blocks_start: co_i64(pod.blocks_start),
         blocks_len: co_i64(pod.blocks_len),
@@ -332,6 +331,16 @@ fn co_place_value_unknown() -> CoPlaceValue {
     return CoPlaceValue { owner: -1, kind: PLACE_UNKNOWN, path: "", place: "" }
 }
 
+fn co_binding_path(blob: DomainBytes, row: CbpirCleanupBinding) -> String {
+    let mut path = ""
+    for i in 0..co_i64(row.path_len) {
+        let field = cbpir_read_extra_u32(blob, row.path_start + co_u32(i)) catch { return "" }
+        if co_i64(row.kind) != PLACE_AGG { path = path + "." }
+        path = path + fmt_i64(co_i64(field))
+    }
+    return path
+}
+
 fn co_place_of_value(blob: DomainBytes, t: CoPodView, val: i64) -> CoPlaceValue {
     if val < 0 || val >= t.insts_len { return co_place_value_unknown() }
     let mut cur = val
@@ -341,6 +350,15 @@ fn co_place_of_value(blob: DomainBytes, t: CoPodView, val: i64) -> CoPlaceValue 
         let ins = co_inst_at(blob, t, cur)
         if ins.opcode == CBPIR_OP_VAR || ins.opcode == CBPIR_OP_LET {
             let sym = co_parse_sym(blob, ins.op0)
+            if t.metadata != 0 {
+                if let Some(row) = cbpir_cleanup_lookup(blob, t.metadata, co_u32(cur)) {
+                    let owner = if row.owner == CBPIR_NONE { -1 } else { co_i64(row.owner) }
+                    return CoPlaceValue {
+                        owner: owner, kind: co_i64(row.kind), path: co_binding_path(blob, row) + path, place: sym
+                    }
+                }
+                return CoPlaceValue { owner: -1, kind: PLACE_TEMP, path: path, place: sym }
+            }
             let parsed = co_parse_place_sym(sym)
             if parsed.kind != PLACE_UNKNOWN {
                 let full_path = parsed.path + path
@@ -734,7 +752,25 @@ fn co_order_problem(blob: DomainBytes, ctx: CoOrder, id: u32, mut rep: CleanupRe
     co_add(mut rep, site, code, detail + ctx.site.place)
 }
 
-fn co_order_write(blob: DomainBytes, ctx: CoOrder, ins: CbpirInst, state: i64) -> i64 {
+fn co_order_write(blob: DomainBytes, ctx: CoOrder, id: u32, ins: CbpirInst, state: i64) -> i64 {
+    if let Some(row) = cbpir_cleanup_lookup(blob, ctx.pod.metadata, id) {
+        if ctx.site.edge == EDGE_DROP_OBLIGATION && co_parse_sym(blob, row.destination) == ctx.site.place {
+            if row.role == CBPIR_BIND_MOVE { return place_transfer(state, Transfer.Disarm) }
+            if row.role == CBPIR_BIND_INIT && ins.opcode != CBPIR_OP_LET {
+                return place_transfer(state, Transfer.Arm)
+            }
+            // A guard LET can start disarmed (builder fields).
+            if let Some(bits) = co_const_bits(blob, ctx.pod, co_assignment_value(blob, ins)) {
+                if bits == 0 { return place_transfer(state, Transfer.Disarm) }
+                return LIVE
+            }
+        }
+        if co_i64(row.kind) == PLACE_TEMP && co_parse_sym(blob, row.root) == ctx.payload.place &&
+           co_prefix_path(co_binding_path(blob, row), ctx.payload.path) {
+            return place_transfer(state, Transfer.Replace)
+        }
+        return state
+    }
     let sym = co_assignment_sym(blob, ctx.pod, ins)
     if ctx.site.edge == EDGE_DROP_OBLIGATION && sym == ctx.site.place {
         if let Some(bits) = co_const_bits(blob, ctx.pod, co_assignment_value(blob, ins)) {
@@ -799,7 +835,7 @@ fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: 
     }
     if flow.next == 0 { return flow }
     if op == CBPIR_OP_LET || op == CBPIR_OP_SET {
-        flow.next = co_order_write(blob, ctx, ins, flow.next)
+        flow.next = co_order_write(blob, ctx, id, ins, flow.next)
     } else if op == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_FREE && ctx.site.edge == EDGE_BOX_FREE &&
         co_i64(co_extra(blob, ins.op0, 1)) == ctx.site.value {
         if (flow.next & DEAD) != 0 {
