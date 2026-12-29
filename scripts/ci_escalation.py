@@ -27,7 +27,13 @@ NATIVE_SOURCE_SUFFIXES = (
 MACOS_MARKERS = ("macos", "darwin", "metal", "apple", "macho", "cocoa")
 MERGE_GROUP_MACOS_ONLY_MARKERS = ("arm64", "aarch64", "dylib", "codesign")
 WINDOWS_MARKERS = ("windows", "win32", "msvc", "mingw", "pe_coff", "d3d")
-HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
+# Inputs rewritten by cmake/prepare_stage0_std.py for the portable seed.
+STAGE0_ADAPTER_INPUTS = frozenset({
+    "std/collections/map.kova",
+    "std/collections/key.kova",
+    "compiler/storage/map.kova",
+})
+HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | STAGE0_ADAPTER_INPUTS | frozenset({
     "compiler/target_abi.kova",
     "stage1/target_abi.kova",
     "scripts/ci_cache_helper.py",
@@ -39,7 +45,7 @@ HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
     "toolchain.lock",
 })
 HIGH_RISK_DIRECTORIES = ("bootstrap/", "compiler/", "cmake/", "scripts/bootstrap")
-COLD_SEED_FILES = frozenset({
+COLD_SEED_FILES = STAGE0_ADAPTER_INPUTS | frozenset({
     "compiler/target_abi.kova",
     "scripts/ci_cache_helper.py",
     "scripts/check_rt_abi_parity.py",

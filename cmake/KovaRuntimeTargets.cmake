@@ -293,6 +293,17 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
         ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
 endif()
 
+# Compile the PAL's layout assertions against the actual Kova offsets.
+foreach(layout IN ITEMS runtime/coro/stackless.kova runtime/sched/manager.kova)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${layout}")
+    file(STRINGS "${layout}" offsets REGEX "^const [STM]_[A-Z_]+: usize = [0-9]+$")
+    foreach(offset IN LISTS offsets)
+        string(REPLACE "const " "KOVA_" offset "${offset}")
+        string(REPLACE ": usize = " "=" offset "${offset}")
+        set_property(SOURCE runtime/native/rt_stackless_pal.c APPEND PROPERTY COMPILE_DEFINITIONS "${offset}")
+    endforeach()
+endforeach()
+
 add_library(kova_rt_sys_objects OBJECT
     runtime/native/keel_rt.c
     runtime/native/rt_core_pal.c

@@ -174,6 +174,10 @@ fn scan_find_fn_body_open(src: String, n: i64, start: i64) -> (i64, i64) {
 }
 
 pub fn scan_source_identity(src: String) -> ScannedSourceIdentity {
+    return scan_source_identity_with_digest(src, query_hash_blake3_u64(src))
+}
+
+pub fn scan_source_identity_with_digest(src: String, source_digest: u64) -> ScannedSourceIdentity {
     let n = str_len(src)
     let canonical = buf_new()
     let bodies = BodyHashMap.empty()
@@ -221,12 +225,16 @@ pub fn scan_source_identity(src: String) -> ScannedSourceIdentity {
         }
         i += 1
     }
-    if copied < n { buf_push_str(canonical, str_slice(src, copied, n)) }
-    let canonical_src = buf_as_str(canonical)
+    let mut decl_digest = source_digest
+    if copied > 0 {
+        if copied < n { buf_push_str(canonical, str_slice(src, copied, n)) }
+        decl_digest = query_hash_blake3_u64(buf_as_str(canonical))
+    }
+    unsafe { keel_buf_free(canonical) }
     return ScannedSourceIdentity {
         decl_index: DeclIndex {
-            digest: query_hash_blake3_u64(canonical_src),
-            source_digest: query_hash_blake3_u64(src),
+            digest: decl_digest,
+            source_digest: source_digest
         },
         body_hashes: bodies,
     }
@@ -725,7 +733,11 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         let mut fi: i64 = 0
         while fi < sp.files.len() {
             let f = sp.files.index_get(fi)
-            let fid = db.register_file(f.path, f.content, f.mtime_ns, f.size)
+            let fid = db.try_register_file(f.path, f.content, f.mtime_ns, f.size) catch msg {
+                fids.destroy()
+                pkg_names.destroy()
+                return Err(DagError { code: "file_limit", message: msg, cycle_pkgs: DomainVec[String].new() })
+            }
             fids.push(fid)
             fi += 1
         }
@@ -2850,7 +2862,11 @@ pub fn scan_load_package_graph_into_db(
             roots.destroy()
             return Err(err_msg)
         }
-        let fid = db.register_file(cur_path, content, 0, -1)
+        let fid = db.try_register_file(cur_path, content, 0, -1) catch msg {
+            std_demand.destroy()
+            roots.destroy()
+            return Err(msg)
+        }
         let hdr = scan_package_imports_detailed(content)
         let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if q_head == 1 { "main" } else { cur_path })
         if q_head == 1 { entry_pkg_name = pname }
@@ -3142,7 +3158,11 @@ pub fn scan_load_workspace_packages_into_db(
             roots.destroy()
             return Err(err_msg)
         }
-        let fid = db.register_file(cur_path, content, 0, -1)
+        let fid = db.try_register_file(cur_path, content, 0, -1) catch msg {
+            std_demand.destroy()
+            roots.destroy()
+            return Err(msg)
+        }
         let hdr = scan_package_imports_detailed(content)
         let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if entry_set.contains(cur_path) { "main" } else { cur_path })
         if entry_set.contains(cur_path) {

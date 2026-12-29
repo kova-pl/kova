@@ -6,12 +6,12 @@ import session_config.{CompileSessionConfig, compile_session_config_default, com
 import build_dag
 import build_cas
 import stage1.pir.cbpir_cgu.{
-    CbpirCguOptions, cbpir_auto_cgus_blob, cbpir_blob_has_coro, cbpir_blob_vtable_count,
+    CbpirCguOptions, cbpir_auto_cgus_view, cbpir_view_has_coro, cbpir_view_vtable_count,
     cbpir_coro_mode_enables_stackless, cbpir_free_backend_shards, cbpir_partition_backend_cgus,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_MAY_SUSPEND, CBPIR_NONE,
-    cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob,
+    CbpirView, cbpir_view_func, cbpir_validate_view,
 }
 import llvm_lower_link
 import llvm_lower_cgu
@@ -189,11 +189,15 @@ pub fn lil_backend_status(status: i64, diagnostic: String) -> LilBackendResult {
 
 fn lil_check_cbpir_coro_mode(blob: DomainBytes, coro: String) -> Result[void, String] {
     if coro != "stackful" { return Ok(void) }
-    let _hdr = cbpir_validate_blob(blob)?
-    let fn_dir = cbpir_read_section_dir(blob, 6)?
-    let count = builtin.bitcast[i64](fn_dir.count)
+    let view = cbpir_validate_view(blob)?
+    return lil_check_view_coro_mode(view, coro)
+}
+
+fn lil_check_view_coro_mode(view: CbpirView, coro: String) -> Result[void, String] {
+    if coro != "stackful" { return Ok(void) }
+    let count = view.counts[6]
     for i in 0..count {
-        let fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i)))?
+        let fd = cbpir_view_func(view, builtin.truncate[u32](builtin.bitcast[u64](i)))?
         if (fd.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
             return Err("CBPIR may_suspend contracts require stackless lowering")
         }
@@ -270,7 +274,8 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
         return lil_backend_status(1, "release line tables require a release sidecar adapter")
     }
     let coro = options.session.coro_mode
-    lil_check_cbpir_coro_mode(input.blob, coro) catch message { return lil_backend_status(3, message) }
+    let view = cbpir_validate_view(input.blob) catch message { return lil_backend_status(3, message) }
+    lil_check_view_coro_mode(view, coro) catch message { return lil_backend_status(3, message) }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let pic = if options.freestanding_archive != "" { options.freestanding_archive == "layered" }
@@ -309,13 +314,13 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
     let blob_len = input.blob.len()
     let count = if requested < 0 || mode == "per-module" { requested }
         else if mode == "consistent-hash" && requested == 0 { 8 }
-        else if requested == 0 && target_kind == 1 { cbpir_auto_cgus_blob(input.blob, release) } else { requested }
+        else if requested == 0 && target_kind == 1 { cbpir_auto_cgus_view(view, release) } else { requested }
     let coff_executable = (kind == 1 || kind == 2) && contains(cgu.target.triple, "-windows-")
     let legacy_spawn = cbpir_coro_mode_enables_stackless(coro, options.opt_level, false)
-    let needs_coroutines = cbpir_blob_has_coro(input.blob)
+    let needs_coroutines = cbpir_view_has_coro(view)
 
     if shardable && (count != 1 || mode == "per-module") && !needs_coroutines {
-        let fallback_count = if count == 0 && target_kind == 1 { cbpir_auto_cgus_blob(input.blob, release) } else { count }
+        let fallback_count = if count == 0 && target_kind == 1 { cbpir_auto_cgus_view(view, release) } else { count }
         let cgu_mode: u8 = if mode == "per-module" { 1 } else if mode == "consistent-hash" { 2 } else { 0 }
         let cgu_opts = CbpirCguOptions {
             mode: cgu_mode,
@@ -326,11 +331,11 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
             release_nonlto: release,
             balance_bodies: options.self_link && mode == "",
         }
-        if let Ok(shards) = cbpir_partition_backend_cgus(input.blob, fallback_count, cgu_opts,
+        if let Ok(shards) = cbpir_partition_backend_cgus(view, fallback_count, cgu_opts,
                 cache.fingerprint, input.fn_cache_keys, input.fn_invalidated) {
             defer cbpir_free_backend_shards(shards)
             if shards.len() > 1 || (mode == "per-module" && shards.index_get(0).module_partition) {
-                let vtables = cbpir_blob_vtable_count(input.blob)
+                let vtables = cbpir_view_vtable_count(view)
                 let result = lil_link_shards(backend, cgu, kind, output, options, blob_addr, blob_len,
                     vtables, shards, legacy_spawn, storage, services, cache, "", dwarf)
                 if !coff_executable || requested != 0 || result.status != 4 ||

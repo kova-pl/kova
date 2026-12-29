@@ -361,12 +361,17 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
 
             # 1. Modify an UNUSED axiom (`axiom_suspend_barrier_valid`): zero targets affected by axiom diff!
             orig_axioms = axioms_copy.read_text(encoding="utf-8")
-            axioms_copy.write_text(
+
+            def rewrite_axioms(text: str) -> None:
+                # Keep unchanged definitions byte-identical for receipt digests on Windows.
+                with axioms_copy.open("w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+
+            rewrite_axioms(
                 orig_axioms.replace(
                     "return inv_restored && held_linear_perms == 0",
                     "return inv_restored && held_linear_perms <= 0",
-                ),
-                encoding="utf-8",
+                )
             )
             r_unused = self.run_kova(
                 ["verify", "--json", "--solver", solver, "--check-receipt", str(rec_path), str(p)],
@@ -382,9 +387,8 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             )
 
             # 2. Modify DEPENDED axiom (`axiom_rc_is_unique`): MUST pinpoint ONLY `target_rc`!
-            axioms_copy.write_text(
-                orig_axioms.replace("return rc == 1", "return rc == 1 && rc > 0"),
-                encoding="utf-8",
+            rewrite_axioms(
+                orig_axioms.replace("return rc == 1", "return rc == 1 && rc > 0")
             )
             r_changed = self.run_kova(
                 ["verify", "--json", "--solver", solver, "--check-receipt", str(rec_path), str(p)],
@@ -400,13 +404,12 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             )
 
             # 3. Remove DEPENDED axiom (`axiom_rc_is_unique`): compile fails AND receipt check pinpoints `target_rc`!
-            axioms_copy.write_text(
+            rewrite_axioms(
                 re.sub(
                     r"@ghost @pure @no_suspend\s*pub fn axiom_rc_is_unique\([^)]*\)\s*->\s*bool\s*\{[^}]*\}",
                     "",
                     orig_axioms,
-                ),
-                encoding="utf-8",
+                )
             )
             r_removed = self.run_kova(
                 ["verify", "--json", "--solver", solver, "--check-receipt", str(rec_path), str(p)],

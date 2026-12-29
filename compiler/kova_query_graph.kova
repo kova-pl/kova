@@ -370,10 +370,18 @@ impl QueryDb {
     // ── FileText Input Queries ────────────────────────────────────────────────
 
     pub fn register_file(self, path: String, content: String, mtime_ns: i64, size: i64) -> u32 {
+        // Compatibility for callers using the infallible API with bounded inputs.
+        return self.try_register_file(path, content, mtime_ns, size) catch { return 0xffffffff }
+    }
+
+    pub fn try_register_file(self, path: String, content: String, mtime_ns: i64, size: i64) -> Result[u32, String] {
         let path = scan_normalize_path(path)
         if let Some(existing) = self.file_by_path.get(path) {
             let _changed = self.update_file_text(existing, content, mtime_ns, size)
-            return existing
+            return Ok(existing)
+        }
+        if self.files.len() >= builtin.to[i64](HIR_SYNTHETIC_FILE_ID) {
+            return Err("too many source files: file ID 65535 is reserved for synthetic nodes")
         }
         let fid = qdb_u32(self.files.len())
         let rev = self.revision()
@@ -381,7 +389,7 @@ impl QueryDb {
         let fsize = if size >= 0 { size } else { str_len(content) }
         let chash = query_hash_fnv64(content)
         let b3 = query_hash_blake3_hex(content)
-        let source_id = scan_source_identity(content)
+        let source_id = scan_source_identity_with_digest(content, query_blake3_prefix(content, b3))
         self.files.push(FileTextEntry {
             file_id: fid,
             path: path,
@@ -410,7 +418,7 @@ impl QueryDb {
         self.ast_pin_counts.push(0)
 
         let _old = self.file_by_path.insert(path, fid)
-        return fid
+        return Ok(fid)
     }
 
     pub fn update_file_text(self, file_id: u32, content: String, mtime_ns: i64, size: i64) -> bool {
@@ -435,10 +443,11 @@ impl QueryDb {
             return false
         }
         let new_rev = self.bump_revision()
-        let source_id = scan_source_identity(content)
+        let b3 = query_hash_blake3_hex(content)
+        let source_id = scan_source_identity_with_digest(content, query_blake3_prefix(content, b3))
         entry.content = content
         entry.content_hash = new_hash
-        entry.blake3_hex = query_hash_blake3_hex(content)
+        entry.blake3_hex = b3
         entry.revision = new_rev
         entry.verified_at = new_rev
         let mut fm = self.files
@@ -482,10 +491,11 @@ impl QueryDb {
             return false
         }
         let new_rev = self.bump_revision()
-        let source_id = scan_source_identity(content)
+        let b3 = query_hash_blake3_hex(content)
+        let source_id = scan_source_identity_with_digest(content, query_blake3_prefix(content, b3))
         entry.content = content
         entry.content_hash = new_hash
-        entry.blake3_hex = query_hash_blake3_hex(content)
+        entry.blake3_hex = b3
         entry.revision = new_rev
         entry.verified_at = new_rev
         let mut fm = self.files

@@ -8,7 +8,7 @@ package stage1.verify.z3_runner
 import runtime_abi.{canonical_file, host_path_join}
 import stage1.storage.text.{domain_split}
 import stage1.storage.vec.{DomainVec}
-import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.smt_emit.{SmtParamInfo, smt_append_model_query}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.process.{Cmd, ProcessErr, env_get}
 import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with, trim}
@@ -487,7 +487,7 @@ fn z3_inject_step_constraint(value_smt2: String, step_sym: String, k: i64) -> St
     return head + "(assert (= " + step_sym + " (_ bv" + fmt_i64(k) + " 64)))\n" + tail
 }
 
-pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
+pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                    params: DomainVec[SmtParamInfo], timeout_ms: i64) -> Z3RunResult {
     let t0 = unix_now_ms()
     let ce = DomainVec[CounterexampleBinding].with_capacity(4)
@@ -588,17 +588,20 @@ pub fn z3_run_smt2(solver: String, smt2: String, value_smt2: String,
         // Run concrete counterexample extraction via `(get-value (...))`.
         // For bounded loops with `; minimize_steps_sym: <sym> <bound>`, pin to the
         // provably shortest failing step length `min_k` before model extraction.
-        let mut query_smt2 = value_smt2
         let mut min_k: i64 = -1
-        let (step_sym, max_k) = z3_parse_minimize_directive(smt2)
-        if step_sym != "" && max_k >= 0 {
-            min_k = z3_find_shortest_step_k(solver, smt2, step_sym, max_k, timeout_ms)
-            if min_k >= 0 && query_smt2 != "" {
-                query_smt2 = z3_inject_step_constraint(query_smt2, step_sym, min_k)
+        let mut query_base = smt2
+        if need_model {
+            let (step_sym, max_k) = z3_parse_minimize_directive(smt2)
+            if step_sym != "" && max_k >= 0 {
+                min_k = z3_find_shortest_step_k(solver, smt2, step_sym, max_k, timeout_ms)
+                if min_k >= 0 && params.len() > 0 {
+                    query_base = z3_inject_step_constraint(smt2, step_sym, min_k)
+                }
             }
         }
         let mut model_err = ""
-        if params.len() > 0 && query_smt2 != "" {
+        if need_model && params.len() > 0 {
+            let query_smt2 = smt_append_model_query(query_base, params)
             if let Ok((c2, model_out, e2, to2)) = z3_exec_stdin(solver, query_smt2, timeout_ms) {
                 if to2 {
                     model_err = "counterexample model extraction timed out"

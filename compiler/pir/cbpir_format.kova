@@ -1216,7 +1216,20 @@ pub fn cbpir_read_section_dir(bytes: DomainBytes, index: i64) -> Result[CbpirSec
     })
 }
 
+// Non-owning view. Keep the backing bytes alive and immutable while using it.
+pub struct CbpirView {
+    pub blob: DomainBytes,
+    pub header: CbpirHeader,
+    offsets: [14]i64,
+    pub counts: [14]i64,
+}
+
 pub fn cbpir_validate_blob(bytes: DomainBytes) -> Result[CbpirHeader, String] {
+    let view = cbpir_validate_view(bytes)?
+    return Ok(view.header)
+}
+
+pub fn cbpir_validate_view(bytes: DomainBytes) -> Result[CbpirView, String] {
     let size = bytes.len()
     if size < CBPIR_PAYLOAD_OFFSET || size > CBPIR_MAX_BYTES {
         return Err("cbpir: invalid blob size")
@@ -1381,7 +1394,7 @@ pub fn cbpir_validate_blob(bytes: DomainBytes) -> Result[CbpirHeader, String] {
         }
     }
 
-    return Ok(CbpirHeader {
+    let header = CbpirHeader {
         magic: magic,
         version: version,
         header_size: header_size,
@@ -1391,8 +1404,9 @@ pub fn cbpir_validate_blob(bytes: DomainBytes) -> Result[CbpirHeader, String] {
         module_flags: module_flags,
         pkg_name_sym: pkg_name_sym,
         entry_fn_id: entry_fn_id,
-        blake3: blake3_bytes,
-    })
+        blake3: blake3_bytes
+    }
+    return Ok(CbpirView { blob: bytes, header: header, offsets: offsets, counts: counts })
 }
 
 pub fn cbpir_read_sym_str(bytes: DomainBytes, sym_id: u32) -> Result[String, String] {
@@ -1437,6 +1451,16 @@ pub fn cbpir_read_global(bytes: DomainBytes, global_id: u32) -> Result[CbpirGlob
     let idx = builtin.to[u64](global_id)
     if idx >= dir.count { return Err("cbpir: global_id out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 32
+    return cbpir_decode_global(base, at)
+}
+
+pub fn cbpir_view_global(view: CbpirView, global_id: u32) -> Result[CbpirGlobal, String] {
+    let idx = builtin.to[i64](global_id)
+    if idx >= view.counts[5] { return Err("cbpir: global_id out of range") }
+    return cbpir_decode_global(cbpir_base_ptr(view.blob)?, view.offsets[5] + idx * 32)
+}
+
+fn cbpir_decode_global(base: i64, at: i64) -> Result[CbpirGlobal, String] {
     return Ok(CbpirGlobal {
         kind: cbpir_read_u8(base, at),
         flags: cbpir_read_u8(base, at + 1),
@@ -1456,6 +1480,16 @@ pub fn cbpir_read_func(bytes: DomainBytes, fn_id: u32) -> Result[CbpirFuncDecl, 
     let idx = builtin.to[u64](fn_id)
     if idx >= dir.count { return Err("cbpir: fn_id out of range") }
     let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 48
+    return cbpir_decode_func(base, at)
+}
+
+pub fn cbpir_view_func(view: CbpirView, fn_id: u32) -> Result[CbpirFuncDecl, String] {
+    let idx = builtin.to[i64](fn_id)
+    if idx >= view.counts[6] { return Err("cbpir: fn_id out of range") }
+    return cbpir_decode_func(cbpir_base_ptr(view.blob)?, view.offsets[6] + idx * 48)
+}
+
+fn cbpir_decode_func(base: i64, at: i64) -> Result[CbpirFuncDecl, String] {
     let effects = cbpir_read_u64(base, at + 40)
     let shared_flag: u32 = if (effects & CBPIR_WIRE_SHARED_MONO) != 0 { CBPIR_LOCAL_SHARED_MONO } else { 0 }
     return Ok(CbpirFuncDecl {
