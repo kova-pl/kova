@@ -1,0 +1,163 @@
+"""Require exact or inductive Z3 proofs and concrete, property-specific failures."""
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+STD = ROOT / "std"
+PREBUILT = ROOT.parent / "giant-std-pack3/build-mac-rel/kova"
+COMPILER = os.environ.get("KOVA_BIN") or next(
+    (str(p) for p in (ROOT / "build/kova", PREBUILT) if p.is_file()),
+    shutil.which("kova"),
+)
+
+# An independent manifest prevents silently dropping a target or a fixture.
+PROOFS = {
+    "region": "arena_bump padded_need arena_activate buffer_alloc rewind mark_round_trip arena_reset",
+    "handles": "pool_release pool_acquire bump pool_accepts_old slot_resolve_old slot_insert_inverse slot_inverse",
+    "sequences": "physical power_two_tail inline_tail ring_push ring_pop vector_push",
+    "btree": "split_counts merge_counts split_order merge_order",
+    "cmap": "grow_table insert_hash probe",
+}
+
+# Check the solver's actual values against the intended violation. A type
+# error, unrelated safety failure, or a model with no inputs cannot pass.
+MUTANTS = {
+    "region": {
+        "bump_extra_byte": lambda used, budget, need, result: used + need == budget < result,
+        "buffer_ignores_padding": lambda used, capacity, start, size, result:
+            start == (used + 7) // 8 * 8 and used + size <= capacity < result == start + size,
+        "rewind_forward": lambda used, budget, mark, result: used <= budget and used < mark == result,
+        "reset_keeps_id": lambda generation, cursor, result: result == cursor == generation,
+    },
+    "handles": {
+        "pool_lost_link": lambda live, free, usable, result: result < usable == live + free,
+        "pool_no_bump": lambda gen, stale, result: gen == stale and result is True,
+        "slot_wraps_to_one": lambda gen, stale, dense, result:
+            gen == 4294967295 and stale == 1 and result == dense,
+        "slot_missing_repair": lambda length, hole, result: hole < result == length - 1,
+    },
+    "sequences": {
+        "ring_late_wrap": lambda head, length, cap, result: head + length == cap == result,
+        "ring_pop_no_wrap": lambda head, length, cap, result: length > 1 and head + 1 == cap == result,
+        "vector_missed_spill": lambda inline_cap, length, result: result == inline_cap == length,
+    },
+    "btree": {
+        "split_skips_key": lambda keys, result: keys == 7 and result < 3,
+        "merge_twice": lambda left, right, result: left == right == 3 and result > 7,
+        "merge_misplaced_separator": lambda left_max, separator, right_min, result:
+            left_max < separator < right_min and result is False,
+    },
+    "cmap": {
+        "map_late_rehash": lambda used, cap, result: used + 1 == result == cap - cap // 4,
+        # A non-empty starting bucket already reproduces the stalled step.
+        "probe_stalls": lambda hash, cap, empty, result:
+            cap >= 8 and cap & (cap - 1) == 0 and 0 <= empty < cap and hash & (cap - 1) != empty,
+    },
+}
+
+
+class Verification(unittest.TestCase):
+    def verify(self, path, names, *options, mutants=None):
+        self.assertTrue(COMPILER, "Set KOVA_BIN to the Stage-1 compiler")
+        env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(STD))
+        proc = subprocess.run(
+            [COMPILER, "verify", "--json", *options, str(path)],
+            cwd=ROOT, env=env, capture_output=True, encoding="utf-8", timeout=280,
+        )
+        try:
+            report = json.loads(proc.stdout)
+        except ValueError:
+            self.fail((proc.stdout + proc.stderr)[-2000:])
+        self.assertEqual(report["schema"], "kova.verify.v1")
+        self.assertEqual(proc.returncode, 10 if mutants else 0, report.get("error") or proc.stderr[-1000:])
+        self.assertEqual(report["verdict"], "FAILED" if mutants else "PROVED")
+        self.assertTrue(report["solver_version"].startswith("Z3 "))
+        self.assertFalse(report["model_divergence"])
+        summary = report["summary"]
+        for key in ("skipped_targets", "goals_unknown", "goals_timeout", "goals_unsupported",
+                    "goals_infra_error", "goals_emitted", "trusted_premise_count", "builtin_assume_count"):
+            self.assertEqual(summary[key], 0, key)
+        self.assertEqual(summary["goals_total"], len(report["results"]))
+        self.assertEqual(summary["goals_total"], summary["goals_proved"] + summary["goals_failed"])
+        self.assertCountEqual(report["scope"]["target_functions"], names)
+        self.assertCountEqual([t["function"] for t in report["targets"]], names)
+        for target in report["targets"]:
+            name = target["function"]
+            with self.subTest(function=name):
+                self.assertEqual(target["verdict"], "failed" if mutants else "proved")
+                self.assertEqual(target["proof_mode"], "inductive" if name in ("probe", "probe_stalls") else "exact")
+                goals = [g for g in report["results"] if g["function"] == name]
+                self.assertEqual(len(goals), target["goals_total"])
+                self.assertIn("ensures", {g["kind"] for g in goals})
+                # A satisfiable entry condition is essential, even for a
+                # target whose other obligations are all UNSAT.
+                if target["inputs"]:
+                    self.assertIn("premise_consistency", {g["kind"] for g in goals})
+                failures = []
+                for goal in goals:
+                    if goal["status"] == "failed":
+                        failures.append(goal)
+                        continue
+                    self.assertEqual(goal["status"], "proved", goal)
+                    expected = "sat" if goal["kind"] == "premise_consistency" else "unsat"
+                    self.assertEqual(goal["raw_solver_verdict"], expected, goal)
+                if not mutants:
+                    self.assertFalse(failures)
+                    self.assertEqual(target["goals_proved"], len(goals))
+                    if name == "probe":
+                        self.assertIn("loop_termination_decreases", {g["goal"] for g in goals})
+                    continue
+                self.assertTrue(failures)
+                for goal in failures:
+                    self.assertEqual(goal["raw_solver_verdict"], "sat")
+                    if name == "probe_stalls":
+                        self.assertEqual(goal["goal"], "loop_termination_decreases")
+                    else:
+                        self.assertEqual(goal["kind"], "ensures")
+                    values = {x["name"]: json.loads(x["value"]) for x in goal["counterexample"]}
+                    self.assertTrue(mutants[name](**values), values)
+
+    def test_proofs(self):
+        for group, names in PROOFS.items():
+            with self.subTest(group=group):
+                self.verify(HERE / f"{group}.kova", names.split())
+
+    def test_counterexamples(self):
+        for group, mutants in MUTANTS.items():
+            with self.subTest(group=group):
+                self.verify(HERE / f"{group}_mutants.kova", list(mutants), mutants=mutants)
+
+    def test_fixed_buffer_remaining(self):
+        self.verify(STD / "alloc/alloc.kova", ["remaining"], "--fn", "remaining")
+
+    def test_std_helpers(self):
+        # Verify the actual standalone declarations with their own contracts.
+        # The complete source files also depend on sibling package symbols.
+        helpers = {
+            "btree_min_keys": "btree/btree.kova",
+            "btree_max_keys": "btree/btree.kova",
+            "ring_can_push": "ring_buf/ring_buf.kova",
+            "map_has_probe_headroom": "map.kova",
+            "map_can_insert_reserved": "map.kova",
+        }
+        declarations = ["package fv_std_helpers"]
+        for name, relative in helpers.items():
+            source = (STD / "collections" / relative).read_text(encoding="utf-8")
+            match = re.search(
+                rf"^(?:@[^\n]+\n)+(?:pub )?fn {name}\([^{{]+\{{[^}}]+\}}", source, re.M
+            )
+            self.assertIsNotNone(match, name)
+            declarations.append(match.group())
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+            path = Path(tmp) / "helpers.kova"
+            path.write_text("\n\n".join(declarations) + "\n", encoding="utf-8")
+            self.verify(path, list(helpers))
