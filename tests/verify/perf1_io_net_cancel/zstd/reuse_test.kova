@@ -1,0 +1,46 @@
+package main
+
+import std.bytes.{Bytes}
+import std.compress.{CompressErr, ZstdEncoder, ZstdDecoder, zstd_compress, zstd_decompress,
+    zstd_compress_slice, zstd_decompress_slice, zstd_compress_bytes, zstd_decompress_bytes, DecompressLimits}
+
+fn roundtrip() -> Result[void, CompressErr] {
+    let mut encoder = ZstdEncoder.new(1)?
+    let mut decoder = ZstdDecoder.new()?
+    let mut frame = Bytes.new()
+    let mut plain = Bytes.new()
+    let mut tiny = Bytes.new()
+    frame.resize(256) catch { return Err(CompressErr.QuotaExceeded) }
+    plain.resize(128) catch { return Err(CompressErr.QuotaExceeded) }
+    tiny.resize(1) catch { return Err(CompressErr.QuotaExceeded) }
+    for i in 0..128 {
+        let text = if i % 2 == 0 { "aaaaaaa" } else { "different frame, different level" }
+        let src = text.as_bytes()
+        let level: i32 = if i % 2 == 0 { 1 } else { 5 }
+        encoder.set_level(level)?
+        let encoded = encoder.compress(src)?
+        let restored = decoder.decompress(encoded.as_slice(), 128)?
+        assert(restored.eq(src))
+        encoder.reset()
+        decoder.reset()
+
+        let packed = zstd_compress(src, level)?
+        assert(zstd_decompress(packed.as_slice(), 1).is_err())
+        let unpacked = zstd_decompress(packed.as_slice(), 128)?
+        assert(unpacked.eq(src))
+        assert(zstd_compress_slice(src, level, tiny.as_mut_slice()).is_err())
+        let n = zstd_compress_slice(src, level, frame.as_mut_slice())?
+        let used = zstd_decompress_slice(frame.as_slice()[0..builtin.lossy_to[i64](n)], plain.as_mut_slice())?
+        assert(builtin.lossy_to[i64](used) == src.len())
+        for j in 0..src.len() { assert(plain.as_slice()[j] == src[j]) }
+        let legacy = zstd_compress_bytes(src)?
+        let decoded = zstd_decompress_bytes(legacy.as_slice(), DecompressLimits.default())?
+        assert(decoded.eq(src))
+    }
+    return Ok(void)
+}
+
+@test
+fn reuse_and_recover() {
+    roundtrip() catch { assert(false) }
+}
