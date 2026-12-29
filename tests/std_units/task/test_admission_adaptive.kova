@@ -1,0 +1,252 @@
+package tests.std_units.task
+
+import std.sync.{Channel}
+import std.time.{Deadline}
+import std.mem.{ScopeArena}
+import std.task.{
+    AdmissionMgr, AdmissionMode, AdmissionPolicy, AdmissionSample, AdaptiveConfig,
+    DomainPressure, ProgressProvider, ProviderRegistration, TaskMgr,
+}
+
+fn adaptive_config(mode: AdmissionMode, initial: u32) -> AdaptiveConfig {
+    return AdaptiveConfig {
+        mode: mode,
+        min_limit: 1,
+        max_limit: 8,
+        initial_limit: initial,
+        target_rtt_us: 100,
+        backoff_num: 1,
+        backoff_den: 2,
+        sample_window: 2,
+    }
+}
+
+@test("fixed mode ignores rtt and drops")
+fn kov2161_fixed_mode_ignores_rtt_and_drops() {
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 4, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0,
+    })
+    defer mgr.close()
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 100000, dropped: true, queue_depth: 99 }), 4)
+    assert_eq(mgr.adaptive_state().current_limit, 4)
+}
+
+@test("adaptive aimd backoff and recovery")
+fn kov2161_adaptive_aimd_backoff_and_recovery() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 8))
+    defer mgr.close()
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 500, dropped: false, queue_depth: 0 }), 4)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 4)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 5)
+}
+
+@test("fallback to fixed and restore")
+fn kov2161_fallback_to_fixed_and_restore() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 8))
+    defer mgr.close()
+    mgr.fallback_to_fixed()
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 5000, dropped: true, queue_depth: 0 }), 8)
+    mgr.restore_adaptive()
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 5000, dropped: true, queue_depth: 0 }), 4)
+}
+
+@test("with permit releases after mut closure")
+fn kov2161_with_permit_releases_after_mut_closure() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 2))
+    defer mgr.close()
+    let value = mgr.with_permit[void](1, || {})
+    assert(value.is_some())
+    let value2 = mgr.with_permit[void](1, || {})
+    assert(value2.is_some())
+}
+
+@test("with permit rejection skips the closure")
+fn kov2161_with_permit_rejection_skips_closure() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 1))
+    defer mgr.close()
+    let permit = mgr.try_acquire() catch { assert(false); return }
+    let value = mgr.with_permit[i64](1, || 7)
+    match value {
+        Some(_) => assert(false),
+        None => {},
+    }
+    permit.complete()
+}
+
+@test("handles and permits survive manager shutdown")
+fn admission_retained_storage() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Fixed, 2))
+    let handle = mgr.handle()
+    let lease = handle.try_acquire() catch { assert(false); return }
+    mgr.close()
+    drop(move mgr)
+    assert_eq(handle.snapshot().inflight, 1)
+    assert(handle.try_acquire().is_err())
+    drop(move handle)
+    lease.complete()
+}
+
+struct PressureSource { pending: i64 }
+
+impl ProgressProvider for PressureSource {
+    pub fn sample_pressure(self) -> DomainPressure {
+        return DomainPressure { pending_reclaim: self.pending, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
+    }
+}
+
+@test("registration can detach after manager drops")
+fn admission_registration_lifetime() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Fixed, 2))
+    let source = PressureSource { pending: 1 }
+    let Some(move registration) = mgr.register_provider(source) else { assert(false); return }
+    let handle = mgr.handle()
+    drop(move mgr)
+    assert_eq(handle.snapshot().provider_count, 1)
+    registration.unregister()
+    assert_eq(handle.snapshot().provider_count, 0)
+}
+
+@test("backlog is the sum of provider pressure, independent of permits")
+fn admission_backlog() {
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 4, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 2
+    })
+    assert_eq(mgr.snapshot().reclaim_backlog, 0)
+    assert(mgr.with_permit[i64](3, || 1).is_some())
+    let first = PressureSource { pending: 1 }
+    let second = PressureSource { pending: 1 }
+    let Some(move a) = mgr.register_provider(first) else { assert(false); return }
+    let Some(move b) = mgr.register_provider(second) else { assert(false); return }
+    assert_eq(mgr.snapshot().reclaim_backlog, 2)
+    assert(mgr.try_acquire().is_err())
+    b.unregister()
+    assert_eq(mgr.snapshot().reclaim_backlog, 1)
+    assert(mgr.with_permit[i64](3, || 1).is_some())
+    drop(move a)
+}
+
+@test("fallback uses initial capacity and preserves adaptive recovery")
+fn admission_fallback_limit() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 2))
+    let sample = AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }
+    let _ = mgr.record_sample(sample)
+    assert_eq(mgr.record_sample(sample), 3)
+    mgr.fallback_to_fixed()
+    assert_eq(mgr.snapshot().max_inflight, 2)
+    assert_eq(mgr.adaptive_state().current_limit, 2)
+    assert(mgr.with_permit[i64](3, || 1).is_none())
+    assert(mgr.with_permit[i64](2, || 1).is_some())
+    mgr.restore_adaptive()
+    assert_eq(mgr.snapshot().max_inflight, 3)
+    assert(mgr.with_permit[i64](3, || 1).is_some())
+}
+
+@test("adaptive backoff handles full width limits and RTT targets")
+fn admission_wide_backoff() {
+    let mut cfg = adaptive_config(AdmissionMode.Adaptive, 4294967295)
+    cfg.max_limit = 4294967295
+    cfg.backoff_num = 4294967294
+    cfg.backoff_den = 4294967295
+    cfg.target_rtt_us = 18446744073709551615
+    let mut mgr = AdmissionMgr.new_with_adaptive(cfg)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: true, queue_depth: 0 }), 4294967294)
+}
+
+@test("provider survives the arena used by its submitter")
+fn admission_provider_arena() {
+    let mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Fixed, 2))
+    let registration = ScopeArena.scoped[Option[ProviderRegistration]](65536, || {
+        let source = PressureSource { pending: 37 }
+        return mgr.register_provider(source)
+    })
+    let Some(move token) = registration else { assert(false); return }
+    assert_eq(mgr.snapshot().reclaim_backlog, 37)
+    token.unregister()
+    assert_eq(mgr.snapshot().provider_count, 0)
+}
+
+struct PausedPressure {
+    entered: Channel[i64],
+    resume: Channel[i64],
+    pending: i64,
+}
+
+impl ProgressProvider for PausedPressure {
+    pub fn sample_pressure(self) -> DomainPressure {
+        self.entered.send(1) catch { assert(false) }
+        let _ = self.resume.recv() catch { assert(false); 0 }
+        return DomainPressure { pending_reclaim: self.pending, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
+    }
+}
+
+@test("sampling allows concurrent detach and validates the replacement before admission")
+fn admission_concurrent_detach() {
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let entered = Channel[i64].create(1)
+    defer entered.destroy()
+    let resume = Channel[i64].create(1)
+    defer resume.destroy()
+    let mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 2, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 2,
+    })
+    let source = PausedPressure { entered: entered, resume: resume, pending: 1 }
+    let Some(move token) = mgr.register_provider(source) else { assert(false); return }
+    let handle = mgr.handle()
+    assert(workers.spawn(move || {
+        assert(handle.try_acquire().is_err())
+    }).is_ok())
+    assert_eq(entered.recv() catch { 0 }, 1)
+    token.unregister()
+    let Some(move replacement) = mgr.register_provider(PressureSource { pending: 3 }) else { assert(false); return }
+    resume.send(1) catch { assert(false) }
+    assert(workers.join(Deadline.none()))
+    assert_eq(mgr.snapshot().reclaim_backlog, 3)
+    assert_eq(mgr.rejected(), 1)
+    replacement.unregister()
+}
+
+struct CountingPressure { calls: Channel[i64] }
+
+impl ProgressProvider for CountingPressure {
+    pub fn sample_pressure(self) -> DomainPressure {
+        let count = self.calls.recv() catch { assert(false); 0 }
+        self.calls.send(count + 1) catch { assert(false) }
+        return DomainPressure { pending_reclaim: 3, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
+    }
+}
+
+@test("detaching a peer skips its callback and preserves the first provider's sample")
+fn admission_preserves_unchanged_sample() {
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let entered = Channel[i64].create(2)
+    defer entered.destroy()
+    let resume = Channel[i64].create(2)
+    defer resume.destroy()
+    let mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 2, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 2,
+    })
+    let source = PausedPressure { entered: entered, resume: resume, pending: 1 }
+    let Some(move first) = mgr.register_provider(source) else { assert(false); return }
+    let calls = Channel[i64].create(1)
+    defer calls.destroy()
+    calls.send(0) catch { assert(false) }
+    let Some(move peer) = mgr.register_provider(CountingPressure { calls: calls }) else { assert(false); return }
+    let handle = mgr.handle()
+    assert(workers.spawn(move || {
+        let snapshot = handle.snapshot()
+        assert_eq(snapshot.provider_count, 1)
+        assert_eq(snapshot.reclaim_backlog, 1)
+    }).is_ok())
+    assert_eq(entered.recv() catch { 0 }, 1)
+    peer.unregister()
+    // Allow a duplicate callback to finish so it fails the assertion without hanging.
+    resume.send(1) catch { assert(false) }
+    resume.send(1) catch { assert(false) }
+    assert(workers.join(Deadline.none()))
+    assert_eq(calls.recv() catch { -1 }, 0)
+    entered.send(2) catch { assert(false) }
+    assert_eq(entered.recv() catch { 0 }, 2)
+    first.unregister()
+}

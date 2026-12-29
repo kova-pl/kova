@@ -1,0 +1,98 @@
+package tests.std_units.mem
+
+import std.mem.epoch_domain.{EpochDomain, EpochErr, ReclaimReport}
+import std.mem.{ByteSize}
+import std.ffi.{out_i64}
+
+@unique
+struct Snapshot {
+    value: i64,
+    drops: *mut i64,
+}
+
+impl Drop for Snapshot {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn snapshot_value(s: Snapshot) -> i64 { return s.value }
+
+@test("bounded reclaim resumes across calls")
+fn kov2154_bounded_reclaim_resumes_across_calls() {
+    let mut drops = out_i64()
+    let drops_ptr = drops.as_mut_ptr()
+    let mut domain = EpochDomain[Snapshot].with_budget("bounded", ByteSize.b(512), Snapshot { value: 1, drops: drops_ptr }) catch {
+        assert(false)
+        return
+    }
+    let _ = domain.publish(Snapshot { value: 2, drops: drops_ptr }) catch { assert(false); return }
+    let pinned = domain.read()
+    let _ = domain.publish(Snapshot { value: 3, drops: drops_ptr }) catch { assert(false); return }
+    assert_eq(domain.pending_reclaim(), 2)
+
+    let blocked = domain.try_reclaim_bounded(1)
+    assert_eq(blocked.reclaimed, 0)
+    assert_eq(blocked.scanned, 1)
+    assert_eq(blocked.remaining, 2)
+    let _ = domain.publish(Snapshot { value: 4, drops: drops_ptr }) catch { assert(false); return }
+    let resumed = domain.try_reclaim_bounded(1)
+    assert_eq(resumed.reclaimed, 1)
+    assert_eq(resumed.remaining, 2)
+    drop(move pinned)
+
+    let mut total_reclaimed: i64 = 0
+    let mut steps: i64 = 0
+    let mut pending = domain.pending_reclaim()
+    while pending > 0 && steps < 8 {
+        let report = domain.try_reclaim_bounded(1)
+        assert(report.scanned <= 1)
+        total_reclaimed += report.reclaimed
+        pending = report.remaining
+        steps += 1
+    }
+    assert_eq(total_reclaimed, 2)
+    assert_eq(domain.pending_reclaim(), 0)
+    assert_eq(drops.get(), 3)
+}
+
+@test("full reclaim remains a bounded wrapper")
+fn kov2154_full_reclaim_wraps_bounded_api() {
+    let mut drops = out_i64()
+    let drops_ptr = drops.as_mut_ptr()
+    let mut domain = EpochDomain[Snapshot].new(Snapshot { value: 1, drops: drops_ptr }) catch {
+        assert(false)
+        return
+    }
+    let _ = domain.publish(Snapshot { value: 2, drops: drops_ptr }) catch { assert(false); return }
+    assert_eq(domain.try_reclaim(), 1)
+    assert_eq(domain.pending_reclaim(), 0)
+    assert_eq(drops.get(), 1)
+}
+
+@test("pressure snapshot tracks pending and progress")
+fn kov2160_pressure_snapshot_tracks_pending() {
+    let mut drops = out_i64()
+    let drops_ptr = drops.as_mut_ptr()
+    let mut domain = EpochDomain[Snapshot].with_budget("ui", ByteSize.b(512), Snapshot { value: 1, drops: drops_ptr }) catch {
+        assert(false)
+        return
+    }
+    let before = domain.pressure_snapshot()
+    assert_eq(before.pending_reclaim, 0)
+    assert_eq(before.progress_seq, 0)
+    let reader = domain.reader()
+    assert_eq(domain.pressure_snapshot().progress_seq, 0)
+    drop(move reader)
+    assert(before.hard_limit > before.soft_limit)
+    let pinned = domain.read()
+    let _ = domain.publish(Snapshot { value: 2, drops: drops_ptr }) catch { assert(false); return }
+    let pressure = domain.pressure_snapshot()
+    assert_eq(pressure.pending_reclaim, 1)
+    assert(pressure.pending_reclaim > before.pending_reclaim)
+    drop(move pinned)
+    let report: ReclaimReport = domain.try_reclaim_bounded(4)
+    assert_eq(report.reclaimed, 1)
+    assert_eq(domain.pressure_snapshot().progress_seq, 1)
+    assert_eq(drops.get(), 1)
+}

@@ -5,10 +5,8 @@ package stage1.diagnostics.incident_bundle
 
 import stage1.storage.vec.{DomainVec}
 import std.bytes.{Bytes}
-import std.bytes.bytesize.{ByteSize}
+import stage1.storage.artifact.{ArtifactRoot}
 import std.crypto.{sha256_hex}
-import std.fs.{File, OsFs}
-import std.fs.capability.{DirEntry, FileKind, FsErr, OpenOptions}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.scan.{byte_at, byte_len, byte_slice, starts_with}
 
@@ -222,7 +220,7 @@ fn make_dedup_key(build_id: String, trigger_source: String, trigger_fingerprint:
 }
 
 fn open_bundle_from_osfs(
-    fs: OsFs,
+    fs: ArtifactRoot,
     rel_path: String,
     limits: BundleReaderLimits,
 ) -> OfflineBundleReader {
@@ -231,21 +229,22 @@ fn open_bundle_from_osfs(
     } else {
         1
     }
-    let read_res = fs.read_to_string(rel_path, ByteSize.b(max_b))
+    let read_res = fs.read_to_string(rel_path, max_b)
     return match read_res {
         Ok(content) => open_incident_bundle(content, limits),
+        // Native filesystem statuses for limit, invalid data and missing files.
         Err(err) => match err {
-            FsErr.LimitExceeded => open_rejected_bundle_reader(
+            3 => open_rejected_bundle_reader(
                 limits,
                 ValidationIssueKind.OversizedLength,
                 "bundle file exceeds max_raw_bundle_bytes",
             ),
-            FsErr.InvalidData => open_rejected_bundle_reader(
+            15 => open_rejected_bundle_reader(
                 limits,
                 ValidationIssueKind.BadMagic,
                 "bundle file contains binary or invalid utf-8 corruption",
             ),
-            FsErr.NotFound => open_rejected_bundle_reader(
+            6 => open_rejected_bundle_reader(
                 limits,
                 ValidationIssueKind.ComponentMissing,
                 "bundle file not found",
@@ -266,7 +265,7 @@ pub fn open_incident_bundle_file(
     rel_path: String,
     limits: BundleReaderLimits,
 ) -> OfflineBundleReader {
-    let fs_res = OsFs.open(root_dir)
+    let fs_res = ArtifactRoot.open(root_dir)
     let fs = fs_res catch {
         return open_rejected_bundle_reader(
             limits,
@@ -480,7 +479,7 @@ fn remove_entry_at(mut entries: DomainVec[StoredBundleEntry], idx: i64) -> void 
 
 pub struct IncidentBundleStore {
     root_dir: String,
-    fs: OsFs,
+    fs: ArtifactRoot,
     policy: BundleStorePolicy,
     entries: DomainVec[StoredBundleEntry],
     evicted_ttl_total: i64,
@@ -492,10 +491,10 @@ pub struct IncidentBundleStore {
 
 impl IncidentBundleStore {
     pub fn open(root_dir: String, policy: BundleStorePolicy) -> Result[IncidentBundleStore, String] {
-        let fs = OsFs.open(root_dir) catch {
+        let fs = ArtifactRoot.open(root_dir) catch {
             return Err("cannot open incident bundle store root directory")
         }
-        fs.mkdir_all(STORE_BUNDLES_SUBDIR) catch {
+        if !fs.mkdir_all(STORE_BUNDLES_SUBDIR) {
             fs.destroy()
             return Err("cannot create bundles subdirectory")
         }
@@ -510,8 +509,8 @@ impl IncidentBundleStore {
         let mut orphaned_tmp_total: i64 = 0
         let mut loaded_cleanly = false
 
-        if fs.is_file(STORE_INDEX_FILE) {
-            let idx_read = fs.read_to_string(STORE_INDEX_FILE, ByteSize.b(MAX_STORE_INDEX_BYTES))
+        if fs.file_size(STORE_INDEX_FILE) > 0 {
+            let idx_read = fs.read_to_string(STORE_INDEX_FILE, MAX_STORE_INDEX_BYTES)
             match idx_read {
                 Ok(raw_idx) => {
                     match decode_store_index_json(raw_idx) {
@@ -582,11 +581,7 @@ impl IncidentBundleStore {
             self.dedup_total,
             self.orphaned_tmp_total,
         )
-        let write_ok = match self.fs.write_atomic(STORE_INDEX_FILE, index_json) {
-            Ok(_) => true,
-            Err(_) => false,
-        }
-        if !write_ok {
+        if !self.fs.write_atomic(STORE_INDEX_FILE, index_json) {
             return false
         }
         if self.policy.sync_parent_dir {
@@ -599,11 +594,7 @@ impl IncidentBundleStore {
 
     fn write_bundle_file_durable(self, file_name: String, framed_content: String) -> bool {
         let rel = STORE_BUNDLES_SUBDIR + "/" + file_name
-        let write_ok = match self.fs.write_atomic(rel, framed_content) {
-            Ok(_) => true,
-            Err(_) => false,
-        }
-        if !write_ok {
+        if !self.fs.write_atomic(rel, framed_content) {
             return false
         }
         if self.policy.sync_parent_dir {
@@ -990,32 +981,7 @@ impl IncidentBundleStore {
         let mut unreadable_quarantined: i64 = 0
         let mut orphaned_tmp_removed: i64 = 0
 
-        let dir_res = File.open(self.fs, STORE_BUNDLES_SUBDIR, OpenOptions.read_only())
-        let dir = dir_res catch {
-            return StoreRecoveryReport {
-                recovered_complete: 0,
-                recovered_partial: 0,
-                unreadable_quarantined: 0,
-                orphaned_tmp_removed: 0,
-                evicted_ttl_count: 0,
-                evicted_quota_count: 0,
-                index_rebuilt: false
-            }
-        }
-        let rd_res = dir.readdir(4096)
-        dir.drop()
-        let rd = rd_res catch {
-            return StoreRecoveryReport {
-                recovered_complete: 0,
-                recovered_partial: 0,
-                unreadable_quarantined: 0,
-                orphaned_tmp_removed: 0,
-                evicted_ttl_count: 0,
-                evicted_quota_count: 0,
-                index_rebuilt: false
-            }
-        }
-        let dir_entries = rd.into_entries() catch {
+        let Some(dir_entries) = self.fs.files(STORE_BUNDLES_SUBDIR, 4096) else {
             return StoreRecoveryReport {
                 recovered_complete: 0,
                 recovered_partial: 0,
@@ -1031,89 +997,78 @@ impl IncidentBundleStore {
         let rebuilt = DomainVec[StoredBundleEntry].create()
         let mut i = 0
         while i < dir_entries.len() {
-            let is_file = match dir_entries[i].kind { FileKind.File => true, _ => false }
-            if is_file {
-                let rel = STORE_BUNDLES_SUBDIR + "/" + dir_entries[i].name
-                if is_orphan_temp_filename(dir_entries[i].name) {
-                    if self.fs.remove(rel).is_ok() {
-                        orphaned_tmp_removed += 1
-                    }
-                } else if is_bundle_filename(dir_entries[i].name) {
-                    let reader = open_bundle_from_osfs(self.fs, rel, limits)
-                    let rd_status = reader.readability()
-                    let inc_id = reader.incident_id_str()
-                    let b_id = reader.build_id_str()
-                    let b_schema = reader.schema_version()
-                    let t_src = reader.trigger_source_str()
-                    let t_fp = reader.trigger_fingerprint_u64()
-                    reader.destroy()
-
-                    // Find prior index metadata if available.
-                    let mut prior_created = now_ns
-                    let mut prior_last_seen = now_ns
-                    let mut prior_dup: i64 = 1
-                    let mut pi = 0
-                    while pi < self.entries.len() {
-                        let pe = self.entries.index_get(pi)
-                        if pe.file_name == dir_entries[i].name {
-                            prior_created = pe.created_ns
-                            prior_last_seen = pe.last_seen_ns
-                            prior_dup = pe.duplicate_count
-                            break
-                        }
-                        pi += 1
-                    }
-
-                    let max_b: u64 = if limits.max_raw_bundle_bytes > 0 {
-                        builtin.lossy_to[u64](limits.max_raw_bundle_bytes)
-                    } else {
-                        1048576
-                    }
-                    let mut f_size: i64 = 0
-                    let mut f_sha = ""
-                    match self.fs.read_to_string(rel, ByteSize.b(max_b)) {
-                        Ok(txt) => {
-                            f_size = byte_len(txt)
-                            let unwrapped = unwrap_framed_incident_bundle(txt) catch { txt }
-                            f_sha = sha256_hex(unwrapped)
-                        },
-                        Err(_) => {
-                            // Fall back to stat metadata so binary/oversized corrupt files still account against quota.
-                            match File.open(self.fs, rel, OpenOptions.read_only()) {
-                                Ok(fh) => {
-                                    match fh.metadata() {
-                                        Ok(meta) => { f_size = builtin.lossy_to[i64](meta.size()) },
-                                        Err(_) => {},
-                                    }
-                                    fh.drop()
-                                },
-                                Err(_) => {},
-                            }
-                        },
-                    }
-
-                    if rd_status == BundleReadability.Complete {
-                        recovered_complete += 1
-                    } else if rd_status == BundleReadability.Partial {
-                        recovered_partial += 1
-                    } else {
-                        unreadable_quarantined += 1
-                    }
-
-                    rebuilt.push(StoredBundleEntry {
-                        incident_id: if byte_len(inc_id) > 0 { inc_id } else { dir_entries[i].name },
-                        file_name: dir_entries[i].name,
-                        created_ns: prior_created,
-                        last_seen_ns: prior_last_seen,
-                        byte_size: f_size,
-                        content_sha256: f_sha,
-                        dedup_key: make_dedup_key(b_id, t_src, t_fp),
-                        duplicate_count: prior_dup,
-                        build_id: b_id,
-                        schema: b_schema,
-                        readability: rd_status
-                    })
+            let name = dir_entries.index_get(i)
+            let rel = STORE_BUNDLES_SUBDIR + "/" + name
+            if is_orphan_temp_filename(name) {
+                if self.fs.remove(rel) {
+                    orphaned_tmp_removed += 1
                 }
+            } else if is_bundle_filename(name) {
+                let reader = open_bundle_from_osfs(self.fs, rel, limits)
+                let rd_status = reader.readability()
+                let inc_id = reader.incident_id_str()
+                let b_id = reader.build_id_str()
+                let b_schema = reader.schema_version()
+                let t_src = reader.trigger_source_str()
+                let t_fp = reader.trigger_fingerprint_u64()
+                reader.destroy()
+
+                // Find prior index metadata if available.
+                let mut prior_created = now_ns
+                let mut prior_last_seen = now_ns
+                let mut prior_dup: i64 = 1
+                let mut pi = 0
+                while pi < self.entries.len() {
+                    let pe = self.entries.index_get(pi)
+                    if pe.file_name == name {
+                        prior_created = pe.created_ns
+                        prior_last_seen = pe.last_seen_ns
+                        prior_dup = pe.duplicate_count
+                        break
+                    }
+                    pi += 1
+                }
+
+                let max_b: u64 = if limits.max_raw_bundle_bytes > 0 {
+                    builtin.lossy_to[u64](limits.max_raw_bundle_bytes)
+                } else {
+                    1048576
+                }
+                let mut f_size: i64 = 0
+                let mut f_sha = ""
+                match self.fs.read_to_string(rel, max_b) {
+                    Ok(txt) => {
+                        f_size = byte_len(txt)
+                        let unwrapped = unwrap_framed_incident_bundle(txt) catch { txt }
+                        f_sha = sha256_hex(unwrapped)
+                    },
+                    Err(_) => {
+                        // Fall back to stat metadata so binary/oversized corrupt files still account against quota.
+                        f_size = self.fs.file_size(rel)
+                    },
+                }
+
+                if rd_status == BundleReadability.Complete {
+                    recovered_complete += 1
+                } else if rd_status == BundleReadability.Partial {
+                    recovered_partial += 1
+                } else {
+                    unreadable_quarantined += 1
+                }
+
+                rebuilt.push(StoredBundleEntry {
+                    incident_id: if byte_len(inc_id) > 0 { inc_id } else { name },
+                    file_name: name,
+                    created_ns: prior_created,
+                    last_seen_ns: prior_last_seen,
+                    byte_size: f_size,
+                    content_sha256: f_sha,
+                    dedup_key: make_dedup_key(b_id, t_src, t_fp),
+                    duplicate_count: prior_dup,
+                    build_id: b_id,
+                    schema: b_schema,
+                    readability: rd_status
+                })
             }
             i += 1
         }

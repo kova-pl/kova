@@ -1,0 +1,701 @@
+package std.task
+
+import rt.atomic.{atomic_fetch_add_u64}
+import std.sync.permit_pool.{PermitErr, PermitLease, PermitPool}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.internal.rt.{keel_monotonic_now_ns}
+import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_publish, keel_sync_resource_unlock}
+
+pub enum AdmitErr { Overloaded, Backpressure, ShuttingDown, Canceled }
+
+pub enum AdmissionMode { Fixed = 0, Adaptive = 1 }
+
+pub struct AdaptiveConfig {
+    pub mode: AdmissionMode,
+    pub min_limit: u32,
+    pub max_limit: u32,
+    pub initial_limit: u32,
+    pub target_rtt_us: u64,
+    pub backoff_num: u32,
+    pub backoff_den: u32,
+    pub sample_window: u32,
+}
+
+pub struct AdaptiveState {
+    pub current_limit: u32,
+    pub smoothed_rtt_us: u64,
+    pub min_rtt_us: u64,
+    pub samples: u32,
+    pub in_fallback: bool,
+}
+
+pub struct AdmissionSample {
+    pub rtt_us: u64,
+    pub dropped: bool,
+    pub queue_depth: u32,
+}
+
+pub struct AdmissionPolicy {
+    pub max_inflight: i64,
+    pub soft_queue_depth: i64,
+    pub hard_queue_depth: i64,
+    pub max_reclaim_backlog: i64,
+}
+
+pub struct DomainPressure {
+    pub pending_reclaim: i64,
+    pub soft_limit: i64,
+    pub hard_limit: i64,
+    pub progress_seq: u64,
+}
+
+pub struct AdmissionSnapshot {
+    pub max_inflight: i64,
+    pub inflight: i64,
+    pub queue_depth: i64,
+    pub reclaim_backlog: i64,
+    pub rejected: i64,
+    pub admitted: i64,
+    pub progress_seq: u64,
+    pub provider_count: i64,
+}
+
+pub trait ProgressProvider {
+    pub fn sample_pressure(self) -> DomainPressure
+}
+
+const ADMISSION_PROVIDER_SLOTS: usize = 8
+const PROVIDER_EMPTY: i64 = 0
+const PROVIDER_LIVE: i64 = 1
+struct ProviderSlot {
+    state: i64,
+    generation: u64,
+    provider: Option[ProviderCell],
+}
+
+// Box the concrete value only after switching away from the caller's
+// ambient arena. The last reference owns destruction of the entire box.
+struct ProviderCell {
+    refs: i64,
+    arena: ArenaMgr,
+    source: dyn ProgressProvider,
+}
+
+fn provider_new[P: ProgressProvider + Send + Sync](provider: P) -> Option[ProviderCell] {
+    let Some(arena) = ArenaMgr.try_unbounded() else { return None }
+    let refs = __alloc_state(8)
+    if refs == 0 { arena.destroy(); return None }
+    unsafe { ptr_store[u64](refs, 0, 1) }
+    with (mem: arena) {
+        let source: dyn ProgressProvider = provider
+        return Some(ProviderCell { refs: refs, arena: arena, source: source })
+    }
+}
+
+@no_suspend
+fn provider_release(cell: ProviderCell) {
+    if atomic_fetch_add_u64(builtin.lossy_to[usize](cell.refs), 18446744073709551615) == 1 {
+        cell.arena.destroy()
+        __free_state(cell.refs)
+    }
+}
+
+struct AdmissionState {
+    pool: PermitPool,
+    closed: bool,
+    policy: AdmissionPolicy,
+    adaptive_mode: bool,
+    adaptive_min_limit: u32,
+    adaptive_max_limit: u32,
+    adaptive_initial_limit: u32,
+    adaptive_target_rtt_us: u64,
+    adaptive_backoff_num: u32,
+    adaptive_backoff_den: u32,
+    adaptive_sample_window: u32,
+    current_limit: u32,
+    smoothed_rtt_us: u64,
+    min_rtt_us: u64,
+    samples: u32,
+    in_fallback: bool,
+    inflight: i64,
+    rejected: i64,
+    admitted: i64,
+    ewma_ns: i64,
+    progress_seq: u64,
+    providers: usize,
+    provider_revision: u64,
+}
+
+@unique
+pub struct ProviderRegistration {
+    state: i64,
+    providers: usize,
+    slot: i64,
+    generation: u64,
+    active: bool,
+}
+
+impl ProviderRegistration {
+    pub fn unregister(move self) -> void {
+        let mut registration = self
+        registration.release_slot()
+        registration.active = false
+    }
+
+    @no_suspend
+    fn release_slot(self) -> void {
+        if self.providers == 0 || self.state == 0 { return }
+        let gate = admission_lock(self.state)
+        let mut slot = admission_provider_read(self.providers, self.slot)
+        let mut detached: Option[ProviderCell] = None
+        if slot.state == PROVIDER_LIVE && slot.generation == self.generation {
+            slot.state = PROVIDER_EMPTY
+            detached = slot.provider
+            slot.provider = None
+            admission_provider_write(self.providers, self.slot, slot)
+            let mut state = admission_state(self.state)
+            state.provider_revision += 1
+            admission_store(self.state, state)
+        }
+        unsafe { keel_sync_resource_publish(gate, builtin.lossy_to[usize](self.state), 0) }
+        if let Some(cell) = detached { provider_release(cell) }
+    }
+}
+
+impl Drop for ProviderRegistration {
+    fn drop(mut self) -> void {
+        if self.active { self.release_slot() }
+        admission_release(self.state)
+    }
+}
+
+// Keep the atomic reference count outside the gate-protected struct so
+// whole-state stores never overwrite concurrent retain/release operations.
+fn admission_retain(address: i64) {
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address - 8), 1)
+}
+
+fn admission_release(address: i64) {
+    if atomic_fetch_add_u64(builtin.lossy_to[usize](address - 8), 18446744073709551615) != 1 { return }
+    let state = admission_state(address)
+    state.pool.destroy()
+    if state.providers != 0 { __free_state(builtin.lossy_to[i64](state.providers)) }
+    __free_state(address - 8)
+}
+
+fn admission_lock(address: i64) -> usize {
+    return unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+}
+
+fn admission_state(address: i64) -> AdmissionState {
+    return unsafe { ptr_load[AdmissionState](address, 0) }
+}
+
+fn admission_store(address: i64, state: AdmissionState) -> void {
+    unsafe { ptr_store[AdmissionState](address, 0, state) }
+}
+
+fn admission_provider_slot(address: usize, index: i64) -> usize {
+    return address + builtin.lossy_to[usize](index) * builtin.lossy_to[usize](builtin.size_of[ProviderSlot]())
+}
+
+fn admission_provider_read(address: usize, index: i64) -> ProviderSlot {
+    return unsafe { ptr_load[ProviderSlot](builtin.lossy_to[i64](admission_provider_slot(address, index)), 0) }
+}
+
+fn admission_provider_write(address: usize, index: i64, slot: ProviderSlot) -> void {
+    unsafe { ptr_store[ProviderSlot](builtin.lossy_to[i64](admission_provider_slot(address, index)), 0, slot) }
+}
+
+fn admission_limit(state: AdmissionState) -> i64 {
+    if !state.adaptive_mode { return state.policy.max_inflight }
+    if state.in_fallback { return builtin.lossy_to[i64](state.adaptive_initial_limit) }
+    return builtin.lossy_to[i64](state.current_limit)
+}
+
+// Enter and return with the gate held. Pin only the next callback so a
+// peer detached while it runs cannot be invoked from a stale snapshot.
+fn admission_pressure(address: i64, mut gate: usize, mut state: AdmissionState) -> (i64, i64) {
+    if state.providers == 0 { return (0, 0) }
+    // Generation zero is reserved for empty slots.
+    let mut generations: [ADMISSION_PROVIDER_SLOTS]u64 = [0; ADMISSION_PROVIDER_SLOTS]
+    let mut pending: [ADMISSION_PROVIDER_SLOTS]i64 = [0; ADMISSION_PROVIDER_SLOTS]
+    let mut rounds: usize = 0
+    while true {
+        let mut count: i64 = 0
+        let mut total: i64 = 0
+        let mut missing = false
+        for index in 0..ADMISSION_PROVIDER_SLOTS {
+            let position = builtin.lossy_to[i64](index)
+            let slot = admission_provider_read(state.providers, position)
+            if slot.state != PROVIDER_LIVE { continue }
+            count += 1
+            if generations[index] == slot.generation {
+                if pending[index] > 0 {
+                    total = total.checked_add(pending[index]) ?? { 9223372036854775807 }
+                }
+                continue
+            }
+            missing = true
+            if rounds >= ADMISSION_PROVIDER_SLOTS { continue }
+            if let Some(cell) = slot.provider {
+                let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](cell.refs), 1)
+                unsafe { keel_sync_resource_unlock(gate) }
+                let sample = cell.source.sample_pressure().pending_reclaim
+                provider_release(cell)
+                gate = admission_lock(address)
+                state = admission_state(address)
+                let current = admission_provider_read(state.providers, position)
+                if current.state == PROVIDER_LIVE && current.generation == slot.generation {
+                    generations[index] = slot.generation
+                    pending[index] = sample
+                }
+            }
+        }
+        // Only a scan that never unlocked has a consistent total and count.
+        if !missing { return (total, count) }
+        if rounds >= ADMISSION_PROVIDER_SLOTS { return (9223372036854775807, count) }
+        rounds += 1
+    }
+    return (0, 0)
+}
+
+fn admission_record_release(address: i64, started: i64, permits: i64) -> void {
+    let gate = admission_lock(address)
+    let mut state = admission_state(address)
+    state.inflight -= permits
+    state.admitted += 1
+    state.ewma_ns = started
+    state.progress_seq += 1
+    admission_store(address, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+}
+
+@unique
+pub struct LocalPermit {
+    pool: PermitPool,
+    lease: PermitLease,
+    state: i64,
+}
+
+impl LocalPermit {
+    pub fn release_permit(move self) -> Result[void, PermitErr] {
+        let LocalPermit { pool: pool, lease: move lease, state: state } = move self
+        defer admission_release(state)
+        let started = unsafe { keel_monotonic_now_ns() }
+        let permits = lease.permits
+        admission_record_release(state, started, permits)
+        let pool_ok = pool.release(move lease, started) catch error { return Err(error) }
+        return Ok(void)
+    }
+
+    pub fn complete(move self) -> void {
+        let _ = self.release_permit()
+    }
+}
+
+impl Drop for LocalPermit {
+    fn drop(move self) -> void {
+        let _ = self.release_permit()
+    }
+}
+
+@unique
+pub struct AdmissionHandle {
+    pool: PermitPool,
+    state: i64,
+}
+
+impl Drop for AdmissionHandle {
+    fn drop(move self) { admission_release(self.state) }
+}
+
+// Non-owning submission data. The submitting scope must retain its
+// AdmissionHandle until all workers have joined.
+@internal
+pub struct ScopedAdmission {
+    pool: PermitPool,
+    state: i64,
+}
+
+impl ScopedAdmission {
+    @internal
+    pub fn retain(self) -> AdmissionHandle {
+        admission_retain(self.state)
+        return AdmissionHandle { pool: self.pool, state: self.state }
+    }
+}
+
+impl AdmissionHandle {
+    @internal
+    pub fn __scoped(self) -> ScopedAdmission {
+        return ScopedAdmission { pool: self.pool, state: self.state }
+    }
+
+    pub fn clone(self) -> AdmissionHandle {
+        admission_retain(self.state)
+        return AdmissionHandle { pool: self.pool, state: self.state }
+    }
+
+    pub fn try_acquire(self) -> Result[LocalPermit, AdmitErr] {
+        return admission_try_acquire_n(self.pool, self.state, 1)
+    }
+
+    pub fn snapshot(self) -> AdmissionSnapshot {
+        return admission_snapshot(self.state)
+    }
+}
+
+fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) -> Result[LocalPermit, AdmitErr] {
+    if state_addr == 0 { return Err(AdmitErr.ShuttingDown) }
+    let permits = if requested == 0 { 1 } else { requested }
+    let permit_count = builtin.lossy_to[i64](permits)
+    let mut gate = admission_lock(state_addr)
+    let mut state = admission_state(state_addr)
+    if state.closed {
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(AdmitErr.ShuttingDown)
+    }
+    let (pressure, _) = admission_pressure(state_addr, mut gate, mut state)
+    if state.closed {
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(AdmitErr.ShuttingDown)
+    }
+    if permit_count > admission_limit(state) - state.inflight {
+        state.rejected += 1
+        admission_store(state_addr, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(AdmitErr.Overloaded)
+    }
+    if pressure > 0
+        && state.policy.max_reclaim_backlog > 0
+        && pressure >= state.policy.max_reclaim_backlog {
+        state.rejected += 1
+        admission_store(state_addr, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return Err(AdmitErr.Backpressure)
+    }
+    // Pool and admission gates can map to the same nonrecursive shard.
+    state.inflight += permit_count
+    admission_store(state_addr, state)
+    unsafe { keel_sync_resource_unlock(gate) }
+    let lease = pool.try_acquire(permit_count) catch error {
+        let rollback_gate = admission_lock(state_addr)
+        let mut latest = admission_state(state_addr)
+        latest.inflight -= permit_count
+        latest.rejected += 1
+        admission_store(state_addr, latest)
+        unsafe { keel_sync_resource_unlock(rollback_gate) }
+        return Err(match error {
+            PermitErr.Exhausted(_) => AdmitErr.Overloaded,
+            PermitErr.Closed => AdmitErr.ShuttingDown,
+            PermitErr.Canceled => AdmitErr.Canceled,
+            _ => AdmitErr.Overloaded,
+        })
+    }
+    admission_retain(state_addr)
+    return Ok(LocalPermit { pool: pool, lease: lease, state: state_addr })
+}
+
+fn admission_snapshot(state_addr: i64) -> AdmissionSnapshot {
+    if state_addr == 0 {
+        return AdmissionSnapshot {
+            max_inflight: 0, inflight: 0, queue_depth: 0, reclaim_backlog: 0,
+            rejected: 0, admitted: 0, progress_seq: 0, provider_count: 0,
+        }
+    }
+    let mut gate = admission_lock(state_addr)
+    let mut projection = admission_state(state_addr)
+    let (pressure, provider_count) = admission_pressure(state_addr, mut gate, mut projection)
+    unsafe { keel_sync_resource_unlock(gate) }
+    return AdmissionSnapshot {
+        max_inflight: admission_limit(projection),
+        inflight: projection.inflight,
+        queue_depth: 0,
+        reclaim_backlog: pressure,
+        rejected: projection.rejected,
+        admitted: projection.admitted,
+        progress_seq: projection.progress_seq,
+        provider_count: provider_count,
+    }
+}
+
+@unique
+pub struct AdmissionMgr {
+    pool: PermitPool,
+    state: i64,
+}
+
+impl AdmissionMgr {
+    pub fn new(policy: AdmissionPolicy) -> AdmissionMgr {
+        assert_msg(policy.max_inflight > 0, "AdmissionMgr requires positive max_inflight")
+        assert_msg(policy.soft_queue_depth >= 0, "AdmissionMgr requires non-negative soft_queue_depth")
+        assert_msg(policy.hard_queue_depth >= policy.soft_queue_depth, "AdmissionMgr hard_queue_depth must be >= soft_queue_depth")
+        assert_msg(policy.max_reclaim_backlog >= 0, "AdmissionMgr requires non-negative max_reclaim_backlog")
+        let capacity = builtin.lossy_to[u32](policy.max_inflight)
+        let pool = PermitPool.new(policy.max_inflight)
+        let allocation = __alloc_state(8 + builtin.size_of[AdmissionState]())
+        assert_msg(allocation != 0, "AdmissionMgr state allocation failed")
+        let raw = allocation + 8
+        unsafe {
+            ptr_store[u64](allocation, 0, 1)
+            ptr_store[AdmissionState](raw, 0, AdmissionState {
+                pool: pool,
+                closed: false,
+                policy: policy,
+                adaptive_mode: false,
+                adaptive_min_limit: 1,
+                adaptive_max_limit: capacity,
+                adaptive_initial_limit: capacity,
+                adaptive_target_rtt_us: 0,
+                adaptive_backoff_num: 1,
+                adaptive_backoff_den: 1,
+                adaptive_sample_window: 1,
+                current_limit: capacity,
+                smoothed_rtt_us: 0,
+                min_rtt_us: 0,
+                samples: 0,
+                in_fallback: false,
+                inflight: 0,
+                rejected: 0,
+                admitted: 0,
+                ewma_ns: 0,
+                progress_seq: 0,
+                providers: 0,
+                provider_revision: 1,
+            })
+        }
+        return AdmissionMgr { pool: pool, state: raw }
+    }
+
+    pub fn new_with_adaptive(cfg: AdaptiveConfig) -> AdmissionMgr {
+        assert_msg(cfg.min_limit > 0, "AdmissionMgr adaptive min_limit must be positive")
+        assert_msg(cfg.max_limit >= cfg.min_limit, "AdmissionMgr adaptive max_limit below min_limit")
+        assert_msg(cfg.initial_limit >= cfg.min_limit && cfg.initial_limit <= cfg.max_limit,
+            "AdmissionMgr adaptive initial_limit out of range")
+        assert_msg(cfg.backoff_num > 0 && cfg.backoff_den > 0 && cfg.backoff_num <= cfg.backoff_den,
+            "AdmissionMgr adaptive backoff must be in (0, 1]")
+        let policy = AdmissionPolicy {
+            max_inflight: builtin.lossy_to[i64](if cfg.mode == AdmissionMode.Fixed { cfg.initial_limit } else { cfg.max_limit }),
+            soft_queue_depth: 0,
+            hard_queue_depth: 0,
+            max_reclaim_backlog: 0,
+        }
+        let mut manager = AdmissionMgr.new(policy)
+        let mut state = unsafe { ptr_load[AdmissionState](manager.state, 0) }
+        state.adaptive_mode = cfg.mode == AdmissionMode.Adaptive
+        state.adaptive_min_limit = cfg.min_limit
+        state.adaptive_max_limit = cfg.max_limit
+        state.adaptive_initial_limit = cfg.initial_limit
+        state.adaptive_target_rtt_us = cfg.target_rtt_us
+        state.adaptive_backoff_num = cfg.backoff_num
+        state.adaptive_backoff_den = cfg.backoff_den
+        state.adaptive_sample_window = cfg.sample_window
+        state.current_limit = cfg.initial_limit
+        state.smoothed_rtt_us = 0
+        state.min_rtt_us = 0
+        state.samples = 0
+        state.in_fallback = false
+        unsafe { ptr_store[AdmissionState](manager.state, 0, state) }
+        return manager
+    }
+
+    pub fn policy(self) -> AdmissionPolicy {
+        if self.state == 0 { return AdmissionPolicy { max_inflight: 0, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0 } }
+        let gate = admission_lock(self.state)
+        let policy = admission_state(self.state).policy
+        unsafe { keel_sync_resource_unlock(gate) }
+        return policy
+    }
+
+    pub fn handle(self) -> AdmissionHandle {
+        admission_retain(self.state)
+        return AdmissionHandle { pool: self.pool, state: self.state }
+    }
+
+    pub fn try_acquire(mut self) -> Result[LocalPermit, AdmitErr] {
+        return self.try_acquire_n(1)
+    }
+
+    fn try_acquire_n(mut self, requested: u32) -> Result[LocalPermit, AdmitErr] {
+        return admission_try_acquire_n(self.pool, self.state, requested)
+    }
+
+    /// Copies a concrete provider into independent storage. Any resources
+    /// referenced by the provider must themselves be owned or long-lived.
+    pub fn register_provider[P: ProgressProvider + Send + Sync](self, provider: P) -> Option[ProviderRegistration] {
+        if self.state == 0 { return None }
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        if state.closed {
+            unsafe { keel_sync_resource_unlock(gate) }
+            return None
+        }
+        if state.providers == 0 {
+            let table_bytes = builtin.size_of[ProviderSlot]() *
+                builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS)
+            state.providers = builtin.lossy_to[usize](__alloc_state(table_bytes))
+            if state.providers == 0 {
+                admission_store(self.state, state)
+                unsafe { keel_sync_resource_unlock(gate) }
+                return None
+            }
+            let mut index: i64 = 0
+            while index < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
+                admission_provider_write(state.providers, index, ProviderSlot {
+                    state: PROVIDER_EMPTY, generation: 0, provider: None,
+                })
+                index += 1
+            }
+        }
+        let mut index: i64 = 0
+        let mut found: i64 = -1
+        while index < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
+            if admission_provider_read(state.providers, index).state == PROVIDER_EMPTY {
+                found = index
+                break
+            }
+            index += 1
+        }
+        if found < 0 {
+            admission_store(self.state, state)
+            unsafe { keel_sync_resource_unlock(gate) }
+            return None
+        }
+        let Some(cell) = provider_new[P](provider) else {
+            admission_store(self.state, state)
+            unsafe { keel_sync_resource_unlock(gate) }
+            return None
+        }
+        let generation = state.provider_revision
+        state.provider_revision += 1
+        admission_provider_write(state.providers, found, ProviderSlot {
+            state: PROVIDER_LIVE, generation: generation, provider: Some(cell),
+        })
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        admission_retain(self.state)
+        return Some(ProviderRegistration {
+            state: self.state, providers: state.providers, slot: found,
+            generation: generation, active: true,
+        })
+    }
+
+    pub fn snapshot(self) -> AdmissionSnapshot {
+        return admission_snapshot(self.state)
+    }
+
+    pub fn record_sample(mut self, sample: AdmissionSample) -> u32 {
+        if self.state == 0 { return 0 }
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        if !state.adaptive_mode || state.in_fallback {
+            let limit = builtin.lossy_to[u32](admission_limit(state))
+            unsafe { keel_sync_resource_unlock(gate) }
+            return limit
+        }
+        let mut current = state.current_limit
+        let mut samples = state.samples
+        let max_limit = state.adaptive_max_limit
+        let min_limit = state.adaptive_min_limit
+        let backoff_num = state.adaptive_backoff_num
+        let backoff_den = state.adaptive_backoff_den
+        let window = state.adaptive_sample_window
+        let target = state.adaptive_target_rtt_us
+        let over_target = target > 0 && sample.rtt_us > target && sample.rtt_us - target > target
+        if sample.dropped || over_target {
+            // The product of two u32 values fits in u64. The validated ratio
+            // guarantees the quotient cannot exceed current.
+            let scaled = builtin.to[u64](current) * builtin.to[u64](backoff_num)
+            let reduced = builtin.lossy_to[u32](scaled / builtin.to[u64](backoff_den))
+            current = if reduced < min_limit { min_limit } else { reduced }
+            samples = 0
+        } else {
+            samples += 1
+            if samples >= window {
+                samples = 0
+                if current < max_limit {
+                    current += 1
+                }
+            }
+        }
+        state.current_limit = current
+        state.samples = samples
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return current
+    }
+
+    pub fn fallback_to_fixed(mut self) -> void {
+        if self.state == 0 { return }
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        state.in_fallback = true
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+    }
+
+    pub fn restore_adaptive(mut self) -> void {
+        if self.state == 0 { return }
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        state.in_fallback = false
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+    }
+
+    pub fn adaptive_state(self) -> AdaptiveState {
+        if self.state == 0 {
+            return AdaptiveState { current_limit: 0, smoothed_rtt_us: 0, min_rtt_us: 0, samples: 0, in_fallback: false }
+        }
+        let gate = admission_lock(self.state)
+        let state = admission_state(self.state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return AdaptiveState {
+            current_limit: builtin.lossy_to[u32](admission_limit(state)),
+            smoothed_rtt_us: state.smoothed_rtt_us,
+            min_rtt_us: state.min_rtt_us,
+            samples: state.samples,
+            in_fallback: state.in_fallback,
+        }
+    }
+
+    pub fn with_permit[T](mut self, cost: u32, body: fn() -> T) -> Option[T] {
+        let permit = self.try_acquire_n(cost) catch { return None }
+        let value = body()
+        permit.complete()
+        return Some(value)
+    }
+
+    pub fn rejected(self) -> i64 {
+        if self.state == 0 { return 0 }
+        let gate = admission_lock(self.state)
+        let state = admission_state(self.state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return state.rejected
+    }
+
+    pub fn admitted(self) -> i64 {
+        if self.state == 0 { return 0 }
+        let gate = admission_lock(self.state)
+        let state = admission_state(self.state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return state.admitted
+    }
+
+    pub fn close(mut self) -> void {
+        let gate = admission_lock(self.state)
+        let mut state = admission_state(self.state)
+        state.closed = true
+        admission_store(self.state, state)
+        unsafe { keel_sync_resource_unlock(gate) }
+        self.pool.close()
+    }
+}
+
+impl Drop for AdmissionMgr {
+    fn drop(mut self) -> void {
+        self.close()
+        admission_release(self.state)
+    }
+}

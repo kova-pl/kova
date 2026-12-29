@@ -2,6 +2,7 @@
 package rt.sync.stackless
 
 import rt.sync.obs.{kova_obs_finish_poll, kova_obs_park, kova_obs_unpark, kova_obs_task_id}
+import rt.sync.wait_core.{ADMISSION_NORMAL, ADMIT_OK, cleanup_reserve_admit, cleanup_reserve_release}
 import rt.atomic.{atomic_load_i64, atomic_fetch_add_i64_ordered}
 
 const MAX_SIZE: usize = 18446744073709551615
@@ -39,7 +40,12 @@ const S_SHUTDOWN: usize = 105
 // be allocated lazily by a submitting worker on behalf of a local manager.
 const S_DRAINING: usize = 106
 const S_OWNER: usize = 112
-const S_BYTES: usize = 120
+// Private scheduler tail follows the 120-byte header.
+const S_READY_STREAK: usize = 120
+const S_REJECTED_CAP: usize = 128
+const S_ADMISSION: usize = 136
+const S_SCHED_BYTES: usize = 144
+const SL_MAINT_CADENCE: usize = 16
 
 // The intrusive timer node is first so the timer pop returns the task address.
 const T_SLAB: usize = 40
@@ -88,6 +94,17 @@ struct SlStats {
     frame_bytes_live: i64,
     frame_bytes_peak: i64,
     stackful_fallbacks: i64,
+}
+
+@repr(.c)
+pub struct SlPressureSnapshot {
+    pub active: i64,
+    pub limit: i64,
+    pub ready_depth: i64,
+    pub parked_depth: i64,
+    pub destroying_depth: i64,
+    pub frame_bytes_live: i64,
+    pub rejected_hard_cap: i64,
 }
 
 type SlWorker = extern "C" fn(usize)
@@ -285,6 +302,16 @@ fn sl_ready_push(sched: usize, task: usize) {
     sl_write[usize](sched, S_READY_TAIL, task)
 }
 
+fn sl_list_len(head: usize, offset: usize) -> i64 {
+    let mut count: i64 = 0
+    let mut node = head
+    while node != 0 && count < 9223372036854775807 {
+        count += 1
+        node = sl_read[usize](node, offset)
+    }
+    return count
+}
+
 // TLS addresses identify the worker for its whole lifetime. Pin the task,
 // not only the leaf frame, so its caller, pending cleanup and nested frames
 // cannot resume on another carrier. No task is pinned before its first poll.
@@ -300,6 +327,28 @@ fn sl_pin_current() {
 
 // Called under the scheduler lock. Never remove or requeue a peer's task.
 fn sl_ready_pop(sched: usize) -> usize {
+    let streak = sl_read[usize](sched, S_READY_STREAK)
+    if streak >= SL_MAINT_CADENCE {
+        sl_write[usize](sched, S_READY_STREAK, 0)
+        let mut previous: usize = 0
+        let mut cleanup = sl_read[usize](sched, S_READY_HEAD)
+        while cleanup != 0 {
+            let self_tls = unsafe { sl_ffi_kova_sl_tls() }
+            let pin = sl_read[usize](cleanup, T_PIN)
+            if pin != 0 && pin != self_tls {
+                previous = cleanup
+                cleanup = sl_read[usize](cleanup, T_NEXT_READY)
+                continue
+            }
+            if sl_read[bool](cleanup, T_DESTROYING) {
+                return sl_ready_cut(sched, previous, cleanup)
+            }
+            previous = cleanup
+            cleanup = sl_read[usize](cleanup, T_NEXT_READY)
+        }
+    } else {
+        sl_write[usize](sched, S_READY_STREAK, streak + 1)
+    }
     let mut previous: usize = 0
     let mut self_tls: usize = 0
     let mut task = sl_read[usize](sched, S_READY_HEAD)
@@ -312,6 +361,16 @@ fn sl_ready_pop(sched: usize) -> usize {
         task = sl_read[usize](task, T_NEXT_READY)
     }
     if task == 0 { return 0 }
+    let next = sl_read[usize](task, T_NEXT_READY)
+    if previous == 0 { sl_write[usize](sched, S_READY_HEAD, next) }
+    else { sl_write[usize](previous, T_NEXT_READY, next) }
+    if next == 0 { sl_write[usize](sched, S_READY_TAIL, previous) }
+    sl_write[usize](task, T_NEXT_READY, 0)
+    sl_write[i32](task, T_STATE, RUNNING)
+    return task
+}
+
+fn sl_ready_cut(sched: usize, previous: usize, task: usize) -> usize {
     let next = sl_read[usize](task, T_NEXT_READY)
     if previous == 0 { sl_write[usize](sched, S_READY_HEAD, next) }
     else { sl_write[usize](previous, T_NEXT_READY, next) }
@@ -432,6 +491,17 @@ fn sl_move_due(sched: usize, now: u64) {
     }
 }
 
+fn sl_retire_locked(sched: usize) {
+    let slots = sl_read[i64](sched, S_ADMISSION)
+    if slots != 0 {
+        let released = cleanup_reserve_release(slots, ADMISSION_NORMAL)
+        assert(released)
+    }
+    let active = sl_read[usize](sched, S_ACTIVE) - 1
+    sl_write[usize](sched, S_ACTIVE, active)
+    if active == 0 { sl_signal(sched) }
+}
+
 fn sl_complete(sched: usize, task: usize) {
     sl_lock(sched)
     let armed = sl_read[bool](task, T_WAIT_ARMED)
@@ -458,9 +528,7 @@ fn sl_complete(sched: usize, task: usize) {
     sl_detach_parked_locked(sched, task)
     let completed = sl_read[usize](sched, S_COMPLETED)
     if completed < MAX_SIZE { sl_write[usize](sched, S_COMPLETED, completed + 1) }
-    let active = sl_read[usize](sched, S_ACTIVE)
-    if active > 0 { sl_write[usize](sched, S_ACTIVE, active - 1) }
-    if sl_read[usize](sched, S_ACTIVE) == 0 { sl_signal(sched) }
+    sl_retire_locked(sched)
     sl_unlock(sched)
     unsafe { sl_ffi_kova_sl_task_free(task) }
 }
@@ -618,13 +686,13 @@ fn sl_run(task: usize) {
             }
             completed = handle == 0 || sl_ffi_keel_sl_coro_step(handle) == 0
         }
-        kova_obs_id = kova_obs_finish_poll(started)
-        kova_sl_heartbeat_leave(snapshot)
-        keel_carrier_warn_stall(started)
         if completed {
             sl_drain_reactor_timer(task)
             if !is_m23 { sl_drop_handle(task) }
         }
+        kova_obs_id = kova_obs_finish_poll(started)
+        kova_sl_heartbeat_leave(snapshot)
+        keel_carrier_warn_stall(started)
         sl_ffi_kova_sl_unbind_ctx(task)
         completed
     }
@@ -802,6 +870,7 @@ fn sl_worker(sched: usize) {
 }
 
 fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
+    let started = keel_monotonic_now_ns()
     unsafe {
         if armed {
             keel_mpmc_chan_wait_op_cancel_recv(sl_read[i64](task, T_WAIT_CHANNEL),
@@ -838,11 +907,10 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
         sl_ffi_kova_sl_unbind_ctx(task)
         sl_set_current(previous)
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
+        let _ = kova_obs_finish_poll(started)
         sl_lock(sched)
         atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
-        let active = sl_read[usize](sched, S_ACTIVE)
-        if active > 0 { sl_write[usize](sched, S_ACTIVE, active - 1) }
-        if sl_read[usize](sched, S_ACTIVE) == 0 { sl_signal(sched) }
+        sl_retire_locked(sched)
         sl_unlock(sched)
         sl_ffi_kova_sl_task_free(task)
     }
@@ -915,7 +983,7 @@ fn sl_destroy(sched: usize) {
 @export("keel_sl_sched_create")
 fn sl_create(num_workers: usize, max_tasks: usize) -> usize {
     let count: usize = if num_workers == 0 { 2 } else { num_workers }
-    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_BYTES, count) }
+    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, count) }
     if sched == 0 { return 0 }
     sl_write[usize](sched, S_LIMIT, max_tasks)
     let workers = sl_read[usize](sched, S_WORKERS)
@@ -939,13 +1007,19 @@ fn sl_create_local(max_tasks: usize) -> usize {
 
 @export("kova_sl_create_for_owner")
 fn sl_create_for_owner(max_tasks: usize, owner: u64) -> usize {
-    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_BYTES, 0) }
+    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, 0) }
     if sched != 0 {
         sl_write[bool](sched, S_LOCAL, true)
         sl_write[u64](sched, S_OWNER, owner)
         sl_write[usize](sched, S_LIMIT, max_tasks)
     }
     return sched
+}
+
+// Installed before publication. S_ACTIVE also tracks allocations in flight.
+@export("kova_sl_share_admission")
+fn sl_share_admission(sched: usize, slots: usize) {
+    sl_write[i64](sched, S_ADMISSION, builtin.lossy_to[i64](slots))
 }
 
 fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) -> i32 {
@@ -957,7 +1031,9 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) ->
         sl_unlock(sched)
         return SPAWN_SHUTTING_DOWN
     }
-    if active == MAX_SIZE || (limit != 0 && active >= limit) {
+    let slots = sl_read[i64](sched, S_ADMISSION)
+    if active == MAX_SIZE || (slots == 0 && limit != 0 && active >= limit) {
+        sl_write[usize](sched, S_REJECTED_CAP, sl_read[usize](sched, S_REJECTED_CAP).wrapping_add(1))
         sl_unlock(sched)
         return SPAWN_OVERLOADED
     }
@@ -978,7 +1054,13 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) ->
 
     sl_lock(sched)
     let shutdown = sl_read[bool](sched, S_SHUTDOWN)
-    if task == 0 || shutdown {
+    // Reserve the shared slot only when the task is ready to publish.
+    let rejected = task != 0 && !shutdown && slots != 0 &&
+        cleanup_reserve_admit(slots, ADMISSION_NORMAL) != ADMIT_OK
+    if rejected {
+        sl_write[usize](sched, S_REJECTED_CAP, sl_read[usize](sched, S_REJECTED_CAP).wrapping_add(1))
+    }
+    if task == 0 || shutdown || rejected {
         sl_write[usize](sched, S_ACTIVE, sl_read[usize](sched, S_ACTIVE) - 1)
         sl_signal(sched)
         sl_unlock(sched)
@@ -1114,6 +1196,36 @@ fn sl_read_stats(sched: usize, out: usize, global: bool) {
     }
     sl_write[SlStats](out, 0, stats)
     if global || sched != 0 { unsafe { keel_async_slab_read_stats(out) } }
+}
+
+@export("kova_sl_pressure_snapshot")
+fn sl_pressure_snapshot(sched: usize, out: usize) {
+    let mut snapshot = SlPressureSnapshot {
+        active: 0, limit: 0, ready_depth: 0, parked_depth: 0,
+        destroying_depth: 0, frame_bytes_live: 0, rejected_hard_cap: 0,
+    }
+    if sched != 0 {
+        sl_lock(sched)
+        snapshot.active = builtin.lossy_to[i64](sl_read[usize](sched, S_ACTIVE))
+        snapshot.limit = builtin.lossy_to[i64](sl_read[usize](sched, S_LIMIT))
+        snapshot.ready_depth = sl_list_len(sl_read[usize](sched, S_READY_HEAD), T_NEXT_READY)
+        let parked_head = sl_read[usize](sched, S_WAIT_HEAD)
+        snapshot.parked_depth = sl_list_len(parked_head, T_NEXT_WAIT)
+        let mut cleanup = sl_read[usize](sched, S_READY_HEAD)
+        while cleanup != 0 {
+            if sl_read[bool](cleanup, T_DESTROYING) {
+                snapshot.destroying_depth += 1
+            }
+            cleanup = sl_read[usize](cleanup, T_NEXT_READY)
+        }
+        snapshot.rejected_hard_cap = builtin.lossy_to[i64](sl_read[usize](sched, S_REJECTED_CAP))
+        sl_unlock(sched)
+        let mut stats = SlStats { spawned: 0, completed: 0, active: 0, suspends: 0,
+            frame_bytes_live: 0, frame_bytes_peak: 0, stackful_fallbacks: 0 }
+        unsafe { keel_async_slab_read_stats(builtin.addr(builtin.stack_addr(stats))) }
+        snapshot.frame_bytes_live = stats.frame_bytes_live
+    }
+    sl_write[SlPressureSnapshot](out, 0, snapshot)
 }
 
 @export("keel_sl_record_stackful_fallback")
