@@ -16,6 +16,11 @@ else:
 
 
 class ScopeExit(unittest.TestCase):
+    def check_program(self, source, expected):
+        diagnostics = live.check(source)
+        errors = [d["code"] for d in diagnostics if d["severity"] == "error"]
+        self.assertEqual(errors, list(expected), (source, diagnostics))
+
     def check_probe(self, body, expected=("E0712",), types=""):
         source = f"""{types}
 fn probe(flag: bool) -> i64 {{
@@ -25,9 +30,7 @@ fn probe(flag: bool) -> i64 {{
 }}
 fn main() -> i64 {{ return 0 }}
 """
-        diagnostics = live.check(source)
-        errors = [d["code"] for d in diagnostics if d["severity"] == "error"]
-        self.assertEqual(errors, list(expected), (source, diagnostics))
+        self.check_program(source, expected)
 
     def test_scope_results(self):
         for name, result in [
@@ -118,6 +121,20 @@ fn main() -> i64 {{ return 0 }}
     }
     return v[0]""")
 
+    def test_tagged_descriptor(self):
+        self.check_program("""enum Tag { A, B }
+struct Node { kind: Tag, next: []mut Node }
+fn walk(input: []mut Node) -> i64 {
+    let mut cursor = input
+    while cursor.len() > 0 {
+        let node = cursor[0]
+        cursor = node.next
+    }
+    return 0
+}
+fn main() -> i64 { return 0 }
+""", ())
+
     def test_deep_inline_storage(self):
         types = """struct A { data: [2]i64 }
 struct B { a: A }
@@ -157,9 +174,7 @@ struct Mixed { view: []i64, d: D }
 fn main() -> i64 {{ return 0 }}
 """
                 with self.subTest(edge=edge, case=case):
-                    diagnostics = live.check(source)
-                    errors = [d["code"] for d in diagnostics if d["severity"] == "error"]
-                    self.assertEqual(errors, expected, (source, diagnostics))
+                    self.check_program(source, expected)
 
 
 if __name__ == "__main__":
