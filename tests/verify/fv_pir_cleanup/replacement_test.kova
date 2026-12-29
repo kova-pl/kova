@@ -1,0 +1,30 @@
+package fv_replacement_test
+
+import stage1.pir.cleanup_obligations.{cleanup_verify, cleanup_code_name, CLEANUP_ERR_DOUBLE_DROP}
+import stage1.runtime_abi.{host_env_get, keel_read_file}
+import stage1.storage.bytes.{DomainBytes}
+import std.encoding.{hex_decode}
+
+// Read the compiler output via hex because the text ABI terminates at NUL.
+fn check_edges(key: String, valid: bool) {
+    let text = unsafe { keel_read_file(host_env_get(key)) }
+    let data = hex_decode(text) catch { assert(false); return }
+    let blob = DomainBytes.new()
+    defer blob.drop()
+    for i in 0..data.len() {
+        blob.push_byte(data.at(i) ?? 0) catch { assert(false); return }
+    }
+    let rep = cleanup_verify(blob)
+    defer rep.destroy()
+    assert_msg(rep.drop_edges > 0, "no cleanup edges")
+    if valid { assert_msg(rep.ok, cleanup_code_name(rep.error_code)) }
+    else { assert_msg(rep.error_code == CLEANUP_ERR_DOUBLE_DROP, key) }
+}
+
+@test("field replacement leaves the parent guard armed for its siblings")
+fn replacement() {
+    check_edges("FV_INPUT", true)
+    check_edges("FV_NO_STORE", false)
+    check_edges("FV_REDIRECT", false)
+    check_edges("FV_LATE", false)
+}

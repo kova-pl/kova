@@ -20,7 +20,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_BLKF_DEFERRED, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE,
     CBPIR_FN_MAY_SUSPEND,
     CBPIR_NONE, CBPIR_IF_SCOPED,
-    CBPIR_OP_ADDRESS_OF, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ASSERT,
+    CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_LIT, CBPIR_OP_ASSERT,
     CBPIR_OP_BITCAST, CBPIR_OP_BREAK, CBPIR_OP_CAST, CBPIR_OP_COPY, CBPIR_OP_DEREF,
     CBPIR_OP_DYN_CALL, CBPIR_OP_INVOKE, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXTRACT, CBPIR_OP_FMT_SPEC, CBPIR_OP_INSERT,
     CBPIR_OP_INTOP, CBPIR_OP_LOAD, CBPIR_OP_MEM_OP, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_NEG,
@@ -328,7 +328,25 @@ fn co_place_value_unknown() -> CoPlaceValue {
     return CoPlaceValue { owner: -1, kind: PLACE_UNKNOWN, path: "", place: "" }
 }
 
+// The DEREF may be shared by the drop and a later store. Its instruction
+// index does not bound the intervening writes in execution order.
+fn co_sets_symbol(blob: DomainBytes, t: CoPodView, ins: CbpirInst, sym: u32) -> bool {
+    if ins.opcode != CBPIR_OP_SET { return false }
+    let tag = co_extra(blob, ins.op0, 0)
+    let dst = co_extra(blob, ins.op0, 1)
+    if tag == CBPIR_XTAG_SYM || tag == CBPIR_XTAG_BINDING { return dst == sym }
+    if tag != CBPIR_XTAG_VALUE { return false }
+    let target = co_inst_at(blob, t, co_i64(dst))
+    return target.opcode == CBPIR_OP_VAR && target.op0 == sym
+}
+
 fn co_place_of_value(blob: DomainBytes, t: CoPodView, val: i64) -> CoPlaceValue {
+    return co_resolve_place(blob, t, val, CBPIR_NONE, 0)
+}
+
+// When crediting a write, require the unique LET to have executed as an
+// earlier root of this block, as emitted for a reserved projection.
+fn co_resolve_place(blob: DomainBytes, t: CoPodView, val: i64, roots: u32, count: i64) -> CoPlaceValue {
     if val < 0 || val >= t.insts_len { return co_place_value_unknown() }
     let mut cur = val
     let mut depth: i64 = 0
@@ -347,6 +365,33 @@ fn co_place_of_value(blob: DomainBytes, t: CoPodView, val: i64) -> CoPlaceValue 
         if ins.opcode == CBPIR_OP_FIELD {
             path = "." + fmt_i64(co_i64(ins.op1)) + path
             cur = co_i64(ins.op0)
+            depth += 1
+            continue
+        }
+        // KOV-2142 reserves a projection once for both the old-value drop
+        // and the SET. Only follow the emitter's private address binding.
+        if ins.opcode == CBPIR_OP_DEREF {
+            let ptr = co_inst_at(blob, t, co_i64(ins.op0))
+            if ptr.opcode != CBPIR_OP_VAR || !str_starts_with(co_parse_sym(blob, ptr.op0), "$assign_place_") { break }
+            let mut reserved = CBPIR_NONE
+            for i in 0..t.insts_len {
+                let binding = co_inst_at(blob, t, i)
+                if co_sets_symbol(blob, t, binding, ptr.op0) { return co_place_value_unknown() }
+                if binding.opcode != CBPIR_OP_LET || binding.op0 != ptr.op0 { continue }
+                if reserved != CBPIR_NONE || i >= co_i64(ins.op0) { return co_place_value_unknown() }
+                if roots != CBPIR_NONE {
+                    let mut dominates = false
+                    for k in 0..count {
+                        if co_extra(blob, roots, k) == co_u32(i) { dominates = true; break }
+                    }
+                    if !dominates { return co_place_value_unknown() }
+                }
+                let addr = co_inst_at(blob, t, co_i64(binding.op1))
+                if addr.opcode != CBPIR_OP_ADDR_LOCAL || addr.op1 != 1 { return co_place_value_unknown() }
+                reserved = addr.op0
+            }
+            if reserved == CBPIR_NONE { break }
+            cur = co_i64(reserved)
             depth += 1
             continue
         }
@@ -699,14 +744,6 @@ fn co_const_bits(blob: DomainBytes, t: CoPodView, value: u32) -> Option[u64] {
     return Some(v.bits_or_off)
 }
 
-fn co_assignment_sym(blob: DomainBytes, t: CoPodView, ins: CbpirInst) -> String {
-    if ins.opcode == CBPIR_OP_LET { return co_parse_sym(blob, ins.op0) }
-    let tag = co_extra(blob, ins.op0, 0)
-    let dst = co_extra(blob, ins.op0, 1)
-    if tag == CBPIR_XTAG_SYM || tag == CBPIR_XTAG_BINDING { return co_parse_sym(blob, dst) }
-    return co_place_of_value(blob, t, co_i64(dst)).place
-}
-
 fn co_assignment_value(blob: DomainBytes, ins: CbpirInst) -> u32 {
     if ins.opcode == CBPIR_OP_LET { return ins.op1 }
     return co_extra(blob, ins.op0, co_tag_stride(co_extra(blob, ins.op0, 0)) + 1)
@@ -752,8 +789,22 @@ fn co_order_problem(blob: DomainBytes, ctx: CoOrder, id: u32, mut rep: CleanupRe
     co_add(mut rep, site, code, detail + ctx.site.place)
 }
 
-fn co_order_write(blob: DomainBytes, ctx: CoOrder, ins: CbpirInst, state: i64) -> i64 {
-    let sym = co_assignment_sym(blob, ctx.pod, ins)
+fn co_order_write(blob: DomainBytes, ctx: CoOrder, ins: CbpirInst, state: i64, roots: u32, count: i64) -> i64 {
+    let mut sym = ""
+    let mut path = ""
+    if ins.opcode == CBPIR_OP_LET {
+        sym = co_parse_sym(blob, ins.op0)
+    } else {
+        let tag = co_extra(blob, ins.op0, 0)
+        let dst = co_extra(blob, ins.op0, 1)
+        if tag == CBPIR_XTAG_SYM || tag == CBPIR_XTAG_BINDING {
+            sym = co_parse_sym(blob, dst)
+        } else if tag == CBPIR_XTAG_VALUE {
+            let place = co_resolve_place(blob, ctx.pod, co_i64(dst), roots, count)
+            sym = place.place
+            path = place.path
+        }
+    }
     if ctx.site.edge == EDGE_DROP_OBLIGATION && sym == ctx.site.place {
         if let Some(bits) = co_const_bits(blob, ctx.pod, co_assignment_value(blob, ins)) {
             if bits == 0 {
@@ -765,14 +816,26 @@ fn co_order_write(blob: DomainBytes, ctx: CoOrder, ins: CbpirInst, state: i64) -
         }
     }
     if sym == "" || sym != ctx.payload.place { return state }
-    let path = if ins.opcode == CBPIR_OP_SET && co_extra(blob, ins.op0, 0) == CBPIR_XTAG_VALUE {
-        co_place_of_value(blob, ctx.pod, co_i64(co_extra(blob, ins.op0, 1))).path
-    } else { "" }
     if !co_prefix_path(path, ctx.payload.path) { return state }
     return (state & (CO_FRESH | CO_DISARMED)) | ((state & (CO_DROPPED | CO_DROPPED_DISARMED)) >> 2)
 }
 
-fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: CleanupReport, depth: i64) -> CoFlow {
+// A projected assignment tests its ancestor without consuming it. The
+// nested guards account for the actual drops. Whole-place cleanup also
+// writes the ancestor flag, so it does not match this shape.
+fn co_dispatch_only(blob: DomainBytes, t: CoPodView, target: u32) -> bool {
+    if co_i64(target) >= t.blocks_len { return false }
+    let blk = cbpir_read_block(blob, co_u32(t.blocks_start + co_i64(target))) catch { return false }
+    if blk.insts_len == 0 || blk.tail_inst != CBPIR_NONE || blk.cleanups_len != 0 { return false }
+    for k in 0..co_i64(blk.insts_len) {
+        let ins = co_inst_at(blob, t, co_i64(co_extra(blob, blk.insts_start, k)))
+        if ins.opcode != CBPIR_OP_BRANCH || (ins.flags & CBPIR_IF_AUX_A) == 0 { return false }
+    }
+    return true
+}
+
+fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: CleanupReport, depth: i64,
+                 roots: u32, count: i64) -> CoFlow {
     if state == 0 || co_i64(id) >= ctx.pod.insts_len { return co_flow(state) }
     if depth > ctx.pod.insts_len + ctx.pod.blocks_len {
         co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_MALFORMED_EDGE, "cyclic cleanup operands: ")
@@ -812,13 +875,13 @@ fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: 
     for k in 0..value_count {
         // SET's first operand is a destination, not a read.
         if op == CBPIR_OP_SET && co_extra(blob, ins.op0, 0) == CBPIR_XTAG_VALUE && k == 0 { continue }
-        let child = co_order_inst(blob, ctx, values.index_get(k), flow.next, mut rep, depth + 1)
+        let child = co_order_inst(blob, ctx, values.index_get(k), flow.next, mut rep, depth + 1, roots, count)
         flow.next = child.next
         flow = co_join(flow, child)
     }
     if flow.next == 0 { return flow }
     if op == CBPIR_OP_LET || op == CBPIR_OP_SET {
-        flow.next = co_order_write(blob, ctx, ins, flow.next)
+        flow.next = co_order_write(blob, ctx, ins, flow.next, roots, count)
     } else if op == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_FREE && ctx.site.edge == EDGE_BOX_FREE &&
         co_i64(co_extra(blob, ins.op0, 1)) == ctx.site.value {
         if (flow.next & CO_DROPPED) != 0 {
@@ -836,15 +899,15 @@ fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: 
             if (yes & CO_DROPPED) != 0 {
                 co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_DOUBLE_DROP, "place dropped twice without reinitialization: ")
             }
-            if yes != 0 { yes = CO_DROPPED }
+            if yes != 0 && !co_dispatch_only(blob, t, ins.op1) { yes = CO_DROPPED }
         } else if let Some(bits) = co_const_bits(blob, t, ins.op0) {
             if bits == 0 { yes = 0 } else { no = 0 }
         }
         let left = if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_AUX_A) != 0 {
-            co_order_inst(blob, ctx, ins.op1, yes, mut rep, depth + 1)
+            co_order_inst(blob, ctx, ins.op1, yes, mut rep, depth + 1, roots, count)
         } else { co_order_block(blob, ctx, ins.op1, yes, mut rep, depth + 1) }
         let right = if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_SCOPED) != 0 {
-            co_order_inst(blob, ctx, ins.op2, no, mut rep, depth + 1)
+            co_order_inst(blob, ctx, ins.op2, no, mut rep, depth + 1, roots, count)
         } else { co_order_block(blob, ctx, ins.op2, no, mut rep, depth + 1) }
         flow.next = 0
         return co_join(flow, co_join(left, right))
@@ -853,7 +916,7 @@ fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: 
         flow.next = 0
         if op == CBPIR_OP_MATCH {
             for k in 1..values.len() {
-                flow = co_join(flow, co_order_inst(blob, ctx, values.index_get(k), input, mut rep, depth + 1))
+                flow = co_join(flow, co_order_inst(blob, ctx, values.index_get(k), input, mut rep, depth + 1, roots, count))
             }
         } else {
             for k in 0..blocks.len() {
@@ -953,7 +1016,7 @@ fn co_order_block(blob: DomainBytes, ctx: CoOrder, bid: u32, state: i64, mut rep
         } else {
             if ctx.site.edge == EDGE_BOX_FREE && co_i64(id) == ctx.site.value &&
                 ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_ALLOC { flow.next = CO_FRESH }
-            flow = co_order_inst(blob, ctx, id, flow.next, mut rep, depth + 1)
+            flow = co_order_inst(blob, ctx, id, flow.next, mut rep, depth + 1, blk.insts_start, k)
             unwind.exits = unwind.exits | co_order_unwind(blob, ctx, roots, flow.exits, false, mut rep, depth)
             unwind.errors = unwind.errors | co_order_unwind(blob, ctx, roots, flow.errors, true, mut rep, depth)
             unwind.breaks = unwind.breaks | co_order_unwind(blob, ctx, roots, flow.breaks, false, mut rep, depth)
