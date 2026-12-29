@@ -133,6 +133,7 @@ list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_core.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_hooks_native.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_strings.kova")
+# verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-vt-step0 -j 2 --target test_vtn_abi kova_rt_carrier_sched_tests kova_rt_sched_pressure_tests kova_rt_sched_deque_tests kova_rt_sched_park_tests && build-vt-step0/test_vtn_abi && build-vt-step0/kova_rt_carrier_sched_tests && build-vt-step0/kova_rt_sched_pressure_tests && build-vt-step0/kova_rt_sched_deque_tests && build-vt-step0/kova_rt_sched_park_tests && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && git diff --check
 file(GLOB _kova_vt_roots CONFIGURE_DEPENDS
     "runtime/sched/mail.kova" "runtime/sched/shard.kova" "runtime/sched/shard_message.kova"
     "runtime/io/reactor_local.kova" "runtime/sched/edf.kova" "runtime/sched/priority.kova"

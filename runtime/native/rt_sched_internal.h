@@ -217,3 +217,39 @@ bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task);
 bool kova_sched_sysmon_register(ready_sched_t* sched, uint32_t limit);
 void kova_sched_sysmon_progress(ws_worker_t* worker, bool running);
 void kova_sched_sysmon_stop(ready_sched_t* sched);
+
+/* Native callbacks and stackless continuations use the same deque.
+ * Tag opaque queue values only. Untag before accessing either payload. */
+#define SL_TAG ((uintptr_t)1)
+static inline ready_task_t* sl_item(keel_sl_task_layout_t* task) {
+    return (ready_task_t*)((uintptr_t)task | SL_TAG);
+}
+
+/* Shared by the scheduler translation units only. Dispatch owns the TLS
+ * binding and restores it after nested calls. */
+extern KEEL_THREAD_LOCAL keel_sched_obs_worker_t* kova_sched_obs_running;
+void kova_sched_consume_op(void);
+
+void kova_sched_retire_locked(admission_t* admission, uint8_t lane, bool completed);
+void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head);
+ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head);
+bool kova_sched_wait_wakes(ready_sched_t* sched, uint64_t deadline_ns);
+void kova_sched_park_locked(ready_sched_t* sched, uint32_t epoch, uint64_t deadline_ns);
+void kova_sched_publish_work_fast(ready_sched_t* sched, bool broadcast);
+
+ws_worker_t* kova_sched_active_worker(void);
+void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task);
+void kova_sched_worker_main(void* arg);
+
+ready_task_t* kova_sched_local_take(ready_sched_t* sched);
+
+bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id);
+void kova_sched_obs_destroy(keel_sched_obs_worker_t* worker);
+void kova_sched_obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task);
+void kova_sched_obs_boundary(keel_sched_obs_worker_t* worker);
+void kova_sched_phase_locked(ready_task_t* task, uint8_t phase);
+uint64_t kova_sched_obs_wait_deadline(keel_sched_obs_worker_t* obs, uint64_t deadline);
+
+ready_task_t* kova_sched_current_ready_task(void);
+void kova_sched_finish_handoff_locked(ready_task_t* task);
+void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task);
