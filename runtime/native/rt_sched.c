@@ -37,7 +37,7 @@ typedef struct ready_task {
     uint16_t resource_wait;
     uintptr_t resource_addr;
     uint64_t obs_wait_gen;
-    bool obs_park_committed, owner_only;
+    bool park_committed, owner_only;
     bool* handoff; /* Protected by admission.gate until the first boundary. */
     keel_sched_obs_worker_t* obs_owner;
     obs_slot_t* obs_slot;
@@ -867,7 +867,7 @@ static void ready_task_parked(void* owner) {
     if (task->progress.wait_target_id != 0 && task->progress.wait_target_gen == 0) {
         task->progress.wait_target_gen = wait_gen32;
     }
-    task->obs_park_committed = true;
+    task->park_committed = true;
     uint64_t target_id = task->progress.wait_target_id;
     uintptr_t resource_addr = task->resource_addr;
     uint64_t task_id = task->task_id;
@@ -893,11 +893,11 @@ void kova_sched_blocked(bool blocked, uint64_t waker_id) {
     }
     keel_sched_obs_worker_t* obs = task->obs_owner;
     keel_os_mutex_lock(&obs->gate);
-    bool was_parked = task->obs_park_committed;
+    bool was_parked = task->park_committed;
     uint64_t wait_gen = task->obs_wait_gen;
     uint16_t obs_kind = task->resource_wait ? task->resource_wait : (uint16_t)KEEL_OBS_WAIT_PARKED;
     uint64_t task_id = task->task_id;
-    task->obs_park_committed = false;
+    task->park_committed = false;
     phase_locked(task, KEEL_OBS_WAIT_RUNNING);
     task->progress.since_mono_ns = keel_monotonic_now_ns();
     obs_clear_wait_target(task);
@@ -1598,7 +1598,8 @@ static bool start_native_peer(ready_sched_t* sched, ready_task_t* task) {
     return true;
 }
 
-/* Only continuations and explicitly owner-bound local work may nest. */
+/* Cooperative yields run peers inline. Only a blocking park can require
+ * a native peer to keep running independently after the caller wakes. */
 bool kova_sched_help_one(void) {
     static KEEL_THREAD_LOCAL unsigned depth;
     ready_task_t* caller = current_ready_task();
@@ -1627,7 +1628,7 @@ bool kova_sched_help_one(void) {
         void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
         return peer && sched->local_step(peer) > 0;
     }
-    if (!((uintptr_t)task & SL_TAG) && !task->owner_only) {
+    if (caller->park_committed && !((uintptr_t)task & SL_TAG) && !task->owner_only) {
         if (!start_native_peer(sched, task)) return false;
         if (worker) worker_count_dispatch(worker, stolen);
         return true;

@@ -6,6 +6,31 @@
 #include <stdatomic.h>
 
 typedef struct {
+    keel_os_thread_id_t owner;
+    atomic_int steps;
+} local_turns;
+
+static void yield_local(void *arg) {
+    local_turns *turns = arg;
+    assert(keel_os_thread_is_current(turns->owner));
+    int turn = atomic_fetch_add(&turns->steps, 1);
+    assert(turn == 0 || turn == 1);
+    keel_coro_yield();
+    // The nested callback must finish before the first yield returns.
+    assert(atomic_fetch_add(&turns->steps, 1) == 3 - turn);
+}
+
+static void test_local_yield(void) {
+    keel_local_sched_t *s = keel_local_sched_create(2);
+    local_turns turns = {.owner = keel_os_thread_id()};
+    assert(s && keel_local_sched_spawn(s, yield_local, &turns) == KEEL_SPAWN_OK);
+    assert(keel_local_sched_spawn(s, yield_local, &turns) == KEEL_SPAWN_OK);
+    assert(keel_local_sched_wait_idle(s, keel_monotonic_now_ns() + 5000000000ULL));
+    assert(turns.steps == 4);
+    keel_local_sched_destroy(s);
+}
+
+typedef struct {
     keel_coro_frame_hdr_t frame;
     keel_completion_t done;
     atomic_bool waiting;
@@ -152,6 +177,7 @@ static void test_legacy_drain(void) {
 }
 
 int main(void) {
+    test_local_yield();
     test_timer_assistance();
     test_saturated_workers();
     test_native_exchange();
