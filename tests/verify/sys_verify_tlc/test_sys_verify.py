@@ -188,6 +188,19 @@ class SystemVerification(unittest.TestCase):
             self.assertEqual(temporal["source"]["line"], 20)
             self.assertEqual(temporal["states"][-1]["action"], "Stuttering")
 
+    def test_deadlock_after_stop_stuttering(self):
+        action = self.model["actions"][0]
+        action["name"] = "StopStuttering"
+        self.check(self.write(self.model), "--emit-only")
+        log = self.root / "deadlock.log"
+        log.write_text((HERE / "deadlock.txt").read_text().replace("A_TakeAlice", "A_StopStuttering"))
+        diag = self.invoke("diagnose", log, self.out / "sourcemap.json")
+        self.assertEqual(diag["kind"], "DEADLOCK")
+        self.assertEqual(diag["states"][-1]["action"], "A_StopStuttering")
+        self.assertEqual(diag["states"][-1]["source"], action["source"])
+        self.assertEqual(diag["operator"], "A_StopStuttering")
+        self.assertEqual(diag["source"], action["source"])
+
     def stub_tlc(self):
         java = self.root / "java"
         java.write_text("""#!/bin/sh
