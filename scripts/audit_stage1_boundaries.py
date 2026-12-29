@@ -45,6 +45,7 @@ def compiler_package_layer(module):
         "session_config",
         "diagnostics/registry",
         "build_dag_json",
+        "verify/proof_api",
     ):
         return 0
     if module.startswith(("kova_hir_", "hir/", "hir_facts/")):
