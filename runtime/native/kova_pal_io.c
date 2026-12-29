@@ -228,9 +228,12 @@ static int poll_error(int error) {
 #include <sys/eventfd.h>
 int32_t kova_pal_poll_kind(void) { return 1; }
 
-static void eventfd_signal(int fd) {
+static bool eventfd_signal(int fd) {
     uint64_t one = 1;
-    while (write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    ssize_t n;
+    do { n = write(fd, &one, sizeof(one)); } while (n < 0 && errno == EINTR);
+    /* A saturated eventfd already has a wake pending. */
+    return n == sizeof(one) || (n < 0 && errno == EAGAIN);
 }
 
 static void eventfd_drain(int fd) {
@@ -254,7 +257,7 @@ bool kova_pal_poll_open(intptr_t handles[3]) {
 }
 
 void kova_pal_poll_close(const intptr_t handles[3]) { close((int)handles[1]); close((int)handles[0]); }
-bool kova_pal_poll_signal(const intptr_t handles[3]) { eventfd_signal((int)handles[1]); return true; }
+bool kova_pal_poll_signal(const intptr_t handles[3]) { return eventfd_signal((int)handles[1]); }
 
 int32_t kova_pal_poll_ctl(const intptr_t handles[3], intptr_t fd, uintptr_t generation,
                          uint32_t events, uint32_t enabled) {

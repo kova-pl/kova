@@ -1,0 +1,67 @@
+// Linux: compile standalone with -ffunction-sections -Wl,--gc-sections.
+// Deterministic SQ head advances, even on machines that disable io_uring.
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdarg.h>
+#include <unistd.h>
+static long mock_enter(long number, ...);
+#define syscall mock_enter
+#include "../../../runtime/native/rt_io.c"
+#undef syscall
+
+static _Atomic unsigned head, tail;
+static unsigned wakes, calls;
+static bool fail;
+
+bool kova_pal_poll_signal(const intptr_t handles[3]) {
+    (void)handles;
+    ++wakes;
+    return true;
+}
+
+static long mock_enter(long number, ...) {
+    assert(number == SYS_io_uring_enter);
+    va_list args;
+    va_start(args, number);
+    assert(va_arg(args, int) == 4);
+    unsigned n = va_arg(args, unsigned);
+    va_end(args);
+    assert(n > 0 && n <= 16 && n <= tail - head);
+    ++calls;
+    if (fail || calls == 1) {
+        errno = fail ? EBADF : EINTR;
+        return -1;
+    }
+    if (calls == 2) n = 3;
+    head += n;
+    return n;
+}
+
+int main(void) {
+    struct io_uring_sqe entries[32];
+    unsigned indices[32];
+    head = tail = UINT_MAX - 8;
+    pal_linear backend = {.ring = {.fd = 4, .sq_head = &head, .sq_tail = &tail,
+        .sq_mask = 31, .sq_array = indices, .sqes = entries}};
+    pal_file file = {.fd = 7};
+    kova_pal_io_cqe result;
+    for (unsigned i = 1; i <= 31; ++i)
+        assert(kova_pal_file_submit(&backend, &file, 0, 0, 0, i, false) == 0);
+    assert(kova_pal_file_cancel(&backend, &file, 31));
+    assert(!kova_pal_file_cancel(&backend, &file, 31));
+    assert(wakes == 1 && calls == 0);
+    assert(linear_uring_flush(&backend.ring, &result));
+    assert(head == tail && calls == 4);
+    for (unsigned i = 0; i < 32; ++i) {
+        unsigned slot = (head + i) & 31;
+        assert(indices[slot] == slot);
+        assert(entries[slot].user_data == (i == 31 ? 0 : i + 1));
+    }
+    fail = true;
+    assert(kova_pal_file_submit(&backend, &file, 0, 0, 0, 55, false) == 0);
+    assert(kova_pal_file_cancel(&backend, &file, 55));
+    assert(wakes == 2);
+    assert(kova_pal_uring_pop(&backend, &result) && result.id == 0);
+    assert(kova_pal_uring_pop(&backend, &result) && result.id == 55);
+    assert(result.error == KEEL_IO_CLOSED && head == tail);
+}
