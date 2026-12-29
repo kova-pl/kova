@@ -1,6 +1,10 @@
 // Independent validation of the committed frame and raw split pods.
 package stage1.pir.coro_certificate
-import stage1.verify.proof_api.{CoroCertificateV1, ProofOutcomeV1, ProofInputV1, FunctionKey, SiteKey, VcKey, Verdict, Coverage, ProofKind, TrustMode}
+
+import stage1.verify.proof_api.{
+    CoroCertificateV1, ProofOutcomeV1, ProofInputV1, FunctionKey, SiteKey, VcKey,
+    Verdict, Coverage, ProofKind, TrustMode,
+}
 import stage1.storage.bytes.{domain_byte_string}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
 import std.collections.{Vec}
@@ -340,13 +344,16 @@ fn location(e: EmittedPods, pod: CbpirPod, id: u32, value: u32) -> Result[u32, S
         }
         if op.opcode != CBPIR_OP_FIELD { return Ok(CBPIR_NONE) }
         let base = inst(pool, pod, op.op0) ?? { return Err("bad field base") }
-        if base.type_id != p.frame_ptr_type_id { return Ok(CBPIR_NONE) }
+        if base.type_id != p.frame_ptr_type_id {
+            if pod.fn_id != e.init && origins.contains(cursor) { return Err("frame base mismatch") }
+            return Ok(CBPIR_NONE)
+        }
         let ty = pool.types.index_get(cf_i64(p.frame_type_id))
         if op.op1 >= ty.extra_len { return Err("frame field out of bounds") }
         let field = pool.fields.index_get(cf_i64(ty.extra_start) + cf_i64(op.op1))
         if op.type_id != field.type_id { return Err("frame access type mismatch") }
         if op.op1 < CORO_FLD_FIRST_PAYLOAD { return Ok(op.op1) }
-        if op.op1 == p.child_field { return Ok(CBPIR_NONE) }
+        if op.op1 == p.child_field { return Err("unexpected child region access") }
         if ty.align > 16 && op.op1 == ty.extra_len - 1 {
             return Ok(CORO_FLD_FIRST_PAYLOAD + cf_u32(p.physical.len()))
         }
@@ -463,6 +470,13 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                 if slot != CBPIR_NONE { cfg.access(block, slot, write) }
                 if write && slot == CORO_HDR_STATE {
                     state = scalar(pool, pod, op.op1) ?? { return Err("nonconstant state") }
+                    if pod.fn_id == e.init && state != 0 { return Err("nonzero initial state") }
+                }
+                if write && pod.fn_id == e.init && slot != CBPIR_NONE {
+                    let word = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD) - e.plan.slots.len()
+                    if slot == CORO_FLD_CLEANUP_MASK || (word >= 0 && word < words(e.plan.cleanups.len()) - 1) {
+                        if (scalar(pool, pod, op.op1) ?? { 1 }) != 0 { return Err("nonzero initial mask") }
+                    }
                 }
                 if write && pod.fn_id == e.init && (slot == CORO_HDR_RESUME_FN || slot == CORO_HDR_DESTROY_FN) {
                     let addr = inst(pool, pod, op.op1) ?? { return Err("missing entry") }
@@ -496,6 +510,11 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                 terminated = true
             } else if code == CBPIR_OP_RETURN {
                 if pod.fn_id == e.init {
+                    // Require initialization along every successful allocation path.
+                    cfg.access(block, CORO_HDR_STATE, false)
+                    for word in 0..words(e.plan.cleanups.len()) {
+                        cfg.access(block, e.plan.cleanup_field(cf_u32(word * 64)), false)
+                    }
                     cfg.access(block, CORO_HDR_RESUME_FN, false)
                     cfg.access(block, CORO_HDR_DESTROY_FN, false)
                     cfg.edge(block, resume_entry, true)
@@ -603,6 +622,8 @@ fn mapping_digest(p: PirCoroPlan) -> String {
     number(mut buf, p.frame_ptr_type_id); number(mut buf, p.child_field)
     number(mut buf, cf_u32(p.physical.len()))
     for i in 0..p.physical.len() { number(mut buf, p.physical.index_get(i)) }
+    number(mut buf, cf_u32(p.param_field_ids.len()))
+    for i in 0..p.param_field_ids.len() { number(mut buf, p.param_field_ids.index_get(i)) }
     number(mut buf, cf_u32(p.slots.len()))
     for i in 0..p.slots.len() {
         let slot = p.slots.index_get(i)

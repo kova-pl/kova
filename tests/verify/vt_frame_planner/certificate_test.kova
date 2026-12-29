@@ -12,7 +12,7 @@ import stage1.pir.pir_coro_split.{split_with_evidence, pir_coro_split_certified,
 import stage1.pir.cbpir_format.{
     CbpirInternPool, CBPIR_NONE, CbpirFuncDecl, CbpirField, CBPIR_OP_DEFER, CBPIR_OP_VAR,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_FN_MAY_SUSPEND, CBPIR_MOD_HAS_CORO, CBPIR_OP_STORE,
-    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_PARAM, CBPIR_OP_NOP, CBPIR_OP_BRANCH, CBPIR_OP_FIELD, CBPIR_OP_BIT_AND,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_PARAM, CBPIR_OP_NOP, CBPIR_OP_BRANCH, CBPIR_OP_FIELD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
 }
 
 @test
@@ -139,6 +139,24 @@ fn mutate_emission(e: EmittedPods) -> Result[void, String] {
     }
     assert(removed)
     if e.plan.cleanups.is_empty() { return Ok(void) }
+    let resume = pool.pods.index_get(cf_i64(pool.funcs.index_get(cf_i64(e.resume)).pod_index))
+    let r = cf_i64(resume.insts_start)
+    let mut installations: i64 = 0
+    for i in 0..cf_i64(resume.insts_len) {
+        let op = pool.insts.index_get(r + i)
+        if op.opcode != CBPIR_OP_BIT_OR { continue }
+        let load = pool.insts.index_get(r + cf_i64(op.op0))
+        if load.opcode != CBPIR_OP_FIELD || load.op1 < 9 { continue }
+        if installations == 64 || installations == 128 {
+            let mut wrong = op
+            wrong.opcode = CBPIR_OP_BIT_AND
+            let _ = pool.insts.set(r + i, wrong)
+            assert(emission_rejected(e))
+            let _ = pool.insts.set(r + i, op)
+        }
+        installations += 1
+    }
+    assert(installations == e.plan.cleanups.len())
     let base = cf_i64(destroy.insts_start)
     for i in 0..cf_i64(destroy.insts_len) {
         let op = pool.insts.index_get(base + i)
