@@ -1,0 +1,86 @@
+//! Routing preferences for isolated task managers.
+package std.task.policy
+
+import std.task.{TaskMgr}
+import std.collections.{Vec}
+
+pub type BatchJob = send once fn() -> void
+
+pub type TargetSelector = @no_alloc @no_suspend extern "C" fn(u32, u32) -> u32
+
+extern "C" fn kova_sched_adapter(kind: u32, entries: usize, count: usize, choose: TargetSelector) -> usize
+extern "C" fn kova_sched_adapter_release(adapter: usize)
+
+@repr(.c)
+struct Options {
+    policy: usize,
+    compensation_limit: u32,
+    flags: u32,
+}
+
+@no_alloc
+@no_suspend
+fn fallback(count: u32, target: u32) -> u32 { return target }
+
+pub struct SchedPolicy {
+    choose: TargetSelector,
+    kind: u32,
+    mapping: []u32,
+}
+
+impl SchedPolicy {
+    pub fn custom(choose: TargetSelector) -> SchedPolicy {
+        return SchedPolicy { choose: choose, kind: 3, mapping: [] }
+    }
+
+    pub fn default() -> SchedPolicy {
+        return SchedPolicy { choose: fallback, kind: 0, mapping: [] }
+    }
+
+    /// One NUMA node ID per worker. The manager copies the table.
+    pub fn numa_local(topology: []u32) -> SchedPolicy {
+        return SchedPolicy { choose: fallback, kind: 1, mapping: topology }
+    }
+
+    /// Map round-robin submission slots to preferred worker IDs.
+    pub fn shard_affine(mapping: []u32) -> SchedPolicy {
+        return SchedPolicy { choose: fallback, kind: 2, mapping: mapping }
+    }
+}
+
+pub struct SchedConfig {
+    pub workers: i64,
+    pub max_tasks: i64,
+    pub edf: bool,
+    pub compensation_limit: u32,
+}
+
+impl TaskMgr {
+    pub fn with_policy(config: SchedConfig, policy: SchedPolicy) -> Option[TaskMgr] {
+        let count = policy.mapping.len() as usize
+        let entries = if count == 0 { 0 as usize } else { builtin.addr(&policy.mapping[0]) }
+        let adapter = if policy.kind == 0 { 0 as usize } else {
+            unsafe { kova_sched_adapter(policy.kind, entries, count, policy.choose) }
+        }
+        if policy.kind != 0 && adapter == 0 { return None }
+        defer { unsafe { kova_sched_adapter_release(adapter) } }
+        let options = Options {
+            policy: adapter, compensation_limit: config.compensation_limit,
+            flags: if config.edf { 1 } else { 0 },
+        }
+        return TaskMgr.__with_options(config.workers, config.max_tasks, builtin.addr(&options))
+    }
+
+    /// Consume all jobs, returning the length of the admitted prefix.
+    pub fn submit_batch(self, move jobs: Vec[BatchJob]) -> i64 {
+        let mut pending = move jobs
+        defer pending.drop()
+        pending.reverse()
+        let mut accepted: i64 = 0
+        while let Some(move job) = pending.pop() {
+            if self.spawn(move job).is_err() { break }
+            accepted += 1
+        }
+        return accepted
+    }
+}
