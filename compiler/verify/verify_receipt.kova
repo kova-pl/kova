@@ -797,11 +797,6 @@ pub fn projected_fact_digest(text: String) -> String {
     return sha256_hex("kova.verified-facts.v1/" + canonical)
 }
 
-pub fn bind_fact_digest(evidence: String, digest: String) -> String {
-    if digest == "" { return evidence } // Legacy receipts predate typed facts.
-    return sha256_hex(evidence + "/verified-facts/" + digest)
-}
-
 pub fn verify_compute_receipt_digest(
     verdict: String,
     status: String,
@@ -985,6 +980,7 @@ fn parse_receipt_fields(
     dg_lines: DomainVec[String],
     tgt_lines: DomainVec[String],
 ) -> Result[ParsedReceiptScalars, JsonDecodeErr] {
+    let mut publication = ""
     let mut s = ParsedReceiptScalars {
         schema: "",
         verifier_version: "",
@@ -1134,6 +1130,10 @@ fn parse_receipt_fields(
                             else if pk == "used_count" { tep_cnt = cursor.read_i64()? }
                             else { cursor.skip_value()? }
                         }
+                        if tep_kind == "proof_service" && tep_name == "VerifiedFactTable" {
+                            if publication != "" || tep_ver.len() != 64 { return Err(JsonDecodeErr.InvalidSyntax) }
+                            publication = tep_ver
+                        }
                         tcb_tep_lines.push(verify_fmt_tcb_tep_line(tep_kind, tep_name, tep_ver, tep_cnt))
                     }
                 } else {
@@ -1219,6 +1219,9 @@ fn parse_receipt_fields(
         }
     }
     cursor.expect_eof()?
+    // Existing v2 readers already bind all trusted entry points. Legacy
+    // receipts have neither a publication entry nor a projected digest.
+    if publication != s.verified_fact_digest { return Err(JsonDecodeErr.InvalidSyntax) }
     return Ok(s)
 }
 
@@ -1273,7 +1276,7 @@ fn parse_receipt_inner(text: String) -> Result[ParsedVerifyReceipt, JsonDecodeEr
         status: s.status,
         exit_code: s.exit_code,
         receipt_digest: s.receipt_digest,
-        tcb_evidence_digest: bind_fact_digest(te_dig, s.verified_fact_digest),
+        tcb_evidence_digest: te_dig,
         verified_fact_digest: s.verified_fact_digest,
         has_tcb: s.has_tcb,
         has_evidence: s.has_evidence,
