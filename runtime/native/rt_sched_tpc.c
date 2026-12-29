@@ -2,7 +2,6 @@
 #include <stdlib.h>
 
 extern int64_t kova_tpc_pump(int64_t manager);
-
 extern int32_t kova_local_sched_step(keel_local_sched_t* local);
 
 #define CLOSED_BIT (UINT64_C(1) << 63)
@@ -38,7 +37,7 @@ struct kova_tpc_group {
     keel_os_mutex_t gate;
     keel_os_cond_t changed;
     uint32_t count, started;
-    bool strict, failed, joined;
+    bool strict, failed, launched, joined;
     atomic_bool stopping, cancel;
     keel_sched_tpc_t shards[];
 };
@@ -155,7 +154,7 @@ static int64_t pump(keel_sched_tpc_t* s) {
 }
 
 int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
-    if (!s || current != s || s->driving) return -1;
+    if (!s || current != s || s->driving || (s->local && s->local->draining)) return -1;
     s->driving = true;
     receive(s);
     int64_t delay = pump(s);
@@ -233,6 +232,9 @@ static void carrier(void* arg) {
     if (!s->manager) g->failed = true;
     ++g->started;
     keel_os_cond_broadcast(&g->changed);
+    // A failed initial poll can initiate shutdown. Publish the whole
+    // launched prefix before a carrier may inspect its peers' reactors.
+    while (!g->launched) keel_os_cond_wait(&g->changed, &g->gate, 0);
     keel_os_mutex_unlock(&g->gate);
 
     if (s->manager) {
@@ -278,16 +280,17 @@ bool kova_tpc_join(kova_tpc_group_t* g) {
 
 void kova_tpc_destroy(kova_tpc_group_t* g) {
     if (!kova_tpc_join(g)) return;
-    for (uint32_t i = 0; i < g->count; ++i) free(g->shards[i].slots);
+    for (uint32_t i = 0; i < g->count && g->shards[i].slots; ++i) free(g->shards[i].slots);
     keel_os_cond_destroy(&g->changed);
     keel_os_mutex_destroy(&g->gate);
     free(g);
 }
 
 kova_tpc_group_t* kova_tpc_start(uint32_t count, uint32_t capacity, bool strict) {
-    if (!count || !capacity || count > (SIZE_MAX - sizeof(kova_tpc_group_t)) / sizeof(keel_sched_tpc_t))
+    size_t n = count;
+    if (!n || !capacity || n > (SIZE_MAX - sizeof(kova_tpc_group_t)) / sizeof(keel_sched_tpc_t))
         return NULL;
-    kova_tpc_group_t* g = calloc(1, sizeof(*g) + count * sizeof(*g->shards));
+    kova_tpc_group_t* g = calloc(1, sizeof(*g) + n * sizeof(*g->shards));
     if (!g) return NULL;
     if (!keel_os_mutex_init(&g->gate)) { free(g); return NULL; }
     if (!keel_os_cond_init(&g->changed)) {
@@ -309,6 +312,8 @@ kova_tpc_group_t* kova_tpc_start(uint32_t count, uint32_t capacity, bool strict)
     }
     keel_os_mutex_lock(&g->gate);
     while (g->started != launched) keel_os_cond_wait(&g->changed, &g->gate, 0);
+    g->launched = true;
+    keel_os_cond_broadcast(&g->changed);
     keel_os_mutex_unlock(&g->gate);
     if (launched != count || g->failed) {
         kova_tpc_destroy(g);
