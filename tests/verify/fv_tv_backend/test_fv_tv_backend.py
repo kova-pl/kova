@@ -1,11 +1,29 @@
 """Run with python3 -B -m unittest tests.verify.fv_tv_backend.test_fv_tv_backend."""
 
+import re
 import unittest
+
+import z3 as z
 
 from . import contracts, harness, llvm, numeric, vectors
 
 
-class NumericTests(unittest.TestCase):
+class MutantChecks(unittest.TestCase):
+    def witness(self, check, *args):
+        with self.assertRaises(llvm.Counterexample) as caught:
+            check(*args)
+        model = caught.exception.model
+        self.assertTrue(any(z.is_bv_value(model[d]) for d in model.decls()), str(model))
+        return {d.name(): model[d].as_long() for d in model.decls() if z.is_bv_value(model[d])}
+
+    def mutate(self, text, pattern, replacement):
+        changed, count = re.subn(pattern, replacement, text)
+        self.assertEqual(count, 1, pattern)
+        self.assertNotEqual(changed, text)
+        return changed
+
+
+class NumericTests(MutantChecks):
     @classmethod
     def setUpClass(cls):
         cls.probes = list(numeric.probes())
@@ -30,8 +48,34 @@ class NumericTests(unittest.TestCase):
                         actual = backend(rel, *args, ty == "i128")
                         llvm.prove(name, actual != expected)
 
+    def test_signed_low_mutant(self):
+        x, y = z.BitVecs("x y", 128)
+        mutant = numeric.win64("lt", x, y, True, signed_low=True)
+        model = self.witness(llvm.prove, "signed low", mutant != (x < y))
+        self.assertEqual(model["x"] >> 64, model["y"] >> 64)
+        self.assertEqual(((model["x"] ^ model["y"]) >> 63) & 1, 1)
 
-class ContractTests(unittest.TestCase):
+    def test_numeric_ir_mutants(self):
+        edits = {
+            "i64_shl": ("icmp uge i64", "icmp ugt i64"),
+            "u64_to_u8": ("zext i8", "sext i8"),
+            "i64_saturating_add": (
+                r"call i64 @llvm\.sadd\.sat\.i64\(i64 (%\w+), i64 (%\w+)\)", r"add i64 \1, \2"),
+        }
+        probes = {probe[0]: probe for probe in self.probes}
+        for name, edit in edits.items():
+            with self.subTest(name=name):
+                args, body = self.ir[name]
+                mutant = (args, self.mutate(body, *edit))
+                model = self.witness(llvm.refine, mutant, probes[name])
+                if name == "i64_shl":
+                    self.assertEqual(model["y"], 64)
+                elif name == "i64_saturating_add":
+                    total = sum(z.BitVecVal(model[key], 64).as_signed_long() for key in ("x", "y"))
+                    self.assertFalse(-(1 << 63) <= total < 1 << 63)
+
+
+class ContractTests(MutantChecks):
     @classmethod
     def setUpClass(cls):
         cls.ir = harness.emit(harness.read(harness.HERE / "contracts.kova"))
@@ -54,6 +98,34 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(self.ir.count("call void @llvm.lifetime."),
                          sum(body.count("@llvm.lifetime.") for _, body in functions.values()))
         self.assertRegex(functions["branch"][1], r"for\.body\.[^:]+:[^:]+@llvm.lifetime.start")
+
+    def test_range_mutants(self):
+        for count in (3, 4):
+            with self.subTest(count=count):
+                mutant = self.mutate(self.ir, f"i8 0, i8 {count}", f"i8 0, i8 {count - 1}")
+                model = self.witness(contracts.check_ranges, mutant)
+                self.assertEqual(model["source_tag"], count - 1)
+        model = self.witness(contracts.check_interval, 8, 0, 1, 2)
+        self.assertEqual(model["source_tag"], 1)
+
+    def test_precondition_mutants(self):
+        mutant = self.mutate(self.ir, r"add i64 (%\w+), 1\n", r"add nsw i64 \1, 1\n")
+        model = self.witness(contracts.check_arithmetic, mutant)
+        self.assertEqual(model["x"], (1 << 63) - 1)
+        self.assertEqual(model["take"], 1)
+        mutant = self.mutate(self.ir, "icmp sge i64", "icmp sgt i64")
+        model = self.witness(contracts.check_arithmetic, mutant)
+        self.assertEqual(model["start"], model["end"])
+
+    def test_lifetime_mutants(self):
+        _, body = llvm.functions(self.ir)["branch"]
+        # Insert a premature end before the load on just one arm.
+        early = self.mutate(body, r'(  %\w+ = load i64, ptr (%"y\$\w+"), align 8\n  %\w+ = add i64 .*?, 1\n)',
+                            r'  call void @llvm.lifetime.end.p0(ptr \2)\n\1')
+        self.witness(contracts.check_lifetimes, "early", early)
+        # Delete the loop-local end. The second iteration now starts a live slot.
+        overlap = self.mutate(body, r'  call void @llvm\.lifetime\.end\.p0\(ptr %"temp\$\w+"\)\n', "")
+        self.witness(contracts.check_lifetimes, "overlap", overlap)
 
 
 class BackendTests(unittest.TestCase):

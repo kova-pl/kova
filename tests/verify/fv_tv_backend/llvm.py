@@ -25,7 +25,10 @@ def prove(label, violation):
     solver.add(z.simplify(violation))
     result = solver.check()
     if result == z.sat:
-        raise Counterexample(label, solver.model())
+        model = solver.model()
+        if not z.is_true(model.eval(violation, model_completion=True)):
+            raise AssertionError(f"{label}: witness did not replay")
+        raise Counterexample(label, model)
     if result != z.unsat:
         raise AssertionError(f"{label}: {solver.reason_unknown()}")
 
