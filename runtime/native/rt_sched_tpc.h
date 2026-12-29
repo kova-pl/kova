@@ -24,3 +24,14 @@ bool kova_reactor_local_signal(keel_reactor_t* reactor);
 int64_t kova_tpc_local_manager(void);
 keel_reactor_t* kova_tpc_local_reactor(void);
 keel_sched_tpc_t* kova_tpc_endpoint(kova_tpc_group_t* group, uint32_t id);
+
+enum { KOVA_TPC_ACCEPTED, KOVA_TPC_FULL, KOVA_TPC_CLOSED, KOVA_TPC_INVALID };
+/* Exactly one of run or discard consumes an accepted payload on its owner.
+ * On rejection neither runs. A NULL discard makes a message drain-only. */
+int32_t kova_tpc_send(kova_tpc_group_t* group, uint32_t id, keel_coro_fn_t run,
+                      keel_coro_fn_t discard, void* payload);
+void kova_tpc_cancel_pending(kova_tpc_group_t* group);
+bool kova_tpc_waiting(keel_sched_tpc_t* shard);
+/* Standalone endpoints borrow an idle local scheduler. After owner close,
+ * release the closed endpoint once all submitters have stopped using it. */
+void kova_tpc_release_endpoint(keel_sched_tpc_t* shard);
