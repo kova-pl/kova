@@ -1947,6 +1947,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov1930_bmc
         kova_kov1931_bmc
         kova_kov1932_bmc
+        kova_kov1933_bmc
+        kova_kov1934_bmc
+        kova_kov1935_bmc
+        kova_kov1936_bmc
         kova_emit_analysis_closures_and_filter
         kova_fact_wire_find_item
         kova_verify_g1_enum_termination_ghost
