@@ -211,10 +211,16 @@ fn new_btree_node[K, V](leaf: bool) -> BTreeNode[K, V] {
     }
 }
 
+struct BTreeFrame {
+    node: i64,
+    slot: i64,
+}
+
 @unique
 struct BTreeIndex[K, V] {
     nodes: Vec[BTreeNode[K, V]],
     state: BTreeState,
+    path: Vec[BTreeFrame],
     iter_index: i64,
     iter_version: u32,
 }
@@ -224,6 +230,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         return BTreeIndex[K, V] {
             nodes: Vec[BTreeNode[K, V]].new(),
             state: BTreeState { root: 0, length: 0, version: 0, free_head: -1, free_count: 0 },
+            path: Vec[BTreeFrame].new(),
             iter_index: 0, iter_version: 0
         }
     }
@@ -909,6 +916,17 @@ impl[K: Ord + Copy, V: Copy] BTreeIndex[K, V] {
         }
     }
 
+    // Each frame names the next separator (or leaf entry) to emit. Descend
+    // each edge once, retaining only ancestors with entries still pending.
+    fn push_left(mut self, start: i64) -> void {
+        let mut node = start
+        while true {
+            self.path.push(BTreeFrame { node: node, slot: 0 })
+            if self.node_is_leaf(node) { return }
+            node = self.node_child_at(node, 0)
+        }
+    }
+
     // Explicit cursor checks for structural changes between calls.
     pub fn next(mut self) -> Option[BTreeEntryView[K, V]] {
         if self.iter_index < 0 { return None }
@@ -921,7 +939,23 @@ impl[K: Ord + Copy, V: Copy] BTreeIndex[K, V] {
             self.iter_index = -1
             return None
         }
-        let entry = self.entry_at_rank(state.root, self.iter_index)
+        if self.iter_index == 0 { self.push_left(state.root) }
+        let top = self.path.len() - 1
+        let frame = self.path.index_get(top)
+        let node = frame.node
+        let slot = frame.slot
+        let nodes = self.nodes.as_slice()
+        let entry = BTreeEntryView[K, V] {
+            key: nodes[node].keys.index_get_copy(slot),
+            value: nodes[node].values.index_get_copy(slot)
+        }
+        let child = if nodes[node].leaf { -1 } else { nodes[node].children.index_get_copy(slot + 1) }
+        if slot + 1 == nodes[node].keys.count {
+            let _ = self.path.pop()
+        } else {
+            self.path.index_set(top, BTreeFrame { node: node, slot: slot + 1 })
+        }
+        if child >= 0 { self.push_left(child) }
         self.iter_index += 1
         return Some(entry)
     }
@@ -1408,7 +1442,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
 
 impl[K: Ord, V] Drop for BTreeIndex[K, V] {
     fn drop(move self) -> void {
-        let BTreeIndex { nodes: move nodes, .. } = move self
+        let BTreeIndex { nodes: move nodes, path: move path, .. } = move self
     }
 }
 
