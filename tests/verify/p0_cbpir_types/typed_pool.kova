@@ -1,12 +1,14 @@
 package typed_pool
 
 import stage1.pir.cbpir_format.{
-    CBPIR_NONE, CBPIR_OP_MATCH_ARM, CBPIR_PAT_OK, CBPIR_PAT_ERR,
+    CBPIR_NONE, CBPIR_OP_SET, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CBPIR_OP_MATCH_ARM, CBPIR_PAT_OK, CBPIR_PAT_ERR,
     CBPIR_XTAG_BINDING, CBPIR_TY_STRUCT, CBPIR_TY_ENUM, CbpirInternPool, CbpirType,
 }
 import stage1.pir.pir_coro_frame.{
     RawPodBuilder, coro_binding_key, coro_build_plan, coro_declare_extern, coro_intern_abi_types,
 }
+import stage1.pir.hir_to_cbpir.{h2c_invalidate_address_aliases}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 
 fn named_type(pool: CbpirInternPool, name: String, kind: u8) -> Result[u32, String] {
@@ -29,6 +31,28 @@ fn arm(pool: CbpirInternPool, b: RawPodBuilder, tag: u32, pat: u32, sym: u32, ti
     let _ = b.emit_void(CBPIR_OP_MATCH_ARM, 0, vt, 0, pat, start)
 }
 
+fn check_aliases(pool: CbpirInternPool, sym: u32, tid: u32) {
+    let aliases = DomainMap[u32, u32].new()
+    defer aliases.drop()
+    let b = RawPodBuilder.create()
+    defer b.destroy()
+    let _ = aliases.insert(sym + 1, 8)
+    for tag in [CBPIR_XTAG_SYM, CBPIR_XTAG_BINDING, CBPIR_XTAG_VALUE] {
+        let _ = aliases.insert(sym, 7)
+        let start = builtin.truncate[u32](pool.extra_u32.len())
+        pool.extra_u32.push(tag)
+        pool.extra_u32.push(sym)
+        if tag == CBPIR_XTAG_BINDING { pool.extra_u32.push(tid) }
+        pool.extra_u32.push(CBPIR_XTAG_VALUE)
+        pool.extra_u32.push(0)
+        let len: u32 = if tag == CBPIR_XTAG_BINDING { 5 } else { 4 }
+        let id = b.emit_void(CBPIR_OP_SET, 0, tid, start, len, 0)
+        h2c_invalidate_address_aliases(pool, b.insts.index_get(builtin.to[i64](id)), aliases)
+        assert(!aliases.contains(sym))
+        assert(aliases.contains(sym + 1) == (tag != CBPIR_XTAG_VALUE))
+    }
+}
+
 fn check() -> Result[void, String] {
     let pool = CbpirInternPool.create()?
     defer pool.destroy()
@@ -36,6 +60,7 @@ fn check() -> Result[void, String] {
     let vector = named_type(pool, "Vector", CBPIR_TY_STRUCT)?
     let error = named_type(pool, "TypeError", CBPIR_TY_ENUM)?
     let sym = pool.intern_sym("value")?
+    check_aliases(pool, sym, abi.t_void)
     let params = DomainVec[u32].new()
     defer params.drop()
     let fid = coro_declare_extern(pool, "probe", params, abi.t_void)?
