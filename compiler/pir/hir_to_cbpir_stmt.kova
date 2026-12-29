@@ -2613,6 +2613,43 @@ fn h2c_drop_tuple_discards(mut ctx: H2cCtx, mut pb: PodBuilder, pat_id: u32,
     return Ok(pb)
 }
 
+// DomainMap handles share storage. Keep incoming facts independent of the
+// builder and remember which bindings survived every branch so far.
+pub struct H2cBranchAlias {
+    sym: u32,
+    init: u32,
+    survives: bool,
+}
+
+pub fn h2c_snapshot_aliases(pb: PodBuilder) -> DomainVec[H2cBranchAlias] {
+    let facts = DomainVec[H2cBranchAlias].with_capacity(pb.address_aliases.len())
+    for i in 0..pb.address_aliases.iter_len() {
+        let entry = pb.address_aliases.iter_get(i)
+        facts.push(H2cBranchAlias { sym: entry.key, init: entry.value, survives: true })
+    }
+    return facts
+}
+
+pub fn h2c_finish_branch(pb: PodBuilder, mut facts: DomainVec[H2cBranchAlias], last: bool) {
+    for i in 0..facts.len() {
+        let mut fact = facts.index_get(i)
+        if !fact.survives { continue }
+        if let Some(init) = pb.address_aliases.get(fact.sym) {
+            if init == fact.init { continue }
+        }
+        fact.survives = false
+        facts.index_set(i, fact)
+    }
+    // Restore the input for the next sibling, or the intersection at the join.
+    pb.address_aliases.clear()
+    for i in 0..facts.len() {
+        let fact = facts.index_get(i)
+        if !last || fact.survives {
+            let _ = pb.address_aliases.insert(fact.sym, fact.init)
+        }
+    }
+}
+
 // A raw address can designate fresh storage or a slot whose previous
 // contents were extracted by an unsafe read. Only a pointer borrowed from
 // an initialized slice carries an element replacement obligation.
