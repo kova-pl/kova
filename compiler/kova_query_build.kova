@@ -1256,6 +1256,19 @@ fn qbuild_push_import_diag(diags: DomainVec[QbuildImportDiag], d: QbuildImportDi
     diags.push(d)
 }
 
+// A dependency's entry may live outside src/, and another dependency may
+// be nested inside it. Use the closest known manifest root for ownership.
+fn qbuild_dependency_owner(path: String, providers: DomainMap[String, bool]) -> String {
+    let real = unsafe { keel_rt_host_realpath(path) }
+    let mut dir = scan_path_dirname(if real == "" { path } else { real })
+    while !providers.contains(dir) {
+        let parent = scan_path_dirname(dir)
+        if parent == dir { return "" }
+        dir = parent
+    }
+    return dir
+}
+
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
                          has_locked_deps: bool, dep_roots: DomainVec[DependencyRoot]) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
@@ -1267,12 +1280,15 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     defer bindings.destroy()
     let dependency_names = DomainMap[String, bool].new()
     defer dependency_names.destroy()
+    let providers = DomainMap[String, bool].new()
+    defer providers.destroy()
     for dep in dep_roots {
         let key = scan_path_join(dep.importer, dep.alias)
         if let Some(prior) = bindings.get(key) {
             if prior.package != dep.package { return Err("conflicting dependency alias " + dep.alias + " in " + dep.importer) }
         }
         let _ = bindings.insert(key, dep)
+        let _ = providers.insert(dep.root, true)
         let _ = dependency_names.insert(dep.alias, true)
         let _ = dependency_names.insert(dep.package, true)
     }
@@ -1381,6 +1397,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let mut source = files.index_get(qdb_i64(fid))
         source.verified_source = cur_is_trusted && !ends_with(cur_path, ".bmeta")
         files.index_set(qdb_i64(fid), source)
+        let importer = if dep_roots.len() > 0 { scan_find_project_root(cur_path) } else { "" }
         let file_allows_exp = if cur_is_trusted { true } else { qbuild_file_allows_experimental(content) }
         let mut ii: i64 = 0
         while ii < hdr.imports.len() {
@@ -1408,7 +1425,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             let mut end = 0
             while end < str_len(imp) && str_at(imp, end) != 46 { end += 1 }
             let alias = str_slice(imp, 0, end)
-            let scope = if dependency_names.contains(alias) { scan_find_project_root(cur_path) } else { "" }
+            let scope = if dependency_names.contains(alias) { importer } else { "" }
             let binding = if scope != "" { bindings.get(scan_path_join(scope, alias)) } else { None }
             let same_package = binding.is_none() && scan_resolve_same_package_import(imp, cur_dir, pname, include_tests, resolved_files)
             let resolved = if let Some(dep) = binding {
@@ -1428,7 +1445,6 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 })
                 continue
             }
-            if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
@@ -1461,6 +1477,24 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 let header = scan_path_join(cur_dir, imp + ".bmeta")
                 if scan_file_exists(header) { resolved_files.push(header) }
             }
+            // Only a manifest binding can cross into another dependency.
+            // Check all fallback paths before recording or enqueueing any file.
+            if binding.is_none() && dep_roots.len() > 0 {
+                let mut denied = false
+                for candidate in resolved_files {
+                    let owner = qbuild_dependency_owner(candidate, providers)
+                    if owner != "" && owner != importer { denied = true; break }
+                }
+                if denied {
+                    qbuild_push_import_diag(import_diags, QbuildImportDiag {
+                        code: "E0151", is_error: true, file: cur_path,
+                        line: qbuild_find_import_line(content, imp), col: 1, package: pname,
+                        message: "cannot resolve imported module `" + imp + "`"
+                    })
+                    continue
+                }
+            }
+            if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
             if resolved || resolved_files.len() > 0 {
                 if !cur_is_trusted && !file_allows_exp && starts_with(imp, "std.") && resolved_files.len() > 0 {
                     let top_pkg = qbuild_top_package_name(imp)
