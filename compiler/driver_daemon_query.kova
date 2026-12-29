@@ -22,6 +22,7 @@ import runtime_abi
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.alloc.{Layout, SystemAllocator}
 import std.mem.{ArenaMgr}
 import std.process.{env_get}
 import std.text.{copy_string, ends_with, replace_all, starts_with}
@@ -42,7 +43,35 @@ struct DaemonQueryMeta {
     query_checks_served: i64,
 }
 
+const DAEMON_QUERY_WORKERS: i64 = 4
+
+fn daemon_worker_layout() -> Layout {
+    return Layout { size: builtin.size_of[ArenaMgr]() * DAEMON_QUERY_WORKERS, align: builtin.align_of[ArenaMgr]() }
+}
+
+// The DAG joins before returning, but installs worker-backed ASTs, HIR and
+// exports in QueryDb. Reuse one exclusive arena per slot until the DB retires.
+fn daemon_worker_arenas() -> Result[i64, String] {
+    let mut alloc = SystemAllocator.create()
+    let layout = daemon_worker_layout()
+    let addr = alloc.alloc(layout) catch { return Err("daemon: cannot allocate worker slots") }
+    for i in 0..DAEMON_QUERY_WORKERS {
+        let Some(arena) = ArenaMgr.try_unbounded() else {
+            for j in 0..i {
+                let prior = unsafe { ptr_load[ArenaMgr](addr, j) }
+                prior.destroy()
+            }
+            alloc.free(addr, layout)
+            return Err("daemon: cannot create worker arena")
+        }
+        unsafe { ptr_store[ArenaMgr](addr, i, arena) }
+    }
+    return Ok(addr)
+}
+
 pub struct DaemonQueryState {
+    worker_arenas_addr: i64 = 0,
+    pub workers_used: i64 = 0,
     pub db: QueryDb,
     qmeta: DomainVec[DaemonQueryMeta],
     dependency_key: u64 = 0,
@@ -226,6 +255,14 @@ pub fn daemon_query_state_destroy(state: DaemonQueryState) {
     let db = state.db
     let qmeta = state.qmeta
     db.destroy()
+    if state.worker_arenas_addr != 0 {
+        for i in 0..DAEMON_QUERY_WORKERS {
+            let arena = unsafe { ptr_load[ArenaMgr](state.worker_arenas_addr, i) }
+            arena.destroy()
+        }
+        let mut alloc = SystemAllocator.create()
+        alloc.free(state.worker_arenas_addr, daemon_worker_layout())
+    }
     qmeta.destroy()
 }
 
@@ -716,12 +753,22 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             return daemon_query_make_error_resp(entry_abs, cycle_msg, state, started_ns)
         }
 
-        let mut exec_opts = DagExecOptions.parallel(if discovered.len() > 1 { 4 } else { 1 })
+        let workers = if discovered.len() > 1 { DAEMON_QUERY_WORKERS } else { 1 }
+        let mut exec_opts = DagExecOptions.parallel(workers)
+        if workers > 1 {
+            if state.worker_arenas_addr == 0 {
+                state.worker_arenas_addr = daemon_worker_arenas() catch msg {
+                    return daemon_query_make_error_resp(entry_abs, msg, state, started_ns)
+                }
+            }
+            exec_opts.worker_arenas_addr = state.worker_arenas_addr
+        }
         exec_opts.emit_artifacts = false
         let rep = execute_dag_incremental(state.db, exec_opts) catch err_msg {
             return daemon_query_make_error_resp(entry_abs, err_msg, state, started_ns)
         }
         defer rep.destroy()
+        state.workers_used = rep.workers_used
 
         // Enforce bounded LRU eviction; if process RSS exceeds KOVA_DAEMON_MAX_RSS_MB,
         // shed cached AST/HIR payloads proactively while keeping lightweight exports intact.
