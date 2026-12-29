@@ -517,7 +517,7 @@ def csv(text):
 def numbers(limit):
     def parse(text):
         values = list(map(int, csv(text)))
-        if not all(1 <= v <= limit for v in values):
+        if len(set(values)) != len(values) or not all(1 <= v <= limit for v in values):
             raise argparse.ArgumentTypeError(f"expected 1..{limit}")
         return values
 

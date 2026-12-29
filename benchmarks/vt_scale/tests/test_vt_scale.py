@@ -89,6 +89,23 @@ class ReportTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 vt.validate(dict(report, **{key: value}))
 
+    def test_reject_unmatched_work(self):
+        for key, value in (
+            ("workers", 33),
+            ("shards", 1),
+            ("producers", 2),
+            ("policy", "custom"),
+            ("requests", 2),
+        ):
+            report = fixture(6)
+            report["cases"][0]["configuration"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare.compare(report)
+        report = fixture()
+        report["cases"] *= 2
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            vt.validate(report)
+
     def test_round_integrity(self):
         for field, key, value in [
             ("verification", "checksum", 7),

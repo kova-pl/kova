@@ -131,6 +131,10 @@ def metrics(workload, n, elapsed, rss, cpu, extra, samples):
     check(elapsed > 0 and rss > 0, "invalid clock or RSS")
     names = EXTRA.get(workload, [])
     check(len(extra) == len(names), "unexpected probe fields")
+    check(
+        all(x >= 0 for x in extra) and all(x >= 0 for x in samples),
+        "negative observation",
+    )
     result = dict(zip(names, extra))
     result.update(
         elapsed_ns=elapsed,
@@ -153,6 +157,8 @@ def metrics(workload, n, elapsed, rss, cpu, extra, samples):
     if workload == "M1":
         check(0 < result["enqueue_ns"] <= elapsed, "invalid enqueue window")
         result["enqueues_per_second"] = n * 1e9 / result["enqueue_ns"]
+    if workload == "C1":
+        check(result["spares_observed"] <= 1, "spare count")
     if workload == "P1":
         result["ns_per_selection"] = elapsed / n
     if workload == "E1":
@@ -199,16 +205,50 @@ def validate(report):
     shape(report, SCHEMA)
     plan = report["plan"]
     order = schedule(plan["profiles"], plan["rounds"])
+    seen = set()
     for case in report["cases"]:
         w, cfg = case["workload"], case["configuration"]
         check(set(case["results"]) == set(plan["profiles"]), "profile mismatch")
-        check(cfg["size"] <= 1000000, "size exceeds suite limit")
+        key = w, json.dumps(cfg, sort_keys=True)
+        check(key not in seen, "duplicate configuration")
+        seen.add(key)
+        check(
+            cfg["size"] <= (10000 if w in ("I1", "I2") else 1000000),
+            "size exceeds suite limit",
+        )
+        check(
+            cfg["workers"] <= 32 and cfg["requests"] <= 100,
+            "invalid worker or request count",
+        )
+        check(cfg["mode"] in ("ws", "tpc"), "unknown scheduler mode")
+        if cfg["mode"] == "tpc":
+            check(
+                w in ("L1", "T1") and cfg["shards"] == cfg["workers"],
+                "invalid shard count",
+            )
+        else:
+            check(cfg["shards"] == 0, "unexpected shards")
+        if w == "L1":
+            check(cfg["workers"] in (1, 2) and cfg["shards"] in (0, 2), "L1 placement")
+        if w in ("M1", "E1", "C1"):
+            check(cfg["workers"] == 1, "single consumer required")
+        if w in ("M1", "M2"):
+            check(1 <= cfg["producers"] <= 32, "invalid producer count")
+        else:
+            check(cfg["producers"] == 0, "unexpected producers")
+        policies = {"P1": ("default", "custom", "batch"), "E1": ("edf",)}
+        check(cfg["policy"] in policies.get(w, ("default",)), "invalid policy")
         check(cfg["payload_bytes"] == (32 if w in ("I1", "I2") else 0), "payload")
         check(cfg["channel_capacity"] == int(w == "L1"), "channel capacity")
         check(w in ("I1", "I2") or cfg["requests"] == 1, "requests")
         for profile, result in case["results"].items():
             raw = result["raw_rounds"]
             if result["status"] == "ok":
+                if profile != "kova":
+                    check(
+                        w in ("S1", "S2", "I1") or (w == "L1" and cfg["workers"] == 1),
+                        "unmatched adapter",
+                    )
                 check(profile in report["tools"], "missing tool provenance")
                 if profile == "kova":
                     check(
@@ -230,6 +270,9 @@ def validate(report):
                     v == verification(w, n, v["completed"], v["checksum"]),
                     "verification mismatch",
                 )
+                if w == "P1":
+                    calls = {"default": 0, "custom": 1, "batch": 2}[cfg["policy"]]
+                    check(m.get("policy_calls") == n * calls, "policy call count")
                 extra = [0] if w == "S1" else [m.get(k) for k in EXTRA.get(w, [])]
                 check(all(type(x) is int for x in extra), "missing probe counters")
                 check(
