@@ -200,12 +200,35 @@ typedef struct {
     keel_cancel_state_t cancel;
     int64_t value;
     int32_t status;
+    atomic_bool armed, release;
+    atomic_int resumes, drops;
+    keel_coro_frame_hdr_t parent;
 } race;
+
+static int32_t resumed(keel_coro_frame_hdr_t *f, keel_task_ctx_t *ctx) {
+    (void)ctx;
+    race *r = (race *)((char *)f - offsetof(race, parent));
+    assert(atomic_fetch_add(&r->resumes, 1) == 0);
+    return KEEL_POLL_READY;
+}
+
+static int32_t dropped(keel_coro_frame_hdr_t *f, keel_task_ctx_t *ctx) {
+    (void)ctx;
+    race *r = (race *)((char *)f - offsetof(race, parent));
+    assert(atomic_fetch_add(&r->drops, 1) == 0);
+    return KEEL_POLL_READY;
+}
 
 static keel_coro_frame_hdr_t *receive(keel_task_ctx_t *ctx, void *p, void *out) {
     (void)out;
     race *r = p;
-    return keel_sl_mpmc_chan_recv_wait_init(ctx, r->ch, &r->value, &r->cancel, 0, &r->status);
+    keel_coro_frame_link(ctx, &r->parent, resumed, dropped, "receive", sizeof(r->parent), 0);
+    keel_coro_frame_hdr_t *wait =
+        keel_sl_mpmc_chan_recv_wait_init(ctx, r->ch, &r->value, &r->cancel, 0, &r->status);
+    assert(wait == &ctx->single_wait.hdr);
+    assert(!atomic_exchange(&r->armed, true));
+    while (!atomic_load(&r->release)) sched_yield();
+    return wait;
 }
 
 static void *cancel(void *p) {
@@ -219,15 +242,41 @@ static void test_cancel(void) {
     for (int i = 0; i < 128; ++i) {
         race r = {.ch = keel_mpmc_chan_create(1), .value = -1};
         keel_cancel_init(&r.cancel, NULL, 0);
+        int64_t suspends = keel_sl_global_stats().suspends;
+        uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
         assert(r.ch && keel_sl_sched_spawn_frame(s, receive, &r, NULL) == 0);
+        while (!atomic_load(&r.armed)) {
+            assert(keel_monotonic_now_ns() < limit);
+            sched_yield();
+        }
+        // Exercise notifications during init and after committing the park.
+        if (i % 2) {
+            atomic_store(&r.release, true);
+            while (keel_sl_global_stats().suspends == suspends) {
+                assert(keel_monotonic_now_ns() < limit);
+                sched_yield();
+            }
+        }
+        // Force both winners, then let cancellation and send race.
         pthread_t thread;
-        assert(!pthread_create(&thread, NULL, cancel, &r.cancel));
+        if (i < 2) keel_cancel_trigger(&r.cancel);
+        if (i >= 4) assert(!pthread_create(&thread, NULL, cancel, &r.cancel));
         keel_wait_status_t status;
         assert(keel_mpmc_chan_try_send_status(r.ch, i, &status) && status == KEEL_WAIT_OK);
-        assert(!pthread_join(thread, NULL));
-        assert(keel_sl_sched_wait_idle(s, keel_monotonic_now_ns() + 5000000000ULL));
-        assert((r.status == KEEL_WAIT_OK && r.value == i) ||
-               (r.status == KEEL_SYNC_WAIT_CANCELED && r.value == -1));
+        if (i == 2 || i == 3) keel_cancel_trigger(&r.cancel);
+        if (i >= 4) assert(!pthread_join(thread, NULL));
+        atomic_store(&r.release, true);
+        assert(keel_sl_sched_wait_idle(s, limit));
+        assert(r.resumes == 1 && r.drops == 1);
+        assert(keel_sl_sched_stats(s).completed == i + 1);
+        int64_t pending = -1;
+        if (r.status == KEEL_SYNC_WAIT_CANCELED) {
+            assert(i != 2 && i != 3 && r.value == -1);
+            assert(keel_mpmc_chan_try_recv(r.ch, &pending) && pending == i);
+        } else {
+            assert(i >= 2 && r.status == KEEL_WAIT_OK && r.value == i);
+        }
+        assert(!keel_mpmc_chan_try_recv(r.ch, &pending));
         keel_mpmc_chan_destroy(r.ch);
     }
     assert(keel_sl_sched_stats(s).completed == 128);
