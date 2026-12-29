@@ -16,7 +16,7 @@ import std.text.{contains, copy_string, parse_i64}
 import std.internal.rt.{keel_buf_free}
 import compile_baseline.r1_llvm_cgu_lifecycle.{r1_with_llvm_cgu}
 import std.task.native.{native_workers, WorkerScope, work_next, work_cancel}
-import direct_backend.{direct_emit_cgu_bytes, direct_resolve_mode, direct_resolve_target, direct_supported_target}
+import direct_backend.{direct_emit_cgu_bytes_with_cache, direct_resolve_mode, direct_resolve_target, direct_supported_target}
 import stage1.direct_common.direct_types.{DirectMode}
 
 const LIL_PIR_FLAG_ENTRY: u32 = 1
@@ -390,7 +390,7 @@ fn lil_emit_loaded_object(cgu: LilCgu, options: LilBackendOptions,
 
 fn lil_try_direct(backend: LilBackend, input_id: String, blob_addr: i64, blob_len: i64,
                   triple: String, lowering: LilLowerOptions, options: LilBackendOptions,
-                  shared: bool, legacy_spawn: bool,
+                  shared: bool, legacy_spawn: bool, defines_vtables: bool,
                   shard_fns: Option[DomainVec[u32]], object: String) -> Result[bool, String] {
     let sess = compile_session_config_resolve(options.session)
     let mode = direct_resolve_mode(options.direct_backend, sess.debug_backend)
@@ -411,8 +411,8 @@ fn lil_try_direct(backend: LilBackend, input_id: String, blob_addr: i64, blob_le
     let cgu_trace = sess.cgu_timings
     let direct_trace = sess.direct_trace
     let t0 = lil_now()
-    let obj = direct_emit_cgu_bytes(blob_addr, blob_len, triple, lowering.entry, lowering.export_only,
-        shard_fns) catch err {
+    let obj = direct_emit_cgu_bytes_with_cache(blob_addr, blob_len, triple, lowering.entry, lowering.export_only,
+        shard_fns, None, defines_vtables) catch err {
         if mode == DirectMode.DirectStrict || !err.is_fallback() {
             return Err(err.message_for(err_prefix))
         }
@@ -468,7 +468,7 @@ pub fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blo
                        shard_fns: Option[DomainVec[u32]], object: String,
                        storage: DomainVec[DomainBytes]) -> Result[void, String] {
     if lil_try_direct(backend, cgu.input_id, blob_addr, blob_len, cgu.target.triple,
-        lowering, options, shared, legacy_spawn, shard_fns, object)? {
+        lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, object)? {
         return Ok(void)
     }
     return lil_emit_pir_object_llvm(backend, cgu, blob_addr, blob_len, lowering, options,
@@ -552,7 +552,7 @@ fn lil_compile_shard(backend: LilBackend, blob_addr: i64, blob_len: i64, work: L
     let input_id = i64_text(shard.index) + "/" + i64_text(shard.count)
     let lowering = lil_lower_options(work.options, target, shard.defines_vtables && (kind == 1 || kind == 3))
     if lil_try_direct(backend, input_id, blob_addr, blob_len, target.triple,
-        lowering, work.options, kind == 2, legacy_spawn && shard.lower_coroutines,
+        lowering, work.options, kind == 2, legacy_spawn && shard.lower_coroutines, shard.defines_vtables,
         Some(shard.fn_ids), work.object)? {
         return Ok(void)
     }

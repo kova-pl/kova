@@ -23,7 +23,7 @@ import stage1.direct_x86_64.x64_isa.{
     xmm_1,
 }
 import stage1.pir.cbpir_format.{
-    CBPIR_CONST_UNDEF, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
+    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_SL_ENTRY, CBPIR_GLOBAL_VTABLE, CBPIR_CONST_UNDEF, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
     CBPIR_IF_SCOPED, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL, CBPIR_INTOP_WRAPPING_SUB, CBPIR_NONE,
     CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_UNREACHABLE, CBPIR_OP_ENUM_CTOR,
@@ -86,6 +86,7 @@ struct Win64Body {
     hidden: i64,
     failure: Win64Slot,
     allow_internal_weak: bool,
+    sl_entry: bool,
 }
 
 fn home(cur: CbpirCursor, tid: u32, off: i64) -> Result[Win64Slot, DirectError] {
@@ -171,7 +172,7 @@ fn link_name(cur: CbpirCursor, f: CbpirFuncDecl) -> Result[String, DirectError] 
 }
 
 fn is_internal_weak_fn(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak: bool) -> bool {
-    return allow_internal_weak && fn_id != cur.entry_fn_id && (f.flags & CBPIR_FN_WEAK_ODR) != 0 &&
+    return (allow_internal_weak || (f.flags & CBPIR_FN_ALWAYSINLINE) != 0) && fn_id != cur.entry_fn_id && (f.flags & CBPIR_FN_WEAK_ODR) != 0 &&
         (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
         f.export_sym == CBPIR_NONE && f.pod_index != CBPIR_NONE
 }
@@ -181,7 +182,11 @@ fn supported(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak
         return Err(DirectError.Fallback("special function ABI"))
     }
     if (f.flags & CBPIR_FN_WEAK_ODR) != 0 && !is_internal_weak_fn(cur, fn_id, f, allow_internal_weak) {
-        return Err(DirectError.Fallback("Win64 COFF weak_odr COMDAT"))
+        // Package inline methods have one public definition in the table owner.
+        let inline_method = CBPIR_FN_ALWAYSINLINE | CBPIR_FN_PACKAGE_ABI
+        if (f.flags & inline_method) != inline_method || f.export_sym != CBPIR_NONE {
+            return Err(DirectError.Fallback("Win64 COFF weak_odr COMDAT"))
+        }
     }
     return Ok(void)
 }
@@ -297,6 +302,16 @@ fn block(b: Win64Body, id: u32) -> Result[Win64Slot, DirectError] {
     let depth = b.locals.len()
     for i in 0..u32_to_i64(row.insts_len) {
         let idx = b.cur.extra_at(u32_to_i64(row.insts_start) + i)?
+        // Sync thunks list the call both as a statement and as STORE's operand.
+        // The recursive evaluator emits it when evaluating the store.
+        if b.sl_entry && i + 2 < u32_to_i64(row.insts_len) {
+            let ins = b.cur.inst_row(u32_to_i64(b.pod.insts_start) + u32_to_i64(idx))?
+            if ins.opcode == CBPIR_OP_CALL_RESOLVED {
+                let use_idx = b.cur.extra_at(u32_to_i64(row.insts_start) + i + 2)?
+                let use_ins = b.cur.inst_row(u32_to_i64(b.pod.insts_start) + u32_to_i64(use_idx))?
+                if use_ins.opcode == CBPIR_OP_STORE && use_ins.op1 == ins.result_id { continue }
+            }
+        }
         let _ = instruction(b, u32_to_i64(idx))?
     }
     let tail = value(b, row.tail_inst)?
@@ -1153,7 +1168,7 @@ fn finish(unit: ObjUnit, c: X64CodeBuf, plan: X64ProloguePlan, name: String, is_
     return Ok(void)
 }
 
-fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, allow_internal_weak: bool) -> Result[void, DirectError] {
+fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, allow_internal_weak: bool, defines_vtables: bool) -> Result[void, DirectError] {
     supported(cur, pod.fn_id, f, allow_internal_weak)?
     let name = link_name(cur, f)?
     let ret = x64_assign_func_plan(cur, DirectAbi.Win64, f)?
@@ -1213,10 +1228,12 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
     }
     let b = Win64Body { cur: cur, unit: unit, code: c, pod: pod, homes: homes, values: values,
         locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden, failure: failure,
-        allow_internal_weak: allow_internal_weak }
+        allow_internal_weak: allow_internal_weak, sl_entry: (f.flags & CBPIR_FN_SL_ENTRY) != 0 }
     let _ = block(b, pod.entry_block)?
     c.bind_label(b.exit_label)
-    finish(unit, c, plan, name, !is_internal_weak_fn(cur, pod.fn_id, f, allow_internal_weak))?
+    let replica = !defines_vtables && (f.flags & CBPIR_FN_WEAK_ODR) != 0
+    let local = replica || is_internal_weak_fn(cur, pod.fn_id, f, allow_internal_weak)
+    finish(unit, c, plan, name, !local)?
     if f.export_sym != CBPIR_NONE {
         let alias = cur.sym_str(f.export_sym)?
         if alias != name { let _ = unit.define_func(alias, true, c.base_offset, c.pos()) }
@@ -1224,16 +1241,64 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
     return Ok(void)
 }
 
-pub fn win64_lower(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions) -> Result[void, DirectError] {
-    if cur.global_count != 0 { return Err(DirectError.Fallback("Win64 globals")) }
-    let allow_internal_weak = opts.emit_entry && !opts.export_only && opts.shard_fns.is_none()
+// A trait receiver arrives boxed. On Win64 each argument retains its
+// positional slot, so unbox just self and tail-call with the original stack.
+fn vtable_method(cur: CbpirCursor, unit: ObjUnit, id: u32, name: String) -> Result[u32, DirectError] {
+    if id == CBPIR_NONE { return Ok(CBPIR_NONE) }
+    let f = cur.func_row(u32_to_i64(id))?
+    let target = unit.intern_sym(link_name(cur, f)?)
+    if f.params_len == 0 || (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0 { return Ok(target) }
+    let field = cur.field_row(u32_to_i64(f.params_start))?
+    if cur.is_ptr_like(field.type_id) || (field.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 { return Ok(target) }
+    let plan = x64_assign_func_plan(cur, DirectAbi.Win64, f)?
+    defer plan.destroy()
+    let receiver = if plan.has_sret { reg_rdx() } else { reg_rcx() }
+    let v = home(cur, field.type_id, 0)?
+    let mut c = X64CodeBuf.with_capacity(32)?
+    defer c.destroy()
+    c.base_offset = unit.text.len()
+    match plan.param_locs.index_get(0) {
+        X64ArgLoc.Gpr(r) => { c.load_mem(r, receiver, 0, v.size, v.signed) },
+        X64ArgLoc.Xmm(r) => {
+            if v.size == 4 { c.movss_load(r, receiver, 0) }
+            else { c.movsd_load(r, receiver, 0) }
+        },
+        X64ArgLoc.IndirectReg(_) => { return Ok(target) },
+        _ => { return Err(DirectError.Fallback("Win64 globals: indirect vtable receiver")) },
+    }
+    c.jmp_sym(target)
+    unit.text.append_bytes(c.buf) catch { return Err(DirectError.Encode("oom vtable thunk")) }
+    for i in 0..c.relocs.len() { unit.text_relocs.push(c.relocs.index_get(i)) }
+    return Ok(unit.define_func(name, false, c.base_offset, c.pos()))
+}
+
+pub fn win64_lower(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions, defines_vtables: bool) -> Result[void, DirectError] {
+    for i in 0..cur.global_count {
+        if !defines_vtables { break }
+        let g = cur.global_row(i)?
+        if g.kind != CBPIR_GLOBAL_VTABLE {
+            return Err(DirectError.Fallback("Win64 globals kind " + fmt_i64(builtin.to[i64](g.kind))))
+        }
+        let slots = DomainVec[u32].new()
+        defer slots.drop()
+        for j in 0..u32_to_i64(g.extra_len) {
+            let id = cur.extra_at(u32_to_i64(g.extra_start) + j)?
+            let thunk = "l_vthunk_" + fmt_i64(i) + "_" + fmt_i64(j)
+            let slot = vtable_method(cur, unit, id, thunk)?
+            slots.push(slot)
+        }
+        let name = cur.sym_str(g.name_sym)?
+        let _ = unit.define_ptr_table(name, true, slots)?
+    }
+    let single_entry = opts.emit_entry && !opts.export_only && opts.shard_fns.is_none()
     for i in 0..cur.pod_count {
         let pod = cur.pod_row(i)?
         let id = u32_to_i64(pod.fn_id)
         if !direct_shard_contains(opts.shard_fns, id) { continue }
         let f = cur.func_row(id)?
         if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
-        function(cur, unit, f, pod, allow_internal_weak) catch err {
+        let allow_internal_weak = single_entry || (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0
+        function(cur, unit, f, pod, allow_internal_weak, defines_vtables) catch err {
             if let DirectError.Fallback(reason) = err {
                 return Err(DirectError.Fallback(reason + " in " + (cur.sym_str(f.name_sym)?)))
             }
