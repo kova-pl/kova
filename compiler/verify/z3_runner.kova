@@ -12,7 +12,7 @@ import stage1.verify.smt_emit.{SmtParamInfo, smt_append_model_query}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.process.{Cmd, ProcessErr, env_get}
 import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with, trim}
-import std.time.{Duration, unix_now_ms}
+import std.time.{Duration, Instant}
 
 pub const VERIFY_STATUS_PROVED: i64 = 0
 pub const VERIFY_STATUS_FAILED: i64 = 1
@@ -218,19 +218,38 @@ pub fn z3_missing_solver_hint() -> String {
         "pass `--solver <path>`, set `Z3_BIN`, or use `--emit-smt2 <dir>` to emit .smt2 files without running z3."
 }
 
-fn z3_exec_stdin(solver: String, smt2: String, timeout_ms: i64) -> Result[(i64, String, String, bool), String] {
+// Subtract elapsed time rather than adding an untrusted CLI budget to a clock.
+pub struct VcDeadline {
+    start_ns: i64,
+    budget_ms: i64,
+}
+
+impl VcDeadline {
+    pub fn new(ms: i64) -> VcDeadline {
+        return VcDeadline { start_ns: Instant.now().as_ns(), budget_ms: ms }
+    }
+
+    pub fn elapsed_ms(self) -> i64 { return (Instant.now().as_ns() - self.start_ns) / 1000000 }
+
+    pub fn remaining_ms(self) -> i64 {
+        let elapsed = self.elapsed_ms()
+        if elapsed >= self.budget_ms { return 0 }
+        return self.budget_ms - elapsed
+    }
+}
+
+fn z3_exec_stdin(solver: String, smt2: String, deadline: VcDeadline) -> Result[(i64, String, String, bool), String] {
     let mut cmd = Cmd.new(solver) catch {
         return Err("failed to create command for solver: " + solver)
     }
     cmd.push_arg("-smt2")
     cmd.push_arg("-in")
-    if timeout_ms > 0 {
-        cmd.push_arg("-t:" + fmt_i64(timeout_ms))
-        let hard_ms = timeout_ms + 5000
-        cmd.set_timeout(Duration.from_millis(hard_ms))
-    }
     cmd.set_max_output_bytes(4194304)
     cmd.stdin_str(smt2)
+    let remaining = deadline.remaining_ms()
+    if remaining <= 0 { return Ok((124, "", "timeout", true)) }
+    cmd.push_arg("-t:" + fmt_i64(remaining))
+    cmd.set_timeout(Duration.from_millis(remaining))
     let out = (move cmd).output() catch err {
         if let ProcessErr.TimedOut = err {
             return Ok((124, "", "timeout", true))
@@ -240,7 +259,7 @@ fn z3_exec_stdin(solver: String, smt2: String, timeout_ms: i64) -> Result[(i64, 
     let stdout_s = out.stdout_str() catch { "" }
     let stderr_s = out.stderr_str() catch { "" }
     let code = out.exit_code
-    let timed = out.timed_out
+    let timed = out.timed_out || deadline.remaining_ms() == 0
     return Ok((code, stdout_s, stderr_s, timed))
 }
 
@@ -457,7 +476,7 @@ fn z3_parse_minimize_directive(smt2: String) -> (String, i64) {
     return (sym, clamped)
 }
 
-fn z3_find_shortest_step_k(solver: String, smt2: String, step_sym: String, max_k: i64, timeout_ms: i64) -> i64 {
+fn z3_find_shortest_step_k(solver: String, smt2: String, step_sym: String, max_k: i64, deadline: VcDeadline) -> i64 {
     let Some(cs_pos) = find_byte_offset(smt2, "(check-sat)", 0) else { return -1 }
     let prefix = byte_slice(smt2, 0, cs_pos)
     let mut probe = prefix
@@ -466,7 +485,7 @@ fn z3_find_shortest_step_k(solver: String, smt2: String, step_sym: String, max_k
         probe = probe + "(push 1)\n(assert (= " + step_sym + " (_ bv" + fmt_i64(k) + " 64)))\n(check-sat)\n(pop 1)\n"
         k += 1
     }
-    let Ok((_c, stdout_s, _e, to)) = z3_exec_stdin(solver, probe, timeout_ms) else { return -1 }
+    let Ok((_c, stdout_s, _e, to)) = z3_exec_stdin(solver, probe, deadline) else { return -1 }
     if to { return -1 }
     let lines = domain_split(stdout_s, "\n")
     defer lines.drop()
@@ -491,19 +510,18 @@ fn z3_inject_step_constraint(value_smt2: String, step_sym: String, k: i64) -> St
 
 pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                    params: DomainVec[SmtParamInfo], timeout_ms: i64) -> Z3RunResult {
-    let t0 = unix_now_ms()
+    let deadline = VcDeadline.new(timeout_ms)
     let ce = DomainVec[CounterexampleBinding].with_capacity(4)
-    let (code, stdout_s, stderr_s, timed_out) = z3_exec_stdin(solver, smt2, timeout_ms) catch err {
+    let (code, stdout_s, stderr_s, timed_out) = z3_exec_stdin(solver, smt2, deadline) catch err {
         return Z3RunResult {
             status: VERIFY_STATUS_SOLVER_ERROR,
             raw_verdict: "solver_error",
             raw_output: "",
             error_msg: err,
-            elapsed_ms: unix_now_ms() - t0,
+            elapsed_ms: deadline.elapsed_ms(),
             counterexample: ce
         }
     }
-    let elapsed = unix_now_ms() - t0
     let raw_trimmed = z3_truncate_raw(stdout_s)
     if timed_out {
         return Z3RunResult {
@@ -511,7 +529,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
             raw_verdict: "timeout",
             raw_output: raw_trimmed,
             error_msg: "solver timed out after " + fmt_i64(timeout_ms) + " ms",
-            elapsed_ms: elapsed,
+            elapsed_ms: deadline.elapsed_ms(),
             counterexample: ce
         }
     }
@@ -523,7 +541,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite unsat output",
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -533,7 +551,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver emitted error on stderr despite unsat output: " + z3_truncate_raw(stderr_s),
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -543,7 +561,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: bad,
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -552,7 +570,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
             raw_verdict: "unsat",
             raw_output: raw_trimmed,
             error_msg: "",
-            elapsed_ms: elapsed,
+            elapsed_ms: deadline.elapsed_ms(),
             counterexample: ce
         }
     }
@@ -563,7 +581,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite sat output",
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -573,7 +591,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver emitted error on stderr despite sat output: " + z3_truncate_raw(stderr_s),
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -583,7 +601,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: bad,
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -595,7 +613,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
         if need_model {
             let (step_sym, max_k) = z3_parse_minimize_directive(smt2)
             if step_sym != "" && max_k >= 0 {
-                min_k = z3_find_shortest_step_k(solver, smt2, step_sym, max_k, timeout_ms)
+                min_k = z3_find_shortest_step_k(solver, smt2, step_sym, max_k, deadline)
                 if min_k >= 0 && params.len() > 0 {
                     query_base = z3_inject_step_constraint(smt2, step_sym, min_k)
                 }
@@ -604,7 +622,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
         let mut model_err = ""
         if need_model && params.len() > 0 {
             let query_smt2 = smt_append_model_query(query_base, params)
-            if let Ok((c2, model_out, e2, to2)) = z3_exec_stdin(solver, query_smt2, timeout_ms) {
+            if let Ok((c2, model_out, e2, to2)) = z3_exec_stdin(solver, query_smt2, deadline) {
                 if to2 {
                     model_err = "counterexample model extraction timed out"
                 } else if c2 != 0 || z3_has_error_expr(model_out) || z3_has_error_expr(e2) {
@@ -631,6 +649,11 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 }
             }
         }
+        if deadline.remaining_ms() == 0 || model_err == "counterexample model extraction timed out" {
+            return Z3RunResult { status: VERIFY_STATUS_TIMEOUT, raw_verdict: "timeout",
+                raw_output: raw_trimmed, error_msg: "counterexample deadline exhausted",
+                elapsed_ms: deadline.elapsed_ms(), counterexample: ce }
+        }
         if min_k >= 0 {
             ce.push(CounterexampleBinding {
                 name: "trace_steps",
@@ -647,7 +670,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
             raw_verdict: "sat",
             raw_output: raw_trimmed,
             error_msg: model_err,
-            elapsed_ms: unix_now_ms() - t0,
+            elapsed_ms: deadline.elapsed_ms(),
             counterexample: ce
         }
     }
@@ -658,7 +681,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
             raw_verdict: if is_rlim { "rlimit" } else { "timeout" },
             raw_output: raw_trimmed,
             error_msg: if stderr_s != "" { trim(stderr_s) } else if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
-            elapsed_ms: elapsed,
+            elapsed_ms: deadline.elapsed_ms(),
             counterexample: ce
         }
     }
@@ -669,7 +692,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver exited with non-zero status " + fmt_i64(code) + " despite unknown output",
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -679,7 +702,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: "solver emitted error on stderr despite unknown output: " + z3_truncate_raw(stderr_s),
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -689,7 +712,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: "malformed",
                 raw_output: raw_trimmed,
                 error_msg: bad,
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
@@ -700,11 +723,11 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                 raw_verdict: if is_rlim { "rlimit" } else { "timeout" },
                 raw_output: raw_trimmed,
                 error_msg: if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
-                elapsed_ms: elapsed,
+                elapsed_ms: deadline.elapsed_ms(),
                 counterexample: ce
             }
         }
-        if let Ok((c2, out2, err2, to2)) = z3_exec_stdin(solver, smt2 + "\n(get-info :reason-unknown)\n", timeout_ms) {
+        if let Ok((c2, out2, err2, to2)) = z3_exec_stdin(solver, smt2 + "\n(get-info :reason-unknown)\n", deadline) {
             if !to2 && (c2 != 0 || z3_has_error_expr(out2) || z3_has_error_expr(err2)) {
                 let edet = if trim(err2) != "" { z3_truncate_raw(err2) } else { z3_truncate_raw(out2) }
                 return Z3RunResult {
@@ -712,7 +735,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                     raw_verdict: "malformed",
                     raw_output: z3_truncate_raw(out2),
                     error_msg: "solver emitted error during :reason-unknown query: " + edet,
-                    elapsed_ms: unix_now_ms() - t0,
+                    elapsed_ms: deadline.elapsed_ms(),
                     counterexample: ce
                 }
             }
@@ -723,7 +746,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                     raw_verdict: if is_rlim { "rlimit" } else { "timeout" },
                     raw_output: z3_truncate_raw(out2),
                     error_msg: if is_rlim { "solver resource limit (rlimit) exceeded" } else { "solver timed out after " + fmt_i64(timeout_ms) + " ms" },
-                    elapsed_ms: unix_now_ms() - t0,
+                    elapsed_ms: deadline.elapsed_ms(),
                     counterexample: ce
                 }
             }
@@ -734,7 +757,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
                     raw_verdict: "unknown",
                     raw_output: z3_truncate_raw(out2),
                     error_msg: "solver returned unknown (" + reason + ")",
-                    elapsed_ms: unix_now_ms() - t0,
+                    elapsed_ms: deadline.elapsed_ms(),
                     counterexample: ce
                 }
             }
@@ -744,7 +767,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
             raw_verdict: "unknown",
             raw_output: raw_trimmed,
             error_msg: if stderr_s != "" { trim(stderr_s) } else { "solver returned unknown" },
-            elapsed_ms: elapsed,
+            elapsed_ms: deadline.elapsed_ms(),
             counterexample: ce
         }
     }
@@ -754,7 +777,7 @@ pub fn z3_run_smt2(solver: String, smt2: String, need_model: bool,
         raw_verdict: "malformed",
         raw_output: raw_trimmed,
         error_msg: "malformed solver response: " + detail,
-        elapsed_ms: elapsed,
+        elapsed_ms: deadline.elapsed_ms(),
         counterexample: ce
     }
 }
