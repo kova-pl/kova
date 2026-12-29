@@ -166,6 +166,15 @@ class OfflinePackageIdentity(unittest.TestCase):
                     "package app\nimport identity\nfn main() -> i64 { return 0 }\n")
                 assert "ambiguous project import" in cli(tmp_path, "check", "main.kova", ok=False)
 
+    def test_experimental_header_whitespace(self):
+        work = self.workspace()
+        (work / "labs").mkdir()
+        (work / "labs/preview.kova").write_bytes(
+            b"  @experimental  \t\r\n  package labs.preview  \r\npub fn sample() -> i64 { return 42 }\n")
+        (work / "main.kova").write_text(
+            "package app\nimport labs.preview as p\nfn main() -> i64 { return p.sample() }\n")
+        self.assertIn("E0987", cli(work, "check", "main.kova", ok=False))
+
     def test_exact_experimental_opt_in(self):
         for selection in ["labs", "labs.sibling", "labs.preview"]:
             with self.subTest(case=(selection)):
