@@ -160,15 +160,16 @@ fn test_concurrency_cap_rejection_and_relaxation() {
 @test("response body cap: default 64 KiB rejects 70 KiB reply and explicit relaxation accepts it")
 fn test_response_body_cap_rejection_and_relaxation() {
     let payload_size: i64 = 70000
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
-    let port = listener.port
+    let server = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = server.port
     let hits = Channel[i64].new(2)
     defer hits.destroy()
     let mgr = TaskMgr.isolated(1, 4)
     defer mgr.destroy()
 
     let out_hits = hits
-    assert(mgr.spawn(move mut || {
+    assert(mgr.spawn(move || {
+        let mut listener = move server
         defer listener.close()
         let mut body = Bytes.try_with_capacity(payload_size) catch { return }
         defer body.drop()
@@ -237,15 +238,16 @@ fn test_response_body_cap_rejection_and_relaxation() {
 
 @test("retry cap: default 1 retry rejects 3rd failure with RetryLimitExceeded, relaxation succeeds, 400 never retried")
 fn test_retry_cap_rejection_relaxation_and_non_retryable() {
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
-    let port = listener.port
+    let server = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = server.port
     let counts = Channel[i64].new(4)
     defer counts.destroy()
     let mgr = TaskMgr.isolated(1, 4)
     defer mgr.destroy()
 
     let out_counts = counts
-    assert(mgr.spawn(move mut || {
+    assert(mgr.spawn(move || {
+        let mut listener = move server
         defer listener.close()
         let resp_503 = Bytes.from_str("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy") catch { return }
         defer resp_503.drop()
@@ -357,12 +359,13 @@ fn test_queue_cap_honors_mutated_max_batch_size() {
 
 @test("OTLP retry honors Retry-After and returns TimedOut before exceeding deadline")
 fn test_retry_after_respects_deadline() {
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
-    let port = listener.port
+    let server = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = server.port
     let mgr = TaskMgr.isolated(1, 4)
     defer mgr.destroy()
 
-    assert(mgr.spawn(move mut || {
+    assert(mgr.spawn(move || {
+        let mut listener = move server
         defer listener.close()
         let mut p = listener.accept() catch { return }
         let _ = p.recv_bounded(ByteSize.b(16384)) catch { "" }
@@ -411,8 +414,8 @@ fn test_oversized_outbound_payload_is_distinct_error() {
 
 @test("shared concurrency gate rejects a real concurrent OTLP flush")
 fn test_shared_concurrency_gate_real_flushes() {
-    let mut listener = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
-    let port = listener.port
+    let server = TcpListener.bind("127.0.0.1", 0) catch { assert(false); return }
+    let port = server.port
     let seen = Channel[i64].new(1)
     defer seen.destroy()
     let release = Channel[i64].new(1)
@@ -424,7 +427,8 @@ fn test_shared_concurrency_gate_real_flushes() {
 
     let s_seen = seen
     let s_release = release
-    assert(mgr.spawn(move mut || {
+    assert(mgr.spawn(move || {
+        let mut listener = move server
         defer listener.close()
         let mut p = listener.accept() catch { let _ = s_seen.send(-1); return }
         let _ = p.recv_bounded(ByteSize.b(16384)) catch { "" }
@@ -450,8 +454,9 @@ fn test_shared_concurrency_gate_real_flushes() {
     let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/v1/traces"
     let first_url = url
     let out_results = results
-    assert(mgr.spawn(move mut || {
-        let code: i64 = match first.flush_http_url(first_url) {
+    assert(mgr.spawn(move || {
+        let mut exporter = move first
+        let code: i64 = match exporter.flush_http_url(first_url) {
             Ok(200) => 1,
             Ok(other) => 1000 + other,
             Err(OtlpExportErr.ConcurrencyLimitExceeded) => 2,

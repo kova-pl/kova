@@ -90,7 +90,7 @@ class FirstPartyPilotTests(unittest.TestCase):
         otlp_src = (ROOT / "x/otel/otlp.kova").read_text(encoding="utf-8")
         call_sites = {
             "std.text.byte_len": "byte_len(",
-            "std.collections.Vec.iter_get": ".iter_get(",
+            "std.iter.generic.iter": "iter[OtlpSpan](",
         }
         for sym in PILOT_MANIFEST["std_entrypoints_consumed"]:
             self.assertIn(sym, call_sites, f"missing call-site expectation for {sym}")
