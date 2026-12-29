@@ -749,6 +749,36 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertEqual(check("second", 2)["recomputed_pkgs"], 1)
         self.assertEqual(check("first", 1)["recomputed_pkgs"], 0)
 
+    def test_stable_sysroot_overrides_experimental_default(self):
+        provider = self.root / "preview.kova"
+        default = self.root / "experimental.sysroot"
+        stable = self.root / "stable.sysroot"
+        for bundle, annotation in ((default, "@experimental\n"), (stable, "")):
+            provider.write_text(annotation + "package std.pack_preview\npub fn sample() -> i64 { return 42 }\n")
+            subprocess.run(
+                [KOVA, "sysroot", "build", "--strict", "-o", str(bundle), str(provider)],
+                cwd=self.root, env=_clean_env(self.cache), capture_output=True, check=True, timeout=30,
+            )
+        provider.unlink()
+        (self.root / "mod.kova").write_text('Mod { name: "app", version: "0.1.0" }\n')
+        app = self.root / "main.kova"
+        source = "package app\nimport std.pack_preview as p\nfn main() -> i64 { return p.sample() }\n"
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_STD_SYSROOT=str(default), KOVA_DAEMON_SOCK=str(sock))
+        subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "30"],
+            cwd=self.root, env=env, capture_output=True, check=True, timeout=30,
+        )
+        for revision, bundle in enumerate((default, stable, default)):
+            # Force a fresh diagnostic when revisiting the default workspace.
+            app.write_text(source + f"// revision {revision}\n")
+            args = [KOVA, "daemon", "query-check", str(app), "--socket", str(sock), "--json"]
+            if bundle == stable:
+                args.extend(["--sysroot", str(stable)])
+            result = subprocess.run(args, cwd=self.root, env=env, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0 if bundle == stable else 1, result)
+            self.assertEqual("E0987" in result.stdout, bundle == default, result)
+
     def test_sysroot_build_and_daemon_persistent_query_check(self):
         std_dir = self.root / "mini_std"
         std_dir.mkdir()

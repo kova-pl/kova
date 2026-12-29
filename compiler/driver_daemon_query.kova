@@ -84,7 +84,7 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
         if key.root == root && key.target == req.target && key.mode == mode && key.sysroot == bundle {
             let mut active = ws
             if active.dehydrated {
-                active.state = with (mem: active.arena) { daemon_query_state_new(active.compiler_exe) }
+                active.state = with (mem: active.arena) { daemon_query_state_for_bundle(active.compiler_exe, bundle) }
                 active.dehydrated = false
                 active.rehydrate_events += 1
             }
@@ -117,7 +117,7 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
     let cache = with (mem: workspace_arena) { flat_cas_new() }
     let shared_loads = if workspaces.is_empty() && bundle != "" { 1 } else { 0 }
     let shared_hits = if !workspaces.is_empty() && workspaces.index_get(0).shared_sysroot_key == bundle { 1 } else { 0 }
-    let query_state = with (mem: workspace_arena) { daemon_query_state_new(compiler) }
+    let query_state = with (mem: workspace_arena) { daemon_query_state_for_bundle(compiler, bundle) }
     let query_meta = query_state.qmeta.index_get(0)
     let ws = with (mem: workspace_arena) {
         WorkspaceDb {
@@ -192,6 +192,12 @@ fn shared_sysroot_register(bundle: String, compiler: String) {
 }
 
 pub fn daemon_query_state_new(compiler_exe: String) -> DaemonQueryState {
+    return daemon_query_state_for_bundle(compiler_exe, "")
+}
+
+// A workspace is keyed by bundle. Loading the default first would retain
+// providers and experimental flags that the requested bundle omits.
+fn daemon_query_state_for_bundle(compiler_exe: String, requested: String) -> DaemonQueryState {
     let db = QueryDb.with_config(daemon_query_config_from_env())
     let qmeta = DomainVec[DaemonQueryMeta].with_capacity(1)
     qmeta.push(DaemonQueryMeta {
@@ -202,7 +208,7 @@ pub fn daemon_query_state_new(compiler_exe: String) -> DaemonQueryState {
         query_checks_served: 0,
     })
     let state = DaemonQueryState { db: db, qmeta: qmeta }
-    let bundle = sysroot_find_existing_bundle(compiler_exe)
+    let bundle = if requested != "" { requested } else { sysroot_find_existing_bundle(compiler_exe) }
     shared_sysroot_register(bundle, compiler_exe)
     if bundle != "" {
         let _ = daemon_query_hydrate_sysroot(state, bundle)
@@ -832,7 +838,7 @@ pub fn daemon_query_check_standalone(compiler_exe: String, cwd: String, entry_pa
     let arena = ArenaMgr.unbounded()
     defer arena.destroy()
     return with (mem: arena) {
-        let state = daemon_query_state_new(compiler_exe)
+        let state = daemon_query_state_for_bundle(compiler_exe, sysroot_override)
         defer daemon_query_state_destroy(state)
         let resp = daemon_query_check_entry(arena, state, cwd, entry_path, sysroot_override, target)
         defer daemon_query_check_response_destroy(resp)
