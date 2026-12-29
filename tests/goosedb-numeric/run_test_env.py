@@ -25,13 +25,12 @@ def stage_std(root: Path) -> Path:
     std = root / "std"
     shutil.copytree(source_std_dir(), std, dirs_exist_ok=True)
     civil = std / "time/civil/civil.kova"
-    civil.write_text(
-        civil.read_text(encoding="utf-8").replace(
-            'let mut bytes: [RFC3339_MAX_LEN]u8 = [builtin.truncate[u8](0); 35]\n        let mut i = 0\n        while i < length {\n            bytes[i] = builtin.to[u8](text[i])',
-            'let mut bytes: [RFC3339_MAX_LEN]u8 = [builtin.truncate[u8](0); 35]\n        let tb = text.as_bytes()\n        let mut i = 0\n        while i < length {\n            bytes[i] = tb[i]',
-        ),
-        encoding="utf-8", newline="\n",
+    source = civil.read_text(encoding="utf-8").replace(
+        'let mut bytes: [RFC3339_MAX_LEN]u8 = [builtin.truncate[u8](0); 35]\n        let mut i = 0\n        while i < length {\n            bytes[i] = builtin.to[u8](text[i])',
+        'let mut bytes: [RFC3339_MAX_LEN]u8 = [builtin.truncate[u8](0); 35]\n        let tb = text.as_bytes()\n        let mut i = 0\n        while i < length {\n            bytes[i] = tb[i]',
     )
+    with civil.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(source)
     return std
 
 
