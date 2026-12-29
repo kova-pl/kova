@@ -1,0 +1,35 @@
+"""Keep all compiler outputs, caches and diagnostics outside the source tree."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+
+
+def read(path):
+    with path.open(encoding="utf-8", newline="\n") as stream:
+        return stream.read()
+
+
+def build(work, source, output, *flags):
+    compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
+    src = work / "probe.kova"
+    src.write_text(source, encoding="utf-8", newline="\n")
+    env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
+    cmd = [compiler, "build", *flags, "--global-cache-dir", work / "cache", src, "-o", output]
+    log = work / "build.log"
+    with log.open("wb") as stream:
+        result = subprocess.run(cmd, cwd=work, env=env, timeout=270,
+                                stdout=stream, stderr=subprocess.STDOUT)
+    if result.returncode:
+        raise AssertionError(f"{cmd} failed\n" + "\n".join(read(log).splitlines()[-80:]))
+
+
+def emit(source):
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / "probe.ll"
+        build(Path(tmp), source, output, "--backend=llvm", "--emit-llvm", "--verify-llvm")
+        return read(output)

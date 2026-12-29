@@ -1,0 +1,204 @@
+"""Symbolic execution of the small, unoptimized LLVM subset emitted for the probes.
+
+Unsupported instructions and incomplete exploration are errors. Each execution
+has private stack slots. i1 uses Bool, other integers use fixed-width BVs.
+"""
+
+from dataclasses import dataclass
+import operator
+import re
+
+import z3 as z
+
+from .numeric import ARITH, REL, UNSIGNED, bounds, widen
+
+
+class Counterexample(AssertionError):
+    def __init__(self, label, model):
+        self.model = model
+        super().__init__(f"{label}: {model}")
+
+
+def prove(label, violation):
+    solver = z.SolverFor("QF_BV")
+    solver.set(timeout=15000)
+    solver.add(z.simplify(violation))
+    result = solver.check()
+    if result == z.sat:
+        raise Counterexample(label, solver.model())
+    if result != z.unsat:
+        raise AssertionError(f"{label}: {solver.reason_unknown()}")
+
+
+def functions(ir):
+    return {name: (args, body) for name, args, body in re.findall(
+        r"^define .*?@kova_fn_(\w+)\((.*?)\).*? \{\n([\s\S]*?)^\}", ir, re.M)}
+
+
+def overflow_pair(op, a, b, signed):
+    w = a.size()
+    value = ARITH[op](a, b)
+    if op == "mul":
+        # The discarded limbs must be the extension of the low limb.
+        product = widen(a, signed, w) * widen(b, signed, w)
+        low = z.Extract(w - 1, 0, product)
+        return low, product != widen(low, signed, w)
+    if signed:
+        sign_change = (a < 0) != (value < 0)
+        same_sign = (a < 0) == (b < 0)
+        overflow = z.And(sign_change, same_sign if op == "add" else z.Not(same_sign))
+    else:
+        overflow = z.ULT(value, a) if op == "add" else z.ULT(a, b)
+    return value, overflow
+
+
+def intrinsic(inst, env):
+    m = re.fullmatch(r"call .* @llvm\.([su])(add|sub|mul)\.(sat|with\.overflow)\.i(\d+)"
+                     r"\(i\d+ (%\S+), i\d+ (%\S+)\)", inst)
+    if not m:
+        raise ValueError(inst)
+    sign, op, kind, width, left, right = m.groups()
+    a, b = env[left], env[right]
+    signed = sign == "s"
+    value, overflow = overflow_pair(op, a, b, signed)
+    if kind == "with.overflow":
+        return value, overflow
+    lo, hi = bounds(int(width), signed)
+    limit = z.If(a < 0, z.BitVecVal(lo, a.size()), z.BitVecVal(hi, a.size())) if signed else (
+        hi if op == "add" else lo)
+    return z.If(overflow, limit, value)
+
+
+def operand(token, ty, env):
+    if token.startswith("%"):
+        return env[token]
+    if token == "zeroinitializer":
+        return tuple(operand("0", t, env) for t in ty[2:-2].split(", "))
+    if token.startswith("{ "):
+        return tuple(typed(item, env) for item in token[2:-2].split(", "))
+    if ty == "i1":
+        return z.BoolVal({"true": True, "false": False, "0": False}[token])
+    return z.BitVecVal(int(token), int(ty[1:]))
+
+
+def typed(text, env):
+    ty, token = re.fullmatch(r"(\{ .*? \}|\S+) (.+)", text).groups()
+    return operand(token, ty, env)
+
+
+BINARY = {**ARITH, "ashr": operator.rshift, "shl": operator.lshift, "lshr": z.LShR,
+          "and": operator.and_, "or": operator.or_, "xor": operator.xor}
+
+
+def evaluate(inst, env, predecessor, path):
+    op, _, rest = inst.partition(" ")
+    if op == "call":
+        return intrinsic(inst, env)
+    if op == "load":
+        return env[rest.split(", ptr ")[1].split(",")[0]]
+    if op == "extractvalue":
+        arg, index = rest.rsplit(", ", 1)
+        return typed(arg, env)[int(index)]
+    if op == "insertvalue":
+        arg, item, index = rest.rsplit(", ", 2)
+        pair = list(typed(arg, env))
+        pair[int(index)] = typed(item, env)
+        return tuple(pair)
+    if op == "phi":
+        choices = {label: val for val, label in re.findall(r"\[ (\S+), %(\S+) \]", rest)}
+        return operand(choices[predecessor], rest.split()[0], env)
+    if op == "select":
+        return z.If(*(typed(arg, env) for arg in rest.split(", ")))
+    if op in ("trunc", "sext", "zext"):
+        arg, width = rest.split(" to i")
+        x = typed(arg, env)
+        if op == "trunc":
+            return z.Extract(int(width) - 1, 0, x)
+        return widen(x, op == "sext", int(width) - x.size())
+    if op == "icmp":
+        pred, rest = rest.split(" ", 1)
+        fn = (UNSIGNED if pred.startswith("u") else REL)[pred[-2:]]
+    else:
+        fn = BINARY[op]
+    ty, args = rest.split(" ", 1)
+    a, b = (operand(t, ty, env) for t in args.split(", "))
+    if op in ("shl", "lshr", "ashr"):
+        prove(inst, z.And(path, z.UGE(b, a.size())))
+    return fn(a, b)
+
+
+@dataclass
+class Exit:
+    path: z.BoolRef
+    value: object  # None denotes an explicit trap
+
+
+def execute(function, inputs):
+    args, body = function
+    env = dict(zip(re.findall(r"%[\w.]+", args), inputs, strict=True))
+    blocks = {}
+    for line in body.splitlines():
+        line = line.partition(";")[0].strip()
+        if line.endswith(":"):
+            block = blocks[line[:-1]] = []
+        elif line:
+            block.append(line)
+    pending = [("entry", None, z.BoolVal(True), env, 0)]
+    while pending:
+        label, pred, path, env, depth = pending.pop()
+        if depth > 64:
+            raise AssertionError(f"unresolved backedge at {label}")
+        for line in blocks[label]:
+            dst, _, inst = line.rpartition(" = ")
+            if inst.startswith(("alloca ", "call void @llvm.lifetime.", "call void @keel_trap_")):
+                continue
+            if inst.startswith("store "):
+                item, addr = inst[6:].split(", ptr ")
+                env[addr.split(",")[0]] = typed(item, env)
+            elif inst.startswith("br "):
+                targets = re.findall(r"label %([\w.]+)", inst)
+                paths = [path]
+                if inst.startswith("br i1 "):
+                    cond = typed(inst[3:].split(",")[0], env)
+                    paths = [z.simplify(z.And(path, p)) for p in (cond, z.Not(cond))]
+                for target, edge in zip(targets, paths, strict=True):
+                    if not z.is_false(edge):
+                        pending.append((target, label, edge, env.copy(), depth + 1))
+                break
+            elif inst.startswith("ret "):
+                yield Exit(path, typed(inst[4:], env))
+                break
+            elif inst == "unreachable":
+                if "@keel_trap_" not in blocks[label][-2]:
+                    raise ValueError("unexplained unreachable")
+                yield Exit(path, None)
+                break
+            else:
+                env[dst] = evaluate(inst, env, pred, path)
+        else:
+            raise ValueError(f"unterminated block {label}")
+
+
+def refine(function, probe):
+    name, _, inputs, expected, valid = probe
+    exits = list(execute(function, inputs))
+    prove(name + " coverage", z.Not(z.Or(*(e.path for e in exits))))
+    for e in exits:
+        if e.value is None:
+            wrong = valid
+        elif isinstance(expected, tuple):
+            tag, payload = expected
+            actual_tag, actual_payload = e.value
+            wrong = z.Or(tag != actual_tag, z.And(tag, payload != actual_payload))
+        else:
+            wrong = z.Or(z.Not(valid), e.value != expected)
+        violation = z.And(e.path, wrong)
+        if name.endswith(("_checked_mul", "_saturating_mul")):
+            # Prove the stronger lemma for an arbitrary double-width product.
+            # Substitute only the exact term (wrong operands/signs won't match).
+            x, y = inputs
+            w = x.size()
+            signed = name.startswith("i")
+            product = widen(x, signed, w) * widen(y, signed, w)
+            violation = z.substitute(violation, (product, z.BitVec("product", 2 * w)))
+        prove(name, violation)
