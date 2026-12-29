@@ -56,6 +56,17 @@ class Arch2Tests(unittest.TestCase):
         self.run_suite("metadata", "test_metadata", "test_rebind", "test_contradictions",
                        "test_missing_guard", "test_call_rebind")
 
+    def run_cleanup(self, name):
+        exe = self.work / (name + (".exe" if os.name == "nt" else ""))
+        self.command(
+            KOVA, "build", HERE / f"{name}.kova", "--backend=llvm", "--verify-llvm",
+            "-O0", "-o", exe, KOVA_CLEANUP_VERIFY="1",
+        )
+        self.command(exe)
+
+    def test_guarded_field_replace(self):
+        self.run_cleanup("field_replace")
+
     def run_multi_cgu(self, name):
         exe = self.work / (name + (".exe" if os.name == "nt" else ""))
         trace = self.command(
