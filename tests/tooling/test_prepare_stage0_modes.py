@@ -29,6 +29,11 @@ class BootstrapSourceModesTest(unittest.TestCase):
                      "std/hash/hash.kova", "std/hash/xxh3.kova"):
             self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
         self.assertIn("pub fn hash_with", (staged / "std/hash/hash.kova").read_text(encoding="utf-8"))
+        locks = Path("std/sync/locks.kova")
+        original = (ROOT / locks).read_text(encoding="utf-8")
+        self.assertIn("    init: send fn() -> T,", original)
+        self.assertEqual((staged / locks).read_text(encoding="utf-8"),
+                         original.replace("    init: send fn() -> T,", "    init: fn() -> T,"))
         keys = (staged / "std/collections/key.kova").read_text(encoding="utf-8")
         map_source = (staged / "std/collections/map.kova").read_text(encoding="utf-8")
         self.assertIn("impl[T: StableHashKey] PartialEq for StableKey[T]", keys)

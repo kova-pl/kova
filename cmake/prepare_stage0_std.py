@@ -405,6 +405,16 @@ def apply_seed_key_adapters(destination):
         if rel_path.is_file():
             rel_path.unlink()
 
+    # The 0.5.0 parser cannot spell Send on a stored callback. Keep the
+    # constructor's @callback_send check and adapt only the staged field.
+    locks = destination / "std/sync/locks.kova"
+    if locks.is_file():
+        source = locks.read_text(encoding="utf-8")
+        field = "    init: send fn() -> T,"
+        if source.count(field) != 1:
+            raise ValueError("expected one LazyLock initializer field")
+        locks.write_text(source.replace(field, "    init: fn() -> T,"), encoding="utf-8")
+
     # The pinned seed predates `send @no_suspend once fn(...)` qualifier order in std.task.
     tasks = destination / "std/task/task.kova"
     if tasks.is_file():
