@@ -1,6 +1,7 @@
 package kova_stage1
 
 import session_config.{CompileSessionConfig}
+import std.text.{replace_all}
 import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
 import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
@@ -92,7 +93,7 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: DomainVec[S
 
 fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
     if hpb_manifest_file(root) == "" { return Err("dependency has no package manifest: " + root) }
-    if hpb_os() != "windows" { return fetch_package_digest(root, git) }
+    if hpb_os() != "windows" && hpb_manifest_file(root) != "" { return fetch_package_digest(root, git) }
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency tree " + root) }
     defer fs.destroy()
     let files = DomainVec[String].new()
@@ -160,6 +161,18 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
     }
     if hpb_contains(state.visiting, root) { return Err("cyclic dependency at " + root) }
     let file = hpb_manifest_file(root)
+    if file == "" && dep.path != "" && script_extension_package(dep.package) {
+        if !hpb_is_dir(root) || dep.fingerprint != 0 || dep.version != "" {
+            return Err("invalid unversioned extension root " + root)
+        }
+        let mut extension = domain_manifest_new()
+        extension.name = dep.package
+        state.sources.push(DependencySource { root: root, alias: dep.alias, package: dep.package,
+            manifest: extension, importer: importer.name, requester: requester,
+            selection_metadata: "", candidate_identity: "", staging: "" })
+        state.options.push(fetch_options_json(dep.options))
+        return Ok(void)
+    }
     if file == "" { return Err("dependency has no mod.kova: " + root) }
     let workspace: Option[HpbWorkspace] = match state.workspace {
         Some(w) => match workspace_relative_path(w.root, root) {
@@ -278,11 +291,16 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     return Ok(void)
 }
 
+fn hpb_import_name(name: String) -> String {
+    if script_extension_package(name) { return replace_all(name, "/", ".") }
+    return name
+}
+
 fn hpb_import_root(src: DependencySource) -> Result[String, String] {
     let entry = hpb_resolve_entry(src.root, src.package, true)?
     if entry == "" {
         // Namespaces and native-only packages do not expose a root module.
-        if src.package == "x" || src.manifest.links_native != "" || hpb_is_file(host_path_join(src.root, "build.kova")) {
+        if script_extension_package(src.package) || src.manifest.links_native != "" || hpb_is_file(host_path_join(src.root, "build.kova")) {
             return Ok(src.root)
         }
         return Err("mod.kova: dependency `" + src.alias + "` has no entry at " + src.root +
@@ -336,11 +354,19 @@ pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, Dom
         defer dependency_sources_destroy(sources)
         hpb_load_dependencies(location.root, parsed, workspace, sources)?
         for src in sources {
+            // A declared SDK extension keeps its distribution identity.
+            // External trees use the same importer-scoped edges as other paths.
+            if script_extension_package(src.package) {
+                let standard = host_std_root()
+                if standard != "" && src.root == hpb_real(host_path_join(host_path_dirname(standard), src.package)) {
+                    continue
+                }
+            }
             let root = hpb_import_root(src)?
             let digest = hpb_dependency_digest(src.root, false)?
             let id = blake3_hex("kova.path.v1\n" + src.package + "\n" + digest)
             locked_roots.push(LockedDependency {
-                root: root, package: src.package, importer: src.importer, alias: src.alias,
+                root: root, package: hpb_import_name(src.package), importer: hpb_import_name(src.importer), alias: src.alias,
                 instance: id, version: src.manifest.version, source: "path:" + path_relative(owner, src.root),
                 digest: digest, revision: "", subdir: ""
             })

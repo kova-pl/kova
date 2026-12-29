@@ -701,6 +701,15 @@ fn script_named(e: ScriptEvaluator, name: String) -> i64 {
     let mut i = 0; while i < e.result.targets.len() { let t = e.result.targets.index_get(i); if t.name == name { return t.step }; i += 1 }
     let id = script_add_step(e, "aggregate", name, "", false); e.result.targets.push(ScriptTarget { name: name, step: id }); return id
 }
+pub fn script_extension_package(name: String) -> bool {
+    return name == "x" || build_text_starts(name, "x/")
+}
+
+fn script_add_package(step: ScriptStep, alias: String, package: String) {
+    script_entry(step.packages, alias, package)
+    if build_text_starts(package, "x/") { script_entry(step.packages, package, package) }
+}
+
 fn script_compile_kind(kind: String) -> bool { return kind == "exe" || kind == "lib" || kind == "test" || kind == "bench" }
 fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptValue, target: String,
     optimize: String, shared: bool, offset: i64) -> Result[i64, String] {
@@ -712,9 +721,9 @@ fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptVa
     let id = script_add_step(e, kind, "compile:" + kind + ":" + name, e.cache + "/" + kind + "/" + name + suffix, false)
     let mut step = e.result.steps.index_get(id); step.root = root.text; step.target = target; step.optimize = optimize; step.shared = shared
     e.result.steps.set(id, step); script_consume(e, id, root)
-    let mut i = 0; while i < e.manifest.deps.len() { let dep = e.manifest.deps.index_get(i); script_entry(step.packages, dep.alias, dep.package); i += 1 }
+    let mut i = 0; while i < e.manifest.deps.len() { let dep = e.manifest.deps.index_get(i); script_add_package(step, dep.alias, dep.package); i += 1 }
     if kind == "test" || kind == "bench" {
-        i = 0; while i < e.manifest.dev_deps.len() { let dep = e.manifest.dev_deps.index_get(i); script_entry(step.packages, dep.alias, dep.package); i += 1 }
+        i = 0; while i < e.manifest.dev_deps.len() { let dep = e.manifest.dev_deps.index_get(i); script_add_package(step, dep.alias, dep.package); i += 1 }
     }
     if e.state.index_get(4) == -1 && (kind == "exe" || kind == "lib") { e.state.set(4, id); e.state.set(5, id) }
     else if e.state.index_get(5) == -1 { e.state.set(5, id) }; return Ok(id)
@@ -834,7 +843,14 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
     }
     if (name == "dependency" || name == "build_dependency" || name == "dev_dependency") && args.len() == 1 && a.kind == "string" {
         let deps = if name == "dependency" { e.manifest.deps } else if name == "build_dependency" { e.manifest.build_deps } else { e.manifest.dev_deps }; let mut i = 0
-        while i < deps.len() { let dep = deps.index_get(i); if dep.alias == a.text { return Ok(script_value(e, "package", dep.package, 0)) }; i += 1 }
+        while i < deps.len() {
+            let dep = deps.index_get(i)
+            if dep.alias == a.text { return Ok(script_value(e, "package", dep.package, 0)) }
+            if build_text_starts(a.text, "x/") && (dep.package == "x" || dep.package == a.text) {
+                return Ok(script_value(e, "package", a.text, 0))
+            }
+            i += 1
+        }
         return Err(script_fail(e, n, "undeclared dependency `" + a.text + "`"))
     }
     return Err(script_fail(e, n, "invalid arguments to std.build." + name))
@@ -846,7 +862,7 @@ fn script_step_call(e: ScriptEvaluator, n: BuildScriptNode, id: i64, name: Strin
     if name == "emitted_bin" && compile && args.is_empty() { return Ok(script_value(e, "path", step.output, id)) }
     if name == "add_include_path" && compile && args.len() == 1 && a.kind == "path" { step.include_paths.push(a.text); script_consume(e, id, a); return Ok(script_void(e)) }
     if name == "add_dep" && compile && args.len() == 2 && a.kind == "string" && b.kind == "package" {
-        if !build_name_valid(a.text) || !build_name_valid(b.text) { return Err(script_fail(e, n, "invalid package dependency on build step")) }
+        if !build_name_valid(a.text) || (!build_name_valid(b.text) && !script_extension_package(b.text)) { return Err(script_fail(e, n, "invalid package dependency on build step")) }
         let previous = script_entry_index(step.packages, a.text)
         if previous >= 0 && step.packages.index_get(previous).value != b.text { return Err(script_fail(e, n, "conflicting package dependency on build step")) }
         script_entry(step.packages, a.text, b.text); return Ok(script_void(e))
