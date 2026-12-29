@@ -155,6 +155,17 @@ pub fn count() -> i64 {
         self.assertEqual([t["function"] for t in report["targets"]], ["count"])
         self.assertGreater(report["summary"]["goals_failed"], 0)
 
+    def test_standalone_main_ignores_broken_sibling_import(self):
+        target = self.write("identity.kova", """package main
+@ensures(res => res == x)
+pub fn identity(x: i64) -> i64 { return x }
+""")
+        self.write("unrelated.kova", """package main
+import std.missing_sibling_module.{broken}
+pub fn other() -> i64 { return broken() }
+""")
+        self.assert_proved(self.verify(target), "identity")
+
     def test_fn_selects_inductive_proof_and_replays_receipt(self):
         target = self.write("loops.kova", """package loops
 @requires(n >= 0 && n <= 10)
