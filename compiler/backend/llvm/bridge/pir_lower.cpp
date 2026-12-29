@@ -1665,6 +1665,10 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         llvm::Type* ty = types_.get_type(pl.type_id, err);
         if (!ty) return false;
         if (ty->isVoidTy()) { record_ssa({nullptr, pl.type_id, 0}); return true; }
+        if (auto* value = load_local_tag(pl, ty)) {
+            record_ssa({value, pl.type_id, 0});
+            return true;
+        }
         auto* ld = builder_.CreateAlignedLoad(ty, pl.ptr, llvm::Align(pl.align));
         attach_nonnull_if_ref(ld, pl.type_id);
         if (fctx.stack_slots.count(pl.ptr)) attach_stack_md(ld, pl.ptr);

@@ -1,4 +1,3 @@
-# verify_cmd: cmake -S . -B build-t3 && cmake --build build-t3 --target kova && ctest --test-dir build-t3 --no-tests=error -R '^kova_llvm_probestack_loopmd$' --output-on-failure && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && git diff --check
 # Several test fixtures use the native SDK's C++ compiler.
 if(NOT CMAKE_CXX_COMPILER_LOADED)
     return()
@@ -455,6 +454,7 @@ foreach(_suite IN ITEMS
     lsp_batch_multiline_and_pruning
     pir_scc_e0912_and_sema_json
     llvm_ffi_abi_boundaries
+    llvm_range_nsw_assume
     llvm_zero_ll_bootstrap
     kov1794_const_match
     kov2035_numeric_typing

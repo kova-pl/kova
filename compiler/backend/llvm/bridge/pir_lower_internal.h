@@ -489,6 +489,7 @@ private:
     bool emit_arena_alloc(FnCtx& fctx, llvm::Value* mgr_ptr, llvm::Value* size_i64,
                           uint64_t align, llvm::Value*& out_ptr);
     bool emit_string_as_cstr(FnCtx& fctx, const PirVal& str_val, llvm::Value*& out_ptr, std::string& err);
+    llvm::Value* load_local_tag(const PirPlace& pl, llvm::Type* ty);
     bool emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std::string& err);
     bool emit_match(FnCtx& fctx, const cbpir::CbpirInst& ins, bool is_expr, PirVal& out, std::string& err);
 
