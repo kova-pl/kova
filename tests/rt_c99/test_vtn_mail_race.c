@@ -27,11 +27,14 @@ typedef struct {
 static void publish(void* arg) {
     producer_t* producer = arg;
     race_t* race = producer->race;
-    while (!atomic_load(&race->start)) {}
+    while (!atomic_load(&race->start)) keel_wait_spin_yield();
     for (unsigned i = 0; i < ROUNDS; ++i) {
         slot_t* slot = &producer->ring[i % race->slots];
         unsigned generation = i / race->slots;
-        while (atomic_load_explicit(&slot->retired, memory_order_acquire) != generation) {}
+        /* At 32 producers most rings can be full simultaneously. Give
+         * consumers CPU time while this producer has no reusable node. */
+        while (atomic_load_explicit(&slot->retired, memory_order_acquire) != generation)
+            keel_wait_spin_yield();
         slot->task.run.next_ready = generation + 1;
         kova_sched_mail_push(race->worker, KEEL_MAIL_STEALABLE, &slot->task);
     }
@@ -39,12 +42,13 @@ static void publish(void* arg) {
 
 static void consume(void* arg) {
     race_t* race = arg;
-    while (!atomic_load(&race->start)) {}
+    while (!atomic_load(&race->start)) keel_wait_spin_yield();
     while (atomic_load(&race->finished) < race->producers * ROUNDS) {
         if (kova_sched_active_worker() != race->worker)
             CHECK(!kova_sched_mail_try_pop(race->worker, KEEL_MAIL_PINNED));
         keel_sl_task_layout_t* tasks[4];
         size_t n = kova_sched_mail_drain(race->worker, KEEL_MAIL_STEALABLE, tasks, 4);
+        if (!n) keel_wait_spin_yield();
         for (size_t i = 0; i < n; ++i) {
             slot_t* slot = (slot_t*)tasks[i];
             CHECK(!atomic_load(&slot->task.mail_next));
