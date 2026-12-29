@@ -161,7 +161,7 @@ class Verification(unittest.TestCase):
             declarations.append(match.group())
         with tempfile.TemporaryDirectory(dir=HERE) as tmp:
             path = Path(tmp) / "helpers.kova"
-            path.write_text("\n\n".join(declarations) + "\n", encoding="utf-8")
+            path.write_text("\n\n".join(declarations) + "\n", encoding="utf-8", newline="\n")
             self.verify(path, list(helpers))
 
 
