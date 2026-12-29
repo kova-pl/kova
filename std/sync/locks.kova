@@ -487,28 +487,29 @@ impl[T] OnceLock[T] {
         return None
     }
 
+    fn visit_ready[R](self, visit: fn(T) -> R) -> R {
+        return self.state.slot.cell.read[R](|current| {
+            let Some(value) = current else { while true { assert_msg(false, "once payload missing") } }
+            return visit(value)
+        })
+    }
+
+    // Called with the slot locked and the ready flag rechecked.
+    fn publish(self, move value: T) -> void {
+        self.state.slot.cell.set(Some(move value))
+        atomic_store_i64(builtin.lossy_to[usize](self.state.ready.address), 1, .Release)
+    }
+
     /// Borrow an initialized payload, including unique values, via the
     /// lock-free Acquire fast path once initialized (acquiring the gate only
     /// on first initialization). Neither callback may reenter the same lock.
     @callback_send(init, visit)
     pub fn with_or_init[R](self, init: fn() -> T, visit: fn(T) -> R) -> R {
-        let slot = self.state.slot
-        if self.is_ready() {
-            return slot.cell.read[R](|current| {
-                let Some(value) = current else { while true { assert_msg(false, "once payload missing") } }
-                return visit(value)
-            })
-        }
-        let guard = slot.lock()
+        if self.is_ready() { return self.visit_ready[R](visit) }
+        let guard = self.state.slot.lock()
         defer guard.drop()
-        if !slot.cell.read[bool](|current| { current.is_some() }) {
-            slot.cell.set(Some(init()))
-            atomic_store_i64(builtin.lossy_to[usize](self.state.ready.address), 1, .Release)
-        }
-        return slot.cell.read[R](|current| {
-            let Some(value) = current else { while true { assert_msg(false, "once payload missing under lock") } }
-            return visit(value)
-        })
+        if !self.is_ready() { self.publish(init()) }
+        return self.visit_ready[R](visit)
     }
 }
 
@@ -523,8 +524,7 @@ impl[T: Copy] OnceLock[T] {
         defer guard.drop()
         if let Some(value) = slot.cell.get() { return value }
         let value = init()
-        slot.cell.set(Some(value))
-        atomic_store_i64(builtin.lossy_to[usize](self.state.ready.address), 1, .Release)
+        self.publish(value)
         return value
     }
 
@@ -538,8 +538,7 @@ impl[T: Copy] OnceLock[T] {
         defer guard.drop()
         if let Some(value) = slot.cell.get() { return Ok(value) }
         let value = init()?
-        slot.cell.set(Some(value))
-        atomic_store_i64(builtin.lossy_to[usize](self.state.ready.address), 1, .Release)
+        self.publish(value)
         return Ok(value)
     }
 }
@@ -550,7 +549,7 @@ impl[T: Copy] OnceLock[T] {
 @unique
 pub struct LazyLock[T] {
     once: OnceLock[T],
-    init: send fn() -> T,
+    init: fn() -> T,
 }
 
 impl[T] LazyLock[T] {
@@ -567,14 +566,18 @@ impl[T] LazyLock[T] {
 
     @callback_send(visit)
     pub fn with_value[R](self, visit: fn(T) -> R) -> R {
-        return self.once.with_or_init[R](self.init, visit)
+        if self.once.is_ready() { return self.once.visit_ready[R](visit) }
+        let guard = self.once.state.slot.lock()
+        defer guard.drop()
+        if !self.once.is_ready() { self.once.publish((self.init)()) }
+        return self.once.visit_ready[R](visit)
     }
 
     pub fn destroy(move self) { self.drop() }
 }
 
 impl[T: Copy] LazyLock[T] {
-    pub fn force(self) -> T { return self.once.get_or_init(self.init) }
+    pub fn force(self) -> T { return self.with_value[T](|value| { value }) }
 }
 
 impl[T] Drop for LazyLock[T] {
