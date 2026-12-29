@@ -35,12 +35,12 @@ def native_backends(system, machine):
 
 def vectors():
     # Use the specification column, never the old observed (+0 != -0) result.
-    cases = json.loads((BASE / "inventory.json").read_text())["cases"]["floats"]
-    ops = re.findall(r"println\(left (\S+) right\)", (BASE / "floats.kova").read_text())
+    cases = json.loads((BASE / "inventory.json").read_text(encoding="utf-8"))["cases"]["floats"]
+    ops = re.findall(r"println\(left (\S+) right\)", (BASE / "floats.kova").read_text(encoding="utf-8"))
     assert ops == ["==", "!=", "<", "<=", ">", ">="]
     assert [case.split()[1] for case, _, _ in cases] == ops * 2
     flags = [int(spec == "true") for _, spec, _ in cases]
-    src = (HERE / "dispatch.kova").read_text()
+    src = (HERE / "dispatch.kova").read_text(encoding="utf-8")
     src += """
 const N: f64 = 0.0 / 0.0
 @export("runtime")
@@ -124,7 +124,7 @@ def main(exe, mode):
 
         def run(*args, error=None):
             p = subprocess.run(args, cwd=root, env=env, capture_output=True,
-                               text=True, timeout=180)
+                               text=True, encoding="utf-8", timeout=180)
             log = p.stdout + p.stderr
             if error:
                 assert p.returncode == 1 and "E0202" in log and error in log, log
@@ -134,7 +134,7 @@ def main(exe, mode):
 
         code, expected = vectors()
         if mode == "check":
-            src.write_text(code + "fn main() {}\n")
+            src.write_text(code + "fn main() {}\n", encoding="utf-8", newline="\n")
             _, log = run(exe, "check", src, "--emit-cbpir=test.pir", "--opt=0")
             if os.environ.get("KOV2062_TRACE_CTFE"):
                 trace = re.findall(r"^CTFE dispatch (.*)$", log, re.M)
@@ -142,14 +142,14 @@ def main(exe, mode):
                 print("PASS const dispatch", trace)
             check_pir(root / "test.pir")
             # Reuse the non-const methods from the KOV-2056 provider.
-            provider = (TESTS / "kov2056/provider/user.kova").read_text()
+            provider = (TESTS / "kov2056/provider/user.kova").read_text(encoding="utf-8")
             prefix = provider.replace("package provider", "package main")
             for op in ("==", "!=", "<", "<=", ">", ">="):
                 expr = f"User {{ id: 2, label: 7 }} {op} User {{ id: 2, label: 8 }}"
                 trait = "PartialEq.eq" if op in ("==", "!=") else "PartialOrd.partial_cmp"
-                src.write_text(prefix + f"const BAD: bool = {expr}\nfn main() {{}}\n")
+                src.write_text(prefix + f"const BAD: bool = {expr}\nfn main() {{}}\n", encoding="utf-8", newline="\n")
                 run(exe, "check", src, error="const initializer cannot call non-const " + trait)
-                src.write_text(prefix + f"const fn bad() -> bool {{ return {expr} }}\nfn main() {{}}\n")
+                src.write_text(prefix + f"const fn bad() -> bool {{ return {expr} }}\nfn main() {{}}\n", encoding="utf-8", newline="\n")
                 run(exe, "check", src, error="const fn cannot call a non-const function")
             src.write_text("""package main
 import std.cmp.{PartialEq, PartialOrd, Ordering}
@@ -166,7 +166,7 @@ impl PartialOrd for Rank {
 }
 const BAD: bool = Rank { id: 2 } < Rank { id: 1 }
 fn main() {}
-""")
+""", encoding="utf-8", newline="\n")
             run(exe, "check", src, error="const evaluation does not support PartialOrd.partial_cmp")
             print("PASS HIR/CBPIR and const diagnostics")
             return
@@ -176,7 +176,7 @@ fn main() {}
             assert actual == expected, (label, actual, expected)
             print("PASS", label, actual)
 
-        src.write_text(code + native_main())
+        src.write_text(code + native_main(), encoding="utf-8", newline="\n")
         binary = root / ("dispatch.exe" if os.name == "nt" else "dispatch")
         for backend, opt in native_backends(platform.system(), platform.machine()):
             _, log = run(exe, "build", src, "--backend=" + backend, f"--opt={opt}", "-o", binary)
@@ -188,7 +188,7 @@ fn main() {}
                 assert emitted in allowed, log
             verify(f"{backend} O{opt}", run(binary)[0])
 
-        src.write_text(code + "fn main() {}\n")
+        src.write_text(code + "fn main() {}\n", encoding="utf-8", newline="\n")
         wasm = root / "dispatch.wasm"
         try:
             run(exe, "build", src, TARGET, "--backend=llvm", "--opt=0", "-o", wasm)

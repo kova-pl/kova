@@ -308,6 +308,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "package plain_zero\n"
                 "pub fn add(a: i64, b: i64) -> i64 { return a + b }\n",
                 encoding="utf-8",
+                newline="\n",
             )
             h, j, a = self.assert_verify_surfaces(
                 ["--emit-only", str(plain)],
@@ -344,6 +345,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "@ensures(res => res == n + 1)\n"
                 "pub fn generic_inc[T](_tag: T, n: i64) -> i64 { return n + 1 }\n",
                 encoding="utf-8",
+                newline="\n",
             )
             h_g, j_g, a_g = self.assert_verify_surfaces(
                 ["--emit-only", str(gen)],
@@ -413,6 +415,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "@ensures(res => res == n + 1)\n"
                 "pub fn uninst_gen[T](_tag: T, n: i64) -> i64 { return n + 1 }\n",
                 encoding="utf-8",
+                newline="\n",
             )
             h_g, j_g, a_g = self.assert_verify_surfaces(
                 ["--solver", self.z3, str(p_gen)],
@@ -445,6 +448,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "@ensures(res => res > builtin.size_of[i64]())\n"
                 "pub fn unsup_fn() -> i64 { return 16 }\n",
                 encoding="utf-8",
+                newline="\n",
             )
             h_u, j_u, a_u = self.assert_verify_surfaces(
                 ["--solver", self.z3, str(p_unsup)],
@@ -492,6 +496,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "    return p1 * p2\n"
                 "}\n",
                 encoding="utf-8",
+                newline="\n",
             )
             # A wall-clock deadline can expire on different goals in each run.
             # Keep the live deadline check, then compare receipts with a fixed
@@ -591,6 +596,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "    }\n"
                 "}\n",
                 encoding="utf-8",
+                newline="\n",
             )
             expected_token = "sim-v1:71:902:12,7,0,165.12,7,0,165.12,7,0,165.12,7,0,165"
             sim_human = self.run_kova(["test", "--sim", "--seed=1", str(sim_test)], cwd=sim_test.parent)
@@ -641,6 +647,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "    }\n"
                 "}\n",
                 encoding="utf-8",
+                newline="\n",
             )
             expected_prop_token = "prop-v1:99:0:99.100,0."
             prop_agent = self.run_kova(["test", "--format=agent", str(prop_test)], cwd=prop_test.parent)
@@ -685,7 +692,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 tdir = Path(tmp)
                 dep = tdir / "dep_mod.kova"
-                dep.write_text("package dep_mod\npub const OFFSET: i64 = 1\n", encoding="utf-8")
+                dep.write_text("package dep_mod\npub const OFFSET: i64 = 1\n", encoding="utf-8", newline="\n")
                 tgt = tdir / "tgt_mod.kova"
                 tgt.write_text(
                     "package tgt_mod\n"
@@ -694,6 +701,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                     "@ensures(res => res == x + OFFSET)\n"
                     "pub fn bump(x: i64) -> i64 { return x + OFFSET }\n",
                     encoding="utf-8",
+                    newline="\n",
                 )
                 receipt = tdir / "bump.receipt.json"
                 r_emit = self.run_kova([
@@ -730,7 +738,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                     self.assertIn(tok, hc.stdout)
 
                 # Dependency drift (target untouched!) -> STALE (exit 11) across CLI/JSON/Agent
-                dep.write_text("package dep_mod\npub const OFFSET: i64 = 2\n", encoding="utf-8")
+                dep.write_text("package dep_mod\npub const OFFSET: i64 = 2\n", encoding="utf-8", newline="\n")
                 hd, jd, ad = self.assert_verify_surfaces(
                     ["--solver", self.z3, "--check-receipt", str(receipt), str(tgt)],
                     expected_verdict=vspec["verdict"],
@@ -923,6 +931,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                     'echo "fatal solver segfault simulation" >&2\n'
                     "exit 1\n",
                     encoding="utf-8",
+                    newline="\n",
                 )
                 fake_solver.chmod(fake_solver.stat().st_mode | stat.S_IXUSR)
                 h2, j2, a2 = self.assert_verify_surfaces(
@@ -997,6 +1006,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "    assert(sim.run_until_idle() >= 0)\n"
                 "}\n",
                 encoding="utf-8",
+                newline="\n",
             )
             sh = self.run_kova(["test", "--sim", "--seed=42", str(sim_ok)], cwd=sim_ok.parent)
             sj = self.run_kova(["test", "--sim", "--seed=42", "--json", str(sim_ok)], cwd=sim_ok.parent)
@@ -1055,6 +1065,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "    return x\n"
                 "}\n",
                 encoding="utf-8",
+                newline="\n",
             )
             self.assert_verify_surfaces(
                 ["--solver", self.z3, str(tp_file)],
@@ -1072,6 +1083,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 "@ensures(res => res > builtin.size_of[i64]())\n"
                 "pub fn unsup_only() -> i64 { return 16 }\n",
                 encoding="utf-8",
+                newline="\n",
             )
             self.assert_verify_surfaces(
                 ["--solver", self.z3, str(unk_file)],
@@ -1093,7 +1105,7 @@ class TestSharedEvidenceInterop(unittest.TestCase):
                 forged.pop("framework_model", None)
                 forged["receipt_digest"] = compute_verify_receipt_digest(forged)
                 fpath = tdir / f"forged_{bad_enum}.receipt.json"
-                fpath.write_text(json.dumps(forged), encoding="utf-8")
+                fpath.write_text(json.dumps(forged), encoding="utf-8", newline="\n")
                 with self.subTest(forged_enum=bad_enum):
                     _, jf, af = self.assert_verify_surfaces(
                         ["--solver", self.z3, "--fn", "clamp_i32", "--check-receipt", str(fpath), str(self.proved_file)],
