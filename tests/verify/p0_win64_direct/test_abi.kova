@@ -8,7 +8,7 @@ import stage1.direct_x86_64.win64_body.{win64_lower}
 import stage1.direct_x86_64.x64_abi.{X64ArgLoc, x64_assign_call_plan, x64_assign_call_plan_with_env}
 import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_AGGREGATE, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST,
-    CBPIR_OP_EQ, CBPIR_OP_INVOKE, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_TY_BOOL, CBPIR_TY_BYTES,
+    CBPIR_OP_EQ, CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_TY_BOOL, CBPIR_TY_BYTES,
     CBPIR_TYF_C_ABI, CBPIR_TY_F32, CBPIR_TY_FNPTR, CBPIR_TY_I64, CBPIR_TY_STRING, CBPIR_TY_STRUCT,
     CBPIR_TY_VOID, CbpirBlock, CbpirField,
     CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
@@ -216,6 +216,46 @@ fn win64_c_text_invoke() -> Result[void, String] {
     assert_msg(contains(unit.text, [0xf3, 0x0f, 0x10, 0x94, 0x24]), "f32 must follow two pointers in XMM2")
     assert_msg(contains(unit.text, [0x41, 0xff, 0xd2]), "missing indirect call through R10")
     return Ok(void)
+}
+
+@test("Win64 FN_ADDR defers a Kova String callback to LLVM for an extern C thunk")
+fn win64_c_text_fn_addr() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let none = pool.intern_type("void", primitive(CBPIR_TY_VOID))?
+    let text = pool.intern_type("String", primitive(CBPIR_TY_STRING))?
+    let mut ty = primitive(CBPIR_TY_FNPTR)
+    ty.flags = CBPIR_TYF_C_ABI
+    ty.first = none
+    ty.extra_start = pool.push_extra(text)?
+    ty.extra_len = 1
+    let callback = pool.intern_type("extern C fn(String) -> void", ty)?
+
+    pool.fields.push(CbpirField { name_sym: pool.intern_sym("s")?, type_id: text, align: 0, flags: 0 })
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, CBPIR_NONE, 0))
+    add_fn(pool, "take_text", none, 0, 1, 0, 1)?
+
+    // Returning the pointer must trigger fallback even without an INVOKE.
+    pool.insts.push(inst(CBPIR_OP_FN_ADDR, 0, callback, 0, pool.intern_sym("take_text")?))
+    pool.insts.push(inst(CBPIR_OP_RETURN, CBPIR_NONE, none, 0, 0))
+    add_fn(pool, "get_callback", callback, 0, 0, 1, 2)?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    win64_lower(cur, unit, DirectLowerOptions {
+        target: DirectTarget.WindowsX86_64, source_name: "fn_addr.kova",
+        emit_entry: false, export_only: false, shard_fns: None
+    }, true) catch err {
+        if let DirectError.Fallback(reason) = err {
+            assert_msg(str_starts_with_ascii(reason, "Win64 C callback"), reason)
+            return Ok(void)
+        }
+        return Err(err.message())
+    }
+    return Err("expected LLVM fallback for the Kova String callback")
 }
 
 @test("Win64 defers a three-i64 Kova aggregate to LLVM on both sides of a CGU boundary")
