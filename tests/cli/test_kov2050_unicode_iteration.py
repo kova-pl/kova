@@ -47,7 +47,7 @@ fn main() -> i64 { return 0 }
                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
             )
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        self.assertIn("[E0712] cannot return a borrowed slice from `cluster`", run.stderr)
+        self.assertIn("[E0712]: cannot return a borrowed slice from `cluster`", run.stderr)
 
     def test_decode_traversals(self):
         samples = {"short": "aé😀b", "long_cluster": "e" + "\u0301" * 384 + "xyz"}
