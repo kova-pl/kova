@@ -1,4 +1,4 @@
-//! Pure-Kova SMT-LIB2 BitVector & Array Emitter (`QF_BV` / `QF_ABV`).
+//! Pure-Kova SMT-LIB2 BitVector & Array Emitter (`QF_BV` / `QF_ABV` / `AUFBV`).
 //!
 //! Emits exact two's-complement bitvector arithmetic, overflow/division/shift/bounds
 //! safety predicates, width casts, and deterministic `.smt2` scripts directly from
@@ -598,18 +598,24 @@ pub fn smt_saturating_mul(a: String, b: String, bits: i64, signed: bool) -> Stri
     return smt_ite(ok, raw, clamped)
 }
 
-pub fn smt_forall_bv64_range(qvar: String, lo: String, hi: String, signed: bool, body: String) -> String {
-    let ge = if signed { "bvsge" } else { "bvuge" }
+pub fn smt_bv64_range_guard(qvar: String, lo: String, hi: String, signed: bool) -> String {
+    let le = if signed { "bvsle" } else { "bvule" }
     let lt = if signed { "bvslt" } else { "bvult" }
-    let in_range = smt_and("(" + ge + " " + qvar + " " + lo + ")", "(" + lt + " " + qvar + " " + hi + ")")
-    return "(forall ((" + qvar + " (_ BitVec 64))) (=> " + in_range + " " + body + "))"
+    return smt_and("(" + le + " " + lo + " " + qvar + ")", "(" + lt + " " + qvar + " " + hi + ")")
+}
+
+pub fn smt_quantify_bv64(qvar: String, guard: String, body: String, universal: bool) -> String {
+    let binder = "((" + qvar + " (_ BitVec 64))) "
+    if universal { return "(forall " + binder + "(=> " + guard + " " + body + "))" }
+    return "(exists " + binder + "(and " + guard + " " + body + "))"
+}
+
+pub fn smt_forall_bv64_range(qvar: String, lo: String, hi: String, signed: bool, body: String) -> String {
+    return smt_quantify_bv64(qvar, smt_bv64_range_guard(qvar, lo, hi, signed), body, true)
 }
 
 pub fn smt_exists_bv64_range(qvar: String, lo: String, hi: String, signed: bool, body: String) -> String {
-    let ge = if signed { "bvsge" } else { "bvuge" }
-    let lt = if signed { "bvslt" } else { "bvult" }
-    let in_range = smt_and("(" + ge + " " + qvar + " " + lo + ")", "(" + lt + " " + qvar + " " + hi + ")")
-    return "(exists ((" + qvar + " (_ BitVec 64))) (and " + in_range + " " + body + "))"
+    return smt_quantify_bv64(qvar, smt_bv64_range_guard(qvar, lo, hi, signed), body, false)
 }
 
 // ── SMT-LIB2 Script Builder & Parameter Metadata ──────────────────────────────
@@ -632,10 +638,18 @@ pub struct SmtDecl {
     pub sort: String,
 }
 
+struct SmtProduct {
+    lhs: String,
+    rhs: String,
+    bits: i64,
+    signed: bool,
+}
+
 pub struct SmtScript {
+    products: DomainVec[SmtProduct],
+    max_quotients: DomainVec[String],
     pub uses_arrays: bool,
     pub uses_ext_arrays: bool,
-    pub uses_quantifiers: bool,
     pub rlimit: i64,
     pub comments: DomainVec[String],
     pub decls: DomainVec[SmtDecl],
@@ -646,9 +660,10 @@ pub struct SmtScript {
 impl SmtScript {
     pub fn new() -> SmtScript {
         return SmtScript {
+            products: DomainVec[SmtProduct].with_capacity(4),
+            max_quotients: DomainVec[String].with_capacity(2),
             uses_arrays: false,
             uses_ext_arrays: false,
-            uses_quantifiers: false,
             rlimit: 0,
             comments: DomainVec[String].with_capacity(8),
             decls: DomainVec[SmtDecl].with_capacity(32),
@@ -658,10 +673,57 @@ impl SmtScript {
     }
 
     pub fn destroy(self) -> void {
+        self.products.destroy()
+        self.max_quotients.destroy()
         self.comments.destroy()
         self.decls.destroy()
         self.asserts.destroy()
         self.params.destroy()
+    }
+
+    // Instantiate only ground BV identities, never facts about which path
+    // was taken. Matching earlier terms merely limits the cost of the hints.
+    pub fn note_product(self, lhs: String, rhs: String, bits: i64, signed: bool, safe: String) -> void {
+        self.products.push(SmtProduct { lhs: lhs, rhs: rhs, bits: bits, signed: signed })
+        if self.max_quotients.len() == 0 { return }
+        // For a >= 0 and b > 0, a <= floor(MAX / b) implies a*b fits.
+        // Keep the original double-width overflow VC even with this lemma.
+        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
+        let div_op = if signed { "bvsdiv" } else { "bvudiv" }
+        let le = if signed { "bvsle" } else { "bvule" }
+        let gt = if signed { "bvsgt" } else { "bvugt" }
+        let zero = smt_zero(bits)
+        for j in 0..2 {
+            let a = if j == 0 { lhs } else { rhs }
+            let b = if j == 0 { rhs } else { lhs }
+            let limit = "(" + div_op + " " + max_val + " " + b + ")"
+            for k in 0..self.max_quotients.len() {
+                if self.max_quotients.index_get(k) != limit { continue }
+                let positive = "(" + gt + " " + b + " " + zero + ")"
+                let nonneg = if signed { "(bvsge " + a + " " + zero + ")" } else { "true" }
+                let bound = "(" + le + " " + a + " " + limit + ")"
+                self.add_assert(smt_implies(smt_and(positive, smt_and(nonneg, bound)), safe))
+                break
+            }
+        }
+    }
+
+    pub fn note_division(self, num: String, den: String, bits: i64, signed: bool, quotient: String) -> void {
+        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
+        if num == max_val { self.max_quotients.push(quotient) }
+        for k in 0..self.products.len() {
+            let p = self.products.index_get(k)
+            if p.bits != bits || p.signed != signed || (den != p.rhs && den != p.lhs) { continue }
+            let factor = if den == p.rhs { p.lhs } else { p.rhs }
+            // A positive divisor and an exact product give a representable,
+            // integral quotient, so truncation toward zero changes nothing.
+            let gt = if signed { "bvsgt" } else { "bvugt" }
+            let positive = "(" + gt + " " + den + " " + smt_zero(bits) + ")"
+            let exact = smt_no_overflow_mul(p.lhs, p.rhs, bits, signed)
+            let matches = "(= " + num + " (bvmul " + p.lhs + " " + p.rhs + "))"
+            self.add_assert(smt_implies(smt_and(positive, smt_and(exact, matches)),
+                "(= " + quotient + " " + factor + ")"))
+        }
     }
 
     pub fn add_comment(self, line: String) -> void {
@@ -749,7 +811,9 @@ impl SmtScript {
             }
             i += 1
         }
-        let mut needs_quant = self.uses_quantifiers || contains(goal_expr, "(forall ") || contains(goal_expr, "(exists ")
+        // Only the goal and its assertion prefix affect this VC. Later
+        // quantifiers must not switch earlier safety checks out of QF logic.
+        let mut needs_quant = contains(goal_expr, "(forall ") || contains(goal_expr, "(exists ")
         let limit = if assert_limit < 0 || assert_limit > self.asserts.len() { self.asserts.len() } else { assert_limit }
         if !needs_quant {
             i = 0
@@ -762,9 +826,14 @@ impl SmtScript {
                 i += 1
             }
         }
-        let logic = if self.uses_ext_arrays || needs_quant { "ALL" } else if needs_abv { "QF_ABV" } else { "QF_BV" }
+        let logic = if self.uses_ext_arrays { "ALL" } else if needs_quant { "AUFBV" } else if needs_abv { "QF_ABV" } else { "QF_BV" }
         out = out + "(set-logic " + logic + ")\n"
         out = out + "(set-option :produce-models true)\n"
+        // For quantified arrays, let Z3 instantiate the prefix invariant
+        // even when its selects occur under branch and SSA guards.
+        if logic == "AUFBV" && needs_abv {
+            out = out + "(set-option :smt.relevancy 0)\n"
+        }
         if self.rlimit > 0 {
             out = out + "(set-option :rlimit " + fmt_i64(self.rlimit) + ")\n"
         }

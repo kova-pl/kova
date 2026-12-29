@@ -42,6 +42,7 @@ import stage1.verify.smt_emit.{
     SmtParamInfo, SmtScript, SmtType,
     smt_and, smt_array_map_and, smt_array_map_not, smt_array_map_or,
     smt_array_sort, smt_bv_from_lit, smt_bv_i64, smt_bv_u64,
+    smt_bv64_range_guard, smt_quantify_bv64,
     smt_cast_bv, smt_const_array, smt_conversion_fits, smt_safe_rem, smt_default_scalar, smt_exists_bv64_range,
     smt_forall_bv64_range, smt_implies, smt_ite,
     smt_no_overflow_add, smt_no_overflow_mul, smt_no_overflow_neg,
@@ -971,11 +972,31 @@ fn declare_symbolic_value(mut ctx: VerifyCtx, st: SymState, base_name: String,
     return (sym_void(), ctx.fail_unsupported("unsupported symbolic type `" + ty.type_name + "`"))
 }
 
+// A symbolic tag requires the payload of every possible non-void variant.
+fn missing_variant_payload(hir: TypedHir, st: SymState, val: SymVal) -> bool {
+    if !val.ty.is_option && !val.ty.is_result { return false }
+    let row = hir.pool.type_row(smt_unwrap_ref(hir, val.hir_tid))
+    let tag = st.get(val.prefix + ".tag") ?? { sym_bool(val.expr) }
+    if tag.expr != "false" && row.first != HIR_TID_VOID {
+        let Some(payload) = st.get(val.prefix + ".val") else { return true }
+        if payload.ty.is_void { return true }
+    }
+    if val.ty.is_result && tag.expr != "true" && row.second != HIR_TID_VOID {
+        let Some(err) = st.get(val.prefix + ".err") else { return true }
+        if err.ty.is_void { return true }
+    }
+    return false
+}
+
 fn merge_sym_val(mut ctx: VerifyCtx, cond: String, a: SymVal, b: SymVal,
                  st_a: SymState, st_b: SymState, dst_st: SymState,
                  dst_prefix: String) -> (SymVal, VerifyCtx) {
     if a.ty.is_void && b.ty.is_void { return (sym_void(), ctx) }
     if a.ty.is_struct || a.ty.is_tuple || a.ty.is_option || a.ty.is_result || a.ty.is_ghost_map || a.ty.is_payload_enum || a.ty.is_maybe_uninit {
+        // A one-sided field copy is valid only when the other variant lacks that field.
+        if missing_variant_payload(ctx.hir, st_a, a) || missing_variant_payload(ctx.hir, st_b, b) {
+            return (sym_void(), ctx.fail_unsupported("missing variant payload at merge"))
+        }
         let mut pfx = dst_prefix
         if pfx == "" {
             let (fnm, n0) = ctx.fresh_name("agg_phi")
@@ -1016,7 +1037,7 @@ fn merge_sym_val(mut ctx: VerifyCtx, cond: String, a: SymVal, b: SymVal,
         }
         if a.ty.is_option || a.ty.is_result {
             let te = smt_ite(cond, a.expr, b.expr)
-            let (ts, nc) = ctx.bind_ssa("phi_tag", "Bool", te)
+            let (ts, nc) = if te == "true" || te == "false" { (te, ctx) } else { ctx.bind_ssa("phi_tag", "Bool", te) }
             ctx = nc
             dst_st.set(pfx + ".tag", sym_bool(ts))
             return (SymVal { expr: ts, len_expr: "", prefix: pfx, ty: a.ty, hir_tid: a.hir_tid }, ctx)
@@ -1616,6 +1637,10 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
     if op == V_TOK_STAR {
         if !ctx.suppress_wd_vcs {
             let safe = smt_no_overflow_mul(lv.expr, rhs_aligned, bits, signed)
+            // Never export a bound variable to a script-level assertion.
+            if ctx.quant_binders.len() == 0 {
+                ctx.script.note_product(lv.expr, rhs_aligned, bits, signed, safe)
+            }
             if ctx.in_contract_eval {
                 ctx.add_vc("wd_overflow_mul", "well_definedness", "contract well-definedness: integer multiplication overflow check", span, smt_implies(active, safe))
             } else {
@@ -1636,7 +1661,11 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             st.abort_unless(safe, ctx.in_ghost_eval)
         }
         let sop = if signed { "bvsdiv" } else { "bvudiv" }
-        return (sym_scalar("(" + sop + " " + lv.expr + " " + rhs_aligned + ")", rty, res_tid), ctx)
+        let quotient = "(" + sop + " " + lv.expr + " " + rhs_aligned + ")"
+        if ctx.quant_binders.len() == 0 {
+            ctx.script.note_division(lv.expr, rhs_aligned, bits, signed, quotient)
+        }
+        return (sym_scalar(quotient, rty, res_tid), ctx)
     }
     if op == V_TOK_PERCENT {
         if !ctx.suppress_wd_vcs {
@@ -2530,7 +2559,6 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             }
             ctx.script.uses_arrays = true
             ctx.script.uses_ext_arrays = true
-            ctx.script.uses_quantifiers = true
             let (qvar, n4) = ctx.fresh_name("qk")
             ctx = n4
             let body = "(select " + sv.expr + " " + qvar + ")"
@@ -2562,7 +2590,6 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             }
             ctx.script.uses_arrays = true
             ctx.script.uses_ext_arrays = true
-            ctx.script.uses_quantifiers = true
             let (qvar, n5) = ctx.fresh_name("qk")
             ctx = n5
             let val_cmp = if mname == "axiom_forall_map_range_ge" {
@@ -2671,7 +2698,7 @@ fn eval_std_contract_call(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32, e:
         let pred_e = ctx.hir.exprs.index_get(hir_i64(pred_eid))
         let (q_var, n3) = ctx.fresh_name("q_i")
         ctx = n3
-        let range_guard = "(and (bvsle " + lo64 + " " + q_var + ") (bvslt " + q_var + " " + hi64 + "))"
+        let range_guard = smt_bv64_range_guard(q_var, lo64, hi64, true)
 
         if pred_e.kind == HIR_EXPR_CLOSURE {
             if pred_e.data3 == HIR_NONE || hir_i64(pred_e.data3) >= ctx.hir.funcs.len() {
@@ -2694,17 +2721,13 @@ fn eval_std_contract_call(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32, e:
             let mut q_st = st.clone_state()
             defer q_st.destroy()
             q_st.set(local_key(param_lid), sym_scalar(q_var, smt_type_bv(64, true, "i64"), HIR_TID_I64))
-            q_st.path_cond = smt_and(st.path_cond, range_guard)
+            q_st.path_cond = smt_and(st.active(), range_guard)
             ctx.quant_binders.push(q_var)
             let (body_v, n4) = eval_expr(ctx, mut q_st, pred_e.data1)
             ctx = n4
             let _ = ctx.quant_binders.pop()
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
-            ctx.script.uses_quantifiers = true
-            if mname == "forall_range" {
-                return (true, sym_bool("(forall ((" + q_var + " (_ BitVec 64))) (=> " + range_guard + " " + body_v.expr + "))"), ctx)
-            }
-            return (true, sym_bool("(exists ((" + q_var + " (_ BitVec 64))) (and " + range_guard + " " + body_v.expr + "))"), ctx)
+            return (true, sym_bool(smt_quantify_bv64(q_var, range_guard, body_v.expr, mname == "forall_range")), ctx)
         }
 
         if pred_e.kind == HIR_EXPR_FN_REF && pred_e.data0 != HIR_NONE && hir_i64(pred_e.data0) < ctx.hir.funcs.len() {
@@ -2720,7 +2743,7 @@ fn eval_std_contract_call(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32, e:
             let pm = ctx.hir.params.index_get(hir_i64(pf.param_start))
             let mut q_st = SymState.new()
             q_st.set(local_key(pm.local_id), sym_scalar(q_var, smt_type_bv(64, true, "i64"), HIR_TID_I64))
-            q_st.path_cond = smt_and(st.path_cond, range_guard)
+            q_st.path_cond = smt_and(st.active(), range_guard)
             let saved_self = ctx.has_self_override
             let saved_res = ctx.has_param_result
             let saved_entry = ctx.has_entry_state
@@ -2796,11 +2819,7 @@ fn eval_std_contract_call(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32, e:
                     final_b = sym_bool(smt_ite(end_st.returned, end_st.ret_val.expr, bval.expr))
                 }
             }
-            ctx.script.uses_quantifiers = true
-            if mname == "forall_range" {
-                return (true, sym_bool("(forall ((" + q_var + " (_ BitVec 64))) (=> " + range_guard + " " + final_b.expr + "))"), ctx)
-            }
-            return (true, sym_bool("(exists ((" + q_var + " (_ BitVec 64))) (and " + range_guard + " " + final_b.expr + "))"), ctx)
+            return (true, sym_bool(smt_quantify_bv64(q_var, range_guard, final_b.expr, mname == "forall_range")), ctx)
         }
 
         return (true, sym_void(), ctx.fail_unsupported(mname + " predicate must be a pure closure or pure function reference (dynamic callbacks unsupported)"))
@@ -3294,9 +3313,8 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, callee_id: u32,
         if end_st.returned == "true" || bval.ty.is_void {
             final_val = end_st.ret_val
         } else if end_st.returned != "false" {
-            let (mv, nm) = merge_sym_val(ctx, end_st.returned, end_st.ret_val, bval, end_st, end_st, caller_st, "")
-            ctx = nm
-            final_val = mv
+            // The fresh merge prefix and its fields already belong to the caller.
+            return merge_sym_val(ctx, end_st.returned, end_st.ret_val, bval, end_st, end_st, caller_st, "")
         }
     }
     if final_val.prefix != "" {
@@ -3673,6 +3691,9 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let (rv, n1) = eval_expr(ctx, mut st, e.data0)
         ctx = n1
         if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if missing_variant_payload(ctx.hir, st, rv) {
+            return (sym_void(), ctx.fail_unsupported("missing Result payload in catch"))
+        }
         let tag_v = st.get(rv.prefix + ".tag") ?? { sym_bool(rv.expr) }
         let ok_val = st.get(rv.prefix + ".val") ?? { sym_void() }
         let mut fb_st = st.clone_state()
@@ -3696,7 +3717,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let res_ty = smt_type_from_hir(ctx.hir, e.type_id)
         let mut out_val = sym_void()
         if !res_ty.is_void {
-            if tag_v.expr == "false" || ok_val.ty.is_void {
+            if tag_v.expr == "false" {
                 out_val = fb_val
                 if out_val.prefix != "" {
                     copy_aggregate_fields_between(merged, out_val.prefix, fb_st, out_val.prefix)
@@ -3720,6 +3741,9 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let (ov, n1) = eval_expr(ctx, mut st, e.data0)
         ctx = n1
         if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if missing_variant_payload(ctx.hir, st, ov) {
+            return (sym_void(), ctx.fail_unsupported("missing Option payload in ??"))
+        }
         let tag_v = st.get(ov.prefix + ".tag") ?? { sym_bool(ov.expr) }
         let some_val = st.get(ov.prefix + ".val") ?? { sym_void() }
         let mut fb_st = st.clone_state()
@@ -3733,7 +3757,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let res_ty = smt_type_from_hir(ctx.hir, e.type_id)
         let mut out_val = sym_void()
         if !res_ty.is_void {
-            if tag_v.expr == "false" || some_val.ty.is_void {
+            if tag_v.expr == "false" {
                 out_val = fb_val
                 if out_val.prefix != "" {
                     copy_aggregate_fields_between(merged, out_val.prefix, fb_st, out_val.prefix)
@@ -3965,61 +3989,70 @@ fn push_unique_local(out: DomainVec[u32], lid: u32) -> void {
     out.push(lid)
 }
 
-fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, out: DomainVec[u32], depth: i64) -> void {
-    if depth > 64 || expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return }
+struct ModifiedLocals {
+    ids: DomainVec[u32],
+    complete: bool,
+}
+
+fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, mut out: ModifiedLocals, depth: i64) -> void {
+    if !out.complete || expr_id == HIR_NONE { return }
+    if depth > 64 || hir_i64(expr_id) >= hir.exprs.len() {
+        out.complete = false
+        return
+    }
     let ex = hir.exprs.index_get(hir_i64(expr_id))
     if ex.kind == HIR_EXPR_IF {
-        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
-        collect_modified_locals_block_rec(hir, ex.data1, out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
+        collect_modified_locals_block(hir, ex.data1, mut out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_BLOCK || ex.kind == HIR_EXPR_WITH || ex.kind == HIR_EXPR_UNSAFE || ex.kind == HIR_EXPR_GHOST {
-        collect_modified_locals_block_rec(hir, ex.data0, out, depth + 1)
+        collect_modified_locals_block(hir, ex.data0, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_MATCH {
-        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
         let astart = hir_i64(ex.data1)
         let alen = hir_i64(ex.data2)
         let mut ai: i64 = 0
         while ai < alen {
             let guard_id = hir.extra_u32.index_get(astart + ai * 3 + 1)
             let body_eid = hir.extra_u32.index_get(astart + ai * 3 + 2)
-            collect_modified_locals_expr(hir, guard_id, out, depth + 1)
-            collect_modified_locals_expr(hir, body_eid, out, depth + 1)
+            collect_modified_locals_expr(hir, guard_id, mut out, depth + 1)
+            collect_modified_locals_expr(hir, body_eid, mut out, depth + 1)
             ai += 1
         }
         return
     }
     if ex.kind == HIR_EXPR_ORELSE || ex.kind == HIR_EXPR_CATCH || ex.kind == HIR_EXPR_INDEX {
-        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_BINARY {
-        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
-        collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_UNARY {
-        collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_ENUM_CTOR {
         if ex.data2 > 1 {
             let mut ai: i64 = 0
             while ai < hir_i64(ex.data2) {
-                collect_modified_locals_expr(hir, hir.extra_u32.index_get(hir_i64(ex.data1) + ai), out, depth + 1)
+                collect_modified_locals_expr(hir, hir.extra_u32.index_get(hir_i64(ex.data1) + ai), mut out, depth + 1)
                 ai += 1
             }
         } else {
-            collect_modified_locals_expr(hir, ex.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, ex.data1, mut out, depth + 1)
         }
         return
     }
     if ex.kind == HIR_EXPR_CAST || ex.kind == HIR_EXPR_FIELD {
-        collect_modified_locals_expr(hir, ex.data0, out, depth + 1)
+        collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
         return
     }
     if ex.kind == HIR_EXPR_CALL || ex.kind == HIR_EXPR_METHOD_CALL || ex.kind == HIR_EXPR_STRUCT_LIT {
@@ -4037,13 +4070,15 @@ fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, out: DomainVec[u32]
                     d += 1
                 }
                 if target.kind == HIR_EXPR_LOCAL {
-                    push_unique_local(out, target.data0)
+                    push_unique_local(out.ids, target.data0)
+                } else if target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX {
+                    out.complete = false
                 }
             }
         }
         let mut ai: i64 = 0
         while ai < alen {
-            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
             ai += 1
         }
         return
@@ -4053,34 +4088,38 @@ fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, out: DomainVec[u32]
         let alen = hir_i64(ex.data1)
         let mut ai: i64 = 0
         while ai < alen {
-            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+            collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
             ai += 1
         }
         return
     }
     if ex.kind == HIR_EXPR_ARRAY_LIT {
         if (ex.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
-            collect_modified_locals_expr(hir, ex.data2, out, depth + 1)
+            collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1)
         } else {
             let astart = hir_i64(ex.data0)
             let alen = hir_i64(ex.data1)
             let mut ai: i64 = 0
             while ai < alen {
-                collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), out, depth + 1)
+                collect_modified_locals_expr(hir, hir.extra_u32.index_get(astart + ai), mut out, depth + 1)
                 ai += 1
             }
         }
     }
 }
 
-fn collect_modified_locals_block_rec(hir: TypedHir, blk_id: u32, out: DomainVec[u32], depth: i64) -> void {
-    if depth > 64 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return }
+fn collect_modified_locals_block(hir: TypedHir, blk_id: u32, mut out: ModifiedLocals, depth: i64) -> void {
+    if !out.complete || blk_id == HIR_NONE { return }
+    if depth > 64 || hir_i64(blk_id) >= hir.blocks.len() {
+        out.complete = false
+        return
+    }
     let blk = hir.blocks.index_get(hir_i64(blk_id))
     let mut si: i64 = 0
     while si < hir_i64(blk.stmt_len) {
         let sid = hir.extra_u32.index_get(hir_i64(blk.stmt_start) + si)
         si += 1
-        if hir_i64(sid) >= hir.stmts.len() { continue }
+        if hir_i64(sid) >= hir.stmts.len() { out.complete = false; return }
         let st = hir.stmts.index_get(hir_i64(sid))
         if st.kind == HIR_STMT_ASSIGN {
             if st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() {
@@ -4092,33 +4131,31 @@ fn collect_modified_locals_block_rec(hir: TypedHir, blk_id: u32, out: DomainVec[
                     d += 1
                 }
                 if target.kind == HIR_EXPR_LOCAL {
-                    push_unique_local(out, target.data0)
+                    push_unique_local(out.ids, target.data0)
+                } else if target.kind == HIR_EXPR_FIELD || target.kind == HIR_EXPR_INDEX {
+                    out.complete = false
                 }
             }
-            collect_modified_locals_expr(hir, st.data1, out, depth + 1)
-            collect_modified_locals_expr(hir, st.data2, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data1, mut out, depth + 1)
+            collect_modified_locals_expr(hir, st.data2, mut out, depth + 1)
         } else if st.kind == HIR_STMT_LET {
-            collect_modified_locals_expr(hir, st.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data1, mut out, depth + 1)
             if st.data3 != HIR_NONE {
-                collect_modified_locals_block_rec(hir, st.data3, out, depth + 1)
+                collect_modified_locals_block(hir, st.data3, mut out, depth + 1)
             }
         } else if st.kind == HIR_STMT_WHILE {
-            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
-            collect_modified_locals_block_rec(hir, st.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
+            collect_modified_locals_block(hir, st.data1, mut out, depth + 1)
         } else if st.kind == HIR_STMT_FOR {
-            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
-            collect_modified_locals_expr(hir, st.data2, out, depth + 1)
-            push_unique_local(out, st.data3)
-            collect_modified_locals_block_rec(hir, st.data1, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
+            collect_modified_locals_expr(hir, st.data2, mut out, depth + 1)
+            push_unique_local(out.ids, st.data3)
+            collect_modified_locals_block(hir, st.data1, mut out, depth + 1)
         } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN {
-            collect_modified_locals_expr(hir, st.data0, out, depth + 1)
+            collect_modified_locals_expr(hir, st.data0, mut out, depth + 1)
         }
     }
-    collect_modified_locals_expr(hir, blk.tail_expr, out, depth + 1)
-}
-
-fn collect_modified_locals_block(hir: TypedHir, blk_id: u32, out: DomainVec[u32]) -> void {
-    collect_modified_locals_block_rec(hir, blk_id, out, 0)
+    collect_modified_locals_expr(hir, blk.tail_expr, mut out, depth + 1)
 }
 
 fn compound_assign_binop(op: i64) -> i64 {
@@ -4225,16 +4262,26 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         ctx.add_vc("loop_invariant_base", "loop_invariant_base",
             "loop invariant must hold on loop entry", s.span, smt_implies(active, inv_base))
 
-        let mod_locals = DomainVec[u32].with_capacity(8)
-        defer mod_locals.destroy()
-        collect_modified_locals_expr(ctx.hir, s.data0, mod_locals, 0)
-        collect_modified_locals_block(ctx.hir, s.data1, mod_locals)
+        let mut writes = ModifiedLocals { ids: DomainVec[u32].with_capacity(8), complete: true }
+        defer writes.ids.destroy()
+        collect_modified_locals_expr(ctx.hir, s.data0, mut writes, 0)
+        collect_modified_locals_block(ctx.hir, s.data1, mut writes, 0)
+        if !writes.complete {
+            // A partial write set could rule out reachable returns. Havoc every bound local.
+            writes.ids.clear()
+            let mut li: i64 = 0
+            while li < ctx.hir.locals.len() {
+                let lid = builtin.truncate[u32](li)
+                if st.get(local_key(lid)).is_some() { writes.ids.push(lid) }
+                li += 1
+            }
+        }
 
         // Inductive step: havoc modified locals, assume invariant && guard, run body, prove invariant'.
         let mut step_st = st.clone_state()
         let mut mi: i64 = 0
-        while mi < mod_locals.len() {
-            let lid = mod_locals.index_get(mi)
+        while mi < writes.ids.len() {
+            let lid = writes.ids.index_get(mi)
             mi += 1
             let loc = ctx.hir.locals.index_get(hir_i64(lid))
             let lname = ctx.hir.pool.sym_text(loc.name_sym)
@@ -4244,15 +4291,16 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         }
         let (inv_pre, n1) = eval_loop_invariants_conj(ctx, mut step_st, inv_indices, true)
         ctx = n1
+        // Evaluate the guard once at an arbitrary invariant-satisfying head.
+        // Guard safety obligations also need the invariant as a hypothesis.
+        step_st.path_cond = smt_and(active, inv_pre)
         let (cond_pre, n2) = eval_expr(ctx, mut step_st, s.data0)
         ctx = n2
         if ctx.unsupported != "" { step_st.destroy(); return (st, ctx) }
-        let step_path = smt_and(active, smt_and(inv_pre, cond_pre.expr))
+        let head = step_st.clone_state()
+        defer head.destroy()
+        let step_path = smt_and(step_st.active(), cond_pre.expr)
         step_st.path_cond = step_path
-        step_st.returned = "false"
-        step_st.broken = "false"
-        step_st.continued = "false"
-        step_st.aborted = "false"
 
         // Optional `@decreases(...)` termination measure on inductive `while` loops.
         let cur_fn_id = if ctx.call_stack.len() > 0 {
@@ -4304,12 +4352,10 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         let (_bv, mut body_end, n3) = eval_block(ctx, step_st, s.data1)
         ctx = n3
         if ctx.unsupported != "" { body_end.destroy(); return (st, ctx) }
-        if body_end.returned != "false" || body_end.broken != "false" {
-            body_end.destroy()
-            return (st, ctx.fail_unsupported("early `return` or `break` inside an inductive `@loop_invariant` while loop is not supported"))
-        }
-        let step_live = smt_and(step_path, smt_not(body_end.aborted))
+        // Both fallthrough and continue take the back edge. Return, break
+        // and trap paths have no preservation or decrease obligation.
         body_end.continued = "false"
+        let step_live = body_end.active()
         let (inv_post, n4) = eval_loop_invariants_conj(ctx, mut body_end, inv_indices, false)
         ctx = n4
         ctx.add_vc("loop_invariant_step", "loop_invariant_step",
@@ -4337,26 +4383,27 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
                 smt_implies(step_live, "(bvslt " + mev_post.smt_expr + " " + ldec_pre_smt + ")"),
             )
         }
-        body_end.destroy()
 
-        // Post-loop state: havoc modified locals, assume invariant && !cond.
-        mi = 0
-        while mi < mod_locals.len() {
-            let lid = mod_locals.index_get(mi)
-            mi += 1
-            let loc = ctx.hir.locals.index_get(hir_i64(lid))
-            let lname = ctx.hir.pool.sym_text(loc.name_sym)
-            let (_hv, nh) = declare_symbolic_value(ctx, st, "post_" + lname, local_key(lid), loc.type_id, false, lname, 0)
-            ctx = nh
-            if ctx.unsupported != "" { return (st, ctx) }
-        }
-        let (inv_exit, n5) = eval_loop_invariants_conj(ctx, mut st, inv_indices, true)
+        // Only constrain subsequent VCs. A final iteration either skips
+        // the body or exits from it. Preserve returned values/flags for the
+        // function's ordinary @ensures checks, consuming only this loop's break.
+        let exits_body = smt_or(body_end.returned, smt_or(body_end.broken, body_end.aborted))
+        let exit_head = smt_or(smt_not(cond_pre.expr), smt_or(head.aborted, exits_body))
+        ctx.script.add_assert(smt_implies(active, smt_and(inv_pre, exit_head)))
+        body_end.broken = "false"
+        let (exited, n5) = merge_states(ctx, step_path, body_end, head, st.path_cond)
+        body_end.destroy()
         ctx = n5
-        let (cond_exit, n6) = eval_expr(ctx, mut st, s.data0)
-        ctx = n6
-        if ctx.unsupported != "" { return (st, ctx) }
-        ctx.script.add_assert(smt_implies(active, smt_and(inv_exit, smt_not(cond_exit.expr))))
-        return (st, ctx)
+        // Preserve paths that bypassed the loop, including earlier returns
+        // and control flow belonging to an enclosing loop.
+        if active == "true" {
+            st.destroy()
+            return (exited, ctx)
+        }
+        let (joined, n6) = merge_states(ctx, active, exited, st, st.path_cond)
+        exited.destroy()
+        st.destroy()
+        return (joined, n6)
     }
 
     // Bounded unrolling mode (explicitly labeled as bounded — never claims unbounded proof!).
