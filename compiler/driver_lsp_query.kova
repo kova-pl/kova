@@ -170,6 +170,9 @@ pub struct LspQueryEngine {
     pub db: QueryDb,
     file_streams: DomainVec[LspFileStreamSlot],
     file_metas: DomainVec[LspFileMetaSlot],
+    // Rejected overlays have no file ID. Disk failures are retried on demand.
+    open_errors: DomainMap[String, String],
+    import_errors: DomainMap[String, String],
     graph_dirty: DomainVec[bool], // 1-element mutable flag box
     diag_sync_dirty: DomainVec[bool], // 1-element mutable flag box: cleared only after full diagnostic broadcast
     last_metrics_box: DomainVec[LspQueryMetrics], // 1-element mutable box
@@ -189,11 +192,13 @@ impl LspQueryEngine {
             db: QueryDb.new(),
             file_streams: DomainVec[LspFileStreamSlot].with_capacity(16),
             file_metas: DomainVec[LspFileMetaSlot].with_capacity(16),
+            open_errors: DomainMap[String, String].new(),
+            import_errors: DomainMap[String, String].new(),
             graph_dirty: dirty,
             diag_sync_dirty: diag_dirty,
             last_metrics_box: mbox,
             pkg_in_cycle: DomainVec[bool].with_capacity(16),
-            pkg_cycle_msg: DomainVec[String].with_capacity(16),
+            pkg_cycle_msg: DomainVec[String].with_capacity(16)
         }
     }
 
@@ -214,6 +219,8 @@ impl LspQueryEngine {
         }
         self.file_streams.destroy()
         self.file_metas.destroy()
+        self.open_errors.destroy()
+        self.import_errors.destroy()
         self.graph_dirty.destroy()
         self.diag_sync_dirty.destroy()
         self.last_metrics_box.destroy()
@@ -402,7 +409,11 @@ impl LspQueryEngine {
     pub fn did_open(self, path: String, uri: String, version: i64, text: String) -> void {
         if str_eq(path, "") { return }
         let had = self.db.file_by_path.contains(path)
-        let fid = self.db.try_register_file(path, text, 0, -1) catch { return }
+        let fid = self.db.try_register_file(path, text, 0, -1) catch msg {
+            let _old = self.open_errors.insert(path, msg)
+            return
+        }
+        let _prior = self.open_errors.remove(path)
         let idx = qdb_i64(fid)
         let was_active = idx < self.file_metas.len() && self.file_metas.index_get(idx).active
         self.ensure_slot_capacity(fid, path, uri, version, true)
@@ -458,6 +469,7 @@ impl LspQueryEngine {
     }
 
     pub fn did_close(self, path: String) -> void {
+        let _prior = self.open_errors.remove(path)
         if str_eq(path, "") { return }
         let Some(fid) = self.db.file_by_path.get(path) else { return }
         let idx = qdb_i64(fid)
@@ -488,6 +500,7 @@ impl LspQueryEngine {
 
     pub fn sync_overlays(self, paths: DomainVec[String], uris: DomainVec[String],
                          versions: DomainVec[i64], texts: DomainVec[String]) -> void {
+        self.open_errors.clear()
         let present = DomainMap[String, bool].with_capacity(paths.len() + 4)
         defer present.destroy()
         let mut i: i64 = 0
@@ -543,7 +556,7 @@ impl LspQueryEngine {
         return st
     }
 
-    fn try_load_disk_import(self, from_path: String, imp_name: String) -> Option[u32] {
+    fn try_load_disk_import(self, from_path: String, imp_name: String) -> Result[Option[u32], String] {
         let dir = host_path_dirname(from_path)
         let rel = lspq_dotted_to_relpath(imp_name)
         let leaf = lspq_last_segment(imp_name)
@@ -556,19 +569,20 @@ impl LspQueryEngine {
             let cand = candidates[i]
             if lspq_disk_file_exists(cand) {
                 let text = unsafe { keel_read_file(cand) }
-                let fid = self.db.try_register_file(cand, text, 0, -1) catch { return None }
+                let fid = self.db.try_register_file(cand, text, 0, -1)?
                 self.ensure_slot_capacity(fid, cand, "", 0, false)
                 let _hc = self.refresh_file_header(fid, cand, text)
-                return Some(fid)
+                return Ok(Some(fid))
             }
             i += 1
         }
-        return None
+        return Ok(None)
     }
 
     fn ensure_package_graph(self) -> void {
         if !self.is_graph_dirty() { return }
 
+        self.import_errors.clear()
         // Step 1: Collect active files and lazily discover any local disk imports
         let mut fi: i64 = 0
         while fi < self.file_metas.len() {
@@ -579,7 +593,10 @@ impl LspQueryEngine {
             while ii < fmeta.imports.len() {
                 let imp = fmeta.imports.index_get(ii)
                 if !lspq_is_external_or_stdlib_import(imp) && !self.has_active_pkg_or_stem(imp) {
-                    let _loaded = self.try_load_disk_import(fpath, imp)
+                    let _loaded = self.try_load_disk_import(fpath, imp) catch msg {
+                        let _prev = self.import_errors.insert(fmt_i64(fi) + ":" + imp, msg)
+                        None
+                    }
                 }
                 ii += 1
             }
@@ -909,21 +926,26 @@ impl LspQueryEngine {
     }
 
     fn ensure_file_ready(self, path: String) -> Option[(u32, u32)] {
-        if str_eq(path, "") { return None }
+        return self.try_ensure_file_ready(path) catch { return None }
+    }
+
+    fn try_ensure_file_ready(self, path: String) -> Result[Option[(u32, u32)], String] {
+        if let Some(msg) = self.open_errors.get(path) { return Err(msg) }
+        if str_eq(path, "") { return Ok(None) }
         if !self.db.file_by_path.contains(path) {
-            if !lspq_disk_file_exists(path) { return None }
+            if !lspq_disk_file_exists(path) { return Ok(None) }
             let disk = unsafe { keel_read_file(path) }
-            let fid = self.db.try_register_file(path, disk, 0, -1) catch { return None }
+            let fid = self.db.try_register_file(path, disk, 0, -1)?
             self.ensure_slot_capacity(fid, path, "", 0, false)
             let _hc = self.refresh_file_header(fid, path, disk)
             self.set_graph_dirty(true)
         }
         self.ensure_package_graph()
-        let Some(fid) = self.db.file_by_path.get(path) else { return None }
+        let Some(fid) = self.db.file_by_path.get(path) else { return Ok(None) }
         let idx = qdb_i64(fid)
-        if idx < 0 || idx >= self.file_metas.len() { return None }
+        if idx < 0 || idx >= self.file_metas.len() { return Ok(None) }
         let fmeta = self.file_metas.index_get(idx)
-        if !fmeta.active || fmeta.pkg_id == QDB_NONE { return None }
+        if !fmeta.active || fmeta.pkg_id == QDB_NONE { return Ok(None) }
         if !self.is_pkg_in_cycle(fmeta.pkg_id) {
             let _ok = self.db.query_pkg_hir(fmeta.pkg_id)
             if self.db.pkg_hirs.index_get(qdb_i64(fmeta.pkg_id)).meta.verified_at != self.db.revision() {
@@ -932,7 +954,7 @@ impl LspQueryEngine {
         } else {
             let _ad = self.db.query_file_ast(fid)
         }
-        return Some((fid, fmeta.pkg_id))
+        return Ok(Some((fid, fmeta.pkg_id)))
     }
 
     // Verify all active workspace packages incrementally via QueryDb Red-Green cutoff!
@@ -1397,7 +1419,10 @@ pub fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_i
                     ni += 1
                 }
             }
-            let msg = "cannot resolve imported module `" + missing + "`"
+            let msg = match engine.import_errors.get(fmt_i64(fidx) + ":" + missing) {
+                Some(reason) => "cannot load imported module `" + missing + "`: " + reason,
+                None => "cannot resolve imported module `" + missing + "`",
+            }
             let key = "E0151:" + fmt_i64(off) + ":" + msg
             if !seen.contains(key) {
                 let _old = seen.insert(key, true)
@@ -1544,7 +1569,19 @@ pub fn lsp_query_diagnostics(engine: LspQueryEngine, path: String) -> DomainVec[
     let out = DomainVec[LspQueryDiag].with_capacity(8)
     let t0 = unsafe { keel_monotonic_now_ns() }
     let before = engine.db.stats()
-    let Some((fid, pkg_id)) = engine.ensure_file_ready(path) else { return out }
+    let ready = engine.try_ensure_file_ready(path) catch msg {
+        out.push(LspQueryDiag {
+            file: path,
+            code: "file-limit",
+            severity: 1,
+            message: msg,
+            offset: 0,
+            length: 0,
+            is_syntax: false
+        })
+        return out
+    }
+    let Some((fid, pkg_id)) = ready else { return out }
     let (syn_cnt, sem_cnt) = lspq_collect_file_diagnostics(engine, fid, pkg_id, out)
     let after = engine.db.stats()
     let elapsed = unsafe { keel_monotonic_now_ns() } - t0
