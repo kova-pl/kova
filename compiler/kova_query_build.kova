@@ -1572,6 +1572,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         i += 1
     }
 
+    let initial_pkg_count = db.pkgs.len()
     let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
     let alias_to_pid = DomainMap[String, u32].with_capacity(discovered.len() + 8); defer alias_to_pid.destroy()
     let alias_ambig = DomainMap[String, bool].with_capacity(8); defer alias_ambig.destroy()
@@ -1582,7 +1583,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     while i < discovered.len() {
         let dp = discovered.index_get(order.index_get(i))
         qscan_sort_u32_vec(dp.file_ids)
-        let pid = db.register_package(dp.pkg_name, dp.file_ids, empty_deps)
+        let pid = db.pkg_by_name.get(dp.pkg_name) ?? { db.register_package(dp.pkg_name, dp.file_ids, empty_deps) }
         if !vec_contains_u32(user_pkg_ids, pid) { user_pkg_ids.push(pid) }
         scan_register_leaf_alias(dp.pkg_name, pid, alias_to_pid, alias_ambig)
         i += 1
@@ -1611,7 +1612,12 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             }
         }
         qscan_sort_u32_vec(dep_pids)
-        let _ = db.register_package(dp.pkg_name, dp.file_ids, dep_pids)
+        if qdb_i64(my_pid) >= initial_pkg_count {
+            db.set_package_deps_for_scan(my_pid, dep_pids)
+        } else {
+            // A rescan must invalidate consumers when files or imports change.
+            let _ = db.register_package(dp.pkg_name, dp.file_ids, dep_pids)
+        }
         dep_pids.destroy()
         i += 1
     }
