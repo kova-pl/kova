@@ -180,8 +180,10 @@ class Kov1796SyncHofAndAbiTests(unittest.TestCase):
             '}\n'
             'fn main() -> i32 {\n'
             '    let b = Big { a: [10, 0, 0, 0, 0, 0, 0, 0, 30] }\n'
-            '    assert_eq(hof_direct(sync_fn, b), 140)\n'
-            '    assert_eq(hof_helper(sync_fn, b), 140)\n'
+            '    let mut direct: fn(Big) -> i64 = sync_fn\n'
+            '    assert_eq(hof_direct(mut direct, b), 140)\n'
+            '    let mut helper: fn(Big) -> i64 = sync_fn\n'
+            '    assert_eq(hof_helper(mut helper, b), 140)\n'
             '    return 0\n'
             '}\n',
             encoding="utf-8",
