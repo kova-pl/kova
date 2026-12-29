@@ -29,7 +29,7 @@ import stage1.abi_flags.{
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
 }
-import stage1.verify.termination.{HIR_CONTRACT_DECREASES, HIR_CONTRACT_LOOP_DECREASES}
+import stage1.verify.termination.{HIR_CONTRACT_DECREASES, HIR_CONTRACT_LOOP_DECREASES, hir_fn_is_recursive}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
@@ -4528,12 +4528,102 @@ fn check_struct_field_defaults(asts: DomainVec[AstArena], hir: TypedHir, ctx: Hi
     }
 }
 
+// Register the complete set before checking any contract or body so that
+// forward references have the same erasure and call rules as earlier ones.
+fn register_logical_functions(asts: DomainVec[AstArena], hir: TypedHir, ctx: HirResolveContext) -> void {
+    for pb in ctx.pending_bodies {
+        let arena = asts.index_get(pb.file_idx)
+        let node = arena.node(pb.ast_fn_node)
+        if node.kind != AST_FN_DECL { continue }
+        let list_id = arena.extra_at(node.data1)
+        if list_id == AST_NONE { continue }
+        let list = arena.node(list_id)
+        for i in 0..hir_i64(list.data1) {
+            let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+            if ann.kind != AST_ANNOTATION { continue }
+            let kind = arena.str_at(ann.data0)
+            if kind != "spec" && kind != "proof" { continue }
+            let mut f = hir.funcs.index_get(hir_i64(pb.fn_def_id))
+            let key = "$logical$" + hir_fmt_u32(f.def_id)
+            if hir.attributes.contains(key) || ann.flags != 0 || f.is_extern || f.is_const_fn || f.is_comptime {
+                hir.diags.error("E0988", ann.span, "invalid or conflicting proof/spec declaration")
+                continue
+            }
+            if (kind == "spec") == (f.ret_type == HIR_TID_VOID) {
+                hir.diags.error("E0988", ann.span, "spec functions return a value and proof functions return void")
+            }
+            for pi in 0..hir_i64(f.param_len) {
+                let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+                if pm.is_mut || pm.is_move || hir.pool.type_row(pm.type_id).kind == HIR_TY_SLICE_MUT {
+                    hir.diags.error("E0988", ann.span, "proof/spec parameters must be read-only")
+                }
+            }
+            let _ = hir.attributes.insert(key, kind)
+            f.effect_flags = f.effect_flags | HIR_EFF_GHOST | HIR_EFF_NO_ALLOC | HIR_EFF_NO_SUSPEND | HIR_EFF_NO_IO
+            if kind == "spec" { f.effect_flags = f.effect_flags | HIR_EFF_PURE }
+            let mut funcs = hir.funcs
+            funcs.index_set(hir_i64(f.def_id), f)
+        }
+    }
+}
+
+fn check_logical_body(hir: TypedHir, f: HirFunc, kind: String, es: i64, ss: i64) -> void {
+    for i in es..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_INDIRECT_CALL ||
+           e.kind == HIR_EXPR_NEW || e.kind == HIR_EXPR_SUSPEND || e.kind == HIR_EXPR_SELECT ||
+           e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FN_REF {
+            hir.diags.error("E0988", e.span, "effectful or indirect expression in " + kind + " function")
+        }
+        if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { continue }
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            let name = hir.pool.sym_text(e.data3)
+            if ct_conversion(hir, e) || ct_opt_query(hir, e) || name == "$prim.len" || name == "$prim.is_empty" { continue }
+            if kind == "proof" && (name == "assert" || name == "assert_eq" || name == "builtin.assert" || name == "builtin.assert_eq") { continue }
+        } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 && hir_i64(e.data0) < hir.funcs.len() {
+            let target = hir.funcs.index_get(hir_i64(e.data0))
+            let mode = hir.attributes.get("$logical$" + hir_fmt_u32(e.data0)) ?? ""
+            if mode == "spec" || (kind == "proof" && mode == "proof") { continue }
+            if kind == "spec" && (target.effect_flags & HIR_EFF_PURE) != 0 &&
+               (target.effect_flags & HIR_EFF_NO_SUSPEND) != 0 && (target.effect_flags & HIR_EFF_NO_ALLOC) != 0 { continue }
+        }
+        hir.diags.error("E0988", e.span, "call is not allowed in a " + kind + " function")
+    }
+    for i in ss..hir.stmts.len() {
+        let stmt = hir.stmts.index_get(i)
+        if stmt.kind == HIR_STMT_DEFER || stmt.kind == HIR_STMT_ERRDEFER ||
+           stmt.kind == HIR_STMT_TRUSTED_PREMISE || (kind == "spec" && stmt.kind == HIR_STMT_ASSIGN) {
+            hir.diags.error("E0988", stmt.span, "impure statement in " + kind + " function")
+        }
+        if stmt.kind == HIR_STMT_WHILE {
+            let mut measured = false
+            for c in hir.contracts {
+                if c.kind == HIR_CONTRACT_LOOP_DECREASES && c.result_local == hir_u32(i) { measured = true }
+            }
+            if !measured { hir.diags.error("E0988", stmt.span, "proof/spec loops require @decreases") }
+        }
+    }
+}
+
+fn check_logical_termination(hir: TypedHir) -> void {
+    for f in hir.funcs {
+        if (f.effect_flags & HIR_EFF_GHOST) == 0 || !hir.attributes.contains("$logical$" + hir_fmt_u32(f.def_id)) { continue }
+        if !hir_fn_is_recursive(hir, f.def_id) { continue }
+        let mut measured = false
+        for c in hir.contracts {
+            if c.kind == HIR_CONTRACT_DECREASES && c.owner_id == f.def_id { measured = true }
+        }
+        if !measured { hir.diags.error("E0988", f.span, "recursive proof/spec functions require @decreases") }
+    }
+}
+
 pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                          mut hir: TypedHir, ctx: HirResolveContext,
                                          upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
     let verified_mem = hir.module.pkg_name == "std.mem" && hir.attributes.contains("#verified.std.mem")
     check_manager_providers(hir, hir.attributes.contains("#verified." + hir.module.pkg_name))
     validate_transparent_structs(hir, ctx)
+    register_logical_functions(asts, hir, ctx)
     check_struct_field_defaults(asts, hir, ctx)
     check_struct_invariants(asts, streams, hir, ctx)
     check_bodyless_fn_contracts(asts, streams, hir, ctx)
@@ -4657,7 +4747,14 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
                 }
             }
             if !retain_meta_template(hir, f, arena.node(body_ast_id).span, stream_opt) {
+                let body_expr_start = hir.exprs.len()
+                let body_stmt_start = hir.stmts.len()
                 let (rb, bty, st_b) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
+                if fn_is_ghost {
+                    if let Some(kind) = hir.attributes.get("$logical$" + hir_fmt_u32(f.def_id)) {
+                        check_logical_body(hir, f, kind, body_expr_start, body_stmt_start)
+                    }
+                }
                 root_blk = rb
                 if verified_mem { enforce_manager_alignment(hir, f, rb, expr_start) }
                 st_done = st_b
@@ -4796,6 +4893,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     // Propagate HIR_EFF_MAY_ALLOC & HIR_EFF_IMPURE across SCCs & enforce @no_alloc / @pure
     hir = hir_propagate_alloc_and_purity_effects(hir)
     check_contracts_post_effects(hir)
+    if hir.error_count() == 0 { check_logical_termination(hir) }
     if hir.error_count() == 0 {
         hir = specialize_sync_hof_calls(hir, upstream_hirs, direct_susp, direct_reasons, direct_spans, closure_direct_susp)
     }
