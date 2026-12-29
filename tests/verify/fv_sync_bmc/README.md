@@ -8,18 +8,18 @@ Run from the repository root with Python 3 and the Python bindings from
 Each model specifies guarded commands, invariants, reachability goals and
 named transition mutations. Like Track 3A, the checker searches prefixes
 incrementally. It uses Z3 directly to unroll the symbolic state updates and
-frame conditions. At every depth the frontier must be SAT and each property violation
-UNSAT. For finite workloads, deadlock and an unfinished execution at
-the bound must also be UNSAT. Only
-terminal executions may idle in these finite workloads.
+frame conditions. At every depth the frontier must be SAT and the disjunction
+of property violations must be UNSAT. The checker includes deadlock at each
+prefix and unfinished work at the bound. Only terminal executions may idle.
 
 Concrete Python BFS uses the same protocol definitions with unbounded
-integers. It checks shortest fault distances and reachability of scenarios. The cross-check
-tests the encoding and search. The specification requires separate review. Eight-bit signed words suffice for these small
-domains (all counters and action indices stay below 128). Each mutant must
+integers. It checks shortest fault distances. For each coverage scenario,
+Z3 must also find a witness at the first depth reached by BFS. The cross-check
+tests the encoding and search. The specification requires separate review.
+Eight-bit signed words suffice for these small domains. Each mutant must
 produce a shortest SAT trace with its designated fault. Call
 `symbolic(protocol, mutation)` for the replayed list of action names and states.
-Source fragments guard against implementation drift. They do not
+Ordered source fragments guard against implementation drift. They do not
 establish equivalence to compiled code.
 
 Bounds count productive protocol steps. We assume scheduling of enabled
@@ -72,7 +72,8 @@ At k=12 one sender publishes two tagged values and two readers poll
 operation at the two cell accesses and retains the gate across both.
 Both readers must reach the latest version, with matching value and version
 even if a reader skips an intermediate update. Controls allow a send between
-the two reads or omit the version increment.
+the two reads, omit the version increment or incorrectly report no change.
+The last control misses the completion bound while work remains enabled.
 
 ## Broadcast
 

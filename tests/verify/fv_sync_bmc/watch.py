@@ -8,7 +8,8 @@ class Watch:
     depth = 12
     initial = dict(gate=FREE, value=0, version=0, sampled=0,
                    left=0, right=0, left_value=0, right_value=0, skipped=0)
-    mutants = {"split_read": "coherent", "forget_version": "deadlock"}
+    mutants = {"split_read": "coherent", "forget_version": "deadlock",
+               "retry_changed": "completion"}
     anchors = {"std/sync/watch_flight.kova": (
         "pub struct Watch[T]", "pub fn send(self, value: T)", "self.gate.lock()",
         "defer self.gate.unlock()", "self.value_cell.set(value)",
@@ -28,6 +29,10 @@ class Watch:
             seen = getattr(s, slot)
             yield slot + ".version", (s.gate == FREE) & (s.version != seen), dict(
                 gate=actor, sampled=s.version)
+            if mutant == "retry_changed":
+                # Return None despite a new version. A polling reader stays
+                # runnable and can miss the completion bound without deadlock.
+                yield slot + ".miss", s.gate == actor, dict(gate=FREE)
             yield slot + ".value", s.gate == actor, {
                 "gate": FREE, slot: s.sampled, slot + "_value": s.value,
                 "skipped": choose(s.sampled - seen > 1, 1, s.skipped)}
