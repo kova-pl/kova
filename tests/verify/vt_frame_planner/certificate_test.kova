@@ -1,10 +1,12 @@
 package certificate_test
 
+import stage1.verify.proof_api.{Verdict}
+import stage1.pir.coro_certificate.{certify_coro, validate_coro}
 import stage1.pir.pir_coro_frame.{RawPodBuilder, coro_intern_abi_types, cf_i64, cf_u32}
 import stage1.storage.vec.{DomainVec}
 import stage1.pir.coro_certificate.{EmittedPods, check_storage, check_emission, FrameCfg, scratch_fits, child_fits, cleanup_location}
 import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count}
-import stage1.pir.pir_coro_split.{split_with_evidence, pir_coro_split_pool_with_cleanup_check}
+import stage1.pir.pir_coro_split.{split_with_evidence, pir_coro_split_certified, pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cbpir_format.{
     CbpirInternPool, CBPIR_NONE, CbpirFuncDecl, CbpirField, CBPIR_OP_DEFER, CBPIR_OP_VAR,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_FN_MAY_SUSPEND, CBPIR_MOD_HAS_CORO, CBPIR_OP_STORE,
@@ -162,6 +164,23 @@ fn verify_actual(e: EmittedPods) -> Result[void, String] {
     let _ = check_storage(e)?
     check_emission(e)?
     mutate_emission(e)?
+    let original = e.originals.index_get(e.plan.fn_id)
+    let mut cert = certify_coro(original, e.plan, e)
+    assert(cert.verified_independent_cfg)
+    assert(match validate_coro(cert, e).verdict { Verdict.Proved => true, _ => false })
+    // Change a span only. CFG replay still succeeds but the bound receipt
+    // must fail even if its verification bit has been left set.
+    let row = e.pool.pods.index_get(cf_i64(e.pool.funcs.index_get(cf_i64(e.resume)).pod_index))
+    let pos = cf_i64(row.insts_start)
+    let saved = e.pool.insts.index_get(pos)
+    let mut stale = saved
+    stale.span_id = 0
+    let _ = e.pool.insts.set(pos, stale)
+    check_emission(e)?
+    assert(match validate_coro(cert, e).verdict { Verdict.Counterexample => true, _ => false })
+    let _ = e.pool.insts.set(pos, saved)
+    cert.cleanup_word_count += 1
+    assert(match validate_coro(cert, e).verdict { Verdict.Proved => false, _ => true })
     let p = e.plan
     let idx = cf_i64(p.param_field_ids.index_get(0)) - 10
     let home = p.physical.index_get(idx)
@@ -192,5 +211,17 @@ fn emitted_cfg_and_cleanup_words() -> Result[void, String] {
         assert(batch.entries.len() == 1)
         verify_actual(batch.entries.index_get(0)) catch |err| { assert_msg(false, err) }
     }
+    return Ok(void)
+}
+
+@test
+fn certified_split_returns_one_receipt_per_plan() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    fixture(pool, 65)?
+    let (_, receipts) = pir_coro_split_certified(pool, CBPIR_MOD_HAS_CORO)?
+    assert(receipts.len() == 1)
+    assert(receipts.as_slice()[0].verified_independent_cfg)
+    assert(receipts.as_slice()[0].cleanup_word_count == 2)
     return Ok(void)
 }

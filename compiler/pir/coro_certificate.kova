@@ -1,5 +1,10 @@
 // Independent validation of the committed frame and raw split pods.
 package stage1.pir.coro_certificate
+import stage1.verify.proof_api.{CoroCertificateV1, ProofOutcomeV1, ProofInputV1, FunctionKey, SiteKey, VcKey, Verdict, Coverage, ProofKind, TrustMode}
+import stage1.storage.bytes.{domain_byte_string}
+import std.crypto.{blake3_hex, blake3_hex_bytes}
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64}
 
 import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ALLOCA, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
@@ -538,4 +543,181 @@ pub fn check_emission(e: EmittedPods) -> Result[void, String] {
     let original = e.originals.get(e.plan.fn_id) ?? { return Err("missing original") }
     check_original_cleanup(e.pool, original, e.plan, e.init, e.resume, e.destroy)?
     return Ok(void)
+}
+
+// V1 has three digest slots in emission order. Bind the entire interned
+// dependency image (including constants, switch tables and child layouts)
+// and the logical identities, which are deliberately absent from raw CBPIR.
+pub fn coro_image_digest(pool: CbpirInternPool) -> String {
+    let bytes = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch { return "" }
+    defer bytes.drop()
+    return blake3_hex_bytes(domain_byte_string(bytes))
+}
+
+fn number(mut buf: Buf, n: u32) {
+    buf.append("/")
+    buf.append(fmt_i64(cf_i64(n)))
+}
+
+fn row_key(pod: CbpirPod) -> String {
+    let mut buf = Buf.new(); defer buf.drop()
+    number(mut buf, pod.fn_id); number(mut buf, pod.entry_block)
+    number(mut buf, pod.blocks_start); number(mut buf, pod.blocks_len)
+    number(mut buf, pod.insts_start); number(mut buf, pod.insts_len)
+    number(mut buf, pod.spans_start); number(mut buf, pod.spans_len)
+    number(mut buf, pod.scopes_start); number(mut buf, pod.scopes_len)
+    number(mut buf, pod.decl_span_id); number(mut buf, pod.reserved)
+    return buf.finish()
+}
+
+fn input_digest(pool: CbpirInternPool, pod: CbpirPod) -> String {
+    if cf_i64(pod.insts_start) + cf_i64(pod.insts_len) > pool.insts.len() ||
+        cf_i64(pod.blocks_start) + cf_i64(pod.blocks_len) > pool.blocks.len() { return "" }
+    let mut buf = Buf.new(); defer buf.drop()
+    buf.append("coro.input.v1")
+    buf.append(row_key(pod))
+    for i in 0..cf_i64(pod.insts_len) {
+        let op = pool.insts.index_get(cf_i64(pod.insts_start) + i)
+        number(mut buf, builtin.to[u32](op.opcode)); number(mut buf, builtin.to[u32](op.flags))
+        number(mut buf, op.type_id); number(mut buf, op.result_id)
+        number(mut buf, op.op0); number(mut buf, op.op1); number(mut buf, op.op2)
+        number(mut buf, op.span_id); number(mut buf, op.scope_id)
+    }
+    for b in 0..cf_i64(pod.blocks_len) {
+        let block = pool.blocks.index_get(cf_i64(pod.blocks_start) + b)
+        if cf_i64(block.insts_start) + cf_i64(block.insts_len) > pool.extra_u32.len() { return "" }
+        number(mut buf, block.flags); number(mut buf, block.tail_inst)
+        number(mut buf, block.cleanups_start); number(mut buf, block.cleanups_len)
+        number(mut buf, block.insts_len)
+        for k in 0..cf_i64(block.insts_len) {
+            number(mut buf, pool.extra_u32.index_get(cf_i64(block.insts_start) + k))
+        }
+    }
+    return blake3_hex(buf.finish())
+}
+
+fn mapping_digest(p: PirCoroPlan) -> String {
+    let mut buf = Buf.new(); defer buf.drop()
+    buf.append("coro.mapping.v1")
+    number(mut buf, p.fn_id); number(mut buf, p.frame_type_id)
+    number(mut buf, p.frame_ptr_type_id); number(mut buf, p.child_field)
+    number(mut buf, cf_u32(p.physical.len()))
+    for i in 0..p.physical.len() { number(mut buf, p.physical.index_get(i)) }
+    number(mut buf, cf_u32(p.slots.len()))
+    for i in 0..p.slots.len() {
+        let slot = p.slots.index_get(i)
+        number(mut buf, slot.field_idx); number(mut buf, slot.type_id)
+        number(mut buf, slot.kind); number(mut buf, slot.orig_inst)
+        number(mut buf, slot.ptr_type_id); number(mut buf, slot.name_sym)
+    }
+    number(mut buf, cf_u32(p.cleanups.len()))
+    for i in 0..p.cleanups.len() {
+        let site = p.cleanups.index_get(i)
+        number(mut buf, site.bit_idx); number(mut buf, site.kind)
+        number(mut buf, site.orig_inst); number(mut buf, site.blk_local)
+    }
+    for j in 0..3 {
+        let map = if j == 0 { p.children } else if j == 1 { p.resume_origins } else { p.destroy_origins }
+        number(mut buf, cf_u32(map.iter_len()))
+        for i in 0..map.iter_len() {
+            let pair = map.iter_get(i)
+            number(mut buf, pair.key); number(mut buf, pair.value)
+        }
+    }
+    return blake3_hex(buf.finish())
+}
+
+fn inspect_plan(original: CbpirPod, p: PirCoroPlan, e: EmittedPods) -> Result[i64, String] {
+    let saved = e.originals.get(p.fn_id) ?? { return Err("unknown source pod") }
+    if original.fn_id != p.fn_id || row_key(original) != row_key(saved) ||
+        mapping_digest(p) != mapping_digest(e.plan) { return Err("source or mapping mismatch") }
+    let cost = check_storage(e)?
+    check_emission(e)?
+    return Ok(cost)
+}
+
+fn issue(original: CbpirPod, p: PirCoroPlan, e: EmittedPods, image: String) -> CoroCertificateV1 {
+    let input = input_digest(e.pool, original)
+    let mut digests = Vec[String].new()
+    let mapping = mapping_digest(p)
+    for id in [e.init, e.resume, e.destroy] {
+        if let Some(pod) = pod_for(e.pool, id) {
+            digests.push(blake3_hex("coro.output.v1/" + image + input + mapping + row_key(pod)))
+        }
+    }
+    let mut cost: i64 = -1
+    if image != "" && input != "" && digests.len() == 3 {
+        if let Ok(bytes) = inspect_plan(original, p, e) { cost = bytes }
+    }
+    return CoroCertificateV1 {
+        original_pod_digest: input, emitted_pod_digests: move digests,
+        slot_mapping_count: p.physical.len(), cleanup_word_count: words(p.cleanups.len()),
+        max_scratch_bytes: cost, child_embedded_count: p.children.len(),
+        verified_independent_cfg: cost >= 0,
+    }
+}
+
+pub fn certify_coro(original_pod: CbpirPod, plan: PirCoroPlan, emitted_pods: EmittedPods) -> CoroCertificateV1 {
+    return issue(original_pod, plan, emitted_pods, coro_image_digest(emitted_pods.pool))
+}
+
+// Batch production shares exactly one immutable image hash. Validation
+// always hashes the current pool again, including after in-place mutations.
+pub fn certify_batch(entries: DomainVec[EmittedPods]) -> Vec[CoroCertificateV1] {
+    let mut certificates = Vec[CoroCertificateV1].new()
+    if !entries.is_empty() {
+        let image = coro_image_digest(entries.index_get(0).pool)
+        for i in 0..entries.len() {
+            let e = entries.index_get(i)
+            certificates.push(issue(e.originals.index_get(e.plan.fn_id), e.plan, e, image))
+        }
+    }
+    return move certificates
+}
+
+fn outcome(e: EmittedPods, input: String, dep: String, verdict: Verdict, detail: String) -> ProofOutcomeV1 {
+    let key = FunctionKey.new(ProofInputV1 {
+        package_identity: "stage1.pir", function_id: fmt_i64(cf_i64(e.plan.fn_id)), function_name: "coro",
+        concrete_type_args: Vec[String].new(), body_digest: input, contract_digest: "coro.cfg.v1",
+        measure_digest: "", dependency_digest: dep, frame_digest: mapping_digest(e.plan),
+        target_id: "cbpir-v1", target_config: "stackless",
+    })
+    let site = SiteKey { function_key: key, operation_id: fmt_i64(cf_i64(e.resume)),
+        operation_kind: "coro.frame", fact_kind: None, operand_identity: fmt_i64(cf_i64(e.destroy)),
+        type_identity: fmt_i64(cf_i64(e.plan.frame_type_id)), bit_width: 64,
+        signedness: false, control_flow_context: dep }
+    let vc = VcKey.new(site, "coro.cfg", "backward-may-live", Vec[String].new(), Vec[String].new(),
+        "v1", "structural")
+    return ProofOutcomeV1 { vc_key: vc, verdict: verdict, proof_kind: ProofKind.Inductive,
+        coverage: match verdict { Verdict.Proved => Coverage.Complete, _ => Coverage.Partial },
+        trust_mode: TrustMode.ModeA, solver_id: "cbpir.cfg.v1", elapsed_ms: 0,
+        witness_summary: detail, dep_digest: dep }
+}
+
+pub fn validate_coro(certificate: CoroCertificateV1, emitted_pods: EmittedPods) -> ProofOutcomeV1 {
+    let e = emitted_pods
+    let image = coro_image_digest(e.pool)
+    let original = e.originals.get(e.plan.fn_id) ?? {
+        return outcome(e, "", image, Verdict.Unsupported, "missing input")
+    }
+    let fresh = issue(original, e.plan, e, image)
+    let input = fresh.original_pod_digest
+    if !fresh.verified_independent_cfg {
+        inspect_plan(original, e.plan, e) catch |reason| {
+            return outcome(e, input, image, Verdict.Unsupported, reason)
+        }
+        return outcome(e, input, image, Verdict.Error, "could not bind pod digests")
+    }
+    if !certificate.verified_independent_cfg || input != certificate.original_pod_digest ||
+        certificate.emitted_pod_digests.len() != 3 || fresh.slot_mapping_count != certificate.slot_mapping_count ||
+        fresh.cleanup_word_count != certificate.cleanup_word_count || fresh.max_scratch_bytes != certificate.max_scratch_bytes ||
+        fresh.child_embedded_count != certificate.child_embedded_count {
+        return outcome(e, input, image, Verdict.Counterexample, "certificate summary mismatch")
+    }
+    for i in 0..3 {
+        if certificate.emitted_pod_digests.as_slice()[i] != fresh.emitted_pod_digests.as_slice()[i] {
+            return outcome(e, input, image, Verdict.Counterexample, "stale emitted pod")
+        }
+    }
+    return outcome(e, input, image, Verdict.Proved, "")
 }
