@@ -397,11 +397,19 @@ fn http_admit_peers_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limit
         let peer = shutdown.accept_peer(listener_fd)?
         if peer == 0 { return Ok(void) }
         let pending = PendingHttpPeer { raw: peer }
-        let peer_admission = match admission {
-            Some(handle) => Some(handle.clone()),
+        // The listener keeps admission alive through peers.join() on every
+        // exit. Only a dispatched worker needs its own reference.
+        let scoped = match admission {
+            Some(handle) => Some(handle.__scoped()),
             None => None,
         }
-        peers.spawn(move || { http_serve_peer(move pending, tls, limits, manager, timeouts, peer_admission, handler) }) catch error {
+        peers.spawn(move || {
+            let peer_admission = match scoped {
+                Some(source) => Some(source.retain()),
+                None => None,
+            }
+            http_serve_peer(move pending, tls, limits, manager, timeouts, peer_admission, handler)
+        }) catch error {
             unsafe { keel_http_peer_close(peer) }
             if error != SpawnErr.Overloaded { return Err(http_spawn_error(error)) }
         }
