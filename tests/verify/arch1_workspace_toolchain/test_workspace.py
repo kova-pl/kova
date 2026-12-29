@@ -97,6 +97,27 @@ pub fn from_{consumer}() -> i64 {{ return {provider}_value() }}
         self.assertGreater(check("bad", 1)["total_errors"], 0)
         self.assertEqual(check("good", 0)["total_errors"], 0)
 
+    @unittest.skipIf(os.name == "nt", "daemon uses Unix sockets")
+    def test_warm_daemon_rebinds_explicit_source_directory(self):
+        entry = self.write("app/src/main.kova", """package app
+import suite.helper
+fn main() -> i64 { return part() }
+""")
+        for directory, value in (("good", "42"), ("bad", "true")):
+            self.write(f"app/{directory}/suite/helper.kova",
+                       f"package suite.helper\npub fn part() -> i64 {{ return {value} }}\n")
+
+        sock = self.start_daemon()
+
+        def check(directory, expect):
+            self.write("app/mod.kova", f'Mod {{ name: "app", paths: ["{directory}"] }}\n')
+            return self.query_check(sock, entry, expect)
+
+        self.assertGreater(check("good", 0)["recomputed_pkgs"], 0)
+        self.assertEqual(check("good", 0)["recomputed_pkgs"], 0)
+        self.assertGreater(check("bad", 1)["total_errors"], 0)
+        self.assertEqual(check("good", 0)["total_errors"], 0)
+
     def test_standalone_mod_source_is_not_a_manifest(self):
         self.write("mod.kova", """
 // entry: "not-a-file.kova"
