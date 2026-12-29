@@ -86,6 +86,25 @@ fn positive(x: i32) -> i32 { return x }
                 r = self.verify(src, code=code)
                 self.assertEqual(r["function_cache_hits"] + r["vc_cache_hits"], 0)
 
+    def test_failed_probe_disables_reuse(self):
+        self.install('exec z3 "$@"\n')
+        self.solver.write_text(self.solver.read_text().replace("echo fixture; exit;", "echo fixture; exit 1;"))
+        src = "@ensures(result == x)\nfn same(x: i32) -> i32 { return x }\n"
+        for _ in range(2):
+            report = self.verify(src)
+            self.assertEqual(report["function_cache_hits"] + report["vc_cache_hits"], 0)
+        self.assertEqual(self.calls.read_text().count("--version"), 2)
+
+    def test_model_deadline(self):
+        self.install('sleep 0.09; echo sat\n')
+        report = self.verify("@ensures(result == x)\nfn wrong(x: i32) -> i32 { return 0 }\n",
+                             "--timeout-ms", "150", "--replay-counterexamples", code=10)
+        self.assertEqual(report["results"][0]["status"], "timeout")
+        budgets = [int(line.split("-t:")[1]) for line in self.calls.read_text().splitlines()
+                   if "-t:" in line]
+        self.assertEqual(len(budgets), 2)
+        self.assertLess(budgets[1], budgets[0] - 50)
+
     def test_publication(self):
         src = """
 @requires(x < 100)
