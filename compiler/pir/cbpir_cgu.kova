@@ -13,7 +13,12 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL,
     CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_CONST_STR, CBPIR_CONST_UNDEF, CBPIR_OP_ADDRESS_OF, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
-    CBPIR_OP_FN_ADDR, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_SPAWN_CLOSURE, CBPIR_XTAG_BINDING,
+    CBPIR_OP_AGGREGATE, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG,
+    CBPIR_OP_CATCH, CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXPR_STMT, CBPIR_OP_FMT_SPEC,
+    CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_INVOKE, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_MEM_OP,
+    CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_PHI, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET, CBPIR_OP_SIMD,
+    CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH,
+    CBPIR_OP_TRY, CBPIR_OP_WITH_MEM, CBPIR_XTAG_BINDING,
     CBPIR_XTAG_SYM, cbpir_hash_str, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_global,
     cbpir_read_block, cbpir_read_const, cbpir_read_field, cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span,
     cbpir_read_sym_str, cbpir_read_type, cbpir_read_variant,
@@ -512,6 +517,49 @@ pub fn cbpir_shard_body_digest(view: CbpirView, sh: CbpirCguShard) -> Result[u64
     return Ok(cbpir_shard_fn_digest_with_blob(view.blob, ids, sh.defines_vtables))
 }
 
+// CBPIR v1 stores both positional and tagged operands as a word slice in
+// op0/op1. Hash the words in order, independent of their table offset.
+fn cgu_has_operand_slice(op: u16) -> bool {
+    return op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_INVOKE ||
+           op == CBPIR_OP_SWITCH || op == CBPIR_OP_PHI || op == CBPIR_OP_AGGREGATE ||
+           (op >= CBPIR_OP_SET && op <= CBPIR_OP_FOR) ||
+           (op >= CBPIR_OP_TRY && op <= CBPIR_OP_CATCH) ||
+           (op >= CBPIR_OP_WITH_MEM && op <= CBPIR_OP_MUST_TAIL_CALL) ||
+           op == CBPIR_OP_ENUM_CTOR || (op >= CBPIR_OP_STRUCT_SPREAD && op <= CBPIR_OP_SELECT_WAIT) ||
+           op == CBPIR_OP_SPAWN_CLOSURE || (op >= CBPIR_OP_DYN_CALL && op <= CBPIR_OP_ASSERT) ||
+           op == CBPIR_OP_FMT_SPEC || op == CBPIR_OP_MEM_OP || op == CBPIR_OP_SIMD ||
+           (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_EXPR_STMT)
+}
+
+fn cgu_match_arm_words(blob: DomainBytes, start: u32) -> Result[u32, String] {
+    // Pattern tag (two words), member, argument count, then tagged bindings.
+    let count_at = cbpir_cgu_index_add(start, 3) ?? { return Err("cbpir: match header overflow") }
+    let count = cbpir_read_extra_u32(blob, count_at)?
+    let mut words: u32 = 4
+    let mut i: u32 = 0
+    while i < count {
+        let at = cbpir_cgu_index_add(start, words) ?? { return Err("cbpir: match argument overflow") }
+        let tag = cbpir_read_extra_u32(blob, at)?
+        let width: u32 = if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+        words = cbpir_cgu_index_add(words, width) ?? { return Err("cbpir: match length overflow") }
+        i += 1
+    }
+    return Ok(words)
+}
+
+fn cgu_hash_operands(blob: DomainBytes, seed: u64, start: u32, words: u32) -> Result[u64, String] {
+    let prime: u64 = 0x00000100000001b3
+    let mut h = (seed ^ builtin.to[u64](words)).wrapping_mul(prime)
+    let mut i: u32 = 0
+    while i < words {
+        let at = cbpir_cgu_index_add(start, i) ?? { return Err("cbpir: operand index overflow") }
+        let word = cbpir_read_extra_u32(blob, at)?
+        h = (h ^ builtin.to[u64](word)).wrapping_mul(prime)
+        i += 1
+    }
+    return Ok(h)
+}
+
 pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32], defines_vtables: bool) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325
     let prime: u64 = 0x00000100000001b3
@@ -580,22 +628,28 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
                     let ct = cbpir_read_type(blob, c.type_id) catch { return h }
                     h = (h ^ builtin.to[u64](ct.kind)).wrapping_mul(prime)
                     h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ct.name_sym) catch { "" })).wrapping_mul(prime)
-                } else if inst.opcode == CBPIR_OP_CALL || inst.opcode == CBPIR_OP_CALL_RESOLVED ||
-                          inst.opcode == CBPIR_OP_MUST_TAIL_CALL {
-                    h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
-                    let mut ai: u32 = 0
-                    while ai < inst.op1 {
-                        let arg_index = cbpir_cgu_index_add(inst.op0, ai) ?? { return h }
-                        let arg = cbpir_read_extra_u32(blob, arg_index) catch { return h }
-                        h = (h ^ builtin.to[u64](arg)).wrapping_mul(prime)
-                        ai += 1
-                    }
-                    if (inst.flags & CBPIR_IF_AUX_A) != 0 {
+                } else if cgu_has_operand_slice(inst.opcode) && !(inst.opcode == CBPIR_OP_ASSERT && inst.op1 == 0) {
+                    h = cgu_hash_operands(blob, h, inst.op0, inst.op1) catch { return h }
+                    if inst.opcode != CBPIR_OP_CALL && inst.opcode != CBPIR_OP_CALL_RESOLVED {
+                        h = (h ^ builtin.to[u64](inst.op2)).wrapping_mul(prime)
+                    } else if (inst.flags & CBPIR_IF_AUX_A) != 0 {
                         h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, inst.op2) catch { "" })).wrapping_mul(prime)
                     } else {
                         let target = cbpir_read_func(blob, inst.op2) catch { return h }
                         h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, target.name_sym) catch { "" })).wrapping_mul(prime)
                     }
+                } else if inst.opcode == CBPIR_OP_MATCH {
+                    h = (h ^ builtin.to[u64](inst.op0)).wrapping_mul(prime)
+                    h = cgu_hash_operands(blob, h, inst.op1, inst.op2) catch { return h }
+                } else if inst.opcode == CBPIR_OP_MATCH_ARM {
+                    let words = cgu_match_arm_words(blob, inst.op2) catch { return h }
+                    h = (h ^ builtin.to[u64](inst.op0)).wrapping_mul(prime)
+                    h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
+                    h = cgu_hash_operands(blob, h, inst.op2, words) catch { return h }
+                } else if inst.opcode == CBPIR_OP_ATOMIC_CMPXCHG {
+                    h = cgu_hash_operands(blob, h, inst.op0, 4) catch { return h }
+                    h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
+                    h = (h ^ builtin.to[u64](inst.op2)).wrapping_mul(prime)
                 } else if inst.opcode == CBPIR_OP_FN_ADDR || inst.opcode == CBPIR_OP_ADDRESS_OF {
                     let sid = if inst.opcode == CBPIR_OP_FN_ADDR { inst.op1 } else { inst.op0 }
                     h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, sid) catch { "" })).wrapping_mul(prime)

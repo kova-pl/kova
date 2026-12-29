@@ -75,6 +75,38 @@ fn main() -> i64 { return step0(52) }
                                     log[-3000:])
             self.assertEqual(subprocess.run([self.exe], timeout=240).returncode, expected)
 
+    def test_replicated_operand_order_invalidates_consumers(self):
+        src = self.work / "operands.kova"
+        body = """fn first(a: i64, b: i64) -> i64 { return a }
+@inline(never)
+fn pick[T: Copy](x: T, callback: @no_suspend fn(i64, i64) -> i64, a: i64, b: i64) -> i64 {
+    let pair = [a, b]
+    let tuple = (a, b)
+    return callback(a, b) + pair[0] + tuple.0
+}
+fn main() -> i64 { return step0(0) }
+"""
+        for i in range(52):
+            call = "x + pick[i64](x, first, 0, 1)"
+            expr = f"step{i + 1}({call})" if i < 51 else call
+            body += f"@inline(never)\nfn step{i}(x: i64) -> i64 {{ return {expr} }}\n"
+        build = (KOVA, "build", src, "--release", "--emit-cbpir", "operands.cbpir", "-o", self.exe)
+        # Change one operand table at a time, keeping all constants and sizes fixed.
+        swapped = body.replace("callback(a, b)", "callback(b, a)")
+        for text, expected in ((body, 0), (swapped, 52), (swapped.replace("[a, b]", "[b, a]"), 104)):
+            src.write_text(text, encoding="utf-8", newline="\n")
+            log = self.invoke(*build)
+            if text == body:
+                self.assertNotRegex(self.invoke(*build), r"kova cgu emit pkg=.*operands\.kova")
+            self.assertGreaterEqual(len(re.findall(r"kova cgu emit pkg=.*operands\.kova", log)), 4,
+                                    log[-3000:])
+            self.assertEqual(subprocess.run([self.exe], timeout=240).returncode, expected)
+
+        # A source swap may also reorder VAR instructions. Isolate the operand
+        # tables in the emitted module and check each consumer's actual digest.
+        self.invoke(KOVA, "build", self.fixture("operand_tables.kova"), "--release", "-o", self.exe)
+        self.invoke(self.exe)
+
     def test_cross_package_cached_export(self):
         self.check_cached_export()
 
