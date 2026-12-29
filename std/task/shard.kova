@@ -1,0 +1,81 @@
+//! Owner-driven task groups. Each shard keeps one physical carrier for its lifetime.
+package std.task
+
+@no_suspend
+extern "C" fn kova_tpc_current_id() -> i64
+@no_suspend
+extern "C" fn kova_tpc_local_manager() -> i64
+extern "C" fn kova_tpc_start(count: u32, capacity: u32, strict: bool) -> usize
+extern "C" fn kova_tpc_shutdown(group: usize)
+extern "C" fn kova_tpc_cancel_pending(group: usize)
+extern "C" fn kova_tpc_join(group: usize) -> bool
+extern "C" fn kova_tpc_destroy(group: usize)
+extern "C" fn kova_tpc_affinity(group: usize, id: u32) -> i32
+extern "C" fn kova_tpc_cpu(group: usize, id: u32) -> i32
+
+pub struct ShardConfig {
+    pub shards: u32,
+    pub capacity: u32,
+    pub strict_affinity: bool,
+}
+
+pub enum ShardAffinity { Unavailable, Advisory, Pinned }
+
+@thread_bound
+@unique
+pub struct ShardGroup { handle: usize }
+
+impl ShardGroup {
+    // Strict mode requires hard CPU binding on every requested processor.
+    pub fn start(config: ShardConfig) -> Option[ShardGroup] {
+        let group = unsafe { kova_tpc_start(config.shards, config.capacity, config.strict_affinity) }
+        if group == 0 { return None }
+        return Some(ShardGroup { handle: group })
+    }
+
+    // Returns -1 off a shard carrier.
+    pub fn current_id() -> i64 { return unsafe { kova_tpc_current_id() } }
+
+    pub fn affinity(self, id: u32) -> Option[ShardAffinity] {
+        return match unsafe { kova_tpc_affinity(self.handle, id) } {
+            0 => Some(ShardAffinity.Unavailable),
+            1 => Some(ShardAffinity.Advisory),
+            2 => Some(ShardAffinity.Pinned),
+            _ => None,
+        }
+    }
+
+    pub fn cpu(self, id: u32) -> i32 { return unsafe { kova_tpc_cpu(self.handle, id) } }
+
+    pub fn spawn_local(move body: once fn() -> void) -> Result[void, SpawnErr] {
+        let manager = unsafe { kova_tpc_local_manager() }
+        if manager == 0 { return Err(SpawnErr.ShuttingDown) }
+        return spawn_owned(manager, false, 0, move body)
+    }
+
+    pub fn try_send(self, shard: i64, move message: ShardMessage) -> Result[void, ShardRejected] {
+        return publish_shard(self.handle, shard, move message)
+    }
+
+    pub fn submit_to(self, shard: i64, move job: send once fn() -> void) -> Result[void, ShardRejected] {
+        return self.try_send(shard, ShardMessage.new(move job))
+    }
+
+    // Send from a shard without moving the group owner into the job.
+    pub fn send_from_current(shard: i64, move message: ShardMessage) -> Result[void, ShardRejected] {
+        return publish_shard(0, shard, move message)
+    }
+
+    // Shutdown drains accepted messages. Cancellation drops queued jobs on
+    // their destination and allows already admitted tasks to finish.
+    pub fn shutdown(self) { unsafe { kova_tpc_shutdown(self.handle) } }
+    pub fn cancel_pending(self) { unsafe { kova_tpc_cancel_pending(self.handle) } }
+    pub fn join(self) -> bool { return unsafe { kova_tpc_join(self.handle) } }
+}
+
+impl Drop for ShardGroup {
+    fn drop(move self) {
+        let ShardGroup { handle: group } = move self
+        unsafe { kova_tpc_destroy(group) }
+    }
+}

@@ -35,3 +35,4 @@ bool kova_tpc_waiting(keel_sched_tpc_t* shard);
 /* Standalone endpoints borrow an idle local scheduler. After owner close,
  * release the closed endpoint once all submitters have stopped using it. */
 void kova_tpc_release_endpoint(keel_sched_tpc_t* shard);
+kova_tpc_group_t* kova_tpc_current_group(void);

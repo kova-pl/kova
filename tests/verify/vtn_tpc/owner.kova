@@ -1,0 +1,41 @@
+package vtn_tpc.owner
+
+import std.task.{ShardConfig, ShardGroup, ShardMessage, ShardRejected, ShardSendErr}
+import std.sync.{Channel}
+
+fn main() -> i64 {
+    let Some(group) = ShardGroup.start(ShardConfig { shards: 2, capacity: 8, strict_affinity: false }) else { return 1 }
+    let ch = Channel[i64].new(2)
+    defer ch.destroy()
+    assert_eq(ShardGroup.current_id(), -1)
+    assert(group.submit_to(0, move || {
+        assert_eq(ShardGroup.current_id(), 0)
+        assert(ShardGroup.spawn_local(move || {
+            assert(ch.send(ShardGroup.current_id()).is_ok())
+        }).is_ok())
+    }).is_ok())
+    assert(group.try_send(1, ShardMessage.new(move || {
+        assert(ch.send(ShardGroup.current_id()).is_ok())
+    })).is_ok())
+    group.shutdown()
+    assert(group.join())
+    let Some(a) = ch.try_recv() else { return 2 }
+    let Some(b) = ch.try_recv() else { return 3 }
+    assert_eq(a + b, 1)
+    let result = group.submit_to(0, move || { assert(ch.send(42).is_ok()) })
+    match move result {
+        Err(move rejected) => {
+            let ShardRejected { reason: reason, message: message } = move rejected
+            match reason {
+                ShardSendErr.Closed => {},
+                _ => return 4,
+            }
+            let retry = message.into_job()
+            retry()
+        },
+        Ok(_) => return 5,
+    }
+    let Some(value) = ch.try_recv() else { return 6 }
+    assert_eq(value, 42)
+    return 0
+}

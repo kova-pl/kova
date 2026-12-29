@@ -316,3 +316,7 @@ kova_tpc_group_t* kova_tpc_start(uint32_t count, uint32_t capacity, bool strict)
     }
     return g;
 }
+
+kova_tpc_group_t* kova_tpc_current_group(void) {
+    return current ? current->group : NULL;
+}
