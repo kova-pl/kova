@@ -9,7 +9,7 @@ class Quota:
     depth = 16
     initial = dict(p1=NEW, p2=NEW, free1=0, free2=0, used=0, reserved=0,
                    head=0, tail=0, closed=0, reader=READY, canceled=0, sent=0, taken=0,
-                   claimed=0)
+                   claimed=0, first_sent=0, second_sent=0)
     anchors = {"std/sync/byte_channel.kova": (
         "fn byte_reserve(", "node.bytes > state.limit_bytes - state.used_bytes - state.reserved_bytes",
         "node.held = true", "state.reserved_bytes += node.bytes",
@@ -19,7 +19,7 @@ class Quota:
         "fn byte_release_claim(", "keel_sync_resource_publish(gate, owner, 0)",
         "fn finish_request(", "if status != BYTE_WAIT_OK", "__free_state(address)",
         "fn try_send_reserved(", "if current.closed", "__free_state(address)",
-        "state.tail = address", "state.used_bytes += node.bytes",
+        "tail.next = address", "state.tail = address", "state.used_bytes += node.bytes",
         "fn recv_until(", "keel_sync_wait_resource(owner, byte_claim_node",
         "if status != BYTE_WAIT_OK", "assert_msg(claimed == 0", "assert_msg(claimed != 0",
         "keel_sync_resource_publish(gate, owner, 0)", "self.take_node_payload(claimed)",
@@ -34,6 +34,7 @@ class Quota:
         if limit == 3:
             self.mutants = {k: v for k, v in self.mutants.items()
                             if k not in ("ignore_reserved", "skip_quota_wake")}
+            self.mutants["prepend"] = "fifo"
 
     def steps(self, s, mutant):
         # A publication makes the other blocked producer runnable. With two
@@ -65,9 +66,15 @@ class Quota:
             yield f"cancel_or_reject{n}", (pc == HELD) | (pc == NEW), free
             yield f"release_or_reject_send{n}", pc == RESERVED, {
                 **free, peer: wake(other), "reserved": s.reserved - n}
+            head, tail = choose(s.head == 0, n, s.head), n
+            if mutant == "prepend":
+                head, tail = n, choose(s.tail == 0, n, s.tail)
             yield f"send{n}", (pc == RESERVED) & (s.closed == 0), {
                 key: QUEUED, "reserved": s.reserved - n, "used": s.used + n,
-                "head": choose(s.head == 0, n, s.head), "tail": n, "sent": s.sent + 1,
+                "head": head, "tail": tail, "sent": s.sent + 1,
+                # Record successful sends independently of the queue links.
+                "first_sent": choose(s.sent == 0, n, s.first_sent),
+                "second_sent": choose(s.sent == 1, n, s.second_sent),
                 "reader": s.reader if mutant == "skip_wake" else READY}
             # Detach and publish capacity before loading/freeing the private node.
             yield f"pop_publish{n}", available & (s.head == n), {
@@ -83,6 +90,8 @@ class Quota:
         def charge(pc):
             return choose(s.p1 == pc, 1, 0) + choose(s.p2 == pc, 2, 0)
 
+        # A claim stays private until take_free advances the delivery index.
+        expected = choose(s.taken == 0, s.first_sent, s.second_sent)
         return dict(
             capacity=(s.used + s.reserved <= self.limit) & (s.used == charge(QUEUED))
                      & (s.reserved == charge(RESERVED)),
@@ -94,7 +103,8 @@ class Quota:
                           & (charge(HELD) + s.used + s.reserved > self.limit)),
             drain=(s.reader != EOF) | ((s.closed == 1) & (s.sent == s.taken) & (s.used == 0)),
             fifo=((s.head == 0) == (s.used == 0)) & ((s.tail == 0) == (s.head == 0))
-                 & ((s.head != 1) | (s.p1 == QUEUED)) & ((s.head != 2) | (s.p2 == QUEUED)))
+                 & ((s.head != 1) | (s.p1 == QUEUED)) & ((s.head != 2) | (s.p2 == QUEUED))
+                 & ((s.claimed == 0) | ((s.taken < s.sent) & (s.claimed == expected))))
 
     @staticmethod
     def terminal(s):

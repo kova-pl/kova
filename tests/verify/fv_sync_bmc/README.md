@@ -46,6 +46,8 @@ gate serializes reservation, unlink, send, pop and close. Publication lets
 an eligible waiter retry. The consumer may cancel once and resumes draining
 until Closed. Destruction follows the join. The checker tracks the individual
 frees separately from byte charges and requires every sent node to be taken.
+Each claim must match the next node in the history of successful sends.
+At the three-byte limit a control prepends the second node instead of appending it.
 Pop and quota publication are grouped. The private claim stays live until
 payload extraction, so close and quota reuse can race with the final free.
 Controls omit reader or producer notification, double-free a popped node,
