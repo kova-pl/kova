@@ -2,7 +2,7 @@
 package stage1.direct_x86_64.win64_body
 
 import stage1.direct_common.direct_cbpir.{
-    CbpirCursor, StructPhysicalField, TaggedArg, direct_shard_contains,
+    CbpirCursor, StructPhysicalField, TaggedArg, direct_shard_contains, enum_tag_size,
 }
 import stage1.direct_common.direct_obj.{
     ObjUnit,
@@ -26,6 +26,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_CONST_UNDEF, CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_TLS_CELL, CBPIR_FN_WEAK_ODR, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
     CBPIR_IF_SCOPED, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL, CBPIR_INTOP_WRAPPING_SUB, CBPIR_NONE,
+    CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_UNREACHABLE, CBPIR_OP_ENUM_CTOR,
+    CBPIR_PAT_DEFAULT, CBPIR_PAT_VARIANT, CBPIR_PAT_SOME, CBPIR_PAT_NONE_OPT, CBPIR_TY_ENUM, CBPIR_XTAG_CONST,
     CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT,
     CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
     CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT,
@@ -576,6 +578,78 @@ fn emit_index(b: Win64Body, ins: CbpirInst, dst: Win64Slot, address: bool) -> Re
     return Ok(dst)
 }
 
+fn compare_sum_tag(b: Win64Body, v: Win64Slot) -> Result[void, DirectError] {
+    let cur = b.cur
+    let c = b.code
+    let sp = reg_rsp()
+    let a = reg_rax()
+    if cur.niche_opt(v.tid) {
+        let vt = cur.type_row(v.tid)?
+        let Some(probe) = cur.niche_probe(vt.first)? else { return Err(DirectError.Fallback("missing option niche")) }
+        c.load_mem(a, sp, v.off + probe.0, probe.1, false)
+        c.cmp_ri(a, probe.2, 64)
+    } else if cur.nullable_opt(v.tid) {
+        let tag_off = nullable_tag_offset(cur, v.tid)?
+        c.load_mem(a, sp, v.off + tag_off, 8, false)
+        c.cmp_ri(a, 0, 64)
+    } else {
+        c.load_mem(a, sp, v.off, 1, false)
+        c.cmp_ri(a, 0, 64)
+    }
+    return Ok(void)
+}
+
+fn emit_match(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, DirectError] {
+    let cur = b.cur
+    let c = b.code
+    let v = value(b, ins.op0)?
+    let t = cur.type_row(v.tid)?
+    let done = c.new_label()
+    for i in 0..u32_to_i64(ins.op2) {
+        let id = cur.extra_at(u32_to_i64(ins.op1) + i)?
+        if id >= b.pod.insts_len { return Err(DirectError.InvalidCbpir("match arm index")) }
+        let arm = cur.inst_row(u32_to_i64(b.pod.insts_start) + u32_to_i64(id))?
+        if arm.opcode != CBPIR_OP_MATCH_ARM { return Err(DirectError.InvalidCbpir("match arm")) }
+        let next = c.new_label()
+        let meta = u32_to_i64(arm.op2)
+        let count = cur.extra_at(meta + 3)?
+        let pat = arm.op1
+        if pat == CBPIR_PAT_VARIANT && t.kind == CBPIR_TY_ENUM {
+            let tag = cur.extra_at(meta)?
+            c.load_mem(reg_rax(), reg_rsp(), v.off, enum_tag_size(t.tag_bits), false)
+            c.mov_ri64(reg_rcx(), builtin.to[u64](tag))
+            c.alu_rr(ALU_CMP, reg_rax(), reg_rcx(), 64)
+            c.jcc_label(X64Cond.Ne, next)
+        } else if (pat == CBPIR_PAT_SOME || pat == CBPIR_PAT_NONE_OPT) && t.kind == CBPIR_TY_OPT {
+            compare_sum_tag(b, v)?
+            c.jcc_label(if pat == CBPIR_PAT_SOME { X64Cond.E } else { X64Cond.Ne }, next)
+        } else if pat != CBPIR_PAT_DEFAULT {
+            return Err(DirectError.Fallback("Win64 match pattern"))
+        }
+        let depth = b.locals.len()
+        if count != 0 {
+            let kind = cur.extra_at(meta + 4)?
+            if pat != CBPIR_PAT_SOME || count != 1 || kind != CBPIR_XTAG_BINDING {
+                return Err(DirectError.Fallback("Win64 match binding"))
+            }
+            let name = cur.extra_at(meta + 5)?
+            let pos = cur.sum_offset_for_abi(v.tid, false, DirectAbi.Win64)?
+            let payload = home(cur, t.first, v.off + pos)?
+            b.locals.push(Win64Binding { name: name, slot: payload })
+        }
+        let result = if (arm.flags & CBPIR_IF_AUX_A) != 0 { value(b, arm.op0)? } else { block(b, arm.op0)? }
+        if dst.size != 0 {
+            if dst.size != result.size { return Err(DirectError.Fallback("match result conversion")) }
+            copy_bytes(c, reg_rsp(), dst.off, reg_rsp(), result.off, dst.size)
+        }
+        while b.locals.len() > depth { let _ = b.locals.pop() }
+        c.jmp_label(done)
+        c.bind_label(next)
+    }
+    c.bind_label(done)
+    return Ok(void)
+}
+
 fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
     if idx >= b.homes.len() { return Err(DirectError.InvalidCbpir("instruction out of bounds")) }
     let cur = b.cur
@@ -672,6 +746,22 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
             win64_trap_if(b, X64Cond.Be, 0, "invalid unicode scalar value in char cast")?
         }
         c.store_mem(a, sp, dst.off, dst.size)
+    } else if op == CBPIR_OP_UNREACHABLE {
+        c.ud2()
+    } else if op == CBPIR_OP_MATCH {
+        emit_match(b, ins, dst)?
+    } else if op == CBPIR_OP_ENUM_CTOR {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        if args.len() != 3 || args.index_get(2).tag != CBPIR_XTAG_CONST {
+            return Err(DirectError.Fallback("Win64 enum payload"))
+        }
+        let t = cur.type_row(dst.tid)?
+        let tag = cur.const_row(args.index_get(2).payload)?
+        zero_bytes(c, sp, dst.off, dst.size)
+        c.mov_ri64(a, tag.bits_or_off)
+        c.store_mem(a, sp, dst.off, enum_tag_size(t.tag_bits))
     } else if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
         let cond = value(b, ins.op0)?
         let no = c.new_label()
@@ -881,19 +971,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         let t = cur.type_row(v.tid)?
         let yes = c.new_label()
         let end = c.new_label()
-        if cur.niche_opt(v.tid) {
-            let vt = cur.type_row(v.tid)?
-            let Some(probe) = cur.niche_probe(vt.first)? else { return Err(DirectError.Fallback("missing option niche")) }
-            c.load_mem(a, sp, v.off + probe.0, probe.1, false)
-            c.cmp_ri(a, probe.2, 64)
-        } else if cur.nullable_opt(v.tid) {
-            let tag_off = nullable_tag_offset(cur, v.tid)?
-            c.load_mem(a, sp, v.off + tag_off, 8, false)
-            c.cmp_ri(a, 0, 64)
-        } else {
-            c.load_mem(a, sp, v.off, 1, false)
-            c.cmp_ri(a, 0, 64)
-        }
+        compare_sum_tag(b, v)?
         c.jcc_label(X64Cond.Ne, yes)
         let mut err = home(cur, CBPIR_NONE, 0)?
         if t.kind == CBPIR_TY_RES {
