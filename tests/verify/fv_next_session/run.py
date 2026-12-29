@@ -78,6 +78,13 @@ fn positive(x: i32) -> i32 { return x }
         self.assertEqual(rerun["function_cache_hits"] + rerun["vc_cache_hits"], 0)
         self.assertNotEqual(before, self.calls.read_text())
 
+    def test_frame_and_solver_policy(self):
+        src = "@ensures(result == x)\nfn same(x: i32) -> i32 { let y = x; return y }\n"
+        self.verify(src)
+        changed = src.replace("let y", "let mut y")
+        for report in [self.verify(changed), self.verify(changed, "--rlimit", "1000000")]:
+            self.assertEqual(report["function_cache_hits"] + report["vc_cache_hits"], 0)
+
     def test_no_diagnostic_hits(self):
         src = "@ensures(result == x)\nfn same(x: i32) -> i32 { return x }\n"
         for answer, code in [("echo timeout", 10), ("exit 1", 2), ("echo unknown", 10)]:

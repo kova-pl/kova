@@ -3,7 +3,7 @@ package stage1.verify.proof_session
 
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
-import stage1.kova_hir_pool.{hir_i64, hir_u32}
+import stage1.kova_hir_pool.{hir_i64, hir_u32, HIR_NONE}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, UsedAxiomRecord,
@@ -35,6 +35,29 @@ pub struct ProofSession {
     pub timeout_ms: i64,
     pub unroll: i64,
     pub rlimit: i64,
+}
+
+// The VC projection omits the local body. Keep changes in inferred ownership,
+// parameter passing and loan relationships visible even for identical SMT.
+pub fn proof_frame(hir: TypedHir, f: HirFunc) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(f"{f.effect_flags}/{f.effects_of_param_mask}/{f.cbpir_flags}/")
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        out.append(f"{p.is_mut}/{p.is_move}/{p.is_self}/{p.is_callback}/")
+    }
+    if hir_i64(f.body_id) < hir.bodies.len() {
+        let body = hir.bodies.index_get(hir_i64(f.body_id))
+        let start = hir_i64(body.local_start)
+        for i in 0..hir_i64(body.local_len) {
+            let local = hir.locals.index_get(start + i)
+            let owner = if local.loan_owner_local == HIR_NONE { -1 } else { hir_i64(local.loan_owner_local) - start }
+            out.append(semantic_field(hir.pool.canonical_type_key(local.type_id)))
+            out.append(f"{local.is_mut}/{local.is_param}/{local.is_unique}/{local.is_tls_ref}/{owner}/")
+        }
+    }
+    return blake3_hex(out.finish())
 }
 
 // The closure includes typed signatures, concrete instantiations, contracts,
