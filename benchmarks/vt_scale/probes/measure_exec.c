@@ -1,3 +1,4 @@
+// verify_cmd: cc -std=c11 -Wall -Wextra -Werror -fsyntax-only benchmarks/vt_scale/probes/measure_exec.c && python3 -B -m unittest discover -s benchmarks/vt_scale/tests -v && git diff --check
 // Fork from a small, fresh address space. Linux retains pre-exec RSS in wait4.
 #define _DEFAULT_SOURCE
 #include <stdio.h>
