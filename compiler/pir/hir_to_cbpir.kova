@@ -2,6 +2,8 @@
 //! Orchestrates module/decl/vtable/pod emission and exposes `hir_emit_cbpir*`.
 package stage1.pir.hir_to_cbpir
 
+import stage1.pir.cbpir_places.{cbpir_index_writes}
+import stage1.pir.abi_table.{abi_wire_flags}
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
     HIR_CONTRACT_ENSURES,
@@ -14,6 +16,8 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
+    CbpirCleanupBinding, cbpir_emit_cleanup, CBPIR_BIND_GUARD, CBPIR_BIND_INIT, CBPIR_BIND_MOVE,
+    CBPIR_BIND_WRITE, CBPIR_OP_SET,
     CbpirBlock, CbpirFile, CbpirFuncDecl, CbpirGlobal, CbpirInternPool,
     CbpirPod, CbpirSpan, CbpirVariant,
     CBPIR_BLKF_ENTRY, CBPIR_FN_ALWAYSINLINE, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN,
@@ -37,7 +41,7 @@ import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
 import stage1.pir.hir_to_cbpir_stmt.{h2c_enter_exclusive, h2c_drop_permit_env, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_boundary_uses_suspend_abi}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
-import stage1.pir.cleanup_obligations.{CoPlaceHead}
+import stage1.pir.cleanup_obligations.{CoPlaceHead, PLACE_AGG, PLACE_TEMP}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
 import stage1.pir.pir_range_bce.{pir_range_bce_pool}
 import stage1.pir.multiversion.{pir_multiversion_pool}
@@ -47,7 +51,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.encoding.{ByteString, hex_encode_bytes}
 import std.fmt.{fmt_i64}
-import std.text.{byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
+import std.text.{parse_i64, byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
 
 // Hex keeps package separators and type punctuation injective through assembly.
 fn h2c_link_component(key: String) -> String {
@@ -712,7 +716,87 @@ fn h2c_emit_files(mut ctx: H2cCtx, file_paths: DomainVec[String]) -> Result[void
     return Ok(void)
 }
 
-fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
+fn h2c_guard_path(pool: CbpirInternPool, path: String) -> Result[void, String] {
+    let mut start: i64 = if starts_with(path, ".") { 1 } else { 0 }
+    while start < byte_len(path) {
+        let end = find_byte_offset(path, ".", start) ?? byte_len(path)
+        let field = parse_i64(byte_slice(path, start, end)) ?? { return Err("invalid drop projection") }
+        if field < 0 || field >= h2c_i64(CBPIR_NONE) { return Err("invalid drop field") }
+        let _ = pool.push_extra(h2c_u32(field))?
+        start = end + 1
+    }
+    return Ok(void)
+}
+
+fn h2c_commit_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
+                     guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
+    cleanup_record_guards(guards, pb.fn_id, pb)
+    let rows = DomainVec[CbpirCleanupBinding].new()
+    let fields = DomainVec[u32].new()
+    defer rows.drop()
+    let writes = cbpir_index_writes(pb.insts, pb.blocks, ctx.pool.extra_u32, fields)
+    defer writes.drop()
+    defer fields.drop()
+    for i in 0..pb.insts.len() {
+        let ins = pb.insts.index_get(i)
+        if ins.opcode != CBPIR_OP_LET && ins.opcode != CBPIR_OP_SET && ins.opcode != CBPIR_OP_VAR { continue }
+        let mut first: i64 = 0
+        let mut end: i64 = 0
+        let mut dst = ins.op0
+        let mut role = CBPIR_BIND_GUARD
+        let mut rhs = CBPIR_NONE
+        if ins.opcode == CBPIR_OP_LET {
+            role = CBPIR_BIND_INIT
+        } else if ins.opcode == CBPIR_OP_SET {
+            let write = writes.get(h2c_u32(i)) ?? { continue }
+            dst = write.root
+            first = write.first
+            end = write.end
+            role = CBPIR_BIND_WRITE
+            rhs = write.rhs
+        }
+        if dst == CBPIR_NONE { continue }
+        let mut root = dst
+        let mut kind = PLACE_TEMP
+        let mut owner = CBPIR_NONE
+        let start = ctx.pool.extra_u32.len()
+        let key = (h2c_i64(pb.fn_id) << 32) | h2c_i64(dst)
+        if let Some(place) = guards.get(key) {
+            if place.owner < 0 { continue }
+            kind = place.kind
+            owner = h2c_u32(place.owner)
+            if kind != PLACE_AGG { root = pb.local_syms.get(place.owner) ?? dst }
+            h2c_guard_path(ctx.pool, place.path)?
+            if rhs < h2c_u32(i) {
+                let val = pb.insts.index_get(h2c_i64(rhs))
+                if val.opcode == CBPIR_OP_CONST && h2c_i64(val.op0) < ctx.pool.consts.len() {
+                    role = if ctx.pool.consts.index_get(h2c_i64(val.op0)).bits_or_off == 0 {
+                        CBPIR_BIND_MOVE
+                    } else { CBPIR_BIND_INIT }
+                }
+            }
+        } else {
+            if ins.opcode == CBPIR_OP_VAR { continue }
+            while end > first {
+                end -= 1
+                let _ = ctx.pool.push_extra(fields.index_get(end))?
+            }
+        }
+        rows.push(CbpirCleanupBinding {
+            inst: h2c_u32(i), role: role, destination: dst, root: root, owner: owner,
+            kind: h2c_u32(kind), path_start: h2c_u32(start), path_len: h2c_u32(ctx.pool.extra_u32.len() - start)
+        })
+    }
+    let handle = cbpir_emit_cleanup(ctx.pool, rows)?
+    let pi = ctx.pool.pods.len()
+    h2c_commit_pod(mut ctx, pb, span)?
+    let mut pod = ctx.pool.pods.index_get(pi)
+    pod.reserved = handle
+    ctx.pool.pods.index_set(pi, pod)
+    return Ok(void)
+}
+
+fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
     // Identify the permit discard continuation by ABI slot before lowering
     // any bodies. Expression hooks operate on private copies of H2cCtx.
     let native_task = ctx.hir.module.sdk_origin == HIR_SOURCE_STD && ctx.hir.module.pkg_name == "std.task"
@@ -776,8 +860,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             return Err(err)
         }
         pb = rb.1
-        if verify_cleanup { cleanup_record_guards(guards, cb_fn_id, pb) }
-        let commit_res = h2c_commit_pod(mut ctx, pb, f.span)
+        let commit_res = h2c_commit_places(mut ctx, pb, f.span, guards)
         pb.destroy()
         commit_res?
         bi += 1
@@ -934,8 +1017,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             cleanups_len: h2c_u32(cleanups.len()),
             flags: CBPIR_BLKF_ENTRY
         })
-        if verify_cleanup { cleanup_record_guards(guards, cb_fn_id, pb) }
-        let commit_res = h2c_commit_pod(mut ctx, pb, cl.span)
+        let commit_res = h2c_commit_places(mut ctx, pb, cl.span, guards)
         pb.destroy()
         commit_res?
         ci += 1
@@ -1054,7 +1136,7 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
     h2c_emit_files(mut ctx, file_paths)?
     let guards = DomainMap[i64, CoPlaceHead].new()
     defer guards.drop()
-    h2c_emit_function_pods(mut ctx, verify_cleanup, guards)?
+    h2c_emit_function_pods(mut ctx, guards)?
     cbpir_preopt_pool(ctx.pool)?
     pir_range_bce_pool(ctx.pool)?
     cbpir_opt_bce_pool(ctx.pool)?
@@ -1076,16 +1158,41 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
     ctx.mod_flags = pir_coro_split_pool_with_cleanup_check(ctx.pool, ctx.mod_flags, verify_cleanup)?
     verify_types(ctx.pool) catch msg { return Err("post-split " + msg) }
 
+    // Freeze the same wire policy for imported declarations, inline copies,
+    // synthesized thunks and the synchronous wrappers left by the splitter.
+    for i in 0..ctx.pool.funcs.len() {
+        let mut fd = ctx.pool.funcs.index_get(i)
+        let kind: u8 = if fd.ret_type == CBPIR_NONE { 0 } else {
+            ctx.pool.types.index_get(h2c_i64(fd.ret_type)).kind
+        }
+        let mut borrow = false
+        for j in 0..h2c_i64(fd.params_len) {
+            let f = ctx.pool.fields.index_get(h2c_i64(fd.params_start) + j)
+            if (f.flags & (CBPIR_FIELDF_BORROW_LARGE | CBPIR_FIELDF_BORROW_REF)) != 0 {
+                borrow = true
+                break
+            }
+        }
+        let flags = abi_wire_flags(fd.flags, kind, borrow)
+        if flags != fd.flags {
+            fd.flags = flags
+            ctx.pool.funcs.index_set(i, fd)
+        }
+    }
+
     // Offset every pod's scopes_start past the contiguous spans slice in section 13 (SpanScopeTab).
+    // Raw SSA wrappers have no named guard bindings. Still distinguish them
+    // from legacy input so cleanup never guesses roles from SSA names.
+    let empty_rows = DomainVec[CbpirCleanupBinding].new()
+    defer empty_rows.drop()
+    let empty_handle = cbpir_emit_cleanup(ctx.pool, empty_rows)?
     let span_total = h2c_u32(ctx.pool.spans.len())
     let mut pi: i64 = 0
     while pi < ctx.pool.pods.len() {
         let mut p = ctx.pool.pods.index_get(pi)
-        if p.scopes_len > 0 {
-            p.scopes_start = p.scopes_start + span_total
-            let mut pods_ref = ctx.pool.pods
-            let _ = pods_ref.set(pi, p)
-        }
+        if p.reserved == 0 { p.reserved = empty_handle }
+        if p.scopes_len > 0 { p.scopes_start = p.scopes_start + span_total }
+        ctx.pool.pods.index_set(pi, p)
         pi += 1
     }
 

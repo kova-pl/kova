@@ -1,0 +1,520 @@
+//! Recover static assignment places from CBPIR instructions.
+package stage1.pir.cbpir_places
+
+import stage1.storage.bytes.{DomainBytes}
+import stage1.pir.cbpir_format.{
+    CbpirPod, CbpirCleanupBinding, cbpir_cleanup_count, cbpir_cleanup_row, cbpir_cleanup_lookup,
+    cbpir_read_inst, cbpir_read_block, cbpir_read_extra_u32, cbpir_read_section_dir,
+    cbpir_read_const, cbpir_read_type, cbpir_read_sym_str, CBPIR_CONST_BOOL, CBPIR_TY_BOOL, CBPIR_OP_CONST,
+    CBPIR_PLACE_ROOT_DROP, CBPIR_BIND_INIT, CBPIR_BIND_MOVE, CBPIR_BIND_GUARD, CBPIR_BIND_WRITE,
+    CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_VAR, CBPIR_OP_DEREF,
+    CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, CBPIR_OP_NE, CBPIR_OP_NOT, CBPIR_TY_RES, CBPIR_TY_U64, CBPIR_TY_PTR_MUT,
+    CBPIR_OP_INVOKE, CBPIR_IF_DYN_SYNC, CBPIR_TY_FNPTR, CBPIR_TYF_C_ABI, CBPIR_TY_VOID, CBPIR_CONST_INT,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_EXPR_STMT, cbpir_read_func,
+    CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_PARAM, CBPIR_OP_VOID_VAL, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_COPY, CBPIR_OP_LOAD, CBPIR_OP_EXTRACT, CBPIR_OP_CAST, CBPIR_OP_ADDRESS_OF,
+    CBPIR_OP_NEG, CBPIR_OP_BITCAST, CBPIR_OP_WIDEN, CBPIR_OP_WRAP, CBPIR_OP_INTOP,
+    CBPIR_OP_ADD, CBPIR_OP_LT, CBPIR_OP_REM, CBPIR_OP_STR_CONCAT, CBPIR_OP_INSERT,
+    CBPIR_XTAG_VALUE, CBPIR_XTAG_SYM, CBPIR_XTAG_BINDING, CbpirInst, CbpirBlock
+}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+// A binding captures the address at definition time. Never chase another
+// mutable pointer later using the bindings at the use site.
+fn cbpir_rebind_address(insts: DomainVec[CbpirInst], aliases: DomainMap[u32, u32],
+                            dst: u32, rhs: u32, at: u32) -> void {
+    let _ = aliases.remove(dst)
+    if rhs >= at || builtin.to[i64](rhs) >= insts.len() { return }
+    let addr = insts.index_get(builtin.to[i64](rhs))
+    if addr.opcode != CBPIR_OP_ADDR_LOCAL || addr.op1 > 1 { return }
+    if addr.op1 == 1 {
+        let mut id = addr.op0
+        let mut limit = rhs
+        while id < limit {
+            let place = insts.index_get(builtin.to[i64](id))
+            if place.opcode == CBPIR_OP_VAR { break }
+            if place.opcode != CBPIR_OP_FIELD { return }
+            limit = id
+            id = place.op0
+        }
+        if id >= limit { return }
+    }
+    let _ = aliases.insert(dst, rhs)
+}
+
+pub struct CbpirWrite {
+    pub root: u32,
+    pub rhs: u32,
+    pub first: i64,
+    pub end: i64,
+}
+
+fn cbpir_write_root(insts: DomainVec[CbpirInst], aliases: DomainMap[u32, u32],
+                    value: u32, at: u32, fields: DomainVec[u32]) -> u32 {
+    let mut id = value
+    let mut limit = at
+    while id < limit {
+        let ins = insts.index_get(builtin.to[i64](id))
+        if ins.opcode == CBPIR_OP_VAR { return ins.op0 }
+        limit = id
+        if ins.opcode == CBPIR_OP_FIELD {
+            fields.push(ins.op1)
+            id = ins.op0
+        } else if ins.opcode == CBPIR_OP_DEREF && ins.op0 < id {
+            let ptr = insts.index_get(builtin.to[i64](ins.op0))
+            if ptr.opcode != CBPIR_OP_VAR { break }
+            let def = aliases.get(ptr.op0) ?? CBPIR_NONE
+            if def >= at { break }
+            let addr = insts.index_get(builtin.to[i64](def))
+            if addr.op1 == 0 { return addr.op0 }
+            limit = def
+            id = addr.op0
+        } else { break }
+    }
+    return CBPIR_NONE
+}
+
+// An operand can be emitted before an earlier statement and evaluated after
+// it. Follow value edges, treating calls, control flow and opaque encodings as
+// barriers. Only direct, call-free expression trees preserve address aliases.
+fn cbpir_preserves_aliases(insts: DomainVec[CbpirInst], value: u32, at: u32,
+                           work: DomainVec[u32], seen: DomainMap[u32, bool]) -> bool {
+    work.clear()
+    seen.clear()
+    work.push(value)
+    while !work.is_empty() {
+        let id = work.pop() ?? { return false }
+        if id >= at { return false }
+        if seen.insert(id, true).is_some() { continue }
+        let ins = insts.index_get(builtin.to[i64](id))
+        let op = ins.opcode
+        if op == CBPIR_OP_VAR || op == CBPIR_OP_CONST || op == CBPIR_OP_PARAM ||
+           op == CBPIR_OP_VOID_VAL || op == CBPIR_OP_FN_ADDR ||
+           (op == CBPIR_OP_ADDR_LOCAL && ins.op1 == 0) { continue }
+        if op == CBPIR_OP_FIELD || op == CBPIR_OP_COPY || op == CBPIR_OP_LOAD ||
+           op == CBPIR_OP_EXTRACT || op == CBPIR_OP_CAST || op == CBPIR_OP_ADDRESS_OF ||
+           op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN || op == CBPIR_OP_WRAP ||
+           (op >= CBPIR_OP_NEG && op <= CBPIR_OP_DEREF) ||
+           (op == CBPIR_OP_ADDR_LOCAL && ins.op1 == 1) {
+            work.push(ins.op0)
+        } else if (op >= CBPIR_OP_ADD && op <= CBPIR_OP_LT) || op == CBPIR_OP_INSERT ||
+                  (op >= CBPIR_OP_REM && op <= CBPIR_OP_STR_CONCAT) || op == CBPIR_OP_INTOP {
+            work.push(ins.op0)
+            work.push(ins.op1)
+        } else { return false }
+    }
+    return true
+}
+
+// Keys are pod-local statement IDs. Fields are accumulated leaf first.
+pub fn cbpir_index_writes(insts: DomainVec[CbpirInst], blocks: DomainVec[CbpirBlock],
+                          extra: DomainVec[u32], fields: DomainVec[u32]) -> DomainMap[u32, CbpirWrite] {
+    let writes = DomainMap[u32, CbpirWrite].new()
+    let aliases = DomainMap[u32, u32].new()
+    let work = DomainVec[u32].new()
+    let seen = DomainMap[u32, bool].new()
+    defer work.drop()
+    defer seen.drop()
+    defer aliases.drop()
+    for b in 0..blocks.len() {
+        let block = blocks.index_get(b)
+        aliases.clear()
+        for j in 0..builtin.to[i64](block.insts_len) {
+            let id = extra.index_get(builtin.to[i64](block.insts_start) + j)
+            let at = builtin.to[i64](id)
+            let ins = insts.index_get(at)
+            if ins.opcode == CBPIR_OP_LET {
+                if !aliases.is_empty() && !cbpir_preserves_aliases(insts, ins.op1, id, work, seen) {
+                    aliases.clear()
+                }
+                cbpir_rebind_address(insts, aliases, ins.op0, ins.op1, id)
+                continue
+            }
+            if ins.opcode != CBPIR_OP_SET {
+                aliases.clear()
+                continue
+            }
+            let es = builtin.to[i64](ins.op0)
+            let n = builtin.to[i64](ins.op1)
+            if n < 4 || es + n > extra.len() { aliases.clear(); continue }
+            let tag = extra.index_get(es)
+            let width: i64 = if tag == CBPIR_XTAG_BINDING { 5 } else { 4 }
+            if n != width || extra.index_get(es + n - 2) != CBPIR_XTAG_VALUE {
+                aliases.clear()
+                continue
+            }
+            let first = fields.len()
+            let mut dst = extra.index_get(es + 1)
+            let rhs = extra.index_get(es + n - 1)
+            if !aliases.is_empty() && (!cbpir_preserves_aliases(insts, rhs, id, work, seen) ||
+               (tag == CBPIR_XTAG_VALUE && !cbpir_preserves_aliases(insts, dst, id, work, seen))) {
+                aliases.clear()
+            }
+            if tag == CBPIR_XTAG_VALUE {
+                dst = cbpir_write_root(insts, aliases, dst, id, fields)
+            } else if tag != CBPIR_XTAG_SYM && tag != CBPIR_XTAG_BINDING { dst = CBPIR_NONE }
+            if dst == CBPIR_NONE { aliases.clear(); continue }
+            if first == fields.len() { cbpir_rebind_address(insts, aliases, dst, rhs, id) }
+            let _ = writes.insert(id, CbpirWrite { root: dst, rhs: rhs, first: first, end: fields.len() })
+        }
+    }
+    return writes
+}
+
+// Copy just this pod's statement lists and SET tuples. Pod-local value IDs
+// stay unchanged. Never use a cleanup row to locate a reaching definition.
+fn cbpir_decode_writes(blob: DomainBytes, pod: CbpirPod, insts: DomainVec[CbpirInst],
+                       blocks: DomainVec[CbpirBlock], words: DomainVec[u32]) -> Result[void, String] {
+    for i in 0..builtin.to[i64](pod.insts_len) {
+        let mut ins = cbpir_read_inst(blob, pod.insts_start + builtin.lossy_to[u32](i))?
+        if ins.opcode == CBPIR_OP_SET {
+            if ins.op1 != 4 && ins.op1 != 5 { return Err("cbpir_verify: malformed SET") }
+            let start = ins.op0
+            ins.op0 = builtin.lossy_to[u32](words.len())
+            for j in 0..builtin.to[i64](ins.op1) {
+                words.push(cbpir_read_extra_u32(blob, start + builtin.lossy_to[u32](j))?)
+            }
+        }
+        insts.push(ins)
+    }
+    let seen = DomainMap[u32, bool].new()
+    defer seen.drop()
+    for b in 0..builtin.to[i64](pod.blocks_len) {
+        let mut block = cbpir_read_block(blob, pod.blocks_start + builtin.lossy_to[u32](b))?
+        let start = block.insts_start
+        block.insts_start = builtin.lossy_to[u32](words.len())
+        for j in 0..builtin.to[i64](block.insts_len) {
+            let id = cbpir_read_extra_u32(blob, start + builtin.lossy_to[u32](j))?
+            if id >= pod.insts_len { return Err("cbpir_verify: invalid statement") }
+            if insts.index_get(builtin.to[i64](id)).opcode == CBPIR_OP_SET && seen.insert(id, true).is_some() {
+                return Err("cbpir_verify: ambiguous reaching definition for SET")
+            }
+            words.push(id)
+        }
+        blocks.push(block)
+    }
+    return Ok(void)
+}
+
+fn cbpir_guard_bit(blob: DomainBytes, insts: DomainVec[CbpirInst], rhs: u32, at: u32) -> Result[u64, String] {
+    if rhs >= at { return Err("cbpir_verify: invalid guard value") }
+    let val = insts.index_get(builtin.to[i64](rhs))
+    if val.opcode != CBPIR_OP_CONST { return Err("cbpir_verify: nonconstant guard") }
+    let c = cbpir_read_const(blob, val.op0)?
+    let ty = cbpir_read_type(blob, val.type_id)?
+    if c.type_id != val.type_id || ty.kind != CBPIR_TY_BOOL ||
+       c.len_or_hi != CBPIR_CONST_BOOL || c.bits_or_off > 1 {
+        return Err("cbpir_verify: non-boolean guard")
+    }
+    return Ok(c.bits_or_off)
+}
+
+// Guard places describe the guarded payload, not a projection of the bool.
+// The HIR owns this mapping. Require every use and update to agree with it.
+fn cbpir_same_guard(blob: DomainBytes, a: CbpirCleanupBinding, b: CbpirCleanupBinding) -> Result[bool, String] {
+    if a.kind != b.kind || a.owner != b.owner || a.root != b.root || a.path_len != b.path_len {
+        return Ok(false)
+    }
+    for j in 0..builtin.to[i64](a.path_len) {
+        let k = builtin.lossy_to[u32](j)
+        if cbpir_read_extra_u32(blob, a.path_start + k)? != cbpir_read_extra_u32(blob, b.path_start + k)? {
+            return Ok(false)
+        }
+    }
+    return Ok(true)
+}
+
+fn cbpir_drop_inst(blob: DomainBytes, pod: CbpirPod, id: u32) -> Result[CbpirInst, String] {
+    if id >= pod.insts_len { return Err("cbpir_verify: invalid drop operand") }
+    return cbpir_read_inst(blob, pod.insts_start + id)
+}
+
+// The emitter gives each runtime check a single successor statement. Do
+// not exempt a whole subtree just because it contains an erased invoke.
+fn cbpir_drop_target(blob: DomainBytes, pod: CbpirPod, br: CbpirInst) -> Result[CbpirInst, String] {
+    if br.opcode != CBPIR_OP_BRANCH || br.flags != CBPIR_IF_AUX_A ||
+       br.op1 >= pod.blocks_len || br.op2 != CBPIR_NONE {
+        return Err("cbpir_verify: invalid predicate branch")
+    }
+    let block = cbpir_read_block(blob, pod.blocks_start + br.op1)?
+    if block.insts_len != 1 || block.tail_inst != CBPIR_NONE || block.cleanups_len != 0 {
+        return Err("cbpir_verify: ambiguous predicate target")
+    }
+    let stmt = cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, block.insts_start)?)?
+    if stmt.opcode == CBPIR_OP_EXPR_STMT && stmt.op1 == 2 &&
+       cbpir_read_extra_u32(blob, stmt.op0)? == CBPIR_XTAG_VALUE {
+        return cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, stmt.op0 + 1)?)
+    }
+    return Ok(stmt)
+}
+
+// h2c_drop_env_ptr tests the pointer and then its header. The synchronous
+// destructor must be loaded from that exact header and receive that pointer.
+fn cbpir_env_predicate(blob: DomainBytes, pod: CbpirPod, br: CbpirInst, test: CbpirInst) -> Result[u32, String] {
+    let flag = cbpir_read_type(blob, test.type_id)?
+    let lhs = cbpir_drop_inst(blob, pod, test.op0)?
+    let rhs = cbpir_drop_inst(blob, pod, test.op1)?
+    if test.opcode != CBPIR_OP_NE || flag.kind != CBPIR_TY_BOOL ||
+       (lhs.opcode != CBPIR_OP_CAST && lhs.opcode != CBPIR_OP_DEREF) ||
+       rhs.opcode != CBPIR_OP_CONST || rhs.type_id != lhs.type_id {
+        return Err("cbpir_verify: invalid environment predicate")
+    }
+    let env = cbpir_drop_inst(blob, pod, lhs.op0)?
+    let ptr = cbpir_read_type(blob, env.type_id)?
+    let word = cbpir_read_type(blob, lhs.type_id)?
+    let zero = cbpir_read_const(blob, rhs.op0)?
+    if ptr.kind != CBPIR_TY_PTR_MUT || ptr.first != lhs.type_id || word.kind != CBPIR_TY_U64 ||
+       zero.type_id != lhs.type_id || zero.len_or_hi != CBPIR_CONST_INT || zero.bits_or_off != 0 {
+        return Err("cbpir_verify: invalid environment pointer test")
+    }
+    let mut target = cbpir_drop_target(blob, pod, br)?
+    let mut header_id = test.op0
+    if lhs.opcode == CBPIR_OP_CAST {
+        if target.opcode != CBPIR_OP_BRANCH { return Err("cbpir_verify: expected environment header guard") }
+        let live = cbpir_drop_inst(blob, pod, target.op0)?
+        let header = cbpir_drop_inst(blob, pod, live.op0)?
+        if live.opcode != CBPIR_OP_NE || live.type_id != test.type_id || live.op1 != test.op1 ||
+           header.opcode != CBPIR_OP_DEREF || header.op0 != lhs.op0 || header.type_id != lhs.type_id {
+            return Err("cbpir_verify: mismatched environment header")
+        }
+        header_id = live.op0
+        target = cbpir_drop_target(blob, pod, target)?
+    }
+    if target.opcode != CBPIR_OP_INVOKE || target.flags != CBPIR_IF_DYN_SYNC ||
+       target.op1 != 1 || cbpir_read_extra_u32(blob, target.op0)? != lhs.op0 {
+        return Err("cbpir_verify: invalid environment destructor")
+    }
+    let addr = cbpir_drop_inst(blob, pod, target.op2)?
+    let sig = cbpir_read_type(blob, addr.type_id)?
+    let ret = cbpir_read_type(blob, target.type_id)?
+    if addr.opcode != CBPIR_OP_CAST || addr.op0 != header_id || sig.kind != CBPIR_TY_FNPTR ||
+       (sig.flags & CBPIR_TYF_C_ABI) == 0 || sig.extra_len != 1 || sig.first != target.type_id ||
+       ret.kind != CBPIR_TY_VOID {
+        return Err("cbpir_verify: mismatched environment destructor")
+    }
+    // h2c_env_drop_sig erases the header pointer to *mut void.
+    let param = cbpir_read_type(blob, cbpir_read_extra_u32(blob, sig.extra_start)?)?
+    if param.kind != CBPIR_TY_PTR_MUT || param.first != sig.first {
+        return Err("cbpir_verify: invalid environment destructor parameter")
+    }
+    return Ok(lhs.op0)
+}
+
+// The exemption is keyed by instruction ID. Require one statement occurrence
+// so a second block cannot reuse the proof from the spawn staging block.
+fn cbpir_spawn_binding(blob: DomainBytes, pod: CbpirPod, id: u32, result: u32) -> Result[CbpirInst, String] {
+    let mut binding = CBPIR_NONE
+    for b in 0..builtin.to[i64](pod.blocks_len) {
+        let block = cbpir_read_block(blob, pod.blocks_start + builtin.lossy_to[u32](b))?
+        if block.tail_inst == id { return Err("cbpir_verify: spawn branch used as block tail") }
+        for k in 0..builtin.to[i64](block.insts_len) {
+            let at = block.insts_start + builtin.lossy_to[u32](k)
+            if cbpir_read_extra_u32(blob, at)? != id { continue }
+            if binding != CBPIR_NONE || k == 0 || k + 1 != builtin.to[i64](block.insts_len) ||
+               block.tail_inst != result {
+                return Err("cbpir_verify: ambiguous spawn cleanup binding")
+            }
+            binding = cbpir_read_extra_u32(blob, at - 1)?
+            if binding >= pod.insts_len { return Err("cbpir_verify: invalid spawn binding") }
+        }
+    }
+    return cbpir_drop_inst(blob, pod, binding)
+}
+
+fn cbpir_verify_spawn(blob: DomainBytes, pod: CbpirPod, id: u32, result: CbpirInst, env: u32) -> Result[void, String] {
+    let bind = cbpir_spawn_binding(blob, pod, id, result.result_id)?
+    if bind.opcode != CBPIR_OP_LET || bind.op0 != result.op0 || bind.op2 != result.type_id {
+        return Err("cbpir_verify: mismatched spawn result binding")
+    }
+    let call = cbpir_drop_inst(blob, pod, bind.op1)?
+    // AUX_A encodes an external SymId in op2, never a FuncId.
+    if call.opcode != CBPIR_OP_CALL_RESOLVED || (call.flags & CBPIR_IF_AUX_A) != 0 ||
+       call.op1 != 5 || call.type_id != result.type_id {
+        return Err("cbpir_verify: invalid spawn call")
+    }
+    let addr = cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, call.op0 + 2)?)?
+    if addr.opcode != CBPIR_OP_CAST || addr.op0 != env { return Err("cbpir_verify: mismatched spawn environment") }
+    let callee = cbpir_read_func(blob, call.op2)?
+    let link = cbpir_read_sym_str(blob, callee.link_sym)?
+    if link != "kova_fn_std_task__TaskMgr.__spawn_native" &&
+       link != "kova_fn_std_task__TaskScope.__spawn_native" &&
+       link != "kova_fn_std_task__LimitMgr.__spawn_native" {
+        return Err("cbpir_verify: unproven spawn cleanup")
+    }
+    return Ok(void)
+}
+
+// Return the value whose lifetime the branch ends. Only verified environment
+// checks have no independent place. Ordinary Result tests guard the payload.
+pub fn cbpir_predicate_place(blob: DomainBytes, pod: CbpirPod, id: u32, br: CbpirInst,
+                             test: CbpirInst) -> Result[u32, String] {
+    if test.opcode == CBPIR_OP_NE {
+        let _ = cbpir_env_predicate(blob, pod, br, test)?
+        return Ok(CBPIR_NONE)
+    }
+    let flag = cbpir_read_type(blob, test.type_id)?
+    let tag = cbpir_drop_inst(blob, pod, test.op0)?
+    if test.opcode != CBPIR_OP_NOT || tag.opcode != CBPIR_OP_EXTRACT || tag.op1 != 0 ||
+       tag.type_id != test.type_id || flag.kind != CBPIR_TY_BOOL {
+        return Err("cbpir_verify: invalid Result guard")
+    }
+    let result = cbpir_drop_inst(blob, pod, tag.op0)?
+    let ty = cbpir_read_type(blob, result.type_id)?
+    if result.opcode != CBPIR_OP_VAR || result.result_id != tag.op0 || ty.kind != CBPIR_TY_RES {
+        return Err("cbpir_verify: invalid Result source")
+    }
+    let target = cbpir_drop_target(blob, pod, br)?
+    if target.opcode == CBPIR_OP_CALL_RESOLVED && target.op1 == 1 {
+        let arg = cbpir_read_extra_u32(blob, target.op0)?
+        let _ = cbpir_drop_inst(blob, pod, arg)?
+        return Ok(arg)
+    }
+    if target.opcode != CBPIR_OP_BRANCH { return Err("cbpir_verify: invalid Result cleanup target") }
+    let present = cbpir_drop_inst(blob, pod, target.op0)?
+    let env = cbpir_env_predicate(blob, pod, target, present)?
+    let pointer = cbpir_drop_inst(blob, pod, present.op0)?
+    if pointer.opcode != CBPIR_OP_CAST {
+        return Err("cbpir_verify: missing spawn environment check")
+    }
+    cbpir_verify_spawn(blob, pod, id, result, env)?
+    return Ok(CBPIR_NONE)
+}
+
+pub fn cbpir_verify_cleanup(blob: DomainBytes, pod: CbpirPod) -> Result[void, String] {
+    let count = cbpir_cleanup_count(blob, pod.reserved)?
+    if pod.reserved == 0 { return Ok(void) }
+    let sym_dir = cbpir_read_section_dir(blob, 1)?
+    let ext_dir = cbpir_read_section_dir(blob, 10)?
+    let symbols = builtin.bitcast[i64](sym_dir.count)
+    let extra = builtin.bitcast[i64](ext_dir.count)
+    let insts = DomainVec[CbpirInst].new()
+    let blocks = DomainVec[CbpirBlock].new()
+    let words = DomainVec[u32].new()
+    let fields = DomainVec[u32].new()
+    let bindings = DomainMap[u32, CbpirCleanupBinding].new()
+    defer insts.drop()
+    defer blocks.drop()
+    defer words.drop()
+    defer fields.drop()
+    defer bindings.drop()
+    cbpir_decode_writes(blob, pod, insts, blocks, words)?
+    let writes = cbpir_index_writes(insts, blocks, words, fields)
+    defer writes.drop()
+    let mut prior: i64 = -1
+    for k in 0..count {
+        let row = cbpir_cleanup_row(blob, pod.reserved, k)?
+        if row.inst >= pod.insts_len || builtin.to[i64](row.inst) <= prior {
+            return Err("cbpir_verify: invalid cleanup instruction order")
+        }
+        prior = builtin.to[i64](row.inst)
+        if builtin.to[i64](row.destination) >= symbols || builtin.to[i64](row.root) >= symbols ||
+           row.kind < 1 || row.kind > CBPIR_PLACE_ROOT_DROP || builtin.to[i64](row.path_start) + builtin.to[i64](row.path_len) > extra {
+            return Err("cbpir_verify: invalid cleanup place")
+        }
+        if ((row.kind == 1 || row.kind == CBPIR_PLACE_ROOT_DROP) && row.path_len != 0) ||
+           (row.kind == 2 && row.path_len == 0) ||
+           (row.kind == 4 && row.path_len != 1) || (row.kind != 3 && row.owner == CBPIR_NONE) {
+            return Err("cbpir_verify: invalid cleanup projection")
+        }
+        for j in 0..builtin.to[i64](row.path_len) {
+            if cbpir_read_extra_u32(blob, row.path_start + builtin.lossy_to[u32](j))? == CBPIR_NONE {
+                return Err("cbpir_verify: invalid cleanup field")
+            }
+        }
+        let ins = insts.index_get(prior)
+        let guard = row.kind != 3
+        if let Some(binding) = bindings.get(row.destination) {
+            if (guard || binding.kind != 3) && !cbpir_same_guard(blob, binding, row)? {
+                return Err("cbpir_verify: inconsistent guard place")
+            }
+        } else {
+            let _ = bindings.insert(row.destination, row)
+        }
+        if ins.opcode == CBPIR_OP_VAR || ins.opcode == CBPIR_OP_LET {
+            let role = if ins.opcode == CBPIR_OP_VAR { CBPIR_BIND_GUARD } else { CBPIR_BIND_INIT }
+            if ins.op0 != row.destination || row.role != role {
+                return Err("cbpir_verify: invalid cleanup binding role or destination")
+            }
+            if guard {
+                if ins.opcode == CBPIR_OP_LET {
+                    let _ = cbpir_guard_bit(blob, insts, ins.op1, row.inst)?
+                } else {
+                    let ty = cbpir_read_type(blob, ins.type_id)?
+                    if ty.kind != CBPIR_TY_BOOL { return Err("cbpir_verify: non-boolean guard read") }
+                }
+            } else if ins.opcode != CBPIR_OP_LET || row.root != ins.op0 || row.path_len != 0 || row.owner != CBPIR_NONE {
+                return Err("cbpir_verify: invalid local binding")
+            }
+        } else if ins.opcode == CBPIR_OP_SET {
+            let write = writes.get(row.inst) ?? { return Err("cbpir_verify: unproven write destination") }
+            if write.root != row.destination || write.rhs >= row.inst {
+                return Err("cbpir_verify: invalid cleanup destination or RHS")
+            }
+            if guard {
+                let bit = cbpir_guard_bit(blob, insts, write.rhs, row.inst)?
+                let role = if bit == 0 { CBPIR_BIND_MOVE } else { CBPIR_BIND_INIT }
+                if row.role != role || write.first != write.end {
+                    return Err("cbpir_verify: contradictory guard assignment")
+                }
+            } else {
+                if row.role != CBPIR_BIND_WRITE || row.root != write.root || row.owner != CBPIR_NONE ||
+                   builtin.to[i64](row.path_len) != write.end - write.first {
+                    return Err("cbpir_verify: inconsistent write place")
+                }
+                for j in 0..builtin.to[i64](row.path_len) {
+                    if cbpir_read_extra_u32(blob, row.path_start + builtin.lossy_to[u32](j))? != fields.index_get(write.end - j - 1) {
+                        return Err("cbpir_verify: inconsistent write projection")
+                    }
+                }
+            }
+        } else { return Err("cbpir_verify: cleanup binding on unrelated instruction") }
+    }
+    // A later row may be the first one that identifies a guard. Check
+    // coverage after validating every row, before order analysis can
+    // interpret an unbound read of the same symbol as PLACE_TEMP.
+    for i in 0..insts.len() {
+        let ins = insts.index_get(i)
+        if ins.opcode == CBPIR_OP_BRANCH && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            // A structured drop must test a verified guard, even if no other
+            // occurrence of the symbol appears in the metadata.
+            let mut id = ins.op0
+            if id >= pod.insts_len { return Err("cbpir_verify: invalid drop condition") }
+            let mut read = insts.index_get(builtin.to[i64](id))
+            if read.opcode == CBPIR_OP_NE || read.opcode == CBPIR_OP_NOT {
+                let _ = cbpir_predicate_place(blob, pod, builtin.lossy_to[u32](i), ins, read)?
+                continue
+            }
+            while read.opcode == CBPIR_OP_COPY {
+                if read.op0 >= id { return Err("cbpir_verify: invalid guard copy") }
+                let src = insts.index_get(builtin.to[i64](read.op0))
+                if src.type_id != read.type_id { return Err("cbpir_verify: guard copy changes type") }
+                id = read.op0
+                read = src
+            }
+            if read.opcode != CBPIR_OP_VAR { return Err("cbpir_verify: invalid drop guard") }
+            let binding = bindings.get(read.op0) ?? { return Err("cbpir_verify: unverified drop guard") }
+            // Staged operands have no HIR owner. Their identity is the
+            // temporary symbol initialized by a verified boolean LET.
+            // Owner-backed flags require a row on every VAR below.
+            if binding.kind == 3 {
+                let init = insts.index_get(builtin.to[i64](binding.inst))
+                if init.opcode != CBPIR_OP_LET || binding.inst >= id || init.op2 != read.type_id ||
+                   cbpir_read_sym_str(blob, read.op0)? == "" {
+                    return Err("cbpir_verify: invalid temporary drop guard")
+                }
+                let _ = cbpir_guard_bit(blob, insts, init.op1, binding.inst)?
+                if insts.index_get(builtin.to[i64](init.op1)).type_id != read.type_id {
+                    return Err("cbpir_verify: temporary guard type mismatch")
+                }
+            }
+        }
+        if ins.opcode != CBPIR_OP_VAR { continue }
+        if let Some(binding) = bindings.get(ins.op0) {
+            if binding.kind != 3 && cbpir_cleanup_lookup(blob, pod.reserved, builtin.lossy_to[u32](i)).is_none() {
+                return Err("cbpir_verify: missing cleanup guard read")
+            }
+        }
+    }
+    return Ok(void)
+}

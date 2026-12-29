@@ -1590,7 +1590,10 @@ fn h2c_drop_if_live(mut ctx: H2cCtx, mut pb: PodBuilder, df_sym: u32,
         flags: 0
     })
     let df_var = pb.emit_val(CBPIR_OP_VAR, 0, ctx.bool_tid, df_sym, 0, 0, span)
-    let br_stmt = pb.emit_stmt(CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, ctx.void_tid, df_var, then_blk, CBPIR_NONE, span)
+    // Testing a parent guard during field replacement does not consume
+    // the parent. Only the branch settling its own guard is a drop edge.
+    let flags: u16 = if disarm { CBPIR_IF_AUX_A } else { 0 }
+    let br_stmt = pb.emit_stmt(CBPIR_OP_BRANCH, flags, ctx.void_tid, df_var, then_blk, CBPIR_NONE, span)
     return Ok((br_stmt, pb))
 }
 
@@ -3098,10 +3101,13 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let op = hir_i64(st.data0)
         let lhs_row = ctx.hir.exprs.index_get(hir_i64(st.data1))
         let lhs_cb_ty = h2c_map_ty(ctx, lhs_row.type_id)
-        // A numeric field of a local aggregate has a fixed address and
-        // no destructor. Keep the original field place for SET/UPDATE.
-        // Computed projections still need to be evaluated before the RHS.
-        let direct_field = lhs_row.kind == HIR_EXPR_FIELD && ctx.hir.pool.is_numeric(lhs_row.type_id) &&
+        let settle = op == H2C_TOK_EQ && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
+            h2c_has_drop_glue(ctx.hir, ctx.drop_fn_cache, lhs_row.type_id, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
+        // A local FIELD chain has a fixed address. Carry that projection
+        // directly to both the old-value drop and the SET across the join.
+        // The write index can prove it without retaining mutable aliases.
+        // Computed and pointer projections still need an address capture.
+        let direct_field = lhs_row.kind == HIR_EXPR_FIELD && (settle || ctx.hir.pool.is_numeric(lhs_row.type_id)) &&
             h2c_field_drop_key(ctx, st.data1) != ""
         let mut place_tag: u32 = CBPIR_XTAG_VALUE
         let mut place_val: u32 = CBPIR_NONE
@@ -3152,8 +3158,6 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             stmt_insts.push(pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, rhs_id, 0, 0, st.span))
             return Ok(pb)
         }
-        let settle = op == H2C_TOK_EQ && !direct_field && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
-            h2c_has_drop_glue(ctx.hir, ctx.drop_fn_cache, lhs_row.type_id, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
         if (place_tag == CBPIR_XTAG_VALUE && !direct_field) || settle {
             let tmp = h2c_fresh_tmp_sym(mut ctx, pb, "$assign_rhs_")?
             pb = tmp.1

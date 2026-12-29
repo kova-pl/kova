@@ -47,7 +47,7 @@ def compiler_package_layer(module):
         "build_dag_json",
     ):
         return 0
-    if module.startswith(("kova_hir_", "hir_facts/")):
+    if module.startswith(("kova_hir_", "hir/", "hir_facts/")):
         return 1
     if module.startswith((
         "pir/", "direct_aarch64/", "direct_common/", "direct_x86_64/", "compile_baseline/",

@@ -7,6 +7,9 @@ import build_dag
 import build_cas
 import pir_abi_image
 import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
+import stage1.pir.abi_table.{abi_target, abi_windows}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.llvm_abi.{lil_check_abi}
 import stage1.pir.cbpir_cgu.{CbpirBackendShard, cbpir_coro_mode_enables_stackless}
 import std.mem.{ArenaMgr}
 import std.alloc.{SystemAllocator, Layout}
@@ -305,9 +308,11 @@ fn lil_pir_flags(lowering: LilLowerOptions, shared: bool, legacy_spawn: bool, de
     return flags
 }
 
-fn lil_check_abi(base: i64, size: i64, lowering: LilLowerOptions, shared: bool, sharded: bool) -> Result[void, String] {
+fn lil_check_link_abi(base: i64, size: i64, lowering: LilLowerOptions, shared: bool, sharded: bool) -> Result[void, String] {
     let table = DomainMap[String, String].create()
     defer table.drop()
+    let cur = CbpirCursor.open_raw(base, size) catch e { return Err(e.message()) }
+    lil_check_abi(cur, abi_target(lowering.target.triple))?
     return abi_consistency_gate(table, base, size, AbiOptions {
         target: lowering.target.triple + "/" + lowering.target.data_layout,
         optimized: lowering.optimized, shared: shared, sharded: sharded,
@@ -319,7 +324,7 @@ pub fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                          lowering: LilLowerOptions, options: LilBackendOptions,
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
                          shard_fns: Option[DomainVec[u32]]) -> Result[bool, String] {
-    lil_check_abi(blob_addr, blob_len, lowering, shared, shard_fns.is_some())?
+    lil_check_link_abi(blob_addr, blob_len, lowering, shared, shard_fns.is_some())?
     return lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns)
 }
 
@@ -487,7 +492,7 @@ pub fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blo
                        shared: bool, legacy_spawn: bool, defines_vtables: bool,
                        shard_fns: Option[DomainVec[u32]], object: String,
                        storage: DomainVec[DomainBytes]) -> Result[void, String] {
-    lil_check_abi(blob_addr, blob_len, lowering, shared, shard_fns.is_some())?
+    lil_check_link_abi(blob_addr, blob_len, lowering, shared, shard_fns.is_some())?
     if lil_try_direct(backend, cgu.input_id, blob_addr, blob_len, cgu.target.triple,
         lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, object)? {
         return Ok(void)
@@ -531,7 +536,7 @@ pub fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, t
 pub fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget) -> bool {
     return options.release_cgus && kind == 1 && (options.opt_level == 2 || options.opt_level == 3) &&
         !options.self_link && !options.release_symbols && !options.require_materialization &&
-        options.keep_object == "" && options.split_dwarf_name == "" && !contains(target.triple, "-windows-")
+        options.keep_object == "" && options.split_dwarf_name == "" && !abi_windows(abi_target(target.triple))
 }
 
 struct LilShardWork {
@@ -1007,7 +1012,7 @@ pub fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: 
                    services: Option[LilCacheServices], cache: LilCacheConfig, manifest: String,
                    dwarf: bool) -> LilBackendResult {
     // Each shard selects bodies from this same table, including cached shards.
-    lil_check_abi(blob_addr, blob_len, lil_lower_options(options, cgu.target, false), kind == 2, true) catch message {
+    lil_check_link_abi(blob_addr, blob_len, lil_lower_options(options, cgu.target, false), kind == 2, true) catch message {
         return lil_backend_status(3, message)
     }
     let scratch = lil_object_scratch("keel-cgu-", options)

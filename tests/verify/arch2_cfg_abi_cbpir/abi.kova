@@ -1,0 +1,107 @@
+package arch2_abi
+
+import stage1.pir.abi_table.{
+    AbiCallConv, AbiPassKind, AbiTarget, abi_classify_fn, abi_parameter,
+    abi_wire_flags, abi_frame_slot, abi_target, abi_native_memory
+}
+import stage1.pir.cbpir_cgu.{CbpirCguOptions, cbpir_partition_cgus, cbpir_destroy_cgu_shards}
+import stage1.pir.cbpir_format.{
+    CBPIR_LOCAL_SHARED_MONO, CBPIR_FN_WEAK_ODR, CBPIR_FN_PINNED, CBPIR_NONE, CBPIR_OP_CALL_RESOLVED,
+    CbpirInternPool, CbpirType, CbpirFuncDecl, CbpirPod, CbpirInst,
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_SL_ENTRY, CBPIR_FN_PACKAGE_ABI,
+    CBPIR_TY_STRUCT
+}
+
+fn lanes(pass: AbiPassKind) -> i64 {
+    return match pass {
+        AbiPassKind.DirectRegs(n) => n,
+        AbiPassKind.Zst => 0,
+        AbiPassKind.IndirectByRef => -1,
+        AbiPassKind.IndirectSret => -2,
+        AbiPassKind.DirectScalar => -3
+    }
+}
+
+fn verify_profile(target: AbiTarget) {
+    for n in 0..10 {
+        let size = n * 8
+        let flags = abi_wire_flags(0, CBPIR_TY_STRUCT, true)
+        assert((flags & CBPIR_FN_PACKAGE_ABI) != 0)
+        let def = abi_classify_fn(target, flags, 1, size, false)
+        let decl = abi_classify_fn(target, CBPIR_FN_IMPORTED, 1, size, false)
+        assert(match def.convention { AbiCallConv.Kova => true, _ => false })
+        assert(match decl.convention { AbiCallConv.Kova => true, _ => false })
+        assert_eq(lanes(def.result), lanes(decl.result))
+        let param = lanes(abi_parameter(def, size, false, false))
+        assert_eq(param, lanes(abi_parameter(decl, size, false, false)))
+        let words = match target { AbiTarget.Wasm32 => n * 2, _ => n }
+        assert_eq(lanes(def.result), if size > 64 { -2 } else { words })
+        assert_eq(param, if size > 64 { -1 } else { words })
+        let sl = abi_classify_fn(target, CBPIR_FN_SL_ENTRY | CBPIR_FN_EXTERN, 1, size, false)
+        assert(match sl.convention { AbiCallConv.Stackless => true, _ => false })
+        assert_eq(lanes(sl.result), lanes(def.result))
+        assert_eq(lanes(abi_frame_slot(sl.result)), if size == 0 { 0 } else { -1 })
+    }
+}
+
+@test("declarations, definitions and indirect stackless calls agree")
+fn test_profiles() {
+    verify_profile(abi_target("aarch64-apple-darwin"))
+    verify_profile(abi_target("aarch64-unknown-linux-gnu"))
+    verify_profile(abi_target("x86_64-unknown-linux-gnu"))
+    verify_profile(abi_target("x86_64-pc-windows-msvc"))
+    verify_profile(abi_target("wasm32-wasi"))
+    assert(abi_native_memory(AbiTarget.X86_64Win64, 12))
+    assert(!abi_native_memory(AbiTarget.X86_64SysV, 12))
+}
+
+fn add_body(pool: CbpirInternPool, name: String, ty: u32, flags: u32) -> Result[void, String] {
+    let sym = pool.intern_sym(name)?
+    let id = builtin.lossy_to[u32](pool.funcs.len())
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: ty, params_start: 0,
+        params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE, flags: flags, pod_index: id, effect_mask: 0
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: id, blocks_start: 0, blocks_len: 0, insts_start: 0, insts_len: if id == 0 { 1 } else { 0 },
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: CBPIR_NONE, reserved: 0
+    })
+    return Ok(void)
+}
+
+@test("freezing an aggregate ABI does not root unused private specializations")
+fn test_private_aggregate() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let name = pool.intern_sym("Packet")?
+    let ty = pool.intern_type("Packet", CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 0, name_sym: name,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0
+    })?
+    let frozen = abi_wire_flags(CBPIR_FN_WEAK_ODR, CBPIR_TY_STRUCT, false)
+    assert((frozen & CBPIR_FN_PACKAGE_ABI) != 0)
+    add_body(pool, "main", ty, 0)?
+    add_body(pool, "unused$m$Packet", ty, frozen)?
+    add_body(pool, "called$m$Packet", ty, frozen)?
+    add_body(pool, "pinned$m$Packet", ty, frozen | CBPIR_FN_PINNED)?
+    add_body(pool, "shared$m$Packet", ty, frozen | CBPIR_LOCAL_SHARED_MONO)?
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_CALL_RESOLVED, flags: 0, result_id: 0, type_id: ty, op0: 0, op1: 0, op2: 2,
+        span_id: CBPIR_NONE, scope_id: CBPIR_NONE
+    })
+    let blob = pool.serialize(0, name, 0, false)?
+    defer blob.drop()
+    let shards = cbpir_partition_cgus(blob, 4, CbpirCguOptions.defaults())?
+    defer cbpir_destroy_cgu_shards(shards)
+    let mut count: i64 = 0
+    for i in 0..shards.len() {
+        let ids = shards.index_get(i).fn_ids
+        for j in 0..ids.len() {
+            assert(ids.index_get(j) != 1)
+            count += 1
+        }
+    }
+    assert_eq(count, 4)
+    return Ok(void)
+}

@@ -1,0 +1,144 @@
+//! Per-place forward dataflow shared by HIR and structured PIR. A mask
+//! denotes possible states at an edge, with zero denoting unreachable.
+//! Union is a finite-height join. A guard stays paired with its generation
+//! across diamonds, including a drop whose flag has since been cleared.
+package stage1.hir.cfg_place_state
+
+pub enum PlaceState {
+    Uninit, Live, Moved, PartiallyMoved, BorrowedShared, BorrowedMut, StorageDead
+}
+
+pub const LIVE: i64 = 1
+pub const MOVED: i64 = 2
+pub const DEAD: i64 = 4
+pub const DEAD_DISARMED: i64 = 8
+pub const UNINIT: i64 = 16
+pub const PARTIAL: i64 = 32
+pub const SHARED: i64 = 64
+pub const EXCLUSIVE: i64 = 128
+
+pub fn place_mask(state: PlaceState) -> i64 {
+    return match state {
+        PlaceState.Uninit => UNINIT,
+        PlaceState.Live => LIVE,
+        PlaceState.Moved => MOVED,
+        PlaceState.PartiallyMoved => PARTIAL,
+        PlaceState.BorrowedShared => SHARED,
+        PlaceState.BorrowedMut => EXCLUSIVE,
+        PlaceState.StorageDead => DEAD
+    }
+}
+
+pub enum Transfer {
+    Init, Move, MoveField, Share, BorrowMut, Release, EndStorage,
+    Arm, Disarm, Replace
+}
+
+pub fn place_join(a: i64, b: i64) -> i64 { return a | b }
+
+pub fn place_can_apply(state: i64, op: Transfer) -> bool {
+    if state == 0 { return false }
+    return match op {
+        Transfer.Share => (state & ~(LIVE | SHARED)) == 0,
+        Transfer.Release => (state & ~(SHARED | EXCLUSIVE)) == 0,
+        Transfer.BorrowMut => state == LIVE, Transfer.Move => state == LIVE,
+        Transfer.MoveField => (state & ~(LIVE | PARTIAL)) == 0,
+        Transfer.EndStorage => (state & (DEAD | DEAD_DISARMED | SHARED | EXCLUSIVE)) == 0,
+        _ => (state & (SHARED | EXCLUSIVE)) == 0
+    }
+}
+
+// Diagnostics are the caller's responsibility. Keep propagating even on
+// invalid input so the analysis can recover after reporting an error.
+pub fn place_transfer(state: i64, op: Transfer) -> i64 {
+    if state == 0 { return 0 }
+    return match op {
+        Transfer.Init => LIVE, Transfer.Release => LIVE,
+        Transfer.Move => MOVED,
+        Transfer.MoveField => PARTIAL,
+        Transfer.Share => SHARED,
+        Transfer.BorrowMut => EXCLUSIVE,
+        Transfer.EndStorage => DEAD,
+        Transfer.Disarm => (state & (MOVED | DEAD_DISARMED)) | ((state & (LIVE | DEAD)) << 1),
+        Transfer.Arm => (state & (LIVE | DEAD)) | ((state & (MOVED | DEAD_DISARMED)) >> 1),
+        Transfer.Replace => (state & (LIVE | MOVED)) | ((state & (DEAD | DEAD_DISARMED)) >> 2)
+    }
+}
+
+pub enum Terminator { Next, Branch, Break, Continue, Return, Unwind }
+
+pub struct BasicBlock {
+    pub id: i64,
+    pub terminator: Terminator,
+    pub target: i64,
+    pub alternate: i64 = -1
+}
+
+pub struct PlaceFlow {
+    pub next: i64,
+    pub exits: i64 = 0,
+    pub errors: i64 = 0,
+    pub breaks: i64 = 0,
+    pub continues: i64 = 0
+}
+
+pub fn flow_join(a: PlaceFlow, b: PlaceFlow) -> PlaceFlow {
+    return PlaceFlow {
+        next: place_join(a.next, b.next), exits: place_join(a.exits, b.exits),
+        errors: place_join(a.errors, b.errors), breaks: place_join(a.breaks, b.breaks),
+        continues: place_join(a.continues, b.continues)
+    }
+}
+
+pub fn flow_exit(input: PlaceFlow, term: Terminator) -> PlaceFlow {
+    let mut out = input
+    if term == Terminator.Return { out.exits = place_join(out.exits, input.next) }
+    else if term == Terminator.Unwind { out.errors = place_join(out.errors, input.next) }
+    else if term == Terminator.Break { out.breaks = place_join(out.breaks, input.next) }
+    else if term == Terminator.Continue { out.continues = place_join(out.continues, input.next) }
+    else { return input }
+    out.next = 0
+    return out
+}
+
+pub fn loop_edge(id: i64, term: Terminator, header: i64, exit: i64) -> BasicBlock {
+    let dest = if term == Terminator.Break { exit } else { header }
+    return BasicBlock { id: id, terminator: term, target: dest }
+}
+
+pub fn loop_header(entry: i64, body: PlaceFlow) -> i64 {
+    return place_join(entry, place_join(body.next, body.continues))
+}
+
+pub fn loop_exit(header: i64, body: PlaceFlow) -> i64 {
+    return place_join(header, body.breaks)
+}
+
+// HIR stores one byte per root and projection. A partial move is represented
+// by a moved field slot. Collapse a live/moved union only at this boundary.
+pub const OWN_UNINIT: u8 = 0
+pub const OWN_ALIVE: u8 = 1
+pub const OWN_MOVED: u8 = 2
+pub const OWN_MAYBE_MOVED: u8 = 3
+pub const OWN_DEAD: u8 = 4
+
+pub fn own_mask(slot: u8) -> i64 {
+    if slot == OWN_ALIVE { return LIVE }
+    if slot == OWN_MOVED { return MOVED }
+    if slot == OWN_MAYBE_MOVED { return LIVE | MOVED }
+    if slot == OWN_DEAD { return DEAD }
+    return UNINIT
+}
+
+pub fn own_slot(mask: i64) -> u8 {
+    if mask == MOVED { return OWN_MOVED }
+    if (mask & (MOVED | PARTIAL)) != 0 { return OWN_MAYBE_MOVED }
+    if (mask & (LIVE | SHARED | EXCLUSIVE)) != 0 { return OWN_ALIVE }
+    if (mask & DEAD) != 0 { return OWN_DEAD }
+    return OWN_UNINIT
+}
+
+pub fn own_join(a: u8, b: u8) -> u8 {
+    if a == b { return a }
+    return own_slot(place_join(own_mask(a), own_mask(b)))
+}

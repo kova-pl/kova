@@ -30,10 +30,10 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.text.{contains, starts_with}
 
-const OWN_UNINIT: u8 = 0
-const OWN_ALIVE: u8 = 1
-const OWN_MOVED: u8 = 2
-const OWN_MAYBE_MOVED: u8 = 3
+import stage1.hir.cfg_place_state.{
+    OWN_UNINIT, OWN_ALIVE, OWN_MOVED, OWN_MAYBE_MOVED, OWN_DEAD,
+    Terminator, Transfer, loop_edge, own_join, own_mask, own_slot, place_transfer
+}
 
 const BORROW_PARAM_NONE: u8 = 0
 const BORROW_PARAM_ARG: u8 = 1
@@ -4998,7 +4998,8 @@ fn bs_record_loop_break(bs: BorrowState) -> void {
     let top = bs.loop_stack.len() - 1
     let mut ctx = bs.loop_stack.index_get(top)
     if bs.cur_cfg_block >= 0 {
-        bs.add_cfg_edge(bs.cur_cfg_block, ctx.exit_block)
+        let edge = loop_edge(bs.cur_cfg_block, Terminator.Break, ctx.header_block, ctx.exit_block)
+        bs.add_cfg_edge(edge.id, edge.target)
     }
     if !ctx.has_break {
         restore_own_states(ctx.break_own, bs.own_states)
@@ -5017,7 +5018,8 @@ fn bs_record_loop_continue(bs: BorrowState) -> void {
     let top = bs.loop_stack.len() - 1
     let mut ctx = bs.loop_stack.index_get(top)
     if bs.cur_cfg_block >= 0 {
-        bs.add_cfg_edge(bs.cur_cfg_block, ctx.header_block)
+        let edge = loop_edge(bs.cur_cfg_block, Terminator.Continue, ctx.header_block, ctx.exit_block)
+        bs.add_cfg_edge(edge.id, edge.target)
     }
     if !ctx.has_continue {
         restore_own_states(ctx.continue_own, bs.own_states)
@@ -7664,11 +7666,7 @@ fn join_own_states(dst: BorrowFlow, other: BorrowFlow) -> void {
     while i < dst.slots.len() && i < other.slots.len() {
         let a = dst.slots.index_get(i)
         let b = other.slots.index_get(i)
-        if a != b {
-            if a == OWN_MOVED || b == OWN_MOVED || a == OWN_MAYBE_MOVED || b == OWN_MAYBE_MOVED {
-                d.index_set(i, OWN_MAYBE_MOVED)
-            }
-        }
+        if a != b { d.index_set(i, own_join(a, b)) }
         i += 1
     }
 }
@@ -7769,6 +7767,10 @@ fn hir_expr_is_unbounded_arena_call(hir: TypedHir, expr_id: ExprId) -> bool {
 
 // ── Borrow / Move-Flow Expression Walker ──────────────────────────────────────
 
+fn own_is_moved(state: u8) -> bool {
+    return state == OWN_MOVED || state == OWN_MAYBE_MOVED
+}
+
 fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstSpan,
                     is_consuming_use: bool, is_mut_invalidation: bool) -> BorrowState {
     let s = bs.slot(lid)
@@ -7776,7 +7778,9 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     let loc = hir.locals.index_get(hir_i64(lid))
     let mut cur = bs.get_own(lid)
     for i in bs.field_starts.index_get(s)..bs.field_starts.index_get(s + 1) {
-        if bs.own_states.slots.index_get(hir_i64(bs.local_len) + i) >= OWN_MOVED { cur = OWN_MAYBE_MOVED }
+        let field = bs.own_states.slots.index_get(hir_i64(bs.local_len) + i)
+        if field == OWN_DEAD { cur = OWN_DEAD; break }
+        if own_is_moved(field) { cur = OWN_MAYBE_MOVED }
     }
     let is_once = is_once_fn_local(hir, lid)
 
@@ -7804,7 +7808,9 @@ fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstS
     }
 
     let is_unknown_copy = !loc.is_unique && borrow_is_unknown_copy(hir, bs, loc.type_id)
-    if cur == OWN_MOVED || cur == OWN_MAYBE_MOVED {
+    if cur == OWN_DEAD {
+        hir.diags.error("E0208", span, "use of local after its storage ended: `" + hir.pool.sym_text(loc.name_sym) + "`")
+    } else if own_is_moved(cur) {
         if is_once {
             hir.diags.error("E0941", span,
                 "use of already-consumed `once fn` closure `" + hir.pool.sym_text(loc.name_sym) + "`")
@@ -9236,7 +9242,10 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                 for i in bs.field_starts.index_get(slot)..bs.field_starts.index_get(slot + 1) {
                     if bs.field_names.index_get(i) != e.data1 { continue }
                     let index = hir_i64(bs.local_len) + i
-                    if bs.own_states.slots.index_get(index) >= OWN_MOVED {
+                    let state = bs.own_states.slots.index_get(index)
+                    if state == OWN_DEAD {
+                        hir.diags.error("E0208", e.span, "use of field after its storage ended: `" + hir.pool.sym_text(e.data1) + "`")
+                    } else if own_is_moved(state) {
                         hir.diags.error("E0208", e.span, "use of moved field `" + hir.pool.sym_text(e.data1) + "`")
                     }
                     if is_field_move {
@@ -10641,15 +10650,23 @@ fn check_scope_result(hir: TypedHir, bs: BorrowState, expr: ExprId, mark: i64) -
     }
 }
 
+// Drop glue is conditional on ownership. Storage invalidation also applies to
+// Copy, borrowed, and already moved locals. Publish it before saving the edge.
 fn end_local_storage(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstSpan) -> BorrowState {
-    // Loop replay can issue the first loan on an already built cleanup edge.
+    if bs.slot(lid) < 0 || bs.get_own(lid) == OWN_DEAD { return bs }
+    // A descriptor copied out of a slice does not own the backing storage
+    // of its links (e.g. a cursor advanced to member.next).
+    let loc = hir.locals.index_get(hir_i64(lid))
+    let source = bs.local_init_expr.index_get(bs.slot(lid))
+    let borrowed = !loc.is_unique && place_crosses_slice_storage(hir, source) &&
+        hir_type_contains_borrowed_slice(hir, loc.type_id, 0)
+    let state = place_transfer(own_mask(bs.get_own(lid)), Transfer.EndStorage)
+    bs.set_own(lid, own_slot(state))
     if bs.loop_depth == 0 && bs.cfg_loans.len() == 0 { return bs }
     if local_is_descriptor_only(hir, lid) { return bs }
-    // Kill this binding as a holder without synthesizing a last read.
-    // As an owner it invalidates views still live on the outgoing edge.
     let _ = bs.emit_cfg_event(HirLifetimeEvent {
-        projection: 0, owner_field: 0, field_root: -1, line: span.line, col: span.col,
-        binding: hir_i64(lid), defines: true, reads: false, invalidates: true,
+        binding: hir_i64(lid), defines: true, reads: false, invalidates: !borrowed,
+        projection: 0, owner_field: 0, field_root: -1, line: span.line, col: span.col
     })
     return bs
 }
@@ -10740,8 +10757,8 @@ fn unwind_jump(hir: TypedHir, mut bs: BorrowState, local_mark: i64, defer_mark: 
         }
         i -= 1
         let lid = bs.active_locals.index_get(i)
-        bs = end_local_storage(hir, bs, lid, span)
         emit_local_exit(hir, bs, lid, span, false)
+        bs = end_local_storage(hir, bs, lid, span)
     }
     let mut j = pending.len()
     while j > 0 {
@@ -10756,10 +10773,6 @@ fn unwind_jump(hir: TypedHir, mut bs: BorrowState, local_mark: i64, defer_mark: 
 fn unwind_try_error(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     let mut failure = bs
     let _ = failure.emit_cfg_event(empty_lifetime_event())
-    if bs.active_defers.len() == 0 {
-        let _ = unwind_jump(hir, failure, 0, 0, span, EXIT_KNOWN_ERROR)
-        return
-    }
     failure.own_states = clone_own_states(bs.own_states)
     failure.manager_links = clone_owner_links(bs.manager_links)
     failure.local_init_expr = clone_owner_links(bs.local_init_expr)
@@ -10869,7 +10882,9 @@ fn check_assignment_inputs(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
     if plain && lhs.kind == HIR_EXPR_FIELD {
         let base = hir.exprs.index_get(hir_i64(lhs.data0))
         if base.kind == HIR_EXPR_LOCAL && bs.slot(base.data0) >= 0 {
-            if bs.get_own(base.data0) >= OWN_MOVED {
+            if bs.get_own(base.data0) == OWN_DEAD {
+                hir.diags.error("E0208", lhs.span, "assignment after parent storage ended")
+            } else if own_is_moved(bs.get_own(base.data0)) {
                 hir.diags.error("E0208", lhs.span, "assignment through moved parent")
             }
             let sl = bs.slot(base.data0)
@@ -11305,22 +11320,13 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             bs.diverged = true
             returned = true
             break
-        } else if st.kind == HIR_STMT_BREAK {
+        } else if st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
             if bs.loop_depth > 0 {
-                bs = invalidate_loop_captures(bs, st.span)
                 let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
-                bs = unwind_jump(hir, bs, ctx.local_mark, ctx.defer_mark, st.span, EXIT_KNOWN_SUCCESS)
-                bs_record_loop_break(bs)
-            }
-            bs.diverged = true
-            returned = true
-            break
-        } else if st.kind == HIR_STMT_CONTINUE {
-            if bs.loop_depth > 0 {
                 bs = invalidate_loop_captures(bs, st.span)
-                let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
                 bs = unwind_jump(hir, bs, ctx.local_mark, ctx.defer_mark, st.span, EXIT_KNOWN_SUCCESS)
-                bs_record_loop_continue(bs)
+                if st.kind == HIR_STMT_BREAK { bs_record_loop_break(bs) }
+                else { bs_record_loop_continue(bs) }
             }
             bs.diverged = true
             returned = true
@@ -11501,7 +11507,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     }
                     if entry_own.slots.index_get(si) == OWN_ALIVE &&
                        bs.decl_loop_depth.index_get(owner) < bs.loop_depth &&
-                       (backedge_own.slots.index_get(si) == OWN_MOVED || backedge_own.slots.index_get(si) == OWN_MAYBE_MOVED) {
+                       own_is_moved(backedge_own.slots.index_get(si)) {
                         let lid = bs.local_start + hir_u32(owner)
                         let loc = hir.locals.index_get(hir_i64(lid))
                         if is_once_fn_local(hir, lid) {
@@ -11631,12 +11637,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 })
             }
         }
-        if blk.scope_depth > 1 && bs.cfg_loans.len() > 0 {
-            for i in 0..declared.len() {
-                bs = end_local_storage(hir, bs, declared.index_get(i), blk.span)
+        emit_block_drops(hir, bs, declared, blk.span)
+        if blk.scope_depth > 1 {
+            for j in 0..declared.len() {
+                bs = end_local_storage(hir, bs, declared.index_get(j), blk.span)
             }
         }
-        emit_block_drops(hir, bs, declared, blk.span)
     }
     while bs.active_locals.len() > active_mark {
         let _ = bs.active_locals.pop()
