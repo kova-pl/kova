@@ -1,0 +1,50 @@
+package admission_test
+
+import rt.coro.stackless.{admission_decision, ready_decision, reclaim_decision}
+import rt.sync.wait_core.{reuse_decision}
+
+// Assume one linearized publication, one poll owner, and a final acquire
+// drain. The caller drops a rejected capture. On acceptance the task either
+// retains it through suspension or settles it once (including unstarted abort).
+@requires(accepted == (initialized && !shutdown && !rejected))
+@requires(!settled || (accepted && !child && !backend))
+@ensures(r => r)
+pub fn capture_partition(initialized: bool, shutdown: bool, rejected: bool, accepted: bool,
+                         child: bool, backend: bool, settled: bool) -> bool {
+    let caller = !initialized || shutdown || rejected
+    let retained = accepted && !settled
+    return (caller || retained || settled) && !(caller && retained) &&
+        !(caller && settled) && !(retained && settled) && (!settled || (!child && !backend))
+}
+
+@requires(!retired || !runnable)
+@requires(!release || runnable)
+@ensures(r => r)
+pub fn retirement_is_final(retired: bool, runnable: bool, release: bool) -> bool {
+    return !retired || !release
+}
+
+@test
+fn publication_and_disposition() {
+    for i in 0..8 {
+        let initialized = i % 2 != 0
+        let shutdown = (i / 2) % 2 != 0
+        let rejected = i >= 4
+        let ok = admission_decision(initialized, shutdown, rejected)
+        assert(ok == (i == 1))
+        if !ok {
+            assert(capture_partition(initialized, shutdown, rejected, ok, false, false, false))
+            continue
+        }
+        assert(ready_decision(0) && !ready_decision(1))
+        for flags in 0..8 {
+            let child = flags % 2 != 0
+            let pending = (flags / 2) % 2 != 0
+            let backend = flags >= 4
+            let settled = reclaim_decision(pending, 0, child) && reuse_decision(5, backend, false)
+            assert(settled == (flags == 0))
+            assert(capture_partition(initialized, shutdown, rejected, ok, child, backend, settled))
+        }
+        assert(!ready_decision(4) && !ready_decision(5))
+    }
+}
