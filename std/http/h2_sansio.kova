@@ -107,8 +107,8 @@ impl H2Config {
     pub fn server(self) -> Result[H2Session, H2Err] { return self.create(true) }
 
     fn create(self, server: bool) -> Result[H2Session, H2Err] {
-        let mut slot = h2_buffer(4)?
-        let err = unsafe(mem) { ptr.from_addr[*mut i32](builtin.addr(slot.as_mut_ptr())) }
+        let mut error: i32 = 0
+        let err = unsafe(mem) { builtin.stack_addr(error) }
         let raw = if server {
             unsafe(ffi) { keel_rt_h2_server_new(self.streams, self.window, self.frame, err) }
         } else {
@@ -163,18 +163,26 @@ impl H2Session {
 
     pub fn poll_event(mut self, cap: i64) -> Result[H2Event, H2Err] {
         if cap < 1 || cap > 16777216 { return Err(H2Err.Invalid) }
-        let mut out = h2_buffer(cap)?
-        let mut slots = h2_buffer(16)?
-        let base = builtin.addr(slots.as_mut_ptr())
-        let id = unsafe(mem) { ptr.from_addr[*mut i32](base) }
-        let detail = unsafe(mem) { ptr.from_addr[*mut u32](base + 4) }
-        let length = unsafe(mem) { ptr.from_addr[*mut usize](base + 8) }
-        let rc = unsafe(ffi) {
-            keel_rt_h2_poll_event(self.raw(), id, detail, out.as_mut_ptr(), builtin.lossy_to[usize](cap), length)
-        }
-        if rc == -4 {
+        let mut stream_id: i32 = 0
+        let mut flags_out: u32 = 0
+        let mut size_out: usize = 0
+        let id = unsafe(mem) { builtin.stack_addr(stream_id) }
+        let detail = unsafe(mem) { builtin.stack_addr(flags_out) }
+        let length = unsafe(mem) { builtin.stack_addr(size_out) }
+        // Empty events complete immediately. For payloads the ABI reports
+        // the exact size without dequeuing, even on a caller limit error.
+        let empty = unsafe(mem) { ptr.from_addr[*mut u8](0) }
+        let mut rc = unsafe(ffi) { keel_rt_h2_poll_event(self.raw(), id, detail, empty, 0, length) }
+        let mut out = if rc == -4 {
             let required = builtin.lossy_to[i64](unsafe(mem) { *length })
-            return Err(H2Err.Limit(required))
+            if required > cap { return Err(H2Err.Limit(required)) }
+            h2_buffer(required)?
+        } else { Bytes.new() }
+        if rc == -4 {
+            let capacity = unsafe(mem) { *length }
+            rc = unsafe(ffi) {
+                keel_rt_h2_poll_event(self.raw(), id, detail, out.as_mut_ptr(), capacity, length)
+            }
         }
         if rc < 0 { return Err(h2_failure(builtin.lossy_to[i64](rc))) }
         let kind = match rc {
