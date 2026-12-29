@@ -162,7 +162,18 @@ struct QbuildBackendConfig {
     session: CompileSessionConfig,
 }
 
-struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports: DomainVec[String], }
+struct QbuildImport {
+    file_id: u32,
+    path: String,
+    dependency_file: String,
+}
+
+struct QbuildDiscoveredPkg {
+    pkg_name: String,
+    owner: String,
+    file_ids: DomainVec[u32],
+    imports: DomainVec[QbuildImport],
+}
 
 struct QbuildImportDiag {
     code: String,
@@ -1218,6 +1229,40 @@ fn qbuild_push_import_diag(diags: DomainVec[QbuildImportDiag], d: QbuildImportDi
     diags.push(d)
 }
 
+// A dependency's entry may live outside src/, and another dependency may
+// be nested inside it. Use the closest known manifest root for ownership.
+fn qbuild_dependency_owner(path: String, providers: DomainMap[String, bool]) -> String {
+    let real = unsafe { keel_rt_host_realpath(path) }
+    let mut dir = scan_path_dirname(if real == "" { path } else { real })
+    while !providers.contains(dir) {
+        let parent = scan_path_dirname(dir)
+        if parent == dir { return "" }
+        dir = parent
+    }
+    return dir
+}
+
+fn qbuild_candidate_allowed(path: String, providers: DomainMap[String, bool],
+                            importer: String, binding: Option[DependencyRoot]) -> bool {
+    let owner = qbuild_dependency_owner(path, providers)
+    // A suffix may descend into another manifest, even under the bound source directory.
+    if let Some(dep) = binding { return owner == dep.root }
+    return owner == "" || owner == importer
+}
+
+// Global package names and leaf aliases identify candidates, not dependency grants.
+fn qbuild_fallback_allowed(db: QueryDb, pid: u32, providers: DomainMap[String, bool],
+                           importer: String) -> bool {
+    let pkg = db.pkgs.index_get(qdb_i64(pid))
+    for fid in pkg.file_ids {
+        let path = db.files.index_get(qdb_i64(fid)).path
+        if !starts_with(path, "<sysroot>:") && !qbuild_candidate_allowed(path, providers, importer, None) {
+            return false
+        }
+    }
+    return true
+}
+
 fn qbuild_package_has_main(db: QueryDb, files: DomainVec[u32]) -> bool {
     for fid in files {
         if scan_file_defines_top_level_main(db.files.index_get(qdb_i64(fid)).path) { return true }
@@ -1226,13 +1271,33 @@ fn qbuild_package_has_main(db: QueryDb, files: DomainVec[u32]) -> bool {
 }
 
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
-                         has_locked_deps: bool, locked_dep_roots: DomainVec[LockedDependency], target: String, publishing: bool, object_candidate: bool) -> Result[QbuildGraphInfo, String] {
+                         has_locked_deps: bool, dep_roots: DomainVec[DependencyRoot], locked_dep_roots: DomainVec[LockedDependency], target: String, publishing: bool, object_candidate: bool) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
     defer kova_obs_phase_end(1, scan_start)
     let target_input = if str_eq(input, "") { "." } else { input }
-    let roots = scan_discover_search_roots_locked(target_input, compiler_exe, has_locked_deps)
+    let roots = scan_discover_search_roots_locked(target_input, compiler_exe, has_locked_deps || dep_roots.len() > 0)
     defer roots.destroy()
     // Locked roots are scoped to importer edges, never global search paths.
+    let bindings = DomainMap[String, DependencyRoot].new()
+    defer bindings.destroy()
+    let source_owners = DomainMap[String, String].new()
+    defer source_owners.destroy()
+    let dependency_names = DomainMap[String, bool].new()
+    defer dependency_names.destroy()
+    let providers = DomainMap[String, bool].new()
+    defer providers.destroy()
+    for dep in dep_roots {
+        let key = scan_path_join(dep.importer, dep.alias)
+        if let Some(prior) = bindings.get(key) {
+            if prior.package != dep.package { return Err("conflicting dependency alias " + dep.alias + " in " + dep.importer) }
+        }
+        let _ = bindings.insert(key, dep)
+        // A consumer can itself be nested under its provider (e.g. tests/unit).
+        let _ = providers.insert(dep.importer, true)
+        let _ = providers.insert(dep.root, true)
+        let _ = dependency_names.insert(dep.alias, true)
+        let _ = dependency_names.insert(dep.package, true)
+    }
     let trusted_dirs = DomainVec[String].with_capacity(8)
     defer trusted_dirs.destroy()
     let std_env_dirs = DomainVec[String].with_capacity(4)
@@ -1305,10 +1370,14 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         q_head += 1
         let (fid, content) = qbuild_register_file_from_disk(db, cur_path, target)?
         let hdr = scan_package_imports_detailed(content)
-        let owner = scan_owner(cur_path, locked_dep_roots)
-        let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
+        let owner = if dep_roots.len() > 0 { qbuild_dependency_owner(cur_path, providers) } else { "" }
+        let locked_owner = match scan_owner(cur_path, locked_dep_roots) {
+            Some(dep) => if dep.root == owner { Some(dep) } else { None },
+            None => None,
+        }
+        let importer = match locked_owner { Some(dep) => dep.package, None => roots.mod_name }
         let declared = if hdr.pkg_name != "" { hdr.pkg_name } else { cur_path }
-        let pname = match owner {
+        let pname = match locked_owner {
             Some(dep) => "ki_" + dep.instance + "." + declared,
             None => scan_local_instance(roots, db.files.index_get(qdb_i64(fid)), declared),
         }
@@ -1351,10 +1420,27 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             }
         }
 
-        let d_idx = if let Some(ex) = disc_by_name.get(pname) { ex } else {
+        // Package IDs and exact exports are keyed by name, so a package must have one owner.
+        if owner != "" && hdr.pkg_name != "" {
+            if let Some(prior) = source_owners.get(declared) {
+                if prior != owner {
+                    hdr.destroy()
+                    return Err("conflicting owners for source package `" + declared + "`: " + prior + " and " + owner)
+                }
+            } else { let _ = source_owners.insert(declared, owner) }
+        }
+        let d_idx = if let Some(ex) = disc_by_name.get(pname) {
+            let prior = discovered.index_get(ex)
+            if prior.owner != owner {
+                hdr.destroy()
+                let first = db.files.index_get(qdb_i64(prior.file_ids.index_get(0))).path
+                return Err("conflicting owners for source package `" + pname + "`: " + first + " and " + cur_path)
+            }
+            ex
+        } else {
             let idx = discovered.len()
             discovered.push(QbuildDiscoveredPkg {
-                pkg_name: pname, file_ids: DomainVec[u32].new(), imports: DomainVec[String].new()
+                pkg_name: pname, owner: owner, file_ids: DomainVec[u32].new(), imports: DomainVec[QbuildImport].new()
             })
             let _ = disc_by_name.insert(pname, idx)
             idx
@@ -1362,7 +1448,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let drec = discovered.index_get(d_idx)
         if !vec_contains_u32(drec.file_ids, fid) { drec.file_ids.push(fid) }
 
-        let cur_is_trusted = owner.is_none() && qbuild_is_trusted_source(cur_path, content, reference, trusted_dirs, std_env_dirs)
+        let cur_is_trusted = locked_owner.is_none() && qbuild_is_trusted_source(cur_path, content, reference, trusted_dirs, std_env_dirs)
         if cur_is_trusted {
             let _ = trusted_files.insert(fid, true)
         } else {
@@ -1404,15 +1490,34 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                 })
                 continue
             }
-            if !vec_contains_str(drec.imports, imp) { drec.imports.push(imp) }
             let imp_key = copy_string(pname + "\n" + imp)
             let mut resolved_files = DomainVec[String].new()
             resolved_files.reserve(4)
             defer resolved_files.destroy()
             let cur_dir = scan_path_dirname(cur_path)
-            let same_package = scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
-            let bound = !same_package && (scan_bound_import(roots, locked_dep_roots, importer, imp, include_tests, resolved_files)?)
-            let resolved = same_package || bound || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            let mut end = 0
+            while end < str_len(imp) && str_at(imp, end) != 46 { end += 1 }
+            let alias = str_slice(imp, 0, end)
+            let scope = if dependency_names.contains(alias) { owner } else { "" }
+            let binding = if scope != "" { bindings.get(scan_path_join(scope, alias)) } else { None }
+            let same_package = binding.is_none() && scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
+            let resolved = if let Some(dep) = binding {
+                let suffix = if end == str_len(imp) { "" } else { str_slice(imp, end + 1, str_len(imp)) }
+                scan_resolve_dependency(dep.source, dep.entry, suffix, include_tests, resolved_files)
+            } else {
+                same_package || (scan_bound_import(roots, locked_dep_roots, importer, imp, include_tests, resolved_files)?) || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
+            }
+            // Do not let the later global package/leaf lookup grant an undeclared edge.
+            if !resolved && scope != "" {
+                qbuild_push_import_diag(import_diags, QbuildImportDiag {
+                    code: "E0151", is_error: true, file: cur_path,
+                    line: spec.line, col: 1, package: pname,
+                    message: "cannot resolve imported module `" + imp + "`" + if let Some(dep) = binding {
+                        " from dependency `" + dep.package + "`: missing source entry"
+                    } else { "" }
+                })
+                continue
+            }
             let mut ri: i64 = 0
             while ri < resolved_files.len() {
                 resolved_files.index_set(ri, scan_normalize_path(resolved_files.index_get(ri)))
@@ -1444,6 +1549,29 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             if !resolved && resolved_files.len() == 0 {
                 scan_find_header(cur_dir, imp, resolved_files)
             }
+            // Check every candidate before recording or enqueueing any file.
+            if dep_roots.len() > 0 {
+                let mut denied = false
+                for candidate in resolved_files {
+                    if !qbuild_candidate_allowed(candidate, providers, owner, binding) {
+                        denied = true
+                        break
+                    }
+                }
+                if denied {
+                    qbuild_push_import_diag(import_diags, QbuildImportDiag {
+                        code: "E0151", is_error: true, file: cur_path,
+                        line: qbuild_find_import_line(content, imp), col: 1, package: pname,
+                        message: "cannot resolve imported module `" + imp + "`"
+                    })
+                    continue
+                }
+            }
+            // Keep manifest targets per importing file until their package headers are known.
+            drec.imports.push(QbuildImport {
+                file_id: fid, path: imp,
+                dependency_file: if binding.is_some() { resolved_files.index_get(0) } else { "" }
+            })
             if resolved || resolved_files.len() > 0 {
                 if !file_allows_exp && resolved_files.len() > 0 {
                     for file in resolved_files {
@@ -1507,6 +1635,10 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     }
                 }
             } else if let Some(existing_pid) = resolve_import_to_pkg(imp, db.pkg_by_name) {
+                // The edge pass below diagnoses denied packages. Do not scan their files here.
+                if dep_roots.len() > 0 && !qbuild_fallback_allowed(db, existing_pid, providers, owner) {
+                    continue
+                }
                 let existing_pkg = db.pkgs.index_get(qdb_i64(existing_pid))
                 let mut efi: i64 = 0
                 while efi < existing_pkg.file_ids.len() {
@@ -1585,10 +1717,22 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let mut bindings = ""
         let mut k: i64 = 0
         while k < dp.imports.len() {
-            let imp = dp.imports.index_get(k); k += 1
+            let edge = dp.imports.index_get(k); k += 1
+            let imp = edge.path
             let mut dep_opt: Option[u32] = None
             let imp_key = dp.pkg_name + "\n" + imp
-            if let Some(fpath) = import_file_map.get(imp_key) {
+            if edge.dependency_file != "" {
+                let Some(target) = file_pkg_map.get(edge.dependency_file) else {
+                    return Err("missing package for dependency import " + imp)
+                }
+                db.pkgs.index_get(qdb_i64(my_pid)).dependency_imports.push(HirDependencyImport {
+                    file_id: builtin.truncate[u16](qdb_i64(edge.file_id)), path: imp, package: target
+                })
+                if starts_with(target, "ki_") {
+                    bindings = bindings + imp + "=" + target + "\n#import." + target + "=" + imp + "\n"
+                }
+                dep_opt = db.pkg_by_name.get(target)
+            } else if let Some(fpath) = import_file_map.get(imp_key) {
                 if let Some(target_pname) = file_pkg_map.get(fpath) {
                     dep_opt = db.pkg_by_name.get(target_pname)
                     if starts_with(target_pname, "ki_") {
@@ -1599,6 +1743,19 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             }
             if dep_opt.is_none() {
                 dep_opt = resolve_import_to_pkg_with_aliases(imp, db.pkg_by_name, alias_to_pid)
+                if dep_roots.len() > 0 {
+                    if let Some(pid) = dep_opt {
+                        if !qbuild_fallback_allowed(db, pid, providers, dp.owner) {
+                            let source = db.files.index_get(qdb_i64(edge.file_id))
+                            qbuild_push_import_diag(import_diags, QbuildImportDiag {
+                                code: "E0151", is_error: true, file: source.path,
+                                line: qbuild_find_import_line(source.content, imp), col: 1, package: dp.pkg_name,
+                                message: "cannot resolve imported module `" + imp + "`"
+                            })
+                            continue
+                        }
+                    }
+                }
             }
             if let Some(dep_pid) = dep_opt {
                 if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) { dep_pids.push(dep_pid) }
@@ -1951,9 +2108,14 @@ fn qnoop_read_str(bytes: DomainBytes, base: i64, pos: i64, limit: i64) -> Option
     return Some((txt, start + n))
 }
 
+fn qnoop_binding_field(b: i64, value: String) {
+    buf_push_str(b, i64_text(str_len(value)) + ":")
+    buf_push_str(b, value)
+}
+
 fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: String,
                             link_kind: u32, cfg: QbuildBackendConfig, libraries_str: String,
-                            libc_mode: String) -> String {
+                            libc_mode: String, dep_roots: DomainVec[DependencyRoot]) -> String {
     let target_input = if str_eq(input, "") { "." } else { input }
     let input_real = unsafe { keel_rt_host_realpath(target_input) }
     let input_canon = if !str_eq(input_real, "") { input_real } else { target_input }
@@ -1995,6 +2157,17 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\ne_prune=" + cfg.session.prune_reachable)
     buf_push_str(b, "\ne_src=" + cfg.session.source_root)
     buf_push_str(b, "\ne_inst=" + cfg.session.installed_root)
+    // Resolution runs before this fast path. Include every importer-specific
+    // binding so a changed entry or workspace redirect cannot reuse old output.
+    for dep in dep_roots {
+        buf_push_str(b, "\ndep=")
+        qnoop_binding_field(b, dep.importer)
+        qnoop_binding_field(b, dep.alias)
+        qnoop_binding_field(b, dep.package)
+        qnoop_binding_field(b, dep.root)
+        qnoop_binding_field(b, dep.source)
+        qnoop_binding_field(b, dep.entry)
+    }
     return blake3_hex(buf_as_str(b))
 }
 
@@ -3925,13 +4098,13 @@ fn qbuild_wire_input(target: String) -> Result[String, String] {
     return Err("cannot find package " + target)
 }
 
-fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[LockedDependency]), String] {
-    let loaded = host_load_locked_dependency_instances(root)?
-    let (has_locked, locked_roots) = loaded
-    if has_locked { return Ok((true, locked_roots)) }
+fn qbuild_validate_project_lock(root: String, locked: DomainVec[LockedDependency]) -> Result[(bool, DomainVec[DependencyRoot]), String] {
+    let loaded = host_load_dependency_roots(root, locked)?
+    let (has_locked, dep_roots) = loaded
+    if has_locked { return Ok((true, dep_roots)) }
     let mut ok = false
-    defer { if !ok { locked_roots.destroy() } }
-    if root == "" { ok = true; return Ok((false, locked_roots)) }
+    defer { if !ok { dep_roots.destroy() } }
+    if root == "" { ok = true; return Ok((false, dep_roots)) }
     // Also validate orphan or enclosing workspace lockfile OIDs when no `mod.kova` exists.
     let path = scan_path_join(root, "kova.lock")
     if scan_file_exists(path) {
@@ -3939,7 +4112,7 @@ fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[LockedD
         defer fetch_lock_destroy(lock)
         fetch_validate_lock_oids(lock)?
         ok = true
-        return Ok((false, locked_roots))
+        return Ok((false, dep_roots))
     }
     let mut cur = scan_path_dirname(root)
     let mut depth: i64 = 0
@@ -3959,7 +4132,7 @@ fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[LockedD
         depth += 1
     }
     ok = true
-    return Ok((false, locked_roots))
+    return Ok((false, dep_roots))
 }
 
 // Bind the ordinary package ABI to the complete, sorted input closure.
@@ -4298,7 +4471,8 @@ fn qbuild_pco_apply_pkg_with_loop_invariants(db: QueryDb, pid: u32, blob: Domain
     let target = db.config().target
     let mut vhir = TypedHir.new(rec.pkg_name)
     vhir.module.sdk_origin = db.sdk_origin(rec)
-    let ctx = HirResolveContext.new(target)
+    let mut ctx = HirResolveContext.new(target)
+    ctx.dependency_imports = Some(rec.dependency_imports)
     vhir = hir_run_resolve_passes(asts, streams, vhir, ctx, merged_exports)
     let (vhir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, vhir, ctx)
     vhir = vhir2
@@ -4404,10 +4578,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let roots = scan_discover_search_roots(input, compiler_exe)
     let project_root = roots.project_root
     let lock_probe = if !str_eq(project_root, "") { project_root } else { roots.entry_dir }
-    let lock_result = qbuild_validate_project_lock(lock_probe)
-    roots.destroy()
-    let (has_locked_deps, locked_dep_roots) = lock_result catch error { return qbuild_err(error) }
+    let locked_dep_roots = DomainVec[LockedDependency].new()
     defer locked_dep_roots.destroy()
+    let lock_result = qbuild_validate_project_lock(lock_probe, locked_dep_roots)
+    roots.destroy()
+    let (has_locked_deps, dep_roots) = lock_result catch error { return qbuild_err(error) }
+    defer dep_roots.destroy()
     let prove_stats = driver_has_option(plan, "--prove-stats")
     let emit_analysis_raw = driver_option(plan, "--emit-analysis") ?? { "" }
     let emit_analysis_path = if emit_analysis_raw != "" && plan.session.cwd != "" && !path_is_abs(emit_analysis_raw) {
@@ -4600,7 +4776,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
         let mf_key_early = qbuild_noop_manifest_key(
-            input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode,
+            input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode, dep_roots,
         )
         if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early, sess) {
             kova_obs_cache_stat(mf_hits, 0)
@@ -4664,7 +4840,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
-    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only) catch err_msg { return qbuild_err(err_msg) }
+    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, dep_roots, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only) catch err_msg { return qbuild_err(err_msg) }
     let abi_target = qbuild_resolve_direct_triple(target_triple)
     let mut package_abi = ""
     // Only library objects need to match a separately emitted metadata header.
@@ -5264,7 +5440,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let link_kind: u32 = link_kind_early
     let out_abs = qbuild_canonical_output_path(output)
     let noop_mf_key = if cache_single_output {
-        qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
+        qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
     } else { "" }
     let link_fp = if cache_single_output {
         qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects)
@@ -5357,7 +5533,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let mf_key_post = if str_eq(out_abs_post, out_abs) {
             noop_mf_key
         } else {
-            qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
+            qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
         }
         qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len())
     }
@@ -5401,7 +5577,9 @@ pub fn qbuild_hir_report(path: String, compiler_exe: String, mode: String,
     defer db.destroy()
     let locked_dep_roots = DomainVec[LockedDependency].new()
     defer locked_dep_roots.destroy()
-    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots, "", false, false) catch err_msg {
+    let (has_lock, dep_roots) = qbuild_validate_project_lock(scan_find_project_root(path), locked_dep_roots)?
+    defer dep_roots.destroy()
+    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, has_lock, dep_roots, locked_dep_roots, "", false, false) catch err_msg {
         if mode != "inspect" { return Err(err_msg) }
         let mut fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +

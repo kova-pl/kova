@@ -490,31 +490,38 @@ fn hpb_mount_tree(project: HpbProject, dep: DependencySource, mount: String, sou
     return Ok(void)
 }
 
+fn hpb_dependency_source(dep: DependencySource) -> String {
+    let src = host_path_join(dep.root, "src")
+    return if hpb_is_dir(src) { src } else { dep.root }
+}
+
+fn hpb_dependency_entry(dep: DependencySource, source: String) -> String {
+    let entry = dep.manifest.entry
+    if entry != "" {
+        if !manifest_path_valid(entry, false, false) || !build_text_ends(entry, ".kova") { return "" }
+        let path = hpb_real(host_path_join(dep.root, entry))
+        if !fetch_within(dep.root, path) || !hpb_is_file(path) || hpb_std_reference_file(path) { return "" }
+        return path
+    }
+    let lib = hpb_source_file(source, "lib")
+    if lib != "" { return lib }
+    let named = hpb_source_file(source, dep.package)
+    if named != "" { return named }
+    let top = hpb_source_file(dep.root, dep.package)
+    if top != "" { return top }
+    return hpb_source_file(source, "main")
+}
+
 fn hpb_mount_dependency(project: HpbProject, dep: DependencySource) -> Result[void, String] {
     let mount = hpb_dependency_mount_dir(project, dep.package)
-    let source = if hpb_is_dir(host_path_join(dep.root, "src")) {
-        host_path_join(dep.root, "src")
-    } else {
-        dep.root
-    }
+    let source = hpb_dependency_source(dep)
     hpb_mount_tree(project, dep, mount, source, "", 0)?
-    let candidates = DomainVec[String].new()
-    defer candidates.drop()
-    candidates.push(hpb_source_file(source, "lib"))
-    candidates.push(hpb_source_file(source, dep.package))
-    candidates.push(hpb_source_file(dep.root, dep.package))
-    candidates.push(hpb_source_file(source, "main"))
-    let mut i = 0
-    while i < candidates.len() {
-        let path = candidates.index_get(i)
-        if path != "" {
-            let mounted = host_path_join(mount, if fetch_within(source, path) { path_relative(source, path) }
-                else { host_path_join("@entry", host_path_basename(path)) })
-            hpb_mount(project, dep.root, mounted, path)?
-            project.dependency_entries.push(ManifestEntry { name: dep.package, value: mounted })
-            break
-        }
-        i += 1
+    let path = hpb_dependency_entry(dep, source)
+    if path != "" {
+        let mounted = host_path_join(mount, if fetch_within(source, path) { path_relative(source, path) }
+            else { host_path_join("@entry", host_path_basename(path)) })
+        hpb_mount(project, dep.root, mounted, path)?
+        project.dependency_entries.push(ManifestEntry { name: dep.package, value: mounted })
     }
     return Ok(void)
 }
