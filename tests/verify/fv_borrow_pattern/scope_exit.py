@@ -106,6 +106,25 @@ fn main() -> i64 {{ return 0 }}
         return 0
     }""", ())
 
+    def test_try_unwind(self):
+        for cleanup, expected in [("", ("E0712",)), ("errdefer { v = outer[..] }", ())]:
+            with self.subTest(cleanup=cleanup):
+                self.check_program(f"""fn probe(input: Result[i64, i64]) -> Result[i64, i64] {{
+    let outer: [2]i64 = [3, 4]
+    let mut v = outer[..]
+    defer {{ let _ = v[0] }}
+    {{
+        let inner: [2]i64 = [1, 2]
+        v = inner[..]
+        {cleanup}
+        let _ = input?
+        v = outer[..]
+    }}
+    return Ok(0)
+}}
+fn main() -> i64 {{ return 0 }}
+""", expected)
+
     def test_descriptor_reassignment(self):
         for update, expected in [
             ("tmp = outer[..]", ()),
