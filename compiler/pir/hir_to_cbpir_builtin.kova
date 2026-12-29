@@ -72,47 +72,7 @@ import stage1.pir.hir_to_cbpir_agg.{
     H2cCtx, H2C_TOK_MINUS, PodBuilder, h2c_commit_pod, h2c_i64, h2c_is_fp_cbpir_ty, h2c_local_sym, h2c_map_ty,
     h2c_ptr_mut_void_ty, h2c_numeric_flags, h2c_parse_int_u64, h2c_u32,
 }
-
-pub fn h2c_is_unreachable_inst(ctx: H2cCtx, pb: PodBuilder, inst_id: u32) -> bool {
-    if inst_id == CBPIR_NONE || h2c_i64(inst_id) >= pb.insts.len() { return false }
-    let ins = pb.insts.index_get(h2c_i64(inst_id))
-    if ins.opcode == CBPIR_OP_UNREACHABLE { return true }
-    if ins.opcode == CBPIR_OP_WITH_EXPR {
-        let estart = h2c_i64(ins.op0)
-        let elen = h2c_i64(ins.op1)
-        let mut i: i64 = 0
-        while i + 1 < elen {
-            let tag = ctx.pool.extra_u32.index_get(estart + i)
-            let payload = ctx.pool.extra_u32.index_get(estart + i + 1)
-            if tag == CBPIR_XTAG_BLOCK && payload != CBPIR_NONE && h2c_i64(payload) < pb.blocks.len() {
-                let blk = pb.blocks.index_get(h2c_i64(payload))
-                if blk.tail_inst != CBPIR_NONE && h2c_is_unreachable_inst(ctx, pb, blk.tail_inst) {
-                    return true
-                }
-                let mut si: i64 = 0
-                while si < h2c_i64(blk.insts_len) {
-                    let sid = ctx.pool.extra_u32.index_get(h2c_i64(blk.insts_start) + si)
-                    if h2c_is_unreachable_inst(ctx, pb, sid) {
-                        return true
-                    }
-                    if sid != CBPIR_NONE && h2c_i64(sid) < pb.insts.len() {
-                        let sins = pb.insts.index_get(h2c_i64(sid))
-                        if sins.opcode == CBPIR_OP_EXPR_STMT && sins.op1 >= 2 {
-                            let xtag = ctx.pool.extra_u32.index_get(h2c_i64(sins.op0))
-                            let xval = ctx.pool.extra_u32.index_get(h2c_i64(sins.op0) + 1)
-                            if xtag == CBPIR_XTAG_VALUE && h2c_is_unreachable_inst(ctx, pb, xval) {
-                                return true
-                            }
-                        }
-                    }
-                    si += 1
-                }
-            }
-            i += 2
-        }
-    }
-    return false
-}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_find_drop_fn, h2c_is_unreachable_inst}
 
 pub fn h2c_seq_before_unreachable(mut ctx: H2cCtx, mut pb: PodBuilder, prefix_vals: DomainVec[u32],
                                   unreach_id: u32, cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
@@ -1034,11 +994,7 @@ fn h2c_assert_drop_fn(ctx: H2cCtx, e: HirExpr) -> u32 {
     // may be the first use of their Drop implementation in this function.
     let kind = ctx.hir.pool.type_row(e.type_id).kind
     if kind != HIR_TY_STRUCT && kind != HIR_TY_ENUM { return CBPIR_NONE }
-    let fid = ctx.drop_fn_cache.get(hir_i64(e.type_id)) ?? {
-        ctx.hir.find_builtin_trait_impl_method("Drop", e.type_id, "drop")
-    }
-    if hir_i64(fid) >= ctx.fn_map.len() { return CBPIR_NONE }
-    return ctx.fn_map.index_get(hir_i64(fid))
+    return h2c_find_drop_fn(ctx, e.type_id)
 }
 
 // Runtime trap callbacks take (owner pointer, cleanup reason). Adapt the

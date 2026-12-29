@@ -93,6 +93,15 @@ class EvalOnce(unittest.TestCase):
                         events = [line for line in log.splitlines() if line.startswith("event ")]
                         self.assertEqual(events, expected, log)
 
+    def test_fresh_generic_operands(self):
+        # No local of this type can prime the destructor cache before assert_eq.
+        for release in (False, True):
+            for coroutine in (False, True):
+                with self.subTest(release=release, coroutine=coroutine):
+                    log = self.run_case("generic.kova", release=release, coroutine=coroutine)
+                    events = [line for line in log.splitlines() if line.startswith("event ")]
+                    self.assertEqual(events, ["event drop", "event drop", "event done"], log)
+
     def test_operand_order_and_views(self):
         for release in (False, True):
             for coroutine in (False, True):
