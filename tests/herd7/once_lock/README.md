@@ -1,12 +1,12 @@
 # KOV-1939 OnceLock AArch64 proxies
 
-These are handwritten AArch64 litmus proxies for `std/sync/once_lock.kova` at
+These are handwritten AArch64 litmus proxies for `std/sync/once_lock.kova` originally at
 `cb700b519`, not generated compiler output or hardware evidence. The model is
 only a scoped publication/observation check.
 
-`publish` writes the payload and then Release-stores `INIT` (line 109-110).
-`is_initialized` Acquire-loads the state word (line 38-39), and `with_get`
-guards the payload read at line 88 with that check. The model asks whether P1
+`publish` writes the payload and then Release-stores `INIT`.
+`is_initialized` Acquire-loads the state word, and `with_get`
+guards the payload read with that check. The model asks whether P1
 can observe `INIT` yet read the old payload.
 
 The suite has two positive (`Allow`) controls showing the stale read is

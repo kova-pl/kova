@@ -331,7 +331,8 @@ def seed_compiler_source(name, text):
         text = text.replace(".as_slice()", "")
     if name == "obs_mtls.kova":
         text = text.replace(".as_slice()", "")
-        text = text.replace("wire.try_reserve(length)", "wire.reserve(length)")
+        text = re.sub(r"wire\.try_reserve\((?:builtin\.lossy_to\[usize\]\()?(length)\)?\)",
+                      r"wire.reserve(\1)", text)
     if name == "engine.kova":
         text = text.replace("item.value[0]", "item.value")
         text = text.replace("driver_lint_policy_rules(rules: []String,", "driver_lint_policy_rules(rules: Vec[String],")
@@ -355,7 +356,8 @@ def rewrite_seed_key_adapters(path):
     source = path.read_text(encoding="utf-8")
     source = source.replace("import std.cmp.{Eq}", "import std.cmp.{Eq, PartialEq}")
     source = source.replace("Eq + Hash", "PartialEq + Eq + Hash")
-    path.write_text(source, encoding="utf-8", newline="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
 
 def apply_seed_manifest_default(destination):
@@ -370,21 +372,20 @@ def apply_seed_manifest_default(destination):
 def apply_seed_key_adapters(destination):
     keys = destination / "std/collections/key.kova"
     source = keys.read_text(encoding="utf-8")
-    # The pinned seed cannot validate bounded marker impls against their
-    # supertraits. The compiler itself uses neither of these adapters.
-    # Stage-1 checks the real implementations in the installed std.
-    for name in ("StableKey", "PairKey"):
-        source, count = re.subn(rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n", "", source)
+    # The seed cannot validate conditional supertraits. Omit the unused
+    # marker and ordering impls only in staging, keeping PartialEq bounded.
+    for name in ("StableKey", "OrderedStableKey", "PairKey"):
+        for trait in ("PartialOrd", "Ord"):
+            pattern = rf"(?ms)^impl\[[^\n]+\] {trait} for {name}\[.*?^\}}\n"
+            source, count = re.subn(pattern, "", source)
+            if count != 1:
+                raise ValueError(f"expected one {trait} implementation for {name}")
+        marker = rf"(?m)^impl\[[^\n]+\] Eq for {name}\[[^\n]+\] \{{\}}\n"
+        source, count = re.subn(marker, "", source)
         if count != 1:
             raise ValueError(f"expected one conditional Eq implementation for {name}")
-    # Ordered adapters also depend on bounded supertrait proofs. The
-    # bootstrap compiler only needs the hash adapters in Tier 0.
-    source, count = re.subn(
-        r"(?ms)^impl\[[^\n]+\] (?:PartialOrd|Ord) for (?:StableKey|PairKey)\[[^\n]+\] \{.*?^\}\n",
-        "", source)
-    if count != 4:
-        raise ValueError("expected four conditional ordered key implementations")
-    keys.write_text(source, encoding="utf-8", newline="\n")
+    with keys.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
 
     # The seed also predates the scoped callable spelling used by sort.
     maps = destination / "std/collections/map.kova"
@@ -393,7 +394,34 @@ def apply_seed_key_adapters(destination):
                             "@no_suspend fn(i64, i64, i64)", source)
     if count not in (0, 2) or source.count("@no_suspend fn(i64, i64, i64)") < 2:
         raise ValueError("expected two @no_suspend fn(i64, i64, i64) sort callbacks in std.collections.map")
-    maps.write_text(source, encoding="utf-8", newline="\n")
+    with maps.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+    # Pre-KOV-2057 0.5.0 compilers loop monomorphizing Option/Result PartialOrd in
+    # std.cmp.relations and fail conditional supertrait checks (E0723) on Vec/Hash
+    # in std.collections.relations / std.hash.relations during Stage-0 staging.
+    for rel in ("std/cmp/relations.kova", "std/collections/relations.kova", "std/hash/relations.kova"):
+        rel_path = destination / rel
+        if rel_path.is_file():
+            rel_path.unlink()
+
+    # The 0.5.0 parser cannot spell Send on a stored callback. Keep the
+    # constructor's @callback_send check and adapt only the staged field.
+    locks = destination / "std/sync/locks.kova"
+    if locks.is_file():
+        source = locks.read_text(encoding="utf-8")
+        field = "    init: send fn() -> T,"
+        if source.count(field) != 1:
+            raise ValueError("expected one LazyLock initializer field")
+        locks.write_text(source.replace(field, "    init: fn() -> T,"), encoding="utf-8")
+
+    # The pinned seed predates `send @no_suspend once fn(...)` qualifier order in std.task.
+    tasks = destination / "std/task/task.kova"
+    if tasks.is_file():
+        tsrc = tasks.read_text(encoding="utf-8")
+        tsrc = tsrc.replace("send @no_suspend once fn() -> void", "@no_suspend once fn() -> void")
+        with tasks.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(tsrc)
 
     # The seed dispatches the inherited eq method only with an explicit
     # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
@@ -412,16 +440,17 @@ def rewrite_seed_0_5_0_probe_equality(destination):
     ):
         path = destination / name
         source = path.read_text(encoding="utf-8")
-        if source.count(comparison) == 1 and source.count(call) == 0:
-            continue
         if source.count(call) != 1:
             raise ValueError(f"expected one probe equality call in {name}")
-        path.write_text(source.replace(call, comparison), encoding="utf-8", newline="\n")
+        with path.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(source.replace(call, comparison))
 
 
 def stage_seed_distribution(source, destination):
     for name in ("compiler", "runtime"):
         shutil.copytree(source / name, destination / name)
+    if (source / "CMakeLists.txt").is_file():
+        shutil.copy2(source / "CMakeLists.txt", destination / "CMakeLists.txt")
     apply_seed_manifest_default(destination)
     apply_seed_key_adapters(destination)
     # The seed resolves stage1 and rt relative to the selected std root.
@@ -449,7 +478,6 @@ def main():
     if args.seed_key_adapters:
         shutil.copytree(args.source / "std", args.destination / "std")
         stage_seed_distribution(args.source, args.destination)
-        rewrite_seed_0_5_0_probe_equality(args.destination)
         return
     tier0 = args.source / "cmake/std_bootstrap_tier0.txt"
     for entry in tier0.read_text(encoding="utf-8").splitlines():

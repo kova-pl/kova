@@ -256,7 +256,7 @@ pub fn bmeta_decode_ownership_summary(json: String, expected_owner: String) ->
             passing_mode: passing_mode,
             semantic_digest: build_json_text(row, "semantic_digest"),
             layout_digest: build_json_text(row, "layout_digest"),
-            evidence_complete: build_json_flag(row, "evidence_complete"),
+            evidence_complete: build_json_flag(row, "evidence_complete")
         })
         i += 1
     }
@@ -358,14 +358,45 @@ pub fn bmeta_query_effects_of_mask(facts: BmetaSemanticFacts, identity: StableIt
     return Some(item.effects_of_mask)
 }
 
-pub fn bmeta_query_projection_summary(facts: BmetaSemanticFacts, identity: StableItemIdentity,
-                                      expected_target: String) -> Option[HirItemProjectionSummary] {
-    let item = facts.find_item(identity) ?? { return None }
+// v5 exposes one origin for a returned view. A closure or lazy adapter
+// cannot erase an additional source, or weaken a captured generation window.
+fn checked_environment_projection(facts: BmetaSemanticFacts, item: BmetaFactItem,
+                                  expected_target: String) -> HirItemProjectionSummary {
     let mut summary = item.projection
     if expected_target == "" || facts.target != expected_target {
         summary.unknown_flags = summary.unknown_flags | FACT_UNK_TARGET_MISMATCH
     }
-    return Some(summary)
+    if !summary.captures_known {
+        summary.unknown_flags = summary.unknown_flags | FACT_UNK_CAPTURE_ENV
+        return summary
+    }
+    for i in 0..item.capture_count {
+        let caps = facts.captures ?? {
+            summary.unknown_flags = summary.unknown_flags | FACT_UNK_CAPTURE_ENV
+            return summary
+        }
+        let cap = caps.index_get(item.first_capture + i)
+        if !cap.field_known || cap.call_perm == FACT_CALL_PERM_UNKNOWN ||
+           cap.release_owner == FACT_RELEASE_OWNER_UNKNOWN {
+            summary.unknown_flags = summary.unknown_flags | FACT_UNK_CAPTURE_ENV
+        }
+        if cap.origin_kind == FACT_RET_ORIGIN_INDEPENDENT_OWNED { continue }
+        let source = cap.source_param ?? { -1 }
+        let inv = cap.invalidation_mask ?? { 0 }
+        if source < 0 || source != (summary.return_source_param ?? { -1 }) ||
+           cap.origin_kind != summary.return_origin_kind || inv <= 0 {
+            summary.unknown_flags = summary.unknown_flags | FACT_UNK_CAPTURE_ENV
+            continue
+        }
+        summary.return_invalidation_mask = Some((summary.return_invalidation_mask ?? { 0 }) | inv)
+    }
+    return summary
+}
+
+pub fn bmeta_query_projection_summary(facts: BmetaSemanticFacts, identity: StableItemIdentity,
+                                      expected_target: String) -> Option[HirItemProjectionSummary] {
+    let item = facts.find_item(identity) ?? { return None }
+    return Some(checked_environment_projection(facts, item, expected_target))
 }
 
 pub fn bmeta_query_param_role(facts: BmetaSemanticFacts, identity: StableItemIdentity,
@@ -409,10 +440,7 @@ pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableIte
         }
     }
     let target_ok = expected_target != "" && facts.target == expected_target
-    let mut proj = item.projection
-    if !target_ok {
-        proj.unknown_flags = proj.unknown_flags | FACT_UNK_TARGET_MISMATCH
-    }
+    let proj = checked_environment_projection(facts, item, expected_target)
     let ret_val = facts.values.index_get(item.first_value)
     let independent = fact_projection_allows_independent_owned(proj)
     let copyable = fact_projection_allows_copy(ret_val)
@@ -432,7 +460,7 @@ pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableIte
         handoff_mask: proj.handoff_mask,
         exit_drop_mask: proj.exit_drop_mask,
         unknown_flags: proj.unknown_flags,
-        reason: "",
+        reason: ""
     }
     if (proj.unknown_flags & FACT_UNK_OLD_FORMAT_V4) != 0 {
         check.reason = "legacy v4 summary lacks v5 projection contract; treated as conservative Unknown"
@@ -444,6 +472,10 @@ pub fn bmeta_check_cross_pkg_call(facts: BmetaSemanticFacts, identity: StableIte
     }
     if (proj.unknown_flags & FACT_UNK_RECURSIVE_OR_GENERIC) != 0 {
         check.reason = "recursive or unconstrained generic projection is conservative Unknown"
+        return check
+    }
+    if (proj.unknown_flags & (FACT_UNK_CAPTURE_ENV | FACT_UNK_INVALIDATION | FACT_UNK_TARGET_MISMATCH)) != 0 {
+        check.reason = "missing or stale capture source or invalidation window; cannot use escaping environment"
         return check
     }
     if has_blocking_unknown {
@@ -704,9 +736,9 @@ pub fn bmeta_read_value_facts(cursor: JsonCursor, identity: StableItemIdentity, 
             root: StableLocalIdentity {
                 owner_item_key: identity.package_path + "/" + identity.item_kind + "/" + identity.canonical_name +
                     "/" + identity.signature_digest_hex + "/2",
-                scope_ordinal: 0, decl_ordinal: builtin.lossy_to[u32](parameter), debug_name: "",
+                scope_ordinal: 0, decl_ordinal: builtin.lossy_to[u32](parameter), debug_name: ""
             },
-            field_path: "", lo: 0, hi: hi,
+            field_path: "", lo: 0, hi: hi
         })
     }
     let size = bmeta_fact_optional_int(cursor, FACT_WIRE_MAX_INT)?
@@ -732,10 +764,10 @@ pub fn bmeta_read_value_facts(cursor: JsonCursor, identity: StableItemIdentity, 
         storage: storage, modality: AccessKeepaliveFact { access: access, keepalive: keepalive_kinds[keepalive_tag] },
         interval: interval, layout: LayoutWitnessFact {
             size: size, alignment: alignment, repr_c: repr_c, in_bounds: witnesses & 1 != 0,
-            aligned: witnesses & 2 != 0, bit_valid: witnesses & 4 != 0, frozen_backing: witnesses & 8 != 0,
+            aligned: witnesses & 2 != 0, bit_valid: witnesses & 4 != 0, frozen_backing: witnesses & 8 != 0
         },
         lifecycle: PrefixCleanupQuiescenceFact { initialized_prefix: prefix, frozen: frozen,
-            cleanup_edges: None, cancel_quiescent: None },
+            cleanup_edges: None, cancel_quiescent: None }
     })
 }
 
@@ -754,10 +786,10 @@ pub fn bmeta_read_function_facts(cursor: JsonCursor) -> Result[HirFunctionFacts,
     return Ok(HirFunctionFacts {
         effects: FnEffectCostFact {
             allocation_upper_bound: allocation, copy_bytes_upper_bound: copy_bytes, may_suspend: suspend,
-            scoped_mut_mask: scoped, trap_free: trap_free, may_block: may_block, may_panic: may_panic,
+            scoped_mut_mask: scoped, trap_free: trap_free, may_block: may_block, may_panic: may_panic
         },
         cleanup: PrefixCleanupQuiescenceFact { initialized_prefix: None, frozen: None,
-            cleanup_edges: edges, cancel_quiescent: quiescent },
+            cleanup_edges: edges, cancel_quiescent: quiescent }
     })
 }
 
@@ -799,7 +831,7 @@ pub fn bmeta_read_capture_fact(cursor: JsonCursor, param_count: i64) -> Result[H
         origin_kind: origin_kind,
         call_perm: call_perm,
         invalidation_mask: inv_mask,
-        release_owner: release_owner,
+        release_owner: release_owner
     })
 }
 
@@ -946,7 +978,7 @@ pub fn bmeta_read_projection_summary(cursor: JsonCursor, kind: String, param_cou
         precondition_mask: precondition_mask,
         handoff_mask: handoff_mask,
         exit_drop_mask: exit_drop_mask,
-        unknown_flags: merged_unk,
+        unknown_flags: merged_unk
     })
 }
 
@@ -963,7 +995,7 @@ fn bmeta_conservative_v4_projection(owner: String, name: String) -> HirItemProje
         handoff_mask: None,
         exit_drop_mask: None,
         unknown_flags: FACT_UNK_OLD_FORMAT_V4 | FACT_UNK_PROJECTION | FACT_UNK_INVALIDATION |
-            FACT_UNK_CAPTURE_ENV | FACT_UNK_PRECONDITION | FACT_UNK_EXIT_DROP,
+            FACT_UNK_CAPTURE_ENV | FACT_UNK_PRECONDITION | FACT_UNK_EXIT_DROP
     }
 }
 
@@ -988,7 +1020,7 @@ pub fn bmeta_read_fact_item_version(cursor: JsonCursor, owner: String, version: 
     }
     let identity = StableItemIdentity {
         package_path: owner, item_kind: kind, canonical_name: name, signature_digest_hex: signature,
-        ir_schema_version: builtin.lossy_to[u32](version),
+        ir_schema_version: builtin.lossy_to[u32](version)
     }
     bmeta_fact_next(cursor)?
     cursor.expect_array_start()?
@@ -1050,7 +1082,7 @@ pub fn bmeta_read_facts(input: String, owner: String, mut exports: DomainMap[Str
         values: DomainVec[HirValueFacts].new(),
         wire_version: version,
         param_roles: Some(DomainVec[i64].new()),
-        captures: Some(DomainVec[HirCaptureEnvFact].new()),
+        captures: Some(DomainVec[HirCaptureEnvFact].new())
     }
     bmeta_read_rows_version(rows, owner, version, mut exports, mut effects_of_masks, mut facts) catch error {
         bmeta_close_facts(move facts)
@@ -1350,30 +1382,48 @@ pub fn encode_cross_pkg_wire(s: PublicPkgSummary) -> String {
 }
 
 fn read_anchor(c: JsonCursor) -> Result[HirSourceAnchor, JsonDecodeErr] {
-    return Ok(HirSourceAnchor { file: bmeta_fact_text(c)?, line: bmeta_fact_int(c, FACT_WIRE_MAX_INT)?,
-        column: bmeta_fact_int(c, FACT_WIRE_MAX_INT)? })
+    let file = bmeta_fact_text(c)?
+    let line = bmeta_fact_int(c, FACT_WIRE_MAX_INT)?
+    let column = bmeta_fact_int(c, FACT_WIRE_MAX_INT)?
+    return Ok(HirSourceAnchor { file: file, line: line, column: column })
 }
 
 pub fn decode_cross_pkg_wire(raw: String) -> Result[PublicPkgSummary, JsonDecodeErr] {
     let c = JsonCursor.create(raw)
     c.expect_array_start()?
     if bmeta_fact_text(c)? != "KFACT_V2" { return Err(JsonDecodeErr.InvalidSyntax) }
-    let s = PublicPkgSummary { owner: bmeta_fact_text(c)?, version: bmeta_fact_text(c)?, digest: bmeta_fact_text(c)?,
+    let owner = bmeta_fact_text(c)?
+    let version = bmeta_fact_text(c)?
+    let digest = bmeta_fact_text(c)?
+    let s = PublicPkgSummary { owner: owner, version: version, digest: digest,
         resources: DomainVec[ResourceIdentityFact].new(), calls: DomainVec[ResolvedCallFact].new(),
         edges: DomainVec[LabeledCfgEdge].new() }
     let n = bmeta_fact_int(c, raw.len())?
     for _ in 0..n {
-        s.resources.push(ResourceIdentityFact { origin: read_anchor(c)?, generation: bmeta_fact_int(c, FACT_WIRE_MAX_INT)?,
-            alias_group: bmeta_fact_int(c, FACT_WIRE_MAX_INT)?, invalidated: bmeta_fact_int(c, 1)? == 1,
-            invalidation: read_anchor(c)? })
+        let origin = read_anchor(c)?
+        let generation = bmeta_fact_int(c, FACT_WIRE_MAX_INT)?
+        let alias_group = bmeta_fact_int(c, FACT_WIRE_MAX_INT)?
+        let invalidated = bmeta_fact_int(c, 1)? == 1
+        let invalidation = read_anchor(c)?
+        s.resources.push(ResourceIdentityFact { origin: origin, generation: generation,
+            alias_group: alias_group, invalidated: invalidated,
+            invalidation: invalidation })
     }
     let count = bmeta_fact_int(c, raw.len())?
     for _ in 0..count {
         let site = read_anchor(c)?
-        let sym = OpaqueSymbolRef { pkg_id: bmeta_fact_text(c)?, pkg_ver: bmeta_fact_text(c)?,
-            canonical_path: bmeta_fact_text(c)?, export_digest: bmeta_fact_text(c)? }
-        let call = ResolvedCallFact { site: site, callee: sym, kind: bmeta_fact_text(c)?,
-            receiver: bmeta_fact_int(c, n)?, result: bmeta_fact_int(c, n)?, write_effect: bmeta_fact_text(c)?,
+        let pkg_id = bmeta_fact_text(c)?
+        let pkg_ver = bmeta_fact_text(c)?
+        let canonical_path = bmeta_fact_text(c)?
+        let export_digest = bmeta_fact_text(c)?
+        let sym = OpaqueSymbolRef { pkg_id: pkg_id, pkg_ver: pkg_ver,
+            canonical_path: canonical_path, export_digest: export_digest }
+        let kind = bmeta_fact_text(c)?
+        let receiver = bmeta_fact_int(c, n)?
+        let result = bmeta_fact_int(c, n)?
+        let write_effect = bmeta_fact_text(c)?
+        let call = ResolvedCallFact { site: site, callee: sym, kind: kind,
+            receiver: receiver, result: result, write_effect: write_effect,
             args: DomainVec[i64].new() }
         let argc = bmeta_fact_int(c, raw.len())?
         for _ in 0..argc { call.args.push(bmeta_fact_int(c, n)?) }
@@ -1381,8 +1431,11 @@ pub fn decode_cross_pkg_wire(raw: String) -> Result[PublicPkgSummary, JsonDecode
     }
     let edges = bmeta_fact_int(c, raw.len())?
     for _ in 0..edges {
-        s.edges.push(LabeledCfgEdge { src: bmeta_fact_int(c, count)?, dst: bmeta_fact_int(c, count)?,
-            label: bmeta_fact_text(c)?, site: read_anchor(c)? })
+        let src = bmeta_fact_int(c, count)?
+        let dst = bmeta_fact_int(c, count)?
+        let label = bmeta_fact_text(c)?
+        let site = read_anchor(c)?
+        s.edges.push(LabeledCfgEdge { src: src, dst: dst, label: label, site: site })
     }
     bmeta_fact_end(c)?
     c.expect_eof()?

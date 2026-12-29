@@ -231,7 +231,7 @@ class FirstPartyNewtypeDerivePilot(unittest.TestCase):
         self.assertEqual(sorted(item["message"] for item in rejected), sorted([
             "no method `eq` found for type `app.newtype_pilot_float_negative.Ratio`",
             "no method `cmp` found for type `app.newtype_pilot_float_negative.Ratio`",
-            "no method `hash` found for type `app.newtype_pilot_float_negative.Ratio`",
+            "no method `hash_into` found for type `app.newtype_pilot_float_negative.Ratio`",
             "no method `clone` found for type `app.newtype_pilot_float_negative.Ratio`",
             "no method `debug_str` found for type `app.newtype_pilot_float_negative.Ratio`",
         ]))
@@ -243,7 +243,7 @@ class FirstPartyNewtypeDerivePilot(unittest.TestCase):
         owner_heads = {item["name"] for item in symbols
                        if item.get("owner") == "UserId"}
         self.assertTrue({
-            "eq", "cmp", "hash", "clone", "debug_str",
+            "eq", "partial_cmp", "cmp", "hash_into", "clone", "debug_str",
         } <= owner_heads, owner_heads)
 
 

@@ -2,7 +2,7 @@
 
 package std.iter.generic
 
-import std.collections.{Vec}
+import std.collections.{BoundedVec, Vec}
 
 import core
 
@@ -36,7 +36,7 @@ pub fn reduce[T, I: Iterator](move input: I, combine: @no_suspend fn(T, T) -> T)
     return Some(accumulator)
 }
 
-pub fn collect[T, I: Iterator](move input: I) -> Vec[T] {
+pub fn collect[T, I: Iterator[Item = T]](move input: I) -> Vec[T] {
     let mut source = move input
     let mut output = Vec[T].new()
     while true {
@@ -113,4 +113,31 @@ pub fn for_each[T, I: Iterator](move input: I, action: @no_suspend fn(T) -> void
         }
         action(value)
     }
+}
+
+pub enum CollectErr[E] {
+    Source(E),
+    OutputFull,
+}
+
+/// Append from an Iterator with Item = Result[T, E]. None returns the number
+/// appended by this call. A source error consumes its event even at capacity.
+/// The prefix stays in output. Unlike try_push, this consumer drops the first
+/// rejected value before returning OutputFull. Retry resumes after that value.
+pub fn try_collect_into[T, E, I: Iterator](mut source: I, mut output: BoundedVec[T]) -> Result[usize, CollectErr[E]] {
+    let mut written: usize = 0
+    while true {
+        let event: Option[Result[T, E]] = source.next()
+        let Some(move result) = event else { return Ok(written) }
+        match move result {
+            Err(move error) => return Err(CollectErr.Source(move error)),
+            Ok(move value) => {
+                output.try_push(move value) catch rejected {
+                    return Err(CollectErr.OutputFull)
+                }
+                written += 1
+            },
+        }
+    }
+    return Ok(written)
 }

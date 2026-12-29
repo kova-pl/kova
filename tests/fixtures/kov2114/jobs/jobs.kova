@@ -1,0 +1,219 @@
+package jobs
+import std.sync.{Channel, TryRecv, PermitLease, PermitPool}
+import std.task.{TaskMgr, TaskScope, SpawnErr}
+import std.time.{Deadline}
+
+@unique
+struct Payload { id: i64 }
+impl Drop for Payload {
+    fn drop(move self) { println(f"env-destroy {self.id}") }
+}
+
+@unique
+struct Entry {
+    payload: Payload,
+    external: PermitLease,
+    slot: PermitLease,
+    owner: Control,
+    reenter: bool,
+}
+
+impl Drop for Entry {
+    fn drop(move self) {
+        let Entry { payload: p, external: lease, slot: slot, owner: m, .. } = move self
+        let id = p.id
+        assert(m.busy())
+        p.drop()
+        assert(lease.release(0).is_ok())
+        println(f"lease-release {id}")
+        assert(slot.release(0).is_ok())
+        println(f"slot-release {id}")
+    }
+}
+
+fn execute(move task: Entry) {
+    let id = task.payload.id
+    println(f"start {id}")
+    assert(task.owner.busy())
+    println(f"in-flight {id}")
+    if task.reenter {
+        task.owner.close()
+        println(f"reentrant-close {id}")
+        assert(task.owner.busy())
+        assert(task.owner.external.try_acquire(1).is_err())
+        println(f"reclaim-blocked {id}")
+    }
+    assert_eq(task.payload.id, id)
+    println(f"access {id}")
+    println(f"exit {id}")
+    task.drop()
+}
+
+struct Control {
+    queue: TaskMgr,
+    // Never carries values. Closing it broadcasts permanent admission state.
+    admission: Channel[i64],
+    slots: PermitPool,
+    external: PermitPool,
+}
+
+impl Control {
+    fn busy(self) -> bool { return self.slots.snapshot().available_permits == 0 }
+    fn close(self) {
+        self.admission.close()
+        self.queue.close()
+    }
+
+    fn closed(self) -> bool {
+        return match self.admission.try_recv_status() { TryRecv.Closed => true, _ => false }
+    }
+}
+
+// Single producer. Only the owner pumps the local queue and advances the epoch.
+@unique
+pub struct Manager {
+    control: Control,
+    business: PermitPool,
+    generation: i64,
+}
+
+impl Manager {
+    pub fn new() -> Manager {
+        return Manager.with_queue(TaskMgr.local(1))
+    }
+
+    fn with_queue(queue: TaskMgr) -> Manager {
+        let c = Control { queue: queue, admission: Channel[i64].new(1),
+            slots: PermitPool.new(1),
+            external: PermitPool.new(1) }
+        return Manager { control: c, business: PermitPool.new(1), generation: 0 }
+    }
+
+    pub fn current(self) -> i64 { return self.generation }
+
+    pub fn wake(self, id: i64) -> bool {
+        if id != self.generation || !self.control.busy() {
+            println(f"late-wake {id}")
+            return false
+        }
+        println(f"wake {id}")
+        return true
+    }
+
+    pub fn submit(mut self, reserve: bool, reenter: bool, cancel: bool) -> bool {
+        if cancel && self.control.closed() { return false }
+        if self.control.busy() || self.generation == 9223372036854775807 { return false }
+        self.generation += 1
+        let id = self.generation
+        println(f"submit {id}")
+        let permit = self.business.try_acquire(1) catch { return false }
+        println(f"permit-acquire {id}")
+        let accepted = self.publish(reserve, reenter, cancel)
+        assert(permit.release(0).is_ok())
+        println(f"permit-release {id}")
+        return accepted
+    }
+
+    fn publish(self, reserve: bool, reenter: bool, cancel: bool) -> bool {
+        let id = self.generation
+        let slot = self.control.slots.try_acquire(1) catch { return false }
+        println(f"slot-debit {id}")
+        let lease = self.control.external.try_acquire(1) catch { slot.drop(); assert(false); return false }
+        println(f"lease-acquire {id}")
+        let task = Entry { payload: Payload { id: id }, external: move lease,
+            slot: move slot, owner: self.control, reenter: reenter }
+        println(f"env-create {id}")
+        if cancel {
+            let children = TaskScope.new(self.control.queue, Deadline.none())
+            defer children.destroy()
+            println(f"scope-reserve {id}")
+            let permit = children.try_spawn_permit[Entry]() catch { task.drop(); assert(false); return false }
+            println(f"reserved {id}")
+            permit.spawn_with_permit(move || { execute(move task) })
+            println(f"admit {id}")
+            children.cancel()
+            println(f"cancel {id}")
+            assert(self.control.queue.join(Deadline.none()))
+            assert(children.join() == Err(SpawnErr.Canceled))
+            return true
+        }
+        if reserve {
+            println(f"reserve {id}")
+            let queue = self.control.queue
+            let permit = queue.try_spawn_permit[Entry]() catch err {
+                assert(err == SpawnErr.ShuttingDown)
+                println(f"reject {id}")
+                assert_eq(task.payload.id, id)
+                println(f"caller-retained {id}")
+                task.drop()
+                return false
+            }
+            println(f"reserved {id}")
+            permit.spawn_with_permit(move || { execute(move task) })
+        } else {
+            println(f"direct {id}")
+            let queue = self.control.queue
+            let result = queue.spawn(move || { execute(move task) })
+            if result.is_err() {
+                assert(result == Err(SpawnErr.ShuttingDown))
+                println(f"reject {id}")
+                return false
+            }
+        }
+        println(f"admit {id}")
+        return true
+    }
+
+    pub fn drain(self) {
+        assert_eq(self.business.snapshot().available_permits, 1)
+        assert(self.control.queue.join(Deadline.none()))
+        assert(!self.control.busy())
+        assert_eq(self.control.external.snapshot().available_permits, 1)
+        println(f"drain {self.generation}")
+    }
+
+    pub fn destroy(move self) { self.drop() }
+}
+
+impl Drop for Manager {
+    fn drop(move self) {
+        while self.control.queue.pump(64) > 0 {}
+        self.control.queue.destroy()
+        self.control.admission.destroy()
+        self.business.destroy()
+        self.control.slots.destroy()
+        self.control.external.destroy()
+    }
+}
+
+// Use a worker queue so the producer can cancel a suspended Entry.
+pub fn running_cancel() {
+    let m = Manager.with_queue(TaskMgr.isolated(2, 4))
+    let owner = m.control
+    let scope = TaskScope.new(owner.queue, Deadline.none())
+    defer scope.destroy()
+    let ready = Channel[i64].new(1)
+    defer ready.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let slot = owner.slots.try_acquire(1) catch { assert(false); return }
+    let lease = owner.external.try_acquire(1) catch { slot.drop(); assert(false); return }
+    let task = Entry { payload: Payload { id: 1 }, external: move lease,
+        slot: move slot, owner: owner, reenter: false }
+    assert(scope.spawn(move || {
+        let live = move task
+        println("in-flight")
+        assert(ready.send(live.payload.id).is_ok())
+        let _ = gate.recv()
+        live.drop()
+    }).is_ok())
+    assert_eq(ready.recv() catch { 0 }, 1)
+    assert(owner.slots.try_acquire(1).is_err())
+    assert(owner.external.try_acquire(1).is_err())
+    println("cancel")
+    scope.cancel()
+    assert(scope.join() == Err(SpawnErr.Canceled))
+    assert_eq(owner.slots.snapshot().available_permits, 1)
+    assert_eq(owner.external.snapshot().available_permits, 1)
+    println("joined")
+}

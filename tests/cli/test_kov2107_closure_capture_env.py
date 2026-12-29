@@ -33,7 +33,7 @@ def environment():
 
 def invoke(*args):
     return subprocess.run([str(COMPILER), *map(str, args)], cwd=ROOT, env=environment(),
-                          capture_output=True, encoding='utf-8', errors='replace',
+                          capture_output=True, encoding="utf-8", errors='replace',
                           timeout=120)
 
 
@@ -62,7 +62,7 @@ def run(name):
 class CaptureEnvironmentBaseline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        document = json.loads(BASELINE.read_text(encoding='utf8'))
+        document = json.loads(BASELINE.read_text(encoding="utf-8"))
         cls.document = document
         cls.cases = {case['id']: case for case in document['cases']}
         cls.observations = {}
@@ -108,12 +108,12 @@ class CaptureEnvironmentBaseline(unittest.TestCase):
         self.assertEqual(self.observations['readonly_move']['stdout'],
                          ['read 71', 'read 71', 'drop 71'])
 
-    def test_unexecuted_once_closure_is_rejected(self):
-        self.assert_current('unexecuted_once')
-        codes = {item['code'] for item in self.observations['unexecuted_once']['diagnostics']}
-        self.assertIn('E0942', codes,
-                      'unexecuted once closure must be rejected (ticket names E0709)')
-        self.assertEqual(self.cases['unexecuted_once']['target']['code'], 'E0709')
+    def test_unexecuted_once_closure_releases_environment(self):
+        # KOV-2111 supersedes the frozen KOV-2107 diagnostic.
+        self.assertEqual(self.observations['unexecuted_once']['check_exit'], 0)
+        rc, lines, err = run('unexecuted_once')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(lines, ['drop 1'])
 
     def test_retained_callbacks(self):
         self.assert_current('retained_callback')
@@ -151,12 +151,12 @@ class ZeroNewPublicBind(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.document = json.loads(BASELINE.read_text(encoding='utf8'))
+        cls.document = json.loads(BASELINE.read_text(encoding="utf-8"))
         cls.surfaces = cls.document['surfaces']
-        cls.parser = (ROOT / 'compiler/kova_syntax_arena.kova').read_text(encoding='utf8')
-        cls.completions = (ROOT / 'compiler/driver_lsp_query_nav.kova').read_text(encoding='utf8')
-        cls.prelude = (ROOT / 'compiler/kova_hir_model.kova').read_text(encoding='utf8')
-        cls.build_script = (ROOT / 'compiler/build_script.kova').read_text(encoding='utf8')
+        cls.parser = (ROOT / 'compiler/kova_syntax_arena.kova').read_text(encoding="utf-8")
+        cls.completions = (ROOT / 'compiler/driver_lsp_query_nav.kova').read_text(encoding="utf-8")
+        cls.prelude = (ROOT / 'compiler/kova_hir_model.kova').read_text(encoding="utf-8")
+        cls.build_script = (ROOT / 'compiler/build_script.kova').read_text(encoding="utf-8")
 
     def test_all_surfaces_report_no_new_public_bind(self):
         for name, surface in self.surfaces.items():

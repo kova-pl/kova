@@ -107,38 +107,21 @@ impl[K: Eq + Hash + Copy, V] LruCache[K, V] {
     }
 
     fn unlink(mut self, index: i64) -> void {
-        let mut node = self.nodes.index_get(index)
-        if node.newer >= 0 {
-            let mut newer_node = self.nodes.index_get(node.newer)
-            newer_node.older = node.older
-            self.nodes.index_set(node.newer, newer_node)
-        } else {
-            self.newest = node.older
-        }
-        if node.older >= 0 {
-            let mut older_node = self.nodes.index_get(node.older)
-            older_node.newer = node.newer
-            self.nodes.index_set(node.older, older_node)
-        } else {
-            self.oldest = node.newer
-        }
-        node.newer = -1
-        node.older = -1
-        self.nodes.index_set(index, node)
+        let newer = self.nodes.as_slice()[index].newer
+        let older = self.nodes.as_slice()[index].older
+        if newer >= 0 { self.nodes.as_mut_slice()[newer].older = older }
+        else { self.newest = older }
+        if older >= 0 { self.nodes.as_mut_slice()[older].newer = newer }
+        else { self.oldest = newer }
+        self.nodes.as_mut_slice()[index].newer = -1
+        self.nodes.as_mut_slice()[index].older = -1
     }
 
     fn link_newest(mut self, index: i64) -> void {
-        let mut node = self.nodes.index_get(index)
-        node.newer = -1
-        node.older = self.newest
-        if self.newest >= 0 {
-            let mut newest_node = self.nodes.index_get(self.newest)
-            newest_node.newer = index
-            self.nodes.index_set(self.newest, newest_node)
-        } else {
-            self.oldest = index
-        }
-        self.nodes.index_set(index, node)
+        self.nodes.as_mut_slice()[index].newer = -1
+        self.nodes.as_mut_slice()[index].older = self.newest
+        if self.newest >= 0 { self.nodes.as_mut_slice()[self.newest].newer = index }
+        else { self.oldest = index }
         self.newest = index
     }
 
@@ -155,32 +138,26 @@ impl[K: Eq + Hash + Copy, V] LruCache[K, V] {
         let Some(node) = self.nodes.swap_remove(index) else { return None }
         let Some(move value) = self.values.swap_remove(index) else { return None }
         let _ = self.index.swap_remove(node.key)
-        if index < self.len() {
-            let moved = self.nodes.index_get(index)
-            if moved.newer < 0 { self.newest = index } else {
-                let mut newer = self.nodes.index_get(moved.newer)
-                newer.older = index
-                self.nodes.index_set(moved.newer, newer)
-            }
-            if moved.older < 0 { self.oldest = index } else {
-                let mut older = self.nodes.index_get(moved.older)
-                older.newer = index
-                self.nodes.index_set(moved.older, older)
-            }
-            let _ = self.index.insert(moved.key, index)
-        }
         return Some(LruEntry[K, V] { key: node.key, value: move value })
     }
 
+    fn replace_key(mut self, slot: i64, key: K) -> K {
+        let newer = self.nodes.as_slice()[slot].newer
+        let older = self.nodes.as_slice()[slot].older
+        let next = LruLink[K] { key: key, newer: newer, older: older }
+        let Ok(move old) = self.nodes.replace(slot, move next) else {
+            assert_msg(false, "lru slot out of range")
+            return key
+        }
+        return old.key
+    }
+
     fn reuse_slot(mut self, slot: i64, key: K, move value: V) -> Option[LruEntry[K, V]] {
-        let mut node = self.nodes.index_get(slot)
-        let old_key = node.key
         let Ok(move old_value) = self.values.replace(slot, move value) else {
             assert_msg(false, "lru slot out of range")
             return None
         }
-        node.key = key
-        self.nodes.index_set(slot, node)
+        let old_key = self.replace_key(slot, key)
         let _ = self.index.swap_remove(old_key)
         let _ = self.index.insert(key, slot)
         self.promote(slot)
@@ -194,14 +171,11 @@ impl[K: Eq + Hash + Copy, V] LruCache[K, V] {
             return Some(LruEntry[K, V] { key: key, value: move value })
         }
         if let Some(index) = self.position(key) {
-            let mut node = self.nodes.index_get(index)
-            let old_key = node.key
             let Ok(move old_value) = self.values.replace(index, move value) else {
                 assert_msg(false, "lru slot out of range")
                 return None
             }
-            node.key = key
-            self.nodes.index_set(index, node)
+            let old_key = self.replace_key(index, key)
             self.promote(index)
             return Some(LruEntry[K, V] { key: old_key, value: move old_value })
         }
@@ -239,7 +213,7 @@ impl[K: Eq + Hash + Copy, V] LruCache[K, V] {
 
     fn view(self, index: i64) -> Option[LruEntry[K, []V]] {
         let Some(values) = self.values.get(index) else { return None }
-        return Some(LruEntry[K, []V] { key: self.nodes.index_get(index).key, value: values })
+        return Some(LruEntry[K, []V] { key: self.nodes.as_slice()[index].key, value: values })
     }
 
     pub fn get_entry(mut self, key: K) -> Option[LruEntry[K, []V]] {
@@ -407,7 +381,7 @@ impl[T: Evacuable] Evacuable for Vec[T] {
         let mut output = Vec[T].with_capacity(self.len())
         let mut index = 0
         while index < self.len() {
-            output.push(self.index_get(index).evacuate_for_cache())
+            output.push(self.as_slice()[index].evacuate_for_cache())
             index += 1
         }
         return output

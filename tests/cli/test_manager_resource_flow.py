@@ -25,14 +25,14 @@ EXACT_DIAGNOSTICS = {
 
 
 def read(path):
-    return path.read_text(encoding='utf-8')
+    return path.read_text(encoding="utf-8")
 
 
 def generate(directory, name, source, old, new):
     if source.count(old) != 1:
         raise ValueError(f'{name}: expected one occurrence of {old}')
     path = directory / f'{name}.kova'
-    path.write_text(source.replace(old, new), encoding='utf-8')
+    path.write_text(source.replace(old, new), encoding="utf-8")
     return path
 
 
@@ -92,7 +92,7 @@ def main(compiler):
         for name, path, case in cases(Path(temp), baseline):
             total += 1
             result = subprocess.run([compiler, 'check', path, '--format=json'], cwd=temp,
-                                    capture_output=True, encoding='utf-8', timeout=60)
+                                    capture_output=True, encoding="utf-8", timeout=60)
             data = json.loads(result.stdout)
             diagnostics = [item for part in [data, *data.get('targets', [])]
                            for item in part.get('diagnostics', [])]
@@ -113,7 +113,7 @@ def main(compiler):
             if 'run' in case:
                 runs += 1
                 result = subprocess.run([compiler, 'run', path], cwd=temp, capture_output=True,
-                                        encoding='utf-8', timeout=90)
+                                        encoding="utf-8", timeout=90)
                 output = result.stdout + result.stderr
                 print(f'  run rc={result.returncode}: {output.strip()}')
                 if case['run'] == 'clean':

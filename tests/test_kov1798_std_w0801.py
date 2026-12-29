@@ -27,7 +27,7 @@ def check_json(source: Path, cache_dir: Path) -> list[dict]:
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=120, encoding="utf-8",
     )
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     return json.loads(result.stdout)["targets"][0]["diagnostics"]
@@ -51,7 +51,7 @@ import std.mem
 
 fn main() -> i32 {
     let b = Bytes.new()
-    return i32(b.len())
+    return builtin.lossy_to[i32](b.len())
 }
 """,
             )
@@ -73,7 +73,7 @@ import std.io
 fn main() -> i32 {
     let mut v: Vec[i32] = Vec[i32].new()
     v.push(1)
-    return i32(v.len())
+    return builtin.lossy_to[i32](v.len())
 }
 """,
             )
@@ -97,7 +97,7 @@ fn bar() -> i32 {
 
 fn main() -> i32 {
     let b = Bytes.new()
-    return bar() + i32(b.len())
+    return bar() + builtin.lossy_to[i32](b.len())
 }
 """,
             )

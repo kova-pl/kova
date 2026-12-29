@@ -625,6 +625,23 @@ fn check_config_keys(hir: TypedHir, tid: TypeId, parent: String, path: String,
     }
 }
 
+fn meta_field_read(hir: TypedHir, arena: AstArena, st: FnCheckState, span: AstSpan,
+                   recv: ExprId, d: MetaBinding) -> ExprId {
+    // Descriptor.get can supply a descriptor from a different type. Authorize
+    // the field projected by index on the actual receiver.
+    if hir.module.pkg_name == "std.sync.once_lock" {
+        let def = hir_base_type_def_id(hir, hir.exprs.index_get(hir_i64(recv)).type_id)
+        if def != HIR_NONE {
+            let td = hir.types.index_get(hir_i64(def))
+            if d.index < td.field_len {
+                let fd = hir.fields.index_get(hir_i64(td.field_start + d.index))
+                check_once_read(hir, arena, st, span, td, hir.pool.sym_text(fd.name_sym))
+            }
+        }
+    }
+    return hir.alloc_expr(HIR_EXPR_FIELD, 0, d.type_id, span, recv, hir.pool.intern_sym(d.member), d.index, 0)
+}
+
 fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> ExprId {
     let row = hir.pool.type_row(d.type_id)
     if prop == "value" && d.payload_local != HIR_NONE {
@@ -798,6 +815,12 @@ fn check_try_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     return (eid, st1)
 }
 
+fn static_field_call_without_receiver(field: AstNode) -> bool {
+    // Parser field nodes use data2=0. Synthetic with/__pop cleanup uses the
+    // marker to route its receiver-shaped owner through associated dispatch.
+    return field.data2 == HIR_ASSOCIATED_ON_VALUE
+}
+
 fn is_task_local(hir: TypedHir, st: FnCheckState, name: String) -> bool {
     if let Some(entry) = st.lookup_local(name) {
         let key = hir.pool.canonical_type_key(hir.locals.index_get(hir_i64(entry.local_id)).type_id)
@@ -941,6 +964,12 @@ fn meta_struct_target(hir: TypedHir, st: FnCheckState, td: HirTypeDef, tid: Type
         return false
     }
     return true
+}
+
+fn meta_checked_error(hir: TypedHir, st: FnCheckState, span: AstSpan, td: HirTypeDef,
+                      operation: String, msg: String) -> (ExprId, FnCheckState) {
+    hir.diags.field_error("E0202", span, span, "checked_constructor_required", operation, td, td.span, msg)
+    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, span, 0, 0, 0, 0), st)
 }
 
 fn meta_error(hir: TypedHir, st: FnCheckState, span: AstSpan, msg: String) -> (ExprId, FnCheckState) {
@@ -1427,8 +1456,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                         if prop == "get" && node.kind == AST_EXPR_CALL && node.data2 == 1 {
                             let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
                             let (recv, next) = check_expr(arena, stream_opt, hir, ctx, st, arg, HIR_NONE)
-                            let sym = hir.pool.intern_sym(d.member)
-                            return (hir.alloc_expr(HIR_EXPR_FIELD, 0, d.type_id, node.span, recv, sym, d.index, 0), next)
+                            return (meta_field_read(hir, arena, next, node.span, recv, d), next)
                         }
                         if prop == "default_value" || prop == "default_expr" {
                             if let Some(raw) = hir.attributes.get(d.prefix + "=expr") {
@@ -1653,6 +1681,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         }
         if let Some(fid) = ctx.func_by_name.get(name) {
             check_manager_function(hir, st.unsafe_mem_level == st.closure_level, node.span, fid, true)
+            check_storage_call(hir, arena, st.fn_def_id, st.unsafe_mem_level == 0 && st.closure_level == 0, node.span, fid, true)
             let f = hir.funcs.index_get(hir_i64(fid))
             if !st.in_ghost && hir_fn_is_ghost(hir, f) {
                 hir.diags.error("E0988", node.span,
@@ -1679,6 +1708,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             if (f.effect_flags & HIR_EFF_NO_IO) != 0 { fkind = fkind | HIR_FN_KIND_NO_IO }
             if (f.effect_flags & HIR_EFF_NO_ALLOC) != 0 { fkind = fkind | HIR_FN_KIND_NO_ALLOC }
             if (f.effect_flags & HIR_EFF_NO_PANIC) != 0 { fkind = fkind | HIR_FN_KIND_NO_PANIC }
+            if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_FNPTR &&
+               (hir.pool.type_row(expected).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 {
+                fkind = fkind | HIR_FN_KIND_EXTERN_C
+            }
             let ftid = hir.pool.intern_fn_type(fkind, ps, f.ret_type)
             ps.destroy()
             if expected != HIR_NONE && (hir.pool.type_row(expected).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 && (f.effect_flags & HIR_EFF_NO_SUSPEND) == 0 {
@@ -1830,6 +1863,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         if hir_type_contains_scoped_fn(hir, inner_ty, 0) && !hir_type_contains_scoped_fn(hir, target_ty, 0) {
             hir.diags.error("E0933", node.span,
                 "cannot cast `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(target_ty) + "`")
+        } else if hir.pool.invalid_callable_cast(target_ty, inner_ty) {
+            hir.diags.error("E0202", node.span, "cast cannot change a callable environment or its permissions")
         }
         let eid = hir.alloc_expr(HIR_EXPR_CAST, HIR_EFLAG_NONE, target_ty, node.span, inner, target_ty, 0, 0)
         return (eid, st1)
@@ -1895,6 +1930,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     hir.diags.error("E0961", node.span,
                         hir_private_field_message(hir, td, fname))
                 }
+                if !foreign { check_io_representation(hir, arena, st.fn_def_id, node.span, td, false, st.closure_level != 0) }
                 if st.descriptors.len() > 0 && hir_literal_record(hir, recv) {
                     let lit = hir.exprs.index_get(hir_i64(recv))
                     for j in 0..hir_i64(lit.data2) {
@@ -1949,6 +1985,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arena.extra_at(hir_u32(start + i)), eexp)
             cur_st = next_st
             elems.push(e)
+            hir_check_storage_scope(hir, eexp, hir.exprs.index_get(hir_i64(e)).type_id, node.span)
             elem_tys.push(hir.exprs.index_get(hir_i64(e)).type_id)
             i += 1
         }
@@ -2587,6 +2624,7 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
                                 let (value, after) = check_expr(arena, stream_opt, hir, ctx, next, field.data1, ty)
                                 next = after
                                 let val_ty = hir.exprs.index_get(hir_i64(value)).type_id
+                                hir_check_storage_scope(hir, ty, val_ty, field.span)
                                 if !hir.pool.types_compatible(ty, val_ty) {
                                     let ecode = if hir.pool.is_callable_scoped_escape(ty, val_ty) { "E0933" }
                                         else if hir.pool.is_callable_effect_mismatch(ty, val_ty) { "E0729" }
@@ -2645,7 +2683,9 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
     let total_def_fields: i64 = if has_def_fields { hir_i64(hir.types.index_get(hir_i64(def_id)).field_len) } else { 0 }
     let foreign = if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
         let td = hir.types.index_get(hir_i64(def_id))
-        hir_foreign_type(hir, td, st.template_pkg)
+        let external = hir_foreign_type(hir, td, st.template_pkg)
+        if !external { check_io_representation(hir, arena, st.fn_def_id, node.span, td, true, st.closure_level != 0) }
+        external
     } else { false }
     let field_vals = DomainVec[u32].with_capacity(if has_def_fields { total_def_fields } else { f_len })
     defer field_vals.destroy()
@@ -2729,10 +2769,14 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
                 while fk < hir_i64(td.field_len) {
                     let fd = hir.fields.index_get(hir_i64(td.field_start) + fk)
                     if str_eq(hir.pool.sym_text(fd.name_sym), fname) {
+                        if !foreign && hir.module.pkg_name == "std.sync.once_lock" && td.pkg_sym == hir.module.pkg_sym {
+                            check_once_field(hir, arena, st.fn_def_id, st.unsafe_mem_level == 0 && st.closure_level == 0,
+                                             sf.span, hir.pool.sym_text(td.name_sym), fname, true)
+                        }
                         if foreign && !fd.is_pub {
                             let pkg_name = hir.pool.sym_text(td.pkg_sym)
                             let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
-                            hir.diags.error("E0212", sf.span,
+                            hir.diags.field_error("E0212", sf.span, node.span, "inaccessible_field", fname, td, td.span,
                                 "cannot construct struct `" + hir.pool.sym_text(td.name_sym) + "` with private field `" + fname + "`" + pkg_suffix)
                         }
                         raw_fexp = fd.type_id
@@ -2744,7 +2788,7 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
                     fk += 1
                 }
                 if target_fidx < 0 {
-                    hir.diags.error("E0204", sf.span, "unknown field `" + fname + "` in struct `" + sname + "`")
+                    hir.diags.field_error("E0204", sf.span, node.span, "unknown_field", fname, td, td.span, "unknown field `" + fname + "` in struct `" + sname + "`")
                 }
             }
             let prev_g = cur_st.in_ghost
@@ -2765,6 +2809,7 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
                 hir_unify_generic_param(hir, fexp, vty, st_targs)
                 fexp = hir_subst_type_list(hir, raw_fexp, st_targs)
             }
+            hir_check_storage_scope(hir, fexp, vty, sf.span)
             if fexp != HIR_NONE && !hir.pool.types_compatible(fexp, vty) &&
                !(cur_st.is_comptime && hir.pool.is_int(fexp) && hir.pool.is_int(vty)) {
                 let ecode = if hir.pool.is_callable_effect_mismatch(fexp, vty) { "E0729" } else { "E0202" }
@@ -2802,6 +2847,11 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
     if !cur_st.in_ghost && stid != HIR_TID_ERROR && stid != HIR_NONE && hir_type_contains_ghost(hir, stid, 0) {
         hir.diags.error("E0988", node.span,
             "cannot construct @ghost struct `" + hir.pool.canonical_type_key(stid) + "` in non-ghost runtime code")
+    }
+    if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+        hir.literal_sites.push(HirLiteralSite {
+            type_def: def_id, values: hir.push_extra_vec(field_vals), spread: spread_e, span: node.span
+        })
     }
     if spread_e != HIR_NONE && def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
         if st_targs.len() == 0 && stid != HIR_TID_ERROR && stid != HIR_NONE {
@@ -2843,8 +2893,8 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
                 if foreign && !f.is_pub {
                     let pkg_name = hir.pool.sym_text(td.pkg_sym)
                     let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
-                    hir.diags.error("E0212", node.span,
-                        "cannot construct struct `" + hir.pool.sym_text(td.name_sym) + "` with private field `" + hir.pool.sym_text(f.name_sym) + "`" + pkg_suffix)
+                    hir.diags.field_error("E0212", node.span, node.span, "inaccessible_field", "spread", td, td.span,
+                        "cannot construct struct `" + hir.pool.sym_text(td.name_sym) + "` with a private field" + pkg_suffix)
                 }
                 let fty = hir_subst_type_list(hir, f.type_id, st_targs)
                 let flid = hir_u32(hir.locals.len())
@@ -2860,7 +2910,7 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
                     closure_id: HIR_NONE,
                     field_proj_id: HIR_NONE,
                     loan_owner_local: HIR_NONE,
-                    span: spread_span,
+                    span: spread_span
                 })
                 let sub_pid = hir.alloc_pat(HIR_PAT_BIND, 0, fty, flid, spread_span, 0, 0)
                 pairs.push(f.name_sym)
@@ -2887,7 +2937,7 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
             stmt_len: 1,
             tail_expr: struct_eid,
             scope_depth: hir_u32(cur_st.scope_depth + 1),
-            span: node.span,
+            span: node.span
         })
         let blk_eid = hir.alloc_expr(HIR_EXPR_BLOCK, HIR_EFLAG_NONE, stid, node.span, blk_id, 0, 0, 0)
         return (blk_eid, cur_st)
@@ -2924,10 +2974,13 @@ fn check_expr_struct_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
             if field_vals.index_get(j) != HIR_NONE { continue }
             let field = hir.fields.index_get(hir_i64(td.field_start) + j)
             let fname = hir.pool.sym_text(field.name_sym)
-            if field.has_default {
+            if foreign && !field.is_pub {
+                hir.diags.field_error("E0202", node.span, node.span, "inaccessible_field", "construct", td, td.span,
+                    "missing private field (inaccessible outside the defining package)")
+            } else if field.has_default {
                 hir.diags.error("E0202", node.span, "invalid default for " + fname)
             } else {
-                hir.diags.error("E0202", node.span, "missing field " + fname)
+                hir.diags.field_error("E0202", node.span, node.span, "missing_field", fname, td, field.span, "missing field " + fname)
             }
         }
     }
@@ -2995,6 +3048,7 @@ fn check_expr_array_lit(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
         let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arena.extra_at(hir_u32(start + i)), eexp)
         cur_st = next_st
         let act_ty = hir.exprs.index_get(hir_i64(e)).type_id
+        hir_check_storage_scope(hir, eexp, act_ty, node.span)
         if act_ty != HIR_NONE && !hir.pool.is_error_or_unknown(act_ty) {
             if elem_ty == HIR_TID_UNKNOWN {
                 elem_ty = act_ty

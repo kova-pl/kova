@@ -20,6 +20,7 @@ import kova_hir_resolve_exports
 import kova_hir_check_closures
 import kova_hir_mono
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
@@ -333,6 +334,10 @@ pub fn check_builtin_bitcast(hir: TypedHir, ctx: HirResolveContext, span: AstSpa
             "cannot bitcast `scoped fn` callback to non-scoped type `" + hir.pool.canonical_type_key(dst_ty) + "`")
         return
     }
+    if hir.pool.invalid_callable_cast(dst_ty, src_ty) {
+        hir.diags.error("E0202", span, "bitcast cannot change a callable environment or its permissions")
+        return
+    }
     let srow = hir.pool.type_row(src_ty)
     let drow = hir.pool.type_row(dst_ty)
     if srow.kind == HIR_TY_PARAM || drow.kind == HIR_TY_PARAM ||
@@ -476,6 +481,12 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         str_eq(bname, "builtin.offset_of")
     let is_typed_alloc = str_eq(bname, "keel_typed_alloc_raw")
     let is_ptr_mem = is_typed_alloc || str_eq(bname, "ptr_load") || str_eq(bname, "ptr_store")
+    // A transfer or an enclosing adapter's unsafe block cannot authorize
+    // raw access in a callback. Check the actual primitive at its own depth.
+    if is_ptr_mem && !is_typed_alloc && hir.module.sdk_origin == HIR_SOURCE_USER &&
+       st.unsafe_mem_level != st.closure_level {
+        hir.diags.error("E0224", node.span, bname + " requires local unsafe")
+    }
     let hint = str_eq(bname, "builtin.likely") || str_eq(bname, "builtin.unlikely")
     let bool_intrinsic = hint || str_eq(bname, "builtin.assume")
     let prefetch = str_eq(bname, "builtin.prefetch_read") || str_eq(bname, "builtin.prefetch_write")
@@ -698,6 +709,7 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
     } else if str_eq(bname, "ptr_store") || str_eq(bname, "builtin.drop_in_place") || str_eq(bname, "builtin.forget") {
         if str_eq(bname, "ptr_store") && args_out.len() >= 3 {
+            hir_check_storage_scope(hir, targ0, hir.exprs.index_get(hir_i64(args_out.index_get(2))).type_id, node.span)
             hir_check_scoped_fn_escape(hir, args_out.index_get(2), node.span, "stored via `ptr_store`")
         }
         ret_ty = HIR_TID_VOID
@@ -830,6 +842,10 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
         ret_ty = HIR_TID_VOID
     }
 
+    if bname != "builtin.uninit" || (targs.len() == 1 && a_len == 0) {
+        check_storage_primitive(hir, arena, cur_st.fn_def_id, cur_st.unsafe_mem_level == 0 && cur_st.closure_level == 0,
+                                node.span, bname, ret_ty, if args_out.len() > 0 { args_out.index_get(0) } else { HIR_NONE })
+    }
     let n_args = hir_u32(args_out.len())
     if (flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0 {
         args_out.push(if str_eq(bname, "ptr.from_addr") || str_eq(bname, "ptr.null") || str_eq(bname, "ptr.null_mut") { ret_ty } else { targ0 })
@@ -876,6 +892,7 @@ fn check_multi_enum_ctor(arena: AstArena, stream_opt: Option[SyntaxTokenStream],
                 let (value, next) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg, ty)
                 st = next
                 let actual = hir.exprs.index_get(hir_i64(value)).type_id
+                hir_check_storage_scope(hir, ty, actual, arena.node(arg).span)
                 if !hir.pool.types_compatible(ty, actual) {
                     let ecode = if hir.pool.is_callable_scoped_escape(ty, actual) { "E0933" }
                         else if hir.pool.is_callable_effect_mismatch(ty, actual) { "E0729" }
@@ -1086,6 +1103,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             let (value, next) = st.invoke_check_expr(arena, stream_opt, hir, ctx, arg, pay_exp)
             if pay_exp != HIR_NONE {
                 let actual = hir.exprs.index_get(hir_i64(value)).type_id
+                hir_check_storage_scope(hir, pay_exp, actual, arena.node(arg).span)
                 if !hir.pool.types_compatible(pay_exp, actual) {
                     let ecode = if hir.pool.is_callable_scoped_escape(pay_exp, actual) { "E0933" }
                         else if hir.pool.is_callable_effect_mismatch(pay_exp, actual) { "E0729" }
@@ -1279,6 +1297,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     defer bound_args.destroy()
                     hir.append_bound_args(bound_idx, bound_args)
                     let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
+                    check_manager_slot(hir, st.unsafe_mem_level == st.closure_level, node.span, tm_idx)
                     let label = "trait method `" + mname + "`"
                     if tm.has_self {
                         hir.diags.error("E0202", node.span, label + " requires a receiver")
@@ -1359,6 +1378,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     let (e0, st1) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, pay_exp)
                     if pay_exp != HIR_NONE {
                         let actual = hir.exprs.index_get(hir_i64(e0)).type_id
+                        hir_check_storage_scope(hir, pay_exp, actual, arena.node(a0).span)
                         if !hir.pool.types_compatible(pay_exp, actual) {
                             let ecode = if hir.pool.is_callable_scoped_escape(pay_exp, actual) { "E0933" }
                                 else if hir.pool.is_callable_effect_mismatch(pay_exp, actual) { "E0729" }
@@ -1415,6 +1435,43 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         let rty = hir.exprs.index_get(hir_i64(recv_e)).type_id
         let rrow = hir.pool.type_row(rty)
 
+        // Only std.text.TextView can carry a checked text range. Project the
+        // original String place before calling into std, including for SSO.
+        if str_eq(mname, "slice") && a_len == 1 && arena.node(arena.extra_at(node.data1)).kind == AST_EXPR_RANGE {
+            let range_arg = arena.node(arena.extra_at(node.data1))
+            let view_def = if str_eq(hir.module.pkg_name, "std.text") {
+                ctx.type_by_name.get("TextView") ?? HIR_NONE
+            } else {
+                ctx.type_by_name.get("std.text.TextView") ?? HIR_NONE
+            }
+            if view_def != HIR_NONE && meth_targs_ast == AST_NONE {
+                let view = hir.types.index_get(hir_i64(view_def))
+                let (fid, _, _) = hir.lookup_method_target(view.type_id, "checked_slice")
+                let bytes_ty = hir.pool.intern_slice(HIR_TID_U8, false)
+                if fid != HIR_NONE && view.field_len == 1 &&
+                   hir.fields.index_get(hir_i64(view.field_start)).type_id == bytes_ty &&
+                   (rrow.kind == HIR_TY_STRING || rty == view.type_id) {
+                    let mut receiver = recv_e
+                    if rrow.kind == HIR_TY_STRING {
+                        let mut single = DomainVec[u32].with_capacity(1)
+                        defer single.destroy()
+                        single.push(recv_e)
+                        let bytes = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN | HIR_EFLAG_BORROW_LOAN,
+                            bytes_ty, field_node.span, HIR_NONE, hir.push_extra_vec(single), 1, hir.pool.intern_sym("$prim.str_as_bytes"))
+                        single.index_set(0, bytes)
+                        receiver = hir.alloc_expr(HIR_EXPR_STRUCT_LIT, HIR_EFLAG_BORROW_LOAN, view.type_id,
+                            field_node.span, view_def, hir.push_extra_vec(single), 1, 0)
+                    }
+                    let targs = DomainVec[u32].with_capacity(0)
+                    defer targs.destroy()
+                    return check_resolved_method_call(arena, stream_opt, hir, ctx, cur_st, node, "checked_slice",
+                        fid, receiver, true, HIR_NONE, targs, hir_i64(range_arg.data2), 2, expected)
+                }
+            }
+            hir.diags.error("E0202", node.span, "slice(start..end) requires String or TextView and an import of std.text")
+            return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+        }
+
         // C3 `Field[Root, Leaf]` methods: `compose`, `get`, `set`, `read`, `write`, `borrow`, `borrow_mut`
         if rrow.kind == HIR_TY_FIELD_PROJ {
             if let Some(res) = check_field_method_call(arena, stream_opt, hir, ctx, cur_st, node, recv_e, rrow, mname, a_start, a_len) {
@@ -1459,6 +1516,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             args_out.push(recv_e)
             args_out.push(dst_ty)
             let as_ = hir.push_extra_vec(args_out)
+            check_storage_primitive(hir, arena, cur_st.fn_def_id, cur_st.unsafe_mem_level == 0 && cur_st.closure_level == 0,
+                                    node.span, bname_m, dst_ty, recv_e)
             let bsym = hir.pool.intern_sym(bname_m)
             let ret_ty = if str_eq(mname, "try_to") { hir.pool.intern_opt(dst_ty) } else { dst_ty }
             let eid = hir.alloc_expr(HIR_EXPR_CALL, HIR_EFLAG_BUILTIN | HIR_EFLAG_BUILTIN_HAS_TARG, ret_ty, node.span, HIR_NONE, as_, 1, bsym)
@@ -1511,12 +1570,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if tm_idx != HIR_NONE {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
                 hir_check_trait_access(arena, hir, tm.trait_id, mname, node.span)
+                check_manager_slot(hir, cur_st.unsafe_mem_level == cur_st.closure_level, node.span, tm_idx)
                 let binding = hir.trait_binding(tm_idx, recv_e)
-                if !tm.has_self {
+                if binding.bound_fields.receiver == HIR_NONE {
                     hir.diags.error("E0202", node.span, "trait method `" + mname + "` cannot take a receiver")
                     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
                 }
-                check_manager_slot(hir, cur_st.unsafe_mem_level == cur_st.closure_level, node.span, tm_idx)
                 if rrow.kind == HIR_TY_DYN {
                     let mut dyn_uses_self = hir_type_mentions_self(hir, tm.ret_type, 0)
                     let mut dpi: i64 = 0
@@ -1660,6 +1719,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 rti += 1
             }
         }
+        if method_fid != HIR_NONE && (base_rrow.kind == HIR_TY_OPT || base_rrow.kind == HIR_TY_RES) {
+            let mf = hir.funcs.index_get(hir_i64(method_fid))
+            let n = hir_i64(hir.impl_type_param_lens.get(hir_i64(mf.impl_id)) ?? 0)
+            for j in 0..n { m_targs.push(HIR_NONE) }
+            if n > 0 { hir_unify_generic_param(hir, mf.owner_type_id, rty, m_targs) }
+        }
         if meth_targs_ast != AST_NONE {
             let mt_start = m_targs.len()
             hir_collect_expr_type_args(arena, stream_opt, hir, ctx, cur_st, meth_targs_ast, m_targs)
@@ -1754,7 +1819,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         let mut prim_arg_exp1: TypeId = HIR_NONE
         let mut prim_is_borrow_loan = false
         if rrow.kind == HIR_TY_STRING {
-            if str_eq(mname, "as_bytes") && a_len == 0 {
+            if (str_eq(mname, "bytes") || str_eq(mname, "as_bytes")) && a_len == 0 {
                 prim_bname = "$prim.str_as_bytes"
                 prim_ret = hir.pool.intern_slice(HIR_TID_U8, false)
                 prim_is_borrow_loan = true
@@ -1872,7 +1937,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 prim_arg_exp = rrow.first
             } else if str_eq(mname, "assume_init") {
                 if cur_st.unsafe_mem_level != cur_st.closure_level {
-                    hir.diags.error("E0224", node.span, "MaybeUninit.assume_init requires unsafe")
+                    hir.diags.reject("E0224", node.span, "missing_protection", "MaybeUninit.assume_init",
+                        hir.resolve_synthetic_origin(node.span), "MaybeUninit.assume_init requires a local initialization proof")
                 }
                 if a_len != 0 {
                     hir.diags.error("E0202", node.span, "MaybeUninit.assume_init expects 0 arguments, got " + hir_fmt_i64(a_len))
@@ -1979,6 +2045,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if str_eq(prim_bname, "$prim.maybe_uninit_write") && args_out.len() >= 2 {
                 let val_e = args_out.index_get(1)
                 let val_ty = hir.exprs.index_get(hir_i64(val_e)).type_id
+                hir_check_storage_scope(hir, rrow.first, val_ty, node.span)
                 if hir_type_contains_scoped_fn(hir, val_ty, 0) {
                     hir_check_scoped_fn_escape(hir, val_e, node.span, "written via `MaybeUninit.write`")
                 } else if !hir.pool.types_compatible(rrow.first, val_ty) {
@@ -1986,15 +2053,20 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 }
             }
             if str_eq(prim_bname, "$prim.slice_set") && args_out.len() >= 3 {
+                hir_check_storage_scope(hir, rrow.first, hir.exprs.index_get(hir_i64(args_out.index_get(2))).type_id, node.span)
                 hir_check_scoped_fn_escape(hir, args_out.index_get(2), node.span, "stored into a slice via `set`")
             }
             if str_eq(prim_bname, "$prim.slice_fill") && args_out.len() >= 2 {
+                hir_check_storage_scope(hir, rrow.first, hir.exprs.index_get(hir_i64(args_out.index_get(1))).type_id, node.span)
                 hir_check_scoped_fn_escape(hir, args_out.index_get(1), node.span, "stored into a slice via `fill`")
             }
             if str_eq(prim_bname, "$prim.slice_copy_from_slice") && args_out.len() >= 2 {
+                hir_check_storage_scope(hir, rrow.first, hir.pool.type_row(hir.exprs.index_get(hir_i64(args_out.index_get(1))).type_id).first, node.span)
                 hir_check_scoped_fn_escape(hir, args_out.index_get(1), node.span, "copied into a slice via `copy_from_slice`")
             }
             let as_ = hir.push_extra_vec(args_out)
+            check_storage_primitive(hir, arena, cur_st.fn_def_id, cur_st.unsafe_mem_level == 0 && cur_st.closure_level == 0,
+                                    node.span, prim_bname, prim_ret, recv_e)
             let bsym = hir.pool.intern_sym(prim_bname)
             let pflags = HIR_EFLAG_BUILTIN | (if prim_is_borrow_loan { HIR_EFLAG_BORROW_LOAN } else { 0 })
             let eid = hir.alloc_expr(HIR_EXPR_CALL, pflags, prim_ret, node.span, HIR_NONE, as_, hir_u32(args_out.len()), bsym)
@@ -2038,6 +2110,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         let inner_exp = if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_OPT { hir.pool.type_row(expected).first } else { HIR_NONE }
         let (e0, st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, inner_exp)
         let e0_ty = hir.exprs.index_get(hir_i64(e0)).type_id
+        hir_check_storage_scope(hir, inner_exp, e0_ty, node.span)
         let tid = if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_OPT &&
                      !hir.pool.is_error_or_unknown(inner_exp) &&
                      hir.pool.type_row(inner_exp).kind != HIR_TY_PARAM &&
@@ -2060,6 +2133,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         }
         let (e0, st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, inner_exp)
         let vty = hir.exprs.index_get(hir_i64(e0)).type_id
+        hir_check_storage_scope(hir, inner_exp, vty, node.span)
         let tid = if expected != HIR_NONE && hir.pool.type_row(expected).kind == HIR_TY_RES &&
                      (inner_exp == HIR_NONE || hir.pool.is_error_or_unknown(inner_exp) ||
                       hir.pool.type_row(inner_exp).kind == HIR_TY_PARAM ||
@@ -2103,7 +2177,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             let ci = hir.closures.index_get(hir_i64(cid))
             if !ci.is_send {
                 hir.diags.error("E0945", node.span,
-                    "closure passed to `spawn` is not `Send` (captures `@thread_bound`, raw pointer, or exclusive `mut` state)")
+                    "closure passed to `spawn` is not `Send` (captures `@thread_bound`, raw pointer, or borrowed exclusive state)")
             }
         } else if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, e0_ty, false, 0) {
             hir.diags.error("E0945", node.span, "value passed to `spawn` is not `Send`")
@@ -2296,6 +2370,9 @@ fn bind_slot_mode(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
     if !explicit_mut && arg.kind == HIR_EXPR_ARRAY_LIT && (arg.flags & HIR_EFLAG_MOVE) == 0 &&
        hir.pool.type_row(arg.type_id).kind == HIR_TY_ARRAY &&
        hir_is_proven_copy_in_fn(hir, st.fn_def_id, arg.type_id) { return false }
+    // A fresh closure owns its temporary environment for the call. There
+    // is no caller binding to write back or mark as a mutable loan.
+    if arg.kind == HIR_EXPR_CLOSURE && !explicit_mut { return false }
     let place = arg.kind == HIR_EXPR_LOCAL || arg.kind == HIR_EXPR_FIELD ||
         arg.kind == HIR_EXPR_GLOBAL || arg.kind == HIR_EXPR_INDEX ||
         (arg.kind == HIR_EXPR_UNARY && hir_i64(arg.data0) == TOK_STAR)
@@ -2320,9 +2397,14 @@ fn bind_slot_mode(hir: TypedHir, st: FnCheckState, ae: ExprId, ai: i64,
         if hir.module.sdk_origin == HIR_SOURCE_COMPILER && kind == HIR_TY_STRUCT &&
            !hir.pool.is_unique(arg.type_id) { return false }
     }
-    if (arg.flags & HIR_EFLAG_MOVE) != 0 || !writable_place || (!explicit_mut && !implicit) {
+    if (arg.flags & HIR_EFLAG_MOVE) != 0 ||
+       (hir.module.sdk_origin == HIR_SOURCE_USER && (!writable_place || (!explicit_mut && !implicit))) {
         hir.diags.error("E0203", arg.span, "argument " + hir_fmt_i64(ai + 1) +
             " requires a mutable place; pass `mut` with a writable binding")
+        return false
+    }
+    if !writable_place {
+        if explicit_mut { record_mut_loan(hir, st, ae, explicit_mut) }
         return false
     }
     record_mut_loan(hir, st, ae, explicit_mut)
@@ -2860,8 +2942,16 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
             hir_record_effect_mono_call(hir, eid, callee_fid, cur_st.fn_def_id, targs, cb_susp_mask)
         } else if !in_generic && !had_arg_error && !has_error_targ {
             let kind_str = if is_method { "generic method `" } else { "generic function `" }
+            let mut hint = ""
+            for k in 0..targs.len() {
+                if targs.index_get(k) == HIR_NONE && k < hir_i64(f.type_param_len) {
+                    let tp = hir.extra_u32.index_get(hir_i64(f.type_param_start) + k)
+                    hint = " for `" + hir.pool.sym_text(hir.pool.type_row(tp).name_sym) + "`"
+                    break
+                }
+            }
             hir.diags.error("E0202", span,
-                "cannot infer type arguments for " + kind_str + callee_label + "`; specify explicit type arguments")
+                "cannot infer type arguments for " + kind_str + callee_label + "`; specify explicit type arguments" + hint)
         }
         return
     }
@@ -2870,8 +2960,6 @@ fn finalize_generic_call_mono(hir: TypedHir, cur_st: FnCheckState, eid: ExprId,
     }
 }
 
-// Each candidate owns a fresh substitution. Never use recovery success for
-// missing evidence or substitute an impl parameter in the caller's scope.
 fn comparison_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
                       im: HirImplDef, args: DomainVec[u32], subst: DomainVec[u32],
                       active: DomainVec[u32]) -> bool {
@@ -3099,16 +3187,16 @@ fn comparison_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: Def
     if b.trait_id == HIR_NONE {
         let cap = hir_builtin_capability_bound_name(hir, b)
         if cap == "" { return false }
-        return type_satisfies_builtin_capability(hir, ctx, caller, ty, cap, depth, active)
+        return comparison_capability(hir, ctx, caller, ty, cap, depth)
     }
     let row = hir.pool.type_row(ty)
     if row.kind == HIR_TY_PARAM {
         return caller_param_has_trait_bound(hir, ctx, caller, row.first, b.trait_id)
     }
-    return type_satisfies_trait_bound_depth(hir, ctx, caller, false, ty, b.trait_id, depth, active)
+    return comparison_bound_depth(hir, ctx, caller, false, ty, b.trait_id, depth, active)
 }
 
-fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
+fn comparison_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                                     is_impl_owner: bool, actual_ty: TypeId, trait_id: DefId, depth: i64,
                                     active: DomainVec[u32]) -> bool {
     // A structural proof that reaches the recursion limit is inconclusive.
@@ -3233,7 +3321,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                             if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                             break
                                         }
-                                    } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, sub_ty, b.trait_id, depth + 1, active) {
+                                    } else if !comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, sub_ty, b.trait_id, depth + 1, active) {
                                         im_matches = false
                                         if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                         break
@@ -3241,7 +3329,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                 } else {
                                     let bname = hir_builtin_capability_bound_name(hir, b)
                                     if !str_eq(bname, "") &&
-                                       !type_satisfies_builtin_capability(hir, ctx, caller_fn_id, sub_ty, bname, depth + 1, active) {
+                                       !comparison_capability(hir, ctx, caller_fn_id, sub_ty, bname, depth + 1) {
                                         im_matches = false
                                         if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                         break
@@ -3311,7 +3399,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                                     if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                                     break
                                                 }
-                                            } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, sub_ty, b.trait_id, depth + 1, active) {
+                                            } else if !comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, sub_ty, b.trait_id, depth + 1, active) {
                                                 im_matches = false
                                                 if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                                 break
@@ -3319,7 +3407,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                                         } else {
                                             let bname = hir_builtin_capability_bound_name(hir, b)
                                             if !str_eq(bname, "") &&
-                                               !type_satisfies_builtin_capability(hir, ctx, caller_fn_id, sub_ty, bname, depth + 1, active) {
+                                               !comparison_capability(hir, ctx, caller_fn_id, sub_ty, bname, depth + 1) {
                                                 im_matches = false
                                                 if im_head_row.kind != HIR_TY_PARAM { saw_rejected_conditional_impl = true }
                                                 break
@@ -3388,17 +3476,17 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY || arow.kind == HIR_TY_OPT {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active)
+                return comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active)
             }
             if arow.kind == HIR_TY_RES {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active) &&
-                    type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.second, trait_id, depth + 1, active)
+                return comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active) &&
+                    comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.second, trait_id, depth + 1, active)
             }
             if arow.kind == HIR_TY_TUPLE {
                 let mut ei: i64 = 0
                 while ei < hir_i64(arow.extra_len) {
                     let ety = hir.pool.extra_at(arow.extra_start + hir_u32(ei))
-                    if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, ety, trait_id, depth + 1, active) {
+                    if !comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, ety, trait_id, depth + 1, active) {
                         return false
                     }
                     ei += 1
@@ -3413,7 +3501,7 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active)
+                return comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active)
             }
             return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
         }
@@ -3424,7 +3512,507 @@ fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, calle
                 return true
             }
             if arow.kind == HIR_TY_ARRAY {
-                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active)
+                return comparison_bound_depth(hir, ctx, caller_fn_id, is_impl_owner, arow.first, trait_id, depth + 1, active)
+            }
+            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+        }
+    }
+
+    return false
+}
+
+fn comparison_capability(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ty: TypeId, name: String, depth: i64) -> bool {
+    let active = DomainVec[TraitProof].new()
+    defer active.destroy()
+    return type_satisfies_builtin_capability(hir, ctx, caller, ty, name, depth, active, true)
+}
+
+pub fn impl_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, impl_id: DefId,
+                                  actual_ty: TypeId, trait_id: DefId) -> bool {
+    let active = DomainVec[TraitProof].with_capacity(16)
+    defer active.destroy()
+    return type_satisfies_trait_bound_depth(hir, ctx, HIR_NONE, impl_id, actual_ty, trait_id, 0, active, false)
+}
+
+fn bound_in_scope(hir: TypedHir, ctx: HirResolveContext, fn_id: DefId, impl_id: DefId,
+                  param_idx: u32, trait_id: DefId) -> bool {
+    if impl_id == HIR_NONE { return caller_param_has_trait_bound(hir, ctx, fn_id, param_idx, trait_id) }
+    ensure_impl_bounds_indexed(hir, ctx)
+    let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(impl_id)) ?? -1
+    while bi >= 0 {
+        let b = hir.impl_type_param_bounds.index_get(bi)
+        if b.param_idx == param_idx && b.trait_id == trait_id { return true }
+        bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+    }
+    return false
+}
+
+fn assoc_same_type(hir: TypedHir, a: TypeId, b: TypeId) -> bool {
+    if hir.pool.is_error_or_unknown(a) || hir.pool.is_error_or_unknown(b) { return false }
+    return a == b || str_eq(hir.pool.canonical_type_key(a), hir.pool.canonical_type_key(b))
+}
+
+struct TraitProof {
+    receiver: TypeId,
+    trait_id: DefId,
+    args: TypeId,
+}
+
+fn enter_trait_proof(active: DomainVec[TraitProof], receiver: TypeId, trait_id: DefId, args: TypeId) -> bool {
+    for proof in active {
+        if proof.receiver == receiver && proof.trait_id == trait_id && proof.args == args { return false }
+    }
+    active.push(TraitProof { receiver: receiver, trait_id: trait_id, args: args })
+    return true
+}
+
+fn assoc_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: DefId, ty: TypeId,
+                         b: HirTypeParamBound, subst: DomainVec[u32], active: DomainVec[TraitProof]) -> bool {
+    if hir.pool.is_error_or_unknown(ty) { return false }
+    ensure_fn_bounds_indexed(hir, ctx)
+    let nested = DomainVec[String].with_capacity(0)
+    defer nested.destroy()
+    let mut j: i64 = 0
+    while j == 0 || j < hir_i64(b.assoc_len) {
+        let eq = hir_i64(b.assoc_start) + j
+        let sym = if b.assoc_len == 0 { HIR_NONE } else { hir.assoc_eqs.index_get(eq).name_sym }
+        let (count, rhs) = resolve_unique_assoc(hir, ctx, caller, ty, b, sym, subst, active, nested)
+        if count != 1 { return false }
+        if b.assoc_len > 0 && !assoc_same_type(hir, rhs, hir_subst_type_list(hir, hir.assoc_eqs.index_get(eq).rhs, subst)) { return false }
+        j += 1
+    }
+    return true
+}
+
+// Each candidate owns a fresh substitution. Never use recovery success for
+// missing evidence or substitute an impl parameter in the caller's scope.
+fn assoc_impl_applies(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
+                      im: HirImplDef, args: DomainVec[u32], subst: DomainVec[u32],
+                      active: DomainVec[TraitProof]) -> bool {
+    if hir_i64(im.trait_arg_len) != args.len() { return false }
+    let head = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+    if hir.pool.is_error_or_unknown(head) { return false }
+    let bindings = DomainMap[i64, TypeId].with_capacity(4)
+    defer bindings.destroy()
+    if !hir_match_impl_head_rec(hir.pool, head, actual, bindings) { return false }
+    for i in 0..args.len() {
+        let pat = hir.extra_u32.index_get(hir_i64(im.trait_arg_start) + i)
+        if !hir_match_impl_head_rec(hir.pool, pat, args.index_get(i), bindings) { return false }
+    }
+    let n = hir_i64(hir.impl_type_param_lens.get(hir_i64(im.def_id)) ?? 0)
+    for i in 0..n {
+        let ty = bindings.get(i) ?? HIR_NONE
+        if hir.pool.is_error_or_unknown(ty) { return false }
+        subst.push(ty)
+    }
+    let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(im.def_id)) ?? -1
+    while bi >= 0 {
+        let b = hir.impl_type_param_bounds.index_get(bi)
+        bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+        if !impl_condition_holds(hir, ctx, caller, HIR_NONE, b, subst, active.len(), active, true) { return false }
+    }
+    return true
+}
+
+// Walk the callee's pattern before substitution. A populated slot may
+// itself be a caller parameter whose index has no meaning in this scope.
+fn assoc_arg_pending(hir: TypedHir, raw: TypeId, slots: DomainVec[u32]) -> bool {
+    if hir.pool.is_error_or_unknown(raw) { return true }
+    let r = hir.pool.type_row(raw)
+    let k = r.kind
+    if k == HIR_TY_PARAM {
+        let name = hir.pool.sym_text(r.name_sym)
+        if str_starts_with(name, "$const$") || str_starts_with(name, "$cexpr$") { return false }
+        let idx = hir_i64(r.first)
+        return idx >= slots.len() || hir.pool.is_error_or_unknown(slots.index_get(idx))
+    }
+    if k == HIR_TY_ARRAY && (r.second & 3221225472) == 2147483648 {
+        let idx = hir_i64(r.second & 2147483647)
+        if idx >= slots.len() || hir.pool.is_error_or_unknown(slots.index_get(idx)) { return true }
+    }
+    if k == HIR_TY_OPT || k == HIR_TY_SLICE || k == HIR_TY_SLICE_MUT || k == HIR_TY_ARRAY ||
+       k == HIR_TY_PTR || k == HIR_TY_PTR_MUT || k == HIR_TY_REF || k == HIR_TY_MAYBE_UNINIT {
+        return assoc_arg_pending(hir, r.first, slots)
+    }
+    if k == HIR_TY_RES || k == HIR_TY_FIELD_PROJ {
+        return assoc_arg_pending(hir, r.first, slots) || assoc_arg_pending(hir, r.second, slots)
+    }
+    let callable = k == HIR_TY_FNPTR || k == HIR_TY_CLOSURE
+    if callable && assoc_arg_pending(hir, r.first, slots) { return true }
+    if callable || k == HIR_TY_STRUCT || k == HIR_TY_ENUM || k == HIR_TY_TUPLE || k == HIR_TY_ERRUNION {
+        for i in 0..hir_i64(r.extra_len) {
+            if assoc_arg_pending(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), slots) { return true }
+        }
+    }
+    return false
+}
+
+// Return the number of applicable declarations, -1 for deferred inputs,
+// -2 for invalid evidence. Equal outputs never collapse distinct impls.
+fn resolve_unique_assoc(hir: TypedHir, ctx: HirResolveContext, caller: DefId, actual: TypeId,
+                        b: HirTypeParamBound, sym: SymId, targs: DomainVec[u32],
+                        active: DomainVec[TraitProof], origins: DomainVec[String]) -> (i64, TypeId) {
+    if actual == HIR_NONE || hir_type_has_error(hir, actual) { return (-1, HIR_NONE) }
+    if b.trait_id == HIR_NONE || hir_i64(b.trait_id) >= hir.traits.len() || active.len() >= 16 { return (-2, HIR_NONE) }
+    let args = DomainVec[u32].with_capacity(hir_i64(b.trait_arg_len))
+    defer args.destroy()
+    for k in 0..hir_i64(b.trait_arg_len) {
+        let raw = hir.extra_u32.index_get(hir_i64(b.trait_arg_start) + k)
+        if assoc_arg_pending(hir, raw, targs) { return (-1, HIR_NONE) }
+        let arg = hir_subst_type_list(hir, raw, targs)
+        if hir.pool.is_error_or_unknown(arg) { return (-1, HIR_NONE) }
+        args.push(arg)
+    }
+    // Intern the ordered argument IDs after substitution. Empty tuples
+    // share the same key as ordinary, unparameterized trait checks.
+    if !enter_trait_proof(active, actual, b.trait_id, hir.pool.intern_tuple(args)) { return (-2, HIR_NONE) }
+    defer { let _ = active.pop() }
+    let ar = hir.pool.type_row(actual)
+    if ar.kind == HIR_TY_PARAM {
+        let mut ci = ctx.bounds_by_fn_head.get(hir_i64(caller)) ?? -1
+        while ci >= 0 {
+            let cb = hir.type_param_bounds.index_get(ci)
+            ci = ctx.bounds_by_fn_next.index_get(ci)
+            if cb.param_idx != ar.first || cb.trait_id != b.trait_id || cb.trait_arg_len != b.trait_arg_len { continue }
+            let mut same = true
+            for k in 0..args.len() {
+                if !assoc_same_type(hir, args.index_get(k), hir.extra_u32.index_get(hir_i64(cb.trait_arg_start) + k)) { same = false }
+            }
+            if !same { continue }
+            if sym == HIR_NONE { return (1, actual) }
+            for j in 0..hir_i64(cb.assoc_len) {
+                let eq = hir.assoc_eqs.index_get(hir_i64(cb.assoc_start) + j)
+                if eq.name_sym == sym { return (1, eq.rhs) }
+            }
+        }
+        return (0, HIR_NONE)
+    }
+    ensure_impls_by_trait_indexed(hir, ctx)
+    ensure_impl_bounds_indexed(hir, ctx)
+    let parents = DomainVec[String].with_capacity(2)
+    defer parents.destroy()
+    hir_parse_csv_names(hir.traits.index_get(hir_i64(b.trait_id)).parents, parents)
+    for j in 0..parents.len() {
+        let pid = resolve_impl_trait_id(hir, ctx, hir.pool.intern_sym(parents.index_get(j)))
+        if pid == HIR_NONE || !type_satisfies_trait_bound_depth(hir, ctx, caller, HIR_NONE, actual, pid,
+            active.len(), active, true) {
+            return (0, HIR_NONE)
+        }
+    }
+    let mut count: i64 = 0
+    let mut result = HIR_NONE
+    let mut ii = ctx.impls_by_trait_head.get(hir_i64(b.trait_id)) ?? -1
+    while ii >= 0 {
+        let im = hir.impls.index_get(ii)
+        ii = ctx.impls_by_trait_next.index_get(ii)
+        let subst = DomainVec[u32].with_capacity(4)
+        defer subst.destroy()
+        if !assoc_impl_applies(hir, ctx, caller, actual, im, args, subst, active) { continue }
+        count += 1
+        let id = hir_fmt_u32(im.def_id)
+        let origin = hir.attributes.get("$impl_pkg$" + id) ?? hir.module.pkg_name
+        result = actual
+        if sym != HIR_NONE {
+            let name = hir.pool.sym_text(sym)
+            let rhs = hir.impl_assoc_types.get(id + "." + name) ?? HIR_NONE
+            result = hir_subst_type_list(hir, rhs, subst)
+            origins.push(origin + "." + name + " = " + hir.pool.canonical_type_key(result))
+        }
+    }
+    if count == 1 && (result == HIR_NONE || hir_type_has_error(hir, result)) { return (-2, HIR_NONE) }
+    return (count, result)
+}
+
+// Both recorded impl bounds and bounds recovered from a method must
+// prove the entire condition in the candidate's substitution.
+fn impl_condition_holds(hir: TypedHir, ctx: HirResolveContext, caller: DefId, impl_id: DefId,
+                        b: HirTypeParamBound, subst: DomainVec[u32], depth: i64,
+                        active: DomainVec[TraitProof], strict: bool) -> bool {
+    let idx = hir_i64(b.param_idx)
+    let full = b.assoc_len > 0 || b.trait_arg_len > 0
+    if idx >= subst.len() { return !strict && !full }
+    let ty = subst.index_get(idx)
+    if hir.pool.is_error_or_unknown(ty) { return !strict && !full }
+    if full { return assoc_condition_holds(hir, ctx, caller, ty, b, subst, active) }
+    if b.trait_id == HIR_NONE {
+        let cap = hir_builtin_capability_bound_name(hir, b)
+        if cap == "" { return !strict }
+        return builtin_bound_in_scope(hir, ctx, caller, impl_id, ty, cap, depth, active, strict)
+    }
+    let row = hir.pool.type_row(ty)
+    if row.kind == HIR_TY_PARAM {
+        return bound_in_scope(hir, ctx, caller, impl_id, row.first, b.trait_id)
+    }
+    return type_satisfies_trait_bound_depth(hir, ctx, caller, impl_id, ty, b.trait_id, depth, active, strict)
+}
+
+fn type_satisfies_trait_bound_depth(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId, impl_id: DefId,
+                                    actual_ty: TypeId, trait_id: DefId, depth: i64,
+                                    active: DomainVec[TraitProof], strict: bool) -> bool {
+    // A structural proof that reaches the recursion limit is inconclusive.
+    // Treating it as valid can allow nested unique or non-copy fields through
+    // the layout checks.
+    if depth >= 16 { return false }
+    if !enter_trait_proof(active, actual_ty, trait_id, HIR_TID_VOID) { return false }
+    defer { let _ = active.pop() }
+    if trait_id == HIR_NONE || hir_i64(trait_id) >= hir.traits.len() { return !strict }
+    if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return !strict }
+    let arow = hir.pool.type_row(actual_ty)
+
+    if hir.manager_candidate(trait_id) && arow.kind != HIR_TY_PARAM {
+        return hir.pool.manager_accepts(trait_id, actual_ty)
+    }
+    if arow.kind == HIR_TY_PARAM {
+        return bound_in_scope(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id)
+    }
+
+    // Preserve `dyn Trait` dynamic dispatch path: `dyn T` satisfies bound `T`.
+    if arow.kind == HIR_TY_DYN {
+        let dyn_tr_id = if arow.def_id != HIR_NONE {
+            arow.def_id
+        } else {
+            ctx.trait_by_name.get(hir.pool.sym_text(arow.name_sym)) ?? HIR_NONE
+        }
+        return dyn_tr_id == trait_id
+    }
+
+    // Match the canonical `target_type_id` stored by `HirImplDef`.
+    let mut target_def_id: DefId = HIR_NONE
+    let mut target_owner_tid: TypeId = actual_ty
+    if (arow.kind == HIR_TY_STRUCT || arow.kind == HIR_TY_ENUM) && arow.def_id != HIR_NONE {
+        target_def_id = arow.def_id
+        if hir_i64(target_def_id) < hir.types.len() {
+            target_owner_tid = hir.types.index_get(hir_i64(target_def_id)).type_id
+        }
+    }
+
+    ensure_impls_by_trait_indexed(hir, ctx)
+    let mut has_target_keys = false
+    let mut target_owner_key = ""
+    let mut actual_key = ""
+    let mut saw_rejected_conditional_impl = false
+    let mut imi = ctx.impls_by_trait_head.get(hir_i64(trait_id)) ?? -1
+    while imi >= 0 {
+        let im = hir.impls.index_get(imi)
+        let im_head_ty = hir.impl_head_types.get(hir_i64(im.def_id)) ?? im.target_type_id
+        let im_head_row = hir.pool.type_row(im_head_ty)
+        let im_head_has_param = hir_type_has_param(hir, im_head_ty)
+        let mut target_matches = im.target_type_id == target_owner_tid || im.target_type_id == actual_ty
+        if !target_matches {
+            if !has_target_keys {
+                target_owner_key = hir.pool.canonical_type_key(target_owner_tid)
+                actual_key = hir.pool.canonical_type_key(actual_ty)
+                has_target_keys = true
+            }
+            let im_key = hir.pool.canonical_type_key(im.target_type_id)
+            target_matches = str_eq(im_key, target_owner_key) || str_eq(im_key, actual_key)
+        }
+        if !target_matches && im_head_has_param {
+            if im_head_row.kind == HIR_TY_PARAM {
+                target_matches = true
+            } else if im_head_row.kind == arow.kind {
+                if im_head_row.kind == HIR_TY_STRUCT || im_head_row.kind == HIR_TY_ENUM {
+                    target_matches = im_head_row.def_id == arow.def_id
+                } else {
+                    target_matches = true
+                }
+            }
+        }
+        if target_matches {
+            let mut im_matches = true
+            let mut checked_impl_bounds = false
+            let itp_len = hir_i64(hir.impl_type_param_lens.get(hir_i64(im.def_id)) ?? 0)
+            if itp_len > 0 || im_head_has_param {
+                checked_impl_bounds = true
+                let impl_targs = DomainVec[u32].with_capacity(itp_len + 1)
+                defer impl_targs.destroy()
+                let mut ti: i64 = 0
+                while ti < itp_len {
+                    impl_targs.push(HIR_NONE)
+                    ti += 1
+                }
+                hir_unify_generic_param(hir, im_head_ty, actual_ty, impl_targs)
+                let inst_head_ty = hir_subst_type_list(hir, im_head_ty, impl_targs)
+                if !hir.pool.is_error_or_unknown(inst_head_ty) && inst_head_ty != actual_ty {
+                    if !has_target_keys {
+                        target_owner_key = hir.pool.canonical_type_key(target_owner_tid)
+                        actual_key = hir.pool.canonical_type_key(actual_ty)
+                        has_target_keys = true
+                    }
+                    if !str_eq(hir.pool.canonical_type_key(inst_head_ty), actual_key) {
+                        im_matches = false
+                    }
+                }
+                if im_matches && itp_len > 0 {
+                    ensure_impl_bounds_indexed(hir, ctx)
+                    let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(im.def_id)) ?? -1
+                    while bi >= 0 {
+                        let b = hir.impl_type_param_bounds.index_get(bi)
+                        if !impl_condition_holds(hir, ctx, caller_fn_id, impl_id, b, impl_targs, depth + 1, active, strict) {
+                            im_matches = false
+                            if b.assoc_len > 0 || b.trait_arg_len > 0 || im_head_row.kind != HIR_TY_PARAM {
+                                saw_rejected_conditional_impl = true
+                            }
+                            break
+                        }
+                        bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+                    }
+                }
+            }
+            if !checked_impl_bounds && arow.extra_len > 0 && im.method_len > 0 && hir_i64(im.method_start) < hir.extra_u32.len() {
+                let m0_fid = hir.extra_u32.index_get(hir_i64(im.method_start))
+                if hir_i64(m0_fid) < hir.funcs.len() {
+                    let m0 = hir.funcs.index_get(hir_i64(m0_fid))
+                    let mut impl_self_ty: TypeId = HIR_NONE
+                    if m0.param_len > 0 && hir_i64(m0.param_start) < hir.params.len() {
+                        let p0 = hir.params.index_get(hir_i64(m0.param_start))
+                        if p0.is_self {
+                            impl_self_ty = p0.type_id
+                        }
+                    }
+                    if impl_self_ty == HIR_NONE && m0.ret_type != HIR_NONE && !hir.pool.is_error_or_unknown(m0.ret_type) {
+                        let rrow = hir.pool.type_row(m0.ret_type)
+                        if target_def_id != HIR_NONE && rrow.def_id == target_def_id {
+                            impl_self_ty = m0.ret_type
+                        }
+                    }
+                    if impl_self_ty != HIR_NONE && hir.pool.type_row(impl_self_ty).kind == HIR_TY_REF {
+                        impl_self_ty = hir.pool.type_row(impl_self_ty).first
+                    }
+                    if impl_self_ty != HIR_NONE {
+                        checked_impl_bounds = true
+                        let impl_targs = DomainVec[u32].with_capacity(hir_i64(m0.type_param_len) + 1)
+                        defer impl_targs.destroy()
+                        let mut ti: i64 = 0
+                        while ti < hir_i64(m0.type_param_len) {
+                            impl_targs.push(HIR_NONE)
+                            ti += 1
+                        }
+                        hir_unify_generic_param(hir, impl_self_ty, actual_ty, impl_targs)
+                        let inst_self_ty = hir_subst_type_list(hir, impl_self_ty, impl_targs)
+                        if !hir.pool.is_error_or_unknown(inst_self_ty) && inst_self_ty != actual_ty {
+                            if !has_target_keys {
+                                target_owner_key = hir.pool.canonical_type_key(target_owner_tid)
+                                actual_key = hir.pool.canonical_type_key(actual_ty)
+                                has_target_keys = true
+                            }
+                            if !str_eq(hir.pool.canonical_type_key(inst_self_ty), actual_key) {
+                                im_matches = false
+                            }
+                        }
+                        if im_matches {
+                            ensure_fn_bounds_indexed(hir, ctx)
+                            let mut bi = ctx.bounds_by_fn_head.get(hir_i64(m0_fid)) ?? -1
+                            while bi >= 0 {
+                                let b = hir.type_param_bounds.index_get(bi)
+                                if !impl_condition_holds(hir, ctx, caller_fn_id, impl_id, b, impl_targs, depth + 1, active, strict) {
+                                    im_matches = false
+                                    if b.assoc_len > 0 || b.trait_arg_len > 0 || im_head_row.kind != HIR_TY_PARAM {
+                                        saw_rejected_conditional_impl = true
+                                    }
+                                    break
+                                }
+                                bi = ctx.bounds_by_fn_next.index_get(bi)
+                            }
+                        }
+                    }
+                }
+            }
+            if !checked_impl_bounds && arow.extra_len > 0 {
+                if !hir.pool.is_error_or_unknown(im_head_ty) && im_head_ty != actual_ty {
+                    if !has_target_keys {
+                        target_owner_key = hir.pool.canonical_type_key(target_owner_tid)
+                        actual_key = hir.pool.canonical_type_key(actual_ty)
+                        has_target_keys = true
+                    }
+                    if !str_eq(hir.pool.canonical_type_key(im_head_ty), actual_key) {
+                        im_matches = false
+                    }
+                }
+            }
+            if im_matches {
+                return true
+            }
+        }
+        imi = ctx.impls_by_trait_next.index_get(imi)
+    }
+
+    let tr = hir.traits.index_get(hir_i64(trait_id))
+    let tr_name = hir.pool.sym_text(tr.name_sym)
+    // Compatibility recovery for incomplete exports is not a witness for a
+    // projection, including transitively required supertraits.
+    let target_is_imported_nominal = !strict && target_def_id != HIR_NONE && hir_i64(target_def_id) < hir.types.len() &&
+        (hir.types.index_get(hir_i64(target_def_id)).is_imported ||
+         (arow.pkg_sym != HIR_NONE && !str_eq(hir.pool.sym_text(arow.pkg_sym), hir.module.pkg_name)))
+
+    // Imported traits may have implementations in their defining package that
+    // are intentionally absent from this package's hydrated HIR, unless a
+    // hydrated conditional impl for this target already failed its bounds,
+    // or the trait is `Clone` or standard `Default`, or both trait and nominal come from the same
+    // imported package (whose impls are already hydrated).
+    let is_clone_trait = str_eq(tr_name, "Clone") || str_eq(hir_last_dot_segment(tr_name), "Clone")
+    let is_std_default = (ctx.trait_by_name.get("std.derive.Default") ?? HIR_NONE) == trait_id
+    let tr_pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_i64(hir_i64(trait_id))) ?? ""
+    let target_pkg = if arow.pkg_sym != HIR_NONE { hir.pool.sym_text(arow.pkg_sym) } else { "" }
+    let same_imported_pkg = !str_eq(tr_pkg, "") && str_eq(tr_pkg, target_pkg)
+    // An imported open record requires an exported Default witness.
+    if target_is_imported_nominal && hir_last_dot_segment(tr_name) == "Default" &&
+       (tr_pkg == "std.derive" || tr_pkg == "") {
+        let target = hir.types.index_get(hir_i64(target_def_id))
+        if target.kind == HIR_TY_STRUCT && (target.sema_flags & HIR_TSEMA_OPEN) != 0 { return false }
+    }
+    if !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal &&
+       !is_clone_trait && !is_std_default && tr_pkg != "std.cmp" && tr_pkg != "std.hash" && !same_imported_pkg { return true }
+
+    // Built-in layout witness traits (`BitwiseCopy`, `AnyBitPattern`, `NoPadding`)
+    // follow structural axioms for non-nominal built-in types and never fall back
+    // to the permissive `tr.is_imported` rule for primitives or local structs.
+    if tr.method_len == 0 && (str_eq(tr_name, "BitwiseCopy") || str_eq(tr_name, "AnyBitPattern") || str_eq(tr_name, "NoPadding")) {
+        if str_eq(tr_name, "BitwiseCopy") {
+            if actual_ty == HIR_TID_VOID || actual_ty == HIR_TID_BOOL || actual_ty == HIR_TID_CHAR ||
+               hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) ||
+               arow.kind == HIR_TY_PTR || arow.kind == HIR_TY_PTR_MUT ||
+               (arow.kind == HIR_TY_FNPTR && (arow.sema_flags & HIR_TSEMA_COPY) != 0) || arow.kind == HIR_TY_FIELD_PROJ {
+                return true
+            }
+            if arow.kind == HIR_TY_ARRAY || arow.kind == HIR_TY_OPT {
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active, strict)
+            }
+            if arow.kind == HIR_TY_RES {
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active, strict) &&
+                    type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.second, trait_id, depth + 1, active, strict)
+            }
+            if arow.kind == HIR_TY_TUPLE {
+                let mut ei: i64 = 0
+                while ei < hir_i64(arow.extra_len) {
+                    let ety = hir.pool.extra_at(arow.extra_start + hir_u32(ei))
+                    if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, ety, trait_id, depth + 1, active, strict) {
+                        return false
+                    }
+                    ei += 1
+                }
+                return true
+            }
+            // Non-rejected imported nominals were already accepted above.
+            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+        }
+        if str_eq(tr_name, "AnyBitPattern") {
+            if actual_ty == HIR_TID_VOID || hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) {
+                return true
+            }
+            if arow.kind == HIR_TY_ARRAY {
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active, strict)
+            }
+            return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
+        }
+        if str_eq(tr_name, "NoPadding") {
+            if actual_ty == HIR_TID_VOID || actual_ty == HIR_TID_BOOL || actual_ty == HIR_TID_CHAR ||
+               hir.pool.is_int(actual_ty) || hir.pool.is_float(actual_ty) ||
+               arow.kind == HIR_TY_PTR || arow.kind == HIR_TY_PTR_MUT || arow.kind == HIR_TY_FNPTR {
+                return true
+            }
+            if arow.kind == HIR_TY_ARRAY {
+                return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, impl_id, arow.first, trait_id, depth + 1, active, strict)
             }
             return !saw_rejected_conditional_impl && tr.is_imported && target_is_imported_nominal
         }
@@ -3530,29 +4118,18 @@ fn hir_builtin_capability_bound_name(hir: TypedHir, b: HirTypeParamBound) -> Str
 }
 
 fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
-                                actual_ty: TypeId, depth: i64, active: DomainVec[u32]) -> bool {
+                                actual_ty: TypeId, depth: i64, active: DomainVec[TraitProof], strict: bool) -> bool {
     if depth >= 16 || actual_ty == HIR_NONE { return false }
     if hir.pool.is_const_generic_param(actual_ty) { return true }
-    let mut ai: i64 = 0
-    while ai + 1 < active.len() {
-        if active.index_get(ai) == actual_ty && active.index_get(ai + 1) == 4294967290 {
-            return false
-        }
-        ai += 2
-    }
-    active.push(actual_ty)
-    active.push(4294967290)
-    defer {
-        let _ = active.pop()
-        let _ = active.pop()
-    }
+    if !enter_trait_proof(active, actual_ty, 4294967290, HIR_TID_VOID) { return false }
+    defer { let _ = active.pop() }
     let arow = hir.pool.type_row(actual_ty)
     let k = arow.kind
     if k == HIR_TY_PARAM {
         return hir_type_param_has_builtin_bound(hir, caller_fn_id, arow.first, "Clone") ||
             hir_type_param_has_builtin_bound(hir, caller_fn_id, arow.first, "Copy")
     }
-    if hir.pool.is_error_or_unknown(actual_ty) { return true }
+    if hir.pool.is_error_or_unknown(actual_ty) { return !strict }
     if k == HIR_TY_DYN || k == HIR_TY_SLICE_MUT || k == HIR_TY_MEM ||
        k == HIR_TY_INTERNAL_ERROR || k == HIR_TY_MAYBE_UNINIT || k == HIR_TY_CLOSURE {
         return false
@@ -3562,16 +4139,16 @@ fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn
     if k == HIR_TY_STRING || k == HIR_TY_BYTES { return true }
     if hir_copy_capability_in_fn(hir, caller_fn_id, actual_ty) == HIR_COPY_PROVEN_COPY { return true }
     if k == HIR_TY_OPT || k == HIR_TY_ARRAY {
-        return type_satisfies_builtin_clone(hir, ctx, caller_fn_id, arow.first, depth + 1, active)
+        return type_satisfies_builtin_clone(hir, ctx, caller_fn_id, arow.first, depth + 1, active, strict)
     }
     if k == HIR_TY_RES {
-        return type_satisfies_builtin_clone(hir, ctx, caller_fn_id, arow.first, depth + 1, active) &&
-            type_satisfies_builtin_clone(hir, ctx, caller_fn_id, arow.second, depth + 1, active)
+        return type_satisfies_builtin_clone(hir, ctx, caller_fn_id, arow.first, depth + 1, active, strict) &&
+            type_satisfies_builtin_clone(hir, ctx, caller_fn_id, arow.second, depth + 1, active, strict)
     }
     if k == HIR_TY_TUPLE || k == HIR_TY_ERRUNION {
         let mut ei: i64 = 0
         while ei < hir_i64(arow.extra_len) {
-            if !type_satisfies_builtin_clone(hir, ctx, caller_fn_id, hir.pool.extra_at(arow.extra_start + hir_u32(ei)), depth + 1, active) {
+            if !type_satisfies_builtin_clone(hir, ctx, caller_fn_id, hir.pool.extra_at(arow.extra_start + hir_u32(ei)), depth + 1, active, strict) {
                 return false
             }
             ei += 1
@@ -3625,30 +4202,9 @@ fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn
                                 let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(im.def_id)) ?? -1
                                 while bi >= 0 {
                                     let b = hir.impl_type_param_bounds.index_get(bi)
-                                    let pidx = hir_i64(b.param_idx)
-                                    if pidx >= 0 && pidx < impl_targs.len() {
-                                        let sub_ty = impl_targs.index_get(pidx)
-                                        if sub_ty != HIR_NONE && !hir.pool.is_error_or_unknown(sub_ty) {
-                                            if b.trait_id != HIR_NONE {
-                                                let sub_row = hir.pool.type_row(sub_ty)
-                                                if sub_row.kind == HIR_TY_PARAM {
-                                                    if !caller_param_has_trait_bound(hir, ctx, caller_fn_id, sub_row.first, b.trait_id) {
-                                                        im_ok = false
-                                                        break
-                                                    }
-                                                } else if !type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, false, sub_ty, b.trait_id, depth + 1, active) {
-                                                    im_ok = false
-                                                    break
-                                                }
-                                            } else {
-                                                let bn = hir_builtin_capability_bound_name(hir, b)
-                                                if !str_eq(bn, "") &&
-                                                   !type_satisfies_builtin_capability(hir, ctx, caller_fn_id, sub_ty, bn, depth + 1, active) {
-                                                    im_ok = false
-                                                    break
-                                                }
-                                            }
-                                        }
+                                    if !impl_condition_holds(hir, ctx, caller_fn_id, HIR_NONE, b, impl_targs, depth + 1, active, strict) {
+                                        im_ok = false
+                                        break
                                     }
                                     bi = ctx.impl_bounds_by_impl_next.index_get(bi)
                                 }
@@ -3669,7 +4225,7 @@ fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn
             if str_eq(tname, "Bytes") && str_eq(tpkg, "std.bytes") { return true }
             if str_eq(tname, "Vec") && (str_eq(tpkg, "std.collections") || str_eq(tpkg, "std.collections.vec")) {
                 if arow.extra_len == 1 {
-                    return type_satisfies_builtin_clone(hir, ctx, caller_fn_id, hir.pool.extra_at(arow.extra_start), depth + 1, active)
+                    return type_satisfies_builtin_clone(hir, ctx, caller_fn_id, hir.pool.extra_at(arow.extra_start), depth + 1, active, strict)
                 }
                 return true
             }
@@ -3679,9 +4235,30 @@ fn type_satisfies_builtin_clone(hir: TypedHir, ctx: HirResolveContext, caller_fn
     return false
 }
 
+fn builtin_bound_in_scope(hir: TypedHir, ctx: HirResolveContext, fn_id: DefId, impl_id: DefId,
+                          ty: TypeId, name: String, depth: i64, active: DomainVec[TraitProof], strict: bool) -> bool {
+    if impl_id != HIR_NONE && ty != HIR_NONE {
+        let row = hir.pool.type_row(ty)
+        if row.kind == HIR_TY_PARAM {
+            ensure_impl_bounds_indexed(hir, ctx)
+            let mut bi = ctx.impl_bounds_by_impl_head.get(hir_i64(impl_id)) ?? -1
+            while bi >= 0 {
+                let b = hir.impl_type_param_bounds.index_get(bi)
+                if b.param_idx == row.first && b.trait_id == HIR_NONE {
+                    let capability = hir_builtin_capability_bound_name(hir, b)
+                    if capability == name || (capability == "Copy" && name == "Clone") { return true }
+                }
+                bi = ctx.impl_bounds_by_impl_next.index_get(bi)
+            }
+            return false
+        }
+    }
+    return type_satisfies_builtin_capability(hir, ctx, fn_id, ty, name, depth, active, strict)
+}
+
 fn type_satisfies_builtin_capability(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
-                                     actual_ty: TypeId, bname: String, depth: i64, active: DomainVec[u32]) -> bool {
-    if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return true }
+                                     actual_ty: TypeId, bname: String, depth: i64, active: DomainVec[TraitProof], strict: bool) -> bool {
+    if actual_ty == HIR_NONE || hir.pool.is_error_or_unknown(actual_ty) { return !strict }
     let arow = hir.pool.type_row(actual_ty)
     if str_eq(bname, "Copy") {
         // Authoritative Copy query (KOV-2138): BitwiseCopy/NoDrop/Send/Sync/Clone never substitute!
@@ -3703,23 +4280,116 @@ fn type_satisfies_builtin_capability(hir: TypedHir, ctx: HirResolveContext, call
         return hir_type_satisfies_marker_in_fn(hir, caller_fn_id, actual_ty, true, 0)
     }
     if str_eq(bname, "Clone") {
-        return type_satisfies_builtin_clone(hir, ctx, caller_fn_id, actual_ty, depth, active)
+        return type_satisfies_builtin_clone(hir, ctx, caller_fn_id, actual_ty, depth, active, strict)
     }
-    return true
+    return !strict
 }
 
 pub fn type_satisfies_trait_bound(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
                               actual_ty: TypeId, trait_id: DefId) -> bool {
-    let active = DomainVec[u32].with_capacity(32)
+    let active = DomainVec[TraitProof].with_capacity(16)
     defer active.destroy()
-    return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, false, actual_ty, trait_id, 0, active)
+    return type_satisfies_trait_bound_depth(hir, ctx, caller_fn_id, HIR_NONE, actual_ty, trait_id, 0, active, false)
 }
 
 pub fn type_satisfies_trait_bound_for_impl(hir: TypedHir, ctx: HirResolveContext, impl_id: DefId,
                                            actual_ty: TypeId, trait_id: DefId) -> bool {
-    let active = DomainVec[u32].with_capacity(32)
-    defer active.destroy()
-    return type_satisfies_trait_bound_depth(hir, ctx, impl_id, true, actual_ty, trait_id, 0, active)
+    return impl_satisfies_trait_bound(hir, ctx, impl_id, actual_ty, trait_id)
+}
+
+fn call_has_assoc_bounds(hir: TypedHir, ctx: HirResolveContext, fid: DefId) -> bool {
+    ensure_fn_bounds_indexed(hir, ctx)
+    let mut bi = ctx.bounds_by_fn_head.get(hir_i64(fid)) ?? -1
+    while bi >= 0 {
+        if hir.type_param_bounds.index_get(bi).assoc_len > 0 { return true }
+        bi = ctx.bounds_by_fn_next.index_get(bi)
+    }
+    return false
+}
+
+// Match the original callee pattern. A substituted parameter may already
+// refer to the caller and its index cannot be used to address callee slots.
+fn unify_assoc_input(hir: TypedHir, pattern: TypeId, actual: TypeId, targs: DomainVec[u32]) -> void {
+    let inferred = DomainVec[u32].with_capacity(targs.len())
+    defer inferred.destroy()
+    for i in 0..targs.len() { inferred.push(HIR_NONE) }
+    hir_unify_generic_param(hir, pattern, actual, inferred)
+    let mut slots = targs
+    for i in 0..slots.len() {
+        if slots.index_get(i) == HIR_NONE { slots.index_set(i, inferred.index_get(i)) }
+    }
+}
+
+// Run only after positional call resolution. A productive pass fills at
+// least one empty slot. No argument expression is evaluated a second time.
+fn infer_call_assoc_equalities(hir: TypedHir, ctx: HirResolveContext, caller: DefId, fid: DefId,
+                               targs: DomainVec[u32], span: AstSpan, final_pass: bool) -> bool {
+    ensure_fn_bounds_indexed(hir, ctx)
+    let first = ctx.bounds_by_fn_head.get(hir_i64(fid)) ?? -1
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut bi = first
+        while bi >= 0 {
+            let b = hir.type_param_bounds.index_get(bi)
+            bi = ctx.bounds_by_fn_next.index_get(bi)
+            if b.assoc_len == 0 || hir_i64(b.param_idx) >= targs.len() { continue }
+            let actual = targs.index_get(hir_i64(b.param_idx))
+            if hir.pool.is_error_or_unknown(actual) { continue }
+            for j in 0..hir_i64(b.assoc_len) {
+                let eq = hir.assoc_eqs.index_get(hir_i64(b.assoc_start) + j)
+                let row = hir.pool.type_row(eq.rhs)
+                let slot = if row.kind == HIR_TY_PARAM { hir_i64(row.first) } else { -1 }
+                let empty = slot >= 0 && slot < targs.len() && targs.index_get(slot) == HIR_NONE
+                if !empty && !final_pass { continue }
+                let active = DomainVec[TraitProof].with_capacity(8)
+                defer active.destroy()
+                let mut origins = DomainVec[String].with_capacity(2)
+                defer origins.destroy()
+                let (count, ty) = resolve_unique_assoc(hir, ctx, caller, actual, b, eq.name_sym, targs, active, origins)
+                if count == 1 && empty && !hir.pool.is_error_or_unknown(ty) {
+                    let mut slots = targs
+                    slots.index_set(slot, ty)
+                    changed = true
+                    continue
+                }
+                if !final_pass { continue }
+                let name = hir.pool.sym_text(eq.name_sym)
+                let label = bound_trait_display_name(hir, b)
+                let target = hir.pool.canonical_type_key(actual)
+                if count > 1 {
+                    hir_sort_strings(origins)
+                    let mut sources = ""
+                    for k in 0..origins.len() {
+                        if k > 0 { sources = sources + ", " }
+                        sources = sources + origins.index_get(k)
+                    }
+                    hir.diags.error("E0721", span, "conflicting implementations of " + label + " for " +
+                        target + " (" + sources + "). Remove a conflicting implementation")
+                    return false
+                }
+                if count == -1 {
+                    hir.diags.error("E0202", span, "cannot infer arguments of " + label +
+                        " for " + target + "." + name + ". Specify the missing type argument")
+                    return false
+                }
+                if count != 1 {
+                    let code = if hir.pool.type_row(actual).kind == HIR_TY_PARAM { "E0913" } else { "E0210" }
+                    hir.diags.error(code, span, "no applicable implementation of " + label + " proving " + target + "." + name)
+                    return false
+                }
+                let expected = hir_subst_type_list(hir, eq.rhs, targs)
+                if !assoc_same_type(hir, expected, ty) {
+                    let origin = if origins.len() > 0 { origins.index_get(0) } else { hir.pool.canonical_type_key(ty) }
+                    let code = if hir.funcs.index_get(hir_i64(fid)).is_method { "E0210" } else { "E0202" }
+                    hir.diags.error(code, span, "expected " + label + "[" + name + " = " +
+                        hir.pool.canonical_type_key(expected) + "] for " + target + ", found " + origin)
+                    return false
+                }
+            }
+        }
+    }
+    return true
 }
 
 pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId,
@@ -3761,8 +4431,8 @@ pub fn check_call_trait_bounds(hir: TypedHir, ctx: HirResolveContext, caller_fn_
                 } else {
                     let bname = hir_builtin_capability_bound_name(hir, b)
                     if !str_eq(bname, "") {
-                        let active = DomainVec[u32].with_capacity(32)
-                        let sat = type_satisfies_builtin_capability(hir, ctx, caller_fn_id, actual_ty, bname, 0, active)
+                        let active = DomainVec[TraitProof].with_capacity(16)
+                        let sat = type_satisfies_builtin_capability(hir, ctx, caller_fn_id, actual_ty, bname, 0, active, false)
                         active.destroy()
                         if !sat {
                             if arow.kind == HIR_TY_PARAM || hir_type_has_param(hir, actual_ty) {
@@ -4153,6 +4823,36 @@ fn hir_check_trait_access(arena: AstArena, hir: TypedHir, tid: DefId, name: Stri
     hir_require_opt_in(arena, hir, pkg, span)
 }
 
+// Native task admission takes a literal environment. For a named
+// exclusive job, move it to a worker-local owner through the same path
+// as `move || { let mut job = move f; job() }`. Never evaluate f twice.
+fn task_owner_body(a: AstArena, hir: TypedHir, st: FnCheckState, arg: u32) -> u32 {
+    let expr = a.node(arg)
+    if expr.kind != AST_EXPR_UNARY || a.str_at(expr.data2) != "move" { return arg }
+    let src = a.node(expr.data1)
+    if src.kind != AST_EXPR_IDENT { return arg }
+    let Some(entry) = st.lookup_local(a.str_at(src.data0)) else { return arg }
+    let ty = hir.locals.index_get(hir_i64(entry.local_id)).type_id
+    if !hir.pool.is_callable(ty) { return arg }
+    let row = hir.pool.type_row(ty)
+    if (row.tag_bits & HIR_FN_KIND_MUT_FN) == 0 || row.extra_len != 0 || row.first != HIR_TID_VOID { return arg }
+    let span = expr.span
+    let name = a.intern_str("$task_job")
+    let pat = a.alloc_node(AST_PAT_BIND, AST_FLAG_MUT, span, name, 0, 0, 0)
+    let init = a.alloc_node(AST_STMT_LET, 0, span, pat, AST_NONE, arg, AST_NONE)
+    let job = a.alloc_node(AST_EXPR_IDENT, 0, span, name, 0, 0, 0)
+    let call = a.alloc_node(AST_EXPR_CALL, 0, span, job, 0, 0, 0)
+    let run = a.alloc_node(AST_STMT_EXPR, 0, span, call, AST_NONE, 0, 0)
+    let start = a.push_extra(init)
+    let _ = a.push_extra(run)
+    let block = a.alloc_node(AST_BLOCK, 0, span, start, 2, 0, 0)
+    let hdr = a.push_extra(0)
+    let _ = a.push_extra(0)
+    let _ = a.push_extra(AST_NONE)
+    let _ = a.push_extra(block)
+    return a.alloc_node(AST_EXPR_CLOSURE, AST_FLAG_MOVE, span, hdr, 0, 0, 0)
+}
+
 fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                               ctx: HirResolveContext, mut cur_st: FnCheckState, node: AstNode,
                               mname: String, method_fid: DefId, recv_e: ExprId, allow_self: bool, first_arg: ExprId,
@@ -4172,6 +4872,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         hir_check_trait_access(arena, hir, trait_id, mname, node.span)
     }
     check_manager_function(hir, cur_st.unsafe_mem_level == cur_st.closure_level, node.span, method_fid, false)
+    check_storage_call(hir, arena, cur_st.fn_def_id, cur_st.unsafe_mem_level == 0 && cur_st.closure_level == 0, node.span, method_fid, false)
     let recv_ty = if allow_self { hir.exprs.index_get(hir_i64(recv_e)).type_id } else { HIR_NONE }
     let variable = hir_receiver_variable(hir, recv_ty)
     let result = hir.pool.type_row(mf.ret_type)
@@ -4185,11 +4886,14 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if infer_ctor || variable != HIR_NONE {
         hir_unify_generic_param(hir, mf.ret_type, expected, targs)
     }
+    let has_assocs = mf.is_generic && call_has_assoc_bounds(hir, ctx, method_fid)
     let mut ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
     if mf.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
-        hir_unify_generic_param(hir, ret_ty, expected, targs)
+        if has_assocs { unify_assoc_input(hir, mf.ret_type, expected, targs) }
+        else { hir_unify_generic_param(hir, ret_ty, expected, targs) }
         ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
     }
+    if has_assocs { let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, false) }
     let mut cflags: u16 = if mf.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
 
     let total_params = hir_i64(mf.param_len)
@@ -4211,7 +4915,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
     let p_offset: i64 = if has_self { 1 } else { 0 }
-    let expected_arity = total_params - p_offset
+    let expected_arity = hir_i64(binding.remaining_len)
 
     if !cur_st.in_ghost && hir_fn_is_ghost(hir, mf) {
         hir.diags.error("E0988", node.span,
@@ -4249,7 +4953,15 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         } else { HIR_NONE }
         let mut ae = first_arg
         if ai != 0 || ae == HIR_NONE {
-            let (checked, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg_ast, p_exp)
+            let mut actual = arg_ast
+            if has_self && mname == "spawn" && a_len == 1 && !is_mut_arg {
+                let link = hir.pool.sym_text(mf.link_sym)
+                if link == "kova_fn_std_task__TaskMgr.spawn" || link == "kova_fn_std_task__TaskScope.spawn" ||
+                   link == "kova_fn_std_task__LimitMgr.spawn" {
+                    actual = task_owner_body(arena, hir, cur_st, arg_ast)
+                }
+            }
+            let (checked, next_st) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, actual, p_exp)
             cur_st = next_st
             ae = checked
         }
@@ -4260,7 +4972,13 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         let p_raw_before_unify = p_exp
         if mf.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {
             check_callable_copy_slot(hir, method_fid, p_raw, p_exp, ae)
-            hir_unify_generic_param(hir, p_exp, aty, targs)
+            if has_assocs {
+                unify_assoc_input(hir, p_raw, aty, targs)
+                let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, false)
+                p_exp = p_raw
+            } else {
+                hir_unify_generic_param(hir, p_exp, aty, targs)
+            }
             ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
             p_exp = hir_subst_type_list(hir, p_exp, targs)
         }
@@ -4289,14 +5007,17 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     if mf.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
-        hir_unify_generic_param(hir, ret_ty, expected, targs)
+        if has_assocs { unify_assoc_input(hir, mf.ret_type, expected, targs) }
+        else { hir_unify_generic_param(hir, ret_ty, expected, targs) }
         ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
     }
 
-    if mf.is_generic && !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, method_fid, mname, targs, node.span) {
+    if mf.is_generic && ((has_assocs && !infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, true)) ||
+        !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, method_fid, mname, targs, node.span)) {
         return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
 
+    if has_assocs { ret_ty = hir_subst_type_list(hir, mf.ret_type, targs) }
     if mf.effects_of_param_mask != 0 {
         if cb_susp_mask != 0 {
             let susp_label = if !str_eq(cb_susp_names, "") { cb_susp_names } else { "suspending callback" }
@@ -4319,8 +5040,17 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let ret_is_non_unique_view = !hir.pool.is_unique(ret_ty) &&
         hir_ret_type_is_borrowed_slice(hir, ret_ty) &&
         !hir_type_contains_mut_slice_call(hir, ret_ty, 0)
+    // A TextView projects its existing loan even though it owns no storage.
+    // Never infer a loan just from a user-defined method named bytes.
+    let view_method = has_self && (str_eq(mname, "checked_slice") || str_eq(mname, "bytes")) &&
+        hir.pool.type_row(recv_ty).kind == HIR_TY_STRUCT &&
+        str_eq(hir.pool.sym_text(hir.pool.type_row(recv_ty).name_sym), "TextView") &&
+        str_eq(hir.pool.sym_text(hir.pool.type_row(recv_ty).pkg_sym), "std.text")
     let recv_is_borrowable = recv_ty != HIR_NONE &&
-        (hir_type_owns_borrowable_storage_call(hir, recv_ty) ||
+        (view_method || hir_type_owns_borrowable_storage_call(hir, recv_ty) ||
+         // A view returned through Option can borrow the receiver's slice
+         // even when the receiver itself owns no storage.
+         (ret_is_direct_view && hir_ret_type_is_borrowed_slice(hir, recv_ty)) ||
          hir.pool.type_row(recv_ty).kind == HIR_TY_SLICE_MUT ||
          hir.pool.type_row(recv_ty).kind == HIR_TY_PARAM ||
          hir.pool.type_row(recv_ty).kind == HIR_TY_DYN)
@@ -4360,7 +5090,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         if infer_ctor {
             cur_st.pending_ctors.push(PendingConstructor {
                 expr: eid, stmt_start: hir.stmts.len(), pat_start: hir.pats.len(),
-                local_start: hir.locals.len(), site_start: hir.mono_sites.len(),
+                local_start: hir.locals.len(), site_start: hir.mono_sites.len()
             })
         }
         hir_record_effect_mono_call(hir, eid, method_fid, cur_st.fn_def_id, targs, cb_susp_mask)
@@ -4377,6 +5107,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if !hir_is_synthetic_file_id(arena.file_id) { hir_check_function_access(arena, hir, fid, node.span) }
     let f = hir.funcs.index_get(hir_i64(fid))
     check_manager_function(hir, st.unsafe_mem_level == st.closure_level, node.span, fid, false)
+    check_storage_call(hir, arena, st.fn_def_id, st.unsafe_mem_level == 0 && st.closure_level == 0, node.span, fid, false)
     if !st.in_ghost && hir_fn_is_ghost(hir, f) {
         hir.diags.error("E0988", node.span,
             "cannot call @ghost function `" + direct_name + "` in non-ghost runtime code")
@@ -4417,11 +5148,14 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         inferred_targs.push(if it_i < expl_targs.len() { expl_targs.index_get(it_i) } else { HIR_NONE })
         it_i += 1
     }
+    let has_assocs = f.is_generic && call_has_assoc_bounds(hir, ctx, fid)
     if f.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
-        hir_unify_generic_param(hir, ret_ty, expected, inferred_targs)
+        if has_assocs { unify_assoc_input(hir, f.ret_type, expected, inferred_targs) }
+        else { hir_unify_generic_param(hir, ret_ty, expected, inferred_targs) }
         ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
     }
 
+    if has_assocs { let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, false) }
     let args_out = DomainVec[u32].with_capacity(a_len)
     defer args_out.destroy()
     let mut cb_susp_mask: u64 = 0
@@ -4463,7 +5197,13 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         let p_raw_before_unify = p_exp
         if f.is_generic && p_exp != HIR_NONE && !hir.pool.is_error_or_unknown(aty) {
             check_callable_copy_slot(hir, fid, p_raw, p_exp, ae)
-            hir_unify_generic_param(hir, p_exp, aty, inferred_targs)
+            if has_assocs {
+                unify_assoc_input(hir, p_raw, aty, inferred_targs)
+                let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, false)
+                p_exp = p_raw
+            } else {
+                hir_unify_generic_param(hir, p_exp, aty, inferred_targs)
+            }
             ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
             p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
         }
@@ -4498,14 +5238,17 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     if f.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
-        hir_unify_generic_param(hir, ret_ty, expected, inferred_targs)
+        if has_assocs { unify_assoc_input(hir, f.ret_type, expected, inferred_targs) }
+        else { hir_unify_generic_param(hir, ret_ty, expected, inferred_targs) }
         ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
     }
 
-    if f.is_generic && !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, fid, direct_name, inferred_targs, node.span) {
+    if f.is_generic && ((has_assocs && !infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, true)) ||
+        !check_call_trait_bounds(hir, ctx, cur_st.fn_def_id, fid, direct_name, inferred_targs, node.span)) {
         return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
 
+    if has_assocs { ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs) }
     if f.effects_of_param_mask != 0 {
         if cb_susp_mask != 0 {
             let susp_label = if !str_eq(cb_susp_names, "") { cb_susp_names } else { "suspending callback" }

@@ -843,8 +843,38 @@ elseif(_keel_bootstrap_needs_key_adapters)
         DEPENDS ${_keel_std_sources} ${_keel_bootstrap_source_deps} ${_kova_rt_sources} cmake/prepare_stage0_std.py
         VERBATIM
         COMMENT "Preparing hash key adapters for the selected bootstrap compiler")
+    if(KOVA_BOOTSTRAP)
+        # Stage the prebuilt bootstrap compiler inside stage0-key-adapters/bin so
+        # its distribution trust root matches the staged std/compiler sources.
+        set(_keel_bootstrap_bin "${_keel_bootstrap_inputs}/bin")
+        set(_keel_staged_bootstrap "${_keel_bootstrap_bin}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+        get_filename_component(_keel_original_bootstrap_dir "${KOVA_BOOTSTRAP}" DIRECTORY)
+        set(_keel_bootstrap_bridge
+            "${_keel_original_bootstrap_dir}/${CMAKE_SHARED_LIBRARY_PREFIX}kova_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+        set(_keel_bootstrap_bridge_command)
+        set(_keel_bootstrap_bridge_output)
+        set(_keel_bootstrap_bridge_dep)
+        if(EXISTS "${_keel_bootstrap_bridge}")
+            get_filename_component(_keel_bootstrap_bridge_name "${_keel_bootstrap_bridge}" NAME)
+            set(_keel_bootstrap_bridge_output "${_keel_bootstrap_bin}/${_keel_bootstrap_bridge_name}")
+            set(_keel_bootstrap_bridge_command COMMAND "${CMAKE_COMMAND}" -E copy
+                "${_keel_bootstrap_bridge}" "${_keel_bootstrap_bridge_output}")
+            set(_keel_bootstrap_bridge_dep "${_keel_bootstrap_bridge}")
+        endif()
+        add_custom_command(OUTPUT "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output}
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_bootstrap_bin}"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${KOVA_BOOTSTRAP}" "${_keel_staged_bootstrap}"
+            ${_keel_bootstrap_bridge_command}
+            DEPENDS "${KOVA_BOOTSTRAP}" "${_keel_bootstrap_std_dep}" ${_keel_bootstrap_bridge_dep}
+            VERBATIM
+            COMMENT "Staging the prebuilt compiler with its key-adapter bootstrap sources")
+        set(_keel_stage1_bootstrap_command "${_keel_staged_bootstrap}")
+        list(APPEND _keel_stage1_bootstrap_dep "${_keel_staged_bootstrap}" ${_keel_bootstrap_bridge_output})
+    endif()
 endif()
 set(_keel_bootstrap_std_env
+    "KOVA_SOURCE_ROOT=${_keel_bootstrap_source_root}"
+    "KEEL_SOURCE_ROOT=${_keel_bootstrap_source_root}"
     "KEEL_INSTALLED_ROOT=${_keel_bootstrap_source_root}"
     "KOVA_STD_DIR=${_keel_bootstrap_std_dir}" "KEEL_STD_DIR=${_keel_bootstrap_std_dir}")
 if(KEEL_BOOTSTRAP_FROM_SEED AND _kova_seed_compiler_version VERSION_EQUAL "0.5.0")

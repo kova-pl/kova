@@ -81,6 +81,20 @@ class FinalWaveAObligationsCacheTests(unittest.TestCase):
         bad_items = json.loads(bad_out.read_text(encoding="utf-8"))
         self.assertTrue(any(item["status"] == "violated" and item["subject"] == "12..4" for item in bad_items), bad_items)
 
+    def test_resource_fact_cache_distinguishes_utf8_literals(self) -> None:
+        summaries = []
+        for literal in ("猫", "犬"):
+            src = write_fixture(self.tmp, "cached_mod.kova", ORDERED_RANGE_SRC +
+                                f'\npub fn label() -> String {{ return "{literal}" }}\n')
+            out = self.tmp / "summary.json"
+            proc = run_kova(["verify", "--fact-cache-dir", str(self.tmp / "cache"),
+                             "--resource-summary-out", str(out), str(src)], cwd=self.tmp)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            summaries.append(json.loads(out.read_text(encoding="utf-8")))
+        for field in ("semantic_ast_hash", "cache_key"):
+            self.assertNotEqual(summaries[0][field], summaries[1][field])
+        self.assertFalse(summaries[1]["cache_hit"])
+
     def test_resource_fact_summary_cache_hits_on_comment_only_edit_and_invalidates_on_range_edit(self) -> None:
         cache_dir = self.tmp / "fact_cache"
         src = write_fixture(self.tmp, "cached_mod.kova", ORDERED_RANGE_SRC)

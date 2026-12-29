@@ -36,7 +36,7 @@ class Kov2004And2008BorrowViewsCursorTests(unittest.TestCase):
             env=self.env,
             text=True,
             capture_output=True,
-            timeout=timeout,
+            timeout=timeout, encoding="utf-8",
         )
         self.assertEqual(
             res.returncode,
@@ -146,6 +146,8 @@ fn main() -> i64 {
     assert_eq(sso_22.as_bytes().len(), 22)
     assert_eq(sso_23.as_bytes().len(), 23)
     assert_eq(heap_40.as_bytes().len(), 40)
+    assert_eq(sso_22.bytes().len(), 22)
+    assert_eq(heap_40.bytes().len(), 40)
     let sso_copy = sso_22.as_bytes()
     let sso_copy2 = sso_copy
     assert_eq(builtin.to[i64](sso_copy2[0]), 115)
@@ -364,6 +366,11 @@ fn main() -> i64 { return 0 }
         for name, code, src in cases:
             with self.subTest(case=name):
                 self.check_src(name, src, expected_rc=1, diag_substr=code)
+
+            if ".as_bytes()" in src:
+                with self.subTest(case=name, projection="bytes"):
+                    self.check_src("bytes_" + name, src.replace(".as_bytes()", ".bytes()"),
+                                   expected_rc=1, diag_substr=code)
 
     # ── KOV-2008: Cursor callback window & row invalidation ──────────────────
 

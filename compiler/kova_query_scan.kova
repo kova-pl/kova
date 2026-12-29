@@ -224,7 +224,7 @@ pub fn scan_source_identity_with_digest(src: String, source_digest: u64) -> Scan
                     bodies.items.push(BodyHashEntry {
                         fn_name: name,
                         decl_index: qdb_u32(bodies.items.len()),
-                        digest: query_hash_blake3_u64(body),
+                        digest: query_hash_blake3_u64(body)
                     })
                     copied = close + 1
                     i = close + 1
@@ -246,7 +246,7 @@ pub fn scan_source_identity_with_digest(src: String, source_digest: u64) -> Scan
             digest: decl_digest,
             source_digest: source_digest
         },
-        body_hashes: bodies,
+        body_hashes: bodies
     }
 }
 
@@ -306,6 +306,14 @@ fn scan_can_auto_import_derive(pkg_name: String) -> bool {
         !str_starts_with(pkg_name, "std.task") &&
         !str_starts_with(pkg_name, "std.os") &&
         !str_starts_with(pkg_name, "std.time")
+}
+
+fn scan_comparison_module(recipe: String) -> String {
+    if recipe == "Hash" { return "std.hash" }
+    if recipe == "PartialEq" || recipe == "Eq" || recipe == "PartialOrd" || recipe == "Ord" {
+        return "std.cmp"
+    }
+    return ""
 }
 
 fn scan_recipe_needs_std_derive(recipe: String) -> bool {
@@ -440,6 +448,10 @@ fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHead
                 if pos < n && str_at(src, pos) == 40 {
                     while pos < n {
                         let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
+                        let dep = scan_comparison_module(recipe)
+                        if dep != "" && pkg_name != dep && !vec_contains_str(imports, dep) {
+                            imports.push(dep)
+                        }
                         if recipe == "Json" && pkg_name != "std.json" && !vec_contains_str(imports, "std.json") {
                             imports.push("std.json")
                         }
@@ -939,7 +951,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         return Err(DagError {
             code: "E0152",
             message: buf_as_str(mb),
-            cycle_pkgs: cyc_names,
+            cycle_pkgs: cyc_names
         })
     }
 
@@ -948,7 +960,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         pkg_names: pkg_names,
         waves: waves,
         topo_order: topo,
-        scan_time_ns: if elapsed < 0 { 0 } else { elapsed },
+        scan_time_ns: if elapsed < 0 { 0 } else { elapsed }
     })
 }
 
@@ -2327,6 +2339,14 @@ pub fn scan_package_imports_detailed(src: String) -> ScannedPackageDetail {
                 if pos < n && str_at(src, pos) == 40 {
                     while pos < n {
                         let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
+                        let dep = scan_comparison_module(recipe)
+                        if dep != "" && pkg_name != dep {
+                            imports.push(ScannedImportSpec {
+                                path: dep,
+                                is_selective: false,
+                                symbols: DomainVec[String].with_capacity(0)
+                            })
+                        }
                         if recipe == "Json" && pkg_name != "std.json" {
                             imports.push(ScannedImportSpec {
                                 implicit_cmp: false,
@@ -2632,7 +2652,7 @@ fn scan_std_file_decls(path: String, src: String,
         trait_impl_traits: trait_impl_traits,
         trait_impl_types: trait_impl_types,
         active: false,
-        idents_scanned: false,
+        idents_scanned: false
     }
 }
 
@@ -2708,7 +2728,7 @@ impl StdDemandState {
             include_tests: include_tests,
             dirs: DomainVec[StdDirDemand].with_capacity(16),
             dir_idx: DomainMap[String, i64].with_capacity(16),
-            file_pkg_cache: DomainMap[String, String].with_capacity(32),
+            file_pkg_cache: DomainMap[String, String].with_capacity(32)
         }
     }
 
@@ -2775,7 +2795,7 @@ impl StdDemandState {
             all_defs: all_defs,
             seen_idents: seen_idents,
             need_full: false,
-            full_emitted: false,
+            full_emitted: false
         })
         let _ = self.dir_idx.insert(key, idx)
         return idx
@@ -2989,7 +3009,7 @@ fn scan_qload_get_str(m: HashMap[String, String], key: String) -> Option[String]
 // Discover a target `.kova` file (or project directory) plus its same-package
 // siblings and transitive local/std/x imports, register them into `db`, and
 fn qscan_vec_str_or(items: Vec[String], idx: i64, fallback: String) -> String {
-    if idx >= 0 && idx < items.len() { return items.index_get(idx) }
+    if idx >= 0 && idx < items.len() { return items.as_slice()[idx] }
     return fallback
 }
 
@@ -3280,6 +3300,39 @@ pub fn scan_bind_files(db: QueryDb, fids: DomainVec[u32], pkg: String, bindings:
     }
 }
 
+// return the entry package's `pkg_id`.
+fn scan_mark_verified_std_package(db: QueryDb, fids: DomainVec[u32], std_dir: String) -> void {
+    if fids.len() == 0 || std_dir == "" { return }
+    let exe = unsafe { keel_rt_host_realpath(keel_rt_host_executable()) }
+    let dist = host_executable_distribution(exe)
+    let mut reference = if dist != "" { dist } else { host_source_ancestor(exe) }
+    if reference == "" { reference = host_source_ancestor(host_path_join(host_root_path("."), "kova")) }
+    if reference == "" {
+        let cfg = compile_session_config_from_env()
+        if cfg.source_root != "" { reference = host_root_path(cfg.source_root) }
+    }
+    let root = unsafe { keel_rt_host_realpath(std_dir) }
+    if reference == "" || root == "" { return }
+    let prefix = scan_normalize_path(root) + "/"
+    for fid in fids {
+        let file = db.files.index_get(qdb_i64(fid))
+        if scan_ends_with(file.path, ".bmeta") { return }
+        let path = scan_normalize_path(unsafe { keel_rt_host_realpath(file.path) })
+        if !scan_starts_with(path, prefix) { return }
+        let rel = str_slice(path, str_len(prefix), str_len(path))
+        let source = scan_path_join(scan_path_join(reference, "std"), rel)
+        if path != source && (!scan_file_exists(source) || unsafe { keel_read_file(source) } != file.content) {
+            return
+        }
+    }
+    let mut files = db.files
+    for fid in fids {
+        let mut ft = files.index_get(qdb_i64(fid))
+        ft.verified_source = true
+        files.index_set(qdb_i64(fid), ft)
+    }
+}
+
 pub fn scan_load_package_graph_into_db(
     db: QueryDb,
     target_input: String,
@@ -3317,7 +3370,7 @@ pub fn scan_load_package_graph_into_db(
     let mut entry_pkg_name = ""
     let mut q_head: i64 = 0
     while q_head < queue.len() {
-        let cur_path = scan_normalize_path(queue.index_get(q_head))
+        let cur_path = scan_normalize_path(queue.as_slice()[q_head])
         q_head += 1
         let raw = read_file(cur_path) catch err_msg {
             std_demand.destroy()
@@ -3560,6 +3613,9 @@ pub fn scan_load_package_graph_into_db(
             ki += 1
         }
         scan_bind_files(db, fids, pname, bindings)
+        if scan_starts_with(pname, "std.") {
+            scan_mark_verified_std_package(db, fids, roots.std_dir)
+        }
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)
         fids.destroy()
@@ -3877,6 +3933,9 @@ pub fn scan_load_workspace_packages_into_db(
             ki += 1
         }
         scan_bind_files(db, fids, pname, bindings)
+        if scan_starts_with(pname, "std.") {
+            scan_mark_verified_std_package(db, fids, roots.std_dir)
+        }
         qscan_sort_u32_vec(dep_pids)
         let _ = db.register_package(pname, fids, dep_pids)
         if workspace_pkgs.contains(pname) {

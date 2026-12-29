@@ -176,6 +176,14 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
         }
         return hir.pool.intern_tuple(elems)
     }
+    if tan.kind == AST_EXPR_ARRAY_LIT && tan.flags == 1 && hir_i64(tan.data1) == 2 {
+        let start = hir_i64(tan.data0)
+        let elem_tid = hir_resolve_expr_type_arg(arena, stream_opt, hir, ctx, st, arena.extra_at(hir_u32(start)))
+        let count = hir_resolve_const_expr(arena, hir, ctx, st.tparams, arena.extra_at(hir_u32(start + 1)))
+        let length = hir_array_const_len(hir, count, tan.span)
+        if length == HIR_NONE { return HIR_TID_ERROR }
+        return hir.pool.intern_array(elem_tid, length)
+    }
     return hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, arg_node_id)
 }
 
@@ -466,7 +474,7 @@ pub fn hir_record_effect_mono_call(hir: TypedHir, expr_id: ExprId, fn_def_id: De
         targ_start: ts,
         targ_len: hir_u32(targs.len()),
         eff_susp_mask: eff_susp_mask,
-        caller_fn_id: caller_fn_id,
+        caller_fn_id: caller_fn_id
     })
 }
 
@@ -847,6 +855,20 @@ fn mono_build_key(fn_id: DefId, targs: DomainVec[u32], has_eff: bool, eff_susp_m
     return k
 }
 
+fn mono_remap_assocs(hir: TypedHir, src: TypedHir, b: HirTypeParamBound,
+                     types: DomainMap[String, DefId]) -> u32 {
+    let start = hir_u32(hir.assoc_eqs.len())
+    for i in 0..hir_i64(b.assoc_len) {
+        let eq = src.assoc_eqs.index_get(hir_i64(b.assoc_start) + i)
+        hir.assoc_eqs.push(HirAssocEq {
+            name_sym: hir.pool.intern_sym(src.pool.sym_text(eq.name_sym)),
+            rhs: mono_remap_src_impl_head(hir, src, eq.rhs, types),
+            span: eq.span
+        })
+    }
+    return start
+}
+
 fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefId, gen_fid: DefId,
                                      dst_type_by_name: DomainMap[String, DefId],
                                      dst_fn_by_link: DomainMap[String, DefId]) {
@@ -904,7 +926,11 @@ fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefI
                                 }
                             }
                             if same_args {
-                                if db.trait_id != dst_tr_id || (ba_len > 0 && db.trait_arg_len == ba_len) {
+                                if db.trait_id != dst_tr_id || ba_len > 0 || (b.assoc_len > 0 && db.assoc_len == 0) {
+                                    if db.assoc_len == 0 {
+                                        db.assoc_start = mono_remap_assocs(hir, src_hir, b, dst_type_by_name)
+                                        db.assoc_len = b.assoc_len
+                                    }
                                     db.trait_id = dst_tr_id
                                     let mut bref = hir.type_param_bounds
                                     bref.index_set(di, db)
@@ -919,12 +945,13 @@ fn mono_import_src_type_param_bounds(hir: TypedHir, src_hir: TypedHir, ufi: DefI
                 if !exists {
                     let ba_start = if ba_len > 0 { hir.push_extra_vec(dst_bargs) } else { hir_u32(0) }
                     hir.type_param_bounds.push(HirTypeParamBound {
+                        assoc_start: mono_remap_assocs(hir, src_hir, b, dst_type_by_name), assoc_len: b.assoc_len,
                         owner_fn_id: gen_fid,
                         param_idx: b.param_idx,
                         trait_id: dst_tr_id,
                         trait_sym: hir.pool.intern_sym(tname),
                         trait_arg_start: ba_start,
-                        trait_arg_len: ba_len,
+                        trait_arg_len: ba_len
                     })
                 }
                 dst_bargs.destroy()
@@ -1206,7 +1233,9 @@ fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
             ps.push(mono_subst_type(hir, mctx, hir.pool.extra_at(r.extra_start + hir_u32(i))))
             i += 1
         }
-        return hir.pool.intern_fn_type(r.tag_bits, ps, mono_subst_type(hir, mctx, r.first))
+        let signature = hir.pool.intern_fn_type(r.tag_bits, ps, mono_subst_type(hir, mctx, r.first))
+        if hir.pool.is_unique(tid) { return hir.pool.intern_owned_callable(signature) }
+        return signature
     }
     return tid
 }
@@ -1304,6 +1333,85 @@ fn mono_comparison_trait(hir: TypedHir, method: String) -> DefId {
         }
     }
     return HIR_NONE
+}
+
+// Feed projections of fresh match bindings through normal Clone dispatch. In
+// particular, nested generic methods such as Vec.clone need a worklist entry.
+fn mono_clone_component(hir: TypedHir, mctx: MonoCloneCtx, value: ExprId, span: AstSpan) -> ExprId {
+    let ty = hir.exprs.index_get(hir_i64(value)).type_id
+    let args = hir_u32(hir.extra_u32.len())
+    hir.extra_u32.push(value)
+    let call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, HIR_EFLAG_BUILTIN, ty, span,
+        HIR_NONE, args, 1, hir.pool.intern_sym("$builtin.clone"))
+    return mono_clone_expr(hir, mctx, call)
+}
+
+fn mono_clone_binding(hir: TypedHir, ty: TypeId, span: AstSpan) -> (PatId, ExprId) {
+    let lid = hir_u32(hir.locals.len())
+    hir.locals.push(HirLocal {
+        local_id: lid, name_sym: hir.pool.intern_sym("$clone" + hir_fmt_u32(lid)),
+        type_id: ty, is_mut: false, is_param: false, is_unique: hir.pool.is_unique(ty),
+        is_tls_ref: false, is_effects_of_cb: false, closure_id: HIR_NONE,
+        field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: span
+    })
+    let pat = hir.alloc_pat(HIR_PAT_BIND, 0, ty, lid, span, 0, 0)
+    return (pat, hir.alloc_expr(HIR_EXPR_LOCAL, 0, ty, span, lid, 0, 0, 0))
+}
+
+fn mono_clone_variant(hir: TypedHir, mctx: MonoCloneCtx, recv: ExprId, ty: TypeId, span: AstSpan) -> ExprId {
+    let row = hir.pool.type_row(ty)
+    let option = row.kind == HIR_TY_OPT
+    let arms = DomainVec[u32].with_capacity(6)
+    defer arms.destroy()
+    for i in 0..2 {
+        let tag = if option { if i == 0 { "Some" } else { "None" } }
+                  else { if i == 0 { "Ok" } else { "Err" } }
+        let sym = hir.pool.intern_sym(tag)
+        if option && i == 1 {
+            arms.push(hir.alloc_pat(HIR_PAT_VARIANT, 0, ty, HIR_NONE, span, sym, 0))
+            arms.push(HIR_NONE)
+            arms.push(hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, ty, span, sym, 0, 0, 0))
+        } else {
+            let payload = if i == 0 { row.first } else { row.second }
+            let (pat, value) = mono_clone_binding(hir, payload, span)
+            let start = hir_u32(hir.extra_u32.len())
+            hir.extra_u32.push(pat)
+            arms.push(hir.alloc_pat(HIR_PAT_VARIANT, 1, ty, HIR_NONE, span, sym, start))
+            arms.push(HIR_NONE)
+            let cloned = mono_clone_component(hir, mctx, value, span)
+            arms.push(hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, ty, span, sym, cloned, 1, 0))
+        }
+    }
+    return hir.alloc_expr(HIR_EXPR_MATCH, 0, ty, span, recv, hir.push_extra_vec(arms), 2, 0)
+}
+
+fn mono_clone_product(hir: TypedHir, mctx: MonoCloneCtx, recv: ExprId, ty: TypeId, span: AstSpan) -> ExprId {
+    let row = hir.pool.type_row(ty)
+    let array = row.kind == HIR_TY_ARRAY
+    let count = if array { row.second } else { row.extra_len }
+    // Bind once so a receiver with side effects is evaluated exactly once.
+    let (pat, base) = mono_clone_binding(hir, ty, span)
+    let fields = DomainVec[u32].with_capacity(hir_i64(count))
+    defer fields.destroy()
+    for i in 0..hir_i64(count) {
+        let index = hir_u32(i)
+        let sym = hir.pool.intern_sym(hir_fmt_u32(index))
+        let field = if array {
+            let sub = hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span, sym, 0, 0, 0)
+            hir.alloc_expr(HIR_EXPR_INDEX, 0, row.first, span, base, sub, 0, 0)
+        } else {
+            let elem = hir.pool.extra_at(row.extra_start + index)
+            hir.alloc_expr(HIR_EXPR_FIELD, 0, elem, span, base, sym, index, 0)
+        }
+        fields.push(mono_clone_component(hir, mctx, field, span))
+    }
+    let kind = if array { HIR_EXPR_ARRAY_LIT } else { HIR_EXPR_TUPLE_LIT }
+    let body = hir.alloc_expr(kind, 0, ty, span, hir.push_extra_vec(fields), count, 0, 0)
+    let start = hir_u32(hir.extra_u32.len())
+    hir.extra_u32.push(pat)
+    hir.extra_u32.push(HIR_NONE)
+    hir.extra_u32.push(body)
+    return hir.alloc_expr(HIR_EXPR_MATCH, 0, ty, span, recv, start, 1, 0)
 }
 
 fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId {
@@ -1459,7 +1567,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 hir.call_edges.push(HirCallEdge {
                     caller_fn_id: mctx.spec_fn_id,
                     callee_fn_id: d1,
-                    span: e.span,
+                    span: e.span
                 })
             }
         }
@@ -1470,6 +1578,10 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
     } else if e.kind == HIR_EXPR_CAST {
         d0 = mono_clone_expr(hir, mctx, e.data0)
         d1 = mono_subst_type(hir, mctx, e.data1)
+        // Both operands can be abstract when the generic body is checked.
+        if d0 != HIR_NONE && hir.pool.invalid_callable_cast(d1, hir.exprs.index_get(hir_i64(d0)).type_id) {
+            hir.diags.error("E0202", e.span, "cast cannot change a callable environment or its permissions")
+        }
     } else if e.kind == HIR_EXPR_FIELD {
         d0 = mono_clone_expr(hir, mctx, e.data0)
     } else if e.kind == HIR_EXPR_STRUCT_LIT {
@@ -1548,7 +1660,20 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
             cloned_args.push(mono_subst_type(hir, mctx, orig_targ))
         }
         d1 = hir.push_extra_vec(cloned_args)
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 && alen == 1 && e.data3 != HIR_NONE &&
+           str_eq(hir.pool.sym_text(e.data3), "builtin.bitcast") {
+            let arg = cloned_args.index_get(0)
+            if arg != HIR_NONE && hir.pool.invalid_callable_cast(nty, hir.exprs.index_get(hir_i64(arg)).type_id) {
+                hir.diags.error("E0202", e.span, "bitcast cannot change a callable environment or its permissions")
+            }
+        }
 
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
+            // The source can specialize even when the result is fixed.
+            let original_arg = if alen > 0 { hir.extra_u32.index_get(hir_i64(e.data1)) } else { HIR_NONE }
+            let concrete_arg = if alen > 0 { cloned_args.index_get(0) } else { HIR_NONE }
+            check_specialized_storage(hir, e.span, hir.pool.sym_text(e.data3), e.type_id, nty, original_arg, concrete_arg)
+        }
         let mut impl_targs = HIR_NONE
         let mut impl_arity: u32 = 0
         // Resolve trait-bounded method call (`op.step(x)` or `T.decode_local(v)`) to concrete impl method!
@@ -1565,6 +1690,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 let mname = hir.pool.sym_text(tm.name_sym)
                 let comparison = e.kind == HIR_EXPR_METHOD_CALL && (e.flags & HIR_EFLAG_COMPARISON) != 0
                 let mut resolved_trait_id = if comparison { mono_comparison_trait(hir, mname) } else { tm.trait_id }
+                let mut resolved_slot = e.data3
                 let mut orig_param_idx: u32 = HIR_NONE
                 if e.kind == HIR_EXPR_METHOD_CALL && alen >= 1 {
                     let orig_recv_eid = hir.extra_u32.index_get(hir_i64(e.data1))
@@ -1600,6 +1726,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     if resolved_trait_id == HIR_NONE {
                         let (slot, _, ambiguous) = hir.find_trait_method_for_param(mctx.orig_fn_id, orig_param_idx, mname)
                         if !ambiguous && slot != HIR_NONE {
+                            resolved_slot = slot
                             d3 = slot
                             resolved_trait_id = hir.trait_methods.index_get(hir_i64(slot)).trait_id
                         }
@@ -1638,7 +1765,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                        (concrete_fid == HIR_NONE && hir.pool.type_row(target_ty).kind != HIR_TY_DYN) {
                         hir.diags.error("E0223", e.span, "unverified specialized manager implementation")
                     } else if concrete_fid == HIR_NONE {
-                        check_manager_slot(hir, local_unsafe, e.span, d3)
+                        check_manager_slot(hir, local_unsafe, e.span, resolved_slot)
                     }
                 }
                 if concrete_fid != HIR_NONE {
@@ -1718,7 +1845,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                         hir.call_edges.push(HirCallEdge {
                             caller_fn_id: mctx.spec_fn_id,
                             callee_fn_id: concrete_fid,
-                            span: e.span,
+                            span: e.span
                         })
                     }
                 } else if e.kind == HIR_EXPR_METHOD_CALL && alen == 1 && str_eq(mname, "clone") &&
@@ -1790,11 +1917,15 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                         hir.call_edges.push(HirCallEdge {
                             caller_fn_id: mctx.spec_fn_id,
                             callee_fn_id: concrete_fid,
-                            span: e.span,
+                            span: e.span
                         })
                     }
                 } else if hir_copy_capability(hir, target_ty) == HIR_COPY_PROVEN_COPY || target_ty == HIR_TID_STRING {
                     return recv_e
+                } else if hir.pool.type_row(target_ty).kind == HIR_TY_OPT || hir.pool.type_row(target_ty).kind == HIR_TY_RES {
+                    return mono_clone_variant(hir, mctx, recv_e, target_ty, e.span)
+                } else if hir.pool.type_row(target_ty).kind == HIR_TY_ARRAY || hir.pool.type_row(target_ty).kind == HIR_TY_TUPLE {
+                    return mono_clone_product(hir, mctx, recv_e, target_ty, e.span)
                 } else if hir.pool.type_row(target_ty).kind != HIR_TY_PARAM {
                     hir.diags.error("E0210", e.span,
                         "type `" + hir.pool.canonical_type_key(target_ty) +
@@ -1810,7 +1941,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 hir.call_edges.push(HirCallEdge {
                     caller_fn_id: mctx.spec_fn_id,
                     callee_fn_id: d0,
-                    span: e.span,
+                    span: e.span
                 })
             }
         }
@@ -1915,7 +2046,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
             let new_cl_id = hir_u32(hir.closures.len())
             let new_env_name = "$closure_env_" + hir_fmt_u32(new_cl_id)
             let new_env_def_id = hir_u32(hir.types.len())
-            let new_f_start = hir_u32(hir.fields.len())
+            let new_f_start = hir.begin_closure_environment(orig_cl.span)
             let new_cap_start = hir_u32(hir.captures.len())
             let mut cki: i64 = 0
             while cki < hir_i64(orig_cl.capture_len) {
@@ -1960,7 +2091,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     env_type_id: storage,
                     place_start: place_start,
                     place_len: ocap.place_len,
-                    span: ocap.span,
+                    span: ocap.span
                 })
                 hir.fields.push(HirFieldDef {
                     name_sym: ocap.name_sym,
@@ -1969,7 +2100,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     align: 8,
                     cbpir_flags: 0,
                     has_default: false,
-                    span: orig_cl.span,
+                    span: orig_cl.span
                 })
                 cki += 1
             }
@@ -1990,7 +2121,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 type_param_start: 0,
                 type_param_len: 0,
                 field_start: new_f_start,
-                field_len: orig_cl.capture_len,
+                field_len: 1 + hir_finish_env_fields(hir, orig_cl.invoke_mode, orig_cl.capture_len, orig_cl.span),
                 variant_start: 0,
                 variant_len: 0,
                 span: orig_cl.span
@@ -2014,7 +2145,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     is_move: op.is_move,
                     is_self: op.is_self,
                     is_callback: hir.pool.is_callable(pty),
-                    local_id: plid,
+                    local_id: plid
                 })
                 lpi += 1
             }
@@ -2064,7 +2195,7 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                 may_suspend: orig_cl.may_suspend,
                 capture_start: new_cap_start,
                 capture_len: orig_cl.capture_len,
-                span: orig_cl.span,
+                span: orig_cl.span
             })
             let _ = mctx.closure_map.insert(hir_i64(e.data0), new_cl_id)
             d0 = new_cl_id
@@ -2167,7 +2298,7 @@ fn mono_clone_block(hir: TypedHir, mctx: MonoCloneCtx, blk_id: u32) -> u32 {
         stmt_len: hir_u32(stmts_out.len()),
         tail_expr: new_tail,
         scope_depth: b.scope_depth,
-        span: b.span,
+        span: b.span
     })
     return new_bid
 }
@@ -2212,7 +2343,7 @@ fn mono_template_scope(hir: TypedHir, src: TypedHir, ctx: HirResolveContext, tem
         type_cache: DomainMap[i64, u32].new(), tdef_cache: DomainMap[i64, u32].new(),
         fn_cache: DomainMap[i64, u32].new(), global_cache: DomainMap[i64, u32].new(),
         local_map: DomainMap[i64, u32].new(), closure_map: DomainMap[i64, u32].new(), dst_type_by_name: types, dst_fn_by_link: funcs,
-        src_site_by_expr: DomainMap[i64, i64].new(), dst_site_by_expr: DomainMap[i64, i64].new(),
+        src_site_by_expr: DomainMap[i64, i64].new(), dst_site_by_expr: DomainMap[i64, i64].new()
     }
     defer {
         x.type_cache.destroy()
@@ -2581,11 +2712,20 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 targs.destroy()
                 continue
             }
+            // Trait dispatch can discover a new generic provider while
+            // specializing an upstream body. Both query schedulers use
+            // mono_sites to hydrate missing providers and retry lowering.
+            if orig_f.is_imported && call_eid != HIR_NONE && !site_by_expr.contains(hir_i64(call_eid)) {
+                hir.mono_sites.push(HirMonoCallSite {
+                    expr_id: call_eid, generic_fn_id: gen_fid, caller_fn_id: caller_fid,
+                    targ_start: hir_u32(tstart), targ_len: hir_u32(tlen), eff_susp_mask: eff_susp_mask
+                })
+            }
             let err_span = if call_eid != HIR_NONE && hir_i64(call_eid) < hir.exprs.len() {
                 hir.exprs.index_get(hir_i64(call_eid)).span
             } else { orig_f.span }
             hir.diags.error("E0202", err_span,
-                "cannot monomorphize generic function `" + hir.pool.sym_text(orig_f.name_sym) + "`: missing function body")
+                "cannot monomorphize generic function `" + hir.pool.sym_text(orig_f.name_sym) + "`: missing function body for " + hir.pool.sym_text(orig_f.link_sym))
             mono_poison_call_expr(hir, call_eid)
             targs.destroy()
             continue
@@ -2661,7 +2801,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                     closure_id: HIR_NONE,
                     field_proj_id: oloc.field_proj_id,
                     loan_owner_local: HIR_NONE,
-                    span: oloc.span,
+                    span: oloc.span
                 })
                 let _lm = local_map.insert(hir_i64(olid), nlid)
                 li += 1
@@ -2716,7 +2856,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                     is_move: opm.is_move,
                     is_self: opm.is_self,
                     is_callback: hir.pool.is_callable(npty),
-                    local_id: nplid,
+                    local_id: nplid
                 })
                 pi += 1
             }
@@ -2828,7 +2968,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                     work_eff_masks: work_eff_masks,
                     work_callers: work_callers,
                     work_depths: work_depths,
-                    current_depth: hir_u32(item_depth),
+                    current_depth: hir_u32(item_depth)
                 }
                 let mut new_root = mono_clone_block(hir, mctx, orig_body.root_block)
                 // Clone any `@requires` / `@ensures` contracts attached to the generic function.
@@ -2850,7 +2990,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                             span: oc.span,
                             source_text: oc.source_text,
                             reason: oc.reason,
-                            public_source: false,
+                            public_source: false
                         })
                     }
                     mci += 1
@@ -2964,6 +3104,10 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 }
                 let mut bupd = hir.bodies.index_get(hir_i64(new_body_id))
                 bupd.root_block = new_root
+                if orig_body.root_block != HIR_NONE {
+                    // Include any borrowed match bindings synthesized by builtin Clone.
+                    bupd.local_len = hir_u32(hir.locals.len()) - local_start
+                }
                 let mut bs = hir.bodies
                 bs.index_set(hir_i64(new_body_id), bupd)
             }
@@ -2988,7 +3132,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 hir.call_edges.push(HirCallEdge {
                     caller_fn_id: caller_fid,
                     callee_fn_id: spec_fid,
-                    span: ce.span,
+                    span: ce.span
                 })
             }
         } else if spec_fid == HIR_NONE && call_eid != HIR_NONE {

@@ -93,11 +93,7 @@ pub trait StableHashKey {
     @no_alloc
     @no_suspend
     fn stable_hash(self) -> i64
-}
 
-/// Shared equality for hashed and ordered adapters. Equal keys must hash
-/// alike and compare equal whenever both operations are provided.
-pub trait StableEqKey {
     @pure
     @no_alloc
     @no_suspend
@@ -119,7 +115,7 @@ pub struct StableKey[T] {
     item: T,
 }
 
-impl[T] StableKey[T] {
+impl[T: StableHashKey] StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -147,7 +143,8 @@ impl[T: Copy] StableKey[T] {
     pub fn value(self) -> T { return self.item }
 }
 
-impl[T: StableEqKey] PartialEq for StableKey[T] {
+// Dual-contract keys use the same equality for hashing and ordering.
+impl[T: StableHashKey] PartialEq for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -156,7 +153,9 @@ impl[T: StableEqKey] PartialEq for StableKey[T] {
     }
 }
 
-impl[T: StableOrdKey + StableEqKey] PartialOrd for StableKey[T] {
+impl[T: StableHashKey] Eq for StableKey[T] {}
+
+impl[T: StableHashKey + StableOrdKey] PartialOrd for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -165,7 +164,7 @@ impl[T: StableOrdKey + StableEqKey] PartialOrd for StableKey[T] {
     }
 }
 
-impl[T: StableOrdKey + StableEqKey] Ord for StableKey[T] {
+impl[T: StableHashKey + StableOrdKey] Ord for StableKey[T] {
     @pure
     @no_alloc
     @no_suspend
@@ -174,11 +173,64 @@ impl[T: StableOrdKey + StableEqKey] Ord for StableKey[T] {
     }
 }
 
-impl[T: StableEqKey] Eq for StableKey[T] {}
-
 impl[T: StableHashKey] Hash for StableKey[T] {
     fn hash_into[H: Hasher](self, mut state: H) -> void {
         state.write_u64(builtin.bitcast[u64](self.item.stable_hash()))
+    }
+}
+
+/// Ordered-only keys derive equality from their effect-checked total order.
+pub struct OrderedStableKey[T] {
+    item: T,
+}
+
+impl[T: StableOrdKey] OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn new(move item: T, dependencies: KeyDependencies) -> Result[OrderedStableKey[T], CollectionErrorKind] {
+        if !spec_key_dependencies_stable(dependencies) {
+            return Err(CollectionErrorKind.UnsupportedCapability)
+        }
+        return Ok(OrderedStableKey[T] { item: move item })
+    }
+
+    pub fn into_value(move self) -> T { return move self.item }
+}
+
+impl[T: Copy] OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn value(self) -> T { return self.item }
+}
+
+impl[T: StableOrdKey] PartialEq for OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn eq(self, other: OrderedStableKey[T]) -> bool {
+        return self.item.stable_cmp(other.item).is_eq()
+    }
+}
+
+impl[T: StableOrdKey] Eq for OrderedStableKey[T] {}
+
+impl[T: StableOrdKey] PartialOrd for OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn partial_cmp(self, other: OrderedStableKey[T]) -> Option[Ordering] {
+        return Some(self.item.stable_cmp(other.item))
+    }
+}
+
+impl[T: StableOrdKey] Ord for OrderedStableKey[T] {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cmp(self, other: OrderedStableKey[T]) -> Ordering {
+        return self.item.stable_cmp(other.item)
     }
 }
 
@@ -196,6 +248,7 @@ pub struct ByteKey {
 }
 
 impl PartialEq for ByteKey {
+    @pure
     @no_suspend
     @no_alloc
     fn eq(self, other: ByteKey) -> bool {
@@ -204,20 +257,6 @@ impl PartialEq for ByteKey {
             if self.bytes[index] != other.bytes[index] { return false }
         }
         return true
-    }
-}
-
-impl Eq for ByteKey {}
-
-impl Hash for ByteKey {
-    fn hash_into[H: Hasher](self, mut state: H) -> void {
-        state.write(self.bytes)
-    }
-}
-
-impl BorrowKey[String] for ByteKey {
-    fn equivalent(self, key: String) -> bool {
-        return self.eq(ByteKey { bytes: key.as_bytes() })
     }
 }
 
@@ -243,6 +282,21 @@ impl Ord for ByteKey {
             if left[index] > right[index] { return Ordering.Greater }
         }
         return left.len().cmp(right.len())
+    }
+}
+
+impl Eq for ByteKey {}
+
+impl Hash for ByteKey {
+    fn hash_into[H: Hasher](self, mut state: H) -> void {
+        state.write_u64(builtin.lossy_to[u64](self.bytes.len()))
+        state.write(self.bytes)
+    }
+}
+
+impl BorrowKey[String] for ByteKey {
+    fn equivalent(self, key: String) -> bool {
+        return self.eq(ByteKey { bytes: key.as_bytes() })
     }
 }
 

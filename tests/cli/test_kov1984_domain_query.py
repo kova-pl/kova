@@ -135,10 +135,13 @@ class DomainQuery(unittest.TestCase):
         self.assertNotIn("construction", legacy["results"][0])
 
         index = self.root / "target/.kova/workspace_query.index"
-        previous = index.read_bytes().replace(b"query-v3-workspace-origin-3-", b"query-v3-workspace-construction-2-", 1)
+        current = index.read_bytes()
+        self.assertIn(b"query-v3-workspace-origin-4-", current)
+        previous = current.replace(b"query-v3-workspace-origin-4-", b"query-v3-workspace-origin-3-", 1)
+        self.assertNotEqual(previous, current)
         index.write_bytes(previous)
         self.assertEqual(self.query("Percentage", *args)["results"][0]["construction"], old_construction)
-        self.assertIn(b"query-v3-workspace-origin-3-", index.read_bytes())
+        self.assertIn(b"query-v3-workspace-origin-4-", index.read_bytes())
         index.write_bytes(index.read_bytes()[:-1])
         self.assertEqual(self.query("Percentage", *args)["results"][0]["construction"], old_construction)
 

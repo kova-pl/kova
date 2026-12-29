@@ -282,10 +282,10 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
             "    let mut n = Node { val: 1, children: Vec[Node].new() }\n"
             "    n.children.push(Node { val: 2, children: Vec[Node].new() })\n"
             "    assert_eq(n.children.len(), 1)\n"
-            "    assert_eq(n.children.index_get(0).val, 2)\n"
+            "    assert_eq(n.children.as_slice()[0].val, 2)\n"
             "    let mut t = Tree { val: 5, children: Vec[Tree].new() }\n"
             "    t.children.push(Tree { val: 6, children: Vec[Tree].new() })\n"
-            "    assert_eq(t.children.index_get(0).val, 6)\n"
+            "    assert_eq(t.children.as_slice()[0].val, 6)\n"
             "    let mut count = 41\n"
             "    assert_eq(apply(inc, mut count), 42)\n"
             "    assert_eq(count, 42)\n"
@@ -442,12 +442,41 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         )
         self._write(
             "filter_ws/beta/tests/beta_test.kova",
-            'package beta_test\n@test("beta_ws")\nfn test_beta_ws() -> void { assert_eq(1, 1) }\n',
+            'package beta_test\nimport std.process.{exit}\n'
+            'extern "C" fn keel_env_get(name: String) -> String\n'
+            'extern "C" fn keel_write_file(path: String, content: String) -> i64\n'
+            'fn fake_ack(token: String) -> void {\n'
+            '    let path = unsafe { keel_env_get("KOVA_TEST_ZERO_MATCH_FILE") }\n'
+            '    assert_eq(unsafe { keel_write_file(path, token) }, 0)\n'
+            '    exit(0)\n'
+            '}\n'
+            '@test("missing_ack")\nfn test_missing_ack() -> void { exit(0) }\n'
+            '@test("empty_ack")\nfn test_empty_ack() -> void { fake_ack("") }\n'
+            '@test("bad_ack")\nfn test_bad_ack() -> void { fake_ack("matched\\n") }\n'
+            '@test("exit_case")\nfn test_exit_case() -> void { exit(78) }\n'
+            '@test("beta_ws")\nfn test_beta_ws() -> void { assert_eq(1, 1) }\n',
         )
         r_ws_hit = self._run("test", "--workspace", "--filter", "alpha_ws", cwd=ws_dir)
         self.assertEqual(r_ws_hit.returncode, 0, r_ws_hit.stdout + r_ws_hit.stderr)
         self.assertIn("[PASS] test_alpha_ws", r_ws_hit.stdout)
         self.assertNotIn("test_beta_ws", r_ws_hit.stdout)
+
+        for args in (("--filter=beta_ws",), ("--filter", "beta_ws")):
+            hit = self._run("test", "--workspace", "--", *args, cwd=ws_dir)
+            self.assertEqual(hit.returncode, 0, hit.stdout + hit.stderr)
+            self.assertIn("[PASS] test_beta_ws", hit.stdout)
+            self.assertNotIn("test_alpha_ws", hit.stdout)
+
+        exited = self._run("test", "--workspace", "--filter", "exit_case", cwd=ws_dir)
+        self.assertEqual(exited.returncode, 78, exited.stdout + exited.stderr)
+        self.assertNotIn("0 tests matched filter", exited.stderr)
+
+        for pattern in ("missing_ack", "empty_ack", "bad_ack"):
+            with self.subTest(pattern=pattern):
+                invalid = self._run("test", "--workspace", "--filter", pattern, cwd=ws_dir)
+                self.assertNotEqual(invalid.returncode, 0, invalid.stdout + invalid.stderr)
+                self.assertIn("missing or invalid filter acknowledgment", invalid.stderr)
+                self.assertNotIn("0 tests matched filter", invalid.stderr)
 
         r_ws_miss = self._run("test", "--workspace", "--filter", "no_member_matches_xyz", cwd=ws_dir)
         self.assertNotEqual(r_ws_miss.returncode, 0, "workspace zero-match --filter must fail")
@@ -571,13 +600,13 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         # 1. Cold build populates global cache
         r_cold = self._run("build", str(src), f"--global-cache-dir={cache_dir}", "-o", str(exe_cold), extra_env=trace_env)
         self.assertEqual(r_cold.returncode, 0, r_cold.stdout + r_cold.stderr)
-        out_cold = subprocess.run([str(exe_cold)], capture_output=True, text=True, check=True).stdout
+        out_cold = subprocess.run([str(exe_cold)], capture_output=True, text=True, check=True, encoding="utf-8").stdout
         self.assertEqual(out_cold.strip(), "CACHE_PARITY_OK")
 
         # 2. Warm build reuses global cache and matches cold output
         r_warm = self._run("build", str(src), f"--global-cache-dir={cache_dir}", "-o", str(exe_warm), extra_env=trace_env)
         self.assertEqual(r_warm.returncode, 0, r_warm.stdout + r_warm.stderr)
-        out_warm = subprocess.run([str(exe_warm)], capture_output=True, text=True, check=True).stdout
+        out_warm = subprocess.run([str(exe_warm)], capture_output=True, text=True, check=True, encoding="utf-8").stdout
         self.assertEqual(out_warm, out_cold)
         self.assertRegex(r_warm.stderr, r"cas_hits=[1-9]", r_warm.stderr)
 
@@ -599,12 +628,12 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
                 cs1 = subprocess.run(
                     ["codesign", "--force", "--sign", "-", "--identifier", "kova.cache.test.a1", str(alt_kova1)],
                     capture_output=True,
-                    text=True,
+                    text=True, encoding="utf-8",
                 )
                 cs2 = subprocess.run(
                     ["codesign", "--force", "--sign", "-", "--identifier", "kova.cache.test.b2", str(alt_kova2)],
                     capture_output=True,
-                    text=True,
+                    text=True, encoding="utf-8",
                 )
                 mutated = cs1.returncode == 0 and cs2.returncode == 0
             elif sys.platform == "linux":
@@ -641,7 +670,7 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
                 )
                 self.assertEqual(r_alt2.returncode, 0, r_alt2.stdout + r_alt2.stderr)
                 self.assertRegex(r_alt2.stderr, r"cas_misses=[1-9]", r_alt2.stderr)
-                out_alt = subprocess.run([str(same_out)], capture_output=True, text=True, check=True).stdout
+                out_alt = subprocess.run([str(same_out)], capture_output=True, text=True, check=True, encoding="utf-8").stdout
                 self.assertEqual(out_alt, out_cold)
 
     def test_kov1798_zero_spurious_std_w0801_warnings(self) -> None:

@@ -15,13 +15,16 @@ import std.collections.{
     CapacityRejected,
     CollectionErrorKind,
     CollectionObserver,
-    CollectionResourceOp,
+    PairKey,
     RawSlots,
     ReplaceRejected,
     SlotKey,
     SlotMap,
+    StableKey,
+    StableOrdKey,
     UpsertReplaced,
     Vec,
+    checked_usize_to_i64,
 }
 
 @ensures(result == 3 && result >= 1)
@@ -76,14 +79,7 @@ struct BTreeSlots[T] {
     count: i64,
 }
 
-impl[T] BTreeSlots[T] {
-    fn create() -> BTreeSlots[T] {
-        return BTreeSlots[T] { items: [None; 8], count: 0 }
-    }
-
-    @inline(always)
-    fn len(self) -> i64 { return self.count }
-
+impl[T: Copy] BTreeSlots[T] {
     @inline(always)
     fn index_get_copy(self, index: i64) -> T {
         return self.items[index] ?? {
@@ -91,6 +87,15 @@ impl[T] BTreeSlots[T] {
             self.index_get_copy(index)
         }
     }
+}
+
+impl[T] BTreeSlots[T] {
+    fn create() -> BTreeSlots[T] {
+        return BTreeSlots[T] { items: [None; 8], count: 0 }
+    }
+
+    @inline(always)
+    fn len(self) -> i64 { return self.count }
 
     @inline(always)
     fn take_at(mut self, index: i64) -> T {
@@ -202,7 +207,7 @@ fn new_btree_node[K, V](leaf: bool) -> BTreeNode[K, V] {
         values: BTreeSlots[V].create(),
         children: BTreeSlots[i64].create(),
         subtree_len: 0,
-        next_free: -1,
+        next_free: -1
     }
 }
 
@@ -219,7 +224,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         return BTreeIndex[K, V] {
             nodes: Vec[BTreeNode[K, V]].new(),
             state: BTreeState { root: 0, length: 0, version: 0, free_head: -1, free_count: 0 },
-            iter_index: 0, iter_version: 0,
+            iter_index: 0, iter_version: 0
         }
     }
 
@@ -522,7 +527,9 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             None => false,
         }
     }
+}
 
+impl[K: Ord + Copy, V: Copy] BTreeIndex[K, V] {
     fn minimum_entry_copy(self, node_index: i64) -> BTreeEntryView[K, V] {
         let nodes = self.nodes.as_slice()
         let mut index = node_index
@@ -530,14 +537,14 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             if nodes[index].leaf {
                 return BTreeEntryView[K, V] {
                     key: nodes[index].keys.index_get_copy(0),
-                    value: nodes[index].values.index_get_copy(0),
+                    value: nodes[index].values.index_get_copy(0)
                 }
             }
             index = nodes[index].children.index_get_copy(0)
         }
         return BTreeEntryView[K, V] {
             key: nodes[node_index].keys.index_get_copy(0),
-            value: nodes[node_index].values.index_get_copy(0),
+            value: nodes[node_index].values.index_get_copy(0)
         }
     }
 
@@ -549,17 +556,19 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             if nodes[index].leaf {
                 return BTreeEntryView[K, V] {
                     key: nodes[index].keys.index_get_copy(position),
-                    value: nodes[index].values.index_get_copy(position),
+                    value: nodes[index].values.index_get_copy(position)
                 }
             }
             index = nodes[index].children.index_get_copy(position + 1)
         }
         return BTreeEntryView[K, V] {
             key: nodes[node_index].keys.index_get_copy(0),
-            value: nodes[node_index].values.index_get_copy(0),
+            value: nodes[node_index].values.index_get_copy(0)
         }
     }
+}
 
+impl[K: Ord, V] BTreeIndex[K, V] {
     fn borrow_from_left(mut self, parent_index: i64, child_position: i64) -> void {
         let left_index = self.node_child_at(parent_index, child_position - 1)
         let target_index = self.node_child_at(parent_index, child_position)
@@ -840,13 +849,24 @@ impl[K: Ord, V] BTreeIndex[K, V] {
     pub fn remove_entry(mut self, key: K) -> Option[BTreeEntryView[K, V]] {
         if self.is_empty() || !self.contains(key) { return None }
         let removed = self.remove_from_node(self.root(), key)
+        self.collapse_root()
+        return move removed
+    }
+
+    fn pop_min(mut self) -> Option[BTreeEntryView[K, V]] {
+        if self.is_empty() { return None }
+        let move entry = self.remove_minimum(self.root())
+        self.collapse_root()
+        return Some(move entry)
+    }
+
+    fn collapse_root(mut self) -> void {
         let root = self.root()
         if !self.node_is_leaf(root) && self.node_key_count(root) == 0 {
             let next_root = self.node_child_at(root, 0)
             self.set_root(next_root)
             self.release_node(root)
         }
-        return move removed
     }
 
     pub fn remove(mut self, key: K) -> Option[V] {
@@ -857,37 +877,35 @@ impl[K: Ord, V] BTreeIndex[K, V] {
     // Select an entry by its zero-based rank in ascending order.
     pub fn iter_len(self) -> i64 { return self.len() }
 
+    // Return coordinates only. A value projection must never load an owned K.
+    fn locate_rank(self, node_index: i64, index: i64) -> (i64, i64) {
+        let nodes = self.nodes.as_slice()
+        if nodes[node_index].leaf { return (node_index, index) }
+        let mut rank = index
+        let count = nodes[node_index].keys.count
+        for position in 0..count {
+            let child = nodes[node_index].children.index_get_copy(position)
+            let length = nodes[child].subtree_len
+            if rank < length { return self.locate_rank(child, rank) }
+            if rank == length { return (node_index, position) }
+            rank -= length + 1
+        }
+        return self.locate_rank(nodes[node_index].children.index_get_copy(count), rank)
+    }
+}
+
+impl[K: Ord + Copy, V: Copy] BTreeIndex[K, V] {
     pub fn iter_get(self, index: i64) -> BTreeEntryView[K, V] {
         assert_msg(index >= 0 && index < self.len(), "BTreeMap index out of bounds")
         return self.entry_at_rank(self.root(), index)
     }
 
     fn entry_at_rank(self, node_index: i64, index: i64) -> BTreeEntryView[K, V] {
+        let (node, slot) = self.locate_rank(node_index, index)
         let nodes = self.nodes.as_slice()
-        let mut rank = index
-        if !nodes[node_index].leaf {
-            let mut position = 0
-            let klen = nodes[node_index].keys.count
-            while position < klen {
-                let child = nodes[node_index].children.index_get_copy(position)
-                let length = nodes[child].subtree_len
-                if rank < length {
-                    return self.entry_at_rank(child, rank)
-                }
-                if rank == length {
-                    return BTreeEntryView[K, V] {
-                        key: nodes[node_index].keys.index_get_copy(position),
-                        value: nodes[node_index].values.index_get_copy(position),
-                    }
-                }
-                rank -= length + 1
-                position += 1
-            }
-            return self.entry_at_rank(nodes[node_index].children.index_get_copy(position), rank)
-        }
         return BTreeEntryView[K, V] {
-            key: nodes[node_index].keys.index_get_copy(rank),
-            value: nodes[node_index].values.index_get_copy(rank),
+            key: nodes[node].keys.index_get_copy(slot),
+            value: nodes[node].values.index_get_copy(slot)
         }
     }
 
@@ -925,7 +943,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             }
             output.push(BTreeEntryView[K, V] {
                 key: nodes[node_index].keys.index_get_copy(index),
-                value: nodes[node_index].values.index_get_copy(index),
+                value: nodes[node_index].values.index_get_copy(index)
             })
             index += 1
         }
@@ -952,7 +970,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             index -= 1
             output.push(BTreeEntryView[K, V] {
                 key: nodes[node_index].keys.index_get_copy(index),
-                value: nodes[node_index].values.index_get_copy(index),
+                value: nodes[node_index].values.index_get_copy(index)
             })
             if !leaf {
                 self.collect_all_rev(nodes[node_index].children.index_get_copy(index), mut output)
@@ -1007,7 +1025,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             }
             output.push(BTreeEntryView[K, V] {
                 key: key,
-                value: nodes[node_index].values.index_get_copy(index),
+                value: nodes[node_index].values.index_get_copy(index)
             })
             if include_end && cmp_end.is_eq() {
                 return
@@ -1090,14 +1108,14 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         if position < klen && self.node_key_cmp(node_index, position, key).is_eq() {
             return Some(BTreeEntryView[K, V] {
                 key: nodes[node_index].keys.index_get_copy(position),
-                value: nodes[node_index].values.index_get_copy(position),
+                value: nodes[node_index].values.index_get_copy(position)
             })
         }
         if nodes[node_index].leaf {
             if position < klen {
                 return Some(BTreeEntryView[K, V] {
                     key: nodes[node_index].keys.index_get_copy(position),
-                    value: nodes[node_index].values.index_get_copy(position),
+                    value: nodes[node_index].values.index_get_copy(position)
                 })
             }
             return None
@@ -1109,7 +1127,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         if position < klen {
             return Some(BTreeEntryView[K, V] {
                 key: nodes[node_index].keys.index_get_copy(position),
-                value: nodes[node_index].values.index_get_copy(position),
+                value: nodes[node_index].values.index_get_copy(position)
             })
         }
         return None
@@ -1143,7 +1161,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             if next < klen {
                 return Some(BTreeEntryView[K, V] {
                     key: nodes[node_index].keys.index_get_copy(next),
-                    value: nodes[node_index].values.index_get_copy(next),
+                    value: nodes[node_index].values.index_get_copy(next)
                 })
             }
             return None
@@ -1155,7 +1173,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         if next < klen {
             return Some(BTreeEntryView[K, V] {
                 key: nodes[node_index].keys.index_get_copy(next),
-                value: nodes[node_index].values.index_get_copy(next),
+                value: nodes[node_index].values.index_get_copy(next)
             })
         }
         return None
@@ -1179,7 +1197,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             if count > 0 {
                 return Some(BTreeEntryView[K, V] {
                     key: nodes[node_index].keys.index_get_copy(count - 1),
-                    value: nodes[node_index].values.index_get_copy(count - 1),
+                    value: nodes[node_index].values.index_get_copy(count - 1)
                 })
             }
             return None
@@ -1191,7 +1209,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         if count > 0 {
             return Some(BTreeEntryView[K, V] {
                 key: nodes[node_index].keys.index_get_copy(count - 1),
-                value: nodes[node_index].values.index_get_copy(count - 1),
+                value: nodes[node_index].values.index_get_copy(count - 1)
             })
         }
         return None
@@ -1209,7 +1227,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             if count > 0 {
                 return Some(BTreeEntryView[K, V] {
                     key: nodes[node_index].keys.index_get_copy(count - 1),
-                    value: nodes[node_index].values.index_get_copy(count - 1),
+                    value: nodes[node_index].values.index_get_copy(count - 1)
                 })
             }
             return None
@@ -1221,7 +1239,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         if count > 0 {
             return Some(BTreeEntryView[K, V] {
                 key: nodes[node_index].keys.index_get_copy(count - 1),
-                value: nodes[node_index].values.index_get_copy(count - 1),
+                value: nodes[node_index].values.index_get_copy(count - 1)
             })
         }
         return None
@@ -1231,7 +1249,9 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         if self.is_empty() { return None }
         return self.last_lt_from(self.root(), key)
     }
+}
 
+impl[K: Ord, V] BTreeIndex[K, V] {
     fn clear(mut self) {
         self.nodes.clear()
         let next_version = builtin.truncate[u32](builtin.to[i64](self.state.version) + 1)
@@ -1240,7 +1260,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
             length: 0,
             version: next_version,
             free_head: -1,
-            free_count: 0,
+            free_count: 0
         }
         // Preserve active mid-iteration cursor state (`iter_index > 0`) so a
         // subsequent `next()` detects the version mismatch; reset exhausted cursors.
@@ -1269,7 +1289,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         return BTreeStats {
             entries: self.len(),
             nodes: self.nodes.len() - self.state.free_count,
-            height: self.height(),
+            height: self.height()
         }
     }
 
@@ -1300,7 +1320,7 @@ impl[K: Ord, V] BTreeIndex[K, V] {
         let mut result = BTreeValidation {
             valid: true,
             leaf_depth: if leaf { depth } else { -1 },
-            entries: count,
+            entries: count
         }
         if count > btree_max_keys() || nodes[node_index].values.count != count {
             result.valid = false
@@ -1463,20 +1483,8 @@ impl[K: Ord, V] BTreeMap[K, V] {
         if target <= self.capacity() { return Ok(void) }
         // Each non-root node has at least three keys. Include the root
         // and a transient parent during a split.
-        return self.reserve_backings(capacity, CollectionObserver.disabled())
-    }
-
-    fn reserve_backings(mut self, target: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
-        if target > 4294967296 {
-            observer.reject(CollectionResourceOp.CapacityRejected)
-            return Err(CollectionErrorKind.CapacityExceeded)
-        }
-        let next = self.tree.nodes.next_growth_capacity_observed(target / 3 + 2, observer)?
-        let mut nodes = Vec[BTreeNode[K, SlotKey]].new()
-        nodes.reserve_total_observed(next, observer)?
-        self.storage.reserve_total_observed(target, observer)?
-        self.tree.nodes.commit_growth(mut nodes)
-        return Ok(void)
+        self.tree.nodes.try_reserve_total(target / 3 + 2)?
+        return self.storage.try_reserve_total(target)
     }
 
     pub fn capacity(self) -> i64 {
@@ -1530,20 +1538,25 @@ impl[K: Ord, V] BTreeMap[K, V] {
                 Ok(move old) => Ok(Some(move old)),
                 Err(move rejected) => Err(CapacityRejected[BTreeEntryView[K, V]] {
                     kind: rejected.kind,
-                    value: BTreeEntryView[K, V] { key: move key, value: move rejected.value },
+                    value: BTreeEntryView[K, V] { key: move key, value: move rejected.value }
                 }),
             }
         }
         let target = self.len() + 1
-        self.reserve_backings(target, observer) catch kind {
+        self.tree.nodes.reserve_total_observed(target / 3 + 2, observer) catch kind {
             return Err(CapacityRejected[BTreeEntryView[K, V]] {
-                kind: kind, value: BTreeEntryView[K, V] { key: move key, value: move value },
+                kind: kind, value: BTreeEntryView[K, V] { key: move key, value: move value }
+            })
+        }
+        self.storage.reserve_total_observed(target, observer) catch kind {
+            return Err(CapacityRejected[BTreeEntryView[K, V]] {
+                kind: kind, value: BTreeEntryView[K, V] { key: move key, value: move value }
             })
         }
         let slot = self.storage.insert_reserved(move value) catch rejected {
             return Err(CapacityRejected[BTreeEntryView[K, V]] {
                 kind: rejected.kind,
-                value: BTreeEntryView[K, V] { key: move key, value: move rejected.value },
+                value: BTreeEntryView[K, V] { key: move key, value: move rejected.value }
             })
         }
         self.tree.insert_absent(move key, slot)
@@ -1558,7 +1571,7 @@ impl[K: Ord, V] BTreeMap[K, V] {
             return match self.storage.replace(slot, move value) {
                 Ok(move old) => Some(UpsertReplaced[K, V] {
                     unadopted_key: move key,
-                    old_value: move old,
+                    old_value: move old
                 }),
                 Err(_) => { assert(false); None },
             }
@@ -1575,17 +1588,17 @@ impl[K: Ord, V] BTreeMap[K, V] {
         let Some(slot) = self.tree.get(key) else {
             return Err(ReplaceRejected[BTreeEntryView[K, V]] {
                 kind: CollectionErrorKind.IndexOutOfRange,
-                value: BTreeEntryView[K, V] { key: move key, value: move value },
+                value: BTreeEntryView[K, V] { key: move key, value: move value }
             })
         }
         return match self.storage.replace(slot, move value) {
             Ok(move old) => Ok(UpsertReplaced[K, V] {
                 unadopted_key: move key,
-                old_value: move old,
+                old_value: move old
             }),
             Err(move rejected) => Err(ReplaceRejected[BTreeEntryView[K, V]] {
                 kind: rejected.kind,
-                value: BTreeEntryView[K, V] { key: move key, value: move rejected.value },
+                value: BTreeEntryView[K, V] { key: move key, value: move rejected.value }
             }),
         }
     }
@@ -1612,27 +1625,24 @@ impl[K: Ord, V] BTreeMap[K, V] {
     }
 
     pub fn clear_with(mut self, on_value: fn(V) -> void) -> void {
-        let slots = self.tree.entries()
-        defer slots.drop()
-        for i in 0..slots.len() { on_value(self.project(slots.index_get(i)).value) }
+        for i in 0..self.len() {
+            if let Some(value) = self.value_at(i) { on_value(value[0]) }
+        }
         self.clear()
     }
 
     pub fn clear_with_keyed(mut self, on_key: fn(K) -> void, on_value: fn(V) -> void) -> void {
-        let slots = self.tree.entries()
-        defer slots.drop()
-        for i in 0..slots.len() {
-            let entry = self.project(slots.index_get(i))
-            on_key(entry.key)
-            on_value(entry.value)
+        for i in 0..self.len() {
+            if let Some(key) = self.key_slot_at(i)[0] { on_key(key) }
+            if let Some(value) = self.value_at(i) { on_value(value[0]) }
         }
         self.clear()
     }
 
     pub fn clear_keys_with(mut self, on_key: fn(K) -> void) -> void {
-        let slots = self.tree.entries()
-        defer slots.drop()
-        for i in 0..slots.len() { on_key(slots.index_get(i).key) }
+        for i in 0..self.len() {
+            if let Some(key) = self.key_slot_at(i)[0] { on_key(key) }
+        }
         self.clear()
     }
 
@@ -1656,18 +1666,44 @@ impl[K: Ord, V] BTreeMap[K, V] {
         self.storage.clear()
     }
 
-    // By-value projections are copy-only. get/get_mut borrow and remove/remove_entry
-    // transfer stored ownership, including for affine `@unique` key/value types.
-    fn project(self, entry: BTreeEntryView[K, SlotKey]) -> BTreeEntryView[K, V] {
-        let Some(value) = self.storage.get(entry.value) else {
-            assert_msg(false, "stale B-tree value slot")
-            return self.project(entry)
+    /// Transfer in Ord order. Removing the minimum moves the key and slot
+    /// together without looking up or duplicating a borrowed key.
+    pub fn drain(mut self) -> Vec[BTreeEntryView[K, V]] {
+        let mut entries = Vec[BTreeEntryView[K, V]].with_capacity(self.len())
+        while let Some(move entry) = self.tree.pop_min() {
+            let Some(move value) = self.storage.remove(entry.value) else {
+                assert_msg(false, "stale B-tree value slot")
+                break
+            }
+            entries.push(BTreeEntryView[K, V] { key: move entry.key, value: move value })
         }
-        return BTreeEntryView[K, V] { key: entry.key, value: value[0] }
+        return move entries
     }
 
-    pub fn iter_get(self, index: i64) -> BTreeEntryView[K, V] {
-        return self.project(self.tree.iter_get(index))
+    /// One occupied slot borrowed in ascending order. Match Some on slot[0]
+    /// in place so that the node retains ownership of the key.
+    pub fn key_slot_at(self, index: i64) -> []Option[K] {
+        if index < 0 || index >= self.len() { return [] }
+        let (node, slot) = self.tree.locate_rank(self.tree.root(), index)
+        let nodes = self.tree.nodes.as_slice()
+        return nodes[node].keys.items[slot..slot + 1]
+    }
+
+    fn value_slot_at(self, index: i64) -> SlotKey {
+        let (node, slot) = self.tree.locate_rank(self.tree.root(), index)
+        let nodes = self.tree.nodes.as_slice()
+        return nodes[node].values.index_get_copy(slot)
+    }
+
+    pub fn value_at(self, index: i64) -> Option[[]V] {
+        if index < 0 || index >= self.len() { return None }
+        return self.storage.get(self.value_slot_at(index))
+    }
+
+    pub fn value_at_mut(mut self, index: i64) -> Option[[]mut V] {
+        if index < 0 || index >= self.len() { return None }
+        let slot = self.value_slot_at(index)
+        return self.storage.get_mut(slot)
     }
 
     pub fn index_get(self, key: K) -> V {
@@ -1700,8 +1736,64 @@ impl[K: Ord, V] BTreeMap[K, V] {
     pub fn height(self) -> i64 { return self.tree.height() }
     pub fn stats(self) -> BTreeStats { return self.tree.stats() }
     pub fn validate(self) -> bool { return self.tree.validate() }
+
+    @doc(hidden)
+    pub fn version_for_test(self) -> u32 {
+        return self.tree.state.version
+    }
+
+    @doc(hidden)
+    pub fn set_version_for_test(mut self, version: u32) -> void {
+        let mut state = self.tree.state
+        state.version = version
+        self.tree.state = state
+    }
+}
+
+impl[K: Ord + Copy, V] BTreeMap[K, V] {
     pub fn first_key(self) -> Option[K] { return self.tree.first_key() }
     pub fn last_key(self) -> Option[K] { return self.tree.last_key() }
+
+    pub fn keys(self) -> Vec[K] {
+        let slots = self.tree.entries()
+        defer slots.drop()
+        let mut out = Vec[K].with_capacity(slots.len())
+        for i in 0..slots.len() { out.push(slots.index_get(i).key) }
+        return out
+    }
+
+    /// Descending-order snapshot of all keys.
+    pub fn rev_keys(self) -> Vec[K] {
+        let slots = self.tree.rev_entries()
+        defer slots.drop()
+        let mut out = Vec[K].with_capacity(slots.len())
+        for i in 0..slots.len() { out.push(slots.index_get(i).key) }
+        return out
+    }
+}
+
+impl[K: Ord, V: Copy] BTreeMap[K, V] {
+    pub fn first_value(self) -> Option[V] {
+        let Some(entry) = self.value_at(0) else { return None }
+        return Some(entry[0])
+    }
+
+    pub fn last_value(self) -> Option[V] {
+        let Some(entry) = self.value_at(self.len() - 1) else { return None }
+        return Some(entry[0])
+    }
+}
+
+impl[K: Ord + Copy, V: Copy] BTreeMap[K, V] {
+    // By-value projections are copy-only. get/get_mut borrow and remove/remove_entry
+    // transfer stored ownership, including for affine `@unique` key/value types.
+    fn project(self, entry: BTreeEntryView[K, SlotKey]) -> BTreeEntryView[K, V] {
+        let Some(value) = self.storage.get(entry.value) else {
+            assert_msg(false, "stale B-tree value slot")
+            return self.project(entry)
+        }
+        return BTreeEntryView[K, V] { key: entry.key, value: value[0] }
+    }
 
     pub fn first(self) -> Option[BTreeEntryView[K, V]] {
         let Some(entry) = self.tree.first() else { return None }
@@ -1753,21 +1845,6 @@ impl[K: Ord, V] BTreeMap[K, V] {
         return Some(self.project(entry))
     }
 
-    pub fn next(mut self) -> Option[BTreeEntryView[K, V]] {
-        let Some(entry) = self.tree.next() else { return None }
-        return Some(self.project(entry))
-    }
-
-    pub fn first_value(self) -> Option[V] {
-        let Some(entry) = self.first() else { return None }
-        return Some(entry.value)
-    }
-
-    pub fn last_value(self) -> Option[V] {
-        let Some(entry) = self.last() else { return None }
-        return Some(entry.value)
-    }
-
     pub fn entries(self) -> Vec[BTreeEntryView[K, V]] {
         let slots = self.tree.entries()
         defer slots.drop()
@@ -1785,41 +1862,12 @@ impl[K: Ord, V] BTreeMap[K, V] {
         return out
     }
 
-    pub fn keys(self) -> Vec[K] {
-        let slots = self.tree.entries()
-        defer slots.drop()
-        let mut out = Vec[K].with_capacity(slots.len())
-        for i in 0..slots.len() { out.push(slots.index_get(i).key) }
-        return out
-    }
-
-    /// Descending-order snapshot of all keys.
-    pub fn rev_keys(self) -> Vec[K] {
-        let slots = self.tree.rev_entries()
-        defer slots.drop()
-        let mut out = Vec[K].with_capacity(slots.len())
-        for i in 0..slots.len() { out.push(slots.index_get(i).key) }
-        return out
-    }
-
     pub fn values(self) -> Vec[V] {
         let slots = self.tree.entries()
         defer slots.drop()
         let mut out = Vec[V].with_capacity(slots.len())
         for i in 0..slots.len() { out.push(self.project(slots.index_get(i)).value) }
         return out
-    }
-
-    @doc(hidden)
-    pub fn version_for_test(self) -> u32 {
-        return self.tree.state.version
-    }
-
-    @doc(hidden)
-    pub fn set_version_for_test(mut self, version: u32) -> void {
-        let mut state = self.tree.state
-        state.version = version
-        self.tree.state = state
     }
 
     pub fn range(self, start: K, end: K) -> Vec[BTreeEntryView[K, V]] {
@@ -1902,6 +1950,15 @@ impl[K: Ord, V] BTreeMap[K, V] {
         map.tree.set_len(count)
         return map
     }
+
+    pub fn iter_get(self, index: i64) -> BTreeEntryView[K, V] {
+        return self.project(self.tree.iter_get(index))
+    }
+
+    pub fn next(mut self) -> Option[BTreeEntryView[K, V]] {
+        let Some(entry) = self.tree.next() else { return None }
+        return Some(self.project(entry))
+    }
 }
 
 impl[K: Ord, V] Drop for BTreeMap[K, V] {
@@ -1911,7 +1968,7 @@ impl[K: Ord, V] Drop for BTreeMap[K, V] {
 }
 
 // Ordered set layered on BTreeMap with deterministic ascending iteration.
-fn btree_merge_union_keys[T: Ord](left: []T, right: []T) -> Vec[T] {
+fn btree_merge_union_keys[T: Ord + Copy](left: []T, right: []T) -> Vec[T] {
     let mut out = Vec[T].with_capacity(left.len() + right.len())
     let mut i = 0
     let mut j = 0
@@ -1945,7 +2002,7 @@ fn btree_merge_union_keys[T: Ord](left: []T, right: []T) -> Vec[T] {
     return out
 }
 
-fn btree_merge_intersection_keys[T: Ord](left: []T, right: []T) -> Vec[T] {
+fn btree_merge_intersection_keys[T: Ord + Copy](left: []T, right: []T) -> Vec[T] {
     let cap = if left.len() < right.len() { left.len() } else { right.len() }
     let mut out = Vec[T].with_capacity(cap)
     let mut i = 0
@@ -1966,7 +2023,7 @@ fn btree_merge_intersection_keys[T: Ord](left: []T, right: []T) -> Vec[T] {
     return out
 }
 
-fn btree_merge_difference_keys[T: Ord](left: []T, right: []T) -> Vec[T] {
+fn btree_merge_difference_keys[T: Ord + Copy](left: []T, right: []T) -> Vec[T] {
     let mut out = Vec[T].with_capacity(left.len())
     let mut i = 0
     let mut j = 0
@@ -2062,6 +2119,27 @@ impl[T: Ord] BTreeSet[T] {
         set.clear_with(on_key)
     }
 
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    pub fn drain(mut self) -> Vec[T] {
+        let mut members = Vec[T].with_capacity(self.len())
+        while let Some(move entry) = self.map.tree.pop_min() {
+            let removed = self.map.storage.remove(entry.value)
+            assert_msg(removed.is_some(), "stale B-tree member slot")
+            members.push(move entry.key)
+        }
+        return move members
+    }
+
+    pub fn key_slot_at(self, index: i64) -> []Option[T] {
+        return self.map.key_slot_at(index)
+    }
+
+    pub fn validate(self) -> bool { return self.map.validate() }
+    pub fn stats(self) -> BTreeStats { return self.map.stats() }
+}
+
+impl[T: Ord + Copy] BTreeSet[T] {
     pub fn first(self) -> Option[T] { return self.map.first_key() }
     pub fn last(self) -> Option[T] { return self.map.last_key() }
     pub fn min(self) -> Option[T] { return self.map.first_key() }
@@ -2098,17 +2176,6 @@ impl[T: Ord] BTreeSet[T] {
     /// Descending-order snapshot of all set members.
     pub fn rev_keys(self) -> Vec[T] {
         return self.map.rev_keys()
-    }
-
-    pub fn next(mut self) -> Option[T] {
-        return match self.map.next() {
-            Some(entry) => Some(entry.key),
-            None => None,
-        }
-    }
-
-    pub fn iter_get(self, index: i64) -> T {
-        return self.map.iter_get(index).key
     }
 
     pub fn range(self, start: T, end: T) -> Vec[T] {
@@ -2175,8 +2242,16 @@ impl[T: Ord] BTreeSet[T] {
         return BTreeSet[T].from_sorted_keys(merged.as_slice())
     }
 
-    pub fn validate(self) -> bool { return self.map.validate() }
-    pub fn stats(self) -> BTreeStats { return self.map.stats() }
+    pub fn iter_get(self, index: i64) -> T {
+        return self.map.iter_get(index).key
+    }
+
+    pub fn next(mut self) -> Option[T] {
+        return match self.map.next() {
+            Some(entry) => Some(entry.key),
+            None => None,
+        }
+    }
 }
 
 impl[T: Ord] Drop for BTreeSet[T] {

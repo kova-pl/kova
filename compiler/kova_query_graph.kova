@@ -34,6 +34,107 @@ pub fn query_source_text(path: String, raw: String) -> Result[String, String] {
 
 // ── QueryDb: In-Memory Red-Green Incremental Compiler Database ────────────────
 
+pub struct BoundaryDefinition {
+    pub file: String,
+    pub line: u32,
+    pub col: u16,
+}
+
+// Imported manager signatures have no session-local spans. Resolve the
+// authorized owner and member against the provider AST, even after eviction.
+fn qdb_manager_declaration(db: QueryDb, operation: String) -> Option[AstSpan] {
+    let pid = db.pkg_by_name.get("std.mem") ?? HIR_NONE
+    if pid == HIR_NONE { return None }
+    for fid in db.pkgs.index_get(hir_i64(pid)).file_ids {
+        let _ = db.query_file_ast(fid)
+        let arena = db.asts.index_get(hir_i64(fid)).arena
+        if arena.root == AST_NONE { continue }
+        let root = arena.node(arena.root)
+        for i in 0..hir_i64(root.data2) {
+            let decl = arena.node(arena.extra_at(root.data1 + hir_u32(i)))
+            if decl.kind == AST_FN_DECL && arena.str_at(decl.data0) == operation { return Some(decl.span) }
+            let mut owner = ""
+            let mut hdr = decl.data1
+            if decl.kind == AST_TRAIT_DECL {
+                owner = arena.str_at(decl.data0)
+            } else if decl.kind == AST_IMPL_DECL {
+                hdr = decl.data0
+                let target = arena.node(arena.extra_at(hdr + 3))
+                if target.kind != AST_TYPE_NAMED { continue }
+                owner = arena.str_at(target.data0)
+            } else { continue }
+            if !starts_with(operation, owner + ".") { continue }
+            let start = arena.extra_at(hdr + 4)
+            for j in 0..hir_i64(arena.extra_at(hdr + 5)) {
+                let method = arena.node(arena.extra_at(start + hir_u32(j)))
+                if method.kind == AST_FN_DECL && owner + "." + arena.str_at(method.data0) == operation {
+                    return Some(method.span)
+                }
+            }
+        }
+    }
+    return None
+}
+
+fn qdb_type_declaration(db: QueryDb, pkg_name: String, type_name: String) -> Option[AstSpan] {
+    let pid = db.pkg_by_name.get(pkg_name) ?? HIR_NONE
+    if pid == HIR_NONE { return None }
+    for fid in db.pkgs.index_get(hir_i64(pid)).file_ids {
+        let _ = db.query_file_ast(fid)
+        let arena = db.asts.index_get(hir_i64(fid)).arena
+        if arena.root == AST_NONE { continue }
+        let root = arena.node(arena.root)
+        for i in 0..hir_i64(root.data2) {
+            let decl = arena.node(arena.extra_at(root.data1 + hir_u32(i)))
+            if (decl.kind == AST_STRUCT_DECL || decl.kind == AST_ENUM_DECL || decl.kind == AST_TYPE_ALIAS) &&
+               arena.str_at(decl.data0) == type_name {
+                return Some(decl.span)
+            }
+        }
+    }
+    return None
+}
+
+pub fn qdb_boundary_definition(db: QueryDb, hir: TypedHir, d: HirDiag) -> BoundaryDefinition {
+    let definition = if d.code == "E0223" && d.definition.is_none() {
+        qdb_manager_declaration(db, d.operation)
+    } else { d.definition }
+    if let Some(at) = definition {
+        let idx = builtin.to[i64](at.file_id)
+        if idx < db.files.len() && at.line != 0 {
+            return BoundaryDefinition { file: db.files.index_get(idx).path, line: at.line, col: at.col }
+        }
+    }
+    if d.construction_type != HIR_NONE {
+        let td = hir.types.index_get(hir_i64(d.construction_type))
+        let mut td_span = td.span
+        if td.is_imported || td_span.line == 0 {
+            if let Some(at) = qdb_type_declaration(db, hir.pool.sym_text(td.pkg_sym), hir.pool.sym_text(td.name_sym)) {
+                td_span = at
+            }
+        }
+        let td_fid = builtin.to[i64](td_span.file_id)
+        let td_file = if td_fid < db.files.len() { db.files.index_get(td_fid).path } else { "" }
+        // Both resident and disk-hydrated providers expose the same coordinates.
+        if d.reason == "missing_field" {
+            for provider in db.pkg_exports {
+                if !provider.has_exports || provider.exports.pkg_name != hir.pool.sym_text(td.pkg_sym) { continue }
+                for decl in provider.exports.types {
+                    if decl.name != hir.pool.sym_text(td.name_sym) { continue }
+                    for k in 0..hir_i64(decl.field_len) {
+                        let field = provider.exports.fields.index_get(hir_i64(decl.field_start) + k)
+                        if field.is_pub && field.name == d.operation && field.origin_line != 0 {
+                            return BoundaryDefinition { file: td_file, line: field.origin_line, col: field.origin_col }
+                        }
+                    }
+                }
+            }
+        }
+        return BoundaryDefinition { file: td_file, line: td_span.line, col: td_span.col }
+    }
+    return BoundaryDefinition { file: "", line: 0, col: 0 }
+}
+
 fn qdb_vec_contains_u32(v: DomainVec[u32], needle: u32) -> bool {
     let mut i: i64 = 0
     while i < v.len() {
@@ -209,7 +310,7 @@ fn qdb_compute_pkg_identity(db: QueryDb, file_ids: DomainVec[u32]) -> (DeclIndex
                 bodies.items.push(BodyHashEntry {
                     fn_name: file.path + "::" + body.fn_name,
                     decl_index: qdb_u32(bodies.items.len()),
-                    digest: body.digest,
+                    digest: body.digest
                 })
                 bi += 1
             }
@@ -335,7 +436,7 @@ impl QueryDb {
             pkg_exports: DomainVec[PkgExportsEntry].with_capacity(16),
             pkg_hirs: DomainVec[PkgHirEntry].with_capacity(16),
             pkg_artifacts: DomainVec[PkgArtifactEntry].with_capacity(16),
-            pkg_visiting: DomainVec[bool].with_capacity(16),
+            pkg_visiting: DomainVec[bool].with_capacity(16)
         }
     }
 
@@ -512,6 +613,7 @@ impl QueryDb {
         let source_id = scan_source_identity_with_digest(content, query_blake3_prefix(content, b3))
         self.files.push(FileTextEntry {
             published_dependencies: "", published_instance: "", resolved_imports: "", resolved_package: "",
+            verified_source: false,
             file_id: fid,
             path: path,
             content: content,
@@ -534,7 +636,7 @@ impl QueryDb {
             file_id: fid,
             has_arena: false,
             arena: AstArena.new(builtin.truncate[u16](qdb_i64(fid))),
-            meta: QueryMeta.empty(),
+            meta: QueryMeta.empty()
         })
         self.ast_pin_counts.push(0)
 
@@ -754,7 +856,7 @@ impl QueryDb {
             file_ids: fcopy,
             file_order_changed: false,
             dep_pkg_ids: dcopy,
-            rdep_pkg_ids: DomainVec[u32].new(),
+            rdep_pkg_ids: DomainVec[u32].new()
         })
         self.pkg_decl_indexes.push(DeclIndex { digest: 0, source_digest: 0 })
         self.pkg_body_hashes.push(BodyHashMap.empty())
@@ -764,14 +866,14 @@ impl QueryDb {
             pkg_id: pid,
             has_exports: false,
             exports: PkgExports.empty(),
-            meta: QueryMeta.empty(),
+            meta: QueryMeta.empty()
         })
         self.pkg_hirs.push(PkgHirEntry {
             pkg_id: pid,
             has_hir: false,
             hir: TypedHir.new(""),
             error_count: 0,
-            meta: QueryMeta.empty(),
+            meta: QueryMeta.empty()
         })
         self.pkg_artifacts.push(PkgArtifactEntry {
             pkg_id: pid,
@@ -779,7 +881,7 @@ impl QueryDb {
             cbpir_bytes: DomainBytes.new(),
             cbpir_digest: 0,
             cgu_handles: DomainVec[CguObjectHandle].new(),
-            meta: QueryMeta.empty(),
+            meta: QueryMeta.empty()
         })
         self.pkg_visiting.push(false)
         let mut has_forward_rdep = false
@@ -1084,13 +1186,14 @@ impl QueryDb {
         }
 
         // RED: re-parse file via `kova_syntax.parse_source`
-        let arena = query_parse_bound(ft.content, ft.path, builtin.truncate[u16](idx), ft.resolved_package, ft.resolved_imports)
+        let mut arena = query_parse_bound(ft.content, ft.path, builtin.truncate[u16](idx), ft.resolved_package, ft.resolved_imports)
+        arena.verified_source = ft.verified_source
         let new_digest = query_compute_ast_digest(arena)
         let approx = arena.nodes.len() * 24 + arena.extra.len() * 4 + arena.strings.len() * 32 + 256
         let deps = DomainVec[QueryDep].with_capacity(1)
         deps.push(QueryDep {
             key: DepKey { kind: QK_FILE_TEXT, id: file_id },
-            digest: ft.content_hash,
+            digest: ft.content_hash
         })
 
         let changed = new_digest != entry.meta.value_digest
@@ -1104,7 +1207,7 @@ impl QueryDb {
             value_digest: new_digest,
             deps: deps,
             last_access: self.next_access_tick(),
-            approx_bytes: approx,
+            approx_bytes: approx
         }
         let mut am = self.asts
         am.index_set(idx, entry)
@@ -1346,7 +1449,7 @@ impl QueryDb {
             value_digest: new_exp_digest,
             deps: query_clone_deps(deps),
             last_access: self.next_access_tick(),
-            approx_bytes: 512 + exp_clone.funcs.len() * 64 + exp_clone.types.len() * 64,
+            approx_bytes: 512 + exp_clone.funcs.len() * 64 + exp_clone.types.len() * 64
         }
         let mut em = self.pkg_exports
         em.index_set(idx, ee)
@@ -1366,7 +1469,7 @@ impl QueryDb {
             value_digest: hir_digest,
             deps: deps,
             last_access: self.next_access_tick(),
-            approx_bytes: approx_hir,
+            approx_bytes: approx_hir
         }
         let mut hm = self.pkg_hirs
         hm.index_set(idx, he)
@@ -1417,10 +1520,12 @@ impl QueryDb {
             let fid = rec.file_ids.index_get(fi)
             let ad = self.query_file_ast(fid)
             ast_digests.push(ad)
-            asts.push(self.asts.index_get(qdb_i64(fid)).arena)
+            let mut source_ast = self.asts.index_get(qdb_i64(fid)).arena
+            source_ast.verified_source = self.files.index_get(qdb_i64(fid)).verified_source
+            asts.push(source_ast)
             deps.push(QueryDep {
                 key: DepKey { kind: QK_FILE_TEXT, id: fid },
-                digest: self.files.index_get(qdb_i64(fid)).content_hash,
+                digest: self.files.index_get(qdb_i64(fid)).content_hash
             })
             fi += 1
         }
@@ -1432,7 +1537,7 @@ impl QueryDb {
             if dep_entry.has_exports {
                 deps.push(QueryDep {
                     key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
-                    digest: dep_entry.meta.value_digest,
+                    digest: dep_entry.meta.value_digest
                 })
             }
             ui += 1
@@ -1610,9 +1715,12 @@ impl QueryDb {
             let ae = self.asts.index_get(fidx)
             if ae.has_arena &&
                (ae.meta.verified_at == rev || (ae.meta.deps.len() > 0 && self.verify_deps_green(ae.meta.deps))) {
-                u_asts.push(ae.arena)
+                let mut cached = ae.arena
+                cached.verified_source = ft.verified_source
+                u_asts.push(cached)
             } else {
-                let a = query_parse_bound(ft.content, ft.path, builtin.truncate[u16](fidx), ft.resolved_package, ft.resolved_imports)
+                let mut a = query_parse_bound(ft.content, ft.path, builtin.truncate[u16](fidx), ft.resolved_package, ft.resolved_imports)
+                a.verified_source = ft.verified_source
                 u_asts.push(a)
                 owned_asts.push(a)
             }
@@ -1713,7 +1821,7 @@ impl QueryDb {
             value_digest: cdigest,
             deps: deps,
             last_access: self.next_access_tick(),
-            approx_bytes: approx,
+            approx_bytes: approx
         }
         let mut am = self.pkg_artifacts
         am.index_set(idx, ae)
@@ -1735,7 +1843,7 @@ impl QueryDb {
         let deps = DomainVec[QueryDep].with_capacity(1)
         deps.push(QueryDep {
             key: DepKey { kind: QK_FILE_TEXT, id: file_id },
-            digest: ft.content_hash,
+            digest: ft.content_hash
         })
         if entry.has_arena { entry.arena.destroy() }
         entry.meta.destroy()
@@ -1747,7 +1855,7 @@ impl QueryDb {
             value_digest: ast_digest,
             deps: deps,
             last_access: self.next_access_tick(),
-            approx_bytes: approx,
+            approx_bytes: approx
         }
         let mut am = self.asts
         am.index_set(idx, entry)
@@ -1802,7 +1910,7 @@ impl QueryDb {
             value_digest: exports.exports_digest,
             deps: query_clone_deps(deps),
             last_access: tick,
-            approx_bytes: 512 + exports.funcs.len() * 64 + exports.types.len() * 64,
+            approx_bytes: 512 + exports.funcs.len() * 64 + exports.types.len() * 64
         }
         let mut em = self.pkg_exports
         em.index_set(idx, ee)
@@ -1824,7 +1932,7 @@ impl QueryDb {
             value_digest: hir_digest,
             deps: query_clone_deps(deps),
             last_access: tick,
-            approx_bytes: approx_hir,
+            approx_bytes: approx_hir
         }
         let mut hm = self.pkg_hirs
         hm.index_set(idx, he)
@@ -1848,7 +1956,7 @@ impl QueryDb {
                 value_digest: cbpir_digest,
                 deps: deps,
                 last_access: tick,
-                approx_bytes: approx_art,
+                approx_bytes: approx_art
             }
             let mut am = self.pkg_artifacts
             am.index_set(idx, ae)
@@ -1884,7 +1992,7 @@ impl QueryDb {
                             let fid = rec.file_ids.index_get(fi)
                             rebuilt.push(QueryDep {
                                 key: DepKey { kind: QK_FILE_TEXT, id: fid },
-                                digest: self.files.index_get(qdb_i64(fid)).content_hash,
+                                digest: self.files.index_get(qdb_i64(fid)).content_hash
                             })
                             fi += 1
                         }
@@ -1893,7 +2001,7 @@ impl QueryDb {
                             let dep_id = upstream.index_get(ui)
                             rebuilt.push(QueryDep {
                                 key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
-                                digest: self.pkg_exports.index_get(qdb_i64(dep_id)).meta.value_digest,
+                                digest: self.pkg_exports.index_get(qdb_i64(dep_id)).meta.value_digest
                             })
                             ui += 1
                         }
@@ -1917,7 +2025,7 @@ impl QueryDb {
             value_digest: exports.exports_digest,
             deps: query_clone_deps(norm_deps),
             last_access: tick,
-            approx_bytes: 512 + exports.funcs.len() * 64 + exports.types.len() * 64,
+            approx_bytes: 512 + exports.funcs.len() * 64 + exports.types.len() * 64
         }
         let mut em = self.pkg_exports
         em.index_set(idx, ee)
@@ -1934,7 +2042,7 @@ impl QueryDb {
             value_digest: hir_digest,
             deps: query_clone_deps(norm_deps),
             last_access: tick,
-            approx_bytes: 0,
+            approx_bytes: 0
         }
         let mut hm = self.pkg_hirs
         hm.index_set(idx, he)
@@ -1954,7 +2062,7 @@ impl QueryDb {
             value_digest: cbpir_digest,
             deps: norm_deps,
             last_access: tick,
-            approx_bytes: cbpir_bytes.len() + cgus.len() * 48 + 256,
+            approx_bytes: cbpir_bytes.len() + cgus.len() * 48 + 256
         }
         let mut am = self.pkg_artifacts
         am.index_set(idx, ae)

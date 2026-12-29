@@ -391,7 +391,7 @@ CROSS_PKG_CASES = {
         'let inv = Invoice { total: 60 }',
         1,
         'E0202',
-        'missing field discount',
+        'missing private field',
     ),
     'private_explicit_init': (
         'let inv = Invoice { total: 60, discount: 4 }',
@@ -409,7 +409,7 @@ CROSS_PKG_CASES = {
         'let base = make_invoice(50)\n    let inv = Invoice { total: 60, ..base }',
         1,
         'E0212',
-        'private field `discount`',
+        'with a private field',
     ),
     'private_default_explicit_init': (
         'let d = WithDefault { open_val: 1, hidden_flag: 9 }',
@@ -519,9 +519,9 @@ def main():
         for name, (definition, body, code, message) in SINGLE_REJECT_CASES.items():
             source.write_text(
                 f'package app\n{definition}\nfn main() {{\n    {body}\n}}\n',
-                encoding='utf-8',
+                encoding="utf-8",
             )
-            result = subprocess.run([compiler, 'check', source], capture_output=True, text=True, env=env)
+            result = subprocess.run([compiler, 'check', source], capture_output=True, text=True, env=env, encoding="utf-8")
             output = result.stdout + result.stderr
             assert result.returncode != 0 and code in output and message in output, (
                 name, result.returncode, code, message, output
@@ -531,13 +531,13 @@ def main():
     for name, (body, expected_rc, code, message) in CROSS_PKG_CASES.items():
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / 'mod.kova').write_text('Mod { name: "app", version: "0.1.0" }\n', encoding='utf-8')
-            (root / 'lib.kova').write_text(CROSS_PKG_LIB, encoding='utf-8')
+            (root / 'mod.kova').write_text('Mod { name: "app", version: "0.1.0" }\n', encoding="utf-8")
+            (root / 'lib.kova').write_text(CROSS_PKG_LIB, encoding="utf-8")
             (root / 'main.kova').write_text(
                 f'package app\nimport lib\nfn main() {{\n    {body}\n}}\n',
-                encoding='utf-8',
+                encoding="utf-8",
             )
-            result = subprocess.run([compiler, 'check', '.'], cwd=root, capture_output=True, text=True, env=env)
+            result = subprocess.run([compiler, 'check', '.'], cwd=root, capture_output=True, text=True, env=env, encoding="utf-8")
             output = result.stdout + result.stderr
             assert result.returncode == expected_rc, (name, result.returncode, expected_rc, output)
             if code:
@@ -546,8 +546,8 @@ def main():
 
     with tempfile.TemporaryDirectory() as folder:
         runtime_src = Path(folder) / 'runtime_accept.kova'
-        runtime_src.write_text(RUNTIME_ACCEPT_SOURCE, encoding='utf-8')
-        result = subprocess.run([compiler, 'run', runtime_src], capture_output=True, text=True, env=env)
+        runtime_src.write_text(RUNTIME_ACCEPT_SOURCE, encoding="utf-8")
+        result = subprocess.run([compiler, 'run', runtime_src], capture_output=True, text=True, env=env, encoding="utf-8")
         assert result.returncode == 0 and result.stdout.strip() == 'kov2066_runtime_ok', (
             'runtime_accept', result.returncode, result.stdout, result.stderr
         )
@@ -555,7 +555,7 @@ def main():
 
     result = subprocess.run(
         [compiler, 'run', Path(__file__).with_name('kov2066.kova')],
-        capture_output=True, text=True, env=env,
+        capture_output=True, text=True, env=env, encoding="utf-8",
     )
     assert result.returncode == 0 and result.stdout.strip() == '27', (
         'kov2066.kova', result.returncode, result.stdout, result.stderr

@@ -100,7 +100,7 @@ impl Completion {
         }
         return Some(Completion {
             handle: OpaqueHandle[CompletionTag].from_raw(handle),
-            owned: false,
+            owned: false
         })
     }
 
@@ -235,7 +235,7 @@ impl[T] Mutex[T] {
         errdefer gate.destroy()
         return Mutex[T] {
             gate: gate,
-            cell: LockSlot[T].new(move initial),
+            cell: LockSlot[T].new(move initial)
         }
     }
 
@@ -268,12 +268,14 @@ impl[T] Mutex[T] {
 
     // May wait for the gate. Borrows the payload exclusively for f without
     // allocating or copying it. Unlocks on every exit.
+    @callback_send(f)
     pub fn with_lock[R](self, f: fn(mut T) -> R) -> R {
         let guard = self.lock()
         defer guard.drop()
         return guard.with_lock[R](f)
     }
 
+    @callback_send(f)
     pub fn update(self, f: fn(T) -> T) -> T {
         let guard = self.lock()
         defer guard.drop()
@@ -345,7 +347,7 @@ impl WaitGroup {
         return WaitGroup {
             gate: CoMutex.create(),
             count_cell: LockSlot[i64].new(0),
-            finished: Completion.create(),
+            finished: Completion.create()
         }
     }
 
@@ -488,6 +490,7 @@ impl[T] OnceLock[T] {
     /// Borrow an initialized payload, including unique values, via the
     /// lock-free Acquire fast path once initialized (acquiring the gate only
     /// on first initialization). Neither callback may reenter the same lock.
+    @callback_send(init, visit)
     pub fn with_or_init[R](self, init: fn() -> T, visit: fn(T) -> R) -> R {
         let slot = self.state.slot
         if self.is_ready() {
@@ -507,7 +510,10 @@ impl[T] OnceLock[T] {
             return visit(value)
         })
     }
+}
 
+impl[T: Copy] OnceLock[T] {
+    @callback_send(init)
     pub fn get_or_init(self, init: fn() -> T) -> T {
         let slot = self.state.slot
         if self.is_ready() {
@@ -522,6 +528,7 @@ impl[T] OnceLock[T] {
         return value
     }
 
+    @callback_send(init)
     pub fn get_or_try_init[E](self, init: fn() -> Result[T, E]) -> Result[T, E] {
         let slot = self.state.slot
         if self.is_ready() {
@@ -543,10 +550,11 @@ impl[T] OnceLock[T] {
 @unique
 pub struct LazyLock[T] {
     once: OnceLock[T],
-    init: fn() -> T,
+    init: send fn() -> T,
 }
 
 impl[T] LazyLock[T] {
+    @callback_send(init)
     pub fn new(init: fn() -> T) -> LazyLock[T] {
         return LazyLock[T] { once: OnceLock[T].new(), init: init }
     }
@@ -556,13 +564,17 @@ impl[T] LazyLock[T] {
     }
 
     pub fn get(self) -> Option[T] { return self.once.get() }
-    pub fn force(self) -> T { return self.once.get_or_init(self.init) }
 
+    @callback_send(visit)
     pub fn with_value[R](self, visit: fn(T) -> R) -> R {
         return self.once.with_or_init[R](self.init, visit)
     }
 
     pub fn destroy(move self) { self.drop() }
+}
+
+impl[T: Copy] LazyLock[T] {
+    pub fn force(self) -> T { return self.once.get_or_init(self.init) }
 }
 
 impl[T] Drop for LazyLock[T] {
@@ -621,7 +633,7 @@ impl Barrier {
         let inside = Mutex[i64].new(0)
         errdefer inside.destroy()
         return Barrier { refs: LockRefs.new(), state: BarrierState {
-            parties: parties, admission: admission, ready: ready, inside: inside,
+            parties: parties, admission: admission, ready: ready, inside: inside
         } }
     }
 

@@ -9,6 +9,7 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_pattern
+import kova_hir_manager
 import stage1.abi_flags.{
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
 }
@@ -188,7 +189,7 @@ impl FnCheckState {
             local_id: local_id,
             depth: self.scope_depth,
             closure_level: self.closure_level,
-            island_depth: self.island_activation_depth,
+            island_depth: self.island_activation_depth
         })
     }
 
@@ -283,7 +284,7 @@ impl FnCheckState {
             env_type_id: loc.type_id,
             place_start: 0,
             place_len: 0,
-            span: loc.span,
+            span: loc.span
         })
         let mut fs = self.closure_frames
         fs.index_set(top_idx, frame)
@@ -535,24 +536,35 @@ pub fn hir_type_contains_scoped_fn(hir: TypedHir, tid: TypeId, depth: i64) -> bo
 }
 
 pub fn hir_type_contains_callable(hir: TypedHir, scoped_only: bool, tid: TypeId, depth: i64) -> bool {
+    return contains_callable_inner(hir, scoped_only, false, tid, depth)
+}
+
+// Type erasure can hide an environment inside a nested container. This
+// predicate is for loan tracking only, never for granting call permissions.
+pub fn hir_type_can_hide_callback(hir: TypedHir, tid: TypeId) -> bool {
+    return contains_callable_inner(hir, false, true, tid, 0)
+}
+
+fn contains_callable_inner(hir: TypedHir, scoped_only: bool, include_dyn: bool, tid: TypeId, depth: i64) -> bool {
     if depth > 12 || tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
+    if include_dyn && r.kind == HIR_TY_DYN { return true }
     if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
         return !scoped_only || (r.tag_bits & HIR_FN_KIND_SCOPED) != 0
     }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_SLICE ||
        r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT ||
        r.kind == HIR_TY_REF || r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir_type_contains_callable(hir, scoped_only, r.first, depth + 1)
+        return contains_callable_inner(hir, scoped_only, include_dyn, r.first, depth + 1)
     }
     if r.kind == HIR_TY_RES {
-        return hir_type_contains_callable(hir, scoped_only, r.first, depth + 1) ||
-               hir_type_contains_callable(hir, scoped_only, r.second, depth + 1)
+        return contains_callable_inner(hir, scoped_only, include_dyn, r.first, depth + 1) ||
+               contains_callable_inner(hir, scoped_only, include_dyn, r.second, depth + 1)
     }
     if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
         let mut ti: i64 = 0
         while ti < hir_i64(r.extra_len) {
-            if hir_type_contains_callable(hir, scoped_only, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
+            if contains_callable_inner(hir, scoped_only, include_dyn, hir.pool.extra_at(r.extra_start + hir_u32(ti)), depth + 1) {
                 return true
             }
             ti += 1
@@ -562,7 +574,7 @@ pub fn hir_type_contains_callable(hir: TypedHir, scoped_only: bool, tid: TypeId,
     if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
         let mut gi: i64 = 0
         while gi < hir_i64(r.extra_len) {
-            if hir_type_contains_callable(hir, scoped_only, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
+            if contains_callable_inner(hir, scoped_only, include_dyn, hir.pool.extra_at(r.extra_start + hir_u32(gi)), depth + 1) {
                 return true
             }
             gi += 1
@@ -575,7 +587,7 @@ pub fn hir_type_contains_callable(hir: TypedHir, scoped_only: bool, tid: TypeId,
                 while fi < hir_i64(td.field_len) {
                     let fidx = hir_i64(td.field_start) + fi
                     if fidx >= hir.fields.len() { break }
-                    if hir_type_contains_callable(hir, scoped_only, hir.fields.index_get(fidx).type_id, depth + 1) {
+                    if contains_callable_inner(hir, scoped_only, include_dyn, hir.fields.index_get(fidx).type_id, depth + 1) {
                         return true
                     }
                     fi += 1
@@ -590,7 +602,7 @@ pub fn hir_type_contains_callable(hir: TypedHir, scoped_only: bool, tid: TypeId,
                     while pi < hir_i64(vd.payload_len) {
                         let pidx = hir_i64(vd.payload_start) + pi
                         if pidx >= hir.extra_u32.len() { break }
-                        if hir_type_contains_callable(hir, scoped_only, hir.extra_u32.index_get(pidx), depth + 1) {
+                        if contains_callable_inner(hir, scoped_only, include_dyn, hir.extra_u32.index_get(pidx), depth + 1) {
                             return true
                         }
                         pi += 1
@@ -690,6 +702,14 @@ fn contains_storage_kind(hir: TypedHir, callbacks: bool, tid: TypeId, depth: i64
         }
     }
     return false
+}
+
+// Check before a constructor replaces its payload type with the expected
+// type. Ordinary call arguments may still borrow a callback for one call.
+pub fn hir_check_storage_scope(hir: TypedHir, dst: TypeId, src: TypeId, span: AstSpan) {
+    if hir.pool.recovers_callable_scope(dst, src) {
+        hir.diags.error("E0933", span, "cannot recover a scoped contract from an erased callback")
+    }
 }
 
 pub fn hir_check_scoped_fn_escape(hir: TypedHir, expr_id: ExprId, span: AstSpan, context_msg: String) -> void {
@@ -841,7 +861,7 @@ pub fn check_field_proj_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStre
         has_unique_leaf: hir.pool.is_unique(leaf_tid),
         all_hops_visible: all_vis,
         is_cross_pkg_root: is_cross_pkg,
-        span: node.span,
+        span: node.span
     })
     let eid = hir.alloc_expr(HIR_EXPR_FIELD_PROJ, HIR_EFLAG_NONE, proj_tid, node.span, proj_id, root_tid, leaf_tid, 0)
     return (eid, st)
@@ -926,7 +946,7 @@ pub fn hir_record_extern_cb_ref(hir: TypedHir, fn_id: DefId, callee_sym: SymId, 
     hir.extern_cb_refs.push(HirExternCallbackRef {
         fn_id: fn_id,
         callee_name_sym: callee_sym,
-        span: span,
+        span: span
     })
 }
 
@@ -1096,7 +1116,7 @@ pub fn check_field_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenSt
             has_unique_leaf: hir.pool.is_unique(p2_row.second),
             all_hops_visible: vis,
             is_cross_pkg_root: xpkg,
-            span: node.span,
+            span: node.span
         })
         merged_hops.destroy()
         let eid = hir.alloc_expr(HIR_EXPR_FIELD_COMPOSE, HIR_EFLAG_NONE, comp_tid, node.span, new_pid, recv_e, p2_e, 0)
@@ -1126,6 +1146,7 @@ pub fn check_field_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenSt
             st2 = st3
         }
         if str_eq(mname, "set") && arg1_e != HIR_NONE {
+            hir_check_storage_scope(hir, rrow.second, hir.exprs.index_get(hir_i64(arg1_e)).type_id, node.span)
             hir_check_scoped_fn_escape(hir, arg1_e, node.span, "stored via `Field.set`")
         }
         let mut has_inv = false
@@ -1348,7 +1369,7 @@ pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[H
         while i < hir_i64(proj.hop_len) {
             steps_out.push(HirPlaceStep {
                 kind: PROJ_FIELD, sym_or_local: hir.extra_u32.index_get(hir_i64(proj.hop_start) + i),
-                const_idx: 0, has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                const_idx: 0, has_start: false, start_idx: 0, has_end: false, end_idx: 0
             })
             i += 1
         }
@@ -1359,7 +1380,7 @@ pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[H
         if root == HIR_NONE { return HIR_NONE }
         steps_out.push(HirPlaceStep {
             kind: PROJ_FIELD, sym_or_local: e.data1, const_idx: 0,
-            has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+            has_start: false, start_idx: 0, has_end: false, end_idx: 0
         })
         return root
     }
@@ -1389,33 +1410,33 @@ pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[H
             }
             steps_out.push(HirPlaceStep {
                 kind: PROJ_SUBSLICE, sym_or_local: expr_id, const_idx: 0,
-                has_start: has_s, start_idx: s_val, has_end: has_e, end_idx: e_val,
+                has_start: has_s, start_idx: s_val, has_end: has_e, end_idx: e_val
             })
         } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
             let (is_const, cval) = extract_const_int_expr(hir, e.data1)
             if is_const {
                 steps_out.push(HirPlaceStep {
                     kind: PROJ_INDEX_CONST, sym_or_local: HIR_NONE, const_idx: cval,
-                    has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                    has_start: false, start_idx: 0, has_end: false, end_idx: 0
                 })
             } else {
                 let idx_e = hir.exprs.index_get(hir_i64(e.data1))
                 if idx_e.kind == HIR_EXPR_LOCAL {
                     steps_out.push(HirPlaceStep {
                         kind: PROJ_INDEX_LOCAL, sym_or_local: idx_e.data0, const_idx: 0,
-                        has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                        has_start: false, start_idx: 0, has_end: false, end_idx: 0
                     })
                 } else {
                     steps_out.push(HirPlaceStep {
                         kind: PROJ_INDEX_DYNAMIC, sym_or_local: e.data1, const_idx: 0,
-                        has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                        has_start: false, start_idx: 0, has_end: false, end_idx: 0
                     })
                 }
             }
         } else {
             steps_out.push(HirPlaceStep {
                 kind: PROJ_INDEX_DYNAMIC, sym_or_local: HIR_NONE, const_idx: 0,
-                has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+                has_start: false, start_idx: 0, has_end: false, end_idx: 0
             })
         }
         return root
@@ -1425,7 +1446,7 @@ pub fn extract_place_path(hir: TypedHir, expr_id: ExprId, steps_out: DomainVec[H
         if root == HIR_NONE { return HIR_NONE }
         steps_out.push(HirPlaceStep {
             kind: PROJ_DEREF, sym_or_local: HIR_NONE, const_idx: 0,
-            has_start: false, start_idx: 0, has_end: false, end_idx: 0,
+            has_start: false, start_idx: 0, has_end: false, end_idx: 0
         })
         return root
     }
@@ -1507,7 +1528,7 @@ fn capture_root_use(hir: TypedHir, frame: ClosureCaptureFrame, lid: LocalId, use
     if lid == HIR_NONE || hir_i64(lid) >= hir.locals.len() { return }
     collect_capture_use(hir, frame, HirCapturePlace {
         local_id: lid, type_id: hir.locals.index_get(hir_i64(lid)).type_id,
-        step_start: 0, step_len: 0, uses: uses, mode: HIR_CAPTURE_READ, imprecise: false, span: span,
+        step_start: 0, step_len: 0, uses: uses, mode: HIR_CAPTURE_READ, imprecise: false, span: span
     })
 }
 
@@ -1563,7 +1584,7 @@ fn capture_access_with_mode(hir: TypedHir, frame: ClosureCaptureFrame, eid: Expr
             local_id: lid, type_id: e.type_id, step_start: hir_u32(start),
             step_len: hir_u32(hir.capture_steps.len() - start),
             uses: uses,
-            mode: HIR_CAPTURE_READ, imprecise: uncertain, span: e.span,
+            mode: HIR_CAPTURE_READ, imprecise: uncertain, span: e.span
         })
         return true
     }
@@ -1607,7 +1628,7 @@ fn finalize_capture_authorization(hir: TypedHir, mut frame: ClosureCaptureFrame)
             hir.capture_places.push(HirCapturePlace {
                 local_id: c.local_id, type_id: c.type_id, step_start: 0, step_len: 0,
                 uses: HIR_CAPTURE_USE_READ, mode: if c.by_move { HIR_CAPTURE_MOVE } else { HIR_CAPTURE_READ },
-                imprecise: true, span: c.span,
+                imprecise: true, span: c.span
             })
             c.place_len = 1
         }
@@ -2171,10 +2192,26 @@ fn hir_type_param_has_marker_bound(hir: TypedHir, fn_id: DefId, param_idx: u32, 
     return false
 }
 
+// A shared function pointer initialized directly from a named function
+// has no environment, even when its declared signature omits Send.
+fn immutable_function_reference(hir: TypedHir, cap: HirCapture) -> bool {
+    if cap.local_id == HIR_NONE || hir.pool.type_row(cap.type_id).kind != HIR_TY_FNPTR { return false }
+    let local = hir.locals.index_get(hir_i64(cap.local_id))
+    if local.is_param || local.is_mut { return false }
+    for i in 0..hir.stmts.len() {
+        let stmt = hir.stmts.index_get(i)
+        if stmt.kind == HIR_STMT_LET && stmt.data2 == cap.local_id && stmt.data1 != HIR_NONE {
+            return hir.exprs.index_get(hir_i64(stmt.data1)).kind == HIR_EXPR_FN_REF
+        }
+    }
+    return false
+}
+
 pub fn hir_type_satisfies_marker_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId, need_sync: bool, depth: i64) -> bool {
     if depth > 12 || tid == HIR_NONE { return false }
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        if need_sync && (r.tag_bits & HIR_FN_KIND_MUT_FN) != 0 { return false }
         if need_sync { return (r.tag_bits & (HIR_FN_KIND_SYNC | HIR_FN_KIND_EXTERN_C)) != 0 }
         return (r.tag_bits & (HIR_FN_KIND_SEND | HIR_FN_KIND_EXTERN_C)) != 0
     }
@@ -2320,7 +2357,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         is_impure: false,
         does_alloc: false,
         captures_effects_of_cb: false,
-        inferred_ret_type: HIR_NONE,
+        inferred_ret_type: HIR_NONE
     })
 
     let param_tys = DomainVec[u32].with_capacity(p_len)
@@ -2374,7 +2411,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             closure_id: HIR_NONE,
             field_proj_id: HIR_NONE,
             loan_owner_local: HIR_NONE,
-            span: pn.span,
+            span: pn.span
         })
         if st.in_ghost { hir.mark_ghost_local(lid) }
         st.bind_local(pname, lid)
@@ -2485,8 +2522,6 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     let mut env_copy = true
     let mut is_send = cap_mode != HIR_CAP_BORROW_MUT
     let mut is_sync = cap_mode != HIR_CAP_BORROW_MUT
-    let mut cb_send = is_send
-    let mut cb_sync = is_sync
     let mut captures_scoped = false
     let mut ci: i64 = 0
     while ci < frame.captures.len() {
@@ -2505,8 +2540,15 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         cs.index_set(ci, c)
         if capture_blocks_copy(c) { env_copy = false }
         if c.by_move && c.is_unique { has_owned_unique = true }
-        if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, false, 0) { is_send = false; cb_send = false }
-        if !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, true, 0) { is_sync = false; cb_sync = false }
+        // Moving an owned slot requires Send. Crossing with a shared
+        // address also requires Sync on the referent.
+        let bare_fn = immutable_function_reference(hir, c)
+        let field_sync = bare_fn || hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, true, 0)
+        if !field_sync { is_sync = false }
+        if (!bare_fn && !hir_type_satisfies_marker_in_fn(hir, st1.fn_def_id, c.type_id, false, 0)) ||
+           (!c.by_move && !field_sync) {
+            is_send = false
+        }
         if hir_type_contains_scoped_fn(hir, c.type_id, 0) { captures_scoped = true }
         if st1.closure_level > 0 && c.local_id != HIR_NONE && hir_i64(c.local_id) < hir.locals.len() {
             if !c.by_move && is_linear && hir.locals.index_get(hir_i64(c.local_id)).is_param {
@@ -2527,12 +2569,11 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     } else {
         HIR_INVOKE_SHARED
     }
-    // Exclusive `mut fn` requires unique/non-aliased invocation -> ThreadBound (!Send, !Sync)
+    // Exclusive invocation forbids sharing. Only an owned environment
+    // (or an empty one) can transfer its exclusive access.
     if invoke_mode == HIR_INVOKE_EXCLUSIVE {
-        is_send = false
         is_sync = false
-        cb_send = false
-        cb_sync = false
+        if !frame.is_move && frame.captures.len() > 0 { is_send = false }
     }
     let suspend_mode: u8 = if frame.may_suspend { HIR_SUSP_MAY } else { HIR_SUSP_NEVER }
     let xfer_mode: u8 = if is_send { HIR_XFER_SEND } else { HIR_XFER_THREAD_BOUND }
@@ -2547,15 +2588,15 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     // Whole-call-graph 5D effect lattice (`kova_hir_effects.kova`) enforces direct & transitive
     // `@no_io` (E0238) and `@no_panic` (E0239) on closures with full call-chain diagnostics.
     fn_kind = fn_kind | HIR_FN_KIND_NO_IO | HIR_FN_KIND_NO_PANIC
-    if cb_send { fn_kind = fn_kind | HIR_FN_KIND_SEND }
-    if cb_sync { fn_kind = fn_kind | HIR_FN_KIND_SYNC }
+    if is_send { fn_kind = fn_kind | HIR_FN_KIND_SEND }
+    if is_sync { fn_kind = fn_kind | HIR_FN_KIND_SYNC }
     if captures_scoped { fn_kind = fn_kind | HIR_FN_KIND_SCOPED }
 
     // Synthesize environment struct `$closure_env_N` in HirInternPool & hir.types
     let closure_id = hir_u32(hir.closures.len())
     let env_name = "$closure_env_" + hir_fmt_u32(closure_id)
     let env_def_id = hir_u32(hir.types.len())
-    let env_f_start = hir_u32(hir.fields.len())
+    let env_f_start = hir.begin_closure_environment(node.span)
     let cap_start = hir_u32(hir.captures.len())
     let mut env_sema: u32 = HIR_TSEMA_PRIVATE_CLOSED
     if is_send { env_sema = env_sema | HIR_TSEMA_SEND } else { env_sema = env_sema | HIR_TSEMA_THREAD_BOUND }
@@ -2573,7 +2614,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             align: 8,
             cbpir_flags: 0,
             has_default: false,
-            span: node.span,
+            span: node.span
         })
         ci += 1
     }
@@ -2596,7 +2637,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         type_param_start: 0,
         type_param_len: 0,
         field_start: env_f_start,
-        field_len: cap_len,
+        field_len: 1 + hir_finish_env_fields(hir, invoke_mode, cap_len, node.span),
         variant_start: 0,
         variant_len: 0,
         span: node.span
@@ -2616,7 +2657,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
             is_move: invoke_mode == HIR_INVOKE_ONCE,
             is_self: true,
             is_callback: false,
-            local_id: HIR_NONE,
+            local_id: HIR_NONE
         })
     }
     i = 0
@@ -2691,7 +2732,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         hir.call_edges.push(HirCallEdge {
             caller_fn_id: lifted_fn_id,
             callee_fn_id: frame.called_fns.index_get(cfi),
-            span: node.span,
+            span: node.span
         })
         cfi += 1
     }
@@ -2713,7 +2754,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         may_suspend: frame.may_suspend,
         capture_start: cap_start,
         capture_len: cap_len,
-        span: node.span,
+        span: node.span
     })
 
     // Pillar 4 & C2 checks against expected fn type
@@ -3281,6 +3322,15 @@ fn check_pat_tuple(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveCon
     return (hir.alloc_pat(HIR_PAT_TUPLE, 0, eff_exp, HIR_NONE, pn.span, ss, slen), cur_st)
 }
 
+pub fn check_once_read(hir: TypedHir, arena: AstArena, st: FnCheckState, span: AstSpan,
+                       td: HirTypeDef, field: String) -> void {
+    if hir.module.pkg_name == "std.sync.once_lock" && td.pkg_sym == hir.module.pkg_sym &&
+       !(if let Some(pkg) = st.template_pkg { hir.pool.sym_text(td.pkg_sym) != pkg } else { td.is_imported }) {
+        check_once_field(hir, arena, st.fn_def_id, st.unsafe_mem_level == 0 && st.closure_level == 0,
+                         span, hir.pool.sym_text(td.name_sym), field, false)
+    }
+}
+
 fn check_pat_struct(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveContext], mut st: FnCheckState,
                     pn: AstNode, base_n: AstNode, raw_name: String, base_leading_dot: bool,
                     eff_exp: TypeId, erow: HirTypeRow, allow_const_bare: bool, pat_bind_base: i64) -> (PatId, FnCheckState) {
@@ -3341,6 +3391,7 @@ fn check_pat_struct(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveCo
         }
         let mut fty = HIR_TID_ERROR
         if let Some(fd) = hir_find_field_on_def(hir, erow.def_id, fname) {
+            check_once_read(hir, arena, cur_st, sub_n.span, td, fname)
             if !cur_st.in_ghost && (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
                 hir.diags.error("E0988", sub_n.span,
                     "cannot destructure @ghost field `" + fname + "` in non-ghost runtime code")
@@ -3806,7 +3857,7 @@ fn check_pat_slice(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveCon
                     closure_id: HIR_NONE,
                     field_proj_id: HIR_NONE,
                     loan_owner_local: HIR_NONE,
-                    span: sub_n.span,
+                    span: sub_n.span
                 })
                 cur_st.bind_local(rname, lid)
                 subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, rest_ty, lid, sub_n.span, 0, 0))
@@ -3843,7 +3894,7 @@ fn check_pat_slice(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolveCon
                 closure_id: HIR_NONE,
                 field_proj_id: HIR_NONE,
                 loan_owner_local: HIR_NONE,
-                span: sub_n.span,
+                span: sub_n.span
             })
             cur_st.bind_local(bname, lid)
             subs.push(hir.alloc_pat(HIR_PAT_BIND, 0, rest_ty, lid, sub_n.span, width, 0))
@@ -4153,7 +4204,7 @@ fn check_pattern_inner(arena: AstArena, hir: TypedHir, ctx_opt: Option[HirResolv
             closure_id: HIR_NONE,
             field_proj_id: HIR_NONE,
             loan_owner_local: HIR_NONE,
-            span: pn.span,
+            span: pn.span
         })
         st.bind_local(name, lid)
         return (hir.alloc_pat(HIR_PAT_BIND, pn.flags, eff_exp, lid, pn.span, 0, 0), st)

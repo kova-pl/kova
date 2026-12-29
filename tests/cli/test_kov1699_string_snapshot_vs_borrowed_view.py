@@ -240,15 +240,16 @@ impl Reader for SpyReader {
 fn ok_bufreader_spy() -> i64 {
     let stats: []mut i64 = [0]
     let inner = SpyReader { stats: stats, done: false }
-    let mut reader = BufReader[SpyReader].new(inner, 16)
-    defer reader.drop()
-    let _ = reader.read_byte()
+    {
+        let mut reader = BufReader[SpyReader].new(inner, 16)
+        defer reader.drop()
+        let _ = reader.read_byte()
+    }
     return stats[0]
 }
 
 fn ok_dual_json_cursor() -> bool {
-    let raw: []mut u8 = [34, 97, 34]
-    let [..input] = raw[0..3]
+    let input: []u8 = [34, 97, 34]
     let mut unesc = JsonSliceCursor { input: input }
     let unesc_res = unesc.read_slice_unescaped()
     let mut sk = JsonSliceCursor { input: input }

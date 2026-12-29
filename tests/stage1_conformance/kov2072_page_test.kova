@@ -1,0 +1,192 @@
+package kov2072_page_test
+
+import std.io.{ArenaDmaBuffer, IoErr, PinnedBytes, PinnedRead, Reader, WriteBuf, kova_arena_dma_final_completion}
+import std.task.native.{WorkerScope, native_workers, work_next}
+import std.mem.{ArenaMgr, ByteSize, __arena_handle}
+
+@repr(.c)
+struct ChunkStats { used_bytes: i64, live_objects: i64, active_borrows: i32 }
+extern "C" fn keel_chunk_mgr_stats(arena: i64) -> ChunkStats
+extern "C" fn tmpfile() -> i64
+extern "C" fn fwrite(data: usize, size: usize, count: usize, stream: i64) -> usize
+extern "C" fn fflush(stream: i64) -> i32
+extern "C" fn fclose(stream: i64) -> i32
+@cfg(target_family: "unix")
+extern "C" fn fileno(stream: i64) -> i32
+@cfg(target_family: "unix")
+fn descriptor(stream: i64) -> i64 { return builtin.to[i64](unsafe { fileno(stream) }) }
+@cfg(target_os: "windows")
+extern "C" fn _fileno(stream: i64) -> i32
+@cfg(target_os: "windows")
+extern "C" fn _get_osfhandle(fd: i32) -> i64
+@cfg(target_os: "windows")
+fn descriptor(stream: i64) -> i64 { return unsafe { _get_osfhandle(_fileno(stream)) } }
+
+fn pins(a: ArenaMgr) -> i32 {
+    return unsafe { keel_chunk_mgr_stats(__arena_handle(a)) }.active_borrows
+}
+
+// Reference format: KV, version 1, header size 6, little-endian additive
+// checksum of the payload. This format belongs to the example, not std.io.
+@unique
+struct Page { owner: PinnedBytes }
+
+fn publish(move bytes: PinnedBytes) -> Result[Page, IoErr] {
+    if bytes.len() != 16384 { return Err(IoErr.UnexpectedEof) }
+    if bytes.byte_at(0) != 75 || bytes.byte_at(1) != 86 || bytes.byte_at(2) != 1 || bytes.byte_at(3) != 6 {
+        return Err(IoErr.InvalidInput)
+    }
+    let mut sum: i64 = 0
+    for i in 6..16384 { sum += builtin.to[i64](bytes.byte_at(i)) }
+    if sum % 65536 != builtin.to[i64](bytes.byte_at(4)) + 256 * builtin.to[i64](bytes.byte_at(5)) {
+        return Err(IoErr.InvalidInput)
+    }
+    return Ok(Page { owner: move bytes })
+}
+
+fn begin(a: ArenaMgr, fd: i64, offset: i64) -> Result[PinnedRead, IoErr] {
+    let buffer = ArenaDmaBuffer.allocate(a, 16384) catch |e| {
+        if e == IoErr.BufferFull { return Err(IoErr.OutOfMemory) }
+        return Err(e)
+    }
+    return Ok(PinnedRead.start(move buffer, fd, offset, false))
+}
+
+fn finish(move request: PinnedRead, a: ArenaMgr, expected: i64) -> Result[Page, IoErr] {
+    assert_eq(pins(a), 1)
+    let event = unsafe { kova_arena_dma_final_completion(request.operation_id()) }
+    match (move request).complete(event) {
+        Ok(Ok(move bytes)) => {
+            assert_eq(pins(a), 1)
+            assert_eq(bytes.len(), expected)
+            return publish(move bytes)
+        },
+        Ok(Err(e)) => { return Err(e) },
+        Err(move pending) => { assert(false); return Err(IoErr.Other) },
+    }
+}
+
+fn reject(a: ArenaMgr, fd: i64, offset: i64, count: i64, reason: IoErr) {
+    let r = begin(a, fd, offset) catch { assert(false); return }
+    let Err(e) = finish(move r, a, count) else { assert(false); return }
+    assert(e == reason)
+    assert_eq(pins(a), 0)
+}
+
+fn write_page(file: i64, data: []u8) {
+    let n = unsafe { fwrite(builtin.addr(data.as_ptr()), 1, 16384, file) }
+    assert_eq(n, 16384)
+    assert_eq(unsafe { fflush(file) }, 0)
+}
+
+// One ticket per worker. Both pages pass publish(), so check the exact
+// contents too. Only the file handle is shared across workers.
+fn read_distinct_page(fd: i64, index: i64) {
+    let a = ArenaMgr.new(ByteSize.b(1048576))
+    defer a.destroy()
+    let Some(marker) = builtin.try_to[u8](17 + index) else { assert(false); return }
+    for round in 0..32 {
+        let r = begin(a, fd, index * 16384) catch { assert(false); return }
+        let page = finish(move r, a, 16384) catch { assert(false); return }
+        assert_eq(page.owner.byte_at(4), marker)
+        for i in 5..16383 { assert_eq(page.owner.byte_at(i), 0) }
+        assert_eq(page.owner.byte_at(16383), marker)
+    }
+    assert_eq(pins(a), 0)
+}
+
+fn concurrent_reads(fd: i64) {
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| {
+        let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+        let next = work_next()
+        let index = unsafe { next(scope.queue) }
+        assert(index == 0 || index == 1)
+        read_distinct_page(scope.context, index)
+    }
+    let run = native_workers()
+    assert(unsafe { run(2, 2, fd, entry) })
+}
+
+struct InspectReader {}
+impl Reader for InspectReader {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        assert_eq(dst.len(), 16384)
+        for i in 0..16384 { assert_eq(dst[i], 0) }
+        dst[0] = 42
+        return Ok(1)
+    }
+}
+
+fn main() -> i64 {
+    let mut raw: []mut u8 = [255; 16384]
+    let mut w = WriteBuf.scratch(raw)
+    let mut reader = InspectReader {}
+    assert_eq(w.read_from(mut reader) catch { return 1 }, 1)
+    assert_eq(w.initialized_len(), 16384)
+    assert_eq(w.filled().len(), 1)
+    assert_eq(w.filled()[0], 42)
+
+    let a = ArenaMgr.new(ByteSize.b(1048576))
+    defer a.destroy()
+    let file = unsafe { tmpfile() }
+    assert(file != 0)
+    defer unsafe { let _ = fclose(file) }
+    let fd = descriptor(file)
+    let mut data: []mut u8 = [0; 16384]
+    data[0] = 75
+    data[1] = 86
+    data[2] = 1
+    data[3] = 6
+    data[4] = 17
+    data[16383] = 17
+    write_page(file, data)
+
+    let tiny = ArenaMgr.new(ByteSize.b(1024))
+    defer tiny.destroy()
+    let Err(oom) = begin(tiny, fd, 0) else { return 2 }
+    assert(oom == IoErr.OutOfMemory)
+    assert_eq(pins(tiny), 0)
+    reject(a, fd, 1, 16383, IoErr.UnexpectedEof)
+    reject(a, fd, 16384, 0, IoErr.UnexpectedEof)
+    reject(a, -1, 0, -1, IoErr.Other)
+    {
+        let r = begin(a, fd, 0) catch { return 3 }
+        let page = finish(move r, a, 16384) catch { return 4 }
+        assert_eq(page.owner.byte_at(16383), 17)
+        assert_eq(pins(a), 1)
+    }
+    assert_eq(pins(a), 0)
+    let mut pending = begin(a, fd, 0) catch { return 5 }
+    let id = pending.operation_id()
+    pending.cancel()
+    assert_eq(pins(a), 1)
+    let stale = unsafe { kova_arena_dma_final_completion(id + 1) }
+    let Err(move orphan) = (move pending).complete(stale) else { return 6 }
+    assert_eq(orphan.operation_id(), id)
+    assert_eq(pins(a), 1)
+    let Err(cancel) = finish(move orphan, a, -1) else { return 7 }
+    assert(cancel == IoErr.Canceled)
+    assert_eq(pins(a), 0)
+
+    data[4] = 18
+    data[16383] = 18
+    write_page(file, data)
+    data[4] = 17
+    data[16383] = 17
+
+    for i in 0..4 {
+        let old = data[i]
+        data[i] = 0
+        write_page(file, data)
+        reject(a, fd, (i + 2) * 16384, 16384, IoErr.InvalidInput)
+        data[i] = old
+    }
+    data[16383] = 18
+    write_page(file, data)
+    reject(a, fd, 6 * 16384, 16384, IoErr.InvalidInput)
+
+    // The last synchronous Windows read can leave the file pointer at
+    // either page boundary. Finish all sequential writes before racing.
+    concurrent_reads(fd)
+    return 0
+}

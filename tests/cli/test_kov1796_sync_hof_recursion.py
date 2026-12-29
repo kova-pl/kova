@@ -49,7 +49,7 @@ pub fn fold_step(e: BigExpr) -> BigExpr {
     return out
 }
 
-pub fn transform_expr_up_infallible(deep: BigExpr, fold_fn: fn(BigExpr) -> BigExpr) -> BigExpr {
+pub fn transform_expr_up_infallible(deep: BigExpr, fold_fn: send fn(BigExpr) -> BigExpr) -> BigExpr {
     let local_pad1 = make_expr(deep.depth, deep.tag + 10)
     let local_pad2 = make_expr(deep.depth, deep.tag + 20)
     let local_pad3 = make_expr(deep.depth, deep.tag + 30)
@@ -121,8 +121,8 @@ class Kov1796SyncHofAndAbiTests(unittest.TestCase):
             'fn dispatch(cb: fn(Request) -> i64, r: Request) -> i64 { return cb(r) }\n'
             'fn main() -> i32 {\n'
             '    let bias: i64 = 2\n'
-            '    let mut cb: fn(Request) -> i64 = |item: Request| -> i64 { return item.words[0] }\n'
-            '    cb = |item: Request| -> i64 {\n'
+            '    let mut cb: send fn(Request) -> i64 = |item: Request| -> i64 { return item.words[0] }\n'
+            '    cb = move |item: Request| -> i64 {\n'
             '        unsafe { keel_coro_yield() }\n'
             '        return item.words[0] + item.words[8] + bias\n'
             '    }\n'

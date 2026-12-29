@@ -26,7 +26,7 @@ def invoke(path, *args):
     return subprocess.run(
         [BIN, *args, path], cwd=path.parent, text=True, capture_output=True,
         timeout=120, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
-                              KOVA_STD_DIR=str(ROOT / "std")))
+                              KOVA_STD_DIR=str(ROOT / "std")), encoding="utf-8")
 
 
 class Evaluation(unittest.TestCase):
@@ -56,7 +56,7 @@ class Evaluation(unittest.TestCase):
     assert(consume() == 11)
     println("done")
 }
-""")
+""", encoding="utf-8")
             result = invoke(path, "run", "-O0", "--verify-llvm")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), ["done"])
@@ -66,7 +66,7 @@ class Permissions(unittest.TestCase):
     def reject(self, body, code, fragment=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "main.kova"
-            path.write_text(HEADER + "fn main() {\nlet t = Ticket { id: 7 }\n" + body + "\n}\n")
+            path.write_text(HEADER + "fn main() {\nlet t = Ticket { id: 7 }\n" + body + "\n}\n", encoding="utf-8")
             result = invoke(path, "check", "--format=json")
             self.assertEqual(result.returncode, 1, (body, result.stderr))
             diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
@@ -99,7 +99,7 @@ class Permissions(unittest.TestCase):
     def check(self, source, code=None, fragment=None):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "main.kova"
-            path.write_text(source)
+            path.write_text(source, encoding="utf-8")
             result = invoke(path, "check", "--format=json")
             self.assertEqual(result.returncode, int(code is not None),
                              (source, result.stdout, result.stderr))
@@ -143,7 +143,7 @@ fn main() { let mut n: i64 = 1; update[i64](mut n, 2); assert(n == 2) }
         self.check(source, "E0203")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "main.kova"
-            path.write_text(source.replace("assign(x", "assign(mut x"))
+            path.write_text(source.replace("assign(x", "assign(mut x"), encoding="utf-8")
             for level in ("-O0", "-O2"):
                 with self.subTest(level=level):
                     result = invoke(path, "run", level, "--verify-llvm")

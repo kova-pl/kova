@@ -90,21 +90,41 @@ pub enum SpawnErr {
 // Use `move || { ... }` when the task captures local values.
 pub type TaskEntry = fn() -> void
 
-// The payload type is the captured type, a tuple of captured types in order
-// of first use, or TaskEntry for a non-capturing callable. Resolve the permit before join.
+// Payload labels the reservation. Storage holds a fixed-size callable owner,
+// independent of the capture layout. Resolve the permit before join.
 @unique
 pub struct SpawnPermit[Payload] {
     handle: i64,
 }
 
 impl[Payload] SpawnPermit[Payload] {
-    // The compiler moves captures into the reserved storage and publishes
-    // the task. This operation has no admission error.
-    pub fn spawn_with_permit(move self, move body: once fn() -> void) -> void {
-        self.drop()
-        assert_msg(false, "spawn_with_permit requires a direct call")
-        body()
+    // Reserve before moving. The erased owner carries its own drop glue.
+    pub fn spawn_with_permit(move self, move body: send @no_suspend once fn() -> void) -> void {
+        let SpawnPermit { handle: handle } = move self
+        publish_owned(handle, move body)
     }
+}
+
+// Store the owner, never a pointer to the submitter's stack record.
+@unique
+struct ReservedJob { body: send @no_suspend once fn() -> void }
+
+fn publish_owned(handle: i64, move body: send @no_suspend once fn() -> void) {
+    let storage = unsafe { keel_vthread_spawn_permit_storage(handle) }
+    unsafe { ptr_store[ReservedJob](storage, 0, ReservedJob { body: move body }) }
+    let invoke: NativeEntry = |p: i64| {
+        defer __free_state(p)
+        let address = unsafe { keel_vthread_spawn_permit_storage(p) }
+        let job = unsafe { ptr_load[ReservedJob](address, 0) }
+        let ReservedJob { body: run } = move job
+        run()
+    }
+    let discard: NativeEntry = |p: i64| {
+        defer __free_state(p)
+        let address = unsafe { keel_vthread_spawn_permit_storage(p) }
+        let unused = unsafe { ptr_load[ReservedJob](address, 0) }
+    }
+    unsafe { keel_vthread_spawn_permit_commit(handle, invoke, discard) }
 }
 
 impl[Payload] Drop for SpawnPermit[Payload] {
@@ -214,9 +234,10 @@ impl TaskMgr {
     }
 
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
-        let handle = unsafe { keel_vthread_spawn_prepare(self.handle, builtin.size_of[Payload](), builtin.align_of[Payload]()) }
+        let handle = unsafe { keel_vthread_spawn_prepare(self.handle, builtin.size_of[ReservedJob](), builtin.align_of[ReservedJob]()) }
         if handle == -1 { return Err(SpawnErr.Overloaded) }
         if handle == -2 { return Err(SpawnErr.ShuttingDown) }
+        if handle <= 0 { return Err(SpawnErr.Other) }
         return Ok(SpawnPermit[Payload] { handle: handle })
     }
 
@@ -371,7 +392,7 @@ impl TaskScope {
         return TaskScope { handle: handle, guarded: false }
     }
 
-    pub fn handle(mut self) -> TaskScopeHandle {
+    pub fn handle(self) -> TaskScopeHandle {
         return TaskScopeHandle { handle: self.handle }
     }
 
@@ -392,7 +413,7 @@ impl TaskScope {
     /// before dispatch. The worker then drops it without entering the body.
     /// Commit or drop the permit before join, destroy, or leaving scope.
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
-        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, builtin.size_of[Payload](), builtin.align_of[Payload]()) }
+        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, builtin.size_of[ReservedJob](), builtin.align_of[ReservedJob]()) }
         if handle == -1 { return Err(SpawnErr.Overloaded) }
         if handle == -2 { return Err(SpawnErr.ShuttingDown) }
         if handle == -3 { return Err(SpawnErr.TimedOut) }
@@ -588,7 +609,7 @@ impl LimitMgr {
             max_concurrent: limit,
             users: 0,
             retiring: false,
-            free_on_zero: false,
+            free_on_zero: false
         })
         return LimitMgr { inner: inner, state: OpaqueHandle[LimitState].from_raw(address) }
     }
@@ -867,8 +888,9 @@ fn register_scope_cleanup(address: i64) -> void {
 // isolated manager or call from within a running local manager. The borrowed
 // scope is valid during body. Return values may be used after all children join.
 @scoped(body)
+@callback_send(body)
 pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
-    return with_task_scope_handle[Result[T, SpawnErr]](mgr.handle, limit, |children| {
+    return with_task_scope_handle[Result[T, SpawnErr]](mgr.handle, limit, move |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
         children.join() catch error {
             match result { Ok(_) => {}, Err(_) => {} };
@@ -882,11 +904,12 @@ pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Resu
 // admission cancels the workers already running before the scope joins them.
 // Zero workers is an empty batch. A negative count is invalid.
 @scoped(worker)
+@callback_send(worker)
 @callback_sync(worker)
 pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScopeHandle) -> void) -> Result[void, SpawnErr] {
     if count < 0 { return Err(SpawnErr.Other) }
     if count == 0 { return Ok(void) }
-    return with_task_scope_handle[Result[void, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    return with_task_scope_handle[Result[void, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
         for _ in 0..count {
             children.spawn(move || { worker(child_handle) }) catch error {
@@ -924,7 +947,7 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
     let mut children = TaskScope { handle: handle, guarded: true }
     unsafe {
         ptr_store[ScopeCleanup](guard, 0, ScopeCleanup {
-            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle,
+            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle
         })
     }
     // Children can borrow addresses from the parent's stack until join.
@@ -1076,7 +1099,7 @@ fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E]
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
     let start = par_start(batch)
-    return with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    return with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
         children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, if fail_fast { 1 } else { 0 }, first) })?
         children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, if fail_fast { 2 } else { 0 }, second) })?
@@ -1130,7 +1153,7 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
     let start = par_start(batch)
-    let winner = (with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |mut children| {
+    let winner = (with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
         children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, 1, first) })?
         children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, 2, second) })?

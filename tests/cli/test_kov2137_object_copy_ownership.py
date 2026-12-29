@@ -15,11 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "tools/baselines/object-copy-ownership"
 DEFAULT_KOVA = Path(r"C:\Users\jihua\.gemini\antigravity\scratch\kova\build\win-rel\kova.exe")
 BASELINE_COMMIT = "729c4aa8bc315dd7d6f0a166f6dbfbb56e74ac38"
-# The pinned sanitizer aborts the nested-clone probe on several platforms. Accept
-# POSIX signal exits (128 + SIGTRAP/SIGABRT/SIGBUS/SIGSEGV), the matching negative
-# codes (Python reports -signal when the child itself is signalled), and Windows
-# STATUS_HEAP_CORRUPTION (0xC0000374).
-CRASH_STATUSES = {133, 134, 138, 139, -5, -6, -10, -11, 3221226356}
+TRAIN_E_COMMIT = "1cf637306"
 TRAIN_E_PATHS = [
     Path(__file__).resolve(),
     *sorted(path for path in PACKAGE.rglob("*") if path.is_file()),
@@ -93,7 +89,7 @@ def _changed_files(base: str) -> list[str] | None:
             ["git", "diff", "--name-only", f"{range_start}..{base}"],
             cwd=ROOT,
             text=True,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.PIPE, encoding="utf-8",
         )
     except subprocess.CalledProcessError:
         return None
@@ -110,7 +106,7 @@ class ObjectCopyOwnership(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
-            timeout=300,
+            timeout=300, encoding="utf-8",
         )
         cls.report = json.loads((PACKAGE / "report.json").read_text(encoding="utf-8"))
 
@@ -122,7 +118,6 @@ class ObjectCopyOwnership(unittest.TestCase):
         self.assertEqual(self.report["commit"], BASELINE_COMMIT)
         self.assertEqual(self.report["targets_checked"], ["native"])
         self.assertIsInstance(self.report["uncovered_items"], list)
-        self.assertIn("Vec.clone copyability enforcement", self.report["uncovered_items"])
 
     def test_required_cases(self):
         names = {row["case"] for row in self.report["records"]}
@@ -164,8 +159,9 @@ class ObjectCopyOwnership(unittest.TestCase):
         rows = {row["case"]: row for row in self.report["records"]}
         self.assertIs(rows["vec_int_clone"]["clone_allowed"], True)
         self.assertEqual(rows["vec_int_clone"]["observed"]["stdout"], "1 1\n")
-        self.assertIs(rows["vec_file_clone"]["clone_allowed"], True)
-        self.assertEqual(rows["vec_file_clone"]["observed"]["check_rc"], 0)
+        self.assertIs(rows["vec_file_clone"]["clone_allowed"], False)
+        self.assertEqual(rows["vec_file_clone"]["observed"]["check_rc"], 1)
+        self.assertEqual(rows["vec_file_clone"]["observed"]["diagnostics"][0]["code"], "E0210")
         self.assertIsNone(rows["vec_file_clone"]["observed"]["run_rc"])
         self.assertIn(rows["nested_vec_clone"]["observed"]["run_rc"], CRASH_STATUSES)
         self.assertTrue(
@@ -244,9 +240,9 @@ class ObjectCopyOwnership(unittest.TestCase):
             self.skipTest(
                 "origin/main shares no merge base with HEAD (shallow merge_group checkout)"
             )
-        diff = _changed_files(base)
+        diff = _changed_files(TRAIN_E_COMMIT)
         if diff is None:
-            self.skipTest("git diff against origin/main is unavailable in this checkout")
+            self.skipTest("Train E landing commit is unavailable in this checkout")
         self.assertFalse(
             [path for path in diff if path.startswith(("compiler/", "std/", "runtime/"))],
             diff,

@@ -4,6 +4,7 @@
 package kova_stage1
 
 import runtime_abi
+import std.process.{env_get}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint, diagnostic_hint_suffix}
 import kova_syntax_arena
 import kova_syntax_decl
@@ -101,7 +102,7 @@ impl DagExecOptions {
             frontend_delay_pkg_id: -1,
             frontend_delay_iters: 0,
             worker_arenas_addr: 0,
-            lazy_bpir: false,
+            lazy_bpir: false
         }
     }
 }
@@ -177,6 +178,7 @@ struct DagQueueSlot {
 struct DagFileInput {
     resolved_package: String,
     resolved_imports: String,
+    verified_source: bool,
     file_id: u32,
     path: String,
     content: String,
@@ -564,11 +566,14 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
 
     let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len)
     fi = 0
+    let mut verified_source = inp.file_len > 0 && sidecar.exports.pkg_name == inp.pkg_name
     while fi < inp.file_len {
         let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_in_stride, 0) }
+        if !f.verified_source { verified_source = false }
         deps.push(QueryDep { key: DepKey { kind: QK_FILE_TEXT, id: f.file_id }, digest: f.content_hash })
         fi += 1
     }
+    if verified_source { sidecar.exports.verified_packages.push(inp.pkg_name) }
     di = 0
     while di < inp.upstream_len {
         let dep_pid = inp.upstream.index_get(di)
@@ -800,9 +805,12 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
         let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (u_in.file_start + fi) * file_in_stride, 0) }
         if starts_with(f.path, "<sysroot>:") { return None }
         if f.has_cached_ast && f.cached_ast_text_hash == f.content_hash {
-            u_asts.push(f.cached_ast)
+            let mut cached = f.cached_ast
+            cached.verified_source = f.verified_source
+            u_asts.push(cached)
         } else {
-            let a = query_parse_bound(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)), f.resolved_package, f.resolved_imports)
+            let mut a = query_parse_bound(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)), f.resolved_package, f.resolved_imports)
+            a.verified_source = f.verified_source
             u_asts.push(a)
             owned_asts.push(a)
         }
@@ -905,11 +913,14 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         let slot = inp.file_start + fi
         let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + slot * file_in_stride, 0) }
         if f.has_cached_ast && f.cached_ast_text_hash == f.content_hash {
-            asts.push(f.cached_ast)
+            let mut cached = f.cached_ast
+            cached.verified_source = f.verified_source
+            asts.push(cached)
             ast_digests.push(f.cached_ast_digest)
             fe_out.reused_ast_files += 1
         } else {
-            let arena = query_parse_bound(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)), f.resolved_package, f.resolved_imports)
+            let mut arena = query_parse_bound(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)), f.resolved_package, f.resolved_imports)
+            arena.verified_source = f.verified_source
             let ad = query_compute_ast_digest(arena)
             asts.push(arena)
             ast_digests.push(ad)
@@ -920,13 +931,13 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
                     was_reparsed: true,
                     file_id: f.file_id,
                     ast_digest: ad,
-                    arena: arena,
+                    arena: arena
                 })
             }
         }
         deps.push(QueryDep {
             key: DepKey { kind: QK_FILE_TEXT, id: f.file_id },
-            digest: f.content_hash,
+            digest: f.content_hash
         })
         fi += 1
     }
@@ -941,7 +952,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + dep_i * fe_out_stride, 0) }
         deps.push(QueryDep {
             key: DepKey { kind: QK_PKG_EXPORTS, id: dep_pid },
-            digest: dep_out.final_exports_digest,
+            digest: dep_out.final_exports_digest
         })
     }
     // Merge deepest transitive dependencies first, then direct dependencies
@@ -1132,14 +1143,14 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
                             worker_index: worker_idx,
                             cbpir_digest: cdigest,
                             cbpir_bytes: blob,
-                            is_entry_pkg: is_entry,
+                            is_entry_pkg: is_entry
                         })
                         ptr_store[DagBackendLowerOutput](lout_addr, 0, DagBackendLowerOutput {
                             ok: false,
                             error: "",
                             cgu_handles: empty_cgus,
                             cas_hits: 0,
-                            cas_misses: 0,
+                            cas_misses: 0
                         })
                         let lcb = shared.lower_cb
                         lcb(
@@ -1201,7 +1212,7 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
                     cgu_count: cgu_n,
                     active_frontends: active_fe,
                     timestamp_ns: be_out.backend_start_ns,
-                    hir: fe_out.new_hir,
+                    hir: fe_out.new_hir
                 })
                 let cb = shared.ready_cb
                 cb(shared.ready_ctx, ptr.from_addr[*const PkgReadyEvent](builtin.lossy_to[usize](ev_addr)))
@@ -1370,7 +1381,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             elapsed_ns: 0,
             workers_used: 1,
             pkgs: DomainVec[DagPkgReport].new(),
-            diagnostics: DomainVec[String].new(),
+            diagnostics: DomainVec[String].new()
         })
     }
 
@@ -1409,7 +1420,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     unsafe {
         ptr_store[DagQueueHeader](hdr_addr, 0, DagQueueHeader {
             fe_tail: 0, fe_head: 0, be_tail: 0, be_head: 0,
-            completed_jobs: 0, in_flight_frontends: 0, in_flight_backends: 0, overlap_events: 0,
+            completed_jobs: 0, in_flight_frontends: 0, in_flight_backends: 0, overlap_events: 0
         })
     }
 
@@ -1493,6 +1504,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             unsafe {
                 ptr_store[DagFileInput](file_inputs_addr + f_cursor * file_in_stride, 0, DagFileInput {
                     file_id: fid,
+                    verified_source: ft.verified_source,
                     path: ft.path,
                     resolved_package: ft.resolved_package,
                     resolved_imports: ft.resolved_imports,
@@ -1507,7 +1519,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                     was_reparsed: false,
                     file_id: fid,
                     ast_digest: 0,
-                    arena: AstArena.new(0),
+                    arena: AstArena.new(0)
                 })
             }
             f_cursor += 1
@@ -1607,7 +1619,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 rechecked_fns: 0,
                 has_cached_identity: false,
                 cached_decl_index_digest: 0,
-                cached_body_hashes: BodyHashMap.empty(),
+                cached_body_hashes: BodyHashMap.empty()
             })
             ptr_store[DagPkgBackendOutput](pkg_be_outputs_addr + i * pkg_be_out_stride, 0, DagPkgBackendOutput {
                 has_new_artifact: false,
@@ -1622,7 +1634,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 backend_start_ns: 0,
                 backend_done_ns: 0,
                 active_frontends_at_backend: 0,
-                ready_cb_invoked: false,
+                ready_cb_invoked: false
             })
         }
 
@@ -1675,7 +1687,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             pkg_be_outputs_addr: pkg_be_outputs_addr,
             file_outputs_addr: file_outputs_addr,
             worker_arenas_addr: opts.worker_arenas_addr,
-            lazy_bpir: opts.lazy_bpir,
+            lazy_bpir: opts.lazy_bpir
         })
     }
 
@@ -1762,7 +1774,8 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 let mut di: i64 = 0
                 while di < fe_out.new_hir.diags.items.len() {
                     let d = fe_out.new_hir.diags.items.index_get(di)
-                    let hint_sfx = diagnostic_hint_suffix(diagnostic_recipe_hint(d.code))
+                    let hint_sfx = diagnostic_hint_suffix(hir_diagnostic_hint(d, diagnostic_recipe_hint(d.code),
+                        (env_get("KOVA_SUGGESTIONS") ?? "") != "0"))
                     diagnostics.push(dag_format_diagnostic(db, rec, fe_out.new_hir, d) + hint_sfx)
                     di += 1
                 }
@@ -1827,7 +1840,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             backend_done_ns: be_out.backend_done_ns,
             active_frontends_at_backend: be_out.active_frontends_at_backend,
             ready_cb_invoked: be_out.ready_cb_invoked,
-            rechecked_fns: fe_out.rechecked_fns,
+            rechecked_fns: fe_out.rechecked_fns
         })
         i += 1
     }
@@ -1850,6 +1863,6 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         elapsed_ns: if elapsed < 0 { 0 } else { elapsed },
         workers_used: workers_used,
         pkgs: pkg_reports,
-        diagnostics: diagnostics,
+        diagnostics: diagnostics
     })
 }

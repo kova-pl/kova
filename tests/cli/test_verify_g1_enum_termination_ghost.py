@@ -3,7 +3,7 @@
 
 Covers:
   - KOV-1867: G1 scalar bounds (i64::MIN/MAX, MIN/-1, div/mod by zero), slice bounds
-              (negative/end OOB), uninitialized read (MaybeUninit), Option/Result
+              (negative/end OOB), uninitialized slot read, Option/Result
               invalid unwrap, execution vs proof semantics parity, explicit uncovered
               status, and runtime-check non-removal guarantee.
   - KOV-1869: Tagged payload enums, nested patterns, inactive-variant payload isolation,
@@ -607,7 +607,7 @@ class TestVerifyCoreCorpus(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
 
-            # 1. KOV-1867: MaybeUninit.write() inside inductive @loop_invariant loop MUST be havoced.
+            # A raw slot is rejected before SMT lowering, even inside a proof target.
             mu_loop = tdir / "mu_loop_havoc.kova"
             mu_loop.write_text(
                 "package mu_loop_havoc\n"
@@ -627,7 +627,19 @@ class TestVerifyCoreCorpus(unittest.TestCase):
                 encoding="utf-8",
             )
             r1, p1 = self.verify_fn(mu_loop, "bug_mu_write_in_loop")
-            self.assertEqual(r1.returncode, 10, f"MaybeUninit write in loop MUST NOT prove: {r1.stdout}\n{r1.stderr}")
+            self.assertEqual(r1.returncode, 2, r1.stdout)
+            self.assertIn("E0223", r1.stdout)
+            self.assertNotEqual(p1["status"], "proved")
+
+            # Exercise loop havoc independently with a legal initialized slot.
+            model = mu_loop.read_text(encoding="utf-8").replace(
+                "let mut slot: MaybeUninit[i64] = builtin.uninit[MaybeUninit[i64]]()", "let mut slot = 0"
+            ).replace("let _ = slot.write(1)", "slot = 1").replace(
+                "let _ = slot.write(999)", "slot = 999"
+            ).replace("unsafe { slot.assume_init() }", "slot")
+            mu_loop.write_text(model, encoding="utf-8")
+            r1, p1 = self.verify_fn(mu_loop, "bug_mu_write_in_loop")
+            self.assertEqual(r1.returncode, 10, r1.stdout)
             self.assertEqual(p1["status"], "failed")
 
             # 2. KOV-1869: Arrays/slices of payload enums MUST fail-closed with NOT_CHECKED (never drop payloads).

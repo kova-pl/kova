@@ -23,9 +23,9 @@ pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
 // Version 12 requires explicit evolution bits, including staged public declarations.
 // Version 13 distinguishes literal kinds across package boundaries.
 // Version 14 combines declaration locations with ownership metadata.
-pub const KQEX_VERSION: u16 = 14
-// Epoch 31 combines nominal instance identity with ExportedType ownership metadata.
-const KQEX_EPOCH: u16 = 31
+pub const KQEX_VERSION: u16 = 15
+// Epoch 32 combines nominal instance identity with ExportedType ownership metadata.
+const KQEX_EPOCH: u16 = 32
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -258,6 +258,8 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
     i = 0
     while i < exports.fields.len() {
         let f = exports.fields.index_get(i)
+        kqc_put_u32(out, f.origin_line)?
+        kqc_put_u16(out, f.origin_col)?
         kqc_put_str(out, f.name)?
         kqc_put_str(out, f.type_key)?
         kqc_put_u8(out, if f.is_pub { 1 } else { 0 })?
@@ -333,6 +335,8 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         kqc_put_u32(out, im.type_param_count)?
         kqc_put_u32(out, im.bound_start)?
         kqc_put_u32(out, im.bound_len)?
+        kqc_put_u32(out, im.assoc_start)?
+        kqc_put_u32(out, im.assoc_len)?
         i += 1
     }
 
@@ -448,7 +452,7 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
                 body_hashes.items.push(BodyHashEntry {
                     fn_name: fn_name,
                     decl_index: decl_index,
-                    digest: digest,
+                    digest: digest
                 })
                 bi += 1
             }
@@ -475,7 +479,7 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
                 decl_index_digest: decl_index_digest,
                 body_hashes: body_hashes,
                 exports: exports,
-                cgus: cgus,
+                cgus: cgus
             })
         },
         Err(e) => {
@@ -547,6 +551,8 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
     let (f_n, r2) = kqc_read_u32(r)?; r = r2
     i = 0
     while i < qdb_i64(f_n) {
+        let (line, rl) = kqc_read_u32(r)?; r = rl
+        let (col, rc0) = kqc_read_u16(r)?; r = rc0
         let (nm, ra) = kqc_read_str(r)?; r = ra
         let (tk, rb) = kqc_read_str(r)?; r = rb
         let (ip, rc) = kqc_read_u8(r)?; r = rc
@@ -567,7 +573,7 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
             let (raw, rh) = kqc_read_str(r)?; r = rh
             expr_def = Some(raw)
         }
-        exports.fields.push(ExportedField { literal_kind: literal_kind, literal_default: literal, expr_default: expr_def, name: nm, type_key: tk, is_pub: ip != 0, align: al, cbpir_flags: cf })
+        exports.fields.push(ExportedField { origin_line: line, origin_col: col, literal_kind: literal_kind, literal_default: literal, expr_default: expr_def, name: nm, type_key: tk, is_pub: ip != 0, align: al, cbpir_flags: cf })
         i += 1
     }
 
@@ -641,7 +647,10 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (tp, rg) = kqc_read_u32(r)?; r = rg
         let (bs, rh) = kqc_read_u32(r)?; r = rh
         let (bl, ri) = kqc_read_u32(r)?; r = ri
+        let (eq_start, rj) = kqc_read_u32(r)?; r = rj
+        let (eq_len, rk) = kqc_read_u32(r)?; r = rk
         exports.impls.push(ExportedImpl {
+            assoc_start: eq_start, assoc_len: eq_len,
             pkg_name: pn,
             trait_name: tn,
             target_name: tg,
@@ -650,7 +659,7 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
             is_no_suspend: ns != 0,
             type_param_count: tp,
             bound_start: bs,
-            bound_len: bl,
+            bound_len: bl
         })
         i += 1
     }
@@ -673,7 +682,7 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
             pkg_name: pn, name: nm, type_key: tk,
             wide_mag: (builtin.to[u128](upper) << 64) | builtin.to[u128](lo),
             wide_neg: neg != 0,
-            has_int_val: hi != 0, int_val: builtin.bitcast[i64](iv), is_unsigned_hi: uhi != 0, str_val: sv,
+            has_int_val: hi != 0, int_val: builtin.bitcast[i64](iv), is_unsigned_hi: uhi != 0, str_val: sv
         })
         i += 1
     }
@@ -695,6 +704,9 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
     for im in exports.impls {
         if qdb_i64(im.trait_arg_start) + qdb_i64(im.trait_arg_len) > sp_len {
             return Err("cache: invalid impl trait_arg range")
+        }
+        if qdb_i64(im.assoc_start) + qdb_i64(im.assoc_len) > sp_len {
+            return Err("cache: invalid impl associated type range")
         }
         if qdb_i64(im.bound_start) + qdb_i64(im.bound_len) > sp_len {
             return Err("cache: invalid impl bound range")
@@ -991,7 +1003,7 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         let fid = rec.file_ids.index_get(i)
         deps.push(QueryDep {
             key: DepKey { kind: QK_FILE_TEXT, id: fid },
-            digest: db.files.index_get(qdb_i64(fid)).content_hash,
+            digest: db.files.index_get(qdb_i64(fid)).content_hash
         })
         i += 1
     }
@@ -1000,10 +1012,17 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
         let dep_id = upstream.index_get(i)
         deps.push(QueryDep {
             key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
-            digest: db.pkg_exports.index_get(qdb_i64(dep_id)).meta.value_digest,
+            digest: db.pkg_exports.index_get(qdb_i64(dep_id)).meta.value_digest
         })
         i += 1
     }
+
+    // Rebuild source provenance from the current inputs, never from the sidecar.
+    let mut verified_source = rec.file_ids.len() > 0 && sidecar.exports.pkg_name == rec.pkg_name
+    for fid in rec.file_ids {
+        if !db.files.index_get(qdb_i64(fid)).verified_source { verified_source = false; break }
+    }
+    if verified_source { sidecar.exports.verified_packages.push(rec.pkg_name) }
 
     // Transfer ownership of `sidecar.exports`, `bpir`, `sidecar.cgus`, `deps` into `db`
     db.install_hydrated_pkg(

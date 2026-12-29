@@ -94,6 +94,28 @@ pub fn hir_is_synthetic_span(span: AstSpan) -> bool {
     return span.file_id == HIR_SYNTHETIC_FILE_ID
 }
 
+pub struct HirDerivedDeclaration {
+    pub impl_id: DefId,
+    pub owner_type_id: TypeId,
+    pub trait_id: DefId,
+    pub recipe_sym: SymId,
+    pub request_span: AstSpan,
+    pub target_span: AstSpan,
+    pub synthetic_span: AstSpan,
+    pub method_start: u32,
+    pub method_len: u32,
+    pub member_origin_start: u32,
+    pub member_origin_len: u32,
+}
+
+pub struct HirDerivedMemberOrigin {
+    pub synthetic_span: AstSpan,
+    pub source_span: AstSpan,
+    pub member_sym: SymId,
+    pub variant_sym: SymId,
+    pub member_index: u32,
+}
+
 pub struct HirSyntheticSpanOrigin {
     pub syn_tok_start: u32,
     pub syn_tok_end: u32,
@@ -164,6 +186,10 @@ pub const HIR_EXPR_FIELD_OP: u16 = 35
 pub const HIR_EXPR_SUSPEND: u16 = 36
 pub const HIR_EXPR_TEMPLATE: u16 = 37
 pub const HIR_EXPR_GHOST: u16 = 38
+
+// AST_EXPR_FIELD.data2 marks a synthetic associated call whose owner is
+// inferred from a value. Parsed receiver calls always leave this slot zero.
+pub const HIR_ASSOCIATED_ON_VALUE: u32 = 1
 
 // HIR Expression Flag Bits
 pub const HIR_EFLAG_NONE: u16 = 0
@@ -244,6 +270,7 @@ pub const HIR_SOURCE_STD: u8 = 1
 pub const HIR_SOURCE_COMPILER: u8 = 2
 
 pub struct HirModule {
+    pub stage1_source: bool,
     pub sdk_origin: u8,
     pub pkg_name: String,
     pub pkg_sym: SymId,
@@ -305,6 +332,22 @@ pub fn hir_private_field_message(hir: TypedHir, td: HirTypeDef, field: String) -
         "` is private to package `" + hir.pool.sym_text(td.pkg_sym) + "`" + location
 }
 
+// Keep the private guard after all source fields, including in generic
+// specializations. It is storage, never a capture or a drop obligation.
+pub fn hir_finish_env_fields(hir: TypedHir, mode: u8, count: u32, span: AstSpan) -> u32 {
+    if mode != HIR_INVOKE_EXCLUSIVE { return count }
+    hir.fields.push(HirFieldDef {
+        name_sym: hir.pool.intern_sym("$active"),
+        type_id: HIR_TID_BOOL,
+        is_pub: false,
+        align: 1,
+        cbpir_flags: 0,
+        has_default: false,
+        span: span
+    })
+    return count + 1
+}
+
 pub struct HirFieldDef {
     pub name_sym: SymId,
     pub type_id: TypeId,
@@ -349,7 +392,15 @@ pub struct HirTraitMethodDef {
     pub span: AstSpan,
 }
 
+pub struct HirAssocEq {
+    pub name_sym: SymId,
+    pub rhs: TypeId,
+    pub span: AstSpan,
+}
+
 pub struct HirTypeParamBound {
+    pub assoc_start: u32,
+    pub assoc_len: u32,
     pub owner_fn_id: DefId,
     pub param_idx: u32,
     pub trait_id: DefId,
@@ -625,6 +676,7 @@ pub struct HirFieldProjInfo {
 }
 
 pub struct HirDropSite {
+    pub closure_id: u32,
     pub body_id: BodyId,
     pub local_id: LocalId,
     pub type_id: TypeId,
@@ -683,10 +735,26 @@ pub fn comparison_declaration(hir: TypedHir, ty: TypeId) -> String {
 pub struct HirDiag {
     pub loan_created: Option[AstSpan] = None,
     pub loan_reused: Option[AstSpan] = None,
+    pub reason: String,
+    pub operation: String,
+    pub definition: Option[AstSpan],
+    pub construction_type: DefId,
+    pub construction_span: AstSpan,
     pub code: String,
     pub severity: u8,
     pub span: AstSpan,
     pub msg: String,
+}
+
+pub fn hir_diagnostic_hint(d: HirDiag, fallback: String, enabled: bool) -> String {
+    if d.reason == "" { return fallback }
+    if !enabled { return "" }
+    if d.reason == "missing_field" { return "supply the visible field explicitly" }
+    if d.reason == "unknown_field" { return "check the declaration and update the field name" }
+    if d.reason == "restricted_operation" || d.reason == "missing_protection" {
+        return "use a public API that maintains initialized storage"
+    }
+    return "use a visible public constructor that validates the input"
 }
 
 pub struct HirDiagnostics {
@@ -703,17 +771,30 @@ impl HirDiagnostics {
     }
 
     pub fn error(self, code: String, span: AstSpan, msg: String) -> void {
-        self.items.push(HirDiag {
+        self.items.push(HirDiag { loan_created: None, loan_reused: None, code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg, reason: "", operation: "", definition: None, construction_span: span, construction_type: HIR_NONE })
+    }
+
+    // Capture evidence at the point of rejection, before specialization or
+    // diagnostic formatting loses the resolved operation and declaration.
+    pub fn reject(self, code: String, span: AstSpan, reason: String, operation: String,
+                  definition: Option[AstSpan], msg: String) -> void {
+        self.items.push(HirDiag { loan_created: None, loan_reused: None,
             code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg,
-            loan_created: None, loan_reused: None,
+            reason: reason, operation: operation, definition: definition, construction_span: span, construction_type: HIR_NONE
+        })
+    }
+
+    pub fn field_error(self, code: String, span: AstSpan, owner: AstSpan, reason: String, operation: String,
+                       td: HirTypeDef, declaration: AstSpan, msg: String) -> void {
+        self.items.push(HirDiag { loan_created: None, loan_reused: None,
+            code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg,
+            reason: reason, operation: operation, definition: if td.is_imported { None } else { Some(declaration) },
+            construction_span: owner, construction_type: td.def_id
         })
     }
 
     pub fn warn(self, code: String, span: AstSpan, msg: String) -> void {
-        self.items.push(HirDiag {
-            code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg,
-            loan_created: None, loan_reused: None,
-        })
+        self.items.push(HirDiag { loan_created: None, loan_reused: None, code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg, reason: "", operation: "", definition: None, construction_span: span, construction_type: HIR_NONE })
     }
 
     pub fn error_count(self) -> i64 {
@@ -861,9 +942,19 @@ pub fn hir_attr_prefix(hir: TypedHir, td: HirTypeDef, member: String) -> String 
     return hir.pool.sym_text(td.pkg_sym) + "." + hir.pool.sym_text(td.name_sym) + "." + member + "@"
 }
 
+// Snapshot the explicit operands before default synthesis and spread
+// destructuring. The HIR owns both this index and its extra_u32 slice.
+pub struct HirLiteralSite {
+    pub type_def: DefId,
+    pub values: u32,
+    pub spread: ExprId,
+    pub span: AstSpan,
+}
+
 pub struct TypedHir {
     // Scratch owned by the borrow pass, never published with the checked HIR.
     pub borrow_type_queries: Option[DomainMap[i64, bool]],
+    pub literal_sites: DomainVec[HirLiteralSite],
     pub attributes: DomainMap[String, String],
     pub meta_templates: DomainVec[HirMetaTemplate],
     pub file_sdk_origins: DomainVec[u8],
@@ -884,6 +975,7 @@ pub struct TypedHir {
     pub impl_trait_ids: DomainMap[i64, DefId],
     pub impl_type_param_lens: DomainMap[i64, u32],
     pub impl_type_param_bounds: DomainVec[HirTypeParamBound],
+    pub assoc_eqs: DomainVec[HirAssocEq],
     pub impl_assoc_types: DomainMap[String, TypeId],
     pub rodata_blobs: DomainVec[HirRodataBlob],
     pub rodata_bytes: DomainVec[u8],
@@ -910,6 +1002,8 @@ pub struct TypedHir {
     pub imported_shared_monos: DomainMap[String, bool],
     pub extra_u32: DomainVec[u32],
     pub diags: HirDiagnostics,
+    pub derived_declarations: DomainVec[HirDerivedDeclaration],
+    pub derived_member_origins: DomainVec[HirDerivedMemberOrigin],
     pub synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin],
     // Annotation stripping audit counters (zero raw frontend annotations retained!)
     pub stripped_frontend_annotations: u32,
@@ -931,16 +1025,29 @@ impl TypedHir {
         return self.params.index_get(start + index).is_move
     }
 
+    pub fn begin_closure_environment(self, span: AstSpan) -> u32 {
+        let start = hir_u32(self.fields.len())
+        // Erased once values keep the two-word callable ABI. The first word
+        // inside the environment is the optional capture destructor.
+        self.fields.push(HirFieldDef {
+            name_sym: self.pool.intern_sym("$drop_env"), type_id: HIR_TID_U64,
+            is_pub: false, align: 8, cbpir_flags: 0, has_default: false, span: span
+        })
+        return start
+    }
+
     pub fn new(pkg_name: String) -> TypedHir {
         let pool = HirInternPool.new()
         let pkg_sym = pool.intern_sym_opt(pkg_name)
         return TypedHir {
             borrow_type_queries: None,
+            literal_sites: DomainVec[HirLiteralSite].new(),
             attributes: DomainMap[String, String].new(),
             meta_templates: DomainVec[HirMetaTemplate].new(),
             file_sdk_origins: DomainVec[u8].with_capacity(8),
             pool: pool,
             module: HirModule {
+                stage1_source: false,
                 sdk_origin: HIR_SOURCE_USER,
                 pkg_name: pkg_name,
                 pkg_sym: pkg_sym,
@@ -967,6 +1074,7 @@ impl TypedHir {
             impl_trait_ids: DomainMap[i64, DefId].with_capacity(8),
             impl_type_param_lens: DomainMap[i64, u32].with_capacity(8),
             impl_type_param_bounds: DomainVec[HirTypeParamBound].with_capacity(8),
+            assoc_eqs: DomainVec[HirAssocEq].with_capacity(8),
             impl_assoc_types: DomainMap[String, TypeId].with_capacity(8),
             rodata_blobs: DomainVec[HirRodataBlob].with_capacity(4),
             rodata_bytes: DomainVec[u8].with_capacity(64),
@@ -993,6 +1101,8 @@ impl TypedHir {
             imported_shared_monos: DomainMap[String, bool].with_capacity(16),
             extra_u32: DomainVec[u32].with_capacity(128),
             diags: HirDiagnostics.new(),
+            derived_declarations: DomainVec[HirDerivedDeclaration].with_capacity(4),
+            derived_member_origins: DomainVec[HirDerivedMemberOrigin].with_capacity(8),
             synthetic_span_origins: DomainVec[HirSyntheticSpanOrigin].with_capacity(4),
             stripped_frontend_annotations: 0,
             preserved_abi_flags_count: 0,
@@ -1020,10 +1130,12 @@ impl TypedHir {
         self.mono_origin_fn.destroy()
         self.impls.destroy()
         self.impl_head_types.destroy()
+        self.literal_sites.destroy()
         self.checked_construction_heads.destroy()
         self.impl_trait_ids.destroy()
         self.impl_type_param_lens.destroy()
         self.impl_type_param_bounds.destroy()
+        self.assoc_eqs.destroy()
         self.impl_assoc_types.destroy()
         self.rodata_blobs.destroy()
         self.rodata_bytes.destroy()
@@ -1049,6 +1161,8 @@ impl TypedHir {
         self.imported_shared_monos.destroy()
         self.extra_u32.destroy()
         self.diags.destroy()
+        self.derived_declarations.destroy()
+        self.derived_member_origins.destroy()
         self.synthetic_span_origins.destroy()
     }
 
@@ -1057,25 +1171,32 @@ impl TypedHir {
         self.synthetic_span_origins.push(HirSyntheticSpanOrigin {
             syn_tok_start: syn_span.tok_start,
             syn_tok_end: syn_span.tok_end,
-            origin_span: origin_span,
+            origin_span: origin_span
         })
     }
 
     pub fn resolve_synthetic_origin(self, span: AstSpan) -> Option[AstSpan] {
         if !hir_is_synthetic_span(span) { return Some(span) }
         let mut i: i64 = 0
+        let mut best: Option[AstSpan] = None
+        let mut best_width: u32 = 4294967295
         while i < self.synthetic_span_origins.len() {
             let entry = self.synthetic_span_origins.index_get(i)
             if span.tok_start >= entry.syn_tok_start &&
                 (span.tok_start < entry.syn_tok_end ||
-                 (entry.syn_tok_end == entry.syn_tok_start && span.tok_start == entry.syn_tok_start)) {
+                 (entry.syn_tok_end == entry.syn_tok_start && span.tok_start == entry.syn_tok_start)) &&
+                span.tok_end <= entry.syn_tok_end {
                 if !hir_is_synthetic_span(entry.origin_span) {
-                    return Some(entry.origin_span)
+                    let width = entry.syn_tok_end - entry.syn_tok_start
+                    if best.is_none() || width < best_width {
+                        best = Some(entry.origin_span)
+                        best_width = width
+                    }
                 }
             }
             i += 1
         }
-        return None
+        return best
     }
 
     pub fn push_extra_vec(self, items: DomainVec[u32]) -> u32 {
@@ -1098,7 +1219,7 @@ impl TypedHir {
             data0: d0,
             data1: d1,
             data2: d2,
-            data3: d3,
+            data3: d3
         })
         return id
     }
@@ -1113,7 +1234,7 @@ impl TypedHir {
             data0: d0,
             data1: d1,
             data2: d2,
-            data3: d3,
+            data3: d3
         })
         return id
     }
@@ -1127,7 +1248,7 @@ impl TypedHir {
             local_id: local_id,
             span: span,
             data0: d0,
-            data1: d1,
+            data1: d1
         })
         return id
     }
@@ -1145,12 +1266,58 @@ impl TypedHir {
     }
 
     pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
-        let (fid, _) = self.method_candidate(type_id, method_name, -1, false, false, HIR_NONE, 0)
+        let (fid, _, _) = self.lookup_method_target(type_id, method_name)
         return fid
     }
 
-    // Both receiver syntax and Type.method(receiver, ...) pass total arity.
-    // Keep a mismatched candidate only for the ordinary argument diagnostic.
+    // Resolve by name and owner before inspecting any user argument.
+    pub fn lookup_method_target(self, type_id: TypeId, method_name: String) -> (DefId, bool, DefId) {
+        let mut conversions = str_eq(method_name, "from")
+        let mut conversion_trait = HIR_NONE
+        let mut inherent = HIR_NONE
+        let mut ambiguous = false
+        let mut fallback: DefId = HIR_NONE
+        let mut i: i64 = 0
+        while i < self.funcs.len() {
+            let f = self.funcs.index_get(i)
+            if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
+                let mut is_inherent = true
+                if f.impl_id != HIR_NONE && hir_i64(f.impl_id) < self.impls.len() {
+                    let im = self.impls.index_get(hir_i64(f.impl_id))
+                    if im.trait_sym != HIR_NONE {
+                        is_inherent = false
+                        if conversions {
+                            let tid = self.impl_trait_ids.get(hir_i64(f.impl_id)) ?? HIR_NONE
+                            if tid == HIR_NONE || (fallback != HIR_NONE && conversion_trait != tid) ||
+                               im.trait_arg_type_id == HIR_NONE || f.param_len != 1 ||
+                               self.params.index_get(hir_i64(f.param_start)).is_self { conversions = false }
+                            conversion_trait = tid
+                        }
+                    }
+                }
+                if is_inherent {
+                    if inherent != HIR_NONE { return (inherent, true, HIR_NONE) }
+                    inherent = f.def_id
+                } else if fallback == HIR_NONE {
+                    fallback = f.def_id
+                } else {
+                    ambiguous = true
+                }
+            }
+        }
+        if inherent != HIR_NONE { return (inherent, false, HIR_NONE) }
+        if conversions && ambiguous && conversion_trait != HIR_NONE {
+            // Classify the declaration once, independently of how each impl spelled it.
+            let tr = self.traits.index_get(hir_i64(conversion_trait))
+            if str_eq(self.pool.sym_text(tr.name_sym), "From") {
+                return (fallback, true, conversion_trait)
+            }
+        }
+        return (fallback, ambiguous, HIR_NONE)
+    }
+
+    // Only for a family already resolved to From. Match the impl head and
+    // trait argument together, never the compatibility of a method parameter.
     pub fn unique_from_impl(self, trait_id: DefId, target: TypeId, source: TypeId) -> DefId {
         if trait_id == HIR_NONE { return HIR_NONE }
         let args = DomainVec[u32].with_capacity(1)
@@ -2286,7 +2453,9 @@ pub fn hir_match_impl_head_rec(pool: HirInternPool, pat_tid: TypeId, concrete_ti
         let _ = bindings.insert(key, concrete_tid)
         return true
     }
-    if pat_tid == concrete_tid { return true }
+    // Identical generic heads still bind their parameters. For example,
+    // Wrapper[T] can occur both in an impl head and in a derived field.
+    if pat_tid == concrete_tid && !hir_type_contains_param(pool, pat_tid) { return true }
     let cr = pool.type_row(concrete_tid)
     if pr.kind != cr.kind { return false }
     if pr.kind <= HIR_TY_UNKNOWN { return pat_tid == concrete_tid }
@@ -2574,4 +2743,32 @@ pub fn hir_has_writer_param(hir: TypedHir, f: HirFunc) -> bool {
         if param.is_mut && (!param.is_move || param.is_self) { return true }
     }
     return false
+}
+
+
+pub fn hir_derived_declaration_for_impl(hir: TypedHir, id: DefId) -> Option[HirDerivedDeclaration] {
+    if id == HIR_NONE { return None }
+    for d in hir.derived_declarations {
+        if d.impl_id == id { return Some(d) }
+    }
+    return None
+}
+
+pub fn hir_derived_origin_for_span(hir: TypedHir, span: AstSpan) -> Option[AstSpan] {
+    return hir.resolve_synthetic_origin(span)
+}
+
+pub fn hir_derived_declarations_for_owner(hir: TypedHir, owner: TypeId) -> DomainVec[HirDerivedDeclaration] {
+    let result = DomainVec[HirDerivedDeclaration].with_capacity(4)
+    for d in hir.derived_declarations {
+        if d.owner_type_id == owner { result.push(d) }
+    }
+    return result
+}
+
+pub fn hir_derived_trait_name(hir: TypedHir, d: HirDerivedDeclaration) -> String {
+    if d.trait_id == HIR_NONE { return hir.pool.sym_text(hir.impls.index_get(hir_i64(d.impl_id)).trait_sym) }
+    let tr = hir.traits.index_get(hir_i64(d.trait_id))
+    let pkg = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(d.trait_id)) ?? hir.module.pkg_name
+    return pkg + "." + hir.pool.sym_text(tr.name_sym)
 }

@@ -338,10 +338,8 @@ impl JsonMemberIndex {
         let mask = builtin.bitcast[u64](self.buckets.len() - 1)
         let count = self.entries.len()
         for i in 0..count {
-            let mut entry = self.entries.index_get(i)
-            let bucket = builtin.bitcast[i64](entry.hash & mask)
-            entry.next = self.buckets.index_get(bucket)
-            self.entries.index_set(i, entry)
+            let bucket = builtin.bitcast[i64](self.entries.as_slice()[i].hash & mask)
+            self.entries.as_mut_slice()[i].next = self.buckets.index_get(bucket)
             self.buckets.index_set(bucket, i)
         }
     }
@@ -374,9 +372,8 @@ impl JsonMemberIndex {
         let count = self.entries.len()
         let mut i = 0
         while i < count {
-            let mut entry = self.entries.index_get(i)
-            entry.hash = json_hash_quoted_key(source, entry.member[0].key, self.seed)
-            self.entries.index_set(i, entry)
+            let key = self.entries.as_slice()[i].member[0].key
+            self.entries.as_mut_slice()[i].hash = json_hash_quoted_key(source, key, self.seed)
             i += 1
         }
         let bucket_count = self.buckets.len()
@@ -433,7 +430,7 @@ impl JsonMemberIndex {
         let mut walk = head
         while walk >= 0 && chain_len <= JSON_OBJECT_INDEX_MAX_CHAIN {
             chain_len += 1
-            walk = self.entries.index_get(walk).next
+            walk = self.entries.as_slice()[walk].next
         }
         let entry_idx = self.entries.len()
         self.entries.try_push(JsonMemberIndexEntry {
@@ -466,14 +463,13 @@ impl JsonMemberIndex {
         let bucket = builtin.bitcast[i64](hash & mask)
         let mut idx = self.buckets.index_get(bucket)
         while idx >= 0 {
-            let entry = self.entries.index_get(idx)
-            if entry.hash == hash {
+            if self.entries.as_slice()[idx].hash == hash {
                 self.comparisons += 1
-                if json_key_matches(source, entry.member[0].key, query_source, key, true) {
-                    return entry.member
+                if json_key_matches(source, self.entries.as_slice()[idx].member[0].key, query_source, key, true) {
+                    return self.entries.as_slice()[idx].member
                 }
             }
-            idx = entry.next
+            idx = self.entries.as_slice()[idx].next
         }
         let empty: []mut JsonMember = []
         return empty
@@ -626,20 +622,16 @@ fn json_read_data(source: String, start: i64, path: []JsonPathStep, depth: i64) 
     return Err(json_error(path, pos, "expected JSON value"))
 }
 
-fn json_read_child_push(source: String, pos: i64, path: []JsonPathStep, depth: i64, move vals: Vec[JsonData]) -> Result[(i64, Vec[JsonData]), JsonPathError] {
-    let v = json_read_data(source, pos, path, depth + 1)?
-    let end_pos = v.span.end
-    let mut out = move vals
-    out.push(v)
-    return Ok((end_pos, move out))
+fn json_read_child(source: String, pos: i64, path: []JsonPathStep, depth: i64, key: JsonSpan, head: []mut JsonMember) -> Result[[]mut JsonMember, JsonPathError] {
+    let child = json_read_data(source, pos, path, depth + 1)?
+    return Ok([JsonMember { key: key, value: child, next: head }])
 }
 
 fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i64, object: bool) -> Result[JsonData, JsonPathError] {
     let close = if object { 125 } else { 93 }
     let kind = if object { JsonKind.Object } else { JsonKind.Array }
     let mut pos = json_skip_ws(source, start + 1)
-    let mut keys = Vec[JsonSpan].new()
-    let mut vals = Vec[JsonData].new()
+    let mut children: []mut JsonMember = []
     let mut index = 0
     if json_byte(source, pos) == close { return Ok(json_atom(kind, start, pos + 1)) }
     let input = JsonInput.open(source)
@@ -653,13 +645,7 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
             step.key = key
             step.index = -1
             if index >= JSON_OBJECT_INDEX_THRESHOLD && !member_index.active && !member_index.degraded {
-                let mut seeded: []mut JsonMember = []
-                let mut si = keys.len() - 1
-                while si >= 0 {
-                    seeded = [JsonMember { key: keys.index_get(si), value: json_atom(JsonKind.Null, 0, 0), next: seeded }]
-                    si -= 1
-                }
-                let _ = member_index.activate(input, seeded, index + 1)
+                let _ = member_index.activate(input, children, index + 1)
             }
             if member_index.active && !member_index.degraded {
                 let empty_list: []mut JsonMember = []
@@ -667,10 +653,12 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
                     return Err(json_error([step], pos, "duplicate object key"))
                 }
             } else {
-                for ki in 0..keys.len() {
-                    if json_key_matches(input, keys.index_get(ki), input, key, true) {
+                let mut cursor = children
+                while cursor.len() > 0 {
+                    if json_key_matches(input, cursor[0].key, input, key, true) {
                         return Err(json_error([step], pos, "duplicate object key"))
                     }
+                    cursor = cursor[0].next
                 }
             }
             pos = json_skip_ws(source, key.end)
@@ -678,22 +666,19 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
             pos += 1
         }
         let child_path: []JsonPathStep = [step]
-        let (value_end, next_vals) = json_read_child_push(source, pos, child_path, depth, move vals)?
-        vals = move next_vals
-        keys.push(key)
+        children = json_read_child(source, pos, child_path, depth, key, children)?
+        let value_end = children[0].value.span.end
         if object && member_index.active {
-            let entry: []mut JsonMember = [JsonMember { key: key, value: json_atom(JsonKind.Null, 0, 0), next: [] }]
-            let _ = member_index.insert(input, entry)
+            let _ = member_index.insert(input, children)
         }
         index += 1
         pos = json_skip_ws(source, value_end)
         let delimiter = json_byte(source, pos)
         if delimiter == close {
             let mut ordered: []mut JsonMember = []
-            let mut oi = vals.len() - 1
-            while oi >= 0 {
-                ordered = [JsonMember { key: keys.index_get(oi), value: vals.index_get(oi), next: ordered }]
-                oi -= 1
+            for i in 0..index {
+                ordered = [JsonMember { key: children[0].key, value: children[0].value, next: ordered }]
+                children = children[0].next
             }
             return Ok(JsonData { span: JsonSpan { start: start, end: pos + 1 }, kind: kind, children: ordered })
         }

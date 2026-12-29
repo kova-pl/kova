@@ -1,0 +1,146 @@
+package kov2069_manager_slots_test
+
+import std.collections.{ManagerSlots, CollectionErrorKind}
+import std.mem.{ArenaMgr, ByteSize}
+import std.err.{isolate}
+import std.ffi.{out_i64}
+
+@repr(align: 16)
+@unique
+struct Item { id: i64, log: *mut i64 }
+
+impl Drop for Item {
+    fn drop(move self) -> void {
+        unsafe { *self.log = *self.log * 10 + self.id }
+    }
+}
+
+fn trap_rollback() -> i64 {
+    let arena = ArenaMgr.new(ByteSize.b(4096))
+    defer arena.destroy()
+    let mut out = out_i64()
+    let p = out.as_mut_ptr()
+    {
+        let mut s = ManagerSlots[Item].new_in(arena)
+        let addr = unsafe { builtin.addr(builtin.stack_addr(s)) }
+        let res = isolate(|| -> void {
+            let owner = unsafe { ptr.from_addr[*mut ManagerSlots[Item]](addr) }
+            unsafe {
+                let _ = (*owner).construct(1, 3, |mut g: ManagerSlots[Item]| -> Result[void, CollectionErrorKind] {
+                    g.write(1, Item { id: 1, log: p }) catch { assert(false) }
+                    g.write(1, Item { id: 2, log: p }) catch { assert(false) }
+                    assert_msg(false, "trap")
+                    return Ok(void)
+                })
+            }
+        })
+        let Err(e) = res else { return 1 }
+        assert(e.message == "trap")
+        assert_eq(s.generation(), 2)
+        assert_eq(s.initialized(), 0)
+    }
+    assert_eq(unsafe { *p }, 21)
+    return 0
+}
+
+fn fail_step() -> Result[void, CollectionErrorKind] {
+    return Err(CollectionErrorKind.BudgetExceeded)
+}
+
+fn empty(mut guard: ManagerSlots[Item]) -> Result[void, CollectionErrorKind] {
+    assert_eq(guard.initialized(), 0)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    assert_eq(trap_rollback(), 0)
+    assert_eq(builtin.align_of[Item](), 16)
+    let arena = ArenaMgr.new(ByteSize.b(4096))
+    defer arena.destroy()
+    {
+        assert_eq(builtin.align_of[i64](), 8)
+        let mut words = ManagerSlots[i64].new_in(arena)
+        words.construct(1, 1, |mut g: ManagerSlots[i64]| -> Result[void, CollectionErrorKind] {
+            g.write(1, 42) catch { assert(false) }
+            return Ok(void)
+        }) catch { return 11 }
+        assert(words.recycle(1))
+        words.construct(2, 1, |mut g: ManagerSlots[i64]| -> Result[void, CollectionErrorKind] {
+            let Err(old) = g.write(1, 17) else { return Err(CollectionErrorKind.InvalidHandle) }
+            assert(old.kind == CollectionErrorKind.InvalidHandle)
+            assert_eq(old.value, 17)
+            assert_eq(g.initialized(), 0)
+            g.write(2, 99) catch { assert(false) }
+            let Err(extra) = g.write(2, 13) else { return Err(CollectionErrorKind.InvalidHandle) }
+            assert_eq(extra.value, 13)
+            if let Some(_) = g.take_last(2) { assert(false) }
+            assert(!g.recycle(2))
+            return Ok(void)
+        }) catch { return 12 }
+        assert_eq(words.take_last(2) ?? 0, 99)
+    }
+    let mut out = out_i64()
+    let p = out.as_mut_ptr()
+    {
+        let mut s = ManagerSlots[Item].new_in(arena)
+        let before = arena.used()
+        let Err(overflow) = s.construct(1, 9223372036854775807, empty) else { return 1 }
+        assert(overflow == CollectionErrorKind.CapacityExceeded)
+        assert_eq(arena.used(), before)
+        s.construct(1, 0, empty) catch { return 2 }
+        assert_eq(arena.used(), before)
+        assert(s.recycle(1))
+        let Err(unwritten) = s.construct(2, 1, empty) else { return 3 }
+        assert(unwritten == CollectionErrorKind.RangeMismatch)
+        assert_eq(unsafe { *p }, 0)
+
+        let partial = s.construct(3, 4, |mut g: ManagerSlots[Item]| -> Result[void, CollectionErrorKind] {
+            g.write(3, Item { id: 1, log: p }) catch { assert(false) }
+            g.write(3, Item { id: 2, log: p }) catch { assert(false) }
+            assert_eq(g.initialized(), 2)
+            fail_step()?
+            return Ok(void)
+        })
+        let Err(reason) = partial else { return 4 }
+        assert(reason == CollectionErrorKind.BudgetExceeded)
+        assert_eq(unsafe { *p }, 21)
+        assert_eq(s.initialized(), 0)
+        assert_eq(s.generation(), 4)
+        let allocated = arena.used()
+        assert(allocated > before)
+
+        let short = s.construct(4, 2, |mut g: ManagerSlots[Item]| -> Result[void, CollectionErrorKind] {
+            g.write(4, Item { id: 3, log: p }) catch { assert(false) }
+            return Ok(void)
+        })
+        let Err(incomplete) = short else { return 5 }
+        assert(incomplete == CollectionErrorKind.RangeMismatch)
+        assert_eq(unsafe { *p }, 213)
+        let Err(stale) = s.construct(4, 0, empty) else { return 6 }
+        assert(stale == CollectionErrorKind.InvalidHandle)
+
+        s.construct(5, 2, |mut g: ManagerSlots[Item]| -> Result[void, CollectionErrorKind] {
+            g.write(5, Item { id: 4, log: p }) catch { assert(false) }
+            g.write(5, Item { id: 5, log: p }) catch { assert(false) }
+            return Ok(void)
+        }) catch { return 7 }
+        assert(!s.recycle(4))
+        if let Some(_) = s.take_last(4) { return 8 }
+        assert_eq(s.initialized(), 2)
+        {
+            let Some(move last) = s.take_last(5) else { return 9 }
+            assert_eq(last.id, 5)
+            assert(s.recycle(5))
+            assert_eq(unsafe { *p }, 2134)
+        }
+        assert_eq(unsafe { *p }, 21345)
+        s.construct(6, 1, |mut g: ManagerSlots[Item]| -> Result[void, CollectionErrorKind] {
+            g.write(6, Item { id: 6, log: p }) catch { assert(false) }
+            return Ok(void)
+        }) catch { return 10 }
+        assert_eq(arena.used(), allocated)
+        assert_eq(unsafe { *p }, 21345)
+    }
+    assert_eq(unsafe { *p }, 213456)
+    return 0
+}

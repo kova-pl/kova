@@ -2,6 +2,7 @@
 
 package std.collections
 
+import std.cmp.{Eq, Ord, Ordering, PartialEq, PartialOrd}
 import std.contracts.collections.{spec_slice_range_valid}
 
 import std.mem.{BitwiseCopy}
@@ -160,7 +161,8 @@ impl[T] Vec[T] {
         staged.tagged = tagged
     }
 
-    // Only move the initialized prefix after the new allocation succeeds.
+    // After allocation succeeds, move the initialized prefix and its drop
+    // obligations to the new buffer without dropping the old slots.
     @no_suspend
     fn reallocate_to(mut self, next: i64) -> bool {
         let stride = contiguous_stride[T]()
@@ -213,6 +215,7 @@ impl[T] Vec[T] {
         return Ok(void)
     }
 
+    // A raw load transfers ownership only when the old slot is retired.
     @no_alloc
     @no_suspend
     fn read(self, index: i64) -> T {
@@ -436,17 +439,6 @@ impl[T] Vec[T] {
         }
     }
 
-
-    pub fn clone(self) -> Vec[T] {
-        let mut output = Vec[T].with_capacity(self.len())
-        let mut index = 0
-        while index < self.len() {
-            output.push(self.read(index))
-            index += 1
-        }
-        return output
-    }
-
     /// COL-00 / COL-06: Explicit `shrink_to_fit` returning a compacted owner
     /// whose capacity matches `len()`, releasing the oversized backing buffer
     /// (pop/remove/clear never shrink implicitly).
@@ -482,16 +474,8 @@ impl[T] Vec[T] {
         if !spec_slice_range_valid(self.len(), start, end) {
             return Err(CollectionErrorKind.IndexOutOfRange)
         }
-        for index in start..end { visit(self.read(index)) }
-        return Ok(void)
-    }
-
-    /// Transform a half-open range in place.
-    pub fn for_each_range_mut(mut self, start: i64, end: i64, transform: fn(T) -> T) -> Result[void, CollectionErrorKind] {
-        if !spec_slice_range_valid(self.len(), start, end) {
-            return Err(CollectionErrorKind.IndexOutOfRange)
-        }
-        for index in start..end { self.write(index, transform(self.read(index))) }
+        let source = self.as_slice()
+        for index in start..end { visit(source[index]) }
         return Ok(void)
     }
 
@@ -507,9 +491,10 @@ impl[T] Vec[T] {
     @no_suspend
     pub fn swap(mut self, first: i64, second: i64) -> bool {
         if !self.contains_index(first) || !self.contains_index(second) { return false }
+        if first == second { return true }
         let saved = self.read(first)
         self.write(first, self.read(second))
-        self.write(second, saved)
+        self.write(second, move saved)
         return true
     }
 
@@ -558,9 +543,7 @@ impl[T] Vec[T] {
         }
         let mut end = count - 1
         while end > 0 {
-            let value = self.read(0)
-            self.write(0, self.read(end))
-            self.write(end, move value)
+            let _swapped = self.swap(0, end)
             self.sift_down(0, end, less)
             end -= 1
         }
@@ -577,10 +560,10 @@ impl[T] Vec[T] {
         while parent * 2 + 1 < end {
             let mut child = parent * 2 + 1
             let right = child + 1
-            if right < end && less(self.read(child), self.read(right)) {
+            if right < end && less(self.as_slice()[child], self.as_slice()[right]) {
                 child = right
             }
-            if !less(self.read(parent), self.read(child)) { return }
+            if !less(self.as_slice()[parent], self.as_slice()[child]) { return }
             let _swapped = self.swap(parent, child)
             parent = child
         }
@@ -684,14 +667,6 @@ impl[T] Vec[T] {
         }
     }
 
-    @no_alloc
-    @no_suspend
-    @inline(always)
-    pub fn index_get(self, index: i64) -> T {
-        assert_msg(self.contains_index(index), "Vec index out of bounds")
-        return self.read(index)
-    }
-
     @inline(always)
     @no_suspend
     pub fn index_set(mut self, index: i64, move value: T) -> void {
@@ -704,6 +679,25 @@ impl[T] Vec[T] {
     }
 
     pub fn iter_len(self) -> i64 { return self.len() }
+}
+
+impl[T: Copy] Vec[T] {
+    /// Transform a half-open range in place.
+    pub fn for_each_range_mut(mut self, start: i64, end: i64, transform: fn(T) -> T) -> Result[void, CollectionErrorKind] {
+        if !spec_slice_range_valid(self.len(), start, end) {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        for index in start..end { self.write(index, transform(self.read(index))) }
+        return Ok(void)
+    }
+
+    @no_alloc
+    @no_suspend
+    @inline(always)
+    pub fn index_get(self, index: i64) -> T {
+        assert_msg(self.contains_index(index), "Vec index out of bounds")
+        return self.read(index)
+    }
 
     @no_alloc
     @no_suspend
@@ -715,11 +709,45 @@ impl[T] Vec[T] {
     }
 }
 
-// Stage1 does not enforce imported impl bounds at every call site. Reflect
-// the element type to prevent accidental duplication of owning values.
+impl[T: Clone] Vec[T] {
+    /// Build an independent owner by cloning each borrowed source element.
+    pub fn clone(self) -> Vec[T] {
+        let mut output = Vec[T].with_capacity(self.len())
+        let source = self.as_slice()
+        let mut index: i64 = 0
+        while index < source.len() {
+            let element = vec_clone_element[T](source[index])
+            output.push(move element)
+            index += 1
+        }
+        return output
+    }
+
+    /// Construct independent elements from one-slot borrows. On failure,
+    /// destroy the initialized prefix in reverse and leave the source intact.
+    pub fn try_clone_with(self, clone_element: fn([]T) -> Result[T, CollectionErrorKind]) -> Result[Vec[T], CollectionErrorKind] {
+        let mut output = Vec[T].try_with_capacity(self.len()) catch kind { return Err(kind) }
+        let source = self.as_slice()
+        for index in 0..source.len() {
+            let element = clone_element(source[index..index + 1]) catch kind {
+                output.truncate(0)
+                return Err(kind)
+            }
+            output.push(move element)
+        }
+        return Ok(move output)
+    }
+}
+
+// Bind a borrowed element to T so generic Clone dispatch can resolve it.
+fn vec_clone_element[T: Clone](value: T) -> T {
+    return value.clone()
+}
+
+// Block-copy operations also restrict the representation to supported scalars.
 struct VecCopySlot[T] { value: T }
 
-impl[T: BitwiseCopy] Vec[T] {
+impl[T: Copy + BitwiseCopy] Vec[T] {
     pub fn extend(mut self, other: Vec[T]) -> void {
         let count = other.len()
         let mut index = 0
@@ -875,6 +903,43 @@ impl[T] Drop for Vec[T] {
     }
 }
 
+impl[T: PartialEq] PartialEq for Vec[T] {
+    @no_suspend
+    pub fn eq(self, other: Vec[T]) -> bool {
+        for i in 0..self.len() {
+            if i == other.len() { return false }
+            if !self.as_slice()[i].eq(other.as_slice()[i]) { return false }
+        }
+        return self.len().eq(other.len())
+    }
+}
+
+impl[T: Eq] Eq for Vec[T] {}
+
+impl[T: PartialOrd] PartialOrd for Vec[T] {
+    @no_suspend
+    pub fn partial_cmp(self, other: Vec[T]) -> Option[Ordering] {
+        for i in 0..self.len() {
+            if i == other.len() { return Some(Ordering.Greater) }
+            let Some(c) = self.as_slice()[i].partial_cmp(other.as_slice()[i]) else { return None }
+            if !c.is_eq() { return Some(c) }
+        }
+        return self.len().partial_cmp(other.len())
+    }
+}
+
+impl[T: Ord] Ord for Vec[T] {
+    @no_suspend
+    pub fn cmp(self, other: Vec[T]) -> Ordering {
+        for i in 0..self.len() {
+            if i == other.len() { return Ordering.Greater }
+            let c = self.as_slice()[i].cmp(other.as_slice()[i])
+            if !c.is_eq() { return c }
+        }
+        return self.len().cmp(other.len())
+    }
+}
+
 /// The checked, internal ownership handoff from `Vec` to a consuming iterator.
 /// `head` is the first unyielded element and `tail` is one past the last live
 /// element. The owner keeps the original allocation domain and capacity bits.
@@ -972,7 +1037,7 @@ impl[T] BoundedVec[T] {
                 value: move value,
             })
         }
-        unsafe { ptr_store[T](self.data, self.count, move value) }
+        RawSlots[T] { address: self.data }.write(self.count, move value)
         self.count += 1
         return Ok(void)
     }
@@ -995,7 +1060,7 @@ impl[T] BoundedVec[T] {
                 value: move value,
             })
         }
-        let previous = unsafe { ptr_load[T](self.data, index) }
+        let previous = RawSlots[T] { address: self.data }.read(index)
         unsafe { ptr_store[T](self.data, index, move value) }
         return Ok(move previous)
     }
@@ -1008,18 +1073,20 @@ impl[T] BoundedVec[T] {
         return Some(unsafe { ptr_load[T](self.data, self.count) })
     }
 
+    /// Borrow only initialized slots. End the borrow before any mutation.
     @no_alloc
     @no_suspend
-    pub fn get(self, index: i64) -> Option[T] {
-        if index < 0 || index >= self.count { return None }
-        return Some(unsafe { ptr_load[T](self.data, index) })
+    @inline(always)
+    pub fn as_slice(self) -> []T {
+        let [..items] = buffer_slice[T](self.data, self.count)
+        return items
     }
 
     fn drop_prefix(self) -> void {
         let mut index = self.count
         while index > 0 {
             index -= 1
-            let _element = unsafe { ptr_load[T](self.data, index) }
+            let _element = RawSlots[T] { address: self.data }.read(index)
         }
     }
 
@@ -1030,6 +1097,15 @@ impl[T] BoundedVec[T] {
     }
 
     pub fn iter_len(self) -> i64 { return self.len() }
+}
+
+impl[T: Copy] BoundedVec[T] {
+    @no_alloc
+    @no_suspend
+    pub fn get(self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.count { return None }
+        return Some(unsafe { ptr_load[T](self.data, index) })
+    }
 
     @no_alloc
     @no_suspend
@@ -1046,26 +1122,5 @@ impl[T] Drop for BoundedVec[T] {
     fn drop(move self) -> void {
         self.drop_prefix()
         buffer_destroy(self.data, self.tagged, contiguous_align[T]())
-    }
-}
-
-// A non-owning view of uninitialized or partially initialized storage.
-// The owning collection tracks occupancy and must drop only its live slots.
-@internal
-pub struct RawSlots[T] {
-    pub address: i64,
-}
-
-impl[T] RawSlots[T] {
-    @no_alloc
-    @no_suspend
-    pub fn read(self, index: i64) -> T {
-        return unsafe { ptr_load[T](self.address, index) }
-    }
-
-    @no_alloc
-    @no_suspend
-    pub fn write(self, index: i64, move value: T) -> void {
-        unsafe { ptr_store[T](self.address, index, move value) }
     }
 }

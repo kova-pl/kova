@@ -6,7 +6,7 @@ import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
     HIR_CONTRACT_ENSURES,
     HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFLAG_DYN_SYNC,
-    HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
+    HIR_EXPR_CALL, HIR_EXPR_LOCAL, HIR_SOURCE_STD, HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
     HIR_INVOKE_ONCE, hir_has_writer_param, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
@@ -23,7 +23,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_BORROW_REF, CBPIR_FIELDF_BORROW_LARGE, CBPIR_TY_STRUCT, CBPIR_TY_ENUM, CBPIR_TY_ARRAY,
     CBPIR_GLOBAL_RODATA, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_CORO,
     CBPIR_MOD_HAS_TLS, CBPIR_NONE, CBPIR_OP_EXPR_STMT, CBPIR_OP_FIELD, CBPIR_OP_LET,
-    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_XTAG_VALUE,
+    CBPIR_OP_STORE, CBPIR_OP_CAST, CBPIR_CONST_INT, CBPIR_OP_CONST, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_RETURN, CBPIR_OP_VAR, CBPIR_XTAG_VALUE,
 }
 import stage1.pir.hir_to_cbpir_agg.{
     H2C_FIELDF_TRAIT_NO_SUSPEND, H2C_GLOBALF_SUSPEND_VTABLE,
@@ -35,7 +35,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_register_param_drops, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_enter_exclusive, h2c_drop_permit_env, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_type_contains_any_suspend_cb}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -164,7 +164,7 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
                 name_sym: psym,
                 type_id: ptid,
                 align: 0,
-                flags: pflags,
+                flags: pflags
             }) catch { return Err("hir_to_cbpir: oom func params") }
             pi += 1
         }
@@ -245,7 +245,7 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
             tls_dtor_fn: CBPIR_NONE,
             flags: flags,
             pod_index: CBPIR_NONE,
-            effect_mask: f.effect_flags,
+            effect_mask: f.effect_flags
         }) catch { return Err("hir_to_cbpir: oom func decls") }
         i += 1
     }
@@ -275,7 +275,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                 kind: CBPIR_GLOBAL_RODATA, flags: 0, pad: 0, name_sym: name,
                 target_sym: CBPIR_NONE, type_id: h2c_map_ty(ctx, blob.type_id),
                 extra_start: start, extra_len: h2c_u32(ctx.pool.extra_u32.len()) - start,
-                context_id: builtin.to[u64](blob.byte_len),
+                context_id: builtin.to[u64](blob.byte_len)
             }) catch { return Err("hir_to_cbpir: oom rodata global") }
         } else if g.is_tls {
             ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_TLS
@@ -291,7 +291,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                 type_id: h2c_map_ty(ctx, g.type_id),
                 extra_start: 0,
                 extra_len: 0,
-                context_id: 0,
+                context_id: 0
             }) catch { return Err("hir_to_cbpir: oom tls global") }
             ctx.global_map.push(gid)
         } else if g.kind != 0 {
@@ -307,7 +307,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                 type_id: h2c_map_ty(ctx, g.type_id),
                 extra_start: 0,
                 extra_len: 0,
-                context_id: 0,
+                context_id: 0
             }) catch { return Err("hir_to_cbpir: oom global") }
             ctx.global_map.push(gid)
         } else {
@@ -353,7 +353,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                                 name_sym: psym,
                                 type_id: h2c_map_ty(ctx, pm.type_id),
                                 align: 0,
-                                flags: pflags,
+                                flags: pflags
                             }) catch { return Err("hir_to_cbpir: oom trait method params") }
                             pi += 1
                         }
@@ -362,7 +362,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                             name_sym: mname_sym,
                             params_start: pstart,
                             params_len: tm.param_len,
-                            tag: h2c_map_ty(ctx, tm.ret_type),
+                            tag: h2c_map_ty(ctx, tm.ret_type)
                         }) catch { return Err("hir_to_cbpir: oom trait method variant") }
                         mi += 1
                     }
@@ -429,8 +429,8 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         if has_generic_m { i += 1; continue }
         let trait_name = ctx.hir.pool.sym_text(im.trait_sym)
 
-        // Resolve HirTraitDef for im.trait_sym; built-in traits (e.g. Drop, Eq, Clone, Debug)
-        // have no HirTraitDef and no `dyn Trait` vtable.
+        // A local trait can share its short name with an imported marker.
+        // Retain name lookup for legacy impls without a resolved trait ID.
         let resolved = ctx.hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
         let mut trait_def_idx: i64 = -1
         if resolved != HIR_NONE && hir_i64(resolved) < ctx.hir.traits.len() {
@@ -669,7 +669,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
             type_id: concrete_cb_tid,
             extra_start: extra_start,
             extra_len: vt_len,
-            context_id: 0,
+            context_id: 0
         }) catch { return Err("hir_to_cbpir: oom vtable global") }
 
         let vkey = h2c_vtable_key(trait_cb_tid, concrete_cb_tid)
@@ -710,12 +710,29 @@ fn h2c_emit_files(mut ctx: H2cCtx, file_paths: DomainVec[String]) -> Result[void
 }
 
 fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
-    // Pre-scan HIR expressions to record every closure's body expression.
+    // Identify the permit discard continuation by ABI slot before lowering
+    // any bodies. Expression hooks operate on private copies of H2cCtx.
+    let native_task = ctx.hir.module.sdk_origin == HIR_SOURCE_STD && ctx.hir.module.pkg_name == "std.task"
+    let mut native_discard_cid = HIR_NONE
     let mut ei: i64 = 0
     while ei < ctx.hir.exprs.len() {
         let ex = ctx.hir.exprs.index_get(ei)
         if ex.kind == HIR_EXPR_CLOSURE {
             let _ = ctx.closure_body_exprs.insert(hir_i64(ex.data0), ex.data1)
+        } else if native_task && ex.kind == HIR_EXPR_CALL && ex.data2 == 3 &&
+                  hir_i64(ex.data0) < ctx.hir.funcs.len() &&
+                  ctx.hir.pool.sym_text(ctx.hir.funcs.index_get(hir_i64(ex.data0)).name_sym) == "keel_vthread_spawn_permit_commit" {
+            let discard = ctx.hir.exprs.index_get(hir_i64(ctx.hir.extra_u32.index_get(hir_i64(ex.data1) + 2)))
+            if discard.kind != HIR_EXPR_LOCAL { return Err("expected native discard callback") }
+            let cid = ctx.hir.locals.index_get(hir_i64(discard.data0)).closure_id
+            if cid == HIR_NONE { return Err("missing native discard closure") }
+            // Only the limiter embeds a NativeTask header. Explicit permits
+            // store an owned callable and run ordinary typed drop glue.
+            let owner = ctx.hir.closures.index_get(hir_i64(cid)).owner_fn_id
+            let origin = ctx.hir.funcs.index_get(hir_i64(owner))
+            if ctx.hir.pool.sym_text(origin.link_sym) == "kova_fn_std_task__LimitMgr.__spawn_native" {
+                native_discard_cid = cid
+            }
         }
         ei += 1
     }
@@ -804,7 +821,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
         pb.hir_fn_id = cl.lifted_fn_id
         pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
         if cl.may_suspend { pb.may_suspend = true; pb.has_coro = true }
-        if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE || cl.invoke_mode == HIR_INVOKE_ONCE || !cl.is_send {
+        if !cl.is_send {
             pb.pinned = true
         }
         let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
@@ -815,9 +832,33 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
         // and binds all closure params automatically by name_sym.
         let fdecl = ctx.pool.funcs.index_get(h2c_i64(cb_fn_id))
         let mut env_param_val = CBPIR_NONE
-        if cl.capture_len > 0 && fdecl.params_len > 0 {
+        if (cl.capture_len > 0 || cl.invoke_mode == HIR_INVOKE_EXCLUSIVE) && fdecl.params_len > 0 {
             let pf0 = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start))
             env_param_val = pb.emit_val(CBPIR_OP_VAR, 0, pf0.type_id, pf0.name_sym, 0, 0, cl.span)
+        }
+
+        let cleanups = DomainVec[u32].with_capacity(hir_i64(cl.capture_len))
+        defer cleanups.drop()
+        if cl.closure_id == native_discard_cid {
+            let permit = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start))
+            let arg = pb.emit_val(CBPIR_OP_VAR, 0, permit.type_id, permit.name_sym, 0, 0, cl.span)
+            pb = h2c_drop_permit_env(mut ctx, pb, arg, stmt_insts, cl.span)?
+        }
+        let binding = ctx.hir.closure_binding(cl)
+        pb = h2c_register_owned_params(mut ctx, pb, hir_i64(binding.remaining_start),
+            binding.remaining_len, 0, cl.span, stmt_insts, cleanups)?
+        if cl.invoke_mode == HIR_INVOKE_ONCE && cl.capture_len > 0 {
+            // Transfer all owned fields before entering user code. The
+            // caller's environment guard must no longer destroy them.
+            let ptr = h2c_mut_arg_ptr_type(mut ctx, ctx.u64_tid)?
+            let header = pb.emit_val(CBPIR_OP_CAST, 0, ptr, env_param_val, 0, 0, cl.span)
+            let zero = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)?
+            let z = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zero, 0, 0, cl.span)
+            stmt_insts.push(pb.emit_stmt(CBPIR_OP_STORE, 0, ctx.void_tid, header, z, 0, cl.span))
+        } else if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE && env_param_val != CBPIR_NONE {
+            let guard = h2c_enter_exclusive(mut ctx, pb, env_param_val, cl.capture_len + 1, cl.span, stmt_insts)?
+            pb = guard.1
+            cleanups.push(guard.0)
         }
 
         // Borrowed slots contain source addresses. Repeatable owned captures
@@ -826,12 +867,13 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             let cap = ctx.hir.captures.index_get(hir_i64(cl.capture_start) + k)
             let csym = ctx.pool.intern_sym(ctx.hir.pool.sym_text(cap.name_sym))?
             let storage = h2c_map_ty(ctx, cap.env_type_id)
-            let field = pb.emit_val(CBPIR_OP_FIELD, 0, storage, env_param_val, h2c_u32(k), csym, cl.span)
-            if cap.is_consumed {
+            let field = pb.emit_val(CBPIR_OP_FIELD, 0, storage, env_param_val, h2c_u32(k + 1), csym, cl.span)
+            if cap.is_consumed || (cl.invoke_mode == HIR_INVOKE_ONCE && cap.by_move) {
                 // Only a once invocation takes ownership of the slot.
                 let sr = h2c_local_sym(mut ctx, pb, cap.local_id)?
                 pb = sr.1
                 stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sr.0, field, storage, cl.span))
+                pb = h2c_register_local_drop(mut ctx, pb, cap.local_id, sr.0, cap.type_id, storage, cl.span, stmt_insts, cleanups)?
             } else {
                 let mut addr = field
                 if cap.by_move {
@@ -846,12 +888,6 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
                 let _ = pb.capture_addr.insert(hir_i64(cap.local_id), addr)
             }
         }
-
-        // Lifted closures build their own entry block outside h2c_lower_block.
-        let cleanups = DomainVec[u32].with_capacity(0)
-        defer cleanups.drop()
-        let lifted = ctx.hir.funcs.index_get(hir_i64(cl.lifted_fn_id))
-        pb = h2c_register_param_drops(mut ctx, pb, lifted, 0, cl.span, stmt_insts, cleanups)?
 
         let mut tail_inst = CBPIR_NONE
         if let Some(body_eid) = ctx.closure_body_exprs.get(hir_i64(cl.closure_id)) {
@@ -895,6 +931,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             cleanups_len: h2c_u32(cleanups.len()),
             flags: CBPIR_BLKF_ENTRY
         })
+        if verify_cleanup { cleanup_record_guards(guards, cb_fn_id, pb) }
         let commit_res = h2c_commit_pod(mut ctx, pb, cl.span)
         pb.destroy()
         commit_res?
@@ -1045,7 +1082,7 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
         str_tid: 17,
         mod_flags: hir.module.module_flags,
         uses_suspend_closures: false,
-        emit_contract_checks: emit_contracts,
+        emit_contract_checks: emit_contracts
     }
     defer {
         ctx.pool.destroy()
@@ -1087,7 +1124,7 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
     if verify_cleanup {
         let structured = ctx.pool.serialize(ctx.mod_flags, pkg_name_sym, entry_fn_id, false)?
         defer structured.drop()
-        cleanup_check_lowered(hir, structured, guards)?
+        cleanup_check_lowered(hir, structured, guards, ctx.fn_map)?
     }
 
     // M23: run backend-agnostic coroutine splitter directly on the pool so

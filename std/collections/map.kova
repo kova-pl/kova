@@ -115,7 +115,7 @@ fn map_load_header(header: i64) -> MapHeader {
         return MapHeader {
             entries: 0, slots: 0, capacity: 0, length: 0, holes: 0, used: 0,
             seed: HashSeed.from_bits(0),
-            rank_index: 0, rank_index_valid: false, cursor_rank: -1, cursor_dense: -1, scan_steps: 0,
+            rank_index: 0, rank_index_valid: false, cursor_rank: -1, cursor_dense: -1, scan_steps: 0
         }
     }
     return unsafe { ptr_load[MapHeader](keel_typed_buf_data(header), 0) }
@@ -156,7 +156,7 @@ fn map_entry_view[K: Copy, V: Copy](entries: i64, index: i64) -> MapEntryView[K,
     let slot_ptr = map_entry_ptr[K, V](entries, index)
     return MapEntryView[K, V] {
         key: unsafe { (*slot_ptr).key },
-        value: unsafe { (*slot_ptr).value },
+        value: unsafe { (*slot_ptr).value }
     }
 }
 
@@ -294,7 +294,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         unsafe { keel_typed_buf_set_len(header, 1) }
         map_store_header(header, MapHeader {
             entries: entries, slots: slots, capacity: buckets, length: 0, holes: 0, used: 0, seed: self.seed,
-            rank_index: 0, rank_index_valid: false, cursor_rank: -1, cursor_dense: -1, scan_steps: 0,
+            rank_index: 0, rank_index_valid: false, cursor_rank: -1, cursor_dense: -1, scan_steps: 0
         })
         self.header = header
         return Ok(void)
@@ -333,7 +333,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
             reserved_capacity: self.capacity(),
             backing_units: if state.slots == 0 { 0 } else { unsafe { keel_typed_buf_cap(state.slots) } },
             reclaimable_slots: state.used - state.length,
-            arena_backed: self.is_arena_backed(),
+            arena_backed: self.is_arena_backed()
         }
     }
 
@@ -365,7 +365,8 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         return index
     }
 
-    fn rebuild_slots(self, mut state: MapHeader, capacity: i64) -> MapHeader {
+    fn rebuild_slots(self, initial: MapHeader, capacity: i64) -> MapHeader {
+        let mut state = initial
         map_fill_slots(state.slots, capacity, map_empty_slot())
         let mask = capacity - 1
         let mut index = 0
@@ -538,7 +539,8 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         return Ok(state)
     }
 
-    fn compact(self, mut state: MapHeader) -> MapHeader {
+    fn compact(self, initial: MapHeader) -> MapHeader {
+        let mut state = initial
         let data = unsafe { keel_typed_buf_data(state.entries) }
         let stride = contiguous_stride[MapEntry[K, V]]()
         let mut dst = 0
@@ -575,7 +577,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
     fn write_new_entry(mut self, mut state: MapHeader, move key: K, move value: V, hash: i64, bucket: i64, next_used: i64) {
         let next = state.length + state.holes
         map_store_entry[K, V](state.entries, next, MapEntry[K, V] {
-            hash: hash, bucket: bucket, alive: true, key: move key, value: move value,
+            hash: hash, bucket: bucket, alive: true, key: move key, value: move value
         })
         unsafe { keel_typed_buf_set_len(state.entries, next + 1) }
         map_write_slot(state.slots, bucket, next)
@@ -713,7 +715,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         if !map_can_insert_reserved(next, entries_cap, next_used, state.capacity) {
             return Err(CapacityRejected[MapEntryView[K, V]] {
                 kind: CollectionErrorKind.CapacityExceeded,
-                value: MapEntryView[K, V] { key: move key, value: move value },
+                value: MapEntryView[K, V] { key: move key, value: move value }
             })
         }
         self.write_new_entry(mut state, move key, move value, hash, bucket, next_used)
@@ -738,7 +740,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         if dense < 0 {
             return Err(ReplaceRejected[MapEntryView[K, V]] {
                 kind: CollectionErrorKind.IndexOutOfRange,
-                value: MapEntryView[K, V] { key: move key, value: move value },
+                value: MapEntryView[K, V] { key: move key, value: move value }
             })
         }
         return Ok(self.update_entry(state, dense, move key, move value))
@@ -805,7 +807,8 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         return Some(buffer_slice[V](address, 1))
     }
 
-    fn ensure_rank_index(self, mut state: MapHeader) -> MapHeader {
+    fn ensure_rank_index(self, initial: MapHeader) -> MapHeader {
+        let mut state = initial
         if state.holes == 0 || state.rank_index_valid {
             return state
         }
@@ -992,6 +995,15 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         return unsafe { keel_typed_buf_data(state.entries) } + dense * contiguous_stride[MapEntry[K, V]]()
     }
 
+    /// Borrow both fields without copying either owner. Rank skips tombstones.
+    pub fn entry_at(self, index: i64) -> Option[MapEntryRef[K, V]] {
+        let state = map_load_header(self.header)
+        if index < 0 || index >= state.length { return None }
+        let dense = if state.holes == 0 { index } else { self.dense_index_for_rank(state, index) }
+        if dense < 0 { return None }
+        return Some(map_entry_ref[K, V](state.entries, dense))
+    }
+
     /// Borrow a key by iteration rank. The handle exposes a read-only slice.
     pub fn key_at(mut self, index: i64) -> Option[MapKeyView[K]] {
         let address = self.entry_address_at(index)
@@ -1116,6 +1128,17 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         return Some(MapEntryView[K, V] { key: move entry.key, value: move entry.value })
     }
 
+    /// Move every live entry into an owned batch for std.iter.generic.into_iter.
+    /// Pop from the tail to skip tombstones once, then restore dense order.
+    pub fn drain(mut self) -> Vec[MapEntryView[K, V]] {
+        let mut entries = Vec[MapEntryView[K, V]].with_capacity(self.len())
+        while let Some(move entry) = self.pop_entry() {
+            entries.push(move entry)
+        }
+        entries.reverse()
+        return move entries
+    }
+
     fn drop_live_entries(self, state: MapHeader) -> void {
         if state.length <= 0 { return }
         let data = unsafe { keel_typed_buf_data(state.entries) }
@@ -1180,7 +1203,8 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         self.clear_buckets(state)
     }
 
-    fn clear_buckets(mut self, mut state: MapHeader) -> void {
+    fn clear_buckets(mut self, initial: MapHeader) -> void {
+        let mut state = initial
         unsafe { keel_typed_buf_clear(state.entries) }
         map_invalidate_slots(state.slots)
         if state.rank_index != 0 {
@@ -1521,6 +1545,19 @@ impl[T: Eq + Hash] HashSet[T] {
         return self.map.get_borrowed[Q](query).is_some()
     }
 
+    pub fn drain(mut self) -> Vec[T] {
+        let mut members = Vec[T].with_capacity(self.len())
+        while let Some(move entry) = self.map.pop_entry() {
+            members.push(move entry.key)
+        }
+        return move members
+    }
+
+    pub fn member_at(self, index: i64) -> Option[[]T] {
+        let Some(entry) = self.map.entry_at(index) else { return None }
+        return Some(entry.key)
+    }
+
     pub fn key_at(mut self, index: i64) -> Option[MapKeyView[T]] {
         return self.map.key_at(index)
     }
@@ -1549,7 +1586,7 @@ impl[T: Eq + Hash] HashSet[T] {
             Ok(None) => Ok(None),
             Err(move rej) => Err(CapacityRejected[T] {
                 kind: rej.kind,
-                value: move rej.value.key,
+                value: move rej.value.key
             }),
         }
     }
@@ -1682,7 +1719,7 @@ impl[K: Eq + Hash, V, S: BuildHasher] Map[K, V, S] {
     pub fn new(move builder: S) -> Map[K, V, S] {
         return Map[K, V, S] {
             entries: HashMap[K, V].with_capacity_and_seed(0, HashSeed.new(0)),
-            builder: move builder,
+            builder: move builder
         }
     }
 
