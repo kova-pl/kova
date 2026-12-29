@@ -1,0 +1,93 @@
+{
+  "schema": "kov1915.refunds.v1",
+  "inputs": {
+    "pay": {"schema":1,"kind":"Paid","key":"payment","version":1,"units":100},
+    "a": {"schema":1,"kind":"Refunded","key":"tx-a","version":2,"units":60},
+    "b": {"schema":1,"kind":"Refunded","key":"tx-b","version":2,"units":60},
+    "retry_b": {"schema":1,"kind":"Refunded","key":"tx-b","version":3,"units":60},
+    "conflict": {"schema":1,"kind":"Refunded","key":"tx-a","version":2,"units":40},
+    "rest": {"schema":1,"kind":"Refunded","key":"tx-c","version":3,"units":40},
+    "legacy": {"schema":0,"kind":"Refunded","key":"old","version":2,"cents":60},
+    "future": {"schema":2,"kind":"Refunded","key":"new","version":2,"units":60},
+    "variant": {"schema":1,"kind":"Reversed","key":"other","version":2,"units":60},
+    "bad": {"schema":1,"kind":"Refunded","key":"bad","version":2,"units":"60"},
+    "zero": {"schema":1,"kind":"Refunded","key":"zero","version":2,"units":0}
+  },
+  "cases": [
+    {
+      "id":"concurrent_a_first",
+      "prepare":["a","b"],
+      "steps":[
+        {"input":"a","result":"Committed"},
+        {"input":"b","result":"StaleVersion"},
+        {"input":"retry_b","result":"OverRefund"},
+        {"input":"a","result":"Duplicate"},
+        {"input":"conflict","result":"KeyConflict"},
+        {"input":"rest","result":"Committed"}
+      ],
+      "requests":[["write","tx-a"],["write","tx-b"],["write","tx-b"],["write","tx-a"],["write","tx-a"],["write","tx-c"]],
+      "events":["pay","a","rest"],
+      "terminal":{"refunded":100,"pending":[],"local":"CleanedUp"}
+    },
+    {
+      "id":"concurrent_b_first",
+      "prepare":["a","b"],
+      "steps":[{"input":"b","result":"Committed"},{"input":"a","result":"StaleVersion"}],
+      "requests":[["write","tx-b"],["write","tx-a"]],
+      "events":["pay","b"],
+      "terminal":{"refunded":60,"pending":[],"local":"CleanedUp"}
+    },
+    {
+      "id":"wire_rejections",
+      "steps":[
+        {"input":"legacy","result":"LegacyEvent"},
+        {"input":"future","result":"UnknownVersion"},
+        {"input":"variant","result":"UnknownVariant"},
+        {"input":"bad","result":"InvalidInput"},
+        {"input":"zero","result":"NonPositive"}
+      ],
+      "requests":[["write","zero"]],
+      "events":["pay"],
+      "terminal":{"refunded":0,"pending":[],"local":"CleanedUp"}
+    },
+    {
+      "id":"lost_ack_confirmed",
+      "steps":[{"input":"a","fault":"lose_reply","result":"Reconciled"}],
+      "requests":[["write","tx-a"],["read","tx-a"]],
+      "events":["pay","a"],
+      "terminal":{"refunded":60,"pending":[],"local":"CleanedUp"}
+    },
+    {
+      "id":"lost_ack_read_failed",
+      "steps":[{"input":"a","fault":"lose_reply","read_fault":"disconnect",
+                "result":{"remote":"CommitUnknown","transaction_id":"tx-a","original":"CommitTimeout","reconciliation":"unknown"}}],
+      "requests":[["write","tx-a"],["read","tx-a"]],
+      "events":["pay","a"],
+      "terminal":{"refunded":60,"pending":["tx-a"],"local":"CleanedUp"}
+    },
+    {
+      "id":"restart_before_confirmation",
+      "steps":[
+        {"input":"a","fault":"lose_reply","read_fault":"disconnect",
+         "result":{"remote":"CommitUnknown","transaction_id":"tx-a","original":"CommitTimeout","reconciliation":"unknown"}},
+        {"restart":true,"input":"conflict","result":"KeyConflict"},
+        {"input":"a","result":"Reconciled"}
+      ],
+      "requests":[["write","tx-a"],["read","tx-a"],["read","tx-a"]],
+      "events":["pay","a"],
+      "terminal":{"refunded":60,"pending":[],"local":"CleanedUp"}
+    },
+    {
+      "id":"no_commit_evidence",
+      "steps":[
+        {"input":"a","fault":"disconnect",
+         "result":{"remote":"CommitUnknown","transaction_id":"tx-a","original":"CommitTimeout","reconciliation":"unknown"}},
+        {"restart":true,"input":"a",
+         "result":{"remote":"CommitUnknown","transaction_id":"tx-a","original":"CommitTimeout","reconciliation":"unknown"}}
+      ],
+      "requests":[["write","tx-a"],["read","tx-a"],["read","tx-a"]],
+      "events":["pay"],
+      "terminal":{"refunded":0,"pending":["tx-a"],"local":"CleanedUp"}
+    }
+  ]
+}

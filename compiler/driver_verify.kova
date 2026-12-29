@@ -2161,10 +2161,56 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
 
 // ── CLI Entrypoint (`kova verify ...`) ────────────────────────────────────────
 
+fn driver_verify_bmc(argv: DomainVec[String], compiler_exe: String,
+                     out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut root = env_get("KOVA_SOURCE_ROOT") ?? { host_path_dirname(compiler_exe) }
+    let mut script = host_path_join(root, "tools/fv_verify/bmc_cli.py")
+    let mut level: i64 = 0
+    while !scan_file_exists(script) && level < 4 {
+        root = host_path_dirname(root)
+        script = host_path_join(root, "tools/fv_verify/bmc_cli.py")
+        level += 1
+    }
+    let python = if env_get("PATHEXT").is_some() { "python" } else { "python3" }
+    if scan_file_exists(script) {
+        if let Ok(mut cmd) = Cmd.new(python) {
+            cmd.push_arg("-I")
+            cmd.push_arg("-B")
+            cmd.push_arg(script)
+            cmd.push_arg(compiler_exe)
+            let mut i: i64 = 2
+            while i < argv.len() {
+                cmd.push_arg(argv.index_get(i))
+                i += 1
+            }
+            cmd.set_timeout(Duration.from_millis(150000))
+            cmd.set_max_output_bytes(8388608)
+            if let Ok(response) = (move cmd).output() {
+                let body = response.stdout_str() catch { "" }
+                let code = response.exit_code
+                let suffix = "KOVA_BMC_END_" + fmt_i64(code)
+                let marker = if ends_with(body, "\r\n") { suffix + "\r\n" } else { suffix + "\n" }
+                if !response.timed_out && !response.signaled && response.stderr_len() == 0 &&
+                    ends_with(body, marker) && byte_len(body) > byte_len(marker) {
+                    return driver_write(byte_slice(body, 0, byte_len(body) - byte_len(marker)), out, code)
+                }
+            }
+        }
+    }
+    return driver_write("kova verify: z3-bmc helper unavailable or incomplete output\n", err, DRIVER_USAGE)
+}
+
 pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
                          out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     if argv.len() >= 3 && argv.index_get(2) == "reconcile" {
         return driver_verify_reconcile_cli(argv, out, err)
+    }
+    let mut backend_index: i64 = 2
+    while backend_index < argv.len() {
+        if argv.index_get(backend_index) == "--backend=z3-bmc" {
+            return driver_verify_bmc(argv, compiler_exe, out, err)
+        }
+        backend_index += 1
     }
     let revoked = DomainVec[String].new()
     defer revoked.destroy()

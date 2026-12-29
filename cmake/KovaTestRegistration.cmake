@@ -975,6 +975,16 @@ set_tests_properties(kova_kov2132_with_trace PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
     TIMEOUT 180)
 
+foreach(_bmc_ticket IN ITEMS 1924 1927 1928 1929 1930 1931 1932 1933 1934 1935 1936)
+    add_test(NAME kova_kov${_bmc_ticket}_bmc
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests
+            -p "test_kov${_bmc_ticket}_bmc*.py")
+    set_tests_properties(kova_kov${_bmc_ticket}_bmc PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_native_test_runtime_env}"
+        TIMEOUT 300)
+endforeach()
+
 add_test(NAME kova_kov1982_contract_boundary
     COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kov1982_contract_boundary.py")
