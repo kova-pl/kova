@@ -948,46 +948,61 @@ fn sl_create_for_owner(max_tasks: usize, owner: u64) -> usize {
     return sched
 }
 
-fn sl_enqueue_task(sched: usize, task: usize) -> i32 {
+fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) -> i32 {
+    if sched == 0 || entry == 0 { return SPAWN_SHUTTING_DOWN }
     sl_lock(sched)
     let active = sl_read[usize](sched, S_ACTIVE)
     let limit = sl_read[usize](sched, S_LIMIT)
-    let failure = if sl_read[bool](sched, S_SHUTDOWN) { SPAWN_SHUTTING_DOWN }
-        else if limit != 0 && active >= limit { SPAWN_OVERLOADED } else { 0 }
-    if failure != 0 {
+    if sl_read[bool](sched, S_SHUTDOWN) {
         sl_unlock(sched)
-        unsafe { sl_ffi_kova_sl_task_free(task) }
-        return failure
+        return SPAWN_SHUTTING_DOWN
     }
+    if active == MAX_SIZE || (limit != 0 && active >= limit) {
+        sl_unlock(sched)
+        return SPAWN_OVERLOADED
+    }
+    // Drain and shutdown wait on S_ACTIVE, including unpublished reservations.
     sl_write[usize](sched, S_ACTIVE, active + 1)
+    sl_unlock(sched)
+
+    let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
+    if task != 0 {
+        sl_write[usize](task, T_SCHED, sched)
+        if frame {
+            unsafe { kova_sl_task_set_m23(task, entry, arg, out) }
+        } else {
+            sl_write[usize](task, T_ENTRY, entry)
+            sl_write[usize](task, T_ARG, arg)
+        }
+    }
+
+    sl_lock(sched)
+    let shutdown = sl_read[bool](sched, S_SHUTDOWN)
+    if task == 0 || shutdown {
+        sl_write[usize](sched, S_ACTIVE, sl_read[usize](sched, S_ACTIVE) - 1)
+        sl_signal(sched)
+        sl_unlock(sched)
+        if task != 0 { unsafe { sl_ffi_kova_sl_task_free(task) } }
+        return if shutdown { SPAWN_SHUTTING_DOWN } else { SPAWN_OVERLOADED }
+    }
     sl_write[usize](sched, S_SPAWNED, sl_read[usize](sched, S_SPAWNED).wrapping_add(1))
+    let stats = unsafe { kova_sl_stat_storage() }
+    atomic_fetch_add_i64_ordered(stats + G_SPAWNED, 1, .AcqRel)
+    atomic_fetch_add_i64_ordered(stats + G_ACTIVE, 1, .AcqRel)
     sl_ready_push(sched, task)
     sl_signal(sched)
     sl_unlock(sched)
-    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_SPAWNED, 1, .AcqRel)
-    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, 1, .AcqRel)
     return 0
 }
 
 @export("keel_sl_sched_spawn")
 fn sl_spawn(sched: usize, entry: usize, arg: usize) -> i32 {
-    if sched == 0 || entry == 0 { return SPAWN_SHUTTING_DOWN }
-    let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
-    if task == 0 { return SPAWN_OVERLOADED }
-    sl_write[usize](task, T_SCHED, sched)
-    sl_write[usize](task, T_ENTRY, entry)
-    sl_write[usize](task, T_ARG, arg)
-    return sl_enqueue_task(sched, task)
+    return sl_submit(sched, entry, arg, 0, false)
 }
 
 @export("keel_sl_sched_spawn_frame")
 fn sl_spawn_frame(sched: usize, init_fn: usize, arg: usize, out: usize) -> i32 {
-    if sched == 0 || init_fn == 0 { return SPAWN_SHUTTING_DOWN }
-    let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
-    if task == 0 { return SPAWN_OVERLOADED }
-    sl_write[usize](task, T_SCHED, sched)
-    unsafe { kova_sl_task_set_m23(task, init_fn, arg, out) }
-    return sl_enqueue_task(sched, task)
+    return sl_submit(sched, init_fn, arg, out, true)
 }
 
 fn sl_can_drive(sched: usize) -> bool {

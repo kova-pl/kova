@@ -386,6 +386,8 @@ private:
         bool is_dps_sret = false;
         bool is_compact_result = false;
         llvm::Value* dps_out_ptr = nullptr;
+        llvm::Value* format_scratch = nullptr;
+        llvm::Value* inline_string = nullptr;
         llvm::Value* profile_start = nullptr;
         llvm::Value* cleanup_cancelled = nullptr;
         bool shield_cleanup = false;

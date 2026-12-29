@@ -107,6 +107,7 @@ extern bool kova_offload_release_async_detached(void* job);
 
 extern int64_t kova_http_step_send_parts(int64_t handle, const void* head, int64_t head_size,
                                          const void* body, int64_t body_size, int64_t* sent_inout,
+                                         uint64_t pending_deadline,
                                          int64_t* out_fd, uint32_t* out_events, uint64_t* out_deadline);
 extern int32_t kova_http_step_wait_readable(int64_t handle, int64_t* out_fd, uint64_t* out_deadline);
 extern int32_t kova_http_step_wait_readable_finish(int64_t handle, int32_t ready);
@@ -1173,6 +1174,7 @@ typedef struct {
     const void* buf_b;
     int64_t len_b;
     int64_t progress;
+    uint64_t send_deadline;
     void* out_ptr;
     void* extra_ptr;
     int32_t flag_a;
@@ -1365,7 +1367,8 @@ static int32_t sl_io_step_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
             uint32_t wev = 0;
             uint64_t wdl = 0;
             int64_t r = kova_http_step_send_parts(f->handle, f->buf_a, f->len_a, f->buf_b, f->len_b,
-                                                  &f->progress, &wfd, &wev, &wdl);
+                                                  &f->progress, f->send_deadline, &wfd, &wev, &wdl);
+            f->send_deadline = wdl;
             if (r == -2) {
                 int32_t imm = 0;
                 if (sl_io_park_fd(f, ctx, wfd, wev, NULL, wdl, &imm) == KEEL_POLL_PENDING)
@@ -1635,7 +1638,7 @@ keel_coro_frame_hdr_t* keel_sl_http_wire_send_parts_init(keel_task_ctx_t* ctx, i
     int64_t sent = 0, wfd = -1;
     uint32_t wev = 0;
     uint64_t wdl = 0;
-    int64_t r = kova_http_step_send_parts(handle, head, head_size, body, body_size, &sent, &wfd, &wev, &wdl);
+    int64_t r = kova_http_step_send_parts(handle, head, head_size, body, body_size, &sent, 0, &wfd, &wev, &wdl);
     if (r != -2) { if (out) *out = r; return NULL; }
     sl_io_step_frame_t* f = io_frame_new(ctx, SL_IO_HTTP_SEND_PARTS, "keel.sl.http_send");
     if (!f) { if (out) *out = -5; return NULL; }
@@ -1645,6 +1648,7 @@ keel_coro_frame_hdr_t* keel_sl_http_wire_send_parts_init(keel_task_ctx_t* ctx, i
     f->buf_b = body;
     f->len_b = body_size;
     f->progress = sent;
+    f->send_deadline = wdl;
     f->out_ptr = out;
     return &f->hdr;
 }

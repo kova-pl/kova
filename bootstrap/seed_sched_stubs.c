@@ -249,10 +249,10 @@ bool kova_offload_release_async_detached(void* job) {
 
 int64_t kova_http_step_send_parts(
     int64_t handle, const void* head, int64_t head_size, const void* body,
-    int64_t body_size, int64_t* sent_inout, int64_t* out_fd,
+    int64_t body_size, int64_t* sent_inout, uint64_t pending_deadline, int64_t* out_fd,
     uint32_t* out_events, uint64_t* out_deadline) {
     (void)handle; (void)head; (void)head_size; (void)body; (void)body_size;
-    (void)sent_inout; (void)out_fd; (void)out_events; (void)out_deadline;
+    (void)sent_inout; (void)pending_deadline; (void)out_fd; (void)out_events; (void)out_deadline;
     abort();
 }
 int32_t kova_http_step_wait_readable(int64_t handle, int64_t* out_fd,

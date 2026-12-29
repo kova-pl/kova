@@ -1527,9 +1527,40 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
         const size_t base_cleanups = fctx.cleanups.size();
         fctx.cleanups.push_back({CBPIR_NONE, 0, PirCleanupEntry::Kind::BufFree, buf, nullptr});
 
-        auto push_cstr = [&](llvm::Value* cptr) {
-            llvm::Value* clen = create_coerced_call(strlen_fn, {cptr});
-            create_coerced_call(buf_span, {buf, cptr, clen});
+        auto push_number = [&](llvm::Value* arg, std::string_view fmt, bool fp, bool default_fp) {
+            constexpr unsigned capacity = 384;
+            auto*& temp = fctx.format_scratch;
+            if (!temp) temp = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, capacity), 1, "fmt.tmp");
+            builder_.CreateLifetimeStart(temp);
+            auto* snp = get_runtime_fn(config_.is_wasm ? "snprintf" : "keel_format_snprintf",
+                                       i32_ty, {ptr_ty, word_ty, ptr_ty}, true);
+            auto* n = builder_.CreateCall(snp->getFunctionType(), snp,
+                {temp, llvm::ConstantInt::get(word_ty, capacity), get_c_string_global(fmt), arg});
+            // snprintf counts bytes that would have been written. Only an error
+            // needs the old C-string scan to recover a partially written prefix.
+            auto* formatted = builder_.GetInsertBlock();
+            auto* error = llvm::BasicBlock::Create(ctx_, "fmt.error", fctx.fn);
+            auto* append = llvm::BasicBlock::Create(ctx_, "fmt.append", fctx.fn);
+            auto* count = builder_.CreateZExtOrTrunc(builder_.CreateBinaryIntrinsic(
+                llvm::Intrinsic::umin, n, builder_.getInt32(capacity - 1)), word_ty);
+            builder_.CreateCondBr(builder_.CreateICmpSLT(n, builder_.getInt32(0)), error, append);
+            builder_.SetInsertPoint(error);
+            auto* prefix = create_coerced_call(strlen_fn, {temp});
+            builder_.CreateBr(append);
+            builder_.SetInsertPoint(append);
+            auto* length = builder_.CreatePHI(word_ty, 2);
+            length->addIncoming(count, formatted);
+            length->addIncoming(prefix, error);
+            llvm::Value *text = temp, *len = length;
+            auto substitute = [&](llvm::Value* cond, std::string_view literal) {
+                text = builder_.CreateSelect(cond, get_c_string_global(literal), text);
+                len = builder_.CreateSelect(cond, llvm::ConstantInt::get(word_ty, literal.size()), len);
+            };
+            if (default_fp) substitute(builder_.CreateICmpEQ(builder_.CreateBitCast(arg, i64_ty),
+                                                             builder_.getInt64(1ULL << 63)), "-0.0");
+            if (fp) substitute(builder_.CreateFCmpUNO(arg, arg), "nan");
+            create_coerced_call(buf_span, {buf, text, len});
+            builder_.CreateLifetimeEnd(temp);
         };
 
         size_t ti = 0u;
@@ -1664,15 +1695,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                 } else {
                     llvm::Value* arg = tag;
                     if (arg->getType() != i64_ty) arg = builder_.CreateZExtOrTrunc(arg, i64_ty);
-                    auto* temp = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, 384), 1, "fmt.tmp");
-                    builder_.CreateLifetimeStart(temp);
-                    const char* fname = config_.is_wasm ? "snprintf" : "keel_format_snprintf";
-                    auto* snp = get_runtime_fn(fname, i32_ty, {ptr_ty, word_ty, ptr_ty}, /*is_vararg=*/true);
-                    const char* fmt = (spec == "x") ? "%llx" : (spec == "X") ? "%llX" : "%llu";
-                    builder_.CreateCall(snp->getFunctionType(), snp,
-                                        {temp, llvm::ConstantInt::get(word_ty, 384), get_c_string_global(fmt), arg});
-                    push_cstr(temp);
-                    builder_.CreateLifetimeEnd(temp);
+                    push_number(arg, spec == "x" ? "%llx" : spec == "X" ? "%llX" : "%llu", false, false);
                 }
             } else {
                 const bool is_fp = types_.is_float(item.type_id) || item.v->getType()->isFloatingPointTy();
@@ -1716,26 +1739,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                     } else {
                         fmt = "%llu";
                     }
-                    auto* temp = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, 384), 1, "fmt.tmp");
-                    builder_.CreateLifetimeStart(temp);
-                    const char* fname = config_.is_wasm ? "snprintf" : "keel_format_snprintf";
-                    auto* snp = get_runtime_fn(fname, i32_ty, {ptr_ty, word_ty, ptr_ty}, /*is_vararg=*/true);
-                    auto* fmt_gv = get_c_string_global(fmt);
-                    builder_.CreateCall(snp->getFunctionType(), snp,
-                                        {temp, llvm::ConstantInt::get(word_ty, 384), fmt_gv, arg});
-                    llvm::Value* text_ptr = temp;
-                    if (is_fp) {
-                        if (!has_prec) {
-                            auto* bits = builder_.CreateBitCast(arg, i64_ty);
-                            auto* negz = builder_.CreateICmpEQ(
-                                bits, llvm::ConstantInt::get(i64_ty, static_cast<uint64_t>(1ULL << 63)));
-                            text_ptr = builder_.CreateSelect(negz, get_c_string_global("-0.0"), text_ptr);
-                        }
-                        auto* is_nan = builder_.CreateFCmpUNO(arg, arg);
-                        text_ptr = builder_.CreateSelect(is_nan, get_c_string_global("nan"), text_ptr);
-                    }
-                    push_cstr(text_ptr);
-                    builder_.CreateLifetimeEnd(temp);
+                    push_number(arg, fmt, is_fp, is_fp && !has_prec);
                 }
             }
         }
