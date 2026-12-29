@@ -66,13 +66,15 @@ class TestComptimeCheckExtensions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src = root / "main.kova"
-            for condition, expected in (
-                ("'a' != 'b' && 'a' == 'a'", "comparison succeeded"),
-                ("((x << 1) + 1) == 1", "unsupported comparison operands"),
-                ("-(x << 1) == 0", "unsupported comparison operands"),
-                ("1.0 == 2.0", "unsupported comparison operands"),
+            for setup, condition, expected in (
+                ("", "'a' != 'b' && 'a' == 'a'", "comparison succeeded"),
+                ("", "((x << 1) + 1) == 1", "unsupported comparison operands"),
+                ("", "-(x << 1) == 0", "unsupported comparison operands"),
+                ("", "1.0 == 2.0", "unsupported comparison operands"),
+                ("let mut n: i64 = 0\n    n += (x << 1) + 1", "n == 0", "unsupported comparison operands"),
+                ("let mut n: i64 = x << 1\n    n += 1", "n == 1", "unsupported comparison operands"),
             ):
-                with self.subTest(condition=condition):
+                with self.subTest(setup=setup, condition=condition):
                     src.write_text("""package main
 import std.meta.analysis.{AnalysisCtx}
 import std.collections.vec.{Vec}
@@ -85,6 +87,7 @@ pub struct tagged {}
 @no_io
 pub fn check_compare(ctx: AnalysisCtx) -> void {
     let x: i64 = 1
+    SETUP
     if CONDITION {
         let items = ctx.items_with_attr("tagged")
         ctx.report_error(items.index_get(0).span, "E0298", "comparison succeeded", Vec[String].new())
@@ -93,7 +96,7 @@ pub fn check_compare(ctx: AnalysisCtx) -> void {
 
 @tagged
 fn main() {}
-""".replace("CONDITION", condition), encoding="utf-8")
+""".replace("SETUP", setup).replace("CONDITION", condition), encoding="utf-8")
                     result = self._run_kova(["check", str(src)], root)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(expected, result.stdout + result.stderr)
