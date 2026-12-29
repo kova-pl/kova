@@ -81,17 +81,7 @@ class EvalOnce(unittest.TestCase):
             "panic": ("rhs panic", ["event panic", lhs]),
             "early": (None, ["event return", lhs]),
         }
-        for release in (False, True):
-            for coroutine in (False, True):
-                for mode, (failure, expected) in cases.items():
-                    with self.subTest(release=release, coroutine=coroutine, mode=mode):
-                        log = self.run_case(
-                            "direct.kova", release=release, coroutine=coroutine,
-                            replace=('let mode = "pass"', f'let mode = "{mode}"'),
-                            failure=failure,
-                        )
-                        events = [line for line in log.splitlines() if line.startswith("event ")]
-                        self.assertEqual(events, expected, log)
+        self.check_operand_cases("direct.kova", cases)
 
     def test_fresh_generic_operands(self):
         # No local of this type can prime the destructor cache before assert_eq.
@@ -101,6 +91,30 @@ class EvalOnce(unittest.TestCase):
                     log = self.run_case("generic.kova", release=release, coroutine=coroutine)
                     events = [line for line in log.splitlines() if line.startswith("event ")]
                     self.assertEqual(events, ["event drop", "event drop", "event done"], log)
+
+    def test_moved_wrapper_operands(self):
+        lhs = ["event lhs second", "event lhs first"]
+        rhs = ["event rhs second", "event rhs first"]
+        cases = {
+            "pass": (None, rhs + lhs + ["event done"]),
+            "fail": ("assertion failed: left != right", rhs + lhs),
+            "early": (None, ["event return"] + lhs),
+            "panic": ("rhs panic", ["event panic"] + lhs),
+        }
+        self.check_operand_cases("wrapper.kova", cases)
+
+    def check_operand_cases(self, fixture, cases):
+        for release in (False, True):
+            for coroutine in (False, True):
+                for mode, (failure, expected) in cases.items():
+                    with self.subTest(release=release, coroutine=coroutine, mode=mode):
+                        log = self.run_case(
+                            fixture, release=release, coroutine=coroutine,
+                            replace=('let mode = "pass"', f'let mode = "{mode}"'),
+                            failure=failure,
+                        )
+                        events = [line for line in log.splitlines() if line.startswith("event ")]
+                        self.assertEqual(events, expected, log)
 
     def test_operand_order_and_views(self):
         for release in (False, True):
