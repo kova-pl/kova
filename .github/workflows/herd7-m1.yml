@@ -1,0 +1,52 @@
+name: Herd7 AArch64 M1
+'on':
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/herd7-m1.yml'
+      - 'tools/baselines/herd7-aarch64/**'
+      - 'tests/herd7/**'
+      - 'tests/cli/herd7-aarch64/**'
+      - 'tests/cli/sync-visibility/**'
+      - 'tests/fixtures/shared_evidence/**'
+      - 'std/sync/**'
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  differential:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check fixtures and missing tool behavior
+        run: |
+          python3 -B -m unittest discover -s tests/cli/herd7-aarch64
+      - name: Prepare verified Herd7 source and model
+        run: docker build -t herd7-m1 tools/baselines/herd7-aarch64
+      - name: Run dedicated offline matrix
+        run: |
+          mkdir -p reports
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD:/repo:ro" -v "$PWD/reports:/reports" herd7-m1 \
+            timeout 300 python3 -B tools/baselines/herd7-aarch64/m1.py \
+              --libdir /usr/local/share/herdtools7/herd --output /reports/m1.json
+      - name: Check all suites with live Herd7
+        run: |
+          docker run --rm --network none -v "$PWD:/repo:ro" herd7-m1 \
+            timeout 300 sh -ec '
+              for suite in tests/cli/herd7-aarch64 tests/herd7/atomic tests/herd7/locks tests/herd7/once_lock; do
+                python3 -B -m unittest discover -s "$suite"
+              done
+              python3 -B tests/herd7/once_lock/test_oncelock_litmus.py --herd7 herd7'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: herd7-m1-${{ github.sha }}
+          path: reports/m1.json
+          if-no-files-found: error

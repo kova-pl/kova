@@ -1233,7 +1233,7 @@ set_tests_properties(kova_kov1939_herd7_oncelock PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
     TIMEOUT 30)
 add_test(NAME kova_herd7_locks
-    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/herd7/locks -p 'test_*.py')
+    COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover -s tests/herd7/locks)
 set_tests_properties(kova_herd7_locks PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 30)
 
@@ -1749,6 +1749,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_http_outbound
         kova_m22_zero_kir_build
         kova_herd7_aarch64_env_lock
+        kova_herd7_m1_inventory
+        kova_kov1939_herd7_oncelock
+        kova_herd7_locks
         kova_ui_nightly_regressions
         kova_with_scoped_caps_and_sim
         kova_sim_replay_shrink_and_envelope
