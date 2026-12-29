@@ -2611,6 +2611,17 @@ pub fn hir_scoped_cb_mask(hir: TypedHir, fn_id: DefId) -> u64 {
         hir_legacy_std_scoped_cb_mask(hir, orig_fid, orig_f)
 }
 
+// Only a literal or an immutable moved binding has a fixed capture layout
+// that task admission can copy into its own storage.
+pub fn hir_spawn_closure(hir: TypedHir, body: HirExpr) -> u32 {
+    if body.kind == HIR_EXPR_CLOSURE { return body.data0 }
+    if body.kind == HIR_EXPR_LOCAL && (body.flags & HIR_EFLAG_MOVE) != 0 {
+        let loc = hir.locals.index_get(hir_i64(body.data0))
+        if !loc.is_mut { return loc.closure_id }
+    }
+    return HIR_NONE
+}
+
 // Conservative escape check for capturing closures: returns false ONLY when
 // the closure is provably immediately invoked, passed directly to a verified
 // non-escaping (`scoped fn`) or audited legacy `std.{par,contracts}` callback
@@ -2696,6 +2707,10 @@ pub fn hir_closure_may_escape(hir: TypedHir, expr_id: ExprId) -> bool {
                             let ae = hir.exprs.index_get(hir_i64(arg_eid))
                             if ae.kind == HIR_EXPR_LOCAL && ae.data0 == lid &&
                                (ae.flags & HIR_EFLAG_MUT_ARG) == 0 {
+                                // Erased admission transfers just the pair. Its environment
+                                // must outlive the submitting frame even for a scoped call.
+                                if hir.pool.sym_text(hir.funcs.index_get(hir_i64(ex.data0)).link_sym) == "kova_fn_std_task__TaskScope.spawn" &&
+                                   hir_spawn_closure(hir, ae) == HIR_NONE { return true }
                                 safe_uses.push(arg_eid)
                             }
                         }

@@ -49,6 +49,9 @@ class StacklessSpawn(unittest.TestCase):
     def test_typed_admission(self):
         llvm, data = self.ir(HERE / "ownership/main.kova")
         self.assertIn(b"$sl_vinit", data)
+        submit = llvm.split("@kova_fn_submit_mutable(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("call ptr @keel_arena_alloc(", submit)
+        self.assertRegex(submit, r"call .*TaskScope\.__spawn_owned\(")
         for owner in ("TaskMgr", "TaskScope", "LimitMgr"):
             with self.subTest(owner=owner):
                 method = owner + ".__spawn_stackless"
@@ -67,7 +70,7 @@ class StacklessSpawn(unittest.TestCase):
     def test_admission_ownership(self):
         lines = self.kova("run", HERE / "ownership/main.kova").splitlines()
         self.assertCountEqual([line for line in lines if line.startswith("drop ")],
-                              [f"drop {i}" for i in range(1, 9)])
+                              [f"drop {i}" for i in range(1, 10)])
         self.assertLess(lines.index("queued 8"), lines.index("drop 8"))
         for i in (2, 4, 6, 7):
             self.assertLess(lines.index(f"drop {i}"), lines.index(f"rejected {i}"))

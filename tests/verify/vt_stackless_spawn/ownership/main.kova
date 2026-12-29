@@ -17,6 +17,17 @@ fn consume(move token: Probe, out: Channel[i64]) {
     token.drop()
 }
 
+fn submit_mutable(children: TaskScope, out: Channel[i64]) {
+    let token = Probe { id: 9 }
+    let mut job: send once fn() -> void = move || { consume(move token, out) }
+    assert(children.spawn(move job).is_ok())
+}
+
+fn submit_empty(children: TaskScope) {
+    let mut job: send once fn() -> void = move || { assert(false) }
+    assert(children.spawn(move job).is_ok())
+}
+
 fn main() {
     let out = Channel[i64].create(8)
     defer out.destroy()
@@ -38,12 +49,26 @@ fn main() {
     assert(children.join().is_ok())
     assert_eq(out.try_recv() ?? 0, 3)
     children.destroy()
+    let erased = TaskScope.new(manager, Deadline.none())
+    submit_mutable(erased, out)
+    assert(manager.join(Deadline.none()))
+    assert(erased.join().is_ok())
+    assert_eq(out.try_recv() ?? 0, 9)
+    erased.destroy()
+
     let canceled = TaskScope.new(manager, Deadline.none())
     canceled.cancel()
     let d = Probe { id: 4 }
     assert(!canceled.spawn(move || { consume(move d, out) }).is_ok())
     println("rejected 4")
     canceled.destroy()
+
+    let empty = TaskScope.new(manager, Deadline.none())
+    submit_empty(empty)
+    empty.cancel()
+    assert(manager.join(Deadline.none()))
+    let _ = empty.join().is_ok()
+    empty.destroy()
 
     let queued = TaskScope.new(manager, Deadline.none())
     let pending = Probe { id: 8 }
