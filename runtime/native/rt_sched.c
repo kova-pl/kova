@@ -1230,10 +1230,10 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
         if (++victim == sched->num_workers) victim = 0;
         ws_worker_t* target = &sched->workers[victim];
         task = take_deque(target, true, native);
-        if ((uintptr_t)task & SL_TAG) kova_record_sl_steal();
         if (!task) task = take_mail(target, 0);
         if (!task) task = worker_take_run_next(target);
         if (task) {
+            if ((uintptr_t)task & SL_TAG) kova_record_sl_steal();
             *stolen = true;
             return task;
         }

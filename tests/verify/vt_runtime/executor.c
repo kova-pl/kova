@@ -389,6 +389,70 @@ static void test_claimed_teardown(void) {
     }
 }
 
+typedef struct {
+    int64_t active, limit, ready, parked, destroying, frame_bytes, rejected;
+} pressure;
+extern void keel_vthread_pressure_snapshot(int64_t manager, pressure *out);
+
+typedef struct {
+    race receiver;
+    atomic_bool occupied, send;
+    uint64_t deadline;
+} steal_probe;
+
+static void hold_victim(void *arg) {
+    steal_probe *probe = arg;
+    atomic_store(&probe->occupied, true);
+    while (!atomic_load(&probe->send)) {
+        assert(keel_monotonic_now_ns() < probe->deadline);
+        sched_yield();
+    }
+    // Waking a parked peer from inside the pool uses this worker's run_next.
+    assert(keel_mpmc_chan_try_send(probe->receiver.ch, 42));
+    while (!atomic_load(&probe->receiver.resumes)) {
+        assert(keel_monotonic_now_ns() < probe->deadline);
+        sched_yield();
+    }
+}
+
+static void *empty_task(void *arg) { return arg; }
+
+static void test_steal_routes(void) {
+    int64_t manager = keel_vthread_isolated_create(2, 3);
+    steal_probe probe = {.receiver = {.ch = keel_mpmc_chan_create(1), .release = true},
+                         .deadline = keel_monotonic_now_ns() + 5000000000ULL};
+    keel_cancel_init(&probe.receiver.cancel, NULL, 0);
+    assert(manager && probe.receiver.ch);
+    assert(keel_vthread_spawn_native(manager, hold_victim, &probe) == KEEL_SPAWN_OK);
+    while (!atomic_load(&probe.occupied)) {
+        assert(keel_monotonic_now_ns() < probe.deadline);
+        sched_yield();
+    }
+    // External submissions rotate through both mailboxes. With the victim
+    // held, its item must be stolen and the other item must be local.
+    uint64_t before = keel_execution_stats().stackless_steals;
+    for (int i = 0; i < 2; ++i)
+        assert(keel_vthread_spawn_stackless(manager, empty_task, NULL) == KEEL_SPAWN_OK);
+    while (keel_vthread_completed(manager) != 2) {
+        assert(keel_monotonic_now_ns() < probe.deadline);
+        sched_yield();
+    }
+    assert(keel_execution_stats().stackless_steals == before + 1);
+    assert(keel_vthread_spawn_stackless_frame(manager, receive, &probe.receiver, NULL) == KEEL_SPAWN_OK);
+    pressure snapshot;
+    do {
+        assert(keel_monotonic_now_ns() < probe.deadline);
+        keel_vthread_pressure_snapshot(manager, &snapshot);
+    } while (!snapshot.parked);
+    before = keel_execution_stats().stackless_steals;
+    atomic_store(&probe.send, true);
+    assert(keel_vthread_join(manager, probe.deadline));
+    assert(probe.receiver.value == 42 && probe.receiver.resumes == 1);
+    assert(keel_execution_stats().stackless_steals == before + 1);
+    keel_vthread_destroy(manager);
+    keel_mpmc_chan_destroy(probe.receiver.ch);
+}
+
 int main(void) {
     test_ready();
     test_arena();
@@ -397,5 +461,6 @@ int main(void) {
     test_budget_wake();
     test_cancel();
     test_claimed_teardown();
+    test_steal_routes();
     return 0;
 }
