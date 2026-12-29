@@ -27,6 +27,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_U8, CBPIR_TY_VOID, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
 }
+import stage1.pir.pir_coro_liveness.{CoroLive}
 import stage1.pir.pir_coro_layout.{cleanup_word_count}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -428,6 +429,8 @@ pub struct PirCoroPlan {
     pub ret_type_id: u32,
     pub ret_ptr_type_id: u32,
     pub slots: DomainVec[CoroFrameSlot],
+    pub live: CoroLive,
+    pub physical: DomainVec[u32],
     pub param_field_ids: DomainVec[u32],
     pub local_slot_by_sym: DomainMap[u32, u32],
     pub inst_slot_by_local: DomainVec[u32],
@@ -446,6 +449,8 @@ pub struct PirCoroPlan {
 
 impl PirCoroPlan {
     pub fn destroy(self) {
+        self.live.destroy()
+        self.physical.drop()
         self.slots.drop()
         self.param_field_ids.drop()
         self.local_slot_by_sym.drop()
@@ -467,6 +472,11 @@ impl PirCoroPlan {
             return Some(self.borrow_mut_params.index_get(idx))
         }
         return None
+    }
+
+    pub fn physical_field(self, field: u32) -> u32 {
+        if field == CBPIR_NONE || field < CORO_FLD_FIRST_PAYLOAD || self.physical.is_empty() { return field }
+        return self.physical.index_get(cf_i64(field - CORO_FLD_FIRST_PAYLOAD))
     }
 
     pub fn cleanup_field(self, site: u32) -> u32 {
@@ -670,8 +680,6 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     defer field_rows.drop()
     let param_field_ids = DomainVec[u32].with_capacity(cf_i64(fd.params_len) + 1)
     let local_slot_by_sym = DomainMap[u32, u32].with_capacity(16)
-    let destr_slot_by_tid = DomainMap[u32, u32].with_capacity(8)
-    defer destr_slot_by_tid.drop()
     let mut inst_slot_by_local = DomainVec[u32].with_capacity(insts_len + 1)
     let mut inst_child_slot = DomainVec[u32].with_capacity(insts_len + 1)
     let mut inst_loop_end_slot = DomainVec[u32].with_capacity(insts_len + 1)
@@ -784,16 +792,9 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                     if ri >= 0 { ltid = pool.insts.index_get(insts_start + ri).type_id }
                 }
                 if !is_void_type(pool, ltid) {
-                    let lb = lname.as_bytes()
-                    let is_destr = lb.len() >= 7 && lb[0] == 36 && lb[1] == 100 && lb[2] == 101 && lb[3] == 115 && lb[4] == 116 && lb[5] == 114 && lb[6] == 95
                     let existing = local_slot_by_sym.get(ins.op0)
                     if let Some(ef) = existing {
                         inst_slot_by_local.index_set(i, ef)
-                    } else if is_destr && destr_slot_by_tid.contains(ltid) {
-                        if let Some(df) = destr_slot_by_tid.get(ltid) {
-                            let _ = local_slot_by_sym.insert(ins.op0, df)
-                            inst_slot_by_local.index_set(i, df)
-                        }
                     } else {
                         let fidx = add_payload_slot(
                             pool, slots, field_rows, "$loc_" + fmt_i64(next_slot_seq),
@@ -801,7 +802,6 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                         )?
                         next_slot_seq += 1
                         let _ = local_slot_by_sym.insert(ins.op0, fidx)
-                        if is_destr { let _ = destr_slot_by_tid.insert(ltid, fidx) }
                         inst_slot_by_local.index_set(i, fidx)
                     }
                 }
@@ -1192,8 +1192,9 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
 
     // 4. Materialize `@repr(.c)` `F$Frame` struct type in pool.fields & pool.types.
     for word in 1..cleanup_word_count(cleanups.len()) {
+        let word_name = pool.intern_sym("$cleanup_" + fmt_i64(word))?
         field_rows.push(CbpirField {
-            name_sym: pool.intern_sym("$cleanup_" + fmt_i64(word))?, type_id: abi.t_u64, align: 8, flags: 0,
+            name_sym: word_name, type_id: abi.t_u64, align: 8, flags: 0,
         })
     }
     let fstart = cf_u32(pool.fields.len())
@@ -1223,6 +1224,15 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         coro_intern_ptr_mut(pool, fd.ret_type)?
     }
 
+    let live = CoroLive.create(slots.len())
+    for i in 0..slots.len() {
+        let kind = slots.index_get(i).kind
+        if kind == CORO_SLOT_PARAM { live.pin(i) }
+        if kind == CORO_SLOT_CHILD_OUT {
+            let _ = live.published.set(i, true)
+            let _ = live.persistent.set(i, true)
+        }
+    }
     plan_ok = true
     return Ok(PirCoroPlan {
         fn_id: fn_id,
@@ -1232,7 +1242,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         frame_ptr_type_id: frame_ptr_tid,
         ret_type_id: fd.ret_type,
         ret_ptr_type_id: ret_ptr_tid,
-        slots: slots,
+        slots: slots, live: live, physical: DomainVec[u32].with_capacity(field_rows.len()),
         param_field_ids: param_field_ids,
         local_slot_by_sym: local_slot_by_sym,
         inst_slot_by_local: inst_slot_by_local,
@@ -1359,7 +1369,14 @@ pub fn coro_get_or_declare_rt_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt:
     return Ok(fid)
 }
 
+struct SlotAccess {
+    field: u32,
+    ptr: u32,
+}
+
 pub struct RawPodBuilder {
+    frame: u32,
+    storage: DomainVec[SlotAccess],
     pub insts: DomainVec[CbpirInst],
     pub blk_insts: DomainVec[u32],
     pub blk_owners: DomainVec[u32],
@@ -1375,6 +1392,7 @@ pub struct RawPodBuilder {
 impl RawPodBuilder {
     pub fn create() -> RawPodBuilder {
         let mut b = RawPodBuilder {
+            frame: CBPIR_NONE, storage: DomainVec[SlotAccess].new(),
             insts: DomainVec[CbpirInst].with_capacity(64),
             blk_insts: DomainVec[u32].with_capacity(64),
             blk_owners: DomainVec[u32].with_capacity(64),
@@ -1410,6 +1428,7 @@ impl RawPodBuilder {
         self.cur_span_id = self.sanitize_span(prev)
     }
     pub fn destroy(self) {
+        self.storage.drop()
         self.insts.drop(); self.blk_insts.drop(); self.blk_owners.drop(); self.terminated.drop()
     }
     pub fn new_block(mut self) -> u32 {
@@ -1451,14 +1470,41 @@ impl RawPodBuilder {
         let cid = pool.intern_const_str(text, ptr_u8_tid)?
         return Ok(self.emit(CBPIR_OP_CONST, 0, ptr_u8_tid, cid, 0, 0))
     }
+    // Entry allocas dominate the entire dispatch. Never allocate a local
+    // inside a loop or keep a native pointer across a return to the trampoline.
+    pub fn bind_frame(mut self, plan: PirCoroPlan, fp: u32) {
+        self.frame = fp
+        for i in 0..plan.physical.len() {
+            let field = plan.physical.index_get(i)
+            let mut ptr = CBPIR_NONE
+            if field == CBPIR_NONE && plan.live.read.index_get(i) {
+                ptr = self.emit(CBPIR_OP_ALLOCA, 0, plan.slots.index_get(i).ptr_type_id, 0, 0, 0)
+            }
+            self.storage.push(SlotAccess { field: field, ptr: ptr })
+        }
+    }
+
+    fn access(self, base: u32, idx: u32) -> SlotAccess {
+        if base == self.frame && idx >= CORO_FLD_FIRST_PAYLOAD && !self.storage.is_empty() {
+            return self.storage.index_get(cf_i64(idx - CORO_FLD_FIRST_PAYLOAD))
+        }
+        return SlotAccess { field: idx, ptr: CBPIR_NONE }
+    }
+
     pub fn field_ptr(self, base_ptr: u32, fidx: u32, fty: u32, fptr_ty: u32) -> u32 {
-        let f_expr = self.emit_expr(CBPIR_OP_FIELD, 0, fty, base_ptr, fidx, CBPIR_NONE)
+        let home = self.access(base_ptr, fidx)
+        if home.ptr != CBPIR_NONE { return home.ptr }
+        let f_expr = self.emit_expr(CBPIR_OP_FIELD, 0, fty, base_ptr, home.field, CBPIR_NONE)
         return self.emit(CBPIR_OP_ADDR_LOCAL, 0, fptr_ty, f_expr, 1, 0)
     }
     pub fn load_field(self, base_ptr: u32, fidx: u32, fty: u32) -> u32 {
-        return self.emit(CBPIR_OP_FIELD, 0, fty, base_ptr, fidx, CBPIR_NONE)
+        let home = self.access(base_ptr, fidx)
+        if home.ptr != CBPIR_NONE { return self.emit(CBPIR_OP_LOAD, 0, fty, home.ptr, 0, 0) }
+        return self.emit(CBPIR_OP_FIELD, 0, fty, base_ptr, home.field, CBPIR_NONE)
     }
     pub fn store_field(self, base_ptr: u32, fidx: u32, fty: u32, fptr_ty: u32, val: u32, void_ty: u32) {
+        let home = self.access(base_ptr, fidx)
+        if home.field == CBPIR_NONE && home.ptr == CBPIR_NONE { return }
         let addr = self.field_ptr(base_ptr, fidx, fty, fptr_ty)
         let _ = self.emit_void(CBPIR_OP_STORE, 0, void_ty, addr, val, 0)
     }

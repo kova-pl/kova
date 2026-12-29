@@ -8,7 +8,7 @@ import stage1.pir.cbpir_format.{
     CbpirInternPool,
 }
 import stage1.pir.pir_coro_frame.{
-    CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CORO_HDR_STATE, CTX_FLD_FRAME_HEAD,
+    CORO_FLD_FIRST_PAYLOAD, CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CORO_HDR_STATE, CTX_FLD_FRAME_HEAD,
     CoroAbiTypes, CoroRtFns, KOVA_CORO_HDR_CANCELLING, KOVA_CORO_HDR_COMPLETED,
     KOVA_CORO_STATE_DONE, KOVA_POLL_READY, PirCoroPlan, RawPodBuilder, cf_i64, cf_u32,
 }
@@ -51,6 +51,7 @@ pub fn coro_emit_sl_destroy(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRt
     let p_frame = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 0, 0, 0)
     let p_ctx = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 1, 0, 0)
     let fp = b.emit(CBPIR_OP_BITCAST, 0, plan.frame_ptr_type_id, p_frame, 0, 0)
+    b.bind_frame(plan, fp)
     let free_bb = b.new_block()
     if plan.cleanups.len() > 0 {
         let flg = b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32)
@@ -77,6 +78,11 @@ pub fn coro_emit_sl_destroy(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRt
         b.store_field(fp, CORO_HDR_FLAGS, abi.t_u32, abi.t_ptr_u32, b.emit(CBPIR_OP_BIT_OR, 0, abi.t_u32, b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32), c_comp, 0), abi.t_void)
         b.jump(free_bb, abi.t_void)
 
+        if sl_destroy_fn == CBPIR_NONE {
+            plan.live.analyze(pool, b.insts, b.blk_insts, b.blk_owners, b.num_blocks,
+                              fp, CORO_FLD_FIRST_PAYLOAD, rctx.resume_blks, drain_bb)
+            return Ok(void)
+        }
         b.set_block(dispatch_bb)
         if rctx.resume_sites.len() > 0 {
             let sw_es = cf_u32(pool.extra_u32.len())

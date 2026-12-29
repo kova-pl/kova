@@ -20,7 +20,7 @@ import stage1.pir.cbpir_format.{
     CbpirField, CbpirFuncDecl, CbpirInternPool, cbpir_decode_to_pool,
 }
 import stage1.pir.pir_coro_frame.{
-    CORO_FLD_OUT_PTR, CORO_HDR_DESTROY_FN, CORO_HDR_FLAGS,
+    CORO_FLD_FIRST_PAYLOAD, CORO_FLD_OUT_PTR, CORO_HDR_DESTROY_FN, CORO_HDR_FLAGS,
     CORO_HDR_FN_NAME, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CORO_HDR_RESUME_FN,
     CORO_HDR_STATE, CORO_HDR_SUSPEND_PT, CTX_FLD_ACTIVE_FRAME, CTX_FLD_FRAME_HEAD,
     CoroAbiTypes, CoroSplitAbiFacts, PirCoroPlan, CoroRtFns, KOVA_CORO_HDR_HAS_DEFER, KOVA_CORO_HDR_PINNED,
@@ -237,14 +237,14 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     b.store_field(fp, CORO_FLD_OUT_PTR, abi.t_ptr_void, abi.t_ptr_ptr_void, p_out, abi.t_void)
     let zero = b.c_scalar(pool, 0, abi.t_u64)?
     for word in 0..cleanup_word_count(plan.cleanups.len()) {
-        b.store_field(fp, plan.cleanup_field(cf_u32(word * 64)), abi.t_u64, abi.t_ptr_u64, zero, abi.t_void)
+        b.store_field(fp, plan.physical_field(plan.cleanup_field(cf_u32(word * 64))), abi.t_u64, abi.t_ptr_u64, zero, abi.t_void)
     }
 
     for pi in 0..plen {
         let fidx = plan.param_field_ids.index_get(pi)
         if fidx == CBPIR_NONE { continue }
         let sl = plan.slot_at(fidx)
-        b.store_field(fp, fidx, sl.type_id, sl.ptr_type_id, b.emit(CBPIR_OP_PARAM, 0, sl.type_id, cf_u32(1 + pi), 0, 0), abi.t_void)
+        b.store_field(fp, plan.physical_field(fidx), sl.type_id, sl.ptr_type_id, b.emit(CBPIR_OP_PARAM, 0, sl.type_id, cf_u32(1 + pi), 0, 0), abi.t_void)
     }
     b.ret(raw, abi.t_void)
     let _ = b.finalize(pool, sl_init_fn, CBPIR_NONE)?
@@ -369,6 +369,34 @@ pub fn pir_coro_split_pool_with_cleanup_check(pool: CbpirInternPool, mod_flags: 
     return Ok(res.0)
 }
 
+fn plan_storage(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns, plan: PirCoroPlan,
+                may_susp: DomainVec[bool], sl_init_map: DomainVec[u32]) -> Result[void, String] {
+    // Probe the same lowering that emits the final pods. Discard only its
+    // temporary operand lists. Interned types, constants and declarations stay.
+    let start = pool.extra_u32.len()
+    coro_emit_sl_resume(pool, abi, rt, plan, CBPIR_NONE, may_susp, sl_init_map)?
+    if !plan.cleanups.is_empty() {
+        coro_emit_sl_destroy(pool, abi, rt, plan, CBPIR_NONE, may_susp, sl_init_map)?
+    }
+    while pool.extra_u32.len() > start { let _ = pool.extra_u32.pop() }
+    let mut ty = pool.types.index_get(cf_i64(plan.frame_type_id))
+    let base = cf_i64(ty.extra_start)
+    let first = cf_i64(CORO_FLD_FIRST_PAYLOAD)
+    let mut next = first
+    for i in 0..(cf_i64(ty.extra_len) - first) {
+        if i < plan.slots.len() && !plan.live.persistent.index_get(i) {
+            plan.physical.push(CBPIR_NONE)
+            continue
+        }
+        plan.physical.push(cf_u32(next))
+        let _ = pool.fields.set(base + next, pool.fields.index_get(base + first + i))
+        next += 1
+    }
+    ty.extra_len = cf_u32(next)
+    let _ = pool.types.set(cf_i64(plan.frame_type_id), ty)
+    return Ok(void)
+}
+
 fn split_pool(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool) -> Result[(u32, CoroSplitAbiFacts), String] {
     if (mod_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0 {
         return Ok((mod_flags, CoroSplitAbiFacts {
@@ -454,6 +482,7 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool) -> Re
         }
         let fd = pool.funcs.index_get(fi)
         let plan = coro_build_plan_with_abi(pool, abi, cf_u32(fi), fd.pod_index, may_susp, abi_facts)?; defer plan.destroy()
+        plan_storage(pool, abi, rt, plan, may_susp, sl_init_map)?
         emit_sl_init(pool, abi, rt, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi), fatal_trap_fn)?
         if vinit_fn != CBPIR_NONE { emit_sl_vinit_forwarder(pool, abi, vinit_fn, sl_init_fn)? }
         let cinit_fn = sl_cinit_map.index_get(fi)
