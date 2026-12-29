@@ -918,6 +918,15 @@ pub fn scan_ends_with(s: String, suffix: String) -> bool {
 
 // Canonical spelling used by discovery and QueryDb file identity maps.
 pub fn scan_normalize_path(path: String) -> String {
+    return scan_normalize_path_impl(path, false)
+}
+
+// Trust comparisons use lowercase drive letters without changing QueryDb keys.
+pub fn scan_trust_path(path: String) -> String {
+    return scan_normalize_path_impl(path, true)
+}
+
+fn scan_normalize_path_impl(path: String, trust: bool) -> String {
     let n = str_len(path)
     if n == 0 { return "" }
     let slashed_buf = buf_new()
@@ -928,6 +937,13 @@ pub fn scan_normalize_path(path: String) -> String {
         i += 1
     }
     let slashed = buf_as_str(slashed_buf)
+    // Some Windows hosts return extended DOS or UNC names from realpath.
+    if trust && scan_starts_with(slashed, "//?/UNC/") {
+        return scan_trust_path("//" + str_slice(slashed, 8, n))
+    }
+    if trust && n >= 7 && scan_starts_with(slashed, "//?/") && str_slice(slashed, 5, 7) == ":/" {
+        return scan_trust_path(str_slice(slashed, 4, n))
+    }
     let sn = str_len(slashed)
     let drive = sn >= 2 && unsafe { keel_str_byte_at_known(slashed, sn, 1) } == 58
     let unc = sn >= 2 && unsafe { keel_str_byte_at_known(slashed, sn, 0) } == 47 && unsafe { keel_str_byte_at_known(slashed, sn, 1) } == 47
@@ -957,7 +973,11 @@ pub fn scan_normalize_path(path: String) -> String {
     let out = buf_new()
     if drive {
         let drive_ch = unsafe { keel_str_byte_at_known(slashed, sn, 0) }
-        buf_push_byte(out, if drive_ch >= 97 && drive_ch <= 122 { drive_ch - 32 } else { drive_ch })
+        if trust {
+            buf_push_byte(out, if drive_ch >= 65 && drive_ch <= 90 { drive_ch + 32 } else { drive_ch })
+        } else {
+            buf_push_byte(out, if drive_ch >= 97 && drive_ch <= 122 { drive_ch - 32 } else { drive_ch })
+        }
         buf_push_byte(out, 58)
         if rooted { buf_push_byte(out, 47) }
     } else if unc { buf_push_byte(out, 47); buf_push_byte(out, 47) }
@@ -974,6 +994,17 @@ pub fn scan_normalize_path(path: String) -> String {
     let result = buf_as_str(out)
     if result == "" { return if rooted { if drive { slashed + "/" } else { "/" } } else { "." } }
     return result
+}
+
+// Return a strict descendant's path relative to the trusted directory.
+// Both arguments are scan_trust_path keys from resolved filesystem paths.
+// Normalize once at discovery, outside the per-file loop over trusted roots.
+pub fn scan_trust_relative(root: String, candidate: String) -> String {
+    let n = str_len(root)
+    if n == 0 || str_len(candidate) <= n { return "" }
+    let prefix = if str_at(root, n - 1) == 47 { root } else { root + "/" }
+    if !scan_starts_with(candidate, prefix) { return "" }
+    return str_slice(candidate, str_len(prefix), str_len(candidate))
 }
 
 pub fn scan_path_join(a: String, b: String) -> String {

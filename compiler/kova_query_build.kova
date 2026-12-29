@@ -910,15 +910,6 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
     return Err(msg)
 }
 
-fn qbuild_path_within(dir: String, file: String) -> bool {
-    if str_eq(dir, "") || str_eq(file, "") { return false }
-    let ndir = scan_normalize_path(dir)
-    let nfile = scan_normalize_path(file)
-    if str_eq(nfile, ndir) { return false }
-    let prefix = if ends_with(ndir, "/") { ndir } else { ndir + "/" }
-    return starts_with(nfile, prefix)
-}
-
 fn qbuild_is_kova_checkout(dist: String) -> bool {
     if str_eq(dist, "") { return false }
     return scan_file_exists(scan_path_join(dist, "CMakeLists.txt")) &&
@@ -935,17 +926,17 @@ fn qbuild_root_has_rt_header(dist: String) -> bool {
 fn qbuild_push_trusted_root(dist_raw: String, out: DomainVec[String]) -> void {
     if str_eq(dist_raw, "") { return }
     let real = unsafe { keel_rt_host_realpath(dist_raw) }
-    let dist = scan_normalize_path(if !str_eq(real, "") { real } else { dist_raw })
+    let dist = scan_trust_path(if !str_eq(real, "") { real } else { dist_raw })
     if str_eq(dist, "") { return }
     for sub in ["std", "x", "runtime", "rt", "compiler", "stage1"] {
-        let p = scan_normalize_path(scan_path_join(dist, sub))
+        let p = scan_trust_path(dist + "/" + sub)
         if scan_dir_exists(p) && !vec_contains_str(out, p) { out.push(p) }
     }
     // Only trust repo-owned `tests/` and `examples/` inside a full source checkout
     // (never in external user projects or staged SDKs).
     if qbuild_is_kova_checkout(dist) {
         for sub in ["tests", "examples"] {
-            let p = scan_normalize_path(scan_path_join(dist, sub))
+            let p = scan_trust_path(dist + "/" + sub)
             if scan_dir_exists(p) && !vec_contains_str(out, p) { out.push(p) }
         }
     }
@@ -972,16 +963,16 @@ fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
             let std_parent = scan_path_dirname(roots.std_dir)
             if qbuild_root_has_rt_header(std_parent) {
                 let real_parent = unsafe { keel_rt_host_realpath(std_parent) }
-                let nparent = scan_normalize_path(if !str_eq(real_parent, "") { real_parent } else { std_parent })
+                let nparent = scan_trust_path(if !str_eq(real_parent, "") { real_parent } else { std_parent })
                 let exe = if !str_eq(compiler_exe, "") { compiler_exe } else { unsafe { keel_rt_host_executable() } }
                 let exe_real = if !str_eq(exe, "") { unsafe { keel_rt_host_realpath(exe) } } else { "" }
-                let exe_path = if !str_eq(exe_real, "") { exe_real } else { exe }
+                let exe_path = scan_trust_path(if !str_eq(exe_real, "") { exe_real } else { exe })
                 let dist = host_executable_distribution(exe_path)
                 let dist_real = if !str_eq(dist, "") { unsafe { keel_rt_host_realpath(dist) } } else { "" }
-                let ndist = scan_normalize_path(if !str_eq(dist_real, "") { dist_real } else { dist })
+                let ndist = scan_trust_path(if !str_eq(dist_real, "") { dist_real } else { dist })
                 let exe_src = host_source_ancestor(exe_path)
                 let exe_src_real = if !str_eq(exe_src, "") { unsafe { keel_rt_host_realpath(exe_src) } } else { "" }
-                let nexe_src = scan_normalize_path(if !str_eq(exe_src_real, "") { exe_src_real } else { exe_src })
+                let nexe_src = scan_trust_path(if !str_eq(exe_src_real, "") { exe_src_real } else { exe_src })
                 if !str_eq(nparent, "") &&
                    (qbuild_is_kova_checkout(nparent) ||
                     (!str_eq(ndist, "") && str_eq(nparent, ndist)) ||
@@ -989,12 +980,12 @@ fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
                     qbuild_push_trusted_root(nparent, trusted_out)
                 } else {
                     let real_std = unsafe { keel_rt_host_realpath(roots.std_dir) }
-                    let nstd = scan_normalize_path(if !str_eq(real_std, "") { real_std } else { roots.std_dir })
+                    let nstd = scan_trust_path(if !str_eq(real_std, "") { real_std } else { roots.std_dir })
                     if !str_eq(nstd, "") && !vec_contains_str(std_env_out, nstd) { std_env_out.push(nstd) }
                     let real_proj = if !str_eq(roots.project_root, "") { unsafe { keel_rt_host_realpath(roots.project_root) } } else { "" }
-                    let nproj = scan_normalize_path(if !str_eq(real_proj, "") { real_proj } else { roots.project_root })
+                    let nproj = scan_trust_path(if !str_eq(real_proj, "") { real_proj } else { roots.project_root })
                     if !str_eq(nparent, "") && !str_eq(nparent, nproj) {
-                        let nx = scan_normalize_path(scan_path_join(nparent, "x"))
+                        let nx = scan_trust_path(nparent + "/x")
                         if scan_dir_exists(nx) && !vec_contains_str(std_env_out, nx) { std_env_out.push(nx) }
                     }
                 }
@@ -1004,7 +995,7 @@ fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
     if !explicit_sdk_root {
         let exe = if !str_eq(compiler_exe, "") { compiler_exe } else { unsafe { keel_rt_host_executable() } }
         let exe_real = if !str_eq(exe, "") { unsafe { keel_rt_host_realpath(exe) } } else { "" }
-        let exe_path = if !str_eq(exe_real, "") { exe_real } else { exe }
+        let exe_path = scan_trust_path(if !str_eq(exe_real, "") { exe_real } else { exe })
         let dist = host_executable_distribution(exe_path)
         if !str_eq(dist, "") { qbuild_push_trusted_root(dist, trusted_out) }
         let exe_src = host_source_ancestor(exe_path)
@@ -1033,15 +1024,15 @@ fn qbuild_is_trusted_source(path: String, content: String, reference: String,
     if ends_with(path, ".bmeta") { return false }
     let real = unsafe { keel_rt_host_realpath(path) }
     if real == "" { return false }
-    let candidate = scan_normalize_path(real)
+    let candidate = scan_trust_path(real)
     for dir in std_env_dirs {
-        if qbuild_path_within(dir, candidate) { return true }
+        if scan_trust_relative(dir, candidate) != "" { return true }
     }
     if reference == "" { return false }
     for dir in trusted_dirs {
-        if !qbuild_path_within(dir, candidate) { continue }
-        let rel = str_slice(candidate, str_len(scan_path_dirname(dir)) + 1, str_len(candidate))
-        let source = scan_path_join(reference, rel)
+        let rel = scan_trust_relative(dir, candidate)
+        if rel == "" { continue }
+        let source = scan_trust_path(reference + "/" + scan_path_basename(dir) + "/" + rel)
         if candidate == source { return true }
         if scan_file_exists(source) && unsafe { keel_read_file(source) } == content { return true }
     }
@@ -1281,7 +1272,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     discovered.reserve(8); defer qbuild_destroy_discovered(discovered)
     let disc_by_name = DomainMap[String, i64].with_capacity(8); defer disc_by_name.destroy()
 
-    let exe = unsafe { keel_rt_host_realpath(keel_rt_host_executable()) }
+    let exe = scan_trust_path(unsafe { keel_rt_host_realpath(keel_rt_host_executable()) })
     let dist = host_executable_distribution(exe)
     // An out-of-tree bootstrap binary has no adjacent distribution.
     let reference = if qbuild_is_kova_checkout(sess_env.source_root) {
@@ -1292,7 +1283,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     if sess_env.std_dir != "" && scan_file_exists(scan_path_join(sess_env.std_dir, "collections/vec.kova")) &&
        scan_file_exists(scan_path_join(sess_env.std_dir, "mem/mem.kova")) {
         let sdk = unsafe { keel_rt_host_realpath(sess_env.std_dir) }
-        if sdk != "" { std_env_dirs.push(scan_normalize_path(sdk)) }
+        if sdk != "" { std_env_dirs.push(scan_trust_path(sdk)) }
     }
     let external = DomainMap[String, bool].with_capacity(8)
     defer external.destroy()
