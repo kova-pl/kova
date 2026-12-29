@@ -87,6 +87,13 @@ class StacklessSpawn(unittest.TestCase):
         self.assertRegex(llvm, r"call .*TaskScope\.__spawn_stackless\(.*\$sl_vinit")
         self.assertRegex(llvm, r'call ptr .*http_serve_peer.*\$sl_init"\(ptr %"\$ctx')
 
+    def test_capability_weakening(self):
+        source = HERE / "weakening/main.kova"
+        llvm, _ = self.ir(source)
+        self.assertIn("twice$sl_sync_thunk", llvm)
+        self.assertRegex(llvm, r'call ptr %\d+\(ptr %\d+, ptr %"\$ctx\.1", i64 .*ptr ')
+        self.kova("run", source)
+
     def test_indirect_and_known_calls(self):
         source = HERE / "callbacks/main.kova"
         self.kova("run", source)
