@@ -24,7 +24,7 @@ import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
 import stage1.verify.semantic_hir.{proof_expression, proof_symbol}
 
 import runtime_abi.{host_path_join}
-import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, TypedHir}
+import stage1.kova_hir_model.{HIR_EFF_GHOST, HirContract, HirFunc, TypedHir}
 import stage1.kova_hir_pool.{HIR_NONE, hir_i64}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -593,6 +593,17 @@ fn verify_fn_matches_exact_filter(hir: TypedHir, fid: u32, fname: String, fn_fil
     return false
 }
 
+// Proof collection and VC generation must agree on the roots, including
+// concrete instances selected via their generic template's name.
+pub fn verify_selected(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract], opts: VerifyOptions) -> bool {
+    if f.is_imported || f.span.file_id != 0 { return false }
+    let name = hir.pool.sym_text(f.name_sym)
+    if opts.fn_filter != "" { return verify_fn_matches_exact_filter(hir, f.def_id, name, opts.fn_filter) }
+    return (f.effect_flags & HIR_EFF_GHOST) == 0 &&
+        (opts.pattern_filter == "" || verify_pattern_matches(opts.pattern_filter, name)) &&
+        hir_fn_has_contracts(contracts, f.def_id, hir)
+}
+
 pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract], graph: SemanticGraph,
                       file_paths: DomainVec[String], opts: VerifyOptions,
                       write_file: fn(String, String) -> Result[void, String],
@@ -647,67 +658,24 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract], graph: S
         let f = hir.funcs.index_get(fi)
         let fid = f.def_id
         fi += 1
-        // Same-package siblings provide definitions, not additional CLI targets.
-        if f.is_imported || f.span.file_id != 0 { continue }
+        if !verify_selected(hir, f, contracts, opts) { continue }
         let fname = hir.pool.sym_text(f.name_sym)
         let fpath = verify_file_for_id(file_paths, f.span.file_id)
-        let is_ghost = (f.effect_flags & HIR_EFF_GHOST) != 0
-        let has_contracts = hir_fn_has_contracts(contracts, fid, hir)
-
-        // Track uninstantiated generics explicitly instead of silently dropping them.
-        if f.is_generic && f.type_param_len > 0 {
-            if verify_u32_vec_contains(instantiated_origins, fid) {
-                continue
-            }
-            let selected = if opts.fn_filter != "" {
-                fname == opts.fn_filter
-            } else if opts.pattern_filter != "" {
-                !is_ghost && has_contracts && verify_pattern_matches(opts.pattern_filter, fname)
-            } else {
-                !is_ghost && has_contracts
-            }
-            if selected {
-                if opts.fn_filter != "" { report.fn_filter_matches += 1 }
-                verify_record_skip(
-                    report, fname, fpath,
-                    builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
-                    "uninstantiated_generic",
-                    "generic function `" + fname + "` has contracts but no concrete monomorphized instantiation in target scope",
-                )
-            }
+        let generic = f.is_generic && f.type_param_len > 0
+        if generic && verify_u32_vec_contains(instantiated_origins, fid) { continue }
+        if opts.fn_filter != "" { report.fn_filter_matches += 1 }
+        if generic || f.is_extern {
+            verify_record_skip(
+                report, fname, fpath,
+                builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
+                if generic { "uninstantiated_generic" } else { "extern_no_body" },
+                if generic {
+                    "generic function `" + fname + "` has contracts but no concrete monomorphized instantiation in target scope"
+                } else {
+                    "extern function `" + fname + "` has no Kova body to verify"
+                },
+            )
             continue
-        }
-
-        // Track extern declarations with contracts explicitly instead of silently dropping them.
-        if f.is_extern {
-            let selected = if opts.fn_filter != "" {
-                fname == opts.fn_filter
-            } else if opts.pattern_filter != "" {
-                !is_ghost && has_contracts && verify_pattern_matches(opts.pattern_filter, fname)
-            } else {
-                !is_ghost && has_contracts
-            }
-            if selected {
-                if opts.fn_filter != "" { report.fn_filter_matches += 1 }
-                verify_record_skip(
-                    report, fname, fpath,
-                    builtin.to[i64](f.span.line), builtin.to[i64](f.span.col),
-                    "extern_no_body",
-                    "extern function `" + fname + "` has no Kova body to verify",
-                )
-            }
-            continue
-        }
-
-        if opts.fn_filter != "" {
-            if !verify_fn_matches_exact_filter(hir, fid, fname, opts.fn_filter) { continue }
-            report.fn_filter_matches += 1
-        } else if opts.pattern_filter != "" {
-            if is_ghost || !has_contracts { continue }
-            if !verify_pattern_matches(opts.pattern_filter, fname) { continue }
-        } else {
-            if is_ghost { continue }
-            if !has_contracts { continue }
         }
 
         report.functions_checked += 1

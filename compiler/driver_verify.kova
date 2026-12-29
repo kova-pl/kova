@@ -77,14 +77,14 @@ import runtime_abi.{
     keel_rt_host_dir_close, keel_rt_host_dir_next, keel_rt_host_dir_open,
 }
 import stage1.storage.bytes.{DomainBytes}
-import stage1.storage.map.{DomainMap}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.verify_driver.{
     VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_STALE, VERIFY_EXIT_USAGE,
     TargetReplayReport, VerifyOptions, VerifyReport, verify_finalize_report,
     verify_format_agent, verify_format_facts_json, verify_format_human,
-    verify_format_json, verify_format_receipt_json, verify_run_hir,
+    verify_format_json, verify_format_receipt_json, verify_run_hir, verify_selected,
 }
 import stage1.verify.z3_runner.{VERIFY_STATUS_FAILED}
 import stage1.verify.verify_receipt.{parse_framework_evidence}
@@ -100,7 +100,7 @@ import stage1.verify.verify_obs_conflict.{
     conflict_seed_from_verify_artifacts,
 }
 import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
-import stage1.verify.semantic_hir.{proof_collect, proof_expression}
+import stage1.verify.semantic_hir.{proof_collect, proof_collect_file, proof_expression, proof_symbol}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.mem.buffer.{buffer_slice}
@@ -687,6 +687,29 @@ fn verify_has_contract(stream: SyntaxTokenStream) -> bool {
     return false
 }
 
+// Visit consumers before providers, including sibling files in the same
+// package. HIR spans refer to global QueryDb file IDs, even for sparse IDs.
+fn verify_collect_upstream(db: QueryDb, pid: u32, graph: SemanticGraph,
+                            needed: DomainSet[String], loop_owners: DomainMap[i64, u32]) -> Result[void, String] {
+    let entry = db.pkg_hirs.index_get(qdb_i64(pid))
+    if !entry.has_hir { return Ok(void) }
+    defer db.clear_pkg_hir(pid)
+    let slices = proof_collect(graph, entry.hir, entry.hir.contracts, loop_owners, needed)
+    defer slices.destroy()
+    let files = DomainSet[i64].create()
+    defer files.destroy()
+    for item in slices {
+        let fid = builtin.to[i64](item.span.file_id)
+        if !files.insert(fid) { continue }
+        if fid >= db.files.len() { return Err("missing proof source for " + item.key) }
+        let file = db.files.index_get(fid)
+        let stream = lex_syntax_source(file.content, file.path, item.span.file_id)
+        defer stream.destroy()
+        proof_collect_file(graph, entry.hir, slices, stream, fid)?
+    }
+    return Ok(void)
+}
+
 fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                                opts: VerifyOptions, framework: bool, mut report: VerifyReport) -> VerifyReport {
     let norm = scan_normalize_path(target_file)
@@ -749,10 +772,12 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     defer deps.destroy()
     // The daemon LRU must not evict providers before proof extraction.
     let mut config = QueryDbConfig.default_config()
+    config.max_ast_entries = 1
     config.max_hir_entries = 0
     config.max_memory_bytes = 0
     let db = QueryDb.with_config(config)
-    defer db.destroy()
+    let mut db_live = true
+    defer { if db_live { db.destroy() } }
     let session = compile_session_new("", "", "")
     let plan = qbuild_discover_graph(db, norm, compiler_exe, session, locked, deps,
                                     qbuild_resolve_direct_triple(""), false, false) catch err {
@@ -843,8 +868,14 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         while i > 0 {
             i -= 1
             let idx = qdb_i64(upstream.index_get(i))
-            let pe = db.pkg_exports.index_get(idx)
-            if pe.has_exports { merged_exports.merge_from(pe.exports) }
+            let mut pe = db.pkg_exports.index_get(idx)
+            if pe.has_exports {
+                merged_exports.merge_from(pe.exports)
+                pe.exports.destroy()
+                pe.has_exports = false
+                let mut exports = db.pkg_exports
+                exports.index_set(idx, pe)
+            }
             let he = db.pkg_hirs.index_get(idx)
             if he.has_hir { upstream_hirs.push(he.hir) }
             let pkg = db.pkgs.index_get(idx)
@@ -858,18 +889,6 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                     report.axioms_source_path = file.path
                 }
             }
-        }
-        let upstream_streams = DomainVec[SyntaxTokenStream].new()
-        defer {
-            for item in upstream_streams { item.destroy() }
-            upstream_streams.destroy()
-        }
-        for file in db.files {
-            upstream_streams.push(lex_syntax_source(file.content, file.path, 0))
-        }
-        for entry in db.pkg_hirs {
-            if !entry.has_hir { continue }
-            proof_collect(graph, entry.hir, entry.hir.contracts, upstream_streams, loop_owners)
         }
     }
 
@@ -960,7 +979,37 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         }
     }
 
-    proof_collect(graph, hir, contracts, streams, loop_owners)
+    let needed = DomainSet[String].create()
+    defer needed.destroy()
+    for f in hir.funcs {
+        if verify_selected(hir, f, contracts, opts) {
+            let _ = needed.insert(proof_symbol(hir, f))
+        }
+    }
+    let slices = proof_collect(graph, hir, contracts, loop_owners, needed)
+    defer slices.destroy()
+    for i in 0..streams.len() {
+        proof_collect_file(graph, hir, slices, streams.index_get(i), i) catch err {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = err
+            return report
+        }
+    }
+    upstream_hirs.clear()
+    let mut pi = plan.topo_order.len()
+    while pi > 0 {
+        pi -= 1
+        let upstream_pid = plan.topo_order.index_get(pi)
+        if upstream_pid == pid { continue }
+        verify_collect_upstream(db, upstream_pid, graph, needed, loop_owners) catch err {
+            report.exit_code = VERIFY_EXIT_USAGE
+            report.error_message = err
+            return report
+        }
+    }
+    // All proof parts are now independent of the query database.
+    db.destroy()
+    db_live = false
     let selected = report.target_functions.len()
     report = verify_run_hir(hir, contracts, graph, file_paths, opts, |path: String, text: String| -> Result[void, String] {
         return driver_tool_write(path, text)
