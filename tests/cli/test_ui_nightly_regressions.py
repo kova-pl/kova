@@ -550,7 +550,7 @@ class UiNightlyRegressionTests(unittest.TestCase):
             "\n"
             "struct CallbackBox {\n"
             "    pub tag: i64,\n"
-            "    pub apply: fn(i64) -> i64,\n"
+            "    pub apply: @no_suspend fn(i64) -> i64,\n"
             "}\n"
             "\n"
             "fn make_affine(scale: i64, bias: i64) -> fn(i64) -> i64 {\n"
