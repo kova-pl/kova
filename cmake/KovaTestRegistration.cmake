@@ -859,6 +859,40 @@ add_test(NAME kova_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
 set_tests_properties(kova_std_crypto_ed25519 PROPERTIES
     ENVIRONMENT "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
 
+# Run each verification suite separately so its local Python helpers cannot
+# shadow a different suite's modules during discovery.
+function(kova_add_verify_suite name)
+    add_test(NAME kova_verify_${name} COMMAND ${ARGN})
+    set_tests_properties(kova_verify_${name} PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300 PROCESSORS 2
+        LABELS "verify"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_CGU_JOBS=2;${_keel_native_test_runtime_env}")
+    list(APPEND _kova_verify_tests kova_verify_${name})
+    set(_kova_verify_tests "${_kova_verify_tests}" PARENT_SCOPE)
+endfunction()
+
+foreach(_suite IN ITEMS
+    arch1_workspace_toolchain arch2_cfg_abi_cbpir arch3_pure_std_and_fix
+    arch3_pure_std_cores_fix dogfood_regressions fv_borrow_pattern fv_pir_cleanup
+    fv_std_codecs fv_std_mem_collections fv_tv_backend p0_abi_gate p0_cbpir_types
+    p0_eval_once verify_mem_and_dag verify_smt_gaps vt_frame_planner vt_stackless_spawn)
+    kova_add_verify_suite(${_suite} "${Python3_EXECUTABLE}" -B -m unittest discover
+        -s "tests/verify/${_suite}")
+endforeach()
+kova_add_verify_suite(fv_sync_bmc "${Python3_EXECUTABLE}" -B -m unittest discover
+    -s tests/verify/fv_sync_bmc -t tests/verify)
+if(UNIX)
+    kova_add_verify_suite(vt_runtime "${Python3_EXECUTABLE}" -B
+        tests/verify/vt_runtime/run.py "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+foreach(_case IN ITEMS
+    abi_regressions/callback abi_regressions/vec p0_win64_direct/test_abi
+    dogfood_regressions/private_generic/collision dogfood_regressions/private_closure/collision
+    dogfood_regressions/vec_abi/diff dogfood_regressions/path_dep/tests/unit/tests/web_test)
+    string(REPLACE "/" "_" _name "${_case}")
+    kova_add_verify_suite(${_name} "${_keel_public_exe}" test "tests/verify/${_case}.kova")
+endforeach()
+
 add_test(NAME kova_std_config_codecs
     COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/075_codec_config/verify.py"

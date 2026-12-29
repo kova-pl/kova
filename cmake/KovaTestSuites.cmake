@@ -1883,6 +1883,7 @@ endforeach()
 
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
+        ${_kova_verify_tests}
         kova_kov2144_copy_cost_cli
         kova_kov2144_copy_cost_o0
         kova_kov2144_copy_cost_o2
