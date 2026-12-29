@@ -1,4 +1,4 @@
-#include "rt_sched_internal.h"
+#include "rt_sched_sysmon.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -86,7 +86,6 @@ struct keel_sched_edf {
 };
 
 void kova_sched_edf_repair(uintptr_t, size_t, size_t);
-bool kova_sched_deque_pending(uintptr_t);
 uint32_t kova_sched_priority_lane(bool, bool, bool, bool, bool, uint32_t, uint32_t, uint32_t, uint32_t);
 
 static void edf_free(keel_sched_edf_t* queues, size_t count) {
@@ -313,4 +312,14 @@ uint8_t kova_sched_current_priority(void) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     keel_sl_task_layout_t* task = ctx ? ctx->sched_task_view : NULL;
     return task ? task->sched_priority : NORMAL;
+}
+
+bool kova_sched_edf_pending(ws_worker_t* worker) {
+    if (!worker->sched->edf) return false;
+    keel_sched_edf_t* q = &worker->sched->edf[worker->index];
+    keel_os_mutex_lock(&q->gate);
+    bool pending = q->count || q->cleanup.head || q->queue[NORMAL].head ||
+                   q->queue[HIGH].head || q->queue[BACKGROUND].head;
+    keel_os_mutex_unlock(&q->gate);
+    return pending;
 }

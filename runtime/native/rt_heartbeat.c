@@ -82,6 +82,18 @@ keel_heartbeat_snapshot_t keel_heartbeat_enter(uint64_t now, uint32_t site, cons
 }
 
 void keel_heartbeat_leave(keel_heartbeat_snapshot_t previous) {
+    /* A spare has no original worker TLS. Resolve a new physical pin
+     * before the stackless poll unbinds and publishes the continuation. */
+    if (kova_running_spare && !previous.active) {
+        keel_task_ctx_t* ctx = keel_sl_current_ctx();
+        if (ctx && ctx->pin_worker_tls && ctx->sched_task_view) {
+            keel_sl_task_layout_t* task = ctx->sched_task_view;
+            if (!task->run.pin) {
+                task->run.pin = (uintptr_t)kova_running_spare->physical;
+                kova_running_spare->pinned = true;
+            }
+        }
+    }
     keel_carrier_heartbeat_128b_t* slot = keel_carrier_hb128_current();
     heartbeat_begin();
     if (previous.active)
