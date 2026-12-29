@@ -161,3 +161,125 @@ class Verification(unittest.TestCase):
             path = Path(tmp) / "helpers.kova"
             path.write_text("\n\n".join(declarations) + "\n", encoding="utf-8")
             self.verify(path, list(helpers))
+
+
+class SourceAnchors(unittest.TestCase):
+    """Flag drift in the branches, constants and update order modeled above."""
+
+    def anchors(self, relative, *fragments, function=None):
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        source = re.sub(r"//[^\n]*", "", source)
+        if function:
+            # Limit matches to this declaration. Ignore formatting and comments.
+            start = re.search(rf"^[ \t]*(?:pub )?fn {function}\b", source, re.M)
+            self.assertIsNotNone(start, f"{relative} missing {function}")
+            source = re.split(r"^[ \t]*(?:pub )?fn \w+", source[start.end():], 1, re.M)[0]
+        body = "".join(source.split())
+        for fragment in fragments:
+            _, found, body = body.partition("".join(fragment.split()))
+            self.assertTrue(found, f"Review {relative} {function or ''} for drift at {fragment!r}")
+
+    def test_regions(self):
+        self.anchors("std/alloc/alloc.kova", "const BUFFER_BYTES: i64 = 512",
+                     "impl Allocator for FixedBufferAllocator",
+                     "let start = layout_round_up(self.used, layout.align)",
+                     "start.checked_add(layout.size)", "if end > self.capacity", "self.used = end")
+        arena = "std/mem/scope_arena.kova"
+        self.anchors(arena, "(*st).completed_used + ((*st).cur_ptr - (*st).chunk_start)", function="scope_used")
+        self.anchors(arena, "let need_u = pad_u + builtin.bitcast[u64](bytes)",
+                     "if need_u > builtin.bitcast[u64]((*st).end_ptr.wrapping_sub(cur))",
+                     "(*st).cur_ptr = cur.wrapping_add(builtin.bitcast[i64](need_u))", function="scope_state_bump")
+        self.anchors(arena, "let remaining = (*st).limit - (*st).activated", "if bytes > remaining",
+                     "size = remaining", "(*st).activated += size", "(*st).completed_used = scope_used(st)",
+                     "(*st).cur_ptr = address.wrapping_add(bytes)", function="scope_state_bump_slow")
+        self.anchors(arena, "(*st).generation = keel_resource_next_incarnation()", "scope_state_finish_reset",
+                     function="scope_state_reset")
+        self.anchors(arena, "(*st).cur_ptr = (*st).chunk_start", "(*st).completed_used = 0",
+                     function="scope_state_finish_reset")
+        self.anchors("runtime/native/rt_mem_storage.c", "keel_resource_next_incarnation(void)",
+                     "if (tls_next == tls_limit)", "if (last > UINT64_MAX - 4096)",
+                     "tls_next = last", "return ++tls_next")
+
+    def test_pool(self):
+        pool = "std/mem/object_pool.kova"
+        self.anchors(pool, "POOL_GEN_MAX: u32 = 4294967295", "POOL_MAX_SLOTS: i64 = 2147483647")
+        self.anchors(pool, "if self.free_head != POOL_FREE_NONE", "self.free_head = pool_meta_next_free",
+                     "generation: slot_gen", "self.slot_count += 1", "generation: 1", function="acquire_slot")
+        self.anchors(pool, "if cur == POOL_GEN_MAX { 0 } else { cur + 1 }",
+                     "pool_meta_store_gen(self.meta_addr, idx, next)", "if next != 0",
+                     "pool_meta_store_next_free(self.meta_addr, idx, self.free_head)", "self.free_head = idx",
+                     "self.retired += 1", function="bump_and_recycle")
+        self.anchors(pool, "self.acquire_slot()", "self.live_len += 1", function="try_insert")
+        self.anchors(pool, "self.bump_and_recycle(h.index)", "self.live_len -= 1", function="try_remove")
+        self.anchors(pool, "if cur_gen != h.generation { return Err(PoolError.StaleHandle) }", function="validate")
+
+    def test_slotmap(self):
+        slots = "std/collections/slotmap.kova"
+        self.anchors(slots, "self.occupied.index_set(slot, self.len() + 1)", "self.owners.push(slot)",
+                     function="insert_reserved")
+        self.anchors(slots, "self.owners.swap_remove(dense)",
+                     "if dense < self.owners.len() { self.occupied.index_set(self.owners.index_get(dense), dense + 1,)",
+                     "self.occupied.set(index, 0)", "if self.bump(index) { self.free.push(index) }",
+                     "self.values.swap_remove(dense)", function="remove_live")
+        self.anchors(slots, "if current == 4294967295 { 0 } else { current + 1 }",
+                     "let reusable = next != 0", "self.generations.set(index, next)", "return reusable", function="bump")
+        self.anchors(slots, "key.instance != self.tag", "if slot_entry == 0",
+                     "if raw_gen == 0 || raw_gen != key.generation { return -1 }",
+                     "return slot_entry - 1", function="resolve_dense")
+
+    def test_rings(self):
+        self.anchors("std/collections/ring_buf/ring_buf.kova", "queue: Deque[T]",
+                     "return self.queue.push_back_reserved(move value)", "return self.queue.pop_front()")
+        deque = "std/collections/deque_heap.kova"
+        self.anchors(deque, "let tail = self.cap - self.head",
+                     "if index < tail { self.head + index } else { index - tail }", function="physical")
+        self.anchors(deque, "if length >= self.capacity()", "self.write(length, move value)",
+                     "self.count = length + 1", function="push_back_reserved")
+        self.anchors(deque, "if length == 0", "if head + 1 == capacity { 0 } else { head + 1 }",
+                     "self.head = next_head", "self.count = length - 1", "if length == 1 { self.head = 0 }",
+                     function="pop_front")
+        self.anchors("std/collections/ring_buf_inline.kova", "if self.is_full()", "self.append_reserved(move value)",
+                     "let tail = (self.head + self.length) % self.capacity()", "self.length += 1")
+
+    def test_small_vec(self):
+        self.anchors("std/collections/inline_vec/inline_vec.kova", "import small_vec")
+        self.anchors("std/collections/inline_vec/small_vec.kova", "import std.collections.{SmallVec}")
+        vec = "std/collections/small_vec.kova"
+        self.anchors(vec, "return self.heap.capacity() != 0", function="spilled")
+        self.anchors(vec, "if target <= self.capacity()", "if target < 8 { 8 } else { target }",
+                     "self.heap.reserve_total_observed", "self.inline.pop()", "self.heap.reverse()",
+                     function="reserve_observed")
+        self.anchors(vec, "self.reserve_observed(self.len() + 1, observer)", "return self.push_reserved(move value)",
+                     function="try_push_observed")
+        self.anchors(vec, "if self.spilled() { return self.heap.push_reserved(move value) }",
+                     "return self.inline.push_reserved(move value)", function="push_reserved")
+
+    def test_btree(self):
+        tree = "std/collections/btree/btree.kova"
+        self.anchors(tree, "fn btree_min_keys() -> i64 { return 3 }", "fn btree_max_keys() -> i64 { return 7 }")
+        self.anchors(tree, "let minimum = btree_min_keys()", "let maximum = btree_max_keys()",
+                     "let mut index = minimum + 1", "while index < maximum", "keys.take_at(index)",
+                     "nodes[right_index].keys.push(move moved_key)", "index += 1", "keys.take_at(minimum)",
+                     "nodes[child_index].keys.count = minimum", "keys.insert(child_position, move median_key)",
+                     function="split_child")
+        self.anchors(tree, "keys.remove(child_position)", "nodes[left_index].keys.push(move sep_key)",
+                     "let mut index = 0", "while index < right_klen", "nodes[right_index].keys.take_at(index)",
+                     "nodes[left_index].keys.push(move rk)", "index += 1", function="merge_children")
+
+    def test_cmap(self):
+        self.anchors("std/collections/cmap/cmap.kova", "buckets: LockSlot[HashMap[i64, MapBucket[K, V]]]")
+        table = "std/collections/map.kova"
+        self.anchors(table, "fn map_min_capacity() -> i64 { return 8 }", "buckets = buckets * 2")
+        self.anchors(table, "return used < capacity - capacity / 4", function="map_has_probe_headroom")
+        self.anchors(table, "let mask = state.capacity - 1", "let mut index = hash & mask", "while true",
+                     "if slot == map_empty_slot() { return", "index = (index + 1) & mask", function="probe")
+        self.anchors(table, "state.used = state.length", function="rebuild_slots")
+        self.anchors(table, "dense == map_empty_slot() && !map_has_probe_headroom(state.used + 1, state.capacity)",
+                     "if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }",
+                     "self.rehash_checked(state, next_cap)",
+                     "if dense == map_empty_slot() { state.used + 1 } else { state.used }", function="upsert_hashed")
+        self.anchors(table, "state.used = next_used", "state.length += 1", function="write_new_entry")
+
+
+if __name__ == "__main__":
+    unittest.main()
