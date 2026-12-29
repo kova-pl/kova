@@ -181,6 +181,14 @@ fn collect_facts(s: AbiScan) -> Result[void, DirectError] {
     return Ok(void)
 }
 
+// Only the final stackless output pointer carries a logical result contract.
+// Ordinary data pointers and the frame return remain opaque.
+fn output_shape(s: AbiScan, id: u32) -> Result[String, DirectError] {
+    let ptr = s.ir.type_row(id)?
+    if ptr.kind != CBPIR_TY_PTR_MUT { return Err(DirectError.InvalidCbpir("invalid stackless output pointer")) }
+    return Ok("out=" + shape(s, ptr.first, 0)?)
+}
+
 // A lifted closure has an environment. A plain function reference does not.
 // A stackless adapter returns a frame and writes the logical result through out.
 fn callback_signature(s: AbiScan, t: CbpirType, env: bool, sl: bool) -> Result[String, DirectError] {
@@ -189,7 +197,7 @@ fn callback_signature(s: AbiScan, t: CbpirType, env: bool, sl: bool) -> Result[S
         let tid = s.ir.extra_at(builtin.to[i64](t.extra_start) + i)?
         args = args + "/" + shape(s, tid, 0)?
     }
-    if sl { return Ok("stackless" + args + "/ptr->ptr") }
+    if sl { return Ok("stackless" + args + "/out=" + shape(s, t.first, 0)? + "->ptr") }
     let cc = if (t.flags & CBPIR_TYF_C_ABI) != 0 { "C" } else { "sync" }
     return Ok(cc + args + "->" + shape(s, t.first, 0)?)
 }
@@ -208,6 +216,7 @@ fn check_binding(s: AbiScan, ins: CbpirInst, f: CbpirFuncDecl) -> Result[void, D
         let p = s.ir.field_row(builtin.to[i64](f.params_start) + i)?
         let byref = (i == 0 && (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0) || (p.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
         let mut arg = if byref { "ptr" } else { shape(s, p.type_id, 0)? }
+        if sl && i + 1 == builtin.to[i64](f.params_len) { arg = output_shape(s, p.type_id)? }
         // An extern C trampoline may carry the lifted environment as a word.
         if wrapper && i == 0 && arg == "ptr" && t.extra_len > 0 {
             let first = s.ir.extra_at(builtin.to[i64](t.extra_start))?
@@ -250,7 +259,9 @@ fn check_invoke(s: AbiScan, pod: CbpirPod, ins: CbpirInst) -> Result[void, Direc
         let arg = operand(ir, pod, ir.extra_at(builtin.to[i64](ins.op0) + i)?)?
         let pi = if sl { i - 2 } else { i }
         let mut repr = shape(s, arg.type_id, 0)?
-        if pi >= 0 && pi < builtin.to[i64](t.extra_len) {
+        if sl && i + 1 == builtin.to[i64](ins.op1) {
+            repr = output_shape(s, arg.type_id)?
+        } else if pi >= 0 && pi < builtin.to[i64](t.extra_len) {
             let param = ir.type_row(ir.extra_at(builtin.to[i64](t.extra_start) + pi)?)?
             if param.kind == CBPIR_TY_REF { repr = "ptr" }
         }
@@ -318,6 +329,11 @@ fn signature(s: AbiScan, id: i64, f: CbpirFuncDecl, name: String, c_export: bool
                       (flags & CBPIR_FN_MAY_SUSPEND) == 0 && !contains(name, ".$mut") {
                 repr = "ptr+word"
             } else if layout.size > 64 { repr = "indirect:" + repr }
+        }
+        if sl && j + 1 == builtin.to[i64](f.params_len) &&
+           (ends_with(name, "$sl_init") || ends_with(name, "$sl_raw_init") ||
+            ends_with(name, "$sl_vinit") || ends_with(name, "$sl_sync_thunk")) {
+            repr = output_shape(s, p.type_id)?
         }
         params = params + "/" + repr
     }

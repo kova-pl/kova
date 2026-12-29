@@ -115,6 +115,11 @@ fn main() -> i64 { return step0(52) }
         self.assertNotIn("kova cgu emit pkg=", log)
         self.assertFalse(self.exe.exists())
 
+    def test_stackless_output_layout(self):
+        self.invoke(KOVA, "build", self.fixture("stackless.kova"), "--release", "-o", self.exe)
+        log = self.invoke(self.exe)
+        self.assertRegex(log, r"abi_consistency_gate.*probe\$sl_sync_thunk.*out=.*vs callee fingerprint.*out=")
+
     def test_reject_before_emission(self):
         src = self.fixture("collision.kova")
         obj = self.work / "probe.o"

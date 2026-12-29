@@ -1883,8 +1883,8 @@ pub fn h2c_commit_pod(mut ctx: H2cCtx, pb: PodBuilder, decl_span: AstSpan) -> Re
     return Ok(void)
 }
 
-pub fn h2c_ptr_mut_void_ty(mut ctx: H2cCtx) -> Result[u32, String] {
-    if ctx.ptr_mut_void_tid != CBPIR_NONE { return Ok(ctx.ptr_mut_void_tid) }
+fn h2c_out_ptr_ty(mut ctx: H2cCtx, result: u32) -> Result[u32, String] {
+    if result == ctx.void_tid && ctx.ptr_mut_void_tid != CBPIR_NONE { return Ok(ctx.ptr_mut_void_tid) }
     let tid = ctx.pool.reserve_type("", CbpirType {
         kind: CBPIR_TY_PTR_MUT,
         flags: 0,
@@ -1892,14 +1892,19 @@ pub fn h2c_ptr_mut_void_ty(mut ctx: H2cCtx) -> Result[u32, String] {
         align: 8,
         name_sym: CBPIR_NONE,
         pkg_fp_sym: CBPIR_NONE,
-        first: ctx.void_tid,
+        first: result,
         second: CBPIR_NONE,
         extra_start: 0,
         extra_len: 0
     })?
     ctx.type_is_affine.push(false)
-    ctx.ptr_mut_void_tid = tid
+    if result == ctx.void_tid { ctx.ptr_mut_void_tid = tid }
     return Ok(tid)
+}
+
+pub fn h2c_ptr_mut_void_ty(mut ctx: H2cCtx) -> Result[u32, String] {
+    let result = ctx.void_tid
+    return h2c_out_ptr_ty(mut ctx, result)
 }
 
 fn h2c_has_env_or_self_param0(ctx: H2cCtx, orig: CbpirFuncDecl, is_vtable_method: bool) -> bool {
@@ -1913,7 +1918,7 @@ fn h2c_has_env_or_self_param0(ctx: H2cCtx, orig: CbpirFuncDecl, is_vtable_method
 }
 
 fn h2c_emit_sl_entry_decl(mut ctx: H2cCtx, orig_cb_fid: u32, is_vtable_method: bool,
-                          suffix: String, extra_flags: u32) -> Result[(u32, u32, u32, bool, u32), String] {
+                          suffix: String, extra_flags: u32) -> Result[(u32, u32, u32, bool, u32, u32), String] {
     let orig = ctx.pool.funcs.index_get(h2c_i64(orig_cb_fid))
     let ptr_void_ty = h2c_ptr_mut_void_ty(mut ctx)?
     // Lifted closure numbers are package-local. Use the emitted link name
@@ -1949,7 +1954,8 @@ fn h2c_emit_sl_entry_decl(mut ctx: H2cCtx, orig_cb_fid: u32, is_vtable_method: b
         plen += 1
         pi += 1
     }
-    ctx.pool.fields.try_push(CbpirField { name_sym: out_sym, type_id: ptr_void_ty, align: 0, flags: 0 }) catch { return Err("hir_to_cbpir: oom sl_entry out") }
+    let out_ty = h2c_out_ptr_ty(mut ctx, orig.ret_type)?
+    ctx.pool.fields.try_push(CbpirField { name_sym: out_sym, type_id: out_ty, align: 0, flags: 0 }) catch { return Err("hir_to_cbpir: oom sl_entry out") }
     plen += 1
 
     let mut flags: u32 = CBPIR_FN_WEAK_ODR | H2C_FN_SL_ENTRY | extra_flags
@@ -1963,7 +1969,7 @@ fn h2c_emit_sl_entry_decl(mut ctx: H2cCtx, orig_cb_fid: u32, is_vtable_method: b
         decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE, flags: flags,
         pod_index: CBPIR_NONE, effect_mask: 0
     }) catch { return Err("hir_to_cbpir: oom sl_entry decl") }
-    return Ok((fid, pstart, ptr_void_ty, has_p0, out_sym))
+    return Ok((fid, pstart, ptr_void_ty, has_p0, out_sym, out_ty))
 }
 
 pub fn h2c_get_or_emit_sl_vinit_decl(mut ctx: H2cCtx, susp_cb_fid: u32, is_vtable_method: bool) -> Result[u32, String] {
@@ -2015,7 +2021,8 @@ pub fn h2c_get_or_emit_sl_sync_thunk(mut ctx: H2cCtx, sync_cb_fid: u32, is_vtabl
     let res_val = pb.emit_val(CBPIR_OP_CALL_RESOLVED, 0, orig.ret_type, args_start, h2c_u32(call_args.len()), sync_cb_fid, zero_span)
     stmt_insts.push(res_val)
     if orig.ret_type != ctx.void_tid {
-        let out_val = pb.emit_val(CBPIR_OP_VAR, 0, ptr_void_ty, out_sym, 0, 0, zero_span)
+        let out_ty = r.5
+        let out_val = pb.emit_val(CBPIR_OP_VAR, 0, out_ty, out_sym, 0, 0, zero_span)
         let st_inst = pb.emit_stmt(CBPIR_OP_STORE, 0, ctx.void_tid, out_val, res_val, 0, zero_span)
         stmt_insts.push(out_val)
         stmt_insts.push(st_inst)
