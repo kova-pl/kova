@@ -77,19 +77,46 @@ fn unlock_slot(slot: i64) -> void {
 // Offset of data in WaitSlotCore (also asserted by the C ABI header).
 const DATA: i64 = 8
 
-@no_alloc
-@no_suspend
-fn matches(data: WaitSlotData, id: WaitIdentity) -> bool {
-    return data.state != WAIT_STATE_EMPTY &&
-        data.identity.resource_gen == id.resource_gen &&
-        data.identity.wait_token == id.wait_token &&
-        data.identity.in_flight_op_id == id.in_flight_op_id
+// Linearization is the slot update under the acquire/release gate. The
+// issuer must not recycle a triple while any old delivery can still arrive.
+@pure @no_alloc @no_suspend
+@ensures(r => r == (gen == expected_gen && token == expected_token && op == expected_op))
+pub fn identity_decision(gen: u64, token: u64, op: u64,
+                         expected_gen: u64, expected_token: u64, expected_op: u64) -> bool {
+    return gen == expected_gen && token == expected_token && op == expected_op
 }
 
-@no_alloc
-@no_suspend
-fn pending(state: i32) -> bool {
-    return state == WAIT_STATE_IDLE || state == WAIT_STATE_PARKED
+@no_alloc @no_suspend
+fn matches(data: WaitSlotData, id: WaitIdentity) -> bool {
+    return data.state != WAIT_STATE_EMPTY && identity_decision(data.identity.resource_gen,
+        data.identity.wait_token, data.identity.in_flight_op_id, id.resource_gen, id.wait_token, id.in_flight_op_id)
+}
+
+@pure @no_alloc @no_suspend
+@ensures(r => r == (matched && (current == 1 || current == 2) &&
+    ((terminal == 3 && !backend) || terminal == 4 || terminal == 5)))
+pub fn settle_decision(matched: bool, current: i32, terminal: i32, backend: bool) -> bool {
+    if !matched || (current != WAIT_STATE_IDLE && current != WAIT_STATE_PARKED) { return false }
+    return terminal == WAIT_STATE_TIMED_OUT || terminal == WAIT_STATE_CANCELED ||
+        (terminal == WAIT_STATE_COMPLETED && !backend)
+}
+
+// Only an original completion may consume a backend reference. A late
+// completion acknowledges quiescence without changing the winning result.
+@pure @no_alloc @no_suspend
+@ensures(r => (r != 0) == (matched && backend))
+@ensures(r => (r == 1) == (matched && backend && (current == 1 || current == 2)))
+@ensures(r => (r == 2) == (matched && backend && current != 1 && current != 2))
+pub fn completion_decision(matched: bool, current: i32, backend: bool) -> i32 {
+    if !matched || !backend { return 0 }
+    if current == WAIT_STATE_IDLE || current == WAIT_STATE_PARKED { return WAIT_IO_DELIVER }
+    return WAIT_IO_QUIESCED
+}
+
+@pure @no_alloc @no_suspend
+@ensures(r => r == (state != 1 && state != 2 && !backend && !same))
+pub fn reuse_decision(state: i32, backend: bool, same: bool) -> bool {
+    return state != WAIT_STATE_IDLE && state != WAIT_STATE_PARKED && !backend && !same
 }
 
 // Start with zeroed storage. Each episode has a nonzero wait token
@@ -101,7 +128,7 @@ pub fn wait_slot_init(slot: i64, id: WaitIdentity) -> bool {
     if slot == 0 || id.wait_token == 0 { return false }
     lock_slot(slot)
     let cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
-    let ready = !pending(cur.state) && cur.backend_pending == 0 && !matches(cur, id)
+    let ready = reuse_decision(cur.state, cur.backend_pending != 0, matches(cur, id))
     if ready {
         unsafe {
             ptr_store[WaitSlotData](slot + DATA, 0, WaitSlotData {
@@ -151,8 +178,7 @@ pub fn wait_slot_settle(slot: i64, id: WaitIdentity, state: i32) -> i32 {
         state != WAIT_STATE_TIMED_OUT && state != WAIT_STATE_CANCELED) { return 0 }
     lock_slot(slot)
     let mut cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
-    let won = matches(cur, id) && pending(cur.state) &&
-        (state != WAIT_STATE_COMPLETED || cur.backend_pending == 0)
+    let won = settle_decision(matches(cur, id), cur.state, state, cur.backend_pending != 0)
     if won {
         cur.state = state
         unsafe { ptr_store[WaitSlotData](slot + DATA, 0, cur) }
@@ -171,15 +197,10 @@ pub fn wait_slot_complete_io(slot: i64, id: WaitIdentity) -> i32 {
     if slot == 0 { return 0 }
     lock_slot(slot)
     let mut cur = unsafe { ptr_load[WaitSlotData](slot + DATA, 0) }
-    let mut action: i32 = 0
-    if matches(cur, id) && cur.backend_pending != 0 {
+    let action = completion_decision(matches(cur, id), cur.state, cur.backend_pending != 0)
+    if action != 0 {
         cur.backend_pending = 0
-        if pending(cur.state) {
-            cur.state = WAIT_STATE_COMPLETED
-            action = WAIT_IO_DELIVER
-        } else {
-            action = WAIT_IO_QUIESCED
-        }
+        if action == WAIT_IO_DELIVER { cur.state = WAIT_STATE_COMPLETED }
         unsafe { ptr_store[WaitSlotData](slot + DATA, 0, cur) }
     }
     unlock_slot(slot)
