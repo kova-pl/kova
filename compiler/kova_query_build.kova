@@ -1226,11 +1226,11 @@ fn qbuild_package_has_main(db: QueryDb, files: DomainVec[u32]) -> bool {
 }
 
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
-                         has_locked_deps: bool, locked_dep_roots: DomainVec[LockedDependency], target: String, publishing: bool, object_candidate: bool) -> Result[QbuildGraphInfo, String] {
+                         has_locked_deps: bool, root_entry: String, locked_dep_roots: DomainVec[LockedDependency], target: String, publishing: bool, object_candidate: bool) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
     defer kova_obs_phase_end(1, scan_start)
     let target_input = if str_eq(input, "") { "." } else { input }
-    let roots = scan_discover_search_roots_locked(target_input, compiler_exe, has_locked_deps)
+    let roots = scan_discover_search_roots_locked(target_input, compiler_exe, has_locked_deps, root_entry)
     defer roots.destroy()
     // Locked roots are scoped to importer edges, never global search paths.
     let trusted_dirs = DomainVec[String].with_capacity(8)
@@ -3956,13 +3956,13 @@ fn qbuild_wire_input(target: String) -> Result[String, String] {
     return Err("cannot find package " + target)
 }
 
-fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[LockedDependency]), String] {
+fn qbuild_validate_project_lock(root: String) -> Result[(bool, String, DomainVec[LockedDependency]), String] {
     let loaded = host_load_locked_dependency_instances(root)?
-    let (has_locked, locked_roots) = loaded
-    if has_locked { return Ok((true, locked_roots)) }
+    let (has_locked, _, locked_roots) = loaded
+    if has_locked { return Ok(loaded) }
     let mut ok = false
     defer { if !ok { locked_roots.destroy() } }
-    if root == "" { ok = true; return Ok((false, locked_roots)) }
+    if root == "" { ok = true; return Ok(loaded) }
     // Also validate orphan or enclosing workspace lockfile OIDs when no `mod.kova` exists.
     let path = scan_path_join(root, "kova.lock")
     if scan_file_exists(path) {
@@ -3970,7 +3970,7 @@ fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[LockedD
         defer fetch_lock_destroy(lock)
         fetch_validate_lock_oids(lock)?
         ok = true
-        return Ok((false, locked_roots))
+        return Ok(loaded)
     }
     let mut cur = scan_path_dirname(root)
     let mut depth: i64 = 0
@@ -3990,7 +3990,7 @@ fn qbuild_validate_project_lock(root: String) -> Result[(bool, DomainVec[LockedD
         depth += 1
     }
     ok = true
-    return Ok((false, locked_roots))
+    return Ok(loaded)
 }
 
 // Bind the ordinary package ABI to the complete, sorted input closure.
@@ -4437,7 +4437,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let lock_probe = if !str_eq(project_root, "") { project_root } else { roots.entry_dir }
     let lock_result = qbuild_validate_project_lock(lock_probe)
     roots.destroy()
-    let (has_locked_deps, locked_dep_roots) = lock_result catch error { return qbuild_err(error) }
+    let (has_locked_deps, root_entry, locked_dep_roots) = lock_result catch error { return qbuild_err(error) }
     defer locked_dep_roots.destroy()
     let prove_stats = driver_has_option(plan, "--prove-stats")
     let emit_analysis_raw = driver_option(plan, "--emit-analysis") ?? { "" }
@@ -4695,7 +4695,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
-    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only) catch err_msg { return qbuild_err(err_msg) }
+    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, root_entry, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only) catch err_msg { return qbuild_err(err_msg) }
     let abi_target = qbuild_resolve_direct_triple(target_triple)
     let mut package_abi = ""
     // Only library objects need to match a separately emitted metadata header.
@@ -5439,7 +5439,7 @@ pub fn qbuild_hir_report(path: String, compiler_exe: String, mode: String,
     defer db.destroy()
     let locked_dep_roots = DomainVec[LockedDependency].new()
     defer locked_dep_roots.destroy()
-    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, locked_dep_roots, "", false, false) catch err_msg {
+    let graph = qbuild_discover_graph(db, path, compiler_exe, sess, false, "", locked_dep_roots, "", false, false) catch err_msg {
         if mode != "inspect" { return Err(err_msg) }
         let mut fallback = "{\"schema\":\"kova.sema/2\",\"path\":" + bmeta_quote(path) +
             ",\"body_facts_available\":false,\"files\":[],\"symbols\":[],\"diagnostics\":[{\"code\":\"E0000\",\"severity\":\"error\",\"file\":" +

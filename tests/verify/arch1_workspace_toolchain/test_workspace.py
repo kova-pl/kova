@@ -24,6 +24,18 @@ fn main() -> i64 { return part() + rest() }
         self.invoke(KOVA, "run", "app", expect=42)
         self.assertFalse((self.root / "app/kova.lock").exists())
 
+    def test_locked_root_entry_takes_precedence_over_conventional_main(self):
+        self.write("app/mod.kova", 'Mod { name: "app", version: "0.1.0", entry: "cmd/start.kova" }\n')
+        entry = self.write("app/cmd/start.kova", "fn main() -> i64 { return missing_symbol() }\n")
+        self.write("app/src/main.kova", "fn main() -> i64 { return 0 }\n")
+        self.invoke(KOVA, "fetch", "app")
+        self.assertTrue((self.root / "app/kova.lock").is_file())
+        result = self.invoke(KOVA, "check", "app", expect=1)
+        self.assertIn("missing_symbol", result.stderr)
+        entry.unlink()
+        result = self.invoke(KOVA, "check", "app", expect=1)
+        self.assertIn("missing or escaping entry cmd/start.kova", result.stderr)
+
     def test_invalid_dependency_entry_does_not_fall_back(self):
         self.write("app/mod.kova", 'Mod { name: "app", deps: { helper: { path: "../helper" } } }\n')
         self.write("app/src/main.kova", "package app\nimport helper\nfn main() -> i64 { return part() }\n")
