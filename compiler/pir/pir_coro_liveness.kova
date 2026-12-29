@@ -35,7 +35,6 @@ pub struct CoroLive {
     pub persistent: DomainVec[bool],
     pub pinned: DomainVec[bool],
     pub read: DomainVec[bool],
-    pub published: DomainVec[bool],
     pub conflict: DomainVec[u64],
     pub stride: i64,
 }
@@ -47,14 +46,12 @@ impl CoroLive {
             persistent: DomainVec[bool].with_capacity(n),
             pinned: DomainVec[bool].with_capacity(n),
             read: DomainVec[bool].with_capacity(n),
-            published: DomainVec[bool].with_capacity(n),
             conflict: zeros(n * stride), stride: stride,
         }
         for _ in 0..n {
             live.persistent.push(false)
             live.pinned.push(false)
             live.read.push(false)
-            live.published.push(false)
         }
         return live
     }
@@ -63,7 +60,6 @@ impl CoroLive {
         self.persistent.drop()
         self.pinned.drop()
         self.read.drop()
-        self.published.drop()
         self.conflict.drop()
     }
 
@@ -80,11 +76,15 @@ impl CoroLive {
 
     pub fn analyze(self, pool: CbpirInternPool, insts: DomainVec[CbpirInst],
                    ids: DomainVec[u32], owners: DomainVec[u32], blocks: i64,
+                   child_outputs: DomainVec[u32],
                    fp: u32, first: u32, resumes: DomainVec[u32], drain: u32) {
         let edges = DomainVec[Edge].with_capacity(blocks * 2)
         let accesses = DomainVec[Access].with_capacity(ids.len())
         defer edges.drop()
         defer accesses.drop()
+        // Both lists follow emission order. Only the address passed as the
+        // child's output defines the result. A later borrow must pin it.
+        let mut output: i64 = 0
         for k in 0..ids.len() {
             let id = ids.index_get(k)
             let ins = insts.index_get(builtin.to[i64](id))
@@ -116,12 +116,11 @@ impl CoroLive {
                     write = next.opcode == CBPIR_OP_STORE && next.op0 == id
                 }
                 if !write {
-                    // A child output is defined by the call, including on the
-                    // immediate-ready path. Other escaping addresses need a
-                    // stable home until the outstanding borrow is retired.
-                    if self.published.index_get(slot) { write = true }
-                    else { self.pin(slot) }
-                    let _ = self.read.set(slot, true)
+                    if output < child_outputs.len() && child_outputs.index_get(output) == id {
+                        output += 1
+                        write = true
+                        let _ = self.read.set(slot, true)
+                    } else { self.pin(slot) }
                 }
             }
             if !write { let _ = self.read.set(slot, true) }
