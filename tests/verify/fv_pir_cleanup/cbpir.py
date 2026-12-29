@@ -1,0 +1,258 @@
+"""CBPIR v1 reader and concrete execution of the probe's structured subset.
+
+Instruction and block IDs are pod-local, ExtraU32 indices are module-global.
+Only block roots (and tails) execute. Walking InstTab in serialization order
+would execute both arms of guards and unwind actions before registration.
+"""
+
+from dataclasses import dataclass
+import re
+import struct
+
+NONE = 0xFFFFFFFF
+AUX = 0x4000
+MAY_SUSPEND = 8
+HAS_DEFER = 32
+
+
+def require(condition, detail):
+    if not condition:
+        raise AssertionError(detail)
+
+
+@dataclass(frozen=True)
+class Inst:
+    op: int
+    flags: int
+    result: int
+    ty: int
+    a: int
+    b: int
+    c: int
+    span: int
+    scope: int
+
+
+@dataclass
+class Block:
+    roots: list
+    tail: int
+    cleanups: list
+
+
+@dataclass
+class Pod:
+    entry: int
+    flags: int
+    blocks: list
+    inst: list
+    offset: int
+
+
+class Module:
+    def __init__(self, blob):
+        require(struct.unpack_from("<4sHH", blob) == (b"CBPR", 1, 64), "expected CBPIR v1")
+        offsets = {}
+
+        def section(index, fmt):
+            kind, size, offset, count = struct.unpack_from("<IIQQ", blob, 64 + 24 * index)
+            end = offset + size * count
+            require(kind == index + 1 and size == struct.calcsize("<" + fmt)
+                    and end <= len(blob), f"invalid section {index}")
+            offsets[index] = offset
+            return list(struct.iter_unpack("<" + fmt, blob[offset:end]))
+
+        strings = blob[struct.unpack_from("<Q", blob, 72)[0]:]
+        self.sym = [strings[a:a + n].decode("utf-8") for a, n, *_ in section(1, "4I")]
+        self.fn = [(self.sym[row[0]], row[8]) for row in section(6, "12I")]
+        self.extra = [n for n, in section(10, "I")]
+        self.const = [n for n, *_ in section(11, "QII")]
+        inst = [Inst(*row) for row in section(9, "HH7I")]
+        blocks = [Block(self.extra[a:a+n], tail, self.extra[b:b+m])
+                  for a, n, tail, b, m, _ in section(8, "6I")]
+        self.pods = {}
+        for fid, b, nb, i, ni, *_, entry, _ in section(7, "12I"):
+            name, flags = self.fn[fid]
+            require(name not in self.pods and entry < nb, name)
+            self.pods[name] = Pod(entry, flags, blocks[b:b+nb], inst[i:i+ni], offsets[9] + 32*i)
+
+    def args(self, ins):
+        args = self.extra[ins.a:ins.a + ins.b]
+        require(len(args) == ins.b, f"truncated operands {ins}")
+        return args
+
+
+@dataclass(frozen=True)
+class Item:
+    number: int
+    place: str = ""
+
+
+class Exit(Exception):
+    def __init__(self, kind, value=None):
+        self.kind, self.value = kind, value
+
+
+class Structured:
+    def __init__(self, module, name, **params):
+        self.module = module
+        self.pod = module.pods[name]
+        self.env = params
+        self.edges = []
+        self.guards = set()
+        self.exit = "fall"
+
+    def run(self):
+        try:
+            self.block(self.pod.entry)
+        except Exit as flow:
+            self.exit = flow.kind
+            return flow.value
+
+    def block(self, bid):
+        if bid == NONE:
+            return
+        block = self.pod.blocks[bid]
+        explicit = [self.pod.inst[i].a for i in block.roots if self.pod.inst[i].op == 64]
+        require(not explicit or self.pod.flags & HAS_DEFER, "DEFER without function flag")
+        require([b for b in block.cleanups if b in explicit] == explicit[::-1], "cleanup table")
+        stack = [(b, False) for b in reversed(block.cleanups) if b not in explicit]
+        error = False
+        try:
+            for i in block.roots:
+                ins = self.pod.inst[i]
+                if ins.op == 64:  # DEFER becomes active only when reached
+                    stack.append((ins.a, bool(ins.flags & AUX)))
+                else:
+                    self.value(i)
+            return self.value(block.tail)
+        except Exit as flow:
+            error = flow.kind == "error"
+            raise
+        finally:
+            for target, error_only in reversed(stack):
+                if error or not error_only:
+                    self.block(target)
+
+    def store(self, name, value):
+        if isinstance(value, Item) and not name.startswith("$assign_rhs_"):
+            place = name.split("$")[0]
+            if name.startswith("$drop_"):
+                place = "tmp"
+            if name.startswith("$agg_f_"):
+                field = re.fullmatch(r"\$agg_f_\d+_([01])_\d+", name)
+                require(field, name)
+                place = ("p.a", "p.b")[int(field[1])]
+            value = Item(value.number, place)
+            self.edges.append(("store", place, value.number))
+        self.env[name] = value
+
+    def call(self, ins):
+        name, flags = self.module.fn[ins.c]
+        require(not flags & MAY_SUSPEND, f"suspending call {name}")
+        args = [self.value(v) for v in self.module.args(ins)]
+        if name in ("Item.drop", "consume"):
+            item, = args
+            kind = "drop" if name == "Item.drop" else "move"
+            self.edges.append((kind, item.place, item.number))
+            if name == "consume":
+                # Check the receiving pod really consumes this generation.
+                receiver = Structured(self.module, name, x=item)
+                receiver.run()
+                require(receiver.edges == [("drop", item.place, item.number)], receiver.edges)
+        elif name == "marker":
+            self.edges.append(("defer", "", 0))
+        elif name in ("maybe", "make"):
+            helper = Structured(self.module, name, **dict(zip(["fail"], args)))
+            result = helper.run()
+            require(not helper.edges, helper.edges)
+            return result
+        else:
+            raise AssertionError(name)
+
+    def value(self, i):
+        if i == NONE:
+            return None
+        ins = self.pod.inst[i]
+        op, a, b, c = ins.op, ins.a, ins.b, ins.c
+        if op == 3:  # CONST
+            return self.module.const[a]
+        if op == 50:  # VAR
+            return self.env[self.module.sym[a]]
+        if op == 51:  # LET
+            self.store(self.module.sym[a], self.value(b))
+        elif op == 52:  # SET
+            tag, dst, rhs_tag, rhs = self.module.args(ins)
+            require(rhs_tag == 1, ins)
+            val = self.value(rhs)
+            if tag == 4:
+                self.store(self.module.sym[dst], val)
+            else:
+                require(tag == 1 and self.pod.inst[dst].op == 43, ins)
+                pair, index = self.value(self.pod.inst[dst].a)
+                place = ("p.a", "p.b")[index]
+                pair[index] = Item(val.number, place)
+                self.edges.append(("store", place, val.number))
+        elif op == 44:  # ADDR_LOCAL reserves an evaluated projection
+            field = self.pod.inst[a]
+            require(field.op == 71 and b == 1, ins)
+            return self.value(field.a), field.b
+        elif op == 43:  # DEREF
+            pair, index = self.value(a)
+            return pair[index]
+        elif op == 71:  # FIELD
+            base = self.value(a)
+            return base.number if isinstance(base, Item) else base[b]
+        elif op == 7:
+            return self.value(a) + self.value(b)
+        elif op == 15:  # AGGREGATE
+            parts = [self.value(v) for v in self.module.args(ins)]
+            return Item(parts[0]) if b == 1 else parts
+        elif op == 26:
+            return self.call(ins)
+        elif op == 101:  # BRANCH_HINT
+            return self.value(a)
+        elif op == 19:  # BRANCH, including drop.obligation
+            if ins.flags & AUX:
+                require(self.pod.inst[a].op == 50 and c == NONE, ins)
+                self.guards.add(i)
+            return self.block(b if self.value(a) else c)
+        elif op == 54:  # WHILE
+            vtag, cond, btag, body = self.module.args(ins)
+            require((vtag, btag) == (1, 3), ins)
+            if self.value(cond):
+                try:
+                    self.block(body)
+                except Exit as flow:
+                    if flow.kind not in ("break", "continue"):
+                        raise
+                    if flow.kind == "continue":
+                        require(not self.value(cond), "probe loop exceeded one iteration")
+        elif op in (56, 57):
+            kind = "break" if op == 56 else "continue"
+            self.edges.append((kind, "", 0))
+            raise Exit(kind)
+        elif op == 69:  # WRAP
+            return b, self.value(a)
+        elif op == 20:
+            val = self.value(a)
+            if isinstance(val, Item) and val.place:
+                self.edges.append(("give", val.place, val.number))
+            raise Exit("error" if isinstance(val, tuple) and val[0] == 4 else "return", val)
+        elif op in (61, 67, 115):  # TRY, WITH_EXPR, EXPR_STMT
+            tag, arg = self.module.args(ins)
+            require(tag == (3 if op == 67 else 1), ins)
+            if tag == 3:
+                return self.block(arg)
+            val = self.value(arg)
+            if op == 61:
+                if val[0] == 4:
+                    raise Exit("error", val)
+                require(val[0] == 3, val)
+                return val[1]
+        elif op == 0 and ins.flags & AUX:  # storage.dead is not an implicit drop
+            require(b == c == NONE, ins)
+            item = self.value(a)
+            self.edges.append(("dead", item.place, item.number))
+        else:
+            raise AssertionError(f"unsupported structured instruction {ins}")

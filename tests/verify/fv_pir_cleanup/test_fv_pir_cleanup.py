@@ -10,8 +10,10 @@ import unittest
 import z3 as z
 
 if __package__:
+    from .cbpir import AUX, Module, Structured
     from .model import K, MUTANTS, OPS, Machine
 else:
+    from cbpir import AUX, Module, Structured
     from model import K, MUTANTS, OPS, Machine
 
 HERE = Path(__file__).resolve().parent
@@ -62,7 +64,67 @@ class BoundedTests(unittest.TestCase):
                     print(f"{fault} ({property_name}) SAT {witness}")
 
 
+# Source actions are specified independently of the blob. Bind model tokens
+# to the literal Item.id payloads in construction order (including TRY success).
+CASES = [
+    ("normal", {}, ["init x", "defer", "init y", "fall"], [1, 2]),
+    ("replace", {}, ["init x", "set x", "set x", "return"], [1, 2, 3]),
+    ("reinit", {"take": False}, ["init x", "set x", "return"], [1, 2]),
+    ("reinit", {"take": True}, ["init x", "move x", "set x", "return"], [1, 2]),
+    ("transfer", {}, ["init p.a", "init p.b", "move p.a", "give p.b"], [1, 2]),
+    ("field", {}, ["init p.a", "init p.b", "move p.a", "return"], [1, 2]),
+    ("partial", {"fail": True}, ["errdefer", "init x", "init p.a", "error"], [1, 2]),
+    ("partial", {"fail": False},
+     ["errdefer", "init x", "init p.a", "init p.b", "return"], [1, 2, 4]),
+    ("iteration", {"again": False}, ["init x", "return"], [1]),
+    ("iteration", {"again": True, "stop": True},
+     ["init x", "loop", "init y", "break", "return"], [1, 2]),
+    ("iteration", {"again": True, "stop": False},
+     ["init x", "loop", "init y", "continue", "return"], [1, 2]),
+    ("temporary", {}, ["init tmp", "fall"], [5]),
+]
+
+
+def expected(machine, path, ids):
+    writes = [i for i, op in enumerate(path, 1) if op.startswith(("init ", "set "))]
+    numbers = {0: 0, **dict(zip(writes, ids, strict=True))}
+    events = []
+    for op, _, edges in machine.replay(path):
+        if op in ("break", "continue"):
+            events.append((op, "", 0))
+        events.extend((kind, place, numbers[token]) for kind, place, token in edges)
+    return events
+
+
 class CompilerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        directory = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(directory.cleanup)
+        cls.tmp = Path(directory.name)
+        cls.machine = Machine()
+        cls.modules = {}
+        for opt in (0, 2):
+            output = cls.tmp / f"probe{opt}.cbpir"
+            invoke(cls.tmp, "check", HERE / "probe.kova", f"--opt={opt}", f"--emit-cbpir={output}")
+            cls.modules[opt] = Module(output.read_bytes())
+
+    def test_structured(self):
+        for opt, module in self.modules.items():
+            seen = {}
+            for name, inputs, actions, ids in CASES:
+                with self.subTest(opt=opt, function=name, inputs=inputs):
+                    run = Structured(module, name, **inputs)
+                    run.run()
+                    seen.setdefault(name, set()).update(run.guards)
+                    self.assertEqual(run.exit, "return" if actions[-1].startswith("give ") else actions[-1])
+                    self.assertEqual(run.edges, expected(self.machine, actions, ids))
+            for name, visited in seen.items():
+                guards = {i for i, ins in enumerate(module.pods[name].inst)
+                          if ins.op == 19 and ins.flags & AUX}
+                self.assertEqual(visited, guards, (opt, name))
+
+
     def test_reserved_field_store(self):
         # The bootstrap binary predates the fix. Run the checkout's verifier
         # directly on both its output and a copy without the first store.
@@ -74,13 +136,13 @@ class CompilerTests(unittest.TestCase):
             blob = bytearray(output.read_bytes())
             good, bad = tmp / "good.hex", tmp / "bad.hex"
             good.write_text(blob.hex(), encoding="utf-8", newline="\n")
-            _, _, start, count = struct.unpack_from("<IIQQ", blob, 64 + 24 * 9)
-            _, _, extra, _ = struct.unpack_from("<IIQQ", blob, 64 + 24 * 10)
-            stores = []
-            for pos in range(start, start + 32 * count, 32):
-                op, _, _, _, arg = struct.unpack_from("<HH3I", blob, pos)
-                if op == 52 and struct.unpack_from("<I", blob, extra + 4 * arg)[0] == 1:
-                    stores.append(pos)  # SET XTAG_VALUE, not a flag assignment
+            module = Module(blob)
+            run = Structured(module, "replace_fields")
+            run.run()
+            path = ["init p.a", "init p.b", "set p.a", "set p.b", "return"]
+            self.assertEqual(run.edges, expected(self.machine, path, [1, 2, 3, 4]))
+            stores = [run.pod.offset + 32*i for i, ins in enumerate(run.pod.inst)
+                      if ins.op == 52 and module.args(ins)[0] == 1]
             self.assertEqual(len(stores), 2)
             struct.pack_into("<H", blob, stores[0], 0)  # NOP
             bad.write_text(blob.hex(), encoding="utf-8", newline="\n")
