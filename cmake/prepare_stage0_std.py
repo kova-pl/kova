@@ -369,6 +369,37 @@ def apply_seed_manifest_default(destination):
     workspace.write_text(source.replace(ctor, ctor + " lint: None,"), encoding="utf-8")
 
 
+def adapt_seed_tasks(directory):
+    tasks = directory / "task.kova"
+    source = tasks.read_text(encoding="utf-8")
+    # The seed knows once and @no_suspend, but not send or scoped callable
+    # types. Keep @scoped parameters and the scoped dispatch flag intact.
+    source = source.replace("send @no_suspend once fn()", "@no_suspend once fn()")
+    source = source.replace("scoped send once fn()", "once fn()")
+    source = source.replace("send once fn()", "once fn()")
+    source = source.replace("let start: send fn(i64)", "let start: fn(i64)")
+
+    # 0.5.0 requires an explicit move on every exit. Discard the owner on
+    # rejection without running the job. Do not touch the raw frame paths.
+    def discard_rejected_body(match):
+        return match.group().replace("return Err(SpawnErr.", "let _ = move body; return Err(SpawnErr.")
+
+    source = re.sub(r"(?ms)^(?:fn spawn_owned\(|    pub fn spawn\(self, move body:).*?^ *\}",
+                    discard_rejected_body, source)
+    if source.count("let _ = move body; return Err(SpawnErr.") != 4:
+        raise ValueError("expected four rejected once jobs in std.task")
+    with tasks.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+    # A leading && on the next line terminates the seed's if condition.
+    admission = directory / "admission.kova"
+    source = admission.read_text(encoding="utf-8")
+    source = source.replace("if pressure > 0\n        && state.policy.max_reclaim_backlog > 0\n        &&",
+                            "if pressure > 0 && state.policy.max_reclaim_backlog > 0 &&")
+    with admission.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(source)
+
+
 def apply_seed_key_adapters(destination):
     keys = destination / "std/collections/key.kova"
     source = keys.read_text(encoding="utf-8")
@@ -415,13 +446,7 @@ def apply_seed_key_adapters(destination):
             raise ValueError("expected one LazyLock initializer field")
         locks.write_text(source.replace(field, "    init: fn() -> T,"), encoding="utf-8")
 
-    # The pinned seed predates `send @no_suspend once fn(...)` qualifier order in std.task.
-    tasks = destination / "std/task/task.kova"
-    if tasks.is_file():
-        tsrc = tasks.read_text(encoding="utf-8")
-        tsrc = tsrc.replace("send @no_suspend once fn() -> void", "@no_suspend once fn() -> void")
-        with tasks.open("w", encoding="utf-8", newline="\n") as stream:
-            stream.write(tsrc)
+    adapt_seed_tasks(destination / "std/task")
 
     # The seed dispatches the inherited eq method only with an explicit
     # PartialEq bound. Propagate it to lia_set_union, which calls DomainSet.insert.
