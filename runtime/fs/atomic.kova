@@ -245,14 +245,23 @@ pub fn write_atomic(fs: usize, readonly: bool, path: PathView, data: usize, size
 @no_suspend
 extern "C" fn keel_pal_fs_exchange(parent: i64, stage: usize, target: usize) -> i32
 
+// An exchange can change ctime. If the first post-exchange stat fails,
+// rollback must still check the staged identity, mode, mtime and bytes.
+struct CheckedSnapshot {
+    state: Info,
+    pending_stat: bool,
+}
+
 pub fn snapshot(fs: usize, path: PathView) -> usize {
     let fd = open_read(fs, path)
     if fd < 0 { return 0 }
     defer close_fd(fd)
     let state = info(fd, 0)
     if state.kind != 1 { return 0 }
-    let address = unsafe { malloc(builtin.lossy_to[usize](builtin.size_of[Info]())) }
-    if address != 0 { store[Info](address, state) }
+    let address = unsafe { malloc(builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())) }
+    if address != 0 {
+        store[CheckedSnapshot](address, CheckedSnapshot { state: state, pending_stat: false })
+    }
     return address
 }
 
@@ -263,26 +272,29 @@ fn version(a: Info, b: Info) -> bool {
         a.size == b.size && a.modified == b.modified && a.mode == b.mode
 }
 
-fn matches_entry(at: Walk, name: usize, expected: Info, text: usize, exchanged: bool) -> bool {
+fn entry_status(at: Walk, name: usize, expected: Info, text: usize, exchanged: bool) -> i32 {
     let fd = regular(at.root, at.parent, at.relative, at.leaf, name, READ)
-    if fd < 0 { return false }
+    if fd < 0 { return if fd == -builtin.to[i64](MISSING) { BUSY } else { OTHER } }
     defer close_fd(fd)
     let first = info(fd, 0)
-    if !version(first, expected) || (!exchanged && first.changed != expected.changed) { return false }
+    if first.kind < 0 { return OTHER }
+    if !version(first, expected) || (!exchanged && first.changed != expected.changed) { return BUSY }
     let size = unsafe { strlen(text) }
-    if builtin.to[u64](size) != expected.size { return false }
+    if builtin.to[u64](size) != expected.size { return BUSY }
     let buffer = unsafe { malloc(16384) }
-    if buffer == 0 { return false }
+    if buffer == 0 { return OTHER }
     defer { unsafe { free(buffer) } }
     let mut pos: usize = 0
     while pos < size {
         let chunk = if size - pos < 16384 { size - pos } else { 16384 }
         let n = read_fd(fd, builtin.lossy_to[i64](pos), buffer, chunk)
-        if n <= 0 || unsafe { memcmp(buffer, text + pos, builtin.lossy_to[usize](n)) } != 0 { return false }
+        if n <= 0 { return OTHER }
+        if unsafe { memcmp(buffer, text + pos, builtin.lossy_to[usize](n)) } != 0 { return BUSY }
         pos += builtin.lossy_to[usize](n)
     }
     let last = info(at.parent, name)
-    return version(first, last) && first.changed == last.changed
+    if last.kind < 0 { return if last.kind == -MISSING { BUSY } else { OTHER } }
+    return if version(first, last) && first.changed == last.changed { OK } else { BUSY }
 }
 
 pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize, after: usize) -> i32 {
@@ -290,13 +302,15 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
     if !unsafe { keel_cap_require(FS_READ) } { return DENIED }
     let at = walk(fs, path, false, false) catch error { return error }
     defer walk_close(at)
-    let expected = load[Info](address)
-    if !matches_entry(at, at.leaf, expected, before, false) { return BUSY }
+    let saved = load[CheckedSnapshot](address)
+    let expected = saved.state
+    let mut status = entry_status(at, at.leaf, expected, before, saved.pending_stat)
+    if status != OK { return status }
     if unsafe { strcmp(before, after) } == 0 { return OK }
     if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
     let temp = create_temporary(at, at.leaf, true) catch error { return error }
     defer release_temp(temp)
-    let mut status = transfer(temp.fd, 0, after, unsafe { strlen(after) }, true, 0)
+    status = transfer(temp.fd, 0, after, unsafe { strlen(after) }, true, 0)
     // Restore access permissions after writing and before syncing the inode.
     // Never propagate set-id bits to replacement content.
     if status == OK {
@@ -304,8 +318,8 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
     }
     if status == OK { status = unsafe { keel_pal_fs_sync(temp.fd, 0) } }
     let staged = info(temp.fd, 0)
-    if status == OK && (!matches_entry(at, at.leaf, expected, before, false) ||
-        !matches_entry(at, temp.name, staged, after, false)) { status = BUSY }
+    if status == OK { status = entry_status(at, at.leaf, expected, before, saved.pending_stat) }
+    if status == OK { status = entry_status(at, temp.name, staged, after, false) }
     if status == OK { status = verify_temp(at, temp) }
     if status == OK { status = unsafe { keel_pal_fs_exchange(at.parent, temp.name, at.leaf) } }
     if status != OK {
@@ -313,21 +327,34 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
         return status
     }
 
-    // temp.name now holds exactly what we displaced. Restore a racing save
-    // only while our replacement is still live. If a second save wins, keep
-    // the other version under the private name instead of unlinking it.
+    // A negative status tells fix_publish to include this file in guarded
+    // rollback. Record what we published before any fallible operation.
+    store[CheckedSnapshot](address, CheckedSnapshot { state: staged, pending_stat: true })
     let live = info(temp.fd, 0)
-    if !version(staged, live) || !matches_entry(at, at.leaf, live, after, false) { return OTHER }
-    if !matches_entry(at, temp.name, expected, before, true) ||
-        !version(expected, info(at.parent, temp.name)) {
-        if matches_entry(at, at.leaf, staged, after, true) &&
-            unsafe { keel_pal_fs_exchange(at.parent, temp.name, at.leaf) } == OK &&
-            matches_entry(at, temp.name, staged, after, true) {
-            return BUSY
-        }
-        return OTHER
+    if live.kind < 0 { return -OTHER }
+    if !version(staged, live) { return -BUSY }
+    store[CheckedSnapshot](address, CheckedSnapshot { state: live, pending_stat: false })
+    status = entry_status(at, at.leaf, live, after, false)
+    if status != OK { return -status }
+
+    status = entry_status(at, temp.name, expected, before, true)
+    if status == OK {
+        let displaced = info(at.parent, temp.name)
+        if displaced.kind < 0 { return -OTHER }
+        if !version(expected, displaced) { status = BUSY }
     }
-    store[Info](address, live)
+    if status != OK {
+        // Only a confirmed mismatch merits swapping a racing save back.
+        // An I/O failure leaves the published snapshot for guarded rollback.
+        if status != BUSY { return -status }
+        status = entry_status(at, at.leaf, live, after, false)
+        if status != OK { return -status }
+        status = unsafe { keel_pal_fs_exchange(at.parent, temp.name, at.leaf) }
+        if status != OK { return -status }
+        status = entry_status(at, temp.name, live, after, true)
+        if status != OK { return -status }
+        return BUSY
+    }
     // An editor may still hold a writable descriptor after our last check.
     // Keep the displaced inode linked on both publication and rollback.
     return -sync_parent_dir_fd(at.parent)

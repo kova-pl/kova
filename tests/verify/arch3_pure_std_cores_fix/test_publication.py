@@ -71,3 +71,19 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(backup.stat().st_ino, original)
         self.assertEqual(backup.read_bytes(), b"// after exit\n")
         self.assertIn(b"let mut n = n;", self.path.read_bytes())
+
+    def check_read_failure(self, which):
+        marker = self.root / "injected"
+        self.path.chmod(0o755)
+        error = self.inject(FIX_READ_ERROR=which, FIX_MARKER=str(marker))
+        self.assertTrue(marker.exists(), error)
+        self.assertIn("cannot finish publication", error)
+        self.assertNotIn("rollback:", error)
+        self.assertEqual(self.path.read_bytes(), SOURCE.encode("utf-8"))
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o755)
+
+    def test_published_read_error_restores_current_file(self):
+        self.check_read_failure("live")
+
+    def test_displaced_read_error_restores_current_file(self):
+        self.check_read_failure("displaced")
