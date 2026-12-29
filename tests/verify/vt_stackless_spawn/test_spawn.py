@@ -107,7 +107,7 @@ class StacklessSpawn(unittest.TestCase):
         source = HERE / "callbacks/main.kova"
         self.kova("run", source)
         llvm, _ = self.ir(source)
-        self.assertRegex(llvm, r'call i64 @"kova_fn_\$closure_fn_\d+"\(ptr .*i64 3\)')
+        self.assertRegex(llvm, r'call i64 @"kova_fn_(?:\$local\$\d+__)?\$closure_fn_\d+"\(ptr .*i64 3\)')
         self.assertRegex(llvm, r'call ptr %\d+\(ptr %\d+, ptr %"\$ctx\.1", i64 .*ptr ')
 
     def test_retired_mode(self):
