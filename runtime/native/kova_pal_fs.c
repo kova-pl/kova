@@ -44,6 +44,24 @@ void keel_pal_fs_registry_unlock(void) { keel_wait_gate_unlock(&registry_gate); 
 #include <sys/clonefile.h>
 #endif
 
+#endif
+
+/* A plain rename cannot recover a racing save. Fail closed on filesystems
+ * without an atomic two-name exchange. */
+int keel_pal_fs_exchange(int64_t parent, const char *stage, const char *target) {
+#if defined(__APPLE__)
+    return renameatx_np((int)parent, stage, (int)parent, target, RENAME_SWAP)
+        ? keel_pal_fs_errno() : KEEL_IO_OK;
+#elif defined(__linux__) && defined(SYS_renameat2)
+    return syscall(SYS_renameat2, (int)parent, stage, (int)parent, target, 2u /* RENAME_EXCHANGE */)
+        ? keel_pal_fs_errno() : KEEL_IO_OK;
+#else
+    (void)parent; (void)stage; (void)target;
+    return PAL_FS_UNSUPPORTED;
+#endif
+}
+
+#if !defined(_WIN32)
 int keel_pal_fs_errno(void) {
     switch (errno) {
         case ENOENT: return KEEL_IO_NOT_FOUND;
