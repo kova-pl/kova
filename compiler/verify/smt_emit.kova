@@ -638,7 +638,16 @@ pub struct SmtDecl {
     pub sort: String,
 }
 
+struct SmtProduct {
+    lhs: String,
+    rhs: String,
+    bits: i64,
+    signed: bool,
+}
+
 pub struct SmtScript {
+    products: DomainVec[SmtProduct],
+    max_quotients: DomainVec[String],
     pub uses_arrays: bool,
     pub uses_ext_arrays: bool,
     pub rlimit: i64,
@@ -651,6 +660,8 @@ pub struct SmtScript {
 impl SmtScript {
     pub fn new() -> SmtScript {
         return SmtScript {
+            products: DomainVec[SmtProduct].with_capacity(4),
+            max_quotients: DomainVec[String].with_capacity(2),
             uses_arrays: false,
             uses_ext_arrays: false,
             rlimit: 0,
@@ -662,10 +673,57 @@ impl SmtScript {
     }
 
     pub fn destroy(self) -> void {
+        self.products.destroy()
+        self.max_quotients.destroy()
         self.comments.destroy()
         self.decls.destroy()
         self.asserts.destroy()
         self.params.destroy()
+    }
+
+    // Instantiate only ground BV identities, never facts about which path
+    // was taken. Matching earlier terms merely limits the cost of the hints.
+    pub fn note_product(self, lhs: String, rhs: String, bits: i64, signed: bool, safe: String) -> void {
+        self.products.push(SmtProduct { lhs: lhs, rhs: rhs, bits: bits, signed: signed })
+        if self.max_quotients.len() == 0 { return }
+        // For a >= 0 and b > 0, a <= floor(MAX / b) implies a*b fits.
+        // Keep the original double-width overflow VC even with this lemma.
+        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
+        let div_op = if signed { "bvsdiv" } else { "bvudiv" }
+        let le = if signed { "bvsle" } else { "bvule" }
+        let gt = if signed { "bvsgt" } else { "bvugt" }
+        let zero = smt_zero(bits)
+        for j in 0..2 {
+            let a = if j == 0 { lhs } else { rhs }
+            let b = if j == 0 { rhs } else { lhs }
+            let limit = "(" + div_op + " " + max_val + " " + b + ")"
+            for k in 0..self.max_quotients.len() {
+                if self.max_quotients.index_get(k) != limit { continue }
+                let positive = "(" + gt + " " + b + " " + zero + ")"
+                let nonneg = if signed { "(bvsge " + a + " " + zero + ")" } else { "true" }
+                let bound = "(" + le + " " + a + " " + limit + ")"
+                self.add_assert(smt_implies(smt_and(positive, smt_and(nonneg, bound)), safe))
+                break
+            }
+        }
+    }
+
+    pub fn note_division(self, num: String, den: String, bits: i64, signed: bool, quotient: String) -> void {
+        let max_val = if signed { smt_signed_max(bits) } else { smt_unsigned_max(bits) }
+        if num == max_val { self.max_quotients.push(quotient) }
+        for k in 0..self.products.len() {
+            let p = self.products.index_get(k)
+            if p.bits != bits || p.signed != signed || (den != p.rhs && den != p.lhs) { continue }
+            let factor = if den == p.rhs { p.lhs } else { p.rhs }
+            // A positive divisor and an exact product give a representable,
+            // integral quotient, so truncation toward zero changes nothing.
+            let gt = if signed { "bvsgt" } else { "bvugt" }
+            let positive = "(" + gt + " " + den + " " + smt_zero(bits) + ")"
+            let exact = smt_no_overflow_mul(p.lhs, p.rhs, bits, signed)
+            let matches = "(= " + num + " (bvmul " + p.lhs + " " + p.rhs + "))"
+            self.add_assert(smt_implies(smt_and(positive, smt_and(exact, matches)),
+                "(= " + quotient + " " + factor + ")"))
+        }
     }
 
     pub fn add_comment(self, line: String) -> void {

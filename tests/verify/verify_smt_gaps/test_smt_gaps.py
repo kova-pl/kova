@@ -55,6 +55,13 @@ class SmtGaps(unittest.TestCase):
             "past_end::wd_index_bounds",
         ])
 
+    def test_stride(self):
+        self.verify("stride", timeout_ms=2500)
+        self.verify("stride_mutants", [
+            "off_by_one::ensures_1", "overflow::wd_overflow_mul",
+            "wrapped::ensures_1", "different_dividend::ensures_1",
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()
