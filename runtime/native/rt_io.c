@@ -422,14 +422,28 @@ bool kova_pal_linear_signal(void* handle) {
 
 int32_t kova_pal_linear_wait(void* handle, kova_pal_io_cqe* cqe, bool retry) {
     (void)retry;
-    DWORD count;
-    ULONG_PTR key;
-    OVERLAPPED* overlapped = NULL;
-    BOOL ok = GetQueuedCompletionStatus(((pal_linear*)handle)->port, &count, &key, &overlapped, INFINITE);
-    if (!overlapped) return ok ? 0 : -1;
-    *cqe = (kova_pal_io_cqe){key, (uintptr_t)overlapped, count,
-                            linear_win_error(ok ? ERROR_SUCCESS : GetLastError())};
-    return 1;
+    /* runtime/io/linear.kova supplies [16]Cqe. Wake packets can share
+     * a harvest with file completions and have no OVERLAPPED. */
+    OVERLAPPED_ENTRY entries[16];
+    ULONG ready = 0;
+    if (!GetQueuedCompletionStatusEx(((pal_linear*)handle)->port, entries, 16,
+                                     &ready, INFINITE, FALSE)) return -1;
+    int32_t n = 0;
+    for (ULONG i = 0; i < ready; ++i) {
+        OVERLAPPED* op = entries[i].lpOverlapped;
+        if (!op) continue;
+        DWORD error = ERROR_SUCCESS;
+        if ((NTSTATUS)entries[i].Internal < 0) {
+            /* Translate this packet's status, not the wait's last error.
+             * OVERLAPPED is the first field and the file is still pinned. */
+            DWORD ignored;
+            if (!GetOverlappedResult(((pal_file*)op)->file, op, &ignored, FALSE))
+                error = GetLastError();
+        }
+        cqe[n++] = (kova_pal_io_cqe){entries[i].lpCompletionKey, (uintptr_t)op,
+                                     entries[i].dwNumberOfBytesTransferred, linear_win_error(error)};
+    }
+    return n;
 }
 
 int32_t kova_pal_file_transfer(void* req, uintptr_t data, uint32_t size,
