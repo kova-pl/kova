@@ -23,7 +23,7 @@ COMPILER = os.environ.get("KOVA_BIN") or next(
 PROOFS = {
     "region": "arena_bump padded_need arena_activate buffer_alloc rewind mark_round_trip arena_reset buffer_reset_reuse",
     "handles": "pool_release pool_acquire bump pool_accepts_old slot_resolve_old slot_insert_inverse slot_inverse",
-    "sequences": "physical power_two_tail inline_tail ring_push ring_pop vector_push",
+    "sequences": "physical power_two_tail inline_tail ring_push ring_pop inline_pop vector_push",
     "btree": "split_counts merge_counts split_order merge_order",
     "cmap": "grow_table insert_hash probe",
 }
@@ -49,6 +49,7 @@ MUTANTS = {
     "sequences": {
         "ring_late_wrap": lambda head, length, cap, result: head + length == cap == result,
         "ring_pop_no_wrap": lambda head, length, cap, result: length > 1 and head + 1 == cap == result,
+        "inline_pop_no_wrap": lambda head, length, cap, result: length == 1 and head + 1 == cap == result,
         "vector_missed_spill": lambda inline_cap, length, result: result == inline_cap == length,
     },
     "btree": {
@@ -242,6 +243,10 @@ class SourceAnchors(unittest.TestCase):
                      function="pop_front")
         self.anchors("std/collections/ring_buf_inline.kova", "if self.is_full()", "self.append_reserved(move value)",
                      "let tail = (self.head + self.length) % self.capacity()", "self.length += 1")
+        self.anchors("std/collections/ring_buf_inline.kova", "if self.is_empty() { return None }",
+                     "let old = self.storage().read(self.head)",
+                     "self.head = (self.head + 1) % self.capacity() self.length -= 1 return Some(move old)",
+                     function="pop")
 
     def test_small_vec(self):
         self.anchors("std/collections/inline_vec/inline_vec.kova", "import small_vec")
