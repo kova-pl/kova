@@ -173,6 +173,7 @@ impl[T] EpochDomain[T] {
         unsafe {
             ptr_store[i64](old, 2, ptr_load[i64](self.control, 3))
             ptr_store[i64](self.control, 3, old)
+            if self.cursor == self.control + 24 { self.cursor = old + 16 }
         }
         self.pending += 1
         return Ok(version + 1)
@@ -195,21 +196,19 @@ impl[T] EpochDomain[T] {
         }
         let mut scanned: i64 = 0
         let mut reclaimed: i64 = 0
-        let mut previous: i64 = 0
-        let mut node = unsafe { ptr_load[i64](self.control + 24, 0) }
+        // Resume at the link to the next node. Only this publisher can
+        // unlink its predecessor, and full scans reset the cursor first.
+        let mut link = if self.cursor == 0 { self.control + 24 } else { self.cursor }
+        let mut node = unsafe { ptr_load[i64](link, 0) }
         while node != 0 && scanned < max_steps {
             let next = unsafe { ptr_load[i64](node, 2) }
             if atomic_load_u64(epoch_address(node), .Acquire) == 1 {
-                if previous == 0 {
-                    unsafe { ptr_store[i64](self.control + 24, 0, next) }
-                } else {
-                    unsafe { ptr_store[i64](previous + 16, 0, next) }
-                }
+                unsafe { ptr_store[i64](link, 0, next) }
                 self.pending -= 1
                 reclaimed += 1
                 epoch_release[T](node)
             } else {
-                previous = node
+                link = node + 16
             }
             node = next
             scanned += 1
@@ -217,7 +216,7 @@ impl[T] EpochDomain[T] {
         if reclaimed > 0 {
             let _ = atomic_fetch_add_u64(epoch_address(self.control + 32), builtin.lossy_to[u64](reclaimed))
         }
-        self.cursor = if node == 0 { 0 } else { scanned }
+        self.cursor = if node == 0 { 0 } else { link }
         return ReclaimReport { reclaimed: reclaimed, scanned: scanned, remaining: self.pending }
     }
 }
