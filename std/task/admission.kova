@@ -331,8 +331,8 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
         return Err(AdmitErr.ShuttingDown)
     }
     let pressure = admission_provider_pressure_locked(state.providers)
-    if state.adaptive_mode && !state.in_fallback
-        && state.inflight + permit_count > builtin.lossy_to[i64](state.current_limit) {
+    if permit_count > state.policy.max_inflight - state.inflight ||
+        (state.adaptive_mode && !state.in_fallback && permit_count > builtin.lossy_to[i64](state.current_limit) - state.inflight) {
         state.rejected += 1
         admission_store(state_addr, state)
         unsafe { keel_sync_resource_unlock(gate) }
@@ -352,10 +352,17 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
         unsafe { keel_sync_resource_unlock(gate) }
         return Err(AdmitErr.Backpressure)
     }
+    // Pool and admission gates can map to the same nonrecursive shard.
+    state.inflight += permit_count
+    admission_store(state_addr, state)
+    unsafe { keel_sync_resource_unlock(gate) }
     let lease = pool.try_acquire(permit_count) catch error {
-        state.rejected += 1
-        admission_store(state_addr, state)
-        unsafe { keel_sync_resource_unlock(gate) }
+        let rollback_gate = admission_lock(state_addr)
+        let mut latest = admission_state(state_addr)
+        latest.inflight -= permit_count
+        latest.rejected += 1
+        admission_store(state_addr, latest)
+        unsafe { keel_sync_resource_unlock(rollback_gate) }
         return Err(match error {
             PermitErr.Exhausted(_) => AdmitErr.Overloaded,
             PermitErr.Closed => AdmitErr.ShuttingDown,
@@ -363,9 +370,6 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
             _ => AdmitErr.Overloaded,
         })
     }
-    state.inflight += permit_count
-    admission_store(state_addr, state)
-    unsafe { keel_sync_resource_unlock(gate) }
     admission_retain(state_addr)
     return Ok(LocalPermit { pool: pool, lease: lease, state: state_addr })
 }
