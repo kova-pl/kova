@@ -4244,15 +4244,16 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         }
         let (inv_pre, n1) = eval_loop_invariants_conj(ctx, mut step_st, inv_indices, true)
         ctx = n1
+        // Evaluate the guard once at an arbitrary invariant-satisfying head.
+        // Guard safety obligations also need the invariant as a hypothesis.
+        step_st.path_cond = smt_and(active, inv_pre)
         let (cond_pre, n2) = eval_expr(ctx, mut step_st, s.data0)
         ctx = n2
         if ctx.unsupported != "" { step_st.destroy(); return (st, ctx) }
-        let step_path = smt_and(active, smt_and(inv_pre, cond_pre.expr))
+        let head = step_st.clone_state()
+        defer head.destroy()
+        let step_path = smt_and(step_st.active(), cond_pre.expr)
         step_st.path_cond = step_path
-        step_st.returned = "false"
-        step_st.broken = "false"
-        step_st.continued = "false"
-        step_st.aborted = "false"
 
         // Optional `@decreases(...)` termination measure on inductive `while` loops.
         let cur_fn_id = if ctx.call_stack.len() > 0 {
@@ -4304,12 +4305,10 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         let (_bv, mut body_end, n3) = eval_block(ctx, step_st, s.data1)
         ctx = n3
         if ctx.unsupported != "" { body_end.destroy(); return (st, ctx) }
-        if body_end.returned != "false" || body_end.broken != "false" {
-            body_end.destroy()
-            return (st, ctx.fail_unsupported("early `return` or `break` inside an inductive `@loop_invariant` while loop is not supported"))
-        }
-        let step_live = smt_and(step_path, smt_not(body_end.aborted))
+        // Both fallthrough and continue take the back edge. Return, break
+        // and trap paths have no preservation or decrease obligation.
         body_end.continued = "false"
+        let step_live = body_end.active()
         let (inv_post, n4) = eval_loop_invariants_conj(ctx, mut body_end, inv_indices, false)
         ctx = n4
         ctx.add_vc("loop_invariant_step", "loop_invariant_step",
@@ -4337,26 +4336,27 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
                 smt_implies(step_live, "(bvslt " + mev_post.smt_expr + " " + ldec_pre_smt + ")"),
             )
         }
-        body_end.destroy()
 
-        // Post-loop state: havoc modified locals, assume invariant && !cond.
-        mi = 0
-        while mi < mod_locals.len() {
-            let lid = mod_locals.index_get(mi)
-            mi += 1
-            let loc = ctx.hir.locals.index_get(hir_i64(lid))
-            let lname = ctx.hir.pool.sym_text(loc.name_sym)
-            let (_hv, nh) = declare_symbolic_value(ctx, st, "post_" + lname, local_key(lid), loc.type_id, false, lname, 0)
-            ctx = nh
-            if ctx.unsupported != "" { return (st, ctx) }
-        }
-        let (inv_exit, n5) = eval_loop_invariants_conj(ctx, mut st, inv_indices, true)
+        // Only constrain subsequent VCs. A final iteration either skips
+        // the body or exits from it. Preserve returned values/flags for the
+        // function's ordinary @ensures checks, consuming only this loop's break.
+        let exits_body = smt_or(body_end.returned, smt_or(body_end.broken, body_end.aborted))
+        let exit_head = smt_or(smt_not(cond_pre.expr), smt_or(head.aborted, exits_body))
+        ctx.script.add_assert(smt_implies(active, smt_and(inv_pre, exit_head)))
+        body_end.broken = "false"
+        let (exited, n5) = merge_states(ctx, step_path, body_end, head, st.path_cond)
+        body_end.destroy()
         ctx = n5
-        let (cond_exit, n6) = eval_expr(ctx, mut st, s.data0)
-        ctx = n6
-        if ctx.unsupported != "" { return (st, ctx) }
-        ctx.script.add_assert(smt_implies(active, smt_and(inv_exit, smt_not(cond_exit.expr))))
-        return (st, ctx)
+        // Preserve paths that bypassed the loop, including earlier returns
+        // and control flow belonging to an enclosing loop.
+        if active == "true" {
+            st.destroy()
+            return (exited, ctx)
+        }
+        let (joined, n6) = merge_states(ctx, active, exited, st, st.path_cond)
+        exited.destroy()
+        st.destroy()
+        return (joined, n6)
     }
 
     // Bounded unrolling mode (explicitly labeled as bounded — never claims unbounded proof!).
