@@ -5,6 +5,8 @@
 
 package std.mem
 
+import std.mem.handle_core
+
 import std.mem.{BitwiseCopy}
 import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
 
@@ -21,7 +23,6 @@ const POOL_FLAG_OCCUPIED: u32 = 1
 const POOL_FLAG_MUT_BORROWED: u32 = 2
 const POOL_READ_SHIFT: u32 = 2
 const POOL_FREE_NONE: u32 = 4294967295
-const POOL_GEN_MAX: u32 = 4294967295
 const POOL_MAX_SLOTS: i64 = 2147483647
 
 pub enum PoolError {
@@ -468,7 +469,7 @@ impl[T] ObjectPool[T] {
     @no_suspend
     fn bump_and_recycle(mut self, idx: u32) -> void {
         let cur = pool_meta_gen(self.meta_addr, idx)
-        let next: u32 = if cur == POOL_GEN_MAX { 0 } else { cur + 1 }
+        let next: u32 = handle_core.recycle(cur)
         pool_meta_store_gen(self.meta_addr, idx, next)
         pool_meta_store_flags(self.meta_addr, idx, 0)
         if next != 0 {
@@ -493,9 +494,8 @@ impl[T] ObjectPool[T] {
         if idx64 >= self.slot_count {
             return Err(PoolError.InvalidIndex)
         }
-        let expected = (builtin.to[u64](POOL_FLAG_OCCUPIED) << 32) | builtin.to[u64](h.generation)
         let word = pool_meta_gen_and_flags(self.meta_addr, h.index)
-        if word == expected {
+        if handle_core.occupied(word, builtin.to[u64](h.generation)) {
             return Ok(void)
         }
         let flags = pool_meta_flags(self.meta_addr, h.index)
@@ -517,9 +517,8 @@ impl[T] ObjectPool[T] {
         if h.generation == 0 || builtin.to[i64](h.index) >= self.slot_count {
             return false
         }
-        let expected = (builtin.to[u64](POOL_FLAG_OCCUPIED) << 32) | builtin.to[u64](h.generation)
         let word = pool_meta_gen_and_flags(self.meta_addr, h.index)
-        if word == expected {
+        if handle_core.occupied(word, builtin.to[u64](h.generation)) {
             return true
         }
         let flags = pool_meta_flags(self.meta_addr, h.index)
