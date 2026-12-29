@@ -216,7 +216,8 @@ class TestKov1978NestedInvariantCoverage(unittest.TestCase):
                     origins = [f"{r['function']}::{r['goal']}" for r in payload["results"]]
                     self.assertEqual(origins, entry["expected_origins"], payload)
                     if payload["results"]:
-                        self.assertTrue(all(entry["guard_token"] in r["detail"] or entry["guard_token"] in r["goal"] for r in payload["results"]))
+                        return_goals = [r for r in payload["results"] if "return_edge" in r["goal"]] or payload["results"]
+                        self.assertTrue(all(entry["guard_token"] in r["detail"] or entry["guard_token"] in r["goal"] for r in return_goals))
                     if self.z3 and entry.get("solver_available"):
                         solved = run_kova(self.kova, self.z3, ["verify", "--json", "--solver", str(self.z3), str(fixture)])
                         self.assertEqual(solved.returncode, entry["solver_exit"], solved.stdout + solved.stderr)

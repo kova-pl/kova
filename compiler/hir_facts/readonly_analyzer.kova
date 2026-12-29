@@ -1,0 +1,74 @@
+// A by-value projection. Analyzer decisions never mutate source-flow evidence.
+package stage1.hir_facts
+
+import stage1.hir_facts.function_snapshot.{HirBodySnapshot, HirSourceAnchor}
+import stage1.hir_facts.lifetime_flow.{HirResourceResult, HirResourceWitness}
+
+pub enum PluginLifecycleState { Absent, Disabled, FailedTimeout, FailedError, FailedForgedSuccess, Active }
+pub enum PropertyScopeKind { UndeclaredBusinessGoal, SelectedRequiredProperty }
+pub enum BoundaryRejectCode {
+    None, CoreSafetyPreserved, ClaimedSuccessWithoutGuard, WaiverDowngradesCoreError,
+    ToctouCheckBeforeAccess, MissingRequiredEvidence,
+}
+
+pub struct ResourceIdentity {
+    pub source: HirSourceAnchor,
+    pub slot: i64,
+    pub generation: i64,
+}
+
+pub struct ReadonlyFactPacket {
+    pub snapshot: Option[HirBodySnapshot],
+    pub witness_complete: bool,
+    pub shortest_witness: HirResourceWitness,
+    pub witness_steps: i64,
+    pub origin: i64,
+}
+
+pub fn build_readonly_fact_packet(snapshot: Option[HirBodySnapshot], flow: HirResourceResult) -> ReadonlyFactPacket {
+    let complete = flow.complete && !flow.budget_exhausted && flow.unknown_reason == 0
+    return ReadonlyFactPacket {
+        snapshot: snapshot, witness_complete: complete, shortest_witness: flow.failure,
+        witness_steps: flow.steps, origin: if complete && flow.must_valid { flow.must_origin } else { -1 },
+    }
+}
+
+// A recycled slot or a check on a different declaration cannot authorize use.
+pub fn resource_guard_matches(packet: ReadonlyFactPacket, checked: ResourceIdentity, used: ResourceIdentity) -> bool {
+    let Some(body) = packet.snapshot else { return false }
+    return !body.gap && packet.witness_complete && packet.origin >= 0 &&
+        checked.slot >= 0 && checked.slot == used.slot &&
+        checked.generation > 0 && checked.generation == used.generation &&
+        checked.source.file != "" && checked.source.file == body.declaration.file &&
+        checked.source.file == used.source.file && checked.source.line > 0 &&
+        checked.source.line == used.source.line && checked.source.column > 0 &&
+        checked.source.column == used.source.column
+}
+
+pub struct AnalyzerBoundaryVerdict {
+    pub final_rejected: bool,
+    pub core_diag: String,
+    pub effective_plugin_state: PluginLifecycleState,
+    pub reject_code: BoundaryRejectCode,
+    pub advisory_skipped: bool,
+}
+
+pub fn evaluate_analyzer_boundary(core_rejected: bool, core_diag: String, scope: PropertyScopeKind,
+    state: PluginLifecycleState, claimed_pass: bool, matching_guard: bool, waiver: bool,
+    invalidated_before_use: bool, lint_disabled: bool) -> AnalyzerBoundaryVerdict {
+    let required = scope == PropertyScopeKind.SelectedRequiredProperty
+    let forged = claimed_pass && !matching_guard
+    let effective = if forged { PluginLifecycleState.FailedForgedSuccess } else { state }
+    let missing = effective != PluginLifecycleState.Active || !claimed_pass
+    let code = if core_rejected && waiver { BoundaryRejectCode.WaiverDowngradesCoreError }
+        else if core_rejected { BoundaryRejectCode.CoreSafetyPreserved }
+        else if forged { BoundaryRejectCode.ClaimedSuccessWithoutGuard }
+        else if required && invalidated_before_use { BoundaryRejectCode.ToctouCheckBeforeAccess }
+        else if required && missing { BoundaryRejectCode.MissingRequiredEvidence }
+        else { BoundaryRejectCode.None }
+    return AnalyzerBoundaryVerdict {
+        final_rejected: core_rejected || (required && (missing || invalidated_before_use)),
+        core_diag: core_diag, effective_plugin_state: effective, reject_code: code,
+        advisory_skipped: !required && (lint_disabled || missing),
+    }
+}

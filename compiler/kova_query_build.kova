@@ -39,8 +39,9 @@ import kova_hir_model
 import kova_hir_mono.{hir_run_monomorphize_with_templates}
 import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
-import kova_hir_derive.{hir_run_derive_pass, hir_wire_shape, hir_wire_declarations}
-import build_dag_json.{build_json_text}
+import kova_hir_derive.{hir_run_derive_pass, hir_wire_shape, hir_wire_declarations, hir_bmeta_ownership_items}
+import build_dag_json.{build_json_text, build_json_raw}
+import stage1.hir_facts.fact_wire.{bmeta_encode_ownership_summary, bmeta_decode_ownership_summary, bmeta_encode_v5_section, FACT_OWNERSHIP_ERROR}
 import kova_hir_pool.{HIR_NONE, HIR_TID_BOOL, HIR_TY_ENUM, HIR_TY_STRUCT, hir_i64, hir_u32}
 import kova_syntax_arena.{AST_ANNOTATION, AST_FN_DECL, AST_NONE, AST_STMT_WHILE, AstArena, AstSpan, SyntaxTokenStream, lex_syntax_source}
 import kova_syntax_decl.{syn_parse_block}
@@ -822,7 +823,18 @@ fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, Str
     if !st.exists { return Err("file not found: " + path) }
     let raw = copy_string(unsafe { keel_read_file(path) })
     let content = if ends_with(path, ".bmeta") { build_json_text(raw, "declarations") } else { raw }
-    if ends_with(path, ".bmeta") && content == "" { return Err("invalid metadata: " + path) }
+    if ends_with(path, ".bmeta") {
+        let summary = build_json_raw(raw, "summary")
+        let ownership = build_json_raw(summary, "ownership")
+        let owner = build_json_text(ownership, "owner")
+        if owner == "" || !str_starts_with(content, "package " + owner + "\n") { return Err(FACT_OWNERSHIP_ERROR) }
+        let items = bmeta_decode_ownership_summary(ownership, owner)?
+        defer items.destroy()
+        let layers = build_json_raw(summary, "bmeta_layers")
+        if build_json_text(layers, "ownership_binding") != blake3_hex(content + build_json_text(ownership, "layout_fingerprint")) {
+            return Err(FACT_OWNERSHIP_ERROR)
+        }
+    }
     let fid = db.register_file(copy_string(path), content, st.mtime_ns, st.size)
     return Ok((fid, content))
 }
@@ -4854,8 +4866,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let decls = hir_wire_declarations(he.hir, pkg)
                 let exp_digest = db.pkg_exports.index_get(pid).meta.value_digest
                 let digest = blake3_hex("kova.bmeta.l3.v1\n" + decls + "\n" + wire + "\n" + fmt_u64(exp_digest))
+                let items = hir_bmeta_ownership_items(he.hir, pkg)
+                defer items.destroy()
+                let target = qbuild_resolve_direct_triple(target_triple)
+                let ownership = bmeta_encode_ownership_summary(items, pkg, target)
+                let layout = build_json_text(ownership, "layout_fingerprint")
                 println("{\"declarations\":" + bmeta_quote(decls) + ",\"summary\":{\"wire\":" + wire +
-                    ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(digest) + "}}}")
+                    ",\"ownership\":" + ownership + ",\"facts_v5\":" + bmeta_encode_v5_section(pkg, target, "[]") +
+                    ",\"bmeta_layers\":{\"l3_entry_abi\":" + bmeta_quote(digest) +
+                    ",\"ownership_semantic\":" + build_json_raw(ownership, "semantic_fingerprint") +
+                    ",\"layout_abi\":" + bmeta_quote(layout) +
+                    ",\"ownership_binding\":" + bmeta_quote(blake3_hex(decls + layout)) + "}}}")
             } else { println(wire) }
         }
         qbuild_emit_trace("check", "", rep, 0, 0, sess.zero_kir_trace)

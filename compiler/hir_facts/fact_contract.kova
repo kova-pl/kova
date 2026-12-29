@@ -500,6 +500,130 @@ pub struct HirCrossPkgCallCheck {
     pub reason: String = "",
 }
 
+// Cross-package ownership promises (KOV-2143). Missing evidence is never a
+// permission to copy: callers must fail closed on UNKNOWN summaries.
+pub const FACT_COPY_UNKNOWN: i64 = 0
+pub const FACT_COPY_PROVEN: i64 = 1
+pub const FACT_COPY_NON_COPY: i64 = 2
+
+pub const FACT_CLONE_NONE: i64 = 0
+pub const FACT_CLONE_UNCONDITIONAL: i64 = 1
+pub const FACT_CLONE_CONDITIONAL: i64 = 2
+pub const FACT_CLONE_DERIVED: i64 = 3
+
+pub const FACT_PASS_UNKNOWN: i64 = 0
+pub const FACT_PASS_COPY_SNAPSHOT: i64 = 1
+pub const FACT_PASS_SHARED_BORROW: i64 = 2
+pub const FACT_PASS_MUT_RESERVE: i64 = 3
+pub const FACT_PASS_MOVE_HANDOFF: i64 = 4
+
+pub const FACT_CHG_NONE: i64 = 0
+pub const FACT_CHG_UNIQUE_FIELD: i64 = 1
+pub const FACT_CHG_TOP_LEVEL_DROP: i64 = 2
+pub const FACT_CHG_CLONE_CONDITION: i64 = 4
+pub const FACT_CHG_TPARAM_MASK: i64 = 8
+pub const FACT_CHG_REEXPORT_ORIGIN: i64 = 16
+pub const FACT_CHG_MISSING_EVIDENCE: i64 = 32
+pub const FACT_CHG_LAYOUT_ARRAY_COST: i64 = 64
+pub const FACT_CHG_PLATFORM_CONFIG: i64 = 128
+pub const FACT_CHG_PRIVATE_IMPL: i64 = 256
+pub const FACT_CHG_SEMANTIC_MASK: i64 = 63
+pub const FACT_CHG_NON_SEMANTIC_MASK: i64 = 448
+
+pub struct HirTypeOwnershipSummary {
+    pub pkg: String,
+    pub symbol: String,
+    pub defining_package: String,
+    pub defining_symbol: String,
+    pub copy_cap: i64,
+    pub is_unique: bool,
+    pub has_top_level_drop: bool,
+    pub has_hidden_non_copy: bool,
+    pub tparam_value_mask: u64,
+    pub clone_kind: i64,
+    pub clone_bounds: String,
+    pub passing_mode: i64,
+    pub semantic_digest: String,
+    pub layout_digest: String,
+    pub evidence_complete: bool,
+}
+
+pub struct HirOwnershipDiffResult {
+    pub symbol: String,
+    pub change_mask: i64,
+    pub invalidates_copy_callers: bool,
+    pub invalidates_clone_callers: bool,
+    pub invalidates_layout_cache: bool,
+    pub reason: String,
+}
+
+pub fn fact_diff_type_ownership(prev: HirTypeOwnershipSummary,
+                                cur: HirTypeOwnershipSummary) -> HirOwnershipDiffResult {
+    let mut mask: i64 = FACT_CHG_NONE
+    if !prev.evidence_complete || !cur.evidence_complete || cur.copy_cap == FACT_COPY_UNKNOWN {
+        mask = mask | FACT_CHG_MISSING_EVIDENCE
+    }
+    if prev.is_unique != cur.is_unique || prev.has_hidden_non_copy != cur.has_hidden_non_copy {
+        mask = mask | FACT_CHG_UNIQUE_FIELD
+    }
+    if prev.has_top_level_drop != cur.has_top_level_drop {
+        mask = mask | FACT_CHG_TOP_LEVEL_DROP
+    }
+    if prev.clone_kind != cur.clone_kind || prev.clone_bounds != cur.clone_bounds {
+        mask = mask | FACT_CHG_CLONE_CONDITION
+    }
+    if prev.tparam_value_mask != cur.tparam_value_mask {
+        mask = mask | FACT_CHG_TPARAM_MASK
+    }
+    if prev.defining_package != cur.defining_package ||
+       prev.defining_symbol != cur.defining_symbol {
+        mask = mask | FACT_CHG_REEXPORT_ORIGIN
+    }
+    if prev.copy_cap != cur.copy_cap && mask == FACT_CHG_NONE {
+        mask = mask | FACT_CHG_UNIQUE_FIELD
+    }
+    if prev.layout_digest != cur.layout_digest {
+        mask = mask | FACT_CHG_LAYOUT_ARRAY_COST
+    }
+    return HirOwnershipDiffResult {
+        symbol: cur.symbol,
+        change_mask: mask,
+        invalidates_copy_callers: (mask & FACT_CHG_SEMANTIC_MASK) != 0,
+        invalidates_clone_callers: (mask & FACT_CHG_SEMANTIC_MASK) != 0,
+        invalidates_layout_cache: (mask & FACT_CHG_NON_SEMANTIC_MASK) != 0,
+        reason: fact_ownership_change_reason(mask),
+    }
+}
+
+pub fn fact_ownership_change_reason(mask: i64) -> String {
+    if (mask & FACT_CHG_MISSING_EVIDENCE) != 0 {
+        return "missing_or_stale_ownership_evidence"
+    }
+    if (mask & FACT_CHG_UNIQUE_FIELD) != 0 { return "@unique_hidden_field" }
+    if (mask & FACT_CHG_TOP_LEVEL_DROP) != 0 { return "top_level_drop" }
+    if (mask & FACT_CHG_CLONE_CONDITION) != 0 { return "conditional_clone_bound" }
+    if (mask & FACT_CHG_TPARAM_MASK) != 0 { return "generic_value_sensitivity" }
+    if (mask & FACT_CHG_REEXPORT_ORIGIN) != 0 { return "reexport_defining_origin" }
+    if (mask & FACT_CHG_LAYOUT_ARRAY_COST) != 0 { return "private_layout_or_array_cost" }
+    if (mask & FACT_CHG_PLATFORM_CONFIG) != 0 { return "platform_config" }
+    return "unchanged"
+}
+
+pub fn fact_mvs_passing_mode(own: HirTypeOwnershipSummary,
+                             is_mut_param: bool,
+                             is_move_param: bool) -> i64 {
+    if !own.evidence_complete || own.copy_cap == FACT_COPY_UNKNOWN {
+        return FACT_PASS_UNKNOWN
+    }
+    if is_move_param { return FACT_PASS_MOVE_HANDOFF }
+    if is_mut_param { return FACT_PASS_MUT_RESERVE }
+    if own.copy_cap == FACT_COPY_PROVEN {
+        if own.has_top_level_drop || own.has_hidden_non_copy { return FACT_PASS_SHARED_BORROW }
+        return FACT_PASS_COPY_SNAPSHOT
+    }
+    return FACT_PASS_SHARED_BORROW
+}
+
 // Conservative ownership arbitration: never infer independent ownership from
 // unknown fields, old v4 summaries, indirect/dyn calls, or recursive/generic gaps.
 pub fn fact_projection_allows_independent_owned(summary: HirItemProjectionSummary) -> bool {
@@ -522,4 +646,17 @@ pub fn fact_projection_preserves_defining_origin(summary: HirItemProjectionSumma
                                                  expected_pkg: String, expected_sym: String) -> bool {
     if expected_pkg == "" || expected_sym == "" { return false }
     return summary.defining_package == expected_pkg && summary.defining_symbol == expected_sym
+}
+
+// The producer grants calls, resource identities and control flow separately.
+pub const FACT_PUBLIC_CALLS: i64 = 1
+pub const FACT_PUBLIC_RESOURCES: i64 = 2
+pub const FACT_PUBLIC_CFG: i64 = 4
+pub enum FactStatus { Ok, MissingCapability, StaleSummary, Unresolved }
+
+pub fn check_fact_capability(mask: i64) -> String {
+    if (mask & FACT_PUBLIC_CALLS) == 0 { return "missing resolved calls" }
+    if (mask & FACT_PUBLIC_RESOURCES) == 0 { return "missing resource identities" }
+    if (mask & FACT_PUBLIC_CFG) == 0 { return "missing labeled control flow" }
+    return ""
 }

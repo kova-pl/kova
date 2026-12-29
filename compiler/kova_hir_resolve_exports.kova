@@ -61,7 +61,153 @@ pub struct HirResolveContext {
     pub impls_by_trait_head: DomainMap[i64, i64],
     pub impls_by_trait_tail: DomainMap[i64, i64],
     pub impls_by_trait_next: DomainVec[i64],
+    pub current_owner_fn: DefId,
     pub target: HirTargetLayout,
+}
+
+fn hir_impl_supplies_assoc(hir: TypedHir, impl_id: u32, assoc: String) -> bool {
+    if impl_id == HIR_NONE { return false }
+    if let Some(names) = hir.attributes.get("$im_assocs$" + hir_fmt_i64(hir_i64(impl_id))) {
+        let found = DomainVec[String].with_capacity(1)
+        hir_parse_csv_names(names, found)
+        let mut i: i64 = 0
+        while i < found.len() {
+            if str_eq(found.index_get(i), assoc) {
+                found.destroy()
+                return true
+            }
+            i += 1
+        }
+        found.destroy()
+    }
+    return false
+}
+
+fn hir_impl_assoc_binding(hir: TypedHir, impl_id: u32, assoc: String) -> Option[TypeId] {
+    if impl_id == HIR_NONE { return None }
+    return hir.impl_assoc_types.get(hir_fmt_i64(hir_i64(impl_id)) + "." + assoc)
+}
+
+fn hir_normalize_trait_assoc_projection(hir: TypedHir, base_tid: TypeId, assoc: String) -> TypeId {
+    if base_tid == HIR_NONE || str_eq(assoc, "") { return HIR_NONE }
+    let mut found: TypeId = HIR_NONE
+    let mut found_count: i64 = 0
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        if im.trait_sym != HIR_NONE && hir_impl_supplies_assoc(hir, im.def_id, assoc) {
+            let mut head_tid = im.target_type_id
+            if let Some(head) = hir.impl_head_types.get(hir_i64(im.def_id)) { head_tid = head }
+            let bindings = DomainMap[i64, TypeId].with_capacity(8)
+            if hir_match_impl_head_rec(hir.pool, head_tid, base_tid, bindings) {
+                if let Some(binding) = hir_impl_assoc_binding(hir, im.def_id, assoc) {
+                    let keys = bindings.keys()
+                    let params = DomainVec[u32].with_capacity(keys.len())
+                    let mut ki: i64 = 0
+                    while ki < keys.len() {
+                        let k = keys.index_get(ki)
+                        if let Some(v) = bindings.get(k) { params.push(v) }
+                        ki += 1
+                    }
+                    let normalized = if params.len() > 0 {
+                        hir_subst_type_list(hir, binding, params)
+                    } else {
+                        binding
+                    }
+                    params.destroy()
+                    if found == HIR_NONE {
+                        found = normalized
+                    } else if !str_eq(hir.pool.canonical_type_key(found), hir.pool.canonical_type_key(normalized)) {
+                        bindings.destroy()
+                        return HIR_NONE
+                    }
+                    found_count += 1
+                }
+            }
+            bindings.destroy()
+        }
+        i += 1
+    }
+    if found_count == 1 { return found }
+    return HIR_NONE
+}
+
+fn hir_qualified_type_projection(hir: TypedHir, ctx: HirResolveContext, file_id: u16,
+                                 raw_name: String) -> Option[TypeId] {
+    let n = str_len(raw_name)
+    let mut dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(raw_name, i) == 46 { dot = i }
+        i += 1
+    }
+    if dot <= 0 || dot + 1 >= n { return None }
+    let base_name = str_slice(raw_name, 0, dot)
+    let assoc = str_slice(raw_name, dot + 1, n)
+    let mut lookup = ctx.resolve_import_alias(file_id, base_name)
+    let mut base_tid: TypeId = HIR_NONE
+    if let Some(mapped) = ctx.alias_by_name.get(lookup) {
+        base_tid = mapped
+    } else if let Some(def_id) = ctx.type_by_name.get(lookup) {
+        base_tid = hir.types.index_get(hir_i64(def_id)).type_id
+    } else {
+        lookup = hir_last_dot_segment(lookup)
+        if let Some(def_id) = ctx.type_by_name.get(lookup) {
+            base_tid = hir.types.index_get(hir_i64(def_id)).type_id
+        }
+    }
+    if base_tid == HIR_NONE { return None }
+    let normalized = hir_normalize_trait_assoc_projection(hir, base_tid, assoc)
+    if normalized == HIR_NONE { return None }
+    return Some(normalized)
+}
+
+fn hir_trait_assoc_projection(hir: TypedHir, tparams: DomainMap[String, u32], raw_name: String) -> Option[TypeId] {
+    let n = str_len(raw_name)
+    let mut dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(raw_name, i) == 46 { dot = i }
+        i += 1
+    }
+    if dot <= 0 || dot + 1 >= n { return None }
+    let root = str_slice(raw_name, 0, dot)
+    let assoc = str_slice(raw_name, dot + 1, n)
+    let Some(root_tid) = tparams.get(root) else { return None }
+    let row = hir.pool.type_row(root_tid)
+    if row.kind != HIR_TY_PARAM { return None }
+    return Some(hir.pool.intern_trait_projection(root_tid, assoc))
+}
+
+fn hir_assoc_projection_candidates(hir: TypedHir, base_tid: TypeId, assoc: String,
+                                   out: DomainMap[i64, TypeId]) -> void {
+    let mut i: i64 = 0
+    while i < hir.impls.len() {
+        let im = hir.impls.index_get(i)
+        if im.trait_sym != HIR_NONE && hir_impl_supplies_assoc(hir, im.def_id, assoc) {
+            let mut head_tid = im.target_type_id
+            if let Some(head) = hir.impl_head_types.get(hir_i64(im.def_id)) { head_tid = head }
+            let bindings = DomainMap[i64, TypeId].with_capacity(8)
+            if hir_match_impl_head_rec(hir.pool, head_tid, base_tid, bindings) {
+                if let Some(binding) = hir_impl_assoc_binding(hir, im.def_id, assoc) {
+                    let key = hir_i64(im.def_id)
+                    if !out.contains(key) { let _ = out.insert(key, binding) }
+                }
+            }
+            bindings.destroy()
+        }
+        i += 1
+    }
+}
+
+fn hir_unique_trait_assoc_projection(hir: TypedHir, base_tid: TypeId, assoc: String) -> TypeId {
+    let candidates = DomainMap[i64, TypeId].with_capacity(4)
+    defer candidates.destroy()
+    hir_assoc_projection_candidates(hir, base_tid, assoc, candidates)
+    if candidates.len() != 1 { return HIR_NONE }
+    let keys = candidates.keys()
+    if keys.len() == 0 { return HIR_NONE }
+    return candidates.get(keys.index_get(0)) ?? HIR_NONE
 }
 
 impl HirResolveContext {
@@ -89,6 +235,7 @@ impl HirResolveContext {
             impls_by_trait_head: DomainMap[i64, i64].with_capacity(16),
             impls_by_trait_tail: DomainMap[i64, i64].with_capacity(16),
             impls_by_trait_next: DomainVec[i64].with_capacity(16),
+            current_owner_fn: HIR_NONE,
             target: target,
         }
     }
@@ -2192,6 +2339,9 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
         if let Some(tp_tid) = tparams.get(raw_name) {
             return tp_tid
         }
+        if let Some(projected) = hir_trait_assoc_projection(hir, tparams, raw_name) {
+            return projected
+        }
         let prim = hir.pool.lookup_primitive(raw_name)
         if prim != HIR_NONE { return prim }
 
@@ -2246,6 +2396,9 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
             }
         }
         if base_tid == HIR_NONE {
+            if let Some(projected) = hir_qualified_type_projection(hir, ctx, arena.file_id, raw_name) {
+                return projected
+            }
             hir.diags.error("E0201", node.span, "unresolved type `" + raw_name + "`")
             return HIR_TID_ERROR
         }
@@ -2795,6 +2948,9 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         }
         let def_id = imported_def_ids.index_get(i)
         let mut td = hir.types.index_get(hir_i64(def_id))
+        if et.type_param_count > 0 {
+            hir.pool.set_tparam_value_mask(td.type_id, et.tparam_value_mask)
+        }
         for k in 0..hir_i64(et.checked_head_len) {
             let key = imports.str_pool.index_get(hir_i64(et.checked_head_start) + k)
             hir.checked_construction_heads.push(hir_resolve_type_key_str(hir, ctx, key))
@@ -3559,6 +3715,9 @@ fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i6
         } else { HIR_NONE }
         if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
             let td = hir.types.index_get(hir_i64(def_id))
+            if (td.sema_flags & HIR_TSEMA_OWNERSHIP_UNPROVEN) != 0 {
+                return HIR_COPY_UNKNOWN
+            }
             // Explicit tightening (@unique), whole-type Drop, or imported/propagated non-Copy base.
             if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 || (td.sema_flags & HIR_TSEMA_COPY) == 0 ||
                hir_type_has_explicit_drop(hir, td.type_id) {
