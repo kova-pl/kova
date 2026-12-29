@@ -1,0 +1,193 @@
+"""End-to-end tests for stackless coroutine activation storage."""
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build-mac-rel/kova")).resolve()
+
+
+def run(*args, **env):
+    result = subprocess.run(
+        args, cwd=ROOT, env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_CGU_JOBS="2", **env),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", timeout=240,
+    )
+    if result.returncode:
+        raise AssertionError(
+            f"{args} exited with {result.returncode}\n{result.stdout[-2000:]}\n{result.stderr[-4000:]}"
+        )
+    return result.stdout
+
+
+def build(source, output, *flags):
+    run(KOVA, "build", source, "--coro-mode=stackless", "--opt=0", "--verify-llvm",
+        *flags, "-o", output)
+
+
+class FrameTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "frames"
+            source = HERE / "frames.kova"
+            build(source, exe)
+            run(exe)
+            llvm = exe.with_suffix(".ll")
+            build(source, llvm, "--emit-llvm")
+            cls.ir = llvm.read_text(encoding="utf-8")
+
+    def body(self, name, entry):
+        symbol = re.escape(f'@"kova_fn_vt_frames__{name}$sl_{entry}"')
+        match = re.search(rf"^define [^\n]*{symbol}\(.*?^}}", self.ir, re.M | re.S)
+        self.assertIsNotNone(match, f"missing {name}$sl_{entry}")
+        return match.group()
+
+    def frame_size(self, name):
+        # Measure actual arena reservations, including the header and alignment.
+        sizes = re.findall(r"@keel_task_frame_alloc\(ptr [^,]+, i64 (\d+),", self.body(name, "init"))
+        self.assertEqual(len(sizes), 1, name)
+        return int(sizes[0])
+
+    def test_disjoint_branches(self):
+        largest = self.frame_size("largest")
+        self.assertEqual(largest, self.frame_size("baseline") + 512 * 8)
+        for name in ("branches", "matched"):
+            with self.subTest(name=name):
+                self.assertEqual(self.frame_size(name), largest)
+
+    def test_dead_before_suspend(self):
+        self.assertIn("%alloca = alloca [512 x i64]", self.body("scratch", "resume"))
+        self.assertNotIn("alloca [512 x i64]", self.body("scratch", "destroy"))
+        self.assertEqual(self.frame_size("scratch"), self.frame_size("baseline"))
+
+    def test_enum_match_scratch(self):
+        # Both the enum and its bound array exceed 4 KiB. Only scalar
+        # scratch is needed here. Check every alloca regardless of its name.
+        for entry in ("resume", "destroy"):
+            with self.subTest(entry=entry):
+                slots = re.findall(r"= alloca (.+)", self.body("enum_match", entry))
+                for slot in slots:
+                    self.assertRegex(slot, r"^(?:i(?:1|8|16|32|64)|ptr), align (?:1|2|4|8|16)$")
+                self.assertLessEqual(len(slots) * 16, 8192)
+
+    def test_bounded_scratch(self):
+        baseline = self.frame_size("baseline")
+        # Both oversized branches can share one physical field.
+        self.assertEqual(self.frame_size("oversized"), baseline + 8192)
+        self.assertEqual(self.frame_size("many_scratch"), baseline + 4096)
+        # Match the planner's ALLOCA instructions separately from LLVM's
+        # array construction and indexing temporaries.
+        for name, count in (("oversized", 0), ("many_scratch", 2)):
+            with self.subTest(name=name):
+                slots = re.findall(r"%alloca\d* = alloca \[\d+ x i64\]", self.body(name, "resume"))
+                self.assertEqual(len(slots), count)
+                self.assertNotIn("alloca [", self.body(name, "destroy"))
+
+    def test_static_children_use_parent_storage(self):
+        resume = self.body("parent", "resume")
+        self.assertEqual(resume.count('__child$sl_init_in_place"('), 2)
+        self.assertNotIn('__child$sl_init"(', resume)
+        # The yield primitive itself owns a separate runtime frame. Only the
+        # child activation must avoid the arena on both calls.
+        self.assertNotIn("@keel_task_frame_alloc", resume)
+        self.assertNotIn("@keel_task_frame_alloc", self.body("child", "init_in_place"))
+        self.assertGreaterEqual(self.frame_size("parent"),
+                                self.frame_size("baseline") + self.frame_size("child"))
+
+    def test_recursive_child_uses_arena(self):
+        # The native fixture also checks the result after unwinding 4096 frames.
+        resume = self.body("recursive", "resume")
+        self.assertIn('__recursive$sl_init"(', resume)
+        self.assertNotIn("__recursive$sl_init_in_place", resume)
+        self.assertGreater(self.frame_size("recursive"), 0)
+
+
+class LayoutTests(unittest.TestCase):
+    def test_shared_type_graph(self):
+        lines = ["package vt_dag", 'extern "C" fn keel_coro_yield()', "struct S0 {}"]
+        for i in range(1, 25):
+            lines.append(f"struct S{i} {{ a: S{i-1}, b: S{i-1} }}")
+        lines.extend([
+            '@export("hold")',
+            "pub fn hold(value: S24) -> i64 {",
+            "    unsafe { keel_coro_yield() }",
+            "    return 7",
+            "}",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "dag.kova"
+            source.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            llvm = source.with_suffix(".ll")
+            timings = json.loads(run(
+                KOVA, "build", source, "--coro-mode=stackless", "--opt=0", "--shared",
+                "--emit-llvm", "--verify-llvm", "--timings", "--json", "-o", llvm,
+                KOVA_NO_CACHE="1",
+            ))
+            self.assertRegex(llvm.read_text(encoding="utf-8"), r'"struct\.hold\$Frame" = type .*%struct\.S24')
+        # Measure from the start of compilation through verified LLVM
+        # emission. Driver startup includes hashing the compiler executable.
+        start = min(span["ts_us"] for span in timings["spans"])
+        self.assertLess(timings["total_wall_us"] - start, 1_000_000)
+
+
+class CleanupTests(unittest.TestCase):
+    def check_drops(self, source, entry, initialized, early_drops, result):
+        """Compare snapshots immediately before and after each cancellation."""
+        yields = len(initialized)
+        with tempfile.TemporaryDirectory() as tmp:
+            obj = Path(tmp) / "owned.o"
+            exe = Path(tmp) / "drive"
+            build(source, obj, "--emit-obj", "--shared")
+            runtime = KOVA.parent / ("libkova_rt.dylib" if sys.platform == "darwin"
+                                     else "libkova_rt.so")
+            run(os.environ.get("CC", "cc"), "-I", "runtime/abi/include", "-I", "runtime/native",
+                f"-DYIELDS={yields}", f"-DINIT=kova_fn_vt_owned__{entry}$sl_init",
+                HERE / "drive.c", obj, runtime,
+                f"-Wl,-rpath,{runtime.parent}", "-o", exe)
+            rows = [list(map(int, line.split())) for line in run(exe).splitlines()]
+
+        self.assertEqual(len(rows), 2 * (yields + 2))
+        for stop, count in enumerate([0, *initialized, initialized[-1]]):
+            with self.subTest(stop=stop):
+                complete = stop == yields + 1
+                value = result if complete else -1
+                active = range(1, count + 1)
+                dropped = active if complete else early_drops.get(stop, ())
+                before, after = rows[2 * stop:2 * stop + 2]
+                self.assertEqual(before, [value] + [int(i in dropped) for i in range(81)])
+                self.assertEqual(after, [value] + [int(i in active) for i in range(81)])
+
+    def test_destroy_at_every_yield(self):
+        # Token 3 belongs to the embedded child. Its normal return must
+        # retire it before the parent yields again with tokens 1, 2 and 4.
+        self.check_drops(HERE / "owned.kova", "observe", [1, 3, 4, 5], {3: [3], 4: [3]}, 12345)
+
+    def test_eighty_owned_locals(self):
+        # Unroll distinct lexical cleanup sites. A loop would reuse one bit.
+        ids = range(1, 81)
+        lines = [
+            (HERE / "owned.kova").read_text(encoding="utf-8"),
+            '@export("wide")',
+            "pub fn wide(counts: *mut [81]i64) -> i64 {",
+        ]
+        for i in ids:
+            lines.append(f"    let t{i} = Token {{ counts: counts, id: {i} }}")
+            lines.append("    unsafe { keel_coro_yield() }")
+        lines.append("    return " + " + ".join(f"t{i}.id" for i in ids))
+        lines.append("}")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "wide.kova"
+            source.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            self.check_drops(source, "wide", ids, {}, sum(ids))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -4,12 +4,12 @@ package stage1.pir.pir_coro_destroy
 
 import stage1.pir.cbpir_format.{
     CBPIR_CONST_INT, CBPIR_NONE, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
-    CBPIR_OP_CAST, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SWITCH,
+    CBPIR_OP_CAST, CBPIR_OP_FIELD, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SWITCH,
     CbpirInternPool,
 }
 import stage1.pir.pir_coro_frame.{
-    CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CORO_HDR_STATE, CTX_FLD_FRAME_HEAD,
-    CoroAbiTypes, CoroRtFns, KOVA_CORO_HDR_CANCELLING, KOVA_CORO_HDR_COMPLETED,
+    CORO_FLD_FIRST_PAYLOAD, CORO_HDR_FLAGS, CORO_HDR_FRAME_SIZE, CORO_HDR_PARENT, CORO_HDR_STATE, CTX_FLD_FRAME_HEAD,
+    CoroAbiTypes, CoroRtFns, KOVA_CORO_HDR_CANCELLING, KOVA_CORO_HDR_COMPLETED, KOVA_CORO_HDR_EMBEDDED,
     KOVA_CORO_STATE_DONE, KOVA_POLL_READY, PirCoroPlan, RawPodBuilder, cf_i64, cf_u32,
 }
 import stage1.pir.pir_coro_lower.{ActiveDefer, LoopTarget, ResumeLowerCtx, emit_drain_cleanups}
@@ -51,6 +51,7 @@ pub fn coro_emit_sl_destroy(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRt
     let p_frame = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 0, 0, 0)
     let p_ctx = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 1, 0, 0)
     let fp = b.emit(CBPIR_OP_BITCAST, 0, plan.frame_ptr_type_id, p_frame, 0, 0)
+    b.bind_frame(pool, plan, fp, plan.live.destroy_read)?
     let free_bb = b.new_block()
     if plan.cleanups.len() > 0 {
         let flg = b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32)
@@ -77,6 +78,11 @@ pub fn coro_emit_sl_destroy(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRt
         b.store_field(fp, CORO_HDR_FLAGS, abi.t_u32, abi.t_ptr_u32, b.emit(CBPIR_OP_BIT_OR, 0, abi.t_u32, b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32), c_comp, 0), abi.t_void)
         b.jump(free_bb, abi.t_void)
 
+        if sl_destroy_fn == CBPIR_NONE {
+            plan.live.analyze(pool, b.insts, b.blk_insts, b.blk_owners, b.num_blocks, b.child_outputs,
+                              fp, CORO_FLD_FIRST_PAYLOAD, rctx.resume_blks, drain_bb)
+            return Ok(void)
+        }
         b.set_block(dispatch_bb)
         if rctx.resume_sites.len() > 0 {
             let sw_es = cf_u32(pool.extra_u32.len())
@@ -106,11 +112,23 @@ pub fn coro_emit_sl_destroy(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRt
     b.store_field(ct, CTX_FLD_FRAME_HEAD, abi.t_ptr_void, abi.t_ptr_ptr_void, b.load_field(fp, CORO_HDR_PARENT, abi.t_ptr_void), abi.t_void)
     b.jump(dealloc_bb, abi.t_void)
     b.set_block(dealloc_bb)
+    let release = b.new_block()
+    let done = b.new_block()
+    let flags = b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32)
+    let embedded = b.emit(CBPIR_OP_BIT_AND, 0, abi.t_u32, flags, b.c_scalar(pool, KOVA_CORO_HDR_EMBEDDED, abi.t_u32)?, 0)
+    b.branch(b.emit(CBPIR_OP_NE, 0, abi.t_bool, embedded, b.c_scalar(pool, 0, abi.t_u32)?, 0), done, release, abi.t_void)
+    b.set_block(release)
     let fargs = DomainVec[u32].with_capacity(4); defer fargs.drop()
-    fargs.push(p_ctx); fargs.push(p_frame)
+    let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
+    let allocation = if ty.align > 16 {
+        b.emit(CBPIR_OP_FIELD, 0, abi.t_ptr_void, fp, ty.extra_len - 1, CBPIR_NONE)
+    } else { p_frame }
+    fargs.push(p_ctx); fargs.push(allocation)
     fargs.push(b.emit(CBPIR_OP_CAST, 0, abi.t_u64, b.load_field(fp, CORO_HDR_FRAME_SIZE, abi.t_u32), 0, 0))
-    fargs.push(b.load_field(fp, CORO_HDR_FLAGS, abi.t_u32))
+    fargs.push(flags)
     let _ = b.call_fn(pool, rt.fn_frame_free, fargs, abi.t_void, true)?
+    b.jump(done, abi.t_void)
+    b.set_block(done)
     b.ret(b.c_scalar(pool, builtin.bitcast[u64](KOVA_POLL_READY), abi.t_i32)?, abi.t_void)
     let _ = b.finalize(pool, sl_destroy_fn, CBPIR_NONE)?
     return Ok(void)

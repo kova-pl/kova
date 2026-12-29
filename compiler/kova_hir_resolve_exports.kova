@@ -3847,16 +3847,24 @@ pub fn hir_type_needs_drop_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> bo
     return hir_type_needs_drop_depth(hir, fn_id, tid, 0, visited)
 }
 
-fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i64, visited: DomainVec[u32]) -> u32 {
+// Cache only successful proofs within this query. A proof obtained at a
+// deeper level also fits the recursion budget at a shallower use. Active
+// entries still detect cycles, and unknown evidence is never reused.
+fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i64, visited: DomainMap[u32, i64]) -> u32 {
     if tid == HIR_NONE || depth > 64 { return HIR_COPY_UNKNOWN }
     if hir.pool.is_const_generic_param(tid) { return HIR_COPY_PROVEN_COPY }
-    let mut vi: i64 = 0
-    while vi < visited.len() {
-        if visited.index_get(vi) == tid { return HIR_COPY_UNKNOWN }
-        vi += 1
+    if let Some(proven_depth) = visited.get(tid) {
+        if proven_depth < 0 { return HIR_COPY_UNKNOWN }
+        if depth <= proven_depth { return HIR_COPY_PROVEN_COPY }
     }
-    visited.push(tid)
-    defer { let _ = visited.pop() }
+    let _ = visited.insert(tid, -1)
+    let result = hir_compute_copy_capability(hir, fn_id, tid, depth, visited)
+    if result == HIR_COPY_PROVEN_COPY { let _ = visited.insert(tid, depth) }
+    else { let _ = visited.remove(tid) }
+    return result
+}
+
+fn hir_compute_copy_capability(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i64, visited: DomainMap[u32, i64]) -> u32 {
     let row = hir.pool.type_row(tid)
     let kind = row.kind
     if (row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return HIR_COPY_PROVEN_NON_COPY }
@@ -3993,7 +4001,7 @@ fn hir_copy_capability_depth(hir: TypedHir, fn_id: DefId, tid: TypeId, depth: i6
 // (KOV-2091, KOV-2148, KOV-2108, KOV-2081, KOV-2144). Never depends on ABI size,
 // target bit-width, optimization level, cost config, BitwiseCopy, NoDrop, Send/Sync, or Clone.
 pub fn hir_copy_capability_in_fn(hir: TypedHir, fn_id: DefId, tid: TypeId) -> u32 {
-    let visited = DomainVec[u32].with_capacity(16)
+    let visited = DomainMap[u32, i64].new()
     defer visited.destroy()
     return hir_copy_capability_depth(hir, fn_id, tid, 0, visited)
 }
