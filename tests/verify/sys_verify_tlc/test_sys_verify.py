@@ -1,3 +1,4 @@
+# verify_cmd: python3 -B tests/verify/sys_verify_tlc/test_sys_verify.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 """Standalone native verifier integration tests. No Python runtime dependency in the CLI."""
 import hashlib
 import json
