@@ -79,6 +79,45 @@ fn main() -> i64 {{ return 0 }}
         return 0
     }""", ())
 
+    def test_descriptor_reassignment(self):
+        for update, expected in [
+            ("tmp = outer[..]", ()),
+            ("tmp = outer[..]; tmp = tmp[..]", ()),
+            ("if flag { tmp = outer[..] } else { tmp = outer[..] }", ()),
+            ("if flag { tmp = outer[..] }", ("E0712",)),
+            ("if flag {} else { tmp = outer[..] }", ("E0712",)),
+            ("match flag { true => { tmp = outer[..] }, false => {} }", ("E0712",)),
+            ("tmp = tmp[..]", ("E0712",)),
+            ("tmp = outer[..]; tmp = inner[..]", ("E0712",)),
+        ]:
+            with self.subTest(update=update):
+                self.check_probe(f"""{{
+        let inner: [2]i64 = [1, 2]
+        let mut tmp = inner[..]
+        {update}
+        v = tmp
+    }}
+    return v[0]""", expected)
+
+    def test_loop_reassignment(self):
+        self.check_probe("""for i in 0..2 {
+        let inner: [2]i64 = [1, 2]
+        let mut tmp = inner[..]
+        tmp = outer[..]
+        v = tmp
+    }
+    return v[0]""", ())
+        self.check_probe("""{
+        let inner: [2]i64 = [1, 2]
+        let mut tmp = inner[..]
+        while flag {
+            tmp = outer[..]
+            break
+        }
+        v = tmp
+    }
+    return v[0]""")
+
     def test_deep_inline_storage(self):
         types = """struct A { data: [2]i64 }
 struct B { a: A }
