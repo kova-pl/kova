@@ -96,6 +96,8 @@ extern "C" fn keel_local_sched_wait_idle(sched: usize, deadline: u64) -> bool
 extern "C" fn keel_ws_sched_num_workers(sched: usize) -> usize
 extern "C" fn keel_ws_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
 extern "C" fn keel_local_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
+extern "C" fn kova_sched_admission_slots(sched: usize, isolated: bool) -> usize
+extern "C" fn kova_sl_share_admission(sl: usize, slots: usize)
 extern "C" fn keel_sl_sched_create(workers: usize, max_tasks: usize) -> usize
 extern "C" fn kova_core_os_thread_id() -> u64
 extern "C" fn kova_sl_create_for_owner(max_tasks: usize, owner: u64) -> usize
@@ -292,7 +294,11 @@ fn manager_enable_stackless_locked(manager: usize) -> usize {
             if manager_isolated(manager) { keel_sl_sched_create(manager_read[usize](manager, M_WORKERS), cap) }
             else { kova_sl_create_for_owner(cap, manager_read[u64](manager, M_OWNER)) }
         }
-        if sl != 0 { atomic_store_usize(manager + M_STACKLESS, sl, .Release) }
+        if sl != 0 {
+            // Native spawns and prepared permits already reserve this ledger.
+            unsafe { kova_sl_share_admission(sl, kova_sched_admission_slots(manager_sched(manager), manager_isolated(manager))) }
+            atomic_store_usize(manager + M_STACKLESS, sl, .Release)
+        }
     }
     return sl
 }
@@ -622,15 +628,8 @@ fn manager_spawn_stackless(handle: i64, entry: usize, arg: usize) -> i64 {
     let gate = manager_read[usize](manager, M_SL_GATE)
     unsafe { keel_os_mutex_lock(gate) }
     let status = if manager_closing(manager) { SHUTTING_DOWN } else {
-        let cap = manager_read[usize](manager, M_MAX_TASKS)
-        let combined = manager_stats_stackful(manager).active +
-            (if manager_stackless(manager) != 0 { builtin.lossy_to[usize](manager_stats_stackless(manager_stackless(manager), false).active) } else { 0 })
-        if cap != 0 && combined >= cap {
-            OVERLOADED
-        } else {
-            let sl = manager_enable_stackless_locked(manager)
-            if sl == 0 { OVERLOADED } else { unsafe { keel_sl_sched_spawn(sl, entry, arg) } as i64 }
-        }
+        let sl = manager_enable_stackless_locked(manager)
+        if sl == 0 { OVERLOADED } else { unsafe { keel_sl_sched_spawn(sl, entry, arg) } as i64 }
     }
     unsafe { keel_os_mutex_unlock(gate) }
     return status

@@ -1105,6 +1105,13 @@ static keel_spawn_err_t ready_sched_spawn(keel_ws_sched_t* ws, keel_local_sched_
     return status;
 }
 
+/* The manager destroys its stackless scheduler before this ledger's owner. */
+keel_cleanup_reserve_t* kova_sched_admission_slots(void* scheduler, bool isolated) {
+    ready_sched_t* ready = isolated ? &((keel_ws_sched_t*)scheduler)->ready
+                                    : &((keel_local_sched_t*)scheduler)->ready;
+    return &ready->admission.slots;
+}
+
 keel_spawn_err_t keel_sched_prepare_spawn(keel_ws_sched_t* ws, keel_local_sched_t* local,
                                           keel_coro_fn_t fn, void* arg, void** reservation) {
     return ready_sched_spawn(ws, local, fn, arg, KEEL_ADMISSION_NORMAL, reservation);
