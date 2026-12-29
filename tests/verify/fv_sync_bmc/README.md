@@ -60,8 +60,10 @@ returns a shared value. Panic and cancellation are modeled as unwind through
 the deferred failed finish. Assuming subsequent work succeeds, both followers
 must finish, either by sharing a retry or leading successive calls. Epoch
 numbers tag values. A new call may start before the old slot can be retired.
-The model projects away allocator indices and other keys. Controls release
-too few permits, retire a referenced entry or return an earlier epoch.
+Each caller records its expected epoch at claim or join. After the last
+copy, a subsequent call may recycle the value index before a follower
+returns. Controls release too few permits, retire a referenced entry,
+return an earlier epoch or delay the copy until after unlock.
 
 ## Watch
 
