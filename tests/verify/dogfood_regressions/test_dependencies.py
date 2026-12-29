@@ -93,6 +93,20 @@ class Dependencies(unittest.TestCase):
                    "fn test_both() -> void { assert(answer() == 11); assert(beta.answer() == 22) }")
         self.kova("test", "both.kova")
 
+    def test_distinct_roots_same_source_package(self):
+        self.package("alpha")
+        self.package("beta")
+        self.write("alpha/src/lib.kova", "package common\npub fn value() -> i64 { return 11 }")
+        self.write("beta/src/lib.kova", "package common\npub fn answer() -> i64 { return 22 }")
+        self.package("app", 'deps: { alpha: { path: "../alpha" }, beta: { path: "../beta" } }')
+        self.write("app/check.kova", "import alpha.{answer}\nimport beta\n@test\n"
+                   "fn test_missing() -> void { assert(answer() == 22) }")
+        for locked in (False, True):
+            if locked:
+                self.kova("fetch")
+            with self.subTest(locked=locked):
+                self.kova("test", "check.kova", error="conflicting owners for source package `common`")
+
     def test_dependency_suffix_cannot_cross_nested_root(self):
         self.package("app", 'deps: { middle: { path: "../middle" } }')
         self.package("middle", 'deps: { leaf: { path: "src/leaf" } }',
