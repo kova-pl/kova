@@ -171,8 +171,11 @@ fn link_name(cur: CbpirCursor, f: CbpirFuncDecl) -> Result[String, DirectError] 
     return Ok(link)
 }
 
-fn is_internal_weak_fn(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak: bool) -> bool {
-    return (allow_internal_weak || (f.flags & CBPIR_FN_ALWAYSINLINE) != 0) && fn_id != cur.entry_fn_id && (f.flags & CBPIR_FN_WEAK_ODR) != 0 &&
+fn is_internal_body(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak: bool) -> bool {
+    // Imported inline bodies lose WEAK_ODR during HIR lowering, even in the table owner.
+    let inline_body = (f.flags & CBPIR_FN_ALWAYSINLINE) != 0
+    let internal_weak = allow_internal_weak && (f.flags & CBPIR_FN_WEAK_ODR) != 0
+    return (inline_body || internal_weak) && fn_id != cur.entry_fn_id &&
         (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
         f.export_sym == CBPIR_NONE && f.pod_index != CBPIR_NONE
 }
@@ -181,7 +184,7 @@ fn supported(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak
     if (f.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT | CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_TLS_CELL)) != 0 {
         return Err(DirectError.Fallback("special function ABI"))
     }
-    if (f.flags & CBPIR_FN_WEAK_ODR) != 0 && !is_internal_weak_fn(cur, fn_id, f, allow_internal_weak) {
+    if (f.flags & CBPIR_FN_WEAK_ODR) != 0 && !is_internal_body(cur, fn_id, f, allow_internal_weak) {
         // Package inline methods have one public definition in the table owner.
         let inline_method = CBPIR_FN_ALWAYSINLINE | CBPIR_FN_PACKAGE_ABI
         if (f.flags & inline_method) != inline_method || f.export_sym != CBPIR_NONE {
@@ -1232,7 +1235,7 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
     let _ = block(b, pod.entry_block)?
     c.bind_label(b.exit_label)
     let replica = !defines_vtables && (f.flags & CBPIR_FN_WEAK_ODR) != 0
-    let local = replica || is_internal_weak_fn(cur, pod.fn_id, f, allow_internal_weak)
+    let local = replica || is_internal_body(cur, pod.fn_id, f, allow_internal_weak)
     finish(unit, c, plan, name, !local)?
     if f.export_sym != CBPIR_NONE {
         let alias = cur.sym_str(f.export_sym)?
