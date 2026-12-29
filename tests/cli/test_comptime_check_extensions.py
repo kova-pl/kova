@@ -62,6 +62,39 @@ class TestComptimeCheckExtensions(unittest.TestCase):
             check=False,
         )
 
+    def test_scalar_comparison_operands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "main.kova"
+            for condition, expected in (
+                ("'a' != 'b' && 'a' == 'a'", "comparison succeeded"),
+                ("1.0 == 2.0", "unsupported comparison operands"),
+            ):
+                with self.subTest(condition=condition):
+                    src.write_text("""package main
+import std.meta.analysis.{AnalysisCtx}
+import std.collections.vec.{Vec}
+
+@annotation(targets: [.fn])
+pub struct tagged {}
+
+@comptime_check(id: "app.compare", on: ["tagged"])
+@pure
+@no_io
+pub fn check_compare(ctx: AnalysisCtx) -> void {
+    if CONDITION {
+        let items = ctx.items_with_attr("tagged")
+        ctx.report_error(items.index_get(0).span, "E0298", "comparison succeeded", Vec[String].new())
+    }
+}
+
+@tagged
+fn main() {}
+""".replace("CONDITION", condition), encoding="utf-8")
+                    result = self._run_kova(["check", str(src)], root)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected, result.stdout + result.stderr)
+
     # ── 1. Custom zero-compiler-change @comptime_check (@gdpr_pii) ────────────
 
     def test_custom_gdpr_pii_checker_and_allow_exemption(self) -> None:
