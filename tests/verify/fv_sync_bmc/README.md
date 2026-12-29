@@ -84,6 +84,9 @@ gate, send writes the sequence tag and advances head. One representative
 subscriber may lag independently, drain after close or drop at any time.
 Its cursor must equal delivered items plus the sum of Lagged reports. The
 checker compares the actual slot tag with the requested sequence. One receive
-may park and holds a temporary reference. Drop during a wait defers retirement
-to the return path. The publisher remains alive. Controls bypass lag handling,
-miscount skipped items, retire a live completion or omit the close wake.
+may park and holds a temporary reference through the gate-protected recheck.
+On wake, taking a value, reporting lag or returning Closed releases that
+reference in the same step. Drop during a wait defers retirement to the
+return path. The publisher remains alive. Controls bypass lag handling,
+miscount skipped items, retire a live completion, omit the close wake or
+return before the recheck.
