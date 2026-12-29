@@ -74,7 +74,7 @@ def main():
     def invoke(command, path, code=None, subject=None):
         result = subprocess.run(
             [compiler, command, path], cwd=path.parent, env=dict(os.environ, KEEL_FRONTEND_CACHE='0'),
-            capture_output=True, text=True, timeout=240,
+            capture_output=True, text=True, timeout=240, encoding="utf-8",
         )
         diagnostic = result.stdout + result.stderr
         if code is None:
@@ -90,30 +90,30 @@ def main():
         project = Path(folder)
         source = project / 'main.kova'
         for declaration, code, subject in negatives():
-            source.write_text(IMPORTS + declaration + '\n', encoding='utf-8', newline='\n')
+            source.write_text(IMPORTS + declaration + '\n', encoding="utf-8", newline='\n')
             try:
                 invoke('check', source, code, subject)
             except AssertionError as error:
                 raise AssertionError(declaration) from error
 
-        (project / 'mod.kova').write_text('Mod { name: "app", version: "0.1.0" }\n', encoding='utf-8', newline='\n')
+        (project / 'mod.kova').write_text('Mod { name: "app", version: "0.1.0" }\n', encoding="utf-8", newline='\n')
         (project / 'domain.kova').write_text('''package domain
 import std.derive.{Default}
 pub struct NoDefault { pub value: i64 }
 pub struct Good { pub value: i64 }
 impl Default for Good { fn default() -> Self { return Good { value: 37 } } }
-''', encoding='utf-8', newline='\n')
+''', encoding="utf-8", newline='\n')
         header = 'package app\nimport domain.{Good, NoDefault}\n' + IMPORTS
         source.write_text(header + '''@derive(Default)
 struct Outer { item: Good }
 fn main() { assert(Outer.default().item.value == 37) }
-''', encoding='utf-8', newline='\n')
+''', encoding="utf-8", newline='\n')
         invoke('run', project)
         source.write_text(header + 'fn main() { let _ = derive_default[NoDefault]() }\n',
-                          encoding='utf-8', newline='\n')
+                          encoding="utf-8", newline='\n')
         invoke('check', project, 'E0210', 'NoDefault')
         source.write_text(header + '@derive(Default)\nstruct Outer { item: NoDefault }\n',
-                          encoding='utf-8', newline='\n')
+                          encoding="utf-8", newline='\n')
         invoke('check', project, 'E0827', 'item')
     print('KOV-2067 default source tests passed')
 

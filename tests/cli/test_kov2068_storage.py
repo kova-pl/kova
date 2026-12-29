@@ -115,7 +115,7 @@ fn use_cursor(c: Cursor) -> void { c.set_len(1); c.advance_written(); c.assume_i
 def check(compiler, path):
     result = subprocess.run([compiler, "check", path, "--format=json"], cwd=path.parent,
                             capture_output=True, text=True, timeout=90,
-                            env=dict(os.environ, KOVA_NO_CACHE="1"))
+                            env=dict(os.environ, KOVA_NO_CACHE="1"), encoding="utf-8")
     data = json.loads(result.stdout)
     items = [d for part in [data, *data.get("targets", [])] for d in part.get("diagnostics", [])]
     return result.returncode, items
@@ -132,16 +132,16 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         (directory / "relay.kova").write_text(
-            "package relay\nimport std.io.{WriteBuf}\npub type Cursor = WriteBuf\n", encoding="utf8")
+            "package relay\nimport std.io.{WriteBuf}\npub type Cursor = WriteBuf\n", encoding="utf-8")
         (directory / "gptr.kova").write_text(
-            "package gptr\npub fn expose[T](s: []T) -> *const T { return s.as_ptr() }\n", encoding="utf8")
+            "package gptr\npub fn expose[T](s: []T) -> *const T { return s.as_ptr() }\n", encoding="utf-8")
         (directory / "wrapper.kova").write_text(
             "package wrapper\npub fn bad[T](x: MaybeUninit[T]) -> T { return unsafe { x.assume_init() } }\n",
-            encoding="utf8")
+            encoding="utf-8")
         lint = {"lint_on": LINT, "lint_off": LINT.replace("fn probe", "@allow(W0960, W0961)\nfn probe")}
         for name, body in {**DENIED, **BORROW, **ALLOWED, **lint}.items():
             path = directory / (name + ".kova")
-            path.write_text(f"package probe_{name}\n{body}\nfn main() -> i64 {{ return 0 }}\n", encoding="utf8")
+            path.write_text(f"package probe_{name}\n{body}\nfn main() -> i64 {{ return 0 }}\n", encoding="utf-8")
             rc, items = check(compiler, path)
             errors = [d["code"] for d in items if d["severity"] == "error"]
             expected = [] if name in ALLOWED else ["E0223"]

@@ -148,7 +148,7 @@ class BoundedBudgetTest(unittest.TestCase):
             env=_env(budget),
             capture_output=True,
             text=True,
-            encoding="utf8",
+            encoding="utf-8",
             errors="replace",
             timeout=timeout,
         )
@@ -159,7 +159,7 @@ class BoundedBudgetTest(unittest.TestCase):
         if output.exists():
             output.unlink()
         proc = self.run_kova("check", str(path), f"--emit-analysis={output}", budget=budget)
-        document = json.loads(output.read_text(encoding="utf8")) if output.exists() else None
+        document = json.loads(output.read_text(encoding="utf-8")) if output.exists() else None
         return proc, document
 
     def build(self, path: Path, *, budget: int | None = None,
@@ -178,7 +178,7 @@ class BoundedBudgetTest(unittest.TestCase):
 
     def write_scratch(self, name: str, source: str) -> Path:
         path = self.temp / name
-        path.write_text(source, encoding="utf8", newline="\n")
+        path.write_text(source, encoding="utf-8", newline="\n")
         return path
 
     def scratch_build(self, name: str, source: str, *,
@@ -442,9 +442,9 @@ class BoundedBudgetTest(unittest.TestCase):
     def test_19_reference_matches(self) -> None:
         actual = json.dumps(self.facts, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
         if self.record:
-            REFERENCE_PATH.write_text(actual, encoding="utf8", newline="\n")
+            REFERENCE_PATH.write_text(actual, encoding="utf-8", newline="\n")
             return
-        self.assertEqual(REFERENCE_PATH.read_text(encoding="utf8"), actual,
+        self.assertEqual(REFERENCE_PATH.read_text(encoding="utf-8"), actual,
                          "reference drift; rerun with --record to accept a reviewed change")
 
 

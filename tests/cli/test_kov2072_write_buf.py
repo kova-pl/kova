@@ -15,7 +15,7 @@ def main():
         compiler = Path(shutil.copy2(Path(sys.argv[1]).resolve(), root / "bin"))
         shutil.copytree(source / "std", root / "std")
         path = root / "std/io/write_buf.kova"
-        original = path.read_text(encoding="utf8")
+        original = path.read_text(encoding="utf-8")
         check(compiler, root, path, [])
         for body in (
             "unsafe { self.advance(1) }",
@@ -31,7 +31,7 @@ def main():
         ):
             result = " -> *mut u8" if body.startswith("return") else ""
             probe = "impl WriteBuf { fn unrelated(mut self, buffer: ArenaDmaBuffer)" + result + " { " + body + " } }"
-            path.write_text(original + "\n" + probe + "\n", encoding="utf8")
+            path.write_text(original + "\n" + probe + "\n", encoding="utf-8")
             try:
                 check(compiler, root, path, ["E0223"])
             except AssertionError as error:
@@ -50,16 +50,16 @@ def main():
             "impl PinnedRead { fn unrelated(mut self) { self.progress = Ok(16384) } }",
             "impl PinnedBytes { fn unrelated(mut self) { self.count = 16384 } }",
         ):
-            path.write_text(original + "\n" + probe + "\n", encoding="utf8")
+            path.write_text(original + "\n" + probe + "\n", encoding="utf-8")
             check(compiler, root, path, ["E0223"])
 
-        path.write_text(original, encoding="utf8")
+        path.write_text(original, encoding="utf-8")
         outside = root / "escape.kova"
         outside.write_text("""package escape
 import std.io.{PinnedBytes}
 fn bad(move p: PinnedBytes) -> []u8 { return p.filled() }
 fn main() -> i64 { return 0 }
-""", encoding="utf8")
+""", encoding="utf-8")
         check(compiler, root, outside, ["E0201"])
 
 

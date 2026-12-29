@@ -33,7 +33,7 @@ def environment():
 
 def invoke(*args):
     return subprocess.run([str(COMPILER), *map(str, args)], cwd=ROOT, env=environment(),
-                          capture_output=True, encoding='utf-8', errors='replace',
+                          capture_output=True, encoding="utf-8", errors='replace',
                           timeout=120)
 
 
@@ -62,7 +62,7 @@ def run(name):
 class CaptureEnvironmentBaseline(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        document = json.loads(BASELINE.read_text(encoding='utf8'))
+        document = json.loads(BASELINE.read_text(encoding="utf-8"))
         cls.document = document
         cls.cases = {case['id']: case for case in document['cases']}
         cls.observations = {}
@@ -154,12 +154,12 @@ class ZeroNewPublicBind(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.document = json.loads(BASELINE.read_text(encoding='utf8'))
+        cls.document = json.loads(BASELINE.read_text(encoding="utf-8"))
         cls.surfaces = cls.document['surfaces']
-        cls.parser = (ROOT / 'compiler/kova_syntax_arena.kova').read_text(encoding='utf8')
-        cls.completions = (ROOT / 'compiler/driver_lsp_query_nav.kova').read_text(encoding='utf8')
-        cls.prelude = (ROOT / 'compiler/kova_hir_model.kova').read_text(encoding='utf8')
-        cls.build_script = (ROOT / 'compiler/build_script.kova').read_text(encoding='utf8')
+        cls.parser = (ROOT / 'compiler/kova_syntax_arena.kova').read_text(encoding="utf-8")
+        cls.completions = (ROOT / 'compiler/driver_lsp_query_nav.kova').read_text(encoding="utf-8")
+        cls.prelude = (ROOT / 'compiler/kova_hir_model.kova').read_text(encoding="utf-8")
+        cls.build_script = (ROOT / 'compiler/build_script.kova').read_text(encoding="utf-8")
 
     def test_all_surfaces_report_no_new_public_bind(self):
         for name, surface in self.surfaces.items():

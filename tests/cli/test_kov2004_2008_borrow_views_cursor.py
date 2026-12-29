@@ -36,7 +36,7 @@ class Kov2004And2008BorrowViewsCursorTests(unittest.TestCase):
             env=self.env,
             text=True,
             capture_output=True,
-            timeout=timeout,
+            timeout=timeout, encoding="utf-8",
         )
         self.assertEqual(
             res.returncode,

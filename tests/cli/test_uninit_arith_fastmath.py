@@ -69,7 +69,7 @@ class UninitArithFastMathTests(unittest.TestCase):
             cwd=work,
             capture_output=True,
             text=True,
-            timeout=300,
+            timeout=300, encoding="utf-8",
         )
         if status is not None:
             self.assertEqual(
@@ -595,7 +595,7 @@ fn main() -> i64 {
                         [str(KOVA), "check", opt, "--emit-llvm", str(entry)],
                         cwd=directory, capture_output=True, text=True, timeout=300,
                         env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
-                                 KOVA_EMIT_LLVM_DIR=str(ir_dir)),
+                                 KOVA_EMIT_LLVM_DIR=str(ir_dir)), encoding="utf-8",
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     package_ir = "\n".join(
@@ -677,7 +677,7 @@ fn main() -> i64 {
                                KOVA_DIRECT_TRACE="1", KOVA_CGU_TIMINGS="1", KOVA_NO_CACHE="1")
                     build = subprocess.run(
                         [str(KOVA), "build", str(fixture), f"--backend={backend}", opt, "-o", str(exe)],
-                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=300,
+                        cwd=ROOT, env=env, capture_output=True, text=True, timeout=300, encoding="utf-8",
                     )
                     trace = build.stdout + build.stderr
                     if backend == "direct-strict" and not direct_strict_supported():
@@ -704,7 +704,7 @@ fn main() -> i64 {
                         self.assertIn(
                             kernels["std.math.fast"], {"direct-aarch64", "direct-x86_64"}, trace)
                     run = subprocess.run([str(exe)], cwd=directory, env=env,
-                                         capture_output=True, text=True, timeout=300)
+                                         capture_output=True, text=True, timeout=300, encoding="utf-8")
                     self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                     self.assertEqual(run.stdout.split(), ["0", "0", "1"])
 

@@ -126,11 +126,11 @@ BACKENDS = (("--backend=llvm", "--opt=0", "--verify-llvm"),
 def invoke(source, command, flags):
     with tempfile.TemporaryDirectory(prefix="kov2111-") as directory:
         path = Path(directory) / "main.kova"
-        path.write_text(source, encoding="utf8")
+        path.write_text(source, encoding="utf-8")
         env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
                    KOVA_CLEANUP_VERIFY="1")
         return subprocess.run([BIN, command, *flags, path], cwd=directory, env=env,
-                              capture_output=True, text=True, timeout=180)
+                              capture_output=True, text=True, timeout=180, encoding="utf-8")
 
 
 class Cleanup(unittest.TestCase):
@@ -219,7 +219,7 @@ fn main() {
     def test_permit_discard_before_free(self):
         result = subprocess.run([BIN, "check", "--emit-llvm", "--opt=0", ROOT / "std/task/task.kova"],
                                 cwd=ROOT, capture_output=True, text=True, timeout=180,
-                                env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std")))
+                                env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std")), encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
         # Resolve the actual discard thunk without pinning its closure ordinal.
         target = re.search(r'store ptr @"([^"]+)\.cabi_thunk", ptr %"discard\$', result.stdout)

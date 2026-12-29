@@ -17,7 +17,7 @@ ENV = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KEEL_SOURCE_ROOT=str(ROOT),
 
 def invoke(*args, status=0):
     result = subprocess.run([EXE, *args], cwd=ROOT, env=ENV, capture_output=True,
-                            text=True, timeout=300)
+                            text=True, timeout=300, encoding="utf-8")
     assert result.returncode == status, result.stdout + result.stderr
     return result.stdout
 
@@ -40,12 +40,12 @@ struct Hidden { item: i64 }
 struct Manual {}
 impl PartialEq for Manual { pub fn eq(self, other: Manual) -> bool { return true } }
 fn main() {}
-""")
+""", encoding="utf-8")
     other = root / "other.kova"
     other.write_text("""package main
 @derive(Hash)
 enum Second { A = 90, B { id: i64 } }
-""")
+""", encoding="utf-8")
     report = json.loads(invoke("check", path, "--emit-sema-json"))
     rows = report["derived_impls"]
     assert len(rows) == 7 and all(row["owner"] != "main.Manual" for row in rows)
@@ -72,7 +72,7 @@ enum Second { A = 90, B { id: i64 } }
     method = query(path, "Subject.eq")
     assert (method["origin"], method["recipe"], method["line"], method["column"]) == (
         "derived", "PartialEq", 3, 9)
-    path.write_text("package main\n@derive(Hash)\nstruct Bad {\n    invalid: f64,\n}\n")
+    path.write_text("package main\n@derive(Hash)\nstruct Bad {\n    invalid: f64,\n}\n", encoding="utf-8")
     output = invoke("check", "--format=agent", path, status=1)
     errors = [json.loads(line) for line in output.splitlines()]
     assert any(d.get("code") == "E0210" and d["loc"] == f"{path}:4:5" for d in errors), output
@@ -91,7 +91,7 @@ pub enum Failure {
     Wrapped(Cause),
 }
 fn main() {}
-""")
+""", encoding="utf-8")
     report = json.loads(invoke("check", path, "--emit-sema-json"))
     failure = [row for row in report["derived_impls"] if row["owner"] == "main.Failure"]
     assert len(failure) == 2 and any("from" in row["methods"] for row in failure), failure
@@ -106,17 +106,17 @@ fn main() {}
     domain.write_text("""package domain
 @derive(PartialEq, Eq, PartialOrd, Ord, Hash)
 pub enum Priority { A = 90, B = 10 }
-""")
+""", encoding="utf-8")
     path.write_text("""package main
 import domain.{Priority}
 fn main() {
     if Priority.A.cmp(Priority.B).is_lt() { println("less") } else { println("greater") }
 }
-""")
+""", encoding="utf-8")
     for _ in range(2):
         assert invoke("run", path).strip() == "greater"
     before = query(domain, "Priority")
-    domain.write_text(domain.read_text().replace("90", "9"))
+    domain.write_text(domain.read_text(encoding="utf-8").replace("90", "9"), encoding="utf-8")
     assert invoke("run", path).strip() == "less"
     after = query(domain, "Priority")
     assert before["evidence"]["source_digest"] != after["evidence"]["source_digest"]

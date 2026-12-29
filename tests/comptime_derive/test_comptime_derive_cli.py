@@ -551,7 +551,7 @@ fn main() {
             "}\n",
             encoding="utf-8",
         )
-        p1 = subprocess.run([KOVA, "run", main1], cwd=ws1, env=self.env, capture_output=True, text=True, timeout=240)
+        p1 = subprocess.run([KOVA, "run", main1], cwd=ws1, env=self.env, capture_output=True, text=True, timeout=240, encoding="utf-8")
         self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
 
         # Round-3 B1 Repro 2: upstream helper importing pkg_a.SecretTrait must NOT spoof meta.trait_in_scope("pkg_a.SecretTrait").
@@ -585,7 +585,7 @@ fn main() {
             "}\n",
             encoding="utf-8",
         )
-        p2 = subprocess.run([KOVA, "run", main2], cwd=ws2, env=self.env, capture_output=True, text=True, timeout=240)
+        p2 = subprocess.run([KOVA, "run", main2], cwd=ws2, env=self.env, capture_output=True, text=True, timeout=240, encoding="utf-8")
         self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
 
 

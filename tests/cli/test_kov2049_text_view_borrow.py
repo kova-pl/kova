@@ -15,14 +15,14 @@ class TextViewTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(prefix="kov2049-")
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        (self.root / "mod.kova").write_text('Mod { name: "text_views", paths: ["src"] }\n')
+        (self.root / "mod.kova").write_text('Mod { name: "text_views", paths: ["src"] }\n', encoding="utf-8")
         (self.root / "src" / "parts").mkdir(parents=True)
         (self.root / "src" / "parts" / "parts.kova").write_text(
             "package parts\n" + IMPORT + """
 pub fn prefix(v: TextView, end: i64) -> Result[TextView, TextSliceError] {
     return v.slice(0..end)
 }
-""")
+""", encoding="utf-8")
 
     def compile_case(self, source, error=None, run=False):
         path = self.root / "src" / "main.kova"
@@ -31,7 +31,7 @@ pub fn prefix(v: TextView, end: i64) -> Result[TextView, TextSliceError] {
         proc = subprocess.run(
             [os.environ["KOVA_BIN"], *args, str(path)], cwd=self.root,
             env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
-                     KOVA_NO_CACHE="1"), text=True, capture_output=True, timeout=120)
+                     KOVA_NO_CACHE="1"), text=True, capture_output=True, timeout=120, encoding="utf-8")
         output = proc.stdout + proc.stderr
         self.assertEqual(proc.returncode, 1 if error else 0, output)
         if error:
@@ -215,7 +215,7 @@ fn leak(mut out: Vec[TextView]) {
 }
 fn main() {}
 """, "E0712")
-        with (self.root / "src/parts/parts.kova").open("a") as parts:
+        with (self.root / "src/parts/parts.kova").open("a", encoding="utf-8") as parts:
             parts.write(bad)
         self.compile_case("""
 import parts.{leak}
@@ -233,7 +233,7 @@ pub fn save(mut out: Result[TextView, TextSliceError], v: TextView, unused: Text
     out = v.slice(0..2)
 }
 """
-        with (self.root / "src/parts/parts.kova").open("a") as parts:
+        with (self.root / "src/parts/parts.kova").open("a", encoding="utf-8") as parts:
             parts.write(helper)
         for decl in (helper, "import parts.{save}"):
             source = decl + """
@@ -253,7 +253,7 @@ fn main() {
             self.compile_case(source.replace('other = "replaced"', 's = "replaced"'), "E0712")
 
     def test_forwarded_mut_output(self):
-        with (self.root / "src/parts/parts.kova").open("a") as parts:
+        with (self.root / "src/parts/parts.kova").open("a", encoding="utf-8") as parts:
             parts.write("""
 pub fn forward(mut out: Result[TextView, TextSliceError], v: TextView) {
     write_view(mut out, v)

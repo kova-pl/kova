@@ -40,7 +40,7 @@ def invoke(program, *args, module=None, cancel_at_commit=False):
         return subprocess.run(
             [BIN, *args, path], cwd=directory, capture_output=True, text=True,
             timeout=120, env=dict(os.environ, KOVA_SOURCE_ROOT=str(path.parent if cancel_at_commit else ROOT),
-                                  KOVA_STD_DIR=str(std)))
+                                  KOVA_STD_DIR=str(std)), encoding="utf-8")
 
 
 class Worker(unittest.TestCase):

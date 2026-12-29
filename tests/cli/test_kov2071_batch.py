@@ -13,7 +13,7 @@ def invoke(compiler, *args):
     return subprocess.run(
         [compiler, *args], cwd=ROOT, capture_output=True, text=True, timeout=150,
         env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
-                 KEEL_SOURCE_ROOT=str(ROOT), KEEL_STD_DIR=str(ROOT / "std")))
+                 KEEL_SOURCE_ROOT=str(ROOT), KEEL_STD_DIR=str(ROOT / "std")), encoding="utf-8")
 
 
 def main():
@@ -35,7 +35,7 @@ fn bad(mut dst: Vec[Item], src: []Item) {
     let repeated = Vec[Item].filled(2, Item { id: 1 })
 }
 fn main() -> i64 { return 0 }
-""", encoding="utf8")
+""", encoding="utf-8")
         result = invoke(compiler, "check", path)
         errors = result.stdout + result.stderr
         assert result.returncode == 1 and errors.count("[E0210]") == 6, errors

@@ -21,7 +21,7 @@ def inventory():
     for name in ('collections', 'iter', 'iter/generic'):
         exports = {}
         for path in sorted((ROOT / 'std' / name).glob('*.kova'), key=lambda path: path.as_posix()):
-            lines = path.read_text(encoding='utf8').splitlines()
+            lines = path.read_text(encoding="utf-8").splitlines()
             declarations = []
             for number, line in enumerate(lines, 1):
                 if re.match(r'\s*pub\s+', line):
@@ -38,7 +38,7 @@ def inventory():
         for path in sorted((ROOT / folder).rglob('*.kova'), key=lambda path: path.as_posix()):
             if COST in path.parents:
                 continue
-            imports = re.findall(r'(?m)^\s*import\s+[^\n]*?\b(std\.(?:collections|iter(?:\.generic)?))\b', path.read_text(encoding='utf8', errors='replace'))
+            imports = re.findall(r'(?m)^\s*import\s+[^\n]*?\b(std\.(?:collections|iter(?:\.generic)?))\b', path.read_text(encoding="utf-8", errors='replace'))
             for package in set(imports):
                 callers.setdefault(package, []).append(path.relative_to(ROOT).as_posix())
     return {'exports': packages, 'importers': callers}
@@ -49,12 +49,12 @@ class CollectionCost(unittest.TestCase):
         path = COST / filename
         if RECORD:
             path.write_bytes(actual.encode('utf8'))
-        self.assertEqual(path.read_text(encoding='utf8'), actual)
+        self.assertEqual(path.read_text(encoding="utf-8"), actual)
 
     def run_probe(self, name):
         result = subprocess.run([os.environ['KOVA_BIN'], 'run', str(COST / (name + '.kova'))],
                                 cwd=ROOT, env=dict(os.environ, KOVA_STD_DIR=str(ROOT / 'std')),
-                                capture_output=True, text=True, encoding='utf8', timeout=120)
+                                capture_output=True, text=True, encoding="utf-8", timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         return result.stdout.strip() + '\n'
 

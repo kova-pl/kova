@@ -16,15 +16,15 @@ def main():
         shutil.copytree(source / "std", root / "std")
         shutil.copytree(source / "runtime", root / "runtime")
         path = root / "std/sync/once_lock.kova"
-        original = path.read_text(encoding="utf8")
+        original = path.read_text(encoding="utf-8")
         check(compiler, root, path, [])
         # An audited reader still cannot roll back. A sibling cannot forge
         # either raw address by constructing a manager directly.
         path.write_text(original.replace("return unsafe { self.slot.is_initialized() }",
-                                         "unsafe { self.slot.rollback() }\n        return false"), encoding="utf8")
+                                         "unsafe { self.slot.rollback() }\n        return false"), encoding="utf-8")
         check(compiler, root, path, ["E0223"])
         path.write_text(original + "\nfn forge[T]() -> OnceManager[T] { return unsafe { "
-                        "OnceManager[T] { base: 1, address: 2 } } }\n", encoding="utf8")
+                        "OnceManager[T] { base: 1, address: 2 } } }\n", encoding="utf-8")
         check(compiler, root, path, ["E0223", "E0223"])
         for owner, fields, expected in (
             ("OnceManager", "base, address", ["E0223", "E0223"]),
@@ -32,7 +32,7 @@ def main():
         ):
             sibling = (f"\nfn unpack[T](move value: {owner}[T]) {{ "
                        f"let {owner} {{ {fields} }} = move value }}\n")
-            path.write_text(original + sibling, encoding="utf8")
+            path.write_text(original + sibling, encoding="utf-8")
             check(compiler, root, path, expected)
         # Both fields expand at the same source span, so E0223 is deduplicated.
         for read in ("field.get(value)", "meta.field_get(value, field)"):
@@ -40,7 +40,7 @@ def main():
                        "    comptime for field in meta.fields(comptime OnceManager[i64]) {\n"
                        f"        let _ = {read}\n"
                        "    }\n}\n")
-            path.write_text(original + sibling, encoding="utf8")
+            path.write_text(original + sibling, encoding="utf-8")
             check(compiler, root, path, ["E0223"])
         # Descriptor.get projects by index even if the descriptor names a different field.
         path.write_text(original + """
@@ -50,7 +50,7 @@ fn mismatched(value: OnceManager[i64]) {
         let _ = field.get(value)
     }
 }
-""", encoding="utf8")
+""", encoding="utf-8")
         check(compiler, root, path, ["E0223"])
         # Check replacing the whole slot independently from allocating one.
         for body in (
@@ -58,14 +58,14 @@ fn mismatched(value: OnceManager[i64]) {
             "fn allocate_sibling(self) -> OnceManager[T] { return unsafe { OnceManager[T].allocate() } }",
             "fn forge(move other: OnceManager[T]) -> OnceLock[T] { return unsafe { OnceLock[T] { slot: move other } } }",
         ):
-            path.write_text(original + "\nimpl[T] OnceLock[T] { " + body + " }\n", encoding="utf8")
+            path.write_text(original + "\nimpl[T] OnceLock[T] { " + body + " }\n", encoding="utf-8")
             check(compiler, root, path, ["E0223"])
         # Pass the manager separately to test each operation even when slot
         # access itself is denied to the injected method.
         for operation in ("slot.destroy()", "let _ = slot.read_owned()"):
             sibling = ("\nimpl[T] OnceLock[T] { fn unrelated(self, move slot: OnceManager[T]) { unsafe { "
                        + operation + " } } }\n")
-            path.write_text(original + sibling, encoding="utf8")
+            path.write_text(original + sibling, encoding="utf-8")
             check(compiler, root, path, ["E0223"])
         for owner, operations in (
             ("OnceManager", (
@@ -83,7 +83,7 @@ fn mismatched(value: OnceManager[i64]) {
                 sibling = ("\nimpl[T] " + owner + "[T] {\n"
                            "    fn unrelated(mut self, slot: OnceManager[T], move value: T) { unsafe { "
                            + operation + " } }\n}\n")
-                path.write_text(original + sibling, encoding="utf8")
+                path.write_text(original + sibling, encoding="utf-8")
                 try:
                     check(compiler, root, path, ["E0223"])
                 except AssertionError as error:

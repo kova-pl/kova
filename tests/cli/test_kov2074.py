@@ -34,18 +34,18 @@ class Project(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        (self.root / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        (self.root / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n', encoding="utf-8")
         self.provider = self.root / "src/domain/lib.kova"
         self.provider.parent.mkdir(parents=True)
-        self.provider.write_text(DOMAIN)
+        self.provider.write_text(DOMAIN, encoding="utf-8")
         self.source = self.root / "src/main.kova"
-        self.source.write_text(MAIN)
+        self.source.write_text(MAIN, encoding="utf-8")
 
     def invoke(self, *args, status=0, cold=False, hints=True, redact=False):
         result = subprocess.run(
             [BIN, *args], cwd=self.root, text=True, capture_output=True, timeout=120,
             env=dict(os.environ, KOVA_NO_CACHE="1" if cold else "0",
-                     KEEL_FRONTEND_CACHE="0" if cold else "1", KOVA_SUGGESTIONS="1" if hints else "0"),
+                     KEEL_FRONTEND_CACHE="0" if cold else "1", KOVA_SUGGESTIONS="1" if hints else "0"), encoding="utf-8",
         )
         self.assertEqual(result.returncode, status, result.stderr + result.stdout)
         self.assertNotIn("634192", result.stdout + result.stderr)
@@ -69,7 +69,7 @@ class Origins(Project):
 struct Foo { a: i64, b: i64 }
 fn helper(x: Foo) -> i64 { return x.a }
 fn probe() { let _ = Foo { a: helper(Foo { b: 2 }), b: 1 } }
-""")
+""", encoding="utf-8")
         sites = self.query("Foo")["construction"]["sites"]
         outer, inner = sorted(sites, key=lambda s: len(s["missing_fields"]))
         self.assertEqual(outer["missing_fields"], [])
@@ -90,7 +90,7 @@ fn probe(dst: []mut u8) {
     let _ = Record.decode_json("{}")
     let _ = WriteBuf.scratch(dst)
 }
-""")
+""", encoding="utf-8")
         self.invoke("check", self.source)
         for name, expected in (
             ("Record", [["direct_literal", "field_default"], ["spread", "direct_literal"],
@@ -119,7 +119,7 @@ fn probe(dst: []mut u8) {
         for receiver, operation in (("dyn MemManager", "MemManager.reset"), ("PoolMgr", "PoolMgr.reset")):
             with self.subTest(receiver=receiver):
                 self.source.write_text("package app.main\nimport std.mem.{MemManager, PoolMgr}\n"
-                                       f"fn probe(m: {receiver}) -> void {{ m.reset() }}\n")
+                                       f"fn probe(m: {receiver}) -> void {{ m.reset() }}\n", encoding="utf-8")
                 error, = [d for d in self.check() if d["code"] == "E0223"]
                 rejection, = [d for d in self.query("probe")["construction_rejections"] if d["code"] == "E0223"]
                 for d in (error, rejection):
@@ -140,7 +140,7 @@ import std.derive.{Default}
 struct Positive { n: i64 }
 fn raw(x: MaybeUninit[i64]) -> i64 { return x.assume_init() }
 """
-        self.source.write_text(src)
+        self.source.write_text(src, encoding="utf-8")
         errors = self.check()
         expected = {"checked_constructor_required", "missing_protection", "restricted_operation"}
         self.assertEqual({d["reason"] for d in errors}, expected)
@@ -155,7 +155,7 @@ fn raw(x: MaybeUninit[i64]) -> i64 { return x.assume_init() }
         self.assertEqual(denied["definition"]["location"]["line"], 6)
         self.assertIn("restricted_operation", self.invoke("query", "raw", "--file", self.source))
         self.assertTrue(self.query("Positive")["construction"]["requires_checked_constructor"])
-        self.source.write_text(src.replace("fn raw", "@allow(W0960, W0961)\nfn raw"))
+        self.source.write_text(src.replace("fn raw", "@allow(W0960, W0961)\nfn raw"), encoding="utf-8")
         quiet = self.check(hints=False)
         self.assertFalse(any(d.get("hint") for d in quiet))
         def core(items):
@@ -166,9 +166,9 @@ fn raw(x: MaybeUninit[i64]) -> i64 { return x.assume_init() }
 class Imported(Project):
     def test_cached_provider_field_definition(self):
         src = "package app.main\nimport domain.{Item}\nfn probe() { let _ = Item { z: 1, a: 2 } }\n"
-        self.source.write_text(src)
+        self.source.write_text(src, encoding="utf-8")
         self.invoke("check", self.source, "--format=json")
-        self.source.write_text(src.replace(", a: 2", ""))
+        self.source.write_text(src.replace(", a: 2", ""), encoding="utf-8")
         warm, = self.check()
         cold, = self.check(cold=True)
         self.assertEqual(warm["operation"], "a")
@@ -189,7 +189,7 @@ class Imported(Project):
         self.source.write_text("""package app.main
 import domain.{Item}
 fn probe() { let _ = Item { z: 4, ..Item.new(1) } }
-""")
+""", encoding="utf-8")
         error, = self.check(redact=True)
         self.assertEqual(error["reason"], "inaccessible_field")
         self.invoke("check", self.source, status=1, redact=True)
@@ -216,7 +216,7 @@ fn probe() { let _ = Item { z: 4, ..Item.new(1) } }
         self.assertNotIn("hidden", self.invoke("query", "Item", "--file", self.source))
 
     def test_imported_default_invalidation(self):
-        self.source.write_text(MAIN.split("    let _ = Item { z:")[0] + "}\n")
+        self.source.write_text(MAIN.split("    let _ = Item { z:")[0] + "}\n", encoding="utf-8")
 
         def workspace():
             data = json.loads(self.invoke("query", "Item", "--workspace", "--semantic", "--json"))
@@ -238,17 +238,17 @@ fn probe() { let _ = Item { z: 4, ..Item.new(1) } }
 
         initial, before = stable()
         self.assertEqual(workspace()["default_digest"], initial["fields"][-1]["default_digest"])
-        self.provider.write_text(DOMAIN.replace("= 17", "= 19"))
+        self.provider.write_text(DOMAIN.replace("= 17", "= 19"), encoding="utf-8")
         changed, after = stable()
         self.assertEqual(workspace()["default_digest"], changed["fields"][-1]["default_digest"])
         self.assertNotEqual(initial["fields"][-1]["default_digest"], changed["fields"][-1]["default_digest"])
         self.assertEqual(before, after)
-        self.provider.write_text(DOMAIN.replace(" = 17", "").replace("a: n }", "a: n, b: n }"))
+        self.provider.write_text(DOMAIN.replace(" = 17", "").replace("a: n }", "a: n, b: n }"), encoding="utf-8")
         removed, errors = stable()
         self.assertNotIn("default_digest", workspace())
         self.assertEqual(removed["missing_fields"], ["z", "a", "b"])
         self.assertEqual([d["operation"] for d in errors if d["reason"] == "missing_field"], ["z", "a", "b"])
-        self.provider.write_text(DOMAIN)
+        self.provider.write_text(DOMAIN, encoding="utf-8")
         self.assertEqual(stable(), (initial, before))
 
 

@@ -9,15 +9,15 @@ class NumericTyping(unittest.TestCase):
     def check_source(self, source, expected):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'numeric.kova'
-            path.write_text(source, encoding='utf-8')
+            path.write_text(source, encoding="utf-8")
             result = subprocess.run([os.environ['KOVA_BIN'], 'check', str(path)],
-                                    capture_output=True, text=True, encoding='utf-8', errors='replace')
+                                    capture_output=True, text=True, encoding="utf-8", errors='replace')
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode == 0, expected, output)
             return output
 
     def test_boundaries(self):
-        self.check_source(Path(__file__).with_name('kov2035_numeric.kova').read_text(), True)
+        self.check_source(Path(__file__).with_name('kov2035_numeric.kova').read_text(encoding="utf-8"), True)
 
     def test_overflow(self):
         for declaration in ('small: u8 = 256', 'small: u8 = -1', 'tiny: i8 = -129',

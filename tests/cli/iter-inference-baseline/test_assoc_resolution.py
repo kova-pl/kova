@@ -13,7 +13,7 @@ class Resolution(AssocCase):
         self.invoke('run', 'nested.kova')
 
     def test_underconstrained_and_repair(self):
-        source = (FIXTURES / 'underconstrained.kova').read_text()
+        source = (FIXTURES / 'underconstrained.kova').read_text(encoding="utf-8")
         output = self.check(source, 'E0202')
         self.assertIn('explicit type arguments for `Unused`', output)
         self.check(source.replace('marker()', 'marker[i64]()'))

@@ -103,7 +103,7 @@ def check(compiler, directory, name, source):
     path.write_text(f"package probe_{name}\n{source}\n{MAIN}", encoding="utf-8")
     result = subprocess.run([compiler, "check", path, "--format=json"], cwd=directory,
                             capture_output=True, text=True, timeout=60,
-                            env=dict(os.environ, Z3_BIN=str(directory / "absent-z3")))
+                            env=dict(os.environ, Z3_BIN=str(directory / "absent-z3")), encoding="utf-8")
     data = json.loads(result.stdout)
     codes = [d["code"] for part in [data, *data.get("targets", [])]
              for d in part.get("diagnostics", [])]

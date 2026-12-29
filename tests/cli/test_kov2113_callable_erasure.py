@@ -264,8 +264,8 @@ fn main() { println(consume()) }
                 root = Path(directory)
                 src = root / "project" / "src"
                 src.mkdir(parents=True)
-                (src.parent / "mod.kova").write_text('Mod { name: "suite", paths: ["src"] }\n', encoding="utf8")
-                (src / "main.kova").write_text("import provider.{queue}\n" + consumer, encoding="utf8")
+                (src.parent / "mod.kova").write_text('Mod { name: "suite", paths: ["src"] }\n', encoding="utf-8")
+                (src / "main.kova").write_text("import provider.{queue}\n" + consumer, encoding="utf-8")
                 producer = src / "provider.kova"
                 env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
                            KOVA_CACHE_DIR=str(root / "cache"), KEEL_FRONTEND_CACHE="1", KEEL_CGU_CACHE="1")
@@ -275,17 +275,17 @@ fn main() { println(consume()) }
                     return subprocess.run(
                         [BIN, "build", src.parent, "--opt=0", "--timings", "--format=json",
                          "-o", root / ("app.exe" if os.name == "nt" else "app")],
-                        cwd=root, env=dict(env, **options), capture_output=True, text=True, timeout=180)
+                        cwd=root, env=dict(env, **options), capture_output=True, text=True, timeout=180, encoding="utf-8")
 
                 template = "package provider\npub fn queue(%s) -> i64 { %sreturn cb() }\n"
-                producer.write_text(template % (before, ""), encoding="utf8")
+                producer.write_text(template % (before, ""), encoding="utf-8")
                 cold = build()
                 self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
                 warm = build()
                 self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
                 metrics = json.loads(warm.stdout.splitlines()[-1])
                 self.assertTrue(metrics["noop_fastpath"] or metrics["frontend_whole_hits"] > 0, metrics)
-                producer.write_text(template % (after, prefix), encoding="utf8")
+                producer.write_text(template % (after, prefix), encoding="utf-8")
                 for result in (build(), build(KEEL_NO_CACHE="1")):
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertRegex(result.stderr, r"main\.kova:\d+:\d+: error\[" + code + r"\]")

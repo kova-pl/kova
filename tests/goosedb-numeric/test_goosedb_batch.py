@@ -50,7 +50,7 @@ def oracle(selection, nulls):
 def trace_kernel():
     # Instrument only a temporary copy. Keep the original predicate and hit
     # counter, emit nulls too, and stop after the first signed comparison.
-    source = KERNEL.read_text(encoding="utf8")
+    source = KERNEL.read_text(encoding="utf-8")
     branch = """if row_selected(selection, i) && row_not_null(nulls, i) {
             if kgt_i64(values[i], bound) { hits += 1 }
         }"""
@@ -71,7 +71,7 @@ def trace_kernel():
 
 def execute(command, env):
     result = subprocess.run(command, env=env, cwd=ROOT, capture_output=True,
-                            text=True, timeout=120)
+                            text=True, timeout=120, encoding="utf-8")
     if result.returncode:
         raise RuntimeError(f"{command}: {result.returncode}\n{result.stdout}{result.stderr}")
     return result.stdout
@@ -108,7 +108,7 @@ def measure(binary, name, env, temp, expected_result):
 
 class BatchReplay(unittest.TestCase):
     def test_replay(self):
-        self.assertIsNone(re.search(r"\blossy_to\b", BATCH.read_text(encoding="utf8")))
+        self.assertIsNone(re.search(r"\blossy_to\b", BATCH.read_text(encoding="utf-8")))
         compiler = _compiler()
         env = _env()
         env.pop("KOV2043_TRACE", None)
@@ -124,7 +124,7 @@ class BatchReplay(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="kov2043-") as directory:
             temp = Path(directory)
             probe = temp / "reference.kova"
-            probe.write_text(trace_kernel(), encoding="utf8")
+            probe.write_text(trace_kernel(), encoding="utf-8")
             # Run boundary assertions with optimizations off as well.
             execute([compiler, "run", BATCH, "--opt=0"], env)
             for source in (KERNEL, BATCH, probe):

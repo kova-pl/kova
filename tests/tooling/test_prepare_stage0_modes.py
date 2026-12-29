@@ -91,13 +91,13 @@ class BootstrapSourceModesTest(unittest.TestCase):
                             prepare["strip_stage0_lang_annotations"](source)))
                     self.assertEqual(path.read_text(encoding="utf-8"), expected, str(path))
             for name in ("std/bytes/bytes.kova", "std/collections/vec.kova"):
-                self.assertIn("Drop for", (native / name).read_text())
-                self.assertNotIn("Drop for", (seed / name).read_text())
+                self.assertIn("Drop for", (native / name).read_text(encoding="utf-8"))
+                self.assertNotIn("Drop for", (seed / name).read_text(encoding="utf-8"))
             with zipfile.ZipFile(ROOT / "cmake/stage0_std.zip") as archive:
                 legacy_vec = archive.read("std/collections/vec.kova").decode()
-            self.assertNotEqual(legacy_vec, (native / "std/collections/vec.kova").read_text())
+            self.assertNotEqual(legacy_vec, (native / "std/collections/vec.kova").read_text(encoding="utf-8"))
             lowered_vec = prepare["seed_std_source"](legacy_vec)
-            self.assertEqual(lowered_vec, (seed / "std/collections/vec.kova").read_text())
+            self.assertEqual(lowered_vec, (seed / "std/collections/vec.kova").read_text(encoding="utf-8"))
 
             for directory in ("compiler", "runtime"):
                 for path in (native / directory).rglob("*"):
@@ -112,29 +112,29 @@ class BootstrapSourceModesTest(unittest.TestCase):
                         self.assertEqual(path.read_text(encoding="utf-8"), expected, str(path))
             for name in ("build_fetch", "driver_doc_runner", "host_project_native_ownership"):
                 path = Path("compiler") / (name + ".kova")
-                self.assertIn(".timeout(Duration.from_ms(", (native / path).read_text())
-                self.assertIn(".timeout_ms(", (seed / path).read_text())
-                self.assertNotIn("import std.time.{Duration}", (seed / path).read_text())
-            self.assertIn("defer lines.destroy()", (seed / "compiler/driver_doc_render.kova").read_text())
-            self.assertIn("defer lines.drop()", (native / "compiler/driver_doc_render.kova").read_text())
-            obs_server = (seed / "compiler/obs_server.kova").read_text()
+                self.assertIn(".timeout(Duration.from_ms(", (native / path).read_text(encoding="utf-8"))
+                self.assertIn(".timeout_ms(", (seed / path).read_text(encoding="utf-8"))
+                self.assertNotIn("import std.time.{Duration}", (seed / path).read_text(encoding="utf-8"))
+            self.assertIn("defer lines.destroy()", (seed / "compiler/driver_doc_render.kova").read_text(encoding="utf-8"))
+            self.assertIn("defer lines.drop()", (native / "compiler/driver_doc_render.kova").read_text(encoding="utf-8"))
+            obs_server = (seed / "compiler/obs_server.kova").read_text(encoding="utf-8")
             self.assertIn("payload: Bytes.create() catch { return None }", obs_server)
             self.assertNotIn("Bytes.new()", obs_server)
-            client = (seed / "compiler/obs_client.kova").read_text()
+            client = (seed / "compiler/obs_client.kova").read_text(encoding="utf-8")
             self.assertIn("fn obs_read_le(bytes: Bytes", client)
             self.assertIn("for obs_index_shard in 0..e.shards.len()", client)
             self.assertIn("let shard = e.shards.index_get(obs_index_shard)", client)
             self.assertIn("for i in 0..shards {", client)
             self.assertIn("args.slice_owned(0, 80)", client)
             self.assertNotIn(".as_slice()", client)
-            cli = (seed / "compiler/host_obs_cli.kova").read_text()
+            cli = (seed / "compiler/host_obs_cli.kova").read_text(encoding="utf-8")
             self.assertIn("obs_json_redact(text, false, paths[0..0])", cli)
             self.assertIn("import std.sys.workspace.{manifest_cpu}",
-                          (seed / "compiler/compile_session.kova").read_text())
+                          (seed / "compiler/compile_session.kova").read_text(encoding="utf-8"))
             self.assertIn("Bytes.owned_with_capacity(0) catch { unreachable() }",
-                          (seed / "compiler/kova_query_build.kova").read_text())
+                          (seed / "compiler/kova_query_build.kova").read_text(encoding="utf-8"))
             self.assertIn("Bytes.owned_with_capacity(0) catch { unreachable() }",
-                          (seed / "compiler/doc_tags.kova").read_text())
+                          (seed / "compiler/doc_tags.kova").read_text(encoding="utf-8"))
             self.assertIn("let mut wire = move input", cli)
             self.assertIn("(client.exchange)(move request)", client)
             self.assertIn("exchange(move wire)", cli)
@@ -145,18 +145,18 @@ class BootstrapSourceModesTest(unittest.TestCase):
                 ("obs_client", "exchange: mut fn"),
             ):
                 file = Path("compiler") / (module + ".kova")
-                self.assertIn(f"{sig}([]u8) -> Option[Bytes]", (native / file).read_text())
-                self.assertIn(f"{sig}(Bytes) -> Option[Bytes]", (seed / file).read_text())
-            mtls = (seed / "compiler/obs_mtls.kova").read_text()
+                self.assertIn(f"{sig}([]u8) -> Option[Bytes]", (native / file).read_text(encoding="utf-8"))
+                self.assertIn(f"{sig}(Bytes) -> Option[Bytes]", (seed / file).read_text(encoding="utf-8"))
+            mtls = (seed / "compiler/obs_mtls.kova").read_text(encoding="utf-8")
             self.assertIn("wire.reserve(length)", mtls)
             self.assertNotIn(".as_slice()", mtls)
             host = Path("compiler/opt/persistent_test_host.kova")
-            self.assertIn("let limit = ByteSize.b(", (native / host).read_text())
-            self.assertIn("let limit = TEST_HOST_MAX_FRAME", (seed / host).read_text())
+            self.assertIn("let limit = ByteSize.b(", (native / host).read_text(encoding="utf-8"))
+            self.assertIn("let limit = TEST_HOST_MAX_FRAME", (seed / host).read_text(encoding="utf-8"))
             wait_core = Path("runtime/sync/wait_core.kova")
-            self.assertIn("@repr(.c, align: 64)", (native / wait_core).read_text())
-            self.assertIn("@repr(.c)\n@align(64)", (seed / wait_core).read_text())
-            self.assertNotIn("@repr(.c, align: 64)", (seed / wait_core).read_text())
+            self.assertIn("@repr(.c, align: 64)", (native / wait_core).read_text(encoding="utf-8"))
+            self.assertIn("@repr(.c)\n@align(64)", (seed / wait_core).read_text(encoding="utf-8"))
+            self.assertNotIn("@repr(.c, align: 64)", (seed / wait_core).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

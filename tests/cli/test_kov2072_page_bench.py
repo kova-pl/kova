@@ -14,7 +14,7 @@ SIZE = 16384
 def check_ir(compiler):
     ir = subprocess.run([compiler, "check", ROOT / "std/io/write_buf.kova",
                          "--emit-llvm", "--opt=2"], check=True, stdout=subprocess.PIPE,
-                        text=True, timeout=120).stdout
+                        text=True, timeout=120, encoding="utf-8").stdout
     body = re.search(r"^define [^\n]*WriteBuf\.fill_pinned\(.*?^}", ir, re.M | re.S)
     assert body, "missing optimized read adapter"
     # The false edge must go straight to the read block. The true edge
@@ -54,7 +54,7 @@ def main():
         page.write_bytes(b"KV\x01\x06\x11\x00" + bytes(SIZE - 7) + b"\x11")
         with page.open("rb") as data:
             result = subprocess.run([exe], stdin=data, text=True, check=True,
-                                    stdout=subprocess.PIPE, timeout=60)
+                                    stdout=subprocess.PIPE, timeout=60, encoding="utf-8")
     values = [int(n) / 64 for n in result.stdout.splitlines()]
     assert len(values) == 24 and min(values) > 0, values
     for mode, zero in (("prezero", 1), ("direct", 0)):

@@ -48,7 +48,7 @@ class VecBounds(unittest.TestCase):
             env["KOVA_NO_CACHE"] = "1"
         return subprocess.run([KOVA, mode, path], cwd=path.parent, env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              text=True, timeout=270)
+                              text=True, timeout=270, encoding="utf-8")
 
     def reject(self, source, diagnostic, cached=False):
         with tempfile.TemporaryDirectory(prefix="kov2140-") as tmp:

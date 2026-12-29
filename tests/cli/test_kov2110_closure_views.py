@@ -27,16 +27,16 @@ class ClosureViews(unittest.TestCase):
             root = Path(directory)
             folder = root
             if library:
-                (root / "mod.kova").write_text('Mod { name: "callbacks", paths: ["src"] }\n')
+                (root / "mod.kova").write_text('Mod { name: "callbacks", paths: ["src"] }\n', encoding="utf-8")
                 folder = root / "src"
                 (folder / "adapter").mkdir(parents=True)
-                (folder / "adapter/adapter.kova").write_text(library)
+                (folder / "adapter/adapter.kova").write_text(library, encoding="utf-8")
             path = folder / "main.kova"
-            path.write_text(source + "\nfn main() {}\n")
+            path.write_text(source + "\nfn main() {}\n", encoding="utf-8")
             result = subprocess.run(
                 [BIN, "check", path], cwd=root, capture_output=True, text=True,
                 timeout=180, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
-                                      KOVA_STD_DIR=str(ROOT / "std")))
+                                      KOVA_STD_DIR=str(ROOT / "std")), encoding="utf-8")
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, int(bool(expected)), output)
             for part in expected:

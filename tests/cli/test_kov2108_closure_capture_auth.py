@@ -32,13 +32,13 @@ class ClosureAuthorization(unittest.TestCase):
             root = Path(directory)
             if module:
                 (root / "snapshot").mkdir()
-                (root / "snapshot/snapshot.kova").write_text(module, encoding="utf8")
+                (root / "snapshot/snapshot.kova").write_text(module, encoding="utf-8")
             src = root / "main.kova"
-            src.write_text(source, encoding="utf8")
+            src.write_text(source, encoding="utf-8")
             return subprocess.run(
                 [COMPILER, *args, src], cwd=root, text=True, capture_output=True,
                 timeout=240, env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT),
-                                      KOVA_STD_DIR=str(ROOT / "std")))
+                                      KOVA_STD_DIR=str(ROOT / "std")), encoding="utf-8")
 
     def check(self, source, *flags):
         result = self.invoke(source, "check", "--format=json", *flags)

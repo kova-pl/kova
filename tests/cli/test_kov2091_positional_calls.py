@@ -35,7 +35,7 @@ class PositionalCalls(unittest.TestCase):
             proc = subprocess.run(
                 [str(KOVA), "check", str(main), "--format=json"], cwd=root,
                 env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
-                         KOVA_NO_CACHE="1"), capture_output=True, text=True, timeout=90)
+                         KOVA_NO_CACHE="1"), capture_output=True, text=True, timeout=90, encoding="utf-8")
             output = proc.stdout + proc.stderr
             if code is None:
                 self.assertEqual(proc.returncode, 0, output)
@@ -54,7 +54,7 @@ class PositionalCalls(unittest.TestCase):
             proc = subprocess.run(
                 [str(KOVA), "run", str(main)], cwd=tmp, capture_output=True, text=True, timeout=180,
                 env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"),
-                         KOVA_NO_CACHE="1"))
+                         KOVA_NO_CACHE="1"), encoding="utf-8")
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_large_copy_snapshot(self):

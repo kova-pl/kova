@@ -12,7 +12,7 @@ FIXTURES = Path(__file__).with_name('fixtures') / 'std_api_manifest.json'
 def source_index():
     public, private, exports = set(), set(), {}
     for path in (ROOT / 'std').rglob('*.kova'):
-        source = path.read_text(encoding='utf-8-sig')
+        source = path.read_text(encoding="utf-8").removeprefix("\ufeff")
         package = re.search(r'^package\s+([\w.]+)', source, re.M)
         if not package:
             continue
@@ -91,7 +91,7 @@ class ManifestTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.index = source_index()
-        cls.data = json.loads(MANIFEST.read_text(encoding='utf-8'))
+        cls.data = json.loads(MANIFEST.read_text(encoding="utf-8"))
 
     def test_manifest(self):
         validate(self.data, self.index)
@@ -118,7 +118,7 @@ class ManifestTest(unittest.TestCase):
                 self.assertIn('std.iter.generic.into_iter', route['experts'])
 
     def test_fixtures(self):
-        for fixture in json.loads(FIXTURES.read_text(encoding='utf-8')):
+        for fixture in json.loads(FIXTURES.read_text(encoding="utf-8")):
             with self.subTest(case=fixture['case']):
                 entries = [dict({'intent': 'example', 'target': 'example', 'ownership': 'owned'}, **entry)
                            for entry in fixture['entries']]

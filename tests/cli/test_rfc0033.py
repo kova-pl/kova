@@ -436,7 +436,7 @@ fn main() -> i64 { return Subject { field: 1 }.number() }
             for result in (7, 7, 9):
                 path.write_text(source.replace("return 7", f"return {result}"), encoding="utf-8", newline="\n")
                 run = subprocess.run([os.environ["KOVA_BIN"], "run", str(path)], cwd=tmp,
-                                     capture_output=True, text=True, timeout=120)
+                                     capture_output=True, text=True, timeout=120, encoding="utf-8")
                 self.assertEqual(run.returncode, result, run.stdout + run.stderr)
 
 

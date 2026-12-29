@@ -19,7 +19,7 @@ class AssocCase(unittest.TestCase):
         self.cache = self.project / 'cache'
         self.cache.mkdir()
         stub = self.project / 'z3'
-        stub.write_text('#!/bin/sh\necho invoked >> "$SOLVER_LOG"\nexit 99\n')
+        stub.write_text('#!/bin/sh\necho invoked >> "$SOLVER_LOG"\nexit 99\n', encoding="utf-8")
         stub.chmod(0o755)
         self.log = self.project / 'solver.log'
         paths = [p for p in os.get_exec_path() if p and not (Path(p) / 'z3').exists()]
@@ -34,7 +34,7 @@ class AssocCase(unittest.TestCase):
             path = FIXTURES / path
         result = subprocess.run(
             [self.binary, command, str(path), *flags], cwd=self.project, env=self.env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding='utf-8', timeout=90,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=90,
         )
         self.assertFalse(self.log.exists(), 'attempted to invoke Z3')
         self.assertEqual(result.returncode, expected, result.stdout)
@@ -42,7 +42,7 @@ class AssocCase(unittest.TestCase):
 
     def check(self, source, error=None):
         main = self.project / 'main.kova'
-        main.write_text(source)
+        main.write_text(source, encoding="utf-8")
         output = self.invoke('check', main, int(error is not None))
         if error:
             self.assertIn(f'[{error}]', output)

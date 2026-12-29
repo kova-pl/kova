@@ -73,7 +73,7 @@ def _changed_files(commit: str) -> list[str] | None:
         cwd=ROOT,
         capture_output=True,
         text=True,
-        check=False,
+        check=False, encoding="utf-8",
     )
     if merge_base.returncode != 0:
         return None
@@ -87,7 +87,7 @@ def _changed_files(commit: str) -> list[str] | None:
             ["git", "diff", "--name-only", f"{range_start}..{commit}"],
             cwd=ROOT,
             text=True,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.PIPE, encoding="utf-8",
         )
     except subprocess.CalledProcessError:
         return None
@@ -104,7 +104,7 @@ class ObjectCopyOwnership(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
-            timeout=300,
+            timeout=300, encoding="utf-8",
         )
         cls.report = json.loads((PACKAGE / "report.json").read_text(encoding="utf-8"))
 

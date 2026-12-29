@@ -10,10 +10,10 @@ HERE = Path(__file__).resolve().parent
 
 def check(path, command="check", code=None, detail=""):
     result = subprocess.run([EXE, command, path], timeout=300, text=True,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
     if code:
         assert result.returncode == 1 and code in result.stdout and detail in result.stdout, (
-            path.read_text(), result.stdout)
+            path.read_text(encoding="utf-8"), result.stdout)
     else:
         assert result.returncode == 0, result.stdout
 
@@ -21,7 +21,7 @@ def check(path, command="check", code=None, detail=""):
 def reject(source, code="E0210", detail=""):
     with TemporaryDirectory() as folder:
         path = Path(folder) / "main.kova"
-        path.write_text("package main\n" + source + "\n")
+        path.write_text("package main\n" + source + "\n", encoding="utf-8")
         check(path, code=code, detail=detail)
 
 
@@ -81,7 +81,7 @@ fn derive_eq[T](a: T, b: T) -> bool { return false }
 @derive(Eq)
 struct Local { value: i64 }
 fn main() { let x = Local { value: 1 }; assert(!x.eq(x)) }
-""")
+""", encoding="utf-8")
     check(path, "run")
     path.write_text("""package main
 struct Ordering {}
@@ -89,14 +89,14 @@ trait Hasher {}
 @derive(PartialEq, Eq, PartialOrd, Ord, Hash)
 struct Local { value: i64 }
 fn main() { let x = Local { value: 1 }; assert(x.cmp(x).is_eq()) }
-""")
+""", encoding="utf-8")
     check(path, "run")
 
 
 def accept(source):
     with TemporaryDirectory() as folder:
         path = Path(folder) / "main.kova"
-        path.write_text("package main\n" + source + "\n")
+        path.write_text("package main\n" + source + "\n", encoding="utf-8")
         check(path)
 
 

@@ -109,7 +109,7 @@ class Protocol(unittest.TestCase):
             result = subprocess.run(
                 [BIN, "run", level, "--verify-llvm", "--sanitize=mem", src / (name + ".kova")],
                 cwd=root, capture_output=True, text=True, timeout=180,
-                env=dict(os.environ, KOVA_SOURCE_ROOT=str(root if name == "limit" else ROOT), KOVA_STD_DIR=str(std)))
+                env=dict(os.environ, KOVA_SOURCE_ROOT=str(root if name == "limit" else ROOT), KOVA_STD_DIR=str(std)), encoding="utf-8")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return result.stdout.splitlines()
 

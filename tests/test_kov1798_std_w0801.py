@@ -27,7 +27,7 @@ def check_json(source: Path, cache_dir: Path) -> list[dict]:
         cwd=ROOT,
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=120, encoding="utf-8",
     )
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     return json.loads(result.stdout)["targets"][0]["diagnostics"]

@@ -23,7 +23,7 @@ def _run_kova(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=60, encoding="utf-8",
     )
 
 

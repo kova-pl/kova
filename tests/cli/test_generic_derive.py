@@ -21,7 +21,7 @@ class GenericDeriveTests(unittest.TestCase):
         compiler = Path((env or os.environ)["KOVA_BIN"]).resolve()
         return subprocess.run(
             [compiler, *command, source], cwd=source.parent, env=env,
-            capture_output=True, text=True, timeout=90,
+            capture_output=True, text=True, timeout=90, encoding="utf-8",
         )
 
     def test_concrete_instances_run(self):

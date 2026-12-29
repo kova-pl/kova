@@ -16,12 +16,12 @@ fn main() { assert(probe(Token { value: 1 })) }
 
 class Packages(AssocCase):
     def test_diamond_and_order(self):
-        (self.project / 'provider.kova').write_text(PROVIDER)
+        (self.project / 'provider.kova').write_text(PROVIDER, encoding="utf-8")
         for branch in ('left', 'right'):
             (self.project / f'{branch}.kova').write_text(f"""package {branch}
 import provider.{{Token}}
 pub fn {branch}_token() -> Token {{ return Token {{ value: 1 }} }}
-""")
+""", encoding="utf-8")
         errors = []
         for a, b in [('left', 'right'), ('right', 'left')]:
             source = f"""import {a}
@@ -42,8 +42,8 @@ fn main() {{
         (self.project / 'blanket.kova').write_text("""package blanket
 pub trait Source { type Element }
 impl[T] Source for T { type Element = i64 }
-""")
-        (self.project / 'other.kova').write_text('package other\npub trait Source { type Element }\n')
+""", encoding="utf-8")
+        (self.project / 'other.kova').write_text('package other\npub trait Source { type Element }\n', encoding="utf-8")
         errors = []
         for a, b in [('other', 'blanket'), ('blanket', 'other')]:
             source = f"""import {a}
@@ -60,20 +60,20 @@ fn main() {{}}
         self.env.update(KOVA_ZERO_KIR='1', KOVA_ZERO_KIR_TRACE='1')
         self.env.pop('KOVA_NO_CACHE', None)
         provider = self.project / 'provider.kova'
-        provider.write_text(PROVIDER)
+        provider.write_text(PROVIDER, encoding="utf-8")
         main = self.project / 'main.kova'
-        main.write_text(MAIN.replace('probe(', 'probe[i64, Token]('))
+        main.write_text(MAIN.replace('probe(', 'probe[i64, Token]('), encoding="utf-8")
         out = self.project / 'app'
         self.invoke('build', main, 0, '-o', str(out))
         sidecar, = self.cache.rglob('provider-*.exports')
         data = sidecar.read_bytes()
         self.assertEqual(data[:6], b'KQEX\x09\x00')
         self.assertIn(b'Element=i64', data)
-        main.write_text(MAIN)
+        main.write_text(MAIN, encoding="utf-8")
         warm = self.invoke('build', main, 0, '-o', str(out))
         self.assertRegex(warm, r'green=[1-9]')
-        main.write_text(MAIN.replace('probe(', 'probe[i64, Token]('))
-        provider.write_text(PROVIDER.replace('Element = i64', 'Element = bool'))
+        main.write_text(MAIN.replace('probe(', 'probe[i64, Token]('), encoding="utf-8")
+        provider.write_text(PROVIDER.replace('Element = i64', 'Element = bool'), encoding="utf-8")
         error = self.invoke('build', main, 1, '-o', str(out))
         self.assertIn('E0202', error)
         self.assertIn('Element = bool', error)
@@ -81,11 +81,11 @@ fn main() {{}}
     def test_import_private_associated_bound(self):
         provider = self.project / 'provider.kova'
         private = PROVIDER.replace('pub trait Source', 'trait Source')
-        provider.write_text(private)
+        provider.write_text(private, encoding="utf-8")
         consumer = """import provider.{Token, probe}
 fn main() { let token = Token { value: 1 } }
 """
         self.check(consumer)
         self.check(consumer.replace('fn main', 'trait Source { type Other }\nfn main'))
-        provider.write_text(private.replace('Element = X', 'Unknown = X'))
+        provider.write_text(private.replace('Element = X', 'Unknown = X'), encoding="utf-8")
         self.check(consumer, 'E0883')

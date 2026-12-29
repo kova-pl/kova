@@ -304,7 +304,7 @@ def run_herd7_live(executable):
                 [executable, str(HERE / case["file"])],
                 capture_output=True,
                 text=True,
-                cwd=td,
+                cwd=td, encoding="utf-8",
             )
         if result.returncode != 0:
             raise AssertionError("%s failed: %s" % (case["name"], result.stderr.strip()))
