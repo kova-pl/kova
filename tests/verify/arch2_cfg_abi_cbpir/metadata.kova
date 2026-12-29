@@ -3,7 +3,7 @@ package arch2_metadata
 import stage1.pir.cbpir_format.{
     CBPIR_PLACE_ROOT_DROP, CBPIR_CLEANUP_WORDS, CBPIR_CONST_BOOL, CBPIR_OP_CONST, CBPIR_BIND_INIT, CBPIR_BIND_WRITE,
     CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_DEREF, CBPIR_OP_LET, CBPIR_OP_SET,
-    CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CBPIR_OP_IF_EXPR,
+    CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CBPIR_OP_IF_EXPR, CBPIR_OP_COPY, CBPIR_OP_NOT,
     CBPIR_NONE, CBPIR_TY_BOOL, CBPIR_OP_VAR, CBPIR_BIND_GUARD, CBPIR_BIND_MOVE,
     CBPIR_BLKF_ENTRY, CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_NOP, CBPIR_IF_AUX_A,
     CbpirCleanupBinding, CbpirInternPool, CbpirInst, CbpirType, CbpirFuncDecl,
@@ -258,6 +258,15 @@ fn test_contradictions() -> Result[void, String] {
 
 @test("each read of a structured guard must carry the same identity")
 fn test_missing_guard() -> Result[void, String] {
+    return check_double_drop(false)
+}
+
+@test("copying the second guard read preserves the double drop")
+fn test_copied_guard() -> Result[void, String] {
+    return check_double_drop(true)
+}
+
+fn check_double_drop(copy_second: bool) -> Result[void, String] {
     let mut pool = CbpirInternPool.create()?
     defer pool.destroy()
     let name = pool.intern_sym("twice")?
@@ -267,16 +276,17 @@ fn test_missing_guard() -> Result[void, String] {
     let rows = DomainVec[CbpirCleanupBinding].new()
     defer rows.drop()
     let start = builtin.lossy_to[u32](pool.extra_u32.len())
-    for _ in 0..2 {
+    for i in 0..2 {
         let read = emit(pool, CBPIR_OP_VAR, guard, 0)
         rows.push(CbpirCleanupBinding {
             inst: read, role: CBPIR_BIND_GUARD, destination: guard, root: root,
             owner: 17, kind: 1, path_start: 0, path_len: 0
         })
-        let _ = pool.push_extra(read + 1)?
+        let condition = if copy_second && i == 1 { emit(pool, CBPIR_OP_COPY, read, 0) } else { read }
+        let _ = pool.push_extra(condition + 1)?
         pool.insts.push(CbpirInst {
             opcode: CBPIR_OP_BRANCH, flags: CBPIR_IF_AUX_A, result_id: CBPIR_NONE, type_id: CBPIR_NONE,
-            op0: read, op1: 1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE
+            op0: condition, op1: 1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE
         })
     }
     pool.blocks.push(CbpirBlock {
@@ -303,6 +313,14 @@ fn test_missing_guard() -> Result[void, String] {
     let cleanup = cleanup_verify(blob)
     defer cleanup.destroy()
     assert_eq(cleanup.error_code, CLEANUP_ERR_DOUBLE_DROP)
+    if copy_second {
+        // A boolean operation that changes the condition cannot stand in for a guard.
+        let at = builtin.to[i64](rows.index_get(1).inst) + 1
+        let mut changed = pool.insts.index_get(at)
+        changed.opcode = CBPIR_OP_NOT
+        pool.insts.index_set(at, changed)
+        return verify_rows(pool, name, false)
+    }
     // Omit either read. Both verifiers must reject before order analysis.
     pool.extra_u32.index_set(builtin.to[i64](handle), 1)
     verify_rows(pool, name, false)?

@@ -5,9 +5,10 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.pir.cbpir_format.{
     CbpirPod, CbpirCleanupBinding, cbpir_cleanup_count, cbpir_cleanup_row, cbpir_cleanup_lookup,
     cbpir_read_inst, cbpir_read_block, cbpir_read_extra_u32, cbpir_read_section_dir,
-    cbpir_read_const, cbpir_read_type, CBPIR_CONST_BOOL, CBPIR_TY_BOOL, CBPIR_OP_CONST,
+    cbpir_read_const, cbpir_read_type, cbpir_read_sym_str, CBPIR_CONST_BOOL, CBPIR_TY_BOOL, CBPIR_OP_CONST,
     CBPIR_PLACE_ROOT_DROP, CBPIR_BIND_INIT, CBPIR_BIND_MOVE, CBPIR_BIND_GUARD, CBPIR_BIND_WRITE,
     CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_VAR, CBPIR_OP_DEREF,
+    CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, CBPIR_OP_NE, CBPIR_OP_NOT, CBPIR_TY_RES, CBPIR_TY_U64, CBPIR_TY_PTR_MUT,
     CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_PARAM, CBPIR_OP_VOID_VAL, CBPIR_OP_FN_ADDR,
     CBPIR_OP_COPY, CBPIR_OP_LOAD, CBPIR_OP_EXTRACT, CBPIR_OP_CAST, CBPIR_OP_ADDRESS_OF,
     CBPIR_OP_NEG, CBPIR_OP_BITCAST, CBPIR_OP_WIDEN, CBPIR_OP_WRAP, CBPIR_OP_INTOP,
@@ -222,9 +223,37 @@ fn cbpir_same_guard(blob: DomainBytes, a: CbpirCleanupBinding, b: CbpirCleanupBi
     return Ok(true)
 }
 
+// Erased closure cleanup also marks its runtime predicates as drop edges.
+// These test a pointer/header against zero or the tag of a failed spawn,
+// neither of which reads a mutable boolean drop flag.
+fn cbpir_env_predicate(blob: DomainBytes, insts: DomainVec[CbpirInst], test: CbpirInst) -> Result[bool, String] {
+    if test.opcode != CBPIR_OP_NE && test.opcode != CBPIR_OP_NOT { return Ok(false) }
+    if builtin.to[i64](test.op0) >= insts.len() { return Ok(false) }
+    let flag = cbpir_read_type(blob, test.type_id)?
+    if flag.kind != CBPIR_TY_BOOL { return Ok(false) }
+    let lhs = insts.index_get(builtin.to[i64](test.op0))
+    if builtin.to[i64](lhs.op0) >= insts.len() { return Ok(false) }
+    if test.opcode == CBPIR_OP_NOT {
+        if lhs.opcode != CBPIR_OP_EXTRACT || lhs.op1 != 0 || lhs.type_id != test.type_id { return Ok(false) }
+        let result = insts.index_get(builtin.to[i64](lhs.op0))
+        let ty = cbpir_read_type(blob, result.type_id)?
+        return Ok(result.opcode == CBPIR_OP_VAR && ty.kind == CBPIR_TY_RES)
+    }
+    if (lhs.opcode != CBPIR_OP_CAST && lhs.opcode != CBPIR_OP_DEREF) ||
+       builtin.to[i64](test.op1) >= insts.len() { return Ok(false) }
+    let rhs = insts.index_get(builtin.to[i64](test.op1))
+    if rhs.opcode != CBPIR_OP_CONST || rhs.type_id != lhs.type_id { return Ok(false) }
+    let env = insts.index_get(builtin.to[i64](lhs.op0))
+    let ptr = cbpir_read_type(blob, env.type_id)?
+    if ptr.kind != CBPIR_TY_PTR_MUT || ptr.first != lhs.type_id { return Ok(false) }
+    let ty = cbpir_read_type(blob, lhs.type_id)?
+    let zero = cbpir_read_const(blob, rhs.op0)?
+    return Ok(ty.kind == CBPIR_TY_U64 && zero.bits_or_off == 0)
+}
+
 pub fn cbpir_verify_cleanup(blob: DomainBytes, pod: CbpirPod) -> Result[void, String] {
     let count = cbpir_cleanup_count(blob, pod.reserved)?
-    if count == 0 { return Ok(void) }
+    if pod.reserved == 0 { return Ok(void) }
     let sym_dir = cbpir_read_section_dir(blob, 1)?
     let ext_dir = cbpir_read_section_dir(blob, 10)?
     let symbols = builtin.bitcast[i64](sym_dir.count)
@@ -316,6 +345,37 @@ pub fn cbpir_verify_cleanup(blob: DomainBytes, pod: CbpirPod) -> Result[void, St
     // interpret an unbound read of the same symbol as PLACE_TEMP.
     for i in 0..insts.len() {
         let ins = insts.index_get(i)
+        if ins.opcode == CBPIR_OP_BRANCH && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            // A structured drop must test a verified guard, even if no other
+            // occurrence of the symbol appears in the metadata.
+            let mut id = ins.op0
+            if id >= pod.insts_len { return Err("cbpir_verify: invalid drop condition") }
+            let mut read = insts.index_get(builtin.to[i64](id))
+            if cbpir_env_predicate(blob, insts, read)? { continue }
+            while read.opcode == CBPIR_OP_COPY {
+                if read.op0 >= id { return Err("cbpir_verify: invalid guard copy") }
+                let src = insts.index_get(builtin.to[i64](read.op0))
+                if src.type_id != read.type_id { return Err("cbpir_verify: guard copy changes type") }
+                id = read.op0
+                read = src
+            }
+            if read.opcode != CBPIR_OP_VAR { return Err("cbpir_verify: invalid drop guard") }
+            let binding = bindings.get(read.op0) ?? { return Err("cbpir_verify: unverified drop guard") }
+            // Staged operands have no HIR owner. Their identity is the
+            // temporary symbol initialized by a verified boolean LET.
+            // Owner-backed flags require a row on every VAR below.
+            if binding.kind == 3 {
+                let init = insts.index_get(builtin.to[i64](binding.inst))
+                if init.opcode != CBPIR_OP_LET || binding.inst >= id || init.op2 != read.type_id ||
+                   cbpir_read_sym_str(blob, read.op0)? == "" {
+                    return Err("cbpir_verify: invalid temporary drop guard")
+                }
+                let _ = cbpir_guard_bit(blob, insts, init.op1, binding.inst)?
+                if insts.index_get(builtin.to[i64](init.op1)).type_id != read.type_id {
+                    return Err("cbpir_verify: temporary guard type mismatch")
+                }
+            }
+        }
         if ins.opcode != CBPIR_OP_VAR { continue }
         if let Some(binding) = bindings.get(ins.op0) {
             if binding.kind != 3 && cbpir_cleanup_lookup(blob, pod.reserved, builtin.lossy_to[u32](i)).is_none() {
