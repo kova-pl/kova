@@ -1,0 +1,318 @@
+//! FV-Next shared evidence schema. Keep this module independent of compiler passes.
+package stage1.verify.proof_api
+
+import std.collections.{HashMap, Vec}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_len}
+
+pub const PROOF_SCHEMA: String = "kova.proof.v1"
+
+pub enum Verdict { Proved, Counterexample, Timeout, Unknown, Unsupported, Error }
+pub enum ProofKind { Exact, Inductive, Bounded }
+pub enum Coverage { Complete, Partial }
+pub enum TrustMode { ModeA, TrustedPremise, ImportedUnvalidated }
+pub enum FactKind { InBounds, NoOverflow, NonZeroDiv, IsSome, NonNull }
+
+// V1 hashes domain-separated, byte-length-prefixed fields. Lists retain order.
+// Producers supply canonical types, expressions and stable resolved IDs.
+fn key_field(value: String) -> String {
+    return fmt_i64(byte_len(value)) + ":" + value
+}
+
+fn key_list(values: Vec[String]) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    for value in values.as_slice() { out.append(key_field(value)) }
+    return key_field(out.finish())
+}
+
+pub struct ProofInputV1 {
+    pub package_identity: String,
+    pub function_id: String,
+    pub function_name: String,
+    pub concrete_type_args: Vec[String],
+    pub body_digest: String,
+    pub contract_digest: String,
+    pub measure_digest: String,
+    pub dependency_digest: String,
+    pub frame_digest: String,
+    pub target_id: String,
+    pub target_config: String,
+}
+
+pub struct FunctionKey {
+    digest: String,
+    target_id: String,
+    dep_digest: String,
+}
+
+impl FunctionKey {
+    pub fn new(input: ProofInputV1) -> FunctionKey {
+        let digest = blake3_hex(PROOF_SCHEMA + "/function" +
+            key_field(input.package_identity) + key_field(input.function_id) + key_field(input.function_name) +
+            key_list(input.concrete_type_args) + key_field(input.body_digest) + key_field(input.contract_digest) +
+            key_field(input.measure_digest) + key_field(input.dependency_digest) + key_field(input.frame_digest) +
+            key_field(input.target_id) + key_field(input.target_config))
+        return FunctionKey { digest: digest, target_id: input.target_id, dep_digest: input.dependency_digest }
+    }
+
+    pub fn format(self) -> String { return self.digest }
+}
+
+// Intervals and live ranges are half-open. Unknown provenance keeps coverage false.
+pub struct FrameFactsV1 {
+    pub place_identity: String,
+    pub projection: String,
+    pub interval_start: i64,
+    pub interval_end: i64,
+    pub generation: i64,
+    pub permission: String,
+    pub live_start: i64,
+    pub live_end: i64,
+    pub invalidators: Vec[String],
+    pub complete_coverage: bool = false,
+}
+
+fn predicate_name(kind: Option[FactKind]) -> String {
+    if let Some(k) = kind {
+        match k {
+            FactKind.InBounds => { return "in_bounds" },
+            FactKind.NoOverflow => { return "no_overflow" },
+            FactKind.NonZeroDiv => { return "nonzero_div" },
+            FactKind.IsSome => { return "is_some" },
+            FactKind.NonNull => { return "non_null" },
+        }
+    }
+    return ""
+}
+
+// One operation can have several independent predicates. None is a diagnostic
+// site with no optimization predicate. Source coordinates never identify a site.
+pub struct SiteKey {
+    pub function_key: FunctionKey,
+    pub operation_id: String,
+    pub operation_kind: String,
+    pub fact_kind: Option[FactKind],
+    pub operand_identity: String,
+    pub type_identity: String,
+    pub bit_width: i64,
+    pub signedness: bool,
+    pub control_flow_context: String,
+}
+
+impl SiteKey {
+    pub fn format(self) -> String {
+        let mut sign = "unsigned"
+        if self.signedness { sign = "signed" }
+        return blake3_hex(PROOF_SCHEMA + "/site" + key_field(self.function_key.format()) +
+            key_field(self.operation_id) + key_field(self.operation_kind) + key_field(predicate_name(self.fact_kind)) +
+            key_field(self.operand_identity) + key_field(self.type_identity) + key_field(fmt_i64(self.bit_width)) +
+            key_field(sign) + key_field(self.control_flow_context))
+    }
+}
+
+pub struct VcKey {
+    digest: String,
+    site_digest: String,
+}
+
+impl VcKey {
+    // Diagnostic IDs and execution budgets do not change the logical obligation.
+    pub fn new(site: SiteKey, obligation_kind: String, canonical_smt: String,
+               assumptions: Vec[String], theory_features: Vec[String],
+               encoding_version: String, solver_policy: String) -> VcKey {
+        let site_digest = site.format()
+        let digest = blake3_hex(PROOF_SCHEMA + "/vc" + key_field(site_digest) + key_field(obligation_kind) +
+            key_field(canonical_smt) + key_list(assumptions) + key_list(theory_features) +
+            key_field(encoding_version) + key_field(solver_policy))
+        return VcKey { digest: digest, site_digest: site_digest }
+    }
+
+    pub fn format(self) -> String { return self.digest }
+}
+
+pub struct VcDescriptorV1 {
+    pub vc_id: String,
+    pub vc_key: VcKey,
+    pub obligation_kind: String,
+    pub site_key: SiteKey,
+    pub canonical_smt: String,
+    pub assumptions: Vec[String],
+    pub theory_features: Vec[String],
+    pub encoding_version: String,
+    pub solver_policy: String,
+    pub deadline_ms: i64,
+}
+
+impl VcDescriptorV1 {
+    pub fn new(vc_id: String, site: SiteKey, obligation_kind: String, canonical_smt: String,
+               move assumptions: Vec[String], move theory_features: Vec[String],
+               encoding_version: String, solver_policy: String, deadline_ms: i64) -> VcDescriptorV1 {
+        let key = VcKey.new(site, obligation_kind, canonical_smt, assumptions, theory_features,
+            encoding_version, solver_policy)
+        return VcDescriptorV1 { vc_id: vc_id, vc_key: key, obligation_kind: obligation_kind,
+            site_key: site, canonical_smt: canonical_smt, assumptions: move assumptions,
+            theory_features: move theory_features, encoding_version: encoding_version,
+            solver_policy: solver_policy, deadline_ms: deadline_ms }
+    }
+}
+
+pub struct ProofOutcomeV1 {
+    pub vc_key: VcKey,
+    pub verdict: Verdict,
+    pub proof_kind: ProofKind,
+    pub coverage: Coverage,
+    pub trust_mode: TrustMode,
+    pub solver_id: String,
+    pub elapsed_ms: i64,
+    pub witness_summary: String,
+    pub dep_digest: String,
+}
+
+pub struct VerifiedFactV1 {
+    pub function_key: FunctionKey,
+    pub site_key: SiteKey,
+    pub fact_kind: FactKind,
+    pub operand_identity: String,
+    pub bit_width: i64,
+    pub signedness: bool,
+    pub proof_vc_key: VcKey,
+    pub entry_preconditions_applicable: bool,
+    pub target_id: String,
+    pub active: bool,
+    pub quarantined: bool,
+    pub revoked: bool,
+}
+
+impl VerifiedFactV1 {
+    pub fn from_vc(vc: VcDescriptorV1, applicable: bool) -> Option[VerifiedFactV1] {
+        let site = vc.site_key
+        let kind = site.fact_kind ?? { return None }
+        let key = VcKey.new(site, vc.obligation_kind, vc.canonical_smt, vc.assumptions,
+            vc.theory_features, vc.encoding_version, vc.solver_policy)
+        if key.format() != vc.vc_key.format() { return None }
+        return Some(VerifiedFactV1 { function_key: site.function_key, site_key: site,
+            fact_kind: kind, operand_identity: site.operand_identity, bit_width: site.bit_width,
+            signedness: site.signedness, proof_vc_key: key, entry_preconditions_applicable: applicable,
+            target_id: site.function_key.target_id, active: true, quarantined: false, revoked: false })
+    }
+}
+
+pub struct CoroCertificateV1 {
+    pub original_pod_digest: String,
+    pub emitted_pod_digests: Vec[String],
+    pub slot_mapping_count: i64,
+    pub cleanup_word_count: i64,
+    pub max_scratch_bytes: i64,
+    pub child_embedded_count: i64,
+    pub verified_independent_cfg: bool = false,
+}
+
+pub struct TranslationReceiptV1 {
+    pub input_digest: String,
+    pub output_digest: String,
+    pub target_abi: String,
+    pub checked_ops: i64,
+    pub uncovered_ops: i64,
+    pub consumed_fact_count: i64,
+    pub passed: bool = false,
+}
+
+pub struct EligibilityDecision {
+    pub eligible: bool,
+    pub reject_reason: String,
+}
+
+fn reject(reason: String) -> EligibilityDecision {
+    return EligibilityDecision { eligible: false, reject_reason: reason }
+}
+
+fn bound_to_site(fact: VerifiedFactV1, digest: String) -> bool {
+    let site = fact.site_key
+    let kind = site.fact_kind ?? { return false }
+    if site.operation_id == "" || site.operation_kind == "" || site.operand_identity == "" ||
+        site.type_identity == "" || site.bit_width <= 0 || site.control_flow_context == "" {
+        return false
+    }
+    return fact.function_key.format() == site.function_key.format() &&
+        fact.proof_vc_key.site_digest == digest &&
+        fact.fact_kind == kind && fact.operand_identity == site.operand_identity &&
+        fact.bit_width == site.bit_width && fact.signedness == site.signedness
+}
+
+// Use a current table entry and an independently reconstructed consumer site.
+// An outcome for a different obligation at the same operation cannot authorize it.
+pub fn check_evidence(fact: VerifiedFactV1, outcome: ProofOutcomeV1, expected_site: SiteKey,
+                      expected_target: String, deps_fresh: bool, premises_consistent: bool) -> EligibilityDecision {
+    if outcome.verdict != Verdict.Proved { return reject("not_proved") }
+    if outcome.proof_kind != ProofKind.Exact && outcome.proof_kind != ProofKind.Inductive {
+        return reject("inexact_proof")
+    }
+    if outcome.coverage != Coverage.Complete { return reject("incomplete_coverage") }
+    if outcome.trust_mode != TrustMode.ModeA { return reject("untrusted") }
+    if !premises_consistent { return reject("inconsistent_premises") }
+    if !deps_fresh || outcome.dep_digest == "" || outcome.dep_digest != expected_site.function_key.dep_digest {
+        return reject("stale_dependencies")
+    }
+    if !fact.entry_preconditions_applicable { return reject("inapplicable_entry") }
+    let digest = fact.site_key.format()
+    if !bound_to_site(fact, digest) || digest != expected_site.format() {
+        return reject("operation_mismatch")
+    }
+    if fact.proof_vc_key.format() != outcome.vc_key.format() { return reject("vc_mismatch") }
+    if expected_target == "" || fact.target_id != expected_target ||
+        expected_site.function_key.target_id != expected_target { return reject("target_mismatch") }
+    if !fact.active { return reject("inactive") }
+    if fact.quarantined { return reject("quarantined") }
+    if fact.revoked { return reject("revoked") }
+    return EligibilityDecision { eligible: true, reject_reason: "" }
+}
+
+// One entry per site and predicate per snapshot. Keep rejected entries visible
+// for diagnostics. Duplicate publication cannot undo a lifecycle decision.
+pub struct VerifiedFactTable {
+    entries: HashMap[String, VerifiedFactV1],
+}
+
+impl VerifiedFactTable {
+    pub fn new() -> VerifiedFactTable {
+        return VerifiedFactTable { entries: HashMap[String, VerifiedFactV1].new() }
+    }
+
+    pub fn insert(mut self, move fact: VerifiedFactV1) -> bool {
+        let key = fact.site_key.format()
+        if self.entries.contains(key) || !bound_to_site(fact, key) { return false }
+        let _ = self.entries.insert(key, move fact)
+        return true
+    }
+
+    // The single-element view borrows the table until the next mutation.
+    pub fn lookup(self, site: SiteKey) -> Option[[]VerifiedFactV1] {
+        return self.entries.get(site.format())
+    }
+
+    pub fn invalidate(mut self, site: SiteKey) -> bool {
+        if let Some(view) = self.entries.get_mut(site.format()) {
+            view[0].active = false
+            return true
+        }
+        return false
+    }
+
+    pub fn quarantine(mut self, site: SiteKey) -> bool {
+        if let Some(view) = self.entries.get_mut(site.format()) {
+            view[0].quarantined = true
+            return true
+        }
+        return false
+    }
+
+    pub fn revoke(mut self, site: SiteKey) -> bool {
+        if let Some(view) = self.entries.get_mut(site.format()) {
+            view[0].revoked = true
+            return true
+        }
+        return false
+    }
+}
