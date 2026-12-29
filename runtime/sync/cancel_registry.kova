@@ -35,6 +35,7 @@ extern "C" fn keel_task_exec_canceled(task: usize) -> bool
 extern "C" fn keel_task_interruptible_exec() -> usize
 extern "C" fn keel_exec_retain(task: usize)
 extern "C" fn keel_exec_release(task: usize)
+extern "C" fn calloc(count: usize, size: usize) -> usize
 extern "C" fn malloc(size: usize) -> usize
 extern "C" fn free(address: usize)
 extern "C" fn abort()
@@ -73,27 +74,92 @@ pub fn kova_cancel_is_set_locked(state: usize) -> bool {
     return false
 }
 
-fn kova_cancel_unlink_locked(head: *mut usize, sub: usize) {
+// Use four words of the legacy children[16] area for sibling links and
+// two list heads. Only branches with subscriptions are linked. Parents
+// outlive children, but the reverse is false: prune before detach returns.
+// List links point to the previous *slot*, so removing the head is O(1).
+fn lineage(state: usize) -> usize {
+    return state + builtin.size_of[KovaCancelHeader]() as usize
+}
+
+fn subscriptions(state: usize) -> usize {
+    return lineage(state) + builtin.size_of[KovaCancelLinks]() as usize
+}
+
+fn children(state: usize) -> usize {
+    return subscriptions(state) + builtin.size_of[usize]() as usize
+}
+
+fn slot(address: usize) -> *mut usize {
+    return unsafe { ptr.from_addr[*mut usize](address) }
+}
+
+fn parent_of(state: usize) -> usize {
+    let header = unsafe { *ptr.from_addr[*const KovaCancelHeader](state) }
+    return if header.flags.shielded { 0 } else { header.parent }
+}
+
+fn push_link(head: usize, entry: usize) {
     unsafe {
-        let entry = *kova_cancel_links(sub)
-        if entry.previous != 0 {
-            let previous = kova_cancel_links(entry.previous)
-            let mut links = *previous
-            links.next = entry.next
-            *previous = links
-        } else {
-            *head = entry.next
+        let next = *slot(head)
+        *kova_cancel_links(entry) = KovaCancelLinks { previous: head, next: next }
+        if next != 0 { *slot(next) = entry + builtin.size_of[usize]() as usize }
+        *slot(head) = entry
+    }
+}
+
+fn remove_link(entry: usize) {
+    unsafe {
+        let link = *kova_cancel_links(entry)
+        *slot(link.previous) = link.next
+        if link.next != 0 { *slot(link.next) = link.previous }
+        *kova_cancel_links(entry) = KovaCancelLinks { previous: 0, next: 0 }
+    }
+}
+
+fn link_branch(state: usize) {
+    let mut current = state
+    unsafe {
+        while (*kova_cancel_links(lineage(current))).previous == 0 {
+            let parent = parent_of(current)
+            if parent == 0 { break }
+            push_link(children(parent), lineage(current))
+            current = parent
         }
-        if entry.next != 0 {
-            let next = kova_cancel_links(entry.next)
-            let mut links = *next
-            links.previous = entry.previous
-            *next = links
+    }
+}
+
+fn prune_branch(state: usize) {
+    let mut current = state
+    unsafe {
+        while *slot(subscriptions(current)) == 0 && *slot(children(current)) == 0 {
+            if (*kova_cancel_links(lineage(current))).previous == 0 { break }
+            remove_link(lineage(current))
+            current = parent_of(current)
         }
-        let flags = kova_cancel_flags(sub)
-        let mut state = *flags
-        state.linked = false
-        *flags = state
+    }
+}
+
+// Sticky task cancellation is independent of the token tree. Only heap
+// subscriptions with a task have a second link after the fixed ABI prefix.
+// Embedded waits have task == 0 and keep their original size.
+const TASK_BUCKETS: usize = 1024
+
+fn task_bucket(table: usize, task: usize) -> usize {
+    let index = ((task >> 4) ^ (task >> 14)) % TASK_BUCKETS
+    return table + index * builtin.size_of[usize]() as usize
+}
+
+fn task_link(sub: usize) -> usize {
+    return sub + builtin.size_of[KovaCancelSubscription]() as usize
+}
+
+fn kova_cancel_unlink_locked(sub: usize) {
+    unsafe {
+        let subject = (*kova_cancel_payload(sub)).subject
+        if subject.task != 0 { remove_link(task_link(sub)) }
+        remove_link(sub)
+        prune_branch(subject.state)
     }
 }
 
@@ -112,16 +178,15 @@ pub fn kova_cancel_attach(sub: usize, state: usize, task: usize, notify: usize, 
         keel_os_mutex_lock(registry.gate)
         let canceled = kova_cancel_is_set_locked(state) || keel_task_exec_canceled(task)
         if !canceled {
-            let first = *registry.head
-            let links = kova_cancel_links(sub)
-            *links = KovaCancelLinks { previous: 0, next: first }
-            if first != 0 {
-                let prior = kova_cancel_links(first)
-                let mut prior_links = *prior
-                prior_links.previous = sub
-                *prior = prior_links
+            link_branch(state)
+            push_link(subscriptions(state), sub)
+            if task != 0 {
+                if *registry.head == 0 {
+                    *registry.head = calloc(TASK_BUCKETS, builtin.size_of[usize]() as usize)
+                    if *registry.head == 0 { abort() }
+                }
+                push_link(task_bucket(*registry.head, task), task_link(sub))
             }
-            *registry.head = sub
             let flags = kova_cancel_flags(sub)
             *flags = KovaCancelSubscriptionFlags { linked: true, firing: false }
         }
@@ -136,8 +201,16 @@ pub fn kova_cancel_detach(sub: usize) {
         let registry = *cancel_registry()
         keel_os_mutex_lock(registry.gate)
         let flags = kova_cancel_flags(sub)
-        if (*flags).linked { kova_cancel_unlink_locked(registry.head, sub) }
-        while (*flags).firing {
+        // A trigger may have published cancellation but still be notifying
+        // an earlier batch. Let it claim this subscription before retiring it.
+        if (*flags).linked {
+            let subject = (*kova_cancel_payload(sub)).subject
+            if !kova_cancel_is_set_locked(subject.state) && !keel_task_exec_canceled(subject.task) {
+                kova_cancel_unlink_locked(sub)
+                *flags = KovaCancelSubscriptionFlags { linked: false, firing: false }
+            }
+        }
+        while (*flags).linked || (*flags).firing {
             let _signaled = keel_os_cond_wait(registry.drained, registry.gate, 0)
         }
         keel_os_mutex_unlock(registry.gate)
@@ -158,12 +231,13 @@ pub fn kova_cancel_is_canceled(state: usize) -> bool {
 pub fn kova_cancel_subscribe(state: usize, notify: usize, arg: usize) -> usize {
     if state == 0 || notify == 0 { return 0 }
     unsafe {
-        let sub = malloc(builtin.size_of[KovaCancelSubscription]() as usize)
-        if sub == 0 { abort() }
         // Cancellation can change while registering. Read only the immutable
         // shield flag before taking the gate in attach.
         let shielded = *ptr.from_addr[*const bool](state + builtin.size_of[bool]() as usize)
         let task: usize = if shielded { 0 } else { keel_task_interruptible_exec() }
+        let extra: usize = if task == 0 { 0 } else { builtin.size_of[KovaCancelLinks]() as usize }
+        let sub = malloc(builtin.size_of[KovaCancelSubscription]() as usize + extra)
+        if sub == 0 { abort() }
         if task != 0 { keel_exec_retain(task) }
         if kova_cancel_attach(sub, state, task, notify, arg) { return sub }
         if task != 0 { keel_exec_release(task) }
@@ -199,35 +273,60 @@ fn kova_cancel_propagate(state: usize, task: usize) {
             legacy_head = (*queue).head
             *queue = kova_wait_queue_empty()
         }
-        let mut pending: usize = 0
-        let mut sub = *registry.head
-        while sub != 0 {
-            let link = kova_cancel_links(sub)
-            let mut links = *link
-            let next = links.next
-            let subject = (*kova_cancel_payload(sub)).subject
-            if (task != 0 && subject.task == task) || (first && kova_cancel_is_set_locked(subject.state)) {
-                kova_cancel_unlink_locked(registry.head, sub)
-                let flags = kova_cancel_flags(sub)
-                *flags = KovaCancelSubscriptionFlags { linked: false, firing: true }
-                links.next = pending
-                *link = links
-                pending = sub
+        // The last claimed tree subscription pins its state and ancestry
+        // through the callback. Resume there under the gate, even if detach
+        // or a concurrent trigger pruned that branch in the meantime.
+        let mut current = state
+        while true {
+            let mut pending: usize = 0
+            let mut count = 0
+            let mut task_entry: usize = 0
+            if task != 0 && *registry.head != 0 {
+                task_entry = *slot(task_bucket(*registry.head, task))
             }
-            sub = next
+            while count < 32 {
+                let mut sub: usize = 0
+                while task_entry != 0 {
+                    let candidate = task_entry - builtin.size_of[KovaCancelSubscription]() as usize
+                    task_entry = (*kova_cancel_links(task_entry)).next
+                    if (*kova_cancel_payload(candidate)).subject.task == task {
+                        sub = candidate
+                        break
+                    }
+                }
+                if sub == 0 && first {
+                    while current != state && *slot(subscriptions(current)) == 0 && *slot(children(current)) == 0 {
+                        current = parent_of(current)
+                    }
+                    while *slot(subscriptions(current)) == 0 && *slot(children(current)) != 0 {
+                        current = *slot(children(current)) - builtin.size_of[KovaCancelHeader]() as usize
+                    }
+                    sub = *slot(subscriptions(current))
+                }
+                if sub == 0 { break }
+                kova_cancel_unlink_locked(sub)
+                *kova_cancel_flags(sub) = KovaCancelSubscriptionFlags { linked: false, firing: true }
+                *kova_cancel_links(sub) = KovaCancelLinks { previous: 0, next: pending }
+                pending = sub
+                count += 1
+            }
+            if pending == 0 { break }
+            keel_os_mutex_unlock(registry.gate)
+            let mut entry = pending
+            while entry != 0 {
+                kova_cancel_notify(entry, (*kova_cancel_payload(entry)).arg)
+                entry = (*kova_cancel_links(entry)).next
+            }
+            keel_os_mutex_lock(registry.gate)
+            // Do not carry a task-only cursor across a second unlock.
+            if task != 0 { current = state }
+            while pending != 0 {
+                *kova_cancel_flags(pending) = KovaCancelSubscriptionFlags { linked: false, firing: false }
+                pending = (*kova_cancel_links(pending)).next
+            }
+            keel_os_cond_broadcast(registry.drained)
         }
         keel_os_mutex_unlock(registry.gate)
-
-        while pending != 0 {
-            let entry = pending
-            pending = (*kova_cancel_links(entry)).next
-            kova_cancel_notify(entry, (*kova_cancel_payload(entry)).arg)
-            keel_os_mutex_lock(registry.gate)
-            let flags = kova_cancel_flags(entry)
-            *flags = KovaCancelSubscriptionFlags { linked: false, firing: false }
-            keel_os_cond_broadcast(registry.drained)
-            keel_os_mutex_unlock(registry.gate)
-        }
         kova_wait_queue_wake_detached(legacy_head)
     }
 }
