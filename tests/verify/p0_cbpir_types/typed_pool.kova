@@ -1,0 +1,63 @@
+package typed_pool
+
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_OP_MATCH_ARM, CBPIR_PAT_OK, CBPIR_PAT_ERR,
+    CBPIR_XTAG_BINDING, CBPIR_TY_STRUCT, CBPIR_TY_ENUM, CbpirInternPool, CbpirType,
+}
+import stage1.pir.pir_coro_frame.{
+    RawPodBuilder, coro_binding_key, coro_build_plan, coro_declare_extern, coro_intern_abi_types,
+}
+import stage1.storage.vec.{DomainVec}
+
+fn named_type(pool: CbpirInternPool, name: String, kind: u8) -> Result[u32, String] {
+    let sym = pool.intern_sym(name)?
+    return pool.intern_type(name, CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 8, name_sym: sym, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    })
+}
+
+fn arm(pool: CbpirInternPool, b: RawPodBuilder, tag: u32, pat: u32, sym: u32, tid: u32, vt: u32) {
+    let start = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(tag)
+    pool.extra_u32.push(0)
+    pool.extra_u32.push(CBPIR_NONE)
+    pool.extra_u32.push(1)
+    pool.extra_u32.push(CBPIR_XTAG_BINDING)
+    pool.extra_u32.push(sym)
+    pool.extra_u32.push(tid)
+    let _ = b.emit_void(CBPIR_OP_MATCH_ARM, 0, vt, 0, pat, start)
+}
+
+fn check() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let abi = coro_intern_abi_types(pool)?
+    let vector = named_type(pool, "Vector", CBPIR_TY_STRUCT)?
+    let error = named_type(pool, "TypeError", CBPIR_TY_ENUM)?
+    let sym = pool.intern_sym("value")?
+    let params = DomainVec[u32].new()
+    defer params.drop()
+    let fid = coro_declare_extern(pool, "probe", params, abi.t_void)?
+    let b = RawPodBuilder.create()
+    defer b.destroy()
+    arm(pool, b, 1, CBPIR_PAT_OK, sym, vector, abi.t_void)
+    arm(pool, b, 0, CBPIR_PAT_ERR, sym, error, abi.t_void)
+    let pod = b.finalize(pool, fid, CBPIR_NONE)?
+    let suspend = DomainVec[bool].new()
+    defer suspend.drop()
+    suspend.push(true)
+    let plan = coro_build_plan(pool, abi, fid, pod, suspend)?
+    defer plan.destroy()
+    let ok = plan.local_slots.get(coro_binding_key(sym, vector)) ?? { return Err("missing Ok slot") }
+    let err = plan.local_slots.get(coro_binding_key(sym, error)) ?? { return Err("missing Err slot") }
+    assert(ok != err)
+    assert_eq(plan.slot_at(ok).type_id, vector)
+    assert_eq(plan.slot_at(err).type_id, error)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    check() catch msg { println(msg); return 1 }
+    return 0
+}

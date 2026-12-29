@@ -53,7 +53,7 @@ import stage1.pir.pir_coro_frame.{
     CORO_HDR_PARENT, CORO_HDR_RESUME_FN, CORO_HDR_STATE, CORO_HDR_SUSPEND_PT,
     CTX_FLD_FRAME_HEAD, CoroAbiTypes, PirCoroPlan, CoroRtFns, KOVA_CORO_HDR_CANCELLING,
     KOVA_CORO_HDR_COMPLETED, KOVA_CORO_STATE_DONE, KOVA_POLL_READY,
-    KOVA_POLL_TAILCALL, RawPodBuilder, cf_i64, cf_u32, coro_callee_param_is_mut, coro_callee_param_type,
+    KOVA_POLL_TAILCALL, RawPodBuilder, cf_i64, cf_u32, coro_binding_key, coro_callee_param_is_mut, coro_callee_param_type,
     coro_get_or_declare_rt_init, coro_inst_is_suspend_point_with_abi, coro_intern_ptr_mut,
     coro_is_void_ty, coro_runtime_sl_init_name, coro_suspend_opcode_init_name,
 }
@@ -472,11 +472,12 @@ fn lower_place_addr(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         }
     }
     if ins.opcode == CBPIR_OP_VAR {
-        if let Some(bm) = plan.find_borrow_mut(ins.op0) {
+        let key = coro_binding_key(ins.op0, ins.type_id)
+        if let Some(bm) = plan.find_borrow_mut(key) {
             let p = b.load_field(rctx.fp, bm.field, bm.ptr_tid)
             return Ok((p, bm.val_tid))
         }
-        if let Some(fidx) = plan.local_slot_by_sym.get(ins.op0) {
+        if let Some(fidx) = plan.local_slots.get(key) {
             let sl = plan.slot_at(fidx)
             return Ok((b.field_ptr(rctx.fp, fidx, sl.type_id, sl.ptr_type_id), sl.type_id))
         }
@@ -664,11 +665,12 @@ fn lower_val(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         return Ok(CBPIR_NONE)
     }
     if ins.opcode == CBPIR_OP_VAR {
-        if let Some(bm) = plan.find_borrow_mut(ins.op0) {
+        let key = coro_binding_key(ins.op0, ins.type_id)
+        if let Some(bm) = plan.find_borrow_mut(key) {
             let p = b.load_field(rctx.fp, bm.field, bm.ptr_tid)
             return Ok(b.emit(CBPIR_OP_LOAD, 0, bm.val_tid, p, 0, 0))
         }
-        if let Some(fidx) = plan.local_slot_by_sym.get(ins.op0) {
+        if let Some(fidx) = plan.local_slots.get(key) {
             return Ok(b.load_field(rctx.fp, fidx, plan.slot_at(fidx).type_id))
         }
         if coro_is_void_ty(pool, ins.type_id) { return Ok(CBPIR_NONE) }
@@ -698,11 +700,12 @@ fn reload_if_moved(pool: CbpirInternPool, plan: PirCoroPlan, rctx: ResumeLowerCt
         }
     }
     if ins.opcode == CBPIR_OP_VAR {
-        if let Some(bm) = plan.find_borrow_mut(ins.op0) {
+        let key = coro_binding_key(ins.op0, ins.type_id)
+        if let Some(bm) = plan.find_borrow_mut(key) {
             let p = b.load_field(rctx.fp, bm.field, bm.ptr_tid)
             return b.emit(CBPIR_OP_LOAD, 0, bm.val_tid, p, 0, 0)
         }
-        if let Some(fidx) = plan.local_slot_by_sym.get(ins.op0) {
+        if let Some(fidx) = plan.local_slots.get(key) {
             return b.load_field(rctx.fp, fidx, plan.slot_at(fidx).type_id)
         }
     }
@@ -1051,13 +1054,16 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         if t0_tag == CBPIR_XTAG_SYM || t0_tag == CBPIR_XTAG_BINDING {
             let rhs_v = lower_val(pool, abi, rt, plan, mut rctx, mut b, rhs_ref)?
             if b.is_term() { return Ok(CBPIR_NONE) }
-            if let Some(bm) = plan.find_borrow_mut(t0_pay) {
+            let tid = if t0_tag == CBPIR_XTAG_BINDING { pool.extra_u32.index_get(es + 2) }
+                else { pool.insts.index_get(cf_i64(rctx.orig_pod.insts_start) + cf_i64(rctx.resolve_inst_local(rhs_ref))).type_id }
+            let key = coro_binding_key(t0_pay, tid)
+            if let Some(bm) = plan.find_borrow_mut(key) {
                 let p = b.load_field(rctx.fp, bm.field, bm.ptr_tid)
                 let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, p, rhs_v, 0)
-            } else if let Some(fidx) = plan.local_slot_by_sym.get(t0_pay) {
+            } else if let Some(fidx) = plan.local_slots.get(key) {
                 let sl = plan.slot_at(fidx)
                 b.store_field(rctx.fp, fidx, sl.type_id, sl.ptr_type_id, rhs_v, abi.t_void)
-            }
+            } else { return Err("pir_coro_lower: no matching SET slot for " + pool.sym_str(t0_pay)) }
         } else {
             let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, t0_pay)?
             if b.is_term() { return Ok(CBPIR_NONE) }
@@ -1089,7 +1095,10 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         let binop = upd_to_binop(ins.op2)
         let old_slot = plan.place_tmp_slot.index_get(li)
         if t_tag == CBPIR_XTAG_SYM || t_tag == CBPIR_XTAG_BINDING {
-            if let Some(bm) = plan.find_borrow_mut(t_pay) {
+            let tid = if t_tag == CBPIR_XTAG_BINDING { pool.extra_u32.index_get(es + idx + 2) }
+                else { pool.insts.index_get(cf_i64(rctx.orig_pod.insts_start) + cf_i64(rctx.resolve_inst_local(rhs_ref))).type_id }
+            let key = coro_binding_key(t_pay, tid)
+            if let Some(bm) = plan.find_borrow_mut(key) {
                 let p0 = b.load_field(rctx.fp, bm.field, bm.ptr_tid)
                 let cur0 = b.emit(CBPIR_OP_LOAD, 0, bm.val_tid, p0, 0, 0)
                 let old_blk = b.cur_blk
@@ -1107,7 +1116,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                 } else { cur0 }
                 let nv = b.emit(binop, ins.flags, bm.val_tid, cur, rhs_v, 0)
                 let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, p, nv, 0)
-            } else if let Some(fidx) = plan.local_slot_by_sym.get(t_pay) {
+            } else if let Some(fidx) = plan.local_slots.get(key) {
                 let sl = plan.slot_at(fidx)
                 let cur0 = b.load_field(rctx.fp, fidx, sl.type_id)
                 let old_blk = b.cur_blk
@@ -1124,7 +1133,7 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
                 } else { cur0 }
                 let nv = b.emit(binop, ins.flags, sl.type_id, cur, rhs_v, 0)
                 b.store_field(rctx.fp, fidx, sl.type_id, sl.ptr_type_id, nv, abi.t_void)
-            }
+            } else { return Err("pir_coro_lower: no matching UPDATE slot for " + pool.sym_str(t_pay)) }
         } else {
             let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, t_pay)?
             if b.is_term() { return Ok(CBPIR_NONE) }
@@ -1160,13 +1169,14 @@ fn lower_inst_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     if op == CBPIR_OP_ADDR_LOCAL {
         let mut res = CBPIR_NONE
         if ins.op1 == 0 {
-            if let Some(bm) = plan.find_borrow_mut(ins.op0) {
+            let key = coro_binding_key(ins.op0, pool.types.index_get(cf_i64(ins.type_id)).first)
+            if let Some(bm) = plan.find_borrow_mut(key) {
                 let p = b.load_field(rctx.fp, bm.field, bm.ptr_tid)
                 res = b.emit(CBPIR_OP_BITCAST, 0, ins.type_id, p, 0, 0)
-            } else if let Some(fidx) = plan.local_slot_by_sym.get(ins.op0) {
+            } else if let Some(fidx) = plan.local_slots.get(key) {
                 let sl = plan.slot_at(fidx)
                 res = b.emit(CBPIR_OP_BITCAST, 0, ins.type_id, b.field_ptr(rctx.fp, fidx, sl.type_id, sl.ptr_type_id), 0, 0)
-            }
+            } else { return Err("pir_coro_lower: no matching address slot for " + pool.sym_str(ins.op0)) }
         }
         if res == CBPIR_NONE {
             let pl = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, ins.op0)?
@@ -1579,17 +1589,20 @@ fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
                 if btag == CBPIR_XTAG_BINDING && cur + 2 < pool.extra_u32.len() {
                     let bsym = pool.extra_u32.index_get(cur + 1)
                     let btid_raw = pool.extra_u32.index_get(cur + 2)
-                    if let Some(bf) = plan.local_slot_by_sym.get(bsym) {
+                    if let Some(bf) = plan.local_slots.get(coro_binding_key(bsym, btid_raw)) {
                         let bsl = plan.slot_at(bf)
                         if pat_kind == CBPIR_PAT_SOME && st_kind == CBPIR_TY_OPT {
                             let pv = if nullable_opt { sc_cur } else { b.emit(CBPIR_OP_EXTRACT, 0, bsl.type_id, sc_cur, 1, 0) }
                             b.store_field(rctx.fp, bf, bsl.type_id, bsl.ptr_type_id, pv, abi.t_void)
-                        } else if pat_kind == CBPIR_PAT_OK && st_kind == CBPIR_TY_RES {
-                            let pv = b.emit(CBPIR_OP_EXTRACT, 0, bsl.type_id, sc_cur, 1, 0)
-                            b.store_field(rctx.fp, bf, bsl.type_id, bsl.ptr_type_id, pv, abi.t_void)
-                        } else if pat_kind == CBPIR_PAT_ERR && st_kind == CBPIR_TY_RES {
-                            let pv = b.emit(CBPIR_OP_EXTRACT, 0, bsl.type_id, sc_cur, 2, 0)
-                            b.store_field(rctx.fp, bf, bsl.type_id, bsl.ptr_type_id, pv, abi.t_void)
+                        } else if (pat_kind == CBPIR_PAT_OK || pat_kind == CBPIR_PAT_ERR) && st_kind == CBPIR_TY_RES {
+                            let result_ty = pool.types.index_get(cf_i64(scrut_tid))
+                            let payload = if pat_kind == CBPIR_PAT_OK { result_ty.first } else { result_ty.second }
+                            if bsl.type_id != payload {
+                                return Err("pir_coro_lower: Result payload and frame slot disagree for " + pool.sym_str(bsym))
+                            }
+                            let index: u32 = if pat_kind == CBPIR_PAT_OK { 1 } else { 2 }
+                            let pv = b.emit(CBPIR_OP_EXTRACT, 0, payload, sc_cur, index, 0)
+                            b.store_field(rctx.fp, bf, payload, bsl.ptr_type_id, pv, abi.t_void)
                         } else if is_enum_or_eu {
                             let fp_u64 = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, enum_base_u64, pay_off_v, 0)
                             let fp_t = b.emit(CBPIR_OP_CAST, 0, bsl.ptr_type_id, fp_u64, 0, 0)
@@ -1599,7 +1612,7 @@ fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
                         }
                     }
                     if is_enum_or_eu && bi + 1 < bcnt {
-                        let ftid = if btid_raw != CBPIR_NONE { btid_raw } else if let Some(bf2) = plan.local_slot_by_sym.get(bsym) { plan.slot_at(bf2).type_id } else { CBPIR_NONE }
+                        let ftid = btid_raw
                         let step_v = if ftid == CBPIR_NONE || coro_is_void_ty(pool, ftid) {
                             b.c_scalar(pool, 8, abi.t_u64)?
                         } else {
@@ -1746,7 +1759,7 @@ fn lower_propagate_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroR
             else if tag == CBPIR_XTAG_VALUE { fb_val_ref = pay }
         }
         if bind_sym != CBPIR_NONE {
-            if let Some(bf) = plan.local_slot_by_sym.get(bind_sym) {
+            if let Some(bf) = plan.local_slots.get(coro_binding_key(bind_sym, err_tid)) {
                 let bsl = plan.slot_at(bf)
                 let ev = b.emit(CBPIR_OP_EXTRACT, 0, bsl.type_id, val, 2, 0)
                 b.store_field(rctx.fp, bf, bsl.type_id, bsl.ptr_type_id, ev, abi.t_void)
