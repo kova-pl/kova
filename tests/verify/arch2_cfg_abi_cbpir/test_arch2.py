@@ -53,7 +53,7 @@ class Arch2Tests(unittest.TestCase):
         self.run_suite("cfg", "test_edges", "test_transfers")
 
     def test_loop_defer(self):
-        self.run_suite("loop_defer", "test_loop_defer", "test_try_success")
+        self.run_suite("loop_defer", "test_loop_defer", "test_try_success", "test_try_assignment")
 
     def test_loop_errdefer_moved(self):
         for edge in ("break", "continue"):
