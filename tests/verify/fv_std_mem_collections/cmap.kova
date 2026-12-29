@@ -1,0 +1,53 @@
+package fv_cmap
+
+// Each concurrent-map shard indexes full hashes in a HashMap. Here
+// length counts live hash buckets, used includes tombstones. A table
+// starts at 8 and doubles, preserving the mask precondition.
+@requires(cap >= 8 && cap <= 4611686018427387903 && (cap & (cap - 1)) == 0)
+@ensures(result > cap && (result & (result - 1)) == 0)
+pub fn grow_table(cap: i64) -> i64 {
+    return cap * 2
+}
+
+pub struct Load {
+    pub length: i64,
+    pub used: i64,
+    pub capacity: i64
+}
+
+// Successful upsert of a new hash. Reusing a tombstone requires one to
+// exist. A rebuild clears all tombstones before the new write.
+@requires(cap >= 8 && cap <= 4611686018427387903 && (cap & (cap - 1)) == 0)
+@requires(length >= 0 && length <= used && used < cap - cap / 4)
+@requires(empty || used > length)
+@ensures(result.length == length + 1 && result.length <= result.used)
+@ensures(result.used < result.capacity - result.capacity / 4)
+@ensures(result.capacity - result.used >= 1 && result.length < result.capacity)
+pub fn insert_hash(length: i64, used: i64, cap: i64, empty: bool) -> Load {
+    if empty && used + 1 >= cap - cap / 4 {
+        let next = if length * 2 >= cap { cap * 2 } else { cap }
+        return Load { length: length + 1, used: length + 1, capacity: next }
+    }
+    let next_used = if empty { used + 1 } else { used }
+    return Load { length: length + 1, used: next_used, capacity: cap }
+}
+
+// Since used counts every non-empty cell, cap - used > 0 gives an
+// empty bucket. Choose ANY such index. Ignore earlier successful hits
+// and other empty buckets to model the longest possible probe walk.
+// Distance modulo cap decreases even at the last-to-first wrap.
+@requires(cap >= 8 && (cap & (cap - 1)) == 0 && empty >= 0 && empty < cap)
+@ensures(result == empty && result >= 0 && result < cap)
+pub fn probe(hash: i64, cap: i64, empty: i64) -> i64 {
+    let mask = cap - 1
+    let mut index = hash & mask
+    let mut distance = (empty - index) & mask
+    @loop_invariant(index >= 0 && index < cap)
+    @loop_invariant(distance == ((empty - index) & mask))
+    @decreases(distance)
+    while index != empty {
+        index = (index + 1) & mask
+        distance = (empty - index) & mask
+    }
+    return index
+}
