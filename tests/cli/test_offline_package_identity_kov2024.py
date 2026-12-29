@@ -175,15 +175,17 @@ class OfflinePackageIdentity(unittest.TestCase):
         provider.unlink()
         (work / "main.kova").write_text(
             "package app\nimport std.pack_preview as p\nfn main() -> i64 { return p.sample() }\n")
-        with patch.dict(os.environ, KOVA_QUERY_CHECK="1", KOVA_STD_SYSROOT=str(bundle)):
-            for selection in ("std.pack", "std.pack_preview"):
-                (work / "mod.kova").write_text(
-                    f'Mod {{ name: "app", version: "0.1.0", allow_experimental: ["{selection}"] }}\n')
-                exact = selection == "std.pack_preview"
-                result = cli(work, "check", "main.kova", ok=exact)
-                if not exact:
-                    self.assertIn("E0987", result)
-                    self.assertIn("std.pack_preview", result)
+        for mode in ("0", "1"):
+            with self.subTest(query_check=mode), patch.dict(
+                    os.environ, KOVA_QUERY_CHECK=mode, KOVA_STD_SYSROOT=str(bundle)):
+                for selection in ("std.pack", "std.pack_preview"):
+                    (work / "mod.kova").write_text(
+                        f'Mod {{ name: "app", version: "0.1.0", allow_experimental: ["{selection}"] }}\n')
+                    exact = selection == "std.pack_preview"
+                    result = cli(work, "check", "main.kova", ok=exact)
+                    if not exact:
+                        self.assertIn("E0987", result)
+                        self.assertIn("std.pack_preview", result)
 
     def test_experimental_header_whitespace(self):
         work = self.workspace()
