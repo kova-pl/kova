@@ -1,7 +1,8 @@
 package kova_stage1
 
 import session_config.{CompileSessionConfig}
-import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
+import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue,
+    manifest_reader, manifest_reader_destroy, manifest_word, manifest_value, manifest_require, manifest_end}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
 import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
 import stage1.storage.manifest.{domain_path_excluded, domain_path_segments, domain_host_allowed}
@@ -310,13 +311,41 @@ fn hpb_collect_dependency_roots(root: String, manifest: DomainBuildManifest,
     }
 }
 
-fn hpb_has_dependencies(root: String) -> bool {
-    let doc = hpb_read_mod_kova(root) catch { return false }
+// Some standalone projects predate checksummed fingerprints. Only accept
+// that specific error for a single dependency-free Mod in unlocked file mode.
+// The strict parser checks the fingerprint after validating the record fields.
+fn hpb_standalone_source(text: String, error: String) -> Result[bool, String] {
+    let mut r = manifest_reader(text, "mod.kova")
+    defer manifest_reader_destroy(move r)
+    let first = manifest_word(mut r)?
+    // A source module can itself be named mod.kova.
+    if first == "package" && !build_text_contains(text, "Mod") && !build_text_contains(text, "Workspace") { return Ok(true) }
+    if first != "Mod" || !build_text_ends(error, ": fingerprint checksum mismatch") { return Ok(false) }
+    let id = manifest_value(mut r, 0)?
+    manifest_end(mut r)?
+    let record = manifest_require(mut r, id, 0, "package record")?
+    for i in 0..record.keys.len() {
+        let key = record.keys.as_slice()[i]
+        if key == "deps" || key == "build_deps" || key == "dev_deps" {
+            let group = manifest_require(mut r, record.children.index_get(i), 0, "dependencies record")?
+            if group.keys.len() > 0 { return Ok(false) }
+        }
+    }
+    return Ok(true)
+}
+
+fn hpb_has_dependencies(root: String) -> Result[bool, String] {
+    let text = hpb_read(host_path_join(root, "mod.kova"), HPB_FILE_LIMIT)?
+    let doc = domain_parse_document(text) catch error {
+        let standalone = hpb_standalone_source(text, error) catch { return Err(error) }
+        if standalone { return Ok(false) }
+        return Err(error)
+    }
     defer domain_document_release(doc)
     if let Some(m) = doc.package {
-        return m.deps.len() > 0 || m.build_deps.len() > 0 || m.dev_deps.len() > 0
+        return Ok(m.deps.len() > 0 || m.build_deps.len() > 0 || m.dev_deps.len() > 0)
     }
-    return false
+    return Ok(false)
 }
 
 fn hpb_has_local_sources(manifest: DomainBuildManifest) -> bool {
@@ -350,7 +379,7 @@ pub fn host_load_dependency_roots(input: String) -> Result[(bool, DomainVec[Depe
         depth += 1
     }
     // Even a version-only declaration can be redirected by a workspace override.
-    let has_deps = hpb_has_dependencies(location.root)
+    let has_deps = hpb_has_dependencies(location.root)?
     if !has_any_lock && !has_deps {
         ok = true
         return Ok((false, roots))

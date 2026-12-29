@@ -68,6 +68,22 @@ class Dependencies(unittest.TestCase):
     def test_workspace_override(self):
         self.write("kova.work", 'Workspace { members: ["app"], overrides: { helper: "helper" } }')
         self.check_local('deps: { helper: { version: "0.1.0" } }')
+    def test_invalid_declaration(self):
+        self.package("app", 'deps: { helper: { typo: "../helper" } }')
+        self.write("app/helper.kova", "package helper\npub fn answer() -> i64 { return 42 }")
+        self.write("app/check.kova", "import helper.{answer}\n@test\n"
+                   "fn test_local() -> void { assert(answer() == 42) }")
+        self.kova("test", "check.kova", error="unknown dependency field `typo`")
+        self.package("app", 'invalid_key: "oops"')
+        self.kova("test", "check.kova", error="unknown field `invalid_key`")
+
+    def test_standalone_fingerprint(self):
+        legacy = "fingerprint: 0x0123456789abcdef, "
+        self.package("app", legacy + "deps: .{}")
+        self.write("app/check.kova", "@test\nfn test_local() -> void { assert(true) }")
+        self.kova("test", "check.kova")
+        self.package("app", legacy + 'dev_deps: { helper: { path: "../helper" } }')
+        self.kova("test", "check.kova", error="fingerprint checksum mismatch")
 
 if __name__ == "__main__":
     unittest.main()
