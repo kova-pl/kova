@@ -1,0 +1,69 @@
+//! HPACK uses positive i64 powers of 128, not a variable bit count.
+//! Every accepted intermediate is also representable in u64.
+package fv_hpack
+
+@requires(first >= 0 && first <= 255)
+@ensures(value => (value != -1) == (bits >= 1 && bits <= 8))
+@ensures(value => value == -1 || (value >= 0 && value <= first && value <= (1 << bits) - 1))
+pub fn prefix(first: i64, bits: i64) -> i64 {
+    if bits < 1 || bits > 8 { return -1 }
+    let mask = (1 << bits) - 1
+    return first & mask
+}
+
+// The initial multiplier is 1. The largest reachable multiplier is
+// 128^8 = 2^56. Another continuation would require 2^63.
+@requires(shift > 0)
+@ensures(next => (next == -1) == (shift > 72057594037927935))
+@ensures(next => next == -1 || (next > shift && next / 128 == shift))
+pub fn next_shift(shift: i64) -> i64 {
+    if shift > 9223372036854775807 / 128 { return -1 }
+    return shift * 128
+}
+
+// For nonzero digit, shift > floor((MAX - value) / digit) iff
+// digit * shift > MAX - value. The reachability bound proves the product
+// fits even before this comparison. A zero digit contributes zero.
+@requires(value >= 0 && digit >= 0 && digit <= 127 && shift >= 1 && shift <= 72057594037927936)
+@ensures(next => (next == -1) == (digit * shift > 9223372036854775807 - value))
+@ensures(next => next == -1 || (next >= value && next - value == digit * shift))
+pub fn add_digit(value: i64, shift: i64, digit: i64) -> i64 {
+    let term = digit * shift
+    if term > 9223372036854775807 - value { return -1 }
+    return value + term
+}
+
+// Active means a continuation is required. Clearing it models an early
+// return. Exhaustion while still active is truncation.
+@ensures(result >= -1)
+@ensures(value => value == -1 || (bits >= 1 && bits <= 8 && offset >= 0 && offset < input.len()))
+pub fn decode_integer(input: []u8, offset: i64, bits: i64) -> i64 {
+    if bits < 1 || bits > 8 || offset < 0 || offset >= input.len() { return -1 }
+    let mask = (1 << bits) - 1
+    let first = builtin.to[i64](input[offset])
+    let mut value = prefix(first, bits)
+    let mut cursor = offset + 1
+    let mut active = value == mask
+    let mut shift: i64 = 1
+    @loop_invariant(cursor > offset && cursor <= input.len() && value >= -1 && (!active || value >= 0))
+    @loop_invariant(shift == 1 || shift == 128 || shift == 16384 || shift == 2097152 ||
+        shift == 268435456 || shift == 34359738368 || shift == 4398046511104 ||
+        shift == 562949953421312 || shift == 72057594037927936)
+    @decreases(input.len() - cursor)
+    while active && cursor < input.len() {
+        let byte = builtin.to[i64](input[cursor])
+        cursor = cursor + 1
+        value = add_digit(value, shift, byte & 127)
+        active = value >= 0 && (byte & 128) != 0
+        if active {
+            let factor = next_shift(shift)
+            if factor < 0 {
+                active = false
+                value = -1
+            } else {
+                shift = factor
+            }
+        }
+    }
+    return if active { -1 } else { value }
+}

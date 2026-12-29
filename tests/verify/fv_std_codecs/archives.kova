@@ -1,0 +1,85 @@
+package fv_archives
+
+// All tar_parse_octal_or_base256 callers supply 8 or 12 bytes. Strip
+// padding first and reject non-octal digits before the multiply.
+@requires(digits.len() <= 12)
+@ensures(size => size == -1 || (size >= 0 && size < 68719476736))
+pub fn tar_octal(digits: []u8) -> i64 {
+    let mut i: i64 = 0
+    let mut val: i64 = 0
+    @loop_invariant(i >= 0 && i <= digits.len() && val >= -1 && val < (1 << (3 * i)))
+    @decreases(digits.len() - i)
+    while i < digits.len() {
+        let ch = builtin.to[i64](digits[i])
+        val = if val < 0 || ch < 48 || ch > 55 { -1 } else { val * 8 + (ch - 48) }
+        i = i + 1
+    }
+    return val
+}
+
+// Inductive step for an arbitrary number of PAX size digits, starting at 0.
+@requires(value >= 0 && digit >= 0 && digit <= 9)
+@ensures(size => (size >= 0) == (value < 922337203685477580 || (value == 922337203685477580 && digit <= 7)))
+@ensures(size => size == -1 || size >= value)
+pub fn pax_digit(value: i64, digit: i64) -> i64 {
+    if value > (9223372036854775807 - digit) / 10 { return -1 }
+    return value * 10 + digit
+}
+
+// data_off follows at least one full header, leaving room for rounding.
+@requires(data_off >= 512 && data_off <= len && size >= 0)
+@ensures(end => end == -1 || (end <= len && end >= data_off + size))
+pub fn tar_end(data_off: i64, size: i64, len: i64) -> i64 {
+    if size > len - data_off { return -1 }
+    let padded = size + ((512 - (size % 512)) % 512)
+    if padded > len - data_off { return -1 }
+    return data_off + padded
+}
+
+// Equivalent to zip64_checked_i64's checked conversion of an 8-byte field.
+@ensures(size => (size >= 0) == (raw <= 9223372036854775807))
+@ensures(size => size == -1 || builtin.bitcast[u64](size) == raw)
+pub fn zip64_field(raw: u64) -> i64 {
+    if raw > 9223372036854775807 { return -1 }
+    return builtin.bitcast[i64](raw)
+}
+
+// EOCD supplies a 32-bit directory offset and size. The three variable
+// central header fields and the two local ones are 16-bit lengths.
+@requires(name >= 0 && name <= 65535 && extra >= 0 && extra <= 65535 && comment >= 0 && comment <= 65535)
+@ensures(total => total >= name + extra && total <= 196605)
+pub fn zip_variable(name: i64, extra: i64, comment: i64) -> i64 {
+    return name + extra + comment
+}
+
+@requires(pos >= 0 && pos <= cd_end && cd_end <= 8589934590 && variable >= 0 && variable <= 196605)
+@ensures(end => end == -1 || (end <= cd_end && end >= pos + 46 && end == pos + 46 + variable))
+pub fn zip_central_end(pos: i64, cd_end: i64, variable: i64) -> i64 {
+    if cd_end - pos < 46 { return -1 }
+    if variable > cd_end - (pos + 46) { return -1 }
+    return pos + 46 + variable
+}
+
+@requires(cd_offset >= 0 && cd_offset <= 4294967295)
+@requires(name >= 0 && name <= 65535 && extra >= 0 && extra <= 65535)
+@ensures(end => end == -1 || (end <= cd_offset && end >= local + 30 + name + extra && end == local + 30 + name + extra + compressed))
+pub fn zip_local_end(local: i64, cd_offset: i64, name: i64, extra: i64, compressed: i64) -> i64 {
+    if local < 0 || cd_offset - local < 30 { return -1 }
+    let data_start = local + 30 + name + extra
+    if compressed < 0 || data_start > cd_offset || compressed > cd_offset - data_start { return -1 }
+    return data_start + compressed
+}
+
+@requires(offset >= 0 && offset <= 4294967295 && size >= 0 && size <= 4294967295 && eocd >= 0)
+@ensures(end => end == -1 || (end >= offset && end <= eocd && end <= 8589934590))
+pub fn zip_directory_end(offset: i64, size: i64, eocd: i64) -> i64 {
+    if offset > eocd || size > eocd - offset { return -1 }
+    return offset + size
+}
+
+@requires(value >= 0 && byte >= 0 && byte <= 255)
+@ensures(size => size == -1 || (size >= 0 && size >> 8 == value))
+pub fn tar_base256(value: i64, byte: i64) -> i64 {
+    if value > (9223372036854775807 >> 8) { return -1 }
+    return (value << 8) | byte
+}

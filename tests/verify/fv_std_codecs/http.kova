@@ -1,0 +1,55 @@
+//! HTTP framing. Negative results reject the span. Decimal accumulation
+//! checks i64 first, then the frame applies the separate body limit.
+package fv_http
+
+@requires(length >= 0)
+@ensures(n => n == -1 || (n >= length && digit >= 0 && digit <= 9))
+@ensures(n => (n >= 0) == (digit >= 0 && digit <= 9 &&
+    (length < 922337203685477580 || (length == 922337203685477580 && digit <= 7))))
+pub fn content_digit(length: i64, digit: i64) -> i64 {
+    if digit < 0 || digit > 9 { return -1 }
+    if length > (9223372036854775807 - digit) / 10 { return -1 }
+    return length * 10 + digit
+}
+
+// read_chunk_size is called with available = max_body_bytes() - decoded.
+@requires(available >= 0 && available <= 8388608 && size >= 0 && size <= available)
+@requires(digit >= 0 && digit <= 15)
+@ensures(n => (n != -1) == (size * 16 + digit <= available))
+@ensures(n => n == -1 || (n == size * 16 + digit && n >= 0 && n <= available))
+pub fn chunk_digit(size: i64, digit: i64, available: i64) -> i64 {
+    if digit > available || size > (available - digit) / 16 { return -1 }
+    return size * 16 + digit
+}
+
+// scan_find_head_end searches [0, min(size, cap) - 3) for the first CR.
+// Reserve the whole CRLFCRLF before slicing the head and body.
+@requires(size >= 0)
+@ensures(pos => pos == -1 || (pos == cr + 4 && pos <= size && pos <= 32768 && pos >= 4))
+pub fn body_offset(size: i64, cr: i64) -> i64 {
+    let limit = if size < 32768 { size } else { 32768 }
+    if cr < 0 || cr >= limit - 3 { return -1 }
+    return cr + 4
+}
+
+// The wire scanner may leave pipelined data after the frame.
+@requires(pos >= 0 && pos <= 32768 && pos <= limit && length >= 0)
+@ensures(end => (end != -1) == (length <= 8388608 && length <= limit - pos))
+@ensures(end => end == -1 || (end >= pos && end <= limit && end - pos == length && end <= 8421376))
+pub fn frame_end(pos: i64, length: i64, limit: i64) -> i64 {
+    if length > 8388608 || length > limit - pos { return -1 }
+    return pos + length
+}
+
+// A non-final chunk includes two trailing bytes in the wire span only.
+// Check the in-memory decoder and scanner formulations against each other.
+@requires(pos >= 0 && pos <= limit && limit <= 8421376)
+@requires(decoded >= 0 && decoded <= 8388608 && count > 0 && count <= 8388608 - decoded)
+@ensures(end => (end != -1) == (count + 2 <= limit - pos))
+@ensures(end => end == -1 || (pos + count < end && end <= limit && end - pos == count + 2 &&
+    decoded + count <= 8388608))
+pub fn chunk_end(pos: i64, count: i64, decoded: i64, limit: i64) -> i64 {
+    let payload_end = pos + count
+    if payload_end + 2 > limit { return -1 }
+    return payload_end + 2
+}
