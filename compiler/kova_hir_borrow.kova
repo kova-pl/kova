@@ -9745,13 +9745,40 @@ fn descriptor_payload_only(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     return true
 }
 
-fn end_local_storage(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstSpan) -> BorrowState {
-    if bs.cfg_loans.len() == 0 { return bs }
-    // A copied slice descriptor does not own the storage it designates.
-    // Its backing owners have their own transitive CFG loans.
+fn local_is_descriptor_only(hir: TypedHir, lid: LocalId) -> bool {
     let loc = hir.locals.index_get(hir_i64(lid))
-    if !loc.is_unique && hir_type_contains_any_slice_depth(hir, loc.type_id, 0) &&
-       descriptor_payload_only(hir, loc.type_id, 0) { return bs }
+    return !loc.is_unique && hir_type_contains_any_slice_depth(hir, loc.type_id, 0) &&
+        descriptor_payload_only(hir, loc.type_id, 0)
+}
+
+// The receiving holder is defined after this scope ends. Check the value
+// here, before the CFG can lose the edge from loan issuance to invalidation.
+fn check_scope_result(hir: TypedHir, bs: BorrowState, expr: ExprId, mark: i64) -> void {
+    if mark == bs.active_locals.len() || expr == HIR_NONE || bs.diverged { return }
+    let value = hir.exprs.index_get(hir_i64(expr))
+    if !hir_type_may_hold_borrow(hir, value.type_id, 0) { return }
+    let owners = DomainVec[LocalId].with_capacity(4)
+    defer owners.destroy()
+    collect_expr_loan_owners(hir, bs, expr, false, true, owners, 0)
+    // Direct owner collection deduplicates, so cycles terminate.
+    let mut i: i64 = 0
+    while i < owners.len() {
+        let lid = owners.index_get(i)
+        i += 1
+        for j in mark..bs.active_locals.len() {
+            if bs.active_locals.index_get(j) == lid && !local_is_descriptor_only(hir, lid) {
+                let loc = hir.locals.index_get(hir_i64(lid))
+                hir.diags.error("E0712", value.span, "borrowed view outlives local `" +
+                    hir.pool.sym_text(loc.name_sym) + "`")
+                return
+            }
+        }
+        collect_local_direct_owners(hir, bs, lid, owners)
+    }
+}
+
+fn end_local_storage(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstSpan) -> BorrowState {
+    if bs.cfg_loans.len() == 0 || local_is_descriptor_only(hir, lid) { return bs }
     // Kill this binding as a holder without synthesizing a last read.
     // As an owner it invalidates views still live on the outgoing edge.
     let _ = bs.emit_cfg_event(HirLifetimeEvent {
@@ -10515,6 +10542,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             bs = borrow_check_expr(hir, bs, blk.tail_expr, true)
             if blk.scope_depth <= 1 {
                 check_return_borrow_escape(hir, bs, blk.tail_expr, blk.span)
+            } else {
+                check_scope_result(hir, bs, blk.tail_expr, active_mark)
             }
         }
     }

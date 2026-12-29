@@ -29,6 +29,18 @@ fn main() -> i64 {{ return 0 }}
         errors = [d["code"] for d in diagnostics if d["severity"] == "error"]
         self.assertEqual(errors, list(expected), (source, diagnostics))
 
+    def test_scope_results(self):
+        for name, result in [
+            ("block", "{ let a: [2]i64 = [1, 2]; a[..] }"),
+            ("reslice", "{ let a: [2]i64 = [1, 2]; let tmp = a[..]; tmp[..] }"),
+            ("then", "if flag { let a: [2]i64 = [1, 2]; a[..] } else { outer[..] }"),
+            ("else", "if flag { outer[..] } else { let a: [2]i64 = [1, 2]; a[..] }"),
+            ("match", "match flag { true => { let a: [2]i64 = [1, 2]; a[..] }, false => outer[..] }"),
+        ]:
+            with self.subTest(name=name):
+                self.check_probe(f"let result = {result}\n    return result[0]")
+        self.check_probe("let result = { let a = outer[..]; a[..] }\n    return result[0]", ())
+
     def test_deep_inline_storage(self):
         types = """struct A { data: [2]i64 }
 struct B { a: A }
