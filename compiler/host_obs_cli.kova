@@ -905,9 +905,9 @@ fn kova_obs_run_diff_pair(raw_base: String, raw_head: String, format: String, to
     } else {
         "off"
     }
-    let base_sym = if sym_mode == "off" { KovaObsLookup { native: None, table: None, owner: None } } else { kova_obs_lookup(base_id, base_path, sym_mode, stores)? }
+    let base_sym = if sym_mode == "off" { KovaObsLookup { base: 0, reason: "debug_info_missing", native: None, table: None, owner: None } } else { kova_obs_lookup(base_id, base_path, sym_mode, stores)? }
     defer kova_obs_close_lookup(base_sym)
-    let head_sym = if sym_mode == "off" { KovaObsLookup { native: None, table: None, owner: None } } else { kova_obs_lookup(head_id, head_path, sym_mode, stores)? }
+    let head_sym = if sym_mode == "off" { KovaObsLookup { base: 0, reason: "debug_info_missing", native: None, table: None, owner: None } } else { kova_obs_lookup(head_id, head_path, sym_mode, stores)? }
     defer kova_obs_close_lookup(head_sym)
 
     let res = kova_obs_render_diff_pair(
@@ -1166,7 +1166,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let audit: fn(String) -> bool = move |record: String| -> bool {
         return hoc_audit(audit_path, record)
     }
-    let Some(move client_owner) = obs_client(mut auth, exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, audit) else { return Err("cannot initialize observability client") }
+    let Some(move client_owner) = obs_client(mut auth, move exchange, || -> u64 { return builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) }, move audit) else { return Err("cannot initialize observability client") }
     let mut client = move client_owner; defer obs_client_destroy(move client)
     if card { return kova_obs_live(mut client, options, discover || tls) }
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth.as_slice(), 64)), 0, 32)
@@ -1242,11 +1242,11 @@ fn kova_obs_close_lookup(source: KovaObsLookup) {
 }
 
 fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: []String) -> Result[KovaObsLookup,String] {
-    if symbols == "off" { return Ok(KovaObsLookup { native: None, table: None, owner: None }) }
+    if symbols == "off" { return Ok(KovaObsLookup { base: 0, reason: "debug_info_missing", native: None, table: None, owner: None }) }
     let explicit = str_starts_with(symbols,"file:")
     if key.kind == 0 || key.id == "" {
         if explicit { return Err("build_id_missing") }
-        return Ok(KovaObsLookup { native: None, table: None, owner: None, reason: "build_id_missing" })
+        return Ok(KovaObsLookup { base: 0, native: None, table: None, owner: None, reason: "build_id_missing" })
     }
     let mut paths = Vec[KovaObsCandidate].new()
     defer paths.drop()
@@ -1271,7 +1271,7 @@ fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: 
                 reason = error
                 continue
             }
-            return Ok(KovaObsLookup { native: Some(image), base: base, table: None, owner: None })
+            return Ok(KovaObsLookup { reason: "debug_info_missing", native: Some(image), base: base, table: None, owner: None })
         }
         let bytes = hfc_read_bytes(real,268435456) catch { continue }
         let table = kova_obs_read_symbols(bytes,key) catch error {
@@ -1280,27 +1280,27 @@ fn kova_obs_lookup(key: KovaObsIdentity, path: String, symbols: String, stores: 
             reason = error
             continue
         }
-        return Ok(KovaObsLookup { native: None, owner: Some(bytes), table: Some(table) })
+        return Ok(KovaObsLookup { base: 0, reason: "debug_info_missing", native: None, owner: Some(bytes), table: Some(table) })
     }
     if explicit { return Err(reason) }
-    return Ok(KovaObsLookup { native: None, table: None, owner: None, reason: reason })
+    return Ok(KovaObsLookup { base: 0, native: None, table: None, owner: None, reason: reason })
 }
 
 fn kova_obs_resolve_id(source: KovaObsLookup, id: u32) -> KovaObsSymbolResult {
-    if id == 0 { return KovaObsSymbolResult { status: "location_missing" } }
+    if id == 0 { return KovaObsSymbolResult { loc: "", fn_name: "", status: "location_missing" } }
     if let Some(table) = source.table { return kova_obs_symbolize(table,id) }
     if let Some(image) = source.native {
-        if id < 0x80000000 { return KovaObsSymbolResult { status: "debug_info_missing" } }
+        if id < 0x80000000 { return KovaObsSymbolResult { loc: "", fn_name: "", status: "debug_info_missing" } }
         let rva = builtin.to[u64](id & 0x7fffffff)
-        if source.base > 18446744073709551615-rva { return KovaObsSymbolResult { status: "address_unmapped" } }
+        if source.base > 18446744073709551615-rva { return KovaObsSymbolResult { loc: "", fn_name: "", status: "address_unmapped" } }
         let chain = DomainVec[HddInlineFrame].new()
         defer chain.drop()
-        hdd_symbolize(image,source.base+rva,chain) catch { return KovaObsSymbolResult { status: "debug_info_missing" } }
-        if chain.len() == 0 { return KovaObsSymbolResult { status: "address_unmapped" } }
+        hdd_symbolize(image,source.base+rva,chain) catch { return KovaObsSymbolResult { loc: "", fn_name: "", status: "debug_info_missing" } }
+        if chain.len() == 0 { return KovaObsSymbolResult { loc: "", fn_name: "", status: "address_unmapped" } }
         let frame = chain.index_get(0)
         return kova_obs_location(frame.file,frame.function_name,frame.line,frame.column)
     }
-    return KovaObsSymbolResult { status: source.reason }
+    return KovaObsSymbolResult { loc: "", fn_name: "", status: source.reason }
 }
 
 fn kova_obs_header_lost(h: KovaObsHeader) -> u64 {

@@ -3,6 +3,7 @@
 package kova_stage1
 
 import daemon_protocol
+import direct_backend.{direct_host_default_triple}
 import daemon_flat_cas
 import driver_check.{driver_find_project_root}
 import driver_cli
@@ -75,7 +76,7 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
     let path = if real == "" { entry } else { real }
     let project = driver_find_project_root(path)
     let root = if project != "" { hps_real(project) } else { host_path_dirname(path) }
-    let mode = req.mode + if ends_with(path, "_test.kova") { "/test" } else { "/check" }
+    let mode = req.mode + (if req.strict_openness { "/strict" } else { "/compat" }) + if ends_with(path, "_test.kova") { "/test" } else { "/check" }
     let bundle = daemon_query_resolve_entry(req.cwd, req.sysroot_path)
     let mut i: i64 = 0
     while i < workspaces.len() {
@@ -84,7 +85,7 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
         if key.root == root && key.target == req.target && key.mode == mode && key.sysroot == bundle {
             let mut active = ws
             if active.dehydrated {
-                active.state = with (mem: active.arena) { daemon_query_state_new(active.compiler_exe) }
+                active.state = with (mem: active.arena) { daemon_query_state_for_bundle(active.compiler_exe, bundle) }
                 active.dehydrated = false
                 active.rehydrate_events += 1
             }
@@ -117,7 +118,7 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
     let cache = with (mem: workspace_arena) { flat_cas_new() }
     let shared_loads = if workspaces.is_empty() && bundle != "" { 1 } else { 0 }
     let shared_hits = if !workspaces.is_empty() && workspaces.index_get(0).shared_sysroot_key == bundle { 1 } else { 0 }
-    let query_state = with (mem: workspace_arena) { daemon_query_state_new(compiler) }
+    let query_state = with (mem: workspace_arena) { daemon_query_state_for_bundle(compiler, bundle) }
     let query_meta = query_state.qmeta.index_get(0)
     let ws = with (mem: workspace_arena) {
         WorkspaceDb {
@@ -147,7 +148,7 @@ fn workspace_response(ws: WorkspaceDb, cwd: String, path: String, bundle: String
     let source = unsafe { keel_read_file(path) }
     let key = flat_cas_key("query_pkg", sha256_hex(source), "", ws.key.target, ws.key.mode)
     let _ = flat_cas_store_contains(ws.flat_cas, key)
-    let resp = daemon_query_check_entry(ws.arena, ws.state, cwd, path, bundle)
+    let resp = daemon_query_check_entry(ws.arena, ws.state, cwd, path, bundle, ws.key.target)
     defer daemon_query_check_response_destroy(resp)
     let encoded = daemon_encode_query_check_response(resp)
     if let Ok(blob) = DomainBytes.owned_from_str(encoded) {
@@ -192,6 +193,12 @@ fn shared_sysroot_register(bundle: String, compiler: String) {
 }
 
 pub fn daemon_query_state_new(compiler_exe: String) -> DaemonQueryState {
+    return daemon_query_state_for_bundle(compiler_exe, "")
+}
+
+// A workspace is keyed by bundle. Loading the default first would retain
+// providers and experimental flags that the requested bundle omits.
+fn daemon_query_state_for_bundle(compiler_exe: String, requested: String) -> DaemonQueryState {
     let db = QueryDb.with_config(daemon_query_config_from_env())
     let qmeta = DomainVec[DaemonQueryMeta].with_capacity(1)
     qmeta.push(DaemonQueryMeta {
@@ -202,7 +209,7 @@ pub fn daemon_query_state_new(compiler_exe: String) -> DaemonQueryState {
         query_checks_served: 0,
     })
     let state = DaemonQueryState { db: db, qmeta: qmeta }
-    let bundle = sysroot_find_existing_bundle(compiler_exe)
+    let bundle = if requested != "" { requested } else { sysroot_find_existing_bundle(compiler_exe) }
     shared_sysroot_register(bundle, compiler_exe)
     if bundle != "" {
         let _ = daemon_query_hydrate_sysroot(state, bundle)
@@ -315,6 +322,8 @@ struct DiscoveredPkg {
     pkg_name: String,
     file_ids: DomainVec[u32],
     imports: DomainVec[String],
+    deps: DomainVec[u32],
+    bindings: String,
 }
 
 fn daemon_query_destroy_discovered(pkgs: DomainVec[DiscoveredPkg]) {
@@ -325,13 +334,22 @@ fn daemon_query_destroy_discovered(pkgs: DomainVec[DiscoveredPkg]) {
         let imports = p.imports
         file_ids.destroy()
         imports.destroy()
+        p.deps.destroy()
         i += 1
     }
     pkgs.destroy()
 }
 
-fn daemon_query_register_or_refresh_file(db: QueryDb, path: String) -> Result[(u32, String), String] {
+fn daemon_query_register_or_refresh_file(db: QueryDb, path: String, target: String) -> Result[(u32, String), String] {
     let path = scan_normalize_path(path)
+    // A header stores projected declarations, never refresh it as raw source.
+    if ends_with(path, ".bmeta") {
+        let st = query_stat_file(path)
+        if !st.exists { return Err("file not found: " + path) }
+        let raw = copy_string(unsafe { keel_read_file(path) })
+        let triple = if target == "" { direct_host_default_triple(host_os(), host_arch()) } else { target }
+        return scan_register_input(db, copy_string(path), raw, st.mtime_ns, st.size, triple)
+    }
     if let Some(existing_fid) = db.file_by_path.get(path) {
         let _changed = db.refresh_file_from_disk(existing_fid)?
         let content = db.files.index_get(qdb_i64(existing_fid)).content
@@ -363,7 +381,7 @@ fn daemon_query_make_error_resp(entry: String, msg: String, state: DaemonQuerySt
 
 pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
                                 cwd: String, entry_path: String,
-                                sysroot_override: String) -> DaemonQueryCheckResponse {
+                                sysroot_override: String, target: String) -> DaemonQueryCheckResponse {
     let started_ns = unsafe { keel_monotonic_now_ns() }
     return with (mem: server_arena) {
         if sysroot_override != "" {
@@ -396,24 +414,40 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
         queue.push(entry_abs)
         let _ = visited.insert(entry_abs, true)
 
-        let discovered = DomainVec[DiscoveredPkg].with_capacity(8)
+        // A refresh of a previously valid header must also be isolated until
+        // its dependency pins pass. Keep the projected bytes for publication.
+        let headers = QueryDb.new()
+        defer headers.destroy()
+        let mut discovered = DomainVec[DiscoveredPkg].with_capacity(8)
         defer daemon_query_destroy_discovered(discovered)
         let disc_by_name = DomainMap[String, i64].with_capacity(8)
         defer disc_by_name.destroy()
 
+        let experimental = DomainMap[String, String].with_capacity(8)
+        defer experimental.destroy()
+        // Hydrated providers share a sentinel and never enter the source queue.
+        for provider in state.db.experimental_sysroot_packages {
+            let _ = experimental.insert(provider, provider)
+        }
         let mut q_head: i64 = 0
         while q_head < queue.len() {
             let cur_path = queue.index_get(q_head)
             q_head += 1
-            let (fid, content) = daemon_query_register_or_refresh_file(state.db, cur_path) catch err_msg {
+            let input_db = if ends_with(cur_path, ".bmeta") { headers } else { state.db }
+            let (fid, content) = daemon_query_register_or_refresh_file(input_db, cur_path, target) catch err_msg {
                 return daemon_query_make_error_resp(entry_abs, err_msg, state, started_ns)
             }
             let hdr = scan_package_imports(content)
-            let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { cur_path })
+            let file = input_db.files.index_get(qdb_i64(fid))
+            let pname = copy_string(if file.published_instance != "" { file.resolved_package }
+                                    else if hdr.pkg_name != "" { hdr.pkg_name } else { cur_path })
+            if scan_package_experimental(content) {
+                let _ = experimental.insert(pname, scan_declared_package(pname))
+            }
             let _ = file_pkg_map.insert(cur_path, pname)
 
             // Multi-file package discovery for EVERY discovered package directory (once per dir+pkg)!
-            if !str_eq(hdr.pkg_name, "") {
+            if file.published_instance == "" && !str_eq(hdr.pkg_name, "") {
                 let pdir = scan_path_dirname(cur_path)
                 let dir_key = copy_string(pdir + "\n" + pname)
                 if !scanned_pkg_dirs.contains(dir_key) {
@@ -441,12 +475,14 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
                     pkg_name: pname,
                     file_ids: DomainVec[u32].with_capacity(4),
                     imports: DomainVec[String].with_capacity(8),
+                    deps: DomainVec[u32].new(),
+                    bindings: ""
                 })
                 let _ = disc_by_name.insert(pname, idx)
                 idx
             }
             let drec = discovered.index_get(d_idx)
-            if !vec_contains_u32(drec.file_ids, fid) { drec.file_ids.push(fid) }
+            if file.published_instance == "" && !vec_contains_u32(drec.file_ids, fid) { drec.file_ids.push(fid) }
 
             let mut ii: i64 = 0
             while ii < hdr.imports.len() {
@@ -470,7 +506,11 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
                 } else if !disc_by_name.contains(imp) {
                     let resolved_files = DomainVec[String].with_capacity(4)
                     defer resolved_files.destroy()
-                    if scan_resolve_import_files(imp, roots, include_tests, resolved_files) {
+                    let resolved = scan_resolve_import_files(imp, roots, include_tests, resolved_files)
+                    if !resolved && resolved_files.len() == 0 {
+                        scan_find_header(scan_path_dirname(cur_path), imp, resolved_files)
+                    }
+                    if resolved_files.len() > 0 {
                         let mut rfi: i64 = 0
                         while rfi < resolved_files.len() {
                             let rcopy = copy_string(resolved_files.index_get(rfi))
@@ -489,10 +529,26 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
             hdr.destroy()
         }
 
-        // Phase 1: Ensure every discovered package exists in QueryDb so pkg_by_name has all IDs.
-        let initial_pkg_count = state.db.pkgs.len()
-        let empty_deps = DomainVec[u32].new()
-        defer empty_deps.destroy()
+        // Predict the IDs register_package will allocate in discovery order.
+        // Existing records borrow their vectors from the DB, proposed records
+        // borrow theirs from discovered. Only the outer vector is owned here.
+        let mut proposed = DomainVec[PkgRecord].with_capacity(state.db.pkgs.len() + discovered.len())
+        defer proposed.destroy()
+        let names = DomainMap[String, u32].with_capacity(state.db.pkgs.len() + discovered.len())
+        defer names.destroy()
+        for rec in state.db.pkgs {
+            proposed.push(rec)
+            let _ = names.insert(rec.pkg_name, rec.pkg_id)
+        }
+        let file_base = state.db.files.len()
+        for header in headers.files {
+            let Some(idx) = disc_by_name.get(header.resolved_package) else {
+                return daemon_query_make_error_resp(entry_abs, "missing package for " + header.path, state, started_ns)
+            }
+            discovered.index_get(idx).file_ids.push(qdb_u32(file_base + qdb_i64(header.file_id)))
+        }
+        let empty_rdeps = DomainVec[u32].new()
+        defer empty_rdeps.destroy()
         let alias_to_pid = DomainMap[String, u32].with_capacity(discovered.len() + 8)
         defer alias_to_pid.destroy()
         let alias_ambig = DomainMap[String, bool].with_capacity(8)
@@ -501,10 +557,16 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
         while pi < discovered.len() {
             let dp = discovered.index_get(pi)
             qscan_sort_u32_vec(dp.file_ids)
-            let pid = if let Some(ex_pid) = state.db.pkg_by_name.get(dp.pkg_name) {
-                ex_pid
+            let pid = names.get(dp.pkg_name) ?? qdb_u32(proposed.len())
+            let rec = PkgRecord {
+                pkg_id: pid, pkg_name: dp.pkg_name, file_ids: dp.file_ids,
+                file_order_changed: false, dep_pkg_ids: dp.deps, rdep_pkg_ids: empty_rdeps
+            }
+            if qdb_i64(pid) == proposed.len() {
+                proposed.push(rec)
+                let _ = names.insert(dp.pkg_name, pid)
             } else {
-                state.db.register_package(dp.pkg_name, dp.file_ids, empty_deps)
+                proposed.index_set(qdb_i64(pid), rec)
             }
             scan_register_leaf_alias(dp.pkg_name, pid, alias_to_pid, alias_ambig)
             pi += 1
@@ -520,7 +582,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
                 k += 1
                 if let Some(fpath) = import_file_map.get(imp) {
                     if let Some(target_pname) = file_pkg_map.get(fpath) {
-                        if let Some(target_pid) = state.db.pkg_by_name.get(target_pname) {
+                        if let Some(target_pid) = names.get(target_pname) {
                             let _ = alias_to_pid.insert(imp, target_pid)
                         }
                     }
@@ -529,30 +591,82 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
             pi += 1
         }
 
-        // Phase 2: Wire dependency edges (including pre-hydrated std.sysroot + short-alias packages!) and rebuild rdeps.
+        // Resolve against the proposed graph, including sysroot and short aliases.
         pi = 0
         while pi < discovered.len() {
-            let dp = discovered.index_get(pi)
-            let my_pid = state.db.pkg_by_name.get(dp.pkg_name) ?? { 0 }
-            let dep_pids = DomainVec[u32].with_capacity(dp.imports.len())
+            let mut dp = discovered.index_get(pi)
+            let my_pid = names.get(dp.pkg_name) ?? { 0 }
+            let mut bindings = ""
+            let dep_pids = dp.deps
             let mut k: i64 = 0
             while k < dp.imports.len() {
                 let imp = dp.imports.index_get(k)
                 k += 1
-                if let Some(dep_pid) = resolve_import_to_pkg_with_aliases(imp, state.db.pkg_by_name, alias_to_pid) {
+                if let Some(dep_pid) = resolve_import_to_pkg_with_aliases(imp, names, alias_to_pid) {
+                    let dep = proposed.index_get(qdb_i64(dep_pid))
+                    if starts_with(dep.pkg_name, "ki_") {
+                        bindings = bindings + imp + "=" + dep.pkg_name + "\n"
+                    }
                     if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) {
                         dep_pids.push(dep_pid)
                     }
                 }
             }
             qscan_sort_u32_vec(dep_pids)
-            if qdb_i64(my_pid) >= initial_pkg_count {
-                state.db.set_package_deps_for_scan(my_pid, dep_pids)
-            } else {
-                let _ = state.db.register_package(dp.pkg_name, dp.file_ids, dep_pids)
+            if !dp.file_ids.is_empty() && qdb_i64(dp.file_ids.index_get(0)) < file_base {
+                let consumer = state.db.files.index_get(qdb_i64(dp.file_ids.index_get(0))).path
+                if roots.std_dir == "" || !starts_with(consumer, roots.std_dir + "/") {
+                    for provider in proposed {
+                        bindings = bindings + scan_experimental_binding(consumer, roots, dp.pkg_name, provider.pkg_name, experimental)
+                    }
+                }
             }
-            dep_pids.destroy()
+            dp.bindings = bindings
+            discovered.index_set(pi, dp)
             pi += 1
+        }
+        let inputs = DomainVec[FileTextEntry].new()
+        defer inputs.destroy()
+        if !headers.files.is_empty() {
+            for file in state.db.files { inputs.push(file) }
+            for header in headers.files { inputs.push(header) }
+        }
+        let files_to_check = if inputs.is_empty() { state.db.files } else { inputs }
+        scan_validate_header_graph(files_to_check, proposed, names) catch msg {
+            return daemon_query_make_error_resp(entry_abs, msg, state, started_ns)
+        }
+
+        // Validation guarantees a header is the sole file in its package.
+        // Publish the exact projection checked above, without rereading disk.
+        for dp in discovered {
+            let mut ids = dp.file_ids
+            if ids.len() == 1 && qdb_i64(ids.index_get(0)) >= file_base {
+                let header = headers.files.index_get(qdb_i64(ids.index_get(0)) - file_base)
+                let id = state.db.register_file(header.path, header.content, header.mtime_ns, header.size)
+                let mut entries = state.db.files
+                let mut entry = entries.index_get(qdb_i64(id))
+                entry.resolved_imports = header.resolved_imports
+                entry.resolved_package = header.resolved_package
+                entry.published_instance = header.published_instance
+                entry.published_dependencies = header.published_dependencies
+                entry.content_hash = header.content_hash
+                entries.index_set(qdb_i64(id), entry)
+                ids.index_set(0, id)
+            }
+            // Header registration reinstalls its own metadata. Source files may
+            // retain bindings from a previous traversal of the same workspace.
+            let mut files = state.db.files
+            for fid in dp.file_ids {
+                let mut file = files.index_get(qdb_i64(fid))
+                if file.published_instance == "" && file.resolved_imports != "" {
+                    file.resolved_imports = ""
+                    file.resolved_package = ""
+                    file.content_hash = query_hash_fnv64(file.content)
+                    files.index_set(qdb_i64(fid), file)
+                }
+            }
+            scan_bind_files(state.db, dp.file_ids, dp.pkg_name, dp.bindings)
+            let _ = state.db.register_package(dp.pkg_name, dp.file_ids, dp.deps)
         }
         state.db.rebuild_reverse_deps()
 
@@ -720,15 +834,14 @@ pub fn daemon_query_render_check_output(resp: DaemonQueryCheckResponse, json_mod
 
 @allow(W1210, reason: "Standalone query-check arena retires immediately after returning")
 pub fn daemon_query_check_standalone(compiler_exe: String, cwd: String, entry_path: String,
-                                     json_mode: bool,
+                                     sysroot_override: String, target: String, json_mode: bool,
                                      out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     let arena = ArenaMgr.unbounded()
     defer arena.destroy()
     return with (mem: arena) {
-        let state = daemon_query_state_new(compiler_exe)
+        let state = daemon_query_state_for_bundle(compiler_exe, sysroot_override)
         defer daemon_query_state_destroy(state)
-        let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
-        let resp = daemon_query_check_entry(arena, state, cwd, entry_path, sysroot_override)
+        let resp = daemon_query_check_entry(arena, state, cwd, entry_path, sysroot_override, target)
         defer daemon_query_check_response_destroy(resp)
         daemon_query_render_check_output(resp, json_mode, out, err)
     }

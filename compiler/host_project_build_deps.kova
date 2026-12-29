@@ -5,7 +5,8 @@ import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
 import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
 import stage1.storage.manifest.{domain_path_excluded, domain_path_segments, domain_host_allowed}
-import std.text.{split_vec}
+import std.text.{split_vec, copy_string}
+import std.crypto.{blake3_hex}
 import runtime_abi
 import host_platform
 import llvm_ir_lower.{
@@ -212,7 +213,8 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
     if !compatible { return Err("package identity or version mismatch for " + dep.alias) }
     // Consumers precede providers in the source closure and in native link order.
     state.sources.push(DependencySource { root: root, alias: dep.alias, package: m.name, manifest: m,
-        importer: importer.name, requester: requester })
+        importer: importer.name, requester: requester,
+        selection_metadata: "", candidate_identity: "", staging: "" })
     state.options.push(options)
     retained = true
     if !known { hpb_walk_dependencies(state, root, parsed, checkout_root, fetch, domain)? }
@@ -249,7 +251,7 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     let roots = DomainVec[String].new()
     defer roots.drop()
     let owner = match workspace { Some(w) => w.root, None => location.root }
-    if let Some(w) = workspace { hpb_workspace_scope(w, HpbWorkspaceScope { all: true }, roots)? }
+    if let Some(w) = workspace { hpb_workspace_scope(w, HpbWorkspaceScope { libc_mode: "", all: true, packages: "" }, roots)? }
     else { roots.push(owner) }
     let lock = fetch_prior(owner)?
     defer fetch_lock_destroy(lock)
@@ -276,8 +278,22 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     return Ok(void)
 }
 
-pub fn host_load_locked_dependency_roots(input: String) -> Result[(bool, DomainVec[String]), String] {
-    let locked_roots = DomainVec[String].new()
+// One edge per importer spelling. No manifest vectors survive FetchState.
+pub struct LockedDependency {
+    pub root: String,
+    pub package: String,
+    pub importer: String,
+    pub alias: String,
+    pub instance: String,
+    pub version: String,
+    pub source: String,
+    pub digest: String,
+    pub revision: String,
+    pub subdir: String,
+}
+
+pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, DomainVec[LockedDependency]), String] {
+    let locked_roots = DomainVec[LockedDependency].new()
     let mut ok = false
     defer { if !ok { locked_roots.drop() } }
     if input == "" { ok = true; return Ok((false, locked_roots)) }
@@ -317,7 +333,7 @@ pub fn host_load_locked_dependency_roots(input: String) -> Result[(bool, DomainV
     defer fetch_state_destroy(state)
     let member_roots = DomainVec[String].new()
     defer member_roots.drop()
-    if let Some(w) = workspace { hpb_workspace_scope(w, HpbWorkspaceScope { all: true }, member_roots)? }
+    if let Some(w) = workspace { hpb_workspace_scope(w, HpbWorkspaceScope { libc_mode: "", all: true, packages: "" }, member_roots)? }
     else { member_roots.push(owner) }
     state.load_manifest = Some(|r: String| {
         let member_ws: Option[HpbWorkspace] = if hpb_contains(member_roots, r) { workspace } else { None }
@@ -329,9 +345,24 @@ pub fn host_load_locked_dependency_roots(input: String) -> Result[(bool, DomainV
     dependencies.drop()
     fetch_solver_apply(state)?
     for i in 0..state.sources.len() {
-        let dep_root = state.sources.index_get(i).root
-        if dep_root != "" && !hpb_contains(locked_roots, dep_root) {
-            locked_roots.push(dep_root)
+        let src = state.sources.index_get(i)
+        if src.root == "" { continue }
+        let pin = state.result.entries.index_get(i)
+        // Local Git URLs are installation paths. Use the locked revision and
+        // tree in that case. Path pins are relative to the declaring manifest.
+        let origin = if build_text_starts(pin.url, "git+https://") || build_text_starts(pin.url, "path:") { pin.url } else { "" }
+        let id = blake3_hex("kova.package.v1\n" + origin + "\n" + pin.git_revision + "\n" +
+            pin.subdir + "\n" + pin.hash + "\n" + src.package + "\n" + src.manifest.version +
+            "\n" + src.manifest.edition + "\n" + src.selection_metadata)
+        for edge in state.import_edges {
+            if edge.package != src.package { continue }
+            locked_roots.push(LockedDependency {
+                root: copy_string(src.root), package: copy_string(src.package),
+                importer: copy_string(edge.importer), alias: copy_string(edge.alias), instance: id,
+                version: copy_string(src.manifest.version), source: copy_string(pin.url),
+                digest: copy_string(pin.hash), revision: copy_string(pin.git_revision),
+                subdir: copy_string(pin.subdir)
+            })
         }
     }
     ok = true

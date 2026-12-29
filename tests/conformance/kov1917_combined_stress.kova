@@ -162,9 +162,9 @@ impl Drop for SharedResourceState {
         drop(move ledger_a)
         drop(move ledger_b)
         drop(move root_ledger)
-        pool_a.destroy()
-        pool_b.destroy()
-        parent_pool.destroy()
+        unsafe { pool_a.destroy() }
+        unsafe { pool_b.destroy() }
+        unsafe { parent_pool.destroy() }
     }
 }
 
@@ -209,12 +209,12 @@ impl Drop for StressLease {
             st.stale_handle_checks += 1
             if use_a {
                 st.ledger_a.uncharge(bytes_charged)
-                assert_msg(st.pool_a.free_slot(child_slot), "drop: pool_a.free_slot failed")
+                assert_msg(unsafe { st.pool_a.free_slot(child_slot) }, "drop: pool_a.free_slot failed")
             } else {
                 st.ledger_b.uncharge(bytes_charged)
-                assert_msg(st.pool_b.free_slot(child_slot), "drop: pool_b.free_slot failed")
+                assert_msg(unsafe { st.pool_b.free_slot(child_slot) }, "drop: pool_b.free_slot failed")
             }
-            assert_msg(st.parent_pool.free_slot(parent_token), "drop: parent_pool.free_slot failed")
+            assert_msg(unsafe { st.parent_pool.free_slot(parent_token) }, "drop: parent_pool.free_slot failed")
             st.seq_counter += 1
             let idx = builtin.to[i64](obj_handle.slot_index())
             if idx >= 0 && idx < 4 {
@@ -309,14 +309,14 @@ fn try_acquire_stress_lease(
         // 3. Reserve child pool slot.
         let cslot = if use_a { st.pool_a.alloc_slot() } else { st.pool_b.alloc_slot() }
         if cslot == 0 {
-            assert(st.parent_pool.free_slot(ptok))
+            assert(unsafe { st.parent_pool.free_slot(ptok) })
             if use_a { st.ledger_a.uncharge(bytes) } else { st.ledger_b.uncharge(bytes) }
             return None
         }
         // 4. Insert into bounded ObjectPool (cap=3), verifying reuse timing if prior drop happened.
         let handle = st.obj_pool.try_insert(SlotRecord { job_id: job_id, generation_tag: job_id }) catch {
-            if use_a { assert(st.pool_a.free_slot(cslot)) } else { assert(st.pool_b.free_slot(cslot)) }
-            assert(st.parent_pool.free_slot(ptok))
+            if use_a { assert(unsafe { st.pool_a.free_slot(cslot) }) } else { assert(unsafe { st.pool_b.free_slot(cslot) }) }
+            assert(unsafe { st.parent_pool.free_slot(ptok) })
             if use_a { st.ledger_a.uncharge(bytes) } else { st.ledger_b.uncharge(bytes) }
             return None
         }
@@ -580,6 +580,12 @@ fn test_combined_handoff_reuse_obs_overflow_and_budget_exhaustion() {
                 if !hold_released && live_budget_rejections >= 2 {
                     hold_released = true
                     hold_release_comp.complete()
+                    // A yield alone can let the producer exhaust every attempt
+                    // before the consumer returns any of the three held slots.
+                    while atomic_load_i64(c_dropped, .Acquire) == 0 {
+                        assert(!overall_deadline.expired())
+                        unsafe { kova_carrier_yield_once() }
+                    }
                 }
                 // Yield cooperatively so consumer drains a slot before next wave.
                 unsafe { kova_carrier_yield_once() }

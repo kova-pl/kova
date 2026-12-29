@@ -14,6 +14,7 @@ import host_frontend_cache.{hfc_read_bytes}
 import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
 import kinds.{TOK_IDENT, TOK_STR}
 import kova_obs_core.{kova_obs_header}
+import kova_comptime_check.{cc_has_project_rules}
 import kova_hir_borrow.{hir_run_borrow_pass_for_target}
 import kova_hir_check.{hir_run_check_pass_with_templates}
 import kova_hir_check_closures.{FnCheckState}
@@ -107,7 +108,7 @@ import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, ends_with
 import std.time.{Duration, unix_now_ms}
 
 pub fn driver_verify_usage() -> String {
-    return "Usage: kova verify [options] <file|dir>...\n\n" +
+    return ("Usage: kova verify [options] <file|dir>...\n\n" +
         "  --framework-evidence <json>  Scoped framework observations for one source\n" +
         "  --framework-gate             Require complete, current scoped evidence\n" +
         "Formally verify Kova contracts (@requires, @ensures, @invariant, @loop_invariant)\n" +
@@ -121,8 +122,8 @@ pub fn driver_verify_usage() -> String {
         "  --emit-receipt <path>        Write verification receipt JSON (schema: kova.verify.receipt.v1)\n" +
         "  --revoke-rule-version <id>   Reject receipts from this verifier version (repeatable)\n" +
         "  --check-receipt <path>       Validate cached receipt against current digests (verdict: STALE on drift)\n" +
-        "  --solver <path>              Path to z3 binary (overrides Z3_BIN and PATH)\n" +
-        "  --timeout-ms <ms>            Per-VC solver timeout in milliseconds (default: 10000)\n" +
+        "  --solver <path>              Path to z3 binary (overrides Z3_BIN and PATH)\n") +
+        ("  --timeout-ms <ms>            Per-VC solver timeout in milliseconds (default: 10000)\n" +
         "  --rlimit <n>                 Per-VC SMT solver resource limit (0 = unlimited)\n" +
         "  --replay-counterexamples     Compile and replay concrete counterexamples at runtime (flags model_divergence)\n" +
         "  --fn <name>                  Verify only the exact named function\n" +
@@ -134,13 +135,13 @@ pub fn driver_verify_usage() -> String {
         "Subcommands:\n" +
         "  reconcile [options]          Reconcile proof facts/receipts with OBS observations,\n" +
         "                               isolate same-build conflicts, and verify post-fix recovery (RFC 0053)\n\n" +
-        "Exit codes & RFC 0012 verdicts:\n" +
-        "  0   PROVED (all >0 goals proved, 0 skips/premises), PREMISED (proved with @trusted_premise/assume),\n" +
+        "Exit codes & RFC 0012 verdicts:\n") +
+        ("  0   PROVED (all >0 goals proved, 0 skips/premises), PREMISED (proved with @trusted_premise/assume),\n" +
         "      NOT_CHECKED (export-only), or NO_GOALS (0 matching verification goals)\n" +
         "  10  FAILED (counterexample), TIMEOUT (solver timeout), UNKNOWN (solver unknown/unsupported),\n" +
         "      or PARTIAL (some goals proved, >=1 target skipped/uninstantiated/unsupported)\n" +
         "  11  STALE (cached verification receipt invalidated by config/source/dependency/certificate/scope change)\n" +
-        "  2   INFRA_ERROR (invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error)\n"
+        "  2   INFRA_ERROR (invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error)\n")
 }
 
 fn driver_verify_wave_a_value(argv: DomainVec[String], mut i: i64, name: String) -> Result[String, String] {
@@ -150,6 +151,55 @@ fn driver_verify_wave_a_value(argv: DomainVec[String], mut i: i64, name: String)
     let value = argv.index_get(i)
     i += 1
     return Ok(value)
+}
+
+// Before a source proof or even export-only run, honor project-mandatory
+// third-party rules. The existing check pipeline owns grant parsing,
+// lock/package identity validation, advisory/required policy, KOV-1809
+// isolation, and fuel; verify only routes into it and never runs a checker.
+fn verify_enforce_project_rules(sources: DomainVec[String], compiler_exe: String,
+                                out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    for source in sources {
+        if !cc_has_project_rules(source) { continue }
+        let mut check = Cmd.new(compiler_exe) catch {
+            return driver_write("kova verify: error: cannot start rule check\n", err, VERIFY_EXIT_USAGE)
+        }
+        check.set_timeout(Duration.from_millis(240000))
+        check.set_max_output_bytes(16777216)
+        check.push_arg("check")
+        check.push_arg(source)
+        check.push_arg("--format=json")
+        let checked = (move check).output() catch {
+            return driver_write("kova verify: error: check pipeline unavailable for project rules\n", err, VERIFY_EXIT_USAGE)
+        }
+        defer checked.drop()
+        let raw = checked.stdout_str() catch { "" }
+        let detail = trim(checked.stderr_str() catch { "" })
+        if checked.exit_code != 0 {
+            if detail != "" {
+                let mut message = detail
+                let budget = byte_len(message)
+                if budget > 4096 { message = byte_slice(message, 0, 4096) }
+                return driver_write("kova verify: INFRA_ERROR: " + message + "\n",
+                                    err, VERIFY_EXIT_USAGE)
+            }
+            if raw == "" {
+                return driver_write("kova verify: INFRA_ERROR: project rule check failed\n",
+                                    err, VERIFY_EXIT_USAGE)
+            }
+            let mut message = raw
+            let budget = byte_len(message)
+            message = if budget > 4096 { byte_slice(message, 0, 4096) } else { message }
+            return driver_write("kova verify: INFRA_ERROR: " + message + "\n", err, VERIFY_EXIT_USAGE)
+        }
+        if detail != "" {
+            let mut message = detail
+            let budget = byte_len(message)
+            if budget > 4096 { message = byte_slice(message, 0, 4096) }
+            return driver_write("kova verify: INFRA_ERROR: " + message + "\n", err, VERIFY_EXIT_USAGE)
+        }
+    }
+    return DRIVER_SUCCESS
 }
 
 // ── Verifier Loop Invariant Extraction (`@loop_invariant` on `while`) ─────────
@@ -322,6 +372,7 @@ fn verify_check_while_annotations(asts: DomainVec[AstArena], streams: DomainVec[
         st.scope_depth = saved_depth
         if eid != HIR_NONE {
             contracts.push(HirContract {
+                public_source: false,
                 kind: HIR_CONTRACT_LOOP_INVARIANT,
                 owner_id: stmt_id,
                 expr_id: eid,
@@ -638,7 +689,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     // Check if the target file imports upstream packages; if so, compile upstream via QueryDb.
     let hdr = scan_package_imports_detailed(src)
     defer hdr.destroy()
-    let merged_exports = PkgExports.new("")
+    let mut merged_exports = PkgExports.new("")
     defer merged_exports.destroy()
     let upstream_hirs = DomainVec[TypedHir].new()
     defer upstream_hirs.destroy()
@@ -842,6 +893,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                 report.error_message = "cannot compile proof dependencies for " + norm
                 return report
             }
+            merged_exports.verified_std_mem = db.verified_manager_package() != HIR_NONE
             for pe in db.pkg_exports {
                 if pe.has_exports { merged_exports.merge_from(pe.exports) }
             }
@@ -1418,7 +1470,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 runtime_result: "",
                 runtime_exit_code: 0,
                 detail: if r.kind == "premise_consistency" { "entry satisfiability has no runtime counterexample" }
-                    else { "bounded unroll limit check is a solver bound check, not a runtime violation" },
+                    else { "bounded unroll limit check is a solver bound check, not a runtime violation" }
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1442,7 +1494,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: "",
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: "target function signature unavailable for replay",
+                detail: "target function signature unavailable for replay"
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1509,7 +1561,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: skip_reason,
+                detail: skip_reason
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1525,7 +1577,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: "cannot read source file for replay: " + rerr,
+                detail: "cannot read source file for replay: " + rerr
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1601,7 +1653,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: "failed to write temporary replay harness",
+                detail: "failed to write temporary replay harness"
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1635,7 +1687,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: build_code,
-                detail: "replay harness failed to compile: " + bdetail,
+                detail: "replay harness failed to compile: " + bdetail
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1664,7 +1716,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: -1,
-                detail: "failed to execute compiled replay binary",
+                detail: "failed to execute compiled replay binary"
             }
             report.results.index_set(ri, r)
             ri += 1
@@ -1682,7 +1734,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                         runtime_result: rt_val,
                         runtime_exit_code: run_code,
                         detail: "model_divergence: SMT predicted safety violation `" + r.goal_name +
-                            "`, but runtime replay exited 0 cleanly with result=" + rt_val,
+                            "`, but runtime replay exited 0 cleanly with result=" + rt_val
                     }
                     report.replay_diverged += 1
                     tgt.model_divergence = true
@@ -1696,7 +1748,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                             runtime_result: rt_val,
                             runtime_exit_code: run_code,
                             detail: "model_divergence: runtime replay returned `" + rt_val +
-                                "`, disagreeing with SMT model result `" + smt_res + "`",
+                                "`, disagreeing with SMT model result `" + smt_res + "`"
                         }
                         report.replay_diverged += 1
                         tgt.model_divergence = true
@@ -1708,7 +1760,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                             smt_result: smt_res,
                             runtime_result: rt_val,
                             runtime_exit_code: run_code,
-                            detail: "model_divergence: SMT predicted @ensures violation, but runtime replay satisfied debug @ensures and exited 0 (result=" + rt_val + ")",
+                            detail: "model_divergence: SMT predicted @ensures violation, but runtime replay satisfied debug @ensures and exited 0 (result=" + rt_val + ")"
                         }
                         report.replay_diverged += 1
                         tgt.model_divergence = true
@@ -1720,7 +1772,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                             smt_result: smt_res,
                             runtime_result: rt_val,
                             runtime_exit_code: run_code,
-                            detail: "runtime replay reproduced SMT result `" + rt_val + "`",
+                            detail: "runtime replay reproduced SMT result `" + rt_val + "`"
                         }
                         report.replay_confirmed += 1
                     }
@@ -1732,7 +1784,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                         runtime_result: rt_val,
                         runtime_exit_code: run_code,
                         detail: "model_divergence: runtime replay returned `" + rt_val +
-                            "`, disagreeing with SMT model result `" + smt_res + "`",
+                            "`, disagreeing with SMT model result `" + smt_res + "`"
                     }
                     report.replay_diverged += 1
                     tgt.model_divergence = true
@@ -1744,7 +1796,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                         smt_result: smt_res,
                         runtime_result: rt_val,
                         runtime_exit_code: run_code,
-                        detail: "runtime replay completed with result `" + rt_val + "`",
+                        detail: "runtime replay completed with result `" + rt_val + "`"
                     }
                     report.replay_confirmed += 1
                 }
@@ -1755,7 +1807,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                     smt_result: smt_res,
                     runtime_result: "",
                     runtime_exit_code: run_code,
-                    detail: "replay harness exited 0 without emitting replay marker",
+                    detail: "replay harness exited 0 without emitting replay marker"
                 }
             }
         } else if contains(combined, "contract violation: @requires(") {
@@ -1772,7 +1824,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                     smt_result: smt_res,
                     runtime_result: "trapped(callee @requires, exit=" + fmt_i64(run_code) + ")",
                     runtime_exit_code: run_code,
-                    detail: "runtime replay confirmed callee @requires violation (`" + r.goal_name + "`, exit " + fmt_i64(run_code) + ")",
+                    detail: "runtime replay confirmed callee @requires violation (`" + r.goal_name + "`, exit " + fmt_i64(run_code) + ")"
                 }
                 report.replay_confirmed += 1
             } else {
@@ -1782,7 +1834,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                     smt_result: smt_res,
                     runtime_result: "trapped(@requires)",
                     runtime_exit_code: run_code,
-                    detail: "model_divergence: SMT counterexample violated function @requires precondition at runtime",
+                    detail: "model_divergence: SMT counterexample violated function @requires precondition at runtime"
                 }
                 report.replay_diverged += 1
                 tgt.model_divergence = true
@@ -1800,7 +1852,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
                 smt_result: smt_res,
                 runtime_result: "trapped(exit=" + fmt_i64(run_code) + ")",
                 runtime_exit_code: run_code,
-                detail: kind_note,
+                detail: kind_note
             }
             report.replay_confirmed += 1
         }
@@ -1813,7 +1865,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
 // ── Proof-vs-OBS Conflict Reconciliation Subcommand (`kova verify reconcile`) ─
 
 pub fn driver_verify_reconcile_usage() -> String {
-    return "Usage: kova verify reconcile [options]\n\n" +
+    return ("Usage: kova verify reconcile [options]\n\n" +
         "Reconcile formal verification proofs/receipts with runtime OBS observations\n" +
         "(RFC 0053 + R22/R23): classify same-build contradictions, cross-build coexistence,\n" +
         "spec/rule/impl/model drift, and premise/probe gaps; isolate affected facts &\n" +
@@ -1824,8 +1876,8 @@ pub fn driver_verify_reconcile_usage() -> String {
         "  --receipt <path>                 Seed facts from kova verify receipt JSON (kova.verify.receipt.v1)\n" +
         "  --facts <path>                   Seed Mode-A facts from kova verify --emit-facts JSON (kova.verify.facts.v1)\n" +
         "  --build-id <id>                  Build ID for seeded --receipt/--facts\n" +
-        "  --build-generation <gen>         Build generation/epoch for seeded --receipt/--facts\n" +
-        "  --spec-version <ver>             Spec version for seeded --receipt/--facts\n" +
+        "  --build-generation <gen>         Build generation/epoch for seeded --receipt/--facts\n") +
+        ("  --spec-version <ver>             Spec version for seeded --receipt/--facts\n" +
         "  --rule-version <ver>             Rule version for seeded --receipt/--facts\n" +
         "  --impl-version <ver>             Implementation version for seeded --receipt/--facts\n" +
         "  --model-id <id>                  Model ID for seeded --receipt/--facts\n" +
@@ -1836,15 +1888,15 @@ pub fn driver_verify_reconcile_usage() -> String {
         "  --recover <path>                 Fresh post-fix recovery receipt JSON (repeatable)\n" +
         "  --recovery-build-id <id>         Post-fix build_id override for raw kova.verify.receipt.v1 recovery\n" +
         "  --recovery-spec-version <ver>    Spec version override for raw kova.verify.receipt.v1 recovery\n" +
-        "  --out-ledger <path>              Write updated conflict ledger JSON (kova.verify.conflict.ledger.v1)\n" +
-        "  --emit-effective-facts <path>    Write filtered Mode-A facts JSON excluding quarantined facts\n" +
+        "  --out-ledger <path>              Write updated conflict ledger JSON (kova.verify.conflict.ledger.v1)\n") +
+        ("  --emit-effective-facts <path>    Write filtered Mode-A facts JSON excluding quarantined facts\n" +
         "  --json                           Emit structured JSON report (schema: kova.verify.conflict.v1)\n" +
         "  --format <text|json|agent>       Select output format (text, json, or compact agent summary)\n" +
         "  -h, --help                       Show this help message\n\n" +
         "Exit codes:\n" +
         "  0   CLEAN / COEXIST / NON_APPLICABLE / NON_CONTRADICTION / RECOVERED (zero active quarantines)\n" +
         "  12  QUARANTINED or RECOVERY_REJECTED (active same-build contradiction or rejected recovery)\n" +
-        "  2   INFRA_ERROR (invalid CLI usage, malformed/duplicate JSON, or I/O error)\n"
+        "  2   INFRA_ERROR (invalid CLI usage, malformed/duplicate JSON, or I/O error)\n")
 }
 
 fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
@@ -1853,7 +1905,7 @@ fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
         return KobsHeaderSummary {
             present: true, valid: false, path: path, error_msg: "cannot read .kobs capture `" + path + "`",
             build_id: "", build_id_kind: 0, run_id: "", worker_id: 0, first_seq: 0, next_seq: 0,
-            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0,
+            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0
         }
     }
     defer owner.drop()
@@ -1863,7 +1915,7 @@ fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
         return KobsHeaderSummary {
             present: true, valid: false, path: path, error_msg: msg,
             build_id: "", build_id_kind: 0, run_id: "", worker_id: 0, first_seq: 0, next_seq: 0,
-            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0,
+            slot_count: 0, dropped_events: 0, lost_events: 0, clock_kind: 0, flags: 0, registry_version: 0
         }
     }
     let lost_u64 = if h.worker_id == 4294967295 && h.next_seq == h.slot_count {
@@ -1889,7 +1941,7 @@ fn verify_probe_kobs_file(path: String) -> KobsHeaderSummary {
         lost_events: builtin.lossy_to[i64](lost_u64),
         clock_kind: builtin.lossy_to[i64](h.clock_kind),
         flags: builtin.lossy_to[i64](h.flags),
-        registry_version: builtin.lossy_to[i64](h.registry_version),
+        registry_version: builtin.lossy_to[i64](h.registry_version)
     }
 }
 
@@ -2186,10 +2238,56 @@ fn driver_verify_reconcile_cli(argv: DomainVec[String], out: fn(String) -> bool,
 
 // ── CLI Entrypoint (`kova verify ...`) ────────────────────────────────────────
 
+fn driver_verify_bmc(argv: DomainVec[String], compiler_exe: String,
+                     out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let mut root = env_get("KOVA_SOURCE_ROOT") ?? { host_path_dirname(compiler_exe) }
+    let mut script = host_path_join(root, "tools/fv_verify/bmc_cli.py")
+    let mut level: i64 = 0
+    while !scan_file_exists(script) && level < 4 {
+        root = host_path_dirname(root)
+        script = host_path_join(root, "tools/fv_verify/bmc_cli.py")
+        level += 1
+    }
+    let python = if env_get("PATHEXT").is_some() { "python" } else { "python3" }
+    if scan_file_exists(script) {
+        if let Ok(mut cmd) = Cmd.new(python) {
+            cmd.push_arg("-I")
+            cmd.push_arg("-B")
+            cmd.push_arg(script)
+            cmd.push_arg(compiler_exe)
+            let mut i: i64 = 2
+            while i < argv.len() {
+                cmd.push_arg(argv.index_get(i))
+                i += 1
+            }
+            cmd.set_timeout(Duration.from_millis(150000))
+            cmd.set_max_output_bytes(8388608)
+            if let Ok(response) = (move cmd).output() {
+                let body = response.stdout_str() catch { "" }
+                let code = response.exit_code
+                let suffix = "KOVA_BMC_END_" + fmt_i64(code)
+                let marker = if ends_with(body, "\r\n") { suffix + "\r\n" } else { suffix + "\n" }
+                if !response.timed_out && !response.signaled && response.stderr_len() == 0 &&
+                    ends_with(body, marker) && byte_len(body) > byte_len(marker) {
+                    return driver_write(byte_slice(body, 0, byte_len(body) - byte_len(marker)), out, code)
+                }
+            }
+        }
+    }
+    return driver_write("kova verify: z3-bmc helper unavailable or incomplete output\n", err, DRIVER_USAGE)
+}
+
 pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
                          out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     if argv.len() >= 3 && argv.index_get(2) == "reconcile" {
         return driver_verify_reconcile_cli(argv, out, err)
+    }
+    let mut backend_index: i64 = 2
+    while backend_index < argv.len() {
+        if argv.index_get(backend_index) == "--backend=z3-bmc" {
+            return driver_verify_bmc(argv, compiler_exe, out, err)
+        }
+        backend_index += 1
     }
     let revoked = DomainVec[String].new()
     defer revoked.destroy()
@@ -2209,7 +2307,7 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         unroll_bound: 8,
         emit_only: false,
         replay_counterexamples: false,
-        assertion_profile: "default",
+        assertion_profile: "default"
     }
     let inputs = DomainVec[String].with_capacity(4)
     defer inputs.destroy()
@@ -2644,6 +2742,8 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         return driver_write("kova verify: error: " + msg + "\n", err, DRIVER_USAGE)
     }
     defer driver_sources_destroy(sources)
+    let rule_status = verify_enforce_project_rules(sources.files, compiler_exe, out, err)
+    if rule_status != DRIVER_SUCCESS { return rule_status }
 
     let mut report = VerifyReport.new()
     defer report.destroy()

@@ -16,7 +16,7 @@ import std.sys.workspace.governance.{workspace_path_excluded, workspace_path_seg
 import kova_query_model.{QueryDb, query_hash_blake3_hex}
 import kova_query_scan.{
     scan_load_package_graph_into_db, scan_load_workspace_packages_into_db,
-    scan_package_imports_detailed, scan_normalize_path, scan_file_exists,
+    scan_declared_package, scan_package_imports_detailed, scan_normalize_path, scan_file_exists,
     scan_dir_exists, scan_path_join, scan_path_dirname,
 }
 import driver_query_v3.{
@@ -35,7 +35,7 @@ import std.text.{
 const WS_API_SURFACE_SCHEMA: String = "kova.api-surface.v1"
 const WS_INDEX_REL_PATH: String = "target/.kova/workspace_query.index"
 // This is the persisted record revision. The client envelopes stay at v2/v3.
-const WS_INDEX_ID_PREFIX: String = "query-v3-workspace-construction-2-"
+const WS_INDEX_ID_PREFIX: String = "query-v3-workspace-origin-3-"
 
 // ── String & Filesystem Helpers ───────────────────────────────────────────────
 
@@ -641,7 +641,7 @@ fn ws_extract_packages_surface(
             let pidx = qdb_i64(pid)
             if pidx < 0 || pidx >= db.pkgs.len() { continue }
             let raw_pname = db.pkgs.index_get(pidx).pkg_name
-            let pname = if str_eq(raw_pname, "") { "main" } else { raw_pname }
+            let pname = if str_eq(raw_pname, "") { "main" } else { scan_declared_package(raw_pname) }
             if filter_active && !want.contains(pname) { continue }
             driver_query_v3_extract_pkg_surface(db, pid, include_private, layout.workspace_root, mut items)
         }
@@ -779,6 +779,7 @@ pub fn driver_inspect_api_surface_cli(
             b.field_i64("line", item.line)
             b.field_str("layer", item.layer)
             b.field_str("source_digest", item.source_digest)
+            ws_emit_origin(mut b, item)
             b.field_raw("contract", item.item_json)
             b.field_str("openness", item.openness)
             b.field_bool("wildcard_required", item.openness == "open")
@@ -1390,6 +1391,19 @@ fn ws_files_match(a: []WsSourceFile, b: []WsSourceFile) -> bool {
 
 // ── Workspace Overlay Index Serializer ────────────────────────────────────────
 
+fn ws_emit_origin(mut b: JsonBuilder, item: Qv3SurfaceItem) -> void {
+    let c = JsonCursor.create(item.item_json)
+    c.expect_object_start() catch { return }
+    while true {
+        let next = c.next_object_field() catch { return }
+        let Some(key) = next else { return }
+        if key == "defining_package" || key == "defining_package_id" || key == "definition" {
+            let value = c.read_raw_value() catch { return }
+            b.field_raw(key, value)
+        } else { c.skip_value() catch { return } }
+    }
+}
+
 fn ws_encode_v2_row(item: Qv3SurfaceItem) -> String {
     let mut b = JsonBuilder.create()
     defer b.close()
@@ -1401,6 +1415,7 @@ fn ws_encode_v2_row(item: Qv3SurfaceItem) -> String {
     }
     b.field_str("kind", item.kind)
     b.field_str("module", item.package_name)
+    ws_emit_origin(mut b, item)
     b.field_str("scope", "workspace")
     b.field_str("stability", "workspace")
     b.field_str("file", item.file)

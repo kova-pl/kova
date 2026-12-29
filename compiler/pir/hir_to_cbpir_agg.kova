@@ -287,7 +287,7 @@ impl PodBuilder {
         if let Some(hook) = self.lower_expr_hook {
             return hook(ctx, self, expr_id)
         }
-        let vid = self.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
+        let vid = self.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 })
         return Ok((vid, self))
     }
 }
@@ -1250,6 +1250,7 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         })?
         ctx.type_is_affine.push(false)
         let _ = ctx.trait_type_map.insert(tname, tr_tid)
+        let _ = ctx.trait_type_map.insert("#" + hir_fmt_u32(tr.def_id), tr_tid)
         i += 1
     }
 
@@ -1384,10 +1385,13 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
         } else if row.kind == HIR_TY_DYN {
             let mut resolved_tr_tid = CBPIR_NONE
             if row.def_id != HIR_NONE && hir_i64(row.def_id) < ctx.hir.traits.len() {
-                let tr_def_name = ctx.hir.pool.sym_text(ctx.hir.traits.index_get(hir_i64(row.def_id)).name_sym)
+                let tr_def_name = "#" + hir_fmt_u32(row.def_id)
                 if let Some(tr_tid) = ctx.trait_type_map.get(tr_def_name) {
                     resolved_tr_tid = tr_tid
                 }
+            }
+            if resolved_tr_tid == CBPIR_NONE && ctx.hir.pool.restricted_dyn(cur_tid) {
+                return Err("hir_to_cbpir: missing manager trait identity")
             }
             if resolved_tr_tid == CBPIR_NONE {
                 if let Some(tr_tid) = ctx.trait_type_map.get(name_str) {
@@ -1689,6 +1693,11 @@ pub fn h2c_trait_method_is_no_suspend(ctx: H2cCtx, tr_tid: u32, method_idx: i64)
     return false
 }
 
+// Within a pool both IDs refer to reserved rows, independent of short names.
+pub fn h2c_vtable_key(trait_ty: u32, concrete_ty: u32) -> String {
+    return hir_fmt_u32(trait_ty) + "$" + hir_fmt_u32(concrete_ty)
+}
+
 pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, src_cb_ty: u32,
                         dst_cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
     if dst_cb_ty == CBPIR_NONE || h2c_i64(dst_cb_ty) >= ctx.pool.types.len() {
@@ -1735,12 +1744,11 @@ pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, sr
     // Try raw `src_cb_ty` first (preserves impls on `ref T` itself), then peel `CBPIR_TY_REF`
     // layers while emitting `CBPIR_OP_DEREF` so `CBPIR_OP_MAKE_DYN` always receives a value or
     // single-layer `ref T` (`*T`), and `ref (dyn Trait)` is dereferenced to a fat pointer.
-    let tr_prefix = hir_fmt_u32(dst_row.second) + "$"
     let mut cur_val = val_id
     let mut cur_ty = src_cb_ty
     let mut lookup_cb_ty = src_cb_ty
     let mut vt_gid = CBPIR_NONE
-    if let Some(g) = ctx.vtable_by_key.get(tr_prefix + hir_fmt_u32(cur_ty)) {
+    if let Some(g) = ctx.vtable_by_key.get(h2c_vtable_key(dst_row.second, cur_ty)) {
         vt_gid = g
     }
     let mut ref_depth: i64 = 0
@@ -1763,7 +1771,7 @@ pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, sr
             return Ok((val_id, pb))
         }
         lookup_cb_ty = inner_ty
-        if let Some(g) = ctx.vtable_by_key.get(tr_prefix + hir_fmt_u32(inner_ty)) {
+        if let Some(g) = ctx.vtable_by_key.get(h2c_vtable_key(dst_row.second, inner_ty)) {
             vt_gid = g
             break
         }
@@ -1780,7 +1788,7 @@ pub fn h2c_maybe_coerce_dyn(mut ctx: H2cCtx, mut pb: PodBuilder, val_id: u32, sr
         let mut ti: i64 = 0
         while ti < ctx.hir.traits.len() {
             let tr_name = ctx.hir.pool.sym_text(ctx.hir.traits.index_get(ti).name_sym)
-            if let Some(tr_tid) = ctx.trait_type_map.get(tr_name) {
+            if let Some(tr_tid) = ctx.trait_type_map.get("#" + hir_fmt_u32(ctx.hir.traits.index_get(ti).def_id)) {
                 if tr_tid == dst_row.second {
                     matched_trait_name = tr_name
                     break
@@ -1973,7 +1981,7 @@ pub fn h2c_get_or_emit_sl_sync_thunk(mut ctx: H2cCtx, sync_cb_fid: u32, is_vtabl
     let _ = ctx.sl_thunk_cache.insert(key, thunk_fid)
 
     // Emit zero-allocation 5-instruction `$sl_sync_thunk` pod: call sync_fn, store *out, return NULL.
-    let zero_span = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
+    let zero_span = AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 }
     let pb = PodBuilder.create(thunk_fid)
     let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
     let stmt_insts = DomainVec[u32].with_capacity(h2c_i64(orig.params_len) + 8)

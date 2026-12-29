@@ -22,6 +22,7 @@ import kova_hir_budget.{hir_budget_prepare, hir_run_budget_pass}
 import kova_hir_state_machine.{hir_run_state_machine_pass}
 import kova_hir_check_call.{ct_getter, check_call_trait_bounds, check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs}
 import std.text.{parse_f32, parse_f64}
+import kova_hir_manager
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_CORO,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
@@ -970,7 +971,11 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         st1.allow_builder_init = false
         let init_row = hir.exprs.index_get(hir_i64(init_e))
         let init_ty = init_row.type_id
-        if declared_ty != HIR_NONE && !hir.pool.types_compatible(declared_ty, init_ty) &&
+        let linear_env = callable_has_linear_env(hir, init_e)
+        let bind_ty = if declared_ty == HIR_NONE { init_ty }
+            else if linear_env { hir.pool.intern_owned_callable(declared_ty) }
+            else { declared_ty }
+        if declared_ty != HIR_NONE && !hir.pool.types_compatible(bind_ty, init_ty) &&
            !(st1.is_comptime && hir.pool.is_int(declared_ty) && hir.pool.is_int(init_ty)) {
             let ecode = if hir.pool.is_callable_scoped_escape(declared_ty, init_ty) { "E0933" }
                 else if hir.pool.is_callable_effect_mismatch(declared_ty, init_ty) { "E0729" }
@@ -979,7 +984,6 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "`let` initializer type mismatch: expected `" + hir.pool.canonical_type_key(declared_ty) +
                 "`, got `" + hir.pool.canonical_type_key(init_ty) + "`")
         }
-        let bind_ty = if declared_ty != HIR_NONE { declared_ty } else { init_ty }
         if !is_ghost_let && hir_type_contains_ghost(hir, bind_ty, 0) {
             hir.diags.error("E0988", sn.span,
                 "non-ghost `let` binding cannot have @ghost type; mark it `@ghost let`")
@@ -1004,7 +1008,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         }
         let (pat_id, mut st2) = check_let_pattern(arena, hir, ctx, st_pre_pat, sn.data0, bind_ty, has_else)
         let pat_row = hir.pats.index_get(hir_i64(pat_id))
-        let irref = hir_pat_check_irrefutable(hir, pat_id, bind_ty)
+        let irref = hir_pat_check_irrefutable_with_config(hir, pat_id, bind_ty, pat_coverage_for_package(st2.template_pkg))
         if !has_else {
             if !irref.is_irrefutable {
                 let wmsg = if irref.budget_exhausted {
@@ -1032,7 +1036,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             }
             loc.closure_id = find_closure_id_for_expr(hir, init_e)
             // Repeatability does not make an owned environment duplicable.
-            if closure_owns_linear_capture(hir, loc.closure_id) {
+            if linear_env {
                 loc.is_unique = true
                 if init_row.kind == HIR_EXPR_LOCAL && (init_row.flags & HIR_EFLAG_MOVE) == 0 {
                     hir.diags.error("E0713", init_row.span, "cannot copy a closure owning a non-Copy capture; transfer it with `move`")
@@ -1090,7 +1094,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 else { "E0202" }
             hir.diags.error(ecode, sn.span,
                 "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
-                "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
+                "` vs " + hir.pool.mismatch_actual(lhs_row.type_id, rhs_ty))
         }
         let mut assigned_mut_param = false
         if lhs_row.kind == HIR_EXPR_LOCAL && lhs_row.data0 != HIR_NONE && hir_i64(lhs_row.data0) < hir.locals.len() {
@@ -1170,7 +1174,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                     else { "E0202" }
                 hir.diags.error(ecode, sn.span,
                     "return type mismatch: expected `" + hir.pool.canonical_type_key(st1.ret_type) +
-                    "`, got `" + hir.pool.canonical_type_key(vty) + "`")
+                    "`, got " + hir.pool.mismatch_actual(st1.ret_type, vty))
             } else {
                 hir_check_scoped_fn_escape(hir, val_e, sn.span, "returned from function")
             }
@@ -1326,7 +1330,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         cur_st.scope_depth += 1
         let (pat_id, st3) = check_let_pattern(arena, hir, ctx, cur_st, pat_ast, bind_ty, false)
         let for_pat_row = hir.pats.index_get(hir_i64(pat_id))
-        let for_irref = hir_pat_check_irrefutable(hir, pat_id, bind_ty)
+        let for_irref = hir_pat_check_irrefutable_with_config(hir, pat_id, bind_ty, pat_coverage_for_package(st3.template_pkg))
         if !for_irref.is_irrefutable {
             hir.diags.error("E0844", for_pat_row.span,
                 "refutable pattern in `for` loop binding: pattern is not irrefutable; missing witness: " + for_irref.missing_witness)
@@ -1880,7 +1884,7 @@ fn build_suspend_call_chain_and_span(hir: TypedHir, start_fn: DefId, f_span: Ast
     let mut best_span = if best_is_direct && start_i < direct_spans.len() {
         direct_spans.index_get(start_i)
     } else {
-        AstSpan { file_id: 0, tok_start: 0, tok_end: 0, col: 0, line: 0 }
+        AstSpan { col: 0, line: 0, file_id: 0, tok_start: 0, tok_end: 0 }
     }
     let mut best_sub_chain = ""
     let mut has_best_edge = false
@@ -3452,7 +3456,7 @@ fn specialize_sync_hof_calls(mut hir: TypedHir, upstream_hirs: DomainVec[TypedHi
     while direct_susp.len() < hir.funcs.len() {
         direct_susp.push(false)
         direct_reasons.push("")
-        direct_spans.push(AstSpan { file_id: 0, tok_start: 0, tok_end: 0, col: 0, line: 0 })
+        direct_spans.push(AstSpan { col: 0, line: 0, file_id: 0, tok_start: 0, tok_end: 0 })
     }
     return propagate_suspend_effects(hir, direct_susp, direct_reasons, direct_spans, closure_direct_susp, false)
 }
@@ -3506,13 +3510,17 @@ fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: 
     let block = syn_parse_block(parser)
     let mut st = FnCheckState.new(fid, f.body_id, f, ctx.meta_for_fn(fid), body.local_start)
     st.template_pkg = Some(template.pkg)
+    // Reparsed template bodies retain the verified origin of their definition.
+    if hir.attributes.contains("#verified." + template.pkg) {
+        parser.arena.resolved_imports = "#source=verified\n"
+    }
     let mo_pkg = hir.module.pkg_name + "$"
     let mo_key = hir_fmt_u32(fid)
     if let Some(mf_s) = hir.attributes.get(mo_pkg + "$mo_f$" + mo_key) {
         let f_id = builtin.lossy_to[u16](hir_parse_int_literal(mf_s) ?? 0)
         let t_s = hir_u32(hir_parse_int_literal(hir.attributes.get(mo_pkg + "$mo_s$" + mo_key) ?? "0") ?? 0)
         let t_e = hir_u32(hir_parse_int_literal(hir.attributes.get(mo_pkg + "$mo_e$" + mo_key) ?? "0") ?? 0)
-        st.meta_origin_span = Some(AstSpan { tok_start: t_s, tok_end: t_e, file_id: f_id, col: 0, line: 0 })
+        st.meta_origin_span = Some(AstSpan { col: 0, line: 0, tok_start: t_s, tok_end: t_e, file_id: f_id })
     }
     if st.meta_origin_span.is_none() && args.len() > 0 {
         let origin_did = hir_base_type_def_id(hir, args.index_get(0))
@@ -3538,7 +3546,11 @@ fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: 
         let pm = hir.params.index_get(hir_i64(f.param_start) + i)
         st.bind_local(hir.pool.sym_text(pm.name_sym), pm.local_id)
     }
-    let (root, _, done) = check_block(parser.arena, Some(template.tokens), hir, ctx, st, block, f.ret_type)
+    let mut template_hir = hir
+    template_hir.module.sdk_origin = body.sdk_origin
+    let first_expr = hir.exprs.len()
+    let (root, _, done) = check_block(parser.arena, Some(template.tokens), template_hir, ctx, st, block, f.ret_type)
+    hir_check_match_range(hir, first_expr, Some(template.pkg))
     body.local_len = hir_u32(hir.locals.len()) - body.local_start
     body.has_defer = done.has_defer
     body.has_errdefer = done.has_errdefer
@@ -4158,12 +4170,8 @@ fn fdc_validate_ast(fdc: FieldDefaultCheckCtx, arena: AstArena, nid: u32, expect
                 return fdc_validate_enum_struct_payload(fdc, arena, n, edef, arena.str_at(tgt.data1), expected, depth)
             }
         }
-        let mut sname = ""
-        if tgt.kind == AST_EXPR_IDENT { sname = arena.str_at(tgt.data0) }
-        else if tgt.kind == AST_EXPR_INDEX && arena.node(tgt.data0).kind == AST_EXPR_IDENT {
-            sname = arena.str_at(arena.node(tgt.data0).data0)
-        }
-        let sdef = fdc_resolve_type_def(hir, ctx, arena.file_id, sname)
+        let (sname, target_ty) = hir_literal_target(arena, hir, ctx, n.data0)
+        let sdef = hir.pool.type_row(target_ty).def_id
         if sdef == HIR_NONE || hir_i64(sdef) >= hir.types.len() {
             hir.diags.error("E0202", n.span, "unknown struct `" + sname + "` in field default")
             return false
@@ -4171,6 +4179,10 @@ fn fdc_validate_ast(fdc: FieldDefaultCheckCtx, arena: AstArena, nid: u32, expect
         let std = hir.types.index_get(hir_i64(sdef))
         if std.kind != HIR_TY_STRUCT {
             hir.diags.error("E0202", n.span, "`" + sname + "` is not a struct in field default")
+            return false
+        }
+        if hir_foreign_open_type(hir, std, None) {
+            hir.diags.error("E0212", n.span, hir_open_struct_message(hir, std))
             return false
         }
         if concrete && hir_base_type_def_id(hir, expected) != sdef {
@@ -4216,7 +4228,7 @@ fn fdc_validate_ast(fdc: FieldDefaultCheckCtx, arena: AstArena, nid: u32, expect
                         let mut seen_m = seen
                         seen_m.index_set(fk, true)
                     }
-                    if std.is_imported && !fd.is_pub {
+                    if hir_foreign_type(hir, std, None) && !fd.is_pub {
                         let pkg_name = hir.pool.sym_text(std.pkg_sym)
                         let pkg_suffix = if str_eq(pkg_name, "") { "" } else { " outside package `" + pkg_name + "`" }
                         hir.diags.error("E0212", sf.span,
@@ -4407,6 +4419,8 @@ fn check_struct_field_defaults(asts: DomainVec[AstArena], hir: TypedHir, ctx: Hi
 pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                          mut hir: TypedHir, ctx: HirResolveContext,
                                          upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
+    let verified_mem = hir.module.pkg_name == "std.mem" && hir.attributes.contains("#verified.std.mem")
+    check_manager_providers(hir, verified_mem)
     validate_transparent_structs(hir, ctx)
     check_struct_field_defaults(asts, hir, ctx)
     check_struct_invariants(asts, streams, hir, ctx)
@@ -4435,7 +4449,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     let direct_spans = DomainVec[AstSpan].with_capacity(fn_count_before + 16)
     defer direct_susp.destroy()
     defer direct_reasons.destroy()
-    let empty_susp_span = AstSpan { file_id: 0, tok_start: 0, tok_end: 0, col: 0, line: 0 }
+    let empty_susp_span = AstSpan { col: 0, line: 0, file_id: 0, tok_start: 0, tok_end: 0 }
     let mut k: i64 = 0
     while k < fn_count_before {
         direct_susp.push(false)
@@ -4453,6 +4467,11 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         let fmeta = ctx.meta_for_fn(pb.fn_def_id)
         let body_id = hir_u32(hir.bodies.len())
         let local_start = hir_u32(hir.locals.len())
+        let body_sdk_origin = if pb.file_idx >= 0 && pb.file_idx < hir.file_sdk_origins.len() {
+            hir.file_sdk_origins.index_get(pb.file_idx)
+        } else {
+            hir.module.sdk_origin
+        }
 
         let mut st = FnCheckState.new(pb.fn_def_id, body_id, f, fmeta, local_start)
         let fn_is_ghost = hir_fn_is_ghost(hir, f)
@@ -4500,6 +4519,8 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         let fn_ast = arena.node(pb.ast_fn_node)
         let mut root_blk: u32 = HIR_NONE
         let mut st_done = st
+        let saved_sdk_origin = hir.module.sdk_origin
+        hir.module.sdk_origin = body_sdk_origin
         if fn_ast.kind == AST_CONST_DECL {
             let (ce, st_c) = check_expr(arena, stream_opt, hir, ctx, st, fn_ast.data2, f.ret_type)
             st_done = st_c
@@ -4525,6 +4546,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
             if !retain_meta_template(hir, f, arena.node(body_ast_id).span, stream_opt) {
                 let (rb, bty, st_b) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
                 root_blk = rb
+                if verified_mem { enforce_manager_alignment(hir, f, rb, expr_start) }
                 st_done = st_b
                 if rb != HIR_NONE && hir_i64(rb) < hir.blocks.len() && f.ret_type != HIR_TID_VOID {
                     let rblk = hir.blocks.index_get(hir_i64(rb))
@@ -4549,6 +4571,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
             }
         }
 
+        hir.module.sdk_origin = saved_sdk_origin
         // Ensure `direct_susp` vectors cover any lifted closure functions added during body check
         while direct_susp.len() < hir.funcs.len() {
             direct_susp.push(false)
@@ -4566,6 +4589,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
 
         let local_len = hir_u32(hir.locals.len()) - local_start
         hir.bodies.push(HirBody {
+            sdk_origin: body_sdk_origin,
             body_id: body_id,
             fn_id: pb.fn_def_id,
             root_block: root_blk,
@@ -4579,7 +4603,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
             may_suspend: st_done.direct_suspends,
             is_poly_witness: f.is_poly_witness,
             allow_arena_growth: st_done.allow_arena_growth,
-            allow_unbounded_arena: st_done.allow_unbounded_arena,
+            allow_unbounded_arena: st_done.allow_unbounded_arena
         })
         if f.is_const_fn {
             ct_check_purity(mut hir, ctx, expr_start)

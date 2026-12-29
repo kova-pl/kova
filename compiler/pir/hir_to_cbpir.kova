@@ -30,7 +30,7 @@ import stage1.pir.hir_to_cbpir_agg.{
     H2cCtx, PodBuilder,
     h2c_canonical_fn_name, h2c_commit_pod, h2c_emit_types_and_traits,
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
-    h2c_is_affine_cbpir_ty, h2c_is_ghost_type_id, h2c_local_sym, h2c_map_ty, h2c_trait_method_is_no_suspend, h2c_u32,
+    h2c_is_affine_cbpir_ty, h2c_is_ghost_type_id, h2c_local_sym, h2c_map_ty, h2c_trait_method_is_no_suspend, h2c_u32, h2c_vtable_key,
 }
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
@@ -44,8 +44,14 @@ import stage1.pir.multiversion.{pir_multiversion_pool}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
+import std.encoding.{ByteString, hex_encode_bytes}
 import std.fmt.{fmt_i64}
 import std.text.{byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
+
+// Hex keeps package separators and type punctuation injective through assembly.
+fn h2c_link_component(key: String) -> String {
+    return hex_encode_bytes(ByteString.from_slice(key.as_bytes()))
+}
 
 fn h2c_inline_import(f: HirFunc) -> bool {
     return f.is_imported && !f.is_extern && f.body_id != HIR_NONE &&
@@ -316,7 +322,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         let tr = ctx.hir.traits.index_get(i)
         if tr.method_len > 0 {
             let tname = ctx.hir.pool.sym_text(tr.name_sym)
-            if let Some(tr_tid) = ctx.trait_type_map.get(tname) {
+            if let Some(tr_tid) = ctx.trait_type_map.get("#" + hir_fmt_u32(tr.def_id)) {
                 let tr_row = ctx.pool.types.index_get(h2c_i64(tr_tid))
                 if tr_row.extra_len == 0 {
                     let vstart = h2c_u32(ctx.pool.variants.len())
@@ -376,9 +382,21 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
     while i < ctx.hir.impls.len() {
         let im = ctx.hir.impls.index_get(i)
         if im.trait_sym == HIR_NONE { i += 1; continue }
-        // Imported and marker-only traits have no dispatch slots and do not
-        // need a runtime vtable global. Ghost types are erased completely.
-        if im.is_imported || im.method_len == 0 { i += 1; continue }
+        if im.method_len == 0 { i += 1; continue }
+        let resolved = ctx.hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
+        // Open policy callbacks carry no storage authority. Only resolved
+        // std.mem traits may enter this imported path, never a name fallback.
+        if im.is_imported {
+            if ctx.hir.manager_candidate(resolved) {
+                if !ctx.hir.pool.manager_accepts(resolved, im.target_type_id) ||
+                   ctx.hir.pool.manager_impl(resolved, im.target_type_id) != im.def_id {
+                    return Err("hir_to_cbpir: unverified imported manager vtable")
+                }
+            } else if !ctx.hir.verified_mem_policy(resolved) {
+                i += 1
+                continue
+            }
+        }
         if im.target_type_id != HIR_NONE && h2c_is_ghost_type_id(ctx.hir, im.target_type_id) { i += 1; continue }
         let initial_trait_name = ctx.hir.pool.sym_text(im.trait_sym)
         if initial_trait_name == "BitwiseCopy" || initial_trait_name == "AnyBitPattern" || initial_trait_name == "NoPadding" {
@@ -413,9 +431,13 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
 
         // Resolve HirTraitDef for im.trait_sym; built-in traits (e.g. Drop, Eq, Clone, Debug)
         // have no HirTraitDef and no `dyn Trait` vtable.
+        let resolved = ctx.hir.impl_trait_ids.get(hir_i64(im.def_id)) ?? HIR_NONE
         let mut trait_def_idx: i64 = -1
+        if resolved != HIR_NONE && hir_i64(resolved) < ctx.hir.traits.len() {
+            trait_def_idx = hir_i64(resolved)
+        }
         let mut ti: i64 = 0
-        while ti < ctx.hir.traits.len() {
+        while trait_def_idx < 0 && ti < ctx.hir.traits.len() {
             let tr = ctx.hir.traits.index_get(ti)
             if tr.name_sym == im.trait_sym || ctx.hir.pool.sym_text(tr.name_sym) == trait_name {
                 trait_def_idx = ti
@@ -442,7 +464,12 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         }
         if trait_def_idx < 0 { i += 1; continue }
         let trait_def = ctx.hir.traits.index_get(trait_def_idx)
-        let trait_def_name = ctx.hir.pool.sym_text(trait_def.name_sym)
+        if ctx.hir.manager_candidate(trait_def.def_id) &&
+           (resolved != trait_def.def_id ||
+            ctx.hir.pool.manager_impl(resolved, im.target_type_id) != im.def_id) {
+            return Err("hir_to_cbpir: unverified manager vtable")
+        }
+        let trait_def_name = "#" + hir_fmt_u32(trait_def.def_id)
         let mut trait_cb_tid = CBPIR_NONE
         if let Some(found_tr_tid) = ctx.trait_type_map.get(trait_def_name) {
             trait_cb_tid = found_tr_tid
@@ -451,7 +478,16 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
 
         let concrete_cb_tid = h2c_map_ty(ctx, im.target_type_id)
         let concrete_name = ctx.hir.pool.sym_text(ctx.hir.pool.type_row(im.target_type_id).name_sym)
-        let vtable_name = "$vtable$" + trait_name + "$" + concrete_name
+        // Anonymous entry modules own their local impls but cannot export
+        // them as storage providers. Imported identities must still resolve.
+        let local_pkg = if ctx.hir.module.pkg_name == "" { "$entry" } else { ctx.hir.module.pkg_name }
+        let origin = if trait_def.is_imported { ctx.hir.trait_origin(trait_def.def_id) } else { local_pkg }
+        let impl_pkg = if im.is_imported { ctx.hir.pool.sym_text(im.defining_pkg_sym) } else { local_pkg }
+        if origin == "" || impl_pkg == "" { return Err("hir_to_cbpir: missing vtable package identity") }
+        let vtable_name = "$vtable$" + h2c_link_component(origin) + "$" +
+            h2c_link_component(ctx.hir.pool.sym_text(trait_def.name_sym)) + "$" +
+            h2c_link_component(ctx.hir.pool.canonical_type_key(im.target_type_id)) + "$" +
+            h2c_link_component(impl_pkg)
         let vtable_sym = ctx.pool.intern_sym(vtable_name)?
         let target_sym = ctx.pool.intern_sym(trait_name)?
 
@@ -636,7 +672,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
             context_id: 0,
         }) catch { return Err("hir_to_cbpir: oom vtable global") }
 
-        let vkey = hir_fmt_u32(trait_cb_tid) + "$" + hir_fmt_u32(concrete_cb_tid)
+        let vkey = h2c_vtable_key(trait_cb_tid, concrete_cb_tid)
         let _ = ctx.vtable_by_key.insert(vkey, gid)
 
         i += 1
@@ -857,7 +893,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, verify_cleanup: bool, guards: DomainM
             tail_inst: tail_inst,
             cleanups_start: cleanups_start,
             cleanups_len: h2c_u32(cleanups.len()),
-            flags: CBPIR_BLKF_ENTRY,
+            flags: CBPIR_BLKF_ENTRY
         })
         let commit_res = h2c_commit_pod(mut ctx, pb, cl.span)
         pb.destroy()

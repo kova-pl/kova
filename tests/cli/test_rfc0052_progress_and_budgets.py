@@ -99,7 +99,6 @@ fn main() -> void {
         source = """package rfc0052.drain_parity
 
 import rt.atomic.{atomic_load_i64, atomic_store_i64}
-import std.mem.{__alloc_state, __free_state}
 import std.sync.{Channel}
 import std.task.{TaskMgr, CleanupDrain, DrainErr, monotonic_now_ns}
 import std.time.{Deadline}
@@ -167,13 +166,12 @@ fn main() -> void {
     // 2. Cooperative drain_until on a 1-worker isolated caller manager:
     //    queued sibling on the SAME worker unblocks the target manager without carrier stall!
     let dl = Deadline.at_ns(monotonic_now_ns() + 3_000_000_000)
-    let t_in_box = __alloc_state(8)
-    let d_in_box = __alloc_state(8)
-    let d_ok_box = __alloc_state(8)
-    defer { __free_state(t_in_box); __free_state(d_in_box); __free_state(d_ok_box) }
-    let t_in = builtin.lossy_to[usize](t_in_box)
-    let d_in = builtin.lossy_to[usize](d_in_box)
-    let d_ok = builtin.lossy_to[usize](d_ok_box)
+    let mut t_in_box: i64 = 0
+    let mut d_in_box: i64 = 0
+    let mut d_ok_box: i64 = 0
+    let t_in = unsafe { builtin.addr(builtin.stack_addr(t_in_box)) }
+    let d_in = unsafe { builtin.addr(builtin.stack_addr(d_in_box)) }
+    let d_ok = unsafe { builtin.addr(builtin.stack_addr(d_ok_box)) }
     atomic_store_i64(t_in, 0, .Relaxed)
     atomic_store_i64(d_in, 0, .Relaxed)
     atomic_store_i64(d_ok, 0, .Relaxed)

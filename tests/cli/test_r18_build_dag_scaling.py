@@ -18,7 +18,7 @@ import stage1.build_dag.{
     BuildDag, BuildPlan, BuildSymbol, BuildBmeta, BuildUsedSymbol, BuildUsedSymbols,
     build_dag_new, build_dag_destroy, build_dag_add, build_dag_depend, build_dag_append,
     build_dag_plan, build_plan_destroy, build_symbol, build_sort_symbols, build_bmeta,
-    build_bmeta_encode, build_bmeta_decode, build_early_cutoff, build_find_symbol,
+    build_bmeta_encode, build_bmeta_decode, build_bmeta_parse_json, build_early_cutoff, build_find_symbol,
     build_blake3_bytes, build_blake3_hex,
 }
 import stage1.build_dag_json.{build_less, build_str_eq, build_i64_text}
@@ -64,7 +64,7 @@ fn make_fast_sym(id: i64, digest_prefix: String) -> BuildSymbol {
     let name = "sym_" + pad4(id)
     let sig = "pub fn " + name + "() -> i64"
     return BuildSymbol {
-        kind: id % 8,
+        kind: 0, // Synthetic function signatures need no nominal summary.
         name: name,
         signature: sig,
         digest: digest_prefix + pad4(id),
@@ -242,7 +242,18 @@ fn test_5000_symbols_and_codec_parity() {
 }
 
 // 2. Duplicate names, invalid digests, invalid symbol kinds, and empty names.
+fn test_nominal_without_summary() {
+    let symbols = DomainVec[BuildSymbol].new()
+    defer symbols.drop()
+    symbols.push(build_symbol(1, "S", "pub struct S {}", false, false, ""))
+    let metadata = expect_ok(build_bmeta("missing", symbols, build_blake3_hex("artifact")))
+    defer metadata.symbols.drop()
+    expect_err_msg(build_bmeta_encode(metadata), "missing or invalid type openness metadata; rebuild dependency")
+}
+
 fn test_symbol_validation_errors() {
+    let wire = "{\"summary\":{\"package\":\"old\",\"wire\":{\"types\":[{\"name\":\"T\"}]}}}"
+    expect_err_msg(build_bmeta_parse_json(wire), "unsupported wire summary in BuildDag; rebuild dependency")
     let valid_a = make_sym(1, "body_a")
     let valid_b = make_sym(2, "body_b")
 
@@ -576,6 +587,7 @@ fn test_early_cutoff_and_unsorted_compat() {
 
 fn main() -> i64 {
     test_5000_symbols_and_codec_parity()
+    test_nominal_without_summary()
     test_symbol_validation_errors()
     test_dag_indexing_invariants_and_append()
     test_early_cutoff_and_unsorted_compat()

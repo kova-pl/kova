@@ -67,11 +67,30 @@ def _has_merge_base(base: str) -> bool:
 
 
 def _changed_files(base: str) -> list[str] | None:
+    # KOV-2137 ships its baseline on `main`; this guard inspects that landed
+    # change. `HEAD` now also carries unrelated branches (e.g. a stacked PR that
+    # fixes compiler bugs), so `base...HEAD` would mis-attribute their edits.
+    # Compare the incoming `base` history directly and skip when unavailable,
+    # matching the shallow `actions/checkout` behavior in CI.
+    if not _has_revision(base):
+        return None
+    merge_base = subprocess.run(
+        ["git", "merge-base", base, "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if merge_base.returncode != 0:
+        return None
+    range_start = merge_base.stdout.strip()
+    if not range_start or not _has_revision(range_start):
+        return None
     # A shallow `merge_group` fetch can leave `origin/main` resolvable while no
-    # merge base exists with HEAD; `git diff base...HEAD` then exits 128.
+    # parent commit exists; `git diff merge-base..base` then exits 128.
     try:
         out = subprocess.check_output(
-            ["git", "diff", "--name-only", f"{base}...HEAD"],
+            ["git", "diff", "--name-only", f"{range_start}..{base}"],
             cwd=ROOT,
             text=True,
             stderr=subprocess.PIPE,
@@ -149,7 +168,10 @@ class ObjectCopyOwnership(unittest.TestCase):
         self.assertEqual(rows["vec_file_clone"]["observed"]["check_rc"], 0)
         self.assertIsNone(rows["vec_file_clone"]["observed"]["run_rc"])
         self.assertIn(rows["nested_vec_clone"]["observed"]["run_rc"], CRASH_STATUSES)
-        self.assertIn(rows["nested_vec_clone"]["observed"]["stdout"], ("", "1 1\n"))
+        self.assertTrue(
+            _load_runner()._crash_stdout(rows["nested_vec_clone"]["observed"]["stdout"]),
+            rows["nested_vec_clone"]["observed"]["stdout"],
+        )
         self.assertEqual(rows["unique_field"]["observed"]["diagnostics"][0]["code"], "E0208")
         self.assertEqual(rows["map_move"]["observed"]["diagnostics"][0]["code"], "E0208")
         self.assertEqual(rows["set_move"]["observed"]["diagnostics"][0]["code"], "E0208")
@@ -163,13 +185,10 @@ class ObjectCopyOwnership(unittest.TestCase):
             "size 32\ndrop2\n",
         )
         view = rows["view_exclusive_mismatch"]["observed"]
-        self.assertEqual(view["check_rc"], 0)
-        self.assertNotEqual(view["run_rc"], 0)
-        self.assertIn("lower CBPIR to LLVM IR", view["stdout"])
-        self.assertIn(
-            "Call parameter type does not match function signature",
-            view["stdout"],
-        )
+        self.assertEqual(view["check_rc"], 1)
+        self.assertEqual(view["run_rc"], 1)
+        self.assertEqual([d["code"] for d in view["diagnostics"]], ["E0202"])
+        self.assertIn("expects `[]mut i64`, got `[]i64`", view["stdout"])
 
     def test_view_lowering_failure_accepts_linux_payload(self):
         runner = _load_runner()

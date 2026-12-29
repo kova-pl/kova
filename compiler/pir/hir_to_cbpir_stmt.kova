@@ -1555,6 +1555,59 @@ pub fn h2c_has_drop_glue(hir: TypedHir, cache: DomainMap[i64, u32], hir_ty: u32,
     return false
 }
 
+// Negative keys keep invocation guards independent of local moves and field counts.
+pub fn h2c_capture_guard_key(lid: u32) -> i64 {
+    return -1 - hir_i64(lid)
+}
+
+// A scoped closure owns its moved captures even if argument evaluation
+// exits before invocation. Read the live environment, never the moved locals.
+pub fn h2c_register_closure_drops(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
+                              lid: u32, init_id: u32, span: AstSpan,
+                              stmts: DomainVec[u32], cleanups: DomainVec[u32]) -> Result[(u32, PodBuilder), String] {
+    let init = ctx.hir.exprs.index_get(hir_i64(expr_id))
+    let ci = ctx.hir.closures.index_get(hir_i64(init.data0))
+    let mut env = CBPIR_NONE
+    let drops = DomainVec[u32].with_capacity(hir_i64(ci.capture_len))
+    defer drops.drop()
+    let consumed = DomainVec[u32].with_capacity(hir_i64(ci.capture_len))
+    defer consumed.drop()
+    let mut i = hir_i64(ci.capture_len)
+    while i > 0 {
+        i -= 1
+        let cap = ctx.hir.captures.index_get(hir_i64(ci.capture_start) + i)
+        if !cap.by_move || !h2c_has_drop_glue(ctx.hir, ctx.drop_fn_cache, cap.type_id, 0) { continue }
+        if env == CBPIR_NONE {
+            if h2c_closure_may_escape(ctx, expr_id) { return Ok((CBPIR_NONE, pb)) }
+            // Bind the typed allocation once. Both invocation and cleanup
+            // need the same storage, even if the callback mutates a capture.
+            let closure = pb.insts.index_get(h2c_i64(init_id))
+            if closure.opcode != CBPIR_OP_CLOSURE { return Ok((CBPIR_NONE, pb)) }
+            let ptr_ty = pb.insts.index_get(h2c_i64(closure.op1)).type_id
+            let tmp = h2c_fresh_tmp_sym(mut ctx, pb, "$capture_env_")?
+            pb = tmp.1
+            stmts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp.0, closure.op1, ptr_ty, span))
+            let addr = pb.emit_val(CBPIR_OP_VAR, 0, ptr_ty, tmp.0, 0, 0, span)
+            let mut bound = closure
+            bound.op1 = addr
+            pb.insts.index_set(h2c_i64(init_id), bound)
+            env = pb.emit_val(CBPIR_OP_DEREF, 0, h2c_map_ty(ctx, ci.env_struct_type_id), addr, 0, 0, span)
+        }
+        let field = pb.emit_val(CBPIR_OP_EXTRACT, 0, h2c_map_ty(ctx, cap.type_id), env, h2c_u32(i), 0, span)
+        pb = h2c_emit_drop_insts(mut ctx, pb, field, cap.type_id,
+            if cap.is_consumed { consumed } else { drops }, span, 0)?
+    }
+    pb = h2c_emit_guarded_local_defer(mut ctx, pb, lid, drops, span, stmts, cleanups)?
+    if consumed.len() == 0 { return Ok((CBPIR_NONE, pb)) }
+    let flag = h2c_init_drop_flag(mut ctx, pb, HIR_NONE, span, stmts)?
+    pb = flag.1
+    if lid != HIR_NONE {
+        pb.drop_flag_syms.insert(h2c_capture_guard_key(lid), flag.0)
+    }
+    pb = h2c_emit_guarded_defer(mut ctx, pb, flag.0, consumed, span, stmts, cleanups)?
+    return Ok((flag.0, pb))
+}
+
 pub fn h2c_register_local_drop(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, lsym: u32,
                            hir_ty: u32, cb_ty: u32, span: AstSpan,
                            stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
@@ -1594,11 +1647,11 @@ pub fn h2c_init_drop_flag(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32, span: A
     let sr_df = h2c_fresh_tmp_sym(mut ctx, pb, "$df_")?
     let df_sym = sr_df.0
     pb = sr_df.1
+    if lid != HIR_NONE { pb.drop_flag_syms.insert(hir_i64(lid), df_sym) }
     let t_cid = ctx.pool.intern_const_scalar(1, CBPIR_CONST_BOOL, ctx.bool_tid)?
     let t_val = pb.emit_val(CBPIR_OP_CONST, 0, ctx.bool_tid, t_cid, 0, 0, span)
     let df_let = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, df_sym, t_val, ctx.bool_tid, span)
     stmt_insts.push(df_let)
-    pb.drop_flag_syms.insert(hir_i64(lid), df_sym)
 
     return Ok((df_sym, pb))
 }
@@ -1610,6 +1663,12 @@ fn h2c_emit_guarded_local_defer(mut ctx: H2cCtx, mut pb: PodBuilder, lid: u32,
     let flag = h2c_init_drop_flag(mut ctx, pb, lid, span, stmt_insts)?
     let df_sym = flag.0
     pb = flag.1
+    return h2c_emit_guarded_defer(mut ctx, pb, df_sym, drop_insts, span, stmt_insts, block_cleanups)
+}
+
+fn h2c_emit_guarded_defer(mut ctx: H2cCtx, mut pb: PodBuilder, df_sym: u32,
+                          drop_insts: DomainVec[u32], span: AstSpan,
+                          stmt_insts: DomainVec[u32], block_cleanups: DomainVec[u32]) -> Result[PodBuilder, String] {
     pb.has_defer = true
     let br = h2c_emit_guarded_drop_branch(mut ctx, pb, df_sym, drop_insts, span)?
     let br_stmt = br.0
@@ -2707,6 +2766,11 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let sr = h2c_local_sym(mut ctx, pb, st.data2)?
         let lsym = sr.0
         pb = sr.1
+        if st.data1 != HIR_NONE && ctx.hir.exprs.index_get(hir_i64(st.data1)).kind == HIR_EXPR_CLOSURE {
+            let registered = h2c_register_closure_drops(mut ctx, pb, st.data1, st.data2, init_id,
+                                              st.span, stmt_insts, block_cleanups)?
+            pb = registered.1
+        }
         let sid = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, lsym, init_id, bind_ty, st.span)
         stmt_insts.push(sid)
         if ctx.hir.pool.type_row(st.type_id).kind == HIR_TY_PTR_MUT &&

@@ -403,7 +403,25 @@ pub fn build_layout(collection: String, item: String) -> Result[String, String] 
     out_owned = false
     return Ok(build_buf_as_str(out))
 }
+const BUILD_OPENNESS_ERROR: String = "missing or invalid type openness metadata; rebuild dependency"
+
+fn build_check_openness(item: String) -> Result[void, String] {
+    let mode = build_json_text(item, "openness")
+    if mode == "open" || mode == "closed" || mode == "unspecified" ||
+       mode == "private_closed" || mode == "builtin_closed" { return Ok(void) }
+    return Err(BUILD_OPENNESS_ERROR)
+}
+
+// Public headers require the scanner's declarations and digest checks.
+fn build_check_summary_schema(summary: String) -> Result[void, String] {
+    if build_json_raw(summary, "wire") != "" {
+        return Err("unsupported wire summary in BuildDag; rebuild dependency")
+    }
+    return Ok(void)
+}
+
 pub fn build_legacy_symbols(summary: String) -> Result[DomainVec[BuildSymbol], String] {
+    build_check_summary_schema(summary)?
     let collections = DomainVec[String].new(); defer collections.drop()
     collections.push("fns"); collections.push("methods"); collections.push("structs"); collections.push("enums")
     collections.push("traits"); collections.push("aliases"); collections.push("keys"); collections.push("consts"); collections.push("impls")
@@ -414,6 +432,7 @@ pub fn build_legacy_symbols(summary: String) -> Result[DomainVec[BuildSymbol], S
     while c < collections.len() {
         let collection = collections.index_get(c); let items = build_json_array(build_json_raw(summary, collection))?; defer items.drop(); let mut i = 0
         while i < items.len() { let item = items.index_get(i); let name = build_json_text(item, "name")
+            if c == 2 || c == 3 { build_check_openness(item)? }
             if !build_str_eq(name, "") { let kind = if c == 0 { 0 } else if c == 1 { 6 } else if c < 4 { 1 }
                     else if c == 4 { 2 } else if c == 5 { 3 } else if c < 8 { 4 } else { 7 }
                 let params = build_string_array(build_json_raw(item, "type_params"), ",")?; let generic = if build_str_eq(params, "") { "" } else { "[" + params + "]" }; let mut signature = ""
@@ -453,7 +472,27 @@ pub fn build_contains(text: String, needle: String) -> bool { let mut i = 0
 // Fact-bearing envelopes use the summary declarations as the canonical export
 // table. A second table must agree before it can drive cache dependency checks.
 pub fn build_bmeta_validate_exports(summary: String, symbols: DomainVec[BuildSymbol]) -> Result[void, String] {
-    if build_json_raw(summary, "semantic_facts") == "" { return Ok(void) }
+    build_check_summary_schema(summary)?
+    if build_json_raw(summary, "semantic_facts") == "" {
+        // A symbol table by itself cannot distinguish legacy from closed.
+        let names = DomainVec[String].new()
+        defer names.drop()
+        for collection in ["structs", "enums"] {
+            let items = build_json_array(build_json_raw(summary, collection))?
+            defer items.drop()
+            for item in items {
+                build_check_openness(item)?
+                names.push(build_json_text(item, "name"))
+            }
+        }
+        for symbol in symbols {
+            if symbol.kind != 1 { continue }
+            let mut found = false
+            for name in names { if name == symbol.name { found = true; break } }
+            if !found { return Err(BUILD_OPENNESS_ERROR) }
+        }
+        return Ok(void)
+    }
     let declarations = build_legacy_symbols(summary)?
     defer declarations.drop()
     let expected = build_sort_symbols(declarations)?
@@ -477,6 +516,7 @@ pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let 
     if build_str_eq(pkg, "") { pkg = build_json_text(canonical, "pkg") }
     if build_str_eq(pkg, "") { pkg = build_json_text(canonical, "package") }
     if build_str_eq(pkg, "") { pkg = build_json_text(canonical, "name") }
+    build_check_summary_schema(summary)?
     let version = build_json_raw(canonical, "version")
     if version != "" && version != "1" && version != "3" { return Err(BMETA_VERSION_ERROR) }
     bmeta_validate_fact_section(summary, pkg, version == "3" && summary != "")?
@@ -560,6 +600,7 @@ pub fn build_bmeta_encode(metadata: BuildBmeta) -> Result[DomainBytes, String] {
     let normalized = BuildBmeta { pkg: metadata.pkg, semantic: metadata.semantic, link: metadata.link,
         symbols: symbols, payload: metadata.payload, symbols_sorted: true }
     let mut payload = build_bmeta_json(normalized)
+    if metadata.payload == "" { build_bmeta_validate_exports("", symbols)? }
     if !build_str_eq(metadata.payload, "") { let canonical = build_canonical_json(metadata.payload)?
         let summary = build_json_raw(canonical, "summary")
         if summary != "" && build_json_raw(canonical, "version") != "3" { return Err(BMETA_VERSION_ERROR) }

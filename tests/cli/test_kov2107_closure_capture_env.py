@@ -4,7 +4,7 @@ responsibility split between current main and the ticket target.
 Only the delta over KOV-1896 (closure capture/escape) is probed here; the
 legacy matrix and fixtures are reused, not duplicated. Every probe in
 `tools/baselines/closure-capture-env/matrix.json` records its source, the
-observed behavior on `0a3345a8f`, the target expectation, and the reason.
+current behavior since the original `0a3345a8f` baseline, the target expectation, and the reason.
 """
 
 import json
@@ -72,8 +72,7 @@ class CaptureEnvironmentBaseline(unittest.TestCase):
                 'check_exit': rc, 'diagnostics': diagnostics, 'stderr': stderr}
             if rc == 0 and case_id in ('readonly_move',
                                        'retained_callback', 'retained_callback_plain',
-                                       'legacy_bind_fn_ident', 'user_bind_shadow_call',
-                                       'user_bind_fn_value'):
+                                       'legacy_bind_fn_ident'):
                 exit_code, stdout, _ = run(case_id)
                 cls.observations[case_id].update(run_exit=exit_code, stdout=stdout)
 
@@ -107,7 +106,7 @@ class CaptureEnvironmentBaseline(unittest.TestCase):
     def test_read_only_move_closure_is_reusable(self):
         self.assert_current('readonly_move')
         self.assertEqual(self.observations['readonly_move']['stdout'],
-                         ['read 71', 'read 71'])
+                         ['read 71', 'read 71', 'drop 71'])
 
     def test_unexecuted_once_closure_is_rejected(self):
         self.assert_current('unexecuted_once')
@@ -123,26 +122,24 @@ class CaptureEnvironmentBaseline(unittest.TestCase):
         self.assertEqual(self.observations['retained_callback_plain']['stdout'],
                          ['stored', 'stored'])
 
-    def test_bind_is_legal_as_function_and_value(self):
+    def test_bind_is_legal_as_function(self):
         self.assert_current('legacy_bind_fn_ident')
         self.assertEqual(self.observations['legacy_bind_fn_ident']['stdout'], ['42'])
-        for name in ('user_bind_shadow_call', 'user_bind_fn_value'):
-            rc, diagnostics, stderr = check(name)
-            self.assertEqual(rc, 0, (name, diagnostics, stderr))
-            self.assertEqual(diagnostics, [], name)
 
-    def test_bind_shadow_call_is_a_recorded_open_boundary(self):
+    def test_bind_shadow_call_rejects_only_the_noncallable_use(self):
         for name in ('user_bind_shadow_call', 'user_bind_fn_value'):
             self.assert_current(name)
             observed = self.observations[name]
-            self.assertEqual(observed['run_exit'], -1073741819, (name, observed))
-            self.assertEqual(observed['stdout'], [], (name, observed))
-            self.assertEqual(self.cases[name]['verdict'], 'DIFF', name)
-            print(f'OPEN BOUNDARY KOV-2107: {name} run exit {observed["run_exit"]}')
+            self.assertEqual(observed['check_exit'], 1)
+            self.assertEqual([d['code'] for d in observed['diagnostics']], ['E0202'])
+            self.assertEqual(observed['diagnostics'][0]['message'],
+                             'callable `bind` is not callable')
 
     def test_legacy_bind_construction_is_retired(self):
         self.assert_current('legacy_bind_construct')
-        diagnostic = self.observations['legacy_bind_construct']['diagnostics'][0]
+        diagnostics = self.observations['legacy_bind_construct']['diagnostics']
+        self.assertEqual([d['code'] for d in diagnostics], ['E0101', 'E0200'])
+        diagnostic = diagnostics[1]
         self.assertEqual(diagnostic['code'], 'E0200')
         self.assertIn('unresolved identifier `bind`', diagnostic['message'])
         self.assertNotEqual(self.cases['legacy_bind_construct']['target']['code'],

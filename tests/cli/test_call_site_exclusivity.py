@@ -279,12 +279,12 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply(cols[0], || { cols.push(Item { n: 1 }) })
+    return apply(cols[0], mut || { cols.push(Item { n: 1 }) })
 }
 """,
     """
 fn bad(mut cols: Vec[Item]) -> i64 {
-    let mut cb = |item: Item| -> i64 {
+    let mut cb = mut |item: Item| -> i64 {
         cols.push(Item { n: 1 })
         return item.n
     }
@@ -307,7 +307,7 @@ fn apply_opt(item: Item, mut opt: Option[mut fn()]) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply_opt(cols[0], Some(|| { cols.push(Item { n: 1 }) }))
+    return apply_opt(cols[0], Some(mut || { cols.push(Item { n: 1 }) }))
 }
 """,
     """
@@ -318,7 +318,7 @@ fn apply_wrap(item: Item, mut w: CbWrap) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply_wrap(cols[0], CbWrap { cb: || { cols.push(Item { n: 1 }) } })
+    return apply_wrap(cols[0], CbWrap { cb: mut || { cols.push(Item { n: 1 }) } })
 }
 """,
     """
@@ -328,7 +328,7 @@ fn apply_tup(item: Item, mut pair: (mut fn(), i64)) -> i64 {
     return item.n + n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply_tup(cols[0], (|| { cols.push(Item { n: 1 }) }, 1))
+    return apply_tup(cols[0], (mut || { cols.push(Item { n: 1 }) }, 1))
 }
 """,
     """
@@ -338,14 +338,14 @@ fn apply_arr(item: Item, mut arr: [1]mut fn()) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    return apply_arr(cols[0], mut [|| { cols.push(Item { n: 1 }) }])
+    return apply_arr(cols[0], mut [mut || { cols.push(Item { n: 1 }) }])
 }
 """,
     """
 fn use_pair(item: Item, n: i64) -> i64 { return item.n + n }
 fn bad(mut cols: Vec[Item]) -> i64 {
     return use_pair(cols[0], {
-        let mut cb: mut fn() = || { cols.push(Item { n: 1 }) }
+        let mut cb: mut fn() = mut || { cols.push(Item { n: 1 }) }
         cb()
         1
     })
@@ -359,7 +359,7 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
     let mut cb: mut fn() = || {}
-    cb = || { cols.push(Item { n: 1 }) }
+    cb = mut || { cols.push(Item { n: 1 }) }
     return apply(cols[0], mut cb)
 }
 """,
@@ -369,7 +369,7 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
     return item.n
 }
 fn bad(cond: bool, mut cols: Vec[Item]) -> i64 {
-    let mut cb: mut fn() = if cond { || {} } else { || { cols.push(Item { n: 1 }) } }
+    let mut cb: mut fn() = if cond { || {} } else { mut || { cols.push(Item { n: 1 }) } }
     return apply(cols[0], mut cb)
 }
 """,
@@ -377,7 +377,7 @@ fn bad(cond: bool, mut cols: Vec[Item]) -> i64 {
 fn use_pair(item: Item, n: i64) -> i64 { return item.n + n }
 fn bad(mut cols: Vec[Item]) -> i64 {
     let mut cb: mut fn() = || {}
-    cb = || { cols.push(Item { n: 1 }) }
+    cb = mut || { cols.push(Item { n: 1 }) }
     return use_pair(cols[0], { cb(); 1 })
 }
 """,
@@ -389,7 +389,7 @@ fn apply_mut(item: Large, mut cb: mut fn()) -> i64 {
     return item.a
 }
 fn bad(h: Holder) -> i64 {
-    return apply_mut(h.buf[0], || { h.buf[0].a = 99 })
+    return apply_mut(h.buf[0], mut || { h.buf[0].a = 99 })
 }
 """,
     """
@@ -399,7 +399,7 @@ fn apply_ro(item: Large, cb: fn()) -> i64 {
     return item.a
 }
 fn bad(h: Holder) -> i64 {
-    return apply_ro(h.buf[0], || { h.buf[0].a = 99 })
+    return apply_ro(h.buf[0], mut || { h.buf[0].a = 99 })
 }
 """,
     # Bug 5: closure capturing struct containing []mut T
@@ -411,7 +411,7 @@ fn apply_ro(item: Large, cb: fn()) -> i64 {
     return item.a
 }
 fn bad(h: Holder) -> i64 {
-    return apply_ro(h.buf[0], || { write_holder(h) })
+    return apply_ro(h.buf[0], mut || { write_holder(h) })
 }
 """,
     # R3 Blocker 2: if let / while let unwrap of closure local
@@ -421,7 +421,7 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    let opt: Option[mut fn()] = Some(|| { cols.push(Item { n: 1 }) })
+    let opt: Option[mut fn()] = Some(mut || { cols.push(Item { n: 1 }) })
     if let Some(mut cb) = opt {
         return apply(cols[0], mut cb)
     }
@@ -434,7 +434,7 @@ fn apply(item: Item, mut cb: mut fn()) -> i64 {
     return item.n
 }
 fn bad(mut cols: Vec[Item]) -> i64 {
-    let opt: Option[mut fn()] = Some(|| { cols.push(Item { n: 1 }) })
+    let opt: Option[mut fn()] = Some(mut || { cols.push(Item { n: 1 }) })
     while let Some(mut cb) = opt {
         return apply(cols[0], mut cb)
     }

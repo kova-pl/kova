@@ -19,22 +19,32 @@ pub struct PatCoverageConfig {
     pub max_depth: i64,
     pub max_matrix_rows: i64,
     pub max_slice_split: i64,
+    pub template_pkg: Option[String],
     pub open_foreign_enums: bool,
 }
 
 pub fn pat_coverage_default_config() -> PatCoverageConfig {
+    return pat_coverage_for_package(None)
+}
+
+pub fn pat_coverage_for_package(template: Option[String]) -> PatCoverageConfig {
     return PatCoverageConfig {
+        template_pkg: template,
         max_steps: 8192,
         max_depth: 32,
         max_matrix_rows: 512,
         max_slice_split: 24,
-        open_foreign_enums: false,
+        open_foreign_enums: false
     }
 }
 
 pub fn hir_enum_has_open_remainder(hir: TypedHir, def_id: DefId, cfg: PatCoverageConfig) -> bool {
     if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
     let td = hir.types.index_get(hir_i64(def_id))
+    if (td.sema_flags & HIR_TSEMA_EVOLUTION_MASK) != 0 {
+        return hir_foreign_open_type(hir, td, cfg.template_pkg)
+    }
+    // Only unclassified synthetic domains use the coverage test hooks.
     if (td.sema_flags & HIR_TSEMA_OPEN_REMAINDER) != 0 { return true }
     if cfg.open_foreign_enums && td.is_imported { return true }
     return false
@@ -2322,9 +2332,16 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
             let pspan = if pat_id != HIR_NONE && hir_i64(pat_id) < hir.pats.len() {
                 hir.pats.index_get(hir_i64(pat_id)).span
             } else { e.span }
+            // Explicitly closed enums allow a final unconditional fallback even
+            // after all named variants. A previous catch-all still shadows it.
+            let subject = hir.pool.type_row(sty)
+            let closed_fallback = i + 1 == a_len && guard_e == HIR_NONE &&
+                subject.kind == HIR_TY_ENUM && subject.def_id != HIR_NONE &&
+                (hir.types.index_get(hir_i64(subject.def_id)).sema_flags & HIR_TSEMA_CLOSED) != 0 &&
+                pat_npat_is_uncond_wild(pa, np, 0)
             if pat_matrix_has_catchall(pa, mat) {
                 hir.diags.warn("W0105", pspan, "unreachable match arm after catch-all pattern")
-            } else {
+            } else if !closed_fallback {
                 hir.diags.warn("W0105", pspan, "unreachable match arm: pattern is already covered by earlier arm(s)")
             }
             useful_destroy(res)
@@ -2430,12 +2447,17 @@ pub fn hir_check_match_expr_coverage_with_config(hir: TypedHir, expr_id: ExprId,
 }
 
 pub fn hir_check_all_match_coverage(hir: TypedHir) -> void {
-    let cfg = pat_coverage_default_config()
+    hir_check_match_range(hir, 0, None)
+}
+
+pub fn hir_check_match_range(hir: TypedHir, first: i64, pkg: Option[String]) -> void {
     let n = hir.exprs.len()
-    let mut i: i64 = 0
+    let mut i = first
     while i < n {
         if hir.exprs.index_get(i).kind == HIR_EXPR_MATCH {
-            hir_check_match_expr_coverage_with_config(hir, hir_u32(i), cfg)
+            let mut owner = pkg
+            if owner.is_none() { owner = hir.attributes.get("#match_owner." + hir_fmt_u32(hir_u32(i))) }
+            hir_check_match_expr_coverage_with_config(hir, hir_u32(i), pat_coverage_for_package(owner))
         }
         i += 1
     }

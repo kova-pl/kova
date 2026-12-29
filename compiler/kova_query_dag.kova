@@ -175,6 +175,8 @@ struct DagQueueSlot {
 }
 
 struct DagFileInput {
+    resolved_package: String,
+    resolved_imports: String,
     file_id: u32,
     path: String,
     content: String,
@@ -193,6 +195,8 @@ struct DagFileOutput {
 }
 
 struct DagPkgInput {
+    verified_std_mem: bool,
+    sdk_origin: u8,
     pkg_id: u32,
     pkg_name: String,
     file_start: i64,
@@ -487,6 +491,7 @@ fn dag_release_dependents(shared: DagSharedContext, inp: DagPkgInput) -> void {
 fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
                                     fe_out_addr: i64, mut fe_out: DagPkgFrontendOutput,
                                     be_out_addr: i64) -> bool {
+    if inp.pkg_name == "std.mem" && !inp.verified_std_mem { return false }
     if str_eq(shared.cache_dir, "") || inp.file_len <= 0 { return false }
     let file_in_stride = builtin.size_of[DagFileInput]()
     let fe_out_stride = builtin.size_of[DagPkgFrontendOutput]()
@@ -797,7 +802,7 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
         if f.has_cached_ast && f.cached_ast_text_hash == f.content_hash {
             u_asts.push(f.cached_ast)
         } else {
-            let a = parse_source(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)))
+            let a = query_parse_bound(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)), f.resolved_package, f.resolved_imports)
             u_asts.push(a)
             owned_asts.push(a)
         }
@@ -805,7 +810,8 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
     }
 
     // Collect transitive upstream exports for `target_pid` (all ancestors are already finished in the DAG!)
-    let u_merged = PkgExports.new("")
+    let mut u_merged = PkgExports.new("")
+    u_merged.verified_std_mem = u_in.verified_std_mem
     defer u_merged.destroy()
     let u_dep_q = u_in.upstream
     let mut mi = u_dep_q.len()
@@ -826,7 +832,7 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
 
     let empty_up = DomainVec[TypedHir].new()
     defer empty_up.destroy()
-    return Some(lower_ast_to_hir_with_templates(u_asts, u_merged, empty_up, shared.target_layout))
+    return Some(lower_package_hir(u_asts, u_merged, empty_up, shared.target_layout, u_in.sdk_origin))
 }
 
 fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) -> void {
@@ -903,7 +909,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
             ast_digests.push(f.cached_ast_digest)
             fe_out.reused_ast_files += 1
         } else {
-            let arena = parse_source(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)))
+            let arena = query_parse_bound(f.content, f.path, builtin.truncate[u16](qdb_i64(f.file_id)), f.resolved_package, f.resolved_imports)
             let ad = query_compute_ast_digest(arena)
             asts.push(arena)
             ast_digests.push(ad)
@@ -926,7 +932,8 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     }
 
     // Assemble thread-local merged `PkgExports` from direct + transitive upstream packages
-    let merged_deps = PkgExports.new("")
+    let mut merged_deps = PkgExports.new("")
+    merged_deps.verified_std_mem = inp.verified_std_mem
     defer merged_deps.destroy()
     let dep_q = inp.upstream
     for dep_pid in dep_q {
@@ -968,7 +975,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
 
     // Isolated per-package HIR lowering with on-demand generic template hydration
     // for green/disk-hydrated upstream providers (ZERO shared mutable state!)
-    let mut hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, shared.target_layout)
+    let mut hir = lower_package_hir(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin)
     let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
     let mut tpl_iter: i64 = 0
     while tpl_iter < dep_q.len() + 1 {
@@ -996,7 +1003,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         missing_pids.destroy()
         if !added_any { break }
         hir.destroy()
-        hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, shared.target_layout)
+        hir = lower_package_hir(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin)
         tpl_iter += 1
     }
     let mut odi: i64 = 0
@@ -1264,6 +1271,85 @@ fn dag_native_worker_entry(arg: *mut void) -> void {
     }
 }
 
+fn dag_extract_source_line(content: String, target_line: i64) -> String {
+    if target_line <= 0 { return "" }
+    let n = str_len(content)
+    let mut cur_line: i64 = 1
+    let mut start: i64 = 0
+    let mut pos: i64 = 0
+    while pos < n {
+        if str_at(content, pos) == 10 {
+            if cur_line == target_line {
+                let end = if pos > start && str_at(content, pos - 1) == 13 { pos - 1 } else { pos }
+                return str_slice(content, start, end)
+            }
+            cur_line += 1
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if cur_line == target_line && start <= n {
+        let end = if n > start && str_at(content, n - 1) == 13 { n - 1 } else { n }
+        return str_slice(content, start, end)
+    }
+    return ""
+}
+
+pub fn dag_format_diagnostic(db: QueryDb, rec: PkgRecord, hir: TypedHir, d: HirDiag) -> String {
+    let eff_span = if hir_is_synthetic_span(d.span) {
+        hir.resolve_synthetic_origin(d.span) ?? { d.span }
+    } else {
+        d.span
+    }
+    let dfid = builtin.to[i64](eff_span.file_id)
+    let mut file_path = ""
+    let mut file_content = ""
+    let mut has_exact_file = false
+    if dfid >= 0 && dfid < db.files.len() {
+        let frec = db.files.index_get(dfid)
+        file_path = frec.path
+        file_content = frec.content
+        has_exact_file = true
+    } else if rec.file_ids.len() > 0 {
+        let f0 = qdb_i64(rec.file_ids.index_get(0))
+        if f0 >= 0 && f0 < db.files.len() {
+            file_path = db.files.index_get(f0).path
+        }
+    }
+    if str_eq(file_path, "") { file_path = rec.pkg_name }
+    let line = if has_exact_file && eff_span.line > 0 { builtin.to[i64](eff_span.line) } else { 1 }
+    let col = if has_exact_file && eff_span.col > 0 { builtin.to[i64](eff_span.col) } else { 1 }
+    let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
+    let header = file_path + ":" + hir_fmt_i64(line) + ":" + hir_fmt_i64(col) + ": " + sev + "[" + d.code + "]: " + d.msg
+    if !has_exact_file || str_eq(file_content, "") { return header }
+    let src_line = dag_extract_source_line(file_content, line)
+    if str_eq(src_line, "") { return header }
+    let line_num_str = hir_fmt_i64(line)
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, header + "\n")
+    let mut pad_i: i64 = 0
+    while pad_i < str_len(line_num_str) { buf_push_byte(b, 32); pad_i += 1 }
+    buf_push_str(b, " |\n" + line_num_str + " | " + src_line + "\n")
+    pad_i = 0
+    while pad_i < str_len(line_num_str) { buf_push_byte(b, 32); pad_i += 1 }
+    buf_push_str(b, " | ")
+    let mut ci: i64 = 0
+    let slen = str_len(src_line)
+    let raw_col = if col > 1 { col - 1 } else { 0 }
+    let target_col = if raw_col > slen { slen } else { raw_col }
+    while ci < target_col {
+        if ci < slen && str_at(src_line, ci) == 9 {
+            buf_push_byte(b, 9)
+        } else {
+            buf_push_byte(b, 32)
+        }
+        ci += 1
+    }
+    buf_push_byte(b, 94)
+    return copy_string(buf_as_str(b))
+}
+
 // ── Top-Level Parallel DAG Incremental Executor ───────────────────────────────
 
 pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagExecReport, String] {
@@ -1289,6 +1375,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
     }
 
     // Count flat immutable array sizes
+    let manager_pid = db.verified_manager_package()
     let mut total_files: i64 = 0
     let upstream = DomainVec[DomainVec[u32]].with_capacity(n)
     defer {
@@ -1407,12 +1494,14 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 ptr_store[DagFileInput](file_inputs_addr + f_cursor * file_in_stride, 0, DagFileInput {
                     file_id: fid,
                     path: ft.path,
+                    resolved_package: ft.resolved_package,
+                    resolved_imports: ft.resolved_imports,
                     content: ft.content,
                     content_hash: ft.content_hash,
                     has_cached_ast: fa.has_arena,
                     cached_ast_text_hash: cached_hash,
                     cached_ast_digest: fa.meta.value_digest,
-                    cached_ast: fa.arena,
+                    cached_ast: fa.arena
                 })
                 ptr_store[DagFileOutput](file_outputs_addr + f_cursor * file_out_stride, 0, DagFileOutput {
                     was_reparsed: false,
@@ -1457,6 +1546,10 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
 
         let upstream_ids = upstream.index_get(i)
         let upstream_len = upstream_ids.len()
+        let mut verified_std_mem = manager_pid != HIR_NONE && rec.pkg_id == manager_pid
+        for dep in upstream_ids {
+            if dep == manager_pid && manager_pid != HIR_NONE { verified_std_mem = true }
+        }
         let (current_identity, current_bodies) = query_current_pkg_identity(db, rec.pkg_id)
         let current_decl_index = current_identity.digest
         let previous_body_hashes = db.pkg_body_hashes.index_get(i)
@@ -1467,10 +1560,12 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         unsafe {
             ptr_store[u64](pending_deps_addr + i * 8, 0, builtin.bitcast[u64](rec.dep_pkg_ids.len()))
             ptr_store[DagPkgInput](pkg_inputs_addr + i * pkg_in_stride, 0, DagPkgInput {
+                sdk_origin: db.sdk_origin(rec),
                 pkg_id: rec.pkg_id,
                 pkg_name: rec.pkg_name,
                 file_start: f_start,
                 file_len: rec.file_ids.len(),
+                verified_std_mem: verified_std_mem,
                 upstream: upstream_ids,
                 upstream_len: upstream_len,
                 rdep_start: r_start,
@@ -1488,7 +1583,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 prev_dep_len: prev_dep_len,
                 prev_decl_index: previous_decl_index.digest,
                 current_decl_index: current_decl_index,
-                body_changed_fns: body_changed_fns,
+                body_changed_fns: body_changed_fns
             })
             ptr_store[DagPkgFrontendOutput](pkg_fe_outputs_addr + i * pkg_fe_out_stride, 0, DagPkgFrontendOutput {
                 was_green: false,
@@ -1668,7 +1763,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 while di < fe_out.new_hir.diags.items.len() {
                     let d = fe_out.new_hir.diags.items.index_get(di)
                     let hint_sfx = diagnostic_hint_suffix(diagnostic_recipe_hint(d.code))
-                    diagnostics.push(rec.pkg_name + ": [" + d.code + "] " + d.msg + hint_sfx)
+                    diagnostics.push(dag_format_diagnostic(db, rec, fe_out.new_hir, d) + hint_sfx)
                     di += 1
                 }
             }

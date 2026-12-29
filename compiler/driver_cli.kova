@@ -67,7 +67,7 @@ pub struct DriverOptionSchema { name: String, kind: DriverOptionKind, cmd_mask: 
 pub fn driver_option_schema() -> DomainVec[DriverOptionSchema] {
     let schema = DomainVec[DriverOptionSchema].new()
     for name in ["-o", "-p", "--package", "--format", "--emit-c-header", "--check", "--global-cache-dir", "--backend", "--target",
-        "--keep-obj", "--emit-depfile", "--hotpatch-sock", "--emit-analysis", "--analysis-filter", "--link-lib", "--seed", "--replay", "--track-alloc",
+        "--keep-obj", "--emit-depfile", "--hotpatch-sock", "--emit-analysis", "--analysis-filter", "--link-lib", "--seed", "--replay", "--track-alloc", "--filter",
         "--release-symbols", "--obs-anchors", "--probe", "--wasm-chunks", "--wasm-bridge", "--wasm-split-plan",
         "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs", "--pgo-profile", "--pgo-use", "--use-verified-facts", "--sanitize", "--timings-chrome", "--watch-cycles",
         "--compiler", "--base-ref", "--governance-base", "--governance-evidence", "--internal-agent-test-diagnostics",
@@ -177,6 +177,13 @@ pub fn driver_output_path(plan: DriverCommandPlan) -> String {
 }
 pub fn driver_plan_status(plan: DriverCommandPlan) -> i64 {
     return if plan.diagnostics.is_empty() { DRIVER_SUCCESS } else { DRIVER_USAGE }
+}
+
+pub fn driver_has_test_filter(plan: DriverCommandPlan) -> bool {
+    for opt in plan.options {
+        if opt.name == "--filter" && opt.value != "" { return true }
+    }
+    return false
 }
 
 pub fn driver_test_program_args(plan: DriverCommandPlan) -> DomainVec[String] {
@@ -299,7 +306,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--workspace" || name == "-p" || name == "--package" {
         return command == "build" || command == "run" || command == "test"
     }
-    if name == "--seed" || name == "--replay" || name == "--track-alloc" || name == "--sim" || name == "--shrink" || name == "--doc" ||
+    if name == "--seed" || name == "--replay" || name == "--track-alloc" || name == "--filter" || name == "--sim" || name == "--shrink" || name == "--doc" ||
         name == "--compiler" || name == "--batch" || name == "--affected" || name == "--verify-rts" || name == "--dry-run" { return command == "test" }
     if name == "--shared" { return command == "build" || command == "check" }
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
@@ -318,7 +325,7 @@ fn driver_option_schema_cmd_mask(name: String) -> u64 {
     if name == "--backend" || name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--sanitize" ||
         name == "--opt-remarks" { return CMD_COMPILE }
     if name == "--daemon" || name == "--prove-stats" { return CMD_COMPILE }
-    if name == "--internal-agent-test-diagnostics" || name == "--seed" || name == "--replay" || name == "--sim" { return CMD_TEST }
+    if name == "--internal-agent-test-diagnostics" || name == "--seed" || name == "--replay" || name == "--filter" || name == "--sim" { return CMD_TEST }
     if name == "--diagnostic-page" || name == "--explain-trace" { return CMD_CHECK }
     if name == "--emit-obj" || name == "--emit-depfile" || name == "--export-only" { return CMD_BUILD }
     if name == "--probe" { return CMD_RUN | CMD_TEST }
@@ -699,6 +706,22 @@ pub fn driver_parse_cli(argv: DomainVec[String]) -> DriverCommandPlan {
                 while i < argv.len() {
                     let forwarded_arg = argv.index_get(i)
                     if contains(forwarded_arg, "\0") { driver_bad(plan, i, "NUL byte in argument"); break }
+                    // Keep filters in the same option list as direct --filter.
+                    // The test runner receives each pattern exactly once.
+                    if plan.command == "test" && (starts_with(forwarded_arg, "--filter=") ||
+                       (forwarded_arg == "--filter" && i + 1 < argv.len())) {
+                        let mut pattern = ""
+                        if forwarded_arg == "--filter" {
+                            i += 1
+                            pattern = argv.index_get(i)
+                            if contains(pattern, "\0") { driver_bad(plan, i, "NUL byte in argument"); break }
+                        } else {
+                            pattern = byte_slice(forwarded_arg, 9, byte_len(forwarded_arg))
+                        }
+                        plan.options.push(DriverOption { name: "--filter", value: pattern })
+                        i += 1
+                        continue
+                    }
                     plan.program_args.push(forwarded_arg)
                     if plan.command == "test" { plan.test_args.push(forwarded_arg) }
                     i += 1

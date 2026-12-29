@@ -16,9 +16,16 @@ import std.fmt.{fmt_i64, fmt_u64}
 
 pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
 // Version 7 adds ExportedField.cbpir_flags (preserving @ghost field erasure across packages).
-pub const KQEX_VERSION: u16 = 8
-// Epoch 27 adds ExportedField.cbpir_flags.
-const KQEX_EPOCH: u16 = 28
+// Version 8 adds ExportedType ownership metadata (tparam_value_mask, ownership_digest, defining_pkg/sym).
+// Version 9 stores relocatable declaration locations separately from nominal keys.
+// Version 10 carries offline package ABI symbols.
+// Version 11 preserves access restrictions and verified provider identities.
+// Version 12 requires explicit evolution bits, including staged public declarations.
+// Version 13 distinguishes literal kinds across package boundaries.
+// Version 14 combines declaration locations with ownership metadata.
+pub const KQEX_VERSION: u16 = 14
+// Epoch 31 combines nominal instance identity with ExportedType ownership metadata.
+const KQEX_EPOCH: u16 = 31
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -203,6 +210,9 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
     kqc_put_u64(out, cbpir_digest)?
     kqc_put_str(out, exports.pkg_name)?
 
+    kqc_put_u32(out, qdb_u32(exports.access_keys.len()))?
+    for key in exports.access_keys { kqc_put_str(out, key)? }
+
     // CGU handles
     kqc_put_u32(out, qdb_u32(cgus.len()))?
     let mut i: i64 = 0
@@ -233,6 +243,9 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         kqc_put_u32(out, t.variant_len)?
         kqc_put_u32(out, t.checked_head_start)?
         kqc_put_u32(out, t.checked_head_len)?
+        kqc_put_str(out, t.origin_file)?
+        kqc_put_u32(out, t.origin_line)?
+        kqc_put_u16(out, t.origin_col)?
         kqc_put_u64(out, t.tparam_value_mask)?
         kqc_put_u64(out, t.ownership_digest)?
         kqc_put_str(out, t.defining_pkg)?
@@ -251,7 +264,7 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         kqc_put_u32(out, f.align)?
         kqc_put_u32(out, f.cbpir_flags)?
         kqc_put_u8(out, if f.literal_default.is_some() { 1 } else { 0 })?
-        if let Some(raw) = f.literal_default { kqc_put_str(out, raw)? }
+        if let Some(raw) = f.literal_default { kqc_put_str(out, f.literal_kind)?; kqc_put_str(out, raw)? }
         kqc_put_u8(out, if f.expr_default.is_some() { 1 } else { 0 })?
         if let Some(raw) = f.expr_default { kqc_put_str(out, raw)? }
         i += 1
@@ -289,6 +302,7 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         kqc_put_u32(out, f.bound_len)?
         kqc_put_u32(out, f.template_off)?
         kqc_put_u32(out, f.template_len)?
+        kqc_put_str(out, f.link_name)?
         i += 1
     }
 
@@ -473,6 +487,11 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
 }
 
 fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: DomainVec[CguObjectHandle]) -> Result[KqcReader, String] {
+    let (access_n, next) = kqc_read_u32(r)?; r = next
+    for i in 0..qdb_i64(access_n) {
+        let (key, after) = kqc_read_str(r)?; r = after
+        exports.access_keys.push(key)
+    }
     // CGU handles
     let (cgu_n, r0) = kqc_read_u32(r)?; r = r0
     let mut i: i64 = 0
@@ -495,6 +514,9 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (cf, rd) = kqc_read_u8(r)?; r = rd
         let (al, re) = kqc_read_u32(r)?; r = re
         let (sf, rf) = kqc_read_u32(r)?; r = rf
+        if (kd == HIR_TY_STRUCT || kd == HIR_TY_ENUM) && hir_openness(sf) == "" {
+            return Err("cache: missing type openness; rebuild dependency")
+        }
         let (tp, rg) = kqc_read_u32(r)?; r = rg
         let (fs, rh) = kqc_read_u32(r)?; r = rh
         let (fl, ri) = kqc_read_u32(r)?; r = ri
@@ -502,17 +524,21 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (vl, rk) = kqc_read_u32(r)?; r = rk
         let (cs, rl) = kqc_read_u32(r)?; r = rl
         let (cl, rm) = kqc_read_u32(r)?; r = rm
-        let (tv, rn) = kqc_read_u64(r)?; r = rn
-        let (od, ro) = kqc_read_u64(r)?; r = ro
-        let (dp, rp) = kqc_read_str(r)?; r = rp
-        let (ds, rs) = kqc_read_str(r)?; r = rs
+        let (file, rn) = kqc_read_str(r)?; r = rn
+        let (line, ro) = kqc_read_u32(r)?; r = ro
+        let (col, rp) = kqc_read_u16(r)?; r = rp
+        let (tv, rq) = kqc_read_u64(r)?; r = rq
+        let (od, rr) = kqc_read_u64(r)?; r = rr
+        let (dp, rs) = kqc_read_str(r)?; r = rs
+        let (ds, rt) = kqc_read_str(r)?; r = rt
         exports.types.push(ExportedType {
+            origin_file: file, origin_line: line, origin_col: col,
             pkg_name: pn, name: nm, kind: kd, cbpir_flags: cf,
             align: al, sema_flags: sf, type_param_count: tp,
             field_start: fs, field_len: fl, variant_start: vs, variant_len: vl,
             checked_head_start: cs, checked_head_len: cl,
             tparam_value_mask: tv, ownership_digest: od,
-            defining_pkg: dp, defining_sym: ds,
+            defining_pkg: dp, defining_sym: ds
         })
         i += 1
     }
@@ -528,7 +554,10 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (cf, rcf) = kqc_read_u32(r)?; r = rcf
         let (present, re) = kqc_read_u8(r)?; r = re
         let mut literal: Option[String] = None
+        let mut literal_kind = ""
         if present != 0 {
+            let (kind, rk) = kqc_read_str(r)?; r = rk
+            literal_kind = kind
             let (raw, rf) = kqc_read_str(r)?; r = rf
             literal = Some(raw)
         }
@@ -538,7 +567,7 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
             let (raw, rh) = kqc_read_str(r)?; r = rh
             expr_def = Some(raw)
         }
-        exports.fields.push(ExportedField { literal_default: literal, expr_default: expr_def, name: nm, type_key: tk, is_pub: ip != 0, align: al, cbpir_flags: cf })
+        exports.fields.push(ExportedField { literal_kind: literal_kind, literal_default: literal, expr_default: expr_def, name: nm, type_key: tk, is_pub: ip != 0, align: al, cbpir_flags: cf })
         i += 1
     }
 
@@ -573,12 +602,14 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (bl, rk2) = kqc_read_u32(r)?; r = rk2
         let (to, rk3) = kqc_read_u32(r)?; r = rk3
         let (tl, rl2) = kqc_read_u32(r)?; r = rl2
+        let (link_name, rl3) = kqc_read_str(r)?; r = rl3
         exports.funcs.push(ExportedFunc {
+            link_name: link_name,
             pkg_name: pn, name: nm, owner_type: ot,
             param_start: ps, param_len: pl, ret_key: rk,
             cbpir_flags: cf, effect_flags: ef, effects_of_mask: em, type_param_count: tp,
             bound_start: bs, bound_len: bl,
-            template_off: to, template_len: tl,
+            template_off: to, template_len: tl
         })
         i += 1
     }
@@ -906,6 +937,8 @@ pub fn flush_db_to_cache(cache_dir: String, db: QueryDb) -> Result[i64, String] 
 pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result[bool, String] {
     let idx = qdb_i64(pkg_id)
     let rec = db.pkgs.index_get(idx)
+    // Provider authority is re-established from source, never from metadata.
+    if rec.pkg_name == "std.mem" && db.verified_manager_package() != pkg_id { return Ok(false) }
     let Some(input_digest) = compute_pkg_cache_input_digest(db, pkg_id) else {
         return Ok(false)
     }

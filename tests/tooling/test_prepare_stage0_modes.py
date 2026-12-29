@@ -137,10 +137,13 @@ class BootstrapSourceModesTest(unittest.TestCase):
             self.assertIn("exchange(move wire)", cli)
             self.assertIn("wire.slice_owned(OBS_WIRE_HEADER_SIZE, wire.len())", cli)
             self.assertNotIn(".as_ptr()", cli)
-            for module in ("host_obs_cli", "obs_client"):
+            for module, sig in (
+                ("host_obs_cli", "exchange: fn"),
+                ("obs_client", "exchange: mut fn"),
+            ):
                 file = Path("compiler") / (module + ".kova")
-                self.assertIn("exchange: fn([]u8) -> Option[Bytes]", (native / file).read_text())
-                self.assertIn("exchange: fn(Bytes) -> Option[Bytes]", (seed / file).read_text())
+                self.assertIn(f"{sig}([]u8) -> Option[Bytes]", (native / file).read_text())
+                self.assertIn(f"{sig}(Bytes) -> Option[Bytes]", (seed / file).read_text())
             mtls = (seed / "compiler/obs_mtls.kova").read_text()
             self.assertIn("wire.reserve(length)", mtls)
             self.assertNotIn(".as_slice()", mtls)

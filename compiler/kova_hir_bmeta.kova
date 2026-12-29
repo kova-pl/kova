@@ -100,6 +100,7 @@ fn published_signature(hir: TypedHir, f: HirFunc) -> (String, String) {
     let ret = published_type(hir, f.ret_type)
     let no_suspend = (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0
     let mut decl = if no_suspend { "@no_suspend\n" } else { "" }
+    if hir.attributes.contains("#internal." + hir.module.pkg_name + "." + hir.pool.sym_text(f.name_sym)) { decl = "@internal\n" + decl }
     if effects != "" { decl = decl + "@effects_of(" + effect_names + ")\n" }
     decl = decl + "pub fn " + hir.pool.sym_text(f.name_sym) + "(" + args + ") -> " + ret + "\n"
     if f.is_method { decl = "impl " + published_type(hir, f.owner_type_id) + " {\n" + decl + "}\n" }
@@ -186,9 +187,32 @@ pub fn hir_publish_callables(hir: TypedHir, pkg: String, target: HirTargetLayout
     defer caps.drop()
     for idx in sorted {
         let f = hir.funcs.index_get(idx)
-        let (decl, record) = published_signature(hir, f)
+        let (decl, signature) = published_signature(hir, f)
+        let mut scoped = ""
+        for i in 0..hir_i64(f.param_len) {
+            let p = hir.params.index_get(hir_i64(f.param_start) + i)
+            let row = hir.pool.type_row(p.type_id)
+            let mut mask: u64 = 0
+            if row.kind == HIR_TY_FNPTR {
+                for j in 0..hir_i64(row.extra_len) {
+                    let arg_ty = hir.pool.type_row(hir.pool.extra_at(row.extra_start + hir_u32(j)))
+                    if arg_ty.kind == HIR_TY_REF && arg_ty.tag_bits == HIR_REF_SCOPED_MUT {
+                        if j >= 64 { return Err("callback mask exceeds header limit") }
+                        mask = mask | (1 << builtin.bitcast[u64](j))
+                    }
+                }
+            }
+            if scoped != "" { scoped = scoped + "," }
+            scoped = scoped + build_i64_text(builtin.bitcast[i64](mask))
+        }
+        let record = byte_slice(signature, 0, signature.len() - 1) +
+            ",\"return\":" + build_quote(hir.pool.canonical_type_key(f.ret_type)) +
+            ",\"effect_flags\":" + build_i64_text(builtin.to[i64](f.effect_flags)) +
+            ",\"effects_of_mask\":" + build_i64_text(builtin.bitcast[i64](f.effects_of_param_mask)) +
+            ",\"scoped_mut_cb_mask\":[" + scoped + "]}"
+
         let name = published_name(hir, f)
-        let id = published_identity(pkg, name, record)?
+        let id = published_identity(pkg, name, signature)?
         decls = decls + decl
         if f.is_method { methods = methods + (if methods == "" { "" } else { "," }) + record }
         else { funcs = funcs + (if funcs == "" { "" } else { "," }) + record }

@@ -29,7 +29,7 @@ import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve.{hir_is_derive_impl_placeholder}
-import kova_hir_resolve_exports.{hir_last_dot_segment}
+import kova_hir_resolve_exports.{hir_last_dot_segment, hir_bound_import, hir_parse_int_literal}
 import kova_query_model
 import kova_query_graph
 import kova_query_scan
@@ -1490,7 +1490,7 @@ fn qv3_emit_security_json(
 // ── Per-Symbol TypedHir v3 Record Builders ────────────────────────────────────
 
 fn qv3_pkg_name(hir: TypedHir) -> String {
-    return if !str_eq(hir.module.pkg_name, "") { hir.module.pkg_name } else { "main" }
+    return if !str_eq(hir.module.pkg_name, "") { scan_declared_package(hir.module.pkg_name) } else { "main" }
 }
 
 fn qv3_build_func_match(
@@ -1696,6 +1696,22 @@ fn qv3_build_func_match(
     b.begin_object()
     b.field_str("schema", QUERY_V3_SCHEMA_ID)
     b.field_str("symbol", full_sym)
+    b.field_str("defining_package", pkg)
+    b.field_str("defining_package_id", query_package_identity(db, db.pkgs.index_get(qdb_i64(pkg_id))))
+    if file != "" && line > 0 {
+        let bindings = db.files.index_get(builtin.to[i64](f.span.file_id)).resolved_imports
+        b.begin_field_object("definition")
+        if f.is_header {
+            b.field_str("file", hir_bound_import(bindings, "#file." + fname))
+            b.field_i64("line", hir_parse_int_literal(hir_bound_import(bindings, "#line." + fname)) ?? 0)
+            b.field_i64("col", hir_parse_int_literal(hir_bound_import(bindings, "#col." + fname)) ?? 0)
+        } else {
+            b.field_str("file", scan_path_basename(file))
+            b.field_i64("line", line)
+            b.field_i64("col", builtin.to[i64](f.span.col))
+        }
+        b.end_object()
+    } else { b.field_null("definition") }
     b.field_str("kind", kind)
     b.field_str("signature", sig)
     b.field_str("file", file)
@@ -1772,7 +1788,7 @@ fn qv3_resolve_type_alias_target(hir: TypedHir, td: HirTypeDef) -> String {
         let tpkg = if r.pkg_sym != HIR_NONE { hir.pool.sym_text(r.pkg_sym) } else { "" }
         let tname = hir.pool.sym_text(r.name_sym)
         if !str_eq(tpkg, "") && !str_eq(tname, "") {
-            return tpkg + "." + tname
+            return scan_declared_package(tpkg) + "." + tname
         }
         return tname
     }
@@ -2156,6 +2172,25 @@ fn qv3_build_type_match(
     b.begin_object()
     b.field_str("schema", QUERY_V3_SCHEMA_ID)
     b.field_str("symbol", full_sym)
+    let row = hir.pool.type_row(td.type_id)
+    let origin = if is_reexport && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() &&
+                    (row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) {
+        hir.types.index_get(hir_i64(row.def_id))
+    } else { td }
+    let defining = if is_reexport { hir.pool.sym_text(row.pkg_sym) } else { hir.module.pkg_name }
+    let openness = hir_openness(origin.sema_flags)
+    if openness != "" { b.field_str("openness", openness) }
+    b.field_str("defining_package", scan_declared_package(defining))
+    if let Some(provider) = db.pkg_by_name.get(defining) {
+        b.field_str("defining_package_id", query_package_identity(db, db.pkgs.index_get(qdb_i64(provider))))
+    } else { b.field_null("defining_package_id") }
+    if origin.origin_file != "" && origin.origin_line > 0 {
+        b.begin_field_object("definition")
+        b.field_str("file", origin.origin_file)
+        b.field_i64("line", hir_i64(origin.origin_line))
+        b.field_i64("col", builtin.to[i64](origin.origin_col))
+        b.end_object()
+    } else { b.field_null("definition") }
     if is_reexport {
         b.field_str("canonical_symbol", reexport_target)
         b.field_str("reexport_of", reexport_target)
@@ -2638,7 +2673,7 @@ fn qv3_search_pkg_hir(
         let f = hir.funcs.index_get(fi)
         fi += 1
         if hir.mono_origin_fn.contains(f_idx) { continue }
-        if f.is_imported { continue }
+        if f.is_imported && !f.is_header { continue }
         if !include_private && !f.is_pub && qv3_find_impl_trait_name(hir, f) == "" { continue }
         let fname = hir.pool.sym_text(f.name_sym)
         if starts_with(fname, "$") || contains(fname, "$m$") { continue }
@@ -3779,7 +3814,7 @@ pub fn driver_query_v3_extract_pkg_surface(
         let f = hir.funcs.index_get(fi)
         fi += 1
         if hir.mono_origin_fn.contains(f_idx) { continue }
-        if f.is_imported || f.is_extern { continue }
+        if (f.is_imported && !f.is_header) || f.is_extern { continue }
         let fname = hir.pool.sym_text(f.name_sym)
         if starts_with(fname, "$") || contains(fname, "$m$") || starts_with(fname, "_") { continue }
         let impl_trait = qv3_find_impl_trait_name(hir, f)

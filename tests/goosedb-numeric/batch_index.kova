@@ -1,0 +1,358 @@
+// KOV-2043: compact u32 selection vectors over a validated physical batch.
+//
+// The public boundary converts row counts with checked APIs, validates every
+// compact selection entry, and rejects overflowing byte products. The hot loop
+// runs only after that validation and contains no checked or lossy conversion.
+package goosedb.batch_index
+
+import std.collections.{Vec}
+import std.os.{args}
+import std.task.{monotonic_now_ns}
+import std.testing.{black_box_i64}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn checked_bytes(rows: i64, elem_bytes: i64) -> Option[i64] {
+    if rows == 0 { return Some(0) }
+    if rows < 0 || elem_bytes < 0 { return None }
+    return rows.checked_mul(elem_bytes)
+}
+
+fn count_u32_to_i64(rows: u32) -> Option[i64] {
+    return builtin.try_to[i64](rows)
+}
+
+fn count_u32_to_usize(rows: u32) -> Option[usize] {
+    return builtin.try_to[usize](rows)
+}
+
+fn count_i64_to_usize(rows: i64) -> Option[usize] {
+    return builtin.try_to[usize](rows)
+}
+
+fn count_usize_to_i64(rows: usize) -> Option[i64] {
+    return builtin.try_to[i64](rows)
+}
+
+fn count_i64_to_u32(rows: i64) -> Option[u32] {
+    return builtin.try_to[u32](rows)
+}
+
+fn count_usize_to_u32(rows: usize) -> Option[u32] {
+    return builtin.try_to[u32](rows)
+}
+
+fn row_in_bounds(row: u32, physical_rows: u32) -> bool {
+    return row < physical_rows
+}
+
+// Validate the complete batch boundary before any indexed hot-loop access.
+fn validate(values: []i64, valid: []bool, selection: []u32,
+            physical_rows: u32, elem_bytes: i64) -> bool {
+    let physical = count_u32_to_i64(physical_rows) ?? { return false }
+    let Some(physical_wide) = count_u32_to_usize(physical_rows) else { return false }
+    let Some(physical_round_trip) = count_usize_to_i64(physical_wide) else { return false }
+    if physical_round_trip != physical { return false }
+    if values.len() != physical || valid.len() != physical { return false }
+    if checked_bytes(physical, elem_bytes).is_none() { return false }
+
+    let Some(logical_wide) = count_i64_to_usize(selection.len()) else { return false }
+    let Some(logical_u32) = count_usize_to_u32(logical_wide) else { return false }
+    let Some(logical) = count_u32_to_i64(logical_u32) else { return false }
+    if logical != selection.len() { return false }
+    if checked_bytes(logical, 4).is_none() ||
+        checked_bytes(logical, 8).is_none() { return false }
+
+    // Every compact entry must address a row below the physical row count.
+    let mut position = 0
+    while position < selection.len() {
+        if !row_in_bounds(selection[position], physical_rows) { return false }
+        position += 1
+    }
+    return true
+}
+
+// HOT_LOOP_BEGIN
+// Selection entries were checked below physical_rows before this loop. The
+// compact u32 index therefore widens losslessly to the native address width.
+fn compare_valid(values: []i64, valid: []bool, row: u32) -> i64 {
+    let index = builtin.to[usize](row)
+    if !valid[index] { return -1 }
+    if values[index] > 0 { return 1 }
+    return 0
+}
+
+fn validated_hits(values: []i64, valid: []bool, selection: []u32) -> i64 {
+    let mut count: i64 = 0
+    let mut position = 0
+    while position < selection.len() {
+        if compare_valid(values, valid, selection[position]) == 1 { count += 1 }
+        position += 1
+    }
+    return count
+}
+// HOT_LOOP_END
+
+fn row_from_u32(row: u32) -> i64 {
+    return builtin.to[i64](row)
+}
+
+fn validated_trace(values: []i64, valid: []bool, selection: []u32,
+                   mut trace: Vec[i64]) -> i64 {
+    let mut count: i64 = 0
+    let mut position = 0
+    while position < selection.len() {
+        let row = selection[position]
+        let index = builtin.to[usize](row)
+        trace.push(row_from_u32(row))
+        trace.push(values[index])
+        let result = compare_valid(values, valid, row)
+        trace.push(result)
+        if result == 1 { count += 1 }
+        position += 1
+    }
+    return count
+}
+
+fn print_result(value: i64) {
+    print_i64(value)
+}
+
+fn print_trace(trace: []i64) {
+    let mut position = 0
+    while position < trace.len() {
+        print_result(trace[position])
+        position += 1
+    }
+}
+
+fn emit_case(values: []i64, valid: []bool, selection: []u32,
+             physical_rows: u32) {
+    if !validate(values, valid, selection, physical_rows, 8) {
+        print_result(0)
+        return
+    }
+    print_result(1)
+    let mut trace = Vec[i64].new()
+    let hits = validated_trace(values, valid, selection, mut trace)
+    print_trace(trace.as_slice())
+    print_result(hits)
+}
+
+fn conversion_probes() {
+    let max_u32: u32 = 4294967295
+    let above_u32: i64 = 4294967296
+    let negative: i64 = -1
+    let max_i64: i64 = 9223372036854775807
+    let u64_max: u64 = 18446744073709551615
+
+    print_result(count_u32_to_i64(max_u32) ?? -1)
+    let Some(words) = count_u32_to_usize(max_u32) else {
+        print_result(-1)
+        return
+    }
+    print_result(count_usize_to_i64(words) ?? -1)
+    print_result(if count_i64_to_u32(above_u32).is_none() { 1 } else { 0 })
+    print_result(if count_i64_to_u32(negative).is_none() { 1 } else { 0 })
+    print_result(if count_i64_to_usize(negative).is_none() { 1 } else { 0 })
+    print_result(if builtin.try_to[i64](u64_max).is_none() { 1 } else { 0 })
+    print_result(if checked_bytes(count_u32_to_i64(max_u32) ?? -1, 8).is_some() { 1 } else { 0 })
+    print_result(if checked_bytes(0, max_i64).is_some() { 1 } else { 0 })
+    print_result(if checked_bytes(max_i64, 2).is_none() { 1 } else { 0 })
+    print_result(if checked_bytes(max_i64 / 8, 8).is_some() { 1 } else { 0 })
+    print_result(if checked_bytes(max_i64 / 8 + 1, 8).is_none() { 1 } else { 0 })
+    print_result(if checked_bytes(negative, 8).is_none() { 1 } else { 0 })
+}
+
+fn boundary_assertions() {
+    let max_u32: u32 = 4294967295
+    assert(row_in_bounds(max_u32 - 1, max_u32))
+    assert(!row_in_bounds(max_u32, max_u32))
+    assert(count_u32_to_i64(max_u32).is_some())
+    assert(count_i64_to_u32(4294967296).is_none())
+    assert(checked_bytes(0, 8).is_some())
+    assert(checked_bytes(-1, 8).is_none())
+    assert(checked_bytes(9223372036854775807i64, 2).is_none())
+}
+
+fn selftest() {
+    let empty_values: [0]i64 = []
+    let empty_mask: [0]bool = []
+    let empty_selection: [0]u32 = []
+    print_result(if validate(empty_values[..], empty_mask[..],
+        empty_selection[..], 0, 8) { 1 } else { 0 })
+
+    let duplicate_values: [2]i64 = [
+        9223372036854775807i64,
+        -9223372036854775807i64 - 1,
+    ]
+    let duplicate_mask: [2]bool = [true, false]
+    let duplicate_selection: [3]u32 = [0, 0, 1]
+    emit_case(duplicate_values[..], duplicate_mask[..],
+        duplicate_selection[..], 2)
+
+    let one_by_one: [1]u32 = [0]
+    print_result(if validate(empty_values[..], empty_mask[..],
+        one_by_one[..], 0, 8) { 1 } else { 0 })
+    conversion_probes()
+}
+
+fn edge_cases() {
+    let empty_values: [0]i64 = []
+    let empty_mask: [0]bool = []
+    let empty_selection: [0]u32 = []
+    emit_case(empty_values[..], empty_mask[..], empty_selection[..], 0)
+
+    let duplicate_values: [2]i64 = [
+        9223372036854775807i64,
+        -9223372036854775807i64 - 1,
+    ]
+    let duplicate_mask: [2]bool = [true, false]
+    let duplicate_selection: [3]u32 = [0, 0, 1]
+    emit_case(duplicate_values[..], duplicate_mask[..],
+        duplicate_selection[..], 2)
+
+    let one_row: [1]u32 = [0]
+    print_result(if validate(empty_values[..], empty_mask[..],
+        one_row[..], 0, 8) { 1 } else { 0 })
+
+    let dense_values: [4]i64 = [1, 2, 3, 4]
+    let dense_mask: [4]bool = [true, false, true, false]
+    let dense_rows: [4]u32 = [0, 1, 2, 3]
+    let out_of_bounds: [3]u32 = [0, 1, 4]
+    print_result(if validate(dense_values[..], dense_mask[..],
+        out_of_bounds[..], 4, 8) { 1 } else { 0 })
+    let short_mask: [3]bool = [true, false, true]
+    print_result(if validate(dense_values[..], short_mask[..],
+        dense_rows[..], 4, 8) { 1 } else { 0 })
+    emit_case(dense_values[..], dense_mask[..], dense_rows[..], 4)
+
+    let sparse_values: [5]i64 = [1, 2, 3, 4, 5]
+    let sparse_mask: [5]bool = [false, true, true, false, true]
+    let sparse_rows: [5]u32 = [0, 1, 2, 3, 4]
+    emit_case(sparse_values[..], sparse_mask[..], sparse_rows[..], 5)
+
+    let null_values: [3]i64 = [1, 2, 3]
+    let all_null_mask: [3]bool = [false, false, false]
+    let all_rows: [3]u32 = [0, 1, 2]
+    emit_case(null_values[..], all_null_mask[..], all_rows[..], 3)
+
+    let extreme_values: [4]i64 = [
+        -9223372036854775807i64 - 1,
+        -1,
+        0,
+        9223372036854775807i64,
+    ]
+    let all_valid: [4]bool = [true, true, true, true]
+    let extreme_rows: [5]u32 = [0, 1, 2, 3, 3]
+    emit_case(extreme_values[..], all_valid[..], extreme_rows[..], 4)
+
+    conversion_probes()
+}
+
+fn build_and_trace(selection_name: String, nulls: String) -> i64 {
+    let physical: i64 = 4096
+    let physical_rows = count_i64_to_u32(physical) ?? { return 1 }
+    let mut values = Vec[i64].new()
+    let mut valid = Vec[bool].new()
+    let mut selection = Vec[u32].new()
+    let mut state: i64 = 0x5eed_1234
+    let mut row = 0
+    while row < physical {
+        let x = state ^ (state << 13)
+        let y = x ^ (x >> 7)
+        state = y ^ (y << 17)
+        values.push(state)
+        valid.push(nulls == "none" || (nulls == "dense" && row % 2 == 0) ||
+            (nulls == "sparse" && row % 16 != 0))
+        if selection_name == "all" || (selection_name == "sparse" && row % 8 == 0) {
+            selection.push(builtin.try_to[u32](row) ?? { return 2 })
+        }
+        row += 1
+    }
+
+    let v = values.as_slice()
+    let m = valid.as_slice()
+    let r = selection.as_slice()
+    if !validate(v, m, r, physical_rows, 8) { return 3 }
+    let mut trace = Vec[i64].new()
+    let hits = validated_trace(v, m, r, mut trace)
+    print_trace(trace.as_slice())
+    print_result(hits)
+    return 0
+}
+
+fn build_and_bench(selection_name: String, nulls: String) -> i64 {
+    let physical: i64 = 4096
+    let physical_rows = count_i64_to_u32(physical) ?? { return 1 }
+    let mut values = Vec[i64].new()
+    let mut valid = Vec[bool].new()
+    let mut selection = Vec[u32].new()
+    let mut state: i64 = 0x5eed_1234
+    let mut row = 0
+    while row < physical {
+        let x = state ^ (state << 13)
+        let y = x ^ (x >> 7)
+        state = y ^ (y << 17)
+        values.push(state)
+        valid.push(nulls == "none" || (nulls == "dense" && row % 2 == 0) ||
+            (nulls == "sparse" && row % 16 != 0))
+        if selection_name == "all" || (selection_name == "sparse" && row % 8 == 0) {
+            selection.push(builtin.try_to[u32](row) ?? { return 2 })
+        }
+        row += 1
+    }
+
+    let v = values.as_slice()
+    let m = valid.as_slice()
+    let r = selection.as_slice()
+    if !validate(v, m, r, physical_rows, 8) { return 3 }
+    let hits = validated_hits(v, m, r)
+    let mut warmup = 0
+    while warmup < 16 {
+        let _ = black_box_i64(validated_hits(v, m, r))
+        warmup += 1
+    }
+
+    let samples: i64 = 128
+    let alloc_before = unsafe { keel_rt_audit_alloc_total() }
+    let started = monotonic_now_ns()
+    let mut iteration = 0
+    let mut checksum: i64 = 0
+    while iteration < samples {
+        checksum += black_box_i64(validated_hits(v, m, r))
+        iteration += 1
+    }
+    let elapsed = monotonic_now_ns() - started
+    let alloc_after = unsafe { keel_rt_audit_alloc_total() }
+    if elapsed <= 0 || checksum != samples * hits { return 4 }
+    print_result(elapsed)
+    print_result(samples)
+    print_result(r.len())
+    print_result(hits)
+    print_result(alloc_after - alloc_before)
+    return 0
+}
+
+fn main() -> i64 {
+    boundary_assertions()
+    let argv = args()
+    let command = if argv.len() > 1 { argv[1] } else { "selftest" }
+    let selection = if argv.len() > 2 { argv[2] } else { "all" }
+    let nulls = if argv.len() > 3 { argv[3] } else { "none" }
+    if command == "selftest" {
+        selftest()
+        return 0
+    }
+    if command == "edge" {
+        edge_cases()
+        return 0
+    }
+    if command == "trace" {
+        return build_and_trace(selection, nulls)
+    }
+    if command == "bench" {
+        return build_and_bench(selection, nulls)
+    }
+    return 4
+}

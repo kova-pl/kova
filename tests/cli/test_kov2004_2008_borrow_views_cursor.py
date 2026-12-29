@@ -441,13 +441,14 @@ fn main() -> i64 {
     let snap_lens: []mut i64 = [0, 0]
     let snap_first: []mut u8 = [0, 0]
     let cb_sum: []mut i64 = [0]
-    c.scan(mut |row: RowView| {
+    let mut visit: @no_suspend mut fn(RowView) -> void = mut |row: RowView| {
         cb_sum[0] += row.tag + builtin.to[i64](row.bytes[0])
         let snap = Bytes.from_slice(row.bytes)
         defer snap.drop()
         snap_lens[row.tag] = snap.len()
         snap_first[row.tag] = snap.as_slice()[0]
-    })
+    }
+    c.scan(mut visit)
     assert_eq(cb_sum[0], (0 + 50) + (1 + 51))
     assert_eq(snap_lens[0], 1)
     assert_eq(snap_lens[1], 1)

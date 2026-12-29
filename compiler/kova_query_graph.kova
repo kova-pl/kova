@@ -5,6 +5,7 @@
 package kova_stage1
 
 import runtime_abi
+import session_config.{compile_session_config_from_env}
 import abi_flags
 import kova_syntax_arena
 import kova_syntax_decl
@@ -52,6 +53,7 @@ fn qdb_vec_contains_str(v: DomainVec[String], needle: String) -> bool {
 }
 
 fn qdb_export_func_link_sym(ef: ExportedFunc) -> String {
+    if ef.link_name != "" { return ef.link_name }
     let is_ext = (ef.cbpir_flags & CBPIR_FN_EXTERN) != 0
     let is_meth = !str_eq(ef.owner_type, "")
     let full_name = if is_meth { ef.owner_type + "." + ef.name } else { ef.name }
@@ -123,7 +125,33 @@ fn qdb_dedup_deps_u32_vec(src: DomainVec[u32], self_pkg_id: u32) -> DomainVec[u3
 }
 
 
+// A build-tree compiler may find std above its own executable without an
+// installed distribution. Never grant SDK authority from the caller's cwd.
+fn qdb_sdk_roots() -> (String, String, String, String) {
+    let cfg = compile_session_config_from_env()
+    let mut root = if cfg.source_root != "" { cfg.source_root } else { host_installed_root() }
+    if root == "" {
+        root = host_source_ancestor(host_root_path(unsafe { keel_rt_host_executable() }))
+    }
+    let std_dir = if cfg.std_dir != "" { cfg.std_dir }
+        else if root != "" { host_path_join(root, "std") } else { "" }
+    let x_dir = if std_dir != "" { host_path_join(host_path_dirname(host_root_path(std_dir)), "x") }
+        else if root != "" { host_path_join(root, "x") } else { "" }
+    let src_root = if cfg.source_root != "" { cfg.source_root } else { root }
+    let compiler = if src_root != "" { host_path_join(src_root, "compiler") } else { "" }
+    let bootstrap = if compiler != "" && unsafe { keel_file_exists(host_path_join(compiler, "kova_s1.kova")) } != 0 {
+        host_root_path(compiler)
+    } else { "" }
+    let runtime = if src_root != "" { host_path_join(src_root, "runtime") } else { "" }
+    let rt_root = if runtime != "" && bootstrap != "" { host_root_path(runtime) } else { "" }
+    return (host_root_path(std_dir), host_root_path(x_dir), bootstrap, rt_root)
+}
+
 struct QueryDbState {
+    std_root: String,
+    x_root: String,
+    compiler_root: String,
+    runtime_root: String,
     revision: u64,
     access_clock: u64,
     stats: QueryStats,
@@ -142,10 +170,20 @@ pub struct QueryDb {
     pub pkg_decl_indexes: DomainVec[DeclIndex],
     pub pkg_body_hashes: DomainVec[BodyHashMap],
     pub pkg_by_name: DomainMap[String, u32],
+    pub experimental_sysroot_packages: DomainVec[String],
     pub pkg_exports: DomainVec[PkgExportsEntry],
     pub pkg_hirs: DomainVec[PkgHirEntry],
     pub pkg_artifacts: DomainVec[PkgArtifactEntry],
     pkg_visiting: DomainVec[bool],
+}
+
+// Keep the original source and token locations. Only HIR name lookup sees
+// the resolved package keys. Strings are owned by the query session.
+pub fn query_parse_bound(content: String, path: String, fid: u16, pkg: String, imports: String) -> AstArena {
+    let mut arena = parse_source(content, path, fid)
+    arena.resolved_package = pkg
+    arena.resolved_imports = imports
+    return arena
 }
 
 fn qdb_compute_pkg_identity(db: QueryDb, file_ids: DomainVec[u32]) -> (DeclIndex, BodyHashMap) {
@@ -228,17 +266,58 @@ fn qdb_u32_vecs_equal_ordered(a: DomainVec[u32], b: DomainVec[u32]) -> bool {
 }
 
 impl QueryDb {
+    // Recheck the actual inputs, including cached providers, against the
+    // compiler's SDK. A package name or a configured search root is insufficient.
+    pub fn verified_manager_package(self) -> u32 {
+        let pid = self.pkg_by_name.get("std.mem") ?? HIR_NONE
+        if pid == HIR_NONE { return HIR_NONE }
+        let rec = self.pkgs.index_get(qdb_i64(pid))
+        if rec.file_ids.len() == 0 { return HIR_NONE }
+        let exe = host_root_path(unsafe { keel_rt_host_executable() })
+        let dist = host_executable_distribution(exe)
+        let root = if dist != "" { dist } else { host_source_ancestor(exe) }
+        if root == "" { return HIR_NONE }
+        let reference = host_path_join(root, "std")
+        for fid in rec.file_ids {
+            let file = self.files.index_get(qdb_i64(fid))
+            let path = host_root_path(file.path)
+            let mut verified = false
+            for dir in [reference, host_env_get("KOVA_STD_DIR"), host_path_join(host_source_root(), "std")] {
+                if dir == "" { continue }
+                let base = host_root_path(dir)
+                if base == "" || !starts_with(path, base + "/") { continue }
+                let source = host_path_join(reference, str_slice(path, str_len(base) + 1, str_len(path)))
+                if unsafe { keel_file_exists(source) } != 0 && unsafe { keel_read_file(source) } == file.content {
+                    verified = true
+                    break
+                }
+            }
+            if !verified { return HIR_NONE }
+        }
+        return pid
+    }
+
+    pub fn manager_source_visible(self, pid: u32, upstream: DomainVec[u32]) -> bool {
+        let provider = self.verified_manager_package()
+        return provider != HIR_NONE && (pid == provider || qdb_vec_contains_u32(upstream, provider))
+    }
+
     pub fn new() -> QueryDb {
         return QueryDb.with_config(QueryDbConfig.default_config())
     }
 
     pub fn with_config(cfg: QueryDbConfig) -> QueryDb {
         let st = DomainVec[QueryDbState].with_capacity(1)
+        let (std_root, x_root, compiler_root, runtime_root) = qdb_sdk_roots()
         st.push(QueryDbState {
+            std_root: std_root,
+            x_root: x_root,
+            compiler_root: compiler_root,
+            runtime_root: runtime_root,
             revision: 1,
             access_clock: 1,
             stats: QueryStats.zero(),
-            config: cfg,
+            config: cfg
         })
         return QueryDb {
             state: st,
@@ -252,6 +331,7 @@ impl QueryDb {
             pkg_decl_indexes: DomainVec[DeclIndex].with_capacity(16),
             pkg_body_hashes: DomainVec[BodyHashMap].with_capacity(16),
             pkg_by_name: DomainMap[String, u32].with_capacity(16),
+            experimental_sysroot_packages: DomainVec[String].new(),
             pkg_exports: DomainVec[PkgExportsEntry].with_capacity(16),
             pkg_hirs: DomainVec[PkgHirEntry].with_capacity(16),
             pkg_artifacts: DomainVec[PkgArtifactEntry].with_capacity(16),
@@ -317,6 +397,7 @@ impl QueryDb {
         self.ast_pin_counts.destroy()
         self.pkgs.destroy()
         self.pkg_by_name.destroy()
+        self.experimental_sysroot_packages.destroy()
         self.pkg_exports.destroy()
         self.pkg_hirs.destroy()
         self.pkg_artifacts.destroy()
@@ -326,6 +407,33 @@ impl QueryDb {
 
     pub fn revision(self) -> u64 {
         return self.state.index_get(0).revision
+    }
+
+    pub fn file_sdk_origin(self, fid: u32) -> u8 {
+        let state = self.state.index_get(0)
+        let path = host_root_path(self.files.index_get(qdb_i64(fid)).path)
+        if state.std_root != "" && starts_with(path, state.std_root + "/") { return HIR_SOURCE_STD }
+        if state.x_root != "" && starts_with(path, state.x_root + "/") { return HIR_SOURCE_STD }
+        if state.compiler_root != "" && starts_with(path, state.compiler_root + "/") { return HIR_SOURCE_COMPILER }
+        if state.runtime_root != "" && starts_with(path, state.runtime_root + "/") { return HIR_SOURCE_COMPILER }
+        return HIR_SOURCE_USER
+    }
+
+    pub fn sdk_origin(self, rec: PkgRecord) -> u8 {
+        let mut origin: u8 = HIR_SOURCE_USER
+        for fid in rec.file_ids {
+            let fo = self.file_sdk_origin(fid)
+            if fo != HIR_SOURCE_USER && origin == HIR_SOURCE_USER { origin = fo }
+        }
+        return origin
+    }
+
+    pub fn file_sdk_origins(self, rec: PkgRecord) -> DomainVec[u8] {
+        let origins = DomainVec[u8].with_capacity(rec.file_ids.len())
+        for fid in rec.file_ids {
+            origins.push(self.file_sdk_origin(fid))
+        }
+        return origins
     }
 
     pub fn config(self) -> QueryDbConfig {
@@ -403,6 +511,7 @@ impl QueryDb {
         let b3 = query_hash_blake3_hex(content)
         let source_id = scan_source_identity_with_digest(content, query_blake3_prefix(content, b3))
         self.files.push(FileTextEntry {
+            published_dependencies: "", published_instance: "", resolved_imports: "", resolved_package: "",
             file_id: fid,
             path: path,
             content: content,
@@ -417,7 +526,7 @@ impl QueryDb {
             inode: 0,
             ctime_ns: 0,
             mode: 0,
-            has_identity: false,
+            has_identity: false
         })
         self.file_decl_indexes.push(source_id.decl_index)
         self.file_body_hashes.push(source_id.body_hashes)
@@ -799,38 +908,6 @@ impl QueryDb {
         return out
     }
 
-    pub fn collect_upstream_packages(self, root_pkg_id: u32) -> DomainVec[u32] {
-        let n = self.pkgs.len()
-        let out = DomainVec[u32].new()
-        let ridx = qdb_i64(root_pkg_id)
-        if ridx < 0 || ridx >= n { return out }
-        let visited = DomainVec[bool].with_capacity(n)
-        defer visited.destroy()
-        let mut i: i64 = 0
-        while i < n { visited.push(false); i += 1 }
-        let mut vm = visited
-        vm.index_set(ridx, true)
-        let mut current = root_pkg_id
-        let mut head: i64 = 0
-        while true {
-            let rec = self.pkgs.index_get(qdb_i64(current))
-            let mut j: i64 = 0
-            while j < rec.dep_pkg_ids.len() {
-                let dep = rec.dep_pkg_ids.index_get(j)
-                let di = qdb_i64(dep)
-                if di >= 0 && di < n && !visited.index_get(di) {
-                    vm.index_set(di, true)
-                    out.push(dep)
-                }
-                j += 1
-            }
-            if head == out.len() { break }
-            current = out.index_get(head)
-            head += 1
-        }
-        return out
-    }
-
     fn invalidate_pkg_entry(self, pkg_id: u32) -> void {
         let pid = qdb_i64(pkg_id)
         if pid < 0 || pid >= self.pkgs.len() { return }
@@ -1007,7 +1084,7 @@ impl QueryDb {
         }
 
         // RED: re-parse file via `kova_syntax.parse_source`
-        let arena = parse_source(ft.content, ft.path, builtin.truncate[u16](idx))
+        let arena = query_parse_bound(ft.content, ft.path, builtin.truncate[u16](idx), ft.resolved_package, ft.resolved_imports)
         let new_digest = query_compute_ast_digest(arena)
         let approx = arena.nodes.len() * 24 + arena.extra.len() * 4 + arena.strings.len() * 32 + 256
         let deps = DomainVec[QueryDep].with_capacity(1)
@@ -1362,7 +1439,8 @@ impl QueryDb {
         }
 
         // Merge deepest transitive dependencies first, then direct dependencies (each once)
-        let merged_deps = PkgExports.new("")
+        let mut merged_deps = PkgExports.new("")
+        merged_deps.verified_std_mem = self.manager_source_visible(pkg_id, upstream)
         defer merged_deps.destroy()
         let upstream_hirs = DomainVec[TypedHir].with_capacity(upstream.len())
         defer upstream_hirs.destroy()
@@ -1383,7 +1461,8 @@ impl QueryDb {
             }
         }
 
-        let mut hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, self.config().target)
+        let file_origins = self.file_sdk_origins(rec)
+        let mut hir = lower_package_hir_with_file_origins(asts, merged_deps, upstream_hirs, self.config().target, self.sdk_origin(rec), file_origins)
         let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
         defer {
             let mut odi: i64 = 0
@@ -1494,7 +1573,8 @@ impl QueryDb {
             missing_links.destroy()
             if !added_any { break }
             hir.destroy()
-            hir = lower_ast_to_hir_with_templates(asts, merged_deps, upstream_hirs, self.config().target)
+            let file_origins2 = self.file_sdk_origins(rec)
+            hir = lower_package_hir_with_file_origins(asts, merged_deps, upstream_hirs, self.config().target, self.sdk_origin(rec), file_origins2)
             tpl_iter += 1
         }
         return hir
@@ -1532,7 +1612,7 @@ impl QueryDb {
                (ae.meta.verified_at == rev || (ae.meta.deps.len() > 0 && self.verify_deps_green(ae.meta.deps))) {
                 u_asts.push(ae.arena)
             } else {
-                let a = parse_source(ft.content, ft.path, builtin.truncate[u16](fidx))
+                let a = query_parse_bound(ft.content, ft.path, builtin.truncate[u16](fidx), ft.resolved_package, ft.resolved_imports)
                 u_asts.push(a)
                 owned_asts.push(a)
             }
@@ -1541,7 +1621,8 @@ impl QueryDb {
 
         let dep_up = self.collect_upstream_packages(target_pid)
         defer dep_up.destroy()
-        let u_merged = PkgExports.new("")
+        let mut u_merged = PkgExports.new("")
+        u_merged.verified_std_mem = self.manager_source_visible(target_pid, dep_up)
         defer u_merged.destroy()
         let mut ui = dep_up.len()
         while ui > 0 {
@@ -1554,7 +1635,8 @@ impl QueryDb {
         }
         let empty_up = DomainVec[TypedHir].new()
         defer empty_up.destroy()
-        return Some(lower_ast_to_hir_with_templates(u_asts, u_merged, empty_up, self.config().target))
+        let file_origins = self.file_sdk_origins(rec)
+        return Some(lower_package_hir_with_file_origins(u_asts, u_merged, empty_up, self.config().target, self.sdk_origin(rec), file_origins))
     }
 
     pub fn query_pkg_artifact(self, pkg_id: u32) -> Result[u64, String] {

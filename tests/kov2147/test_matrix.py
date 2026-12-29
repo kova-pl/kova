@@ -98,7 +98,7 @@ class SnapshotMatrix(unittest.TestCase):
         return str(HERE / row["fixture"])
 
     def check_positive(self, name, row, expected=None):
-        observed = expected or row["live_observed"]
+        observed = expected if expected is not None else row["live_observed"]
         self.assertEqual(observed["mode"], "run", f"{name}: positives must be observed via run")
         run = self.invoke("run", self.fixture(row))
         self.assertEqual(run.returncode, 0, f"{name}: run failed\n{run.stdout}\n{run.stderr}")

@@ -45,3 +45,41 @@ The golden counter deliberately has a reachable failing safety state; the
 two-step example records both frame conditions. Validation checks structure and
 local consistency, not reachability, completeness, actual solver behavior, or
 whether a producer's source mapping accurately represents its source.
+
+## Running the bounded backend
+
+From a source checkout with Python 3 and Z3 on PATH, use the built compiler.
+Set `KOVA_SOURCE_ROOT` to the checkout when the binary lives outside the build tree.
+
+```sh
+build/local-dev/kova verify --backend=z3-bmc --depth=1 --json tests/fixtures/bmc_model/counter.json
+build/local-dev/kova verify --backend=z3-bmc --depth=2 tests/fixtures/bmc_model/counter.json
+```
+
+The first command returns `bounded_safe` (0). The second returns a replayed
+counterexample (10). The backend checks depth zero through the requested
+depth, up to the smaller of 256 and the model's `max_steps`. Each listed
+action is one atomic actor choice. Use `--deadlock` to also check for a
+nonterminal state without an enabled action. Interleavings give no hardware
+weak-memory guarantee. Use `--solver PATH` to override `Z3_BIN` or PATH and
+`--timeout-ms N` for a budget from 1 to 120000 milliseconds (default 10000).
+
+`--json` emits `kova.verify.bmc.v1`. Only complete bounded coverage can exit 0.
+Invalid arguments, invalid models and solver infrastructure errors exit 2.
+A native contract verifier timeout exits 2 with `solver_timeout`.
+Bounded search timeout, unknown, exceeded budgets and traps exit 10. `--emit-receipt PATH`
+writes a dedicated bounded receipt. `--check-receipt PATH` runs fresh checks
+and returns 11 for a stale or missing receipt on an otherwise safe run.
+No bounded result authorizes check elimination.
+
+The optional `kova.bmc.contracts.v1` envelope contains `schema`, a v1 `model`
+with empty actions and distinct state valuations, `types` mapping each field
+to its signed or unsigned scalar type, and `contracts` keyed by action name.
+Each contract supplies an actor, source span without ID, finite inputs as
+`[type, min, max]`, a Boolean `requires` expression and simultaneous `writes`.
+Expressions use prefix arrays such as `["add", ["old", "count"], ["input", "n"]]`.
+Unwritten fields retain their values. Every enabled post-state must be listed.
+The native verifier cross-checks the grounded table and well-definedness
+conditions before the bounded search. See `tests/test_kov1927_bmc_transition.py`
+for a complete producer example. A trap encountered during grounding blocks
+the run even if its source state would be unreachable within the bound.

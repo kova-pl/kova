@@ -13,6 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern struct keel_cancel_owner* kova_task_inherit_cancel(const struct keel_cancel_state* state);
+
 typedef struct {
     void* task;
     _Atomic size_t claimed;
@@ -342,7 +344,8 @@ void* kova_sl_task_alloc(size_t bytes) {
     ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     ctx->task_local = keel_task_local_retain(*keel_task_local_current());
     /* Only heap-owned lineage may outlive the spawning frame. */
-    platform->inherited_cancel = keel_cancel_owner_retain(keel_task_ambient_cancel());
+    ctx->ctx_frame.deadline_ns = 0;
+    platform->inherited_cancel = kova_task_inherit_cancel(keel_task_ambient_cancel());
     ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)platform->inherited_cancel;
     platform->wake_target.task = view;
     atomic_init(&platform->wake_target.claimed, 0);
