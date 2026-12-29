@@ -1,8 +1,11 @@
 """M1 contract tests run without a system Herd7 installation."""
 import hashlib
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from unittest import mock
 import unittest
 from pathlib import Path
@@ -132,6 +135,38 @@ class DifferentialTests(unittest.TestCase):
             self.assertEqual(len(report["cases"]), len(self.cases))
             self.assertEqual({c["evidence"]["model_status"] for c in report["cases"]},
                              {"missing_tool"})
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "requires POSIX signals")
+    def test_interrupted_case_keeps_failed_snapshots(self):
+        for status, budget in (("timeout", "1"), ("cancelled", "60")):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "reports/m1.json"
+                snapshots = []
+
+                def execute(*args):
+                    snapshot = matrix.read_json(output)
+                    self.assertFalse(snapshot["passed"])
+                    self.assertEqual(len(snapshot["cases"]), len(snapshots))
+                    snapshots.append(snapshot)
+                    if len(snapshots) == 3:
+                        if status == "cancelled":
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        else:
+                            time.sleep(3)
+                        self.fail("blocked case was not interrupted")
+                    return {}, envelope("ok", "matched")
+
+                argv = ["m1", "--output", str(output), "--total-timeout", budget]
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(
+                        m1, "execute", side_effect=execute):
+                    self.assertEqual(m1.main(), 1)
+                report = matrix.read_json(output)
+                self.assertEqual(len(snapshots), 3)
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["cases"], snapshots[-1]["cases"])
+                self.assertEqual(report["error"]["model_status"], status)
+                self.assertIn("timeout" if status == "timeout" else "SIGTERM",
+                              report["error"]["detail"])
 
     def test_cancelled_gate(self):
         with tempfile.TemporaryDirectory() as tmp:
