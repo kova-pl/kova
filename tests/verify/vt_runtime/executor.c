@@ -198,6 +198,8 @@ static void test_ready(void) {
 typedef struct {
     keel_mpmc_chan_t *ch;
     keel_cancel_state_t cancel;
+    bool use_select;
+    size_t winner;
     int64_t value;
     int32_t status;
     atomic_bool armed, release;
@@ -223,9 +225,15 @@ static keel_coro_frame_hdr_t *receive(keel_task_ctx_t *ctx, void *p, void *out) 
     (void)out;
     race *r = p;
     keel_coro_frame_link(ctx, &r->parent, resumed, dropped, "receive", sizeof(r->parent), 0);
-    keel_coro_frame_hdr_t *wait =
-        keel_sl_mpmc_chan_recv_wait_init(ctx, r->ch, &r->value, &r->cancel, 0, &r->status);
-    assert(wait == &ctx->single_wait.hdr);
+    keel_coro_frame_hdr_t *wait;
+    if (r->use_select) {
+        keel_select_arm_t arm = {.kind = KEEL_SELECT_RECV, .as.recv = {r->ch, &r->value}};
+        wait = keel_sl_select_wait_init(ctx, &arm, 1, &r->cancel, 0, &r->winner, &r->status);
+        assert(wait);
+    } else {
+        wait = keel_sl_mpmc_chan_recv_wait_init(ctx, r->ch, &r->value, &r->cancel, 0, &r->status);
+        assert(wait == &ctx->single_wait.hdr);
+    }
     assert(!atomic_exchange(&r->armed, true));
     while (!atomic_load(&r->release)) sched_yield();
     return wait;
@@ -238,9 +246,10 @@ static keel_coro_frame_hdr_t *exhaust_then_receive(keel_task_ctx_t *ctx, void *p
     return receive(ctx, p, out);
 }
 
-static void test_budget_wake(void) {
+static void test_budget_wake(bool use_select) {
     keel_sl_sched_t *s = keel_sl_sched_create(1, 1);
-    race r = {.ch = keel_mpmc_chan_create(1), .value = -1};
+    race r = {.ch = keel_mpmc_chan_create(1), .value = -1,
+              .use_select = use_select, .winner = KEEL_SELECT_NO_ARM};
     keel_cancel_init(&r.cancel, NULL, 0);
     uint64_t before = keel_execution_stats().budget_yields;
     uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
@@ -256,6 +265,7 @@ static void test_budget_wake(void) {
     assert(keel_sl_sched_wait_idle(s, limit));
     assert(keel_execution_stats().budget_yields == before + 1);
     assert(r.resumes == 1 && r.drops == 1 && r.status == KEEL_WAIT_OK && r.value == 42);
+    if (use_select) assert(r.winner == 0);
     keel_sl_sched_destroy(s);
     keel_mpmc_chan_destroy(r.ch);
 }
@@ -458,7 +468,8 @@ int main(void) {
     test_arena();
     test_pool();
     test_local();
-    test_budget_wake();
+    test_budget_wake(false);
+    test_budget_wake(true);
     test_cancel();
     test_claimed_teardown();
     test_steal_routes();

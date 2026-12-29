@@ -918,12 +918,9 @@ static void sl_select_cancel_hook(void* arg) {
 
 static int32_t sl_select_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_select_frame_t* f = (sl_select_frame_t*)h;
-    if (h->state == 0) {
-        h->state = 1;
-        h->async_hdr.suspend_point = 1;
-        return keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, f->deadline_ns, sl_select_cancel_hook, f);
-    }
-    keel_sl_park_clear(ctx);
+    /* A budget requeue may have consumed the winning arm's notification
+     * before the first resume. Only park if the select is still pending. */
+    if (h->state != 0) keel_sl_park_clear(ctx);
     bool timed_out = f->deadline_ns != 0 && keel_monotonic_now_ns() >= f->deadline_ns;
     bool canceled = sl_effective_canceled(ctx);
     int32_t outcome = SL_WAIT_CLOSED;
