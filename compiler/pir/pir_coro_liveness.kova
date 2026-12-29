@@ -34,7 +34,8 @@ fn zeros(n: i64) -> DomainVec[u64] {
 pub struct CoroLive {
     pub persistent: DomainVec[bool],
     pub pinned: DomainVec[bool],
-    pub read: DomainVec[bool],
+    pub resume_read: DomainVec[bool],
+    pub destroy_read: DomainVec[bool],
     pub conflict: DomainVec[u64],
     pub stride: i64,
 }
@@ -45,13 +46,15 @@ impl CoroLive {
         let live = CoroLive {
             persistent: DomainVec[bool].with_capacity(n),
             pinned: DomainVec[bool].with_capacity(n),
-            read: DomainVec[bool].with_capacity(n),
+            resume_read: DomainVec[bool].with_capacity(n),
+            destroy_read: DomainVec[bool].with_capacity(n),
             conflict: zeros(n * stride), stride: stride,
         }
         for _ in 0..n {
             live.persistent.push(false)
             live.pinned.push(false)
-            live.read.push(false)
+            live.resume_read.push(false)
+            live.destroy_read.push(false)
         }
         return live
     }
@@ -59,7 +62,8 @@ impl CoroLive {
     pub fn destroy(self) {
         self.persistent.drop()
         self.pinned.drop()
-        self.read.drop()
+        self.resume_read.drop()
+        self.destroy_read.drop()
         self.conflict.drop()
     }
 
@@ -78,6 +82,7 @@ impl CoroLive {
                    ids: DomainVec[u32], owners: DomainVec[u32], blocks: i64,
                    child_outputs: DomainVec[u32],
                    fp: u32, first: u32, resumes: DomainVec[u32], drain: u32) {
+        let reads = if drain == CBPIR_NONE { self.resume_read } else { self.destroy_read }
         let edges = DomainVec[Edge].with_capacity(blocks * 2)
         let accesses = DomainVec[Access].with_capacity(ids.len())
         defer edges.drop()
@@ -119,11 +124,11 @@ impl CoroLive {
                     if output < child_outputs.len() && child_outputs.index_get(output) == id {
                         output += 1
                         write = true
-                        let _ = self.read.set(slot, true)
+                        let _ = reads.set(slot, true)
                     } else { self.pin(slot) }
                 }
             }
-            if !write { let _ = self.read.set(slot, true) }
+            if !write { let _ = reads.set(slot, true) }
             accesses.push(Access { block: b, slot: slot, write: write })
         }
         // Work one word at a time so CFG scratch is linear in block count.

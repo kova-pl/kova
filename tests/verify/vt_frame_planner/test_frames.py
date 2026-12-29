@@ -63,8 +63,22 @@ class FrameTests(unittest.TestCase):
                 self.assertEqual(self.frame_size(name), largest)
 
     def test_dead_before_suspend(self):
-        self.assertIn("alloca [512 x i64]", self.body("scratch", "resume"))
+        self.assertIn("%alloca = alloca [512 x i64]", self.body("scratch", "resume"))
+        self.assertNotIn("alloca [512 x i64]", self.body("scratch", "destroy"))
         self.assertEqual(self.frame_size("scratch"), self.frame_size("baseline"))
+
+    def test_bounded_scratch(self):
+        baseline = self.frame_size("baseline")
+        # Both oversized branches can share one physical field.
+        self.assertEqual(self.frame_size("oversized"), baseline + 8192)
+        self.assertEqual(self.frame_size("many_scratch"), baseline + 4096)
+        # Match the planner's ALLOCA instructions separately from LLVM's
+        # array construction and indexing temporaries.
+        for name, count in (("oversized", 0), ("many_scratch", 2)):
+            with self.subTest(name=name):
+                slots = re.findall(r"%alloca\d* = alloca \[\d+ x i64\]", self.body(name, "resume"))
+                self.assertEqual(len(slots), count)
+                self.assertNotIn("alloca [", self.body(name, "destroy"))
 
     def test_static_children_use_parent_storage(self):
         resume = self.body("parent", "resume")
