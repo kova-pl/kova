@@ -1,4 +1,4 @@
-// verify_cmd: cmake --build build/local-dev --target libkova_llvm_bridge.dylib && python3 -B scripts/check_cpp_loc_guard.py && git diff --check
+// verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-perf3 --target kova -j 2 && KOVA_BIN=build-perf3/kova python3 -B tests/verify/perf3_llvm_opt/test_perf3.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py
 #include "llvm_bridge.h"
 #include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
