@@ -39,15 +39,18 @@ publish early, retain ownership on unwind or allow a second initialization.
 
 ## ByteBoundedChannel
 
-At k=14 each of two producers owns a distinct allocated node (one or two
+At k=16 each of two producers owns a distinct allocated node (one or two
 bytes). A two-byte limit forces backpressure. A three-byte limit permits
 both FIFO orders. Only one producer can be waiting for quota. The resource
 gate serializes reservation, unlink, send, pop and close. Publication lets
 an eligible waiter retry. The consumer may cancel once and resumes draining
 until Closed. Destruction follows the join. The checker tracks the individual
 frees separately from byte charges and requires every sent node to be taken.
-Controls omit notification, double-free a popped node, check closure before
-pop or omit outstanding reservations from the capacity check.
+Pop and quota publication are grouped. The private claim stays live until
+payload extraction, so close and quota reuse can race with the final free.
+Controls omit reader or producer notification, double-free a popped node,
+discard a claim on cancellation, check closure before pop or omit outstanding
+reservations from the capacity check.
 
 ## SingleFlight
 
