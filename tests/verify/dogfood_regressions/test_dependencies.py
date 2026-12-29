@@ -107,6 +107,22 @@ class Dependencies(unittest.TestCase):
             self.kova("test", "ok.kova")
             self.kova("test", "leak.kova", error="cannot resolve imported module `middle.leaf`")
 
+    def test_transitive_source_package_fallback(self):
+        self.package("leaf")
+        self.write("leaf/src/lib.kova", "package utilities\npub fn answer() -> i64 { return 7 }")
+        self.package("middle", 'deps: { leaf: { path: "../leaf" } }',
+                     "import leaf.{answer}\npub fn via_middle() -> i64 { return answer() }")
+        self.package("app", 'deps: { middle: { path: "../middle" } }')
+        self.write("app/ok.kova", "import middle.{via_middle}\n@test\n"
+                   "fn test_allowed() -> void { assert(via_middle() == 7) }")
+        self.write("app/leak.kova", "import middle.{via_middle}\nimport utilities.{answer}\n"
+                   "@test\nfn test_leak() -> void { assert(via_middle() == answer()) }")
+        for locked in (False, True):
+            if locked:
+                self.kova("fetch")
+            self.kova("test", "ok.kova")
+            self.kova("test", "leak.kova", error="cannot resolve imported module `utilities`")
+
     def test_nested_transitive_dependency(self):
         self.package("app", 'deps: { middle: { path: "../middle" } }')
         self.package("middle", 'deps: { leaf: { path: "../app/leaf" } }',

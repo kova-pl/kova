@@ -1283,6 +1283,19 @@ fn qbuild_candidate_allowed(path: String, providers: DomainMap[String, bool],
     return owner == "" || owner == importer
 }
 
+// Global package names and leaf aliases identify candidates, not dependency grants.
+fn qbuild_fallback_allowed(db: QueryDb, pid: u32, providers: DomainMap[String, bool],
+                           importer: String) -> bool {
+    let pkg = db.pkgs.index_get(qdb_i64(pid))
+    for fid in pkg.file_ids {
+        let path = db.files.index_get(qdb_i64(fid)).path
+        if !starts_with(path, "<sysroot>:") && !qbuild_candidate_allowed(path, providers, importer, None) {
+            return false
+        }
+    }
+    return true
+}
+
 fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, session: CompileSession,
                          has_locked_deps: bool, dep_roots: DomainVec[DependencyRoot]) -> Result[QbuildGraphInfo, String] {
     let scan_start = kova_obs_phase_begin(1, 1)
@@ -1589,6 +1602,10 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
                     }
                 }
             } else if let Some(existing_pid) = resolve_import_to_pkg(imp, db.pkg_by_name) {
+                // The edge pass below diagnoses denied packages. Do not scan their files here.
+                if dep_roots.len() > 0 && !qbuild_fallback_allowed(db, existing_pid, providers, importer) {
+                    continue
+                }
                 let existing_pkg = db.pkgs.index_get(qdb_i64(existing_pid))
                 let mut efi: i64 = 0
                 while efi < existing_pkg.file_ids.len() {
@@ -1685,6 +1702,19 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             }
             if dep_opt.is_none() {
                 dep_opt = resolve_import_to_pkg_with_aliases(imp, db.pkg_by_name, alias_to_pid)
+                if dep_roots.len() > 0 {
+                    if let Some(pid) = dep_opt {
+                        let source = db.files.index_get(qdb_i64(edge.file_id))
+                        if !qbuild_fallback_allowed(db, pid, providers, scan_find_project_root(source.path)) {
+                            qbuild_push_import_diag(import_diags, QbuildImportDiag {
+                                code: "E0151", is_error: true, file: source.path,
+                                line: qbuild_find_import_line(source.content, imp), col: 1, package: dp.pkg_name,
+                                message: "cannot resolve imported module `" + imp + "`"
+                            })
+                            continue
+                        }
+                    }
+                }
             }
             if let Some(dep_pid) = dep_opt {
                 if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) { dep_pids.push(dep_pid) }
