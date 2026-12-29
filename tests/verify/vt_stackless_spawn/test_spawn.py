@@ -67,7 +67,8 @@ class StacklessSpawn(unittest.TestCase):
     def test_admission_ownership(self):
         lines = self.kova("run", HERE / "ownership/main.kova").splitlines()
         self.assertCountEqual([line for line in lines if line.startswith("drop ")],
-                              [f"drop {i}" for i in range(1, 8)])
+                              [f"drop {i}" for i in range(1, 9)])
+        self.assertLess(lines.index("queued 8"), lines.index("drop 8"))
         for i in (2, 4, 6, 7):
             self.assertLess(lines.index(f"drop {i}"), lines.index(f"rejected {i}"))
 
