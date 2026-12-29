@@ -53,7 +53,7 @@ _Static_assert(sizeof(keel_debug_image_record_t) == 224, "crash image wire strid
 _Static_assert(sizeof(keel_crash_frame_v2_t) == 24, "crash frame wire stride");
 
 /* The runtime's native root is initialized lazily. Only consult it after
- * explicit preparation, or when a virtual stack proves a carrier is bound. */
+ * explicit preparation or when a carrier is already bound. */
 static atomic_bool native_key_ready;
 #if !defined(KEEL_WASM_MINIMAL) && !defined(_WIN32)
 static atomic_int crash_fd = -1;
@@ -158,7 +158,10 @@ size_t keel_debug_capture_pcs(uint64_t* pcs, size_t capacity) {
 void keel_debug_capture_packet(keel_crash_packet_t* out, const char* kind, const char* message) {
     if (!out) return;
     kova_debug_init_packet(out, kind, message, kova_pal_debug_thread_id(), keel_monotonic_now_ns(), executable_base());
-    bool runtime_bound = native_is_prepared() || keel_carrier_bound() != NULL;
+    bool runtime_bound = native_is_prepared();
+#if !defined(__APPLE__)
+    runtime_bound |= keel_carrier_bound() != NULL;
+#endif
 #if defined(__GNUC__) && !defined(_WIN32)
     uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
     uintptr_t low = 0, high = 0;
@@ -168,12 +171,6 @@ void keel_debug_capture_packet(keel_crash_packet_t* out, const char* kind, const
     out->frame_count += (uint32_t)walk_frames(out->frames + out->frame_count,
                                              KEEL_CRASH_MAX_FRAMES - out->frame_count, frame, low, high);
 #elif defined(_WIN32)
-    /* The bound-carrier probe writes its fields for Windows Fibers as well,
-     * even though the runtime leaves their OS-managed stack bounds at zero. */
-    keel_machine_ctx_t stack;
-    stack.stack_bytes = SIZE_MAX;
-    keel_carrier_copy_stack_bounds(&stack);
-    runtime_bound |= stack.stack_bytes != SIZE_MAX;
 #if defined(_MSC_VER)
     out->frames[out->frame_count++] = (uintptr_t)_ReturnAddress();
 #elif defined(__GNUC__)

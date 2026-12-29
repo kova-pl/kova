@@ -1115,6 +1115,12 @@ keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg) { return 
 
 void keel_exec_run_thread(keel_exec_rec_t* rec) {
     keel_exec_rec_t* root = bound_rec;
+#if defined(__APPLE__) && !defined(KEEL_WASM_MINIMAL)
+    // Darwin allocates TLS on first access. Prepare the thread before
+    // dispatch so crash capture can use the nonallocating pthread key.
+    static KEEL_THREAD_LOCAL bool prepared;
+    if (!root && !prepared) prepared = keel_debug_prepare_thread();
+#endif
     bound_rec = rec;
     keel_task_envelope_64b_t* previous_envelope = keel_task_envelope_swap(&rec->envelope);
     if (rec->callback.fn) rec->callback.fn(rec->callback.arg);
