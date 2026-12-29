@@ -1,0 +1,126 @@
+//! Recover static assignment places from CBPIR instructions.
+package stage1.pir.cbpir_places
+
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_VAR, CBPIR_OP_DEREF,
+    CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_BRANCH, CBPIR_OP_SWITCH, CBPIR_OP_JUMP,
+    CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_BLOCK, CBPIR_OP_SELECT_WAIT,
+    CBPIR_XTAG_VALUE, CBPIR_XTAG_SYM, CBPIR_XTAG_BINDING, CbpirInst, CbpirBlock
+}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+// A binding captures the address at definition time. Never chase another
+// mutable pointer later using the bindings at the use site.
+fn cbpir_rebind_address(insts: DomainVec[CbpirInst], aliases: DomainMap[u32, u32],
+                            dst: u32, rhs: u32, at: u32) -> void {
+    let _ = aliases.remove(dst)
+    if rhs >= at || builtin.to[i64](rhs) >= insts.len() { return }
+    let addr = insts.index_get(builtin.to[i64](rhs))
+    if addr.opcode != CBPIR_OP_ADDR_LOCAL || addr.op1 > 1 { return }
+    if addr.op1 == 1 {
+        let mut id = addr.op0
+        let mut limit = rhs
+        while id < limit {
+            let place = insts.index_get(builtin.to[i64](id))
+            if place.opcode == CBPIR_OP_VAR { break }
+            if place.opcode != CBPIR_OP_FIELD { return }
+            limit = id
+            id = place.op0
+        }
+        if id >= limit { return }
+    }
+    let _ = aliases.insert(dst, rhs)
+}
+
+pub struct CbpirWrite {
+    pub root: u32,
+    pub rhs: u32,
+    pub first: i64,
+    pub end: i64,
+}
+
+fn cbpir_write_root(insts: DomainVec[CbpirInst], aliases: DomainMap[u32, u32],
+                    value: u32, at: u32, fields: DomainVec[u32]) -> u32 {
+    let mut id = value
+    let mut limit = at
+    while id < limit {
+        let ins = insts.index_get(builtin.to[i64](id))
+        if ins.opcode == CBPIR_OP_VAR { return ins.op0 }
+        limit = id
+        if ins.opcode == CBPIR_OP_FIELD {
+            fields.push(ins.op1)
+            id = ins.op0
+        } else if ins.opcode == CBPIR_OP_DEREF && ins.op0 < id {
+            let ptr = insts.index_get(builtin.to[i64](ins.op0))
+            if ptr.opcode != CBPIR_OP_VAR { break }
+            let def = aliases.get(ptr.op0) ?? CBPIR_NONE
+            if def >= at { break }
+            let addr = insts.index_get(builtin.to[i64](def))
+            if addr.op1 == 0 { return addr.op0 }
+            limit = def
+            id = addr.op0
+        } else { break }
+    }
+    return CBPIR_NONE
+}
+
+// Structured control can also be nested inside a statement's operands.
+// Carry addresses only through a straight-line run in one block.
+fn cbpir_linear(insts: DomainVec[CbpirInst], prior: i64, at: i64) -> bool {
+    if prior < 0 || prior >= at { return false }
+    for i in (prior + 1)..at {
+        let op = insts.index_get(i).opcode
+        if op == CBPIR_OP_BLOCK || op == CBPIR_OP_BRANCH || op == CBPIR_OP_JUMP ||
+           op == CBPIR_OP_SWITCH || op == CBPIR_OP_SELECT_WAIT ||
+           (op >= CBPIR_OP_WHILE && op <= CBPIR_OP_WITH_EXPR) { return false }
+    }
+    return true
+}
+
+// Keys are pod-local statement IDs. Fields are accumulated leaf first.
+pub fn cbpir_index_writes(insts: DomainVec[CbpirInst], blocks: DomainVec[CbpirBlock],
+                          extra: DomainVec[u32], fields: DomainVec[u32]) -> DomainMap[u32, CbpirWrite] {
+    let writes = DomainMap[u32, CbpirWrite].new()
+    let aliases = DomainMap[u32, u32].new()
+    defer aliases.drop()
+    for b in 0..blocks.len() {
+        let block = blocks.index_get(b)
+        aliases.clear()
+        let mut prior: i64 = -1
+        for j in 0..builtin.to[i64](block.insts_len) {
+            let id = extra.index_get(builtin.to[i64](block.insts_start) + j)
+            let at = builtin.to[i64](id)
+            let ins = insts.index_get(at)
+            if !aliases.is_empty() && !cbpir_linear(insts, prior, at) { aliases.clear() }
+            prior = at
+            if ins.opcode == CBPIR_OP_LET {
+                cbpir_rebind_address(insts, aliases, ins.op0, ins.op1, id)
+                continue
+            }
+            if ins.opcode != CBPIR_OP_SET {
+                aliases.clear()
+                continue
+            }
+            let es = builtin.to[i64](ins.op0)
+            let n = builtin.to[i64](ins.op1)
+            if n < 4 || es + n > extra.len() { aliases.clear(); continue }
+            let tag = extra.index_get(es)
+            let width: i64 = if tag == CBPIR_XTAG_BINDING { 5 } else { 4 }
+            if n != width || extra.index_get(es + n - 2) != CBPIR_XTAG_VALUE {
+                aliases.clear()
+                continue
+            }
+            let first = fields.len()
+            let mut dst = extra.index_get(es + 1)
+            if tag == CBPIR_XTAG_VALUE {
+                dst = cbpir_write_root(insts, aliases, dst, id, fields)
+            } else if tag != CBPIR_XTAG_SYM && tag != CBPIR_XTAG_BINDING { dst = CBPIR_NONE }
+            if dst == CBPIR_NONE { aliases.clear(); continue }
+            let rhs = extra.index_get(es + n - 1)
+            if first == fields.len() { cbpir_rebind_address(insts, aliases, dst, rhs, id) }
+            let _ = writes.insert(id, CbpirWrite { root: dst, rhs: rhs, first: first, end: fields.len() })
+        }
+    }
+    return writes
+}

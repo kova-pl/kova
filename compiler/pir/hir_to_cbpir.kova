@@ -2,6 +2,7 @@
 //! Orchestrates module/decl/vtable/pod emission and exposes `hir_emit_cbpir*`.
 package stage1.pir.hir_to_cbpir
 
+import stage1.pir.cbpir_places.{cbpir_index_writes}
 import stage1.pir.abi_table.{abi_wire_flags}
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
@@ -16,7 +17,7 @@ import stage1.kova_hir_pool.{
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
     CbpirCleanupBinding, cbpir_emit_cleanup, CBPIR_BIND_GUARD, CBPIR_BIND_INIT, CBPIR_BIND_MOVE,
-    CBPIR_BIND_WRITE, CBPIR_OP_SET, CBPIR_OP_DEREF, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM,
+    CBPIR_BIND_WRITE, CBPIR_OP_SET,
     CbpirBlock, CbpirFile, CbpirFuncDecl, CbpirGlobal, CbpirInternPool,
     CbpirPod, CbpirSpan, CbpirVariant,
     CBPIR_BLKF_ENTRY, CBPIR_FN_ALWAYSINLINE, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN,
@@ -712,28 +713,6 @@ fn h2c_emit_files(mut ctx: H2cCtx, file_paths: DomainVec[String]) -> Result[void
     return Ok(void)
 }
 
-// Follow an assignment's address producer, including LET(addr_local(...))
-// followed by DEREF(VAR). A dynamic index is not a whole-root overwrite.
-fn h2c_write_root(pb: PodBuilder, aliases: DomainMap[u32, u32], value: u32,
-                  fields: DomainVec[u32]) -> u32 {
-    let mut id = value
-    while h2c_i64(id) < pb.insts.len() {
-        let ins = pb.insts.index_get(h2c_i64(id))
-        if ins.opcode == CBPIR_OP_VAR { return ins.op0 }
-        if ins.opcode == CBPIR_OP_FIELD && ins.op0 < id {
-            fields.push(ins.op1)
-            id = ins.op0
-        } else if ins.opcode == CBPIR_OP_DEREF && ins.op0 < id {
-            let ptr = pb.insts.index_get(h2c_i64(ins.op0))
-            if ptr.opcode != CBPIR_OP_VAR { break }
-            let origin = aliases.get(ptr.op0) ?? CBPIR_NONE
-            if origin >= id { break }
-            id = origin
-        } else { break }
-    }
-    return CBPIR_NONE
-}
-
 fn h2c_guard_path(pool: CbpirInternPool, path: String) -> Result[void, String] {
     let mut start: i64 = if starts_with(path, ".") { 1 } else { 0 }
     while start < byte_len(path) {
@@ -750,36 +729,28 @@ fn h2c_commit_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
                      guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
     cleanup_record_guards(guards, pb.fn_id, pb)
     let rows = DomainVec[CbpirCleanupBinding].new()
-    let aliases = DomainMap[u32, u32].new()
     let fields = DomainVec[u32].new()
     defer rows.drop()
-    defer aliases.drop()
+    let writes = cbpir_index_writes(pb.insts, pb.blocks, ctx.pool.extra_u32, fields)
+    defer writes.drop()
     defer fields.drop()
     for i in 0..pb.insts.len() {
         let ins = pb.insts.index_get(i)
         if ins.opcode != CBPIR_OP_LET && ins.opcode != CBPIR_OP_SET && ins.opcode != CBPIR_OP_VAR { continue }
-        fields.clear()
+        let mut first: i64 = 0
+        let mut end: i64 = 0
         let mut dst = ins.op0
         let mut role = CBPIR_BIND_GUARD
         let mut rhs = CBPIR_NONE
         if ins.opcode == CBPIR_OP_LET {
             role = CBPIR_BIND_INIT
-            if ins.op1 < h2c_u32(i) {
-                let val = pb.insts.index_get(h2c_i64(ins.op1))
-                if val.opcode == CBPIR_OP_ADDR_LOCAL && val.op1 == 1 {
-                    let _ = aliases.insert(dst, val.op0)
-                }
-            }
         } else if ins.opcode == CBPIR_OP_SET {
-            let es = h2c_i64(ins.op0)
-            if ins.op1 < 4 || es + h2c_i64(ins.op1) > ctx.pool.extra_u32.len() { continue }
-            let tag = ctx.pool.extra_u32.index_get(es)
-            dst = ctx.pool.extra_u32.index_get(es + 1)
-            if tag == CBPIR_XTAG_VALUE {
-                dst = h2c_write_root(pb, aliases, dst, fields)
-            } else if tag != CBPIR_XTAG_SYM && tag != CBPIR_XTAG_BINDING { continue }
+            let write = writes.get(h2c_u32(i)) ?? { continue }
+            dst = write.root
+            first = write.first
+            end = write.end
             role = CBPIR_BIND_WRITE
-            rhs = ctx.pool.extra_u32.index_get(es + h2c_i64(ins.op1) - 1)
+            rhs = write.rhs
         }
         if dst == CBPIR_NONE { continue }
         let mut root = dst
@@ -803,8 +774,9 @@ fn h2c_commit_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
             }
         } else {
             if ins.opcode == CBPIR_OP_VAR { continue }
-            for j in 0..fields.len() {
-                let _ = ctx.pool.push_extra(fields.index_get(fields.len() - j - 1))?
+            while end > first {
+                end -= 1
+                let _ = ctx.pool.push_extra(fields.index_get(end))?
             }
         }
         rows.push(CbpirCleanupBinding {

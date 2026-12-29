@@ -47,7 +47,7 @@ class Arch2Tests(unittest.TestCase):
         self.run_suite("cfg", "test_edges", "test_transfers")
 
     def test_cleanup_metadata(self):
-        self.run_suite("metadata", "test_metadata")
+        self.run_suite("metadata", "test_metadata", "test_rebind")
 
     def run_multi_cgu(self, name):
         exe = self.work / (name + (".exe" if os.name == "nt" else ""))

@@ -1,11 +1,14 @@
 package arch2_metadata
 
 import stage1.pir.cbpir_format.{
+    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_DEREF, CBPIR_OP_LET, CBPIR_OP_SET,
+    CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CBPIR_OP_IF_EXPR,
     CBPIR_NONE, CBPIR_TY_BOOL, CBPIR_OP_VAR, CBPIR_BIND_GUARD, CBPIR_BIND_MOVE,
     CBPIR_BLKF_ENTRY, CBPIR_OP_NOP, CBPIR_IF_AUX_A,
     CbpirCleanupBinding, CbpirInternPool, CbpirInst, CbpirType, CbpirFuncDecl,
     CbpirPod, CbpirBlock, cbpir_emit_cleanup, cbpir_cleanup_lookup
 }
+import stage1.pir.cbpir_places.{cbpir_index_writes}
 import stage1.pir.cbpir_verify.{cbpir_verify, cbpir_verify_detailed}
 import stage1.pir.cleanup_obligations.{cleanup_collect}
 import stage1.storage.vec.{DomainVec}
@@ -69,5 +72,75 @@ fn test_metadata() -> Result[void, String] {
     let invalid = cbpir_verify_detailed(bad)
     defer invalid.destroy()
     assert(!invalid.ok)
+    return Ok(void)
+}
+
+fn emit(pool: CbpirInternPool, op: u16, a: u32, b: u32) -> u32 {
+    let id = builtin.lossy_to[u32](pool.insts.len())
+    let result = if op == CBPIR_OP_LET || op == CBPIR_OP_SET { CBPIR_NONE } else { id }
+    pool.insts.push(CbpirInst {
+        opcode: op, flags: 0, result_id: result, type_id: 0, op0: a, op1: b, op2: 0,
+        span_id: CBPIR_NONE, scope_id: CBPIR_NONE
+    })
+    return id
+}
+
+fn assign(pool: CbpirInternPool, tag: u32, dst: u32, rhs: u32) -> Result[u32, String] {
+    let start = pool.push_extra(tag)?
+    let _ = pool.push_extra(dst)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(rhs)?
+    return Ok(emit(pool, CBPIR_OP_SET, start, 4))
+}
+
+@test("a SET kills the previous address even when the new pointer is unknown")
+fn test_rebind() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let x = pool.intern_sym("x")?
+    let y = pool.intern_sym("y")?
+    let p = pool.intern_sym("p")?
+    let vx = emit(pool, CBPIR_OP_VAR, x, 0)
+    let ax = emit(pool, CBPIR_OP_ADDR_LOCAL, vx, 1)
+    let bind = emit(pool, CBPIR_OP_LET, p, ax)
+    let base = emit(pool, CBPIR_OP_VAR, y, 0)
+    let ay = emit(pool, CBPIR_OP_ADDR_LOCAL, base, 1)
+    let change = assign(pool, CBPIR_XTAG_SYM, p, ay)?
+    let ptr = emit(pool, CBPIR_OP_VAR, p, 0)
+    let target = emit(pool, CBPIR_OP_DEREF, ptr, 0)
+    let store = assign(pool, CBPIR_XTAG_VALUE, target, base)?
+    let kill = assign(pool, CBPIR_XTAG_VALUE, ptr, base)?
+    let unknown = assign(pool, CBPIR_XTAG_VALUE, target, base)?
+    let field = emit(pool, CBPIR_OP_FIELD, base, 2)
+    let projected = emit(pool, CBPIR_OP_ADDR_LOCAL, field, 1)
+    let reset = assign(pool, CBPIR_XTAG_VALUE, ptr, projected)?
+    let nested = assign(pool, CBPIR_XTAG_VALUE, target, base)?
+    let branch = emit(pool, CBPIR_OP_IF_EXPR, base, 0)
+    let merged = assign(pool, CBPIR_XTAG_VALUE, target, base)?
+    let start = pool.push_extra(bind)?
+    let _ = pool.push_extra(change)?
+    let _ = pool.push_extra(store)?
+    let _ = pool.push_extra(kill)?
+    let _ = pool.push_extra(unknown)?
+    let _ = pool.push_extra(reset)?
+    let _ = pool.push_extra(nested)?
+    let _ = pool.push_extra(branch)?
+    let _ = pool.push_extra(merged)?
+    pool.blocks.push(CbpirBlock {
+        insts_start: start, insts_len: 9, tail_inst: CBPIR_NONE, cleanups_start: 0,
+        cleanups_len: 0, flags: CBPIR_BLKF_ENTRY
+    })
+    let fields = DomainVec[u32].new()
+    defer fields.drop()
+    let writes = cbpir_index_writes(pool.insts, pool.blocks, pool.extra_u32, fields)
+    defer writes.drop()
+    let write = writes.get(store) ?? { return Err("lost address after SET") }
+    assert_eq(write.root, y)
+    assert(write.root != x)
+    assert(writes.get(unknown).is_none())
+    let sub = writes.get(nested) ?? { return Err("lost projected address") }
+    assert_eq(sub.root, y)
+    assert_eq(fields.index_get(sub.first), 2)
+    assert(writes.get(merged).is_none())
     return Ok(void)
 }
