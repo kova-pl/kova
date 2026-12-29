@@ -11,6 +11,9 @@ For the baseline Docker image, run from the repository root with
 
 Each positive exists query asks for a successful handoff followed by a stale
 read. Forbid means Never with a reachable handoff. Allowed means Sometimes.
+`matrix.json` lists the complete expected register tuples in each variant.
+The only extra state in each control must be the queried stale read. Live
+checks compare all tuples, independent of their order and witness multiplicity.
 The matrix models ordering obligations only. It cannot establish compiler
 lowering, runtime equivalence or hardware behavior.
 

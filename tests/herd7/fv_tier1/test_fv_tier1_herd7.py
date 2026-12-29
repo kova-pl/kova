@@ -72,23 +72,32 @@ def check_report(row, report):
     if not match:
         raise ValueError("malformed or mismatched report")
     count, lines, answer, pos, neg, query, verdict, yes, no = match.groups()
-    states = [set(line[:-1].split("; ")) for line in lines.splitlines()]
+    states = [frozenset(line[:-1].split("; ")) for line in lines.splitlines()]
     premise = set(row["premise"].split(" /\\ "))
     predicate = set(row["predicate"][8:-1].split(" /\\ "))
     hits = sum(predicate <= state for state in states)
     expected = "Never" if row["expected"] == "Forbid" else "Sometimes"
     if (query != row["predicate"] or int(count) != len(states)
+            or len(set(states)) != len(states)
             or not any(premise <= state for state in states)
             or (pos, neg) != (yes, no) or int(pos) < hits or int(neg) < len(states) - hits
             or bool(hits) != bool(int(pos)) or hits == len(states)
             or answer != ("Ok" if hits else "No")
             or verdict != ("Sometimes" if hits else "Never") or verdict != expected):
         raise ValueError("contradictory verdict or unreachable handoff")
+    return set(states)
+
+
+def outcomes(matrix, verdict):
+    return {frozenset(f"{key}={value}" for key, value in zip(matrix["registers"], values, strict=True))
+            for values in matrix[verdict]}
 
 
 class HerdTests(unittest.TestCase):
     def test_matrix(self):
         manifest = json.loads(read(HERE / "manifest.json"))
+        matrix = json.loads(read(HERE / "matrix.json"))
+        self.assertEqual(matrix.keys(), FAMILIES.keys())
         self.assertEqual(manifest["architecture"], "AArch64")
         self.assertEqual(manifest["model"], "aarch64.cat")
         rows = {row["file"]: row for row in manifest["cases"]}
@@ -97,6 +106,13 @@ class HerdTests(unittest.TestCase):
         instructions = set()
         executable = os.environ.get("HERD7") or shutil.which("herd7")
         for family, (state, data, control, premise, stale) in FAMILIES.items():
+            sound = outcomes(matrix[family], "Forbid")
+            broken = outcomes(matrix[family], "Allowed")
+            handoff = frozenset(premise.split(" /\\ "))
+            self.assertIn(handoff | {stale[:-1] + "1"}, sound)
+            self.assertEqual(len(sound), 3)
+            self.assertEqual(len(broken), 4)
+            self.assertEqual(broken - sound, {handoff | {stale}})
             for variant in ("ordered", control):
                 name = f"{family}_{variant}"
                 with self.subTest(name=name):
@@ -114,13 +130,14 @@ class HerdTests(unittest.TestCase):
                     p0, p1 = programs(family, ordered)
                     for left, right in zip_longest(p0, p1, fillvalue=""):
                         lines.append(f"{left} | {right} ;")
-                    self.assertEqual(read(path).split(), "\n".join(lines + [predicate]).split())
+                    self.assertEqual([line.split() for line in read(path).splitlines()],
+                                     [line.split() for line in lines + [predicate]])
                     instructions.update(op for op in p0 + p1 if op.split()[0] not in {"MOV", "STR", "LDR"})
                     if executable:
                         run = subprocess.run([executable, "-cat", manifest["model"], path.as_posix()],
                                              capture_output=True, encoding="utf-8", timeout=45)
                         self.assertEqual(run.returncode, 0, run.stderr)
-                        check_report(row, run.stdout)
+                        self.assertEqual(check_report(row, run.stdout), sound if ordered else broken)
         self.assertFalse(rows)
         self.assertEqual({op: encode(op) for op in instructions}, WORDS)
 
