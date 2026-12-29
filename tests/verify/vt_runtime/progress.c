@@ -107,9 +107,54 @@ static void test_native_exchange(void) {
     keel_vthread_destroy(manager);
 }
 
+static void legacy_receiver(void *arg) {
+    int64_t value = 0;
+    assert(keel_mpmc_chan_recv_wait(arg, &value, NULL, keel_monotonic_now_ns() + 5000000000LL) == KEEL_WAIT_OK);
+    assert(value == 42);
+}
+
+static void legacy_sender(void *arg) {
+    assert(keel_mpmc_chan_send_wait(arg, 42, NULL, 0) == KEEL_WAIT_OK);
+}
+
+typedef struct {
+    keel_task_mgr_t *manager;
+    keel_mpmc_chan_t *ch;
+} legacy_chain;
+
+static void legacy_forward(void *arg) {
+    legacy_chain *chain = arg;
+    keel_task_mgr_run_all(chain->manager); // Reentrant drain must be a no-op.
+    assert(keel_task_mgr_spawn(chain->manager, legacy_sender, chain->ch) == KEEL_SPAWN_OK);
+}
+
+static void test_legacy_drain(void) {
+    keel_task_mgr_t manager;
+    keel_task_mgr_init(&manager, KEEL_CONC_LOCAL, 3);
+    keel_mpmc_chan_t *ch = keel_mpmc_chan_create(1);
+    assert(ch && keel_task_mgr_spawn(&manager, legacy_receiver, ch) == KEEL_SPAWN_OK);
+    assert(keel_task_mgr_spawn(&manager, legacy_sender, ch) == KEEL_SPAWN_OK);
+    keel_task_mgr_run_all(&manager);
+    assert(!manager.active_tasks && !manager.q_count);
+    legacy_chain chain = {&manager, ch};
+    assert(keel_task_mgr_spawn(&manager, legacy_receiver, ch) == KEEL_SPAWN_OK);
+    assert(keel_task_mgr_spawn(&manager, legacy_forward, &chain) == KEEL_SPAWN_OK);
+    keel_task_mgr_run_all(&manager);
+    assert(!manager.active_tasks && !manager.q_count);
+    exchange x = {.deadline = keel_monotonic_now_ns() + 5000000000LL};
+    keel_completion_init(&x.request);
+    keel_completion_init(&x.reply);
+    assert(keel_task_mgr_spawn(&manager, requester, &x) == KEEL_SPAWN_OK);
+    assert(keel_task_mgr_spawn(&manager, responder, &x) == KEEL_SPAWN_OK);
+    keel_task_mgr_shutdown(&manager);
+    assert(!manager.active_tasks && !manager.q_count);
+    keel_mpmc_chan_destroy(ch);
+}
+
 int main(void) {
     test_timer_assistance();
     test_saturated_workers();
     test_native_exchange();
+    test_legacy_drain();
     return 0;
 }

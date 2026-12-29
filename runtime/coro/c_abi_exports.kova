@@ -1,12 +1,12 @@
-// Caller-owned legacy task manager. Draining is FIFO and runs on the caller.
+// Caller-owned legacy task manager. The caller drains FIFO. A blocking
+// callback can lend queued work to an independent carrier until it returns.
 package runtime.coro.c_abi_exports
 
-import rt.atomic.{MemoryOrder, atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered, atomic_cmpxchg_i64_relaxed_failure}
+import rt.atomic.{MemoryOrder, atomic_cmpxchg_u32_raw, atomic_store_u32, atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered, atomic_cmpxchg_i64_relaxed_failure}
 
 const CAPACITY: usize = 256
 const WORD: usize = 8
-// Field offsets shared with rt_coro_pal.c. Keep reads of owner-local fields
-// separate from the queue links updated by cross-thread wake callbacks.
+// Shared with keel_task_mgr_t in rt_coro.h and the legacy supervisor.
 const MGR_LIMIT: usize = WORD
 const MGR_ACTIVE: usize = 2 * WORD
 const MGR_SHUTDOWN: usize = 3 * WORD
@@ -39,7 +39,35 @@ struct TaskManager {
 struct Drain {
     manager: *mut TaskManager,
     parent: usize,
+    gate: u32,
+    reserved: u32,
+    park: u64,
+    handoff: usize,
+}
 
+const D_GATE: usize = 2 * WORD
+const D_PARK: usize = 3 * WORD
+const D_HANDOFF: usize = 4 * WORD
+
+type Help = extern "C" fn() -> bool
+type Entry = extern "C" fn(usize)
+extern "C" fn kova_legacy_dispatch(record: usize, help: Help)
+extern "C" fn kova_os_sched_start(entry: Entry, arg: usize) -> bool
+extern "C" fn keel_carrier_spin_yield()
+extern "C" fn kova_sched_park_publish(park: usize, count: usize)
+extern "C" fn kova_sched_park_begin(park: usize) -> u32
+extern "C" fn kova_sched_park_end(park: usize)
+extern "C" fn kova_sched_park_wait(park: usize, epoch: u32, deadline: u64)
+
+fn drain_lock(drain: usize) {
+    if drain == 0 { return }
+    while !atomic_cmpxchg_u32_raw(drain + D_GATE, 0, 1, 0) {
+        unsafe { keel_carrier_spin_yield() }
+    }
+}
+
+fn drain_unlock(drain: usize) {
+    if drain != 0 { atomic_store_u32(drain + D_GATE, 0, .Release) }
 }
 
 @repr(.c)
@@ -66,7 +94,6 @@ extern "C" fn calloc(count: usize, bytes: usize) -> usize
 extern "C" fn free(address: usize)
 extern "C" fn memset(addr: *mut TaskManager, value: i32, bytes: usize) -> *mut TaskManager
 extern "C" fn keel_exec_create(entry: *const void, arg: *mut void) -> usize
-extern "C" fn keel_exec_dispatch(record: usize) -> bool
 extern "C" fn keel_exec_dispose(record: usize)
 
 @no_suspend
@@ -89,9 +116,8 @@ fn write_word[T](base: usize, offset: usize, value: T) {
 fn find_drain(manager: *mut TaskManager) -> usize {
     let mut address = get_current_drain()
     while address != 0 {
-        let drain = unsafe { *ptr.from_addr[*const Drain](address) }
-        if builtin.addr(drain.manager) == builtin.addr(manager) { return address }
-        address = drain.parent
+        if read_word[usize](address, 0) == builtin.addr(manager) { return address }
+        address = read_word[usize](address, WORD)
     }
     return 0
 }
@@ -126,6 +152,9 @@ fn manager_init(manager: *mut TaskManager, mode: i32, max_tasks: usize) {
 @export("keel_task_mgr_spawn")
 fn manager_spawn(manager: *mut TaskManager, entry: *const void, arg: *mut void) -> i32 {
     let addr = builtin.addr(manager)
+    let drain = find_drain(manager)
+    drain_lock(drain)
+    defer drain_unlock(drain)
     if addr == 0 || read_word[bool](addr, MGR_SHUTDOWN) { return SPAWN_SHUTTING_DOWN }
     let active = read_word[usize](addr, MGR_ACTIVE)
     if active >= read_word[usize](addr, MGR_LIMIT) { return SPAWN_OVERLOADED }
@@ -136,32 +165,89 @@ fn manager_spawn(manager: *mut TaskManager, entry: *const void, arg: *mut void) 
         }
         ring_push(manager, record)
         write_word[usize](addr, MGR_ACTIVE, active + 1)
+        if drain != 0 { kova_sched_park_publish(drain + D_PARK, 1) }
         return SPAWN_OK
     }
+}
+
+// The ring and active count are shared only while this drain is live.
+// A handoff retains its original admission until the callback has returned.
+fn dispatch_record(drain: usize, record: usize) {
+    let help: Help = || -> bool { return assist_drain() }
+    unsafe {
+        kova_legacy_dispatch(record, help)
+        keel_exec_dispose(record)
+    }
+    drain_lock(drain)
+    let addr = read_word[usize](drain, 0)
+    write_word[usize](addr, MGR_ACTIVE, read_word[usize](addr, MGR_ACTIVE) - 1)
+    unsafe { kova_sched_park_publish(drain + D_PARK, 1) }
+    drain_unlock(drain)
+}
+
+fn run_handoff(drain: usize) {
+    drain_lock(drain)
+    let record = read_word[usize](drain, D_HANDOFF)
+    write_word[usize](drain, D_HANDOFF, 0)
+    drain_unlock(drain)
+    set_current_drain(drain)
+    dispatch_record(drain, record)
+    set_current_drain(0)
+}
+
+fn assist_drain() -> bool {
+    let drain = get_current_drain()
+    if drain == 0 { return false }
+    drain_lock(drain)
+    defer drain_unlock(drain)
+    let manager = read_word[*mut TaskManager](drain, 0)
+    if read_word[usize](drain, D_HANDOFF) != 0 ||
+        read_word[usize](builtin.addr(manager), MGR_COUNT) == 0 { return false }
+    let start: Entry = |address: usize| { run_handoff(address) }
+    // The carrier takes the gate before reading its record. Leave the FIFO
+    // intact on startup failure so the next park iteration can retry.
+    if !unsafe { kova_os_sched_start(start, drain) } { return false }
+    write_word[usize](drain, D_HANDOFF, ring_pop(manager))
+    return true
 }
 
 @export("keel_task_mgr_run_all")
 fn manager_run_all(manager: *mut TaskManager) {
     let addr = builtin.addr(manager)
-    if addr == 0 || read_word[usize](addr, MGR_ACTIVE) == 0 || find_drain(manager) != 0 { return }
-    let mut drain = Drain { manager: manager, parent: get_current_drain() }
-    unsafe {
-        set_current_drain(builtin.addr(builtin.stack_addr(drain)))
-        while read_word[usize](addr, MGR_COUNT) != 0 {
+    if addr == 0 || find_drain(manager) != 0 || read_word[usize](addr, MGR_ACTIVE) == 0 { return }
+    let parent = get_current_drain()
+    let mut frame = Drain { manager: manager, parent: parent, gate: 0, reserved: 0, park: 0, handoff: 0 }
+    let drain = unsafe { builtin.addr(builtin.stack_addr(frame)) }
+    set_current_drain(drain)
+    drain_lock(drain)
+    while read_word[usize](addr, MGR_ACTIVE) != 0 {
+        if read_word[usize](addr, MGR_COUNT) != 0 {
             let record = ring_pop(manager)
-            let _done = keel_exec_dispatch(record)
-            keel_exec_dispose(record)
-            write_word[usize](addr, MGR_ACTIVE, read_word[usize](addr, MGR_ACTIVE) - 1)
+            drain_unlock(drain)
+            dispatch_record(drain, record)
+        } else {
+            let park = drain + D_PARK
+            unsafe {
+                let epoch = kova_sched_park_begin(park)
+                drain_unlock(drain)
+                kova_sched_park_wait(park, epoch, 0)
+                kova_sched_park_end(park)
+            }
         }
-        set_current_drain(drain.parent)
+        drain_lock(drain)
     }
+    drain_unlock(drain)
+    set_current_drain(parent)
 }
 
 @export("keel_task_mgr_shutdown")
 fn manager_shutdown(manager: *mut TaskManager) {
     let addr = builtin.addr(manager)
     if addr == 0 { return }
+    let drain = find_drain(manager)
+    drain_lock(drain)
     write_word[bool](addr, MGR_SHUTDOWN, true)
+    drain_unlock(drain)
     manager_run_all(manager)
 }
 
@@ -170,6 +256,9 @@ fn manager_stats(manager: *mut TaskManager, out: *mut TaskStats) {
     let mut stats = TaskStats { spawned_total: 0, completed_total: 0, active_tasks: 0, steal_count: 0 }
     let addr = builtin.addr(manager)
     if addr != 0 {
+        let drain = find_drain(manager)
+        drain_lock(drain)
+        defer drain_unlock(drain)
         stats.active_tasks = read_word[usize](addr, MGR_ACTIVE)
         stats.spawned_total = builtin.lossy_to[u64](stats.active_tasks)
     }

@@ -341,6 +341,7 @@ struct keel_wake_target {
 
 struct keel_exec_rec {
     keel_coro_t callback;
+    bool (*legacy_help)(void);
     _Atomic size_t refs;
     keel_carrier_phase_t phase;
     bool coroutine;
@@ -865,7 +866,7 @@ static bool carrier_park_mode(keel_exec_rec_t* rec, keel_carrier_waker_t waker,
                     /* Synchronous waits can help a peer, but only a lowered
                      * continuation can relinquish its worker indefinitely. */
                     keel_os_mutex_unlock(&rec->gate);
-                    bool helped = kova_sched_help_one();
+                    bool helped = rec->legacy_help ? rec->legacy_help() : kova_sched_help_one();
                     keel_os_mutex_lock(&rec->gate);
                     if (rec->phase != KEEL_CARRIER_PARKED) break;
                     uint64_t now = keel_monotonic_now_ns();
@@ -1159,6 +1160,14 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec) {
     keel_sl_swap_ctx(saved);
     if (rec->observer) rec->observer(rec->observer_arg, KEEL_SWITCH_AFTER_RETURN);
     return true;
+}
+
+/* Only a parked legacy record may borrow its enclosing FIFO drain. A
+ * nested scheduler or raw dispatch on the same thread has its own record. */
+void kova_legacy_dispatch(keel_exec_rec_t* rec, bool (*help)(void)) {
+    rec->legacy_help = help;
+    keel_exec_dispatch(rec);
+    rec->legacy_help = NULL;
 }
 
 void keel_carrier_yield(void) {
