@@ -4,7 +4,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 
-extern keel_coro_frame_hdr_t *kova_fn_vt_owned__observe$sl_init(
+extern keel_coro_frame_hdr_t *INIT(
     keel_task_ctx_t *, int64_t *, int64_t *);
 
 // arena.live counts chunk capacity, including unused space.
@@ -28,7 +28,7 @@ int main(void) {
         keel_task_ctx_t *ctx = keel_task_ctx_create(0);
         assert(ctx);
         keel_task_ctx_t *prev = keel_sl_swap_ctx(ctx);
-        keel_coro_frame_hdr_t *root = kova_fn_vt_owned__observe$sl_init(ctx, counts, &result);
+        keel_coro_frame_hdr_t *root = INIT(ctx, counts, &result);
         assert(root);
         size_t root_bytes = used(ctx);
         assert(root_bytes == root->async_hdr.frame_size);

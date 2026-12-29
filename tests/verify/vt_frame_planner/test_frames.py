@@ -86,7 +86,7 @@ class FrameTests(unittest.TestCase):
 
 
 class CleanupTests(unittest.TestCase):
-    def check_drops(self, source, initialized, early_drops, result):
+    def check_drops(self, source, entry, initialized, early_drops, result):
         """Compare snapshots immediately before and after each cancellation."""
         yields = len(initialized)
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,7 +96,8 @@ class CleanupTests(unittest.TestCase):
             runtime = KOVA.parent / ("libkova_rt.dylib" if sys.platform == "darwin"
                                      else "libkova_rt.so")
             run(os.environ.get("CC", "cc"), "-I", "runtime/abi/include", "-I", "runtime/native",
-                f"-DYIELDS={yields}", HERE / "drive.c", obj, runtime,
+                f"-DYIELDS={yields}", f"-DINIT=kova_fn_vt_owned__{entry}$sl_init",
+                HERE / "drive.c", obj, runtime,
                 f"-Wl,-rpath,{runtime.parent}", "-o", exe)
             rows = [list(map(int, line.split())) for line in run(exe).splitlines()]
 
@@ -114,7 +115,25 @@ class CleanupTests(unittest.TestCase):
     def test_destroy_at_every_yield(self):
         # Token 3 belongs to the embedded child. Its normal return must
         # retire it before the parent yields again with tokens 1, 2 and 4.
-        self.check_drops(HERE / "owned.kova", [1, 3, 4, 5], {3: [3], 4: [3]}, 12345)
+        self.check_drops(HERE / "owned.kova", "observe", [1, 3, 4, 5], {3: [3], 4: [3]}, 12345)
+
+    def test_eighty_owned_locals(self):
+        # Unroll distinct lexical cleanup sites. A loop would reuse one bit.
+        ids = range(1, 81)
+        lines = [
+            (HERE / "owned.kova").read_text(encoding="utf-8"),
+            '@export("wide")',
+            "pub fn wide(counts: *mut [81]i64) -> i64 {",
+        ]
+        for i in ids:
+            lines.append(f"    let t{i} = Token {{ counts: counts, id: {i} }}")
+            lines.append("    unsafe { keel_coro_yield() }")
+        lines.append("    return " + " + ".join(f"t{i}.id" for i in ids))
+        lines.append("}")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "wide.kova"
+            source.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            self.check_drops(source, "wide", ids, {}, sum(ids))
 
 
 if __name__ == "__main__":
