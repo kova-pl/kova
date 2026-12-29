@@ -277,8 +277,12 @@ class GooseDbNumericTest(unittest.TestCase):
         proc = self.run_kova("check", str(KERNEL), f"--emit-analysis={analysis}")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         document = json.loads(analysis.read_text(encoding="utf-8"))
-        synthetic = [s["link_name"] for s in document["symbols"]
-                     if s.get("synthetic") and s.get("package") == "goosedb.numeric"]
+        # Imported specializations retain their provider package. Count the
+        # synthetic symbols referenced by the kernel's own call sites.
+        callees = {call["link_name"] for symbol in document["symbols"]
+                   if symbol["package"] == "goosedb.numeric" for call in symbol["calls"]}
+        synthetic = {s["link_name"] for s in document["symbols"]
+                     if s.get("synthetic") and s["link_name"] in callees}
         self.facts["r21"] = {
             "compile_budget": {
                 "env": "KOVA_MONO_MAX_SPECS",
