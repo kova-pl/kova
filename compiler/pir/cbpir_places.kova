@@ -9,6 +9,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_PLACE_ROOT_DROP, CBPIR_BIND_INIT, CBPIR_BIND_MOVE, CBPIR_BIND_GUARD, CBPIR_BIND_WRITE,
     CBPIR_NONE, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_FIELD, CBPIR_OP_VAR, CBPIR_OP_DEREF,
     CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, CBPIR_OP_NE, CBPIR_OP_NOT, CBPIR_TY_RES, CBPIR_TY_U64, CBPIR_TY_PTR_MUT,
+    CBPIR_OP_INVOKE, CBPIR_IF_DYN_SYNC, CBPIR_TY_FNPTR, CBPIR_TYF_C_ABI, CBPIR_TY_VOID, CBPIR_CONST_INT,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_EXPR_STMT, cbpir_read_func,
     CBPIR_OP_LET, CBPIR_OP_SET, CBPIR_OP_PARAM, CBPIR_OP_VOID_VAL, CBPIR_OP_FN_ADDR,
     CBPIR_OP_COPY, CBPIR_OP_LOAD, CBPIR_OP_EXTRACT, CBPIR_OP_CAST, CBPIR_OP_ADDRESS_OF,
     CBPIR_OP_NEG, CBPIR_OP_BITCAST, CBPIR_OP_WIDEN, CBPIR_OP_WRAP, CBPIR_OP_INTOP,
@@ -223,32 +225,135 @@ fn cbpir_same_guard(blob: DomainBytes, a: CbpirCleanupBinding, b: CbpirCleanupBi
     return Ok(true)
 }
 
-// Erased closure cleanup also marks its runtime predicates as drop edges.
-// These test a pointer/header against zero or the tag of a failed spawn,
-// neither of which reads a mutable boolean drop flag.
-fn cbpir_env_predicate(blob: DomainBytes, insts: DomainVec[CbpirInst], test: CbpirInst) -> Result[bool, String] {
-    if test.opcode != CBPIR_OP_NE && test.opcode != CBPIR_OP_NOT { return Ok(false) }
-    if builtin.to[i64](test.op0) >= insts.len() { return Ok(false) }
-    let flag = cbpir_read_type(blob, test.type_id)?
-    if flag.kind != CBPIR_TY_BOOL { return Ok(false) }
-    let lhs = insts.index_get(builtin.to[i64](test.op0))
-    if builtin.to[i64](lhs.op0) >= insts.len() { return Ok(false) }
-    if test.opcode == CBPIR_OP_NOT {
-        if lhs.opcode != CBPIR_OP_EXTRACT || lhs.op1 != 0 || lhs.type_id != test.type_id { return Ok(false) }
-        let result = insts.index_get(builtin.to[i64](lhs.op0))
-        let ty = cbpir_read_type(blob, result.type_id)?
-        return Ok(result.opcode == CBPIR_OP_VAR && ty.kind == CBPIR_TY_RES)
+fn cbpir_drop_inst(blob: DomainBytes, pod: CbpirPod, id: u32) -> Result[CbpirInst, String] {
+    if id >= pod.insts_len { return Err("cbpir_verify: invalid drop operand") }
+    return cbpir_read_inst(blob, pod.insts_start + id)
+}
+
+// The emitter gives each runtime check a single successor statement. Do
+// not exempt a whole subtree just because it contains an erased invoke.
+fn cbpir_drop_target(blob: DomainBytes, pod: CbpirPod, br: CbpirInst) -> Result[CbpirInst, String] {
+    if br.opcode != CBPIR_OP_BRANCH || br.flags != CBPIR_IF_AUX_A ||
+       br.op1 >= pod.blocks_len || br.op2 != CBPIR_NONE {
+        return Err("cbpir_verify: invalid predicate branch")
     }
-    if (lhs.opcode != CBPIR_OP_CAST && lhs.opcode != CBPIR_OP_DEREF) ||
-       builtin.to[i64](test.op1) >= insts.len() { return Ok(false) }
-    let rhs = insts.index_get(builtin.to[i64](test.op1))
-    if rhs.opcode != CBPIR_OP_CONST || rhs.type_id != lhs.type_id { return Ok(false) }
-    let env = insts.index_get(builtin.to[i64](lhs.op0))
+    let block = cbpir_read_block(blob, pod.blocks_start + br.op1)?
+    if block.insts_len != 1 || block.tail_inst != CBPIR_NONE || block.cleanups_len != 0 {
+        return Err("cbpir_verify: ambiguous predicate target")
+    }
+    let stmt = cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, block.insts_start)?)?
+    if stmt.opcode == CBPIR_OP_EXPR_STMT && stmt.op1 == 2 &&
+       cbpir_read_extra_u32(blob, stmt.op0)? == CBPIR_XTAG_VALUE {
+        return cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, stmt.op0 + 1)?)
+    }
+    return Ok(stmt)
+}
+
+// h2c_drop_env_ptr tests the pointer and then its header. The synchronous
+// destructor must be loaded from that exact header and receive that pointer.
+fn cbpir_env_predicate(blob: DomainBytes, pod: CbpirPod, br: CbpirInst, test: CbpirInst) -> Result[u32, String] {
+    let flag = cbpir_read_type(blob, test.type_id)?
+    let lhs = cbpir_drop_inst(blob, pod, test.op0)?
+    let rhs = cbpir_drop_inst(blob, pod, test.op1)?
+    if test.opcode != CBPIR_OP_NE || flag.kind != CBPIR_TY_BOOL ||
+       (lhs.opcode != CBPIR_OP_CAST && lhs.opcode != CBPIR_OP_DEREF) ||
+       rhs.opcode != CBPIR_OP_CONST || rhs.type_id != lhs.type_id {
+        return Err("cbpir_verify: invalid environment predicate")
+    }
+    let env = cbpir_drop_inst(blob, pod, lhs.op0)?
     let ptr = cbpir_read_type(blob, env.type_id)?
-    if ptr.kind != CBPIR_TY_PTR_MUT || ptr.first != lhs.type_id { return Ok(false) }
-    let ty = cbpir_read_type(blob, lhs.type_id)?
+    let word = cbpir_read_type(blob, lhs.type_id)?
     let zero = cbpir_read_const(blob, rhs.op0)?
-    return Ok(ty.kind == CBPIR_TY_U64 && zero.bits_or_off == 0)
+    if ptr.kind != CBPIR_TY_PTR_MUT || ptr.first != lhs.type_id || word.kind != CBPIR_TY_U64 ||
+       zero.type_id != lhs.type_id || zero.len_or_hi != CBPIR_CONST_INT || zero.bits_or_off != 0 {
+        return Err("cbpir_verify: invalid environment pointer test")
+    }
+    let mut target = cbpir_drop_target(blob, pod, br)?
+    let mut header_id = test.op0
+    if lhs.opcode == CBPIR_OP_CAST {
+        if target.opcode != CBPIR_OP_BRANCH { return Err("cbpir_verify: expected environment header guard") }
+        let live = cbpir_drop_inst(blob, pod, target.op0)?
+        let header = cbpir_drop_inst(blob, pod, live.op0)?
+        if live.opcode != CBPIR_OP_NE || live.type_id != test.type_id || live.op1 != test.op1 ||
+           header.opcode != CBPIR_OP_DEREF || header.op0 != lhs.op0 || header.type_id != lhs.type_id {
+            return Err("cbpir_verify: mismatched environment header")
+        }
+        header_id = live.op0
+        target = cbpir_drop_target(blob, pod, target)?
+    }
+    if target.opcode != CBPIR_OP_INVOKE || target.flags != CBPIR_IF_DYN_SYNC ||
+       target.op1 != 1 || cbpir_read_extra_u32(blob, target.op0)? != lhs.op0 {
+        return Err("cbpir_verify: invalid environment destructor")
+    }
+    let addr = cbpir_drop_inst(blob, pod, target.op2)?
+    let sig = cbpir_read_type(blob, addr.type_id)?
+    let ret = cbpir_read_type(blob, target.type_id)?
+    if addr.opcode != CBPIR_OP_CAST || addr.op0 != header_id || sig.kind != CBPIR_TY_FNPTR ||
+       (sig.flags & CBPIR_TYF_C_ABI) == 0 || sig.extra_len != 1 || sig.first != target.type_id ||
+       ret.kind != CBPIR_TY_VOID {
+        return Err("cbpir_verify: mismatched environment destructor")
+    }
+    return Ok(lhs.op0)
+}
+
+// Match the reaching LET in the spawn staging block, including the address
+// passed to __spawn_native. A Result type or a generated name alone is not proof.
+fn cbpir_verify_spawn(blob: DomainBytes, pod: CbpirPod, id: u32, result: CbpirInst, env: u32) -> Result[void, String] {
+    for b in 0..builtin.to[i64](pod.blocks_len) {
+        let block = cbpir_read_block(blob, pod.blocks_start + builtin.lossy_to[u32](b))?
+        if block.insts_len < 2 || block.tail_inst != result.result_id { continue }
+        let last = block.insts_start + block.insts_len - 1
+        if cbpir_read_extra_u32(blob, last)? != id { continue }
+        let bind = cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, last - 1)?)?
+        if bind.opcode != CBPIR_OP_LET || bind.op0 != result.op0 || bind.op2 != result.type_id { break }
+        let call = cbpir_drop_inst(blob, pod, bind.op1)?
+        if call.opcode != CBPIR_OP_CALL_RESOLVED || call.op1 != 5 || call.type_id != result.type_id { break }
+        let addr = cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, call.op0 + 2)?)?
+        if addr.opcode != CBPIR_OP_CAST || addr.op0 != env { break }
+        let callee = cbpir_read_func(blob, call.op2)?
+        let link = cbpir_read_sym_str(blob, callee.link_sym)?
+        if link == "kova_fn_std_task__TaskMgr.__spawn_native" ||
+           link == "kova_fn_std_task__TaskScope.__spawn_native" ||
+           link == "kova_fn_std_task__LimitMgr.__spawn_native" { return Ok(void) }
+        break
+    }
+    return Err("cbpir_verify: unproven spawn cleanup")
+}
+
+// Return the value whose lifetime the branch ends. Only verified environment
+// checks have no independent place. Ordinary Result tests guard the payload.
+pub fn cbpir_predicate_place(blob: DomainBytes, pod: CbpirPod, id: u32, br: CbpirInst,
+                             test: CbpirInst) -> Result[u32, String] {
+    if test.opcode == CBPIR_OP_NE {
+        let _ = cbpir_env_predicate(blob, pod, br, test)?
+        return Ok(CBPIR_NONE)
+    }
+    let flag = cbpir_read_type(blob, test.type_id)?
+    let tag = cbpir_drop_inst(blob, pod, test.op0)?
+    if test.opcode != CBPIR_OP_NOT || tag.opcode != CBPIR_OP_EXTRACT || tag.op1 != 0 ||
+       tag.type_id != test.type_id || flag.kind != CBPIR_TY_BOOL {
+        return Err("cbpir_verify: invalid Result guard")
+    }
+    let result = cbpir_drop_inst(blob, pod, tag.op0)?
+    let ty = cbpir_read_type(blob, result.type_id)?
+    if result.opcode != CBPIR_OP_VAR || result.result_id != tag.op0 || ty.kind != CBPIR_TY_RES {
+        return Err("cbpir_verify: invalid Result source")
+    }
+    let target = cbpir_drop_target(blob, pod, br)?
+    if target.opcode == CBPIR_OP_CALL_RESOLVED && target.op1 == 1 {
+        let arg = cbpir_read_extra_u32(blob, target.op0)?
+        let _ = cbpir_drop_inst(blob, pod, arg)?
+        return Ok(arg)
+    }
+    if target.opcode != CBPIR_OP_BRANCH { return Err("cbpir_verify: invalid Result cleanup target") }
+    let present = cbpir_drop_inst(blob, pod, target.op0)?
+    let env = cbpir_env_predicate(blob, pod, target, present)?
+    let pointer = cbpir_drop_inst(blob, pod, present.op0)?
+    if pointer.opcode != CBPIR_OP_CAST {
+        return Err("cbpir_verify: missing spawn environment check")
+    }
+    cbpir_verify_spawn(blob, pod, id, result, env)?
+    return Ok(CBPIR_NONE)
 }
 
 pub fn cbpir_verify_cleanup(blob: DomainBytes, pod: CbpirPod) -> Result[void, String] {
@@ -351,7 +456,10 @@ pub fn cbpir_verify_cleanup(blob: DomainBytes, pod: CbpirPod) -> Result[void, St
             let mut id = ins.op0
             if id >= pod.insts_len { return Err("cbpir_verify: invalid drop condition") }
             let mut read = insts.index_get(builtin.to[i64](id))
-            if cbpir_env_predicate(blob, insts, read)? { continue }
+            if read.opcode == CBPIR_OP_NE || read.opcode == CBPIR_OP_NOT {
+                let _ = cbpir_predicate_place(blob, pod, builtin.lossy_to[u32](i), ins, read)?
+                continue
+            }
             while read.opcode == CBPIR_OP_COPY {
                 if read.op0 >= id { return Err("cbpir_verify: invalid guard copy") }
                 let src = insts.index_get(builtin.to[i64](read.op0))

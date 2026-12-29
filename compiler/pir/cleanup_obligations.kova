@@ -20,7 +20,7 @@ import stage1.hir.cfg_place_state.{
     LIVE, MOVED, DEAD, DEAD_DISARMED, PlaceFlow, Terminator, Transfer,
     flow_exit, flow_join, loop_header, loop_exit, place_transfer
 }
-import stage1.pir.cbpir_places.{cbpir_verify_cleanup}
+import stage1.pir.cbpir_places.{cbpir_verify_cleanup, cbpir_predicate_place}
 import stage1.pir.cbpir_format.{
     CbpirCleanupBinding, cbpir_cleanup_lookup, cbpir_aggregate_key, CBPIR_BIND_MOVE, CBPIR_BIND_INIT,
     CBPIR_PLACE_ROOT_DROP, CBPIR_BLKF_DEFERRED, CBPIR_BOX_ALLOC, CBPIR_BOX_FREE,
@@ -33,7 +33,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_REM, CBPIR_OP_SIMD, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_STR_CONCAT,
     CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_WIDEN, CBPIR_OP_CALL, CBPIR_OP_CONTINUE,
     CBPIR_OP_FOR, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_SWITCH,
-    CBPIR_OP_TRY, CBPIR_OP_UNREACHABLE, CBPIR_OP_WHILE,
+    CBPIR_OP_TRY, CBPIR_OP_UNREACHABLE, CBPIR_OP_WHILE, CBPIR_OP_NE, CBPIR_OP_NOT,
     CBPIR_OP_WRAP, CBPIR_WRAP_ERR,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM,
     CBPIR_OP_BOX_OP, CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST,
@@ -386,6 +386,19 @@ fn co_place_of_value(blob: DomainBytes, t: CoPodView, val: i64) -> CoPlaceValue 
     return co_place_value_unknown()
 }
 
+fn co_drop_place(blob: DomainBytes, t: CoPodView, id: u32, br: CbpirInst) -> Result[CoPlaceValue, String] {
+    let test = co_inst_at(blob, t, co_i64(br.op0))
+    if test.opcode != CBPIR_OP_NE && test.opcode != CBPIR_OP_NOT {
+        return Ok(co_place_of_value(blob, t, co_i64(br.op0)))
+    }
+    let pod = cbpir_read_pod(blob, co_u32(t.pod))?
+    let arg = cbpir_predicate_place(blob, pod, id, br, test)?
+    if arg == CBPIR_NONE { return Ok(co_place_value_unknown()) }
+    let place = co_place_of_value(blob, t, co_i64(arg))
+    if place.place == "" { return Err("cleanup: Result guard has no destructor place") }
+    return Ok(place)
+}
+
 fn co_extra(blob: DomainBytes, start: u32, offset: i64) -> u32 {
     if start == CBPIR_NONE { return CBPIR_NONE }
     return cbpir_read_extra_u32(blob, co_u32(co_i64(start) + offset)) catch { CBPIR_NONE }
@@ -601,7 +614,15 @@ pub fn cleanup_collect(blob: DomainBytes) -> CleanupReport {
                     val = co_box_free_val(blob, ins, ext_count)
                 }
                 if edge != 0 {
-                    let place = co_place_of_value(blob, t, val)
+                    let place = if edge == EDGE_DROP_OBLIGATION {
+                        co_drop_place(blob, t, rid, ins) catch err {
+                            let mut bad = cleanup_site_empty()
+                            bad.pod = pi
+                            bad.inst = ii
+                            co_add(mut rep, bad, CLEANUP_ERR_MALFORMED_EDGE, err)
+                            co_place_value_unknown()
+                        }
+                    } else { co_place_of_value(blob, t, val) }
                     let registration = registered.index_get(bi)
                     let exit_kind = if registration != 0 { registration }
                         else if reachable.index_get(bi) { CLEANUP_EXIT_NORMAL }
@@ -854,8 +875,15 @@ fn co_order_inst(blob: DomainBytes, ctx: CoOrder, id: u32, state: i64, mut rep: 
         }
         flow.next = DEAD
     } else if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
-        let guarded = op == CBPIR_OP_BRANCH && (ins.flags & CBPIR_IF_AUX_A) != 0 &&
-            ctx.site.edge == EDGE_DROP_OBLIGATION && co_same_place(ctx.site, co_place_of_value(blob, t, co_i64(ins.op0)))
+        let mut guarded = false
+        if op == CBPIR_OP_BRANCH && (ins.flags & CBPIR_IF_AUX_A) != 0 &&
+           ctx.site.edge == EDGE_DROP_OBLIGATION && ctx.site.place_kind != PLACE_UNKNOWN {
+            let place = co_drop_place(blob, t, id, ins) catch err {
+                co_order_problem(blob, ctx, id, mut rep, CLEANUP_ERR_MALFORMED_EDGE, err)
+                return co_flow(0)
+            }
+            guarded = co_same_place(ctx.site, place)
+        }
         let mut yes = flow.next
         let mut no = flow.next
         if guarded {
