@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -162,6 +163,71 @@ class SystemVerification(unittest.TestCase):
         self.assertEqual(deadlock["source"], {"file": "lock.kova", "line": 9, "col": 1})
         self.assertEqual(len(deadlock["states"]), 2)
         self.invoke("diagnose", MODEL, mapping, code=2)
+
+
+    def test_live_tlc(self):
+        env = ENV.copy()
+        # The runner searches the working directory as well as install paths.
+        if (ROOT / "tla2tools.jar").exists() and not env.get("TLC_JAR"):
+            env.setdefault("KOVA_TLC_JAR", str(ROOT / "tla2tools.jar"))
+        probe = subprocess.run([self.exe, "doctor"], cwd=self.root, env=env,
+                               capture_output=True, text=True, timeout=270)
+        info = json.loads(probe.stdout)
+        if info["status"] == "UNAVAILABLE" and not (env.get("KOVA_TLC_JAR") or env.get("TLC_JAR")):
+            self.assertEqual(probe.returncode, 3)
+            self.skipTest(json.dumps({"status": "SKIP", "backend": "TLC", "reason": info["message"]}))
+        self.assertEqual(probe.returncode, 0, info)
+        self.assertEqual(info["status"], "AVAILABLE")
+        self.assertIn("TLC2 Version", info["tlc_version"])
+        live = self.check(MODEL, "--workers", "2", env=env)
+        self.assertEqual(live["evidence_level"], "FINITE_MODEL_CHECKED")
+        self.assertEqual(live["tlc_version"], info["tlc_version"])
+        self.assertEqual(live["distinct_states"], 3)
+        self.assertEqual(live["states_generated"], 5)
+        self.assertEqual(live["cover"], {"C_BobOwns": True})
+        self.assertEqual(live["log_sha256"], digest(self.out / "tlc.log"))
+        self.assertFalse((self.out / "states").exists())
+
+        mutant = self.check(BROKEN, env=env, code=1)
+        self.assertEqual(mutant["evidence_level"], "COUNTEREXAMPLE")
+        diag = self.out / "diagnostics.json"
+        self.assertEqual(mutant["diagnostics_sha256"], digest(diag))
+        self.assertEqual(mutant["diagnostic"], json.loads(diag.read_bytes()))
+        self.assertEqual(mutant["diagnostic"]["operator"], "I_Exclusive")
+        self.assertEqual(mutant["diagnostic"]["states"][-1]["source"]["line"], 14)
+        self.assertNotEqual(mutant["cache_key"], live["cache_key"])
+
+        self.model["actions"][-1]["fair"] = False
+        unfair = self.check(self.write(self.model), env=env, code=1)
+        self.assertEqual(unfair["diagnostic"]["kind"], "LIVENESS")
+        self.assertEqual(unfair["diagnostic"]["operator"], "L_FreeAgain")
+        self.model.pop("liveness")
+        self.model["actions"].pop()
+        stuck = self.check(self.write(self.model), env=env, code=1)
+        self.assertEqual(stuck["diagnostic"]["kind"], "DEADLOCK")
+        self.model["deadlock"] = False
+        self.model["variables"].update(phase=["Ready", "Done"], count=[0, 1])
+        self.model["init"].update(phase="Ready", count=0)
+        self.model["cover"][0]["predicate"] = {"phase": "Done"}
+        allowed = self.check(self.write(self.model), env=env)
+        self.assertEqual(allowed["evidence_level"], "FINITE_MODEL_CHECKED")
+        self.assertEqual(allowed["cover"], {"C_BobOwns": False})
+        self.assertFalse(diag.exists())
+
+        self.model["init"] = False
+        empty = self.check(self.write(self.model), env=env, code=3)
+        self.assertEqual(empty["evidence_level"], "TOOL_ERROR")
+        timed = self.check(MODEL, "--timeout-ms", "1", env=env, code=3)
+        self.assertEqual(timed["evidence_level"], "TIMEOUT")
+        flag = self.root / "cancel"
+        with subprocess.Popen([self.exe, "check", MODEL, "--out", self.out, "--cancel-file", flag],
+                              cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as task:
+            time.sleep(0.1)
+            flag.touch()
+            stdout, stderr = task.communicate(timeout=270)
+            self.assertEqual(task.returncode, 3, (stdout, stderr))
+            self.assertEqual(json.loads(stdout)["evidence_level"], "CANCELLED")
+        self.assertFalse((self.out / "tlc.log").exists())
 
 
 if __name__ == "__main__":
