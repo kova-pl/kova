@@ -9,6 +9,11 @@ set_tests_properties(kova_kov1923_small_domain_enum PROPERTIES TIMEOUT 60)
 # Generated fixtures keep the BC-04 rejection contract beside its CTest entry.
 # Check the diagnostic as well as the exit code so unrelated failures cannot pass.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" [=[
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
 
 cases = [
     ("lossy_integer_to", "let n: i16 = 128; let x = n.to[i8]()", "is not lossless"),
@@ -117,7 +122,12 @@ add_custom_target(kova_scalar_diagnostics_stage2 ALL DEPENDS "${_keel_scalar_sta
 
 # Exercise String arguments across the instruction-selector fallback boundary.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" [=[
+import json
 import os
+import pathlib
+import subprocess
+import sys
+import tempfile
 
 compilers = [pathlib.Path(path).resolve() for path in sys.argv[1:3]]
 root = pathlib.Path(sys.argv[3]).resolve()
@@ -189,6 +199,7 @@ import json
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 
 cases = [
