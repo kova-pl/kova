@@ -1,0 +1,59 @@
+// The only difference between the two bindings is the output pointee.
+import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
+import stage1.pir.cbpir_format.{
+    CbpirInternPool, CbpirType, CbpirField, CbpirInst, CbpirFuncDecl, CbpirPod,
+    CBPIR_NONE, CBPIR_TY_VOID, CBPIR_TY_I64, CBPIR_TY_I32, CBPIR_TY_PTR_MUT,
+    CBPIR_TY_CLOSURE, CBPIR_FN_SL_ENTRY, CBPIR_OP_CLOSURE,
+}
+import stage1.storage.map.{DomainMap}
+
+fn ty(kind: u8, first: u32) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: first, second: CBPIR_NONE, extra_start: 0, extra_len: 0
+    }
+}
+
+fn check_output(wide: bool) -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let unit = pool.intern_type("void", ty(CBPIR_TY_VOID, CBPIR_NONE))?
+    let small = pool.intern_type("i32", ty(CBPIR_TY_I32, CBPIR_NONE))?
+    let large = pool.intern_type("i64", ty(CBPIR_TY_I64, CBPIR_NONE))?
+    let raw = pool.intern_type("ptr", ty(CBPIR_TY_PTR_MUT, unit))?
+    let output = pool.intern_type("out", ty(CBPIR_TY_PTR_MUT, if wide { large } else { small }))?
+    let callback = pool.intern_type("callback", ty(CBPIR_TY_CLOSURE, small))?
+    let name = pool.intern_sym("probe$sl_sync_thunk")?
+    for tid in [raw, raw, output] {
+        pool.fields.push(CbpirField { name_sym: CBPIR_NONE, type_id: tid, align: 8, flags: 0 })
+    }
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: name, link_sym: name, export_sym: CBPIR_NONE, ret_type: raw,
+        params_start: 0, params_len: 3, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_SL_ENTRY, pod_index: 0, effect_mask: 0
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_CLOSURE, flags: 0, result_id: 0, type_id: callback,
+        op0: 0, op1: CBPIR_NONE, op2: name, span_id: CBPIR_NONE, scope_id: CBPIR_NONE
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 0, insts_start: 0, insts_len: 1,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0
+    })
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let table = DomainMap[String, String].create()
+    defer table.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    return abi_consistency_gate(table, addr, blob.len(), AbiOptions {
+        target: "test", optimized: false, shared: false, sharded: false,
+        package_object: false, export_only: false
+    })
+}
+
+fn main() -> i64 {
+    check_output(false) catch err { println(err); return 1 }
+    check_output(true) catch err { println(err); return 0 }
+    return 2
+}

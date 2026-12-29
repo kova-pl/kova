@@ -1,0 +1,55 @@
+import stage1.build_cas.{BuildCacheFs}
+import stage1.pir.cbpir_cgu.{
+    CbpirCguOptions, cbpir_partition_view, cbpir_destroy_cgu_shards, cbpir_shard_body_digest,
+}
+import stage1.pir.cbpir_format.{
+    CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_LIT, CBPIR_OP_INVOKE,
+    cbpir_decode_to_pool, cbpir_validate_view,
+}
+
+fn check_swaps() -> Result[void, String] {
+    let fs = BuildCacheFs.open(".")?
+    defer fs.destroy()
+    let blob = fs.read_bytes("operands.cbpir", 1048576)?
+    defer blob.drop()
+    let view = cbpir_validate_view(blob)?
+    let shards = cbpir_partition_view(view, 4, CbpirCguOptions.defaults())?
+    defer cbpir_destroy_cgu_shards(shards)
+    if shards.len() != 4 { return Err("expected four consumers") }
+    let (pool, hdr) = cbpir_decode_to_pool(blob)?
+    defer pool.destroy()
+    for op in [CBPIR_OP_INVOKE, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_LIT] {
+        let mut found = false
+        for ins in pool.insts {
+            if ins.opcode != op { continue }
+            // ARRAY_LIT has a tagged type followed by tagged values.
+            if ins.op1 != (if op == CBPIR_OP_ARRAY_LIT { 6 } else { 2 }) { continue }
+            let start = builtin.to[i64](ins.op0)
+            let a = start + (if op == CBPIR_OP_ARRAY_LIT { 3 } else { 0 })
+            let b = start + (if op == CBPIR_OP_ARRAY_LIT { 5 } else { 1 })
+            let x = pool.extra_u32.index_get(a)
+            let y = pool.extra_u32.index_get(b)
+            let _ = pool.extra_u32.set(a, y)
+            let _ = pool.extra_u32.set(b, x)
+            let changed = pool.serialize(hdr.module_flags, hdr.pkg_name_sym, hdr.entry_fn_id, false)?
+            defer changed.drop()
+            let after = cbpir_validate_view(changed)?
+            for sh in shards {
+                if cbpir_shard_body_digest(view, sh)? == cbpir_shard_body_digest(after, sh)? {
+                    return Err(f"unchanged shard {sh.shard_id} after swapping opcode {op} operands")
+                }
+            }
+            let _ = pool.extra_u32.set(a, x)
+            let _ = pool.extra_u32.set(b, y)
+            found = true
+            break
+        }
+        if !found { return Err(f"missing opcode {op}") }
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    check_swaps() catch err { println(err); return 1 }
+    return 0
+}
