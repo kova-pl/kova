@@ -36,7 +36,7 @@ fn main() {
 
 def exercise(exe, root, mode):
     source = root / "main.kova"
-    (root / "mod.kova").write_text('Mod { name: "compare" }\n', encoding="utf8")
+    (root / "mod.kova").write_text('Mod { name: "compare" }\n', encoding="utf8", newline="\n")
     env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KEEL_SOURCE_ROOT=str(ROOT),
                KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"),
                KOVA_CACHE_DIR=str(root / "cache"), KEEL_FRONTEND_CACHE="1",
@@ -96,14 +96,14 @@ import std.derive.{{Ord}}
 pub struct User {{ pub id: i64, pub label: i64 }}
 impl {trait} for User {{}}
 fn main() {{}}
-""", encoding="utf8")
+""", encoding="utf8", newline="\n")
         if mode == "query":
             rows = query()
             assert {"Hash", "Ord"} <= set(rows) and "PartialEq" not in rows
         else:
             assert not lint()
 
-    source.write_text(MIXED, encoding="utf8")
+    source.write_text(MIXED, encoding="utf8", newline="\n")
     if mode == "lint":
         warnings = lint()
         assert len(warnings) == 2 and all(not w["denied"] for w in warnings), warnings
@@ -114,15 +114,15 @@ fn main() {{}}
         before = dispatch()
         assert not lint("--preset=minimal")
         (root / "mod.kova").write_text(
-            'Mod { name: "compare", lint: { allow: ["W1214"] } }\n', encoding="utf8")
+            'Mod { name: "compare", lint: { allow: ["W1214"] } }\n', encoding="utf8", newline="\n")
         assert not lint()
         assert dispatch() == before
-        (root / "mod.kova").write_text('Mod { name: "compare" }\n', encoding="utf8")
+        (root / "mod.kova").write_text('Mod { name: "compare" }\n', encoding="utf8", newline="\n")
         assert len(lint()) == 2
-        source.write_text(DERIVED, encoding="utf8")
+        source.write_text(DERIVED, encoding="utf8", newline="\n")
         assert not lint()
         invoke("run", source, "--opt=0")
-        source.write_text(MIXED.replace("@derive(Hash", "@derive(PartialEq, Hash"), encoding="utf8")
+        source.write_text(MIXED.replace("@derive(Hash", "@derive(PartialEq, Hash"), encoding="utf8", newline="\n")
         invoke("check", source, error="E0721")
 
         # A cycle leaves the comparison collector without entry HIR.
@@ -133,7 +133,7 @@ import compare.{dep}.{{from_{dep}}}
 @derive(Hash)
 pub struct Key {{ pub id: i64 }}
 pub fn from_{pkg}() -> i64 {{ return from_{dep}() }}
-""", encoding="utf8")
+""", encoding="utf8", newline="\n")
         cycle = root / "x/x.kova"
         invoke("check", cycle, error="E0152")
         report = json.loads(invoke("lint", cycle, "--format=json", "--preset=minimal"))
@@ -172,19 +172,19 @@ pub fn from_{pkg}() -> i64 {{ return from_{dep}() }}
         mixed = compare_builds("manual", trace)
         assert set(mixed) == {"PartialEq", "Eq", "PartialOrd", "Hash", "Ord"}
         assert mixed["PartialEq"]["origin"] == "manual" and mixed == query()
-        source.write_text(DERIVED, encoding="utf8")
+        source.write_text(DERIVED, encoding="utf8", newline="\n")
         derived = compare_builds("derived", [])
         assert {"PartialEq", "Hash", "Ord"} <= set(derived)
         assert all(row["origin"] == "derived" for row in derived.values())
         assert derived == query()
         for ty in ("i64", "i32"):
-            source.write_text(GENERIC.replace("TYPE", ty), encoding="utf8")
+            source.write_text(GENERIC.replace("TYPE", ty), encoding="utf8", newline="\n")
             current = compare_builds(ty, ["equal" if ty == "i32" else "different"])
             assert current == query()
             assert current["PartialEq"]["observed_types"].count("main.User[" + ty + "]") == 1
             if ty == "i32":
                 assert "main.User[i64]" not in current["PartialEq"]["observed_types"]
-        source.write_text(MIXED, encoding="utf8")
+        source.write_text(MIXED, encoding="utf8", newline="\n")
         assert compiled("cache", repeat=True) == trace
         assert query() == mixed
 
