@@ -185,7 +185,7 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
     def configure(self, app: Path, pin: dict, **changes) -> None:
         values = {**pin, **changes}
         fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in values.items())
-        (app / "kova.toml").write_text('[checks.rules]\n"vendor.audit" = { ' + fields + ' }\n',
+        (app / "kova.toml").write_text('[checks.rules] # consumer grants\n"vendor.audit" = { ' + fields + ' }\n',
                                        encoding="utf-8")
 
     def check(self, app: Path, status: str, text: str | None = None,
