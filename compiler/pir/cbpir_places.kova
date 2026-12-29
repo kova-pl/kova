@@ -296,28 +296,46 @@ fn cbpir_env_predicate(blob: DomainBytes, pod: CbpirPod, br: CbpirInst, test: Cb
     return Ok(lhs.op0)
 }
 
-// Match the reaching LET in the spawn staging block, including the address
-// passed to __spawn_native. A Result type or a generated name alone is not proof.
-fn cbpir_verify_spawn(blob: DomainBytes, pod: CbpirPod, id: u32, result: CbpirInst, env: u32) -> Result[void, String] {
+// The exemption is keyed by instruction ID. Require one statement occurrence
+// so a second block cannot reuse the proof from the spawn staging block.
+fn cbpir_spawn_binding(blob: DomainBytes, pod: CbpirPod, id: u32, result: u32) -> Result[CbpirInst, String] {
+    let mut binding = CBPIR_NONE
     for b in 0..builtin.to[i64](pod.blocks_len) {
         let block = cbpir_read_block(blob, pod.blocks_start + builtin.lossy_to[u32](b))?
-        if block.insts_len < 2 || block.tail_inst != result.result_id { continue }
-        let last = block.insts_start + block.insts_len - 1
-        if cbpir_read_extra_u32(blob, last)? != id { continue }
-        let bind = cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, last - 1)?)?
-        if bind.opcode != CBPIR_OP_LET || bind.op0 != result.op0 || bind.op2 != result.type_id { break }
-        let call = cbpir_drop_inst(blob, pod, bind.op1)?
-        if call.opcode != CBPIR_OP_CALL_RESOLVED || call.op1 != 5 || call.type_id != result.type_id { break }
-        let addr = cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, call.op0 + 2)?)?
-        if addr.opcode != CBPIR_OP_CAST || addr.op0 != env { break }
-        let callee = cbpir_read_func(blob, call.op2)?
-        let link = cbpir_read_sym_str(blob, callee.link_sym)?
-        if link == "kova_fn_std_task__TaskMgr.__spawn_native" ||
-           link == "kova_fn_std_task__TaskScope.__spawn_native" ||
-           link == "kova_fn_std_task__LimitMgr.__spawn_native" { return Ok(void) }
-        break
+        if block.tail_inst == id { return Err("cbpir_verify: spawn branch used as block tail") }
+        for k in 0..builtin.to[i64](block.insts_len) {
+            let at = block.insts_start + builtin.lossy_to[u32](k)
+            if cbpir_read_extra_u32(blob, at)? != id { continue }
+            if binding != CBPIR_NONE || k == 0 || k + 1 != builtin.to[i64](block.insts_len) ||
+               block.tail_inst != result {
+                return Err("cbpir_verify: ambiguous spawn cleanup binding")
+            }
+            binding = cbpir_read_extra_u32(blob, at - 1)?
+            if binding >= pod.insts_len { return Err("cbpir_verify: invalid spawn binding") }
+        }
     }
-    return Err("cbpir_verify: unproven spawn cleanup")
+    return cbpir_drop_inst(blob, pod, binding)
+}
+
+fn cbpir_verify_spawn(blob: DomainBytes, pod: CbpirPod, id: u32, result: CbpirInst, env: u32) -> Result[void, String] {
+    let bind = cbpir_spawn_binding(blob, pod, id, result.result_id)?
+    if bind.opcode != CBPIR_OP_LET || bind.op0 != result.op0 || bind.op2 != result.type_id {
+        return Err("cbpir_verify: mismatched spawn result binding")
+    }
+    let call = cbpir_drop_inst(blob, pod, bind.op1)?
+    if call.opcode != CBPIR_OP_CALL_RESOLVED || call.op1 != 5 || call.type_id != result.type_id {
+        return Err("cbpir_verify: invalid spawn call")
+    }
+    let addr = cbpir_drop_inst(blob, pod, cbpir_read_extra_u32(blob, call.op0 + 2)?)?
+    if addr.opcode != CBPIR_OP_CAST || addr.op0 != env { return Err("cbpir_verify: mismatched spawn environment") }
+    let callee = cbpir_read_func(blob, call.op2)?
+    let link = cbpir_read_sym_str(blob, callee.link_sym)?
+    if link != "kova_fn_std_task__TaskMgr.__spawn_native" &&
+       link != "kova_fn_std_task__TaskScope.__spawn_native" &&
+       link != "kova_fn_std_task__LimitMgr.__spawn_native" {
+        return Err("cbpir_verify: unproven spawn cleanup")
+    }
+    return Ok(void)
 }
 
 // Return the value whose lifetime the branch ends. Only verified environment

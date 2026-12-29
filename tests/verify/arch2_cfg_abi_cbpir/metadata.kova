@@ -6,6 +6,8 @@ import stage1.pir.cbpir_format.{
     CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CBPIR_OP_IF_EXPR, CBPIR_OP_COPY, CBPIR_OP_NOT,
     CBPIR_NONE, CBPIR_TY_BOOL, CBPIR_TY_RES, CBPIR_OP_EXTRACT, CBPIR_OP_VAR, CBPIR_BIND_GUARD, CBPIR_BIND_MOVE,
     CBPIR_BLKF_ENTRY, CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_NOP, CBPIR_IF_AUX_A,
+    CBPIR_TY_VOID, CBPIR_TY_U64, CBPIR_TY_PTR_MUT, CBPIR_TY_FNPTR, CBPIR_TYF_C_ABI, CBPIR_CONST_INT,
+    CBPIR_OP_CAST, CBPIR_OP_NE, CBPIR_OP_INVOKE, CBPIR_IF_DYN_SYNC, CBPIR_FN_EXTERN,
     CbpirCleanupBinding, CbpirInternPool, CbpirInst, CbpirType, CbpirFuncDecl,
     CbpirPod, CbpirBlock, cbpir_emit_cleanup, cbpir_cleanup_lookup
 }
@@ -81,10 +83,14 @@ fn test_metadata() -> Result[void, String] {
 }
 
 fn emit(pool: CbpirInternPool, op: u16, a: u32, b: u32) -> u32 {
+    return emit_inst(pool, op, 0, 0, a, b, 0)
+}
+
+fn emit_inst(pool: CbpirInternPool, op: u16, flags: u16, ty: u32, a: u32, b: u32, c: u32) -> u32 {
     let id = builtin.lossy_to[u32](pool.insts.len())
-    let result = if op == CBPIR_OP_LET || op == CBPIR_OP_SET { CBPIR_NONE } else { id }
+    let result = if op == CBPIR_OP_LET || op == CBPIR_OP_SET || op == CBPIR_OP_BRANCH { CBPIR_NONE } else { id }
     pool.insts.push(CbpirInst {
-        opcode: op, flags: 0, result_id: result, type_id: 0, op0: a, op1: b, op2: 0,
+        opcode: op, flags: flags, result_id: result, type_id: ty, op0: a, op1: b, op2: c,
         span_id: CBPIR_NONE, scope_id: CBPIR_NONE
     })
     return id
@@ -367,6 +373,98 @@ fn check_double_drop(guard_kind: Guard) -> Result[void, String] {
     pool.extra_u32.index_set(builtin.to[i64](handle) + 1, 2)
     verify_rows(pool, name, false)?
     return Ok(void)
+}
+
+fn spawn_type(pool: CbpirInternPool, name: String, kind: u8, first: u32) -> Result[u32, String] {
+    return pool.intern_type(name, CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 8, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: first, second: if kind == CBPIR_TY_RES { first } else { CBPIR_NONE },
+        extra_start: 0, extra_len: 0
+    })
+}
+
+fn spawn_block(pool: CbpirInternPool, first: u32, count: u32, tail: u32) -> void {
+    pool.blocks.push(CbpirBlock {
+        insts_start: first, insts_len: count, tail_inst: tail, cleanups_start: 0,
+        cleanups_len: 0, flags: if pool.blocks.len() == 0 { CBPIR_BLKF_ENTRY } else { 0 }
+    })
+}
+
+@test("only the native spawn binding can guard its environment destructor")
+fn test_spawn_cleanup() -> Result[void, String] {
+    let mut pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let name = pool.intern_sym("spawn_test")?
+    let result_sym = pool.intern_sym("outcome")?
+    let native = pool.intern_sym("kova_fn_std_task__TaskMgr.__spawn_native")?
+    let flag = bool_type(pool)?
+    let unit = spawn_type(pool, "void", CBPIR_TY_VOID, CBPIR_NONE)?
+    let word = spawn_type(pool, "u64", CBPIR_TY_U64, CBPIR_NONE)?
+    let ptr = spawn_type(pool, "*mut u64", CBPIR_TY_PTR_MUT, word)?
+    let erased = spawn_type(pool, "*mut void", CBPIR_TY_PTR_MUT, unit)?
+    let result_ty = spawn_type(pool, "Result[bool, bool]", CBPIR_TY_RES, flag)?
+    let param = pool.push_extra(erased)?
+    let sig = pool.intern_type("drop", CbpirType {
+        kind: CBPIR_TY_FNPTR, flags: CBPIR_TYF_C_ABI, tag_bits: 0, align: 8, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: unit, second: CBPIR_NONE, extra_start: param, extra_len: 1
+    })?
+
+    // Block 0 selects the spawn staging block (1) or an ordinary Result binding (2).
+    let choice = emit(pool, CBPIR_OP_VAR, pool.intern_sym("choice")?, 0)
+    let split = emit_inst(pool, CBPIR_OP_BRANCH, 0, unit, choice, 1, 2)
+    spawn_block(pool, pool.push_extra(split)?, 1, CBPIR_NONE)
+    let env = emit_inst(pool, CBPIR_OP_VAR, 0, ptr, pool.intern_sym("env")?, 0, 0)
+    let addr = emit_inst(pool, CBPIR_OP_CAST, 0, word, env, 0, 0)
+    let zero = emit_inst(pool, CBPIR_OP_CONST, 0, word, pool.intern_const_scalar(0, CBPIR_CONST_INT, word)?, 0, 0)
+    let args = pool.push_extra(zero)?
+    let _ = pool.push_extra(zero)?
+    let _ = pool.push_extra(addr)?
+    let _ = pool.push_extra(zero)?
+    let _ = pool.push_extra(zero)?
+    let call = emit_inst(pool, CBPIR_OP_CALL_RESOLVED, 0, result_ty, args, 5, 1)
+    let bind = emit_inst(pool, CBPIR_OP_LET, 0, unit, result_sym, call, result_ty)
+    let result = emit_inst(pool, CBPIR_OP_VAR, 0, result_ty, result_sym, 0, 0)
+    let ok = emit(pool, CBPIR_OP_EXTRACT, result, 0)
+    let failed = emit(pool, CBPIR_OP_NOT, ok, 0)
+    let drop = emit_inst(pool, CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, unit, failed, 3, CBPIR_NONE)
+    let start = pool.push_extra(bind)?
+    let _ = pool.push_extra(drop)?
+    spawn_block(pool, start, 2, result)
+    let other = emit_inst(pool, CBPIR_OP_VAR, 0, result_ty, pool.intern_sym("ordinary")?, 0, 0)
+    let rebind = emit_inst(pool, CBPIR_OP_LET, 0, unit, result_sym, other, result_ty)
+    let alt = pool.push_extra(rebind)?
+    let _ = pool.push_extra(drop)?
+    spawn_block(pool, alt, 1, result)
+
+    // Blocks 3-5 mirror h2c_drop_env_ptr, using the same pointer and header.
+    let present = emit(pool, CBPIR_OP_NE, addr, zero)
+    let header = emit_inst(pool, CBPIR_OP_DEREF, 0, word, env, 0, 0)
+    let live = emit(pool, CBPIR_OP_NE, header, zero)
+    let check = emit_inst(pool, CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, unit, present, 4, CBPIR_NONE)
+    let invoke = emit_inst(pool, CBPIR_OP_BRANCH, CBPIR_IF_AUX_A, unit, live, 5, CBPIR_NONE)
+    let target = emit_inst(pool, CBPIR_OP_CAST, 0, sig, header, 0, 0)
+    let dtor = emit_inst(pool, CBPIR_OP_INVOKE, CBPIR_IF_DYN_SYNC, unit, pool.push_extra(env)?, 1, target)
+    spawn_block(pool, pool.push_extra(check)?, 1, CBPIR_NONE)
+    spawn_block(pool, pool.push_extra(invoke)?, 1, CBPIR_NONE)
+    spawn_block(pool, pool.push_extra(dtor)?, 1, CBPIR_NONE)
+    let rows = DomainVec[CbpirCleanupBinding].new()
+    defer rows.drop()
+    finish(pool, name, unit, cbpir_emit_cleanup(pool, rows)?)
+    let mut pod = pool.pods.index_get(0)
+    pod.blocks_len = 6
+    pool.pods.index_set(0, pod)
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: native, link_sym: native, export_sym: CBPIR_NONE, ret_type: result_ty,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN, pod_index: CBPIR_NONE, effect_mask: 0
+    })
+    verify_rows(pool, name, true)?
+
+    // The same branch after a different LET cannot borrow block 1's proof.
+    let mut shared = pool.blocks.index_get(2)
+    shared.insts_len = 2
+    pool.blocks.index_set(2, shared)
+    return verify_rows(pool, name, false)
 }
 
 @test("a mutable call in another initializer can redirect the pointer")
