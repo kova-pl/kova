@@ -30,10 +30,10 @@ pub fn marker() -> i64 { return 0 }
 @no_io
 pub fn audit(ctx: AnalysisCtx) -> void {
     let items = ctx.items_with_attr("*")
-    if items.len() > 0 {
+    if !items.is_empty() {
         let mut notes = Vec[String].new()
         notes.push("consumer audit")
-        ctx.report_error(items.index_get(0).span, "E0298", "FINDING", notes)
+        ctx.report_error(items[0].span, "E0298", "FINDING", notes)
     }
 }
 """
@@ -319,7 +319,7 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         delegated, delegated_pin = self.workspace(
             "helper",
             helper=True,
-            rule=RULE.replace("items.len() > 0", "items.len() >= decide()"),
+            rule=RULE.replace("!items.is_empty()", "items.len() >= decide()"),
         )
         self.configure(delegated, delegated_pin)
         self.check(delegated, "SANDBOX_VIOLATION", "unsupported imported checker helper", code=1)
