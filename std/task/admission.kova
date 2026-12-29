@@ -2,7 +2,7 @@ package std.task
 
 import rt.atomic.{atomic_fetch_add_u64}
 import std.sync.permit_pool.{PermitErr, PermitLease, PermitPool}
-import std.mem.{__alloc_state, __free_state}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.internal.rt.{keel_monotonic_now_ns}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_publish, keel_sync_resource_unlock}
 
@@ -70,7 +70,34 @@ const PROVIDER_LIVE: i64 = 1
 struct ProviderSlot {
     state: i64,
     generation: u64,
-    provider: Option[dyn ProgressProvider],
+    provider: Option[ProviderCell],
+}
+
+// Box the concrete value only after switching away from the caller's
+// ambient arena. The last reference owns destruction of the entire box.
+struct ProviderCell {
+    refs: i64,
+    arena: ArenaMgr,
+    source: dyn ProgressProvider,
+}
+
+fn provider_new[P: ProgressProvider + Send + Sync](provider: P) -> Option[ProviderCell] {
+    let Some(arena) = ArenaMgr.try_unbounded() else { return None }
+    let refs = __alloc_state(8)
+    if refs == 0 { arena.destroy(); return None }
+    unsafe { ptr_store[u64](refs, 0, 1) }
+    with (mem: arena) {
+        let source: dyn ProgressProvider = provider
+        return Some(ProviderCell { refs: refs, arena: arena, source: source })
+    }
+}
+
+@no_suspend
+fn provider_release(cell: ProviderCell) {
+    if atomic_fetch_add_u64(builtin.lossy_to[usize](cell.refs), 18446744073709551615) == 1 {
+        cell.arena.destroy()
+        __free_state(cell.refs)
+    }
 }
 
 struct AdmissionState {
@@ -119,13 +146,16 @@ impl ProviderRegistration {
     fn release_slot(self) -> void {
         if self.providers == 0 || self.state == 0 { return }
         let gate = admission_lock(self.state)
-        let mut slot = unsafe { ptr_load[ProviderSlot](self.providers, self.slot) }
+        let mut slot = admission_provider_read(self.providers, self.slot)
+        let mut detached: Option[ProviderCell] = None
         if slot.state == PROVIDER_LIVE && slot.generation == self.generation {
             slot.state = PROVIDER_EMPTY
+            detached = slot.provider
             slot.provider = None
-            unsafe { ptr_store[ProviderSlot](self.providers, self.slot, slot) }
+            admission_provider_write(self.providers, self.slot, slot)
         }
         unsafe { keel_sync_resource_publish(gate, builtin.lossy_to[usize](self.state), 0) }
+        if let Some(cell) = detached { provider_release(cell) }
     }
 }
 
@@ -191,33 +221,18 @@ fn admission_limit(state: AdmissionState) -> i64 {
     return builtin.lossy_to[i64](state.current_limit)
 }
 
-fn admission_provider_pressure_locked(providers: usize) -> DomainPressure {
-    let mut scanned: i64 = 0
-    let mut total: DomainPressure = DomainPressure {
-        pending_reclaim: 0, soft_limit: 0, hard_limit: 0, progress_seq: 0,
-    }
-    if providers == 0 { return total }
-    while scanned < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
-        let slot = admission_provider_read(providers, scanned)
-        if slot.state == PROVIDER_LIVE {
-            if let Some(provider) = slot.provider {
-                let sample = provider.sample_pressure()
-                total.pending_reclaim += sample.pending_reclaim
-                if sample.soft_limit > total.soft_limit { total.soft_limit = sample.soft_limit }
-                if sample.hard_limit > total.hard_limit { total.hard_limit = sample.hard_limit }
-                if sample.progress_seq > total.progress_seq { total.progress_seq = sample.progress_seq }
-            }
+fn admission_provider_pressure_locked(providers: usize) -> i64 {
+    if providers == 0 { return 0 }
+    let mut total: i64 = 0
+    let mut index: i64 = 0
+    while index < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
+        let slot = admission_provider_read(providers, index)
+        if let Some(cell) = slot.provider {
+            total += cell.source.sample_pressure().pending_reclaim
         }
-        scanned += 1
+        index += 1
     }
     return total
-}
-
-fn admission_provider_pressure(address: i64) -> DomainPressure {
-    let gate = admission_lock(address)
-    let pressure = admission_provider_pressure_locked(admission_state(address).providers)
-    unsafe { keel_sync_resource_unlock(gate) }
-    return pressure
 }
 
 fn admission_record_release(address: i64, started: i64, permits: i64) -> void {
@@ -323,9 +338,9 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
         unsafe { keel_sync_resource_unlock(gate) }
         return Err(AdmitErr.Overloaded)
     }
-    if pressure.pending_reclaim > 0
+    if pressure > 0
         && state.policy.max_reclaim_backlog > 0
-        && pressure.pending_reclaim >= state.policy.max_reclaim_backlog {
+        && pressure >= state.policy.max_reclaim_backlog {
         state.rejected += 1
         admission_store(state_addr, state)
         unsafe { keel_sync_resource_unlock(gate) }
@@ -369,7 +384,7 @@ fn admission_snapshot(state_addr: i64) -> AdmissionSnapshot {
         max_inflight: admission_limit(projection),
         inflight: projection.inflight,
         queue_depth: 0,
-        reclaim_backlog: pressure.pending_reclaim,
+        reclaim_backlog: pressure,
         rejected: projection.rejected,
         admitted: projection.admitted,
         progress_seq: projection.progress_seq,
@@ -478,7 +493,9 @@ impl AdmissionMgr {
         return admission_try_acquire_n(self.pool, self.state, requested)
     }
 
-    pub fn register_provider(mut self, provider: dyn ProgressProvider) -> Option[ProviderRegistration] {
+    /// Copies a concrete provider into independent storage. Any resources
+    /// referenced by the provider must themselves be owned or long-lived.
+    pub fn register_provider[P: ProgressProvider + Send + Sync](self, provider: P) -> Option[ProviderRegistration] {
         if self.state == 0 { return None }
         let gate = admission_lock(self.state)
         let mut state = admission_state(self.state)
@@ -517,10 +534,15 @@ impl AdmissionMgr {
             unsafe { keel_sync_resource_unlock(gate) }
             return None
         }
+        let Some(cell) = provider_new[P](provider) else {
+            admission_store(self.state, state)
+            unsafe { keel_sync_resource_unlock(gate) }
+            return None
+        }
         let generation = state.provider_next_generation
         state.provider_next_generation += 1
         admission_provider_write(state.providers, found, ProviderSlot {
-            state: PROVIDER_LIVE, generation: generation, provider: Some(provider),
+            state: PROVIDER_LIVE, generation: generation, provider: Some(cell),
         })
         admission_store(self.state, state)
         unsafe { keel_sync_resource_unlock(gate) }
