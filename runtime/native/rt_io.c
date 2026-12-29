@@ -278,11 +278,13 @@ static bool linear_uring_flush(linear_uring_t* ring, kova_pal_io_cqe* failure) {
          * never a later cancel or a request outside this enter. With no
          * SQPOLL and the gate held we can compact the unconsumed suffix
          * in place. Keep the identity sq_array mapping across wraparound. */
-        uint64_t id = ring->sqes[head & ring->sq_mask].user_data;
+        const struct io_uring_sqe* first = &ring->sqes[head & ring->sq_mask];
+        bool cancel = first->opcode == IORING_OP_ASYNC_CANCEL;
+        uint64_t id = cancel ? first->addr : first->user_data;
         for (unsigned i = head; i + 1 != tail; ++i)
             ring->sqes[i & ring->sq_mask] = ring->sqes[(i + 1) & ring->sq_mask];
         atomic_store_explicit(ring->sq_tail, tail - 1, memory_order_release);
-        *failure = (kova_pal_io_cqe){id, 0, 0, linear_io_errno(error)};
+        *failure = (kova_pal_io_cqe){id, 0, 0, linear_io_errno(error), cancel};
         return false;
     }
     return true;
@@ -337,7 +339,7 @@ bool kova_pal_uring_pop(void* handle, kova_pal_io_cqe* out) {
     struct io_uring_cqe cqe = ring->cqes[head & ring->cq_mask];
     atomic_store_explicit(ring->cq_head, head + 1, memory_order_release);
     *out = (kova_pal_io_cqe){cqe.user_data, 0, cqe.res < 0 ? 0 : (size_t)cqe.res,
-                            cqe.res < 0 ? linear_io_errno(-cqe.res) : KEEL_IO_OK};
+                            cqe.res < 0 ? linear_io_errno(-cqe.res) : KEEL_IO_OK, false};
     return true;
 }
 
@@ -468,7 +470,7 @@ int32_t kova_pal_linear_wait(void* handle, kova_pal_io_cqe* cqe, bool retry) {
                 error = GetLastError();
         }
         cqe[n++] = (kova_pal_io_cqe){entries[i].lpCompletionKey, (uintptr_t)op,
-                                     entries[i].dwNumberOfBytesTransferred, linear_win_error(error)};
+                                     entries[i].dwNumberOfBytesTransferred, linear_win_error(error), false};
     }
     return n;
 }
@@ -569,7 +571,7 @@ int32_t kova_pal_linear_wait(void* handle, kova_pal_io_cqe* cqes, bool retry) {
         if (events[i].filter != EVFILT_AIO) continue;
         int64_t count = (int64_t)events[i].ext[1];
         cqes[n++] = (kova_pal_io_cqe){events[i].udata, 0, count < 0 ? 0 : (size_t)count,
-                                    linear_io_errno((int)events[i].ext[0])};
+                                    linear_io_errno((int)events[i].ext[0]), false};
     }
 #else
     (void)cqes;

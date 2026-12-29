@@ -65,14 +65,33 @@ int main(void) {
         assert(kova_pal_file_submit(&backend, &file, 0, 0, 0, 100 + i, false) == 0);
     assert(kova_pal_file_cancel(&backend, &file, 131));
     assert(wakes == 2);
-    assert(kova_pal_uring_pop(&backend, &result) && result.id == 104);
+    assert(kova_pal_uring_pop(&backend, &result) && result.id == 104 && !result.retry_cancel);
     assert(result.error == KEEL_IO_CLOSED && tail - head == 28);
     for (unsigned i = 0; i < 27; ++i)
         assert(entries[(head + i) & 31].user_data == 105 + i);
     assert(entries[(tail - 1) & 31].addr == 131);
     assert(linear_uring_flush(&backend.ring, &result) && head == tail);
+
+    // A failed enter is neither an acknowledgment nor the original completion.
+    // Preserve the target even when compaction overwrites its SQE.
     fail_call = calls + 1;
     assert(kova_pal_file_cancel(&backend, &file, 105));
-    assert(kova_pal_uring_pop(&backend, &result) && result.id == 0);
-    assert(result.error == KEEL_IO_CLOSED && head == tail);
+    assert(kova_pal_file_cancel(&backend, &file, 106));
+    assert(kova_pal_uring_pop(&backend, &result) && result.retry_cancel && result.id == 105);
+    assert(result.error == KEEL_IO_CLOSED && tail - head == 1);
+    assert(entries[head & 31].addr == 106);
+    assert(kova_pal_file_cancel(&backend, &file, result.id));
+    assert(entries[(tail - 1) & 31].addr == 105);
+    assert(linear_uring_flush(&backend.ring, &result) && head == tail);
+
+    // Real CQEs must clear the retry tag even when the cancel itself failed.
+    _Atomic unsigned cq_head = 0, cq_tail = 2;
+    struct io_uring_cqe cqes[2] = {{.res = -ENOENT}, {.user_data = 105, .res = 7}};
+    backend.ring.cq_head = &cq_head;
+    backend.ring.cq_tail = &cq_tail;
+    backend.ring.cq_mask = 1;
+    backend.ring.cqes = cqes;
+    assert(kova_pal_uring_pop(&backend, &result) && !result.retry_cancel && result.id == 0);
+    assert(kova_pal_uring_pop(&backend, &result) && !result.retry_cancel && result.id == 105);
+    assert(result.transferred == 7 && !kova_pal_uring_pop(&backend, &result));
 }
