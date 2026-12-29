@@ -429,21 +429,26 @@ def apply_seed_key_adapters(destination):
         rewrite_seed_key_adapters(destination / name)
 
 
-def rewrite_seed_0_5_0_probe_equality(destination):
+def rewrite_seed_0_5_0_equality(destination):
     # The 0.5.0 seed type-checks PartialEq.eq but emits a pointer-valued
     # $unresolved_call for primitive keys in both generic probe methods.
     # Use the equality operator (also the body of their PartialEq impls)
     # inside the existing short circuit so hash misses never compare keys.
-    for name, call, comparison in (
-        ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key"),
-        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key"),
+    # The seed also emits a single link name for Bytes.eq([]u8) and
+    # PartialEq.eq(Bytes). Rename the slice overload and its staged callers.
+    for name, call, replacement, count in (
+        ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key", 1),
+        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key", 1),
+        ("std/bytes/bytes.kova", "fn eq(self, other: []u8)", "fn eq_slice(self, other: []u8)", 1),
+        ("std/fs/mem/mem.kova", ".name.eq(name.as_bytes())", ".name.eq_slice(name.as_bytes())", 1),
+        ("std/compress/lz4.kova", "out.eq(expected)", "out.eq_slice(expected)", 2),
     ):
         path = destination / name
         source = path.read_text(encoding="utf-8")
-        if source.count(call) != 1:
-            raise ValueError(f"expected one probe equality call in {name}")
+        if source.count(call) != count:
+            raise ValueError(f"expected {count} occurrences of {call} in {name}")
         with path.open("w", encoding="utf-8", newline="\n") as stream:
-            stream.write(source.replace(call, comparison))
+            stream.write(source.replace(call, replacement))
 
 
 def stage_seed_distribution(source, destination):
@@ -503,7 +508,7 @@ def main():
                 shutil.copy2(path, destination)
     if args.seed_0_5_0:
         stage_seed_distribution(args.source, args.destination)
-        rewrite_seed_0_5_0_probe_equality(args.destination)
+        rewrite_seed_0_5_0_equality(args.destination)
         return
     if args.portable_seed:
         # The compiler still relies on shared, handle-backed Vec/Bytes and map

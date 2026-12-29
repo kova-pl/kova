@@ -1,0 +1,57 @@
+package main
+
+import std.io.{eprintln}
+
+@unique
+struct Resource { value: f64, id: i64 }
+
+impl Drop for Resource {
+    fn drop(move self) {
+        // Signed zeros compare equal but distinguish the two owners.
+        let lhs = builtin.bitcast[i64](self.value) == 0
+        if self.id == 1 {
+            eprintln(if lhs { "event lhs first" } else { "event rhs first" })
+        } else {
+            eprintln(if lhs { "event lhs second" } else { "event rhs second" })
+        }
+    }
+}
+
+struct Wrapper { first: Resource, second: Resource }
+
+@no_suspend
+@inline(never)
+fn panic_rhs() -> Wrapper {
+    eprintln("event panic")
+    assert_msg(false, "rhs panic")
+    return Wrapper {
+        first: Resource { value: -1.0, id: 1 },
+        second: Resource { value: -1.0, id: 2 },
+    }
+}
+
+@test("moved wrapper assertion operands")
+fn check_wrapper() {
+    yield()
+    let mode = "pass"
+    let a = Wrapper {
+        first: Resource { value: 0.0, id: 1 },
+        second: Resource { value: 0.0, id: 2 },
+    }
+    if mode == "panic" || mode == "early" {
+        assert_eq(move a, if mode == "early" {
+            eprintln("event return")
+            return
+        } else {
+            panic_rhs()
+        })
+        return
+    }
+    let rhs = if mode == "fail" { -1.0 } else { builtin.bitcast[f64](9223372036854775808u64) }
+    let b = Wrapper {
+        first: Resource { value: rhs, id: 1 },
+        second: Resource { value: rhs, id: 2 },
+    }
+    assert_eq(move a, move b)
+    eprintln("event done")
+}

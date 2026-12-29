@@ -56,7 +56,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT,
     CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
     CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB,
-    CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
+    CBPIR_OP_TRY, CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP,
     CBPIR_PAT_DEFAULT, CBPIR_PAT_ERR, CBPIR_PAT_INT, CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK,
     CBPIR_PAT_SOME, CBPIR_PAT_VARIANT,
@@ -75,10 +75,50 @@ import stage1.pir.hir_to_cbpir_agg.{
     h2c_parse_int_u64, h2c_ptr_mut_void_ty, h2c_resolve_struct_field_idx, h2c_suspend_opcode,
     h2c_u32, h2c_update_op,
 }
-import stage1.pir.hir_to_cbpir_builtin.{h2c_is_unreachable_inst}
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, find_byte_offset, starts_with}
 
+
+pub fn h2c_is_unreachable_inst(ctx: H2cCtx, pb: PodBuilder, inst_id: u32) -> bool {
+    if inst_id == CBPIR_NONE || h2c_i64(inst_id) >= pb.insts.len() { return false }
+    let ins = pb.insts.index_get(h2c_i64(inst_id))
+    if ins.opcode == CBPIR_OP_UNREACHABLE { return true }
+    if ins.opcode == CBPIR_OP_WITH_EXPR {
+        let estart = h2c_i64(ins.op0)
+        let elen = h2c_i64(ins.op1)
+        let mut i: i64 = 0
+        while i + 1 < elen {
+            let tag = ctx.pool.extra_u32.index_get(estart + i)
+            let payload = ctx.pool.extra_u32.index_get(estart + i + 1)
+            if tag == CBPIR_XTAG_BLOCK && payload != CBPIR_NONE && h2c_i64(payload) < pb.blocks.len() {
+                let blk = pb.blocks.index_get(h2c_i64(payload))
+                if blk.tail_inst != CBPIR_NONE && h2c_is_unreachable_inst(ctx, pb, blk.tail_inst) {
+                    return true
+                }
+                let mut si: i64 = 0
+                while si < h2c_i64(blk.insts_len) {
+                    let sid = ctx.pool.extra_u32.index_get(h2c_i64(blk.insts_start) + si)
+                    if h2c_is_unreachable_inst(ctx, pb, sid) {
+                        return true
+                    }
+                    if sid != CBPIR_NONE && h2c_i64(sid) < pb.insts.len() {
+                        let sins = pb.insts.index_get(h2c_i64(sid))
+                        if sins.opcode == CBPIR_OP_EXPR_STMT && sins.op1 >= 2 {
+                            let xtag = ctx.pool.extra_u32.index_get(h2c_i64(sins.op0))
+                            let xval = ctx.pool.extra_u32.index_get(h2c_i64(sins.op0) + 1)
+                            if xtag == CBPIR_XTAG_VALUE && h2c_is_unreachable_inst(ctx, pb, xval) {
+                                return true
+                            }
+                        }
+                    }
+                    si += 1
+                }
+            }
+            i += 2
+        }
+    }
+    return false
+}
 
 pub fn h2c_block_mentions_ghost(hir: TypedHir, blk_id: u32, depth: i64) -> bool {
     if depth > 32 || blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() { return false }
@@ -1102,8 +1142,8 @@ fn h2c_adapt_sync_pair(mut ctx: H2cCtx, pb: PodBuilder, src: u32, ty: u32,
         let env_ptr = h2c_mut_arg_ptr_type(mut ctx, env_ty)?
         let params = h2c_u32(ctx.pool.fields.len())
         ctx.pool.fields.push(CbpirField { name_sym: env_sym, type_id: env_ptr, align: 0, flags: 0 })
-        let context = ctx.pool.intern_sym("$sl_ctx")?
-        ctx.pool.fields.push(CbpirField { name_sym: context, type_id: ptr, align: 0, flags: 0 })
+        let context_sym = ctx.pool.intern_sym("$sl_ctx")?
+        ctx.pool.fields.push(CbpirField { name_sym: context_sym, type_id: ptr, align: 0, flags: 0 })
         invoke = h2c_u32(ctx.pool.funcs.len())
         let body = PodBuilder.create(invoke)
         defer body.destroy()
