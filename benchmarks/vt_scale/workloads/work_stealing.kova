@@ -1,0 +1,49 @@
+import std.fmt.{fmt_i64}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{parse_i64}
+import std.time.{Deadline}
+
+extern "C" fn getenv(name: String) -> String
+
+// Public runtime ABI in kova/runtime/rt_stackless.h.
+@repr(.c)
+struct ExecutionStats {
+    started: i64, threads: i64, steals: i64,
+    fast: i64, yields: i64, stalls: i64,
+}
+extern "C" fn keel_execution_stats() -> ExecutionStats
+
+fn compute(i: i64) -> i64 {
+    let mut value = i
+    for _ in 0..512 { value = (value * 17 + 3) % 1000003 }
+    return value
+}
+
+fn main() -> i64 {
+    let count = parse_i64(unsafe { getenv("VT_N") }) ?? 0
+    let workers = parse_i64(unsafe { getenv("VT_WORKERS") }) ?? 0
+    if count <= 0 || workers <= 0 { return 1 }
+    let out = Channel[i64].new(count)
+    defer out.destroy()
+    let mgr = TaskMgr.isolated(workers, 0)
+    defer mgr.destroy()
+    let before = unsafe { keel_execution_stats() }
+    let start = monotonic_now_ns()
+    // Local fan-out gives thieves a single busy victim.
+    assert(mgr.spawn(move || {
+        for i in 0..count {
+            assert(mgr.spawn(move || { assert(out.send(compute(i + 1)).is_ok()) }).is_ok())
+        }
+    }).is_ok())
+    assert(mgr.join(Deadline.at_ns(start + 230000000000)))
+    let elapsed = monotonic_now_ns() - start
+    let after = unsafe { keel_execution_stats() }
+    let completed = mgr.completed() - 1
+    assert_eq(completed, count)
+    assert(after.started - before.started >= count)
+    let mut sum = 0
+    for _ in 0..completed { sum += out.recv() catch { return 2 } }
+    println("result " + fmt_i64(elapsed) + " " + fmt_i64(completed) + " " + fmt_i64(sum) + " " + fmt_i64(after.steals - before.steals))
+    return 0
+}
