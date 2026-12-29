@@ -1,0 +1,83 @@
+package fv_sequences
+
+// Deque.physical uses one subtraction and supports non-power-of-two
+// capacities. Include index == cap for the logical tail of a full ring.
+@requires(cap > 0 && head >= 0 && head < cap && index >= 0 && index <= cap)
+@ensures(result >= 0 && result < cap)
+@ensures(index < cap - head || result == index - (cap - head))
+@ensures(index >= cap - head || result == head + index)
+@ensures(index != cap || result == head)
+@pure
+@no_suspend
+pub fn physical(head: i64, index: i64, cap: i64) -> i64 {
+    let tail = cap - head
+    return if index < tail { head + index } else { index - tail }
+}
+
+// For power-of-two capacities, wrapping agrees with masking the sum.
+@requires(cap > 0 && (cap & (cap - 1)) == 0)
+@requires(head >= 0 && head < cap && length >= 0 && length < cap)
+@ensures(result >= 0 && result < cap && result == ((head + length) & (cap - 1)))
+pub fn power_two_tail(head: i64, length: i64, cap: i64) -> i64 {
+    return physical(head, length, cap)
+}
+
+// Inline RingBuf.append_reserved. The fixed array and sum must fit i64.
+@requires(cap > 0 && head >= 0 && head < cap && length >= 0 && length < cap)
+@requires(length <= 9223372036854775807 - head)
+@ensures(result >= 0 && result < cap)
+pub fn inline_tail(head: i64, length: i64, cap: i64) -> i64 {
+    return (head + length) % cap
+}
+
+pub struct Ring {
+    pub head: i64,
+    pub length: i64,
+    pub write: i64
+}
+
+// -1 denotes rejection, including the zero-capacity ring.
+@requires(cap >= 0 && length >= 0 && length <= cap)
+@requires(head >= 0 && (head < cap || (cap == 0 && head == 0)))
+@ensures(result.head == head && result.length >= 0 && result.length <= cap)
+@ensures(length < cap || (result.write == -1 && result.length == length))
+@ensures(length == cap || (result.write >= 0 && result.write < cap && result.length == length + 1))
+pub fn ring_push(head: i64, length: i64, cap: i64) -> Ring {
+    if length >= cap { return Ring { head: head, length: length, write: -1 } }
+    return Ring { head: head, length: length + 1, write: physical(head, length, cap) }
+}
+
+// Deque.pop_front canonicalizes the empty head. Otherwise the logical
+// tail must stay put even when either the head or the tail wraps.
+@requires(cap > 0 && head >= 0 && head < cap && length > 0 && length <= cap)
+@ensures(result.head >= 0 && result.head < cap && result.length >= 0 && result.length < cap)
+@ensures(result.length + 1 == length && (length != 1 || result.head == 0))
+@ensures(length == 1 || physical(result.head, result.length, cap) == physical(head, length, cap))
+pub fn ring_pop(head: i64, length: i64, cap: i64) -> Ring {
+    let next = if head + 1 == cap { 0 } else { head + 1 }
+    let start = if length == 1 { 0 } else { next }
+    return Ring { head: start, length: length - 1, write: -1 }
+}
+
+pub struct Vector {
+    pub heap: i64,
+    pub length: i64,
+    pub write: i64
+}
+
+// SmallVec.spilled is heap capacity != 0. Model successful reservation
+// at its minimum guaranteed size. Larger allocations have extra headroom.
+@requires(inline_cap >= 0 && heap >= 0 && length >= 0 && length < 9223372036854775807)
+@requires((heap == 0 && length <= inline_cap) || (heap > 0 && length <= heap))
+@ensures(result.length == length + 1 && result.write == length)
+@ensures((result.heap != 0) == (heap != 0 || length == inline_cap))
+@ensures(result.heap != 0 || (result.write < inline_cap && result.length <= inline_cap))
+@ensures(result.heap == 0 || (result.write < result.heap && result.length <= result.heap))
+@ensures(heap != 0 || length < inline_cap || result.heap >= 8)
+pub fn vector_push(inline_cap: i64, heap: i64, length: i64) -> Vector {
+    let capacity = if heap != 0 { heap } else { inline_cap }
+    let target = length + 1
+    let reserve = if target < 8 { 8 } else { target }
+    let next_heap = if target <= capacity { heap } else { reserve }
+    return Vector { heap: next_heap, length: target, write: length }
+}
