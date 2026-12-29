@@ -1,4 +1,4 @@
-"""Run with LLVM tools on PATH and KOVA_BIN pointing to the built compiler.
+"""Run with LLVM tools on PATH or installed via Homebrew and KOVA_BIN pointing to the built compiler.
 
 Use KOVA_THINLTO=1 KOVA_NO_CACHE=1 KOVA_CGU_COUNT=4 kova build --release
 for native ThinLTO. The frontend caches do not yet distinguish LTO modes.
@@ -7,6 +7,7 @@ for native ThinLTO. The frontend caches do not yet distinguish LTO modes.
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,11 @@ import unittest
 
 
 KOVA = Path(os.environ.get("KOVA_BIN", "build-perf3/kova")).resolve()
+
+
+def llvm_tool(name):
+    brew_bins = os.pathsep.join(("/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"))
+    return shutil.which(name) or shutil.which(name, path=brew_bins)
 
 
 def body(ir, name):
@@ -40,6 +46,8 @@ class Perf3(unittest.TestCase):
         return self.exe.read_text()
 
     def test_thin_lto(self):
+        ar = llvm_tool("llvm-ar") or "ar"
+        analyzer = llvm_tool("llvm-bcanalyzer") or "llvm-bcanalyzer"
         source = self.exe.with_suffix(".kova")
         source.write_text("fn f0(x: i64) -> i64 { return x }\n" + "".join(
             f"fn f{i}(x: i64) -> i64 {{ return f{i-1}(x) + 1 }}\n" for i in range(1, 65)
@@ -50,12 +58,14 @@ class Perf3(unittest.TestCase):
             subprocess.run([KOVA, "build", source, opt, "--backend=llvm", "--verify-llvm",
                             f"--keep-obj={archive}", "-o", self.exe], env=env, check=True, timeout=240)
             subprocess.run([self.exe], check=True, timeout=240)
-            members = subprocess.check_output(["llvm-ar", "t", archive], timeout=240).splitlines()
+            members = subprocess.check_output([ar, "t", archive], timeout=240).splitlines()
+            # macOS ar also lists the archive's symbol table.
+            members = [m for m in members if not m.startswith(b"__.SYMDEF")]
             self.assertGreaterEqual(len(members), 4)
             for member in members:
-                obj = subprocess.check_output(["llvm-ar", "p", archive, member], timeout=240)
+                obj = subprocess.check_output([ar, "p", archive, member], timeout=240)
                 if opt == "--release" and enabled == "1":
-                    dump = subprocess.check_output(["llvm-bcanalyzer", "-dump", "-"], input=obj, timeout=240)
+                    dump = subprocess.check_output([analyzer, "-dump", "-"], input=obj, timeout=240)
                     self.assertIn(b"<GLOBALVAL_SUMMARY_BLOCK ", dump)
                 else:
                     self.assertFalse(obj.startswith((b"BC\xc0\xde", b"\xde\xc0\x17\x0b")))
