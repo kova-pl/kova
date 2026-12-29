@@ -3,9 +3,9 @@
 import unittest
 
 if __package__:
-    from . import borrow
+    from . import borrow, borrow_probes, live
 else:
-    import borrow
+    import borrow, borrow_probes, live
 
 
 class OwnershipProofs(unittest.TestCase):
@@ -25,6 +25,20 @@ class OwnershipProofs(unittest.TestCase):
                 ops, place = witness
                 self.assertEqual(borrow.verdict(ops, **place), expected, witness)
                 print(mutation, [op.name for op in ops], place, expected)
+
+
+class OwnershipDifferential(unittest.TestCase):
+    def test_live_traces(self):
+        outcomes = set()
+        for name, ops, place, source in borrow_probes.probes():
+            with self.subTest(name=name):
+                predicted = borrow.verdict(ops, **place)
+                diagnostics = live.check(source)
+                errors = {d["code"] for d in diagnostics if d["severity"] == "error"}
+                self.assertEqual(errors, set() if predicted == "OK" else {predicted},
+                                 (source, diagnostics))
+                outcomes.add(predicted)
+        self.assertEqual(outcomes, {"OK", "E0203", "E0208", "E0712", "E0713", "E0912", "E0945"})
 
 
 if __name__ == "__main__":
