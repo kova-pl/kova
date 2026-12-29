@@ -1,0 +1,132 @@
+//! Migration edits use the same token coordinates as the checker. All byte
+//! intervals are half-open in the original UTF-8 source.
+package kova_stage1
+
+import driver_check
+import kova_syntax_arena
+import kova_syntax_decl.{parse_syntax_tokens}
+import runtime_abi
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains}
+
+pub struct FixSuggestion {
+    file: String,
+    line: i64,
+    col: i64,
+    start_byte: i64,
+    end_byte: i64,
+    code: String,
+    applicability: String,
+    message: String,
+    replacement: String
+}
+
+fn fix_edit(d: DriverCheckDiagnostic, start: i64, end: i64, text: String, automatic: bool) -> FixSuggestion {
+    return FixSuggestion {
+        file: d.file, line: d.line, col: d.col, start_byte: start, end_byte: end,
+        code: d.code, message: d.message, replacement: text,
+        applicability: if automatic { "MachineApplicable" } else { "MaybeIncorrect" }
+    }
+}
+
+// Keep a read-only scalar parameter's ABI. Local writes go to a shadow
+// binding at function entry, so they cannot write through to callers.
+fn fix_local(d: DriverCheckDiagnostic, ast: AstArena, t: SyntaxTokenStream, at: i64) -> Option[FixSuggestion] {
+    let name = t.texts.index_get(at)
+    for fn_node in ast.nodes {
+        if fn_node.kind != AST_FN_DECL { continue }
+        let header = syn_to_i64(fn_node.data1)
+        let body_id = ast.extra.index_get(header + 5)
+        if body_id == AST_NONE { continue }
+        let body = ast.node(body_id).span
+        let open = syn_to_i64(body.tok_start)
+        if open >= at || at >= syn_to_i64(body.tok_end) { continue }
+        // A local binding or closure can shadow a parameter of the same name.
+        for i in open..at {
+            if t.texts.index_get(i) == "let" && t.texts.index_get(i + 1) == name {
+                let start = t.offsets.index_get(i + 1)
+                return Some(fix_edit(d, start, start, "mut ", false))
+            }
+        }
+        let first = syn_to_i64(ast.extra.index_get(header + 2))
+        let count = syn_to_i64(ast.extra.index_get(header + 3))
+        for i in first..first + count {
+            let param = ast.node(ast.extra.index_get(i)).span
+            let pos = syn_to_i64(param.tok_start)
+            if t.texts.index_get(pos) != name || syn_to_i64(param.tok_end) != pos + 3 { continue }
+            let ty = t.texts.index_get(pos + 2)
+            let scalar = contains(" i8 i16 i32 i64 u8 u16 u32 u64 usize isize f32 f64 bool ", " " + ty + " ")
+            let start = t.offsets.index_get(open) + 1
+            return Some(fix_edit(d, start, start, " let mut " + name + " = " + name + ";", scalar))
+        }
+    }
+    return None
+}
+
+fn fix_rule(d: DriverCheckDiagnostic, ast: AstArena, t: SyntaxTokenStream) -> Option[FixSuggestion] {
+    for node in ast.nodes {
+        let at = syn_to_i64(node.span.tok_start)
+        let end = syn_to_i64(node.span.tok_end)
+        if at >= end || end > t.len() || t.lines.index_get(at) != d.line || t.cols.index_get(at) != d.col { continue }
+        let start = t.offsets.index_get(at)
+        let last = t.offsets.index_get(end - 1) + t.lengths.index_get(end - 1)
+        if d.code == "E0203" {
+            if node.kind == AST_STMT_ASSIGN && str_starts_with(d.message, "cannot assign to immutable") {
+                return fix_local(d, ast, t, at)
+            }
+            if node.kind == AST_EXPR_IDENT && contains(d.message, "requires a mutable place") && at > 0 {
+                let prev = t.texts.index_get(at - 1)
+                if prev == "(" || prev == "," {
+                    return Some(fix_edit(d, start, start, "mut ", true))
+                }
+            }
+        }
+        if d.code == "E0202" && contains(d.message, "is not lossless") {
+            // Replace only the conversion name. Keep comments, type spelling,
+            // nested arguments and evaluation order intact.
+            if node.kind == AST_EXPR_CALL {
+                let callee = ast.node(node.data0)
+                if callee.kind != AST_EXPR_INDEX { continue }
+                let name = syn_to_i64(ast.node(callee.data0).span.tok_end) - 1
+                if name >= at && name + 1 < end && t.texts.index_get(name) == "to" && t.texts.index_get(name + 1) == "[" {
+                    let pos = t.offsets.index_get(name)
+                    return Some(fix_edit(d, pos, pos + 2, "lossy_to", true))
+                }
+            }
+        }
+        if d.code == "E0713" && node.kind == AST_EXPR_INDEX &&
+           str_starts_with(d.message, "cannot move non-Copy element out of indexed container") {
+            return Some(fix_edit(d, last, last, ".clone()", true))
+        }
+    }
+    return None
+}
+
+pub fn fix_collect(outcome: DriverCheckOutcome, source: String, edits: DomainVec[FixSuggestion]) -> Result[void, String] {
+    let t = lex_syntax_source(source, outcome.target, 0)
+    defer t.destroy()
+    let ast = parse_syntax_tokens(t, 0, 0)
+    defer ast.destroy()
+    if !t.lex_diagnostics.is_empty() || !ast.diagnostics.is_empty() { return Ok(void) }
+    for d in outcome.diagnostics {
+        if d.file != outcome.target || d.severity != "error" { continue }
+        if let Some(edit) = fix_rule(d, ast, t) { edits.push(edit) }
+    }
+    edits.sort_by(|a: FixSuggestion, b: FixSuggestion| {
+        return a.start_byte < b.start_byte || (a.start_byte == b.start_byte && a.end_byte < b.end_byte)
+    })
+    let mut i = 1
+    while i < edits.len() {
+        let prev = edits.index_get(i - 1)
+        let next = edits.index_get(i)
+        if prev.start_byte == next.start_byte && prev.end_byte == next.end_byte && prev.replacement == next.replacement {
+            let _ = edits.remove(i)
+            continue
+        }
+        if next.start_byte < prev.end_byte || next.start_byte == prev.start_byte {
+            return Err("conflicting fixes in " + outcome.target)
+        }
+        i += 1
+    }
+    return Ok(void)
+}
