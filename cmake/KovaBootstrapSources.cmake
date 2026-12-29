@@ -156,10 +156,19 @@ if(NOT _keel_compiler_only AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     set(_keel_runtime_compiler "${_keel_stage1_dir}/kova-bootstrap${CMAKE_EXECUTABLE_SUFFIX}")
     set(_keel_bootstrap_link_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_bootstrap_libs.rsp")
 endif()
+option(KOVA_GENERATED_QUERY_FINGERPRINTS
+    "Generate query-sources/compiler/query_fingerprints.kova in the build tree and self-link against it" OFF)
 set(_keel_public_alias "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${_keel_public_alias}")
 set(_keel_public_copy_dep "${_keel_stage1_exe}")
 set(_keel_compiler_only_bridge_install "")
+if(KOVA_GENERATED_QUERY_FINGERPRINTS OR
+   ((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE) AND NOT _keel_compiler_only))
+    # Ninja reserves the root-level kova node for the phony target on Unix.
+    set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
+    set(_keel_public_exe "${_keel_public_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_keel_public_copy_dep "${_keel_public_exe}")
+endif()
 if(_keel_compiler_only)
     keel_find_prebuilt_shared_bridge_runtime(
         _keel_compiler_only_bridge_source ${_keel_prebuilt_backend_inputs})
@@ -184,15 +193,8 @@ if(_keel_compiler_only)
 elseif(KEEL_SHARED_LLVM_BRIDGE)
     keel_stage_shared_bridge(_keel_stage1_dll "${_keel_stage1_dir}")
 endif()
-if((KOVA_USE_EXACT_DEPFILE OR KOVA_COMPILER_OBS_LITE) AND NOT _keel_compiler_only)
-    # Ninja reserves the root-level kova node for the phony target on Unix.
-    # Give self-hosted edges a tracked compiler file in a separate directory.
-    set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
-    set(_keel_public_exe "${_keel_public_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
-    set(_keel_public_copy_dep "${_keel_public_exe}")
-    if(KEEL_SHARED_LLVM_BRIDGE)
-        keel_stage_shared_bridge(_keel_public_dll "${_keel_public_dir}")
-    endif()
+if(KEEL_SHARED_LLVM_BRIDGE AND NOT _keel_compiler_only AND _keel_public_dir)
+    keel_stage_shared_bridge(_keel_public_dll "${_keel_public_dir}")
 endif()
 
 function(keel_depfile_args depfile)
