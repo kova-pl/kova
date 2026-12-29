@@ -3,6 +3,19 @@ package std.collections
 
 import std.mem.buffer
 import std.collections.ring_core
+import std.contracts.{old}
+
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+@requires(length >= 0 && length <= cap)
+@ensures(result == (length < cap))
+@ensures(!result || length + 1 <= cap)
+@ensures(result || length == cap)
+fn deque_has_room(length: i64, cap: i64) -> bool {
+    return length < cap
+}
 
 @unique
 pub struct Deque[T] {
@@ -13,6 +26,41 @@ pub struct Deque[T] {
 }
 
 impl[T] Deque[T] {
+    // The logical projection refers to live slots only. It never reads
+    // uninitialized storage or copies a potentially unique T.
+    @ghost
+    @spec
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn len_spec(self) -> i64 { return self.count }
+
+    @ghost
+    @spec
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cap_spec(self) -> i64 { return self.cap }
+
+    @ghost
+    @spec
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn inv_spec(self) -> bool {
+        return ring_core.inv_spec(self.head, self.count, self.cap)
+    }
+
+    @ghost
+    @spec
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn at_spec(self, index: i64) -> i64 {
+        if index < 0 || index >= self.count { return -1 }
+        return ring_core.at_spec(self.head, index, self.cap)
+    }
+
     @no_alloc
     pub fn new() -> Deque[T] {
         return Deque[T] { data: 0, cap: 0, head: 0, count: 0 }
@@ -27,11 +75,13 @@ impl[T] Deque[T] {
 
     @no_alloc
     @no_suspend
+    @ensures(result == self.len_spec())
     pub fn len(self) -> i64 { return self.count }
     @no_suspend
     pub fn is_empty(self) -> bool { return self.count == 0 }
     @no_alloc
     @no_suspend
+    @ensures(result == self.cap_spec())
     pub fn capacity(self) -> i64 { return self.cap }
 
     @no_alloc
@@ -109,9 +159,14 @@ impl[T] Deque[T] {
     /// COL-08 `push_back_reserved`: zero growth (`max_allocs: 0`), returns unconsumed `value` when full.
     @no_alloc
     @no_suspend
+    @requires(self.inv_spec())
+    @ensures(self.inv_spec() && self.cap_spec() == old(self.cap))
+    @ensures(self.len_spec() == old(self.count) + (if result.is_ok() { 1 } else { 0 }))
+    @ensures(result.is_ok() == (old(self.count) < old(self.cap)))
+    @ensures(self.head == old(self.head))
     pub fn push_back_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
         let length = self.len()
-        if length >= self.capacity() {
+        if !deque_has_room(length, self.capacity()) {
             return Err(CapacityRejected[T] {
                 kind: CollectionErrorKind.CapacityExceeded,
                 value: move value,
@@ -140,7 +195,7 @@ impl[T] Deque[T] {
     pub fn push_front_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
         let length = self.len()
         let capacity = self.capacity()
-        if length >= capacity {
+        if !deque_has_room(length, capacity) {
             return Err(CapacityRejected[T] {
                 kind: CollectionErrorKind.CapacityExceeded,
                 value: move value,
@@ -154,6 +209,10 @@ impl[T] Deque[T] {
         return Ok(void)
     }
 
+    @requires(self.inv_spec())
+    @ensures(self.inv_spec() && self.cap_spec() == old(self.cap))
+    @ensures(self.len_spec() == old(self.count) - (if result.is_some() { 1 } else { 0 }))
+    @ensures(result.is_some() == (old(self.count) > 0))
     pub fn pop_front(mut self) -> Option[T] {
         let length = self.len()
         if length == 0 {
@@ -162,12 +221,8 @@ impl[T] Deque[T] {
         let value = self.read(0)
         let capacity = self.capacity()
         let head = self.head
-        let next_head = ring_core.advance(head, capacity)
-        self.head = next_head
+        self.head = ring_core.popped_head(head, length, capacity)
         self.count = ring_core.popped(length)
-        if length == 1 {
-            self.head = 0
-        }
         return Some(move value)
     }
 
@@ -287,4 +342,17 @@ impl[T] Drop for Deque[T] {
         }
         buffer_free(self.data, self.cap, contiguous_align[T]())
     }
+}
+
+@test("reserved deque preserves order across a full wrap")
+fn deque_reserved_wrap_test() {
+    let mut queue = Deque[i64].with_capacity(2)
+    assert(queue.push_back_reserved(1).is_ok())
+    assert(queue.push_back_reserved(2).is_ok())
+    assert(!queue.push_back_reserved(3).is_ok())
+    assert(queue.pop_front() == Some(1))
+    assert(queue.push_back_reserved(4).is_ok())
+    assert(queue.pop_front() == Some(2))
+    assert(queue.pop_front() == Some(4))
+    assert(queue.pop_front().is_none())
 }
