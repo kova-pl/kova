@@ -12,3 +12,6 @@ print(shlex.join(json.load(sys.stdin)["args"]))' < "$tmp/link.json" > "$tmp/link
 "${RUNTIME_KOVA:-$K}" build runtime/sync/c_abi_exports.kova --release --emit-obj --export-only --shared -o "$tmp/sync.o"
 clang -std=c11 -O2 -Iruntime/abi/include "$dir/cancel.c" "$tmp/sync.o" @"$tmp/link.rsp" -o "$tmp/cancel"
 "$tmp/cancel"
+"${RUNTIME_KOVA:-$K}" build runtime/http/c_abi_exports.kova --release --emit-obj --export-only --shared -o "$tmp/http.o"
+clang -std=c11 -O2 -Iruntime/abi/include "$dir/http.c" "$tmp/sync.o" "$tmp/http.o" @"$tmp/link.rsp" -o "$tmp/http"
+"$tmp/http"

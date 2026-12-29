@@ -6,7 +6,9 @@ import rt.http.scan.{SOCKET_INTERRUPTED, SOCKET_PENDING, tls_status}
 import rt.http.shutdown.{HTTP_IO_FAILED, HTTP_TIMED_OUT, WAIT_OK, READ_READY, WRITE_READY,
                         deadline_after, wait_socket, readiness_error, cancellation_error,
                         keel_monotonic_now_ns, keel_cancel_current, keel_cancel_is_canceled}
-import rt.http.wire.{Wire, wire_lookup}
+import rt.http.wire.{Wire, HTTP_MALFORMED, wire_lookup, wire_clear_buffer}
+
+extern "C" fn memcpy(dst: usize, src: usize, size: usize) -> usize
 
 extern "C" fn keel_tls_write(tls: i64, data: usize, size: i64, deadline: u64) -> i64
 extern "C" fn keel_tls_write_step(tls: i64, data: usize, size: i64, deadline: u64) -> i64
@@ -184,4 +186,30 @@ pub fn http_step_send_parts(handle: i64, head: usize, head_size: i64, body: usiz
     }
     if sent_inout != 0 { http_write[i64](sent_inout, sent) }
     return sent
+}
+
+// Counted receive counterpart to send_parts. The caller owns dst, and the
+// serialized wire keeps its pool lease until the last byte has been copied.
+// Keep scan_take's progress accounting without allocating a temporary C string.
+@export("kova_http_wire_take_into")
+pub fn wire_take_into(handle: i64, dst: usize, length: i64) -> i64 {
+    let wire = wire_lookup(handle)
+    if wire == 0 || length < 0 || (length != 0 && dst == 0) { return HTTP_IO_FAILED as i64 }
+    let mut state = http_read[Wire](wire)
+    if state.fd < 0 { return HTTP_IO_FAILED as i64 }
+    if state.error != 0 { return state.error as i64 }
+    if length == 0 { return 0 }
+    let bytes = builtin.try_to[usize](length) ?? 0
+    if bytes == 0 || bytes > state.end - state.start {
+        state.error = HTTP_MALFORMED
+        http_write[Wire](wire, wire_clear_buffer(state))
+        return HTTP_MALFORMED as i64
+    }
+    let _ = unsafe { memcpy(dst, state.data + state.start, bytes) }
+    state.received = true
+    state.scan_consumed_bytes = state.scan_consumed_bytes.saturating_add(bytes as u64)
+    state.start += bytes
+    if state.start == state.end { state = wire_clear_buffer(state) }
+    http_write[Wire](wire, state)
+    return length
 }
