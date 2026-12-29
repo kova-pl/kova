@@ -203,9 +203,9 @@ fn cgu_strip_sl_suffix(s: String) -> String {
     return ""
 }
 
-fn cgu_is_prunable_local(flags: u32, export_sym: u32, name: String) -> bool {
+pub fn cgu_is_prunable_local(flags: u32, export_sym: u32, name: String) -> bool {
     if (flags & CBPIR_FN_WEAK_ODR) == 0 { return false }
-    if (flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_PINNED |
+    if (flags & (CBPIR_FN_IS_PUB | CBPIR_CGU_FN_SHARED_MONO | CBPIR_FN_PINNED |
                  CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED |
                  CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0 {
         return false
@@ -220,6 +220,15 @@ fn cgu_is_prunable_local(flags: u32, export_sym: u32, name: String) -> bool {
 // TLS destructor, non-weak_odr test fn) and transitively reachable package-local
 // WEAK_ODR helpers, pruning unreachable private/monomorphized bodies early.
 fn cbpir_compute_reachable_fns(view: CbpirView) -> Result[DomainVec[bool], String] {
+    return cgu_walk_bodies(view, None)
+}
+
+struct CguBodySet {
+    assigned: DomainVec[bool],
+    ids: DomainVec[u32],
+}
+
+fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainVec[bool], String] {
     let blob = view.blob
     let fn_count = view.counts[6]
     let entry_fn_id = view.header.entry_fn_id
@@ -244,7 +253,10 @@ fn cbpir_compute_reachable_fns(view: CbpirView) -> Result[DomainVec[bool], Strin
             let lname = cbpir_read_sym_str(blob, fd.link_sym)?
             if lname != "" { let _ = sym_to_fn.insert(lname, i) }
         }
-        if cgu_is_prunable_local(fd.flags, fd.export_sym, name) {
+        // Partitioning keeps package ABI roots. For a shard mirror the bridge's
+        // internal linkage test, including the decoded shared-mono marker.
+        let package_root = if let Some(_) = shard { false } else { (fd.flags & CBPIR_FN_PACKAGE_ABI) != 0 }
+        if !package_root && cgu_is_prunable_local(fd.flags, fd.export_sym, name) {
             has_prunable = true
         } else {
             if !reachable.index_get(i) {
@@ -318,6 +330,16 @@ fn cbpir_compute_reachable_fns(view: CbpirView) -> Result[DomainVec[bool], Strin
         qh += 1
         let fd = cbpir_view_func(view, cgu_u32(fi))?
         if fd.pod_index == CBPIR_NONE { continue }
+        if let Some(bodies) = shard {
+            if !bodies.assigned.index_get(fi) {
+                let name = cbpir_read_sym_str(blob, fd.name_sym)?
+                if cgu_is_prunable_local(fd.flags, fd.export_sym, name) {
+                    bodies.ids.push(cgu_u32(fi))
+                } else if (fd.flags & (CBPIR_FN_ALWAYSINLINE | CBPIR_FN_SL_ENTRY)) == 0 {
+                    continue
+                }
+            }
+        }
         let pod = cbpir_read_pod(blob, fd.pod_index)?
         let mut k: i64 = 0
         let ilen = builtin.to[i64](pod.insts_len)
@@ -345,6 +367,11 @@ fn cbpir_compute_reachable_fns(view: CbpirView) -> Result[DomainVec[bool], Strin
                     }
                 }
             } else if op == CBPIR_OP_ADDRESS_OF {
+                let cand = builtin.to[i64](ins.op0)
+                if cand < fn_count && !reachable.index_get(cand) {
+                    let _ = reachable.set(cand, true)
+                    queue.push(cand)
+                }
                 if let Ok(s) = cbpir_read_sym_str(blob, ins.op0) {
                     if let Some(tid) = sym_to_fn.get(s) {
                         if tid < fn_count && !reachable.index_get(tid) {
@@ -466,6 +493,23 @@ fn cbpir_const_semantic_hash(blob: DomainBytes, c: CbpirConst, is_undef: bool) -
     defer slice.drop()
     let text = slice.to_str_utf8() catch { return c.bits_or_off }
     return cbpir_hash_str(text)
+}
+
+// Keep ownership and emission filters unchanged. Only the cache depends on
+// the extra internal copies, visited once even for recursive specializations.
+pub fn cbpir_shard_body_digest(view: CbpirView, sh: CbpirCguShard) -> Result[u64, String] {
+    let assigned = DomainVec[bool].with_capacity(view.counts[6])
+    defer assigned.drop()
+    while assigned.len() < view.counts[6] { assigned.push(false) }
+    let ids = DomainVec[u32].with_capacity(sh.fn_ids.len())
+    defer ids.drop()
+    for fid in sh.fn_ids {
+        let _ = assigned.set(builtin.to[i64](fid), true)
+        ids.push(fid)
+    }
+    let reachable = cgu_walk_bodies(view, Some(CguBodySet { assigned: assigned, ids: ids }))?
+    reachable.drop()
+    return Ok(cbpir_shard_fn_digest_with_blob(view.blob, ids, sh.defines_vtables))
 }
 
 pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32], defines_vtables: bool) -> u64 {

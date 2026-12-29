@@ -55,6 +55,26 @@ class AbiGate(unittest.TestCase):
         self.assertGreaterEqual(len(re.findall(r"kova cgu emit pkg=.*main\.kova backend=llvm", log)), 4, log[-3000:])
         self.invoke(self.exe)
 
+    def test_replicated_body_invalidates_consumers(self):
+        src = self.work / "incremental.kova"
+        body = """@inline(never)
+fn inner[T: Copy](x: T, n: i64) -> i64 { return n + 1 }
+@inline(never)
+fn outer[T: Copy](x: T, n: i64) -> i64 { return inner[T](x, n) }
+fn main() -> i64 { return step0(52) }
+"""
+        for i in range(52):
+            call = "outer[i64](x, x)"
+            expr = f"step{i + 1}({call})" if i < 51 else call
+            body += f"@inline(never)\nfn step{i}(x: i64) -> i64 {{ return {expr} }}\n"
+        # All four shards use outer -> inner. Keep the IDs and constants fixed.
+        for op, expected in (("+", 104), ("-", 0)):
+            src.write_text(body.replace("n + 1", f"n {op} 1"), encoding="utf-8", newline="\n")
+            log = self.invoke(KOVA, "build", src, "--release", "-o", self.exe)
+            self.assertGreaterEqual(len(re.findall(r"kova cgu emit pkg=.*incremental\.kova", log)), 4,
+                                    log[-3000:])
+            self.assertEqual(subprocess.run([self.exe], timeout=240).returncode, expected)
+
     def test_reject_before_emission(self):
         src = self.fixture("collision.kova")
         obj = self.work / "probe.o"
