@@ -15,7 +15,7 @@ import stage1.pir.cbpir_format.{
 }
 import llvm_lower_link
 import llvm_lower_cgu
-import stage1.pir.abi_table.{abi_target, AbiTarget}
+import stage1.pir.abi_table.{abi_target, abi_windows}
 import direct_backend.{direct_resolve_mode}
 import stage1.direct_common.direct_types.{DirectMode}
 import stage1.storage.bytes.{DomainBytes}
@@ -188,9 +188,9 @@ pub fn lil_backend_status(status: i64, diagnostic: String) -> LilBackendResult {
     return LilBackendResult { status: status, diagnostic: diagnostic }
 }
 
-fn lil_check_cbpir_coro_mode(blob: DomainBytes, coro: String, triple: String) -> Result[void, String] {
+fn lil_check_cbpir_coro_mode(blob: DomainBytes, coro: String) -> Result[void, String] {
+    if coro != "stackful" { return Ok(void) }
     let view = cbpir_validate_view(blob)?
-    lil_check_abi(view, abi_target(triple))?
     return lil_check_view_coro_mode(view, coro)
 }
 
@@ -227,10 +227,6 @@ pub fn lil_lower_pir_blob_to_ll(blob: DomainBytes, options: LilLowerOptions) -> 
     defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
     let coro = if options.coro_mode != "" { options.coro_mode } else { backend_opts.session.coro_mode }
     let legacy_spawn = cbpir_coro_mode_enables_stackless(coro, backend_opts.opt_level, false)
-    let view = cbpir_validate_view(blob) catch message { return LilLowerResult { ll: "", diagnostic: message } }
-    lil_check_abi(view, abi_target(cgu.target.triple)) catch message {
-        return LilLowerResult { ll: "", diagnostic: message }
-    }
     let blob_addr = lil_bytes_addr(blob)
     let need_opt = lil_cgu_lower_pir_raw(cgu, blob_addr, blob.len(), options, backend_opts,
         false, legacy_spawn, true, None) catch message {
@@ -290,8 +286,6 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
     }
     defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
 
-    let profile = abi_target(cgu.target.triple)
-    lil_check_abi(view, profile) catch message { return lil_backend_status(3, message) }
     let release = lil_can_shard_release(options, kind, cgu.target)
     let requested = lil_requested_cgus(options, kind, coro, cgu.target, configured)
     let shardable = requested >= 0 && options.freestanding_archive == "" && !input.thread_local
@@ -323,7 +317,7 @@ pub fn lil_backend_build_cbpir(mut backend: LilBackend, input: LilBlobInput, out
     let count = if requested < 0 || mode == "per-module" { requested }
         else if mode == "consistent-hash" && requested == 0 { 8 }
         else if requested == 0 && target_kind == 1 { cbpir_auto_cgus_view(view, release) } else { requested }
-    let coff_executable = (kind == 1 || kind == 2) && profile == AbiTarget.X86_64Win64
+    let coff_executable = (kind == 1 || kind == 2) && abi_windows(abi_target(cgu.target.triple))
     let legacy_spawn = cbpir_coro_mode_enables_stackless(coro, options.opt_level, false)
     let needs_coroutines = cbpir_view_has_coro(view)
 
@@ -399,7 +393,7 @@ pub fn lil_backend_emit_native_cbpir(mut backend: LilBackend, input: LilBlobInpu
         return lil_backend_status(1, "native object emission requires a native target and output path")
     }
     let coro = options.session.coro_mode
-    lil_check_cbpir_coro_mode(input.blob, coro, options.target) catch message { return lil_backend_status(3, message) }
+    lil_check_cbpir_coro_mode(input.blob, coro) catch message { return lil_backend_status(3, message) }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = lil_cgu_open(options, options.freestanding_archive != "standalone", storage) catch message {
@@ -429,7 +423,7 @@ pub fn lil_backend_inspect_cbpir(mut backend: LilBackend, input: LilBlobInput, o
     if request.header_path != "" { return Err("C header emission uses kova emit-header") }
     if request.emit_llvm {
         let coro = options.session.coro_mode
-        lil_check_cbpir_coro_mode(input.blob, coro, options.target)?
+        lil_check_cbpir_coro_mode(input.blob, coro)?
         let storage = DomainVec[DomainBytes].new()
         defer lil_free_storage(storage)
         let cgu = lil_cgu_open(options, options.freestanding_archive == "layered" || options.inspect_shared, storage)?

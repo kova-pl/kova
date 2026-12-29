@@ -6,12 +6,13 @@ import session_config.{CompileSessionConfig, compile_session_config_from_env, co
 import build_dag
 import build_cas
 import pir_abi_image
-import stage1.pir.abi_table.{AbiTarget, AbiCallConv, abi_classify_fn, abi_target}
+import stage1.pir.abi_table.{AbiTarget, abi_classify_fn, abi_target, abi_windows, abi_wire_flags}
 import stage1.pir.cbpir_format.{
-    CbpirView, CBPIR_FN_SL_ENTRY, CBPIR_FN_DPS_SRET, CBPIR_FN_COMPACT_RESULT,
+    CBPIR_NONE, CBPIR_FN_SL_ENTRY, CBPIR_FN_DPS_SRET, CBPIR_FN_COMPACT_RESULT,
     CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_I32,
-    cbpir_read_type, cbpir_read_field, cbpir_view_func
+    CBPIR_FN_PACKAGE_ABI, CBPIR_FIELDF_BORROW_LARGE, CBPIR_FIELDF_BORROW_REF
 }
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
 import stage1.pir.cbpir_cgu.{CbpirBackendShard, cbpir_coro_mode_enables_stackless}
 import std.mem.{ArenaMgr}
 import std.alloc.{SystemAllocator, Layout}
@@ -175,31 +176,55 @@ fn lil_bridge_check(status: i32, error: DomainBytes, operation: String) -> Resul
                if message == "" { "" } else { ": " + message })
 }
 
-// Check before partitioning, including imported entries. The last init
-// argument is always an explicit output pointer, never an implicit second
-// result or the poll status returned by resume/destroy.
-pub fn lil_check_abi(view: CbpirView, target: AbiTarget) -> Result[void, String] {
-    for i in 0..view.counts[6] {
-        let fd = cbpir_view_func(view, builtin.lossy_to[u32](i))?
-        if (fd.flags & CBPIR_FN_SL_ENTRY) == 0 { continue }
-        let rt = cbpir_read_type(view.blob, fd.ret_type)?
-        let word: i64 = if target == AbiTarget.Wasm32 { 4 } else { 8 }
+// The package builder, whole-module path and shard workers all enter here.
+// Check the same immutable rows, independent of this worker's definition set.
+// Old fixtures have no metadata and retain the legacy bridge conventions.
+fn lil_check_abi(cur: CbpirCursor, target: AbiTarget) -> Result[void, String] {
+    for i in 0..cur.func_count {
+        let fd = cur.func_row(i) catch e { return Err(e.message()) }
+        if (fd.flags & CBPIR_FN_SL_ENTRY) == 0 {
+            if fd.pod_index == CBPIR_NONE || (fd.flags & CBPIR_FN_PACKAGE_ABI) != 0 { continue }
+            let pod = cur.pod_row(builtin.to[i64](fd.pod_index)) catch e { return Err(e.message()) }
+            if pod.reserved == 0 { continue }
+            let mut kind: u8 = 0
+            if fd.ret_type != CBPIR_NONE {
+                let rt = cur.type_row(fd.ret_type) catch e { return Err(e.message()) }
+                kind = rt.kind
+            }
+            let mut borrow = false
+            for j in 0..builtin.to[i64](fd.params_len) {
+                let field = cur.field_row(builtin.to[i64](fd.params_start) + j) catch e { return Err(e.message()) }
+                if (field.flags & (CBPIR_FIELDF_BORROW_LARGE | CBPIR_FIELDF_BORROW_REF)) != 0 {
+                    borrow = true
+                    break
+                }
+            }
+            if abi_wire_flags(fd.flags, kind, borrow) != fd.flags {
+                return Err("unclassified aggregate ABI at LLVM boundary")
+            }
+            continue
+        }
+        let rt = cur.type_row(fd.ret_type) catch e { return Err(e.message()) }
+        let word: i64 = match target { AbiTarget.Wasm32 => 4, _ => 8 }
         let sig = abi_classify_fn(target, fd.flags, fd.params_len, if rt.kind == CBPIR_TY_I32 { 4 } else { word }, true)
-        if sig.convention != AbiCallConv.Stackless || sig.parameter_count < 2 ||
-           (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
+        if sig.parameter_count < 2 || (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
             return Err("invalid stackless calling convention")
         }
         if rt.kind == CBPIR_TY_I32 {
             if sig.parameter_count != 2 { return Err("invalid stackless step signature") }
-            continue
-        }
-        if rt.kind != CBPIR_TY_PTR && rt.kind != CBPIR_TY_PTR_MUT && rt.kind != CBPIR_TY_REF {
+        } else if rt.kind != CBPIR_TY_PTR && rt.kind != CBPIR_TY_PTR_MUT && rt.kind != CBPIR_TY_REF {
             return Err("stackless init must return a frame pointer")
         }
-        let last = cbpir_read_field(view.blob, fd.params_start + sig.parameter_count - 1)?
-        let slot = cbpir_read_type(view.blob, last.type_id)?
-        if slot.kind != CBPIR_TY_PTR && slot.kind != CBPIR_TY_PTR_MUT && slot.kind != CBPIR_TY_REF {
-            return Err("stackless init requires an explicit output pointer")
+        // init(ctx, ..., out), step(frame, ctx). The output pointer is
+        // present even for an erased payload and never shifts the status.
+        let start = builtin.to[i64](fd.params_start)
+        let end = start + builtin.to[i64](sig.parameter_count) - 1
+        for j in 0..2 {
+            let field = cur.field_row(if j == 0 { start } else { end }) catch e { return Err(e.message()) }
+            let slot = cur.type_row(field.type_id) catch e { return Err(e.message()) }
+            if slot.kind != CBPIR_TY_PTR && slot.kind != CBPIR_TY_PTR_MUT && slot.kind != CBPIR_TY_REF {
+                return Err("stackless entry requires explicit frame, context or output pointer")
+            }
         }
     }
     return Ok(void)
@@ -343,6 +368,8 @@ pub fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                          lowering: LilLowerOptions, options: LilBackendOptions,
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
                          shard_fns: Option[DomainVec[u32]]) -> Result[bool, String] {
+    let cur = CbpirCursor.open_raw(blob_addr, blob_len) catch e { return Err(e.message()) }
+    lil_check_abi(cur, abi_target(cgu.target.triple))?
     let opt_level = builtin.lossy_to[u32](options.opt_level)
     let mut flags = lil_pir_flags(lowering, shared, legacy_spawn, defines_vtables)
     if options.obs_mode == "off" { flags = flags | KOVA_OBS_PIR_FLAG_OFF }
@@ -546,7 +573,7 @@ pub fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, t
 pub fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget) -> bool {
     return options.release_cgus && kind == 1 && (options.opt_level == 2 || options.opt_level == 3) &&
         !options.self_link && !options.release_symbols && !options.require_materialization &&
-        options.keep_object == "" && options.split_dwarf_name == "" && abi_target(target.triple) != AbiTarget.X86_64Win64
+        options.keep_object == "" && options.split_dwarf_name == "" && !abi_windows(abi_target(target.triple))
 }
 
 struct LilShardWork {
