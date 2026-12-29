@@ -360,12 +360,11 @@ class TestKovaVerifyTrustReplay(unittest.TestCase):
             )
 
             # 1. Modify an UNUSED axiom (`axiom_suspend_barrier_valid`): zero targets affected by axiom diff!
-            orig_axioms = axioms_copy.read_text(encoding="utf-8")
+            orig_axioms = axioms_copy.read_bytes().decode("utf-8")
 
             def rewrite_axioms(text: str) -> None:
                 # Keep unchanged definitions byte-identical for receipt digests on Windows.
-                with axioms_copy.open("w", encoding="utf-8", newline="\n") as f:
-                    f.write(text)
+                axioms_copy.write_bytes(text.encode("utf-8"))
 
             rewrite_axioms(
                 orig_axioms.replace(
