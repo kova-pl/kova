@@ -55,7 +55,7 @@ import stage1.pir.pir_coro_frame.{
     KOVA_CORO_HDR_COMPLETED, KOVA_CORO_STATE_DONE, KOVA_POLL_READY,
     KOVA_POLL_TAILCALL, RawPodBuilder, cf_i64, cf_u32, coro_callee_param_is_mut, coro_callee_param_type,
     coro_get_or_declare_rt_init, coro_inst_is_suspend_point_with_abi, coro_intern_ptr_mut,
-    coro_is_void_ty, coro_runtime_sl_init_name, coro_suspend_opcode_init_name,
+    coro_is_void_ty, coro_match_needs_place, coro_runtime_sl_init_name, coro_suspend_opcode_init_name,
 }
 import stage1.pir.pir_coro_layout.{cleanup_bit}
 import stage1.storage.vec.{DomainVec}
@@ -1522,7 +1522,15 @@ fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
     let scrut_tid = if cf_i64(scrut_l) < cf_i64(rctx.orig_pod.insts_len) {
         pool.insts.index_get(cf_i64(rctx.orig_pod.insts_start) + cf_i64(scrut_l)).type_id
     } else { abi.t_i64 }
-    let scrut = lower_val(pool, abi, rt, plan, mut rctx, mut b, ins.op0)?
+    // Evaluate once. The tag and every payload load use the same place,
+    // including a planned spill for a scrutinee produced by a call.
+    let mut scrut_ptr = CBPIR_NONE
+    let scrut = if coro_match_needs_place(pool, cf_i64(rctx.orig_pod.insts_start), ins) {
+        let place = lower_place_addr(pool, abi, rt, plan, mut rctx, mut b, ins.op0)?
+        if b.is_term() { return Ok(CBPIR_NONE) }
+        scrut_ptr = place.0
+        b.emit(CBPIR_OP_LOAD, 0, scrut_tid, scrut_ptr, 0, 0)
+    } else { lower_val(pool, abi, rt, plan, mut rctx, mut b, ins.op0)? }
     if b.is_term() { return Ok(CBPIR_NONE) }
     let scrut_blk = b.cur_blk
     let has_st = scrut_tid != CBPIR_NONE && cf_i64(scrut_tid) < pool.types.len()
@@ -1564,20 +1572,19 @@ fn lower_match_in_resume(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns
         }
         b.set_block(arm_bb)
         if bcnt > 0 && has_st {
-            let sc_cur = reload_if_moved(pool, plan, rctx, b, ins.op0, scrut, scrut_blk)
+            let sc_cur = if scrut_ptr != CBPIR_NONE { scrut } else {
+                reload_if_moved(pool, plan, rctx, b, ins.op0, scrut, scrut_blk)
+            }
             let is_enum_or_eu = (pat_kind == CBPIR_PAT_VARIANT && st_kind == CBPIR_TY_ENUM) ||
                                 (pat_kind == CBPIR_PAT_ERRUNION && st_kind == CBPIR_TY_ERRUNION)
             let mut enum_base_u64: u32 = CBPIR_NONE
             let mut pay_off_v: u32 = CBPIR_NONE
             if is_enum_or_eu {
-                let sc_ptr_tid = coro_intern_ptr_mut(pool, scrut_tid)?
-                let tmp_a = b.emit(CBPIR_OP_ALLOCA, 0, sc_ptr_tid, 0, 0, 0)
-                let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, tmp_a, sc_cur, 0)
                 let tag_bytes: i64 = if st_kind == CBPIR_TY_ENUM {
                     let tb = pool.types.index_get(cf_i64(scrut_tid)).tag_bits
                     if tb == 8 { 1 } else if tb == 16 { 2 } else if tb == 64 { 8 } else { 4 }
                 } else { 4 }
-                let tmp_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, tmp_a, 0, 0)
+                let tmp_u64 = b.emit(CBPIR_OP_CAST, 0, abi.t_u64, scrut_ptr, 0, 0)
                 enum_base_u64 = b.emit(CBPIR_OP_ADD, 0, abi.t_u64, tmp_u64, b.c_scalar(pool, builtin.bitcast[u64](tag_bytes), abi.t_u64)?, 0)
                 pay_off_v = b.c_scalar(pool, 0, abi.t_u64)?
             }

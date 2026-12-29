@@ -22,6 +22,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_OP_WITH_CTX, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM,
+    CBPIR_PAT_ERRUNION, CBPIR_PAT_VARIANT,
     CBPIR_TYF_STRUCT_C, CBPIR_TY_BOOL, CBPIR_TY_I32, CBPIR_TY_I64,
     CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRUCT, CBPIR_TY_U32, CBPIR_TY_U64,
     CBPIR_TY_U8, CBPIR_TY_VOID, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
@@ -566,6 +567,17 @@ pub fn coro_callee_param_type(pool: CbpirInternPool, ins: CbpirInst, arg_idx: i6
         return pool.fields.index_get(cf_i64(cf.params_start) + arg_idx).type_id
     }
     return CBPIR_NONE
+}
+
+// Only payload bindings need an address. Tag-only matches can stay in SSA.
+pub fn coro_match_needs_place(pool: CbpirInternPool, insts_start: i64, ins: CbpirInst) -> bool {
+    for i in 0..cf_i64(ins.op2) {
+        let arm = pool.insts.index_get(insts_start + cf_i64(pool.extra_u32.index_get(cf_i64(ins.op1) + i)))
+        if arm.opcode != CBPIR_OP_MATCH_ARM || (arm.op1 != CBPIR_PAT_VARIANT && arm.op1 != CBPIR_PAT_ERRUNION) { continue }
+        let count = cf_i64(arm.op2) + 3
+        if count < pool.extra_u32.len() && pool.extra_u32.index_get(count) > 0 { return true }
+    }
+    return false
 }
 
 fn ensure_place_slots(pool: CbpirInternPool, abi: CoroAbiTypes,
@@ -1122,6 +1134,12 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                     }
                 }
             }
+        } else if op == CBPIR_OP_MATCH && coro_match_needs_place(pool, insts_start, ins) {
+            ensure_place_slots(
+                pool, abi, insts_start, insts_len, result_to_inst,
+                slots, field_rows, inst_slot_by_local, mut place_tmp_slot, mut place_addr_slot,
+                mut next_slot_seq, ins.op0, 0,
+            )?
         } else if op == CBPIR_OP_SET && cf_i64(ins.op1) >= 2 {
             let es = cf_i64(ins.op0)
             let t0_tag = pool.extra_u32.index_get(es)
