@@ -1,0 +1,62 @@
+// Rooted host storage for compiler-generated artifacts. Preserve the
+// manifest write fence and use the byte ABI for binary profiles.
+package stage1.storage.artifact
+
+import std.bytes.{Bytes}
+import std.internal.io_manifest.{io_manifest_check_write_fence}
+import std.text.scan.{byte_slice}
+
+extern "C" fn keel_fs_os_open(root: String) -> i64
+extern "C" fn keel_fs_os_destroy(fs: i64)
+extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
+
+pub struct ArtifactRoot {
+    pub handle: i64,
+    root: String,
+}
+
+fn valid_path(path: String) -> bool {
+    for b in path.as_bytes() {
+        if b == 0 { return false }
+    }
+    return true
+}
+
+impl ArtifactRoot {
+    pub fn open(root: String) -> Result[ArtifactRoot, i64] {
+        if !valid_path(root) { return Err(8) }
+        let handle = unsafe { keel_fs_os_open(root) }
+        if handle == 0 { return Err(10) }
+        return Ok(ArtifactRoot { handle: handle, root: root })
+    }
+
+    pub fn destroy(self) { unsafe { keel_fs_os_destroy(self.handle) } }
+
+    fn full_path(self, path: String) -> String {
+        let n = self.root.len()
+        if n == 0 { return path }
+        let last = self.root.as_bytes()[n - 1]
+        if last == 47 || last == 92 { return self.root + path }
+        return self.root + "/" + path
+    }
+
+    fn writable(self, path: String) -> bool {
+        return valid_path(path) && io_manifest_check_write_fence(self.full_path(path))
+    }
+
+    fn publish(self, path: String, bytes: Bytes) -> bool {
+        if !self.writable(path) { return false }
+        return unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, bytes.runtime_handle()) } == 0
+    }
+}
+
+pub fn publish_profile(path: String, bytes: Bytes) -> bool {
+    let raw = path.as_bytes()
+    let mut split = raw.len()
+    while split > 0 && raw[split - 1] != 47 && raw[split - 1] != 92 { split -= 1 }
+    if split == raw.len() { return false }
+    let parent = if split == 0 { "." } else { byte_slice(path, 0, split) }
+    let fs = ArtifactRoot.open(parent) catch { return false }
+    defer fs.destroy()
+    return fs.publish(byte_slice(path, split, raw.len()), bytes)
+}
