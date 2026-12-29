@@ -37,7 +37,7 @@ def _run_kova_test(rel_path: str, *extra_args: str) -> subprocess.CompletedProce
         cwd=ROOT,
         env=_test_env(),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=240,
     )
 
