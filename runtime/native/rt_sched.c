@@ -1224,6 +1224,11 @@ static void worker_count_dispatch(ws_worker_t* worker, bool stolen) {
                                           memory_order_relaxed);
 }
 
+/* admission.gate pins the attached scheduler through timer promotion. */
+static uint64_t tick_stackless_locked(ready_sched_t* sched) {
+    return sched->stackless ? sched->tick(sched->stackless, keel_monotonic_now_ns()) : 0;
+}
+
 static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
     ready_sched_t* sched = worker->sched;
     bool stolen = false;
@@ -1243,8 +1248,7 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
         }
         /* Register before checking both timer and queue publications. */
         uint32_t epoch = kova_sched_park_begin(&sched->park);
-        uint64_t deadline = sched->stackless ?
-            sched->tick(sched->stackless, keel_monotonic_now_ns()) : 0;
+        uint64_t deadline = tick_stackless_locked(sched);
         keel_os_mutex_unlock(&sched->admission.gate);
         ready_task_t* task = worker_take(worker, &stolen);
         if (!task) {
@@ -1533,6 +1537,11 @@ bool kova_sched_help_one(void) {
     if (depth >= 16) return false;
     ready_sched_t* sched = caller->sched;
     ws_worker_t* worker = sched->local_obs ? NULL : current_worker;
+    if (worker) {
+        keel_os_mutex_lock(&sched->admission.gate);
+        tick_stackless_locked(sched);
+        keel_os_mutex_unlock(&sched->admission.gate);
+    }
     // Nesting a synchronous peer that waits for the caller would strand
     // both callbacks. Let a spare worker take it. Pinned continuations
     // are the exception because only this worker can run them.

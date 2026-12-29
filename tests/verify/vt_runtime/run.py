@@ -21,7 +21,8 @@ def main():
     args = parser.parse_args()
     build = args.build.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="vt-runtime-") as folder:
-        for source in (HERE / "executor.c", ROOT / "runtime/coro/tests/stackless_affinity.c"):
+        for source in (HERE / "executor.c", HERE / "progress.c",
+                       ROOT / "runtime/coro/tests/stackless_affinity.c"):
             binary = Path(folder) / source.stem
             flags = []
             if source.stem == "executor" and sys.platform != "darwin":

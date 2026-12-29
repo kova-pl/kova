@@ -1,0 +1,55 @@
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_internal.h"
+#include "kova/runtime/rt_conc.h"
+#include <assert.h>
+#include <sched.h>
+#include <stdatomic.h>
+
+typedef struct {
+    keel_coro_frame_hdr_t frame;
+    keel_completion_t done;
+    atomic_bool waiting;
+    int32_t slept;
+    int64_t deadline;
+} pair;
+
+static void wait_for_peer(void *arg) {
+    pair *p = arg;
+    atomic_store(&p->waiting, true);
+    assert(keel_completion_wait(&p->done, NULL, p->deadline) == KEEL_WAIT_OK);
+}
+
+static int32_t signal_peer(keel_coro_frame_hdr_t *frame, keel_task_ctx_t *ctx) {
+    (void)ctx;
+    pair *p = (pair *)frame;
+    assert(p->slept == 0);
+    keel_completion_complete(&p->done);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t *sleep_then_signal(keel_task_ctx_t *ctx, void *arg, void *out) {
+    (void)out;
+    pair *p = arg;
+    keel_coro_frame_link(ctx, &p->frame, signal_peer, NULL, "signal", sizeof(p->frame), 0);
+    return keel_sl_sleep_init(ctx, 10000000, &p->slept);
+}
+
+static void test_timer_assistance(void) {
+    int64_t manager = keel_vthread_isolated_create(1, 2);
+    pair p = {.deadline = keel_monotonic_now_ns() + 5000000000LL, .slept = -1};
+    keel_completion_init(&p.done);
+    assert(manager && keel_vthread_spawn_native(manager, wait_for_peer, &p) == KEEL_SPAWN_OK);
+    while (!atomic_load(&p.waiting)) {
+        assert(keel_monotonic_now_ns() < (uint64_t)p.deadline);
+        sched_yield();
+    }
+    assert(keel_vthread_spawn_stackless_frame(manager, sleep_then_signal, &p, NULL) == KEEL_SPAWN_OK);
+    assert(keel_vthread_join(manager, p.deadline));
+    assert(keel_vthread_completed(manager) == 2);
+    keel_vthread_destroy(manager);
+}
+
+int main(void) {
+    test_timer_assistance();
+    return 0;
+}
