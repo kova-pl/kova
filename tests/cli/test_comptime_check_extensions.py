@@ -84,14 +84,13 @@ pub fn check_gdpr_pii(ctx: AnalysisCtx) -> void {
     let flows = ctx.value_flows_to_calls("gdpr_pii")
     let mut i: i64 = 0
     while i < flows.len() {
-        let f = flows.index_get(i)
-        if f.sink_fn_name == "println" || f.sink_fn_name == "export_analytics" {
+        if flows[i].sink_fn_name == "println" || flows[i].sink_fn_name == "export_analytics" {
             let mut notes = Vec[String].new()
-            notes.push("gdpr_pii sink: " + f.sink_fn_name)
+            notes.push("gdpr_pii sink: " + flows[i].sink_fn_name)
             ctx.report_error(
-                f.span,
+                flows[i].span,
                 "E0298",
-                "GDPR PII `" + f.source_name + "` cannot flow to `" + f.sink_fn_name + "`",
+                "GDPR PII `" + flows[i].source_name + "` cannot flow to `" + flows[i].sink_fn_name + "`",
                 notes
             )
         }
@@ -291,7 +290,7 @@ pub fn noisy_checker(ctx: AnalysisCtx) -> void {
     if items.len() > 0 {
         let mut notes = Vec[String].new()
         notes.push("noisy activation")
-        ctx.report_error(items.index_get(0).span, "E0298", "noisy checker fired", notes)
+        ctx.report_error(items[0].span, "E0298", "noisy checker fired", notes)
     }
 }
 
@@ -985,9 +984,8 @@ import std.meta.analysis.{AnalysisCtx}
 pub fn always_fail_checker(ctx: AnalysisCtx) -> void {
     let items = ctx.items_with_attr("*")
     if items.len() > 0 {
-        let it = items.index_get(0)
         let notes = Vec[String].new()
-        ctx.report_error(it.span, "E0298", "wildcard checker activated", notes)
+        ctx.report_error(items[0].span, "E0298", "wildcard checker activated", notes)
     }
 }
 
@@ -1539,7 +1537,7 @@ pub fn check_clamp(ctx: AnalysisCtx) -> void {
     let items = ctx.items_with_attr("bad_code_tag")
     if items.len() > 0 {
         let notes = Vec[String].new()
-        ctx.report_error(items.index_get(0).span, "E0300", "attempted collision", notes)
+        ctx.report_error(items[0].span, "E0300", "attempted collision", notes)
     }
 }
 
