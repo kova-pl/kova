@@ -2120,26 +2120,40 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     let link = ctx.hir.pool.sym_text(f.link_sym)
                     let body_id = ctx.hir.extra_u32.index_get(astart + 1)
                     let body = ctx.hir.exprs.index_get(hir_i64(body_id))
-                    if body.kind == HIR_EXPR_CLOSURE && (link == "kova_fn_std_task__TaskMgr.spawn" || link == "kova_fn_std_task__TaskScope.spawn" || link == "kova_fn_std_task__LimitMgr.spawn") {
-                        let helper = ctx.hir.find_method_on_type(f.owner_type_id, "__spawn_native")
-                        if helper == HIR_NONE { return Err("missing std.task native spawn helper") }
+                    let mut closure = if body.kind == HIR_EXPR_CLOSURE { body.data0 } else { HIR_NONE }
+                    if body.kind == HIR_EXPR_LOCAL && (body.flags & HIR_EFLAG_MOVE) != 0 {
+                        let loc = ctx.hir.locals.index_get(hir_i64(body.data0))
+                        if !loc.is_mut { closure = loc.closure_id }
+                    }
+                    if closure != HIR_NONE && (link == "kova_fn_std_task__TaskMgr.spawn" || link == "kova_fn_std_task__TaskScope.spawn" || link == "kova_fn_std_task__LimitMgr.spawn") {
+                        let helper = ctx.hir.find_method_on_type(f.owner_type_id, "__spawn_stackless")
+                        if helper == HIR_NONE { return Err("missing std.task stackless admission helper") }
                         let target = ctx.fn_map.index_get(hir_i64(helper))
                         let decl = ctx.pool.funcs.index_get(h2c_i64(target))
                         let run_ty = ctx.pool.fields.index_get(h2c_i64(decl.params_start) + 1).type_id
-                        let ci = ctx.hir.closures.index_get(hir_i64(body.data0))
+                        let ci = ctx.hir.closures.index_get(hir_i64(closure))
                         let lifted = ctx.fn_map.index_get(hir_i64(ci.lifted_fn_id))
-                        let sym = ctx.pool.funcs.index_get(h2c_i64(lifted)).name_sym
+                        let flags = ctx.pool.funcs.index_get(h2c_i64(lifted)).flags
+                        let entry = if ci.may_suspend || (flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                            h2c_get_or_emit_sl_vinit_decl(mut ctx, lifted, false)?
+                        } else {
+                            h2c_get_or_emit_sl_sync_thunk(mut ctx, lifted, false)?
+                        }
+                        let sym = ctx.pool.funcs.index_get(h2c_i64(entry)).name_sym
                         let env_ty = h2c_map_ty(ctx, ci.env_struct_type_id)
                         let recv = h2c_lower_expr(mut ctx, pb, ctx.hir.extra_u32.index_get(astart))?
                         if h2c_is_unreachable_inst(ctx, recv.1, recv.0) {
                             return Ok((recv.0, recv.1))
                         }
-                        let capture = h2c_lower_closure_impl(mut ctx, recv.1, body_id, false, true)?
+                        let capture = if body.kind == HIR_EXPR_CLOSURE {
+                            h2c_lower_closure_impl(mut ctx, recv.1, body_id, true, true)?
+                        } else {
+                            h2c_lower_expr(mut ctx, recv.1, body_id)?
+                        }
                         pb = capture.1
-                        // The native callback enters the synchronous wrapper, never the suspend initializer.
-                        let run = pb.emit_val(CBPIR_OP_FN_ADDR, 0, run_ty, lifted, sym, 0, e.span)
-                        // Admission borrows the stack record and copies it only on
-                        // success. Bind both expressions once before inspecting Ok.
+                        let run = pb.emit_val(CBPIR_OP_FN_ADDR, 0, run_ty, entry, sym, 0, e.span)
+                        // The staging record owns every capture until publication.
+                        // Rejection discards the unowned copy and drops this record.
                         let wrap = pb.reserve_block(0)
                         let stmts = DomainVec[u32].with_capacity(4)
                         defer stmts.drop()
@@ -2153,7 +2167,11 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                         let receiver = pb.emit_val(CBPIR_OP_VAR, 0, receiver_ty, receiver_sym, 0, 0, e.span)
                         let env_sym = ctx.pool.intern_sym(f"$spawn_env_{wrap}")?
                         let ptr = h2c_mut_arg_ptr_type(mut ctx, ctx.u64_tid)?
-                        let raw = pb.emit_val(CBPIR_OP_CAST, 0, ptr, capture.0, 0, 0, e.span)
+                        let raw = if body.kind == HIR_EXPR_CLOSURE {
+                            pb.emit_val(CBPIR_OP_CAST, 0, ptr, capture.0, 0, 0, e.span)
+                        } else {
+                            pb.emit_val(CBPIR_OP_EXTRACT, 0, ptr, capture.0, 1, 0, e.span)
+                        }
                         stmts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, env_sym, raw, ptr, e.span))
                         let env = pb.emit_val(CBPIR_OP_VAR, 0, ptr, env_sym, 0, 0, e.span)
                         let addr = pb.emit_val(CBPIR_OP_CAST, 0, ctx.i64_tid, env, 0, 0, e.span)

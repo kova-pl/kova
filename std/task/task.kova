@@ -112,14 +112,14 @@ struct ReservedJob { body: send @no_suspend once fn() -> void }
 fn publish_owned(handle: i64, move body: send @no_suspend once fn() -> void) {
     let storage = unsafe { keel_vthread_spawn_permit_storage(handle) }
     unsafe { ptr_store[ReservedJob](storage, 0, ReservedJob { body: move body }) }
-    let invoke: NativeEntry = |p: i64| {
+    let invoke: PermitEntry = |p: i64| {
         defer __free_state(p)
         let address = unsafe { keel_vthread_spawn_permit_storage(p) }
         let job = unsafe { ptr_load[ReservedJob](address, 0) }
         let ReservedJob { body: run } = move job
         run()
     }
-    let discard: NativeEntry = |p: i64| {
+    let discard: PermitEntry = |p: i64| {
         defer __free_state(p)
         let address = unsafe { keel_vthread_spawn_permit_storage(p) }
         let unused = unsafe { ptr_load[ReservedJob](address, 0) }
@@ -146,45 +146,82 @@ fn spawn_result(status: i64) -> Result[void, SpawnErr] {
     }
 }
 
-type NativeEntry = extern "C" fn(i64) -> void
-extern "C" fn keel_vthread_spawn_native(manager: i64, run: NativeEntry, arg: i64) -> i64
-extern "C" fn keel_vscope_spawn(scope: i64, run: extern "C" fn(*mut void, i64, *mut i64) -> i32, arg: i64) -> i32
+type PermitEntry = extern "C" fn(i64) -> void
 
-// The caller lends the capture record only until admission. Keep the entry
-// and aligned captures in one allocation owned by the scheduled callback.
-struct NativeTask {
-    run: NativeEntry,
+// Closure entries take the environment first. The scheduler supplies context
+// first and owns the root frame until completion, including child suspensions.
+type TaskInit = extern "C" fn(i64, *mut void, *mut void) -> *mut void
+type RootInit = extern "C" fn(*mut void, i64, *mut void) -> *mut void
+type JobInit = extern "C" fn(i64, *mut void, i64, *mut void) -> *mut void
+extern "C" fn keel_vthread_spawn_stackless_frame(manager: i64, init: RootInit, arg: i64, out: i64) -> i32
+extern "C" fn keel_vscope_spawn_stackless(scope: i64, init: RootInit, arg: i64, out: i64) -> i32
+
+@repr(.c)
+struct TaskDescriptor {
+    init: TaskInit,
     env: i64,
+    limiter: i64,
 }
 
-fn run_native_task(address: i64) -> void {
+@unique
+@repr(.c)
+struct TaskBody {
+    body: once fn() -> void,
+    limiter: i64,
+}
+
+fn run_task(address: i64) -> void {
     defer __free_state(address)
-    let task = unsafe { ptr_load[NativeTask](address, 0) }
-    unsafe { task.run(task.env) }
+    // The descriptor prefix is the two-word callable (initializer, environment).
+    let job = unsafe { ptr_load[TaskBody](address, 0) }
+    let TaskBody { body: run, limiter: limiter } = move job
+    defer { if limiter != 0 { limit_release_slot(limiter) } }
+    run()
 }
 
-fn spawn_native_task(handle: i64, scoped: bool, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-    let mask = alignment - 1
-    let address = __alloc_state(builtin.size_of[NativeTask]() + mask + size)
-    if address == 0 { return Err(SpawnErr.Overloaded) }
-    let data = (address + builtin.size_of[NativeTask]() + mask) & ~mask
-    buffer_copy(data, env, size)
-    unsafe { ptr_store[NativeTask](address, 0, NativeTask { run: run, env: data }) }
-    let status = if scoped {
-        let child: extern "C" fn(*mut void, i64, *mut i64) -> i32 = |_cancel: *mut void, arg: i64, _result: *mut i64| {
-            run_native_task(arg)
-            return 0
-        }
-        unsafe { keel_vscope_spawn(handle, child, address) } as i64
-    } else {
-        let child: NativeEntry = |arg: i64| { run_native_task(arg) }
-        unsafe { keel_vthread_spawn_native(handle, child, address) }
+fn publish_task(handle: i64, scoped: bool, address: i64) -> Result[void, SpawnErr] {
+    let root: RootInit = |ctx: *mut void, arg: i64, out: *mut void| {
+        // A named function has no environment. Invoke its stackless entry.
+        let start: send fn(i64) -> void = run_task
+        let entry = unsafe { ptr_load[JobInit](builtin.lossy_to[i64](builtin.addr(&start)), 0) }
+        return unsafe { entry(0, ctx, arg, out) }
     }
-    if status != 0 { __free_state(address) }
-    return spawn_result(status)
+    let status = if scoped {
+        unsafe { keel_vscope_spawn_stackless(handle, root, address, 0) }
+    } else {
+        unsafe { keel_vthread_spawn_stackless_frame(handle, root, address, 0) }
+    }
+    return spawn_result(status as i64)
 }
 
-// Native spawn lowering reads both handle fields as ABI words.
+// An already erased owner has stable storage and carries its own drop glue.
+fn spawn_owned(handle: i64, scoped: bool, limiter: i64, move body: once fn() -> void) -> Result[void, SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    let address = __alloc_state(builtin.size_of[TaskBody]())
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    unsafe { ptr_store[TaskBody](address, 0, TaskBody { body: move body, limiter: limiter }) }
+    let result = publish_task(handle, scoped, address)
+    if !result.is_ok() {
+        defer __free_state(address)
+        let unused = unsafe { ptr_load[TaskBody](address, 0) }
+    }
+    return result
+}
+
+fn spawn_task(handle: i64, scoped: bool, limiter: i64, init: TaskInit, env: i64,
+              size: i64, alignment: i64) -> Result[void, SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    let mask = alignment - 1
+    let address = __alloc_state(builtin.size_of[TaskDescriptor]() + mask + size)
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    let data = (address + builtin.size_of[TaskDescriptor]() + mask) & ~mask
+    buffer_copy(data, env, size)
+    unsafe { ptr_store[TaskDescriptor](address, 0, TaskDescriptor { init: init, env: data, limiter: limiter }) }
+    let result = publish_task(handle, scoped, address)
+    if !result.is_ok() { __free_state(address) }
+    return result
+}
+
 type TaskManagerWord = i64
 type TaskScopeWord = i64
 
@@ -216,16 +253,13 @@ impl TaskMgr {
         return TaskMgr { handle: handle }
     }
 
-    // Requires the application to define keel_vthread_entry(entry, arg).
     @internal
-    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-        return spawn_native_task(self.handle, false, run, env, size, alignment)
+    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        return spawn_task(self.handle, false, 0, init, env, size, alignment)
     }
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
-        assert_msg(false, "spawn requires a direct call")
-        body()
-        return Err(SpawnErr.Other)
+        return spawn_owned(self.handle, false, 0, move body)
     }
 
     @internal
@@ -397,14 +431,13 @@ impl TaskScope {
     }
 
     @internal
-    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-        return spawn_native_task(self.handle, true, run, env, size, alignment)
+    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        return spawn_task(self.handle, true, 0, init, env, size, alignment)
     }
 
     @scoped(body)
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
-        assert_msg(false, "spawn requires a direct call")
-        body()
+        // Scoped captures must be copied into the task before this call returns.
         return Err(SpawnErr.Other)
     }
 
@@ -691,51 +724,28 @@ impl Drop for LimitMgr {
 impl LimitMgr {
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
-        assert_msg(false, "spawn requires a direct call")
-        body()
-        return Err(SpawnErr.Other)
+        let state = self.state.raw()
+        if !limit_reserve_slot(state) { return Err(SpawnErr.Overloaded) }
+        limit_retain(state)
+        defer limit_exit(state)
+        let result = spawn_owned(self.inner.handle, false, state, move body)
+        if result.is_ok() { limit_record_admission(state) }
+        else { limit_release_slot(state) }
+        return result
     }
 
     @internal
-    pub fn __spawn_native(self, run: NativeEntry, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
-        let align = if alignment > 8 { alignment } else { 8 }
-        let mask = align - 1
-        let total_size = builtin.size_of[NativeTask]() + mask + size
-        let permit = limit_spawn_prepare(self, total_size, align)
-        if permit <= 0 {
-            if permit == 0 { return Err(SpawnErr.Other) }
-            return spawn_result(-permit)
-        }
-        let storage = unsafe { keel_vthread_spawn_permit_storage(permit) }
-        let data = (storage + builtin.size_of[NativeTask]() + mask) & ~mask
-        buffer_copy(data, env, size)
-        unsafe { ptr_store[NativeTask](storage, 0, NativeTask { run: run, env: data }) }
-        let invoke: NativeEntry = |p: i64| {
-            defer __free_state(p)
-            let raw = unsafe { keel_vthread_spawn_permit_storage(p) }
-            let task = unsafe { ptr_load[NativeTask](raw, 0) }
-            unsafe { task.run(task.env) }
-        }
-        let discard: NativeEntry = |p: i64| {
-            __free_state(p)
-        }
-        unsafe { keel_vthread_spawn_permit_commit(permit, invoke, discard) }
-        return Ok(void)
-    }
-
-    fn reserve_slot(self) -> Result[void, SpawnErr] {
-        if !limit_reserve_slot(self.state.raw()) { return Err(SpawnErr.Overloaded) }
-        return Ok(void)
-    }
-
-    // reserve_slot holds the state lease while the scheduler publishes the
-    // permit. Keep that lease through this update and the done callback.
-    fn record_admission(self) -> void {
-        limit_record_admission(self.state.raw())
-    }
-
-    fn release_slot(self) -> void {
-        limit_release_slot(self.state.raw())
+    pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        let state = self.state.raw()
+        if !limit_reserve_slot(state) { return Err(SpawnErr.Overloaded) }
+        // The task can complete before publish returns. Hold an independent
+        // reference for accounting even if the worker already released its slot.
+        limit_retain(state)
+        defer limit_exit(state)
+        let result = spawn_task(self.inner.handle, false, state, init, env, size, alignment)
+        if result.is_ok() { limit_record_admission(state) }
+        else { limit_release_slot(state) }
+        return result
     }
 }
 
@@ -773,43 +783,10 @@ fn limit_release_slot(address: i64) -> void {
     limit_exit(address)
 }
 
-// limit_spawn_prepare owns one limiter slot until the runtime has either
-// executed the task or finished destroying its never-started environment.
-// A failed scheduler reservation never publishes a task and runs no callback.
-@no_suspend
-extern "C" fn keel_vthread_spawn_prepare_notified(manager: i64, size: i64, alignment: i64, done: extern "C" fn(i64) -> void, ctx: i64) -> i64
-
-fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
-    let state = manager.state.raw()
-    let inner = manager.inner.handle
-    if !limit_reserve_slot(state) { return -1 }
-    limit_retain(state)
-    let done: extern "C" fn(i64) -> void = |address: i64| {
-        limit_release_slot(address)
-    }
-    let permit = unsafe {
-        keel_vthread_spawn_prepare_notified(inner, size, alignment, done, state)
-    }
-    if permit <= 0 {
-        limit_release_slot(state)
-        limit_exit(state)
-        return permit
-    }
-    limit_record_admission(state)
-    limit_exit(state)
-    return permit
-}
-
-// Compatibility entry for compilers that still box plain closures.
-fn limit_spawn_closure(manager: LimitMgr, run: extern "C" fn(i64) -> void, env: i64) -> Result[void, SpawnErr] {
-    assert_msg(false, "limit closure spawning requires a direct call")
-    unsafe { run(env) }
-    return Err(SpawnErr.Other)
-}
-
 impl TaskManager for LimitMgr {
     pub fn spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
-        return self.spawn(move || { unsafe { keel_vthread_call_entry(entry, arg) } })
+        let job: send once fn() -> void = move || { unsafe { keel_vthread_call_entry(entry, arg) } }
+        return self.spawn(move job)
     }
 
     pub fn join_all(self, deadline: Deadline) -> bool {
@@ -912,7 +889,8 @@ pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScopeHandle) -> vo
     return with_task_scope_handle[Result[void, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
         for _ in 0..count {
-            children.spawn(move || { worker(child_handle) }) catch error {
+            let job: scoped send once fn() -> void = move || { worker(child_handle) }
+            children.spawn(move job) catch error {
                 children.cancel()
                 // The original admission error takes precedence over cancellation.
                 let _ = children.join().is_ok()
@@ -1101,8 +1079,10 @@ fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E]
     let start = par_start(batch)
     return with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
-        children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, if fail_fast { 1 } else { 0 }, first) })?
-        children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, if fail_fast { 2 } else { 0 }, second) })?
+        let job_A: scoped send once fn() -> void = move || { par_execute[A, E](child_handle, start, batch, a, if fail_fast { 1 } else { 0 }, first) }
+        children.spawn(move job_A)?
+        let job_B: scoped send once fn() -> void = move || { par_execute[B, E](child_handle, start, batch, b, if fail_fast { 2 } else { 0 }, second) }
+        children.spawn(move job_B)?
         return par_join(children, batch)
     })?
 }
@@ -1155,9 +1135,12 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
     let start = par_start(batch)
     let winner = (with_task_scope_handle[Result[i64, SpawnErr]](mgr.handle, Deadline.none(), |children| {
         let child_handle = children.handle()
-        children.spawn(move || { par_execute[A, E](child_handle, start, batch, a, 1, first) })?
-        children.spawn(move || { par_execute[B, E](child_handle, start, batch, b, 2, second) })?
-        children.spawn(move || { par_execute[C, E](child_handle, start, batch, c, 3, third) })?
+        let job_A: scoped send once fn() -> void = move || { par_execute[A, E](child_handle, start, batch, a, 1, first) }
+        children.spawn(move job_A)?
+        let job_B: scoped send once fn() -> void = move || { par_execute[B, E](child_handle, start, batch, b, 2, second) }
+        children.spawn(move job_B)?
+        let job_C: scoped send once fn() -> void = move || { par_execute[C, E](child_handle, start, batch, c, 3, third) }
+        children.spawn(move job_C)?
         return par_join(children, batch)
     })?)?
     let result: Result[(A, B, C), E] = if winner == 1 { Err(par_failure[A, E](a)) }
