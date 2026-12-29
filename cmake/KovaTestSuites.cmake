@@ -1553,6 +1553,39 @@ set_tests_properties(kova_host_test_runner_tests PROPERTIES
     ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;KEEL_CGU_JOBS=1;${_keel_library_conformance_env}"
     TIMEOUT 600)
 
+keel_source_path(_kova_driver_link_args_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/driver_link_args_test")
+add_test(NAME kova_driver_link_args_tests
+    COMMAND "${_keel_public_exe}" test "${_kova_driver_link_args_test}" --opt=0)
+set_tests_properties(kova_driver_link_args_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;${_keel_library_conformance_env}"
+    TIMEOUT 600)
+
+keel_source_path(_kova_host_platform_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/host_platform_test")
+add_test(NAME kova_host_platform_tests
+    COMMAND "${_keel_public_exe}" test "${_kova_host_platform_test}" --opt=0)
+set_tests_properties(kova_host_platform_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;${_keel_library_conformance_env}"
+    TIMEOUT 600)
+
+keel_source_path(_kova_host_project_build_manifest_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/host_project_build_manifest_test")
+add_test(NAME kova_host_project_build_manifest_tests
+    COMMAND "${_keel_public_exe}" test "${_kova_host_project_build_manifest_test}" --opt=0)
+set_tests_properties(kova_host_project_build_manifest_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_CGU_JOBS=1;KOVA_QUERY_JOBS=1;${_keel_library_conformance_env}"
+    TIMEOUT 600)
+
+if(UNIX)
+    add_test(NAME kova_w22_symlink_tmpdir_build_tests
+        COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_w22_symlink_tmpdir_build.py)
+    set_tests_properties(kova_w22_symlink_tmpdir_build_tests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        ENVIRONMENT "KOVA_BIN=${_keel_public_exe}"
+        TIMEOUT 300)
+endif()
+
 if(UNIX)
     add_test(NAME kova_dev_tests
         COMMAND "${Python3_EXECUTABLE}" -B -m unittest tests/cli/test_kova_dev.py)
@@ -1787,6 +1820,10 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_web_sqlite_service_e2e
         kova_update_toolchain_tests
         kova_host_test_runner_tests
+        kova_driver_link_args_tests
+        kova_host_platform_tests
+        kova_host_project_build_manifest_tests
+        kova_w22_symlink_tmpdir_build_tests
         kova_herd7_atomic_litmus
         kova_dev_tests
         kova_inspect_profile_tests

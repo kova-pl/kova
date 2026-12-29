@@ -1,12 +1,250 @@
-package kova_stage1
+package stage1.host_directory
 
 import runtime_abi
-import build_dag
+import std.internal.rt.{keel_buf_free}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.text.{contains, copy_string, replace_all}
+
+extern "C" fn calloc(count: i64, width: i64) -> i64
+@no_suspend
+extern "C" fn free(ptr: i64)
+extern "C" fn keel_buf_data_address(buffer: i64) -> i64
+extern "C" fn keel_rt_host_environ() -> i64
+extern "C" fn keel_rt_host_spawn(path: String, cwd: String, argv: i64, envp: i64) -> i64
+extern "C" fn keel_rt_host_spawn_quiet(path: String, cwd: String, argv: i64, envp: i64) -> i64
+extern "C" fn keel_rt_host_spawn_background(path: String, argv: i64, envp: i64) -> i64
+extern "C" fn keel_rt_host_executable_access(path: String) -> i32
+extern "C" fn keel_fs_os_open(root: String) -> i64
+extern "C" fn keel_fs_os_destroy(fs: i64)
+extern "C" fn keel_fs_os_is_file(fs: i64, name: String) -> i32
+
+pub struct HpsEnvironment { pub name: String, pub value: String, }
+
+pub fn host_os() -> String { return unsafe { keel_rt_host_os() } }
+
+pub fn host_executable_suffix() -> String {
+    return if host_os() == "windows" { ".exe" } else { "" }
+}
+
+pub fn hps_path(path: String) -> String {
+    return if host_os() == "windows" { replace_all(path, "\\", "/") } else { path }
+}
+
+pub fn hps_has_nul(text: String) -> bool {
+    let mut i = 0
+    while i < str_len(text) {
+        if str_at(text, i) == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+pub fn hps_real(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
+
+pub fn hps_absolute_path(path: String) -> bool {
+    if host_os() == "windows" { return has_drive_root(path) || str_starts_with(path, "//") }
+    return str_starts_with(path, "/")
+}
+
+pub fn hps_ascii_lower_byte(ch: i64) -> i64 {
+    return if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+}
+
+pub fn hps_has_drive_prefix(path: String) -> bool {
+    if str_len(path) < 2 || str_at(path, 1) != 58 { return false }
+    let ch = hps_ascii_lower_byte(str_at(path, 0))
+    return ch >= 97 && ch <= 122
+}
+
+pub fn hps_ends_with_ignore_ascii_case(text: String, suffix: String) -> bool {
+    let tlen = str_len(text)
+    let slen = str_len(suffix)
+    if slen == 0 { return true }
+    if tlen < slen { return false }
+    let start = tlen - slen
+    let mut i: i64 = 0
+    while i < slen {
+        if hps_ascii_lower_byte(str_at(text, start + i)) != hps_ascii_lower_byte(str_at(suffix, i)) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn hps_absolute_for(path: String, cwd: String, windows: bool) -> String {
+    let normalized = if windows { replace_all(path, "\\", "/") } else { path }
+    let is_abs = if windows { has_drive_root(normalized) || str_starts_with(normalized, "//") } else { str_starts_with(normalized, "/") }
+    if is_abs { return normalized }
+    let base = if windows { replace_all(cwd, "\\", "/") } else { cwd }
+    if windows && hps_has_drive_prefix(normalized) {
+        if has_drive_root(base) && hps_ascii_lower_byte(str_at(base, 0)) == hps_ascii_lower_byte(str_at(normalized, 0)) {
+            let rel = str_slice(normalized, 2, str_len(normalized))
+            return if rel == "" { base } else { host_path_join(base, rel) }
+        }
+        return normalized
+    }
+    if windows && str_starts_with(normalized, "/") && !str_starts_with(normalized, "//") && has_drive_root(base) {
+        return str_slice(base, 0, 2) + normalized
+    }
+    if base == "" { return normalized }
+    if normalized == "" { return base }
+    return host_path_join(base, normalized)
+}
+
+pub fn hps_absolute(path: String) -> String {
+    let normalized = hps_path(path)
+    if hps_absolute_path(normalized) { return normalized }
+    return hps_absolute_for(normalized, hps_real("."), host_os() == "windows")
+}
+
+pub fn hps_c_string(text: String, storage: DomainVec[i64]) -> i64 {
+    let buffer = buf_new()
+    storage.push(buffer)
+    buf_push_str(buffer, text)
+    return unsafe { keel_buf_data_address(buffer) }
+}
+
+fn hps_env_key_matches(entry: i64, key: String) -> bool {
+    let mut i = 0
+    while i < str_len(key) {
+        let byte = builtin.to[i64](unsafe { ptr_load[u8](entry, i) })
+        let expected = str_at(key, i)
+        if byte == 0 { return false }
+        let actual = if host_os() == "windows" && byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+        let wanted = if host_os() == "windows" && expected >= 65 && expected <= 90 { expected + 32 } else { expected }
+        if actual != wanted { return false }
+        i += 1
+    }
+    return unsafe { ptr_load[u8](entry, i) } == 61
+}
+
+pub fn hps_child_env(changes: DomainVec[HpsEnvironment], storage: DomainVec[i64]) -> i64 {
+    let inherited = unsafe { keel_rt_host_environ() }
+    if inherited == 0 { return 0 }
+    let mut size = 0
+    while unsafe { ptr_load[i64](inherited, size) } != 0 { size += 1 }
+    let result = unsafe { calloc(size + changes.len() + 1, 8) }
+    if result == 0 { return 0 }
+    let mut at = 0
+    let mut i = 0
+    while i < size {
+        let entry = unsafe { ptr_load[i64](inherited, i) }
+        let mut replaced = false
+        for change in changes {
+            if hps_env_key_matches(entry, change.name) { replaced = true; break }
+        }
+        if !replaced {
+            unsafe { ptr_store[i64](result, at, entry) }
+            at += 1
+        }
+        i += 1
+    }
+    for change in changes {
+        unsafe { ptr_store[i64](result, at, hps_c_string(change.name + "=" + change.value, storage)) }
+        at += 1
+    }
+    return result
+}
+
+// Windows takes a command line using the CRT argument quoting rules.
+fn hps_windows_argument(text: String) -> String {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    buf_push_byte(out, 34)
+    let mut slashes = 0
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = str_at(text, i)
+        if byte == 92 { slashes += 1 }
+        else {
+            let mut n = if byte == 34 { slashes * 2 + 1 } else { slashes }
+            while n > 0 { buf_push_byte(out, 92); n -= 1 }
+            slashes = 0
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    while slashes > 0 {
+        buf_push_str(out, "\\\\")
+        slashes -= 1
+    }
+    buf_push_byte(out, 34)
+    return copy_string(buf_as_str(out))
+}
+
+pub fn hps_env_pair_valid(name: String, value: String) -> bool {
+    return name != "" && !hps_has_nul(name) && !contains(name, "=") && !hps_has_nul(value)
+}
+
+pub fn hps_start(path: String, cwd: String, args: DomainVec[String], env: DomainVec[HpsEnvironment], background: bool, quiet: bool) -> i64 {
+    if path == "" || hps_has_nul(path) || hps_has_nul(cwd) { return -1 }
+    let program = hps_absolute(path)
+    let storage = DomainVec[i64].new()
+    defer {
+        for buffer in storage { unsafe { keel_buf_free(buffer) } }
+        storage.drop()
+    }
+    let argv = unsafe { calloc(args.len() + 2, 8) }
+    if argv == 0 { return -1 }
+    defer { unsafe { free(argv) } }
+    let first = if host_os() == "windows" { hps_windows_argument(program) } else { program }
+    unsafe { ptr_store[i64](argv, 0, hps_c_string(first, storage)) }
+    let mut i = 0
+    while i < args.len() {
+        let arg = args.index_get(i)
+        if hps_has_nul(arg) { return -1 }
+        let text = if host_os() == "windows" { hps_windows_argument(arg) } else { arg }
+        unsafe { ptr_store[i64](argv, i + 1, hps_c_string(text, storage)) }
+        i += 1
+    }
+    for pair in env { if !hps_env_pair_valid(pair.name, pair.value) { return -1 } }
+    let envp = hps_child_env(env, storage)
+    if envp == 0 { return -1 }
+    defer { unsafe { free(envp) } }
+    return unsafe {
+        if background { keel_rt_host_spawn_background(program, argv, envp) }
+        else if quiet { keel_rt_host_spawn_quiet(program, cwd, argv, envp) }
+        else { keel_rt_host_spawn(program, cwd, argv, envp) }
+    }
+}
+
+pub fn hps_executable(path: String) -> String {
+    let real = hps_real(path)
+    if real == "" || unsafe { keel_rt_host_executable_access(real) } != 0 { return "" }
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(real)) }
+    if fs == 0 { return "" }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return if unsafe { keel_fs_os_is_file(fs, host_path_basename(real)) } != 0 { real } else { "" }
+}
+
+pub fn hps_tool_in_with_suffix(directory: String, name: String, suffix: String) -> String {
+    let directory = if directory == "" { "." } else { directory }
+    let candidate = host_path_join(directory, name)
+    if suffix == "" || hps_ends_with_ignore_ascii_case(name, suffix) {
+        return hps_executable(candidate)
+    }
+    let found = hps_executable(candidate + suffix)
+    return if found == "" { hps_executable(candidate) } else { found }
+}
+
+fn hps_name_less(a: String, b: String) -> bool {
+    let al = str_len(a)
+    let bl = str_len(b)
+    let limit = if al < bl { al } else { bl }
+    let mut i = 0
+    while i < limit {
+        let ac = str_at(a, i)
+        let bc = str_at(b, i)
+        if ac != bc { return ac < bc }
+        i += 1
+    }
+    return al < bl
+}
 
 // Enumerate plain names without the newline-delimited filesystem ABI.
-fn hps_list_names(path: String, names: DomainVec[String]) -> Result[void, String] {
+pub fn hps_list_names(path: String, names: DomainVec[String]) -> Result[void, String] {
     let directory = unsafe { keel_rt_host_dir_open(path) }
     if directory == 0 { return Err("cannot enumerate " + path) }
     defer { unsafe { keel_rt_host_dir_close(directory) } }
@@ -20,6 +258,73 @@ fn hps_list_names(path: String, names: DomainVec[String]) -> Result[void, String
         if status == 0 { break }
         if name != "." && name != ".." { names.push(name) }
     }
-    names.sort_by_no_suspend(build_less)
+    names.sort_by_no_suspend(hps_name_less)
     return Ok(void)
+}
+
+pub fn hpb_strip_trailing_sep(path: String) -> String {
+    let mut end = str_len(path)
+    while end > 1 {
+        let ch = str_at(path, end - 1)
+        if ch != 47 && ch != 92 { break }
+        end -= 1
+    }
+    return if end == str_len(path) { path } else { str_slice(path, 0, end) }
+}
+
+pub fn hpb_is_link(path: String) -> bool {
+    let clean = hpb_strip_trailing_sep(path)
+    if clean == "" || clean == "/" || clean == "\\" { return false }
+    if str_len(clean) == 2 && str_at(clean, 1) == 58 { return false }
+    let mut status = DomainBytes.try_with_capacity(4) catch { return false }
+    defer status.drop()
+    let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
+    unsafe { *is_link = 0 }
+    let _ = unsafe { keel_rt_host_resolve_leaf(clean, is_link) }
+    return unsafe { *is_link } != 0
+}
+
+fn hpb_scratch_is_dir(path: String) -> bool {
+    let real = hps_real(path)
+    if real == "" { return false }
+    let fs = unsafe { keel_fs_os_open(real) }
+    if fs == 0 { return false }
+    unsafe { keel_fs_os_destroy(fs) }
+    return true
+}
+
+pub fn hpb_remove_scratch(path: String) {
+    if path != "" { hpb_remove_scratch_tree(path, 0) }
+}
+
+fn hpb_remove_scratch_tree(path: String, depth: i64) {
+    if depth > 128 { return }
+    if hpb_is_link(path) {
+        let clean = hpb_strip_trailing_sep(path)
+        if unsafe { keel_remove_file(clean) } != 0 {
+            let _removed = unsafe { keel_remove_dir(clean) }
+        }
+        return
+    }
+    if hpb_scratch_is_dir(path) {
+        let real = hps_real(path)
+        if real != "" {
+            let names = DomainVec[String].new()
+            defer names.drop()
+            let mut listed = true
+            hps_list_names(real, names) catch { listed = false }
+            if !listed { return }
+            let mut i = 0
+            while i < names.len() {
+                let name = names.index_get(i)
+                if name != "" && name != "." && name != ".." && !contains(name, "/") && !contains(name, "\\") {
+                    hpb_remove_scratch_tree(host_path_join(path, name), depth + 1)
+                }
+                i += 1
+            }
+        }
+        let _removed = unsafe { keel_remove_dir(path) }
+    } else {
+        let _removed = unsafe { keel_remove_file(path) }
+    }
 }

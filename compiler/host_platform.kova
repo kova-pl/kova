@@ -2,6 +2,7 @@ package kova_stage1
 
 import runtime_abi
 import session_config.{compile_session_config_from_env}
+import host_directory.{HpsEnvironment}
 import host_directory
 import driver_stdio
 import build_cas
@@ -17,15 +18,9 @@ import std.text.{copy_string, replace_all}
 extern "C" fn calloc(count: i64, width: i64) -> i64
 @no_suspend
 extern "C" fn free(ptr: i64)
-extern "C" fn keel_buf_data_address(buffer: i64) -> i64
 extern "C" fn fopen(path: String, mode: String) -> i64
 extern "C" fn fclose(file: i64) -> i32
 extern "C" fn fputs(text: String, file: i64) -> i32
-extern "C" fn keel_rt_host_environ() -> i64
-extern "C" fn keel_rt_host_spawn(path: String, cwd: String, argv: i64, envp: i64) -> i64
-extern "C" fn keel_rt_host_spawn_quiet(path: String, cwd: String, argv: i64, envp: i64) -> i64
-extern "C" fn keel_rt_host_spawn_background(path: String, argv: i64, envp: i64) -> i64
-extern "C" fn keel_rt_host_executable_access(path: String) -> i32
 extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
 
 pub fn standard_input_path(path: String) -> bool {
@@ -33,37 +28,20 @@ pub fn standard_input_path(path: String) -> bool {
         str_eq(path, "/dev/fd/0") || str_eq(path, "/proc/self/fd/0")
 }
 
-pub fn host_os() -> String { return unsafe { keel_rt_host_os() } }
+pub fn host_os() -> String { return host_directory.host_os() }
 pub fn host_arch() -> String { return unsafe { keel_rt_host_arch() } }
-
-pub fn host_executable_suffix() -> String {
-    return if host_os() == "windows" { ".exe" } else { "" }
+pub fn host_executable_suffix() -> String { return host_directory.host_executable_suffix() }
+fn hps_path(path: String) -> String { return host_directory.hps_path(path) }
+fn hps_real(path: String) -> String { return host_directory.hps_real(path) }
+fn hps_ends_with_ignore_ascii_case(text: String, suffix: String) -> bool {
+    return host_directory.hps_ends_with_ignore_ascii_case(text, suffix)
 }
-
-fn hps_path(path: String) -> String {
-    return if host_os() == "windows" { replace_all(path, "\\", "/") } else { path }
+pub fn hps_absolute_for(path: String, cwd: String, windows: bool) -> String {
+    return host_directory.hps_absolute_for(path, cwd, windows)
 }
-
-fn hps_has_nul(text: String) -> bool {
-    let mut i = 0
-    while i < text.len() {
-        if build_text_at(text, i) == 0 { return true }
-        i += 1
-    }
-    return false
-}
-
-fn hps_real(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
-
-fn hps_absolute_path(path: String) -> bool {
-    if host_os() == "windows" { return has_drive_root(path) || str_starts_with(path, "//") }
-    return str_starts_with(path, "/")
-}
-
-fn hps_absolute(path: String) -> String {
-    let path = hps_path(path)
-    if hps_absolute_path(path) { return path }
-    return host_path_join(hps_real("."), path)
+fn hps_absolute(path: String) -> String { return host_directory.hps_absolute(path) }
+fn hps_list_names(path: String, names: DomainVec[String]) -> Result[void, String] {
+    return host_directory.hps_list_names(path, names)
 }
 
 // Resolve symlinks in the existing prefix of a path. Overlay entries and
@@ -144,117 +122,24 @@ pub fn host_valid_test_seed(seed: String) -> i64 {
     return if hps_unsigned(seed).is_some() { 1 } else { 0 }
 }
 
-struct HpsEnvironment { name: String, value: String, }
-
 fn hps_c_string(text: String, storage: DomainVec[i64]) -> i64 {
-    let buffer = buf_new()
-    storage.push(buffer)
-    buf_push_str(buffer, text)
-    return unsafe { keel_buf_data_address(buffer) }
-}
-
-fn hps_env_key_matches(entry: i64, key: String) -> bool {
-    let mut i = 0
-    while i < str_len(key) {
-        let byte = builtin.to[i64](unsafe { ptr_load[u8](entry, i) })
-        let expected = str_at(key, i)
-        if byte == 0 { return false }
-        let actual = if host_os() == "windows" && byte >= 65 && byte <= 90 { byte + 32 } else { byte }
-        let wanted = if host_os() == "windows" && expected >= 65 && expected <= 90 { expected + 32 } else { expected }
-        if actual != wanted { return false }
-        i += 1
-    }
-    return unsafe { ptr_load[u8](entry, i) } == 61
+    return host_directory.hps_c_string(text, storage)
 }
 
 fn hps_child_env(changes: DomainVec[HpsEnvironment], storage: DomainVec[i64]) -> i64 {
-    let inherited = unsafe { keel_rt_host_environ() }
-    if inherited == 0 { return 0 }
-    let mut size = 0
-    while unsafe { ptr_load[i64](inherited, size) } != 0 { size += 1 }
-    let result = unsafe { calloc(size + changes.len() + 1, 8) }
-    if result == 0 { return 0 }
-    let mut at = 0
-    let mut i = 0
-    while i < size {
-        let entry = unsafe { ptr_load[i64](inherited, i) }
-        let mut replaced = false
-        for change in changes {
-            if hps_env_key_matches(entry, change.name) { replaced = true; break }
-        }
-        if !replaced {
-            unsafe { ptr_store[i64](result, at, entry) }
-            at += 1
-        }
-        i += 1
-    }
-    for change in changes {
-        unsafe { ptr_store[i64](result, at, hps_c_string(change.name + "=" + change.value, storage)) }
-        at += 1
-    }
-    return result
+    return host_directory.hps_child_env(changes, storage)
 }
 
-// Windows takes a command line using the CRT argument quoting rules.
-fn hps_windows_argument(text: String) -> String {
-    let out = buf_new()
-    defer { unsafe { keel_buf_free(out) } }
-    buf_push_byte(out, 34)
-    let mut slashes = 0
-    let mut i = 0
-    while i < str_len(text) {
-        let byte = str_at(text, i)
-        if byte == 92 { slashes += 1 }
-        else {
-            let mut n = if byte == 34 { slashes * 2 + 1 } else { slashes }
-            while n > 0 { buf_push_byte(out, 92); n -= 1 }
-            slashes = 0
-            buf_push_byte(out, byte)
-        }
-        i += 1
-    }
-    while slashes > 0 {
-        buf_push_str(out, "\\\\")
-        slashes -= 1
-    }
-    buf_push_byte(out, 34)
-    return copy_string(buf_as_str(out))
+pub fn hps_env_pair_valid(name: String, value: String) -> bool {
+    return host_directory.hps_env_pair_valid(name, value)
 }
 
 fn hps_run(path: String, cwd: String, args: DomainVec[String], env: DomainVec[HpsEnvironment]) -> i64 {
     return hps_start(path, cwd, args, env, false, false)
 }
 
-fn hps_start(path: String, cwd: String, args: DomainVec[String], env: DomainVec[HpsEnvironment], background: bool, quiet: bool) -> i64 {
-    if path == "" || hps_has_nul(path) || hps_has_nul(cwd) { return -1 }
-    let program = hps_absolute(path)
-    let storage = DomainVec[i64].new()
-    defer {
-        for buffer in storage { unsafe { keel_buf_free(buffer) } }
-        storage.drop()
-    }
-    let argv = unsafe { calloc(args.len() + 2, 8) }
-    if argv == 0 { return -1 }
-    defer { unsafe { free(argv) } }
-    let first = if host_os() == "windows" { hps_windows_argument(program) } else { program }
-    unsafe { ptr_store[i64](argv, 0, hps_c_string(first, storage)) }
-    let mut i = 0
-    while i < args.len() {
-        let arg = args.index_get(i)
-        if hps_has_nul(arg) { return -1 }
-        let text = if host_os() == "windows" { hps_windows_argument(arg) } else { arg }
-        unsafe { ptr_store[i64](argv, i + 1, hps_c_string(text, storage)) }
-        i += 1
-    }
-    for pair in env { if hps_has_nul(pair.value) { return -1 } }
-    let envp = hps_child_env(env, storage)
-    if envp == 0 { return -1 }
-    defer { unsafe { free(envp) } }
-    return unsafe {
-        if background { keel_rt_host_spawn_background(program, argv, envp) }
-        else if quiet { keel_rt_host_spawn_quiet(program, cwd, argv, envp) }
-        else { keel_rt_host_spawn(program, cwd, argv, envp) }
-    }
+pub fn hps_start(path: String, cwd: String, args: DomainVec[String], env: DomainVec[HpsEnvironment], background: bool, quiet: bool) -> i64 {
+    return host_directory.hps_start(path, cwd, args, env, background, quiet)
 }
 
 fn hps_argv(start: i64) -> DomainVec[String] {
@@ -343,14 +228,7 @@ pub fn host_run_test(path: String, cwd: String, sim: i64, seed: String, shrink: 
     return green
 }
 
-fn hps_executable(path: String) -> String {
-    let real = hps_real(path)
-    if real == "" || unsafe { keel_rt_host_executable_access(real) } != 0 { return "" }
-    let fs = unsafe { keel_fs_os_open(host_path_dirname(real)) }
-    if fs == 0 { return "" }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
-    return if unsafe { keel_fs_os_is_file(fs, host_path_basename(real)) } != 0 { real } else { "" }
-}
+fn hps_executable(path: String) -> String { return host_directory.hps_executable(path) }
 
 fn hps_search_dirs(list: String, tools: bool) -> DomainVec[String] {
     if list == "" { return DomainVec[String].new() }
@@ -360,12 +238,18 @@ fn hps_search_dirs(list: String, tools: bool) -> DomainVec[String] {
 
 fn hps_compiler_path(compiler: String) -> String {
     if compiler == "" { return "" }
-    if str_len(host_path_basename(compiler)) < str_len(compiler) { return hps_canonical(compiler) }
+    if str_len(host_path_basename(compiler)) < str_len(compiler) {
+        let suffix = host_executable_suffix()
+        if suffix != "" && !hps_ends_with_ignore_ascii_case(compiler, suffix) && hps_executable(compiler) == "" {
+            let with_suffix = hps_executable(compiler + suffix)
+            if with_suffix != "" { return with_suffix }
+        }
+        return hps_canonical(compiler)
+    }
     let dirs = hps_search_dirs(unsafe { keel_env_get("PATH") }, false)
     defer dirs.drop()
     for dir in dirs {
-        let from = if dir == "" { "." } else { dir }
-        let found = hps_executable(host_path_join(from, compiler))
+        let found = hps_tool_in(dir, compiler)
         if found != "" { return found }
     }
     return hps_canonical(compiler)
@@ -382,12 +266,12 @@ fn hps_safe_tool(tool: String) -> bool {
     return i > 0
 }
 
+pub fn hps_tool_in_with_suffix(directory: String, name: String, suffix: String) -> String {
+    return host_directory.hps_tool_in_with_suffix(directory, name, suffix)
+}
+
 fn hps_tool_in(directory: String, name: String) -> String {
-    let directory = if directory == "" { "." } else { directory }
-    let suffix = host_executable_suffix()
-    let candidate = host_path_join(directory, name)
-    let found = hps_executable(candidate + suffix)
-    return if found == "" && suffix != "" { hps_executable(candidate) } else { found }
+    return hps_tool_in_with_suffix(directory, name, host_executable_suffix())
 }
 
 pub fn host_find_external_tool(tool: String, compiler: String) -> String {
