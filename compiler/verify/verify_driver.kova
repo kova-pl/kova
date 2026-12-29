@@ -20,7 +20,9 @@
 //!   INFRA_ERROR   | infra_error   |  2   | Invalid CLI usage, compile/contract error, missing solver, solver crash, or I/O error
 package stage1.verify.verify_driver
 
-import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
+import stage1.verify_cache.{read_proved, publish_proved}
+import stage1.verify.proof_session.{ProofSession, proof_key, verify_function, save_function, verify_vc}
+import stage1.verify.semantic_closure.{SemanticGraph, proof_dependencies, semantic_field}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.verify.semantic_hir.{theory_diagnostic, proof_expression, proof_symbol}
 
@@ -33,7 +35,7 @@ import stage1.verify.hir_to_smt.{
     BuiltinAssumeRecord, DebugGuardRecord, FnParamSpec, FnVerifyBundle,
     TrustedPremiseRecord, UsedAxiomRecord, VERIFY_AXIOM_KERNEL_VERSION,
     VerifyVcGoal,
-    hir_build_fn_vcs_with_rlimit, hir_fn_has_contracts,
+    hir_fn_has_contracts,
 }
 import stage1.verify.smt_emit.{smt_sanitize_ident}
 import stage1.verify.verify_receipt.{
@@ -53,7 +55,7 @@ import stage1.verify.z3_runner.{
     VERIFY_STATUS_PROVED, VERIFY_STATUS_SOLVER_ERROR, VERIFY_STATUS_TIMEOUT,
     VERIFY_STATUS_UNKNOWN,
     Z3RunResult, z3_missing_solver_hint, z3_probe_solver_version,
-    z3_resolve_solver, z3_run_smt2, z3_status_name,
+    z3_resolve_solver, z3_status_name,
 }
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
@@ -311,6 +313,11 @@ impl VerifyGoalReport {
 }
 
 pub struct VerifyReport {
+    pub cache_root: String = "",
+    pub compiler_digest: String = "",
+    pub solver_digest: String = "",
+    pub function_hits: i64 = 0,
+    pub vc_hits: i64 = 0,
     pub framework: FrameworkEvidence,
     pub exit_code: i64,
     pub solver_resolved: String,
@@ -609,6 +616,7 @@ pub fn verify_selected(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContra
 pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
                       loop_owners: DomainMap[i64, u32], graph: SemanticGraph,
                       file_paths: DomainVec[String], streams: DomainVec[SyntaxTokenStream], opts: VerifyOptions,
+                      target: String, external: String, file_digest: fn(String) -> String,
                       write_file: fn(String, String) -> Result[void, String],
                       mut report: VerifyReport) -> VerifyReport {
     if !report.solver_probed {
@@ -617,7 +625,17 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
         if let Some(sp) = solver_opt {
             report.solver_resolved = sp
             report.solver_available = true
-            report.solver_version = z3_probe_solver_version(sp)
+            if report.cache_root != "" {
+                report.solver_digest = file_digest(sp)
+                if report.solver_digest == "" { report.cache_root = "" }
+            }
+            let version_key = "version:" + semantic_field(sp) + report.solver_digest
+            report.solver_version = read_proved(report.cache_root, version_key)
+            if report.solver_version == "" {
+                report.solver_version = z3_probe_solver_version(sp)
+                if report.solver_version == "unknown" { report.cache_root = "" }
+                else { let _ = publish_proved(report.cache_root, version_key, report.solver_version) }
+            }
         } else {
             report.solver_resolved = ""
             report.solver_available = false
@@ -639,6 +657,14 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
     let unroll = if opts.unroll_bound > 0 { opts.unroll_bound } else { 8 }
     let checking_receipt = opts.check_receipt_path != ""
     let export_only = opts.emit_only || !report.solver_available
+
+    let policy = sha256_hex("fv-next-2.v1" + semantic_field(report.compiler_digest) +
+        semantic_field(report.solver_resolved) + semantic_field(report.solver_digest) +
+        semantic_field(report.solver_version) + semantic_field(opts.assertion_profile) +
+        semantic_field(VERIFY_AXIOM_KERNEL_VERSION) + sha256_hex(report.axioms_source) +
+        f"{unroll}/{opts.rlimit}/" + external)
+    let session = ProofSession { root: report.cache_root, solver: report.solver_resolved,
+        policy: policy, target: target, timeout_ms: timeout_ms, unroll: unroll, rlimit: opts.rlimit }
 
     // Collect generic template def_ids that have at least one non-imported concrete instantiation.
     let instantiated_origins = DomainVec[u32].with_capacity(8)
@@ -683,14 +709,20 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
 
         report.functions_checked += 1
         report.target_functions.push(fname)
-        let bundle = hir_build_fn_vcs_with_rlimit(hir, contracts, fid, fpath, unroll, opts.rlimit)
         let symbol = proof_symbol(hir, f)
         let cone = graph.digest(symbol, components) catch err {
-            bundle.destroy()
             report.exit_code = VERIFY_EXIT_USAGE
             report.error_message = err
             return report
         }
+        let deps = proof_dependencies(graph, symbol, components)
+        let package_id = semantic_field(hir.module.pkg_name) + fpath
+        let frame = f"{f.effect_flags}/" + symbol
+        let key = proof_key(session, package_id, symbol, fname, cone, deps, frame)
+        let context = proof_key(session, package_id, symbol, fname, "canonical-vc", deps, frame)
+        let (bundle, restored) = verify_function(session, key, hir, f, contracts, fpath, streams,
+            !export_only && !checking_receipt && opts.emit_smt2_dir == "")
+        if restored { report.function_hits += 1 }
         report.target_fn_fingerprints.push(semantic_field(symbol))
         report.dep_digests.push(semantic_field(symbol) + cone)
         if let Some(root) = graph.nodes.get(symbol) {
@@ -959,7 +991,9 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             // A satisfying entry model witnesses consistency, never a counterexample.
             // A failing safety check traps before any result is returned.
             let premise = g.kind == "premise_consistency"
-            let zres = z3_run_smt2(report.solver_resolved, g.smt2, !premise, g.params, timeout_ms)
+            let (zres, vc_hit) = verify_vc(session, context, g, restored,
+                fn_trust_mode == "mode_a" && (g.proof_mode == "exact" || g.proof_mode == "inductive"))
+            if vc_hit { report.vc_hits += 1 }
             let ce_copy = if premise { DomainVec[CounterexampleBinding].new() } else { clone_ce(zres.counterexample, g.kind != "safety") }
             let contradictory = premise && zres.status == VERIFY_STATUS_PROVED
             let st_code = if contradictory { VERIFY_STATUS_FAILED }
@@ -1089,6 +1123,8 @@ pub fn verify_run_hir(hir: TypedHir, contracts: DomainVec[HirContract],
             used_axioms: target_axioms,
             trusted_entry_points: target_teps,
         })
+
+        if fn_all_proved && !restored { save_function(session, key, bundle) }
 
         // Strict Mode A soundness gate: ONLY export PCO proved facts when ALL goals
         // of the function are Z3-proved AND zero `@trusted_premise` / `builtin.assume` exist.
@@ -1816,6 +1852,8 @@ pub fn verify_format_json(report: VerifyReport) -> String {
     defer jb.close()
     jb.begin_object()
     jb.field_str("schema", "kova.verify.v1")
+    jb.field_i64("function_cache_hits", report.function_hits)
+    jb.field_i64("vc_cache_hits", report.vc_hits)
     write_framework_fields(jb, report.framework)
     jb.field_str("framework_digest", framework_digest(report.framework, rdigest))
     jb.field_str("verifier_version", report.identity.verifier_version)

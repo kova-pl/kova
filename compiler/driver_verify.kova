@@ -10,7 +10,7 @@ package kova_stage1
 
 import driver_check.{driver_discover_sources, driver_sources_destroy}
 import driver_cli.{DRIVER_SUCCESS, DRIVER_USAGE, driver_unsigned, driver_write}
-import host_frontend_cache.{hfc_read_bytes}
+import host_frontend_cache.{hfc_read_bytes, hfc_file_digest_cached}
 import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
 import kinds.{TOK_AT, TOK_IDENT, TOK_STR}
 import kova_obs_core.{kova_obs_header}
@@ -1096,19 +1096,24 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             return report
         }
     }
+    let ffi_policy = semantic_field(plan.trusted_pure_ffi_csv)
     // All proof parts are now independent of the query database.
     db.destroy()
     db_live = false
-    let selected = report.target_functions.len()
-    report = verify_run_hir(hir, contracts, loop_owners, graph, file_paths, streams, opts, |path: String, text: String| -> Result[void, String] {
-        return driver_tool_write(path, text)
-    }, report)
-    if selected < report.target_functions.len() && report.error_message == "" {
+    let mut external = ""
+    if graph.nodes.len() > 0 {
         verify_external_inputs(norm, report) catch err {
             report.exit_code = VERIFY_EXIT_USAGE
             report.error_message = "cannot bind verification inputs for " + norm + ": " + err
+            return report
         }
+        external = semantic_field(report.dep_digests.index_get(report.dep_digests.len() - 1)) +
+            semantic_field(report.lock_digests.index_get(report.lock_digests.len() - 1))
     }
+    report = verify_run_hir(hir, contracts, loop_owners, graph, file_paths, streams, opts,
+        qbuild_resolve_direct_triple(""), external + ffi_policy,
+        |path: String| -> String { return hfc_file_digest_cached(path, "") catch { "" } },
+        |path: String, text: String| -> Result[void, String] { return driver_tool_write(path, text) }, report)
     return report
 }
 
@@ -2821,6 +2826,16 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
 
     let mut report = VerifyReport.new()
     defer report.destroy()
+    if !opts.emit_only && opts.check_receipt_path == "" && (env_get("KOVA_NO_CACHE") ?? "") != "1" &&
+        (env_get("KEEL_NO_CACHE") ?? "") != "1" {
+        let home = env_get("HOME") ?? ""
+        let base = env_get("KOVA_GLOBAL_CACHE_DIR") ?? (if home == "" { "" } else { host_path_join(home, ".cache/kova") })
+        let dir = env_get("KOVA_VERIFY_CACHE_DIR") ?? (if base == "" { "" } else { host_path_join(base, "verify-v1") })
+        if dir != "" && hps_create_directory(dir) {
+            report.compiler_digest = hfc_file_digest_cached(compiler_exe, "") catch { "" }
+            if report.compiler_digest != "" { report.cache_root = dir }
+        }
+    }
     let wave_a_obligations = DomainVec[G2Obligation].with_capacity(16)
     defer wave_a_obligations.destroy()
     let mut wi: i64 = 0

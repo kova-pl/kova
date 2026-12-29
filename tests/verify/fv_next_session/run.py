@@ -33,6 +33,59 @@ class Session(unittest.TestCase):
                                "\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\n" + body)
         self.solver.chmod(0o755)
 
+    def test_reuse(self):
+        self.install('exec z3 "$@"\n')
+        src = """
+@ensures(result == x)
+fn callee(x: i32) -> i32 { return x }
+@ensures(result == x)
+fn caller(x: i32) -> i32 { return callee(x) }
+fn unrelated() -> i32 { return 1 }
+"""
+        def caller(text):
+            return self.verify(text, "--fn", "caller")
+
+        cold = caller(src)
+        calls = self.calls.read_text()
+        self.assertIn("-smt2", calls)
+        warm = caller(src)
+        self.assertEqual(cold["receipt_digest"], warm["receipt_digest"])
+        self.assertEqual(warm["function_cache_hits"], 1)
+        self.assertEqual(caller(src.replace("return 1", "return 2"))["function_cache_hits"], 1)
+        self.assertEqual(calls, self.calls.read_text())
+        changed = caller(src.replace("result == x", "result >= x", 1))
+        self.assertEqual(changed["function_cache_hits"], 0)
+        self.assertNotEqual(calls, self.calls.read_text())
+
+    def test_independent_vcs(self):
+        self.install('exec z3 "$@"\n')
+        src = """
+@requires(x > 1)
+@ensures(result > 0 && result == x)
+fn positive(x: i32) -> i32 { return x }
+"""
+        cold = self.verify(src)
+        warm = self.verify(src)
+        self.assertEqual(warm["function_cache_hits"], 1)
+        self.assertEqual(warm["receipt_digest"], cold["receipt_digest"])
+        changed = self.verify(src.replace("result > 0", "result >= 1"))
+        self.assertEqual(changed["function_cache_hits"], 0)
+        self.assertGreater(changed["vc_cache_hits"], 0)
+        for path in (self.root / "cache").glob("*.proof"):
+            path.write_bytes(path.read_bytes()[:-1])
+        before = self.calls.read_text()
+        rerun = self.verify(src)
+        self.assertEqual(rerun["function_cache_hits"] + rerun["vc_cache_hits"], 0)
+        self.assertNotEqual(before, self.calls.read_text())
+
+    def test_no_diagnostic_hits(self):
+        src = "@ensures(result == x)\nfn same(x: i32) -> i32 { return x }\n"
+        for answer, code in [("echo timeout", 10), ("exit 1", 2), ("echo unknown", 10)]:
+            self.install(answer + "\n")
+            for _ in range(2):
+                r = self.verify(src, code=code)
+                self.assertEqual(r["function_cache_hits"] + r["vc_cache_hits"], 0)
+
     def test_deadline(self):
         self.install("""case "$(cat)" in
   *product*) sleep 0.09; echo unknown ;;
