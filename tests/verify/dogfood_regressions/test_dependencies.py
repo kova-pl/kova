@@ -55,7 +55,8 @@ class Dependencies(unittest.TestCase):
         self.package("app", 'deps: { left: { package: "alpha", path: "../alpha" }, '
                      'right: { package: "beta", path: "../beta" } }')
         self.write("app/selective.kova", "import left.{answer}\nimport right.{answer as other}\n"
-                   "@test\nfn test_selective() -> void { assert(answer() == 11); assert(other() == 22) }")
+                   "@test\nfn test_selective() -> void { assert(answer() == 11); assert(other() == 22); "
+                   "let f = other; assert(f() == 22); assert((answer)() == 11) }")
         self.write("app/qualified.kova", "import left\nimport right\n"
                    "@test\nfn test_qualified() -> void { assert(left.answer() == 11); assert(right.answer() == 22) }")
         for locked in (False, True):
@@ -79,11 +80,13 @@ class Dependencies(unittest.TestCase):
         self.package("beta")
         self.write("beta/src/lib.kova", "package other.alpha\npub fn answer() -> i64 { return 22 }")
         self.package("app", 'deps: { alpha: { path: "../alpha" }, beta: { path: "../beta" } }')
-        for imports, call in (("import alpha.{answer}\nimport beta", "answer()"),
-                              ("import alpha\nimport beta", "alpha.answer()")):
-            with self.subTest(call=call):
-                self.write("app/missing.kova", imports + "\n@test\nfn test_missing() -> void { "
-                           f"assert({call} == 22) }}")
+        for selection, body in ((".{answer}", "assert(answer() == 22)"),
+                                ("", "assert(alpha.answer() == 22)"),
+                                (".{answer}", "assert((answer)() == 22)"),
+                                (".{answer}", "let f = answer; assert(f() == 22)")):
+            with self.subTest(body=body):
+                self.write("app/missing.kova", f"import alpha{selection}\nimport beta\n@test\n"
+                           f"fn test_missing() -> void {{ {body} }}")
                 self.kova("test", "missing.kova", error="unresolved identifier `alpha.answer`")
         self.package("alpha", source="pub fn answer() -> i64 { return 11 }")
         self.write("app/both.kova", "import alpha.{answer}\nimport beta\n@test\n"
