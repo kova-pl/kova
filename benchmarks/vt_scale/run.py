@@ -46,6 +46,7 @@ PROBES = {
     "E1": "edf",
 }
 WORKLOADS = (*SOURCES, *FEATURES)
+SOURCES["T1"] = "shard_compare"
 ECHO = ("I1", "I2")
 ADAPTERS = ("S1", "S2", "L1", "I1")
 MAC = sys.platform == "darwin"
@@ -330,7 +331,10 @@ def configurations(args):
         workers = [args.workers]
         producers = [0]
         policies = ["default"]
-        if w == "P1":
+        modes = ["ws"]
+        if w == "T1":
+            modes = ["ws", "tpc"]
+        elif w == "P1":
             policies = ["default", "custom", "batch"]
         elif w == "E1":
             workers = [1]
@@ -346,15 +350,17 @@ def configurations(args):
             producers = args.producer_grid or grid
             if w == "M1":
                 workers = [1]
-        for n, k, p, policy in itertools.product(counts, workers, producers, policies):
+        for n, k, p, policy, mode in itertools.product(
+            counts, workers, producers, policies, modes
+        ):
             yield (
                 w,
                 dict(
                     size=n,
                     workers=k,
                     producers=p,
-                    shards=0,
-                    mode="ws",
+                    shards=k if mode == "tpc" else 0,
+                    mode=mode,
                     policy=policy,
                     channel_capacity=int(w == "L1"),
                     payload_bytes=32 if w in ECHO else 0,
@@ -384,6 +390,8 @@ def implementation(profile, w, cfg):
         return "Rust Tokio async executor"
     if profile == "go":
         return "Go goroutines"
+    if w == "T1":
+        return "native callback submission with " + cfg["mode"]
     if w == "E1":
         return "single-owner EDF queue, priorities 0..3, deadlines 0.1..3.2 ms"
     if w == "P1":

@@ -1,0 +1,112 @@
+// Matched native callbacks with the Step-0 shard and WS ABIs. Only the
+// creating thread drives and closes a shard. The main thread submits remotely.
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.sync.{Channel, SendPermit}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.text.{parse_i64}
+import std.time.{Deadline}
+
+extern "C" fn getenv(name: String) -> String
+extern "C" fn calloc(count: i64, stride: i64) -> i64
+extern "C" fn free(address: i64)
+extern "C" fn keel_ws_sched_create(workers: i64, limit: i64) -> i64
+extern "C" fn keel_ws_sched_spawn(pool: i64, entry: extern "C" fn(i64) -> void, arg: i64) -> i32
+extern "C" fn keel_ws_sched_destroy(pool: i64)
+extern "C" fn keel_local_sched_create(limit: i64) -> i64
+extern "C" fn keel_local_sched_destroy(pool: i64)
+extern "C" fn kova_sched_shard_create(pool: i64, id: u32) -> i64
+extern "C" fn kova_sched_shard_submit(shard: i64, entry: extern "C" fn(i64) -> void, arg: i64) -> bool
+extern "C" fn kova_sched_shard_drive(shard: i64, until: i64) -> i32
+extern "C" fn kova_sched_shard_close(shard: i64)
+
+struct Receipt { id: i64, latency: i64 }
+@unique
+struct Job { id: i64, start: i64, permit: SendPermit[Receipt] }
+
+fn owner(index: i64, ready: Channel[i64], stop: Channel[i64]) {
+    let pool = unsafe { keel_local_sched_create(0) }
+    assert(pool != 0)
+    defer unsafe { keel_local_sched_destroy(pool) }
+    let shard = unsafe { kova_sched_shard_create(pool, builtin.truncate[u32](index)) }
+    assert(ready.send(shard).is_ok())
+    if shard == 0 { return }
+    defer unsafe { kova_sched_shard_close(shard) }
+    while true {
+        if let Some(_) = stop.try_recv() { return }
+        let status = unsafe { kova_sched_shard_drive(shard, monotonic_now_ns() + 1000000) }
+        assert(status >= 0)
+    }
+}
+
+fn main() -> i64 {
+    let count = parse_i64(unsafe { getenv("VT_N") }) ?? 0
+    let workers = parse_i64(unsafe { getenv("VT_WORKERS") }) ?? 0
+    let tpc = unsafe { getenv("VT_MODE") } == "tpc"
+    if workers <= 0 || count <= 0 { return 1 }
+    let ready = Channel[i64].new(workers)
+    defer ready.destroy()
+    let stop = Channel[i64].new(workers)
+    defer stop.destroy()
+    let out = Channel[Receipt].new(count)
+    defer out.destroy()
+    let stride = builtin.size_of[Job]()
+    let base = unsafe { calloc(count, stride) }
+    assert(base != 0)
+    defer unsafe { free(base) }
+    let mut owners = Vec[TaskMgr].with_capacity(workers)
+    let mut targets = Vec[i64].with_capacity(workers)
+    let mut available = true
+    let mut pool = 0
+    if tpc {
+        for i in 0..workers {
+            let thread = TaskMgr.isolated(1, 0)
+            owners.push(thread)
+            assert(thread.spawn(move || { owner(i, ready, stop) }).is_ok())
+            let shard = ready.recv() catch { return 2 }
+            targets.push(shard)
+            if shard == 0 { available = false }
+        }
+    } else {
+        pool = unsafe { keel_ws_sched_create(workers, 0) }
+        assert(pool != 0)
+    }
+    let callback: extern "C" fn(i64) -> void = |address: i64| {
+        let job = unsafe { ptr_load[Job](address, 0) }
+        let Job { id: id, start: issued, permit: permit } = move job
+        permit.send(Receipt { id: id, latency: monotonic_now_ns() - issued })
+    }
+    let mut samples = Vec[i64].with_capacity(count)
+    let mut sum = 0
+    let start = monotonic_now_ns()
+    if available {
+        for i in 0..count {
+            let address = base + i * stride
+            let permit = out.reserve() catch { return 4 }
+            unsafe { ptr_store[Job](address, 0, Job { id: i + 1, start: monotonic_now_ns(), permit: move permit }) }
+            if tpc {
+                let shard = targets[i % workers]
+                assert(unsafe { kova_sched_shard_submit(shard, callback, address) })
+            } else {
+                assert(unsafe { keel_ws_sched_spawn(pool, callback, address) } == 0)
+            }
+        }
+        for _ in 0..count {
+            let receipt = out.recv() catch { return 3 }
+            samples.push(receipt.latency)
+            sum += receipt.id
+        }
+    }
+    let elapsed = monotonic_now_ns() - start
+    if tpc {
+        for _ in 0..workers { assert(stop.send(1).is_ok()) }
+        for i in 0..workers {
+            assert(owners[i].join(Deadline.none()))
+            owners[i].destroy()
+        }
+    } else { unsafe { keel_ws_sched_destroy(pool) } }
+    if !available { return 77 }
+    println("result " + fmt_i64(elapsed) + " " + fmt_i64(samples.len()) + " " + fmt_i64(sum))
+    for i in 0..count { println(fmt_i64(samples[i])) }
+    return 0
+}
