@@ -30,6 +30,7 @@ MUTANTS = {
     "unstarted_drop": "frame",
     "store_first": "generation",
     "skip_defer": "defer",
+    "skip_errdefer": "errdefer",
     "consume_parent": "leak",
 }
 
@@ -63,7 +64,7 @@ class Machine:
         self.solver.set(timeout=60000)
         self.actions = [z.BitVec(f"op_{i}", 6) for i in range(depth)]
         self.bad = {key: [] for key in ("double", "leak", "uninit", "generation",
-                                        "frame", "guard", "defer")}
+                                        "frame", "guard", "defer", "errdefer")}
         self.events = []
         self.masks = []
         zero = z.BitVecVal(0, depth)
@@ -79,7 +80,7 @@ class Machine:
         loop = pos(0)
         done = suspended = pair_armed = False
         markers = []
-        pending = zero
+        pending = pending_error = zero
         for i, action in enumerate(self.actions, 1):
             self.solver.add(z.ULT(action, len(OPS)))
 
@@ -195,17 +196,25 @@ class Machine:
             # skips AUX_A (errdefer) except on the error arm of TRY.
             markers.append((pos(i), has("defer", "errdefer"), has("errdefer")))
             pending = pending | z.If(has("defer"), fresh, zero)
+            pending_error = pending_error | z.If(has("errdefer"), fresh, zero)
             for j, (stamp, active, error_only) in enumerate(markers):
                 pop = z.Or(end, z.And(local, z.UGT(stamp, loop)))
                 fire = z.And(active, pop, z.Or(z.Not(error_only), has("error")),
-                             mutant != "skip_defer")
+                             mutant != "skip_defer",
+                             z.Not(z.And(error_only, mutant == "skip_errdefer")))
                 events.append(Event(fire, stamp, "defer", "", zero))
                 bit = z.BitVecVal(1 << j, depth)
-                self.bad["defer"].append(z.And(fire, z.If(error_only, z.Not(has("error")),
-                                                          pending & bit == 0)))
+                # Check discharge at this scope boundary, even on an open
+                # prefix. A normal pop retires error-only registrations.
+                self.bad["defer"].append(z.And(fire, z.Not(error_only)) !=
+                                         z.And(pop, pending & bit != 0))
+                self.bad["errdefer"].append(z.And(fire, error_only) !=
+                                            z.And(pop, has("error"), pending_error & bit != 0))
                 pending = pending & ~z.If(fire, bit, zero)
+                pending_error = pending_error & ~z.If(z.Or(fire, z.And(pop, z.Not(has("error")))), bit, zero)
                 markers[j] = stamp, z.And(active, z.Not(pop)), error_only
             self.bad["defer"].append(z.And(end, pending != 0))
+            self.bad["errdefer"].append(z.And(has("error"), pending_error != 0))
             self.events.append(events)
             loop = z.If(has("loop"), pos(i), z.If(local, pos(0), loop))
             done = z.Or(done, end)

@@ -42,6 +42,19 @@ class BoundedTests(unittest.TestCase):
         self.assertEqual(result, z.unsat, m.trace(m.solver.model()) if result == z.sat
                          else m.solver.reason_unknown())
 
+    def test_missing_errdefer(self):
+        path = ["errdefer", "error"]
+        clean = Machine()
+        self.assertEqual(clean.replay(path)[-1][2], [("defer", "", 0)])
+        for fault in ("skip_defer", "skip_errdefer"):
+            with self.subTest(fault=fault):
+                m = Machine(mutant=fault)
+                self.assertEqual(m.solver.check(m.path(path), m.violation("errdefer")), z.sat)
+                self.assertEqual(m.replay(path)[-1][2], [])
+        for path in (["errdefer", "return"], ["loop", "errdefer", "break", "error"]):
+            self.assertEqual(clean.replay(path)[-1][2], [])
+            self.assertEqual(clean.solver.check(clean.path(path), clean.violation()), z.unsat)
+
     def test_mutants(self):
         clean = Machine()
         for fault, property_name in MUTANTS.items():
