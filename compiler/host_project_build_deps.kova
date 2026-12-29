@@ -277,15 +277,36 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
 }
 
 pub struct DependencyRoot {
-    pub root: String,
+    pub importer: String,
+    pub alias: String,
     pub package: String,
+    pub source: String,
     pub entry: String
 }
 
-fn hpb_collect_dependency_roots(sources: DomainVec[DependencySource], roots: DomainVec[DependencyRoot]) {
-    for dep in sources {
-        let entry = hpb_dependency_entry(dep, hpb_dependency_source(dep))
-        roots.push(DependencyRoot { root: dep.root, package: dep.package, entry: entry })
+// The lock solver keeps one source per package. Recover every edge (including
+// multiple aliases for a shared provider) from the selected manifests.
+fn hpb_collect_dependency_roots(root: String, manifest: DomainBuildManifest,
+    sources: DomainVec[DependencySource], roots: DomainVec[DependencyRoot]) {
+    let selected = DomainMap[String, i64].new()
+    defer selected.destroy()
+    for i in 0..sources.len() {
+        let _ = selected.insert(sources.index_get(i).package, i)
+    }
+    for i in 0..(sources.len() + 1) {
+        let importer = if i == 0 { root } else { sources.index_get(i - 1).root }
+        let owner = if i == 0 { manifest } else { sources.index_get(i - 1).manifest }
+        for group in 0..3 {
+            for dep in hpb_dependency_group(owner, group) {
+                let Some(idx) = selected.get(dep.package) else { continue }
+                let provider = sources.index_get(idx)
+                let source = hpb_dependency_source(provider)
+                roots.push(DependencyRoot {
+                    importer: importer, alias: dep.alias, package: dep.package, source: source,
+                    entry: hpb_dependency_entry(provider, source)
+                })
+            }
+        }
     }
 }
 
@@ -337,7 +358,7 @@ pub fn host_load_dependency_roots(input: String) -> Result[(bool, DomainVec[Depe
             let sources = DomainVec[DependencySource].new()
             defer dependency_sources_destroy(sources)
             hpb_load_dependencies(location.root, parsed, workspace, sources)?
-            hpb_collect_dependency_roots(sources, roots)
+            hpb_collect_dependency_roots(location.root, parsed.manifest, sources, roots)
         }
         ok = true
         return Ok((false, roots))
@@ -360,7 +381,7 @@ pub fn host_load_dependency_roots(input: String) -> Result[(bool, DomainVec[Depe
     let dependencies = fetch_visit(state, location.root, parsed.manifest, parsed.git_sources, "")?
     dependencies.drop()
     fetch_solver_apply(state)?
-    hpb_collect_dependency_roots(state.sources, roots)
+    hpb_collect_dependency_roots(location.root, parsed.manifest, state.sources, roots)
     ok = true
     return Ok((true, roots))
 }
