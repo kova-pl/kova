@@ -1,3 +1,4 @@
+// verify_cmd: bash tests/verify/vt_stackless_spawn/verify.sh
 //! Zero-KIR Direct Emitter helpers: `H2cCtx`, `PodBuilder`, type/trait/numeric
 //! mapping, `$poly` dyn coercion, atomic intrinsics, and `Field` projection helpers.
 package stage1.pir.hir_to_cbpir_agg
@@ -171,7 +172,7 @@ pub struct PodBuilder {
     pub cur_scope_id: u32,
     pub next_local_ord: u32,
     pub next_tmp_ord: u32,
-    pub lower_expr_hook: Option[fn(H2cCtx, PodBuilder, u32) -> Result[(u32, PodBuilder), String]],
+    pub lower_expr_hook: Option[fn(H2cCtx, PodBuilder, u32, TypeId) -> Result[(u32, PodBuilder), String]],
 }
 
 fn h2c_invalidate_address_aliases(pool: CbpirInternPool, ins: CbpirInst,
@@ -309,8 +310,13 @@ impl PodBuilder {
     }
 
     pub fn invoke_lower_expr(self, mut ctx: H2cCtx, expr_id: u32) -> Result[(u32, PodBuilder), String] {
+        return self.invoke_lower_expr_with_tail_type(mut ctx, expr_id, HIR_NONE)
+    }
+
+    pub fn invoke_lower_expr_with_tail_type(self, mut ctx: H2cCtx, expr_id: u32,
+                                            tail_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
         if let Some(hook) = self.lower_expr_hook {
-            return hook(ctx, self, expr_id)
+            return hook(ctx, self, expr_id, tail_hir_ty)
         }
         let vid = self.emit_val(CBPIR_OP_VOID_VAL, 0, ctx.void_tid, 0, 0, 0, AstSpan { col: 0, line: 0, tok_start: 0, tok_end: 0, file_id: 0 })
         return Ok((vid, self))
@@ -2000,10 +2006,9 @@ fn h2c_emit_sl_entry_decl(mut ctx: H2cCtx, orig_cb_fid: u32, is_vtable_method: b
 pub fn h2c_get_or_emit_sl_vinit_decl(mut ctx: H2cCtx, susp_cb_fid: u32, is_vtable_method: bool) -> Result[u32, String] {
     let key = (h2c_i64(susp_cb_fid) << 1) | (if is_vtable_method { 1 } else { 0 })
     if let Some(existing) = ctx.sl_vinit_cache.get(key) { return Ok(existing) }
-    let orig = ctx.pool.funcs.index_get(h2c_i64(susp_cb_fid))
-    let has_env = h2c_has_env_or_self_param0(ctx, orig, false)
-    let suffix = if is_vtable_method || !has_env { "$sl_vinit" } else { "$sl_init" }
-    let r = h2c_emit_sl_entry_decl(mut ctx, susp_cb_fid, is_vtable_method, suffix, 0)?
+    // A callable always takes (environment, context, args..., output).
+    // Reserve $sl_init for the splitter's context-first direct entry.
+    let r = h2c_emit_sl_entry_decl(mut ctx, susp_cb_fid, is_vtable_method, "$sl_vinit", 0)?
     let _ = ctx.sl_vinit_cache.insert(key, r.0)
     return Ok(r.0)
 }
