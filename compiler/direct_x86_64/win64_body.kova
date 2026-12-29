@@ -42,7 +42,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SHR, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
     CBPIR_OP_SUB, CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP, CBPIR_TY_ARRAY,
-    CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
+    CBPIR_TY_I128, CBPIR_TY_U128, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
     CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_WRAP_ERR, CBPIR_WRAP_NONE,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirFuncDecl,
     CbpirInst, CbpirPod,
@@ -316,12 +316,44 @@ fn win64_trap_if(b: Win64Body, fault: X64Cond, kind: u64, message: String) -> Re
     return Ok(void)
 }
 
+fn compare_cond(op: u16, signed: bool) -> X64Cond {
+    return if op == CBPIR_OP_EQ { X64Cond.E } else if op == CBPIR_OP_NE { X64Cond.Ne }
+            else if op == CBPIR_OP_LT { if signed { X64Cond.L } else { X64Cond.B } }
+            else if op == CBPIR_OP_LE { if signed { X64Cond.Le } else { X64Cond.Be } }
+            else if op == CBPIR_OP_GT { if signed { X64Cond.G } else { X64Cond.A } }
+            else { if signed { X64Cond.Ge } else { X64Cond.Ae } }
+}
+
 fn binary_op(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slot, checked: bool) -> Result[void, DirectError] {
     let c = b.code
     let a = reg_rax()
     let r = reg_rcx()
     let bits = x.size * 8
     if b.cur.is_float(x.tid) { return float_binary(b, op, x, y, dst) }
+    if bits == 128 && x.tid == y.tid && (op == CBPIR_OP_EQ || op == CBPIR_OP_NE ||
+            op == CBPIR_OP_LT || op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE) {
+        let t = b.cur.type_row(x.tid)?
+        if t.kind != CBPIR_TY_I128 && t.kind != CBPIR_TY_U128 {
+            return Err(DirectError.Fallback("non-integer comparison"))
+        }
+        // Only the high word carries the sign. Break ties with unsigned low words.
+        let low = c.new_label()
+        let done = c.new_label()
+        c.load_mem(a, reg_rsp(), x.off + 8, 8, false)
+        c.load_mem(r, reg_rsp(), y.off + 8, 8, false)
+        c.alu_rr(ALU_CMP, a, r, 64)
+        c.jcc_label(X64Cond.E, low)
+        c.setcc_zx64(compare_cond(op, x.signed), a)
+        c.jmp_label(done)
+        c.bind_label(low)
+        c.load_mem(a, reg_rsp(), x.off, 8, false)
+        c.load_mem(r, reg_rsp(), y.off, 8, false)
+        c.alu_rr(ALU_CMP, a, r, 64)
+        c.setcc_zx64(compare_cond(op, false), a)
+        c.bind_label(done)
+        c.store_mem(a, reg_rsp(), dst.off, dst.size)
+        return Ok(void)
+    }
     if bits > 64 || y.size > 8 || x.size == 0 || y.size == 0 {
         return Err(DirectError.Fallback("non-integer binary operation"))
     }
@@ -371,11 +403,7 @@ fn binary_op(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slot, 
         c.alu_rr(if op == CBPIR_OP_BIT_AND { ALU_AND } else if op == CBPIR_OP_BIT_OR { ALU_OR } else { ALU_XOR }, a, r, bits)
     } else {
         c.alu_rr(ALU_CMP, a, r, bits)
-        let cc = if op == CBPIR_OP_EQ { X64Cond.E } else if op == CBPIR_OP_NE { X64Cond.Ne }
-            else if op == CBPIR_OP_LT { if x.signed { X64Cond.L } else { X64Cond.B } }
-            else if op == CBPIR_OP_LE { if x.signed { X64Cond.Le } else { X64Cond.Be } }
-            else if op == CBPIR_OP_GT { if x.signed { X64Cond.G } else { X64Cond.A } }
-            else { if x.signed { X64Cond.Ge } else { X64Cond.Ae } }
+        let cc = compare_cond(op, x.signed)
         c.setcc_zx64(cc, a)
     }
     c.store_mem(a, reg_rsp(), dst.off, dst.size)
