@@ -1,6 +1,17 @@
 //! Physical storage for coroutine activations.
 package stage1.pir.pir_coro_layout
 
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_F32, CBPIR_TY_F64,
+    CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I128,
+    CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
+    CBPIR_TY_STRUCT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_FNPTR,
+    CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_BYTES,
+    CBPIR_TY_ISIZE, CBPIR_TY_USIZE, CbpirField, CbpirInternPool,
+}
+import stage1.pir.pir_coro_liveness.{CoroLive}
+import stage1.storage.vec.{DomainVec}
+
 pub fn cleanup_word_count(sites: i64) -> i64 {
     if sites == 0 { return 1 }
     return 1 + (sites - 1) / 64
@@ -9,4 +20,142 @@ pub fn cleanup_word_count(sites: i64) -> i64 {
 pub fn cleanup_bit(site: u32) -> u64 {
     let one: u64 = 1
     return one << builtin.to[u64](site % 64)
+}
+
+// 'bytes' is an upper bound for embedding. Only target-independent exact
+// layouts may serve as storage for a different type. Other layouts retain
+// their original CBPIR type so the backend supplies their size and padding.
+pub struct StorageShape {
+    pub bytes: i64,
+    pub alignment: u32,
+    pub exact: bool,
+}
+
+fn shape(size: i64, alignment: u32, exact: bool) -> StorageShape {
+    return StorageShape { bytes: size, alignment: alignment, exact: exact }
+}
+
+pub fn storage_shape(pool: CbpirInternPool, tid: u32, depth: i64) -> StorageShape {
+    if tid == CBPIR_NONE || depth > 48 { return shape(-1, 1, false) }
+    let t = pool.types.index_get(builtin.to[i64](tid))
+    let k = t.kind
+    if k == CBPIR_TY_I8 || k == CBPIR_TY_U8 || k == CBPIR_TY_BOOL { return shape(1, 1, true) }
+    if k == CBPIR_TY_I16 || k == CBPIR_TY_U16 { return shape(2, 2, true) }
+    if k == CBPIR_TY_I32 || k == CBPIR_TY_U32 || k == CBPIR_TY_F32 || k == CBPIR_TY_CHAR {
+        return shape(4, 4, true)
+    }
+    if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 || k == CBPIR_TY_F64 { return shape(8, 8, true) }
+    if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 { return shape(16, 16, true) }
+    if k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF ||
+        k == CBPIR_TY_FNPTR || k == CBPIR_TY_ISIZE || k == CBPIR_TY_USIZE { return shape(8, 8, false) }
+    if k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT { return shape(16, 8, false) }
+    if k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES { return shape(24, 8, false) }
+    if k == CBPIR_TY_ARRAY {
+        let elem = storage_shape(pool, t.first, depth + 1)
+        if elem.bytes < 0 || builtin.to[i64](t.second) >= pool.consts.len() {
+            return shape(-1, elem.alignment, false)
+        }
+        let n = pool.consts.index_get(builtin.to[i64](t.second)).bits_or_off
+        if n > 0x7fffffff || elem.bytes > 0x7fffffff { return shape(-1, elem.alignment, false) }
+        return shape(builtin.lossy_to[i64](n) * elem.bytes, elem.alignment, elem.exact)
+    }
+    let mut alignment: u32 = if t.align > 0 { t.align } else { 1 }
+    if k != CBPIR_TY_STRUCT { return shape(-1, alignment, false) }
+    let mut bytes: i64 = 0
+    for i in 0..builtin.to[i64](t.extra_len) {
+        let f = pool.fields.index_get(builtin.to[i64](t.extra_start) + i)
+        let item = storage_shape(pool, f.type_id, depth + 1)
+        let a = if item.alignment > f.align { item.alignment } else { f.align }
+        if a > alignment { alignment = a }
+        if bytes < 0 || item.bytes < 0 || item.bytes > 0x7fffffff { bytes = -1 }
+        else { bytes += item.bytes + builtin.to[i64](a) - 1 }
+    }
+    if bytes < 0 { return shape(-1, alignment, false) }
+    return shape(bytes + builtin.to[i64](alignment) - 1, alignment, false)
+}
+
+struct Candidate {
+    slot: i64,
+    field: CbpirField,
+    shape: StorageShape,
+}
+
+fn precedes(a: Candidate, b: Candidate) -> bool {
+    if a.shape.alignment != b.shape.alignment { return a.shape.alignment > b.shape.alignment }
+    if a.shape.bytes != b.shape.bytes { return a.shape.bytes > b.shape.bytes }
+    return a.slot < b.slot
+}
+
+pub fn storage_fits(dst: StorageShape, src: StorageShape) -> bool {
+    return dst.exact && src.exact && src.bytes > 0 && dst.bytes >= src.bytes && dst.alignment >= src.alignment
+}
+
+// Greedy coloring over logical binding/SSA indices. Each linked list contains
+// all occupants of a color, not just the most recently assigned one.
+pub fn color_frame(pool: CbpirInternPool, frame: u32, first: u32, live: CoroLive,
+                   physical: DomainVec[u32]) {
+    let mut ty = pool.types.index_get(builtin.to[i64](frame))
+    let base = builtin.to[i64](ty.extra_start + first)
+    let n = live.persistent.len()
+    let order = DomainVec[Candidate].with_capacity(n); defer order.drop()
+    let colors = DomainVec[Candidate].with_capacity(n); defer colors.drop()
+    let heads = DomainVec[i64].with_capacity(n); defer heads.drop()
+    let links = DomainVec[i64].with_capacity(n); defer links.drop()
+    for i in 0..n {
+        physical.push(CBPIR_NONE)
+        links.push(-1)
+        if !live.persistent.index_get(i) { continue }
+        let f = pool.fields.index_get(base + i)
+        order.push(Candidate { slot: i, field: f, shape: storage_shape(pool, f.type_id, 0) })
+    }
+    order.sort_by(precedes)
+    for i in 0..order.len() {
+        let c = order.index_get(i)
+        let mut selected = colors.len()
+        if !live.pinned.index_get(c.slot) {
+            for j in 0..colors.len() {
+                let other = colors.index_get(j)
+                if c.field.type_id != other.field.type_id && !storage_fits(other.shape, c.shape) { continue }
+                let mut prev = heads.index_get(j)
+                while prev >= 0 && !live.interferes(c.slot, prev) { prev = links.index_get(prev) }
+                if prev < 0 { selected = j; break }
+            }
+        }
+        if selected == colors.len() {
+            colors.push(c)
+            heads.push(-1)
+            let mut f = c.field
+            f.align = c.shape.alignment
+            if f.align > ty.align { ty.align = f.align }
+            let _ = pool.fields.set(base + selected, f)
+        }
+        let _ = links.set(c.slot, heads.index_get(selected))
+        let _ = heads.set(selected, c.slot)
+        let _ = physical.set(c.slot, first + builtin.lossy_to[u32](selected))
+    }
+    let mut next = colors.len()
+    for i in n..builtin.to[i64](ty.extra_len - first) {
+        physical.push(first + builtin.lossy_to[u32](next))
+        let _ = pool.fields.set(base + next, pool.fields.index_get(base + i))
+        next += 1
+    }
+    ty.extra_len = first + builtin.lossy_to[u32](next)
+    let _ = pool.types.set(builtin.to[i64](frame), ty)
+}
+
+// The staged fields need not be at the end of the pool after probing calls.
+pub fn append_frame_field(pool: CbpirInternPool, frame: u32, field: CbpirField) -> u32 {
+    let mut ty = pool.types.index_get(builtin.to[i64](frame))
+    let start = pool.fields.len()
+    let idx = ty.extra_len
+    if builtin.to[i64](ty.extra_start + idx) != start {
+        for i in 0..builtin.to[i64](idx) {
+            pool.fields.push(pool.fields.index_get(builtin.to[i64](ty.extra_start) + i))
+        }
+        ty.extra_start = builtin.lossy_to[u32](start)
+    }
+    pool.fields.push(field)
+    ty.extra_len += 1
+    let _ = pool.types.set(builtin.to[i64](frame), ty)
+    return idx
 }

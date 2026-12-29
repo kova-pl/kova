@@ -8,10 +8,10 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_XTAG_VALUE, CbpirInst, CbpirInternPool, CbpirPod,
 }
 import stage1.pir.pir_coro_frame.{
-    CORO_CLEANUP_DEFER, CORO_HDR_DESTROY_FN, CORO_HDR_STATE,
+    CORO_CLEANUP_DEFER, CORO_FLD_FIRST_PAYLOAD, CORO_HDR_DESTROY_FN, CORO_HDR_STATE,
     PirCoroPlan, cf_i64, cf_u32,
 }
-import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count}
+import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count, storage_fits, storage_shape}
 import stage1.storage.vec.{DomainVec}
 
 fn ccv_inst(pool: CbpirInternPool, pod: CbpirPod, id: u32) -> Option[CbpirInst] {
@@ -261,6 +261,48 @@ pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init:
                 return Err("cleanup_obligations: premature_reuse at " + name + " an unstarted frame can drop a capture")
             }
         }
+    }
+    return Ok(void)
+}
+
+// Check the committed field table independently of the coloring order. A
+// logical slot remains typed even when the physical field is a larger union.
+pub fn verify_frame_layout(pool: CbpirInternPool, plan: PirCoroPlan) -> Result[void, String] {
+    let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
+    let n = plan.slots.len()
+    if plan.physical.len() != n + cleanup_word_count(plan.cleanups.len()) - 1 {
+        return Err("pir_coro: incomplete frame mapping")
+    }
+    let heads = DomainVec[i64].with_capacity(cf_i64(ty.extra_len)); defer heads.drop()
+    let links = DomainVec[i64].with_capacity(n); defer links.drop()
+    for _ in 0..cf_i64(ty.extra_len) { heads.push(-1) }
+    for i in 0..plan.physical.len() {
+        let idx = plan.physical.index_get(i)
+        links.push(-1)
+        if idx == CBPIR_NONE {
+            if i >= n || plan.live.persistent.index_get(i) { return Err("pir_coro: missing live frame value") }
+            continue
+        }
+        if idx < CORO_FLD_FIRST_PAYLOAD || idx >= ty.extra_len { return Err("pir_coro: invalid storage field") }
+        let field = pool.fields.index_get(cf_i64(ty.extra_start + idx))
+        if i < n {
+            let logical = plan.slots.index_get(i)
+            let need = storage_shape(pool, logical.type_id, 0)
+            if field.align < need.alignment || field.align > ty.align ||
+                (field.type_id != logical.type_id && !storage_fits(storage_shape(pool, field.type_id, 0), need)) {
+                return Err("pir_coro: incompatible slot size or alignment")
+            }
+        }
+        let head = heads.index_get(cf_i64(idx))
+        let mut prev = head
+        while prev >= 0 {
+            if i >= n || plan.live.interferes(i, prev) {
+                return Err("pir_coro: overlapping resume or destroy lifetimes")
+            }
+            prev = links.index_get(prev)
+        }
+        let _ = links.set(i, head)
+        let _ = heads.set(cf_i64(idx), i)
     }
     return Ok(void)
 }
