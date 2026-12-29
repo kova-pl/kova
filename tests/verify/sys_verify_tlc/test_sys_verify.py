@@ -76,7 +76,7 @@ class SystemVerification(unittest.TestCase):
         self.assertEqual(first["model_sha256"], digest(self.out / "System.tla"))
         self.assertEqual(first["config_sha256"], digest(self.out / "System.cfg"))
         manifest = json.loads((self.out / "manifest.json").read_bytes())
-        self.assertEqual(set(manifest["sha256"]), {"System.tla", "System.cfg", "C_BobOwns.cfg", "sourcemap.json"})
+        self.assertEqual(set(manifest["sha256"]), {"System.tla", "System.cfg", "C_0.cfg", "sourcemap.json"})
         for name, checksum in manifest["sha256"].items():
             self.assertEqual(checksum, digest(self.out / name))
             self.assertNotIn(b"\r", (self.out / name).read_bytes())
@@ -94,6 +94,19 @@ class SystemVerification(unittest.TestCase):
         shutil.copyfile(MODEL, self.root / "verify/default.verify.json")
         self.assertEqual(first, self.invoke("check", "--emit-only"))
         self.assertTrue((self.root / "verify-out/receipt.json").exists())
+
+    def test_cover_filenames_are_unique_under_case_folding(self):
+        goal = self.model["cover"][0]
+        self.model["cover"] = [dict(goal, name="Ready"), dict(goal, name="ready", predicate={"alice": True})]
+        descriptor = self.write(self.model)
+        first = self.check(descriptor, "--emit-only")
+        hashes = json.loads((self.out / "manifest.json").read_bytes())["sha256"]
+        self.assertEqual(len(hashes), len({name.casefold() for name in hashes}))
+        for index, operator in enumerate(("C_Ready", "C_ready")):
+            name = f"C_{index}.cfg"
+            self.assertEqual(hashes[name], digest(self.out / name))
+            self.assertIn(f"INVARIANT {operator}\n", (self.out / name).read_text())
+        self.assertEqual(first, self.check(descriptor, "--emit-only"))
 
     def test_source_from_compiler_analysis(self):
         rule = self.model["actions"][0]
@@ -273,10 +286,12 @@ esac
         self.model["deadlock"] = False
         self.model["variables"].update(phase=["Ready", "Done"], count=[0, 1])
         self.model["init"].update(phase="Ready", count=0)
-        self.model["cover"][0]["predicate"] = {"phase": "Done"}
+        goal = self.model["cover"][0]
+        self.model["cover"] = [dict(goal, name="Ready", predicate={"phase": "Ready"}),
+                               dict(goal, name="ready", predicate={"phase": "Done"})]
         allowed = self.check(self.write(self.model), env=env)
         self.assertEqual(allowed["evidence_level"], "FINITE_MODEL_CHECKED")
-        self.assertEqual(allowed["cover"], {"C_BobOwns": False})
+        self.assertEqual(allowed["cover"], {"C_Ready": True, "C_ready": False})
         self.assertFalse(diag.exists())
 
         self.model["init"] = False

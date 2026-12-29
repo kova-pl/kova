@@ -2,15 +2,14 @@
 //! Paths are positional arguments to a fixed POSIX launcher, never shell code.
 package kova_verify
 
-import std.collections.{Vec}
 import std.fs.{ScopedTempDir, canonicalize, read_to_string, path_join}
 import std.os.{SignalWatcher, home_dir, temp_dir}
 import std.process.{Child, env_or}
 import std.time.{now_mono_ns, Deadline}
 import std.fmt.{fmt_i64}
 import json_ast.{str_contains, str_has_prefix, str_has_suffix, str_byte, str_sub, str_trim}
-import sys_model.{SystemModel, quote}
-import tla_emit.{Artifacts, save, emit, operator_name}
+import sys_model.{quote}
+import tla_emit.{Artifacts, Cover, save, emit}
 
 pub struct Budget {
     pub workers: i64,
@@ -182,7 +181,7 @@ fn counterexample(out: Output, goal: String) -> bool {
         (str_has_prefix(line, "Error: Temporal property ") && str_has_suffix(line, " was violated."))
 }
 
-fn execute_tools(s: Session, goals: []String) -> Result[Outcome, String] {
+fn execute_tools(s: Session, goals: []Cover) -> Result[Outcome, String] {
     let parse = invoke(s, "")?
     if parse.code != 0 || !str_contains(parse.text, "Semantic processing of module System") || str_contains(parse.text, "*** Errors") {
         let level = if str_contains(parse.text, "SANY2 Version") { "TOOL_ERROR" } else { "UNAVAILABLE" }
@@ -206,17 +205,17 @@ fn execute_tools(s: Session, goals: []String) -> Result[Outcome, String] {
         level = "FINITE_MODEL_CHECKED"
         message = ""
         for i in 0..goals.len() {
-            let witness = invoke(s, goals[i] + ".cfg")?
-            let hit = counterexample(witness, goals[i])
+            let witness = invoke(s, goals[i].filename)?
+            let hit = counterexample(witness, goals[i].operator)
             if !hit && !completed(witness) { return Err("TOOL_ERROR") }
             if i > 0 { covers = covers + "," }
-            covers = covers + quote(goals[i]) + ":" + (if hit { "true" } else { "false" })
+            covers = covers + quote(goals[i].operator) + ":" + (if hit { "true" } else { "false" })
         }
     }
     return Ok(Outcome { level: level, message: message, version: version, log: out.text, covers: "{" + covers + "}" })
 }
 
-fn launch(dir: String, budget: Budget, goals: []String) -> Outcome {
+fn launch(dir: String, budget: Budget, goals: []Cover) -> Outcome {
     let jar = find_jar()
     if jar == "" {
         return incomplete("UNAVAILABLE", "Install Java and download tla2tools.jar from https://github.com/tlaplus/tlaplus/releases then set KOVA_TLC_JAR or TLC_JAR")
@@ -234,17 +233,13 @@ pub fn doctor() -> Outcome {
     let module = "---- MODULE System ----\nVARIABLE x\nInit == x = FALSE\nNext == x' = ~x\n====\n"
     save(dir, "System.tla", module) catch msg { return incomplete("TOOL_ERROR", msg) }
     save(dir, "System.cfg", "INIT Init\nNEXT Next\n") catch msg { return incomplete("TOOL_ERROR", msg) }
-    let goals: []String = []
+    let goals: []Cover = []
     return launch(dir, Budget { workers: 1, timeout_ms: 15000, cancel: "" }, goals)
 }
 
-pub fn check_model(model: SystemModel, files: Artifacts, budget: Budget) -> Outcome {
+pub fn check_model(files: Artifacts, budget: Budget) -> Outcome {
     let tmp = ScopedTempDir.new(temp_dir()) catch { return incomplete("TOOL_ERROR", "cannot create private directory") }
     let dir = tmp.path()
-    emit(dir, model, files) catch msg { return incomplete("TOOL_ERROR", msg) }
-    let mut goals = Vec[String].new()
-    for i in 0..model.rules.len() {
-        if model.rules.as_slice()[i].kind == "cover" { goals.push(operator_name(model.rules.as_slice()[i])) }
-    }
-    return launch(dir, budget, goals.as_slice())
+    emit(dir, files) catch msg { return incomplete("TOOL_ERROR", msg) }
+    return launch(dir, budget, files.covers.as_slice())
 }

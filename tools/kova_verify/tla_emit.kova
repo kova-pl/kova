@@ -2,17 +2,25 @@
 //! A separate negated invariant per cover goal asks TLC for a witness.
 package kova_verify
 
+import std.collections.{Vec}
 import std.fs.{OsFs, path_join, path_basename, path_dirname}
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
 import json_ast.{JsonArena, j_kind, j_at, j_len, j_get, j_str, j_bool, J_STR, J_BOOL}
 import sys_model.{SystemModel, Rule, Location, field, quote}
 
+pub struct Cover {
+    pub operator: String,
+    pub filename: String,
+    pub config: String,
+}
+
 pub struct Artifacts {
     pub module: String,
     pub config: String,
     pub mapping: String,
     pub manifest: String,
+    pub covers: Vec[Cover],
 }
 
 fn literal(a: JsonArena, node: i64) -> String {
@@ -79,10 +87,6 @@ fn action_body(m: SystemModel, rule: Rule) -> String {
     return body
 }
 
-pub fn cover_config(name: String) -> String {
-    return "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT " + name + "\n"
-}
-
 pub fn render(m: SystemModel) -> Artifacts {
     let mut names = ""
     let mut types = ""
@@ -98,7 +102,8 @@ pub fn render(m: SystemModel) -> Artifacts {
     let mut next = "Next =="
     let mut spec = "Spec == Init /\\ [][Next]_vars"
     let mut map = "{\"schema\":\"kova.sourcemap.v1\",\"operators\":{"
-    let mut covers = ""
+    let mut covers = Vec[Cover].new()
+    let mut cover_hashes = ""
     for i in 0..m.rules.len() {
         let rule = m.rules.as_slice()[i..i + 1]
         let op = operator_name(rule[0])
@@ -119,7 +124,11 @@ pub fn render(m: SystemModel) -> Artifacts {
                 cfg = cfg + "PROPERTY " + op + "\n"
             } else {
                 tla = tla + " ~" + expr + "\n"
-                covers = covers + "," + quote(op + ".cfg") + ":" + quote(sha256_hex(cover_config(op)))
+                // Keep case-sensitive TLA+ names out of filesystem paths.
+                let filename = "C_" + fmt_i64(covers.len()) + ".cfg"
+                let config = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT " + op + "\n"
+                cover_hashes = cover_hashes + "," + quote(filename) + ":" + quote(sha256_hex(config))
+                covers.push(Cover { operator: op, filename: filename, config: config })
             }
         }
     }
@@ -128,8 +137,8 @@ pub fn render(m: SystemModel) -> Artifacts {
     let manifest = "{\"schema\":\"kova.tla.manifest.v1\",\"model\":" + quote(m.name) +
         ",\"input_sha256\":" + quote(m.input_sha256) + ",\"analysis_sha256\":" + quote(m.analysis_sha256) +
         ",\"sha256\":{\"System.tla\":" + quote(sha256_hex(tla)) + ",\"System.cfg\":" + quote(sha256_hex(cfg)) +
-        ",\"sourcemap.json\":" + quote(sha256_hex(map)) + covers + "}}\n"
-    return Artifacts { module: tla, config: cfg, mapping: map, manifest: manifest }
+        ",\"sourcemap.json\":" + quote(sha256_hex(map)) + cover_hashes + "}}\n"
+    return Artifacts { module: tla, config: cfg, mapping: map, manifest: manifest, covers: move covers }
 }
 
 pub fn ensure_dir(dir: String) -> Result[void, String] {
@@ -161,16 +170,14 @@ pub fn save(dir: String, name: String, content: String) -> Result[void, String] 
     return Ok(void)
 }
 
-pub fn emit(dir: String, m: SystemModel, files: Artifacts) -> Result[void, String] {
+pub fn emit(dir: String, files: Artifacts) -> Result[void, String] {
     ensure_dir(dir)?
     save(dir, "System.tla", files.module)?
     save(dir, "System.cfg", files.config)?
     save(dir, "sourcemap.json", files.mapping)?
-    for i in 0..m.rules.len() {
-        if m.rules.as_slice()[i].kind == "cover" {
-            let op = operator_name(m.rules.as_slice()[i])
-            save(dir, op + ".cfg", cover_config(op))?
-        }
+    let covers = files.covers.as_slice()
+    for i in 0..covers.len() {
+        save(dir, covers[i].filename, covers[i].config)?
     }
     return save(dir, "manifest.json", files.manifest)
 }

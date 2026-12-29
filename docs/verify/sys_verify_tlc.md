@@ -134,7 +134,7 @@ The native CLI uses a 256 MiB arena for input, generated artifacts and logs.
 | Artifact | Meaning |
 | --- | --- |
 | `System.tla`, `System.cfg` | Executable module and main model configuration |
-| `C_*.cfg` | Independent reachability checks |
+| `C_0.cfg`, `C_1.cfg`, … | Independent reachability checks in descriptor order. Receipt keys retain case-sensitive operator names. |
 | `sourcemap.json` | `operators` maps `A_`, `I_`, `L_`, `C_` names to Kova file, line and column |
 | `manifest.json` | SHA-256 of descriptor, optional analysis and emitted artifacts |
 | `tlc.log` | Main TLC output when available, or SANY failure output |
