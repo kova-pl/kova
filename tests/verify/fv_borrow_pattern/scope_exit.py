@@ -79,6 +79,18 @@ fn main() -> i64 {{ return 0 }}
     }}
     return v[0]""", expected)
 
+    def test_tail_storage_during_cleanup(self):
+        for target, expected in [("s", ("E0712",)), ("other", ())]:
+            with self.subTest(target=target):
+                self.check_program(f"""fn probe() -> u8 {{
+    let mut s = "old"
+    let mut other = "other"
+    let saved = {{ defer {{ {target} = "new" }}; s.as_bytes() }}
+    return saved[0]
+}}
+fn main() -> i64 {{ return 0 }}
+""", expected)
+
     def test_iteration_bindings(self):
         for edge in ("", "break", "continue"):
             with self.subTest(edge=edge):
