@@ -4461,6 +4461,7 @@ fn bs_bind_pat_locals_from_expr(hir: TypedHir, mut bs: BorrowState, pat_id: u32,
         if !dup {
             let psl = bs.slot(p_lid)
             if psl >= 0 {
+                bs.active_locals.push(p_lid)
                 bs.set_own(p_lid, OWN_ALIVE)
                 bs.set_local_depth(p_lid, bs.closure_depth)
                 let mut ld = bs.decl_loop_depth
@@ -9259,6 +9260,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             let _ = mark_match_pat_bindings(hir, bs, e.data3, !let_owns_scrutinee, false, HIR_NONE, 0)
             bs_record_pat_bindings_from_expr(hir, bs, e.data3, e.data0, 0)
         }
+        let binding_mark = bs.active_locals.len()
         if e.data3 != HIR_NONE && hir_i64(e.data3) < hir.pats.len() {
             bs = bs_bind_pat_locals_from_expr(hir, bs, e.data3, e.data0)
         }
@@ -9271,6 +9273,10 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             bs.evidence = 1
         }
         bs = borrow_check_block(hir, bs, e.data1)
+        if binding_mark < bs.active_locals.len() {
+            let result = hir.blocks.index_get(hir_i64(e.data1)).tail_expr
+            bs = finish_bindings(hir, bs, binding_mark, result, e.span)
+        }
         let else_start = bs.cfg_events.len()
         if guard != HIR_NONE {
             bs.branches.push(BranchRange { condition: guard, evidence: 1, start: then_start, end: else_start })
@@ -9366,6 +9372,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                         "cannot move payload out of borrowed match scrutinee")
                 }
                 bs_record_pat_bindings_from_expr(hir, bs, pat_id, e.data0, 0)
+                let binding_mark = bs.active_locals.len()
                 if guard_e != HIR_NONE {
                     bs = bs_bind_pat_locals_from_expr(hir, bs, pat_id, e.data0)
                     // A failed guard must leave the payload available for later arms.
@@ -9376,6 +9383,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     bs = borrow_check_expr(hir, bs, guard_e, false)
                     bs.guard_depth -= 1
                     restore_own_states(bs.own_states, guard_entry)
+                    bs = finish_bindings(hir, bs, binding_mark, HIR_NONE, e.span)
                     // Pattern mismatch and guard failure both resume dispatch.
                     // Only the true edge passes through the move events below.
                     let next = bs.new_cfg_block(empty_lifetime_event())
@@ -9411,6 +9419,7 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                     }
                 }
                 bs = borrow_check_expr(hir, bs, body_e, consume_value)
+                bs = finish_bindings(hir, bs, binding_mark, body_e, e.span)
                 if !bs.diverged && !match_guard_is_false(hir, guard_e) {
                     if bs.cur_cfg_block >= 0 {
                         bs.add_cfg_edge(bs.cur_cfg_block, join_blk)
@@ -9785,6 +9794,18 @@ fn end_local_storage(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: Ast
         projection: 0, owner_field: 0, field_root: -1, line: span.line, col: span.col,
         binding: hir_i64(lid), defines: true, reads: false, invalidates: true,
     })
+    return bs
+}
+
+// Pattern and iteration slots surround the body block. On an explicit
+// exit the jump already unwound active locals before connecting its edge.
+fn finish_bindings(hir: TypedHir, mut bs: BorrowState, mark: i64, result: ExprId, span: AstSpan) -> BorrowState {
+    check_scope_result(hir, bs, result, mark)
+    while bs.active_locals.len() > mark {
+        let lid = bs.active_locals.index_get(bs.active_locals.len() - 1)
+        if !bs.diverged { bs = end_local_storage(hir, bs, lid, span) }
+        let _ = bs.active_locals.pop()
+    }
     return bs
 }
 
@@ -10378,10 +10399,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs.arena_loop_has_guard = false
             }
 
+            let binding_mark = bs.active_locals.len()
             // Bind loop-local induction / pattern variable at the loop's depth so it is not treated as outer.
             if !is_while && st.data3 != HIR_NONE {
                 let bsl = bs.slot(st.data3)
                 if bsl >= 0 {
+                    bs.active_locals.push(st.data3)
                     bs.set_own(st.data3, OWN_ALIVE)
                     bs.set_local_depth(st.data3, bs.closure_depth)
                     let mut ld = bs.decl_loop_depth
@@ -10438,6 +10461,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             })
 
             bs = borrow_check_block(hir, bs, st.data1)
+            bs = finish_bindings(hir, bs, binding_mark, HIR_NONE, st.span)
             let body_div = bs.diverged
             let body_end = bs.cur_cfg_block
             let body_end_own = clone_own_states(bs.own_states)

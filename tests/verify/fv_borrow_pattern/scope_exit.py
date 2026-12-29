@@ -41,6 +41,26 @@ fn main() -> i64 {{ return 0 }}
                 self.check_probe(f"let result = {result}\n    return result[0]")
         self.check_probe("let result = { let a = outer[..]; a[..] }\n    return result[0]", ())
 
+    def test_iteration_bindings(self):
+        for edge in ("", "break", "continue"):
+            with self.subTest(edge=edge):
+                self.check_probe(f"""let rows: [1][2]i64 = [[1, 2]]
+    for row in rows {{
+        v = row[..]
+        {edge}
+    }}
+    return v[0]""")
+
+    def test_match_bindings(self):
+        for body in [
+            "match item { Some(a) => { v = a[..] }, None => {} }",
+            "match item { Some(a) if flag => { v = a[..] }, _ => {} }",
+            "v = match item { Some(a) => a[..], None => outer[..] }",
+            "if let Some(a) = item { v = a[..] }",
+        ]:
+            with self.subTest(body=body):
+                self.check_probe(f"let item: Option[[2]i64] = Some([1, 2])\n    {body}\n    return v[0]")
+
     def test_deep_inline_storage(self):
         types = """struct A { data: [2]i64 }
 struct B { a: A }
