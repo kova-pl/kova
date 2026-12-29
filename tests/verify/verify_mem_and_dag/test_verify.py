@@ -104,6 +104,93 @@ pub fn empty() -> i64 { return 0 }
         self.assertEqual(report["summary"]["g2_obligations_proven"], 5)
         self.assertEqual(report["summary"]["g2_obligations_violated"], 2)
 
+    def assert_proved(self, report, function):
+        self.assertEqual(report["verdict"], "PROVED")
+        self.assertEqual([t["function"] for t in report["targets"]], [function])
+        summary = report["summary"]
+        self.assertGreater(summary["goals_total"], 0)
+        self.assertEqual(summary["goals_proved"], summary["goals_total"])
+
+    def test_vec_of_string_with_real_proof_goals(self):
+        target = self.write("sample.kova", """package sample
+import std.collections.{Vec}
+pub fn size(names: Vec[String]) -> i64 { return names.len() }
+
+@requires(x >= 0 && x <= 100)
+@ensures(res => res > 0)
+pub fn inc(x: i64) -> i64 { return x + 1 }
+""")
+        report = self.verify(target)
+        self.assertNotIn("cannot compile proof dependencies", report.get("error", ""))
+        self.assert_proved(report, "inc")
+
+    def test_dependency_error_points_to_imported_source(self):
+        target = self.write("main.kova", """package main
+import lib.{broken}
+@ensures(res => res == x)
+pub fn identity(x: i64) -> i64 { return x }
+""")
+        for body, diagnostic in (
+            ("let x = )\n    return x", "3:13: error[E0101]: expected an expression"),
+            ("return true", "3:5: error[E0202]: return type mismatch: expected `i64`, got `bool`"),
+        ):
+            with self.subTest(body=body):
+                dep = self.write("lib/lib.kova", f"package lib\npub fn broken() -> i64 {{\n    {body}\n}}\n")
+                report = self.verify(target, code=2)
+                self.assertEqual(report["verdict"], "INFRA_ERROR")
+                self.assertEqual(report["error"], f"{dep.as_posix()}:{diagnostic}")
+
+    def test_fn_selects_inductive_proof_and_replays_receipt(self):
+        target = self.write("loops.kova", """package loops
+@requires(n >= 0 && n <= 10)
+@ensures(res => res == n)
+pub fn count(n: i64) -> i64 {
+    let mut i: i64 = 0
+    @loop_invariant(i >= 0 && i <= n)
+    while i < n { i += 1 }
+    return i
+}
+
+@ensures(res => res == 1)
+pub fn wrong() -> i64 { return 0 }
+""")
+        receipt = self.root / "count.json"
+        report = self.verify(target, "--fn", "count", "--emit-receipt", receipt)
+        self.assert_proved(report, "count")
+        self.assertEqual(report["targets"][0]["proof_mode"], "inductive")
+        replay = self.verify(target, "--fn", "count", "--check-receipt", receipt)
+        self.assertTrue(replay["receipt_fresh"])
+        self.assertEqual(replay["verdict"], "PROVED")
+        self.assertEqual(replay["targets"][0]["verdict"], "checked_receipt")
+        failure = self.verify(target, "--fn", "wrong", code=10)
+        self.assertEqual(failure["verdict"], "FAILED")
+        self.assertGreater(failure["summary"]["goals_failed"], 0)
+
+    def test_transitive_proof_source_invalidates_receipt(self):
+        target = self.write("api.kova", """package api
+import predicates.{valid}
+@requires(valid[i64](x))
+@ensures(result == x)
+pub fn checked(x: i64) -> i64 { return x }
+""")
+        self.write("predicates.kova", """package predicates
+import constants.{LIMIT}
+@pure @no_suspend
+pub fn valid[T](x: T) -> bool { return LIMIT >= 0 }
+""")
+        self.write("constants.kova", "package constants\npub const LIMIT: i64 = 0\n")
+        receipt = self.root / "proof.json"
+        first = self.verify(target, "--emit-receipt", receipt)
+        self.assert_proved(first, "checked")
+        self.assertTrue(self.verify(target, "--check-receipt", receipt)["receipt_fresh"])
+        # Preserve the folded value so only the upstream source identifies the edit.
+        self.write("constants.kova", "package constants\npub const LIMIT: i64 = 1 - 1\n")
+        stale = self.verify(target, "--check-receipt", receipt, code=11)
+        self.assertEqual(stale["verdict"], "STALE")
+        self.assertFalse(stale["receipt_fresh"])
+        self.assertNotEqual(first["invalidation"]["dependency_digest"],
+                            stale["invalidation"]["dependency_digest"])
+
 
 if __name__ == "__main__":
     unittest.main()
