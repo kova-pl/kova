@@ -42,6 +42,10 @@ static void poll_task(void* arg) {
 
 static void sentinel(void* arg) {
     CHECK(kova_running_spare);
+    kova_carrier_progress_t* progress = &kova_running_spare->progress;
+    CHECK(atomic_load(&progress->generation) && atomic_load(&progress->dispatch_started_ns));
+    CHECK(atomic_load(&progress->execution_state) == KOVA_CARRIER_RUNNING);
+    CHECK(atomic_load(&pool->ready.sysmon->carriers[0].execution_state) == KOVA_CARRIER_RUNNING);
     mark((unsigned)(uintptr_t)arg);
 }
 

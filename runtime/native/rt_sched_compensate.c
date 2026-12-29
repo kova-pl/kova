@@ -112,7 +112,9 @@ void kova_sched_compensate(void* arg) {
         ready_task_t* task = evacuate(spare, &remaining);
         if (task) {
             quiet = 0;
+            kova_sched_sysmon_progress(&physical, true);
             kova_sched_dispatch_task(m->sched, NULL, task);
+            kova_sched_sysmon_progress(&physical, false);
             continue;
         }
         uint64_t now = keel_monotonic_now_ns();

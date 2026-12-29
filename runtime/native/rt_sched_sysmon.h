@@ -19,6 +19,7 @@ typedef struct {
     size_t cursor;
     bool started;
     atomic_bool finished;
+    kova_carrier_progress_t progress;
     ws_worker_t* physical;
     bool pinned;
 } kova_spare_t;

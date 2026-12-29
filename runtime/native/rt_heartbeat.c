@@ -175,16 +175,19 @@ static KEEL_THREAD_LOCAL kova_carrier_progress_t* progress;
 static void publish_progress(kova_carrier_progress_t* p, uint32_t state, uint32_t depth,
                              bool dispatch) {
     uint64_t now = keel_monotonic_now_ns();
-    atomic_fetch_add_explicit(&p->generation, 1, memory_order_acq_rel);
+    uint64_t gen = atomic_load_explicit(&p->generation, memory_order_relaxed);
+    atomic_store_explicit(&p->generation, gen + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
     if (dispatch) atomic_store_explicit(&p->dispatch_started_ns, now, memory_order_relaxed);
     atomic_store_explicit(&p->last_progress_ns, now, memory_order_relaxed);
     atomic_store_explicit(&p->blocking_depth, depth, memory_order_relaxed);
     atomic_store_explicit(&p->execution_state, state, memory_order_relaxed);
-    atomic_fetch_add_explicit(&p->generation, 1, memory_order_release);
+    atomic_store_explicit(&p->generation, gen + 2, memory_order_release);
 }
 
 void kova_sched_sysmon_progress(ws_worker_t* worker, bool running) {
-    kova_carrier_progress_t* p = &worker->sched->sysmon->carriers[worker->index];
+    kova_carrier_progress_t* p = kova_running_spare ? &kova_running_spare->progress :
+                                  &worker->sched->sysmon->carriers[worker->index];
     progress = running ? p : NULL;
     publish_progress(p, running ? KOVA_CARRIER_RUNNING : KOVA_CARRIER_IDLE, 0, running);
 }

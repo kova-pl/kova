@@ -66,7 +66,15 @@ static void monitor_main(void* arg) {
     while (!atomic_load(&m->stopping)) {
         reap(m, false);
         uint64_t now = keel_monotonic_now_ns();
-        unsigned demand = 0;
+        /* A spare can itself block. Count it against the hard limit,
+         * but do not rely on it for newly queued work. */
+        unsigned unavailable = 0;
+        for (unsigned i = 0; i < m->limit; ++i) {
+            kova_spare_t* spare = &m->spares[i];
+            bool marked;
+            if (spare->started && sample(&spare->progress, now, &marked)) ++unavailable;
+        }
+        unsigned demand = unavailable;
         bool ticked = false;
         for (size_t i = 0; i < sched->num_workers; ++i) {
             bool marked = false;
