@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -33,6 +34,29 @@ class Perf3(unittest.TestCase):
             subprocess.run([self.exe], check=True, timeout=240)
         self.build(name, "-O0", "--emit-llvm")
         return self.exe.read_text()
+
+    def test_slice(self):
+        ir = self.check_fixture("slice")
+        window = body(ir, "window")
+        self.assertEqual(window.count("call void @keel_trap_with_kind"), 2)
+        self.assertRegex(window, r"load i64, ptr %\d+, align 8")
+        array = body(ir, "indexed")
+        self.assertRegex(array, r"store i64 %\d+, ptr %\d+, align 8")
+        self.assertRegex(array, r"load i64, ptr %\d+, align 8")
+
+        pir = self.exe.with_suffix(".pir")
+        self.build("slice", "--emit-llvm", f"--emit-cbpir={pir}")
+        helper = self.exe.with_name("subslice")
+        include = Path(__file__).resolve().parents[3] / "compiler/backend/llvm/bridge"
+        lib = "libkova_llvm_bridge." + ("dylib" if sys.platform == "darwin" else "so")
+        bridge = Path(os.environ.get("KOVA_LLVM_BRIDGE_PATH", KOVA.parent / lib))
+        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-I", include,
+                        Path(__file__).with_name("subslice.cpp"), bridge,
+                        f"-Wl,-rpath,{bridge.parent}", "-o", helper], check=True, timeout=240)
+        subprocess.run([helper, pir, self.exe], check=True, timeout=240)
+        proven = body(self.exe.read_text(), "window")
+        self.assertNotIn("icmp ugt", proven)
+        self.assertEqual(proven.count("call void @keel_trap_with_kind"), 1)
 
     def test_aggregate(self):
         ir = self.check_fixture("aggregate")

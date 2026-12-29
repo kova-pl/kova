@@ -1,4 +1,5 @@
 #include "pir_lower_internal.h"
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
@@ -235,7 +236,7 @@ bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
                              const PirTypeCache& types,
                              const PirVal& start_v,
                              const PirVal& end_v,
-                             llvm::Value* total_len,
+                             llvm::Value* total_len, bool proven,
                              CheckedSubslice& out,
                              std::string& err) {
     if (!start_v.v || !start_v.v->getType()->isIntegerTy() ||
@@ -257,6 +258,10 @@ bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
     const bool end_unsigned = types.is_unsigned(end_v.type_id);
     llvm::Value* start_cmp = extend_index_to_width(builder, start_v.v, start_unsigned, cmp_ty);
     llvm::Value* end_cmp = extend_index_to_width(builder, end_v.v, end_unsigned, cmp_ty);
+    if (proven) {
+        out = {start_cmp, end_cmp, nullptr};
+        return true;
+    }
     llvm::Value* len_cmp = (total_len->getType() == cmp_ty) ? total_len : builder.CreateZExt(total_len, cmp_ty);
     llvm::Value* bad = builder.CreateOr(builder.CreateICmpUGT(end_cmp, len_cmp),
                                         builder.CreateICmpUGT(start_cmp, end_cmp));
@@ -659,7 +664,19 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
             pt->first != CBPIR_NONE) {
             elem_tid = pt->first;
         }
-        out = {addr.v, elem_tid, 1u};
+        // Indexed assignment saves the place before evaluating the RHS.
+        // Recover the original GEP only through an unaliased, single-store spill.
+        auto* ptr = addr.v;
+        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(ptr); ld && ld->isSimple()) {
+            auto* slot = llvm::dyn_cast<llvm::AllocaInst>(ld->getPointerOperand());
+            if (slot && slot->hasNUses(2)) {
+                for (auto* u : slot->users())
+                    if (auto* st = llvm::dyn_cast<llvm::StoreInst>(u); st && st->isSimple() &&
+                        st->getPointerOperand() == slot && st->getParent() == ld->getParent() && st->comesBefore(ld))
+                        ptr = st->getValueOperand();
+            }
+        }
+        out = {addr.v, elem_tid, llvm::getKnownAlignment(ptr, mod_.getDataLayout()).value()};
         return true;
     }
     if (ins.opcode == CBPIR_OP_FIELD) {
@@ -871,7 +888,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                     return false;
                 }
                 auto* ep = builder_.CreateInBoundsGEP(agg_ty, array.ptr, {builder_.getInt32(0), builder_.getInt32(i)});
-                emit_store_val(fctx, fv.v, ep, 1u);
+                emit_store_val(fctx, fv.v, ep, field_access_align(mod_.getDataLayout(), ep, fv.v->getType()).value());
             }
             record_ssa({builder_.CreateAlignedLoad(agg_ty, array.ptr, llvm::Align(array.align)), ins.type_id, 0});
             return true;
@@ -1431,14 +1448,17 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         auto* ep = builder_.CreateInBoundsGEP(arr_ty, slot.ptr,
                                               {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), widx});
+        // Array fields can start at a packed offset. The stride preserves
+        // element alignment only up to the alignment guaranteed by the base.
+        auto align = std::min(llvm::Align(slot.align), mod_.getDataLayout().getABITypeAlign(arr_ty->getElementType()));
         if (ins.opcode == CBPIR_OP_ARRAY_GET) {
-            record_ssa({builder_.CreateAlignedLoad(arr_ty->getElementType(), ep, llvm::Align(1)),
+            record_ssa({builder_.CreateAlignedLoad(arr_ty->getElementType(), ep, align),
                         ins.type_id, 0});
             return true;
         }
         PirVal nv{};
         if (targs.size() >= 3u && !eval_val(fctx, targs[2].payload, nv, err)) return false;
-        if (nv.v) emit_store_val(fctx, nv.v, ep, 1u);
+        if (nv.v) emit_store_val(fctx, nv.v, ep, align.value());
         if (ins.opcode == CBPIR_OP_ARRAY_WITH) {
             record_ssa({builder_.CreateAlignedLoad(arr_ty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
         } else {
@@ -1546,7 +1566,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
             }
         }
         auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr, {widx});
-        record_ssa({builder_.CreateAlignedLoad(elem_ty, gep, llvm::Align(1)), ins.type_id, 0});
+        record_ssa({builder_.CreateLoad(elem_ty, gep), ins.type_id, 0});
         return true;
     }
     case CBPIR_OP_SLICE_SUB:
@@ -1613,10 +1633,11 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (!eval_val(fctx, targs[1].payload, start_v, err)) return false;
         if (!eval_val(fctx, targs[2].payload, end_v, err)) return false;
         CheckedSubslice checked{};
-        if (!prepare_subslice_bounds(ctx_, builder_, types_, start_v, end_v, total_len, checked, err)) {
+        if (!prepare_subslice_bounds(ctx_, builder_, types_, start_v, end_v, total_len,
+                                     ins.flags & CBPIR_FLAG_INBOUNDS, checked, err)) {
             return false;
         }
-        emit_trap_if(fctx, checked.oob, 2, "slice range out of bounds");
+        if (checked.oob) emit_trap_if(fctx, checked.oob, 2, "slice range out of bounds");
         llvm::Value* start_w = narrow_checked_index_to_word(builder_, checked.start_cmp, types_.word_type());
         llvm::Value* end_w = narrow_checked_index_to_word(builder_, checked.end_cmp, types_.word_type());
         // The guard proves 0 <= start <= end. A signed end fitting the word
