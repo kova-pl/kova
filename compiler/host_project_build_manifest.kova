@@ -1,6 +1,8 @@
 // verify_cmd: cmake --preset local-dev && cmake --build build/local-dev --target kova && KOVA_BIN="$PWD/build/local-dev/kova" python3 -m pytest -q tests/cli/test_pubgrub_supply_chain_caps.py && git diff --check
 package kova_stage1
 
+import build_workspace_resolver.{workspace_is_source_module, workspace_source}
+
 import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
 import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
@@ -38,6 +40,7 @@ struct HpbScript {
 }
 
 struct HpbProject {
+    running: bool = false,
     libc_mode: String = "",
     root: String, cwd: String, output: String, library_output: i64, x_dependency: bool,
     cache_dir: String, cache_owner: String, native_temp: String = "",
@@ -92,10 +95,10 @@ fn hpb_host_target() -> String {
 fn hpb_env(name: String) -> String {
     let configured = unsafe { keel_env_get("KOVA_" + name) }
     if configured != "" { return configured }
-    return unsafe { keel_env_get("KOVA_" + name) }
+    return unsafe { keel_env_get("KEEL_" + name) }
 }
 
-fn hpb_slashes(path: String) -> String {
+pub fn hpb_slashes(path: String) -> String {
     if hpb_os() != "windows" || !build_text_contains(path, "\\") { return path }
     let b = build_buf_new()
     let mut i = 0
@@ -116,7 +119,7 @@ fn hpb_absolute(base: String, path: String) -> String {
 }
 
 fn hpb_real(path: String) -> String {
-    return unsafe { keel_rt_host_realpath(path) }
+    return hpb_slashes(unsafe { keel_rt_host_realpath(path) })
 }
 
 fn hpb_weak_path(path: String) -> String { return host_weak_path(path) }
@@ -153,10 +156,14 @@ fn hpb_read(path: String, limit: i64) -> Result[String, String] {
     return Ok(text)
 }
 
-fn hpb_read_mod_kova(root: String) -> Result[DomainDocument, String] {
+fn hpb_read_mod_text(root: String) -> Result[String, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open manifest directory " + root) }
     defer fs.destroy()
-    return domain_parse_document(fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT)?)
+    return fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT)
+}
+
+fn hpb_read_mod_kova(root: String) -> Result[DomainDocument, String] {
+    return domain_parse_document((workspace_source(hpb_read_mod_text(root)?)?).source)
 }
 
 fn hpb_mkdir(path: String) -> Result[void, String] {
@@ -277,9 +284,12 @@ fn hpb_discover(path: String) -> Result[HpbLocation, String] {
 fn hpb_workspace_at(root: String) -> Result[Option[HpbWorkspace], String] {
     let modern = host_path_join(root, "mod.kova")
     if hpb_is_file(modern) {
-        let parsed = hpb_read_mod_kova(root)?
-        if let Some(m) = parsed.package { domain_manifest_release(m) }
-        if let Some(w) = parsed.workspace { return Ok(Some(HpbWorkspace { root: root, manifest: w })) }
+        let text = hpb_read_mod_text(root)?
+        if !workspace_is_source_module(text) {
+            let parsed = domain_parse_document((workspace_source(text)?).source)?
+            if let Some(m) = parsed.package { domain_manifest_release(m) }
+            if let Some(w) = parsed.workspace { return Ok(Some(HpbWorkspace { root: root, manifest: w })) }
+        }
     }
     let separate = host_path_join(root, "kova.work")
     if hpb_is_file(separate) {
@@ -516,7 +526,7 @@ fn hpb_mount_dependency(project: HpbProject, dep: DependencySource) -> Result[vo
     let mount = hpb_dependency_mount_dir(project, dep.package)
     let source = hpb_dependency_source(dep)
     hpb_mount_tree(project, dep, mount, source, "", 0)?
-    let path = hpb_dependency_entry(dep, source)
+    let path = hpb_resolve_entry(dep.root, dep.package, true)?
     if path != "" {
         let mounted = host_path_join(mount, if fetch_within(source, path) { path_relative(source, path) }
             else { host_path_join("@entry", host_path_basename(path)) })
@@ -597,10 +607,36 @@ fn hpb_source_file(dir: String, stem: String) -> String {
     return ""
 }
 
-fn hpb_default_entry(root: String) -> String {
-    let source = host_path_join(root, "src")
+pub fn hpb_explicit_entry(root: String) -> Result[String, String] {
+    let file = host_path_join(root, "mod.kova")
+    if !hpb_is_file(file) { return Ok("") }
+    let spec = workspace_source(hpb_read(file, HPB_FILE_LIMIT)?)?
+    if spec.entry == "" { return Ok("") }
+    let path = hpb_real(host_path_join(root, spec.entry))
+    if path == "" || !fetch_within(hpb_real(root), path) || !hpb_is_file(path) {
+        return Err(file + ": missing or escaping entry " + spec.entry)
+    }
+    return Ok(path)
+}
+
+pub fn hpb_resolve_entry(root: String, name: String, dependency: bool) -> Result[String, String] {
+    let explicit = hpb_explicit_entry(root)?
+    if explicit != "" { return Ok(explicit) }
+    let src = host_path_join(root, "src")
+    let source = if hpb_is_dir(src) { src } else { root }
     let main = hpb_source_file(source, "main")
-    return if main != "" { main } else { hpb_source_file(source, "lib") }
+    if !dependency && main != "" { return Ok(main) }
+    let lib = hpb_source_file(source, "lib")
+    if lib != "" { return Ok(lib) }
+    if name != "" {
+        let named = hpb_source_file(source, name)
+        if named != "" { return Ok(named) }
+        if source != root {
+            let top = hpb_source_file(root, name)
+            if top != "" { return Ok(top) }
+        }
+    }
+    return Ok(main)
 }
 
 fn hpb_eject_artifact(kind: String, source: String, name: String) -> String {

@@ -3,6 +3,7 @@ package kova_stage1
 import std.sys.workspace.{ManifestEntry, BuildOptionValue}
 import stage1.storage.manifest.{DomainBuildManifest}
 import build_options
+import std.text.{to_lower}
 import stage1.storage.vec.{DomainVec}
 
 // A data-only build language. Node IDs are postorder indices; every node owns
@@ -391,7 +392,7 @@ pub fn build_script_parse_with_limits(source: String, file: String, limits: Buil
 pub fn build_script_parse(source: String) -> Result[BuildScript, String] { return build_script_parse_with_limits(source, "build.kova", build_script_limits()) }
 
 fn script_method_allowed(method: String) -> bool {
-    return build_text_contains("|path|standard_target|standard_optimize|option|add_exe|add_lib|add_test|add_bench|add_doc|add_run_artifact|add_write_files|add_update_source_files|install_artifact|add_install_file|step|default_step|depend_on|emitted_bin|add_file_arg|add_arg|add_output_file|add_generated_module|add_options|add|dependency|build_dependency|dev_dependency|add_dep|add_c_source_files|add_include_path|link_system_library|add_system_cmd|", "|" + method + "|")
+    return build_text_contains("|path|standard_target|standard_optimize|option|add_exe|add_lib|add_test|add_bench|add_doc|add_run_artifact|add_write_files|add_update_source_files|install_artifact|add_install_file|step|default_step|depend_on|emitted_bin|add_file_arg|add_arg|add_output_file|add_generated_module|add_options|add|dependency|build_dependency|dev_dependency|add_dep|add_c_source_files|add_include_path|add_runtime_dll|install_runtime_lib|link_system_library|add_system_cmd|", "|" + method + "|")
 }
 // Validation visits the entire AST, including branches that evaluation skips.
 // It enforces the domain, while receiver and value types are checked on use.
@@ -437,7 +438,7 @@ pub fn build_script_validate(script: BuildScript) -> Result[void, String] { let 
 // Evaluation constructs data only. These steps describe effects for a later
 // executor; no script operation opens a file, spawns a process or reads env.
 pub struct ScriptValue { kind: String, text: String, number: i64, items: DomainVec[i64], }
-pub struct ScriptInput { path: String, producer: i64, }
+pub struct ScriptInput { path: String, producer: i64, runtime: bool = false }
 pub struct ScriptNativeSource { path: String, producer: i64, flags: DomainVec[String], }
 pub struct ScriptStep {
     kind: String, name: String, root: String, output: String, target: String, optimize: String, shared: bool,
@@ -701,20 +702,29 @@ fn script_named(e: ScriptEvaluator, name: String) -> i64 {
     let mut i = 0; while i < e.result.targets.len() { let t = e.result.targets.index_get(i); if t.name == name { return t.step }; i += 1 }
     let id = script_add_step(e, "aggregate", name, "", false); e.result.targets.push(ScriptTarget { name: name, step: id }); return id
 }
+pub fn script_extension_package(name: String) -> bool {
+    return name == "x" || build_text_starts(name, "x/")
+}
+
+fn script_add_package(step: ScriptStep, alias: String, package: String) {
+    script_entry(step.packages, alias, package)
+    if build_text_starts(package, "x/") { script_entry(step.packages, package, package) }
+}
+
 fn script_compile_kind(kind: String) -> bool { return kind == "exe" || kind == "lib" || kind == "test" || kind == "bench" }
 fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptValue, target: String,
     optimize: String, shared: bool, offset: i64) -> Result[i64, String] {
     if !build_text_ends(root.text, e.extension) {
         return Err(script_diagnostic(e.script, offset, "unsupported compile root extension: expected .kova source: " + root.text))
     }
-    let suffix = if kind != "lib" { "" } else if !shared { ".a" } else if build_text_contains(target, "-macos-") { ".dylib" }
-        else if build_text_contains(target, "-windows-") { ".dll" } else { ".so" }
+    let suffix = if kind == "exe" && build_text_contains(target, "windows") { ".exe" } else if kind != "lib" { "" } else if !shared { ".a" } else if build_text_contains(target, "-macos-") { ".dylib" }
+        else if build_text_contains(target, "windows") { ".dll" } else { ".so" }
     let id = script_add_step(e, kind, "compile:" + kind + ":" + name, e.cache + "/" + kind + "/" + name + suffix, false)
     let mut step = e.result.steps.index_get(id); step.root = root.text; step.target = target; step.optimize = optimize; step.shared = shared
     e.result.steps.set(id, step); script_consume(e, id, root)
-    let mut i = 0; while i < e.manifest.deps.len() { let dep = e.manifest.deps.index_get(i); script_entry(step.packages, dep.alias, dep.package); i += 1 }
+    let mut i = 0; while i < e.manifest.deps.len() { let dep = e.manifest.deps.index_get(i); script_add_package(step, dep.alias, dep.package); i += 1 }
     if kind == "test" || kind == "bench" {
-        i = 0; while i < e.manifest.dev_deps.len() { let dep = e.manifest.dev_deps.index_get(i); script_entry(step.packages, dep.alias, dep.package); i += 1 }
+        i = 0; while i < e.manifest.dev_deps.len() { let dep = e.manifest.dev_deps.index_get(i); script_add_package(step, dep.alias, dep.package); i += 1 }
     }
     if e.state.index_get(4) == -1 && (kind == "exe" || kind == "lib") { e.state.set(4, id); e.state.set(5, id) }
     else if e.state.index_get(5) == -1 { e.state.set(5, id) }; return Ok(id)
@@ -814,7 +824,7 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
         let source = e.result.steps.index_get(a.number)
         if script_compile_kind(source.kind) {
             let path = e.result.values.index_get(script_value(e, "path", source.output, a.number))
-            let _id = script_install(e, path, e.output + (if source.kind == "lib" { "/lib/" } else { "/bin/" }) + script_basename(source.output))
+            let _id = script_install(e, path, e.output + (if source.kind == "lib" && !build_text_ends(source.output, ".dll") { "/lib/" } else { "/bin/" }) + script_basename(source.output))
             if (source.kind == "exe" && e.state.index_get(6) == 0) || (source.kind == "lib" && e.state.index_get(6) == 0 && e.state.index_get(7) == 0) {
                 e.state.set(5, a.number); if source.kind == "exe" { e.state.set(6, 1) } else { e.state.set(7, 1) }
             }; return Ok(script_void(e))
@@ -834,7 +844,14 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
     }
     if (name == "dependency" || name == "build_dependency" || name == "dev_dependency") && args.len() == 1 && a.kind == "string" {
         let deps = if name == "dependency" { e.manifest.deps } else if name == "build_dependency" { e.manifest.build_deps } else { e.manifest.dev_deps }; let mut i = 0
-        while i < deps.len() { let dep = deps.index_get(i); if dep.alias == a.text { return Ok(script_value(e, "package", dep.package, 0)) }; i += 1 }
+        while i < deps.len() {
+            let dep = deps.index_get(i)
+            if dep.alias == a.text { return Ok(script_value(e, "package", dep.package, 0)) }
+            if build_text_starts(a.text, "x/") && (dep.package == "x" || dep.package == a.text) {
+                return Ok(script_value(e, "package", a.text, 0))
+            }
+            i += 1
+        }
         return Err(script_fail(e, n, "undeclared dependency `" + a.text + "`"))
     }
     return Err(script_fail(e, n, "invalid arguments to std.build." + name))
@@ -844,9 +861,35 @@ fn script_step_call(e: ScriptEvaluator, n: BuildScriptNode, id: i64, name: Strin
     if name == "depend_on" && args.len() == 1 && a.kind == "step" { script_edge(e, id, a.number); return Ok(script_void(e)) }
     if name == "step" && args.is_empty() { return Ok(script_value(e, "step", "", id)) }
     if name == "emitted_bin" && compile && args.is_empty() { return Ok(script_value(e, "path", step.output, id)) }
+    if (name == "add_runtime_dll" || name == "install_runtime_lib") && step.kind == "exe" && args.len() == 1 {
+        let mut path = a
+        if a.kind == "step" {
+            let lib = e.result.steps.index_get(a.number)
+            if lib.kind != "lib" || !lib.shared || step.target != lib.target {
+                return Err(script_fail(e, n, "expected a dynamic library for the executable target"))
+            }
+            path = e.result.values.index_get(script_value(e, "path", lib.output, a.number))
+        } else if a.kind == "string" {
+            let Some(relative) = script_path(a.text) else { return Err(script_fail(e, n, "invalid runtime path")) }
+            path = e.result.values.index_get(script_value(e, "path", relative, -1))
+        }
+        if path.kind != "path" { return Err(script_fail(e, n, "expected a runtime library path")) }
+        let leaf = script_basename(path.text)
+        let folded = to_lower(leaf)
+        if folded == to_lower(script_basename(step.output)) { return Err(script_fail(e, n, "runtime library would replace executable")) }
+        for input in step.inputs {
+            if input.runtime && to_lower(script_basename(input.path)) == folded {
+                if input.path == path.text && input.producer == path.number { return Ok(script_void(e)) }
+                return Err(script_fail(e, n, "conflicting runtime library " + leaf))
+            }
+        }
+        step.inputs.push(ScriptInput { path: path.text, producer: path.number, runtime: true })
+        script_edge(e, id, path.number)
+        return Ok(script_void(e))
+    }
     if name == "add_include_path" && compile && args.len() == 1 && a.kind == "path" { step.include_paths.push(a.text); script_consume(e, id, a); return Ok(script_void(e)) }
     if name == "add_dep" && compile && args.len() == 2 && a.kind == "string" && b.kind == "package" {
-        if !build_name_valid(a.text) || !build_name_valid(b.text) { return Err(script_fail(e, n, "invalid package dependency on build step")) }
+        if !build_name_valid(a.text) || (!build_name_valid(b.text) && !script_extension_package(b.text)) { return Err(script_fail(e, n, "invalid package dependency on build step")) }
         let previous = script_entry_index(step.packages, a.text)
         if previous >= 0 && step.packages.index_get(previous).value != b.text { return Err(script_fail(e, n, "conflicting package dependency on build step")) }
         script_entry(step.packages, a.text, b.text); return Ok(script_void(e))
@@ -962,20 +1005,68 @@ fn script_emit_options(options: BuildOptions, package_name: String) -> String { 
     }
     return script_join(parts, 0, parts.len())
 }
+// Runtime copies are ordinary install outputs. Share a copy only when both
+// the source path and the producing step agree, even on case-sensitive hosts.
+fn script_runtime_install(e: ScriptEvaluator, output: String, input: ScriptInput) -> Result[i64, String] {
+    let leaf = script_basename(input.path)
+    let destination = build_text_slice(output, 0, output.len() - script_basename(output).len()) + leaf
+    let folded = to_lower(destination)
+    let mut shared: i64 = -1
+    let mut i = 0
+    while i < e.result.steps.len() {
+        script_charge(e, 0, 1)?
+        let other = e.result.steps.index_get(i)
+        if other.kind == "install" && to_lower(other.output) == folded {
+            let source = other.inputs.index_get(0)
+            if source.path != input.path || source.producer != input.producer {
+                return Err(script_diagnostic(e.script, 0, "conflicting runtime library " + leaf))
+            }
+            shared = i
+        }
+        i += 1
+    }
+    if shared >= 0 { return Ok(shared) }
+    let path = e.result.values.index_get(script_value(e, "path", input.path, input.producer))
+    return Ok(script_install(e, path, destination))
+}
+
 // Validate generated ownership, source/output overlap, cycles and source-writer
 // reachability before exposing any result. Scheduling is iterative and linear.
 fn script_graph_validate(e: ScriptEvaluator) -> Result[void, String] { let outputs = DomainVec[ScriptTarget].new(); defer outputs.drop(); let mut i = 0
     while i < e.result.steps.len() {
         let step = e.result.steps.index_get(i)
+        // Collect after evaluation so declarations following install_artifact
+        // also participate. Newly appended installs enter the same output pass.
+        if step.kind == "install" {
+            let producer = step.inputs.index_get(0).producer
+            if producer >= 0 {
+                let artifact = e.result.steps.index_get(producer)
+                for input in artifact.inputs {
+                    if input.runtime {
+                        let install = script_runtime_install(e, step.output, input)?
+                        script_edge(e, i, install)
+                    }
+                }
+            }
+        }
         if step.output != "" { outputs.push(ScriptTarget { name: step.output, step: i }) }; let mut j = 0
         while j < step.files.len() { outputs.push(ScriptTarget { name: step.files.index_get(j).name, step: i }); j += 1 }; j = 0
         while j < step.outputs.len() { outputs.push(ScriptTarget { name: step.outputs.index_get(j), step: i }); j += 1 }; i += 1
     }
+    // Install destinations must be unique on case-insensitive filesystems.
+    // Keep the original paths for diagnostics and exact producer checks below.
+    let folded = DomainVec[String].with_capacity(outputs.len())
+    defer folded.drop()
     i = 0; while i < outputs.len() {
         let output = outputs.index_get(i); let mut j = 0
+        let install = e.result.steps.index_get(output.step).kind == "install"
+        folded.push(to_lower(output.name))
         while j < i {
             script_charge(e, 0, 1)?; let other = outputs.index_get(j)
-            if output.step != other.step && (output.name == other.name || build_text_starts(output.name, other.name + "/") || build_text_starts(other.name, output.name + "/")) {
+            let insensitive = install || e.result.steps.index_get(other.step).kind == "install"
+            let a = if insensitive { folded.index_get(i) } else { output.name }
+            let b = if insensitive { folded.index_get(j) } else { other.name }
+            if output.step != other.step && (a == b || build_text_starts(a, b + "/") || build_text_starts(b, a + "/")) {
                 return Err(script_diagnostic(e.script, 0, "conflicting output path `" + output.name + "`"))
             }; j += 1
         }; i += 1

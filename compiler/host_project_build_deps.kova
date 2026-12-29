@@ -1,6 +1,7 @@
 package kova_stage1
 
 import session_config.{CompileSessionConfig}
+import std.text.{replace_all}
 import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue,
     manifest_reader, manifest_reader_destroy, manifest_take, manifest_word, manifest_value, manifest_require, manifest_end}
 import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
@@ -26,6 +27,7 @@ import std.mem.{malloc, free}
 import std.internal.rt.{keel_buf_free}
 
 import host_project_build_manifest
+import build_workspace_resolver.{workspace_is_source_module}
 import host_project_native_ownership
 import stage1.storage.supply_chain_caps.{SupplyChainGrant, supply_chain_authorize}
 
@@ -91,9 +93,12 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: DomainVec[S
     return Ok(void)
 }
 
-fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
-    if hpb_manifest_file(root) == "" { return Err("dependency has no package manifest: " + root) }
-    if hpb_os() != "windows" { return fetch_package_digest(root, git) }
+fn hpb_dependency_digest(root: String, git: bool, package: String) -> Result[String, String] {
+    let has_manifest = hpb_manifest_file(root) != ""
+    if !has_manifest && (git || !script_extension_package(package)) {
+        return Err("dependency has no package manifest: " + root)
+    }
+    if hpb_os() != "windows" && has_manifest { return fetch_package_digest(root, git) }
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency tree " + root) }
     defer fs.destroy()
     let files = DomainVec[String].new()
@@ -128,7 +133,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
         root = hpb_real(hpb_absolute(declaring, dep.path))
         if root == "" { return Err("cannot find path dependency " + dep.alias + " at " + dep.path) }
         if git_root != "" && !fetch_within(git_root, root) { return Err("dependency escapes Git checkout: " + dep.alias) }
-        if dep.hash != "" && dep.hash != (hpb_dependency_digest(root, false)?) {
+        if dep.hash != "" && dep.hash != (hpb_dependency_digest(root, false, dep.package)?) {
             return Err("manifest digest mismatch for " + dep.alias)
         }
     } else if dep.git != "" {
@@ -150,7 +155,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
             return Err("offline Git dependency is missing or invalid: " + dep.alias)
         }
         let package_root = if fetch.global && dep.subdir != "" { cached } else { fetch_subdir_root(cached, dep.subdir)? }
-        let digest = hpb_dependency_digest(package_root, true)?
+        let digest = hpb_dependency_digest(package_root, true, dep.package)?
         if digest != locked.hash || (dep.hash != "" && digest != dep.hash) {
             return Err("cached Git digest mismatch for " + dep.alias)
         }
@@ -161,6 +166,18 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
     }
     if hpb_contains(state.visiting, root) { return Err("cyclic dependency at " + root) }
     let file = hpb_manifest_file(root)
+    if file == "" && dep.path != "" && script_extension_package(dep.package) {
+        if !hpb_is_dir(root) || dep.fingerprint != 0 || dep.version != "" {
+            return Err("invalid unversioned extension root " + root)
+        }
+        let mut extension = domain_manifest_new()
+        extension.name = dep.package
+        state.sources.push(DependencySource { root: root, alias: dep.alias, package: dep.package,
+            manifest: extension, importer: importer.name, requester: requester,
+            selection_metadata: "", candidate_identity: "", staging: "" })
+        state.options.push(fetch_options_json(dep.options))
+        return Ok(void)
+    }
     if file == "" { return Err("dependency has no mod.kova: " + root) }
     let workspace: Option[HpbWorkspace] = match state.workspace {
         Some(w) => match workspace_relative_path(w.root, root) {
@@ -279,9 +296,30 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     return Ok(void)
 }
 
+pub fn hpb_import_name(name: String) -> String {
+    if script_extension_package(name) { return replace_all(name, "/", ".") }
+    return name
+}
+
+fn hpb_import_paths(src: DependencySource) -> Result[(String, String), String] {
+    let entry = hpb_resolve_entry(src.root, src.package, true)?
+    if entry == "" {
+        // Namespaces and native-only packages do not expose a root module.
+        if script_extension_package(src.package) || src.manifest.links_native != "" || hpb_is_file(host_path_join(src.root, "build.kova")) {
+            return Ok((src.root, ""))
+        }
+        return Err("mod.kova: dependency `" + src.alias + "` has no entry at " + src.root +
+            " (expected entry, src/lib.kova or src/" + src.package + ".kova)")
+    }
+    let dir = host_path_dirname(entry)
+    let root = if dir == host_path_join(src.root, "src") { src.root } else { dir }
+    return Ok((root, entry))
+}
+
 // One edge per importer spelling. No manifest vectors survive FetchState.
 pub struct LockedDependency {
     pub root: String,
+    pub entry_file: String,
     pub package: String,
     pub importer: String,
     pub alias: String,
@@ -293,14 +331,14 @@ pub struct LockedDependency {
     pub subdir: String,
 }
 
-pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, DomainVec[LockedDependency]), String] {
+pub fn host_load_locked_dependency_instances(input: String) -> Result[(bool, String, DomainVec[LockedDependency]), String] {
     let locked = DomainVec[LockedDependency].new()
-    let (has_lock, roots) = host_load_dependency_roots(input, locked) catch err {
+    let (has_lock, entry, roots) = host_load_dependency_roots(input, locked) catch err {
         locked.destroy()
         return Err(err)
     }
     roots.destroy()
-    return Ok((has_lock, locked))
+    return Ok((has_lock, entry, locked))
 }
 
 pub struct DependencyRoot {
@@ -390,15 +428,17 @@ fn hpb_has_local_sources(manifest: DomainBuildManifest) -> bool {
     return false
 }
 
-pub fn host_load_dependency_roots(input: String, locked_roots: DomainVec[LockedDependency]) -> Result[(bool, DomainVec[DependencyRoot]), String] {
+pub fn host_load_dependency_roots(input: String, locked_roots: DomainVec[LockedDependency]) -> Result[(bool, String, DomainVec[DependencyRoot]), String] {
     let roots = DomainVec[DependencyRoot].new()
     let mut ok = false
     defer { if !ok { roots.drop() } }
-    if input == "" { ok = true; return Ok((false, roots)) }
+    if input == "" { ok = true; return Ok((false, "", roots)) }
     let dir = hpb_real(input)
-    if dir == "" { ok = true; return Ok((false, roots)) }
+    if dir == "" { ok = true; return Ok((false, "", roots)) }
     let location = hpb_discover(dir)?
-    if location.root == "" || location.file == "" { ok = true; return Ok((false, roots)) }
+    if location.root == "" || location.file == "" { ok = true; return Ok((false, "", roots)) }
+    let text = hpb_read(host_path_join(location.root, location.file), HPB_FILE_LIMIT)?
+    if workspace_is_source_module(text) { ok = true; return Ok((false, "", roots)) }
     // Unlocked single-file builds need workspace resolution only for local dependencies.
     let mut has_any_lock = false
     let mut probe = location.root
@@ -413,29 +453,46 @@ pub fn host_load_dependency_roots(input: String, locked_roots: DomainVec[LockedD
     }
     // Even a version-only declaration can be redirected by a workspace override.
     let has_deps = hpb_has_dependencies(location.root)?
-    if !has_any_lock && !has_deps {
+    if !has_any_lock && !has_deps && !build_text_contains(text, "entry") {
         ok = true
-        return Ok((false, roots))
+        return Ok((false, "", roots))
     }
     let workspace = hpb_find_workspace(location.root)?
     defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
     let owner = match workspace { Some(w) => w.root, None => location.root }
+    let root_entry = hpb_explicit_entry(location.root)?
     let lock_path = host_path_join(owner, "kova.lock")
     if !hpb_is_file(lock_path) && !fetch_path_exists(lock_path) {
-        if has_deps {
-            let parsed = hpb_manifest(location.root, location.file, workspace)?
-            defer fetch_manifest_destroy(parsed)
-            if !hpb_has_local_sources(parsed.manifest) {
-                ok = true
-                return Ok((false, roots))
+        let parsed = hpb_manifest(location.root, location.file, workspace)?
+        defer fetch_manifest_destroy(parsed)
+        if !hpb_has_local_sources(parsed.manifest) {
+            ok = true
+            return Ok((false, root_entry, roots))
+        }
+        let sources = DomainVec[DependencySource].new()
+        defer dependency_sources_destroy(sources)
+        hpb_load_dependencies(location.root, parsed, workspace, sources)?
+        hpb_collect_dependency_roots(location.root, parsed.manifest, sources, roots)
+        for src in sources {
+            // A declared SDK extension keeps its distribution identity.
+            // External trees use the same importer-scoped edges as other paths.
+            if script_extension_package(src.package) {
+                let standard = host_std_root()
+                if standard != "" && src.root == hpb_real(host_path_join(host_path_dirname(standard), src.package)) {
+                    continue
+                }
             }
-            let sources = DomainVec[DependencySource].new()
-            defer dependency_sources_destroy(sources)
-            hpb_load_dependencies(location.root, parsed, workspace, sources)?
-            hpb_collect_dependency_roots(location.root, parsed.manifest, sources, roots)
+            let (root, entry_file) = hpb_import_paths(src)?
+            let digest = hpb_dependency_digest(src.root, false, src.package)?
+            let id = blake3_hex("kova.path.v1\n" + src.package + "\n" + digest)
+            locked_roots.push(LockedDependency {
+                root: root, entry_file: entry_file, package: hpb_import_name(src.package), importer: hpb_import_name(src.importer), alias: src.alias,
+                instance: id, version: src.manifest.version, source: "path:" + path_relative(owner, src.root),
+                digest: digest, revision: "", subdir: ""
+            })
         }
         ok = true
-        return Ok((false, roots))
+        return Ok((false, root_entry, roots))
     }
     let lock = read_fetch_lock(lock_path)?
     defer fetch_lock_destroy(lock)
@@ -458,6 +515,7 @@ pub fn host_load_dependency_roots(input: String, locked_roots: DomainVec[LockedD
     for i in 0..state.sources.len() {
         let src = state.sources.index_get(i)
         if src.root == "" { continue }
+        let (import_root, entry_file) = hpb_import_paths(src)?
         let pin = state.result.entries.index_get(i)
         // Local Git URLs are installation paths. Use the locked revision and
         // tree in that case. Path pins are relative to the declaring manifest.
@@ -468,8 +526,9 @@ pub fn host_load_dependency_roots(input: String, locked_roots: DomainVec[LockedD
         for edge in state.import_edges {
             if edge.package != src.package { continue }
             locked_roots.push(LockedDependency {
-                root: copy_string(src.root), package: copy_string(src.package),
-                importer: copy_string(edge.importer), alias: copy_string(edge.alias), instance: id,
+                root: copy_string(import_root), entry_file: copy_string(entry_file),
+                package: copy_string(hpb_import_name(src.package)), importer: copy_string(hpb_import_name(edge.importer)),
+                alias: copy_string(edge.alias), instance: id,
                 version: copy_string(src.manifest.version), source: copy_string(pin.url),
                 digest: copy_string(pin.hash), revision: copy_string(pin.git_revision),
                 subdir: copy_string(pin.subdir)
@@ -478,14 +537,14 @@ pub fn host_load_dependency_roots(input: String, locked_roots: DomainVec[LockedD
     }
     hpb_collect_dependency_roots(location.root, parsed.manifest, state.sources, roots)
     ok = true
-    return Ok((true, roots))
+    return Ok((true, root_entry, roots))
 }
 
 fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> Result[HpbScript, String] {
     let script = build_script_parse_with_limits(input.value, input.name, build_script_limits())?
     defer build_script_destroy(script)
     let host = hpb_host_target()
-    let main = hpb_source_file(host_path_join(project.root, "src"), "main")
+    let main = hpb_resolve_entry(project.root, project.manifest.name, false)?
     let implicit_entry = if main == "" { "" } else { path_relative(project.root, main) }
     let graph = build_script_evaluate_mode(script, project.manifest, if target == "" { host } else { target },
         host, project.flags, implicit_entry)?
@@ -664,6 +723,17 @@ fn hpb_doc_step(project: HpbProject, script: HpbScript, step: ScriptStep) -> Res
     return Ok(void)
 }
 
+fn hpb_stage_runtime(project: HpbProject, script: HpbScript, step: ScriptStep, output: String) -> Result[void, String] {
+    for input in step.inputs {
+        if !input.runtime { continue }
+        let source = hpb_input_path(project.root, hpb_script_generated(project, script)?, input)
+        let destination = host_path_join(host_path_dirname(output), host_path_basename(source))
+        if destination == output { return Err("runtime library would overwrite " + output) }
+        hpb_copy(source, destination)?
+    }
+    return Ok(void)
+}
+
 fn hpb_execute(project: HpbProject, script: HpbScript, target: i64, skip: i64) -> Result[void, String] {
     let plan = build_dag_plan(script.dag, target)?
     defer build_plan_destroy(plan)
@@ -685,9 +755,12 @@ fn hpb_execute(project: HpbProject, script: HpbScript, target: i64, skip: i64) -
             hpb_system_step(project, hpb_script_generated(project, script)?, step)?
         } else if step.kind == "install" {
             let source = hpb_input_path(project.root, hpb_script_generated(project, script)?, step.inputs.index_get(0))
-            hpb_copy(source, host_path_join(project.root, step.output))?
+            let installed = host_path_join(project.root, step.output)
+            hpb_copy(source, installed)?
         } else if script_compile_kind(step.kind) {
             hpb_compile_prerequisite(project, script, id)?
+            let output = host_path_join(hpb_script_generated(project, script)?, step.output)
+            hpb_stage_runtime(project, script, step, output)?
         } else if step.kind == "doc" {
             hpb_doc_step(project, script, step)?
         }

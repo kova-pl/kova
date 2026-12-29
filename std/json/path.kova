@@ -7,6 +7,7 @@ import std.mem.{ArenaMgr}
 import builder
 import document
 import cursor
+import format
 
 // The looked-up value keeps its source spelling and location.
 pub struct JsonNode {
@@ -72,7 +73,6 @@ pub fn json_get_path(doc: String, path: String) -> Result[JsonNode, JsonPathErro
         let marker = json_byte(path, pos)
         pos += 1
         let mut key = JsonSpan { start: 0, end: 0 }
-        let mut name = path
         let mut index = -1
         if marker == 46 {
             let first = pos
@@ -80,8 +80,7 @@ pub fn json_get_path(doc: String, path: String) -> Result[JsonNode, JsonPathErro
                 return Err(json_lookup_error(path, path.len(), pos, "expected field name"))
             }
             while json_name_char(json_byte(path, pos)) { pos += 1 }
-            name = "\"" + json_span_text(path, JsonSpan { start: first, end: pos }) + "\""
-            key = JsonSpan { start: 0, end: name.len() }
+            key = JsonSpan { start: first, end: pos }
         } else if marker == 91 {
             if json_byte(path, pos) == 34 {
                 key = json_read_quoted(path, pos, []) catch error {
@@ -110,7 +109,7 @@ pub fn json_get_path(doc: String, path: String) -> Result[JsonNode, JsonPathErro
         let offset = data.span.start
         if index < 0 {
             if data.kind != JsonKind.Object { return Err(json_lookup_error(path, start, offset, "expected object")) }
-            let member = json_member(doc, data.children, name, key)
+            let member = json_find_member(JsonInput.open(doc), data.children, JsonInput.open(path), key, marker == 91)
             if member.len() == 0 { return Err(json_lookup_error(path, pos, offset, "field not found")) }
             data = member[0].value
         } else {
@@ -305,7 +304,11 @@ fn json_get_found_in_current(text: String, path: String) -> Result[Option[JsonFo
 }
 
 fn json_get_found(text: String, path: String) -> Result[Option[JsonFound], JsonDecodeErr] {
-    let scratch = ArenaMgr.unbounded()
+    let larger = if text.len() >= path.len() { text } else { path }
+    let Some(scratch) = ArenaMgr.try_create(json_format_scratch_budget(larger)) else {
+        json_builder_require(false, "out of memory looking up JSON path")
+        return Err(JsonDecodeErr.InvalidSyntax)
+    }
     defer scratch.destroy()
     return with (mem: scratch) { json_get_found_in_current(text, path) }
 }

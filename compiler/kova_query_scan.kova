@@ -4,7 +4,8 @@ package kova_stage1
 
 import runtime_abi
 import build_dag_json.{build_json_text, build_json_raw, build_json_array, build_canonical_json}
-import host_project_build.{LockedDependency, host_load_locked_dependency_instances}
+import build_workspace_resolver.{workspace_is_source_module}
+import host_project_build.{LockedDependency, host_load_locked_dependency_instances, hpb_import_name}
 import session_config.{compile_session_config_from_env}
 import kova_query_model
 import kova_syntax_decl.{parse_source}
@@ -1281,16 +1282,7 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
     let mut trusted_pure_ffi_csv = ""
     let mut depth: i64 = 0
     let mut i: i64 = 0
-    // Regular Kova source files named `mod.kova` begin with `package ...` (never a manifest).
-    let first_tok = scan_skip_ws_and_comments(src, n, 0)
-    let mut is_source_pkg_file = false
-    if first_tok < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(src, n, first_tok) }) {
-        let mut fe = first_tok + 1
-        while fe < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, fe) }) { fe += 1 }
-        if str_eq(str_slice(src, first_tok, fe), "package") {
-            is_source_pkg_file = true
-        }
-    }
+    let is_source_pkg_file = workspace_is_source_module(src)
     while !is_source_pkg_file && i < n {
         i = scan_skip_ws_and_comments(src, n, i)
         if i >= n { break }
@@ -1609,11 +1601,11 @@ fn scan_add_dependency_cache_dirs(root: String, dirs: DomainVec[String], global:
 }
 
 pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) -> QuerySearchRoots {
-    return scan_discover_search_roots_locked(entry_or_dir, compiler_exe, false)
+    return scan_discover_search_roots_locked(entry_or_dir, compiler_exe, false, "")
 }
 
 pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: String,
-                                         skip_unscoped_cache: bool) -> QuerySearchRoots {
+                                         skip_unscoped_cache: bool, root_entry: String) -> QuerySearchRoots {
     let real_input = unsafe { keel_rt_host_realpath(entry_or_dir) }
     let abs_input = scan_normalize_path(if !str_eq(real_input, "") { real_input } else { entry_or_dir })
     let is_dir = scan_dir_exists(abs_input)
@@ -1633,7 +1625,7 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
         if scan_file_exists(mod_path) {
             let mod_src = unsafe { keel_read_file(mod_path) }
             let man = scan_parse_mod_kova(mod_src, project_root)
-            mod_name = man.name
+            mod_name = hpb_import_name(man.name)
             explicit_dirs = man.explicit_dirs
             manifest_entry = man.entry_file
             has_allow_unsafe = man.has_allow_unsafe
@@ -1658,6 +1650,8 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
     let mut entry_file = ""
     if !is_dir {
         entry_file = abs_input
+    } else if root_entry != "" {
+        entry_file = root_entry
     } else {
         if !str_eq(manifest_entry, "") {
             let c0 = scan_path_join(if !str_eq(project_root, "") { project_root } else { abs_input }, manifest_entry)
@@ -3259,6 +3253,10 @@ pub fn scan_bound_import(roots: QuerySearchRoots, deps: DomainVec[LockedDependen
         }
         return Ok(first != "")
     }
+    if matched == str_len(imp) && dep.entry_file != "" {
+        files.push(copy_string(dep.entry_file))
+        return Ok(true)
+    }
     let suffix = str_slice(imp, matched, str_len(imp))
     let expected = dep.package + suffix
     let leaf = scan_pkg_leaf_name(expected)
@@ -3352,9 +3350,9 @@ pub fn scan_load_package_graph_into_db(
     read_file: fn(String) -> Result[String, String],
 ) -> Result[u32, String] {
     let target = if str_eq(target_input, "") { "." } else { target_input }
-    let (locked, locked_deps) = host_load_locked_dependency_instances(scan_find_project_root(target))?
+    let (locked, root_entry, locked_deps) = host_load_locked_dependency_instances(scan_find_project_root(target))?
     defer locked_deps.destroy()
-    let roots = scan_discover_search_roots_locked(target, compiler_exe, locked)
+    let roots = scan_discover_search_roots_locked(target, compiler_exe, locked, root_entry)
     let entry_abs = scan_normalize_path(roots.entry_file)
     if str_eq(entry_abs, "") || !scan_file_exists(entry_abs) {
         roots.destroy()
@@ -3663,9 +3661,9 @@ pub fn scan_load_workspace_packages_into_db(
         return Ok(Vec[u32].with_capacity(0))
     }
     let root_hint = if !str_eq(workspace_root, "") { workspace_root } else { entry_files[0] }
-    let (locked, locked_deps) = host_load_locked_dependency_instances(scan_find_project_root(root_hint))?
+    let (locked, root_entry, locked_deps) = host_load_locked_dependency_instances(scan_find_project_root(root_hint))?
     defer locked_deps.destroy()
-    let roots = scan_discover_search_roots_locked(root_hint, compiler_exe, locked)
+    let roots = scan_discover_search_roots_locked(root_hint, compiler_exe, locked, root_entry)
     let mut edi: i64 = 0
     while edi < extra_search_dirs.len() {
         scan_push_unique_dir(roots.source_dirs, extra_search_dirs[edi])

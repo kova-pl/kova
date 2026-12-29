@@ -118,6 +118,10 @@ fn driver_add_source_input(input: String, files: DomainVec[String]) -> Result[vo
             defer { unsafe { keel_fs_os_destroy(fs) } }
             let name = host_path_basename(full)
             if unsafe { keel_fs_os_is_dir(fs, name) } != 0 {
+                if !recursive {
+                    let entry = hpb_explicit_entry(full)?
+                    if entry != "" { driver_unique_push(files, entry); return Ok(void) }
+                }
                 driver_walk_sources(fs, parent, name, files); return Ok(void)
             }
         }
@@ -378,6 +382,13 @@ fn driver_check_read_diagnostic(cursor: JsonCursor, target: String) -> Result[Dr
 }
 // Lint fix payloads are frontend-owned JSON. Preserve all fields while resolving
 // locations, and retain only the entry target's lints, as check_target does.
+fn driver_std_warning(file: String) -> bool {
+    if host_env_get("KOVA_LINT_STD") == "1" { return false }
+    if str_starts_with(file, "<sysroot>:") { return true }
+    let root = host_std_root()
+    return root != "" && str_starts_with(hps_real(file), root + "/")
+}
+
 fn driver_check_read_lint(cursor: JsonCursor, target: String) -> Result[String, JsonDecodeErr] {
     cursor.expect_object_start()?; let mut json = JsonBuilder.create(); defer json.close()
     json.begin_object(); let mut file = target; let mut has_file = false
@@ -389,7 +400,7 @@ fn driver_check_read_lint(cursor: JsonCursor, target: String) -> Result[String, 
         } else { json.field_raw(field, cursor.read_raw_value()?) }
     }
     if !has_file { json.field_str("file", target) }; json.end_object()
-    return Ok(if file == target { json.finish() } else { "" })
+    return Ok(if file == target && !driver_std_warning(file) { json.finish() } else { "" })
 }
 fn driver_check_read_snapshot(snapshot: String, outcome: DriverCheckOutcome) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(snapshot); cursor.expect_object_start()?
@@ -398,7 +409,12 @@ fn driver_check_read_snapshot(snapshot: String, outcome: DriverCheckOutcome) -> 
         if field == "diagnostics" {
             if found { return Err(JsonDecodeErr.InvalidSyntax) }; found = true
             cursor.expect_array_start()?
-            while cursor.next_array_elem()? { outcome.diagnostics.push(driver_check_read_diagnostic(cursor, outcome.target)?) }
+            while cursor.next_array_elem()? {
+                let item = driver_check_read_diagnostic(cursor, outcome.target)?
+                if item.severity != "warning" || !driver_std_warning(item.file) {
+                    outcome.diagnostics.push(item)
+                }
+            }
         } else if field == "lints" {
             if found_lints { return Err(JsonDecodeErr.InvalidSyntax) }; found_lints = true
             cursor.expect_array_start()?
