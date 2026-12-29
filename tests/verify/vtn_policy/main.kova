@@ -1,15 +1,37 @@
 package vtn_policy
 
-import std.task.{TaskMgr}
+import std.task.{TaskMgr, is_canceled}
+import std.task.priority.{Priority, set_priority, current_priority, scheduling_deadline_ns}
 import std.task.policy.{SchedPolicy, SchedConfig, BatchJob}
 import std.collections.{Vec}
 import std.time.{Deadline}
 
+extern "C" fn keel_coro_yield()
+extern "C" fn keel_io_reactor_create() -> i64
+extern "C" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
+extern "C" fn keel_io_reactor_destroy(reactor: i64)
+
+fn check_sleep(reactor: i64) {
+    assert(set_priority(Priority.High, 1))
+    for _i in 0..12 {
+        unsafe { keel_coro_yield() }
+        assert_eq(scheduling_deadline_ns(), 1)
+        assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 1000000) }, 0)
+        assert_eq(scheduling_deadline_ns(), 1)
+        assert(current_priority() == Priority.High)
+        assert(!is_canceled())
+    }
+}
+
 fn main() -> i64 {
-    let config = SchedConfig { workers: 2, max_tasks: 4, edf: false, compensation_limit: 0 }
+    let config = SchedConfig { workers: 2, max_tasks: 4, edf: true, compensation_limit: 0 }
     let topology: [2]u32 = [0, 0]
     if let Some(mgr) = TaskMgr.with_policy(config, SchedPolicy.numa_local(topology)) {
         defer mgr.destroy()
+        let reactor = unsafe { keel_io_reactor_create() }
+        assert(reactor != 0)
+        defer { unsafe { keel_io_reactor_destroy(reactor) } }
+        assert(mgr.spawn(move || { check_sleep(reactor) }).is_ok())
         let mut jobs = Vec[BatchJob].new()
         jobs.push(move || {})
         assert_eq(mgr.submit_batch(move jobs), 1)
