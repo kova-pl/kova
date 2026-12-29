@@ -46,7 +46,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TYF_C_ABI, CBPIR_TY_FNPTR, CBPIR_TY_I128, CBPIR_TY_U128, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_REF,
     CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_WRAP_ERR, CBPIR_WRAP_NONE,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirFuncDecl,
-    CbpirInst, CbpirPod,
+    CbpirInst, CbpirPod, CbpirType,
 }
 import stage1.storage.vec.{
     DomainVec,
@@ -211,8 +211,12 @@ fn is_internal_body(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_intern
         f.export_sym == CBPIR_NONE && f.pod_index != CBPIR_NONE
 }
 
+fn has_special_abi(f: CbpirFuncDecl) -> bool {
+    return (f.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT | CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_TLS_CELL)) != 0
+}
+
 fn supported(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak: bool) -> Result[void, DirectError] {
-    if (f.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT | CBPIR_FN_BORROW_MUT_SELF | CBPIR_FN_TLS_CELL)) != 0 {
+    if has_special_abi(f) {
         return Err(DirectError.Fallback("special function ABI"))
     }
     if (f.flags & CBPIR_FN_WEAK_ODR) != 0 && !is_internal_body(cur, fn_id, f, allow_internal_weak) {
@@ -223,6 +227,34 @@ fn supported(cur: CbpirCursor, fn_id: u32, f: CbpirFuncDecl, allow_internal_weak
         }
     }
     return Ok(void)
+}
+
+fn uses_c_abi(f: CbpirFuncDecl) -> bool {
+    return (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_SL_ENTRY)) == CBPIR_FN_EXTERN
+}
+
+fn is_c_fn_ptr(ty: CbpirType) -> bool {
+    return ty.kind == CBPIR_TY_FNPTR && (ty.flags & CBPIR_TYF_C_ABI) != 0
+}
+
+fn shared_scalar_abi(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
+    let layout = cur.type_layout_for_abi(tid, DirectAbi.Win64)?
+    return Ok(layout.is_scalar && layout.size <= 8)
+}
+
+fn needs_c_thunk(cur: CbpirCursor, f: CbpirFuncDecl) -> Result[bool, DirectError] {
+    if uses_c_abi(f) { return Ok(false) }
+    // Only ordinary scalar signatures can use the Kova entry point directly.
+    // In particular, a C string pointer cannot fill seven Kova text slots.
+    if has_special_abi(f) { return Ok(true) }
+    if !cur.is_void(f.ret_type) && !(shared_scalar_abi(cur, f.ret_type)?) { return Ok(true) }
+    for i in 0..u32_to_i64(f.params_len) {
+        let field = cur.field_row(u32_to_i64(f.params_start) + i)?
+        if (field.flags & CBPIR_FIELDF_SCOPED_MUT) != 0 || !(shared_scalar_abi(cur, field.type_id)?) {
+            return Ok(true)
+        }
+    }
+    return Ok(false)
 }
 
 fn is_length_aware_text_primitive(name: String) -> bool {
@@ -245,7 +277,7 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
     if invoke {
         callable = value(b, ins.op2)?
         let ty = cur.type_row(callable.tid)?
-        external = ty.kind == CBPIR_TY_FNPTR && (ty.flags & CBPIR_TYF_C_ABI) != 0
+        external = is_c_fn_ptr(ty)
         closure = ty.kind == CBPIR_TY_CLOSURE
     } else if external {
         name = cur.sym_str(ins.op2)?
@@ -254,7 +286,7 @@ fn emit_call(b: Win64Body, ins: CbpirInst, dst: Win64Slot) -> Result[void, Direc
     } else {
         let f = cur.func_row(u32_to_i64(ins.op2))?
         supported(cur, ins.op2, f, b.allow_internal_weak)?
-        external = (f.flags & CBPIR_FN_EXTERN) != 0 && (f.flags & CBPIR_FN_SL_ENTRY) == 0
+        external = uses_c_abi(f)
         name = link_name(cur, f)?
     }
     if str_starts_with_ascii(name, "$") || str_starts_with_ascii(name, "llvm.") ||
@@ -1106,6 +1138,12 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         c.bind_label(end)
     } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR {
         let f = cur.func_row(u32_to_i64(ins.op0))?
+        if op == CBPIR_OP_FN_ADDR {
+            let ty = cur.type_row(dst.tid)?
+            if is_c_fn_ptr(ty) && (needs_c_thunk(cur, f)?) {
+                return Err(DirectError.Fallback("Win64 C callback requires a Kova ABI thunk"))
+            }
+        }
         c.lea_rip_sym(a, b.unit.intern_sym(link_name(cur, f)?), 0)
         c.store_mem(a, sp, dst.off, 8)
         if op == CBPIR_OP_CLOSURE {
