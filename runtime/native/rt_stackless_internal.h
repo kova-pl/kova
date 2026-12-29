@@ -157,6 +157,10 @@ typedef struct keel_run_header {
 } keel_run_header_t;
 _Static_assert(sizeof(keel_run_header_t) <= 64, "runnable header fits one cache line");
 
+struct sl_task_view;
+void* kova_sl_task_alloc(size_t bytes);
+void kova_sl_task_free(struct sl_task_view* view);
+
 typedef struct keel_sl_task_layout {
     uint64_t reserved_prefix[5];
     uint64_t slab;
@@ -178,7 +182,12 @@ typedef struct keel_sl_task_layout {
     uint64_t reactor_timer;
     uint64_t reactor_timer_slot;
     uint64_t reactor_timer_extra;
-    uint64_t bytes;
+    uint64_t sched_deadline_ns;
+    uint8_t sched_priority;
+    uint8_t sched_flags;
+    uint8_t sched_reserved[6];
+    _Atomic uintptr_t mail_next;
+    uint64_t bytes; /* Offset marker only. Platform storage starts here. */
 } keel_sl_task_layout_t;
 
 typedef struct keel_sl_reactor_node_layout {
@@ -235,7 +244,12 @@ _Static_assert(offsetof(keel_sl_task_layout_t, run.pin) == 200, "StacklessTask.p
 _Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer) == 208, "StacklessTask.reactor_timer @ +208");
 _Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer_slot) == 216, "StacklessTask.reactor_timer_slot @ +216");
 _Static_assert(offsetof(keel_sl_task_layout_t, reactor_timer_extra) == 224, "StacklessTask.reactor_timer_extra @ +224");
-_Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 232, "StacklessTask.bytes @ +232");
+_Static_assert(offsetof(keel_sl_task_layout_t, sched_deadline_ns) == 232, "StacklessTask.sched_deadline_ns @ +232");
+_Static_assert(offsetof(keel_sl_task_layout_t, sched_priority) == 240, "StacklessTask.sched_priority @ +240");
+_Static_assert(offsetof(keel_sl_task_layout_t, sched_flags) == 241, "StacklessTask.sched_flags @ +241");
+_Static_assert(offsetof(keel_sl_task_layout_t, sched_reserved) == 242, "StacklessTask.sched_reserved @ +242");
+_Static_assert(offsetof(keel_sl_task_layout_t, mail_next) == 248, "StacklessTask.mail_next @ +248");
+_Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask.bytes @ +256");
 
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, handle) == 0, "ReactorNode.handle @ +0");
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, slot) == 8, "ReactorNode.slot @ +8");

@@ -314,6 +314,7 @@ add_library(kova_rt_sys_objects OBJECT
     runtime/native/rt_carrier.c
     runtime/native/rt_obs_log_pal.c
     runtime/native/rt_sched.c
+    runtime/native/rt_sched_extensions.c
     runtime/native/rt_io.c
     runtime/native/kova_pal_io.c
     runtime/native/kova_pal_net.c
@@ -342,6 +343,21 @@ add_library(kova_rt_sys_objects OBJECT
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
+# Each VT provider replaces its own defaults. Track exact filenames so a
+# newly added provider triggers reconfiguration without picking up scratch C.
+foreach(provider IN ITEMS mail idle tpc policy sysmon)
+    file(GLOB provider_source CONFIGURE_DEPENDS "runtime/native/rt_sched_${provider}.c")
+    if(provider_source)
+        target_sources(kova_rt_sys_objects PRIVATE ${provider_source})
+        string(TOUPPER "${provider}" provider_id)
+        set_property(SOURCE runtime/native/rt_sched_extensions.c APPEND PROPERTY
+            COMPILE_DEFINITIONS "KOVA_SCHED_${provider_id}=1")
+    endif()
+endforeach()
+file(GLOB _kova_vt_helpers CONFIGURE_DEPENDS
+    "runtime/native/rt_tpc_affinity.c" "runtime/native/rt_sched_compensate.c")
+target_sources(kova_rt_sys_objects PRIVATE ${_kova_vt_helpers})
+
 include(cmake/KovaNativeCompress.cmake)
 kova_setup_native_compress()
 set(_kova_blake3_core_sources

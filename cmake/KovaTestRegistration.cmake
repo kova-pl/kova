@@ -884,6 +884,13 @@ kova_add_verify_suite(fv_sync_bmc "${Python3_EXECUTABLE}" -B -m unittest discove
 if(UNIX)
     kova_add_verify_suite(vt_runtime "${Python3_EXECUTABLE}" -B
         tests/verify/vt_runtime/run.py "${CMAKE_CURRENT_BINARY_DIR}")
+    foreach(suite IN ITEMS vtn_mail vtn_tpc vtn_policy)
+        file(GLOB runner CONFIGURE_DEPENDS "tests/verify/${suite}/run.py")
+        if(runner)
+            kova_add_verify_suite(${suite} "${Python3_EXECUTABLE}" -B
+                "${runner}" "${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
+    endforeach()
 endif()
 foreach(_case IN ITEMS
     abi_regressions/callback abi_regressions/vec p0_win64_direct/test_abi

@@ -133,6 +133,11 @@ list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_core.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/text_hooks_native.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/types/json_strings.kova")
+file(GLOB _kova_vt_roots CONFIGURE_DEPENDS
+    "runtime/sched/mail.kova" "runtime/sched/shard.kova" "runtime/sched/shard_message.kova"
+    "runtime/io/reactor_local.kova" "runtime/sched/edf.kova" "runtime/sched/priority.kova"
+    "runtime/sched/policy.kova")
+list(APPEND _kova_rt_subsystem_roots ${_kova_vt_roots})
 if(KOVA_RT_PURE_TYPES)
     list(APPEND _kova_rt_subsystem_roots
         "${_kova_native_retry_counter}" "${_kova_pure_collections}" "${_kova_pure_bytes}" "${_kova_pure_json}")
