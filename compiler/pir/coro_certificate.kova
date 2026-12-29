@@ -3,14 +3,19 @@ package stage1.pir.coro_certificate
 
 import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ALLOCA, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
+    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_BITCAST, CBPIR_OP_BRANCH, CBPIR_OP_CONST, CBPIR_OP_FIELD,
+    CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_PARAM,
+    CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CbpirInst,
     CBPIR_OP_SIZEOF, CBPIR_TY_ARRAY, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U64,
     CbpirInternPool, CbpirPod,
 }
 import stage1.pir.pir_coro_frame.{
     CORO_FLD_FIRST_PAYLOAD, CORO_FLD_CLEANUP_MASK, CORO_SLOT_CHILD_OUT, CORO_SLOT_PARAM,
+    CORO_HDR_RESUME_FN, CORO_HDR_DESTROY_FN, CORO_HDR_STATE, KOVA_CORO_STATE_DONE,
     PirCoroPlan, cf_i64, cf_u32,
 }
 import stage1.pir.pir_coro_layout.{StorageShape, cleanup_bit, storage_shape, storage_fits}
+import stage1.pir.cleanup_coro_verify.{check_original_cleanup}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 
@@ -297,4 +302,240 @@ impl FrameCfg {
         }
         return Ok(void)
     }
+}
+
+fn inst(pool: CbpirInternPool, pod: CbpirPod, id: u32) -> Option[CbpirInst] {
+    if id >= pod.insts_len { return None }
+    return Some(pool.insts.index_get(cf_i64(pod.insts_start) + cf_i64(id)))
+}
+
+fn scalar(pool: CbpirInternPool, pod: CbpirPod, id: u32) -> Option[u64] {
+    let value = inst(pool, pod, id) ?? { return None }
+    if value.opcode != CBPIR_OP_CONST || cf_i64(value.op0) >= pool.consts.len() { return None }
+    return Some(pool.consts.index_get(cf_i64(value.op0)).bits_or_off)
+}
+
+// Resolve direct frame fields, scratch and representation-changing pointers.
+// A bare field on the frame is always accounted for, including in destroy.
+// An origin can disambiguate occupants but cannot override the actual address.
+fn location(e: EmittedPods, pod: CbpirPod, id: u32, value: u32) -> Result[u32, String] {
+    let pool = e.pool
+    let p = e.plan
+    let mut cursor = id
+    let origins = if pod.fn_id == e.resume { p.resume_origins } else { p.destroy_origins }
+    while cursor != CBPIR_NONE {
+        let op = inst(pool, pod, cursor) ?? { return Err("bad frame operand") }
+        if op.opcode == CBPIR_OP_BITCAST || (op.opcode == CBPIR_OP_ADDR_LOCAL && op.op1 == 1) {
+            if op.op0 >= cursor { return Err("cyclic address") }
+            cursor = op.op0
+            continue
+        }
+        if op.opcode == CBPIR_OP_ALLOCA && pod.fn_id != e.init {
+            return Ok(origins.get(cursor) ?? { return Err("unknown alloca") })
+        }
+        if op.opcode != CBPIR_OP_FIELD { return Ok(CBPIR_NONE) }
+        let base = inst(pool, pod, op.op0) ?? { return Err("bad field base") }
+        if base.type_id != p.frame_ptr_type_id { return Ok(CBPIR_NONE) }
+        let ty = pool.types.index_get(cf_i64(p.frame_type_id))
+        if op.op1 >= ty.extra_len { return Err("frame field out of bounds") }
+        let field = pool.fields.index_get(cf_i64(ty.extra_start) + cf_i64(op.op1))
+        if op.type_id != field.type_id { return Err("frame access type mismatch") }
+        if op.op1 < CORO_FLD_FIRST_PAYLOAD { return Ok(op.op1) }
+        if op.op1 == p.child_field { return Ok(CBPIR_NONE) }
+        if ty.align > 16 && op.op1 == ty.extra_len - 1 {
+            return Ok(CORO_FLD_FIRST_PAYLOAD + cf_u32(p.physical.len()))
+        }
+        let mut logical = CBPIR_NONE
+        if pod.fn_id == e.init {
+            let v = inst(pool, pod, value) ?? { return Err("missing initialization") }
+            if v.opcode == CBPIR_OP_PARAM && v.op0 > 0 && cf_i64(v.op0) <= p.param_field_ids.len() {
+                logical = p.param_field_ids.index_get(cf_i64(v.op0) - 1)
+            } else {
+                for w in p.slots.len()..p.physical.len() {
+                    if p.physical.index_get(w) == op.op1 { logical = CORO_FLD_FIRST_PAYLOAD + cf_u32(w) }
+                }
+            }
+        } else { logical = origins.get(cursor) ?? { return Err("unattributed frame access") } }
+        let offset = cf_i64(logical) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
+        if offset < 0 || offset >= p.physical.len() || p.physical.index_get(offset) != op.op1 {
+            return Err("emitted field disagrees with mapping")
+        }
+        return Ok(logical)
+    }
+    return Ok(CBPIR_NONE)
+}
+
+fn dispatch_targets(pool: CbpirInternPool, pod: CbpirPod, frame: u32,
+                    targets: DomainMap[u64, u32]) -> Result[u32, String] {
+    let mut dispatch = CBPIR_NONE
+    for i in 0..cf_i64(pod.insts_len) {
+        let op = pool.insts.index_get(cf_i64(pod.insts_start) + i)
+        if op.opcode != CBPIR_OP_SWITCH { continue }
+        if op.op1 == 0 || op.op1 % 2 == 0 || cf_i64(op.op0) + cf_i64(op.op1) > pool.extra_u32.len() {
+            return Err("invalid switch table")
+        }
+        let selector = inst(pool, pod, op.op2) ?? { return Err("missing switch selector") }
+        if selector.opcode != CBPIR_OP_FIELD || selector.op1 != CORO_HDR_STATE { continue }
+        let base = inst(pool, pod, selector.op0) ?? { return Err("missing state base") }
+        if base.type_id != frame { continue }
+        if dispatch != CBPIR_NONE { return Err("ambiguous dispatch") }
+        dispatch = cf_u32(i)
+        let mut k: i64 = 1
+        while k < cf_i64(op.op1) {
+            let c = cf_i64(pool.extra_u32.index_get(cf_i64(op.op0) + k))
+            let dest = pool.extra_u32.index_get(cf_i64(op.op0) + k + 1)
+            if c >= pool.consts.len() || dest >= pod.blocks_len { return Err("invalid dispatch case") }
+            let state = pool.consts.index_get(c).bits_or_off
+            if targets.contains(state) { return Err("duplicate continuation") }
+            let _ = targets.insert(state, dest)
+            k += 2
+        }
+    }
+    return Ok(dispatch)
+}
+
+fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, block: i64) -> Result[void, String] {
+    let pool = e.pool
+    let p = e.plan
+    if cf_i64(op.op0) + cf_i64(op.op1) > pool.extra_u32.len() { return Err("invalid call arguments") }
+    let mut embedded = false
+    for j in 0..p.children.iter_len() {
+        if op.opcode == CBPIR_OP_CALL && p.children.iter_get(j).value == op.op2 { embedded = true }
+    }
+    if embedded && op.op1 < 2 { return Err("missing child region") }
+    for i in 0..cf_i64(op.op1) {
+        let id = pool.extra_u32.index_get(cf_i64(op.op0) + i)
+        if embedded && i + 1 == cf_i64(op.op1) {
+            let cast = inst(pool, pod, id) ?? { return Err("missing child pointer") }
+            let addr = inst(pool, pod, cast.op0) ?? { return Err("missing child address") }
+            let field = inst(pool, pod, addr.op0) ?? { return Err("missing child field") }
+            let base = inst(pool, pod, field.op0) ?? { return Err("missing child base") }
+            if cast.opcode != CBPIR_OP_BITCAST || addr.opcode != CBPIR_OP_ADDR_LOCAL ||
+                field.opcode != CBPIR_OP_FIELD || field.op1 != p.child_field ||
+                base.type_id != p.frame_ptr_type_id { return Err("wrong child region") }
+            continue
+        }
+        let arg = inst(pool, pod, id) ?? { return Err("missing argument") }
+        if arg.opcode != CBPIR_OP_BITCAST && arg.opcode != CBPIR_OP_ADDR_LOCAL && arg.opcode != CBPIR_OP_ALLOCA { continue }
+        let slot = location(e, pod, id, CBPIR_NONE)?
+        if slot == CBPIR_NONE { continue }
+        let idx = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
+        // Out-parameter ABI: immediate completion initializes it, or the
+        // child writes it before the trampoline transfers back to the parent.
+        let output = idx >= 0 && idx < p.slots.len() && p.slots.index_get(idx).kind == CORO_SLOT_CHILD_OUT &&
+            i + (if embedded { 2 } else { 1 }) == cf_i64(op.op1)
+        cfg.access(block, slot, output)
+    }
+    return Ok(void)
+}
+
+fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
+           resume_entry: i64, destroy_entry: i64) -> Result[void, String] {
+    let pool = e.pool
+    let targets = DomainMap[u64, u32].new(); defer targets.drop()
+    let dispatch = dispatch_targets(pool, pod, e.plan.frame_ptr_type_id, targets)?
+    if pod.fn_id == e.resume && !targets.contains(0) { return Err("missing initial dispatch") }
+    let used = DomainMap[u64, bool].new(); defer used.drop()
+    let attached = DomainMap[u32, bool].new(); defer attached.drop()
+    for b in 0..cf_i64(pod.blocks_len) {
+        let block = start + b
+        let row = pool.blocks.index_get(cf_i64(pod.blocks_start) + b)
+        if row.tail_inst != CBPIR_NONE || cf_i64(row.insts_start) + cf_i64(row.insts_len) > pool.extra_u32.len() {
+            return Err("invalid raw block")
+        }
+        let mut terminated = false
+        let mut state: u64 = KOVA_CORO_STATE_DONE
+        for k in 0..cf_i64(row.insts_len) {
+            let id = pool.extra_u32.index_get(cf_i64(row.insts_start) + k)
+            let op = inst(pool, pod, id) ?? { return Err("invalid instruction") }
+            if terminated || attached.contains(id) { return Err("invalid instruction order") }
+            let _ = attached.insert(id, true)
+            let code = op.opcode
+            if code == CBPIR_OP_FIELD || code == CBPIR_OP_LOAD || code == CBPIR_OP_STORE {
+                let write = code == CBPIR_OP_STORE
+                let address = if code == CBPIR_OP_FIELD { id } else { op.op0 }
+                let slot = location(e, pod, address, op.op1)?
+                if slot != CBPIR_NONE { cfg.access(block, slot, write) }
+                if write && slot == CORO_HDR_STATE {
+                    state = scalar(pool, pod, op.op1) ?? { return Err("nonconstant state") }
+                }
+                if write && pod.fn_id == e.init && (slot == CORO_HDR_RESUME_FN || slot == CORO_HDR_DESTROY_FN) {
+                    let addr = inst(pool, pod, op.op1) ?? { return Err("missing entry") }
+                    let expected = if slot == CORO_HDR_RESUME_FN { e.resume } else { e.destroy }
+                    if addr.opcode != CBPIR_OP_FN_ADDR || addr.op0 != expected { return Err("wrong entry") }
+                }
+            } else if code == CBPIR_OP_CALL || code == CBPIR_OP_CALL_RESOLVED || code == CBPIR_OP_INVOKE {
+                record_call(e, pod, op, cfg, block)?
+            } else if code == CBPIR_OP_JUMP || code == CBPIR_OP_BRANCH {
+                let dst = if code == CBPIR_OP_JUMP { op.op0 } else { op.op1 }
+                if dst >= pod.blocks_len { return Err("invalid control edge") }
+                cfg.edge(block, start + cf_i64(dst), false)
+                if code == CBPIR_OP_BRANCH {
+                    if op.op2 >= pod.blocks_len { return Err("invalid false edge") }
+                    cfg.edge(block, start + cf_i64(op.op2), false)
+                }
+                terminated = true
+            } else if code == CBPIR_OP_SWITCH {
+                // State zero and cancellation default are normal entries.
+                // Other dispatch edges must carry a matching retained state.
+                if id == dispatch && pod.fn_id == e.resume {
+                    cfg.edge(block, start + cf_i64(targets.index_get(0)), false)
+                }
+                let mut j: i64 = 0
+                while j < cf_i64(op.op1) {
+                    let dst = pool.extra_u32.index_get(cf_i64(op.op0) + j)
+                    if dst >= pod.blocks_len { return Err("invalid switch edge") }
+                    if id != dispatch || j == 0 { cfg.edge(block, start + cf_i64(dst), false) }
+                    j += 2
+                }
+                terminated = true
+            } else if code == CBPIR_OP_RETURN {
+                if pod.fn_id == e.init {
+                    cfg.access(block, CORO_HDR_RESUME_FN, false)
+                    cfg.access(block, CORO_HDR_DESTROY_FN, false)
+                    cfg.edge(block, resume_entry, true)
+                    cfg.edge(block, destroy_entry, true)
+                } else {
+                    let status = scalar(pool, pod, op.op0) ?? { return Err("unknown transfer") }
+                    if status == 2 {
+                        let target = targets.get(state) ?? { return Err("missing continuation") }
+                        if state == 0 || state == KOVA_CORO_STATE_DONE { return Err("invalid continuation") }
+                        let _ = used.insert(state, true)
+                        cfg.edge(block, start + cf_i64(target), true)
+                        if pod.fn_id == e.resume { cfg.edge(block, destroy_entry, true) }
+                    } else if status != 0 { return Err("unsupported transfer") }
+                }
+                terminated = true
+            } else if code == CBPIR_OP_UNREACHABLE { terminated = true }
+        }
+        if !terminated { return Err("unterminated raw block") }
+    }
+    let initial: i64 = if pod.fn_id == e.resume { 1 } else { 0 }
+    if used.len() + initial != targets.len() || (dispatch != CBPIR_NONE && !attached.contains(dispatch)) {
+        return Err("unmatched continuation")
+    }
+    return Ok(void)
+}
+
+pub fn check_emission(e: EmittedPods) -> Result[void, String] {
+    let init = pod_for(e.pool, e.init) ?? { return Err("missing init") }
+    let resume = pod_for(e.pool, e.resume) ?? { return Err("missing resume") }
+    let destroy = pod_for(e.pool, e.destroy) ?? { return Err("missing destroy") }
+    let r = cf_i64(init.blocks_len)
+    let d = r + cf_i64(resume.blocks_len)
+    let cfg = FrameCfg.create(d + cf_i64(destroy.blocks_len)); defer cfg.destroy()
+    let homes = DomainVec[u32].new(); defer homes.drop()
+    for i in 0..cf_i64(CORO_FLD_FIRST_PAYLOAD) { homes.push(cf_u32(i)) }
+    for i in 0..e.plan.physical.len() { homes.push(e.plan.physical.index_get(i)) }
+    let ty = e.pool.types.index_get(cf_i64(e.plan.frame_type_id))
+    if ty.align > 16 { homes.push(ty.extra_len - 1) }
+    let re = r + cf_i64(resume.entry_block)
+    let de = d + cf_i64(destroy.entry_block)
+    add_pod(e, init, cfg, 0, re, de)?
+    add_pod(e, resume, cfg, r, re, de)?
+    add_pod(e, destroy, cfg, d, re, de)?
+    cfg.check(homes, cf_i64(init.entry_block))?
+    let original = e.originals.get(e.plan.fn_id) ?? { return Err("missing original") }
+    check_original_cleanup(e.pool, original, e.plan, e.init, e.resume, e.destroy)?
+    return Ok(void)
 }

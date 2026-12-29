@@ -1,10 +1,15 @@
 package certificate_test
 
+import stage1.pir.pir_coro_frame.{RawPodBuilder, coro_intern_abi_types, cf_i64, cf_u32}
 import stage1.storage.vec.{DomainVec}
-import stage1.pir.coro_certificate.{FrameCfg, scratch_fits, child_fits, cleanup_location}
+import stage1.pir.coro_certificate.{EmittedPods, check_storage, check_emission, FrameCfg, scratch_fits, child_fits, cleanup_location}
 import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count}
-import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
-import stage1.pir.cbpir_format.{CbpirInternPool, CBPIR_NONE}
+import stage1.pir.pir_coro_split.{split_with_evidence, pir_coro_split_pool_with_cleanup_check}
+import stage1.pir.cbpir_format.{
+    CbpirInternPool, CBPIR_NONE, CbpirFuncDecl, CbpirField, CBPIR_OP_DEFER, CBPIR_OP_VAR,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_FN_MAY_SUSPEND, CBPIR_MOD_HAS_CORO, CBPIR_OP_STORE,
+    CBPIR_OP_PARAM, CBPIR_OP_NOP, CBPIR_OP_BRANCH, CBPIR_OP_FIELD, CBPIR_OP_BIT_AND,
+}
 
 @test
 fn no_activations() -> Result[void, String] {
@@ -76,4 +81,116 @@ fn independent_cfg_mutants() {
     cfg.access(0, 0, true); cfg.access(0, 0, false)
     cfg.access(0, 1, true); cfg.access(0, 1, false)
     cfg.check(homes, 0) catch { assert(false) }
+}
+
+// Use the production planner and both passes of lowering. A parameter is
+// retained across yield, then loaded to return the result.
+fn fixture(pool: CbpirInternPool, sites: i64) -> Result[void, String] {
+    let abi = coro_intern_abi_types(pool)?
+    let name = pool.intern_sym("retained")?
+    let x = pool.intern_sym("x")?
+    let params = cf_u32(pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: x, type_id: abi.t_i64, align: 8, flags: 0 })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: name, link_sym: name, export_sym: CBPIR_NONE, ret_type: abi.t_i64,
+        params_start: params, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: CBPIR_NONE, effect_mask: 0,
+    })
+    let mut b = RawPodBuilder.create(); defer b.destroy()
+    for _ in 0..sites {
+        let arm = b.new_block()
+        let _ = b.emit_void(CBPIR_OP_DEFER, 0, abi.t_void, arm, 0, 0)
+    }
+    let _ = b.emit_void(CBPIR_OP_SUSPEND_YIELD, 0, abi.t_void, 0, 0, 0)
+    let value = b.emit_expr(CBPIR_OP_VAR, 0, abi.t_i64, x, 0, 0)
+    b.ret(value, abi.t_void)
+    let _ = b.finalize(pool, 0, CBPIR_NONE)?
+    return Ok(void)
+}
+
+fn emission_rejected(e: EmittedPods) -> bool {
+    check_emission(e) catch { return true }
+    return false
+}
+
+fn mutate_emission(e: EmittedPods) -> Result[void, String] {
+    let pool = e.pool
+    let init = pool.pods.index_get(cf_i64(pool.funcs.index_get(cf_i64(e.init)).pod_index))
+    let destroy = pool.pods.index_get(cf_i64(pool.funcs.index_get(cf_i64(e.destroy)).pod_index))
+    let mut removed = false
+    for i in 0..cf_i64(init.insts_len) {
+        let pos = cf_i64(init.insts_start) + i
+        let op = pool.insts.index_get(pos)
+        if op.opcode != CBPIR_OP_STORE { continue }
+        let source = pool.insts.index_get(cf_i64(init.insts_start) + cf_i64(op.op1))
+        if source.opcode == CBPIR_OP_PARAM && source.op0 == 1 {
+            let mut nop = op
+            nop.opcode = CBPIR_OP_NOP
+            let _ = pool.insts.set(pos, nop)
+            assert(emission_rejected(e))
+            let _ = pool.insts.set(pos, op)
+            removed = true
+            break
+        }
+    }
+    assert(removed)
+    if e.plan.cleanups.is_empty() { return Ok(void) }
+    let base = cf_i64(destroy.insts_start)
+    for i in 0..cf_i64(destroy.insts_len) {
+        let op = pool.insts.index_get(base + i)
+        if op.opcode != CBPIR_OP_BRANCH { continue }
+        let cmp = pool.insts.index_get(base + cf_i64(op.op0))
+        let mask = pool.insts.index_get(base + cf_i64(cmp.op0))
+        if mask.opcode != CBPIR_OP_BIT_AND { continue }
+        let load = pool.insts.index_get(base + cf_i64(mask.op0))
+        if load.opcode != CBPIR_OP_FIELD || load.op1 < 9 { continue }
+        let mut bad = op
+        bad.op1 = op.op2
+        let _ = pool.insts.set(base + i, bad)
+        assert(emission_rejected(e))
+        bad.op1 = op.op1
+        bad.op2 = op.op1
+        let _ = pool.insts.set(base + i, bad)
+        assert(emission_rejected(e))
+        let _ = pool.insts.set(base + i, op)
+        return Ok(void)
+    }
+    return Err("no cancellation guard exercised")
+}
+
+fn verify_actual(e: EmittedPods) -> Result[void, String] {
+    let _ = check_storage(e)?
+    check_emission(e)?
+    mutate_emission(e)?
+    let p = e.plan
+    let idx = cf_i64(p.param_field_ids.index_get(0)) - 10
+    let home = p.physical.index_get(idx)
+    let _ = p.physical.set(idx, CBPIR_NONE)
+    if let Ok(_) = check_storage(e) { return Err("missing parameter accepted") }
+    let _ = p.physical.set(idx, home)
+    if p.cleanups.len() > 128 {
+        for i in [63, 64, 65, 127, 128] {
+            let site = p.cleanups.index_get(i)
+            let mut wrong = site
+            wrong.bit_idx = site.bit_idx - 1
+            let _ = p.cleanups.set(i, wrong)
+            if let Ok(_) = check_storage(e) { return Err("wrong cleanup ordinal accepted") }
+            let _ = p.cleanups.set(i, site)
+        }
+    }
+    return Ok(void)
+}
+
+@test
+fn emitted_cfg_and_cleanup_words() -> Result[void, String] {
+    for sites in [0, 129] {
+        let pool = CbpirInternPool.create()?
+        defer pool.destroy()
+        fixture(pool, sites)?
+        let (_, batch) = split_with_evidence(pool, CBPIR_MOD_HAS_CORO)?
+        defer batch.destroy()
+        assert(batch.entries.len() == 1)
+        verify_actual(batch.entries.index_get(0)) catch |err| { assert_msg(false, err) }
+    }
+    return Ok(void)
 }
