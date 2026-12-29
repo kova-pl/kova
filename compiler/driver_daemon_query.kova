@@ -461,8 +461,15 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             }
             let hdr = scan_package_imports(content)
             let file = input_db.files.index_get(qdb_i64(fid))
-            let pname = copy_string(if file.published_instance != "" { file.resolved_package }
-                                    else if hdr.pkg_name != "" { hdr.pkg_name } else { cur_path })
+            let owner = scan_owner(cur_path, dependencies)
+            let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
+            let declared = if hdr.pkg_name != "" { hdr.pkg_name } else { cur_path }
+            let pname = if file.published_instance != "" { file.resolved_package } else {
+                match owner {
+                    Some(dep) => "ki_" + dep.instance + "." + declared,
+                    None => scan_local_instance(roots, file, declared),
+                }
+            }
             if scan_package_experimental(content) {
                 let _ = experimental.insert(pname, scan_declared_package(pname))
             }
@@ -476,7 +483,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                     let _ = scanned_pkg_dirs.insert(dir_key, true)
                     let sibs = DomainVec[String].with_capacity(8)
                     defer sibs.destroy()
-                    scan_collect_pkg_siblings(cur_path, pname, include_tests, sibs)
+                    scan_collect_pkg_siblings(cur_path, declared, include_tests, sibs)
                     let mut si: i64 = 0
                     while si < sibs.len() {
                         let spath = copy_string(sibs.index_get(si))
@@ -513,9 +520,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                 drec.imports.push(imp)
                 let resolved_files = DomainVec[String].with_capacity(4)
                 defer resolved_files.destroy()
-                let importer = match scan_owner(cur_path, dependencies) {
-                    Some(dep) => dep.package, None => roots.mod_name
-                }
+                let imp_key = pname + "\n" + imp
                 let bound = scan_bound_import(roots, dependencies, importer, imp, include_tests, resolved_files) catch err {
                     hdr.destroy()
                     return daemon_query_make_error_resp(entry_abs, err, state, started_ns)
@@ -545,8 +550,8 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                         let mut rfi: i64 = 0
                         while rfi < resolved_files.len() {
                             let rcopy = copy_string(resolved_files.index_get(rfi))
-                            if rfi == 0 && !import_file_map.contains(imp) {
-                                let _ = import_file_map.insert(imp, rcopy)
+                            if rfi == 0 && !import_file_map.contains(imp_key) {
+                                let _ = import_file_map.insert(imp_key, rcopy)
                             }
                             if !visited.contains(rcopy) {
                                 let _ = visited.insert(rcopy, true)
@@ -603,25 +608,6 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             pi += 1
         }
 
-        // Map explicit short-alias imports (`import pkg0` -> `src/pkg0/pkg0.kova` declaring `package bench.pkg0`).
-        pi = 0
-        while pi < discovered.len() {
-            let dp = discovered.index_get(pi)
-            let mut k: i64 = 0
-            while k < dp.imports.len() {
-                let imp = dp.imports.index_get(k)
-                k += 1
-                if let Some(fpath) = import_file_map.get(imp) {
-                    if let Some(target_pname) = file_pkg_map.get(fpath) {
-                        if let Some(target_pid) = names.get(target_pname) {
-                            let _ = alias_to_pid.insert(imp, target_pid)
-                        }
-                    }
-                }
-            }
-            pi += 1
-        }
-
         // Resolve against the proposed graph, including sysroot and short aliases.
         pi = 0
         while pi < discovered.len() {
@@ -633,10 +619,21 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             while k < dp.imports.len() {
                 let imp = dp.imports.index_get(k)
                 k += 1
-                if let Some(dep_pid) = resolve_import_to_pkg_with_aliases(imp, names, alias_to_pid) {
+                // A spelling can select different providers in different consumers.
+                let mut dep_opt: Option[u32] = None
+                if let Some(fpath) = import_file_map.get(dp.pkg_name + "\n" + imp) {
+                    if let Some(target_pname) = file_pkg_map.get(fpath) {
+                        dep_opt = names.get(target_pname)
+                    }
+                }
+                if dep_opt.is_none() {
+                    dep_opt = resolve_import_to_pkg_with_aliases(imp, names, alias_to_pid)
+                }
+                if let Some(dep_pid) = dep_opt {
                     let dep = proposed.index_get(qdb_i64(dep_pid))
                     if starts_with(dep.pkg_name, "ki_") {
                         bindings = bindings + imp + "=" + dep.pkg_name + "\n"
+                        bindings = bindings + "#import." + dep.pkg_name + "=" + imp + "\n"
                     }
                     if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) {
                         dep_pids.push(dep_pid)
@@ -689,7 +686,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             let mut files = state.db.files
             for fid in dp.file_ids {
                 let mut file = files.index_get(qdb_i64(fid))
-                if file.published_instance == "" && file.resolved_imports != "" {
+                if file.published_instance == "" && (file.resolved_imports != "" || file.resolved_package != "") {
                     file.resolved_imports = ""
                     file.resolved_package = ""
                     file.content_hash = query_hash_fnv64(file.content)

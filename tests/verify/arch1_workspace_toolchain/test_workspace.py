@@ -40,6 +40,45 @@ fn main() -> i64 { return part() + rest() }
         result = self.invoke(KOVA, "check", "app", expect=1)
         self.assertIn("missing or escaping entry cmd/start.kova", result.stderr)
 
+    def start_daemon(self):
+        sock = self.root / "d.sock"
+        self.invoke(KOVA, "daemon", "start", "--socket", sock, "--idle-secs", "60")
+        self.addCleanup(self.invoke, KOVA, "daemon", "stop", "--socket", sock, expect=None)
+        return sock
+
+    def query_check(self, sock, entry, expect=0):
+        result = self.invoke(KOVA, "daemon", "query-check", entry, "--socket", sock, "--json", expect=expect)
+        return json.loads(result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "daemon uses Unix sockets")
+    def test_daemon_scopes_shared_alias_to_each_importer(self):
+        self.write("app/mod.kova", """Mod {
+    name: "app", deps: { left: { path: "../left" }, right: { path: "../right" } }
+}
+""")
+        entry = self.write("app/src/main.kova", """package app
+import left
+import right
+fn main() -> i64 { return from_left() + from_right() }
+""")
+        for consumer, provider in (("left", "alpha"), ("right", "beta")):
+            self.write(f"{consumer}/mod.kova", f"""Mod {{
+    name: "{consumer}", deps: {{ shared: {{ package: "{provider}", path: "../{provider}" }} }}
+}}
+""")
+            self.write(f"{consumer}/src/lib.kova", f"""package {consumer}
+import shared.{{{provider}_value}}
+pub fn from_{consumer}() -> i64 {{ return {provider}_value() }}
+""")
+            self.write(f"{provider}/mod.kova", f'Mod {{ name: "{provider}" }}\n')
+            self.write(f"{provider}/src/lib.kova",
+                       f"package {provider}\npub fn {provider}_value() -> i64 {{ return 21 }}\n")
+
+        self.invoke(KOVA, "check", "app")
+        sock = self.start_daemon()
+        self.assertEqual(self.query_check(sock, entry)["total_errors"], 0)
+        self.assertEqual(self.query_check(sock, entry)["recomputed_pkgs"], 0)
+
     @unittest.skipIf(os.name == "nt", "daemon uses Unix sockets")
     def test_warm_daemon_rebinds_path_dependency(self):
         entry = self.write("app/src/main.kova", "package app\nimport helper\nfn main() -> i64 { return part() }\n")
@@ -47,14 +86,11 @@ fn main() -> i64 { return part() + rest() }
             self.write(f"{directory}/mod.kova", 'Mod { name: "helper" }\n')
             self.write(f"{directory}/src/lib.kova", f"package helper\npub fn part() -> i64 {{ return {value} }}\n")
 
-        sock = self.root / "d.sock"
-        self.invoke(KOVA, "daemon", "start", "--socket", sock, "--idle-secs", "60")
-        self.addCleanup(self.invoke, KOVA, "daemon", "stop", "--socket", sock, expect=None)
+        sock = self.start_daemon()
 
         def check(directory, expect):
             self.write("app/mod.kova", 'Mod { name: "app", deps: { helper: { path: "../' + directory + '" } } }\n')
-            result = self.invoke(KOVA, "daemon", "query-check", entry, "--socket", sock, "--json", expect=expect)
-            return json.loads(result.stdout)
+            return self.query_check(sock, entry, expect)
 
         self.assertGreater(check("good", 0)["recomputed_pkgs"], 0)
         self.assertEqual(check("good", 0)["recomputed_pkgs"], 0)
