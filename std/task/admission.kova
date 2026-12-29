@@ -213,52 +213,49 @@ fn admission_limit(state: AdmissionState) -> i64 {
     return builtin.lossy_to[i64](state.current_limit)
 }
 
-// Enter and return with the gate held. A registration may detach or reuse
-// its slot during sampling, so pin each box and validate the set on return.
+// Enter and return with the gate held. Pin only the next callback so a
+// peer detached while it runs cannot be invoked from a stale snapshot.
 fn admission_pressure(address: i64, mut gate: usize, mut state: AdmissionState) -> (i64, i64) {
     if state.providers == 0 { return (0, 0) }
-    // Generation zero is reserved for empty slots. Cache only values across
-    // rounds, never a reference to a provider after releasing its pin.
+    // Generation zero is reserved for empty slots.
     let mut generations: [ADMISSION_PROVIDER_SLOTS]u64 = [0; ADMISSION_PROVIDER_SLOTS]
     let mut pending: [ADMISSION_PROVIDER_SLOTS]i64 = [0; ADMISSION_PROVIDER_SLOTS]
     let mut rounds: usize = 0
     while true {
-        let mut cells: [ADMISSION_PROVIDER_SLOTS]Option[ProviderCell] = [None; ADMISSION_PROVIDER_SLOTS]
         let mut count: i64 = 0
         let mut total: i64 = 0
         let mut missing = false
         for index in 0..ADMISSION_PROVIDER_SLOTS {
-            let slot = admission_provider_read(state.providers, builtin.lossy_to[i64](index))
+            let position = builtin.lossy_to[i64](index)
+            let slot = admission_provider_read(state.providers, position)
+            if slot.state != PROVIDER_LIVE { continue }
+            count += 1
+            if generations[index] == slot.generation {
+                if pending[index] > 0 {
+                    total = total.checked_add(pending[index]) ?? { 9223372036854775807 }
+                }
+                continue
+            }
+            missing = true
+            if rounds >= ADMISSION_PROVIDER_SLOTS { continue }
             if let Some(cell) = slot.provider {
-                count += 1
-                if generations[index] == slot.generation {
-                    if pending[index] > 0 {
-                        total = total.checked_add(pending[index]) ?? { 9223372036854775807 }
-                    }
-                } else {
-                    missing = true
-                    if rounds < ADMISSION_PROVIDER_SLOTS {
-                        let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](cell.refs), 1)
-                        cells[index] = Some(cell)
-                        generations[index] = slot.generation
-                    }
+                let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](cell.refs), 1)
+                unsafe { keel_sync_resource_unlock(gate) }
+                let sample = cell.source.sample_pressure().pending_reclaim
+                provider_release(cell)
+                gate = admission_lock(address)
+                state = admission_state(address)
+                let current = admission_provider_read(state.providers, position)
+                if current.state == PROVIDER_LIVE && current.generation == slot.generation {
+                    generations[index] = slot.generation
+                    pending[index] = sample
                 }
             }
         }
+        // Only a scan that never unlocked has a consistent total and count.
         if !missing { return (total, count) }
-        // Allow one round per slot. Under sustained churn report saturated
-        // pressure and the current live count without taking any more pins.
         if rounds >= ADMISSION_PROVIDER_SLOTS { return (9223372036854775807, count) }
         rounds += 1
-        unsafe { keel_sync_resource_unlock(gate) }
-        for index in 0..ADMISSION_PROVIDER_SLOTS {
-            if let Some(cell) = cells[index] {
-                pending[index] = cell.source.sample_pressure().pending_reclaim
-                provider_release(cell)
-            }
-        }
-        gate = admission_lock(address)
-        state = admission_state(address)
     }
     return (0, 0)
 }
