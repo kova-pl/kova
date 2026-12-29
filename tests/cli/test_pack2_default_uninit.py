@@ -9,8 +9,7 @@ from _pack2_harness import Pack2TestCase, assert_seed_compat, load_baseline
 
 PROBE = r"""package pack2_uninit
 
-import std.mem.maybe_uninit.{assume_init, init, uninit, write}
-import std.validate.{val_i64_str}
+import std.fmt.{fmt_i64}
 
 struct Pair {
     pub first: i64,
@@ -28,26 +27,24 @@ fn fill(mut value: Pair, index: i64) {
 
 fn main() {
     let pair = Pair { first: 7, second: 11 }
-    print("explicit:" + val_i64_str(pair.first) + ":" + val_i64_str(pair.second))
+    print("explicit:" + fmt_i64(pair.first) + ":" + fmt_i64(pair.second))
     let mut reusable = Reusable { slot: Pair { first: 0, second: 0 } }
     print(" reuse:")
     let mut i: i64 = 0
     while i < 4 {
         fill(mut reusable.slot, i)
-        print(val_i64_str(reusable.slot.first))
+        print(fmt_i64(reusable.slot.first))
         if i < 3 { print(":") }
         i += 1
     }
-    let mut slot0 = uninit[Pair]()
-    let pointer0 = write(mut slot0, Pair { first: 0, second: 1 })
-    assert(unsafe { *pointer0 } == Pair { first: 0, second: 1 })
-    let out0 = assume_init[Pair](slot0)
-    assert(out0.first == 0)
-    let mut slot1 = init[Pair](Pair { first: 2, second: 3 })
-    let pointer1 = write(mut slot1, Pair { first: 4, second: 5 })
-    assert(unsafe { *pointer1 } == Pair { first: 4, second: 5 })
-    let out1 = assume_init[Pair](slot1)
-    assert(out1.second == 5)
+    let mut slot0: Option[Pair] = None
+    slot0 = Some(Pair { first: 0, second: 1 })
+    let Some(out0) = slot0 else { assert(false); return }
+    assert(out0 == Pair { first: 0, second: 1 })
+    let mut slot1 = Some(Pair { first: 2, second: 3 })
+    slot1 = Some(Pair { first: 4, second: 5 })
+    let Some(out1) = slot1 else { assert(false); return }
+    assert(out1 == Pair { first: 4, second: 5 })
     print(" peak_allocations:2 drop_order:A,B\n")
 }
 """
@@ -66,6 +63,20 @@ class DefaultUninitTests(Pack2TestCase):
         )
         self.assertEqual(baseline["iterations"], 4)
         self.assertEqual(baseline["peak_allocations"], 2)
+
+    def test_raw_storage_requires_an_audited_caller(self) -> None:
+        source = self.runner.write("raw.kova", """package raw
+import std.mem.maybe_uninit.{uninit, write, assume_init}
+fn main() {
+    let mut slot = uninit[i64]()
+    let _ = write(mut slot, 7)
+    assert(assume_init[i64](slot) == 7)
+}
+""")
+        result = self.runner.run_check_json(source)
+        self.assertEqual(result.returncode, 1, result.output)
+        diagnostics = result.json()["targets"][0]["diagnostics"]
+        self.assertEqual(sum(d["code"] == "E0223" for d in diagnostics), 3)
 
     def test_omitted_struct_field_is_rejected(self) -> None:
         source = self.runner.write(
