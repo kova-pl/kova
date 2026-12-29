@@ -140,6 +140,21 @@ pub fn identity(x: i64) -> i64 { return x }
                 self.assertEqual(report["verdict"], "INFRA_ERROR")
                 self.assertEqual(report["error"], f"{dep.as_posix()}:{diagnostic}")
 
+    def test_loop_invariant_alone_selects_its_function(self):
+        target = self.write("loops.kova", """package loops
+pub fn unrelated() -> i64 { return 0 }
+pub fn count() -> i64 {
+    let mut i: i64 = 0
+    @loop_invariant(i > 0)
+    while i < 3 { i += 1 }
+    return i
+}
+""")
+        report = self.verify(target, code=10)
+        self.assertEqual(report["verdict"], "FAILED")
+        self.assertEqual([t["function"] for t in report["targets"]], ["count"])
+        self.assertGreater(report["summary"]["goals_failed"], 0)
+
     def test_fn_selects_inductive_proof_and_replays_receipt(self):
         target = self.write("loops.kova", """package loops
 @requires(n >= 0 && n <= 10)
