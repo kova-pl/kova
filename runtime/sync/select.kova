@@ -6,8 +6,8 @@ import rt.sync.waiters.{sync_interrupted, WaitLimits, WAIT_READY, WAIT_CLOSED, O
                         notify, source_lock, source_unlock, unregister}
 import rt.sync.blocking.{Waiter, Transfer, WaitRequest, WaitCancellation, WaitApply,
                          initialize_waiter, empty_waiter, wait_limits, shield_deadline, probe_waiter,
-                         bind_node, subscribe_wait, unsubscribe_wait, keel_carrier_may_freeze,
-                         keel_coro_pin_freeze, keel_coro_unpin_freeze, keel_wait_op_init,
+                         bind_node, subscribe_wait, unsubscribe_wait,
+                         keel_wait_op_init,
                          keel_wait_op_destroy, keel_wait_op_try_complete, keel_wait_op_park_resource,
                          keel_wait_op_begin_park, keel_wait_op_arm_stackless, keel_wait_op_finish_stackless}
 import rt.sync.resources.{completion_apply}
@@ -45,7 +45,6 @@ extern "C" fn keel_task_frame_alloc(ctx: usize, bytes: usize, out_flags: usize) 
 extern "C" fn keel_task_frame_free(ctx: usize, frame: usize, bytes: usize, flags: u32)
 extern "C" fn keel_monotonic_now_ns() -> u64
 extern "C" fn keel_task_exec_canceled(task: usize) -> bool
-extern "C" fn kova_sched_has_frozen_siblings() -> bool
 
 fn arm_at(arms: usize, index: usize) -> usize {
     return arms + index * builtin.lossy_to[usize](builtin.size_of[SelectArm]())
@@ -294,40 +293,6 @@ fn select_park(arms: usize, count: usize, limits: WaitLimits, cancel: usize, reg
     return outcome
 }
 
-// A sibling can only thaw at this stack's original addresses. Keep everything
-// published to wakers, including cancellation arms and receive output, off it.
-fn select_freezable(arms: usize, count: usize, raw_limits: WaitLimits, cancel: usize, out: usize) -> i32 {
-    let mut limits = raw_limits
-    let header = (builtin.size_of[SelectFrame]() as usize) + (builtin.size_of[i64]() as usize)
-    let stride = (builtin.size_of[SelectRegistration]() as usize) + (builtin.size_of[SelectArm]() as usize)
-    if count > (MAX_REGISTRATION_BYTES - header) / stride { return WAIT_CLOSED }
-    let frame = unsafe { calloc(1, header + count * stride) }
-    if frame == 0 { return WAIT_CLOSED }
-    let value = frame + builtin.size_of[SelectFrame]() as usize
-    let registrations = frame + header
-    let copy = registrations + count * (builtin.size_of[SelectRegistration]() as usize)
-    let mut i: usize = 0
-    while i < count {
-        let mut arm = read_arm(arms, i)
-        if arm.kind == RECV_ARM && arm.payload != 0 { arm.payload = builtin.bitcast[i64](value) }
-        write[SelectArm](arm_at(copy, i), arm)
-        i += 1
-    }
-    if limits.count != 0 { limits.arms = copy }
-    let mut chosen = NO_ARM
-    let winner = unsafe { builtin.addr(builtin.stack_addr(chosen)) }
-    let outcome = select_park(copy, count, limits, cancel, registrations, winner, frame)
-    if outcome == WAIT_READY && chosen < count {
-        let arm = read_arm(arms, chosen)
-        if arm.kind == RECV_ARM && arm.payload != 0 {
-            write[i64](builtin.bitcast[usize](arm.payload), read[i64](value))
-        }
-    }
-    unsafe { free(frame) }
-    set_winner(out, chosen)
-    return outcome
-}
-
 pub fn select_wait(arms: usize, count: usize, cancel: *mut void, deadline: i64, winner: usize) -> i32 {
     set_winner(winner, NO_ARM)
     let ordered = count != 0 && read_arm(arms, 0).kind == ORDERED_SENTINEL
@@ -347,10 +312,6 @@ pub fn select_wait(arms: usize, count: usize, cancel: *mut void, deadline: i64, 
         return initial
     }
 
-    let pin = unsafe { keel_carrier_may_freeze() }
-    if pin && unsafe { kova_sched_has_frozen_siblings() } {
-        return select_freezable(resources, length, limits, cancel_address, winner)
-    }
     let empty = SelectRegistration { waiter: empty_waiter(), transfer: channel_transfer(0, 0, false, false),
         cancellation: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] } }
     let mut stack: [8]SelectRegistration = [empty; 8]
@@ -360,10 +321,8 @@ pub fn select_wait(arms: usize, count: usize, cancel: *mut void, deadline: i64, 
     if registrations == 0 { return WAIT_CLOSED }
     let mut frame = SelectFrame { slot: [0; 13], request: WaitRequest { op: 0, limits: limits },
         overall: WaitCancellation { request: 0, arm: 0, subscription: [0; 7] } }
-    if pin { unsafe { keel_coro_pin_freeze() } }
     let outcome = select_park(resources, length, limits, cancel_address, registrations, winner,
         unsafe { builtin.addr(builtin.stack_addr(frame)) })
-    if pin { unsafe { keel_coro_unpin_freeze() } }
     if dynamic { unsafe { free(registrations) } }
     return outcome
 }

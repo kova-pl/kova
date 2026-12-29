@@ -20,9 +20,9 @@ import rt.io.watch.{put, park_io,
     add_timer, admit, at, complete, expire, fail_all_watches, fail_watch, fd_closing,
     find_fd, finish_closes, has_timer, nil, refresh, rehash, remove_timer, signal,
     timer_free, wait_init, wake_waiters, abort, keel_cancel_is_canceled,
-    keel_cancel_subscribe, keel_cancel_unsubscribe, keel_carrier_may_freeze,
+    keel_cancel_subscribe, keel_cancel_unsubscribe,
     keel_coro_arm_waker, keel_coro_disarm_waker, keel_coro_park_with_waker,
-    keel_coro_pin_freeze, keel_coro_unpin_freeze, keel_monotonic_now_ns,
+    keel_monotonic_now_ns,
     keel_os_cond_destroy, keel_os_cond_wait, keel_os_thread_join, keel_os_thread_start,
     keel_waker_release, keel_waker_wake, kova_pal_socket_close,
 }
@@ -368,22 +368,8 @@ fn wait_on(shard: *mut Shard, fd: i64, events: u32, cancel: usize, until: u64) -
         let earlier = cancel_deadline > 0 && (until == 0 || (cancel_deadline as u64) < until)
         let deadline = if earlier { cancel_deadline as u64 } else { until }
         let timeout = if events != 0 || earlier { IO_WOULD_BLOCK } else { IO_OK }
-        let may_freeze = keel_carrier_may_freeze()
-        // A cancellation token can reference this stack, so keep the fixed VA
-        // while parked and let the driver access the local wait safely.
-        if !may_freeze || cancel != 0 {
-            let mut local = wait_init(shard, deadline, events, timeout)
-            if may_freeze { keel_coro_pin_freeze() }
-            let result = run_wait(builtin.stack_addr(local), fd, cancel)
-            if may_freeze { keel_coro_unpin_freeze() }
-            return result
-        }
-        let record = at[ReactorWait](calloc(1, builtin.size_of[ReactorWait]() as usize))
-        if builtin.addr(record) == 0 { return IO_OTHER }
-        *record = wait_init(shard, deadline, events, timeout)
-        let result = run_wait(record, fd, cancel)
-        free(builtin.addr(record))
-        return result
+        let mut local = wait_init(shard, deadline, events, timeout)
+        return run_wait(builtin.stack_addr(local), fd, cancel)
     }
 }
 
