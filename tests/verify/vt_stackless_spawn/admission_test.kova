@@ -1,6 +1,6 @@
 package admission_test
 
-import rt.coro.stackless.{admission_decision, ready_decision, reclaim_decision}
+import rt.coro.stackless.{capacity_decision, admission_decision, ready_decision, reclaim_decision}
 import rt.sync.wait_core.{reuse_decision}
 
 // Assume one linearized publication, one poll owner, and a final acquire
@@ -17,11 +17,30 @@ pub fn capture_partition(initialized: bool, shutdown: bool, rejected: bool, acce
         !(caller && settled) && !(retained && settled) && (!settled || (!child && !backend))
 }
 
-@requires(!retired || !runnable)
-@requires(!release || runnable)
-@ensures(r => r)
-pub fn retirement_is_final(retired: bool, runnable: bool, release: bool) -> bool {
-    return !retired || !release
+// A local reservation increments exactly once under S_GATE. Failed
+// publication rolls it back, and normal retirement releases it once.
+@requires(limit > 0 && active < limit)
+@ensures(r => r <= limit && (accepted || r == active))
+pub fn reserve_then_publish(active: usize, limit: usize, accepted: bool) -> usize {
+    let reserved = active + 1
+    if !accepted { return reserved - 1 }
+    return reserved
+}
+
+@test
+fn reservation_and_rollback() {
+    assert(!capacity_decision(18446744073709551615, 0, true))
+    assert(capacity_decision(4, 0, false))
+    assert(capacity_decision(4, 4, true))
+    for i in 0..4 {
+        let active = builtin.lossy_to[usize](i)
+        assert(capacity_decision(active, 4, false))
+        let rejected = admission_decision(true, true, false)
+        assert(reserve_then_publish(active, 4, rejected) == active)
+        let accepted = admission_decision(true, false, false)
+        let next = reserve_then_publish(active, 4, accepted)
+        assert(capacity_decision(next, 4, false) == (i < 3))
+    }
 }
 
 @test

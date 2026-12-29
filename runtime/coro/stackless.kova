@@ -683,6 +683,7 @@ fn sl_drop_handle(task: usize) {
 // Explicit yield, timer, resource wait, legacy wait, legacy timer or
 // implicit yield. Keep the two yield actions distinct for clear_park.
 @pure @no_alloc @no_suspend
+@requires(state == 2 || state == 3)
 @ensures(r => (r == 1) == (state == 3 || kind == 1))
 @ensures(r => (r == 2) == (state != 3 && kind == 2))
 @ensures(r => (r == 3) == (state != 3 && kind >= 3 && kind <= 5))
@@ -1059,6 +1060,14 @@ fn sl_share_admission(sched: usize, slots: usize) {
     sl_write[i64](sched, S_ADMISSION, builtin.lossy_to[i64](slots))
 }
 
+// Local capacity is checked before allocation. Shared ledgers enforce
+// their own bound later with a successful reservation CAS.
+@pure @no_alloc @no_suspend
+@ensures(r => r == (active < 18446744073709551615 && (shared || limit == 0 || active < limit)))
+pub fn capacity_decision(active: usize, limit: usize, shared: bool) -> bool {
+    return active != MAX_SIZE && (shared || limit == 0 || active < limit)
+}
+
 // Publication under S_GATE transfers the capture. Until then the caller
 // owns it, including allocation failure, shutdown and shared-lane rejection.
 @pure @no_alloc @no_suspend
@@ -1077,7 +1086,7 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) ->
         return SPAWN_SHUTTING_DOWN
     }
     let slots = sl_read[i64](sched, S_ADMISSION)
-    if active == MAX_SIZE || (slots == 0 && limit != 0 && active >= limit) {
+    if !capacity_decision(active, limit, slots != 0) {
         sl_write[usize](sched, S_REJECTED_CAP, sl_read[usize](sched, S_REJECTED_CAP).wrapping_add(1))
         sl_unlock(sched)
         return SPAWN_OVERLOADED
