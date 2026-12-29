@@ -198,6 +198,12 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         self.assertEqual([row["status"] for row in rows], [status], output)
         return target["diagnostics"]
 
+    def test_standalone_subdirectory_checker(self) -> None:
+        (self.root / "rules").mkdir()
+        (self.root / "rules/rules.kova").write_text(RULE)
+        (self.root / "main.kova").write_text(MAIN)
+        self.check(self.root, "EXECUTED", "FINDING", code=1)
+
     def test_checker_arity(self) -> None:
         for name, rule in (
             ("zero", RULE.split("pub fn audit")[0] + "pub fn audit() -> void {}\n"),

@@ -27,9 +27,9 @@ import kova_hir_resolve_exports.{hir_bound_import}
 import kova_hir_pool.{HIR_TY_ENUM, HIR_TY_STRUCT}
 import kova_query_graph
 import kova_query_model
-import kova_query_scan.{scan_file_exists, scan_find_project_root, scan_owner}
+import kova_query_scan.{scan_dir_exists, scan_file_exists, scan_find_project_root, scan_normalize_path, scan_owner}
 import kova_syntax_arena
-import runtime_abi.{host_env_get, str_slice}
+import runtime_abi.{host_env_get, keel_rt_host_realpath, str_slice}
 import std.collections.map.{HashMap}
 import std.collections.vec.{Vec}
 import std.text.{contains, ends_with, starts_with, trim}
@@ -3682,12 +3682,16 @@ fn cc_vm_call_fn(db: QueryDb, mut idx: CcIndex, hir: TypedHir, mut vm: CcVm, fn_
 
 // Local subdirectories also receive ki_ names. Check the manifest boundary
 // before allowing them to use the legacy annotation and [checks] triggers.
-fn cc_external_checker(db: QueryDb, desc: CcCheckerDesc, project: String, deps: DomainVec[LockedDependency]) -> bool {
+fn cc_external_checker(db: QueryDb, desc: CcCheckerDesc, project: String, entry_dir: String, deps: DomainVec[LockedDependency]) -> bool {
     if scan_owner(desc.span.file, deps).is_some() { return true }
     let name = db.pkgs.index_get(desc.pkg_id).pkg_name
     if starts_with(name, "std.check.") { return false }
     let owner = scan_find_project_root(desc.span.file)
-    return owner != project || (owner == "" && starts_with(name, "ki_"))
+    if owner != project { return true }
+    if project != "" { return false }
+    // Without a manifest only sources under the resolved entry directory are local.
+    let source = scan_normalize_path(unsafe { keel_rt_host_realpath(desc.span.file) })
+    return entry_dir == "" || source == "" || !starts_with(source, entry_dir)
 }
 
 fn cc_checker_is_activated(mut idx: CcIndex, desc: CcCheckerDesc, mut toml_enabled: Vec[String]) -> bool {
@@ -3818,6 +3822,9 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
     let mut report = empty_comptime_check_report()
 
     let project = scan_find_project_root(input_path)
+    let entry = scan_normalize_path(unsafe { keel_rt_host_realpath(input_path) })
+    let dir = if entry == "" || scan_dir_exists(entry) { entry } else { cc_dir_of(entry) }
+    let entry_dir = if dir == "" || ends_with(dir, "/") { dir } else { dir + "/" }
     let mut toml_enabled = cc_read_enabled_checks_from_toml(input_path)
     let mut idx = cc_build_index(db)
     let mut pins = Vec[CcRulePin].new()
@@ -3868,7 +3875,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
             let mut ki: i64 = 0
             while ki < idx.checkers.len() {
                 let candidate = idx.checkers.index_get(ki)
-                if candidate.checker_id == req_id && !cc_external_checker(db, candidate, project, deps) {
+                if candidate.checker_id == req_id && !cc_external_checker(db, candidate, project, entry_dir, deps) {
                     found = true
                     break
                 }
@@ -3919,7 +3926,7 @@ fn run_comptime_checks_inner(db: QueryDb, input_path: String, deps: DomainVec[Lo
 
         let mut advisory = false
         let mut budget = desc.budget
-        if cc_external_checker(db, desc, project, deps) {
+        if cc_external_checker(db, desc, project, entry_dir, deps) {
             let mut granted = false
             let mut configured = false
             for pi in 0..pins.len() {
