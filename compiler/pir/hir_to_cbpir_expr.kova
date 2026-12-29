@@ -47,7 +47,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
     CBPIR_OP_INVOKE, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_LT, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_MUL,
     CBPIR_OP_NEG, CBPIR_OP_NEW, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_ORELSE,
-    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR,
+    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SHL, CBPIR_OP_SHR,
     CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
     CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_STR_CONCAT,
     CBPIR_OP_TRY, CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
@@ -80,6 +80,7 @@ import stage1.pir.hir_to_cbpir_builtin.{
     h2c_try_lower_atomic_call,
 }
 import stage1.pir.hir_to_cbpir_stmt.{
+    h2c_snapshot_aliases, h2c_finish_branch,
     h2c_capture_guard_key, h2c_drop_env_ptr, h2c_once_type, h2c_clear_move_flags, h2c_emit_drop_insts, h2c_emit_ensures_and_return, h2c_emit_guarded_drop_branch, h2c_emit_match_arm, h2c_emit_move_var,
     h2c_emit_set_bool_sym, h2c_field_drop_key, h2c_find_drop_fn, h2c_has_drop_glue,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_closure_impl, h2c_lower_expr_as_block,
@@ -572,6 +573,26 @@ fn h2c_finish_operands(mut ctx: H2cCtx, pb: PodBuilder, wrap_blk: u32,
     let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
     let _ = ctx.pool.push_extra(wrap_blk)?
     return Ok(pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, wstart, 2, 0, span))
+}
+
+// A callee can replace a borrowed pointer slot. After evaluating the arguments,
+// use their HIR places because staged operands may refer to temporaries.
+fn h2c_invalidate_mut_args(ctx: H2cCtx, pb: PodBuilder, start: i64, count: i64) {
+    if pb.address_aliases.is_empty() { return }
+    for i in 0..count {
+        let arg = ctx.hir.exprs.index_get(hir_i64(ctx.hir.extra_u32.index_get(start + i)))
+        if (arg.flags & HIR_EFLAG_MUT_ARG) == 0 { continue }
+        if arg.kind == HIR_EXPR_LOCAL {
+            if let Some(sym) = pb.local_syms.get(hir_i64(arg.data0)) {
+                let _ = pb.address_aliases.remove(sym)
+            }
+        } else if arg.kind == HIR_EXPR_UNARY && hir_i64(arg.data0) == H2C_TOK_STAR &&
+                  ctx.hir.pool.type_row(arg.type_id).kind == HIR_TY_PTR_MUT {
+            // An indirect pointer slot can alias any tracked local.
+            pb.address_aliases.clear()
+            return
+        }
+    }
 }
 
 fn h2c_call_needs_guard(ctx: H2cCtx, call: HirExpr, start: i64, count: i64) -> bool {
@@ -1567,6 +1588,8 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 }
             }
         }
+        let mut aliases = h2c_snapshot_aliases(pb)
+        defer aliases.drop()
         let rt = if is_let_form {
             h2c_lower_pat_arm_block(mut ctx, pb, e.data0, e.data3, e.data1, true, e.span)?
         } else {
@@ -1574,6 +1597,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         }
         let then_blk = rt.0
         pb = rt.1
+        h2c_finish_branch(pb, mut aliases, false)
         let mut else_blk = CBPIR_NONE
         if e.data2 != HIR_NONE && hir_i64(e.data2) < ctx.hir.exprs.len() {
             let ee = ctx.hir.exprs.index_get(hir_i64(e.data2))
@@ -1587,6 +1611,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 pb = re.1
             }
         }
+        h2c_finish_branch(pb, mut aliases, true)
         if is_let_form {
             let scrut_hir_ty = ctx.hir.exprs.index_get(hir_i64(e.data0)).type_id
             let scrut_cb_ty = h2c_map_ty(ctx, scrut_hir_ty)
@@ -1650,6 +1675,8 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             out_id = rcm.0
             pb = rcm.1
         } else {
+            let mut aliases = h2c_snapshot_aliases(pb)
+            defer aliases.drop()
             let arm_insts = DomainVec[u32].with_capacity(alen + 1)
             defer arm_insts.drop()
             let mut ai: i64 = 0
@@ -1662,6 +1689,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 let ar = h2c_emit_match_arm(mut ctx, pb, pat_id, scrut_hir_ty, arm_blk, e.span)?
                 arm_insts.push(ar.0)
                 pb = ar.1
+                h2c_finish_branch(pb, mut aliases, ai + 1 == alen)
                 ai += 1
             }
             let estart = h2c_u32(ctx.pool.extra_u32.len())
@@ -1824,6 +1852,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 let is_sync = (callee_row.tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 ||
                     (e.flags & HIR_EFLAG_DYN_SYNC) != 0
                 let ifl: u16 = if is_sync { CBPIR_IF_DYN_SYNC } else { 0 }
+                h2c_invalidate_mut_args(ctx, pb, astart, alen)
                 out_id = pb.emit_val(CBPIR_OP_INVOKE, ifl, cb_ty, estart, h2c_u32(arg_vals.len()), callee_val, e.span)
             }
             if guarded {
@@ -2033,6 +2062,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                     ai += 1
                 }
                 let dfl: u16 = if is_dyn_sync { CBPIR_IF_DYN_SYNC } else { 0 }
+                h2c_invalidate_mut_args(ctx, pb, astart, alen)
                 out_id = pb.emit_val(CBPIR_OP_DYN_CALL, dfl, cb_ty, estart, h2c_u32(6 + arg_vals.len() * 2), 0, e.span)
             }
         } else {
@@ -2257,6 +2287,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                         cfl = CBPIR_IF_AUX_A
                         op2 = ctx.pool.intern_sym("$unresolved_call")?
                     }
+                    h2c_invalidate_mut_args(ctx, pb, astart, alen)
                     out_id = pb.emit_val(call_op, cfl, cb_ty, estart, h2c_u32(arg_vals.len()), op2, e.span)
                 }
                 if guarded {
@@ -2333,7 +2364,7 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
                 let _ = ctx.pool.push_extra(cur_val)?
                 let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
                 let _ = ctx.pool.push_extra(rv.0)?
-                out_id = pb.emit_stmt(CBPIR_OP_SET, 0, ctx.void_tid, estart, 4, 0, e.span)
+                out_id = pb.emit_set(ctx.pool, ctx.void_tid, estart, 4, e.span)
             }
         } else if fop == HIR_FOP_READ || fop == HIR_FOP_WRITE {
             let rcb = h2c_lower_expr(mut ctx, pb, e.data2)?

@@ -419,6 +419,12 @@ pub struct CoroBorrowMutParam {
     pub ptr_tid: u32,
 }
 
+// Structured CBPIR references locals by symbol and value type. The high
+// word holds the symbol and the low word holds the interned type ID.
+pub fn coro_binding_key(sym: u32, tid: u32) -> i64 {
+    return (cf_i64(sym) << 32) | cf_i64(tid)
+}
+
 pub struct PirCoroPlan {
     pub fn_id: u32,
     pub pod_idx: u32,
@@ -429,6 +435,7 @@ pub struct PirCoroPlan {
     pub ret_ptr_type_id: u32,
     pub slots: DomainVec[CoroFrameSlot],
     pub param_field_ids: DomainVec[u32],
+    pub local_slots: DomainMap[i64, u32],
     pub local_slot_by_sym: DomainMap[u32, u32],
     pub inst_slot_by_local: DomainVec[u32],
     pub inst_child_slot: DomainVec[u32],
@@ -436,7 +443,7 @@ pub struct PirCoroPlan {
     pub cleanups: DomainVec[CoroCleanupSite],
     pub inst_cleanup_idx: DomainVec[u32],
     pub borrow_mut_params: DomainVec[CoroBorrowMutParam],
-    pub borrow_mut_by_sym: DomainMap[u32, i64],
+    pub borrow_mut_slots: DomainMap[i64, i64],
     pub err_flag_slot: u32,
     pub place_tmp_slot: DomainVec[u32],
     pub place_addr_slot: DomainVec[u32],
@@ -448,6 +455,7 @@ impl PirCoroPlan {
     pub fn destroy(self) {
         self.slots.drop()
         self.param_field_ids.drop()
+        self.local_slots.drop()
         self.local_slot_by_sym.drop()
         self.inst_slot_by_local.drop()
         self.inst_child_slot.drop()
@@ -455,15 +463,14 @@ impl PirCoroPlan {
         self.cleanups.drop()
         self.inst_cleanup_idx.drop()
         self.borrow_mut_params.drop()
-        self.borrow_mut_by_sym.drop()
+        self.borrow_mut_slots.drop()
         self.place_tmp_slot.drop()
         self.place_addr_slot.drop()
         self.mut_arg_addr_slot.drop()
     }
 
-    pub fn find_borrow_mut(self, sym: u32) -> Option[CoroBorrowMutParam] {
-        if sym == CBPIR_NONE { return None }
-        if let Some(idx) = self.borrow_mut_by_sym.get(sym) {
+    pub fn find_borrow_mut(self, key: i64) -> Option[CoroBorrowMutParam] {
+        if let Some(idx) = self.borrow_mut_slots.get(key) {
             return Some(self.borrow_mut_params.index_get(idx))
         }
         return None
@@ -667,7 +674,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     let field_rows = DomainVec[CbpirField].with_capacity(26)
     defer field_rows.drop()
     let param_field_ids = DomainVec[u32].with_capacity(cf_i64(fd.params_len) + 1)
-    let local_slot_by_sym = DomainMap[u32, u32].with_capacity(16)
+    let local_slots = DomainMap[i64, u32].with_capacity(16)
     let destr_slot_by_tid = DomainMap[u32, u32].with_capacity(8)
     defer destr_slot_by_tid.drop()
     let mut inst_slot_by_local = DomainVec[u32].with_capacity(insts_len + 1)
@@ -682,7 +689,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         if !plan_ok {
             slots.drop()
             param_field_ids.drop()
-            local_slot_by_sym.drop()
+            local_slots.drop()
             inst_slot_by_local.drop()
             inst_child_slot.drop()
             inst_loop_end_slot.drop()
@@ -727,11 +734,11 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     let plen = cf_i64(fd.params_len)
     let is_borrow_mut_self = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     let borrow_mut_params = DomainVec[CoroBorrowMutParam].with_capacity(4)
-    let borrow_mut_by_sym = DomainMap[u32, i64].with_capacity(4)
+    let borrow_mut_slots = DomainMap[i64, i64].with_capacity(4)
     defer {
         if !plan_ok {
             borrow_mut_params.drop()
-            borrow_mut_by_sym.drop()
+            borrow_mut_slots.drop()
         }
     }
     for pi in 0..plen {
@@ -750,7 +757,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         )?
         param_field_ids.push(fidx)
         if pm.name_sym != CBPIR_NONE {
-            let _ = local_slot_by_sym.insert(pm.name_sym, fidx)
+            let _ = local_slots.insert(coro_binding_key(pm.name_sym, pm.type_id), fidx)
         }
         if is_mut_param && pm.name_sym != CBPIR_NONE {
             let bm_idx = borrow_mut_params.len()
@@ -760,7 +767,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                 val_tid: pm.type_id,
                 ptr_tid: slot_tid,
             })
-            let _ = borrow_mut_by_sym.insert(pm.name_sym, bm_idx)
+            let _ = borrow_mut_slots.insert(coro_binding_key(pm.name_sym, pm.type_id), bm_idx)
         }
     }
 
@@ -784,12 +791,12 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                 if !is_void_type(pool, ltid) {
                     let lb = lname.as_bytes()
                     let is_destr = lb.len() >= 7 && lb[0] == 36 && lb[1] == 100 && lb[2] == 101 && lb[3] == 115 && lb[4] == 116 && lb[5] == 114 && lb[6] == 95
-                    let existing = local_slot_by_sym.get(ins.op0)
+                    let existing = local_slots.get(coro_binding_key(ins.op0, ltid))
                     if let Some(ef) = existing {
                         inst_slot_by_local.index_set(i, ef)
                     } else if is_destr && destr_slot_by_tid.contains(ltid) {
                         if let Some(df) = destr_slot_by_tid.get(ltid) {
-                            let _ = local_slot_by_sym.insert(ins.op0, df)
+                            let _ = local_slots.insert(coro_binding_key(ins.op0, ltid), df)
                             inst_slot_by_local.index_set(i, df)
                         }
                     } else {
@@ -798,7 +805,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                             ins.op0, ltid, CORO_SLOT_LOCAL, i_u32,
                         )?
                         next_slot_seq += 1
-                        let _ = local_slot_by_sym.insert(ins.op0, fidx)
+                        let _ = local_slots.insert(coro_binding_key(ins.op0, ltid), fidx)
                         if is_destr { let _ = destr_slot_by_tid.insert(ltid, fidx) }
                         inst_slot_by_local.index_set(i, fidx)
                     }
@@ -818,13 +825,13 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                     if tag == CBPIR_XTAG_BINDING && cur + 2 < pool.extra_u32.len() {
                         let bsym = pool.extra_u32.index_get(cur + 1)
                         let btid = pool.extra_u32.index_get(cur + 2)
-                        if bsym != CBPIR_NONE && !is_void_type(pool, btid) && !local_slot_by_sym.contains(bsym) {
+                        if bsym != CBPIR_NONE && !is_void_type(pool, btid) && !local_slots.contains(coro_binding_key(bsym, btid)) {
                             let bf = add_payload_slot(
                                 pool, slots, field_rows, "$arm_" + fmt_i64(next_slot_seq),
                                 bsym, btid, CORO_SLOT_LOCAL, i_u32,
                             )?
                             next_slot_seq += 1
-                            let _ = local_slot_by_sym.insert(bsym, bf)
+                            let _ = local_slots.insert(coro_binding_key(bsym, btid), bf)
                         }
                         cur += 3
                     } else { cur += 2 }
@@ -865,7 +872,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
             inst_slot_by_local.index_set(i, idx_f)
             inst_loop_end_slot.index_set(i, end_f)
             if bind_sym != CBPIR_NONE {
-                let _ = local_slot_by_sym.insert(bind_sym, idx_f)
+                let _ = local_slots.insert(coro_binding_key(bind_sym, bind_tid), idx_f)
             }
             continue
         }
@@ -1001,19 +1008,19 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                     if tag == CBPIR_XTAG_BINDING && k + 2 < elen {
                         let bt = pool.extra_u32.index_get(es + k + 2)
                         let btid = if !is_void_type(pool, bt) { bt } else { err_tid }
-                        if !local_slot_by_sym.contains(pay) {
+                        if !local_slots.contains(coro_binding_key(pay, btid)) {
                             let bf = add_payload_slot(pool, slots, field_rows, "$catch_" + fmt_i64(next_slot_seq),
                                 pay, btid, CORO_SLOT_LOCAL, i_u32)?
                             next_slot_seq += 1
-                            let _ = local_slot_by_sym.insert(pay, bf)
+                            let _ = local_slots.insert(coro_binding_key(pay, btid), bf)
                         }
                         k += 3
                     } else if tag == CBPIR_XTAG_SYM {
-                        if !local_slot_by_sym.contains(pay) {
+                        if !local_slots.contains(coro_binding_key(pay, err_tid)) {
                             let bf = add_payload_slot(pool, slots, field_rows, "$catch_" + fmt_i64(next_slot_seq),
                                 pay, err_tid, CORO_SLOT_LOCAL, i_u32)?
                             next_slot_seq += 1
-                            let _ = local_slot_by_sym.insert(pay, bf)
+                            let _ = local_slots.insert(coro_binding_key(pay, err_tid), bf)
                         }
                         k += 2
                     } else { k += 2 }
@@ -1067,13 +1074,13 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
     for i in 0..insts_len {
         let ins = pool.insts.index_get(insts_start + i)
         if ins.opcode == CBPIR_OP_VAR && ins.op0 != CBPIR_NONE &&
-           !is_void_type(pool, ins.type_id) && !local_slot_by_sym.contains(ins.op0) {
+           !is_void_type(pool, ins.type_id) && !local_slots.contains(coro_binding_key(ins.op0, ins.type_id)) {
             let vf = add_payload_slot(
                 pool, slots, field_rows, "$var_" + fmt_i64(next_slot_seq),
                 ins.op0, ins.type_id, CORO_SLOT_LOCAL, cf_u32(i),
             )?
             next_slot_seq += 1
-            let _ = local_slot_by_sym.insert(ins.op0, vf)
+            let _ = local_slots.insert(coro_binding_key(ins.op0, ins.type_id), vf)
         }
     }
 
@@ -1163,9 +1170,14 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                     upd_val_tid = pool.insts.index_get(insts_start + tli).type_id
                 }
             } else {
-                if let Some(bm_idx) = borrow_mut_by_sym.get(t_pay) {
+                let rhs = es + idx + (if t_tag == CBPIR_XTAG_BINDING { 4 } else { 3 })
+                let ri = cf_resolve_result_inst(result_to_inst, insts_len, pool.extra_u32.index_get(rhs))
+                let tid = if t_tag == CBPIR_XTAG_BINDING { pool.extra_u32.index_get(es + idx + 2) }
+                    else if ri >= 0 { pool.insts.index_get(insts_start + ri).type_id } else { CBPIR_NONE }
+                let key = coro_binding_key(t_pay, tid)
+                if let Some(bm_idx) = borrow_mut_slots.get(key) {
                     upd_val_tid = borrow_mut_params.index_get(bm_idx).val_tid
-                } else if let Some(fidx) = local_slot_by_sym.get(t_pay) {
+                } else if let Some(fidx) = local_slots.get(key) {
                     upd_val_tid = slots.index_get(cf_i64(fidx) - cf_i64(CORO_FLD_FIRST_PAYLOAD)).type_id
                 }
             }
@@ -1178,7 +1190,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
                 place_tmp_slot.index_set(i, vf)
             }
         } else if op == CBPIR_OP_ADDR_LOCAL {
-            if ins.op1 != 0 || (!borrow_mut_by_sym.contains(ins.op0) && !local_slot_by_sym.contains(ins.op0)) {
+            if ins.op1 != 0 {
                 ensure_place_slots(
                     pool, abi, insts_start, insts_len, result_to_inst,
                     slots, field_rows, inst_slot_by_local, mut place_tmp_slot, mut place_addr_slot,
@@ -1216,6 +1228,15 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         coro_intern_ptr_mut(pool, fd.ret_type)?
     }
 
+    // Legacy cleanup queries carry only a symbol. Never pick an arbitrary
+    // field when two typed bindings have the same spelling.
+    let by_sym = DomainMap[u32, u32].with_capacity(local_slots.len())
+    for i in 0..local_slots.iter_len() {
+        let entry = local_slots.iter_get(i)
+        let sym = cf_u32(entry.key >> 32)
+        let field = if by_sym.contains(sym) { CBPIR_NONE } else { entry.value }
+        let _ = by_sym.insert(sym, field)
+    }
     plan_ok = true
     return Ok(PirCoroPlan {
         fn_id: fn_id,
@@ -1227,14 +1248,15 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         ret_ptr_type_id: ret_ptr_tid,
         slots: slots,
         param_field_ids: param_field_ids,
-        local_slot_by_sym: local_slot_by_sym,
+        local_slots: local_slots,
+        local_slot_by_sym: by_sym,
         inst_slot_by_local: inst_slot_by_local,
         inst_child_slot: inst_child_slot,
         inst_loop_end_slot: inst_loop_end_slot,
         cleanups: cleanups,
         inst_cleanup_idx: inst_cleanup_idx,
         borrow_mut_params: borrow_mut_params,
-        borrow_mut_by_sym: borrow_mut_by_sym,
+        borrow_mut_slots: borrow_mut_slots,
         err_flag_slot: err_flag_slot,
         place_tmp_slot: place_tmp_slot,
         place_addr_slot: place_addr_slot,

@@ -48,7 +48,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
     CBPIR_OP_INVOKE, CBPIR_OP_LET, CBPIR_OP_LOAD, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
     CBPIR_OP_NEG, CBPIR_OP_NEW, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_ORELSE,
-    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET,
+    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT,
     CBPIR_OP_GE, CBPIR_OP_SUB, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
     CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_STR_CONCAT,
     CBPIR_OP_TRY, CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
@@ -74,6 +74,7 @@ import std.text.{contains, starts_with}
 
 import stage1.pir.hir_to_cbpir_builtin.{h2c_emit_runtime_trap, h2c_lower_builtin_call, h2c_try_lower_atomic_call}
 import stage1.pir.hir_to_cbpir_stmt.{
+    h2c_snapshot_aliases, h2c_finish_branch,
     h2c_emit_guarded_drop_branch, h2c_emit_match_drops, h2c_emit_match_arm, h2c_emit_set_bool_sym,
     h2c_lower_block, h2c_lower_closure_expr, h2c_lower_expr_as_block,
     h2c_lower_expr_with_expected, h2c_lower_selected_arm, h2c_or_choice_sym,
@@ -250,7 +251,7 @@ fn h2c_emit_pat_dispatch(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_sym: u32, sc
             let _ = ctx.pool.push_extra(choice)?
             let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
             let _ = ctx.pool.push_extra(v)?
-            let set = pb.emit_stmt(CBPIR_OP_SET, 0, ctx.void_tid, args, 4, 0, span)
+            let set = pb.emit_set(ctx.pool, ctx.void_tid, args, 4, span)
             let block = h2c_u32(ctx.pool.extra_u32.len())
             let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
             let _ = ctx.pool.push_extra(on_match_blk)?
@@ -708,6 +709,8 @@ pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32
         outer_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, res_ptr_sym, alloca_v, res_ptr_ty, span))
     }
 
+    let mut aliases = h2c_snapshot_aliases(pb)
+    defer aliases.drop()
     let mut ai: i64 = 0
     while ai < alen {
         let pat_id = ctx.hir.extra_u32.index_get(astart + ai * 3)
@@ -768,6 +771,7 @@ pub fn h2c_lower_complex_match(mut ctx: H2cCtx, mut pb: PodBuilder, subj_id: u32
         let mvar = pb.emit_val(CBPIR_OP_VAR, 0, ctx.bool_tid, matched_sym, 0, 0, span)
         let not_m = pb.emit_val(CBPIR_OP_NOT, 0, ctx.bool_tid, mvar, 0, 0, span)
         outer_insts.push(pb.emit_stmt(CBPIR_OP_BRANCH, 0, ctx.void_tid, not_m, disp_blk, CBPIR_NONE, span))
+        h2c_finish_branch(pb, mut aliases, ai + 1 == alen)
         ai += 1
     }
 

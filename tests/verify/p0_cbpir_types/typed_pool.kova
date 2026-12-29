@@ -1,0 +1,392 @@
+package typed_pool
+
+import stage1.pir.cbpir_format.{
+    CBPIR_OP_CALL, CBPIR_OP_CATCH, CBPIR_OP_INVOKE, CBPIR_OP_LOAD, CBPIR_OP_STORE,
+    CBPIR_OP_LET, CBPIR_OP_VAR, CBPIR_OP_RETURN, CBPIR_TY_FNPTR,
+    CBPIR_IF_AUX_A, CBPIR_PAT_SOME, CBPIR_OP_BITCAST, CBPIR_OP_ORELSE, CBPIR_TY_OPT, CBPIR_TY_REF, CBPIR_TY_DYN,
+    CBPIR_OP_CAST, CBPIR_OP_PARAM, CBPIR_OP_EXTRACT, CBPIR_OP_INSERT, CBPIR_OP_MATCH,
+    CBPIR_TY_RES, CBPIR_NONE, CBPIR_OP_SET, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CBPIR_OP_MATCH_ARM, CBPIR_PAT_OK, CBPIR_PAT_ERR,
+    CBPIR_XTAG_BINDING, CBPIR_TY_STRUCT, CBPIR_TY_ENUM, CbpirInternPool, CbpirType,
+}
+import stage1.pir.pir_coro_lower.{coro_emit_sl_resume}
+import stage1.pir.verify_types.{verify_types}
+import stage1.pir.cbpir_verify.{cbpir_verify}
+import std.text.{contains}
+import std.fmt.{fmt_i64}
+import stage1.pir.pir_coro_frame.{
+    CoroAbiTypes, coro_declare_rt_fns, PirCoroPlan, RawPodBuilder, coro_binding_key, coro_build_plan, coro_declare_extern, coro_intern_abi_types,
+}
+import stage1.pir.hir_to_cbpir_agg.{PodBuilder}
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.storage.vec.{DomainVec}
+
+fn named_type(pool: CbpirInternPool, name: String, kind: u8) -> Result[u32, String] {
+    let sym = pool.intern_sym(name)?
+    return pool.intern_type(name, CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 8, name_sym: sym, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0
+    })
+}
+
+fn arm(pool: CbpirInternPool, b: RawPodBuilder, tag: u32, pat: u32, sym: u32, tid: u32, vt: u32, block: u32) {
+    let start = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(tag)
+    pool.extra_u32.push(0)
+    pool.extra_u32.push(CBPIR_NONE)
+    pool.extra_u32.push(1)
+    pool.extra_u32.push(CBPIR_XTAG_BINDING)
+    pool.extra_u32.push(sym)
+    pool.extra_u32.push(tid)
+    let _ = b.emit_expr(CBPIR_OP_MATCH_ARM, 0, vt, block, pat, start)
+}
+
+fn check_aliases(pool: CbpirInternPool, sym: u32, tid: u32) {
+    let b = PodBuilder.create(0)
+    let aliases = b.address_aliases
+    let span = AstSpan { line: 0, col: 0, tok_start: 0, tok_end: 0, file_id: 0 }
+    defer b.destroy()
+    let _ = aliases.insert(sym + 1, 8)
+    for tag in [CBPIR_XTAG_SYM, CBPIR_XTAG_BINDING, CBPIR_XTAG_VALUE] {
+        let _ = aliases.insert(sym, 7)
+        let start = builtin.truncate[u32](pool.extra_u32.len())
+        pool.extra_u32.push(tag)
+        pool.extra_u32.push(sym)
+        if tag == CBPIR_XTAG_BINDING { pool.extra_u32.push(tid) }
+        pool.extra_u32.push(CBPIR_XTAG_VALUE)
+        pool.extra_u32.push(0)
+        let len: u32 = if tag == CBPIR_XTAG_BINDING { 5 } else { 4 }
+        let id = b.emit_set(pool, tid, start, len, span)
+        assert(b.insts.index_get(builtin.to[i64](id)).opcode == CBPIR_OP_SET)
+        assert(!aliases.contains(sym))
+        assert(aliases.contains(sym + 1) == (tag != CBPIR_XTAG_VALUE))
+    }
+}
+
+fn split(pool: CbpirInternPool, abi: CoroAbiTypes, fid: u32, pod: u32) -> Result[void, String] {
+    verify_types(pool)?
+    let suspend = DomainVec[bool].new()
+    defer suspend.drop()
+    suspend.push(true)
+    let init = DomainVec[u32].new()
+    defer init.drop()
+    init.push(CBPIR_NONE)
+    let plan = coro_build_plan(pool, abi, fid, pod, suspend)?
+    defer plan.destroy()
+    let rt = coro_declare_rt_fns(pool, abi)?
+    defer rt.destroy()
+    let params = DomainVec[u32].new()
+    defer params.drop()
+    params.push(abi.t_ptr_void)
+    params.push(abi.t_ptr_void)
+    let resume = coro_declare_extern(pool, "resume", params, abi.t_i32)?
+    coro_emit_sl_resume(pool, abi, rt, plan, resume, suspend, init)?
+    return verify_types(pool)
+}
+
+fn check_suspend_fnptr() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let abi = coro_intern_abi_types(pool)?
+    let fp = pool.intern_type("callback", CbpirType {
+        kind: CBPIR_TY_FNPTR, flags: 0, align: 8, tag_bits: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: abi.t_i32, second: CBPIR_NONE,
+        extra_start: pool.push_extra(abi.t_i64)?, extra_len: 1
+    })?
+    let params = DomainVec[u32].new()
+    defer params.drop()
+    params.push(fp)
+    params.push(abi.t_i64)
+    let fid = coro_declare_extern(pool, "invoke", params, abi.t_i32)?
+    let b = RawPodBuilder.create()
+    defer b.destroy()
+    let cb = b.emit_expr(CBPIR_OP_PARAM, 0, fp, 0, 0, 0)
+    let arg = b.emit_expr(CBPIR_OP_PARAM, 0, abi.t_i64, 1, 0, 0)
+    let result = b.emit(CBPIR_OP_INVOKE, 0, abi.t_i32, pool.push_extra(arg)?, 1, cb)
+    b.ret(result, abi.t_void)
+    let pod = b.finalize(pool, fid, CBPIR_NONE)?
+    split(pool, abi, fid, pod)?
+    let resume = pool.pods.index_get(1)
+    for i in 0..builtin.to[i64](resume.insts_len) {
+        let call = pool.insts.index_get(builtin.to[i64](resume.insts_start) + i)
+        if call.opcode != CBPIR_OP_INVOKE { continue }
+        let target = pool.insts.index_get(builtin.to[i64](resume.insts_start + call.op2))
+        let sig = pool.types.index_get(builtin.to[i64](target.type_id))
+        assert(sig.kind == CBPIR_TY_FNPTR && sig.first == abi.t_ptr_void && sig.extra_len == 3)
+        let mut extra = pool.extra_u32
+        let args = builtin.to[i64](call.op0)
+        for j in 0..3 {
+            let old = extra.index_get(args + j)
+            extra.index_set(args + j, extra.index_get(args + (if j == 1 { 0 } else { 1 })))
+            expect_rejection(pool, "INVOKE argument " + fmt_i64(j))?
+            extra.index_set(args + j, old)
+        }
+        return Ok(void)
+    }
+    return Err("missing suspended INVOKE")
+}
+
+fn check_nullable(kind: u8) -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let abi = coro_intern_abi_types(pool)?
+    let inner = pool.intern_type("payload", CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 8, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: abi.t_i64, second: CBPIR_NONE, extra_start: 0, extra_len: 0
+    })?
+    let opt = pool.intern_type("Option[payload]", CbpirType {
+        kind: CBPIR_TY_OPT, flags: 0, tag_bits: 0, align: 8, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: inner, second: CBPIR_NONE, extra_start: 0, extra_len: 0
+    })?
+    let params = DomainVec[u32].new()
+    defer params.drop()
+    params.push(opt)
+    params.push(inner)
+    let fid = coro_declare_extern(pool, "unwrap", params, inner)?
+    let b = RawPodBuilder.create()
+    defer b.destroy()
+    let value = b.emit_expr(CBPIR_OP_PARAM, 0, opt, 0, 0, 0)
+    let fallback = b.emit_expr(CBPIR_OP_PARAM, 0, inner, 1, 0, 0)
+    let sym = pool.intern_sym("present")?
+    let bound = b.emit_expr(CBPIR_OP_VAR, 0, inner, sym, 0, 0)
+    let meta = pool.push_extra(1)?
+    for word in [builtin.truncate[u32](0), CBPIR_NONE, 1, CBPIR_XTAG_BINDING, sym, inner] {
+        let _ = pool.push_extra(word)?
+    }
+    let some = b.emit_expr(CBPIR_OP_MATCH_ARM, CBPIR_IF_AUX_A, inner, bound, CBPIR_PAT_SOME, meta)
+    let arms = pool.push_extra(some)?
+    let _ = b.emit(CBPIR_OP_MATCH, 0, inner, value, arms, 1)
+    let start = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(value)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(fallback)?
+    let result = b.emit(CBPIR_OP_ORELSE, 0, inner, start, 4, 0)
+    b.ret(result, abi.t_void)
+    let pod = b.finalize(pool, fid, CBPIR_NONE)?
+    split(pool, abi, fid, pod)?
+    let mut insts = pool.insts
+    for i in 0..insts.len() {
+        let orig = insts.index_get(i)
+        if orig.opcode != CBPIR_OP_BITCAST || orig.type_id != inner { continue }
+        let mut bad = orig
+        bad.type_id = abi.t_ptr_void
+        insts.index_set(i, bad)
+        expect_rejection(pool, "incompatible CAST")?
+        insts.index_set(i, orig)
+        return Ok(void)
+    }
+    return Err("missing nullable payload conversion")
+}
+
+fn check() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let abi = coro_intern_abi_types(pool)?
+    let vector = named_type(pool, "Vector", CBPIR_TY_STRUCT)?
+    let error = named_type(pool, "TypeError", CBPIR_TY_ENUM)?
+    let sym = pool.intern_sym("value")?
+    check_aliases(pool, sym, abi.t_void)
+    let params = DomainVec[u32].new()
+    defer params.drop()
+    let result_ty = pool.intern_type("Result[Vector,TypeError]", CbpirType {
+        kind: CBPIR_TY_RES, flags: 0, tag_bits: 0, align: 8, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: vector, second: error, extra_start: 0, extra_len: 0
+    })?
+    params.push(result_ty)
+    let fid = coro_declare_extern(pool, "probe", params, abi.t_void)?
+    let mut b = RawPodBuilder.create()
+    defer b.destroy()
+    let ok_block = b.new_block()
+    let err_block = b.new_block()
+    let value = b.emit(CBPIR_OP_PARAM, 0, result_ty, 0, 0, 0)
+    let start = builtin.truncate[u32](pool.extra_u32.len())
+    arm(pool, b, 1, CBPIR_PAT_OK, sym, vector, abi.t_void, ok_block)
+    arm(pool, b, 0, CBPIR_PAT_ERR, sym, error, abi.t_void, err_block)
+    let arms = pool.push_extra(1)?
+    let _ = pool.push_extra(2)?
+    let _ = b.emit(CBPIR_OP_MATCH, 0, abi.t_void, value, arms, 2)
+    let payload = b.emit(CBPIR_OP_EXTRACT, 0, vector, value, 1, 0)
+    let insert = b.emit(CBPIR_OP_INSERT, 0, result_ty, value, 1, payload)
+    let cast = b.emit(CBPIR_OP_CAST, 0, vector, payload, 0, 0)
+    let handler = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(value)?
+    let _ = pool.push_extra(CBPIR_XTAG_BINDING)?
+    let _ = pool.push_extra(pool.intern_sym("caught")?)?
+    let catch_type = pool.push_extra(error)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(payload)?
+    let catch_id = b.emit(CBPIR_OP_CATCH, 0, vector, handler, 7, 0)
+    b.ret(CBPIR_NONE, abi.t_void)
+    b.set_block(ok_block)
+    let ok_read = b.emit(CBPIR_OP_VAR, 0, vector, sym, 0, 0)
+    b.set_block(err_block)
+    let _ = b.emit(CBPIR_OP_VAR, 0, error, sym, 0, 0)
+    let pod = b.finalize(pool, fid, CBPIR_NONE)?
+    let suspend = DomainVec[bool].new()
+    defer suspend.drop()
+    suspend.push(true)
+    let plan = coro_build_plan(pool, abi, fid, pod, suspend)?
+    defer plan.destroy()
+    let ok = plan.local_slots.get(coro_binding_key(sym, vector)) ?? { return Err("missing Ok slot") }
+    let err = plan.local_slots.get(coro_binding_key(sym, error)) ?? { return Err("missing Err slot") }
+    assert(ok != err)
+    assert_eq(plan.slot_at(ok).type_id, vector)
+    assert_eq(plan.slot_at(err).type_id, error)
+
+    verify_types(pool)?
+    let valid = pool.serialize(0, sym, CBPIR_NONE, false)?
+    defer valid.drop()
+    let report = cbpir_verify(valid)?
+    report.destroy()
+    let mut extra = pool.extra_u32
+    extra.index_set(builtin.to[i64](catch_type), vector)
+    expect_rejection(pool, "CATCH binding")?
+    extra.index_set(builtin.to[i64](catch_type), error)
+    extra.index_set(builtin.to[i64](start), 0)
+    expect_rejection(pool, "MATCH_ARM inconsistent Result tag")?
+    extra.index_set(builtin.to[i64](start), 1)
+    extra.index_set(builtin.to[i64](start) + 6, error)
+    expect_rejection(pool, "MATCH_ARM payload")?
+    extra.index_set(builtin.to[i64](start) + 6, vector)
+    let mut insts = pool.insts
+    // Resume lowering initializes only the first error binding, regardless of encoding.
+    let original_catch = insts.index_get(builtin.to[i64](catch_id))
+    let other = pool.intern_sym("other")?
+    for first in [CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM] {
+        for second in [CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM] {
+            let mut bad = original_catch
+            bad.op0 = pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = pool.push_extra(value)?
+            let _ = pool.push_extra(first)?
+            let _ = pool.push_extra(sym)?
+            if first == CBPIR_XTAG_BINDING { let _ = pool.push_extra(error)? }
+            let _ = pool.push_extra(second)?
+            let _ = pool.push_extra(other)?
+            if second == CBPIR_XTAG_BINDING { let _ = pool.push_extra(error)? }
+            let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = pool.push_extra(payload)?
+            bad.op1 = builtin.truncate[u32](pool.extra_u32.len()) - bad.op0
+            insts.index_set(builtin.to[i64](catch_id), bad)
+            expect_rejection(pool, "CATCH multiple error bindings")?
+        }
+    }
+    insts.index_set(builtin.to[i64](catch_id), original_catch)
+    let read = insts.index_get(builtin.to[i64](ok_read))
+    let mut cross_arm = read
+    cross_arm.type_id = error
+    insts.index_set(builtin.to[i64](ok_read), cross_arm)
+    expect_rejection(pool, "VAR expected Vector")?
+    insts.index_set(builtin.to[i64](ok_read), read)
+    // The same block must be checked again under the Err binding.
+    let err_arm = insts.index_get(2)
+    let mut shared = err_arm
+    shared.op0 = ok_block
+    insts.index_set(2, shared)
+    expect_rejection(pool, "VAR expected TypeError")?
+    insts.index_set(2, err_arm)
+    for id in [payload, insert, cast] {
+        let i = builtin.to[i64](id)
+        let original = insts.index_get(i)
+        let mut bad = original
+        if id == cast { bad.type_id = error } else { bad.op1 = 2 }
+        insts.index_set(i, bad)
+        let label = if id == cast { "incompatible CAST Vector#" } else if id == insert { "INSERT" } else { "EXTRACT" }
+        expect_rejection(pool, label)?
+        if id == cast {
+            let blob = pool.serialize(0, sym, CBPIR_NONE, false)?
+            defer blob.drop()
+            if let Err(msg) = cbpir_verify(blob) {
+                assert_msg(contains(msg, label) && contains(msg, "TypeError#"), msg)
+            } else { return Err("binary verifier accepted aggregate cast") }
+        }
+        insts.index_set(i, original)
+    }
+    verify_types(pool)?
+    return check_accesses(pool, plan, ok, error, abi.t_void)
+}
+
+// Exercise the generated FIELD and ADDR_LOCAL chain using the planned slot.
+fn check_accesses(pool: CbpirInternPool, plan: PirCoroPlan, slot: u32,
+                  error: u32, vt: u32) -> Result[void, String] {
+    let sl = plan.slot_at(slot)
+    let vector = sl.type_id
+    let sym = pool.intern_sym("local")?
+    let params = DomainVec[u32].new()
+    defer params.drop()
+    params.push(vector)
+    let callee = coro_declare_extern(pool, "consume", params, vt)?
+    let sig = pool.push_extra(vector)?
+    let fp = pool.intern_type("callback", CbpirType {
+        kind: CBPIR_TY_FNPTR, flags: 0, align: 8, tag_bits: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: vt, second: CBPIR_NONE, extra_start: sig, extra_len: 1
+    })?
+    params.push(error)
+    params.push(plan.frame_ptr_type_id)
+    params.push(fp)
+    let fid = coro_declare_extern(pool, "access", params, vector)?
+    let b = RawPodBuilder.create()
+    defer b.destroy()
+    let good = b.emit(CBPIR_OP_PARAM, 0, vector, 0, 0, 0)
+    let wrong = b.emit(CBPIR_OP_PARAM, 0, error, 1, 0, 0)
+    let frame = b.emit(CBPIR_OP_PARAM, 0, plan.frame_ptr_type_id, 2, 0, 0)
+    let callback = b.emit(CBPIR_OP_PARAM, 0, fp, 3, 0, 0)
+    let decl = b.emit_void(CBPIR_OP_LET, 0, vt, sym, good, vector)
+    let local = b.emit(CBPIR_OP_VAR, 0, vector, sym, 0, 0)
+    let assignment = pool.push_extra(CBPIR_XTAG_SYM)?
+    let _ = pool.push_extra(sym)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let args = pool.push_extra(good)?
+    let set_id = b.emit_void(CBPIR_OP_SET, 0, vt, assignment, 4, 0)
+    let field = b.load_field(frame, slot, vector)
+    let addr = b.field_ptr(frame, slot, vector, sl.ptr_type_id)
+    let store = b.emit_void(CBPIR_OP_STORE, 0, vt, addr, good, 0)
+    let load = b.emit(CBPIR_OP_LOAD, 0, vector, addr, 0, 0)
+    let bad_args = pool.push_extra(wrong)?
+    let call = b.emit_void(CBPIR_OP_CALL, 0, vt, args, 1, callee)
+    let invoke_args = pool.push_extra(good)?
+    let invoke = b.emit_void(CBPIR_OP_INVOKE, 0, vt, invoke_args, 1, callback)
+    let ret = b.emit_void(CBPIR_OP_RETURN, 0, vt, good, 0, 0)
+    let pod = b.finalize(pool, fid, CBPIR_NONE)?
+    verify_types(pool)?
+    let row = pool.pods.index_get(builtin.to[i64](pod))
+    let mut insts = pool.insts
+    let mut extra = pool.extra_u32
+    extra.index_set(builtin.to[i64](invoke_args), addr)
+    expect_rejection(pool, "INVOKE argument 0")?
+    extra.index_set(builtin.to[i64](invoke_args), good)
+    for id in [decl, local, set_id, field, addr, store, load, call, invoke, ret] {
+        let at = builtin.to[i64](row.insts_start + id)
+        let orig = insts.index_get(at)
+        let mut bad = orig
+        if id == decl || id == store { bad.op1 = wrong }
+        else if id == addr { bad.type_id = plan.frame_ptr_type_id }
+        else if id == set_id { extra.index_set(builtin.to[i64](args), wrong) }
+        else if id == call || id == invoke { bad.op0 = bad_args }
+        else if id == ret { bad.op0 = wrong }
+        else { bad.type_id = error }
+        insts.index_set(at, bad)
+        expect_rejection(pool, "access inst " + fmt_i64(builtin.to[i64](id)) + " ")?
+        insts.index_set(at, orig)
+        extra.index_set(builtin.to[i64](args), good)
+    }
+    return verify_types(pool)
+}
+
+fn expect_rejection(pool: CbpirInternPool, label: String) -> Result[void, String] {
+    let mut first = ""
+    for _ in 0..2 {
+        if let Err(msg) = verify_types(pool) {
+            if !contains(msg, label) || !contains(msg, "cbpir types: pod ") { return Err(msg) }
+            if first != "" && first != msg { return Err("unstable type diagnostic") }
+            first = msg
+        } else { return Err("accepted invalid " + label) }
+    }
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    check_suspend_fnptr() catch msg { println(msg); return 1 }
+    check_nullable(CBPIR_TY_REF) catch msg { println(msg); return 1 }
+    check_nullable(CBPIR_TY_DYN) catch msg { println(msg); return 1 }
+    check() catch msg { println(msg); return 1 }
+    return 0
+}
