@@ -2890,6 +2890,19 @@ static void test_conservative_fallback(char* compiler) {
     }
 }
 
+static const char* ir_definition(const char* ir, const char* symbol, size_t length) {
+    const char* line = ir;
+    while ((line = strstr(line, "define ")) != NULL) {
+        const char* end = strchr(line, '\n');
+        if (!end) break;
+        const char* name = memchr(line, '@', (size_t)(end - line));
+        if (name && (size_t)(end - name) > length && name[length] == '(' &&
+            memcmp(name, symbol, length) == 0) return line;
+        line = end + 1;
+    }
+    return NULL;
+}
+
 static void test_nested_child_cleanup_ir(char* compiler) {
     static const char source_text[] =
         "package nested_cleanup\n"
@@ -2924,13 +2937,24 @@ static void test_nested_child_cleanup_ir(char* compiler) {
     remove_temp_source(source);
     require(result.status == 0, "nested cleanup IR emission failed:\n%s", result.err);
 
-    const char* destroy = strstr(result.out, "@\"kova_fn_parent$sl_destroy\"(");
+    static const char parent[] = "@\"kova_fn_nested_cleanup__parent$sl_destroy\"";
+    const char* destroy = ir_definition(result.out, parent, sizeof(parent) - 1);
     require(destroy != NULL, "parent destruction function is missing");
-    char* function_end = strstr(destroy, "\n}");
-    require(function_end != NULL, "nested child cleanup function is truncated");
-    *function_end = '\0';
-    const char* free_call = strstr(destroy, "@keel_task_frame_free");
-    require(free_call != NULL,
+    const char* end = strstr(destroy, "\n}");
+    require(end != NULL, "nested child cleanup function is truncated");
+    const char* free_call = strstr(destroy, "@keel_task_frame_free(");
+    if (!free_call || free_call >= end) {
+        // LLVM can fold identical destructors into a single shared body at -O3.
+        const char* call = strstr(destroy, "tail call ");
+        const char* target = call && call < end ? strchr(call, '@') : NULL;
+        const char* args = target ? strchr(target, '(') : NULL;
+        require(args && args < end, "parent destructor has no release or forwarding call");
+        destroy = ir_definition(result.out, target, (size_t)(args - target));
+        require(destroy != NULL, "shared destruction function is missing");
+        end = strstr(destroy, "\n}");
+        free_call = strstr(destroy, "@keel_task_frame_free(");
+    }
+    require(end && free_call && free_call < end,
             "destroying a suspended parent frame must release its M23 arena frame");
     free_process_result(result);
 }
