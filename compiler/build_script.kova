@@ -3,6 +3,7 @@ package kova_stage1
 import std.sys.workspace.{ManifestEntry, BuildOptionValue}
 import stage1.storage.manifest.{DomainBuildManifest}
 import build_options
+import std.text.{to_lower}
 import stage1.storage.vec.{DomainVec}
 
 // A data-only build language. Node IDs are postorder indices; every node owns
@@ -874,9 +875,10 @@ fn script_step_call(e: ScriptEvaluator, n: BuildScriptNode, id: i64, name: Strin
         }
         if path.kind != "path" { return Err(script_fail(e, n, "expected a runtime library path")) }
         let leaf = script_basename(path.text)
-        if leaf == script_basename(step.output) { return Err(script_fail(e, n, "runtime library would replace executable")) }
+        let folded = to_lower(leaf)
+        if folded == to_lower(script_basename(step.output)) { return Err(script_fail(e, n, "runtime library would replace executable")) }
         for input in step.inputs {
-            if input.runtime && script_basename(input.path) == leaf {
+            if input.runtime && to_lower(script_basename(input.path)) == folded {
                 if input.path == path.text && input.producer == path.number { return Ok(script_void(e)) }
                 return Err(script_fail(e, n, "conflicting runtime library " + leaf))
             }
@@ -1003,11 +1005,46 @@ fn script_emit_options(options: BuildOptions, package_name: String) -> String { 
     }
     return script_join(parts, 0, parts.len())
 }
+// Runtime copies are ordinary install outputs. Share a copy only when both
+// the source path and the producing step agree, even on case-sensitive hosts.
+fn script_runtime_install(e: ScriptEvaluator, output: String, input: ScriptInput) -> Result[i64, String] {
+    let leaf = script_basename(input.path)
+    let destination = build_text_slice(output, 0, output.len() - script_basename(output).len()) + leaf
+    let folded = to_lower(destination)
+    let mut i = 0
+    while i < e.result.steps.len() {
+        script_charge(e, 0, 1)?
+        let other = e.result.steps.index_get(i)
+        if other.kind == "install" && to_lower(other.output) == folded {
+            let source = other.inputs.index_get(0)
+            if source.path == input.path && source.producer == input.producer { return Ok(i) }
+            return Err(script_diagnostic(e.script, 0, "conflicting runtime library " + leaf))
+        }
+        i += 1
+    }
+    let path = e.result.values.index_get(script_value(e, "path", input.path, input.producer))
+    return Ok(script_install(e, path, destination))
+}
+
 // Validate generated ownership, source/output overlap, cycles and source-writer
 // reachability before exposing any result. Scheduling is iterative and linear.
 fn script_graph_validate(e: ScriptEvaluator) -> Result[void, String] { let outputs = DomainVec[ScriptTarget].new(); defer outputs.drop(); let mut i = 0
     while i < e.result.steps.len() {
         let step = e.result.steps.index_get(i)
+        // Collect after evaluation so declarations following install_artifact
+        // also participate. Newly appended installs enter the same output pass.
+        if step.kind == "install" {
+            let producer = step.inputs.index_get(0).producer
+            if producer >= 0 {
+                let artifact = e.result.steps.index_get(producer)
+                for input in artifact.inputs {
+                    if input.runtime {
+                        let install = script_runtime_install(e, step.output, input)?
+                        script_edge(e, i, install)
+                    }
+                }
+            }
+        }
         if step.output != "" { outputs.push(ScriptTarget { name: step.output, step: i }) }; let mut j = 0
         while j < step.files.len() { outputs.push(ScriptTarget { name: step.files.index_get(j).name, step: i }); j += 1 }; j = 0
         while j < step.outputs.len() { outputs.push(ScriptTarget { name: step.outputs.index_get(j), step: i }); j += 1 }; i += 1

@@ -49,6 +49,34 @@ fn main() -> i64 {
             self.assertEqual(installed.with_name(name).read_bytes(), (self.root / "vendor" / name).read_bytes())
         self.invoke(installed, expect=42)
 
+    def two_executables(self, second):
+        self.write("build.kova", f"""pub fn build(mut b: Build) -> void {{
+    let first = b.add_exe("first", b.path("src/main.kova"))
+    let second = b.add_exe("second", b.path("src/main.kova"))
+    first.add_runtime_dll("vendor/widget.dll")
+    b.install_artifact(first)
+    b.install_artifact(second)
+    second.install_runtime_lib("{second}")
+}}
+""")
+
+    def test_install_rejects_conflicting_runtime_producers_before_execution(self):
+        for name in ("widget.dll", "WIDGET.DLL"):
+            with self.subTest(name=name):
+                self.write(f"other/{name}", "conflict\n")
+                self.two_executables(f"other/{name}")
+                result = self.invoke(KOVA, "build", ".", expect=1)
+                self.assertIn("conflicting runtime library widget.dll", result.stderr.lower())
+                self.assertFalse((self.root / "kova-out/bin").exists())
+
+    def test_install_shares_identical_runtime_sources(self):
+        self.two_executables("vendor/widget.dll")
+        self.invoke(KOVA, "build", ".")
+        installed = self.root / "kova-out/bin"
+        self.assertEqual((installed / "widget.dll").read_bytes(), b"widget\n")
+        for name in ("first", "second"):
+            self.assertTrue((installed / (name + (".exe" if os.name == "nt" else ""))).is_file())
+
     def test_conflicting_dll_names(self):
         self.write("other/widget.dll", "conflict\n")
         self.script('app.install_runtime_lib("other/widget.dll")')
