@@ -64,7 +64,7 @@ import kova_rfc_signoff.{
 }
 import kova_query_scan.{
     scan_file_exists, scan_find_project_root, scan_list_dir_names,
-    scan_discover_search_roots, scan_normalize_path, scan_path_dirname,
+    scan_discover_search_roots, scan_normalize_path, scan_package_imports_detailed, scan_path_dirname,
 }
 import kova_syntax_arena.{
     AST_ANNOTATION, AST_FN_DECL, AST_NONE, AST_STMT_WHILE,
@@ -687,6 +687,35 @@ fn verify_has_contract(stream: SyntaxTokenStream) -> bool {
     return false
 }
 
+// Proof-only SDKs may supply just the axiom kernel. It stays unprivileged
+// and its complete source is bound into the receipt below. Scalar comparisons
+// can use the intrinsic fallback only when std.cmp was implicit.
+fn verify_kernel_import(db: QueryDb, kernel: String, file: String, code: String, message: String) -> bool {
+    if kernel == "" { return false }
+    if code == "E0925" && file == kernel &&
+       message == "unverified source for reserved package `std.contracts.axioms`" { return true }
+    if code != "E0151" || message != "cannot resolve imported module `std.cmp`" { return false }
+    let fid = db.file_by_path.get(file) ?? { return false }
+    let hdr = scan_package_imports_detailed(db.files.index_get(qdb_i64(fid)).content)
+    defer hdr.destroy()
+    for spec in hdr.imports {
+        if spec.path == "std.cmp" { return spec.implicit_cmp }
+    }
+    return false
+}
+
+// A missing local provider can surface only as an unresolved symbol in HIR.
+fn verify_import_context(src: String, message: String) -> String {
+    let hdr = scan_package_imports_detailed(src)
+    defer hdr.destroy()
+    for spec in hdr.imports {
+        for symbol in spec.symbols {
+            if contains(message, "`" + symbol + "`") { return " (imported from " + spec.path + ")" }
+        }
+    }
+    return ""
+}
+
 // Visit consumers before providers, including sibling files in the same
 // package. HIR spans refer to global QueryDb file IDs, even for sparse IDs.
 fn verify_collect_upstream(db: QueryDb, pid: u32, graph: SemanticGraph,
@@ -762,6 +791,9 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
     // verified SDK origins. Entry file zero is the explicit verification target.
     let roots = scan_discover_search_roots(norm, compiler_exe)
     let lock_root = if roots.project_root != "" { roots.project_root } else { roots.entry_dir }
+    let kernel = if roots.std_dir != "" && !scan_file_exists(host_path_join(roots.std_dir, "collections/vec.kova")) {
+        scan_normalize_path(host_path_join(roots.std_dir, "contracts/axioms.kova"))
+    } else { "" }
     let lock = qbuild_validate_project_lock(lock_root)
     roots.destroy()
     let (locked, deps) = lock catch err {
@@ -786,7 +818,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
         return report
     }
     for d in plan.import_diags {
-        if d.is_error {
+        if d.is_error && !verify_kernel_import(db, kernel, d.file, d.code, d.message) {
             report.exit_code = VERIFY_EXIT_USAGE
             report.error_message = d.file + ":" + fmt_i64(d.line) + ":" + fmt_i64(d.col) +
                 ": error[" + d.code + "]: " + d.message
@@ -815,6 +847,8 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             arena.verified_source = file.verified_source
             asts.push(arena)
         } else {
+            // Independent standalone scripts often share a directory.
+            if entry_pkg.pkg_name == "main" && plan.project_root == "" { continue }
             let local_id = builtin.truncate[u16](asts.len())
             let sibling = lex_syntax_source(file.content, file.path, local_id)
             let mut ast = parse_syntax_tokens(sibling, 0, local_id)
@@ -956,6 +990,7 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
                 let path = if fi < file_paths.len() { file_paths.index_get(fi) } else { norm }
                 msg = path + ":" + fmt_i64(builtin.to[i64](d.span.line)) + ":" + fmt_i64(builtin.to[i64](d.span.col)) +
                     ": error[" + d.code + "]: " + d.msg
+                if fi == 0 && d.code == "E0200" { msg = msg + verify_import_context(src, d.msg) }
                 break
             }
             di += 1
