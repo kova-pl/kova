@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B -m unittest tests/tooling/test_stage1_boundaries.py && git diff --check
 """Audit stage1 import acyclicity, facade direction, and repository layering."""
 
 import argparse
