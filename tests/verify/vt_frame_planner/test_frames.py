@@ -65,6 +65,24 @@ class FrameTests(unittest.TestCase):
         self.assertIn("alloca [512 x i64]", self.body("scratch", "resume"))
         self.assertEqual(self.frame_size("scratch"), self.frame_size("baseline"))
 
+    def test_static_children_use_parent_storage(self):
+        resume = self.body("parent", "resume")
+        self.assertEqual(resume.count('__child$sl_init_in_place"('), 2)
+        self.assertNotIn('__child$sl_init"(', resume)
+        # The yield primitive itself owns a separate runtime frame. Only the
+        # child activation must avoid the arena on both calls.
+        self.assertNotIn("@keel_task_frame_alloc", resume)
+        self.assertNotIn("@keel_task_frame_alloc", self.body("child", "init_in_place"))
+        self.assertGreaterEqual(self.frame_size("parent"),
+                                self.frame_size("baseline") + self.frame_size("child"))
+
+    def test_recursive_child_uses_arena(self):
+        # The native fixture also checks the result after unwinding 4096 frames.
+        resume = self.body("recursive", "resume")
+        self.assertIn('__recursive$sl_init"(', resume)
+        self.assertNotIn("__recursive$sl_init_in_place", resume)
+        self.assertGreater(self.frame_size("recursive"), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
