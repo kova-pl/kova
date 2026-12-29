@@ -9,7 +9,7 @@ import unittest
 
 
 HERE = Path(__file__).resolve().parent
-KOVA = os.environ.get("KOVA", HERE.parents[2] / "build-mac-rel/kova")
+KOVA = os.environ.get("KOVA_BIN", HERE.parents[2] / "build-mac-rel/kova")
 
 
 class SmtGaps(unittest.TestCase):
@@ -38,6 +38,21 @@ class SmtGaps(unittest.TestCase):
         self.verify("loop_mutants", [
             "wrong_return::ensures_2", "wrong_break::ensures_1",
             "wrong_continue::loop_invariant_step",
+        ])
+
+    def test_bounded_ranges(self):
+        scripts = self.verify("ranges")
+        logics = set()
+        for script in scripts.values():
+            logic = re.search(r"\(set-logic (\w+)\)", script).group(1)
+            quantified = "(forall " in script or "(exists " in script
+            self.assertEqual(logic == "AUFBV", quantified, script)
+            logics.add(logic)
+        self.assertIn("AUFBV", logics)
+        self.assertIn("QF_ABV", logics)
+        self.verify("range_mutants", [
+            "strictly_increasing::ensures_1", "missing_witness::ensures_1",
+            "past_end::wd_index_bounds",
         ])
 
 

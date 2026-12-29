@@ -42,6 +42,7 @@ import stage1.verify.smt_emit.{
     SmtParamInfo, SmtScript, SmtType,
     smt_and, smt_array_map_and, smt_array_map_not, smt_array_map_or,
     smt_array_sort, smt_bv_from_lit, smt_bv_i64, smt_bv_u64,
+    smt_bv64_range_guard, smt_quantify_bv64,
     smt_cast_bv, smt_const_array, smt_conversion_fits, smt_safe_rem, smt_default_scalar, smt_exists_bv64_range,
     smt_forall_bv64_range, smt_implies, smt_ite,
     smt_no_overflow_add, smt_no_overflow_mul, smt_no_overflow_neg,
@@ -2530,7 +2531,6 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             }
             ctx.script.uses_arrays = true
             ctx.script.uses_ext_arrays = true
-            ctx.script.uses_quantifiers = true
             let (qvar, n4) = ctx.fresh_name("qk")
             ctx = n4
             let body = "(select " + sv.expr + " " + qvar + ")"
@@ -2562,7 +2562,6 @@ fn eval_ghost_or_axiom_call(mut ctx: VerifyCtx, mut st: SymState, e: HirExpr) ->
             }
             ctx.script.uses_arrays = true
             ctx.script.uses_ext_arrays = true
-            ctx.script.uses_quantifiers = true
             let (qvar, n5) = ctx.fresh_name("qk")
             ctx = n5
             let val_cmp = if mname == "axiom_forall_map_range_ge" {
@@ -2671,7 +2670,7 @@ fn eval_std_contract_call(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32, e:
         let pred_e = ctx.hir.exprs.index_get(hir_i64(pred_eid))
         let (q_var, n3) = ctx.fresh_name("q_i")
         ctx = n3
-        let range_guard = "(and (bvsle " + lo64 + " " + q_var + ") (bvslt " + q_var + " " + hi64 + "))"
+        let range_guard = smt_bv64_range_guard(q_var, lo64, hi64, true)
 
         if pred_e.kind == HIR_EXPR_CLOSURE {
             if pred_e.data3 == HIR_NONE || hir_i64(pred_e.data3) >= ctx.hir.funcs.len() {
@@ -2694,17 +2693,13 @@ fn eval_std_contract_call(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32, e:
             let mut q_st = st.clone_state()
             defer q_st.destroy()
             q_st.set(local_key(param_lid), sym_scalar(q_var, smt_type_bv(64, true, "i64"), HIR_TID_I64))
-            q_st.path_cond = smt_and(st.path_cond, range_guard)
+            q_st.path_cond = smt_and(st.active(), range_guard)
             ctx.quant_binders.push(q_var)
             let (body_v, n4) = eval_expr(ctx, mut q_st, pred_e.data1)
             ctx = n4
             let _ = ctx.quant_binders.pop()
             if ctx.unsupported != "" { return (true, sym_void(), ctx) }
-            ctx.script.uses_quantifiers = true
-            if mname == "forall_range" {
-                return (true, sym_bool("(forall ((" + q_var + " (_ BitVec 64))) (=> " + range_guard + " " + body_v.expr + "))"), ctx)
-            }
-            return (true, sym_bool("(exists ((" + q_var + " (_ BitVec 64))) (and " + range_guard + " " + body_v.expr + "))"), ctx)
+            return (true, sym_bool(smt_quantify_bv64(q_var, range_guard, body_v.expr, mname == "forall_range")), ctx)
         }
 
         if pred_e.kind == HIR_EXPR_FN_REF && pred_e.data0 != HIR_NONE && hir_i64(pred_e.data0) < ctx.hir.funcs.len() {
@@ -2720,7 +2715,7 @@ fn eval_std_contract_call(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32, e:
             let pm = ctx.hir.params.index_get(hir_i64(pf.param_start))
             let mut q_st = SymState.new()
             q_st.set(local_key(pm.local_id), sym_scalar(q_var, smt_type_bv(64, true, "i64"), HIR_TID_I64))
-            q_st.path_cond = smt_and(st.path_cond, range_guard)
+            q_st.path_cond = smt_and(st.active(), range_guard)
             let saved_self = ctx.has_self_override
             let saved_res = ctx.has_param_result
             let saved_entry = ctx.has_entry_state
@@ -2796,11 +2791,7 @@ fn eval_std_contract_call(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32, e:
                     final_b = sym_bool(smt_ite(end_st.returned, end_st.ret_val.expr, bval.expr))
                 }
             }
-            ctx.script.uses_quantifiers = true
-            if mname == "forall_range" {
-                return (true, sym_bool("(forall ((" + q_var + " (_ BitVec 64))) (=> " + range_guard + " " + final_b.expr + "))"), ctx)
-            }
-            return (true, sym_bool("(exists ((" + q_var + " (_ BitVec 64))) (and " + range_guard + " " + final_b.expr + "))"), ctx)
+            return (true, sym_bool(smt_quantify_bv64(q_var, range_guard, final_b.expr, mname == "forall_range")), ctx)
         }
 
         return (true, sym_void(), ctx.fail_unsupported(mname + " predicate must be a pure closure or pure function reference (dynamic callbacks unsupported)"))
