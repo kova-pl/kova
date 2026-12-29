@@ -83,6 +83,48 @@ fn split(pool: CbpirInternPool, abi: CoroAbiTypes, fid: u32, pod: u32) -> Result
     return verify_types(pool)
 }
 
+fn check_suspend_fnptr() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let abi = coro_intern_abi_types(pool)?
+    let fp = pool.intern_type("callback", CbpirType {
+        kind: CBPIR_TY_FNPTR, flags: 0, align: 8, tag_bits: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: abi.t_i32, second: CBPIR_NONE,
+        extra_start: pool.push_extra(abi.t_i64)?, extra_len: 1
+    })?
+    let params = DomainVec[u32].new()
+    defer params.drop()
+    params.push(fp)
+    params.push(abi.t_i64)
+    let fid = coro_declare_extern(pool, "invoke", params, abi.t_i32)?
+    let b = RawPodBuilder.create()
+    defer b.destroy()
+    let cb = b.emit_expr(CBPIR_OP_PARAM, 0, fp, 0, 0, 0)
+    let arg = b.emit_expr(CBPIR_OP_PARAM, 0, abi.t_i64, 1, 0, 0)
+    let result = b.emit(CBPIR_OP_INVOKE, 0, abi.t_i32, pool.push_extra(arg)?, 1, cb)
+    b.ret(result, abi.t_void)
+    let pod = b.finalize(pool, fid, CBPIR_NONE)?
+    split(pool, abi, fid, pod)?
+    let resume = pool.pods.index_get(1)
+    for i in 0..builtin.to[i64](resume.insts_len) {
+        let call = pool.insts.index_get(builtin.to[i64](resume.insts_start) + i)
+        if call.opcode != CBPIR_OP_INVOKE { continue }
+        let target = pool.insts.index_get(builtin.to[i64](resume.insts_start + call.op2))
+        let sig = pool.types.index_get(builtin.to[i64](target.type_id))
+        assert(sig.kind == CBPIR_TY_FNPTR && sig.first == abi.t_ptr_void && sig.extra_len == 3)
+        let mut extra = pool.extra_u32
+        let args = builtin.to[i64](call.op0)
+        for j in 0..3 {
+            let old = extra.index_get(args + j)
+            extra.index_set(args + j, extra.index_get(args + (if j == 1 { 0 } else { 1 })))
+            expect_rejection(pool, "INVOKE argument " + fmt_i64(j))?
+            extra.index_set(args + j, old)
+        }
+        return Ok(void)
+    }
+    return Err("missing suspended INVOKE")
+}
+
 fn check_nullable(kind: u8) -> Result[void, String] {
     let pool = CbpirInternPool.create()?
     defer pool.destroy()
@@ -301,6 +343,7 @@ fn expect_rejection(pool: CbpirInternPool, label: String) -> Result[void, String
 }
 
 fn main() -> i64 {
+    check_suspend_fnptr() catch msg { println(msg); return 1 }
     check_nullable(CBPIR_TY_REF) catch msg { println(msg); return 1 }
     check_nullable(CBPIR_TY_DYN) catch msg { println(msg); return 1 }
     check() catch msg { println(msg); return 1 }
