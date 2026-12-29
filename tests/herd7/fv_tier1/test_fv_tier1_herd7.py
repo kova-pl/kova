@@ -109,10 +109,19 @@ class HerdTests(unittest.TestCase):
             sound = outcomes(matrix[family], "Forbid")
             broken = outcomes(matrix[family], "Allowed")
             handoff = frozenset(premise.split(" /\\ "))
-            self.assertIn(handoff | {stale[:-1] + "1"}, sound)
-            self.assertEqual(len(sound), 3)
-            self.assertEqual(len(broken), 4)
-            self.assertEqual(broken - sound, {handoff | {stale}})
+            # The unsuccessful handoff has two possible payload values.
+            # The control additionally permits stale data on success.
+            if family == "drop":
+                missed = {"0:X4=1", "1:X4=2"}
+            else:
+                missed = (handoff - {"1:X3=1"}) | {"1:X3=0"}
+            payload = stale.split("=")[0]
+            all_states = {frozenset(keys | {f"{payload}={v}"})
+                          for keys in (handoff, missed) for v in (0, 1)}
+            self.assertEqual(broken, all_states)
+            self.assertEqual(sound, all_states - {handoff | {stale}})
+            for label, states in (("Forbid", sound), ("Allowed", broken)):
+                self.assertEqual(len(matrix[family][label]), len(states))
             for variant in ("ordered", control):
                 name = f"{family}_{variant}"
                 with self.subTest(name=name):
@@ -167,8 +176,16 @@ class HerdTests(unittest.TestCase):
             "runtime/native/rt_stackless_park.c": ["&ctx->canceled, memory_order_acquire",
                                                    "&ctx->canceled, 1, memory_order_acq_rel",
                                                    "kova_sl_wait_wake(ctx->sched_task_view, SL_CANCEL_WAKE_STATUS)"],
-            "runtime/coro/stackless.kova": ["let cancel_status = sl_ffi_kova_sl_task_cancel_m23(task)",
-                                            "sl_lock(sched)", "T_REARM) || park_kind == 1", "sl_ready_push(sched, task)"],
+            "runtime/coro/stackless.kova": [
+                "fn sl_wake_locked(", "if state == RUNNING { sl_write[bool](task, T_REARM, true) }",
+                "if state == PARKED", "kova_obs_ready(sched, task, reason)",
+                "fn sl_wait_wake(", "sl_lock(sched)", "if status == CANCEL_WAKE_STATUS",
+                "(state == RUNNING || state == PARKED)", "sl_wake_locked(sched, task, 1)",
+                "sl_unlock(sched)", "sl_lock(sched)", "let park_kind =",
+                "if sl_read[bool](task, T_REARM)", "sl_write[bool](task, T_REARM, false)",
+                "sl_ready_push(sched, task)", "sl_write[i32](task, T_STATE, PARKED)",
+                "sl_wait_link(sched, task)",
+            ],
         }
         for path, anchors in sources.items():
             text = read(ROOT / path)
