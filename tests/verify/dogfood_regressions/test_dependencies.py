@@ -49,6 +49,25 @@ class Dependencies(unittest.TestCase):
             self.kova("test", "ok.kova")
             self.kova("test", "leak.kova", error="cannot resolve imported module `leaf`")
 
+    def check_local(self, fields):
+        self.package("helper", source="pub fn answer() -> i64 { return 42 }")
+        self.package("app", fields)
+        self.write("app/check.kova", "import helper.{answer}\n@test\n"
+                   "fn test_local() -> void { assert(answer() == 42) }")
+        self.kova("test", "check.kova")
+
+    def test_unlocked_groups(self):
+        for group in ("build_deps", "dev_deps"):
+            with self.subTest(group=group):
+                self.check_local(group + ': { helper: { path: "../helper" } }')
+
+    def test_workspace_inheritance(self):
+        self.write("kova.work", 'Workspace { members: ["app"], deps: { helper: { path: "helper" } } }')
+        self.check_local("deps: { helper: { workspace: true } }")
+
+    def test_workspace_override(self):
+        self.write("kova.work", 'Workspace { members: ["app"], overrides: { helper: "helper" } }')
+        self.check_local('deps: { helper: { version: "0.1.0" } }')
 
 if __name__ == "__main__":
     unittest.main()
