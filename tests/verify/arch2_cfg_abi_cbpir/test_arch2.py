@@ -24,7 +24,7 @@ class Arch2Tests(unittest.TestCase):
             KEEL_NO_CACHE="1",
         )
 
-    def command(self, *args, **env):
+    def command(self, *args, expect_failure=False, **env):
         with (self.work / "command.log").open("w+", encoding="utf-8", newline="\n") as log:
             result = subprocess.run(
                 args, cwd=ROOT, env={**self.env, **env}, timeout=240,
@@ -32,7 +32,10 @@ class Arch2Tests(unittest.TestCase):
             )
             log.seek(0)
             output = log.read()
-        self.assertEqual(result.returncode, 0, f"{args}\n{output}")
+        if expect_failure:
+            self.assertGreater(result.returncode, 0, f"{args}\n{output}")
+        else:
+            self.assertEqual(result.returncode, 0, f"{args}\n{output}")
         return output
 
     def run_suite(self, name, *cases):
@@ -50,7 +53,17 @@ class Arch2Tests(unittest.TestCase):
         self.run_suite("cfg", "test_edges", "test_transfers")
 
     def test_loop_defer(self):
-        self.run_suite("loop_defer", "test_loop_defer")
+        self.run_suite("loop_defer", "test_loop_defer", "test_try_success")
+
+    def test_loop_errdefer_moved(self):
+        for edge in ("break", "continue"):
+            with self.subTest(edge=edge):
+                output = self.command(
+                    KOVA, "check", HERE / f"errdefer_{edge}.kova", expect_failure=True,
+                )
+                self.assertIn("error[E0208]", output)
+                self.assertIn("use of moved field `value`", output)
+                self.assertIn("errdefer { print_i64(item.value) }", output)
 
     def test_cleanup_metadata(self):
         self.run_suite("metadata", "test_metadata", "test_rebind", "test_contradictions",

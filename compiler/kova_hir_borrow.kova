@@ -9070,9 +9070,12 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
             }
         }
         if err_is_unique && !consume_value {
-            return borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
+            bs = borrow_check_expr_mode(hir, bs, e.data0, true, HIR_EFLAG_ARM_MOVE)
+        } else {
+            bs = borrow_check_expr(hir, bs, e.data0, consume_value || err_is_unique)
         }
-        return borrow_check_expr(hir, bs, e.data0, consume_value || err_is_unique)
+        if !bs.diverged && bs.loop_depth > 0 { borrow_check_try_defers(hir, bs) }
+        return bs
     }
 
     if e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
@@ -10782,7 +10785,27 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
     return bs
 }
 
-fn borrow_check_defers(hir: TypedHir, mut bs: BorrowState, mark: i64, loop_exit: bool) -> BorrowState {
+enum DeferExit { Normal, Error, MaybeError }
+
+// A failed ? unwinds the whole function, including outer registrations.
+// Fork after operand evaluation. Keep lifetime events on an outgoing CFG
+// edge, but never merge its moves or manager links into the success path.
+fn borrow_check_try_defers(hir: TypedHir, bs: BorrowState) -> void {
+    for i in 0..bs.active_defers.len() {
+        let id = bs.active_defers.index_get(i)
+        if hir.stmts.index_get(hir_i64(id)).kind != HIR_STMT_ERRDEFER { continue }
+        let mut unwind = bs
+        unwind.own_states = clone_own_states(bs.own_states)
+        unwind.manager_links = clone_manager_links(bs.manager_links)
+        defer unwind.own_states.destroy()
+        defer unwind.manager_links.destroy()
+        let _ = unwind.emit_cfg_event(empty_lifetime_event())
+        let _ = borrow_check_defers(hir, unwind, 0, DeferExit.Error)
+        break
+    }
+}
+
+fn borrow_check_defers(hir: TypedHir, mut bs: BorrowState, mark: i64, exit: DeferExit) -> BorrowState {
     if bs.active_defers.len() <= mark { return bs }
     // Temporarily remove each registration while walking its expression.
     // A sibling branch still needs the original stack.
@@ -10793,8 +10816,8 @@ fn borrow_check_defers(hir: TypedHir, mut bs: BorrowState, mark: i64, loop_exit:
         pending.push(id)
         let stmt = hir.stmts.index_get(hir_i64(id))
         let defer_e = stmt.data0
-        if stmt.kind == HIR_STMT_ERRDEFER {
-            if loop_exit { continue }
+        if stmt.kind == HIR_STMT_ERRDEFER && exit == DeferExit.Normal { continue }
+        if stmt.kind == HIR_STMT_ERRDEFER && exit == DeferExit.MaybeError {
             let before_errdefer = clone_own_states(bs.own_states)
             let before_errdefer_links = clone_manager_links(bs.manager_links)
             defer before_errdefer_links.destroy()
@@ -11019,7 +11042,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 bs = borrow_check_expr(hir, bs, val_e, true)
                 check_return_borrow_escape(hir, bs, val_e, st.span)
             }
-            bs = borrow_check_defers(hir, bs, 0, false)
+            bs = borrow_check_defers(hir, bs, 0, DeferExit.MaybeError)
             emit_scope_drops_from(hir, bs, 0, st.span, false)
             bs.diverged = true
             returned = true
@@ -11027,7 +11050,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         } else if st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
             if bs.loop_depth > 0 {
                 let ctx = bs.loop_stack.index_get(bs.loop_stack.len() - 1)
-                bs = borrow_check_defers(hir, bs, ctx.defer_mark, true)
+                bs = borrow_check_defers(hir, bs, ctx.defer_mark, DeferExit.Normal)
                 bs = invalidate_loop_captures(bs, st.span)
                 bs = emit_loop_drops(hir, bs, st.span)
                 if st.kind == HIR_STMT_BREAK { bs_record_loop_break(bs) }
@@ -11286,7 +11309,8 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
         }
     }
     if !bs.diverged {
-        bs = borrow_check_defers(hir, bs, defer_mark, false)
+        let exit = if bs.loop_depth > 0 { DeferExit.Normal } else { DeferExit.MaybeError }
+        bs = borrow_check_defers(hir, bs, defer_mark, exit)
     }
     while bs.active_defers.len() > defer_mark {
         let _ = bs.active_defers.pop()
