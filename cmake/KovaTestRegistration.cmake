@@ -1,3 +1,4 @@
+# verify_cmd: cmake --build "${KOVA_BUILD_DIR:-build-t2}" --target kova && ctest --test-dir "${KOVA_BUILD_DIR:-build-t2}" -R '^kova_llvm_range_nsw_assume$' --no-tests=error --output-on-failure
 # Several test fixtures use the native SDK's C++ compiler.
 if(NOT CMAKE_CXX_COMPILER_LOADED)
     return()
@@ -454,6 +455,7 @@ foreach(_suite IN ITEMS
     lsp_batch_multiline_and_pruning
     pir_scc_e0912_and_sema_json
     llvm_ffi_abi_boundaries
+    llvm_range_nsw_assume
     llvm_zero_ll_bootstrap
     kov1794_const_match
     kov2035_numeric_typing

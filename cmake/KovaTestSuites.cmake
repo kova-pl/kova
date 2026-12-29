@@ -1813,6 +1813,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_abi_parity_checker
         kova_llvm_bridge_abi_tests
         kova_llvm_bridge_worker_cache
+        kova_llvm_range_nsw_assume
         kova_cli_sanitizer_e2e_kov1705
         kova_stage2_no_stage0
         kova_diagnostic_registry

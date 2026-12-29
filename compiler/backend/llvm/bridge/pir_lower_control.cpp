@@ -981,20 +981,16 @@ bool PirLowerer::lower_control_op(FnCtx& fctx, const CbpirInst& ins, uint32_t in
         fctx.locals.resize(saved_locals);
 
         builder_.SetInsertPoint(step_bb);
-        auto* cur2 = builder_.CreateAlignedLoad(idx_ty, slot, llvm::Align(8));
+        // Increment the SSA value tested at the head, even if the binding was spilled.
         if (inclusive) {
-            auto* done = builder_.CreateICmpEQ(cur2, end_val);
+            auto* done = builder_.CreateICmpEQ(cur, end_val);
             auto* inc_bb = llvm::BasicBlock::Create(ctx_, "for.inc." + std::to_string(fctx.tmp_counter++), fctx.fn);
             builder_.CreateCondBr(done, exit_bb, inc_bb);
             builder_.SetInsertPoint(inc_bb);
-            auto* next = builder_.CreateAdd(cur2, llvm::ConstantInt::get(idx_ty, 1));
-            builder_.CreateAlignedStore(next, slot, llvm::Align(8));
-            builder_.CreateBr(head_bb);
-        } else {
-            auto* next = builder_.CreateAdd(cur2, llvm::ConstantInt::get(idx_ty, 1));
-            builder_.CreateAlignedStore(next, slot, llvm::Align(8));
-            builder_.CreateBr(head_bb);
         }
+        auto* next = builder_.CreateAdd(cur, llvm::ConstantInt::get(idx_ty, 1), "", is_unsigned, !is_unsigned);
+        builder_.CreateAlignedStore(next, slot, llvm::Align(8));
+        builder_.CreateBr(head_bb);
 
         builder_.SetInsertPoint(exit_bb);
         out = {};
