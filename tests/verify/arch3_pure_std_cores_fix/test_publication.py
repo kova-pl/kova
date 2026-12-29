@@ -1,0 +1,73 @@
+"""Inject failures into the actual checked exchanges made by kova fix."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[3]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build-mac-rel/kova")).resolve()
+SOURCE = "pub fn add(n: i64) -> i64 { n = n + 1; return n }\n"
+MAC = sys.platform == "darwin"
+
+
+@unittest.skipUnless(MAC or sys.platform == "linux", "POSIX interposition")
+class PublicationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(build.cleanup)
+        cls.shim = Path(build.name).resolve() / "fault.so"
+        subprocess.run(["cc", "-dynamiclib" if MAC else "-shared", "-fPIC",
+                        Path(__file__).with_name("publication_fault.c"), "-o", cls.shim,
+                        *([] if MAC else ["-ldl"])], check=True, timeout=240)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.path = self.root / "sample.kova"
+        self.path.write_text(SOURCE, encoding="utf-8", newline="\n")
+
+    def inject(self, *extra, **flags):
+        with self.path.open("r+b") as writer:
+            env = dict(os.environ, FIX_PARENT=str(os.getpid()),
+                       FIX_SOURCE=str(self.path), FIX_WRITER=str(writer.fileno()), **flags)
+            env["DYLD_INSERT_LIBRARIES" if MAC else "LD_PRELOAD"] = str(self.shim)
+            result = subprocess.run([KOVA, "fix", "--apply", self.path, *extra],
+                                    pass_fds=(writer.fileno(),), cwd=ROOT, env=env,
+                                    capture_output=True, encoding="utf-8", timeout=240)
+        self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+        return result.stderr
+
+    def test_write_after_displaced_validation(self):
+        original = self.path.stat().st_ino
+        error = self.inject()
+        self.assertIn("concurrent change", error)
+        self.assertEqual(self.path.stat().st_ino, original)
+        self.assertEqual(self.path.read_bytes(), b"// late descriptor write\n")
+
+    def test_write_after_rollback_validation(self):
+        bad = self.root / "uncertain.kova"
+        bad.write_text("pub fn local() -> i64 { let n = 0; n = 1; return n }\n",
+                       encoding="utf-8", newline="\n")
+        error = self.inject(bad, FIX_ROLLBACK="1")
+        self.assertIn("rollback: concurrent change", error)
+        self.assertEqual(self.path.read_bytes(), b"// late descriptor write\n")
+
+    def test_writer_outliving_command_keeps_its_inode(self):
+        with self.path.open("r+b") as writer:
+            result = subprocess.run([KOVA, "fix", "--apply", self.path], cwd=ROOT,
+                                    capture_output=True, encoding="utf-8", timeout=240)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(".kfix-", result.stderr)
+            writer.write(b"// after exit\n")
+            writer.truncate()
+            original = os.fstat(writer.fileno()).st_ino
+        [backup] = self.root.glob(".kfix-*")
+        self.assertEqual(backup.stat().st_ino, original)
+        self.assertEqual(backup.read_bytes(), b"// after exit\n")
+        self.assertIn(b"let mut n = n;", self.path.read_bytes())

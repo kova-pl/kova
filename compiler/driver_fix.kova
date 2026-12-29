@@ -108,7 +108,7 @@ fn fix_write_error(path: String, status: i32) -> String {
     if status == 9 { return "concurrent change in " + path }
     if status == 15 { return "atomic exchange unavailable for " + path }
     if status < 0 { return "cannot finish publication of " + path }
-    return "cannot replace " + path + " (check for a displaced version in .keel-* beside the source)"
+    return "cannot replace " + path
 }
 
 // Rollback uses the same compare-and-exchange as publication.
@@ -165,7 +165,7 @@ fn fix_publish(files: DomainVec[FixFile], allow_semantic: bool) -> Result[void, 
     return Ok(void)
 }
 
-fn fix_run(inputs: DomainVec[String], apply: bool, allow_semantic: bool, as_json: bool) -> Result[String, String] {
+fn fix_run(inputs: DomainVec[String], apply: bool, allow_semantic: bool, as_json: bool, err: fn(String) -> bool) -> Result[String, String] {
     let sources = driver_discover_sources(inputs)?
     defer driver_sources_destroy(sources)
     let files = DomainVec[FixFile].new()
@@ -191,7 +191,15 @@ fn fix_run(inputs: DomainVec[String], apply: bool, allow_semantic: bool, as_json
             output += driver_format_diff(path, file.before, file.after)
         }
     }
-    if apply { fix_publish(files, allow_semantic)? }
+    if apply {
+        for file in files {
+            if file.before != file.after {
+                let _ = err("kova fix: displaced versions are kept in .kfix-* beside each changed source. Check them for edits from open files.\n")
+                break
+            }
+        }
+        fix_publish(files, allow_semantic)?
+    }
     if as_json { json.end_array(); return Ok(json.finish() + "\n") }
     return Ok(output)
 }
@@ -214,7 +222,7 @@ pub fn driver_fix_cli(argv: DomainVec[String], out: fn(String) -> bool, err: fn(
         else { inputs.push(arg) }
     }
     if inputs.is_empty() || (apply && dry) { return driver_write(FIX_USAGE, err, DRIVER_USAGE) }
-    let report = fix_run(inputs, apply, allow_semantic, as_json) catch failure {
+    let report = fix_run(inputs, apply, allow_semantic, as_json, err) catch failure {
         return driver_write("kova fix: " + failure + "\n", err, DRIVER_FAILURE)
     }
     return driver_write(report, out, DRIVER_SUCCESS)

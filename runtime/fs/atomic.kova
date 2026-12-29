@@ -108,8 +108,13 @@ pub struct Temporary {
 }
 
 pub fn temp_name(name: usize, digits: usize) -> bool {
+    return make_name(name, digits, false)
+}
+
+fn make_name(name: usize, digits: usize, recovery: bool) -> bool {
     if !unsafe { keel_pal_fs_entropy(name + 6, digits / 2) } { return false }
-    let prefix: [6]u8 = [46, 107, 101, 101, 108, 45]
+    // .kfix- marks retained versions, .keel- marks disposable temporaries.
+    let prefix: [6]u8 = if recovery { [46, 107, 102, 105, 120, 45] } else { [46, 107, 101, 101, 108, 45] }
     for i in 0..6 { store[u8](name + builtin.lossy_to[usize](i), prefix[i]) }
     let mut index = digits / 2
     while index > 0 {
@@ -141,11 +146,15 @@ pub fn temp_dir(fs: usize, out: usize, capacity: usize) -> i32 {
 
 
 pub fn temporary(at: Walk, avoid: usize) -> Result[Temporary, i32] {
+    return create_temporary(at, avoid, false)
+}
+
+fn create_temporary(at: Walk, avoid: usize, recovery: bool) -> Result[Temporary, i32] {
     let name = unsafe { malloc(TEMP_FILE_BYTES) }
     if name == 0 { return Err(OTHER) }
     let mut status = BUSY
     for _ in 0..TEMP_ATTEMPTS {
-        if !temp_name(name, 32) {
+        if !make_name(name, 32, recovery) {
             status = OTHER
             break
         }
@@ -285,7 +294,7 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
     if !matches_entry(at, at.leaf, expected, before, false) { return BUSY }
     if unsafe { strcmp(before, after) } == 0 { return OK }
     if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
-    let temp = temporary(at, at.leaf) catch error { return error }
+    let temp = create_temporary(at, at.leaf, true) catch error { return error }
     defer release_temp(temp)
     let mut status = transfer(temp.fd, 0, after, unsafe { strlen(after) }, true, 0)
     // Restore access permissions after writing and before syncing the inode.
@@ -309,19 +318,19 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
     // the other version under the private name instead of unlinking it.
     let live = info(temp.fd, 0)
     if !version(staged, live) || !matches_entry(at, at.leaf, live, after, false) { return OTHER }
-    if !matches_entry(at, temp.name, expected, before, true) {
+    if !matches_entry(at, temp.name, expected, before, true) ||
+        !version(expected, info(at.parent, temp.name)) {
         if matches_entry(at, at.leaf, staged, after, true) &&
             unsafe { keel_pal_fs_exchange(at.parent, temp.name, at.leaf) } == OK &&
             matches_entry(at, temp.name, staged, after, true) {
-            let _ = discard(at, temp)
             return BUSY
         }
         return OTHER
     }
     store[Info](address, live)
-    status = unsafe { keel_pal_fs_unlink(-1, at.parent, temp.name, false) }
-    if status == OK { status = sync_parent_dir_fd(at.parent) }
-    return -status
+    // An editor may still hold a writable descriptor after our last check.
+    // Keep the displaced inode linked on both publication and rollback.
+    return -sync_parent_dir_fd(at.parent)
 }
 
 pub fn rename(id: i64, from: usize, to: usize) -> i32 {
