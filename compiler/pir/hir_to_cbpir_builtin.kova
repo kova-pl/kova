@@ -5,11 +5,12 @@ package stage1.pir.hir_to_cbpir_builtin
 import stage1.abi_flags.{cbpir_simd_builtin}
 import stage1.kova_hir_model.{
     HirExpr, HirFunc, TypedHir,
+    HIR_EFLAG_BORROW_LOAN, HIR_EFLAG_MOVE, HIR_EXPR_FIELD, HIR_EXPR_GLOBAL, HIR_EXPR_INDEX,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_PROJ,
     HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, HIR_EXPR_UNARY, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_F64, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U8, HIR_TID_U16, HIR_TID_U32, HIR_TID_U64, HIR_TID_VOID,
+    HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_F64, HIR_TID_I32, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U8, HIR_TID_U16, HIR_TID_U32, HIR_TID_U64, HIR_TID_VOID,
     HIR_TSEMA_THREAD_BOUND, HIR_TSEMA_UNIQUE,
     HIR_TY_ARRAY, HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_ENUM, HIR_TY_ERROR,
     HIR_TY_ERRUNION, HIR_TY_F32, HIR_TY_F64, HIR_TY_FNPTR, HIR_TY_INFER, HIR_TY_OPT, HIR_TY_PARAM,
@@ -21,7 +22,7 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
-    CBPIR_OP_SIMD,
+    CBPIR_BLKF_DEFERRED, CBPIR_OP_DEFER, CBPIR_OP_DEREF, CBPIR_OP_FN_ADDR, CBPIR_OP_SIMD,
     CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
     CbpirScope, CbpirSpan, CbpirType, CbpirVariant,
     CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP, CBPIR_CONST_BOOL, CBPIR_CONST_F32, CBPIR_CONST_F64, CBPIR_CONST_INT, CBPIR_CONST_UNDEF,
@@ -57,7 +58,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128,
-    CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TYF_THREAD_BOUND,
+    CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TYF_C_ABI, CBPIR_TYF_THREAD_BOUND,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
     CBPIR_UPD_REM, CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
     CBPIR_OP_IF_EXPR, CBPIR_OP_LET, CBPIR_OP_WITH_EXPR, CBPIR_WRAP_NONE, CBPIR_WRAP_SOME,
@@ -68,7 +69,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len, byte_slice, contains, starts_with}
 import stage1.pir.hir_to_cbpir_agg.{
-    H2cCtx, H2C_TOK_MINUS, PodBuilder, h2c_i64, h2c_is_fp_cbpir_ty, h2c_local_sym, h2c_map_ty,
+    H2cCtx, H2C_TOK_MINUS, PodBuilder, h2c_commit_pod, h2c_i64, h2c_is_fp_cbpir_ty, h2c_local_sym, h2c_map_ty,
     h2c_ptr_mut_void_ty, h2c_numeric_flags, h2c_parse_int_u64, h2c_u32,
 }
 
@@ -1021,6 +1022,160 @@ fn lower_slice_prefetch(mut ctx: H2cCtx, mut pb: PodBuilder, slice_val: u32, ind
     return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ctx.void_tid, start + 4, 2, 0, span), pb))
 }
 
+// A plain place is borrowed. A move or fresh value transfers its Drop
+// obligation to the assertion until comparison has finished.
+fn h2c_assert_drop_fn(ctx: H2cCtx, e: HirExpr) -> u32 {
+    if e.type_id == HIR_NONE || (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 { return CBPIR_NONE }
+    if (e.flags & HIR_EFLAG_MOVE) == 0 && (e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL ||
+        e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_UNARY) {
+        return CBPIR_NONE
+    }
+    // Local registration already resolved moved values. Fresh temporaries
+    // may be the first use of their Drop implementation in this function.
+    let kind = ctx.hir.pool.type_row(e.type_id).kind
+    if kind != HIR_TY_STRUCT && kind != HIR_TY_ENUM { return CBPIR_NONE }
+    let fid = ctx.drop_fn_cache.get(hir_i64(e.type_id)) ?? {
+        ctx.hir.find_builtin_trait_impl_method("Drop", e.type_id, "drop")
+    }
+    if hir_i64(fid) >= ctx.fn_map.len() { return CBPIR_NONE }
+    return ctx.fn_map.index_get(hir_i64(fid))
+}
+
+// Runtime trap callbacks take (owner pointer, cleanup reason). Adapt the
+// pointer to the by-value Drop receiver once per concrete destructor.
+fn h2c_assert_drop_callback(mut ctx: H2cCtx, drop_fn: u32, ty: u32, span: AstSpan) -> Result[u32, String] {
+    let orig = ctx.pool.funcs.index_get(h2c_i64(drop_fn))
+    let name = ctx.pool.sym_str(orig.link_sym) + "$assert_drop"
+    if let Some(fid) = ctx.fn_by_name.get(name) { return Ok(fid) }
+    let sym = ctx.pool.intern_sym(name)?
+    let owner = ctx.pool.intern_sym("$owner")?
+    let reason = ctx.pool.intern_sym("$reason")?
+    let ptr = ctx.pool.intern_type("$h2c.ptr_mut." + hir_fmt_u32(ty), CbpirType {
+        kind: CBPIR_TY_PTR_MUT, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: ty,
+        second: CBPIR_NONE, extra_start: 0, extra_len: 0
+    })?
+    let params = h2c_u32(ctx.pool.fields.len())
+    ctx.pool.fields.try_push(CbpirField {
+        name_sym: owner, type_id: ptr, align: 0, flags: 0
+    }) catch { return Err("hir_to_cbpir: oom assert drop owner") }
+    ctx.pool.fields.try_push(CbpirField {
+        name_sym: reason, type_id: h2c_map_ty(ctx, HIR_TID_I32), align: 0, flags: 0
+    }) catch { return Err("hir_to_cbpir: oom assert drop reason") }
+    let fid = h2c_u32(ctx.pool.funcs.len())
+    ctx.pool.funcs.try_push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: ctx.void_tid,
+        params_start: params, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_NO_SUSPEND | CBPIR_FN_WEAK_ODR, pod_index: CBPIR_NONE, effect_mask: 0
+    }) catch { return Err("hir_to_cbpir: cannot declare assert drop callback") }
+    let _ = ctx.fn_by_name.insert(name, fid)
+    let body = PodBuilder.create(fid)
+    defer body.destroy()
+    let entry = body.reserve_block(CBPIR_BLKF_ENTRY)
+    let addr = body.emit_val(CBPIR_OP_VAR, 0, ptr, owner, 0, 0, span)
+    let value = body.emit_val(CBPIR_OP_DEREF, 0, ty, addr, 0, 0, span)
+    let drop_stmt = h2c_assert_drop_stmt(mut ctx, body, value, drop_fn, span)?
+    let start = ctx.pool.push_extra(drop_stmt)?
+    body.patch_block(entry, CbpirBlock {
+        insts_start: start, insts_len: 1, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY
+    })
+    h2c_commit_pod(mut ctx, body, span)?
+    return Ok(fid)
+}
+
+// Sync traps bypass lexical defers. Keep a runtime guard on the stack until
+// the lexical cleanup detaches it. Coroutine defers have their own unwind bits.
+fn h2c_guard_assert_sync(mut ctx: H2cCtx, pb: PodBuilder, sym: u32, ty: u32, drop_fn: u32,
+                          span: AstSpan, stmts: DomainVec[u32]) -> Result[u32, String] {
+    let fid = h2c_assert_drop_callback(mut ctx, drop_fn, ty, span)?
+    let cb = ctx.pool.funcs.index_get(h2c_i64(fid))
+    let ptr = h2c_ptr_mut_void_ty(mut ctx)?
+    let params = ctx.pool.push_extra(ptr)?
+    let _ = ctx.pool.push_extra(h2c_map_ty(ctx, HIR_TID_I32))?
+    let sig = ctx.pool.intern_type("$assert_cleanup_sig", CbpirType {
+        kind: CBPIR_TY_FNPTR, flags: CBPIR_TYF_C_ABI, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: ctx.void_tid,
+        second: CBPIR_NONE, extra_start: params, extra_len: 2
+    })?
+    // Same [4]u64 storage for keel_cleanup_node_t as std.mem.scope_arena.
+    let count = ctx.pool.intern_const_scalar(4, CBPIR_CONST_INT, ctx.u64_tid)?
+    let storage = ctx.pool.intern_type("$assert_cleanup_node", CbpirType {
+        kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: ctx.u64_tid,
+        second: count, extra_start: 0, extra_len: 0
+    })?
+    let guard = ctx.pool.intern_sym(ctx.pool.sym_str(sym) + "$guard")?
+    let undef = ctx.pool.intern_const_scalar(0, CBPIR_CONST_UNDEF, storage)?
+    let init = pb.emit_val(CBPIR_OP_CONST, 0, storage, undef, 0, 0, span)
+    stmts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, guard, init, storage, span))
+    let node = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ptr, guard, 0, 0, span)
+    let callback = pb.emit_val(CBPIR_OP_FN_ADDR, 0, sig, fid, cb.name_sym, 0, span)
+    let owner = pb.emit_val(CBPIR_OP_ADDR_LOCAL, 0, ptr, sym, 0, 0, span)
+    let args = ctx.pool.push_extra(node)?
+    let _ = ctx.pool.push_extra(callback)?
+    let _ = ctx.pool.push_extra(owner)?
+    let register = ctx.pool.intern_sym("keel_cleanup_register_owned")?
+    stmts.push(pb.emit_stmt(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, args, 3, register, span))
+    let remove = ctx.pool.intern_sym("keel_cleanup_remove")?
+    return Ok(pb.emit_stmt(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, args, 1, remove, span))
+}
+
+fn h2c_assert_drop_stmt(mut ctx: H2cCtx, pb: PodBuilder, value: u32, drop_fn: u32, span: AstSpan) -> Result[u32, String] {
+    let args = ctx.pool.push_extra(value)?
+    let call = pb.emit_val(CBPIR_OP_CALL_RESOLVED, 0, ctx.void_tid, args, 1, drop_fn, span)
+    let extra = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = ctx.pool.push_extra(call)?
+    return Ok(pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, extra, 2, 0, span))
+}
+
+fn h2c_bind_assert_operand(mut ctx: H2cCtx, mut pb: PodBuilder, eid: u32, init: u32, sym: u32,
+                           span: AstSpan, stmts: DomainVec[u32], cleanups: DomainVec[u32]) -> Result[(u32, PodBuilder), String] {
+    let e = ctx.hir.exprs.index_get(hir_i64(eid))
+    let ty = h2c_map_ty(ctx, e.type_id)
+    stmts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, sym, init, ty, span))
+    let value = pb.emit_val(CBPIR_OP_VAR, 0, ty, sym, 0, 0, span)
+    let drop_fn = h2c_assert_drop_fn(ctx, e)
+    if drop_fn == CBPIR_NONE { return Ok((value, pb)) }
+
+    // Register only after the initializer succeeds, before the next operand.
+    pb.has_defer = true
+    let remove = if pb.may_suspend { CBPIR_NONE } else {
+        h2c_guard_assert_sync(mut ctx, pb, sym, ty, drop_fn, span, stmts)?
+    }
+    let drop_stmt = h2c_assert_drop_stmt(mut ctx, pb, value, drop_fn, span)?
+    let cleanup = pb.reserve_block(CBPIR_BLKF_DEFERRED)
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    if remove != CBPIR_NONE { let _ = ctx.pool.push_extra(remove)? }
+    let _ = ctx.pool.push_extra(drop_stmt)?
+    pb.patch_block(cleanup, CbpirBlock {
+        insts_start: start, insts_len: h2c_u32(ctx.pool.extra_u32.len()) - start, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_DEFERRED
+    })
+    stmts.push(pb.emit_stmt(CBPIR_OP_DEFER, 0, ctx.void_tid, cleanup, 0, 0, span))
+    cleanups.push(cleanup)
+    return Ok((value, pb))
+}
+
+fn h2c_finish_assert(mut ctx: H2cCtx, pb: PodBuilder, block: u32, stmts: DomainVec[u32],
+                      cleanups: DomainVec[u32], span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let start = h2c_u32(ctx.pool.extra_u32.len())
+    for i in 0..stmts.len() { let _ = ctx.pool.push_extra(stmts.index_get(i))? }
+    let cstart = h2c_u32(ctx.pool.extra_u32.len())
+    let mut ci = cleanups.len()
+    while ci > 0 {
+        ci -= 1
+        let _ = ctx.pool.push_extra(cleanups.index_get(ci))?
+    }
+    pb.patch_block(block, CbpirBlock {
+        insts_start: start, insts_len: h2c_u32(stmts.len()), tail_inst: CBPIR_NONE,
+        cleanups_start: cstart, cleanups_len: h2c_u32(cleanups.len()), flags: 0
+    })
+    let extra = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
+    let _ = ctx.pool.push_extra(block)?
+    return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ctx.void_tid, extra, 2, 0, span), pb))
+}
+
 pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String,
                               args_start: i64, args_len: i64, has_targ: bool,
                               ret_cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
@@ -1956,12 +2111,32 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let lhs_init = r0.0
         pb = r0.1
         if h2c_is_unreachable_inst(ctx, pb, lhs_init) { return Ok((lhs_init, pb)) }
+        // CBPIR value references can replay their producers during coroutine
+        // lowering. Only the LETs evaluate operands, in source order. Both
+        // comparison and diagnostics borrow the resulting block locals.
+        let block = pb.reserve_block(0)
+        let lsym = ctx.pool.intern_sym("$assert_lhs_" + hir_fmt_u32(block))?
+        let rsym = ctx.pool.intern_sym("$assert_rhs_" + hir_fmt_u32(block))?
+        let stmts = DomainVec[u32].with_capacity(9)
+        defer stmts.drop()
+        let cleanups = DomainVec[u32].with_capacity(2)
+        defer cleanups.drop()
+        let left = h2c_bind_assert_operand(mut ctx, pb, lhs_eid, lhs_init, lsym, span, stmts, cleanups)?
+        pb = left.1
         let r1 = pb.invoke_lower_expr(mut ctx, rhs_eid)?
         let rhs_init = r1.0
         pb = r1.1
         if h2c_is_unreachable_inst(ctx, pb, rhs_init) {
-            return h2c_seq1_before_unreachable(mut ctx, pb, lhs_init, rhs_init, ctx.void_tid, span)
+            let extra = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(rhs_init)?
+            stmts.push(pb.emit_stmt(CBPIR_OP_EXPR_STMT, 0, ctx.void_tid, extra, 2, 0, span))
+            stmts.push(pb.emit_stmt(CBPIR_OP_UNREACHABLE, 0, ctx.void_tid, 0, 0, 0, span))
+            return h2c_finish_assert(mut ctx, pb, block, stmts, cleanups, span)
         }
+        let right = h2c_bind_assert_operand(mut ctx, pb, rhs_eid, rhs_init, rsym, span, stmts, cleanups)?
+        pb = right.1
+        let lhs_v = left.0
+        let rhs_v = right.0
         // Span IDs come from the query database, but CBPIR paths are package-local.
         let fidx = if ctx.pool.files.len() == 1 { 0 } else { builtin.to[i64](span.file_id) }
         let file = if fidx >= 0 && fidx < ctx.pool.files.len() {
@@ -1996,16 +2171,6 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         let r_uint = rk == CBPIR_TY_U8 || rk == CBPIR_TY_U16 || rk == CBPIR_TY_U32 || rk == CBPIR_TY_U64 || rk == CBPIR_TY_USIZE || rk == CBPIR_TY_CHAR
         let l_fp = lk == CBPIR_TY_F32 || lk == CBPIR_TY_F64
         let r_fp = rk == CBPIR_TY_F32 || rk == CBPIR_TY_F64
-        // CBPIR value references can replay their producers during coroutine
-        // lowering. Only the LETs evaluate operands, in source order. Both
-        // comparison and diagnostics borrow the resulting block locals.
-        let block = pb.reserve_block(0)
-        let lsym = ctx.pool.intern_sym("$assert_lhs_" + hir_fmt_u32(block))?
-        let rsym = ctx.pool.intern_sym("$assert_rhs_" + hir_fmt_u32(block))?
-        let left = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, lsym, lhs_init, lhs_cb, span)
-        let right = pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, rsym, rhs_init, rhs_cb, span)
-        let lhs_v = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb, lsym, 0, 0, span)
-        let rhs_v = pb.emit_val(CBPIR_OP_VAR, 0, rhs_cb, rsym, 0, 0, span)
         let mut lv = lhs_v
         let mut rv = rhs_v
         let mut eq_v = CBPIR_NONE
@@ -2043,17 +2208,8 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
         }
         let argc = h2c_u32(ctx.pool.extra_u32.len()) - args
         let call = pb.emit_stmt(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ctx.void_tid, args, argc, callee, span)
-        let start = h2c_u32(ctx.pool.extra_u32.len())
-        let _ = ctx.pool.push_extra(left)?
-        let _ = ctx.pool.push_extra(right)?
-        let _ = ctx.pool.push_extra(call)?
-        pb.patch_block(block, CbpirBlock {
-            insts_start: start, insts_len: 3, tail_inst: CBPIR_NONE,
-            cleanups_start: 0, cleanups_len: 0, flags: 0
-        })
-        let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
-        let _ = ctx.pool.push_extra(block)?
-        return Ok((pb.emit_val(CBPIR_OP_WITH_EXPR, 0, ctx.void_tid, start + 3, 2, 0, span), pb))
+        stmts.push(call)
+        return h2c_finish_assert(mut ctx, pb, block, stmts, cleanups, span)
     }
     if (bname == "assert" || bname == "builtin.assert" || bname == "assert_msg" || bname == "builtin.assert_msg") && args_len >= 1 {
         let r0 = pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))?
