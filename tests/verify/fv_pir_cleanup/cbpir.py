@@ -38,6 +38,7 @@ class Block:
     roots: list
     tail: int
     cleanups: list
+    roots_offset: int
 
 
 @dataclass
@@ -66,9 +67,10 @@ class Module:
         self.sym = [strings[a:a + n].decode("utf-8") for a, n, *_ in section(1, "4I")]
         self.fn = [(self.sym[row[0]], row[8]) for row in section(6, "12I")]
         self.extra = [n for n, in section(10, "I")]
+        self.extra_offset = offsets[10]
         self.const = [n for n, *_ in section(11, "QII")]
         inst = [Inst(*row) for row in section(9, "HH7I")]
-        blocks = [Block(self.extra[a:a+n], tail, self.extra[b:b+m])
+        blocks = [Block(self.extra[a:a+n], tail, self.extra[b:b+m], self.extra_offset + 4*a)
                   for a, n, tail, b, m, _ in section(8, "6I")]
         self.pods = {}
         for fid, b, nb, i, ni, *_, entry, _ in section(7, "12I"):

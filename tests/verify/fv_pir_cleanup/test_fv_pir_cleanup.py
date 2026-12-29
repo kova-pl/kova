@@ -178,7 +178,7 @@ class CompilerTests(unittest.TestCase):
 
     def test_reserved_field_store(self):
         # The bootstrap binary predates the fix. Run the checkout's verifier
-        # directly on both its output and a copy without the first store.
+        # directly on its output and on each corrupted store.
         with tempfile.TemporaryDirectory() as directory:
             tmp = Path(directory)
             output = tmp / "fields.cbpir"
@@ -192,13 +192,48 @@ class CompilerTests(unittest.TestCase):
             run.run()
             path = ["init p.a", "init p.b", "set p.a", "set p.b", "return"]
             self.assertEqual(run.edges, expected(self.machine, path, [1, 2, 3, 4]))
-            stores = [run.pod.offset + 32*i for i, ins in enumerate(run.pod.inst)
-                      if ins.op == 52 and module.args(ins)[0] == 1]
-            self.assertEqual(len(stores), 2)
-            struct.pack_into("<H", blob, stores[0], 0)  # NOP
-            bad.write_text(blob.hex(), encoding="utf-8", newline="\n")
+            pod = run.pod
+            block = pod.blocks[pod.entry]
+            roots = block.roots.copy()
+            first, second = [i for i in roots if pod.inst[i].op == 52 and module.args(pod.inst[i])[0] == 1]
+            missing = blob.copy()
+            struct.pack_into("<H", missing, pod.offset + 32*first, 0)  # NOP
+            bad.write_text(missing.hex(), encoding="utf-8", newline="\n")
+
+            # Reuse the spare SET to redirect the shared DEREF after dropping
+            # p.a. Leave both guard updates and the store itself intact.
+            def reservation(store):
+                deref = pod.inst[module.args(pod.inst[store])[1]]
+                sym = pod.inst[deref.a].a
+                self.assertTrue(module.sym[sym].startswith("$assign_place_"))
+                return next(i for i in roots if pod.inst[i].op == 51 and pod.inst[i].a == sym)
+
+            a, b = reservation(first), reservation(second)
+            spare, = [i for i in roots if pod.inst[i].op == 52 and module.args(pod.inst[i])[0] == 4
+                      and module.sym[module.args(pod.inst[i])[1]].startswith("spare$")]
+            fmt = f"<{len(roots)}I"
+            late = blob.copy()
+            late_roots = roots.copy()
+            late_roots.remove(a)
+            late_roots.insert(late_roots.index(first) + 1, a)
+            struct.pack_into(fmt, late, block.roots_offset, *late_roots)
+            late_file = tmp / "late.hex"
+            late_file.write_text(late.hex(), encoding="utf-8", newline="\n")
+
+            roots.remove(spare)
+            roots.insert(roots.index(first), spare)
+            struct.pack_into(fmt, blob, block.roots_offset, *roots)
+            struct.pack_into("<4I", blob, module.extra_offset + 4*pod.inst[spare].a,
+                             4, pod.inst[a].a, 1, pod.inst[b].b)
+            redirected = Structured(Module(blob), "replace_fields")
+            redirected.run()
+            self.assertIn(("store", "p.b", 3), redirected.edges)
+            self.assertEqual(redirected.edges.count(("drop", "p.a", 1)), 2)
+            redirected_file = tmp / "redirected.hex"
+            redirected_file.write_text(blob.hex(), encoding="utf-8", newline="\n")
             invoke(tmp, "test", "--opt=0", HERE / "replacement_test.kova",
-                   FV_INPUT=str(good), FV_NO_STORE=str(bad), KOVA_CLEANUP_VERIFY="0")
+                   FV_INPUT=str(good), FV_NO_STORE=str(bad), FV_LATE=str(late_file),
+                   FV_REDIRECT=str(redirected_file), KOVA_CLEANUP_VERIFY="0")
 
 
 if __name__ == "__main__":

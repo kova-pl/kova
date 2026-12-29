@@ -62,8 +62,11 @@ The separate `replacement.kova` regression exercises two sibling stores.
 The bootstrap compiler predates the verifier fix and rejects this valid
 input. Only this regression disables the bootstrap gate to emit the blob
 and build the test harness. The harness imports the checkout's PIR verifier
-and calls `cleanup_verify` on both the original and a copy with a store
-removed. Only the latter must report `double_drop`.
+and calls `cleanup_verify` on the original and three copies. Removing the
+store, redirecting its reserved pointer after the old drop, or moving the
+binding past the store must each report `double_drop`. The verifier credits
+a reserved store only for a single immutable binding earlier in the same
+block's execution order.
 
 These checks establish bounded properties of the model and agreement for the
 listed compiler paths. They do not prove arbitrary CBPIR programs, arbitrary
