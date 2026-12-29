@@ -10,6 +10,7 @@
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
 #include "carrier_heartbeat.h"
+#include "rt_sched_sysmon.h"
 #include "task_envelope.h"
 #include "log_export.h"
 #if !defined(KEEL_WASM_MINIMAL)
@@ -874,8 +875,10 @@ static bool carrier_park_mode(keel_exec_rec_t* rec, keel_carrier_waker_t waker,
                     if (helped) continue;
                     if (!until || until > now + 1000000) until = now + 1000000;
                 }
-                if (!keel_os_cond_wait(&rec->thread_cond, &rec->gate, until) &&
-                    until == deadline_ns) break;
+                kova_sched_blocking_enter();
+                bool signaled = keel_os_cond_wait(&rec->thread_cond, &rec->gate, until);
+                kova_sched_blocking_leave();
+                if (!signaled && until == deadline_ns) break;
             }
             if (rec->coroutine) kova_sched_blocked(false, rec->waker_id);
         }
