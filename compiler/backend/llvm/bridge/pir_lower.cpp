@@ -2,11 +2,14 @@
 #include "pir_lower_internal.h"
 
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/Analysis/CaptureTracking.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IRBuilder.h>
@@ -890,6 +893,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                 if (!types_.get_layout(f.ret_type, sl, err)) return false;
                 fn->addParamAttr(0, llvm::Attribute::NoAlias);
                 fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+                fn->addParamAttr(0, llvm::Attribute::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none()));
                 fn->addParamAttr(0, llvm::Attribute::NonNull);
                 fn->addParamAttr(0, llvm::Attribute::NoUndef);
                 fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, sret_ty));
@@ -2358,7 +2362,10 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
             new_call->addFnAttr(attr);
         }
         const unsigned shift = need_sret ? 1u : 0u;
+        // Rewritten callees only copy values through these hidden ABI pointers.
+        auto borrowed = llvm::Attribute::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none());
         if (need_sret) {
+            new_call->addParamAttr(0, borrowed);
             new_call->addParamAttr(0, llvm::Attribute::NoAlias);
             new_call->addParamAttr(0, llvm::Attribute::WriteOnly);
             new_call->addParamAttr(0, llvm::Attribute::NonNull);
@@ -2375,6 +2382,7 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
                     1u, dl.getABITypeAlign(old_ft->getParamType(pi)).value());
                 new_call->addParamAttr(ni, llvm::Attribute::NonNull);
                 new_call->addParamAttr(ni, llvm::Attribute::NoUndef);
+                new_call->addParamAttr(ni, borrowed);
                 new_call->addParamAttr(ni, llvm::Attribute::ReadOnly);
                 if (palign > 1u) {
                     new_call->addParamAttr(ni, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(palign)));
@@ -2558,6 +2566,87 @@ bool PirLowerer::rewrite_large_aggregates(std::string& err) {
     return true;
 }
 
+// A restart in a loop must never destroy a value carried around the backedge.
+static void mark_slot(llvm::AllocaInst& slot, llvm::DominatorTree& dom,
+                      const llvm::SmallPtrSetImpl<llvm::BasicBlock*>& cyclic) {
+    using namespace llvm;
+    auto size = slot.getAllocationSize(slot.getModule()->getDataLayout());
+    if (!slot.isStaticAlloca() || slot.isArrayAllocation() ||
+        !size || size->isScalable() || !size->getFixedValue()) return;
+    SmallVector<Value*> work{&slot};
+    SmallDenseMap<BasicBlock*, Instruction*, 4> last;
+    BasicBlock* root = nullptr;
+    Instruction* first = nullptr;
+    while (!work.empty()) {
+        for (Use& u : work.pop_back_val()->uses()) {
+            auto* i = dyn_cast<Instruction>(u.getUser());
+            if (!i || !dom.isReachableFromEntry(i->getParent())) return;
+            if (isa<GetElementPtrInst, BitCastInst>(i)) {
+                work.push_back(i);
+            } else if (auto* call = dyn_cast<CallInst>(i)) {
+                if (!call->isArgOperand(&u) || call->isMustTailCall() || call->isLifetimeStartOrEnd()) return;
+                unsigned n = call->getArgOperandNo(&u);
+                auto* fn = call->getCalledFunction();
+                // For ordinary mut/borrow arguments require a proof from the actual body.
+                bool borrowed = fn && fn->hasExactDefinition() && n < fn->arg_size() &&
+                                fn->getArg(n)->getType()->isPointerTy() &&
+                                !PointerMayBeCaptured(fn->getArg(n), true);
+                StringRef name = fn && fn->isDeclaration() ? fn->getName() : StringRef();
+                // Only the input descriptor of cstr is borrowed. Its scratch buffer can escape.
+                if (!borrowed && !call->doesNotCapture(n) && !call->paramHasAttr(n, Attribute::ByVal) &&
+                    name != "keel_str_value_concat" && name != "keel_str_value_eq" &&
+                    !(n == 0 && (name == "keel_str_value_cstr" || name == "keel_str_value_copy"))) return;
+            } else if (!isa<LoadInst>(i) && !(isa<StoreInst>(i) && u.getOperandNo() == 1)) {
+                return; // Includes pointer stores, PHIs, ptrtoint and returns.
+            }
+            auto* bb = i->getParent();
+            // Once the common dominator moves up, it cannot return to a descendant.
+            root = root ? dom.findNearestCommonDominator(root, bb) : bb;
+            auto*& end = last[bb];
+            if (!end || end->comesBefore(i)) end = i;
+            if (bb == root && (!first || first->getParent() != bb || i->comesBefore(first))) first = i;
+        }
+    }
+    if (!root) return;
+    // A common dominator with no use of its own only needs a start at its branch.
+    if (first->getParent() != root) first = root->getTerminator();
+    if (cyclic.contains(root)) {
+        auto* st = dyn_cast<StoreInst>(first);
+        auto* call = dyn_cast<CallInst>(first);
+        auto* mem = dyn_cast<MemIntrinsic>(first);
+        auto* len = mem ? dyn_cast<ConstantInt>(mem->getLength()) : nullptr;
+        bool store = st && st->getPointerOperand() == &slot &&
+                     st->getValueOperand()->getType() == slot.getAllocatedType();
+        bool copy = len && mem->getRawDest() == &slot && len->equalsInt(size->getFixedValue()) &&
+                    (!isa<MemTransferInst>(mem) || cast<MemTransferInst>(mem)->getRawSource() != &slot);
+        bool result = call && call->hasStructRetAttr() && call->paramHasAttr(0, Attribute::WriteOnly) &&
+                      call->getArgOperand(0) == &slot;
+        if (!store && !copy && !result) return;
+    }
+    // Walk backwards to the start, stopping there even on backedges. End after
+    // the last use only when no successor can reach a use without restarting.
+    SmallPtrSet<BasicBlock*, 16> live;
+    SmallVector<BasicBlock*> todo;
+    for (auto [bb, end] : last) todo.push_back(bb);
+    while (!todo.empty()) {
+        auto* bb = todo.pop_back_val();
+        if (bb != root && live.insert(bb).second) todo.append(pred_begin(bb), pred_end(bb));
+    }
+    IRBuilder<>(first).CreateLifetimeStart(&slot);
+    for (auto [bb, end] : last)
+        if (none_of(successors(bb), [&](BasicBlock* s) { return live.contains(s); }))
+            IRBuilder<>(end->getNextNode()).CreateLifetimeEnd(&slot);
+}
+
+static void mark_lifetimes(llvm::Function& f) {
+    llvm::DominatorTree dom(f);
+    llvm::SmallPtrSet<llvm::BasicBlock*, 32> cyclic;
+    for (auto it = llvm::scc_begin(&f); !it.isAtEnd(); ++it)
+        if (it.hasCycle()) cyclic.insert(it->begin(), it->end());
+    for (auto& i : f.getEntryBlock())
+        if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&i)) mark_slot(*slot, dom, cyclic);
+}
+
 bool PirLowerer::run(std::string& err) {
     if (!validate_tables(err)) return false;
     init_memory_metadata();
@@ -2568,6 +2657,7 @@ bool PirLowerer::run(std::string& err) {
     if (!lower_all_pods(err)) return false;
     if (!emit_entry_wrapper(err)) return false;
     if (!rewrite_large_aggregates(err)) return false;
+    for (auto& f : mod_) if (!f.isDeclaration()) mark_lifetimes(f);
     if (config_.is_windows) {
         // Multiple runtime roots can include the same package. COFF weak
         // externals alone give each copy a different fallback symbol.
