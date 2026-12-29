@@ -877,7 +877,7 @@ static void ready_task_parked(void* owner) {
     }
 }
 
-void kova_sched_blocked(bool blocked) {
+void kova_sched_blocked(bool blocked, uint64_t waker_id) {
     ready_task_t* task = current_ready_task();
     if (!task) return;
     if (blocked) {
@@ -898,7 +898,7 @@ void kova_sched_blocked(bool blocked) {
     memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
     keel_os_mutex_unlock(&obs->gate);
     if (was_parked && kova_obs_active() && task_id > 0 && task_id <= UINT32_MAX) {
-        kova_obs_wait_edge((uint32_t)task_id, keel_carrier_current_owner_id(),
+        kova_obs_wait_edge((uint32_t)task_id, waker_id,
                            wait_gen, true, (uint8_t)obs_kind);
     }
 }
@@ -1526,7 +1526,11 @@ void kova_local_attach(keel_local_sched_t* manager, void* peer, int32_t (*step)(
 bool kova_sched_help_one(void) {
     static KEEL_THREAD_LOCAL unsigned depth;
     ready_task_t* caller = current_ready_task();
-    if (!caller || depth >= 16) return false;
+    if (!caller) return false;
+    // A synchronous park can keep this worker out of the dispatch loop
+    // indefinitely. Service snapshot requests even at the nesting limit.
+    obs_boundary(obs_running);
+    if (depth >= 16) return false;
     ready_sched_t* sched = caller->sched;
     ws_worker_t* worker = sched->local_obs ? NULL : current_worker;
     bool stolen = false;

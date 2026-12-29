@@ -545,7 +545,7 @@ keel_coro_t* keel_exec_legacy_coro(keel_exec_rec_t* rec);
  * On a nonterminal return another worker may already have acquired the stack. */
 void keel_carrier_warn_stall(uint64_t started_ns);
 bool kova_sched_help_one(void);
-void kova_sched_blocked(bool blocked);
+void kova_sched_blocked(bool blocked, uint64_t waker_id);
 bool keel_exec_dispatch(keel_exec_rec_t* rec);
 keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg);
 void keel_exec_run_thread(keel_exec_rec_t* rec);

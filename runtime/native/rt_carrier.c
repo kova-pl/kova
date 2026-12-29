@@ -352,6 +352,7 @@ struct keel_exec_rec {
     keel_cancel_state_t task_cancel;
     keel_cancel_state_t shield_cancel;
     uint64_t episode_id;
+    uint64_t waker_id;
     keel_task_envelope_64b_t envelope;
     keel_task_causal_slot_t causal;
     keel_wake_target_t* episode;
@@ -607,6 +608,8 @@ static void notify_target(keel_wake_target_t* target, bool timeout) {
         } else if (rec->phase == KEEL_CARRIER_PARKED) {
             rec->phase = KEEL_CARRIER_READY;
             rec->pending_wake = !timeout;
+            // The waiter emits the unpark edge after it regains the gate.
+            if (rec->coroutine && !timeout) rec->waker_id = keel_carrier_current_owner_id();
             keel_os_cond_signal(&rec->thread_cond);
         }
     }
@@ -854,7 +857,8 @@ static bool carrier_park_mode(keel_exec_rec_t* rec, keel_carrier_waker_t waker,
         }
         if (!rec->pending_wake) {
             rec->phase = KEEL_CARRIER_PARKED;
-            if (rec->coroutine) kova_sched_blocked(true);
+            rec->waker_id = 0;
+            if (rec->coroutine) kova_sched_blocked(true, 0);
             while (rec->phase == KEEL_CARRIER_PARKED) {
                 uint64_t until = deadline_ns;
                 if (rec->coroutine) {
@@ -872,7 +876,7 @@ static bool carrier_park_mode(keel_exec_rec_t* rec, keel_carrier_waker_t waker,
                 if (!keel_os_cond_wait(&rec->thread_cond, &rec->gate, until) &&
                     until == deadline_ns) break;
             }
-            if (rec->coroutine) kova_sched_blocked(false);
+            if (rec->coroutine) kova_sched_blocked(false, rec->waker_id);
         }
     }
     bool notified = rec->pending_wake;
