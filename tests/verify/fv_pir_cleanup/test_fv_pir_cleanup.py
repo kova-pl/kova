@@ -55,6 +55,15 @@ class BoundedTests(unittest.TestCase):
             self.assertEqual(clean.replay(path)[-1][2], [])
             self.assertEqual(clean.solver.check(clean.path(path), clean.violation()), z.unsat)
 
+    def test_unwind_order(self):
+        path = ["init x", "defer", "init y", "fall"]
+        m = Machine(mutant="out_of_order")
+        self.assertEqual(m.solver.check(m.path(path), m.violation("order")), z.sat)
+        self.assertEqual(m.replay(path)[-1][2],
+                         [("drop", "x", 1), ("defer", "", 0), ("drop", "y", 3)])
+        self.assertEqual(Machine().replay(path)[-1][2],
+                         [("drop", "y", 3), ("defer", "", 0), ("drop", "x", 1)])
+
     def test_mutants(self):
         clean = Machine()
         for fault, property_name in MUTANTS.items():

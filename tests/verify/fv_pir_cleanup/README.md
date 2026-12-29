@@ -32,8 +32,10 @@ replacement and scope exit. There is no termination assumption.
 - KOV-2142 settlement runs before the store. A projection tests its ancestor
   without consuming it. The reserved address denotes the same field for the
   old drop and the new store.
-- Unwind orders effects by reverse registration. `break` and `continue` pop
-  only the current iteration. A deferred marker observes ordering, and
+- Each registration pushes a new execution slot ahead of older entries.
+  Z3 checks every enabled cleanup against its reverse source position,
+  including holes for skipped entries. `break` and `continue` pop only the
+  current iteration. A deferred marker observes ordering, and
   `errdefer` runs only on error. The temporary's `storage.dead` follows its
   destructor and performs no implicit release.
 
