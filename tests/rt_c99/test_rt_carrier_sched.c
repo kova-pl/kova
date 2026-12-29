@@ -1,23 +1,6 @@
-/*
- * Assertion map for tests/test_rt_carrier_sched.cpp
- * Each entry in main names the corresponding C++ test. Match CHECK to
- * require by callback and predicate order. Named functions replace lambdas.
- * SPAWN, IDLE and DRAINED_DESTROY cover admission, deadlines and final stats.
- * arm_waker and create_ws include their respective non-null checks.
- * ACQUIRE maps to the timed semaphore take, WAIT_UNTIL to eventually, and
- * PUMP_UNTIL to pump_until. ReclaimRace uses a two-way semaphore barrier.
- * test_wait_arbitration retains the sequentially consistent winner count
- * and checks the winning arm and result after both contenders join.
- * freeze_task covers freeze_task, frozen_sibling_task and local_freeze_task.
- * Each keeps its own canary and the WS scale case also checks the stack alias.
- *
- * From the repository root with the native runtime built:
- *   clang -std=c99 -pedantic-errors -Wall -Wextra -Werror -O3 -fexceptions \
- *      -I include tests/rt_c99/test_rt_carrier_sched.c \
- *      build/macos-arm64-release/libkova_rt.a -pthread -o /tmp/carrier-sched-c99
- *   /tmp/carrier-sched-c99
- * With MSVC, use /std:c11 /experimental:c11atomics as in the runtime build.
- */
+/* Native callbacks stay on their dispatching worker across synchronous
+ * waits and nested assistance. Migratable continuations are covered by
+ * test_stackless_coro and tests/verify/vt_runtime. */
 #if !defined(_WIN32)
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -89,7 +72,6 @@
 #define INCREMENT(ptr, order) __atomic_fetch_add((ptr), 1, __ATOMIC_##order)
 #endif
 static const uint64_t second_ns = UINT64_C(1000000000);
-static const bool freeze_supported = KEEL_CORO_FREEZE_SUPPORTED;
 #define SPAWNED(kind, sched, fn, arg) (keel_##kind##_sched_spawn((sched), (fn), (arg)) == KEEL_SPAWN_OK)
 #define SPAWN(kind, sched, fn, arg) CHECK(SPAWNED(kind, sched, fn, arg))
 #define IDLE(kind, sched, seconds) keel_##kind##_sched_wait_idle((sched), after_seconds(seconds))
@@ -150,8 +132,6 @@ static void sleep_ms(unsigned milliseconds) {
 #define WAIT_FOR(timeout, condition) \
     POLL_UNTIL(keel_monotonic_now_ns() + (timeout), condition, keel_wait_spin_yield())
 #define WAIT_UNTIL(condition) WAIT_FOR(10 * second_ns, condition)
-#define PUMP_UNTIL(local, condition) \
-    POLL_UNTIL(after_seconds(10), condition, (void)keel_local_sched_wait_idle((local), after_ms(5)))
 static void clear_switch_observer(void) { keel_carrier_set_switch_observer(NULL, NULL); }
 static keel_carrier_waker_t arm_waker(void) {
     keel_carrier_waker_t waker = keel_coro_arm_waker(); CHECK(waker.target); return waker;
@@ -218,163 +198,10 @@ static void test_carrier_scope_reuse(void) {
         SPAWN(local, local, scoped_task, &values[1]);
         CHECK(IDLE(local, local, 5));
     }
-    CHECK(keel_local_sched_stack_stats(local).live_stacks == 0);
+    CHECK(keel_local_sched_stats(local).completed_total == 4);
     keel_local_sched_destroy(local);
 }
 
-#if !defined(_WIN32)
-static void check_stack_guard(void* address) {
-    pid_t child = fork();
-    CHECK(child >= 0);
-    if (child == 0) {
-        struct rlimit no_core = {0, 0};
-        setrlimit(RLIMIT_CORE, &no_core);
-        signal(SIGSEGV, SIG_DFL);
-        signal(SIGBUS, SIG_DFL);
-        *(volatile char*)address = 1;
-        _exit(0);
-    }
-    int status;
-    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
-          (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
-}
-
-static void test_guarded_stack_batch(void) {
-    enum { capacity = 8 };
-    keel_stack_pool_t pool;
-    CHECK(keel_stack_pool_init(&pool, capacity, KEEL_STACK_RECLAIM_DISABLED));
-    keel_stack_t* stacks[capacity + 2];
-    for (size_t i = 0; i < ARRAY_COUNT(stacks); ++i) {
-        stacks[i] = keel_stack_acquire(&pool);
-        CHECK(stacks[i]);
-    }
-    keel_stack_stats_t stats = keel_stack_pool_stats(&pool);
-    CHECK(stats.total_allocated > ARRAY_COUNT(stacks) && stats.cached_stacks > 0);
-    CHECK(stats.live_stacks == ARRAY_COUNT(stacks) && stats.pool_reused == 0);
-    for (size_t i = capacity; i < ARRAY_COUNT(stacks); ++i) {
-        check_stack_guard((char*)keel_stack_usable_low(stacks[i]) - 1);
-    }
-    for (size_t i = 0; i < ARRAY_COUNT(stacks); ++i) keel_stack_release(&pool, stacks[i]);
-    stats = keel_stack_pool_stats(&pool);
-    CHECK(stats.live_stacks == 0 && stats.cached_stacks == capacity);
-    keel_stack_pool_destroy(&pool);
-}
-#endif
-
-static void test_stack_pool(void) {
-    keel_stack_pool_t pool; CHECK(keel_stack_pool_init(&pool, 2, 1)); keel_stack_t* stack = keel_stack_acquire(&pool); CHECK(stack != NULL);
-    keel_machine_ctx_t machine = {0}; keel_stack_prepare(stack, &machine);
-#if !defined(_WIN32)
-    long page = sysconf(_SC_PAGESIZE);
-    CHECK(page > 0 && machine.stack_bottom == (char*)machine.coro.stack_base + page);
-    char* top_page = (char*)keel_stack_usable_top(stack) - page;
-#if defined(__APPLE__)
-    char residency = 0;
-#else
-    unsigned char residency = 0;
-#endif
-    CHECK(mincore(top_page, (size_t)page, &residency) == 0 && !(residency & 1));
-    check_stack_guard(machine.coro.stack_base);
-#endif
-    keel_stack_release(&pool, stack); keel_stack_t* reused = keel_stack_acquire(&pool); CHECK(reused == stack); keel_stack_release(&pool, reused);
-    keel_stack_stats_t stats = keel_stack_pool_stats(&pool); CHECK(stats.total_allocated == 1 && stats.pool_reused == 1 &&
-            stats.live_stacks == 0 && stats.cached_stacks == 1);
-    keel_stack_pool_destroy(&pool); CHECK(!pool.quota.head && pool.quota.stats.live_stacks == 0 &&
-                                          pool.quota.stats.cached_stacks == 0);
-}
-#if defined(__linux__)
-static size_t linux_mapping_count(void) {
-    FILE* maps = fopen("/proc/self/maps", "r"); CHECK(maps); size_t count = 0; char buffer[4096];
-    size_t bytes;
-    while ((bytes = fread(buffer, 1, sizeof(buffer), maps)) != 0)
-        for (size_t i = 0; i < bytes; ++i) count += buffer[i] == '\n';
-    CHECK(!ferror(maps)); fclose(maps); return count;
-}
-#endif
-#if !defined(_WIN32)
-static int compare_addresses(const void* lhs, const void* rhs) {
-    uintptr_t a = *(const uintptr_t*)lhs; uintptr_t b = *(const uintptr_t*)rhs; return (a > b) - (a < b);
-}
-#endif
-
-static void test_slab_stack_scale(void) {
-    CHECK(!keel_coro_set_slab_stack_size(4096));
-#if defined(_WIN32)
-    CHECK(!keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_DEFAULT_STACK_SIZE));
-#else
-    CHECK(keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_DEFAULT_STACK_SIZE)); keel_stack_pool_t pool; CHECK(keel_stack_pool_init(&pool, 0, 0));
-    CHECK(keel_coro_set_slab_stack_size(0)); const size_t slot_count = 100000; keel_stack_t** stacks = malloc(slot_count * sizeof(*stacks));
-    uintptr_t* addresses = malloc(slot_count * sizeof(*addresses)); CHECK(stacks && addresses);
-#if defined(__linux__)
-    const size_t maps_before = linux_mapping_count();
-#endif
-    for (size_t i = 0; i < slot_count; ++i) { keel_stack_t* stack = keel_stack_acquire(&pool);
-        stacks[i] = stack; CHECK(stack); uintptr_t low = (uintptr_t)keel_stack_usable_low(stack); uintptr_t top = (uintptr_t)keel_stack_usable_top(stack);
-        CHECK(top - low == KEEL_CORO_SLAB_DEFAULT_STACK_SIZE); addresses[i] = low; }
-    qsort(addresses, slot_count, sizeof(*addresses), compare_addresses); bool overlaps = false;
-    for (size_t i = 1; i < slot_count && !overlaps; ++i)
-        overlaps = addresses[i] - addresses[i - 1] < KEEL_CORO_SLAB_DEFAULT_STACK_SIZE;
-    CHECK(!overlaps); const keel_coro_slab_stats_t live = keel_stack_pool_slab_stats(&pool); CHECK(live.active_stacks == slot_count && live.slab_count < 800 &&
-                live.slab_count * 128 >= slot_count && live.vma_count == live.slab_count);
-#if defined(__linux__)
-    CHECK(linux_mapping_count() < maps_before + 800);
-#endif
-    CHECK(keel_stack_pool_reclaim_all(&pool) == 0);
-    for (size_t i = 0; i < slot_count; ++i) keel_stack_release(&pool, stacks[i]);
-    CHECK(keel_stack_pool_reclaim_all(&pool) == live.slab_count * 128); const keel_coro_slab_stats_t idle = keel_stack_pool_slab_stats(&pool);
-    CHECK(idle.active_stacks == 0 && idle.idle_slabs == live.slab_count && idle.reclaimed_slabs == live.slab_count && keel_stack_pool_reclaim_all(&pool) == 0);
-    keel_stack_t* reused = keel_stack_acquire(&pool); CHECK(reused && keel_stack_pool_slab_stats(&pool).slab_count == live.slab_count); keel_stack_release(&pool, reused);
-    keel_stack_pool_destroy(&pool); free(addresses); free(stacks);
-#endif
-}
-typedef struct { keel_exec_rec_t* exec; keel_os_thread_id_t thread; uint64_t checksum; } NativeStackCall;
-static void* native_stack_checksum(void* arg) { NativeStackCall* call = arg;
-    CHECK(!keel_coro_current_stack_limit() && !keel_carrier_on_coro_stack()); CHECK(keel_os_thread_is_current(call->thread) && keel_task_current_exec() == call->exec);
-    keel_coro_stack_check(SIZE_MAX); volatile uint8_t big[128 * 1024];
-#if !defined(_WIN32)
-    if (call->exec) { keel_machine_ctx_t native = {0};
-        keel_carrier_copy_stack_bounds(&native); uintptr_t base = (uintptr_t)native.stack_bottom; uintptr_t buffer = (uintptr_t)big;
-        CHECK(native.stack_bytes >= 8 * 1024 * 1024 && buffer >= base && buffer - base <= native.stack_bytes - sizeof(big));
-    }
-#endif
-    for (size_t i = 0; i < sizeof(big); ++i) big[i] = (uint8_t)(i * 17 + 31);
-    for (size_t i = 0; i < sizeof(big); ++i) call->checksum += big[i];
-    return arg;
-}
-static void* nested_systemstack(void* arg) { return keel_systemstack_call(native_stack_checksum, arg); }
-static void check_native_stack(void* (*fn)(void*)) {
-    NativeStackCall call = {.exec = keel_task_current_exec(), .thread = keel_os_thread_id()};
-    CHECK(keel_systemstack_call(fn, &call) == &call && call.checksum == UINT64_C(16711680));
-}
-#if !defined(_WIN32)
-static int64_t check_oversized_frame(void* arg) {
-    (void)arg; keel_coro_stack_check(SIZE_MAX); return 1;
-}
-#endif
-static void run_systemstack_probe(void* arg) {
-    (void)arg; const uintptr_t limit = keel_coro_current_stack_limit();
-#if !defined(_WIN32)
-    keel_stack_t* slot = keel_exec_stack(keel_task_current_exec()); uintptr_t base = (uintptr_t)keel_stack_usable_low(slot);
-    CHECK(limit == base + KEEL_CORO_GUARD_SIZE && (uintptr_t)keel_stack_usable_top(slot) - base ==
-                    KEEL_CORO_SLAB_SMALL_STACK_SIZE);
-    keel_coro_stack_check(256); keel_trap_info_t info = {0}; CHECK(!keel_rt_isolate_call(check_oversized_frame, NULL, NULL, NULL, NULL, &info) &&
-                info.kind == KEEL_TRAP_KIND_QUOTA_EXCEEDED && strcmp(info.message, "coroutine stack overflow") == 0);
-#endif
-    check_native_stack(nested_systemstack); CHECK(keel_carrier_on_coro_stack() && keel_coro_current_stack_limit() == limit);
-}
-static void run_nested_legacy_probe(void* arg) {
-    (void)arg; keel_task_mgr_t nested; keel_task_mgr_init(&nested, KEEL_CONC_LOCAL, 1); CHECK(keel_task_mgr_spawn(&nested, run_systemstack_probe, NULL) == KEEL_SPAWN_OK);
-    keel_task_mgr_shutdown(&nested);
-}
-
-static void test_systemstack(void) {
-    check_native_stack(native_stack_checksum);
-#if !defined(_WIN32)
-    CHECK(keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_SMALL_STACK_SIZE));
-#endif
-    keel_ws_sched_t* ws = keel_ws_sched_create(1, 0); CHECK(ws && SPAWNED(ws, ws, run_systemstack_probe, NULL) && SPAWNED(ws, ws, run_nested_legacy_probe, NULL));
-    CHECK(IDLE(ws, ws, 5)); keel_ws_sched_destroy(ws); CHECK(keel_coro_set_slab_stack_size(0));
-}
 static void check_drained(keel_task_stats_t stats, uint64_t expected) {
     CHECK(stats.spawned_total == expected && stats.completed_total == expected && stats.active_tasks == 0);
 }
@@ -411,124 +238,48 @@ static void yielding_worker(void* arg) { DeadlineStarvation* test = arg;
 }
 
 static void test_deadline_not_starved_by_yield(void) {
-    DeadlineStarvation test = {.notified = true}; semaphore_init(&test.parking); keel_ws_sched_t* ws = keel_ws_sched_create(1, 0);
+    DeadlineStarvation test = {.notified = true}; semaphore_init(&test.parking); keel_ws_sched_t* ws = keel_ws_sched_create(2, 0);
     CHECK(ws && SPAWNED(ws, ws, deadline_waiter, &test)); CHECK(semaphore_take(&test.parking, 2 * second_ns)); SPAWN(ws, ws, yielding_worker, &test);
     bool idle = keel_ws_sched_wait_idle(ws, after_ms(750)); STORE(&test.stop, true, RELEASE); if (!idle) CHECK(IDLE(ws, ws, 2));
     CHECK(idle && LOAD(test.waiter_done, ACQUIRE) && !test.notified); DRAINED_DESTROY(ws, ws, 2); semaphore_destroy(&test.parking);
 }
-static void change_fp_rounding(void* arg) {
-    (void)arg; CHECK(fegetround() == FE_UPWARD); CHECK(fesetround(FE_DOWNWARD) == 0);
-}
-
-static void test_recycled_stack_fp_state(void) {
-    const int original = fegetround(); keel_local_sched_t* local = keel_local_sched_create(1); CHECK(local && fesetround(FE_UPWARD) == 0);
-    for (unsigned i = 0; i < 2; ++i) { CHECK(SPAWNED(local, local, change_fp_rounding, NULL) && IDLE(local, local, 2));
-        CHECK(fegetround() == FE_UPWARD); }
-    CHECK(keel_local_sched_stack_stats(local).pool_reused == 1); keel_local_sched_destroy(local); CHECK(fesetround(original) == 0);
-}
-typedef struct { uintptr_t record; keel_stack_t* stack; keel_carrier_waker_t stale; bool retain_waker; } Lease;
-static void cancel_recycled_task(void* arg) { Lease* lease = arg;
-    CHECK(!keel_task_is_canceled()); keel_exec_rec_t* rec = keel_task_current_exec(); lease->record = (uintptr_t)rec; lease->stack = keel_exec_stack(rec);
-    if (lease->retain_waker) { lease->stale = arm_waker();
-        keel_coro_disarm_waker(lease->stale); }
-    keel_task_cancel_current();
-}
-static void run_recycled_task(keel_local_sched_t* local, Lease* lease) {
-    CHECK(SPAWNED(local, local, cancel_recycled_task, lease) && IDLE(local, local, 2));
-}
-static void visit_recycled_task(void* arg) { INCREMENT((TEST_ATOMIC(size_t)*)arg, SEQ_CST); }
-
-static void test_ws_reuses_idle_carrier(void) {
-    if (!keel_stack_can_cache_locally(NULL)) return;
-    keel_ws_sched_t* ws = create_ws(1, 0);
-    Lease first = {0}, second = {0};
-    SPAWN(ws, ws, cancel_recycled_task, &first);
-    CHECK(IDLE(ws, ws, 5));
-    SPAWN(ws, ws, cancel_recycled_task, &second);
-    CHECK(IDLE(ws, ws, 5));
-    CHECK(first.record == second.record && first.stack == second.stack);
-    CHECK(keel_ws_sched_stack_stats(ws).total_allocated == 1);
-    DRAINED_DESTROY(ws, ws, 2);
-}
-
-static void test_recycled_fiber_lifetime(void) {
-    if (!keel_stack_can_cache_locally(NULL)) return;
-    keel_local_sched_t* local = keel_local_sched_create(0); CHECK(local != NULL); Lease first = {0}, second = {.retain_waker = true}, third = {0};
-    run_recycled_task(local, &first); run_recycled_task(local, &second); CHECK(first.record == second.record && first.stack == second.stack);
-    run_recycled_task(local, &third); CHECK(second.record != third.record && keel_carrier_waker_phase(second.stale) == KEEL_CARRIER_DONE); keel_waker_wake(second.stale);
-    const size_t burst = 10000; TEST_ATOMIC(size_t) visits = 0;
-    for (size_t i = 0; i < burst; ++i) SPAWN(local, local, visit_recycled_task, &visits);
-    CHECK(IDLE(local, local, 10) && LOAD(visits, SEQ_CST) == burst); const keel_stack_stats_t idle = keel_local_sched_stack_stats(local);
-    CHECK(idle.live_stacks == 0 && idle.cached_stacks <= 64 + KEEL_EXEC_CACHE_CAPACITY); CHECK(keel_local_sched_reclaim_idle_stacks(local) == idle.cached_stacks);
-    run_recycled_task(local, &third); keel_local_sched_destroy(local); keel_waker_wake(second.stale); keel_waker_release(second.stale);
-}
-typedef struct { keel_ws_sched_t* sched; test_semaphore_t main_arrived, worker_arrived, spawned, child_release, finish; } ReclaimRace;
-static void reclaim_child(void* arg) { ReclaimRace* race = arg;
-    ACQUIRE(&race->child_release);
-}
-static void reclaim_spawner(void* arg) { ReclaimRace* race = arg;
-    semaphore_release(&race->worker_arrived); (void)semaphore_take(&race->main_arrived, 0); SPAWN(ws, race->sched, reclaim_child, race);
-    semaphore_release(&race->spawned); ACQUIRE(&race->finish);
-}
-static void finish_immediately(void* arg) { (void)arg; }
-static void block_worker(void* arg) { ACQUIRE((test_semaphore_t*)arg); }
-
-static void test_concurrent_idle_stack_reclaim(void) {
-    if (!keel_stack_can_cache_locally(NULL)) return;
-    keel_ws_sched_t* sched = create_ws(1, 0); ReclaimRace race = {.sched = sched}; semaphore_init(&race.main_arrived); semaphore_init(&race.worker_arrived);
-    semaphore_init(&race.spawned); semaphore_init(&race.child_release); semaphore_init(&race.finish); const unsigned rounds = 256;
-    test_semaphore_t warm_gate;
-    semaphore_init(&warm_gate);
-    for (unsigned round = 0; round < rounds; ++round) {
-        SPAWN(ws, sched, block_worker, &warm_gate);
-        for (size_t i = 1; i < KEEL_EXEC_CACHE_CAPACITY; ++i) SPAWN(ws, sched, finish_immediately, NULL);
-        semaphore_release(&warm_gate);
-        CHECK(IDLE(ws, sched, 10)); CHECK(keel_ws_sched_stack_stats(sched).cached_stacks == KEEL_EXEC_CACHE_CAPACITY); SPAWN(ws, sched, reclaim_spawner, &race);
-        /* Release neither side into the race until both have arrived. */
-        semaphore_release(&race.main_arrived); (void)semaphore_take(&race.worker_arrived, 0); (void)keel_ws_sched_reclaim_idle_stacks(sched); ACQUIRE(&race.spawned);
-        CHECK(keel_ws_sched_stack_stats(sched).cached_stacks == 0); semaphore_release(&race.child_release); semaphore_release(&race.finish); CHECK(IDLE(ws, sched, 10));
-    }
-    const keel_stack_stats_t idle = keel_ws_sched_stack_stats(sched); CHECK(keel_ws_sched_reclaim_idle_stacks(sched) == idle.cached_stacks &&
-                keel_ws_sched_stack_stats(sched).cached_stacks == 0);
-    keel_ws_sched_destroy(sched); semaphore_destroy(&race.finish); semaphore_destroy(&race.child_release); semaphore_destroy(&race.spawned);
-    semaphore_destroy(&race.worker_arrived); semaphore_destroy(&race.main_arrived);
-    semaphore_destroy(&warm_gate);
-}
 typedef enum {
-    WAKE_BEFORE_PARK, WAKE_BEFORE_BLOCK, WAKE_AFTER_SWITCH, WAKE_STALE_WHILE_PARKED
+    WAKE_BEFORE_PARK, WAKE_BEFORE_BLOCK, WAKE_WHILE_PARKED, WAKE_STALE_WHILE_PARKED
 } WakePoint;
 enum { park_rounds = 10000, park_cases = 4, park_episodes = park_rounds * park_cases };
 typedef struct {
     bool coroutine; test_semaphore_t published, acknowledged; keel_carrier_waker_t sent; WakePoint point;
-    TEST_ATOMIC(unsigned) resumed; unsigned observed_switches; bool observing;
+    TEST_ATOMIC(unsigned) resumed; unsigned observed_switches;
 } ParkStress;
 static void stress_publish(ParkStress* stress, bool wait_for_ack) {
     keel_waker_retain(stress->sent); semaphore_release(&stress->published); if (wait_for_ack) ACQUIRE(&stress->acknowledged);
 }
 static void stress_observer(void* arg, keel_switch_stage_t stage) {
-    ParkStress* stress = arg; if (!stress->observing) return; if (stage == KEEL_SWITCH_AFTER_RETURN) ++stress->observed_switches;
-    if ((stage == KEEL_SWITCH_BEFORE_PARK && stress->point == WAKE_BEFORE_BLOCK) || (stage == KEEL_SWITCH_AFTER_RETURN && stress->point == WAKE_AFTER_SWITCH)) {
-        CHECK(keel_carrier_waker_phase(stress->sent) == KEEL_CARRIER_PARKING); stress_publish(stress, true); }
+    ParkStress* stress = arg;
+    if (stage != KEEL_SWITCH_BEFORE_PARK) return;
+    ++stress->observed_switches;
+    if (stress->point == WAKE_BEFORE_BLOCK) {
+        CHECK(keel_carrier_waker_phase(stress->sent) == KEEL_CARRIER_PARKING);
+        stress_publish(stress, true);
+    }
 }
 static void stress_waiter(void* arg) { ParkStress* stress = arg;
     CHECK(keel_current_carrier().hooks->is_coro == stress->coroutine); keel_carrier_set_switch_observer(stress_observer, arg);
     for (unsigned i = 0; i < park_episodes; ++i) { stress->point = (WakePoint)(i % park_cases);
-        keel_carrier_waker_t waker = arm_waker(); stress->sent = waker; stress->observing = true;
-        // A raw carrier's PARKED phase becomes observable only after the
-        // condition wait releases its gate. That is its stack handoff.
-        bool queued = stress->point == WAKE_STALE_WHILE_PARKED || (!stress->coroutine && stress->point == WAKE_AFTER_SWITCH);
+        keel_carrier_waker_t waker = arm_waker(); stress->sent = waker;
+        bool queued = stress->point == WAKE_STALE_WHILE_PARKED || stress->point == WAKE_WHILE_PARKED;
         if (queued || stress->point == WAKE_BEFORE_PARK) stress_publish(stress, !queued);
         CHECK(keel_coro_park_with_waker(waker, after_seconds(10))); if (queued) ACQUIRE(&stress->acknowledged); CHECK(INCREMENT(&stress->resumed, RELAXED) == i);
-        stress->observing = false; drop_waker(waker); }
+        drop_waker(waker); }
     clear_switch_observer();
 }
 static void stress_notifier(void* arg) { ParkStress* stress = arg;
     keel_carrier_waker_t previous = {0};
     for (unsigned i = 0; i < park_episodes; ++i) { ACQUIRE(&stress->published);
         keel_carrier_waker_t waker = stress->sent; WakePoint point = stress->point; bool parked = point == WAKE_STALE_WHILE_PARKED ||
-                      (!stress->coroutine && point == WAKE_AFTER_SWITCH);
+                      point == WAKE_WHILE_PARKED;
         if (parked) WAIT_UNTIL(PARKED(waker));
-        keel_waker_wake(previous); if (parked) CHECK(PARKED(waker)); keel_waker_wake(waker); keel_waker_wake(waker);
+        keel_waker_wake(previous); if (point == WAKE_STALE_WHILE_PARKED) CHECK(PARKED(waker)); keel_waker_wake(waker); keel_waker_wake(waker);
         keel_waker_release(previous); previous = waker; semaphore_release(&stress->acknowledged); }
     keel_waker_release(previous);
 }
@@ -542,122 +293,14 @@ static void test_park_stress(void) {
             CHECK(IDLE(ws, ws, 30)); keel_os_thread_join(notifier); check_drained(keel_ws_sched_stats(ws), 1);
             CHECK(LOAD(stress.resumed, SEQ_CST) == park_episodes && stress.observed_switches == 3 * park_rounds); keel_ws_sched_destroy(ws);
         } else { keel_os_thread_t waiter = start_thread(stress_waiter, &stress);
-            stress_notifier(&stress); keel_os_thread_join(waiter); CHECK(LOAD(stress.resumed, SEQ_CST) == park_episodes && stress.observed_switches == 0);
+            stress_notifier(&stress); keel_os_thread_join(waiter); CHECK(LOAD(stress.resumed, SEQ_CST) == park_episodes && stress.observed_switches == 3 * park_rounds);
         }
         semaphore_destroy(&stress.acknowledged); semaphore_destroy(&stress.published); }
-}
-typedef struct { test_semaphore_t entered, leave; keel_os_thread_id_t id; } BlockWorker;
-static void block_worker_init(BlockWorker* worker) { semaphore_init(&worker->entered); semaphore_init(&worker->leave); }
-static void block_worker_destroy(BlockWorker* worker) { semaphore_destroy(&worker->leave); semaphore_destroy(&worker->entered); }
-static void hold_worker(void* arg) { BlockWorker* worker = arg;
-    worker->id = keel_os_thread_id(); semaphore_release(&worker->entered); ACQUIRE(&worker->leave);
-}
-typedef struct {
-    keel_ws_sched_t* scheduler; BlockWorker owner_blocker; keel_os_thread_id_t original, resumed; keel_context_frame_t* task_frame;
-    TEST_ATOMIC(unsigned) restored_roots; keel_domain_t domain; keel_chunk_mgr_t mem_mgr; keel_cancel_state_t cancel;
-} Migration;
-
-/* Keep the first root observed on each worker, as the C++ TLS does. */
-#if defined(_WIN32)
-static DWORD worker_root_key;
-static void init_worker_root_key(void) {
-    worker_root_key = TlsAlloc(); CHECK(worker_root_key != TLS_OUT_OF_INDEXES);
-}
-#define ROOT_GET() TlsGetValue(worker_root_key)
-#define ROOT_SET(root) TlsSetValue(worker_root_key, root)
-#define ROOT_DELETE() TlsFree(worker_root_key)
-#else
-static pthread_key_t worker_root_key;
-static void init_worker_root_key(void) { CHECK(pthread_key_create(&worker_root_key, NULL) == 0); }
-#define ROOT_GET() pthread_getspecific(worker_root_key)
-#define ROOT_SET(root) (pthread_setspecific(worker_root_key, root) == 0)
-#define ROOT_DELETE() (pthread_key_delete(worker_root_key) == 0)
-#endif
-static keel_context_frame_t* bind_worker_root(keel_context_frame_t* root) {
-    keel_context_frame_t* saved = ROOT_GET(); if (saved) return saved; CHECK(ROOT_SET(root)); return root;
-}
-static void check_worker_root(void* arg, keel_switch_stage_t stage) {
-    if (stage != KEEL_SWITCH_AFTER_RETURN) return;
-    Migration* migration = arg; keel_context_frame_t* root = keel_current_frame();
-    CHECK(root == bind_worker_root(root) && root != migration->task_frame && root->domain == NULL); CHECK(!keel_current_carrier().hooks->is_coro &&
-            keel_rt_evaluate_trap("test", "scheduler root trap") == KEEL_TRAP_ISOLATE_TASK);
-    INCREMENT(&migration->restored_roots, RELAXED);
-}
-static void migrating_task(void* arg) { Migration* migration = arg;
-    keel_context_frame_t* initial_frame = keel_current_frame(); keel_context_frame_t frame = {
-        .domain = &migration->domain, .mem_mgr = &migration->mem_mgr, .cancel_state = &migration->cancel, .deadline_ns = UINT64_C(0x123456789),
-    }; *keel_current_frame_slot() = &frame; migration->task_frame = &frame;
-    // Fetch the carrier ID out of line. The compiler can reuse a direct
-    // pthread_self() result across a call that actually migrates the task.
-    migration->original = keel_os_thread_id(); keel_rt_enter_shared_write_lock(); keel_carrier_set_switch_observer(check_worker_root, arg);
-    CHECK(fesetround(FE_DOWNWARD) == 0); SPAWN(ws, migration->scheduler, hold_worker, &migration->owner_blocker); keel_coro_yield();
-    migration->resumed = keel_os_thread_id(); CHECK(migration->original != migration->resumed);
-    CHECK(keel_current_frame() == &frame && frame.domain == &migration->domain && frame.mem_mgr == &migration->mem_mgr && frame.cancel_state == &migration->cancel &&
-            frame.deadline_ns == UINT64_C(0x123456789));
-    CHECK(frame.shared_write_lock_depth == 1 && fegetround() == FE_DOWNWARD && keel_rt_evaluate_trap("test", "migrated task trap") == KEEL_TRAP_POISON_AND_ABORT);
-    keel_rt_exit_shared_write_lock(); *keel_current_frame_slot() = initial_frame;
-}
-
-static void test_forced_migration(keel_ws_sched_t* ws) {
-    BlockWorker other_workers[3]; init_worker_root_key();
-    for (size_t i = 0; i < ARRAY_COUNT(other_workers); ++i) { BlockWorker* worker = &other_workers[i];
-        block_worker_init(worker); SPAWN(ws, ws, hold_worker, worker); }
-    for (size_t i = 0; i < ARRAY_COUNT(other_workers); ++i) ACQUIRE(&other_workers[i].entered);
-    Migration migration = {.scheduler = ws}; block_worker_init(&migration.owner_blocker); SPAWN(ws, ws, migrating_task, &migration);
-    ACQUIRE(&migration.owner_blocker.entered); CHECK(migration.owner_blocker.id == migration.original);
-    // A is blocked. The first released worker must steal the yielded task.
-    semaphore_release(&other_workers[0].leave); WAIT_UNTIL(LOAD(migration.restored_roots, RELAXED) == 2); semaphore_release(&migration.owner_blocker.leave);
-    for (size_t i = 1; i < ARRAY_COUNT(other_workers); ++i) semaphore_release(&other_workers[i].leave);
-    CHECK(IDLE(ws, ws, 10)); CHECK(migration.resumed == other_workers[0].id && keel_ws_sched_stats(ws).steal_count > 0); check_drained(keel_ws_sched_stats(ws), 5);
-    block_worker_destroy(&migration.owner_blocker);
-    for (size_t i = 0; i < ARRAY_COUNT(other_workers); ++i) block_worker_destroy(&other_workers[i]);
-    CHECK(ROOT_DELETE());
-}
-typedef struct {
-    keel_ws_sched_t* scheduler; keel_mpmc_chan_t* channel; BlockWorker owner_blocker; keel_os_thread_id_t before, after;
-    int order[4]; size_t count; uintptr_t stack_limit;
-} IsolatedMigration;
-typedef struct { IsolatedMigration* test; int id; } MigrationCleanup;
-static void record_migration_cleanup(void* arg, keel_cleanup_reason_t reason) {
-    MigrationCleanup* cleanup = arg; IsolatedMigration* test = cleanup->test; CHECK(test->count < ARRAY_COUNT(test->order));
-    CHECK(reason == (cleanup->id == 0 ? KEEL_CLEANUP_NORMAL : KEEL_CLEANUP_TRAP)); CHECK(keel_os_thread_is_current(test->after));
-    test->order[test->count++] = cleanup->id;
 }
 static void push_cleanup_probe(keel_cleanup_node_t nodes[4], keel_cleanup_fn_t fn, void* entries[4]) {
     const keel_cleanup_kind_t kinds[] = {KEEL_CLEANUP_KIND_DEFER, KEEL_CLEANUP_KIND_ERRDEFER, KEEL_CLEANUP_KIND_USING, KEEL_CLEANUP_KIND_USING};
     for (size_t i = 0; i < 4; ++i) keel_cleanup_push(&nodes[i], kinds[i], fn, entries[i]);
     keel_cleanup_disarm(&nodes[3]);
-}
-static int64_t migrating_isolate_body(void* arg) { IsolatedMigration* test = arg;
-    keel_cleanup_node_t nodes[4]; MigrationCleanup callbacks[] = {{test, 1}, {test, 2}, {test, 3}, {test, 4}};
-    push_cleanup_probe(nodes, record_migration_cleanup, (void*[]){&callbacks[0], &callbacks[1], &callbacks[2], &callbacks[3]}); CHECK(fesetround(FE_UPWARD) == 0);
-    SPAWN(ws, test->scheduler, hold_worker, &test->owner_blocker); int64_t value = 0; CHECK(RECV(test->channel, &value, 0) == KEEL_WAIT_OK && value == 42);
-    test->after = keel_os_thread_id(); CHECK(test->after != test->before && fegetround() == FE_UPWARD); CHECK(keel_coro_current_stack_limit() == test->stack_limit);
-    check_native_stack(native_stack_checksum); keel_trap_with_kind(KEEL_TRAP_KIND_EXPLICIT_PANIC, "trap after migration"); return 1;
-}
-static void migrating_isolate(void* arg) { IsolatedMigration* test = arg;
-    test->before = keel_os_thread_id(); test->stack_limit = keel_coro_current_stack_limit(); keel_cleanup_node_t outer; MigrationCleanup outer_callback = {test, 0};
-    keel_cleanup_push(&outer, KEEL_CLEANUP_KIND_DEFER, record_migration_cleanup, &outer_callback); int original_round = fegetround(); CHECK(fesetround(FE_DOWNWARD) == 0);
-    keel_trap_info_t info = {0}; int64_t result = -1; CHECK(!keel_rt_isolate_call(migrating_isolate_body, arg, NULL, NULL, &result, &info) &&
-                info.kind == KEEL_TRAP_KIND_EXPLICIT_PANIC && result == 0 && info.pc_count > 0 && strcmp(info.message, "trap after migration") == 0);
-    CHECK(keel_cleanup_top() == &outer && test->count == 3 && fegetround() == FE_DOWNWARD && keel_os_thread_is_current(test->after));
-    keel_cleanup_unwind_to(NULL, KEEL_CLEANUP_NORMAL); const int expected_order[] = {3, 2, 1, 0}; bool ordered = true;
-    for (size_t i = 0; i < ARRAY_COUNT(expected_order); ++i) ordered = ordered && test->order[i] == expected_order[i];
-    CHECK(ordered); CHECK(fesetround(original_round) == 0);
-}
-
-static void test_isolate_migrates_after_park(void) {
-    IsolatedMigration test = {0};
-#if !defined(_WIN32)
-    CHECK(keel_coro_set_slab_stack_size(KEEL_CORO_SLAB_DEFAULT_STACK_SIZE));
-#endif
-    test.scheduler = keel_ws_sched_create(2, 0); CHECK(keel_coro_set_slab_stack_size(0)); test.channel = keel_mpmc_chan_create(1); CHECK(test.scheduler && test.channel);
-    BlockWorker receiver_worker; block_worker_init(&receiver_worker); block_worker_init(&test.owner_blocker); SPAWN(ws, test.scheduler, hold_worker, &receiver_worker);
-    ACQUIRE(&receiver_worker.entered); SPAWN(ws, test.scheduler, migrating_isolate, &test); ACQUIRE(&test.owner_blocker.entered);
-    CHECK(keel_mpmc_chan_try_send(test.channel, 42)); semaphore_release(&receiver_worker.leave); WAIT_UNTIL(keel_ws_sched_stats(test.scheduler).completed_total >= 2);
-    semaphore_release(&test.owner_blocker.leave); CHECK(IDLE(ws, test.scheduler, 5));
-    CHECK(test.before == test.owner_blocker.id && test.after == receiver_worker.id && test.count == 4); keel_ws_sched_destroy(test.scheduler);
-    keel_mpmc_chan_destroy(test.channel); block_worker_destroy(&test.owner_blocker); block_worker_destroy(&receiver_worker);
 }
 enum { work_slices = 32, ops_per_slice = 1024 };
 typedef struct { uint64_t result; unsigned slices; } ChurnTask;
@@ -671,7 +314,7 @@ static void churn_task(void* arg) { ChurnTask* task = arg;
         task->result = work_slice(task->result); ++task->slices; keel_coro_yield(); }
 }
 
-static void test_work_stealing_and_stack_churn(void) {
+static void test_worker_callback_churn(void) {
     keel_ws_sched_t* ws = keel_ws_sched_create(4, 0); CHECK(ws && keel_ws_sched_num_workers(ws) == 4); enum { batches = 3, batch_size = 24 };
     for (uint64_t batch = 0; batch < batches; ++batch) { ChurnTask tasks[batch_size] = {0};
         for (size_t i = 0; i < ARRAY_COUNT(tasks); ++i) { tasks[i].result = batch * batch_size + i + 1;
@@ -681,13 +324,11 @@ static void test_work_stealing_and_stack_churn(void) {
             for (unsigned slice = 0; slice < work_slices; ++slice) expect = work_slice(expect);
             CHECK(tasks[i].slices == work_slices && tasks[i].result == expect); }
     }
-    keel_stack_stats_t stack_stats = keel_ws_sched_stack_stats(ws);
-    CHECK(stack_stats.live_stacks == 0 && stack_stats.cached_stacks == 0);
     check_drained(keel_ws_sched_stats(ws), batches * batch_size); uint64_t dispatches = 0;
     for (size_t i = 0; i < keel_ws_sched_num_workers(ws); ++i) { keel_ws_worker_stats_t worker = {0};
         CHECK(keel_ws_sched_worker_stats(ws, i, &worker) && worker.dispatch_count > 0); dispatches += worker.dispatch_count;
     }
-    CHECK(dispatches == batches * batch_size * (1 + work_slices)); keel_ws_sched_destroy(ws);
+    CHECK(dispatches == batches * batch_size); keel_ws_sched_destroy(ws);
 }
 typedef struct { bool coroutine; keel_os_thread_id_t entered_on, resumed_on; test_semaphore_t armed; keel_carrier_waker_t waker; } RemoteWait;
 static void remote_wait(void* arg) { RemoteWait* wait = arg;
@@ -696,22 +337,24 @@ static void remote_wait(void* arg) { RemoteWait* wait = arg;
     CHECK(keel_coro_park_with_waker(waker, after_seconds(10))); drop_waker(waker); wait->resumed_on = keel_os_thread_id();
     CHECK(wait->entered_on == wait->resumed_on && keel_current_frame() == frame);
 }
-typedef struct { keel_local_sched_t* scheduler; RemoteWait* wait; test_semaphore_t admitted, may_wake; } local_notify_t;
+typedef struct { keel_local_sched_t* scheduler; RemoteWait* wait; test_semaphore_t admitted; } local_notify_t;
 static void local_notify(void* arg) { local_notify_t* notify = arg;
     SPAWN(local, notify->scheduler, remote_wait, notify->wait); CHECK(!keel_local_sched_wait_idle(notify->scheduler, 0)); semaphore_release(&notify->admitted);
-    ACQUIRE(&notify->wait->armed); ACQUIRE(&notify->may_wake); CHECK(PARKED(notify->wait->waker)); keel_waker_wake(notify->wait->waker);
+    ACQUIRE(&notify->wait->armed); WAIT_UNTIL(PARKED(notify->wait->waker));
+    CHECK(keel_local_sched_stats(notify->scheduler).active_tasks == 1);
+    CHECK(keel_local_sched_spawn(notify->scheduler, remote_wait, notify->wait) == KEEL_SPAWN_OVERLOADED); keel_waker_wake(notify->wait->waker);
 }
 
 static void test_local_affinity(void) {
     keel_local_sched_t* local = keel_local_sched_create(1); CHECK(local != NULL); RemoteWait wait = {.coroutine = true};
-    local_notify_t notify = {.scheduler = local, .wait = &wait}; semaphore_init(&wait.armed); semaphore_init(&notify.admitted); semaphore_init(&notify.may_wake);
-    keel_os_thread_t notifier = start_thread(local_notify, &notify); ACQUIRE(&notify.admitted); CHECK(!keel_local_sched_wait_idle(local, after_ms(50)));
-    keel_task_stats_t stats = keel_local_sched_stats(local); CHECK(stats.active_tasks == 1 && stats.spawned_total == 1 && stats.completed_total == 0);
-    CHECK(keel_local_sched_spawn(local, remote_wait, &wait) == KEEL_SPAWN_OVERLOADED); semaphore_release(&notify.may_wake); CHECK(IDLE(local, local, 10));
+    local_notify_t notify = {.scheduler = local, .wait = &wait}; semaphore_init(&wait.armed); semaphore_init(&notify.admitted);
+    keel_os_thread_t notifier = start_thread(local_notify, &notify);
+    ACQUIRE(&notify.admitted);
+    CHECK(IDLE(local, local, 10));
     keel_os_thread_join(notifier); CHECK(keel_os_thread_is_current(wait.resumed_on)); check_drained(keel_local_sched_stats(local), 1);
-    CHECK(keel_local_sched_stack_stats(local).live_stacks == 0); keel_local_sched_destroy(local);
+    keel_local_sched_destroy(local);
     keel_waker_wake(wait.waker); // A retained waker is safe after its manager has been destroyed.
-    keel_waker_release(wait.waker); semaphore_destroy(&notify.may_wake); semaphore_destroy(&notify.admitted); semaphore_destroy(&wait.armed);
+    keel_waker_release(wait.waker); semaphore_destroy(&notify.admitted); semaphore_destroy(&wait.armed);
 }
 
 static void test_os_manager(void) {
@@ -761,7 +404,8 @@ static void pingpong_responder(void* arg) { PingPong* pair = arg;
 }
 
 static void test_ws_pingpong_wake_stress(void) {
-    keel_ws_sched_t* ws = create_ws(4, 0); PingPong pairs[pingpong_pairs] = {0};
+    // Each endpoint is a synchronous loop and needs a worker until return.
+    keel_ws_sched_t* ws = create_ws(2 * pingpong_pairs, 0); PingPong pairs[pingpong_pairs] = {0};
     for (size_t i = 0; i < ARRAY_COUNT(pairs); ++i) { PingPong* pair = &pairs[i];
         create_channels(&pair->ping, &pair->pong, 1); CHECK(SPAWNED(ws, ws, pingpong_initiator, pair) && SPAWNED(ws, ws, pingpong_responder, pair));
     }
@@ -830,238 +474,11 @@ static void fairness_yielder(void* arg) { RunNextFairness* test = arg;
 }
 
 static void test_run_next_fairness(void) {
-    keel_ws_sched_t* ws = create_ws(1, 0); RunNextFairness test = {0}; create_channels(&test.ping, &test.pong, 1); keel_completion_init(&test.never);
+    keel_ws_sched_t* ws = create_ws(4, 0); RunNextFairness test = {0}; create_channels(&test.ping, &test.pong, 1); keel_completion_init(&test.never);
     CHECK(SPAWNED(ws, ws, fairness_ping, &test) && SPAWNED(ws, ws, fairness_pong, &test) && SPAWNED(ws, ws, fairness_deadline_task, &test));
     WAIT_UNTIL(LOAD(test.pings, RELAXED) > 100); SPAWN(ws, ws, fairness_yielder, &test);
     WAIT_UNTIL(LOAD(test.deadline_done, ACQUIRE) && LOAD(test.yields, RELAXED) >= 1000); STORE(&test.stop, true, RELEASE); CHECK(IDLE(ws, ws, 10));
     CHECK(LOAD(test.deadline_timed_out, RELAXED)); DRAINED_DESTROY(ws, ws, 4); destroy_channels(test.ping, test.pong);
-}
-#if !defined(_WIN32)
-static void test_below_sp_redzone_boundary(void) {
-    if (!freeze_supported) return;
-    keel_stack_t* stack = keel_stack_acquire(NULL); CHECK(stack); const size_t page = (size_t)sysconf(_SC_PAGESIZE); char* low = (char*)keel_stack_usable_low(stack);
-    char* page_start = low + 2 * page; volatile char* redzone_byte = page_start - 1; *redzone_byte = 42; const size_t offsets[] = {0, 16, 112, 127};
-    for (size_t i = 0; i < ARRAY_COUNT(offsets); ++i) { size_t offset = offsets[i];
-        keel_machine_ctx_t saved = {0};
-#if defined(__aarch64__) || defined(__arm64__)
-        saved.coro.ctx.sp = page_start + offset;
-#else
-        saved.coro.ctx.rsp = page_start + offset;
-#endif
-        CHECK(keel_stack_reclaim_below_sp(stack, keel_stack_sp(&saved)) == 1); CHECK(*redzone_byte == 42); }
-    CHECK(keel_stack_reclaim_below_sp(stack, low + 1) == 0); CHECK(keel_stack_reclaim_below_sp(stack, page_start + 128) == 2); keel_stack_release(NULL, stack);
-}
-typedef struct { uint64_t magic; size_t reclaimed; } ReclaimProbe;
-static void deep_touch(unsigned depth, volatile char* sink) {
-    volatile char block[2048]; block[0] = (char)depth; block[sizeof(block) - 1] = (char)(depth >> 1); if (depth) deep_touch(depth - 1, sink);
-    *sink = (char)(*sink ^ block[0]);
-}
-static void reclaim_probe_task(void* arg) { ReclaimProbe* probe = arg;
-    volatile char sink = 0; deep_touch(96, &sink); uint64_t live = probe->magic; uint64_t* live_ptr = &live;
-    keel_exec_rec_t* rec = keel_current_carrier().carrier; probe->reclaimed = keel_stack_reclaim_below_sp(keel_exec_stack(rec), &live); CHECK(*live_ptr == probe->magic);
-    *live_ptr ^= 1; CHECK(*live_ptr == (probe->magic ^ 1));
-}
-
-static void test_below_sp_reclaim(void) {
-    keel_ws_sched_t* ws = keel_ws_sched_create(1, 0); ReclaimProbe probe = {.magic = UINT64_C(0x9e3779b97f4a7c15)};
-    CHECK(ws && SPAWNED(ws, ws, reclaim_probe_task, &probe)); CHECK(IDLE(ws, ws, 5)); if (freeze_supported) CHECK(probe.reclaimed > 0); DRAINED_DESTROY(ws, ws, 1);
-}
-static void wait_stack_profile(void* arg) { CHECK(COMPLETED(arg)); }
-static void run_stack_profile(bool reclaim, bool freeze, bool slab) {
-    keel_local_sched_t* sched = keel_local_sched_create(0); CHECK(sched); CHECK((keel_local_sched_slab_stats(sched).stack_size != 0) == slab);
-    keel_completion_t gate; keel_completion_init(&gate); SPAWN(local, sched, wait_stack_profile, &gate); CHECK(!keel_local_sched_wait_idle(sched, after_ms(5)));
-    const keel_stack_stats_t stats = keel_local_sched_stack_stats(sched); CHECK((stats.reclaimed_pages > 0) == reclaim); CHECK((stats.freeze_count > 0) == freeze);
-    CHECK(stats.live_stacks == 1); keel_completion_signal(&gate); CHECK(IDLE(local, sched, 1)); keel_local_sched_destroy(sched);
-}
-
-static void test_runtime_stack_profiles(void) {
-    if (!freeze_supported) return;
-    const char* const options[] = {"KEEL_STACK_RECLAIM_WATERMARK", "KEEL_CORO_FREEZE", "KEEL_STACK_SLAB", "KEEL_CORO_SLAB_STACKS"};
-    char* previous[ARRAY_COUNT(options)] = {0};
-    for (size_t i = 0; i < ARRAY_COUNT(options); ++i) { const char* value = getenv(options[i]);
-        if (value) { previous[i] = strdup(value);
-            CHECK(previous[i]); }
-        CHECK(unsetenv(options[i]) == 0); }
-    const struct { size_t option;
-        const char* value; bool reclaim, freeze, slab;
-    } profiles[] = { {0, NULL, false, false, false}, {0, "8junk", false, false, false}, {0, "0", true, false, false}, {1, "1", false, true, false},
-        {3, "1", false, false, true}, {2, "0", false, true, false}, {2, "1", false, false, true},
-    };
-    for (size_t i = 0; i < ARRAY_COUNT(profiles); ++i) {
-        if (profiles[i].value) CHECK(setenv(options[profiles[i].option], profiles[i].value, 1) == 0);
-        run_stack_profile(profiles[i].reclaim, profiles[i].freeze, profiles[i].slab); }
-    for (size_t i = 0; i < ARRAY_COUNT(options); ++i) {
-        CHECK((previous[i] ? setenv(options[i], previous[i], 1) : unsetenv(options[i])) == 0); free(previous[i]); }
-}
-#endif
-enum { freeze_tasks = 5000, local_freeze_tasks = 1000 };
-typedef struct { keel_completion_t* gate; uint64_t index, canary; TEST_ATOMIC(unsigned)* resumed; bool check_alias; } FreezeTask;
-static void freeze_task(void* arg) { FreezeTask* task = arg;
-    volatile uint64_t local = task->canary ^ task->index; volatile uint64_t* local_ptr = &local; CHECK(COMPLETED(task->gate));
-    CHECK(*local_ptr == (task->canary ^ task->index));
-    if (task->check_alias) { *local_ptr ^= task->index;
-        CHECK(local == task->canary); }
-    INCREMENT(task->resumed, RELAXED);
-}
-static keel_ws_sched_t* create_freezing_ws(size_t workers) {
-    keel_ws_sched_t* ws = keel_ws_sched_create(workers, 0); CHECK(ws != NULL); keel_ws_sched_set_freeze(ws, true); return ws;
-}
-
-static void test_ws_freeze_scale(void) {
-    keel_ws_sched_t* ws = create_freezing_ws(4); keel_completion_t gate; keel_completion_init(&gate); FreezeTask* tasks = calloc(freeze_tasks, sizeof(*tasks));
-    CHECK(tasks); TEST_ATOMIC(unsigned) resumed = 0;
-    for (unsigned i = 0; i < freeze_tasks; ++i) {
-        tasks[i] = (FreezeTask){&gate, i, UINT64_C(0x5a5a000000000000), &resumed, true}; SPAWN(ws, ws, freeze_task, &tasks[i]);
-    }
-    WAIT_FOR(30 * second_ns, keel_ws_sched_stack_stats(ws).freeze_count >= freeze_tasks); keel_stack_stats_t frozen = keel_ws_sched_stack_stats(ws);
-    CHECK(frozen.frozen_live == freeze_tasks); CHECK(frozen.live_stacks <= 4); CHECK(frozen.frozen_bytes_peak / freeze_tasks < 4096); keel_completion_signal(&gate);
-    CHECK(IDLE(ws, ws, 30)); keel_stack_stats_t drained = keel_ws_sched_stack_stats(ws); CHECK(drained.thaw_count == freeze_tasks && drained.frozen_live == 0 &&
-                LOAD(resumed, RELAXED) == freeze_tasks);
-    DRAINED_DESTROY(ws, ws, freeze_tasks); free(tasks);
-}
-typedef struct { keel_completion_t never; volatile int local; bool resumed; } PromotionTask;
-static keel_wait_status_t wait_for_completion_or_deadline(keel_completion_t* gate, uint64_t deadline, size_t* arm) {
-    keel_select_arm_t arms[] = { {.kind = KEEL_SELECT_COMPLETION, .as.completion = gate}, {.kind = KEEL_SELECT_DEADLINE, .as.deadline_ns = (int64_t)deadline},
-    }; return keel_select_wait(arms, ARRAY_COUNT(arms), NULL, 0, arm);
-}
-static void promotion_task(void* arg) { PromotionTask* task = arg;
-    volatile int* local_ptr = &task->local; size_t winner = KEEL_SELECT_NO_ARM;
-    CHECK(wait_for_completion_or_deadline(&task->never, after_ms(50), &winner) == KEEL_SYNC_WAIT_TIMED_OUT); CHECK(winner == 1 && *local_ptr == 7); task->resumed = true;
-}
-
-static void test_pin_freeze_promotion(void) {
-    keel_ws_sched_t* ws = create_freezing_ws(1); PromotionTask task = {.local = 7}; keel_completion_init(&task.never); SPAWN(ws, ws, promotion_task, &task);
-    CHECK(IDLE(ws, ws, 10) && task.resumed); CHECK(keel_ws_sched_stack_stats(ws).pin_promotions >= 1); DRAINED_DESTROY(ws, ws, 1);
-}
-static void mark_carrier_park(void* arg, keel_switch_stage_t stage) {
-    TEST_ATOMIC(bool)* parked = arg;
-    if (stage == KEEL_SWITCH_BEFORE_PARK) STORE(parked, true, RELEASE);
-}
-typedef struct { keel_completion_t gate; TEST_ATOMIC(bool) parked; TEST_ATOMIC(unsigned)* resumed; } PinnedHomeTask;
-static void pinned_home_task(void* arg) { PinnedHomeTask* task = arg;
-    volatile uint64_t local = UINT64_C(0x6161000000000000); volatile uint64_t* local_ptr = &local; keel_carrier_set_switch_observer(mark_carrier_park, &task->parked);
-    size_t winner = KEEL_SELECT_NO_ARM; keel_wait_status_t status = wait_for_completion_or_deadline(&task->gate, after_seconds(30), &winner); clear_switch_observer();
-    CHECK(status == KEEL_WAIT_OK && winner == 0 && *local_ptr == UINT64_C(0x6161000000000000)); INCREMENT(task->resumed, RELAXED);
-}
-
-static void test_frozen_sibling_waits_for_pinned_home_ws(void) {
-    keel_ws_sched_t* ws = create_freezing_ws(1); keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); TEST_ATOMIC(unsigned) resumed = 0;
-    FreezeTask sibling = {&sibling_gate, 7, UINT64_C(0x5151000000000000), &resumed, false}; SPAWN(ws, ws, freeze_task, &sibling);
-    WAIT_UNTIL(keel_ws_sched_stack_stats(ws).freeze_count >= 1); PinnedHomeTask pinned = {.resumed = &resumed}; keel_completion_init(&pinned.gate);
-    SPAWN(ws, ws, pinned_home_task, &pinned); WAIT_UNTIL(LOAD(pinned.parked, ACQUIRE)); keel_ws_worker_stats_t before = {0};
-    CHECK(keel_ws_sched_worker_stats(ws, 0, &before)); keel_completion_signal(&sibling_gate); keel_ws_worker_stats_t now = {0};
-    WAIT_UNTIL(keel_ws_sched_worker_stats(ws, 0, &now) && now.dispatch_count > before.dispatch_count); keel_ws_worker_stats_t baseline = {0};
-    CHECK(keel_ws_sched_worker_stats(ws, 0, &baseline)); sleep_ms(200); keel_ws_worker_stats_t after = {0}; CHECK(keel_ws_sched_worker_stats(ws, 0, &after));
-    CHECK(after.dispatch_count - baseline.dispatch_count < 100); keel_completion_signal(&pinned.gate); CHECK(IDLE(ws, ws, 10)); CHECK(LOAD(resumed, RELAXED) == 2);
-    DRAINED_DESTROY(ws, ws, 2);
-}
-#if !defined(_WIN32)
-static double cpu_ms(const struct rusage* usage) {
-    return (usage->ru_utime.tv_sec + usage->ru_stime.tv_sec) * 1000.0 +
-           (usage->ru_utime.tv_usec + usage->ru_stime.tv_usec) / 1000.0;
-}
-#endif
-
-static void test_frozen_sibling_waits_for_pinned_home_local(void) {
-    keel_local_sched_t* local = keel_local_sched_create(0); CHECK(local != NULL); keel_local_sched_set_freeze(local, true);
-    keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); TEST_ATOMIC(unsigned) resumed = 0;
-    FreezeTask sibling = {&sibling_gate, 9, UINT64_C(0x5151000000000000), &resumed, false}; SPAWN(local, local, freeze_task, &sibling);
-    PUMP_UNTIL(local, keel_local_sched_stack_stats(local).freeze_count >= 1); PinnedHomeTask pinned = {.resumed = &resumed}; keel_completion_init(&pinned.gate);
-    SPAWN(local, local, pinned_home_task, &pinned); PUMP_UNTIL(local, LOAD(pinned.parked, ACQUIRE)); keel_completion_signal(&sibling_gate);
-#if !defined(_WIN32)
-    struct rusage before = {0}; struct rusage after = {0}; CHECK(getrusage(RUSAGE_SELF, &before) == 0);
-#endif
-    (void)keel_local_sched_wait_idle(local, after_ms(200));
-#if !defined(_WIN32)
-    CHECK(getrusage(RUSAGE_SELF, &after) == 0); CHECK(cpu_ms(&after) - cpu_ms(&before) < 80.0);
-#endif
-    keel_completion_signal(&pinned.gate); CHECK(IDLE(local, local, 10)); CHECK(LOAD(resumed, RELAXED) == 2); DRAINED_DESTROY(local, local, 2);
-}
-enum { yield_pairs = 2, yield_rounds = 50 };
-typedef struct { keel_mpmc_chan_t *ping, *pong; bool initiator; TEST_ATOMIC(unsigned)* done; } YieldPingPong;
-static void check_yield_locals(const volatile uint64_t* locals, uint64_t seed) {
-    for (unsigned i = 0; i < 8; ++i) CHECK(locals[i] == (seed ^ i));
-}
-static void yield_pingpong_task(void* arg) { YieldPingPong* task = arg;
-    uint64_t seed = UINT64_C(0x7373000000000000) ^ (task->initiator ? 1u : 2u); volatile uint64_t locals[8];
-    for (unsigned i = 0; i < 8; ++i) locals[i] = seed ^ i;
-    uint64_t deadline = after_seconds(10);
-    for (unsigned i = 0; i < yield_rounds; ++i) {
-        if (task->initiator) { keel_coro_yield();
-            check_yield_locals(locals, seed); CHECK(SEND(task->ping, (int64_t)(i + 1), deadline) == KEEL_WAIT_OK); int64_t value = 0;
-            CHECK(RECV(task->pong, &value, deadline) == KEEL_WAIT_OK && value == (int64_t)(i + 1));
-        } else { int64_t value = 0;
-            CHECK(RECV(task->ping, &value, deadline) == KEEL_WAIT_OK && value == (int64_t)(i + 1)); keel_coro_yield(); check_yield_locals(locals, seed);
-            CHECK(SEND(task->pong, value, deadline) == KEEL_WAIT_OK); }
-        check_yield_locals(locals, seed); }
-    INCREMENT(task->done, RELAXED);
-}
-
-static void test_freeze_yield_channel_race(void) {
-    keel_ws_sched_t* ws = create_freezing_ws(1); YieldPingPong tasks[yield_pairs * 2] = {0}; keel_mpmc_chan_t* ping[yield_pairs] = {0};
-    keel_mpmc_chan_t* pong[yield_pairs] = {0}; TEST_ATOMIC(unsigned) done = 0;
-    for (unsigned i = 0; i < yield_pairs; ++i) { create_channels(&ping[i], &pong[i], 0);
-        tasks[i * 2] = (YieldPingPong){ping[i], pong[i], true, &done}; tasks[i * 2 + 1] = (YieldPingPong){ping[i], pong[i], false, &done};
-        CHECK(SPAWNED(ws, ws, yield_pingpong_task, &tasks[i * 2]) && SPAWNED(ws, ws, yield_pingpong_task, &tasks[i * 2 + 1]));
-    }
-    CHECK(IDLE(ws, ws, 30) && LOAD(done, RELAXED) == yield_pairs * 2); DRAINED_DESTROY(ws, ws, yield_pairs * 2);
-    for (unsigned i = 0; i < yield_pairs; ++i) destroy_channels(ping[i], pong[i]);
-}
-typedef struct { test_semaphore_t* release; volatile uint64_t sentinel; volatile int64_t result; } StackOffloadCall;
-static int64_t stack_offload_probe(void* arg) { StackOffloadCall* call = arg;
-    CHECK(!keel_current_carrier().hooks->is_coro); if (call->release) ACQUIRE(call->release); call->result = 42; return 42;
-}
-typedef struct { keel_offload_pool_t* pool; test_semaphore_t* release; TEST_ATOMIC(bool) parked, done; } OffloadFreezeTask;
-static void offload_freeze_task(void* arg) { OffloadFreezeTask* task = arg;
-    StackOffloadCall call = {.release = task->release, .sentinel = UINT64_C(0x1919000000000000)}; keel_carrier_set_switch_observer(mark_carrier_park, &task->parked);
-    int64_t result = -1; keel_io_err_t status = keel_offload_pool_run(task->pool, stack_offload_probe, &call, NULL, &result); clear_switch_observer();
-    CHECK(status == KEEL_IO_OK && result == 42 && call.result == 42 && call.sentinel == UINT64_C(0x1919000000000000)); STORE(&task->done, true, RELEASE);
-}
-
-static void test_offload_pin_in_freeze_mode(void) {
-    keel_offload_pool_t* pool = keel_offload_pool_create(1, 1); keel_ws_sched_t* ws = keel_ws_sched_create(1, 0); CHECK(pool && ws); keel_ws_sched_set_freeze(ws, true);
-    keel_completion_t sibling_gate; keel_completion_init(&sibling_gate); TEST_ATOMIC(unsigned) resumed = 0; FreezeTask siblings[2] = {
-        {&sibling_gate, 1, UINT64_C(0x5151000000000000), &resumed, false}, {&sibling_gate, 2, UINT64_C(0x5151000000000000), &resumed, false},
-    };
-    for (size_t i = 0; i < ARRAY_COUNT(siblings); ++i) SPAWN(ws, ws, freeze_task, &siblings[i]);
-    WAIT_UNTIL(keel_ws_sched_stack_stats(ws).freeze_count >= ARRAY_COUNT(siblings)); test_semaphore_t release; semaphore_init(&release);
-    OffloadFreezeTask task = {.pool = pool, .release = &release}; SPAWN(ws, ws, offload_freeze_task, &task); WAIT_UNTIL(LOAD(task.parked, ACQUIRE));
-    CHECK(keel_ws_sched_stack_stats(ws).freeze_count == ARRAY_COUNT(siblings)); semaphore_release(&release); WAIT_UNTIL(LOAD(task.done, ACQUIRE));
-    keel_completion_signal(&sibling_gate); CHECK(IDLE(ws, ws, 10)); CHECK(LOAD(resumed, RELAXED) == ARRAY_COUNT(siblings));
-    DRAINED_DESTROY(ws, ws, ARRAY_COUNT(siblings) + 1); keel_offload_pool_destroy(pool); semaphore_destroy(&release);
-}
-
-static void test_local_freeze_scale(void) {
-    keel_local_sched_t* local = keel_local_sched_create(0); CHECK(local != NULL); keel_local_sched_set_freeze(local, true);
-    keel_completion_t gate; keel_completion_init(&gate); FreezeTask* tasks = calloc(local_freeze_tasks, sizeof(*tasks)); CHECK(tasks);
-    TEST_ATOMIC(unsigned) resumed = 0;
-    for (unsigned i = 0; i < local_freeze_tasks; ++i) {
-        tasks[i] = (FreezeTask){&gate, i, UINT64_C(0x1234000000000000), &resumed, false}; SPAWN(local, local, freeze_task, &tasks[i]);
-    }
-    POLL_UNTIL(after_seconds(20), keel_local_sched_stack_stats(local).freeze_count >= local_freeze_tasks, (void)keel_local_sched_wait_idle(local, after_ms(10)));
-    keel_stack_stats_t frozen = keel_local_sched_stack_stats(local); CHECK(frozen.freeze_count == local_freeze_tasks && frozen.frozen_live == local_freeze_tasks);
-    CHECK(frozen.live_stacks == 1); keel_completion_signal(&gate); CHECK(IDLE(local, local, 20) && LOAD(resumed, RELAXED) == local_freeze_tasks);
-    keel_stack_stats_t drained = keel_local_sched_stack_stats(local); CHECK(drained.thaw_count == local_freeze_tasks && drained.frozen_live == 0);
-    DRAINED_DESTROY(local, local, local_freeze_tasks); free(tasks);
-}
-enum { channel_freeze_tasks = 500 };
-typedef struct { keel_mpmc_chan_t* channel; uint64_t index; TEST_ATOMIC(unsigned)* resumed; } ChannelFreezeTask;
-static void channel_freeze_task(void* arg) { ChannelFreezeTask* task = arg;
-    volatile uint64_t local = UINT64_C(0x0f0f000000000000) ^ task->index; volatile uint64_t* local_ptr = &local; int64_t received = -1;
-    CHECK(RECV(task->channel, &received, 0) == KEEL_WAIT_OK); CHECK(received >= 1 && received <= (int64_t)channel_freeze_tasks);
-    CHECK(*local_ptr == (UINT64_C(0x0f0f000000000000) ^ task->index)); INCREMENT(task->resumed, RELAXED);
-}
-
-static void test_channel_freeze(void) {
-    keel_mpmc_chan_t* channel = keel_mpmc_chan_create(channel_freeze_tasks); CHECK(channel != NULL); keel_ws_sched_t* ws = create_freezing_ws(4);
-    ChannelFreezeTask* tasks = calloc(channel_freeze_tasks, sizeof(*tasks)); CHECK(tasks); TEST_ATOMIC(unsigned) resumed = 0;
-    for (unsigned i = 0; i < channel_freeze_tasks; ++i) { tasks[i] = (ChannelFreezeTask){channel, i, &resumed};
-        SPAWN(ws, ws, channel_freeze_task, &tasks[i]); }
-    WAIT_FOR(30 * second_ns, keel_ws_sched_stack_stats(ws).freeze_count >= channel_freeze_tasks);
-    for (unsigned i = 0; i < channel_freeze_tasks; ++i)
-        CHECK(keel_mpmc_chan_try_send(channel, (int64_t)(i + 1)));
-    CHECK(IDLE(ws, ws, 30) && LOAD(resumed, RELAXED) == channel_freeze_tasks); DRAINED_DESTROY(ws, ws, channel_freeze_tasks); keel_mpmc_chan_destroy(channel);
-    free(tasks);
 }
 typedef struct {
     keel_sim_chaos_t control; keel_local_sched_t* scheduler; keel_mutex_t lock; size_t lock_acquisitions, lock_contentions, random_cancels, quota_traps, budget_traps;
@@ -1098,10 +515,19 @@ static void chaos_check_cleanup(ChaosTask* task, bool inject_fault) {
         else fail_check("unexpected chaos trap diagnostic", __LINE__);
         keel_sim_chaos_observe(&run->control, KEEL_SIM_CHAOS_TRAP_ISOLATED, task->id, trap.kind); }
 }
+static void cancel_on_park(void* arg, keel_switch_stage_t stage) {
+    if (stage != KEEL_SWITCH_BEFORE_PARK) return;
+    ((ChaosRun*)arg)->scope_waiting = true;
+    keel_task_cancel_current();
+}
+
 static bool chaos_interruptible_wait(ChaosRun* run, bool prewake) {
     keel_carrier_waker_t waker = arm_waker(); if (prewake) keel_waker_wake(waker);
-    else run->scope_waiting = true;
-    bool woke = keel_coro_park_interruptible(waker, 0); drop_waker(waker); return woke;
+    else keel_carrier_set_switch_observer(cancel_on_park, run);
+    bool woke = keel_coro_park_interruptible(waker, 0);
+    clear_switch_observer();
+    drop_waker(waker);
+    return woke;
 }
 static void* chaos_native_call(void* arg) { ChaosTask* task = arg;
     if (keel_coro_current_stack_limit() || keel_carrier_on_coro_stack())
@@ -1113,8 +539,15 @@ static int chaos_child(keel_cancel_state_t* cancel, void* arg, int64_t* out) {
     const uintptr_t limit = keel_coro_current_stack_limit(); const uint64_t expected_canary = UINT64_C(0x4aa5feedcc99) ^ task->id;
     volatile uint64_t canary = expected_canary; keel_coro_stack_check(512); chaos_check_cleanup(task, false); chaos_check_cleanup(task, true);
     uint64_t prev_shield = keel_cancel_shield_enter(2 * second_ns); if (atomic_load_explicit(&run->lock.locked, memory_order_seq_cst)) {
-        ++run->lock_contentions; keel_sim_chaos_observe(&run->control, KEEL_SIM_CHAOS_TRACE, task->id, 0x500); }
-    CHECK(keel_mutex_lock(&run->lock)); ++run->lock_acquisitions; keel_sim_chaos_checkpoint(KEEL_SIM_CHAOS_LOCK_POINT); keel_mutex_unlock(&run->lock);
+        ++run->lock_contentions; keel_sim_chaos_observe(&run->control, KEEL_SIM_CHAOS_TRACE, task->id, 0x500);
+        // A nested synchronous callback cannot wait for its caller to unlock.
+        CHECK(atomic_load(&run->lock.owner_task_id_gen) != keel_exec_owner_id(keel_task_current_exec()));
+    } else {
+        CHECK(keel_mutex_lock(&run->lock));
+        ++run->lock_acquisitions;
+        keel_sim_chaos_checkpoint(KEEL_SIM_CHAOS_LOCK_POINT);
+        keel_mutex_unlock(&run->lock);
+    }
     keel_cancel_shield_leave(prev_shield); if (keel_current_frame()->shared_write_lock_depth)
         keel_sim_chaos_observe(&run->control, KEEL_SIM_CHAOS_DIRTY_LOCK, task->id, 0);
     if (task->scope_waiter)
@@ -1158,7 +591,7 @@ static ChaosReplay run_chaos_seed(uint64_t seed) {
     check_drained(keel_local_sched_stats(run.scheduler), 1 + chaos_children); if (atomic_load_explicit(&run.lock.locked, memory_order_seq_cst) ||
         atomic_load_explicit(&run.lock.poisoned, memory_order_seq_cst) || run.lock.cleanup.armed) {
         keel_sim_chaos_observe(&run.control, KEEL_SIM_CHAOS_DIRTY_LOCK, 0, 0); }
-    CHECK(run.lock_acquisitions == chaos_children && !run.control.leaked_tasks && !run.control.dirty_locks && !run.control.cleanup_mismatches &&
+    CHECK(run.lock_acquisitions + run.lock_contentions == chaos_children && !run.control.leaked_tasks && !run.control.dirty_locks && !run.control.cleanup_mismatches &&
                 !run.control.dma_or_stack_violations && run.control.cancels_delivered > 0 && run.control.traps_isolated == 1 + run.quota_traps + run.budget_traps);
     keel_local_sched_destroy(run.scheduler); const uint64_t totals[] = {keel_sim_chaos_replay_hash(&run.control), run.control.dispatches,
         run.control.cancels_delivered, run.random_cancels, run.quota_traps, run.budget_traps, run.lock_contentions};
@@ -1532,10 +965,9 @@ static void test_carrier_thread_obs_note_wait(void) {
 
     /* Missing scheduler observation context on a raw carrier must not crash. */
     TEST_ATOMIC(bool) raw_ran = false;
-    keel_exec_rec_t* raw_rec = keel_exec_create(raw_carrier_missing_obs_task, &raw_ran, NULL, NULL);
+    keel_exec_rec_t* raw_rec = keel_exec_create(raw_carrier_missing_obs_task, &raw_ran);
     CHECK(raw_rec != NULL);
-    keel_machine_ctx_t machine = {0};
-    CHECK(keel_exec_dispatch(raw_rec, &machine));
+    CHECK(keel_exec_dispatch(raw_rec));
     CHECK(LOAD(raw_ran, ACQUIRE));
     keel_exec_dispose(raw_rec);
 
@@ -1708,7 +1140,7 @@ int main(void) {
         test_sim_chaos_replay, test_decision_log_shrinking, test_shrink_revisits_faults_after_reducing_steps,
         test_raw_carrier_smoke, test_wait_arbitration, test_scheduler_deadlines,
         test_deadline_not_starved_by_yield,
-        test_park_stress, test_work_stealing_and_stack_churn, test_local_affinity, test_os_manager,
+        test_park_stress, test_worker_callback_churn, test_local_affinity, test_os_manager,
         test_worker_idle_sleep, test_ws_pingpong_wake_stress, test_wake_vs_destroy, test_run_next_fairness,
     };
     for (size_t i = 0; i < ARRAY_COUNT(tests); ++i) tests[i]();

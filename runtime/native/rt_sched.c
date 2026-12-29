@@ -1533,8 +1533,16 @@ bool kova_sched_help_one(void) {
     if (depth >= 16) return false;
     ready_sched_t* sched = caller->sched;
     ws_worker_t* worker = sched->local_obs ? NULL : current_worker;
+    // Nesting a synchronous peer that waits for the caller would strand
+    // both callbacks. Let a spare worker take it. Pinned continuations
+    // are the exception because only this worker can run them.
     bool stolen = false;
-    ready_task_t* task = worker ? worker_take(worker, &stolen) : local_take(sched);
+    ready_task_t* task;
+    if (!worker) task = local_take(sched);
+    else if (sched->num_workers > 1 &&
+             admission_stats(&sched->admission).active_tasks <= sched->num_workers)
+        task = take_mail(worker, 1);
+    else task = worker_take(worker, &stolen);
     if (!task) {
         void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
         return peer && sched->local_step(peer) > 0;
