@@ -19,7 +19,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_UNREACHABLE,
     CbpirField, CbpirFuncDecl, CbpirInternPool, CbpirPod, cbpir_decode_to_pool,
 }
-import stage1.pir.coro_certificate.{EmittedPods, certify_batch}
+import stage1.pir.coro_certificate.{EmittedPods, certify_batch, check_emission, check_storage}
 import stage1.verify.proof_api.{CoroCertificateV1}
 import std.collections.{Vec}
 import stage1.pir.pir_coro_embed.{EmbedGraph}
@@ -32,7 +32,7 @@ import stage1.pir.pir_coro_frame.{
     coro_declare_extern, coro_declare_rt_fns, coro_inst_is_suspend_point_with_abi, coro_intern_abi_types,
     coro_intern_ptr_mut, coro_is_void_ty,
 }
-import stage1.pir.cleanup_coro_verify.{cleanup_verify_coro_frame, verify_frame_layout}
+import stage1.pir.cleanup_coro_verify.{verify_frame_layout}
 import stage1.pir.pir_coro_destroy.{coro_emit_sl_destroy}
 import stage1.pir.pir_coro_lower.{coro_emit_sl_resume}
 import stage1.storage.bytes.{DomainBytes}
@@ -393,12 +393,24 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
 }
 
 pub fn pir_coro_split_pool_with_abi_facts(pool: CbpirInternPool, mod_flags: u32) -> Result[(u32, CoroSplitAbiFacts), String] {
-    return split_pool(pool, mod_flags, false, None)
+    return split_pool(pool, mod_flags, None)
 }
 
 pub fn pir_coro_split_pool_with_cleanup_check(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool) -> Result[u32, String] {
-    let res = split_pool(pool, mod_flags, verify_cleanup, None)?
-    return Ok(res.0)
+    if !verify_cleanup { return pir_coro_split_pool(pool, mod_flags) }
+    let (flags, batch) = split_with_evidence(pool, mod_flags)?
+    defer batch.destroy()
+    let receipts = certify_batch(batch.entries)
+    for i in 0..batch.entries.len() {
+        if !receipts.as_slice()[i].verified_independent_cfg {
+            // Recover the precise diagnostic for an unsupported plan.
+            let e = batch.entries.index_get(i)
+            let _ = check_storage(e)?
+            check_emission(e)?
+            return Err("pir_coro: failed to bind certificate to emitted pods")
+        }
+    }
+    return Ok(flags)
 }
 
 fn plan_storage(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns, plan: PirCoroPlan,
@@ -442,7 +454,7 @@ impl CoroBatch {
 
 pub fn split_with_evidence(pool: CbpirInternPool, mod_flags: u32) -> Result[(u32, CoroBatch), String] {
     let batch = CoroBatch { entries: DomainVec[EmittedPods].new(), originals: DomainMap[u32, CbpirPod].new() }
-    let result = split_pool(pool, mod_flags, false, Some(batch)) catch |err| {
+    let result = split_pool(pool, mod_flags, Some(batch)) catch |err| {
         batch.destroy()
         return Err(err)
     }
@@ -457,7 +469,7 @@ pub fn pir_coro_split_certified(pool: CbpirInternPool, mod_flags: u32) -> Result
     return Ok((flags, certify_batch(batch.entries)))
 }
 
-fn split_pool(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool,
+fn split_pool(pool: CbpirInternPool, mod_flags: u32,
               evidence: Option[CoroBatch]) -> Result[(u32, CoroSplitAbiFacts), String] {
     if (mod_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0 {
         return Ok((mod_flags, CoroSplitAbiFacts {
@@ -552,6 +564,7 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool,
         }
         let fd = pool.funcs.index_get(fi)
         let mut plan = coro_build_plan_with_abi(pool, abi, cf_u32(fi), fd.pod_index, may_susp, abi_facts)?
+        plan.record_origins = match evidence { Some(_) => true, None => false }
         let mut retained = false
         defer { if !retained { plan.destroy() } }
         plan_storage(pool, abi, rt, plan, may_susp, sl_init_map)?
@@ -573,9 +586,6 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32, verify_cleanup: bool,
             batch.entries.push(EmittedPods { pool: pool, originals: batch.originals, plan: plan,
                 init: sl_init_fn, resume: sl_res, destroy: sl_destroy_map.index_get(fi) })
             retained = true
-        }
-        if verify_cleanup {
-            cleanup_verify_coro_frame(pool, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi))?
         }
         emit_sync_wrapper(pool, abi, rt, plan, sl_init_fn, fatal_trap_fn)?
     }
