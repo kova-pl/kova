@@ -94,6 +94,7 @@ def transition(s, op, t, place, mutant=None):
         (712, z.And(op == Op.RETURN_VIEW, z.Not(place.external), mutant != "escape_stack")),
         (912, z.And(suspend, s.exclusive > 0, mutant != "suspend_mut")),
         (912, z.And(suspend, s.shared > 0, z.Not(place.external), mutant != "suspend_short")),
+        (912, z.And(op == Op.SUSPEND, s.env == LOCAL, mutant != "suspend_local")),
         (945, z.And(one_of(op, Op.SPAWN, Op.MIGRATE), s.env == LOCAL, mutant != "drop_send")),
     ]
     diagnostic = z.IntVal(0)
@@ -126,7 +127,7 @@ def violation(s, op, t, place):
         z.And(op == Op.REPLACE, s.shared + s.exclusive != 0),
         z.And(one_of(op, Op.SUSPEND, Op.MIGRATE),
               z.Or(s.exclusive != 0, z.And(z.Not(place.external), s.shared != 0))),
-        z.And(one_of(op, Op.SPAWN, Op.MIGRATE), s.env == LOCAL),
+        z.And(one_of(op, Op.SUSPEND, Op.SPAWN, Op.MIGRATE), s.env == LOCAL),
     )
 
 

@@ -19,7 +19,7 @@ class OwnershipProofs(unittest.TestCase):
             "write_immutable": "E0203",
             "double_mut": "E0712", "mut_after_shared": "E0712",
             "escape_stack": "E0712", "suspend_mut": "E0912",
-            "suspend_short": "E0912", "drop_send": "E0945",
+            "suspend_short": "E0912", "suspend_local": "E0912", "drop_send": "E0945",
         }.items():
             with self.subTest(mutation=mutation):
                 witness = borrow.counterexample(mutation)
