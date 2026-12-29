@@ -22,3 +22,9 @@ class SyncTests(unittest.TestCase):
 
     def test_lazy_once_progress(self):
         verify(self, workload(Once(atomic=False)))
+
+    def test_quota(self):
+        from .quota import Quota
+        for limit in (2, 3):
+            with self.subTest(limit=limit):
+                verify(self, workload(Quota(limit)))
