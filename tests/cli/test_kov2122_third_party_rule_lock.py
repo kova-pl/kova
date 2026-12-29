@@ -198,6 +198,17 @@ class ThirdPartyRuleLock(Runner, unittest.TestCase):
         self.assertEqual([row["status"] for row in rows], [status], output)
         return target["diagnostics"]
 
+    def test_checker_arity(self) -> None:
+        for name, rule in (
+            ("zero", RULE.split("pub fn audit")[0] + "pub fn audit() -> void {}\n"),
+            ("two", RULE.replace("ctx: AnalysisCtx", "ctx: AnalysisCtx, extra: bool")),
+        ):
+            with self.subTest(name=name):
+                app, pin = self.workspace(name, rule=rule)
+                for policy, code in (("required", 1), ("advisory", 0)):
+                    self.configure(app, pin, policy=policy)
+                    self.check(app, "NOT_CHECKED", "exactly one AnalysisCtx", code=code)
+
     def test_identity_and_explicit_opt_in(self) -> None:
         first, first_pin = self.workspace("identity-a")
         second, second_pin = self.workspace("identity-b")
