@@ -1,0 +1,43 @@
+// A local reactor has one poll set. Only its creator runs callbacks.
+// Wake is the one remote operation, protected by the endpoint lifetime.
+package rt.io.reactor_local
+
+import rt.io.reactor_native.{shard_at, kova_core_os_thread_id, finish_driver}
+import rt.io.poll.{poll_storage, poll_batch}
+import rt.io.watch.{ReactorWait, nil, at, put, SHARD_DRIVING, SHARD_STOPPING,
+    wake_waiters, kova_pal_poll_signal}
+import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+
+@export("kova_reactor_local_signal")
+fn local_signal(reactor: usize) -> bool {
+    if reactor == 0 { return false }
+    // A sticky PAL event also covers publication just before poll starts.
+    return unsafe { kova_pal_poll_signal(at[i64](builtin.addr(shard_at(reactor, 0)))) }
+}
+
+@export("kova_reactor_local_turn")
+fn local_turn(reactor: usize, limit_ns: u64) -> bool {
+    if reactor == 0 { return false }
+    let shard = shard_at(reactor, 0)
+    let mut wakes = nil[ReactorWait]()
+    let mut storage = poll_storage()
+    unsafe {
+        if (*shard).owner != kova_core_os_thread_id() || (*shard).driving || (*shard).stopping {
+            return false
+        }
+        put[bool](builtin.addr(shard) + SHARD_DRIVING, true)
+        let gate = (*shard).gate
+        let batch = builtin.stack_addr(wakes)
+        keel_os_mutex_lock(gate)
+        let ok = poll_batch(shard, limit_ns, batch, builtin.stack_addr(storage))
+        if !ok { put[bool](builtin.addr(shard) + SHARD_STOPPING, true) }
+        keel_os_mutex_unlock(gate)
+        wake_waiters(*batch)
+        if !ok {
+            keel_os_mutex_lock(gate)
+            finish_driver(shard, batch)
+        }
+        put[bool](builtin.addr(shard) + SHARD_DRIVING, false)
+        return ok
+    }
+}

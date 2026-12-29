@@ -4,7 +4,7 @@ package rt.sync.io_poll
 import rt.mem.allocation.{realloc}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 import rt.io.watch.{put,
-    SHARD_CONTROL_PENDING, SHARD_POLLING, SHARD_POLL_CAPACITY,
+    SHARD_CANCELED, INFINITE, SHARD_CONTROL_PENDING, SHARD_POLLING, SHARD_POLL_CAPACITY,
     SHARD_POLL_EVENTS, SHARD_POLL_NATIVE, WATCH_EVENTS,
     WATCH_INSTALLED,
 
@@ -163,5 +163,21 @@ pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
             i += 1
         }
         return true
+    }
+}
+
+// Both drivers enter with the shard gate held. A pending cancellation or
+// expired timer forces a zero-timeout turn before callbacks are delivered.
+pub fn poll_batch(shard: *mut Shard, limit: u64, batch: *mut *mut ReactorWait,
+                  scratch: *mut PollStorage) -> bool {
+    unsafe {
+        *batch = (*shard).canceled
+        put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, nil[ReactorWait]())
+        let now = keel_monotonic_now_ns()
+        expire(shard, now, batch)
+        let first = (*shard).timers
+        let delay = if builtin.addr(first) != 0 { (*first).deadline - now } else { INFINITE }
+        let interval: u64 = if builtin.addr(*batch) != 0 { 0 } else if delay < limit { delay } else { limit }
+        return poll_turn(shard, interval, batch, scratch)
     }
 }
