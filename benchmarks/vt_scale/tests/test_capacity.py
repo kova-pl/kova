@@ -17,6 +17,31 @@ class CapacityTests(unittest.TestCase):
         self.assertTrue(core.generator_valid(clean, 1))
         self.assertFalse(core.generator_valid(clean, 0))
 
+    def test_schedule_materialized_before_clock_start(self):
+        from unittest.mock import patch
+        original = core.scheduled_arrivals
+        def slow(*args):
+            import time
+            time.sleep(.03)
+            return original(*args)
+        with patch.object(core, "scheduled_arrivals", side_effect=slow):
+            _, valid = core.run_open_loop(lambda: True, 1, 1, 1, 20_000_000)
+        self.assertTrue(valid)
+
+    def test_partial_thread_start_is_cleaned_up(self):
+        from unittest.mock import patch
+        original = core.threading.Thread.start
+        started = []
+        def start(thread):
+            if started:
+                raise RuntimeError("thread limit")
+            original(thread)
+            started.append(thread)
+        with patch.object(core.threading.Thread, "start", start):
+            with self.assertRaisesRegex(RuntimeError, "thread limit"):
+                core.run_open_loop(lambda: True, 1, 1, 2, 1)
+        self.assertFalse(started[0].is_alive())
+
     def test_open_loop_retains_rejections(self):
         import time
         results, valid = core.run_open_loop(lambda: (time.sleep(.02) or True), 1000, 10, 1, 100_000_000)

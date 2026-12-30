@@ -54,12 +54,16 @@ def run_open_loop(operation, rate, count, concurrency, max_lag_ns):
             finally:
                 pending.task_done()
 
-    threads = [threading.Thread(target=worker) for _ in range(concurrency)]
-    for thread in threads:
-        thread.start()
+    offsets = scheduled_arrivals(0, rate, count)
+    threads = []
     try:
-        schedule = scheduled_arrivals(time.monotonic_ns(), rate, count)
-        for i, scheduled in enumerate(schedule):
+        for _ in range(concurrency):
+            thread = threading.Thread(target=worker)
+            thread.start()
+            threads.append(thread)
+        start = time.monotonic_ns()
+        for i, offset in enumerate(offsets):
+            scheduled = start + offset
             delay = scheduled - time.monotonic_ns()
             if delay > 0:
                 time.sleep(delay / 1e9)
