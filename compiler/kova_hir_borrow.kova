@@ -10685,7 +10685,10 @@ fn check_scope_result(hir: TypedHir, bs: BorrowState, expr: ExprId, mark: i64) -
         let lid = owners.index_get(i)
         i += 1
         for j in mark..bs.active_locals.len() {
-            if bs.active_locals.index_get(j) == lid && !local_is_descriptor_only(hir, lid) {
+            // A read-only pattern aliases the scrutinee. Follow its
+            // backing links below instead of ending the scrutinee here.
+            if bs.active_locals.index_get(j) == lid && !bs.is_borrowed_pat(lid) &&
+               !local_is_descriptor_only(hir, lid) {
                 let loc = hir.locals.index_get(hir_i64(lid))
                 hir.diags.error("E0712", value.span, "borrowed view outlives local `" +
                     hir.pool.sym_text(loc.name_sym) + "`")
@@ -11358,8 +11361,13 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 if (vrow.flags & HIR_EFLAG_TLS_ADDR) != 0 {
                     hir.diags.error("E0981", st.span, "thread-local address cannot be returned from function")
                 }
+                let before = hir.diags.items.len()
                 bs = borrow_check_expr(hir, bs, val_e, true)
-                check_return_borrow_escape(hir, bs, val_e, st.span)
+                // A failed scope exit already diagnosed this escaping view.
+                if hir.diags.items.len() == before ||
+                   hir.diags.items.index_get(hir.diags.items.len() - 1).code != "E0712" {
+                    check_return_borrow_escape(hir, bs, val_e, st.span)
+                }
             }
             if !bs.diverged {
                 bs = unwind_jump(hir, bs, 0, 0, st.span, return_outcome(hir, val_e))
