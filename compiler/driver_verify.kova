@@ -10,7 +10,7 @@ package kova_stage1
 
 import driver_check.{driver_discover_sources, driver_sources_destroy}
 import driver_cli.{DRIVER_SUCCESS, DRIVER_USAGE, driver_unsigned, driver_write}
-import host_frontend_cache.{hfc_read_bytes}
+import host_frontend_cache.{hfc_read_bytes, hfc_file_digest_cached}
 import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
 import kinds.{TOK_AT, TOK_IDENT, TOK_STR}
 import kova_obs_core.{kova_obs_header}
@@ -82,6 +82,8 @@ import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.g2_scan.{verify_scan_g2}
 import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
+import stage1.verify.proof_api.{VerifiedFactTable}
+import stage1.verify.repro.{regression_test, matches_obligation, emit_repro}
 import stage1.verify.verify_driver.{
     VERIFY_EXIT_FAILED, VERIFY_EXIT_OK, VERIFY_EXIT_STALE, VERIFY_EXIT_USAGE,
     TargetReplayReport, VerifyOptions, VerifyReport, verify_finalize_report,
@@ -104,7 +106,7 @@ import stage1.verify.verify_obs_conflict.{
 import stage1.verify.semantic_closure.{SemanticGraph, semantic_external, semantic_field}
 import stage1.verify.semantic_hir.{proof_collect, proof_collect_file, proof_expression, proof_symbol}
 import std.crypto.{blake3_hex}
-import std.fmt.{fmt_i64, fmt_u64}
+import std.fmt.{fmt_i64}
 import std.mem.buffer.{buffer_slice}
 import std.process.{Cmd, env_get}
 import std.text.{byte_at, byte_len, byte_slice, contains, copy_string, ends_with, find_byte_offset, starts_with, trim}
@@ -128,6 +130,7 @@ pub fn driver_verify_usage() -> String {
         "  --solver <path>              Path to z3 binary (overrides Z3_BIN and PATH)\n") +
         ("  --timeout-ms <ms>            Per-VC solver timeout in milliseconds (default: 10000)\n" +
         "  --rlimit <n>                 Per-VC SMT solver resource limit (0 = unlimited)\n" +
+        "  --emit-repro <dir>           Shrink, compile and replay .kova regressions and write JSON evidence\n" +
         "  --replay-counterexamples     Compile and replay concrete counterexamples at runtime (flags model_divergence)\n" +
         "  --fn <name>                  Verify only the exact named function\n" +
         "  --filter <pattern>           Verify contract targets matching substring or `*` glob (0-match -> NO_GOALS)\n" +
@@ -792,7 +795,7 @@ fn verify_collect_upstream(db: QueryDb, pid: u32, graph: SemanticGraph,
 }
 
 fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
-                               opts: VerifyOptions, framework: bool, mut report: VerifyReport) -> VerifyReport {
+                               opts: VerifyOptions, framework: bool, mut facts: VerifiedFactTable, mut report: VerifyReport) -> VerifyReport {
     let norm = scan_normalize_path(target_file)
     let src = driver_tool_read(norm) catch err {
         report.exit_code = VERIFY_EXIT_USAGE
@@ -1096,19 +1099,24 @@ fn verify_compile_and_run_file(target_file: String, compiler_exe: String,
             return report
         }
     }
+    let ffi_policy = semantic_field(plan.trusted_pure_ffi_csv)
     // All proof parts are now independent of the query database.
     db.destroy()
     db_live = false
-    let selected = report.target_functions.len()
-    report = verify_run_hir(hir, contracts, loop_owners, graph, file_paths, opts, |path: String, text: String| -> Result[void, String] {
-        return driver_tool_write(path, text)
-    }, report)
-    if selected < report.target_functions.len() && report.error_message == "" {
+    let mut external = ""
+    if graph.nodes.len() > 0 {
         verify_external_inputs(norm, report) catch err {
             report.exit_code = VERIFY_EXIT_USAGE
             report.error_message = "cannot bind verification inputs for " + norm + ": " + err
+            return report
         }
+        external = semantic_field(report.dep_digests.index_get(report.dep_digests.len() - 1)) +
+            semantic_field(report.lock_digests.index_get(report.lock_digests.len() - 1))
     }
+    report = verify_run_hir(hir, contracts, loop_owners, graph, file_paths, streams, opts, mut facts, src,
+        qbuild_resolve_direct_triple(""), external + ffi_policy,
+        |path: String| -> String { return hfc_file_digest_cached(path, "") catch { "" } },
+        |path: String, text: String| -> Result[void, String] { return driver_tool_write(path, text) }, report)
     return report
 }
 
@@ -1118,87 +1126,6 @@ fn replay_is_scalar_type(ty: String) -> bool {
     return ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" ||
         ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" ||
         ty == "bool"
-}
-
-fn replay_parse_dec_u64(s: String) -> Option[u64] {
-    let n = byte_len(s)
-    if n == 0 { return None }
-    let max_u64: u64 = 18446744073709551615
-    let mut acc: u64 = 0
-    let mut i: i64 = 0
-    while i < n {
-        let c = byte_at(s, i)
-        if c < 48 || c > 57 { return None }
-        let ud: u64 = builtin.lossy_to[u64](c - 48)
-        if acc > (max_u64 - ud) / 10 { return None }
-        acc = acc * 10 + ud
-        i += 1
-    }
-    return Some(acc)
-}
-
-fn replay_format_literal(ty: String, raw_val: String) -> Option[String] {
-    let v = trim(raw_val)
-    if v == "" { return None }
-    if ty == "bool" {
-        if v == "true" || v == "false" { return Some(v) }
-        return None
-    }
-    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" || ty == "usize" {
-        let Some(uval) = replay_parse_dec_u64(v) else { return None }
-        if ty == "u8" && uval > 255 { return None }
-        if ty == "u16" && uval > 65535 { return None }
-        if ty == "u32" && uval > 4294967295 { return None }
-        return Some(fmt_u64(uval))
-    }
-    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize" {
-        let neg = byte_at(v, 0) == 45
-        let mag_str = if neg { byte_slice(v, 1, byte_len(v)) } else { v }
-        let Some(mag) = replay_parse_dec_u64(mag_str) else { return None }
-        if ty == "i8" {
-            if neg {
-                if mag > 128 { return None }
-                if mag == 128 { return Some("builtin.lossy_to[i8](-128)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 127 { return None }
-            return Some(fmt_u64(mag))
-        }
-        if ty == "i16" {
-            if neg {
-                if mag > 32768 { return None }
-                if mag == 32768 { return Some("builtin.lossy_to[i16](-32768)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 32767 { return None }
-            return Some(fmt_u64(mag))
-        }
-        if ty == "i32" {
-            if neg {
-                if mag > 2147483648 { return None }
-                if mag == 2147483648 { return Some("builtin.lossy_to[i32](-2147483648)") }
-                if mag == 0 { return Some("0") }
-                return Some("-" + fmt_u64(mag))
-            }
-            if mag > 2147483647 { return None }
-            return Some(fmt_u64(mag))
-        }
-        // i64 / isize
-        if neg {
-            if mag > 9223372036854775808 { return None }
-            if mag == 9223372036854775808 {
-                if ty == "isize" { return Some("builtin.lossy_to[isize](-9223372036854775807 - 1)") }
-                return Some("(-9223372036854775807 - 1)")
-            }
-            if mag == 0 { return Some("0") }
-            return Some("-" + fmt_u64(mag))
-        }
-        if mag > 9223372036854775807 { return None }
-        return Some(fmt_u64(mag))
-    }
-    return None
 }
 
 fn replay_is_ident_char(c: i64) -> bool {
@@ -1524,7 +1451,7 @@ fn verify_wave_a_joint_signoff_status(options: FinalWaveAOptions) -> i64 {
     return VERIFY_EXIT_FAILED
 }
 
-fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyReport) -> VerifyReport {
+fn verify_run_counterexample_replays(compiler_exe: String, repro_dir: String, mut report: VerifyReport) -> VerifyReport {
     let tmp_root = env_get("TMPDIR") ?? { env_get("TEMP") ?? { env_get("TMP") ?? { "/tmp" } } }
     let is_win = env_get("PATHEXT").is_some()
     let bin_name = if is_win { "replay_bin.exe" } else { "replay_bin" }
@@ -1586,100 +1513,30 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             }
             ci += 1
         }
-        // Validate all target inputs are scalar, present, and strictly valid concrete literals.
-        let mut can_replay = true
-        let mut skip_reason = ""
-        let arg_decls = DomainVec[String].with_capacity(tgt.inputs.len())
-        let arg_names = DomainVec[String].with_capacity(tgt.inputs.len())
-        let mut ini: i64 = 0
-        while ini < tgt.inputs.len() {
-            let inp = tgt.inputs.index_get(ini)
-            ini += 1
-            if !replay_is_scalar_type(inp.kova_type) {
-                can_replay = false
-                skip_reason = "parameter `" + inp.name + "` has non-scalar type `" + inp.kova_type + "`"
-                break
-            }
-            let mut found_val = ""
-            let mut found = false
-            ci = 0
-            while ci < r.counterexample.len() {
-                let b = r.counterexample.index_get(ci)
-                if b.name == inp.name && b.kind == "param" {
-                    found_val = b.value
-                    found = true
-                    break
-                }
-                ci += 1
-            }
-            if !found {
-                can_replay = false
-                skip_reason = "counterexample missing concrete value for parameter `" + inp.name + "`"
-                break
-            }
-            let Some(lit_expr) = replay_format_literal(inp.kova_type, found_val) else {
-                can_replay = false
-                skip_reason = "counterexample value for parameter `" + inp.name + "` is not a valid concrete `" + inp.kova_type + "` literal"
-                break
-            }
-            let vname = "__rp_" + fmt_i64(ini)
-            arg_decls.push("    let " + vname + ": " + inp.kova_type + " = " + lit_expr + "\n")
-            arg_names.push(vname)
-        }
-        if !can_replay {
-            arg_decls.destroy()
-            arg_names.destroy()
+        if !r.arguments_ready || r.replay_source == "" {
             r.replay = TargetReplayReport {
                 status: "skipped_unreplayable",
                 model_divergence: false,
                 smt_result: smt_res,
                 runtime_result: "",
                 runtime_exit_code: 0,
-                detail: skip_reason
+                detail: if r.arguments_ready { "source snapshot unavailable for this obligation" }
+                    else { "missing or invalid typed input, or collection exceeds replay bound" }
             }
             report.results.index_set(ri, r)
             ri += 1
             continue
         }
-        let sut_src_res = driver_tool_read(r.file)
-        if let Err(rerr) = sut_src_res {
-            arg_decls.destroy()
-            arg_names.destroy()
-            r.replay = TargetReplayReport {
-                status: "replay_error",
-                model_divergence: false,
-                smt_result: smt_res,
-                runtime_result: "",
-                runtime_exit_code: 0,
-                detail: "cannot read source file for replay: " + rerr
-            }
-            report.results.index_set(ri, r)
-            ri += 1
-            continue
-        }
-        let sut_raw = sut_src_res catch { "" }
         let sub_name = "kova_verify_replay_" + fmt_i64(stamp) + "_" + fmt_i64(ri)
         let replay_dir = host_path_join(tmp_root, sub_name)
         let _ = hps_create_directory(replay_dir)
         let sut_path = host_path_join(replay_dir, "replay_sut.kova")
         let harness_path = host_path_join(replay_dir, "replay_harness.kova")
         let bin_path = host_path_join(replay_dir, bin_name)
-        let (sut_rewritten_base, renamed_main, line_delta) = replay_rewrite_sut_source(sut_raw)
-        let mut invoke_body = ""
-        let mut ai: i64 = 0
-        while ai < arg_decls.len() {
-            invoke_body = invoke_body + arg_decls.index_get(ai)
-            ai += 1
-        }
-        let mut call_args = ""
-        ai = 0
-        while ai < arg_names.len() {
-            if ai > 0 { call_args = call_args + ", " }
-            call_args = call_args + arg_names.index_get(ai)
-            ai += 1
-        }
-        arg_decls.destroy()
-        arg_names.destroy()
+        let durable = repro_dir != ""
+        let (sut_rewritten_base, renamed_main, line_delta) = replay_rewrite_sut_source(r.replay_source)
+        let invoke_body = r.argument_decls
+        let call_args = r.call_args
         let call_fn = if r.fn_name == "main" && renamed_main { "__kova_replay_sut_main" } else { r.fn_name }
         let ret_is_scalar = replay_is_scalar_type(tgt.ret_type)
         // Expose a `pub` wrapper inside `replay_sut` so even private (non-`pub`) target functions can be replayed!
@@ -1717,9 +1574,11 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             "    println(\"__KOVA_REPLAY_OK__:\" + " + replay_format_ret_expr(tgt.ret_type, "__rp_res") + ")\n" +
             "    return 0\n}\n"
         }
-        let w1 = driver_tool_write(sut_path, sut_rewritten)
-        let w2 = driver_tool_write(harness_path, hsrc)
-        if w1.is_err() || w2.is_err() {
+        let test_source = if durable {
+            regression_test(sut_rewritten_base, r.repro_site, call_fn, invoke_body, call_args, tgt.ret_type == "void")
+        } else { hsrc }
+        if (!durable && driver_tool_write(sut_path, sut_rewritten).is_err()) ||
+            driver_tool_write(harness_path, test_source).is_err() {
             replay_cleanup_dir(tmp_root, sub_name)
             r.replay = TargetReplayReport {
                 status: "replay_error",
@@ -1767,6 +1626,7 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
             ri += 1
             continue
         }
+        if durable { r.regression_source = test_source }
         // Phase 2: Execute compiled replay binary directly.
         let mut run_ok = false
         let mut run_code: i64 = -1
@@ -1798,7 +1658,35 @@ fn verify_run_counterexample_replays(compiler_exe: String, mut report: VerifyRep
         }
         let combined = run_out + "\n" + run_err
         let marker_opt = replay_extract_marker_val(run_out)
-        if run_code == 0 {
+        if durable {
+            let mut ambiguous = false
+            if r.kind == "ensures" {
+                let mut other: i64 = 0
+                while other < report.results.len() {
+                    let candidate = report.results.index_get(other)
+                    if other != ri && candidate.kind == r.kind && candidate.fn_name == r.fn_name &&
+                        candidate.file == r.file && candidate.line == r.line && candidate.detail == r.detail {
+                        ambiguous = true
+                        break
+                    }
+                    other += 1
+                }
+            }
+            r.exact_replay = !ambiguous && matches_obligation(r.repro_site, r.kind, r.detail,
+                r.line + line_delta, run_code, run_out, run_err)
+            let diverged = run_code == 0 || contains(combined, "contract violation: @requires(")
+            r.replay = TargetReplayReport {
+                status: if r.exact_replay { "confirmed" } else if diverged { "model_divergence" } else { "symbolic_only" },
+                model_divergence: diverged, smt_result: smt_res, runtime_result: "", runtime_exit_code: run_code,
+                detail: if r.exact_replay { "reproduced the failing obligation" }
+                    else { "runtime did not confirm the exact failing obligation" } }
+            if r.exact_replay { report.replay_confirmed += 1 }
+            if diverged {
+                report.replay_diverged += 1
+                tgt.model_divergence = true
+                report.targets.index_set(tgt_idx, tgt)
+            }
+        } else if run_code == 0 {
             if let Some(rt_val) = marker_opt {
                 if r.kind == "safety" {
                     r.replay = TargetReplayReport {
@@ -2441,6 +2329,19 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
             opts.emit_only = true
             continue
         }
+        if arg == "--emit-repro" || starts_with(arg, "--emit-repro=") {
+            let dir = if arg == "--emit-repro" {
+                if i >= argv.len() || starts_with(argv.index_get(i), "-") {
+                    return driver_write("kova verify: missing --emit-repro directory\n", err, DRIVER_USAGE)
+                }
+                i += 1
+                argv.index_get(i - 1)
+            } else { byte_slice(arg, 13, arg.len()) }
+            if dir == "" { return driver_write("kova verify: missing --emit-repro directory\n", err, DRIVER_USAGE) }
+            opts.emit_repro_dir = dir
+            opts.replay_counterexamples = true
+            continue
+        }
         if arg == "--replay-counterexamples" {
             opts.replay_counterexamples = true
             continue
@@ -2821,6 +2722,17 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
 
     let mut report = VerifyReport.new()
     defer report.destroy()
+    report.compiler_digest = hfc_file_digest_cached(compiler_exe, "") catch { "" }
+    if !opts.emit_only && opts.check_receipt_path == "" && (env_get("KOVA_NO_CACHE") ?? "") != "1" &&
+        (env_get("KEEL_NO_CACHE") ?? "") != "1" {
+        let home = env_get("HOME") ?? ""
+        let base = env_get("KOVA_GLOBAL_CACHE_DIR") ?? (if home == "" { "" } else { host_path_join(home, ".cache/kova") })
+        let dir = env_get("KOVA_VERIFY_CACHE_DIR") ?? (if base == "" { "" } else { host_path_join(base, "verify-v1") })
+        if dir != "" && hps_create_directory(dir) {
+            if report.compiler_digest != "" { report.cache_root = dir }
+        }
+    }
+    let mut facts = VerifiedFactTable.new()
     let wave_a_obligations = DomainVec[G2Obligation].with_capacity(16)
     defer wave_a_obligations.destroy()
     let mut wi: i64 = 0
@@ -2840,7 +2752,7 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     while si < sources.files.len() {
         let fpath = sources.files.index_get(si)
         si += 1
-        report = verify_compile_and_run_file(fpath, compiler_exe, opts, framework_gate || framework_path != "", report)
+        report = verify_compile_and_run_file(fpath, compiler_exe, opts, framework_gate || framework_path != "", mut facts, report)
         if report.error_message != "" { break }
     }
 
@@ -2850,7 +2762,24 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
     }
 
     if opts.replay_counterexamples && report.error_message == "" && report.goals_failed > 0 {
-        report = verify_run_counterexample_replays(compiler_exe, report)
+        if opts.emit_repro_dir != "" && !hps_create_directory(opts.emit_repro_dir) {
+            return driver_write("kova verify: cannot create --emit-repro directory\n", err, DRIVER_USAGE)
+        }
+        report = verify_run_counterexample_replays(compiler_exe, opts.emit_repro_dir, report)
+        if opts.emit_repro_dir != "" {
+            for i in 0..report.results.len() {
+                let mut result = report.results.index_get(i)
+                if result.repro_site.id == "" { continue }
+                let reason = if result.replay.status == "replay_error" { "compilation or replay unavailable" }
+                    else { result.replay.detail }
+                result.repro = emit_repro(opts.emit_repro_dir, result.repro_site, result.regression_source,
+                    result.exact_replay, result.fn_name, result.goal_name, result.kind, result.line, result.col,
+                    result.counterexample, reason) catch msg {
+                    return driver_write("kova verify: " + msg + "\n", err, DRIVER_USAGE)
+                }
+                report.results.index_set(i, result)
+            }
+        }
     }
     if framework_path != "" {
         let raw = driver_tool_read(framework_path) catch {
@@ -2898,7 +2827,7 @@ pub fn driver_verify_cli(argv: DomainVec[String], compiler_exe: String,
         }
     }
 
-    if opts.emit_facts_path != "" && report.error_message == "" {
+    if opts.emit_facts_path != "" && report.error_message == "" && !report.is_stale {
         let parent = host_path_dirname(opts.emit_facts_path)
         if parent != "" && parent != "." {
             let _ = hps_create_directory(parent)

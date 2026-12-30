@@ -4,7 +4,7 @@ package stage1.verify.semantic_hir
 
 import stage1.kova_hir_model.{
     TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT,
-    HIR_EXPR_STR, HIR_EXPR_GLOBAL, HIR_EXPR_LOCAL, HIR_PAT_BIND, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
+    HIR_EXPR_BINARY, HIR_EXPR_INT, HIR_EXPR_INDEX, HIR_EXPR_STR, HIR_EXPR_GLOBAL, HIR_EXPR_LOCAL, HIR_PAT_BIND, HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EXPR_FN_REF, HIR_EFLAG_BUILTIN,
 }
 import stage1.kova_hir_pool.{HIR_NONE, hir_fmt_u32, hir_i64, hir_u32,
     HIR_TY_ARRAY, HIR_TY_OPT, HIR_TY_RES, HIR_TY_REF, HIR_TY_SLICE, HIR_TY_SLICE_MUT,
@@ -15,7 +15,9 @@ import stage1.kinds.{TOK_STR}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream, lex_syntax_source}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
-import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT}
+import std.text.{contains}
+import stage1.verify.smt_emit.{smt_type_from_hir}
+import stage1.verify.hir_to_smt.{VerifyVcGoal, HIR_CONTRACT_LOOP_INVARIANT}
 import stage1.verify.semantic_closure.{SemanticGraph, semantic_field}
 import std.fmt.{Buf, fmt_i64}
 
@@ -317,4 +319,51 @@ pub fn proof_collect(graph: SemanticGraph, hir: TypedHir, contracts: DomainVec[H
         }
     }
     return slices
+}
+
+// Expensive terms can occur in the path assumptions, not just the goal.
+// Show candidate source expressions, never claim to have a solver profile.
+pub fn theory_diagnostic(hir: TypedHir, f: HirFunc, streams: DomainVec[SyntaxTokenStream],
+                         goal: VerifyVcGoal) -> String {
+    let smt = goal.semantic_smt
+    let mul = contains(smt, "(bvmul ")
+    let div = contains(smt, "(bvsdiv ") || contains(smt, "(bvudiv ") ||
+        contains(smt, "(bvsrem ") || contains(smt, "(bvurem ") || contains(goal.goal_name, "by_zero")
+    let arrays = contains(smt, "(select ") || contains(smt, "(store ")
+    let quant = contains(smt, "(forall ") || contains(smt, "(exists ")
+    let file = builtin.to[i64](f.span.file_id)
+    if file >= streams.len() || (!mul && !div && !arrays && !quant) { return "" }
+    let stream = streams.index_get(file)
+    let mut out = Buf.new()
+    defer out.drop()
+    if quant { out.append(" quantified VC") }
+    if arrays { out.append(" array access") }
+    for e in hir.exprs {
+        let span = e.span
+        if span.file_id != f.span.file_id || span.tok_start < f.span.tok_start ||
+           span.tok_end > f.span.tok_end || hir_i64(span.tok_end) > stream.len() { continue }
+        let mut label = ""
+        let mut tid = e.type_id
+        if e.kind == HIR_EXPR_BINARY && hir_i64(e.data2) < hir.exprs.len() && hir_i64(e.data1) < hir.exprs.len() {
+            let left = hir.exprs.index_get(hir_i64(e.data1))
+            let right = hir.exprs.index_get(hir_i64(e.data2))
+            if right.kind == HIR_EXPR_INT { continue }
+            if mul && e.data0 == 42 && left.kind != HIR_EXPR_INT { label = "symbolic multiplication" }
+            if div && (e.data0 == 47 || e.data0 == 37) { label = "symbolic divisor" }
+        } else if arrays && e.kind == HIR_EXPR_INDEX {
+            label = "array index"
+            if hir_i64(e.data1) < hir.exprs.len() { tid = hir.exprs.index_get(hir_i64(e.data1)).type_id }
+        }
+        if label == "" { continue }
+        let ty = smt_type_from_hir(hir, tid)
+        out.append(f" {label} ({ty.bits}-bit) at {stream.file}:{span.line}:{span.col} `")
+        for i in hir_i64(span.tok_start)..hir_i64(span.tok_end) {
+            if i > hir_i64(span.tok_start) { out.append(" ") }
+            out.append(stream.texts.index_get(i))
+        }
+        out.append("`")
+    }
+    let detail = out.finish()
+    if detail == "" { return "" }
+    return ". Possible cost:" + detail + ". Strengthen operand bounds or split the obligation."
 }

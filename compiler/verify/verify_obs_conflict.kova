@@ -31,7 +31,7 @@ package stage1.verify.verify_obs_conflict
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.verify_receipt.{
-    FrameworkEvidence,
+    projected_fact_digest, FrameworkEvidence,
     VERIFY_RECEIPT_SCHEMA,
     receipt_sort_dedup,
     verify_compute_master_invalidation,
@@ -41,6 +41,7 @@ import stage1.verify.verify_receipt.{
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.text.{byte_slice}
 
 pub const VERIFY_CONFLICT_LEDGER_SCHEMA: String = "kova.verify.conflict.ledger.v1"
 pub const VERIFY_CONFLICT_REPORT_SCHEMA: String = "kova.verify.conflict.v1"
@@ -99,6 +100,11 @@ impl KobsHeaderSummary {
 // ── Core Domain Structures ────────────────────────────────────────────────────
 
 pub struct EmbeddedPcoFact {
+    pub site_key: String = "",
+    pub vc_key: String = "",
+    pub target_id: String = "",
+    pub bit_width: i64 = 0,
+    pub signedness: bool = false,
     pub fact: String,
     pub vc_goal: String,
     pub file: String,
@@ -808,7 +814,7 @@ fn conflict_fact_is_mode_a_proved(f: ProofFactRecord) -> bool {
     if ev != "proof" { return false }
     if f.status != "active" || !f.strong_guarantee_allowed { return false }
     if f.trusted_premise_count > 0 || f.builtin_assume_count > 0 { return false }
-    if f.proof_mode == "bounded" || f.proof_mode == "mode_b" { return false }
+    if f.proof_mode != "exact" && f.proof_mode != "inductive" { return false }
     return true
 }
 
@@ -918,18 +924,17 @@ fn ledger_find_fact_index(ledger: ConflictLedger, fact_id: String) -> i64 {
 
 fn ledger_find_fact_by_fn_goal(ledger: ConflictLedger, fn_name: String, goal_name: String) -> i64 {
     if fn_name == "" { return -1 }
-    let mut first_fn_match: i64 = -1
+    let mut match_index: i64 = -1
     let mut i: i64 = 0
     while i < ledger.facts.len() {
         let f = ledger.facts.index_get(i)
-        if f.fn_name == fn_name {
-            if goal_name != "" && f.goal_name == goal_name { return i }
-            if first_fn_match < 0 { first_fn_match = i }
+        if f.fn_name == fn_name && (goal_name == "" || f.goal_name == goal_name) {
+            if match_index >= 0 { return -2 }
+            match_index = i
         }
         i += 1
     }
-    if goal_name == "" { return first_fn_match }
-    return -1
+    return match_index
 }
 
 fn ledger_normalize_dependencies(ledger: ConflictLedger) -> void {
@@ -1131,6 +1136,11 @@ fn parse_embedded_pco_fact(cursor: JsonCursor) -> Result[EmbeddedPcoFact, String
         else if k == "file" { item.file = read_opt_string(cursor, "pco_fact.file")? }
         else if k == "line" { item.line = cursor.read_i64() catch err { return Err("pco_fact.line: " + conflict_json_err_str(err)) } }
         else if k == "col" { item.col = cursor.read_i64() catch err { return Err("pco_fact.col: " + conflict_json_err_str(err)) } }
+        else if k == "site_key" { item.site_key = read_opt_string(cursor, "pco_fact.site_key")? }
+        else if k == "vc_key" { item.vc_key = read_opt_string(cursor, "pco_fact.vc_key")? }
+        else if k == "target_id" { item.target_id = read_opt_string(cursor, "pco_fact.target_id")? }
+        else if k == "bit_width" { item.bit_width = cursor.read_i64() catch { return Err("bad bit width") } }
+        else if k == "signed" { item.signedness = cursor.read_bool() catch { return Err("bad signedness") } }
         else if k == "expr_fingerprint" { item.expr_fingerprint = read_opt_string(cursor, "pco_fact.expr_fingerprint")? }
         else { cursor.skip_value() catch err { return Err("pco_fact." + k + ": " + conflict_json_err_str(err)) } }
     }
@@ -1409,8 +1419,8 @@ pub fn conflict_seed_from_verify_artifacts(
     platform: String,
 ) -> Result[ConflictLedger, String] {
     let ledger = ConflictLedger.new()
-    let mut rec_verdict = "PROVED"
-    let mut rec_status = "proved"
+    let mut rec_verdict = "UNKNOWN"
+    let mut rec_status = "unknown"
     let mut rec_digest = ""
     let mut rec_inv = ""
     let mut rec_tp: i64 = 0
@@ -1437,6 +1447,18 @@ pub fn conflict_seed_from_verify_artifacts(
             ledger.destroy()
             return Err("--receipt failed receipt_digest / invalidation_digest integrity verification")
         }
+        if facts_json != "" {
+            let parsed_receipt = verify_parse_receipt_json(r.raw_receipt_json) catch {
+                ledger.destroy()
+                return Err("cannot bind --facts to a verification receipt")
+            }
+            defer parsed_receipt.destroy()
+            if parsed_receipt.verified_fact_digest == "" ||
+                parsed_receipt.verified_fact_digest != projected_fact_digest(facts_json) {
+                ledger.destroy()
+                return Err("--facts do not match verified_fact_digest in --receipt")
+            }
+        }
         rec_verdict = conflict_canonical_verdict(r.verdict)
         rec_status = conflict_verdict_slug(rec_verdict)
         rec_digest = r.receipt_digest
@@ -1445,7 +1467,7 @@ pub fn conflict_seed_from_verify_artifacts(
         rec_ba = r.builtin_assume_count
         let mut fi: i64 = 0
         while fi < r.target_functions.len() {
-            str_vec_push_unique(rec_target_fns, r.target_functions.index_get(fi))
+            rec_target_fns.push(r.target_functions.index_get(fi))
             fi += 1
         }
     }
@@ -1463,6 +1485,7 @@ pub fn conflict_seed_from_verify_artifacts(
                 while (cursor.next_array_elem() catch err { ledger.destroy(); return Err("facts.functions elem: " + conflict_json_err_str(err)) }) {
                     cursor.expect_object_start() catch err { ledger.destroy(); return Err("facts.function obj: " + conflict_json_err_str(err)) }
                     let mut fn_name = ""
+                    let mut identity = ""
                     let mut file = ""
                     let mut fp = ""
                     let mut pmode = "exact"
@@ -1470,6 +1493,7 @@ pub fn conflict_seed_from_verify_artifacts(
                     let items = DomainVec[EmbeddedPcoFact].with_capacity(4)
                     while let Some(fk) = (cursor.next_object_key() catch err { items.destroy(); ledger.destroy(); return Err("facts.fn key: " + conflict_json_err_str(err)) }) {
                         if fk == "function" { fn_name = read_opt_string(cursor, "fn.function") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
+                        else if fk == "function_identity" { identity = read_opt_string(cursor, "fn.function_identity") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
                         else if fk == "file" { file = read_opt_string(cursor, "fn.file") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
                         else if fk == "fn_hir_fingerprint" { fp = read_opt_string(cursor, "fn.fn_hir_fingerprint") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
                         else if fk == "proof_mode" { pmode = read_opt_string(cursor, "fn.proof_mode") catch err { items.destroy(); ledger.destroy(); return Err(err) } }
@@ -1484,8 +1508,14 @@ pub fn conflict_seed_from_verify_artifacts(
                             cursor.skip_value() catch err { items.destroy(); ledger.destroy(); return Err("fn." + fk + ": " + conflict_json_err_str(err)) }
                         }
                     }
+                    for existing in ledger.facts {
+                        if existing.fn_name == fn_name && (identity == "" || existing.fact_id == "fn:" + fn_name) {
+                            items.destroy(); ledger.destroy()
+                            return Err("ambiguous legacy function identity `" + fn_name + "`")
+                        }
+                    }
                     let mut f = ProofFactRecord.empty()
-                    f.fact_id = "fn:" + fn_name
+                    f.fact_id = "fn:" + (if identity == "" { fn_name } else { identity })
                     f.proposition = fn_name + " Mode-A proved safety facts"
                     f.fn_name = fn_name
                     f.goal_name = if items.len() > 0 { items.index_get(0).vc_goal } else { "all_goals" }
@@ -1520,6 +1550,8 @@ pub fn conflict_seed_from_verify_artifacts(
                         ledger.facts.push(f)
                     } else {
                         f.destroy()
+                        ledger.destroy()
+                        return Err("duplicate function identity `" + identity + "`")
                     }
                 }
             } else {
@@ -1539,7 +1571,17 @@ pub fn conflict_seed_from_verify_artifacts(
         let fn_name = rec_target_fns.index_get(ti)
         ti += 1
         let fid = "fn:" + fn_name
-        if ledger_find_fact_index(ledger, fid) >= 0 { continue }
+        let mut covered: i64 = 0
+        let mut occurrences: i64 = 0
+        for existing in ledger.facts {
+            if existing.fn_name == fn_name { covered += 1 }
+        }
+        for target in rec_target_fns { if target == fn_name { occurrences += 1 } }
+        if occurrences > 1 && covered < occurrences {
+            ledger.destroy()
+            return Err("ambiguous legacy receipt function identity `" + fn_name + "`")
+        }
+        if covered > 0 { continue }
         let mut f = ProofFactRecord.empty()
         f.fact_id = fid
         f.proposition = fn_name + " verified contracts"
@@ -2160,15 +2202,16 @@ pub fn conflict_apply_observation(
     }
 
     let mut fidx = if obs.fact_id != "" { ledger_find_fact_index(ledger, obs.fact_id) } else { -1 }
-    if fidx < 0 && obs.fn_name != "" {
+    if fidx < 0 && obs.fact_id == "" && obs.fn_name != "" {
         fidx = ledger_find_fact_by_fn_goal(ledger, obs.fn_name, obs.goal_name)
     }
     if fidx < 0 {
         dec.fact_id = if obs.fact_id != "" { obs.fact_id } else { obs.fn_name }
         dec.classification = "unknown_fact"
         dec.conflict_bucket = "unknown_fact"
-        dec.sub_reason = "fact_not_found_in_ledger"
-        dec.detail = "OBS observation references fact `" + dec.fact_id + "` which is not present in the verification ledger"
+        dec.sub_reason = if fidx == -2 { "ambiguous_function_identity" } else { "fact_not_found_in_ledger" }
+        dec.detail = if fidx == -2 { "OBS function identity is ambiguous; supply a canonical fact_id" }
+            else { "OBS observation references fact `" + dec.fact_id + "` which is not present in the verification ledger" }
         dec.obs_build_id = obs.build_id
         dec.obs_build_generation = obs.build_generation
         record_unaffected_active(ledger, dec.unaffected_active_facts)
@@ -2608,7 +2651,7 @@ pub fn conflict_apply_observation(
 
 // ── Strict Fail-Closed Quarantine Recovery Gate ───────────────────────────────
 
-fn recovery_matches_fact(rec: RecoveryReceiptInput, fact: ProofFactRecord) -> bool {
+fn recovery_matches_fact(ledger: ConflictLedger, rec: RecoveryReceiptInput, fact: ProofFactRecord) -> bool {
     if rec.target_fact_ids.len() == 0 && rec.target_functions.len() == 0 {
         return false
     }
@@ -2622,6 +2665,7 @@ fn recovery_matches_fact(rec: RecoveryReceiptInput, fact: ProofFactRecord) -> bo
     if rec.target_fact_ids.len() > 0 {
         return str_vec_contains(rec.target_fact_ids, fact.fact_id)
     }
+    if ledger_find_fact_by_fn_goal(ledger, fact.fn_name, "") == -2 { return false }
     return true
 }
 
@@ -2779,7 +2823,7 @@ pub fn conflict_apply_recoveries(
         let mut fi: i64 = 0
         while fi < ledger.facts.len() {
             let f = ledger.facts.index_get(fi)
-            if recovery_matches_fact(rec, f) {
+            if recovery_matches_fact(ledger, rec, f) {
                 targets.push(fi)
             }
             fi += 1
@@ -3141,6 +3185,13 @@ fn write_fact_object(mut jb: JsonBuilder, f: ProofFactRecord) -> void {
         jb.field_str("file", pf.file)
         jb.field_i64("line", pf.line)
         jb.field_i64("col", pf.col)
+        if pf.site_key != "" {
+            jb.field_str("site_key", pf.site_key)
+            jb.field_str("vc_key", pf.vc_key)
+            jb.field_str("target_id", pf.target_id)
+            jb.field_i64("bit_width", pf.bit_width)
+            jb.field_bool("signed", pf.signedness)
+        }
         jb.field_str("expr_fingerprint", pf.expr_fingerprint)
         jb.end_object()
     }
@@ -3251,6 +3302,9 @@ pub fn conflict_format_effective_facts_json(ledger: ConflictLedger) -> String {
         if f.fn_name == "" || f.pco_facts.len() == 0 { continue }
         jb.begin_object()
         jb.field_str("function", f.fn_name)
+        if f.fact_id != "fn:" + f.fn_name {
+            jb.field_str("function_identity", byte_slice(f.fact_id, 3, f.fact_id.len()))
+        }
         jb.field_str("file", f.file)
         jb.field_str("fn_hir_fingerprint", f.fn_hir_fingerprint)
         jb.field_str("proof_mode", f.proof_mode)
@@ -3266,6 +3320,13 @@ pub fn conflict_format_effective_facts_json(ledger: ConflictLedger) -> String {
             jb.field_str("file", pf.file)
             jb.field_i64("line", pf.line)
             jb.field_i64("col", pf.col)
+            if pf.site_key != "" {
+                jb.field_str("site_key", pf.site_key)
+                jb.field_str("vc_key", pf.vc_key)
+                jb.field_str("target_id", pf.target_id)
+                jb.field_i64("bit_width", pf.bit_width)
+                jb.field_bool("signed", pf.signedness)
+            }
             jb.field_str("expr_fingerprint", pf.expr_fingerprint)
             jb.end_object()
         }
