@@ -1,3 +1,4 @@
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test tests/wave052/f3/test_stdlib_ffi.kova && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 //! Affine byte storage and checked UTF-8 snapshots.
 package std.bytes
 
@@ -166,6 +167,35 @@ impl Bytes {
             unsafe { out.publish_len(size) }
         }
         return out
+    }
+
+    /// Internal trusted raw-pointer boundary. Copy `len` raw bytes into an
+    /// independent owned `Bytes`. The caller MUST guarantee that
+    /// `[ptr, ptr + len)` is live, initialized, and readable for the requested
+    /// extent; raw pointer readability cannot be checked here. Null is accepted
+    /// only for an empty copy. Negative lengths, null pointers with non-zero
+    /// length, lengths above the Bytes capacity limit, and pointer-range
+    /// overflow trap. Safe code should use `from_slice`.
+    @internal
+    pub fn copy_from_raw(ptr: *const u8, len: i64) -> Bytes {
+        if len < 0 {
+            assert_msg(false, "negative raw byte length")
+            return Bytes.new()
+        }
+        if len == 0 {
+            return Bytes.new()
+        }
+        let address = builtin.addr(ptr)
+        assert_msg(address != 0, "null raw byte pointer with non-zero length")
+        assert_msg(len <= buffer_limit(1, 8) - BYTES_PREFIX, "raw byte length exceeds Bytes capacity")
+        let Some(length) = builtin.try_to[usize](len) else {
+            assert_msg(false, "raw byte length overflows usize")
+            return Bytes.new()
+        }
+        assert_msg(address.checked_add(length).is_some(), "raw byte pointer range overflows")
+        let source_address = unsafe { builtin.lossy_to[i64](address) }
+        let [..source] = unsafe { buffer_slice[u8](source_address, len) }
+        return Bytes.from_slice(source)
     }
 
     pub fn from_str(text: String) -> Result[Bytes, BytesErr] {

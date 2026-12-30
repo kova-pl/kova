@@ -1,0 +1,196 @@
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test tests/wave052/f3/test_stdlib_ffi.kova && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
+import std.collections.{HashMap, Vec}
+import std.bytes.{Bytes}
+import std.err.{isolate}
+import std.text.{byte_at, from_utf8_lossy, try_byte_at}
+
+fn first_copy[T: Copy](values: Vec[T]) -> Option[T] {
+    return values.get_copy(0)
+}
+
+@test("Vec.get_copy copies Copy elements and preserves get")
+fn vec_get_copy_contract() {
+    let mut values = Vec[i64].new()
+    values.push(11)
+    values.push(22)
+    match first_copy(values) {
+        Some(value) => assert_eq(value, 11),
+        None => assert(false),
+    }
+    match values.get_copy(1) {
+        Some(value) => assert_eq(value, 22),
+        None => assert(false),
+    }
+    match values.get_copy(9) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match values.get_copy(-1) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    let empty = Vec[i64].new()
+    match empty.get_copy(0) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    let Some(view) = values.get(1) else {
+        assert(false)
+        return
+    }
+    assert_eq(view[0], 22)
+}
+
+@test("HashMap.get_copy returns an owned value and preserves get")
+fn map_get_copy_contract() {
+    let mut map = HashMap[i64, i64].new()
+    let _ = map.insert(7, 42)
+    match map.get_copy(7) {
+        Some(value) => assert_eq(value, 42),
+        None => assert(false),
+    }
+    match map.get_copy(8) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    let empty_map = HashMap[String, i64].new()
+    match empty_map.get_copy("missing") {
+        Some(_) => assert(false),
+        None => {},
+    }
+    let Some(view) = map.get(7) else {
+        assert(false)
+        return
+    }
+    assert_eq(view[0], 42)
+}
+
+@test("Text checked byte access preserves byte_at and borrows bytes")
+fn text_byte_access_contract() {
+    let text = "A😀"
+    assert_eq(byte_at(text, 0), 65)
+    assert_eq(byte_at(text, 5), -1)
+    match try_byte_at(text, 0) {
+        Some(value) => assert_eq(value, 65),
+        None => assert(false),
+    }
+    match try_byte_at(text, 4) {
+        Some(value) => assert_eq(value, 128),
+        None => assert(false),
+    }
+    match try_byte_at(text, -1) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match try_byte_at(text, 5) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    match text.byte_at_u8(0) {
+        Some(value) => assert_eq(value, 65),
+        None => assert(false),
+    }
+    match text.byte_at_u8(5) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    let bytes = text.as_bytes()
+    assert_eq(bytes.len(), 5)
+    assert_eq(bytes[0], 65)
+    assert_eq(bytes[4], 128)
+    match try_byte_at("", 0) {
+        Some(_) => assert(false),
+        None => {},
+    }
+    let with_nul = "a\0b"
+    match try_byte_at(with_nul, 1) {
+        Some(value) => assert_eq(value, 0),
+        None => assert(false),
+    }
+    match with_nul.byte_at_u8(1) {
+        Some(value) => assert_eq(value, 0),
+        None => assert(false),
+    }
+}
+
+@test("UTF-8 lossy decoding uses maximal subpart replacement")
+fn utf8_lossy_golden_vectors() {
+    let invalid_ascii: [3]u8 = [0x41, 0xFF, 0x42]
+    assert_eq(from_utf8_lossy(invalid_ascii[..]), "A�B")
+
+    let truncated_three: [2]u8 = [0xE2, 0x82]
+    assert_eq(String.from_utf8_lossy(truncated_three[..]), "�")
+
+    let overlong: [2]u8 = [0xC0, 0xAF]
+    assert_eq(from_utf8_lossy(overlong[..]), "��")
+
+    let bad_continuation: [3]u8 = [0xE2, 0x28, 0xA1]
+    assert_eq(String.from_utf8_lossy(bad_continuation[..]), "�(�")
+
+    let surrogate: [3]u8 = [0xED, 0xA0, 0x80]
+    assert_eq(from_utf8_lossy(surrogate[..]), "���")
+
+    let truncated_four: [3]u8 = [0xF0, 0x9F, 0x98]
+    assert_eq(from_utf8_lossy(truncated_four[..]), "�")
+
+    let overlong_three: [3]u8 = [0xE0, 0x80, 0x80]
+    assert_eq(from_utf8_lossy(overlong_three[..]), "���")
+
+    let overlong_four: [4]u8 = [0xF0, 0x80, 0x80, 0x80]
+    assert_eq(from_utf8_lossy(overlong_four[..]), "����")
+
+    let above_max: [4]u8 = [0xF4, 0x90, 0x80, 0x80]
+    assert_eq(from_utf8_lossy(above_max[..]), "����")
+
+    assert_eq(from_utf8_lossy("".as_bytes()), "")
+    let valid = "ASCII é 你好 😀"
+    assert_eq(String.from_utf8_lossy(valid.as_bytes()), valid)
+    assert_eq(from_utf8_lossy(valid.as_bytes()), valid)
+}
+
+@test("Bytes.copy_from_raw performs one owned bulk copy and validates raw extents")
+fn bytes_copy_from_raw_contract() {
+    let mut source = Bytes.from_slice("raw-copy".as_bytes())
+    let raw = source.as_slice().as_ptr()
+    let copied = unsafe { Bytes.copy_from_raw(raw, source.len()) }
+    assert(copied.eq("raw-copy".as_bytes()))
+
+    let null_ptr = unsafe { ptr.from_addr[*const u8](0) }
+    let empty = unsafe { Bytes.copy_from_raw(null_ptr, 0) }
+    assert(empty.is_empty() && empty.capacity() == 0)
+    let empty_non_null = unsafe { Bytes.copy_from_raw(raw, 0) }
+    assert(empty_non_null.is_empty() && empty_non_null.capacity() == 0)
+
+    let negative = isolate(|| -> void {
+        let _ = unsafe { Bytes.copy_from_raw(raw, -1) }
+    })
+    let Err(negative_failure) = negative else {
+        assert(false)
+        return
+    }
+    assert_eq(negative_failure.message, "negative raw byte length")
+
+    let null_nonzero = isolate(|| -> void {
+        let _ = unsafe { Bytes.copy_from_raw(null_ptr, 1) }
+    })
+    let Err(null_failure) = null_nonzero else {
+        assert(false)
+        return
+    }
+    assert_eq(null_failure.message, "null raw byte pointer with non-zero length")
+
+    let overflow = isolate(|| -> void {
+        let _ = unsafe { Bytes.copy_from_raw(raw, 9223372036854775807) }
+    })
+    let Err(overflow_failure) = overflow else {
+        assert(false)
+        return
+    }
+    assert_eq(overflow_failure.message, "raw byte length exceeds Bytes capacity")
+
+    source.set(0, 88) catch { assert(false) }
+    assert_eq(copied.to_str() catch { "" }, "raw-copy")
+    source.clear()
+    source.shrink_to_fit()
+    assert_eq(copied.to_str() catch { "" }, "raw-copy")
+}
