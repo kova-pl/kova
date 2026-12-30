@@ -501,7 +501,14 @@ static bool sample_pressure(keel_ws_sched_t* ws, KovaRuntimePressureRawV1* out, 
     }
     if (meta) {
         static _Atomic uint64_t generation;
-        const uint32_t unknown = v.active_tasks ? 0 : KOVA_PRESSURE_RUNNABLE;
+        uint32_t unknown = v.active_tasks ? 0 : KOVA_PRESSURE_RUNNABLE;
+        /* The admission gate protects attachment. Stackless tasks share workers
+         * and cleanup slots but track activity, waits and rejections separately. */
+        if (ws->ready.stackless) {
+            unknown |= KOVA_PRESSURE_ACTIVE_TASKS | KOVA_PRESSURE_RUNQUEUE_DEPTH |
+                       KOVA_PRESSURE_IO_WAITERS | KOVA_PRESSURE_CHANNEL_WAITERS |
+                       KOVA_PRESSURE_OVERLOAD_REJECTIONS | KOVA_PRESSURE_RUNNABLE;
+        }
         *meta = (KovaPressureMetaV1){
             .generation = atomic_fetch_add_explicit(&generation, 1, memory_order_relaxed) + 1,
             .timestamp_ns = keel_monotonic_now_ns(),
