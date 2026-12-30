@@ -839,8 +839,8 @@ int32_t kova_tpc_scope_destroy(kova_tpc_scope_t handle) {
     if (vscope) keel_vthread_scope_destroy(vscope);
     keel_os_cond_destroy(&scope->changed);
     keel_os_mutex_destroy(&scope->gate);
-    free(scope);
     scope_unpublish(slot);
+    free(scope);
     if (remaining) return -1;
     return status == -1 ? 0 : status;
 }
