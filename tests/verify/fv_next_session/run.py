@@ -102,6 +102,19 @@ fn positive(x: i32) -> i32 { return x }
             self.assertEqual(report["function_cache_hits"] + report["vc_cache_hits"], 0)
         self.assertEqual(self.calls.read_text().count("--version"), 2)
 
+    def test_failed_probe_rejects_receipt_reuse(self):
+        self.install('exec z3 "$@"\n')
+        self.solver.write_text(self.solver.read_text().replace("echo fixture; exit;", "echo fixture; exit 1;"))
+        src = "@ensures(result == x)\nfn same(x: i32) -> i32 { return x }\n"
+        receipt = self.root / "receipt.json"
+        emitted = self.verify(src, "--emit-receipt", str(receipt))
+        self.assertEqual(emitted["solver_version"], "unknown")
+        checked = self.verify(src, "--check-receipt", str(receipt), code=11)
+        self.assertEqual(checked["verdict"], "STALE")
+        self.assertFalse(checked["receipt_fresh"])
+        self.assertTrue(any("solver" in reason and "unknown" in reason
+                            for reason in checked["stale_reasons"]))
+
     def test_model_deadline(self):
         self.install('sleep 0.09; echo sat\n')
         report = self.verify("@ensures(result == x)\nfn wrong(x: i32) -> i32 { return 0 }\n",
