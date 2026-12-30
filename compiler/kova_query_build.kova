@@ -31,25 +31,18 @@ import host_platform
 import host_project_build
 import kova_emit_analysis
 import kova_comptime_check
-import kova_hir_borrow.{hir_run_borrow_pass_for_target, hir_validate_unsafe_policy}
-import kova_hir_check.{hir_run_check_pass_with_templates}
+import kova_hir_borrow.{hir_validate_unsafe_policy}
 import kova_hir_check_call.{builtin_layout_of_target}
 import build_dag_json.{build_json_text}
-import kova_hir_check_closures.{FnCheckState}
-import kova_hir_check_expr.{check_expr}
 import kova_hir_bmeta.{hir_publish_callables}
 import kova_hir_model
 import kova_hir_resolve_exports.{hir_internal_module, hir_bound_import}
-import kova_hir_mono.{hir_run_monomorphize_with_templates}
-import kova_hir_resolve.{HirResolveContext, hir_run_resolve_passes}
 import kova_hir_share_generics.{CBPIR_FN_SHARED_MONO}
-import kova_hir_derive.{hir_run_derive_pass, hir_wire_shape, hir_wire_declarations, hir_bmeta_ownership_items}
+import kova_hir_derive.{hir_wire_shape, hir_wire_declarations, hir_bmeta_ownership_items}
 import build_dag_json.{build_json_text, build_json_raw}
 import stage1.hir_facts.fact_wire.{bmeta_encode_ownership_summary, bmeta_decode_ownership_summary, bmeta_encode_v5_section, FACT_OWNERSHIP_ERROR}
-import kova_hir_pool.{hir_openness, HIR_TY_FNPTR, HIR_TY_REF, HIR_REF_SCOPED_MUT, HIR_NONE, HIR_TID_BOOL, HIR_TY_ENUM, HIR_TY_STRUCT, hir_i64, hir_u32}
-import kova_syntax_arena.{AST_ANNOTATION, AST_FN_DECL, AST_NONE, AST_STMT_WHILE, AstArena, AstSpan, SyntaxTokenStream, lex_syntax_source}
-import kova_syntax_decl.{syn_parse_block}
-import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
+import kova_hir_pool.{hir_openness, HIR_NONE, HIR_TY_ENUM, HIR_TY_STRUCT, hir_i64, hir_u32}
+import kova_syntax_arena.{AstSpan}
 import kova_query_cache
 import kova_query_dag
 import kova_query_graph
@@ -69,8 +62,9 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
-import stage1.pir.cbpir_opt_bce.{cbpir_opt_pco_apply_blob}
-import stage1.pir.pco_verified_facts.{PCO_HIR_CONTRACT_LOOP_INVARIANT, PcoElideStats, PcoVerifiedFacts, pco_parse_verified_facts_json}
+import driver_build.{build_prove_package, build_validate_translation}
+import stage1.verify.z3_runner.{z3_resolve_solver}
+import stage1.pir.pco_verified_facts.{pco_parse_verified_facts_json}
 import stage1.pir.pir_range_bce.{pir_proof_stats}
 import stage1.pir.abi_consistency_gate.{AbiOptions, abi_consistency_gate}
 import stage1.pir.cbpir_cgu.{
@@ -4345,264 +4339,8 @@ fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
     return json + "]}"
 }
 
-fn qbuild_pco_tokens_source_text(stream: SyntaxTokenStream, start: i64, end: i64) -> String {
-    let mut out = ""
-    let mut i = start
-    while i < end && i < stream.len() {
-        if i > start { out = out + " " }
-        out = out + stream.texts.index_get(i)
-        i += 1
-    }
-    return out
-}
-
-fn qbuild_pco_find_while_stmt_by_span(hir: TypedHir, span: AstSpan) -> u32 {
-    let mut i: i64 = 0
-    while i < hir.stmts.len() {
-        let s = hir.stmts.index_get(i)
-        if s.kind == HIR_STMT_WHILE && s.span.file_id == span.file_id && s.span.tok_start == span.tok_start {
-            return hir_u32(i)
-        }
-        i += 1
-    }
-    return HIR_NONE
-}
-
-fn qbuild_pco_find_fn_by_span_or_name(hir: TypedHir, fname: String, span: AstSpan) -> u32 {
-    let mut i: i64 = 0
-    while i < hir.funcs.len() {
-        let f = hir.funcs.index_get(i)
-        if !f.is_imported && f.span.file_id == span.file_id && f.span.line == span.line &&
-           hir.pool.sym_text(f.name_sym) == fname {
-            return f.def_id
-        }
-        i += 1
-    }
-    return hir.find_func_by_name(fname)
-}
-
-fn qbuild_pco_pkg_has_while_loop_invariants(db: QueryDb, pid: u32) -> bool {
-    let rec = db.pkgs.index_get(qdb_i64(pid))
-    let mut fi: i64 = 0
-    while fi < rec.file_ids.len() {
-        let fid = rec.file_ids.index_get(fi)
-        fi += 1
-        if qdb_i64(fid) >= db.asts.len() { continue }
-        let ae = db.asts.index_get(qdb_i64(fid))
-        if !ae.has_arena { continue }
-        let arena = ae.arena
-        let mut ni: i64 = 0
-        while ni < arena.nodes.len() {
-            let node = arena.node(hir_u32(ni))
-            ni += 1
-            if node.kind != AST_STMT_WHILE || node.data3 == AST_NONE { continue }
-            let ann_list = arena.node(node.data3)
-            let mut ai: i64 = 0
-            while ai < hir_i64(ann_list.data1) {
-                let ann = arena.node(arena.extra_at(ann_list.data0 + hir_u32(ai)))
-                ai += 1
-                if ann.kind != AST_ANNOTATION || ann.flags == 0 { continue }
-                let aname = arena.str_at(ann.data0)
-                if aname == "loop_invariant" || aname == "invariant" {
-                    return true
-                }
-            }
-        }
-    }
-    return false
-}
-
-fn qbuild_pco_extract_while_invariants(arena: AstArena, stream: SyntaxTokenStream,
-                                       hir: TypedHir, ctx: HirResolveContext,
-                                       fid: u32, f: HirFunc,
-                                       loop_contracts: DomainVec[HirContract]) {
-    if f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return }
-    let body = hir.bodies.index_get(hir_i64(f.body_id))
-    let mut ni: i64 = 0
-    while ni < arena.nodes.len() {
-        let node = arena.node(hir_u32(ni))
-        ni += 1
-        if node.kind != AST_STMT_WHILE || node.data3 == AST_NONE { continue }
-        if node.span.tok_start < f.span.tok_start || node.span.tok_end > f.span.tok_end { continue }
-        let stmt_id = qbuild_pco_find_while_stmt_by_span(hir, node.span)
-        if stmt_id == HIR_NONE { continue }
-        let ann_list = arena.node(node.data3)
-        let mut ai: i64 = 0
-        while ai < hir_i64(ann_list.data1) {
-            let ann = arena.node(arena.extra_at(ann_list.data0 + hir_u32(ai)))
-            ai += 1
-            if ann.kind != AST_ANNOTATION || ann.flags == 0 { continue }
-            let aname = arena.str_at(ann.data0)
-            if aname != "loop_invariant" && aname != "invariant" { continue }
-            let start = hir_i64(ann.data1)
-            let end = hir_i64(ann.data2)
-            if start >= end || end > stream.len() { continue }
-            let mut st = FnCheckState.new(fid, f.body_id, f, ctx.meta_for_fn(fid), body.local_start)
-            let mut li: i64 = 0
-            while li < hir_i64(body.local_len) {
-                let lid = body.local_start + hir_u32(li)
-                if hir_i64(lid) < hir.locals.len() {
-                    let loc = hir.locals.index_get(hir_i64(lid))
-                    st.bind_local(hir.pool.sym_text(loc.name_sym), lid)
-                }
-                li += 1
-            }
-            let mut parser = syntax_parser_from_stream(stream, start, ann.span.file_id)
-            parser.block_hook = Some(syn_parse_block)
-            parser.expr_hook = Some(parse_expr)
-            let ast_id = parse_expr(parser, 1, false, false)
-            let parsed_ok = parser.pos() == end && parser.arena.error_count() == 0
-            if parsed_ok {
-                let before = hir.error_count()
-                let (eid, done_st) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast_id, HIR_TID_BOOL)
-                done_st.destroy()
-                if hir.error_count() == before && eid != HIR_NONE &&
-                   hir_i64(eid) < hir.exprs.len() &&
-                   hir.exprs.index_get(hir_i64(eid)).type_id == HIR_TID_BOOL {
-                    loop_contracts.push(HirContract {
-                        kind: PCO_HIR_CONTRACT_LOOP_INVARIANT,
-                        owner_id: stmt_id,
-                        expr_id: eid,
-                        result_local: HIR_NONE,
-                        span: ann.span,
-                        source_text: qbuild_pco_tokens_source_text(stream, start, end),
-                        reason: "",
-                        public_source: false,
-                    })
-                }
-            } else {
-                st.destroy()
-            }
-            parser.destroy_state()
-            parser.arena.destroy()
-        }
-    }
-}
-
-fn qbuild_pco_apply_pkg_with_loop_invariants(db: QueryDb, pid: u32, blob: DomainBytes,
-                                             fallback_hir: TypedHir,
-                                             facts: PcoVerifiedFacts) -> Result[(Option[DomainBytes], PcoElideStats), String] {
-    if !qbuild_pco_pkg_has_while_loop_invariants(db, pid) {
-        return cbpir_opt_pco_apply_blob(blob, fallback_hir, fallback_hir.contracts, facts)
-    }
-    let rec = db.pkgs.index_get(qdb_i64(pid))
-    let asts = DomainVec[AstArena].with_capacity(rec.file_ids.len())
-    let streams = DomainVec[SyntaxTokenStream].with_capacity(rec.file_ids.len())
-    let owned_streams = DomainVec[SyntaxTokenStream].with_capacity(rec.file_ids.len())
-    defer {
-        asts.destroy()
-        streams.destroy()
-        let mut si: i64 = 0
-        while si < owned_streams.len() {
-            owned_streams.index_get(si).destroy()
-            si += 1
-        }
-        owned_streams.destroy()
-    }
-    let mut fi: i64 = 0
-    while fi < rec.file_ids.len() {
-        let fid = rec.file_ids.index_get(fi)
-        fi += 1
-        if qdb_i64(fid) >= db.asts.len() || qdb_i64(fid) >= db.files.len() { continue }
-        let ae = db.asts.index_get(qdb_i64(fid))
-        if !ae.has_arena { continue }
-        let fe = db.files.index_get(qdb_i64(fid))
-        let strm = lex_syntax_source(fe.content, fe.path, builtin.truncate[u16](builtin.to[u64](fid)))
-        asts.push(ae.arena)
-        streams.push(strm)
-        owned_streams.push(strm)
-    }
-    if asts.len() == 0 {
-        return cbpir_opt_pco_apply_blob(blob, fallback_hir, fallback_hir.contracts, facts)
-    }
-    let mut merged_exports = PkgExports.new("")
-    merged_exports.verified_std_mem = db.verified_manager_package() != HIR_NONE
-    let upstream_hirs = DomainVec[TypedHir].with_capacity(rec.dep_pkg_ids.len())
-    defer {
-        merged_exports.destroy()
-        upstream_hirs.destroy()
-    }
-    let mut di: i64 = 0
-    while di < rec.dep_pkg_ids.len() {
-        let dpid = rec.dep_pkg_ids.index_get(di)
-        di += 1
-        if qdb_i64(dpid) < db.pkg_exports.len() {
-            let ex = db.pkg_exports.index_get(qdb_i64(dpid))
-            if ex.has_exports { merged_exports.merge_from(ex.exports) }
-        }
-        if qdb_i64(dpid) < db.pkg_hirs.len() {
-            let dhe = db.pkg_hirs.index_get(qdb_i64(dpid))
-            if dhe.has_hir { upstream_hirs.push(dhe.hir) }
-        }
-    }
-    let target = db.config().target
-    let mut vhir = TypedHir.new(rec.pkg_name)
-    vhir.module.sdk_origin = db.sdk_origin(rec)
-    let mut ctx = HirResolveContext.new(target)
-    ctx.dependency_imports = Some(rec.dependency_imports)
-    vhir = hir_run_resolve_passes(asts, streams, vhir, ctx, merged_exports)
-    let (vhir2, syn_arena_opt, syn_stream_opt) = hir_run_derive_pass(asts, streams, vhir, ctx)
-    vhir = vhir2
-    if let Some(syn_arena) = syn_arena_opt {
-        let work_asts = DomainVec[AstArena].with_capacity(asts.len() + 1)
-        let work_streams = DomainVec[SyntaxTokenStream].with_capacity(streams.len() + 1)
-        let mut wi: i64 = 0
-        while wi < asts.len() { work_asts.push(asts.index_get(wi)); wi += 1 }
-        work_asts.push(syn_arena)
-        wi = 0
-        while wi < streams.len() { work_streams.push(streams.index_get(wi)); wi += 1 }
-        if let Some(syn_stream) = syn_stream_opt { work_streams.push(syn_stream) }
-        vhir = hir_run_check_pass_with_templates(work_asts, work_streams, vhir, ctx, upstream_hirs)
-        work_asts.destroy()
-        work_streams.destroy()
-        syn_arena.destroy()
-        if let Some(syn_stream) = syn_stream_opt { syn_stream.destroy() }
-    } else {
-        vhir = hir_run_check_pass_with_templates(asts, streams, vhir, ctx, upstream_hirs)
-    }
-
-    let loop_contracts = DomainVec[HirContract].with_capacity(8)
-    defer loop_contracts.destroy()
-    let mut ai: i64 = 0
-    while ai < asts.len() && ai < streams.len() {
-        let arena = asts.index_get(ai)
-        let strm = streams.index_get(ai)
-        ai += 1
-        let mut ni: i64 = 0
-        while ni < arena.nodes.len() {
-            let node = arena.node(hir_u32(ni))
-            ni += 1
-            if node.kind != AST_FN_DECL { continue }
-            let fname = arena.str_at(node.data0)
-            let fid = qbuild_pco_find_fn_by_span_or_name(vhir, fname, node.span)
-            if fid != HIR_NONE && hir_i64(fid) < vhir.funcs.len() {
-                let f = vhir.funcs.index_get(hir_i64(fid))
-                qbuild_pco_extract_while_invariants(arena, strm, vhir, ctx, fid, f, loop_contracts)
-            }
-        }
-    }
-    ctx.destroy()
-    vhir = hir_run_borrow_pass_for_target(vhir, target)
-    vhir = hir_run_monomorphize_with_templates(vhir, upstream_hirs)
-    defer vhir.destroy()
-
-    let merged_contracts = DomainVec[HirContract].with_capacity(vhir.contracts.len() + loop_contracts.len())
-    defer merged_contracts.destroy()
-    let mut ci: i64 = 0
-    while ci < vhir.contracts.len() {
-        merged_contracts.push(vhir.contracts.index_get(ci))
-        ci += 1
-    }
-    ci = 0
-    while ci < loop_contracts.len() {
-        merged_contracts.push(loop_contracts.index_get(ci))
-        ci += 1
-    }
-    return cbpir_opt_pco_apply_blob(blob, vhir, merged_contracts, facts)
-}
-
 fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTarget,
-                            cfg: QbuildBackendConfig) -> Result[String, String] {
+                            cfg: QbuildBackendConfig, validate: bool) -> Result[String, String] {
     let art = db.pkg_artifacts.index_get(qdb_i64(pid))
     if !art.has_artifact { return Err("missing CBPIR artifact for --emit-llvm") }
     let pkg = db.pkgs.index_get(qdb_i64(pid)).pkg_name
@@ -4616,7 +4354,7 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         if cfg.opt_level > 0 || cfg.sanitizer != 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
         return lil_cgu_render_ir(loaded)
     }
-    let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, LilLowerOptions {
+    let opts = LilLowerOptions {
         target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
         entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
         wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
@@ -4625,8 +4363,13 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         optimized: cfg.opt_level > 0, size_level: cfg.opt_level,
         split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
         coff_executable: false, bench_profile: false, tls_pic: false,
-    })
+    }
+    let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, opts)
     if result.diagnostic != "" { return Err(result.diagnostic) }
+    if validate {
+        let receipt = build_validate_translation(db, pid, art.cbpir_bytes, opts, result.ll)?
+        let _ = stage1_stderr("translation-receipt: " + receipt + "\n")
+    }
     if cfg.obs_mode != "train" { return Ok(result.ll) }
     return kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)
 }
@@ -4752,21 +4495,24 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         pgo_key = "\nkpgo-use-v2=" + blake3_hex(raw)
     }
     defer { if let Some(profile) = pgo_use { profile.sites.drop() } }
-    let mut pco_facts: Option[PcoVerifiedFacts] = None
-    let mut pco_key = ""
+    // JSON remains diagnostic interchange. Only live typed evidence may
+    // authorize a rewrite. Never derive an optimization key from the file.
+    let has_pco_facts = driver_option(plan, "--use-verified-facts") == Some("live")
+    let validate_tv = has_pco_facts || driver_has_option(plan, "--verify-llvm")
     if let Some(path) = driver_option(plan, "--use-verified-facts") {
-        let resolved = qbuild_session_path(plan, path)
-        let raw = qbuild_read_profile(qbuild_canonical_output_path(resolved)) catch err {
-            return qbuild_err("--use-verified-facts " + path + ": " + err)
+        if !has_pco_facts {
+            let resolved = qbuild_session_path(plan, path)
+            let raw = qbuild_read_profile(qbuild_canonical_output_path(resolved)) catch err {
+                return qbuild_err("--use-verified-facts " + path + ": " + err)
+            }
+            let parsed = pco_parse_verified_facts_json(raw) catch err {
+                return qbuild_err("--use-verified-facts " + path + ": " + err)
+            }
+            parsed.destroy()
+            let _ = stage1_stderr("PCO: unvalidated JSON ignored. Use --use-verified-facts=live for native verification.\n")
         }
-        let parsed = pco_parse_verified_facts_json(raw) catch err {
-            return qbuild_err("--use-verified-facts " + path + ": " + err)
-        }
-        pco_facts = Some(parsed)
-        pco_key = "\npco-facts-v1=" + blake3_hex(raw)
     }
-    defer { if let Some(pf) = pco_facts { pf.destroy() } }
-    let has_pco_facts = pco_facts.is_some()
+    let pco_key = if has_pco_facts { "\npco-live-v1" } else { "" }
     let libraries_str = copy_string(buf_as_str(libraries_buf))
     let libc_mode = driver_option(plan, "--libc") ?? { "" }
 
@@ -4837,7 +4583,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
-    let cache_single_output = link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
+    let cache_single_output = !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
     if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_single_output &&
        str_eq(emit_analysis_path, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
@@ -4880,6 +4626,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
 
     let mut qdb_cfg = QueryDbConfig.default_config()
+    qdb_cfg.emit_contracts = is_test_cmd || opt_level == 0
     qdb_cfg.target = HirTargetLayout {
         trusted_pure_ffi_csv: "",
         triple: if emit_analysis_path != "" { resolved_analysis_triple } else { qbuild_resolve_direct_triple(target_triple) },
@@ -4891,7 +4638,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         "\naspect=" + (env_get("KOVA_ASPECT_MODE") ?? "") +
         "\nopenness=" + (env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "")
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
-    if !str_eq(emit_analysis_path, "") || has_pco_facts {
+    if !str_eq(emit_analysis_path, "") || validate_tv {
+        qdb_cfg.max_artifact_entries = 0
         qdb_cfg.max_ast_entries = 0
         qdb_cfg.max_hir_entries = 0
         qdb_cfg.max_memory_bytes = 0
@@ -4975,7 +4723,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Header publication and inspection need the full HIR, not just cached exports.
     let need_comptime_check_hir = plan.command == "check" && !driver_has_option(plan, "--syntax-only") && has_comptime_check_candidates(db, input)
     let lint_std = driver_has_option(plan, "--lint-std") || (env_get("KOVA_LINT_STD") ?? "") == "1"
-    let needs_hir = lint_std || !str_eq(emit_analysis_path, "") || has_pco_facts || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir
+    let needs_hir = lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir
     if !str_eq(qdb_cache_dir, "") && !needs_hir {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }
@@ -5055,7 +4803,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // to cold recompilation instead of failing late during object collection,
     // while keeping lazy BPIR hydration for pure check commands.
     exec_opts.lazy_bpir = !need_artifacts
-    if need_objects && !whole_program_prune && !has_pco_facts {
+    if need_objects && !whole_program_prune && !validate_tv {
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
         exec_opts.lower_ctx = cfg_addr
@@ -5152,45 +4900,19 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
     }
-    if let Some(pf) = pco_facts {
-        let mut pco_stats = PcoElideStats.new()
-        defer pco_stats.destroy()
-        pco_stats.rejected_schema = pf.rejected_schema
-        pco_stats.rejected_mode_b = pf.rejected_mode_b
-        let mut ui: i64 = 0
-        while ui < graph.user_pkg_ids.len() {
-            let pid = graph.user_pkg_ids.index_get(ui)
-            ui += 1
-            if qbuild_is_sysroot_pkg(db, pid) { continue }
-            let rec = db.pkgs.index_get(qdb_i64(pid))
-            if starts_with(rec.pkg_name, "std.") || starts_with(rec.pkg_name, "rt.") ||
-                starts_with(rec.pkg_name, "core.") || starts_with(rec.pkg_name, "x.") { continue }
-            let he = db.pkg_hirs.index_get(qdb_i64(pid))
-            let mut ae = db.pkg_artifacts.index_get(qdb_i64(pid))
-            if !he.has_hir || !ae.has_artifact { continue }
-            let (opt_blob, pkg_stats) = qbuild_pco_apply_pkg_with_loop_invariants(db, pid, ae.cbpir_bytes, he.hir, pf) catch err {
-                return qbuild_err("--use-verified-facts: " + err)
+    if has_pco_facts {
+        let mut consumed: i64 = 0
+        if let Some(solver) = z3_resolve_solver("") {
+            for pid in graph.user_pkg_ids {
+                if qbuild_is_sysroot_pkg(db, pid) { continue }
+                let count = build_prove_package(db, pid, solver) catch err { return qbuild_err(err) }
+                consumed += count
+                if let Some(snapshot) = db.query_pco_plan(pid) {
+                    cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
+                }
             }
-            if let Some(new_blob) = opt_blob {
-                ae.cbpir_bytes.drop()
-                ae.cbpir_bytes = new_blob
-                ae.cbpir_digest = query_hash_bytes_fnv64(new_blob)
-                let mut arts = db.pkg_artifacts
-                arts.index_set(qdb_i64(pid), ae)
-            }
-            pco_stats = pco_stats.add_from(pkg_stats)
-            pkg_stats.destroy()
-        }
-        if prove_stats {
-            let mut sni: i64 = 0
-            while sni < pco_stats.stale_notes.len() {
-                let _ = stage1_stderr(pco_stats.stale_notes.index_get(sni) + "\n")
-                sni += 1
-            }
-            let _ = stage1_stderr(
-                f"pco-stats: elided={pco_stats.total_elided()} bounds={pco_stats.bounds_elided} overflow={pco_stats.overflow_elided} nonnull={pco_stats.nonnull_elided} nonzero_div={pco_stats.nonzero_div_elided} rejected_mode_b={pco_stats.rejected_mode_b} rejected_stale={pco_stats.rejected_stale} rejected_schema={pco_stats.rejected_schema}\n",
-            )
-        }
+        } else { let _ = stage1_stderr("PCO: solver unavailable, retaining checks\n") }
+        if prove_stats { let _ = stage1_stderr(f"pco-stats: elided={consumed}\n") }
     }
     if plan.command == "check" && !driver_has_option(plan, "--syntax-only") {
         cc_report = run_comptime_checks(db, input, locked_dep_roots)
@@ -5268,20 +4990,37 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
-    if emit_llvm {
-        let ll_target = LilTarget {
-            kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
-            triple: target_triple,
-            data_layout: ""
+    let ll_target = LilTarget {
+        kind: if str_starts_with(target_triple, "wasm64") { 3 } else if is_wasm_target { 2 } else { 1 },
+        triple: target_triple,
+        data_layout: ""
+    }
+    // Validation covers the rendered module, never the linked binary. Audit
+    // live dependencies too, even when only the entry IR is being saved.
+    if validate_tv && (emit_llvm || need_objects) {
+        if cfg.pgo_use.is_some() || cfg.obs_mode == "train" {
+            return qbuild_err("LLVM translation validation does not cover PGO rewriting")
         }
+        if !emit_llvm && qbuild_direct_tag(cfg) != "llvm" {
+            let _ = stage1_stderr("TV: direct object output is uncovered\n")
+        } else if !emit_llvm || sess.emit_llvm_dir == "" {
+            for pid in graph.user_pkg_ids {
+                let entry = pid == graph.entry_pkg_id
+                if (entry && emit_llvm) || qbuild_is_sysroot_pkg(db, pid) { continue }
+                if !entry && !db.query_pco_plan(pid).is_some() { continue }
+                let _ = qbuild_render_package_ll(db, pid, entry, ll_target, cfg, true) catch err { return qbuild_err(err) }
+            }
+        }
+    }
+    if emit_llvm {
         let emit_llvm_dir = sess.emit_llvm_dir
         if emit_llvm_dir == "" {
-            let rendered = qbuild_render_package_ll(db, graph.entry_pkg_id, true, ll_target, cfg) catch err { return qbuild_err(err) }
+            let rendered = qbuild_render_package_ll(db, graph.entry_pkg_id, true, ll_target, cfg, validate_tv) catch err { return qbuild_err(err) }
             if llvm_only && plan.output_specified {
                 let ir = DomainBytes.from_str(rendered) catch { return qbuild_err("cannot allocate LLVM output") }
                 defer ir.drop()
                 qbuild_write_file_bytes(output_early, ir) catch err { return qbuild_err(err) }
-            } else { println(rendered) }
+            } else if !stage1_stdout(rendered) { return qbuild_err("cannot write LLVM output") }
         } else {
             if !qbuild_ensure_dir(emit_llvm_dir) { return qbuild_err("cannot create LLVM emission directory") }
             let emit_bootstrap_runtime = sess.bootstrap_without_rt_core
@@ -5291,7 +5030,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let pid = graph.topo_order.index_get(ti)
                 ti += 1
                 if !vec_contains_u32(graph.user_pkg_ids, pid) && !emit_bootstrap_runtime { continue }
-                let rendered = qbuild_render_package_ll(db, pid, pid == graph.entry_pkg_id, ll_target, cfg) catch err { return qbuild_err(err) }
+                let rendered = qbuild_render_package_ll(db, pid, pid == graph.entry_pkg_id, ll_target, cfg, validate_tv) catch err { return qbuild_err(err) }
                 let index_text = i64_text(package_index)
                 let padded_index = if package_index < 10 { "000" + index_text } else if package_index < 100 { "00" + index_text } else if package_index < 1000 { "0" + index_text } else { index_text }
                 let output_path = host_path_join(emit_llvm_dir, "pkg_" + padded_index + ".ll")

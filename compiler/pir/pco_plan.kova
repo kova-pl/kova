@@ -1,0 +1,51 @@
+//! Proof consumers reconstruct the expected site from the current HIR. A
+//! diagnostic span or a serialized sidecar never supplies that identity.
+package stage1.pir.pco_plan
+
+import stage1.verify.proof_api
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+
+pub struct PcoContext {
+    pub source_digest: String,
+    pub dependency_digest: String,
+    pub target: String,
+    pub config: String,
+    pub pointer_bytes: u32,
+}
+
+// Until per-declaration dependency summaries are available use the complete
+// package source (including contracts, measures and borrow inputs). This loses
+// reuse on unrelated edits but cannot retain an old entry assumption.
+pub fn pco_function(ctx: PcoContext, pkg: String, link: String, fid: u32) -> FunctionKey {
+    return FunctionKey.new(ProofInputV1 {
+        package_identity: pkg, function_id: fmt_i64(builtin.to[i64](fid)), function_name: link,
+        concrete_type_args: Vec[String].new(), body_digest: ctx.source_digest,
+        contract_digest: ctx.source_digest, measure_digest: ctx.source_digest,
+        dependency_digest: ctx.dependency_digest, frame_digest: ctx.source_digest,
+        target_id: ctx.target, target_config: ctx.config })
+}
+
+pub struct PcoEvidence {
+    pub function_id: u32,
+    pub hir_site_id: u32,
+    pub fact: VerifiedFactV1,
+    pub outcome: ProofOutcomeV1,
+    pub premises_consistent: bool,
+}
+
+// Populate a fresh table for each lowering. Duplicate publication is an
+// ambiguous snapshot, even when one of the conflicting entries is inactive.
+pub fn pco_accept(table: VerifiedFactTable, evidence: PcoEvidence,
+                  expected: SiteKey, ctx: PcoContext) -> bool {
+    if ctx.source_digest == "" || ctx.dependency_digest == "" || ctx.config == "" { return false }
+    // The current SMT encoder assumes 64-bit pointer arithmetic. Conservatively
+    // reject all overflow facts for other pointer widths at this boundary.
+    if ctx.pointer_bytes != 8 && expected.fact_kind == Some(FactKind.NoOverflow) { return false }
+    let kind = expected.fact_kind ?? { return false }
+    if evidence.fact.site_key.format() != expected.format() || evidence.fact.fact_kind != kind { return false }
+    let row = table.lookup(expected) ?? { return false }
+    if row[0].proof_vc_key.format() != evidence.fact.proof_vc_key.format() { return false }
+    return check_evidence(row[0], evidence.outcome, expected, ctx.target,
+        evidence.outcome.dep_digest == ctx.dependency_digest, evidence.premises_consistent).eligible
+}

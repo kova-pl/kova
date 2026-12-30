@@ -25,7 +25,8 @@ pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
 // Version 14 combines declaration locations with ownership metadata.
 pub const KQEX_VERSION: u16 = 15
 // Epoch 32 combines nominal instance identity with ExportedType ownership metadata.
-const KQEX_EPOCH: u16 = 32
+// Earlier sidecars could describe CBPIR whose proof dependencies were lost.
+const KQEX_EPOCH: u16 = 33
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -907,6 +908,11 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     let ee = db.pkg_exports.index_get(idx)
     let he = db.pkg_hirs.index_get(idx)
     let ae = db.pkg_artifacts.index_get(idx)
+    for dep in ae.meta.deps {
+        if dep.key.kind == QK_PROOF_FACTS || dep.key.kind == QK_PCO_PLAN {
+            return Err("cache: cannot persist proof-dependent artifact")
+        }
+    }
     if !ee.has_exports || !ae.has_artifact {
         return Err("cache: package has no exports/artifact to flush: " + rec.pkg_name)
     }
@@ -938,7 +944,11 @@ pub fn flush_db_to_cache(cache_dir: String, db: QueryDb) -> Result[i64, String] 
     while i < db.pkgs.len() {
         let ee = db.pkg_exports.index_get(i)
         let ae = db.pkg_artifacts.index_get(i)
-        if ee.has_exports && ae.has_artifact {
+        let mut proof_dependent = false
+        for dep in ae.meta.deps {
+            if dep.key.kind == QK_PROOF_FACTS || dep.key.kind == QK_PCO_PLAN { proof_dependent = true }
+        }
+        if ee.has_exports && ae.has_artifact && !proof_dependent {
             let _stem = flush_pkg_to_cache(cache_dir, db, qdb_u32(i))?
             flushed += 1
         }

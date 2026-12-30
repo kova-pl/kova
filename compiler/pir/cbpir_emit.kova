@@ -1,0 +1,123 @@
+//! The emitter and splitter share a single entry point. Pass a private HIR
+//! view through it so no PCO state survives in the shared HIR or wire format.
+package stage1.pir.cbpir_emit
+
+import stage1.kova_hir_model.{TypedHir, HIR_EXPR_INDEX, HIR_EXPR_UNARY, HIR_EXPR_BINARY,
+    HIR_EXPR_ORELSE, HIR_EFLAG_SUBSLICE, HIR_STMT_ASSIGN}
+import stage1.kova_hir_pool.{HIR_NONE, HIR_TY_OPT, HIR_TY_ISIZE, HIR_TY_USIZE, hir_i64, hir_fmt_u32, hir_int_bit_width, hir_int_is_signed_kind}
+import stage1.pir.hir_to_cbpir_agg.{H2C_TOK_PLUS, H2C_TOK_MINUS, H2C_TOK_STAR,
+    H2C_TOK_PLUS_EQ, H2C_TOK_MINUS_EQ, H2C_TOK_MUL_EQ}
+import stage1.pir.cbpir_format.{CBPIR_FLAG_INBOUNDS, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_VERIFIED}
+import stage1.pir.pco_plan
+import stage1.verify.proof_api
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+// Expression and statement arenas have independent ID spaces. A concrete
+// link symbol distinguishes mono instances. Reject imports and templates.
+pub fn pco_site(hir: TypedHir, ctx: PcoContext, fid: u32, id: u32, stmt: bool) -> Option[SiteKey] {
+    if hir_i64(fid) >= hir.funcs.len() { return None }
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if f.is_imported || f.is_generic || f.body_id == HIR_NONE || f.link_sym == HIR_NONE { return None }
+    let link = hir.pool.sym_text(f.link_sym)
+    if link == "" { return None }
+    let mut predicate = FactKind.NoOverflow
+    let mut op = ""
+    let mut lhs = HIR_NONE
+    let mut rhs = HIR_NONE
+    let mut ty = HIR_NONE
+    if stmt {
+        if hir_i64(id) >= hir.stmts.len() { return None }
+        let s = hir.stmts.index_get(hir_i64(id))
+        if s.kind != HIR_STMT_ASSIGN { return None }
+        if hir_i64(s.data0) == H2C_TOK_PLUS_EQ { op = "update.add" }
+        if hir_i64(s.data0) == H2C_TOK_MINUS_EQ { op = "update.sub" }
+        if hir_i64(s.data0) == H2C_TOK_MUL_EQ { op = "update.mul" }
+        lhs = s.data1
+        rhs = s.data2
+        ty = hir.exprs.index_get(hir_i64(lhs)).type_id
+    } else {
+        if hir_i64(id) >= hir.exprs.len() { return None }
+        let e = hir.exprs.index_get(hir_i64(id))
+        ty = e.type_id
+        if e.kind == HIR_EXPR_BINARY {
+            lhs = e.data1
+            rhs = e.data2
+            if hir_i64(e.data0) == H2C_TOK_PLUS { op = "add" }
+            if hir_i64(e.data0) == H2C_TOK_MINUS { op = "sub" }
+            if hir_i64(e.data0) == H2C_TOK_STAR { op = "mul" }
+        } else if e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == H2C_TOK_MINUS {
+            lhs = e.data1
+            op = "neg"
+        } else if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) == 0 {
+            lhs = e.data0
+            rhs = e.data1
+            ty = hir.exprs.index_get(hir_i64(rhs)).type_id
+            predicate = FactKind.InBounds
+            op = "index"
+        } else if e.kind == HIR_EXPR_ORELSE {
+            lhs = e.data0
+            let opt = hir.pool.type_row(hir.exprs.index_get(hir_i64(lhs)).type_id)
+            if opt.kind != HIR_TY_OPT || opt.first != ty { return None }
+            predicate = FactKind.IsSome
+            op = "option.some"
+        }
+    }
+    if op == "" || ty == HIR_NONE { return None }
+    let kind = hir.pool.type_row(ty).kind
+    let width = hir_int_bit_width(kind, hir.module.target_ptr_size)
+    // The verifier currently encodes pointer-sized integers as 64-bit values.
+    // Such a proof cannot justify overflow elision for a narrower operation.
+    if predicate == FactKind.NoOverflow && (kind == HIR_TY_ISIZE || kind == HIR_TY_USIZE) && width != 64 {
+        return None
+    }
+    // Only aggregate Option[integer] has the payload representation used below.
+    if width == 0 { return None }
+    let base_ty = hir.exprs.index_get(hir_i64(lhs)).type_id
+    return Some(SiteKey {
+        function_key: pco_function(ctx, hir.module.pkg_name, link, fid),
+        operation_id: (if stmt { "stmt:" } else { "expr:" }) + hir_fmt_u32(id),
+        operation_kind: op, fact_kind: Some(predicate),
+        operand_identity: hir_fmt_u32(lhs) + "/" + hir_fmt_u32(rhs),
+        type_identity: hir_fmt_u32(base_ty) + "/" + hir_fmt_u32(ty),
+        bit_width: width, signedness: hir_int_is_signed_kind(kind),
+        control_flow_context: "body:" + hir_fmt_u32(f.body_id) + "/" + ctx.source_digest })
+}
+
+// Reserved compiler namespace outside the source attribute grammar. Only the
+// private lowering view has this marker. Entries are single-use, including
+// when a lowering helper revisits an expression to synthesize another pod.
+const PCO_VIEW: String = "\n$kova.pco.v1/"
+
+fn slot(fid: u32, id: u32, stmt: bool) -> String {
+    return PCO_VIEW + hir_fmt_u32(fid) + (if stmt { "/s/" } else { "/e/" }) + hir_fmt_u32(id)
+}
+
+pub fn pco_prepare(hir: TypedHir, ctx: PcoContext, evidence: DomainVec[PcoEvidence],
+                   attrs: DomainMap[String, String]) -> bool {
+    let mut table = VerifiedFactTable.new()
+    for item in evidence {
+        let fact = item.fact
+        if !table.insert(move fact) { return false }
+    }
+    for item in evidence {
+        let site = item.fact.site_key
+        let stmt = site.operation_kind == "update.add" || site.operation_kind == "update.sub" ||
+            site.operation_kind == "update.mul"
+        let expected = pco_site(hir, ctx, item.function_id, item.hir_site_id, stmt) ?? { return false }
+        if !pco_accept(table, item, expected, ctx) { return false }
+        let key = slot(item.function_id, item.hir_site_id, stmt)
+        if attrs.insert(key, expected.operation_kind).is_some() { return false }
+    }
+    let _ = attrs.insert(PCO_VIEW, "enabled")
+    return true
+}
+
+pub fn pco_take(hir: TypedHir, fid: u32, id: u32, stmt: bool) -> u16 {
+    if !hir.attributes.contains(PCO_VIEW) { return 0 }
+    let key = slot(fid, id, stmt)
+    let op = hir.attributes.remove(key) ?? { return 0 }
+    if op == "index" { return CBPIR_FLAG_INBOUNDS }
+    if op == "option.some" { return CBPIR_IF_VERIFIED }
+    return CBPIR_FLAG_NO_OVERFLOW
+}
