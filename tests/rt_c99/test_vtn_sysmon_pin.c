@@ -257,7 +257,8 @@ static void test_channel_shutdown(bool pin) {
 
     /* Mirror retirement's gated pin read for TSan builds where the Kova
      * scheduler itself is uninstrumented. */
-    keel_sl_sched_layout_t* sched = (void*)sl;
+    extern void* kova_sl_sched_raw_ptr(uintptr_t handle);
+    keel_sl_sched_layout_t* sched = kova_sl_sched_raw_ptr((uintptr_t)sl);
     keel_os_mutex_t* gate = (void*)(uintptr_t)sched->gate;
     keel_os_mutex_lock(gate);
     keel_sl_task_layout_t* waiter = (void*)(uintptr_t)sched->wait_head;

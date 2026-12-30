@@ -4584,8 +4584,10 @@ static void test_scheduled_reactor_and_offload_ambient_cancel_unlink(void) {
      * immediately without re-parking. */
     keel_vthread_scope_cancel(scope);
     const int64_t susp_before_wake = keel_sl_global_stats().suspends;
-    keel_sl_park_notify(reactor_ctx, 0, 0);
-    keel_sl_park_notify(queued_ctx, 0, 0);
+    extern void* kova_sl_ctx_sched_task(keel_task_ctx_t* ctx);
+    extern int32_t kova_sl_wait_wake_cancel(void* task);
+    kova_sl_wait_wake_cancel(kova_sl_ctx_sched_task(reactor_ctx));
+    kova_sl_wait_wake_cancel(kova_sl_ctx_sched_task(queued_ctx));
     while (kova_sl_local_step(sched) != 0) {}
 
     require(keel_sl_global_stats().suspends == susp_before_wake,
@@ -4604,7 +4606,9 @@ static void test_scheduled_reactor_and_offload_ambient_cancel_unlink(void) {
     /* Canceling and waking the RUNNING offload task while worker is still inside callback(arg)
      * must keep it parked until the worker exits. */
     keel_vthread_scope_cancel(scope_running);
-    keel_sl_park_notify(running_ctx, 0, 0);
+    extern void* kova_sl_ctx_sched_task(keel_task_ctx_t* ctx);
+    extern int32_t kova_sl_wait_wake_cancel(void* task);
+    kova_sl_wait_wake_cancel(kova_sl_ctx_sched_task(running_ctx));
     while (kova_sl_local_step(sched) != 0) {}
     require(keel_atomic_i64_load(&running_exited, KEEL_MEM_ACQUIRE) == 0,
             "RUNNING scheduled offload task must wait for worker before completing");

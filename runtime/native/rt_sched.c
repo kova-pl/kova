@@ -172,6 +172,7 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     atomic_init(&sched->park.epoch, 0);
     atomic_init(&sched->park.sleepers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
+    atomic_init(&sched->next_timer_ns, UINT64_MAX);
     atomic_init(&sched->obs_query_epoch, 0);
     atomic_init(&sched->obs_request_tag, 0);
     /* Failed entropy disables resource edges for this scheduler. */

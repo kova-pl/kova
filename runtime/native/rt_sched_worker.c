@@ -30,8 +30,9 @@ uintptr_t kova_ws_owner(void) {
     return (uintptr_t)(kova_running_spare ? kova_running_spare->physical : current_worker);
 }
 
-/* The stackless registration gate serializes producers and inject_cursor.
- * Only the worker touches its deque bottom. Full rings fall back to mail. */
+/* Submissions select a worker with an atomic cursor so they remain safe
+ * outside the scheduler gate. Only the worker touches its deque bottom.
+ * Full rings fall back to mail. */
 void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wake) {
     ready_sched_t* sched = &pool->ready;
     ws_worker_t* owner = (ws_worker_t*)(uintptr_t)task->run.pin;
@@ -41,7 +42,8 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
     if (owner) {
         w = owner;
     } else if (!local) {
-        size_t index = sched->inject_cursor++ % sched->num_workers;
+        size_t index = atomic_fetch_add_explicit(&sched->inject_cursor, 1,
+                                                 memory_order_relaxed) % sched->num_workers;
         if (sched->policy) {
             const keel_sched_submit_view_t view = {
                 .worker_count = (uint32_t)sched->num_workers, .default_target = (uint32_t)index,
@@ -69,6 +71,16 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
     kova_sched_mail_push(w, lane, task);
     /* The shared epoch must broadcast pinned work to reach its owner. */
     kova_sched_idle_publish(sched, w, owner != NULL);
+}
+
+/* Stackless timer owners publish the next deadline outside the admission
+ * gate so workers can skip timer promotion when nothing is due. Zero denotes
+ * an empty deadline queue and becomes the UINT64_MAX sentinel. */
+void kova_ws_set_next_timer(keel_ws_sched_t* pool, uint64_t deadline_ns) {
+    if (!pool) return;
+    atomic_store_explicit(&pool->ready.next_timer_ns,
+                          deadline_ns ? deadline_ns : UINT64_MAX,
+                          memory_order_release);
 }
 
 static ready_task_t* take_mail(ws_worker_t* w, unsigned lane) {
@@ -178,7 +190,13 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
     ready_sched_t* sched = worker->sched;
     bool stolen = false;
     for (;;) {
-        if ((worker->pops & 15) != 0) {
+        bool timer_due = false;
+        if ((worker->pops & 15) == 0) {
+            uint64_t next_timer = atomic_load_explicit(&sched->next_timer_ns,
+                                                        memory_order_acquire);
+            if (next_timer != UINT64_MAX) timer_due = next_timer <= keel_monotonic_now_ns();
+        }
+        if (!timer_due) {
             ready_task_t* fast = worker_take(worker, &stolen, true);
             if (fast) {
                 worker_count_dispatch(worker, stolen);

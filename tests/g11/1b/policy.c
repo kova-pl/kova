@@ -3,7 +3,7 @@
 
 #define CHECK(x) do { if (!(x)) abort(); } while (0)
 extern keel_sl_sched_t* kova_sl_attach(keel_ws_sched_t*, size_t);
-extern void kova_sl_wait_wake(void*, int32_t);
+extern int32_t kova_sl_wait_wake_gen(void*, int32_t, uint32_t);
 extern void kova_sl_pressure_snapshot(void*, int64_t*);
 
 static unsigned calls;
@@ -63,7 +63,7 @@ int main(void) {
             CHECK(keel_monotonic_now_ns() < until);
         } while (snapshot[3] != 1);
         for (volatile int i = 0; i < 100000; ++i) {}
-        kova_sl_wait_wake(p.task, 0);
+        kova_sl_wait_wake_gen(p.task, 0, kova_sl_task_wait_gen(p.task));
         CHECK(!kova_sched_policy_facts());
         CHECK(keel_sl_sched_wait_idle(s, (int64_t)until));
         keel_sl_sched_destroy(s);
