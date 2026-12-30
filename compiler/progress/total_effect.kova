@@ -1,0 +1,81 @@
+package stage1.progress.total_effect
+
+import stage1.storage.vec.{DomainVec}
+
+pub const EFFECT_UNKNOWN: u32 = 1
+pub const EFFECT_DROP: u32 = 2
+pub const EFFECT_EXTERN: u32 = 4
+pub const EFFECT_DYNAMIC: u32 = 8
+pub const EFFECT_SUSPEND: u32 = 16
+pub const EFFECT_PINNED: u32 = 32
+
+pub struct TotalEffect {
+    pub flags: u32,
+}
+
+pub fn join_effect(a: TotalEffect, b: TotalEffect) -> TotalEffect {
+    return TotalEffect { flags: a.flags | b.flags }
+}
+
+// Reverse edges include one entry per call site, including implicit destructors.
+// pending counts are also used by the bottom-up work bound.
+pub struct CallGraph {
+    pub local: DomainVec[TotalEffect],
+    pub callers: DomainVec[DomainVec[i64]],
+    pub pending: DomainVec[i64],
+}
+
+impl CallGraph {
+    pub fn new(count: i64) -> CallGraph {
+        let graph = CallGraph {
+            local: DomainVec[TotalEffect].with_capacity(count),
+            callers: DomainVec[DomainVec[i64]].with_capacity(count),
+            pending: DomainVec[i64].with_capacity(count),
+        }
+        for i in 0..count {
+            graph.local.push(TotalEffect { flags: 0 })
+            graph.callers.push(DomainVec[i64].new())
+            graph.pending.push(0)
+        }
+        return graph
+    }
+
+    pub fn record(self, id: i64, flags: u32) -> void {
+        let mut bits = flags
+        if (flags & (EFFECT_EXTERN | EFFECT_DYNAMIC)) != 0 { bits = bits | EFFECT_UNKNOWN }
+        self.local.set(id, join_effect(self.local.index_get(id), TotalEffect { flags: bits }))
+    }
+
+    pub fn call(self, caller: i64, target: i64, implicit_drop: bool) -> void {
+        if implicit_drop { self.record(caller, EFFECT_DROP) }
+        if target < 0 || target >= self.local.len() {
+            self.record(caller, EFFECT_UNKNOWN)
+            return
+        }
+        self.callers.index_get(target).push(caller)
+        self.pending.set(caller, self.pending.index_get(caller) + 1)
+    }
+}
+
+// Each bit can enter a row only once, even in a recursive component.
+pub fn close_effects(graph: CallGraph) -> DomainVec[TotalEffect] {
+    let rows = graph.local.clone()
+    let queue = DomainVec[i64].new()
+    defer queue.destroy()
+    for i in 0..rows.len() {
+        if rows.index_get(i).flags != 0 { queue.push(i) }
+    }
+    while let Some(id) = queue.pop() {
+        let parents = graph.callers.index_get(id)
+        for i in 0..parents.len() {
+            let parent = parents.index_get(i)
+            let old = rows.index_get(parent)
+            let next = join_effect(old, rows.index_get(id))
+            if next.flags != old.flags {
+                rows.set(parent, next)
+                queue.push(parent)
+            }
+        }
+    }
+    return rows
+}
