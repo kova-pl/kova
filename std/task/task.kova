@@ -23,6 +23,7 @@ extern "C" fn keel_vthread_call_entry(entry: i64, arg: i64) -> void
 extern "C" fn kova_sl_permit_reserve(handle: i64, scoped: bool, init: RootInit, job: i64) -> i32
 @no_suspend
 extern "C" fn kova_sl_permit_resolve(job: i64, commit: bool) -> void
+extern "C" fn keel_rt_host_sleep_ms(ms: i64) -> void
 extern "C" fn kova_carrier_yield_once() -> void
 extern "C" fn keel_vthread_pump(manager: i64, limit: i64) -> i64
 extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
@@ -769,7 +770,12 @@ impl LimitMgr {
             // Local children need their owner to dispatch cancellation.
             // Stop as soon as this scope drains, leaving siblings alone.
             unsafe { keel_vthread_scope_cancel(scope) }
-            while !unsafe { keel_vthread_scope_poll(scope) } && inner.pump(1) > 0 {}
+            while !unsafe { keel_vthread_scope_poll(scope) } {
+                let progress = inner.pump(1)
+                if progress < 0 { break }
+                // A shielded cleanup may only become runnable on a timer tick.
+                if progress == 0 { unsafe { keel_rt_host_sleep_ms(1) } }
+            }
             unsafe { keel_vthread_scope_destroy(scope) }
         }
         let raw = state.raw()
