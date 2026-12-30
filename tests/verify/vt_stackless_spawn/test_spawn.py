@@ -90,7 +90,9 @@ class StacklessSpawn(unittest.TestCase):
 
     def test_provider_callback_abi(self):
         llvm, _ = self.ir(HERE / "provider/provider.kova")
-        self.assertRegex(llvm, r'call i64 @".*__\$closure_fn_\d+"\(ptr ')
+        # The local increment closure captures nothing. Only the incoming
+        # suspending callback below takes an environment and task context.
+        self.assertRegex(llvm, r'call i64 @".*__\$closure_fn_\d+"\(i64 %\d+\)')
         self.assertNotIn("$sl_vinit", llvm)
         self.assertRegex(llvm, r'call ptr %\d+\(ptr %\d+, ptr %"\$ctx\.1", i64 .*ptr ')
         log = self.kova("run", HERE / "consumer/main.kova")
