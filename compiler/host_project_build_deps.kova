@@ -170,6 +170,19 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
         if !hpb_is_dir(root) || dep.fingerprint != 0 || dep.version != "" {
             return Err("invalid unversioned extension root " + root)
         }
+        let mut i = 0
+        while i < state.sources.len() {
+            let prior = state.sources.index_get(i)
+            if prior.package == dep.package {
+                if prior.root != root {
+                    return Err("conflicting extension roots for `" + dep.package + "`: " + prior.root + " and " + root)
+                }
+                if prior.importer == importer.name && prior.alias == dep.alias {
+                    return Ok(void)
+                }
+            }
+            i += 1
+        }
         let mut extension = domain_manifest_new()
         extension.name = dep.package
         state.sources.push(DependencySource { root: root, alias: dep.alias, package: dep.package,
@@ -187,7 +200,8 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Do
         None => None,
     }
     let parsed = hpb_manifest(root, file, workspace) catch err {
-        return Err("cannot resolve imported module `" + dep.alias + "` from dependency `" + dep.package + "`: " + err)
+        let mod_path = host_path_join(root, file)
+        return Err("cannot resolve imported module `" + dep.alias + "` from dependency `" + dep.package + "`: " + hpb_manifest_error_with_path(mod_path, err))
     }
     defer parsed.git_sources.drop()
     let mut retained = false
@@ -410,12 +424,37 @@ fn hpb_standalone_source(text: String, error: String) -> Result[bool, String] {
     return Ok(true)
 }
 
-fn hpb_has_dependencies(root: String) -> Result[bool, String] {
-    let text = hpb_read(host_path_join(root, "mod.kova"), HPB_FILE_LIMIT)?
+fn hpb_manifest_error_with_path(mod_path: String, error: String) -> String {
+    if build_text_starts(error, "mod.kova:") {
+        return mod_path + build_text_slice(error, 8, error.len())
+    }
+    if build_text_contains(error, mod_path) {
+        return error
+    }
+    return mod_path + ": " + error
+}
+
+pub fn hpb_check_manifest_error(root: String) -> Result[void, String] {
+    if root == "" { return Ok(void) }
+    let mod_path = host_path_join(root, "mod.kova")
+    if !hpb_is_file(mod_path) { return Ok(void) }
+    let text = hpb_read(mod_path, HPB_FILE_LIMIT)?
+    if workspace_is_source_module(text) { return Ok(void) }
     let doc = domain_parse_document(text) catch error {
-        let standalone = hpb_standalone_source(text, error) catch { return Err(error) }
+        return Err(hpb_manifest_error_with_path(mod_path, error))
+    }
+    domain_document_release(doc)
+    return Ok(void)
+}
+
+fn hpb_has_dependencies(root: String) -> Result[bool, String] {
+    let mod_path = host_path_join(root, "mod.kova")
+    let text = hpb_read(mod_path, HPB_FILE_LIMIT)?
+    let doc = domain_parse_document(text) catch error {
+        let full_error = hpb_manifest_error_with_path(mod_path, error)
+        let standalone = hpb_standalone_source(text, error) catch { return Err(full_error) }
         if standalone { return Ok(false) }
-        return Err(error)
+        return Err(full_error)
     }
     defer domain_document_release(doc)
     if let Some(m) = doc.package {

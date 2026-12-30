@@ -1296,8 +1296,14 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             if prior.package != dep.package { return Err("conflicting dependency alias " + dep.alias + " in " + dep.importer) }
         }
         let _ = bindings.insert(key, dep)
-        if starts_with(dep.package, "x.") {
-            let _ = bindings.insert(scan_path_join(dep.importer, dep.package), dep)
+        if dep.package == "x" || starts_with(dep.package, "x.") {
+            let pkg_key = scan_path_join(dep.importer, dep.package)
+            if let Some(prior) = bindings.get(pkg_key) {
+                if prior.root != dep.root {
+                    return Err("conflicting extension roots for `" + dep.package + "` in " + dep.importer + ": " + prior.root + " and " + dep.root)
+                }
+            }
+            let _ = bindings.insert(pkg_key, dep)
         }
         // A consumer can itself be nested under its provider (e.g. tests/unit).
         let _ = providers.insert(dep.importer, true)
@@ -1316,6 +1322,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
 
     let entry_abs = scan_normalize_path(roots.entry_file)
     if str_eq(entry_abs, "") || !scan_file_exists(entry_abs) {
+        if roots.project_root != "" { hpb_check_manifest_error(roots.project_root)? }
         return Err("cannot locate entry .kova file for '" + target_input + "'")
     }
     let include_tests = ends_with(entry_abs, "_test.kova")
@@ -1524,7 +1531,14 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
             let same_package = binding.is_none() && scan_resolve_same_package_import(imp, cur_dir, declared, include_tests, resolved_files)
             let resolved = if let Some(dep) = binding {
                 let suffix = if end == str_len(imp) { "" } else { str_slice(imp, end + 1, str_len(imp)) }
-                scan_resolve_dependency(dep.source, dep.entry, suffix, include_tests, resolved_files)
+                let ok_dep = scan_resolve_dependency(dep.source, dep.entry, suffix, include_tests, resolved_files)
+                if !ok_dep && suffix == "" && dep.entry == "" && starts_with(dep.package, "x.") {
+                    let leaf = scan_pkg_leaf_name(dep.package)
+                    scan_try_resolve_under_base_exact(dep.source, dep.package, leaf, leaf, include_tests, resolved_files) ||
+                        scan_collect_dir_kova_files(dep.source, dep.package, include_tests, resolved_files)
+                } else {
+                    ok_dep
+                }
             } else {
                 same_package || (scan_bound_import(roots, locked_dep_roots, importer, imp, include_tests, resolved_files)?) || scan_resolve_import_files_from(imp, cur_dir, roots, include_tests, resolved_files)
             }
@@ -4667,6 +4681,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     roots.destroy()
     let (has_locked_deps, root_entry, dep_roots) = lock_result catch error { return qbuild_err(error) }
     defer dep_roots.destroy()
+    if scan_dir_exists(target) && project_root != "" {
+        hpb_check_manifest_error(project_root) catch error { return qbuild_err(error) }
+    }
     let prove_stats = driver_has_option(plan, "--prove-stats")
     let emit_analysis_raw = driver_option(plan, "--emit-analysis") ?? { "" }
     let emit_analysis_path = if emit_analysis_raw != "" && plan.session.cwd != "" && !path_is_abs(emit_analysis_raw) {
