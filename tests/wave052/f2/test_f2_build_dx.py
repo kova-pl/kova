@@ -81,10 +81,22 @@ class LaneF2BuildDxTests(unittest.TestCase):
 
     def test_archive_byte_mutation_invalidation_contract(self) -> None:
         qbuild = (REPO_ROOT / "compiler/kova_query_build.kova").read_text(encoding="utf-8")
-        # Content hashing must be wired into link fingerprint / noop cache paths.
+        lllink = (REPO_ROOT / "compiler/llvm_lower_link.kova").read_text(encoding="utf-8")
+        # Content hashing must be wired into link fingerprint and noop manifest paths (F2).
         self.assertIn("qbuild_link_archive_content", qbuild)
         self.assertIn("qbuild_link_archive_digest", qbuild)
         self.assertIn("qbuild_link_identity_v2", qbuild)
+        self.assertIn("const QBUILD_NOOP_VERSION: u32 = 3", qbuild)
+        self.assertIn("kova-m31-noop-v6", qbuild)
+        self.assertIn("qbuild_resolve_all_link_archives", qbuild)
+        # Oversized archives (> 256 MiB) must disable cache reuse cleanly instead of aborting (F3).
+        self.assertIn("const QBUILD_MAX_ARCHIVE_HASH_BYTES: i64 = 268435456", qbuild)
+        self.assertIn("if cst.size > QBUILD_MAX_ARCHIVE_HASH_BYTES { return Ok((canonical, \"\")) }", qbuild)
+        self.assertIn('if str_eq(cdigest, "") { return Ok("") }', qbuild)
+        self.assertIn('if err == "CAS blob exceeds read limit"', lllink)
+        # -l:<name> must search only ordered search dirs, never cwd first (F4).
+        self.assertIn("fn qbuild_resolve_search_archive", qbuild)
+        self.assertIn("qbuild_resolve_search_archive(name, dirs)", qbuild)
         # Verify archive byte mutation changes the file digest even with identical length.
         a = self.root / "libnative_fixture.a"
         a.write_bytes(b"!<arch>\n" + b"A" * 64)
@@ -93,6 +105,18 @@ class LaneF2BuildDxTests(unittest.TestCase):
         h2 = hashlib.blake2b(a.read_bytes(), digest_size=32).hexdigest()
         self.assertEqual(a.stat().st_size, len(b"!<arch>\n") + 64)
         self.assertNotEqual(h1, h2)
+
+    def test_msvc_discovery_lifetime_and_partial_env_contract(self) -> None:
+        msvc = (REPO_ROOT / "compiler/driver_msvc_discovery.kova").read_text(encoding="utf-8")
+        # F1: msvc_ascii_lower must return an owned copy, never borrowed buf_as_str(b) with deferred free.
+        lower_idx = msvc.index("fn msvc_ascii_lower(")
+        lower_body = msvc[lower_idx : lower_idx + 400]
+        self.assertIn("return copy_string(buf_as_str(b))", lower_body)
+        # F5: independently valid explicit LIB / INCLUDE must be preserved across discovery.
+        self.assertIn("if env_libs_valid {", msvc)
+        self.assertIn("result.lib_dirs = env_libs", msvc)
+        self.assertIn("if env_includes_valid {", msvc)
+        self.assertIn("result.include_dirs = env_includes", msvc)
 
     def test_print_link_args_json_schema_contract(self) -> None:
         src = (REPO_ROOT / "compiler/driver_link_args.kova").read_text(encoding="utf-8")
@@ -303,9 +327,25 @@ class LaneF2BuildDxTests(unittest.TestCase):
         self.assertIn("pub fn hir_subst_type_list_at", model_src)
         self.assertIn("pub fn hir_subst_type_at", model_src)
         self.assertIn("fn mono_subst_type_at", mono_src)
+        self.assertIn("fn mono_signature_type_at", mono_src)
         self.assertIn("hir_subst_array_len_at(hir, r.second, mctx.targs, span)", mono_src)
+        self.assertIn("hir_subst_type_list_at(hir, oloc.type_id, targs, loc_span)", mono_src)
+        self.assertIn("mono_signature_type_at(hir, opm.type_id, targs, spec_span)", mono_src)
+        self.assertIn("mono_signature_type_at(hir, orig_f.ret_type, targs, spec_span)", mono_src)
         self.assertIn("hir_subst_type_list_at(hir, f.ret_type, expl_targs, node.span)", call_src)
         self.assertIn("hir_subst_type_list_at(hir, mf.ret_type, targs, node.span)", call_src)
+        # F6: nested field-projection, errunion, and fn-pointer recursion must propagate span.
+        fn_ptr_idx = model_src.index("if r.kind == HIR_TY_FNPTR")
+        fn_ptr_block = model_src[fn_ptr_idx : fn_ptr_idx + 500]
+        self.assertIn("hir_subst_type_at(hir, r.first, targs, variable, span)", fn_ptr_block)
+        self.assertNotIn("hir_subst_type(hir, r.first, targs, variable)", fn_ptr_block)
+        proj_idx = model_src.index("if r.kind == HIR_TY_FIELD_PROJ")
+        proj_block = model_src[proj_idx : proj_idx + 300]
+        self.assertIn("hir_subst_type_at(hir, r.first, targs, variable, span)", proj_block)
+        self.assertIn("hir_subst_type_at(hir, r.second, targs, variable, span)", proj_block)
+        eu_idx = model_src.index("if r.kind == HIR_TY_ERRUNION")
+        eu_block = model_src[eu_idx : eu_idx + 400]
+        self.assertIn("hir_subst_type_at(hir, hir.pool.extra_at", eu_block)
 
         self.write(
             "dep/mod.kova",

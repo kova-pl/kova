@@ -2018,10 +2018,20 @@ fn qbuild_find_in_dirs(name: String, dirs: DomainVec[String]) -> String {
     return ""
 }
 
+const QBUILD_MAX_ARCHIVE_HASH_BYTES: i64 = 268435456
+
 fn qbuild_resolve_archive_path(path: String, dirs: DomainVec[String]) -> String {
     if str_eq(path, "") { return "" }
     if query_stat_file(path).exists { return path }
     return qbuild_find_in_dirs(path, dirs)
+}
+
+fn qbuild_resolve_search_archive(name: String, dirs: DomainVec[String]) -> String {
+    if str_eq(name, "") { return "" }
+    if path_is_abs(name) || qbuild_has_path_separator(name) {
+        return if query_stat_file(name).exists { name } else { "" }
+    }
+    return qbuild_find_in_dirs(name, dirs)
 }
 
 fn qbuild_collect_env_link_dirs() -> DomainVec[String] {
@@ -2094,7 +2104,7 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) ->
         }
         if starts_with(entry, "-l:") {
             let name = if str_len(entry) > 3 { str_slice(entry, 3, str_len(entry)) } else { "" }
-            let resolved = qbuild_resolve_archive_path(name, dirs)
+            let resolved = qbuild_resolve_search_archive(name, dirs)
             if str_eq(resolved, "") { return Err("cannot resolve link archive: " + entry) }
             files.push(resolved)
             i += 1
@@ -2104,7 +2114,7 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) ->
             let name = str_slice(entry, 2, str_len(entry))
             let mut resolved = ""
             if qbuild_link_archive_name(name) {
-                resolved = qbuild_resolve_archive_path(name, dirs)
+                resolved = qbuild_resolve_search_archive(name, dirs)
             } else {
                 resolved = qbuild_find_in_dirs("lib" + name + ".a", dirs)
                 if str_eq(resolved, "") { resolved = qbuild_find_in_dirs(name + ".lib", dirs) }
@@ -2145,6 +2155,9 @@ pub fn qbuild_link_archive_content(path: String) -> Result[(String, String), Str
     if !st.exists { return Err("link archive not found: " + path) }
     let real = unsafe { keel_rt_host_realpath(path) }
     let canonical = if str_eq(real, "") { path } else { real }
+    let cst = query_stat_file(canonical)
+    if !cst.exists { return Err("link archive not found: " + canonical) }
+    if cst.size > QBUILD_MAX_ARCHIVE_HASH_BYTES { return Ok((canonical, "")) }
     let bytes = qbuild_read_file_bytes(canonical) catch { return Err("cannot read link archive: " + canonical) }
     defer bytes.drop()
     return Ok((canonical, qbuild_link_content_digest(bytes)))
@@ -2152,6 +2165,7 @@ pub fn qbuild_link_archive_content(path: String) -> Result[(String, String), Str
 
 pub fn qbuild_link_archive_digest(path: String, position: i64) -> Result[String, String] {
     let (canonical, content) = qbuild_link_archive_content(path)?
+    if str_eq(content, "") { return Ok("") }
     return Ok("archive-v2|pos=" + i64_text(position) + "|path=" + canonical + "|bytes=" + content)
 }
 
@@ -2222,6 +2236,56 @@ fn qbuild_link_runtime_plan(cfg: QbuildBackendConfig, backend_opts: LilBackendOp
     return Ok((pre, post, profile))
 }
 
+fn qbuild_resolve_all_link_archives(cfg: QbuildBackendConfig, link_kind: u32, libraries_str: String,
+                                    rt_lib: String) -> Result[(DomainVec[String], DomainVec[String], String), String] {
+    let backend_opts = LilBackendOptions {
+        target: qbuild_resolve_direct_triple(cfg.target_triple),
+        cpu: cfg.env.cpu,
+        opt_level: cfg.opt_level,
+        sanitizer: cfg.sanitizer,
+        sanitize_mem: cfg.sanitize_mem,
+        obs_mode: cfg.obs_mode,
+        self_link: cfg.self_link,
+        release_symbols: cfg.release_symbols,
+        libraries: libraries_str,
+        global_cache_dir: "",
+        libc_mode: "",
+        direct_backend: cfg.direct_backend,
+        session: cfg.session,
+        keep_object: "",
+        inspect_shared: false,
+        freestanding_archive: cfg.freestanding_archive,
+        export_only: cfg.export_only,
+        package_object: false,
+        retain_debug_object: false,
+        split_dwarf_name: "",
+        split_dwarf_output: "",
+        verify_llvm: false,
+        wasm_debug: cfg.wasm_debug,
+        wasm_bridge: cfg.wasm_bridge,
+        require_materialization: false,
+        test_heap_budget: cfg.is_test,
+        release_cgus: false,
+        macho_hotpatch: false,
+    }
+    let roots = host_llvm_default_roots_for(cfg.session)
+    let (ext_files, ext_dirs) = qbuild_collect_external_link_inputs(libraries_str, rt_lib) catch err { return Err(err) }
+    let (rt_pre, rt_post, runtime_profile) = qbuild_link_runtime_plan(cfg, backend_opts, link_kind, roots) catch err {
+        ext_files.destroy()
+        ext_dirs.destroy()
+        return Err(err)
+    }
+    defer { ext_files.destroy(); rt_pre.destroy(); rt_post.destroy() }
+    let archives = DomainVec[String].new()
+    let mut i: i64 = 0
+    while i < rt_pre.len() { archives.push(rt_pre.index_get(i)); i += 1 }
+    i = 0
+    while i < ext_files.len() { archives.push(ext_files.index_get(i)); i += 1 }
+    i = 0
+    while i < rt_post.len() { archives.push(rt_post.index_get(i)); i += 1 }
+    return Ok((archives, ext_dirs, runtime_profile))
+}
+
 fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
                            direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String]) -> Result[String, String] {
     let roots = host_llvm_default_roots_for(cfg.session)
@@ -2260,12 +2324,13 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
         let mut canonical = canonical_hint
         let mut content = ""
         if let Some(cached) = content_cache.get(canonical) {
-            content = cached
+            content = copy_string(cached)
         } else {
             let (cpath, cdigest) = qbuild_link_archive_content(apath) catch err { return Err(err) }
+            if str_eq(cdigest, "") { return Ok("") }
             canonical = cpath
             content = cdigest
-            let _ = content_cache.insert(canonical, content)
+            let _ = content_cache.insert(copy_string(canonical), copy_string(content))
         }
         archive_digests.push("archive-v2|pos=" + i64_text(ei) + "|path=" + canonical + "|bytes=" + content)
         ei += 1
@@ -2329,7 +2394,7 @@ fn qbuild_write_link_cache(cas_root: String, output: String, output_abs: String,
 // ── Top-Level Build-Manifest No-op Fastpath (Uniform for Direct & LLVM) ───────
 
 const QBUILD_NOOP_MAGIC: u32 = 0x464e514b // "KQNF"
-const QBUILD_NOOP_VERSION: u32 = 2
+const QBUILD_NOOP_VERSION: u32 = 3
 const QBUILD_NOOP_MAX_BYTES: i64 = 4194304 // 4 MiB
 const QBUILD_RACY_CLEAN_NS: i64 = 2000000000 // 2s racy-clean content hash guard
 
@@ -2432,7 +2497,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
 
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
-    buf_push_str(b, "kova-m31-noop-v5\n" + cfg.codegen_mode + "\n")
+    buf_push_str(b, "kova-m31-noop-v6\n" + cfg.codegen_mode + "\n")
     let strict = unsafe { keel_env_get("KOVA_REQUIRE_TYPE_OPENNESS") } == "1"
     buf_push_str(b, if strict { "openness=strict\n" } else { "openness=compat\n" })
     if query_cleanup_verify_enabled() { buf_push_str(b, "cleanup-verified-v1\n") }
@@ -2477,7 +2542,8 @@ fn qbuild_noop_manifest_rel(mf_key: String) -> String {
     return "m22-noop/" + mf_key + ".mf"
 }
 
-fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, sess: CompileSessionConfig) -> Option[(i64, i64)] {
+fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cfg: QbuildBackendConfig,
+                            link_kind: u32, libraries_str: String, sess: CompileSessionConfig) -> Option[(i64, i64)] {
     if str_eq(cas_root, "") || str_eq(mf_key, "") || str_eq(output, "") { return None }
     if sess.noop_fastpath_disabled { return None }
     let out_st = query_stat_file(output)
@@ -2548,12 +2614,40 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, se
         }
         fi += 1
     }
+    let Some(arch_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
+    pos += 4
+    let (live_archives, live_dirs, _live_rt) = qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, sess.rt_lib) catch { return None }
+    defer { live_archives.destroy(); live_dirs.destroy() }
+    if live_archives.len() != qdb_i64(arch_cnt_u) { return None }
+    let arch_digest_cache = DomainMap[String, String].new()
+    defer arch_digest_cache.destroy()
+    let mut ai: i64 = 0
+    while ai < qdb_i64(arch_cnt_u) {
+        let Some((apath, next_pos)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
+        let Some((stored_digest, next_pos2)) = qnoop_read_str(data, base, next_pos, payload_end) else { return None }
+        pos = next_pos2
+        if str_eq(stored_digest, "") || !str_eq(live_archives.index_get(ai), apath) { return None }
+        let real_ap = unsafe { keel_rt_host_realpath(apath) }
+        let cache_key = if str_eq(real_ap, "") { apath } else { real_ap }
+        let mut live_digest = ""
+        if let Some(cached) = arch_digest_cache.get(cache_key) {
+            live_digest = copy_string(cached)
+        } else {
+            let (cpath, cdigest) = qbuild_link_archive_content(apath) catch { return None }
+            if str_eq(cdigest, "") { return None }
+            live_digest = cdigest
+            let _ = arch_digest_cache.insert(copy_string(cpath), copy_string(live_digest))
+        }
+        if !str_eq(live_digest, stored_digest) { return None }
+        ai += 1
+    }
     if pos != payload_end { return None }
     return Some((builtin.bitcast[i64](pkgs_u), builtin.bitcast[i64](hits_u)))
 }
 
 fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, db: QueryDb,
-                              graph: QbuildGraphInfo, libraries_str: String, rt_lib: String, total_pkgs: i64, total_hits: i64) -> void {
+                              graph: QbuildGraphInfo, cfg: QbuildBackendConfig, link_kind: u32,
+                              libraries_str: String, rt_lib: String, total_pkgs: i64, total_hits: i64) -> void {
     if str_eq(cas_root, "") || str_eq(mf_key, "") || str_eq(output, "") { return }
     let out_st = query_stat_file(output)
     if !out_st.exists || out_st.size <= 0 { return }
@@ -2621,8 +2715,8 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         }
     }
 
-    let (ext_files, ext_dirs) = qbuild_collect_external_link_inputs(libraries_str, rt_lib) catch { return }
-    defer { ext_files.destroy(); ext_dirs.destroy() }
+    let (all_archives, ext_dirs, _rt_profile) = qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, rt_lib) catch { return }
+    defer { all_archives.destroy(); ext_dirs.destroy() }
     i = 0
     while i < ext_dirs.len() {
         let ed = ext_dirs.index_get(i)
@@ -2639,32 +2733,33 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         }
         i += 1
     }
+    let arch_digests = DomainVec[String].new()
+    arch_digests.reserve(all_archives.len())
+    defer arch_digests.drop()
+    let arch_cache = DomainMap[String, String].new()
+    defer arch_cache.destroy()
     i = 0
-    while i < ext_files.len() {
-        let ep = ext_files.index_get(i)
+    while i < all_archives.len() {
+        let ep = all_archives.index_get(i)
         i += 1
-        if str_eq(ep, "") || file_seen.contains(ep) { continue }
-        let est = query_stat_file(ep)
-        if !est.exists { return }
-        let ep_real = unsafe { keel_rt_host_realpath(ep) }
-        let read_path = if str_eq(ep_real, "") { ep } else { ep_real }
-        let ebytes = qbuild_read_file_bytes(read_path) catch { return }
-        let ehash = query_hash_bytes_fnv64(ebytes)
-        ebytes.drop()
-        let _ = file_seen.insert(ep, true)
-        file_paths.push(ep)
-        file_sizes.push(est.size)
-        file_mtimes.push(est.mtime_ns)
-        file_hashes.push(ehash)
-        if !str_eq(ep_real, "") && !str_eq(ep_real, ep) && !file_seen.contains(ep_real) {
-            let rst = query_stat_file(ep_real)
-            if !rst.exists { return }
-            let _ = file_seen.insert(ep_real, true)
-            file_paths.push(ep_real)
-            file_sizes.push(rst.size)
-            file_mtimes.push(rst.mtime_ns)
-            file_hashes.push(ehash)
+        if str_eq(ep, "") { return }
+        let pdir = scan_path_dirname(ep)
+        if !str_eq(pdir, "") && !dir_seen.contains(pdir) {
+            let _ = dir_seen.insert(pdir, true)
+            dir_paths.push(pdir)
         }
+        let ep_real = unsafe { keel_rt_host_realpath(ep) }
+        let cache_key = if str_eq(ep_real, "") { ep } else { ep_real }
+        let mut adigest = ""
+        if let Some(cached) = arch_cache.get(cache_key) {
+            adigest = copy_string(cached)
+        } else {
+            let (cpath, cdigest) = qbuild_link_archive_content(ep) catch { return }
+            if str_eq(cdigest, "") { return }
+            adigest = cdigest
+            let _ = arch_cache.insert(copy_string(cpath), copy_string(adigest))
+        }
+        arch_digests.push(adigest)
     }
 
     let bytes = DomainBytes.owned_with_capacity(1024) catch { return }
@@ -2709,6 +2804,14 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         if !qnoop_put_u64(bytes, builtin.bitcast[u64](file_sizes.index_get(i))) { return }
         if !qnoop_put_u64(bytes, builtin.bitcast[u64](file_mtimes.index_get(i))) { return }
         if !qnoop_put_u64(bytes, file_hashes.index_get(i)) { return }
+        i += 1
+    }
+
+    if !qnoop_put_u32(bytes, qdb_u32(all_archives.len())) { return }
+    i = 0
+    while i < all_archives.len() {
+        if !qnoop_put_str(bytes, all_archives.index_get(i)) { return }
+        if !qnoop_put_str(bytes, arch_digests.index_get(i)) { return }
         i += 1
     }
 
@@ -4881,7 +4984,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let mf_key_early = qbuild_noop_manifest_key(
             input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode, dep_roots,
         )
-        if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early, sess) {
+        if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early, cfg_early, link_kind_early, libraries_str, sess) {
             kova_obs_cache_stat(mf_hits, 0)
             host_set_build_timing_metric(timings, 7, 0)
             host_set_build_timing_metric(timings, 8, 0)
@@ -5580,7 +5683,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         host_set_build_timing_metric(timings, 8, total_misses)
         if link_kind == 1 { kova_obs_cached_symbols(output, obs_mode, release_symbols) }
         if !str_eq(noop_mf_key, "") {
-            qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits)
+            qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, total_hits)
         }
         qbuild_emit_trace("build", "", rep, total_hits, total_misses, sess.zero_kir_trace)
         return 0
@@ -5663,7 +5766,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         } else {
             qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
         }
-        qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len())
+        qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, cfg, link_kind, libraries_str, sess.rt_lib, rep.total_pkgs, objects.len())
     }
     if !str_eq(emit_depfile_path, "") {
         let df_buf = buf_new()

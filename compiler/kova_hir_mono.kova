@@ -1144,11 +1144,15 @@ fn mono_remap_local(mctx: MonoCloneCtx, lid: LocalId) -> LocalId {
 }
 
 // A projection stores its root type ID in first, not a parameter index.
-fn mono_signature_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
-    if !hir.pool.is_trait_projection(tid) { return hir_subst_type_list(hir, tid, targs) }
-    let root = hir_subst_type_list(hir, hir.pool.trait_projection_root(tid), targs)
+fn mono_signature_type_at(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], span: AstSpan) -> TypeId {
+    if !hir.pool.is_trait_projection(tid) { return hir_subst_type_list_at(hir, tid, targs, span) }
+    let root = hir_subst_type_list_at(hir, hir.pool.trait_projection_root(tid), targs, span)
     let projected = hir_unique_trait_assoc_projection(hir, root, hir.pool.trait_projection_name(tid))
     return if projected == HIR_NONE { tid } else { projected }
+}
+
+fn mono_signature_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
+    return mono_signature_type_at(hir, tid, targs, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
 }
 
 fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
@@ -2798,13 +2802,18 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             let sync_cb_locals = DomainMap[i64, u32].with_capacity(4)
             let susp_cb_locals = DomainMap[i64, u32].with_capacity(4)
 
+            let spec_span = if call_eid != HIR_NONE && hir_i64(call_eid) < hir.exprs.len() {
+                let cs = hir.exprs.index_get(hir_i64(call_eid)).span
+                if cs.line > 0 { cs } else { orig_f.span }
+            } else { orig_f.span }
             // Clone locals with substituted types
             let mut li: i64 = 0
             while li < hir_i64(orig_local_len) {
                 let olid = orig_local_start + hir_u32(li)
                 let oloc = hir.locals.index_get(hir_i64(olid))
                 let nlid = hir_u32(hir.locals.len())
-                let nty = hir_subst_type_list(hir, oloc.type_id, targs)
+                let loc_span = if oloc.span.line > 0 { oloc.span } else { spec_span }
+                let nty = hir_subst_type_list_at(hir, oloc.type_id, targs, loc_span)
                 hir.locals.push(HirLocal {
                     local_id: nlid,
                     name_sym: oloc.name_sym,
@@ -2846,7 +2855,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             let mut pi: i64 = 0
             while pi < hir_i64(orig_f.param_len) {
                 let opm = hir.params.index_get(hir_i64(orig_f.param_start) + pi)
-                let mut npty = mono_signature_type(hir, opm.type_id, targs)
+                let mut npty = mono_signature_type_at(hir, opm.type_id, targs, spec_span)
                 let nplid = if opm.local_id != HIR_NONE { local_map.get(hir_i64(opm.local_id)) ?? HIR_NONE } else { HIR_NONE }
                 if has_eff && pi < 64 {
                     let bit: u64 = 1 << builtin.bitcast[u64](pi)
@@ -2892,7 +2901,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 hir.module.local_namespace
             } else { hir.module.pkg_name }, local_spec_name, false, false, false)
             let upstream = shared && hir.imported_shared_monos.contains(spec_link)
-            let spec_ret = mono_signature_type(hir, orig_f.ret_type, targs)
+            let spec_ret = mono_signature_type_at(hir, orig_f.ret_type, targs, spec_span)
             let mut spec_flags = (orig_f.cbpir_flags & ~(CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_IMPORTED)) | CBPIR_FN_WEAK_ODR
             if upstream {
                 spec_flags = (spec_flags & ~CBPIR_FN_WEAK_ODR) | CBPIR_FN_IMPORTED | CBPIR_FN_PACKAGE_ABI
@@ -3026,7 +3035,8 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                         let mut nl = hir.locals.index_get(hir_i64(nlid))
                         let mut changed = false
                         if !sync_cb_locals.contains(hir_i64(nlid)) {
-                            let updated_ty = mono_subst_type_at(hir, mctx, oloc.type_id, oloc.span)
+                            let back_span = if oloc.span.line > 0 { oloc.span } else { spec_span }
+                            let updated_ty = mono_subst_type_at(hir, mctx, oloc.type_id, back_span)
                             if updated_ty != nl.type_id {
                                 nl.type_id = updated_ty
                                 nl.is_unique = hir.pool.is_unique(updated_ty)
