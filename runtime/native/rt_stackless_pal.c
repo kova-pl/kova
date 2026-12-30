@@ -38,7 +38,7 @@ typedef struct sl_task_slab_pool {
     size_t num_buckets;
     size_t allocation_bytes;
     sl_task_slab_bucket_t* buckets;
-    keel_os_mutex_t spill_gate;
+    keel_lightlock_t spill_gate;
     void* spill_head;
     size_t spill_count;
 } sl_task_slab_pool_t;
@@ -676,15 +676,7 @@ static sl_task_slab_pool_t* sl_task_slab_pool_create(size_t workers, size_t allo
         return NULL;
     }
     memset(buckets, 0, bsize);
-    if (!keel_os_mutex_init(&pool->spill_gate)) {
-#if defined(_WIN32)
-        _aligned_free(buckets);
-#else
-        free(buckets);
-#endif
-        free(pool);
-        return NULL;
-    }
+    keel_lightlock_init(&pool->spill_gate);
     pool->buckets = (sl_task_slab_bucket_t*)buckets;
     for (size_t i = 0; i < num_buckets; ++i) {
         atomic_init(&pool->buckets[i].remote_head, NULL);
@@ -738,7 +730,7 @@ static void sl_task_slab_pool_destroy(sl_task_slab_pool_t* pool) {
     if (local_frees) atomic_fetch_add_explicit(&g_slab_local_frees, local_frees, memory_order_relaxed);
     if (remote_frees) atomic_fetch_add_explicit(&g_slab_remote_frees, remote_frees, memory_order_relaxed);
     if (drained) atomic_fetch_add_explicit(&g_slab_drain_frees, drained, memory_order_relaxed);
-    keel_os_mutex_destroy(&pool->spill_gate);
+    keel_lightlock_destroy(&pool->spill_gate);
 #if defined(_WIN32)
     _aligned_free(pool->buckets);
 #else
@@ -760,7 +752,7 @@ static void sl_spill_push_chain(sl_task_slab_pool_t* pool, void* head, void* tai
     if (!head || count == 0u) return;
     void* overflow = NULL;
     uint64_t pushed = 0u;
-    keel_os_mutex_lock(&pool->spill_gate);
+    keel_lightlock_lock(&pool->spill_gate);
     if (pool->spill_count < KEEL_TASK_SLAB_SPILL_CAP) {
         size_t room = KEEL_TASK_SLAB_SPILL_CAP - pool->spill_count;
         if (count <= room) {
@@ -782,7 +774,7 @@ static void sl_spill_push_chain(sl_task_slab_pool_t* pool, void* head, void* tai
     } else {
         overflow = head;
     }
-    keel_os_mutex_unlock(&pool->spill_gate);
+    keel_lightlock_unlock(&pool->spill_gate);
     if (pushed) atomic_fetch_add_explicit(&g_slab_spill_pushes, pushed, memory_order_relaxed);
     if (overflow) {
         uint64_t freed = sl_free_task_chain(overflow);
@@ -793,7 +785,7 @@ static void sl_spill_push_chain(sl_task_slab_pool_t* pool, void* head, void* tai
 static void* sl_spill_pop_batch(sl_task_slab_pool_t* pool, size_t max_count, size_t* out_count) {
     void* head = NULL;
     size_t n = 0;
-    keel_os_mutex_lock(&pool->spill_gate);
+    keel_lightlock_lock(&pool->spill_gate);
     if (pool->spill_head && max_count > 0u) {
         head = pool->spill_head;
         void* tail = head;
@@ -806,7 +798,7 @@ static void* sl_spill_pop_batch(sl_task_slab_pool_t* pool, size_t max_count, siz
         sl_task_platform_of((sl_task_view_t*)tail)->slab_next = NULL;
         pool->spill_count -= n;
     }
-    keel_os_mutex_unlock(&pool->spill_gate);
+    keel_lightlock_unlock(&pool->spill_gate);
     if (n) atomic_fetch_add_explicit(&g_slab_spill_pops, n, memory_order_relaxed);
     *out_count = n;
     return head;

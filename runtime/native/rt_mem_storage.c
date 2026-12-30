@@ -35,6 +35,7 @@ KEEL_WASM_ABI void keel_mem_spin_pause(void) {
 #include <malloc.h>
 #endif
 #include "rt_alloc_alignment.h"
+#include "rt_lightlock.h"
 void* keel_mem_aligned_alloc(size_t alignment, size_t size) {
 #if defined(_WIN32)
     return _aligned_malloc(size, alignment);
@@ -286,26 +287,11 @@ _Static_assert(sizeof(keel_island_t) == 88 &&
                "native island census ABI");
 #endif
 
-#if defined(_WIN32)
-static keel_os_mutex_t chunk_gate;
-static INIT_ONCE chunk_once = INIT_ONCE_STATIC_INIT;
+static keel_lightlock_t chunk_gate = KEEL_LIGHTLOCK_INIT;
 
-static BOOL CALLBACK chunk_gate_init(PINIT_ONCE once, PVOID arg, PVOID* context) {
-    (void)once; (void)arg; (void)context;
-    return keel_os_mutex_init(&chunk_gate);
-}
+void keel_mem_lock_chunks(void) { keel_lightlock_lock(&chunk_gate); }
 
-void keel_mem_lock_chunks(void) {
-    if (!InitOnceExecuteOnce(&chunk_once, chunk_gate_init, NULL, NULL)) abort();
-    keel_os_mutex_lock(&chunk_gate);
-}
-#else
-static keel_os_mutex_t chunk_gate = KEEL_OS_MUTEX_INITIALIZER;
-
-void keel_mem_lock_chunks(void) { keel_os_mutex_lock(&chunk_gate); }
-#endif
-
-void keel_mem_unlock_chunks(void) { keel_os_mutex_unlock(&chunk_gate); }
+void keel_mem_unlock_chunks(void) { keel_lightlock_unlock(&chunk_gate); }
 
 #if defined(KOVA_RT_COMPILE_ASAN)
 bool keel_mem_asan_active(void) { return true; }

@@ -97,7 +97,7 @@ typedef struct {
 } fifo_t;
 
 struct keel_sched_edf {
-    keel_os_mutex_t gate;
+    keel_lightlock_t gate;
     edf_entry_t* heap;
     size_t count, capacity;
     uint64_t sequence;
@@ -112,7 +112,7 @@ uint32_t kova_sched_priority_lane(bool, bool, bool, bool, bool, uint32_t, uint32
 static void edf_free(keel_sched_edf_t* queues, size_t count) {
     if (!queues) return;
     for (size_t i = 0; i < count; ++i) {
-        keel_os_mutex_destroy(&queues[i].gate);
+        keel_lightlock_destroy(&queues[i].gate);
         free(queues[i].heap);
     }
     free(queues);
@@ -122,10 +122,7 @@ static bool edf_init(ready_sched_t* sched) {
     keel_sched_edf_t* queues = calloc(sched->num_workers, sizeof(*queues));
     if (!queues) return false;
     for (size_t i = 0; i < sched->num_workers; ++i) {
-        if (!keel_os_mutex_init(&queues[i].gate)) {
-            edf_free(queues, i);
-            return false;
-        }
+        keel_lightlock_init(&queues[i].gate);
     }
     sched->edf = queues;
     return true;
@@ -166,7 +163,7 @@ static fifo_t* fifo(keel_sched_edf_t* q, unsigned lane) {
 bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
     if (!worker->sched->edf || task->run.pin) return false;
     keel_sched_edf_t* q = &worker->sched->edf[worker->index];
-    keel_os_mutex_lock(&q->gate);
+    keel_lightlock_lock(&q->gate);
     bool empty = !q->count && !q->cleanup.head && !q->queue[NORMAL].head &&
                  !q->queue[HIGH].head && !q->queue[BACKGROUND].head;
     bool accepted = true;
@@ -181,7 +178,7 @@ bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
         else queue->head = task;
         queue->tail = task;
     }
-    keel_os_mutex_unlock(&q->gate);
+    keel_lightlock_unlock(&q->gate);
     /* The Step-0 shared epoch may otherwise wake a different worker. */
     if (empty && accepted) kova_sched_idle_publish(worker->sched, worker, true);
     return accepted;
@@ -191,7 +188,7 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
     ready_sched_t* sched = worker->sched;
     if (!sched->edf) return NULL;
     keel_sched_edf_t* q = &sched->edf[worker->index];
-    keel_os_mutex_lock(&q->gate);
+    keel_lightlock_lock(&q->gate);
     bool outside = atomic_load(&worker->has_mail[KEEL_MAIL_PINNED]) ||
                    atomic_load(&worker->has_mail[KEEL_MAIL_STEALABLE]) ||
                    atomic_load(&sched->injection.has_tasks) || atomic_load(&worker->run_next) ||
@@ -221,7 +218,7 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
      * this worker must come back for another service turn. */
     bool retry = !task && (q->count || q->queue[NORMAL].head || q->queue[HIGH].head ||
                            q->queue[BACKGROUND].head);
-    keel_os_mutex_unlock(&q->gate);
+    keel_lightlock_unlock(&q->gate);
     if (retry) kova_sched_idle_publish(sched, worker, true);
     return task;
 }
@@ -229,7 +226,7 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
 bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task) {
     if (!worker->sched->edf) return false;
     keel_sched_edf_t* q = &worker->sched->edf[worker->index];
-    keel_os_mutex_lock(&q->gate);
+    keel_lightlock_lock(&q->gate);
     bool found = false;
     for (size_t i = 0; i < q->count; ++i) {
         if (q->heap[i].task == task) {
@@ -250,7 +247,7 @@ bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task) {
             prev = p;
         }
     }
-    keel_os_mutex_unlock(&q->gate);
+    keel_lightlock_unlock(&q->gate);
     return found;
 }
 
@@ -338,9 +335,9 @@ uint8_t kova_sched_current_priority(void) {
 bool kova_sched_edf_pending(ws_worker_t* worker) {
     if (!worker->sched->edf) return false;
     keel_sched_edf_t* q = &worker->sched->edf[worker->index];
-    keel_os_mutex_lock(&q->gate);
+    keel_lightlock_lock(&q->gate);
     bool pending = q->count || q->cleanup.head || q->queue[NORMAL].head ||
                    q->queue[HIGH].head || q->queue[BACKGROUND].head;
-    keel_os_mutex_unlock(&q->gate);
+    keel_lightlock_unlock(&q->gate);
     return pending;
 }

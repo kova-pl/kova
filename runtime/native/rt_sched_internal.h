@@ -6,6 +6,7 @@
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_os_crypto.h"
 #include "kova/runtime/rt_stackless.h"
+#include "rt_lightlock.h"
 #include "rt_sched_deque.h"
 #include "rt_sched_park.h"
 #include "rt_stackless_internal.h"
@@ -66,7 +67,7 @@ struct keel_sched_obs_worker {
     uint32_t worker_id;
     /* Protects live records, slot reuse and the registry links. A scan uses
      * trylock so a suspended publisher cannot hold up a scheduler boundary. */
-    keel_os_mutex_t gate;
+    keel_lightlock_t gate;
     obs_slots_t *first, *last;
     obs_slot_t* free;
     uint64_t births, phases[KEEL_OBS_WAIT_CHANNEL + 1];
@@ -94,7 +95,7 @@ struct keel_sched_obs_worker {
 _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) == 52, "KeelObsWire v1 entity fields");
 
 typedef struct {
-    keel_os_mutex_t gate;
+    keel_lightlock_t gate;
     atomic_bool has_tasks;
     ready_task_t *head, *tail;
 } ready_queue_t;
@@ -188,7 +189,7 @@ typedef struct {
     _Alignas(KEEL_TASK_ENVELOPE_BYTES) kova_sched_deque_t deque;
     /* Only the owner consumes pinned work. External submissions and
      * deque overflow are stealable even while the target is busy. */
-    keel_os_mutex_t inbox_gate;
+    keel_lightlock_t inbox_gate;
     _Atomic bool has_mail[2];
     keel_sl_task_layout_t *head[2], *tail[2];
     keel_sl_task_layout_t* pinned_buf[KOVA_MAIL_BATCH_MAX];

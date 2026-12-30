@@ -4,6 +4,7 @@
 #include "kova/runtime/rt_host_os.h"
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_types.h"
+#include "rt_lightlock.h"
 #include "rt_mem_handle.h"
 
 #if !defined(KEEL_WASM_MINIMAL)
@@ -1059,10 +1060,10 @@ typedef struct scope_cache {
 } scope_cache_t;
 
 static struct {
-    keel_os_mutex_t lock;
+    keel_lightlock_t lock;
     scope_idle_t* head[POOL_CLASSES];
 } pool_shards[POOL_SHARDS];
-static keel_os_mutex_t pool_registry_lock;
+static keel_lightlock_t pool_registry_lock = KEEL_LIGHTLOCK_INIT;
 static scope_cache_t* pool_caches;
 static _Atomic int64_t g_pool_idle_bytes, pool_tls_bytes, pool_global[POOL_CLASSES];
 static _Atomic int64_t pool_hits, pool_misses, pool_frees;
@@ -1087,10 +1088,10 @@ static bool pool_reserve(_Atomic int64_t* total, int64_t bytes, int64_t cap) {
 static bool pool_publish_global(scope_idle_t* block, unsigned cls) {
     if (!pool_reserve(&pool_global[cls], block->bytes, pool_global_limits[cls])) return false;
     unsigned i = pool_preferred();
-    keel_os_mutex_lock(&pool_shards[i].lock);
+    keel_lightlock_lock(&pool_shards[i].lock);
     block->next = pool_shards[i].head[cls];
     pool_shards[i].head[cls] = block;
-    keel_os_mutex_unlock(&pool_shards[i].lock);
+    keel_lightlock_unlock(&pool_shards[i].lock);
     return true;
 }
 
@@ -1127,20 +1128,20 @@ static void pool_detach(scope_cache_t* cache, bool migrate, scope_idle_t** retir
 
 static void pool_exit_cache(scope_cache_t* cache) {
     scope_idle_t* retired = NULL;
-    keel_os_mutex_lock(&pool_registry_lock);
+    keel_lightlock_lock(&pool_registry_lock);
     scope_cache_t** link = &pool_caches;
     while (*link != cache) link = &(*link)->next;
     *link = cache->next;
     pool_detach(cache, true, &retired);
-    keel_os_mutex_unlock(&pool_registry_lock);
+    keel_lightlock_unlock(&pool_registry_lock);
     free(cache);
     pool_dispose_list(retired);
 }
 
 static void pool_init_locks(void) {
-    if (!keel_os_mutex_init(&pool_registry_lock)) { fflush(NULL); abort(); }
+    keel_lightlock_init(&pool_registry_lock);
     for (unsigned i = 0; i < POOL_SHARDS; ++i)
-        if (!keel_os_mutex_init(&pool_shards[i].lock)) { fflush(NULL); abort(); }
+        keel_lightlock_init(&pool_shards[i].lock);
 }
 
 #if !defined(__APPLE__)
@@ -1259,10 +1260,10 @@ static scope_cache_t* pool_local(void) {
         free(cache);
         return NULL;
     }
-    keel_os_mutex_lock(&pool_registry_lock);
+    keel_lightlock_lock(&pool_registry_lock);
     cache->next = pool_caches;
     pool_caches = cache;
-    keel_os_mutex_unlock(&pool_registry_lock);
+    keel_lightlock_unlock(&pool_registry_lock);
     return cache;
 }
 
@@ -1279,10 +1280,10 @@ int64_t keel_scope_pool_acquire(int64_t cls) {
         unsigned start = pool_preferred();
         for (unsigned n = 0; !block && n < POOL_SHARDS; ++n) {
             unsigned i = (start + n) % POOL_SHARDS;
-            keel_os_mutex_lock(&pool_shards[i].lock);
+            keel_lightlock_lock(&pool_shards[i].lock);
             block = pool_shards[i].head[cls];
             if (block) pool_shards[i].head[cls] = block->next;
-            keel_os_mutex_unlock(&pool_shards[i].lock);
+            keel_lightlock_unlock(&pool_shards[i].lock);
         }
         if (block) atomic_fetch_sub(&pool_global[cls], block->bytes);
     }
@@ -1307,9 +1308,9 @@ static void pool_trim_to(int64_t target) {
     if (atomic_load(&g_pool_idle_bytes) <= target) return;
     pool_ready();
     scope_idle_t* retired = NULL;
-    keel_os_mutex_lock(&pool_registry_lock);
+    keel_lightlock_lock(&pool_registry_lock);
     for (unsigned i = 0; i < POOL_SHARDS && atomic_load(&g_pool_idle_bytes) > target; ++i) {
-        keel_os_mutex_lock(&pool_shards[i].lock);
+        keel_lightlock_lock(&pool_shards[i].lock);
         for (unsigned cls = 0; cls < POOL_CLASSES; ++cls) {
             scope_idle_t** head = &pool_shards[i].head[cls];
             while (*head && atomic_load(&g_pool_idle_bytes) > target) {
@@ -1321,11 +1322,11 @@ static void pool_trim_to(int64_t target) {
                 retired = block;
             }
         }
-        keel_os_mutex_unlock(&pool_shards[i].lock);
+        keel_lightlock_unlock(&pool_shards[i].lock);
     }
     for (scope_cache_t* cache = pool_caches; cache && atomic_load(&g_pool_idle_bytes) > target; cache = cache->next)
         pool_detach(cache, false, &retired);
-    keel_os_mutex_unlock(&pool_registry_lock);
+    keel_lightlock_unlock(&pool_registry_lock);
     pool_dispose_list(retired);
 }
 

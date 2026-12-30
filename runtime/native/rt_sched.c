@@ -126,11 +126,12 @@ static keel_task_stats_t admission_stats(admission_t* admission) {
 
 static bool ready_queue_init(ready_queue_t* queue) {
     atomic_init(&queue->has_tasks, false);
-    return keel_os_mutex_init(&queue->gate);
+    keel_lightlock_init(&queue->gate);
+    return true;
 }
 
 void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {
-    keel_os_mutex_lock(&queue->gate);
+    keel_lightlock_lock(&queue->gate);
     bool was_empty = !queue->head;
     task->prev = at_head ? NULL : queue->tail;
     task->next = at_head ? queue->head : NULL;
@@ -139,7 +140,7 @@ void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_hea
     if (task->next) task->next->prev = task;
     else queue->tail = task;
     if (was_empty) atomic_store_explicit(&queue->has_tasks, true, memory_order_relaxed);
-    keel_os_mutex_unlock(&queue->gate);
+    keel_lightlock_unlock(&queue->gate);
 }
 
 ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head) {
@@ -147,7 +148,7 @@ ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head) {
      * queue. Skip locking empty queues, while keeping all link accesses
      * under the gate. A push sets the flag before publishing its work epoch. */
     if (!atomic_load_explicit(&queue->has_tasks, memory_order_relaxed)) return NULL;
-    keel_os_mutex_lock(&queue->gate);
+    keel_lightlock_lock(&queue->gate);
     ready_task_t* task = at_head ? queue->head : queue->tail;
     if (task) {
         if (task->prev) task->prev->next = task->next;
@@ -157,7 +158,7 @@ ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head) {
         task->prev = task->next = NULL;
         if (!queue->head) atomic_store_explicit(&queue->has_tasks, false, memory_order_relaxed);
     }
-    keel_os_mutex_unlock(&queue->gate);
+    keel_lightlock_unlock(&queue->gate);
     return task;
 }
 
@@ -181,7 +182,7 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     return true;
 
 fail:
-    while (initialized) keel_os_mutex_destroy(&queues[--initialized]->gate);
+    while (initialized) keel_lightlock_destroy(&queues[--initialized]->gate);
     kova_sched_admission_destroy(&sched->admission);
     return false;
 }
@@ -204,8 +205,8 @@ static void ready_sched_destroy(ready_sched_t* sched) {
         sched->free_tasks = task->next;
         free(task);
     }
-    keel_os_mutex_destroy(&sched->cleanup.gate);
-    keel_os_mutex_destroy(&sched->injection.gate);
+    keel_lightlock_destroy(&sched->cleanup.gate);
+    keel_lightlock_destroy(&sched->injection.gate);
     kova_sched_admission_destroy(&sched->admission);
 }
 

@@ -6,26 +6,27 @@
 bool kova_sched_mail_init(ws_worker_t* worker) {
     atomic_init(&worker->has_mail[0], false);
     atomic_init(&worker->has_mail[1], false);
-    return keel_os_mutex_init(&worker->inbox_gate);
+    keel_lightlock_init(&worker->inbox_gate);
+    return true;
 }
 
 void kova_sched_mail_destroy(ws_worker_t* worker) {
-    keel_os_mutex_destroy(&worker->inbox_gate);
+    keel_lightlock_destroy(&worker->inbox_gate);
 }
 
 void kova_sched_mail_push(ws_worker_t* w, unsigned lane, keel_sl_task_layout_t* task) {
-    keel_os_mutex_lock(&w->inbox_gate);
+    keel_lightlock_lock(&w->inbox_gate);
     task->run.next_ready = 0;
     if (w->tail[lane]) w->tail[lane]->run.next_ready = (uintptr_t)task;
     else w->head[lane] = task;
     w->tail[lane] = task;
     atomic_store_explicit(&w->has_mail[lane], true, memory_order_release);
-    keel_os_mutex_unlock(&w->inbox_gate);
+    keel_lightlock_unlock(&w->inbox_gate);
 }
 
 keel_sl_task_layout_t* kova_sched_mail_try_pop(ws_worker_t* w, unsigned lane) {
     if (!atomic_load_explicit(&w->has_mail[lane], memory_order_acquire)) return NULL;
-    keel_os_mutex_lock(&w->inbox_gate);
+    keel_lightlock_lock(&w->inbox_gate);
     keel_sl_task_layout_t* task = w->head[lane];
     if (task) {
         w->head[lane] = (void*)(uintptr_t)task->run.next_ready;
@@ -35,7 +36,7 @@ keel_sl_task_layout_t* kova_sched_mail_try_pop(ws_worker_t* w, unsigned lane) {
         }
         task->run.next_ready = 0;
     }
-    keel_os_mutex_unlock(&w->inbox_gate);
+    keel_lightlock_unlock(&w->inbox_gate);
     return task;
 }
 #endif
