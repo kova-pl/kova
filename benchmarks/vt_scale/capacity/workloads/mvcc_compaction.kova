@@ -1,6 +1,10 @@
-// Initial native workload probe: creates the real budget and admission manager.
-// MVCC, disk I/O and compaction are not implemented yet.
+// File-backed capacity workload, built incrementally. This probe exercises
+// durable versioned segments but does not yet report capacity measurements.
+import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
+import std.fs.{OsFs, File}
+import std.fs.capability.{OpenOptions}
+import std.fmt.{fmt_i64}
 import std.mem.ledger.{MemLedger}
 import std.task.admission.{AdmissionMgr, AdmissionPolicy}
 
@@ -12,5 +16,31 @@ fn main() -> i64 {
     })
     let permit = admission.try_acquire() catch { return 2 }
     defer permit.drop()
+    let root = OsFs.new("/private/tmp") catch { return 3 }
+    defer root.destroy()
+    let dir = root.temp_dir() catch { return 4 }
+    defer { root.remove_all(dir) catch {} }
+    let mut bytes = Bytes.new()
+    defer bytes.drop()
+    bytes.append_bytes("versioned-record\n".as_bytes()) catch { return 6 }
+    for version in 0..3 {
+        let path = dir + "/segment-" + fmt_i64(version)
+        let file = File.open(root, path, OpenOptions.create_new()) catch { return 7 }
+        defer file.drop()
+        let wrote = file.append(mut bytes) catch { return 8 }
+        if wrote != bytes.len() { return 9 }
+        file.fsync() catch { return 10 }
+        let stored = root.read_to_string(path, ByteSize.b(4096)) catch { return 11 }
+        if stored != "versioned-record\n" { return 12 }
+    }
+    let compacted = dir + "/compacted"
+    root.write_atomic(compacted, "versioned-record\n") catch { return 13 }
+    let compact_file = File.open(root, compacted, OpenOptions.read_write()) catch { return 14 }
+    defer compact_file.drop()
+    compact_file.fsync() catch { return 15 }
+    for version in 0..3 {
+        root.remove(dir + "/segment-" + fmt_i64(version)) catch { return 16 }
+    }
+    println("file_compaction_probe_ok")
     return 0
 }
