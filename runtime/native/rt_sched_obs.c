@@ -479,7 +479,7 @@ uint64_t kova_sched_obs_wait_deadline(keel_sched_obs_worker_t* obs, uint64_t dea
 }
 
 _Static_assert(sizeof(RuntimePressureVector) == 64 && _Alignof(RuntimePressureVector) == 64, "pressure ABI");
-bool keel_ws_sched_pressure(keel_ws_sched_t* ws, RuntimePressureVector* out) {
+static bool sample_pressure(keel_ws_sched_t* ws, KovaRuntimePressureRawV1* out, KovaPressureMetaV1* meta) {
     if (!ws || !out) return false;
     admission_t* a = &ws->ready.admission;
     keel_os_mutex_lock(&a->gate);
@@ -499,10 +499,35 @@ bool keel_ws_sched_pressure(keel_ws_sched_t* ws, RuntimePressureVector* out) {
         v.channel_waiters += counts[KEEL_OBS_WAIT_CHANNEL];
         keel_os_mutex_unlock(&worker->obs.gate);
     }
+    if (meta) {
+        static _Atomic uint64_t generation;
+        uint32_t unknown = v.active_tasks ? 0 : KOVA_PRESSURE_RUNNABLE;
+        /* The admission gate protects attachment. Stackless tasks share workers
+         * and cleanup slots but track activity, waits and rejections separately. */
+        if (ws->ready.stackless) {
+            unknown |= KOVA_PRESSURE_ACTIVE_TASKS | KOVA_PRESSURE_RUNQUEUE_DEPTH |
+                       KOVA_PRESSURE_IO_WAITERS | KOVA_PRESSURE_CHANNEL_WAITERS |
+                       KOVA_PRESSURE_OVERLOAD_REJECTIONS | KOVA_PRESSURE_RUNNABLE;
+        }
+        *meta = (KovaPressureMetaV1){
+            .generation = atomic_fetch_add_explicit(&generation, 1, memory_order_relaxed) + 1,
+            .timestamp_ns = keel_monotonic_now_ns(),
+            .coverage_flags = KOVA_PRESSURE_ALL & ~unknown,
+            .unknown_flags = unknown,
+        };
+    }
     keel_os_mutex_unlock(&a->gate);
     if (v.active_tasks) v.runnable_ppm = (uint32_t)((running + v.runqueue_depth) * 1000000 / v.active_tasks);
     *out = v;
     return true;
+}
+
+bool keel_ws_sched_pressure(keel_ws_sched_t* ws, RuntimePressureVector* out) {
+    return sample_pressure(ws, out, NULL);
+}
+
+bool keel_ws_sched_pressure_v1(keel_ws_sched_t* ws, KovaRuntimePressureRawV1* out, KovaPressureMetaV1* meta) {
+    return meta && sample_pressure(ws, out, meta);
 }
 
 bool keel_ws_sched_worker_stats(keel_ws_sched_t* sched, size_t index, keel_ws_worker_stats_t* out) {

@@ -206,6 +206,25 @@ typedef struct {
     uint64_t io_waiters, channel_waiters, overload_rejections;
     uint32_t cleanup_in_use, runnable_ppm;
 } RuntimePressureVector;
+typedef RuntimePressureVector KovaRuntimePressureRawV1;
+
+typedef struct {
+    alignas(8) uint64_t generation;
+    uint64_t timestamp_ns;
+    uint32_t coverage_flags, unknown_flags;
+} KovaPressureMetaV1;
+
+/* Bits follow raw field order. An empty scheduler has no runnable denominator. */
+enum {
+    KOVA_PRESSURE_ACTIVE_TASKS = 1u << 0,
+    KOVA_PRESSURE_RUNQUEUE_DEPTH = 1u << 1,
+    KOVA_PRESSURE_IO_WAITERS = 1u << 4,
+    KOVA_PRESSURE_CHANNEL_WAITERS = 1u << 5,
+    KOVA_PRESSURE_OVERLOAD_REJECTIONS = 1u << 6,
+    KOVA_PRESSURE_RUNNABLE = 1u << 8,
+    KOVA_PRESSURE_ALL = 0x1ff,
+};
+bool keel_ws_sched_pressure_v1(keel_ws_sched_t*, KovaRuntimePressureRawV1*, KovaPressureMetaV1*);
 bool keel_ws_sched_pressure(keel_ws_sched_t*, RuntimePressureVector* out);
 
 /* Drain closes admission permanently. On a live scheduler the snapshot copies

@@ -1,0 +1,50 @@
+package tests.g11.permit
+
+import std.task.{TaskMgr, TaskScope, SpawnPermit, SpawnErr}
+import std.sync.{Channel}
+import std.time.{Deadline}
+
+@no_suspend
+fn publish(move p: SpawnPermit[i64], gate: Channel[i64], done: Channel[i64]) {
+    p.spawn_with_permit(move || {
+        let n = gate.recv() catch { return }
+        assert(done.send(n + 1).is_ok())
+    })
+}
+
+@test("permit publication is synchronous and the child suspends at capacity one")
+fn suspended() {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let done = Channel[i64].new(1)
+    defer done.destroy()
+    let p = children.try_spawn_permit[i64]() catch { assert(false); return }
+    assert_eq(mgr.active(), 1)
+    assert_eq(mgr.spawned(), 0)
+    publish(move p, gate, done)
+    assert_eq(mgr.spawned(), 1)
+    assert_eq(mgr.pump(1), 1)
+    assert_eq(children.active(), 1)
+    assert_eq(done.try_recv() ?? -1, -1)
+    assert(gate.send(41).is_ok())
+    assert(mgr.join(Deadline.none()))
+    assert_eq(done.try_recv() ?? -1, 42)
+    assert_eq(children.active(), 0)
+    assert(children.join().is_ok())
+}
+
+@test("sync permit consumes the reservation even after unresolved join")
+fn sync_child() {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let p = children.try_spawn_permit[i64]() catch { assert(false); return }
+    assert(match children.join() { Err(SpawnErr.UnresolvedPermit) => true, _ => false })
+    p.spawn_with_permit(move || {})
+    assert(mgr.join(Deadline.none()))
+    assert_eq(mgr.completed(), 1)
+    assert(children.join().is_ok())
+}

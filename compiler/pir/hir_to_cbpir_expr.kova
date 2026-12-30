@@ -24,7 +24,7 @@ import stage1.kova_hir_model.{
     HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_DEFER,
     HIR_STMT_DROP, HIR_STMT_EMPTY, HIR_STMT_ERRDEFER, HIR_STMT_ERROR,
     HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE,
-    hir_polymorphic_callable, hir_spawn_closure, hir_subst_type_list,
+    hir_polymorphic_callable, hir_permit_spawn, hir_spawn_closure, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
     HIR_REF_SCOPED_MUT, HIR_TY_REF, HIR_FN_KIND_SCOPED, HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_VOID,
@@ -2155,9 +2155,19 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
             }
             // Check atomic intrinsics by callee name before generic call lowering.
             let mut handled_atomic = handled_contract_prim
+            let mut permit_spawn = false
             let mut call_target = e.data0
             if !handled_atomic && e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len() {
                 let cname = ctx.hir.pool.sym_text(ctx.hir.funcs.index_get(hir_i64(e.data0)).name_sym)
+                permit_spawn = alen == 2 && e.kind == HIR_EXPR_METHOD_CALL &&
+                    starts_with(cname, "SpawnPermit.spawn_with_permit") && hir_permit_spawn(ctx.hir, e.data0)
+                if permit_spawn {
+                    let f = ctx.hir.funcs.index_get(hir_i64(e.data0))
+                    if f.param_len != 2 || !ctx.hir.params.index_get(hir_i64(f.param_start)).is_move ||
+                       !ctx.hir.params.index_get(hir_i64(f.param_start) + 1).is_move {
+                        return Err("permit publication requires consuming receiver and child")
+                    }
+                }
                 if cname == "spawn" && alen == 2 && e.kind == HIR_EXPR_METHOD_CALL {
                     let f = ctx.hir.funcs.index_get(hir_i64(e.data0))
                     let link = ctx.hir.pool.sym_text(f.link_sym)
@@ -2296,7 +2306,14 @@ fn h2c_lower_expr_with_tail_type(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u
                             }
                         }
                     }
-                    let ra = h2c_lower_expr_with_expected(mut ctx, pb, ae_id, param_hir_ty)?
+                    // Keep receiver move guards through argument evaluation.
+                    // A permit already owns admission, so transfer the owned
+                    // pair directly, using the child vinit or sync thunk.
+                    let ra = if permit_spawn && ai == 1 && ctx.hir.exprs.index_get(hir_i64(ae_id)).kind == HIR_EXPR_CLOSURE {
+                        h2c_lower_closure_impl(mut ctx, pb, ae_id, true, false)?
+                    } else {
+                        h2c_lower_expr_with_expected(mut ctx, pb, ae_id, param_hir_ty)?
+                    }
                     let mut aval = ra.0
                     pb = ra.1
                     if h2c_is_unreachable_inst(ctx, pb, aval) {
