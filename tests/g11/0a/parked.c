@@ -1,4 +1,5 @@
 #include "rt_stackless_internal.h"
+#include "rt_sched_mail.h"
 #include <assert.h>
 
 _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask ABI");
@@ -62,6 +63,13 @@ int main(void) {
         check(s, mode != 0);
         if (mode == 1 || mode == 2) {
             kova_sl_park_link_task(p.task);
+            check(s, 1);
+            // Queue linkage has no authority over parked membership.
+            kova_mail_queue_t mailbox;
+            kova_mail_queue_init(&mailbox);
+            kova_mail_enqueue(&mailbox, p.task);
+            check(s, 1);
+            assert(kova_mail_task(kova_mail_poll(&mailbox)) == p.task);
             check(s, 1);
             int32_t status = mode == 1 ? 0 : -1073741824;
             kova_sl_wait_wake(p.task, status);
