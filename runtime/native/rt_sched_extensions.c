@@ -6,8 +6,7 @@
 bool kova_sched_mail_init(ws_worker_t* worker) {
     atomic_init(&worker->has_mail[0], false);
     atomic_init(&worker->has_mail[1], false);
-    keel_lightlock_init(&worker->inbox_gate);
-    return true;
+    return keel_lightlock_init(&worker->inbox_gate);
 }
 
 void kova_sched_mail_destroy(ws_worker_t* worker) {

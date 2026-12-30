@@ -24,9 +24,11 @@ _Static_assert(_Alignof(keel_lightlock_t) == 4, "lightlock must be 4-byte aligne
 _Static_assert(sizeof(keel_lightlock_t) <= sizeof(void*), "lightlock must fit pointer on Windows");
 #endif
 
-/* Verify both explicit KEEL_LIGHTLOCK_INIT and zero-filled BSS storage work. */
+/* Verify explicit KEEL_LIGHTLOCK_INIT and (on zero-init OS backends) BSS storage. */
 static keel_lightlock_t g_static_lock = KEEL_LIGHTLOCK_INIT;
+#if !defined(KEEL_LIGHTLOCK_BACKEND_PTHREAD)
 static keel_lightlock_t g_bss_lock;
+#endif
 
 static uint64_t mono_ns(void) {
     struct timespec ts;
@@ -85,14 +87,16 @@ static void test_basic_and_trylock(void) {
     keel_lightlock_lock(&g_static_lock);
     keel_lightlock_unlock(&g_static_lock);
 
+#if !defined(KEEL_LIGHTLOCK_BACKEND_PTHREAD)
     /* Zero-initialized BSS */
     CHECK(keel_lightlock_trylock(&g_bss_lock));
     CHECK(!keel_lightlock_trylock(&g_bss_lock));
     keel_lightlock_unlock(&g_bss_lock);
+#endif
 
     /* Stack init + destroy */
     keel_lightlock_t local;
-    keel_lightlock_init(&local);
+    CHECK(keel_lightlock_init(&local));
     keel_lightlock_lock(&local);
     CHECK(!keel_lightlock_trylock(&local));
     keel_lightlock_unlock(&local);

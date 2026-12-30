@@ -1063,7 +1063,7 @@ static struct {
     keel_lightlock_t lock;
     scope_idle_t* head[POOL_CLASSES];
 } pool_shards[POOL_SHARDS];
-static keel_lightlock_t pool_registry_lock = KEEL_LIGHTLOCK_INIT;
+static keel_lightlock_t pool_registry_lock;
 static scope_cache_t* pool_caches;
 static _Atomic int64_t g_pool_idle_bytes, pool_tls_bytes, pool_global[POOL_CLASSES];
 static _Atomic int64_t pool_hits, pool_misses, pool_frees;
@@ -1139,9 +1139,9 @@ static void pool_exit_cache(scope_cache_t* cache) {
 }
 
 static void pool_init_locks(void) {
-    keel_lightlock_init(&pool_registry_lock);
+    if (!keel_lightlock_init(&pool_registry_lock)) { fflush(NULL); abort(); }
     for (unsigned i = 0; i < POOL_SHARDS; ++i)
-        keel_lightlock_init(&pool_shards[i].lock);
+        if (!keel_lightlock_init(&pool_shards[i].lock)) { fflush(NULL); abort(); }
 }
 
 #if !defined(__APPLE__)

@@ -126,8 +126,7 @@ static keel_task_stats_t admission_stats(admission_t* admission) {
 
 static bool ready_queue_init(ready_queue_t* queue) {
     atomic_init(&queue->has_tasks, false);
-    keel_lightlock_init(&queue->gate);
-    return true;
+    return keel_lightlock_init(&queue->gate);
 }
 
 void kova_sched_ready_push(ready_queue_t* queue, ready_task_t* task, bool at_head) {

@@ -16,8 +16,7 @@ bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, 
     atomic_init(&worker->ack_epoch, 0);
     atomic_init(&worker->missed_slots, 0);
     atomic_init(&worker->page_ready, false);
-    keel_lightlock_init(&worker->gate);
-    return true;
+    return keel_lightlock_init(&worker->gate);
 }
 
 void kova_sched_obs_destroy(keel_sched_obs_worker_t* worker) {

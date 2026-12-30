@@ -1064,6 +1064,20 @@ kova_add_runtime_test(obs_stub kova_rt_obs_stub)
 kova_enable_csprng_fault_test(kova_rt_obs_stub_tests)
 add_dependencies(kova_rt_obs_stub_tests kova_rt_mem_arena_obs_tests kova_rt_mem_arena_obs_conformance_tests kova_rt_mem_wasm_minimal_obs_tests)
 if(UNIX)
+    add_executable(kova_rt_lightlock_tests
+        tests/rt_c99/test_rt_lightlock.c
+        runtime/native/rt_lightlock.c)
+    set_target_properties(kova_rt_lightlock_tests PROPERTIES
+        C_STANDARD 11 C_EXTENSIONS OFF)
+    target_include_directories(kova_rt_lightlock_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native")
+    target_compile_definitions(kova_rt_lightlock_tests PRIVATE KEEL_LIGHTLOCK_SKIP_BENCH=1)
+    target_link_libraries(kova_rt_lightlock_tests PRIVATE Threads::Threads)
+    keel_enable_warnings(kova_rt_lightlock_tests)
+    add_test(NAME kova_rt_lightlock_tests COMMAND kova_rt_lightlock_tests)
+    set_tests_properties(kova_rt_lightlock_tests PROPERTIES TIMEOUT 60)
+endif()
+if(UNIX)
     add_executable(kova_obs_log_export_tests runtime/obs/tests/log_export_test.c)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         kova_link_test_runtime(kova_obs_log_export_tests)
@@ -2239,6 +2253,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_rt_debug_tests
         kova_pal_windows_env_tests
         kova_rt_collections_tests
+        kova_rt_lightlock_tests
         kova_obs_log_export_tests
         kova_obs_task_envelope_tests
         kova_rt_os_crypto_tests

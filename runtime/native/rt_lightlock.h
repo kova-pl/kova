@@ -66,12 +66,13 @@ KEEL_LIGHTLOCK_STATIC_ASSERT(_Alignof(keel_lightlock_t) == 4,
 void keel_lightlock_lock_slow(keel_lightlock_t* l);
 void keel_lightlock_unlock_slow(keel_lightlock_t* l);
 
-static inline void keel_lightlock_init(keel_lightlock_t* l) {
+static inline bool keel_lightlock_init(keel_lightlock_t* l) {
 #if defined(__cplusplus)
     l->state.store(0u, std::memory_order_relaxed);
 #else
     atomic_init(&l->state, 0u);
 #endif
+    return true;
 }
 
 static inline void keel_lightlock_destroy(keel_lightlock_t* l) {
@@ -136,8 +137,9 @@ KEEL_LIGHTLOCK_STATIC_ASSERT(_Alignof(keel_lightlock_t) == 4,
 
 #define KEEL_LIGHTLOCK_INIT { OS_UNFAIR_LOCK_INIT }
 
-static inline void keel_lightlock_init(keel_lightlock_t* l) {
+static inline bool keel_lightlock_init(keel_lightlock_t* l) {
     l->lock = OS_UNFAIR_LOCK_INIT;
+    return true;
 }
 
 static inline void keel_lightlock_destroy(keel_lightlock_t* l) {
@@ -170,8 +172,9 @@ KEEL_LIGHTLOCK_STATIC_ASSERT(sizeof(keel_lightlock_t) <= sizeof(void*),
 
 #define KEEL_LIGHTLOCK_INIT { SRWLOCK_INIT }
 
-static inline void keel_lightlock_init(keel_lightlock_t* l) {
+static inline bool keel_lightlock_init(keel_lightlock_t* l) {
     InitializeSRWLock(&l->lock);
+    return true;
 }
 
 static inline void keel_lightlock_destroy(keel_lightlock_t* l) {
@@ -201,7 +204,7 @@ KEEL_LIGHTLOCK_STATIC_ASSERT(sizeof(keel_lightlock_t) == 4,
 
 #define KEEL_LIGHTLOCK_INIT { 0u }
 
-static inline void keel_lightlock_init(keel_lightlock_t* l) { l->state = 0u; }
+static inline bool keel_lightlock_init(keel_lightlock_t* l) { l->state = 0u; return true; }
 static inline void keel_lightlock_destroy(keel_lightlock_t* l) { (void)l; }
 static inline bool keel_lightlock_trylock(keel_lightlock_t* l) {
     if (l->state != 0u) return false;
@@ -213,14 +216,16 @@ static inline void keel_lightlock_unlock(keel_lightlock_t* l) { l->state = 0u; }
 
 #else
 
+#define KEEL_LIGHTLOCK_BACKEND_PTHREAD 1
+
 typedef struct {
     pthread_mutex_t lock;
 } keel_lightlock_t;
 
 #define KEEL_LIGHTLOCK_INIT { PTHREAD_MUTEX_INITIALIZER }
 
-static inline void keel_lightlock_init(keel_lightlock_t* l) {
-    if (pthread_mutex_init(&l->lock, NULL) != 0) abort();
+static inline bool keel_lightlock_init(keel_lightlock_t* l) {
+    return pthread_mutex_init(&l->lock, NULL) == 0;
 }
 
 static inline void keel_lightlock_destroy(keel_lightlock_t* l) {

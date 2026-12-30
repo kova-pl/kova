@@ -122,7 +122,10 @@ static bool edf_init(ready_sched_t* sched) {
     keel_sched_edf_t* queues = calloc(sched->num_workers, sizeof(*queues));
     if (!queues) return false;
     for (size_t i = 0; i < sched->num_workers; ++i) {
-        keel_lightlock_init(&queues[i].gate);
+        if (!keel_lightlock_init(&queues[i].gate)) {
+            edf_free(queues, i);
+            return false;
+        }
     }
     sched->edf = queues;
     return true;

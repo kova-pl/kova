@@ -676,7 +676,15 @@ static sl_task_slab_pool_t* sl_task_slab_pool_create(size_t workers, size_t allo
         return NULL;
     }
     memset(buckets, 0, bsize);
-    keel_lightlock_init(&pool->spill_gate);
+    if (!keel_lightlock_init(&pool->spill_gate)) {
+#if defined(_WIN32)
+        _aligned_free(buckets);
+#else
+        free(buckets);
+#endif
+        free(pool);
+        return NULL;
+    }
     pool->buckets = (sl_task_slab_bucket_t*)buckets;
     for (size_t i = 0; i < num_buckets; ++i) {
         atomic_init(&pool->buckets[i].remote_head, NULL);
