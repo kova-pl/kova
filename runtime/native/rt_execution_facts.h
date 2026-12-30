@@ -33,3 +33,12 @@ void kova_meter_transition(KovaExecutionMeter* meter, KovaExecutionPhase next,
                            uint64_t monotonic_ns, uint64_t thread_ns);
 bool kova_meter_checkpoint(KovaExecutionMeter* meter, uint64_t cost, uint64_t epoch,
                            uint32_t capabilities);
+
+/* Link the metered stackless object to enable this entry. Like the ordinary
+ * stackless ABI, entry is either a legacy entry or (frame=true) an M23 init.
+ * Supply a fresh initialized meter per spawn. Transfer exclusive access until
+ * scheduler quiescence. Only the running task may read a snapshot meanwhile. */
+int32_t kova_sl_spawn_metered(void* sched, uintptr_t entry, void* arg, void* out,
+                              bool frame, KovaExecutionMeter* meter);
+int32_t kova_sl_meter_checkpoint(uint64_t cost, uint64_t epoch, uint32_t caps);
+bool kova_execution_read(KovaExecutionFactsViewV1* out);

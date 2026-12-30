@@ -1,9 +1,12 @@
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "rt_execution_facts.h"
-#include "task_envelope.h"
+#include "rt_stackless_internal.h"
+#include <time.h>
 
 _Static_assert(sizeof(keel_task_envelope_64b_t) == 64, "Envelope ABI");
 _Static_assert(sizeof(KovaExecutionFactsViewV1) == 64, "bounded facts ABI");
-#include "rt_stackless_internal.h"
 
 /* bytes is an offset marker, not part of the allocation prefix. */
 _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask ABI");
@@ -52,4 +55,138 @@ bool kova_meter_checkpoint(KovaExecutionMeter* m, uint64_t cost, uint64_t epoch,
     m->view.fuel = cost < m->view.fuel ? m->view.fuel - cost : 0;
     return (caps & KOVA_CAP_YIELD) &&
            ((m->quantum && !m->view.fuel) || (m->epoch_limit && epoch >= m->epoch_limit));
+}
+
+/* The task allocation is stable until retirement. The scheduler gate and
+ * release/claim handoff serialize access to its borrowed meter. Unrelated
+ * owners inspect only atomic keys. Never evict an active task on collision. */
+enum { SLOTS = 4096, PROBES = 8 };
+typedef struct {
+    _Atomic uintptr_t task;
+    KovaExecutionMeter* meter;
+} Slot;
+static Slot slots[SLOTS];
+
+static Slot* lookup(uintptr_t task, bool insert) {
+    size_t home = ((task >> 6) * UINT64_C(11400714819323198485)) >> 52;
+    for (unsigned i = 0; i < PROBES; ++i) {
+        Slot* slot = &slots[(home + i) % SLOTS];
+        if (insert) {
+            uintptr_t empty = 0;
+            if (atomic_compare_exchange_strong(&slot->task, &empty, task)) return slot;
+        } else if (atomic_load_explicit(&slot->task, memory_order_relaxed) == task) {
+            return slot;
+        }
+    }
+    return NULL;
+}
+
+bool kova_execution_attach(uintptr_t task, KovaExecutionMeter* meter) {
+    if (!task || !meter || !meter->view.task_id || meter->phase != KOVA_FINISHED) return false;
+    Slot* slot = lookup(task, true);
+    if (!slot) return false;
+    slot->meter = meter;
+    return true;
+}
+
+static uint64_t sample(bool thread) {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec now;
+    clockid_t clock = CLOCK_MONOTONIC;
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+    if (thread) clock = CLOCK_THREAD_CPUTIME_ID;
+#else
+    if (thread) return UINT64_MAX;
+#endif
+    if (!clock_gettime(clock, &now))
+        return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+#else
+    (void)thread;
+#endif
+    return UINT64_MAX;
+}
+
+void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
+    Slot* slot = lookup(task, false);
+    if (!slot) return;
+    KovaExecutionMeter* m = slot->meter;
+    bool wall = waiting(m->phase) || waiting(next);
+    bool thread = (m->phase && !waiting(m->phase)) || (next && !waiting(next));
+    uint64_t cpu = thread ? sample(true) : UINT64_MAX;
+    kova_meter_transition(m, next, wall ? sample(false) : UINT64_MAX, cpu);
+    if (next == KOVA_FINISHED) {
+        slot->meter = NULL;
+        atomic_store_explicit(&slot->task, 0, memory_order_release);
+    }
+}
+
+static Slot* current(void) {
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    return ctx && ctx->sched_task_view ? lookup((uintptr_t)ctx->sched_task_view, false) : NULL;
+}
+
+bool kova_execution_read(KovaExecutionFactsViewV1* out) {
+    Slot* slot = current();
+    if (!slot || !out) return false;
+    *out = slot->meter->view;
+    return true;
+}
+
+bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps) {
+    Slot* slot = current();
+    if (!slot) return false;
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    if (ctx->cleanup_depth || ctx->park_kind || ctx->ctx_frame.shared_write_lock_depth)
+        caps = 0;
+    return kova_meter_checkpoint(slot->meter, cost, epoch, caps);
+}
+
+/* M23 calls destroy_fn inside the trampoline, before returning to sl_run.
+ * Specialize only that loop for attached tasks. Like keel_sl_trampoline_run,
+ * capture the parent before Drop, respect tail calls and pending destroys,
+ * and retain the independent hard poll budget. */
+extern int32_t kova_sl_task_step_m23(struct sl_task_view* task);
+
+int32_t kova_execution_step(struct sl_task_view* task) {
+    Slot* slot = lookup((uintptr_t)task, false);
+    if (!slot) return kova_sl_task_step_m23(task);
+    KovaExecutionMeter* m = slot->meter;
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    if (!ctx->m23_started) {
+        ctx->m23_started = 1;
+        keel_coro_frame_hdr_t* root = ctx->init_fn(ctx, ctx->init_arg, ctx->init_out);
+        if (root) {
+            ctx->active_frame = root;
+            ctx->frame_head = &root->async_hdr;
+        }
+    }
+    while (ctx->active_frame) {
+        keel_coro_frame_hdr_t* f = ctx->active_frame;
+        bool cancelling = (f->flags & KEEL_CORO_HDR_CANCELLING) != 0;
+        bool safe = !cancelling && !ctx->cleanup_depth && !ctx->ctx_frame.shared_write_lock_depth;
+        if (kova_sl_poll_due(ctx) || (safe && m->quantum && !m->view.fuel)) {
+            ctx->park_kind = KEEL_SL_PARK_YIELD;
+            ctx->park_deadline_ns = 0;
+            return KEEL_POLL_PENDING;
+        }
+        ctx->frame_head = &f->async_hdr;
+        if (!cancelling && f->resume_fn) {
+            kova_meter_checkpoint(m, 1, 0, safe ? KOVA_CAP_POLL | KOVA_CAP_YIELD : 0);
+            int32_t status = f->resume_fn(f, ctx);
+            if (status == KEEL_POLL_PENDING) return status;
+            if (status == KEEL_POLL_TAILCALL) continue;
+        }
+        keel_async_frame_hdr_t* parent = f->async_hdr.parent;
+        if (f->destroy_fn) {
+            kova_meter_transition(m, KOVA_DROP, 0, sample(true));
+            int32_t status = f->destroy_fn(f, ctx);
+            kova_meter_transition(m, KOVA_RUNNING, 0, sample(true));
+            if (status == KEEL_POLL_PENDING) return status;
+            if (status == KEEL_POLL_TAILCALL) continue;
+        }
+        ctx->frame_head = parent;
+        ctx->active_frame = parent ? (keel_coro_frame_hdr_t*)((char*)parent -
+            offsetof(keel_coro_frame_hdr_t, async_hdr)) : NULL;
+    }
+    return KEEL_POLL_READY;
 }
