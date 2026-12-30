@@ -1,0 +1,122 @@
+// verify_cmd: python3 -B tests/verify/sys_verify_tlc/test_sys_verify.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
+//! TLC's human-readable trace format. Values retain TLC spelling, including
+//! quoted enum labels. A missing map entry is null, never a guessed position.
+package kova_verify
+
+import std.json.{JsonBuilder}
+import json_ast.{JsonArena, json_parse_doc, j_get, j_get_str, j_len, j_kind, J_OBJ, str_byte, str_sub, str_trim, str_has_prefix, str_contains}
+import sys_model.{field, location}
+import tla_emit.{span_json}
+import tlc_runner.{decimal}
+
+fn source(map: JsonArena, ops: i64, name: String) -> String {
+    let span = location(map, j_get(map, ops, name))
+    if span.file == "" || span.line <= 0 || span.col <= 0 { return "null" }
+    return span_json(span)
+}
+
+fn word(text: String, start: i64) -> String {
+    let mut end = start
+    while end < text.len() {
+        let c = str_byte(text, end)
+        if c <= 32 || c == 62 || c == 58 { break }
+        end += 1
+    }
+    return str_sub(text, start, end)
+}
+
+fn action(header: String) -> String {
+    if header == "Stuttering" { return "Stuttering" }
+    if str_has_prefix(header, "<Initial predicate") { return "Init" }
+    if str_has_prefix(header, "<") { return word(header, 1) }
+    return ""
+}
+
+fn live_property(map: JsonArena, ops: i64) -> String {
+    let mut name = ""
+    for i in 0..j_len(map, ops) {
+        let key = field(map, ops, i)
+        if str_has_prefix(key, "L_") {
+            if name != "" { return "" }
+            name = key
+        }
+    }
+    return name
+}
+
+fn assignment(mut trace: JsonBuilder, line: String) {
+    let start = if str_has_prefix(line, "/\\ ") { 3 } else { 0 }
+    let key = word(line, start)
+    let pos = start + key.len()
+    if key == "" || str_sub(line, pos, pos + 3) != " = " { return }
+    trace.field_str(key, str_trim(str_sub(line, pos + 3, line.len())))
+}
+
+pub fn diagnose(log: String, mapping: String) -> Result[String, String] {
+    let map = json_parse_doc(mapping)?
+    let ops = j_get(map, map.root, "operators")
+    if j_get_str(map, map.root, "schema") != "kova.sourcemap.v1" || j_kind(map, ops) != J_OBJ {
+        return Err("expected kova.sourcemap.v1")
+    }
+    let mut trace = JsonBuilder.new()
+    trace.begin_object()
+    trace.field_str("schema", "kova.tlc.diagnostic.v1")
+    trace.begin_field_array("states")
+    let mut kind = ""
+    let mut name = ""
+    let mut last = ""
+    let mut number = 0
+    let mut back = 0
+    let mut start = 0
+    while start < log.len() {
+        let mut end = start
+        while end < log.len() && str_byte(log, end) != 10 { end += 1 }
+        let line = str_trim(str_sub(log, start, end))
+        start = end + 1
+        let mut initial = false
+        if str_has_prefix(line, "Error: Invariant ") && str_contains(line, " is violated") {
+            kind = "INVARIANT"
+            name = word(line, "Error: Invariant ".len())
+            initial = str_contains(line, "by the initial state")
+        } else if str_has_prefix(line, "Error: Deadlock reached") {
+            kind = "DEADLOCK"
+        } else if str_has_prefix(line, "Error: Temporal property ") && str_contains(line, " was violated") {
+            kind = "LIVENESS"
+            name = word(line, "Error: Temporal property ".len())
+        } else if str_has_prefix(line, "Error: Temporal properties were violated") {
+            kind = "LIVENESS"
+            name = live_property(map, ops)
+        } else if str_has_prefix(line, "Back to state ") {
+            back = decimal(word(line, "Back to state ".len()), 2147483647)
+        }
+        if initial || str_has_prefix(line, "State ") {
+            let mut n = 1
+            let mut step = "Init"
+            if !initial {
+                let digits = word(line, "State ".len())
+                n = decimal(digits, 2147483647)
+                let colon = "State ".len() + digits.len()
+                if n <= 0 || str_sub(line, colon, colon + 1) != ":" { continue }
+                step = action(str_trim(str_sub(line, colon + 1, line.len())))
+            }
+            if number > 0 { trace.end_object(); trace.end_object() }
+            number = n
+            last = step
+            trace.begin_object()
+            trace.field_i64("number", n)
+            trace.field_str("action", last)
+            trace.field_raw("source", source(map, ops, last))
+            trace.begin_field_object("values")
+        } else if number > 0 { assignment(mut trace, line) }
+    }
+    if number > 0 { trace.end_object(); trace.end_object() }
+    trace.end_array()
+    if kind == "" { return Err("no TLC counterexample in log") }
+    if kind == "DEADLOCK" { name = last }
+    trace.field_str("kind", kind)
+    trace.field_str("operator", name)
+    trace.field_raw("source", source(map, ops, name))
+    if back > 0 { trace.field_i64("back_to_state", back) }
+    trace.end_object()
+    return Ok(trace.finish())
+}
