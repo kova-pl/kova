@@ -172,6 +172,12 @@ static int64_t pump(keel_sched_tpc_t* s) {
 bool kova_tpc_io_step(void) {
     keel_sched_tpc_t* s = current;
     if (!s || !s->driving || s->poll_failed) return false;
+    // A stackless resume is already inside manager_pump. Only the poller
+    // can be entered here, never the manager's draining lanes.
+    if (keel_sl_current_ctx()) {
+        if (atomic_load(&s->publishers) & CLOSED_BIT) return false;
+        return kova_reactor_local_turn(s->reactor, 1000000);
+    }
     receive(s);
     int64_t delay = kova_sched_current_ready_task()
         ? (kova_sched_help_one() ? 0 : 1000000) : pump(s);

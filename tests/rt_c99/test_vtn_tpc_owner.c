@@ -56,7 +56,7 @@ typedef struct {
     unsigned drops, resumes;
 #ifndef _WIN32
     int pipe_fd[2];
-    atomic_bool armed;
+    atomic_bool waiting, armed;
 #endif
 } probe_t;
 
@@ -90,6 +90,14 @@ static int32_t resume(keel_coro_frame_hdr_t* hdr, keel_task_ctx_t* ctx) {
     CHECK(kova_sched_shard_drive(kova_tpc_endpoint(p->group, p->id), 0) == -1);
     switch (p->resumes++) {
     case 0:
+        CHECK(keel_reactor_sleep_ns(p->reactor, 1000000, NULL) == KEEL_IO_OK);
+#ifndef _WIN32
+        atomic_store(&p->waiting, true);
+        CHECK(keel_reactor_wait_fd(p->reactor, p->pipe_fd[0], KEEL_REACTOR_READ, NULL,
+                                   keel_monotonic_now_ns() + 3000000000ULL) == KEEL_IO_OK);
+        char value;
+        CHECK(read(p->pipe_fd[0], &value, 1) == 1 && value == 's');
+#endif
         CHECK(keel_sl_yield_init(ctx, NULL));
         break;
     case 1:
@@ -175,6 +183,10 @@ int main(void) {
         CHECK(kova_sched_shard_submit(kova_tpc_endpoint(g, i), launch, &p[i]));
     }
     for (unsigned i = 0; i < 2; ++i) {
+#ifndef _WIN32
+        await_flag(&p[i].waiting);
+        CHECK(write(p[i].pipe_fd[1], "s", 1) == 1);
+#endif
         await_flag(&p[i].receiving);
         CHECK(keel_vthread_pump(p[i].manager, 1) == -1);
         CHECK(keel_vthread_chan_send(p[i].channel, 42) == KEEL_WAIT_OK);
