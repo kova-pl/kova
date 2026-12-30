@@ -42,10 +42,22 @@ typedef struct {
     unsigned child_count;
     unsigned expected_rejected;
     int expected_join;
+    int32_t attempt_status;
+    bool close_first;
     probe_t probe;
     atomic_uintptr_t scope;
+    atomic_bool attempt_done;
     atomic_bool finish_done;
 } stage_t;
+
+typedef struct {
+    atomic_uintptr_t scope;
+    atomic_bool created;
+    atomic_bool attempted;
+    atomic_bool finish_done;
+    atomic_int status;
+    probe_t probe;
+} foreign_stage_t;
 
 static void probe_init(probe_t* probe) {
     atomic_init(&probe->entered, 0);
@@ -119,11 +131,14 @@ static int32_t spawn_task(kova_tpc_scope_t* scope, probe_t* probe, unsigned id,
     return status;
 }
 
-static void wait_flag_main(atomic_bool* flag) {
+static void wait_flag_main(atomic_bool* flag, const char* label) {
     uint64_t end = keel_monotonic_now_ns() + WAIT_LIMIT_NS;
-    while (!atomic_load(flag)) {
-        CHECK(keel_monotonic_now_ns() < end);
+    while (!atomic_load(flag) && keel_monotonic_now_ns() < end) {
         keel_wait_spin_yield();
+    }
+    if (!atomic_load(flag)) {
+        fprintf(stderr, "timeout waiting for %s\n", label);
+        abort();
     }
 }
 
@@ -166,6 +181,10 @@ static void create_stage_scope(void* arg) {
     for (unsigned i = 0; i < stage->child_count; ++i) {
         CHECK(spawn_task(scope, &stage->probe, i, parking_child) == KEEL_SPAWN_OK);
     }
+    CHECK(kova_tpc_scope_rejected(scope) == 0);
+    if (stage->close_first) CHECK(!kova_tpc_scope_close(scope));
+    stage->attempt_status = spawn_task(scope, &stage->probe, 99, immediate_child);
+    atomic_store(&stage->attempt_done, true);
 }
 
 static void launch_create_stage(void* arg) {
@@ -193,9 +212,12 @@ static void run_stage(kova_tpc_group_t* group, unsigned capacity, unsigned child
         .child_count = children,
         .expected_rejected = 1,
         .expected_join = -1,
+        .attempt_status = KEEL_SPAWN_SHUTTING_DOWN,
+        .close_first = close_first,
     };
     probe_init(&stage.probe);
     atomic_init(&stage.scope, 0);
+    atomic_init(&stage.attempt_done, false);
     atomic_init(&stage.finish_done, false);
     CHECK(kova_tpc_send(group, 0, launch_create_stage, NULL, &stage) == KOVA_TPC_ACCEPTED);
     wait_entered_main(&stage.probe, children);
@@ -205,13 +227,12 @@ static void run_stage(kova_tpc_group_t* group, unsigned capacity, unsigned child
     CHECK(kova_tpc_scope_active(scope) == children);
     CHECK(kova_tpc_scope_registrations(scope) == children);
     CHECK(kova_tpc_scope_admitted(scope) == children);
-    CHECK(kova_tpc_scope_rejected(scope) == 0);
+    wait_flag_main(&stage.attempt_done, "stage attempt");
     if (close_first) {
-        CHECK(!kova_tpc_scope_close(scope));
         CHECK(kova_tpc_scope_is_closed(scope));
-        CHECK(spawn_task(scope, &stage.probe, 99, immediate_child) == KEEL_SPAWN_SHUTTING_DOWN);
+        CHECK(stage.attempt_status == KEEL_SPAWN_SHUTTING_DOWN);
     } else {
-        CHECK(spawn_task(scope, &stage.probe, 99, immediate_child) == KEEL_SPAWN_OVERLOADED);
+        CHECK(stage.attempt_status == KEEL_SPAWN_OVERLOADED);
     }
     CHECK(kova_tpc_scope_active(scope) == children);
     CHECK(kova_tpc_scope_registrations(scope) == children);
@@ -220,7 +241,7 @@ static void run_stage(kova_tpc_group_t* group, unsigned capacity, unsigned child
     kova_tpc_scope_cancel(scope);
     wait_drained_main(scope);
     CHECK(kova_tpc_send(group, 0, launch_finish_stage, NULL, &stage) == KOVA_TPC_ACCEPTED);
-    wait_flag_main(&stage.finish_done);
+    wait_flag_main(&stage.finish_done, "stage finish");
 }
 
 static void basic_checks_task(void* arg) {
@@ -268,6 +289,66 @@ static void launch_basic_checks(void* arg) {
     CHECK(keel_vthread_spawn_native(kova_tpc_local_manager(), basic_checks_task, arg) == 0);
 }
 
+static void foreign_create_scope(void* arg) {
+    foreign_stage_t* stage = arg;
+    CHECK(kova_tpc_current_id() == 0);
+    kova_tpc_scope_t* scope = kova_tpc_scope_create(1, 0);
+    CHECK(scope);
+    atomic_store(&stage->scope, (uintptr_t)scope);
+    atomic_store(&stage->created, true);
+}
+
+static void foreign_spawn_scope(void* arg) {
+    foreign_stage_t* stage = arg;
+    CHECK(kova_tpc_current_id() == 1);
+    kova_tpc_scope_t* scope = (kova_tpc_scope_t*)atomic_load(&stage->scope);
+    CHECK(scope != NULL);
+    int32_t status = spawn_task(scope, &stage->probe, 30, immediate_child);
+    atomic_store(&stage->status, (int)status);
+    atomic_store(&stage->attempted, true);
+}
+
+static void foreign_destroy_scope(void* arg) {
+    foreign_stage_t* stage = arg;
+    CHECK(kova_tpc_current_id() == 0);
+    kova_tpc_scope_t* scope = (kova_tpc_scope_t*)atomic_load(&stage->scope);
+    CHECK(scope != NULL);
+    CHECK(atomic_load(&stage->status) == KOVA_TPC_SCOPE_WRONG_SHARD);
+    CHECK(kova_tpc_scope_join(scope) == 0);
+    check_counts(scope, &stage->probe, 0, 1, false);
+    CHECK(kova_tpc_scope_destroy(scope) == 0);
+    atomic_store(&stage->finish_done, true);
+}
+
+static void run_foreign_shard_rejection(void) {
+    kova_tpc_group_t* group = kova_tpc_start(2, 4, false);
+    CHECK(group);
+    foreign_stage_t stage;
+    probe_init(&stage.probe);
+    atomic_init(&stage.scope, 0);
+    atomic_init(&stage.created, false);
+    atomic_init(&stage.attempted, false);
+    atomic_init(&stage.finish_done, false);
+    atomic_init(&stage.status, KEEL_SPAWN_OK);
+    CHECK(kova_tpc_send(group, 0, foreign_create_scope, NULL, &stage) == KOVA_TPC_ACCEPTED);
+    wait_flag_main(&stage.created, "foreign create");
+    CHECK(kova_tpc_send(group, 1, foreign_spawn_scope, NULL, &stage) == KOVA_TPC_ACCEPTED);
+    wait_flag_main(&stage.attempted, "foreign spawn");
+    CHECK(atomic_load(&stage.status) == KOVA_TPC_SCOPE_WRONG_SHARD);
+    kova_tpc_scope_t* scope = (kova_tpc_scope_t*)atomic_load(&stage.scope);
+    CHECK(scope != NULL);
+    CHECK(kova_tpc_scope_active(scope) == 0);
+    CHECK(kova_tpc_scope_registrations(scope) == 0);
+    CHECK(kova_tpc_scope_admitted(scope) == 0);
+    CHECK(kova_tpc_scope_rejected(scope) == 1);
+    CHECK(kova_tpc_scope_completed(scope) == 0);
+    CHECK(atomic_load(&stage.probe.live_args) == 0);
+    CHECK(kova_tpc_send(group, 0, foreign_destroy_scope, NULL, &stage) == KOVA_TPC_ACCEPTED);
+    wait_flag_main(&stage.finish_done, "foreign finish");
+    CHECK(kova_tpc_join(group));
+    kova_tpc_destroy(group);
+}
+
 int main(void) {
     CHECK(kova_tpc_scope_create(1, 0) == NULL);
     kova_tpc_group_t* group = kova_tpc_start(1, 4, false);
@@ -277,9 +358,10 @@ int main(void) {
     atomic_bool basic_done;
     atomic_init(&basic_done, false);
     CHECK(kova_tpc_send(group, 0, launch_basic_checks, NULL, &basic_done) == KOVA_TPC_ACCEPTED);
-    wait_flag_main(&basic_done);
+    wait_flag_main(&basic_done, "basic checks");
     CHECK(kova_tpc_join(group));
     kova_tpc_destroy(group);
+    run_foreign_shard_rejection();
     printf("test_vtn_shard_drain: PASS\n");
     return 0;
 }

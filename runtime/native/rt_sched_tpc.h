@@ -60,6 +60,8 @@ void* kova_tpc_lock_watch_owner(int64_t fd, void* except);
 typedef struct kova_tpc_scope kova_tpc_scope_t;
 typedef int (*kova_tpc_scope_task_fn)(keel_cancel_state_t* cancel, void* arg,
                                       int64_t* result);
+/* Explicit rejection when spawn is called off the owning shard. */
+enum { KOVA_TPC_SCOPE_WRONG_SHARD = 5 };
 kova_tpc_scope_t* kova_tpc_scope_create(uint32_t capacity, int64_t deadline_ns);
 uint32_t kova_tpc_scope_capacity(const kova_tpc_scope_t* scope);
 int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run,
