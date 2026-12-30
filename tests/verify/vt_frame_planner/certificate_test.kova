@@ -12,7 +12,7 @@ import stage1.pir.pir_coro_split.{split_with_evidence, pir_coro_split_certified,
 import stage1.pir.cbpir_format.{
     CbpirInternPool, CBPIR_NONE, CbpirFuncDecl, CbpirField, CBPIR_OP_DEFER, CBPIR_OP_VAR,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_FN_MAY_SUSPEND, CBPIR_MOD_HAS_CORO, CBPIR_OP_STORE,
-    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_PARAM, CBPIR_OP_NOP, CBPIR_OP_BRANCH, CBPIR_OP_FIELD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_PARAM, CBPIR_OP_NOP, CBPIR_OP_BRANCH, CBPIR_OP_NE, CBPIR_OP_CALL, CBPIR_OP_FIELD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
 }
 
 @test
@@ -277,6 +277,43 @@ fn destroy_before_child(e: EmittedPods) -> Result[void, String] {
     return Err("missing destroy load or child output")
 }
 
+// Attach the out-address's field expression as a value read immediately
+// before the pending tailcall. The continuation still reads it normally.
+fn pending_child_read(e: EmittedPods) -> Result[void, String] {
+    let pool = e.pool
+    let pod = pool.pods.index_get(cf_i64(pool.funcs.index_get(cf_i64(e.resume)).pod_index))
+    let base = cf_i64(pod.insts_start)
+    for i in 0..cf_i64(pod.insts_len) {
+        let branch = pool.insts.index_get(base + i)
+        if branch.opcode != CBPIR_OP_BRANCH { continue }
+        let test = pool.insts.index_get(base + cf_i64(branch.op0))
+        if test.opcode != CBPIR_OP_NE { continue }
+        let call = pool.insts.index_get(base + cf_i64(test.op0))
+        if call.opcode != CBPIR_OP_CALL { continue }
+        let out = pool.extra_u32.index_get(cf_i64(call.op0 + call.op1) - 2)
+        let cast = pool.insts.index_get(base + cf_i64(out))
+        let addr = pool.insts.index_get(base + cf_i64(cast.op0))
+        let field = pool.insts.index_get(base + cf_i64(addr.op0))
+        assert(field.opcode == CBPIR_OP_FIELD)
+        let pos = cf_i64(pod.blocks_start + branch.op1)
+        let old = pool.blocks.index_get(pos)
+        let mut bad = old
+        bad.insts_start = cf_u32(pool.extra_u32.len())
+        bad.insts_len += 1
+        for j in 0..cf_i64(old.insts_len) {
+            if j + 1 == cf_i64(old.insts_len) { let _ = pool.push_extra(addr.op0)? }
+            let _ = pool.push_extra(pool.extra_u32.index_get(cf_i64(old.insts_start) + j))?
+        }
+        let _ = pool.blocks.set(pos, bad)
+        let mut rejected = false
+        check_emission(e) catch |err| { rejected = err == "read before initialization" }
+        let _ = pool.blocks.set(pos, old)
+        assert(rejected)
+        return Ok(void)
+    }
+    return Err("missing pending child")
+}
+
 @test
 fn child_region_and_recursion() -> Result[void, String] {
     let pool = CbpirInternPool.create()?
@@ -303,6 +340,7 @@ fn child_region_and_recursion() -> Result[void, String] {
     let _ = check_storage(e) catch |err| { assert_msg(false, err); return Err(err) }
     check_emission(e) catch |err| { assert_msg(false, err) }
     destroy_before_child(e)?
+    pending_child_read(e)?
     let cert = certify_coro(e.originals.index_get(1), e.plan, e)
     assert(cert.verified_independent_cfg && cert.child_embedded_count == 1)
     let ty = pool.types.index_get(cf_i64(e.plan.frame_type_id))

@@ -13,7 +13,7 @@ import std.fmt.{Buf, fmt_i64}
 import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ALLOCA, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
     CBPIR_OP_ADDR_LOCAL, CBPIR_OP_BITCAST, CBPIR_OP_BRANCH, CBPIR_OP_CONST, CBPIR_OP_FIELD,
-    CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_PARAM,
+    CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM,
     CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CbpirInst,
     CBPIR_OP_SIZEOF, CBPIR_TY_ARRAY, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U64,
     CbpirInternPool, CbpirPod,
@@ -213,6 +213,7 @@ pub fn check_storage(e: EmittedPods) -> Result[i64, String] {
 struct Access {
     slot: u32,
     write: bool,
+    invalidate: bool,
     prev: i64,
 }
 
@@ -245,8 +246,20 @@ impl FrameCfg {
     }
 
     pub fn access(self, block: i64, slot: u32, write: bool) {
-        self.accesses.push(Access { slot: slot, write: write, prev: self.heads.index_get(block) })
+        self.accesses.push(Access { slot: slot, write: write, invalidate: false, prev: self.heads.index_get(block) })
         let _ = self.heads.set(block, self.accesses.len() - 1)
+    }
+
+    fn invalidate(self, block: i64, slot: u32) {
+        self.accesses.push(Access { slot: slot, write: true, invalidate: true, prev: self.heads.index_get(block) })
+        let _ = self.heads.set(block, self.accesses.len() - 1)
+    }
+
+    fn completion(self, slot: u32) -> i64 {
+        let block = self.heads.len()
+        self.heads.push(-1); self.preds.push(-1)
+        self.access(block, slot, true)
+        return block
     }
 
     pub fn edge(self, from: i64, to: i64, suspend: bool) {
@@ -287,7 +300,10 @@ impl FrameCfg {
                 let mut k = self.heads.index_get(b)
                 while k >= 0 {
                     let a = self.accesses.index_get(k)
-                    if cf_i64(a.slot) == s { live = !a.write }
+                    if cf_i64(a.slot) == s {
+                        if live && a.invalidate { return Err("read before initialization") }
+                        live = !a.write
+                    }
                     else if live && a.write && home != CBPIR_NONE && homes.index_get(cf_i64(a.slot)) == home {
                         return Err("store clobbers live slot")
                     }
@@ -406,10 +422,11 @@ fn dispatch_targets(pool: CbpirInternPool, pod: CbpirPod, frame: u32,
     return Ok(dispatch)
 }
 
-fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, block: i64) -> Result[void, String] {
+fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, block: i64) -> Result[u32, String] {
     let pool = e.pool
     let p = e.plan
     if cf_i64(op.op0) + cf_i64(op.op1) > pool.extra_u32.len() { return Err("invalid call arguments") }
+    let mut result = CBPIR_NONE
     let mut embedded = false
     for j in 0..p.children.iter_len() {
         if op.opcode == CBPIR_OP_CALL && p.children.iter_get(j).value == op.op2 { embedded = true }
@@ -436,9 +453,17 @@ fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, bloc
         // child writes it before the trampoline transfers back to the parent.
         let output = idx >= 0 && idx < p.slots.len() && p.slots.index_get(idx).kind == CORO_SLOT_CHILD_OUT &&
             i + (if embedded { 2 } else { 1 }) == cf_i64(op.op1)
-        cfg.access(block, slot, output)
+        if output {
+            cfg.invalidate(block, slot)
+            result = slot
+        } else { cfg.access(block, slot, false) }
     }
-    return Ok(void)
+    return Ok(result)
+}
+
+struct PendingChild {
+    completion: i64,
+    continuation: u32,
 }
 
 fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
@@ -448,6 +473,9 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
     let dispatch = dispatch_targets(pool, pod, e.plan.frame_ptr_type_id, targets)?
     if pod.fn_id == e.resume && !targets.contains(0) { return Err("missing initial dispatch") }
     let used = DomainMap[u64, bool].new(); defer used.drop()
+    // Resolve pending returns after scanning all blocks, independent of block order.
+    let returns = DomainMap[u32, u32].new(); defer returns.drop()
+    let pending = DomainMap[u32, PendingChild].new(); defer pending.drop()
     let attached = DomainMap[u32, bool].new(); defer attached.drop()
     for b in 0..cf_i64(pod.blocks_len) {
         let block = start + b
@@ -455,6 +483,8 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
         if row.tail_inst != CBPIR_NONE || cf_i64(row.insts_start) + cf_i64(row.insts_len) > pool.extra_u32.len() {
             return Err("invalid raw block")
         }
+        let mut child = CBPIR_NONE
+        let mut output = CBPIR_NONE
         let mut terminated = false
         let mut state: u64 = KOVA_CORO_STATE_DONE
         for k in 0..cf_i64(row.insts_len) {
@@ -484,14 +514,30 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                     if addr.opcode != CBPIR_OP_FN_ADDR || addr.op0 != expected { return Err("wrong entry") }
                 }
             } else if code == CBPIR_OP_CALL || code == CBPIR_OP_CALL_RESOLVED || code == CBPIR_OP_INVOKE {
-                record_call(e, pod, op, cfg, block)?
+                let slot = record_call(e, pod, op, cfg, block)?
+                if slot != CBPIR_NONE {
+                    if child != CBPIR_NONE { return Err("multiple pending calls") }
+                    child = id
+                    output = slot
+                }
             } else if code == CBPIR_OP_JUMP || code == CBPIR_OP_BRANCH {
                 let dst = if code == CBPIR_OP_JUMP { op.op0 } else { op.op1 }
                 if dst >= pod.blocks_len { return Err("invalid control edge") }
                 cfg.edge(block, start + cf_i64(dst), false)
                 if code == CBPIR_OP_BRANCH {
                     if op.op2 >= pod.blocks_len { return Err("invalid false edge") }
-                    cfg.edge(block, start + cf_i64(op.op2), false)
+                    let immediate = start + cf_i64(op.op2)
+                    if child == CBPIR_NONE { cfg.edge(block, immediate, false) }
+                    else {
+                        let test = inst(pool, pod, op.op0) ?? { return Err("missing pending test") }
+                        if test.opcode != CBPIR_OP_NE || test.op0 != child || (scalar(pool, pod, test.op1) ?? { 1 }) != 0 ||
+                            op.op1 == op.op2 || pending.contains(op.op1) { return Err("invalid pending test") }
+                        let done = cfg.completion(output)
+                        cfg.edge(block, done, false)
+                        cfg.edge(done, immediate, false)
+                        let _ = pending.insert(op.op1, PendingChild { completion: done, continuation: op.op2 })
+                        child = CBPIR_NONE
+                    }
                 }
                 terminated = true
             } else if code == CBPIR_OP_SWITCH {
@@ -525,7 +571,7 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                         let target = targets.get(state) ?? { return Err("missing continuation") }
                         if state == 0 || state == KOVA_CORO_STATE_DONE { return Err("invalid continuation") }
                         let _ = used.insert(state, true)
-                        cfg.edge(block, start + cf_i64(target), true)
+                        let _ = returns.insert(cf_u32(b), target)
                         if pod.fn_id == e.resume { cfg.edge(block, destroy_entry, true) }
                     } else if status != 0 { return Err("unsupported transfer") }
                 }
@@ -533,6 +579,23 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
             } else if code == CBPIR_OP_UNREACHABLE { terminated = true }
         }
         if !terminated { return Err("unterminated raw block") }
+        if child != CBPIR_NONE { return Err("missing pending branch") }
+    }
+    for i in 0..returns.iter_len() {
+        let pair = returns.iter_get(i)
+        let target = start + cf_i64(pair.value)
+        let from = start + cf_i64(pair.key)
+        if let Some(result) = pending.get(pair.key) {
+            if pair.value != result.continuation { return Err("mismatched child continuation") }
+            cfg.edge(from, result.completion, true)
+        } else { cfg.edge(from, target, true) }
+    }
+    for i in 0..pending.iter_len() {
+        let id = pending.iter_get(i).key
+        let pred = cfg.preds.index_get(start + cf_i64(id))
+        if !returns.contains(id) || pred < 0 || cfg.edges.index_get(pred).prev >= 0 {
+            return Err("invalid child transfer")
+        }
     }
     let initial: i64 = if pod.fn_id == e.resume { 1 } else { 0 }
     if used.len() + initial != targets.len() || (dispatch != CBPIR_NONE && !attached.contains(dispatch)) {
