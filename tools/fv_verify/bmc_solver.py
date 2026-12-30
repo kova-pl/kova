@@ -121,6 +121,15 @@ def _pool_partition_key(resolved_solver, solver_version, policy):
     return f"{len(resolved_solver)}:{resolved_solver}|{len(solver_version)}:{solver_version}|{len(policy)}:{policy}"
 
 
+def persistent_pool_supported():
+    """Return True only when synchronized non-blocking stderr polling is available."""
+    return (
+        os.name == "posix"
+        and hasattr(os, "set_blocking")
+        and hasattr(select, "select")
+    )
+
+
 def _kill_process_tree(process):
     if process is None:
         return
@@ -706,12 +715,20 @@ class _PoolWorker:
             raise Failure("solver_unavailable") from exc
 
         self._stderr_fd = None
-        if os.name == "posix" and self.process.stderr is not None:
+        if persistent_pool_supported() and self.process.stderr is not None:
             try:
-                self._stderr_fd = self.process.stderr.fileno()
-                os.set_blocking(self._stderr_fd, False)
+                fd = self.process.stderr.fileno()
+                os.set_blocking(fd, False)
+                self._stderr_fd = fd
             except (OSError, ValueError):
                 self._stderr_fd = None
+        if self._stderr_fd is None:
+            # Fail closed: never run a persistent worker without synchronized
+            # non-blocking stderr inspection (eliminates read-before-lock race).
+            self._killed = False
+            self._stderr_thread = None
+            self.kill()
+            raise Failure("persistent_unsupported")
 
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
@@ -746,65 +763,47 @@ class _PoolWorker:
         return True
 
     def check_poisoned(self):
-        """Serialize stderr consumption and poison recording under _stderr_lock."""
+        """Serialize non-blocking stderr consumption and poison recording under _stderr_lock."""
         with self._state_lock:
             if self.poisoned:
                 return True
-        if self._stderr_fd is not None and not self.dead:
-            with self._stderr_lock:
-                with self._state_lock:
-                    if self.poisoned:
-                        return True
-                if self.dead:
-                    return False
-                try:
-                    chunk = os.read(self._stderr_fd, 4096)
-                    if chunk:
-                        self._record_stderr_chunk(chunk)
-                        return True
-                except BlockingIOError:
-                    pass
-                except (OSError, ValueError):
-                    pass
-        else:
-            # Non-POSIX fallback: serialize with _stderr_lock across read-record handoff.
-            with self._stderr_lock:
-                with self._state_lock:
-                    return self.poisoned
+        if self._stderr_fd is None:
+            return True
+        with self._stderr_lock:
+            with self._state_lock:
+                if self.poisoned:
+                    return True
+            if self.dead:
+                return False
+            try:
+                chunk = os.read(self._stderr_fd, 4096)
+                if chunk:
+                    self._record_stderr_chunk(chunk)
+                    return True
+            except BlockingIOError:
+                pass
+            except (OSError, ValueError):
+                pass
         with self._state_lock:
             return self.poisoned
 
     def _drain_stderr(self):
-        if self._stderr_fd is not None:
-            try:
-                while not self._stop_event.is_set():
-                    ready, _, _ = select.select([self._stderr_fd], [], [], 0.05)
-                    if not ready:
-                        continue
-                    with self._stderr_lock:
-                        if self._stop_event.is_set() or self.dead:
-                            break
-                        try:
-                            chunk = os.read(self._stderr_fd, 4096)
-                        except BlockingIOError:
-                            continue
-                        except (OSError, ValueError):
-                            break
-                        if not chunk:
-                            break
-                        keep_going = self._record_stderr_chunk(chunk)
-                    if not keep_going:
-                        break
-            except (OSError, ValueError):
-                pass
-            return
-        stream = self.process.stderr
         try:
             while not self._stop_event.is_set():
-                chunk = stream.read(4096)
-                if not chunk:
-                    break
+                ready, _, _ = select.select([self._stderr_fd], [], [], 0.05)
+                if not ready:
+                    continue
                 with self._stderr_lock:
+                    if self._stop_event.is_set() or self.dead:
+                        break
+                    try:
+                        chunk = os.read(self._stderr_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    except (OSError, ValueError):
+                        break
+                    if not chunk:
+                        break
                     keep_going = self._record_stderr_chunk(chunk)
                 if not keep_going:
                     break
@@ -961,7 +960,8 @@ class _PoolWorker:
             self.dead = True
             self._stop_event.set()
             _kill_process_tree(self.process)
-            self._stderr_thread.join(timeout=2)
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=2)
             for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
                 if pipe is not None:
                     try:
@@ -1146,6 +1146,103 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
     )
 
 
+def _run_oneshot_session(solver, operation, deadline, cancelled, *,
+                         max_output_bytes, register_proc=None, unregister_proc=None):
+    """Run a single bounded one-shot BMC Session when persistent pooling is unsupported."""
+    if cancelled and cancelled():
+        raise Failure("cancelled")
+    if time.monotonic() >= deadline:
+        raise Failure("timeout")
+    try:
+        process = subprocess.Popen(
+            [solver, "-in", "-smt2"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            start_new_session=(os.name == "posix"),
+        )
+    except OSError as exc:
+        raise Failure("solver_unavailable") from exc
+    if register_proc is not None and not register_proc(process):
+        _kill_process_tree(process)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        raise Failure("pool_closed")
+
+    budget_tracker = _OutputBudget(max_output_bytes)
+    stderr_chunks = []
+    replies = Queue()
+
+    def _drain_err():
+        try:
+            while True:
+                chunk = process.stderr.read(4096)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+                budget_tracker.charge(len(chunk.encode("utf-8", errors="replace")))
+        except (Failure, OSError, ValueError):
+            _kill_process_tree(process)
+
+    def _runner():
+        try:
+            session = Session(process, budget_tracker=budget_tracker)
+            result = operation(session)
+            session.send("(exit)")
+            process.stdin.close()
+            if process.stdout.read(1) or process.wait() != 0:
+                raise Failure("solver_error")
+            replies.put((True, (session.version, result)))
+        except BaseException as exc:
+            replies.put((False, exc))
+
+    t_err = threading.Thread(target=_drain_err, daemon=True)
+    t_run = threading.Thread(target=_runner, daemon=True)
+    t_err.start()
+    t_run.start()
+    completed = False
+    try:
+        while True:
+            if cancelled and cancelled():
+                raise Failure("cancelled")
+            if budget_tracker.overflowed:
+                raise Failure("output_overflow")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Failure("timeout")
+            try:
+                ok, value = replies.get(timeout=min(remaining, 0.02))
+            except Empty:
+                continue
+            completed = True
+            if ok:
+                t_err.join(timeout=2)
+                if "".join(stderr_chunks).strip():
+                    raise Failure("solver_error")
+                return value
+            if isinstance(value, Failure):
+                raise value
+            raise Failure("solver_error") from value
+    finally:
+        if not completed:
+            _kill_process_tree(process)
+        t_run.join(timeout=2)
+        t_err.join(timeout=2)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if unregister_proc is not None:
+            unregister_proc(process)
+
+
 class SolverPool:
     """Invocation-scoped bounded pool of reset-isolated persistent Z3 workers.
 
@@ -1190,6 +1287,7 @@ class SolverPool:
         self._next_worker_id = 1
         self._closed = False
         self._shutdown_event = threading.Event()
+        self.persistent_supported = bool(persistent_pool_supported())
 
         # Observability counters (per-pool, never global).
         self.completed_total = 0
@@ -1291,77 +1389,116 @@ class SolverPool:
             if reusable and worker is not None and not self._closed and worker.is_alive():
                 if worker.completed >= self.recycle_obligations:
                     self.recycled_total += 1
+                    # Atomically transfer active reservation -> retiring reservation
+                    # so each OS process is charged exactly once while reaping.
+                    if self._active_slots > 0:
+                        self._active_slots -= 1
                     self._retiring_workers.add(worker)
                     to_kill = worker
                 else:
+                    if self._active_slots > 0:
+                        self._active_slots -= 1
                     self._idle.append(worker)
             elif worker is not None:
                 if worker.poisoned:
                     self.poisoned_total += 1
-                self._retiring_workers.add(worker)
-                to_kill = worker
-            if to_kill is None:
+                # Atomically transfer active reservation -> retiring reservation.
                 if self._active_slots > 0:
                     self._active_slots -= 1
-                self._cond.notify_all()
+                self._retiring_workers.add(worker)
+                to_kill = worker
+            else:
+                if self._active_slots > 0:
+                    self._active_slots -= 1
+            self._cond.notify_all()
         if to_kill is not None:
             try:
                 to_kill.kill()
             finally:
                 with self._cond:
                     self._retiring_workers.discard(to_kill)
-                    if self._active_slots > 0:
-                        self._active_slots -= 1
                     self._cond.notify_all()
 
-    def _ensure_worker(self, worker, deadline, cancelled=None):
-        if worker is not None and worker.is_alive() and worker.completed < self.recycle_obligations:
-            return worker
-        if worker is not None:
-            with self._cond:
-                self._active_workers.discard(worker)
-                self._retiring_workers.add(worker)
-                if worker.poisoned:
-                    self.poisoned_total += 1
-                elif worker.completed >= self.recycle_obligations:
-                    self.recycled_total += 1
-            try:
-                worker.kill()
-            finally:
+    def _acquire_worker(self, deadline, cancelled=None):
+        """Acquire one active slot and return a healthy, live, non-recycled worker.
+
+        Postcondition: on return, caller owns exactly 1 slot in `_active_slots`
+        and the returned worker is in `_active_workers`. On exception, caller
+        owns 0 slots and no worker.
+        """
+        while True:
+            worker = self._acquire(deadline, cancelled, take_idle=True)
+            if worker is not None and worker.is_alive() and worker.completed < self.recycle_obligations:
+                return worker
+            if worker is not None:
+                # Atomically transfer active -> retiring so each process is charged once.
                 with self._cond:
-                    self._retiring_workers.discard(worker)
+                    self._active_workers.discard(worker)
+                    if self._active_slots > 0:
+                        self._active_slots -= 1
+                    self._retiring_workers.add(worker)
+                    if worker.poisoned:
+                        self.poisoned_total += 1
+                    elif worker.completed >= self.recycle_obligations:
+                        self.recycled_total += 1
                     self._cond.notify_all()
-        if self._closed:
-            raise Failure("pool_closed")
-        if not self.resolved_solver:
-            raise Failure("solver_unavailable")
-        with self._lock:
-            wid = self._next_worker_id
-            self._next_worker_id += 1
-        new_worker = _PoolWorker(
-            wid,
-            [self.resolved_solver, "-in", "-smt2"],
-            self.memory_limit_mib,
-            self.max_output_bytes,
-            deadline,
-            cancelled,
-        )
-        kill_now = False
-        with self._lock:
-            if self._closed:
-                kill_now = True
-            else:
-                self._active_workers.add(new_worker)
-                self.spawned_total += 1
-                if not self.solver_version:
-                    self.solver_version = new_worker.version
-                    self.partition_key = _pool_partition_key(
-                        self.resolved_solver, self.solver_version, self.policy
-                    )
-        if kill_now:
-            new_worker.kill()
-            raise Failure("pool_closed")
-        return new_worker
+                try:
+                    worker.kill()
+                finally:
+                    with self._cond:
+                        self._retiring_workers.discard(worker)
+                        self._cond.notify_all()
+                continue
+            slot_held = True
+            try:
+                if self._closed:
+                    raise Failure("pool_closed")
+                if not self.resolved_solver:
+                    raise Failure("solver_unavailable")
+                with self._lock:
+                    wid = self._next_worker_id
+                    self._next_worker_id += 1
+                new_worker = _PoolWorker(
+                    wid,
+                    [self.resolved_solver, "-in", "-smt2"],
+                    self.memory_limit_mib,
+                    self.max_output_bytes,
+                    deadline,
+                    cancelled,
+                )
+                kill_now = False
+                with self._cond:
+                    if self._closed:
+                        slot_held = False
+                        if self._active_slots > 0:
+                            self._active_slots -= 1
+                        self._retiring_workers.add(new_worker)
+                        self._cond.notify_all()
+                        kill_now = True
+                    else:
+                        self._active_workers.add(new_worker)
+                        self.spawned_total += 1
+                        if not self.solver_version:
+                            self.solver_version = new_worker.version
+                            self.partition_key = _pool_partition_key(
+                                self.resolved_solver, self.solver_version, self.policy
+                            )
+                if kill_now:
+                    try:
+                        new_worker.kill()
+                    finally:
+                        with self._cond:
+                            self._retiring_workers.discard(new_worker)
+                            self._cond.notify_all()
+                    raise Failure("pool_closed")
+                return new_worker
+            except BaseException:
+                if slot_held:
+                    with self._cond:
+                        if self._active_slots > 0:
+                            self._active_slots -= 1
+                        self._cond.notify_all()
+                raise
 
     def _register_fallback_proc(self, proc):
         with self._lock:
@@ -1421,6 +1558,10 @@ class SolverPool:
                 error_msg="solver unavailable",
             )
 
+        if mode == "pool" and not self.persistent_supported:
+            mode = "oneshot_fallback"
+            reason_detail = "persistent_unsupported"
+
         if mode == "oneshot_fallback":
             acquired = False
             try:
@@ -1452,10 +1593,27 @@ class SolverPool:
         acquired = False
         worker = None
         reusable = False
+        if not self.persistent_supported:
+            try:
+                self._acquire(deadline, eff_cancel, take_idle=False)
+                acquired = True
+                with self._lock:
+                    self.fallback_total += 1
+                return _run_oneshot_session(
+                    self.resolved_solver,
+                    operation,
+                    deadline,
+                    eff_cancel,
+                    max_output_bytes=self.max_output_bytes,
+                    register_proc=self._register_fallback_proc,
+                    unregister_proc=self._unregister_fallback_proc,
+                )
+            finally:
+                if acquired:
+                    self._release(None, False)
         try:
-            worker = self._acquire(deadline, eff_cancel, take_idle=True)
+            worker = self._acquire_worker(deadline, eff_cancel)
             acquired = True
-            worker = self._ensure_worker(worker, deadline, eff_cancel)
             budget_tracker = _OutputBudget(self.max_output_bytes)
             worker.set_budget(budget_tracker)
             nonce = secrets.token_hex(16)
@@ -1557,10 +1715,27 @@ class SolverPool:
         acquired = False
         worker = None
         reusable = False
+        if not self.persistent_supported:
+            try:
+                self._acquire(deadline, eff_cancel, take_idle=False)
+                acquired = True
+                with self._lock:
+                    self.fallback_total += 1
+                return _run_oneshot_session(
+                    self.resolved_solver,
+                    operation,
+                    deadline,
+                    eff_cancel,
+                    max_output_bytes=self.max_output_bytes,
+                    register_proc=self._register_fallback_proc,
+                    unregister_proc=self._unregister_fallback_proc,
+                )
+            finally:
+                if acquired:
+                    self._release(None, False)
         try:
-            worker = self._acquire(deadline, eff_cancel, take_idle=True)
+            worker = self._acquire_worker(deadline, eff_cancel)
             acquired = True
-            worker = self._ensure_worker(worker, deadline, eff_cancel)
             budget_tracker = _OutputBudget(self.max_output_bytes)
             worker.set_budget(budget_tracker)
             nonce = secrets.token_hex(16)
@@ -1626,7 +1801,7 @@ class SolverPool:
             worker.kill()
         for proc in active_fallbacks:
             _kill_process_tree(proc)
-        end = time.monotonic() + max(0.0, float(wait_timeout))
+        end = None if wait_timeout is None else time.monotonic() + max(0.0, float(wait_timeout))
         with self._cond:
             while (
                 self._active_slots > 0
@@ -1634,10 +1809,19 @@ class SolverPool:
                 or self._retiring_workers
                 or self._active_fallback_procs
             ):
-                remaining = end - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._cond.wait(timeout=min(remaining, 0.05))
+                if end is not None:
+                    remaining = end - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "SolverPool.shutdown timed out before all workers drained: "
+                            f"active={self._active_slots}, idle={len(self._idle)}, "
+                            f"retiring={len(self._retiring_workers)}, "
+                            f"fallback={len(self._active_fallback_procs)}"
+                        )
+                    self._cond.wait(timeout=min(remaining, 0.05))
+                else:
+                    self._cond.wait(timeout=0.05)
+        return True
 
 
 def supervised(command, operation, timeout_ms, cancelled=None):

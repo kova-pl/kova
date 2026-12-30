@@ -1009,6 +1009,120 @@ for line in sys.stdin:
             self.assertTrue(done.is_set())
             self.assertEqual(pool.live_process_count(), 0)
 
+    def test_r3_retiring_worker_charged_exactly_once_and_no_spurious_eviction(self):
+        # Verify atomic active -> retiring transfer never double-counts a process.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_retire_once.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="r3-single-charge", recycle_obligations=1) as pool:
+                in_kill = threading.Event()
+                release_kill = threading.Event()
+                observed_counts = []
+                from tools.fv_verify.bmc_solver import _PoolWorker
+                orig_kill = _PoolWorker.kill
+
+                def hooked_kill(self_w):
+                    observed_counts.append((pool.live_process_count(), pool._live_workers, pool._active_slots, len(pool._retiring_workers)))
+                    in_kill.set()
+                    release_kill.wait(timeout=2.0)
+                    return orig_kill(self_w)
+
+                _PoolWorker.kill = hooked_kill
+                try:
+                    holder = []
+                    th = threading.Thread(target=lambda: holder.append(pool.solve_smt2(self._simple_smt(), timeout_ms=5000)))
+                    th.start()
+                    self.assertTrue(in_kill.wait(timeout=3.0))
+                    # Single OS process retiring MUST be charged exactly once (1, not 2).
+                    self.assertEqual(observed_counts[0], (1, 1, 0, 1))
+                    # Zero-timeout shutdown during retirement MUST raise TimeoutError (not return silently).
+                    with self.assertRaises(TimeoutError):
+                        pool.shutdown(wait_timeout=0)
+                    release_kill.set()
+                    th.join(timeout=3.0)
+                finally:
+                    _PoolWorker.kill = orig_kill
+                self.assertEqual(holder[0]["verdict"], "unsat")
+                self.assertEqual(pool.live_process_count(), 0)
+
+    def test_r3_shutdown_timeout_raises_when_retirement_exceeds_deadline(self):
+        pool = SolverPool("z3", jobs=1, policy="r3-shutdown-timeout")
+
+        class StuckRetire:
+            def kill(self):
+                pass
+
+        fake = StuckRetire()
+        with pool._cond:
+            pool._retiring_workers.add(fake)
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                pool.shutdown(wait_timeout=0.1)
+            self.assertGreaterEqual(time.monotonic() - t0, 0.08)
+        finally:
+            with pool._cond:
+                pool._retiring_workers.discard(fake)
+                pool._cond.notify_all()
+        self.assertTrue(pool.shutdown(wait_timeout=1.0))
+
+    def test_r3_persistent_unsupported_falls_back_to_bounded_oneshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_oneshot_only.py",
+                """
+if "-t:" in " ".join(sys.argv):
+    sys.stdin.read()
+    sys.stdout.write("unsat\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s == "(check-sat)":
+        sys.stdout.write("sat\\n")
+        sys.stdout.flush()
+    elif s == "(exit)":
+        sys.exit(0)
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="r3-no-persistent") as pool:
+                pool.persistent_supported = False
+                res = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                self.assertEqual(res["mode"], "oneshot_fallback", res)
+                self.assertEqual(res["fallback_reason"], "persistent_unsupported", res)
+                self.assertEqual((res["status"], res["verdict"]), ("proved", "unsat"), res)
+                self.assertEqual(pool.spawned_total, 0)
+                self.assertEqual(pool.fallback_total, 1)
+                self.assertEqual(pool.live_process_count(), 0)
+
+                ver, sat_val = pool.run_session(lambda s: s.sat(), 5000)
+                self.assertEqual(ver, "5.5.0")
+                self.assertTrue(sat_val)
+                self.assertEqual(pool.spawned_total, 0)
+                self.assertEqual(pool.fallback_total, 2)
+                self.assertEqual(pool.live_process_count(), 0)
+
     def test_r2_stderr_lock_prevents_read_to_poison_race(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
