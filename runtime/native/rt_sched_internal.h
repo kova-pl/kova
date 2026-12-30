@@ -169,6 +169,7 @@ typedef struct kova_timer_wheel {
     uint64_t canceled_reclaimed;
     uint64_t drain_reclaimed;
 } kova_timer_wheel_t;
+_Static_assert(_Alignof(kova_timer_wheel_t) == 64, "timer wheel cacheline alignment");
 
 typedef struct {
     uint64_t steal_batch_calls;
@@ -339,7 +340,10 @@ void kova_sched_finish_handoff_locked(ready_task_t* task);
 void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task);
 
 /* VT-Perf Lane C1: Owner-local hashed timer wheel, batch metrics, and
- * clock-free ordinary poll toggle. */
+ * clock-free ordinary poll toggle.
+ * Cancellation is strictly logical (CAS ARMED -> CANCELED; FIRED/IDLE are
+ * never overwritten). Entry storage MUST remain valid until the owning
+ * wheel invokes entry->on_reclaim during tick or shutdown drain. */
 bool kova_timer_wheel_init(kova_timer_wheel_t* tw, uint64_t now_ns);
 void kova_timer_wheel_destroy(kova_timer_wheel_t* tw);
 void kova_timer_wheel_insert_owner(kova_timer_wheel_t* tw, kova_tw_entry_t* entry,
@@ -356,3 +360,11 @@ void kova_ws_timer_wheel_schedule_remote(keel_ws_sched_t* pool, size_t index,
 void kova_ws_get_batch_metrics(keel_ws_sched_t* pool, kova_ws_batch_metrics_t* out);
 bool kova_sl_poll_needs_clock(void);
 void kova_sl_set_stall_warn(bool enabled);
+void kova_sl_refresh_stall_env(void);
+bool kova_heartbeat_clock_required(void);
+void kova_heartbeat_set_flight_active(bool active);
+bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns);
+bool kova_sl_task_tw_cancel_nonblocking(void* task);
+void kova_sl_task_tw_wait_reclaim(void* task);
+void kova_sl_tw_stats_read(uint64_t* armed, uint64_t* fired, uint64_t* canceled);
+void kova_sl_tw_stats_reset(void);

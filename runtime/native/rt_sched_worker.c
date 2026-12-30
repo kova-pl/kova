@@ -1,13 +1,25 @@
 #include "rt_sched_mail.h"
 #include "rt_sched_sysmon.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 extern bool kova_obs_active(void);
 
 static KEEL_THREAD_LOCAL ws_worker_t* current_worker;
 static _Atomic bool g_sl_stall_warn_enabled;
 
+void kova_sl_refresh_stall_env(void) {
+    const char* env = getenv("KEEL_OBS_FLIGHT_RECORDER");
+    if (env && strcmp(env, "1") == 0) {
+        kova_heartbeat_set_flight_active(true);
+    }
+}
+
 bool kova_sl_poll_needs_clock(void) {
-    return kova_obs_active() || atomic_load_explicit(&g_sl_stall_warn_enabled, memory_order_relaxed);
+    return kova_obs_active() ||
+           atomic_load_explicit(&g_sl_stall_warn_enabled, memory_order_relaxed) ||
+           kova_heartbeat_clock_required();
 }
 
 void kova_sl_set_stall_warn(bool enabled) {
@@ -36,10 +48,10 @@ static inline unsigned tw_ctz64(uint64_t v) {
 }
 
 static inline void tw_atomic_store_min(_Atomic uint64_t* slot, uint64_t val) {
-    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    uint64_t cur = atomic_load_explicit(slot, memory_order_acquire);
     while (val < cur) {
         if (atomic_compare_exchange_weak_explicit(slot, &cur, val,
-                                                  memory_order_release, memory_order_relaxed)) {
+                                                  memory_order_seq_cst, memory_order_acquire)) {
             break;
         }
     }
@@ -145,26 +157,33 @@ void kova_timer_wheel_insert_remote(kova_timer_wheel_t* tw, kova_tw_entry_t* ent
     entry->in_wheel = 0u;
     entry->in_overflow = 0u;
     atomic_store_explicit(&entry->state, KOVA_TW_STATE_ARMED, memory_order_release);
+    /* Publish hint BEFORE linking remote_head so a delayed producer can never
+     * write a stale remote_min_ns AFTER its entry has already been drained. */
+    tw_atomic_store_min(&tw->remote_min_ns, deadline_ns);
     kova_tw_entry_t* head = atomic_load_explicit(&tw->remote_head, memory_order_relaxed);
     do {
         atomic_store_explicit(&entry->remote_next, head, memory_order_relaxed);
     } while (!atomic_compare_exchange_weak_explicit(&tw->remote_head, &head, entry,
-                                                    memory_order_release, memory_order_relaxed));
-    tw_atomic_store_min(&tw->remote_min_ns, deadline_ns);
-    tw_atomic_store_min(&tw->next_deadline_ns, deadline_ns);
+                                                    memory_order_seq_cst, memory_order_relaxed));
 }
 
 bool kova_timer_wheel_cancel(kova_tw_entry_t* entry) {
     if (!entry) return false;
-    return atomic_exchange_explicit(&entry->state, KOVA_TW_STATE_CANCELED,
-                                    memory_order_acq_rel) == KOVA_TW_STATE_ARMED;
+    uint32_t expected = KOVA_TW_STATE_ARMED;
+    return atomic_compare_exchange_strong_explicit(&entry->state, &expected,
+                                                   KOVA_TW_STATE_CANCELED,
+                                                   memory_order_acq_rel,
+                                                   memory_order_acquire);
 }
 
 static void tw_drain_remote_into_wheel(kova_timer_wheel_t* tw, uint64_t now_ns,
                                        kova_tw_entry_t** reclaim_head) {
-    if (!atomic_load_explicit(&tw->remote_head, memory_order_acquire)) return;
+    bool has_hint = atomic_load_explicit(&tw->remote_min_ns, memory_order_acquire) != UINT64_MAX;
+    if (!has_hint && !atomic_load_explicit(&tw->remote_head, memory_order_acquire)) return;
+    /* Always reconcile remote_min_ns even when remote_head is empty, then
+     * re-read remote_head with seq_cst so no newly linked entry is missed. */
     atomic_store_explicit(&tw->remote_min_ns, UINT64_MAX, memory_order_seq_cst);
-    kova_tw_entry_t* batch = atomic_exchange_explicit(&tw->remote_head, NULL, memory_order_acq_rel);
+    kova_tw_entry_t* batch = atomic_exchange_explicit(&tw->remote_head, NULL, memory_order_seq_cst);
     while (batch) {
         kova_tw_entry_t* next = atomic_load_explicit(&batch->remote_next, memory_order_relaxed);
         atomic_store_explicit(&batch->remote_next, NULL, memory_order_relaxed);
@@ -346,7 +365,11 @@ size_t kova_timer_wheel_drain(kova_timer_wheel_t* tw) {
         kova_tw_entry_t* e = reclaim_head;
         reclaim_head = e->next;
         e->next = NULL;
-        atomic_store_explicit(&e->state, KOVA_TW_STATE_CANCELED, memory_order_release);
+        uint32_t expected = KOVA_TW_STATE_ARMED;
+        (void)atomic_compare_exchange_strong_explicit(&e->state, &expected,
+                                                      KOVA_TW_STATE_CANCELED,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire);
         if (e->on_reclaim) e->on_reclaim(e, e->arg);
     }
     return drained;
@@ -642,14 +665,15 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
     }
     ready_task_t* task = NULL;
     if ((worker->pops & 1) != 0) task = take_pinned_mail(worker);
-    if (!task && (fair || (worker->pops & 15) == 0)) {
+    /* Guarantee periodic oldest-deque service independently of mailbox
+     * availability so sustained mail arrivals + self-yielding bottom tasks
+     * cannot starve older deque entries. */
+    if (!task && (worker->pops & 15) == 0)
+        task = take_deque(worker, true, native);
+    if (!task && (fair || (worker->pops & 15) == 8)) {
         task = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
         if (!task) task = take_mail_batch(worker, worker);
     }
-    /* Periodically take the oldest item so one self-yielding continuation
-     * cannot monopolize the bottom of a single-worker deque. */
-    if (!task && (worker->pops & 15) == 0)
-        task = take_deque(worker, true, native);
     if (!task) task = take_deque(worker, false, native);
     if (!task) task = take_pinned_mail(worker);
     if (!task) task = take_mail_batch(worker, worker);
@@ -846,6 +870,7 @@ bool kova_sched_help_one(void) {
     ready_sched_t* sched = caller->sched;
     ws_worker_t* worker = sched->local_obs ? NULL : current_worker;
     if (worker) {
+        (void)tick_worker_wheel(worker);
         keel_os_mutex_lock(&sched->admission.gate);
         tick_stackless_locked(sched);
         keel_os_mutex_unlock(&sched->admission.gate);

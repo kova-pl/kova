@@ -218,12 +218,19 @@ static void test_batch_mail_drain(void) {
  * ============================================================ */
 
 static void test_clock_free_toggle(void) {
+    kova_heartbeat_set_flight_active(false);
+    kova_sl_set_stall_warn(false);
     CHECK(!kova_sl_poll_needs_clock());
     kova_sl_set_stall_warn(true);
     CHECK(kova_sl_poll_needs_clock());
     kova_sl_set_stall_warn(false);
     CHECK(!kova_sl_poll_needs_clock());
-    printf("  [OK] clock-free poll gate toggle\n");
+    /* P1 #6: flight-recorder/watchdog activity forces non-zero poll timestamps. */
+    kova_heartbeat_set_flight_active(true);
+    CHECK(kova_sl_poll_needs_clock());
+    kova_heartbeat_set_flight_active(false);
+    CHECK(!kova_sl_poll_needs_clock());
+    printf("  [OK] clock-free poll gate toggle + flight watchdog requirement\n");
 }
 
 /* ============================================================
@@ -262,8 +269,9 @@ static void tw_probe_reclaim(kova_tw_entry_t* e, void* raw) {
 }
 
 static void test_timer_wheel_exact_wrap_overflow(void) {
-    kova_timer_wheel_t* tw = calloc(1, sizeof(*tw));
-    CHECK(tw != NULL);
+    kova_timer_wheel_t* tw = keel_task_aligned_alloc(sizeof(*tw));
+    CHECK(tw != NULL && ((uintptr_t)tw & 63u) == 0u);
+    memset(tw, 0, sizeof(*tw));
     const uint64_t base = 10000000ULL; /* 10 ms */
     CHECK(kova_timer_wheel_init(tw, base));
     CHECK(kova_timer_wheel_next_deadline(tw) == UINT64_MAX);
@@ -373,8 +381,240 @@ static void test_timer_wheel_exact_wrap_overflow(void) {
     CHECK(atomic_load(&child.fired) == 1u && atomic_load(&child.reclaimed) == 1u);
 
     kova_timer_wheel_destroy(tw);
-    free(tw);
+    keel_task_aligned_free(tw);
     printf("  [OK] timer wheel: exact precision, multi-wrap, overflow (%d), re-entry\n", FAR_N);
+}
+
+/* ============================================================
+ * 4b. P1 #2: Stale remote_min_ns reconciliation on empty inbox
+ * ============================================================ */
+
+static void test_timer_wheel_stale_remote_min(void) {
+    kova_timer_wheel_t* tw = keel_task_aligned_alloc(sizeof(*tw));
+    CHECK(tw != NULL && ((uintptr_t)tw & 63u) == 0u);
+    memset(tw, 0, sizeof(*tw));
+    const uint64_t base = 50000000ULL;
+    CHECK(kova_timer_wheel_init(tw, base));
+
+    /* Simulate a delayed stale remote_min_ns update with an empty remote_head. */
+    atomic_store_explicit(&tw->remote_min_ns, base - 1000000ULL, memory_order_release);
+    CHECK(atomic_load_explicit(&tw->remote_head, memory_order_acquire) == NULL);
+    CHECK(kova_timer_wheel_next_deadline(tw) == base - 1000000ULL);
+    /* A single tick must reconcile remote_min_ns back to UINT64_MAX. */
+    CHECK(kova_timer_wheel_tick(tw, base) == 0u);
+    CHECK(kova_timer_wheel_next_deadline(tw) == UINT64_MAX);
+    CHECK(atomic_load_explicit(&tw->remote_min_ns, memory_order_acquire) == UINT64_MAX);
+
+    kova_timer_wheel_destroy(tw);
+    keel_task_aligned_free(tw);
+    printf("  [OK] timer wheel: stale remote_min_ns reconciled to UINT64_MAX\n");
+}
+
+/* ============================================================
+ * 4c. P1 #4: Batched mail redistribution starvation freedom
+ * ============================================================ */
+
+typedef struct {
+    keel_ws_sched_t* pool;
+    ws_worker_t* owner;
+    _Atomic bool owner_ready;
+    _Atomic bool start_work;
+    _Atomic bool b_ran;
+    _Atomic uint32_t c_yields;
+    _Atomic uint32_t mail_seq;
+    _Atomic uint32_t mail_done;
+    keel_sl_task_layout_t a, b, c;
+    keel_sl_task_layout_t extra_mail[64];
+} starve_ctx_t;
+
+static starve_ctx_t* g_starve_ctx;
+
+static uint64_t starve_tick(void* raw, uint64_t now) {
+    (void)raw;
+    (void)now;
+    return 0;
+}
+
+static void starve_poll(void* raw) {
+    starve_ctx_t* ctx = g_starve_ctx;
+    keel_sl_task_layout_t* task = (keel_sl_task_layout_t*)raw;
+    if (task == &ctx->b) {
+        atomic_store_explicit(&ctx->b_ran, true, memory_order_release);
+        return;
+    }
+    if (task == &ctx->c) {
+        /* While B has not yet run, C keeps self-yielding onto the bottom AND
+         * pushing fresh stealable mail so mailbox is perpetually non-empty. */
+        if (!atomic_load_explicit(&ctx->b_ran, memory_order_acquire) &&
+            atomic_fetch_add_explicit(&ctx->c_yields, 1u, memory_order_relaxed) < 256u) {
+            uint32_t idx = atomic_fetch_add_explicit(&ctx->mail_seq, 1u, memory_order_relaxed);
+            if (idx < 64u) {
+                kova_sched_mail_push(ctx->owner, KEEL_MAIL_STEALABLE, &ctx->extra_mail[idx]);
+            }
+            CHECK(kova_sched_deque_push(&ctx->owner->deque, (uintptr_t)sl_item(&ctx->c)));
+        }
+        return;
+    }
+    if (task == &ctx->a) {
+        /* A executes first; B and C were already redistributed onto deque! */
+        return;
+    }
+    atomic_fetch_add_explicit(&ctx->mail_done, 1u, memory_order_release);
+}
+
+static void starve_hold(void* raw) {
+    starve_ctx_t* ctx = (starve_ctx_t*)raw;
+    ctx->owner = kova_sched_active_worker();
+    CHECK(ctx->owner != NULL);
+    atomic_store_explicit(&ctx->owner_ready, true, memory_order_release);
+    while (!atomic_load_explicit(&ctx->start_work, memory_order_acquire)) {
+        keel_wait_spin_yield();
+    }
+}
+
+static void test_mail_redistribution_no_starvation(void) {
+    keel_ws_sched_t* pool = keel_ws_sched_create(1, 256);
+    CHECK(pool != NULL);
+    starve_ctx_t* ctx = calloc(1, sizeof(*ctx));
+    CHECK(ctx != NULL);
+    ctx->pool = pool;
+    g_starve_ctx = ctx;
+
+    kova_ws_attach(pool, ctx, starve_poll, starve_tick);
+    CHECK(keel_ws_sched_spawn(pool, starve_hold, ctx) == KEEL_SPAWN_OK);
+    while (!atomic_load_explicit(&ctx->owner_ready, memory_order_acquire)) {
+        keel_wait_spin_yield();
+    }
+
+    /* Enqueue A, B, C into stealable mailbox so one batch drain redistributes
+     * B (older, top) then C (newer, bottom) onto the single worker's deque. */
+    kova_sched_mail_push(ctx->owner, KEEL_MAIL_STEALABLE, &ctx->a);
+    kova_sched_mail_push(ctx->owner, KEEL_MAIL_STEALABLE, &ctx->b);
+    kova_sched_mail_push(ctx->owner, KEEL_MAIL_STEALABLE, &ctx->c);
+    atomic_store_explicit(&ctx->start_work, true, memory_order_release);
+    kova_sched_idle_publish(&pool->ready, ctx->owner, true);
+
+    uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!atomic_load_explicit(&ctx->b_ran, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    CHECK(atomic_load_explicit(&ctx->c_yields, memory_order_relaxed) <= 32u);
+    /* Wait for any in-flight extra mail queued before B ran. */
+    uint32_t queued = atomic_load_explicit(&ctx->mail_seq, memory_order_acquire);
+    if (queued > 64u) queued = 64u;
+    while (atomic_load_explicit(&ctx->mail_done, memory_order_acquire) < queued) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    CHECK(keel_ws_sched_wait_idle(pool, limit));
+    kova_ws_detach(pool);
+    keel_ws_sched_destroy(pool);
+    g_starve_ctx = NULL;
+    printf("  [OK] mail redistribution fairness: B ran after %" PRIu32 " C-yields (mail=%" PRIu32 ")\n",
+           atomic_load(&ctx->c_yields), queued);
+    free(ctx);
+}
+
+/* ============================================================
+ * 4d. P1 #1: Production stackless short-duration timer wheel E2E
+ * ============================================================ */
+
+typedef struct {
+    keel_sl_sched_t* sched;
+    _Atomic uint64_t done;
+    _Atomic uint64_t woke_early;
+    _Atomic uint64_t slept_ok;
+} sl_tw_e2e_ctx_t;
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    sl_tw_e2e_ctx_t* ctx;
+    keel_sl_task_layout_t* task;
+    uint64_t deadline_ns;
+    int step;
+    bool cancel_early;
+    bool destroyed;
+} sl_tw_probe_t;
+
+static void sl_tw_resume(void* raw) {
+    sl_tw_probe_t* p = (sl_tw_probe_t*)raw;
+    if (p->step == 0) {
+        keel_task_ctx_t* tctx = keel_sl_current_ctx();
+        p->task = tctx->sched_task_view;
+        p->step = 1;
+        /* Sleep 10..40 ms (inside [1 ms, 256 ms] wheel horizon). */
+        uint64_t now = keel_monotonic_now_ns();
+        p->deadline_ns = now + (p->cancel_early ? 180000000ULL : 12000000ULL);
+        keel_sl_park_commit(tctx, KEEL_SL_PARK_TIMER, p->deadline_ns, NULL, NULL);
+        return;
+    }
+    if (!p->cancel_early) {
+        CHECK(keel_monotonic_now_ns() >= p->deadline_ns);
+        atomic_fetch_add_explicit(&p->ctx->slept_ok, 1u, memory_order_relaxed);
+    } else {
+        atomic_fetch_add_explicit(&p->ctx->woke_early, 1u, memory_order_relaxed);
+    }
+    p->resume = NULL;
+}
+
+static void sl_tw_destroy(void* raw) {
+    sl_tw_probe_t* p = (sl_tw_probe_t*)raw;
+    p->destroyed = true;
+    atomic_fetch_add_explicit(&p->ctx->done, 1u, memory_order_release);
+}
+
+static void* sl_tw_entry(void* raw) { return raw; }
+
+static void test_stackless_prod_timer_wheel(void) {
+    kova_sl_tw_stats_reset();
+    keel_sl_sched_t* s = keel_sl_sched_create(4, 128);
+    CHECK(s != NULL);
+    sl_tw_e2e_ctx_t ctx = {.sched = s};
+    enum { SLEEP_N = 16, CANCEL_N = 16, TOTAL = SLEEP_N + CANCEL_N };
+    sl_tw_probe_t probes[TOTAL];
+    memset(probes, 0, sizeof(probes));
+    for (unsigned i = 0; i < TOTAL; ++i) {
+        probes[i] = (sl_tw_probe_t){
+            .resume = sl_tw_resume,
+            .destroy = sl_tw_destroy,
+            .ctx = &ctx,
+            .cancel_early = (i >= SLEEP_N),
+        };
+        CHECK(keel_sl_sched_spawn(s, sl_tw_entry, &probes[i]) == 0);
+    }
+
+    /* Wait for cancel-early tasks to arm on the worker wheel, then cancel via
+     * destroy (proving immediate task recycle + zero UAF + zero 180ms wait). */
+    uint64_t armed_deadline = keel_monotonic_now_ns() + 2000000000ULL;
+    uint64_t armed = 0, fired = 0, canceled = 0;
+    while (armed < TOTAL && keel_monotonic_now_ns() < armed_deadline) {
+        kova_sl_tw_stats_read(&armed, &fired, &canceled);
+        keel_wait_spin_yield();
+    }
+    CHECK(armed >= SLEEP_N);
+
+    /* Wait for the SLEEP_N normal wheel timers to expire cleanly. */
+    uint64_t sleep_deadline = keel_monotonic_now_ns() + 5000000000ULL;
+    while (atomic_load_explicit(&ctx.slept_ok, memory_order_acquire) < SLEEP_N) {
+        CHECK(keel_monotonic_now_ns() < sleep_deadline);
+        keel_wait_spin_yield();
+    }
+
+    /* Destroy scheduler while CANCEL_N long-ish (180ms) wheel timers are armed. */
+    uint64_t destroy_start = keel_monotonic_now_ns();
+    keel_sl_sched_destroy(s);
+    uint64_t destroy_elapsed = keel_monotonic_now_ns() - destroy_start;
+
+    kova_sl_tw_stats_read(&armed, &fired, &canceled);
+    CHECK(armed > 0u && fired >= SLEEP_N);
+    CHECK(atomic_load(&ctx.done) == TOTAL);
+    CHECK(destroy_elapsed < 150000000ULL);
+    for (unsigned i = 0; i < TOTAL; ++i) CHECK(probes[i].destroyed);
+    printf("  [OK] prod stackless timer wheel: armed=%" PRIu64 " fired=%" PRIu64
+           " canceled=%" PRIu64 " destroy_ms=%" PRIu64 "\n",
+           armed, fired, canceled, destroy_elapsed / 1000000ULL);
 }
 
 /* ============================================================
@@ -458,9 +698,10 @@ static void storm_canceler(void* raw) {
 }
 
 static void test_timer_wheel_cancel_storm(void) {
-    kova_timer_wheel_t* tw = calloc(1, sizeof(*tw));
+    kova_timer_wheel_t* tw = keel_task_aligned_alloc(sizeof(*tw));
     storm_node_t* nodes = calloc(STORM_TOTAL_N, sizeof(*nodes));
-    CHECK(tw != NULL && nodes != NULL);
+    CHECK(tw != NULL && nodes != NULL && ((uintptr_t)tw & 63u) == 0u);
+    memset(tw, 0, sizeof(*tw));
     const uint64_t base = 100000000ULL;
     CHECK(kova_timer_wheel_init(tw, base));
 
@@ -500,16 +741,18 @@ static void test_timer_wheel_cancel_storm(void) {
         atomic_store_explicit(&n->published, true, memory_order_release);
     }
 
-    for (unsigned p = 0; p < STORM_PRODUCERS; ++p) keel_os_thread_join(producers[p]);
-    keel_os_thread_join(cancel_thr);
-
-    /* Advance clock in 5ms steps through all short + far-future deadlines. */
+    /* P1 #3: Actively tick/fire CONCURRENTLY with producers and cancelers! */
     uint64_t max_deadline = base + KOVA_TW_HORIZON_NS + 505ULL * 2000000ULL;
-    for (uint64_t now = base; now <= max_deadline; now += 5000000ULL) {
+    for (uint64_t now = base; now <= max_deadline; now += 2000000ULL) {
         atomic_store_explicit(&ctx.sim_now, now, memory_order_release);
         (void)kova_timer_wheel_tick(tw, now);
     }
-    (void)kova_timer_wheel_tick(tw, max_deadline + 1000000ULL);
+
+    for (unsigned p = 0; p < STORM_PRODUCERS; ++p) keel_os_thread_join(producers[p]);
+    keel_os_thread_join(cancel_thr);
+
+    /* Final sweep to drain any remote items inserted late in the storm. */
+    (void)kova_timer_wheel_tick(tw, max_deadline + 1000000000ULL);
     CHECK(tw->count == 0u && tw->overflow_count == 0u);
     CHECK(atomic_load(&tw->remote_head) == NULL);
 
@@ -518,21 +761,24 @@ static void test_timer_wheel_cancel_storm(void) {
         uint32_t f = atomic_load(&nodes[i].fired);
         uint32_t r = atomic_load(&nodes[i].reclaimed);
         bool cw = atomic_load(&nodes[i].canceled_won);
+        uint32_t st = atomic_load(&nodes[i].entry.state);
         CHECK(r == 1u);
         CHECK((f == 1u) != cw); /* Exactly one of fire or cancel won! */
+        /* P1 #3: Terminal state must match the winner (never overwritten!). */
+        CHECK(st == (f == 1u ? KOVA_TW_STATE_FIRED : KOVA_TW_STATE_CANCELED));
         fired_total += f;
         canceled_total += cw ? 1u : 0u;
         reclaimed_total += r;
     }
     CHECK(reclaimed_total == STORM_TOTAL_N);
     CHECK(fired_total + canceled_total == STORM_TOTAL_N);
-    printf("  [OK] cancel storm: total=%d fired=%" PRIu64 " canceled=%" PRIu64
+    printf("  [OK] cancel storm (concurrent tick): total=%d fired=%" PRIu64 " canceled=%" PRIu64
            " reclaimed=%" PRIu64 " overflow_inserts=%" PRIu64 "\n",
            STORM_TOTAL_N, fired_total, canceled_total, reclaimed_total, tw->overflow_inserts);
 
     kova_timer_wheel_destroy(tw);
     free(nodes);
-    free(tw);
+    keel_task_aligned_free(tw);
 }
 
 /* ============================================================
@@ -631,9 +877,12 @@ int main(void) {
     test_clock_free_toggle();
     test_batch_steal_asymmetric();
     test_batch_mail_drain();
+    test_mail_redistribution_no_starvation();
     test_timer_wheel_exact_wrap_overflow();
+    test_timer_wheel_stale_remote_min();
     test_timer_wheel_cancel_storm();
     test_ws_worker_timer_wheel_wake();
+    test_stackless_prod_timer_wheel();
     printf("ALL test_vtn_batch_timer PASS\n");
     return 0;
 }

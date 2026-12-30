@@ -369,8 +369,10 @@ static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index,
     worker->deque.slots = calloc(capacity, sizeof(*worker->deque.slots));
     if (!worker->deque.slots) return false;
     worker->deque.mask = capacity - 1;
-    worker->timer_wheel = calloc(1, sizeof(*worker->timer_wheel));
-    if (!worker->timer_wheel || !kova_timer_wheel_init(worker->timer_wheel, keel_monotonic_now_ns()))
+    worker->timer_wheel = keel_task_aligned_alloc(sizeof(*worker->timer_wheel));
+    if (!worker->timer_wheel) goto fail_tw;
+    memset(worker->timer_wheel, 0, sizeof(*worker->timer_wheel));
+    if (!kova_timer_wheel_init(worker->timer_wheel, keel_monotonic_now_ns()))
         goto fail_tw;
     if (!kova_sched_mail_init(worker)) goto fail_tw;
     if (!kova_sched_idle_init(worker)) goto fail_mail;
@@ -382,7 +384,7 @@ fail_mail:
 fail_tw:
     if (worker->timer_wheel) {
         kova_timer_wheel_destroy(worker->timer_wheel);
-        free(worker->timer_wheel);
+        keel_task_aligned_free(worker->timer_wheel);
         worker->timer_wheel = NULL;
     }
     free(worker->deque.slots);
@@ -396,7 +398,7 @@ static void workers_destroy(ready_sched_t* sched, size_t count) {
         ws_worker_t* worker = &sched->workers[i];
         if (worker->timer_wheel) {
             kova_timer_wheel_destroy(worker->timer_wheel);
-            free(worker->timer_wheel);
+            keel_task_aligned_free(worker->timer_wheel);
             worker->timer_wheel = NULL;
         }
         kova_sched_obs_destroy(&worker->obs);
@@ -423,6 +425,7 @@ keel_ws_sched_t* kova_ws_create_with_options(size_t num_workers, size_t max_task
         free(manager);
         return NULL;
     }
+    kova_sl_refresh_stall_env();
     sched->num_workers = num_workers ? num_workers : default_workers();
     size_t initialized = 0, started = 0;
     if (sched->num_workers > UINT32_MAX || sched->num_workers > SIZE_MAX / sizeof(ws_worker_t)) goto fail;

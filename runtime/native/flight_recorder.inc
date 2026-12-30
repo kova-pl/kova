@@ -333,6 +333,7 @@ static void flight_close_process(void) {
     if (getpid() == process_flight_pid) keel_obs_shm_oob_close(&process_flight);
 }
 
+extern void kova_heartbeat_set_flight_active(bool active);
 static void flight_open_process(void) {
     const char* enabled = getenv("KEEL_OBS_FLIGHT_RECORDER");
     if (!enabled || strcmp(enabled, "1") != 0) return;
@@ -354,7 +355,10 @@ static void flight_open_process(void) {
         return;
     }
     pthread_mutex_lock(&flight_lock);
-    if (process_flight_writer) flight_start_watchdog(process_flight.hdr);
+    if (process_flight_writer) {
+        flight_start_watchdog(process_flight.hdr);
+        kova_heartbeat_set_flight_active(true);
+    }
     pthread_mutex_unlock(&flight_lock);
 }
 
