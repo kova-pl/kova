@@ -542,6 +542,7 @@ fn sl_complete(sched: usize, task: usize) {
         sl_ffi_kova_sl_wait_drain(task)
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
     }
+    sl_finish_permit(task)
     atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, 1, .AcqRel)
     atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
     sl_lock(sched)
@@ -965,6 +966,7 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
         sl_set_current(previous)
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
         let _ = kova_obs_finish_poll(started)
+        sl_finish_permit(task)
         sl_lock(sched)
         // A suspending destroy callback can register another wait after
         // the initial detach. Retire that registration before freeing.
@@ -1138,7 +1140,10 @@ pub fn replay_reservation(active: usize, initialized: bool, shutdown: bool, reje
     return sl_read[usize](sched, S_ACTIVE)
 }
 
-fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) -> i32 {
+// Split the normal stackless admission path immediately before publication.
+// A reservation pins this scheduler through S_ACTIVE and owns one normal
+// ledger slot. The task itself is the linear token, never a reusable ID.
+fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool, permit: usize) -> i32 {
     if sched == 0 || entry == 0 { return SPAWN_SHUTTING_DOWN }
     sl_lock(sched)
     let active = sl_read[usize](sched, S_ACTIVE)
@@ -1182,19 +1187,30 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) ->
         if task != 0 { unsafe { sl_ffi_kova_sl_task_free(task) } }
         return if shutdown { SPAWN_SHUTTING_DOWN } else { SPAWN_OVERLOADED }
     }
+    if permit != 0 {
+        // M23 keeps its real initializer arguments in the task context.
+        sl_write[usize](task, T_ARG, permit)
+        sl_write[usize](permit, 0, task)
+        sl_unlock(sched)
+        return 0
+    }
+    sl_publish_locked(sched, task)
+    sl_unlock(sched)
+    return 0
+}
+
+fn sl_publish_locked(sched: usize, task: usize) {
     sl_write[usize](sched, S_SPAWNED, sl_read[usize](sched, S_SPAWNED).wrapping_add(1))
     let stats = unsafe { kova_sl_stat_storage() }
     atomic_fetch_add_i64_ordered(stats + G_SPAWNED, 1, .AcqRel)
     atomic_fetch_add_i64_ordered(stats + G_ACTIVE, 1, .AcqRel)
     sl_ready_push(sched, task)
     if sl_read[bool](sched, S_LOCAL) { sl_signal(sched) }
-    sl_unlock(sched)
-    return 0
 }
 
 @export("keel_sl_sched_spawn")
 fn sl_spawn(sched: usize, entry: usize, arg: usize) -> i32 {
-    return sl_submit(sched, entry, arg, 0, false)
+    return sl_submit(sched, entry, arg, 0, false, 0)
 }
 
 // TaskGroup starts with the WaitSource mutex. Mirror the group ABI here
@@ -1213,7 +1229,78 @@ fn sl_scope_active(scope: usize) -> i64 {
 
 @export("keel_sl_sched_spawn_frame")
 fn sl_spawn_frame(sched: usize, init_fn: usize, arg: usize, out: usize) -> i32 {
-    return sl_submit(sched, init_fn, arg, out, true)
+    // Only the internal reserve operation uses a non-address result slot.
+    // The scope adapter wraps arg in SlScopeChild { group, init, arg, out, ledger }.
+    if out == MAX_SIZE {
+        let scoped = init_fn == unsafe { kova_sl_scope_child_init_addr() }
+        let job = if scoped { sl_read[usize](arg, 16) } else { arg }
+        if scoped {
+            sl_write[usize](arg, 24, 0)
+            sl_write[usize](job, 8, arg)
+        }
+        return sl_submit(sched, init_fn, arg, 0, true, job)
+    }
+    return sl_submit(sched, init_fn, arg, out, true, 0)
+}
+
+const GROUP_PENDING: usize = 120
+type SlPermitDone = extern "C" fn(i64)
+extern "C" fn kova_sl_scope_child_init_addr() -> usize
+extern "C" fn kova_sl_scope_child_abort_unstarted(init: usize, desc: usize) -> bool
+extern "C" fn keel_vscope_spawn_stackless(scope: i64, init: usize, arg: usize, out: usize) -> i32
+extern "C" fn keel_vthread_spawn_stackless_frame(manager: i64, init: usize, arg: usize, out: usize) -> i32
+
+fn sl_pending(scope: usize, reserve: bool) {
+    let gate = sl_read[usize](scope, 0)
+    unsafe { keel_os_mutex_lock(gate) }
+    let n = sl_read[usize](scope, GROUP_PENDING)
+    sl_write[usize](scope, GROUP_PENDING, if reserve { n + 1 } else { n - 1 })
+    unsafe { keel_os_mutex_unlock(gate) }
+}
+
+// The caller owns the job prefix {task, scope descriptor, terminal callback}
+// until commit. Keep the scope pending through the ordinary admission call.
+@export("kova_sl_permit_reserve")
+fn sl_permit_reserve(handle: i64, scoped: bool, init: usize, job: usize) -> i32 {
+    if !scoped { return unsafe { keel_vthread_spawn_stackless_frame(handle, init, job, MAX_SIZE) } }
+    let scope = builtin.lossy_to[usize](handle)
+    if scope == 0 { return SPAWN_SHUTTING_DOWN }
+    sl_pending(scope, true)
+    let status = unsafe { keel_vscope_spawn_stackless(handle, init, job, MAX_SIZE) }
+    if status != 0 { sl_pending(scope, false) }
+    return status
+}
+
+@export("kova_sl_permit_resolve")
+fn sl_permit_resolve(job: usize, commit: bool) {
+    let task = sl_read[usize](job, 0)
+    let desc = sl_read[usize](job, 8)
+    let sched = sl_read[usize](task, T_SCHED)
+    if desc != 0 { sl_pending(sl_read[usize](desc, 0), false) }
+    if commit {
+        sl_lock(sched)
+        sl_publish_locked(sched, task)
+        sl_unlock(sched)
+        return
+    }
+    if desc != 0 {
+        let _ = unsafe { kova_sl_scope_child_abort_unstarted(kova_sl_scope_child_init_addr(), desc) }
+    }
+    unsafe { sl_ffi_kova_sl_task_free(task) }
+    sl_lock(sched)
+    sl_retire_locked(sched)
+    sl_unlock(sched)
+}
+
+// Never call user Drop under the scheduler gate. The root and every
+// suspending cleanup have finished before either retirement path gets here.
+fn sl_finish_permit(task: usize) {
+    let job = sl_read[usize](task, T_ARG)
+    if job != 0 && unsafe { sl_ffi_kova_sl_task_is_m23(task) } {
+        sl_write[usize](task, T_ARG, 0)
+        let done = sl_read[SlPermitDone](job, 16)
+        unsafe { done(builtin.lossy_to[i64](job)) }
+    }
 }
 
 fn sl_can_drive(sched: usize) -> bool {
