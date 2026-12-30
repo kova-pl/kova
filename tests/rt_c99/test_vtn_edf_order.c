@@ -50,6 +50,16 @@ int main(void) {
         CHECK(kova_sched_edf_enqueue(w, task));
     }
     CHECK(kova_sched_edf_remove(w, &normal) && kova_sched_edf_remove(w, &high));
+    CHECK(kova_sched_edf_enqueue(w, &urgent) && kova_sched_edf_enqueue(w, &bg));
+    streak = 0;
+    for (unsigned i = 0; i < 128; ++i) {
+        keel_sl_task_layout_t* task = kova_sched_edf_try_take(w);
+        CHECK(task == &urgent || task == &bg);
+        streak = task == &urgent ? streak + 1 : 0;
+        CHECK(streak <= 8);
+        CHECK(kova_sched_edf_enqueue(w, task));
+    }
+    CHECK(kova_sched_edf_remove(w, &urgent) && kova_sched_edf_remove(w, &bg));
     urgent.run.pin = (uintptr_t)w;
     CHECK(!kova_sched_edf_enqueue(w, &urgent));
     kova_sched_policy_destroy(&sched);
