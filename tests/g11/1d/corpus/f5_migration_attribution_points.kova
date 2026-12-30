@@ -3,66 +3,72 @@ import std.fmt.{fmt_i64, fmt_u64}
 import std.task.{TaskMgr}
 import std.sync.{Channel}
 import std.time.{Deadline}
-import std.obs.progress.{ProgressProvider, ProgressSnapshotV1}
+import std.obs.progress.{ProgressProvider}
 import std.task.progress_cell.{ProgressPublisher}
+import std.bytes.bytesize.{ByteSize}
+import std.sync.byte_channel.{ByteBoundedChannel}
 
 extern "C" fn kova_pal_debug_thread_id() -> u64
-
-struct Handoff {
-    carrier: u64,
-    logical: u64,
-    completed: i64,
-    pinned: bool,
-    clean: bool,
-}
-
-fn eligible(h: Handoff) -> bool {
-    return h.clean && !h.pinned && h.logical != 0
-}
 
 fn main() {
     let tasks = TaskMgr.local(2)
     defer tasks.destroy()
-    let destination = TaskMgr.local(2)
-    defer destination.destroy()
-    let transfer = Channel[Handoff].new(1)
-    defer transfer.destroy()
+    let pool = false
+    let resume = Channel[i64].new(1)
+    defer resume.destroy()
+    let started = Channel[u64].new(2)
+    defer started.destroy()
+    let first = ByteBoundedChannel[i64].create(1)
+    defer first.destroy()
+    let second = ByteBoundedChannel[i64].create(1)
+    defer second.destroy()
     let mut publisher = ProgressPublisher.new()
     let reader = publisher.reader()
-    let mut source = ProgressProvider.new(2)
+    // In pool mode occupy A, forcing the continuation to start on B.
+    if pool {
+        assert(tasks.spawn(move || {
+            assert(started.send(unsafe { kova_pal_debug_thread_id() }).is_ok())
+            while first.try_recv().is_err() {}
+        }).is_ok())
+    }
+    let destination: u64 = if pool { started.recv() catch { 0 } } else { 0 }
     assert(tasks.spawn(move || {
-        let mut h = Handoff { carrier: unsafe { kova_pal_debug_thread_id() },
-            logical: 17, completed: 1, pinned: true, clean: true }
-        assert(!eligible(h))
-        h.pinned = false
-        h.clean = false
-        assert(!eligible(h))
-        h.clean = true
-        assert(eligible(h))
+        let before = unsafe { kova_pal_debug_thread_id() }
         let mut writer = move publisher
-        let mut producer = move source
-        assert(writer.publish(producer.observe_v1(h.logical, 1, 100, 1, 1, 1)))
-        assert(transfer.send(h).is_ok())
+        let mut producer = ProgressProvider.new(2)
+        assert(writer.publish(producer.observe_v1(17, 1, 100, 1, 1, 1)))
+        let Some(s) = reader.read(8) else { assert(false); return }
+        assert_eq(s.generation, 17)
+        assert_eq(s.revision, 1)
+        assert_eq(s.net_completed, 1)
+        assert(started.send(before).is_ok())
+        assert_eq(resume.recv() catch { -1 }, 1)
+        let after = unsafe { kova_pal_debug_thread_id() }
+        assert(before != 0 && after != 0)
+        if pool { assert_eq(after, destination); assert(before != after) }
+        else { assert_eq(after, before) }
+        assert(writer.publish(producer.observe_v1(s.generation, s.revision + 1, 101, 2, 1, 1)))
+        let Some(end) = reader.read(8) else { assert(false); return }
+        assert_eq(end.generation, s.generation)
+        assert_eq(end.revision, 2)
+        assert_eq(end.net_completed, 2)
+        println("generation=" + fmt_u64(end.generation) + " progress=" + fmt_i64(s.net_completed)
+            + "," + fmt_i64(end.net_completed) + " carriers=" + fmt_u64(before) + "," + fmt_u64(after))
+        assert(second.try_send(ByteSize.b(1), 1).is_ok())
     }).is_ok())
     let _ = tasks.pump(1)
-    assert(destination.spawn(move || {
-        let h = transfer.recv() catch { assert(false); return }
-        assert(eligible(h))
-        assert_eq(h.logical, 17)
-        let remote = unsafe { kova_pal_debug_thread_id() } != h.carrier
-        let Some(s) = reader.read(8) else { assert(false); return }
-        assert_eq(s.generation, h.logical)
-        assert_eq(s.net_completed, h.completed)
-        let mut producer = ProgressProvider.new(2)
-        let end: ProgressSnapshotV1 = producer.observe_v1(h.logical, s.revision + 1, 101, 2, 1, 1)
-        assert_eq(end.net_completed, h.completed + 1)
-        assert_eq(end.generation, 17)
-        assert_eq(end.revision, 2)
-        let carrier = if remote { "remote" } else { "local" }
-        println("logical=" + fmt_u64(h.logical) + " progress=" + fmt_i64(s.net_completed)
-            + "," + fmt_i64(end.net_completed) + " ineligible=2 transfers=1 carrier=" + carrier)
-    }).is_ok())
+    let source = started.recv() catch { 0 }
+    assert(source != 0)
+    if pool {
+        // A is still busy. Only B can enter this job, and only once
+        // the preceding task has actually suspended on the empty channel.
+        assert(tasks.spawn(move || {
+            assert(started.send(unsafe { kova_pal_debug_thread_id() }).is_ok())
+            while second.try_recv().is_err() {}
+        }).is_ok())
+        assert_eq(started.recv() catch { 0 }, source)
+        assert(first.try_send(ByteSize.b(1), 1).is_ok())
+    }
+    assert(resume.send(1).is_ok())
     assert(tasks.join(Deadline.none()))
-    assert(destination.join(Deadline.none()))
-    assert(transfer.try_recv().is_none())
 }

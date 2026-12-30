@@ -2,6 +2,7 @@
 """Build standalone local fixtures and specialize only their executor bindings."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -41,6 +42,10 @@ def specialize(source, case, backend):
         source = source.replace(old, new)
 
     if backend == "pool":
+        if case == 5:
+            change("TaskMgr.local(2)", "TaskMgr.isolated(2, 3)")
+            change("let pool = false", "let pool = true")
+            return source
         change("TaskMgr.local(", "TaskMgr.isolated(1, ")
     elif backend == "TPC":
         change("import std.task.{TaskMgr}", "import std.task.{ShardGroup, ShardConfig}")
@@ -50,10 +55,7 @@ def specialize(source, case, backend):
         change("tasks.spawn(", "tasks.submit_to(0, ")
         change("assert(tasks.join(Deadline.none()))", "tasks.shutdown()\n    assert(tasks.join())")
         if case == 5:
-            change("let destination = TaskMgr.local(2)\n    defer destination.destroy()", "")
             change("let _ = tasks.pump(1)", "")
-            change("destination.spawn(", "tasks.submit_to(1, ")
-            change("assert(destination.join(Deadline.none()))", "")
     return source
 
 
@@ -77,7 +79,11 @@ def matrix():
                     trace = run([stem], tmp).strip()
                     oracle = expected
                     if case == 5:
-                        oracle += " carrier=" + ("local" if backend == "local" else "remote")
+                        ids = re.fullmatch(r"(.+) carriers=([1-9][0-9]*),([1-9][0-9]*)", trace)
+                        if not ids or (ids[2] != ids[3]) != (backend == "pool"):
+                            raise AssertionError(f"{row}: invalid carrier trace {trace!r}")
+                        row["carrier_ids"] = [int(ids[2]), int(ids[3])]
+                        oracle += f" carriers={ids[2]},{ids[3]}"
                     if trace != oracle:
                         raise AssertionError(f"{row}: unexpected trace {trace!r}")
                     row.update(status="pass", classification="measured", trace=trace)
