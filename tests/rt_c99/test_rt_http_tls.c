@@ -1878,11 +1878,11 @@ static void test_plain_step_send_no_progress_deadline(void) {
     const size_t ka_filler = fill_socket_send_buffer(ka_peers.client);
     const int64_t ka_wire = open_wire(&ka_peers.client, 0);
     const uint64_t ka_idle_ns = 500 * 1000000ULL;
-    keel_http_wire_timeouts(ka_wire, second, ka_idle_ns);
+    keel_http_wire_timeouts(ka_wire, happy_path_deadline, ka_idle_ns);
 
     const char ka_first[] = "FIRST-KA:";
     const size_t ka_first_head = sizeof(ka_first) - 1;
-    const size_t ka_first_body = body_size;
+    const size_t ka_first_body = 64 * 1024;
     const int64_t ka_first_total = (int64_t)(ka_first_head + ka_first_body);
     int64_t ka_sent = 0;
     int64_t ka_fd = -1;
@@ -1931,7 +1931,7 @@ static void test_plain_step_send_no_progress_deadline(void) {
                 break;
             }
             const uint64_t now = keel_monotonic_now_ns();
-            const uint64_t slice = now + 25 * 1000000ULL;
+            const uint64_t slice = now + 2 * 1000000ULL;
             const uint64_t wait_until = slice < ready_deadline ? slice : ready_deadline;
             const keel_io_err_t w = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_fd,
                                                          ka_ev, NULL, wait_until);
