@@ -71,13 +71,27 @@ fn positive(x: i32) -> i32 { return x }
         self.assertEqual(warm["receipt_digest"], cold["receipt_digest"])
         changed = self.verify(src.replace("result > 0", "result >= 1"))
         self.assertEqual(changed["function_cache_hits"], 0)
-        self.assertGreater(changed["vc_cache_hits"], 0)
+        self.assertEqual(changed["vc_cache_hits"], 0)
         for path in (self.root / "cache").glob("*.proof"):
             path.write_bytes(path.read_bytes()[:-1])
         before = self.calls.read_text()
         rerun = self.verify(src)
         self.assertEqual(rerun["function_cache_hits"] + rerun["vc_cache_hits"], 0)
         self.assertNotEqual(before, self.calls.read_text())
+
+    def test_measure_invalidates_both_cache_levels(self):
+        self.install('exec z3 "$@"\n')
+        src = """
+@requires(x >= 0)
+@ensures(result == x)
+@decreases(x)
+fn same(x: i32) -> i32 { return x }
+"""
+        self.verify(src)
+        self.assertEqual(self.verify(src)["function_cache_hits"], 1)
+        changed = self.verify(src.replace("@decreases(x)", "@decreases(x + 1)"))
+        self.assertEqual(changed["function_cache_hits"], 0)
+        self.assertEqual(changed["vc_cache_hits"], 0)
 
     def test_frame_and_solver_policy(self):
         src = "@ensures(result == x)\nfn same(x: i32) -> i32 { let y = x; return y }\n"

@@ -2,10 +2,13 @@
 package stage1.verify.proof_session
 
 import stage1.verify_cache.{read_proved, publish_proved}
-import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_STMT_WHILE, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
 import stage1.kova_hir_pool.{hir_i64, hir_u32, HIR_NONE}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.verify.termination.{extract_decreases_for_span}
+import stage1.verify.semantic_hir.{proof_expression}
 import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, UsedAxiomRecord,
     DebugGuardRecord, TrustedPremiseRecord, BuiltinAssumeRecord, hir_build_fn_vcs_with_rlimit,
     hir_fn_fingerprint}
@@ -60,14 +63,35 @@ pub fn proof_frame(hir: TypedHir, f: HirFunc) -> String {
     return blake3_hex(out.finish())
 }
 
+pub fn proof_annotations(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract],
+                         loop_owners: DomainMap[i64, u32], source: String) -> (String, String) {
+    let mut contract = ""
+    let mut measure = ""
+    for c in contracts {
+        if c.owner_id == f.def_id || c.kind == HIR_CONTRACT_INVARIANT ||
+            (loop_owners.get(hir_i64(c.owner_id)) ?? HIR_NONE) == f.def_id {
+            contract = contract + f"{c.kind}:" + semantic_field(proof_expression(c.source_text))
+        }
+    }
+    let dec = extract_decreases_for_span(source, builtin.to[i64](f.span.line), builtin.to[i64](f.span.col))
+    measure = measure + semantic_field(proof_expression(dec.expr_text)) + semantic_field(dec.error)
+    for s in hir.stmts {
+        if s.kind != HIR_STMT_WHILE || s.span.file_id != f.span.file_id ||
+            s.span.tok_start < f.span.tok_start || s.span.tok_end > f.span.tok_end { continue }
+        let loop_dec = extract_decreases_for_span(source, builtin.to[i64](s.span.line), builtin.to[i64](s.span.col))
+        measure = measure + semantic_field(proof_expression(loop_dec.expr_text)) + semantic_field(loop_dec.error)
+    }
+    return (blake3_hex(contract), blake3_hex(measure))
+}
+
 // The closure includes typed signatures, concrete instantiations, contracts,
 // measures, effect flags, bodies and their transitive inputs. Keep the local
 // body out of the solver key only when replaced by the entire canonical VC.
 pub fn proof_key(session: ProofSession, package_id: String, symbol: String, name: String,
-                 local: String, deps: String, frame: String) -> FunctionKey {
+                 local: String, contract: String, measure: String, deps: String, frame: String) -> FunctionKey {
     let input = ProofInputV1 { package_identity: package_id, function_id: symbol, function_name: name,
-        concrete_type_args: Vec[String].new(), body_digest: local, contract_digest: local,
-        measure_digest: local, dependency_digest: deps, frame_digest: frame,
+        concrete_type_args: Vec[String].new(), body_digest: local, contract_digest: contract,
+        measure_digest: measure, dependency_digest: deps, frame_digest: frame,
         target_id: session.target, target_config: session.policy }
     return FunctionKey.new(input)
 }
