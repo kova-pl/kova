@@ -269,7 +269,7 @@ fn t() {
             encoding="utf-8",
         )
         git("add", "mod.kova")
-        git("commit", "-qm", "base")
+        git("-c", "commit.gpgsign=false", "commit", "-qm", "base")
         git("update-ref", "refs/heads/origin/main", "HEAD")
 
         # Migrate legacy_fn to typed contracts while preserving typed_fn & str_typed -> PASS.

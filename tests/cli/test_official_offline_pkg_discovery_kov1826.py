@@ -144,7 +144,7 @@ def _git(cwd: Path, *args: str) -> str:
     env.setdefault("GIT_COMMITTER_NAME", "Kova Test")
     env.setdefault("GIT_COMMITTER_EMAIL", "test@kova.invalid")
     proc = subprocess.run(
-        ["git", *args],
+        ["git", "-c", "commit.gpgsign=false", *args],
         cwd=cwd,
         env=env,
         capture_output=True,
