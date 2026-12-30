@@ -745,7 +745,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         const bool was_may_suspend =
             (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u || parent_to_sl.count(i) > 0u;
         const bool exclusive = is_exclusive_fn(f);
-        const bool expand_mut_slice =
+        // Imports may see different vtables and suspension facts. Keep
+        // package parameters aggregate on both sides of that boundary.
+        const bool expand_mut_slice = !(f.flags & CBPIR_FN_PACKAGE_ABI) &&
             !uses_c_abi(f) && !was_may_suspend && !is_sl_entry && exclusive && !fn_in_vtable[i];
         fn_expands_mut_slice_[i] = expand_mut_slice;
         // A coalesced copy must be callable even when only another package sees its address.
