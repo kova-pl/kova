@@ -90,9 +90,18 @@ class ReverseSizingTests(unittest.TestCase):
         schema = json.loads((path.parent / 'report.schema.json').read_text())
         result = self.report.make_report([], dict(throughput=1, p99_ns=10, p999_ns=10))
         validate(result, schema)
+        try:
+            import jsonschema
+        except ImportError:
+            jsonschema = None
+        if jsonschema is not None:
+            jsonschema.validate(result, schema)
         result['sla']['p99_ns'] = -1
         with self.assertRaises(ValueError):
             validate(result, schema)
+        if jsonschema is not None:
+            with self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate(result, schema)
 
     def test_write_rejects_stale_selection_and_evidence(self):
         import tempfile
