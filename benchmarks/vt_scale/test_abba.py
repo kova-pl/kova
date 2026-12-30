@@ -802,6 +802,19 @@ class ReportValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             abba_report.validate_report(corrupt)
 
+    def test_rejects_reordered_abba_runs(self):
+        report = _base_report()
+        case = report["cases"][0]
+        runs = case["runs"]
+        runs[:4] = [runs[0], runs[3], runs[1], runs[2]]
+        for sequence, run in enumerate(runs):
+            run["sequence"] = sequence
+        block = case["blocks"][0]
+        block["a_run_indices"] = [0, 1]
+        block["b_run_indices"] = [2, 3]
+        with self.assertRaisesRegex(ValueError, "chronological ABBA"):
+            abba_report.validate_report(report)
+
     def test_recomputes_block_ratio_statistics_and_bootstrap(self):
         report = _base_report()
         corrupt = copy.deepcopy(report)

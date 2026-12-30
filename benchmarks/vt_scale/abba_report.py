@@ -412,6 +412,35 @@ def _check_case(
         [run["sequence"] for run in runs] == list(range(len(runs))),
         f"{case_id}: run sequence is not contiguous",
     )
+    unavailable = {
+        name
+        for name in ("A", "B")
+        if case["revisions"][name]["status"] == "feature_unavailable"
+    }
+    expected_schedule = [
+        (block, slot, revision)
+        for block in range(expected_blocks)
+        for slot, revision in enumerate(ABBA_ORDER)
+        if revision not in unavailable
+    ]
+    measured_runs = [
+        run for run in runs if run["phase"] == "measured"
+    ]
+    observed_schedule = [
+        (run["block"], run["slot"], run["revision"]) for run in measured_runs
+    ]
+    if case["status"] == "failed" or any(
+        run["status"] == "failed" for run in measured_runs
+    ):
+        _require(
+            observed_schedule == expected_schedule[: len(observed_schedule)],
+            f"{case_id}: measured runs are not in chronological ABBA order",
+        )
+    else:
+        _require(
+            observed_schedule == expected_schedule,
+            f"{case_id}: measured runs are not in chronological ABBA order",
+        )
     measured_indices: set[int] = set()
     for revision_name, revision in case["revisions"].items():
         build = revision["build"]
