@@ -7,13 +7,13 @@ import stage1.pir.cbpir_places.{cbpir_index_writes}
 import stage1.pir.abi_table.{abi_wire_flags}
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
-    HIR_CONTRACT_ENSURES,
+    HIR_CONTRACT_ENSURES, HIR_FIELD_FLAG_GHOST,
     HIR_EFF_GHOST, HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFLAG_DYN_SYNC,
     HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
     HIR_INVOKE_ONCE, hir_has_writer_param, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
-    HIR_NONE, hir_fmt_u32, hir_i64,
+    HIR_NONE, HIR_TY_STRUCT, hir_fmt_u32, hir_i64,
 }
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
@@ -40,7 +40,7 @@ import stage1.pir.hir_to_cbpir_agg.{
 import stage1.pir.cbpir_opt_bce.{cbpir_opt_bce_pool}
 import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr_hook_cb}
-import stage1.pir.hir_to_cbpir_stmt.{h2c_enter_exclusive, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_lower_expr_with_expected, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_boundary_uses_suspend_abi}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_subst_type_for_owner, h2c_enter_exclusive, h2c_register_owned_params, h2c_register_local_drop, h2c_init_drop_flag, h2c_has_drop_glue, h2c_expr_mentions_ghost, h2c_lower_block, h2c_lower_expr_with_expected, h2c_mut_arg_ptr_type, h2c_precompute_template_masks, h2c_boundary_uses_suspend_abi}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cleanup_obligations.{CoPlaceHead, PLACE_AGG, PLACE_TEMP}
 import stage1.pir.cleanup_verify.{cleanup_check_lowered, cleanup_record_guards}
@@ -717,13 +717,35 @@ fn h2c_emit_files(mut ctx: H2cCtx, file_paths: DomainVec[String]) -> Result[void
     return Ok(void)
 }
 
-fn h2c_guard_path(pool: CbpirInternPool, path: String) -> Result[void, String] {
+fn h2c_guard_path(ctx: H2cCtx, place: CoPlaceHead) -> Result[void, String] {
+    let path = place.path
+    let mut ty = if place.kind != PLACE_AGG && place.owner < ctx.hir.locals.len() {
+        ctx.hir.locals.index_get(place.owner).type_id
+    } else { HIR_NONE }
     let mut start: i64 = if starts_with(path, ".") { 1 } else { 0 }
     while start < byte_len(path) {
         let end = find_byte_offset(path, ".", start) ?? byte_len(path)
         let field = parse_i64(byte_slice(path, start, end)) ?? { return Err("invalid drop projection") }
         if field < 0 || field >= h2c_i64(CBPIR_NONE) { return Err("invalid drop field") }
-        let _ = pool.push_extra(h2c_u32(field))?
+        // Cleanup verification uses source projections. The wire format
+        // numbers only surviving fields, independently at each depth.
+        let mut ordinal = field
+        let mut next_ty = HIR_NONE
+        if ty != HIR_NONE {
+            let row = ctx.hir.pool.type_row(ty)
+            if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < ctx.hir.types.len() {
+                let td = ctx.hir.types.index_get(hir_i64(row.def_id))
+                if field >= hir_i64(td.field_len) { return Err("invalid struct drop field") }
+                for fi in 0..field {
+                    let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
+                    if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { ordinal -= 1 }
+                }
+                let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + field)
+                next_ty = h2c_subst_type_for_owner(ctx.hir, ty, fd.type_id)
+            }
+        }
+        ty = next_ty
+        let _ = ctx.pool.push_extra(h2c_u32(ordinal))?
         start = end + 1
     }
     return Ok(void)
@@ -775,7 +797,7 @@ fn h2c_commit_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
                 ordinal
             }
             if kind != PLACE_AGG { root = pb.local_syms.get(place.owner) ?? dst }
-            h2c_guard_path(ctx.pool, place.path)?
+            h2c_guard_path(ctx, place)?
             if rhs < h2c_u32(i) {
                 let val = pb.insts.index_get(h2c_i64(rhs))
                 if val.opcode == CBPIR_OP_CONST && h2c_i64(val.op0) < ctx.pool.consts.len() {
