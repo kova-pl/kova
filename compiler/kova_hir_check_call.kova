@@ -1697,10 +1697,25 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         // Standard struct/enum method call (or callable struct field `s.cb(args...)`)
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
-        let (method_fid, ambiguous) = hir.method_candidate(owner_tid, mname, a_len + 1, true, false, HIR_NONE, 0)
+        let (mut method_fid, ambiguous) = hir.method_candidate(owner_tid, mname, a_len + 1, true, false, HIR_NONE, 0)
         if ambiguous {
             hir.diags.error("E0201", field_node.span, "ambiguous method `" + mname + "`; use an explicit function")
             return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
+        }
+        // Derived comparisons select the trait implementation, even when
+        // an inherent method shares its name. Option and Result also need
+        // their generic impl heads matched against the concrete receiver.
+        if hir_is_synthetic_span(node.span) || rrow.kind == HIR_TY_OPT || rrow.kind == HIR_TY_RES {
+            let trait_key = if mname == "eq" { "std.cmp.PartialEq" }
+                else if mname == "cmp" { "std.cmp.Ord" }
+                else if mname == "partial_cmp" { "std.cmp.PartialOrd" }
+                else if mname == "hash_into" { "std.hash.Hash" } else { "" }
+            if trait_key != "" {
+                if let Some(id) = ctx.trait_by_name.get(trait_key) {
+                    let target = hir.find_trait_impl_method(id, rty, mname)
+                    if target != HIR_NONE { method_fid = target }
+                }
+            }
         }
         if method_fid == HIR_NONE && def_id != HIR_NONE {
             let td = hir.types.index_get(hir_i64(def_id))
