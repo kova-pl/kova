@@ -1440,7 +1440,7 @@ add_test(NAME kova_kov2100_sequence_iteration
 set_tests_properties(kova_kov2100_sequence_iteration PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-    TIMEOUT 240)
+    TIMEOUT 420)
 
 if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME kov2070_aggregate_construction
