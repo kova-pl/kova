@@ -249,6 +249,18 @@ int64_t keel_vthread_offload_cpu(int64_t manager, int64_t (*entry)(int64_t),
 #ifndef _WIN32
 SEED_WEAK
 #endif
+int32_t keel_vthread_spawn_stackless_frame(int64_t manager, keel_sl_init_fn_t init_fn,
+    void* arg, void* out) {
+    (void)manager;
+    (void)init_fn;
+    (void)arg;
+    (void)out;
+    return KEEL_SPAWN_SHUTTING_DOWN;
+}
+
+#ifndef _WIN32
+SEED_WEAK
+#endif
 int32_t keel_vscope_spawn_stackless(int64_t scope, keel_sl_init_fn_t init_fn,
     void* arg, void* out) {
     (void)scope;
