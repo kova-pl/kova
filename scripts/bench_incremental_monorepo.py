@@ -441,7 +441,13 @@ def cache_self_test(kova: str, packages: int = 12) -> list[str]:
                 )
             notes.append(f"{tag}: KIR identical to cache-disabled build")
 
-        build("cold")
+        cold_timings, _ = build("cold")
+        cold_packages = cold_timings["frontend_package_misses"]
+        if cold_packages < packages:
+            raise SystemExit(
+                f"cache self-test: cold build recorded {cold_packages} package misses "
+                f"for {packages} generated packages"
+            )
 
         leaf = files[0]
         text = leaf.read_text(encoding="utf-8")
@@ -450,12 +456,17 @@ def cache_self_test(kova: str, packages: int = 12) -> list[str]:
         leaf.write_text(text.replace("return 3", "return 5", 1), encoding="utf-8")
         timings, path = build("body edit", collect_kir=True)
         assert_frontend("body edit", timings, patch=1, invalidations=0)
-        # Every package except the edited one (including `bench.main`) is
-        # served from cached metadata.
-        if timings["frontend_package_hits"] != packages:
+        # Every package except the edited one (including `bench.main` and
+        # auto-imported prelude packages) is served from cached metadata.
+        expected_hits = cold_packages - 1
+        if (
+            timings["frontend_package_misses"] != 1
+            or timings["frontend_package_hits"] != expected_hits
+        ):
             raise SystemExit(
                 "body edit: unchanged packages were not reused from metadata "
-                f"({timings['frontend_package_hits']} of {packages})"
+                f"({timings['frontend_package_hits']} of {expected_hits} hits, "
+                f"{timings['frontend_package_misses']} misses)"
             )
         expected = reference_kir()
         literal = '(str "$tmp.0 \\"$closure.0\\" \\\\ $trap.0")'
@@ -949,12 +960,22 @@ def main() -> int:
 
         if args.max_wall_ms is not None:
             if "frontend_whole_hits" in leaf_result[1]:
+                cold_packages = cold[1]["frontend_package_misses"]
+                if cold_packages < args.packages:
+                    raise SystemExit(
+                        f"cold build recorded {cold_packages} package misses "
+                        f"for {args.packages} generated packages"
+                    )
+                expected_leaf_hits = cold_packages - 1
                 assert_frontend("leaf_body_edit", leaf_result[1], patch=1, invalidations=0)
-                if leaf_result[1]["frontend_package_hits"] != args.packages:
+                if (
+                    leaf_result[1]["frontend_package_misses"] != 1
+                    or leaf_result[1]["frontend_package_hits"] != expected_leaf_hits
+                ):
                     raise SystemExit(
                         "leaf_body_edit reused "
-                        f"{leaf_result[1]['frontend_package_hits']} of {args.packages} "
-                        "unchanged packages"
+                        f"{leaf_result[1]['frontend_package_hits']} of {expected_leaf_hits} "
+                        f"unchanged packages ({leaf_result[1]['frontend_package_misses']} misses)"
                     )
                 assert_frontend("root_interface_edit", root_result[1], invalidations=1)
                 assert_frontend("worktree2_cold", worktree2[1], whole=1)
