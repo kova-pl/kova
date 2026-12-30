@@ -1,5 +1,5 @@
 ; Arbitrary bounded bypass budget b, positive point interval d+1.
-; Rank to next service of a continuously eligible task.
+; Rank to next service of the current cursor task.
 (set-logic QF_NIA)
 (declare-const b Int)
 (declare-const d Int)
