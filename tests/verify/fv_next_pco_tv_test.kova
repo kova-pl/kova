@@ -1,0 +1,54 @@
+// Run with kova test tests/verify/fv_next_pco_tv_test.kova
+package fv_next_pco_tv_test
+
+import stage1.pir.pco_plan
+import stage1.verify.proof_api
+import std.collections.{Vec}
+
+fn context() -> PcoContext {
+    return PcoContext { source_digest: "source", dependency_digest: "deps", target: "host", config: "release" }
+}
+
+fn operation() -> SiteKey {
+    return SiteKey { function_key: pco_function(context(), "left.module", "get_i32", 1),
+        operation_id: "expr:7", operation_kind: "index", fact_kind: Some(FactKind.InBounds),
+        operand_identity: "arr,i", type_identity: "i32", bit_width: 32, signedness: true,
+        control_flow_context: "body:1" }
+}
+
+fn proved(site: SiteKey, fid: u32, eid: u32, deps: String) -> Option[PcoEvidence] {
+    let vc = VcDescriptorV1.new("fixture", site, site.operation_kind, "(< i n)", Vec[String].new(),
+        Vec[String].new(), "v1", "exact", 100)
+    let fact = VerifiedFactV1.from_vc(vc, true) ?? { return None }
+    let outcome = ProofOutcomeV1 { vc_key: vc.vc_key, verdict: Verdict.Proved, proof_kind: ProofKind.Exact,
+        coverage: Coverage.Complete, trust_mode: TrustMode.ModeA, solver_id: "fixture",
+        elapsed_ms: 1, witness_summary: "", dep_digest: deps }
+    return Some(PcoEvidence { function_id: fid, hir_site_id: eid, fact: fact, outcome: outcome, premises_consistent: true })
+}
+
+@test("PCO requires a live proof for the exact specialized operation")
+fn exact_operation() {
+    let site = operation()
+    let mut proof = proved(site, 1, 7, "deps") ?? { assert(false); return }
+    let mut table = VerifiedFactTable.new()
+    assert(!pco_accept(table, proof, site, context()))
+    let fact = proof.fact
+    assert(table.insert(move fact))
+    assert(pco_accept(table, proof, site, context()))
+    for i in 0..7 {
+        let mut other = operation()
+        if i == 0 { other.operation_id = "expr:8" }
+        if i == 1 { other.function_key = pco_function(context(), "right.module", "get_i32", 1) }
+        if i == 2 { other.function_key = pco_function(context(), "left.module", "get_u32", 1) }
+        if i == 3 { other.bit_width = 64 }
+        if i == 4 { other.signedness = false }
+        if i == 5 { other.control_flow_context = "inlined" }
+        if i == 6 { other.fact_kind = Some(FactKind.IsSome) }
+        assert(!pco_accept(table, proof, other, context()))
+    }
+    proof.premises_consistent = false
+    assert(!pco_accept(table, proof, site, context()))
+    proof.premises_consistent = true
+    assert(table.revoke(site))
+    assert(!pco_accept(table, proof, site, context()))
+}
