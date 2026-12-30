@@ -127,6 +127,26 @@ pub fn storage_fits(dst: StorageShape, src: StorageShape) -> bool {
 const SCRATCH_SLOT_BYTES: i64 = 4096
 const SCRATCH_TOTAL_BYTES: i64 = 8192
 
+fn frame_layout_bytes(pool: CbpirInternPool, shapes: DomainMap[u32, StorageShape],
+                      extra_start: u32, ty_align: u32, count: i64) -> i64 {
+    let mut offset: i64 = 0
+    let mut max_align: u32 = if ty_align > 1 { ty_align } else { 1 }
+    for i in 0..count {
+        let f = pool.fields.index_get(builtin.to[i64](extra_start) + i)
+        let item = storage_shape(pool, shapes, f.type_id, 0)
+        if item.bytes < 0 { return -1 }
+        let mut a: u32 = f.align
+        if item.alignment > a { a = item.alignment }
+        if a == 0 { a = 1 }
+        if a > max_align { max_align = a }
+        let ai = builtin.to[i64](a)
+        offset = ((offset + ai - 1) / ai) * ai + item.bytes
+    }
+    let mi = builtin.to[i64](max_align)
+    if mi > 1 { offset = ((offset + mi - 1) / mi) * mi }
+    return offset
+}
+
 // Greedy coloring over logical binding/SSA indices. Each linked list contains
 // all occupants of a color, not just the most recently assigned one.
 pub fn color_frame(pool: CbpirInternPool, frame: u32, first: u32, live: CoroLive,
@@ -134,6 +154,16 @@ pub fn color_frame(pool: CbpirInternPool, frame: u32, first: u32, live: CoroLive
     let mut ty = pool.types.index_get(builtin.to[i64](frame))
     let base = builtin.to[i64](ty.extra_start + first)
     let n = live.persistent.len()
+    let orig_len = ty.extra_len
+    let orig_align = ty.align
+    let orig_count = builtin.to[i64](orig_len) - builtin.to[i64](first)
+    let mut baseline_fields = DomainVec[CbpirField].with_capacity(orig_count)
+    defer baseline_fields.drop()
+    for i in 0..orig_count {
+        baseline_fields.push(pool.fields.index_get(base + i))
+    }
+    let baseline_bytes = frame_layout_bytes(pool, shapes, ty.extra_start, ty.align,
+                                            builtin.to[i64](orig_len))
     let order = DomainVec[Candidate].with_capacity(n); defer order.drop()
     let colors = DomainVec[Candidate].with_capacity(n); defer colors.drop()
     let heads = DomainVec[i64].with_capacity(n); defer heads.drop()
@@ -188,6 +218,23 @@ pub fn color_frame(pool: CbpirInternPool, frame: u32, first: u32, live: CoroLive
         next += 1
     }
     ty.extra_len = first + builtin.lossy_to[u32](next)
+    let packed_bytes = frame_layout_bytes(pool, shapes, ty.extra_start, ty.align,
+                                          builtin.to[i64](ty.extra_len))
+    // Never regress the uncolored baseline layout. A tighter alignment or an
+    // unexpected shape fallback can only keep the packed plan when it fits.
+    if baseline_bytes > 0 && (packed_bytes < 0 || packed_bytes > baseline_bytes) {
+        ty.extra_len = orig_len
+        ty.align = orig_align
+        for i in 0..orig_count {
+            let mut f = baseline_fields.index_get(i)
+            let item = storage_shape(pool, shapes, f.type_id, 0)
+            if item.alignment > f.align { f.align = item.alignment }
+            let _ = pool.fields.set(base + i, f)
+        }
+        for i in 0..orig_count {
+            let _ = physical.set(i, first + builtin.lossy_to[u32](i))
+        }
+    }
     let _ = pool.types.set(builtin.to[i64](frame), ty)
 }
 
