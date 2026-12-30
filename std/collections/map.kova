@@ -25,9 +25,20 @@ package std.collections
 
 import std.collections.slot_core
 
+import std.bits.{trailing_zeros_u64}
 import std.cmp.{Eq}
 import std.mem.buffer
 import std.hash.{BuildHasher, Hash}
+
+const MAP_GROUP_LANES: i64 = 16
+const MAP_EMPTY_BYTE: u8 = 0x80
+const MAP_DELETED_BYTE: u8 = 0xfe
+const MAP_BYTE_ONES: u64 = 0x0101010101010101
+const MAP_BYTE_LOWS: u64 = 0x7f7f7f7f7f7f7f7f
+const MAP_BYTE_HIGHS: u64 = 0x8080808080808080
+const MAP_EMPTY_WORD: u64 = 0x8080808080808080
+const MAP_DELETED_WORD: u64 = 0xfefefefefefefefe
+const MAP_EPOCH_MAX: u64 = 18446744073709551615
 
 extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
 extern "C" fn keel_cleanup_remove(node: usize)
@@ -45,11 +56,16 @@ struct MapEntry[K, V] {
     key: K,
 }
 
-// Bucket zero holds the current generation. Its index is reset on every clear,
-// while the other buckets are empty whenever their generation is stale.
+// The 16-byte element stride of the bucket backing. The backing is reinterpreted
+// as dense indexes, control bytes, and per-group epochs (see map_*_offset).
 struct MapSlot {
     index: i64,
     generation: i64,
+}
+
+struct MapControlGroup {
+    lo: u64,
+    hi: u64,
 }
 
 pub struct MapEntryView[K, V] {
@@ -244,43 +260,338 @@ fn map_rank_select(data: i64, limit: i64, target: i64) -> i64 {
     return end
 }
 
-@requires(slots != 0 && index >= 0)
-fn map_read_slot(slots: i64, index: i64) -> i64 {
-    let data = unsafe { keel_typed_buf_data(slots) }
-    let slot = unsafe { ptr_load[MapSlot](data, index) }
-    let generation = unsafe { ptr_load[MapSlot](data, 0) }.generation
-    return if slot.generation == generation { slot.index } else { map_empty_slot() }
+fn map_min_capacity() -> i64 { return 8 }
+
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+fn map_group_count(capacity: i64) -> i64 {
+    return (capacity + MAP_GROUP_LANES - 1) / MAP_GROUP_LANES
 }
 
-@requires(slots != 0 && index >= 0)
-fn map_write_slot(slots: i64, index: i64, value: i64) -> void {
-    let data = unsafe { keel_typed_buf_data(slots) }
-    let generation = unsafe { ptr_load[MapSlot](data, 0) }.generation
-    unsafe { ptr_store[MapSlot](data, index, MapSlot { index: value, generation: generation }) }
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+fn map_dense_offset() -> i64 { return 0 }
+
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+fn map_control_offset(capacity: i64) -> i64 { return capacity * 8 }
+
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+fn map_group_epoch_offset(capacity: i64) -> i64 {
+    return map_control_offset(capacity) + map_group_count(capacity) * 16
 }
 
-@requires(slots != 0 && capacity >= 0)
-fn map_fill_slots(slots: i64, capacity: i64, value: i64) -> void {
-    let data = unsafe { keel_typed_buf_data(slots) }
-    let slot = MapSlot { index: value, generation: 1 }
-    for index in 0..capacity {
-        unsafe { ptr_store[MapSlot](data, index, slot) }
+@inline(always)
+@pure
+@no_alloc
+@no_suspend
+fn map_current_epoch_offset(capacity: i64) -> i64 {
+    return map_group_epoch_offset(capacity) + map_group_count(capacity) * 8
+}
+
+@inline(always)
+fn map_backing_capacity(slots: i64) -> i64 {
+    return unsafe { keel_typed_buf_cap(slots) }
+}
+
+@inline(always)
+fn map_dense_index_load(data: i64, bucket: i64) -> i64 {
+    return unsafe { ptr_load[i64](data, bucket) }
+}
+
+@inline(always)
+fn map_dense_index_store(data: i64, bucket: i64, value: i64) -> void {
+    unsafe { ptr_store[i64](data, bucket, value) }
+}
+
+@inline(always)
+fn map_current_epoch_load(data: i64, backing: i64) -> u64 {
+    return unsafe { ptr_load[u64](data + map_current_epoch_offset(backing), 0) }
+}
+
+@inline(always)
+fn map_current_epoch_store(data: i64, backing: i64, value: u64) -> void {
+    unsafe { ptr_store[u64](data + map_current_epoch_offset(backing), 0, value) }
+}
+
+@inline(always)
+fn map_group_epoch_load(data: i64, backing: i64, group: i64) -> u64 {
+    return unsafe { ptr_load[u64](data + map_group_epoch_offset(backing), group) }
+}
+
+@inline(always)
+fn map_group_epoch_store(data: i64, backing: i64, group: i64, value: u64) -> void {
+    unsafe { ptr_store[u64](data + map_group_epoch_offset(backing), group, value) }
+}
+
+@inline(always)
+fn map_control_address(data: i64, backing: i64) -> i64 {
+    return data + map_control_offset(backing)
+}
+
+fn map_initialize_data(data: i64, backing: i64) {
+    let groups = map_group_count(backing)
+    let control = map_control_address(data, backing)
+    let mut index = 0
+    while index < backing {
+        map_dense_index_store(data, index, map_empty_slot())
+        index += 1
     }
-    unsafe { keel_typed_buf_set_len(slots, capacity) }
+    index = 0
+    while index < groups * MAP_GROUP_LANES {
+        unsafe { ptr_store[u8](control, index, MAP_EMPTY_BYTE) }
+        index += 1
+    }
+    index = 0
+    while index < groups {
+        map_group_epoch_store(data, backing, index, 0)
+        index += 1
+    }
+    map_current_epoch_store(data, backing, 1)
 }
 
-fn map_invalidate_slots(slots: i64) -> void {
-    let data = unsafe { keel_typed_buf_data(slots) }
-    let generation = unsafe { ptr_load[MapSlot](data, 0) }.generation
-    if generation == 9223372036854775807 {
-        // Reset may have reduced the logical capacity. Erase every initialized tag.
-        map_fill_slots(slots, unsafe { keel_typed_buf_len(slots) }, map_empty_slot())
+fn map_initialize_metadata(slots: i64) {
+    let backing = map_backing_capacity(slots)
+    map_initialize_data(unsafe { keel_typed_buf_data(slots) }, backing)
+    unsafe { keel_typed_buf_set_len(slots, backing) }
+}
+
+fn map_advance_epoch(data: i64, backing: i64) {
+    let current = map_current_epoch_load(data, backing)
+    if current == MAP_EPOCH_MAX {
+        map_initialize_data(data, backing)
         return
     }
-    unsafe { ptr_store[MapSlot](data, 0, MapSlot { index: map_empty_slot(), generation: generation + 1 }) }
+    map_current_epoch_store(data, backing, current + 1)
 }
 
-fn map_min_capacity() -> i64 { return 8 }
+fn map_ensure_group(data: i64, backing: i64, bucket: i64, current: u64) {
+    let group = bucket / MAP_GROUP_LANES
+    if map_group_epoch_load(data, backing, group) == current {
+        return
+    }
+    let control = map_control_address(data, backing) + group * MAP_GROUP_LANES
+    unsafe {
+        ptr_store[u64](control, 0, MAP_EMPTY_WORD)
+        ptr_store[u64](control, 1, MAP_EMPTY_WORD)
+    }
+    map_group_epoch_store(data, backing, group, current)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn map_repeated_byte(value: u8) -> u64 {
+    return builtin.to[u64](value).wrapping_mul(MAP_BYTE_ONES)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn map_byte_marker(word: u64, repeated: u64) -> u64 {
+    let diff = word ^ repeated
+    let lows = diff & MAP_BYTE_LOWS
+    return ~((lows + MAP_BYTE_LOWS) | diff) & MAP_BYTE_HIGHS
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn map_first_lane(marker: u64) -> i64 {
+    return builtin.to[i64](trailing_zeros_u64(marker) >> 3)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn map_h2(hash: i64) -> u8 {
+    let bits = builtin.bitcast[u64](hash)
+    return builtin.truncate[u8]((bits >> 57) & 0x7f)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn map_effective_group(data: i64, backing: i64, group: i64, current: u64) -> MapControlGroup {
+    if map_group_epoch_load(data, backing, group) != current {
+        return MapControlGroup { lo: MAP_EMPTY_WORD, hi: MAP_EMPTY_WORD }
+    }
+    let address = map_control_address(data, backing) + group * MAP_GROUP_LANES
+    return MapControlGroup {
+        lo: unsafe { ptr_load[u64](address, 0) },
+        hi: unsafe { ptr_load[u64](address, 1) }
+    }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn map_control_window(data: i64, backing: i64, start: i64, capacity: i64, current: u64) -> MapControlGroup {
+    if capacity < MAP_GROUP_LANES {
+        let group = map_effective_group(data, backing, 0, current)
+        if start == 0 {
+            return MapControlGroup { lo: group.lo, hi: MAP_EMPTY_WORD }
+        }
+        let shift = builtin.lossy_to[u64](start * 8)
+        let reverse: u64 = 64 - shift
+        return MapControlGroup {
+            lo: (group.lo >> shift) | (group.lo << reverse),
+            hi: MAP_EMPTY_WORD
+        }
+    }
+
+    let group_index = start / MAP_GROUP_LANES
+    let lane = start % MAP_GROUP_LANES
+    if lane == 0 {
+        return map_effective_group(data, backing, group_index, current)
+    }
+    let logical_groups = capacity / MAP_GROUP_LANES
+    let next_group = (group_index + 1) % logical_groups
+    let group_epochs = map_group_epoch_offset(backing)
+    let both_current = unsafe {
+        ptr_load[u64](data + group_epochs, group_index) == current &&
+        ptr_load[u64](data + group_epochs, next_group) == current
+    }
+    if start + MAP_GROUP_LANES <= capacity && both_current {
+        let address = map_control_address(data, backing) + start
+        return MapControlGroup {
+            lo: unsafe { ptr_load[u64](address, 0) },
+            hi: unsafe { ptr_load[u64](address + 8, 0) }
+        }
+    }
+
+    let first = map_effective_group(data, backing, group_index, current)
+    let second = map_effective_group(data, backing, next_group, current)
+    if lane < 8 {
+        let shift = builtin.lossy_to[u64](lane * 8)
+        let reverse: u64 = 64 - shift
+        return MapControlGroup {
+            lo: (first.lo >> shift) | (first.hi << reverse),
+            hi: (first.hi >> shift) | (second.lo << reverse)
+        }
+    }
+    if lane == 8 {
+        return MapControlGroup { lo: first.hi, hi: second.lo }
+    }
+    let tail = lane - 8
+    let shift = builtin.lossy_to[u64](tail * 8)
+    let reverse: u64 = 64 - shift
+    return MapControlGroup {
+        lo: (first.hi >> shift) | (second.lo << reverse),
+        hi: (second.lo >> shift) | (second.hi << reverse)
+    }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn map_control_empty_lane(window: MapControlGroup, valid: i64) -> i64 {
+    let empty = map_byte_marker(window.lo, MAP_EMPTY_WORD)
+    if empty != 0 {
+        return map_first_lane(empty)
+    }
+    if valid > 8 {
+        let high_empty = map_byte_marker(window.hi, MAP_EMPTY_WORD)
+        if high_empty != 0 {
+            return 8 + map_first_lane(high_empty)
+        }
+    }
+    return -1
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn map_control_tombstone_lane(window: MapControlGroup, valid: i64, stop: i64) -> i64 {
+    let deleted = map_byte_marker(window.lo, MAP_DELETED_WORD)
+    if deleted != 0 {
+        let lane = map_first_lane(deleted)
+        if lane < stop {
+            return lane
+        }
+    }
+    if valid > 8 && stop > 8 {
+        let high_deleted = map_byte_marker(window.hi, MAP_DELETED_WORD)
+        if high_deleted != 0 {
+            let lane = 8 + map_first_lane(high_deleted)
+            if lane < stop {
+                return lane
+            }
+        }
+    }
+    return -1
+}
+
+@requires(slots != 0 && index >= 0)
+fn map_read_slot(slots: i64, index: i64) -> i64 {
+    let backing = map_backing_capacity(slots)
+    if index >= backing {
+        return map_empty_slot()
+    }
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let current = map_current_epoch_load(data, backing)
+    if map_group_epoch_load(data, backing, index / MAP_GROUP_LANES) != current {
+        return map_empty_slot()
+    }
+    let control = unsafe { ptr_load[u8](map_control_address(data, backing), index) }
+    if control == MAP_EMPTY_BYTE {
+        return map_empty_slot()
+    }
+    if control == MAP_DELETED_BYTE {
+        return map_tombstone_slot()
+    }
+    return map_dense_index_load(data, index)
+}
+
+@requires(slots != 0 && index >= 0)
+fn map_write_slot(slots: i64, index: i64, value: i64) {
+    let backing = map_backing_capacity(slots)
+    if index >= backing {
+        return
+    }
+    let data = unsafe { keel_typed_buf_data(slots) }
+    if value == map_empty_slot() {
+        unsafe { ptr_store[u8](map_control_address(data, backing), index, MAP_EMPTY_BYTE) }
+        map_dense_index_store(data, index, map_empty_slot())
+        return
+    }
+    if value == map_tombstone_slot() {
+        unsafe { ptr_store[u8](map_control_address(data, backing), index, MAP_DELETED_BYTE) }
+        map_dense_index_store(data, index, map_empty_slot())
+        return
+    }
+    map_dense_index_store(data, index, value)
+}
+
+fn map_write_entry_slot(slots: i64, bucket: i64, dense: i64, hash: i64) {
+    let backing = map_backing_capacity(slots)
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let current = map_current_epoch_load(data, backing)
+    map_ensure_group(data, backing, bucket, current)
+    unsafe { ptr_store[u8](map_control_address(data, backing), bucket, map_h2(hash)) }
+    map_dense_index_store(data, bucket, dense)
+}
+
+fn map_delete_slot(slots: i64, bucket: i64) {
+    let backing = map_backing_capacity(slots)
+    let data = unsafe { keel_typed_buf_data(slots) }
+    unsafe { ptr_store[u8](map_control_address(data, backing), bucket, MAP_DELETED_BYTE) }
+    map_dense_index_store(data, bucket, map_empty_slot())
+}
+
+fn map_invalidate_slots(slots: i64) {
+    let backing = map_backing_capacity(slots)
+    map_advance_epoch(unsafe { keel_typed_buf_data(slots) }, backing)
+}
 
 fn map_buckets_for_items(target_items: i64) -> Result[i64, CollectionErrorKind] {
     if target_items < 0 {
@@ -347,7 +658,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         errdefer { unsafe { keel_typed_buf_destroy(slots) } }
         let header = unsafe { keel_typed_buf_create_owned(builtin.size_of[MapHeader](), builtin.align_of[MapHeader](), 1) }
         if header == 0 { return Err(CollectionErrorKind.AllocationFailed) }
-        map_fill_slots(slots, buckets, map_empty_slot())
+        map_initialize_metadata(slots)
         unsafe { keel_typed_buf_set_len(header, 1) }
         map_store_header(header, MapHeader {
             entries: entries, slots: slots, capacity: buckets, length: 0, holes: 0, used: 0, seed: self.seed,
@@ -401,40 +712,80 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
 
     fn probe(self, state: MapHeader, key: K, hash: i64) -> i64 {
         let mask = state.capacity - 1
-        let mut index = hash & mask
+        let valid = if state.capacity < MAP_GROUP_LANES { state.capacity } else { MAP_GROUP_LANES }
+        let backing = map_backing_capacity(state.slots)
+        let data = unsafe { keel_typed_buf_data(state.slots) }
+        let current = map_current_epoch_load(data, backing)
+        let h2_word = map_repeated_byte(map_h2(hash))
+        let mut start = hash & mask
         let mut deleted = -1
         // The load threshold guarantees at least one empty bucket.
         while true {
-            let slot = map_read_slot(state.slots, index)
-            if slot == map_empty_slot() {
-                return if deleted >= 0 { deleted } else { index }
-            }
-            if slot == map_tombstone_slot() {
-                if deleted < 0 { deleted = index }
-            } else {
-                let slot_ptr = map_entry_ptr[K, V](state.entries, slot)
-                if unsafe { (*slot_ptr).hash } == hash && unsafe { (*slot_ptr).key.eq(key) } {
-                    return index
+            let window = map_control_window(data, backing, start, state.capacity, current)
+            let empty = map_control_empty_lane(window, valid)
+            let stop = if empty >= 0 { empty } else { valid }
+            if deleted < 0 {
+                let tombstone = map_control_tombstone_lane(window, valid, stop)
+                if tombstone >= 0 {
+                    deleted = (start + tombstone) & mask
                 }
             }
-            index = (index + 1) & mask
+            let mut matches = map_byte_marker(window.lo, h2_word)
+            while matches != 0 {
+                let lane = map_first_lane(matches)
+                if lane >= stop { break }
+                let bucket = (start + lane) & mask
+                let dense = map_dense_index_load(data, bucket)
+                if dense >= 0 {
+                    let slot_ptr = map_entry_ptr[K, V](state.entries, dense)
+                    if unsafe { (*slot_ptr).hash } == hash && unsafe { (*slot_ptr).key.eq(key) } {
+                        return bucket
+                    }
+                }
+                matches &= matches - 1
+            }
+            if valid > 8 {
+                let mut high_matches = map_byte_marker(window.hi, h2_word)
+                while high_matches != 0 {
+                    let lane = 8 + map_first_lane(high_matches)
+                    if lane >= stop { break }
+                    let bucket = (start + lane) & mask
+                    let dense = map_dense_index_load(data, bucket)
+                    if dense >= 0 {
+                        let slot_ptr = map_entry_ptr[K, V](state.entries, dense)
+                        if unsafe { (*slot_ptr).hash } == hash && unsafe { (*slot_ptr).key.eq(key) } {
+                            return bucket
+                        }
+                    }
+                    high_matches &= high_matches - 1
+                }
+            }
+            if empty >= 0 {
+                return if deleted >= 0 { deleted } else { (start + stop) & mask }
+            }
+            start = (start + MAP_GROUP_LANES) & mask
         }
-        return index
+        return map_empty_slot()
     }
 
-    fn rebuild_slots(self, initial: MapHeader, capacity: i64) -> MapHeader {
+    fn rebuild_slots(self, initial: MapHeader, capacity: i64, fresh_backing: bool) -> MapHeader {
         let mut state = initial
-        map_fill_slots(state.slots, capacity, map_empty_slot())
+        if fresh_backing {
+            map_initialize_metadata(state.slots)
+        } else {
+            map_invalidate_slots(state.slots)
+        }
         let mask = capacity - 1
         let mut index = 0
         while index < state.length + state.holes {
             let slot_ptr = map_entry_ptr[K, V](state.entries, index)
             if unsafe { (*slot_ptr).alive } {
-                let mut dest = unsafe { (*slot_ptr).hash } & mask
+                let hash = unsafe { (*slot_ptr).hash }
+                let mut dest = hash & mask
                 while map_read_slot(state.slots, dest) != map_empty_slot() {
                     dest = (dest + 1) & mask
                 }
-                map_write_slot(state.slots, dest, index)
+                map_write_entry_slot(state.slots, dest, index, hash)
                 unsafe { (*slot_ptr).bucket = dest }
             }
             index += 1
@@ -445,10 +796,12 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
     }
 
     fn rehash_checked(mut self, state: MapHeader, capacity: i64) -> Result[MapHeader, CollectionErrorKind] {
+        let old_backing = map_backing_capacity(state.slots)
         if unsafe { keel_typed_buf_reserve(state.slots, capacity) } == 0 {
             return Err(CollectionErrorKind.AllocationFailed)
         }
-        return Ok(self.rebuild_slots(state, capacity))
+        let fresh_backing = map_backing_capacity(state.slots) != old_backing
+        return Ok(self.rebuild_slots(state, capacity, fresh_backing))
     }
 
     fn rehash_observed_state(mut self, state: MapHeader, capacity: i64, observer: CollectionObserver) -> Result[MapHeader, CollectionErrorKind] {
@@ -585,7 +938,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         }
         if replace || rebuild || buckets > state.capacity {
             state.slots = slots
-            state = self.rebuild_slots(state, buckets)
+            state = self.rebuild_slots(state, buckets, replace)
             map_store_header(self.header, state)
             if replace { unsafe { keel_cleanup_remove(node); keel_typed_buf_destroy(old_slots) } }
             // Include any dense growth in this single pause interval.
@@ -637,7 +990,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
             hash: hash, bucket: bucket, alive: true, key: move key, value: move value
         })
         unsafe { keel_typed_buf_set_len(state.entries, next + 1) }
-        map_write_slot(state.slots, bucket, next)
+        map_write_entry_slot(state.slots, bucket, next, hash)
         if state.holes > 0 && state.rank_index_valid && state.rank_index != 0 &&
             next < unsafe { keel_typed_buf_cap(state.rank_index) } {
             map_rank_append(unsafe { keel_typed_buf_data(state.rank_index) }, next, true)
@@ -779,7 +1132,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
             // Rebuilding leaves only live entries and an empty insertion bucket.
             let rebuilt_used = slot_core.after_insert(state.length, state.capacity, true)
             if map_has_probe_headroom(rebuilt_used, state.capacity) {
-                state = self.rebuild_slots(state, state.capacity)
+                state = self.rebuild_slots(state, state.capacity, false)
                 bucket = self.probe(state, key, hash)
                 next_used = rebuilt_used
             }
@@ -853,17 +1206,50 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         if self.header == 0 { return 0 }
         let state = map_load_header(self.header)
         let mask = state.capacity - 1
-        let mut bucket = hash & mask
+        let valid = if state.capacity < MAP_GROUP_LANES { state.capacity } else { MAP_GROUP_LANES }
+        let backing = map_backing_capacity(state.slots)
+        let data = unsafe { keel_typed_buf_data(state.slots) }
+        let current = map_current_epoch_load(data, backing)
+        let h2_word = map_repeated_byte(map_h2(hash))
+        let entries_data = unsafe { keel_typed_buf_data(state.entries) }
+        let stride = contiguous_stride[MapEntry[K, V]]()
+        let mut start = hash & mask
         while true {
-            let dense = map_read_slot(state.slots, bucket)
-            if dense == map_empty_slot() { return 0 }
-            if dense >= 0 {
-                let entry = map_entry_ptr[K, V](state.entries, dense)
-                if unsafe { (*entry).hash } == hash && unsafe { query.equivalent((*entry).key) } {
-                    return unsafe { keel_typed_buf_data(state.entries) } + dense * contiguous_stride[MapEntry[K, V]]()
+            let window = map_control_window(data, backing, start, state.capacity, current)
+            let empty = map_control_empty_lane(window, valid)
+            let stop = if empty >= 0 { empty } else { valid }
+            let mut matches = map_byte_marker(window.lo, h2_word)
+            while matches != 0 {
+                let lane = map_first_lane(matches)
+                if lane >= stop { break }
+                let bucket = (start + lane) & mask
+                let dense = map_dense_index_load(data, bucket)
+                if dense >= 0 {
+                    let entry = map_entry_ptr[K, V](state.entries, dense)
+                    if unsafe { (*entry).hash } == hash && unsafe { query.equivalent((*entry).key) } {
+                        return entries_data + dense * stride
+                    }
+                }
+                matches &= matches - 1
+            }
+            if valid > 8 {
+                let mut high_matches = map_byte_marker(window.hi, h2_word)
+                while high_matches != 0 {
+                    let lane = 8 + map_first_lane(high_matches)
+                    if lane >= stop { break }
+                    let bucket = (start + lane) & mask
+                    let dense = map_dense_index_load(data, bucket)
+                    if dense >= 0 {
+                        let entry = map_entry_ptr[K, V](state.entries, dense)
+                        if unsafe { (*entry).hash } == hash && unsafe { query.equivalent((*entry).key) } {
+                            return entries_data + dense * stride
+                        }
+                    }
+                    high_matches &= high_matches - 1
                 }
             }
-            bucket = (bucket + 1) & mask
+            if empty >= 0 { return 0 }
+            start = (start + MAP_GROUP_LANES) & mask
         }
         return 0
     }
@@ -1083,7 +1469,7 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
     }
 
     fn finish_remove(mut self, mut state: MapHeader, bucket: i64, removed: i64) -> void {
-        map_write_slot(state.slots, bucket, map_tombstone_slot())
+        map_delete_slot(state.slots, bucket)
         state.length -= 1
         state.cursor_rank = -1
         state.cursor_dense = -1
