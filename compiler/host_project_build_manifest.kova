@@ -140,7 +140,33 @@ fn hpb_is_dir(path: String) -> bool {
     return true
 }
 
-fn hpb_is_link(path: String) -> bool { return hpb_real(path) != path }
+fn hpb_strip_trailing_sep(path: String) -> String {
+    let mut end = str_len(path)
+    while end > 1 {
+        let ch = str_at(path, end - 1)
+        if ch != 47 && ch != 92 { break }
+        end -= 1
+    }
+    return if end == str_len(path) { path } else { str_slice(path, 0, end) }
+}
+
+// Returns 0 for verified non-link, 1 for verified symlink/reparse point,
+// and -1 when inspection failed (fail closed for F8).
+fn hpb_leaf_status(path: String) -> i64 {
+    let clean = hpb_strip_trailing_sep(path)
+    if clean == "" || clean == "/" || clean == "\\" { return 0 }
+    if str_len(clean) == 2 && str_at(clean, 1) == 58 { return 0 }
+    let mut status = DomainBytes.try_with_capacity(4) catch { return -1 }
+    defer status.drop()
+    let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
+    unsafe { *is_link = 0 }
+    let resolved = unsafe { keel_rt_host_resolve_leaf(clean, is_link) }
+    if unsafe { *is_link } != 0 { return 1 }
+    if resolved == "" { return -1 }
+    return 0
+}
+
+pub fn hpb_is_link(path: String) -> bool { return hpb_leaf_status(path) != 0 }
 
 fn hpb_open_parent(path: String) -> Result[BuildCacheFs, String] {
     let fs = BuildCacheFs.open(host_path_dirname(path)) catch { return Err("cannot open directory for " + path) }
@@ -830,19 +856,29 @@ fn hpb_scratch(cache: String) -> Result[String, String] {
     return Ok(host_path_join(cache, leaf))
 }
 
-fn hpb_remove_scratch(path: String) {
+pub fn hpb_remove_scratch(path: String) {
     if path != "" { hpb_remove_scratch_tree(path, 0) }
 }
 
 fn hpb_remove_scratch_tree(path: String, depth: i64) {
     if depth > 128 { return }
-    if hpb_is_dir(path) && !hpb_is_link(path) {
+    let status = hpb_leaf_status(path)
+    // F8: fail closed if link inspection cannot determine whether `path` is a link.
+    if status < 0 { return }
+    if status == 1 {
+        let clean = hpb_strip_trailing_sep(path)
+        if unsafe { keel_remove_file(clean) } != 0 {
+            let _removed = unsafe { keel_remove_dir(clean) }
+        }
+        return
+    }
+    if hpb_is_dir(path) {
         let names = hpb_list(path) catch { return }
         defer names.drop()
         let mut i = 0
         while i < names.len() {
             let name = names.index_get(i)
-            if manifest_path_valid(name, false, false) && name != "." && !build_text_contains(name, "/") {
+            if name != "" && name != "." && name != ".." && !build_text_contains(name, "/") && !build_text_contains(name, "\\") {
                 hpb_remove_scratch_tree(host_path_join(path, name), depth + 1)
             }
             i += 1

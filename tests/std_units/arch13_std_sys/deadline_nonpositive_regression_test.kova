@@ -1,0 +1,97 @@
+//! Regression tests for Deadline non-positive tick clamping across all finite constructors.
+
+import std.contracts.sim_caps.{
+    ClockCap,
+    SCOPED_CLOCK_SLOT_KEY,
+    active_clock,
+    alloc_sim_chaos_cell,
+    release_sim_chaos_cell,
+}
+import std.task.{Local}
+import std.testing.{assert, assert_eq}
+import std.time.{Deadline, Duration, Instant, now_mono_ns}
+
+fn set_sim_next_mono_ns(chaos_handle: u64, target_ns: i64) -> void {
+    // runtime/debug/sim.kova computes:
+    //   count = dispatches.wrapping_add(1)
+    //   now = count.wrapping_mul(1000).wrapping_add(1000000000)
+    // Pick dispatches so the very next clock read yields `target_ns` (must be a multiple of 1000).
+    let steps = (target_ns - 1000000000) / 1000
+    let dispatches = builtin.bitcast[u64](steps).wrapping_sub(1)
+    let raw = builtin.lossy_to[usize](chaos_handle - 1)
+    unsafe {
+        *ptr.from_addr[*mut u64](raw + 16) = dispatches
+    }
+}
+
+@test
+fn test_deadline_at_ns_and_new_clamp_nonpositive() -> void {
+    assert_eq(Deadline.at_ns(0).as_ns(), 1)
+    assert_eq(Deadline.at_ns(-1).as_ns(), 1)
+    assert_eq(Deadline.at_ns(-5).as_ns(), 1)
+    assert_eq(Deadline.at_ns(-9223372036854775807 - 1).as_ns(), 1)
+    assert_eq(Deadline.at_ns(1).as_ns(), 1)
+    assert_eq(Deadline.at_ns(42).as_ns(), 42)
+
+    assert_eq(Deadline.new(Instant.from_raw_ns(0)).as_ns(), 1)
+    assert_eq(Deadline.new(Instant.from_raw_ns(-1)).as_ns(), 1)
+    assert_eq(Deadline.new(Instant.from_raw_ns(-5)).as_ns(), 1)
+    assert_eq(Deadline.new(Instant.from_raw_ns(-9223372036854775807 - 1)).as_ns(), 1)
+    assert_eq(Deadline.new(Instant.from_raw_ns(1)).as_ns(), 1)
+    assert_eq(Deadline.new(Instant.from_raw_ns(42)).as_ns(), 42)
+
+    let none_dl = Deadline.none()
+    assert_eq(none_dl.as_ns(), 0)
+    assert(!none_dl.expired())
+}
+
+@test
+fn test_deadline_after_with_virtual_clock_zero_and_negative() -> void {
+    let chaos_handle = alloc_sim_chaos_cell(2026)
+    assert(chaos_handle != 0)
+    defer release_sim_chaos_cell(chaos_handle)
+
+    let clock = Local[ClockCap].named(SCOPED_CLOCK_SLOT_KEY)
+    let sim_clock = ClockCap.from_sim_chaos(chaos_handle)
+
+    with (clock: sim_clock) {
+        assert(active_clock().is_sim())
+
+        // Verify helper produces exact now == 0
+        set_sim_next_mono_ns(chaos_handle, 0)
+        assert_eq(now_mono_ns(), 0)
+
+        // now == 0 with zero duration must clamp to 1 (never 0 / Deadline.none())
+        set_sim_next_mono_ns(chaos_handle, 0)
+        let d_zero = Deadline.after(Duration.zero())
+        assert_eq(d_zero.as_ns(), 1)
+
+        // now == 0 with negative duration must clamp to 1
+        set_sim_next_mono_ns(chaos_handle, 0)
+        let d_neg = Deadline.after(Duration.from_ns(-10))
+        assert_eq(d_neg.as_ns(), 1)
+
+        // now == 0 with positive duration preserves exact positive tick
+        set_sim_next_mono_ns(chaos_handle, 0)
+        let d_pos = Deadline.after(Duration.from_ns(250))
+        assert_eq(d_pos.as_ns(), 250)
+
+        // now < 0 with zero / negative / small positive durations must clamp to 1
+        set_sim_next_mono_ns(chaos_handle, -1000)
+        assert_eq(Deadline.after(Duration.zero()).as_ns(), 1)
+
+        set_sim_next_mono_ns(chaos_handle, -1000)
+        assert_eq(Deadline.after(Duration.from_ns(-10)).as_ns(), 1)
+
+        set_sim_next_mono_ns(chaos_handle, -1000)
+        assert_eq(Deadline.after(Duration.from_ns(500)).as_ns(), 1)
+
+        // now == -1000 + 1500 = 500 > 0
+        set_sim_next_mono_ns(chaos_handle, -1000)
+        assert_eq(Deadline.after(Duration.from_ns(1500)).as_ns(), 500)
+
+        // Deadline.none() remains unbounded under virtual clock
+        assert_eq(Deadline.none().as_ns(), 0)
+        assert(!Deadline.none().expired())
+    }
+}

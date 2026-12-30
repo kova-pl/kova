@@ -228,60 +228,77 @@ fn discover_fnmatch_impl(pat: String, pi: i64, text: String, ti: i64) -> bool {
     let tn = str_len(text)
     let mut p = pi
     let mut t = ti
-    while p < pn {
-        let ch = str_at(pat, p)
-        if ch == 42 {
-            while p < pn && str_at(pat, p) == 42 { p += 1 }
-            if p == pn { return true }
-            let mut k = t
-            while k <= tn {
-                if discover_fnmatch_impl(pat, p, text, k) { return true }
-                k += 1
+    let mut star_p: i64 = -1
+    let mut star_t: i64 = 0
+    while t < tn {
+        if p < pn {
+            let ch = str_at(pat, p)
+            if ch == 42 {
+                while p < pn && str_at(pat, p) == 42 { p += 1 }
+                star_p = p
+                star_t = t
+                continue
             }
-            return false
-        }
-        if t >= tn { return false }
-        if ch == 63 {
-            p += 1
-            t += 1
-            continue
-        }
-        if ch == 91 {
-            let mut close = p + 1
-            let mut negate = false
-            if close < pn && (str_at(pat, close) == 33 || str_at(pat, close) == 94) {
-                negate = true
-                close += 1
+            if ch == 63 {
+                p += 1
+                t += 1
+                continue
             }
-            if close < pn && str_at(pat, close) == 93 { close += 1 }
-            while close < pn && str_at(pat, close) != 93 { close += 1 }
-            if close < pn {
-                let tc = str_at(text, t)
-                let mut matched = false
-                let mut idx = if negate { p + 2 } else { p + 1 }
-                while idx < close {
-                    if idx + 2 < close && str_at(pat, idx + 1) == 45 {
-                        let lo = str_at(pat, idx)
-                        let hi = str_at(pat, idx + 2)
-                        if tc >= lo && tc <= hi { matched = true }
-                        idx += 3
-                    } else {
-                        if tc == str_at(pat, idx) { matched = true }
-                        idx += 1
-                    }
+            if ch == 91 {
+                let mut close = p + 1
+                let mut negate = false
+                if close < pn && (str_at(pat, close) == 33 || str_at(pat, close) == 94) {
+                    negate = true
+                    close += 1
                 }
-                if negate { matched = !matched }
-                if !matched { return false }
-                p = close + 1
+                if close < pn && str_at(pat, close) == 93 { close += 1 }
+                while close < pn && str_at(pat, close) != 93 { close += 1 }
+                if close < pn {
+                    let tc = str_at(text, t)
+                    let mut matched = false
+                    let mut idx = if negate { p + 2 } else { p + 1 }
+                    while idx < close {
+                        if idx + 2 < close && str_at(pat, idx + 1) == 45 {
+                            let lo = str_at(pat, idx)
+                            let hi = str_at(pat, idx + 2)
+                            if tc >= lo && tc <= hi { matched = true }
+                            idx += 3
+                        } else {
+                            if tc == str_at(pat, idx) { matched = true }
+                            idx += 1
+                        }
+                    }
+                    if negate { matched = !matched }
+                    if matched {
+                        p = close + 1
+                        t += 1
+                        continue
+                    }
+                    if star_p >= 0 {
+                        star_t += 1
+                        t = star_t
+                        p = star_p
+                        continue
+                    }
+                    return false
+                }
+            }
+            if ch == str_at(text, t) {
+                p += 1
                 t += 1
                 continue
             }
         }
-        if ch != str_at(text, t) { return false }
-        p += 1
-        t += 1
+        if star_p >= 0 {
+            star_t += 1
+            t = star_t
+            p = star_p
+            continue
+        }
+        return false
     }
-    return t == tn
+    while p < pn && str_at(pat, p) == 42 { p += 1 }
+    return p == pn
 }
 
 fn discover_fnmatch(value: String, pattern: String) -> bool {
@@ -453,10 +470,14 @@ fn discover_shard(suites: []String, shard_index: i64, shard_total: i64) -> Vec[S
     let mut i: i64 = shard_index - 1
     while i < suites.len() {
         out.push(suites[i])
+        if suites.len() - i <= shard_total { break }
         i += shard_total
     }
     return move out
 }
+
+// Maximum millisecond timeout convertible to i64 nanoseconds via Duration.from_ms (i64::MAX / 1_000_000).
+const DISCOVER_MAX_TIMEOUT_MS: i64 = 9223372036854
 
 fn discover_parse_positive_timeout_ms(value: String) -> Option[(i64, String)] {
     let s = trim(value)
@@ -487,8 +508,9 @@ fn discover_parse_positive_timeout_ms(value: String) -> Option[(i64, String)] {
             fi += 1
         }
     }
+    if secs < 0 || secs > (9223372036854775807 - ms) / 1000 { return None }
     let total_ms = secs * 1000 + ms
-    if total_ms <= 0 { return None }
+    if total_ms <= 0 || total_ms > DISCOVER_MAX_TIMEOUT_MS { return None }
     return Some((total_ms, s))
 }
 
@@ -499,6 +521,7 @@ fn discover_parse_shard(value: String) -> Option[(i64, i64)] {
     let right = str_slice(value, slash + 1, str_len(value))
     let Some(idx_u) = driver_unsigned(left) else { return None }
     let Some(tot_u) = driver_unsigned(right) else { return None }
+    if idx_u > 9223372036854775807 || tot_u > 9223372036854775807 { return None }
     let idx = builtin.lossy_to[i64](idx_u)
     let tot = builtin.lossy_to[i64](tot_u)
     if idx < 1 || tot < 1 || idx > tot { return None }
@@ -558,7 +581,7 @@ fn discover_parse_options(argv: []String) -> Result[DiscoverOptions, String] {
             else if name == "--filter" { opts.filter_glob = value }
             else if name == "--parallel" {
                 let Some(n) = driver_unsigned(value) else { return Err("argument --parallel: must be a positive integer") }
-                if n < 1 { return Err("argument --parallel: must be at least 1") }
+                if n < 1 || n > 9223372036854775807 { return Err("argument --parallel: must be a positive integer") }
                 opts.parallel = builtin.lossy_to[i64](n)
             } else if name == "--timeout" {
                 let Some((ms, txt)) = discover_parse_positive_timeout_ms(value) else {
@@ -734,7 +757,8 @@ fn discover_exec_one(root: String, compiler: String, rel: String, source_arg: St
     }
     cmd = cmd.cwd(root).env("KOVA", compiler)
     if timeout_ms > 0 {
-        cmd = cmd.timeout(Duration.from_ms(timeout_ms))
+        let bounded_ms = if timeout_ms > DISCOVER_MAX_TIMEOUT_MS { DISCOVER_MAX_TIMEOUT_MS } else { timeout_ms }
+        cmd = cmd.timeout(Duration.from_ms(bounded_ms))
     }
     let out = cmd.output() catch err {
         let elapsed = (unsafe { keel_monotonic_now_ns() } - started) / 1000000

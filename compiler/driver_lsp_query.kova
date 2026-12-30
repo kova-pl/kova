@@ -556,25 +556,62 @@ impl LspQueryEngine {
         return st
     }
 
+    fn try_load_disk_candidate(self, cand: String, norm_from: String) -> Result[Option[u32], String] {
+        if !lspq_disk_file_exists(cand) { return Ok(None) }
+        let mut norm_cand = lsp_normalized(cand)
+        if str_eq(norm_cand, "") {
+            norm_cand = scan_normalize_path(cand)
+        }
+        if !str_eq(norm_from, "") && str_eq(norm_cand, norm_from) {
+            return Ok(None)
+        }
+        if let Some(existing_fid) = self.db.file_by_path.get(norm_cand) {
+            let eidx = qdb_i64(existing_fid)
+            if eidx >= 0 && eidx < self.file_metas.len() {
+                let em = self.file_metas.index_get(eidx)
+                if em.is_open || em.active {
+                    return Ok(Some(existing_fid))
+                }
+            }
+        }
+        let text = unsafe { keel_read_file(cand) }
+        // Preserve F5: propagate try_register_file error instead of infallible sentinel 0xffffffff.
+        let fid = self.db.try_register_file(norm_cand, text, 0, -1)?
+        self.ensure_slot_capacity(fid, norm_cand, "", 0, false)
+        let _hc = self.refresh_file_header(fid, norm_cand, text)
+        return Ok(Some(fid))
+    }
+
     fn try_load_disk_import(self, from_path: String, imp_name: String) -> Result[Option[u32], String] {
         let dir = host_path_dirname(from_path)
-        let rel = lspq_dotted_to_relpath(imp_name)
-        let leaf = lspq_last_segment(imp_name)
-        let c0 = host_path_join(dir, rel + ".kova")
-        let c1 = host_path_join(dir, leaf + ".kova")
-        let c2 = host_path_join(host_path_join(dir, rel), leaf + ".kova")
-        let candidates: [3]String = [c0, c1, c2]
-        let mut i: i64 = 0
-        while i < 3 {
-            let cand = candidates[i]
-            if lspq_disk_file_exists(cand) {
-                let text = unsafe { keel_read_file(cand) }
-                let fid = self.db.try_register_file(cand, text, 0, -1)?
-                self.ensure_slot_capacity(fid, cand, "", 0, false)
-                let _hc = self.refresh_file_header(fid, cand, text)
+        let mut norm_from = lsp_normalized(from_path)
+        if str_eq(norm_from, "") {
+            norm_from = scan_normalize_path(from_path)
+        }
+        // Pass 1: longest-prefix full relative paths (dir/<rel>.kova and dir/<rel>/<leaf>.kova).
+        let mut cur = imp_name
+        while !str_eq(cur, "") {
+            let rel = lspq_dotted_to_relpath(cur)
+            let leaf = lspq_last_segment(cur)
+            let c0 = host_path_join(dir, rel + ".kova")
+            if let Some(fid) = self.try_load_disk_candidate(c0, norm_from)? {
                 return Ok(Some(fid))
             }
-            i += 1
+            let c2 = host_path_join(host_path_join(dir, rel), leaf + ".kova")
+            if let Some(fid) = self.try_load_disk_candidate(c2, norm_from)? {
+                return Ok(Some(fid))
+            }
+            cur = lspq_strip_last_dot_segment(cur)
+        }
+        // Pass 2: bare leaf fallback (dir/<leaf>.kova) only if no full relative path matched.
+        cur = imp_name
+        while !str_eq(cur, "") {
+            let leaf = lspq_last_segment(cur)
+            let c1 = host_path_join(dir, leaf + ".kova")
+            if let Some(fid) = self.try_load_disk_candidate(c1, norm_from)? {
+                return Ok(Some(fid))
+            }
+            cur = lspq_strip_last_dot_segment(cur)
         }
         return Ok(None)
     }
@@ -1184,23 +1221,27 @@ pub fn lspq_resolve_import_pkg(imp: String, active_pkgs: DomainMap[String, u32],
         }
     }
     // Strip trailing `.symbol` segments (e.g. `acme.lib_00.compute` -> `acme.lib_00`)
-    let mut cur = imp
-    while true {
-        let n = byte_len(cur)
-        let mut last_dot: i64 = -1
-        let mut i: i64 = 0
-        while i < n {
-            if byte_at(cur, i) == 46 { last_dot = i }
-            i += 1
-        }
-        if last_dot <= 0 { break }
-        cur = byte_slice(cur, 0, last_dot)
+    let mut cur = lspq_strip_last_dot_segment(imp)
+    while !str_eq(cur, "") {
         if let Some(pid) = active_pkgs.get(cur) { return Some(pid) }
         if let Some(pname) = stem_to_pkg.get(cur) {
             if let Some(pid) = active_pkgs.get(pname) { return Some(pid) }
         }
+        cur = lspq_strip_last_dot_segment(cur)
     }
     return None
+}
+
+fn lspq_strip_last_dot_segment(name: String) -> String {
+    let n = byte_len(name)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(name, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot <= 0 { return "" }
+    return byte_slice(name, 0, last_dot)
 }
 
 pub fn lspq_is_ident_char(ch: i64) -> bool {

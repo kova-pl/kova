@@ -14,6 +14,48 @@ WINDOWS = os.name == "nt"
 KOVA = "kova.exe" if WINDOWS else "kova"
 
 
+
+def _split_windows_link_args(text: str) -> list[str]:
+    """Parse a space-separated Windows CRT command line (CommandLineToArgvW rules)."""
+    args = []
+    i = 0
+    n = len(text)
+    while i < n:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        buf = []
+        in_quotes = False
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                slashes = 0
+                while i < n and text[i] == "\\":
+                    slashes += 1
+                    i += 1
+                if i < n and text[i] == '"':
+                    buf.append("\\" * (slashes // 2))
+                    if slashes % 2 == 1:
+                        buf.append('"')
+                        i += 1
+                    else:
+                        in_quotes = not in_quotes
+                        i += 1
+                else:
+                    buf.append("\\" * slashes)
+            elif ch == '"':
+                in_quotes = not in_quotes
+                i += 1
+            elif ch in " \t\r\n" and not in_quotes:
+                break
+            else:
+                buf.append(ch)
+                i += 1
+        args.append("".join(buf))
+    return args
+
+
 class CliTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="kova-cli-")
@@ -76,7 +118,7 @@ class LinkArgsTest(CliTest):
                 plain = self.kova("print-link-args", compiler=compiler)
                 args = json.loads(self.kova("print-link-args", "--json", compiler=compiler))["args"]
                 self.assertTrue(any(name in arg for arg in args))
-                self.assertEqual(shlex.split(plain), args)
+                self.assertEqual(_split_windows_link_args(plain) if WINDOWS else shlex.split(plain), args)
 
     def test_export_only_object_links_in_c_host(self):
         obj = self.work / "exports.o"
