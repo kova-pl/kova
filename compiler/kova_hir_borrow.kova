@@ -674,7 +674,7 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
             }
         }
     }
-    bs_record_loans_for_holder_list(hir, bs, holder, sources, issued, HIR_NONE, false)
+    bs_record_loans_for_holder_list(hir, bs, holder, sources, issued, expr, false)
 }
 
 fn record_place_access(hir: TypedHir, bs: BorrowState, eid: ExprId, event: i64, writes: bool) -> bool {
@@ -806,6 +806,18 @@ fn check_loan_exclusivity(hir: TypedHir, bs: BorrowState, closures: bool, blocks
                 if a.event == loan.issued || a.event < 0 || a.event >= n || witness.index_get(a.event) < 0 { continue }
                 if !a.writes && p.mode != HIR_CAPTURE_MUT { continue }
                 if !loaned_places_overlap(hir, bs, captured, a.place, bs.closure_steps) { continue }
+                // A captured view can originate from a single field of the
+                // accessed owner. Merged origins cannot prove disjointness.
+                let access = events.index_get(a.event)
+                if access.owner_field > 0 && access.binding == hir_i64(a.place.root_id) &&
+                   access.binding != loan.owner {
+                    let src = holder_origin(bs, captured.root_id, a.place.root_id, loan.issued)
+                    if !src.merged && src.created > 0 {
+                        let origin = events.index_get(src.created)
+                        if origin.field_root == access.binding && origin.owner_field > 0 &&
+                           origin.owner_field != access.owner_field { continue }
+                    }
+                }
                 let mut name = hir.pool.sym_text(hir.locals.index_get(loan.owner).name_sym)
                 for si in 0..captured.step_len {
                     let step = bs.closure_steps.index_get(captured.step_start + si)
@@ -1158,7 +1170,6 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
     defer packed_blocks.destroy()
     defer packed_edges.destroy()
     let mut conflict = false
-    if bs.closure_loans.len() > 0 && check_loan_exclusivity(hir, bs, true, packed_blocks, packed_edges, bs.cfg_events, bs.closure_loans) { return }
     let mut origin = HIR_NONE
     if bs.cfg_loans.len() > 0 {
         let lt_res = check_live_loans(packed_blocks, packed_edges, bs.cfg_events, bs.cfg_loans)
@@ -1194,6 +1205,9 @@ fn validate_live_loans(hir: TypedHir, bs: BorrowState, span: AstSpan) -> void {
             }
         }
     }
+    // Prefer the precise view diagnostic (creation, invalidation and reuse)
+    // when a captured descriptor is invalidated through its backing owner.
+    if bs.closure_loans.len() > 0 && check_loan_exclusivity(hir, bs, true, packed_blocks, packed_edges, bs.cfg_events, bs.closure_loans) { return }
     if !conflict && bs.cfg_mut_loans.len() > 0 {
         if check_loan_exclusivity(hir, bs, false, packed_blocks, packed_edges, bs.cfg_events, bs.cfg_mut_loans) {
             conflict = true
