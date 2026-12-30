@@ -20,6 +20,15 @@ struct HeldDebt {
     ticket: DebtTicket,
 }
 
+impl HeldDebt {
+    fn discharge(mut self) -> bool {
+        return self.ledger.settle(mut self.ticket) || self.ledger.drain_retired(mut self.ticket)
+    }
+}
+
+/// Release explicitly (or defer release) before destroying the ledgers.
+/// Settlement can suspend on a mutex, so it cannot run in a collection's
+/// no-suspend element cleanup.
 @unique
 pub struct CombinedLease {
     held: Vec[HeldDebt],
@@ -80,17 +89,18 @@ impl CombinedLease {
         for i in 0..self.held.len() {
             if self.held.as_slice()[i].ticket.resource_id() == resource_id {
                 let Some(mut debt) = self.held.swap_remove(i) else { return false }
-                return debt.ledger.settle(mut debt.ticket) || debt.ledger.drain_retired(mut debt.ticket)
+                return debt.discharge()
             }
         }
         return false
     }
 
     pub fn release(move self) {
-        let mut lease = move self
-        while lease.held.len() > 0 {
-            let id = lease.held.as_slice()[0].ticket.resource_id()
-            let settled = lease.settle(id)
+        let CombinedLease { held: move entries } = move self
+        let mut held = move entries
+        while held.len() > 0 {
+            let Some(mut debt) = held.pop() else { assert(false); return }
+            let settled = debt.discharge()
             assert(settled)
         }
     }
