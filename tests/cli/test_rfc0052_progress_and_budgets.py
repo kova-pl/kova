@@ -4,7 +4,7 @@ Verifies:
 1. Static `@no_suspend` rejection of `TaskMgr.drain_until()` (ensuring the
    `pir_coro_frame.kova` fix for `keel_vthread_join_cleanup` preserves
    `rt_suspend_contracts.kova` suspend effect checking).
-2. Stackless & stackful parity of `TaskMgr.drain_until()` (`Pending`, `Drained`,
+2. Stackless behavior of `TaskMgr.drain_until()` (`Pending`, `Drained`,
    `Canceled`, `Failed(code)`, `Invalid`) so timeout is NEVER inverted into `Drained`.
 3. Full `TaskMgr.drain_until()` / `destroy_checked()` contract passes under `--sanitize=mem`.
 4. All 3 RFC 0052 conformance suites (`kov1902_cleanup_progress.kova`,
@@ -95,7 +95,7 @@ fn main() -> void {
             self.assertIn("illegal_drain", combined, f"expected illegal_drain in E0971:\n{combined}")
             self.assertIn("drain_until", combined, f"expected call chain reaching drain_until:\n{combined}")
 
-    def test_drain_until_stackless_and_stackful_parity(self) -> None:
+    def test_drain_until_stackless_and_reject_removed_mode(self) -> None:
         source = """package rfc0052.drain_parity
 
 import rt.atomic.{atomic_load_i64, atomic_store_i64}
@@ -211,15 +211,14 @@ fn main() -> void {
         with tempfile.TemporaryDirectory(prefix="kov1902-parity-") as td:
             src = Path(td) / "drain_parity.kova"
             src.write_text(source, encoding="utf-8", newline="\n")
-            for mode in ("stackless", "stackful"):
-                res = self.run_kova("run", str(src), f"--coro-mode={mode}", "--opt=2")
-                self.assertEqual(
-                    res.returncode,
-                    0,
-                    f"mode={mode} failed (rc={res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
-                )
-                self.assertIn("DRAIN_PARITY_OK", res.stdout)
-                self.assertNotIn("carrier stalled", res.stderr, f"mode={mode} stalled carrier:\n{res.stderr}")
+            res = self.run_kova("run", str(src), "--coro-mode=stackless", "--opt=2")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("DRAIN_PARITY_OK", res.stdout)
+            self.assertNotIn("carrier stalled", res.stderr)
+
+            removed = self.run_kova("run", str(src), "--coro-mode=stackful", "--opt=2")
+            self.assertEqual(removed.returncode, 2, removed.stdout + removed.stderr)
+            self.assertIn("only stackless virtual threads are supported", removed.stderr)
 
     def test_drain_until_full_contract_sanitize_mem(self) -> None:
         source = """package rfc0052.drain_full_contract
