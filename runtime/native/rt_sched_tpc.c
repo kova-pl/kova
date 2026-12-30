@@ -453,7 +453,9 @@ void* kova_tpc_lock_watch_owner(int64_t fd, void* except) {
     }
 }
 
-struct kova_tpc_scope {
+typedef struct scope_state scope_state_t;
+
+struct scope_state {
     keel_os_mutex_t gate;
     keel_os_cond_t changed;
     int64_t scope;
@@ -473,13 +475,116 @@ struct kova_tpc_scope {
     uint32_t owner_shard_id;
 };
 
+#define TPC_SCOPE_SLOT_COUNT 1024u
+
 typedef struct {
-    kova_tpc_scope_t* scope;
+    scope_state_t* scope;
+    uint64_t key;
+    _Atomic uint32_t refs;
+} scope_slot_t;
+
+static scope_slot_t scope_slots[TPC_SCOPE_SLOT_COUNT];
+static atomic_flag scope_table_gate = ATOMIC_FLAG_INIT;
+static uint32_t scope_next_generation = 1;
+
+static void scope_table_lock(void) {
+    unsigned spins = 0;
+    while (atomic_flag_test_and_set_explicit(&scope_table_gate, memory_order_acquire)) {
+        if (spins++ < 64) keel_wait_spin_pause();
+        else {
+            keel_wait_spin_yield();
+            spins = 0;
+        }
+    }
+}
+
+static void scope_table_unlock(void) {
+    atomic_flag_clear_explicit(&scope_table_gate, memory_order_release);
+}
+
+static scope_state_t* scope_acquire(kova_tpc_scope_t handle, uint32_t* slot_out) {
+    uint32_t slot = (uint32_t)handle;
+    if (!handle || slot >= TPC_SCOPE_SLOT_COUNT) return NULL;
+    scope_table_lock();
+    scope_slot_t* entry = &scope_slots[slot];
+    scope_state_t* scope = entry->key == handle ? entry->scope : NULL;
+    if (scope) {
+        atomic_fetch_add_explicit(&entry->refs, 1, memory_order_relaxed);
+        if (slot_out) *slot_out = slot;
+    }
+    scope_table_unlock();
+    return scope;
+}
+
+static bool scope_start_destroy(kova_tpc_scope_t handle, uint32_t* slot_out,
+                                scope_state_t** scope_out) {
+    uint32_t slot = (uint32_t)handle;
+    if (!handle || slot >= TPC_SCOPE_SLOT_COUNT) return false;
+    scope_table_lock();
+    scope_slot_t* entry = &scope_slots[slot];
+    scope_state_t* scope = entry->key == handle ? entry->scope : NULL;
+    if (scope) {
+        entry->key = 0;
+        atomic_fetch_add_explicit(&entry->refs, 1, memory_order_relaxed);
+        *slot_out = slot;
+        *scope_out = scope;
+    }
+    scope_table_unlock();
+    return scope != NULL;
+}
+
+static kova_tpc_scope_t scope_publish(scope_state_t* scope) {
+    uint32_t slot = TPC_SCOPE_SLOT_COUNT;
+    uint64_t handle = 0;
+    scope_table_lock();
+    for (uint32_t i = 0; i < TPC_SCOPE_SLOT_COUNT; ++i) {
+        if (!scope_slots[i].scope) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < TPC_SCOPE_SLOT_COUNT) {
+        if (!scope_next_generation) scope_next_generation = 1;
+        uint32_t generation = scope_next_generation++;
+        handle = ((uint64_t)generation << 32) | slot;
+        atomic_store_explicit(&scope_slots[slot].refs, 0, memory_order_relaxed);
+        scope_slots[slot].scope = scope;
+        scope_slots[slot].key = handle;
+    }
+    scope_table_unlock();
+    return handle;
+}
+
+static void scope_retain(uint32_t slot) {
+    atomic_fetch_add_explicit(&scope_slots[slot].refs, 1, memory_order_relaxed);
+}
+
+static void scope_release(uint32_t slot) {
+    atomic_fetch_sub_explicit(&scope_slots[slot].refs, 1, memory_order_acq_rel);
+}
+
+static void scope_wait_refs_drained(uint32_t slot) {
+    while (atomic_load_explicit(&scope_slots[slot].refs, memory_order_acquire) != 1) {
+        keel_wait_spin_yield();
+    }
+}
+
+static void scope_unpublish(uint32_t slot) {
+    scope_table_lock();
+    scope_slots[slot].scope = NULL;
+    scope_slots[slot].key = 0;
+    atomic_store_explicit(&scope_slots[slot].refs, 0, memory_order_relaxed);
+    scope_table_unlock();
+}
+
+typedef struct {
+    scope_state_t* scope;
+    uint32_t slot;
     kova_tpc_scope_task_fn run;
     void* arg;
 } scope_child_t;
 
-static void scope_release_child(kova_tpc_scope_t* scope, bool completed) {
+static void scope_release_child(scope_state_t* scope, bool completed) {
     keel_os_mutex_lock(&scope->gate);
     if (scope->active) --scope->active;
     if (scope->registrations) --scope->registrations;
@@ -490,12 +595,14 @@ static void scope_release_child(kova_tpc_scope_t* scope, bool completed) {
 
 static int scope_child_entry(keel_cancel_state_t* cancel, void* arg, int64_t* result) {
     scope_child_t* child = arg;
-    kova_tpc_scope_t* scope = child->scope;
+    scope_state_t* scope = child->scope;
+    uint32_t slot = child->slot;
     kova_tpc_scope_task_fn run = child->run;
     void* run_arg = child->arg;
     free(child);
     int status = run(cancel, run_arg, result);
     scope_release_child(scope, true);
+    scope_release(slot);
     return status;
 }
 
@@ -503,31 +610,31 @@ static bool scope_current_owner(void) {
     return current && current->group && current->manager;
 }
 
-static bool scope_caller_is_owner(const kova_tpc_scope_t* scope) {
+static bool scope_caller_is_owner(const scope_state_t* scope) {
     return scope->owner_group && current && current->group == scope->owner_group &&
            current == scope->owner_shard && current->id == scope->owner_shard_index &&
            (uint32_t)kova_tpc_current_id() == scope->owner_shard_id;
 }
 
-static void scope_wait_drained_locked(kova_tpc_scope_t* scope, bool wait_registrations) {
+static void scope_wait_drained_locked(scope_state_t* scope, bool wait_registrations) {
     while (atomic_load(&scope->inflight_spawns) != 0 ||
            (wait_registrations && scope->registrations != 0)) {
         keel_os_cond_wait(&scope->changed, &scope->gate, 0);
     }
 }
 
-kova_tpc_scope_t* kova_tpc_scope_create(uint32_t capacity, int64_t deadline_ns) {
-    if (!scope_current_owner() || !capacity || deadline_ns < 0) return NULL;
-    kova_tpc_scope_t* scope = calloc(1, sizeof(*scope));
-    if (!scope) return NULL;
+kova_tpc_scope_t kova_tpc_scope_create(uint32_t capacity, int64_t deadline_ns) {
+    if (!scope_current_owner() || !capacity || deadline_ns < 0) return 0;
+    scope_state_t* scope = calloc(1, sizeof(*scope));
+    if (!scope) return 0;
     if (!keel_os_mutex_init(&scope->gate)) {
         free(scope);
-        return NULL;
+        return 0;
     }
     if (!keel_os_cond_init(&scope->changed)) {
         keel_os_mutex_destroy(&scope->gate);
         free(scope);
-        return NULL;
+        return 0;
     }
     atomic_init(&scope->admission_sealed, false);
     atomic_init(&scope->inflight_spawns, 0);
@@ -541,18 +648,33 @@ kova_tpc_scope_t* kova_tpc_scope_create(uint32_t capacity, int64_t deadline_ns) 
         keel_os_cond_destroy(&scope->changed);
         keel_os_mutex_destroy(&scope->gate);
         free(scope);
-        return NULL;
+        return 0;
     }
-    return scope;
+    kova_tpc_scope_t handle = scope_publish(scope);
+    if (!handle) {
+        keel_vthread_scope_destroy(scope->scope);
+        keel_os_cond_destroy(&scope->changed);
+        keel_os_mutex_destroy(&scope->gate);
+        free(scope);
+    }
+    return handle;
 }
 
-uint32_t kova_tpc_scope_capacity(const kova_tpc_scope_t* scope) {
-    return scope ? scope->capacity : 0;
+uint32_t kova_tpc_scope_capacity(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
+    if (!scope) return 0;
+    uint32_t capacity = scope->capacity;
+    scope_release(slot);
+    return capacity;
 }
 
-int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run,
+int32_t kova_tpc_scope_spawn(kova_tpc_scope_t handle, kova_tpc_scope_task_fn run,
                              void* arg) {
-    if (!scope || !run) return KEEL_SPAWN_SHUTTING_DOWN;
+    if (!run) return KEEL_SPAWN_SHUTTING_DOWN;
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
+    if (!scope) return KEEL_SPAWN_SHUTTING_DOWN;
     atomic_fetch_add(&scope->inflight_spawns, 1);
 
     if (atomic_load(&scope->admission_sealed)) {
@@ -561,6 +683,7 @@ int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run
         atomic_fetch_sub(&scope->inflight_spawns, 1);
         keel_os_cond_broadcast(&scope->changed);
         keel_os_mutex_unlock(&scope->gate);
+        scope_release(slot);
         return KEEL_SPAWN_SHUTTING_DOWN;
     }
     if (!scope_caller_is_owner(scope)) {
@@ -569,6 +692,7 @@ int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run
         atomic_fetch_sub(&scope->inflight_spawns, 1);
         keel_os_cond_broadcast(&scope->changed);
         keel_os_mutex_unlock(&scope->gate);
+        scope_release(slot);
         return KOVA_TPC_SCOPE_WRONG_SHARD;
     }
 
@@ -578,6 +702,7 @@ int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run
         atomic_fetch_sub(&scope->inflight_spawns, 1);
         keel_os_cond_broadcast(&scope->changed);
         keel_os_mutex_unlock(&scope->gate);
+        scope_release(slot);
         return KEEL_SPAWN_SHUTTING_DOWN;
     }
     if (scope->active >= scope->capacity) {
@@ -585,6 +710,7 @@ int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run
         atomic_fetch_sub(&scope->inflight_spawns, 1);
         keel_os_cond_broadcast(&scope->changed);
         keel_os_mutex_unlock(&scope->gate);
+        scope_release(slot);
         return KEEL_SPAWN_OVERLOADED;
     }
     ++scope->active;
@@ -599,13 +725,16 @@ int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run
         atomic_fetch_sub(&scope->inflight_spawns, 1);
         keel_os_cond_broadcast(&scope->changed);
         keel_os_mutex_unlock(&scope->gate);
+        scope_release(slot);
         return KEEL_SPAWN_OVERLOADED;
     }
-    *child = (scope_child_t){scope, run, arg};
+    *child = (scope_child_t){scope, slot, run, arg};
+    scope_retain(slot);
     keel_vscope_t* vscope = (keel_vscope_t*)(uintptr_t)scope->scope;
     int32_t status = (int32_t)keel_vscope_spawn(vscope, scope_child_entry, child);
     if (status != KEEL_SPAWN_OK) {
         free(child);
+        scope_release(slot);
         keel_os_mutex_lock(&scope->gate);
         if (scope->active) --scope->active;
         if (scope->registrations) --scope->registrations;
@@ -613,6 +742,7 @@ int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run
         atomic_fetch_sub(&scope->inflight_spawns, 1);
         keel_os_cond_broadcast(&scope->changed);
         keel_os_mutex_unlock(&scope->gate);
+        scope_release(slot);
         return status;
     }
     keel_os_mutex_lock(&scope->gate);
@@ -620,23 +750,27 @@ int32_t kova_tpc_scope_spawn(kova_tpc_scope_t* scope, kova_tpc_scope_task_fn run
     atomic_fetch_sub(&scope->inflight_spawns, 1);
     keel_os_cond_broadcast(&scope->changed);
     keel_os_mutex_unlock(&scope->gate);
+    scope_release(slot);
     return KEEL_SPAWN_OK;
 }
 
-bool kova_tpc_scope_close(kova_tpc_scope_t* scope) {
+bool kova_tpc_scope_close(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
     if (!scope) return false;
     atomic_store(&scope->admission_sealed, true);
     keel_os_mutex_lock(&scope->gate);
     scope->closed = true;
-    int64_t handle = scope->scope;
+    int64_t vscope = scope->scope;
     bool drained = atomic_load(&scope->inflight_spawns) == 0 && scope->registrations == 0;
     keel_os_cond_broadcast(&scope->changed);
     keel_os_mutex_unlock(&scope->gate);
-    return handle && drained && keel_vthread_scope_poll(handle);
+    bool result = vscope && drained && keel_vthread_scope_poll(vscope);
+    scope_release(slot);
+    return result;
 }
 
-void kova_tpc_scope_cancel(kova_tpc_scope_t* scope) {
-    if (!scope) return;
+static void scope_state_cancel(scope_state_t* scope) {
     atomic_store(&scope->admission_sealed, true);
     keel_os_mutex_lock(&scope->gate);
     scope->canceled = true;
@@ -646,8 +780,15 @@ void kova_tpc_scope_cancel(kova_tpc_scope_t* scope) {
     if (handle) keel_vthread_scope_cancel(handle);
 }
 
-int32_t kova_tpc_scope_join(kova_tpc_scope_t* scope) {
-    if (!scope) return -1;
+void kova_tpc_scope_cancel(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
+    if (!scope) return;
+    scope_state_cancel(scope);
+    scope_release(slot);
+}
+
+static int32_t scope_state_join(scope_state_t* scope) {
     atomic_store(&scope->admission_sealed, true);
     keel_os_mutex_lock(&scope->gate);
     scope->closed = true;
@@ -663,70 +804,101 @@ int32_t kova_tpc_scope_join(kova_tpc_scope_t* scope) {
     return status;
 }
 
-int32_t kova_tpc_scope_destroy(kova_tpc_scope_t* scope) {
-    if (!scope) return 0;
-    atomic_store(&scope->admission_sealed, true);
-    kova_tpc_scope_cancel(scope);
-    int32_t status = kova_tpc_scope_join(scope);
+int32_t kova_tpc_scope_join(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
+    if (!scope) return -1;
+    int32_t status = scope_state_join(scope);
+    scope_release(slot);
+    return status;
+}
+
+int32_t kova_tpc_scope_destroy(kova_tpc_scope_t handle) {
+    if (!handle) return 0;
+    uint32_t slot = 0;
+    scope_state_t* scope = NULL;
+    if (!scope_start_destroy(handle, &slot, &scope)) return -1;
+    scope_state_cancel(scope);
+    int32_t status = scope_state_join(scope);
     keel_os_mutex_lock(&scope->gate);
     scope_wait_drained_locked(scope, true);
     uint32_t remaining = scope->registrations;
-    int64_t handle = scope->scope;
+    int64_t vscope = scope->scope;
     scope->scope = 0;
     keel_os_cond_broadcast(&scope->changed);
     keel_os_mutex_unlock(&scope->gate);
-    if (handle) keel_vthread_scope_destroy(handle);
+    scope_wait_refs_drained(slot);
+    if (vscope) keel_vthread_scope_destroy(vscope);
     keel_os_cond_destroy(&scope->changed);
     keel_os_mutex_destroy(&scope->gate);
     free(scope);
+    scope_unpublish(slot);
     if (remaining) return -1;
     return status == -1 ? 0 : status;
 }
 
-uint32_t kova_tpc_scope_active(const kova_tpc_scope_t* scope) {
+uint32_t kova_tpc_scope_active(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
     if (!scope) return 0;
-    keel_os_mutex_lock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_lock(&scope->gate);
     uint32_t active = scope->active;
-    keel_os_mutex_unlock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_unlock(&scope->gate);
+    scope_release(slot);
     return active;
 }
 
-uint32_t kova_tpc_scope_registrations(const kova_tpc_scope_t* scope) {
+uint32_t kova_tpc_scope_registrations(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
     if (!scope) return 0;
-    keel_os_mutex_lock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_lock(&scope->gate);
     uint32_t registrations = scope->registrations;
-    keel_os_mutex_unlock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_unlock(&scope->gate);
+    scope_release(slot);
     return registrations;
 }
 
-uint64_t kova_tpc_scope_admitted(const kova_tpc_scope_t* scope) {
+uint64_t kova_tpc_scope_admitted(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
     if (!scope) return 0;
-    keel_os_mutex_lock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_lock(&scope->gate);
     uint64_t admitted = scope->admitted;
-    keel_os_mutex_unlock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_unlock(&scope->gate);
+    scope_release(slot);
     return admitted;
 }
 
-uint64_t kova_tpc_scope_rejected(const kova_tpc_scope_t* scope) {
+uint64_t kova_tpc_scope_rejected(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
     if (!scope) return 0;
-    keel_os_mutex_lock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_lock(&scope->gate);
     uint64_t rejected = scope->rejected;
-    keel_os_mutex_unlock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_unlock(&scope->gate);
+    scope_release(slot);
     return rejected;
 }
 
-uint64_t kova_tpc_scope_completed(const kova_tpc_scope_t* scope) {
+uint64_t kova_tpc_scope_completed(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
     if (!scope) return 0;
-    keel_os_mutex_lock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_lock(&scope->gate);
     uint64_t completed = scope->completed;
-    keel_os_mutex_unlock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_unlock(&scope->gate);
+    scope_release(slot);
     return completed;
 }
 
-bool kova_tpc_scope_is_closed(const kova_tpc_scope_t* scope) {
+bool kova_tpc_scope_is_closed(kova_tpc_scope_t handle) {
+    uint32_t slot = 0;
+    scope_state_t* scope = scope_acquire(handle, &slot);
     if (!scope) return true;
-    keel_os_mutex_lock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_lock(&scope->gate);
     bool closed = scope->closed;
-    keel_os_mutex_unlock((keel_os_mutex_t*)&scope->gate);
+    keel_os_mutex_unlock(&scope->gate);
+    scope_release(slot);
     return closed;
 }
