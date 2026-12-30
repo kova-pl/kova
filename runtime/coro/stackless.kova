@@ -428,12 +428,16 @@ fn sl_pin_current() {
     }
 }
 
-fn sl_dequeued(sched: usize, task: usize) {
-    sl_claim(task)
+fn sl_dequeued_claimed(sched: usize, task: usize, destroying: bool) {
     let _ = atomic_fetch_sub_usize(sched + S_READY_COUNT, 1)
-    if atomic_load_u8(task + T_DESTROYING, .Acquire) != 0 {
+    if destroying {
         let _ = atomic_fetch_sub_usize(sched + S_CLEANUP_COUNT, 1)
     }
+}
+
+fn sl_dequeued(sched: usize, task: usize) {
+    sl_claim(task)
+    sl_dequeued_claimed(sched, task, atomic_load_u8(task + T_DESTROYING, .Acquire) != 0)
 }
 
 // Only owner-driven schedulers use the local FIFO.
@@ -599,7 +603,37 @@ fn sl_reclaim_locked(sched: usize, task: usize) {
     }
 }
 
+fn sl_complete_pool(sched: usize, task: usize) {
+    atomic_store_u32(task + T_STATE, COMPLETED, .Release)
+    unsafe {
+        sl_ffi_kova_sl_wait_drain(task)
+        keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
+    }
+    sl_finish_permit(task)
+    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, 1, .AcqRel)
+    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
+    let _ = atomic_fetch_add_usize(sched + S_COMPLETED, 1)
+    let linked = atomic_load_u8(task + T_WAIT_LINKED, .Acquire) != 0
+    if linked || sl_shutdown(sched) {
+        sl_lock(sched)
+        if linked { sl_detach_parked_locked(sched, task) }
+        sl_retire_locked(sched)
+        sl_signal(sched)
+        sl_unlock(sched)
+    } else {
+        sl_retire_active(sched)
+    }
+    unsafe { sl_ffi_kova_sl_task_free(task) }
+}
+
 fn sl_complete(sched: usize, task: usize) {
+    let pool = sl_read[usize](sched, S_POOL)
+    let slots = sl_read[i64](sched, S_ADMISSION)
+    if !METERED && pool != 0 && slots == 0 && !sl_read[bool](sched, S_LOCAL) &&
+        atomic_load_u8(task + T_WAIT_ARMED, .Acquire) == 0 {
+        sl_complete_pool(sched, task)
+        return
+    }
     sl_lock(sched)
     atomic_store_u32(task + T_STATE, COMPLETED, .Release)
     let armed = atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0
@@ -983,8 +1017,17 @@ fn sl_tick(sched: usize, now: u64) -> u64 {
     return next
 }
 
-fn sl_dispatch(task: usize) {
-    let sched = sl_read[usize](task, T_SCHED)
+fn sl_dispatch_destroy_claimed(sched: usize, task: usize) {
+    sl_lock(sched)
+    atomic_store_u8(task + T_DESTROYING, 1, .Release)
+    sl_detach_parked_locked(sched, task)
+    let armed = atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0
+    atomic_store_u8(task + T_WAIT_ARMED, 0, .Release)
+    sl_unlock(sched)
+    sl_destroy_idle(sched, task, armed)
+}
+
+fn sl_dispatch_locked(sched: usize, task: usize) {
     sl_lock(sched)
     let pin = sl_read[usize](task, T_PIN)
     if pin != 0 && !owner_decision(pin, unsafe { kova_ws_owner() }) { unsafe { abort() } }
@@ -1000,6 +1043,24 @@ fn sl_dispatch(task: usize) {
     }
     sl_unlock(sched)
     sl_run(task)
+}
+
+fn sl_dispatch(task: usize) {
+    let sched = sl_read[usize](task, T_SCHED)
+    if !sl_read[bool](sched, S_LOCAL) && !sl_shutdown(sched) &&
+        atomic_cmpxchg_u32_raw(task + T_STATE, SCHEDULED, RUNNING, 0) {
+        let pin = sl_read[usize](task, T_PIN)
+        if pin != 0 && !owner_decision(pin, unsafe { kova_ws_owner() }) { unsafe { abort() } }
+        let destroying = atomic_load_u8(task + T_DESTROYING, .Acquire) != 0
+        sl_dequeued_claimed(sched, task, destroying)
+        if destroying {
+            sl_dispatch_destroy_claimed(sched, task)
+            return
+        }
+        sl_run(task)
+        return
+    }
+    sl_dispatch_locked(sched, task)
 }
 
 // A pending cancel retains the entire frame chain. The native trampoline
