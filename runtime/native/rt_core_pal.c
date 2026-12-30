@@ -162,7 +162,82 @@ _Static_assert(sizeof(keel_test_domain_t) == 3168 && offsetof(keel_test_domain_t
                "test domain ABI used by runtime/core/test_domain.kova");
 /* Non-domain capture remains carrier-local. Domain capture uses a shared slot
  * so a chunk acquired on one carrier can be released on another carrier. */
-static _Thread_local kova_track_storage_t kova_track_state;
+static _Thread_local kova_track_storage_t* kova_track_state_ptr;
+
+#ifndef _WIN32
+static pthread_once_t kova_track_tls_once = PTHREAD_ONCE_INIT;
+static pthread_key_t kova_track_tls_key;
+static void kova_track_tls_destroy(void* value);
+static void kova_track_tls_init(void);
+#endif
+
+void kova_core_track_thread_teardown(void) {
+    kova_track_storage_t* storage = kova_track_state_ptr;
+    if (storage == NULL) return;
+#ifndef _WIN32
+    if (pthread_once(&kova_track_tls_once, kova_track_tls_init) != 0) abort();
+    if (pthread_getspecific(kova_track_tls_key) == storage &&
+        pthread_setspecific(kova_track_tls_key, NULL) != 0) {
+        return;
+    }
+#endif
+    kova_track_state_ptr = NULL;
+    free(storage);
+}
+
+#ifndef _WIN32
+static void kova_track_tls_destroy(void* value) {
+    kova_track_storage_t* storage = value;
+    if (storage == NULL) return;
+#if !defined(__APPLE__)
+    if (kova_track_state_ptr == storage) kova_track_state_ptr = NULL;
+#endif
+    free(storage);
+}
+
+static void kova_track_tls_init(void) {
+    if (pthread_key_create(&kova_track_tls_key, kova_track_tls_destroy) != 0) abort();
+}
+#else
+static void NTAPI kova_track_tls_detach(PVOID module, DWORD reason, PVOID reserved) {
+    (void)module;
+    (void)reserved;
+    if (reason == DLL_THREAD_DETACH || reason == DLL_PROCESS_DETACH) {
+        kova_core_track_thread_teardown();
+    }
+}
+#ifdef _MSC_VER
+#pragma section(".CRT$XLB", long, read)
+#ifdef _WIN64
+#pragma comment(linker, "/include:_tls_used")
+#pragma comment(linker, "/include:kova_track_tls_callback")
+#else
+#pragma comment(linker, "/include:__tls_used")
+#pragma comment(linker, "/include:_kova_track_tls_callback")
+#endif
+__declspec(allocate(".CRT$XLB")) PIMAGE_TLS_CALLBACK const kova_track_tls_callback =
+    kova_track_tls_detach;
+#else
+PIMAGE_TLS_CALLBACK const kova_track_tls_callback __attribute__((section(".CRT$XLB"), used)) =
+    kova_track_tls_detach;
+#endif
+#endif
+
+static kova_track_storage_t* kova_track_local(void) {
+    kova_track_storage_t* storage = kova_track_state_ptr;
+    if (storage != NULL) return storage;
+    storage = calloc(1, sizeof(*storage));
+    if (storage == NULL) abort();
+#ifndef _WIN32
+    if (pthread_once(&kova_track_tls_once, kova_track_tls_init) != 0 ||
+        pthread_setspecific(kova_track_tls_key, storage) != 0) {
+        free(storage);
+        abort();
+    }
+#endif
+    kova_track_state_ptr = storage;
+    return storage;
+}
 typedef struct kova_track_domain_slot {
     const void* domain;
     kova_track_storage_t storage;
@@ -173,7 +248,7 @@ static _Atomic size_t kova_track_domain_count;
 static atomic_flag kova_track_domains_gate = ATOMIC_FLAG_INIT;
 static _Atomic uint32_t kova_test_alloc_gate;
 
-void* kova_core_track_storage(void) { return &kova_track_state; }
+void* kova_core_track_storage(void) { return kova_track_local(); }
 void kova_core_track_domains_lock(void) {
     while (atomic_flag_test_and_set_explicit(&kova_track_domains_gate, memory_order_acquire)) {}
 }
@@ -189,16 +264,16 @@ void* kova_core_track_storage_for_domain(intptr_t domain) {
     if (count == kova_track_domain_cap) {
         size_t next_cap = kova_track_domain_cap ? kova_track_domain_cap * 2 : 8;
         if (next_cap < kova_track_domain_cap || next_cap > SIZE_MAX / sizeof(*kova_track_domain_slots)) {
-            return &kova_track_state;
+            return kova_track_local();
         }
         kova_track_domain_slot_t** grown =
             realloc(kova_track_domain_slots, next_cap * sizeof(*kova_track_domain_slots));
-        if (grown == NULL) return &kova_track_state;
+        if (grown == NULL) return kova_track_local();
         kova_track_domain_slots = grown;
         kova_track_domain_cap = next_cap;
     }
     kova_track_domain_slot_t* slot = calloc(1, sizeof(*slot));
-    if (slot == NULL) return &kova_track_state;
+    if (slot == NULL) return kova_track_local();
     slot->domain = key;
     kova_track_domain_slots[count] = slot;
     atomic_store_explicit(&kova_track_domain_count, count + 1, memory_order_release);
