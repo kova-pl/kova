@@ -1,0 +1,214 @@
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test tests/wave052/arch_a8/test_h2_caller_buf.kova
+package main
+
+import std.bytes.{Bytes}
+import std.http.h2_sansio.{H2Config, H2Err, H2EventKind, H2Session, h2_backend_name}
+
+fn pair(mut out: Bytes, name: String, value: String) -> void {
+    out.append_str(name) catch { assert(false) }
+    out.push_byte(0) catch { assert(false) }
+    out.append_str(value) catch { assert(false) }
+    out.push_byte(0) catch { assert(false) }
+}
+
+fn request_headers() -> Bytes {
+    let mut out = Bytes.new()
+    pair(mut out, ":method", "POST")
+    pair(mut out, ":scheme", "https")
+    pair(mut out, ":authority", "sansio.test")
+    pair(mut out, ":path", "/")
+    return out
+}
+
+fn assert_untouched(data: []mut u8, start: i64, sentinel: u8) {
+    let mut i = start
+    while i < data.len() {
+        assert(data[i] == sentinel)
+        i = i + 1
+    }
+}
+
+fn transfer_into(mut from: H2Session, mut to: H2Session) -> Result[usize, H2Err] {
+    let mut total: usize = 0
+    let mut round = 0
+    while round < 4096 {
+        let wire: []mut u8 = [0xA5; 64]
+        let n = from.drain_into(wire)?
+        let count = builtin.lossy_to[i64](n)
+        assert_untouched(wire, count, 0xA5)
+        if n == 0 { return Ok(total) }
+        assert(to.feed_bytes(wire[0..count])? == count)
+        total = total + n
+        round = round + 1
+    }
+    return Err(H2Err.Limit(0))
+}
+
+fn settle(mut client: H2Session, mut server: H2Session) -> Result[void, H2Err] {
+    let mut round = 0
+    while round < 64 {
+        let c2s = transfer_into(mut client, mut server)?
+        let s2c = transfer_into(mut server, mut client)?
+        if c2s == 0 && s2c == 0 { return Ok(void) }
+        round = round + 1
+    }
+    return Err(H2Err.Limit(0))
+}
+
+fn capacity_boundaries() -> Result[void, H2Err] {
+    let config = H2Config.new(32, 65535, 16384)?
+    if h2_backend_name() == "none" {
+        match config.client() {
+            Err(H2Err.Unavailable) => return Ok(void),
+            _ => return Err(H2Err.Invalid),
+        }
+    }
+    let mut client = config.client()?
+    let mut large = Bytes.try_with_capacity(16777217) catch { return Err(H2Err.System) }
+    defer large.drop()
+    large.set_len(16777217)
+
+    match client.drain_into(large.as_mut_slice()[0..0]) {
+        Err(H2Err.Invalid) => {},
+        _ => return Err(H2Err.Invalid),
+    }
+    match client.drain_into(large.as_mut_slice()) {
+        Err(H2Err.Invalid) => {},
+        _ => return Err(H2Err.Invalid),
+    }
+    match client.poll_event_into(large.as_mut_slice()[0..0]) {
+        Err(H2Err.Invalid) => {},
+        _ => return Err(H2Err.Invalid),
+    }
+    match client.poll_event_into(large.as_mut_slice()) {
+        Err(H2Err.Invalid) => {},
+        _ => return Err(H2Err.Invalid),
+    }
+
+    let max_cap = 16777216
+    let max_buf = large.as_mut_slice()[0..max_cap]
+    let meta = client.poll_event_into(max_buf)?
+    assert(meta.written == 0)
+    let drained = client.drain_into(max_buf)?
+    assert(drained > 0)
+    assert(drained <= builtin.lossy_to[usize](max_cap))
+
+    let one: []mut u8 = [0xA5]
+    let n = client.drain_into(one)?
+    assert(n <= 1)
+    if n == 0 { assert(one[0] == 0xA5) }
+    return Ok(void)
+}
+
+fn caller_buffer_exchange() -> Result[void, H2Err] {
+    let config = H2Config.new(32, 65535, 16384)?
+    if h2_backend_name() == "none" {
+        match config.client() {
+            Err(H2Err.Unavailable) => return Ok(void),
+            _ => return Err(H2Err.Invalid),
+        }
+    }
+    let mut client = config.client()?
+    let mut server = config.server()?
+
+    let first: []mut u8 = [0xCC]
+    let n = client.drain_into(first)?
+    assert(n == 1)
+    assert(first[0] == 0x50)
+    assert(server.feed_bytes(first[0..1])? == 1)
+    settle(mut client, mut server)?
+
+    let req = request_headers()
+    let id = client.submit_request(req.as_slice(), false)?
+    let body = "caller-owned"
+    client.submit_data(id, body.as_bytes(), true)?
+    transfer_into(mut client, mut server)?
+
+    let one: []mut u8 = [0x5A]
+    let required = match server.poll_event_into(one) {
+        Err(H2Err.Limit(required)) => required,
+        _ => return Err(H2Err.Invalid),
+    }
+    assert(required > 1 && required <= 64)
+    assert(one[0] == 0x5A)
+
+    let retry: []mut u8 = [0xA5; 64]
+    let first_header = server.poll_event_into(retry)?
+    assert(first_header.stream_id == id)
+    assert(first_header.written == builtin.lossy_to[usize](required))
+    assert(first_header.detail == 0)
+    match first_header.kind {
+        H2EventKind.Headers => {},
+        _ => return Err(H2Err.Invalid),
+    }
+    assert_untouched(retry, required, 0xA5)
+
+    let mut headers = 1
+    while headers < 4 {
+        let event = server.poll_event_into(retry)?
+        assert(event.stream_id == id)
+        assert(event.written > 0)
+        assert(event.detail == 0)
+        match event.kind {
+            H2EventKind.Headers => {},
+            _ => return Err(H2Err.Invalid),
+        }
+        assert_untouched(retry, builtin.lossy_to[i64](event.written), 0xA5)
+        headers = headers + 1
+    }
+
+    let header_end_buf: []mut u8 = [0x5C; 64]
+    let header_end = server.poll_event_into(header_end_buf)?
+    assert(header_end.stream_id == id)
+    assert(header_end.written == 0 && header_end.detail == 0)
+    match header_end.kind {
+        H2EventKind.Headers => {},
+        _ => return Err(H2Err.Invalid),
+    }
+    assert_untouched(header_end_buf, 0, 0x5C)
+
+    let data_buf: []mut u8 = [0xA5; 64]
+    let data_event = server.poll_event_into(data_buf)?
+    assert(data_event.stream_id == id)
+    assert(data_event.written == builtin.lossy_to[usize](body.as_bytes().len()))
+    match data_event.kind {
+        H2EventKind.Data => {},
+        _ => return Err(H2Err.Invalid),
+    }
+    let mut i = 0
+    while i < body.as_bytes().len() {
+        assert(data_buf[i] == body.as_bytes()[i])
+        i = i + 1
+    }
+    assert_untouched(data_buf, body.as_bytes().len(), 0xA5)
+
+    let data_end_buf: []mut u8 = [0x6B; 64]
+    let data_end = server.poll_event_into(data_end_buf)?
+    assert(data_end.stream_id == id)
+    assert(data_end.written == 0 && data_end.detail == 1)
+    match data_end.kind {
+        H2EventKind.Data => {},
+        _ => return Err(H2Err.Invalid),
+    }
+    assert_untouched(data_end_buf, 0, 0x6B)
+
+    let idle_buf: []mut u8 = [0x7C; 64]
+    let idle = server.poll_event_into(idle_buf)?
+    assert(idle.written == 0)
+    match idle.kind {
+        H2EventKind.WantRead => {},
+        _ => return Err(H2Err.Invalid),
+    }
+    assert_untouched(idle_buf, 0, 0x7C)
+    return Ok(void)
+}
+
+@test
+fn h2_caller_buffer_capacity_boundaries() {
+    capacity_boundaries() catch { assert(false) }
+}
+
+@test
+fn h2_caller_buffer_partial_drain_and_event_retry() {
+    caller_buffer_exchange() catch { assert(false) }
+}
