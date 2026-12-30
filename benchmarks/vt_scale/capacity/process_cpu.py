@@ -18,7 +18,12 @@ def process_cpu_ns(pid):
         lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         if lib.proc_pid_rusage(pid, 0, ctypes.byref(info)):
             raise OSError(ctypes.get_errno(), 'proc_pid_rusage failed')
-        return info.user + info.system
+        class Timebase(ctypes.Structure):
+            _fields_ = [('numer', ctypes.c_uint32), ('denom', ctypes.c_uint32)]
+        timebase = Timebase()
+        if ctypes.CDLL(None).mach_timebase_info(ctypes.byref(timebase)) or not timebase.denom:
+            raise RuntimeError('mach_timebase_info failed')
+        return (info.user + info.system) * timebase.numer // timebase.denom
     if sys.platform.startswith('linux'):
         stat = open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()
         return (int(stat[11]) + int(stat[12])) * 1_000_000_000 // os.sysconf('SC_CLK_TCK')

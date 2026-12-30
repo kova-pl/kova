@@ -201,9 +201,14 @@ class LiveProcessCpuTests(unittest.TestCase):
         import os
         sys.path.insert(0, str(path.parent))
         from process_cpu import process_cpu_ns
+        import time
         before = process_cpu_ns(os.getpid())
-        sum(i * i for i in range(100_000))
-        self.assertGreater(process_cpu_ns(os.getpid()), before)
+        reference = time.process_time_ns()
+        sum(i * i for i in range(2_000_000))
+        elapsed = process_cpu_ns(os.getpid()) - before
+        expected = time.process_time_ns() - reference
+        self.assertGreater(elapsed, expected * .7)
+        self.assertLess(elapsed, expected * 1.3)
 
 class NativeHttpProbeTests(unittest.TestCase):
     def test_connection_accounting_and_telemetry_tiers(self):
