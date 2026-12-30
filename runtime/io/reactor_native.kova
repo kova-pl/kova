@@ -26,7 +26,7 @@ import rt.io.watch.{put, park_io,
     keel_os_cond_destroy, keel_os_cond_wait, keel_os_thread_join, keel_os_thread_start,
     keel_waker_release, keel_waker_wake, kova_pal_socket_close,
 }
-import rt.io.poll.{kova_pal_poll_kind, kova_pal_poll_open, kova_pal_poll_close, poll_storage, poll_batch}
+import rt.io.poll.{CONTROL_RECHECK_NS, kova_pal_poll_kind, kova_pal_poll_open, kova_pal_poll_close, poll_storage, poll_batch}
 
 extern "C" fn kova_sched_consume_op()
 
@@ -105,7 +105,10 @@ fn driver(address: usize) {
         let gate = (*shard).gate
         keel_os_mutex_lock(gate)
         while !(*shard).stopping {
-            if !poll_batch(shard, INFINITE, batch, scratch) {
+            // Remote close can enqueue a callback after we drop the gate
+            // and then lose its control wake. Bound the poll already in
+            // flight, even when there are no timers or canceled waits yet.
+            if !poll_batch(shard, CONTROL_RECHECK_NS, batch, scratch) {
                 put[bool](builtin.addr(shard) + SHARD_STOPPING, true)
             }
             keel_os_mutex_unlock(gate)
