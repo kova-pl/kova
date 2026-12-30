@@ -1,4 +1,5 @@
 package main
+import rt.coro.execution_facts.{current_facts}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.task.{TaskMgr}
 import std.sync.{Channel}
@@ -9,6 +10,11 @@ import std.bytes.bytesize.{ByteSize}
 import std.sync.byte_channel.{ByteBoundedChannel}
 
 extern "C" fn kova_pal_debug_thread_id() -> u64
+
+extern "C" fn f5_attach() -> bool
+extern "C" fn f5_checkpoint() -> bool
+
+fn progress_step(n: u64) -> u64 { return n + 1 }
 
 fn main() {
     let tasks = TaskMgr.local(2)
@@ -34,9 +40,16 @@ fn main() {
     let destination: u64 = if pool { started.recv() catch { 0 } } else { 0 }
     assert(tasks.spawn(move || {
         let before = unsafe { kova_pal_debug_thread_id() }
+        assert(unsafe { f5_attach() })
+        assert(unsafe { f5_checkpoint() })
+        let initial = progress_step(0)
+        let Some(origin) = current_facts() else { assert(false); return }
+        assert_eq(origin.task_id, 17)
+        assert_eq(origin.capabilities, 15)
+        assert_eq(origin.fuel, 63)
         let mut writer = move publisher
         let mut producer = ProgressProvider.new(2)
-        assert(writer.publish(producer.observe_v1(17, 1, 100, 1, 1, 1)))
+        assert(writer.publish(producer.observe_v1(17, 1, 100, initial, 1, 1)))
         let Some(s) = reader.read(8) else { assert(false); return }
         assert_eq(s.generation, 17)
         assert_eq(s.revision, 1)
@@ -44,16 +57,33 @@ fn main() {
         assert(started.send(before).is_ok())
         assert_eq(resume.recv() catch { -1 }, 1)
         let after = unsafe { kova_pal_debug_thread_id() }
+        let Some(resumed) = current_facts() else { assert(false); return }
+        assert_eq(resumed.task_id, origin.task_id)
+        assert_eq(resumed.unknown_flags, 0)
+        if pool {
+            assert(resumed.parked_ns > origin.parked_ns)
+            assert(resumed.cpu_ns > origin.cpu_ns)
+            assert(resumed.ready_ns > origin.ready_ns)
+        }
         assert(before != 0 && after != 0)
         if pool { assert_eq(after, destination); assert(before != after) }
         else { assert_eq(after, before) }
-        assert(writer.publish(producer.observe_v1(s.generation, s.revision + 1, 101, 2, 1, 1)))
+        assert(unsafe { f5_checkpoint() })
+        let next = progress_step(builtin.try_to[u64](s.net_completed) ?? 0)
+        let Some(destination_facts) = current_facts() else { assert(false); return }
+        assert_eq(destination_facts.task_id, origin.task_id)
+        assert_eq(destination_facts.capabilities, origin.capabilities)
+        assert_eq(destination_facts.fuel + 1, resumed.fuel)
+        assert(writer.publish(producer.observe_v1(s.generation, s.revision + 1, 101, next, 1, 1)))
         let Some(end) = reader.read(8) else { assert(false); return }
         assert_eq(end.generation, s.generation)
         assert_eq(end.revision, 2)
         assert_eq(end.net_completed, 2)
         println("generation=" + fmt_u64(end.generation) + " progress=" + fmt_i64(s.net_completed)
-            + "," + fmt_i64(end.net_completed) + " carriers=" + fmt_u64(before) + "," + fmt_u64(after))
+            + "," + fmt_i64(end.net_completed) + " carriers=" + fmt_u64(before) + "," + fmt_u64(after)
+            + " task=" + fmt_u64(resumed.task_id) + " caps=" + fmt_u64(builtin.to[u64](origin.capabilities))
+            + " cpu_ns=" + fmt_u64(resumed.cpu_ns) + " parked_ns=" + fmt_u64(resumed.parked_ns)
+            + " ready_ns=" + fmt_u64(resumed.ready_ns))
         assert(second.try_send(ByteSize.b(1), 1).is_ok())
     }).is_ok())
     let _ = tasks.pump(1)

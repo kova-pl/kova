@@ -98,6 +98,17 @@ class ProofChecks(unittest.TestCase):
         self.assertEqual({(r["case"], r["backend"], r["opt"]) for r in rows if r["status"] == "skip"},
                          {(f, "TPC", o) for f in ("F1", "F2", "F4") for o in ("-O0", "-O2")})
         self.assertEqual(sum(r["status"] == "pass" for r in rows), 30)
+        f5 = [r for r in rows if r["case"] == "F5"]
+        self.assertEqual({(r["backend"], r["opt"]) for r in f5},
+                         {(b, o) for b in ("local", "pool", "TPC") for o in ("-O0", "-O2")})
+        for row in f5:
+            self.assertEqual(row["classification"], "measured")
+            self.assertEqual(row["sidecar"]["caps"], row["point"]["caps"])
+            self.assertTrue(row["point"]["caps"] & row["migrate"]["bit"])
+            if row["backend"] == "pool":
+                self.assertEqual(len(set(row["carrier_ids"])), 2)
+                for metric in ("cpu_ns", "parked_ns", "ready_ns"):
+                    self.assertGreater(row["sidecar"][metric], 0)
         self.evidence.update(matrix=rows)
 
 
