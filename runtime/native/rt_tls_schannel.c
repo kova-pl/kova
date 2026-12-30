@@ -16,6 +16,11 @@
 #include <security.h>
 #include <wincrypt.h>
 
+#if defined(_MSC_VER)
+#pragma comment(lib, "secur32.lib")
+#pragma comment(lib, "crypt32.lib")
+#endif
+
 #ifndef SCHANNEL_CRED_VERSION
 #define SCHANNEL_CRED_VERSION 0x00000004
 #endif
@@ -33,6 +38,9 @@
 #endif
 #ifndef SCH_CRED_IGNORE_REVOCATION_OFFLINE
 #define SCH_CRED_IGNORE_REVOCATION_OFFLINE 0x00001000
+#endif
+#ifndef SCH_USE_STRONG_CRYPTO
+#define SCH_USE_STRONG_CRYPTO 0x00400000
 #endif
 #ifndef CERT_CHAIN_DISABLE_AIA
 #define CERT_CHAIN_DISABLE_AIA 0x00002000
@@ -148,7 +156,8 @@ int32_t keel_tls_schannel_alpn_decode(
 int32_t keel_tls_schannel_alpn_selected_valid(
     const uint8_t* wire, size_t wire_len,
     const uint8_t* selected, size_t selected_len) {
-    if (keel_tls_schannel_alpn_validate(wire, wire_len) != 0 ||
+    if (wire_len == 0 ||
+        keel_tls_schannel_alpn_validate(wire, wire_len) != 0 ||
         !selected || selected_len == 0) {
         return -1;
     }
@@ -225,22 +234,8 @@ int32_t keel_tls_schannel_version_from_mask(uint32_t protocol_mask) {
 #define SCHANNEL_REQUEST_FLAGS \
     (ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | \
      ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | \
-     ISC_REQ_STREAM | ISC_REQ_USE_SUPPLIED_CREDS)
-
-typedef struct {
-    DWORD cbSize;
-    HCERTSTORE hRestrictedRoot;
-    HCERTSTORE hRestrictedTrust;
-    HCERTSTORE hRestrictedOther;
-    DWORD cAdditionalStore;
-    HCERTSTORE* rghAdditionalStore;
-    DWORD dwFlags;
-    DWORD dwUrlRetrievalTimeout;
-    DWORD MaximumCachedCertificates;
-    DWORD CycleDetectionModulus;
-    HCERTSTORE hExclusiveRoot;
-    HCERTSTORE hExclusiveTrustedPeople;
-} schannel_chain_engine_config_t;
+     ISC_REQ_STREAM | ISC_REQ_USE_SUPPLIED_CREDS | \
+     ISC_REQ_MANUAL_CRED_VALIDATION)
 
 enum {
     SCHANNEL_DECRYPT_INCOMPLETE = 0,
@@ -653,6 +648,7 @@ static bool schannel_acquire_credential(
     cred.grbitEnabledProtocols = protocols;
     cred.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION |
                    SCH_CRED_NO_DEFAULT_CREDS |
+                   SCH_USE_STRONG_CRYPTO |
                    SCH_CRED_CACHE_ONLY_URL_RETRIEVAL |
                    SCH_CRED_IGNORE_NO_REVOCATION_CHECK |
                    SCH_CRED_IGNORE_REVOCATION_OFFLINE;
@@ -1123,16 +1119,16 @@ static int32_t schannel_verify_peer(
 
     HCERTCHAINENGINE engine = NULL;
     if (session->ctx->custom_trust) {
-        schannel_chain_engine_config_t engine_config;
+        CERT_CHAIN_ENGINE_CONFIG engine_config;
         memset(&engine_config, 0, sizeof(engine_config));
-        engine_config.cbSize = (DWORD)sizeof(engine_config);
+        engine_config.cbSize = sizeof(engine_config);
         engine_config.hExclusiveRoot = session->ctx->ca_store;
         engine_config.dwFlags =
             CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL |
+            CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE |
             CERT_CHAIN_DISABLE_AIA;
         engine_config.dwUrlRetrievalTimeout = 1;
-        if (!CertCreateCertificateChainEngine(
-                (CERT_CHAIN_ENGINE_CONFIG*)&engine_config, &engine)) {
+        if (!CertCreateCertificateChainEngine(&engine_config, &engine)) {
             CertFreeCertificateContext(cert);
             return KEEL_TLS_SANSIO_ERR_VERIFY;
         }
@@ -1708,7 +1704,8 @@ static int32_t schannel_generate_close_notify(
         if (!duplicate) FreeContextBuffer(allocated[i]);
     }
     if (oom) return KEEL_TLS_SANSIO_ERR_OOM;
-    if (status != SEC_E_OK && status != SEC_I_CONTEXT_EXPIRED) {
+    if (status != SEC_E_OK && status != SEC_I_CONTEXT_EXPIRED &&
+        status != SEC_I_CONTINUE_NEEDED) {
         return KEEL_TLS_SANSIO_ERR_PROTOCOL;
     }
     session->shutdown_sent = true;

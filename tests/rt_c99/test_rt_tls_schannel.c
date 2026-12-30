@@ -36,6 +36,15 @@ static void test_state_machine(void) {
           KEEL_TLS_SCHANNEL_STATE_CLOSED);
     CHECK(keel_tls_schannel_transition(state, KEEL_TLS_SCHANNEL_EVENT_START) ==
           KEEL_TLS_SCHANNEL_STATE_CLOSED);
+    CHECK(keel_tls_schannel_transition(KEEL_TLS_SCHANNEL_STATE_NEW,
+                                       KEEL_TLS_SCHANNEL_EVENT_CLOSE) ==
+          KEEL_TLS_SCHANNEL_STATE_NEW);
+    CHECK(keel_tls_schannel_transition(KEEL_TLS_SCHANNEL_STATE_NEW,
+                                       KEEL_TLS_SCHANNEL_EVENT_CLOSED) ==
+          KEEL_TLS_SCHANNEL_STATE_NEW);
+    CHECK(keel_tls_schannel_transition(KEEL_TLS_SCHANNEL_STATE_OPEN,
+                                       KEEL_TLS_SCHANNEL_EVENT_HANDSHAKE_COMPLETE) ==
+          KEEL_TLS_SCHANNEL_STATE_OPEN);
 
     for (unsigned raw = KEEL_TLS_SCHANNEL_STATE_NEW;
          raw <= KEEL_TLS_SCHANNEL_STATE_CLOSING; ++raw) {
@@ -66,6 +75,7 @@ static void test_alpn_wire(void) {
     CHECK(keel_tls_schannel_alpn_encode(
               wire, sizeof(wire), encoded, sizeof(encoded), &encoded_len) == 0);
     CHECK(encoded_len == 10 + sizeof(wire));
+    const size_t good_len = encoded_len;
     uint32_t lists_size = 0;
     uint32_t extension = 0;
     uint16_t list_size = 0;
@@ -97,6 +107,19 @@ static void test_alpn_wire(void) {
     CHECK(keel_tls_schannel_alpn_encode(
               wire, sizeof(wire), encoded, 5, &rejected_len) != 0);
     CHECK(rejected_len == 0);
+    uint8_t empty[1] = {0};
+    encoded_len = 99;
+    CHECK(keel_tls_schannel_alpn_encode(
+              NULL, 0, empty, sizeof(empty), &encoded_len) == 0);
+    CHECK(encoded_len == 0);
+    decoded_len = 99;
+    CHECK(keel_tls_schannel_alpn_decode(
+              NULL, 0, decoded, sizeof(decoded), &decoded_len) == 0);
+    CHECK(decoded_len == 0);
+    CHECK(keel_tls_schannel_alpn_decode(
+              encoded, good_len, NULL, 1, &decoded_len) != 0);
+    CHECK(keel_tls_schannel_alpn_encode(
+              NULL, 1, encoded, sizeof(encoded), &encoded_len) != 0);
 
     CHECK(keel_tls_schannel_alpn_selected_valid(
               wire, sizeof(wire), selected_h2, sizeof(selected_h2)) == 1);
@@ -104,6 +127,8 @@ static void test_alpn_wire(void) {
               wire, sizeof(wire), selected_h3, sizeof(selected_h3)) == 0);
     CHECK(keel_tls_schannel_alpn_selected_valid(
               wire, sizeof(wire), NULL, 0) != 0);
+    CHECK(keel_tls_schannel_alpn_selected_valid(
+              NULL, 0, selected_h2, sizeof(selected_h2)) != 0);
 }
 
 static void test_extra_compaction(void) {
@@ -118,6 +143,10 @@ static void test_extra_compaction(void) {
     CHECK(keel_tls_schannel_compact_extra(untouched, sizeof(untouched), 99) == 3);
     CHECK(untouched[0] == 1 && untouched[2] == 3);
     CHECK(keel_tls_schannel_compact_extra(NULL, 3, 1) == 0);
+    uint8_t one[1] = {7};
+    CHECK(keel_tls_schannel_compact_extra(one, 0, 1) == 0);
+    CHECK(keel_tls_schannel_compact_extra(one, 1, 1) == 1);
+    CHECK(one[0] == 7);
 }
 
 static void test_version_mapping(void) {

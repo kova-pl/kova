@@ -10,6 +10,9 @@
 #include "kova/runtime/rt_internal.h"
 #include "rt_socket_internal.h"
 #include "rt_tls_config.h"
+#if defined(_WIN32)
+#include "rt_tls_schannel.h"
+#endif
 
 #include <limits.h>
 #include <stdio.h>
@@ -216,6 +219,10 @@ typedef struct {
 typedef struct {
     atomic_uint refs;
     SSL_CTX* ctx;
+#if defined(_WIN32)
+    keel_tls_schannel_ctx_t* schannel_ctx;
+    bool schannel;
+#endif
     tls_settings_t settings;
     bool verify_peer;
     unsigned int alpn_length;
@@ -235,6 +242,16 @@ typedef struct {
 typedef struct {
     int64_t fd;
     SSL* ssl;
+#if defined(_WIN32)
+    keel_tls_schannel_session_t* schannel_session;
+    uint8_t* tx_buf;
+    size_t tx_off;
+    size_t tx_len;
+    size_t tx_cap;
+    int64_t schannel_pending_write;
+    bool schannel_write_pending;
+    bool schannel;
+#endif
     tls_config_t* config;
     uint16_t peer_port;
     bool peer_verified;
@@ -258,6 +275,14 @@ static struct {
     bool explicit_default_trust;
     uint64_t expires;
 } tls_trust_cache;
+#if defined(_WIN32)
+typedef enum {
+    TLS_PROVIDER_NONE = 0,
+    TLS_PROVIDER_OPENSSL,
+    TLS_PROVIDER_SCHANNEL,
+} tls_provider_t;
+static tls_provider_t tls_provider;
+#endif
 static void tls_cache_clear(void);
 static bool tls_same_text(const char* left, const char* right);
 static bool tls_path_cacheable(const char* path, size_t length);
@@ -452,8 +477,25 @@ static void tls_initialize(void) {
 #endif
 
 static void tls_initialize_backend(void) {
+#if defined(_WIN32)
+#if defined(KEEL_TLS_STATIC_OPENSSL) || defined(KEEL_TLS_STATIC_AWS_LC)
     tls_initialize();
-    if (!socket_method || !keel_os_mutex_init(&tls_cache_gate)) return;
+    tls_provider = socket_method ? TLS_PROVIDER_OPENSSL : TLS_PROVIDER_NONE;
+#else
+    const char* requested = getenv("KEEL_TLS_PROVIDER");
+    const bool want_openssl = requested && strcmp(requested, "openssl") == 0;
+    const bool want_schannel = requested && strcmp(requested, "schannel") == 0;
+    if (!want_schannel) tls_initialize();
+    if (socket_method) tls_provider = TLS_PROVIDER_OPENSSL;
+    else if (!want_openssl && keel_tls_schannel_backend_available()) tls_provider = TLS_PROVIDER_SCHANNEL;
+    else tls_provider = TLS_PROVIDER_NONE;
+#endif
+    if (tls_provider == TLS_PROVIDER_NONE) return;
+#else
+    tls_initialize();
+    if (!socket_method) return;
+#endif
+    if (!keel_os_mutex_init(&tls_cache_gate)) return;
     tls_cache_available = atexit(tls_cache_clear) == 0;
     if (!tls_cache_available) keel_os_mutex_destroy(&tls_cache_gate);
 }
@@ -477,7 +519,11 @@ int32_t keel_tls_backend_status(void) {
 #else
     if (pthread_once(&tls_once, tls_initialize_backend) != 0) return KEEL_TLS_BACKEND_UNAVAILABLE;
 #endif
+#if defined(_WIN32)
+    return tls_provider != TLS_PROVIDER_NONE ? KEEL_TLS_OK : KEEL_TLS_BACKEND_UNAVAILABLE;
+#else
     return socket_method ? KEEL_TLS_OK : KEEL_TLS_BACKEND_UNAVAILABLE;
+#endif
 }
 
 #if defined(_WIN32)
@@ -792,17 +838,24 @@ static keel_tls_status_t tls_ready(uint64_t deadline) {
     return deadline && keel_monotonic_now_ns() >= deadline ? KEEL_TLS_TIMED_OUT : KEEL_TLS_OK;
 }
 
-static keel_tls_status_t tls_wait(const tls_stream_t* stream, int ssl_error, uint64_t deadline) {
-    unsigned events;
-    if (ssl_error == SSL_ERROR_WANT_READ) events = KEEL_REACTOR_READ;
-    else if (ssl_error == SSL_ERROR_WANT_WRITE) events = KEEL_REACTOR_WRITE;
-    else return KEEL_TLS_IO_FAILED;
+static keel_tls_status_t tls_wait_events(
+        const tls_stream_t* stream, unsigned events, uint64_t deadline) {
+    keel_tls_status_t ready = tls_ready(deadline);
+    if (ready != KEEL_TLS_OK) return ready;
     keel_io_err_t status = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)stream->fd, events,
                                                 keel_cancel_current(), deadline);
     if (status == KEEL_IO_OK) return KEEL_TLS_OK;
     if (status == KEEL_IO_CANCELED) return KEEL_TLS_CANCELED;
     if (status == KEEL_IO_WOULD_BLOCK) return KEEL_TLS_TIMED_OUT;
     return KEEL_TLS_IO_FAILED;
+}
+
+static keel_tls_status_t tls_wait(const tls_stream_t* stream, int ssl_error, uint64_t deadline) {
+    unsigned events;
+    if (ssl_error == SSL_ERROR_WANT_READ) events = KEEL_REACTOR_READ;
+    else if (ssl_error == SSL_ERROR_WANT_WRITE) events = KEEL_REACTOR_WRITE;
+    else return KEEL_TLS_IO_FAILED;
+    return tls_wait_events(stream, events, deadline);
 }
 
 static tls_config_t* tls_config_retain(tls_config_t* config) {
@@ -812,11 +865,299 @@ static tls_config_t* tls_config_retain(tls_config_t* config) {
 
 static void tls_config_release(tls_config_t* config) {
     if (!config || atomic_fetch_sub_explicit(&config->refs, 1, memory_order_acq_rel) != 1) return;
+#if defined(_WIN32)
+    if (config->schannel) {
+        keel_tls_schannel_ctx_destroy(config->schannel_ctx);
+        keel_os_mutex_destroy(&config->session_gate);
+        free(config);
+        return;
+    }
+#endif
     TLS_CALL(SSL_SESSION_free)(config->session);
     TLS_CALL(SSL_CTX_free)(config->ctx);
     keel_os_mutex_destroy(&config->session_gate);
     free(config);
 }
+
+#if defined(_WIN32)
+static keel_tls_status_t tls_schannel_status(int32_t code) {
+    switch (code) {
+    case KEEL_TLS_SANSIO_ERR_UNAVAILABLE: return KEEL_TLS_BACKEND_UNAVAILABLE;
+    case KEEL_TLS_SANSIO_ERR_INVALID_ARG:
+    case KEEL_TLS_SANSIO_ERR_CONFIG: return KEEL_TLS_BAD_CONFIG;
+    case KEEL_TLS_SANSIO_ERR_VERIFY: return KEEL_TLS_VERIFICATION_FAILED;
+    case KEEL_TLS_SANSIO_ERR_OOM: return KEEL_TLS_IO_FAILED;
+    case KEEL_TLS_SANSIO_ERR_HANDSHAKE:
+    case KEEL_TLS_SANSIO_ERR_PROTOCOL:
+    case KEEL_TLS_SANSIO_ERR_STATE: return KEEL_TLS_HANDSHAKE_FAILED;
+    default: return KEEL_TLS_IO_FAILED;
+    }
+}
+
+static int32_t tls_schannel_flush(tls_stream_t* stream, uint64_t deadline, bool wait) {
+    for (;;) {
+        if (stream->tx_off < stream->tx_len) {
+            const size_t remaining = stream->tx_len - stream->tx_off;
+            const int chunk = remaining > (size_t)INT_MAX ? INT_MAX : (int)remaining;
+            const int sent = send((keel_socket_t)stream->fd,
+                                  (const char*)(stream->tx_buf + stream->tx_off),
+                                  chunk, KEEL_SEND_FLAGS);
+            if (sent > 0) {
+                stream->tx_off += (size_t)sent;
+                if (stream->tx_off == stream->tx_len) {
+                    stream->tx_off = 0;
+                    stream->tx_len = 0;
+                }
+                continue;
+            }
+            if (sent == 0) return KEEL_TLS_IO_FAILED;
+            const int error = socket_error();
+            if (socket_interrupted(error)) continue;
+            if (!socket_would_block(error)) return KEEL_TLS_IO_FAILED;
+            if (!wait) return KEEL_TLS_WANT_WRITE;
+            const keel_tls_status_t status =
+                tls_wait_events(stream, KEEL_REACTOR_WRITE, deadline);
+            if (status != KEEL_TLS_OK) return (int32_t)status;
+            continue;
+        }
+        const int64_t pending = keel_tls_schannel_drain_ciphertext(
+            stream->schannel_session, NULL, 0);
+        if (pending < 0) return (int32_t)tls_schannel_status((int32_t)pending);
+        if (pending == 0) return KEEL_TLS_OK;
+        if ((uint64_t)pending > SIZE_MAX) return KEEL_TLS_IO_FAILED;
+        const size_t need = (size_t)pending;
+        if (need > stream->tx_cap) {
+            uint8_t* grown = (uint8_t*)realloc(stream->tx_buf, need);
+            if (!grown) return KEEL_TLS_IO_FAILED;
+            stream->tx_buf = grown;
+            stream->tx_cap = need;
+        }
+        const int64_t drained = keel_tls_schannel_drain_ciphertext(
+            stream->schannel_session, stream->tx_buf, stream->tx_cap);
+        if (drained <= 0) return KEEL_TLS_IO_FAILED;
+        stream->tx_off = 0;
+        stream->tx_len = (size_t)drained;
+    }
+}
+
+static int32_t tls_schannel_receive(
+        tls_stream_t* stream, uint64_t deadline, bool wait) {
+    uint8_t buffer[4096];
+    for (;;) {
+        const keel_tls_status_t ready = tls_ready(deadline);
+        if (ready != KEEL_TLS_OK) return (int32_t)ready;
+        const int count = recv((keel_socket_t)stream->fd, (char*)buffer,
+                               (int)sizeof(buffer), 0);
+        if (count > 0) {
+            const int64_t fed = keel_tls_schannel_feed_ciphertext(
+                stream->schannel_session, buffer, (size_t)count);
+            return fed < 0 ? (int32_t)tls_schannel_status((int32_t)fed)
+                           : (int32_t)KEEL_TLS_OK;
+        }
+        if (count == 0) return KEEL_TLS_IO_FAILED;
+        const int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error)) return KEEL_TLS_IO_FAILED;
+        if (!wait) return KEEL_TLS_WANT_READ;
+        const keel_tls_status_t status =
+            tls_wait_events(stream, KEEL_REACTOR_READ, deadline);
+        if (status != KEEL_TLS_OK) return (int32_t)status;
+    }
+}
+
+static int64_t tls_schannel_handshake(
+        int64_t fd, tls_config_t* config, uint64_t deadline) {
+    keel_tls_status_t status = tls_ready(deadline);
+    if (status != KEEL_TLS_OK) return status;
+    keel_socket_t socket = (keel_socket_t)fd;
+    if (!keel_default_reactor() || !socket_nonblocking(socket) ||
+        !socket_disable_sigpipe(socket)) {
+        return KEEL_TLS_IO_FAILED;
+    }
+    tls_stream_t* stream = (tls_stream_t*)calloc(1, sizeof(*stream));
+    if (!stream) return KEEL_TLS_IO_FAILED;
+    stream->fd = fd;
+    stream->config = tls_config_retain(config);
+    stream->schannel = true;
+    int32_t error = 0;
+    stream->schannel_session = keel_tls_schannel_session_create(
+        config->schannel_ctx, config->settings.hostname,
+        strlen(config->settings.hostname), &error);
+    if (!stream->schannel_session) {
+        status = tls_schannel_status(error);
+        goto fail;
+    }
+    for (;;) {
+        status = tls_ready(deadline);
+        if (status != KEEL_TLS_OK) break;
+        const int32_t step = keel_tls_schannel_step_handshake(
+            stream->schannel_session);
+        if (step == KEEL_TLS_SANSIO_COMPLETE) {
+            stream->peer_verified = true;
+            return (int64_t)(intptr_t)stream;
+        }
+        int32_t rc;
+        if (step == KEEL_TLS_SANSIO_WANT_WRITE) {
+            rc = tls_schannel_flush(stream, deadline, true);
+        } else if (step == KEEL_TLS_SANSIO_WANT_READ) {
+            rc = tls_schannel_receive(stream, deadline, true);
+        } else {
+            status = tls_schannel_status(step);
+            break;
+        }
+        if (rc != (int32_t)KEEL_TLS_OK) {
+            status = (keel_tls_status_t)rc;
+            break;
+        }
+    }
+fail:
+    keel_tls_schannel_session_destroy(stream->schannel_session);
+    free(stream->tx_buf);
+    tls_config_release(stream->config);
+    free(stream);
+    return status;
+}
+
+static int64_t tls_schannel_transfer(
+        tls_stream_t* stream, char* output, const char* input, size_t length,
+        uint64_t deadline, bool wait) {
+    if (input) {
+        if (stream->schannel_write_pending) {
+            const int64_t consumed = stream->schannel_pending_write;
+            const int32_t rc = tls_schannel_flush(stream, deadline, wait);
+            if (rc == (int32_t)KEEL_TLS_OK) {
+                stream->schannel_write_pending = false;
+                stream->schannel_pending_write = 0;
+                return consumed;
+            }
+            if (rc == (int32_t)KEEL_TLS_WANT_WRITE) return KEEL_TLS_WANT_WRITE;
+            stream->failed = true;
+            return rc;
+        }
+        for (;;) {
+            keel_tls_status_t ready = tls_ready(deadline);
+            if (ready != KEEL_TLS_OK) {
+                stream->failed = true;
+                return ready;
+            }
+            int32_t rc = tls_schannel_flush(stream, deadline, wait);
+            if (rc == (int32_t)KEEL_TLS_WANT_WRITE) return KEEL_TLS_WANT_WRITE;
+            if (rc != (int32_t)KEEL_TLS_OK) {
+                stream->failed = true;
+                return rc;
+            }
+            int32_t out_status = KEEL_TLS_SANSIO_OK;
+            const int64_t consumed = keel_tls_schannel_write_plaintext(
+                stream->schannel_session, (const uint8_t*)input, length,
+                &out_status);
+            if (consumed > 0) {
+                rc = tls_schannel_flush(stream, deadline, wait);
+                if (rc == (int32_t)KEEL_TLS_WANT_WRITE) {
+                    stream->schannel_write_pending = true;
+                    stream->schannel_pending_write = consumed;
+                    return KEEL_TLS_WANT_WRITE;
+                }
+                if (rc != (int32_t)KEEL_TLS_OK) {
+                    stream->failed = true;
+                    return rc;
+                }
+                return consumed;
+            }
+            if (consumed < 0) {
+                stream->failed = true;
+                return tls_schannel_status(
+                    out_status != 0 ? out_status : (int32_t)consumed);
+            }
+            if (out_status == KEEL_TLS_SANSIO_WANT_WRITE) {
+                if (!wait) return KEEL_TLS_WANT_WRITE;
+                continue;
+            }
+            if (out_status == KEEL_TLS_SANSIO_WANT_READ) {
+                rc = tls_schannel_receive(stream, deadline, wait);
+                if (rc == (int32_t)KEEL_TLS_WANT_READ) return KEEL_TLS_WANT_READ;
+                if (rc != (int32_t)KEEL_TLS_OK) {
+                    stream->failed = true;
+                    return rc;
+                }
+                continue;
+            }
+            stream->failed = true;
+            return KEEL_TLS_IO_FAILED;
+        }
+    }
+    for (;;) {
+        keel_tls_status_t ready = tls_ready(deadline);
+        if (ready != KEEL_TLS_OK) {
+            stream->failed = true;
+            return ready;
+        }
+        int32_t rc = tls_schannel_flush(stream, deadline, wait);
+        if (rc == (int32_t)KEEL_TLS_WANT_WRITE) return KEEL_TLS_WANT_WRITE;
+        if (rc != (int32_t)KEEL_TLS_OK) {
+            stream->failed = true;
+            return rc;
+        }
+        int32_t out_status = KEEL_TLS_SANSIO_OK;
+        const int64_t got = keel_tls_schannel_read_plaintext(
+            stream->schannel_session, (uint8_t*)output, length, &out_status);
+        if (got > 0) return got;
+        if (got < 0) {
+            stream->failed = true;
+            return tls_schannel_status(
+                out_status != 0 ? out_status : (int32_t)got);
+        }
+        if (out_status == KEEL_TLS_SANSIO_EOF) return 0;
+        if (out_status == KEEL_TLS_SANSIO_WANT_WRITE) {
+            if (!wait) return KEEL_TLS_WANT_WRITE;
+            continue;
+        }
+        if (out_status == KEEL_TLS_SANSIO_WANT_READ) {
+            rc = tls_schannel_receive(stream, deadline, wait);
+            if (rc == (int32_t)KEEL_TLS_WANT_READ) return KEEL_TLS_WANT_READ;
+            if (rc != (int32_t)KEEL_TLS_OK) {
+                stream->failed = true;
+                return rc;
+            }
+            continue;
+        }
+        stream->failed = true;
+        return KEEL_TLS_IO_FAILED;
+    }
+}
+
+static int32_t tls_schannel_close(
+        tls_stream_t* stream, uint64_t deadline, bool wait_for_peer) {
+    keel_tls_status_t status = KEEL_TLS_OK;
+    while (!stream->failed) {
+        status = tls_ready(deadline);
+        if (status != KEEL_TLS_OK) break;
+        const int32_t rc = keel_tls_schannel_shutdown(
+            stream->schannel_session);
+        if (rc == KEEL_TLS_SANSIO_COMPLETE) break;
+        if (rc == KEEL_TLS_SANSIO_WANT_WRITE) {
+            status = (keel_tls_status_t)tls_schannel_flush(
+                stream, deadline, true);
+            if (status != KEEL_TLS_OK) break;
+            continue;
+        }
+        if (rc == KEEL_TLS_SANSIO_WANT_READ) {
+            if (!wait_for_peer) break;
+            status = (keel_tls_status_t)tls_schannel_receive(
+                stream, deadline, true);
+            if (status != KEEL_TLS_OK) break;
+            continue;
+        }
+        status = KEEL_TLS_IO_FAILED;
+        break;
+    }
+    keel_tls_schannel_session_destroy(stream->schannel_session);
+    free(stream->tx_buf);
+    tls_config_release(stream->config);
+    keel_tcp_close(stream->fd);
+    free(stream);
+    return status;
+}
+#endif
 
 static int tls_select_alpn(SSL* ssl, const unsigned char** out, unsigned char* out_length,
                            const unsigned char* peer, unsigned int peer_length, void* arg) {
@@ -949,6 +1290,20 @@ static int64_t tls_config_create(const tls_settings_t* settings, const char* alp
         storage += sizes[i];
     }
 
+#if defined(_WIN32)
+    if (tls_provider == TLS_PROVIDER_SCHANNEL) {
+        config->schannel = true;
+        if (server || cert_file || key_file) goto fail;
+        int32_t error = 0;
+        config->schannel_ctx = keel_tls_schannel_client_ctx_create_files(
+            config->settings.ca_file, NULL, NULL,
+            config->settings.minimum_version,
+            alpn_length ? config->alpn : NULL, (size_t)alpn_length,
+            1, &error);
+        if (!config->schannel_ctx) goto fail;
+        return (int64_t)(intptr_t)config;
+    }
+#endif
     TLS_CALL(ERR_clear_error)();
     SSL_CTX* ctx = TLS_CALL(SSL_CTX_new)(server ? TLS_CALL(TLS_server_method)() : TLS_CALL(TLS_client_method)());
     config->ctx = ctx;
@@ -997,7 +1352,11 @@ static int64_t tls_prepare_config(tls_settings_t settings, int64_t alpn) {
     keel_tls_status_t status = keel_tls_backend_status();
     if (status != KEEL_TLS_OK) return status;
     if (!tls_valid_settings(&settings)) return KEEL_TLS_BAD_CONFIG;
+#if defined(_WIN32)
+    if (tls_provider != TLS_PROVIDER_SCHANNEL) tls_default_trust_paths(&settings);
+#else
     tls_default_trust_paths(&settings);
+#endif
     return tls_config_create(&settings, alpn ? keel_bytes_data(alpn) : NULL, alpn ? keel_bytes_len(alpn) : 0);
 }
 
@@ -1030,6 +1389,12 @@ void keel_tls_config_release(int64_t handle) {
 
 static int64_t tls_handshake(int64_t fd, tls_config_t* config, uint64_t deadline, bool server) {
     if (fd < 0 || !config || config->settings.server != server) return KEEL_TLS_BAD_CONFIG;
+#if defined(_WIN32)
+    if (config->schannel) {
+        if (server) return KEEL_TLS_BAD_CONFIG;
+        return tls_schannel_handshake(fd, config, deadline);
+    }
+#endif
     keel_tls_status_t status = tls_ready(deadline);
     if (status != KEEL_TLS_OK) return status;
     keel_socket_t socket = (keel_socket_t)fd;
@@ -1110,12 +1475,22 @@ int64_t keel_tls_accept_config(int64_t fd, int64_t config, uint64_t deadline) {
 int32_t keel_tls_session_reused(int64_t handle) {
     if (handle <= 0) return KEEL_TLS_BAD_CONFIG;
     const tls_stream_t* stream = (const tls_stream_t*)(intptr_t)handle;
+#if defined(_WIN32)
+    if (stream->schannel) return 0;
+#endif
     return TLS_CALL(SSL_session_reused)(stream->ssl);
 }
 
 int64_t keel_tls_selected_alpn(int64_t handle, char* output, int64_t capacity) {
     if (handle <= 0 || capacity < 0 || (!output && capacity)) return KEEL_TLS_BAD_CONFIG;
     const tls_stream_t* stream = (const tls_stream_t*)(intptr_t)handle;
+#if defined(_WIN32)
+    if (stream->schannel) {
+        const int64_t result = keel_tls_schannel_selected_alpn(
+            stream->schannel_session, (uint8_t*)output, (size_t)capacity);
+        return result < 0 ? KEEL_TLS_BAD_CONFIG : result;
+    }
+#endif
     const unsigned char* protocol;
     unsigned int length;
     TLS_CALL(SSL_get0_alpn_selected)(stream->ssl, &protocol, &length);
@@ -1222,7 +1597,11 @@ static int64_t tls_legacy_handshake(int64_t fd, tls_settings_t settings, uint64_
     if (fd < 0 || !tls_valid_settings(&settings)) return KEEL_TLS_BAD_CONFIG;
     status = tls_ready(deadline);
     if (status != KEEL_TLS_OK) return status;
+#if defined(_WIN32)
+    if (tls_provider != TLS_PROVIDER_SCHANNEL) tls_default_trust_paths(&settings);
+#else
     tls_default_trust_paths(&settings);
+#endif
     const bool cacheable = tls_cache_available && tls_settings_cacheable(&settings);
     tls_config_t* config = cacheable ? tls_cache_get(&settings, NULL) : NULL;
     if (!config) {
@@ -1271,6 +1650,18 @@ int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity) {
         return KEEL_TLS_BAD_CONFIG;
     }
     const tls_stream_t* stream = (const tls_stream_t*)(intptr_t)handle;
+#if defined(_WIN32)
+    if (stream->schannel) {
+        const int64_t result = keel_tls_schannel_peer_cn(
+            stream->schannel_session, output, capacity);
+        if (stream->failed || result == KEEL_TLS_SANSIO_ERR_VERIFY) {
+            return KEEL_TLS_VERIFICATION_FAILED;
+        }
+        if (result == KEEL_TLS_SANSIO_ERR_OOM) return KEEL_TLS_IO_FAILED;
+        if (result < 0) return KEEL_TLS_BAD_CONFIG;
+        return result;
+    }
+#endif
     if (stream->failed || !stream->peer_verified || TLS_CALL(SSL_get_verify_result)(stream->ssl) != X509_V_OK) {
         return KEEL_TLS_VERIFICATION_FAILED;
     }
@@ -1307,6 +1698,11 @@ static int64_t tls_transfer(int64_t handle, char* output, const char* input, int
     tls_stream_t* stream = (tls_stream_t*)(intptr_t)handle;
     if (stream->failed) return KEEL_TLS_IO_FAILED;
     if (!length) return 0;
+#if defined(_WIN32)
+    if (stream->schannel) {
+        return tls_schannel_transfer(stream, output, input, (size_t)length, deadline, wait);
+    }
+#endif
     tls_transfer_debug_t debug = {0};
     stream->transfer_debug = &debug;
     size_t transfer_length = (size_t)length;
@@ -1394,6 +1790,11 @@ int64_t keel_tls_recv_buffer(int64_t handle, int64_t buffer, uint64_t deadline) 
 static int32_t tls_close(int64_t handle, uint64_t deadline, bool wait_for_peer) {
     if (handle <= 0) return KEEL_TLS_IO_FAILED;
     tls_stream_t* stream = (tls_stream_t*)(intptr_t)handle;
+#if defined(_WIN32)
+    if (stream->schannel) {
+        return tls_schannel_close(stream, deadline, wait_for_peer);
+    }
+#endif
     keel_tls_status_t status = KEEL_TLS_OK;
     while (!stream->failed) {
         status = tls_ready(deadline);
