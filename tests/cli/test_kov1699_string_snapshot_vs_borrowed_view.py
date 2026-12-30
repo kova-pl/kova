@@ -94,7 +94,7 @@ fn main() {
     assert_eq(step_flow(), "step-1:step-2")
     assert_eq(direct_as_str(), "direct-return-snapshot-longer-than-22-bytes-0123456789")
     assert_eq(rvalue_as_str(), "")
-    let arena = ScopeArena.new("cli1699", ByteSize.kb(64) catch { assert(false); return }) catch {
+    let arena = ScopeArena.new("cli1699", ByteSize.b(64 * 1024)) catch {
         assert(false)
         return
     }
