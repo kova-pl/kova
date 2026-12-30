@@ -50,7 +50,8 @@ int main(void) {
     size_t n = strtoul(getenv("VT_N"), NULL, 10);
     load run = {.n = n, .items = calloc(n, sizeof(keel_sl_task_layout_t)),
                 .late = calloc(n, sizeof(uint64_t)), .status = 2};
-    keel_ws_sched_t *pool = keel_ws_sched_create(1, 0);
+    keel_sched_options_t options = {.flags = 1};
+    keel_ws_sched_t *pool = kova_ws_create_with_options(1, 0, &options);
     if (!pool || !run.items || !run.late) return 1;
     if (keel_ws_sched_spawn(pool, saturate, &run) != KEEL_SPAWN_OK ||
         !keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 200000000000ULL)) return 3;
