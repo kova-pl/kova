@@ -1,5 +1,6 @@
 """Run with python3 -B -m unittest tests.verify.fv_tv_backend.test_fv_tv_backend."""
 
+import platform
 import re
 import unittest
 
@@ -186,7 +187,8 @@ class ContractTests(MutantChecks):
 class BackendTests(unittest.TestCase):
     def test_live_backends(self):
         source, cases = vectors.program()
-        for backend in ("llvm", "direct"):
+        backends = ("llvm", "direct") if platform.machine().lower() in ("arm64", "aarch64") else ("llvm",)
+        for backend in backends:
             with self.subTest(backend=backend):
                 vectors.run(backend, source, cases)
 
