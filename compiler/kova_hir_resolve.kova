@@ -2286,6 +2286,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 total_abi += pann.abi_count
                 pann.destroy()
             } else if decl.kind == AST_IMPORT_DECL {
+                let is_pub_imp = (decl.flags & AST_FLAG_PUB) != 0
                 let spelling = arena.str_at(decl.data0)
                 let dependency = ctx.dependency_package(arena.file_id, spelling)
                 let ipath = dependency ?? hir_bound_import(arena.resolved_imports, spelling)
@@ -2301,14 +2302,65 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         let it = arena.node(arena.extra_at(hir_u32(item_start + j)))
                         let orig = arena.str_at(it.data0)
                         let local_name = if it.data1 != AST_NONE { arena.str_at(it.data1) } else { orig }
-                        hir_check_symbol_access(arena, hir, ipath, orig, it.span)
-                        hir_register_alias(hir, ctx, it.span, local_name, ipath + "." + orig)
+                        let (target_pkg, target_sym, _) = hir_resolve_reexport_target(hir, ctx, ipath, orig, it.span)
+                        hir_check_symbol_access(arena, hir, target_pkg, target_sym, it.span)
+                        let sym_status = hir_reexport_symbol_status(hir, ctx, target_pkg, target_sym)
+                        if is_pub_imp {
+                            if sym_status == 1 {
+                                hir.diags.error("E0925", it.span,
+                                    "cannot re-export private symbol `" + ipath + "." + orig + "`")
+                            } else if sym_status == 0 {
+                                hir.diags.error("E0201", it.span,
+                                    "cannot re-export unknown or private symbol `" + ipath + "." + orig + "`")
+                            } else if !str_eq(hir.module.pkg_name, "") {
+                                let rkey = "#reexport." + hir.module.pkg_name + ":" + local_name
+                                let rval = target_pkg + "." + target_sym
+                                if let Some(prev) = hir.attributes.get(rkey) {
+                                    if !str_eq(prev, rval) {
+                                        hir.diags.error("E0201", it.span,
+                                            "ambiguous public re-export `" + local_name + "` from `" +
+                                            prev + "` and `" + rval + "`")
+                                    }
+                                } else {
+                                    let _ = hir.attributes.insert(rkey, rval)
+                                    hir_record_access(hir, rkey + "=" + rval)
+                                }
+                            }
+                        } else if sym_status == 1 {
+                            hir.diags.error("E0986", it.span,
+                                "cannot import private type `" + ipath + "." + orig + "`")
+                        }
+                        hir_register_alias(hir, ctx, it.span, local_name, target_pkg + "." + target_sym)
                         j += 1
                     }
-                } else if !str_eq(alias, "") {
-                    hir_register_alias(hir, ctx, decl.span, alias, ipath)
-                } else if dependency.is_none() && ipath != spelling {
-                    hir_register_alias(hir, ctx, decl.span, hir_last_dot_segment(spelling), ipath)
+                } else {
+                    if is_pub_imp {
+                        if hir_internal_module(ipath) {
+                            hir.diags.error("E0925", decl.span,
+                                "cannot re-export internal module `" + ipath + "`")
+                        } else if !str_eq(hir.module.pkg_name, "") {
+                            let ns_alias = if !str_eq(alias, "") { alias } else { hir_last_dot_segment(spelling) }
+                            let nkey = "#reexport_ns." + hir.module.pkg_name + ":" + ns_alias
+                            if let Some(prev) = hir.attributes.get(nkey) {
+                                if !str_eq(prev, ipath) {
+                                    hir.diags.error("E0201", decl.span,
+                                        "ambiguous public re-export namespace `" + ns_alias +
+                                        "` from `" + prev + "` and `" + ipath + "`")
+                                }
+                            } else {
+                                let _ = hir.attributes.insert(nkey, ipath)
+                                hir_record_access(hir, nkey + "=" + ipath)
+                            }
+                            if str_eq(alias, "") {
+                                hir_record_access(hir, "#reexport_ns." + hir.module.pkg_name + ":*=" + ipath)
+                            }
+                        }
+                    }
+                    if !str_eq(alias, "") {
+                        hir_register_alias(hir, ctx, decl.span, alias, ipath)
+                    } else if dependency.is_none() && ipath != spelling {
+                        hir_register_alias(hir, ctx, decl.span, hir_last_dot_segment(spelling), ipath)
+                    }
                 }
             } else if decl.kind == AST_STRUCT_DECL {
                 let sname = arena.str_at(decl.data0)
@@ -4295,6 +4347,48 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
             })
         }
         i += 1
+    }
+
+    // Reject public re-exports that collide with local `pub` declarations.
+    if !str_eq(hir.module.pkg_name, "") {
+        let rpfx = "#reexport." + hir.module.pkg_name + ":"
+        let rpfx_len = str_len(rpfx)
+        for key in exp.access_keys {
+            if !str_starts_with(key, rpfx) { continue }
+            let klen = str_len(key)
+            let mut eq: i64 = -1
+            let mut ki: i64 = rpfx_len
+            while ki < klen {
+                if str_at(key, ki) == 61 { eq = ki; break }
+                ki += 1
+            }
+            if eq <= rpfx_len { continue }
+            let rname = str_slice(key, rpfx_len, eq)
+            let mut collides = false
+            for t in exp.types {
+                if t.name == rname && (t.sema_flags & 1073741824) == 0 { collides = true; break }
+            }
+            if !collides {
+                for f in exp.funcs {
+                    if f.name == rname && str_eq(f.owner_type, "") { collides = true; break }
+                }
+            }
+            if !collides {
+                for tr in exp.traits {
+                    if tr.name == rname { collides = true; break }
+                }
+            }
+            if !collides {
+                for c in exp.consts {
+                    if c.name == rname { collides = true; break }
+                }
+            }
+            if collides {
+                hir.diags.error("E0201", AstSpan { col: 1, line: 1, tok_start: 0, tok_end: 0, file_id: 0 },
+                    "ambiguous public re-export `" + rname + "` conflicts with local `pub` declaration in `" +
+                    hir.module.pkg_name + "`")
+            }
+        }
     }
 
     // 6. Export `pub`-reachable shared monomorphizations (`share-generics`)

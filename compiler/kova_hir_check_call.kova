@@ -1200,7 +1200,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     }
     if is_field_call {
         let mname = arena.str_at(field_node.data1)
-        // 1a. Qualified package function call (`pkg.foo(args...)`)
+        // 1a. Qualified package / aliased-namespace function call (`pkg.foo(...)`, `facade.api.foo(...)`)
         let recv_n = arena.node(field_node.data0)
         if recv_n.kind == AST_EXPR_IDENT {
             let rname = arena.str_at(recv_n.data0)
@@ -1211,6 +1211,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 if has_file_alias || (!ctx.global_by_name.contains(rname) && !ctx.type_by_name.contains(rname)) {
                     let qbase = ctx.resolve_import_alias(arena.file_id, rname)
                     let qfn = qbase + "." + mname
+                    if hir.attributes.contains("#reexport_ambig." + qfn) {
+                        hir.diags.error("E0201", field_node.span, "ambiguous public re-export `" + qfn + "`")
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                    }
                     let (target, bound) = ctx.lookup_call(hir, arena.file_id, qfn)
                     if let Some(fid) = target {
                         return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, qfn, fid, meth_targs_ast, a_start, a_len, expected)
@@ -1219,6 +1223,25 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         hir.diags.error("E0200", field_node.span, "unresolved identifier `" + ctx.import_display_name(arena.file_id, qfn) + "`")
                         return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                     }
+                }
+            }
+        } else if recv_n.kind == AST_EXPR_FIELD {
+            let (path_ok, root_name, tail_path) = hir_flatten_field_path(arena, field_node.data0)
+            if path_ok && !str_eq(tail_path, "") && st.lookup_local(root_name).is_none() {
+                let qroot = ctx.resolve_import_alias(arena.file_id, root_name)
+                let qns = qroot + "." + tail_path
+                let qfn = qns + "." + mname
+                if hir.attributes.contains("#reexport_ambig." + qfn) {
+                    hir.diags.error("E0201", field_node.span, "ambiguous public re-export `" + qfn + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                }
+                let (target, _bound) = ctx.lookup_call(hir, arena.file_id, qfn)
+                if let Some(fid) = target {
+                    return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, qfn, fid, meth_targs_ast, a_start, a_len, expected)
+                }
+                if hir.attributes.contains("#reexport_ns." + qroot + ":" + tail_path) && !ctx.global_by_name.contains(qfn) {
+                    hir.diags.error("E0200", field_node.span, "unresolved identifier `" + ctx.import_display_name(arena.file_id, qfn) + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                 }
             }
         }
@@ -4932,11 +4955,11 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         hir_unify_generic_param(hir, mf.ret_type, expected, targs)
     }
     let has_assocs = mf.is_generic && call_has_assoc_bounds(hir, ctx, method_fid)
-    let mut ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
+    let mut ret_ty = hir_subst_type_list_at(hir, mf.ret_type, targs, node.span)
     if mf.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
         if has_assocs { unify_assoc_input(hir, mf.ret_type, expected, targs) }
         else { hir_unify_generic_param(hir, ret_ty, expected, targs) }
-        ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
+        ret_ty = hir_subst_type_list_at(hir, mf.ret_type, targs, node.span)
     }
     if has_assocs { let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, false) }
     let mut cflags: u16 = if mf.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
@@ -4994,7 +5017,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             hir.params.index_get(hir_i64(arg_start) + ai).type_id
         } else { HIR_NONE }
         let mut p_exp = if p_raw != HIR_NONE {
-            hir_subst_type_list(hir, p_raw, targs)
+            hir_subst_type_list_at(hir, p_raw, targs, node.span)
         } else { HIR_NONE }
         let mut ae = first_arg
         if ai != 0 || ae == HIR_NONE {
@@ -5040,8 +5063,8 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             } else {
                 hir_unify_generic_param(hir, p_exp, aty, targs)
             }
-            ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
-            p_exp = hir_subst_type_list(hir, p_exp, targs)
+            ret_ty = hir_subst_type_list_at(hir, mf.ret_type, targs, node.span)
+            p_exp = hir_subst_type_list_at(hir, p_exp, targs, node.span)
         }
         if !check_slot_type(hir, ae, ai, label, p_raw_before_unify, p_exp) { had_arg_error = true }
         if mf.is_extern {
@@ -5070,7 +5093,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if mf.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
         if has_assocs { unify_assoc_input(hir, mf.ret_type, expected, targs) }
         else { hir_unify_generic_param(hir, ret_ty, expected, targs) }
-        ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
+        ret_ty = hir_subst_type_list_at(hir, mf.ret_type, targs, node.span)
     }
 
     if mf.is_generic && ((has_assocs && !infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, method_fid, targs, node.span, true)) ||
@@ -5078,7 +5101,7 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
 
-    if has_assocs { ret_ty = hir_subst_type_list(hir, mf.ret_type, targs) }
+    if has_assocs { ret_ty = hir_subst_type_list_at(hir, mf.ret_type, targs, node.span) }
     if mf.effects_of_param_mask != 0 {
         if cb_susp_mask != 0 {
             let susp_label = if !str_eq(cb_susp_names, "") { cb_susp_names } else { "suspending callback" }
@@ -5136,11 +5159,11 @@ fn check_resolved_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     let as_ = hir.push_extra_vec(args_out)
     if infer_ctor && targs.index_get(0) == HIR_NONE {
         targs.index_set(0, hir.pool.fresh_infer())
-        ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
+        ret_ty = hir_subst_type_list_at(hir, mf.ret_type, targs, node.span)
     } else if variable != HIR_NONE {
         if targs.index_get(0) == HIR_NONE {
             targs.index_set(0, variable)
-            ret_ty = hir_subst_type_list(hir, mf.ret_type, targs)
+            ret_ty = hir_subst_type_list_at(hir, mf.ret_type, targs, node.span)
         } else {
             let _ = hir_bind_receiver(hir, ctx, cur_st, recv_ty, targs.index_get(0))
         }
@@ -5201,7 +5224,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     }
 
     let mut cur_st = st
-    let mut ret_ty = hir_subst_type_list(hir, f.ret_type, expl_targs)
+    let mut ret_ty = hir_subst_type_list_at(hir, f.ret_type, expl_targs, node.span)
     let inferred_targs = DomainVec[u32].with_capacity(hir_i64(f.type_param_len) + 1)
     defer inferred_targs.destroy()
     let mut it_i: i64 = 0
@@ -5213,7 +5236,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if f.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
         if has_assocs { unify_assoc_input(hir, f.ret_type, expected, inferred_targs) }
         else { hir_unify_generic_param(hir, ret_ty, expected, inferred_targs) }
-        ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
+        ret_ty = hir_subst_type_list_at(hir, f.ret_type, inferred_targs, node.span)
     }
 
     if has_assocs { let _ = infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, false) }
@@ -5229,7 +5252,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             hir.params.index_get(hir_i64(f.param_start) + ai).type_id
         } else { HIR_NONE }
         let p_raw = p_exp
-        p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
+        p_exp = hir_subst_type_list_at(hir, p_exp, inferred_targs, node.span)
         let saved_allow_move_fn_ref = cur_st.allow_fn_ref_move_param
         let is_std_testing_det = str_eq(hir.pool.sym_text(f.link_sym),
             hir_mangle_fn_link("std.testing", "with_deterministic", false, false, false)) ||
@@ -5265,8 +5288,8 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             } else {
                 hir_unify_generic_param(hir, p_exp, aty, inferred_targs)
             }
-            ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
-            p_exp = hir_subst_type_list(hir, p_exp, inferred_targs)
+            ret_ty = hir_subst_type_list_at(hir, f.ret_type, inferred_targs, node.span)
+            p_exp = hir_subst_type_list_at(hir, p_exp, inferred_targs, node.span)
         }
         if !check_slot_type(hir, ae, ai, label, p_raw_before_unify, p_exp) { had_arg_error = true }
         if f.is_extern {
@@ -5301,7 +5324,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if f.is_generic && expected != HIR_NONE && !hir.pool.is_error_or_unknown(expected) {
         if has_assocs { unify_assoc_input(hir, f.ret_type, expected, inferred_targs) }
         else { hir_unify_generic_param(hir, ret_ty, expected, inferred_targs) }
-        ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs)
+        ret_ty = hir_subst_type_list_at(hir, f.ret_type, inferred_targs, node.span)
     }
 
     if f.is_generic && ((has_assocs && !infer_call_assoc_equalities(hir, ctx, cur_st.fn_def_id, fid, inferred_targs, node.span, true)) ||
@@ -5309,7 +5332,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
         return (hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0), cur_st)
     }
 
-    if has_assocs { ret_ty = hir_subst_type_list(hir, f.ret_type, inferred_targs) }
+    if has_assocs { ret_ty = hir_subst_type_list_at(hir, f.ret_type, inferred_targs, node.span) }
     if f.effects_of_param_mask != 0 {
         if cb_susp_mask != 0 {
             let susp_label = if !str_eq(cb_susp_names, "") { cb_susp_names } else { "suspending callback" }

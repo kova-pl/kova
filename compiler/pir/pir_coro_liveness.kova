@@ -87,6 +87,8 @@ impl CoroLive {
         let accesses = DomainVec[Access].with_capacity(ids.len())
         defer edges.drop()
         defer accesses.drop()
+        let mut live_words = zeros(blocks * self.stride)
+        defer live_words.drop()
         // Both lists follow emission order. Only the address passed as the
         // child's output defines the result. A later borrow must pin it.
         let mut output: i64 = 0
@@ -180,6 +182,9 @@ impl CoroLive {
                 if (across & bit(slot)) != 0 { let _ = self.persistent.set(slot, true) }
                 if (captures & bit(slot)) != 0 { self.pin(slot) }
             }
+            for b in 0..blocks {
+                live_words.index_set(b * self.stride + w, incoming.index_get(b))
+            }
             // A write can also clobber a value between suspend points.
             // Record live-after at every definition, including phi copies.
             let mut k = accesses.len()
@@ -194,6 +199,31 @@ impl CoroLive {
                 if a.slot / 64 == w {
                     let m = bit(a.slot)
                     outgoing.index_set(a.block, if a.write { live & ~m } else { live | m })
+                }
+            }
+        }
+        // Every pair of values simultaneously live at a block entry
+        // interferes. This covers resume phis, cancellation drain entries
+        // and cleanup continuations even when both values are read-only in the
+        // generated state machine. Compare all words so a pair can never alias
+        // merely because its slots fall in different 64-bit words.
+        for b in 0..blocks {
+            let block_base = b * self.stride
+            for wi in 0..self.stride {
+                let live = live_words.index_get(block_base + wi)
+                if live == 0 { continue }
+                for j in 0..64 {
+                    let m = bit(j)
+                    if (live & m) == 0 { continue }
+                    let slot = wi * 64 + j
+                    if slot >= self.persistent.len() { break }
+                    let row = slot * self.stride
+                    for wk in 0..self.stride {
+                        let mut add = live_words.index_get(block_base + wk)
+                        if wk == wi { add = add & ~m }
+                        if add == 0 { continue }
+                        let _ = self.conflict.set(row + wk, self.conflict.index_get(row + wk) | add)
+                    }
                 }
             }
         }

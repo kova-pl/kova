@@ -181,6 +181,24 @@ typedef struct kova_llvm_bridge_pir_options {
     const char *module_name;      /* nullable -> "<pir>" */
 } kova_llvm_bridge_pir_options;
 
+enum {
+    KOVA_CGU_AN_FLAG_ADDRESS_TAKEN = 1u << 0, KOVA_CGU_AN_FLAG_MONO_SPEC = 1u << 1,
+    KOVA_CGU_AN_FLAG_PRUNABLE_LOCAL = 1u << 2, KOVA_CGU_AN_FLAG_HAS_SL_CHILD = 1u << 3,
+    KOVA_CGU_AN_FLAG_REQUIRES_RAW_SSA = 1u << 4, KOVA_CGU_AN_FLAG_VTABLE_TARGET = 1u << 5,
+    KOVA_CGU_AN_FLAG_MASK = (1u << 6) - 1u
+};
+enum {
+    KOVA_CGU_AN_EDGE_DIRECT_CALL = 0u, KOVA_CGU_AN_EDGE_INDIRECT_ADDR = 1u,
+    KOVA_CGU_AN_EDGE_SL_CHILD = 2u, KOVA_CGU_AN_EDGE_SPAWN_INIT = 3u,
+    KOVA_CGU_AN_EDGE_TLS_DTOR = 4u, KOVA_CGU_AN_EDGE_KIND_COUNT = 5u
+};
+typedef struct CguAnalysisV1 {
+    uint32_t version, fn_count, edge_count, sym_count;
+    size_t blob_addr, blob_len;
+    const uint32_t *flags, *symbol_fn, *sl_parent, *edge_offsets, *edge_targets;
+    const uint8_t *edge_kinds;
+} CguAnalysisV1;
+
 #ifndef KOVA_LLVM_BRIDGE_USE_STUBS
 /* Executables using object emission or linking must dispatch
  * "__internal_llvm_worker <request>" to this function and return its exit code.
@@ -220,6 +238,10 @@ kova_llvm_bridge_status kova_llvm_bridge_cgu_load_ir(
 kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir(
     kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
     const kova_llvm_bridge_pir_options *options, kova_llvm_bridge_error *error);
+kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    kova_llvm_bridge_error *error);
 /* Load bitcode with an empty triple and data layout into a native CGU.
  * The caller must supply IR lowered for a portable 64-bit native ABI. */
 kova_llvm_bridge_status kova_llvm_bridge_cgu_load_portable_bitcode(
@@ -373,6 +395,12 @@ static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir(
     (void)options;
     return kova_llvm_bridge_stub_error(error);
 }
+
+static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    kova_llvm_bridge_error *error)
+{ (void)analysis; return kova_llvm_bridge_cgu_lower_pir(cgu, pir_blob, pir_size, options, error); }
 
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_optimize(
     kova_llvm_bridge_cgu *cgu, uint32_t opt_level, kova_llvm_bridge_error *error)

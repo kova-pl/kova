@@ -2240,9 +2240,8 @@ fn const_eval_term(hir: TypedHir, name: String, targs: DomainVec[u32], span: Ast
     return stack.index_get(0)
 }
 
-fn subst_const_expr(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
+fn subst_const_expr(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], span: AstSpan) -> TypeId {
     let row = hir.pool.type_row(tid)
-    let span = AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 }
     let term = const_eval_term(hir, hir.pool.sym_text(row.name_sym), targs, span)
     if term == "" { return HIR_TID_ERROR }
     if str_starts_with(term, "(") { return hir.pool.intern_type_param("$cexpr$" + term, row.first) }
@@ -2268,10 +2267,10 @@ pub fn hir_array_const_len(hir: TypedHir, tid: TypeId, span: AstSpan) -> u32 {
     return hir_u32(value)
 }
 
-pub fn hir_subst_array_len(hir: TypedHir, length: u32, targs: DomainVec[u32]) -> u32 {
+pub fn hir_subst_array_len_at(hir: TypedHir, length: u32, targs: DomainVec[u32], span: AstSpan) -> u32 {
     let mut arg = HIR_NONE
     if (length & 3221225472) == 3221225472 {
-        arg = subst_const_expr(hir, length & 1073741823, targs)
+        arg = subst_const_expr(hir, length & 1073741823, targs, span)
     } else if (length & 2147483648) != 0 {
         let idx = hir_i64(length & 2147483647)
         if idx < targs.len() { arg = targs.index_get(idx) }
@@ -2283,7 +2282,15 @@ pub fn hir_subst_array_len(hir: TypedHir, length: u32, targs: DomainVec[u32]) ->
     if row.kind == HIR_TY_PARAM && row.tag_bits == 0 && hir_const_term(hir, arg) == "" {
         return 2147483648 | row.first
     }
-    return hir_array_const_len(hir, arg, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
+    return hir_array_const_len(hir, arg, span)
+}
+
+pub fn hir_subst_array_len(hir: TypedHir, length: u32, targs: DomainVec[u32]) -> u32 {
+    return hir_subst_array_len_at(hir, length, targs, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
+}
+
+pub fn hir_subst_type_list_at(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], span: AstSpan) -> TypeId {
+    return hir_subst_type_at(hir, tid, targs, HIR_NONE, span)
 }
 
 pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
@@ -2293,13 +2300,19 @@ pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) ->
 // With an inference variable, replace only that identity. Enclosing generic
 // parameters (including array lengths) belong to the caller and stay intact.
 pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variable: TypeId) -> TypeId {
+    return hir_subst_type_at(hir, tid, targs, variable, AstSpan { tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0 })
+}
+
+pub fn hir_subst_type_at(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variable: TypeId, span: AstSpan) -> TypeId {
     if tid == HIR_NONE || targs.len() == 0 { return tid }
     if tid == variable { return targs.index_get(0) }
     let r = hir.pool.type_row(tid)
     if variable == HIR_NONE && r.kind == HIR_TY_PARAM {
         let name = hir.pool.sym_text(r.name_sym)
         if str_starts_with(name, "$const$") { return tid }
-        if str_starts_with(name, "$cexpr$") { return subst_const_expr(hir, tid, targs) }
+        if str_starts_with(name, "$cexpr$") {
+            return subst_const_expr(hir, tid, targs, span)
+        }
         let pidx = hir_i64(r.first)
         if pidx >= 0 && pidx < targs.len() {
             let sub = targs.index_get(pidx)
@@ -2308,56 +2321,58 @@ pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variabl
         return tid
     }
     if r.kind == HIR_TY_OPT {
-        return hir.pool.intern_opt(hir_subst_type(hir, r.first, targs, variable))
+        return hir.pool.intern_opt(hir_subst_type_at(hir, r.first, targs, variable, span))
     }
     if r.kind == HIR_TY_RES {
         return hir.pool.intern_res(
-            hir_subst_type(hir, r.first, targs, variable),
-            hir_subst_type(hir, r.second, targs, variable),
+            hir_subst_type_at(hir, r.first, targs, variable, span),
+            hir_subst_type_at(hir, r.second, targs, variable, span),
         )
     }
     if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT {
-        return hir.pool.intern_slice(hir_subst_type(hir, r.first, targs, variable), r.kind == HIR_TY_SLICE_MUT)
+        return hir.pool.intern_slice(hir_subst_type_at(hir, r.first, targs, variable, span), r.kind == HIR_TY_SLICE_MUT)
     }
     if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
-        return hir.pool.intern_ptr(hir_subst_type(hir, r.first, targs, variable), r.kind == HIR_TY_PTR_MUT)
+        return hir.pool.intern_ptr(hir_subst_type_at(hir, r.first, targs, variable, span), r.kind == HIR_TY_PTR_MUT)
     }
     if r.kind == HIR_TY_REF {
-        return hir.pool.intern_ref(hir_subst_type(hir, r.first, targs, variable), r.tag_bits)
+        return hir.pool.intern_ref(hir_subst_type_at(hir, r.first, targs, variable, span), r.tag_bits)
     }
     if r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir.pool.intern_maybe_uninit(hir_subst_type(hir, r.first, targs, variable))
+        return hir.pool.intern_maybe_uninit(hir_subst_type_at(hir, r.first, targs, variable, span))
     }
     if r.kind == HIR_TY_ARRAY {
-        let arr_len = if variable == HIR_NONE { hir_subst_array_len(hir, r.second, targs) } else { r.second }
+        let arr_len = if variable == HIR_NONE { hir_subst_array_len_at(hir, r.second, targs, span) } else { r.second }
         if arr_len == HIR_NONE { return HIR_TID_ERROR }
-        return hir.pool.intern_array(hir_subst_type(hir, r.first, targs, variable), arr_len)
+        return hir.pool.intern_array(hir_subst_type_at(hir, r.first, targs, variable, span), arr_len)
     }
     if r.kind == HIR_TY_TUPLE && r.extra_len > 0 {
         let elems = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
         defer elems.destroy()
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            elems.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
+            elems.push(hir_subst_type_at(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable, span))
             i += 1
         }
         return hir.pool.intern_tuple(elems)
     }
     if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.def_id != HIR_NONE {
-        let base_tid = hir.types.index_get(hir_i64(r.def_id)).type_id
+        let td = hir.types.index_get(hir_i64(r.def_id))
+        let base_tid = td.type_id
         let new_args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
         defer new_args.destroy()
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            new_args.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
+            new_args.push(hir_subst_type_at(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable, span))
             i += 1
         }
-        return hir_checked_generic_inst(hir, base_tid, new_args, hir.types.index_get(hir_i64(r.def_id)).span)
+        let inst_span = if span.line > 0 { span } else { td.span }
+        return hir_checked_generic_inst(hir, base_tid, new_args, inst_span)
     }
     if r.kind == HIR_TY_FIELD_PROJ {
         return hir.pool.intern_field_proj(
-            hir_subst_type(hir, r.first, targs, variable),
-            hir_subst_type(hir, r.second, targs, variable),
+            hir_subst_type_at(hir, r.first, targs, variable, span),
+            hir_subst_type_at(hir, r.second, targs, variable, span),
         )
     }
     if r.kind == HIR_TY_ERRUNION && r.extra_len > 0 {
@@ -2365,7 +2380,7 @@ pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variabl
         defer members.destroy()
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            members.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
+            members.push(hir_subst_type_at(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable, span))
             i += 1
         }
         return hir.pool.intern_errunion(members)
@@ -2375,10 +2390,10 @@ pub fn hir_subst_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32], variabl
         defer ps.destroy()
         let mut i: i64 = 0
         while i < hir_i64(r.extra_len) {
-            ps.push(hir_subst_type(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable))
+            ps.push(hir_subst_type_at(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs, variable, span))
             i += 1
         }
-        return hir.pool.intern_fn_type(r.tag_bits, ps, hir_subst_type(hir, r.first, targs, variable))
+        return hir.pool.intern_fn_type(r.tag_bits, ps, hir_subst_type_at(hir, r.first, targs, variable, span))
     }
     return tid
 }

@@ -1569,8 +1569,9 @@ Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, s
     });
 }
 
-Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
-                                      const kova_llvm_bridge_pir_options* options, Error* error) {
+Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                      const kova_llvm_bridge_pir_options* options,
+                      const CguAnalysisV1* analysis, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
@@ -1587,8 +1588,12 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         const char* parse_err = nullptr;
         if (!kova::cbpir::CbpirView::parse(pir_blob, pir_size, view, &parse_err))
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR, parse_err ? parse_err : "invalid CBPIR v1 blob");
+        std::string lower_err;
+        if (analysis && !kova::pir::validate_cgu_analysis(view, pir_blob, pir_size, analysis, lower_err))
+            return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, lower_err);
 
         kova::pir::PirLowerConfig cfg;
+        cfg.analysis = analysis;
         cfg.opt_level = options->opt_level;
         cfg.flags = options->flags;
         cfg.sanitizer = options->sanitizer;
@@ -1628,7 +1633,6 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         module->setTargetTriple(triple);
         module->setDataLayout(dl);
 
-        std::string lower_err;
         const auto lower_status = run_with_worker_stack([&] {
             if (!kova::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
                 return fail(error, KOVA_LLVM_BRIDGE_INVALID_IR,
@@ -1653,6 +1657,15 @@ Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* 
         cgu->state = State::Loaded;
         return KOVA_LLVM_BRIDGE_OK;
     });
+}
+Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                                      const kova_llvm_bridge_pir_options* options, Error* error) {
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, nullptr, error);
+}
+Status kova_llvm_bridge_cgu_lower_pir_analyzed(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob,
+                                               size_t pir_size, const kova_llvm_bridge_pir_options* options,
+                                               const CguAnalysisV1* analysis, Error* error) {
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, error);
 }
 
 Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, const char* path, Error* error) {

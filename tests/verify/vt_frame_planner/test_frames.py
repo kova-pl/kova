@@ -32,6 +32,31 @@ def build(source, output, *flags):
         *flags, "-o", output)
 
 
+def sl_body(ir, symbol):
+    match = re.search(rf"^define [^\n]*{re.escape(symbol)}\(.*?^}}", ir, re.M | re.S)
+    if match is None:
+        raise AssertionError(f"missing {symbol}")
+    return match.group()
+
+
+def alloc_size(ir, symbol):
+    sizes = re.findall(r"@keel_task_frame_alloc\(ptr [^,]+, i64 (\d+),", sl_body(ir, symbol))
+    if len(sizes) != 1:
+        raise AssertionError(f"{symbol}: expected one frame allocation, saw {sizes}")
+    return int(sizes[0])
+
+
+def frame_type_line(ir, name):
+    match = re.search(rf'^%"(?:struct\.)?{re.escape(name)}\$Frame" = type (.*)$', ir, re.M)
+    if match is None:
+        raise AssertionError(f"missing {name}$Frame")
+    return match.group(1)
+
+
+def frame_field_count(ir, name, field):
+    return frame_type_line(ir, name).count(field)
+
+
 class FrameTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -142,6 +167,8 @@ class CleanupTests(unittest.TestCase):
     def check_drops(self, source, entry, initialized, early_drops, result):
         """Compare snapshots immediately before and after each cancellation."""
         yields = len(initialized)
+        package = re.search(r"^package\s+([A-Za-z0-9_.]+)", Path(source).read_text(encoding="utf-8"),
+                            re.M).group(1).replace(".", "_")
         with tempfile.TemporaryDirectory() as tmp:
             obj = Path(tmp) / "owned.o"
             exe = Path(tmp) / "drive"
@@ -149,7 +176,7 @@ class CleanupTests(unittest.TestCase):
             runtime = KOVA.parent / ("libkova_rt.dylib" if sys.platform == "darwin"
                                      else "libkova_rt.so")
             run(os.environ.get("CC", "cc"), "-I", "runtime/abi/include", "-I", "runtime/native",
-                f"-DYIELDS={yields}", f"-DINIT=kova_fn_vt_owned__{entry}$sl_init",
+                f"-DYIELDS={yields}", f"-DINIT=kova_fn_{package}__{entry}$sl_init",
                 HERE / "drive.c", obj, runtime,
                 f"-Wl,-rpath,{runtime.parent}", "-o", exe)
             rows = [list(map(int, line.split())) for line in run(exe).splitlines()]
@@ -187,6 +214,42 @@ class CleanupTests(unittest.TestCase):
             source = Path(tmp) / "wide.kova"
             source.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
             self.check_drops(source, "wide", ids, {}, sum(ids))
+
+    def test_packed_phases_cancel_drops(self):
+        source = HERE / "packed_owned.kova"
+        self.check_drops(source, "packed", [1, 2, 3], {}, 224471)
+        with tempfile.TemporaryDirectory() as tmp:
+            llvm = Path(tmp) / "packed_owned.ll"
+            build(source, llvm, "--emit-llvm", "--shared")
+            ir = llvm.read_text(encoding="utf-8")
+        packed = alloc_size(ir, '@"kova_fn_vt_packed_owned__packed$sl_init"')
+        unpacked = alloc_size(ir, '@"kova_fn_vt_packed_owned__unpacked$sl_init"')
+        self.assertLessEqual(packed * 100, unpacked * 80)
+        self.assertEqual(frame_field_count(ir, "packed", "[512 x i64]"), 1)
+        self.assertEqual(frame_field_count(ir, "unpacked", "[512 x i64]"), 3)
+
+
+class PackingTests(unittest.TestCase):
+    def test_multiphase_frame_packing(self):
+        source = HERE / "packed.kova"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "packed"
+            build(source, exe)
+            run(exe)
+            llvm = Path(tmp) / "packed.ll"
+            build(source, llvm, "--emit-llvm")
+            ir = llvm.read_text(encoding="utf-8")
+            repeat = Path(tmp) / "packed_repeat.ll"
+            run(KOVA, "build", source, "--coro-mode=stackless", "--opt=0", "--verify-llvm",
+                "--emit-llvm", "-o", repeat, KOVA_NO_CACHE="1")
+            repeat_ir = repeat.read_text(encoding="utf-8")
+        packed = alloc_size(ir, '@"kova_fn_vt_packed__packed_phases$sl_init"')
+        unpacked = alloc_size(ir, '@"kova_fn_vt_packed__unpacked_phases$sl_init"')
+        self.assertLessEqual(packed * 100, unpacked * 80)
+        self.assertEqual(frame_field_count(ir, "packed_phases", "[512 x i64]"), 1)
+        self.assertEqual(frame_field_count(ir, "unpacked_phases", "[512 x i64]"), 3)
+        self.assertEqual(frame_type_line(ir, "packed_phases"),
+                         frame_type_line(repeat_ir, "packed_phases"))
 
 
 if __name__ == "__main__":

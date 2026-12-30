@@ -1,0 +1,712 @@
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test --sanitize=mem tests/wave052/arch_a9/test_sim_replay_ser.kova && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
+
+import std.bytes.{from_utf8}
+import std.collections.{Vec}
+import std.fmt.{Buf, FmtErr, fmt_bool, fmt_i64, fmt_u64}
+import std.mem.{ArenaMgr, ByteSize}
+import std.os.{host_arch, host_os}
+import std.testing.sim.{CLOCK_ADVANCE, DecisionLog, STEP_TASK}
+import std.testing.sim.replay.{
+    REPLAY_ENVELOPE_SCHEMA,
+    ReplayEnvelope,
+    UncontrolledInputKind,
+    uncontrolled_kind_name,
+}
+import std.testing.sim.scoped.{SimWorld, clock_cap_slot, obs_cap_slot, rng_cap_slot}
+import std.text.{byte_slice, contains}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+const LARGE_TRACE_INPUTS: i64 = 100000
+
+fn ref_json_hex_nibble(n: u8) -> String {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    return "f"
+}
+
+fn ref_json_quote(s: String) -> String {
+    let bytes = s.as_bytes()
+    let mut out = Buf.with_capacity(bytes.len().checked_add(2) ?? bytes.len())
+    out.push_str("\"")
+    let mut seg: i64 = 0
+    let mut i: i64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 34 || b == 92 || b < 32 {
+            if i > seg {
+                out.push_str(byte_slice(s, seg, i))
+            }
+            if b == 34 {
+                out.push_str("\\\"")
+            } else if b == 92 {
+                out.push_str("\\\\")
+            } else if b == 10 {
+                out.push_str("\\n")
+            } else if b == 13 {
+                out.push_str("\\r")
+            } else if b == 9 {
+                out.push_str("\\t")
+            } else {
+                out.push_str("\\u00")
+                out.push_str(ref_json_hex_nibble((b >> 4) & 15))
+                out.push_str(ref_json_hex_nibble(b & 15))
+            }
+            seg = i + 1
+        }
+        i += 1
+    }
+    if bytes.len() > seg {
+        out.push_str(byte_slice(s, seg, bytes.len()))
+    }
+    out.push_str("\"")
+    return out.into_string()
+}
+
+struct RefClockEntry {
+    step: i64,
+    virtual_ns: i64,
+    tag: String,
+}
+
+struct RefScheduleEntry {
+    kind_name: String,
+    subject: u64,
+    value: u64,
+    payload_len: i64,
+}
+
+struct RefInputEntry {
+    seq: i64,
+    kind: String,
+    subject: u64,
+    value: i64,
+    detail: String,
+}
+
+struct RefUncontrolledEntry {
+    kind_name: String,
+    symbol: String,
+    source_site: String,
+    detail: String,
+    at_virtual_ns: i64,
+}
+
+struct RefEnvelope {
+    seed_val: u64,
+    target_os_val: String,
+    target_arch_val: String,
+    target_platform_val: String,
+    fidelity_name: String,
+    clock_managed_val: bool,
+    rng_managed_val: bool,
+    obs_managed_val: bool,
+    sim_world_hash_val: u64,
+    schedule_transcript_hash_val: u64,
+    replay_token_val: String,
+    virtual_clock_trace: Vec[RefClockEntry],
+    schedule_steps: Vec[RefScheduleEntry],
+    input_sequence: Vec[RefInputEntry],
+    uncontrolled_inputs: Vec[RefUncontrolledEntry],
+}
+
+impl RefEnvelope {
+    fn new(seed: u64) -> RefEnvelope {
+        let os = host_os()
+        let arch = host_arch()
+        return RefEnvelope {
+            seed_val: seed,
+            target_os_val: os,
+            target_arch_val: arch,
+            target_platform_val: os + "-" + arch,
+            fidelity_name: "controlled_sim_only",
+            clock_managed_val: true,
+            rng_managed_val: true,
+            obs_managed_val: true,
+            sim_world_hash_val: 0,
+            schedule_transcript_hash_val: 0,
+            replay_token_val: "",
+            virtual_clock_trace: Vec[RefClockEntry].new(),
+            schedule_steps: Vec[RefScheduleEntry].new(),
+            input_sequence: Vec[RefInputEntry].new(),
+            uncontrolled_inputs: Vec[RefUncontrolledEntry].new(),
+        }
+    }
+
+    fn to_json(self) -> String {
+        let mut out = Buf.with_capacity(512)
+        out.push_str("{\"schema\":")
+        out.push_str(ref_json_quote(REPLAY_ENVELOPE_SCHEMA))
+        out.push_str(",\"seed\":")
+        out.push_str(fmt_u64(self.seed_val))
+        out.push_str(",\"platform\":{\"os\":")
+        out.push_str(ref_json_quote(self.target_os_val))
+        out.push_str(",\"arch\":")
+        out.push_str(ref_json_quote(self.target_arch_val))
+        out.push_str(",\"target\":")
+        out.push_str(ref_json_quote(self.target_platform_val))
+        out.push_str("},\"replay_fidelity\":")
+        out.push_str(ref_json_quote(self.fidelity_name))
+        out.push_str(",\"full_production_replay_guaranteed\":false")
+        out.push_str(",\"capabilities\":{\"clock_managed\":")
+        out.push_str(fmt_bool(self.clock_managed_val))
+        out.push_str(",\"rng_managed\":")
+        out.push_str(fmt_bool(self.rng_managed_val))
+        out.push_str(",\"obs_managed\":")
+        out.push_str(fmt_bool(self.obs_managed_val))
+        out.push_str("},\"virtual_clock_trace\":[")
+        let clk_slice = self.virtual_clock_trace.as_slice()
+        let mut i: i64 = 0
+        while i < clk_slice.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("{\"step\":")
+            out.push_str(fmt_i64(clk_slice[i].step))
+            out.push_str(",\"virtual_ns\":")
+            out.push_str(fmt_i64(clk_slice[i].virtual_ns))
+            out.push_str(",\"tag\":")
+            out.push_str(ref_json_quote(clk_slice[i].tag))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("],\"schedule_trace\":{\"steps\":")
+        out.push_str(fmt_i64(self.schedule_steps.len()))
+        out.push_str(",\"transcript_hash\":")
+        out.push_str(fmt_u64(self.schedule_transcript_hash_val))
+        out.push_str(",\"sim_world_hash\":")
+        out.push_str(fmt_u64(self.sim_world_hash_val))
+        out.push_str(",\"replay_token\":")
+        out.push_str(ref_json_quote(self.replay_token_val))
+        out.push_str(",\"decisions\":[")
+        let sch_slice = self.schedule_steps.as_slice()
+        i = 0
+        while i < sch_slice.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("{\"kind\":")
+            out.push_str(ref_json_quote(sch_slice[i].kind_name))
+            out.push_str(",\"subject\":")
+            out.push_str(fmt_u64(sch_slice[i].subject))
+            out.push_str(",\"value\":")
+            out.push_str(fmt_u64(sch_slice[i].value))
+            out.push_str(",\"payload_len\":")
+            out.push_str(fmt_i64(sch_slice[i].payload_len))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("]},\"input_sequence\":[")
+        let in_slice = self.input_sequence.as_slice()
+        i = 0
+        while i < in_slice.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("{\"seq\":")
+            out.push_str(fmt_i64(in_slice[i].seq))
+            out.push_str(",\"kind\":")
+            out.push_str(ref_json_quote(in_slice[i].kind))
+            out.push_str(",\"subject\":")
+            out.push_str(fmt_u64(in_slice[i].subject))
+            out.push_str(",\"value\":")
+            out.push_str(fmt_i64(in_slice[i].value))
+            out.push_str(",\"detail\":")
+            out.push_str(ref_json_quote(in_slice[i].detail))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("],\"predicate\":null")
+        out.push_str(",\"uncontrolled_inputs\":[")
+        let ui_slice = self.uncontrolled_inputs.as_slice()
+        i = 0
+        while i < ui_slice.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str("{\"kind\":")
+            out.push_str(ref_json_quote(ui_slice[i].kind_name))
+            out.push_str(",\"symbol\":")
+            out.push_str(ref_json_quote(ui_slice[i].symbol))
+            out.push_str(",\"source_site\":")
+            out.push_str(ref_json_quote(ui_slice[i].source_site))
+            out.push_str(",\"detail\":")
+            out.push_str(ref_json_quote(ui_slice[i].detail))
+            out.push_str(",\"at_virtual_ns\":")
+            out.push_str(fmt_i64(ui_slice[i].at_virtual_ns))
+            out.push_str("}")
+            i += 1
+        }
+        out.push_str("],\"replay_limitations\":[")
+        let mut lims = Vec[String].new()
+        defer lims.drop()
+        lims.push(
+            "Scoped replay boundary: deterministic reproduction applies only within controlled SimWorld/SimUniverse capabilities on matching target platform (" +
+            self.target_platform_val +
+            "); full production deterministic replay is NOT guaranteed.",
+        )
+        if !self.clock_managed_val {
+            lims.push("Unbound clock capability: monotonic clock reads hit live host time rather than virtual simulation time.")
+        }
+        if !self.rng_managed_val {
+            lims.push("Unbound rng capability: random draws hit live host entropy rather than seeded deterministic RNG.")
+        }
+        if !self.obs_managed_val {
+            lims.push("Unbound obs capability: observation ledger was not attached to a SimWorld transcript.")
+        }
+        i = 0
+        while i < ui_slice.len() {
+            let mut lim = Buf.with_capacity(128)
+            lim.push_str("Uncontrolled input [")
+            lim.push_str(ui_slice[i].kind_name)
+            lim.push_str("] ")
+            lim.push_str(ui_slice[i].symbol)
+            lim.push_str(" at ")
+            lim.push_str(ui_slice[i].source_site)
+            lim.push_str(": ")
+            lim.push_str(ui_slice[i].detail)
+            lims.push(lim.into_string())
+            i += 1
+        }
+        let lim_slice = lims.as_slice()
+        i = 0
+        while i < lim_slice.len() {
+            if i > 0 { out.push_str(",") }
+            out.push_str(ref_json_quote(lim_slice[i]))
+            i += 1
+        }
+        out.push_str("]}")
+        return out.into_string()
+    }
+
+    fn destroy(move self) -> void {
+        self.drop()
+    }
+}
+
+impl Drop for RefEnvelope {
+    fn drop(move self) -> void {
+        let RefEnvelope {
+            seed_val: _,
+            target_os_val: _,
+            target_arch_val: _,
+            target_platform_val: _,
+            fidelity_name: _,
+            clock_managed_val: _,
+            rng_managed_val: _,
+            obs_managed_val: _,
+            sim_world_hash_val: _,
+            schedule_transcript_hash_val: _,
+            replay_token_val: _,
+            virtual_clock_trace: move clk,
+            schedule_steps: move sch,
+            input_sequence: move inputs,
+            uncontrolled_inputs: move ui,
+        } = move self
+        clk.drop()
+        sch.drop()
+        inputs.drop()
+        ui.drop()
+    }
+}
+
+fn append_utf8_bytes(mut out: Vec[u8], text: String) -> void {
+    let raw = text.as_bytes()
+    let mut i: i64 = 0
+    while i < raw.len() {
+        out.push(raw[i])
+        i += 1
+    }
+}
+
+fn append_ascii_a(mut out: Buf, count: i64) -> void {
+    let chunk = "aaaaaaaaaaaaaaaa"
+    let mut remaining = count
+    while remaining >= 16 {
+        out.push_str(chunk)
+        remaining -= 16
+    }
+    while remaining > 0 {
+        out.push_str("a")
+        remaining -= 1
+    }
+}
+
+fn long_unescaped_text() -> String {
+    let mut out = Buf.with_capacity(200)
+    append_ascii_a(mut out, 200)
+    return out.into_string()
+}
+
+fn long_json_probe_text() -> String {
+    let mut out = Buf.with_capacity(610)
+    append_ascii_a(mut out, 200)
+    out.push_str("\"")
+    append_ascii_a(mut out, 200)
+    out.push_str("\"")
+    append_ascii_a(mut out, 200)
+    return out.into_string()
+}
+
+fn long_json_control_text() -> String {
+    let mut out = Buf.with_capacity(600)
+    let mut i = 0
+    while i < 25 {
+        append_ascii_a(mut out, 22)
+        out.push_str("\"")
+        i += 1
+    }
+    append_ascii_a(mut out, 4)
+    return out.into_string()
+}
+
+fn build_escape_probe() -> String {
+    let mut raw = Vec[u8].new()
+    defer raw.drop()
+    let mut b: u8 = 0
+    while b < 32 {
+        raw.push(b)
+        b += 1
+    }
+    raw.push(127)
+    append_utf8_bytes(mut raw, "AZaz09\"\\/ café 你好 😀")
+    let Ok(text) = from_utf8(raw.as_slice()) else {
+        assert_msg(false, "escape probe must be valid UTF-8")
+        return ""
+    }
+    return text
+}
+
+fn escape_pattern(index: i64) -> String {
+    if index == 0 { return "" }
+    if index == 1 { return "plain-ascii-0123456789" }
+    if index == 2 { return "\"" }
+    if index == 3 { return "\\" }
+    if index == 4 { return "line\nreturn\rtab\t" }
+    if index == 5 { return "\nleading" }
+    if index == 6 { return "trailing\n" }
+    if index == 7 { return build_escape_probe() }
+    return "café 你好 😀"
+}
+
+fn ref_decision_kind_name(kind: u32) -> String {
+    if kind == 1 { return "STEP_TASK" }
+    if kind == 11 { return "CLOCK_ADVANCE" }
+    return "UNKNOWN"
+}
+
+fn control_text() -> String {
+    let bytes: [6]u8 = [1, 8, 11, 12, 31, 127]
+    let Ok(text) = from_utf8(bytes[..]) else {
+        assert(false)
+        return ""
+    }
+    return text
+}
+
+fn nul_control_text() -> String {
+    let bytes: [4]u8 = [0, 7, 30, 127]
+    let Ok(text) = from_utf8(bytes[..]) else {
+        assert(false)
+        return ""
+    }
+    return text
+}
+
+fn trace_kind_for(index: i64) -> String {
+    let slot = index % 7
+    if slot == 1 { return "quote\"slash\\" }
+    if slot == 2 { return "line\nreturn\rtab\t" }
+    if slot == 3 { return "utf8 café 你好 😀" }
+    if slot == 4 { return "" }
+    if slot == 5 { return control_text() }
+    return "kind-ascii"
+}
+
+fn trace_detail_for(index: i64) -> String {
+    let slot = index % 9
+    if slot == 1 { return "slash/forward" }
+    if slot == 2 { return "quote\"only" }
+    if slot == 3 { return "backslash\\only" }
+    if slot == 4 { return "combos \"q\" \\b\n\r\t" }
+    if slot == 5 { return "你好🙂é" }
+    if slot == 6 { return "trailing\n" }
+    if slot == 7 { return nul_control_text() }
+    return "detail-ascii"
+}
+
+@test("Buf.push_str_range borrows long byte ranges without temporary allocations")
+fn test_buf_push_str_range_zero_alloc() -> void {
+    let source = long_unescaped_text()
+    assert_eq(source.len(), 200)
+    let expected = byte_slice(source, 7, 193)
+    let mut out = Buf.with_capacity(256)
+    let arena = ArenaMgr.new(ByteSize.b(64 * 1024))
+    defer arena.destroy()
+
+    assert(match out.write_str_range(source, -1, 2) {
+        Err(FmtErr.InvalidSpec) => true,
+        _ => false,
+    })
+    assert(match out.write_str_range(source, 10, 9) {
+        Err(FmtErr.InvalidSpec) => true,
+        _ => false,
+    })
+    assert(match out.write_str_range(source, 0, 201) {
+        Err(FmtErr.InvalidSpec) => true,
+        _ => false,
+    })
+    assert_eq(out.len(), 0)
+
+    with (mem: arena) {
+        let before = unsafe { keel_rt_audit_alloc_total() }
+        let before_arena = arena.used()
+        out.push_str_range(source, 0, 0)
+        out.push_str_range(source, 10, 10)
+        out.push_str_range(source, 200, 200)
+        assert_eq(out.len(), 0)
+        out.push_str_range(source, 7, 193)
+        assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
+        assert_eq(arena.used(), before_arena)
+    }
+    assert_eq(out.len(), 186)
+    assert_eq(out.into_string(), expected)
+
+    let mut full = Buf.with_capacity(256)
+    with (mem: arena) {
+        let before = unsafe { keel_rt_audit_alloc_total() }
+        let before_arena = arena.used()
+        full.push_str_range(source, 0, source.len())
+        assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
+        assert_eq(arena.used(), before_arena)
+    }
+    assert_eq(full.len(), 200)
+    assert_eq(full.into_string(), source)
+}
+
+@test("replay JSON long unescaped segments allocate no temporary strings")
+fn test_replay_json_long_unescaped_zero_temp_alloc() -> void {
+    let probe = long_json_probe_text()
+    let control = long_json_control_text()
+    assert_eq(probe.len(), 602)
+    assert_eq(control.len(), 579)
+
+    let sim = SimWorld.seeded(0x200B)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    let mut probe_ref = RefEnvelope.new(0x200B)
+    defer probe_ref.destroy()
+    let mut control_ref = RefEnvelope.new(0x200B)
+    defer control_ref.destroy()
+    let arena = ArenaMgr.new(ByteSize.b(1024 * 1024))
+    defer arena.destroy()
+
+    with (clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        with (mem: arena) {
+            let mut probe_env = ReplayEnvelope.new(0x200B)
+            defer probe_env.destroy()
+            let mut control_env = ReplayEnvelope.new(0x200B)
+            defer control_env.destroy()
+
+            let _ = probe_env.record_input(probe, 7, -11, "detail")
+            probe_ref.input_sequence.push(RefInputEntry {
+                seq: 0,
+                kind: probe,
+                subject: 7,
+                value: -11,
+                detail: "detail",
+            })
+            let _ = control_env.record_input(control, 7, -11, "detail")
+            control_ref.input_sequence.push(RefInputEntry {
+                seq: 0,
+                kind: control,
+                subject: 7,
+                value: -11,
+                detail: "detail",
+            })
+
+            let warm_probe = probe_env.to_json()
+            let warm_control = control_env.to_json()
+            assert_eq(warm_probe.len(), warm_control.len())
+
+            let probe_before = arena.used()
+            let probe_json = probe_env.to_json()
+            let probe_bytes = arena.used() - probe_before
+
+            let control_before = arena.used()
+            let control_json = control_env.to_json()
+            let control_bytes = arena.used() - control_before
+
+            assert_eq(probe_json, probe_ref.to_json())
+            assert_eq(control_json, control_ref.to_json())
+            assert_eq(probe_json.len(), control_json.len())
+            assert_msg(
+                probe_bytes == control_bytes,
+                "long unescaped replay segments must not allocate temporary strings",
+            )
+        }
+    }
+}
+
+@test("replay JSON quoting is byte-identical across all escape edge cases")
+fn test_replay_json_quote_escape_parity() -> void {
+    let sim = SimWorld.seeded(4242)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    let mut reference = RefEnvelope.new(4242)
+    defer reference.destroy()
+
+    with (clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut env = ReplayEnvelope.new(4242)
+        defer env.destroy()
+
+        let tick0 = env.record_clock_tick(build_escape_probe())
+        let tick1 = env.record_clock_tick("café 你好 😀")
+        assert_eq(tick0, 1000001000)
+        assert_eq(tick1, 1000002000)
+        reference.virtual_clock_trace.push(RefClockEntry {
+            step: 0,
+            virtual_ns: tick0,
+            tag: build_escape_probe(),
+        })
+        reference.virtual_clock_trace.push(RefClockEntry {
+            step: 1,
+            virtual_ns: tick1,
+            tag: "café 你好 😀",
+        })
+
+        let n: i64 = 9
+        let mut i: i64 = 0
+        while i < n {
+            let subject = builtin.lossy_to[u64](i + 7)
+            let value = i - 3
+            let _ = env.record_input(
+                escape_pattern(i),
+                subject,
+                value,
+                escape_pattern(n - 1 - i),
+            )
+            reference.input_sequence.push(RefInputEntry {
+                seq: i,
+                kind: escape_pattern(i),
+                subject: subject,
+                value: value,
+                detail: escape_pattern(n - 1 - i),
+            })
+            i += 1
+        }
+
+        let log = DecisionLog.new()
+        defer log.destroy()
+        assert(log.push(STEP_TASK, 7, 99))
+        assert(log.push(CLOCK_ADVANCE, 0, 250))
+        let view = log.view()
+        reference.schedule_transcript_hash_val = view.transcript_hash()
+        let schedule_len = view.len()
+        i = 0
+        while i < schedule_len {
+            let Some(decision) = view.get(i) else {
+                assert(false)
+                return
+            }
+            reference.schedule_steps.push(RefScheduleEntry {
+                kind_name: ref_decision_kind_name(decision.kind),
+                subject: decision.subject,
+                value: decision.value,
+                payload_len: decision.payload_len,
+            })
+            i += 1
+        }
+        env.attach_decision_log(view)
+
+        let world_hash = sim.transcript_hash()
+        env.attach_sim_world_hash(world_hash)
+        reference.sim_world_hash_val = world_hash
+
+        env.record_unmanaged_ffi(
+            build_escape_probe(),
+            escape_pattern(3),
+            escape_pattern(4),
+        )
+        reference.uncontrolled_inputs.push(RefUncontrolledEntry {
+            kind_name: uncontrolled_kind_name(UncontrolledInputKind.UnmanagedFfi),
+            symbol: build_escape_probe(),
+            source_site: escape_pattern(3),
+            detail: escape_pattern(4),
+            at_virtual_ns: tick1,
+        })
+        reference.fidelity_name = "unreproducible_external"
+
+        let actual = env.to_json()
+        let expected = reference.to_json()
+        assert_eq(actual.len(), expected.len())
+        assert_msg(
+            actual == expected,
+            "direct replay JSON serialization must match legacy quoting byte-for-byte",
+        )
+
+        assert(contains(actual, "\\u0000"))
+        assert(contains(actual, "\\u001f"))
+        assert(contains(actual, "\\t\\n"))
+        assert(contains(actual, "\\r"))
+        assert(contains(actual, "\\\""))
+        assert(contains(actual, "\\\\"))
+        assert(contains(actual, "café 你好 😀"))
+        assert(!contains(actual, "\n"))
+        assert(!contains(actual, "\r"))
+        assert(!contains(actual, "\t"))
+    }
+}
+
+@test("replay JSON serialization is byte-identical for large multi-input traces")
+fn test_replay_json_large_multi_input_trace_parity() -> void {
+    let sim = SimWorld.seeded(0xA9)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    let mut reference = RefEnvelope.new(0xA9)
+    defer reference.destroy()
+
+    with (clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        let mut env = ReplayEnvelope.new(0xA9)
+        defer env.destroy()
+
+        let mut i: i64 = 0
+        while i < LARGE_TRACE_INPUTS {
+            let subject = builtin.lossy_to[u64](i)
+            let value = i - 17
+            let _ = env.record_input(
+                trace_kind_for(i),
+                subject,
+                value,
+                trace_detail_for(i),
+            )
+            reference.input_sequence.push(RefInputEntry {
+                seq: i,
+                kind: trace_kind_for(i),
+                subject: subject,
+                value: value,
+                detail: trace_detail_for(i),
+            })
+            i += 1
+        }
+
+        let actual = env.to_json()
+        let expected = reference.to_json()
+        assert_eq(actual.len(), expected.len())
+        assert_msg(
+            actual == expected,
+            "large replay trace JSON must remain byte-identical to legacy quoting",
+        )
+    }
+}

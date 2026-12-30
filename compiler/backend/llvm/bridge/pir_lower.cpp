@@ -376,6 +376,144 @@ static void apply_copy_slot_attrs(Target* t, unsigned idx, llvm::Type* ty,
     if (align > 1u) t->addParamAttr(idx, A::getWithAlignment(ctx, llvm::Align(align)));
 }
 
+namespace {
+struct OwnedCguAnalysis {
+    std::vector<uint32_t> flags, symbol_fn, sl_parent, edge_offsets, edge_targets;
+    std::vector<uint8_t> edge_kinds;
+    CguAnalysisV1 view(const cbpir::CbpirView& v) const noexcept {
+        return {1u, static_cast<uint32_t>(v.func_count), static_cast<uint32_t>(edge_targets.size()),
+                static_cast<uint32_t>(v.sym_count), 0, 0, flags.data(), symbol_fn.data(),
+                sl_parent.data(), edge_offsets.data(), edge_targets.data(), edge_kinds.data()};
+    }
+};
+OwnedCguAnalysis build_cgu_analysis(const CbpirView& v) {
+    OwnedCguAnalysis out;
+    const uint32_t fc = static_cast<uint32_t>(v.func_count), sc = static_cast<uint32_t>(v.sym_count);
+    out.flags.assign(fc, 0u);
+    out.symbol_fn.assign(sc, CBPIR_NONE);
+    out.sl_parent.assign(fc, CBPIR_NONE);
+    out.edge_offsets.assign(static_cast<size_t>(fc) + 1u, 0u);
+    std::unordered_map<std::string_view, uint32_t> sym_to_fn;
+    sym_to_fn.reserve(fc * 2u + 1u);
+    for (uint32_t i = 0; i < fc; ++i) {
+        if (auto n = v.sym_str(v.funcs[i].name_sym); !n.empty()) sym_to_fn.emplace(n, i);
+        if (auto k = v.sym_str(v.funcs[i].link_sym); !k.empty()) sym_to_fn.emplace(k, i);
+    }
+    auto find_sym = [&](uint32_t sid) -> uint32_t {
+        if (sid >= sc) return CBPIR_NONE;
+        auto it = sym_to_fn.find(v.sym_str(sid));
+        return it == sym_to_fn.end() ? CBPIR_NONE : it->second;
+    };
+    for (uint32_t s = 0; s < sc; ++s) out.symbol_fn[s] = find_sym(s);
+    auto for_each_ref = [&](const CbpirInst& ins, bool calls, bool spawn_init, auto&& emit) {
+        switch (ins.opcode) {
+        case CBPIR_OP_CALL: case CBPIR_OP_CALL_RESOLVED: case CBPIR_OP_MUST_TAIL_CALL:
+            if (calls) emit((ins.flags & CBPIR_IF_AUX_A) ? find_sym(ins.op2) : ins.op2, KOVA_CGU_AN_EDGE_DIRECT_CALL);
+            break;
+        case CBPIR_OP_CLOSURE: case CBPIR_OP_FN_ADDR: case CBPIR_OP_ADDRESS_OF:
+            emit((ins.op0 != CBPIR_NONE && ins.op0 < fc) ? ins.op0 : find_sym(ins.opcode == CBPIR_OP_CLOSURE ? ins.op2 : (ins.opcode == CBPIR_OP_FN_ADDR ? ins.op1 : ins.op0)), KOVA_CGU_AN_EDGE_INDIRECT_ADDR);
+            break;
+        case CBPIR_OP_SPAWN_CLOSURE:
+            for (uint32_t pos = 0; pos + 1u < ins.op1 && static_cast<size_t>(ins.op0) + pos + 1u < v.extra_u32_count;) {
+                uint32_t tag = v.extra_u32[ins.op0 + pos];
+                if (tag == CBPIR_XTAG_BINDING) { pos += 3u; continue; }
+                if (tag == CBPIR_XTAG_SYM) {
+                    uint32_t sid = v.extra_u32[ins.op0 + pos + 1u];
+                    emit(find_sym(sid), KOVA_CGU_AN_EDGE_INDIRECT_ADDR);
+                    if (spawn_init)
+                        if (auto it = sym_to_fn.find(std::string(v.sym_str(sid)) + "$sl_init"); it != sym_to_fn.end())
+                            emit(it->second, KOVA_CGU_AN_EDGE_SPAWN_INIT);
+                }
+                pos += 2u;
+            }
+            break;
+        default: break;
+        }
+    };
+    for (uint32_t ii = 0; ii < v.inst_count; ++ii)
+        for_each_ref(v.insts[ii], false, false, [&](uint32_t t, uint8_t) { if (t < fc) out.flags[t] |= KOVA_CGU_AN_FLAG_ADDRESS_TAKEN; });
+    for (uint32_t gi = 0; gi < v.global_count; ++gi) {
+        const auto& g = v.globals[gi];
+        if (g.kind == CBPIR_GLOBAL_VTABLE && static_cast<size_t>(g.extra_start) + g.extra_len <= v.extra_u32_count)
+            for (uint32_t mi = 0; mi < g.extra_len; ++mi)
+                if (uint32_t mfn = v.extra_u32[g.extra_start + mi]; mfn < fc)
+                    out.flags[mfn] |= KOVA_CGU_AN_FLAG_ADDRESS_TAKEN | KOVA_CGU_AN_FLAG_VTABLE_TARGET;
+    }
+    static constexpr std::string_view kSlSuf[] = {
+        "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy", "$sl_resume", "$sl_vinit", "$sl_init"};
+    std::vector<std::vector<uint32_t>> sl_kids(fc);
+    for (uint32_t i = 0; i < fc; ++i) {
+        if ((v.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
+        std::string_view s = v.sym_str(v.funcs[i].name_sym);
+        for (std::string_view suf : kSlSuf) {
+            if (s.size() > suf.size() && s.substr(s.size() - suf.size()) == suf) {
+                if (auto it = sym_to_fn.find(s.substr(0, s.size() - suf.size())); it != sym_to_fn.end()) {
+                    out.sl_parent[i] = it->second;
+                    out.flags[it->second] |= KOVA_CGU_AN_FLAG_HAS_SL_CHILD;
+                    sl_kids[it->second].push_back(i);
+                }
+                break;
+            }
+        }
+    }
+    auto add_edge = [&](uint32_t t, uint8_t k) {
+        if (t < fc) { out.edge_targets.push_back(t); out.edge_kinds.push_back(k); }
+    };
+    for (uint32_t i = 0; i < fc; ++i) {
+        const auto& fd = v.funcs[i];
+        std::string_view ln = v.sym_str(fd.name_sym);
+        bool mono = ln.find("$m$") != std::string_view::npos || ln.find("$eff_sync") != std::string_view::npos ||
+                    ln.find("$eff_susp_") != std::string_view::npos;
+        if (mono) out.flags[i] |= KOVA_CGU_AN_FLAG_MONO_SPEC;
+        if (mono && (fd.flags & CBPIR_FN_WEAK_ODR) &&
+            !(fd.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PINNED | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) &&
+            fd.export_sym == CBPIR_NONE && !(fd.effect_mask >> 63) &&
+            !(out.flags[i] & KOVA_CGU_AN_FLAG_HAS_SL_CHILD) && ln != "main" && ln != "keel_vthread_entry")
+            out.flags[i] |= KOVA_CGU_AN_FLAG_PRUNABLE_LOCAL;
+        out.edge_offsets[i] = static_cast<uint32_t>(out.edge_targets.size());
+        for (uint32_t sl : sl_kids[i]) add_edge(sl, KOVA_CGU_AN_EDGE_SL_CHILD);
+        if (fd.pod_index >= v.pod_count) continue;
+        const auto& pod = v.pods[fd.pod_index];
+        for (uint32_t k = 0; k < pod.insts_len; ++k) {
+            const auto& ins = v.insts[pod.insts_start + k];
+            if (requires_raw_ssa(ins)) out.flags[i] |= KOVA_CGU_AN_FLAG_REQUIRES_RAW_SSA;
+            for_each_ref(ins, true, true, add_edge);
+        }
+    }
+    out.edge_offsets[fc] = static_cast<uint32_t>(out.edge_targets.size());
+    return out;
+}
+} // namespace
+
+bool validate_cgu_analysis(const CbpirView& v, const uint8_t* blob, size_t len,
+                           const CguAnalysisV1* an, std::string& err) {
+    auto fail = [&](const char* m) { err = m; return false; };
+    if (!an || an->version != 1u) return fail("cgu_analysis: bad version");
+    if (an->blob_addr != reinterpret_cast<size_t>(blob) || an->blob_len != len)
+        return fail("cgu_analysis: blob mismatch");
+    if (an->fn_count != v.func_count || an->sym_count != v.sym_count)
+        return fail("cgu_analysis: count mismatch");
+    if ((an->fn_count && (!an->flags || !an->sl_parent)) || (an->sym_count && !an->symbol_fn) ||
+        !an->edge_offsets || (an->edge_count && (!an->edge_targets || !an->edge_kinds)))
+        return fail("cgu_analysis: null table pointer");
+    if (an->edge_offsets[0] != 0u || an->edge_offsets[an->fn_count] != an->edge_count)
+        return fail("cgu_analysis: edge_offsets bounds mismatch");
+    for (uint32_t i = 0; i < an->fn_count; ++i) {
+        if (an->flags[i] & ~KOVA_CGU_AN_FLAG_MASK) return fail("cgu_analysis: reserved flag bit");
+        if (an->sl_parent[i] != CBPIR_NONE && an->sl_parent[i] >= an->fn_count)
+            return fail("cgu_analysis: sl_parent out of bounds");
+        if (an->edge_offsets[i] > an->edge_offsets[i + 1] || an->edge_offsets[i + 1] > an->edge_count)
+            return fail("cgu_analysis: non-monotonic edge_offsets");
+    }
+    for (uint32_t s = 0; s < an->sym_count; ++s)
+        if (an->symbol_fn[s] != CBPIR_NONE && an->symbol_fn[s] >= an->fn_count)
+            return fail("cgu_analysis: symbol_fn out of bounds");
+    for (uint32_t e = 0; e < an->edge_count; ++e)
+        if (an->edge_targets[e] >= an->fn_count || an->edge_kinds[e] >= KOVA_CGU_AN_EDGE_KIND_COUNT)
+            return fail("cgu_analysis: edge entry out of bounds");
+    return true;
+}
+
 bool PirLowerer::predeclare_functions(std::string& err) {
     funcs_.assign(view_.func_count, nullptr);
     fn_is_defined_.assign(view_.func_count, false);
@@ -383,272 +521,79 @@ bool PirLowerer::predeclare_functions(std::string& err) {
     fn_is_dps_sret_.assign(view_.func_count, false);
     fn_is_compact_res_.assign(view_.func_count, false);
     fn_expands_mut_slice_.assign(view_.func_count, false);
-    if ((view_.header->module_flags & CBPIR_MOD_HAS_CORO) != 0u) {
-        has_coro_ = true;
-    }
-    // Track address-taken and vtable-referenced functions across the entire CBPIR blob so
-    // indirect/closure calls never mismatch a hidden dps_sret or compact_result ABI.
-    std::unordered_map<std::string_view, uint32_t> sym_to_fn;
-    sym_to_fn.reserve(view_.func_count * 2u + 1u);
-    for (uint32_t i = 0; i < view_.func_count; ++i) {
-        std::string_view ln = view_.sym_str(view_.funcs[i].name_sym);
-        if (!ln.empty()) sym_to_fn.emplace(ln, i);
-        std::string_view lk = view_.sym_str(view_.funcs[i].link_sym);
-        if (!lk.empty()) sym_to_fn.emplace(lk, i);
-    }
-    std::vector<bool> fn_addr_taken(view_.func_count, false);
-    auto mark_addr_taken_sym = [&](uint32_t sym_id) {
-        std::string_view s = view_.sym_str(sym_id);
-        auto it = sym_to_fn.find(s);
-        if (it != sym_to_fn.end()) fn_addr_taken[it->second] = true;
-    };
-    for (uint32_t ii = 0; ii < view_.inst_count; ++ii) {
-        const auto& ins = view_.insts[ii];
-        if (ins.opcode == CBPIR_OP_CLOSURE) {
-            if (ins.op0 != CBPIR_NONE && ins.op0 < view_.func_count) fn_addr_taken[ins.op0] = true;
-            else mark_addr_taken_sym(ins.op2);
-        } else if (ins.opcode == CBPIR_OP_FN_ADDR || ins.opcode == CBPIR_OP_ADDRESS_OF) {
-            if (ins.op0 != CBPIR_NONE && ins.op0 < view_.func_count) fn_addr_taken[ins.op0] = true;
-            else mark_addr_taken_sym(ins.opcode == CBPIR_OP_FN_ADDR ? ins.op1 : ins.op0);
-        } else if (ins.opcode == CBPIR_OP_SPAWN_CLOSURE) {
-            uint32_t pos = 0u;
-            while (pos + 1u < ins.op1 && static_cast<size_t>(ins.op0) + pos + 1u < view_.extra_u32_count) {
-                uint32_t tag = view_.extra_u32[ins.op0 + pos];
-                if (tag == CBPIR_XTAG_BINDING) { pos += 3u; continue; }
-                if (tag == CBPIR_XTAG_SYM) mark_addr_taken_sym(view_.extra_u32[ins.op0 + pos + 1u]);
-                pos += 2u;
-            }
-        }
-    }
-    for (uint32_t gi = 0; gi < view_.global_count; ++gi) {
-        const auto& g = view_.globals[gi];
-        if (g.kind == CBPIR_GLOBAL_VTABLE &&
-            static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) <= view_.extra_u32_count) {
-            for (uint32_t mi = 0; mi < g.extra_len; ++mi) {
-                uint32_t mfn = view_.extra_u32[g.extra_start + mi];
-                if (mfn < view_.func_count) fn_addr_taken[mfn] = true;
-            }
-        }
-    }
-    // Build parent -> $sl_* map and compute intra-package reachability over all pods
-    // so unreachable package-local WEAK_ODR helpers are skipped before LLVM lowering.
-    auto strip_sl_suffix = [](std::string_view s) -> std::string_view {
-        static constexpr std::string_view kSuffixes[] = {
-            "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy",
-            "$sl_resume", "$sl_vinit", "$sl_init",
-        };
-        for (std::string_view suf : kSuffixes) {
-            if (s.size() > suf.size() &&
-                s.substr(s.size() - suf.size()) == suf) {
-                return s.substr(0, s.size() - suf.size());
-            }
-        }
-        return {};
-    };
-    std::unordered_map<uint32_t, std::vector<uint32_t>> parent_to_sl;
-    std::vector<uint32_t> sl_to_parent(view_.func_count, CBPIR_NONE);
-    for (uint32_t i = 0; i < view_.func_count; ++i) {
-        if ((view_.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
-        std::string_view lname = view_.sym_str(view_.funcs[i].name_sym);
-        std::string_view base = strip_sl_suffix(lname);
-        if (!base.empty()) {
-            auto it = sym_to_fn.find(base);
-            if (it != sym_to_fn.end()) {
-                parent_to_sl[it->second].push_back(i);
-                sl_to_parent[i] = it->second;
-            }
-        }
-    }
-    auto is_mono_spec_name = [](std::string_view s) -> bool {
-        return s.find("$m$") != std::string_view::npos ||
-               s.find("$eff_sync") != std::string_view::npos ||
-               s.find("$eff_susp_") != std::string_view::npos;
-    };
-    auto is_prunable_local = [&](uint32_t fi) -> bool {
-        const auto& fd = view_.funcs[fi];
-        if ((fd.flags & CBPIR_FN_WEAK_ODR) == 0u) return false;
-        if ((fd.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PINNED |
-                         CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED |
-                         CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0u) {
-            return false;
-        }
-        // CBPIR_WIRE_SHARED_MONO identifies a provider used by other packages.
-        if (fd.export_sym != CBPIR_NONE || (fd.effect_mask >> 63)) return false;
-        if (parent_to_sl.count(fi) > 0u) return false;
-        std::string_view ln = view_.sym_str(fd.name_sym);
-        if (ln == "main" || ln == "keel_vthread_entry") return false;
-        // Non-generic private helpers may be called by downstream packages that
-        // monomorphize generic exports from this package, so only non-coro
-        // monomorphized package-local specializations ($m$, $eff_sync, $eff_susp_)
-        // are strictly internal to this compilation unit.
-        return is_mono_spec_name(ln);
-    };
+    if ((view_.header->module_flags & CBPIR_MOD_HAS_CORO) != 0u) has_coro_ = true;
+    OwnedCguAnalysis owned_an;
+    const CguAnalysisV1 an = config_.analysis ? *config_.analysis : (owned_an = build_cgu_analysis(view_)).view(view_);
+    auto is_addr_taken = [&](uint32_t fi) { return (an.flags[fi] & KOVA_CGU_AN_FLAG_ADDRESS_TAKEN) != 0u; };
+    auto is_mono_spec = [&](uint32_t fi) { return (an.flags[fi] & KOVA_CGU_AN_FLAG_MONO_SPEC) != 0u; };
+    auto is_prunable_local = [&](uint32_t fi) { return (an.flags[fi] & KOVA_CGU_AN_FLAG_PRUNABLE_LOCAL) != 0u; };
+    auto has_sl_child = [&](uint32_t fi) { return (an.flags[fi] & KOVA_CGU_AN_FLAG_HAS_SL_CHILD) != 0u; };
     std::vector<bool> fn_reachable(view_.func_count, false);
     std::vector<uint32_t> bfs;
     bfs.reserve(view_.func_count);
     auto enqueue_fn = [&](uint32_t fi) {
-        if (fi < view_.func_count && !fn_reachable[fi]) {
-            fn_reachable[fi] = true;
-            bfs.push_back(fi);
-        }
-    };
-    auto enqueue_sym = [&](uint32_t sym_id) {
-        std::string_view s = view_.sym_str(sym_id);
-        if (s.empty()) return;
-        if (auto it = sym_to_fn.find(s); it != sym_to_fn.end()) enqueue_fn(it->second);
+        if (fi < view_.func_count && !fn_reachable[fi]) { fn_reachable[fi] = true; bfs.push_back(fi); }
     };
     if (view_.header->entry_fn_id != CBPIR_NONE) enqueue_fn(view_.header->entry_fn_id);
     for (uint32_t i = 0; i < view_.func_count; ++i) {
-        // Only emitted roots may pull private specializations into this shard.
         if (config_.has_shard ? config_.shard_fns.count(i) != 0 : !is_prunable_local(i)) enqueue_fn(i);
         if (view_.funcs[i].tls_dtor_fn != CBPIR_NONE) enqueue_fn(view_.funcs[i].tls_dtor_fn);
     }
     for (uint32_t gi = 0; gi < view_.global_count; ++gi) {
         const auto& g = view_.globals[gi];
         if (g.kind == CBPIR_GLOBAL_VTABLE &&
-            static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) <= view_.extra_u32_count) {
-            for (uint32_t mi = 0; mi < g.extra_len; ++mi) {
-                enqueue_fn(view_.extra_u32[g.extra_start + mi]);
-            }
-        }
+            static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) <= view_.extra_u32_count)
+            for (uint32_t mi = 0; mi < g.extra_len; ++mi) enqueue_fn(view_.extra_u32[g.extra_start + mi]);
     }
     for (size_t q = 0; q < bfs.size(); ++q) {
         const uint32_t fi = bfs[q];
-        if (auto slit = parent_to_sl.find(fi); slit != parent_to_sl.end()) {
-            for (uint32_t sl_id : slit->second) enqueue_fn(sl_id);
-        }
         const auto& fd = view_.funcs[fi];
-        // Follow only bodies this shard can emit. Private specializations are
-        // internal copies in the shards that use them, including inline callees.
-        if (config_.has_shard && !config_.shard_fns.count(fi) && !is_prunable_local(fi) &&
-            !(fd.flags & (CBPIR_FN_ALWAYSINLINE | CBPIR_FN_SL_ENTRY))) continue;
-        if (fd.pod_index == CBPIR_NONE || fd.pod_index >= view_.pod_count) continue;
-        const auto& pod = view_.pods[fd.pod_index];
-        for (uint32_t k = 0; k < pod.insts_len; ++k) {
-            const auto& ins = view_.insts[pod.insts_start + k];
-            switch (ins.opcode) {
-            case CBPIR_OP_CALL:
-            case CBPIR_OP_CALL_RESOLVED:
-            case CBPIR_OP_MUST_TAIL_CALL:
-                if ((ins.flags & CBPIR_IF_AUX_A) != 0u) {
-                    enqueue_sym(ins.op2);
-                } else {
-                    enqueue_fn(ins.op2);
-                }
-                break;
-            case CBPIR_OP_CLOSURE:
-                if (ins.op0 != CBPIR_NONE && ins.op0 < view_.func_count) enqueue_fn(ins.op0);
-                else enqueue_sym(ins.op2);
-                break;
-            case CBPIR_OP_FN_ADDR:
-                if (ins.op0 != CBPIR_NONE && ins.op0 < view_.func_count) enqueue_fn(ins.op0);
-                else enqueue_sym(ins.op1);
-                break;
-            case CBPIR_OP_ADDRESS_OF:
-                if (ins.op0 != CBPIR_NONE && ins.op0 < view_.func_count) enqueue_fn(ins.op0);
-                else enqueue_sym(ins.op0);
-                break;
-            case CBPIR_OP_SPAWN_CLOSURE: {
-                uint32_t pos = 0u;
-                while (pos + 1u < ins.op1 &&
-                       static_cast<size_t>(ins.op0) + pos + 1u < view_.extra_u32_count) {
-                    uint32_t tag = view_.extra_u32[ins.op0 + pos];
-                    if (tag == CBPIR_XTAG_BINDING) { pos += 3u; continue; }
-                    if (tag == CBPIR_XTAG_SYM) {
-                        uint32_t sid = view_.extra_u32[ins.op0 + pos + 1u];
-                        enqueue_sym(sid);
-                        std::string s = std::string(view_.sym_str(sid)) + "$sl_init";
-                        if (auto it = sym_to_fn.find(s); it != sym_to_fn.end()) enqueue_fn(it->second);
-                    }
-                    pos += 2u;
-                }
-                break;
-            }
-            default:
-                break;
-            }
+        const bool follow_body = !config_.has_shard || config_.shard_fns.count(fi) ||
+            is_prunable_local(fi) || (fd.flags & (CBPIR_FN_ALWAYSINLINE | CBPIR_FN_SL_ENTRY));
+        for (uint32_t e = an.edge_offsets[fi], ee = an.edge_offsets[fi + 1]; e < ee; ++e) {
+            uint8_t kind = an.edge_kinds[e];
+            if (kind == KOVA_CGU_AN_EDGE_SL_CHILD || kind == KOVA_CGU_AN_EDGE_TLS_DTOR || follow_body)
+                enqueue_fn(an.edge_targets[e]);
         }
     }
-    // When sharding was computed on pre-split FuncIds, include every synthesized
-    // `$sl_*` entry (`CBPIR_FN_SL_ENTRY`) in the shard that owns its parent function.
     std::unordered_set<uint32_t> expanded_shard_fns;
     if (config_.has_shard) {
         expanded_shard_fns = config_.shard_fns;
         for (uint32_t i = 0; i < view_.func_count; ++i) {
-            if ((view_.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
-            if (expanded_shard_fns.count(i) > 0u) continue;
-            uint32_t parent_id = sl_to_parent[i];
+            if ((view_.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u || expanded_shard_fns.count(i)) continue;
+            uint32_t parent_id = an.sl_parent[i];
             if (parent_id != CBPIR_NONE) {
                 const auto& pf = view_.funcs[parent_id];
-                const bool parent_defined =
-                    (pf.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0u &&
-                    pf.pod_index != CBPIR_NONE;
-                if (parent_defined) {
-                    if (config_.shard_fns.count(parent_id) > 0u) {
-                        expanded_shard_fns.insert(i);
-                    }
+                if ((pf.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0u && pf.pod_index != CBPIR_NONE) {
+                    if (config_.shard_fns.count(parent_id)) expanded_shard_fns.insert(i);
                     continue;
                 }
             }
-            if (config_.defines_vtables()) {
-                expanded_shard_fns.insert(i);
-            }
+            if (config_.defines_vtables()) expanded_shard_fns.insert(i);
         }
     }
-    // Out-of-shard `@inline(always)` functions (including `pub` and `WEAK_ODR`
-    // monomorphizations like `Vec.as_slice`, `buffer_slice`, and `std.simd.*`)
-    // are intentionally owned by a single CGU shard. When optimizing a sharded
-    // build, emit bodies for out-of-shard `@inline(always)` callees reachable
-    // from this shard with `available_externally` linkage so LLVM can inline
-    // them across CGU boundaries without emitting duplicate definitions.
     std::unordered_set<uint32_t> avail_ext_inline_fns;
     if (config_.has_shard && config_.optimized && !config_.export_only()) {
         auto can_avail_ext_inline = [&](uint32_t fi) -> bool {
-            if (fi >= view_.func_count || !fn_reachable[fi]) return false;
-            if (expanded_shard_fns.count(fi) > 0u) return false;
+            if (fi >= view_.func_count || !fn_reachable[fi] || expanded_shard_fns.count(fi)) return false;
             const auto& cand = view_.funcs[fi];
-            if ((cand.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_TLS_CELL)) != 0u) return false;
+            if (cand.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_TLS_CELL)) return false;
             if (cand.pod_index == CBPIR_NONE || cand.pod_index >= view_.pod_count) return false;
-            if ((cand.flags & CBPIR_FN_ALWAYSINLINE) == 0u) return false;
-            if ((cand.flags & (CBPIR_FN_NOINLINE | CBPIR_FN_MAY_SUSPEND |
-                               CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SANITIZE)) != 0u) return false;
-            if (parent_to_sl.count(fi) > 0u) return false;
-            if (cand.export_sym != CBPIR_NONE || uses_c_abi(cand)) return false;
-            std::string_view cname = view_.sym_str(cand.name_sym);
-            if (starts_with(cname, "$tls.")) return false;
-            return true;
+            if (!(cand.flags & CBPIR_FN_ALWAYSINLINE)) return false;
+            if (cand.flags & (CBPIR_FN_NOINLINE | CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY | CBPIR_FN_NO_SANITIZE)) return false;
+            if (has_sl_child(fi) || cand.export_sym != CBPIR_NONE || uses_c_abi(cand)) return false;
+            return !starts_with(view_.sym_str(cand.name_sym), "$tls.");
         };
         std::vector<uint32_t> inline_bfs;
         inline_bfs.reserve(expanded_shard_fns.size());
-        for (uint32_t fi : expanded_shard_fns) {
-            if (fi < view_.func_count) inline_bfs.push_back(fi);
-        }
-        auto maybe_enqueue_inline = [&](uint32_t callee) {
-            if (can_avail_ext_inline(callee) && avail_ext_inline_fns.insert(callee).second) {
-                inline_bfs.push_back(callee);
-            }
-        };
+        for (uint32_t fi : expanded_shard_fns) if (fi < view_.func_count) inline_bfs.push_back(fi);
         for (size_t q = 0; q < inline_bfs.size(); ++q) {
-            const auto& fd = view_.funcs[inline_bfs[q]];
-            if (fd.pod_index == CBPIR_NONE || fd.pod_index >= view_.pod_count) continue;
-            const auto& pod = view_.pods[fd.pod_index];
-            for (uint32_t k = 0; k < pod.insts_len; ++k) {
-                const auto& ins = view_.insts[pod.insts_start + k];
-                if (ins.opcode != CBPIR_OP_CALL &&
-                    ins.opcode != CBPIR_OP_CALL_RESOLVED &&
-                    ins.opcode != CBPIR_OP_MUST_TAIL_CALL) {
-                    continue;
-                }
-                if ((ins.flags & CBPIR_IF_AUX_A) != 0u) {
-                    std::string_view s = view_.sym_str(ins.op2);
-                    if (!s.empty()) {
-                        if (auto it = sym_to_fn.find(s); it != sym_to_fn.end()) {
-                            maybe_enqueue_inline(it->second);
-                        }
-                    }
-                } else {
-                    maybe_enqueue_inline(ins.op2);
-                }
+            uint32_t fi = inline_bfs[q];
+            for (uint32_t e = an.edge_offsets[fi], ee = an.edge_offsets[fi + 1]; e < ee; ++e) {
+                uint32_t callee = an.edge_targets[e];
+                if (an.edge_kinds[e] == KOVA_CGU_AN_EDGE_DIRECT_CALL &&
+                    can_avail_ext_inline(callee) && avail_ext_inline_fns.insert(callee).second)
+                    inline_bfs.push_back(callee);
             }
         }
     }
@@ -678,20 +623,20 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         fn_is_defined_[i] = defined;
         const bool is_sl_entry = (f.flags & CBPIR_FN_SL_ENTRY) != 0u;
         const bool was_may_suspend =
-            (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u || parent_to_sl.count(i) > 0u;
+            (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u || has_sl_child(i);
         const bool exclusive = is_exclusive_fn(f);
         // Indirect callers cannot see package or suspension flags. Keep slices
         // aggregate across package boundaries and on every address-taken target.
         const bool expand_mut_slice = !(f.flags & CBPIR_FN_PACKAGE_ABI) &&
-            !uses_c_abi(f) && !was_may_suspend && !is_sl_entry && exclusive && !fn_addr_taken[i];
+            !uses_c_abi(f) && !was_may_suspend && !is_sl_entry && exclusive && !is_addr_taken(i);
         fn_expands_mut_slice_[i] = expand_mut_slice;
         // A coalesced copy must be callable even when only another package sees its address.
-        const bool local_abi = !fn_addr_taken[i] && !is_sl_entry &&
+        const bool local_abi = !is_addr_taken(i) && !is_sl_entry &&
             !(f.flags & CBPIR_FN_PACKAGE_ABI) &&
-            !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec_name(logical_name));
+            !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec(i));
         const bool compact_res = local_abi && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
-        const bool large_result = !(f.flags & CBPIR_FN_PACKAGE_ABI) && !fn_addr_taken[i] && !uses_c_abi(f) && !compact_res && f.export_sym == CBPIR_NONE &&
+        const bool large_result = !(f.flags & CBPIR_FN_PACKAGE_ABI) && !is_addr_taken(i) && !uses_c_abi(f) && !compact_res && f.export_sym == CBPIR_NONE &&
             logical_name != "main" && logical_name != "keel_vthread_entry" &&
             is_large_agg_type(types_.get_type(f.ret_type, err));
         const bool dps_sret = large_result || (local_abi && !compact_res && types_.is_dps_sret_eligible(i, err));
@@ -704,17 +649,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             !config_.export_only() && !config_.package_object() && f.export_sym == CBPIR_NONE &&
             (f.flags & (CBPIR_FN_MAY_SUSPEND | CBPIR_FN_IS_PUB |
                         CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_MULTIVERSION)) == 0u &&
-            f.pod_index < view_.pod_count;
-        if (allow_borrow) {
-            // Raw SSA parameters are values, with no named local to bind.
-            const auto& pod = view_.pods[f.pod_index];
-            for (uint32_t j = 0; j < pod.insts_len; ++j) {
-                if (requires_raw_ssa(view_.insts[pod.insts_start + j])) {
-                    allow_borrow = false;
-                    break;
-                }
-            }
-        }
+            f.pod_index < view_.pod_count && !(an.flags[i] & KOVA_CGU_AN_FLAG_REQUIRES_RAW_SSA);
         llvm::FunctionType* ft = nullptr;
         CAbiArg ext_ret_abi{};
         std::vector<CAbiArg> ext_param_abis;
@@ -824,7 +759,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         if (defined && linkage == llvm::GlobalValue::WeakODRLinkage &&
             !config_.is_wasm && !mod_.getTargetTriple().isOSBinFormatMachO())
             fn->setComdat(mod_.getOrInsertComdat(fn->getName()));
-        if (!is_extern && logical_name != "main" && f.export_sym == CBPIR_NONE && !fn_addr_taken[i])
+        if (!is_extern && logical_name != "main" && f.export_sym == CBPIR_NONE && !is_addr_taken(i))
             fn->setUnnamedAddr((f.flags & CBPIR_FN_IS_PUB) ? llvm::GlobalValue::UnnamedAddr::Local
                                                            : llvm::GlobalValue::UnnamedAddr::Global);
         if (!uses_c_abi(f)) {

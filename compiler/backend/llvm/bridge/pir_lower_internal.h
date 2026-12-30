@@ -62,6 +62,7 @@ struct PirLowerConfig {
     std::string split_dwarf_name;
     std::string module_name;
     std::unordered_set<uint32_t> shard_fns;
+    const CguAnalysisV1* analysis = nullptr;
     bool has_shard = false;
 
     bool flag(uint32_t bit) const noexcept { return (flags & bit) != 0u; }
@@ -198,6 +199,8 @@ private:
 };
 
 // Lowers a validated CBPIR v1 blob directly into a fresh llvm::Module.
+bool validate_cgu_analysis(const cbpir::CbpirView& view, const uint8_t* pir_blob,
+                           size_t pir_size, const CguAnalysisV1* an, std::string& err);
 bool lower_cbpir_to_module(const cbpir::CbpirView& view, const PirLowerConfig& config,
                            llvm::LLVMContext& ctx, llvm::Module& mod, std::string& err);
 

@@ -177,18 +177,25 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         self.assertLess(rt_pos, rt_call_pos)
         self.assertLess(rt_call_pos, noop_call_pos)
 
-        collect_ext = _fn_body(self.qbuild, "fn qbuild_collect_external_link_inputs(")
-        self.assertIn("rt_compact", collect_ext)
+        rt_plan = _fn_body(self.qbuild, "fn qbuild_link_runtime_plan(")
+        self.assertIn("lil_resolve_native_runtime_libs(roots, backend_opts, link_kind == 2, cfg.session)", rt_plan)
+        self.assertIn("if compact { pre.push(libs.compact) }", rt_plan)
+
+        resolve_all = _fn_body(self.qbuild, "fn qbuild_resolve_all_link_archives(")
+        for field in ("size_opt: cfg.size_opt,", "strip_diagnostics: cfg.strip_diagnostics,", "compact_rt: cfg.compact_rt,", "crt_mode: cfg.crt_mode,"):
+            self.assertIn(field, resolve_all)
 
         link_fp = _fn_body(self.qbuild, "fn qbuild_link_fingerprint(")
         self.assertIn('";rt=" + cfg.rt_cache_id', link_fp)
-        self.assertIn("cfg.rt_compact_path", link_fp)
+        self.assertIn("qbuild_link_runtime_plan(cfg, backend_opts, link_kind, roots)", link_fp)
+        self.assertIn("if uncacheable { return Ok(\"\") }", link_fp)
 
         noop_key = _fn_body(self.qbuild, "fn qbuild_noop_manifest_key(")
         self.assertIn(r'"\nrt=" + cfg.rt_cache_id', noop_key)
 
         write_noop = _fn_body(self.qbuild, "fn qbuild_write_noop_manifest(")
-        self.assertIn("qbuild_collect_external_link_inputs(libraries_str, rt_lib, rt_compact)", write_noop)
+        self.assertIn("qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, rt_lib)", write_noop)
+        self.assertIn("if arch_uncacheable { return }", write_noop)
 
     def test_llvm_cgu_strip_diagnostics_disables_line_tables(self) -> None:
         lower_opts = _fn_body(self.llvm_lower_cgu, "pub fn lil_lower_options(")

@@ -14,8 +14,11 @@ import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, Used
     hir_fn_fingerprint}
 import stage1.verify.smt_emit.{SmtParamInfo, smt_type_from_hir}
 import stage1.verify.semantic_closure.{semantic_field}
-import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, z3_run_with_witness, VERIFY_STATUS_PROVED,
-    VERIFY_STATUS_FAILED, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_UNKNOWN}
+import stage1.verify.z3_pool.{Z3Pool, z3_pool_config, z3_pool_open, z3_pool_matches,
+    z3_pool_run, z3_pool_close, z3_smt2_classify}
+import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, VcDeadline, z3_run_with_deadline,
+    VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_UNKNOWN,
+    VERIFY_STATUS_SOLVER_ERROR}
 import stage1.verify.proof_api
 import std.collections.{Vec}
 import std.fmt.{Buf, fmt_i64}
@@ -268,8 +271,32 @@ pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f
     return FunctionProof.new(key, hir_build_fn_vcs_with_rlimit(hir, contracts, f.def_id, file, session.unroll, session.rlimit), false)
 }
 
-fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
-                 definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
+/// Open one invocation-scoped solver pool bound to this `ProofSession`.
+pub fn open_session_pool(session: ProofSession, solver_version: String,
+                         configured_jobs: i64) -> Z3Pool {
+    let cfg = z3_pool_config(session.solver, solver_version, session.policy,
+        configured_jobs, session.timeout_ms)
+    return z3_pool_open(cfg)
+}
+
+pub fn close_session_pool(pool: Z3Pool) -> void {
+    z3_pool_close(pool)
+}
+
+pub fn solve_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
+                       definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
+    // Reject solver/policy partition mismatches before cache lookup or execution
+    // so an `unsat` from solver A can never be published under solver B's key.
+    if !z3_pool_matches(pool, session.solver, session.policy) {
+        return (Z3RunResult {
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "solver_error",
+            raw_output: "",
+            error_msg: "solver pool partition mismatch with proof session",
+            elapsed_ms: 0,
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }, false)
+    }
     let premise = goal.kind == "premise_consistency"
     let expected = if premise { "sat" } else { "unsat" }
     let logical = SiteKey { function_key: vc_context, operation_id: blake3_hex(goal.semantic_smt),
@@ -283,9 +310,44 @@ fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
             raw_verdict: expected, raw_output: expected, error_msg: "", elapsed_ms: 0,
             counterexample: DomainVec[CounterexampleBinding].new() }, !restored)
     }
-    let result = z3_run_with_witness(session.solver, goal.smt2, !premise, goal.params, session.timeout_ms, definitions, shrink)
+    let result = z3_pool_run(pool, goal.smt2, !premise, goal.params, session.timeout_ms, definitions, shrink)
     // SAT is only evidence of a consistent entry domain. Keep it inside
     // complete function records, never as a standalone positive proof.
+    if reusable && !premise && result.raw_verdict == "unsat" && result.error_msg == "" &&
+        result.status == VERIFY_STATUS_PROVED {
+        let _ = publish_proved(session.root, key, expected)
+    }
+    return (result, false)
+}
+
+fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
+            definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
+    let premise = goal.kind == "premise_consistency"
+    let expected = if premise { "sat" } else { "unsat" }
+    let logical = SiteKey { function_key: vc_context, operation_id: blake3_hex(goal.semantic_smt),
+        operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
+        bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+    let empty = Vec[String].new()
+    let key = "vc:" + VcKey.new(logical, goal.kind, goal.semantic_smt, empty, empty,
+        "smt.v1", session.policy).format()
+    if restored || (reusable && !premise && read_proved(session.root, key) == expected) {
+        return (Z3RunResult { status: if premise { VERIFY_STATUS_FAILED } else { VERIFY_STATUS_PROVED },
+            raw_verdict: expected, raw_output: expected, error_msg: "", elapsed_ms: 0,
+            counterexample: DomainVec[CounterexampleBinding].new() }, !restored)
+    }
+    let deadline = VcDeadline.new(session.timeout_ms)
+    let (mode, reason) = z3_smt2_classify(goal.smt2)
+    if mode == "reject" {
+        return (Z3RunResult {
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "rejected",
+            raw_output: "",
+            error_msg: "rejected unsafe SMT script: " + reason,
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }, false)
+    }
+    let result = z3_run_with_deadline(session.solver, goal.smt2, !premise, goal.params, deadline, definitions, shrink)
     if reusable && !premise && result.raw_verdict == "unsat" && result.error_msg == "" &&
         result.status == VERIFY_STATUS_PROVED {
         let _ = publish_proved(session.root, key, expected)
@@ -368,6 +430,36 @@ fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal
     return SiteKey { function_key: key, operation_id: blake3_hex(goal.semantic_smt),
         operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
         bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
+}
+
+// Consume the next obligation exactly once using an invocation-scoped pool.
+pub fn verify_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: FunctionKey,
+                        mut proof: FunctionProof, hir: TypedHir, f: HirFunc,
+                        definitions: String, shrink: bool) -> (Z3RunResult, ProofOutcomeV1, bool) {
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    let mode_a = !proof.bundle.uses_builtin_assume && proof.bundle.trusted_premises.len() == 0
+    let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
+        else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
+    let (result, hit) = solve_vc_pooled(pool, session, vc_context, goal, definitions, shrink, proof.restored,
+        mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
+    let premise = goal.kind == "premise_consistency"
+    let verdict = if result.status == VERIFY_STATUS_PROVED {
+            if premise { Verdict.Counterexample } else { Verdict.Proved }
+        } else if result.status == VERIFY_STATUS_FAILED {
+            if premise { Verdict.Proved } else { Verdict.Counterexample }
+        } else if result.status == VERIFY_STATUS_TIMEOUT { Verdict.Timeout }
+        else if result.status == VERIFY_STATUS_UNKNOWN { Verdict.Unknown } else { Verdict.Error }
+    let site = evidence_site(hir, f, proof.key, goal)
+    let empty = Vec[String].new()
+    let outcome = ProofOutcomeV1 {
+        vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, "smt.v1", session.policy),
+        verdict: verdict, proof_kind: kind, coverage: Coverage.Complete,
+        trust_mode: if mode_a { TrustMode.ModeA } else { TrustMode.TrustedPremise },
+        solver_id: session.solver, elapsed_ms: result.elapsed_ms, witness_summary: result.error_msg,
+        dep_digest: proof.key.dependency_digest() }
+    proof.eligible = proof.eligible && mode_a && kind != ProofKind.Bounded && verdict == Verdict.Proved
+    proof.outcomes.push(outcome)
+    return (result, outcome, hit)
 }
 
 // Consume the next obligation exactly once, in bundle order. The cache can
