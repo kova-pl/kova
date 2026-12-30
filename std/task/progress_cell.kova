@@ -1,0 +1,120 @@
+//! One publisher per source. Retained atomic words keep the last publication
+//! readable even after the owner retires. Only registration allocates.
+package std.task
+
+import std.sync.atomic.{SyncAtomicU64}
+import std.task.progress_types.{ProgressSnapshotV1}
+
+@cfg(target_family: "native")
+fn progress_supported() -> bool { return builtin.size_of[usize]() == 8 }
+
+@cfg(target_family: "wasm")
+fn progress_supported() -> bool { return false }
+
+@unique
+pub struct ProgressCell {
+    seq: SyncAtomicU64,
+    generation: SyncAtomicU64,
+    revision: SyncAtomicU64,
+    timestamp: SyncAtomicU64,
+    flags: SyncAtomicU64,
+    age: SyncAtomicU64,
+    completed: SyncAtomicU64,
+    debt: SyncAtomicU64,
+    units: SyncAtomicU64,
+}
+
+@unique
+pub struct ProgressPublisher {
+    cell: ProgressCell,
+}
+
+impl ProgressPublisher {
+    pub fn new() -> ProgressPublisher {
+        return ProgressPublisher { cell: ProgressCell {
+            seq: SyncAtomicU64.new(0),
+            generation: SyncAtomicU64.new(0),
+            revision: SyncAtomicU64.new(0),
+            timestamp: SyncAtomicU64.new(0),
+            flags: SyncAtomicU64.new(0),
+            age: SyncAtomicU64.new(0),
+            completed: SyncAtomicU64.new(0),
+            debt: SyncAtomicU64.new(0),
+            units: SyncAtomicU64.new(0),
+        } }
+    }
+
+    pub fn reader(self) -> ProgressCell {
+        return ProgressCell {
+            seq: self.cell.seq.retain(),
+            generation: self.cell.generation.retain(),
+            revision: self.cell.revision.retain(),
+            timestamp: self.cell.timestamp.retain(),
+            flags: self.cell.flags.retain(),
+            age: self.cell.age.retain(),
+            completed: self.cell.completed.retain(),
+            debt: self.cell.debt.retain(),
+            units: self.cell.units.retain(),
+        }
+    }
+
+    /// Call outside admission and scheduler locks. Generations increase on
+    /// replacement. Retire the cell before sequence wrap to prevent ABA.
+    pub fn publish(mut self, s: ProgressSnapshotV1) -> bool {
+        if !progress_supported() || s.generation == 0 || s.revision == 0 || s.reserved_zero != 0 { return false }
+        let seq = self.cell.seq.load(.Relaxed) catch { return false }
+        if seq >= 18446744073709551614 || (seq & 1) != 0 { return false }
+        let generation = self.cell.generation.load(.Relaxed) catch { return false }
+        let revision = self.cell.revision.load(.Relaxed) catch { return false }
+        if s.generation < generation || (s.generation == generation && s.revision <= revision) { return false }
+        let flags = builtin.to[u64](s.coverage_flags) | (builtin.to[u64](s.unknown_flags) << 32)
+        let units = builtin.to[u64](s.constraint_kind) | (builtin.to[u64](s.debt_unit) << 16)
+            | (builtin.to[u64](s.completion_unit) << 32)
+        // Acquiring an even sequence makes all preceding payload stores visible.
+        // Acquiring ANY newer payload word also orders that writer's odd marker
+        // before the final sequence load, forcing validation to fail.
+        self.cell.seq.store(seq + 1, .Release) catch { return false }
+        self.cell.generation.store(s.generation, .Release) catch { return false }
+        self.cell.revision.store(s.revision, .Release) catch { return false }
+        self.cell.timestamp.store(s.timestamp_ns, .Release) catch { return false }
+        self.cell.flags.store(flags, .Release) catch { return false }
+        self.cell.age.store(s.oldest_active_age_ns, .Release) catch { return false }
+        self.cell.completed.store(builtin.bitcast[u64](s.net_completed), .Release) catch { return false }
+        self.cell.debt.store(s.pending_debt, .Release) catch { return false }
+        self.cell.units.store(units, .Release) catch { return false }
+        self.cell.seq.store(seq + 2, .Release) catch { return false }
+        return true
+    }
+}
+
+impl ProgressCell {
+    pub fn read(self, max_retries: u32) -> Option[ProgressSnapshotV1] {
+        if !progress_supported() { return None }
+        let mut remaining = max_retries
+        while remaining > 0 {
+            remaining -= 1
+            let seq = self.seq.load(.Acquire) catch { return None }
+            if seq == 0 { return None }
+            if (seq & 1) != 0 { continue }
+            let generation = self.generation.load(.Acquire) catch { return None }
+            let revision = self.revision.load(.Acquire) catch { return None }
+            let timestamp = self.timestamp.load(.Acquire) catch { return None }
+            let flags = self.flags.load(.Acquire) catch { return None }
+            let age = self.age.load(.Acquire) catch { return None }
+            let completed = self.completed.load(.Acquire) catch { return None }
+            let debt = self.debt.load(.Acquire) catch { return None }
+            let units = self.units.load(.Acquire) catch { return None }
+            let end = self.seq.load(.Acquire) catch { return None }
+            if seq == end {
+                return Some(ProgressSnapshotV1 {
+                    generation: generation, revision: revision, timestamp_ns: timestamp,
+                    coverage_flags: builtin.lossy_to[u32](flags), unknown_flags: builtin.lossy_to[u32](flags >> 32),
+                    oldest_active_age_ns: age, net_completed: builtin.bitcast[i64](completed), pending_debt: debt,
+                    constraint_kind: builtin.lossy_to[u16](units), debt_unit: builtin.lossy_to[u16](units >> 16),
+                    completion_unit: builtin.lossy_to[u16](units >> 32), reserved_zero: 0,
+                })
+            }
+        }
+        return None
+    }
+}

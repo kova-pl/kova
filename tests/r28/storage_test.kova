@@ -1,0 +1,48 @@
+package tests.r28.storage
+
+import std.task.{AdmissionMgr, AdmissionMode, AdaptiveConfig, AdmissionPolicy, ProgressPublisher}
+import std.obs.progress.{ProgressProvider}
+
+@test("KOV-2157 DB read and write permits are independent")
+fn read_write_isolation() {
+    let policy = AdmissionPolicy { max_inflight: 1, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0 }
+    let mut reads = AdmissionMgr.new(policy)
+    let mut writes = AdmissionMgr.new(policy)
+    let writer = writes.try_acquire() catch { assert(false); return }
+    assert(writes.try_acquire().is_err())
+    let reader = reads.try_acquire() catch { assert(false); return }
+    writer.complete()
+    assert(reads.try_acquire().is_err())
+    assert(writes.with_permit[i64](1, || 1).is_some())
+    reader.complete()
+    assert_eq(reads.snapshot().inflight, 0)
+    assert_eq(writes.snapshot().inflight, 0)
+}
+
+@test("KOV-2158 / KOV-2160 compaction stalls throttle writes without revoking leases")
+fn compaction_pressure() {
+    let mut writes = AdmissionMgr.new_with_adaptive(AdaptiveConfig {
+        mode: AdmissionMode.Adaptive, min_limit: 1, max_limit: 4, initial_limit: 4,
+        target_rtt_us: 10, backoff_num: 1, backoff_den: 2, sample_window: 1,
+    })
+    let mut source = ProgressProvider.new(1)
+    let mut publisher = ProgressPublisher.new()
+    let cell = publisher.reader()
+    let a = writes.try_acquire() catch { assert(false); return }
+    let b = writes.try_acquire() catch { assert(false); return }
+    let c = writes.try_acquire() catch { assert(false); return }
+    assert(publisher.publish(source.observe_v1(1, 10, 100, 0, 20, 50)))
+    assert(writes.refresh_from_cells(1, 0, cell, 101, 10))
+    assert_eq(writes.snapshot().max_inflight, 2)
+    assert_eq(writes.snapshot().inflight, 3)
+    assert(writes.try_acquire().is_err())
+    c.complete()
+    assert(writes.try_acquire().is_err())
+    assert(publisher.publish(source.observe_v1(1, 11, 102, 5, 15, 3)))
+    assert(writes.refresh_from_cells(1, 1, cell, 102, 10))
+    assert_eq(writes.snapshot().max_inflight, 3)
+    assert(writes.with_permit[i64](1, || 1).is_some())
+    b.complete()
+    a.complete()
+    assert_eq(writes.snapshot().inflight, 0)
+}
