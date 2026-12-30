@@ -35,6 +35,7 @@ KEEL_WASM_ABI void keel_mem_spin_pause(void) {
 #include <malloc.h>
 #endif
 #include "rt_alloc_alignment.h"
+#include "rt_memops_simd.h"
 void* keel_mem_aligned_alloc(size_t alignment, size_t size) {
 #if defined(_WIN32)
     return _aligned_malloc(size, alignment);
@@ -125,7 +126,7 @@ void* keel_mem_sys_pal_realloc(void* ptr, size_t old_bytes, size_t align, size_t
     void* replacement = keel_mem_sys_pal_alloc(align, new_bytes);
     if (!replacement) return NULL;
     size_t copy = old_bytes < new_bytes ? old_bytes : new_bytes;
-    if (copy) memcpy(replacement, ptr, copy);
+    if (copy) keel_rt_memcpy_fast(replacement, ptr, copy);
     free(ptr);
     return replacement;
 #endif

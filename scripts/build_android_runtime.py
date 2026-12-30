@@ -387,6 +387,7 @@ def _collect_runtime_sources(repo_root: Path, abi: str) -> list[tuple[Path, list
 
     core_files = [
         "runtime/core/cpu_features.c",
+        "runtime/native/rt_memops_simd.c",
         "runtime/native/rt_wasm_core.c",
         "runtime/native/rt_wasm_waker.c",
         "runtime/native/rt_mem_storage.c",
