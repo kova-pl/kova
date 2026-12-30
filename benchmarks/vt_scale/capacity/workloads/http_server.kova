@@ -1,0 +1,84 @@
+// Concurrent HTTP capacity probe with explicit admission and connection charges.
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.http.server.{HttpServer}
+import std.http.types.{HttpResponse, HttpStatus}
+import std.mem.ledger.{MemLedger}
+import std.mem.shared_handle.{SharedHandle}
+import std.process.{env_get}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.task.admission.{AdmissionMgr, AdmissionPolicy}
+import std.text.{parse_i64}
+
+extern "C" fn fflush(stream: i64) -> i32
+
+struct Counters { completed: i64, rejected: i64, timed_ns: i64, timed_requests: i64 }
+
+fn main() -> i64 {
+    let concurrency = parse_i64(env_get("CAP_CONCURRENCY") ?? "64") ?? 64
+    let memory = parse_i64(env_get("CAP_MEMORY_BYTES") ?? "1048576") ?? 1048576
+    let tier = env_get("CAP_TELEMETRY") ?? "off"
+    if concurrency <= 0 || memory < 4096 || (tier != "off" && tier != "default" && tier != "detailed") { return 1 }
+    let ledger = MemLedger.root("http-connections", ByteSize.b(builtin.lossy_to[u64](memory))) catch { return 2 }
+    defer ledger.drop()
+    let admission = AdmissionMgr.new(AdmissionPolicy { max_inflight: concurrency,
+        soft_queue_depth: concurrency, hard_queue_depth: concurrency, max_reclaim_backlog: 0 })
+    let counters = SharedHandle[Counters].new(Counters { completed: 0, rejected: 0, timed_ns: 0, timed_requests: 0 })
+    let mut server = HttpServer.bind_loopback() catch { return 3 }
+    defer server.close()
+    let manager = TaskMgr.isolated(4, concurrency + 32)
+    defer manager.destroy()
+    println("ready " + fmt_i64(builtin.to[i64](server.port())))
+    let _ = unsafe { fflush(0) }
+    while true {
+        let conn = server.accept_conn() catch { return 4 }
+        let handle = admission.handle()
+        let connection_ledger = ledger.retain()
+        let connection_counters = counters.clone_handle()
+        let detail = tier == "detailed"
+        let measure = tier != "off"
+        manager.spawn(move || {
+            let permit = handle.try_acquire() catch {
+                connection_counters.with_lock(|mut state: Counters| -> void { state.rejected += 1 }) catch {}
+                conn.close()
+                return
+            }
+            connection_ledger.try_charge(4096) catch {
+                connection_counters.with_lock(|mut state: Counters| -> void { state.rejected += 1 }) catch {}
+                conn.close()
+                return
+            }
+            let started = if measure { monotonic_now_ns() } else { 0 }
+            defer {
+                let elapsed = if measure { monotonic_now_ns() - started } else { 0 }
+                connection_counters.with_lock(|mut state: Counters| -> void {
+                    state.completed += 1
+                    if measure { state.timed_ns += elapsed; state.timed_requests += 1 }
+                }) catch {}
+            }
+            defer permit.drop()
+            defer connection_ledger.uncharge(4096)
+            let readable = conn.wait_readable() catch { conn.close(); return }
+            if !readable { conn.close(); return }
+            let next = conn.next_request() catch { conn.close(); return }
+            let Some(req) = next else { conn.close(); return }
+            let body = if req.path == "/metrics" {
+                let completed = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.completed }) catch { 0 }
+                let rejected = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.rejected }) catch { 0 }
+                let timed = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.timed_requests }) catch { 0 }
+                let timed_ns = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.timed_ns }) catch { 0 }
+                "{\"active_connections\":" + fmt_i64(handle.snapshot().inflight) +
+                    ",\"memory_debt_bytes\":" + fmt_i64(connection_ledger.used_bytes()) +
+                    ",\"completed_reclaims\":" + fmt_i64(completed) +
+                    ",\"rejected\":" + fmt_i64(rejected) +
+                    ",\"timed_requests\":" + fmt_i64(timed) +
+                    ",\"timed_ns\":" + fmt_i64(timed_ns) + "}"
+            } else { "ok" }
+            let mut response = HttpResponse.text(HttpStatus.ok(), body)
+            conn.respond(mut response, false) catch {}
+            conn.close()
+            if detail { println("request completed") }
+        }) catch {}
+    }
+    return 0
+}

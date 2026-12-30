@@ -184,3 +184,51 @@ class NativeCompactionProbeTests(unittest.TestCase):
                            check=True, capture_output=True, timeout=240)
             result = subprocess.run([binary], check=True, capture_output=True, text=True, timeout=30)
             self.assertIn('file_snapshot_compaction_probe_ok', result.stdout)
+
+class NativeHttpProbeTests(unittest.TestCase):
+    def test_connection_accounting_and_telemetry_tiers(self):
+        import http.client
+        import json
+        import os
+        import select
+        import socket
+        import subprocess
+        import tempfile
+        import time
+        compiler = os.environ.get('KOVA_BIN')
+        if not compiler:
+            self.skipTest('set KOVA_BIN and KOVA_STD_DIR to compile the native HTTP probe')
+        with tempfile.TemporaryDirectory() as directory:
+            binary = str(Path(directory) / 'server')
+            subprocess.run([compiler, 'build', '--release', str(path.parent / 'workloads' / 'http_server.kova'),
+                            '-o', binary], check=True, capture_output=True, timeout=240)
+            for tier in ('off', 'default', 'detailed'):
+                with self.subTest(tier=tier):
+                    env = dict(os.environ, CAP_TELEMETRY=tier)
+                    server = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                              text=True, env=env)
+                    try:
+                        self.assertTrue(select.select([server.stdout], [], [], 10)[0], 'server failed to start')
+                        port = int(server.stdout.readline().split()[1])
+                        with socket.create_connection(('127.0.0.1', port), timeout=3):
+                            deadline = time.monotonic() + 5
+                            while True:
+                                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                                conn.request('GET', '/metrics')
+                                response = conn.getresponse()
+                                data = json.loads(response.read())
+                                conn.close()
+                                if data['active_connections'] >= 2 and data['completed_reclaims'] >= 1:
+                                    break
+                                self.assertLess(time.monotonic(), deadline, data)
+                                time.sleep(.02)
+                            self.assertGreaterEqual(data['memory_debt_bytes'], 8192)
+                            self.assertEqual(data['rejected'], 0)
+                            if tier == 'off':
+                                self.assertEqual(data['timed_requests'], 0)
+                            else:
+                                self.assertGreaterEqual(data['timed_requests'], 1)
+                    finally:
+                        server.terminate()
+                        server.wait(timeout=10)
+                        server.stdout.close()
