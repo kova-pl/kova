@@ -1,9 +1,10 @@
 # G0C baseline: incomplete
 
-The capacity gate remains **unmet**. No sustainable capacity, complete reclaim
-cycles, CPU amplification, or telemetry-tier overhead has been measured. The
-adjacent `baseline.json` is a blocker record, not a schema-validated
-reverse-sizing report; its missing metrics are null.
+The capacity gate remains **unmet**. Preliminary measurements include file
+reclaim cycles and telemetry CPU deltas, but do not establish sustained
+capacity or shared-engine debt stability. The adjacent `baseline.json` is a
+blocker record, not a schema-validated reverse-sizing report; gate-level
+metrics remain null.
 
 The approved replacement for `goosedb-kova` is the real `kova-web` server and a
 native Kova file-I/O MVCC/compaction workload. The original goosedb candidate
@@ -15,18 +16,19 @@ The `kova-web` example at revision `3b3bbf6d0905dac4e37bd35dc57260cf318d75dd`
 was copied to a temporary directory in this worktree and built with the preview
 compiler, without modifying the original checkout. A local `/healthz` request
 returned HTTP 200 and the process exited cleanly on SIGTERM. This is a smoke
-check, not a capacity measurement. The separate native `std.http` probe mirrors the concurrent admission pattern
-and records connection and ledger charges; it is not the `kova-web` binary.
+check, not a capacity measurement. The separate native `std.http` probe
+mirrors the concurrent admission pattern and records connection and ledger
+charges; it is not the `kova-web` binary.
 
 The compiler was `/private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova`
 (SHA-256 `74ac048d51442c178b07478f3711157ac2a6deab5bb0f36385a7d79a55e8d247`),
 with `KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std` and compiler
 checkout revision `7e2a76e9eb731e2e2ac7f26b011a980047ff010e`. The native
 `mvcc_compaction.kova` probe compiles and exercises real file append, fsync,
-rewrite and unlink operations, two pinned readers with `MemLedger` charges
-and `AdmissionMgr` permits, and a background compaction task. It now supports configurable reader count,
-ledger budget, compaction budget, cycle count and telemetry tier, and emits
-per-cycle debt measurements.
+rewrite and unlink operations, pinned readers with `MemLedger` charges and
+`AdmissionMgr` permits, and a background compaction task. It supports a
+configurable reader count, ledger budget, compaction budget, cycle count and
+telemetry tier, and emits per-cycle debt measurements.
 
 Remaining work: retain a shared native engine across arrivals, add a proper
 duration-controlled arrival driver, collect complete HTTP reclaim-cycle
