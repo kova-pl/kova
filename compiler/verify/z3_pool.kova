@@ -70,10 +70,13 @@ pub fn z3_pool_open(config: Z3PoolConfig) -> Z3Pool {
         else if config.configured_jobs > Z3_POOL_MAX_WORKERS { Z3_POOL_MAX_WORKERS }
         else { config.configured_jobs }
     let enabled = config.solver != "" && workers > 0 && config.timeout_ms > 0
-    // Keep persistent supervision gated off until std.process.Child provides
-    // deadline-bounded pipe read/write and cross-platform child_spawn support.
-    // While false, every obligation uses the bounded one-shot fallback path
-    // with identical 4 MiB output cap and absolute monotonic VcDeadline.
+    // Persistent worker supervision requires deadline-bounded Child pipe I/O
+    // and cross-platform kova_pal_child_spawn (currently std.process.Child
+    // hardcodes Deadline.none() and runtime/native/rt_host_daemon_pal.c returns
+    // -3 on non-POSIX). While false, every admissible obligation runs via the
+    // bounded one-shot fallback path with identical 4 MiB output cap and
+    // absolute monotonic VcDeadline, and unsafe/verdict-spoofing scripts (such
+    // as embedded `(echo ...)`) are rejected outright before execution.
     return Z3Pool {
         config: config,
         partition_key: z3_pool_partition_key(config.solver, config.solver_version, config.policy),
@@ -113,9 +116,23 @@ fn z3_pool_is_digits(s: String) -> bool {
     return true
 }
 
+pub fn z3_pool_matches(self: Z3Pool, solver: String, policy: String) -> bool {
+    return self.enabled && !self.closed &&
+        self.config.solver == solver && self.config.policy == policy
+}
+
+pub fn z3_pool_matches_partition(self: Z3Pool, solver: String,
+                                 solver_version: String, policy: String) -> bool {
+    if !z3_pool_matches(self, solver, policy) { return false }
+    return self.partition_key == z3_pool_partition_key(solver, solver_version, policy)
+}
+
+fn z3_pool_is_fallback_only_cmd(head: String) -> bool {
+    return head == "exit" || head == "reset" || head == "reset-assertions"
+}
+
 fn z3_pool_is_forbidden_cmd(head: String) -> bool {
-    return head == "exit" || head == "reset" || head == "reset-assertions" ||
-        head == "echo" || head == "include" || head == "get-info" ||
+    return head == "echo" || head == "include" || head == "get-info" ||
         head == "get-option" || head == "set-info" || head == "simplify" ||
         head == "apply" || head == "eval" || head == "check-sat-using" ||
         head == "help" || starts_with(head, "dbg-")
@@ -142,47 +159,57 @@ fn z3_pool_is_approved_option(opt: String) -> bool {
         opt == ":smt.random_seed" || opt == ":random-seed"
 }
 
-fn z3_pool_validate_set_option(tok_count: i64, opt: String, val: String) -> Option[String] {
-    if tok_count != 3 { return Some("malformed set-option arity") }
+fn z3_pool_validate_set_option(tok_count: i64, opt: String, val: String) -> (String, String) {
+    if tok_count != 3 { return ("reject", "malformed set-option arity") }
+    if opt == ":global-declarations" {
+        if val != "true" && val != "false" {
+            return ("reject", "invalid boolean value for :global-declarations")
+        }
+        return ("oneshot_fallback", "fallback option: :global-declarations")
+    }
     if !z3_pool_is_approved_option(opt) {
-        return Some("unapproved option: " + opt)
+        return ("reject", "unapproved option: " + opt)
     }
     if opt == ":produce-models" {
         if val != "true" && val != "false" {
-            return Some("invalid boolean value for :produce-models")
+            return ("reject", "invalid boolean value for :produce-models")
         }
-        return None
+        return ("pool", "")
     }
     if !z3_pool_is_digits(val) {
-        return Some("invalid integer value for " + opt)
+        return ("reject", "invalid integer value for " + opt)
     }
-    return None
+    return ("pool", "")
 }
 
-/// Validate that an SMT-LIB2 script contains only approved commands and options
-/// and cannot disrupt persistent worker reset isolation or echo framing.
-/// Scripts returning `(false, reason)` must fall back to bounded one-shot execution.
-pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
+/// Classify an SMT-LIB2 script as:
+/// - `"pool"`: safe for persistent reset-isolated worker execution
+/// - `"oneshot_fallback"`: uses reset/exit/:global-declarations with no verdict spoofing
+/// - `"reject"`: contains `(echo ...)`, channel redirection, unapproved commands,
+///   malformed syntax, or missing `(check-sat)`; MUST NOT execute even on one-shot fallback.
+pub fn z3_smt2_classify(smt2: String) -> (String, String) {
     let n = byte_len(smt2)
-    if n == 0 { return (false, "empty SMT script") }
+    if n == 0 { return ("reject", "empty SMT script") }
     let mut i: i64 = 0
     let mut cmd_count: i64 = 0
+    let mut check_sat_count: i64 = 0
+    let mut fallback_reason = ""
     while i < n {
         let c = byte_at(smt2, i)
-        if c == 0 { return (false, "NUL byte in SMT script") }
+        if c == 0 { return ("reject", "NUL byte in SMT script") }
         if z3_pool_is_ws(c) {
             i += 1
             continue
         }
         if c == 59 {
             while i < n && byte_at(smt2, i) != 10 {
-                if byte_at(smt2, i) == 0 { return (false, "NUL byte in SMT script") }
+                if byte_at(smt2, i) == 0 { return ("reject", "NUL byte in SMT script") }
                 i += 1
             }
             continue
         }
         if c != 40 {
-            return (false, "unexpected token outside command")
+            return ("reject", "unexpected token outside command")
         }
         let mut depth: i64 = 0
         let mut top_tok_count: i64 = 0
@@ -195,7 +222,7 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
             let ch = byte_at(smt2, i)
             if ch == 0 {
                 head_seen_stack.destroy()
-                return (false, "NUL byte in SMT script")
+                return ("reject", "NUL byte in SMT script")
             }
             if z3_pool_is_ws(ch) {
                 i += 1
@@ -205,7 +232,7 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
                 while i < n && byte_at(smt2, i) != 10 {
                     if byte_at(smt2, i) == 0 {
                         head_seen_stack.destroy()
-                        return (false, "NUL byte in SMT script")
+                        return ("reject", "NUL byte in SMT script")
                     }
                     i += 1
                 }
@@ -237,7 +264,7 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
                     let sc = byte_at(smt2, i)
                     if sc == 0 {
                         head_seen_stack.destroy()
-                        return (false, "NUL byte in SMT string")
+                        return ("reject", "NUL byte in SMT string")
                     }
                     if sc == 34 {
                         if i + 1 < n && byte_at(smt2, i + 1) == 34 {
@@ -252,7 +279,7 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
                 }
                 if !closed {
                     head_seen_stack.destroy()
-                    return (false, "unclosed string literal")
+                    return ("reject", "unclosed string literal")
                 }
                 tok = byte_slice(smt2, start, i)
             } else if ch == 124 {
@@ -263,7 +290,7 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
                     let qc = byte_at(smt2, i)
                     if qc == 0 {
                         head_seen_stack.destroy()
-                        return (false, "NUL byte in SMT symbol")
+                        return ("reject", "NUL byte in SMT symbol")
                     }
                     if qc == 124 {
                         i += 1
@@ -274,7 +301,7 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
                 }
                 if !closed {
                     head_seen_stack.destroy()
-                    return (false, "unclosed quoted symbol")
+                    return ("reject", "unclosed quoted symbol")
                 }
                 tok = byte_slice(smt2, start, i)
             } else {
@@ -282,7 +309,7 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
                 while i < n && !z3_pool_is_delim(byte_at(smt2, i)) {
                     if byte_at(smt2, i) == 0 {
                         head_seen_stack.destroy()
-                        return (false, "NUL byte in SMT token")
+                        return ("reject", "NUL byte in SMT token")
                     }
                     i += 1
                 }
@@ -295,7 +322,7 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
                 expect_head_depth = if head_seen_stack.len() > 0 { head_seen_stack.index_get(head_seen_stack.len() - 1) } else { -1 }
                 if depth > 1 && z3_pool_is_forbidden_nested(tok) {
                     head_seen_stack.destroy()
-                    return (false, "forbidden nested command: " + tok)
+                    return ("reject", "forbidden nested command: " + tok)
                 }
             }
             if depth == 1 {
@@ -306,23 +333,43 @@ pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
             }
         }
         head_seen_stack.destroy()
-        if depth != 0 { return (false, "unbalanced parentheses") }
-        if top_tok_count == 0 { return (false, "empty command form") }
+        if depth != 0 { return ("reject", "unbalanced parentheses") }
+        if top_tok_count == 0 { return ("reject", "empty command form") }
         if z3_pool_is_forbidden_cmd(top_head) {
-            return (false, "forbidden command: " + top_head)
+            return ("reject", "forbidden command: " + top_head)
+        }
+        if z3_pool_is_fallback_only_cmd(top_head) {
+            if fallback_reason == "" { fallback_reason = "fallback command: " + top_head }
+            cmd_count += 1
+            continue
         }
         if !z3_pool_is_allowed_cmd(top_head) {
-            return (false, "unapproved command: " + top_head)
+            return ("reject", "unapproved command: " + top_head)
+        }
+        if top_head == "check-sat" {
+            check_sat_count += 1
         }
         if top_head == "set-option" {
-            if let Some(opt_err) = z3_pool_validate_set_option(top_tok_count, top_opt, top_val) {
-                return (false, opt_err)
+            let (opt_mode, opt_reason) = z3_pool_validate_set_option(top_tok_count, top_opt, top_val)
+            if opt_mode == "reject" { return ("reject", opt_reason) }
+            if opt_mode == "oneshot_fallback" && fallback_reason == "" {
+                fallback_reason = opt_reason
             }
         }
         cmd_count += 1
     }
-    if cmd_count == 0 { return (false, "empty SMT script") }
-    return (true, "")
+    if cmd_count == 0 { return ("reject", "empty SMT script") }
+    if check_sat_count != 1 {
+        return ("reject", "expected exactly one check-sat command")
+    }
+    if fallback_reason != "" { return ("oneshot_fallback", fallback_reason) }
+    return ("pool", "")
+}
+
+/// Return `(true, "")` if script is safe for persistent pooled execution.
+pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
+    let (mode, reason) = z3_smt2_classify(smt2)
+    return (mode == "pool", reason)
 }
 
 pub fn z3_pool_next_nonce(mut self: Z3Pool) -> String {
@@ -481,9 +528,17 @@ pub fn z3_pool_run_with_deadline(self: Z3Pool, smt2: String, need_model: bool,
             counterexample: DomainVec[CounterexampleBinding].new(),
         }
     }
-    // Check SMT-LIB2 safety before any persistent dispatch; unsafe scripts
-    // (embedded exit/reset/echo or unapproved options) fall back to one-shot.
-    let (_safe, _reason) = z3_smt2_pool_safe(smt2)
+    let (mode, reason) = z3_smt2_classify(smt2)
+    if mode == "reject" {
+        return Z3RunResult {
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "rejected",
+            raw_output: "",
+            error_msg: "rejected unsafe SMT script: " + reason,
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }
+    }
     return z3_run_with_deadline(
         self.config.solver, smt2, need_model, params, deadline, definitions, shrink
     )

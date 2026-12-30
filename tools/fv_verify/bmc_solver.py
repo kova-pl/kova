@@ -4,6 +4,7 @@ import os
 from queue import Queue, Empty
 import re
 import secrets
+import select
 import shutil
 import signal
 import subprocess
@@ -64,10 +65,15 @@ ALLOWED_COMMANDS = frozenset({
     "get-assertions",
     "get-unsat-core",
 })
-FORBIDDEN_COMMANDS = frozenset({
+FALLBACK_ONLY_COMMANDS = frozenset({
     "exit",
     "reset",
     "reset-assertions",
+})
+FALLBACK_ONLY_OPTIONS = frozenset({
+    ":global-declarations",
+})
+FORBIDDEN_COMMANDS = frozenset({
     "echo",
     "include",
     "get-info",
@@ -79,7 +85,7 @@ FORBIDDEN_COMMANDS = frozenset({
     "check-sat-using",
     "help",
 })
-_BOOL_OPTIONS = frozenset({":produce-models"})
+_BOOL_OPTIONS = frozenset({":produce-models", ":global-declarations"})
 _VERDICT_TOKENS = frozenset({"sat", "unsat", "unknown"})
 _READ_CHUNK_MAX = 65536
 
@@ -267,38 +273,70 @@ def _tokenize_smt2_top_commands(smt2):
     return commands
 
 
-def scan_smt2_safety(smt2):
-    """Return (True, "") if script is safe for persistent pooled execution."""
+def classify_smt2_script(smt2, *, expected_verdicts=1):
+    """Classify an SMT-LIB2 script for pool execution, safe fallback, or rejection.
+
+    Returns (mode, reason) where mode is one of:
+      - "pool": safe for persistent reset-isolated worker reuse
+      - "oneshot_fallback": contains reset/exit/:global-declarations, no verdict spoofing
+      - "reject": contains echo/channel-redirection/unapproved commands/malformed syntax
+                  or check-sat count mismatch; MUST NOT fall back to one-shot.
+    """
     try:
         commands = _tokenize_smt2_top_commands(smt2)
     except ValueError as exc:
-        return False, str(exc)
+        return "reject", str(exc)
     if not commands:
-        return False, "empty SMT script"
+        return "reject", "empty SMT script"
+    fallback_reasons = []
+    check_sat_count = 0
     for top_tokens, nested_heads in commands:
         if not top_tokens:
-            return False, "empty command form"
+            return "reject", "empty command form"
         head = top_tokens[0]
         if head in FORBIDDEN_COMMANDS or head.startswith("dbg-"):
-            return False, f"forbidden command: {head}"
-        if head not in ALLOWED_COMMANDS:
-            return False, f"unapproved command: {head}"
+            return "reject", f"forbidden command: {head}"
         for nh in nested_heads:
             if nh in ("exit", "reset", "reset-assertions", "echo", "include", "set-option"):
-                return False, f"forbidden nested command: {nh}"
+                return "reject", f"forbidden nested command: {nh}"
+        if head in FALLBACK_ONLY_COMMANDS:
+            fallback_reasons.append(f"fallback command: {head}")
+            continue
+        if head not in ALLOWED_COMMANDS:
+            return "reject", f"unapproved command: {head}"
+        if head == "check-sat":
+            check_sat_count += 1
         if head == "set-option":
             if len(top_tokens) != 3:
-                return False, "malformed set-option arity"
+                return "reject", "malformed set-option arity"
             opt, val = top_tokens[1], top_tokens[2]
+            if opt in FALLBACK_ONLY_OPTIONS:
+                if val not in ("true", "false"):
+                    return "reject", f"invalid boolean option value for {opt}"
+                fallback_reasons.append(f"fallback option: {opt}")
+                continue
             if opt in DISALLOWED_OPTIONS or opt not in APPROVED_SET_OPTIONS:
-                return False, f"unapproved option: {opt}"
+                return "reject", f"unapproved option: {opt}"
             if opt in _BOOL_OPTIONS:
                 if val not in ("true", "false"):
-                    return False, f"invalid boolean option value for {opt}"
+                    return "reject", f"invalid boolean option value for {opt}"
             else:
                 if not re.fullmatch(r"[0-9]+", val):
-                    return False, f"invalid integer option value for {opt}"
-    return True, ""
+                    return "reject", f"invalid integer option value for {opt}"
+    if expected_verdicts is not None and check_sat_count != expected_verdicts:
+        return (
+            "reject",
+            f"check-sat count mismatch: script has {check_sat_count}, expected {expected_verdicts}",
+        )
+    if fallback_reasons:
+        return "oneshot_fallback", fallback_reasons[0]
+    return "pool", ""
+
+
+def scan_smt2_safety(smt2, *, expected_verdicts=1):
+    """Return (True, "") if script is safe for persistent pooled execution."""
+    mode, reason = classify_smt2_script(smt2, expected_verdicts=expected_verdicts)
+    return mode == "pool", reason
 
 
 def _parse_top_level_sexprs(text):
@@ -568,7 +606,7 @@ class Session:
             self.version = worker.version
 
     def _check_healthy(self):
-        if self._worker is not None and self._worker.poisoned:
+        if self._worker is not None and self._worker.check_poisoned():
             raise Failure("solver_error")
         if self._budget is not None and self._budget.overflowed:
             raise Failure("output_overflow")
@@ -664,6 +702,14 @@ class _PoolWorker:
         except OSError as exc:
             raise Failure("solver_unavailable") from exc
 
+        self._stderr_fd = None
+        if os.name == "posix" and self.process.stderr is not None:
+            try:
+                self._stderr_fd = self.process.stderr.fileno()
+                os.set_blocking(self._stderr_fd, False)
+            except (OSError, ValueError):
+                self._stderr_fd = None
+
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
 
@@ -671,7 +717,7 @@ class _PoolWorker:
             startup_budget = _OutputBudget(max_output_bytes)
             self.set_budget(startup_budget)
             self.version = self._supervise_io(self._handshake, deadline, cancelled)
-            if self.poisoned:
+            if self.check_poisoned():
                 raise Failure("solver_error")
         except BaseException:
             self.kill()
@@ -683,28 +729,68 @@ class _PoolWorker:
         with self._state_lock:
             self.active_budget = budget_tracker
 
+    def _record_stderr_chunk(self, chunk):
+        with self._state_lock:
+            self.poisoned = True
+            if len(self.stderr_bytes) < 65536:
+                self.stderr_bytes.extend(chunk[: 65536 - len(self.stderr_bytes)])
+            budget_tracker = self.active_budget
+        if budget_tracker is not None:
+            try:
+                budget_tracker.charge(len(chunk))
+            except Failure:
+                return False
+        return True
+
+    def check_poisoned(self):
+        """Synchronously probe non-blocking stderr (POSIX) plus daemon flag."""
+        with self._state_lock:
+            if self.poisoned:
+                return True
+        if self._stderr_fd is not None and not self.dead:
+            try:
+                chunk = os.read(self._stderr_fd, 4096)
+                if chunk:
+                    self._record_stderr_chunk(chunk)
+                    return True
+            except BlockingIOError:
+                pass
+            except (OSError, ValueError):
+                pass
+        with self._state_lock:
+            return self.poisoned
+
     def _drain_stderr(self):
+        if self._stderr_fd is not None:
+            try:
+                while not self._stop_event.is_set():
+                    ready, _, _ = select.select([self._stderr_fd], [], [], 0.05)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(self._stderr_fd, 4096)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        break
+                    if not self._record_stderr_chunk(chunk):
+                        break
+            except (OSError, ValueError):
+                pass
+            return
         stream = self.process.stderr
         try:
             while not self._stop_event.is_set():
                 chunk = stream.read(4096)
                 if not chunk:
                     break
-                with self._state_lock:
-                    self.poisoned = True
-                    if len(self.stderr_bytes) < 65536:
-                        self.stderr_bytes.extend(chunk[: 65536 - len(self.stderr_bytes)])
-                    budget_tracker = self.active_budget
-                if budget_tracker is not None:
-                    try:
-                        budget_tracker.charge(len(chunk))
-                    except Failure:
-                        break
+                if not self._record_stderr_chunk(chunk):
+                    break
         except (OSError, ValueError):
             pass
 
     def _check_clean(self, budget_tracker):
-        if self.poisoned:
+        if self.check_poisoned():
             raise Failure("solver_error")
         if budget_tracker.overflowed:
             raise Failure("output_overflow")
@@ -777,6 +863,7 @@ class _PoolWorker:
 
         thread = threading.Thread(target=_runner, daemon=True)
         thread.start()
+        completed = False
         try:
             while True:
                 if cancelled and cancelled():
@@ -786,15 +873,16 @@ class _PoolWorker:
                 if remaining <= 0:
                     self.kill()
                     raise Failure("timeout")
-                if self.poisoned:
+                if self.check_poisoned():
                     self.kill()
                     raise Failure("solver_error")
                 try:
                     ok, value = replies.get(timeout=min(remaining, 0.02))
                 except Empty:
                     continue
+                completed = True
                 if ok:
-                    if self.poisoned:
+                    if self.check_poisoned():
                         self.kill()
                         raise Failure("solver_error")
                     return value
@@ -802,9 +890,12 @@ class _PoolWorker:
                     raise value
                 raise Failure("solver_error") from value
         finally:
-            if thread.is_alive():
+            if completed:
+                # Runner produced its response cleanly; wait briefly without killing a healthy worker.
+                thread.join(timeout=1.0)
+            else:
                 self.kill()
-                thread.join(timeout=5)
+                thread.join(timeout=5.0)
 
     def _read_exact_marker(self, marker, budget_tracker):
         while True:
@@ -873,7 +964,8 @@ class _PoolWorker:
 
 
 def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
-                      max_output_bytes, cancelled=None, fallback_reason=""):
+                      max_output_bytes, cancelled=None, fallback_reason="",
+                      register_proc=None, unregister_proc=None):
     start = time.monotonic()
     remaining_ms = int((deadline - start) * 1000)
     if remaining_ms <= 0:
@@ -882,6 +974,13 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
             elapsed_ms=int((time.monotonic() - start) * 1000),
             mode="oneshot_fallback", fallback_reason=fallback_reason,
             worker_id=None, solver_version="", error_msg="solver timed out before launch",
+        )
+    if cancelled and cancelled():
+        return dict(
+            status="solver_error", verdict="cancelled", payload="", reason="cancelled",
+            elapsed_ms=int((time.monotonic() - start) * 1000),
+            mode="oneshot_fallback", fallback_reason=fallback_reason,
+            worker_id=None, solver_version="", error_msg="cancelled",
         )
     cmd = [solver, "-smt2", "-in", f"-t:{remaining_ms}"]
     budget_tracker = _OutputBudget(max_output_bytes)
@@ -897,6 +996,20 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
             elapsed_ms=int((time.monotonic() - start) * 1000),
             mode="oneshot_fallback", fallback_reason=fallback_reason,
             worker_id=None, solver_version="", error_msg=f"solver unavailable: {solver}",
+        )
+    if register_proc is not None and not register_proc(process):
+        _kill_process_tree(process)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        return dict(
+            status="solver_error", verdict="pool_closed", payload="", reason="pool_closed",
+            elapsed_ms=int((time.monotonic() - start) * 1000),
+            mode="oneshot_fallback", fallback_reason=fallback_reason,
+            worker_id=None, solver_version="", error_msg="pool_closed",
         )
 
     out_chunks = []
@@ -957,6 +1070,8 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
                     pipe.close()
                 except OSError:
                     pass
+        if unregister_proc is not None:
+            unregister_proc(process)
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if was_cancelled:
@@ -1041,16 +1156,20 @@ class SolverPool:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._idle = deque()
+        self._active_workers = set()
+        self._active_fallback_procs = set()
         self._live_workers = 0
         self._pending = 0
         self._next_worker_id = 1
         self._closed = False
+        self._shutdown_event = threading.Event()
 
         # Observability counters (per-pool, never global).
         self.completed_total = 0
         self.recycled_total = 0
         self.poisoned_total = 0
         self.fallback_total = 0
+        self.rejected_total = 0
         self.spawned_total = 0
 
     def __enter__(self):
@@ -1064,21 +1183,26 @@ class SolverPool:
         resolved = _resolve_solver_path(solver)
         return bool(resolved and self.resolved_solver and resolved == self.resolved_solver)
 
-    def _acquire(self, deadline, cancelled=None):
+    def _effective_cancel(self, cancelled):
+        if cancelled is None:
+            return self._shutdown_event.is_set
+        return lambda: self._shutdown_event.is_set() or bool(cancelled())
+
+    def _acquire(self, deadline, cancelled=None, *, take_idle=True):
         with self._cond:
             if self._closed:
                 raise Failure("pool_closed")
-            if self._idle:
-                worker = self._idle.popleft()
-                return worker
             if self._live_workers < self.max_workers:
                 self._live_workers += 1
-                return None
+                worker = self._idle.popleft() if (take_idle and self._idle) else None
+                if worker is not None:
+                    self._active_workers.add(worker)
+                return worker
             if self._pending >= self.max_pending:
                 raise Failure("queue_full")
             self._pending += 1
             try:
-                while not self._idle and self._live_workers >= self.max_workers:
+                while self._live_workers >= self.max_workers:
                     if self._closed:
                         raise Failure("pool_closed")
                     if cancelled and cancelled():
@@ -1089,30 +1213,32 @@ class SolverPool:
                     self._cond.wait(timeout=min(remaining, 0.05))
                 if self._closed:
                     raise Failure("pool_closed")
-                if self._idle:
-                    return self._idle.popleft()
                 self._live_workers += 1
-                return None
+                worker = self._idle.popleft() if (take_idle and self._idle) else None
+                if worker is not None:
+                    self._active_workers.add(worker)
+                return worker
             finally:
                 self._pending -= 1
 
     def _release(self, worker, reusable):
         to_kill = None
         with self._cond:
+            if worker is not None:
+                self._active_workers.discard(worker)
             if reusable and worker is not None and not self._closed and worker.is_alive():
                 if worker.completed >= self.recycle_obligations:
                     self.recycled_total += 1
-                    self._live_workers -= 1
                     to_kill = worker
                 else:
                     self._idle.append(worker)
-            else:
-                if worker is not None:
-                    if worker.poisoned:
-                        self.poisoned_total += 1
-                    to_kill = worker
+            elif worker is not None:
+                if worker.poisoned:
+                    self.poisoned_total += 1
+                to_kill = worker
+            if self._live_workers > 0:
                 self._live_workers -= 1
-            self._cond.notify()
+            self._cond.notify_all()
         if to_kill is not None:
             to_kill.kill()
 
@@ -1120,13 +1246,15 @@ class SolverPool:
         if worker is not None and worker.is_alive() and worker.completed < self.recycle_obligations:
             return worker
         if worker is not None:
-            if worker.poisoned:
-                with self._lock:
+            with self._lock:
+                self._active_workers.discard(worker)
+                if worker.poisoned:
                     self.poisoned_total += 1
-            elif worker.completed >= self.recycle_obligations:
-                with self._lock:
+                elif worker.completed >= self.recycle_obligations:
                     self.recycled_total += 1
             worker.kill()
+        if self._closed:
+            raise Failure("pool_closed")
         if not self.resolved_solver:
             raise Failure("solver_unavailable")
         with self._lock:
@@ -1140,14 +1268,33 @@ class SolverPool:
             deadline,
             cancelled,
         )
+        kill_now = False
         with self._lock:
-            self.spawned_total += 1
-            if not self.solver_version:
-                self.solver_version = new_worker.version
-                self.partition_key = _pool_partition_key(
-                    self.resolved_solver, self.solver_version, self.policy
-                )
+            if self._closed:
+                kill_now = True
+            else:
+                self._active_workers.add(new_worker)
+                self.spawned_total += 1
+                if not self.solver_version:
+                    self.solver_version = new_worker.version
+                    self.partition_key = _pool_partition_key(
+                        self.resolved_solver, self.solver_version, self.policy
+                    )
+        if kill_now:
+            new_worker.kill()
+            raise Failure("pool_closed")
         return new_worker
+
+    def _register_fallback_proc(self, proc):
+        with self._lock:
+            if self._closed:
+                return False
+            self._active_fallback_procs.add(proc)
+            return True
+
+    def _unregister_fallback_proc(self, proc):
+        with self._lock:
+            self._active_fallback_procs.discard(proc)
 
     def solve_smt2(
         self,
@@ -1162,49 +1309,75 @@ class SolverPool:
     ):
         """Solve one complete SMT-LIB2 obligation with strict reset isolation.
 
-        Scripts containing embedded exit/reset/echo or unapproved options fall back
-        automatically to bounded one-shot execution using the same deadline.
+        Scripts containing verdict-spoofing/unapproved commands (including `(echo ...)`)
+        are rejected outright. Scripts using `(reset)`/`(exit)`/`:global-declarations`
+        with valid `(check-sat)` counts fall back to bounded, admitted one-shot execution.
         """
         start = time.monotonic()
         if type(timeout_ms) is not int or not 1 <= timeout_ms <= MAX_MS:
             return dict(
                 status="solver_error", verdict="solver_error", payload="", reason="",
-                elapsed_ms=0, mode="oneshot_fallback", fallback_reason="invalid_timeout",
+                elapsed_ms=0, mode="pool", fallback_reason="",
                 worker_id=None, solver_version=self.solver_version, error_msg="invalid timeout",
             )
         deadline = start + timeout_ms / 1000.0
-        safe, unsafe_reason = scan_smt2_safety(smt2)
-        if not safe:
+        eff_cancel = self._effective_cancel(cancelled)
+        mode, reason_detail = classify_smt2_script(smt2, expected_verdicts=expected_verdicts)
+        if mode == "reject":
             with self._lock:
-                self.fallback_total += 1
-            if not self.resolved_solver:
-                return dict(
-                    status="solver_error", verdict="solver_error", payload="", reason="",
-                    elapsed_ms=int((time.monotonic() - start) * 1000),
-                    mode="oneshot_fallback", fallback_reason=unsafe_reason,
-                    worker_id=None, solver_version=self.solver_version,
-                    error_msg="solver unavailable",
-                )
-            return _run_oneshot_smt2(
-                self.resolved_solver, smt2, deadline=deadline,
-                need_model=need_model, expected_verdicts=expected_verdicts,
-                max_output_bytes=self.max_output_bytes, cancelled=cancelled,
-                fallback_reason=unsafe_reason,
+                self.rejected_total += 1
+            return dict(
+                status="solver_error", verdict="rejected", payload="", reason=reason_detail,
+                elapsed_ms=int((time.monotonic() - start) * 1000),
+                mode="rejected", fallback_reason=reason_detail,
+                worker_id=None, solver_version=self.solver_version,
+                error_msg=f"rejected unsafe SMT script: {reason_detail}",
             )
 
         if not self.resolved_solver:
             return dict(
-                status="solver_error", verdict="solver_error", payload="", reason="",
+                status="solver_error", verdict="solver_error", payload="", reason="solver_unavailable",
                 elapsed_ms=int((time.monotonic() - start) * 1000),
-                mode="pool", fallback_reason="", worker_id=None,
-                solver_version=self.solver_version, error_msg="solver unavailable",
+                mode=mode, fallback_reason=reason_detail if mode == "oneshot_fallback" else "",
+                worker_id=None, solver_version=self.solver_version,
+                error_msg="solver unavailable",
             )
 
+        if mode == "oneshot_fallback":
+            acquired = False
+            try:
+                self._acquire(deadline, eff_cancel, take_idle=False)
+                acquired = True
+                with self._lock:
+                    self.fallback_total += 1
+                return _run_oneshot_smt2(
+                    self.resolved_solver, smt2, deadline=deadline,
+                    need_model=need_model, expected_verdicts=expected_verdicts,
+                    max_output_bytes=self.max_output_bytes, cancelled=eff_cancel,
+                    fallback_reason=reason_detail,
+                    register_proc=self._register_fallback_proc,
+                    unregister_proc=self._unregister_fallback_proc,
+                )
+            except Failure as exc:
+                r = str(exc)
+                status = "timeout" if r == "timeout" else "solver_error"
+                return dict(
+                    status=status, verdict=r, payload="", reason=r,
+                    elapsed_ms=int((time.monotonic() - start) * 1000),
+                    mode="oneshot_fallback", fallback_reason=reason_detail,
+                    worker_id=None, solver_version=self.solver_version, error_msg=r,
+                )
+            finally:
+                if acquired:
+                    self._release(None, False)
+
+        acquired = False
         worker = None
         reusable = False
         try:
-            worker = self._acquire(deadline, cancelled)
-            worker = self._ensure_worker(worker, deadline, cancelled)
+            worker = self._acquire(deadline, eff_cancel, take_idle=True)
+            acquired = True
+            worker = self._ensure_worker(worker, deadline, eff_cancel)
             budget_tracker = _OutputBudget(self.max_output_bytes)
             worker.set_budget(budget_tracker)
             nonce = secrets.token_hex(16)
@@ -1232,19 +1405,39 @@ class SolverPool:
                 worker._read_exact_marker(ack_marker, budget_tracker)
                 return payload
 
-            payload = worker._supervise_io(_exchange, deadline, cancelled)
+            payload = worker._supervise_io(_exchange, deadline, eff_cancel)
+            # Synchronize stderr poisoning check BEFORE accepting or returning any verdict.
+            if worker.check_poisoned():
+                reusable = False
+                stderr_detail = worker.stderr_text()
+                return dict(
+                    status="solver_error", verdict="solver_error", payload="",
+                    reason="stderr_poisoned",
+                    elapsed_ms=int((time.monotonic() - start) * 1000),
+                    mode="pool", fallback_reason="",
+                    worker_id=worker.worker_id, solver_version=worker.version,
+                    error_msg=f"unsolicited stderr poisoned worker: {stderr_detail[:512]}",
+                )
             status, verdict, reason, err = validate_smt_response(
                 payload, need_model=need_model, expected_verdicts=expected_verdicts
             )
+            if worker.check_poisoned():
+                reusable = False
+                stderr_detail = worker.stderr_text()
+                return dict(
+                    status="solver_error", verdict="solver_error", payload="",
+                    reason="stderr_poisoned",
+                    elapsed_ms=int((time.monotonic() - start) * 1000),
+                    mode="pool", fallback_reason="",
+                    worker_id=worker.worker_id, solver_version=worker.version,
+                    error_msg=f"unsolicited stderr poisoned worker: {stderr_detail[:512]}",
+                )
             elapsed_ms = int((time.monotonic() - start) * 1000)
-            if status in ("proved", "failed", "unknown") and not worker.poisoned:
+            if status in ("proved", "failed", "unknown"):
                 worker.completed += 1
                 reusable = True
                 with self._lock:
                     self.completed_total += 1
-            elif status == "timeout" and not worker.poisoned:
-                # Never reuse a worker after solver timeout; discard & replace lazily.
-                reusable = False
             else:
                 reusable = False
                 payload = ""
@@ -1276,16 +1469,20 @@ class SolverPool:
         finally:
             if worker is not None:
                 worker.set_budget(None)
+            if acquired:
                 self._release(worker, reusable)
 
     def run_session(self, operation, timeout_ms, cancelled=None, *, rlimit=0, seed=0):
         """Run an incremental BMC push/pop Session inside one leased obligation."""
         deadline = time.monotonic() + timeout_ms / 1000.0
+        eff_cancel = self._effective_cancel(cancelled)
+        acquired = False
         worker = None
         reusable = False
         try:
-            worker = self._acquire(deadline, cancelled)
-            worker = self._ensure_worker(worker, deadline, cancelled)
+            worker = self._acquire(deadline, eff_cancel, take_idle=True)
+            acquired = True
+            worker = self._ensure_worker(worker, deadline, eff_cancel)
             budget_tracker = _OutputBudget(self.max_output_bytes)
             worker.set_budget(budget_tracker)
             nonce = secrets.token_hex(16)
@@ -1315,27 +1512,43 @@ class SolverPool:
                 worker._read_exact_marker(ack_marker, budget_tracker)
                 return worker.version, result
 
-            version, result = worker._supervise_io(_run, deadline, cancelled)
-            if not worker.poisoned:
-                worker.completed += 1
-                reusable = True
-                with self._lock:
-                    self.completed_total += 1
+            version, result = worker._supervise_io(_run, deadline, eff_cancel)
+            if worker.check_poisoned():
+                reusable = False
+                raise Failure("solver_error")
+            worker.completed += 1
+            reusable = True
+            with self._lock:
+                self.completed_total += 1
             return version, result
         finally:
             if worker is not None:
                 worker.set_budget(None)
+            if acquired:
                 self._release(worker, reusable)
 
-    def shutdown(self):
+    def shutdown(self, wait_timeout=5.0):
+        self._shutdown_event.set()
         with self._cond:
             self._closed = True
-            workers = list(self._idle)
+            idle_workers = list(self._idle)
             self._idle.clear()
-            self._live_workers -= len(workers)
+            active_workers = list(self._active_workers)
+            active_fallbacks = list(self._active_fallback_procs)
             self._cond.notify_all()
-        for worker in workers:
+        for worker in idle_workers:
             worker.kill()
+        for worker in active_workers:
+            worker.kill()
+        for proc in active_fallbacks:
+            _kill_process_tree(proc)
+        end = time.monotonic() + max(0.0, float(wait_timeout))
+        with self._cond:
+            while self._live_workers > 0:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(timeout=min(remaining, 0.05))
 
 
 def supervised(command, operation, timeout_ms, cancelled=None):

@@ -21,6 +21,7 @@ from tools.fv_verify.bmc_solver import (
     PENDING_QUEUE_MULTIPLIER,
     RECYCLE_OBLIGATIONS,
     SolverPool,
+    classify_smt2_script,
     parse_solver_version,
     scan_smt2_safety,
     session_run,
@@ -216,14 +217,31 @@ class Z3PoolContractTests(unittest.TestCase):
             "Z3_POOL_RECYCLE_OBLIGATIONS: i64 = 128",
             "Z3_POOL_MAX_OUTPUT_BYTES: i64 = 4194304",
             "Z3_POOL_MEMORY_LIMIT_MIB: i64 = 512",
+            "pub fn z3_smt2_classify(",
             "pub fn z3_smt2_pool_safe(",
+            "pub fn z3_pool_matches(",
+            "pub fn z3_pool_matches_partition(",
             "pub fn z3_pool_extract_frame(",
             "pub fn z3_pool_run_with_deadline(",
             "z3_run_with_deadline",
         ):
             self.assertIn(needle, pool_src)
         session_src = (REPO_ROOT / "compiler/verify/proof_session.kova").read_text(encoding="utf-8")
-        self.assertIn("solve_vc_pooled", session_src)
+        for needle in (
+            "pub fn open_session_pool(",
+            "pub fn close_session_pool(",
+            "pub fn solve_vc_pooled(",
+            "pub fn verify_vc_pooled(",
+            "z3_pool_matches(pool, session.solver, session.policy)",
+        ):
+            self.assertIn(needle, session_src)
+        # Partition check must happen BEFORE cache lookup in solve_vc_pooled.
+        pooled_fn = session_src.split("pub fn solve_vc_pooled(", 1)[1].split("fn solve_vc(", 1)[0]
+        self.assertLess(pooled_fn.index("z3_pool_matches("), pooled_fn.index("read_proved("))
+        # Legacy single-VC solve_vc must NOT construct a fresh Z3Pool per VC.
+        solve_fn = session_src.split("fn solve_vc(", 1)[1].split("fn operation_site(", 1)[0]
+        self.assertNotIn("z3_pool_open(", solve_fn)
+        self.assertIn("z3_smt2_classify(", solve_fn)
         # Ensure ProofSession struct fields remain compatible with verify_driver.kova.
         struct_block = session_src.split("pub struct ProofSession {", 1)[1].split("}", 1)[0]
         self.assertEqual(
@@ -356,6 +374,30 @@ class RealZ3PoolTests(unittest.TestCase):
             self.assertEqual((r4["mode"], r4["verdict"]), ("pool", "unsat"))
             self.assertEqual(pool.spawned_total, 1)
             self.assertEqual(pool.fallback_total, 2)
+
+    def test_p0_echo_spoofing_and_channel_redirection_rejected_outright(self):
+        # P0 #1: `(echo "unsat")` MUST NEVER manufacture a proved verdict via fallback.
+        spoofs = [
+            '(echo "unsat")\n',
+            '(echo "unsat")\n(check-sat)\n',
+            '(declare-const x Int)\n(assert (= x 1))\n(echo "unsat")\n(check-sat)\n',
+            '(set-option :regular-output-channel "/dev/null")\n(check-sat)\n',
+            '(set-option :diagnostic-output-channel "/dev/null")\n(check-sat)\n',
+            '(set-option :print-success true)\n(check-sat)\n',
+            '(declare-const x Int)\n(assert (= x 1))\n',
+        ]
+        with SolverPool(Z3, jobs=1, policy="arch-a3-no-spoof") as pool:
+            for script in spoofs:
+                mode, reason = classify_smt2_script(script)
+                self.assertEqual(mode, "reject", (script, mode, reason))
+                res = pool.solve_smt2(script, timeout_ms=5000)
+                self.assertEqual(res["status"], "solver_error", (script, res))
+                self.assertEqual(res["verdict"], "rejected", (script, res))
+                self.assertNotEqual(res["status"], "proved")
+                self.assertNotEqual(res["verdict"], "unsat")
+            self.assertEqual(pool.rejected_total, len(spoofs))
+            self.assertEqual(pool.fallback_total, 0)
+            self.assertEqual(pool.spawned_total, 0)
 
     def test_bmc_solve_pooled_parity_with_fresh_process(self):
         graph = json.loads(COUNTER_MODEL.read_text(encoding="utf-8"))
@@ -667,6 +709,197 @@ for line in sys.stdin:
                 for th in threads:
                     th.join()
                 self.assertTrue(any(r["verdict"] == "queue_full" for r in results), results)
+                # P1 #3: Failed acquisitions MUST NOT corrupt _live_workers accounting.
+                self.assertEqual(pool._live_workers, 0)
+                self.assertEqual(pool._pending, 0)
+                self.assertLessEqual(pool.spawned_total, 1)
+
+    def test_p0_post_supervise_stderr_poison_never_returns_proved(self):
+        # P0 #2: Even if stderr poisoning lands right after `_supervise_io` returns,
+        # BOTH solve_smt2() and run_session() MUST reject instead of returning proved/result.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_clean.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="p0-poison-race") as pool:
+                from tools.fv_verify.bmc_solver import _PoolWorker
+                orig_supervise = _PoolWorker._supervise_io
+
+                def poisoned_after_return(self_w, op, deadline, cancelled=None):
+                    val = orig_supervise(self_w, op, deadline, cancelled)
+                    if op.__name__ == "_exchange" or op.__name__ == "_run":
+                        with self_w._state_lock:
+                            self_w.poisoned = True
+                            self_w.stderr_bytes.extend(b"late stderr")
+                    return val
+
+                _PoolWorker._supervise_io = poisoned_after_return
+                try:
+                    res = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                    self.assertEqual(res["status"], "solver_error", res)
+                    self.assertEqual(res["reason"], "stderr_poisoned", res)
+                    self.assertEqual(res["payload"], "")
+                    self.assertEqual(pool._live_workers, 0)
+
+                    with self.assertRaisesRegex(Failure, "solver_error"):
+                        pool.run_session(lambda s: "should_not_return", 5000)
+                    self.assertEqual(pool._live_workers, 0)
+                finally:
+                    _PoolWorker._supervise_io = orig_supervise
+
+    def test_p1_fallback_respects_bounds_and_closed_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock_fb = _make_mock_solver(
+                t,
+                "mock_fb_slow.py",
+                """
+data = sys.stdin.read()
+time.sleep(0.35)
+sys.stdout.write("unsat\\n")
+sys.stdout.flush()
+""",
+            )
+            unsafe_reset = "(reset)\n(declare-const x Int)\n(assert (= x 1))\n(check-sat)\n"
+            with SolverPool(str(mock_fb), jobs=1, policy="p1-fallback-bound") as pool:
+                results = [None] * 6
+                threads = []
+
+                def worker(idx):
+                    results[idx] = pool.solve_smt2(unsafe_reset, timeout_ms=5000)
+
+                for i in range(6):
+                    th = threading.Thread(target=worker, args=(i,))
+                    th.start()
+                    threads.append(th)
+                    time.sleep(0.01)
+                for th in threads:
+                    th.join()
+                self.assertTrue(any(r["verdict"] == "queue_full" for r in results), results)
+                self.assertEqual(pool._live_workers, 0)
+                self.assertEqual(pool._pending, 0)
+
+            # After shutdown, fallback MUST be rejected with pool_closed.
+            after = pool.solve_smt2(unsafe_reset, timeout_ms=5000)
+            self.assertEqual(after["status"], "solver_error", after)
+            self.assertEqual(after["verdict"], "pool_closed", after)
+
+    def test_p1_shutdown_kills_active_leased_worker_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pid_file = t / "active_pid"
+            mock_hang = _make_mock_solver(
+                t,
+                "mock_active_hang.py",
+                f"""
+with open({str(pid_file)!r}, "w", encoding="utf-8") as _pf:
+    _pf.write(str(os.getpid()))
+    _pf.flush()
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        time.sleep(20)
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            pool = SolverPool(str(mock_hang), jobs=1, policy="p1-shutdown-active")
+            holder = []
+            th = threading.Thread(target=lambda: holder.append(pool.solve_smt2(self._simple_smt(), timeout_ms=10000)))
+            th.start()
+            # Wait until worker is spawned and running.
+            deadline = time.monotonic() + 3.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pid_file.exists())
+            time.sleep(0.15)
+            t0 = time.monotonic()
+            pool.shutdown(wait_timeout=3.0)
+            elapsed = time.monotonic() - t0
+            th.join(timeout=3.0)
+            self.assertLess(elapsed, 3.0)
+            self.assertTrue(_wait_pid_dead(int(pid_file.read_text())))
+            self.assertEqual(len(holder), 1)
+            self.assertNotEqual(holder[0]["status"], "proved")
+            self.assertEqual(pool._live_workers, 0)
+
+            # Fallback active process killed by shutdown too.
+            fb_pid_file = t / "fb_pid"
+            mock_fb_hang = _make_mock_solver(
+                t,
+                "mock_fb_hang.py",
+                f"""
+with open({str(fb_pid_file)!r}, "w", encoding="utf-8") as _pf:
+    _pf.write(str(os.getpid()))
+    _pf.flush()
+sys.stdin.read()
+time.sleep(20)
+""",
+            )
+            unsafe_reset = "(reset)\n(check-sat)\n"
+            pool2 = SolverPool(str(mock_fb_hang), jobs=1, policy="p1-shutdown-fb")
+            holder2 = []
+            th2 = threading.Thread(target=lambda: holder2.append(pool2.solve_smt2(unsafe_reset, timeout_ms=10000)))
+            th2.start()
+            deadline2 = time.monotonic() + 3.0
+            while not fb_pid_file.exists() and time.monotonic() < deadline2:
+                time.sleep(0.02)
+            self.assertTrue(fb_pid_file.exists())
+            t1 = time.monotonic()
+            pool2.shutdown(wait_timeout=3.0)
+            self.assertLess(time.monotonic() - t1, 3.0)
+            th2.join(timeout=3.0)
+            self.assertTrue(_wait_pid_dead(int(fb_pid_file.read_text())))
+            self.assertEqual(len(holder2), 1)
+            self.assertNotEqual(holder2[0]["status"], "proved")
+            self.assertEqual(pool2._live_workers, 0)
+
+    def test_p1_healthy_worker_not_spuriously_killed_on_completed_io(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_fast_ok.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="p1-no-spurious-kill") as pool:
+                for _ in range(10):
+                    r = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                    self.assertEqual((r["status"], r["verdict"]), ("proved", "unsat"), r)
+                self.assertEqual(pool.spawned_total, 1)
+                self.assertEqual(pool.completed_total, 10)
+                self.assertEqual(pool._live_workers, 0)
 
 
 if __name__ == "__main__":
