@@ -16,10 +16,10 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM,
     CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CbpirInst,
     CBPIR_OP_SIZEOF, CBPIR_TY_ARRAY, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U64,
-    CbpirInternPool, CbpirPod,
+    CBPIR_OP_MEM_OP, CBPIR_MEM_CTX_PUSH, CBPIR_XTAG_BINDING, CBPIR_XTAG_VALUE, CbpirInternPool, CbpirPod,
 }
 import stage1.pir.pir_coro_frame.{
-    CORO_FLD_FIRST_PAYLOAD, CORO_FLD_CLEANUP_MASK, CORO_SLOT_CHILD_OUT, CORO_SLOT_PARAM,
+    CORO_CLEANUP_CTX_POP, CORO_FLD_FIRST_PAYLOAD, CORO_FLD_CLEANUP_MASK, CORO_SLOT_CHILD_OUT, CORO_SLOT_PARAM,
     CORO_HDR_RESUME_FN, CORO_HDR_DESTROY_FN, CORO_HDR_STATE, KOVA_CORO_STATE_DONE,
     PirCoroPlan, cf_i64, cf_u32,
 }
@@ -597,6 +597,48 @@ fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, bloc
     return Ok(result)
 }
 
+// The last three VALUE operands of a frame-backed context push are
+// the installed value and the two destinations retained until ctx_pop.
+fn record_context(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, block: i64) -> Result[void, String] {
+    let pool = e.pool
+    let p = e.plan
+    let mut i = cf_i64(op.op0)
+    let end = i + cf_i64(op.op1)
+    if end > pool.extra_u32.len() || (op.flags & CBPIR_IF_AUX_A) == 0 { return Err("invalid context push") }
+    let mut value = CBPIR_NONE
+    let mut hdr = CBPIR_NONE
+    let mut dest = CBPIR_NONE
+    while i + 1 < end {
+        let tag = pool.extra_u32.index_get(i)
+        if tag == CBPIR_XTAG_VALUE {
+            value = hdr
+            hdr = dest
+            dest = pool.extra_u32.index_get(i + 1)
+        }
+        i += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+    }
+    let source = inst(pool, pod, value) ?? { return Err("missing context value") }
+    let header = escaped_root(e, pod, hdr)?
+    let storage = escaped_root(e, pod, dest)?
+    if i != end || header < CORO_FLD_FIRST_PAYLOAD || storage < CORO_FLD_FIRST_PAYLOAD ||
+        header == CBPIR_NONE || storage == CBPIR_NONE || header == storage {
+        return Err("invalid context destinations")
+    }
+    require_exclusive(p, header)?
+    require_exclusive(p, storage)?
+    for j in 0..p.cleanups.len() {
+        let site = p.cleanups.index_get(j)
+        if site.kind != CORO_CLEANUP_CTX_POP || site.blk_local != header { continue }
+        let idx = cf_i64(site.orig_inst)
+        if idx >= p.inst_loop_end_slot.len() || p.inst_loop_end_slot.index_get(idx) != storage ||
+            p.slot_at(storage).type_id != source.type_id { return Err("wrong context storage") }
+        cfg.access(block, storage, true)
+        cfg.access(block, header, true)
+        return Ok(void)
+    }
+    return Err("unmatched context header")
+}
+
 fn mask_word(p: PirCoroPlan, slot: u32) -> i64 {
     if slot == CORO_FLD_CLEANUP_MASK { return 0 }
     let word = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD) - p.slots.len() + 1
@@ -686,6 +728,8 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                     let expected = if slot == CORO_HDR_RESUME_FN { e.resume } else { e.destroy }
                     if addr.opcode != CBPIR_OP_FN_ADDR || addr.op0 != expected { return Err("wrong entry") }
                 }
+            } else if code == CBPIR_OP_MEM_OP && op.op2 == CBPIR_MEM_CTX_PUSH {
+                record_context(e, pod, op, cfg, block)?
             } else if code == CBPIR_OP_CALL || code == CBPIR_OP_CALL_RESOLVED || code == CBPIR_OP_INVOKE {
                 let slot = record_call(e, pod, op, cfg, block)?
                 if slot != CBPIR_NONE {
