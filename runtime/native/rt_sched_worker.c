@@ -1,4 +1,4 @@
-#include "rt_sched_internal.h"
+#include "rt_sched_sysmon.h"
 
 static KEEL_THREAD_LOCAL ws_worker_t* current_worker;
 
@@ -22,7 +22,10 @@ void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task) {
     kova_sched_ready_push(&sched->injection, task, false);
 }
 
-uintptr_t kova_ws_owner(void) { return (uintptr_t)current_worker; }
+/* A spare owns its pinned mailbox but never the logical worker's deque. */
+uintptr_t kova_ws_owner(void) {
+    return (uintptr_t)(kova_running_spare ? kova_running_spare->physical : current_worker);
+}
 
 /* The stackless registration gate serializes producers and inject_cursor.
  * Only the worker touches its deque bottom. Full rings fall back to mail. */
