@@ -3,6 +3,7 @@
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_perf_counters.h"
 #include "rt_alloc_alignment.h"
+#include "rt_execution_facts.h"
 #include "rt_causal_internal.h"
 #include "rt_sched_park.h"
 #include "rt_sched_sync_internal.h"
@@ -267,6 +268,20 @@ static void mask_cleanup_ctx(keel_task_ctx_t* ctx) {
     }
 }
 
+/* No sidecar dependency in the default runtime. Only an attached meter
+ * installs the process-wide observer, shared by all dispatch threads. */
+static _Atomic(KovaCleanupHook) cleanup_hook;
+
+void kova_sl_install_cleanup_hook(KovaCleanupHook hook) {
+    if (!atomic_load_explicit(&cleanup_hook, memory_order_relaxed))
+        atomic_store_explicit(&cleanup_hook, hook, memory_order_relaxed);
+}
+
+static void observe_cleanup(keel_task_ctx_t* ctx, bool entering) {
+    KovaCleanupHook hook = atomic_load_explicit(&cleanup_hook, memory_order_relaxed);
+    if (hook && ctx->sched_task_view) hook((uintptr_t)ctx->sched_task_view, entering);
+}
+
 void keel_sl_cleanup_enter(void) {
     keel_task_ctx_t* ctx = current_ctx();
     if (!ctx->draining_frames || ctx->cleanup_depth == UINT32_MAX)
@@ -276,6 +291,7 @@ void keel_sl_cleanup_enter(void) {
          * while parked in cleanup cannot change this scope's exit reason. */
         ctx->cancelled_exit = keel_task_is_cancelled() ? 1 : 0;
         mask_cleanup_ctx(ctx);
+        observe_cleanup(ctx, true);
     }
     ++ctx->cleanup_depth;
 }
@@ -289,6 +305,7 @@ void keel_sl_cleanup_leave(void) {
     keel_task_ctx_t* ctx = current_ctx();
     if (!ctx->cleanup_depth) keel_rt_fatal_trap("unbalanced deferred cleanup");
     if (!--ctx->cleanup_depth) {
+        observe_cleanup(ctx, false);
         sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
         if (view) {
             ctx->ctx_frame.cancel_state = view->platform->saved_cancel;
@@ -362,7 +379,7 @@ void* kova_sl_task_alloc(size_t bytes) {
     return view;
 }
 
-void kova_sl_task_free(sl_task_view_t* view) {
+void kova_sl_task_release(sl_task_view_t* view) {
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
     if (ctx->draining_frames || ctx->cleanup_depth)
@@ -384,6 +401,10 @@ void kova_sl_task_free(sl_task_view_t* view) {
     keel_cancel_owner_release(platform->inherited_cancel);
     platform->inherited_cancel = NULL;
     keel_task_causal_clear_admissions(&ctx->causal);
+}
+
+void kova_sl_task_free(sl_task_view_t* view) {
+    kova_sl_task_release(view);
     keel_task_aligned_free(view);
 }
 

@@ -5,6 +5,27 @@
 
 uint32_t kova_sched_local_victim(uintptr_t nodes, uint32_t count, uint32_t thief, uint32_t fallback);
 
+extern void kova_ws_submit(keel_ws_sched_t*, keel_sl_task_layout_t*, bool);
+extern bool kova_execution_ready_snapshot(uintptr_t, KovaExecutionFactsViewV1*);
+
+/* The V1 views and descriptor have frozen sizes. Scope a copy to synchronous
+ * submission so neither a scheduler lock nor a reference to the live meter
+ * is needed by the callback. Preserve nested submitter context. */
+static KEEL_THREAD_LOCAL const KovaExecutionFactsViewV1* submitting;
+
+const KovaExecutionFactsViewV1* kova_sched_policy_facts(void) {
+    return submitting;
+}
+
+void kova_execution_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wake) {
+    KovaExecutionFactsViewV1 snapshot;
+    const KovaExecutionFactsViewV1* previous = submitting;
+    submitting = pool->ready.policy && kova_execution_ready_snapshot((uintptr_t)task, &snapshot)
+        ? &snapshot : NULL;
+    kova_ws_submit(pool, task, wake);
+    submitting = previous;
+}
+
 typedef uint32_t (*selector_t)(uint32_t count, uint32_t fallback);
 typedef struct {
     uint32_t kind;
