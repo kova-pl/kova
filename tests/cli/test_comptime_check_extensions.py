@@ -90,7 +90,7 @@ pub fn check_compare(ctx: AnalysisCtx) -> void {
     SETUP
     if CONDITION {
         let items = ctx.items_with_attr("tagged")
-        ctx.report_error(items.index_get(0).span, "E0298", "comparison succeeded", Vec[String].new())
+        ctx.report_error(items[0].span, "E0298", "comparison succeeded", Vec[String].new())
     }
 }
 
