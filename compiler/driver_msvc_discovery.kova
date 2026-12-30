@@ -1,0 +1,618 @@
+//! Bare PowerShell discovery for MSVC toolsets and the Windows 10 SDK.
+//! Explicit LIB/INCLUDE environment values win only when they form a complete
+//! and valid tuple; otherwise vswhere and standard installation roots are used.
+package kova_stage1
+
+import std.process.{Cmd}
+import std.text.{starts_with}
+
+import driver_environment.{driver_env_get}
+import host_platform
+import runtime_abi
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.text.{domain_split}
+import stage1.storage.vec.{DomainVec}
+
+pub struct MsvcToolchain {
+    pub found: bool,
+    pub source: String,
+    pub vs_root: String,
+    pub msvc_version: String,
+    pub sdk_version: String,
+    pub lib_dirs: DomainVec[String],
+    pub include_dirs: DomainVec[String],
+}
+
+impl MsvcToolchain {
+    pub fn destroy(self) -> void {
+        self.lib_dirs.destroy()
+        self.include_dirs.destroy()
+    }
+}
+
+fn msvc_empty_toolchain() -> MsvcToolchain {
+    return MsvcToolchain {
+        found: false,
+        source: "",
+        vs_root: "",
+        msvc_version: "",
+        sdk_version: "",
+        lib_dirs: DomainVec[String].new(),
+        include_dirs: DomainVec[String].new(),
+    }
+}
+
+fn msvc_trim_dir(raw: String) -> String {
+    let mut start: i64 = 0
+    let mut end: i64 = str_len(raw)
+    while start < end {
+        let ch = str_at(raw, start)
+        if ch == 32 || ch == 9 || ch == 13 || ch == 10 { start += 1 } else { break }
+    }
+    while end > start {
+        let ch = str_at(raw, end - 1)
+        if ch == 32 || ch == 9 || ch == 13 || ch == 10 { end -= 1 } else { break }
+    }
+    let mut text = str_slice(raw, start, end)
+    if str_len(text) >= 2 && str_at(text, 0) == 34 && str_at(text, str_len(text) - 1) == 34 {
+        text = str_slice(text, 1, str_len(text) - 1)
+    }
+    while str_len(text) > 1 {
+        let last = str_at(text, str_len(text) - 1)
+        if last != 47 && last != 92 { break }
+        if str_len(text) == 3 && str_at(text, 1) == 58 { break }
+        text = str_slice(text, 0, str_len(text) - 1)
+    }
+    return text
+}
+
+fn msvc_file_exists(path: String) -> bool {
+    if str_eq(path, "") { return false }
+    return unsafe { keel_file_exists(path) } != 0
+}
+
+fn msvc_dir_exists(path: String) -> bool {
+    if str_eq(path, "") { return false }
+    let handle = unsafe { keel_rt_host_dir_open(path) }
+    if handle == 0 { return false }
+    unsafe { keel_rt_host_dir_close(handle) }
+    return true
+}
+
+fn msvc_list_dirs(dir: String) -> DomainVec[String] {
+    let names = DomainVec[String].new()
+    if str_eq(dir, "") { return names }
+    let handle = unsafe { keel_rt_host_dir_open(dir) }
+    if handle == 0 { return names }
+    defer { unsafe { keel_rt_host_dir_close(handle) } }
+    let slot = DomainBytes.try_with_capacity(8) catch { return names }
+    defer slot.drop()
+    let kind_ptr = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(handle, kind_ptr) }
+        let status = unsafe { *kind_ptr }
+        if status <= 0 { break }
+        if !str_eq(name, ".") && !str_eq(name, "..") { names.push(name) }
+    }
+    return names
+}
+
+fn msvc_version_parts(text: String) -> (i64, i64, i64, i64) {
+    let mut part0: i64 = 0
+    let mut part1: i64 = 0
+    let mut part2: i64 = 0
+    let mut part3: i64 = 0
+    let mut part: i64 = 0
+    let mut value: i64 = 0
+    let mut digits: i64 = 0
+    let length = str_len(text)
+    let mut index: i64 = 0
+    while index <= length {
+        let ch = if index < length { str_at(text, index) } else { 46 }
+        if ch >= 48 && ch <= 57 {
+            value = value * 10 + (ch - 48)
+            digits += 1
+        } else if ch == 46 {
+            if digits == 0 || part >= 4 { return (0, 0, 0, 0) }
+            if part == 0 { part0 = value }
+            else if part == 1 { part1 = value }
+            else if part == 2 { part2 = value }
+            else { part3 = value }
+            part += 1
+            value = 0
+            digits = 0
+            if index == length { break }
+        } else {
+            return (0, 0, 0, 0)
+        }
+        index += 1
+    }
+    if part == 0 { return (0, 0, 0, 0) }
+    return (part0, part1, part2, part3)
+}
+
+fn msvc_version_valid(text: String) -> bool {
+    let (part0, part1, part2, part3) = msvc_version_parts(text)
+    return part0 > 0 || part1 > 0 || part2 > 0 || part3 > 0
+}
+
+fn msvc_version_greater(left: String, right: String) -> bool {
+    if str_eq(right, "") { return true }
+    let (left0, left1, left2, left3) = msvc_version_parts(left)
+    let (right0, right1, right2, right3) = msvc_version_parts(right)
+    if left0 != right0 { return left0 > right0 }
+    if left1 != right1 { return left1 > right1 }
+    if left2 != right2 { return left2 > right2 }
+    return left3 > right3
+}
+
+fn msvc_join_paths(dirs: DomainVec[String]) -> String {
+    let mut joined = ""
+    let mut index: i64 = 0
+    while index < dirs.len() {
+        if index > 0 { joined = joined + ";" }
+        joined = joined + dirs.index_get(index)
+        index += 1
+    }
+    return joined
+}
+
+fn msvc_split_env_paths(value: String, dirs: DomainVec[String]) -> bool {
+    let parts = domain_split(value, ";")
+    defer parts.drop()
+    let mut all_exist = true
+    let mut index: i64 = 0
+    while index < parts.len() {
+        let dir = msvc_trim_dir(parts.index_get(index))
+        index += 1
+        if str_eq(dir, "") { continue }
+        if msvc_dir_exists(dir) { dirs.push(dir) } else { all_exist = false }
+    }
+    return all_exist && dirs.len() > 0
+}
+
+pub fn msvc_parse_lib_dirs(value: String) -> (DomainVec[String], bool) {
+    let dirs = DomainVec[String].new()
+    let all_exist = msvc_split_env_paths(value, dirs)
+    let mut has_um = false
+    let mut has_ucrt = false
+    let mut has_crt = false
+    let mut index: i64 = 0
+    while index < dirs.len() {
+        let dir = dirs.index_get(index)
+        index += 1
+        if msvc_file_exists(host_path_join(dir, "kernel32.lib")) { has_um = true }
+        if msvc_file_exists(host_path_join(dir, "libucrt.lib")) ||
+        msvc_file_exists(host_path_join(dir, "ucrt.lib")) { has_ucrt = true }
+        if msvc_file_exists(host_path_join(dir, "msvcrt.lib")) ||
+        msvc_file_exists(host_path_join(dir, "libcmt.lib")) ||
+        msvc_file_exists(host_path_join(dir, "vcruntime.lib")) { has_crt = true }
+    }
+    return (dirs, all_exist && has_um && has_ucrt && has_crt)
+}
+
+pub fn msvc_parse_include_dirs(value: String) -> (DomainVec[String], bool) {
+    let dirs = DomainVec[String].new()
+    let all_exist = msvc_split_env_paths(value, dirs)
+    let mut has_stdio = false
+    let mut has_vcruntime = false
+    let mut index: i64 = 0
+    while index < dirs.len() {
+        let dir = dirs.index_get(index)
+        index += 1
+        if msvc_file_exists(host_path_join(dir, "stdio.h")) { has_stdio = true }
+        if msvc_file_exists(host_path_join(dir, "vcruntime.h")) { has_vcruntime = true }
+    }
+    return (dirs, all_exist && has_stdio && has_vcruntime)
+}
+
+pub fn msvc_select_toolset(vs_root: String, arch: String) -> (String, String, String) {
+    if str_eq(vs_root, "") { return ("", "", "") }
+    let tools_root = host_path_join(host_path_join(host_path_join(vs_root, "VC"), "Tools"), "MSVC")
+    let versions = msvc_list_dirs(tools_root)
+    defer versions.drop()
+    let mut selected_version = ""
+    let mut selected_lib = ""
+    let mut selected_include = ""
+    let mut index: i64 = 0
+    while index < versions.len() {
+        let version = versions.index_get(index)
+        index += 1
+        if !msvc_version_valid(version) { continue }
+        let base = host_path_join(tools_root, version)
+        let lib_dir = host_path_join(host_path_join(base, "lib"), arch)
+        let include_dir = host_path_join(base, "include")
+        let has_crt = msvc_file_exists(host_path_join(lib_dir, "msvcrt.lib")) ||
+        msvc_file_exists(host_path_join(lib_dir, "libcmt.lib")) ||
+        msvc_file_exists(host_path_join(lib_dir, "vcruntime.lib"))
+        let has_headers = msvc_file_exists(host_path_join(include_dir, "vcruntime.h")) ||
+        msvc_file_exists(host_path_join(include_dir, "stdio.h"))
+        if has_crt && has_headers && msvc_version_greater(version, selected_version) {
+            selected_version = version
+            selected_lib = lib_dir
+            selected_include = include_dir
+        }
+    }
+    return (selected_version, selected_lib, selected_include)
+}
+
+fn msvc_sdk_dirs_for_version(
+    kits_root: String,
+    version: String,
+    arch: String,
+) -> (bool, DomainVec[String], DomainVec[String]) {
+    let lib_dirs = DomainVec[String].new()
+    let include_dirs = DomainVec[String].new()
+    let lib_base = host_path_join(host_path_join(kits_root, "Lib"), version)
+    let ucrt_dir = host_path_join(host_path_join(lib_base, "ucrt"), arch)
+    let um_dir = host_path_join(host_path_join(lib_base, "um"), arch)
+    let has_kernel = msvc_file_exists(host_path_join(um_dir, "kernel32.lib"))
+    let has_ucrt = msvc_file_exists(host_path_join(ucrt_dir, "libucrt.lib")) ||
+    msvc_file_exists(host_path_join(ucrt_dir, "ucrt.lib"))
+    if !has_kernel || !has_ucrt {
+        return (false, lib_dirs, include_dirs)
+    }
+    lib_dirs.push(ucrt_dir)
+    lib_dirs.push(um_dir)
+    let union_dir = host_path_join(host_path_join(lib_base, "union"), arch)
+    if msvc_dir_exists(union_dir) { lib_dirs.push(union_dir) }
+    let include_base = host_path_join(host_path_join(kits_root, "Include"), version)
+    let ucrt_include = host_path_join(include_base, "ucrt")
+    let um_include = host_path_join(include_base, "um")
+    let shared_include = host_path_join(include_base, "shared")
+    if msvc_dir_exists(ucrt_include) { include_dirs.push(ucrt_include) }
+    if msvc_dir_exists(um_include) { include_dirs.push(um_include) }
+    if msvc_dir_exists(shared_include) { include_dirs.push(shared_include) }
+    return (true, lib_dirs, include_dirs)
+}
+
+pub fn msvc_select_sdk(
+    kits_root: String,
+    arch: String,
+) -> (String, DomainVec[String], DomainVec[String]) {
+    let mut selected_lib = DomainVec[String].new()
+    let mut selected_include = DomainVec[String].new()
+    let mut selected_version = ""
+    if str_eq(kits_root, "") { return (selected_version, selected_lib, selected_include) }
+    let versions = msvc_list_dirs(host_path_join(kits_root, "Lib"))
+    defer versions.drop()
+    let mut index: i64 = 0
+    while index < versions.len() {
+        let version = versions.index_get(index)
+        index += 1
+        if !msvc_version_valid(version) || !msvc_version_greater(
+            version,
+            selected_version,
+        ) { continue }
+        let (ok, libs, includes) = msvc_sdk_dirs_for_version(kits_root, version, arch)
+        if !ok {
+            libs.destroy()
+            includes.destroy()
+            continue
+        }
+        selected_lib.destroy()
+        selected_include.destroy()
+        selected_lib = libs
+        selected_include = includes
+        selected_version = version
+    }
+    return (selected_version, selected_lib, selected_include)
+}
+
+fn msvc_build_toolchain(source: String, vs_root: String, msvc_version: String, msvc_lib: String,
+    msvc_include: String, sdk_version: String, sdk_libs: DomainVec[String],
+    sdk_includes: DomainVec[String],
+) -> MsvcToolchain {
+    let libs = DomainVec[String].new()
+    let includes = DomainVec[String].new()
+    if !str_eq(msvc_lib, "") { libs.push(msvc_lib) }
+    let mut index: i64 = 0
+    while index < sdk_libs.len() { libs.push(sdk_libs.index_get(index)); index += 1 }
+    sdk_libs.destroy()
+    if !str_eq(msvc_include, "") { includes.push(msvc_include) }
+    index = 0
+    while index < sdk_includes.len() { includes.push(sdk_includes.index_get(index)); index += 1 }
+    sdk_includes.destroy()
+    return MsvcToolchain {
+        found: true,
+        source: source,
+        vs_root: vs_root,
+        msvc_version: msvc_version,
+        sdk_version: sdk_version,
+        lib_dirs: libs,
+        include_dirs: includes,
+    }
+}
+
+fn msvc_toolchain_from_vs(
+    vs_root: String,
+    kits_root: String,
+    arch: String,
+    source: String,
+) -> MsvcToolchain {
+    let (msvc_version, msvc_lib, msvc_include) = msvc_select_toolset(vs_root, arch)
+    if str_eq(msvc_version, "") { return msvc_empty_toolchain() }
+    let (sdk_version, sdk_libs, sdk_includes) = msvc_select_sdk(kits_root, arch)
+    if str_eq(sdk_version, "") {
+        sdk_libs.destroy()
+        sdk_includes.destroy()
+        return msvc_empty_toolchain()
+    }
+    return msvc_build_toolchain(
+        source,
+        vs_root,
+        msvc_version,
+        msvc_lib,
+        msvc_include,
+        sdk_version,
+        sdk_libs,
+        sdk_includes,
+    )
+}
+
+fn msvc_windows_kits_root() -> String {
+    let configured = msvc_trim_dir(driver_env_get("WindowsSdkDir") ?? { "" })
+    if !str_eq(
+        configured,
+        "",
+    ) && msvc_dir_exists(host_path_join(configured, "Lib")) { return configured }
+    let pf86 = msvc_trim_dir(driver_env_get("ProgramFiles(x86)") ?? { "C:\\Program Files (x86)" })
+    let standard = host_path_join(pf86, "Windows Kits/10")
+    if msvc_dir_exists(standard) { return standard }
+    let fallback = "C:\\Program Files (x86)\\Windows Kits\\10"
+    if msvc_dir_exists(fallback) { return fallback }
+    let pf = msvc_trim_dir(driver_env_get("ProgramFiles") ?? { "C:\\Program Files" })
+    let alternate = host_path_join(pf, "Windows Kits/10")
+    if msvc_dir_exists(alternate) { return alternate }
+    return standard
+}
+
+fn msvc_discover_config(arch: String) -> MsvcToolchain {
+    let vc_tools = msvc_trim_dir(driver_env_get("VCToolsInstallDir") ?? { "" })
+    if str_eq(vc_tools, "") { return msvc_empty_toolchain() }
+    let msvc_lib = host_path_join(host_path_join(vc_tools, "lib"), arch)
+    let msvc_include = host_path_join(vc_tools, "include")
+    let has_crt = msvc_file_exists(host_path_join(msvc_lib, "msvcrt.lib")) ||
+    msvc_file_exists(host_path_join(msvc_lib, "libcmt.lib")) ||
+    msvc_file_exists(host_path_join(msvc_lib, "vcruntime.lib"))
+    let has_headers = msvc_file_exists(host_path_join(msvc_include, "vcruntime.h")) ||
+    msvc_file_exists(host_path_join(msvc_include, "stdio.h"))
+    if !has_crt || !has_headers { return msvc_empty_toolchain() }
+    let kits_root = msvc_windows_kits_root()
+    let configured_sdk = msvc_trim_dir(driver_env_get("WindowsSDKVersion") ?? { "" })
+    let mut sdk_version = ""
+    let mut sdk_libs = DomainVec[String].new()
+    let mut sdk_includes = DomainVec[String].new()
+    if !str_eq(configured_sdk, "") {
+        let (ok, libs, includes) = msvc_sdk_dirs_for_version(kits_root, configured_sdk, arch)
+        if ok {
+            sdk_version = configured_sdk
+            sdk_libs.destroy()
+            sdk_includes.destroy()
+            sdk_libs = libs
+            sdk_includes = includes
+        } else {
+            libs.destroy()
+            includes.destroy()
+        }
+    }
+    if str_eq(sdk_version, "") {
+        sdk_libs.destroy()
+        sdk_includes.destroy()
+        let (version, libs, includes) = msvc_select_sdk(kits_root, arch)
+        sdk_version = version
+        sdk_libs = libs
+        sdk_includes = includes
+    }
+    if str_eq(sdk_version, "") {
+        sdk_libs.destroy()
+        sdk_includes.destroy()
+        return msvc_empty_toolchain()
+    }
+    return msvc_build_toolchain(
+        "config",
+        "",
+        "",
+        msvc_lib,
+        msvc_include,
+        sdk_version,
+        sdk_libs,
+        sdk_includes,
+    )
+}
+
+fn msvc_discover_vswhere(arch: String) -> MsvcToolchain {
+    let pf86 = msvc_trim_dir(driver_env_get("ProgramFiles(x86)") ?? { "C:\\Program Files (x86)" })
+    let installer = host_path_join(host_path_join(pf86, "Microsoft Visual Studio"), "Installer")
+    let vswhere = host_path_join(installer, "vswhere.exe")
+    if !msvc_file_exists(vswhere) { return msvc_empty_toolchain() }
+    let command = Cmd.new(vswhere) catch { return msvc_empty_toolchain() }
+    let output = command
+    .arg("-latest")
+    .arg("-products")
+    .arg("*")
+    .arg("-requires")
+    .arg("Microsoft.VisualStudio.Component.VC.Tools.x86.x64")
+    .arg("-property")
+    .arg("installationPath")
+    .max_output_bytes(65536)
+    .output() catch { return msvc_empty_toolchain() }
+    defer output.drop()
+    if !output.success() { return msvc_empty_toolchain() }
+    let text = output.stdout_str() catch { return msvc_empty_toolchain() }
+    let lines = domain_split(text, "\n")
+    defer lines.drop()
+    let mut vs_root = ""
+    let mut index: i64 = 0
+    while index < lines.len() {
+        let candidate = msvc_trim_dir(lines.index_get(index))
+        index += 1
+        if !str_eq(candidate, "") && msvc_dir_exists(candidate) {
+            vs_root = candidate
+            break
+        }
+    }
+    if str_eq(vs_root, "") { return msvc_empty_toolchain() }
+    return msvc_toolchain_from_vs(vs_root, msvc_windows_kits_root(), arch, "vswhere")
+}
+
+fn msvc_discover_scan(arch: String) -> MsvcToolchain {
+    let pf = msvc_trim_dir(driver_env_get("ProgramFiles") ?? { "C:\\Program Files" })
+    let pf86 = msvc_trim_dir(driver_env_get("ProgramFiles(x86)") ?? { "C:\\Program Files (x86)" })
+    let bases = [pf, pf86]
+    let years = ["2022", "2019"]
+    let editions = ["Community", "Professional", "Enterprise", "BuildTools"]
+    let mut best_version = ""
+    let mut best_root = ""
+    let mut best_lib = ""
+    let mut best_include = ""
+    for base in bases {
+        if str_eq(base, "") { continue }
+        for year in years {
+            for edition in editions {
+                let vs_root = host_path_join(
+                    host_path_join(host_path_join(base, "Microsoft Visual Studio"), year),
+                    edition,
+                )
+                let (version, lib_dir, include_dir) = msvc_select_toolset(vs_root, arch)
+                if !str_eq(version, "") && msvc_version_greater(version, best_version) {
+                    best_version = version
+                    best_root = vs_root
+                    best_lib = lib_dir
+                    best_include = include_dir
+                }
+            }
+        }
+    }
+    if str_eq(best_version, "") { return msvc_empty_toolchain() }
+    let kits_root = msvc_windows_kits_root()
+    let (sdk_version, sdk_libs, sdk_includes) = msvc_select_sdk(kits_root, arch)
+    if str_eq(sdk_version, "") {
+        sdk_libs.destroy()
+        sdk_includes.destroy()
+        return msvc_empty_toolchain()
+    }
+    return msvc_build_toolchain(
+        "scan",
+        best_root,
+        best_version,
+        best_lib,
+        best_include,
+        sdk_version,
+        sdk_libs,
+        sdk_includes,
+    )
+}
+
+pub fn driver_msvc_discover() -> MsvcToolchain {
+    if !str_eq(host_os(), "windows") { return msvc_empty_toolchain() }
+    if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } == "1" { return msvc_empty_toolchain() }
+    let arch = "x64"
+    let (env_libs, env_libs_valid) = msvc_parse_lib_dirs(driver_env_get("LIB") ?? { "" })
+    let (
+        env_includes,
+        env_includes_valid,
+    ) = msvc_parse_include_dirs(driver_env_get("INCLUDE") ?? { "" })
+    if env_libs_valid && env_includes_valid {
+        return MsvcToolchain {
+            found: true,
+            source: "env",
+            vs_root: "",
+            msvc_version: "",
+            sdk_version: "",
+            lib_dirs: env_libs,
+            include_dirs: env_includes,
+        }
+    }
+    let mut result = msvc_discover_config(arch)
+    if !result.found {
+        result.destroy()
+        result = msvc_discover_vswhere(arch)
+    }
+    if !result.found {
+        result.destroy()
+        result = msvc_discover_scan(arch)
+    }
+    if result.found {
+        env_libs.destroy()
+        env_includes.destroy()
+        return result
+    }
+    result.destroy()
+    env_libs.destroy()
+    env_includes.destroy()
+    return msvc_empty_toolchain()
+}
+
+pub fn driver_msvc_apply_env() -> MsvcToolchain {
+    let toolchain = driver_msvc_discover()
+    if !toolchain.found || !str_eq(host_os(), "windows") { return toolchain }
+    if toolchain.lib_dirs.len() > 0 {
+        unsafe { keel_rt_set_env("LIB", msvc_join_paths(toolchain.lib_dirs)) }
+    }
+    if toolchain.include_dirs.len() > 0 {
+        unsafe { keel_rt_set_env("INCLUDE", msvc_join_paths(toolchain.include_dirs)) }
+    }
+    return toolchain
+}
+
+fn msvc_ascii_lower(text: String) -> String {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    let mut i: i64 = 0
+    while i < str_len(text) {
+        let ch = str_at(text, i)
+        buf_push_byte(b, if ch >= 65 && ch <= 90 { ch + 32 } else { ch })
+        i += 1
+    }
+    return buf_as_str(b)
+}
+
+fn msvc_normalized_path_key(path: String) -> String {
+    let slashed = replace_all(path, "\\", "/")
+    let mut end = str_len(slashed)
+    while end > 3 {
+        if str_at(slashed, end - 1) != 47 { break }
+        end -= 1
+    }
+    let trimmed = if end == str_len(slashed) { slashed } else { str_slice(slashed, 0, end) }
+    return msvc_ascii_lower(trimmed)
+}
+
+fn msvc_args_contains_libpath(args: DomainVec[String], dir: String) -> bool {
+    let expected = msvc_normalized_path_key(dir)
+    let mut index: i64 = 0
+    while index < args.len() {
+        let arg = args.index_get(index)
+        let lowered = msvc_ascii_lower(arg)
+        if str_eq(lowered, "/libpath:") || str_eq(lowered, "-libpath:") {
+            if index + 1 < args.len() &&
+            str_eq(msvc_normalized_path_key(args.index_get(index + 1)), expected) {
+                return true
+            }
+        } else if starts_with(lowered, "/libpath:") {
+            let slash_raw = str_slice(arg, 9, str_len(arg))
+            if str_eq(msvc_normalized_path_key(slash_raw), expected) { return true }
+        } else if starts_with(lowered, "-libpath:") {
+            let dash_raw = str_slice(arg, 9, str_len(arg))
+            if str_eq(msvc_normalized_path_key(dash_raw), expected) { return true }
+        }
+        index += 1
+    }
+    return false
+}
+
+pub fn driver_msvc_append_libpaths(
+    args: DomainVec[String],
+    toolchain: MsvcToolchain,
+    target: String,
+) {
+    if !str_eq(host_os(), "windows") || starts_with(target, "wasm") { return }
+    let mut index: i64 = 0
+    while index < toolchain.lib_dirs.len() {
+        let dir = toolchain.lib_dirs.index_get(index)
+        index += 1
+        if str_eq(dir, "") { continue }
+        if !msvc_args_contains_libpath(args, dir) { args.push("/LIBPATH:" + dir) }
+    }
+}
