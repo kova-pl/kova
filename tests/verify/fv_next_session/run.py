@@ -175,6 +175,19 @@ fn bump(x: i32) -> i32 { return x + 1 }
         self.assertIn("contradictory_premise", str(bad["results"]))
         self.assertEqual(json.loads(path.read_bytes())["functions"], [])
 
+    def test_receipt_check_does_not_export_unrestored_facts(self):
+        src = "@requires(x < 100)\n@ensures(result > x)\nfn bump(x: i32) -> i32 { return x + 1 }\n"
+        facts = self.root / "facts.json"
+        receipt = self.root / "receipt.json"
+        self.verify(src, "--emit-facts", str(facts), "--emit-receipt", str(receipt))
+        original = facts.read_bytes()
+        self.assertTrue(json.loads(original)["functions"])
+        checked = self.verify(src, "--check-receipt", str(receipt),
+                              "--emit-facts", str(facts), code=11)
+        self.assertFalse(checked["receipt_fresh"])
+        self.assertTrue(any("verified_fact_digest" in reason for reason in checked["stale_reasons"]))
+        self.assertEqual(facts.read_bytes(), original)
+
     def test_aggregate_replay(self):
         report = self.verify("""
 struct Point { x: i32, y: bool }
