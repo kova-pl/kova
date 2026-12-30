@@ -12,9 +12,9 @@ import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_publish, k
 pub struct AdmissionAuthority {
     pub generation: u64,
     pub revision: u64,
-    pub hard: u32,
-    pub reserve: u32,
-    pub physical: u32,
+    pub hard: i64,
+    pub reserve: i64,
+    pub physical: i64,
 }
 
 pub enum AdmitErr { Overloaded, Backpressure, ShuttingDown, Canceled }
@@ -244,6 +244,12 @@ fn admission_limit(state: AdmissionState) -> i64 {
     return builtin.lossy_to[i64](state.current_limit)
 }
 
+fn admission_limit_u32(state: AdmissionState) -> u32 {
+    let limit = admission_limit(state)
+    if limit > 4294967295 { return 4294967295 }
+    return builtin.lossy_to[u32](limit)
+}
+
 // Enter and return with the gate held. Pin only the next callback so a
 // peer detached while it runs cannot be invoked from a stale snapshot.
 fn admission_pressure(address: i64, mut gate: usize, mut state: AdmissionState) -> (i64, i64) {
@@ -470,7 +476,7 @@ impl AdmissionMgr {
         assert_msg(policy.soft_queue_depth >= 0, "AdmissionMgr requires non-negative soft_queue_depth")
         assert_msg(policy.hard_queue_depth >= policy.soft_queue_depth, "AdmissionMgr hard_queue_depth must be >= soft_queue_depth")
         assert_msg(policy.max_reclaim_backlog >= 0, "AdmissionMgr requires non-negative max_reclaim_backlog")
-        let capacity = builtin.lossy_to[u32](policy.max_inflight)
+        let capacity = if policy.max_inflight > 4294967295 { 4294967295 } else { builtin.lossy_to[u32](policy.max_inflight) }
         let pool = PermitPool.new(policy.max_inflight)
         let allocation = __alloc_state(8 + builtin.size_of[AdmissionState]())
         assert_msg(allocation != 0, "AdmissionMgr state allocation failed")
@@ -481,7 +487,7 @@ impl AdmissionMgr {
                 pool: pool,
                 closed: false,
                 policy: policy,
-                authority: AdmissionAuthority { generation: 1, revision: 0, hard: capacity, reserve: 0, physical: capacity },
+                authority: AdmissionAuthority { generation: 1, revision: 0, hard: policy.max_inflight, reserve: 0, physical: policy.max_inflight },
                 previous: None,
                 adaptive_mode: false,
                 adaptive_min_limit: 1,
@@ -546,8 +552,8 @@ impl AdmissionMgr {
         let manager = AdmissionMgr.new_with_adaptive(cfg)
         let mut state = admission_state(manager.state)
         state.authority.generation = generation
-        state.authority.physical = physical
-        state.authority.reserve = reserve
+        state.authority.physical = builtin.lossy_to[i64](physical)
+        state.authority.reserve = builtin.lossy_to[i64](reserve)
         admission_store(manager.state, state)
         return Some(move manager)
     }
@@ -592,7 +598,7 @@ impl AdmissionMgr {
         } else if advanced {
             state.samples += 1
             if state.samples >= state.adaptive_sample_window {
-                if state.current_limit < state.authority.hard { state.current_limit += 1 }
+                if builtin.lossy_to[i64](state.current_limit) < state.authority.hard { state.current_limit += 1 }
                 state.samples = 0
             }
         } else {
@@ -699,7 +705,7 @@ impl AdmissionMgr {
         let gate = admission_lock(self.state)
         let mut state = admission_state(self.state)
         if !state.adaptive_mode || state.in_fallback {
-            let limit = builtin.lossy_to[u32](admission_limit(state))
+            let limit = admission_limit_u32(state)
             unsafe { keel_sync_resource_unlock(gate) }
             return limit
         }
@@ -753,7 +759,7 @@ impl AdmissionMgr {
         let state = admission_state(self.state)
         unsafe { keel_sync_resource_unlock(gate) }
         return AdaptiveState {
-            current_limit: builtin.lossy_to[u32](admission_limit(state)),
+            current_limit: admission_limit_u32(state),
             smoothed_rtt_us: state.smoothed_rtt_us,
             min_rtt_us: state.min_rtt_us,
             samples: state.samples,
