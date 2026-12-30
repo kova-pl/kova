@@ -51,7 +51,7 @@ import stage1.rts.sidecars.{
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import stage1.storage.vec.{DomainVec}
-import std.text.{contains, starts_with}
+import std.text.{byte_slice, contains, starts_with}
 
 // Concrete PIR opcodes aligned with `stage1.pir.pir_grammar`
 pub const RTS_PIR_LOAD: u16 = 5
@@ -173,7 +173,36 @@ fn dg_decl_symbol_kind(edge_kind: u8) -> u8 {
     return SYM_KIND_CONST
 }
 
+fn dg_is_pure_scalar_cmp_symbol(name: String) -> bool {
+    if !starts_with(name, "std.cmp::scalar::") { return false }
+    let qual = byte_slice(name, 17, name.len())
+    let dot = {
+        let mut idx: i64 = -1
+        let mut i: i64 = 0
+        while i < qual.len() {
+            if qual.as_bytes()[i] == 46 {
+                if idx >= 0 { return false }
+                idx = i
+            }
+            i += 1
+        }
+        idx
+    }
+    if dot <= 0 || dot + 1 >= qual.len() { return false }
+    let ty = byte_slice(qual, 0, dot)
+    let method = byte_slice(qual, dot + 1, qual.len())
+    let valid_ty = ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" ||
+        ty == "i128" || ty == "isize" || ty == "u8" || ty == "u16" ||
+        ty == "u32" || ty == "u64" || ty == "u128" || ty == "usize" ||
+        ty == "f32" || ty == "f64" || ty == "bool" || ty == "char" ||
+        ty == "String"
+    if !valid_ty { return false }
+    return method == "eq" || method == "ne" || method == "cmp" || method == "partial_cmp" ||
+        method == "lt" || method == "le" || method == "gt" || method == "ge"
+}
+
 fn dg_is_known_pure_or_modeled_external(name: String) -> bool {
+    if dg_is_pure_scalar_cmp_symbol(name) { return true }
     if name == "NEW" || name == "new" || name == "NEW_IN" || name == "new_in" ||
         name == "TYPED_ALLOC" || name == "arena_create" ||
         name == "keel_mem_alloc" || name == "keel_arena_create" ||
@@ -194,7 +223,6 @@ fn dg_is_known_pure_or_modeled_external(name: String) -> bool {
         name == "dyn_call" || name == "INVOKE" ||
         starts_with(name, "$trait_slot:") || starts_with(name, "$global:") ||
         starts_with(name, "std.testing.") || starts_with(name, "std.math.") ||
-        starts_with(name, "std.cmp.") ||
         starts_with(name, "std.bytes.") || starts_with(name, "std.collections.") ||
         starts_with(name, "std.crypto.") ||
         starts_with(name, "keel_str_") ||
@@ -579,7 +607,8 @@ pub fn analyze_pir_rts(move module: RtsPirModule, move config: RtsAnalysisConfig
                     })
                 } else {
                     let ext_t: u32 = if let Some(v) = extra_taint_map.get(row.target_symbol) { v[0] } else { TAINT_NONE }
-                    let qualified_external_taint: u32 = if contains(row.target_symbol, "::") {
+                    let qualified_external_taint: u32 = if contains(row.target_symbol, "::") &&
+                        !dg_is_pure_scalar_cmp_symbol(row.target_symbol) {
                         TAINT_UNCACHEABLE_IO
                     } else { TAINT_NONE }
                     taint = taint | classify_external_taint(row.target_symbol) | qualified_external_taint | ext_t

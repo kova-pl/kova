@@ -6,7 +6,10 @@
 
 package stage1.rts.hir_capture
 
-import stage1.kova_hir_model.{HIR_EFF_IO, HirFunc, TypedHir}
+import stage1.kova_hir_model.{
+    HIR_EFF_EFFECTS_OF, HIR_EFF_IMPURE, HIR_EFF_INFERRED_SUSPEND, HIR_EFF_IO,
+    HIR_EFF_MAY_IO, HIR_EFF_MAY_SUSPEND, HIR_EFF_MUT_GLOBAL, HirFunc, TypedHir,
+}
 import stage1.kova_hir_pool.{HIR_NONE}
 import stage1.rts.dep_graph.{
     RTS_PIR_CALL_RESOLVED,
@@ -47,35 +50,46 @@ fn hir_func_symbol(hir: TypedHir, func: HirFunc) -> String {
     return hir.module.pkg_name + "::" + hir.pool.sym_text(func.name_sym)
 }
 
-fn hir_is_pure_scalar_cmp(hir: TypedHir, func: HirFunc) -> bool {
+const RTS_SCALAR_CMP_FORBIDDEN_EFF: u64 =
+    HIR_EFF_IO | HIR_EFF_MAY_IO | HIR_EFF_IMPURE |
+    HIR_EFF_MUT_GLOBAL | HIR_EFF_MAY_SUSPEND | HIR_EFF_INFERRED_SUSPEND |
+    HIR_EFF_EFFECTS_OF
+
+fn hir_is_scalar_cmp_type(key: String) -> bool {
+    return key == "i8" || key == "i16" || key == "i32" || key == "i64" ||
+        key == "i128" || key == "isize" || key == "u8" || key == "u16" ||
+        key == "u32" || key == "u64" || key == "u128" || key == "usize" ||
+        key == "f32" || key == "f64" || key == "bool" || key == "char" ||
+        key == "String"
+}
+
+fn hir_is_scalar_cmp_method(name: String) -> bool {
+    return name == "eq" || name == "ne" || name == "cmp" || name == "partial_cmp" ||
+        name == "lt" || name == "le" || name == "gt" || name == "ge"
+}
+
+fn hir_pure_scalar_cmp_target(hir: TypedHir, func: HirFunc) -> String {
     if !func.is_imported || func.is_generic || func.is_extern ||
-       (func.effect_flags & HIR_EFF_IO) != 0 || func.link_sym == HIR_NONE {
-        return false
+       func.link_sym == HIR_NONE || func.owner_type_id == HIR_NONE ||
+       (func.effect_flags & RTS_SCALAR_CMP_FORBIDDEN_EFF) != 0 {
+        return ""
     }
-    let link = hir.pool.sym_text(func.link_sym)
-    return starts_with(link, "kova_fn_std_cmp__i8.") ||
-        starts_with(link, "kova_fn_std_cmp__i16.") ||
-        starts_with(link, "kova_fn_std_cmp__i32.") ||
-        starts_with(link, "kova_fn_std_cmp__i64.") ||
-        starts_with(link, "kova_fn_std_cmp__i128.") ||
-        starts_with(link, "kova_fn_std_cmp__isize.") ||
-        starts_with(link, "kova_fn_std_cmp__u8.") ||
-        starts_with(link, "kova_fn_std_cmp__u16.") ||
-        starts_with(link, "kova_fn_std_cmp__u32.") ||
-        starts_with(link, "kova_fn_std_cmp__u64.") ||
-        starts_with(link, "kova_fn_std_cmp__u128.") ||
-        starts_with(link, "kova_fn_std_cmp__usize.") ||
-        starts_with(link, "kova_fn_std_cmp__f32.") ||
-        starts_with(link, "kova_fn_std_cmp__f64.") ||
-        starts_with(link, "kova_fn_std_cmp__bool.") ||
-        starts_with(link, "kova_fn_std_cmp__char.") ||
-        starts_with(link, "kova_fn_std_cmp__String.")
+    let Some(pkg) = hir.attributes.get("$fn_pkg$" + fmt_u64(builtin.to[u64](func.def_id))) else {
+        return ""
+    }
+    if pkg != "std.cmp" { return "" }
+    let owner_key = hir.pool.canonical_type_key(func.owner_type_id)
+    if !hir_is_scalar_cmp_type(owner_key) { return "" }
+    let method = hir.pool.sym_text(func.name_sym)
+    if !hir_is_scalar_cmp_method(method) { return "" }
+    let qual = owner_key + "." + method
+    if hir.pool.sym_text(func.link_sym) != "kova_fn_std_cmp__" + qual { return "" }
+    return "std.cmp::scalar::" + qual
 }
 
 fn hir_call_target_symbol(hir: TypedHir, func: HirFunc) -> String {
-    if hir_is_pure_scalar_cmp(hir, func) {
-        return "std.cmp." + hir.pool.sym_text(func.link_sym)
-    }
+    let scalar_cmp = hir_pure_scalar_cmp_target(hir, func)
+    if scalar_cmp != "" { return scalar_cmp }
     return hir_func_symbol(hir, func)
 }
 
