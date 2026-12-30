@@ -1,0 +1,188 @@
+// File-backed snapshot and compaction probe with one shared engine per process.
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{OsFs, File}
+import std.fs.capability.{OpenOptions}
+import std.fmt.{fmt_i64}
+import std.mem.ledger.{MemLedger}
+import std.task.admission.{AdmissionMgr, AdmissionPolicy}
+import std.sync.{Channel}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.process.{env_get}
+import std.text.{parse_i64}
+import std.time.{Deadline}
+
+extern "C" fn getchar() -> i32
+extern "C" fn fflush(stream: i64) -> i32
+
+fn segment_debt(root: OsFs, dir: String, budget: i64) -> i64 {
+    let mut debt: i64 = 0
+    for version in 0..budget {
+        let path = dir + "/segment-" + fmt_i64(version)
+        if root.exists(path) {
+            let old = root.read_to_string(path, ByteSize.b(4096)) catch { return -1 }
+            debt += old.len()
+        }
+    }
+    return debt
+}
+
+fn run_cycle(cycle: i64, readers: i64, budget: i64, tier: String, ledger: MemLedger, mut admission: AdmissionMgr, root: OsFs, dir: String) -> i64 {
+    let started = if tier == "off" { 0 } else { monotonic_now_ns() }
+    let start_debt = segment_debt(root, dir, budget)
+    if start_debt < 0 { return 37 }
+    for version in 0..1 {
+        let record = "version-" + fmt_i64(version) + "\n"
+        let mut bytes = Bytes.new()
+        defer bytes.drop()
+        bytes.append_bytes(record.as_bytes()) catch { return 6 }
+        let path = dir + "/segment-" + fmt_i64(version)
+        let file = File.open(root, path, OpenOptions.create_new()) catch { return 7 }
+        defer file.drop()
+        let wrote = file.append(mut bytes) catch { return 8 }
+        if wrote != bytes.len() { return 9 }
+        file.fsync() catch { return 10 }
+        let stored = root.read_to_string(path, ByteSize.b(4096)) catch { return 11 }
+        if stored != record { return 12 }
+    }
+    // Readers hold a version-0 pin until the coordinator releases them.
+    let reader_ready = Channel[i64].new(readers)
+    defer reader_ready.destroy()
+    let reader_gate = Channel[i64].new(0)
+    defer reader_gate.destroy()
+    let reader_done = Channel[i64].new(readers)
+    defer reader_done.destroy()
+    let compact_ready = Channel[i64].new(1)
+    defer compact_ready.destroy()
+    let compact_gate = Channel[i64].new(0)
+    defer compact_gate.destroy()
+    let compact_done = Channel[i64].new(1)
+    defer compact_done.destroy()
+    let tasks = TaskMgr.isolated(4, readers + 2)
+    defer tasks.destroy()
+    // Unblock and join spawned tasks before destroying any shared channel.
+    defer {
+        reader_gate.close()
+        compact_gate.close()
+        let _ = tasks.join(Deadline.none())
+    }
+    for _ in 0..readers {
+        let handle = admission.handle()
+        let reader_ledger = ledger.retain()
+        let snapshot_path = dir + "/segment-0"
+        tasks.spawn(move || {
+            let permit = handle.try_acquire() catch { reader_ready.send(-1) catch {}; return }
+            defer permit.drop()
+            reader_ledger.try_charge(4096) catch { reader_ready.send(-2) catch {}; return }
+            defer reader_ledger.uncharge(4096)
+            let fs = OsFs.new("/private/tmp") catch { reader_ready.send(-3) catch {}; return }
+            defer fs.destroy()
+            let snapshot = fs.read_to_string(snapshot_path, ByteSize.b(4096)) catch { reader_ready.send(-4) catch {}; return }
+            if snapshot != "version-0\n" { reader_ready.send(-5) catch {}; return }
+            reader_ready.send(1) catch { return }
+            let _ = reader_gate.recv()
+            // A pinned version must remain readable until this reader releases it.
+            let held = fs.read_to_string(snapshot_path, ByteSize.b(4096)) catch { reader_done.send(-1) catch {}; return }
+            reader_done.send(if held == snapshot { 1 } else { -2 }) catch {}
+        }) catch { return 17 }
+    }
+    for _ in 0..readers { if (reader_ready.recv() catch { return 18 }) != 1 { return 19 } }
+    if ledger.used_bytes() != readers * 4096 || admission.handle().snapshot().inflight != readers { return 20 }
+    // Write newer versions while readers hold version zero.
+    let writer_permit = admission.try_acquire() catch { return 33 }
+    defer writer_permit.drop()
+    for version in 1..(budget + 1) {
+        let record = "version-" + fmt_i64(version) + "\n"
+        let mut bytes = Bytes.new()
+        defer bytes.drop()
+        bytes.append_bytes(record.as_bytes()) catch { return 6 }
+        let path = dir + "/segment-" + fmt_i64(version)
+        let file = File.open(root, path, OpenOptions.create_new()) catch { return 7 }
+        defer file.drop()
+        let wrote = file.append(mut bytes) catch { return 8 }
+        if wrote != bytes.len() { return 9 }
+        file.fsync() catch { return 10 }
+        let stored = root.read_to_string(path, ByteSize.b(4096)) catch { return 11 }
+        if stored != record { return 12 }
+    }
+    let mut debt_bytes: i64 = 0
+    for version in 0..budget {
+        let old = root.read_to_string(dir + "/segment-" + fmt_i64(version), ByteSize.b(4096)) catch { return 34 }
+        debt_bytes += old.len()
+    }
+    let compact_dir = dir + ""
+    tasks.spawn(move || {
+        let fs = OsFs.new("/private/tmp") catch { compact_ready.send(-1) catch {}; return }
+        defer fs.destroy()
+        let compacted = compact_dir + "/compacted"
+        let latest = fs.read_to_string(compact_dir + "/segment-" + fmt_i64(budget), ByteSize.b(4096)) catch { compact_ready.send(-2) catch {}; return }
+        fs.write_atomic(compacted, latest) catch { compact_ready.send(-2) catch {}; return }
+        let compact_file = File.open(fs, compacted, OpenOptions.read_write()) catch { compact_ready.send(-3) catch {}; return }
+        defer compact_file.drop()
+        compact_file.fsync() catch { compact_ready.send(-4) catch {}; return }
+        compact_ready.send(1) catch { return }
+        let _ = compact_gate.recv()
+        for version in 0..(budget + 1) {
+            fs.remove(compact_dir + "/segment-" + fmt_i64(version)) catch { compact_done.send(-1) catch {}; return }
+        }
+        compact_done.send(1) catch {}
+    }) catch { return 21 }
+    if (compact_ready.recv() catch { return 22 }) != 1 { return 23 }
+    if !root.exists(dir + "/segment-0") { return 24 }
+    reader_gate.close()
+    for _ in 0..readers { if (reader_done.recv() catch { return 25 }) != 1 { return 26 } }
+    compact_gate.close()
+    if (compact_done.recv() catch { return 27 }) != 1 { return 28 }
+    if !tasks.join(Deadline.none()) { return 29 }
+    if ledger.used_bytes() != 0 || root.exists(dir + "/segment-0") { return 30 }
+    let latest = root.read_to_string(dir + "/compacted", ByteSize.b(4096)) catch { return 31 }
+    if latest != "version-" + fmt_i64(budget) + "\n" { return 32 }
+    let end_debt = segment_debt(root, dir, budget)
+    if end_debt < 0 { return 38 }
+    let elapsed = if tier == "off" { 0 } else { monotonic_now_ns() - started }
+    println("{\"cycle\":" + fmt_i64(cycle) + ",\"debt_bytes_start\":" + fmt_i64(start_debt) + ",\"debt_bytes_peak\":" +
+        fmt_i64(debt_bytes) + ",\"debt_bytes_end\":" + fmt_i64(end_debt) + ",\"net_debt_delta\":" + fmt_i64(end_debt - start_debt) + ",\"timed_ns\":" + fmt_i64(elapsed) + "}")
+    if tier == "detailed" { println("{\"event\":\"reclaim_complete\",\"cycle\":" + fmt_i64(cycle) + "}") }
+    root.remove(dir + "/compacted") catch { return 36 }
+    return 0
+}
+
+fn main() -> i64 {
+    let readers = parse_i64(env_get("CAP_CONCURRENCY") ?? "2") ?? 0
+    let memory = parse_i64(env_get("CAP_MEMORY_BYTES") ?? "1048576") ?? 0
+    let budget = parse_i64(env_get("CAP_COMPACTION_BUDGET") ?? "2") ?? 0
+    let cycles = parse_i64(env_get("CAP_CYCLES") ?? "3") ?? 0
+    let tier = env_get("CAP_TELEMETRY") ?? "off"
+    if readers < 1 || readers > 64 || memory < readers * 4096 || budget < 2 || budget > 32 || cycles < 3 || cycles > 100 ||
+        (tier != "off" && tier != "default" && tier != "detailed") { return 35 }
+    let ledger = MemLedger.root("capacity", ByteSize.b(builtin.lossy_to[u64](memory))) catch { return 1 }
+    defer ledger.drop()
+    let mut admission = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: readers + 1, soft_queue_depth: readers, hard_queue_depth: readers + 1, max_reclaim_backlog: 0,
+    })
+    let root = OsFs.new("/private/tmp") catch { return 3 }
+    defer root.destroy()
+    let dir = root.temp_dir() catch { return 4 }
+    defer { root.remove_all(dir) catch {} }
+    let interactive = env_get("CAP_INTERACTIVE") == Some("1")
+    if interactive {
+        println("ready")
+        let _ = unsafe { fflush(0) }
+        let mut cycle: i64 = 0
+        while true {
+            let command = unsafe { getchar() }
+            if command != 114 { break }
+            let result = run_cycle(cycle, readers, budget, tier, ledger, mut admission, root, dir)
+            if result != 0 { return result }
+            let _ = unsafe { fflush(0) }
+            cycle += 1
+        }
+        return 0
+    }
+    for cycle in 0..cycles {
+        let result = run_cycle(cycle, readers, budget, tier, ledger, mut admission, root, dir)
+        if result != 0 { return result }
+    }
+    println("file_snapshot_compaction_probe_ok")
+    return 0
+}
