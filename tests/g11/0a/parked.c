@@ -9,12 +9,14 @@ extern void kova_sl_wait_wake(void*, int32_t);
 extern int32_t kova_sl_wait_wake_gen(void*, int32_t, uint32_t);
 extern void kova_sl_park_link_task(void*);
 extern void kova_sl_park_unlink_task(void*);
+extern void* kova_sl_sched_raw_ptr(uintptr_t handle);
 
 // Local schedulers have no background worker. Inspect only between steps.
 static void check(void* scheduler, int64_t expected) {
-    keel_sl_sched_layout_t* s = scheduler;
+    keel_sl_sched_layout_t* s = kova_sl_sched_raw_ptr((uintptr_t)scheduler);
+    if (!s) s = scheduler;
     int64_t snapshot[7];
-    kova_sl_pressure_snapshot(s, snapshot);
+    kova_sl_pressure_snapshot(scheduler, snapshot);
     assert(snapshot[3] == expected);
     uintptr_t prev = 0;
     for (uintptr_t p = s->wait_head; p; ) {
@@ -87,12 +89,14 @@ int main(void) {
             keel_sl_sched_t* dst = keel_sl_sched_create_local(1);
             kova_sl_park_unlink_task(p.task);
             check(s, 0);
-            p.task->sched = (uintptr_t)dst;
+            uintptr_t src_raw = p.task->sched;
+            uintptr_t dst_raw = (uintptr_t)kova_sl_sched_raw_ptr((uintptr_t)dst);
+            p.task->sched = dst_raw;
             kova_sl_park_link_task(p.task);
             check(dst, 1);
             kova_sl_park_unlink_task(p.task);
             check(dst, 0);
-            p.task->sched = (uintptr_t)s;
+            p.task->sched = src_raw;
             keel_sl_sched_destroy(dst);
             kova_sl_wait_wake_gen(p.task, 0, p.gen);
         }

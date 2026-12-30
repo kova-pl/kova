@@ -323,21 +323,36 @@ void* kova_sl_stat_storage(void) {
 }
 
 #define SL_SCHED_REG_BLOCK_CAP 64u
-#define SL_REG_OPEN ((size_t)1u)
-#define SL_REG_REF_ONE ((size_t)2u)
+#define SL_REG_MAX_BLOCKS      1024u
+#define SL_REG_MAX_SLOTS       65535u /* slot indices 0..65534 -> handle idx1 1..65535 */
+
+#define SL_REG_REF_MASK        0xFFFFULL           /* bits 0..15: up to 65,535 concurrent callers */
+#define SL_REG_OPEN_BIT        (1ULL << 16)        /* bit 16 */
+#define SL_REG_GEN_SHIFT       17u
+#define SL_REG_GEN_MASK        0x7FFFFFFFULL       /* bits 17..47: 31-bit non-zero generation */
+
+#define SL_HANDLE_IDX_MASK     0xFFFFULL           /* bits 0..15: slot_idx + 1 (1..65535) */
+#define SL_HANDLE_GEN_SHIFT    16u
+#define SL_HANDLE_GEN_MASK     SL_REG_GEN_MASK     /* bits 16..46: exact same 31-bit gen */
 
 typedef struct sl_sched_reg_slot {
     _Alignas(64) _Atomic(void*) sched;
-    _Atomic size_t state;
+    _Atomic uint64_t state;
 } sl_sched_reg_slot_t;
 
 typedef struct sl_sched_reg_block {
-    _Atomic(struct sl_sched_reg_block*) next;
     sl_sched_reg_slot_t slots[SL_SCHED_REG_BLOCK_CAP];
 } sl_sched_reg_block_t;
 
+_Static_assert(_Alignof(sl_sched_reg_block_t) == 64, "registry block requires 64-byte alignment");
+_Static_assert((SL_REG_MAX_BLOCKS * SL_SCHED_REG_BLOCK_CAP) >= SL_REG_MAX_SLOTS,
+               "registry block array covers all handle indices");
+
 static sl_sched_reg_block_t g_sl_sched_reg_head;
-static _Atomic size_t g_sl_sched_reg_watermark;
+static _Atomic(sl_sched_reg_block_t*) g_sl_sched_reg_blocks[SL_REG_MAX_BLOCKS] = {
+    &g_sl_sched_reg_head,
+};
+static _Atomic size_t g_sl_sched_reg_count;
 static _Atomic uint32_t g_sl_sched_reg_lock;
 
 static void sl_reg_lock(void) {
@@ -350,83 +365,116 @@ static void sl_reg_unlock(void) {
     atomic_store_explicit(&g_sl_sched_reg_lock, 0u, memory_order_release);
 }
 
-static bool sl_sched_reg_register(void* sched) {
-    sl_reg_lock();
-    sl_sched_reg_block_t* block = &g_sl_sched_reg_head;
-    size_t base = 0;
-    for (;;) {
-        for (size_t i = 0; i < SL_SCHED_REG_BLOCK_CAP; ++i) {
-            sl_sched_reg_slot_t* slot = &block->slots[i];
-            if (atomic_load_explicit(&slot->sched, memory_order_relaxed) == NULL &&
-                atomic_load_explicit(&slot->state, memory_order_acquire) == 0u) {
-                atomic_store_explicit(&slot->sched, sched, memory_order_release);
-                atomic_fetch_or_explicit(&slot->state, SL_REG_OPEN, memory_order_acq_rel);
-                size_t needed = base + i + 1u;
-                size_t mark = atomic_load_explicit(&g_sl_sched_reg_watermark, memory_order_relaxed);
-                if (needed > mark) {
-                    atomic_store_explicit(&g_sl_sched_reg_watermark, needed, memory_order_release);
-                }
-                sl_reg_unlock();
-                return true;
-            }
-        }
-        sl_sched_reg_block_t* next = atomic_load_explicit(&block->next, memory_order_relaxed);
-        if (!next) {
-            next = calloc(1, sizeof(*next));
-            if (!next) {
-                sl_reg_unlock();
-                return false;
-            }
-            atomic_store_explicit(&block->next, next, memory_order_release);
-        }
-        block = next;
-        base += SL_SCHED_REG_BLOCK_CAP;
-    }
+static sl_sched_reg_block_t* sl_reg_alloc_block(void) {
+    const size_t align = _Alignof(sl_sched_reg_block_t);
+    const size_t size = sizeof(sl_sched_reg_block_t);
+    void* mem = NULL;
+#if defined(_WIN32)
+    mem = _aligned_malloc(size, align);
+#else
+    if (posix_memalign(&mem, align, size) != 0) mem = NULL;
+#endif
+    if (mem) memset(mem, 0, size);
+    return (sl_sched_reg_block_t*)mem;
 }
 
-void* kova_sl_sched_reg_acquire(void* sched) {
-    if (!sched) return NULL;
-    size_t limit = atomic_load_explicit(&g_sl_sched_reg_watermark, memory_order_acquire);
-    sl_sched_reg_block_t* block = &g_sl_sched_reg_head;
-    size_t seen = 0;
-    while (block && seen < limit) {
-        size_t n = limit - seen;
-        if (n > SL_SCHED_REG_BLOCK_CAP) n = SL_SCHED_REG_BLOCK_CAP;
-        for (size_t i = 0; i < n; ++i) {
-            sl_sched_reg_slot_t* slot = &block->slots[i];
-            if (atomic_load_explicit(&slot->sched, memory_order_acquire) == sched) {
-                size_t prev = atomic_fetch_add_explicit(&slot->state, SL_REG_REF_ONE,
-                                                        memory_order_acq_rel);
-                if ((prev & SL_REG_OPEN) != 0u &&
-                    atomic_load_explicit(&slot->sched, memory_order_acquire) == sched) {
-                    return slot;
-                }
-                atomic_fetch_sub_explicit(&slot->state, SL_REG_REF_ONE, memory_order_release);
+static sl_sched_reg_slot_t* sl_reg_lookup_handle(uintptr_t handle, uint64_t* out_gen) {
+    if (handle == 0u) return NULL;
+    uint64_t raw = (uint64_t)handle;
+    uint64_t idx1 = raw & SL_HANDLE_IDX_MASK;
+    uint64_t gen = raw >> SL_HANDLE_GEN_SHIFT;
+    if (idx1 == 0u || gen == 0u || (gen & ~SL_HANDLE_GEN_MASK) != 0u) return NULL;
+    size_t idx = (size_t)(idx1 - 1u);
+    size_t count = atomic_load_explicit(&g_sl_sched_reg_count, memory_order_acquire);
+    if (idx >= count) return NULL;
+    sl_sched_reg_block_t* block = atomic_load_explicit(
+        &g_sl_sched_reg_blocks[idx / SL_SCHED_REG_BLOCK_CAP], memory_order_acquire);
+    if (!block) return NULL;
+    *out_gen = gen;
+    return &block->slots[idx % SL_SCHED_REG_BLOCK_CAP];
+}
+
+uintptr_t kova_sl_sched_reg_publish(void* sched) {
+    if (!sched) return 0u;
+    sl_reg_lock();
+    size_t count = atomic_load_explicit(&g_sl_sched_reg_count, memory_order_relaxed);
+    for (size_t idx = 0; idx < SL_REG_MAX_SLOTS; ++idx) {
+        size_t blk_idx = idx / SL_SCHED_REG_BLOCK_CAP;
+        size_t slot_idx = idx % SL_SCHED_REG_BLOCK_CAP;
+        sl_sched_reg_block_t* block = atomic_load_explicit(
+            &g_sl_sched_reg_blocks[blk_idx], memory_order_relaxed);
+        if (!block) {
+            block = sl_reg_alloc_block();
+            if (!block) {
+                sl_reg_unlock();
+                return 0u;
             }
+            atomic_store_explicit(&g_sl_sched_reg_blocks[blk_idx], block, memory_order_release);
         }
-        seen += n;
-        block = atomic_load_explicit(&block->next, memory_order_acquire);
+        sl_sched_reg_slot_t* slot = &block->slots[slot_idx];
+        uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+        if (atomic_load_explicit(&slot->sched, memory_order_relaxed) == NULL &&
+            (cur & (SL_REG_OPEN_BIT | SL_REG_REF_MASK)) == 0ULL) {
+            uint64_t next_gen = ((cur >> SL_REG_GEN_SHIFT) + 1ULL) & SL_REG_GEN_MASK;
+            if (next_gen == 0ULL) next_gen = 1ULL;
+            atomic_store_explicit(&slot->sched, sched, memory_order_release);
+            atomic_store_explicit(&slot->state,
+                                  (next_gen << SL_REG_GEN_SHIFT) | SL_REG_OPEN_BIT,
+                                  memory_order_release);
+            if (idx + 1u > count) {
+                atomic_store_explicit(&g_sl_sched_reg_count, idx + 1u, memory_order_release);
+            }
+            sl_reg_unlock();
+            return (uintptr_t)((next_gen << SL_HANDLE_GEN_SHIFT) | (uint64_t)(idx + 1u));
+        }
     }
-    return NULL;
+    sl_reg_unlock();
+    return 0u;
+}
+
+void* kova_sl_sched_reg_acquire(uintptr_t handle, void** out_sched) {
+    if (out_sched) *out_sched = NULL;
+    uint64_t gen = 0;
+    sl_sched_reg_slot_t* slot = sl_reg_lookup_handle(handle, &gen);
+    if (!slot) return NULL;
+    uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+    for (;;) {
+        if ((cur >> SL_REG_GEN_SHIFT) != gen) return NULL;
+        if ((cur & SL_REG_OPEN_BIT) == 0ULL) return NULL;
+        if ((cur & SL_REG_REF_MASK) >= SL_REG_REF_MASK) return NULL;
+        uint64_t next = cur + 1ULL;
+        if (atomic_compare_exchange_weak_explicit(&slot->state, &cur, next,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            void* sched = atomic_load_explicit(&slot->sched, memory_order_acquire);
+            if (!sched) {
+                atomic_fetch_sub_explicit(&slot->state, 1ULL, memory_order_release);
+                return NULL;
+            }
+            if (out_sched) *out_sched = sched;
+            return slot;
+        }
+    }
 }
 
 void kova_sl_sched_reg_release(void* raw_slot) {
     if (!raw_slot) return;
     sl_sched_reg_slot_t* slot = (sl_sched_reg_slot_t*)raw_slot;
-    atomic_fetch_sub_explicit(&slot->state, SL_REG_REF_ONE, memory_order_release);
+    atomic_fetch_sub_explicit(&slot->state, 1ULL, memory_order_release);
 }
 
 bool kova_sl_sched_reg_close(void* raw_slot) {
     if (!raw_slot) return false;
     sl_sched_reg_slot_t* slot = (sl_sched_reg_slot_t*)raw_slot;
-    size_t prev = atomic_fetch_and_explicit(&slot->state, ~SL_REG_OPEN, memory_order_acq_rel);
-    return (prev & SL_REG_OPEN) != 0u;
+    uint64_t prev = atomic_fetch_and_explicit(&slot->state, ~SL_REG_OPEN_BIT,
+                                              memory_order_acq_rel);
+    return (prev & SL_REG_OPEN_BIT) != 0ULL;
 }
 
 void kova_sl_sched_reg_finish(void* raw_slot) {
     if (!raw_slot) return;
     sl_sched_reg_slot_t* slot = (sl_sched_reg_slot_t*)raw_slot;
-    while ((atomic_load_explicit(&slot->state, memory_order_acquire) & ~SL_REG_OPEN) != 0u) {
+    while ((atomic_load_explicit(&slot->state, memory_order_acquire) & SL_REG_REF_MASK) != 0ULL) {
         keel_wait_spin_yield();
     }
     sl_reg_lock();
@@ -434,30 +482,14 @@ void kova_sl_sched_reg_finish(void* raw_slot) {
     sl_reg_unlock();
 }
 
-void kova_sl_sched_reg_unregister(void* sched) {
-    if (!sched) return;
-    sl_sched_reg_slot_t* found = NULL;
-    sl_reg_lock();
-    size_t limit = atomic_load_explicit(&g_sl_sched_reg_watermark, memory_order_acquire);
-    sl_sched_reg_block_t* block = &g_sl_sched_reg_head;
-    size_t seen = 0;
-    while (block && seen < limit && !found) {
-        size_t n = limit - seen;
-        if (n > SL_SCHED_REG_BLOCK_CAP) n = SL_SCHED_REG_BLOCK_CAP;
-        for (size_t i = 0; i < n; ++i) {
-            sl_sched_reg_slot_t* slot = &block->slots[i];
-            if (atomic_load_explicit(&slot->sched, memory_order_relaxed) == sched) {
-                found = slot;
-                break;
-            }
-        }
-        seen += n;
-        block = atomic_load_explicit(&block->next, memory_order_relaxed);
+void* kova_sl_sched_raw_ptr(uintptr_t handle) {
+    uint64_t gen = 0;
+    sl_sched_reg_slot_t* slot = sl_reg_lookup_handle(handle, &gen);
+    if (!slot) return NULL;
+    if ((atomic_load_explicit(&slot->state, memory_order_acquire) >> SL_REG_GEN_SHIFT) != gen) {
+        return NULL;
     }
-    sl_reg_unlock();
-    if (found && kova_sl_sched_reg_close(found)) {
-        kova_sl_sched_reg_finish(found);
-    }
+    return atomic_load_explicit(&slot->sched, memory_order_acquire);
 }
 
 void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
@@ -474,11 +506,6 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     atomic_init(&platform->park.epoch, 0);
     atomic_init(&platform->park.sleepers, 0);
     *view = (sl_sched_view_t){&platform->gate, &platform->park, &platform->timers, NULL};
-    if (!sl_sched_reg_register(view)) {
-        keel_os_mutex_destroy(&platform->gate);
-        free(view);
-        return NULL;
-    }
     return view;
 }
 

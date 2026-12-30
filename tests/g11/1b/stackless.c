@@ -208,7 +208,8 @@ static void* nested_cancel_work(void* raw) {
     NestedCancel* p = raw;
     CHECK(!kova_sl_meter_checkpoint(3, 0, KOVA_CAP_YIELD));
     CHECK(kova_sl_local_step(p->child) == 1);
-    keel_sl_sched_layout_t* sched = (keel_sl_sched_layout_t*)p->child;
+    extern void* kova_sl_sched_raw_ptr(uintptr_t handle);
+    keel_sl_sched_layout_t* sched = (keel_sl_sched_layout_t*)kova_sl_sched_raw_ptr((uintptr_t)p->child);
     sched->shutdown = 1;
     for (int i = 0; i < 2; ++i) {
         // Transfer the sole local ready entry to the pool's dispatch callback.

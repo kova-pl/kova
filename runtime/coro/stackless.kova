@@ -176,11 +176,11 @@ extern "C" fn malloc(bytes: usize) -> usize
 extern "C" fn free(ptr: usize)
 extern "C" fn abort()
 extern "C" fn kova_sl_sched_alloc(bytes: usize, workers: usize) -> SlSchedulerHandle
-extern "C" fn kova_sl_sched_reg_acquire(sched: usize) -> usize
+extern "C" fn kova_sl_sched_reg_publish(sched: usize) -> usize
+extern "C" fn kova_sl_sched_reg_acquire(handle: usize, out_sched: usize) -> usize
 extern "C" fn kova_sl_sched_reg_release(slot: usize)
 extern "C" fn kova_sl_sched_reg_close(slot: usize) -> bool
 extern "C" fn kova_sl_sched_reg_finish(slot: usize)
-extern "C" fn kova_sl_sched_reg_unregister(sched: usize)
 extern "C" fn kova_sl_task_alloc(bytes: usize) -> SlTaskHandle
 extern "C" fn kova_sl_task_wait_gen(task: SlTaskHandle) -> u32
 extern "C" fn kova_sl_task_begin_wait_gen_task(task: SlTaskHandle) -> u32
@@ -304,10 +304,21 @@ fn sl_get_status() -> i64 { return sl_read[i64](unsafe { sl_ffi_kova_sl_tls() },
 @no_suspend
 fn sl_set_thread_status(status: i64) { sl_write[i64](unsafe { sl_ffi_kova_sl_tls() }, 8, status) }
 
-@export("kova_sl_runs_here")
-fn sl_runs_here(sched: usize) -> bool {
+fn sl_runs_here_raw(sched: usize) -> bool {
     let task = sl_current()
     return task != 0 && sl_read[usize](task, T_SCHED) == sched
+}
+
+@export("kova_sl_runs_here")
+fn sl_runs_here(handle: usize) -> bool {
+    let task = sl_current()
+    if task == 0 { return false }
+    let mut sched: usize = 0
+    let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
+    if slot == 0 { return sl_read[usize](task, T_SCHED) == handle }
+    let here = sl_read[usize](task, T_SCHED) == sched
+    unsafe { kova_sl_sched_reg_release(slot) }
+    return here
 }
 
 fn sl_current_bound() -> usize {
@@ -1011,7 +1022,7 @@ fn sl_commit_park_locked(sched: usize, task: usize, park_kind: u32, park_deadlin
 // Observe both the queue links and the poll owner's successful claim.
 @requires(position >= 0 && position <= 2)
 pub fn replay_wake_commit(position: i64) -> bool {
-    let sched = sl_create_local(1)
+    let sched = sl_create_local_raw(1, unsafe { kova_core_os_thread_id() })
     if sched == 0 { return false }
     defer sl_free_scheduler(sched)
     let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
@@ -1214,16 +1225,16 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
 
 fn sl_free_scheduler(sched: usize) {
     unsafe {
-        kova_sl_sched_reg_unregister(sched)
         keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
         free(sched)
     }
 }
 
 @export("keel_sl_sched_destroy")
-fn sl_destroy(sched: usize) {
-    if sched == 0 { return }
-    let slot = unsafe { kova_sl_sched_reg_acquire(sched) }
+fn sl_destroy(handle: usize) {
+    if handle == 0 { return }
+    let mut sched: usize = 0
+    let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
     if slot == 0 { return }
     if sl_read[bool](sched, S_LOCAL) && !sl_can_drive(sched) {
         unsafe { kova_sl_sched_reg_release(slot) }
@@ -1317,26 +1328,46 @@ fn sl_destroy(sched: usize) {
     }
 }
 
+fn sl_attach_impl(pool: usize, max_tasks: usize, owns_pool: bool) -> usize {
+    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, 0) }
+    if sched == 0 { return 0 }
+    sl_write[usize](sched, S_POOL, pool)
+    sl_write[usize](sched, S_LIMIT, max_tasks)
+    sl_write[bool](sched, S_OWNS_POOL, owns_pool)
+    let poll: SlPoll = |task: usize| { sl_dispatch(task) }
+    let tick: SlTick = |owner: usize, now: u64| -> u64 { return sl_tick(owner, now) }
+    unsafe { kova_ws_attach(pool, sched, poll, tick) }
+    let handle = unsafe { kova_sl_sched_reg_publish(sched) }
+    if handle == 0 {
+        unsafe { kova_ws_detach(pool) }
+        sl_free_scheduler(sched)
+        return 0
+    }
+    return handle
+}
+
 @export("keel_sl_sched_create")
 fn sl_create(num_workers: usize, max_tasks: usize) -> usize {
     let count: usize = if num_workers == 0 { 2 } else { num_workers }
     let pool = unsafe { keel_ws_sched_create(count, max_tasks) }
     if pool == 0 { return 0 }
-    let sched = sl_attach(pool, max_tasks)
-    if sched == 0 { unsafe { keel_ws_sched_destroy(pool) }; return 0 }
-    sl_write[bool](sched, S_OWNS_POOL, true)
-    return sched
+    let handle = sl_attach_impl(pool, max_tasks, true)
+    if handle == 0 { unsafe { keel_ws_sched_destroy(pool) }; return 0 }
+    return handle
 }
 
 @export("kova_sl_attach")
 fn sl_attach(pool: usize, max_tasks: usize) -> usize {
+    return sl_attach_impl(pool, max_tasks, false)
+}
+
+fn sl_create_local_raw(max_tasks: usize, owner: u64) -> usize {
     let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, 0) }
-    if sched == 0 { return 0 }
-    sl_write[usize](sched, S_POOL, pool)
-    sl_write[usize](sched, S_LIMIT, max_tasks)
-    let poll: SlPoll = |task: usize| { sl_dispatch(task) }
-    let tick: SlTick = |owner: usize, now: u64| -> u64 { return sl_tick(owner, now) }
-    unsafe { kova_ws_attach(pool, sched, poll, tick) }
+    if sched != 0 {
+        sl_write[bool](sched, S_LOCAL, true)
+        sl_write[u64](sched, S_OWNER, owner)
+        sl_write[usize](sched, S_LIMIT, max_tasks)
+    }
     return sched
 }
 
@@ -1347,19 +1378,24 @@ fn sl_create_local(max_tasks: usize) -> usize {
 
 @export("kova_sl_create_for_owner")
 fn sl_create_for_owner(max_tasks: usize, owner: u64) -> usize {
-    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, 0) }
-    if sched != 0 {
-        sl_write[bool](sched, S_LOCAL, true)
-        sl_write[u64](sched, S_OWNER, owner)
-        sl_write[usize](sched, S_LIMIT, max_tasks)
+    let sched = sl_create_local_raw(max_tasks, owner)
+    if sched == 0 { return 0 }
+    let handle = unsafe { kova_sl_sched_reg_publish(sched) }
+    if handle == 0 {
+        sl_free_scheduler(sched)
+        return 0
     }
-    return sched
+    return handle
 }
 
 // Installed before publication. S_ACTIVE also tracks allocations in flight.
 @export("kova_sl_share_admission")
-fn sl_share_admission(sched: usize, slots: usize) {
+fn sl_share_admission(handle: usize, slots: usize) {
+    let mut sched: usize = 0
+    let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
+    if slot == 0 { return }
     sl_write[i64](sched, S_ADMISSION, builtin.lossy_to[i64](slots))
+    unsafe { kova_sl_sched_reg_release(slot) }
 }
 
 // Local capacity is checked before allocation. Shared ledgers enforce
@@ -1542,9 +1578,10 @@ pub fn replay_reservation(active: usize, initialized: bool, shutdown: bool, reje
 // Split the normal stackless admission path immediately before publication.
 // A reservation pins this scheduler through S_ACTIVE and owns one normal
 // ledger slot. The task itself is the linear token, never a reusable ID.
-fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool, permit: usize, meter: usize) -> i32 {
-    if sched == 0 || entry == 0 { return SPAWN_SHUTTING_DOWN }
-    let slot = unsafe { kova_sl_sched_reg_acquire(sched) }
+fn sl_submit(handle: usize, entry: usize, arg: usize, out: usize, frame: bool, permit: usize, meter: usize) -> i32 {
+    if handle == 0 || entry == 0 { return SPAWN_SHUTTING_DOWN }
+    let mut sched: usize = 0
+    let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
     if slot == 0 { return SPAWN_SHUTTING_DOWN }
     let _ = atomic_fetch_add_usize(sched + S_INFLIGHT_SUBMITS, 1)
     let status = sl_submit_inflight(sched, entry, arg, out, frame, permit, meter)
@@ -1687,8 +1724,12 @@ fn sl_can_drive(sched: usize) -> bool {
 // At most one timer delivery or one resume. Keep even a burst of
 // expired timers inside the caller's step budget.
 @export("kova_sl_local_step")
-fn sl_local_step(sched: usize) -> i32 {
-    if sched == 0 { return 0 }
+fn sl_local_step(handle: usize) -> i32 {
+    if handle == 0 { return 0 }
+    let mut sched: usize = 0
+    let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
+    if slot == 0 { return -1 }
+    defer unsafe { kova_sl_sched_reg_release(slot) }
     if !sl_read[bool](sched, S_LOCAL) || !sl_can_drive(sched) { return -1 }
     sl_write[bool](sched, S_DRAINING, true)
     defer sl_write[bool](sched, S_DRAINING, false)
@@ -1753,9 +1794,10 @@ fn sl_local_wait(sched: usize, deadline: u64) -> i32 {
 }
 
 @export("keel_sl_sched_wait_idle")
-fn sl_wait_idle(sched: usize, deadline_ns: i64) -> i32 {
-    if sched == 0 { return 0 }
-    let slot = unsafe { kova_sl_sched_reg_acquire(sched) }
+fn sl_wait_idle(handle: usize, deadline_ns: i64) -> i32 {
+    if handle == 0 { return 0 }
+    let mut sched: usize = 0
+    let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
     if slot == 0 { return 0 }
     let deadline: u64 = if deadline_ns > 0 { builtin.lossy_to[u64](deadline_ns) } else { 0 }
     if sl_read[bool](sched, S_LOCAL) {
@@ -1794,49 +1836,53 @@ fn sl_wait_idle(sched: usize, deadline_ns: i64) -> i32 {
 }
 
 @export("kova_sl_read_stats")
-fn sl_read_stats(sched: usize, out: usize, global: bool) {
+fn sl_read_stats(handle: usize, out: usize, global: bool) {
     let mut stats = SlStats { spawned: 0, completed: 0, active: 0, suspends: 0,
         frame_bytes_live: 0, frame_bytes_peak: 0, stackful_fallbacks: 0 }
     if global {
         stats.spawned = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_SPAWNED, .Relaxed)
         stats.completed = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, .Relaxed)
         stats.active = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, .Relaxed)
-    } else if sched != 0 {
-        let slot = unsafe { kova_sl_sched_reg_acquire(sched) }
-        if slot != 0 || sl_runs_here(sched) {
-            sl_lock(sched)
-            stats.spawned = builtin.lossy_to[i64](atomic_load_usize(sched + S_SPAWNED, .Acquire))
-            stats.completed = builtin.lossy_to[i64](atomic_load_usize(sched + S_COMPLETED, .Acquire))
-            stats.active = builtin.lossy_to[i64](sl_active_count(sched))
-            sl_unlock(sched)
+    } else if handle != 0 {
+        let mut sched: usize = 0
+        let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
+        let live_sched = if slot != 0 { sched } else if sl_runs_here_raw(handle) { handle } else { 0 }
+        if live_sched != 0 {
+            sl_lock(live_sched)
+            stats.spawned = builtin.lossy_to[i64](atomic_load_usize(live_sched + S_SPAWNED, .Acquire))
+            stats.completed = builtin.lossy_to[i64](atomic_load_usize(live_sched + S_COMPLETED, .Acquire))
+            stats.active = builtin.lossy_to[i64](sl_active_count(live_sched))
+            sl_unlock(live_sched)
             if slot != 0 { unsafe { kova_sl_sched_reg_release(slot) } }
         }
     }
-    if global || sched != 0 {
+    if global || handle != 0 {
         stats.suspends = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_SUSPENDS, .Relaxed)
         stats.stackful_fallbacks = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_FALLBACKS, .Relaxed)
     }
     sl_write[SlStats](out, 0, stats)
-    if global || sched != 0 { unsafe { keel_async_slab_read_stats(out) } }
+    if global || handle != 0 { unsafe { keel_async_slab_read_stats(out) } }
 }
 
 @export("kova_sl_pressure_snapshot")
-fn sl_pressure_snapshot(sched: usize, out: usize) {
+fn sl_pressure_snapshot(handle: usize, out: usize) {
     let mut snapshot = SlPressureSnapshot {
         active: 0, limit: 0, ready_depth: 0, parked_depth: 0,
         destroying_depth: 0, frame_bytes_live: 0, rejected_hard_cap: 0,
     }
-    if sched != 0 {
-        let slot = unsafe { kova_sl_sched_reg_acquire(sched) }
-        if slot != 0 || sl_runs_here(sched) {
-            sl_lock(sched)
-            snapshot.active = builtin.lossy_to[i64](sl_active_count(sched))
-            snapshot.limit = builtin.lossy_to[i64](sl_read[usize](sched, S_LIMIT))
-            snapshot.ready_depth = builtin.lossy_to[i64](atomic_load_usize(sched + S_READY_COUNT, .Acquire))
-            snapshot.parked_depth = builtin.lossy_to[i64](sl_read[usize](sched, S_PARKED_COUNT))
-            snapshot.destroying_depth = builtin.lossy_to[i64](atomic_load_usize(sched + S_CLEANUP_COUNT, .Acquire))
-            snapshot.rejected_hard_cap = builtin.lossy_to[i64](atomic_load_usize(sched + S_REJECTED_CAP, .Acquire))
-            sl_unlock(sched)
+    if handle != 0 {
+        let mut sched: usize = 0
+        let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
+        let live_sched = if slot != 0 { sched } else if sl_runs_here_raw(handle) { handle } else { 0 }
+        if live_sched != 0 {
+            sl_lock(live_sched)
+            snapshot.active = builtin.lossy_to[i64](sl_active_count(live_sched))
+            snapshot.limit = builtin.lossy_to[i64](sl_read[usize](live_sched, S_LIMIT))
+            snapshot.ready_depth = builtin.lossy_to[i64](atomic_load_usize(live_sched + S_READY_COUNT, .Acquire))
+            snapshot.parked_depth = builtin.lossy_to[i64](sl_read[usize](live_sched, S_PARKED_COUNT))
+            snapshot.destroying_depth = builtin.lossy_to[i64](atomic_load_usize(live_sched + S_CLEANUP_COUNT, .Acquire))
+            snapshot.rejected_hard_cap = builtin.lossy_to[i64](atomic_load_usize(live_sched + S_REJECTED_CAP, .Acquire))
+            sl_unlock(live_sched)
             if slot != 0 { unsafe { kova_sl_sched_reg_release(slot) } }
             let mut stats = SlStats { spawned: 0, completed: 0, active: 0, suspends: 0,
                 frame_bytes_live: 0, frame_bytes_peak: 0, stackful_fallbacks: 0 }

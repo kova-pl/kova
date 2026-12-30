@@ -20,6 +20,9 @@ extern int32_t kova_sl_wait_wake_gen(void* task, int32_t status, uint32_t expect
 extern int32_t kova_sl_wait_wake_cancel(void* task);
 extern void* keel_offload_pool_create(size_t workers, size_t queue_cap);
 extern void keel_offload_pool_destroy(void* pool);
+extern void* kova_sl_sched_raw_ptr(uintptr_t handle);
+extern void* kova_sl_sched_reg_acquire(uintptr_t handle, void** out_sched);
+extern void kova_sl_sched_reg_release(void* slot);
 
 enum {
     WORKERS = 8,
@@ -730,10 +733,69 @@ static void test_offload_cancel_wake_never_lost(int64_t baseline_active) {
     CHECK(keel_sl_global_stats().active == baseline_active);
 }
 
+static atomic_int aba_b_ran;
+
+static void* aba_b_entry(void* raw) {
+    (void)raw;
+    atomic_fetch_add_explicit(&aba_b_ran, 1, memory_order_release);
+    return NULL;
+}
+
+static void test_f3_handle_aba_and_aligned_blocks(int64_t baseline_active) {
+    atomic_init(&aba_b_ran, 0);
+    keel_sl_sched_t* handle_a = keel_sl_sched_create(2, 0);
+    CHECK(handle_a != NULL);
+    void* raw_a = kova_sl_sched_raw_ptr((uintptr_t)handle_a);
+    CHECK(raw_a != NULL);
+    keel_sl_sched_destroy(handle_a);
+
+    /* Recreate B immediately so it reuses slot 0 (and likely raw_a). */
+    keel_sl_sched_t* handle_b = keel_sl_sched_create(2, 0);
+    CHECK(handle_b != NULL);
+    CHECK(((uintptr_t)handle_a & 0xFFFFu) == ((uintptr_t)handle_b & 0xFFFFu));
+    CHECK(handle_a != handle_b);
+
+    /* Delayed external acquisition, spawn, wait_idle, and destroy using A's
+     * stale handle must ALL fail without touching B. */
+    void* acquired_sched = (void*)(uintptr_t)1;
+    CHECK(kova_sl_sched_reg_acquire((uintptr_t)handle_a, &acquired_sched) == NULL);
+    CHECK(acquired_sched == NULL);
+    CHECK(kova_sl_sched_raw_ptr((uintptr_t)handle_a) == NULL);
+    CHECK(keel_sl_sched_spawn(handle_a, aba_b_entry, NULL) == KEEL_SPAWN_SHUTTING_DOWN);
+    CHECK(keel_sl_sched_wait_idle(handle_a, 0) == 0);
+    keel_sl_sched_destroy(handle_a);
+    CHECK(atomic_load_explicit(&aba_b_ran, memory_order_acquire) == 0);
+
+    /* B must remain completely live and healthy. */
+    CHECK(keel_sl_sched_spawn(handle_b, aba_b_entry, NULL) == KEEL_SPAWN_OK);
+    CHECK(keel_sl_sched_wait_idle(handle_b, 0) == 1);
+    CHECK(atomic_load_explicit(&aba_b_ran, memory_order_acquire) == 1);
+    keel_sl_sched_destroy(handle_b);
+
+    /* Create 70 simultaneously live schedulers to force dynamic 64-byte-aligned
+     * registry block allocation beyond the 64-slot static block. */
+    enum { MANY_SCHEDS = 70 };
+    keel_sl_sched_t* many[MANY_SCHEDS];
+    for (int i = 0; i < MANY_SCHEDS; ++i) {
+        many[i] = keel_sl_sched_create_local(1);
+        CHECK(many[i] != NULL);
+        void* s = NULL;
+        void* slot = kova_sl_sched_reg_acquire((uintptr_t)many[i], &s);
+        CHECK(slot != NULL && s != NULL);
+        CHECK(((uintptr_t)slot & 63u) == 0u);
+        kova_sl_sched_reg_release(slot);
+    }
+    for (int i = 0; i < MANY_SCHEDS; ++i) {
+        keel_sl_sched_destroy(many[i]);
+    }
+    CHECK(keel_sl_global_stats().active == baseline_active);
+}
+
 int main(void) {
     int64_t baseline_active = keel_sl_global_stats().active;
     test_f6_gen_zero_and_stale_rejected(baseline_active);
     test_f3_external_destroy_spawn_race(baseline_active);
+    test_f3_handle_aba_and_aligned_blocks(baseline_active);
     test_wait_idle_indefinite_never_fails(baseline_active);
     test_offload_cancel_wake_never_lost(baseline_active);
     run_normal_stress(baseline_active);
