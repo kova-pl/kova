@@ -778,6 +778,29 @@ def _check_case(
                 "feature_unavailable" in revision_statuses,
                 f"{case_id}: feature_unavailable without unavailable revision",
             )
+            a_status = case["revisions"]["A"]["status"]
+            b_status = case["revisions"]["B"]["status"]
+            _require(
+                not (
+                    b_status == "feature_unavailable"
+                    and a_status != "feature_unavailable"
+                ),
+                f"{case_id}: candidate feature_unavailable requires hard failure",
+            )
+            if a_status == "feature_unavailable" and b_status == "feature_unavailable":
+                _require(not runs, f"{case_id}: feature_unavailable case has runs")
+            else:
+                _require(
+                    b_status == "measured",
+                    f"{case_id}: baseline unavailable requires measured candidate",
+                )
+                _require(
+                    not any(
+                        item["source"] == "matrix" and item["case"] == case_id
+                        for item in failures
+                    ),
+                    f"{case_id}: feature_unavailable case has failures",
+                )
             _require(
                 not any(block["complete"] for block in blocks),
                 f"{case_id}: feature_unavailable case has complete block",
@@ -814,6 +837,42 @@ def _check_case(
                     )
         else:
             _require(bool(case.get("reason")), f"{case_id}: missing failure reason")
+            a_status = case["revisions"]["A"]["status"]
+            b_status = case["revisions"]["B"]["status"]
+            _require(
+                not (a_status == "feature_unavailable" and b_status == "measured"),
+                f"{case_id}: measured candidate with unavailable baseline "
+                "must be feature_unavailable",
+            )
+            _require(
+                not (
+                    a_status == "feature_unavailable"
+                    and b_status == "feature_unavailable"
+                ),
+                f"{case_id}: both revisions unavailable cannot be failed",
+            )
+            if b_status == "feature_unavailable":
+                _require(
+                    a_status == "failed",
+                    f"{case_id}: baseline measured with candidate "
+                    "feature_unavailable",
+                )
+                _require(
+                    not runs,
+                    f"{case_id}: runs recorded with candidate feature_unavailable",
+                )
+                if case["revisions"]["A"]["build"]["status"] != "failed":
+                    _require(
+                        any(
+                            item["source"] == "matrix"
+                            and item["case"] == case_id
+                            and item["revision"] == "B"
+                            and item["phase"] == "preflight"
+                            for item in failures
+                        ),
+                        f"{case_id}: candidate feature_unavailable needs "
+                        "preserved preflight failure",
+                    )
             case_failures = [
                 item
                 for item in failures

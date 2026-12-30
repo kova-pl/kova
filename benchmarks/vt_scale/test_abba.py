@@ -931,6 +931,65 @@ class ReportValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             abba_report.validate_report(corrupt)
 
+    def test_candidate_feature_unavailable_requires_hard_failure(self):
+        original = _feature_report()
+        complete = copy.deepcopy(original)
+        case = complete["cases"][0]
+        case["revisions"]["A"] = copy.deepcopy(case["revisions"]["B"])
+        case["revisions"]["B"] = copy.deepcopy(
+            original["cases"][0]["revisions"]["A"]
+        )
+        case["reason"] = "B: feature_unavailable (rt_sched_tpc.c); A: measured"
+        for run in case["runs"]:
+            run["revision"] = "A"
+            run["slot"] = 0 if run["slot"] == 1 else 3
+        for block in case["blocks"]:
+            block["a_run_indices"] = block["b_run_indices"]
+            block["b_run_indices"] = []
+            block["reason"] = "feature_unavailable on 0.5.2 candidate"
+        with self.assertRaisesRegex(ValueError, "candidate feature_unavailable"):
+            abba_report.validate_report(complete)
+
+        hard_failure = copy.deepcopy(complete)
+        case = hard_failure["cases"][0]
+        case["status"] = "failed"
+        case["reason"] = "candidate lost feature support: provider missing: rt_sched_tpc.c"
+        case["revisions"]["A"] = {
+            "status": "failed",
+            "provider_present": True,
+            "reason": "not executed: candidate feature_unavailable",
+            "build": {"status": "ok", "command": ["kova", "build"]},
+            "binary_sha256": "c" * 64,
+            "source": "workloads/shard_compare.kova",
+        }
+        case["runs"] = []
+        for block in case["blocks"]:
+            block["a_run_indices"] = []
+            block["b_run_indices"] = []
+            block["reason"] = "candidate feature_unavailable: rt_sched_tpc.c"
+        hard_failure["failures"] = [
+            {
+                "source": "matrix",
+                "case": case["id"],
+                "revision": "B",
+                "phase": "preflight",
+                "sequence": None,
+                "block": None,
+                "slot": None,
+                "size": None,
+                "exit_status": None,
+                "reason": case["reason"],
+            }
+        ]
+        hard_failure["status"] = "failed"
+        validated = abba_report.validate_report(hard_failure)
+        self.assertEqual(validated["status"], "failed")
+
+        still_complete = copy.deepcopy(hard_failure)
+        still_complete["status"] = "complete"
+        with self.assertRaisesRegex(ValueError, "overall status"):
+            abba_report.validate_report(still_complete)
+
     def test_marginal_schema_recomputes_formula(self):
         report = _base_report()
         abba_report.validate_report(report)
