@@ -6137,6 +6137,24 @@ fn callback_is_scoped(hir: TypedHir, call: HirExpr, idx: i64) -> bool {
         (hir.funcs.index_get(hir_i64(origin)).effects_of_param_mask & bit) != 0
 }
 
+// A local Vec.push has a known destination. The container writeback pass
+// records the captured owners on that local and checks subsequent escapes.
+fn local_callback_push(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i64, arg_ty: TypeId) -> bool {
+    if call.kind != HIR_EXPR_METHOD_CALL || call.data2 != 2 || idx != 1 ||
+       (call.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 ||
+       !hir_type_contains_callback(hir, arg_ty) { return false }
+    let recv = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(call.data1))))
+    if recv.kind != HIR_EXPR_LOCAL || bs.slot(recv.data0) < 0 ||
+       hir.locals.index_get(hir_i64(recv.data0)).is_param || is_capture_destination(hir, bs, recv.data0) { return false }
+    let ty = hir.pool.type_row(recv.type_id)
+    if hir.pool.sym_text(ty.pkg_sym) != "std.collections" || hir.pool.sym_text(ty.name_sym) != "Vec" ||
+       !hir_type_contains_callback(hir, recv.type_id) { return false }
+    let fid = hir.mono_origin_fn.get(hir_i64(call.data0)) ?? call.data0
+    if hir_i64(fid) >= hir.funcs.len() { return false }
+    let f = hir.funcs.index_get(hir_i64(fid))
+    return f.is_method && hir.pool.sym_text(f.name_sym) == "push" && call_receiver_is_mut_self(hir, call)
+}
+
 fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i64,
                            arg: ExprId, name: String, consume: bool) {
     if arg == HIR_NONE || hir.closures.len() == 0 { return }
@@ -6146,7 +6164,7 @@ fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i
         check_closure_escape(hir, bs, arg, call.span, "spawn task with", false)
         return
     }
-    if callback_is_scoped(hir, call, idx) { return }
+    if callback_is_scoped(hir, call, idx) || local_callback_push(hir, bs, call, idx, arg_ty) { return }
     // A consuming unscoped parameter may forward its environment even
     // when the callee returns void. Check captures while still at the caller.
     let param = call_arg_param_type(hir, call, idx)
