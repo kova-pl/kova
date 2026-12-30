@@ -49,7 +49,7 @@ typedef struct {
     kova_tpc_group_t* group;
     unsigned id;
     keel_os_thread_id_t owner;
-    keel_reactor_t* reactor;
+    keel_reactor_t *reactor, *retained;
     atomic_bool receiving;
     int64_t channel, slot, received, manager;
     int32_t status;
@@ -69,7 +69,8 @@ static void check_owner(probe_t* p) {
     CHECK(keel_os_thread_is_current(p->owner));
     CHECK(kova_tpc_current_id() == p->id);
     CHECK(kova_tpc_local_manager() == p->manager);
-    CHECK(keel_default_reactor() == p->reactor);
+    CHECK(kova_tpc_local_reactor() == p->reactor);
+    CHECK(keel_default_reactor() == p->retained);
     CHECK(keel_vthread_worker_index() == -1);
     if (kova_tpc_affinity(p->group, p->id) == KOVA_TPC_PINNED) {
 #if defined(__linux__)
@@ -144,7 +145,8 @@ static void launch(void* arg) {
     p->owner = keel_os_thread_id();
     p->manager = kova_tpc_local_manager();
     p->reactor = kova_tpc_local_reactor();
-    CHECK(p->manager && p->reactor);
+    p->retained = keel_default_reactor();
+    CHECK(p->manager && p->reactor && p->retained && p->retained != p->reactor);
     CHECK(!keel_vthread_spawn_stackless_frame(p->manager, init, p, NULL));
 }
 
@@ -157,6 +159,7 @@ static void await_flag(atomic_bool* flag) {
 }
 
 int main(void) {
+    CHECK(keel_default_reactor());
     unsigned baseline = thread_count();
     kova_tpc_group_t* g = kova_tpc_start(2, 4, false);
     CHECK(g && (!baseline || thread_count() == baseline + 2));
@@ -185,6 +188,8 @@ int main(void) {
     CHECK(kova_tpc_join(g));
     for (unsigned i = 0; i < 2; ++i) {
         CHECK(p[i].drops == 1);
+        CHECK(p[i].retained == keel_default_reactor());
+        CHECK(keel_reactor_sleep_ns(p[i].retained, 1000000, NULL) == KEEL_IO_OK);
         keel_vthread_chan_destroy(p[i].channel);
         keel_vthread_slot_destroy(p[i].slot);
 #ifndef _WIN32

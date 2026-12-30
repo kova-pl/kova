@@ -10,7 +10,7 @@ typedef struct {
 static void block(void* arg) {
     probe_t* p = arg;
     if (kova_tpc_current_id() != 0 || !kova_tpc_local_manager() ||
-        kova_tpc_local_reactor() != keel_default_reactor() || kova_tpc_join(p->group) ||
+        !kova_tpc_local_reactor() || kova_tpc_local_reactor() == keel_default_reactor() || kova_tpc_join(p->group) ||
         kova_sched_shard_drive(kova_tpc_endpoint(p->group, 0), 0) != -1) abort();
     atomic_store(&p->entered, true);
     while (!atomic_load(&p->release)) {}
