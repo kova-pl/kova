@@ -8,11 +8,11 @@
 
 #if !defined(KEEL_WASM_MINIMAL)
 #include "kova/runtime/rt_test.h"
+#include "rt_stackless_internal.h"
 #endif
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
 #include "kova/runtime/rt_perf_counters.h"
 #include "rt_mem_internal.h"
-#include "rt_stackless_internal.h"
 bool keel_debug_crash_output_requested(void);
 void keel_debug_wait_crash_packet(void);
 void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
@@ -114,8 +114,10 @@ static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_cleanup_top;
 static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
 static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_ffi_cleanup_floor;
 
+/* A suspended task can resume on another carrier. Its cleanup chain, evidence
+ * and isolation frames must travel together, including in compact builds. */
 static keel_cleanup_node_t** cleanup_slot(void) {
-#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+#if !defined(KEEL_WASM_MINIMAL)
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) return &sl_ctx->cleanup_top;
 #endif
@@ -229,7 +231,7 @@ void keel_cleanup_remove(keel_cleanup_node_t* node) {
 }
 
 static keel_scope_stacks_t* current_scopes(void) {
-#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+#if !defined(KEEL_WASM_MINIMAL)
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) return keel_task_ctx_scopes(sl_ctx);
 #endif
@@ -238,7 +240,7 @@ static keel_scope_stacks_t* current_scopes(void) {
 }
 
 static keel_isolation_state_t* current_isolation_state(void) {
-#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+#if !defined(KEEL_WASM_MINIMAL)
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) return &sl_ctx->isolation;
 #endif
