@@ -43,7 +43,7 @@ fn main() -> i64 {
                 conn.close()
                 return
             }
-            let start_debt = connection_ledger.used_bytes()
+            defer permit.drop()
             connection_ledger.try_charge(4096) catch {
                 connection_counters.with_lock(|mut state: Counters| -> void { state.rejected += 1 }) catch {}
                 conn.close()
@@ -52,10 +52,13 @@ fn main() -> i64 {
             let started = if measure { monotonic_now_ns() } else { 0 }
             let mut is_metrics = false
             defer {
-                connection_ledger.uncharge(4096)
-                let end_debt = connection_ledger.used_bytes()
                 let elapsed = if measure { monotonic_now_ns() - started } else { 0 }
                 connection_counters.with_lock(|mut state: Counters| -> void {
+                    // Exclude this connection's charge from the starting debt.
+                    // Snapshot and reclaim under the cycle lock to preserve boundary order.
+                    let start_debt = connection_ledger.used_bytes() - 4096
+                    connection_ledger.uncharge(4096)
+                    let end_debt = connection_ledger.used_bytes()
                     state.completed += 1
                     if !is_metrics {
                         state.reclaim_cycles += 1
@@ -68,7 +71,6 @@ fn main() -> i64 {
                     if measure { state.timed_ns += elapsed; state.timed_requests += 1 }
                 }) catch {}
             }
-            defer permit.drop()
             let readable = conn.wait_readable() catch { conn.close(); return }
             if !readable { conn.close(); return }
             let next = conn.next_request() catch { conn.close(); return }
