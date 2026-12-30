@@ -14,6 +14,7 @@ import std.internal.rt.{keel_monotonic_now_ns}
 import std.internal.task.{is_cancelled}
 import std.sync.{Completion}
 
+extern "C" fn kova_vthread_can_wait_bounded(handle: i64) -> bool
 extern "C" fn keel_vthread_isolated_create(workers: i64, max_tasks: i64) -> i64
 extern "C" fn kova_vthread_isolated_with_options(workers: i64, max_tasks: i64, options: usize) -> i64
 extern "C" fn keel_vthread_local_create(max_tasks: i64) -> i64
@@ -904,12 +905,15 @@ impl TaskManager for LimitMgr {
 
     pub fn join_all(self, deadline: Deadline) -> bool {
         if self.scope == 0 { return self.inner.join(deadline) }
+        // A recursive yield can run an owner-only child inline and prevent
+        // the parent from observing its deadline. A drained scope needs no drive.
+        if deadline.as_ns() != 0 && !unsafe { kova_vthread_can_wait_bounded(self.inner.handle) } {
+            if !unsafe { keel_vthread_scope_poll(self.scope) } { return false }
+        }
         while !unsafe { keel_vthread_scope_poll(self.scope) } {
             if deadline.expired() { return false }
             let progress = self.inner.pump(1)
             if progress < 0 {
-                // A recursive driver must suspend the parent. Scope join has
-                // no caller deadline, so bounded waits recheck after yielding.
                 if deadline.as_ns() == 0 { break }
                 unsafe { keel_coro_yield() }
             } else if progress == 0 {
