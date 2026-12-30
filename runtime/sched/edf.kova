@@ -1,0 +1,51 @@
+//! Heap storage is owned and locked by the worker's policy provider.
+//! Within a deadline, sequence orders publications including requeues.
+package rt.sched.edf
+
+@repr(.c)
+struct Entry {
+    task: usize,
+    deadline: u64,
+    sequence: u64,
+}
+
+@no_alloc
+@no_suspend
+fn slot(base: usize, index: usize) -> *mut Entry {
+    return unsafe { ptr.from_addr[*mut Entry](base + index * (builtin.size_of[Entry]() as usize)) }
+}
+
+@no_alloc
+@no_suspend
+fn earlier(a: Entry, b: Entry) -> bool {
+    return a.deadline < b.deadline || (a.deadline == b.deadline && a.sequence < b.sequence)
+}
+
+// Restore one displaced slot after append, root pop or arbitrary removal.
+@export("kova_sched_edf_repair")
+@no_alloc
+@no_suspend
+fn repair(base: usize, count: usize, index: usize) {
+    let mut i = index
+    unsafe {
+        let item = *slot(base, i)
+        while i != 0 {
+            let parent = (i - 1) / 2
+            let above = *slot(base, parent)
+            if !earlier(item, above) { break }
+            *slot(base, i) = above
+            i = parent
+        }
+        while i < count / 2 {
+            let mut child = i * 2 + 1
+            if child + 1 < count && earlier(*slot(base, child + 1), *slot(base, child)) {
+                child += 1
+            }
+            let below = *slot(base, child)
+            if !earlier(below, item) { break }
+            *slot(base, i) = below
+            i = child
+        }
+        *slot(base, i) = item
+    }
+}

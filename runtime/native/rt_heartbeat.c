@@ -1,4 +1,5 @@
 #include "carrier_heartbeat.h"
+#include "rt_sched_sysmon.h"
 #include "kova/runtime/rt_internal.h"
 
 /* A native carrier or reactor owns this slot for its entire thread lifetime. */
@@ -153,4 +154,41 @@ int32_t keel_carrier_hb128_record_poll(keel_carrier_heartbeat_128b_t* slot,
         }
     }
     return KEEL_WD_STATE_RUNNING;
+}
+
+/* One writer per physical carrier. Odd generations invalidate a sample
+ * during publication. Idle carriers do not retain a borrowed pool pointer. */
+static KEEL_THREAD_LOCAL kova_carrier_progress_t* progress;
+
+static void publish_progress(kova_carrier_progress_t* p, uint32_t state, uint32_t depth,
+                             bool dispatch) {
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t gen = atomic_load_explicit(&p->generation, memory_order_relaxed);
+    atomic_store_explicit(&p->generation, gen + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    if (dispatch) atomic_store_explicit(&p->dispatch_started_ns, now, memory_order_relaxed);
+    atomic_store_explicit(&p->last_progress_ns, now, memory_order_relaxed);
+    atomic_store_explicit(&p->blocking_depth, depth, memory_order_relaxed);
+    atomic_store_explicit(&p->execution_state, state, memory_order_relaxed);
+    atomic_store_explicit(&p->generation, gen + 2, memory_order_release);
+}
+
+void kova_sched_sysmon_progress(ws_worker_t* worker, bool running) {
+    kova_carrier_progress_t* p = kova_running_spare ? &kova_running_spare->progress :
+                                  &worker->sched->sysmon->carriers[worker->index];
+    progress = running ? p : NULL;
+    publish_progress(p, running ? KOVA_CARRIER_RUNNING : KOVA_CARRIER_IDLE, 0, running);
+}
+
+void kova_sched_blocking_enter(void) {
+    if (!progress) return;
+    uint32_t depth = atomic_load_explicit(&progress->blocking_depth, memory_order_relaxed);
+    publish_progress(progress, KOVA_CARRIER_BLOCKED, depth + 1, false);
+}
+
+void kova_sched_blocking_leave(void) {
+    if (!progress) return;
+    uint32_t depth = atomic_load_explicit(&progress->blocking_depth, memory_order_relaxed);
+    if (depth) publish_progress(progress, depth == 1 ? KOVA_CARRIER_RUNNING : KOVA_CARRIER_BLOCKED,
+                                depth - 1, false);
 }

@@ -1,3 +1,4 @@
+// verify_cmd: KOVA_CGU_JOBS=2 cmake --build "${VTN_BUILD_DIR:-build-vtn3}" -j 2 --target kova test_vtn_abi test_vtn_edf_order test_vtn_policy_install test_vtn_policy_routing test_vtn_sysmon_evacuate test_vtn_sysmon_pin test_vtn_sysmon_progress test_vtn_sysmon_race kova_rt_carrier_sched_tests kova_obs_task_envelope_tests && ctest --test-dir "${VTN_BUILD_DIR:-build-vtn3}" --no-tests=error --output-on-failure -R '^(test_vtn_(abi|edf_.*|policy_.*|sysmon_.*)|kova_verify_vtn_policy|kova_obs_task_envelope_tests)$' && "${VTN_BUILD_DIR:-build-vtn3}"/kova_rt_carrier_sched_tests && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_std_core_boundaries.py && git diff --check
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -10,6 +11,7 @@
 #include "rt_task_local_internal.h"
 #include "rt_stackless_internal.h"
 #include "carrier_heartbeat.h"
+#include "rt_sched_sysmon.h"
 #include "task_envelope.h"
 #include "log_export.h"
 #if !defined(KEEL_WASM_MINIMAL)
@@ -424,15 +426,50 @@ keel_task_envelope_64b_t keel_task_envelope_inherit(const keel_task_envelope_64b
     return child;
 }
 
-void keel_task_envelope_release(keel_task_envelope_64b_t* envelope) {
+static void release_retry_budget(keel_task_envelope_64b_t* envelope) {
     keel_retry_budget_t* budget = (keel_retry_budget_t*)envelope->retry_budget_ptr.counter;
     envelope->retry_budget_ptr.address = 0;
     if (budget && atomic_fetch_sub_explicit(&budget->refs, 1, memory_order_acq_rel) == 1)
         free(budget);
 }
 
+static void spare_set_pinned(kova_spare_t* spare, bool pinned) {
+    if (spare->dispatch_pinned == pinned) return;
+    if (pinned) ++spare->pin_count;
+    else --spare->pin_count;
+    spare->dispatch_pinned = pinned;
+}
+
+void keel_task_envelope_release(keel_task_envelope_64b_t* envelope) {
+    /* Task free releases the envelope after unbinding, before returning
+     * from dispatch. Never inspect a possibly freed task after dispatch. */
+    kova_spare_t* spare = kova_running_spare;
+    if (spare && envelope == spare->dispatch_envelope) spare_set_pinned(spare, false);
+    release_retry_budget(envelope);
+}
+
 keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next) {
     keel_task_envelope_64b_t* previous = active_envelope;
+    /* Both normal polls and suspendable cancellation unbind the envelope
+     * before publishing a continuation. Match only the dispatched context,
+     * leaving worker TLS (and thus deque-bottom ownership) untouched. */
+    kova_spare_t* spare = kova_running_spare;
+    if (spare && previous && previous == spare->dispatch_envelope) {
+        keel_task_ctx_t* ctx = keel_sl_current_ctx();
+        if (ctx && previous == &ctx->envelope && ctx->sched_task_view && ctx->pin_worker_tls) {
+            keel_sl_task_layout_t* task = ctx->sched_task_view;
+            /* Pin requests see no regular worker on a spare. Channel arm
+             * may already have exposed this running task to shutdown. */
+            if (!task->run.pin) {
+                keel_sl_sched_layout_t* sched = (void*)(uintptr_t)task->sched;
+                keel_os_mutex_t* gate = (void*)(uintptr_t)sched->gate;
+                keel_os_mutex_lock(gate);
+                task->run.pin = (uintptr_t)spare->physical;
+                keel_os_mutex_unlock(gate);
+            }
+            spare_set_pinned(spare, true);
+        }
+    }
     active_envelope = next;
     return previous;
 }
@@ -463,7 +500,7 @@ bool keel_task_bind_retry_budget(uint64_t retries) {
      * exits without clearing the binding still releases its reference. */
     keel_task_envelope_64b_t* owner = active_envelope;
     if (!owner) owner = &thread_root()->envelope;
-    keel_task_envelope_release(owner);
+    release_retry_budget(owner);
     owner->retry_budget_ptr.counter = &budget->remaining;
     if (!active_envelope) thread_envelope.retry_budget_ptr = owner->retry_budget_ptr;
     return true;
@@ -471,10 +508,10 @@ bool keel_task_bind_retry_budget(uint64_t retries) {
 
 void keel_task_clear_retry_budget(void) {
     if (active_envelope) {
-        keel_task_envelope_release(active_envelope);
+        release_retry_budget(active_envelope);
     } else if (thread_envelope.retry_budget_ptr.counter) {
         thread_envelope.retry_budget_ptr.address = 0;
-        keel_task_envelope_release(&thread_root()->envelope);
+        release_retry_budget(&thread_root()->envelope);
     }
 }
 
@@ -874,8 +911,10 @@ static bool carrier_park_mode(keel_exec_rec_t* rec, keel_carrier_waker_t waker,
                     if (helped) continue;
                     if (!until || until > now + 1000000) until = now + 1000000;
                 }
-                if (!keel_os_cond_wait(&rec->thread_cond, &rec->gate, until) &&
-                    until == deadline_ns) break;
+                kova_sched_blocking_enter();
+                bool signaled = keel_os_cond_wait(&rec->thread_cond, &rec->gate, until);
+                kova_sched_blocking_leave();
+                if (!signaled && until == deadline_ns) break;
             }
             if (rec->coroutine) kova_sched_blocked(false, rec->waker_id);
         }
