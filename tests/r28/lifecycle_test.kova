@@ -1,0 +1,47 @@
+package tests.r28.lifecycle
+
+import std.task.{AdmissionMgr, AdaptiveConfig, AdmissionMode, AdmissionSample}
+import std.obs.progress.{ProgressProvider}
+
+@test("KOV-2161 fallback preserves the reserve and invalidates stale updates")
+fn bounded_fallback() {
+    let cfg = AdaptiveConfig {
+        mode: AdmissionMode.Adaptive, min_limit: 1, max_limit: 6, initial_limit: 4,
+        target_rtt_us: 10, backoff_num: 1, backoff_den: 2, sample_window: 1,
+    }
+    let Some(move owner) = AdmissionMgr.new_bounded(cfg, 42, 8, 2) else { assert(false); return }
+    let mut mgr = move owner
+    let mut source = ProgressProvider.new(2)
+    let s = source.observe_v1(42, 1, 1, 1, 1, 1)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 50, dropped: true, queue_depth: 1 }), 2)
+    assert(!mgr.apply_progress_snapshot(42, 0, s, 1, 1))
+    mgr.fallback_to_fixed()
+    assert_eq(mgr.snapshot().max_inflight, 4)
+    assert(mgr.with_permit[i64](5, || 1).is_none())
+    assert(!mgr.apply_progress_snapshot(42, 2, s, 1, 1))
+    mgr.restore_adaptive()
+    assert_eq(mgr.snapshot().max_inflight, 2)
+    assert(!mgr.apply_progress_snapshot(42, 1, s, 1, 1))
+    assert(mgr.apply_progress_snapshot(42, 3, s, 1, 1))
+    let key = mgr.authority()
+    assert_eq(key.hard + key.reserve, key.physical)
+}
+
+@test("KOV-2164 shutdown rejects new work and drains each outstanding permit once")
+fn shutdown_drain() {
+    let mut mgr = AdmissionMgr.new_with_adaptive(AdaptiveConfig {
+        mode: AdmissionMode.Fixed, min_limit: 1, max_limit: 2, initial_limit: 2,
+        target_rtt_us: 0, backoff_num: 1, backoff_den: 1, sample_window: 1,
+    })
+    let handle = mgr.handle()
+    let first = handle.try_acquire() catch { assert(false); return }
+    let second = handle.try_acquire() catch { assert(false); return }
+    mgr.close()
+    drop(move mgr)
+    first.complete()
+    assert(handle.try_acquire().is_err())
+    assert_eq(handle.snapshot().inflight, 1)
+    drop(move second)
+    assert_eq(handle.snapshot().inflight, 0)
+    assert_eq(handle.snapshot().progress_seq, 2)
+}
