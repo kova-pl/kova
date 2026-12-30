@@ -17,7 +17,7 @@ QUERIES = {
     "points": "Poll Yield Migrate Cancel unsafe-effects",
     "policy": "dispatch eligibility rejection yield park wake",
     "permits": "initial reserve transfer failed-publication retire stale-settlement release "
-               "duplicate-release wrong-generation target-shrink target-growth blocked-above-target",
+               "duplicate-release-witness duplicate-release wrong-generation target-shrink target-growth blocked-above-target",
     "cleanup": "enqueue finite-step completion rank",
     "fairness": "nonnegative progress-point interference forced-turn",
 }
@@ -83,9 +83,12 @@ class ProofChecks(unittest.TestCase):
         for name, labels in QUERIES.items():
             path, = MODEL.glob(name + "-*.smt2")
             result = run(["z3", path])
-            self.assertEqual(result.splitlines(), [line for tag in labels.split()
-                                                   for line in (tag, "unsat")])
-            proofs[path.name] = dict(classification="proven", unsat=labels.split())
+            checks = [(tag, "sat" if tag.endswith("-witness") else "unsat")
+                      for tag in labels.split()]
+            self.assertEqual(result.splitlines(), [line for pair in checks for line in pair])
+            proofs[path.name] = dict(classification="proven",
+                                     sat=[tag for tag, status in checks if status == "sat"],
+                                     unsat=[tag for tag, status in checks if status == "unsat"])
         self.assertEqual(set(proofs), {p.name for p in MODEL.rglob("*.smt2")})
         self.evidence.update(proofs=proofs, z3_version=run(["z3", "--version"]).strip())
 
