@@ -69,7 +69,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_XTAG_VALUE,
 }
 import stage1.pir.hir_to_cbpir_agg.{
-    H2C_TOK_AMP, H2C_TOK_BANG, H2C_TOK_EQ, H2C_TOK_MINUS, H2C_TOK_STAR, H2C_TOK_TILDE,
+    H2C_TOK_AMP, H2C_TOK_BANG, H2C_TOK_EQ, H2C_TOK_MINUS, H2C_TOK_PLUS_EQ, H2C_TOK_STAR, H2C_TOK_TILDE,
     H2cCtx, PodBuilder, H2C_FN_SL_ENTRY,
     h2c_commit_pod, h2c_bin_opcode, h2c_canonical_fn_name, h2c_find_proj_id,
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
@@ -3133,7 +3133,10 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let op = hir_i64(st.data0)
         let lhs_row = ctx.hir.exprs.index_get(hir_i64(st.data1))
         let lhs_cb_ty = h2c_map_ty(ctx, lhs_row.type_id)
-        let settle = op == H2C_TOK_EQ && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
+        let lhs_is_string = h2c_i64(lhs_cb_ty) >= 0 && h2c_i64(lhs_cb_ty) < ctx.pool.types.len() &&
+            ctx.pool.types.index_get(h2c_i64(lhs_cb_ty)).kind == CBPIR_TY_STRING
+        let string_plus_eq = op == H2C_TOK_PLUS_EQ && lhs_is_string
+        let settle = (op == H2C_TOK_EQ || string_plus_eq) && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
             h2c_has_drop_glue(ctx.hir, ctx.drop_fn_cache, lhs_row.type_id, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
         // A local FIELD chain has a fixed address. Carry that projection
         // directly to both the old-value drop and the SET across the join.
@@ -3190,6 +3193,12 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             stmt_insts.push(pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, rhs_id, 0, 0, st.span))
             return Ok(pb)
         }
+        if string_plus_eq {
+            let old = if place_tag == CBPIR_XTAG_VALUE { place_val } else {
+                pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, place_val, 0, 0, st.span)
+            }
+            rhs_id = pb.emit_val(CBPIR_OP_STR_CONCAT, 0, lhs_cb_ty, old, rhs_id, 0, st.span)
+        }
         // Coroutine frame slots are keyed by symbol and declared type.
         // Snapshot a concrete closure at the erased binding type before SET.
         let erase_callable = place_tag == CBPIR_XTAG_SYM && ctx.hir.pool.is_callable(lhs_row.type_id) &&
@@ -3200,7 +3209,7 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             stmt_insts.push(pb.emit_stmt(CBPIR_OP_LET, 0, ctx.void_tid, tmp.0, rhs_id, lhs_cb_ty, st.span))
             rhs_id = pb.emit_val(CBPIR_OP_VAR, 0, lhs_cb_ty, tmp.0, 0, 0, st.span)
         }
-        if op == H2C_TOK_EQ {
+        if op == H2C_TOK_EQ || string_plus_eq {
             let rearm = DomainVec[u32].with_capacity(2)
             defer rearm.drop()
             if settle {
