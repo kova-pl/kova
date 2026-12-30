@@ -216,8 +216,13 @@ class HerdTests(unittest.TestCase):
                                            "keel_sync_resource_publish(gate, owner, 0)", "pub fn try_recv(",
                                            "keel_sync_resource_lock(owner)", "self.take_node_payload(address)"],
             "runtime/native/rt_stackless_park.c": ["&ctx->canceled, memory_order_acquire",
-                                                   "&ctx->canceled, 1, memory_order_acq_rel",
+                                                   "keel_task_ctx_notify_canceled(ctx)",
                                                    "kova_sl_wait_wake(ctx->sched_task_view, SL_CANCEL_WAKE_STATUS)"],
+            "runtime/native/rt_stackless_pal.c": ["atomic_exchange_explicit(&ctx->canceled, 1u, memory_order_seq_cst)",
+                                                  "atomic_load_explicit(&ctx->cold, memory_order_seq_cst)",
+                                                  "keel_cancel_notify_task(NULL, &cold->task_cancel)",
+                                                  "atomic_compare_exchange_strong_explicit(&ctx->cold, &expected, fresh",
+                                                  "sl_sync_cold_cancel(ctx, cold, memory_order_seq_cst)"],
         }
         for path, anchors in sources.items():
             text = read(ROOT / path)

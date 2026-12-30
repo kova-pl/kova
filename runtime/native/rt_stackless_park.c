@@ -727,7 +727,8 @@ static int32_t sl_waitop_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
     /* Forced destruction must unlink even a cancellation-shielded wait. */
     f->uninterruptible = false;
     sl_waitop_cancel_hook(f);
-    if (owner && owner->cold && f == &owner->cold->single_wait) {
+    keel_task_cold_t* owner_cold = keel_task_ctx_cold_ro(owner);
+    if (owner_cold && f == &owner_cold->single_wait) {
         /* The retained waker references the task. Drain on rearm or task retirement. */
         f->owner = NULL;
     } else {
@@ -2126,9 +2127,7 @@ typedef struct {
 static void sl_scope_child_cancel_cb(void* arg) {
     keel_task_ctx_t* ctx = (keel_task_ctx_t*)arg;
     if (!ctx) return;
-    if (atomic_exchange_explicit(&ctx->canceled, 1, memory_order_acq_rel) == 0) {
-        if (ctx->cold) keel_cancel_notify_task(NULL, &ctx->cold->task_cancel);
-    }
+    keel_task_ctx_notify_canceled(ctx);
     if (ctx->sched_task_view) {
         kova_sl_wait_wake(ctx->sched_task_view, SL_CANCEL_WAKE_STATUS);
         return;

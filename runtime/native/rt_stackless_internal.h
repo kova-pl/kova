@@ -56,6 +56,7 @@ typedef struct keel_task_cold {
     keel_task_causal_slot_t causal;
     keel_cancel_state_t     task_cancel;
     keel_cancel_state_t     shield_cancel;
+    _Atomic uint8_t         task_cancel_notified;
 } keel_task_cold_t;
 
 /* Unified TaskLocalCtx: embedded inside sl_task_platform_t for scheduled tasks,
@@ -72,7 +73,7 @@ struct keel_task_ctx {
     /* Unified context stacks — travel WITH task across carrier migrations. */
     keel_context_frame_t      ctx_frame;          /* +64  shared_write_lock_depth, domain, mem_mgr, cancel_state, deadline_ns */
     keel_context_frame_t*     ctx_frame_ptr;      /* +112 always initialized to &ctx_frame */
-    keel_task_cold_t*         cold;               /* +120 lazily allocated cold state (NULL on hot path) */
+    _Atomic(keel_task_cold_t*) cold;              /* +120 lazily allocated cold state (seq_cst Dekker publish) */
     keel_task_envelope_64b_t  envelope;           /* +128 64B obs trace/span/owner envelope (64B aligned, 0B pad) */
     keel_scope_stacks_t*      scopes;             /* +192 lazily allocated mem/ctx/err/task evidence stacks */
     keel_cleanup_node_t*      cleanup_top;        /* +200 per-task defer/evidence cleanup chain */
@@ -113,8 +114,13 @@ struct keel_task_ctx {
 };
 
 keel_task_cold_t* keel_task_ctx_cold(keel_task_ctx_t* ctx);
+void keel_task_ctx_notify_canceled(keel_task_ctx_t* ctx);
+static inline keel_task_cold_t* keel_task_ctx_cold_ro(const keel_task_ctx_t* ctx) {
+    return ctx ? atomic_load_explicit(&ctx->cold, memory_order_acquire) : NULL;
+}
 static inline keel_isolation_state_t* keel_task_ctx_isolation_ro(const keel_task_ctx_t* ctx) {
-    return (ctx && ctx->cold) ? &ctx->cold->isolation : NULL;
+    keel_task_cold_t* cold = keel_task_ctx_cold_ro(ctx);
+    return cold ? &cold->isolation : NULL;
 }
 static inline keel_isolation_state_t* keel_task_ctx_isolation(keel_task_ctx_t* ctx) {
     keel_task_cold_t* cold = keel_task_ctx_cold(ctx);

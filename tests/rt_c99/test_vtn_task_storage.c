@@ -80,7 +80,7 @@ static int32_t dummy_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
 static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw, void* out) {
     (void)out;
     task_arg_t* a = (task_arg_t*)raw;
-    CHECK(ctx->cold == NULL);
+    CHECK(keel_task_ctx_cold_ro(ctx) == NULL);
     CHECK(ctx->inline_frame_enabled == 1u);
     CHECK(ctx->inline_frame_ptr != NULL);
     CHECK(((uintptr_t)ctx->inline_frame_ptr & (_Alignof(max_align_t) - 1u)) == 0u);
@@ -147,9 +147,9 @@ static keel_coro_frame_hdr_t* inline_probe_init(keel_task_ctx_t* ctx, void* raw,
 
     /* Mode 3: trigger lazy cold allocation (single_wait / task_cancel / shield / isolation)
      * and verify teardown frees it cleanly. */
-    CHECK(ctx->cold == NULL);
+    CHECK(keel_task_ctx_cold_ro(ctx) == NULL);
     sl_waitop_frame_t* sw = keel_task_ctx_single_wait(ctx);
-    CHECK(sw != NULL && ctx->cold != NULL);
+    CHECK(sw != NULL && keel_task_ctx_cold_ro(ctx) != NULL);
     keel_cancel_state_t* tc = keel_task_ctx_task_cancel(ctx);
     keel_cancel_state_t* sc = keel_task_ctx_shield_cancel(ctx);
     keel_isolation_state_t* iso = keel_task_ctx_isolation(ctx);
@@ -376,10 +376,162 @@ static void test_bounded_remote_free_and_reclaim(void) {
            st.task_slab_drain_frees, st.task_slab_overflow_frees);
 }
 
+static void test_cancel_before_cold_alloc(void) {
+    kova_sl_slab_stats_reset();
+    keel_task_ctx_t* ctx = keel_task_ctx_create(64u * 1024u);
+    CHECK(ctx != NULL);
+    keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+    CHECK(keel_task_ctx_cold_ro(ctx) == NULL);
+    CHECK(keel_task_is_canceled() == false);
+
+    /* Cancel BEFORE cold storage is allocated. */
+    keel_task_cancel_current();
+    CHECK(keel_task_is_canceled() == true);
+    CHECK(keel_task_ctx_cold_ro(ctx) == NULL);
+
+    /* Subsequent io_cancel materialization MUST return an already-canceled token. */
+    keel_cancel_state_t* tok = keel_task_io_cancel();
+    CHECK(tok != NULL);
+    CHECK(keel_task_ctx_cold_ro(ctx) != NULL);
+    CHECK(keel_cancel_is_canceled(tok) == true);
+
+    /* Repeated cancel after cold alloc stays idempotent and keeps token canceled. */
+    keel_task_cancel_current();
+    CHECK(keel_cancel_is_canceled(tok) == true);
+
+    keel_sl_swap_ctx(prev);
+    keel_task_ctx_free(ctx);
+    kova_sl_slab_stats_t st;
+    kova_sl_slab_stats_read(&st);
+    CHECK(st.cold_allocs == 1u && st.cold_frees == 1u);
+    printf("PASS cancel_before_cold_alloc\n");
+}
+
+typedef struct {
+    keel_task_ctx_t* ctx;
+    _Atomic int go;
+    _Atomic uint32_t role_done;
+} cold_race_t;
+
+static void* race_canceler_fn(void* raw) {
+    cold_race_t* r = (cold_race_t*)raw;
+    while (!atomic_load_explicit(&r->go, memory_order_acquire)) {}
+    keel_task_ctx_notify_canceled(r->ctx);
+    atomic_fetch_add_explicit(&r->role_done, 1u, memory_order_release);
+    return NULL;
+}
+
+static void* race_cold_init_fn(void* raw) {
+    cold_race_t* r = (cold_race_t*)raw;
+    while (!atomic_load_explicit(&r->go, memory_order_acquire)) {}
+    keel_cancel_state_t* tok = keel_task_ctx_task_cancel(r->ctx);
+    CHECK(tok != NULL);
+    atomic_fetch_add_explicit(&r->role_done, 1u, memory_order_release);
+    return NULL;
+}
+
+static void test_concurrent_cancel_vs_cold_alloc(void) {
+    kova_sl_slab_stats_reset();
+    const uint32_t iters = 2000u;
+    for (uint32_t i = 0; i < iters; ++i) {
+        keel_task_ctx_t* ctx = keel_task_ctx_create(4096u);
+        CHECK(ctx != NULL);
+        cold_race_t r = {.ctx = ctx};
+        pthread_t tc[2], ti[2];
+        CHECK(pthread_create(&tc[0], NULL, race_canceler_fn, &r) == 0);
+        CHECK(pthread_create(&tc[1], NULL, race_canceler_fn, &r) == 0);
+        CHECK(pthread_create(&ti[0], NULL, race_cold_init_fn, &r) == 0);
+        CHECK(pthread_create(&ti[1], NULL, race_cold_init_fn, &r) == 0);
+        atomic_store_explicit(&r.go, 1, memory_order_release);
+        CHECK(pthread_join(tc[0], NULL) == 0);
+        CHECK(pthread_join(tc[1], NULL) == 0);
+        CHECK(pthread_join(ti[0], NULL) == 0);
+        CHECK(pthread_join(ti[1], NULL) == 0);
+        CHECK(atomic_load(&r.role_done) == 4u);
+        keel_cancel_state_t* tok = keel_task_ctx_task_cancel(ctx);
+        CHECK(tok != NULL && keel_cancel_is_canceled(tok));
+        keel_task_ctx_free(ctx);
+    }
+    kova_sl_slab_stats_t st;
+    kova_sl_slab_stats_read(&st);
+    CHECK(st.cold_allocs == iters && st.cold_frees == iters);
+    printf("PASS concurrent_cancel_vs_cold_alloc (iters=%u allocs=%" PRIu64 " frees=%" PRIu64 ")\n",
+           iters, st.cold_allocs, st.cold_frees);
+}
+
+typedef struct {
+    keel_mpmc_chan_t* ch;
+    int64_t val;
+    int32_t status;
+} attach_wait_arg_t;
+
+static _Atomic int g_attach_armed;
+static _Atomic int g_attach_dropped;
+
+static int32_t attach_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t attach_parent_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    atomic_store_explicit(&g_attach_dropped, 1, memory_order_release);
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* attach_wait_init(keel_task_ctx_t* ctx, void* raw, void* out) {
+    (void)out;
+    attach_wait_arg_t* a = (attach_wait_arg_t*)raw;
+    uint32_t flags = 0;
+    keel_coro_frame_hdr_t* parent = keel_task_frame_alloc(ctx, sizeof(*parent), &flags);
+    CHECK(parent != NULL);
+    keel_coro_frame_link(ctx, parent, attach_parent_resume, attach_parent_destroy,
+                         "attach_parent", (uint32_t)sizeof(*parent), flags);
+    keel_coro_frame_hdr_t* w =
+        keel_sl_mpmc_chan_recv_wait_init(ctx, a->ch, &a->val, NULL, 0, &a->status);
+    CHECK(w != NULL);
+    atomic_store_explicit(&g_attach_armed, 1, memory_order_release);
+    return w;
+}
+
+extern keel_sl_sched_t* kova_sl_attach(keel_ws_sched_t* pool, size_t max_tasks);
+
+static void test_attached_pool_destroy_vs_task_recycle(void) {
+    const uint32_t iters = 200u;
+    for (uint32_t i = 0; i < iters; ++i) {
+        atomic_store_explicit(&g_attach_armed, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_attach_dropped, 0, memory_order_relaxed);
+        keel_ws_sched_t* pool = keel_ws_sched_create(2, 8);
+        CHECK(pool != NULL);
+        keel_sl_sched_t* sl = kova_sl_attach(pool, 8);
+        CHECK(sl != NULL);
+        keel_mpmc_chan_t* ch = keel_mpmc_chan_create(0);
+        CHECK(ch != NULL);
+        attach_wait_arg_t arg = {.ch = ch};
+        CHECK(keel_sl_sched_spawn_frame(sl, attach_wait_init, &arg, NULL) == 0);
+        while (!atomic_load_explicit(&g_attach_armed, memory_order_acquire)) {
+            sched_yield();
+        }
+        /* Destroy attached scheduler while pool workers are still running. */
+        keel_sl_sched_destroy(sl);
+        CHECK(atomic_load_explicit(&g_attach_dropped, memory_order_acquire) == 1);
+        keel_ws_sched_destroy(pool);
+        keel_mpmc_chan_destroy(ch);
+    }
+    CHECK(keel_sl_global_stats().active == 0);
+    printf("PASS attached_pool_destroy_vs_task_recycle (iters=%u)\n", iters);
+}
+
 int main(void) {
     test_inline_spill_and_cold_split();
     test_direct_task_alloc_and_remote_free();
     test_bounded_remote_free_and_reclaim();
+    test_cancel_before_cold_alloc();
+    test_concurrent_cancel_vs_cold_alloc();
+    test_attached_pool_destroy_vs_task_recycle();
     test_200k_churn_slab_reuse();
     printf("ALL test_vtn_task_storage PASS\n");
     return 0;
