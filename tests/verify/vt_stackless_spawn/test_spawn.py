@@ -112,6 +112,41 @@ class StacklessSpawn(unittest.TestCase):
         self.assertRegex(llvm, r'call i64 @"kova_fn_(?:\$local\$\d+__)?\$closure_fn_\d+"\(ptr .*i64 3\)')
         self.assertRegex(llvm, r'call ptr %\d+\(ptr %\d+, ptr %"\$ctx\.1", i64 .*ptr ')
 
+    def test_zero_suspend_callee_elision(self):
+        source = HERE / "elision/main.kova"
+        llvm, data = self.ir(source)
+
+        def body(name):
+            match = re.search(rf'^define [^\n]*__{re.escape(name)}"?\(.*?^}}', llvm, re.M | re.S)
+            self.assertIsNotNone(match, name)
+            return match.group()
+
+        for name in ("known_cb", "known_cb2", "no_suspend_leaf"):
+            with self.subTest(name=name):
+                self.assertNotIn(f"{name}$sl_init", llvm)
+                self.assertNotIn(f"{name}$sl_resume", llvm)
+                self.assertNotIn(f"{name}$sl_destroy", llvm)
+                self.assertNotIn(f"{name}$sl_init".encode(), data)
+                symbol = body(name)
+                self.assertNotIn("keel_task_frame_alloc", symbol)
+                self.assertNotIn("keel_sl_block_on_frame", symbol)
+
+        resume = body("coro$sl_resume")
+        self.assertRegex(resume, r'call i64 @kova_fn_[A-Za-z0-9_]*__known_cb\(i64 ')
+        self.assertRegex(resume, r'call i64 @kova_fn_[A-Za-z0-9_]*__known_cb2\(i64 ')
+        self.assertRegex(resume, r'call i64 @kova_fn_[A-Za-z0-9_]*__no_suspend_leaf\(i64 ')
+        self.assertNotIn("known_cb$sl_init", resume)
+        self.assertNotIn("known_cb2$sl_init", resume)
+
+        # Genuinely suspending and unknown/indirect callees keep the stackless path.
+        self.assertRegex(resume, r'__store\$sl_init(?:_in_place)?"')
+        self.assertIn('__store$sl_resume"', llvm)
+        self.assertIn('__susp_fn$sl_init', llvm)
+        self.assertIn('__susp_fn$sl_resume"', llvm)
+
+        log = self.kova("run", source)
+        self.assertIn("elision ok", log)
+
     def test_retired_mode(self):
         source = HERE / "callbacks/main.kova"
         flag = self.kova("build", source, "--coro-mode=stackful", reject=True)

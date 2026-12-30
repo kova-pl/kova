@@ -12,13 +12,16 @@ import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN,
     CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR,
-    CBPIR_IF_AUX_A,
+    CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_IF_INVOKE_STACKLESS,
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
-    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_DYN_CALL, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_INVOKE,
     CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SIZEOF, CBPIR_OP_STORE,
+    CBPIR_OP_SELECT_WAIT, CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV,
+    CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
     CBPIR_OP_UNREACHABLE,
-    CbpirField, CbpirFuncDecl, CbpirInternPool, CbpirPod, cbpir_decode_to_pool,
+    CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, cbpir_decode_to_pool,
 }
 import stage1.pir.coro_certificate.{EmittedPods, certify_batch, check_emission, check_storage}
 import stage1.verify.proof_api.{CoroCertificateV1}
@@ -31,7 +34,7 @@ import stage1.pir.pir_coro_frame.{
     CoroAbiTypes, CoroSplitAbiFacts, PirCoroPlan, CoroRtFns, KOVA_CORO_HDR_EMBEDDED, KOVA_CORO_HDR_HAS_DEFER, KOVA_CORO_HDR_PINNED,
     RawPodBuilder, cf_i64, cf_u32, coro_build_plan_with_abi, coro_collect_split_abi_facts,
     coro_declare_extern, coro_declare_rt_fns, coro_inst_is_suspend_point_with_abi, coro_intern_abi_types,
-    coro_intern_ptr_mut, coro_is_void_ty,
+    coro_intern_ptr_mut, coro_is_void_ty, coro_runtime_sl_init_name,
 }
 import stage1.pir.cleanup_coro_verify.{verify_frame_layout}
 import stage1.pir.pir_coro_destroy.{coro_emit_sl_destroy}
@@ -87,6 +90,43 @@ fn emit_sl_vinit_forwarder(pool: CbpirInternPool, abi: CoroAbiTypes,
     }
     let res = b.call_fn(pool, sl_init_fn, cargs, abi.t_ptr_void, false)?
     b.ret(res, abi.t_void)
+    let _ = b.finalize(pool, vinit_fn, vfd.pod_index)?
+    return Ok(void)
+}
+
+// HIR may pre-emit a `$sl_vinit` for a closure or callback that the refined
+// fixed point proves zero-suspend. Complete it synchronously through the
+// ordinary entry: write `*out` and return a null frame (no frame allocation).
+fn emit_sl_vinit_sync(pool: CbpirInternPool, abi: CoroAbiTypes,
+                      vinit_fn: u32, orig_fn: u32) -> Result[void, String] {
+    let vfd = pool.funcs.index_get(cf_i64(vinit_fn))
+    let orig = pool.funcs.index_get(cf_i64(orig_fn))
+    let plen = cf_i64(vfd.params_len)
+    let orig_plen = cf_i64(orig.params_len)
+    if plen < 3 { return Ok(void) }
+    let has_p0 = plen == orig_plen + 2
+    let mut b = RawPodBuilder.create(); defer b.destroy()
+    if orig.pod_index != CBPIR_NONE {
+        let orig_pod = pool.pods.index_get(cf_i64(orig.pod_index))
+        b.set_source_spans(orig_pod)
+    }
+    let cargs = DomainVec[u32].with_capacity(orig_plen)
+    defer cargs.drop()
+    for pi in 0..orig_plen {
+        let ptid = pool.fields.index_get(cf_i64(orig.params_start) + pi).type_id
+        let vidx = if has_p0 { if pi == 0 { 0 } else { pi + 1 } } else { pi + 2 }
+        cargs.push(b.emit(CBPIR_OP_PARAM, 0, ptid, cf_u32(vidx), 0, 0))
+    }
+    let ret_void = coro_is_void_ty(pool, orig.ret_type)
+    let res = b.call_fn(pool, orig_fn, cargs, orig.ret_type, ret_void)?
+    if !ret_void {
+        let out_tid = pool.fields.index_get(cf_i64(vfd.params_start) + plen - 1).type_id
+        let out_ptr = b.emit(CBPIR_OP_PARAM, 0, out_tid, cf_u32(plen - 1), 0, 0)
+        let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, out_ptr, res, 0)
+    }
+    let zero = b.c_scalar(pool, 0, abi.t_u64)?
+    let null_frame = b.emit(CBPIR_OP_CAST, 0, abi.t_ptr_void, zero, 0, 0)
+    b.ret(null_frame, abi.t_void)
     let _ = b.finalize(pool, vinit_fn, vfd.pod_index)?
     return Ok(void)
 }
@@ -352,22 +392,77 @@ fn emit_sync_wrapper(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     return Ok(void)
 }
 
-fn compute_may_suspend_fixed_point(pool: CbpirInternPool, orig_fn_count: i64, abi_facts: CoroSplitAbiFacts) -> DomainVec[bool] {
+fn coro_fn_has_defined_body(fd: CbpirFuncDecl) -> bool {
+    return fd.pod_index != CBPIR_NONE &&
+        (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0
+}
+
+// C runtime suspend hooks are lowered directly to keel_sl_*_init entries.
+// They are suspend points for callers, but have no $sl_init coroutine wrapper.
+fn coro_fn_is_runtime_suspend_hook(pool: CbpirInternPool, fd: CbpirFuncDecl) -> bool {
+    if coro_fn_has_defined_body(fd) { return false }
+    return coro_runtime_sl_init_name(pool.sym_str(fd.name_sym)) != "" ||
+        coro_runtime_sl_init_name(pool.sym_str(fd.link_sym)) != ""
+}
+
+// Instructions that directly prove their containing function may suspend.
+// Direct callees are handled by the call-graph fixed point below.
+fn coro_inst_forces_suspend(pool: CbpirInternPool, ins: CbpirInst,
+                            abi_facts: CoroSplitAbiFacts) -> bool {
+    let op = ins.opcode
+    if op == CBPIR_OP_SUSPEND_YIELD || op == CBPIR_OP_SUSPEND_SLEEP ||
+       op == CBPIR_OP_SUSPEND_RECV || op == CBPIR_OP_SUSPEND_SEND ||
+       op == CBPIR_OP_SUSPEND_CHUNK || op == CBPIR_OP_SELECT_WAIT {
+        return true
+    }
+    if op == CBPIR_OP_DYN_CALL {
+        return (ins.flags & CBPIR_IF_DYN_SYNC) == 0 && abi_facts.uses_suspend_dyn_abi
+    }
+    if op == CBPIR_OP_INVOKE {
+        return (ins.flags & CBPIR_IF_INVOKE_STACKLESS) != 0 ||
+            ((ins.flags & CBPIR_IF_DYN_SYNC) == 0 && abi_facts.uses_suspend_closure_abi)
+    }
+    if (op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED) &&
+       (ins.flags & CBPIR_IF_AUX_A) != 0 {
+        return coro_runtime_sl_init_name(pool.sym_str(ins.op2)) != ""
+    }
+    return false
+}
+
+// Least fixed point over locally defined bodies. A conservative
+// CBPIR_FN_MAY_SUSPEND bit is not evidence: it is cleared on defined functions
+// only when the body contains no direct suspend point and all reachable direct
+// callees are likewise proven zero-suspend. Imported/extern declarations and
+// unknown/indirect calls remain conservative.
+fn compute_may_suspend_fixed_point(pool: CbpirInternPool, orig_fn_count: i64,
+                                   abi_facts: CoroSplitAbiFacts) -> DomainVec[bool] {
     let mut may_susp = DomainVec[bool].with_capacity(orig_fn_count + 1)
     for fi in 0..orig_fn_count {
         let fd = pool.funcs.index_get(fi)
-        may_susp.push((fd.flags & CBPIR_FN_NO_SUSPEND) == 0 && (fd.flags & CBPIR_FN_MAY_SUSPEND) != 0)
-    }
-    for fi in 0..orig_fn_count {
-        if may_susp.index_get(fi) { continue }
-        let fd = pool.funcs.index_get(fi)
-        if (fd.flags & CBPIR_FN_NO_SUSPEND) != 0 || fd.pod_index == CBPIR_NONE { continue }
-        let pod = pool.pods.index_get(cf_i64(fd.pod_index))
-        for ii in 0..cf_i64(pod.insts_len) {
-            if coro_inst_is_suspend_point_with_abi(pool, pool.insts.index_get(cf_i64(pod.insts_start) + ii), may_susp, abi_facts) {
-                may_susp.index_set(fi, true); break
+        let runtime_susp = coro_fn_is_runtime_suspend_hook(pool, fd)
+        if runtime_susp {
+            may_susp.push(true)
+            continue
+        }
+        let no_susp = (fd.flags & CBPIR_FN_NO_SUSPEND) != 0 ||
+            (fd.effect_mask & HIR_EFF_NO_SUSPEND) != 0
+        if no_susp {
+            may_susp.push(false)
+            continue
+        }
+        if !coro_fn_has_defined_body(fd) {
+            may_susp.push(runtime_susp || (fd.flags & CBPIR_FN_MAY_SUSPEND) != 0)
+            continue
+        }
+        let mut susp = false
+        if !susp {
+            let pod = pool.pods.index_get(cf_i64(fd.pod_index))
+            for ii in 0..cf_i64(pod.insts_len) {
+                let ins = pool.insts.index_get(cf_i64(pod.insts_start) + ii)
+                if coro_inst_forces_suspend(pool, ins, abi_facts) { susp = true; break }
             }
         }
+        may_susp.push(susp)
     }
     let mut changed = true
     while changed {
@@ -375,14 +470,27 @@ fn compute_may_suspend_fixed_point(pool: CbpirInternPool, orig_fn_count: i64, ab
         for fi in 0..orig_fn_count {
             if may_susp.index_get(fi) { continue }
             let fd = pool.funcs.index_get(fi)
-            if (fd.flags & CBPIR_FN_NO_SUSPEND) != 0 || fd.pod_index == CBPIR_NONE { continue }
+            if (fd.flags & CBPIR_FN_NO_SUSPEND) != 0 ||
+               (fd.effect_mask & HIR_EFF_NO_SUSPEND) != 0 { continue }
+            if !coro_fn_has_defined_body(fd) { continue }
             let pod = pool.pods.index_get(cf_i64(fd.pod_index))
             for ii in 0..cf_i64(pod.insts_len) {
                 let ins = pool.insts.index_get(cf_i64(pod.insts_start) + ii)
-                if (ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED) &&
-                   (ins.flags & CBPIR_IF_AUX_A) == 0 && ins.op2 != CBPIR_NONE {
-                    let cid = cf_i64(ins.op2)
-                    if cid >= 0 && cid < orig_fn_count && may_susp.index_get(cid) {
+                if ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED { continue }
+                if (ins.flags & CBPIR_IF_AUX_A) != 0 { continue }
+                let cid = cf_i64(ins.op2)
+                if cid >= 0 && cid < orig_fn_count {
+                    if may_susp.index_get(cid) {
+                        may_susp.index_set(fi, true); changed = true; break
+                    }
+                } else if cid >= orig_fn_count && cid < pool.funcs.len() {
+                    let cf = pool.funcs.index_get(cid)
+                    if coro_fn_is_runtime_suspend_hook(pool, cf) {
+                        may_susp.index_set(fi, true); changed = true; break
+                    }
+                    if (cf.flags & CBPIR_FN_NO_SUSPEND) != 0 ||
+                       (cf.effect_mask & HIR_EFF_NO_SUSPEND) != 0 { continue }
+                    if (cf.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
                         may_susp.index_set(fi, true); changed = true; break
                     }
                 }
@@ -390,6 +498,21 @@ fn compute_may_suspend_fixed_point(pool: CbpirInternPool, orig_fn_count: i64, ab
         }
     }
     return may_susp
+}
+
+// Defined functions that are not split must not keep a stale conservative
+// MAY_SUSPEND bit: the backend treats that bit as a coroutine ABI request.
+// Preserve HAS_DEFER so their synchronous cleanup path stays intact.
+fn clear_unsplit_may_suspend(pool: CbpirInternPool, orig_fn_count: i64, may_susp: DomainVec[bool]) {
+    let mut funcs_mut = pool.funcs
+    for fi in 0..orig_fn_count {
+        let mut fd = funcs_mut.index_get(fi)
+        if !coro_fn_has_defined_body(fd) { continue }
+        if (fd.flags & CBPIR_FN_MAY_SUSPEND) == 0 { continue }
+        if may_susp.index_get(fi) { continue }
+        fd.flags = fd.flags & ~CBPIR_FN_MAY_SUSPEND
+        funcs_mut.index_set(fi, fd)
+    }
 }
 
 pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32, String] {
@@ -485,6 +608,7 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32,
     let abi_facts = coro_collect_split_abi_facts(pool)
     let orig_fn_count = pool.funcs.len()
     let may_susp = compute_may_suspend_fixed_point(pool, orig_fn_count, abi_facts); defer may_susp.drop()
+    clear_unsplit_may_suspend(pool, orig_fn_count, may_susp)
 
     let mut defined_coro_count: i64 = 0
     for fi in 0..orig_fn_count {
@@ -519,16 +643,16 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32,
     }
 
     for fi in 0..orig_fn_count {
-        if !may_susp.index_get(fi) {
-            sl_init_map.push(CBPIR_NONE); sl_vinit_map.push(CBPIR_NONE); sl_cinit_map.push(CBPIR_NONE)
-            sl_resume_map.push(CBPIR_NONE); sl_destroy_map.push(CBPIR_NONE)
-            continue
-        }
         let fd = pool.funcs.index_get(fi)
         let orig_name = pool.sym_str(fd.name_sym)
         // Vtable thunks use the qualified link name to distinguish same-named methods.
         let vinit_name = if fd.link_sym == CBPIR_NONE { orig_name } else { pool.sym_str(fd.link_sym) }
         let vinit_existing = existing_decls.get(vinit_name + "$sl_vinit") ?? { CBPIR_NONE }
+        if !may_susp.index_get(fi) || coro_fn_is_runtime_suspend_hook(pool, fd) {
+            sl_init_map.push(CBPIR_NONE); sl_vinit_map.push(vinit_existing); sl_cinit_map.push(CBPIR_NONE)
+            sl_resume_map.push(CBPIR_NONE); sl_destroy_map.push(CBPIR_NONE)
+            continue
+        }
         let cinit_existing = existing_decls.get(orig_name + "$sl_init") ?? { CBPIR_NONE }
         sl_vinit_map.push(vinit_existing)
         sl_cinit_map.push(cinit_existing)
@@ -586,6 +710,14 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32,
                 vfd.flags = (vfd.flags & ~CBPIR_FN_IMPORTED) | CBPIR_FN_WEAK_ODR
                 fmut.index_set(cf_i64(vinit_fn), vfd)
                 emit_sl_vinit_forwarder(pool, abi, vinit_fn, sl_init_fn)?
+            } else if vinit_fn != CBPIR_NONE && coro_fn_has_defined_body(pool.funcs.index_get(fi)) {
+                let mut fmut = pool.funcs
+                let mut vfd = fmut.index_get(cf_i64(vinit_fn))
+                vfd.flags = (vfd.flags & ~(CBPIR_FN_IMPORTED | CBPIR_FN_MAY_SUSPEND)) |
+                    CBPIR_FN_WEAK_ODR | CBPIR_FN_NO_SUSPEND
+                vfd.effect_mask = vfd.effect_mask | HIR_EFF_NO_SUSPEND
+                fmut.index_set(cf_i64(vinit_fn), vfd)
+                emit_sl_vinit_sync(pool, abi, vinit_fn, cf_u32(fi))?
             }
             continue
         }
