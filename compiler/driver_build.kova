@@ -12,99 +12,14 @@ import std.fmt.{fmt_i64}
 import kova_hir_model
 import kova_hir_pool
 import kova_query_graph
-import stage1.pir.cbpir_emit.{pco_site}
-import stage1.pir.pco_plan.{PcoContext, PcoEvidence}
 import stage1.verify.proof_api
-import stage1.verify.hir_to_smt.{hir_build_fn_vcs}
-import stage1.verify.z3_runner.{z3_run_smt2, VERIFY_STATUS_PROVED, VERIFY_STATUS_FAILED}
 import stage1.storage.vec.{DomainVec}
-import std.collections.{Vec}
-
-fn build_obligations(hir: TypedHir, ctx: PcoContext, fid: u32, eid: u32,
-                     ids: DomainVec[u32], depth: i64) -> bool {
-    if depth > 64 || hir_i64(eid) >= hir.exprs.len() { return false }
-    let e = hir.exprs.index_get(hir_i64(eid))
-    if e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_INT { return true }
-    if !pco_site(hir, ctx, fid, eid, false).is_some() { return false }
-    if e.kind == HIR_EXPR_INDEX {
-        if !build_obligations(hir, ctx, fid, e.data0, ids, depth + 1) { return false }
-    } else if e.kind != HIR_EXPR_BINARY && e.kind != HIR_EXPR_UNARY { return false }
-    if !build_obligations(hir, ctx, fid, e.data1, ids, depth + 1) { return false }
-    if e.kind == HIR_EXPR_BINARY && !build_obligations(hir, ctx, fid, e.data2, ids, depth + 1) { return false }
-    ids.push(eid)
-    return true
-}
-
-fn build_prove_body(hir: TypedHir, ctx: PcoContext, body: HirBody, solver: String,
-                    rows: DomainVec[PcoEvidence]) {
-    let fid = body.fn_id
-    let f = hir.funcs.index_get(hir_i64(fid))
-    if f.is_generic || f.is_imported || body.may_suspend || body.has_defer || body.has_errdefer { return }
-    // No entry assumptions, including struct invariants or debug-only guards.
-    for c in hir.contracts {
-        if c.owner_id == fid || c.kind == HIR_CONTRACT_INVARIANT { return }
-    }
-    let block = hir.blocks.index_get(hir_i64(body.root_block))
-    let mut eid = block.tail_expr
-    if block.stmt_len == 1 && eid == HIR_NONE {
-        let sid = hir.extra_u32.index_get(hir_i64(block.stmt_start))
-        let s = hir.stmts.index_get(hir_i64(sid))
-        if s.kind != HIR_STMT_RETURN { return }
-        eid = s.data0
-    } else if block.stmt_len != 0 { return }
-    let ids = DomainVec[u32].new()
-    defer ids.drop()
-    if !build_obligations(hir, ctx, fid, eid, ids, 0) || ids.len() == 0 { return }
-    let bundle = hir_build_fn_vcs(hir, hir.contracts, fid, hir.module.pkg_name, 0)
-    defer bundle.destroy()
-    if bundle.proof_mode != "exact" || bundle.unsupported_reason != "" || bundle.uses_builtin_assume ||
-        bundle.trusted_premises.len() != 0 || bundle.used_axioms.len() != 0 || bundle.debug_guards.len() != 0 { return }
-    let pending = DomainVec[PcoEvidence].new()
-    defer pending.drop()
-    let mut n: i64 = 0
-    for goal in bundle.goals {
-        if goal.proof_mode != "exact" || goal.used_axioms.len() > 0 { return }
-        if goal.kind == "premise_consistency" {
-            let entry = z3_run_smt2(solver, goal.smt2, false, goal.params, 1000)
-            defer entry.destroy()
-            if entry.status != VERIFY_STATUS_FAILED || entry.raw_verdict != "sat" { return }
-            continue
-        }
-        if goal.kind != "safety" || n >= ids.len() { return }
-        let id = ids.index_get(n)
-        n += 1
-        let site = pco_site(hir, ctx, fid, id, false) ?? { return }
-        if ctx.pointer_bytes != 8 && site.fact_kind == Some(FactKind.NoOverflow) { return }
-        let expected = if site.operation_kind == "index" { "index_bounds" } else { "overflow_" + site.operation_kind }
-        if goal.goal_name != expected || goal.semantic_smt == "" { return }
-        let result = z3_run_smt2(solver, goal.smt2, false, goal.params, 1000)
-        defer result.destroy()
-        if result.status != VERIFY_STATUS_PROVED { continue }
-        let vc = VcDescriptorV1.new(site.operation_id, site, expected, goal.semantic_smt,
-            Vec[String].new(), Vec[String].new(), "hir_to_smt/v1", "z3/exact", 1000)
-        let fact = VerifiedFactV1.from_vc(vc, true) ?? { return }
-        let outcome = ProofOutcomeV1 { vc_key: vc.vc_key, verdict: Verdict.Proved,
-            proof_kind: ProofKind.Exact, coverage: Coverage.Complete, trust_mode: TrustMode.ModeA,
-            solver_id: solver, elapsed_ms: result.elapsed_ms, witness_summary: "", dep_digest: ctx.dependency_digest }
-        pending.push(PcoEvidence { function_id: fid, hir_site_id: id, fact: fact,
-            outcome: outcome, premises_consistent: true })
-    }
-    if n == ids.len() { rows.extend(pending) }
-}
 
 pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64, String] {
-    // Refresh before minting keys. A previous HIR can have identical arena
-    // indices after an edit that changes the actual VC.
-    if !db.query_pkg_hir(pid) { return Ok(0) }
-    let he = db.pkg_hirs.index_get(hir_i64(pid))
-    if !he.has_hir || he.error_count != 0 { return Ok(0) }
-    let ctx = db.query_proof_context(pid)
-    let rows = DomainVec[PcoEvidence].new()
-    defer rows.drop()
-    for body in he.hir.bodies { build_prove_body(he.hir, ctx, body, solver, rows) }
-    if !db.publish_proof_facts(pid, rows) { return Ok(0) }
+    let count = db.publish_verified_proof_bundle(pid, solver)
+    if count == 0 { return Ok(0) }
     let _ = db.query_pkg_artifact(pid)?
-    return Ok(rows.len())
+    return Ok(count)
 }
 
 // Independently lower the current HIR with only live, eligible facts. This

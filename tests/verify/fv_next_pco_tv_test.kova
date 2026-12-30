@@ -182,8 +182,9 @@ fn target_resolution() {
     }
 }
 
-@test("contract changes invalidate proof queries and optimized artifacts across an export cutoff")
+@test("contract changes invalidate verifier-owned proof queries")
 fn proof_queries() {
+    let solver = z3_resolve_solver("") ?? { assert_msg(false, "live proof test needs z3"); return }
     let db = QueryDb.new()
     defer db.destroy()
     let other = QueryDb.new()
@@ -192,22 +193,12 @@ fn proof_queries() {
     defer deps.drop()
     let leaf = register(db, "leaf.kova", "leaf", "package leaf\n@requires(x > 1) pub fn f(x: i64) -> i64 { return x }", deps)
     deps.push(leaf)
-    let src = "package sample\npub fn read(a: []i64, i: i64) -> i64 { return a[i] }"
+    let src = "package sample\npub fn safe(x: i64) -> i64 { return x - x }"
     let pid = register(db, "sample.kova", "sample", src, deps)
     db.rebuild_reverse_deps()
     let baseline = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
-    let hir = db.pkg_hirs.index_get(hir_i64(pid)).hir
-    let ctx = db.query_proof_context(pid)
-    let rows = DomainVec[PcoEvidence].new()
-    defer rows.drop()
-    let fid = hir.bodies.index_get(0).fn_id
-    for i in 0..hir.exprs.len() {
-        if hir.exprs.index_get(i).kind != HIR_EXPR_INDEX { continue }
-        let site = pco_site(hir, ctx, fid, hir_u32(i), false) ?? { assert(false); return }
-        let row = proved(site, fid, hir_u32(i), ctx.dependency_digest) ?? { assert(false); return }
-        rows.push(row)
-    }
-    assert(db.publish_proof_facts(pid, rows))
+    let count = build_prove_package(db, pid, solver) catch err { assert_msg(false, err); return }
+    assert_eq(count, 1)
     assert(!other.query_pco_plan(pid).is_some())
     let optimized = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
     assert(optimized != baseline)
@@ -217,7 +208,8 @@ fn proof_queries() {
     assert(db.current_dep_digest(plan).is_some())
     db.clear_proof_facts(pid)
     assert(!db.pkg_artifacts.index_get(hir_i64(pid)).has_artifact)
-    assert(db.publish_proof_facts(pid, rows))
+    let republished = build_prove_package(db, pid, solver) catch err { assert_msg(false, err); return }
+    assert_eq(republished, 1)
     let mut mismatch = DagExecOptions.parallel(2)
     mismatch.emit_contracts = false
     if let Ok(_) = execute_dag_incremental(db, mismatch) { assert(false) }
@@ -233,8 +225,6 @@ fn proof_queries() {
     assert(db.update_file_text(0, "package leaf\n@requires(x > 1) pub fn f(x: i64) -> i64 { return x }", 2, -1))
     let restored = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
     assert_eq(restored, optimized)
-    assert(db.update_file_text(1, replace_all(src, "a[i]", "a[i + 1]"), 3, -1))
-    assert(!db.publish_proof_facts(pid, rows))
 }
 
 @test("native verifier proves only unconditional arithmetic on the exact HIR")
@@ -408,62 +398,39 @@ fn llvm_mutants() {
     if let Ok(_) = tv_validate_llvm(db, pid, stale, opts, ir) { assert(false) }
 }
 
-@test("typed Option and compound operations consume only their own evidence")
-fn structured_elisions() {
+@test("caller-constructed proof rows cannot authorize elisions")
+fn forged_evidence() {
     let db = QueryDb.new()
     defer db.destroy()
     let deps = DomainVec[u32].new()
     defer deps.drop()
-    let src = "package sample\npub fn payload(o: Option[i64]) -> i64 { return o ?? { 0 } }\n" +
-        "pub fn update(x: i64) -> i64 { let mut v = x; v += 0; return v }"
-    let pid = register(db, "sample.kova", "sample", src, deps)
+    let src = "package sample\npub fn unsafe_add(x: i64) -> i64 { return x + 1 }"
+    let pid = register(db, "forged.kova", "sample", src, deps)
     let baseline = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
     let hir = db.pkg_hirs.index_get(hir_i64(pid)).hir
     let ctx = db.query_proof_context(pid)
     let rows = DomainVec[PcoEvidence].new()
     defer rows.drop()
+    let fid = hir.bodies.index_get(0).fn_id
     for i in 0..hir.exprs.len() {
-        if hir.exprs.index_get(i).kind != HIR_EXPR_ORELSE { continue }
-        let fid = hir.bodies.index_get(0).fn_id
-        let site = pco_site(hir, ctx, fid, hir_u32(i), false) ?? { assert(false); return }
-        assert_eq(site.operation_kind, "option.some")
+        let site = pco_site(hir, ctx, fid, hir_u32(i), false) ?? { continue }
         let proof = proved(site, fid, hir_u32(i), ctx.dependency_digest) ?? { assert(false); return }
         rows.push(proof)
     }
-    for i in 0..hir.stmts.len() {
-        if hir.stmts.index_get(i).kind != HIR_STMT_ASSIGN { continue }
-        let fid = hir.bodies.index_get(1).fn_id
-        let site = pco_site(hir, ctx, fid, hir_u32(i), true) ?? { assert(false); return }
-        assert_eq(site.operation_kind, "update.add")
-        let proof = proved(site, fid, hir_u32(i), ctx.dependency_digest) ?? { assert(false); return }
-        rows.push(proof)
-    }
-    assert_eq(rows.len(), 2)
-    assert(db.publish_proof_facts(pid, rows))
-    let optimized = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
-    assert(optimized != baseline)
+    assert_eq(rows.len(), 1)
+    assert(!db.publish_proof_facts(pid, rows))
+    assert(!db.query_pco_plan(pid).is_some())
+    let after = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert_eq(after, baseline)
     let blob = db.pkg_artifacts.index_get(hir_i64(pid)).cbpir_bytes
     let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
     defer pool.destroy()
-    let mut update = false
-    let mut payload = false
+    let mut checked: i64 = 0
     for ins in pool.insts {
-        assert(ins.opcode != CBPIR_OP_ORELSE)
-        if ins.opcode == CBPIR_OP_UPDATE { update = (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0 }
-        if ins.opcode == CBPIR_OP_EXTRACT { payload = (ins.flags & CBPIR_IF_VERIFIED) != 0 && ins.op1 == 1 }
+        if ins.opcode == CBPIR_OP_ADD {
+            assert_eq(ins.flags & CBPIR_FLAG_NO_OVERFLOW, 0)
+            checked += 1
+        }
     }
-    assert(update && payload)
-    let opts = LilLowerOptions { target: LilTarget { kind: 1, triple: db.config().target.triple, data_layout: "" },
-        entry: false, line_tables: false, optimized: false, split_dwarf_name: "" }
-    let result = lil_lower_pir_blob_to_ll(blob, opts)
-    assert_msg(result.diagnostic == "", result.diagnostic)
-    assert(!contains(result.ll, "prop.no.") && contains(result.ll, "add nsw"))
-    let receipt = tv_validate_llvm(db, pid, blob, opts, result.ll) catch err { assert_msg(false, err); return }
-    assert_eq(receipt.consumed_fact_count, 2)
-    assert_eq(receipt.checked_ops, 1)
-    assert(!receipt.passed && receipt.uncovered_ops > 0)
-    rows.push(rows.index_get(0))
-    assert(!db.publish_proof_facts(pid, rows))
-    let restored = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
-    assert_eq(restored, baseline)
+    assert_eq(checked, 1)
 }
