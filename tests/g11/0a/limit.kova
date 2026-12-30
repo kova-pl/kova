@@ -1,0 +1,93 @@
+package tests.g11.limit
+
+import std.task.{TaskMgr, TaskScope, LimitMgr, TaskManager, SpawnErr}
+import std.sync.{Channel}
+import std.time.{Deadline}
+
+fn reject_body() -> Result[send once fn() -> void, SpawnErr] {
+    return Err(SpawnErr.Other)
+}
+
+fn fail_before_publish(lim: LimitMgr) -> Result[void, SpawnErr] {
+    let p = lim.try_spawn_permit[i64]()?
+    p.spawn_with_permit(reject_body()?)
+    return Ok(void)
+}
+
+@test("limiter refunds abandoned, rejected and unpublished permits")
+fn refunds() {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let lim = LimitMgr.from_scope(move children, 1)
+    let p = lim.try_spawn_permit[i64]() catch { assert(false); return }
+    assert_eq(lim.active_count(), 1)
+    assert(lim.spawn(|| {}).is_err())
+    p.drop()
+    assert_eq(lim.active_count(), 0)
+    assert(fail_before_publish(lim).is_err())
+    assert_eq(lim.active_count(), 0)
+    assert_eq(mgr.active(), 0)
+    assert_eq(lim.admitted_count(), 0)
+    let held = mgr.try_spawn_permit[i64]() catch { assert(false); return }
+    match lim.try_spawn_permit[i64]() {
+        Err(SpawnErr.Overloaded) => {},
+        Err(_) => assert(false),
+        Ok(move unexpected) => { unexpected.drop(); assert(false) },
+    }
+    assert_eq(lim.active_count(), 0)
+    held.drop()
+    assert(lim.spawn(|| {}).is_ok())
+    assert(lim.join_all(Deadline.none()))
+    assert_eq(lim.active_count(), 0)
+    lim.destroy()
+    assert(mgr.spawn(|| {}).is_ok())
+    assert(mgr.join(Deadline.none()))
+}
+
+@test("canceling a suspended child keeps its permit until cleanup")
+fn cancel() {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let stop = children.handle()
+    let lim = LimitMgr.from_scope(move children, 1)
+    let p = lim.try_spawn_permit[i64]() catch { assert(false); return }
+    p.spawn_with_permit(move || {
+        let _ = gate.recv()
+    })
+    assert_eq(mgr.pump(1), 1)
+    assert_eq(lim.admitted_count(), 1)
+    stop.cancel()
+    assert_eq(lim.active_count(), 1)
+    assert(mgr.join(Deadline.none()))
+    assert_eq(lim.active_count(), 0)
+    assert_eq(mgr.active(), 0)
+    assert(!lim.join_all(Deadline.none()))
+}
+
+@test("manager-backed limiter shares the same capacity with permits")
+fn manager_limit() {
+    let lim = LimitMgr.new(TaskMgr.local(1), 1)
+    let p = lim.try_spawn_permit[i64]() catch { assert(false); return }
+    assert(lim.spawn(|| {}).is_err())
+    p.spawn_with_permit(move || {})
+    assert(lim.join_all(Deadline.none()))
+    assert_eq(lim.active_count(), 0)
+}
+
+@test("scope limiter destruction drives a local pending child without retiring the manager")
+fn local_drop() {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let lim = LimitMgr.from_scope(move children, 1)
+    let p = lim.try_spawn_permit[i64]() catch { assert(false); return }
+    p.spawn_with_permit(move || { assert(false) })
+    lim.destroy()
+    assert_eq(mgr.active(), 0)
+    assert(mgr.spawn(|| {}).is_ok())
+    assert(mgr.join(Deadline.none()))
+}

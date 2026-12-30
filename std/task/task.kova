@@ -23,6 +23,7 @@ extern "C" fn keel_vthread_call_entry(entry: i64, arg: i64) -> void
 extern "C" fn kova_sl_permit_reserve(handle: i64, scoped: bool, init: RootInit, job: i64) -> i32
 @no_suspend
 extern "C" fn kova_sl_permit_resolve(job: i64, commit: bool) -> void
+extern "C" fn kova_carrier_yield_once() -> void
 extern "C" fn keel_vthread_pump(manager: i64, limit: i64) -> i64
 extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_spawned(manager: i64) -> i64
@@ -105,6 +106,8 @@ impl[Payload] SpawnPermit[Payload] {
             release_permit(handle, true)
             return
         }
+        let limiter = unsafe { ptr_load[ReservedJob](handle, 0) }.limiter
+        if limiter != 0 { limit_record_admission(limiter) }
         unsafe { kova_sl_permit_resolve(handle, true) }
     }
 }
@@ -459,6 +462,7 @@ fn scope_deadline_ns(limit: Deadline) -> i64 {
 @unique
 pub struct TaskScope {
     handle: TaskScopeWord,
+    manager: TaskManagerWord,
     guarded: bool,
 }
 
@@ -481,7 +485,7 @@ impl TaskScope {
     pub fn new(mgr: TaskMgr, limit: Deadline) -> TaskScope {
         let handle = unsafe { keel_vthread_scope_create(mgr.handle, scope_deadline_ns(limit)) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
-        return TaskScope { handle: handle, guarded: false }
+        return TaskScope { handle: handle, manager: mgr.handle, guarded: false }
     }
 
     pub fn handle(self) -> TaskScopeHandle {
@@ -691,11 +695,24 @@ fn limit_users(address: i64) -> i64 {
 @unique
 pub struct LimitMgr {
     inner: TaskMgr,
+    scope: TaskScopeWord,
     state: OpaqueHandle[LimitState],
 }
 
 impl LimitMgr {
     pub fn new(inner: TaskMgr, max_concurrent: i64) -> LimitMgr {
+        return LimitMgr.wrap(inner, 0, max_concurrent)
+    }
+
+    /// Takes ownership of an explicit scope. The caller still owns its
+    /// manager and must keep it alive until this limiter is destroyed.
+    pub fn from_scope(move children: TaskScope, max_concurrent: i64) -> LimitMgr {
+        let TaskScope { handle: handle, manager: manager, guarded: guarded } = move children
+        assert(!guarded)
+        return LimitMgr.wrap(TaskMgr { handle: manager }, handle, max_concurrent)
+    }
+
+    fn wrap(inner: TaskMgr, scope: TaskScopeWord, max_concurrent: i64) -> LimitMgr {
         let mut limit = max_concurrent
         if limit <= 0 { limit = 1 }
         let address = __alloc_state(builtin.size_of[LimitState]())
@@ -709,7 +726,7 @@ impl LimitMgr {
             retiring: false,
             free_on_zero: false
         })
-        return LimitMgr { inner: inner, state: OpaqueHandle[LimitState].from_raw(address) }
+        return LimitMgr { inner: inner, scope: scope, state: OpaqueHandle[LimitState].from_raw(address) }
     }
 
     @doc(hidden)
@@ -747,7 +764,14 @@ impl LimitMgr {
     }
 
     pub fn inner(move self) -> TaskMgr {
-        let LimitMgr { inner: inner, state: state } = move self
+        let LimitMgr { inner: inner, scope: scope, state: state } = move self
+        if scope != 0 {
+            // Local children need their owner to dispatch cancellation.
+            // Stop as soon as this scope drains, leaving siblings alone.
+            unsafe { keel_vthread_scope_cancel(scope) }
+            while !unsafe { keel_vthread_scope_poll(scope) } && inner.pump(1) > 0 {}
+            unsafe { keel_vthread_scope_destroy(scope) }
+        }
         let raw = state.raw()
         let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](raw)) }
         let mut s = limit_state(raw)
@@ -781,19 +805,37 @@ fn limit_retire_inner(inner: TaskMgr, state: i64) -> void {
 
 impl Drop for LimitMgr {
     fn drop(move self) -> void {
-        let LimitMgr { inner: inner, state: state } = move self
+        if self.scope != 0 {
+            let _ = self.inner()
+            return
+        }
+        let LimitMgr { inner: inner, scope: _, state: state } = move self
         limit_retire_inner(inner, state.raw())
     }
 }
 
 impl LimitMgr {
+    fn owner(self) -> i64 {
+        return if self.scope == 0 { self.inner.handle } else { self.scope }
+    }
+
+    /// The local lease follows the same linear owner as the scheduler slot.
+    pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
+        let state = self.state.raw()
+        if !limit_reserve_slot(state) { return Err(SpawnErr.Overloaded) }
+        let permit = reserve_permit[Payload](self.owner(), self.scope != 0, state) catch error {
+            limit_release_slot(state)
+            return Err(error)
+        }
+        return Ok(move permit)
+    }
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
         let state = self.state.raw()
         if !limit_reserve_slot(state) { return Err(SpawnErr.Overloaded) }
         limit_retain(state)
         defer limit_exit(state)
-        let result = spawn_owned(self.inner.handle, false, state, move body)
+        let result = spawn_owned(self.owner(), self.scope != 0, state, move body)
         if result.is_ok() { limit_record_admission(state) }
         else { limit_release_slot(state) }
         return result
@@ -807,7 +849,7 @@ impl LimitMgr {
         // reference for accounting even if the worker already released its slot.
         limit_retain(state)
         defer limit_exit(state)
-        let result = spawn_task(self.inner.handle, false, state, init, env, size, alignment)
+        let result = spawn_task(self.owner(), self.scope != 0, state, init, env, size, alignment)
         if result.is_ok() { limit_record_admission(state) }
         else { limit_release_slot(state) }
         return result
@@ -855,7 +897,13 @@ impl TaskManager for LimitMgr {
     }
 
     pub fn join_all(self, deadline: Deadline) -> bool {
-        return self.inner.join(deadline)
+        if self.scope == 0 { return self.inner.join(deadline) }
+        // Scope exit can precede the final post-poll lease callback.
+        while !unsafe { keel_vthread_scope_poll(self.scope) } || self.active_count() != 0 {
+            if deadline.expired() { return false }
+            if self.inner.pump(1) <= 0 { unsafe { kova_carrier_yield_once() } }
+        }
+        return unsafe { keel_vthread_scope_join(self.scope) } == 0
     }
 
     pub fn active_count(self) -> i64 {
@@ -988,7 +1036,7 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
         __free_state(guard)
         return Err(SpawnErr.Other)
     }
-    let mut children = TaskScope { handle: handle, guarded: true }
+    let mut children = TaskScope { handle: handle, manager: manager, guarded: true }
     unsafe {
         ptr_store[ScopeCleanup](guard, 0, ScopeCleanup {
             previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle
