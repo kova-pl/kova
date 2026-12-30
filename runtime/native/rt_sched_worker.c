@@ -30,8 +30,9 @@ uintptr_t kova_ws_owner(void) {
     return (uintptr_t)(kova_running_spare ? kova_running_spare->physical : current_worker);
 }
 
-/* The stackless registration gate serializes producers and inject_cursor.
- * Only the worker touches its deque bottom. Full rings fall back to mail. */
+/* Submissions select a worker with an atomic cursor so they remain safe
+ * outside the scheduler gate. Only the worker touches its deque bottom.
+ * Full rings fall back to mail. */
 void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wake) {
     ready_sched_t* sched = &pool->ready;
     ws_worker_t* owner = (ws_worker_t*)(uintptr_t)task->run.pin;
@@ -41,7 +42,8 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
     if (owner) {
         w = owner;
     } else if (!local) {
-        size_t index = sched->inject_cursor++ % sched->num_workers;
+        size_t index = atomic_fetch_add_explicit(&sched->inject_cursor, 1,
+                                                 memory_order_relaxed) % sched->num_workers;
         if (sched->policy) {
             const keel_sched_submit_view_t view = {
                 .worker_count = (uint32_t)sched->num_workers, .default_target = (uint32_t)index,

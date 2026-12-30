@@ -144,7 +144,7 @@ struct ready_sched {
     void* stackless;
     void (*poll)(void*);
     uint64_t (*tick)(void*, uint64_t);
-    size_t inject_cursor;
+    _Atomic size_t inject_cursor;
     ready_queue_t injection, cleanup;
     keel_sim_chaos_t* chaos;
     ws_worker_t* workers;
