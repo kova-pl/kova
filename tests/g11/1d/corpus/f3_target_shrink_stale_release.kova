@@ -1,0 +1,62 @@
+package main
+import std.fmt.{fmt_i64}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
+import std.sync.{Channel}
+import std.task.admission.{AdmissionMgr, AdaptiveConfig, AdmissionMode, AdmissionSample, LocalPermit}
+
+fn settle(move ticket: Option[LocalPermit], generation: i64) -> Option[LocalPermit] {
+    assert_eq(generation, 7)
+    if let Some(move permit) = move ticket { assert(permit.release_permit().is_ok()) }
+    return None
+}
+
+fn main() {
+    let cfg = AdaptiveConfig {
+        mode: AdmissionMode.Adaptive, min_limit: 1, max_limit: 3, initial_limit: 3,
+        target_rtt_us: 100, backoff_num: 1, backoff_den: 2, sample_window: 1,
+    }
+    let Some(move old) = AdmissionMgr.new_bounded(cfg, 7, 4, 1) else { assert(false); return }
+    let mut mgr = move old
+    let owner = mgr.handle()
+    let first = owner.try_acquire() catch { assert(false); return }
+    let second = owner.try_acquire() catch { assert(false); return }
+    let tasks = TaskMgr.local(2)
+    defer tasks.destroy()
+    let notices = Channel[i64].new(2)
+    defer notices.destroy()
+    let racer = mgr.handle()
+    assert(tasks.spawn(move || {
+        // Only the pre-shrink ordering can acquire the third slot.
+        if let Ok(move extra) = racer.try_acquire() {
+            assert_eq(racer.snapshot().inflight, 3)
+            extra.complete()
+        }
+        assert(notices.send(7).is_ok())
+        assert(notices.send(7).is_ok())
+    }).is_ok())
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 300, dropped: true, queue_depth: 0 }), 1)
+    assert(owner.try_acquire().is_err())
+    assert(tasks.join(Deadline.none()))
+    let shrunk = owner.snapshot()
+    assert_eq(shrunk.inflight, 2)
+    assert_eq(owner.snapshot().max_inflight, 1)
+    mgr.close()
+    let Some(move next) = AdmissionMgr.new_bounded(cfg, 8, 4, 1) else { assert(false); return }
+    let current = next.handle()
+    let live = current.try_acquire() catch { assert(false); return }
+    // Duplicate notifications for the same old ticket share a single owner.
+    let remaining = settle(Some(move first), notices.try_recv() ?? -1)
+    assert_eq(owner.snapshot().inflight, 1)
+    let duplicate = settle(move remaining, notices.try_recv() ?? -1)
+    assert(duplicate.is_none())
+    assert_eq(owner.snapshot().inflight, 1)
+    assert_eq(current.snapshot().inflight, 1)
+    second.complete()
+    live.complete()
+    assert_eq(owner.snapshot().inflight, 0)
+    assert_eq(current.snapshot().inflight, 0)
+    println("target=" + fmt_i64(shrunk.max_inflight) + " outstanding=" + fmt_i64(shrunk.inflight)
+        + " notices=2 settled=1 old=" + fmt_i64(owner.snapshot().inflight)
+        + " current=" + fmt_i64(current.snapshot().inflight))
+}
