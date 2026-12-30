@@ -1862,7 +1862,7 @@ static const char* discovery_image_name(const char* path) {
 }
 #endif
 
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
 static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count) {
     static const char digits[] = "0123456789abcdef";
     if (size == 0) return;
@@ -1873,7 +1873,9 @@ static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count
     }
     out[used] = '\0';
 }
+#endif
 
+#if defined(__APPLE__) || defined(__linux__)
 /* Use the same ELF range checks in the Linux loader and the native C tests. */
 typedef struct {
     uint64_t offset;
@@ -2119,6 +2121,43 @@ static void discover_images(void) {
 #elif defined(_WIN32)
 static INIT_ONCE image_discovery_once = INIT_ONCE_STATIC_INIT;
 
+static void pe_extract_build_id(const uint8_t* base, const IMAGE_NT_HEADERS* pe,
+                                char out[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE]) {
+    out[0] = '\0';
+    const size_t image_size = (size_t)pe->OptionalHeader.SizeOfImage;
+    if (pe->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG) {
+        const IMAGE_DATA_DIRECTORY dir =
+            pe->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+        if (dir.VirtualAddress != 0 && dir.Size >= sizeof(IMAGE_DEBUG_DIRECTORY) &&
+            (size_t)dir.VirtualAddress <= image_size &&
+            (size_t)dir.Size <= image_size - (size_t)dir.VirtualAddress) {
+            const IMAGE_DEBUG_DIRECTORY* entries =
+                (const IMAGE_DEBUG_DIRECTORY*)(base + dir.VirtualAddress);
+            const size_t count = dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY);
+            for (size_t index = 0; index < count; ++index) {
+                const IMAGE_DEBUG_DIRECTORY* entry = &entries[index];
+                if (entry->Type != IMAGE_DEBUG_TYPE_CODEVIEW || entry->AddressOfRawData == 0 ||
+                    entry->SizeOfData < 24 || (size_t)entry->AddressOfRawData > image_size ||
+                    (size_t)entry->SizeOfData > image_size - (size_t)entry->AddressOfRawData)
+                    continue;
+                const uint8_t* cv = base + entry->AddressOfRawData;
+                if (memcmp(cv, "RSDS", 4) == 0) {
+                    hex_bytes(out, KEEL_DEBUG_IMAGE_BUILD_ID_SIZE, cv + 4, 20);
+                    return;
+                }
+            }
+        }
+    }
+
+    uint32_t fallback[4] = {
+        (uint32_t)pe->FileHeader.TimeDateStamp,
+        (uint32_t)pe->OptionalHeader.SizeOfImage,
+        (uint32_t)pe->OptionalHeader.CheckSum,
+        (uint32_t)pe->OptionalHeader.AddressOfEntryPoint,
+    };
+    hex_bytes(out, KEEL_DEBUG_IMAGE_BUILD_ID_SIZE, (const uint8_t*)fallback, sizeof(fallback));
+}
+
 static BOOL CALLBACK discover_images(PINIT_ONCE once, PVOID arg, PVOID* context) {
     (void)once;
     (void)arg;
@@ -2140,8 +2179,10 @@ static BOOL CALLBACK discover_images(PINIT_ONCE once, PVOID arg, PVOID* context)
             if (basename && basename[1]) name = basename + 1;
         }
     }
-    (void)kova_debug_publish_image(name, (uintptr_t)module, pe->OptionalHeader.SizeOfImage, 0, NULL,
-                        KEEL_DEBUG_IMAGE_MAIN);
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE];
+    pe_extract_build_id((const uint8_t*)module, pe, build_id);
+    (void)kova_debug_publish_image(name, (uintptr_t)module, pe->OptionalHeader.SizeOfImage, 0,
+                                   build_id[0] ? build_id : NULL, KEEL_DEBUG_IMAGE_MAIN);
     return TRUE;
 }
 #else
