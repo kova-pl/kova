@@ -980,6 +980,11 @@ if(_keel_static_tls_target)
         LINKER:--wrap=getaddrinfo
         LINKER:--wrap=freeaddrinfo)
 endif()
+if(NOT WIN32)
+    kova_add_runtime_test(async_dns)
+    set_target_properties(kova_rt_async_dns_tests PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    set_tests_properties(kova_rt_async_dns_tests PROPERTIES TIMEOUT 60)
+endif()
 kova_add_runtime_test(http_tls)
 set_tests_properties(kova_rt_http_tls_tests PROPERTIES RUN_SERIAL TRUE)
 # Share std.http's frame scanner with the native transport test harness.

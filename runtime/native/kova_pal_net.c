@@ -764,8 +764,53 @@ bool kova_pal_dns_format_ip(int32_t family, const uint8_t* bytes, char* out, int
 #endif
 }
 
-int64_t kova_pal_dns_read_file(const char* path, uint8_t* out, size_t max_bytes) {
-    if (!path || !out || max_bytes < 2) return -1;
+#define KOVA_DNS_CFG_CACHE_SLOTS 3
+#define KOVA_DNS_CFG_TTL_NS UINT64_C(5000000000)
+
+typedef struct {
+    char path[64];
+    uint8_t* data;
+    size_t len;
+    uint64_t expires_ns;
+    bool valid;
+} kova_pal_dns_cfg_entry_t;
+
+typedef struct {
+    keel_os_mutex_t gate;
+    kova_pal_dns_cfg_entry_t slots[KOVA_DNS_CFG_CACHE_SLOTS];
+} kova_pal_dns_cfg_cache_t;
+
+static kova_pal_dns_cfg_cache_t* kova_pal_dns_cfg_cache(void) {
+    static _Atomic uintptr_t cell;
+    uintptr_t state = atomic_load_explicit(&cell, memory_order_acquire);
+    uintptr_t expected = 0;
+    if (state == 0 && atomic_compare_exchange_strong_explicit(
+            &cell, &expected, (uintptr_t)KOVA_DNS_POOL_INITIALIZING,
+            memory_order_acq_rel, memory_order_acquire)) {
+        kova_pal_dns_cfg_cache_t* cache =
+            (kova_pal_dns_cfg_cache_t*)calloc(1, sizeof(*cache));
+        if (cache && keel_os_mutex_init(&cache->gate)) {
+            atomic_store_explicit(&cell, (uintptr_t)cache, memory_order_release);
+            return cache;
+        }
+        free(cache);
+        atomic_store_explicit(&cell, (uintptr_t)KOVA_DNS_POOL_FAILED, memory_order_release);
+        return NULL;
+    }
+    while (state <= (uintptr_t)KOVA_DNS_POOL_INITIALIZING) {
+        keel_wait_spin_yield();
+        state = atomic_load_explicit(&cell, memory_order_acquire);
+    }
+    return state == (uintptr_t)KOVA_DNS_POOL_FAILED ? NULL : (kova_pal_dns_cfg_cache_t*)state;
+}
+
+static bool dns_is_cacheable_cfg_path(const char* path) {
+    return strcmp(path, "/etc/resolv.conf") == 0 ||
+           strcmp(path, "/etc/hosts") == 0 ||
+           strcmp(path, "/etc/nsswitch.conf") == 0;
+}
+
+static int64_t dns_read_file_uncached(const char* path, uint8_t* out, size_t max_bytes) {
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
     size_t total = 0;
@@ -778,5 +823,82 @@ int64_t kova_pal_dns_read_file(const char* path, uint8_t* out, size_t max_bytes)
     fclose(f);
     out[total] = 0;
     return (int64_t)total;
+}
+
+int64_t kova_pal_dns_read_file(const char* path, uint8_t* out, size_t max_bytes) {
+    if (!path || !out || max_bytes < 2) return -1;
+    const char* no_cache = getenv("KOVA_DNS_NO_CACHE");
+    bool use_cache = dns_is_cacheable_cfg_path(path) && !(no_cache && no_cache[0] == '1' && no_cache[1] == '\0');
+    if (!use_cache) {
+        return dns_read_file_uncached(path, out, max_bytes);
+    }
+
+    kova_pal_dns_cfg_cache_t* cache = kova_pal_dns_cfg_cache();
+    if (!cache) {
+        return dns_read_file_uncached(path, out, max_bytes);
+    }
+
+    uint64_t now = keel_monotonic_now_ns();
+    keel_os_mutex_lock(&cache->gate);
+    int slot_idx = -1;
+    for (int i = 0; i < KOVA_DNS_CFG_CACHE_SLOTS; ++i) {
+        if (cache->slots[i].path[0] && strcmp(cache->slots[i].path, path) == 0) {
+            slot_idx = i;
+            break;
+        }
+        if (slot_idx < 0 && !cache->slots[i].path[0]) {
+            slot_idx = i;
+        }
+    }
+    if (slot_idx >= 0 && cache->slots[slot_idx].path[0] &&
+        strcmp(cache->slots[slot_idx].path, path) == 0 &&
+        now < cache->slots[slot_idx].expires_ns) {
+        kova_pal_dns_cfg_entry_t* e = &cache->slots[slot_idx];
+        if (!e->valid) {
+            keel_os_mutex_unlock(&cache->gate);
+            return -1;
+        }
+        size_t copy_len = e->len < (max_bytes - 1) ? e->len : (max_bytes - 1);
+        if (copy_len > 0 && e->data) memcpy(out, e->data, copy_len);
+        out[copy_len] = 0;
+        keel_os_mutex_unlock(&cache->gate);
+        return (int64_t)copy_len;
+    }
+    keel_os_mutex_unlock(&cache->gate);
+
+    /* Read outside the lock so concurrent config lookups never stall each other. */
+    int64_t got = dns_read_file_uncached(path, out, max_bytes);
+    uint8_t* copy = NULL;
+    if (got >= 0) {
+        copy = (uint8_t*)malloc((size_t)got + 1);
+        if (copy) {
+            if (got > 0) memcpy(copy, out, (size_t)got);
+            copy[got] = 0;
+        }
+    }
+
+    if (slot_idx >= 0 && (got < 0 || copy)) {
+        uint64_t done_ns = keel_monotonic_now_ns();
+        uint64_t expires = kova_pal_dns_add_sat(done_ns, KOVA_DNS_CFG_TTL_NS);
+        keel_os_mutex_lock(&cache->gate);
+        kova_pal_dns_cfg_entry_t* e = &cache->slots[slot_idx];
+        free(e->data);
+        size_t plen = strlen(path);
+        if (plen < sizeof(e->path)) memcpy(e->path, path, plen + 1);
+        if (got >= 0) {
+            e->data = copy;
+            e->len = (size_t)got;
+            e->valid = true;
+            copy = NULL;
+        } else {
+            e->data = NULL;
+            e->len = 0;
+            e->valid = false;
+        }
+        e->expires_ns = expires;
+        keel_os_mutex_unlock(&cache->gate);
+    }
+    free(copy);
+    return got;
 }
 #endif

@@ -1,6 +1,13 @@
 /* KOV-2179: Offline deterministic end-to-end tests for Kova's pure async DNS resolver.
  * Uses local loopback mock UDP + TCP servers with zero external internet dependency.
  */
+#if defined(_WIN32)
+#include <stdio.h>
+int main(void) {
+    puts("SKIP: KOV-2179 POSIX loopback async DNS suite skipped on Windows");
+    return 0;
+}
+#else
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #elif defined(__linux__) && !defined(_GNU_SOURCE)
@@ -165,11 +172,24 @@ static size_t append_srv_ptr(uint8_t* out, size_t pos, uint16_t name_off,
     return pos;
 }
 
+static size_t append_txt_ptr(uint8_t* out, size_t pos, uint16_t name_off, const char* text) {
+    size_t tlen = strlen(text);
+    pos = append_ptr(out, pos, name_off);
+    put_u16_be(out + pos, 16); pos += 2;   /* TXT */
+    put_u16_be(out + pos, 1); pos += 2;
+    put_u32_be(out + pos, 60); pos += 4;
+    put_u16_be(out + pos, (uint16_t)(tlen + 1)); pos += 2;
+    out[pos++] = (uint8_t)tlen;
+    memcpy(out + pos, text, tlen);
+    return pos + tlen;
+}
+
 typedef struct {
     int udp_fd;
     int tcp_fd;
     int decoy_udp_fd;
     uint16_t port;
+    bool always_servfail;
     _Atomic bool stop;
     _Atomic int udp_queries;
     _Atomic int tcp_queries;
@@ -223,6 +243,34 @@ static size_t build_answer_for_query(const char* qname, uint16_t txid, uint16_t 
         size_t p = build_header(resp, txid, 0x8180, 1, 1, 0, 0);
         p = append_question(resp, p, qname, qtype);
         return append_cname_ptr(resp, p, 12, "mid.test");
+    }
+    if (strcmp(qname, "multi-cname.test") == 0) {
+        /* Regression: CNAME followed by another RR in the same answer section. */
+        size_t p = build_header(resp, txid, 0x8180, 1, 2, 0, 0);
+        p = append_question(resp, p, qname, qtype);
+        p = append_cname_ptr(resp, p, 12, "leaf.test");
+        return append_txt_ptr(resp, p, 12, "extra-after-cname");
+    }
+    if (strcmp(qname, "v4only-slow6.test") == 0 && qtype == 1) {
+        size_t p = build_header(resp, txid, 0x8180, 1, 1, 0, 0);
+        p = append_question(resp, p, qname, qtype);
+        return append_a_ptr(resp, p, 12, 198, 51, 100, 44);
+    }
+    if (strcmp(qname, "v6only-slow4.test") == 0 && qtype == 28) {
+        size_t p = build_header(resp, txid, 0x8180, 1, 1, 0, 0);
+        p = append_question(resp, p, qname, qtype);
+        return append_aaaa_ptr(resp, p, 12, "2001:db8::44");
+    }
+    if (strcmp(qname, "failover.test") == 0) {
+        size_t p = build_header(resp, txid, 0x8180, 1, (qtype == 1) ? 1 : 0, 0, 0);
+        p = append_question(resp, p, qname, qtype);
+        if (qtype == 1) return append_a_ptr(resp, p, 12, 192, 0, 2, 200);
+        return p;
+    }
+    if (strcmp(qname, "_http._tcp.failover.test") == 0 && qtype == 33) {
+        size_t p = build_header(resp, txid, 0x8180, 1, 1, 0, 0);
+        p = append_question(resp, p, qname, qtype);
+        return append_srv_ptr(resp, p, 12, 10, 20, 8443, "ok.failover.test");
     }
     if (strcmp(qname, "mid.test") == 0) {
         size_t p = build_header(resp, txid, 0x8180, 1, 1, 0, 0);
@@ -352,7 +400,15 @@ static void* mock_server_thread(void* arg) {
                         int idx = atomic_fetch_add(&srv->txid_count, 1);
                         if (idx < 32) atomic_store(&srv->txids[idx], txid);
                     }
-                    if (strcmp(qname, "blackhole.test") == 0) {
+                    if (srv->always_servfail) {
+                        size_t sflen = build_header(resp, txid, 0x8182, 1, 0, 0, 0); /* SERVFAIL */
+                        sflen = append_question(resp, sflen, qname, qtype);
+                        sendto(srv->udp_fd, resp, sflen, 0, (const struct sockaddr*)&cli, clilen);
+                        continue;
+                    }
+                    if (strcmp(qname, "blackhole.test") == 0 ||
+                        (strcmp(qname, "v4only-slow6.test") == 0 && qtype == 28) ||
+                        (strcmp(qname, "v6only-slow4.test") == 0 && qtype == 1)) {
                         continue; /* Drop silently */
                     }
                     if (strcmp(qname, "retry.test") == 0 && qtype == 1) {
@@ -379,7 +435,7 @@ static void* mock_server_thread(void* arg) {
                     if (rlen >= 12) {
                         if (qtype == 28 && get_u16_be(resp + 6) == 0 && strcmp(qname, "tc.test") != 0 &&
                             strcmp(qname, "nx.test") != 0 && strcmp(qname, "dual.test") != 0 &&
-                            strcmp(qname, "leaf.test") != 0) {
+                            strcmp(qname, "leaf.test") != 0 && strcmp(qname, "failover.test") != 0) {
                             rlen = append_question(resp, 12, qname, qtype);
                         }
                         sendto(srv->udp_fd, resp, rlen, 0, (const struct sockaddr*)&cli, clilen);
@@ -611,11 +667,54 @@ int main(void) {
     ASSERT_TRUE(atomic_load(&qarg.done) && atomic_load(&qarg.was_empty));
     ASSERT_TRUE(atomic_load(&qarg.elapsed_ns) < UINT64_C(1000000000));
 
-    /* 16. Zero leaked file descriptors */
+    /* 16. Runtime resolv.conf options parsing regression (ndots/timeout/attempts) */
+    int32_t opt_ndots = -1, opt_timeout_ms = -1, opt_attempts = -1;
+    ASSERT_TRUE(kova_dns_parse_resolv_options_for_test(
+        "nameserver 127.0.0.1\noptions ndots:3 timeout:2 attempts:4\n",
+        &opt_ndots, &opt_timeout_ms, &opt_attempts));
+    ASSERT_TRUE(opt_ndots == 3 && opt_timeout_ms == 2000 && opt_attempts == 4);
+
+    /* 17. Runtime strict NSS eligibility regression */
+    ASSERT_TRUE(kova_dns_nsswitch_allows_async_for_test("hosts: files dns\n"));
+    ASSERT_TRUE(!kova_dns_nsswitch_allows_async_for_test("hosts: dns files\n"));
+    ASSERT_TRUE(!kova_dns_nsswitch_allows_async_for_test("hosts: files [NOTFOUND=return] dns\n"));
+    ASSERT_TRUE(!kova_dns_nsswitch_allows_async_for_test("hosts: files myhostname dns\n"));
+    ASSERT_TRUE(!kova_dns_nsswitch_allows_async_for_test("hosts: files resolve dns\n"));
+    ASSERT_TRUE(!kova_dns_nsswitch_allows_async_for_test("hosts: files mdns4_minimal [NOTFOUND=return] dns\n"));
+    ASSERT_TRUE(!kova_dns_nsswitch_allows_async_for_test("hosts: files\n"));
+    ASSERT_TRUE(kova_dns_nsswitch_allows_async_for_test("passwd: files ldap\n"));
+
+    /* 18. Multi-RR CNAME+TXT regression (owner decode must not clobber cname_buf) */
+    const char* mc = kova_dns_resolve_with_server("multi-cname.test", "127.0.0.1", srv.port, 500, 1);
+    ASSERT_TRUE(mc && strstr(mc, "203.0.113.42") && strstr(mc, "2001:db8::42"));
+
+    /* 19. One address family timing out must preserve usable result from the other family */
+    const char* v4_ok = kova_dns_resolve_with_server("v4only-slow6.test", "127.0.0.1", srv.port, 120, 1);
+    ASSERT_TRUE(v4_ok && strcmp(v4_ok, "198.51.100.44") == 0);
+    const char* v6_ok = kova_dns_resolve_with_server("v6only-slow4.test", "127.0.0.1", srv.port, 120, 1);
+    ASSERT_TRUE(v6_ok && strcmp(v6_ok, "2001:db8::44") == 0);
+
+    /* 20. Two-nameserver SERVFAIL failover (both A and SRV) */
+    mock_dns_t sf_srv;
+    start_mock_server(&sf_srv);
+    sf_srv.always_servfail = true;
+    pthread_t sf_th;
+    ASSERT_TRUE(pthread_create(&sf_th, NULL, mock_server_thread, &sf_srv) == 0);
+    char srv_list[64];
+    snprintf(srv_list, sizeof(srv_list), "127.0.0.1:%u,127.0.0.1:%u", sf_srv.port, srv.port);
+    const char* fo_a = kova_dns_resolve_with_servers("failover.test", srv_list, 500, 1);
+    ASSERT_TRUE(fo_a && strcmp(fo_a, "192.0.2.200") == 0);
+    const char* fo_srv = kova_dns_resolve_srv_with_servers("_http._tcp.failover.test", srv_list, 500, 1);
+    ASSERT_TRUE(fo_srv && strcmp(fo_srv, "10 20 8443 ok.failover.test") == 0);
+    ASSERT_TRUE(atomic_load(&sf_srv.udp_queries) >= 2);
+    stop_mock_server(&sf_srv, sf_th);
+
+    /* 21. Zero leaked file descriptors */
     int fd_after = count_open_fds();
     ASSERT_TRUE(fd_after == fd_baseline);
 
     stop_mock_server(&srv, th);
-    puts("PASS: KOV-2179 async DNS end-to-end suite (UDP/TCP fallback, CNAME, SRV, CSPRNG TXID, anti-spoof, deadline, cancel, 0 fd leak)");
+    puts("PASS: KOV-2179 async DNS end-to-end suite (UDP/TCP fallback, CNAME, multi-RR, family timeout, SERVFAIL failover, SRV, CSPRNG TXID, anti-spoof, options/NSS, deadline, cancel, 0 fd leak)");
     return 0;
 }
+#endif
