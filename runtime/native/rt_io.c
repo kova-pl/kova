@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #if defined(_WIN32)
+#include <winsock2.h>
 #include <windows.h>
 #include <winternl.h>
 #endif
@@ -238,29 +239,56 @@ fail:
     return false;
 }
 
-static bool linear_uring_submit(linear_uring_t* ring, struct io_uring_sqe sqe) {
-    unsigned tail = atomic_load_explicit(ring->sq_tail, memory_order_relaxed);
-    if (atomic_load_explicit(ring->sq_head, memory_order_acquire) != tail) return false;
-    unsigned index = tail & ring->sq_mask;
-    ring->sqes[index] = sqe;
-    ring->sq_array[index] = index;
-    atomic_store_explicit(ring->sq_tail, tail + 1, memory_order_release);
-    for (;;) {
-        long submitted = syscall(SYS_io_uring_enter, ring->fd, 1u, 0u, 0u, NULL, 0u);
-        int error = errno;
-        if (submitted == 1 || atomic_load_explicit(ring->sq_head, memory_order_acquire) != tail) return true;
-        if (submitted < 0 && error == EINTR) continue;
-        /* This ring has one serialized submitter and no SQPOLL. The kernel
-         * has returned without consuming the SQE, so restoring tail is safe. */
-        atomic_store_explicit(ring->sq_tail, tail, memory_order_release);
-        return false;
-    }
-}
-
 typedef struct {
     intptr_t handles[3];
     linear_uring_t ring;
 } pal_linear;
+
+/* submit, cancel and pop all run under the IoLoop gate. This ring has
+ * no SQPOLL thread, so only the driver's enter can consume a published SQE.
+ * Wake once per empty -> nonempty transition, including a lone cancel. */
+static bool linear_uring_queue(pal_linear* backend, struct io_uring_sqe sqe) {
+    linear_uring_t* ring = &backend->ring;
+    unsigned tail = atomic_load_explicit(ring->sq_tail, memory_order_relaxed);
+    unsigned head = atomic_load_explicit(ring->sq_head, memory_order_acquire);
+    if (tail - head > ring->sq_mask) return false;
+    if (tail == head && !kova_pal_poll_signal(backend->handles)) return false;
+    unsigned index = tail & ring->sq_mask;
+    ring->sqes[index] = sqe;
+    ring->sq_array[index] = index;
+    atomic_store_explicit(ring->sq_tail, tail + 1, memory_order_release);
+    return true;
+}
+
+static bool linear_uring_flush(linear_uring_t* ring, kova_pal_io_cqe* failure) {
+    enum { batch = 16 };
+    unsigned tail = atomic_load_explicit(ring->sq_tail, memory_order_relaxed);
+    unsigned head = atomic_load_explicit(ring->sq_head, memory_order_acquire);
+    while (head != tail) {
+        unsigned count = tail - head;
+        long rc = syscall(SYS_io_uring_enter, ring->fd, count < batch ? count : batch,
+                          0u, 0u, NULL, 0u);
+        int error = rc < 0 ? errno : EIO;
+        unsigned consumed = atomic_load_explicit(ring->sq_head, memory_order_acquire);
+        if (consumed != head || error == EINTR) {
+            head = consumed;
+            continue;
+        }
+        /* The kernel made no progress. Fail the first unconsumed SQE,
+         * never a later cancel or a request outside this enter. With no
+         * SQPOLL and the gate held we can compact the unconsumed suffix
+         * in place. Keep the identity sq_array mapping across wraparound. */
+        const struct io_uring_sqe* first = &ring->sqes[head & ring->sq_mask];
+        bool cancel = first->opcode == IORING_OP_ASYNC_CANCEL;
+        uint64_t id = cancel ? first->addr : first->user_data;
+        for (unsigned i = head; i + 1 != tail; ++i)
+            ring->sqes[i & ring->sq_mask] = ring->sqes[(i + 1) & ring->sq_mask];
+        atomic_store_explicit(ring->sq_tail, tail - 1, memory_order_release);
+        *failure = (kova_pal_io_cqe){id, 0, 0, linear_io_errno(error), cancel};
+        return false;
+    }
+    return true;
+}
 
 void* kova_pal_linear_open(int32_t* kind, bool prefer_uring) {
     pal_linear* backend = calloc(1, sizeof(*backend));
@@ -304,13 +332,14 @@ int32_t kova_pal_linear_wait(void* handle, kova_pal_io_cqe* cqes, bool retry) {
 
 bool kova_pal_uring_pop(void* handle, kova_pal_io_cqe* out) {
     linear_uring_t* ring = &((pal_linear*)handle)->ring;
+    if (!linear_uring_flush(ring, out)) return true;
     unsigned head = atomic_load_explicit(ring->cq_head, memory_order_relaxed);
     unsigned tail = atomic_load_explicit(ring->cq_tail, memory_order_acquire);
     if (head == tail) return false;
     struct io_uring_cqe cqe = ring->cqes[head & ring->cq_mask];
     atomic_store_explicit(ring->cq_head, head + 1, memory_order_release);
     *out = (kova_pal_io_cqe){cqe.user_data, 0, cqe.res < 0 ? 0 : (size_t)cqe.res,
-                            cqe.res < 0 ? linear_io_errno(-cqe.res) : KEEL_IO_OK};
+                            cqe.res < 0 ? linear_io_errno(-cqe.res) : KEEL_IO_OK, false};
     return true;
 }
 
@@ -322,13 +351,13 @@ int32_t kova_pal_file_submit(void* handle, void* request, uintptr_t data, uint32
         .opcode = write_op ? IORING_OP_WRITE : IORING_OP_READ, .flags = IOSQE_ASYNC,
         .fd = ((pal_file*)request)->fd, .off = offset, .addr = data, .len = size, .user_data = id,
     };
-    return linear_uring_submit(ring, sqe) ? 0 : -1;
+    return linear_uring_queue(handle, sqe) ? 0 : -1;
 }
 
 bool kova_pal_file_cancel(void* handle, void* request, uint64_t id) {
     (void)request;
     struct io_uring_sqe sqe = {.opcode = IORING_OP_ASYNC_CANCEL, .fd = -1, .addr = id};
-    return linear_uring_submit(&((pal_linear*)handle)->ring, sqe);
+    return linear_uring_queue(handle, sqe);
 }
 
 #elif defined(_WIN32)
@@ -422,14 +451,28 @@ bool kova_pal_linear_signal(void* handle) {
 
 int32_t kova_pal_linear_wait(void* handle, kova_pal_io_cqe* cqe, bool retry) {
     (void)retry;
-    DWORD count;
-    ULONG_PTR key;
-    OVERLAPPED* overlapped = NULL;
-    BOOL ok = GetQueuedCompletionStatus(((pal_linear*)handle)->port, &count, &key, &overlapped, INFINITE);
-    if (!overlapped) return ok ? 0 : -1;
-    *cqe = (kova_pal_io_cqe){key, (uintptr_t)overlapped, count,
-                            linear_win_error(ok ? ERROR_SUCCESS : GetLastError())};
-    return 1;
+    /* runtime/io/linear.kova supplies [16]Cqe. Wake packets can share
+     * a harvest with file completions and have no OVERLAPPED. */
+    OVERLAPPED_ENTRY entries[16];
+    ULONG ready = 0;
+    if (!GetQueuedCompletionStatusEx(((pal_linear*)handle)->port, entries, 16,
+                                     &ready, INFINITE, FALSE)) return -1;
+    int32_t n = 0;
+    for (ULONG i = 0; i < ready; ++i) {
+        OVERLAPPED* op = entries[i].lpOverlapped;
+        if (!op) continue;
+        DWORD error = ERROR_SUCCESS;
+        if ((NTSTATUS)entries[i].Internal < 0) {
+            /* Translate this packet's status, not the wait's last error.
+             * OVERLAPPED is the first field and the file is still pinned. */
+            DWORD ignored;
+            if (!GetOverlappedResult(((pal_file*)op)->file, op, &ignored, FALSE))
+                error = GetLastError();
+        }
+        cqe[n++] = (kova_pal_io_cqe){entries[i].lpCompletionKey, (uintptr_t)op,
+                                     entries[i].dwNumberOfBytesTransferred, linear_win_error(error), false};
+    }
+    return n;
 }
 
 int32_t kova_pal_file_transfer(void* req, uintptr_t data, uint32_t size,
@@ -528,7 +571,7 @@ int32_t kova_pal_linear_wait(void* handle, kova_pal_io_cqe* cqes, bool retry) {
         if (events[i].filter != EVFILT_AIO) continue;
         int64_t count = (int64_t)events[i].ext[1];
         cqes[n++] = (kova_pal_io_cqe){events[i].udata, 0, count < 0 ? 0 : (size_t)count,
-                                    linear_io_errno((int)events[i].ext[0])};
+                                    linear_io_errno((int)events[i].ext[0]), false};
     }
 #else
     (void)cqes;

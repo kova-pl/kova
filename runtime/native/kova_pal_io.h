@@ -55,6 +55,7 @@ typedef struct {
     uintptr_t request;
     size_t transferred;
     int32_t error;
+    bool retry_cancel; /* id names an unsubmitted cancel's target, never an original CQE */
 } kova_pal_io_cqe;
 
 size_t kova_pal_io_page_size(void);

@@ -1,0 +1,61 @@
+package main
+
+import std.bytes.{Bytes}
+import std.http.h2_sansio.{H2Config, H2Session, H2Err, H2EventKind, h2_backend_name}
+
+fn transfer(mut client: H2Session, mut server: H2Session) -> Result[void, H2Err] {
+    // The connection preface, settings and headers may drain separately.
+    while true {
+        let wire = client.drain_bytes(65536)?
+        if wire.is_empty() { break }
+        assert(server.feed_bytes(wire.as_slice())? == wire.len())
+    }
+    return Ok(void)
+}
+
+fn check_events() -> Result[void, H2Err] {
+    let config = H2Config.new(32, 65535, 16384)?
+    if h2_backend_name() == "none" {
+        match config.server() {
+            Err(H2Err.Unavailable) => return Ok(void),
+            _ => return Err(H2Err.Invalid),
+        }
+    }
+    let mut client = config.client()?
+    let mut server = config.server()?
+    let initial = client.poll_event(16777216)?
+    assert(initial.payload.len() == 0)
+    assert(match initial.kind { H2EventKind.WantWrite => true, _ => false })
+    let mut headers = Bytes.new()
+    let fields = [":method", "GET", ":scheme", "https", ":authority", "perf.test", ":path", "/"]
+    for i in 0..8 {
+        headers.append_str(fields[i]) catch { return Err(H2Err.System) }
+        headers.push_byte(0) catch { return Err(H2Err.System) }
+    }
+    let id = client.submit_request(headers.as_slice(), false)?
+    transfer(mut client, mut server)?
+    let required = match server.poll_event(1) {
+        Err(H2Err.Limit(n)) => n,
+        _ => return Err(H2Err.Invalid),
+    }
+    let event = server.poll_event(required)?
+    assert(event.stream_id == id && event.payload.len() == required)
+    assert(match event.kind { H2EventKind.Headers => true, _ => false })
+    while true {
+        let header = server.poll_event(256)?
+        assert(match header.kind { H2EventKind.Headers => true, _ => false })
+        if header.payload.is_empty() { break }
+    }
+    let data = "frame payload".as_bytes()
+    client.submit_data(id, data, true)?
+    transfer(mut client, mut server)?
+    let body = server.poll_event(16777216)?
+    assert(match body.kind { H2EventKind.Data => true, _ => false })
+    assert(body.stream_id == id && body.payload.eq(data))
+    return Ok(void)
+}
+
+@test
+fn h2_event_retry() {
+    check_events() catch { assert(false) }
+}
