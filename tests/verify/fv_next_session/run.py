@@ -273,6 +273,16 @@ fn wrong(x: i32) -> i32 { return 0 }
         failed = [r for r in report["results"] if r["status"] == "failed"]
         self.assertEqual([r["repro"]["status"] for r in failed], ["reproduced", "symbolic_only"])
 
+    def test_identical_ensures_on_same_line_are_ambiguous(self):
+        out = self.root / "regressions"
+        report = self.verify("@ensures(result == 1) @ensures(result == 1)\n"
+                             "fn wrong() -> i32 { return 0 }\n",
+                             "--emit-repro", str(out), code=10)
+        failed = [r for r in report["results"] if r["status"] == "failed"]
+        self.assertEqual(len(failed), 2)
+        self.assertEqual([r["repro"]["status"] for r in failed],
+                         ["symbolic_only", "symbolic_only"])
+
     def test_deadline(self):
         self.install("""case "$(cat)" in
   *product*) sleep 0.09; echo unknown ;;
