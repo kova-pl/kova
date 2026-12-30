@@ -1909,17 +1909,36 @@ static void test_plain_step_send_no_progress_deadline(void) {
                                          KEEL_REACTOR_READ, NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
                     "wait for plaintext keep-alive socket filler");
             const int64_t got = raw_recv(ka_peers.server, drain_buf, want);
+#ifndef _WIN32
+            if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+#else
+            if (got < 0 && WSAGetLastError() == WSAEWOULDBLOCK) continue;
+#endif
             require(got > 0, "drain plaintext keep-alive socket filler");
             ka_filler_drained += (size_t)got;
         }
-        while (ka_drained < (size_t)ka_first_total) {
-            const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
-            if (got <= 0) break;
-            ka_drained += (size_t)got;
+        const uint64_t ready_deadline = keel_monotonic_now_ns() + happy_path_deadline;
+        for (;;) {
+            while (ka_drained < (size_t)ka_first_total) {
+                const int64_t got = raw_recv(ka_peers.server, drain_buf, sizeof(drain_buf));
+                if (got > 0) {
+                    ka_drained += (size_t)got;
+                    continue;
+                }
+#ifndef _WIN32
+                if (got < 0 && errno == EINTR) continue;
+#endif
+                break;
+            }
+            const uint64_t now = keel_monotonic_now_ns();
+            const uint64_t slice = now + 25 * 1000000ULL;
+            const uint64_t wait_until = slice < ready_deadline ? slice : ready_deadline;
+            const keel_io_err_t w = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_fd,
+                                                         ka_ev, NULL, wait_until);
+            if (w == KEEL_IO_OK) break;
+            require(w == KEEL_IO_WOULD_BLOCK && now < ready_deadline,
+                    "wait for plaintext keep-alive send readiness");
         }
-        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_fd, ka_ev,
-                                     NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
-                "wait for plaintext keep-alive send readiness");
     }
     require(stale_dl > 0, "plaintext keep-alive first send observed SOCKET_PENDING");
     while (ka_drained < (size_t)ka_first_total) {

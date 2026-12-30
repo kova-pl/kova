@@ -163,8 +163,29 @@ fn workspace_response(mut ws: WorkspaceDb, cwd: String, path: String, bundle: St
     return encoded
 }
 
+fn daemon_query_apply_target(state: DaemonQueryState, target: String) -> void {
+    let active = if target == "" { direct_host_default_triple(host_os(), host_arch()) } else { target }
+    if active == "" { return }
+    let mut st = state.db.state.index_get(0)
+    if st.config.target.triple == active { return }
+    let ptr_bytes: u32 = if starts_with(active, "wasm32") ||
+        starts_with(active, "i386") || starts_with(active, "i586") ||
+        starts_with(active, "i686") || starts_with(active, "armv") ||
+        starts_with(active, "arm-") || starts_with(active, "thumb") ||
+        starts_with(active, "riscv32") { 4 } else { 8 }
+    st.config.target.triple = copy_string(active)
+    st.config.target.ptr_size = ptr_bytes
+    st.config.target.ptr_align = ptr_bytes
+    let mut st_box = state.db.state
+    st_box.index_set(0, st)
+}
+
 fn daemon_query_config_from_env() -> QueryDbConfig {
     let mut cfg = QueryDbConfig.default_config()
+    let host_triple = direct_host_default_triple(host_os(), host_arch())
+    if host_triple != "" {
+        cfg.target.triple = host_triple
+    }
     // Bound QueryDb memory budget relative to KOVA_DAEMON_MAX_RSS_MB (default 1536 MiB -> 256 MiB cap).
     let rss_raw = env_get("KOVA_DAEMON_MAX_RSS_MB") ?? { "" }
     if rss_raw != "" {
@@ -393,6 +414,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         if sysroot_override != "" {
             let _ = daemon_query_hydrate_sysroot(state, sysroot_override)
         }
+        daemon_query_apply_target(state, target)
         let resolved_input = copy_string(daemon_query_resolve_entry(cwd, entry_path))
         if resolved_input == "" {
             return daemon_query_make_error_resp(entry_path, "missing entry file path", state, started_ns)
