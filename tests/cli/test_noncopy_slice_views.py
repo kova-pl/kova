@@ -1342,7 +1342,6 @@ fn main() {
         BUCKET_HEADER
         + """
 struct TaggedSlot { pub ms: []mut []i64, pub tag: i64 }
-fn put_tagged(w: TaggedSlot, s: []i64) { w.ms[0] = s }
 fn main() {
     let mut v = Vec[Bucket].new()
     v.push(make_bucket(1))
@@ -1350,8 +1349,9 @@ fn main() {
     let dummy: [1]i64 = [0]
     let _ = v.view_at(0, |elem| {
         let mut local_slots: [1][]i64 = [dummy[0..1]]
-        put_tagged(TaggedSlot { ms: local_slots.as_mut_slice(), tag: outer_tag }, elem.items.as_slice())
-        return local_slots[0][0] + outer_tag
+        let mut w = TaggedSlot { ms: local_slots.as_mut_slice(), tag: outer_tag }
+        w.ms[0] = elem.items.as_slice()
+        return w.ms[0][0] + w.tag
     })
 }
 """,
