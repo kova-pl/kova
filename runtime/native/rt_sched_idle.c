@@ -19,7 +19,6 @@ static bool can_spin(size_t workers) {
 bool kova_sched_idle_init(ws_worker_t* worker) {
     keel_sched_idle_t* idle = keel_task_aligned_alloc(sizeof(*idle));
     if (!idle) return false;
-    atomic_init(&worker->sched->next_timer_ns, UINT64_MAX);
     atomic_init(&idle->word, KOVA_IDLE_ACTIVE);
     atomic_init(&idle->wake_calls, 0);
     atomic_init(&idle->parks, 0);
