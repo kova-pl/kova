@@ -1,6 +1,6 @@
 package protocol_test
 
-import rt.coro.stackless.{wake_decision, ready_decision, park_decision, owner_decision, reclaim_decision}
+import rt.coro.stackless.{replay_wake_commit, wake_decision, ready_decision, park_decision, owner_decision, reclaim_decision}
 import rt.sched.deque.{pop_decision}
 import rt.sched.park.{sleep_decision}
 import rt.sync.wait_core.{
@@ -89,17 +89,6 @@ fn late_delivery_after_rearm() {
     assert(!settle_decision(true, 1, 0, false))
 }
 
-// The gated park commit observes either the notified poll or the wake
-// observes the committed idle task. A second wake cannot enqueue it again.
-@requires(before || after)
-@requires(!before || next == 3)
-@requires(next != 3 || action == 1)
-@requires(!after || queued)
-@ensures(r => r)
-pub fn wake_progress(before: bool, after: bool, next: u32, action: u32, queued: bool) -> bool {
-    return action == 1 || queued
-}
-
 @test
 fn racing_wakes() {
     for i in 0..6 {
@@ -111,10 +100,8 @@ fn racing_wakes() {
             assert(notified == 3 && wake_decision(notified) == notified)
             assert(park_decision(notified, kind, wait, timer) == 1)
             let action = park_decision(2, kind, wait, timer)
-            let state: u32 = if action == 0 || action == 1 { 1 } else { 0 }
-            let scheduled = wake_decision(state)
-            assert(scheduled == 1 && wake_decision(scheduled) == scheduled)
-            assert(!ready_decision(scheduled))
+            if kind == 0 { assert(action == (if wait { 6 } else if timer { 7 } else { 0 })) }
+            else { assert(action == (if kind < 3 { kind } else { 3 })) }
         }
     }
     assert(ready_decision(0) && ready_decision(2) && ready_decision(3))
@@ -132,32 +119,10 @@ fn parent_storage_survives_cancellation() {
     assert(reclaim_decision(false, 0, false))
 }
 
-// Enumerate both placements of the park commit relative to two wakes,
-// including a duplicate on the opposite side of the commit. Count actual
-// IDLE -> SCHEDULED publications separately from the owner's requeue.
+// Two wakes before, after or straddling the poll owner's park commit.
 @test
 fn one_publication_across_commit() {
-    for position in 0..3 {
-        let mut state: u32 = 2
-        let mut publications: i64 = 0
-        for event in 0..3 {
-            if event == position {
-                let action = park_decision(state, 3, true, false)
-                if action == 1 && ready_decision(state) {
-                    state = 1
-                    publications += 1
-                } else {
-                    assert(action == 3)
-                    state = 0
-                }
-            } else {
-                let next = wake_decision(state)
-                if state != next && next == 1 && ready_decision(state) { publications += 1 }
-                state = next
-            }
-        }
-        assert(state == 1 && publications == 1)
-    }
+    for position in 0..3 { assert(replay_wake_commit(position)) }
 }
 
 // Replay against the gated production slot as well as the pure transitions.

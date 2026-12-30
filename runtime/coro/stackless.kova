@@ -743,8 +743,13 @@ fn sl_run(task: usize) {
 
     sl_lock(sched)
     let park_kind = unsafe { sl_ffi_kova_sl_task_park_kind(task) }
-    let mut kova_obs_reason = park_kind
     let park_deadline = unsafe { sl_ffi_kova_sl_task_park_deadline(task) }
+    sl_commit_park_locked(sched, task, park_kind, park_deadline, kova_obs_id)
+    sl_unlock(sched)
+}
+
+fn sl_commit_park_locked(sched: usize, task: usize, park_kind: u32, park_deadline: u64, kova_obs_id: u32) {
+    let mut kova_obs_reason = park_kind
     let mut need_signal = false
     let action = park_decision(sl_state(task), park_kind,
         sl_read[bool](task, T_WAIT_ARMED) || sl_read[bool](task, T_WAIT_LINKED), sl_read[bool](task, T_TIMER_ARMED))
@@ -803,7 +808,31 @@ fn sl_run(task: usize) {
         unsafe { kova_ws_timer_changed(sl_read[usize](sched, S_POOL)) }
     }
     if (need_signal && sl_read[bool](sched, S_LOCAL)) || sl_read[bool](sched, S_SHUTDOWN) { sl_signal(sched) }
-    sl_unlock(sched)
+}
+
+// Exercise the same gated transitions with a local FIFO and no worker.
+// Observe both the queue links and the poll owner's successful claim.
+@requires(position >= 0 && position <= 2)
+pub fn replay_wake_commit(position: i64) -> bool {
+    let sched = sl_create_local(1)
+    if sched == 0 { return false }
+    defer sl_free_scheduler(sched)
+    let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
+    if task == 0 { return false }
+    defer sl_ffi_kova_sl_task_free(task)
+    sl_write[usize](task, T_SCHED, sched)
+    atomic_store_u32(task + T_STATE, RUNNING, .Release)
+    sl_lock(sched)
+    defer sl_unlock(sched)
+    for event in 0..3 {
+        if event == position { sl_commit_park_locked(sched, task, 3, 0, 0) }
+        else { sl_wake_locked(sched, task, 3) }
+    }
+    return sl_state(task) == SCHEDULED && sl_read[usize](sched, S_READY_COUNT) == 1 &&
+        sl_read[usize](sched, S_READY_HEAD) == task && sl_read[usize](sched, S_READY_TAIL) == task &&
+        sl_read[usize](task, T_NEXT_READY) == 0 && sl_ready_pop(sched) == task &&
+        sl_state(task) == RUNNING && sl_read[usize](sched, S_READY_COUNT) == 0 &&
+        sl_ready_pop(sched) == 0
 }
 
 // Raw scheduler shutdown can abandon parked work. The task manager normally
@@ -943,6 +972,13 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
     }
 }
 
+fn sl_free_scheduler(sched: usize) {
+    unsafe {
+        keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
+        free(sched)
+    }
+}
+
 @export("keel_sl_sched_destroy")
 fn sl_destroy(sched: usize) {
     if sched == 0 { return }
@@ -967,8 +1003,7 @@ fn sl_destroy(sched: usize) {
             sl_unlock(sched)
             kova_ws_detach(pool)
             if sl_read[bool](sched, S_OWNS_POOL) { keel_ws_sched_destroy(pool) }
-            keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
-            free(sched)
+            sl_free_scheduler(sched)
             return
         }
         let destroy_tls = sl_ffi_kova_sl_tls()
@@ -1010,8 +1045,7 @@ fn sl_destroy(sched: usize) {
             sl_unlock(sched)
             sl_destroy_idle(sched, task, armed)
         }
-        keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
-        free(sched)
+        sl_free_scheduler(sched)
     }
 }
 
