@@ -125,10 +125,12 @@ fn kova_test_alloc(td: i64, layout: KovaLayout, error: i64) -> i64 {
     if ptr != 0 {
         kova_test_adjust(td, 1, 0, layout.size)
         let storage = kova_track_acquire_domain(td + KOVA_TEST_DOMAIN)
-        if (kova_track_flags(storage) & KOVA_TRACK_HEAP) != 0 {
-            kova_track_record_locked(storage, td + KOVA_TEST_DOMAIN, builtin.bitcast[u64](ptr), KOVA_TRACK_HEAP, layout.size)
+        if storage != 0 {
+            if (kova_track_flags(storage) & KOVA_TRACK_HEAP) != 0 {
+                kova_track_record_locked(storage, td + KOVA_TEST_DOMAIN, builtin.bitcast[u64](ptr), KOVA_TRACK_HEAP, layout.size)
+            }
+            kova_track_unlock(storage)
         }
-        kova_track_unlock(storage)
     }
     return ptr
 }
@@ -138,11 +140,13 @@ fn kova_test_resize(td: i64, ptr: i64, old_size: usize, align: usize, new_size: 
     if !unsafe { kova_core_system_resize(ptr, old_size, align, new_size) } { return false }
     kova_test_adjust(td, 0, old_size, new_size)
     let storage = kova_track_acquire_domain(td + KOVA_TEST_DOMAIN)
-    if kova_track_has_live(storage) {
-        let id = builtin.bitcast[u64](ptr)
-        kova_track_heap_resize(storage, id, id, new_size)
+    if storage != 0 {
+        if kova_track_has_live(storage) {
+            let id = builtin.bitcast[u64](ptr)
+            kova_track_heap_resize(storage, id, id, new_size)
+        }
+        kova_track_unlock(storage)
     }
-    kova_track_unlock(storage)
     return true
 }
 
@@ -163,8 +167,8 @@ fn kova_test_realloc(td: i64, ptr: i64, old_size: usize, align: usize, new_size:
     }
     if ptr == 0 { return kova_test_alloc(td, KovaLayout { size: new_size, align: align }, error) }
     let storage = kova_track_acquire_domain(td + KOVA_TEST_DOMAIN)
-    let tracking = kova_track_has_live(storage)
-    if !tracking { kova_track_unlock(storage) }
+    let tracking = if storage == 0 { false } else { kova_track_has_live(storage) }
+    if storage != 0 && !tracking { kova_track_unlock(storage) }
     let replacement = unsafe { kova_core_system_realloc(ptr, old_size, align, new_size, error) }
     if tracking {
         if replacement != 0 {
@@ -285,18 +289,18 @@ fn kova_test_audit_json(td: i64, output: i64, capacity: usize) -> usize {
     let metrics = kova_test_metrics(td)
     let domain = td + KOVA_TEST_DOMAIN
     let mut storage = kova_track_acquire_shared_domain(domain)
-    if !kova_track_has_live(storage) {
+    if storage == 0 || !kova_track_has_live(storage) {
         let frame = unsafe { keel_current_frame() }
         if frame == 0 || kova_track_read[i64](frame + KOVA_FRAME_DOMAIN) != domain {
-            kova_track_unlock(storage)
+            if storage != 0 { kova_track_unlock(storage) }
             storage = kova_track_storage()
-            kova_track_lock(storage)
+            if storage != 0 { kova_track_lock(storage) }
         }
     }
     let mut attributed = 0
     let mut attributed_heap: usize = 0
     let mut missing_pcs = false
-    if td != 0 && kova_track_has_live(storage) {
+    if td != 0 && storage != 0 && kova_track_has_live(storage) {
         for index in 0..KOVA_TRACK_CAP {
             let slot = kova_track_slot(storage, index)
             if slot.domain != domain { continue }
@@ -306,12 +310,12 @@ fn kova_test_audit_json(td: i64, output: i64, capacity: usize) -> usize {
         }
     }
     let missing_sites = metrics.allocations > attributed_heap
-    let dropped = kova_track_read[u64](storage + KOVA_TRACK_DROPPED)
-    let missing_categories = kova_track_read[u32](storage + KOVA_TRACK_MISSING)
+    let dropped: u64 = if storage == 0 { 0 } else { kova_track_read[u64](storage + KOVA_TRACK_DROPPED) }
+    let missing_categories: u32 = if storage == 0 { 0 } else { kova_track_read[u32](storage + KOVA_TRACK_MISSING) }
     let partial = !has_build || missing_sites || missing_pcs || dropped != 0 || missing_categories != 0
     report.envelope(build_id, if td == 0 { "unavailable" } else if partial { "partial" } else { "ok" })
     report.text("\"window\":{\"start_mono_ns\":")
-    report.unsigned(kova_track_read[u64](storage + KOVA_TRACK_START_TIME))
+    report.unsigned(if storage == 0 { 0 } else { kova_track_read[u64](storage + KOVA_TRACK_START_TIME) })
     report.text(",\"end_mono_ns\":")
     report.unsigned(unsafe { keel_monotonic_now_ns() })
     report.text("},\"shard_epochs\":[],\"dropped\":")
@@ -375,7 +379,7 @@ fn kova_test_audit_json(td: i64, output: i64, capacity: usize) -> usize {
             comma = true
         }
     }
-    kova_track_unlock(storage)
+    if storage != 0 { kova_track_unlock(storage) }
     report.text("]}}")
     return report.length
 }
