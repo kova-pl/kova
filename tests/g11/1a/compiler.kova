@@ -4,7 +4,7 @@ import stage1.progress.point_caps.{POLL}
 import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
 import stage1.kova_hir_borrow.{lower_source_to_hir}
 import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
-import stage1.pir.cbpir_format.{cbpir_decode_to_pool, CBPIR_NONE, CBPIR_OP_UPDATE}
+import stage1.pir.cbpir_format.{cbpir_decode_to_pool, CBPIR_NONE, CBPIR_OP_UPDATE, CBPIR_FN_NO_SUSPEND}
 import stage1.pir.cbpir_verify.{cbpir_verify}
 import stage1.progress.progress_facts.{progress_points, verify_progress}
 import stage1.progress.total_effect.{EFFECT_DROP, EFFECT_UNKNOWN, EFFECT_DYNAMIC, EFFECT_EXTERN}
@@ -118,4 +118,33 @@ fn repeated_update() {
     assert(!points.index_get(0).bounded)
     assert(verify_progress(pool, points))
     assert(!verify_progress(pool, original))
+}
+
+@test("no-suspend mismatches restrict sites even before progress verification")
+fn inconsistent_no_suspend() {
+    let src = "package demo\n@no_suspend\npub fn leaf() -> i64 { return 7 }\n"
+    let exports = PkgExports.empty()
+    defer exports.destroy()
+    let hir = lower_source_to_hir(src, "demo.kova", 1, exports, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_eq(hir.error_count(), 0)
+    let blob = hir_emit_cbpir(hir, true) catch err { assert_msg(false, err); return }
+    defer blob.destroy()
+    let (pool, header) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+    defer pool.destroy()
+    let original = progress_points(pool)
+    defer original.destroy()
+    assert(verify_progress(pool, original))
+    let mut f = pool.funcs.index_get(0)
+    assert((f.flags & CBPIR_FN_NO_SUSPEND) != 0)
+    f.flags = f.flags ^ CBPIR_FN_NO_SUSPEND
+    pool.funcs.set(0, f)
+    let changed = pool.serialize(header.module_flags, header.pkg_name_sym, header.entry_fn_id, true) catch err { assert_msg(false, err); return }
+    defer changed.destroy()
+    let report = cbpir_verify(changed) catch err { assert_msg(false, err); return }
+    defer report.destroy()
+    let points = progress_points(pool)
+    defer points.destroy()
+    assert_eq(points.index_get(0).caps, POLL)
+    assert(!verify_progress(pool, points))
 }
