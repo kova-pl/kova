@@ -1,7 +1,7 @@
 package std.task
 
 import rt.atomic.{atomic_fetch_add_u64}
-import std.sync.permit_pool.{PermitErr, PermitLease, PermitPool}
+import std.sync.permit_pool.{PermitErr, PermitPool}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.internal.rt.{keel_monotonic_now_ns}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_publish, keel_sync_resource_unlock}
@@ -274,19 +274,16 @@ fn admission_record_release(address: i64, started: i64, permits: i64) -> void {
 
 @unique
 pub struct LocalPermit {
-    pool: PermitPool,
-    lease: PermitLease,
+    permits: i64,
     state: i64,
 }
 
 impl LocalPermit {
     pub fn release_permit(move self) -> Result[void, PermitErr] {
-        let LocalPermit { pool: pool, lease: move lease, state: state } = move self
+        let LocalPermit { permits: permits, state: state } = move self
         defer admission_release(state)
         let started = unsafe { keel_monotonic_now_ns() }
-        let permits = lease.permits
         admission_record_release(state, started, permits)
-        let pool_ok = pool.release(move lease, started) catch error { return Err(error) }
         return Ok(void)
     }
 
@@ -339,7 +336,7 @@ impl AdmissionHandle {
     }
 
     pub fn try_acquire(self) -> Result[LocalPermit, AdmitErr] {
-        return admission_try_acquire_n(self.pool, self.state, 1)
+        return admission_try_acquire_n(self.state, 1)
     }
 
     pub fn snapshot(self) -> AdmissionSnapshot {
@@ -347,7 +344,8 @@ impl AdmissionHandle {
     }
 }
 
-fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) -> Result[LocalPermit, AdmitErr] {
+@no_alloc
+fn admission_try_acquire_n(state_addr: i64, requested: u32) -> Result[LocalPermit, AdmitErr] {
     if state_addr == 0 { return Err(AdmitErr.ShuttingDown) }
     let permits = if requested == 0 { 1 } else { requested }
     let permit_count = builtin.lossy_to[i64](permits)
@@ -371,26 +369,12 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
         unsafe { keel_sync_resource_unlock(gate) }
         return Err(AdmitErr.Backpressure)
     }
-    // Pool and admission gates can map to the same nonrecursive shard.
+    // The unique permit owns this reservation until completion or drop.
     state.inflight += permit_count
+    admission_retain(state_addr)
     admission_store(state_addr, state)
     unsafe { keel_sync_resource_unlock(gate) }
-    let lease = pool.try_acquire(permit_count) catch error {
-        let rollback_gate = admission_lock(state_addr)
-        let mut latest = admission_state(state_addr)
-        latest.inflight -= permit_count
-        latest.rejected += 1
-        admission_store(state_addr, latest)
-        unsafe { keel_sync_resource_unlock(rollback_gate) }
-        return Err(match error {
-            PermitErr.Exhausted(_) => AdmitErr.Overloaded,
-            PermitErr.Closed => AdmitErr.ShuttingDown,
-            PermitErr.Canceled => AdmitErr.Canceled,
-            _ => AdmitErr.Overloaded,
-        })
-    }
-    admission_retain(state_addr)
-    return Ok(LocalPermit { pool: pool, lease: lease, state: state_addr })
+    return Ok(LocalPermit { permits: permit_count, state: state_addr })
 }
 
 fn admission_snapshot(state_addr: i64) -> AdmissionSnapshot {
@@ -517,7 +501,7 @@ impl AdmissionMgr {
     }
 
     fn try_acquire_n(mut self, requested: u32) -> Result[LocalPermit, AdmitErr] {
-        return admission_try_acquire_n(self.pool, self.state, requested)
+        return admission_try_acquire_n(self.state, requested)
     }
 
     /// Copies a concrete provider into independent storage. Any resources
