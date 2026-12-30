@@ -8,6 +8,9 @@
 
 #include "rt_tls_sansio.h"
 #include "rt_atomic.h"
+#if defined(_WIN32)
+#include "rt_tls_schannel.h"
+#endif
 
 #include <limits.h>
 #include <stdio.h>
@@ -247,6 +250,9 @@ static void sansio_initialize_impl(void) {
 #else
 #define SANSIO_WIN_ARCH ""
 #endif
+    const char* requested = getenv("KEEL_TLS_PROVIDER");
+    const bool force_openssl = requested && strcmp(requested, "openssl") == 0;
+    const bool force_schannel = requested && strcmp(requested, "schannel") == 0;
     char app[MAX_PATH];
     char sys[MAX_PATH];
     const char* dirs[] = { NULL, NULL, "C:\\Program Files\\OpenSSL-Win64\\bin",
@@ -258,12 +264,18 @@ static void sansio_initialize_impl(void) {
     }
     UINT sys_len = GetSystemDirectoryA(sys, sizeof(sys));
     if (sys_len && sys_len < sizeof(sys)) dirs[1] = sys;
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
-        if (dirs[i] &&
-            (sansio_load_pair(dirs[i], "libcrypto-3" SANSIO_WIN_ARCH ".dll", "libssl-3" SANSIO_WIN_ARCH ".dll") ||
-             sansio_load_pair(dirs[i], "libcrypto-3.dll", "libssl-3.dll"))) {
-            return;
+    if (!force_schannel) {
+        for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+            if (dirs[i] &&
+                (sansio_load_pair(dirs[i], "libcrypto-3" SANSIO_WIN_ARCH ".dll", "libssl-3" SANSIO_WIN_ARCH ".dll") ||
+                 sansio_load_pair(dirs[i], "libcrypto-3.dll", "libssl-3.dll"))) {
+                return;
+            }
         }
+    }
+    if (!force_openssl && keel_tls_schannel_backend_available()) {
+        sansio_ready = true;
+        sansio_backend_id = keel_tls_schannel_backend_name();
     }
 #undef SANSIO_WIN_ARCH
 #elif defined(__APPLE__)
@@ -321,6 +333,13 @@ static bool sansio_ensure_ready(void) {
 #endif
     return sansio_ready;
 }
+
+#if defined(_WIN32)
+static bool sansio_using_schannel(void) {
+    (void)sansio_ensure_ready();
+    return strcmp(sansio_backend_id, "schannel") == 0;
+}
+#endif
 
 const char* keel_tls_sansio_backend_name(void) {
     if (!sansio_ensure_ready()) return "none";
@@ -565,6 +584,14 @@ keel_tls_sansio_ctx_t* keel_tls_sansio_client_ctx_create_pem(
     const uint8_t* alpn_wire, size_t alpn_wire_len,
     int32_t verify_peer,
     int32_t* out_err) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return (keel_tls_sansio_ctx_t*)keel_tls_schannel_client_ctx_create_pem(
+            ca_pem, ca_pem_len, client_cert_pem, client_cert_pem_len,
+            client_key_pem, client_key_pem_len, min_version,
+            alpn_wire, alpn_wire_len, verify_peer, out_err);
+    }
+#endif
     if ((!ca_pem && ca_pem_len > 0) ||
         (!client_cert_pem && client_cert_pem_len > 0) ||
         (!client_key_pem && client_key_pem_len > 0) ||
@@ -614,6 +641,13 @@ keel_tls_sansio_ctx_t* keel_tls_sansio_client_ctx_create_files(
     const uint8_t* alpn_wire, size_t alpn_wire_len,
     int32_t verify_peer,
     int32_t* out_err) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return (keel_tls_sansio_ctx_t*)keel_tls_schannel_client_ctx_create_files(
+            ca_file, client_cert_file, client_key_file, min_version,
+            alpn_wire, alpn_wire_len, verify_peer, out_err);
+    }
+#endif
     bool has_cert = client_cert_file && client_cert_file[0] != '\0';
     bool has_key = client_key_file && client_key_file[0] != '\0';
     if (has_cert != has_key) {
@@ -666,6 +700,14 @@ keel_tls_sansio_ctx_t* keel_tls_sansio_server_ctx_create_pem(
     const uint8_t* alpn_wire, size_t alpn_wire_len,
     int32_t verify_peer,
     int32_t* out_err) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return (keel_tls_sansio_ctx_t*)keel_tls_schannel_server_ctx_create_pem(
+            cert_chain_pem, cert_chain_pem_len, key_pem, key_pem_len,
+            client_ca_pem, client_ca_pem_len, min_version,
+            alpn_wire, alpn_wire_len, verify_peer, out_err);
+    }
+#endif
     if (!cert_chain_pem || cert_chain_pem_len == 0 ||
         !key_pem || key_pem_len == 0 ||
         (!client_ca_pem && client_ca_pem_len > 0) ||
@@ -723,6 +765,13 @@ keel_tls_sansio_ctx_t* keel_tls_sansio_server_ctx_create_files(
     const uint8_t* alpn_wire, size_t alpn_wire_len,
     int32_t verify_peer,
     int32_t* out_err) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return (keel_tls_sansio_ctx_t*)keel_tls_schannel_server_ctx_create_files(
+            cert_file, key_file, client_ca_file, min_version,
+            alpn_wire, alpn_wire_len, verify_peer, out_err);
+    }
+#endif
     if (!cert_file || !cert_file[0] || !key_file || !key_file[0] ||
         (verify_peer != 0 && (!client_ca_file || !client_ca_file[0]))) {
         set_out_err(out_err, KEEL_TLS_SANSIO_ERR_INVALID_ARG);
@@ -771,11 +820,23 @@ fail:
 }
 
 void keel_tls_sansio_ctx_retain(keel_tls_sansio_ctx_t* ctx) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        keel_tls_schannel_ctx_retain((keel_tls_schannel_ctx_t*)ctx);
+        return;
+    }
+#endif
     if (!ctx) return;
     atomic_fetch_add_explicit(&ctx->refs, 1, memory_order_relaxed);
 }
 
 void keel_tls_sansio_ctx_destroy(keel_tls_sansio_ctx_t* ctx) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        keel_tls_schannel_ctx_destroy((keel_tls_schannel_ctx_t*)ctx);
+        return;
+    }
+#endif
     if (!ctx) return;
     if (atomic_fetch_sub_explicit(&ctx->refs, 1, memory_order_acq_rel) != 1) return;
     if (ctx->ssl_ctx) S_CALL(SSL_CTX_free)(ctx->ssl_ctx);
@@ -829,6 +890,12 @@ keel_tls_sansio_session_t* keel_tls_sansio_session_create(
     keel_tls_sansio_ctx_t* ctx,
     const char* sni_hostname, size_t sni_len,
     int32_t* out_err) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return (keel_tls_sansio_session_t*)keel_tls_schannel_session_create(
+            (keel_tls_schannel_ctx_t*)ctx, sni_hostname, sni_len, out_err);
+    }
+#endif
     if (!ctx || (!sni_hostname && sni_len > 0)) {
         set_out_err(out_err, KEEL_TLS_SANSIO_ERR_INVALID_ARG);
         return NULL;
@@ -903,6 +970,13 @@ fail_oom:
 }
 
 void keel_tls_sansio_session_destroy(keel_tls_sansio_session_t* session) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        keel_tls_schannel_session_destroy(
+            (keel_tls_schannel_session_t*)session);
+        return;
+    }
+#endif
     if (!session) return;
     if (session->ssl) S_CALL(SSL_free)(session->ssl);
     keel_tls_sansio_ctx_destroy(session->ctx);
@@ -912,6 +986,12 @@ void keel_tls_sansio_session_destroy(keel_tls_sansio_session_t* session) {
 int64_t keel_tls_sansio_feed_ciphertext(
     keel_tls_sansio_session_t* session,
     const uint8_t* data, size_t len) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_feed_ciphertext(
+            (keel_tls_schannel_session_t*)session, data, len);
+    }
+#endif
     if (!session || (!data && len > 0)) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
     if (len == 0) return 0;
     size_t total = 0;
@@ -930,6 +1010,12 @@ int64_t keel_tls_sansio_feed_ciphertext(
 int64_t keel_tls_sansio_drain_ciphertext(
     keel_tls_sansio_session_t* session,
     uint8_t* out, size_t cap) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_drain_ciphertext(
+            (keel_tls_schannel_session_t*)session, out, cap);
+    }
+#endif
     if (!session || (!out && cap > 0)) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
 #if defined(KEEL_TLS_STATIC_AWS_LC)
     size_t pending = BIO_pending(session->wbio);
@@ -975,6 +1061,12 @@ static bool sansio_verify_failed(const keel_tls_sansio_session_t* session) {
 }
 
 int32_t keel_tls_sansio_step_handshake(keel_tls_sansio_session_t* session) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_step_handshake(
+            (keel_tls_schannel_session_t*)session);
+    }
+#endif
     if (!session) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
     if (session->failed) return KEEL_TLS_SANSIO_ERR_STATE;
     if (session->handshake_done) return KEEL_TLS_SANSIO_COMPLETE;
@@ -1018,6 +1110,12 @@ int64_t keel_tls_sansio_read_plaintext(
     keel_tls_sansio_session_t* session,
     uint8_t* out, size_t cap,
     int32_t* out_status) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_read_plaintext(
+            (keel_tls_schannel_session_t*)session, out, cap, out_status);
+    }
+#endif
     if (!session || (!out && cap > 0)) {
         set_out_err(out_status, KEEL_TLS_SANSIO_ERR_INVALID_ARG);
         return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
@@ -1085,6 +1183,12 @@ int64_t keel_tls_sansio_write_plaintext(
     keel_tls_sansio_session_t* session,
     const uint8_t* data, size_t len,
     int32_t* out_status) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_write_plaintext(
+            (keel_tls_schannel_session_t*)session, data, len, out_status);
+    }
+#endif
     if (!session || (!data && len > 0)) {
         set_out_err(out_status, KEEL_TLS_SANSIO_ERR_INVALID_ARG);
         return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
@@ -1141,6 +1245,12 @@ int64_t keel_tls_sansio_write_plaintext(
 }
 
 int32_t keel_tls_sansio_shutdown(keel_tls_sansio_session_t* session) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_shutdown(
+            (keel_tls_schannel_session_t*)session);
+    }
+#endif
     if (!session) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
     if (session->failed || !session->handshake_done) return KEEL_TLS_SANSIO_ERR_STATE;
 
@@ -1163,11 +1273,23 @@ int32_t keel_tls_sansio_shutdown(keel_tls_sansio_session_t* session) {
 }
 
 int32_t keel_tls_sansio_is_handshake_complete(const keel_tls_sansio_session_t* session) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_is_handshake_complete(
+            (const keel_tls_schannel_session_t*)session);
+    }
+#endif
     if (!session) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
     return session->handshake_done ? 1 : 0;
 }
 
 int32_t keel_tls_sansio_protocol_version(const keel_tls_sansio_session_t* session) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_protocol_version(
+            (const keel_tls_schannel_session_t*)session);
+    }
+#endif
     if (!session) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
     int ver = S_CALL(SSL_version)(session->ssl);
     if (ver == KEEL_TLS_SANSIO_VER_1_2) return KEEL_TLS_SANSIO_VER_1_2;
@@ -1178,6 +1300,12 @@ int32_t keel_tls_sansio_protocol_version(const keel_tls_sansio_session_t* sessio
 int64_t keel_tls_sansio_selected_alpn(
     const keel_tls_sansio_session_t* session,
     uint8_t* out, size_t cap) {
+#if defined(_WIN32)
+    if (sansio_using_schannel()) {
+        return keel_tls_schannel_selected_alpn(
+            (const keel_tls_schannel_session_t*)session, out, cap);
+    }
+#endif
     if (!session || (!out && cap > 0)) return KEEL_TLS_SANSIO_ERR_INVALID_ARG;
     const unsigned char* proto = NULL;
     unsigned int len = 0;
