@@ -1,0 +1,673 @@
+"""Unit and integration tests for 0.5.2 Arch-Perf Tier A3 (Persistent Bounded Z3 Worker Pool)."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+from tools.fv_verify.bmc_schedule import Schedule
+from tools.fv_verify.bmc_solver import (
+    Failure,
+    MAX_OUTPUT_BYTES,
+    MAX_WORKERS,
+    MEMORY_LIMIT_MIB,
+    PENDING_QUEUE_MULTIPLIER,
+    RECYCLE_OBLIGATIONS,
+    SolverPool,
+    parse_solver_version,
+    scan_smt2_safety,
+    session_run,
+    solve,
+    validate_smt_response,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+Z3 = shutil.which(os.environ.get("Z3_BIN") or "z3")
+COUNTER_MODEL = REPO_ROOT / "tests/fixtures/bmc_model/counter.json"
+
+
+def _make_mock_solver(tmpdir: Path, name: str, python_body: str) -> Path:
+    path = tmpdir / name
+    script = f"#!{sys.executable}\nimport os, re, sys, time\n" + python_body
+    path.write_text(script, encoding="utf-8", newline="\n")
+    path.chmod(0o755)
+    return path
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _wait_pid_dead(pid: int, timeout: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.02)
+    return not _pid_alive(pid)
+
+
+def _fresh_z3_verdict(smt2: str) -> str:
+    proc = subprocess.run(
+        [Z3, "-smt2", "-in"],
+        input=smt2,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    for line in proc.stdout.splitlines():
+        s = line.strip()
+        if s and not s.startswith(";"):
+            return s
+    raise AssertionError(f"empty z3 output: {proc.stdout!r}")
+
+
+class Z3PoolContractTests(unittest.TestCase):
+    def test_limits_and_partition_keys(self):
+        self.assertEqual(MAX_WORKERS, 8)
+        self.assertEqual(RECYCLE_OBLIGATIONS, 128)
+        self.assertEqual(MAX_OUTPUT_BYTES, 4 * 1024 * 1024)
+        self.assertEqual(PENDING_QUEUE_MULTIPLIER, 2)
+        self.assertEqual(MEMORY_LIMIT_MIB, 512)
+
+        for requested, expected in ((-5, 1), (0, 1), (1, 1), (4, 4), (8, 8), (64, 8)):
+            with SolverPool("z3", jobs=requested) as pool:
+                self.assertEqual(pool.max_workers, expected)
+                self.assertEqual(pool.max_pending, expected * 2)
+
+        # Length-prefixed partition keys prevent delimiter collisions.
+        p1 = SolverPool("/bin/z3", solver_version="5.5.0", policy="a|b")
+        p2 = SolverPool("/bin/z3", solver_version="5.5.0|a", policy="b")
+        p3 = SolverPool("/bin/z3", solver_version="5.4.1", policy="a|b")
+        self.assertNotEqual(p1.partition_key, p2.partition_key)
+        self.assertNotEqual(p1.partition_key, p3.partition_key)
+        p1.shutdown()
+        p2.shutdown()
+        p3.shutdown()
+
+    def test_windows_z3_550_version_compatibility(self):
+        cases = [
+            ('(:version "1.0")\n', "1.0"),
+            ('(:version "5.4.1")\n', "5.4.1"),
+            ('(:version "5.5.0")\r\n', "5.5.0"),
+            ('(:version "5.5.0 - 64 bit")\r\n', "5.5.0 - 64 bit"),
+            ('(:version "5.5.0-alpha.1")\n', "5.5.0-alpha.1"),
+            ('(:version "5.5.0+build.42")\n', "5.5.0+build.42"),
+        ]
+        for raw, expected in cases:
+            self.assertEqual(parse_solver_version(raw), expected)
+
+        bad_cases = [
+            '(:version "")\n',
+            '(:version "abc")\n',
+            '(:version "5.5.0") extra\n',
+            '(:version "5.5.0\\") (exit")\n',
+            'unexpected\n',
+        ]
+        for bad in bad_cases:
+            with self.assertRaises(Failure):
+                parse_solver_version(bad)
+
+    def test_smt2_safety_scanner(self):
+        safe_scripts = [
+            "(set-logic QF_BV)\n(set-option :produce-models true)\n(declare-const x (_ BitVec 64))\n(assert (= x x))\n(check-sat)\n",
+            "(set-option :rlimit 50000)\n(set-option :smt.relevancy 0)\n(set-option :smt.random_seed 7)\n(check-sat)\n",
+            '; (exit) (reset) (echo "nope")\n(declare-const s String)\n(assert (= s "(exit) (reset)"))\n(check-sat)\n',
+            "(declare-const x Int)\n(push 1)\n(assert (> x 0))\n(check-sat)\n(pop 1)\n",
+            "(set-logic QF_BV)\n(declare-const |exit| Bool)\n(assert |exit|)\n(check-sat)\n",
+        ]
+        for script in safe_scripts:
+            ok, reason = scan_smt2_safety(script)
+            self.assertTrue(ok, (script, reason))
+
+        unsafe_scripts = [
+            "(check-sat)\n(exit)\n",
+            "(reset)\n(check-sat)\n",
+            "(reset-assertions)\n(check-sat)\n",
+            '(echo "injected")\n(check-sat)\n',
+            '(set-option :regular-output-channel "/tmp/x")\n(check-sat)\n',
+            '(set-option :diagnostic-output-channel "/tmp/x")\n(check-sat)\n',
+            "(set-option :global-declarations true)\n(check-sat)\n",
+            "(set-option :interactive-mode true)\n(check-sat)\n",
+            "(set-option :print-success true)\n(check-sat)\n",
+            "(set-option :verbosity 2)\n(check-sat)\n",
+            "(set-option :memory_max_size 1024)\n(check-sat)\n",
+            "(set-option :unknown-option 1)\n(check-sat)\n",
+            "(set-option :produce-models 123)\n(check-sat)\n",
+            "(set-option :rlimit -1)\n(check-sat)\n",
+            '(include "other.smt2")\n(check-sat)\n',
+            "(get-info :version)\n(check-sat)\n",
+            "(assert (echo \"x\"))\n(check-sat)\n",
+            "(assert (= 1 1\n",
+            '(declare-const s String)\n(assert (= s "unterminated))\n',
+            "(declare-const x Int)\x00(check-sat)\n",
+            "",
+        ]
+        for script in unsafe_scripts:
+            ok, reason = scan_smt2_safety(script)
+            self.assertFalse(ok, f"expected unsafe: {script!r}")
+            self.assertTrue(reason)
+
+    def test_validate_smt_response(self):
+        self.assertEqual(validate_smt_response("unsat\n")[:2], ("proved", "unsat"))
+        self.assertEqual(validate_smt_response("sat\n")[:2], ("failed", "sat"))
+        self.assertEqual(
+            validate_smt_response("sat\n((x #x01))\n", need_model=True)[:2],
+            ("failed", "sat"),
+        )
+        self.assertEqual(
+            validate_smt_response("unsat\nsat\n")[0], "solver_error"
+        )
+        self.assertEqual(
+            validate_smt_response("unsat\n(error \"boom\")\n")[0], "solver_error"
+        )
+        self.assertEqual(
+            validate_smt_response("sat\n((x 1))\n", need_model=False)[0], "solver_error"
+        )
+        self.assertEqual(
+            validate_smt_response("sat\n", need_model=True)[0], "solver_error"
+        )
+        self.assertEqual(
+            validate_smt_response('unknown\n(:reason-unknown "timeout")\n')[0], "timeout"
+        )
+        self.assertEqual(
+            validate_smt_response('unknown\n(:reason-unknown "resource limit")\n')[:2],
+            ("timeout", "rlimit"),
+        )
+        self.assertEqual(
+            validate_smt_response('unknown\n(:reason-unknown "incomplete")\n')[:2],
+            ("unknown", "unknown"),
+        )
+        self.assertEqual(
+            validate_smt_response("sat\nunsat\n", expected_verdicts=2)[:2],
+            ("failed", "sat"),
+        )
+        self.assertEqual(
+            validate_smt_response("sat\n", expected_verdicts=2)[0], "solver_error"
+        )
+
+    def test_kova_source_contract_and_no_cr(self):
+        files = [
+            REPO_ROOT / "compiler/verify/z3_pool.kova",
+            REPO_ROOT / "compiler/verify/z3_runner.kova",
+            REPO_ROOT / "compiler/verify/proof_session.kova",
+            REPO_ROOT / "tools/fv_verify/bmc_solver.py",
+        ]
+        for path in files:
+            data = path.read_bytes()
+            self.assertNotIn(b"\r", data, f"CR byte found in {path}")
+        pool_src = (REPO_ROOT / "compiler/verify/z3_pool.kova").read_text(encoding="utf-8")
+        for needle in (
+            "Z3_POOL_MAX_WORKERS: i64 = 8",
+            "Z3_POOL_RECYCLE_OBLIGATIONS: i64 = 128",
+            "Z3_POOL_MAX_OUTPUT_BYTES: i64 = 4194304",
+            "Z3_POOL_MEMORY_LIMIT_MIB: i64 = 512",
+            "pub fn z3_smt2_pool_safe(",
+            "pub fn z3_pool_extract_frame(",
+            "pub fn z3_pool_run_with_deadline(",
+            "z3_run_with_deadline",
+        ):
+            self.assertIn(needle, pool_src)
+        session_src = (REPO_ROOT / "compiler/verify/proof_session.kova").read_text(encoding="utf-8")
+        self.assertIn("solve_vc_pooled", session_src)
+        # Ensure ProofSession struct fields remain compatible with verify_driver.kova.
+        struct_block = session_src.split("pub struct ProofSession {", 1)[1].split("}", 1)[0]
+        self.assertEqual(
+            [ln.strip().split(":")[0].replace("pub ", "") for ln in struct_block.splitlines() if ln.strip()],
+            ["root", "solver", "policy", "target", "timeout_ms", "unroll", "rlimit"],
+        )
+
+
+@unittest.skipUnless(Z3, "requires real z3 binary")
+class RealZ3PoolTests(unittest.TestCase):
+    def test_shuffled_alternating_sat_unsat_reused_symbols_and_parity(self):
+        rng = random.Random(2026052)
+        obligations = []
+        for idx in range(200):
+            kind = idx % 5
+            if kind == 0:
+                # BitVec unsat
+                smt2 = (
+                    "(set-logic QF_BV)\n"
+                    "(declare-const x (_ BitVec 64))\n"
+                    "(assert (= x (_ bv1 64)))\n"
+                    "(assert (= x (_ bv2 64)))\n"
+                    "(check-sat)\n"
+                )
+                expected = "unsat"
+            elif kind == 1:
+                # Same symbol `x` redeclared as Int (contradicts prior sort if reset fails!)
+                smt2 = (
+                    "(set-logic QF_LIA)\n"
+                    "(declare-const x Int)\n"
+                    f"(assert (= x {idx}))\n"
+                    "(assert (> x -10))\n"
+                    "(check-sat)\n"
+                )
+                expected = "sat"
+            elif kind == 2:
+                # Same symbol `x` redeclared as Bool unsat
+                smt2 = (
+                    "(set-logic QF_BV)\n"
+                    "(declare-const x Bool)\n"
+                    "(assert x)\n"
+                    "(assert (not x))\n"
+                    "(check-sat)\n"
+                )
+                expected = "unsat"
+            elif kind == 3:
+                # Quantified AUFBV with relevancy=0
+                smt2 = (
+                    "(set-logic AUFBV)\n"
+                    "(set-option :smt.relevancy 0)\n"
+                    "(set-option :rlimit 200000)\n"
+                    "(declare-const x (_ BitVec 64))\n"
+                    "(assert (forall ((y (_ BitVec 64))) (= (bvadd y (_ bv0 64)) y)))\n"
+                    "(assert (not (= (bvadd x (_ bv0 64)) x)))\n"
+                    "(check-sat)\n"
+                )
+                expected = "unsat"
+            else:
+                # String containing sentinel-like words
+                smt2 = (
+                    "(set-logic ALL)\n"
+                    "(declare-const x String)\n"
+                    '(assert (= x "BEGIN-fake\\nEND-fake\\nACK-fake"))\n'
+                    "(check-sat)\n"
+                )
+                expected = "sat"
+            obligations.append((smt2, expected))
+        rng.shuffle(obligations)
+
+        # Spot-check one of each kind against fresh-process z3 directly.
+        for smt2, expected in obligations[:10]:
+            self.assertEqual(_fresh_z3_verdict(smt2), expected)
+
+        with SolverPool(Z3, jobs=1, policy="arch-a3-parity", recycle_obligations=128) as pool:
+            for i, (smt2, expected) in enumerate(obligations):
+                res = pool.solve_smt2(smt2, timeout_ms=5000, seed=i % 3)
+                self.assertEqual(res["mode"], "pool", res)
+                self.assertEqual(res["verdict"], expected, (i, res))
+                self.assertEqual(
+                    res["status"], "proved" if expected == "unsat" else "failed", (i, res)
+                )
+            # 200 obligations with recycle at 128 => exactly 2 workers spawned, 1 recycled.
+            self.assertEqual(pool.completed_total, 200)
+            self.assertEqual(pool.spawned_total, 2)
+            self.assertEqual(pool.recycled_total, 1)
+            self.assertEqual(pool.poisoned_total, 0)
+
+    def test_concurrent_multi_worker_pool(self):
+        obligations = []
+        for i in range(64):
+            if i % 2 == 0:
+                obligations.append((
+                    "(set-logic QF_BV)\n(declare-const x (_ BitVec 32))\n"
+                    "(assert (not (= (bvadd x (_ bv0 32)) x)))\n(check-sat)\n",
+                    "unsat",
+                ))
+            else:
+                obligations.append((
+                    "(set-logic QF_LIA)\n(declare-const x Int)\n"
+                    f"(assert (= x {i}))\n(check-sat)\n",
+                    "sat",
+                ))
+        with SolverPool(Z3, jobs=4, policy="arch-a3-parallel") as pool:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(lambda item: pool.solve_smt2(item[0], timeout_ms=5000), obligations))
+            for (_, expected), res in zip(obligations, results):
+                self.assertEqual(res["mode"], "pool", res)
+                self.assertEqual(res["verdict"], expected, res)
+            self.assertLessEqual(pool.spawned_total, 4)
+            self.assertEqual(pool.completed_total, 64)
+
+    def test_embedded_hazard_falls_back_to_oneshot_without_poisoning(self):
+        with SolverPool(Z3, jobs=1, policy="arch-a3-fallback") as pool:
+            clean = "(set-logic QF_BV)\n(declare-const x (_ BitVec 32))\n(assert (not (= x x)))\n(check-sat)\n"
+            r1 = pool.solve_smt2(clean, timeout_ms=5000)
+            self.assertEqual((r1["mode"], r1["verdict"]), ("pool", "unsat"))
+
+            unsafe_reset = "(reset)\n(declare-const x Int)\n(assert (= x 1))\n(check-sat)\n"
+            r2 = pool.solve_smt2(unsafe_reset, timeout_ms=5000)
+            self.assertEqual((r2["mode"], r2["verdict"]), ("oneshot_fallback", "sat"))
+            self.assertIn("reset", r2["fallback_reason"])
+
+            unsafe_opt = '(set-option :global-declarations true)\n(check-sat)\n'
+            r3 = pool.solve_smt2(unsafe_opt, timeout_ms=5000)
+            self.assertEqual((r3["mode"], r3["verdict"]), ("oneshot_fallback", "sat"))
+            self.assertIn("global-declarations", r3["fallback_reason"])
+
+            # Existing persistent worker stays healthy and reused.
+            r4 = pool.solve_smt2(clean, timeout_ms=5000)
+            self.assertEqual((r4["mode"], r4["verdict"]), ("pool", "unsat"))
+            self.assertEqual(pool.spawned_total, 1)
+            self.assertEqual(pool.fallback_total, 2)
+
+    def test_bmc_solve_pooled_parity_with_fresh_process(self):
+        graph = json.loads(COUNTER_MODEL.read_text(encoding="utf-8"))
+        graph["check"]["max_steps"] = 4
+        schedule = Schedule(graph, deadlock=True)
+        with SolverPool(Z3, jobs=1, policy="arch-a3-bmc") as pool:
+            for depth in range(5):
+                fresh_v, fresh_res = solve(schedule, depth, solver=Z3)
+                pool_v, pool_res = solve(schedule, depth, solver=Z3, pool=pool)
+                self.assertEqual(pool_v, fresh_v)
+                self.assertEqual(pool_res, fresh_res)
+            self.assertEqual(pool.spawned_total, 1)
+            self.assertEqual(pool.completed_total, 5)
+            self.assertEqual(pool.poisoned_total, 0)
+
+        with SolverPool("/missing/z3", jobs=1) as bad_pool:
+            with self.assertRaisesRegex(Failure, "solver_partition_mismatch"):
+                session_run(Z3, 2000, lambda s: s.sat(), pool=bad_pool)
+
+
+@unittest.skipUnless(os.name == "posix", "mock executable script")
+class AdversarialMockSolverTests(unittest.TestCase):
+    def _simple_smt(self):
+        return "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n(assert (= x x))\n(check-sat)\n"
+
+    def test_windows_z3_550_mock_and_sentinel_inside_model_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_sentinel.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0 - 64 bit")\\r\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        tag = s[7:-2]
+        if tag.startswith("END-"):
+            # Embed literal END-<nonce> inside a string literal and inside parens before real sentinel!
+            sys.stdout.write('sat\\n')
+            sys.stdout.write(f'((s "{tag}\\n{tag}"))\\n')
+            sys.stdout.write(f'{tag}\\n')
+            sys.stdout.flush()
+        else:
+            sys.stdout.write(f'{tag}\\n')
+            sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="sentinel-test", restore_memory_option=True) as pool:
+                for _ in range(3):
+                    res = pool.solve_smt2(self._simple_smt(), timeout_ms=5000, need_model=True)
+                    self.assertEqual(res["verdict"], "sat", res)
+                    self.assertEqual(res["status"], "failed", res)
+                    self.assertEqual(res["solver_version"], "5.5.0 - 64 bit")
+                    self.assertIn("((s ", res["payload"])
+                self.assertEqual(pool.spawned_total, 1)
+                self.assertEqual(pool.completed_total, 3)
+
+    def test_unsolicited_stderr_poisons_and_kills_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pids_file = t / "pids.txt"
+            mock = _make_mock_solver(
+                t,
+                "mock_stderr.py",
+                f"""
+pid_log = {str(pids_file)!r}
+with open(pid_log, "a", encoding="utf-8") as f:
+    f.write(f"{{os.getpid()}}\\n")
+index = sum(1 for _ in open(pid_log, encoding="utf-8"))
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        tag = s[7:-2]
+        if tag.startswith("END-"):
+            if index == 1:
+                sys.stderr.write("warning: poisoned!\\n")
+                sys.stderr.flush()
+            sys.stdout.write("unsat\\n")
+        sys.stdout.write(tag + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="stderr-poison") as pool:
+                r1 = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                self.assertNotEqual(r1["status"], "proved", r1)
+                pids = [int(x) for x in pids_file.read_text(encoding="utf-8").splitlines() if x.strip()]
+                self.assertEqual(len(pids), 1)
+                self.assertTrue(_wait_pid_dead(pids[0]))
+
+                r2 = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                self.assertEqual((r2["status"], r2["verdict"]), ("proved", "unsat"), r2)
+                self.assertEqual(pool.spawned_total, 2)
+                self.assertEqual(pool.poisoned_total, 1)
+
+    def test_malformed_crash_and_missing_ack_reject_and_recover(self):
+        modes = [
+            "trailing_after_unsat",
+            "crash_after_verdict",
+            "error_response",
+            "bad_ack",
+            "unexpected_before_begin",
+        ]
+        for mode in modes:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                pids_file = t / "pids.txt"
+                mock = _make_mock_solver(
+                    t,
+                    "mock_bad.py",
+                    f"""
+MODE = {mode!r}
+pid_log = {str(pids_file)!r}
+with open(pid_log, "a", encoding="utf-8") as f:
+    f.write(f"{{os.getpid()}}\\n")
+index = sum(1 for _ in open(pid_log, encoding="utf-8"))
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        tag = s[7:-2]
+        if index == 1:
+            if tag.startswith("BEGIN-") and MODE == "unexpected_before_begin":
+                sys.stdout.write("garbage\\n" + tag + "\\n")
+                sys.stdout.flush()
+                continue
+            if tag.startswith("END-"):
+                if MODE == "trailing_after_unsat":
+                    sys.stdout.write("unsat\\nextra_token\\n" + tag + "\\n")
+                elif MODE == "crash_after_verdict":
+                    sys.stdout.write("unsat\\n")
+                    sys.stdout.flush()
+                    os._exit(1)
+                elif MODE == "error_response":
+                    sys.stdout.write('unsat\\n(error "boom")\\n' + tag + "\\n")
+                elif MODE == "bad_ack":
+                    sys.stdout.write("unsat\\n" + tag + "\\n")
+                else:
+                    sys.stdout.write("unsat\\n" + tag + "\\n")
+                sys.stdout.flush()
+                continue
+            if tag.startswith("ACK-") and MODE == "bad_ack":
+                sys.stdout.write("ACK-wrong\\n")
+                sys.stdout.flush()
+                continue
+        if tag.startswith("END-"):
+            sys.stdout.write("unsat\\n")
+        sys.stdout.write(tag + "\\n")
+        sys.stdout.flush()
+""",
+                )
+                with SolverPool(str(mock), jobs=1, policy=f"bad-{mode}") as pool:
+                    r1 = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                    self.assertNotEqual(r1["status"], "proved", (mode, r1))
+                    pids = [int(x) for x in pids_file.read_text(encoding="utf-8").splitlines() if x.strip()]
+                    self.assertTrue(_wait_pid_dead(pids[0]), f"worker leaked in mode {mode}")
+
+                    r2 = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                    self.assertEqual((r2["status"], r2["verdict"]), ("proved", "unsat"), (mode, r2))
+
+    def test_timeout_cancel_output_overflow_and_blocked_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pid_sleep = t / "pid_sleep"
+            mock_sleep = _make_mock_solver(
+                t,
+                "mock_sleep.py",
+                f"""
+with open({str(pid_sleep)!r}, "w", encoding="utf-8") as _pf:
+    _pf.write(str(os.getpid()))
+    _pf.flush()
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        time.sleep(20)
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock_sleep), jobs=1, policy="timeout-test") as pool:
+                t0 = time.monotonic()
+                res = pool.solve_smt2(self._simple_smt(), timeout_ms=600)
+                self.assertEqual(res["status"], "timeout", res)
+                self.assertLess(time.monotonic() - t0, 3.0)
+                self.assertTrue(_wait_pid_dead(int(pid_sleep.read_text())))
+
+                t1 = time.monotonic()
+                res_cancel = pool.solve_smt2(
+                    self._simple_smt(),
+                    timeout_ms=5000,
+                    cancelled=lambda: time.monotonic() - t1 > 0.25,
+                )
+                self.assertEqual(res_cancel["verdict"], "cancelled", res_cancel)
+                self.assertLess(time.monotonic() - t1, 3.0)
+                self.assertTrue(_wait_pid_dead(int(pid_sleep.read_text())))
+
+            pid_flood = t / "pid_flood"
+            mock_flood = _make_mock_solver(
+                t,
+                "mock_flood.py",
+                f"""
+with open({str(pid_flood)!r}, "w", encoding="utf-8") as _pf:
+    _pf.write(str(os.getpid()))
+    _pf.flush()
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("A" * 200000 + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock_flood), jobs=1, policy="overflow-test", max_output_bytes=32768) as pool:
+                res_ov = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                self.assertEqual(res_ov["verdict"], "output_overflow", res_ov)
+                self.assertEqual(res_ov["payload"], "")
+                self.assertTrue(_wait_pid_dead(int(pid_flood.read_text())))
+
+            pid_blocked = t / "pid_blocked"
+            mock_blocked = _make_mock_solver(
+                t,
+                "mock_blocked.py",
+                f"""
+with open({str(pid_blocked)!r}, "w", encoding="utf-8") as _pf:
+    _pf.write(str(os.getpid()))
+    _pf.flush()
+# Complete one quick obligation so Python startup is finished and pid is recorded,
+# then stop reading stdin on the next obligation so large writes truly block.
+ack_count = 0
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "ACK-'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+        ack_count += 1
+        if ack_count >= 1:
+            time.sleep(20)
+            break
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            big_smt = "(set-logic QF_BV)\n" + ("(declare-const v" + "0" * 100 + " Bool)\n") * 2000 + "(check-sat)\n"
+            with SolverPool(str(mock_blocked), jobs=1, policy="blocked-write") as pool:
+                warm = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                self.assertEqual((warm["status"], warm["verdict"]), ("proved", "unsat"), warm)
+                t2 = time.monotonic()
+                res_blk = pool.solve_smt2(big_smt, timeout_ms=600)
+                self.assertEqual(res_blk["status"], "timeout", res_blk)
+                self.assertLess(time.monotonic() - t2, 3.0)
+                self.assertTrue(_wait_pid_dead(int(pid_blocked.read_text())))
+
+    def test_pending_queue_bound_rejects_excess(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_slow.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        time.sleep(0.35)
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="queue-bound") as pool:
+                results = [None] * 6
+                threads = []
+
+                def worker(idx):
+                    results[idx] = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+
+                for i in range(6):
+                    th = threading.Thread(target=worker, args=(i,))
+                    th.start()
+                    threads.append(th)
+                    time.sleep(0.01)
+                for th in threads:
+                    th.join()
+                self.assertTrue(any(r["verdict"] == "queue_full" for r in results), results)
+
+
+if __name__ == "__main__":
+    unittest.main()

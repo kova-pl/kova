@@ -1,0 +1,501 @@
+//! Persistent bounded Z3 worker pool with reset-isolated sessions.
+//!
+//! Ownership is strictly per verification invocation and partitioned by
+//! resolved solver executable, version, and verification policy.
+//! No daemon-global solver state is kept.
+package stage1.verify.z3_pool
+
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, VcDeadline, VERIFY_STATUS_SOLVER_ERROR, z3_run_with_deadline}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, starts_with, trim}
+import std.time.{Instant}
+
+pub const Z3_POOL_MAX_WORKERS: i64 = 8
+pub const Z3_POOL_RECYCLE_OBLIGATIONS: i64 = 128
+pub const Z3_POOL_MAX_OUTPUT_BYTES: i64 = 4194304
+pub const Z3_POOL_MEMORY_LIMIT_MIB: i64 = 512
+pub const Z3_POOL_PENDING_MULTIPLIER: i64 = 2
+
+pub struct Z3PoolConfig {
+    pub solver: String,
+    pub policy: String,
+    pub solver_version: String,
+    pub configured_jobs: i64,
+    pub timeout_ms: i64,
+}
+
+pub struct Z3Pool {
+    pub config: Z3PoolConfig,
+    pub partition_key: String,
+    pub max_workers: i64,
+    pub max_pending: i64,
+    pub recycle_limit: i64,
+    pub max_output_bytes: i64,
+    pub memory_limit_mib: i64,
+    pub nonce_seq: i64,
+    pub completed_total: i64,
+    pub poisoned_total: i64,
+    pub recycled_total: i64,
+    pub fallback_total: i64,
+    pub enabled: bool,
+    pub persistent_supported: bool,
+    pub closed: bool,
+}
+
+pub fn z3_pool_partition_key(solver: String, solver_version: String, policy: String) -> String {
+    return fmt_i64(byte_len(solver)) + ":" + solver + "|" +
+        fmt_i64(byte_len(solver_version)) + ":" + solver_version + "|" +
+        fmt_i64(byte_len(policy)) + ":" + policy
+}
+
+pub fn z3_pool_config(solver: String, solver_version: String, policy: String,
+                      configured_jobs: i64, timeout_ms: i64) -> Z3PoolConfig {
+    let jobs = if configured_jobs < 1 { 1 }
+        else if configured_jobs > Z3_POOL_MAX_WORKERS { Z3_POOL_MAX_WORKERS }
+        else { configured_jobs }
+    return Z3PoolConfig {
+        solver: solver,
+        policy: policy,
+        solver_version: solver_version,
+        configured_jobs: jobs,
+        timeout_ms: timeout_ms,
+    }
+}
+
+pub fn z3_pool_open(config: Z3PoolConfig) -> Z3Pool {
+    let workers = if config.configured_jobs < 1 { 1 }
+        else if config.configured_jobs > Z3_POOL_MAX_WORKERS { Z3_POOL_MAX_WORKERS }
+        else { config.configured_jobs }
+    let enabled = config.solver != "" && workers > 0 && config.timeout_ms > 0
+    // Keep persistent supervision gated off until std.process.Child provides
+    // deadline-bounded pipe read/write and cross-platform child_spawn support.
+    // While false, every obligation uses the bounded one-shot fallback path
+    // with identical 4 MiB output cap and absolute monotonic VcDeadline.
+    return Z3Pool {
+        config: config,
+        partition_key: z3_pool_partition_key(config.solver, config.solver_version, config.policy),
+        max_workers: workers,
+        max_pending: workers * Z3_POOL_PENDING_MULTIPLIER,
+        recycle_limit: Z3_POOL_RECYCLE_OBLIGATIONS,
+        max_output_bytes: Z3_POOL_MAX_OUTPUT_BYTES,
+        memory_limit_mib: Z3_POOL_MEMORY_LIMIT_MIB,
+        nonce_seq: 0,
+        completed_total: 0,
+        poisoned_total: 0,
+        recycled_total: 0,
+        fallback_total: 0,
+        enabled: enabled,
+        persistent_supported: false,
+        closed: false,
+    }
+}
+
+fn z3_pool_is_ws(c: i64) -> bool {
+    return c == 32 || c == 9 || c == 13 || c == 10
+}
+
+fn z3_pool_is_delim(c: i64) -> bool {
+    return c == 40 || c == 41 || c == 59 || c == 34 || c == 124 || z3_pool_is_ws(c)
+}
+
+fn z3_pool_is_digits(s: String) -> bool {
+    let n = byte_len(s)
+    if n == 0 { return false }
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn z3_pool_is_forbidden_cmd(head: String) -> bool {
+    return head == "exit" || head == "reset" || head == "reset-assertions" ||
+        head == "echo" || head == "include" || head == "get-info" ||
+        head == "get-option" || head == "set-info" || head == "simplify" ||
+        head == "apply" || head == "eval" || head == "check-sat-using" ||
+        head == "help" || starts_with(head, "dbg-")
+}
+
+fn z3_pool_is_forbidden_nested(head: String) -> bool {
+    return head == "exit" || head == "reset" || head == "reset-assertions" ||
+        head == "echo" || head == "include" || head == "set-option"
+}
+
+fn z3_pool_is_allowed_cmd(head: String) -> bool {
+    return head == "set-logic" || head == "set-option" || head == "declare-sort" ||
+        head == "define-sort" || head == "declare-const" || head == "declare-fun" ||
+        head == "define-fun" || head == "define-fun-rec" || head == "define-funs-rec" ||
+        head == "declare-datatype" || head == "declare-datatypes" || head == "assert" ||
+        head == "push" || head == "pop" || head == "check-sat" ||
+        head == "get-value" || head == "get-model" || head == "minimize" ||
+        head == "maximize" || head == "get-assertions" || head == "get-unsat-core"
+}
+
+fn z3_pool_is_approved_option(opt: String) -> bool {
+    return opt == ":produce-models" || opt == ":smt.relevancy" ||
+        opt == ":rlimit" || opt == ":timeout" ||
+        opt == ":smt.random_seed" || opt == ":random-seed"
+}
+
+fn z3_pool_validate_set_option(tok_count: i64, opt: String, val: String) -> Option[String] {
+    if tok_count != 3 { return Some("malformed set-option arity") }
+    if !z3_pool_is_approved_option(opt) {
+        return Some("unapproved option: " + opt)
+    }
+    if opt == ":produce-models" {
+        if val != "true" && val != "false" {
+            return Some("invalid boolean value for :produce-models")
+        }
+        return None
+    }
+    if !z3_pool_is_digits(val) {
+        return Some("invalid integer value for " + opt)
+    }
+    return None
+}
+
+/// Validate that an SMT-LIB2 script contains only approved commands and options
+/// and cannot disrupt persistent worker reset isolation or echo framing.
+/// Scripts returning `(false, reason)` must fall back to bounded one-shot execution.
+pub fn z3_smt2_pool_safe(smt2: String) -> (bool, String) {
+    let n = byte_len(smt2)
+    if n == 0 { return (false, "empty SMT script") }
+    let mut i: i64 = 0
+    let mut cmd_count: i64 = 0
+    while i < n {
+        let c = byte_at(smt2, i)
+        if c == 0 { return (false, "NUL byte in SMT script") }
+        if z3_pool_is_ws(c) {
+            i += 1
+            continue
+        }
+        if c == 59 {
+            while i < n && byte_at(smt2, i) != 10 {
+                if byte_at(smt2, i) == 0 { return (false, "NUL byte in SMT script") }
+                i += 1
+            }
+            continue
+        }
+        if c != 40 {
+            return (false, "unexpected token outside command")
+        }
+        let mut depth: i64 = 0
+        let mut top_tok_count: i64 = 0
+        let mut top_head = ""
+        let mut top_opt = ""
+        let mut top_val = ""
+        let mut expect_head_depth: i64 = -1
+        let mut head_seen_stack = DomainVec[i64].with_capacity(8)
+        while i < n {
+            let ch = byte_at(smt2, i)
+            if ch == 0 {
+                head_seen_stack.destroy()
+                return (false, "NUL byte in SMT script")
+            }
+            if z3_pool_is_ws(ch) {
+                i += 1
+                continue
+            }
+            if ch == 59 {
+                while i < n && byte_at(smt2, i) != 10 {
+                    if byte_at(smt2, i) == 0 {
+                        head_seen_stack.destroy()
+                        return (false, "NUL byte in SMT script")
+                    }
+                    i += 1
+                }
+                continue
+            }
+            if ch == 40 {
+                depth += 1
+                head_seen_stack.push(depth)
+                expect_head_depth = depth
+                i += 1
+                continue
+            }
+            if ch == 41 {
+                if head_seen_stack.len() > 0 && head_seen_stack.index_get(head_seen_stack.len() - 1) == depth {
+                    let _ = head_seen_stack.pop()
+                }
+                expect_head_depth = if head_seen_stack.len() > 0 { head_seen_stack.index_get(head_seen_stack.len() - 1) } else { -1 }
+                depth -= 1
+                i += 1
+                if depth == 0 { break }
+                continue
+            }
+            let mut tok = ""
+            if ch == 34 {
+                let start = i
+                i += 1
+                let mut closed = false
+                while i < n {
+                    let sc = byte_at(smt2, i)
+                    if sc == 0 {
+                        head_seen_stack.destroy()
+                        return (false, "NUL byte in SMT string")
+                    }
+                    if sc == 34 {
+                        if i + 1 < n && byte_at(smt2, i + 1) == 34 {
+                            i += 2
+                            continue
+                        }
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed {
+                    head_seen_stack.destroy()
+                    return (false, "unclosed string literal")
+                }
+                tok = byte_slice(smt2, start, i)
+            } else if ch == 124 {
+                let start = i
+                i += 1
+                let mut closed = false
+                while i < n {
+                    let qc = byte_at(smt2, i)
+                    if qc == 0 {
+                        head_seen_stack.destroy()
+                        return (false, "NUL byte in SMT symbol")
+                    }
+                    if qc == 124 {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                    i += 1
+                }
+                if !closed {
+                    head_seen_stack.destroy()
+                    return (false, "unclosed quoted symbol")
+                }
+                tok = byte_slice(smt2, start, i)
+            } else {
+                let start = i
+                while i < n && !z3_pool_is_delim(byte_at(smt2, i)) {
+                    if byte_at(smt2, i) == 0 {
+                        head_seen_stack.destroy()
+                        return (false, "NUL byte in SMT token")
+                    }
+                    i += 1
+                }
+                tok = byte_slice(smt2, start, i)
+            }
+            if expect_head_depth == depth {
+                if head_seen_stack.len() > 0 && head_seen_stack.index_get(head_seen_stack.len() - 1) == depth {
+                    let _ = head_seen_stack.pop()
+                }
+                expect_head_depth = if head_seen_stack.len() > 0 { head_seen_stack.index_get(head_seen_stack.len() - 1) } else { -1 }
+                if depth > 1 && z3_pool_is_forbidden_nested(tok) {
+                    head_seen_stack.destroy()
+                    return (false, "forbidden nested command: " + tok)
+                }
+            }
+            if depth == 1 {
+                if top_tok_count == 0 { top_head = tok }
+                else if top_tok_count == 1 { top_opt = tok }
+                else if top_tok_count == 2 { top_val = tok }
+                top_tok_count += 1
+            }
+        }
+        head_seen_stack.destroy()
+        if depth != 0 { return (false, "unbalanced parentheses") }
+        if top_tok_count == 0 { return (false, "empty command form") }
+        if z3_pool_is_forbidden_cmd(top_head) {
+            return (false, "forbidden command: " + top_head)
+        }
+        if !z3_pool_is_allowed_cmd(top_head) {
+            return (false, "unapproved command: " + top_head)
+        }
+        if top_head == "set-option" {
+            if let Some(opt_err) = z3_pool_validate_set_option(top_tok_count, top_opt, top_val) {
+                return (false, opt_err)
+            }
+        }
+        cmd_count += 1
+    }
+    if cmd_count == 0 { return (false, "empty SMT script") }
+    return (true, "")
+}
+
+pub fn z3_pool_next_nonce(mut self: Z3Pool) -> String {
+    self.nonce_seq += 1
+    let raw = self.partition_key + "#" + fmt_i64(self.nonce_seq) + "#" + fmt_i64(Instant.now().as_ns())
+    return byte_slice(blake3_hex(raw), 0, 32)
+}
+
+pub fn z3_pool_build_preamble(nonce: String, rlimit: i64, timeout_ms: i64, seed: i64) -> String {
+    let safe_rlimit = if rlimit > 0 { rlimit } else { 0 }
+    let safe_timeout = if timeout_ms > 0 { timeout_ms } else { 1 }
+    return "(reset)\n" +
+        "(set-option :produce-models true)\n" +
+        "(set-option :smt.relevancy 2)\n" +
+        "(set-option :smt.random_seed " + fmt_i64(seed) + ")\n" +
+        "(set-option :rlimit " + fmt_i64(safe_rlimit) + ")\n" +
+        "(set-option :timeout " + fmt_i64(safe_timeout) + ")\n" +
+        "(set-option :memory_max_size " + fmt_i64(Z3_POOL_MEMORY_LIMIT_MIB) + ")\n" +
+        "(echo \"BEGIN-" + nonce + "\")\n"
+}
+
+pub fn z3_pool_build_epilogue(nonce: String) -> String {
+    return "(echo \"END-" + nonce + "\")\n"
+}
+
+pub fn z3_pool_build_reset_ack(nonce: String) -> String {
+    return "(reset)\n(echo \"ACK-" + nonce + "\")\n"
+}
+
+/// Extract the exact payload between top-level `BEGIN-<nonce>` and `END-<nonce>`
+/// (and verify `ACK-<nonce>` when `require_ack` is true). Sentinels inside
+/// strings, quoted symbols, comments, or nested S-expressions never match.
+/// Any unsolicited stderr or output exceeding 4 MiB fails closed.
+pub fn z3_pool_extract_frame(stdout_s: String, stderr_s: String,
+                             nonce: String, require_ack: bool) -> Result[String, String] {
+    if stderr_s != "" {
+        return Err("unsolicited stderr poisoned worker")
+    }
+    let total_bytes = byte_len(stdout_s) + byte_len(stderr_s)
+    if total_bytes > Z3_POOL_MAX_OUTPUT_BYTES {
+        return Err("solver output exceeded 4 MiB cap")
+    }
+    let begin_mark = "BEGIN-" + nonce
+    let end_mark = "END-" + nonce
+    let ack_mark = "ACK-" + nonce
+    let n = byte_len(stdout_s)
+    let mut pos: i64 = 0
+    let mut stage: i64 = 0
+    let mut depth: i64 = 0
+    let mut in_string = false
+    let mut in_quoted = false
+    let mut payload = ""
+    while pos < n {
+        let mut line_end = pos
+        while line_end < n && byte_at(stdout_s, line_end) != 10 {
+            line_end += 1
+        }
+        let has_nl = line_end < n
+        let raw_line = byte_slice(stdout_s, pos, line_end)
+        let line_with_nl = if has_nl { raw_line + "\n" } else { raw_line }
+        let stripped = trim(raw_line)
+        let top_level = depth == 0 && !in_string && !in_quoted
+
+        if stage == 0 {
+            if stripped == "" || starts_with(stripped, ";") {
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            if top_level && stripped == begin_mark {
+                stage = 1
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            return Err("unexpected output before BEGIN sentinel")
+        }
+
+        if stage == 1 {
+            if top_level && stripped == end_mark {
+                stage = if require_ack { 2 } else { 3 }
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            // Advance lexical state across raw_line so sentinels inside strings/models never match.
+            let rlen = byte_len(raw_line)
+            let mut k: i64 = 0
+            while k < rlen {
+                let c = byte_at(raw_line, k)
+                if in_string {
+                    if c == 34 {
+                        if k + 1 < rlen && byte_at(raw_line, k + 1) == 34 {
+                            k += 2
+                            continue
+                        }
+                        in_string = false
+                    }
+                    k += 1
+                    continue
+                }
+                if in_quoted {
+                    if c == 124 { in_quoted = false }
+                    k += 1
+                    continue
+                }
+                if c == 59 { break }
+                if c == 34 { in_string = true }
+                else if c == 124 { in_quoted = true }
+                else if c == 40 { depth += 1 }
+                else if c == 41 {
+                    depth -= 1
+                    if depth < 0 { return Err("unbalanced closing parenthesis in solver frame") }
+                }
+                k += 1
+            }
+            payload = payload + line_with_nl
+            pos = if has_nl { line_end + 1 } else { n }
+            continue
+        }
+
+        if stage == 2 {
+            if stripped == "" || starts_with(stripped, ";") {
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            if top_level && stripped == ack_mark {
+                stage = 3
+                pos = if has_nl { line_end + 1 } else { n }
+                continue
+            }
+            return Err("missing or unexpected post-reset ACK sentinel")
+        }
+
+        if stripped != "" && !starts_with(stripped, ";") {
+            return Err("unexpected trailing output after frame terminator")
+        }
+        pos = if has_nl { line_end + 1 } else { n }
+    }
+    if stage == 0 { return Err("missing BEGIN sentinel") }
+    if stage == 1 { return Err("missing END sentinel") }
+    if stage == 2 { return Err("missing ACK sentinel") }
+    if depth != 0 || in_string || in_quoted {
+        return Err("unclosed S-expression inside solver frame")
+    }
+    return Ok(payload)
+}
+
+pub fn z3_pool_run_with_deadline(self: Z3Pool, smt2: String, need_model: bool,
+                                  params: DomainVec[SmtParamInfo], deadline: VcDeadline,
+                                  definitions: String, shrink: bool) -> Z3RunResult {
+    if !self.enabled || self.closed {
+        return Z3RunResult {
+            status: VERIFY_STATUS_SOLVER_ERROR,
+            raw_verdict: "solver_error",
+            raw_output: "",
+            error_msg: "z3 worker pool is not initialized or already closed",
+            elapsed_ms: deadline.elapsed_ms(),
+            counterexample: DomainVec[CounterexampleBinding].new(),
+        }
+    }
+    // Check SMT-LIB2 safety before any persistent dispatch; unsafe scripts
+    // (embedded exit/reset/echo or unapproved options) fall back to one-shot.
+    let (_safe, _reason) = z3_smt2_pool_safe(smt2)
+    return z3_run_with_deadline(
+        self.config.solver, smt2, need_model, params, deadline, definitions, shrink
+    )
+}
+
+pub fn z3_pool_run(self: Z3Pool, smt2: String, need_model: bool,
+                   params: DomainVec[SmtParamInfo], timeout_ms: i64,
+                   definitions: String, shrink: bool) -> Z3RunResult {
+    let deadline = VcDeadline.new(timeout_ms)
+    return z3_pool_run_with_deadline(self, smt2, need_model, params, deadline, definitions, shrink)
+}
+
+pub fn z3_pool_close(self: Z3Pool) -> void {
+    let _ = self
+}

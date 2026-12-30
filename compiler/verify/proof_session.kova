@@ -14,7 +14,8 @@ import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, Used
     hir_fn_fingerprint}
 import stage1.verify.smt_emit.{SmtParamInfo, smt_type_from_hir}
 import stage1.verify.semantic_closure.{semantic_field}
-import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, z3_run_with_witness, VERIFY_STATUS_PROVED,
+import stage1.verify.z3_pool.{Z3Pool, z3_pool_config, z3_pool_open, z3_pool_run, z3_pool_close}
+import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, VERIFY_STATUS_PROVED,
     VERIFY_STATUS_FAILED, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_UNKNOWN}
 import stage1.verify.proof_api
 import std.collections.{Vec}
@@ -268,8 +269,8 @@ pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f
     return FunctionProof.new(key, hir_build_fn_vcs_with_rlimit(hir, contracts, f.def_id, file, session.unroll, session.rlimit), false)
 }
 
-fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
-                 definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
+pub fn solve_vc_pooled(pool: Z3Pool, session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
+                       definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
     let premise = goal.kind == "premise_consistency"
     let expected = if premise { "sat" } else { "unsat" }
     let logical = SiteKey { function_key: vc_context, operation_id: blake3_hex(goal.semantic_smt),
@@ -283,7 +284,7 @@ fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
             raw_verdict: expected, raw_output: expected, error_msg: "", elapsed_ms: 0,
             counterexample: DomainVec[CounterexampleBinding].new() }, !restored)
     }
-    let result = z3_run_with_witness(session.solver, goal.smt2, !premise, goal.params, session.timeout_ms, definitions, shrink)
+    let result = z3_pool_run(pool, goal.smt2, !premise, goal.params, session.timeout_ms, definitions, shrink)
     // SAT is only evidence of a consistent entry domain. Keep it inside
     // complete function records, never as a standalone positive proof.
     if reusable && !premise && result.raw_verdict == "unsat" && result.error_msg == "" &&
@@ -291,6 +292,14 @@ fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
         let _ = publish_proved(session.root, key, expected)
     }
     return (result, false)
+}
+
+fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
+            definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
+    let cfg = z3_pool_config(session.solver, "session", session.policy, 1, session.timeout_ms)
+    let pool = z3_pool_open(cfg)
+    defer z3_pool_close(pool)
+    return solve_vc_pooled(pool, session, vc_context, goal, definitions, shrink, restored, reusable)
 }
 
 // An operation is identified within its function by the typed HIR order,
