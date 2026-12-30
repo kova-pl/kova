@@ -5,7 +5,7 @@ package kova_stage1
 
 import driver_stdio.{bmeta_quote}
 import llvm_ir_lower.{LilLowerOptions}
-import llvm_ir_tv.{tv_validate_llvm}
+import llvm_ir_tv.{tv_validate_artifact}
 import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64}
 import kova_hir_model
@@ -103,6 +103,32 @@ pub fn build_prove_package(db: QueryDb, pid: u32, solver: String) -> Result[i64,
     if !db.publish_proof_facts(pid, rows) { return Ok(0) }
     let _ = db.query_pkg_artifact(pid)?
     return Ok(rows.len())
+}
+
+// Independently lower the current HIR with only live, eligible facts. This
+// also accounts for pre-existing local range optimizations and split pods.
+// Comparing the complete blob prevents moving one flag to a sibling operation.
+pub fn tv_validate_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                        ir: String) -> Result[TranslationReceiptV1, String] {
+    if hir_i64(pid) >= db.pkgs.len() { return Err("TV: missing package") }
+    if opts.target.triple != "" && opts.target.triple != db.config().target.triple {
+        return Err("TV: target differs from HIR layout")
+    }
+    let idx = hir_i64(pid)
+    let he = db.pkg_hirs.index_get(idx)
+    if !he.has_hir || he.error_count != 0 || !db.verify_pkg_deps_green(pid, he.meta.deps) {
+        return Err("TV: stale input HIR")
+    }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    for id in db.pkgs.index_get(idx).file_ids { paths.push(db.files.index_get(hir_i64(id)).path) }
+    let plan = db.query_pco_plan(pid)
+    let expected = query_encode_with_plan(he.hir, paths, db.config().emit_contracts, plan)?
+    defer expected.drop()
+    if let Some(p) = plan {
+        return tv_validate_artifact(expected, p.receipt, p.rows.len(), blob, opts, ir)
+    }
+    return tv_validate_artifact(expected, "", 0, blob, opts, ir)
 }
 
 pub fn build_validate_translation(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
