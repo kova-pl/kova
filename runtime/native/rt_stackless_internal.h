@@ -136,7 +136,7 @@ typedef struct keel_sl_sched_layout {
     uint8_t draining;
     uint8_t reserved[5];
     uint64_t owner;
-    uint64_t ready_count, rejected_cap, admission, cleanup_count;
+    uint64_t ready_count, rejected_cap, admission, cleanup_count, parked_count;
 } keel_sl_sched_layout_t;
 
 /* The same intrusive header travels between local, injected, pinned and
@@ -213,7 +213,8 @@ _Static_assert(offsetof(keel_sl_sched_layout_t, local) == 104, "StacklessSched.l
 _Static_assert(offsetof(keel_sl_sched_layout_t, shutdown) == 105, "StacklessSched.shutdown @ +105");
 _Static_assert(offsetof(keel_sl_sched_layout_t, draining) == 106, "StacklessSched.draining @ +106");
 _Static_assert(offsetof(keel_sl_sched_layout_t, owner) == 112, "StacklessSched.owner @ +112");
-_Static_assert(sizeof(keel_sl_sched_layout_t) == 152, "StacklessSched size");
+_Static_assert(offsetof(keel_sl_sched_layout_t, parked_count) == 152, "StacklessSched.parked_count");
+_Static_assert(sizeof(keel_sl_sched_layout_t) == 160, "StacklessSched size");
 
 _Static_assert(offsetof(keel_sl_task_layout_t, slab) == 40, "StacklessTask.slab @ +40");
 _Static_assert(offsetof(keel_sl_task_layout_t, envelope) == 48, "StacklessTask.envelope @ +48");

@@ -49,7 +49,8 @@ const S_READY_COUNT: usize = 120
 const S_REJECTED_CAP: usize = 128
 const S_ADMISSION: usize = 136
 const S_CLEANUP_COUNT: usize = 144
-const S_SCHED_BYTES: usize = 152
+const S_PARKED_COUNT: usize = 152
+const S_SCHED_BYTES: usize = 160
 
 // The intrusive timer node is first so the timer pop returns the task address.
 const T_SLAB: usize = 40
@@ -353,16 +354,6 @@ fn sl_ready_push(sched: usize, task: usize) {
     sl_write[usize](sched, S_READY_TAIL, task)
 }
 
-fn sl_list_len(head: usize, offset: usize) -> i64 {
-    let mut count: i64 = 0
-    let mut node = head
-    while node != 0 && count < 9223372036854775807 {
-        count += 1
-        node = sl_read[usize](node, offset)
-    }
-    return count
-}
-
 // TLS addresses identify the worker for its whole lifetime. Pin the task,
 // not only the leaf frame, so its caller, pending cleanup and nested frames
 // cannot resume on another carrier. No task is pinned before its first poll.
@@ -398,6 +389,9 @@ fn sl_ready_pop(sched: usize) -> usize {
     return task
 }
 
+// Under S_GATE, the count tracks intrusive membership, including wait
+// registration before the poll commits. Timer-only sleeps are not linked.
+// Worker migration retains T_SCHED. A change of scheduler requires unlink first.
 fn sl_wait_link(sched: usize, task: usize) {
     if sl_read[bool](task, T_WAIT_LINKED) { return }
     let tail = sl_read[usize](sched, S_WAIT_TAIL)
@@ -407,6 +401,7 @@ fn sl_wait_link(sched: usize, task: usize) {
     else { sl_write[usize](tail, T_NEXT_WAIT, task) }
     sl_write[usize](sched, S_WAIT_TAIL, task)
     sl_write[bool](task, T_WAIT_LINKED, true)
+    sl_write[usize](sched, S_PARKED_COUNT, sl_read[usize](sched, S_PARKED_COUNT) + 1)
 }
 
 fn sl_wait_unlink(sched: usize, task: usize) {
@@ -420,6 +415,7 @@ fn sl_wait_unlink(sched: usize, task: usize) {
     sl_write[usize](task, T_PREV_WAIT, 0)
     sl_write[usize](task, T_NEXT_WAIT, 0)
     sl_write[bool](task, T_WAIT_LINKED, false)
+    sl_write[usize](sched, S_PARKED_COUNT, sl_read[usize](sched, S_PARKED_COUNT) - 1)
 }
 
 fn sl_detach_parked_locked(sched: usize, task: usize) {
@@ -1131,7 +1127,7 @@ fn sl_finish_reservation_locked(sched: usize, initialized: bool, shutdown: bool,
 @requires(active < 18446744073709551615)
 @ensures(r => r == (if initialized && !shutdown && !rejected { active + 1 } else { active }))
 pub fn replay_reservation(active: usize, initialized: bool, shutdown: bool, rejected: bool) -> usize {
-    let mut storage: [19]usize = [0; 19]
+    let mut storage: [20]usize = [0; 20]
     let sched = builtin.addr(builtin.stack_addr(storage))
     sl_write[usize](sched, S_ACTIVE, active)
     sl_reserve_locked(sched, active)
@@ -1325,8 +1321,7 @@ fn sl_pressure_snapshot(sched: usize, out: usize) {
         snapshot.active = builtin.lossy_to[i64](sl_read[usize](sched, S_ACTIVE))
         snapshot.limit = builtin.lossy_to[i64](sl_read[usize](sched, S_LIMIT))
         snapshot.ready_depth = builtin.lossy_to[i64](sl_read[usize](sched, S_READY_COUNT))
-        let parked_head = sl_read[usize](sched, S_WAIT_HEAD)
-        snapshot.parked_depth = sl_list_len(parked_head, T_NEXT_WAIT)
+        snapshot.parked_depth = builtin.lossy_to[i64](sl_read[usize](sched, S_PARKED_COUNT))
         snapshot.destroying_depth = builtin.lossy_to[i64](sl_read[usize](sched, S_CLEANUP_COUNT))
         snapshot.rejected_hard_cap = builtin.lossy_to[i64](sl_read[usize](sched, S_REJECTED_CAP))
         sl_unlock(sched)
