@@ -2034,25 +2034,45 @@ fn qbuild_resolve_search_archive(name: String, dirs: DomainVec[String]) -> Strin
     return qbuild_find_in_dirs(name, dirs)
 }
 
-fn qbuild_collect_env_link_dirs() -> DomainVec[String] {
-    let dirs = DomainVec[String].new()
+fn qbuild_append_env_link_dirs(dirs: DomainVec[String], target: String) -> void {
     let os = unsafe { keel_rt_host_os() }
-    let sep = if os == "windows" { ";" } else { ":" }
-    let lib = unsafe { keel_env_get("LIB") }
-    if !str_eq(lib, "") {
-        let parts = domain_split(lib, sep)
+    let is_windows = str_eq(os, "windows") || contains(target, "windows")
+    if is_windows {
+        let lib = unsafe { keel_env_get("LIB") }
+        if !str_eq(lib, "") {
+            let parts = domain_split(lib, ";")
+            defer parts.drop()
+            for part in parts {
+                if !str_eq(part, "") && query_stat_file(part).exists { dirs.push(part) }
+            }
+        }
+        return
+    }
+    if contains(target, "wasm") { return }
+    let lib_path = unsafe { keel_env_get("LIBRARY_PATH") }
+    if !str_eq(lib_path, "") {
+        let parts = domain_split(lib_path, ":")
         defer parts.drop()
         for part in parts {
             if !str_eq(part, "") && query_stat_file(part).exists { dirs.push(part) }
         }
     }
-    return dirs
 }
 
-fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) -> Result[(DomainVec[String], DomainVec[String]), String] {
+fn qbuild_append_system_link_dirs(dirs: DomainVec[String], target: String, roots: LilRoots, shared: bool) -> void {
+    let eff_target = if str_eq(target, "") { direct_host_default_triple() } else { target }
+    if !contains(eff_target, "linux") { return }
+    let sys_dir = lil_linux_system_lib_dir(eff_target, roots)
+    if !str_eq(sys_dir, "") && query_stat_file(sys_dir).exists { dirs.push(sys_dir) }
+    let gcc_dir = lil_linux_gcc_lib_dir(eff_target, shared)
+    if !str_eq(gcc_dir, "") && query_stat_file(gcc_dir).exists { dirs.push(gcc_dir) }
+}
+
+fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String, target: String,
+                                       roots: LilRoots, shared: bool) -> Result[(DomainVec[String], DomainVec[String], bool), String] {
     let entries = DomainVec[String].new()
     defer entries.destroy()
-    let dirs = qbuild_collect_env_link_dirs()
+    let dirs = DomainVec[String].new()
     let n = str_len(libraries_str)
     let mut start: i64 = 0
     let mut pos: i64 = 0
@@ -2067,6 +2087,7 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) ->
         }
         pos += 1
     }
+    // 1. Explicit CLI search paths (-L / /LIBPATH:) take precedence in exact order.
     let mut i: i64 = 0
     while i < entries.len() {
         let entry = entries.index_get(i)
@@ -2082,14 +2103,19 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) ->
         } else if starts_with(entry, "/LIBPATH:") && str_len(entry) > 9 {
             let d = str_slice(entry, 9, str_len(entry))
             if !str_eq(d, "") && query_stat_file(d).exists { dirs.push(d) }
-        } else if starts_with(entry, "-LIBPATH:") && str_len(entry) > 10 {
-            let d = str_slice(entry, 10, str_len(entry))
+        } else if starts_with(entry, "-LIBPATH:") && str_len(entry) > 9 {
+            let d = str_slice(entry, 9, str_len(entry))
             if !str_eq(d, "") && query_stat_file(d).exists { dirs.push(d) }
         }
         i += 1
     }
+    // 2. Platform-appropriate env search dirs (LIB on Windows/MSVC only; LIBRARY_PATH on Unix).
+    qbuild_append_env_link_dirs(dirs, target)
+    // 3. Linker-added system search dirs (e.g. Linux syslib + gcc dir from llvm_lower_link.kova).
+    qbuild_append_system_link_dirs(dirs, target, roots, shared)
 
     let files = DomainVec[String].new()
+    let mut uncacheable = false
     i = 0
     while i < entries.len() {
         let entry = entries.index_get(i)
@@ -2104,9 +2130,16 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) ->
         }
         if starts_with(entry, "-l:") {
             let name = if str_len(entry) > 3 { str_slice(entry, 3, str_len(entry)) } else { "" }
+            let explicit_path = path_is_abs(name) || qbuild_has_path_separator(name)
             let resolved = qbuild_resolve_search_archive(name, dirs)
-            if str_eq(resolved, "") { return Err("cannot resolve link archive: " + entry) }
-            files.push(resolved)
+            if !str_eq(resolved, "") {
+                files.push(resolved)
+            } else if explicit_path {
+                return Err("cannot resolve link archive: " + entry)
+            } else {
+                // Bare -l:<name> may reside in an implicit toolchain dir; fail closed on caching.
+                uncacheable = true
+            }
             i += 1
             continue
         }
@@ -2114,7 +2147,12 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) ->
             let name = str_slice(entry, 2, str_len(entry))
             let mut resolved = ""
             if qbuild_link_archive_name(name) {
+                let explicit_path = path_is_abs(name) || qbuild_has_path_separator(name)
                 resolved = qbuild_resolve_search_archive(name, dirs)
+                if str_eq(resolved, "") {
+                    if explicit_path { return Err("cannot resolve link archive: " + entry) }
+                    uncacheable = true
+                }
             } else {
                 resolved = qbuild_find_in_dirs("lib" + name + ".a", dirs)
                 if str_eq(resolved, "") { resolved = qbuild_find_in_dirs(name + ".lib", dirs) }
@@ -2147,7 +2185,7 @@ fn qbuild_collect_external_link_inputs(libraries_str: String, rt_lib: String) ->
         if !query_stat_file(rt_lib).exists { return Err("cannot resolve runtime archive: " + rt_lib) }
         files.push(rt_lib)
     }
-    return Ok((files, dirs))
+    return Ok((files, dirs, uncacheable))
 }
 
 pub fn qbuild_link_archive_content(path: String) -> Result[(String, String), String] {
@@ -2237,9 +2275,10 @@ fn qbuild_link_runtime_plan(cfg: QbuildBackendConfig, backend_opts: LilBackendOp
 }
 
 fn qbuild_resolve_all_link_archives(cfg: QbuildBackendConfig, link_kind: u32, libraries_str: String,
-                                    rt_lib: String) -> Result[(DomainVec[String], DomainVec[String], String), String] {
+                                    rt_lib: String) -> Result[(DomainVec[String], DomainVec[String], String, bool), String] {
+    let target = qbuild_resolve_direct_triple(cfg.target_triple)
     let backend_opts = LilBackendOptions {
-        target: qbuild_resolve_direct_triple(cfg.target_triple),
+        target: target,
         cpu: cfg.env.cpu,
         opt_level: cfg.opt_level,
         sanitizer: cfg.sanitizer,
@@ -2269,7 +2308,9 @@ fn qbuild_resolve_all_link_archives(cfg: QbuildBackendConfig, link_kind: u32, li
         macho_hotpatch: false,
     }
     let roots = host_llvm_default_roots_for(cfg.session)
-    let (ext_files, ext_dirs) = qbuild_collect_external_link_inputs(libraries_str, rt_lib) catch err { return Err(err) }
+    let (ext_files, ext_dirs, uncacheable) = qbuild_collect_external_link_inputs(
+        libraries_str, rt_lib, target, roots, cfg.shared
+    ) catch err { return Err(err) }
     let (rt_pre, rt_post, runtime_profile) = qbuild_link_runtime_plan(cfg, backend_opts, link_kind, roots) catch err {
         ext_files.destroy()
         ext_dirs.destroy()
@@ -2283,14 +2324,17 @@ fn qbuild_resolve_all_link_archives(cfg: QbuildBackendConfig, link_kind: u32, li
     while i < ext_files.len() { archives.push(ext_files.index_get(i)); i += 1 }
     i = 0
     while i < rt_post.len() { archives.push(rt_post.index_get(i)); i += 1 }
-    return Ok((archives, ext_dirs, runtime_profile))
+    return Ok((archives, ext_dirs, runtime_profile, uncacheable))
 }
 
 fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
                            direct_tag: String, cfg: QbuildBackendConfig, objects: DomainVec[String]) -> Result[String, String] {
     let roots = host_llvm_default_roots_for(cfg.session)
-    let (ext_files, ext_dirs) = qbuild_collect_external_link_inputs(backend_opts.libraries, "") catch err { return Err(err) }
+    let (ext_files, ext_dirs, uncacheable) = qbuild_collect_external_link_inputs(
+        backend_opts.libraries, "", backend_opts.target, roots, cfg.shared
+    ) catch err { return Err(err) }
     defer { ext_files.destroy(); ext_dirs.destroy() }
+    if uncacheable { return Ok("") }
     let (rt_pre, rt_post, runtime_profile) = qbuild_link_runtime_plan(cfg, backend_opts, link_kind, roots) catch err { return Err(err) }
     defer { rt_pre.destroy(); rt_post.destroy() }
     let archive_paths = DomainVec[String].new()
@@ -2616,9 +2660,9 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
     }
     let Some(arch_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
     pos += 4
-    let (live_archives, live_dirs, _live_rt) = qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, sess.rt_lib) catch { return None }
+    let (live_archives, live_dirs, _live_rt, live_uncacheable) = qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, sess.rt_lib) catch { return None }
     defer { live_archives.destroy(); live_dirs.destroy() }
-    if live_archives.len() != qdb_i64(arch_cnt_u) { return None }
+    if live_uncacheable || live_archives.len() != qdb_i64(arch_cnt_u) { return None }
     let arch_digest_cache = DomainMap[String, String].new()
     defer arch_digest_cache.destroy()
     let mut ai: i64 = 0
@@ -2715,8 +2759,9 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         }
     }
 
-    let (all_archives, ext_dirs, _rt_profile) = qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, rt_lib) catch { return }
+    let (all_archives, ext_dirs, _rt_profile, arch_uncacheable) = qbuild_resolve_all_link_archives(cfg, link_kind, libraries_str, rt_lib) catch { return }
     defer { all_archives.destroy(); ext_dirs.destroy() }
+    if arch_uncacheable { return }
     i = 0
     while i < ext_dirs.len() {
         let ed = ext_dirs.index_get(i)

@@ -94,9 +94,33 @@ class LaneF2BuildDxTests(unittest.TestCase):
         self.assertIn("if cst.size > QBUILD_MAX_ARCHIVE_HASH_BYTES { return Ok((canonical, \"\")) }", qbuild)
         self.assertIn('if str_eq(cdigest, "") { return Ok("") }', qbuild)
         self.assertIn('if err == "CAS blob exceeds read limit"', lllink)
-        # -l:<name> must search only ordered search dirs, never cwd first (F4).
+        # -l:<name> must search explicit -L /LIBPATH first, then platform env (LIB only on Windows,
+        # LIBRARY_PATH on Unix), then linker-added Linux system/gcc dirs; bare unresolved -l:<name>
+        # must fail closed on caching instead of mis-fingerprinting or falsely rejecting (F4 R2).
         self.assertIn("fn qbuild_resolve_search_archive", qbuild)
         self.assertIn("qbuild_resolve_search_archive(name, dirs)", qbuild)
+        self.assertIn("fn qbuild_append_env_link_dirs", qbuild)
+        self.assertIn("fn qbuild_append_system_link_dirs", qbuild)
+        self.assertIn("lil_linux_system_lib_dir", qbuild)
+        self.assertIn("lil_linux_gcc_lib_dir", qbuild)
+        self.assertIn("pub fn lil_linux_system_lib_dir", lllink)
+        self.assertIn("pub fn lil_linux_gcc_lib_dir", lllink)
+        collect_idx = qbuild.index("fn qbuild_collect_external_link_inputs(")
+        collect_body = qbuild[collect_idx : collect_idx + 3200]
+        self.assertLess(
+            collect_body.index('starts_with(entry, "-L")'),
+            collect_body.index("qbuild_append_env_link_dirs(dirs, target)"),
+        )
+        self.assertLess(
+            collect_body.index("qbuild_append_env_link_dirs(dirs, target)"),
+            collect_body.index("qbuild_append_system_link_dirs(dirs, target, roots, shared)"),
+        )
+        env_idx = qbuild.index("fn qbuild_append_env_link_dirs(")
+        env_body = qbuild[env_idx : env_idx + 900]
+        self.assertIn('if is_windows {', env_body)
+        self.assertIn('keel_env_get("LIB")', env_body)
+        self.assertIn('keel_env_get("LIBRARY_PATH")', env_body)
+        self.assertIn("uncacheable = true", qbuild)
         # Verify archive byte mutation changes the file digest even with identical length.
         a = self.root / "libnative_fixture.a"
         a.write_bytes(b"!<arch>\n" + b"A" * 64)
