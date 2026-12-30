@@ -1,40 +1,33 @@
-# G0C baseline: blocked, no capacity measurement
+# G0C baseline: incomplete
 
-The gate is **not met**. No sustainable-capacity, cycle debt, CPU amplification,
-or telemetry overhead measurement was obtained. `baseline.json` uses `null`
-for unavailable metrics; it is a blocker record, not a reverse-sizing report.
+The capacity gate remains **unmet**. No sustainable capacity, complete reclaim
+cycles, CPU amplification, or telemetry-tier overhead has been measured. The
+adjacent `baseline.json` is a blocker record, not a schema-validated
+reverse-sizing report; its missing metrics are null.
 
-On the inspected machine, `/Users/jihuayu/code/goosedb-kova` was clean at
-`27f0bb0546a504c138f684e140a80648d7e12244`. Its engine catalog implements
-in-memory columnar tables and batch cloning; the observed compaction in the
-engine is foreground vector/batch compaction. The inspected engine exposes no
-identified background storage-compaction debt queue, complete reclaim-cycle
-boundary, or long-lived transactional snapshot pinning interface. It is not
-safe to equate row-vector compaction with background storage debt, or batch
-clones with proven concurrent transactional isolation.
+The approved replacement for `goosedb-kova` is the real `kova-web` server and a
+native Kova file-I/O MVCC/compaction workload. The original goosedb candidate
+was an in-memory columnar OLAP engine; no background storage compaction debt or
+transactional snapshot pinning interface was identified. Its earlier benchmark
+also failed to compile with this compiler.
 
-The existing real benchmark also failed to compile with the requested preview
-compiler. Reproduce from the goosedb checkout:
+The `kova-web` example at revision `3b3bbf6d0905dac4e37bd35dc57260cf318d75dd`
+was copied to a temporary directory in this worktree and built with the preview
+compiler, without modifying the original checkout. A local `/healthz` request
+returned HTTP 200 and the process exited cleanly on SIGTERM. This is a smoke
+check, not a capacity measurement. The HTTP adapter does not yet capture server
+connection or memory debt and deliberately cannot select a configuration in
+its absence.
 
-```sh
-export KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std
-/private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova build --release \
-  bench/kova_bench_main.kova -o /tmp/g11-0c-goosedb-bench \
-  > /tmp/g11-0c-goosedb-build.log 2>&1
-tail -n 80 /tmp/g11-0c-goosedb-build.log
-```
+The compiler was `/private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova`
+(SHA-256 `74ac048d51442c178b07478f3711157ac2a6deab5bb0f36385a7d79a55e8d247`),
+with `KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std` and compiler
+checkout revision `7e2a76e9eb731e2e2ac7f26b011a980047ff010e`. The native
+`mvcc_compaction.kova` probe compiles and creates a real `MemLedger` and
+`AdmissionMgr`; it does not yet implement file I/O, snapshot pins, background
+compaction, or telemetry tiers.
 
-The compiler SHA-256 was
-`74ac048d51442c178b07478f3711157ac2a6deab5bb0f36385a7d79a55e8d247`.
-The build returned 1: E0713 at `bench/kova_bench_main.kova:362,385`, E0208
-at line 817, and post-split CBPIR backend errors in `x.goose.exec.hash_agg`
-and `x.goose.ir.stats.selectivity`. These diagnostics are evidence of a failed
-build, not a measurement of database performance.
-
-To complete G0C, first identify a real goosedb implementation exposing the
-locked isolation, pinning, and debt-cycle behavior, and a compatible toolchain.
-Then implement a fixed-configuration workload adapter and measurement sweep,
-collect complete post-warm-up cycles for every debt dimension, measure the
-three telemetry tiers against the same frozen baseline, and produce validated
-reverse-sizing evidence. A synthetic or unrelated database cannot establish
-this gate.
+Remaining work: implement and verify the real native workload and per-cycle
+debt sampler, instrument the web workload's connection and memory debt, run
+fixed-configuration sweeps across all three telemetry tiers, and generate
+schema-validated reverse-sizing reports with CPU and overhead measurements.

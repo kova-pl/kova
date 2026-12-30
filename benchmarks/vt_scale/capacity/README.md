@@ -18,8 +18,8 @@ concurrency, then compaction budget; it does not perform a sweep itself.
 zero-dependency validator and checks selection and evidence before writing. Its input must be real measured
 cases; it does not collect or authenticate them.
 
-This is not yet a G0C benchmark: no goosedb workload adapter, cycle sampler,
-CPU amplification measurement, telemetry-tier comparison, or integrated sweep
-is implemented. In particular, there is no evidence for a sustainable
+This is not yet a complete G0C benchmark: the HTTP adapter has no debt sampler,
+and the native workload has no file I/O or compaction. CPU amplification,
+telemetry-tier comparison, and the integrated sweep are not implemented. In particular, there is no evidence for a sustainable
 capacity or the telemetry guardrail. See `reports/g11/0c/` for the observed
 workload and compiler blockers.
