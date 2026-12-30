@@ -3,6 +3,8 @@ package fv_next_pco_tv_test
 
 import stage1.pir.pco_plan
 import stage1.pir.cbpir_emit
+import stage1.kova_query_graph.{QueryDb, QK_PROOF_FACTS, QK_PCO_PLAN, DepKey}
+import stage1.kova_query_dag.{execute_dag_incremental, DagExecOptions}
 import stage1.kova_hir_borrow.{lower_source_to_hir}
 import stage1.kova_hir_pool.{HirTargetLayout, PkgExports, hir_i64, hir_u32}
 import stage1.kova_hir_model.{HIR_EXPR_INDEX}
@@ -110,4 +112,59 @@ fn split_sites() {
         assert(destroy)
         assert_eq(seen, 2)
     }
+}
+
+fn register(db: QueryDb, path: String, pkg: String, src: String, deps: DomainVec[u32]) -> u32 {
+    let files = DomainVec[u32].new()
+    defer files.drop()
+    files.push(db.register_file(path, src, 0, -1))
+    return db.register_package(pkg, files, deps)
+}
+
+@test("contract changes invalidate proof queries and optimized artifacts across an export cutoff")
+fn proof_queries() {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let other = QueryDb.new()
+    defer other.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let leaf = register(db, "leaf.kova", "leaf", "package leaf\n@requires(x > 1) pub fn f(x: i64) -> i64 { return x }", deps)
+    deps.push(leaf)
+    let src = "package sample\npub fn read(a: []i64, i: i64) -> i64 { return a[i] }"
+    let pid = register(db, "sample.kova", "sample", src, deps)
+    db.rebuild_reverse_deps()
+    let baseline = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    let hir = db.pkg_hirs.index_get(hir_i64(pid)).hir
+    let ctx = db.query_proof_context(pid)
+    let rows = DomainVec[PcoEvidence].new()
+    defer rows.drop()
+    let fid = hir.bodies.index_get(0).fn_id
+    for i in 0..hir.exprs.len() {
+        if hir.exprs.index_get(i).kind != HIR_EXPR_INDEX { continue }
+        let site = pco_site(hir, ctx, fid, hir_u32(i), false) ?? { assert(false); return }
+        let row = proved(site, fid, hir_u32(i), ctx.dependency_digest) ?? { assert(false); return }
+        rows.push(row)
+    }
+    assert(db.publish_proof_facts(pid, rows))
+    assert(!other.query_pco_plan(pid).is_some())
+    let optimized = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert(optimized != baseline)
+    let facts = DepKey { kind: QK_PROOF_FACTS, id: pid }
+    let plan = DepKey { kind: QK_PCO_PLAN, id: pid }
+    assert(db.current_dep_digest(facts).is_some())
+    assert(db.current_dep_digest(plan).is_some())
+    db.clear_proof_facts(pid)
+    assert(!db.pkg_artifacts.index_get(hir_i64(pid)).has_artifact)
+    assert(db.publish_proof_facts(pid, rows))
+    let rep = execute_dag_incremental(db, DagExecOptions.parallel(2)) catch err { assert_msg(false, err); return }
+    defer rep.destroy()
+    assert_eq(rep.total_errors, 0)
+    assert_eq(db.pkg_artifacts.index_get(hir_i64(pid)).cbpir_digest, optimized)
+    assert(db.update_file_text(0, "package leaf\n@requires(x > 2) pub fn f(x: i64) -> i64 { return x }", 1, -1))
+    assert(!db.current_dep_digest(facts).is_some())
+    assert(!db.current_dep_digest(plan).is_some())
+    let reverted = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert_eq(reverted, baseline)
+    assert(!db.publish_proof_facts(pid, rows))
 }

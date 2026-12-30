@@ -201,6 +201,7 @@ struct DagFileOutput {
 }
 
 struct DagPkgInput {
+    pco: Option[QueryPcoPlan],
     verified_std_mem: bool,
     dependency_imports: DomainVec[HirDependencyImport],
     sdk_origin: u8,
@@ -334,7 +335,8 @@ fn dag_try_claim_job(slots_addr: i64, head_addr: usize, tail_addr: usize) -> i64
 fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     // Green results carry no diagnostics. Recompute failed checks even after HIR eviction.
     if inp.prev_hir_errors > 0 || !inp.had_prev_exports { return false }
-    let expected_deps = inp.file_len + inp.upstream_len
+    let proof_edges: i64 = if shared.emit_artifacts && inp.pco.is_some() { 2 } else { 0 }
+    let expected_deps = inp.file_len + inp.upstream_len + proof_edges
     if expected_deps <= 0 || inp.prev_dep_len != expected_deps { return false }
     if shared.emit_artifacts && !inp.had_prev_artifact { return false }
     let file_stride = builtin.size_of[DagFileInput]()
@@ -352,7 +354,12 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     let mut i: i64 = 0
     while i < inp.prev_dep_len {
         let dep = unsafe { ptr_load[QueryDep](shared.prev_deps_addr + (inp.prev_dep_start + i) * dep_stride, 0) }
-        if dep.key.kind == QK_FILE_TEXT {
+        if dep.key.kind == QK_PROOF_FACTS || dep.key.kind == QK_PCO_PLAN {
+            let p = inp.pco ?? { return false }
+            if dep.key.id != inp.pkg_id { return false }
+            if dep.key.kind == QK_PROOF_FACTS && dep.digest != p.facts_digest { return false }
+            if dep.key.kind == QK_PCO_PLAN && dep.digest != p.plan_digest { return false }
+        } else if dep.key.kind == QK_FILE_TEXT {
             // Find unmatched matching file in this package's file inputs
             let mut found = false
             let mut fi: i64 = 0
@@ -891,7 +898,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         inp.body_changed_fns > 0 && dag_upstreams_are_unchanged(shared, inp)
 
     // 1.5. Just-in-time disk cache hydration (enables Red-Green Early Cutoff even across cold CLI builds!)
-    if inp.prev_hir_errors == 0 && dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
+    if !inp.pco.is_some() && inp.prev_hir_errors == 0 && dag_try_hydrate_from_disk_worker(shared, inp, fe_out_addr, fe_out, be_out_addr) {
         return
     }
 
@@ -1125,7 +1132,7 @@ fn dag_exec_backend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) 
         let mut enc_blob = DomainBytes.owned_with_capacity(0) catch { DomainBytes.new() }
         enc_blob.drop()
         with (mem: cbpir_arena) {
-            match query_encode_pkg_cbpir_ext(fe_out.new_hir, fpaths, shared.emit_contracts) {
+            match query_encode_with_plan(fe_out.new_hir, fpaths, shared.emit_contracts, inp.pco) {
                 Ok(b) => {
                     enc_ok = true
                     enc_blob = b
@@ -1598,6 +1605,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
         unsafe {
             ptr_store[u64](pending_deps_addr + i * 8, 0, builtin.bitcast[u64](rec.dep_pkg_ids.len()))
             ptr_store[DagPkgInput](pkg_inputs_addr + i * pkg_in_stride, 0, DagPkgInput {
+                pco: db.query_pco_plan(rec.pkg_id),
                 sdk_origin: db.sdk_origin(rec),
                 dependency_imports: rec.dependency_imports,
                 pkg_id: rec.pkg_id,
