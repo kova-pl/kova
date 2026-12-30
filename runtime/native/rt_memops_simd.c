@@ -5,6 +5,55 @@
 #include <stdint.h>
 #include <string.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+#define KOVA_MEMOPS_LITTLE_ENDIAN (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#elif defined(__AARCH64EB__) || defined(__ARMEB__) || \
+      (defined(__BIG_ENDIAN__) && __BIG_ENDIAN__)
+#define KOVA_MEMOPS_LITTLE_ENDIAN 0
+#elif defined(_WIN32) || defined(__x86_64__) || defined(_M_X64) || \
+      defined(__AARCH64EL__) || defined(_M_ARM64) || defined(__ARMEL__)
+#define KOVA_MEMOPS_LITTLE_ENDIAN 1
+#else
+#define KOVA_MEMOPS_LITTLE_ENDIAN 0
+#endif
+
+#if KOVA_MEMOPS_LITTLE_ENDIAN
+static inline unsigned memops_tiny_ctz32(uint32_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long idx = 0;
+    _BitScanForward(&idx, v);
+    return (unsigned)idx;
+#else
+    return (unsigned)__builtin_ctz(v);
+#endif
+}
+
+static inline unsigned memops_tiny_ctz64(uint64_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_M_X64) || defined(_M_ARM64)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, v);
+    return (unsigned)idx;
+#else
+    unsigned long idx = 0;
+    uint32_t lo = (uint32_t)v;
+    if (lo != 0) {
+        _BitScanForward(&idx, lo);
+        return (unsigned)idx;
+    }
+    _BitScanForward(&idx, (uint32_t)(v >> 32));
+    return (unsigned)idx + 32u;
+#endif
+#else
+    return (unsigned)__builtin_ctzll(v);
+#endif
+}
+#endif
+
 /* Portable unaligned load/store helpers without strict-aliasing UB. */
 static inline uint32_t memops_load_u32(const uint8_t *p) {
     uint32_t v;
@@ -65,21 +114,12 @@ static inline void memops_copy_tiny_1_16(uint8_t *d, const uint8_t *s, size_t n)
 }
 
 static inline int memops_cmp_tiny_1_16(const uint8_t *a, const uint8_t *b, size_t n) {
-#if (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || \
-    defined(_WIN32) || defined(__x86_64__) || defined(_M_X64) || \
-    defined(__aarch64__) || defined(_M_ARM64)
+#if KOVA_MEMOPS_LITTLE_ENDIAN
     if (n >= 8) {
         uint64_t a0 = memops_load_u64(a);
         uint64_t b0 = memops_load_u64(b);
         if (a0 != b0) {
-            uint64_t diff = a0 ^ b0;
-#if defined(_MSC_VER) && !defined(__clang__)
-            unsigned long idx = 0;
-            _BitScanForward64(&idx, diff);
-            idx >>= 3;
-#else
-            unsigned idx = (unsigned)__builtin_ctzll(diff) >> 3;
-#endif
+            unsigned idx = memops_tiny_ctz64(a0 ^ b0) >> 3;
             return (int)a[idx] - (int)b[idx];
         }
         if (n > 8) {
@@ -87,14 +127,7 @@ static inline int memops_cmp_tiny_1_16(const uint8_t *a, const uint8_t *b, size_
             uint64_t a1 = memops_load_u64(a + off);
             uint64_t b1 = memops_load_u64(b + off);
             if (a1 != b1) {
-                uint64_t diff = a1 ^ b1;
-#if defined(_MSC_VER) && !defined(__clang__)
-                unsigned long idx = 0;
-                _BitScanForward64(&idx, diff);
-                idx >>= 3;
-#else
-                unsigned idx = (unsigned)__builtin_ctzll(diff) >> 3;
-#endif
+                unsigned idx = memops_tiny_ctz64(a1 ^ b1) >> 3;
                 return (int)a[off + idx] - (int)b[off + idx];
             }
         }
@@ -104,14 +137,7 @@ static inline int memops_cmp_tiny_1_16(const uint8_t *a, const uint8_t *b, size_
         uint32_t a0 = memops_load_u32(a);
         uint32_t b0 = memops_load_u32(b);
         if (a0 != b0) {
-            uint32_t diff = a0 ^ b0;
-#if defined(_MSC_VER) && !defined(__clang__)
-            unsigned long idx = 0;
-            _BitScanForward(&idx, diff);
-            idx >>= 3;
-#else
-            unsigned idx = (unsigned)__builtin_ctz(diff) >> 3;
-#endif
+            unsigned idx = memops_tiny_ctz32(a0 ^ b0) >> 3;
             return (int)a[idx] - (int)b[idx];
         }
         if (n > 4) {
@@ -119,14 +145,7 @@ static inline int memops_cmp_tiny_1_16(const uint8_t *a, const uint8_t *b, size_
             uint32_t a1 = memops_load_u32(a + off);
             uint32_t b1 = memops_load_u32(b + off);
             if (a1 != b1) {
-                uint32_t diff = a1 ^ b1;
-#if defined(_MSC_VER) && !defined(__clang__)
-                unsigned long idx = 0;
-                _BitScanForward(&idx, diff);
-                idx >>= 3;
-#else
-                unsigned idx = (unsigned)__builtin_ctz(diff) >> 3;
-#endif
+                unsigned idx = memops_tiny_ctz32(a1 ^ b1) >> 3;
                 return (int)a[off + idx] - (int)b[off + idx];
             }
         }
@@ -236,7 +255,6 @@ const char *keel_rt_memops_simd_impl_name(void) {
 #include <immintrin.h>
 
 #if defined(_MSC_VER) && !defined(__clang__)
-#include <intrin.h>
 static inline unsigned memops_ctz32(uint32_t m) {
     unsigned long idx = 0;
     _BitScanForward(&idx, m);
@@ -775,17 +793,20 @@ const char *keel_rt_memops_simd_impl_name(void) {
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <arm64_neon.h>
-#include <intrin.h>
+#if KOVA_MEMOPS_LITTLE_ENDIAN
 static inline unsigned memops_ctz64(uint64_t m) {
     unsigned long idx = 0;
     _BitScanForward64(&idx, m);
     return (unsigned)idx;
 }
+#endif
 #else
 #include <arm_neon.h>
+#if KOVA_MEMOPS_LITTLE_ENDIAN
 static inline unsigned memops_ctz64(uint64_t m) {
     return (unsigned)__builtin_ctzll(m);
 }
+#endif
 #endif
 
 static inline void memops_copy_17_64_neon(uint8_t *d, const uint8_t *s, size_t n) {
@@ -917,13 +938,15 @@ void *keel_rt_memmove_fast(void *dst, const void *src, size_t n) {
     return dst;
 }
 
+#if KOVA_MEMOPS_LITTLE_ENDIAN
 static inline uint64_t memops_neon_eq_mask4(uint8x16_t eq) {
     return vget_lane_u64(
         vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
 }
+#endif
 
 static inline int memops_neon_diff_at(const uint8_t *pa, const uint8_t *pb, uint8x16_t eq) {
-#if defined(__AARCH64EB__)
+#if !KOVA_MEMOPS_LITTLE_ENDIAN
     (void)eq;
     for (size_t j = 0; j < 16; ++j) {
         if (pa[j] != pb[j]) return (int)pa[j] - (int)pb[j];

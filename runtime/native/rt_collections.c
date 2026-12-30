@@ -8,7 +8,6 @@
 #define KEEL_RT_WASM_INTERNAL
 #include "kova/runtime/rt_wasm.h"
 #include "kova/runtime/rt_audit_internal.h"
-#include "rt_memops_simd.h"
 #if defined(__wasm__)
 typedef KEEL_RT_ATOMIC(int64_t) collection_word_t;
 #else
@@ -126,7 +125,7 @@ KEEL_WASM_ABI int64_t keel_typed_buf_clone_owned(int64_t handle) {
         .elem_size = source->elem_size, .elem_align = source->elem_align,
         .embedded_bytes = embedded,
     };
-    keel_rt_memcpy_fast((void*)data, (const void*)(uintptr_t)source->data, bytes);
+    memcpy((void*)data, (const void*)(uintptr_t)source->data, bytes);
     keel_rt_audit_change_handles(1);
     return (int64_t)(uintptr_t)target;
 }
@@ -154,7 +153,7 @@ KEEL_WASM_ABI int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap)
                        : typed_heap_alloc(size, alignment);
     if (!data) return 0;
     if (buffer->len)
-        keel_rt_memcpy_fast(data, (const void*)(uintptr_t)buffer->data, (size_t)buffer->len * buffer->elem_size);
+        memcpy(data, (const void*)(uintptr_t)buffer->data, (size_t)buffer->len * buffer->elem_size);
     if (!arena) typed_buf_free_data(buffer);
     buffer->data = (int64_t)(uintptr_t)data;
     buffer->cap = capacity;
