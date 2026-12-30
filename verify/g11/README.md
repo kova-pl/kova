@@ -20,3 +20,14 @@ therefore does not meet P3 or the G1D gate. The enum encodes uniqueness by
 construction, rather than verifying an implementation's ownership protocol.
 With TLC 2026.12.27.014309 the model reached 10 distinct states (21 generated)
 without an invariant violation. That result is bounded model checking only.
+
+`fairness/Fairness.tla` is a two-task, always-eligible round-robin abstraction.
+Weak fairness applies to the single aggregate executor service action, not to
+individual tasks. The fair configuration reached four distinct states and
+satisfied its eventual-first-service property; the unfair configuration
+produced the starvation trace in `counterexample.txt`. Run with
+`java -cp "$KOVA_TLC_JAR" tlc2.TLC -workers 1 -cleanup -config fair.cfg Fairness.tla`
+from that directory, replacing `fair.cfg` with `unfair.cfg` for the expected
+exit 13. This does not model changing eligibility, bounded interference,
+migration, recurring service, or any real executor; it is not the full P5
+model or the requested native fairness descriptor.
