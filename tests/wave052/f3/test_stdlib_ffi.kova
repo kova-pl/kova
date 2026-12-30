@@ -1,4 +1,6 @@
 import std.collections.{HashMap, Vec}
+import std.bytes.{Bytes}
+import std.err.{isolate}
 import std.text.{byte_at, from_utf8_lossy, try_byte_at}
 
 fn first_copy[T: Copy](values: Vec[T]) -> Option[T] {
@@ -127,4 +129,51 @@ fn utf8_lossy_golden_vectors() {
     let valid = "ASCII é 你好 😀"
     assert_eq(String.from_utf8_lossy(valid.as_bytes()), valid)
     assert_eq(from_utf8_lossy(valid.as_bytes()), valid)
+}
+
+@test("Bytes.copy_from_raw performs one owned bulk copy and validates raw extents")
+fn bytes_copy_from_raw_contract() {
+    let mut source = Bytes.from_slice("raw-copy".as_bytes())
+    let raw = source.as_slice().as_ptr()
+    let copied = Bytes.copy_from_raw(raw, source.len())
+    assert(copied.eq("raw-copy".as_bytes()))
+
+    let null_ptr = unsafe { ptr.from_addr[*const u8](0) }
+    let empty = Bytes.copy_from_raw(null_ptr, 0)
+    assert(empty.is_empty() && empty.capacity() == 0)
+    let empty_non_null = Bytes.copy_from_raw(raw, 0)
+    assert(empty_non_null.is_empty() && empty_non_null.capacity() == 0)
+
+    let negative = isolate(|| -> void {
+        let _ = Bytes.copy_from_raw(raw, -1)
+    })
+    let Err(negative_failure) = negative else {
+        assert(false)
+        return
+    }
+    assert_eq(negative_failure.message, "negative raw byte length")
+
+    let null_nonzero = isolate(|| -> void {
+        let _ = Bytes.copy_from_raw(null_ptr, 1)
+    })
+    let Err(null_failure) = null_nonzero else {
+        assert(false)
+        return
+    }
+    assert_eq(null_failure.message, "null raw byte pointer with non-zero length")
+
+    let overflow = isolate(|| -> void {
+        let _ = Bytes.copy_from_raw(raw, 9223372036854775807)
+    })
+    let Err(overflow_failure) = overflow else {
+        assert(false)
+        return
+    }
+    assert_eq(overflow_failure.message, "raw byte length exceeds Bytes capacity")
+
+    source.set(0, 88) catch { assert(false) }
+    assert_eq(copied.to_str() catch { "" }, "raw-copy")
+    source.clear()
+    source.shrink_to_fit()
+    assert_eq(copied.to_str() catch { "" }, "raw-copy")
 }
