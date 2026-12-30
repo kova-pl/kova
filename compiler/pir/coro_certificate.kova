@@ -12,7 +12,7 @@ import std.fmt.{Buf, fmt_i64}
 
 import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ALLOCA, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
-    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_CAST, CBPIR_OP_BITCAST, CBPIR_OP_BRANCH, CBPIR_OP_CONST, CBPIR_OP_FIELD,
+    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_CAST, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BRANCH, CBPIR_OP_CONST, CBPIR_OP_FIELD,
     CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM,
     CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CbpirInst,
     CBPIR_OP_SIZEOF, CBPIR_TY_ARRAY, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U64,
@@ -224,11 +224,26 @@ struct Edge {
     prev: i64,
 }
 
+struct MaskUpdate {
+    block: i64,
+    word: i64,
+    bits: u64,
+    enable: bool,
+}
+
+struct MaskGuard {
+    word: i64,
+    bits: u64,
+    active: bool,
+}
+
 pub struct FrameCfg {
     heads: DomainVec[i64],
     preds: DomainVec[i64],
     accesses: DomainVec[Access],
     edges: DomainVec[Edge],
+    updates: DomainVec[MaskUpdate],
+    guards: DomainMap[i64, MaskGuard],
 }
 
 impl FrameCfg {
@@ -236,6 +251,7 @@ impl FrameCfg {
         let cfg = FrameCfg {
             heads: DomainVec[i64].with_capacity(blocks), preds: DomainVec[i64].with_capacity(blocks),
             accesses: DomainVec[Access].new(), edges: DomainVec[Edge].new(),
+            updates: DomainVec[MaskUpdate].new(), guards: DomainMap[i64, MaskGuard].new(),
         }
         for _ in 0..blocks { cfg.heads.push(-1); cfg.preds.push(-1) }
         return cfg
@@ -243,6 +259,7 @@ impl FrameCfg {
 
     pub fn destroy(self) {
         self.heads.drop(); self.preds.drop(); self.accesses.drop(); self.edges.drop()
+        self.updates.drop(); self.guards.drop()
     }
 
     pub fn access(self, block: i64, slot: u32, write: bool) {
@@ -267,7 +284,88 @@ impl FrameCfg {
         let _ = self.preds.set(to, self.edges.len() - 1)
     }
 
+    // Specialize reachable blocks by their incoming cleanup words. In
+    // particular, destroy reached from init has all bits clear, while each
+    // pending return carries exactly the registrations made on that path.
+    fn check_masks(self, homes: DomainVec[u32], entry: i64, width: i64) -> Result[void, String] {
+        if self.guards.is_empty() { return self.check(homes, entry) }
+        let graph = FrameCfg.create(0); defer graph.destroy()
+        let blocks = DomainVec[i64].new(); defer blocks.drop()
+        let masks = DomainVec[u64].new(); defer masks.drop()
+        let next = DomainVec[i64].new(); defer next.drop()
+        let first = DomainVec[i64].new(); defer first.drop()
+        let outgoing = DomainVec[i64].new(); defer outgoing.drop()
+        let links = DomainVec[i64].new(); defer links.drop()
+        let updates = DomainVec[i64].new(); defer updates.drop()
+        for _ in 0..self.heads.len() { first.push(-1); outgoing.push(-1); updates.push(-1) }
+        for i in 0..self.edges.len() {
+            let b = self.edges.index_get(i).source
+            links.push(outgoing.index_get(b))
+            let _ = outgoing.set(b, i)
+        }
+        // Updates within one block are consecutive and in execution order.
+        for i in 0..self.updates.len() {
+            let b = self.updates.index_get(i).block
+            if updates.index_get(b) < 0 { let _ = updates.set(b, i) }
+        }
+        let state = DomainVec[u64].with_capacity(width); defer state.drop()
+        for _ in 0..width { state.push(0); masks.push(0) }
+        blocks.push(entry); next.push(-1)
+        let _ = first.set(entry, 0)
+        graph.heads.push(self.heads.index_get(entry)); graph.preds.push(-1)
+        let mut node: i64 = 0
+        while node < blocks.len() {
+            let b = blocks.index_get(node)
+            for w in 0..width { let _ = state.set(w, masks.index_get(node * width + w)) }
+            let mut u = updates.index_get(b)
+            while u >= 0 && u < self.updates.len() {
+                let update = self.updates.index_get(u)
+                if update.block != b { break }
+                let old = state.index_get(update.word)
+                let _ = state.set(update.word, if update.enable { old | update.bits } else { old & update.bits })
+                u += 1
+            }
+            let mut j = outgoing.index_get(b)
+            while j >= 0 {
+                let edge = self.edges.index_get(j)
+                let guard = self.guards.get(j)
+                j = links.index_get(j)
+                if let Some(g) = guard {
+                    if ((state.index_get(g.word) & g.bits) != 0) != g.active { continue }
+                }
+                let target = edge.target
+                let mut dest = first.index_get(target)
+                while dest >= 0 {
+                    let mut equal = true
+                    for w in 0..width {
+                        if masks.index_get(dest * width + w) != state.index_get(w) { equal = false; break }
+                    }
+                    if equal { break }
+                    dest = next.index_get(dest)
+                }
+                if dest < 0 {
+                    // Fall back to the conservative graph for pathological
+                    // combinations of independently conditional registrations.
+                    if blocks.len() >= 32 * self.heads.len() { return self.check(homes, entry) }
+                    dest = blocks.len()
+                    next.push(first.index_get(target))
+                    let _ = first.set(target, dest)
+                    blocks.push(target)
+                    for w in 0..width { masks.push(state.index_get(w)) }
+                    graph.heads.push(self.heads.index_get(target)); graph.preds.push(-1)
+                }
+                graph.edge(node, dest, edge.suspend)
+            }
+            node += 1
+        }
+        return graph.check_accesses(homes, 0, self.accesses)
+    }
+
     pub fn check(self, homes: DomainVec[u32], entry: i64) -> Result[void, String] {
+        return self.check_accesses(homes, entry, self.accesses)
+    }
+
+    fn check_accesses(self, homes: DomainVec[u32], entry: i64, accesses: DomainVec[Access]) -> Result[void, String] {
         let n = self.heads.len()
         if entry < 0 || entry >= n { return Err("invalid entry") }
         let reachable = DomainVec[bool].with_capacity(n); defer reachable.drop()
@@ -285,8 +383,8 @@ impl FrameCfg {
                 }
             }
         }
-        for i in 0..self.accesses.len() {
-            if cf_i64(self.accesses.index_get(i).slot) >= homes.len() { return Err("unknown slot") }
+        for i in 0..accesses.len() {
+            if cf_i64(accesses.index_get(i).slot) >= homes.len() { return Err("unknown slot") }
         }
         for s in 0..homes.len() {
             let home = homes.index_get(s)
@@ -299,7 +397,7 @@ impl FrameCfg {
                 let mut live = visited.index_get(b) == s
                 let mut k = self.heads.index_get(b)
                 while k >= 0 {
-                    let a = self.accesses.index_get(k)
+                    let a = accesses.index_get(k)
                     if cf_i64(a.slot) == s {
                         if live && a.invalidate { return Err("read before initialization") }
                         live = !a.write
@@ -499,6 +597,25 @@ fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, bloc
     return Ok(result)
 }
 
+fn mask_word(p: PirCoroPlan, slot: u32) -> i64 {
+    if slot == CORO_FLD_CLEANUP_MASK { return 0 }
+    let word = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD) - p.slots.len() + 1
+    return if word > 0 && word < words(p.cleanups.len()) { word } else { -1 }
+}
+
+// Only use a guard on the current word loaded in this block. Unknown
+// conditions retain both edges, including unrelated flag tests.
+fn mask_branch(pool: CbpirInternPool, pod: CbpirPod, cfg: FrameCfg, test: u32, load: u32, word: i64) {
+    if load == CBPIR_NONE { return }
+    let cmp = inst(pool, pod, test) ?? { return }
+    if cmp.opcode != CBPIR_OP_NE || (scalar(pool, pod, cmp.op1) ?? { 1 }) != 0 { return }
+    let masked = inst(pool, pod, cmp.op0) ?? { return }
+    if masked.opcode != CBPIR_OP_BIT_AND || masked.op0 != load { return }
+    let bits = scalar(pool, pod, masked.op1) ?? { return }
+    let _ = cfg.guards.insert(cfg.edges.len() - 2, MaskGuard { word: word, bits: bits, active: true })
+    let _ = cfg.guards.insert(cfg.edges.len() - 1, MaskGuard { word: word, bits: bits, active: false })
+}
+
 struct PendingChild {
     completion: i64,
     continuation: u32,
@@ -521,6 +638,8 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
         if row.tail_inst != CBPIR_NONE || cf_i64(row.insts_start) + cf_i64(row.insts_len) > pool.extra_u32.len() {
             return Err("invalid raw block")
         }
+        let mut mask_load = CBPIR_NONE
+        let mut loaded_word: i64 = -1
         let mut child = CBPIR_NONE
         let mut output = CBPIR_NONE
         let mut terminated = false
@@ -543,10 +662,23 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                     state = scalar(pool, pod, op.op1) ?? { return Err("nonconstant state") }
                     if pod.fn_id == e.init && state != 0 { return Err("nonzero initial state") }
                 }
-                if write && pod.fn_id == e.init && slot != CBPIR_NONE {
-                    let word = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD) - e.plan.slots.len()
-                    if slot == CORO_FLD_CLEANUP_MASK || (word >= 0 && word < words(e.plan.cleanups.len()) - 1) {
+                let word = mask_word(e.plan, slot)
+                if word >= 0 {
+                    if !write {
+                        mask_load = id
+                        loaded_word = word
+                    } else if pod.fn_id == e.init {
                         if (scalar(pool, pod, op.op1) ?? { 1 }) != 0 { return Err("nonzero initial mask") }
+                    } else {
+                        let update = inst(pool, pod, op.op1) ?? { return Err("missing mask update") }
+                        if word != loaded_word || update.op0 != mask_load || mask_load == CBPIR_NONE ||
+                            (update.opcode != CBPIR_OP_BIT_OR && update.opcode != CBPIR_OP_BIT_AND) {
+                            return Err("invalid cleanup update")
+                        }
+                        let bits = scalar(pool, pod, update.op1) ?? { return Err("nonconstant mask") }
+                        cfg.updates.push(MaskUpdate { block: block, word: word, bits: bits,
+                            enable: update.opcode == CBPIR_OP_BIT_OR })
+                        mask_load = CBPIR_NONE
                     }
                 }
                 if write && pod.fn_id == e.init && (slot == CORO_HDR_RESUME_FN || slot == CORO_HDR_DESTROY_FN) {
@@ -568,8 +700,10 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                 if code == CBPIR_OP_BRANCH {
                     if op.op2 >= pod.blocks_len { return Err("invalid false edge") }
                     let immediate = start + cf_i64(op.op2)
-                    if child == CBPIR_NONE { cfg.edge(block, immediate, false) }
-                    else {
+                    if child == CBPIR_NONE {
+                        cfg.edge(block, immediate, false)
+                        mask_branch(pool, pod, cfg, op.op0, mask_load, loaded_word)
+                    } else {
                         let test = inst(pool, pod, op.op0) ?? { return Err("missing pending test") }
                         if test.opcode != CBPIR_OP_NE || test.op0 != child || (scalar(pool, pod, test.op1) ?? { 1 }) != 0 ||
                             op.op1 == op.op2 || pending.contains(op.op1) { return Err("invalid pending test") }
@@ -662,7 +796,7 @@ pub fn check_emission(e: EmittedPods) -> Result[void, String] {
     add_pod(e, init, cfg, 0, re, de)?
     add_pod(e, resume, cfg, r, re, de)?
     add_pod(e, destroy, cfg, d, re, de)?
-    cfg.check(homes, cf_i64(init.entry_block))?
+    cfg.check_masks(homes, cf_i64(init.entry_block), words(e.plan.cleanups.len()))?
     let original = e.originals.get(e.plan.fn_id) ?? { return Err("missing original") }
     check_original_cleanup(e.pool, original, e.plan, e.init, e.resume, e.destroy)?
     return Ok(void)
