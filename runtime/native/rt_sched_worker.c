@@ -73,6 +73,16 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
     kova_sched_idle_publish(sched, w, owner != NULL);
 }
 
+/* Stackless timer owners publish the next deadline outside the admission
+ * gate so workers can skip timer promotion when nothing is due. Zero denotes
+ * an empty deadline queue and becomes the UINT64_MAX sentinel. */
+void kova_ws_set_next_timer(keel_ws_sched_t* pool, uint64_t deadline_ns) {
+    if (!pool) return;
+    atomic_store_explicit(&pool->ready.next_timer_ns,
+                          deadline_ns ? deadline_ns : UINT64_MAX,
+                          memory_order_release);
+}
+
 static ready_task_t* take_mail(ws_worker_t* w, unsigned lane) {
     keel_sl_task_layout_t* task = kova_sched_mail_try_pop(w, lane);
     return task ? sl_item(task) : NULL;

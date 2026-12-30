@@ -145,6 +145,7 @@ struct ready_sched {
     void (*poll)(void*);
     uint64_t (*tick)(void*, uint64_t);
     _Atomic size_t inject_cursor;
+    _Atomic uint64_t next_timer_ns;
     ready_queue_t injection, cleanup;
     keel_sim_chaos_t* chaos;
     ws_worker_t* workers;
@@ -238,6 +239,7 @@ void kova_sched_park_locked(ready_sched_t* sched, uint32_t epoch, uint64_t deadl
 void kova_sched_publish_work_fast(ready_sched_t* sched, bool broadcast);
 
 ws_worker_t* kova_sched_active_worker(void);
+void kova_ws_set_next_timer(keel_ws_sched_t* pool, uint64_t deadline_ns);
 void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task);
 void kova_sched_worker_main(void* arg);
 
