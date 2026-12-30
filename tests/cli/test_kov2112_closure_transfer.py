@@ -18,7 +18,7 @@ def source(name):
     return (FIXTURES / (name + ".kova")).read_text(encoding="utf-8")
 
 
-def invoke(program, *args, module=None, cancel_at_commit=False):
+def invoke(program, *args, module=None, cancel_at_dispatch=False):
     with tempfile.TemporaryDirectory(prefix="kov2112-") as directory:
         path = Path(directory) / "main.kova"
         path.write_text(program, encoding="utf-8")
@@ -27,19 +27,19 @@ def invoke(program, *args, module=None, cancel_at_commit=False):
             jobs.mkdir()
             (jobs / "jobs.kova").write_text(module, encoding="utf-8")
         std = ROOT / "std"
-        if cancel_at_commit:
-            # Already-canceled submitters fail prepare. Cancel after reservation
-            # so the real scheduler commits and dispatches the discard entry.
+        if cancel_at_dispatch:
+            # Cancel the queued worker before its cancellation check.
+            # The submitter and worker have independent cancellation state.
             std = shutil.copytree(std, path.parent / "std")
             task = std / "task/task.kova"
             code = task.read_text(encoding="utf-8")
-            commit = "unsafe { keel_vthread_spawn_permit_commit(permit, invoke, discard) }"
-            if code.count(commit) != 1:
-                raise AssertionError("expected one limiter commit")
-            task.write_text(code.replace(commit, "cancel_current()\n        " + commit), encoding="utf-8")
+            dispatch = "let job = unsafe { ptr_load[TaskBody](address, 0) }"
+            if code.count(dispatch) != 1:
+                raise AssertionError("expected one task dispatch")
+            task.write_text(code.replace(dispatch, dispatch + "\n    if limiter != 0 { cancel_current() }"), encoding="utf-8")
         return subprocess.run(
             [BIN, *args, path], cwd=directory, capture_output=True, text=True,
-            timeout=120, env=dict(os.environ, KOVA_SOURCE_ROOT=str(path.parent if cancel_at_commit else ROOT),
+            timeout=120, env=dict(os.environ, KOVA_SOURCE_ROOT=str(path.parent if cancel_at_dispatch else ROOT),
                                   KOVA_STD_DIR=str(std)), encoding="utf-8")
 
 
@@ -123,7 +123,7 @@ fn main()""").replace("assert(scope.spawn(move f).is_ok())", "submit(scope, move
     let _ = scope.join()
 }
 """
-        self.trace(program, ["accepted", "drop 40"], cancel_at_commit=True)
+        self.trace(program, ["accepted", "drop 40"], cancel_at_dispatch=True)
         self.trace(program, ["accepted", "exec", "drop 41"])
 
     def test_dynamic_reentry(self):

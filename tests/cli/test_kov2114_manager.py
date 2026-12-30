@@ -81,15 +81,15 @@ fn submit() {
 
 
 def instrument(std):
-    """Observe actual limiter mutations. Cancel only the marked queue at commit."""
+    """Observe actual limiter mutations. Cancel only the marked queue at dispatch."""
     path = std / "task/task.kova"
     source = path.read_text(encoding="utf-8")
-    commit = "unsafe { keel_vthread_spawn_permit_commit(permit, invoke, discard) }"
+    dispatch = "let job = unsafe { ptr_load[TaskBody](address, 0) }"
     for needle, replacement in [
         ("state.inflight += 1", 'state.inflight += 1\n    println("slot-debit")'),
         ("state.inflight -= 1", 'state.inflight -= 1\n    println("slot-release")'),
-        ("limit_release_slot(address)", 'println("notify")\n        limit_release_slot(address)'),
-        (commit, 'if self.max_concurrent() == 2 { cancel_current(); println("cancel 3") }\n        ' + commit),
+        ("limit_release_slot(limiter)", 'println("notify"); limit_release_slot(limiter)'),
+        (dispatch, dispatch + '\n    if limiter != 0 && limit_state(limiter).max_concurrent == 2 { cancel_current(); println("cancel 3") }'),
     ]:
         if source.count(needle) != 1:
             raise AssertionError(f"missing or ambiguous limiter hook {needle}")
@@ -166,7 +166,7 @@ class Protocol(unittest.TestCase):
                 if accepted:
                     before("env-destroy", "notify", "slot-release")
                     if canceled:
-                        before("cancel", "admit")
+                        before("admit", "cancel")
                 else:
                     before("slot-release", "env-destroy", "reject")
                 coverage.add((accepted, canceled))
