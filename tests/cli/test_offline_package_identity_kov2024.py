@@ -197,15 +197,15 @@ class OfflinePackageIdentity(unittest.TestCase):
         self.assertIn("E0987", cli(work, "check", "main.kova", ok=False))
 
     def test_exact_experimental_opt_in(self):
-        for selection in ["labs", "labs.sibling", "labs.preview"]:
+        for selection in ["x.labs", "x.labs.sibling", "x.labs.preview"]:
             with self.subTest(case=(selection)):
                 tmp_path = self.workspace()
-                (tmp_path / "labs").mkdir()
-                stage(tmp_path / "labs", "experimental")
+                (tmp_path / "x" / "labs").mkdir(parents=True)
+                stage(tmp_path / "x" / "labs", "experimental")
                 (tmp_path / "mod.kova").write_text(
                     f'Mod {{ name: "app", version: "0.1.0", allow_experimental: ["{selection}"] }}\n')
                 src = tmp_path / "main.kova"
-                header = '@allow(experimental, reason: "migration")\npackage app\nimport labs.preview as p\n'
+                header = '@allow(experimental, reason: "migration")\npackage app\nimport x.labs.preview as p\n'
                 src.write_text(header + "fn main() -> i64 { return 0 }\n")
                 cli(tmp_path, "check", src.name)
                 src.write_text(header + "fn main() -> i64 { return p.sample() }\n")
@@ -214,7 +214,7 @@ class OfflinePackageIdentity(unittest.TestCase):
                     with patch.dict(os.environ, KOVA_QUERY_CHECK=mode):
                         result = cli(tmp_path, "check", src.name, ok=exact)
                         if not exact:
-                            assert "E0987" in result and "labs.preview" in result
+                            assert "E0987" in result and "x.labs.preview" in result
 
     def test_untrusted_origin(self):
         tmp_path = self.workspace()
