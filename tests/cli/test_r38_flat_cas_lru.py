@@ -283,12 +283,45 @@ fn test_growing_replacement_near_capacity() {
     flat_cas_store_clear(failed_store)
 }
 
+fn test_growing_replacement_of_oldest_entry() {
+    let store = flat_cas_new()
+    let quarter: i64 = 262144
+
+    // grow_oldest is inserted first, so it is the oldest entry when replaced.
+    let _ = put_sized(store, "grow_oldest", 1000, 31)
+    let _ = put_sized(store, "old_q1", quarter, 32)
+    let _ = put_sized(store, "old_q2", quarter, 33)
+    let _ = put_sized(store, "old_q3", quarter, 34)
+    let _ = put_sized(store, "old_extra", 200000, 35)
+    emit_stats("replace_oldest_before", flat_cas_store_stats(store))
+    emit_bool("replace_oldest_ok", put_sized(store, "grow_oldest", quarter, 36))
+    emit_stats("replace_oldest_after", flat_cas_store_stats(store))
+
+    let replaced = flat_cas_store_get(store, "grow_oldest")
+    match replaced {
+        Some(move blob) => {
+            emit_i64("replace_oldest_len", blob.len())
+            blob.drop()
+        },
+        None => {
+            emit_i64("replace_oldest_len", -1)
+        },
+    }
+    emit_bool("replace_oldest_has_grow", flat_cas_store_contains(store, "grow_oldest"))
+    emit_bool("replace_oldest_has_q1", flat_cas_store_contains(store, "old_q1"))
+    emit_bool("replace_oldest_has_q2", flat_cas_store_contains(store, "old_q2"))
+    emit_bool("replace_oldest_has_q3", flat_cas_store_contains(store, "old_q3"))
+    emit_bool("replace_oldest_has_extra", flat_cas_store_contains(store, "old_extra"))
+    flat_cas_store_clear(store)
+}
+
 fn run_cases() -> i64 {
     test_get_refreshes_lru()
     test_contains_refreshes_lru()
     test_mixed_hits_misses_and_overwrite()
     test_owned_copy_and_capacity_limits()
     test_growing_replacement_near_capacity()
+    test_growing_replacement_of_oldest_entry()
     return 0
 }
 
@@ -534,6 +567,21 @@ class FlatCasLruRuntimeTests(unittest.TestCase):
         self.assertTrue(self.bools["replace_failed_keep_present"])
         self.assertTrue(self.bools["replace_failed_old_present"])
         self.assertEqual(self.ints["replace_failed_old_len"], 64)
+
+    def test_growing_replacement_of_oldest_entry_is_not_evicted(self) -> None:
+        self.assertEqual(self.stats["replace_oldest_before"], (5, 987432, 1048576, 0, 0, 5, 0))
+        self.assertTrue(self.bools["replace_oldest_ok"])
+        self.assertEqual(self.stats["replace_oldest_after"], (4, 986432, 1048576, 0, 0, 6, 1))
+        self.assertLessEqual(
+            self.stats["replace_oldest_after"][1],
+            self.stats["replace_oldest_after"][2],
+        )
+        self.assertEqual(self.ints["replace_oldest_len"], 262144)
+        self.assertTrue(self.bools["replace_oldest_has_grow"])
+        self.assertFalse(self.bools["replace_oldest_has_q1"])
+        self.assertTrue(self.bools["replace_oldest_has_q2"])
+        self.assertTrue(self.bools["replace_oldest_has_q3"])
+        self.assertTrue(self.bools["replace_oldest_has_extra"])
 
 
 if __name__ == "__main__":
