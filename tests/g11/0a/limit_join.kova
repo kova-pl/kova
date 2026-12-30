@@ -1,0 +1,29 @@
+package tests.g11.limit_join
+
+import std.sync.{Channel}
+import std.task.{LimitMgr, TaskManager, TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
+
+fn nested_join(deadline: Deadline) {
+    let mgr = TaskMgr.local(2)
+    defer mgr.destroy()
+    let events = Channel[i64].new(1)
+    defer events.destroy()
+    assert(mgr.spawn(move || {
+        let children = TaskScope.new(mgr, Deadline.none())
+        let lim = LimitMgr.from_scope(move children, 1)
+        assert(lim.spawn(move || { assert(events.send(42).is_ok()) }).is_ok())
+        assert(lim.join_all(deadline))
+        assert_eq(lim.active_count(), 0)
+        assert_eq(events.recv() catch { -1 }, 42)
+        lim.destroy()
+    }).is_ok())
+    assert(mgr.join(Deadline.at_ns(monotonic_now_ns() + 3_000_000_000)))
+    assert_eq(mgr.completed(), 2)
+}
+
+@test("local parent yields to its limited child during bounded and unbounded joins")
+fn cooperative_join() {
+    nested_join(Deadline.at_ns(monotonic_now_ns() + 1_000_000_000))
+    nested_join(Deadline.none())
+}

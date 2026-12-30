@@ -24,7 +24,7 @@ extern "C" fn kova_sl_permit_reserve(handle: i64, scoped: bool, init: RootInit, 
 @no_suspend
 extern "C" fn kova_sl_permit_resolve(job: i64, commit: bool) -> void
 extern "C" fn keel_rt_host_sleep_ms(ms: i64) -> void
-extern "C" fn kova_carrier_yield_once() -> void
+extern "C" fn keel_coro_yield() -> void
 extern "C" fn keel_vthread_pump(manager: i64, limit: i64) -> i64
 extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
 extern "C" fn keel_vthread_spawned(manager: i64) -> i64
@@ -904,12 +904,26 @@ impl TaskManager for LimitMgr {
 
     pub fn join_all(self, deadline: Deadline) -> bool {
         if self.scope == 0 { return self.inner.join(deadline) }
-        // Scope exit can precede the final post-poll lease callback.
-        while !unsafe { keel_vthread_scope_poll(self.scope) } || self.active_count() != 0 {
+        while !unsafe { keel_vthread_scope_poll(self.scope) } {
             if deadline.expired() { return false }
-            if self.inner.pump(1) <= 0 { unsafe { kova_carrier_yield_once() } }
+            let progress = self.inner.pump(1)
+            if progress < 0 {
+                // A recursive driver must suspend the parent. Scope join has
+                // no caller deadline, so bounded waits recheck after yielding.
+                if deadline.as_ns() == 0 { break }
+                unsafe { keel_coro_yield() }
+            } else if progress == 0 {
+                unsafe { keel_rt_host_sleep_ms(1) }
+            }
         }
-        return unsafe { keel_vthread_scope_join(self.scope) } == 0
+        let status = unsafe { keel_vthread_scope_join(self.scope) }
+        if status == -3 { return false } // Unresolved permit needs its owner.
+        // Scope exit can precede the final post-poll lease callback.
+        while self.active_count() != 0 {
+            if deadline.expired() { return false }
+            unsafe { keel_coro_yield() }
+        }
+        return status == 0
     }
 
     pub fn active_count(self) -> i64 {
