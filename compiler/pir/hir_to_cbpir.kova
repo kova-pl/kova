@@ -732,6 +732,10 @@ fn h2c_guard_path(pool: CbpirInternPool, path: String) -> Result[void, String] {
 fn h2c_commit_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
                      guards: DomainMap[i64, CoPlaceHead]) -> Result[void, String] {
     cleanup_record_guards(guards, pb.fn_id, pb)
+    // HIR IDs include erased ghost bindings. Keep them in the verification
+    // map and number serialized owners by first use within this pod.
+    let owners = DomainMap[i64, u32].with_capacity(8)
+    defer owners.drop()
     let rows = DomainVec[CbpirCleanupBinding].new()
     let fields = DomainVec[u32].new()
     defer rows.drop()
@@ -765,7 +769,11 @@ fn h2c_commit_places(mut ctx: H2cCtx, pb: PodBuilder, span: AstSpan,
         if let Some(place) = guards.get(key) {
             if place.owner < 0 { continue }
             kind = place.kind
-            owner = h2c_u32(place.owner)
+            owner = owners.get(place.owner) ?? {
+                let ordinal = h2c_u32(owners.len())
+                let _ = owners.insert(place.owner, ordinal)
+                ordinal
+            }
             if kind != PLACE_AGG { root = pb.local_syms.get(place.owner) ?? dst }
             h2c_guard_path(ctx.pool, place.path)?
             if rhs < h2c_u32(i) {
