@@ -189,9 +189,58 @@ pub fn hir_reexport_symbol_status(hir: TypedHir, ctx: HirResolveContext, pkg: St
     return 0
 }
 
-fn hir_reexport_allows(hir: TypedHir, imp_pkg: String, member: String, provider: String) -> bool {
+fn hir_canonical_symbol_provider(hir: TypedHir, ctx: HirResolveContext, pkg: String, sym: String) -> String {
+    let q = if pkg != "" { pkg + "." + sym } else { sym }
+    if let Some(def_id) = ctx.type_by_name.get(q) {
+        let p = hir.pool.sym_text(hir.types.index_get(hir_i64(def_id)).pkg_sym)
+        if p != "" { return p }
+    }
+    if ctx.alias_by_name.contains(q) {
+        if let Some(origin) = ctx.alias_origins.get(q) {
+            if origin.pkg != "" { return origin.pkg }
+        }
+    }
+    if let Some(fid) = ctx.func_by_name.get(q) {
+        if let Some(p) = hir.generic_providers.get(hir_i64(fid)) {
+            if p != "" { return p }
+        }
+    }
+    if let Some(trid) = ctx.trait_by_name.get(q) {
+        if let Some(p) = hir.attributes.get("$tr_pkg$" + hir_fmt_u32(trid)) {
+            if p != "" { return p }
+        }
+    }
+    if let Some(gid) = ctx.global_by_name.get(q) {
+        if let Some(p) = hir.attributes.get("$global_pkg$" + hir_fmt_u32(gid)) {
+            if p != "" { return p }
+        }
+    }
+    return pkg
+}
+
+fn hir_reexport_allows_depth(hir: TypedHir, imp_pkg: String, member: String, provider: String, depth: i64) -> bool {
+    if depth > 16 { return false }
+    if hir.attributes.contains("#reexport_ambig." + imp_pkg + "." + member) { return false }
     let (rpkg, _rsym, status) = hir_reexport_lookup_chain(hir, imp_pkg, member)
-    if status == 1 && rpkg == provider { return true }
+    if status == 3 || status == 2 { return false }
+    if status == 1 { return rpkg == provider }
+    let mut dot: i64 = -1
+    let mlen = str_len(member)
+    let mut mi: i64 = 0
+    while mi < mlen {
+        if str_at(member, mi) == 46 { dot = mi; break }
+        mi += 1
+    }
+    if dot > 0 {
+        let ns = str_slice(member, 0, dot)
+        let rest = str_slice(member, dot + 1, mlen)
+        if let Some(ns_pkg) = hir.attributes.get("#reexport_ns." + imp_pkg + ":" + ns) {
+            if ns_pkg == "$ambiguous$" { return false }
+            if ns_pkg == provider { return true }
+            return hir_reexport_allows_depth(hir, ns_pkg, rest, provider, depth + 1)
+        }
+        return false
+    }
     let list = hir.attributes.get("#reexport_ns_all." + imp_pkg) ?? ""
     if list == "" { return false }
     let pkgs = DomainVec[String].with_capacity(4)
@@ -199,14 +248,21 @@ fn hir_reexport_allows(hir: TypedHir, imp_pkg: String, member: String, provider:
     hir_parse_csv_names(list, pkgs)
     for tpkg in pkgs {
         if tpkg == provider { return true }
-        let (npkg, _nsym, nstatus) = hir_reexport_lookup_chain(hir, tpkg, member)
-        if nstatus == 1 && npkg == provider { return true }
+        if hir_reexport_allows_depth(hir, tpkg, member, provider, depth + 1) { return true }
     }
     return false
 }
 
+fn hir_reexport_allows(hir: TypedHir, imp_pkg: String, member: String, provider: String) -> bool {
+    return hir_reexport_allows_depth(hir, imp_pkg, member, provider, 0)
+}
+
 pub fn hir_resolve_reexport_target(hir: TypedHir, ctx: HirResolveContext, pkg: String, sym: String,
                                    span: AstSpan) -> (String, String, bool) {
+    if hir.attributes.contains("#reexport_ambig." + pkg + "." + sym) {
+        hir.diags.error("E0201", span, "ambiguous public re-export `" + pkg + "." + sym + "`")
+        return (pkg, sym, false)
+    }
     let (rpkg, rsym, status) = hir_reexport_lookup_chain(hir, pkg, sym)
     if status == 2 {
         hir.diags.error("E0201", span, "cyclic `pub import` re-export for `" + pkg + "." + sym + "`")
@@ -217,9 +273,14 @@ pub fn hir_resolve_reexport_target(hir: TypedHir, ctx: HirResolveContext, pkg: S
         return (pkg, sym, false)
     }
     if status == 1 {
-        return (rpkg, rsym, true)
+        let canon = hir_canonical_symbol_provider(hir, ctx, rpkg, rsym)
+        return (canon, rsym, true)
     }
     if hir_reexport_symbol_status(hir, ctx, pkg, sym) != 0 {
+        let canon = hir_canonical_symbol_provider(hir, ctx, pkg, sym)
+        if canon != "" && canon != pkg {
+            return (canon, sym, true)
+        }
         return (pkg, sym, false)
     }
     let ns_csv = hir.attributes.get("#reexport_ns_all." + pkg) ?? ""
@@ -243,8 +304,10 @@ pub fn hir_resolve_reexport_target(hir: TypedHir, ctx: HirResolveContext, pkg: S
             return (pkg, sym, false)
         }
         if cst == 1 {
-            cand_pkg = cp
+            cand_pkg = hir_canonical_symbol_provider(hir, ctx, cp, cs)
             cand_sym = cs
+        } else {
+            cand_pkg = hir_canonical_symbol_provider(hir, ctx, tpkg, sym)
         }
         if hir_reexport_symbol_status(hir, ctx, cand_pkg, cand_sym) == 2 {
             if match_count == 0 || cand_pkg != found_pkg || cand_sym != found_sym {
@@ -295,7 +358,7 @@ pub fn hir_check_function_access(arena: AstArena, hir: TypedHir, fid: DefId, spa
     }
 }
 
-fn hir_check_type_origin(arena: AstArena, hir: TypedHir, tid: TypeId, span: AstSpan) -> void {
+pub fn hir_check_type_origin(arena: AstArena, hir: TypedHir, tid: TypeId, span: AstSpan) -> void {
     let row = hir.pool.type_row(tid)
     if row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM || row.kind == HIR_TY_TRAIT {
         hir_require_opt_in(arena, hir, hir.pool.sym_text(row.pkg_sym), span)
@@ -592,12 +655,15 @@ impl HirResolveContext {
     // Only the general lookup accepts shortened package names.
     pub fn lookup_call(self, hir: TypedHir, file_id: u16, name: String) -> (Option[u32], bool) {
         if let Some(imports) = self.dependency_imports {
-            let member = hir_last_dot_segment(name)
             for imp in imports {
-                if imp.file_id != file_id || name != imp.package + "." + member { continue }
+                if imp.file_id != file_id { continue }
+                let pfx = imp.package + "."
+                if !str_starts_with(name, pfx) { continue }
+                let rel_member = str_slice(name, str_len(pfx), str_len(name))
+                if rel_member == "" { continue }
                 if let Some(fid) = self.exact_export_by_name.get(name) {
                     let provider = hir.generic_providers.get(hir_i64(fid)) ?? ""
-                    if provider == imp.package || hir_reexport_allows(hir, imp.package, member, provider) {
+                    if provider == imp.package || hir_reexport_allows(hir, imp.package, rel_member, provider) {
                         return (Some(fid), true)
                     }
                 }
@@ -3924,85 +3990,190 @@ fn hir_bind_reexport_symbol(hir: TypedHir, ctx: HirResolveContext, q_reexp: Stri
     }
 }
 
-fn hir_hydrate_reexport_ns_from_pkg(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports,
-                                    prefix: String, target_pkg: String) -> void {
+fn hir_pkg_has_direct_symbol(imports: PkgExports, pkg: String, sym: String) -> bool {
+    for t in imports.types {
+        if t.pkg_name == pkg && t.name == sym && (t.sema_flags & 1073741824) == 0 { return true }
+    }
+    for f in imports.funcs {
+        if f.pkg_name == pkg && str_eq(f.owner_type, "") && f.name == sym { return true }
+    }
+    for tr in imports.traits {
+        if tr.pkg_name == pkg && tr.name == sym { return true }
+    }
+    for c in imports.consts {
+        if c.pkg_name == pkg && c.name == sym { return true }
+    }
+    return false
+}
+
+fn hir_record_reexport_candidate(candidates: DomainMap[String, String], ambiguous: DomainMap[String, bool],
+                                 q_reexp: String, q_target: String) -> void {
+    if ambiguous.contains(q_reexp) { return }
+    if let Some(prev) = candidates.get(q_reexp) {
+        if !str_eq(prev, q_target) {
+            let _ = ambiguous.insert(q_reexp, true)
+        }
+    } else {
+        let _ = candidates.insert(q_reexp, q_target)
+    }
+}
+
+fn hir_collect_reexport_ns_candidates(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports,
+                                      rpkg: String, ns_alias: String, target_pkg: String,
+                                      candidates: DomainMap[String, String],
+                                      ambiguous: DomainMap[String, bool]) -> void {
     if hir_internal_module(target_pkg) { return }
+    let is_star = ns_alias == "*"
+    let prefix = if is_star { rpkg + "." } else { rpkg + "." + ns_alias + "." }
     for t in imports.types {
         if t.pkg_name == target_pkg && (t.sema_flags & 1073741824) == 0 {
-            hir_bind_reexport_symbol(hir, ctx, prefix + t.name, target_pkg + "." + t.name, target_pkg, t.name)
+            if is_star && hir_pkg_has_direct_symbol(imports, rpkg, t.name) { continue }
+            let canon = hir_canonical_symbol_provider(hir, ctx, target_pkg, t.name)
+            hir_record_reexport_candidate(candidates, ambiguous, prefix + t.name, canon + "." + t.name)
         }
     }
     for f in imports.funcs {
         if f.pkg_name == target_pkg && str_eq(f.owner_type, "") {
-            hir_bind_reexport_symbol(hir, ctx, prefix + f.name, target_pkg + "." + f.name, target_pkg, f.name)
+            if is_star && hir_pkg_has_direct_symbol(imports, rpkg, f.name) { continue }
+            let canon = hir_canonical_symbol_provider(hir, ctx, target_pkg, f.name)
+            hir_record_reexport_candidate(candidates, ambiguous, prefix + f.name, canon + "." + f.name)
         }
     }
     for tr in imports.traits {
         if tr.pkg_name == target_pkg {
-            hir_bind_reexport_symbol(hir, ctx, prefix + tr.name, target_pkg + "." + tr.name, target_pkg, tr.name)
+            if is_star && hir_pkg_has_direct_symbol(imports, rpkg, tr.name) { continue }
+            let canon = hir_canonical_symbol_provider(hir, ctx, target_pkg, tr.name)
+            hir_record_reexport_candidate(candidates, ambiguous, prefix + tr.name, canon + "." + tr.name)
         }
     }
     for c in imports.consts {
         if c.pkg_name == target_pkg {
-            hir_bind_reexport_symbol(hir, ctx, prefix + c.name, target_pkg + "." + c.name, target_pkg, c.name)
+            if is_star && hir_pkg_has_direct_symbol(imports, rpkg, c.name) { continue }
+            let canon = hir_canonical_symbol_provider(hir, ctx, target_pkg, c.name)
+            hir_record_reexport_candidate(candidates, ambiguous, prefix + c.name, canon + "." + c.name)
         }
     }
 }
 
+fn hir_remove_reexport_binding(ctx: HirResolveContext, q_reexp: String) -> void {
+    let _ = ctx.type_by_name.remove(q_reexp)
+    let _ = ctx.alias_by_name.remove(q_reexp)
+    let _ = ctx.alias_origins.remove(q_reexp)
+    let _ = ctx.func_by_name.remove(q_reexp)
+    let _ = ctx.exact_export_by_name.remove(q_reexp)
+    let _ = ctx.trait_by_name.remove(q_reexp)
+    let _ = ctx.global_by_name.remove(q_reexp)
+    let _ = ctx.const_ints.remove(q_reexp)
+}
+
+fn hir_split_reexport_entry(entry: String, pfx_len: i64) -> (String, String, String, bool) {
+    let n = str_len(entry)
+    let mut eq: i64 = -1
+    let mut ei: i64 = pfx_len
+    while ei < n {
+        if str_at(entry, ei) == 61 { eq = ei; break }
+        ei += 1
+    }
+    if eq <= pfx_len { return ("", "", "", false) }
+    let lhs = str_slice(entry, pfx_len, eq)
+    let rhs = str_slice(entry, eq + 1, n)
+    let mut colon: i64 = -1
+    let mut ci: i64 = 0
+    while ci < str_len(lhs) {
+        if str_at(lhs, ci) == 58 { colon = ci; break }
+        ci += 1
+    }
+    if colon <= 0 { return ("", "", "", false) }
+    return (str_slice(lhs, 0, colon), str_slice(lhs, colon + 1, str_len(lhs)), rhs, true)
+}
+
 fn hir_hydrate_reexports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports) -> void {
+    // Phase 1: Collect ALL namespace re-export candidates first so competing
+    // providers exporting the same symbol name are detected as ambiguous before
+    // any binding is installed into ctx.
+    let ns_candidates = DomainMap[String, String].with_capacity(32)
+    defer ns_candidates.destroy()
+    let ns_ambiguous = DomainMap[String, bool].with_capacity(8)
+    defer ns_ambiguous.destroy()
+    let ns_keys = DomainVec[String].with_capacity(32)
+    defer ns_keys.destroy()
+    let ns_seen = DomainMap[String, bool].with_capacity(32)
+    defer ns_seen.destroy()
     for entry in imports.access_keys {
-        if str_starts_with(entry, "#reexport.") {
-            let n = str_len(entry)
-            let mut eq: i64 = -1
-            let mut ei: i64 = 0
-            while ei < n {
-                if str_at(entry, ei) == 61 { eq = ei; break }
-                ei += 1
+        if !str_starts_with(entry, "#reexport_ns.") { continue }
+        let (rpkg, ns_alias, target_pkg, ok) = hir_split_reexport_entry(entry, 13)
+        if !ok { continue }
+        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, target_pkg, ns_candidates, ns_ambiguous)
+        let pfx = if ns_alias == "*" { rpkg + "." } else { rpkg + "." + ns_alias + "." }
+        for t in imports.types {
+            if t.pkg_name == target_pkg && (t.sema_flags & 1073741824) == 0 {
+                let k = pfx + t.name
+                if !ns_seen.contains(k) { let _ = ns_seen.insert(k, true); ns_keys.push(k) }
             }
-            if eq <= 10 { continue }
-            let lhs = str_slice(entry, 10, eq)
-            let mut colon: i64 = -1
-            let mut ci: i64 = 0
-            while ci < str_len(lhs) {
-                if str_at(lhs, ci) == 58 { colon = ci; break }
-                ci += 1
+        }
+        for f in imports.funcs {
+            if f.pkg_name == target_pkg && str_eq(f.owner_type, "") {
+                let k = pfx + f.name
+                if !ns_seen.contains(k) { let _ = ns_seen.insert(k, true); ns_keys.push(k) }
             }
-            if colon <= 0 { continue }
-            let rpkg = str_slice(lhs, 0, colon)
-            let rsym = str_slice(lhs, colon + 1, str_len(lhs))
-            let (tpkg, tsym, status) = hir_reexport_lookup_chain(hir, rpkg, rsym)
-            if status == 1 && hir_reexport_symbol_status(hir, ctx, tpkg, tsym) == 2 {
-                hir_bind_reexport_symbol(hir, ctx, rpkg + "." + rsym, tpkg + "." + tsym, tpkg, tsym)
+        }
+        for tr in imports.traits {
+            if tr.pkg_name == target_pkg {
+                let k = pfx + tr.name
+                if !ns_seen.contains(k) { let _ = ns_seen.insert(k, true); ns_keys.push(k) }
+            }
+        }
+        for c in imports.consts {
+            if c.pkg_name == target_pkg {
+                let k = pfx + c.name
+                if !ns_seen.contains(k) { let _ = ns_seen.insert(k, true); ns_keys.push(k) }
             }
         }
     }
-    for entry in imports.access_keys {
-        if str_starts_with(entry, "#reexport_ns.") {
-            let n = str_len(entry)
-            let mut eq: i64 = -1
-            let mut ei: i64 = 0
-            while ei < n {
-                if str_at(entry, ei) == 61 { eq = ei; break }
-                ei += 1
-            }
-            if eq <= 13 { continue }
-            let lhs = str_slice(entry, 13, eq)
-            let target_pkg = str_slice(entry, eq + 1, n)
-            let mut colon: i64 = -1
-            let mut ci: i64 = 0
-            while ci < str_len(lhs) {
-                if str_at(lhs, ci) == 58 { colon = ci; break }
-                ci += 1
-            }
-            if colon <= 0 { continue }
-            let rpkg = str_slice(lhs, 0, colon)
-            let ns_alias = str_slice(lhs, colon + 1, str_len(lhs))
-            if ns_alias == "*" {
-                hir_hydrate_reexport_ns_from_pkg(hir, ctx, imports, rpkg + ".", target_pkg)
-            } else {
-                hir_hydrate_reexport_ns_from_pkg(hir, ctx, imports, rpkg + "." + ns_alias + ".", target_pkg)
+    for k in ns_keys {
+        if ns_ambiguous.contains(k) {
+            let _ = hir.attributes.insert("#reexport_ambig." + k, "1")
+            hir_remove_reexport_binding(ctx, k)
+            continue
+        }
+        if let Some(q_target) = ns_candidates.get(k) {
+            let (tpkg, tsym) = hir_split_qualified(q_target)
+            if hir_reexport_symbol_status(hir, ctx, tpkg, tsym) == 2 {
+                hir_bind_reexport_symbol(hir, ctx, k, q_target, tpkg, tsym)
             }
         }
+    }
+    // Phase 2: Hydrate explicit `#reexport.` entries in a bounded fixed-point loop
+    // (after namespace bindings exist, so even intermediate namespace targets resolve).
+    let mut pass: i64 = 0
+    while pass < 8 {
+        let mut progressed = false
+        for entry in imports.access_keys {
+            if !str_starts_with(entry, "#reexport.") { continue }
+            let (rpkg, rsym, _rhs, ok) = hir_split_reexport_entry(entry, 10)
+            if !ok { continue }
+            let q_reexp = rpkg + "." + rsym
+            let (tpkg, tsym, status) = hir_reexport_lookup_chain(hir, rpkg, rsym)
+            if status == 3 || status == 2 {
+                let _ = hir.attributes.insert("#reexport_ambig." + q_reexp, "1")
+                hir_remove_reexport_binding(ctx, q_reexp)
+                continue
+            }
+            if status == 1 && hir_reexport_symbol_status(hir, ctx, tpkg, tsym) == 2 {
+                let canon = hir_canonical_symbol_provider(hir, ctx, tpkg, tsym)
+                if !ctx.type_by_name.contains(q_reexp) &&
+                   !ctx.alias_by_name.contains(q_reexp) &&
+                   !ctx.func_by_name.contains(q_reexp) &&
+                   !ctx.trait_by_name.contains(q_reexp) &&
+                   !ctx.global_by_name.contains(q_reexp) &&
+                   !ctx.const_ints.contains(q_reexp) {
+                    hir_bind_reexport_symbol(hir, ctx, q_reexp, canon + "." + tsym, canon, tsym)
+                    progressed = true
+                }
+            }
+        }
+        if !progressed { break }
+        pass += 1
     }
 }
 

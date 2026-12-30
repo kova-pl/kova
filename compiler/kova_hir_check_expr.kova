@@ -53,7 +53,41 @@ fn hir_type_has_unknown(hir: TypedHir, tid: TypeId) -> bool {
 }
 
 fn ast_expr_is_untyped_int_lit(arena: AstArena, nid: u32) -> bool {
-    return hir_branch_literal_kind(arena, nid, 0) == 1
+    if nid == AST_NONE { return false }
+    let n = arena.node(nid)
+    if n.kind == AST_EXPR_GROUP { return ast_expr_is_untyped_int_lit(arena, n.data0) }
+    if n.kind == AST_EXPR_INT && n.data1 == 0 { return true }
+    if n.kind == AST_EXPR_UNARY && hir_i64(n.data0) == TOK_MINUS {
+        return ast_expr_is_untyped_int_lit(arena, n.data1)
+    }
+    if n.kind == AST_BLOCK && n.data1 == 1 {
+        let s = arena.node(arena.extra_at(n.data0))
+        if s.kind == AST_STMT_EXPR {
+            return ast_expr_is_untyped_int_lit(arena, s.data0)
+        }
+    }
+    return false
+}
+
+fn ast_expr_is_obviously_diverging(arena: AstArena, nid: u32, depth: i64) -> bool {
+    if nid == AST_NONE || depth > 16 { return false }
+    let n = arena.node(nid)
+    if n.kind == AST_STMT_RETURN || n.kind == AST_STMT_BREAK || n.kind == AST_STMT_CONTINUE {
+        return true
+    }
+    if n.kind == AST_EXPR_GROUP {
+        return ast_expr_is_obviously_diverging(arena, n.data0, depth + 1)
+    }
+    if n.kind == AST_BLOCK && n.data1 > 0 {
+        let last = arena.node(arena.extra_at(n.data0 + n.data1 - 1))
+        if last.kind == AST_STMT_RETURN || last.kind == AST_STMT_BREAK || last.kind == AST_STMT_CONTINUE {
+            return true
+        }
+        if last.kind == AST_STMT_EXPR {
+            return ast_expr_is_obviously_diverging(arena, last.data0, depth + 1)
+        }
+    }
+    return false
 }
 
 fn hir_block_terminates(hir: TypedHir, blk_id: u32) -> bool {
@@ -1797,6 +1831,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let type_lookup = if !bound && !ctx.type_by_name.contains(lookup_fn) { name } else { lookup_fn }
         if let Some(tdid) = ctx.type_by_name.get(type_lookup) {
             let td = hir.types.index_get(hir_i64(tdid))
+            if td.is_imported && !td.is_pub {
+                hir.diags.error("E0986", node.span, "cannot name private type `" + type_lookup + "`")
+                return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+            }
+            hir_check_type_origin(arena, hir, td.type_id, node.span)
             let eid = hir.alloc_expr(HIR_EXPR_GLOBAL, HIR_EFLAG_NONE, td.type_id, node.span, HIR_NONE, tdid, 0, 0)
             return (eid, st)
         }
@@ -2198,15 +2237,12 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let mut cur_st = st
         let mut cond_e: ExprId = HIR_NONE
         let mut if_pat_id: PatId = HIR_NONE
-        cur_st.scope_depth += 1
         if is_let {
             let (scrut, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, node.data1, HIR_NONE)
             cur_st = st1
             cond_e = scrut
-            let (pat, st2) = check_match_pattern(arena, hir, ctx, cur_st, node.data0, hir.exprs.index_get(hir_i64(scrut)).type_id)
-            if_pat_id = pat
-            cur_st = st2
         } else {
+            cur_st.scope_depth += 1
             let (ce, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, node.data0, HIR_TID_BOOL)
             cur_st = st1
             cond_e = ce
@@ -2216,9 +2252,10 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         defer if_before_builders.destroy()
         // When there is no contextual expected type and the `then` branch is an
         // untyped numeric literal (or literal chain) while `else` is not, check
-        // `else` first so a concrete sibling type (e.g. `f32`, `u32`) propagates
-        // into the `then` literal instead of defaulting it to `f64`/`i64`.
-        let then_lit_k = if !is_let && node.data3 != AST_NONE &&
+        // `else` first (before binding `if let` pattern locals!) so a concrete
+        // sibling type (e.g. `f32`, `u32`, `u8`) propagates into the `then`
+        // branch with full operand range checking instead of defaulting to `f64`/`i64`.
+        let then_lit_k = if node.data3 != AST_NONE &&
                             (expected == HIR_NONE || hir.pool.is_error_or_unknown(expected)) {
             hir_branch_literal_kind(arena, node.data2, 0)
         } else { 0 }
@@ -2246,6 +2283,12 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             let else_builders = if had_builders { builders_snapshot(st_e.builders) } else { DomainVec[String].with_capacity(0) }
             defer else_builders.destroy()
             if had_builders { builders_restore(st_e.builders, if_before_builders) }
+            if is_let {
+                st_e.scope_depth += 1
+                let (pat, st_pat) = check_match_pattern(arena, hir, ctx, st_e, node.data0, hir.exprs.index_get(hir_i64(cond_e)).type_id)
+                if_pat_id = pat
+                st_e = st_pat
+            }
             let compat_sibling = !else_diverges && !hir.pool.is_error_or_unknown(else_ty) &&
                 ((then_lit_k == 1 && hir.pool.is_int(else_ty)) ||
                  (then_lit_k == 2 && hir.pool.is_float(else_ty)))
@@ -2278,6 +2321,12 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                     hir.pool.canonical_type_key(else_ty) + "`")
             }
         } else {
+            if is_let {
+                cur_st.scope_depth += 1
+                let (pat, st_pat) = check_match_pattern(arena, hir, ctx, cur_st, node.data0, hir.exprs.index_get(hir_i64(cond_e)).type_id)
+                if_pat_id = pat
+                cur_st = st_pat
+            }
             let (tb, tty, mut st_then) = cur_st.invoke_check_block(arena, stream_opt, hir, ctx, node.data2, expected)
             st_then.pop_scope()
             then_blk = tb
@@ -3552,13 +3601,29 @@ fn check_expr_match(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir:
         pre_body.push(HIR_NONE)
     }
     if (expected == HIR_NONE || hir.pool.is_error_or_unknown(expected)) && a_len > 1 {
-        let arm0 = arena.node(arena.extra_at(hir_u32(a_start)))
-        let lead_lit_k = hir_branch_literal_kind(arena, arm0.data2, 0)
+        // Skip leading obviously diverging arms (e.g. `return`/`break`/`continue`)
+        // to find the first non-diverging result arm when deciding whether to probe
+        // concrete sibling arms ahead of untyped numeric literals.
+        let mut lead_idx: i64 = 0
+        let mut lead_lit_k: i64 = 0
+        while lead_idx < a_len {
+            let larm = arena.node(arena.extra_at(hir_u32(a_start + lead_idx)))
+            let lk = hir_branch_literal_kind(arena, larm.data2, 0)
+            if lk != 0 {
+                lead_lit_k = lk
+                break
+            }
+            if !ast_expr_is_obviously_diverging(arena, larm.data2, 0) {
+                break
+            }
+            lead_idx += 1
+        }
         if lead_lit_k != 0 {
-            let mut probe_i: i64 = 1
+            let mut probe_i: i64 = lead_idx + 1
             while probe_i < a_len {
                 let parm = arena.node(arena.extra_at(hir_u32(a_start + probe_i)))
-                if hir_branch_literal_kind(arena, parm.data2, 0) == 0 {
+                if hir_branch_literal_kind(arena, parm.data2, 0) == 0 &&
+                   !ast_expr_is_obviously_diverging(arena, parm.data2, 0) {
                     if match_had_builders { builders_restore(cur_st.builders, match_before_builders) }
                     cur_st.scope_depth += 1
                     let (ppat, pst1) = check_match_pattern(arena, hir, ctx, cur_st, parm.data0, sty)
