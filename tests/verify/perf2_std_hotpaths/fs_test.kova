@@ -1,0 +1,64 @@
+// verify_cmd: bash tests/verify/perf2_std_hotpaths/verify.sh
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{File, OsFs, ScopedTempDir}
+import std.fs.capability.{OpenOptions}
+import std.testing.{assert, assert_eq}
+
+fn check_stream(fs: OsFs, size: i64, chunk: u64) -> void {
+    let mut src = Bytes.with_capacity(size)
+    defer src.drop()
+    for i in 0..size {
+        src.push_byte(builtin.lossy_to[u8](i * 37)) catch { assert(false); return }
+    }
+    fs.write_bytes_atomic("data", mut src) catch { assert(false); return }
+    let file = File.open(fs, "data", OpenOptions.read_only()) catch { assert(false); return }
+    let zero = file.read_bytes(ByteSize.b(0)) catch { assert(false); return }
+    assert_eq(zero.len(), 0)
+    zero.drop()
+
+    // A short positional read must neither advance the cursor nor expose spare bytes.
+    let mut tail = file.pread(builtin.lossy_to[u64](size / 2), ByteSize.b(4194304)) catch { assert(false); return }
+    assert_eq(tail.len(), size - size / 2)
+    for i in 0..tail.len() {
+        assert_eq(tail.as_slice()[i], src.as_slice()[size / 2 + i])
+    }
+    let end = tail.len()
+    tail.set_len(end + 8)
+    for i in end..(end + 8) { assert_eq(tail.as_slice()[i], 0) }
+    tail.drop()
+
+    let mut pos: i64 = 0
+    while true {
+        let data = file.read_bytes(ByteSize.b(chunk)) catch { assert(false); return }
+        defer data.drop()
+        if data.len() == 0 { break }
+        assert(data.len() <= builtin.lossy_to[i64](chunk))
+        for i in 0..data.len() {
+            assert_eq(data.as_slice()[i], src.as_slice()[pos + i])
+        }
+        pos += data.len()
+    }
+    assert_eq(pos, size)
+    let eof = file.read_bytes(ByteSize.b(4096)) catch { assert(false); return }
+    assert_eq(eof.len(), 0)
+    eof.drop()
+}
+
+@test
+fn stream_prefix_and_eof() -> void {
+    let tmp = ScopedTempDir.new(".") catch { assert(false); return }
+    defer { tmp.close() catch { assert(false) } }
+    let fs = OsFs.open(tmp.path()) catch { assert(false); return }
+    defer fs.destroy()
+    // Exercise the 1 GiB native transfer ceiling without touching the unused tail.
+    check_stream(fs, 0, 1073741824)
+    check_stream(fs, 13, 65536)
+    check_stream(fs, 16385, 4096)
+    check_stream(fs, 2097169, 3145728)
+    let dir = File.open(fs, ".", OpenOptions.read_only()) catch { assert(false); return }
+    match dir.read_bytes(ByteSize.b(8192)) {
+        Err(_) => {},
+        Ok(move data) => { data.drop(); assert(false) },
+    }
+}

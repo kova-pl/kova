@@ -1,3 +1,4 @@
+// verify_cmd: bash tests/verify/perf2_std_hotpaths/verify.sh
 //! JSON path lookup and typed value access.
 
 package std.json
@@ -65,7 +66,12 @@ fn json_lookup_error(path: String, end: i64, offset: i64, reason: String) -> Jso
 
 // Supports root $, .identifier, [zero-based index], and ["quoted keys"].
 pub fn json_get_path(doc: String, path: String) -> Result[JsonNode, JsonPathError] {
-    let mut data = json_document(doc)?
+    let parsed = JsonDocument.parse(doc)?
+    return parsed.get_path(path)
+}
+
+fn json_lookup_path(doc: String, root: JsonData, path: String) -> Result[JsonNode, JsonPathError] {
+    let mut data = root
     if json_byte(path, 0) != 36 { return Err(json_lookup_error(path, path.len(), 0, "expected '$'")) }
     let mut pos = 1
     while pos < path.len() {
@@ -283,10 +289,7 @@ struct JsonFound {
     kind: JsonKind,
 }
 
-fn json_get_data(text: String, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
-    let root = json_document(text) catch error {
-        return Err(json_decode_from_path(error))
-    }
+fn json_lookup_data(text: String, root: JsonData, path: String) -> Result[Option[JsonData], JsonDecodeErr] {
     let size = unsafe { keel_str_byte_len(path) }
     if size == 0 || path == "$" {
         return Ok(Some(root))
@@ -297,10 +300,42 @@ fn json_get_data(text: String, path: String) -> Result[Option[JsonData], JsonDec
     return json_lookup_dot(text, root, path)
 }
 
+impl JsonDocument {
+    /// Structured diagnostics and bracket syntax, as in json_get_path.
+    pub fn get_path(self, path: String) -> Result[JsonNode, JsonPathError] {
+        return json_lookup_path(self.source, self.root, path)
+    }
+
+    fn find(self, path: String) -> Result[Option[JsonFound], JsonDecodeErr] {
+        let found = json_lookup_data(self.source, self.root, path)?
+        let Some(data) = found else { return Ok(None) }
+        return Ok(Some(JsonFound { span: data.span, kind: data.kind }))
+    }
+
+
+    pub fn get_raw(self, path: String) -> Result[Option[String], JsonDecodeErr] {
+        return json_found_raw(self.source, self.find(path)?)
+    }
+
+    pub fn get_string(self, path: String) -> Result[Option[String], JsonDecodeErr] {
+        return json_found_string(self.source, self.find(path)?)
+    }
+
+    pub fn get_i64(self, path: String) -> Result[Option[i64], JsonDecodeErr] {
+        return json_found_i64(self.source, self.find(path)?)
+    }
+
+    pub fn get_bool(self, path: String) -> Result[Option[bool], JsonDecodeErr] {
+        return json_found_bool(self.source, self.find(path)?)
+    }
+}
+
+// One-shot calls keep the tree in a temporary arena. Only spans escape.
 fn json_get_found_in_current(text: String, path: String) -> Result[Option[JsonFound], JsonDecodeErr] {
-    let found = json_get_data(text, path)?
-    let Some(data) = found else { return Ok(None) }
-    return Ok(Some(JsonFound { span: data.span, kind: data.kind }))
+    let parsed = JsonDocument.parse(text) catch error {
+        return Err(json_decode_from_path(error))
+    }
+    return parsed.find(path)
 }
 
 fn json_get_found(text: String, path: String) -> Result[Option[JsonFound], JsonDecodeErr] {
@@ -314,13 +349,19 @@ fn json_get_found(text: String, path: String) -> Result[Option[JsonFound], JsonD
 }
 
 pub fn json_get_raw(text: String, path: String) -> Result[Option[String], JsonDecodeErr] {
-    let found = json_get_found(text, path)?
+    return json_found_raw(text, json_get_found(text, path)?)
+}
+
+fn json_found_raw(text: String, found: Option[JsonFound]) -> Result[Option[String], JsonDecodeErr] {
     let Some(data) = found else { return Ok(None) }
     return Ok(Some(json_span_text(text, data.span)))
 }
 
 pub fn json_get_string(text: String, path: String) -> Result[Option[String], JsonDecodeErr] {
-    let found = json_get_found(text, path)?
+    return json_found_string(text, json_get_found(text, path)?)
+}
+
+fn json_found_string(text: String, found: Option[JsonFound]) -> Result[Option[String], JsonDecodeErr] {
     let Some(data) = found else { return Ok(None) }
     if data.kind == JsonKind.Null {
         return Ok(None)
@@ -336,7 +377,10 @@ pub fn json_get_string(text: String, path: String) -> Result[Option[String], Jso
 }
 
 pub fn json_get_i64(text: String, path: String) -> Result[Option[i64], JsonDecodeErr] {
-    let found = json_get_found(text, path)?
+    return json_found_i64(text, json_get_found(text, path)?)
+}
+
+fn json_found_i64(text: String, found: Option[JsonFound]) -> Result[Option[i64], JsonDecodeErr] {
     let Some(data) = found else { return Ok(None) }
     if data.kind == JsonKind.Null {
         return Ok(None)
@@ -351,7 +395,10 @@ pub fn json_get_i64(text: String, path: String) -> Result[Option[i64], JsonDecod
 }
 
 pub fn json_get_bool(text: String, path: String) -> Result[Option[bool], JsonDecodeErr] {
-    let found = json_get_found(text, path)?
+    return json_found_bool(text, json_get_found(text, path)?)
+}
+
+fn json_found_bool(text: String, found: Option[JsonFound]) -> Result[Option[bool], JsonDecodeErr] {
     let Some(data) = found else { return Ok(None) }
     if data.kind == JsonKind.Null {
         return Ok(None)
