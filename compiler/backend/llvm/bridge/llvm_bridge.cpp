@@ -1285,7 +1285,7 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
     }
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
-    cgu.thin_lto &= (opt == 2 || opt == 3) && !sanitizer;
+    cgu.thin_lto &= (opt >= 2) && !sanitizer;
     pipeline.addPass(cgu.thin_lto ? builder.buildThinLTOPreLinkDefaultPipeline(level)
         : level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
@@ -1614,7 +1614,7 @@ Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t
         // native release shards in, never debug, split DWARF or sanitizer CGUs.
         const char* thin = std::getenv("KOVA_THINLTO");
         if (thin && std::strcmp(thin, "1") == 0 && options->shard_fn_count && !cfg.is_wasm &&
-            (cfg.opt_level == 2 || cfg.opt_level == 3) && !options->sanitizer &&
+            (cfg.opt_level >= 2) && !options->sanitizer &&
             !(cfg.flags & KOVA_LLVM_BRIDGE_PIR_FLAG_SANITIZE_MEM) && cfg.split_dwarf_name.empty()) {
             // The frontend object key does not encode this bridge-only option.
             const char* uncached = std::getenv("KOVA_NO_CACHE");

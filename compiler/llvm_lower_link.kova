@@ -611,10 +611,14 @@ fn lil_append_linux_libraries(args: DomainVec[String], target: LilTarget, roots:
     if crtn != "" { args.push(crtn) }
 }
 
-fn lil_append_windows_libraries(args: DomainVec[String]) {
+pub fn lil_append_windows_libraries_for(args: DomainVec[String], crt_mode: String) {
     let crt = unsafe { keel_rt_host_win_crt() }
-    let static_crt = crt == "MultiThreaded" || crt == "MultiThreadedDebug"
-    let suffix = if crt == "MultiThreadedDebug" || crt == "MultiThreadedDebugDLL" { "d.lib" } else { ".lib" }
+    let static_crt = if crt_mode == "system-ucrt" { false }
+        else if crt_mode == "static" { true }
+        else { crt == "MultiThreaded" || crt == "MultiThreadedDebug" }
+    let suffix = if crt_mode == "system-ucrt" { ".lib" }
+        else if crt == "MultiThreadedDebug" || crt == "MultiThreadedDebugDLL" { "d.lib" }
+        else { ".lib" }
     let prefix = if static_crt { "lib" } else { "" }
     let startup = if static_crt { "libcmt" } else { "msvcrt" }
     args.push(startup + suffix)
@@ -630,14 +634,104 @@ fn lil_append_windows_libraries(args: DomainVec[String]) {
     args.push("user32.lib")
 }
 
-fn lil_append_windows_link_flags(args: DomainVec[String], sess: CompileSessionConfig) {
+fn lil_append_windows_libraries(args: DomainVec[String]) {
+    lil_append_windows_libraries_for(args, "")
+}
+
+pub fn lil_append_windows_crt_link_flags(args: DomainVec[String], crt_mode: String) {
+    if crt_mode == "system-ucrt" {
+        args.push("/NODEFAULTLIB:libcmt.lib")
+        args.push("/NODEFAULTLIB:libvcruntime.lib")
+        args.push("/NODEFAULTLIB:libucrt.lib")
+    }
+}
+
+pub fn lil_compact_rt_compatible(options: LilBackendOptions, shared: bool, sess: CompileSessionConfig) -> bool {
+    return !shared && !options.release_symbols && options.sanitizer == 0 &&
+           !sess.crash_out_set && !sess.bench_build
+}
+
+pub fn lil_resolve_native_runtime_libs(roots: LilRoots, options: LilBackendOptions,
+                                       shared: bool, sess: CompileSessionConfig) -> Result[LilNativeRuntimeLibs, String] {
+    let compat_compact = lil_compact_rt_compatible(options, shared, sess)
+    if options.compact_rt && !compat_compact {
+        if sess.crash_out_set {
+            return Err("--compact-rt cannot be combined with KOVA_CRASH_OUT")
+        }
+        if sess.bench_build {
+            return Err("--compact-rt cannot be combined with KOVA_BENCH_BUILD")
+        }
+        return Err("--compact-rt cannot be combined with --shared, --release-symbols=line-tables, or --sanitize")
+    }
+    let prefer_compact = !options.compact_rt && compat_compact && (options.opt_level > 0 || options.size_opt)
+    if options.compact_rt {
+        return lil_find_native_runtime_libs_for(roots, true, sess)
+    }
+    if prefer_compact && options.size_opt {
+        return Ok(lil_find_native_runtime_libs_for(roots, true, sess) catch {
+            lil_find_native_runtime_libs_for(roots, false, sess)?
+        })
+    }
+    return lil_find_native_runtime_libs_for(roots, prefer_compact, sess)
+}
+
+fn lil_is_same_dir(dir: String, norm_other: String, canon_other: String) -> bool {
+    if norm_other == "" { return false }
+    let norm_dir = lil_normal_path(dir)
+    if norm_dir == norm_other { return true }
+    let canon_dir = lil_canonical_path(dir)
+    return canon_other != "" && canon_dir == canon_other
+}
+
+fn lil_has_windows_static_crt_in_lib_env(bundled_win: String) -> bool {
+    let norm_bundled = if bundled_win == "" { "" } else { lil_normal_path(bundled_win) }
+    let canon_bundled = if bundled_win == "" { "" } else { lil_canonical_path(bundled_win) }
+    let search = domain_split(unsafe { keel_env_get("LIB") }, ";")
+    defer search.drop()
+    let mut found_cmt = false
+    let mut found_vcrt = false
+    let mut found_ucrt = false
+    for dir in search {
+        if dir == "" { continue }
+        if lil_is_same_dir(dir, norm_bundled, canon_bundled) { continue }
+        if lil_file_exists(host_path_join(dir, "libcmt.lib")) { found_cmt = true }
+        if lil_file_exists(host_path_join(dir, "libvcruntime.lib")) { found_vcrt = true }
+        if lil_file_exists(host_path_join(dir, "libucrt.lib")) { found_ucrt = true }
+    }
+    return found_cmt && found_vcrt && found_ucrt
+}
+
+pub fn lil_check_windows_crt_mode(crt_mode: String, bundled_win: String, sess: CompileSessionConfig) -> Result[void, String] {
+    if crt_mode != "static" { return Ok(void) }
+    if sess.force_bundled_sysroot {
+        return Err("--crt=static requires genuine MSVC/Windows SDK static CRT archives (libcmt.lib, libvcruntime.lib, libucrt.lib); bundled Windows sysroot contains import-library stubs for ucrtbase.dll. Use --crt=system-ucrt or unset KOVA_FORCE_BUNDLED_SYSROOT with LIB pointing to the MSVC/Windows SDK")
+    }
+    if bundled_win != "" && !lil_has_windows_static_crt_in_lib_env(bundled_win) {
+        return Err("--crt=static requires genuine MSVC/Windows SDK static CRT archives (libcmt.lib, libvcruntime.lib, libucrt.lib) in LIB; refusing to fall back to bundled Windows import-library stubs for ucrtbase.dll. Use --crt=system-ucrt or set LIB to the MSVC/Windows SDK")
+    }
+    return Ok(void)
+}
+
+pub fn lil_append_windows_link_flags_for(args: DomainVec[String], sess: CompileSessionConfig,
+                                         crt_mode: String, bundled_win: String) {
     args.push("/OPT:REF")
     args.push("/Brepro")
     if !sess.force_bundled_sysroot {
+        let exclude_bundled = crt_mode == "static" && bundled_win != ""
+        let norm_bundled = if exclude_bundled { lil_normal_path(bundled_win) } else { "" }
+        let canon_bundled = if exclude_bundled { lil_canonical_path(bundled_win) } else { "" }
         let search = domain_split(unsafe { keel_env_get("LIB") }, ";")
         defer search.drop()
-        for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+        for dir in search {
+            if dir == "" { continue }
+            if exclude_bundled && lil_is_same_dir(dir, norm_bundled, canon_bundled) { continue }
+            args.push("/libpath:" + dir)
+        }
     }
+}
+
+fn lil_append_windows_link_flags(args: DomainVec[String], sess: CompileSessionConfig) {
+    lil_append_windows_link_flags_for(args, sess, "", "")
 }
 
 fn lil_canonical_path(path: String) -> String {
@@ -919,11 +1013,14 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     }
     let sess = compile_session_config_resolve(options.session)
     let format = unsafe { keel_rt_host_os() }
-    let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
-                  options.sanitizer == 0 &&
-                  !sess.crash_out_set &&
-                  !sess.bench_build
-    let libs = lil_find_native_runtime_libs_for(roots, compact, sess)?
+    if options.crt_mode != "" && options.crt_mode != "static" && options.crt_mode != "system-ucrt" {
+        return Err("invalid --crt value `" + options.crt_mode + "` (expected static or system-ucrt)")
+    }
+    if options.crt_mode == "system-ucrt" && format != "windows" {
+        return Err("--crt=system-ucrt is only supported on Windows targets")
+    }
+    let libs = lil_resolve_native_runtime_libs(roots, options, shared, sess)?
+    let compact = libs.compact != ""
     if format == "linux" && options.sanitizer != 0 && !shared {
         if options.libc_mode == "musl" || contains(target.triple, "musl") ||
            lil_has_static_link_flag(options.libraries) {
@@ -934,7 +1031,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode, sess)
     } else { "" }
     let is_macos = format == "macos" || format == "darwin"
-    let enable_icf = options.opt_level > 0 && !sess.no_icf && options.sanitizer == 0
+    let enable_icf = (options.opt_level > 0 || options.size_opt) && !sess.no_icf && options.sanitizer == 0
     let debug_fast_link = !options.test_heap_budget && options.opt_level == 0 && !shared && !options.self_link &&
                           options.freestanding_archive == "" && options.sanitizer == 0 &&
                           static_sysroot == "" &&
@@ -949,9 +1046,15 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     if is_macos {
         let sdk = lil_sdk_root_for(roots, sess)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
-        if !debug_fast_link && options.sanitizer == 0 { args.push("-dead_strip") }
+        if !debug_fast_link || options.size_opt {
+            if options.sanitizer == 0 { args.push("-dead_strip") }
+        }
         if options.macho_hotpatch || options.sanitizer != 0 { args.push("-no_deduplicate") }
         else if enable_icf { args.push("--icf=safe") }
+        if options.strip_diagnostics && !options.release_symbols && options.sanitizer == 0 {
+            args.push("-S")
+            args.push("-x")
+        }
         if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + host_path_basename(output)) }
         if debug_dylib != "" {
@@ -982,12 +1085,17 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             // Match the runtime worker stack and leave extra room for self-hosting.
             args.push(if options.self_link { "/STACK:33554432" } else { "/STACK:8388608" })
         }
-        lil_append_windows_link_flags(args, sess)
-        if enable_icf { args.push("/OPT:ICF") }
         let bundled_win = lil_bundled_sysroot_for(roots, "windows-x86_64", sess)
-        if bundled_win != "" { args.push("/libpath:" + bundled_win) }
+        lil_check_windows_crt_mode(options.crt_mode, bundled_win, sess)?
+        lil_append_windows_link_flags_for(args, sess, options.crt_mode, bundled_win)
+        if enable_icf { args.push("/OPT:ICF") }
+        lil_append_windows_crt_link_flags(args, options.crt_mode)
+        if bundled_win != "" && options.crt_mode != "static" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
         if enable_icf { args.push("--icf=safe") }
+        if options.strip_diagnostics && !options.release_symbols && options.sanitizer == 0 {
+            args.push(if options.obs_mode == "off" { "--strip-all" } else { "--strip-debug" })
+        }
         if options.release_symbols || (!shared && options.obs_mode != "off") { args.push("--build-id=sha1") }
         if static_sysroot != "" {
             let rcrt = host_path_join(static_sysroot, "rcrt1.o")
@@ -1093,7 +1201,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     }
     if is_macos { args.push("-lSystem") }
     else if format == "windows" {
-        lil_append_windows_libraries(args)
+        lil_append_windows_libraries_for(args, options.crt_mode)
     } else {
         if static_sysroot != "" {
             args.push("-L" + static_sysroot)
@@ -1115,7 +1223,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
 fn lil_wasm_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                    roots: LilRoots, layered: bool) -> Result[void, String] {
     args.push("--gc-sections")
-    if !options.wasm_debug && (layered || options.opt_level > 0) { args.push("--strip-all") }
+    if !options.wasm_debug && (layered || options.opt_level > 0 || options.size_opt || options.strip_diagnostics) { args.push("--strip-all") }
     if layered { args.push("--allow-undefined") }
     else {
         args.push("--export-if-defined=kova_fn_main")
@@ -1309,29 +1417,79 @@ pub fn host_llvm_default_roots() -> LilRoots {
     return host_llvm_default_roots_for(compile_session_config_from_env())
 }
 
+pub struct LilExternalLinkOptions {
+    pub size_opt: bool = false,
+    pub strip_diagnostics: bool = false,
+    pub compact_rt: bool = false,
+    pub crt_mode: String = "",
+}
+
 pub fn lil_external_link_args(args: DomainVec[String], requested: String, object_runtime: bool) -> Result[String, String] {
+    return lil_external_link_args_with_options(args, requested, object_runtime, LilExternalLinkOptions {})
+}
+
+pub fn lil_external_link_args_with_options(args: DomainVec[String], requested: String,
+                                           object_runtime: bool, opts: LilExternalLinkOptions) -> Result[String, String] {
+    if opts.crt_mode != "" && opts.crt_mode != "static" && opts.crt_mode != "system-ucrt" {
+        return Err("invalid --crt value `" + opts.crt_mode + "` (expected static or system-ucrt)")
+    }
     let roots = host_llvm_default_roots()
     let wasm32 = requested == "wasm32-unknown-unknown" || requested == "wasm32-unknown-wasip2" || requested == "wasm32-wasip2"
     if wasm32 || requested == "wasm64-unknown-unknown" {
         if object_runtime { return Err("--emit-obj-runtime requires a native target") }
+        if opts.crt_mode == "system-ucrt" { return Err("--crt=system-ucrt is only supported on Windows targets") }
         let objects = DomainVec[String].new()
         defer objects.drop()
         args.push("-m")
         args.push(if wasm32 { "wasm32" } else { "wasm64" })
         args.push("--no-entry")
         let target = LilTarget { kind: if wasm32 { 2 } else { 3 }, triple: requested, data_layout: "" }
-        lil_wasm_inputs(args, objects, LilBackendOptions { session: CompileSessionConfig {} }, target, roots, false)?
+        lil_wasm_inputs(args, objects, LilBackendOptions {
+            opt_level: if opts.size_opt { 4 } else { 0 },
+            size_opt: opts.size_opt,
+            strip_diagnostics: opts.strip_diagnostics,
+            session: CompileSessionConfig {},
+        }, target, roots, false)?
         return Ok(requested)
     }
     if requested != "" && unsafe { kova_llvm_bridge_is_host_target(requested) } == 0 {
         return Err("no SDK runtime for target " + requested + "; select a host-compatible native or supported Wasm target")
+    }
+    let os = unsafe { keel_rt_host_os() }
+    if opts.crt_mode == "system-ucrt" && os != "windows" {
+        return Err("--crt=system-ucrt is only supported on Windows targets")
     }
     let buffer = lil_bytes(256)?
     defer buffer.drop()
     if unsafe { kova_llvm_bridge_default_host_triple(buffer.as_mut_ptr(), 256) } != 0 {
         return Err("cannot determine native SDK target")
     }
-    let libs = lil_find_native_runtime_libs(roots, false)?
+    let sess = compile_session_config_from_env()
+    let rt_opts = LilBackendOptions {
+        opt_level: if opts.size_opt { 4 } else { 0 },
+        size_opt: opts.size_opt,
+        strip_diagnostics: opts.strip_diagnostics,
+        compact_rt: opts.compact_rt,
+        crt_mode: opts.crt_mode,
+        session: sess,
+    }
+    let libs = lil_resolve_native_runtime_libs(roots, rt_opts, false, sess)?
+    if os == "macos" || os == "darwin" {
+        if opts.size_opt { args.push("-Wl,-dead_strip") }
+        if opts.strip_diagnostics { args.push("-Wl,-S") }
+    } else if os == "windows" {
+        let bundled_win = lil_bundled_sysroot_for(roots, "windows-x86_64", sess)
+        lil_check_windows_crt_mode(opts.crt_mode, bundled_win, sess)?
+        if opts.size_opt {
+            args.push("/OPT:REF")
+            args.push("/OPT:ICF")
+        }
+        lil_append_windows_crt_link_flags(args, opts.crt_mode)
+    } else if os == "linux" {
+        if opts.size_opt { args.push("-Wl,--gc-sections") }
+        if opts.strip_diagnostics { args.push("-Wl,--strip-debug") }
+    } else { return Err("unsupported native linker host " + os) }
+    if libs.compact != "" { args.push(libs.compact) }
     args.push(libs.full)
     if libs.kova_core != "" {
         // Build trees and older SDKs still have two archives. The release SDK
@@ -1340,14 +1498,13 @@ pub fn lil_external_link_args(args: DomainVec[String], requested: String, object
         args.push(libs.full)
     }
     args.push(libs.crypto)
-    let os = unsafe { keel_rt_host_os() }
     if os == "macos" || os == "darwin" { args.push("-lSystem") }
-    else if os == "windows" { lil_append_windows_libraries(args) }
+    else if os == "windows" { lil_append_windows_libraries_for(args, opts.crt_mode) }
     else if os == "linux" {
         args.push("-pthread")
         args.push("-ldl")
         args.push("-lm")
-    } else { return Err("unsupported native linker host " + os) }
+    }
     return Ok(if requested == "" { lil_read_cstr(builtin.addr(buffer.as_mut_ptr()), 256) } else { requested })
 }
 

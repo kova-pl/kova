@@ -72,11 +72,11 @@ pub fn driver_option_schema() -> DomainVec[DriverOptionSchema] {
         "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs", "--pgo-profile", "--pgo-use", "--use-verified-facts", "--sanitize", "--timings-chrome", "--watch-cycles",
         "--compiler", "--base-ref", "--governance-base", "--governance-evidence", "--internal-agent-test-diagnostics",
         "--diagnostic-page", "--explain-trace", "--compiler-dev", "--dev-cache-max-bytes", "--emit-ir-diff", "--libc", "--cpu", "--emit-cbpir",
-        "--emit-mgr-graph", "--freestanding-archive", "--opt", "-D", "--opt-remarks"] {
+        "--emit-mgr-graph", "--freestanding-archive", "--opt", "-D", "--opt-remarks", "--crt"] {
         schema.push(DriverOptionSchema { name: name, kind: DriverOptionKind.Value, cmd_mask: driver_option_schema_cmd_mask(name) })
     }
     for name in ["--syntax-only", "--warn-serial-suspend", "--json", "--dump-ast", "--dump-ir", "--emit-llvm", "--emit-bmeta",
-        "--emit-sema-json", "--hot-reload", "--release", "--emit-obj", "--export-only", "--wasm-debug", "--wasm-trace",
+        "--emit-sema-json", "--hot-reload", "--release", "--size", "--strip-diagnostics", "--compact-rt", "--emit-obj", "--export-only", "--wasm-debug", "--wasm-trace",
         "--apply-plan", "--dry-run", "--verify-perf-lock", "--self-link", "--system-libs", "--shared", "--eject-build", "--sim",
         "--shrink", "--doc", "--workspace", "--all-targets", "--lint-std", "--watch", "--watch-once", "--batch", "--daemon", "--timings", "--prove-stats",
         "--time-report", "--verify-llvm", "--hotpatch", "--emit-layout-asserts", "--ci-governance", "--ack-all", "--update-wire-ratchet", "--top-unknowns",
@@ -330,7 +330,8 @@ fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
         name == "--timings-chrome" || name == "--emit-c-header" || name == "--eject-build" || name == "--hotpatch" || name == "--hotpatch-sock" { return command == "build" }
     if name == "--probe" { return command == "run" || command == "test" }
-    if name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--sanitize" || name == "--opt-remarks" { return driver_compile_command(command) }
+    if name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--sanitize" || name == "--opt-remarks" ||
+        name == "--size" || name == "--strip-diagnostics" || name == "--compact-rt" || name == "--crt" { return driver_compile_command(command) }
     if name == "--freestanding-archive" { return command == "build" || command == "check" }
     if name == "--top-unknowns" { return command == "diff" }
     if name == "--ack-all" { return command == "check" || command == "lint" }
@@ -341,7 +342,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
 
 fn driver_option_schema_cmd_mask(name: String) -> u64 {
     if name == "--backend" || name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--sanitize" ||
-        name == "--opt-remarks" { return CMD_COMPILE }
+        name == "--opt-remarks" || name == "--size" || name == "--strip-diagnostics" || name == "--compact-rt" || name == "--crt" { return CMD_COMPILE }
     if name == "--daemon" || name == "--prove-stats" { return CMD_COMPILE }
     if name == "--internal-agent-test-diagnostics" || name == "--seed" || name == "--replay" || name == "--filter" || name == "--sim" { return CMD_TEST }
     if name == "--lint-std" || name == "--diagnostic-page" || name == "--explain-trace" { return CMD_CHECK }
@@ -463,6 +464,7 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if name == "--coro-mode" { return value == "auto" || value == "stackless" }
     if name == "--freestanding-archive" { return value == "standalone" || value == "layered" }
     if name == "--libc" { return value == "musl" || value == "gnu" || value == "system" }
+    if name == "--crt" { return value == "static" || value == "system-ucrt" }
     if name == "--sanitize" {
         return driver_valid_value_sanitize(command, value)
     }
@@ -508,6 +510,26 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
         driver_bad(plan, -1, "--format=agent with --watch requires --watch-once or --watch-cycles")
     }
     let target = driver_option(plan, "--target") ?? { "" }
+    if driver_has_option(plan, "--strip-diagnostics") {
+        if (driver_option(plan, "--obs") ?? { "" }) == "train" {
+            driver_bad(plan, -1, "--strip-diagnostics cannot be combined with --obs=train")
+        }
+        if (driver_option(plan, "--release-symbols") ?? { "" }) == "line-tables" {
+            driver_bad(plan, -1, "--strip-diagnostics cannot be combined with --release-symbols=line-tables")
+        }
+    }
+    if driver_has_option(plan, "--compact-rt") {
+        if driver_has_option(plan, "--shared") {
+            driver_bad(plan, -1, "--compact-rt cannot be combined with --shared")
+        }
+        if (driver_option(plan, "--release-symbols") ?? { "" }) == "line-tables" {
+            driver_bad(plan, -1, "--compact-rt cannot be combined with --release-symbols=line-tables")
+        }
+    }
+    if driver_option(plan, "--crt") == Some("system-ucrt") && target != "" &&
+        !contains(target, "-windows-") && !ends_with(target, "windows") {
+        driver_bad(plan, -1, "--crt=system-ucrt is only supported on Windows targets")
+    }
     let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
     let wasm = starts_with(target, "wasm32-") || starts_with(target, "wasm64-")
     if driver_has_option(plan, "--compiler") && !driver_has_option(plan, "--doc") { driver_bad(plan, -1, "--compiler requires --doc") }
@@ -542,6 +564,9 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
         if sf.mem && (wasm || (driver_option(plan, "--backend") ?? { "llvm" }) != "llvm") {
             driver_bad(plan, -1, "--sanitize=" + sanitizer + " requires a native LLVM target and --backend=llvm")
         } else if native_san {
+            if driver_has_option(plan, "--compact-rt") {
+                driver_bad(plan, -1, "--compact-rt cannot be combined with --sanitize=" + sanitizer)
+            }
             if wasm || (driver_option(plan, "--backend") ?? { "llvm" }) != "llvm" {
                 driver_bad(plan, -1, "--sanitize=" + sanitizer + " requires a native LLVM target and --backend=llvm")
             } else if sf.thread &&
@@ -637,18 +662,23 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: DomainVec[String]) -> Dr
         let lint_host = plan.command == "lint" && (lint_value || name == "--fix" || name == "--no-baseline" ||
             name == "--update-baseline" || name == "--show-acked" || name == "--ai-hints" || name == "--strict-ai" || name == "--ack-all" || name == "--changed" || name == "--experimental-doc-diag")
         let link_args = plan.command == "print-link-args"
-        let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc") || (link_args && name == "--target")
+        let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc") ||
+            (link_args && (name == "--target" || name == "--crt"))
         let allowed = lint_host || name == "--help" || name == "-h" ||
             (plan.command == "fmt" && (name == "--check" || name == "--diff" || name == "--stdin")) ||
             (plan.command == "lint" && (name == "--deny-warnings" || name == "--format" || name == "--json" || name == "--perf-hints")) ||
             (plan.command == "doc" && (name == "--html" || name == "-o" || name == "--format" || name == "--json")) ||
-            (link_args && (name == "--target" || name == "--emit-obj-runtime" || name == "--json"))
+            (link_args && (name == "--target" || name == "--crt" || name == "--emit-obj-runtime" || name == "--size" || name == "--strip-diagnostics" || name == "--compact-rt" || name == "--json"))
         if !allowed || (!valued && equal >= 0) { driver_bad(plan, at, "unknown option: " + arg); break }
         if valued && equal < 0 {
             if i >= argv.len() || starts_with(argv.index_get(i), "-") { driver_bad(plan, at, "missing value for " + name); break }
             value = argv.index_get(i); plan.program_args.push(value); i += 1
         }
-        if !driver_valid_value(plan.command, name, value) { driver_bad(plan, at, "invalid value for " + name) }
+        if !driver_valid_value(plan.command, name, value) {
+            let msg = if name == "--crt" { "invalid value for --crt (expected static or system-ucrt)" }
+                else { "invalid value for " + name }
+            driver_bad(plan, at, msg)
+        }
         plan.options.push(DriverOption { name: name, value: value })
         if name == "-o" { plan.output = value; plan.output_specified = true }
         if lint_host { plan.action = "host" }
@@ -670,6 +700,12 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: DomainVec[String]) -> Dr
     if plan.command == "lsp" && !plan.inputs.is_empty() { driver_bad(plan, -1, "lsp takes no operands") }
     if plan.command == "print-link-args" && !plan.inputs.is_empty() {
         driver_bad(plan, -1, "print-link-args takes no operands")
+    }
+    if plan.command == "print-link-args" && driver_option(plan, "--crt") == Some("system-ucrt") {
+        let target = driver_option(plan, "--target") ?? { "" }
+        if target != "" && !contains(target, "-windows-") && !ends_with(target, "windows") {
+            driver_bad(plan, -1, "--crt=system-ucrt is only supported on Windows targets")
+        }
     }
     if plan.command == "fmt" {
         if plan.inputs.is_empty() && !driver_has_option(plan, "--stdin") { driver_bad(plan, -1, "fmt requires a file, directory or --stdin") }
@@ -714,6 +750,7 @@ pub fn driver_parse_cli(argv: DomainVec[String]) -> DriverCommandPlan {
         return plan
     }
     let mut release = false
+    let mut size_opt = false
     while i < argv.len() {
         let at = i; let arg = argv.index_get(i)
         if contains(arg, "\0") { driver_bad(plan, at, "NUL byte in argument"); break }
@@ -790,6 +827,7 @@ pub fn driver_parse_cli(argv: DomainVec[String]) -> DriverCommandPlan {
                 let message = if name == "--seed" { "invalid test argument `" + arg + "`" }
                     else if name == "--coro-mode" { "invalid --coro-mode, only stackless virtual threads are supported" }
                     else if name == "--obs" { "invalid value for --obs (expected off, lite or train)" }
+                    else if name == "--crt" { "invalid value for --crt (expected static or system-ucrt)" }
                     else if arg == "--obs-anchors=service-boundaries" { "--obs-anchors=service-boundaries is unsupported until Tier 2 probes are emitted" }
                     else { "invalid value for " + name }
                 driver_bad(plan, at, message)
@@ -798,12 +836,13 @@ pub fn driver_parse_cli(argv: DomainVec[String]) -> DriverCommandPlan {
         plan.options.push(DriverOption { name: name, value: value })
         if name == "-o" { plan.output = value; plan.output_specified = true }
         if name == "--release" { release = true }
+        if name == "--size" { size_opt = true }
         if name == "--json" || name == "--format" { plan.json_diagnostics = true }
         if name == "--syntax-only" { plan.syntax_only = true }
         if name == "--help" || name == "-h" { plan.action = "help" }
         i += 1
     }
-    if plan.opt_level < 0 { plan.opt_level = if release { 3 } else { 0 } }
+    if plan.opt_level < 0 { plan.opt_level = if size_opt { 4 } else if release { 3 } else { 0 } }
     if driver_has_option(plan, "--hot-reload") {
         if release { driver_bad(plan, -1, "--hot-reload cannot be combined with --release") }
         else if plan.opt_level != 0 || driver_has_option(plan, "--hotpatch") ||

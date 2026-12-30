@@ -66,17 +66,27 @@ fn driver_link_arg_is_syslib(arg: String) -> bool {
 }
 
 pub fn driver_link_args_usage() -> String {
-    return "Usage: kova print-link-args [--target=<triple>] [--emit-obj-runtime] [--json]\n" +
+    return "Usage: kova print-link-args [--target=<triple>] [--emit-obj-runtime] [--size] [--strip-diagnostics] [--compact-rt] [--crt=static|system-ucrt] [--json]\n" +
         "Append these arguments after your objects with cc/c++ on Unix, link.exe on Windows, or wasm-ld for Wasm.\n" +
         "--emit-obj-runtime explicitly requests the native runtime for build --emit-obj (the native default).\n" +
+        "--size adds linker dead-strip/ICF flags and prefers libkova_rt_compact.a when present.\n" +
+        "--strip-diagnostics adds linker debug-strip flags.\n" +
+        "--compact-rt requires libkova_rt_compact.a.\n" +
+        "--crt=static|system-ucrt selects the Windows CRT linkage (system-ucrt links built-in ucrtbase.dll).\n" +
         "Use --json to pass the args array directly to a linker or handle paths that contain spaces.\n"
 }
 
 pub fn driver_link_args(plan: DriverCommandPlan) -> Result[String, String] {
     let args = DomainVec[String].new()
     defer args.drop()
-    let target = lil_external_link_args(args, driver_option(plan, "--target") ?? "",
-        driver_has_option(plan, "--emit-obj-runtime"))?
+    let opts = LilExternalLinkOptions {
+        size_opt: driver_has_option(plan, "--size"),
+        strip_diagnostics: driver_has_option(plan, "--strip-diagnostics"),
+        compact_rt: driver_has_option(plan, "--compact-rt"),
+        crt_mode: driver_option(plan, "--crt") ?? "",
+    }
+    let target = lil_external_link_args_with_options(args, driver_option(plan, "--target") ?? "",
+        driver_has_option(plan, "--emit-obj-runtime"), opts)?
     let msvc = driver_msvc_apply_env()
     defer msvc.destroy()
     driver_msvc_append_libpaths(args, msvc, target)
@@ -84,9 +94,17 @@ pub fn driver_link_args(plan: DriverCommandPlan) -> Result[String, String] {
         let wasm = starts_with(target, "wasm32") || starts_with(target, "wasm64")
         let windows = host_os() == "windows"
         let linker = if wasm { "wasm-ld" } else if windows { "link.exe" } else { "cc" }
-        let runtime_profile = if wasm { "wasm" } else { "full" }
+        let mut has_compact = false
+        for arg in args {
+            if ends_with(arg, "libkova_rt_compact.a") || ends_with(arg, "kova_rt_compact.lib") {
+                has_compact = true
+            }
+        }
+        let runtime_profile = if wasm { "wasm" } else if has_compact { "compact" } else { "full" }
         let crt = if wasm { "none" }
-            else if windows { unsafe { keel_rt_host_win_crt() } }
+            else if windows {
+                if opts.crt_mode != "" { opts.crt_mode } else { unsafe { keel_rt_host_win_crt() } }
+            }
             else { "system" }
         let mut json = JsonBuilder.create()
         defer json.close()

@@ -148,7 +148,7 @@ extern "C" fn kova_llvm_bridge_jit_run_objects(
 ) -> i32
 
 struct QbuildBackendConfig {
-    cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32, sanitize_mem: bool = false,
+    cache_root: String, target_triple: String, opt_level: i64, size_opt: bool = false, strip_diagnostics: bool = false, compact_rt: bool = false, crt_mode: String = "", rt_cache_id: String = "", rt_compact_path: String = "", sanitizer: u32, sanitize_mem: bool = false,
     pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
@@ -287,6 +287,7 @@ fn qbuild_resolve_direct_triple(target_triple: String) -> String {
 }
 
 fn qbuild_want_split_dwarf(cfg: QbuildBackendConfig) -> bool {
+    if cfg.strip_diagnostics { return false }
     let triple = qbuild_resolve_direct_triple(cfg.target_triple)
     return cfg.opt_level == 0 && unsafe { keel_rt_host_os() } == "linux" &&
         !starts_with(triple, "wasm") && !contains(triple, "-windows-") && !contains(triple, "-apple-") &&
@@ -324,6 +325,10 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
         "\ntest=" + (if cfg.is_test { "1" } else { "0" }) +
         (if is_entry && cfg.obs_mode == "train" { "\nkpgo=" + cfg.pgo_build_id } else { "" }) +
         "\nopt=" + i64_text(cfg.opt_level) +
+        (if cfg.size_opt { "\nsize=1" } else { "" }) +
+        (if cfg.strip_diagnostics { "\nstrip_diag=1" } else { "" }) +
+        (if cfg.compact_rt { "\ncompact_rt=1" } else { "" }) +
+        (if cfg.crt_mode != "" { "\ncrt=" + cfg.crt_mode } else { "" }) +
         "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) +
         "\ncpu=" + cfg.env.cpu +
         "\ncoro=" + cfg.coro_mode + "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)) +
@@ -461,7 +466,9 @@ pub fn qbuild_publish_patch(previous: HotSnapshot, blob: DomainBytes, slots: Dom
 
 fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOptions {
     return LilBackendOptions {
-        target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer, sanitize_mem: cfg.sanitize_mem,
+        target: cfg.target_triple, cpu: cfg.env.cpu, opt_level: cfg.opt_level,
+        size_opt: cfg.size_opt, strip_diagnostics: cfg.strip_diagnostics, compact_rt: cfg.compact_rt, crt_mode: cfg.crt_mode,
+        sanitizer: cfg.sanitizer, sanitize_mem: cfg.sanitize_mem,
         package_object: !is_entry, self_link: cfg.self_link, obs_mode: cfg.obs_mode,
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
         direct_backend: cfg.direct_backend, wasm_debug: cfg.wasm_debug, freestanding_archive: cfg.freestanding_archive,
@@ -1966,6 +1973,40 @@ pub fn qbuild_link_identity_from_digests(content_digests: DomainVec[String], tar
     return blake3_hex(buf_as_str(b))
 }
 
+fn qbuild_archive_identity(label: String, path: String) -> String {
+    if str_eq(path, "") { return label + "=absent" }
+    let st = query_stat_file(path)
+    if !st.exists { return label + "=missing:" + path }
+    return label + "=" + path + ":" + i64_text(st.size) + ":" + i64_text(st.mtime_ns)
+}
+
+fn qbuild_resolve_runtime_identity(link_kind: u32, is_wasm_target: bool, opt_level: i64,
+                                   size_opt: bool, strip_diagnostics: bool, compact_rt: bool,
+                                   crt_mode: String, sanitizer: u32, shared: bool,
+                                   release_symbols: bool, sess: CompileSessionConfig) -> Result[(String, String), String] {
+    if is_wasm_target || link_kind == 0 { return Ok(("", "na")) }
+    let rt_opts = LilBackendOptions {
+        opt_level: opt_level,
+        size_opt: size_opt,
+        strip_diagnostics: strip_diagnostics,
+        compact_rt: compact_rt,
+        crt_mode: crt_mode,
+        sanitizer: sanitizer,
+        release_symbols: release_symbols,
+        session: sess,
+    }
+    let libs = lil_resolve_native_runtime_libs(host_llvm_default_roots_for(sess), rt_opts, shared, sess)?
+    if host_os() == "windows" {
+        let bundled_win = lil_bundled_sysroot_for(host_llvm_default_roots_for(sess), "windows-x86_64", sess)
+        lil_check_windows_crt_mode(crt_mode, bundled_win, sess)?
+    }
+    let identity = qbuild_archive_identity("full", libs.full) +
+        ";" + qbuild_archive_identity("compact", libs.compact) +
+        ";" + qbuild_archive_identity("core", libs.kova_core) +
+        ";" + qbuild_archive_identity("crypto", libs.crypto)
+    return Ok((libs.compact, identity))
+}
+
 pub fn qbuild_link_identity_v2(object_digests: DomainVec[String], archive_digests: DomainVec[String],
                                target: String, codegen_mode: String, coro_mode: String,
                                direct_backend: String, link_flags: String, tool_version: String) -> String {
@@ -2067,7 +2108,7 @@ fn qbuild_append_env_link_dirs(dirs: DomainVec[String], target: String) -> void 
 }
 
 fn qbuild_append_system_link_dirs(dirs: DomainVec[String], target: String, roots: LilRoots, shared: bool) -> void {
-    let eff_target = if str_eq(target, "") { direct_host_default_triple() } else { target }
+    let eff_target = if str_eq(target, "") { direct_host_default_triple(host_os(), host_arch()) } else { target }
     if !contains(eff_target, "linux") { return }
     let sys_dir = lil_linux_system_lib_dir(eff_target, roots)
     if !str_eq(sys_dir, "") && query_stat_file(sys_dir).exists { dirs.push(sys_dir) }
@@ -2254,15 +2295,14 @@ fn qbuild_link_runtime_plan(cfg: QbuildBackendConfig, backend_opts: LilBackendOp
         if !str_eq(math, "") { post.push(math) }
         return Ok((pre, post, "wasm"))
     }
-    let compact = link_kind == 1 && backend_opts.opt_level > 0 && !backend_opts.release_symbols &&
-                  backend_opts.sanitizer == 0 && !cfg.session.crash_out_set && !cfg.session.bench_build
-    let libs = lil_find_native_runtime_libs_for(roots, compact, cfg.session) catch err {
+    let libs = lil_resolve_native_runtime_libs(roots, backend_opts, link_kind == 2, cfg.session) catch err {
         pre.destroy()
         post.destroy()
         return Err(err)
     }
+    let compact = libs.compact != ""
     let profile = if compact { "compact" } else { "full" }
-    if compact && !str_eq(libs.compact, "") { pre.push(libs.compact) }
+    if compact { pre.push(libs.compact) }
     let format = unsafe { keel_rt_host_os() }
     let is_macos = format == "macos" || format == "darwin"
     if is_macos && link_kind == 1 && !backend_opts.self_link && backend_opts.opt_level == 0 &&
@@ -2292,6 +2332,10 @@ fn qbuild_resolve_all_link_archives(cfg: QbuildBackendConfig, link_kind: u32, li
         target: target,
         cpu: cfg.env.cpu,
         opt_level: cfg.opt_level,
+        size_opt: cfg.size_opt,
+        strip_diagnostics: cfg.strip_diagnostics,
+        compact_rt: cfg.compact_rt,
+        crt_mode: cfg.crt_mode,
         sanitizer: cfg.sanitizer,
         sanitize_mem: cfg.sanitize_mem,
         obs_mode: cfg.obs_mode,
@@ -2397,6 +2441,11 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
     let link_flags = "kind=" + i64_text(builtin.to[i64](link_kind)) +
         (if backend_opts.wasm_bridge { ";wasm-bridge=full" } else { "" }) +
         ";opt=" + i64_text(backend_opts.opt_level) +
+        ";size=" + (if backend_opts.size_opt { "1" } else { "0" }) +
+        ";strip_diag=" + (if backend_opts.strip_diagnostics { "1" } else { "0" }) +
+        ";compact_rt=" + (if backend_opts.compact_rt { "1" } else { "0" }) +
+        ";crt=" + backend_opts.crt_mode +
+        ";rt=" + cfg.rt_cache_id +
         ";cpu=" + backend_opts.cpu +
         ";obs_mode=" + backend_opts.obs_mode +
         ";sanitizer=" + i64_text(builtin.to[i64](backend_opts.sanitizer)) +
@@ -2563,6 +2612,7 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\nkind=" + i64_text(builtin.to[i64](link_kind)))
     if cfg.wasm_bridge { buf_push_str(b, "\nwasm-bridge=full") }
     buf_push_str(b, "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) + "\nopt=" + i64_text(cfg.opt_level))
+    buf_push_str(b, "\nsize=" + (if cfg.size_opt { "1" } else { "0" }) + "\nstrip_diag=" + (if cfg.strip_diagnostics { "1" } else { "0" }) + "\ncompact_rt=" + (if cfg.compact_rt { "1" } else { "0" }) + "\ncrt=" + cfg.crt_mode + "\nrt=" + cfg.rt_cache_id)
     buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)))
     if cfg.sanitize_mem { buf_push_str(b, "\nsan_mem=1") }
     buf_push_str(b, "\nshared=" + (if cfg.shared { "1" } else { "0" }))
@@ -4911,7 +4961,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let mut backend_env = plan.session.opts
     backend_env.cpu = resolved_cpu
     let global_cache_override = driver_option(plan, "--global-cache-dir") ?? { "" }
-    let obs_mode = driver_option(plan, "--obs") ?? { "lite" }
+    let size_opt = driver_has_option(plan, "--size")
+    let strip_diagnostics = driver_has_option(plan, "--strip-diagnostics")
+    let compact_rt = driver_has_option(plan, "--compact-rt")
+    let crt_mode = driver_option(plan, "--crt") ?? { "" }
+    if crt_mode == "system-ucrt" &&
+        (if target_triple != "" { !contains(target_triple, "-windows-") && !ends_with(target_triple, "windows") } else { host_os() != "windows" }) {
+        return qbuild_err("--crt=system-ucrt is only supported on Windows targets")
+    }
+    let obs_mode = driver_option(plan, "--obs") ?? { if strip_diagnostics { "off" } else { "lite" } }
     let pgo_profile = driver_option(plan, "--pgo-profile") ?? { "" }
     let sanitizer_str = driver_option(plan, "--sanitize") ?? { "" }
     let san_flags = driver_parse_sanitize(sanitizer_str)
@@ -5036,7 +5094,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let bridge = driver_option(plan, "--wasm-bridge") ?? { sess.wasm_bridge }
     let wasm_bridge = is_wasm_target && (bridge == "full" || bridge == "cli:full")
     let link_kind_early: u32 = if emit_obj { 0 } else if is_wasm_target { if wasm_layered { 4 } else { 3 } } else if shared { 2 } else { 1 }
+    let need_native_rt = plan.command == "build" && !driver_has_option(plan, "--emit-llvm") && !emit_obj && !is_wasm_target
+    let (rt_compact_path, rt_cache_id) = if need_native_rt {
+        qbuild_resolve_runtime_identity(
+            link_kind_early, is_wasm_target, opt_level, size_opt, strip_diagnostics,
+            compact_rt, crt_mode, sanitizer, shared, release_symbols, sess,
+        ) catch err { return qbuild_err(err) }
+    } else { ("", "") }
     let codegen_mode = (if driver_has_option(plan, "--release") { "release" } else { "debug" }) +
+        (if size_opt { "\nsize=1" } else { "" }) +
+        (if strip_diagnostics { "\nstrip_diag=1" } else { "" }) +
+        (if compact_rt { "\ncompact_rt=1" } else { "" }) +
+        (if crt_mode != "" { "\ncrt=" + crt_mode } else { "" }) +
         "\ncpu=" + resolved_cpu + (if cpu_profile == "" { "" } else { ":" + cpu_profile }) + "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + sess.no_merge_functions +
         pgo_key + pco_key +
         "\nprofile=" + sess.bench_profile_build +
@@ -5058,7 +5127,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         pgo_build_id: "",
         pgo_use: pgo_use,
         wasm_layered: wasm_layered, wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
-        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer, sanitize_mem: sanitize_mem,
+        obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, size_opt: size_opt, strip_diagnostics: strip_diagnostics, compact_rt: compact_rt, crt_mode: crt_mode, rt_cache_id: rt_cache_id, rt_compact_path: rt_compact_path, sanitizer: sanitizer, sanitize_mem: sanitize_mem,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
         hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
         is_test: is_test_cmd,
@@ -5601,7 +5670,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let android_ndk = driver_option(plan, "--ndk") ?? { "" }
     let backend_opts = LilBackendOptions {
         test_heap_budget: test_budget,
-        target: target_triple, android_ndk: android_ndk, cpu: resolved_cpu, opt_level: opt_level, sanitizer: sanitizer, sanitize_mem: sanitize_mem, obs_mode: obs_mode, self_link: self_link,
+        target: target_triple, android_ndk: android_ndk, cpu: resolved_cpu, opt_level: opt_level,
+        size_opt: size_opt, strip_diagnostics: strip_diagnostics, compact_rt: compact_rt, crt_mode: crt_mode,
+        sanitizer: sanitizer, sanitize_mem: sanitize_mem, obs_mode: obs_mode, self_link: self_link,
         wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
@@ -5613,7 +5684,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
 
     if plan.command == "run" || is_test_cmd {
         let need_obs_env_inject = sess.obs_runtime_dir != "" && ((sess.obs_runtime_dir_injected && sess.daemon_sock != "") || sess.from_daemon)
-        if !need_obs_env_inject && !hot_reload && !is_test_cmd && opt_level == 0 && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
+        if !need_obs_env_inject && !hot_reload && !is_test_cmd && opt_level == 0 && !size_opt && !strip_diagnostics && !compact_rt && crt_mode == "" && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
             if let Some(rc) = qbuild_try_jit_run(objects, roots, graph.entry_file, plan.program_args, sess) {
                 qbuild_emit_trace("run", "jit", rep, total_hits, total_misses, sess.zero_kir_trace)
                 return rc
@@ -5784,6 +5855,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Both archive paths accept object members only, never linker libraries.
     let archive_backend_opts = LilBackendOptions {
         target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level,
+        size_opt: backend_opts.size_opt, strip_diagnostics: backend_opts.strip_diagnostics,
+        compact_rt: backend_opts.compact_rt, crt_mode: backend_opts.crt_mode,
         sanitizer: backend_opts.sanitizer, sanitize_mem: backend_opts.sanitize_mem,
         obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
         release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
@@ -5817,6 +5890,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 release_cgus: false,
                 macho_hotpatch: false,
                 target: backend_opts.target, cpu: backend_opts.cpu, opt_level: backend_opts.opt_level,
+                size_opt: backend_opts.size_opt, strip_diagnostics: backend_opts.strip_diagnostics,
+                compact_rt: backend_opts.compact_rt, crt_mode: backend_opts.crt_mode,
                 sanitizer: backend_opts.sanitizer, sanitize_mem: backend_opts.sanitize_mem,
                 obs_mode: backend_opts.obs_mode, self_link: backend_opts.self_link,
                 release_symbols: backend_opts.release_symbols, libraries: "", global_cache_dir: backend_opts.global_cache_dir,
