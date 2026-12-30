@@ -1,5 +1,6 @@
 #include "rt_execution_facts.h"
 #include "rt_stackless_internal.h"
+#include "rt_sched_internal.h"
 #include <stdlib.h>
 #include <stdio.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d %s\n", __LINE__, #x); abort(); } } while (0)
@@ -172,6 +173,79 @@ static void nested(void) {
     CHECK(outer.view.cpu_ns < inner.view.cpu_ns);
 }
 
+extern keel_sl_sched_t* kova_sl_attach(keel_ws_sched_t*, size_t);
+
+typedef struct {
+    keel_sl_sched_t* child;
+    KovaExecutionMeter* outer;
+    void (*dispatch)(void*);
+    keel_coro_frame_hdr_t frame;
+    int drops;
+} NestedCancel;
+
+static int32_t cancel_poll(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    (void)frame;
+    ctx->park_kind = KEEL_SL_PARK_YIELD;
+    return KEEL_POLL_PENDING;
+}
+
+static int32_t cancel_drop(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    NestedCancel* p = (NestedCancel*)((char*)frame - offsetof(NestedCancel, frame));
+    CHECK(p->outer->phase == KOVA_PAUSED);
+    for (int i = 0; i < 8; ++i) work();
+    return ++p->drops == 1 ? KEEL_POLL_PENDING : KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* cancel_init(keel_task_ctx_t* ctx, void* raw, void* out) {
+    (void)out;
+    NestedCancel* p = raw;
+    keel_coro_frame_link(ctx, &p->frame, cancel_poll, cancel_drop, "cancel", sizeof(p->frame), 0);
+    return &p->frame;
+}
+
+static void* nested_cancel_work(void* raw) {
+    NestedCancel* p = raw;
+    CHECK(!kova_sl_meter_checkpoint(3, 0, KOVA_CAP_YIELD));
+    CHECK(kova_sl_local_step(p->child) == 1);
+    keel_sl_sched_layout_t* sched = (keel_sl_sched_layout_t*)p->child;
+    sched->shutdown = 1;
+    for (int i = 0; i < 2; ++i) {
+        // Transfer the sole local ready entry to the pool's dispatch callback.
+        void* task = (void*)(uintptr_t)sched->ready_head;
+        CHECK(task && sched->ready_head == sched->ready_tail);
+        sched->ready_head = sched->ready_tail = 0;
+        p->dispatch(task);
+        KovaExecutionFactsViewV1 v;
+        CHECK(kova_execution_read(&v) && v.task_id == 84 && v.fuel == 7);
+        CHECK(v.capabilities == KOVA_CAP_YIELD && p->drops == i + 1);
+    }
+    return NULL;
+}
+
+static void nested_cancel(void) {
+    KovaExecutionMeter outer, inner;
+    kova_meter_init(&outer, 84, 10, 0);
+    kova_meter_init(&inner, 85, 10, 0);
+    keel_ws_sched_t* pool = keel_ws_sched_create(1, 1);
+    CHECK(pool);
+    keel_sl_sched_t* attached = kova_sl_attach(pool, 1);
+    CHECK(attached && pool->ready.poll);
+    NestedCancel p = {.child = keel_sl_sched_create_local(1), .outer = &outer,
+                      .dispatch = pool->ready.poll};
+    keel_sl_sched_destroy(attached);
+    keel_ws_sched_destroy(pool);
+    keel_sl_sched_t* s = keel_sl_sched_create_local(1);
+    CHECK(s && p.child);
+    CHECK(!kova_sl_spawn_metered(p.child, (uintptr_t)cancel_init, &p, NULL, true, &inner));
+    CHECK(!kova_sl_spawn_metered(s, (uintptr_t)nested_cancel_work, &p, NULL, false, &outer));
+    CHECK(kova_sl_local_step(s) == 1);
+    keel_sl_sched_destroy(p.child);
+    keel_sl_sched_destroy(s);
+    CHECK(outer.phase == KOVA_FINISHED && inner.phase == KOVA_FINISHED);
+    CHECK(outer.view.cpu_ns < inner.view.cpu_ns);
+}
+
 static void cascade(void) {
     KovaExecutionMeter m;
     kova_meter_init(&m, 78, 1, 0);
@@ -227,6 +301,7 @@ int main(void) {
     suspended_cleanup();
     final_cleanup();
     nested();
+    nested_cancel();
     cascade();
     for (int cancel = 0; cancel < 2; ++cancel) {
         KovaExecutionMeter m;
