@@ -27,6 +27,7 @@ bool kova_reactor_local_turn(keel_reactor_t* reactor, uint64_t limit_ns);
 bool kova_reactor_local_signal(keel_reactor_t* reactor);
 
 int64_t kova_tpc_local_manager(void);
+uint32_t kova_tpc_local_capacity(void);
 bool kova_tpc_driving(void);
 /* Owner-only, while bound. One synchronous wait may span many turns. */
 bool kova_tpc_wait_begin(void);
@@ -52,3 +53,28 @@ void kova_tpc_watch_link(void* storage, void* shard, keel_os_mutex_t* gate, int6
 void kova_tpc_watch_unlink(void* storage);
 /* Returns a shard with its gate held, or NULL. */
 void* kova_tpc_lock_watch_owner(int64_t fd, void* except);
+
+/* Bounded scope on the caller's shard-local manager. Handles encode a slot
+ * and generation; zero is invalid and destroyed handles are never reused.
+ * The scope is non-owning: it borrows the shard carrier and never starts a
+ * reactor or worker thread. deadline_ns is absolute monotonic time, or zero
+ * for no deadline. */
+typedef uint64_t kova_tpc_scope_t;
+typedef int (*kova_tpc_scope_task_fn)(keel_cancel_state_t* cancel, void* arg,
+                                      int64_t* result);
+/* Explicit rejection when spawn is called off the owning shard. */
+enum { KOVA_TPC_SCOPE_WRONG_SHARD = 5 };
+kova_tpc_scope_t kova_tpc_scope_create(uint32_t capacity, int64_t deadline_ns);
+uint32_t kova_tpc_scope_capacity(kova_tpc_scope_t scope);
+int32_t kova_tpc_scope_spawn(kova_tpc_scope_t scope, kova_tpc_scope_task_fn run,
+                             void* arg);
+bool kova_tpc_scope_close(kova_tpc_scope_t scope);
+void kova_tpc_scope_cancel(kova_tpc_scope_t scope);
+int32_t kova_tpc_scope_join(kova_tpc_scope_t scope);
+int32_t kova_tpc_scope_destroy(kova_tpc_scope_t scope);
+uint32_t kova_tpc_scope_active(kova_tpc_scope_t scope);
+uint32_t kova_tpc_scope_registrations(kova_tpc_scope_t scope);
+uint64_t kova_tpc_scope_admitted(kova_tpc_scope_t scope);
+uint64_t kova_tpc_scope_rejected(kova_tpc_scope_t scope);
+uint64_t kova_tpc_scope_completed(kova_tpc_scope_t scope);
+bool kova_tpc_scope_is_closed(kova_tpc_scope_t scope);

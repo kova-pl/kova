@@ -95,9 +95,12 @@ class ProofChecks(unittest.TestCase):
     def test_differential(self):
         rows = matrix()
         self.assertEqual(len(rows), 36)
-        self.assertEqual({(r["case"], r["backend"], r["opt"]) for r in rows if r["status"] == "skip"},
+        self.assertEqual(sum(r["status"] == "pass" for r in rows), 36)
+        self.assertEqual({r["status"] for r in rows}, {"pass"})
+        self.assertEqual({r["classification"] for r in rows}, {"measured"})
+        self.assertEqual({(r["case"], r["backend"], r["opt"]) for r in rows
+                          if r["case"] in ("F1", "F2", "F4") and r["backend"] == "TPC"},
                          {(f, "TPC", o) for f in ("F1", "F2", "F4") for o in ("-O0", "-O2")})
-        self.assertEqual(sum(r["status"] == "pass" for r in rows), 30)
         f5 = [r for r in rows if r["case"] == "F5"]
         self.assertEqual({(r["backend"], r["opt"]) for r in f5},
                          {(b, o) for b in ("local", "pool", "TPC") for o in ("-O0", "-O2")})

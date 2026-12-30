@@ -14,25 +14,28 @@ import rt.io.watch.{put,
 }
 
 pub const CONTROL_RECHECK_NS: u64 = 50000000
+pub const POLL_EVENT_BATCH: usize = 64
+pub const POLL_INTERRUPTED: i32 = -2
+pub const POLL_STOPPING: i32 = -3
 const MAX_WSAPOLL_FDS: usize = 2147483647
 const POLL_MIN_CAPACITY: usize = 64
 
 @repr(.c)
-struct PollEvent { fd: i64, generation: usize, events: u32, status: i32 }
+pub struct PollEvent { pub fd: i64, pub generation: usize, pub events: u32, pub status: i32 }
 
 @repr(.c)
 struct PollChange { fd: i64, generation: usize, events: u32, enabled: u32 }
 
 @repr(.c)
 pub struct PollStorage {
-    events: [256]PollEvent,
+    events: [POLL_EVENT_BATCH]PollEvent,
     changes: [64]PollChange,
 }
 
 pub fn poll_storage() -> PollStorage {
     let event = PollEvent { fd: 0, generation: 0, events: 0, status: 0 }
     let change = PollChange { fd: 0, generation: 0, events: 0, enabled: 0 }
-    return PollStorage { events: [event; 256], changes: [change; 64] }
+    return PollStorage { events: [event; POLL_EVENT_BATCH], changes: [change; 64] }
 }
 
 @no_suspend
@@ -53,6 +56,10 @@ extern "C" fn kova_pal_io_record_poll(nonblocking: bool, empty: bool)
 
 fn event_at(base: usize, index: usize) -> *mut PollEvent {
     return at[PollEvent](base + index * builtin.size_of[PollEvent]() as usize)
+}
+
+pub fn poll_event(storage: *mut PollStorage, index: usize) -> *mut PollEvent {
+    return event_at(builtin.addr(storage), index)
 }
 
 fn poll_capacity_limit(event_size: usize, native_size: usize) -> usize {
@@ -143,12 +150,13 @@ fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> boo
     }
 }
 
-pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
-                 storage: *mut PollStorage) -> bool {
+// Polls one kqueue/epoll batch into storage.events (at most 64 events).
+// Enters and returns with the shard gate held. WSAPOLL snapshots use
+// windows_poll instead.
+pub fn poll_ready(shard: *mut Shard, ns: u64, storage: *mut PollStorage) -> i32 {
     unsafe {
-        if (*shard).kind == WSAPOLL { return windows_poll(shard, ns, wakes) }
         let base = builtin.addr(storage)
-        let pending = base + 256 * builtin.size_of[PollEvent]() as usize
+        let pending = base + (builtin.offset_of[PollStorage](changes) as usize)
         let handles = at[i64](builtin.addr(shard))
         let mut count: i32 = 0
         while builtin.addr((*shard).changes) != 0 && count < 64 {
@@ -164,26 +172,35 @@ pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
                 put[u32](builtin.addr(watch) + WATCH_EVENTS, (*watch).events | arm)
             }
         }
-        let mut ready: i32 = 0
         if count != 0 {
-            ready = kova_pal_poll_wait(handles, at[PollChange](pending), count, at[PollEvent](base), 0)
+            let ready = kova_pal_poll_wait(handles, at[PollChange](pending), count, at[PollEvent](base), 0)
             kova_pal_io_record_poll(true, ready == 0)
-        } else {
-            put[bool](builtin.addr(shard) + SHARD_POLLING, true)
-            let gate = (*shard).gate
-            keel_os_mutex_unlock(gate)
-            ready = kova_pal_poll_wait(handles, nil[PollChange](), 0, at[PollEvent](base), ns)
-            kova_pal_io_record_poll(ns == 0, ready == 0)
-            keel_os_mutex_lock(gate)
-            put[bool](builtin.addr(shard) + SHARD_POLLING, false)
-            put[bool](builtin.addr(shard) + SHARD_CONTROL_PENDING, false)
-            if (*shard).stopping { return false }
+            return ready
         }
-        if ready < 0 { return ready == -2 }
+        put[bool](builtin.addr(shard) + SHARD_POLLING, true)
+        let gate = (*shard).gate
+        keel_os_mutex_unlock(gate)
+        let ready = kova_pal_poll_wait(handles, nil[PollChange](), 0, at[PollEvent](base), ns)
+        kova_pal_io_record_poll(ns == 0, ready == 0)
+        keel_os_mutex_lock(gate)
+        put[bool](builtin.addr(shard) + SHARD_POLLING, false)
+        put[bool](builtin.addr(shard) + SHARD_CONTROL_PENDING, false)
+        if (*shard).stopping { return POLL_STOPPING }
+        return ready
+    }
+}
+
+pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
+                 storage: *mut PollStorage) -> bool {
+    unsafe {
+        if (*shard).kind == WSAPOLL { return windows_poll(shard, ns, wakes) }
+        let ready = poll_ready(shard, ns, storage)
+        if ready == POLL_INTERRUPTED { return true }
+        if ready < 0 { return false }
         expire(shard, keel_monotonic_now_ns(), wakes)
         let mut i: i32 = 0
         while i < ready {
-            let event = *event_at(base, i as usize)
+            let event = *poll_event(storage, i as usize)
             if event.generation != 0 { dispatch_ready(shard, event.generation, event.events, event.status, wakes) }
             i += 1
         }

@@ -233,6 +233,63 @@ static void test_invalid_batches_fail_without_partial_submit(const intptr_t hand
     close(sv[1]);
 }
 
+static void test_registration_errors_over_ready_cap(const intptr_t handles[3]) {
+    enum { PAIR_COUNT = 31, VALID_CHANGES = PAIR_COUNT * 2, BATCH_COUNT = 64 };
+    int pairs[PAIR_COUNT][2];
+    kova_pal_poll_change changes[BATCH_COUNT];
+    uint32_t observed[BATCH_COUNT];
+    bool invalid_seen[2] = {false, false};
+    memset(observed, 0, sizeof(observed));
+
+    const uint32_t both = KEEL_REACTOR_READ | KEEL_REACTOR_WRITE;
+    const uintptr_t gen_base = 0x7000;
+    for (int i = 0; i < PAIR_COUNT; ++i) {
+        make_ready_socketpair(pairs[i], true, true);
+        int idx0 = i * 2;
+        int idx1 = i * 2 + 1;
+        changes[idx0] = (kova_pal_poll_change){pairs[i][0], gen_base + (uintptr_t)idx0, both, 0};
+        changes[idx1] = (kova_pal_poll_change){pairs[i][1], gen_base + (uintptr_t)idx1, both, 0};
+    }
+    for (int i = VALID_CHANGES; i < BATCH_COUNT; ++i) {
+        changes[i] = (kova_pal_poll_change){-1, gen_base + (uintptr_t)i, both, 0};
+    }
+
+    kova_pal_poll_event events[256];
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        int32_t rc = kova_pal_poll_wait(handles, attempt == 0 ? changes : NULL,
+                                        attempt == 0 ? BATCH_COUNT : 0, events,
+                                        UINT64_C(50000000));
+        assert(rc >= 0);
+        for (int32_t i = 0; i < rc; ++i) {
+            assert(events[i].generation >= gen_base &&
+                   events[i].generation < gen_base + BATCH_COUNT);
+            size_t idx = (size_t)(events[i].generation - gen_base);
+            if (idx >= VALID_CHANGES) {
+                assert(events[i].status == KEEL_IO_CLOSED);
+                assert(events[i].events == both);
+                invalid_seen[idx - VALID_CHANGES] = true;
+            } else {
+                assert(events[i].status == KEEL_IO_OK);
+                observed[idx] |= events[i].events;
+            }
+        }
+        bool complete = invalid_seen[0] && invalid_seen[1];
+        for (int i = 0; i < VALID_CHANGES; ++i) complete = complete && observed[i] == both;
+        if (complete) break;
+    }
+
+    assert(invalid_seen[0] && invalid_seen[1]);
+    for (int i = 0; i < VALID_CHANGES; ++i) {
+        assert(observed[i] == both);
+        assert(kova_pal_poll_ctl(handles, changes[i].fd, changes[i].generation, 0, both) ==
+               KEEL_IO_OK);
+    }
+    for (int i = 0; i < PAIR_COUNT; ++i) {
+        close(pairs[i][0]);
+        close(pairs[i][1]);
+    }
+}
+
 static void test_zero_change_wait_and_signal(const intptr_t handles[3]) {
     kova_pal_poll_event events[256];
     assert(kova_pal_poll_wait(handles, NULL, 0, events, UINT64_C(5000000)) == 0);
@@ -254,6 +311,7 @@ int main(void) {
     test_read_write_reenable_and_delete(handles);
     test_max_valid_batch_64(handles);
     test_invalid_batches_fail_without_partial_submit(handles);
+    test_registration_errors_over_ready_cap(handles);
     test_zero_change_wait_and_signal(handles);
 
     kova_pal_poll_close(handles);

@@ -39,13 +39,17 @@ int keel_pal_clamp_legacy_ms(uint64_t ns) {
     return ms > (uint64_t)INT_MAX ? INT_MAX : (int)ms;
 }
 
-static size_t s4_capacity_limit(size_t event_size, size_t native_size) {
-    const size_t max_wsapoll = (size_t)INT32_MAX;
+static size_t s4_capacity_limit_for(size_t max_size, size_t max_wsapoll,
+                                    size_t event_size, size_t native_size) {
     if (event_size == 0 || native_size == 0) return 0;
-    size_t event_limit = SIZE_MAX / event_size;
-    size_t native_limit = SIZE_MAX / native_size;
+    size_t event_limit = max_size / event_size;
+    size_t native_limit = max_size / native_size;
     size_t byte_limit = event_limit < native_limit ? event_limit : native_limit;
     return byte_limit < max_wsapoll ? byte_limit : max_wsapoll;
+}
+
+static size_t s4_capacity_limit(size_t event_size, size_t native_size) {
+    return s4_capacity_limit_for(SIZE_MAX, (size_t)INT32_MAX, event_size, native_size);
 }
 
 static size_t s4_next_capacity(size_t current, size_t needed, size_t limit) {
@@ -63,8 +67,24 @@ static size_t s4_next_capacity(size_t current, size_t needed, size_t limit) {
 static void test_geometric_growth_and_overflow(void) {
     const size_t event_size = sizeof(kova_pal_poll_event);
     const size_t native_size = sizeof(intptr_t) * 2;
+    const size_t event_limit = SIZE_MAX / event_size;
+    const size_t native_limit = SIZE_MAX / native_size;
+    const size_t byte_limit = event_limit < native_limit ? event_limit : native_limit;
+    const size_t expected_limit = byte_limit < (size_t)INT32_MAX ? byte_limit : (size_t)INT32_MAX;
     const size_t limit = s4_capacity_limit(event_size, native_size);
-    assert(limit == (size_t)INT32_MAX);
+    assert(limit == expected_limit);
+
+    /* Explicit simulated 32-bit boundary case where SIZE_MAX / event_size < INT32_MAX. */
+    const size_t sim32_max = (size_t)UINT32_MAX;
+    const size_t sim32_event_size = 24;
+    const size_t sim32_native_size = 12;
+    const size_t sim32_expected = sim32_max / sim32_event_size;
+    assert(sim32_expected < (size_t)INT32_MAX);
+    const size_t sim32_limit = s4_capacity_limit_for(
+        sim32_max, (size_t)INT32_MAX, sim32_event_size, sim32_native_size);
+    assert(sim32_limit == sim32_expected);
+    assert(s4_next_capacity(0, sim32_limit + 1, sim32_limit) == 0);
+    assert(s4_next_capacity(0, sim32_limit, sim32_limit) == sim32_limit);
 
     size_t cap = 0;
     size_t growths = 0;
