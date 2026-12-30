@@ -133,7 +133,7 @@ pub fn make_auto() -> Auto { return Auto.default() }
         self.check(prefix + "fn f() -> Auto { return make_auto() }")
         self.check(prefix + "fn f() -> Auto { return Auto.default() }", "E0201", "default")
         self.check(prefix + "import std.derive.{derive_default}\n"
-                   "fn f() -> Auto { return derive_default[Auto]() }", "E0212", "@open")
+                   "fn f() -> Auto { return derive_default[Auto]() }", "E0210", "Default")
 
         bounds = prefix + "import std.derive.{Default}\n"
         self.check(bounds + """fn require_default[T: Default]() -> i64 { return 1 }
