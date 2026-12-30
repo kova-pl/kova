@@ -19,8 +19,12 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
 #include <process.h>
 #include <windows.h>
+#include <psapi.h>
 #else
 #include <pthread.h>
 #include <spawn.h>
@@ -46,9 +50,11 @@ extern char** environ;
 
 void* kova_core_track_storage(void);
 void kova_core_track_thread_teardown(void);
+size_t kova_core_track_live_storage_count(void);
 int kd_add(int fd);
 int kd_poll(int timeout);
 int kd_ready(int slot);
+size_t kd_interests_live_storage_count(void);
 #if !defined(_WIN32)
 void kd_interests_teardown(void);
 #endif
@@ -494,7 +500,13 @@ static void test_object_tls_sections(void) {
 
 static size_t peak_rss_bytes(void) {
 #if defined(_WIN32)
-    return 0;
+    PROCESS_MEMORY_COUNTERS counters = {0};
+#if defined(PSAPI_VERSION) && PSAPI_VERSION == 1
+    BOOL ok = GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters);
+#else
+    BOOL ok = K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof counters);
+#endif
+    return ok ? (size_t)counters.PeakWorkingSetSize : 0;
 #else
     struct rusage usage;
     if (getrusage(RUSAGE_SELF, &usage) != 0) return 0;
@@ -510,19 +522,27 @@ static void test_explicit_teardown(void) {
     void* first = kova_core_track_storage();
     CHECK(first != NULL);
     CHECK(kova_core_track_storage() == first);
+    CHECK(kova_core_track_live_storage_count() == 1);
     kova_core_track_thread_teardown();
     kova_core_track_thread_teardown();
+    CHECK(kova_core_track_live_storage_count() == 0);
     void* second = kova_core_track_storage();
     CHECK(second != NULL);
     CHECK(kova_core_track_storage() == second);
+    CHECK(kova_core_track_live_storage_count() == 1);
     kova_core_track_thread_teardown();
     kova_core_track_thread_teardown();
+    CHECK(kova_core_track_live_storage_count() == 0);
 #if !defined(_WIN32)
     CHECK(kd_add(0) == 0);
+    CHECK(kd_interests_live_storage_count() == 1);
     kd_interests_teardown();
     kd_interests_teardown();
+    CHECK(kd_interests_live_storage_count() == 0);
     CHECK(kd_add(0) == 0);
+    CHECK(kd_interests_live_storage_count() == 1);
     kd_interests_teardown();
+    CHECK(kd_interests_live_storage_count() == 0);
 #endif
 }
 
@@ -607,6 +627,11 @@ static void test_thread_churn(void) {
     size_t after = peak_rss_bytes();
     printf("thread churn: %d threads, peak RSS %zu -> %zu bytes\n", CHURN_THREADS, before,
            after);
+    CHECK(kova_core_track_live_storage_count() == 0);
+#if !defined(_WIN32)
+    CHECK(kd_interests_live_storage_count() == 0);
+#endif
+    CHECK(after > 0);
 #if defined(KOVA_TEST_LSAN)
     CHECK(__lsan_do_recoverable_leak_check() == 0);
 #else
@@ -614,9 +639,67 @@ static void test_thread_churn(void) {
 #endif
 }
 
+#if !defined(_WIN32)
+#ifndef PTHREAD_DESTRUCTOR_ITERATIONS
+#define PTHREAD_DESTRUCTOR_ITERATIONS 4
+#endif
+
+typedef struct {
+    pthread_key_t competing_key;
+    unsigned passes;
+    unsigned reentries;
+} competing_destructor_ctx_t;
+
+static void competing_destructor(void* raw) {
+    competing_destructor_ctx_t* ctx = raw;
+    ctx->passes += 1;
+    if (ctx->passes >= 2) {
+        void* storage = kova_core_track_storage();
+        CHECK(storage != NULL);
+        CHECK(kova_core_track_storage() == storage);
+        CHECK(kova_core_track_live_storage_count() == 0);
+        CHECK(kd_add(0) == -1);
+        CHECK(kd_poll(0) == 0);
+        CHECK(kd_interests_live_storage_count() == 0);
+        ctx->reentries += 1;
+    }
+    if (ctx->passes < PTHREAD_DESTRUCTOR_ITERATIONS) {
+        CHECK(pthread_setspecific(ctx->competing_key, ctx) == 0);
+    }
+}
+
+static void* competing_destructor_worker(void* raw) {
+    competing_destructor_ctx_t* ctx = raw;
+    void* storage = kova_core_track_storage();
+    CHECK(storage != NULL);
+    CHECK(kova_core_track_storage() == storage);
+    CHECK(kova_core_track_live_storage_count() == 1);
+    CHECK(kd_add(0) == 0);
+    CHECK(kd_interests_live_storage_count() == 1);
+    CHECK(pthread_setspecific(ctx->competing_key, ctx) == 0);
+    return NULL;
+}
+
+static void test_competing_pthread_destructor(void) {
+    competing_destructor_ctx_t ctx = {0};
+    CHECK(pthread_key_create(&ctx.competing_key, competing_destructor) == 0);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, competing_destructor_worker, &ctx) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(ctx.passes == PTHREAD_DESTRUCTOR_ITERATIONS);
+    CHECK(ctx.reentries == PTHREAD_DESTRUCTOR_ITERATIONS - 1);
+    CHECK(kova_core_track_live_storage_count() == 0);
+    CHECK(kd_interests_live_storage_count() == 0);
+    CHECK(pthread_key_delete(ctx.competing_key) == 0);
+}
+#endif
+
 int main(void) {
     test_object_tls_sections();
     test_explicit_teardown();
+#if !defined(_WIN32)
+    test_competing_pthread_destructor();
+#endif
     test_thread_churn();
     printf("test_rt_lazy_tls: passed\n");
     return 0;
