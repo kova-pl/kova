@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 KOVA = os.environ["KOVA_BIN"]
 
@@ -124,6 +125,27 @@ fn positive(x: i32) -> i32 { return x }
                    if "-t:" in line]
         self.assertEqual(len(budgets), 2)
         self.assertLess(budgets[1], budgets[0] - 50)
+
+    def test_no_cache_preserves_proof_and_repro_identity(self):
+        self.install('exec z3 "$@"\n')
+        facts = self.root / "facts.json"
+        src = "@requires(x < 100)\n@ensures(result > x)\nfn bump(x: i32) -> i32 { return x + 1 }\n"
+        cold = self.verify(src, "--emit-facts", str(facts))
+        cold_facts = json.loads(facts.read_text())
+        failing = "@ensures(result == x)\nfn wrong(x: i32) -> i32 { return 0 }\n"
+        out = self.root / "repros"
+        first = self.verify(failing, "--emit-repro", str(out), code=10)
+        with patch.dict(os.environ, {"KOVA_NO_CACHE": "1"}):
+            uncached = self.verify(src, "--emit-facts", str(facts))
+            uncached_facts = json.loads(facts.read_text())
+            second = self.verify(failing, "--emit-repro", str(out), code=10)
+        self.assertEqual(cold["verified_fact_digest"], uncached["verified_fact_digest"])
+        self.assertEqual(cold_facts["functions"], uncached_facts["functions"])
+        self.assertEqual([r["vc_key"] for r in cold["results"]],
+                         [r["vc_key"] for r in uncached["results"]])
+        self.assertEqual([r["repro"] for r in first["results"]],
+                         [r["repro"] for r in second["results"]])
+        self.assertEqual(uncached["function_cache_hits"] + uncached["vc_cache_hits"], 0)
 
     def test_publication(self):
         src = """
