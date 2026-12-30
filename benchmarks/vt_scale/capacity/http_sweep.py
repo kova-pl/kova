@@ -1,4 +1,4 @@
-"""Run fixed-rate native HTTP measurements; samples are not reclaim boundaries."""
+"""Run fixed-rate HTTP measurements with completed reclaim-cycle evidence."""
 from __future__ import annotations
 
 import argparse
@@ -7,13 +7,13 @@ import http.client
 import json
 import os
 from pathlib import Path
-import resource
 import subprocess
 import tempfile
 import time
 
 from http_adapter import measure
 from report import make_report, write_report
+from process_cpu import process_cpu_ns
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / 'workloads' / 'http_server.kova'
@@ -32,7 +32,7 @@ def metrics(port):
             raise RuntimeError(f'metrics HTTP status {response.status}')
         data = json.loads(body)
         required = ('active_connections', 'memory_debt_bytes', 'completed_reclaims',
-                    'rejected', 'timed_requests', 'timed_ns')
+                    'rejected', 'timed_requests', 'timed_ns', 'completed_reclaim_cycles', 'reclaim_debt_bytes')
         if any(not isinstance(data.get(key), int) or isinstance(data[key], bool) or data[key] < 0
                for key in required):
             raise ValueError('invalid HTTP metrics')
@@ -44,7 +44,6 @@ def metrics(port):
 def run_case(binary, tier, concurrency, memory, duration, rate, log):
     env = dict(os.environ, CAP_TELEMETRY=tier, CAP_CONCURRENCY=str(concurrency),
                CAP_MEMORY_BYTES=str(memory))
-    prior = resource.getrusage(resource.RUSAGE_CHILDREN)
     server = subprocess.Popen([str(binary)], stdout=log, stderr=subprocess.STDOUT, env=env)
     try:
         deadline = time.monotonic() + 10
@@ -58,11 +57,21 @@ def run_case(binary, tier, concurrency, memory, duration, rate, log):
             if server.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError(f'server failed to start: {line}')
             time.sleep(.02)
+        # Exercise the server before collecting the steady-state sample.
+        measure(f'http://127.0.0.1:{port}/', 50, 4, concurrency,
+                100_000_000, 1_000_000_000, memory, 0, SLA)
+        time.sleep(.05)
         before = metrics(port)
+        time.sleep(.05)  # allow the metrics connection to release its own charge
+        cpu_before = process_cpu_ns(server.pid)
         started = time.monotonic_ns()
         result = measure(f'http://127.0.0.1:{port}/', rate, round(duration * rate),
                          concurrency, 100_000_000, 1_000_000_000, memory, 0, SLA)
+        remaining = duration - (time.monotonic_ns() - started) / 1e9
+        if remaining > 0:
+            time.sleep(remaining)
         wall_ns = time.monotonic_ns() - started
+        cpu_ns = process_cpu_ns(server.pid) - cpu_before
         after = metrics(port)
     finally:
         server.terminate()
@@ -71,13 +80,22 @@ def run_case(binary, tier, concurrency, memory, duration, rate, log):
         except subprocess.TimeoutExpired:
             server.kill()
             server.wait(timeout=10)
-    now = resource.getrusage(resource.RUSAGE_CHILDREN)
-    cpu_s = now.ru_utime + now.ru_stime - prior.ru_utime - prior.ru_stime
+    log.flush()
+    log.seek(0)
+    records = []
+    for line in log:
+        if line.startswith(b'{'):
+            record = json.loads(line)
+            if before['completed_reclaim_cycles'] < record['reclaim_cycle'] <= after['completed_reclaim_cycles']:
+                records.append(record)
     case = result['cases'][0]
+    if len(records) >= 4 and len(records) == case['summary']['arrivals']:
+        case['cycles'] = ([dict(connection_bytes=records[0]['start_debt_bytes'])] +
+                          [dict(connection_bytes=r['end_debt_bytes']) for r in records])
+        case['debt_dimensions'] = ['connection_bytes']
     return case, dict(tier=tier, configuration=case['configuration'],
-                      metrics_before=before, metrics_after=after,
-                      wall_ns=wall_ns, server_cpu_seconds=cpu_s,
-                      server_exit=server.returncode)
+                      metrics_before=before, metrics_after=after, cycle_records=records,
+                      wall_ns=wall_ns, steady_cpu_ns=cpu_ns, server_exit=server.returncode)
 
 
 def main():
@@ -115,7 +133,7 @@ def main():
     metadata = dict(compiler_sha256=hashlib.sha256(compiler.read_bytes()).hexdigest(),
                     source_sha256=hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
                     duration_seconds=args.duration, arrival_rate=args.rate,
-                    note='Metrics are snapshots, not complete reclaim-cycle boundary evidence; CPU includes startup and shutdown.',
+                    note='Four warm-up requests precede measurement; live server CPU is sampled across the measurement window.',
                     measurements=measurements)
     (output / 'http-measurements.json').write_text(json.dumps(metadata, indent=2, allow_nan=False) + '\n')
 

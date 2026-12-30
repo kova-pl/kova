@@ -12,7 +12,7 @@ import std.text.{parse_i64}
 
 extern "C" fn fflush(stream: i64) -> i32
 
-struct Counters { completed: i64, rejected: i64, timed_ns: i64, timed_requests: i64 }
+struct Counters { completed: i64, reclaim_cycles: i64, rejected: i64, timed_ns: i64, timed_requests: i64 }
 
 fn main() -> i64 {
     let concurrency = parse_i64(env_get("CAP_CONCURRENCY") ?? "64") ?? 64
@@ -23,7 +23,7 @@ fn main() -> i64 {
     defer ledger.drop()
     let admission = AdmissionMgr.new(AdmissionPolicy { max_inflight: concurrency,
         soft_queue_depth: concurrency, hard_queue_depth: concurrency, max_reclaim_backlog: 0 })
-    let counters = SharedHandle[Counters].new(Counters { completed: 0, rejected: 0, timed_ns: 0, timed_requests: 0 })
+    let counters = SharedHandle[Counters].new(Counters { completed: 0, reclaim_cycles: 0, rejected: 0, timed_ns: 0, timed_requests: 0 })
     let mut server = HttpServer.bind_loopback() catch { return 3 }
     defer server.close()
     let manager = TaskMgr.isolated(4, concurrency + 32)
@@ -43,33 +43,48 @@ fn main() -> i64 {
                 conn.close()
                 return
             }
+            let start_debt = connection_ledger.used_bytes()
             connection_ledger.try_charge(4096) catch {
                 connection_counters.with_lock(|mut state: Counters| -> void { state.rejected += 1 }) catch {}
                 conn.close()
                 return
             }
             let started = if measure { monotonic_now_ns() } else { 0 }
+            let mut is_metrics = false
             defer {
+                connection_ledger.uncharge(4096)
+                let end_debt = connection_ledger.used_bytes()
                 let elapsed = if measure { monotonic_now_ns() - started } else { 0 }
                 connection_counters.with_lock(|mut state: Counters| -> void {
                     state.completed += 1
+                    if !is_metrics {
+                        state.reclaim_cycles += 1
+                        println("{\"reclaim_cycle\":" + fmt_i64(state.reclaim_cycles) +
+                            ",\"start_debt_bytes\":" + fmt_i64(start_debt) +
+                            ",\"end_debt_bytes\":" + fmt_i64(end_debt) +
+                            ",\"net_debt_delta\":" + fmt_i64(end_debt - start_debt) + "}")
+                        let _ = unsafe { fflush(0) }
+                    }
                     if measure { state.timed_ns += elapsed; state.timed_requests += 1 }
                 }) catch {}
             }
             defer permit.drop()
-            defer connection_ledger.uncharge(4096)
             let readable = conn.wait_readable() catch { conn.close(); return }
             if !readable { conn.close(); return }
             let next = conn.next_request() catch { conn.close(); return }
             let Some(req) = next else { conn.close(); return }
-            let body = if req.path == "/metrics" {
+            is_metrics = req.path == "/metrics"
+            let body = if is_metrics {
                 let completed = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.completed }) catch { 0 }
+                let reclaim_cycles = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.reclaim_cycles }) catch { 0 }
                 let rejected = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.rejected }) catch { 0 }
                 let timed = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.timed_requests }) catch { 0 }
                 let timed_ns = connection_counters.with_lock(|mut state: Counters| -> i64 { return state.timed_ns }) catch { 0 }
                 "{\"active_connections\":" + fmt_i64(handle.snapshot().inflight) +
                     ",\"memory_debt_bytes\":" + fmt_i64(connection_ledger.used_bytes()) +
                     ",\"completed_reclaims\":" + fmt_i64(completed) +
+                    ",\"completed_reclaim_cycles\":" + fmt_i64(reclaim_cycles) +
+                    ",\"reclaim_debt_bytes\":" + fmt_i64(connection_ledger.used_bytes() - 4096) +
                     ",\"rejected\":" + fmt_i64(rejected) +
                     ",\"timed_requests\":" + fmt_i64(timed) +
                     ",\"timed_ns\":" + fmt_i64(timed_ns) + "}"

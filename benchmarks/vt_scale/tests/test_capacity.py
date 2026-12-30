@@ -252,6 +252,16 @@ class NativeHttpProbeTests(unittest.TestCase):
                         server.terminate()
                         server.wait(timeout=10)
                         server.stdout.close()
+                    sys.path.insert(0, str(path.parent))
+                    from http_sweep import run_case
+                    with tempfile.TemporaryFile() as log:
+                        case, sample = run_case(binary, tier, 4, 32768, .25, 20, log)
+                    self.assertEqual(sample['metrics_before']['reclaim_debt_bytes'], 0)
+                    self.assertEqual(sample['metrics_after']['reclaim_debt_bytes'], 0)
+                    self.assertEqual(len(sample['cycle_records']), 5)
+                    self.assertEqual(len(case['cycles']), 6)
+                    self.assertTrue(all(r['start_debt_bytes'] == r['end_debt_bytes'] == 0
+                                        for r in sample['cycle_records']))
 
 class RecordedCapacityReportsTests(unittest.TestCase):
     def test_recorded_reverse_sizing_reports_validate_and_are_consistent(self):
