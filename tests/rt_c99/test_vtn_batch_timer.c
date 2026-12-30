@@ -618,6 +618,164 @@ static void test_stackless_prod_timer_wheel(void) {
 }
 
 /* ============================================================
+ * 4e. R2 P1 #2: Single task performing multiple consecutive wheel sleeps
+ * ============================================================ */
+
+enum { REPEAT_SLEEPS = 5 };
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    int sleeps_done;
+    uint64_t deadline_ns;
+    _Atomic bool finished;
+    bool destroyed;
+} repeat_sleep_probe_t;
+
+static void repeat_sleep_resume(void* raw) {
+    repeat_sleep_probe_t* p = (repeat_sleep_probe_t*)raw;
+    if (p->sleeps_done > 0) {
+        CHECK(keel_monotonic_now_ns() >= p->deadline_ns);
+    }
+    if (p->sleeps_done < REPEAT_SLEEPS) {
+        keel_task_ctx_t* tctx = keel_sl_current_ctx();
+        ++p->sleeps_done;
+        p->deadline_ns = keel_monotonic_now_ns() + 5000000ULL;
+        keel_sl_park_commit(tctx, KEEL_SL_PARK_TIMER, p->deadline_ns, NULL, NULL);
+        return;
+    }
+    p->resume = NULL;
+}
+
+static void repeat_sleep_destroy(void* raw) {
+    repeat_sleep_probe_t* p = (repeat_sleep_probe_t*)raw;
+    p->destroyed = true;
+    atomic_store_explicit(&p->finished, true, memory_order_release);
+}
+
+static void test_stackless_repeated_wheel_sleeps(void) {
+    kova_sl_tw_stats_reset();
+    keel_sl_sched_t* s = keel_sl_sched_create(2, 16);
+    CHECK(s != NULL);
+    repeat_sleep_probe_t probe = {
+        .resume = repeat_sleep_resume,
+        .destroy = repeat_sleep_destroy,
+    };
+    CHECK(keel_sl_sched_spawn(s, sl_tw_entry, &probe) == 0);
+    uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!atomic_load_explicit(&probe.finished, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    keel_sl_sched_destroy(s);
+    uint64_t armed = 0, fired = 0, canceled = 0;
+    kova_sl_tw_stats_read(&armed, &fired, &canceled);
+    CHECK(probe.destroyed && probe.sleeps_done == REPEAT_SLEEPS);
+    CHECK(armed == REPEAT_SLEEPS && fired == REPEAT_SLEEPS && canceled == 0u);
+    printf("  [OK] repeated single-task wheel sleeps: armed=%" PRIu64 " fired=%" PRIu64 "\n",
+           armed, fired);
+}
+
+/* ============================================================
+ * 4f. R2 P1 #3: Direct handoffs (run_next) + fresh mail cannot starve deque
+ * ============================================================ */
+
+typedef struct {
+    keel_ws_sched_t* pool;
+    ws_worker_t* owner;
+    _Atomic bool owner_ready;
+    _Atomic bool start;
+    _Atomic bool older_ran;
+    _Atomic uint32_t handoffs;
+    _Atomic uint32_t mail_seq;
+    _Atomic uint32_t mail_done;
+    keel_sl_task_layout_t older;
+    keel_sl_task_layout_t handoff;
+    keel_sl_task_layout_t fresh_mail[64];
+} handoff_ctx_t;
+
+static handoff_ctx_t* g_handoff_ctx;
+
+static void handoff_poll(void* raw) {
+    handoff_ctx_t* ctx = g_handoff_ctx;
+    keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)raw;
+    if (t == &ctx->older) {
+        atomic_store_explicit(&ctx->older_ran, true, memory_order_release);
+        return;
+    }
+    if (t == &ctx->handoff) {
+        if (!atomic_load_explicit(&ctx->older_ran, memory_order_acquire) &&
+            atomic_fetch_add_explicit(&ctx->handoffs, 1u, memory_order_relaxed) < 256u) {
+            uint32_t idx = atomic_fetch_add_explicit(&ctx->mail_seq, 1u, memory_order_relaxed);
+            if (idx < 64u) {
+                kova_sched_mail_push(ctx->owner, KEEL_MAIL_STEALABLE, &ctx->fresh_mail[idx]);
+            }
+            /* Direct wake-handoff into owner->run_next! */
+            ready_task_t* empty = NULL;
+            if (!atomic_compare_exchange_strong_explicit(&ctx->owner->run_next, &empty,
+                                                         sl_item(&ctx->handoff),
+                                                         memory_order_release,
+                                                         memory_order_relaxed)) {
+                CHECK(kova_sched_deque_push(&ctx->owner->deque, (uintptr_t)sl_item(&ctx->handoff)));
+            }
+        }
+        return;
+    }
+    atomic_fetch_add_explicit(&ctx->mail_done, 1u, memory_order_release);
+}
+
+static void handoff_hold(void* raw) {
+    handoff_ctx_t* ctx = (handoff_ctx_t*)raw;
+    ctx->owner = kova_sched_active_worker();
+    CHECK(ctx->owner != NULL);
+    /* Align residue to 9 (Astra R2 exact trigger) before seeding! */
+    ctx->owner->pops = 9u;
+    CHECK(kova_sched_deque_push(&ctx->owner->deque, (uintptr_t)sl_item(&ctx->older)));
+    atomic_store_explicit(&ctx->owner->run_next, sl_item(&ctx->handoff), memory_order_release);
+    atomic_store_explicit(&ctx->owner_ready, true, memory_order_release);
+    while (!atomic_load_explicit(&ctx->start, memory_order_acquire)) {
+        keel_wait_spin_yield();
+    }
+}
+
+static void test_direct_handoff_no_starvation(void) {
+    keel_ws_sched_t* pool = keel_ws_sched_create(1, 256);
+    CHECK(pool != NULL);
+    handoff_ctx_t* ctx = calloc(1, sizeof(*ctx));
+    CHECK(ctx != NULL);
+    ctx->pool = pool;
+    g_handoff_ctx = ctx;
+
+    kova_ws_attach(pool, ctx, handoff_poll, starve_tick);
+    CHECK(keel_ws_sched_spawn(pool, handoff_hold, ctx) == KEEL_SPAWN_OK);
+    while (!atomic_load_explicit(&ctx->owner_ready, memory_order_acquire)) {
+        keel_wait_spin_yield();
+    }
+    atomic_store_explicit(&ctx->start, true, memory_order_release);
+    kova_sched_idle_publish(&pool->ready, ctx->owner, true);
+
+    uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!atomic_load_explicit(&ctx->older_ran, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    CHECK(atomic_load_explicit(&ctx->handoffs, memory_order_relaxed) <= 32u);
+    uint32_t queued = atomic_load_explicit(&ctx->mail_seq, memory_order_acquire);
+    if (queued > 64u) queued = 64u;
+    while (atomic_load_explicit(&ctx->mail_done, memory_order_acquire) < queued) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    CHECK(keel_ws_sched_wait_idle(pool, limit));
+    kova_ws_detach(pool);
+    keel_ws_sched_destroy(pool);
+    g_handoff_ctx = NULL;
+    printf("  [OK] direct handoff + mail fairness: older ran after %" PRIu32 " handoffs\n",
+           atomic_load(&ctx->handoffs));
+    free(ctx);
+}
+
+/* ============================================================
  * 5. High-Churn Cancel Storm (12,000 timers, MPSC + wait-free cancel)
  * ============================================================ */
 
@@ -878,11 +1036,13 @@ int main(void) {
     test_batch_steal_asymmetric();
     test_batch_mail_drain();
     test_mail_redistribution_no_starvation();
+    test_direct_handoff_no_starvation();
     test_timer_wheel_exact_wrap_overflow();
     test_timer_wheel_stale_remote_min();
     test_timer_wheel_cancel_storm();
     test_ws_worker_timer_wheel_wake();
     test_stackless_prod_timer_wheel();
+    test_stackless_repeated_wheel_sleeps();
     printf("ALL test_vtn_batch_timer PASS\n");
     return 0;
 }

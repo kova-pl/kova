@@ -1095,7 +1095,11 @@ void* kova_sl_task_alloc(size_t bytes) {
 }
 
 void kova_sl_task_release(sl_task_view_t* view) {
-    kova_sl_task_tw_wait_reclaim(view);
+    /* Defensive drain for standalone callers that bypass scheduler completion.
+     * Production paths call kova_sl_task_tw_take_locked under S_GATE and
+     * kova_sl_task_tw_finish_detach outside S_GATE before reaching here. */
+    uintptr_t pending = kova_sl_task_tw_take_locked(view);
+    if (pending) kova_sl_task_tw_finish_detach(pending);
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
     if (ctx->draining_frames || ctx->cleanup_depth)
@@ -1413,10 +1417,18 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
     return true;
 }
 
-bool kova_sl_task_tw_cancel_nonblocking(void* task) {
+bool kova_sl_task_tw_has_entry(void* task) {
     if (!task) return false;
-    sl_task_view_t* view = (sl_task_view_t*)task;
-    sl_task_platform_t* p = view->platform;
+    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    return p && atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) != NULL;
+}
+
+/* Strictly called under S_GATE! Retires ACTIVE (via nonblocking cancel) or
+ * already-DONE entries immediately and clears p->tw_sleep_entry. Leaves an
+ * in-flight FIRING entry untouched for kova_sl_task_tw_take_locked. */
+bool kova_sl_task_tw_detach_locked(void* task) {
+    if (!task) return false;
+    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
     if (!p) return false;
     sl_tw_sleep_entry_t* e = atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire);
     if (!e) return false;
@@ -1432,17 +1444,25 @@ bool kova_sl_task_tw_cancel_nonblocking(void* task) {
         sl_tw_sleep_drop(e);
         return true;
     }
+    if (expected == SL_TW_DETACH_DONE) {
+        atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
+        sl_tw_sleep_drop(e);
+        return true;
+    }
     return false;
 }
 
-void kova_sl_task_tw_wait_reclaim(void* task) {
-    if (!task) return;
-    sl_task_view_t* view = (sl_task_view_t*)task;
-    sl_task_platform_t* p = view->platform;
-    if (!p || !atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire)) return;
+/* Strictly called under S_GATE on completion/destroy paths (or sole-owner
+ * standalone release). Atomically takes sole ownership of the task-side ref:
+ * ACTIVE/DONE are dropped immediately and return 0; FIRING returns the handle
+ * so the caller waits outside S_GATE via kova_sl_task_tw_finish_detach. */
+uintptr_t kova_sl_task_tw_take_locked(void* task) {
+    if (!task) return 0u;
+    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    if (!p) return 0u;
     sl_tw_sleep_entry_t* e = atomic_exchange_explicit(&p->tw_sleep_entry, NULL,
                                                       memory_order_acq_rel);
-    if (!e) return;
+    if (!e) return 0u;
     uint32_t expected = SL_TW_DETACH_ACTIVE;
     if (atomic_compare_exchange_strong_explicit(&e->detach_state, &expected,
                                                 SL_TW_DETACH_DETACHED,
@@ -1451,11 +1471,23 @@ void kova_sl_task_tw_wait_reclaim(void* task) {
         if (kova_timer_wheel_cancel(&e->tw)) {
             atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
         }
-    } else if (expected == SL_TW_DETACH_FIRING) {
-        while (atomic_load_explicit(&e->detach_state, memory_order_acquire) ==
-               SL_TW_DETACH_FIRING) {
-            keel_wait_spin_pause();
-        }
+        sl_tw_sleep_drop(e);
+        return 0u;
+    }
+    if (expected == SL_TW_DETACH_DONE) {
+        sl_tw_sleep_drop(e);
+        return 0u;
+    }
+    return (uintptr_t)e;
+}
+
+/* Strictly called OUTSIDE S_GATE after kova_sl_task_tw_take_locked. */
+void kova_sl_task_tw_finish_detach(uintptr_t pending) {
+    if (!pending) return;
+    sl_tw_sleep_entry_t* e = (sl_tw_sleep_entry_t*)pending;
+    while (atomic_load_explicit(&e->detach_state, memory_order_acquire) ==
+           SL_TW_DETACH_FIRING) {
+        keel_wait_spin_pause();
     }
     sl_tw_sleep_drop(e);
 }

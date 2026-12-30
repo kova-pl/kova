@@ -4,7 +4,7 @@
 
 /* A native carrier or reactor owns this slot for its entire thread lifetime. */
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;
-static _Atomic bool g_heartbeat_clock_required;
+static _Atomic bool g_heartbeat_flight_active;
 #if defined(__linux__)
 #include "flight_recorder.h"
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t* shared_heartbeat;
@@ -14,11 +14,15 @@ static _Atomic uint32_t g_active_flight_carriers;
 #endif
 
 void kova_heartbeat_set_flight_active(bool active) {
-    atomic_store_explicit(&g_heartbeat_clock_required, active, memory_order_release);
+    atomic_store_explicit(&g_heartbeat_flight_active, active, memory_order_release);
 }
 
 bool kova_heartbeat_clock_required(void) {
-    return atomic_load_explicit(&g_heartbeat_clock_required, memory_order_relaxed);
+#if defined(__linux__)
+    if (atomic_load_explicit(&g_active_flight_carriers, memory_order_acquire) > 0u)
+        return true;
+#endif
+    return atomic_load_explicit(&g_heartbeat_flight_active, memory_order_acquire);
 }
 
 keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void) {
@@ -34,7 +38,6 @@ void keel_heartbeat_attach(void) {
         shared_heartbeat = keel_obs_flight_attach(&shared_heartbeat_state);
         if (shared_heartbeat) {
             atomic_fetch_add_explicit(&g_active_flight_carriers, 1u, memory_order_acq_rel);
-            atomic_store_explicit(&g_heartbeat_clock_required, true, memory_order_release);
         }
     }
 #endif
@@ -46,9 +49,7 @@ void keel_heartbeat_detach(void) {
         keel_obs_flight_detach(shared_heartbeat_state);
         shared_heartbeat_state = NULL;
         shared_heartbeat = NULL;
-        if (atomic_fetch_sub_explicit(&g_active_flight_carriers, 1u, memory_order_acq_rel) == 1u) {
-            atomic_store_explicit(&g_heartbeat_clock_required, false, memory_order_release);
-        }
+        atomic_fetch_sub_explicit(&g_active_flight_carriers, 1u, memory_order_acq_rel);
     }
 #endif
 }
