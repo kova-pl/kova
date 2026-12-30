@@ -1,0 +1,72 @@
+package tests.g11.shards
+import std.task.debt_ticket.{UnitV1}
+import std.task.shard_budget.{ShardBudget}
+import std.task.progress_types.{UNIT_BYTES}
+import std.task.shard.{ShardGroup, ShardConfig}
+import std.sync.{Channel}
+
+@test("local caps and reserve partition P without overflow or duplicate IDs")
+fn partition() {
+    let mut group = ShardBudget.new(100, 20, 99, UnitV1 { code: UNIT_BYTES })
+    assert(!group.add_shard(99, 10, 10))
+    assert(!group.add_shard(0, 10, 11))
+    assert(group.add_shard(0, 50, 40))
+    assert(!group.add_shard(0, 10, 10))
+    assert(!group.add_shard(1, 18446744073709551615, 0))
+    assert_eq(group.unassigned(), 30)
+    assert(group.add_shard(1, 30, 30))
+    assert(!group.add_shard(2, 1, 1))
+    assert(group.shard(2).is_none())
+    let Some(a) = group.shard(0) else { assert(false); return }
+    let Some(b) = group.shard(1) else { assert(false); return }
+    assert_eq(a.snapshot().hard_limit + b.snapshot().hard_limit +
+        group.reserve_pool().snapshot().hard_limit, group.capacity())
+    assert(a.try_reserve(41).is_none())
+    assert(!a.set_target(51))
+    assert(a.set_target(50))
+    let Some(mut old) = a.try_reserve(50) else { assert(false); return }
+    assert(a.rotate())
+    assert(a.try_reserve(1).is_none())
+    assert(a.drain_retired(mut old))
+}
+
+@test("a worker occupying shard zero and the entire reserve cannot starve shard one")
+fn isolation() {
+    let mut group = ShardBudget.new(100, 20, 99, UnitV1 { code: UNIT_BYTES })
+    assert(group.add_shard(0, 50, 50))
+    assert(group.add_shard(1, 30, 30))
+    let Some(a) = group.shard(0) else { assert(false); return }
+    let Some(b) = group.shard(1) else { assert(false); return }
+    let pool = group.reserve_pool()
+    assert(group.current_shard().is_none())
+    let Some(tasks) = ShardGroup.start(ShardConfig { shards: 2, capacity: 4, strict_affinity: false }) else { assert(false); return }
+    let full = Channel[i64].create(1)
+    let done = Channel[i64].create(1)
+    defer full.destroy()
+    defer done.destroy()
+    assert(tasks.submit_to(0, move || {
+        assert_eq(ShardGroup.current_id(), 0)
+        let Some(mut local) = a.try_reserve(50) else { assert(false); return }
+        let Some(mut extra) = pool.try_reserve(20) else { assert(false); return }
+        full.send(1) catch { assert(false) }
+        assert_eq(done.recv() catch { 0 }, 1)
+        assert(pool.settle(mut extra))
+        assert(a.settle(mut local))
+    }).is_ok())
+    let capacity = group.capacity()
+    assert(tasks.submit_to(1, move || {
+        assert_eq(ShardGroup.current_id(), 1)
+        assert_eq(full.recv() catch { 0 }, 1)
+        assert(a.try_reserve(1).is_none())
+        assert(pool.try_reserve(1).is_none())
+        let Some(mut ticket) = b.try_reserve(30) else { assert(false); return }
+        assert_eq(a.snapshot().outstanding + b.snapshot().outstanding +
+            pool.snapshot().outstanding, capacity)
+        assert(b.settle(mut ticket))
+        done.send(1) catch { assert(false) }
+    }).is_ok())
+    tasks.shutdown()
+    assert(tasks.join())
+    assert_eq(pool.snapshot().outstanding, 0)
+    assert_eq(a.snapshot().outstanding, 0)
+}
