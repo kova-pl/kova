@@ -5,6 +5,9 @@
 #include "rt_stackless_internal.h"
 #include "task_envelope.h"
 #include <time.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 _Static_assert(sizeof(keel_task_envelope_64b_t) == 64, "Envelope ABI");
 _Static_assert(sizeof(KovaExecutionFactsViewV1) == 64, "bounded facts ABI");
@@ -104,6 +107,25 @@ static uint64_t sample(bool thread) {
      * is ambiguous, so conservatively invalidate that interval too. */
     uint64_t ns = clock_gettime_nsec_np(thread ? CLOCK_THREAD_CPUTIME_ID : CLOCK_MONOTONIC_RAW);
     return ns ? ns : UINT64_MAX;
+#elif defined(_WIN32)
+    if (thread) {
+        FILETIME created, exited, kernel, user;
+        if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+            return UINT64_MAX;
+        uint64_t k = ((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+        uint64_t u = ((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime;
+        return (k + u) * UINT64_C(100);  // FILETIME units are 100 ns.
+    }
+    LARGE_INTEGER now, frequency;
+    if (!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&frequency))
+        return UINT64_MAX;
+    uint64_t ticks = (uint64_t)now.QuadPart;
+    uint64_t hz = (uint64_t)frequency.QuadPart;
+    uint64_t seconds = ticks / hz;
+    const uint64_t scale = UINT64_C(1000000000);
+    uint64_t ns = (uint64_t)((long double)(ticks % hz) * scale / hz);
+    if (seconds > (UINT64_MAX - ns) / scale) return UINT64_MAX;
+    return seconds * scale + ns;
 #elif defined(CLOCK_MONOTONIC)
     struct timespec now;
     clockid_t clock = CLOCK_MONOTONIC;

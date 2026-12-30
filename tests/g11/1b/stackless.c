@@ -6,6 +6,16 @@
 extern int32_t kova_sl_local_step(keel_sl_sched_t*);
 extern void kova_sl_wait_wake(void*, int32_t);
 
+static void work(void) {
+    // GetThreadTimes can advance in scheduler ticks.
+#ifdef _WIN32
+    const int count = 50000000;
+#else
+    const int count = 100000;
+#endif
+    for (volatile int i = 0; i < count; ++i) {}
+}
+
 typedef struct {
     keel_sl_resume_fn_t resume;
     keel_sl_destroy_fn_t destroy;
@@ -37,7 +47,7 @@ static void resume(void* raw) {
 static void destroy(void* raw) {
     (void)raw;
     CHECK(!kova_sl_meter_checkpoint(100, 20, KOVA_CAP_YIELD));
-    for (volatile int i = 0; i < 100000; ++i) {}
+    work();
 }
 static void* entry(void* arg) { return arg; }
 
@@ -46,7 +56,7 @@ static int32_t drop_frame(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
     (void)frame;
     (void)ctx;
     CHECK(!kova_sl_meter_checkpoint(1, 20, KOVA_CAP_YIELD));
-    for (volatile int i = 0; i < 100000; ++i) {}
+    work();
     ++drops;
     return KEEL_POLL_READY;
 }
@@ -69,14 +79,14 @@ static int32_t deferred_poll(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx)
     if (frame->state++ == 0) {
         keel_sl_cleanup_claim();
         keel_sl_cleanup_enter();
-        for (volatile int i = 0; i < 100000; ++i) {}
+        work();
         ctx->park_kind = KEEL_SL_PARK_YIELD;
         return KEEL_POLL_PENDING;
     }
     KovaExecutionFactsViewV1 v;
     CHECK(kova_execution_read(&v) && v.cleanup_ns > 0);
     before_resume = v.cleanup_ns;
-    for (volatile int i = 0; i < 100000; ++i) {}
+    work();
     keel_sl_cleanup_leave();
     CHECK(kova_execution_read(&v) && v.cleanup_ns > before_resume);
     keel_sl_cleanup_finish();
@@ -106,7 +116,7 @@ static uint64_t before_free;
 static void final_callback(void* raw) {
     KovaExecutionMeter* m = raw;
     CHECK(m->phase == KOVA_CLEANUP);
-    for (volatile int i = 0; i < 100000; ++i) {}
+    work();
     // Record closed intervals before the final sample.
     before_free = m->view.cleanup_ns;
 }
@@ -133,7 +143,7 @@ static void final_cleanup(void) {
 static void* inner_work(void* raw) {
     KovaExecutionMeter* outer = raw;
     CHECK(outer->phase == KOVA_PAUSED);
-    for (volatile int i = 0; i < 5000000; ++i) {}
+    for (int i = 0; i < 8; ++i) work();
     return NULL;
 }
 
@@ -183,7 +193,7 @@ static void migrate(void* arg) {
     kova_execution_phase(task, KOVA_READY);
     kova_execution_phase(task, KOVA_RUNNING);
     kova_execution_phase(task, KOVA_DROP);
-    for (volatile int i = 0; i < 100000; ++i) {}
+    work();
     kova_execution_phase(task, KOVA_FINISHED);
 }
 
@@ -194,7 +204,7 @@ static void handoff(void) {
     CHECK(kova_execution_attach((uintptr_t)&task, &m));
     kova_execution_phase((uintptr_t)&task, KOVA_READY);
     kova_execution_phase((uintptr_t)&task, KOVA_RUNNING);
-    for (volatile int i = 0; i < 100000; ++i) {}
+    work();
     kova_execution_phase((uintptr_t)&task, KOVA_PARKED);
     uint64_t previous = m.view.cpu_ns;
     keel_os_thread_t worker;
@@ -225,11 +235,11 @@ int main(void) {
         Probe p = {resume, destroy, NULL, 0};
         CHECK(s && !kova_sl_spawn_metered(s, (uintptr_t)entry, &p, NULL, false, &m));
         // Give both ready and parked intervals more than one clock tick.
-        for (volatile int i = 0; i < 100000; ++i) {}
+        work();
         CHECK(kova_sl_local_step(s) == 1 && p.polls == 1);
         CHECK(kova_sl_local_step(s) == 1 && p.polls == 2);
         CHECK(kova_sl_local_step(s) == 1 && p.polls == 3);
-        for (volatile int i = 0; i < 100000; ++i) {}
+        work();
         if (!cancel) {
             kova_sl_wait_wake(p.task, 0);
             CHECK(kova_sl_local_step(s) == 1 && p.polls == 4);
