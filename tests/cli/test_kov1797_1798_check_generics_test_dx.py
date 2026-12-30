@@ -2,7 +2,7 @@
 
 Covers:
 - KOV-1797: unresolved methods, generic constructors, Option.unwrap() (String/Bytes/multi-word struct/None trap),
-  String.slice(start, end), String > String rejection, or-pattern bindings, builtin.bitcast width checks,
+  String.slice(start, end), String ordering, or-pattern bindings, builtin.bitcast width checks,
   assert_eq operand type unification, recursive Vec[Node]/Vec[Self], and fn(mut T) -> R call sites.
 - KOV-1798: kova check non-zero exit + real file:line:col + caret (human/json/agent), kova test stdout flush
   before trap under pipe, assert_eq failure diagnostics, kova test --filter + zero-match non-zero exit,
@@ -222,7 +222,10 @@ class Kov1797And1798CheckGenericsTestDx(unittest.TestCase):
         self.assertIn("string_slice_bad.kova:3:", bad_res.stderr)
 
     def test_kov1797_string_ordering_or_pattern_bitcast_and_assert_eq(self) -> None:
-        cmp_src = self._write("str_cmp.kova", 'fn main() {\n    let _ = "a" > "b"\n}\n')
+        ordered = self._write("ordered.kova", 'fn main() { assert("b" > "a" && !("a" > "b")) }\n')
+        run = self._run("run", str(ordered))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        cmp_src = self._write("str_cmp.kova", 'fn main() {\n    let _ = "a" > 1\n}\n')
         cmp_res = self._run("check", str(cmp_src))
         self.assertNotEqual(cmp_res.returncode, 0)
         self.assertIn("[E0202]", cmp_res.stderr)
