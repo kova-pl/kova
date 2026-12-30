@@ -524,3 +524,115 @@ def test_frontend_v1_reclaims_truncated_manifest_and_preserves_dual_path_blobs(k
     # Zero watermark reclaims everything cleanly.
     _run_gc(kova, cache, high=0, low=0)
     assert not any(p.exists() for p in (v1_entry, v1_kir, v2_entry, v2_kir, dual_cas, dual_fe))
+
+
+def _write_early_manifest(root: Path, seed: str, ac_key: str, mtime: int) -> Path:
+    key = _digest(seed)
+    rel = f"early/{key[:2]}/{key}"
+    body = f"keel.early.v1\n{ac_key}\n0\n"
+    return _write_file(root, rel, _frame_record(rel, body), mtime)
+
+
+def test_gc_reclaims_corrupt_or_expired_ac_pinned_by_early(kova, tmp_path):
+    """Valid early/ records must not pin corrupt or expired ac/ manifests."""
+    # Case 1 & 4a/4b: corrupt ac/ (missing CAS blob) with early/ both older and newer than ac/.
+    for label, ac_mtime, early_mtime in (
+        ("early_older", 2000, 1000),
+        ("early_newer", 1000, 2000),
+    ):
+        cache = tmp_path / f"corrupt_{label}"
+        ac_key = _digest(f"corrupt-ac-{label}")
+        missing_meta = _digest(f"missing-meta-{label}")
+        missing_obj = _digest(f"missing-obj-{label}")
+        ac_rel = f"ac/{ac_key[:2]}/{ac_key}"
+        ac_body = f"keel.action.v2\n{missing_meta}\t16\n{missing_obj}\tmodule.o\t32\n"
+        ac_path = _write_file(cache, ac_rel, _frame_record(ac_rel, ac_body), mtime=ac_mtime)
+        early_path = _write_early_manifest(cache, f"early-{label}", ac_key, mtime=early_mtime)
+
+        proc = _run_gc(kova, cache, high=1024 * 1024, low=1024 * 1024)
+        assert proc.returncode == 0, proc.stderr
+        assert "0 AC records" in proc.stdout, proc.stdout
+        assert not ac_path.exists(), f"corrupt ac/ survived for {label}"
+        assert not early_path.exists(), f"dangling early/ survived for {label}"
+
+    # Case 2: expired ac/ + non-expired early/ under --max-age must reclaim both.
+    cache_exp = tmp_path / "expired_ac"
+    now = int(os.path.getmtime(tmp_path))
+    meta_d, meta_p = _write_cas_blob(cache_exp, "exp-meta", b"M" * 64, mtime=now - 7200)
+    obj_d, obj_p = _write_cas_blob(cache_exp, "exp-obj", b"O" * 128, mtime=now - 7200)
+    ac_key = _digest("exp-ac")
+    ac_rel = f"ac/{ac_key[:2]}/{ac_key}"
+    ac_body = f"keel.action.v2\n{meta_d}\t64\n{obj_d}\tmodule.o\t128\n"
+    ac_path = _write_file(cache_exp, ac_rel, _frame_record(ac_rel, ac_body), mtime=now - 7200)
+    early_path = _write_early_manifest(cache_exp, "exp-early", ac_key, mtime=now)
+
+    proc = kova.run(
+        "cache",
+        "gc",
+        "--global-cache-dir",
+        str(cache_exp),
+        "--max-bytes",
+        str(1024 * 1024),
+        "--target-bytes",
+        str(1024 * 1024),
+        "--min-free-bytes",
+        "0",
+        "--max-age",
+        "60s",
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert not ac_path.exists()
+    assert not early_path.exists()
+    assert not meta_p.exists()
+    assert not obj_p.exists()
+
+    # Case 3: valid non-expired ac/ + valid non-expired early/ survive below watermark.
+    cache_live = tmp_path / "live_ac"
+    l_meta_d, l_meta_p = _write_cas_blob(cache_live, "live-meta", b"M" * 64, mtime=now)
+    l_obj_d, l_obj_p = _write_cas_blob(cache_live, "live-obj", b"O" * 128, mtime=now)
+    l_ac_key = _digest("live-ac")
+    l_ac_rel = f"ac/{l_ac_key[:2]}/{l_ac_key}"
+    l_ac_body = f"keel.action.v2\n{l_meta_d}\t64\n{l_obj_d}\tmodule.o\t128\n"
+    l_ac_path = _write_file(cache_live, l_ac_rel, _frame_record(l_ac_rel, l_ac_body), mtime=now)
+    l_early_path = _write_early_manifest(cache_live, "live-early", l_ac_key, mtime=now)
+
+    proc = _run_gc(kova, cache_live, high=1024 * 1024, low=1024 * 1024)
+    assert proc.returncode == 0, proc.stderr
+    assert l_ac_path.is_file()
+    assert l_early_path.is_file()
+    assert l_meta_p.is_file()
+    assert l_obj_p.is_file()
+
+
+def test_cache_clean_clears_all_known_cache_areas(kova, tmp_path):
+    """kova cache clean removes all 15 known global cache areas while preserving gc.lock, daemon, and toolchains."""
+    cache = tmp_path / "clean_all"
+    now = 2000
+    samples = [
+        _write_file(cache, "cas/aa/sample", b"cas", mtime=now),
+        _write_file(cache, "ac/bb/sample.ac", b"ac", mtime=now),
+        _write_file(cache, "p/cc/sample.p", b"p", mtime=now),
+        _write_file(cache, "rt/dd/sample.rt", b"rt", mtime=now),
+        _write_file(cache, "locks/sample.lock", b"lock", mtime=now),
+        _write_file(cache, "early/ee/sample.early", b"early", mtime=now),
+        _write_file(cache, "link-actions-v2/ff/sample.link", b"link", mtime=now),
+        _write_file(cache, "macho-hotpatch-v1/sample.bin", b"hotpatch", mtime=now),
+        _write_file(cache, "projection-v1/sample.proj", b"proj", mtime=now),
+        _write_file(cache, "frontend-v1/entries/bb/sample.json", b"{}", mtime=now),
+        _write_file(cache, "kpir/cc/sample.kpir", b"kpir", mtime=now),
+        _write_file(cache, "compiler-digest/sample.digest", b"digest", mtime=now),
+        _write_file(cache, "std-kbm3/sample.kbm3", b"kbm3", mtime=now),
+        _write_file(cache, "native/sample.o", b"obj", mtime=now),
+        _write_file(cache, "sysroot/std.sysroot", b"sysroot", mtime=now),
+    ]
+    lock_file = _write_file(cache, "gc.lock", b"", mtime=now)
+    daemon_file = _write_file(cache, "daemon/active.pid", b"1234", mtime=now)
+    toolchain_file = _write_file(cache, "toolchains/nightly/bin/kova", b"bin", mtime=now)
+
+    proc = kova.run("cache", "clean", "--global-cache-dir", str(cache))
+    assert proc.returncode == 0, proc.stderr
+    for sample in samples:
+        assert not sample.exists(), f"cache clean left residue: {sample}"
+    assert lock_file.is_file()
+    assert daemon_file.is_file()
+    assert toolchain_file.is_file()

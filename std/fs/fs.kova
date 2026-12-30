@@ -211,7 +211,7 @@ impl OsFs {
     }
 
     pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
-        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -254,7 +254,7 @@ impl OsFs {
 
     // Preserves every byte, including embedded NUL bytes.
     pub fn write_bytes_atomic(self, path: String, mut data: Bytes) -> Result[void, FsErr] {
-        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -358,7 +358,7 @@ impl OsFs {
     }
 
     pub fn remove(self, path: String) -> Result[void, FsErr] {
-        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -368,7 +368,7 @@ impl OsFs {
     /// Recursively remove a file or non-empty directory strictly within this OsFs root.
     /// Never follows symlinks (a symlink entry itself is unlinked without traversing its target).
     pub fn remove_all(self, path: String) -> Result[void, FsErr] {
-        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -377,7 +377,7 @@ impl OsFs {
 
     /// Rename a file or directory within this OsFs root.
     pub fn rename(self, from: String, to: String) -> Result[void, FsErr] {
-        if !self.valid_relative(from) || !self.valid_relative(to) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(from) || !self.valid_non_root_relative(to) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, from)) ||
            !io_manifest_check_write_fence(path_join(self.root, to)) {
             return Err(FsErr.PathEscape)
@@ -387,7 +387,7 @@ impl OsFs {
 
     /// Update permission bits on a file or directory within this OsFs root without following symlinks.
     pub fn chmod(self, path: String, mode: u32) -> Result[void, FsErr] {
-        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+        if !self.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -483,7 +483,11 @@ impl OsFs {
         let size = path.len()
         let mut index = 0
         while index < size {
-            if unsafe { keel_str_byte_at(path, index) } == 46 {
+            let b = unsafe { keel_str_byte_at(path, index) }
+            if b == 92 || b == 58 {
+                return false
+            }
+            if b == 46 {
                 let end = index + 2
                 if end <= size &&
                     unsafe { keel_str_byte_at(path, index + 1) } == 46 &&
@@ -495,6 +499,29 @@ impl OsFs {
             index += 1
         }
         return true
+    }
+
+    fn valid_non_root_relative(self, path: String) -> bool {
+        if !self.valid_relative(path) {
+            return false
+        }
+        // Reject paths that normalize to zero components (e.g. ".", "./", "./."),
+        // matching rt_fs.c osfs_walk_parent(allow_root_dot=false) and runtime/fs/walk.kova.
+        let bytes = path.as_bytes()
+        let size = bytes.len()
+        let mut start = 0
+        while start < size {
+            let mut end = start
+            while end < size && bytes[end] != 47 {
+                end += 1
+            }
+            let seg_len = end - start
+            if seg_len > 0 && !(seg_len == 1 && bytes[start] == 46) {
+                return true
+            }
+            start = end + 1
+        }
+        return false
     }
 
     pub fn destroy(self) -> void {
@@ -519,12 +546,14 @@ impl File {
     // Opens a relative path. A read-only "." opens the capability root.
     // Rooted streams reject symlinks in every path component.
     pub fn open(fs: OsFs, path: String, options: OpenOptions) -> Result[File, FsErr] {
-        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !fs.valid_relative(path) { return Err(FsErr.InvalidPath) }
         if !options.is_valid() || options.follow_symlinks {
             return Err(FsErr.InvalidOptions)
         }
         let full_path = path_join(fs.root, path)
         if options.write || options.create || options.truncate || options.append {
+            if path == "." { return Err(FsErr.NotAFile) }
+            if !fs.valid_non_root_relative(path) { return Err(FsErr.InvalidPath) }
             if !io_manifest_check_write_fence(full_path) {
                 return Err(FsErr.PathEscape)
             }

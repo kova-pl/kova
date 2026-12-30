@@ -113,6 +113,8 @@ const T_REACTOR_TIMER_EXTRA: usize = 224
 const T_SCHED_DEADLINE: usize = 232
 const T_SCHED_PRIORITY: usize = 240
 const T_SCHED_FLAGS: usize = 241
+// 4-byte in-flight cancel counter inside sched_reserved padding (keeps T_BYTES == 256).
+const T_CANCEL_INFLIGHT: usize = 244
 const T_MAIL_NEXT: usize = 248
 const T_BYTES: usize = 256
 
@@ -222,6 +224,7 @@ extern "C" fn kova_ws_owner() -> usize
 extern "C" fn kova_ws_pin_owner() -> usize
 extern "C" fn kova_sl_wait_reset(task: SlTaskHandle)
 extern "C" fn kova_sl_wait_drain(task: SlTaskHandle)
+extern "C" fn kova_carrier_yield_once()
 extern "C" fn keel_carrier_spin_yield()
 extern "C" fn kova_sl_perf_suspend()
 extern "C" fn kova_sl_perf_fallback()
@@ -581,6 +584,16 @@ fn sl_wake_locked(sched: usize, task: usize, reason: u8) {
 
 const CANCEL_WAKE_STATUS: i32 = -1073741824
 
+fn sl_wait_cancel_drain(sched: usize, task: usize) {
+    while true {
+        sl_lock(sched)
+        let inflight = atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire)
+        sl_unlock(sched)
+        if inflight == 0 { return }
+        unsafe { kova_carrier_yield_once() }
+    }
+}
+
 @export("kova_sl_wait_wake_cancel")
 fn sl_wait_wake_cancel(task: usize) -> i32 {
     if task == 0 { return 0 }
@@ -588,12 +601,20 @@ fn sl_wait_wake_cancel(task: usize) -> i32 {
     if sched == 0 { return 0 }
     sl_lock(sched)
     if atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0 {
+        // Increment T_CANCEL_INFLIGHT BEFORE clearing T_WAIT_ARMED so any reader
+        // observing T_WAIT_ARMED == 0 with Acquire ordering also observes inflight > 0.
+        let prev_in = atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire)
+        atomic_store_u32(task + T_CANCEL_INFLIGHT, prev_in + 1, .Release)
         atomic_store_u8(task + T_WAIT_ARMED, 0, .Release)
         let channel = sl_read[i64](task, T_WAIT_CHANNEL)
         let op = sl_read[usize](task, T_WAIT_OP)
         let node = sl_read[usize](task, T_WAIT_NODE)
         sl_unlock(sched)
         unsafe { keel_mpmc_chan_wait_op_cancel_recv(channel, op, node) }
+        sl_lock(sched)
+        let cur_in = atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire)
+        if cur_in > 0 { atomic_store_u32(task + T_CANCEL_INFLIGHT, cur_in - 1, .Release) }
+        sl_unlock(sched)
         return 1
     }
     let state = sl_state(task)
@@ -615,12 +636,18 @@ fn sl_wait_wake_gen(task: usize, status: i32, expected_gen: u32) -> i32 {
     }
     if status == CANCEL_WAKE_STATUS {
         if atomic_load_u8(task + T_WAIT_ARMED, .Acquire) != 0 {
+            let prev_in = atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire)
+            atomic_store_u32(task + T_CANCEL_INFLIGHT, prev_in + 1, .Release)
             atomic_store_u8(task + T_WAIT_ARMED, 0, .Release)
             let channel = sl_read[i64](task, T_WAIT_CHANNEL)
             let op = sl_read[usize](task, T_WAIT_OP)
             let node = sl_read[usize](task, T_WAIT_NODE)
             sl_unlock(sched)
             unsafe { keel_mpmc_chan_wait_op_cancel_recv(channel, op, node) }
+            sl_lock(sched)
+            let cur_in = atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire)
+            if cur_in > 0 { atomic_store_u32(task + T_CANCEL_INFLIGHT, cur_in - 1, .Release) }
+            sl_unlock(sched)
             return 1
         }
         let state = sl_state(task)
@@ -699,6 +726,9 @@ fn sl_reclaim_locked(sched: usize, task: usize) {
 
 fn sl_complete_pool(sched: usize, task: usize) {
     atomic_store_u32(task + T_STATE, COMPLETED, .Release)
+    if atomic_load_u32(task + T_CANCEL_INFLIGHT, .Acquire) != 0 {
+        sl_wait_cancel_drain(sched, task)
+    }
     unsafe {
         sl_ffi_kova_sl_wait_drain(task)
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
@@ -744,6 +774,7 @@ fn sl_complete(sched: usize, task: usize) {
     if armed {
         unsafe { keel_mpmc_chan_wait_op_cancel_recv(channel, op, node) }
     }
+    sl_wait_cancel_drain(sched, task)
     unsafe {
         sl_ffi_kova_sl_wait_drain(task)
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
@@ -914,6 +945,7 @@ pub fn park_decision(state: u32, kind: u32, wait: bool, timer: bool) -> u32 {
 
 fn sl_run(task: usize) {
     let sched = sl_read[usize](task, T_SCHED)
+    sl_wait_cancel_drain(sched, task)
     let previous_task = sl_current()
     let saved = if METERED && previous_task != 0 { unsafe { kova_execution_pause(previous_task) } } else { 0u32 }
     let next_gen = atomic_load_u32(task + KOVA_OBS_WAIT_GEN, .Acquire).wrapping_add(1)
@@ -1189,6 +1221,7 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
             keel_mpmc_chan_wait_op_cancel_recv(sl_read[i64](task, T_WAIT_CHANNEL),
                 sl_read[usize](task, T_WAIT_OP), sl_read[usize](task, T_WAIT_NODE))
         }
+        sl_wait_cancel_drain(sched, task)
         sl_ffi_kova_sl_wait_drain(task)
         sl_drain_reactor_timer(task)
         let previous = sl_current()
@@ -2098,6 +2131,7 @@ fn sl_channel_arm(channel: i64, argument: i64, send: bool) -> i32 {
         return WAIT_INIT_FAILED
     }
     let sched = sl_read[usize](task, T_SCHED)
+    sl_wait_cancel_drain(sched, task)
     unsafe { sl_ffi_kova_sl_wait_reset(task) }
     sl_lock(sched)
     sl_write[i64](task, T_WAIT_CHANNEL, channel)
@@ -2120,7 +2154,18 @@ fn sl_channel_arm(channel: i64, argument: i64, send: bool) -> i32 {
         atomic_store_u8(task + T_WAIT_ARMED, 0, .Release)
         sl_wait_unlink(sched, task)
         sl_unlock(sched)
+        sl_wait_cancel_drain(sched, task)
         return 0
+    }
+    sl_lock(sched)
+    let canceled = atomic_load_u8(task + T_WAIT_ARMED, .Acquire) == 0 || unsafe { keel_task_is_canceled() }
+    if canceled {
+        atomic_store_u8(task + T_WAIT_ARMED, 0, .Release)
+    }
+    sl_unlock(sched)
+    if canceled {
+        sl_wait_cancel_drain(sched, task)
+        unsafe { keel_mpmc_chan_wait_op_cancel_recv(channel, op, node) }
     }
     unsafe { keel_wait_op_begin_park(op) }
     sl_suspend()
