@@ -132,8 +132,66 @@ static void test_version_mapping(void) {
 
 static void test_stub_honesty(void) {
 #if defined(_WIN32)
+    int32_t error = 0;
+    const uint8_t good_alpn[] = {2, 'h', '2'};
+    CHECK(keel_tls_schannel_client_ctx_create_pem(
+              NULL, 0, NULL, 0, NULL, 0, 0x0305,
+              good_alpn, sizeof(good_alpn), 1, &error) == NULL);
+    CHECK(error == KEEL_TLS_SANSIO_ERR_CONFIG);
+    const uint8_t bad_alpn[] = {2, 'h'};
+    error = 0;
+    CHECK(keel_tls_schannel_client_ctx_create_pem(
+              NULL, 0, NULL, 0, NULL, 0, KEEL_TLS_SANSIO_VER_1_2,
+              bad_alpn, sizeof(bad_alpn), 1, &error) == NULL);
+    CHECK(error == KEEL_TLS_SANSIO_ERR_INVALID_ARG);
+    error = 0;
+    CHECK(keel_tls_schannel_server_ctx_create_pem(
+              good_alpn, sizeof(good_alpn),
+              good_alpn, sizeof(good_alpn),
+              NULL, 0, KEEL_TLS_SANSIO_VER_1_2,
+              NULL, 0, 0, &error) == NULL);
+    CHECK(error == KEEL_TLS_SANSIO_ERR_CONFIG);
     if (keel_tls_schannel_backend_available()) {
         CHECK(strcmp(keel_tls_schannel_backend_name(), "schannel") == 0);
+        error = 0;
+        keel_tls_schannel_ctx_t* ctx = keel_tls_schannel_client_ctx_create_pem(
+            NULL, 0, NULL, 0, NULL, 0, KEEL_TLS_SANSIO_VER_1_2,
+            good_alpn, sizeof(good_alpn), 1, &error);
+        CHECK(ctx != NULL);
+        CHECK(error == KEEL_TLS_SANSIO_OK);
+        CHECK(keel_tls_schannel_session_create(
+                  ctx, NULL, 0, &error) == NULL);
+        CHECK(error == KEEL_TLS_SANSIO_ERR_INVALID_ARG);
+        error = 0;
+        keel_tls_schannel_session_t* session =
+            keel_tls_schannel_session_create(ctx, "example.com", 11, &error);
+        CHECK(session != NULL);
+        CHECK(error == KEEL_TLS_SANSIO_OK);
+        CHECK(keel_tls_schannel_is_handshake_complete(session) == 0);
+        CHECK(keel_tls_schannel_protocol_version(session) ==
+              KEEL_TLS_SANSIO_VER_UNKNOWN);
+        CHECK(keel_tls_schannel_selected_alpn(session, NULL, 0) == 0);
+        CHECK(keel_tls_schannel_shutdown(session) ==
+              KEEL_TLS_SANSIO_ERR_STATE);
+        CHECK(keel_tls_schannel_step_handshake(session) ==
+              KEEL_TLS_SANSIO_WANT_WRITE);
+        CHECK(keel_tls_schannel_drain_ciphertext(session, NULL, 0) > 0);
+        CHECK(keel_tls_schannel_step_handshake(session) ==
+              KEEL_TLS_SANSIO_WANT_WRITE);
+        uint8_t ciphertext[4096];
+        int64_t total = 0;
+        for (;;) {
+            const int64_t count = keel_tls_schannel_drain_ciphertext(
+                session, ciphertext, sizeof(ciphertext));
+            CHECK(count >= 0);
+            if (count == 0) break;
+            total += count;
+        }
+        CHECK(total > 0);
+        CHECK(keel_tls_schannel_step_handshake(session) ==
+              KEEL_TLS_SANSIO_WANT_READ);
+        keel_tls_schannel_session_destroy(session);
+        keel_tls_schannel_ctx_destroy(ctx);
     } else {
         CHECK(strcmp(keel_tls_schannel_backend_name(), "none") == 0);
     }
