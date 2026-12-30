@@ -54,6 +54,7 @@ void *kd_bridge_symbol(const char *name) {
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -197,20 +198,72 @@ int kd_peer(int fd) {
 }
 
 // Each process has one reactor thread. Reset the interest set after every wait.
-static _Thread_local struct pollfd interests[4096];
-static _Thread_local nfds_t count;
+enum { KD_INTEREST_CAP = 4096 };
+typedef struct {
+    struct pollfd entries[KD_INTEREST_CAP];
+    nfds_t count;
+} kd_interests_t;
+static _Thread_local kd_interests_t* kd_interests;
+static pthread_once_t kd_interests_once = PTHREAD_ONCE_INIT;
+static pthread_key_t kd_interests_key;
+
+static void kd_interests_release(void* value) {
+    kd_interests_t* interests = value;
+    if (interests == NULL) return;
+#if !defined(__APPLE__)
+    if (kd_interests == interests) kd_interests = NULL;
+#endif
+    free(interests);
+}
+
+static void kd_interests_init(void) {
+    if (pthread_key_create(&kd_interests_key, kd_interests_release) != 0) abort();
+}
+
+static kd_interests_t* kd_interests_get(void) {
+    kd_interests_t* interests = kd_interests;
+    if (interests != NULL) return interests;
+    interests = calloc(1, sizeof(*interests));
+    if (interests == NULL) abort();
+    if (pthread_once(&kd_interests_once, kd_interests_init) != 0 ||
+        pthread_setspecific(kd_interests_key, interests) != 0) {
+        free(interests);
+        abort();
+    }
+    kd_interests = interests;
+    return interests;
+}
+
+void kd_interests_teardown(void) {
+    kd_interests_t* interests = kd_interests;
+    if (interests == NULL) return;
+    if (pthread_once(&kd_interests_once, kd_interests_init) != 0) abort();
+    if (pthread_getspecific(kd_interests_key) == interests &&
+        pthread_setspecific(kd_interests_key, NULL) != 0) {
+        return;
+    }
+    kd_interests = NULL;
+    free(interests);
+}
+
 int kd_add(int fd) {
-    if (fd < 0 || count == 4096) return -1;
-    interests[count] = (struct pollfd){fd, POLLIN, 0};
-    return (int)count++;
+    if (fd < 0) return -1;
+    kd_interests_t* interests = kd_interests_get();
+    if (interests->count == KD_INTEREST_CAP) return -1;
+    interests->entries[interests->count] = (struct pollfd){fd, POLLIN, 0};
+    return (int)interests->count++;
 }
 int kd_poll(int timeout) {
-    int rc = poll(interests, count, timeout);
-    count = 0;
+    kd_interests_t* interests = kd_interests;
+    if (interests == NULL) return poll(NULL, 0, timeout);
+    int rc = poll(interests->entries, interests->count, timeout);
+    interests->count = 0;
     return rc;
 }
 int kd_ready(int i) {
-    return i >= 0 && i < 4096 && interests[i].revents != 0;
+    kd_interests_t* interests = kd_interests;
+    return interests != NULL && i >= 0 && i < KD_INTEREST_CAP &&
+           interests->entries[i].revents != 0;
 }
 
 int64_t kd_cores(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
