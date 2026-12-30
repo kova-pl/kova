@@ -85,14 +85,50 @@ class ReverseSizingTests(unittest.TestCase):
         self.assertIsNone(self.report.select([bad], sla))
 
     def test_json_schema(self):
-        try:
-            import jsonschema
-        except ImportError:
-            self.skipTest('jsonschema is required for report output')
         import json
+        from schema_validation import validate
         schema = json.loads((path.parent / 'report.schema.json').read_text())
         result = self.report.make_report([], dict(throughput=1, p99_ns=10, p999_ns=10))
-        jsonschema.validate(result, schema)
+        validate(result, schema)
         result['sla']['p99_ns'] = -1
-        with self.assertRaises(jsonschema.ValidationError):
-            jsonschema.validate(result, schema)
+        with self.assertRaises(ValueError):
+            validate(result, schema)
+
+    def test_write_rejects_stale_selection_and_evidence(self):
+        import tempfile
+        summary = core.summarize([core.Arrival(0, 0, 1, True)] * 10, 1, 10, 5)
+        sla = dict(throughput=10, p99_ns=10, p999_ns=10)
+        case = dict(configuration=dict(concurrency=1, memory_bytes=1, compaction_budget=1),
+                    generator_valid=True, summary=summary, cycles=[{'bytes': 1}] * 3,
+                    debt_dimensions=['bytes'])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'report.json'
+            md = Path(directory) / 'report.md'
+            result = self.report.make_report([case], sla)
+            self.report.write_report(result, output, md)
+            result['cases'][0]['cycles'] = [{'bytes': 1}, {'bytes': 2}, {'bytes': 3}]
+            with self.assertRaises(ValueError):
+                self.report.write_report(result, output, md)
+            result = self.report.make_report([], sla)
+            result['selected'] = case['configuration']
+            with self.assertRaises(ValueError):
+                self.report.write_report(result, output, md)
+            result['selected'] = None
+            result['evidence'] = 'measured'
+            with self.assertRaises(ValueError):
+                self.report.write_report(result, output, md)
+
+    def test_schema_requires_measurement_parameters(self):
+        import json
+        from schema_validation import validate
+        schema = json.loads((path.parent / 'report.schema.json').read_text())
+        summary = core.summarize([], 1, 1, 0)
+        case = dict(configuration=dict(concurrency=1, memory_bytes=1, compaction_budget=1),
+                    generator_valid=False, summary=summary, cycles=[], debt_dimensions=[])
+        result = self.report.make_report([case], dict(throughput=1, p99_ns=1, p999_ns=1))
+        validate(result, schema)
+        for field in ('window_ns', 'max_lag_ns', 'deadline_ns'):
+            removed = summary.pop(field)
+            with self.assertRaises(ValueError):
+                validate(result, schema)
+            summary[field] = removed

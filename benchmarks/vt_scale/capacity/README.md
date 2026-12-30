@@ -14,8 +14,8 @@ reclaim-cycle boundaries, with at least two complete cycles and the full set
 of debt dimensions supplied by the workload. Missing debt makes a run
 ineligible. The selector orders qualifying fixed configurations by memory,
 concurrency, then compaction budget; it does not perform a sweep itself.
-`report.write_report` requires the `jsonschema` Python package and validates
-against `report.schema.json` before writing. Its input must be real measured
+`report.write_report` validates against `report.schema.json` using the bundled
+zero-dependency validator and checks selection and evidence before writing. Its input must be real measured
 cases; it does not collect or authenticate them.
 
 This is not yet a G0C benchmark: no goosedb workload adapter, cycle sampler,

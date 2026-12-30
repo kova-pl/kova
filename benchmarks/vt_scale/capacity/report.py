@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from core import sustainable
+from schema_validation import validate
 
 
 def select(cases, sla):
@@ -31,12 +32,13 @@ def markdown(report):
 
 
 def write_report(report, json_path, markdown_path):
-    # Schema validation is required at the serialization boundary.
-    try:
-        import jsonschema
-    except ImportError as exc:
-        raise RuntimeError('install jsonschema to validate reverse-sizing output') from exc
+    # Validate the exact JSON representation, including its selection and evidence.
+    serialized = json.dumps(report, indent=2, allow_nan=False) + '\n'
+    final = json.loads(serialized)
     schema = json.loads((Path(__file__).parent / 'report.schema.json').read_text())
-    jsonschema.validate(report, schema)
-    Path(json_path).write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
-    Path(markdown_path).write_text(markdown(report))
+    validate(final, schema)
+    expected = make_report(final['cases'], final['sla'])
+    if final['selected'] != expected['selected'] or final['evidence'] != expected['evidence']:
+        raise ValueError('selection or evidence is inconsistent with final cases and SLA')
+    Path(json_path).write_text(serialized)
+    Path(markdown_path).write_text(markdown(final))
