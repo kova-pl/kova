@@ -3,6 +3,8 @@ package fv_next_pco_tv_test
 
 import stage1.pir.pco_plan
 import stage1.pir.cbpir_emit
+import stage1.driver_build.{build_prove_package}
+import stage1.verify.z3_runner.{z3_resolve_solver}
 import stage1.kova_query_graph.{QueryDb, QK_PROOF_FACTS, QK_PCO_PLAN, DepKey}
 import stage1.kova_query_dag.{execute_dag_incremental, DagExecOptions}
 import stage1.kova_hir_borrow.{lower_source_to_hir}
@@ -167,4 +169,22 @@ fn proof_queries() {
     let reverted = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
     assert_eq(reverted, baseline)
     assert(!db.publish_proof_facts(pid, rows))
+}
+
+@test("native verifier proves only unconditional arithmetic on the exact HIR")
+fn native_proof() {
+    let solver = z3_resolve_solver("") ?? { assert_msg(false, "live proof test needs z3"); return }
+    let db = QueryDb.new()
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let src = "package sample\npub fn safe(x: i64) -> i64 { return x - x }\n" +
+        "pub fn unsafe_add(x: i64) -> i64 { return x + 1 }\n" +
+        "@requires(x < 100) pub fn conditional(x: i64) -> i64 { return x + 1 }\n"
+    let pid = register(db, "sample.kova", "sample", src, deps)
+    let baseline = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    let count = build_prove_package(db, pid, solver) catch err { assert_msg(false, err); return }
+    assert_eq(count, 1)
+    let artifact = db.pkg_artifacts.index_get(hir_i64(pid))
+    assert(artifact.cbpir_digest != baseline)
 }
