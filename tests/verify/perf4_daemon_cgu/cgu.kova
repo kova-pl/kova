@@ -189,7 +189,41 @@ fn check_address_of() -> Result[void, String] {
     return Ok(void)
 }
 
+fn check_hot_blob_mismatch() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    add_void(pool)
+    add_body(pool, "main", 0, 0)?
+    add_body(pool, "helper", 0, 0)?
+    let smaller = pool.serialize(0, CBPIR_NONE, 0, true)?
+    defer smaller.drop()
+    cbpir_validate_blob(smaller)?
+    add_body(pool, "extra", 0, 0)?
+    let blob = pool.serialize(0, CBPIR_NONE, 0, true)?
+    defer blob.drop()
+    let mut opts = CbpirCguOptions.defaults()
+    opts.mode = CBPIR_CGU_MODE_PER_FILE
+    let shards = cbpir_partition_cgus(blob, 3, opts)?
+    defer cbpir_destroy_cgu_shards(shards)
+    assert(shards.len() == 3)
+
+    // Moving helper would destroy shard 1 before the missing FuncId in shard 2.
+    let hot = DomainMap[String, bool].new()
+    defer hot.drop()
+    let _ = hot.insert("helper", true)
+    assert(cbpir_cluster_hot(smaller, shards, hot).is_err())
+    assert(shards.len() == 3)
+    for i in 0..3 {
+        let sh = shards.index_get(i)
+        assert(builtin.to[i64](sh.shard_id) == i && sh.defines_vtables == (i == 0))
+        assert(sh.inst_weight == 1 && sh.fn_ids.len() == 1)
+        assert(builtin.to[i64](sh.fn_ids.index_get(0)) == i)
+    }
+    return Ok(void)
+}
+
 fn check() -> Result[void, String] {
+    check_hot_blob_mismatch()?
     check_address_of()?
     let pool = CbpirInternPool.create()?
     defer pool.destroy()
