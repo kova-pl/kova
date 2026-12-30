@@ -14,7 +14,14 @@ def read_json(path):
 
 
 def inventory():
-    return {path.relative_to(ROOT).as_posix() for path in SUITE.rglob("*.litmus")}
+    # The FV tier has its own oracle. Account for exactly its declared files
+    # so an unregistered litmus in either suite is still an inventory error.
+    tier = SUITE / "fv_tier1"
+    declared = {tier / row["file"] for row in read_json(tier / "manifest.json")["cases"]}
+    if declared != set(tier.glob("*.litmus")):
+        raise ValueError("incomplete FV tier 1 inventory")
+    return {path.relative_to(ROOT).as_posix() for path in SUITE.rglob("*.litmus")
+            if path not in declared}
 
 
 def digest(path):
