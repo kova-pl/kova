@@ -7,7 +7,7 @@ import kova_hir_model
 import kova_hir_derive.{hdrv_type_spelling}
 import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
 import abi_flags.{CBPIR_FN_NO_SUSPEND, CBPIR_FN_MAY_SUSPEND}
-import stage1.build_dag_json.{build_quote, build_i64_text}
+import stage1.build_dag_json.{build_quote, build_i64_text, build_json_text}
 import stage1.hir_facts.fact_contract
 import stage1.hir_facts.fact_wire
 import stage1.storage.vec.{DomainVec}
@@ -109,7 +109,32 @@ fn published_signature(hir: TypedHir, f: HirFunc) -> (String, String) {
         (if effects == "" { "" } else { ",\"effects_of\":[" + effects + "]" }) +
         ",\"no_suspend\":" + (if no_suspend { "true" } else { "false" }) +
         ",\"l3_entry_abi\":" + build_quote(if no_suspend && effects == "" { "direct" } else { "resumable_l1_anchored" }) + "}"
-    return (decl, record)
+    return (decl, published_record(hir, f, record))
+}
+
+fn published_record(hir: TypedHir, f: HirFunc, signature: String) -> String {
+    let mut scoped = ""
+    for i in 0..hir_i64(f.param_len) {
+        let p = hir.params.index_get(hir_i64(f.param_start) + i)
+        let row = hir.pool.type_row(p.type_id)
+        let mut mask: u64 = 0
+        if row.kind == HIR_TY_FNPTR {
+            for j in 0..hir_i64(row.extra_len) {
+                let arg_ty = hir.pool.type_row(hir.pool.extra_at(row.extra_start + hir_u32(j)))
+                if arg_ty.kind == HIR_TY_REF && arg_ty.tag_bits == HIR_REF_SCOPED_MUT {
+                    if j >= 64 { return Err("callback mask exceeds header limit") }
+                    mask = mask | (1 << builtin.bitcast[u64](j))
+                }
+            }
+        }
+        if scoped != "" { scoped = scoped + "," }
+        scoped = scoped + build_i64_text(builtin.bitcast[i64](mask))
+    }
+    return byte_slice(signature, 0, signature.len() - 1) +
+        ",\"return\":" + build_quote(hir.pool.canonical_type_key(f.ret_type)) +
+        ",\"effect_flags\":" + build_i64_text(builtin.bitcast[i64](f.effect_flags)) +
+        ",\"effects_of_mask\":" + build_i64_text(builtin.bitcast[i64](f.effects_of_param_mask)) +
+        ",\"scoped_mut_cb_mask\":[" + scoped + "]}"
 }
 
 fn published_callable(f: HirFunc) -> bool {
@@ -187,32 +212,9 @@ pub fn hir_publish_callables(hir: TypedHir, pkg: String, target: HirTargetLayout
     defer caps.drop()
     for idx in sorted {
         let f = hir.funcs.index_get(idx)
-        let (decl, signature) = published_signature(hir, f)
-        let mut scoped = ""
-        for i in 0..hir_i64(f.param_len) {
-            let p = hir.params.index_get(hir_i64(f.param_start) + i)
-            let row = hir.pool.type_row(p.type_id)
-            let mut mask: u64 = 0
-            if row.kind == HIR_TY_FNPTR {
-                for j in 0..hir_i64(row.extra_len) {
-                    let arg_ty = hir.pool.type_row(hir.pool.extra_at(row.extra_start + hir_u32(j)))
-                    if arg_ty.kind == HIR_TY_REF && arg_ty.tag_bits == HIR_REF_SCOPED_MUT {
-                        if j >= 64 { return Err("callback mask exceeds header limit") }
-                        mask = mask | (1 << builtin.bitcast[u64](j))
-                    }
-                }
-            }
-            if scoped != "" { scoped = scoped + "," }
-            scoped = scoped + build_i64_text(builtin.bitcast[i64](mask))
-        }
-        let record = byte_slice(signature, 0, signature.len() - 1) +
-            ",\"return\":" + build_quote(hir.pool.canonical_type_key(f.ret_type)) +
-            ",\"effect_flags\":" + build_i64_text(builtin.bitcast[i64](f.effect_flags)) +
-            ",\"effects_of_mask\":" + build_i64_text(builtin.bitcast[i64](f.effects_of_param_mask)) +
-            ",\"scoped_mut_cb_mask\":[" + scoped + "]}"
-
+        let (decl, record) = published_signature(hir, f)
         let name = published_name(hir, f)
-        let id = published_identity(pkg, name, signature)?
+        let id = published_identity(pkg, name, record)?
         decls = decls + decl
         if f.is_method { methods = methods + (if methods == "" { "" } else { "," }) + record }
         else { funcs = funcs + (if funcs == "" { "" } else { "," }) + record }
@@ -279,7 +281,11 @@ pub fn hir_publish_callables(hir: TypedHir, pkg: String, target: HirTargetLayout
 // Only copied attributes survive the decoder. Recompute each key from the
 // declaration the consumer actually resolved, including receiver mutability.
 pub fn hir_import_callables(hir: TypedHir, summary: String, target: HirTargetLayout) -> Result[void, String] {
-    let pkg = hir.module.pkg_name
+    // Local origins qualify link symbols, while the fact wire uses the declared package.
+    let pkg = build_json_text(summary, "package")
+    let origin = build_json_text(summary, "local_origin")
+    let resolved = if origin == "" { pkg } else { "ki_" + origin + "." + pkg }
+    if resolved != hir.module.pkg_name { return Err(FACT_WIRE_ID_ERROR) }
     let decoded = bmeta_decode_fact_section(summary, pkg, true)?
     let Some(move facts) = move decoded else {
         return Err(FACT_WIRE_ID_ERROR)
