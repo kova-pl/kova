@@ -34,6 +34,255 @@ def run(args, cwd=ROOT, expected=0):
     return output
 
 
+def _add_tpc_yield(source):
+    lines = source.splitlines(keepends=True)
+    last_import = max(i for i, line in enumerate(lines) if line.startswith("import "))
+    lines.insert(last_import + 1, 'extern "C" fn keel_coro_yield() -> void\n')
+    return "".join(lines)
+
+
+def specialize_tpc_scope(source, case):
+    def change(old, new):
+        nonlocal source
+        if old not in source:
+            raise ValueError(f"missing TPC scope binding for {old}")
+        source = source.replace(old, new)
+
+    if case == 1:
+        change("import std.task.{TaskMgr, TaskScope, LimitMgr}",
+               "import std.task.{ShardGroup, ShardConfig}")
+        change(
+            "// TaskMgr is one manager word on this ABI. Snapshot word 3 is parked_depth.\n"
+            "fn parked(mgr: TaskMgr) -> i64 {\n"
+            "    let mut owner = mgr\n"
+            "    let mut raw: [7]i64 = [0; 7]\n"
+            "    unsafe {\n"
+            "        let word = *ptr.from_addr[*const i64](builtin.addr(builtin.stack_addr(owner)))\n"
+            "        keel_vthread_pressure_snapshot(word, builtin.addr(builtin.stack_addr(raw)))\n"
+            "    }\n"
+            "    return raw[3]\n"
+            "}",
+            "// Snapshot word 3 is parked_depth for the shard-local manager.\n"
+            "fn parked(manager: i64) -> i64 {\n"
+            "    let mut raw: [7]i64 = [0; 7]\n"
+            "    unsafe {\n"
+            "        keel_vthread_pressure_snapshot(manager, builtin.addr(builtin.stack_addr(raw)))\n"
+            "    }\n"
+            "    return raw[3]\n"
+            "}",
+        )
+        change("    let mgr = TaskMgr.local(1)\n    defer mgr.destroy()\n",
+               "    let manager = ShardGroup.local_manager_handle()\n"
+               "    assert(manager != 0)\n")
+        change(
+            "    let children = TaskScope.new(mgr, Deadline.none())\n"
+            "    let stop = children.handle()\n"
+            "    let owner = LimitMgr.from_scope(move children, 1)\n",
+            "    let Some(owner) = ShardGroup.local_scope_with(1, Deadline.none()) else { assert(false); return }\n",
+        )
+        source = source.replace("parked(mgr)", "parked(manager)")
+        change("    let _ = mgr.pump(1)\n", "")
+        change("for i in 0..1000000 { if parked(manager) != 0 { break } }",
+               "for i in 0..1000000 { if parked(manager) != 0 { break }\n"
+               "        unsafe { keel_coro_yield() } }")
+        change("stop.cancel()", "owner.cancel()")
+        change(
+            "    // Destruction drives local cancellation while the frame is still live.\n"
+            "    owner.destroy()\n"
+            "    assert(mgr.join(Deadline.none()))\n"
+            "    assert_eq(parked(manager), 0)\n"
+            "    assert_eq(mgr.active(), 0)\n",
+            "    // Scope cancellation and drainage complete on the shard carrier.\n"
+            "    let _ = owner.join()\n"
+            "    assert_eq(parked(manager), 0)\n"
+            "    let active = owner.active()\n"
+            "    assert_eq(active, 0)\n"
+            "    owner.destroy()\n"
+            "    assert_eq(parked(manager), 0)\n",
+        )
+        change("fmt_i64(mgr.active())", "fmt_i64(active)")
+        change(
+            "fn main() {\n    replay(true)\n    replay(false)\n}",
+            "fn main() {\n"
+            "    let Some(group) = ShardGroup.start(ShardConfig { shards: 2, capacity: 8, strict_affinity: false }) else {\n"
+            "        assert(false); return\n"
+            "    }\n"
+            "    assert(group.submit_to(0, move || {\n"
+            "        replay(true)\n"
+            "        replay(false)\n"
+            "    }).is_ok())\n"
+            "    group.shutdown()\n"
+            "    assert(group.join())\n"
+            "}",
+        )
+        return _add_tpc_yield(source)
+
+    if case == 2:
+        change("import std.task.{TaskMgr, TaskScope, LimitMgr, TaskManager, is_canceled}",
+               "import std.task.{ShardGroup, ShardConfig, ShardScope, is_canceled}")
+        change(
+            "// The owner stays at a stable address until both managers have joined.\n"
+            "fn leases(address: usize) -> i64 {\n"
+            "    return unsafe { (*ptr.from_addr[*const LimitMgr](address)).active_count() }\n"
+            "}",
+            "// The owner stays at a stable address until both scopes have joined.\n"
+            "fn leases(address: usize) -> i64 {\n"
+            "    return unsafe { (*ptr.from_addr[*const ShardScope](address)).active() }\n"
+            "}",
+        )
+        change(
+            "    let host = TaskMgr.local(1)\n"
+            "    defer host.destroy()\n"
+            "    let mgr = TaskMgr.local(2)\n"
+            "    defer mgr.destroy()\n"
+            "    let mut lim = LimitMgr.from_scope(move TaskScope.new(mgr, Deadline.none()), 2)\n",
+            "    let Some(mut parents) = ShardGroup.local_scope_with(1, Deadline.none()) else { assert(false); return }\n"
+            "    let parents_address = unsafe { builtin.addr(builtin.stack_addr(parents)) }\n"
+            "    let Some(mut lim) = ShardGroup.local_scope_with(2, Deadline.none()) else { assert(false); return }\n",
+        )
+        change("    let parents = TaskScope.new(host, Deadline.none())\n"
+               "    let stop = parents.handle()\n", "")
+        change("(*ptr.from_addr[*const LimitMgr](address)).try_spawn_permit[i64]()",
+               "(*ptr.from_addr[*const ShardScope](address)).try_spawn_permit[i64]()")
+        change("if early { stop.cancel() }",
+               "if early { unsafe { (*ptr.from_addr[*const ShardScope](parents_address)).cancel() } }")
+        change("if !early { stop.cancel() }",
+               "if !early { unsafe { (*ptr.from_addr[*const ShardScope](parents_address)).cancel() } }")
+        change(
+            "        assert(host.join(Deadline.none()))\n"
+            "        assert_eq(host.completed(), 1)\n",
+            "        let _ = parents.join()\n"
+            "        assert_eq(parents.active(), 0)\n"
+            "        assert_eq(parents.admitted(), 1)\n"
+            "        parents.destroy()\n",
+        )
+        change("let _ = mgr.pump(1)", "unsafe { keel_coro_yield() }")
+        change(
+            "    assert(mgr.join(Deadline.none()))\n"
+            "    assert_eq(lim.active_count(), 0)\n"
+            "    assert_eq(mgr.completed(), if early { 0 } else { 1 })\n"
+            "    assert_eq(lim.admitted_count(), mgr.completed())\n"
+            "    let order = if early { \"pre\" } else { \"post\" }\n"
+            "    println(order + \" parent_cancel=1 drop_leases=2 remaining=1 admitted=\" + fmt_i64(lim.admitted_count())\n"
+            "        + \" completed=\" + fmt_i64(mgr.completed()) + \" active=\" + fmt_i64(lim.active_count()))\n"
+            "}\n",
+            "    assert(lim.join().is_ok())\n"
+            "    assert_eq(lim.active(), 0)\n"
+            "    assert_eq(lim.admitted(), if early { 0 } else { 1 })\n"
+            "    assert_eq(lim.rejected(), 0)\n"
+            "    let order = if early { \"pre\" } else { \"post\" }\n"
+            "    println(order + \" parent_cancel=1 drop_leases=2 remaining=1 admitted=\" + fmt_i64(lim.admitted())\n"
+            "        + \" completed=\" + fmt_i64(lim.admitted()) + \" active=\" + fmt_i64(lim.active()))\n"
+            "    lim.destroy()\n"
+            "}\n",
+        )
+        source = source.replace("lim.active_count()", "lim.active()")
+        change(
+            "fn main() {\n    replay(true)\n    replay(false)\n}",
+            "fn main() {\n"
+            "    let Some(group) = ShardGroup.start(ShardConfig { shards: 2, capacity: 8, strict_affinity: false }) else {\n"
+            "        assert(false); return\n"
+            "    }\n"
+            "    assert(group.submit_to(0, move || {\n"
+            "        replay(true)\n"
+            "        replay(false)\n"
+            "    }).is_ok())\n"
+            "    group.shutdown()\n"
+            "    assert(group.join())\n"
+            "}",
+        )
+        return _add_tpc_yield(source)
+
+    if case == 4:
+        change("import std.task.{TaskMgr, TaskScope, is_canceled}",
+               "import std.task.{ShardGroup, ShardConfig, ShardScope, is_canceled}")
+        main_at = source.index("fn main() {")
+        source = source[:main_at] + """fn scenario(scope_ready: Channel[usize], started: ByteBoundedChannel[i64],
+            ready: ByteBoundedChannel[i64], release: Channel[i64],
+            events: ByteBoundedChannel[i64]) {
+    let Some(mut children) = ShardGroup.local_scope_with(1, Deadline.none()) else { assert(false); return }
+    let Some(mut jobs) = ShardGroup.local_scope_with(2, Deadline.none()) else { assert(false); return }
+    let children_address = unsafe { builtin.addr(builtin.stack_addr(children)) }
+    let jobs_address = unsafe { builtin.addr(builtin.stack_addr(jobs)) }
+    assert(scope_ready.send(children_address).is_ok())
+    assert(scope_ready.send(jobs_address).is_ok())
+    let tree = Cascade { leaf: Leaf { started: started, events: events } }
+    // Saturate the shard-local manager and both remaining admission slots.
+    // Neither normal job can finish until the observer opens the gate.
+    assert(children.spawn(move || {
+        defer tree.drop()
+        assert(ready.try_send(ByteSize.b(1), 1).is_ok())
+        while !is_canceled() {}
+    }).is_ok())
+    while children.active() != 0 {
+        unsafe { keel_coro_yield() }
+    }
+    let _ = children.join()
+    assert_eq(children.active(), 0)
+    assert_eq(jobs.active(), 2)
+    assert_eq(jobs.rejected(), 1)
+    let parent = events.try_recv() catch { -1 }
+    let leaf = events.try_recv() catch { -1 }
+    assert_eq(parent, 1)
+    assert_eq(leaf, 2)
+    assert(events.try_recv().is_err())
+    assert(release.send(1).is_ok())
+    assert(release.send(1).is_ok())
+    assert(jobs.join().is_ok())
+    assert_eq(children.active(), 0)
+    assert_eq(jobs.active(), 0)
+    assert_eq(children.admitted(), 1)
+    assert_eq(jobs.admitted(), 2)
+    assert(started.try_recv().is_ok())
+    assert(started.try_recv().is_ok())
+    println("saturated=3 rejected=1 drops=" + fmt_i64(parent) + ","
+        + fmt_i64(leaf) + " held=2 active=" + fmt_i64(children.active() + jobs.active()))
+    children.destroy()
+    jobs.destroy()
+}
+
+fn main() {
+    let Some(group) = ShardGroup.start(ShardConfig { shards: 2, capacity: 8, strict_affinity: false }) else {
+        assert(false); return
+    }
+    let started = ByteBoundedChannel[i64].create(2)
+    defer started.destroy()
+    let ready = ByteBoundedChannel[i64].create(1)
+    defer ready.destroy()
+    let release = Channel[i64].new(2)
+    defer release.destroy()
+    let events = ByteBoundedChannel[i64].create(4)
+    defer events.destroy()
+    let scope_ready = Channel[usize].new(1)
+    defer scope_ready.destroy()
+    assert(group.submit_to(0, move || {
+        scenario(scope_ready, started, ready, release, events)
+    }).is_ok())
+    let children_address = scope_ready.recv() catch { 0 }
+    let jobs_address = scope_ready.recv() catch { 0 }
+    assert(children_address != 0 && jobs_address != 0)
+    while ready.try_recv().is_err() {}
+    let children = unsafe { ptr.from_addr[*const ShardScope](children_address) }
+    let jobs = unsafe { ptr.from_addr[*const ShardScope](jobs_address) }
+    for i in 0..2 {
+        assert(unsafe { (*jobs).spawn(move || {
+            assert(started.try_send(ByteSize.b(1), 1).is_ok())
+            assert_eq(release.recv() catch { -1 }, 1)
+        }) }.is_ok())
+    }
+    assert_eq(unsafe { (*children).active() + (*jobs).active() }, 3)
+    assert(unsafe { (*jobs).spawn(|| {}) }.is_err())
+    assert_eq(unsafe { (*jobs).rejected() }, 1)
+    unsafe { (*children).cancel() }
+    group.shutdown()
+    assert(group.join())
+}
+"""
+        return _add_tpc_yield(source)
+
+    raise ValueError(f"unsupported TPC scope case F{case}")
+
+
 def specialize(source, case, backend):
     def change(old, new):
         nonlocal source
@@ -48,6 +297,8 @@ def specialize(source, case, backend):
             return source
         change("TaskMgr.local(", "TaskMgr.isolated(1, ")
     elif backend == "TPC":
+        if case in (1, 2, 4):
+            return specialize_tpc_scope(source, case)
         change("import std.task.{TaskMgr}", "import std.task.{ShardGroup, ShardConfig}")
         change("let tasks = TaskMgr.local(2)\n    defer tasks.destroy()",
                "let Some(tasks) = ShardGroup.start(ShardConfig { shards: 2, capacity: 8, "
@@ -96,10 +347,6 @@ def matrix():
                 for opt in ("-O0", "-O2"):
                     row = dict(case=f"F{case}", backend=backend, opt=opt)
                     rows.append(row)
-                    if backend == "TPC" and case in (1, 2, 4):
-                        row.update(status="skip", classification="unsupported",
-                                   reason="ShardGroup exposes no owned bounded TaskMgr for scope cancellation")
-                        continue
                     stem = Path(tmp) / f"f{case}_{backend}_{opt[1:]}"
                     src = stem.with_suffix(".kova")
                     src.write_text(specialize(path.read_text(), case, backend))
