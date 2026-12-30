@@ -2,12 +2,12 @@
 package stage1.verify.proof_session
 
 import stage1.verify_cache.{read_proved, publish_proved}
-import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_STMT_WHILE, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
+import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
 import stage1.kova_hir_pool.{hir_i64, hir_u32, HIR_NONE}
 import stage1.kova_syntax_arena.{AstSpan, SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import stage1.verify.termination.{extract_decreases_for_span}
+import stage1.verify.termination.{HIR_CONTRACT_DECREASES, HIR_CONTRACT_LOOP_DECREASES}
 import stage1.verify.semantic_hir.{proof_expression}
 import stage1.verify.hir_to_smt.{FnVerifyBundle, VerifyVcGoal, FnParamSpec, UsedAxiomRecord,
     DebugGuardRecord, TrustedPremiseRecord, BuiltinAssumeRecord, hir_build_fn_vcs_with_rlimit,
@@ -63,23 +63,24 @@ pub fn proof_frame(hir: TypedHir, f: HirFunc) -> String {
     return blake3_hex(out.finish())
 }
 
-pub fn proof_annotations(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract],
-                         loop_owners: DomainMap[i64, u32], source: String) -> (String, String) {
+pub fn proof_annotations(f: HirFunc, contracts: DomainVec[HirContract],
+                         loop_owners: DomainMap[i64, u32]) -> (String, String) {
     let mut contract = ""
     let mut measure = ""
     for c in contracts {
-        if c.owner_id == f.def_id || c.kind == HIR_CONTRACT_INVARIANT ||
-            (loop_owners.get(hir_i64(c.owner_id)) ?? HIR_NONE) == f.def_id {
+        if c.kind == HIR_CONTRACT_DECREASES || c.kind == HIR_CONTRACT_LOOP_DECREASES {
+            // Typed measures are owned by the function, in lexicographic order.
+            if c.owner_id == f.def_id {
+                measure = measure + f"{c.kind}:" + semantic_field(proof_expression(c.source_text))
+            }
+            continue
+        }
+        let owner = if c.kind == HIR_CONTRACT_LOOP_INVARIANT {
+            loop_owners.get(hir_i64(c.owner_id)) ?? HIR_NONE
+        } else { c.owner_id }
+        if owner == f.def_id || c.kind == HIR_CONTRACT_INVARIANT {
             contract = contract + f"{c.kind}:" + semantic_field(proof_expression(c.source_text))
         }
-    }
-    let dec = extract_decreases_for_span(source, builtin.to[i64](f.span.line), builtin.to[i64](f.span.col))
-    measure = measure + semantic_field(proof_expression(dec.expr_text)) + semantic_field(dec.error)
-    for s in hir.stmts {
-        if s.kind != HIR_STMT_WHILE || s.span.file_id != f.span.file_id ||
-            s.span.tok_start < f.span.tok_start || s.span.tok_end > f.span.tok_end { continue }
-        let loop_dec = extract_decreases_for_span(source, builtin.to[i64](s.span.line), builtin.to[i64](s.span.col))
-        measure = measure + semantic_field(proof_expression(loop_dec.expr_text)) + semantic_field(loop_dec.error)
     }
     return (blake3_hex(contract), blake3_hex(measure))
 }
@@ -267,11 +268,11 @@ pub fn verify_function(session: ProofSession, key: FunctionKey, hir: TypedHir, f
     return FunctionProof.new(key, hir_build_fn_vcs_with_rlimit(hir, contracts, f.def_id, file, session.unroll, session.rlimit), false)
 }
 
-fn solve_vc(session: ProofSession, context: FunctionKey, goal: VerifyVcGoal,
+fn solve_vc(session: ProofSession, vc_context: FunctionKey, goal: VerifyVcGoal,
                  definitions: String, shrink: bool, restored: bool, reusable: bool) -> (Z3RunResult, bool) {
     let premise = goal.kind == "premise_consistency"
     let expected = if premise { "sat" } else { "unsat" }
-    let logical = SiteKey { function_key: context, operation_id: blake3_hex(goal.semantic_smt),
+    let logical = SiteKey { function_key: vc_context, operation_id: blake3_hex(goal.semantic_smt),
         operation_kind: goal.kind, fact_kind: None, operand_identity: "", type_identity: "",
         bit_width: 0, signedness: false, control_flow_context: goal.proof_mode }
     let empty = Vec[String].new()
@@ -371,13 +372,13 @@ fn evidence_site(hir: TypedHir, f: HirFunc, key: FunctionKey, goal: VerifyVcGoal
 
 // Consume the next obligation exactly once, in bundle order. The cache can
 // share a logical UNSAT result, but evidence always binds to this typed site.
-pub fn verify_vc(session: ProofSession, context: FunctionKey, mut proof: FunctionProof,
+pub fn verify_vc(session: ProofSession, vc_context: FunctionKey, mut proof: FunctionProof,
                  hir: TypedHir, f: HirFunc, definitions: String, shrink: bool) -> (Z3RunResult, ProofOutcomeV1, bool) {
     let goal = proof.bundle.goals.index_get(proof.outcomes.len())
     let mode_a = !proof.bundle.uses_builtin_assume && proof.bundle.trusted_premises.len() == 0
     let kind = if goal.proof_mode == "exact" { ProofKind.Exact }
         else if goal.proof_mode == "inductive" { ProofKind.Inductive } else { ProofKind.Bounded }
-    let (result, hit) = solve_vc(session, context, goal, definitions, shrink, proof.restored,
+    let (result, hit) = solve_vc(session, vc_context, goal, definitions, shrink, proof.restored,
         mode_a && kind != ProofKind.Bounded && proof.bundle.unsupported_reason == "")
     let premise = goal.kind == "premise_consistency"
     let verdict = if result.status == VERIFY_STATUS_PROVED {
