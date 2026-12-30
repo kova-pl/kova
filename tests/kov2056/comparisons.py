@@ -76,7 +76,7 @@ fn bad(a: Bare, b: Bare) -> bool { return a == b }""", "PartialEq"
 def main(exe, mode):
     with tempfile.TemporaryDirectory(prefix="kov2056-") as tmp:
         root = Path(tmp)
-        (root / "mod.kova").write_text('Mod { name: "compare" }\n', encoding="utf8")
+        (root / "mod.kova").write_text('Mod { name: "compare", allow_experimental: ["std.testing"] }\n', encoding="utf8")
         src = root / "main.kova"
 
         def invoke(command, *args, error=None):
