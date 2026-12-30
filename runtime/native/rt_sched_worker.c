@@ -1,6 +1,400 @@
+#include "rt_sched_mail.h"
 #include "rt_sched_sysmon.h"
 
+extern bool kova_obs_active(void);
+
 static KEEL_THREAD_LOCAL ws_worker_t* current_worker;
+static _Atomic bool g_sl_stall_warn_enabled;
+
+bool kova_sl_poll_needs_clock(void) {
+    return kova_obs_active() || atomic_load_explicit(&g_sl_stall_warn_enabled, memory_order_relaxed);
+}
+
+void kova_sl_set_stall_warn(bool enabled) {
+    atomic_store_explicit(&g_sl_stall_warn_enabled, enabled, memory_order_release);
+}
+
+/* ============================================================
+ * VT-Perf Lane C1: Owner-local 256-slot hashed timer wheel
+ * (1 ms resolution, 256 ms horizon, radix-heap overflow,
+ *  lock-free MPSC remote inbox, wait-free atomic cancel).
+ * ============================================================ */
+
+static inline uint64_t tw_min_u64(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
+static inline unsigned tw_ctz64(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctzll(v);
+#else
+    unsigned n = 0;
+    while ((v & 1ULL) == 0ULL) {
+        v >>= 1;
+        ++n;
+    }
+    return n;
+#endif
+}
+
+static inline void tw_atomic_store_min(_Atomic uint64_t* slot, uint64_t val) {
+    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    while (val < cur) {
+        if (atomic_compare_exchange_weak_explicit(slot, &cur, val,
+                                                  memory_order_release, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+static inline uint64_t tw_overflow_next(kova_timer_wheel_t* tw) {
+    if (!tw->overflow_count) return UINT64_MAX;
+    uint64_t next = kova_timer_next(&tw->overflow);
+    return next ? next : UINT64_MAX;
+}
+
+static void tw_slot_push(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry) {
+    kova_tw_slot_t* s = &tw->slots[slot_idx];
+    entry->slot = (uint16_t)slot_idx;
+    entry->prev = s->tail;
+    entry->next = NULL;
+    entry->in_wheel = 1u;
+    entry->in_overflow = 0u;
+    if (s->tail) s->tail->next = entry;
+    else s->head = entry;
+    s->tail = entry;
+    tw->occupied[slot_idx >> 6] |= (1ULL << (slot_idx & 63u));
+    ++tw->count;
+    if (entry->deadline_ns < tw->wheel_min_ns) tw->wheel_min_ns = entry->deadline_ns;
+}
+
+static void tw_slot_unlink(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry) {
+    kova_tw_slot_t* s = &tw->slots[slot_idx];
+    if (entry->prev) entry->prev->next = entry->next;
+    else s->head = entry->next;
+    if (entry->next) entry->next->prev = entry->prev;
+    else s->tail = entry->prev;
+    entry->prev = entry->next = NULL;
+    entry->in_wheel = 0u;
+    if (!s->head) tw->occupied[slot_idx >> 6] &= ~(1ULL << (slot_idx & 63u));
+    --tw->count;
+}
+
+static uint64_t tw_recompute_wheel_min(const kova_timer_wheel_t* tw) {
+    if (!tw->count) return UINT64_MAX;
+    uint64_t best = UINT64_MAX;
+    for (unsigned w = 0; w < 4u; ++w) {
+        uint64_t bits = tw->occupied[w];
+        while (bits) {
+            unsigned bit = tw_ctz64(bits);
+            bits &= bits - 1ULL;
+            unsigned slot_idx = (w << 6) | bit;
+            for (const kova_tw_entry_t* e = tw->slots[slot_idx].head; e; e = e->next) {
+                if (e->deadline_ns < best) best = e->deadline_ns;
+            }
+        }
+    }
+    return best;
+}
+
+static void tw_insert_owner_inner(kova_timer_wheel_t* tw, kova_tw_entry_t* entry,
+                                  uint64_t deadline_ns, uint64_t now_ns) {
+    entry->deadline_ns = deadline_ns;
+    entry->next = entry->prev = NULL;
+    entry->in_wheel = 0u;
+    entry->in_overflow = 0u;
+    uint64_t delta = deadline_ns > now_ns ? (deadline_ns - now_ns) : 0ULL;
+    if (delta <= KOVA_TW_HORIZON_NS) {
+        uint64_t target_tick = (delta == 0ULL ? now_ns : deadline_ns) / KOVA_TW_TICK_NS;
+        unsigned slot_idx = (unsigned)(target_tick & (KOVA_TW_SLOTS - 1u));
+        tw_slot_push(tw, slot_idx, entry);
+    } else {
+        entry->in_overflow = 1u;
+        kova_timer_insert(&tw->overflow, &entry->overflow_node, deadline_ns);
+        ++tw->overflow_count;
+        ++tw->overflow_inserts;
+    }
+    tw_atomic_store_min(&tw->next_deadline_ns, deadline_ns);
+}
+
+bool kova_timer_wheel_init(kova_timer_wheel_t* tw, uint64_t now_ns) {
+    if (!tw) return false;
+    *tw = (kova_timer_wheel_t){0};
+    tw->current_tick = now_ns / KOVA_TW_TICK_NS;
+    tw->wheel_min_ns = UINT64_MAX;
+    tw->overflow.anchor = now_ns;
+    atomic_init(&tw->remote_head, NULL);
+    atomic_init(&tw->remote_min_ns, UINT64_MAX);
+    atomic_init(&tw->next_deadline_ns, UINT64_MAX);
+    tw->initialized = true;
+    return true;
+}
+
+void kova_timer_wheel_insert_owner(kova_timer_wheel_t* tw, kova_tw_entry_t* entry,
+                                   uint64_t deadline_ns, uint64_t now_ns) {
+    if (!tw || !entry) return;
+    atomic_init(&entry->remote_next, NULL);
+    atomic_store_explicit(&entry->state, KOVA_TW_STATE_ARMED, memory_order_release);
+    ++tw->owner_inserts;
+    tw_insert_owner_inner(tw, entry, deadline_ns, now_ns);
+}
+
+void kova_timer_wheel_insert_remote(kova_timer_wheel_t* tw, kova_tw_entry_t* entry,
+                                    uint64_t deadline_ns) {
+    if (!tw || !entry) return;
+    entry->deadline_ns = deadline_ns;
+    entry->next = entry->prev = NULL;
+    entry->in_wheel = 0u;
+    entry->in_overflow = 0u;
+    atomic_store_explicit(&entry->state, KOVA_TW_STATE_ARMED, memory_order_release);
+    kova_tw_entry_t* head = atomic_load_explicit(&tw->remote_head, memory_order_relaxed);
+    do {
+        atomic_store_explicit(&entry->remote_next, head, memory_order_relaxed);
+    } while (!atomic_compare_exchange_weak_explicit(&tw->remote_head, &head, entry,
+                                                    memory_order_release, memory_order_relaxed));
+    tw_atomic_store_min(&tw->remote_min_ns, deadline_ns);
+    tw_atomic_store_min(&tw->next_deadline_ns, deadline_ns);
+}
+
+bool kova_timer_wheel_cancel(kova_tw_entry_t* entry) {
+    if (!entry) return false;
+    return atomic_exchange_explicit(&entry->state, KOVA_TW_STATE_CANCELED,
+                                    memory_order_acq_rel) == KOVA_TW_STATE_ARMED;
+}
+
+static void tw_drain_remote_into_wheel(kova_timer_wheel_t* tw, uint64_t now_ns,
+                                       kova_tw_entry_t** reclaim_head) {
+    if (!atomic_load_explicit(&tw->remote_head, memory_order_acquire)) return;
+    atomic_store_explicit(&tw->remote_min_ns, UINT64_MAX, memory_order_seq_cst);
+    kova_tw_entry_t* batch = atomic_exchange_explicit(&tw->remote_head, NULL, memory_order_acq_rel);
+    while (batch) {
+        kova_tw_entry_t* next = atomic_load_explicit(&batch->remote_next, memory_order_relaxed);
+        atomic_store_explicit(&batch->remote_next, NULL, memory_order_relaxed);
+        ++tw->remote_inserts;
+        if (atomic_load_explicit(&batch->state, memory_order_acquire) != KOVA_TW_STATE_ARMED) {
+            batch->next = *reclaim_head;
+            *reclaim_head = batch;
+            ++tw->canceled_reclaimed;
+        } else {
+            tw_insert_owner_inner(tw, batch, batch->deadline_ns, now_ns);
+        }
+        batch = next;
+    }
+}
+
+static void tw_collect_slot(kova_timer_wheel_t* tw, unsigned slot_idx, uint64_t now_ns,
+                            kova_tw_entry_t** due_head, kova_tw_entry_t** reclaim_head,
+                            bool* wheel_dirty) {
+    kova_tw_entry_t* cur = tw->slots[slot_idx].head;
+    while (cur) {
+        kova_tw_entry_t* next = cur->next;
+        uint32_t st = atomic_load_explicit(&cur->state, memory_order_acquire);
+        if (st != KOVA_TW_STATE_ARMED) {
+            tw_slot_unlink(tw, slot_idx, cur);
+            cur->next = *reclaim_head;
+            *reclaim_head = cur;
+            ++tw->canceled_reclaimed;
+            *wheel_dirty = true;
+        } else if (cur->deadline_ns <= now_ns) {
+            tw_slot_unlink(tw, slot_idx, cur);
+            cur->next = *due_head;
+            *due_head = cur;
+            *wheel_dirty = true;
+        }
+        cur = next;
+    }
+}
+
+size_t kova_timer_wheel_tick(kova_timer_wheel_t* tw, uint64_t now_ns) {
+    if (!tw || !tw->initialized) return 0;
+    kova_tw_entry_t* due_head = NULL;
+    kova_tw_entry_t* reclaim_head = NULL;
+    bool wheel_dirty = false;
+
+    tw_drain_remote_into_wheel(tw, now_ns, &reclaim_head);
+
+    uint64_t now_tick = now_ns / KOVA_TW_TICK_NS;
+    if (tw->count) {
+        if (now_tick > tw->current_tick) {
+            uint64_t diff = now_tick - tw->current_tick;
+            if (diff >= KOVA_TW_SLOTS) {
+                for (unsigned w = 0; w < 4u; ++w) {
+                    uint64_t bits = tw->occupied[w];
+                    while (bits) {
+                        unsigned bit = tw_ctz64(bits);
+                        bits &= bits - 1ULL;
+                        tw_collect_slot(tw, (w << 6) | bit, now_ns, &due_head, &reclaim_head,
+                                        &wheel_dirty);
+                    }
+                }
+            } else {
+                for (uint64_t step = 0; step <= diff; ++step) {
+                    unsigned s = (unsigned)((tw->current_tick + step) & (KOVA_TW_SLOTS - 1u));
+                    if (tw->occupied[s >> 6] & (1ULL << (s & 63u))) {
+                        tw_collect_slot(tw, s, now_ns, &due_head, &reclaim_head, &wheel_dirty);
+                    }
+                }
+            }
+            tw->current_tick = now_tick;
+        } else {
+            unsigned s = (unsigned)(now_tick & (KOVA_TW_SLOTS - 1u));
+            if (tw->occupied[s >> 6] & (1ULL << (s & 63u))) {
+                tw_collect_slot(tw, s, now_ns, &due_head, &reclaim_head, &wheel_dirty);
+            }
+        }
+    } else if (now_tick > tw->current_tick) {
+        tw->current_tick = now_tick;
+    }
+
+    while (tw->overflow_count) {
+        keel_timer_node_t* node = kova_timer_pop(&tw->overflow, now_ns);
+        if (!node) break;
+        kova_tw_entry_t* e = (kova_tw_entry_t*)node;
+        e->in_overflow = 0u;
+        --tw->overflow_count;
+        if (atomic_load_explicit(&e->state, memory_order_acquire) != KOVA_TW_STATE_ARMED) {
+            e->next = reclaim_head;
+            reclaim_head = e;
+            ++tw->canceled_reclaimed;
+        } else {
+            e->next = due_head;
+            due_head = e;
+        }
+    }
+
+    if (wheel_dirty) tw->wheel_min_ns = tw_recompute_wheel_min(tw);
+    uint64_t local_min = tw_min_u64(tw->wheel_min_ns, tw_overflow_next(tw));
+    atomic_store_explicit(&tw->next_deadline_ns, local_min, memory_order_release);
+
+    size_t fired = 0;
+    while (due_head) {
+        kova_tw_entry_t* e = due_head;
+        due_head = e->next;
+        e->next = NULL;
+        uint32_t expected = KOVA_TW_STATE_ARMED;
+        if (atomic_compare_exchange_strong_explicit(&e->state, &expected, KOVA_TW_STATE_FIRED,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            ++fired;
+            ++tw->fired_count;
+            if (e->on_fire) e->on_fire(e, e->arg);
+        } else {
+            ++tw->canceled_reclaimed;
+        }
+        if (e->on_reclaim) e->on_reclaim(e, e->arg);
+    }
+    while (reclaim_head) {
+        kova_tw_entry_t* e = reclaim_head;
+        reclaim_head = e->next;
+        e->next = NULL;
+        if (e->on_reclaim) e->on_reclaim(e, e->arg);
+    }
+    return fired;
+}
+
+size_t kova_timer_wheel_drain(kova_timer_wheel_t* tw) {
+    if (!tw || !tw->initialized) return 0;
+    kova_tw_entry_t* reclaim_head = NULL;
+    size_t drained = 0;
+
+    atomic_store_explicit(&tw->remote_min_ns, UINT64_MAX, memory_order_seq_cst);
+    kova_tw_entry_t* batch = atomic_exchange_explicit(&tw->remote_head, NULL, memory_order_acq_rel);
+    while (batch) {
+        kova_tw_entry_t* next = atomic_load_explicit(&batch->remote_next, memory_order_relaxed);
+        atomic_store_explicit(&batch->remote_next, NULL, memory_order_relaxed);
+        batch->in_wheel = 0u;
+        batch->in_overflow = 0u;
+        batch->next = reclaim_head;
+        reclaim_head = batch;
+        ++drained;
+        batch = next;
+    }
+
+    for (unsigned w = 0; w < 4u; ++w) {
+        uint64_t bits = tw->occupied[w];
+        while (bits) {
+            unsigned bit = tw_ctz64(bits);
+            bits &= bits - 1ULL;
+            unsigned slot_idx = (w << 6) | bit;
+            kova_tw_entry_t* cur = tw->slots[slot_idx].head;
+            while (cur) {
+                kova_tw_entry_t* next = cur->next;
+                tw_slot_unlink(tw, slot_idx, cur);
+                cur->next = reclaim_head;
+                reclaim_head = cur;
+                ++drained;
+                cur = next;
+            }
+        }
+        tw->occupied[w] = 0ULL;
+    }
+    tw->count = 0;
+    tw->wheel_min_ns = UINT64_MAX;
+
+    while (tw->overflow_count) {
+        keel_timer_node_t* node = kova_timer_pop(&tw->overflow, UINT64_MAX);
+        if (!node) break;
+        kova_tw_entry_t* e = (kova_tw_entry_t*)node;
+        e->in_overflow = 0u;
+        --tw->overflow_count;
+        e->next = reclaim_head;
+        reclaim_head = e;
+        ++drained;
+    }
+
+    atomic_store_explicit(&tw->next_deadline_ns, UINT64_MAX, memory_order_release);
+    tw->drain_reclaimed += drained;
+
+    while (reclaim_head) {
+        kova_tw_entry_t* e = reclaim_head;
+        reclaim_head = e->next;
+        e->next = NULL;
+        atomic_store_explicit(&e->state, KOVA_TW_STATE_CANCELED, memory_order_release);
+        if (e->on_reclaim) e->on_reclaim(e, e->arg);
+    }
+    return drained;
+}
+
+void kova_timer_wheel_destroy(kova_timer_wheel_t* tw) {
+    if (!tw || !tw->initialized) return;
+    (void)kova_timer_wheel_drain(tw);
+    tw->initialized = false;
+}
+
+uint64_t kova_timer_wheel_next_deadline(const kova_timer_wheel_t* tw) {
+    if (!tw || !tw->initialized) return UINT64_MAX;
+    uint64_t local = atomic_load_explicit(&tw->next_deadline_ns, memory_order_acquire);
+    uint64_t remote = atomic_load_explicit(&tw->remote_min_ns, memory_order_acquire);
+    return tw_min_u64(local, remote);
+}
+
+kova_timer_wheel_t* kova_ws_worker_timer_wheel(keel_ws_sched_t* pool, size_t index) {
+    if (!pool || index >= pool->ready.num_workers) return NULL;
+    return pool->ready.workers[index].timer_wheel;
+}
+
+void kova_ws_timer_wheel_schedule_remote(keel_ws_sched_t* pool, size_t index,
+                                         kova_tw_entry_t* entry, uint64_t deadline_ns) {
+    if (!pool || !entry || index >= pool->ready.num_workers) return;
+    ws_worker_t* target = &pool->ready.workers[index];
+    kova_timer_wheel_insert_remote(target->timer_wheel, entry, deadline_ns);
+    kova_sched_idle_publish(&pool->ready, target, true);
+}
+
+void kova_ws_get_batch_metrics(keel_ws_sched_t* pool, kova_ws_batch_metrics_t* out) {
+    if (!out) return;
+    *out = (kova_ws_batch_metrics_t){0};
+    if (!pool) return;
+    for (size_t i = 0; i < pool->ready.num_workers; ++i) {
+        ws_worker_t* w = &pool->ready.workers[i];
+        out->steal_batch_calls += atomic_load_explicit(&w->steal_batch_calls, memory_order_relaxed);
+        out->steal_batch_items += atomic_load_explicit(&w->steal_batch_items, memory_order_relaxed);
+        uint64_t sm = atomic_load_explicit(&w->steal_batch_max, memory_order_relaxed);
+        if (sm > out->steal_batch_max) out->steal_batch_max = sm;
+        out->mail_drain_calls += atomic_load_explicit(&w->mail_drain_calls, memory_order_relaxed);
+        out->mail_drain_items += atomic_load_explicit(&w->mail_drain_items, memory_order_relaxed);
+        uint64_t mm = atomic_load_explicit(&w->mail_drain_max, memory_order_relaxed);
+        if (mm > out->mail_drain_max) out->mail_drain_max = mm;
+        out->poll_epochs += atomic_load_explicit(&w->dispatch_count, memory_order_relaxed);
+    }
+}
 
 ws_worker_t* kova_sched_active_worker(void) {
     /* Compensation carriers share a logical worker, never its deque bottom. */
@@ -89,9 +483,73 @@ void kova_ws_set_next_timer(keel_ws_sched_t* pool, uint64_t deadline_ns) {
                           memory_order_release);
 }
 
-static ready_task_t* take_mail(ws_worker_t* w, unsigned lane) {
-    keel_sl_task_layout_t* task = kova_sched_mail_try_pop(w, lane);
-    return task ? sl_item(task) : NULL;
+static void record_max_u64(_Atomic uint64_t* slot, uint64_t val) {
+    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    while (val > cur) {
+        if (atomic_compare_exchange_weak_explicit(slot, &cur, val,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+static size_t deque_free_slots(const ws_worker_t* worker) {
+    uint32_t cap = (uint32_t)(worker->deque.mask + 1u);
+    uint32_t depth = kova_sched_deque_depth((uintptr_t)&worker->deque);
+    return depth < cap ? (size_t)(cap - depth) : 0u;
+}
+
+static ready_task_t* take_mail_batch(ws_worker_t* thief, ws_worker_t* src) {
+    size_t room = deque_free_slots(thief);
+    size_t limit = 1u + room;
+    if (limit > KOVA_MAIL_BATCH_MAX) limit = KOVA_MAIL_BATCH_MAX;
+    keel_sl_task_layout_t* batch[KOVA_MAIL_BATCH_MAX];
+    size_t n = kova_sched_mail_drain(src, KEEL_MAIL_STEALABLE, batch, limit);
+    if (!n) return NULL;
+    atomic_fetch_add_explicit(&thief->mail_drain_calls, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&thief->mail_drain_items, n, memory_order_relaxed);
+    record_max_u64(&thief->mail_drain_max, (uint64_t)n);
+    bool redistributed = false;
+    for (size_t i = 1; i < n; ++i) {
+        if (kova_sched_deque_push(&thief->deque, (uintptr_t)sl_item(batch[i]))) {
+            redistributed = true;
+        } else {
+            kova_sched_mail_push(thief, KEEL_MAIL_STEALABLE, batch[i]);
+            redistributed = true;
+        }
+    }
+    if (redistributed) kova_sched_idle_publish(thief->sched, thief, false);
+    return sl_item(batch[0]);
+}
+
+static ready_task_t* take_pinned_mail(ws_worker_t* worker) {
+    if (kova_ws_owner() != (uintptr_t)worker) return NULL;
+    if (worker->pinned_count) {
+        keel_sl_task_layout_t* task = worker->pinned_buf[worker->pinned_head];
+        worker->pinned_buf[worker->pinned_head] = NULL;
+        worker->pinned_head = (uint8_t)((worker->pinned_head + 1u) & (KOVA_MAIL_BATCH_MAX - 1u));
+        --worker->pinned_count;
+        return sl_item(task);
+    }
+    if (worker->sched->sysmon) {
+        keel_sl_task_layout_t* task = kova_sched_mail_try_pop(worker, KEEL_MAIL_PINNED);
+        if (!task) return NULL;
+        atomic_fetch_add_explicit(&worker->mail_drain_calls, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&worker->mail_drain_items, 1u, memory_order_relaxed);
+        record_max_u64(&worker->mail_drain_max, 1u);
+        return sl_item(task);
+    }
+    size_t n = kova_sched_mail_drain(worker, KEEL_MAIL_PINNED,
+                                     worker->pinned_buf, KOVA_MAIL_BATCH_MAX);
+    if (!n) return NULL;
+    atomic_fetch_add_explicit(&worker->mail_drain_calls, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&worker->mail_drain_items, n, memory_order_relaxed);
+    record_max_u64(&worker->mail_drain_max, (uint64_t)n);
+    keel_sl_task_layout_t* first = worker->pinned_buf[0];
+    worker->pinned_buf[0] = NULL;
+    worker->pinned_head = n > 1u ? 1u : 0u;
+    worker->pinned_count = (uint8_t)(n - 1u);
+    return sl_item(first);
 }
 
 static ready_task_t* worker_take_run_next(ws_worker_t* worker) {
@@ -110,6 +568,55 @@ static ready_task_t* take_deque(ws_worker_t* worker, bool steal, bool native) {
         return NULL;
     }
     return task;
+}
+
+/* Bounded repeated single-item Chase-Lev steals:
+ *   target = clamp(floor(avail / 2), 1, KOVA_STEAL_BATCH_MAX)
+ * bounded by thief deque free capacity + 1 (the item executed immediately). */
+static ready_task_t* steal_deque_batch(ws_worker_t* thief, ws_worker_t* victim, bool native) {
+    uint32_t avail = kova_sched_deque_depth((uintptr_t)&victim->deque);
+    ready_task_t* first = take_deque(victim, true, native);
+    if (!first) return NULL;
+    size_t target = avail > 1u ? (size_t)(avail / 2u) : 1u;
+    if (target > KOVA_STEAL_BATCH_MAX) target = KOVA_STEAL_BATCH_MAX;
+    if (thief->sched->policy && thief->sched->policy->batch_limit && avail > 1u) {
+        const keel_sched_batch_view_t view = {
+            .worker_count = (uint32_t)thief->sched->num_workers,
+            .worker = (uint32_t)victim->index,
+            .available = avail,
+            .default_limit = (uint32_t)target,
+        };
+        uint32_t lim = kova_sched_policy_batch(thief->sched, &view);
+        if (lim >= 1u && lim < target) target = lim;
+    }
+    size_t max_take = 1u + deque_free_slots(thief);
+    if (target > max_take) target = max_take;
+
+    size_t claimed = 1u;
+    bool redistributed = false;
+    while (claimed < target) {
+        if (!kova_sched_deque_depth((uintptr_t)&victim->deque)) break;
+        ready_task_t* extra = take_deque(victim, true, native);
+        if (!extra) break;
+        if (!kova_sched_deque_push(&thief->deque, (uintptr_t)extra)) {
+            if ((uintptr_t)extra & SL_TAG) {
+                kova_sched_mail_push(thief, KEEL_MAIL_STEALABLE,
+                                     (keel_sl_task_layout_t*)((uintptr_t)extra & ~SL_TAG));
+            } else {
+                kova_sched_ready_push(&thief->sched->injection, extra, false);
+            }
+            redistributed = true;
+            ++claimed;
+            break;
+        }
+        redistributed = true;
+        ++claimed;
+    }
+    if (redistributed) kova_sched_idle_publish(thief->sched, thief, false);
+    atomic_fetch_add_explicit(&thief->steal_batch_calls, 1u, memory_order_relaxed);
+    atomic_fetch_add_explicit(&thief->steal_batch_items, claimed, memory_order_relaxed);
+    record_max_u64(&thief->steal_batch_max, (uint64_t)claimed);
+    return first;
 }
 
 static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native) {
@@ -134,18 +641,18 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
         worker->run_next_streak = 0;
     }
     ready_task_t* task = NULL;
-    if ((worker->pops & 1) != 0) task = take_mail(worker, KEEL_MAIL_PINNED);
+    if ((worker->pops & 1) != 0) task = take_pinned_mail(worker);
     if (!task && (fair || (worker->pops & 15) == 0)) {
         task = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
-        if (!task) task = take_mail(worker, KEEL_MAIL_STEALABLE);
+        if (!task) task = take_mail_batch(worker, worker);
     }
     /* Periodically take the oldest item so one self-yielding continuation
      * cannot monopolize the bottom of a single-worker deque. */
     if (!task && (worker->pops & 15) == 0)
         task = take_deque(worker, true, native);
     if (!task) task = take_deque(worker, false, native);
-    if (!task) task = take_mail(worker, KEEL_MAIL_PINNED);
-    if (!task) task = take_mail(worker, KEEL_MAIL_STEALABLE);
+    if (!task) task = take_pinned_mail(worker);
+    if (!task) task = take_mail_batch(worker, worker);
     if (!task) task = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
     if (task) return task;
     /* The fair turn skipped the direct slot above; drain it before sleep. */
@@ -169,8 +676,8 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
             if (++victim == sched->num_workers) victim = 0;
         }
         ws_worker_t* target = &sched->workers[victim];
-        task = take_deque(target, true, native);
-        if (!task) task = take_mail(target, KEEL_MAIL_STEALABLE);
+        task = steal_deque_batch(worker, target, native);
+        if (!task) task = take_mail_batch(worker, target);
         if (!task) task = worker_take_run_next(target);
         if (task) {
             if ((uintptr_t)task & SL_TAG) kova_record_sl_steal();
@@ -182,6 +689,7 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
 }
 
 static void worker_count_dispatch(ws_worker_t* worker, bool stolen) {
+    ++worker->poll_epoch;
     atomic_fetch_add_explicit(&worker->dispatch_count, 1, memory_order_relaxed);
     if (stolen) atomic_fetch_add_explicit(&worker->sched->admission.steal_count, 1,
                                           memory_order_relaxed);
@@ -190,6 +698,26 @@ static void worker_count_dispatch(ws_worker_t* worker, bool stolen) {
 /* admission.gate pins the attached scheduler through timer promotion. */
 static uint64_t tick_stackless_locked(ready_sched_t* sched) {
     return sched->stackless ? sched->tick(sched->stackless, keel_monotonic_now_ns()) : 0;
+}
+
+static uint64_t tick_worker_wheel(ws_worker_t* worker) {
+    kova_timer_wheel_t* tw = worker->timer_wheel;
+    if (!tw || !tw->initialized) return UINT64_MAX;
+    uint64_t hint = kova_timer_wheel_next_deadline(tw);
+    bool has_remote = atomic_load_explicit(&tw->remote_head, memory_order_acquire) != NULL;
+    if (!has_remote && hint == UINT64_MAX) return UINT64_MAX;
+    uint64_t now = keel_monotonic_now_ns();
+    if (has_remote || hint <= now) {
+        (void)kova_timer_wheel_tick(tw, now);
+        return kova_timer_wheel_next_deadline(tw);
+    }
+    return hint;
+}
+
+static uint64_t merge_deadlines(uint64_t sl_deadline, uint64_t tw_deadline) {
+    if (tw_deadline == UINT64_MAX) return sl_deadline;
+    if (!sl_deadline) return tw_deadline;
+    return tw_deadline < sl_deadline ? tw_deadline : sl_deadline;
 }
 
 static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
@@ -202,6 +730,7 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
                                                         memory_order_acquire);
             if (next_timer != UINT64_MAX) timer_due = next_timer <= keel_monotonic_now_ns();
         }
+        (void)tick_worker_wheel(worker);
         if (!timer_due) {
             ready_task_t* fast = worker_take(worker, &stolen, true);
             if (fast) {
@@ -219,6 +748,8 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
         uint32_t epoch = kova_sched_idle_prepare(worker);
         uint64_t deadline = tick_stackless_locked(sched);
         keel_os_mutex_unlock(&sched->admission.gate);
+        uint64_t tw_deadline = tick_worker_wheel(worker);
+        deadline = merge_deadlines(deadline, tw_deadline);
         ready_task_t* task = worker_take(worker, &stolen, true);
         if (!task) {
             atomic_fetch_add_explicit(&worker->idle_wait_count, 1, memory_order_relaxed);
