@@ -40,12 +40,10 @@ static ready_task_t* claim(ws_worker_t* victim) {
 }
 
 /* A batch is a bounded preference for the same victim, never a reservation.
- * Revalidate eligibility before every claim and poll pinned work first. */
-static ready_task_t* evacuate(kova_spare_t* spare, uint32_t* remaining) {
+ * Revalidate eligibility before every claim. */
+static ready_task_t* steal_eligible(kova_spare_t* spare, uint32_t* remaining) {
     keel_sched_sysmon_t* m = spare->monitor;
     ready_sched_t* sched = m->sched;
-    keel_sl_task_layout_t* pinned = kova_sched_mail_try_pop(spare->physical, KEEL_MAIL_PINNED);
-    if (pinned) return sl_item(pinned);
     for (size_t i = 0; i < sched->num_workers; ++i) {
         size_t index = spare->cursor;
         spare->cursor = (index + 1) % sched->num_workers;
@@ -74,6 +72,24 @@ static ready_task_t* evacuate(kova_spare_t* spare, uint32_t* remaining) {
         *remaining = 0;
     }
     return NULL;
+}
+
+static ready_task_t* evacuate(kova_spare_t* spare, uint32_t* remaining, unsigned* streak) {
+    /* A self-yielding pin must periodically give the victim a turn. Leave
+     * pinned mail on this carrier, even when the steal probe succeeds. */
+    bool probe_first = *streak == 8;
+    if (probe_first) {
+        *streak = 0;
+        ready_task_t* task = steal_eligible(spare, remaining);
+        if (task) return task;
+    }
+    keel_sl_task_layout_t* pinned = kova_sched_mail_try_pop(spare->physical, KEEL_MAIL_PINNED);
+    if (pinned) {
+        ++*streak;
+        return sl_item(pinned);
+    }
+    *streak = 0;
+    return probe_first ? NULL : steal_eligible(spare, remaining);
 }
 
 /* There is no unpin notification in v1. After a task pins on this spare,
@@ -108,8 +124,9 @@ void kova_sched_compensate(void* arg) {
     keel_heartbeat_attach();
     uint64_t quiet = 0;
     uint32_t remaining = 0;
+    unsigned streak = 0;
     while (!atomic_load(&m->stopping)) {
-        ready_task_t* task = evacuate(spare, &remaining);
+        ready_task_t* task = evacuate(spare, &remaining, &streak);
         if (task) {
             quiet = 0;
             kova_sched_sysmon_progress(&physical, true);
