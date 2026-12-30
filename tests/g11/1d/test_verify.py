@@ -37,6 +37,7 @@ class ProofChecks(unittest.TestCase):
         cls.work = Path(cls.tmp.name)
         cls.verifier = cls.work / "kova-verify"
         cls.tlc = ["java", "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", "-config"]
+        cls.evidence.update(kova_version=run([KOVA, "--version"]).strip())
         run([KOVA, "build", "tools/kova_verify", "-o", cls.verifier])
 
     def test_models(self):
@@ -69,7 +70,11 @@ class ProofChecks(unittest.TestCase):
                 trace = run(self.tlc + [negative + ".cfg", module + ".tla"], folder, 13)
                 self.assertIn(f"Temporal property {prop} was violated", trace)
                 self.assertIn("Stuttering", trace)
-                results[name]["counterexample"] = dict(config=negative, violation=prop, exit=13)
+                negative_count = re.search(r"(\d+) distinct states found, 0 states left", trace)
+                self.assertIsNotNone(negative_count, trace[-1500:])
+                results[name]["counterexample"] = dict(
+                    config=negative, violation=prop, exit=13, distinct_states=int(negative_count[1]),
+                    classification="measured")
         self.assertEqual(actions, ACTIONS)
         self.evidence.update(models=results, tlc_version=receipt["tlc_version"])
 

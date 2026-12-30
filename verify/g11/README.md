@@ -1,33 +1,38 @@
-# G11 verification artifacts
+# G11 verification
 
-`permits-arithmetic.smt2` proves preservation of the stated integer invariant
-for seven abstract operations, assuming the invariant and each operation's
-precondition. Run `z3 verify/g11/permits-arithmetic.smt2`; every query must
-return `unsat`. The retired count remains charged until settlement. A target
-shrink can leave existing outstanding units above the new target, but not the
-hard limit. This is a single-resource arithmetic abstraction, not a proof of
-atomicity, generation identity, unique ownership, actual implementation
-conformance, or concurrency behavior. The duplicate-release query assumes the
-implementation recognizes and ignores a duplicate; the query does not prove
-that recognition.
+Run `python3 -B tests/g11/1d/test_verify.py` from the repository root.
+The gate writes JSON to stdout and unittest diagnostics to stderr. It needs
+Z3, Java, the preview compiler (`KOVA` overrides the path), and the TLC JAR
+(`KOVA_TLC_JAR`, then `TLC_JAR`, then `/tmp/g11-tla2tools.jar`). Missing
+tools fail the gate. The runner sets both source roots to this checkout.
+Use `python3 -B tests/g11/1d/run_diff_matrix.py` for just the execution matrix.
 
-`g11-permits.verify.json` is a native `kova.system.v1` descriptor; the
-`permits/System.tla` and `System.cfg` files are its generated companion.
-This early model has capacity one, a single enum-valued obligation, one
-retirement, and no replacement generation. It does not yet represent
-reservation retirement, multiple owners, or the other ten frozen actions, and
-therefore does not meet P3 or the G1D gate. The enum encodes uniqueness by
-construction, rather than verifying an implementation's ownership protocol.
-With TLC 2026.12.27.014309 the model reached 10 distinct states (21 generated)
-without an invariant violation. That result is bounded model checking only.
+Each native descriptor uses a subset of the frozen action vocabulary.
+The gate builds the repository's kova-verify tool with Kova, checks all
+five descriptors with TLC, and compares both generated System files byte
+for byte. Native guards support equality and Boolean combinations, updates
+are constant assignments, and liveness is recurring state satisfaction.
+The companion modules below run directly through TLC for the richer checks.
+Both layers must pass.
 
-`fairness/Fairness.tla` is a two-task, always-eligible round-robin abstraction.
-Weak fairness applies to the single aggregate executor service action, not to
-individual tasks. The fair configuration reached four distinct states and
-satisfied its eventual-first-service property; the unfair configuration
-produced the starvation trace in `counterexample.txt`. Run with
-`java -cp "$KOVA_TLC_JAR" tlc2.TLC -workers 1 -cleanup -config fair.cfg Fairness.tla`
-from that directory, replacing `fair.cfg` with `unfair.cfg` for the expected
-exit 13. This does not model changing eligibility, bounded interference,
-migration, recurring service, or any real executor; it is not the full P5
-model or the requested native fairness descriptor.
+| Module | Native projection | Companion scope |
+|---|---|---|
+| Points | One selected capability, effect, frame and lock | All 16 independent masks and four effects, frames and contexts per representative task. Execution preserves the tested inputs until the witness resets. |
+| Policy | Single pinned task, stale or invalid proposal | Three tasks, two workers, ordered queue, delayed proposals including invalid indices, pinned and isolated tasks, duplicate wakes |
+| Permits | Two-unit batch with child rollback, shrink, retirement and replacement | One resource with H=2, R=1, P=3. One ticket per task per generation, two generations. Reserved and leased sets partition live tickets. Retired tickets stay charged. |
+| Cleanup | One dependent cancellation with an isolated slot | Two tasks with one or two steps each, saturated normal capacity, one slot and one execution unit, fair enqueue and service, eventual dependency |
+| Fairness | Two alternating turns with shared poll and dispatch, fair cursor bookkeeping | Two continuously eligible tasks, one allowed bypass per turn, two polls per dispatch and weak fairness of aggregate poll and dispatch |
+
+For a negative replay, copy the cleanup or fairness directory to temporary
+storage. Run the matching command inside that copy. Both return 13 with a
+temporal violation followed by stuttering. TLC may choose a different witness.
+
+```sh
+java -cp "$KOVA_TLC_JAR" tlc2.TLC -workers 1 -cleanup -config no-execution.cfg Cleanup.tla
+java -cp "$KOVA_TLC_JAR" tlc2.TLC -workers 1 -cleanup -config unfair.cfg Fairness.tla
+```
+
+The SMT files negate guard implications, arithmetic preservation or rank
+conditions. Their named obligations are checked individually. See the
+[evidence report](../../reports/g11/1d/evidence_honesty_report.md) for scope
+and the recorded traces. No solver runs in ordinary production builds.
