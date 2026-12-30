@@ -63,6 +63,44 @@ static keel_coro_frame_hdr_t* init(keel_task_ctx_t* ctx, void* arg, void* out) {
     return arg;
 }
 
+static uint64_t before_resume;
+
+static int32_t deferred_poll(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    if (frame->state++ == 0) {
+        keel_sl_cleanup_claim();
+        keel_sl_cleanup_enter();
+        for (volatile int i = 0; i < 100000; ++i) {}
+        ctx->park_kind = KEEL_SL_PARK_YIELD;
+        return KEEL_POLL_PENDING;
+    }
+    KovaExecutionFactsViewV1 v;
+    CHECK(kova_execution_read(&v) && v.cleanup_ns > 0);
+    before_resume = v.cleanup_ns;
+    for (volatile int i = 0; i < 100000; ++i) {}
+    keel_sl_cleanup_leave();
+    CHECK(kova_execution_read(&v) && v.cleanup_ns > before_resume);
+    keel_sl_cleanup_finish();
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* deferred_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    keel_coro_frame_link(ctx, arg, deferred_poll, NULL, "defer", sizeof(keel_coro_frame_hdr_t), 0);
+    return arg;
+}
+
+static void suspended_cleanup(void) {
+    KovaExecutionMeter m;
+    kova_meter_init(&m, 80, 1, 0);
+    keel_sl_sched_t* s = keel_sl_sched_create_local(1);
+    keel_coro_frame_hdr_t frame;
+    CHECK(s && !kova_sl_spawn_metered(s, (uintptr_t)deferred_init, &frame, NULL, true, &m));
+    CHECK(kova_sl_local_step(s) == 1);
+    CHECK(kova_sl_local_step(s) == 1);
+    keel_sl_sched_destroy(s);
+    CHECK(before_resume && m.view.cpu_ns >= m.view.cleanup_ns);
+}
+
 static void cascade(void) {
     KovaExecutionMeter m;
     kova_meter_init(&m, 78, 1, 0);
@@ -115,6 +153,7 @@ int main(void) {
     CHECK(!kova_execution_ready_snapshot(0, &empty));
     CHECK(!kova_execution_due(1, 10, 15));
     handoff();
+    suspended_cleanup();
     cascade();
     for (int cancel = 0; cancel < 2; ++cancel) {
         KovaExecutionMeter m;

@@ -34,6 +34,9 @@ void kova_meter_transition(KovaExecutionMeter* meter, KovaExecutionPhase next,
 bool kova_meter_checkpoint(KovaExecutionMeter* meter, uint64_t cost, uint64_t epoch,
                            uint32_t capabilities);
 
+typedef void (*KovaCleanupHook)(uintptr_t task, bool entering);
+void kova_sl_install_cleanup_hook(KovaCleanupHook hook);
+
 /* Link the metered stackless object to enable this entry. Like the ordinary
  * stackless ABI, entry is either a legacy entry or (frame=true) an M23 init.
  * Supply a fresh initialized meter per spawn. Transfer exclusive access until

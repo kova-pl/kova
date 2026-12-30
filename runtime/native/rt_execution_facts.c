@@ -66,6 +66,7 @@ enum { SLOTS = 4096, PROBES = 8 };
 typedef struct {
     _Atomic uintptr_t task;
     KovaExecutionMeter* meter;
+    bool deferred;
 } Slot;
 static Slot slots[SLOTS];
 
@@ -84,11 +85,15 @@ static Slot* lookup(uintptr_t task, bool insert) {
     return NULL;
 }
 
+static void deferred_cleanup(uintptr_t task, bool entering);
+
 bool kova_execution_attach(uintptr_t task, KovaExecutionMeter* meter) {
     if (!task || !meter || !meter->view.task_id || meter->phase != KOVA_FINISHED) return false;
     Slot* slot = lookup(task, true);
     if (!slot) return false;
     slot->meter = meter;
+    slot->deferred = false;
+    kova_sl_install_cleanup_hook(deferred_cleanup);
     return true;
 }
 
@@ -118,6 +123,7 @@ void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
     Slot* slot = lookup(task, false);
     if (!slot) return;
     KovaExecutionMeter* m = slot->meter;
+    if (next == KOVA_RUNNING && slot->deferred) next = KOVA_CLEANUP;
     bool wall = waiting(m->phase) || waiting(next);
     bool thread = (m->phase && !waiting(m->phase)) || (next && !waiting(next));
     uint64_t cpu = thread ? sample(true) : UINT64_MAX;
@@ -126,6 +132,16 @@ void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
         slot->meter = NULL;
         atomic_store_explicit(&slot->task, 0, memory_order_release);
     }
+}
+
+static void deferred_cleanup(uintptr_t task, bool entering) {
+    Slot* slot = lookup(task, false);
+    if (!slot) return;
+    slot->deferred = entering;
+    KovaExecutionMeter* m = slot->meter;
+    // Drop already includes cleanup. Keep its narrower interval intact.
+    if (m->phase == (entering ? KOVA_RUNNING : KOVA_CLEANUP))
+        kova_meter_transition(m, entering ? KOVA_CLEANUP : KOVA_RUNNING, 0, sample(true));
 }
 
 static Slot* current(keel_task_ctx_t* ctx) {
@@ -195,7 +211,7 @@ int32_t kova_execution_step(struct sl_task_view* task) {
         if (f->destroy_fn) {
             kova_meter_transition(m, KOVA_DROP, 0, sample(true));
             int32_t status = f->destroy_fn(f, ctx);
-            kova_meter_transition(m, KOVA_RUNNING, 0, sample(true));
+            kova_meter_transition(m, slot->deferred ? KOVA_CLEANUP : KOVA_RUNNING, 0, sample(true));
             if (status == KEEL_POLL_PENDING) return status;
             if (status == KEEL_POLL_TAILCALL) continue;
         }
