@@ -704,7 +704,10 @@ static void handoff_poll(void* raw) {
         return;
     }
     if (t == &ctx->handoff) {
-        if (!atomic_load_explicit(&ctx->older_ran, memory_order_acquire) &&
+        /* Keep driving direct run_next handoffs + fresh mail until BOTH the
+         * older deque task AND at least one mailbox task have executed! */
+        if ((!atomic_load_explicit(&ctx->older_ran, memory_order_acquire) ||
+             atomic_load_explicit(&ctx->mail_done, memory_order_acquire) == 0u) &&
             atomic_fetch_add_explicit(&ctx->handoffs, 1u, memory_order_relaxed) < 256u) {
             uint32_t idx = atomic_fetch_add_explicit(&ctx->mail_seq, 1u, memory_order_relaxed);
             if (idx < 64u) {
@@ -755,11 +758,13 @@ static void test_direct_handoff_no_starvation(void) {
     kova_sched_idle_publish(&pool->ready, ctx->owner, true);
 
     uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
-    while (!atomic_load_explicit(&ctx->older_ran, memory_order_acquire)) {
+    while (!atomic_load_explicit(&ctx->older_ran, memory_order_acquire) ||
+           atomic_load_explicit(&ctx->mail_done, memory_order_acquire) == 0u) {
         CHECK(keel_monotonic_now_ns() < limit);
         keel_wait_spin_yield();
     }
     CHECK(atomic_load_explicit(&ctx->handoffs, memory_order_relaxed) <= 32u);
+    CHECK(atomic_load_explicit(&ctx->mail_done, memory_order_acquire) > 0u);
     uint32_t queued = atomic_load_explicit(&ctx->mail_seq, memory_order_acquire);
     if (queued > 64u) queued = 64u;
     while (atomic_load_explicit(&ctx->mail_done, memory_order_acquire) < queued) {

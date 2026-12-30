@@ -651,14 +651,22 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
         keel_sl_task_layout_t* task = kova_sched_edf_try_take(worker);
         if (task) return sl_item(task);
     }
-    /* Check periodic oldest-deque service BEFORE direct run_next handoffs and
-     * mailbox drains so neither ping-pong handoffs nor sustained mail arrivals
-     * can starve older redistributed deque items. */
+    /* Check periodic oldest-deque ((pops & 15) == 0) AND mailbox/injection
+     * ((pops & 15) == 8) service BEFORE direct run_next handoffs so neither
+     * ping-pong handoffs nor self-yielding deque tasks can starve either. */
     if ((worker->pops & 15) == 0) {
         ready_task_t* oldest = take_deque(worker, true, native);
         if (oldest) {
             worker->run_next_streak = 0;
             return oldest;
+        }
+    } else if ((worker->pops & 15) == 8) {
+        ready_task_t* mail = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
+        if (!mail) mail = take_mail_batch(worker, worker);
+        if (!mail) mail = take_pinned_mail(worker);
+        if (mail) {
+            worker->run_next_streak = 0;
+            return mail;
         }
     }
     /* Bypass the direct slot periodically so injected, queued, and
