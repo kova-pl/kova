@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,24 @@ ROOT = Path(__file__).resolve().parents[3]
 KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build-mac-rel/kova")).resolve()
 SOURCE = "pub fn add(n: i64) -> i64 { n = n + 1; return n }\n"
 MAC = sys.platform == "darwin"
+
+
+def is_static_elf(path):
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(64)
+            if len(header) < 64 or header[:4] != b"\x7fELF" or header[4:6] != b"\x02\x01":
+                return False
+            offset = struct.unpack_from("<Q", header, 32)[0]
+            size, count = struct.unpack_from("<HH", header, 54)
+            stream.seek(offset)
+            for _ in range(count):
+                entry = stream.read(size)
+                if len(entry) < 4 or struct.unpack_from("<I", entry)[0] == 3:
+                    return False
+            return True
+    except OSError:
+        return False
 
 
 @unittest.skipUnless(MAC or sys.platform == "linux", "POSIX interposition")
@@ -33,6 +52,8 @@ class PublicationTests(unittest.TestCase):
         self.path.write_text(SOURCE, encoding="utf-8", newline="\n")
 
     def inject(self, *extra, **flags):
+        if not MAC and is_static_elf(KOVA):
+            self.skipTest("static kova binary does not support LD_PRELOAD interposition")
         with self.path.open("r+b") as writer:
             env = dict(os.environ, FIX_PARENT=str(os.getpid()),
                        FIX_SOURCE=str(self.path), FIX_WRITER=str(writer.fileno()), **flags)

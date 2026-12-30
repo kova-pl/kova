@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,24 @@ CORES = {
     "compress/zip_core.kova": {"fits"},
     "http/hpack/integer_core.kova": {"accumulate", "continuation"},
 }
+
+
+def is_static_elf(path):
+    try:
+        with path.open("rb") as stream:
+            header = stream.read(64)
+            if len(header) < 64 or header[:4] != b"\x7fELF" or header[4:6] != b"\x02\x01":
+                return False
+            offset = struct.unpack_from("<Q", header, 32)[0]
+            size, count = struct.unpack_from("<HH", header, 54)
+            stream.seek(offset)
+            for _ in range(count):
+                entry = stream.read(size)
+                if len(entry) < 4 or struct.unpack_from("<I", entry)[0] == 3:
+                    return False
+            return True
+    except OSError:
+        return False
 
 
 class Arch3Tests(unittest.TestCase):
@@ -200,6 +219,8 @@ fn first(items: []Item) -> Item {
     def fault_env(self, root):
         shim = root / "fault.so"
         mac = sys.platform == "darwin"
+        if not mac and is_static_elf(KOVA):
+            self.skipTest("static kova binary does not support LD_PRELOAD interposition")
         subprocess.run(["cc", "-dynamiclib" if mac else "-shared", "-fPIC",
                         Path(__file__).with_name("fix_fault.c"), "-o", shim,
                         *([] if mac else ["-ldl"])], check=True, timeout=240)
