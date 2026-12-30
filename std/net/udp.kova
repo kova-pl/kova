@@ -317,6 +317,30 @@ pub struct DnsARecord {
 }
 
 @experimental(reason: "DNS and pooling interfaces may change")
+pub struct DnsAaaaRecord {
+    pub name: String,
+    pub ttl: i64,
+    pub address: String,
+}
+
+@experimental(reason: "DNS and pooling interfaces may change")
+pub struct DnsCnameRecord {
+    pub name: String,
+    pub ttl: i64,
+    pub target: String,
+}
+
+@experimental(reason: "DNS and pooling interfaces may change")
+pub struct DnsSrvRecord {
+    pub name: String,
+    pub ttl: i64,
+    pub priority: i64,
+    pub weight: i64,
+    pub port: u16,
+    pub target: String,
+}
+
+@experimental(reason: "DNS and pooling interfaces may change")
 pub struct DnsResponse {
     pub id: i64,
     pub flags: i64,
@@ -326,11 +350,18 @@ pub struct DnsResponse {
     pub authority_count: i64,
     pub additional_count: i64,
     pub ipv4_count: i64,
+    pub ipv6_count: i64,
+    pub cname_count: i64,
+    pub srv_count: i64,
     packet: ByteString,
     answers_start: i64,
 }
 
 impl DnsResponse {
+    pub fn is_truncated(self) -> bool {
+        return (self.flags & 512) != 0
+    }
+
     // Access records in wire order. Retaining the validated packet avoids
     // allocating a managed node for every record in an untrusted response.
     pub fn question(self, index: i64) -> Option[DnsQuestion] {
@@ -396,6 +427,95 @@ impl DnsResponse {
         }
         return None
     }
+
+    pub fn aaaa_answer(self, index: i64) -> Option[DnsAaaaRecord] {
+        if index < 0 || index >= self.ipv6_count { return None }
+        let mut pos = self.answers_start
+        let mut i = 0
+        let mut seen = 0
+        while i < self.answer_count {
+            let name_start = pos
+            let name = dns_read_name(self.packet, pos, self.packet.len(), false) catch { return None }
+            pos = name.next
+            let length = dns_u16(self.packet, pos + 8)
+            if dns_u16(self.packet, pos) == DnsRecordType.Aaaa.wire_code() && dns_u16(self.packet, pos + 2) == 1 {
+                if seen == index {
+                    let owner = dns_read_name(self.packet, name_start, self.packet.len(), true) catch { return None }
+                    let ttl = dns_u16(self.packet, pos + 4) * 65536 + dns_u16(self.packet, pos + 6)
+                    return Some(DnsAaaaRecord {
+                        name: owner.text,
+                        ttl: ttl,
+                        address: dns_ipv6_text(self.packet, pos + 10),
+                    })
+                }
+                seen += 1
+            }
+            pos += 10 + length
+            i += 1
+        }
+        return None
+    }
+
+    pub fn cname_answer(self, index: i64) -> Option[DnsCnameRecord] {
+        if index < 0 || index >= self.cname_count { return None }
+        let mut pos = self.answers_start
+        let mut i = 0
+        let mut seen = 0
+        while i < self.answer_count {
+            let name_start = pos
+            let name = dns_read_name(self.packet, pos, self.packet.len(), false) catch { return None }
+            pos = name.next
+            let length = dns_u16(self.packet, pos + 8)
+            if dns_u16(self.packet, pos) == DnsRecordType.Cname.wire_code() && dns_u16(self.packet, pos + 2) == 1 {
+                if seen == index {
+                    let owner = dns_read_name(self.packet, name_start, self.packet.len(), true) catch { return None }
+                    let target = dns_read_name(self.packet, pos + 10, self.packet.len(), true) catch { return None }
+                    let ttl = dns_u16(self.packet, pos + 4) * 65536 + dns_u16(self.packet, pos + 6)
+                    return Some(DnsCnameRecord {
+                        name: owner.text,
+                        ttl: ttl,
+                        target: target.text,
+                    })
+                }
+                seen += 1
+            }
+            pos += 10 + length
+            i += 1
+        }
+        return None
+    }
+
+    pub fn srv_answer(self, index: i64) -> Option[DnsSrvRecord] {
+        if index < 0 || index >= self.srv_count { return None }
+        let mut pos = self.answers_start
+        let mut i = 0
+        let mut seen = 0
+        while i < self.answer_count {
+            let name_start = pos
+            let name = dns_read_name(self.packet, pos, self.packet.len(), false) catch { return None }
+            pos = name.next
+            let length = dns_u16(self.packet, pos + 8)
+            if dns_u16(self.packet, pos) == DnsRecordType.Srv.wire_code() && dns_u16(self.packet, pos + 2) == 1 {
+                if seen == index {
+                    let owner = dns_read_name(self.packet, name_start, self.packet.len(), true) catch { return None }
+                    let target = dns_read_name(self.packet, pos + 16, self.packet.len(), true) catch { return None }
+                    let ttl = dns_u16(self.packet, pos + 4) * 65536 + dns_u16(self.packet, pos + 6)
+                    return Some(DnsSrvRecord {
+                        name: owner.text,
+                        ttl: ttl,
+                        priority: dns_u16(self.packet, pos + 10),
+                        weight: dns_u16(self.packet, pos + 12),
+                        port: builtin.truncate[u16](dns_u16(self.packet, pos + 14)),
+                        target: target.text,
+                    })
+                }
+                seen += 1
+            }
+            pos += 10 + length
+            i += 1
+        }
+        return None
+    }
 }
 
 struct DnsName {
@@ -423,6 +543,35 @@ fn dns_display_byte(ch: i64) -> String {
 fn dns_ipv4_text(packet: ByteString, start: i64) -> String {
     return fmt_i64(dns_octet(packet, start)) + "." + fmt_i64(dns_octet(packet, start + 1)) +
     "." + fmt_i64(dns_octet(packet, start + 2)) + "." + fmt_i64(dns_octet(packet, start + 3))
+}
+
+fn dns_ipv6_text(packet: ByteString, start: i64) -> String {
+    let mut out = ""
+    let mut i = 0
+    while i < 8 {
+        if i > 0 { out = out + ":" }
+        let word = dns_u16(packet, start + i * 2)
+        out = out + dns_hex_word_min(word)
+        i += 1
+    }
+    return out
+}
+
+fn dns_hex_word_min(value: i64) -> String {
+    if value == 0 { return "0" }
+    let digits = "0123456789abcdef"
+    let mut out = ""
+    let mut started = false
+    let mut shift = 12
+    while shift >= 0 {
+        let nib = (value >> shift) & 15
+        if nib != 0 || started {
+            out = out + byte_slice(digits, nib, nib + 1)
+            started = true
+        }
+        shift -= 4
+    }
+    return out
 }
 
 fn dns_read_name(
@@ -504,6 +653,9 @@ pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetE
 
     let answers_start = pos
     let mut ipv4_count = 0
+    let mut ipv6_count = 0
+    let mut cname_count = 0
+    let mut srv_count = 0
     i = 0
     while i < an + ns + ar {
         let name = dns_read_name(packet, pos, size, false)?
@@ -514,9 +666,23 @@ pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetE
         let length = dns_u16(packet, pos + 8)
         pos += 10
         if length > size - pos { return Err(NetErr.BadDns) }
-        if kind == DnsRecordType.A.wire_code() && rrclass == 1 {
-            if length != 4 { return Err(NetErr.BadDns) }
-            if i < an { ipv4_count += 1 }
+        if rrclass == 1 {
+            if kind == DnsRecordType.A.wire_code() {
+                if length != 4 { return Err(NetErr.BadDns) }
+                if i < an { ipv4_count += 1 }
+            } else if kind == DnsRecordType.Aaaa.wire_code() {
+                if length != 16 { return Err(NetErr.BadDns) }
+                if i < an { ipv6_count += 1 }
+            } else if kind == DnsRecordType.Cname.wire_code() {
+                let target = dns_read_name(packet, pos, size, false)?
+                if target.next != pos + length { return Err(NetErr.BadDns) }
+                if i < an { cname_count += 1 }
+            } else if kind == DnsRecordType.Srv.wire_code() {
+                if length < 7 { return Err(NetErr.BadDns) }
+                let target = dns_read_name(packet, pos + 6, size, false)?
+                if target.next != pos + length { return Err(NetErr.BadDns) }
+                if i < an { srv_count += 1 }
+            }
         }
         pos += length
         i += 1
@@ -525,6 +691,7 @@ pub fn dns_decode_response_bytes(packet: ByteString) -> Result[DnsResponse, NetE
     return Ok(DnsResponse {
         id: dns_u16(packet, 0), flags: flags, rcode: flags & 15,
         question_count: qd, answer_count: an, authority_count: ns, additional_count: ar,
-        ipv4_count: ipv4_count, packet: packet, answers_start: answers_start,
+        ipv4_count: ipv4_count, ipv6_count: ipv6_count, cname_count: cname_count,
+        srv_count: srv_count, packet: packet, answers_start: answers_start,
     })
 }

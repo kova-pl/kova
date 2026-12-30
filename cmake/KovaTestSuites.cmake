@@ -980,6 +980,11 @@ if(_keel_static_tls_target)
         LINKER:--wrap=getaddrinfo
         LINKER:--wrap=freeaddrinfo)
 endif()
+if(NOT WIN32)
+    kova_add_runtime_test(async_dns)
+    set_target_properties(kova_rt_async_dns_tests PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    set_tests_properties(kova_rt_async_dns_tests PROPERTIES TIMEOUT 60)
+endif()
 kova_add_runtime_test(http_tls)
 set_tests_properties(kova_rt_http_tls_tests PROPERTIES RUN_SERIAL TRUE)
 # Share std.http's frame scanner with the native transport test harness.
@@ -2333,6 +2338,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         cli_final_wave_a_obligations_cache
         cli_final_wave_a_signoff_parity
     )
+    if(NOT WIN32)
+        list(APPEND _kova_zerokir_active_ctests kova_rt_async_dns_tests)
+    endif()
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
         list(FIND _kova_zerokir_active_ctests "${_kova_t}" _kova_idx)

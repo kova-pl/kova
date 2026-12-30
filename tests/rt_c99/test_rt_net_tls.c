@@ -1664,11 +1664,16 @@ int main(void) {
     test_bytes();
     test_egress_allowlist();
     test_deny_all_egress();
+    /* These tests intercept getaddrinfo() to assert system fallback, egress, and offload pool contracts. */
+    char* saved_dns_mode = save_test_env("KOVA_DNS_MODE");
+    set_test_env("KOVA_DNS_MODE", "system");
     test_bind_dns_authority();
     test_dns();
 #if defined(__APPLE__) || defined(__linux__)
     test_dns_slow_isolation();
 #endif
+    set_test_env("KOVA_DNS_MODE", saved_dns_mode);
+    free(saved_dns_mode);
     test_network("0.0.0.0", "127.0.0.1", "localhost");
     test_network("::", "::1", "::1");
     test_tcp_recv_string_oom();
