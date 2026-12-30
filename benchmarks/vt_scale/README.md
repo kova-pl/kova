@@ -165,3 +165,60 @@ produce explicit skips with empty rounds. A timeout, failed build, wrong reply
 or checksum mismatch marks the result failed and makes the run exit nonzero.
 Builds have a 300 s limit, rounds 240 s. Keep large raw JSON files outside
 version control.
+
+## Paired ABBA runner (VT-Next-4)
+
+`abba.py` executes the paired VT-Next-4 comparison in strict `A, B, B, A`
+order with one fresh process per sample and `concurrent_benchmarks=1`.
+`abba_report.py` validates `abba_schema.json` and writes both
+`abba-report.json` and `abba-report.md`. The existing `run.py` workloads,
+`schema.json`, and historical `BASELINE.md` remain unchanged.
+
+```sh
+python3 -B abba.py \
+  --baseline-compiler /path/to/0.5.1/kova \
+  --baseline-std /path/to/0.5.1/std \
+  --baseline-label 0.5.1-sha \
+  --candidate-compiler /path/to/0.5.2/kova \
+  --candidate-std /path/to/0.5.2/std \
+  --candidate-label 0.5.2-sha \
+  --matrix smoke --blocks 2 --order ABBA \
+  --output-dir /tmp/vt-abba
+python3 -B abba_report.py /tmp/vt-abba/abba-report.json \
+  --output-dir /tmp/vt-abba
+python3 -B -m unittest benchmarks/vt_scale/test_abba.py -v
+```
+
+`--blocks` defaults to 10 for `full`, 4 for `medium`, and 2 for `smoke`.
+`--warmups` defaults to 2 per revision. The full matrix has 15 configurations:
+S1 and S2 at 100k and 1M tasks; W1 at 1, 2, 4, and 8 workers; M1; M2; L1; T1;
+E1; C1; and P1. Smoke uses 512 operations except for E1 (64), C1 (4), and P1
+(32768 selections so a 1 µs host clock does not quantize the timed region to
+zero).
+
+Every sample records compiler SHA-256, host OS/CPU provenance, checksum
+verification, exit status, normalized metrics, and stdout/stderr digests.
+Complete ABBA blocks use log-space paired ratios summarized by the median
+paired ratio and a deterministic 95% percentile bootstrap interval. Failed
+runs and incomplete blocks remain in the report; any failure makes the runner
+exit 1, while harness or toolchain setup errors exit 2. The contract requires
+10 complete blocks, so a smoke run reports `minimum_met: false`.
+
+T1, E1, C1, and P1 availability is derived from the provider source under
+`<std>/../runtime/native`. A revision without the provider is reported as
+`feature_unavailable`; the supported revision is still measured and recorded
+as `measured`, without inventing a paired ratio. If a provider is present and
+the workload fails, or the candidate loses support present in the baseline,
+the run fails hard and preserves the failure.
+
+The same report includes a fresh-process S2 marginal footprint audit,
+
+```text
+B_marginal = (M(N2) - M(N1)) / (N2 - N1)
+```
+
+where `M(N)` is child-lifetime `wait4` peak RSS. Defaults are 10k, 50k, and
+100k live tasks; pass `--marginal-sizes 10000,50000,100000,1000000` to opt into
+1M. `--marginal-samples` controls fresh process samples per size and revision.
+Each sample, adjacent pairwise slope, and OLS slope/intercept is retained so
+fixed scheduler and process memory is not attributed to per-task storage.
