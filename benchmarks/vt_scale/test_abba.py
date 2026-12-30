@@ -10,12 +10,65 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 import abba
 import abba_report
+import run as vt_run
+
+_FAKE_RUNNER_SOURCE = """#!__PYTHON__
+import os
+import sys
+
+mode = __MODE__
+case = os.environ.get("VT_CASE", "S1")
+n = int(os.environ.get("VT_N", "1"))
+policy = os.environ.get("VT_POLICY", "default")
+
+if mode == "fail":
+    print("synthetic stdout")
+    print("synthetic failure", file=sys.stderr)
+    raise SystemExit(3)
+
+if case == "W1":
+    a, b = 1, 0
+    for _ in range(512):
+        a = 17 * a % 1000003
+        b = (17 * b + 3) % 1000003
+    checksum = sum((a * i + b) % 1000003 for i in range(1, n + 1))
+else:
+    checksum = n * (n + 1) // 2
+
+if mode == "bad_checksum":
+    checksum += 1
+
+elapsed = 10000
+if case == "S1":
+    extra = [0]
+elif case == "S2":
+    extra = [100]
+elif case == "W1":
+    extra = [0]
+elif case == "M1":
+    extra = [500, 0]
+elif case == "C1":
+    extra = [0, 100]
+elif case == "E1":
+    extra = [n, (n + 3) // 4]
+elif case == "P1":
+    multiplier = {"default": 0, "custom": 1, "batch": 2}[policy]
+    extra = [n * multiplier]
+else:
+    extra = []
+
+print("result " + " ".join(str(value) for value in [elapsed, n, checksum, *extra]))
+if case in ("L1", "M1", "M2", "T1", "E1", "C1"):
+    for _ in range(n):
+        print(1)
+"""
 
 
 def _sha(text: str) -> str:
@@ -464,6 +517,115 @@ def _failed_report() -> dict:
     return report
 
 
+def _write_fake_script(path: Path, mode: str = "ok") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    source = _FAKE_RUNNER_SOURCE.replace("__PYTHON__", sys.executable).replace(
+        "__MODE__", repr(mode)
+    )
+    path.write_text(source, encoding="utf-8", newline="\n")
+    path.chmod(0o755)
+    return path
+
+
+def _fake_revisions(
+    root: Path,
+    *,
+    providers_a: tuple[str, ...] = (),
+    providers_b: tuple[str, ...] = (),
+) -> dict[str, dict]:
+    revisions = {}
+    for name, providers in (("A", providers_a), ("B", providers_b)):
+        revision_root = root / name
+        std = revision_root / "std"
+        std.mkdir(parents=True, exist_ok=True)
+        native = revision_root / "runtime" / "native"
+        native.mkdir(parents=True, exist_ok=True)
+        for provider in providers:
+            (native / provider).write_text("", encoding="utf-8")
+        compiler = revision_root / "kova"
+        compiler.write_text(f"fake-compiler-{name}\n", encoding="utf-8")
+        compiler.chmod(0o755)
+        compiler_sha = _sha(compiler.read_text(encoding="utf-8"))
+        revisions[name] = {
+            "label": name,
+            "compiler": str(compiler),
+            "compiler_sha256": compiler_sha,
+            "compiler_sha256_verified": compiler_sha,
+            "std": str(std),
+            "version": "fake kova",
+            "build_flags": ["-O3"],
+            "link_args": ["fake.a"],
+            "runtime_archives": {"fake.a": "e" * 64},
+            "source_revision": "1" * 40,
+            "source_dirty": False,
+        }
+    return revisions
+
+
+def _fake_compile_factory(modes: dict[tuple[str, str], str] | None = None):
+    modes = modes or {}
+
+    def compile_workload(
+        revision_name,
+        revision,
+        spec,
+        scratch,
+        tools,
+        cache,
+        *,
+        timeout=300,
+    ):
+        mode = modes.get((revision_name, spec.case), "ok")
+        if mode == "build_fail":
+            return {
+                "status": "failed",
+                "command": ["false"],
+                "source": f"fake/{spec.case}",
+                "binary": None,
+                "binary_sha256": None,
+                "reason": f"synthetic {revision_name} build failure",
+            }
+        binary = _write_fake_script(
+            Path(scratch) / revision_name / f"{spec.case}.py", mode
+        )
+        return {
+            "status": "ok",
+            "command": [str(binary)],
+            "source": f"fake/{spec.case}",
+            "binary": binary,
+            "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "reason": None,
+        }
+
+    return compile_workload
+
+
+def _test_cli_args(output_dir: Path, **overrides) -> list[str]:
+    values = {
+        "--baseline-compiler": "/tmp/fake-a/kova",
+        "--baseline-std": "/tmp/fake-a/std",
+        "--baseline-label": "0.5.1",
+        "--candidate-compiler": "/tmp/fake-b/kova",
+        "--candidate-std": "/tmp/fake-b/std",
+        "--candidate-label": "0.5.2",
+        "--matrix": "smoke",
+        "--blocks": "2",
+        "--warmups": "0",
+        "--order": "ABBA",
+        "--output-dir": str(output_dir),
+        "--marginal-sizes": "10,20",
+        "--marginal-samples": "1",
+        "--bootstrap-resamples": "100",
+        "--bootstrap-seed": "7",
+        "--timeout": "30",
+    }
+    values.update(overrides)
+    arguments = []
+    for key, value in values.items():
+        arguments.extend([key, value])
+    return arguments
+
+
 class StatisticsTests(unittest.TestCase):
     def test_strict_abba_and_balanced_schedules(self):
         self.assertEqual(abba_report.block_order("ABBA"), ("A", "B", "B", "A"))
@@ -775,6 +937,521 @@ class ReportValidationTests(unittest.TestCase):
         corrupt["marginal"]["comparison"]["candidate_over_baseline"] *= 2
         with self.assertRaisesRegex(ValueError, "comparison"):
             abba_report.validate_report(corrupt)
+
+
+class RunnerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.launcher_root = tempfile.TemporaryDirectory()
+        cls.launcher = vt_run.build_launcher(
+            Path(cls.launcher_root.name), {}
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.launcher_root.cleanup()
+
+    def test_execute_sample_records_success_and_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            revisions = _fake_revisions(root)
+            cfg = abba.configuration("S1", size=3, workers=2)
+            ok = _write_fake_script(root / "ok", "ok")
+            success = abba.execute_sample(
+                self.launcher,
+                ok,
+                "S1",
+                cfg,
+                "A",
+                revisions["A"],
+                phase="measured",
+                block=0,
+                slot=0,
+                sequence=0,
+                timeout=30,
+            )
+            self.assertEqual(success["status"], "measured")
+            self.assertEqual(success["exit_status"], 0)
+            self.assertTrue(success["checksum_valid"])
+            self.assertEqual(success["verification"]["checksum"], 6)
+            self.assertGreater(success["metrics"]["peak_rss_bytes"], 0)
+            self.assertEqual(success["metrics"]["elapsed_ns"], 10000)
+            self.assertIsNone(success["size"])
+
+            failure_script = _write_fake_script(root / "fail", "fail")
+            failure = abba.execute_sample(
+                self.launcher,
+                failure_script,
+                "S1",
+                cfg,
+                "B",
+                revisions["B"],
+                phase="measured",
+                block=0,
+                slot=1,
+                sequence=1,
+                timeout=30,
+            )
+            self.assertEqual(failure["status"], "failed")
+            self.assertEqual(failure["exit_status"], 3)
+            self.assertFalse(failure["checksum_valid"])
+            self.assertIsNone(failure["metrics"])
+            self.assertIn("exited 3", failure["reason"])
+            self.assertIn("synthetic stdout", failure["stdout_tail"])
+            self.assertIn("synthetic failure", failure["stderr_tail"])
+
+            bad_script = _write_fake_script(root / "bad", "bad_checksum")
+            bad = abba.execute_sample(
+                self.launcher,
+                bad_script,
+                "S1",
+                cfg,
+                "A",
+                revisions["A"],
+                phase="measured",
+                block=0,
+                slot=0,
+                sequence=2,
+                timeout=30,
+            )
+            self.assertEqual(bad["status"], "failed")
+            self.assertEqual(bad["exit_status"], 0)
+            self.assertFalse(bad["checksum_valid"])
+            self.assertIsNone(bad["verification"])
+            self.assertIn("verification failed", bad["reason"])
+            self.assertIn("checksum", bad["reason"])
+
+    def test_configuration_abba_order_and_feature_gating(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            revisions = _fake_revisions(root)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            s1 = abba.workload_spec(
+                "S1", abba.configuration("S1", size=3, workers=2)
+            )
+            with mock.patch.object(
+                abba,
+                "compile_workload",
+                side_effect=_fake_compile_factory(),
+            ):
+                case, failures = abba.run_configuration(
+                    s1,
+                    revisions,
+                    scratch,
+                    {},
+                    self.launcher,
+                    {},
+                    blocks=2,
+                    warmups=2,
+                    bootstrap_resamples=100,
+                    bootstrap_seed=7,
+                    timeout=30,
+                )
+            self.assertEqual(failures, [])
+            self.assertEqual(case["status"], "measured")
+            self.assertEqual(case["revisions"]["A"]["status"], "measured")
+            self.assertEqual(case["revisions"]["B"]["status"], "measured")
+            self.assertTrue(all(block["complete"] for block in case["blocks"]))
+            self.assertEqual(
+                case["statistics"]["complete_blocks"], 2
+            )
+            self.assertFalse(case["statistics"]["minimum_met"])
+            self.assertAlmostEqual(
+                case["statistics"]["metrics"]["elapsed_ns"][
+                    "median_paired_ratio"
+                ],
+                1.0,
+            )
+            warmups = [
+                run for run in case["runs"] if run["phase"] == "warmup"
+            ]
+            self.assertEqual(
+                [run["revision"] for run in warmups],
+                ["A", "B", "B", "A"],
+            )
+            self.assertEqual(
+                [run["warmup_index"] for run in warmups],
+                [0, 0, 1, 1],
+            )
+            for block_index in range(2):
+                measured = sorted(
+                    (
+                        run
+                        for run in case["runs"]
+                        if run["phase"] == "measured"
+                        and run["block"] == block_index
+                    ),
+                    key=lambda run: run["slot"],
+                )
+                self.assertEqual(
+                    [run["revision"] for run in measured],
+                    ["A", "B", "B", "A"],
+                )
+                self.assertEqual(
+                    [run["sequence"] for run in measured],
+                    sorted(run["sequence"] for run in measured),
+                )
+
+            provider_path = (
+                Path(revisions["B"]["std"]).parent
+                / "runtime"
+                / "native"
+                / "rt_sched_tpc.c"
+            )
+            provider_path.write_text("", encoding="utf-8")
+            t1 = abba.workload_spec(
+                "T1",
+                abba.configuration(
+                    "T1", size=3, workers=2, shards=2, mode="tpc"
+                ),
+            )
+            with mock.patch.object(
+                abba,
+                "compile_workload",
+                side_effect=_fake_compile_factory(),
+            ):
+                feature, feature_failures = abba.run_configuration(
+                    t1,
+                    revisions,
+                    scratch,
+                    {},
+                    self.launcher,
+                    {},
+                    blocks=2,
+                    warmups=1,
+                    bootstrap_resamples=100,
+                    bootstrap_seed=7,
+                    timeout=30,
+                )
+            self.assertEqual(feature_failures, [])
+            self.assertEqual(feature["status"], "feature_unavailable")
+            self.assertEqual(
+                feature["revisions"]["A"]["status"], "feature_unavailable"
+            )
+            self.assertEqual(
+                feature["revisions"]["B"]["status"], "measured"
+            )
+            self.assertIsNone(feature["statistics"])
+            self.assertTrue(
+                all(not block["complete"] for block in feature["blocks"])
+            )
+            self.assertFalse(
+                any(run["revision"] == "A" for run in feature["runs"])
+            )
+            self.assertEqual(
+                sum(
+                    run["revision"] == "B" and run["phase"] == "measured"
+                    for run in feature["runs"]
+                ),
+                4,
+            )
+            self.assertEqual(
+                sum(
+                    run["revision"] == "B" and run["phase"] == "warmup"
+                    for run in feature["runs"]
+                ),
+                1,
+            )
+
+    def test_run_abba_end_to_end_and_main_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            revisions = _fake_revisions(
+                root, providers_b=("rt_sched_tpc.c",)
+            )
+            specs = [
+                abba.workload_spec(
+                    "S1", abba.configuration("S1", size=3, workers=2)
+                ),
+                abba.workload_spec(
+                    "T1",
+                    abba.configuration(
+                        "T1", size=3, workers=2, shards=2, mode="tpc"
+                    ),
+                ),
+            ]
+            output_dir = root / "out"
+            argv = _test_cli_args(output_dir, **{"--warmups": "1"})
+            args = abba.build_parser().parse_args(argv)
+            with (
+                mock.patch.object(
+                    abba, "matrix_specs", return_value=specs
+                ),
+                mock.patch.object(
+                    abba,
+                    "_manifest_revisions",
+                    return_value=revisions,
+                ),
+                mock.patch.object(abba, "host_info", return_value=_host()),
+                mock.patch.object(
+                    abba,
+                    "harness_info",
+                    return_value={"revision": "2" * 40, "dirty": False},
+                ),
+                mock.patch.object(
+                    abba,
+                    "compile_workload",
+                    side_effect=_fake_compile_factory(),
+                ),
+            ):
+                report = abba.run_abba(args)
+            self.assertEqual(report["status"], "complete")
+            self.assertEqual(report["failures"], [])
+            self.assertEqual(
+                [case["id"] for case in report["cases"]],
+                ["S1-3", "T1"],
+            )
+            self.assertEqual(
+                [case["status"] for case in report["cases"]],
+                ["measured", "feature_unavailable"],
+            )
+            self.assertEqual(
+                report["cases"][1]["revisions"]["A"]["status"],
+                "feature_unavailable",
+            )
+            self.assertEqual(
+                report["cases"][1]["revisions"]["B"]["status"], "measured"
+            )
+            self.assertEqual(report["marginal"]["sizes"], [10, 20])
+            self.assertEqual(len(report["marginal"]["runs"]), 4)
+            self.assertEqual(
+                report["marginal"]["revisions"]["A"]["status"], "measured"
+            )
+            self.assertEqual(
+                report["marginal"]["revisions"]["B"]["status"], "measured"
+            )
+            self.assertEqual(
+                [point["size"] for point in report["marginal"]["revisions"]["A"]["points"]],
+                [10, 20],
+            )
+            self.assertEqual(
+                report["manifest"]["revisions"]["A"]["compiler_sha256_verified"],
+                report["manifest"]["revisions"]["A"]["compiler_sha256"],
+            )
+            abba_report.validate_report(report)
+            with mock.patch.object(abba, "run_abba", return_value=report):
+                code = abba.main(argv)
+            self.assertEqual(code, 0)
+            json_path = output_dir / "abba-report.json"
+            md_path = output_dir / "abba-report.md"
+            self.assertTrue(json_path.is_file())
+            self.assertTrue(md_path.is_file())
+            loaded = json.loads(json_path.read_text(encoding="utf-8"))
+            abba_report.validate_report(loaded)
+            markdown = md_path.read_text(encoding="utf-8")
+            self.assertIn("feature_unavailable", markdown)
+            self.assertIn("B_marginal", markdown)
+
+    def test_run_abba_fails_hard_when_both_supported_feature_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            revisions = _fake_revisions(
+                root,
+                providers_a=("rt_sched_tpc.c",),
+                providers_b=("rt_sched_tpc.c",),
+            )
+            spec = abba.workload_spec(
+                "T1",
+                abba.configuration(
+                    "T1", size=3, workers=2, shards=2, mode="tpc"
+                ),
+            )
+            output_dir = root / "failed-out"
+            argv = _test_cli_args(
+                output_dir,
+                **{
+                    "--blocks": "1",
+                    "--warmups": "1",
+                },
+            )
+            args = abba.build_parser().parse_args(argv)
+            with (
+                mock.patch.object(
+                    abba, "matrix_specs", return_value=[spec]
+                ),
+                mock.patch.object(
+                    abba,
+                    "_manifest_revisions",
+                    return_value=revisions,
+                ),
+                mock.patch.object(abba, "host_info", return_value=_host()),
+                mock.patch.object(
+                    abba,
+                    "harness_info",
+                    return_value={"revision": "2" * 40, "dirty": False},
+                ),
+                mock.patch.object(
+                    abba,
+                    "compile_workload",
+                    side_effect=_fake_compile_factory(
+                        {("B", "T1"): "fail"}
+                    ),
+                ),
+            ):
+                report = abba.run_abba(args)
+            self.assertEqual(report["status"], "failed")
+            self.assertTrue(report["failures"])
+            case = report["cases"][0]
+            self.assertEqual(case["status"], "failed")
+            self.assertNotEqual(case["status"], "feature_unavailable")
+            self.assertEqual(case["revisions"]["B"]["status"], "failed")
+            self.assertIsNone(case["statistics"])
+            failed_runs = [
+                run for run in case["runs"] if run["status"] == "failed"
+            ]
+            self.assertEqual(len(failed_runs), 1)
+            self.assertEqual(failed_runs[0]["exit_status"], 3)
+            self.assertIn("synthetic failure", failed_runs[0]["stderr_tail"])
+            self.assertTrue(
+                all(not block["complete"] for block in case["blocks"])
+            )
+            abba_report.validate_report(report)
+            with mock.patch.object(abba, "run_abba", return_value=report):
+                code = abba.main(argv)
+            self.assertEqual(code, 1)
+            written = json.loads(
+                (output_dir / "abba-report.json").read_text(encoding="utf-8")
+            )
+            abba_report.validate_report(written)
+
+    def test_marginal_auditor_formula_and_failure_preservation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            revisions = _fake_revisions(root)
+            scratch = root / "scratch"
+            scratch.mkdir()
+            with mock.patch.object(
+                abba,
+                "compile_workload",
+                side_effect=_fake_compile_factory(),
+            ):
+                marginal, failures = abba.run_marginal_auditor(
+                    revisions,
+                    scratch,
+                    {},
+                    self.launcher,
+                    {},
+                    sizes=[10, 20],
+                    samples_per_size=2,
+                    timeout=30,
+                    workers=2,
+                )
+            self.assertEqual(failures, [])
+            self.assertEqual(
+                [run["sequence"] for run in marginal["runs"]],
+                list(range(8)),
+            )
+            for size in (10, 20):
+                runs = [
+                    run for run in marginal["runs"] if run["size"] == size
+                ]
+                self.assertEqual(
+                    [run["revision"] for run in runs],
+                    ["A", "B", "B", "A"],
+                )
+            for side in ("A", "B"):
+                revision = marginal["revisions"][side]
+                self.assertEqual(revision["status"], "measured")
+                self.assertEqual(
+                    [point["size"] for point in revision["points"]],
+                    [10, 20],
+                )
+                self.assertTrue(
+                    all(len(point["run_indices"]) == 2 for point in revision["points"])
+                )
+                self.assertEqual(len(revision["marginal"]), 1)
+                self.assertEqual(
+                    revision["marginal"][0]["formula"],
+                    abba_report.MARGINAL_FORMULA,
+                )
+            report = copy.deepcopy(_base_report())
+            report["marginal"] = marginal
+            abba_report.validate_report(report)
+
+            failed_scratch = root / "failed-scratch"
+            failed_scratch.mkdir()
+            with mock.patch.object(
+                abba,
+                "compile_workload",
+                side_effect=_fake_compile_factory(
+                    {("B", "S2"): "fail"}
+                ),
+            ):
+                failed_marginal, failed_records = (
+                    abba.run_marginal_auditor(
+                        revisions,
+                        failed_scratch,
+                        {},
+                        self.launcher,
+                        {},
+                        sizes=[10, 20],
+                        samples_per_size=1,
+                        timeout=30,
+                        workers=2,
+                    )
+                )
+            self.assertEqual(len(failed_records), 1)
+            self.assertEqual(failed_records[0]["source"], "marginal")
+            self.assertEqual(failed_records[0]["revision"], "B")
+            self.assertEqual(failed_records[0]["size"], 10)
+            self.assertEqual(
+                failed_marginal["revisions"]["A"]["status"], "measured"
+            )
+            self.assertEqual(
+                failed_marginal["revisions"]["B"]["status"], "failed"
+            )
+            self.assertIsNone(
+                failed_marginal["revisions"]["B"]["linear"]
+            )
+            self.assertEqual(
+                failed_marginal["revisions"]["B"]["marginal"], []
+            )
+            self.assertIsNone(
+                failed_marginal["comparison"]["candidate_over_baseline"]
+            )
+            report = copy.deepcopy(_base_report())
+            report["marginal"] = failed_marginal
+            report["failures"] = failed_records
+            report["status"] = "failed"
+            abba_report.validate_report(report)
+
+    def test_cli_defaults_and_size_validation(self):
+        parser = abba.build_parser()
+        args = parser.parse_args(
+            [
+                "--baseline-compiler",
+                "/tmp/a/kova",
+                "--baseline-std",
+                "/tmp/a/std",
+                "--baseline-label",
+                "0.5.1",
+                "--candidate-compiler",
+                "/tmp/b/kova",
+                "--candidate-std",
+                "/tmp/b/std",
+                "--candidate-label",
+                "0.5.2",
+                "--output-dir",
+                "/tmp/out",
+            ]
+        )
+        self.assertEqual(args.matrix, "smoke")
+        self.assertIsNone(args.blocks)
+        self.assertEqual(args.warmups, 2)
+        self.assertEqual(args.order, "ABBA")
+        self.assertEqual(
+            args.marginal_sizes, [10000, 50000, 100000]
+        )
+        self.assertEqual(
+            abba.parse_sizes("10000,50000,100000,1000000"),
+            [10000, 50000, 100000, 1000000],
+        )
+        for invalid in ("10,10", "0,10", "1000001", "10"):
+            with self.subTest(invalid=invalid), self.assertRaises(
+                Exception
+            ):
+                abba.parse_sizes(invalid)
 
 
 if __name__ == "__main__":
