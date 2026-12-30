@@ -4912,7 +4912,23 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
-    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, root_entry, dep_roots, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only, false) catch err_msg { return qbuild_err(err_msg) }
+    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, root_entry, dep_roots, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only, false) catch err_msg {
+        // Header integrity failures happen before a graph exists. Report them
+        // through the same JSON protocol as semantic fact decoding failures.
+        let prefix = "invalid or incompatible package metadata, rebuild "
+        if plan.command == "check" && (driver_option(plan, "--format") == Some("json") || driver_has_option(plan, "--json")) &&
+           starts_with(err_msg, prefix) {
+            let errors = DomainVec[QbuildImportDiag].new()
+            defer errors.destroy()
+            errors.push(QbuildImportDiag {
+                code: "KFCT0003", is_error: true, file: str_slice(err_msg, str_len(prefix), str_len(err_msg)),
+                line: 1, col: 1, package: "", message: err_msg,
+            })
+            qbuild_check_json_import_diags(errors, input)
+            return 1
+        }
+        return qbuild_err(err_msg)
+    }
     let abi_target = qbuild_resolve_direct_triple(target_triple)
     let mut package_abi = ""
     // Only library objects need to match a separately emitted metadata header.
