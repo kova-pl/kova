@@ -50,29 +50,105 @@ extern "C" fn keel_os_thread_start(thread: *mut usize, entry: ThreadAction, ctx:
 extern "C" fn keel_os_thread_join(thread: usize)
 extern "C" fn keel_tls_register(cell: *const usize, destroy: ThreadAction)
 
-fn after_zstd_teardown(ctx: *mut usize) {
+fn roundtrip_at_exit(ctx: *mut usize) {
     roundtrip() catch { return }
     unsafe { *ctx = 1 }
 }
 
-fn prime_zstd(ctx: *mut usize) {
+fn register_teardown(ctx: *mut usize) {
     // TLS destructors run last-in, first-out. Register before touching either cache.
-    unsafe { keel_tls_register(ctx, after_zstd_teardown) }
+    unsafe { keel_tls_register(ctx, roundtrip_at_exit) }
+}
+
+fn prime_zstd(ctx: *mut usize) {
+    register_teardown(ctx)
     let frame = zstd_compress("prime".as_bytes(), 1) catch { assert(false); return }
     let plain = zstd_decompress(frame.as_slice(), 16) catch { assert(false); return }
     assert(plain.eq("prime".as_bytes()))
 }
 
 // Run with --sanitize=leak to catch contexts orphaned by a successful round trip.
-@test
-fn one_shot_after_zstd_teardown() {
-    let mut ran: usize = 0
+fn check_teardown(entry: ThreadAction, initial: usize) {
+    let mut state = initial
     let mut thread: usize = 0
     unsafe {
         let handle = builtin.stack_addr(thread)
-        let result = builtin.stack_addr(ran)
-        assert(keel_os_thread_start(handle, prime_zstd, result))
+        let result = builtin.stack_addr(state)
+        assert(keel_os_thread_start(handle, entry, result))
         keel_os_thread_join(*handle)
         assert(*result == 1)
+    }
+}
+
+@test
+fn one_shot_after_zstd_teardown() {
+    check_teardown(prime_zstd, 0)
+}
+
+@test
+fn first_use_during_tls_teardown() {
+    check_teardown(register_teardown, 0)
+}
+
+// pthread_key_t is unsigned long on Darwin and unsigned int on Linux.
+@cfg(target_os: "macos")
+extern "C" fn pthread_key_create(key: *mut usize, destroy: ThreadAction) -> i32
+@cfg(target_os: "macos")
+extern "C" fn pthread_setspecific(key: usize, value: *mut usize) -> i32
+@cfg(target_os: "macos")
+extern "C" fn pthread_key_delete(key: usize) -> i32
+
+@cfg(target_os: "linux")
+extern "C" fn pthread_key_create(key: *mut u32, destroy: ThreadAction) -> i32
+@cfg(target_os: "linux")
+extern "C" fn pthread_setspecific(key: u32, value: *mut usize) -> i32
+@cfg(target_os: "linux")
+extern "C" fn pthread_key_delete(key: u32) -> i32
+
+@cfg(target_os: "macos")
+fn pthread_key(value: usize) -> usize { return value }
+@cfg(target_os: "linux")
+fn pthread_key(value: usize) -> u32 { return builtin.lossy_to[u32](value) }
+
+@cfg(target_family: "unix")
+fn mark_drained(ctx: *mut usize) {
+    unsafe { *ctx = 0 }
+}
+
+// Keep the key in the worker state until the PAL drains. Zero means ready
+// for the first Zstd call and one records a successful round trip.
+@cfg(target_family: "unix")
+fn arm_foreign_key(ctx: *mut usize) {
+    unsafe {
+        let key = pthread_key(*ctx - 2)
+        assert(pthread_setspecific(key, ctx) == 0)
+    }
+}
+
+@cfg(target_family: "unix")
+fn foreign_destructor(ctx: *mut usize) {
+    // POSIX leaves key order unspecified. Retry next pass if the PAL hasn't drained.
+    if unsafe { *ctx } != 0 {
+        arm_foreign_key(ctx)
+        return
+    }
+    roundtrip_at_exit(ctx)
+}
+
+@cfg(target_family: "unix")
+fn leave_zstd_cold(ctx: *mut usize) {
+    unsafe { keel_tls_register(ctx, mark_drained) }
+    arm_foreign_key(ctx)
+}
+
+@cfg(target_family: "unix")
+@test
+fn first_use_after_tls_drain() {
+    let mut key = pthread_key(0)
+    unsafe {
+        let slot = builtin.stack_addr(key)
+        assert(pthread_key_create(slot, foreign_destructor) == 0)
+        check_teardown(leave_zstd_cold, builtin.to[usize](*slot) + 2)
+        assert(pthread_key_delete(*slot) == 0)
     }
 }
