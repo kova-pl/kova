@@ -1,3 +1,4 @@
+// verify_cmd: cc -std=c11 -Wall -Wextra -Iruntime/abi/include -Iruntime/native -Iruntime/obs -c runtime/native/rt_sched_tpc.c -o /tmp/c2_tpc.o && python3 -B -m py_compile tests/g11/1d/run_diff_matrix.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 #include "rt_sched_tpc.h"
 #include "kova/runtime/rt_conc.h"
 #include <stdlib.h>
