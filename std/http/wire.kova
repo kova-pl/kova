@@ -487,6 +487,7 @@ pub struct HttpBodyReader {
     remaining: i64,
     budget: i64,
     overhead_budget: i64,
+    scratch: Bytes,
     chunked: bool,
     chunk_end: bool,
     request: bool = false,
@@ -501,10 +502,15 @@ impl HttpBodyReader {
         close_after: bool,
     ) -> Result[HttpBodyReader, HttpErr] {
         if socket.limits.body_bytes < 0 || length > socket.limits.body_bytes { return Err(HttpErr.MessageTooLarge) }
+        let mut scratch = Bytes.new()
+        if chunked {
+            scratch = Bytes.try_with_capacity(64) catch { return Err(HttpErr.OutOfMemory) }
+        }
         socket.set_body_incomplete(length > 0 || chunked || close_delimited)
         return Ok(HttpBodyReader {
             socket: socket, remaining: length, budget: socket.limits.body_bytes,
             overhead_budget: max_chunk_overhead_bytes(),
+            scratch: scratch,
             chunked: chunked, chunk_end: false, close_delimited: close_delimited,
             close_after: close_after, done: false,
         })
@@ -517,44 +523,42 @@ impl HttpBodyReader {
         return 0
     }
 
-    fn read_chunk_line(mut self, mut line: Bytes) -> Result[void, HttpErr] {
-        line.clear()
+    fn read_chunk_line(mut self) -> Result[void, HttpErr] {
+        self.scratch.clear()
         let handle = self.socket.handle.raw()
         let max_line = scan_min(max_head_bytes(), self.overhead_budget + 1)
         while true {
             self.socket.prepare_op_wire()?
-            let room = max_line - line.len()
+            let room = max_line - self.scratch.len()
             if room <= 0 { return Err(HttpErr.MessageTooLarge) }
             let used = unsafe { keel_http_wire_read_to_close(handle, room) }
             if used < 0 { return Err(http_wire_error(used)) }
             if used == 0 { return Err(HttpErr.Incomplete) }
             let address = unsafe { keel_http_wire_scan_data(handle) }
             let lf = scan_find(address, 0, used, 10)
-            let _ = http_wire_read(handle, mut line, if lf < 0 { used } else { lf + 1 })?
+            let _ = http_wire_read(handle, mut self.scratch, if lf < 0 { used } else { lf + 1 })?
             self.socket.check_op_after_io()?
             if lf >= 0 {
-                if line.len() < 2 || line.at(line.len() - 2) != Some(13) { return Err(HttpErr.Malformed) }
-                if line.len() > self.overhead_budget { return Err(HttpErr.MessageTooLarge) }
-                self.overhead_budget -= line.len()
+                if self.scratch.len() < 2 || self.scratch.at(self.scratch.len() - 2) != Some(13) { return Err(HttpErr.Malformed) }
+                if self.scratch.len() > self.overhead_budget { return Err(HttpErr.MessageTooLarge) }
+                self.overhead_budget -= self.scratch.len()
                 return Ok(void)
             }
-            if line.len() > self.overhead_budget { return Err(HttpErr.MessageTooLarge) }
+            if self.scratch.len() > self.overhead_budget { return Err(HttpErr.MessageTooLarge) }
         }
         return Err(HttpErr.Incomplete)
     }
 
     fn next_chunk(mut self) -> Result[void, HttpErr] {
-        let mut line = Bytes.try_with_capacity(64) catch { return Err(HttpErr.OutOfMemory) }
-        defer line.drop()
         if self.chunk_end {
-            self.read_chunk_line(mut line)?
-            if line.len() != 2 { return Err(HttpErr.Malformed) }
+            self.read_chunk_line()?
+            if self.scratch.len() != 2 { return Err(HttpErr.Malformed) }
         }
-        self.read_chunk_line(mut line)?
+        self.read_chunk_line()?
         self.remaining = read_chunk_size(
-            http_bytes_address(line.as_slice()),
+            http_bytes_address(self.scratch.as_slice()),
             0,
-            line.len() - 2,
+            self.scratch.len() - 2,
             self.budget,
         )?
         if self.remaining != 0 {
@@ -564,14 +568,14 @@ impl HttpBodyReader {
         self.trailers = true
         let mut trailers = 0
         while true {
-            self.read_chunk_line(mut line)?
-            if line.len() == 2 { break }
-            trailers += line.len()
+            self.read_chunk_line()?
+            if self.scratch.len() == 2 { break }
+            trailers += self.scratch.len()
             if trailers > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
             if !scan_trailer(
-                http_bytes_address(line.as_slice()),
+                http_bytes_address(self.scratch.as_slice()),
                 0,
-                line.len() - 2,
+                self.scratch.len() - 2,
             ) { return Err(HttpErr.Malformed) }
         }
         let _ = self.finish()
@@ -646,6 +650,11 @@ impl HttpBodyReader {
             if count == 0 { return Ok(move body) }
         }
     }
+
+}
+
+impl Drop for HttpBodyReader {
+    fn drop(move self) -> void { self.scratch.drop() }
 }
 
 impl Reader for HttpBodyReader {
