@@ -106,24 +106,34 @@ fn driver_link_arg_is_syslib(arg: String) -> bool {
 }
 
 pub fn driver_link_args_usage() -> String {
-    return "Usage: kova print-link-args [--target=<triple>] [--emit-obj-runtime] [--size] [--strip-diagnostics] [--compact-rt] [--crt=static|system-ucrt] [--json]\n" +
+    return "Usage: kova print-link-args [--target=<triple>] [--emit-obj-runtime] [--size] [--strip-diagnostics] [--compact-rt] [--crt=static|system-ucrt] [--allocator=auto|system|mimalloc] [--link-lib=<arg>] [--json]\n" +
         "Append these arguments after your objects with cc/c++ on Unix, link.exe on Windows, or wasm-ld for Wasm.\n" +
         "--emit-obj-runtime explicitly requests the native runtime for build --emit-obj (the native default).\n" +
         "--size adds linker dead-strip/ICF flags and prefers libkova_rt_compact.a when present.\n" +
         "--strip-diagnostics adds linker debug-strip flags.\n" +
         "--compact-rt requires libkova_rt_compact.a.\n" +
         "--crt=static|system-ucrt selects the Windows CRT linkage (system-ucrt links built-in ucrtbase.dll).\n" +
+        "--allocator=auto|system|mimalloc selects the system allocator PAL (auto uses mimalloc on Linux static-musl non-size builds when present).\n" +
         "Use --json to pass the args array directly to a linker or handle paths that contain spaces.\n"
 }
 
 pub fn driver_link_args(plan: DriverCommandPlan) -> Result[String, String] {
     let args = DomainVec[String].new()
     defer args.drop()
+    let mut libraries = Buf.new()
+    for opt in plan.options {
+        if opt.name == "--link-lib" && opt.value != "" {
+            libraries.push_str(opt.value)
+            libraries.push_str("\n")
+        }
+    }
     let opts = LilExternalLinkOptions {
         size_opt: driver_has_option(plan, "--size"),
         strip_diagnostics: driver_has_option(plan, "--strip-diagnostics"),
         compact_rt: driver_has_option(plan, "--compact-rt"),
         crt_mode: driver_option(plan, "--crt") ?? "",
+        allocator_mode: driver_option(plan, "--allocator") ?? "",
+        libraries: libraries.into_string(),
     }
     let target = lil_external_link_args_with_options(args, driver_option(plan, "--target") ?? "",
         driver_has_option(plan, "--emit-obj-runtime"), opts)?
@@ -135,12 +145,17 @@ pub fn driver_link_args(plan: DriverCommandPlan) -> Result[String, String] {
         let windows = host_os() == "windows"
         let linker = if wasm { "wasm-ld" } else if windows { "link.exe" } else { "cc" }
         let mut has_compact = false
+        let mut has_mimalloc = false
         for arg in args {
             if ends_with(arg, "libkova_rt_compact.a") || ends_with(arg, "kova_rt_compact.lib") {
                 has_compact = true
             }
+            if ends_with(arg, "libkova_rt_alloc_mimalloc.a") || ends_with(arg, "kova_rt_alloc_mimalloc.lib") {
+                has_mimalloc = true
+            }
         }
         let runtime_profile = if wasm { "wasm" } else if has_compact { "compact" } else { "full" }
+        let allocator = if wasm { "none" } else if has_mimalloc { "mimalloc" } else { "system" }
         let crt = if wasm { "none" }
             else if windows {
                 if opts.crt_mode != "" { opts.crt_mode } else { unsafe { keel_rt_host_win_crt() } }
@@ -191,6 +206,7 @@ pub fn driver_link_args(plan: DriverCommandPlan) -> Result[String, String] {
         for arg in args { json.elem_str(arg) }
         json.end_array()
         json.field_str("runtime_profile", runtime_profile)
+        json.field_str("allocator", allocator)
         json.field_str("crt", crt)
         json.end_object()
         return Ok(json.finish() + "\n")

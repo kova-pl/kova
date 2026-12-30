@@ -22,6 +22,7 @@ pub struct LilRoots {
     pub runtime: String = "",
     pub crypto: String = "",
     pub compact: String = "",
+    pub alloc: String = "",
     pub sdk: String = "",
     pub backend_rsp: String = "",
 }
@@ -31,6 +32,8 @@ pub struct LilNativeRuntimeLibs {
     pub kova_core: String,
     pub crypto: String,
     pub compact: String,
+    pub alloc: String = "",
+    pub allocator: String = "system",
 }
 
 extern "C" fn keel_rt_host_executable_access(path: String) -> i32
@@ -472,6 +475,9 @@ pub fn lil_append_inputs(args: DomainVec[String], libraries: String, format: Str
             } else {
                 args.push("--rpath=" + rpath)
             }
+        } else if lil_extract_stack_size_value(arg) != "" {
+            args.push("-z")
+            args.push("stack-size=" + lil_extract_stack_size_value(arg))
         } else { args.push(arg) }
     }
     return Ok(void)
@@ -651,8 +657,73 @@ pub fn lil_compact_rt_compatible(options: LilBackendOptions, shared: bool, sess:
            !sess.crash_out_set && !sess.bench_build
 }
 
+pub fn lil_allocator_mode_valid(mode: String) -> bool {
+    return mode == "" || mode == "auto" || mode == "system" || mode == "mimalloc"
+}
+
+pub fn lil_find_alloc_mimalloc_archive(roots: LilRoots, full_rt: String, sess: CompileSessionConfig) -> String {
+    let windows = unsafe { keel_rt_host_os() } == "windows"
+    let installed = "libkova_rt_alloc_mimalloc.a"
+    let built = if windows { "kova_rt_alloc_mimalloc.lib" } else { installed }
+    let exe = lil_executable_dir(roots)
+    let configured = lil_normal_path(sess.rt_lib)
+    let resolved = if configured == "" { "" } else { unsafe { keel_rt_host_realpath(configured) } }
+    let override = if resolved != "" { lil_normal_path(resolved) } else { configured }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    if full_rt != "" { lil_add_dir(paths, host_path_dirname(full_rt), installed, built) }
+    lil_add_dir(paths, exe, installed, built)
+    if override != "" { lil_add_dir(paths, host_path_dirname(override), installed, built) }
+    if exe != "" { lil_add_dir(paths, host_path_join(host_path_dirname(exe), "lib"), installed, built) }
+    lil_add_path(paths, roots.alloc)
+    for path in paths { if lil_file_exists(path) { return path } }
+    return ""
+}
+
+fn lil_resolve_linux_static_sysroot_for_opts(options: LilBackendOptions, roots: LilRoots,
+                                              shared: bool, sess: CompileSessionConfig) -> String {
+    let format = unsafe { keel_rt_host_os() }
+    if format != "linux" || shared || options.sanitizer != 0 { return "" }
+    let arch = if options.target != "" {
+        if str_starts_with(options.target, "aarch64") { "aarch64" } else { "x86_64" }
+    } else {
+        unsafe { keel_rt_host_arch() }
+    }
+    return lil_resolve_linux_static_sysroot(arch, roots, shared, options.libraries, false, options.libc_mode, sess)
+}
+
+pub fn lil_resolve_allocator(mode: String, is_static_musl: bool, options: LilBackendOptions,
+                             roots: LilRoots, full_rt: String, sess: CompileSessionConfig) -> Result[(String, String), String] {
+    if !lil_allocator_mode_valid(mode) {
+        return Err("invalid --allocator value `" + mode + "` (expected auto, system, or mimalloc)")
+    }
+    if mode == "mimalloc" {
+        if contains(options.target, "-linux-android") {
+            return Err("--allocator=mimalloc is not yet supported on Android targets")
+        }
+        if options.sanitizer != 0 || options.sanitize_mem {
+            return Err("--allocator=mimalloc cannot be combined with --sanitize")
+        }
+        let archive = lil_find_alloc_mimalloc_archive(roots, full_rt, sess)
+        if archive == "" {
+            return Err("allocator archive `libkova_rt_alloc_mimalloc.a` not found for --allocator=mimalloc")
+        }
+        return Ok(("mimalloc", archive))
+    }
+    if mode == "system" { return Ok(("system", "")) }
+    if is_static_musl && !options.size_opt && !options.compact_rt &&
+       options.sanitizer == 0 && !options.sanitize_mem {
+        let archive = lil_find_alloc_mimalloc_archive(roots, full_rt, sess)
+        if archive != "" { return Ok(("mimalloc", archive)) }
+    }
+    return Ok(("system", ""))
+}
+
 pub fn lil_resolve_native_runtime_libs(roots: LilRoots, options: LilBackendOptions,
                                        shared: bool, sess: CompileSessionConfig) -> Result[LilNativeRuntimeLibs, String] {
+    if !lil_allocator_mode_valid(options.allocator_mode) {
+        return Err("invalid --allocator value `" + options.allocator_mode + "` (expected auto, system, or mimalloc)")
+    }
     let compat_compact = lil_compact_rt_compatible(options, shared, sess)
     if options.compact_rt && !compat_compact {
         if sess.crash_out_set {
@@ -664,15 +735,22 @@ pub fn lil_resolve_native_runtime_libs(roots: LilRoots, options: LilBackendOptio
         return Err("--compact-rt cannot be combined with --shared, --release-symbols=line-tables, or --sanitize")
     }
     let prefer_compact = !options.compact_rt && compat_compact && (options.opt_level > 0 || options.size_opt)
-    if options.compact_rt {
-        return lil_find_native_runtime_libs_for(roots, true, sess)
-    }
-    if prefer_compact && options.size_opt {
-        return Ok(lil_find_native_runtime_libs_for(roots, true, sess) catch {
+    let mut libs = if options.compact_rt {
+        lil_find_native_runtime_libs_for(roots, true, sess)?
+    } else if prefer_compact && options.size_opt {
+        lil_find_native_runtime_libs_for(roots, true, sess) catch {
             lil_find_native_runtime_libs_for(roots, false, sess)?
-        })
+        }
+    } else {
+        lil_find_native_runtime_libs_for(roots, prefer_compact, sess)?
     }
-    return lil_find_native_runtime_libs_for(roots, prefer_compact, sess)
+    let is_static_musl = lil_resolve_linux_static_sysroot_for_opts(options, roots, shared, sess) != ""
+    let (alloc_name, alloc_archive) = lil_resolve_allocator(
+        options.allocator_mode, is_static_musl, options, roots, libs.full, sess,
+    )?
+    libs.allocator = alloc_name
+    libs.alloc = alloc_archive
+    return Ok(libs)
 }
 
 fn lil_is_same_dir(dir: String, norm_other: String, canon_other: String) -> bool {
@@ -770,6 +848,60 @@ fn lil_has_static_link_flag(libraries: String) -> bool {
         if arg == "-static" || arg == "-Bstatic" || arg == "-Wl,-static" || arg == "-Wl,-Bstatic" {
             return true
         }
+    }
+    return false
+}
+
+fn lil_is_valid_stack_size_num(value: String) -> bool {
+    let n = str_len(value)
+    if n == 0 { return false }
+    let mut i: i64 = 0
+    if n > 2 && str_at(value, 0) == 48 && (str_at(value, 1) == 120 || str_at(value, 1) == 88) {
+        i = 2
+        if i >= n { return false }
+        while i < n {
+            let c = str_at(value, i)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+            if !ok { return false }
+            i += 1
+        }
+        return true
+    }
+    while i < n {
+        let c = str_at(value, i)
+        if c < 48 || c > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn lil_extract_stack_size_value(arg: String) -> String {
+    let mut val = ""
+    if str_starts_with(arg, "-Wl,-z,stack-size=") { val = lil_tail(arg, 18) }
+    else if str_starts_with(arg, "-Wl,-zstack-size=") { val = lil_tail(arg, 17) }
+    else if str_starts_with(arg, "-zstack-size=") { val = lil_tail(arg, 13) }
+    else if str_starts_with(arg, "-z,stack-size=") { val = lil_tail(arg, 14) }
+    else { return "" }
+    return if lil_is_valid_stack_size_num(val) { val } else { "" }
+}
+
+fn lil_has_stack_size_flag(libraries: String) -> bool {
+    let lines = domain_split(libraries, "\n")
+    defer lines.drop()
+    let n = lines.len()
+    let mut i: i64 = 0
+    while i < n {
+        let line = lines.index_get(i)
+        let arg = if str_len(line) > 0 && str_at(line, str_len(line) - 1) == 13 { lil_slice(line, 0, str_len(line) - 1) } else { line }
+        if lil_extract_stack_size_value(arg) != "" { return true }
+        if arg == "-z" && i + 1 < n {
+            let next_line = lines.index_get(i + 1)
+            let next_arg = if str_len(next_line) > 0 && str_at(next_line, str_len(next_line) - 1) == 13 { lil_slice(next_line, 0, str_len(next_line) - 1) } else { next_line }
+            if str_starts_with(next_arg, "stack-size=") && lil_is_valid_stack_size_num(lil_tail(next_arg, 11)) {
+                return true
+            }
+        }
+        i += 1
     }
     return false
 }
@@ -1034,6 +1166,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     let enable_icf = (options.opt_level > 0 || options.size_opt) && !sess.no_icf && options.sanitizer == 0
     let debug_fast_link = !options.test_heap_budget && options.opt_level == 0 && !shared && !options.self_link &&
                           options.freestanding_archive == "" && options.sanitizer == 0 &&
+                          libs.alloc == "" &&
                           static_sysroot == "" &&
                           !sess.static_toolchain &&
                           !sess.debug_static_rt
@@ -1109,8 +1242,10 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             args.push("--no-dynamic-linker")
             args.push("--eh-frame-hdr")
             args.push("--gc-sections")
-            args.push("-z")
-            args.push(if options.self_link { "stack-size=33554432" } else { "stack-size=8388608" })
+            if !lil_has_stack_size_flag(options.libraries) {
+                args.push("-z")
+                args.push(if options.self_link { "stack-size=33554432" } else { "stack-size=8388608" })
+            }
             let start_crt = if static_pie { rcrt } else { host_path_join(static_sysroot, "crt1.o") }
             args.push(start_crt)
             args.push(host_path_join(static_sysroot, "crti.o"))
@@ -1186,15 +1321,27 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         lil_append_runtime_archive(args, libs.crypto, format, shared, is_macos)
         if options.obs_mode != "off" { args.push(libs.full) }
     } else if format == "windows" {
+        if libs.alloc != "" {
+            args.push("/include:keel_mem_sys_pal_alloc")
+            args.push(libs.alloc)
+        }
         args.push(libs.full)
         if libs.kova_core != "" { args.push(libs.kova_core) }
         args.push(libs.crypto)
     } else {
         // The static runtime serves this image's exports without adding its own
         // entry points to the shared library's public ABI.
+        // Force-extract mimalloc's PAL TU before scanning libkova_rt.a so even a
+        // merged single-pass SDK archive never shadows mimalloc with system PAL.
+        if libs.alloc != "" {
+            args.push("-u")
+            args.push(if is_macos { "_keel_mem_sys_pal_alloc" } else { "keel_mem_sys_pal_alloc" })
+            lil_append_runtime_archive(args, libs.alloc, format, shared, is_macos)
+        }
         lil_append_runtime_archive(args, libs.full, format, shared, is_macos)
         lil_append_runtime_archive(args, libs.kova_core, format, shared, is_macos)
         if format == "linux" && libs.kova_core != "" {
+            if libs.alloc != "" { lil_append_runtime_archive(args, libs.alloc, format, shared, is_macos) }
             lil_append_runtime_archive(args, libs.full, format, shared, is_macos)
         }
         lil_append_runtime_archive(args, libs.crypto, format, shared, is_macos)
@@ -1410,6 +1557,7 @@ pub fn host_llvm_default_roots_for(sess: CompileSessionConfig) -> LilRoots {
         runtime: host_path_join(directory, if windows { "kova_rt.lib" } else { "libkova_rt.a" }),
         crypto: host_path_join(directory, if windows { "kova_crypto_rt.lib" } else { "libkova_crypto_rt.a" }),
         compact: host_path_join(directory, if windows { "kova_rt_compact.lib" } else { "libkova_rt_compact.a" }),
+        alloc: host_path_join(directory, if windows { "kova_rt_alloc_mimalloc.lib" } else { "libkova_rt_alloc_mimalloc.a" }),
     }
 }
 
@@ -1422,6 +1570,8 @@ pub struct LilExternalLinkOptions {
     pub strip_diagnostics: bool = false,
     pub compact_rt: bool = false,
     pub crt_mode: String = "",
+    pub allocator_mode: String = "",
+    pub libraries: String = "",
 }
 
 pub fn lil_external_link_args(args: DomainVec[String], requested: String, object_runtime: bool) -> Result[String, String] {
@@ -1432,6 +1582,9 @@ pub fn lil_external_link_args_with_options(args: DomainVec[String], requested: S
                                            object_runtime: bool, opts: LilExternalLinkOptions) -> Result[String, String] {
     if opts.crt_mode != "" && opts.crt_mode != "static" && opts.crt_mode != "system-ucrt" {
         return Err("invalid --crt value `" + opts.crt_mode + "` (expected static or system-ucrt)")
+    }
+    if !lil_allocator_mode_valid(opts.allocator_mode) {
+        return Err("invalid --allocator value `" + opts.allocator_mode + "` (expected auto, system, or mimalloc)")
     }
     let roots = host_llvm_default_roots()
     let wasm32 = requested == "wasm32-unknown-unknown" || requested == "wasm32-unknown-wasip2" || requested == "wasm32-wasip2"
@@ -1466,11 +1619,14 @@ pub fn lil_external_link_args_with_options(args: DomainVec[String], requested: S
     }
     let sess = compile_session_config_from_env()
     let rt_opts = LilBackendOptions {
+        target: requested,
         opt_level: if opts.size_opt { 4 } else { 0 },
         size_opt: opts.size_opt,
         strip_diagnostics: opts.strip_diagnostics,
         compact_rt: opts.compact_rt,
         crt_mode: opts.crt_mode,
+        allocator_mode: opts.allocator_mode,
+        libraries: opts.libraries,
         session: sess,
     }
     let libs = lil_resolve_native_runtime_libs(roots, rt_opts, false, sess)?
@@ -1488,13 +1644,24 @@ pub fn lil_external_link_args_with_options(args: DomainVec[String], requested: S
     } else if os == "linux" {
         if opts.size_opt { args.push("-Wl,--gc-sections") }
         if opts.strip_diagnostics { args.push("-Wl,--strip-debug") }
+        if lil_resolve_linux_static_sysroot_for_opts(rt_opts, roots, false, sess) != "" &&
+           !lil_has_stack_size_flag(rt_opts.libraries) {
+            args.push("-Wl,-z,stack-size=8388608")
+        }
     } else { return Err("unsupported native linker host " + os) }
     if libs.compact != "" { args.push(libs.compact) }
+    if libs.alloc != "" {
+        if os == "windows" { args.push("/INCLUDE:keel_mem_sys_pal_alloc") }
+        else if os == "macos" || os == "darwin" { args.push("-Wl,-u,_keel_mem_sys_pal_alloc") }
+        else { args.push("-Wl,-u,keel_mem_sys_pal_alloc") }
+        args.push(libs.alloc)
+    }
     args.push(libs.full)
     if libs.kova_core != "" {
         // Build trees and older SDKs still have two archives. The release SDK
         // uses one indexed archive and needs no ELF rescan.
         args.push(libs.kova_core)
+        if os == "linux" && libs.alloc != "" { args.push(libs.alloc) }
         args.push(libs.full)
     }
     args.push(libs.crypto)

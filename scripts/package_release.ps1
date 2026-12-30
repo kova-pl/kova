@@ -55,7 +55,7 @@ try {
     }
 
     # The compiler's relocatable runtime lookup uses these names on every platform.
-    foreach ($runtimeName in @('kova_rt', 'kova_crypto_rt', 'kova_rt_compact', 'kova_rt_obs_stub')) {
+    foreach ($runtimeName in @('kova_rt', 'kova_crypto_rt', 'kova_rt_compact', 'kova_rt_obs_stub', 'kova_rt_alloc_mimalloc')) {
         $runtimeArchive = Join-Path $build "$runtimeName.lib"
         if (-not (Test-Path -LiteralPath $runtimeArchive -PathType Leaf)) {
             $runtimeArchive = Join-Path $build "lib$runtimeName.a"
@@ -90,6 +90,13 @@ try {
         if (Test-Path -LiteralPath $assetPath) {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse
         }
+    }
+    $mimallocLicense = Join-Path $root 'third_party/mimalloc/LICENSE'
+    if ((Test-Path -LiteralPath (Join-Path $lib 'libkova_rt_alloc_mimalloc.a') -PathType Leaf) -and
+        (Test-Path -LiteralPath $mimallocLicense -PathType Leaf)) {
+        $licenseDir = Join-Path $package 'share/licenses'
+        New-Item -ItemType Directory -Force -Path $licenseDir | Out-Null
+        Copy-Item -LiteralPath $mimallocLicense -Destination (Join-Path $licenseDir 'mimalloc-LICENSE.txt')
     }
     # Keep the same runtime source surface as the CMake SDK install.
     $runtimeSources = Get-ChildItem -LiteralPath (Join-Path $root 'runtime') -Recurse -File |

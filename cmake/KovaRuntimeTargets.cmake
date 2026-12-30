@@ -16,7 +16,9 @@ set(_keel_wasm_task_sources runtime/native/rt_task_local.c)
 set(_keel_wasm_loader_source runtime/native/rt_wasm_loader.c)
 
 # The published runtime provides the native core ABI through kova_rt_core.
-set(_kova_native_micro_sources ${_keel_wasm_micro_sources} runtime/native/rt_perf_counters.c runtime/native/rt_mem_caller.c)
+set(_kova_native_micro_sources ${_keel_wasm_micro_sources}
+    runtime/native/rt_mem_alloc_system.c
+    runtime/native/rt_perf_counters.c runtime/native/rt_mem_caller.c)
 set(_kova_native_collections_sources ${_keel_wasm_collections_sources})
 set(_kova_native_bytes_sources ${_keel_wasm_bytes_sources})
 set(_kova_native_core_roots
@@ -281,6 +283,7 @@ set(_keel_runtime_link_scope PUBLIC)
 add_library(kova_rt_core_objects OBJECT
     runtime/core/cpu_features.c
     runtime/native/rt_lightlock.c
+    runtime/native/rt_memops_simd.c
     ${_kova_native_micro_sources}
     ${_keel_wasm_task_sources}
     ${_kova_native_collections_sources}
@@ -514,6 +517,43 @@ add_library(kova_rt_c_core STATIC $<TARGET_OBJECTS:kova_rt_core_objects>)
 add_library(kova_rt_sys STATIC $<TARGET_OBJECTS:kova_rt_sys_objects>)
 set_target_properties(kova_rt_compact_objects kova_rt_core_objects kova_rt_sys_objects
     kova_rt_compact kova_rt_c_core kova_rt_sys PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Embedded LLD links generated executables directly, without the compiler
+# driver's builtins archive. Generate inline atomics for the Linux arm64
+# runtime archives that those executables consume.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(_keel_rt_atomic_flags -mno-outline-atomics)
+endif()
+# Optional pluggable mimalloc PAL archive. Linked ahead of libkova_rt.a when
+# --allocator=mimalloc is selected (or auto on Linux Static-Musl non-size builds).
+# Never define MI_MALLOC_OVERRIDE because src/alloc-override.c checks #if defined().
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mimalloc/src/static.c")
+    add_library(kova_rt_alloc_mimalloc STATIC
+        runtime/native/rt_mem_alloc_mimalloc.c
+        third_party/mimalloc/src/static.c)
+    target_include_directories(kova_rt_alloc_mimalloc PRIVATE
+        runtime/abi/include
+        runtime/native
+        third_party/mimalloc/include)
+    target_compile_definitions(kova_rt_alloc_mimalloc PRIVATE
+        MI_OVERRIDE=0 MI_OSX_ZONE=0 MI_SECURE=0 MI_DEBUG=0 MI_PADDING=0)
+    set_target_properties(kova_rt_alloc_mimalloc PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        target_compile_options(kova_rt_alloc_mimalloc PRIVATE /Gy /utf-8 "$<$<NOT:$<CONFIG:Debug>>:/O2>" /U MI_MALLOC_OVERRIDE)
+        target_compile_definitions(kova_rt_alloc_mimalloc PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    else()
+        target_compile_options(kova_rt_alloc_mimalloc PRIVATE
+            -O2 -UMI_MALLOC_OVERRIDE -ffunction-sections -fdata-sections -fvisibility=hidden
+            -fexceptions ${_keel_rt_atomic_flags})
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_compile_definitions(kova_rt_alloc_mimalloc PRIVATE _GNU_SOURCE)
+        endif()
+        if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+            target_compile_options(kova_rt_alloc_mimalloc PRIVATE "-mmacosx-version-min=14.0")
+        endif()
+    endif()
+    set_property(SOURCE third_party/mimalloc/src/static.c APPEND PROPERTY
+        COMPILE_OPTIONS "$<$<NOT:$<C_COMPILER_ID:MSVC>>:-w>")
+endif()
 # Only the optional recorder member references the safepoint adapter.
 # The off-mode linker leaves both members (including TLS) in the archive.
 set(kova_obs_sources runtime/native/kova_obs_ring.c runtime/native/kova_obs_safepoint.c)
@@ -597,12 +637,6 @@ endif()
 foreach(runtime_archive IN ITEMS kova_rt_c_core kova_rt_sys kova_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
-# Embedded LLD links generated executables directly, without the compiler
-# driver's builtins archive. Generate inline atomics for the Linux arm64
-# runtime archives that those executables consume.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(_keel_rt_atomic_flags -mno-outline-atomics)
-endif()
 foreach(runtime_objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects kova_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE runtime/abi/include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
