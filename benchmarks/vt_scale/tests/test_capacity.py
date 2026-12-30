@@ -132,3 +132,30 @@ class ReverseSizingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate(result, schema)
             summary[field] = removed
+
+class HttpAdapterTests(unittest.TestCase):
+    def test_http_measurement_cannot_claim_capacity_without_debt(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from threading import Thread
+        sys.path.insert(0, str(path.parent))
+        import http_adapter
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'ok')
+            def log_message(self, *args):
+                pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            result = http_adapter.measure(f'http://127.0.0.1:{server.server_port}/',
+                                          50, 3, 2, 100_000_000, 1_000_000_000, 1024, 0,
+                                          dict(throughput=1, p99_ns=1_000_000_000, p999_ns=1_000_000_000))
+            self.assertEqual(result['cases'][0]['summary']['rejected_or_failed'], 0)
+            self.assertIsNone(result['selected'])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
