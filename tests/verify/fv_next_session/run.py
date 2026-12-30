@@ -3,11 +3,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-KOVA = os.environ["KOVA_BIN"]
+if __name__ == "__main__" and len(sys.argv) > 1 and Path(sys.argv[1]).is_dir():
+    KOVA = str(Path(sys.argv.pop(1)).resolve() / "kova")
+else:
+    KOVA = os.environ["KOVA_BIN"]
 
 
 class Session(unittest.TestCase):
@@ -82,7 +86,7 @@ fn positive(x: i32) -> i32 { return x }
     def test_measure_invalidates_both_cache_levels(self):
         self.install('exec z3 "$@"\n')
         src = """
-@requires(x >= 0)
+@requires(x >= 0 && x < 2147483647)
 @ensures(result == x)
 @decreases(x)
 fn same(x: i32) -> i32 { return x }
