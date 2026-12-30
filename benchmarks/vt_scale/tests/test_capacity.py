@@ -196,6 +196,15 @@ class NativeCompactionProbeTests(unittest.TestCase):
                     self.assertEqual((cycle['debt_bytes_start'], cycle['debt_bytes_end'], cycle['net_debt_delta']), (0, 0, 0))
                     self.assertEqual(cycle['timed_ns'] == 0, tier == 'off')
 
+class LiveProcessCpuTests(unittest.TestCase):
+    def test_live_process_cpu_is_monotonic(self):
+        import os
+        sys.path.insert(0, str(path.parent))
+        from process_cpu import process_cpu_ns
+        before = process_cpu_ns(os.getpid())
+        sum(i * i for i in range(100_000))
+        self.assertGreater(process_cpu_ns(os.getpid()), before)
+
 class NativeHttpProbeTests(unittest.TestCase):
     def test_connection_accounting_and_telemetry_tiers(self):
         import http.client
