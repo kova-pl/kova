@@ -1414,7 +1414,9 @@ fn h2c_collect_incomplete_block(ctx: H2cCtx, incomplete: DomainMap[i64, u32], bl
                 if h2c_collect_incomplete_expr(ctx, incomplete, st.data0, ret_hir_ty, depth + 1) { ch = true }
                 if h2c_collect_incomplete_block(ctx, incomplete, st.data1, ret_hir_ty, depth + 1) { ch = true }
             } else if st.kind == HIR_STMT_FOR {
-                if h2c_collect_incomplete_block(ctx, incomplete, st.data2, ret_hir_ty, depth + 1) { ch = true }
+                if h2c_collect_incomplete_expr(ctx, incomplete, st.data0, ret_hir_ty, depth + 1) { ch = true }
+                if h2c_collect_incomplete_expr(ctx, incomplete, st.data2, ret_hir_ty, depth + 1) { ch = true }
+                if h2c_collect_incomplete_block(ctx, incomplete, st.data1, ret_hir_ty, depth + 1) { ch = true }
             }
         }
         i += 1
@@ -1446,7 +1448,9 @@ fn h2c_has_incomplete_let_block(ctx: H2cCtx, blk_id: u32, depth: i64) -> bool {
             } else if st.kind == HIR_STMT_WHILE {
                 if h2c_has_incomplete_let_block(ctx, st.data1, depth + 1) { return true }
             } else if st.kind == HIR_STMT_FOR {
-                if h2c_has_incomplete_let_block(ctx, st.data2, depth + 1) { return true }
+                if h2c_has_incomplete_let_expr(ctx, st.data0, depth + 1) ||
+                   h2c_has_incomplete_let_expr(ctx, st.data2, depth + 1) ||
+                   h2c_has_incomplete_let_block(ctx, st.data1, depth + 1) { return true }
             }
         }
         i += 1
@@ -3000,6 +3004,9 @@ fn h2c_raw_store(ctx: H2cCtx, pb: PodBuilder, lhs: HirExpr) -> bool {
 fn h2c_settle_assignment(mut ctx: H2cCtx, mut pb: PodBuilder, lhs: u32, old: u32,
                          out: DomainVec[u32], rearm: DomainVec[u32], span: AstSpan) -> Result[PodBuilder, String] {
     let row = ctx.hir.exprs.index_get(hir_i64(lhs))
+    let eff_row_ty = if row.kind == HIR_EXPR_LOCAL {
+        h2c_local_eff_hir_ty(pb, row.data0, row.type_id)
+    } else { row.type_id }
     let key = h2c_field_drop_key(ctx, lhs)
     let mut guard = CBPIR_NONE
     let mut subtree = false
@@ -3037,9 +3044,9 @@ fn h2c_settle_assignment(mut ctx: H2cCtx, mut pb: PodBuilder, lhs: u32, old: u32
     let drops = DomainVec[u32].with_capacity(4)
     defer drops.drop()
     if subtree {
-        pb = h2c_emit_guarded_drop_insts(mut ctx, pb, old, row.type_id, key, false, false, drops, span, out)?
+        pb = h2c_emit_guarded_drop_insts(mut ctx, pb, old, eff_row_ty, key, false, false, drops, span, out)?
     } else {
-        pb = h2c_emit_drop_insts(mut ctx, pb, old, row.type_id, drops, span, 0)?
+        pb = h2c_emit_drop_insts(mut ctx, pb, old, eff_row_ty, drops, span, 0)?
     }
     if drops.len() > 0 && guard != CBPIR_NONE {
         let br = h2c_drop_if_live(mut ctx, pb, guard, drops, span, row.kind == HIR_EXPR_LOCAL)?
@@ -3454,19 +3461,19 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let lhs_is_string = h2c_i64(lhs_cb_ty) >= 0 && h2c_i64(lhs_cb_ty) < ctx.pool.types.len() &&
             ctx.pool.types.index_get(h2c_i64(lhs_cb_ty)).kind == CBPIR_TY_STRING
         let string_plus_eq = op == H2C_TOK_PLUS_EQ && lhs_is_string
-        let settle = (op == H2C_TOK_EQ || string_plus_eq) && (ctx.hir.pool.is_unique(lhs_row.type_id) ||
-            h2c_has_drop_glue(ctx.hir, ctx.drop_fn_cache, lhs_row.type_id, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
+        let settle = (op == H2C_TOK_EQ || string_plus_eq) && (ctx.hir.pool.is_unique(eff_lhs_ty) ||
+            h2c_has_drop_glue(ctx.hir, ctx.drop_fn_cache, eff_lhs_ty, 0)) && !h2c_raw_store(ctx, pb, lhs_row)
         // A local FIELD chain has a fixed address. Carry that projection
         // directly to both the old-value drop and the SET across the join.
         // The write index can prove it without retaining mutable aliases.
         // Computed and pointer projections still need an address capture.
-        let direct_field = lhs_row.kind == HIR_EXPR_FIELD && (settle || ctx.hir.pool.is_numeric(lhs_row.type_id)) &&
+        let direct_field = lhs_row.kind == HIR_EXPR_FIELD && (settle || ctx.hir.pool.is_numeric(eff_lhs_ty)) &&
             h2c_field_drop_key(ctx, st.data1) != ""
         let mut place_tag: u32 = CBPIR_XTAG_VALUE
         let mut place_val: u32 = CBPIR_NONE
         let captured = if lhs_row.kind == HIR_EXPR_LOCAL { pb.capture_addr.get(hir_i64(lhs_row.data0)) ?? CBPIR_NONE } else { CBPIR_NONE }
         if captured != CBPIR_NONE {
-            place_val = pb.emit_val(CBPIR_OP_DEREF, 0, h2c_map_ty(ctx, lhs_row.type_id), captured, 0, 0, st.span)
+            place_val = pb.emit_val(CBPIR_OP_DEREF, 0, lhs_cb_ty, captured, 0, 0, st.span)
         } else if lhs_row.kind == HIR_EXPR_LOCAL {
             let sr = h2c_local_sym(mut ctx, pb, lhs_row.data0)?
             place_tag = CBPIR_XTAG_SYM
@@ -3609,14 +3616,12 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
             let ret_hir_ty = if pb.hir_fn_id != HIR_NONE && hir_i64(pb.hir_fn_id) < ctx.hir.funcs.len() {
                 ctx.hir.funcs.index_get(hir_i64(pb.hir_fn_id)).ret_type
             } else { HIR_NONE }
-            let ret_expr = ctx.hir.exprs.index_get(hir_i64(st.data0))
-            if ret_expr.kind == HIR_EXPR_LOCAL && (ret_expr.flags & HIR_EFLAG_MOVE) == 0 &&
-               pb.local_type_overrides.contains(hir_i64(ret_expr.data0)) {
-                pb = h2c_clear_move_flags(mut ctx, pb, ret_expr.data0, st.span, stmt_insts)?
-            }
+            let prev_cr = pb.in_consuming_return
+            pb.in_consuming_return = true
             let rr = h2c_lower_expr_with_expected(mut ctx, pb, st.data0, ret_hir_ty)?
             rv_id = rr.0
             pb = rr.1
+            pb.in_consuming_return = prev_cr
             let ret_cb_ty = ctx.pool.funcs.index_get(h2c_i64(pb.fn_id)).ret_type
             let src_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(st.data0)).type_id)
             let dr = h2c_maybe_coerce_dyn(mut ctx, pb, rv_id, src_ty, ret_cb_ty, st.span)?
@@ -4062,6 +4067,8 @@ pub fn h2c_register_owned_params(mut ctx: H2cCtx, mut pb: PodBuilder, start: i64
 
 pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bflags: u32,
                         tail_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
+    let is_cr = pb.in_consuming_return
+    pb.in_consuming_return = false
     let bid = pb.reserve_block(bflags)
     if hir_blk_id == HIR_NONE || hir_i64(hir_blk_id) >= ctx.hir.blocks.len() {
         return Ok((bid, pb))
@@ -4149,9 +4156,14 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
 
     let mut tail_inst = CBPIR_NONE
     if blk.tail_expr != HIR_NONE {
+        let entry_ret_cb = if (bflags & CBPIR_BLKF_ENTRY) != 0 {
+            ctx.pool.funcs.index_get(h2c_i64(pb.fn_id)).ret_type
+        } else { ctx.void_tid }
+        pb.in_consuming_return = is_cr || ((bflags & CBPIR_BLKF_ENTRY) != 0 && entry_ret_cb != ctx.void_tid)
         let rt = h2c_lower_expr_with_expected(mut ctx, pb, blk.tail_expr, tail_hir_ty)?
         tail_inst = rt.0
         pb = rt.1
+        pb.in_consuming_return = false
         if (bflags & CBPIR_BLKF_ENTRY) != 0 {
             let te_row = ctx.hir.exprs.index_get(hir_i64(blk.tail_expr))
             let ret_cb_ty = ctx.pool.funcs.index_get(h2c_i64(pb.fn_id)).ret_type
@@ -4162,10 +4174,6 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
                 stmt_insts.push(tail_inst)
                 tail_inst = CBPIR_NONE
             } else if ret_cb_ty != ctx.void_tid && tail.type_id != ctx.void_tid {
-                if te_row.kind == HIR_EXPR_LOCAL && (te_row.flags & HIR_EFLAG_MOVE) == 0 &&
-                   pb.local_type_overrides.contains(hir_i64(te_row.data0)) {
-                    pb = h2c_clear_move_flags(mut ctx, pb, te_row.data0, te_row.span, stmt_insts)?
-                }
                 let src_ty = h2c_map_ty(ctx, te_row.type_id)
                 let dr = h2c_maybe_coerce_dyn(mut ctx, pb, tail_inst, src_ty, ret_cb_ty, te_row.span)?
                 tail_inst = dr.0
@@ -4473,12 +4481,15 @@ pub fn h2c_lower_pat_arm_block(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u3
 pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32, pat_id: u32, body_id: u32,
                            body_is_block: bool, scrut_sym: u32, owns_source: bool, pending: u32,
                            tail_hir_ty: TypeId, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let is_cr = pb.in_consuming_return
+    pb.in_consuming_return = false
     let bind_lids = DomainVec[u32].with_capacity(4)
     let bind_hir_tys = DomainVec[u32].with_capacity(4)
     defer bind_lids.drop()
     defer bind_hir_tys.drop()
     h2c_collect_unique_pat_binds(ctx, pat_id, bind_lids, bind_hir_tys)
     if bind_lids.len() == 0 && !owns_source {
+        pb.in_consuming_return = is_cr
         if body_is_block {
             return h2c_lower_block(mut ctx, pb, body_id, 0, tail_hir_ty)
         }
@@ -4543,11 +4554,13 @@ pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32
     }
     let mut tail_inst: u32 = CBPIR_NONE
     if body_is_block {
+        pb.in_consuming_return = is_cr
         let rb = h2c_lower_block(mut ctx, pb, body_id, 0, tail_hir_ty)?
         let inner_blk = rb.0
         pb = rb.1
+        pb.in_consuming_return = false
         let inner_tail_ty = if hir_i64(body_id) < ctx.hir.blocks.len() && ctx.hir.blocks.index_get(hir_i64(body_id)).tail_expr != HIR_NONE {
-            h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(ctx.hir.blocks.index_get(hir_i64(body_id)).tail_expr)).type_id)
+            h2c_map_ty(ctx, h2c_eff_expected_hir_ty(ctx, ctx.hir.exprs.index_get(hir_i64(ctx.hir.blocks.index_get(hir_i64(body_id)).tail_expr)).type_id, tail_hir_ty))
         } else { ctx.void_tid }
         let bstart = h2c_u32(ctx.pool.extra_u32.len())
         let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
@@ -4562,9 +4575,11 @@ pub fn h2c_lower_selected_arm(mut ctx: H2cCtx, mut pb: PodBuilder, scrut_id: u32
             tail_inst = wval
         }
     } else {
+        pb.in_consuming_return = is_cr
         let re = h2c_lower_expr_with_expected(mut ctx, pb, body_id, tail_hir_ty)?
         tail_inst = re.0
         pb = re.1
+        pb.in_consuming_return = false
     }
     let insts_start = h2c_u32(ctx.pool.extra_u32.len())
     let mut ii: i64 = 0

@@ -204,6 +204,58 @@ fn inline_if_assign_field(a: bool, b: bool) -> i64 {
     return h.cur.id + h.cur.items.index_get(2)
 }
 
+// ── Astra R1 regression cases ────────────────────────────────────────────────
+
+fn opt_reassign_overwrite() -> Option[NonCopy] {
+    let mut x = None
+    x = Some(make_nc(11))
+    x = Some(make_nc(22))
+    return x
+}
+
+fn opt_cond_return_local(c: bool) -> Option[NonCopy] {
+    let mut x = None
+    x = Some(make_nc(33))
+    return if c { x } else { None }
+}
+
+fn opt_cond_return_match(m: i64) -> Option[NonCopy] {
+    let mut x = None
+    x = Some(make_nc(44))
+    return match m {
+        0 => x,
+        _ => None,
+    }
+}
+
+fn inv_inside_for_loop(target: i64) -> InvocationResult[NonCopy] {
+    for i in 0..4 {
+        if i == target {
+            let x = if (i % 2) == 0 {
+                InvocationResult.Ok(make_nc(i))
+            } else {
+                InvocationResult.Pending
+            }
+            return x
+        }
+    }
+    return InvocationResult.Err("miss")
+}
+
+fn opt_immediate_none_none() -> Option[NonCopy] {
+    return None ?? None
+}
+
+fn res_dyn_named_catch(r: Result[dyn Speak, String]) -> dyn Speak {
+    return r catch err {
+        if err.len() > 0 { Speaker { code: 77 } } else { Speaker { code: 88 } }
+    }
+}
+
+fn res_dyn_named_catch_direct(r: Result[dyn Speak, String]) -> dyn Speak {
+    return r catch _err { Speaker { code: 91 } }
+}
+
 @test("Generic enum InvocationResult / Option / Result returns")
 fn test_generic_enum_returns() -> void {
     match inv_early[i64](2, 42) {
@@ -304,4 +356,51 @@ fn test_inline_if_non_copy() -> void {
         i += 1
     }
     assert_eq(list.len(), 64)
+}
+
+@test("Astra R1 regressions: reassign drop, cond return, for-loop, None??None, catch dyn")
+fn test_astra_r1_regressions() -> void {
+    // 1. Reassignment overwrites previous owned Option[NonCopy] payload (drops old).
+    match opt_reassign_overwrite() {
+        Some(nc) => {
+            assert_eq(nc.id, 22)
+            assert_eq(nc.items.index_get(2), 66)
+        },
+        None => assert_msg(false, "expected Some(22)"),
+    }
+
+    // 2. Conditional return of refined local (both true and false branches).
+    match opt_cond_return_local(true) {
+        Some(nc) => assert_eq(nc.id, 33),
+        None => assert_msg(false, "expected Some(33)"),
+    }
+    assert(opt_cond_return_local(false).is_none())
+    match opt_cond_return_match(0) {
+        Some(nc) => assert_eq(nc.id, 44),
+        None => assert_msg(false, "expected Some(44)"),
+    }
+    assert(opt_cond_return_match(1).is_none())
+
+    // 3. Incomplete local declared and returned inside a `for` loop.
+    match inv_inside_for_loop(2) {
+        InvocationResult.Ok(nc) => assert_eq(nc.id, 2),
+        _ => assert_msg(false, "expected Ok(2)"),
+    }
+    match inv_inside_for_loop(1) {
+        InvocationResult.Pending => assert(true),
+        _ => assert_msg(false, "expected Pending"),
+    }
+
+    // 4. Immediate `None ?? None` returning Option[NonCopy].
+    assert(opt_immediate_none_none().is_none())
+
+    // 5. Named `catch` handler returning concrete struct into `dyn Speak`.
+    let d1 = res_dyn_named_catch(Err("boom"))
+    assert_eq(d1.speak(), 77)
+    let d2 = res_dyn_named_catch(Err(""))
+    assert_eq(d2.speak(), 88)
+    let d3 = res_dyn_named_catch(Ok(Speaker { code: 12 }))
+    assert_eq(d3.speak(), 12)
+    let d4 = res_dyn_named_catch_direct(Err("x"))
+    assert_eq(d4.speak(), 91)
 }
