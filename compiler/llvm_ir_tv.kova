@@ -3,6 +3,7 @@
 //! Unsupported pods are explicitly uncovered, never counted as validated.
 package kova_stage1
 
+import runtime_abi
 import llvm_ir_lower
 import llvm_lower_cgu
 import stage1.pir.cbpir_format
@@ -12,7 +13,51 @@ import stage1.storage.vec.{DomainVec}
 import stage1.verify.proof_api.{TranslationReceiptV1}
 import std.fmt.{fmt_i64}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
-import std.text.{byte_len, byte_slice, contains, split, find_byte_offset, starts_with, trim}
+import std.text.{byte_len, byte_slice, contains, split, find_byte_offset, parse_i64, starts_with, trim}
+
+extern "C" fn keel_llvm_bridge_canonical_layout_target(triple: String, out: *mut u8, capacity: usize) -> i32
+
+fn tv_read_cstr(address: usize, capacity: i64) -> String {
+    if address == 0 { return "" }
+    let out = buf_new()
+    let ptr = builtin.lossy_to[i64](address)
+    let mut i: i64 = 0
+    while i < capacity {
+        let byte = unsafe { ptr_load[u8](ptr, i) }
+        if byte == 0 { break }
+        buf_push_byte(out, builtin.to[i64](byte))
+        i += 1
+    }
+    let value_address = unsafe { keel_buf_take_text_value(out) }
+    let text = unsafe { ptr_load[String](value_address, 0) }
+    buf_free(out)
+    return text
+}
+
+// Resolve an empty triple to the effective host target and return the canonical
+// LLVM triple plus pointer width in bytes.
+pub fn tv_resolve_effective_target(triple: String) -> Result[(String, i64), String] {
+    let buffer = DomainBytes.try_with_capacity(512) catch {
+        return Err("TV: cannot allocate target buffer")
+    }
+    defer buffer.drop()
+    let status = unsafe {
+        keel_llvm_bridge_canonical_layout_target(triple, buffer.as_mut_ptr(), 512)
+    }
+    if status != 0 { return Err("TV: cannot resolve target " + triple) }
+    let description = tv_read_cstr(builtin.addr(buffer.as_mut_ptr()), 512)
+    let first = find_byte_offset(description, " ", 0) ?? {
+        return Err("TV: invalid resolved target")
+    }
+    let second = find_byte_offset(description, " ", first + 1) ?? {
+        return Err("TV: invalid resolved target layout")
+    }
+    let resolved = byte_slice(description, 0, first)
+    let ptr_bytes = parse_i64(byte_slice(description, first + 1, second)) ?? {
+        return Err("TV: invalid resolved target pointer width")
+    }
+    return Ok((resolved, ptr_bytes))
+}
 
 fn tv_input(blob: DomainBytes, plan: String) -> String {
     return blake3_hex("cbpir-tv/v1/" + blake3_hex_bytes(domain_byte_string(blob)) + "/" + plan)

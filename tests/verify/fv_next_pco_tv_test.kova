@@ -11,7 +11,7 @@ import stage1.pir.cbpir_format.{cbpir_read_section_dir, cbpir_read_inst, CBPIR_O
 import std.text.{replace_all}
 import stage1.driver_build.{build_prove_package, tv_validate_llvm}
 import stage1.verify.z3_runner.{z3_resolve_solver}
-import stage1.kova_query_graph.{QueryDb, QK_PROOF_FACTS, QK_PCO_PLAN, DepKey}
+import stage1.kova_query_graph.{QueryDb, QueryDbConfig, QK_PROOF_FACTS, QK_PCO_PLAN, DepKey}
 import stage1.kova_query_dag.{execute_dag_incremental, DagExecOptions}
 import stage1.kova_hir_borrow.{lower_source_to_hir}
 import stage1.kova_hir_pool.{HirTargetLayout, PkgExports, hir_i64, hir_u32}
@@ -145,6 +145,39 @@ fn register(db: QueryDb, path: String, pkg: String, src: String, deps: DomainVec
     defer files.drop()
     files.push(db.register_file(path, src, 0, -1))
     return db.register_package(pkg, files, deps)
+}
+
+@test("empty lowering target resolves to host before HIR target validation")
+fn target_resolution() {
+    let mut cfg = QueryDbConfig.default_config()
+    cfg.target = HirTargetLayout.wasm32()
+    let db = QueryDb.with_config(cfg)
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let src = "package sample\npub fn f(x: i64) -> i64 { return x + 1 }\n"
+    let pid = register(db, "target.kova", "sample", src, deps)
+    let _ = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    let art = db.pkg_artifacts.index_get(hir_i64(pid))
+    let opts = LilLowerOptions { target: LilTarget { kind: 1, triple: "", data_layout: "" },
+        entry: false, line_tables: false, optimized: false, split_dwarf_name: "" }
+    let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, opts)
+    assert_msg(result.diagnostic == "", result.diagnostic)
+    if let Ok(_) = tv_validate_llvm(db, pid, art.cbpir_bytes, opts, result.ll) { assert(false) }
+
+    let host_db = QueryDb.new()
+    defer host_db.destroy()
+    let host_deps = DomainVec[u32].new()
+    defer host_deps.drop()
+    let host_pid = register(host_db, "host.kova", "host", src, host_deps)
+    let _ = host_db.query_pkg_artifact(host_pid) catch err { assert_msg(false, err); return }
+    let host_art = host_db.pkg_artifacts.index_get(hir_i64(host_pid))
+    let host_result = lil_lower_pir_blob_to_ll(host_art.cbpir_bytes, opts)
+    assert_msg(host_result.diagnostic == "", host_result.diagnostic)
+    let _ = tv_validate_llvm(host_db, host_pid, host_art.cbpir_bytes, opts, host_result.ll) catch err {
+        assert_msg(false, err)
+        return
+    }
 }
 
 @test("contract changes invalidate proof queries and optimized artifacts across an export cutoff")
