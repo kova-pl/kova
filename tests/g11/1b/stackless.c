@@ -115,6 +115,8 @@ int main(void) {
         keel_sl_sched_t* s = keel_sl_sched_create_local(1);
         Probe p = {resume, destroy, NULL, 0};
         CHECK(s && !kova_sl_spawn_metered(s, (uintptr_t)entry, &p, NULL, false, &m));
+        // Give both ready and parked intervals more than one clock tick.
+        for (volatile int i = 0; i < 100000; ++i) {}
         CHECK(kova_sl_local_step(s) == 1 && p.polls == 1);
         CHECK(kova_sl_local_step(s) == 1 && p.polls == 2);
         CHECK(kova_sl_local_step(s) == 1 && p.polls == 3);
