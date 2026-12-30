@@ -225,6 +225,104 @@ class LiveProcessCpuTests(unittest.TestCase):
         self.assertFalse(result[1]['passes_3_percent'])
 
 class NativeHttpProbeTests(unittest.TestCase):
+    def test_charge_failure_releases_permits_and_reclaim_boundaries_are_ordered(self):
+        import http.client
+        import json
+        import os
+        import socket
+        import subprocess
+        import tempfile
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        compiler = os.environ.get('KOVA_BIN')
+        if not compiler:
+            self.skipTest('set KOVA_BIN and KOVA_STD_DIR to compile the native HTTP probe')
+
+        with tempfile.TemporaryDirectory() as directory:
+            binary = str(Path(directory) / 'server')
+            subprocess.run([compiler, 'build', '--release', str(path.parent / 'workloads' / 'http_server.kova'),
+                            '-o', binary], check=True, capture_output=True, timeout=240)
+
+            def run_server(concurrency, memory, exercise):
+                log_path = Path(directory) / 'server.log'
+                env = dict(os.environ, CAP_CONCURRENCY=str(concurrency), CAP_MEMORY_BYTES=str(memory))
+                with log_path.open('w') as log:
+                    server = subprocess.Popen([binary], stdout=log, stderr=subprocess.STDOUT, env=env)
+                    try:
+                        deadline = time.monotonic() + 10
+                        while True:
+                            lines = log_path.read_text().splitlines()
+                            if lines and lines[0].startswith('ready '):
+                                break
+                            self.assertIsNone(server.poll(), lines)
+                            self.assertLess(time.monotonic(), deadline, lines)
+                            time.sleep(.01)
+                        exercise(int(lines[0].split()[1]), log_path)
+                    finally:
+                        server.terminate()
+                        server.wait(timeout=10)
+
+            def metrics(port):
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                try:
+                    conn.request('GET', '/metrics')
+                    return json.loads(conn.getresponse().read())
+                finally:
+                    conn.close()
+
+            def charge_failure(port, log_path):
+                held = socket.create_connection(('127.0.0.1', port), timeout=3)
+                try:
+                    # Each subsequent connection must fail its charge while the first holds it.
+                    time.sleep(.1)
+                    for _ in range(6):
+                        with socket.create_connection(('127.0.0.1', port), timeout=3) as rejected:
+                            rejected.settimeout(3)
+                            self.assertEqual(rejected.recv(1), b'')
+                finally:
+                    held.close()
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        data = metrics(port)
+                        break
+                    except (OSError, http.client.HTTPException):
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.02)
+                self.assertGreaterEqual(data['rejected'], 6)
+
+            def concurrent_boundaries(port, log_path):
+                # Leave one of the four server workers available for the metrics probe.
+                held = [socket.create_connection(('127.0.0.1', port), timeout=3) for _ in range(3)]
+                try:
+                    deadline = time.monotonic() + 5
+                    while metrics(port)['active_connections'] < len(held) + 1:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.02)
+                    time.sleep(.1)  # The metrics connection is not a reclaim cycle.
+                    with ThreadPoolExecutor(max_workers=len(held)) as pool:
+                        list(pool.map(lambda conn: conn.close(), held))
+                    deadline = time.monotonic() + 5
+                    while True:
+                        records = [json.loads(line) for line in log_path.read_text().splitlines()
+                                   if line.startswith('{')]
+                        if len(records) >= len(held):
+                            break
+                        self.assertLess(time.monotonic(), deadline, records)
+                        time.sleep(.01)
+                    self.assertEqual([r['reclaim_cycle'] for r in records], list(range(1, 4)))
+                    self.assertEqual([r['end_debt_bytes'] for r in records],
+                                     [4096 * n for n in range(2, -1, -1)])
+                    self.assertTrue(all(r['start_debt_bytes'] == r['end_debt_bytes'] and
+                                        r['net_debt_delta'] == 0 for r in records))
+                finally:
+                    for conn in held:
+                        conn.close()
+
+            run_server(3, 4096, charge_failure)
+            run_server(16, 65536, concurrent_boundaries)
+
     def test_connection_accounting_and_telemetry_tiers(self):
         import http.client
         import json
