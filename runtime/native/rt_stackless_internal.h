@@ -44,6 +44,20 @@ typedef struct {
     bool uninterruptible;
 } sl_waitop_frame_t;
 
+#define KEEL_TASK_INLINE_FRAME_BYTES 192u
+#define KEEL_TASK_SLAB_CACHE_CAP     256u
+#define KEEL_TASK_SLAB_SPILL_CAP     1024u
+
+/* Cold task state: lazily allocated on first use of single_wait, isolation,
+ * causal error breadcrumbs, or extended cancellation state. */
+typedef struct keel_task_cold {
+    sl_waitop_frame_t       single_wait;
+    keel_isolation_state_t  isolation;
+    keel_task_causal_slot_t causal;
+    keel_cancel_state_t     task_cancel;
+    keel_cancel_state_t     shield_cancel;
+} keel_task_cold_t;
+
 /* Unified TaskLocalCtx: embedded inside sl_task_platform_t for scheduled tasks,
  * or stack-allocated inside keel_sl_block_on_frame for sync dual-entry callers.
  * Travels with the task across carrier worker migrations via one TLS pointer swap. */
@@ -57,46 +71,97 @@ struct keel_task_ctx {
 
     /* Unified context stacks — travel WITH task across carrier migrations. */
     keel_context_frame_t      ctx_frame;          /* +64  shared_write_lock_depth, domain, mem_mgr, cancel_state, deadline_ns */
-    keel_context_frame_t*     ctx_frame_ptr;      /*      always initialized to &ctx_frame */
-    keel_scope_stacks_t*      scopes;             /*      lazily allocated mem/ctx/err/task evidence stacks */
-    keel_cleanup_node_t*      cleanup_top;        /*      per-task defer/evidence cleanup chain */
-    keel_task_local_t*        task_local;         /*      immutable refcounted task-local snapshot */
-    keel_task_envelope_64b_t  envelope;           /*      64B obs trace/span/owner envelope */
-    keel_task_causal_slot_t   causal;             /*      causal error breadcrumb slot */
-    keel_isolation_state_t    isolation;          /*      trap/isolation state */
-    struct keel_vscope*       vthread_scope;      /*      active structured TaskScope */
-
-    /* Task-local cancellation & shield state (carrier-independent). */
-    _Atomic uint32_t          canceled;
-    uint32_t                  cancel_shield_depth;
-    uint64_t                  cancel_shield_deadline;
-    keel_cancel_state_t       task_cancel;
-    keel_cancel_state_t       shield_cancel;
-
-    /* Unified non-blocking park state. */
-    keel_wait_op_t            wait_op;            /*      reusable wait_op (with sl_wait_ops / block_on waker) */
-    keel_carrier_wait_node_t  wait_node;          /*      reusable intrusive wait node */
-    sl_waitop_frame_t         single_wait;
-    uint32_t                  park_kind;          /*      keel_sl_park_kind_t */
-    uint32_t                  draining_frames;    /*      active managed defer frame count */
-    uint32_t                  cleanup_depth;      /*      nested cleanup shield depth */
-    uint8_t                   cancelled_exit;     /*      latched cancellation bit during cleanup */
-    uint8_t                   is_sync_block_on;   /*      1 when driven by keel_sl_block_on_frame */
-    uint8_t                   is_m23_frame;       /*      1 when task runs M23 2-arg $sl_init/$sl_resume */
-    uint8_t                   m23_started;        /*      1 after init_fn has been invoked */
-    uint64_t                  park_deadline_ns;   /*      deadline for KEEL_SL_PARK_TIMER / WAIT_OP / REACTOR */
-    int64_t                   wait_status;        /*      last wait status / outcome */
-    int64_t                   wait_result;        /*      last wait payload / fd / byte count */
-    void                    (*park_cancel_fn)(void*); /* optional cancel hook on task destroy */
-    void*                     park_cancel_arg;    /*      argument for park_cancel_fn */
+    keel_context_frame_t*     ctx_frame_ptr;      /* +112 always initialized to &ctx_frame */
+    keel_task_cold_t*         cold;               /* +120 lazily allocated cold state (NULL on hot path) */
+    keel_task_envelope_64b_t  envelope;           /* +128 64B obs trace/span/owner envelope (64B aligned, 0B pad) */
+    keel_scope_stacks_t*      scopes;             /* +192 lazily allocated mem/ctx/err/task evidence stacks */
+    keel_cleanup_node_t*      cleanup_top;        /* +200 per-task defer/evidence cleanup chain */
+    keel_task_local_t*        task_local;         /* +208 immutable refcounted task-local snapshot */
+    struct keel_vscope*       vthread_scope;      /* +216 active structured TaskScope */
 
     /* M23 entry closure & sync block_on wait target. */
-    keel_sl_init_fn_t         init_fn;
-    void*                     init_arg;
-    void*                     init_out;
-    keel_sl_sync_wait_t*      sync_wait;
-    struct keel_task_ctx*     saved_ctx;          /*      previous TLS ctx saved on bind */
+    keel_sl_init_fn_t         init_fn;            /* +224 */
+    void*                     init_arg;           /* +232 */
+    void*                     init_out;           /* +240 */
+    keel_sl_sync_wait_t*      sync_wait;          /* +248 */
+    struct keel_task_ctx*     saved_ctx;          /* +256 previous TLS ctx saved on bind */
+
+    /* Hot park & cancellation scalars. */
+    void                    (*park_cancel_fn)(void*); /* +264 optional cancel hook on task destroy */
+    void*                     park_cancel_arg;    /* +272 argument for park_cancel_fn */
+    uint64_t                  park_deadline_ns;   /* +280 deadline for KEEL_SL_PARK_TIMER / WAIT_OP / REACTOR */
+    int64_t                   wait_status;        /* +288 last wait status / outcome */
+    int64_t                   wait_result;        /* +296 last wait payload / fd / byte count */
+    uint64_t                  cancel_shield_deadline; /* +304 */
+    _Atomic uint32_t          canceled;           /* +312 */
+    uint32_t                  cancel_shield_depth;/* +316 */
+    uint32_t                  park_kind;          /* +320 keel_sl_park_kind_t */
+    uint32_t                  draining_frames;    /* +324 active managed defer frame count */
+    uint32_t                  cleanup_depth;      /* +328 nested cleanup shield depth */
+    uint8_t                   cancelled_exit;     /* +332 latched cancellation bit during cleanup */
+    uint8_t                   is_sync_block_on;   /* +333 1 when driven by keel_sl_block_on_frame */
+    uint8_t                   is_m23_frame;       /* +334 1 when task runs M23 2-arg $sl_init/$sl_resume */
+    uint8_t                   m23_started;        /* +335 1 after init_fn has been invoked */
+    uint8_t                   inline_frame_in_use;/* +336 1 when 192B inline frame slot is occupied */
+    uint8_t                   inline_frame_enabled;/* +337 1 when inline_frame_ptr backs a 192B slot */
+    uint8_t                   reserved_inline[6]; /* +338 padding to 8-byte boundary */
+    void*                     inline_frame_ptr;   /* +344 private max_align_t-aligned 192B buffer (or NULL) */
+
+    /* Reusable wait registration primitives (addresses exposed via sl_task_view_t). */
+    keel_wait_op_t            wait_op;            /* +352 (104B) */
+    keel_carrier_wait_node_t  wait_node;          /* +456 (56B) */
 };
+
+keel_task_cold_t* keel_task_ctx_cold(keel_task_ctx_t* ctx);
+static inline keel_isolation_state_t* keel_task_ctx_isolation_ro(const keel_task_ctx_t* ctx) {
+    return (ctx && ctx->cold) ? &ctx->cold->isolation : NULL;
+}
+static inline keel_isolation_state_t* keel_task_ctx_isolation(keel_task_ctx_t* ctx) {
+    keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+    return cold ? &cold->isolation : NULL;
+}
+static inline keel_task_causal_slot_t* keel_task_ctx_causal(keel_task_ctx_t* ctx) {
+    keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+    return cold ? &cold->causal : NULL;
+}
+static inline keel_cancel_state_t* keel_task_ctx_task_cancel(keel_task_ctx_t* ctx) {
+    keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+    return cold ? &cold->task_cancel : NULL;
+}
+static inline keel_cancel_state_t* keel_task_ctx_shield_cancel(keel_task_ctx_t* ctx) {
+    keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+    return cold ? &cold->shield_cancel : NULL;
+}
+static inline sl_waitop_frame_t* keel_task_ctx_single_wait(keel_task_ctx_t* ctx) {
+    keel_task_cold_t* cold = keel_task_ctx_cold(ctx);
+    return cold ? &cold->single_wait : NULL;
+}
+
+void kova_sl_inline_frame_record(bool hit, bool is_free);
+uint64_t kova_sl_inline_frame_hits(void);
+
+typedef struct kova_sl_slab_stats {
+    uint64_t task_slab_hits;
+    uint64_t task_slab_misses;
+    uint64_t task_slab_local_frees;
+    uint64_t task_slab_remote_frees;
+    uint64_t task_slab_spill_pushes;
+    uint64_t task_slab_spill_pops;
+    uint64_t task_slab_overflow_frees;
+    uint64_t task_slab_drain_frees;
+    uint64_t inline_frame_hits;
+    uint64_t inline_frame_misses;
+    uint64_t inline_frame_frees;
+    uint64_t cold_allocs;
+    uint64_t cold_frees;
+    size_t   sizeof_task_ctx;
+    size_t   sizeof_task_cold;
+    size_t   sizeof_task_platform;
+    size_t   task_alloc_bytes;
+} kova_sl_slab_stats_t;
+
+void kova_sl_slab_stats_reset(void);
+void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out);
 
 #if defined(__LP64__) || defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
 _Static_assert(sizeof(void*) == 8, "stackless ABI requires 64-bit pointers");
@@ -113,6 +178,9 @@ _Static_assert(offsetof(keel_task_ctx_t, arena) == 16, "TaskLocalCtx.arena @ +16
 _Static_assert(offsetof(keel_task_ctx_t, sched_task_view) == 48, "TaskLocalCtx.sched_task_view @ +48");
 _Static_assert(offsetof(keel_task_ctx_t, pin_worker_tls) == 56, "TaskLocalCtx.pin_worker_tls @ +56");
 _Static_assert(offsetof(keel_task_ctx_t, ctx_frame) == 64, "TaskLocalCtx.ctx_frame @ +64");
+_Static_assert(offsetof(keel_task_ctx_t, cold) == 120, "TaskLocalCtx.cold @ +120");
+_Static_assert(offsetof(keel_task_ctx_t, envelope) == 128, "TaskLocalCtx.envelope @ +128");
+_Static_assert(sizeof(keel_task_ctx_t) == 512, "hot TaskLocalCtx fits 8 cache lines");
 
 /* The stackless Kova implementation addresses these records by byte offset.
  * Keep a C mirror beside the constants in runtime/coro/stackless.kova so a
@@ -160,7 +228,11 @@ _Static_assert(sizeof(keel_run_header_t) <= 64, "runnable header fits one cache 
 
 struct sl_task_view;
 void* kova_sl_task_alloc(size_t bytes);
+void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes);
 void kova_sl_task_free(struct sl_task_view* view);
+void kova_sl_task_recycle(struct sl_task_view* view);
+void kova_sl_sched_free(void* sched);
+void kova_sl_sched_bind_pool(void* sched, void* pool);
 
 typedef struct keel_sl_task_layout {
     uint64_t reserved_prefix[5];

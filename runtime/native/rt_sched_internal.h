@@ -239,6 +239,7 @@ void kova_sched_park_locked(ready_sched_t* sched, uint32_t epoch, uint64_t deadl
 void kova_sched_publish_work_fast(ready_sched_t* sched, bool broadcast);
 
 ws_worker_t* kova_sched_active_worker(void);
+int64_t kova_ws_physical_worker_index(keel_ws_sched_t* sched);
 void kova_ws_set_next_timer(keel_ws_sched_t* pool, uint64_t deadline_ns);
 void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task);
 void kova_sched_worker_main(void* arg);

@@ -173,7 +173,7 @@ void kova_execution_free(struct sl_task_view* task) {
     kova_execution_phase((uintptr_t)task, KOVA_CLEANUP);
     kova_sl_task_release(task);
     kova_execution_phase((uintptr_t)task, KOVA_FINISHED);
-    keel_task_aligned_free(task);
+    kova_sl_task_recycle(task);
 }
 
 static void deferred_cleanup(uintptr_t task, bool entering) {

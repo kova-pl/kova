@@ -24,6 +24,17 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
         return ptr;
     }
     if (out_flags) *out_flags &= ~KEEL_CORO_HDR_HEAP_FALLBACK;
+    if (ctx->inline_frame_enabled && ctx->inline_frame_ptr &&
+        !ctx->inline_frame_in_use && minimum <= KEEL_TASK_INLINE_FRAME_BYTES &&
+        (((uintptr_t)ctx->inline_frame_ptr) & (_Alignof(max_align_t) - 1u)) == 0u) {
+        ctx->inline_frame_in_use = 1u;
+        kova_sl_inline_frame_record(true, false);
+        keel_perf_record_frame_size(minimum);
+        return ctx->inline_frame_ptr;
+    }
+    if (ctx->inline_frame_enabled && ctx->inline_frame_ptr) {
+        kova_sl_inline_frame_record(false, false);
+    }
     if (ctx->arena.limit == 0 && ctx->arena.current == NULL) {
         ctx->arena.limit = KEEL_ASYNC_FRAME_LIMIT;
     }
@@ -34,6 +45,13 @@ void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_fl
 
 void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint32_t flags) {
     if (!frame) return;
+    if (ctx && ctx->inline_frame_ptr && frame == ctx->inline_frame_ptr) {
+        if (!ctx->inline_frame_in_use)
+            keel_rt_fatal_trap("double free of inline coroutine frame");
+        ctx->inline_frame_in_use = 0u;
+        kova_sl_inline_frame_record(true, true);
+        return;
+    }
     if (!ctx || (flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0) {
         free(frame);
         return;
@@ -378,7 +396,9 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
                 if (ctx->cleanup_top != g->inner_cleanup_base) {
                     keel_cleanup_unwind_to(g->inner_cleanup_base, reason);
                 }
-                ctx->isolation.isolation_top = g->prev_ctx_isolation_top;
+                if (ctx->cold || g->prev_ctx_isolation_top) {
+                    keel_task_ctx_isolation(ctx)->isolation_top = g->prev_ctx_isolation_top;
+                }
             }
             if (ctx->park_cancel_fn) {
                 void (*cancel_fn)(void*) = ctx->park_cancel_fn;
@@ -418,8 +438,8 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
             ctx->wait_op = (keel_wait_op_t){0};
             ctx->wait_node = (keel_carrier_wait_node_t){0};
         }
-        if (!passthrough) {
-            ctx->isolation.isolation_top = g->prev_ctx_isolation_top;
+        if (!passthrough && (ctx->cold || g->prev_ctx_isolation_top)) {
+            keel_task_ctx_isolation(ctx)->isolation_top = g->prev_ctx_isolation_top;
         }
         if (g->added_lock_depth > 0) {
             ctx->ctx_frame.shared_write_lock_depth -= g->added_lock_depth;
@@ -433,7 +453,9 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
                 ctx->ctx_frame.deadline_ns = g->prev_ctx_deadline_ns;
                 ctx->cancel_shield_depth = g->prev_ctx_shield_depth;
                 ctx->cancel_shield_deadline = g->prev_ctx_shield_deadline;
-                ctx->shield_cancel.deadline_ns = g->prev_ctx_shield_cancel_deadline;
+                if (ctx->cold || g->prev_ctx_shield_cancel_deadline != 0) {
+                    keel_task_ctx_shield_cancel(ctx)->deadline_ns = g->prev_ctx_shield_cancel_deadline;
+                }
             }
             g->inherited_cancel_ctx = false;
         }
@@ -557,7 +579,8 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         keel_evidence_err_pop(&probe_f, &probe_c);
 
         if (prev_ctx) {
-            outer_can_isolate = (prev_ctx->isolation.isolation_top != NULL);
+            keel_isolation_state_t* prev_iso = keel_task_ctx_isolation_ro(prev_ctx);
+            outer_can_isolate = (prev_iso && prev_iso->isolation_top != NULL);
         } else {
             keel_exec_rec_t* exec = keel_carrier_bound();
             if (exec) {
@@ -625,7 +648,7 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         guard.prev_ctx_deadline_ns = ctx->ctx_frame.deadline_ns;
         guard.prev_ctx_shield_depth = ctx->cancel_shield_depth;
         guard.prev_ctx_shield_deadline = ctx->cancel_shield_deadline;
-        guard.prev_ctx_shield_cancel_deadline = ctx->shield_cancel.deadline_ns;
+        guard.prev_ctx_shield_cancel_deadline = ctx->cold ? ctx->cold->shield_cancel.deadline_ns : 0;
         if (outer_frame) {
             if (!ctx->ctx_frame.cancel_state) {
                 ctx->ctx_frame.cancel_state = outer_frame->cancel_state;
@@ -652,7 +675,8 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         if (ctx->cancel_shield_depth == 0 && (outer_shield_depth > 0 || outer_in_cleanup)) {
             ctx->cancel_shield_depth = outer_shield_depth > 0 ? outer_shield_depth : 1;
             ctx->cancel_shield_deadline = outer_shield_deadline;
-            ctx->shield_cancel.deadline_ns =
+            keel_cancel_state_t* shield = keel_task_ctx_shield_cancel(ctx);
+            shield->deadline_ns =
                 outer_shield_deadline > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)outer_shield_deadline;
         }
     }
@@ -668,7 +692,7 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
     guard.prev_ctx = keel_sl_swap_ctx(ctx);
     guard.prev_env = keel_task_envelope_swap(&ctx->envelope);
     guard.swapped = true;
-    guard.prev_ctx_isolation_top = ctx->isolation.isolation_top;
+    guard.prev_ctx_isolation_top = ctx->cold ? ctx->cold->isolation.isolation_top : NULL;
     if (inherit_outer_cancel) {
         /* Trigger both ctx->canceled and ctx->task_cancel for token-based I/O. */
         keel_task_cancel_current();

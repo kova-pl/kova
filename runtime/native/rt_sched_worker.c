@@ -15,6 +15,12 @@ int64_t keel_vthread_worker_index(void) {
     return w ? (int64_t)w->index : -1;
 }
 
+int64_t kova_ws_physical_worker_index(keel_ws_sched_t* sched) {
+    return (sched && current_worker && current_worker->sched == &sched->ready)
+        ? (int64_t)current_worker->index
+        : -1;
+}
+
 void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task) {
     ws_worker_t* worker = current_worker;
     if (worker && worker->sched == sched &&
