@@ -49,7 +49,7 @@ pub fn fold_step(e: BigExpr) -> BigExpr {
     return out
 }
 
-pub fn transform_expr_up_infallible(deep: BigExpr, fold_fn: send fn(BigExpr) -> BigExpr) -> BigExpr {
+pub fn transform_expr_up_infallible(deep: BigExpr, fold_fn: fn(BigExpr) -> BigExpr) -> BigExpr {
     let local_pad1 = make_expr(deep.depth, deep.tag + 10)
     let local_pad2 = make_expr(deep.depth, deep.tag + 20)
     let local_pad3 = make_expr(deep.depth, deep.tag + 30)
@@ -298,7 +298,7 @@ fn main() -> i32 {
     def test_cross_package_unannotated_sync_hof_zero_coro_frames_and_preserves_async_and_e0971(self):
         proj = self.tmp / "xpkg_sync_hof"
         (proj / "libpkg").mkdir(parents=True)
-        (proj / "mod.kova").write_text('module "xpkg_sync_hof"\n', encoding="utf-8")
+        (proj / "mod.kova").write_text('Mod { name: "xpkg_sync_hof", version: "0.1.0" }\n', encoding="utf-8")
         (proj / "libpkg" / "expr.kova").write_text(
             "package libpkg\n" + SYNC_REC_LIBRARY_BODY,
             encoding="utf-8",
