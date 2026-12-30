@@ -12,6 +12,8 @@ typedef bool (*kova_tpc_signal_fn)(keel_reactor_t*);
 kova_tpc_group_t* kova_tpc_start_with_signal(uint32_t count, uint32_t capacity, bool strict,
                                              kova_tpc_signal_fn signal);
 void kova_tpc_shutdown(kova_tpc_group_t* group);
+void kova_tpc_admission_failed(void);
+uint64_t kova_tpc_admission_failures(kova_tpc_group_t* group);
 bool kova_tpc_join(kova_tpc_group_t* group);
 void kova_tpc_destroy(kova_tpc_group_t* group);
 int64_t kova_tpc_current_id(void);

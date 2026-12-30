@@ -43,6 +43,7 @@ struct kova_tpc_group {
     kova_tpc_signal_fn signal;
     bool strict, failed, launched, joined;
     atomic_bool stopping, cancel;
+    _Atomic uint64_t admission_failures;
     keel_sched_tpc_t shards[];
 };
 
@@ -288,7 +289,15 @@ void kova_tpc_cancel_pending(kova_tpc_group_t* g) {
     kova_tpc_shutdown(g);
 }
 
-bool kova_tpc_join(kova_tpc_group_t* g) {
+void kova_tpc_admission_failed(void) {
+    atomic_fetch_add(&current->group->admission_failures, 1);
+}
+
+uint64_t kova_tpc_admission_failures(kova_tpc_group_t* g) {
+    return atomic_load(&g->admission_failures);
+}
+
+static bool join_carriers(kova_tpc_group_t* g) {
     if (!g || (current && current->group == g)) return false;
     if (!g->joined) {
         kova_tpc_shutdown(g);
@@ -298,8 +307,12 @@ bool kova_tpc_join(kova_tpc_group_t* g) {
     return true;
 }
 
+bool kova_tpc_join(kova_tpc_group_t* g) {
+    return join_carriers(g) && !kova_tpc_admission_failures(g);
+}
+
 void kova_tpc_destroy(kova_tpc_group_t* g) {
-    if (!kova_tpc_join(g)) return;
+    if (!join_carriers(g)) return;
     for (uint32_t i = 0; i < g->count && g->shards[i].slots; ++i) free(g->shards[i].slots);
     keel_os_cond_destroy(&g->changed);
     keel_os_mutex_destroy(&g->gate);
@@ -328,6 +341,7 @@ kova_tpc_group_t* kova_tpc_start_with_signal(uint32_t count, uint32_t capacity, 
     g->count = count;
     g->signal = signal;
     atomic_init(&g->cancel, false);
+    atomic_init(&g->admission_failures, 0);
     g->strict = strict;
     uint32_t launched = 0;
     for (; launched < count; ++launched) {

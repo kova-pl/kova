@@ -67,7 +67,34 @@ fn exercise(cancel: bool) {
     assert(rejected.try_recv().is_none())
 }
 
+extern "C" fn kova_tpc_local_manager() -> i64
+extern "C" fn keel_vthread_close(manager: i64)
+
+fn admission_failure() {
+    let Some(group) = ShardGroup.start(ShardConfig { shards: 1, capacity: 1, strict_affinity: false }) else {
+        assert(false)
+        return
+    }
+    let closed = Channel[i64].new(1)
+    let marks = Channel[i64].new(1)
+    defer closed.destroy()
+    defer marks.destroy()
+    assert(marks.send(1).is_ok())
+    // Close only the destination scheduler, leaving mailbox admission open.
+    assert(group.submit_to(0, move || {
+        unsafe { keel_vthread_close(kova_tpc_local_manager()) }
+        assert(closed.send(1).is_ok())
+    }).is_ok())
+    assert(closed.recv().is_ok())
+    let ticket = Ticket { owner: 0, marks: marks }
+    assert(group.submit_to(0, move || { assert_eq(ticket.owner, -1) }).is_ok())
+    assert(!group.join())
+    assert_eq(group.admission_failures(), 1)
+    assert(marks.try_recv().is_none())
+}
+
 fn main() -> i64 {
+    admission_failure()
     exercise(false)
     exercise(true)
     return 0
