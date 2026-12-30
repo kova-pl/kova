@@ -194,7 +194,7 @@ typedef struct {
     _Atomic int udp_queries;
     _Atomic int tcp_queries;
     _Atomic int retry_seen;
-    _Atomic bool sent_v4_partial_cancel;
+    _Atomic int got_aaaa_after_v4_partial_cancel;
     _Atomic uint16_t txids[32];
     _Atomic int txid_count;
 } mock_dns_t;
@@ -410,6 +410,9 @@ static void* mock_server_thread(void* arg) {
                     if (strcmp(qname, "blackhole.test") == 0 ||
                         (strcmp(qname, "v4only-slow6.test") == 0 && qtype == 28) ||
                         (strcmp(qname, "v6only-slow4.test") == 0 && qtype == 1)) {
+                        if (strcmp(qname, "v4only-slow6.test") == 0 && qtype == 28) {
+                            atomic_fetch_add(&srv->got_aaaa_after_v4_partial_cancel, 1);
+                        }
                         continue; /* Drop silently */
                     }
                     if (strcmp(qname, "retry.test") == 0 && qtype == 1) {
@@ -440,9 +443,6 @@ static void* mock_server_thread(void* arg) {
                             rlen = append_question(resp, 12, qname, qtype);
                         }
                         sendto(srv->udp_fd, resp, rlen, 0, (const struct sockaddr*)&cli, clilen);
-                        if (strcmp(qname, "v4only-slow6.test") == 0 && qtype == 1) {
-                            atomic_store(&srv->sent_v4_partial_cancel, true);
-                        }
                     }
                 }
             }
@@ -529,19 +529,23 @@ static void* cancel_after_thread(void* arg) {
 
 typedef struct {
     keel_cancel_source_t* src;
-    _Atomic bool* flag;
-    uint32_t settle_ms;
-} cancel_on_flag_arg_t;
+    _Atomic int* aaaa_count;
+    _Atomic bool* query_done;
+    uint64_t timeout_ns;
+} cancel_on_aaaa_arg_t;
 
-static void* cancel_after_flag_thread(void* arg) {
-    cancel_on_flag_arg_t* c = (cancel_on_flag_arg_t*)arg;
+static void* cancel_after_aaaa_thread(void* arg) {
+    cancel_on_aaaa_arg_t* c = (cancel_on_aaaa_arg_t*)arg;
+    uint64_t deadline = keel_monotonic_now_ns() + c->timeout_ns;
     struct timespec poll = {0, 1000000L};
-    while (!atomic_load(c->flag)) {
+    while (atomic_load(c->aaaa_count) == 0 &&
+           !atomic_load(c->query_done) &&
+           keel_monotonic_now_ns() < deadline) {
         nanosleep(&poll, NULL);
     }
-    struct timespec settle = {0, (long)c->settle_ms * 1000000L};
-    nanosleep(&settle, NULL);
-    keel_cancel_source_cancel(c->src);
+    if (atomic_load(c->aaaa_count) > 0 && !atomic_load(c->query_done)) {
+        keel_cancel_source_cancel(c->src);
+    }
     return NULL;
 }
 
@@ -733,17 +737,17 @@ int main(void) {
     stop_mock_server(&sf_srv, sf_th);
 
     /* 21. Partial A result followed by cancellation mid-AAAA must propagate cancellation */
-    atomic_store(&srv.sent_v4_partial_cancel, false);
+    atomic_store(&srv.got_aaaa_after_v4_partial_cancel, 0);
     keel_cancel_source_t psrc;
     keel_cancel_source_init(&psrc);
     cancel_query_arg_t pqarg = {keel_cancel_source_token(&psrc), "v4only-slow6.test", srv.port, false, false, 0};
-    cancel_on_flag_arg_t pcarg = {&psrc, &srv.sent_v4_partial_cancel, 5};
+    cancel_on_aaaa_arg_t pcarg = {&psrc, &srv.got_aaaa_after_v4_partial_cancel, &pqarg.done, UINT64_C(2000000000)};
     pthread_t pqth, pcth;
     ASSERT_TRUE(pthread_create(&pqth, NULL, run_canceled_query, &pqarg) == 0);
-    ASSERT_TRUE(pthread_create(&pcth, NULL, cancel_after_flag_thread, &pcarg) == 0);
+    ASSERT_TRUE(pthread_create(&pcth, NULL, cancel_after_aaaa_thread, &pcarg) == 0);
     pthread_join(pcth, NULL);
     pthread_join(pqth, NULL);
-    ASSERT_TRUE(atomic_load(&srv.sent_v4_partial_cancel));
+    ASSERT_TRUE(atomic_load(&srv.got_aaaa_after_v4_partial_cancel) == 1);
     ASSERT_TRUE(atomic_load(&pqarg.done) && atomic_load(&pqarg.was_empty));
     ASSERT_TRUE(atomic_load(&pqarg.elapsed_ns) < UINT64_C(1000000000));
 
