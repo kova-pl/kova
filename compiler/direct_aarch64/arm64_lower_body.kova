@@ -56,7 +56,11 @@ import stage1.pir.cbpir_format.{
     CBPIR_XTAG_VALUE, CbpirInst,
 }
 import stage1.storage.vec.{DomainVec}
-import std.fmt.{fmt_u64}
+import std.fmt.{fmt_i64, fmt_u64}
+
+pub fn closure_thunk_name(fid: u32) -> String {
+    return "l_closure_thunk_" + fmt_i64(a64_u32_i64(fid))
+}
 
 pub fn lower_structured_block(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                           blk_local: u32, need_tail: bool) -> Result[EvalVal, DirectError] {
@@ -702,7 +706,15 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         // address lacks the adapter that consumes this extra argument.
         if op == CBPIR_OP_FN_ADDR && ins.type_id != CBPIR_NONE &&
            (cur.type_row(ins.type_id)?).kind == CBPIR_TY_CLOSURE {
-            return Err(DirectError.Fallback("function address needs closure ABI adapter"))
+            let Some(adapter) = unit.sym_by_name.get(closure_thunk_name(ins.op0)) else {
+                return Err(DirectError.InvalidCbpir("missing function address adapter"))
+            }
+            let slot = fctx.ra.alloc_slot(16, 8)
+            let off = builtin.to[i64](slot)
+            fctx.code.adrp_add_sym(X16, adapter, 0)
+            fctx.code.str_uoff(X16, SP, off, 8)
+            fctx.code.str_uoff(XZR, SP, off + 8, 8)
+            return Ok(EvalVal { op: Operand.Slot(slot, 16, false, false), type_id: ins.type_id })
         }
         let sym_id = if ins.op0 != CBPIR_NONE && a64_u32_i64(ins.op0) < fctx.fn_sym_ids.len() {
             fctx.fn_sym_ids.index_get(a64_u32_i64(ins.op0))
