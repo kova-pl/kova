@@ -27,6 +27,7 @@ bool kova_reactor_local_turn(keel_reactor_t* reactor, uint64_t limit_ns);
 bool kova_reactor_local_signal(keel_reactor_t* reactor);
 
 int64_t kova_tpc_local_manager(void);
+bool kova_tpc_driving(void);
 bool kova_tpc_io_step(void);
 /* Owner-only borrow, valid only while bound to this shard. */
 keel_reactor_t* kova_tpc_local_reactor(void);

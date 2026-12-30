@@ -61,6 +61,10 @@ int32_t kova_tpc_affinity(kova_tpc_group_t* g, uint32_t id) {
     return g && id < g->count ? (int32_t)g->shards[id].affinity : -1;
 }
 
+bool kova_tpc_driving(void) {
+    return current && current->driving;
+}
+
 int64_t kova_tpc_local_manager(void) {
     return current ? current->manager : 0;
 }

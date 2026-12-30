@@ -336,6 +336,7 @@ fn take_subscription(timer: *mut Timer) -> usize {
 
 @no_suspend
 extern "C" fn kova_tpc_local_reactor() -> usize
+extern "C" fn kova_tpc_driving() -> bool
 extern "C" fn kova_tpc_io_step() -> bool
 
 // Service the inbox and both task lanes outside the reactor gate. A
@@ -367,7 +368,7 @@ fn poll_until_complete(shard: *mut Shard, wait: *mut ReactorWait) {
         let gate = (*shard).gate
         let batch = builtin.stack_addr(wakes)
         keel_os_mutex_lock(gate)
-        let scheduled = kova_tpc_local_reactor() != 0
+        let scheduled = kova_tpc_driving()
         while builtin.addr((*wait).watch) != 0 || has_timer(wait) {
             // A task can also own a second, explicitly created poll set.
             if scheduled {
@@ -430,7 +431,7 @@ fn run_wait(wait: *mut ReactorWait, fd: i64, cancel: usize) -> i32 {
         wake_waiters(*batch)
         let subscription = if pending && cancel != 0 { keel_cancel_subscribe(cancel, cancel_wait, builtin.addr(wait)) } else { 0 }
         let local = kova_tpc_local_reactor()
-        if pending && local != 0 && ((*shard).owner == 0 || builtin.addr(shard_at(local, 0)) == builtin.addr(shard)) {
+        if pending && kova_tpc_driving() && ((*shard).owner == 0 || builtin.addr(shard_at(local, 0)) == builtin.addr(shard)) {
             help_until_complete(shard, wait)
         } else if pending && (*shard).owner != 0 {
             poll_until_complete(shard, wait)
@@ -460,7 +461,7 @@ fn wait_on(shard: *mut Shard, fd: i64, events: u32, cancel: usize, until: u64) -
         if (*shard).owner == 0 { return run_wait(builtin.stack_addr(local), fd, cancel) }
         if (*shard).driving { return IO_OTHER }
         let owner = kova_tpc_local_reactor()
-        if owner != 0 && builtin.addr(shard_at(owner, 0)) == builtin.addr(shard) {
+        if kova_tpc_driving() && builtin.addr(shard_at(owner, 0)) == builtin.addr(shard) {
             return run_wait(builtin.stack_addr(local), fd, cancel)
         }
         put[bool](builtin.addr(shard) + SHARD_DRIVING, true)

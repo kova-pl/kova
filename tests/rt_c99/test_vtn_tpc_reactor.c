@@ -39,5 +39,14 @@ int main(void) {
     if (keel_reactor_sleep_ns(p.reactor, 1000000, NULL) != KEEL_IO_OK ||
         keel_monotonic_now_ns() - start < 1000000) return 8;
     keel_reactor_destroy(p.reactor);
+
+    keel_local_sched_t* scheduler = keel_local_sched_create(4);
+    keel_sched_tpc_t* endpoint = kova_sched_shard_create(scheduler, 0);
+    if (!endpoint || kova_tpc_driving()) return 9;
+    if (keel_reactor_sleep_ns(kova_tpc_local_reactor(), 1000000, NULL) != KEEL_IO_OK ||
+        keel_reactor_sleep_ns(keel_default_reactor(), 1000000, NULL) != KEEL_IO_OK) return 10;
+    kova_sched_shard_close(endpoint);
+    kova_tpc_release_endpoint(endpoint);
+    keel_local_sched_destroy(scheduler);
     return 0;
 }
