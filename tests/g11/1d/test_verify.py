@@ -14,7 +14,7 @@ MODEL = ROOT / "verify/g11"
 ACTIONS = set("Observe Publish Adjust Reserve Transfer FailSpawn Park Wake Cancel Poll Yield "
               "Migrate Finish EnqueueCleanup RunCleanup Release RetireGeneration".split())
 QUERIES = {
-    "points": "Poll Yield Migrate Cancel unsafe-effects",
+    "points": "Poll-witness Yield-witness Migrate-witness Cancel-witness Poll Yield Migrate Cancel unsafe-effects",
     "policy": "dispatch eligibility rejection yield park wake",
     "permits": "initial reserve transfer failed-publication retire stale-settlement release "
                "duplicate-release-witness duplicate-release wrong-generation target-shrink target-growth blocked-above-target",

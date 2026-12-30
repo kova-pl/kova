@@ -17,7 +17,7 @@ Both layers must pass.
 
 | Module | Native projection | Companion scope |
 |---|---|---|
-| Points | One selected capability, effect, frame and lock | All 16 independent masks and four effects, frames and contexts per representative task. Execution preserves the tested inputs until the witness resets. |
+| Points | One selected capability, effect, frame and lock | All 16 independent masks and four effects with independent borrow, lock, pin, running, cleanup, fuel and cancellation flags per representative task. Execution preserves the tested inputs until the witness resets. |
 | Policy | Single pinned task, stale or invalid proposal | Three tasks, two workers, ordered queue, delayed proposals including invalid indices, pinned and isolated tasks, duplicate wakes |
 | Permits | Two-unit batch with child rollback, shrink, retirement and replacement | One resource with H=2, R=1, P=3. One ticket per task per generation, two generations. Reserved and leased sets partition live tickets. Retired tickets stay charged. |
 | Cleanup | One dependent cancellation with an isolated slot | Two tasks with one or two steps each, saturated normal capacity, one slot and one execution unit, fair enqueue and service, eventual dependency |
