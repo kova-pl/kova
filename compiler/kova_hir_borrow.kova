@@ -2990,6 +2990,14 @@ fn expr_param_source_mask_b(hir: TypedHir, sources: ReturnParamSources,
         if e.data1 == HIR_NONE || e.data2 == 0 { return 0 }
         let cname = hir_resolved_callee_name(hir, e)
         let mut first_only = hir_name_is_slice_borrow(cname)
+        if e.kind == HIR_EXPR_METHOD_CALL && (e.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
+           hir_str_ends_with(cname, ".checked_slice") {
+            let recv = hir.extra_u32.index_get(hir_i64(e.data1))
+            let ty = hir.pool.type_row(hir.exprs.index_get(hir_i64(recv)).type_id)
+            if hir.pool.sym_text(ty.pkg_sym) == "std.text" && hir.pool.sym_text(ty.name_sym) == "TextView" {
+                first_only = true
+            }
+        }
         if (e.flags & HIR_EFLAG_BUILTIN) != 0 && e.data3 != HIR_NONE {
             let bn = hir.pool.sym_text(e.data3)
             first_only = first_only || str_starts_with(bn, "$prim.slice_") || str_starts_with(bn, "$prim.arr_")
@@ -4604,6 +4612,11 @@ fn record_escape_links(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr
     let esc_owners = DomainVec[LocalId].with_capacity(4)
     defer esc_owners.destroy()
     collect_expr_loan_owners(hir, bs, expr_id, false, true, esc_owners)
+    record_escape_owners(hir, bs, holder_lid, expr_id, container_store, span, esc_owners)
+}
+
+fn record_escape_owners(hir: TypedHir, bs: BorrowState, holder_lid: LocalId, expr_id: ExprId,
+                        container_store: bool, span: AstSpan, esc_owners: DomainVec[LocalId]) -> void {
     let target = bs.slot(holder_lid)
     let borrowed_store = container_store && bs.is_borrowed_param(holder_lid)
     let mut reported = false
@@ -7509,6 +7522,10 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
                     // A scalar result can still project through a computed
                     // view. Follow every possible owner of its base.
                     let view = type_contains_borrow(hir, ae.type_id, 0) || projects_through_view(hir, bs, ae_id)
+                    // String.slice projects a temporary TextView over the receiver.
+                    let text_source = i == 0 && ae.kind == HIR_EXPR_STRUCT_LIT &&
+                        (ae.flags & HIR_EFLAG_BORROW_LOAN) != 0 &&
+                        hir.pool.sym_text(hir.pool.type_row(ae.type_id).pkg_sym) == "std.text"
                     if view || expr_is_borrow_or_place_like(hir, ae) {
                         let follow_br = view || (ae.type_id != HIR_NONE && hir.pool.is_unique(ae.type_id))
                         let owners = DomainVec[u32].with_capacity(2)
@@ -7517,7 +7534,7 @@ fn check_call_exclusive_loans(hir: TypedHir, bs: BorrowState, e: HirExpr, a_star
                         let mut oi: i64 = 0
                         while oi < owners.len() {
                             shared.push(LoanedPlace {
-                                text_source: false,
+                                text_source: text_source,
                                 root_id: owners.index_get(oi),
                                 step_start: 0,
                                 step_len: 0
@@ -11073,7 +11090,7 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
                 bs_record_loans_for_holder_list(hir, bs, lid, owners, def_blk, rhs_e,
                     expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
             }
-            for owner in escape { bs_add_loan_link(bs, lid, owner) }
+            record_escape_owners(hir, bs, lid, rhs_e, false, st.span, escape)
             owners.destroy()
         }
         if hir_type_contains_borrowed_slice(hir, rhs.type_id, 0) {
