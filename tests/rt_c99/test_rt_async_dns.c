@@ -194,6 +194,7 @@ typedef struct {
     _Atomic int udp_queries;
     _Atomic int tcp_queries;
     _Atomic int retry_seen;
+    _Atomic bool sent_v4_partial_cancel;
     _Atomic uint16_t txids[32];
     _Atomic int txid_count;
 } mock_dns_t;
@@ -439,6 +440,9 @@ static void* mock_server_thread(void* arg) {
                             rlen = append_question(resp, 12, qname, qtype);
                         }
                         sendto(srv->udp_fd, resp, rlen, 0, (const struct sockaddr*)&cli, clilen);
+                        if (strcmp(qname, "v4only-slow6.test") == 0 && qtype == 1) {
+                            atomic_store(&srv->sent_v4_partial_cancel, true);
+                        }
                     }
                 }
             }
@@ -519,6 +523,24 @@ static void* cancel_after_thread(void* arg) {
     cancel_arg_t* c = (cancel_arg_t*)arg;
     struct timespec ts = {0, (long)c->delay_ms * 1000000L};
     nanosleep(&ts, NULL);
+    keel_cancel_source_cancel(c->src);
+    return NULL;
+}
+
+typedef struct {
+    keel_cancel_source_t* src;
+    _Atomic bool* flag;
+    uint32_t settle_ms;
+} cancel_on_flag_arg_t;
+
+static void* cancel_after_flag_thread(void* arg) {
+    cancel_on_flag_arg_t* c = (cancel_on_flag_arg_t*)arg;
+    struct timespec poll = {0, 1000000L};
+    while (!atomic_load(c->flag)) {
+        nanosleep(&poll, NULL);
+    }
+    struct timespec settle = {0, (long)c->settle_ms * 1000000L};
+    nanosleep(&settle, NULL);
     keel_cancel_source_cancel(c->src);
     return NULL;
 }
@@ -711,15 +733,17 @@ int main(void) {
     stop_mock_server(&sf_srv, sf_th);
 
     /* 21. Partial A result followed by cancellation mid-AAAA must propagate cancellation */
+    atomic_store(&srv.sent_v4_partial_cancel, false);
     keel_cancel_source_t psrc;
     keel_cancel_source_init(&psrc);
     cancel_query_arg_t pqarg = {keel_cancel_source_token(&psrc), "v4only-slow6.test", srv.port, false, false, 0};
-    cancel_arg_t pcarg = {&psrc, 60};
+    cancel_on_flag_arg_t pcarg = {&psrc, &srv.sent_v4_partial_cancel, 5};
     pthread_t pqth, pcth;
     ASSERT_TRUE(pthread_create(&pqth, NULL, run_canceled_query, &pqarg) == 0);
-    ASSERT_TRUE(pthread_create(&pcth, NULL, cancel_after_thread, &pcarg) == 0);
+    ASSERT_TRUE(pthread_create(&pcth, NULL, cancel_after_flag_thread, &pcarg) == 0);
     pthread_join(pcth, NULL);
     pthread_join(pqth, NULL);
+    ASSERT_TRUE(atomic_load(&srv.sent_v4_partial_cancel));
     ASSERT_TRUE(atomic_load(&pqarg.done) && atomic_load(&pqarg.was_empty));
     ASSERT_TRUE(atomic_load(&pqarg.elapsed_ns) < UINT64_C(1000000000));
 
