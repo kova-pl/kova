@@ -2,6 +2,15 @@
 package fv_next_pco_tv_test
 
 import stage1.pir.pco_plan
+import stage1.pir.cbpir_emit
+import stage1.kova_hir_borrow.{lower_source_to_hir}
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports, hir_i64, hir_u32}
+import stage1.kova_hir_model.{HIR_EXPR_INDEX}
+import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
+import stage1.pir.cbpir_format.{cbpir_decode_to_pool, CBPIR_FLAG_INBOUNDS, CBPIR_OP_SLICE_INDEX}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.text.{contains}
 import stage1.verify.proof_api
 import std.collections.{Vec}
 
@@ -51,4 +60,54 @@ fn exact_operation() {
     proof.premises_consistent = true
     assert(table.revoke(site))
     assert(!pco_accept(table, proof, site, context()))
+}
+
+@test("two indexes on one line retain distinct authority through coroutine splitting")
+fn split_sites() {
+    let empty = PkgExports.new("")
+    defer empty.destroy()
+    let src = "package sample\npub fn read(a: []i64, i: i64, j: i64) -> i64 { yield(); return a[i] + a[j] }\n"
+    let hir = lower_source_to_hir(src, "a/sample.kova", 0, empty, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_eq(hir.error_count(), 0)
+    let ids = DomainVec[u32].new()
+    defer ids.drop()
+    for i in 0..hir.exprs.len() {
+        if hir.exprs.index_get(i).kind == HIR_EXPR_INDEX { ids.push(hir_u32(i)) }
+    }
+    assert_eq(ids.len(), 2)
+    let fid = hir.bodies.index_get(0).fn_id
+    for selected in 0..2 {
+        let id = ids.index_get(selected)
+        let site = pco_site(hir, context(), fid, id, false) ?? { assert(false); return }
+        let proof = proved(site, fid, id, "deps") ?? { assert(false); return }
+        let rows = DomainVec[PcoEvidence].new()
+        defer rows.drop()
+        rows.push(proof)
+        let mut view = hir
+        view.attributes = DomainMap[String, String].new()
+        defer view.attributes.drop()
+        assert(pco_prepare(hir, context(), rows, view.attributes))
+        let blob = hir_emit_cbpir(view, false) catch err { assert_msg(false, err); return }
+        defer blob.drop()
+        let (pool, _) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+        defer pool.destroy()
+        let mut seen: i64 = 0
+        let mut destroy = false
+        for pod in pool.pods {
+            let f = pool.funcs.index_get(hir_i64(pod.fn_id))
+            let name = pool.sym_str(f.link_sym)
+            if contains(name, "$sl_destroy") { destroy = true }
+            if !contains(name, "$sl_resume") { continue }
+            for n in 0..hir_i64(pod.insts_len) {
+                let ins = pool.insts.index_get(hir_i64(pod.insts_start) + n)
+                if ins.opcode == CBPIR_OP_SLICE_INDEX {
+                    assert_eq((ins.flags & CBPIR_FLAG_INBOUNDS) != 0, seen == selected)
+                    seen += 1
+                }
+            }
+        }
+        assert(destroy)
+        assert_eq(seen, 2)
+    }
 }
