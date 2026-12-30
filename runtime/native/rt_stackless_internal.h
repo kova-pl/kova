@@ -186,7 +186,8 @@ typedef struct keel_sl_task_layout {
     uint64_t sched_deadline_ns;
     uint8_t sched_priority;
     uint8_t sched_flags;
-    uint8_t sched_reserved[6];
+    uint8_t sched_reserved[2];
+    uint32_t cancel_inflight;
     _Atomic uintptr_t mail_next;
     uint64_t bytes; /* Offset marker only. Platform storage starts here. */
 } keel_sl_task_layout_t;
@@ -253,6 +254,7 @@ _Static_assert(offsetof(keel_sl_task_layout_t, sched_deadline_ns) == 232, "Stack
 _Static_assert(offsetof(keel_sl_task_layout_t, sched_priority) == 240, "StacklessTask.sched_priority @ +240");
 _Static_assert(offsetof(keel_sl_task_layout_t, sched_flags) == 241, "StacklessTask.sched_flags @ +241");
 _Static_assert(offsetof(keel_sl_task_layout_t, sched_reserved) == 242, "StacklessTask.sched_reserved @ +242");
+_Static_assert(offsetof(keel_sl_task_layout_t, cancel_inflight) == 244, "StacklessTask.cancel_inflight @ +244");
 _Static_assert(offsetof(keel_sl_task_layout_t, mail_next) == 248, "StacklessTask.mail_next @ +248");
 _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask.bytes @ +256");
 

@@ -1,0 +1,123 @@
+//! Regression tests for Ipv6Addr.scope_id equality, formatting, and IpPrefix validation.
+
+import std.net.address.{AddrErr, AddrPort, IpAddr, IpPrefix, Ipv6Addr}
+import std.testing.{assert, assert_eq, assert_msg}
+
+@test
+fn test_ipv6_and_addrport_eq_with_scope_id() -> void {
+    let base = Ipv6Addr.parse("fe80::1") catch {
+        assert_msg(false, "parse fe80::1")
+        return
+    }
+    let s0 = base
+    let s2 = base.with_scope_id(2)
+    let s2_copy = base.with_scope_id(2)
+    let s3 = base.with_scope_id(3)
+
+    // Reflexivity and same-scope equality
+    assert(s0.eq(s0))
+    assert(s2.eq(s2))
+    assert(s2.eq(s2_copy))
+    assert(s2_copy.eq(s2))
+
+    // Different scope_id must not be equal (symmetric)
+    assert(!s2.eq(s3))
+    assert(!s3.eq(s2))
+    assert(!s0.eq(s2))
+    assert(!s2.eq(s0))
+
+    // Zone + scope_id combinations
+    let z_eth0_s0 = base.with_zone("eth0") catch {
+        assert_msg(false, "with_zone eth0")
+        return
+    }
+    let z_eth0_s2 = z_eth0_s0.with_scope_id(2)
+    let z_eth0_s3 = z_eth0_s0.with_scope_id(3)
+    let z_en0_s2 = (base.with_zone("en0") catch {
+        assert_msg(false, "with_zone en0")
+        return
+    }).with_scope_id(2)
+
+    assert(z_eth0_s2.eq(z_eth0_s2))
+    assert(!z_eth0_s0.eq(z_eth0_s2))
+    assert(!z_eth0_s2.eq(z_eth0_s0))
+    assert(!z_eth0_s2.eq(z_eth0_s3))
+    assert(!z_eth0_s3.eq(z_eth0_s2))
+    assert(!z_eth0_s2.eq(z_en0_s2))
+    assert(!z_en0_s2.eq(z_eth0_s2))
+    assert(!z_eth0_s2.eq(s2))
+    assert(!s2.eq(z_eth0_s2))
+
+    // IpAddr and AddrPort equality propagate scope_id
+    assert(!IpAddr.V6(s2).eq(IpAddr.V6(s3)))
+    assert(!IpAddr.V6(s0).eq(IpAddr.V6(s2)))
+    assert(IpAddr.V6(s2).eq(IpAddr.V6(s2_copy)))
+
+    let ap0 = AddrPort.new(IpAddr.V6(s0), 80) catch { assert_msg(false, "ap0"); return }
+    let ap2 = AddrPort.new(IpAddr.V6(s2), 80) catch { assert_msg(false, "ap2"); return }
+    let ap2_copy = AddrPort.new(IpAddr.V6(s2_copy), 80) catch { assert_msg(false, "ap2_copy"); return }
+    let ap3 = AddrPort.new(IpAddr.V6(s3), 80) catch { assert_msg(false, "ap3"); return }
+
+    assert(ap2.eq(ap2_copy))
+    assert(!ap2.eq(ap3))
+    assert(!ap3.eq(ap2))
+    assert(!ap0.eq(ap2))
+    assert(!ap2.eq(ap0))
+}
+
+@test
+fn test_ipv6_to_string_with_scope_id() -> void {
+    let base = Ipv6Addr.parse("fe80::1") catch {
+        assert_msg(false, "parse fe80::1")
+        return
+    }
+    let with_s2 = base.with_scope_id(2)
+    let with_zone = base.with_zone("eth0") catch {
+        assert_msg(false, "with_zone eth0")
+        return
+    }
+    let with_zone_and_s2 = with_zone.with_scope_id(2)
+
+    assert_eq(base.to_string(), "fe80::1")
+    // Numeric-only scope_id formatting is intentionally deferred until parsing and equality round-trip.
+    assert_eq(with_s2.to_string(), "fe80::1")
+    assert_eq(with_zone.to_string(), "fe80::1%eth0")
+    assert_eq(with_zone_and_s2.to_string(), "fe80::1%eth0")
+
+    let ap2 = AddrPort.new(IpAddr.V6(with_s2), 80) catch {
+        assert_msg(false, "ap2")
+        return
+    }
+    assert_eq(ap2.to_string(), "[fe80::1]:80")
+}
+
+@test
+fn test_ip_prefix_rejects_nonzero_scope_id() -> void {
+    let base = Ipv6Addr.parse("fe80::1") catch {
+        assert_msg(false, "parse fe80::1")
+        return
+    }
+    let with_s2 = base.with_scope_id(2)
+    let with_zone = base.with_zone("eth0") catch {
+        assert_msg(false, "with_zone eth0")
+        return
+    }
+
+    match IpPrefix.new(IpAddr.V6(with_s2), 64) {
+        Err(AddrErr.InvalidPrefix) => {},
+        Ok(_) => assert_msg(false, "expected InvalidPrefix for non-zero scope_id"),
+        Err(_) => assert_msg(false, "expected exact AddrErr.InvalidPrefix for non-zero scope_id"),
+    }
+
+    match IpPrefix.new(IpAddr.V6(with_zone), 64) {
+        Err(AddrErr.InvalidPrefix) => {},
+        Ok(_) => assert_msg(false, "expected InvalidPrefix for zone_id"),
+        Err(_) => assert_msg(false, "expected exact AddrErr.InvalidPrefix for zone_id"),
+    }
+
+    let ok_prefix = IpPrefix.new(IpAddr.V6(base), 64) catch {
+        assert_msg(false, "expected Ok for scope_id == 0 without zone")
+        return
+    }
+    assert_eq(ok_prefix.to_string(), "fe80::/64")
+}

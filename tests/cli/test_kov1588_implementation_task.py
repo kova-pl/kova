@@ -634,6 +634,61 @@ fn main() -> i64 {
         self.assertIn("DYNAMIC_TODO_DETAIL", combined)
 
 
+    def test_utf8_multibyte_excerpt_truncation_produces_valid_json(self) -> None:
+        # 2-byte (é), 3-byte (中/文), and 4-byte (🚀) UTF-8 sequences positioned across 129-byte boundary.
+        for pad in (0, 1, 2, 3):
+            with self.subTest(pad=pad):
+                filler = "a" * pad
+                src = self.write(
+                    f"utf8_trunc_{pad}.kova",
+                    f"""\
+package utf8_trunc
+
+pub fn greet_{pad}() -> i64 {{
+    // {filler}café café café café 中文测试中文测试中文测试中文测试中文测试🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀
+    // 中文边界验证 café 🚀 中文边界验证 café 🚀 中文边界验证 café 🚀
+    return 42
+}}
+
+fn main() {{ let _ = greet_{pad}() }}
+""",
+                )
+                raw = subprocess.run(
+                    [self.compiler, "inspect", "ai-context", str(src), "--symbol", f"greet_{pad}", "--budget-tokens", "43", "--format=json"],
+                    cwd=self.dir,
+                    capture_output=True,
+                    timeout=120,
+                    check=False,
+                )
+                self.assertEqual(raw.returncode, 0, raw.stderr.decode("utf-8", errors="replace"))
+                decoded = raw.stdout.decode("utf-8", errors="strict")
+                data = json.loads(decoded)
+                task = data["implementation_task"]
+                self.assertTrue(task["budget"]["truncated"])
+                excerpt = task["target"]["source_excerpt"]
+                self.assertTrue(excerpt.endswith("\n/* ...[TRUNCATED_FOR_BUDGET] */"))
+                # Must encode back cleanly with no replacement/surrogate chars.
+                excerpt.encode("utf-8", errors="strict")
+
+    def test_budget_tokens_bounds_and_overflow_protection(self) -> None:
+        src = self.write("budget_bounds.kova", BASE_TASK_SRC)
+        for bad in ("0", "9223372036854775808"):
+            with self.subTest(bad=bad):
+                res = self.run_kova(
+                    "inspect", "ai-context", str(src), "--symbol", "compute_allowed",
+                    "--budget-tokens", bad, "--format=json", check_status=None,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertNotEqual(res.returncode, 101, f"must not trap on --budget-tokens {bad}")
+                self.assertIn(f"invalid --budget-tokens value: {bad}", res.stderr)
+
+        # Large valid i64 budget where max_tokens * 3 would overflow i64 must saturate cleanly.
+        data = self.inspect_json(src, "--symbol", "compute_allowed", "--budget-tokens", "4000000000000000000")
+        task = data["implementation_task"]
+        self.assertEqual(task["budget"]["max_tokens"], 4000000000000000000)
+        self.assertFalse(task["budget"]["truncated"])
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-") and Path(sys.argv[1]).is_file():
         os.environ.setdefault("KOVA_BIN", sys.argv.pop(1))

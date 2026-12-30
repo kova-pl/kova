@@ -260,6 +260,79 @@ fn ws_collect_workspace_members(ws_root: String, w: WorkspaceManifest, mut out: 
     }
 }
 
+fn ws_strip_last_dot_segment(name: String) -> String {
+    let n = str_len(name)
+    let mut last_dot: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(name, i) == 46 { last_dot = i }
+        i += 1
+    }
+    if last_dot <= 0 { return "" }
+    return str_slice(name, 0, last_dot)
+}
+
+fn ws_first_dot_segment(name: String) -> String {
+    let n = str_len(name)
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(name, i) == 46 { return str_slice(name, 0, i) }
+        i += 1
+    }
+    return name
+}
+
+fn ws_is_external_or_stdlib_import(imp: String) -> bool {
+    let first = ws_first_dot_segment(imp)
+    return str_eq(first, "std") || str_eq(first, "rt") ||
+        str_eq(first, "x") || str_eq(first, "stage1") || str_eq(first, "builtin")
+}
+
+fn ws_has_dot(name: String) -> bool {
+    let n = str_len(name)
+    let mut i: i64 = 0
+    while i < n {
+        if str_at(name, i) == 46 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn ws_resolve_workspace_dep(
+    imp: String,
+    self_pkg: String,
+    pkg_seen: HashMap[String, bool],
+    leaf_to_pkg: HashMap[String, String],
+    leaf_ambig: HashMap[String, bool],
+) -> Option[String] {
+    if str_eq(imp, "") || ws_is_external_or_stdlib_import(imp) {
+        return None
+    }
+    // 1. Longest-prefix match against full workspace package names first.
+    let mut cur = imp
+    while !str_eq(cur, "") {
+        if pkg_seen.contains(cur) {
+            if str_eq(cur, self_pkg) { return None }
+            return Some(cur)
+        }
+        cur = ws_strip_last_dot_segment(cur)
+    }
+    // 2. Leaf alias fallback only for bare (`leaf`) or two-segment (`leaf.symbol`) imports.
+    let leaf_cand = if !ws_has_dot(imp) {
+        imp
+    } else {
+        let stripped = ws_strip_last_dot_segment(imp)
+        if !str_eq(stripped, "") && !ws_has_dot(stripped) { stripped } else { "" }
+    }
+    if !str_eq(leaf_cand, "") && !leaf_ambig.contains(leaf_cand) {
+        if let Some(lp) = leaf_to_pkg.get(leaf_cand) {
+            if str_eq(lp[0], self_pkg) { return None }
+            return Some(lp[0] + "")
+        }
+    }
+    return None
+}
+
 fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
     let resolved = ws_resolve_dir_arg(target_input)
     if !scan_dir_exists(resolved) && !scan_file_exists(resolved) {
@@ -477,12 +550,8 @@ fn ws_discover_layout(target_input: String) -> Result[WsLayout, String] {
                 let parts = split_vec(sf.imports_csv, ",")
                 for imp in parts.as_slice() {
                     if str_eq(imp, "") { continue }
-                    if pkg_seen.contains(imp) && !str_eq(imp, pn) {
-                        ws_push_unique(mut dep_list, imp)
-                    } else if !leaf_ambig.contains(imp) {
-                        if let Some(lp) = leaf_to_pkg.get(imp) {
-                            if !str_eq(lp[0], pn) { ws_push_unique(mut dep_list, lp[0]) }
-                        }
+                    if let Some(dep_pkg) = ws_resolve_workspace_dep(imp, pn, pkg_seen, leaf_to_pkg, leaf_ambig) {
+                        ws_push_unique(mut dep_list, dep_pkg)
                     }
                 }
             }

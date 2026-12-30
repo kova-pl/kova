@@ -14,7 +14,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.mem.{ByteSize, ArenaMgr}
-import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
+import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower, replace_all}
 import std.fmt.{fmt_i64}
 
 // ── Self-Contained Comment-Preserving Token Scanner (Zero Legacy `hir`/`lexer`) ─
@@ -406,12 +406,29 @@ fn lsp_location(path: String, offset: i64, width: i64, documents: DomainVec[LspD
         lsp_range_json(text, offset, width) + "}"
 }
 
+fn lsp_is_library_for_root(path: String, raw_root: String) -> bool {
+    if ends_with(path, ".bmeta") { return true }
+    if raw_root == "" { return false }
+    let mut root = lsp_normalized(raw_root)
+    if root == "" {
+        root = replace_all(raw_root, "\\", "/")
+    }
+    while byte_len(root) > 1 && !(byte_len(root) == 3 && lsp_drive_absolute(root)) &&
+        byte_at(root, byte_len(root) - 1) == 47 {
+        root = byte_slice(root, 0, byte_len(root) - 1)
+    }
+    let sep = if ends_with(root, "/") { "" } else { "/" }
+    let std_dir = root + sep + "std/"
+    let ext_dir = root + sep + "x/"
+    let mut norm_path = lsp_normalized(path)
+    if norm_path == "" {
+        norm_path = replace_all(path, "\\", "/")
+    }
+    return starts_with(norm_path, std_dir) || starts_with(norm_path, ext_dir)
+}
+
 fn lsp_is_library(path: String) -> bool {
-    let root = host_source_root()
-    let std_dir = if root != "" { root + "/std/" } else { "" }
-    let ext_dir = if root != "" { root + "/x/" } else { "" }
-    return ends_with(path, ".bmeta") || (std_dir != "" && starts_with(path, std_dir)) ||
-        (ext_dir != "" && starts_with(path, ext_dir))
+    return lsp_is_library_for_root(path, host_source_root())
 }
 
 // ── Engine Sync & JSON Serializers Over `LspQueryEngine` ──────────────────────
@@ -514,6 +531,7 @@ fn lsp_outline_from_snapshot(snap: LspQuerySnapshot, path: String, source: Strin
     let sym_count = snap.symbols.len()
     let head_by_owner = DomainMap[String, i64].with_capacity(16); defer head_by_owner.drop()
     let tail_by_owner = DomainMap[String, i64].with_capacity(16); defer tail_by_owner.drop()
+    let method_owners = DomainMap[String, bool].with_capacity(16); defer method_owners.drop()
     let next_child = DomainVec[i64].with_capacity(sym_count); defer next_child.drop()
     for i in 0..sym_count { next_child.push(-1) }
     for i in 0..sym_count {
@@ -522,6 +540,9 @@ fn lsp_outline_from_snapshot(snap: LspQuerySnapshot, path: String, source: Strin
         if sym.owner == "" {
             if sym.kind != "local" && sym.kind != "param" {
                 declarations.push(sym)
+                if sym.kind == "impl" || sym.kind == "trait" || sym.kind == "struct" || sym.kind == "enum" {
+                    let _prev_owner = method_owners.insert(sym.name, true)
+                }
             }
         } else {
             if let Some(prev_tail) = tail_by_owner.get(sym.owner) {
@@ -534,21 +555,29 @@ fn lsp_outline_from_snapshot(snap: LspQuerySnapshot, path: String, source: Strin
             }
         }
     }
+    for i in 0..sym_count {
+        let sym = snap.symbols.index_get(i)
+        if sym.file == path && sym.owner != "" && sym.kind == "fn" && !method_owners.contains(sym.owner) {
+            declarations.push(sym)
+        }
+    }
     if declarations.len() == 0 { return "[]" }
     declarations.sort_by(|a: LspQuerySymbol, b: LspQuerySymbol| { return a.offset < b.offset })
     let line_idx = lsp_line_index_build(source); defer lsp_line_index_destroy(line_idx)
     let output = DomainVec[String].with_capacity(declarations.len()); defer output.destroy()
     for sym in declarations {
         let members = DomainVec[String].with_capacity(8); defer members.destroy()
-        let mut ci = head_by_owner.get(sym.name) ?? { -1 }
-        while ci >= 0 {
-            let child = snap.symbols.index_get(ci)
-            if (sym.kind == "struct" && child.kind == "field") ||
-                (sym.kind == "enum" && child.kind == "variant") ||
-                ((sym.kind == "impl" || sym.kind == "trait" || sym.kind == "struct") && child.kind == "fn") {
-                members.push(lsp_outline_item_indexed(child, line_idx, source, "[]"))
+        if sym.owner == "" {
+            let mut ci = head_by_owner.get(sym.name) ?? { -1 }
+            while ci >= 0 {
+                let child = snap.symbols.index_get(ci)
+                if (sym.kind == "struct" && child.kind == "field") ||
+                    (sym.kind == "enum" && child.kind == "variant") ||
+                    ((sym.kind == "impl" || sym.kind == "trait" || sym.kind == "struct" || sym.kind == "enum") && child.kind == "fn") {
+                    members.push(lsp_outline_item_indexed(child, line_idx, source, "[]"))
+                }
+                ci = next_child.index_get(ci)
             }
-            ci = next_child.index_get(ci)
         }
         output.push(lsp_outline_item_indexed(sym, line_idx, source, "[" + lsp_join_vec(members, ",") + "]"))
     }
@@ -703,8 +732,37 @@ fn lsp_signature_help(snap: LspQuerySnapshot, path: String, source: String, curs
     let mut skip_receiver = sym.receiver && callee > 0 && pieces.kinds.index_get(callee - 1) == TOK_DOT
     let signature = lsp_scan_pieces(sym.signature); defer signature.destroy()
     let parameters = DomainVec[String].with_capacity(8); defer parameters.destroy()
-    i = 0
-    while i < signature.kinds.len() && signature.kinds.index_get(i) != TOK_LPAREN { i += 1 }
+    let mut fn_idx: i64 = -1
+    let mut scan_i: i64 = 0
+    let mut pdepth: i64 = 0
+    while scan_i < signature.kinds.len() {
+        let sk = signature.kinds.index_get(scan_i)
+        if sk == TOK_LPAREN { pdepth += 1 }
+        else if sk == TOK_RPAREN { if pdepth > 0 { pdepth -= 1 } }
+        else if pdepth == 0 && sk == TOK_KW_PACKAGE {
+            let soff = signature.offsets.index_get(scan_i)
+            let sw = signature.widths.index_get(scan_i)
+            if byte_slice(sym.signature, soff, soff + sw) == "fn" {
+                fn_idx = scan_i
+                break
+            }
+        }
+        scan_i += 1
+    }
+    if fn_idx >= 0 {
+        i = fn_idx + 1
+        let mut bdepth: i64 = 0
+        while i < signature.kinds.len() {
+            let sk = signature.kinds.index_get(i)
+            if sk == TOK_LBRACKET { bdepth += 1 }
+            else if sk == TOK_RBRACKET { if bdepth > 0 { bdepth -= 1 } }
+            else if bdepth == 0 && sk == TOK_LPAREN { break }
+            i += 1
+        }
+    } else {
+        i = 0
+        while i < signature.kinds.len() && signature.kinds.index_get(i) != TOK_LPAREN { i += 1 }
+    }
     if i < signature.kinds.len() {
         let mut start = signature.offsets.index_get(i) + 1
         depth = 0

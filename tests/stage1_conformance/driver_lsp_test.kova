@@ -1,6 +1,7 @@
 package driver_lsp_tests
 
 import std.internal.rt.{byte_slice_raw}
+
 import stage1.driver_lsp.{
     LSP_MAX_HEADER, LSP_PROTOCOL_ARENA_ROTATE_BYTES, LSP_QUERY_ARENA_ROTATE_BYTES,
     LspFrame, LspPosition, LspDocument, LspServer,
@@ -8,7 +9,7 @@ import stage1.driver_lsp.{
     LspLineIndex, lsp_line_index_build, lsp_line_index_destroy,
     lsp_line_index_position, lsp_line_index_range_json,
     lsp_path_for, lsp_server_new, lsp_server_destroy, lsp_server_ensure_engine,
-    lsp_exited, lsp_exit_status, lsp_dispatch, lsp_dispatch_default,
+    lsp_exited, lsp_exit_status, lsp_server_workspace, lsp_dispatch, lsp_dispatch_default,
     lsp_dispatch_messages_default, lsp_run, lsp_rotate_protocol_arena,
 }
 import stage1.driver_lsp_query.{LspQueryEngine}
@@ -639,5 +640,29 @@ fn test_dispatch_messages_affected_paths_survive_query_arena_rotation() {
 
         let _shut = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\",\"params\":null}")
         let _ex = lsp_dispatch_default(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}")
+    }
+}
+
+@test("10. Windows drive-root didOpen preserves trailing slash in server.workspace")
+fn test_windows_drive_root_workspace_fallback() {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) {
+        let mut s_drive = lsp_server_new(); defer lsp_server_destroy(s_drive)
+        let _i1 = lsp_dispatch_default(mut s_drive, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        let _o1 = lsp_dispatch_default(mut s_drive,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///C:/main.kova\",\"version\":1,\"languageId\":\"kova\",\"text\":\"package main\\npub fn main() -> i64 { return 0 }\\n\"}}}")
+        assert_eq(lsp_server_workspace(s_drive), "C:/")
+
+        let mut s_sub = lsp_server_new(); defer lsp_server_destroy(s_sub)
+        let _i2 = lsp_dispatch_default(mut s_sub, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        let _o2 = lsp_dispatch_default(mut s_sub,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///C:/sub/main.kova\",\"version\":1,\"languageId\":\"kova\",\"text\":\"package main\\npub fn main() -> i64 { return 0 }\\n\"}}}")
+        assert_eq(lsp_server_workspace(s_sub), "C:/sub")
+
+        let mut s_unix = lsp_server_new(); defer lsp_server_destroy(s_unix)
+        let _i3 = lsp_dispatch_default(mut s_unix, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        let _o3 = lsp_dispatch_default(mut s_unix,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///main.kova\",\"version\":1,\"languageId\":\"kova\",\"text\":\"package main\\npub fn main() -> i64 { return 0 }\\n\"}}}")
+        assert_eq(lsp_server_workspace(s_unix), "/")
     }
 }

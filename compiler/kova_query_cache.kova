@@ -437,58 +437,52 @@ pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i
 
     let mut exports = PkgExports.new(pkg_name)
     let cgus = DomainVec[CguObjectHandle].with_capacity(4)
-
-    let parsed = decode_pkg_exports_tables(r, exports, cgus)
-    match parsed {
-        Ok(end_r) => {
-            let mut identity_r = end_r
-            let (decl_index_digest, r9) = kqc_read_u64(identity_r)?; identity_r = r9
-            let (body_n, r10) = kqc_read_u32(identity_r)?; identity_r = r10
-            let body_hashes = BodyHashMap.empty()
-            let mut bi: i64 = 0
-            while bi < qdb_i64(body_n) {
-                let (fn_name, ra) = kqc_read_str(identity_r)?; identity_r = ra
-                let (decl_index, rb) = kqc_read_u32(identity_r)?; identity_r = rb
-                let (digest, rc) = kqc_read_u64(identity_r)?; identity_r = rc
-                body_hashes.items.push(BodyHashEntry {
-                    fn_name: fn_name,
-                    decl_index: decl_index,
-                    digest: digest
-                })
-                bi += 1
-            }
-            if identity_r.pos != payload_end {
-                exports.destroy()
-                cgus.destroy()
-                body_hashes.destroy()
-                return Err("cache: trailing bytes in sidecar")
-            }
-            exports.ownership_digest = exports.compute_ownership_digest()
-            let recomputed = exports.compute_digest()
-            if recomputed != exports_digest || exports.ownership_digest != ownership_digest {
-                exports.destroy()
-                cgus.destroy()
-                body_hashes.destroy()
-                return Err("cache: exports_digest mismatch on hydrate")
-            }
-            exports.exports_digest = exports_digest
-            return Ok(HydratedPkgSidecar {
-                input_digest: input_digest,
-                exports_digest: exports_digest,
-                hir_digest: hir_digest,
-                cbpir_digest: cbpir_digest,
-                decl_index_digest: decl_index_digest,
-                body_hashes: body_hashes,
-                exports: exports,
-                cgus: cgus
-            })
-        },
-        Err(e) => {
+    let body_hashes = BodyHashMap.empty()
+    let mut ok = false
+    defer {
+        if !ok {
             exports.destroy()
             cgus.destroy()
-            return Err(e)
-        },
+            body_hashes.destroy()
+        }
     }
+
+    let mut identity_r = decode_pkg_exports_tables(r, exports, cgus)?
+    let (decl_index_digest, r9) = kqc_read_u64(identity_r)?; identity_r = r9
+    let (body_n, r10) = kqc_read_u32(identity_r)?; identity_r = r10
+    let mut bi: i64 = 0
+    while bi < qdb_i64(body_n) {
+        let (fn_name, ra) = kqc_read_str(identity_r)?; identity_r = ra
+        let (decl_index, rb) = kqc_read_u32(identity_r)?; identity_r = rb
+        let (digest, rc) = kqc_read_u64(identity_r)?; identity_r = rc
+        body_hashes.items.push(BodyHashEntry {
+            fn_name: fn_name,
+            decl_index: decl_index,
+            digest: digest
+        })
+        bi += 1
+    }
+    if identity_r.pos != payload_end {
+        return Err("cache: trailing bytes in sidecar")
+    }
+    // Preserve F6: verify and initialize ownership_digest alongside exports_digest.
+    exports.ownership_digest = exports.compute_ownership_digest()
+    let recomputed = exports.compute_digest()
+    if recomputed != exports_digest || exports.ownership_digest != ownership_digest {
+        return Err("cache: exports_digest mismatch on hydrate")
+    }
+    exports.exports_digest = exports_digest
+    ok = true
+    return Ok(HydratedPkgSidecar {
+        input_digest: input_digest,
+        exports_digest: exports_digest,
+        hir_digest: hir_digest,
+        cbpir_digest: cbpir_digest,
+        decl_index_digest: decl_index_digest,
+        body_hashes: body_hashes,
+        exports: exports,
+        cgus: cgus
+    })
 }
 
 fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: DomainVec[CguObjectHandle]) -> Result[KqcReader, String] {
@@ -696,7 +690,34 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         exports.str_pool.push(s)
         i += 1
     }
+    let fields_len = exports.fields.len()
+    let variants_len = exports.variants.len()
     let sp_len = exports.str_pool.len()
+    for t in exports.types {
+        if qdb_i64(t.field_start) + qdb_i64(t.field_len) > fields_len {
+            return Err("cache: invalid type field range")
+        }
+        if qdb_i64(t.variant_start) + qdb_i64(t.variant_len) > variants_len {
+            return Err("cache: invalid type variant range")
+        }
+        if qdb_i64(t.checked_head_start) + qdb_i64(t.checked_head_len) > sp_len {
+            return Err("cache: invalid type checked_head range")
+        }
+    }
+    for v in exports.variants {
+        let mult: i64 = if v.is_struct_payload { 2 } else { 1 }
+        if qdb_i64(v.payload_start) + qdb_i64(v.payload_len) * mult > sp_len {
+            return Err("cache: invalid variant payload range")
+        }
+    }
+    for f in exports.funcs {
+        if qdb_i64(f.param_start) + qdb_i64(f.param_len) + qdb_i64(f.type_param_count) > sp_len {
+            return Err("cache: invalid func param range")
+        }
+        if qdb_i64(f.bound_start) + qdb_i64(f.bound_len) > sp_len {
+            return Err("cache: invalid func bound range")
+        }
+    }
     for tr in exports.traits {
         if qdb_i64(tr.method_start) + qdb_i64(tr.method_len) > sp_len {
             return Err("cache: invalid trait method range")
@@ -768,6 +789,10 @@ fn cache_pkg_identity_stem(pkg_name: String) -> String {
 
 fn cache_encode_pkg_identity(decl_index_digest: u64, body_hashes: BodyHashMap) -> Result[DomainBytes, String] {
     let out = DomainBytes.owned_with_capacity(128) catch { return Err("cache: oom identity encode") }
+    let mut ok = false
+    defer {
+        if !ok { out.drop() }
+    }
     kqc_put_u32(out, KQEX_MAGIC)?
     kqc_put_u64(out, decl_index_digest)?
     kqc_put_u32(out, qdb_u32(body_hashes.items.len()))?
@@ -781,6 +806,7 @@ fn cache_encode_pkg_identity(decl_index_digest: u64, body_hashes: BodyHashMap) -
     }
     let checksum = kqc_hash_prefix(out, out.len())
     kqc_put_u64(out, checksum)?
+    ok = true
     return Ok(out)
 }
 
@@ -799,6 +825,10 @@ fn cache_decode_pkg_identity(bytes: DomainBytes) -> Result[(u64, BodyHashMap), S
     let (decl, r2) = kqc_read_u64(r)?; r = r2
     let (count, r3) = kqc_read_u32(r)?; r = r3
     let bodies = BodyHashMap.empty()
+    let mut ok = false
+    defer {
+        if !ok { bodies.destroy() }
+    }
     let mut i: i64 = 0
     while i < qdb_i64(count) {
         let (name, ra) = kqc_read_str(r)?; r = ra
@@ -808,9 +838,9 @@ fn cache_decode_pkg_identity(bytes: DomainBytes) -> Result[(u64, BodyHashMap), S
         i += 1
     }
     if r.pos != payload_end {
-        bodies.destroy()
         return Err("cache: trailing identity bytes")
     }
+    ok = true
     return Ok((decl, bodies))
 }
 
