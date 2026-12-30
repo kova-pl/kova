@@ -11,7 +11,7 @@ import std.collections.{Vec}
 import std.fmt.{Buf, fmt_i64}
 
 import stage1.pir.cbpir_format.{
-    CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ALLOCA, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
+    CBPIR_FN_PINNED, CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ALLOCA, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
     CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_CAST, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BRANCH, CBPIR_OP_CONST, CBPIR_OP_FIELD,
     CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM,
     CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CbpirInst,
@@ -20,6 +20,7 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.pir.pir_coro_frame.{
     CORO_CLEANUP_CTX_POP, CORO_FLD_FIRST_PAYLOAD, CORO_FLD_CLEANUP_MASK, CORO_SLOT_CHILD_OUT, CORO_SLOT_PARAM,
+    CORO_HDR_FLAGS, KOVA_CORO_HDR_EMBEDDED, KOVA_CORO_HDR_HAS_DEFER, KOVA_CORO_HDR_PINNED,
     CORO_HDR_RESUME_FN, CORO_HDR_DESTROY_FN, CORO_HDR_STATE, KOVA_CORO_STATE_DONE,
     PirCoroPlan, cf_i64, cf_u32,
 }
@@ -35,6 +36,7 @@ pub struct EmittedPods {
     pub originals: DomainMap[u32, CbpirPod],
     pub plan: PirCoroPlan,
     pub init: u32,
+    pub in_place: u32,
     pub resume: u32,
     pub destroy: u32,
 }
@@ -444,6 +446,7 @@ fn scalar(pool: CbpirInternPool, pod: CbpirPod, id: u32) -> Option[u64] {
 fn location(e: EmittedPods, pod: CbpirPod, id: u32, value: u32) -> Result[u32, String] {
     let pool = e.pool
     let p = e.plan
+    let initializing = pod.fn_id == e.init || pod.fn_id == e.in_place
     let mut cursor = id
     let origins = if pod.fn_id == e.resume { p.resume_origins } else { p.destroy_origins }
     while cursor != CBPIR_NONE {
@@ -453,13 +456,13 @@ fn location(e: EmittedPods, pod: CbpirPod, id: u32, value: u32) -> Result[u32, S
             cursor = op.op0
             continue
         }
-        if op.opcode == CBPIR_OP_ALLOCA && pod.fn_id != e.init {
+        if op.opcode == CBPIR_OP_ALLOCA && !initializing {
             return Ok(origins.get(cursor) ?? { return Err("unknown alloca") })
         }
         if op.opcode != CBPIR_OP_FIELD { return Ok(CBPIR_NONE) }
         let base = inst(pool, pod, op.op0) ?? { return Err("bad field base") }
         if base.type_id != p.frame_ptr_type_id {
-            if pod.fn_id != e.init && origins.contains(cursor) { return Err("frame base mismatch") }
+            if !initializing && origins.contains(cursor) { return Err("frame base mismatch") }
             return Ok(CBPIR_NONE)
         }
         let ty = pool.types.index_get(cf_i64(p.frame_type_id))
@@ -472,7 +475,7 @@ fn location(e: EmittedPods, pod: CbpirPod, id: u32, value: u32) -> Result[u32, S
             return Ok(CORO_FLD_FIRST_PAYLOAD + cf_u32(p.physical.len()))
         }
         let mut logical = CBPIR_NONE
-        if pod.fn_id == e.init {
+        if initializing {
             let v = inst(pool, pod, value) ?? { return Err("missing initialization") }
             if v.opcode == CBPIR_OP_PARAM && v.op0 > 0 && cf_i64(v.op0) <= p.param_field_ids.len() {
                 logical = p.param_field_ids.index_get(cf_i64(v.op0) - 1)
@@ -578,7 +581,7 @@ fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, bloc
                 base.type_id != p.frame_ptr_type_id { return Err("wrong child region") }
             continue
         }
-        if pod.fn_id == e.init { continue }
+        if pod.fn_id == e.init || pod.fn_id == e.in_place { continue }
         let slot = escaped_root(e, pod, id)?
         if slot == CBPIR_NONE { continue }
         let idx = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
@@ -658,6 +661,32 @@ fn mask_branch(pool: CbpirInternPool, pod: CbpirPod, cfg: FrameCfg, test: u32, l
     let _ = cfg.guards.insert(cfg.edges.len() - 1, MaskGuard { word: word, bits: bits, active: false })
 }
 
+// Embedded activations must never reach the allocator's free path.
+// Allocating initializers inherit the allocator's dynamic ownership flags.
+fn check_initial_flags(e: EmittedPods, pod: CbpirPod, value: u32) -> Result[void, String] {
+    let pool = e.pool
+    let orig = pool.funcs.index_get(cf_i64(e.plan.fn_id))
+    let mut required: u64 = 0
+    if !e.plan.cleanups.is_empty() { required = KOVA_CORO_HDR_HAS_DEFER }
+    if (orig.flags & CBPIR_FN_PINNED) != 0 { required = required | KOVA_CORO_HDR_PINNED }
+    let mut flags = value
+    if required != 0 {
+        let op = inst(pool, pod, flags) ?? { return Err("missing initial flags") }
+        if op.opcode != CBPIR_OP_BIT_OR || (scalar(pool, pod, op.op1) ?? { 0 }) != required {
+            return Err("wrong static flags")
+        }
+        flags = op.op0
+    }
+    if pod.fn_id == e.in_place {
+        if (scalar(pool, pod, flags) ?? { 0 }) != KOVA_CORO_HDR_EMBEDDED { return Err("wrong embedded flags") }
+    } else {
+        let load = inst(pool, pod, flags) ?? { return Err("missing allocation flags") }
+        let slot = inst(pool, pod, load.op0) ?? { return Err("missing allocation slot") }
+        if load.opcode != CBPIR_OP_LOAD || slot.opcode != CBPIR_OP_ALLOCA { return Err("wrong allocation flags") }
+    }
+    return Ok(void)
+}
+
 struct PendingChild {
     completion: i64,
     continuation: u32,
@@ -666,6 +695,7 @@ struct PendingChild {
 fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
            resume_entry: i64, destroy_entry: i64) -> Result[void, String] {
     let pool = e.pool
+    let initializing = pod.fn_id == e.init || pod.fn_id == e.in_place
     let targets = DomainMap[u64, u32].new(); defer targets.drop()
     let dispatch = dispatch_targets(pool, pod, e.plan.frame_ptr_type_id, targets)?
     if pod.fn_id == e.resume && !targets.contains(0) { return Err("missing initial dispatch") }
@@ -697,19 +727,19 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                 let address = if code == CBPIR_OP_FIELD { id } else { op.op0 }
                 let slot = location(e, pod, address, op.op1)?
                 if slot != CBPIR_NONE { cfg.access(block, slot, write) }
-                if write && pod.fn_id != e.init {
+                if write && !initializing {
                     require_exclusive(e.plan, escaped_root(e, pod, op.op1)?)?
                 }
                 if write && slot == CORO_HDR_STATE {
                     state = scalar(pool, pod, op.op1) ?? { return Err("nonconstant state") }
-                    if pod.fn_id == e.init && state != 0 { return Err("nonzero initial state") }
+                    if initializing && state != 0 { return Err("nonzero initial state") }
                 }
                 let word = mask_word(e.plan, slot)
                 if word >= 0 {
                     if !write {
                         mask_load = id
                         loaded_word = word
-                    } else if pod.fn_id == e.init {
+                    } else if initializing {
                         if (scalar(pool, pod, op.op1) ?? { 1 }) != 0 { return Err("nonzero initial mask") }
                     } else {
                         let update = inst(pool, pod, op.op1) ?? { return Err("missing mask update") }
@@ -723,7 +753,8 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                         mask_load = CBPIR_NONE
                     }
                 }
-                if write && pod.fn_id == e.init && (slot == CORO_HDR_RESUME_FN || slot == CORO_HDR_DESTROY_FN) {
+                if write && initializing && slot == CORO_HDR_FLAGS { check_initial_flags(e, pod, op.op1)? }
+                if write && initializing && (slot == CORO_HDR_RESUME_FN || slot == CORO_HDR_DESTROY_FN) {
                     let addr = inst(pool, pod, op.op1) ?? { return Err("missing entry") }
                     let expected = if slot == CORO_HDR_RESUME_FN { e.resume } else { e.destroy }
                     if addr.opcode != CBPIR_OP_FN_ADDR || addr.op0 != expected { return Err("wrong entry") }
@@ -774,14 +805,23 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                 }
                 terminated = true
             } else if code == CBPIR_OP_RETURN {
-                if pod.fn_id == e.init {
-                    // Require initialization along every successful allocation path.
-                    cfg.access(block, CORO_HDR_STATE, false)
-                    for word in 0..words(e.plan.cleanups.len()) {
+                if initializing {
+                    // Both entrypoints must publish a complete frame, even
+                    // for a parameter unused by the resume and destroy pods.
+                    for field in 0..cf_i64(CORO_FLD_FIRST_PAYLOAD) { cfg.access(block, cf_u32(field), false) }
+                    for word in 1..words(e.plan.cleanups.len()) {
                         cfg.access(block, e.plan.cleanup_field(cf_u32(word * 64)), false)
                     }
-                    cfg.access(block, CORO_HDR_RESUME_FN, false)
-                    cfg.access(block, CORO_HDR_DESTROY_FN, false)
+                    for i in 0..e.plan.param_field_ids.len() {
+                        let param = e.plan.param_field_ids.index_get(i)
+                        if param != CBPIR_NONE { cfg.access(block, param, false) }
+                    }
+                    if pod.fn_id == e.in_place {
+                        let raw = inst(pool, pod, op.op0) ?? { return Err("missing embedded frame") }
+                        if raw.opcode != CBPIR_OP_PARAM || cf_i64(raw.op0) != e.plan.param_field_ids.len() + 2 {
+                            return Err("wrong embedded frame")
+                        }
+                    }
                     cfg.edge(block, resume_entry, true)
                     cfg.edge(block, destroy_entry, true)
                 } else {
@@ -827,7 +867,19 @@ pub fn check_emission(e: EmittedPods) -> Result[void, String] {
     let init = pod_for(e.pool, e.init) ?? { return Err("missing init") }
     let resume = pod_for(e.pool, e.resume) ?? { return Err("missing resume") }
     let destroy = pod_for(e.pool, e.destroy) ?? { return Err("missing destroy") }
-    let r = cf_i64(init.blocks_len)
+    // A common root keeps the two initializer paths independent up to
+    // publication, then shares their normal and unstarted successors.
+    let embedded = pod_for(e.pool, e.in_place)
+    let second = 1 + cf_i64(init.blocks_len)
+    let mut r = second
+    if e.in_place != CBPIR_NONE {
+        let pod = embedded ?? { return Err("missing in-place init") }
+        let name = e.pool.sym_str(e.pool.funcs.index_get(cf_i64(e.plan.fn_id)).name_sym)
+        if e.init == e.in_place || e.pool.sym_str(e.pool.funcs.index_get(cf_i64(e.in_place)).name_sym) != name + "$sl_init_in_place" {
+            return Err("wrong in-place init")
+        }
+        r += cf_i64(pod.blocks_len)
+    }
     let d = r + cf_i64(resume.blocks_len)
     let cfg = FrameCfg.create(d + cf_i64(destroy.blocks_len)); defer cfg.destroy()
     let homes = DomainVec[u32].new(); defer homes.drop()
@@ -837,12 +889,20 @@ pub fn check_emission(e: EmittedPods) -> Result[void, String] {
     if ty.align > 16 { homes.push(ty.extra_len - 1) }
     let re = r + cf_i64(resume.entry_block)
     let de = d + cf_i64(destroy.entry_block)
-    add_pod(e, init, cfg, 0, re, de)?
+    cfg.edge(0, 1 + cf_i64(init.entry_block), false)
+    add_pod(e, init, cfg, 1, re, de)?
+    if let Some(pod) = embedded {
+        cfg.edge(0, second + cf_i64(pod.entry_block), false)
+        add_pod(e, pod, cfg, second, re, de)?
+    }
     add_pod(e, resume, cfg, r, re, de)?
     add_pod(e, destroy, cfg, d, re, de)?
-    cfg.check_masks(homes, cf_i64(init.entry_block), words(e.plan.cleanups.len()))?
+    cfg.check_masks(homes, 0, words(e.plan.cleanups.len()))?
     let original = e.originals.get(e.plan.fn_id) ?? { return Err("missing original") }
     check_original_cleanup(e.pool, original, e.plan, e.init, e.resume, e.destroy)?
+    if e.in_place != CBPIR_NONE {
+        check_original_cleanup(e.pool, original, e.plan, e.in_place, e.resume, e.destroy)?
+    }
     return Ok(void)
 }
 
@@ -945,7 +1005,11 @@ fn issue(original: CbpirPod, p: PirCoroPlan, e: EmittedPods, image: String) -> C
     let mapping = mapping_digest(p)
     for id in [e.init, e.resume, e.destroy] {
         if let Some(pod) = pod_for(e.pool, id) {
-            digests.push(blake3_hex("coro.output.v1/" + image + input + mapping + row_key(pod)))
+            let mut rows = row_key(pod)
+            if id == e.init {
+                if let Some(other) = pod_for(e.pool, e.in_place) { rows = rows + "/" + row_key(other) }
+            }
+            digests.push(blake3_hex("coro.output.v1/" + image + input + mapping + rows))
         }
     }
     let mut cost: i64 = -1
