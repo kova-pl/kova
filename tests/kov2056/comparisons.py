@@ -55,7 +55,7 @@ def negatives():
     enum = "enum State { A, B }\n"
     yield enum + "fn bad(a: State, b: State) -> bool { return a == b }", "PartialEq"
     custom = enum + "impl PartialEq for State { @no_suspend pub fn eq(self, other: State) -> bool { return true } }\n"
-    for ty in ("Option[State]", "(State, i64)", "[2]State", "Result[i64, State]", "Option[[2]State]"):
+    for ty in ("(State, i64)", "[2]State", "Option[[2]State]"):
         yield custom + f"fn bad(a: {ty}, b: {ty}) -> bool {{ return a != b }}", "PartialEq"
     for op in ("==", "!=", "<", "<=", ">", ">="):
         trait = "PartialEq" if op in ("==", "!=") else "PartialOrd"
@@ -110,6 +110,24 @@ fn main() {{}}
         invoke("check", error="PartialEq" if mode == "reject" else None)
 
         if mode == "reject":
+            # Option and Result now delegate equality to the payload impl.
+            # Distinct tags compare equal only if State.eq is actually used.
+            src.write_text("""package main
+import std.cmp.{PartialEq}
+enum State { A, B }
+impl PartialEq for State { @no_suspend pub fn eq(self, other: State) -> bool { return true } }
+fn main() {
+    let a: Option[State] = Some(State.A)
+    let b: Option[State] = Some(State.B)
+    let x: Result[i64, State] = Err(State.A)
+    let y: Result[i64, State] = Err(State.B)
+    assert(!(a != b))
+    assert(!(x != y))
+    assert(a != None)
+    assert(x != Ok(1))
+}
+""", encoding="utf8")
+            invoke("run", "--opt=0")
             for case, diagnostic in negatives():
                 src.write_text("package main\nimport std.cmp.{PartialEq, PartialOrd, Ordering}\n"
                                + case + "\nfn main() {}\n", encoding="utf8")
