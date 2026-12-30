@@ -291,7 +291,7 @@ fn parse_package_decl(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
     return p.arena.alloc_node(AST_PACKAGE_DECL, AST_FLAG_NONE, p.span_from(start), path_id, ann_list, 0, 0)
 }
 
-fn parse_import_decl(p: SyntaxParser, start: i64, is_lazy: bool) -> u32 {
+fn parse_import_decl(p: SyntaxParser, start: i64, is_lazy: bool, is_pub: bool) -> u32 {
     let path = parse_dotted_path(p, "an import path")
     let path_id = p.arena.intern_str(path)
     let mut alias_id: u32 = AST_NONE
@@ -318,7 +318,8 @@ fn parse_import_decl(p: SyntaxParser, start: i64, is_lazy: bool) -> u32 {
     }
     let count = syn_to_u32(items.len())
     let e_start = if count > 0 { p.arena.push_extra_vec(items) } else { 0 }
-    let flags: u16 = if is_lazy { AST_FLAG_LAZY } else { AST_FLAG_NONE }
+    let mut flags: u16 = if is_lazy { AST_FLAG_LAZY } else { AST_FLAG_NONE }
+    if is_pub { flags = flags | AST_FLAG_PUB }
     return p.arena.alloc_node(AST_IMPORT_DECL, flags, p.span_from(start), path_id, alias_id, e_start, count)
 }
 
@@ -659,7 +660,9 @@ fn parse_decl_inner(p: SyntaxParser, is_trait_member: bool, in_impl: bool) -> u3
     let ann_list = parse_annotation_stack(p, false, true)
 
     // Imports and test declarations discard their annotation list before HIR.
-    if (p.at_kw("import") || p.at_kw("lazy") || p.at_kw("test") || p.at_kw("bench")) &&
+    if (p.at_kw("import") || p.at_kw("lazy") ||
+        (p.at_kw("pub") && (p.at_kw_at(1, "import") || (p.at_kw_at(1, "lazy") && p.at_kw_at(2, "import")))) ||
+        p.at_kw("test") || p.at_kw("bench")) &&
        (ann_list_has_name(p.arena, ann_list, "open") || ann_list_has_name(p.arena, ann_list, "closed")) {
         p.error_at(start, "E0801", "@open and @closed require a struct or enum")
     }
@@ -669,14 +672,24 @@ fn parse_decl_inner(p: SyntaxParser, is_trait_member: bool, in_impl: bool) -> u3
     if !in_impl && p.at_kw("lazy") && p.at_kw_at(1, "import") {
         p.advance()
         p.advance()
-        return parse_import_decl(p, start, true)
+        return parse_import_decl(p, start, true, false)
     }
     if !in_impl && p.consume_kw("import") {
-        return parse_import_decl(p, start, false)
+        return parse_import_decl(p, start, false, false)
     }
 
     let mut flags: u16 = AST_FLAG_NONE
     if p.consume_kw("pub") { flags = flags | AST_FLAG_PUB }
+    if !in_impl && (flags & AST_FLAG_PUB) != 0 {
+        if p.at_kw("lazy") && p.at_kw_at(1, "import") {
+            p.advance()
+            p.advance()
+            return parse_import_decl(p, start, true, true)
+        }
+        if p.consume_kw("import") {
+            return parse_import_decl(p, start, false, true)
+        }
+    }
 
     if p.at_kw("const") && p.at_kw_at(1, "fn") {
         p.advance()

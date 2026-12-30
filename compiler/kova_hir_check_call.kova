@@ -1200,7 +1200,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     }
     if is_field_call {
         let mname = arena.str_at(field_node.data1)
-        // 1a. Qualified package function call (`pkg.foo(args...)`)
+        // 1a. Qualified package / aliased-namespace function call (`pkg.foo(...)`, `facade.api.foo(...)`)
         let recv_n = arena.node(field_node.data0)
         if recv_n.kind == AST_EXPR_IDENT {
             let rname = arena.str_at(recv_n.data0)
@@ -1211,6 +1211,10 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 if has_file_alias || (!ctx.global_by_name.contains(rname) && !ctx.type_by_name.contains(rname)) {
                     let qbase = ctx.resolve_import_alias(arena.file_id, rname)
                     let qfn = qbase + "." + mname
+                    if hir.attributes.contains("#reexport_ambig." + qfn) {
+                        hir.diags.error("E0201", field_node.span, "ambiguous public re-export `" + qfn + "`")
+                        return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                    }
                     let (target, bound) = ctx.lookup_call(hir, arena.file_id, qfn)
                     if let Some(fid) = target {
                         return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, qfn, fid, meth_targs_ast, a_start, a_len, expected)
@@ -1219,6 +1223,25 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         hir.diags.error("E0200", field_node.span, "unresolved identifier `" + ctx.import_display_name(arena.file_id, qfn) + "`")
                         return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                     }
+                }
+            }
+        } else if recv_n.kind == AST_EXPR_FIELD {
+            let (path_ok, root_name, tail_path) = hir_flatten_field_path(arena, field_node.data0)
+            if path_ok && !str_eq(tail_path, "") && st.lookup_local(root_name).is_none() {
+                let qroot = ctx.resolve_import_alias(arena.file_id, root_name)
+                let qns = qroot + "." + tail_path
+                let qfn = qns + "." + mname
+                if hir.attributes.contains("#reexport_ambig." + qfn) {
+                    hir.diags.error("E0201", field_node.span, "ambiguous public re-export `" + qfn + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
+                }
+                let (target, _bound) = ctx.lookup_call(hir, arena.file_id, qfn)
+                if let Some(fid) = target {
+                    return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, qfn, fid, meth_targs_ast, a_start, a_len, expected)
+                }
+                if hir.attributes.contains("#reexport_ns." + qroot + ":" + tail_path) && !ctx.global_by_name.contains(qfn) {
+                    hir.diags.error("E0200", field_node.span, "unresolved identifier `" + ctx.import_display_name(arena.file_id, qfn) + "`")
+                    return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                 }
             }
         }
