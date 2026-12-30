@@ -59,6 +59,16 @@ def specialize(source, case, backend):
     return source
 
 
+def check_pool_diagnostics(trace, row):
+    # Deliberately holding the two workers can trip the carrier watchdog.
+    warning = re.compile(r"keel: carrier stalled for [0-9]+ ns; consider TaskMgr\.offload_cpu")
+    lines = trace.splitlines()
+    diagnostics = [line for line in lines if warning.fullmatch(line)]
+    if diagnostics:
+        row["diagnostics"] = diagnostics
+    return "\n".join(line for line in lines if not warning.fullmatch(line))
+
+
 def matrix():
     rows = []
     with tempfile.TemporaryDirectory(prefix="g11-diff-") as tmp:
@@ -79,6 +89,8 @@ def matrix():
                     trace = run([stem], tmp).strip()
                     oracle = expected
                     if case == 5:
+                        if backend == "pool":
+                            trace = check_pool_diagnostics(trace, row)
                         ids = re.fullmatch(r"(.+) carriers=([1-9][0-9]*),([1-9][0-9]*)", trace)
                         if not ids or (ids[2] != ids[3]) != (backend == "pool"):
                             raise AssertionError(f"{row}: invalid carrier trace {trace!r}")
