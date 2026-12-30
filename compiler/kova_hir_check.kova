@@ -16,6 +16,7 @@ import kova_hir_pattern
 import kova_hir_check_closures
 import kova_hir_effects
 import kova_hir_mono
+import kova_hir_mono_xpkg.{CrossImportSession, mono_import_src_func_body}
 import kova_hir_derive.{hir_wire_kind}
 import kova_hir_check_expr
 import kova_hir_contracts.{check_bodyless_fn_contracts, check_contract_purity, check_contracts_post_effects, check_fn_contracts, check_struct_invariants}
@@ -947,6 +948,101 @@ fn hir_check_trusted_premise_stmt(arena: AstArena, stream_opt: Option[SyntaxToke
     return (sid, HIR_TID_VOID, st)
 }
 
+// Contract tags shared with verify/termination, following loop invariant (4)
+// and trusted premise (5). HIR must remain independent of the verifier.
+const HIR_CONTRACT_DECREASES: u32 = 6
+const HIR_CONTRACT_LOOP_DECREASES: u32 = 7
+
+// Measures are ordered integer clauses. Keep the function owner for the
+// semantic dependency graph. A loop clause also names its exact HIR statement
+// in the otherwise unused binder slot, patched after checking the loop body.
+fn check_decreases(arena: AstArena, stream_opt: Option[SyntaxTokenStream], annotations: u32,
+                   hir: TypedHir, ctx: HirResolveContext, mut st: FnCheckState, kind: u32) -> FnCheckState {
+    if annotations == AST_NONE { return st }
+    let list = arena.node(annotations)
+    let mut seen = false
+    for i in 0..hir_i64(list.data1) {
+        let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+        if ann.kind != AST_ANNOTATION || arena.str_at(ann.data0) != "decreases" { continue }
+        if seen {
+            hir.diags.error("E0891", ann.span, "duplicate @decreases, use one lexicographic tuple")
+            return st
+        }
+        seen = true
+        let Some(stream) = stream_opt else {
+            hir.diags.error("E0891", ann.span, "missing @decreases expression")
+            return st
+        }
+        let mut start = hir_i64(ann.data1)
+        let end = hir_i64(ann.data2)
+        if start >= end || end > stream.len() {
+            hir.diags.error("E0891", ann.span, "@decreases requires an integer measure")
+            return st
+        }
+        while start < end {
+            let mut parser = syntax_parser_from_stream(stream, start, ann.span.file_id)
+            defer parser.destroy_state()
+            defer parser.arena.destroy()
+            parser.block_hook = Some(syn_parse_block)
+            parser.expr_hook = Some(parse_expr)
+            let ast = parse_expr(parser, 1, false, false)
+            let stop = parser.pos()
+            if parser.arena.error_count() != 0 || stop <= start || stop > end ||
+               (stop < end && (stream.kinds.index_get(stop) != TOK_COMMA || stop + 1 == end)) {
+                hir.diags.error("E0891", ann.span, "invalid @decreases expression")
+                return st
+            }
+            let es = hir.exprs.len()
+            let ss = hir.stmts.len()
+            let ps = hir.pats.len()
+            let errors = hir.error_count()
+            let ghost = st.in_ghost
+            let block = st.in_ghost_block
+            st.in_ghost = true
+            st.in_ghost_block = true
+            let (eid, next) = check_expr(parser.arena, Some(stream), hir, ctx, st, ast, HIR_NONE)
+            st = next
+            st.in_ghost = ghost
+            st.in_ghost_block = block
+            if hir.error_count() != errors || !check_contract_purity(hir, ctx, es, ss, ps, "decreases") { return st }
+            let e = hir.exprs.index_get(hir_i64(eid))
+            let tuple = e.kind == HIR_EXPR_TUPLE_LIT
+            let count = if tuple { hir_i64(e.data1) } else { 1 }
+            if count == 0 {
+                hir.diags.error("E0891", e.span, "empty @decreases tuple")
+                return st
+            }
+            for j in 0..count {
+                let id = if tuple { hir.extra_u32.index_get(hir_i64(e.data0) + j) } else { eid }
+                let item = hir.exprs.index_get(hir_i64(id))
+                if !hir.pool.is_int(item.type_id) {
+                    hir.diags.error("E0891", item.span, "@decreases components must be integers")
+                    return st
+                }
+                hir.contracts.push(HirContract {
+                    kind: kind, owner_id: st.fn_def_id, expr_id: id, result_local: HIR_NONE,
+                    span: item.span, source_text: hir_tokens_slice_text(stream, start, stop),
+                    reason: "", public_source: false,
+                })
+            }
+            start = stop + 1
+        }
+    }
+    return st
+}
+
+fn bind_loop_measure(hir: TypedHir, start: i64, sid: StmtId) -> void {
+    let mut i = start
+    while i < hir.contracts.len() {
+        let mut c = hir.contracts.index_get(i)
+        if c.kind != HIR_CONTRACT_LOOP_DECREASES || c.result_local != HIR_NONE { break }
+        c.result_local = sid
+        let mut contracts = hir.contracts
+        contracts.index_set(i, c)
+        i += 1
+    }
+}
+
 fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, mut st: FnCheckState, stmt_id: u32) -> (StmtId, TypeId, FnCheckState) {
     let sn = arena.node(stmt_id)
@@ -1232,6 +1328,8 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             cur_st = st1
             cond_e = ce
         }
+        let measure_start = hir.contracts.len()
+        cur_st = check_decreases(arena, stream_opt, sn.data3, hir, ctx, cur_st, HIR_CONTRACT_LOOP_DECREASES)
         let while_had_builders = cur_st.builders.len() > 0
         let while_before_builders = if while_had_builders { builders_snapshot(cur_st.builders) } else { DomainVec[String].with_capacity(0) }
         defer while_before_builders.destroy()
@@ -1266,10 +1364,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 })
                 let always = hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, sn.span, 1, 0, 0, 0)
                 let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags & ~AST_FLAG_LET_FORM, HIR_TID_VOID, sn.span, always, loop_blk, HIR_NONE, 0)
+                bind_loop_measure(hir, measure_start, sid)
                 return (sid, HIR_TID_VOID, st_b)
             }
         }
         let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags, HIR_TID_VOID, sn.span, cond_e, body_blk, while_pat_id, 0)
+        bind_loop_measure(hir, measure_start, sid)
         return (sid, HIR_TID_VOID, st_b)
     }
 
@@ -1344,10 +1444,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 "refutable pattern in `for` loop binding: pattern is not irrefutable; missing witness: " + for_irref.missing_witness)
         }
         let bind_local = for_pat_row.local_id
+        let measure_start = hir.contracts.len()
+        let measured = check_decreases(arena, stream_opt, for_ann, hir, ctx, st3, HIR_CONTRACT_LOOP_DECREASES)
         let for_had_builders = st3.builders.len() > 0
         let for_before_builders = if for_had_builders { builders_snapshot(st3.builders) } else { DomainVec[String].with_capacity(0) }
         defer for_before_builders.destroy()
-        let (body_blk, _bt, mut st4) = check_block(arena, stream_opt, hir, ctx, st3, body_ast, HIR_TID_VOID)
+        let (body_blk, _bt, mut st4) = check_block(arena, stream_opt, hir, ctx, measured, body_ast, HIR_TID_VOID)
         if for_had_builders { builders_restore(st4.builders, for_before_builders) }
         st4.pop_scope()
         if end_ast == AST_NONE && struct_len_fid != HIR_NONE && struct_get_fid != HIR_NONE {
@@ -1429,6 +1531,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
                 tail_expr: HIR_NONE, scope_depth: hir_u32(st4.scope_depth + 1), span: sn.span
             })
             let for_s = hir.alloc_stmt(HIR_STMT_FOR, 0, HIR_TID_I64, sn.span, zero_e, wrap_blk, len_call, idx_lid)
+            bind_loop_measure(hir, measure_start, for_s)
             let o_stmts = DomainVec[u32].with_capacity(2)
             defer o_stmts.destroy()
             o_stmts.push(let_iter)
@@ -1444,6 +1547,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             return (sid, HIR_TID_VOID, st4)
         }
         let sid = hir.alloc_stmt(HIR_STMT_FOR, sn.flags, bind_ty, sn.span, iter_e, body_blk, end_e, bind_local)
+        bind_loop_measure(hir, measure_start, sid)
         return (sid, HIR_TID_VOID, st4)
     }
 
@@ -2795,7 +2899,120 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     return hir
 }
 
+// Both mono cloners already specialize contract expressions, including
+// generic calls and local bindings. Give them a private contract view for
+// the duration of cloning. Neither a rank nor a statement ID can be used
+// as a boolean precondition or a result local outside that pass.
+fn measure_loops(hir: TypedHir, fid: DefId) -> DomainVec[u32] {
+    let loops = DomainVec[u32].new()
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if f.body_id == HIR_NONE { return loops }
+    let exprs = DomainVec[u32].new()
+    defer exprs.destroy()
+    walk_body(hir, hir.bodies.index_get(hir_i64(f.body_id)).root_block, exprs, Some(loops))
+    return loops
+}
+
+fn has_measures(hir: TypedHir) -> bool {
+    for c in hir.contracts {
+        if c.kind == HIR_CONTRACT_DECREASES || c.kind == HIR_CONTRACT_LOOP_DECREASES { return true }
+    }
+    return false
+}
+
+fn measure_clone_view(hir: TypedHir, slots: DomainMap[String, AstSpan]) -> DomainVec[HirContract] {
+    let view = DomainVec[HirContract].with_capacity(hir.contracts.len())
+    for item in hir.contracts {
+        let mut c = item
+        if c.kind == HIR_CONTRACT_DECREASES || c.kind == HIR_CONTRACT_LOOP_DECREASES {
+            // Never send a statement ID through the local-ID map. Keep
+            // the source anchor, then resolve it inside the cloned body.
+            c.reason = "$decreases$"
+            if c.kind == HIR_CONTRACT_LOOP_DECREASES && hir_i64(c.result_local) < hir.stmts.len() {
+                c.reason = "$loop_decreases$" + hir_fmt_i64(slots.len())
+                let _ = slots.insert(c.reason, hir.stmts.index_get(hir_i64(c.result_local)).span)
+            }
+            c.kind = HIR_CONTRACT_REQUIRES
+            c.result_local = HIR_NONE
+        }
+        view.push(c)
+    }
+    return view
+}
+
+fn mono_with_measures(mut hir: TypedHir, upstream: DomainVec[TypedHir],
+                      checker: Option[HirResolveContext], start: i64) -> TypedHir {
+    let mut needed = has_measures(hir)
+    if !needed {
+        for src in upstream {
+            if has_measures(src) { needed = true; break }
+        }
+    }
+    if !needed {
+        if let Some(ctx) = checker { return hir_mono_with_checker(hir, upstream, ctx, Some(check_meta_instance)) }
+        return hir_run_monomorphize_new_sites(hir, upstream, start)
+    }
+    let slots = DomainMap[String, AstSpan].new()
+    let sources = DomainVec[TypedHir].with_capacity(upstream.len())
+    defer slots.destroy()
+    defer sources.destroy()
+    for src in upstream {
+        let mut copy = src
+        copy.contracts = measure_clone_view(src, slots)
+        sources.push(copy)
+    }
+    let original = hir.contracts
+    hir.contracts = measure_clone_view(hir, slots)
+    if let Some(ctx) = checker {
+        hir = hir_mono_with_checker(hir, sources, ctx, Some(check_meta_instance))
+    } else {
+        hir = hir_run_monomorphize_new_sites(hir, sources, start)
+    }
+    for src in sources { src.contracts.destroy() }
+    restore_cloned_measures(hir, slots, original.len())
+    for i in original.len()..hir.contracts.len() { original.push(hir.contracts.index_get(i)) }
+    hir.contracts.destroy()
+    hir.contracts = original
+    return hir
+}
+
+fn restore_cloned_measures(hir: TypedHir, slots: DomainMap[String, AstSpan], start: i64) {
+    let mut contracts = hir.contracts
+    for i in start..contracts.len() {
+        let mut c = hir.contracts.index_get(i)
+        if c.kind == HIR_CONTRACT_REQUIRES && c.reason != "" {
+            if c.reason == "$decreases$" {
+                c.kind = HIR_CONTRACT_DECREASES
+                c.reason = ""
+            } else if let Some(anchor) = slots.get(c.reason) {
+                let loops = measure_loops(hir, c.owner_id)
+                defer loops.destroy()
+                c.kind = HIR_CONTRACT_LOOP_DECREASES
+                c.reason = ""
+                for sid in loops {
+                    let span = hir.stmts.index_get(hir_i64(sid)).span
+                    if span.file_id != anchor.file_id || span.tok_start != anchor.tok_start ||
+                       span.tok_end != anchor.tok_end { continue }
+                    if c.result_local != HIR_NONE {
+                        hir.diags.error("E0891", c.span, "ambiguous specialized @decreases loop")
+                        break
+                    }
+                    c.result_local = sid
+                }
+                if c.result_local == HIR_NONE {
+                    hir.diags.error("E0891", c.span, "cannot resolve specialized @decreases loop")
+                }
+            }
+        }
+        contracts.index_set(i, c)
+    }
+}
+
 fn collect_body_exprs(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32]) -> void {
+    walk_body(hir, root_block, out_exprs, None)
+}
+
+fn walk_body(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32], loops: Option[DomainVec[u32]]) -> void {
     if root_block == HIR_NONE || hir_i64(root_block) >= hir.blocks.len() { return }
     let block_work = DomainVec[u32].with_capacity(8)
     let expr_work = DomainVec[u32].with_capacity(16)
@@ -2816,6 +3033,9 @@ fn collect_body_exprs(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32])
                 let sid = hir.extra_u32.index_get(s_idx)
                 if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
                     let st = hir.stmts.index_get(hir_i64(sid))
+                    if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
+                        if let Some(ids) = loops { ids.push(sid) }
+                    }
                     if st.kind == HIR_STMT_LET {
                         if st.data1 != HIR_NONE { expr_work.push(st.data1) }
                         if st.data3 != HIR_NONE { block_work.push(st.data3) }
@@ -2910,7 +3130,7 @@ fn collect_body_exprs(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32])
                     if sub != HIR_NONE { expr_work.push(sub) }
                     k += 1
                 }
-            } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+            } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GHOST {
                 if e.data0 != HIR_NONE { block_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_WITH {
                 if e.data0 != HIR_NONE { block_work.push(e.data0) }
@@ -3307,7 +3527,7 @@ fn specialize_sync_hof_calls(mut hir: TypedHir, upstream_hirs: DomainVec[TypedHi
         k += 1
     }
     let prev_fn_count = hir.funcs.len()
-    hir = hir_run_monomorphize_new_sites(hir, upstream_hirs, start_site_idx)
+    hir = mono_with_measures(hir, upstream_hirs, None, start_site_idx)
 
     // Restore original `effects_of_param_mask = 0` and trim temporary sync-HOF sites.
     cli = 0
@@ -4410,12 +4630,198 @@ fn check_struct_field_defaults(asts: DomainVec[AstArena], hir: TypedHir, ctx: Hi
     }
 }
 
+// Register the complete set before checking any contract or body so that
+// forward references have the same erasure and call rules as earlier ones.
+fn register_logical_functions(asts: DomainVec[AstArena], hir: TypedHir, ctx: HirResolveContext) -> void {
+    // Pending bodies provide resolved IDs (including synthesized methods),
+    // but do not contain externs or bodyless trait declarations.
+    for fi in 0..asts.len() {
+        let arena = asts.index_get(fi)
+        for ni in 0..arena.nodes.len() {
+            let node = arena.nodes.index_get(ni)
+            if node.kind != AST_FN_DECL { continue }
+            let list_id = arena.extra_at(node.data1)
+            if list_id == AST_NONE { continue }
+            let list = arena.node(list_id)
+            for i in 0..hir_i64(list.data1) {
+                let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+                if ann.kind != AST_ANNOTATION { continue }
+                let kind = arena.str_at(ann.data0)
+                if kind != "spec" && kind != "proof" { continue }
+                if arena.extra_at(node.data1 + 5) == AST_NONE {
+                    hir.diags.error("E0988", ann.span, "@" + kind + " requires a Kova function body")
+                    continue
+                }
+                for pb in ctx.pending_bodies {
+                    if pb.file_idx == fi && pb.ast_fn_node == hir_u32(ni) {
+                        register_logical_role(hir, pb.fn_def_id, ann, kind)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn register_logical_role(hir: TypedHir, fid: DefId, ann: AstNode, kind: String) -> void {
+    let mut f = hir.funcs.index_get(hir_i64(fid))
+    let key = "$logical$" + hir_fmt_u32(f.def_id)
+    if hir.attributes.contains(key) || ann.flags != 0 || f.is_extern || f.is_const_fn || f.is_comptime {
+        hir.diags.error("E0988", ann.span, "invalid or conflicting proof/spec declaration")
+        return
+    }
+    if (kind == "spec") == (f.ret_type == HIR_TID_VOID) {
+        hir.diags.error("E0988", ann.span, "spec functions return a value and proof functions return void")
+    }
+    for pi in 0..hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        if pm.is_mut || pm.is_move || hir.pool.type_row(pm.type_id).kind == HIR_TY_SLICE_MUT {
+            hir.diags.error("E0988", ann.span, "proof/spec parameters must be read-only")
+        }
+    }
+    let _ = hir.attributes.insert(key, kind)
+    f.effect_flags = f.effect_flags | HIR_EFF_GHOST | HIR_EFF_NO_ALLOC | HIR_EFF_NO_SUSPEND | HIR_EFF_NO_IO
+    if kind == "spec" { f.effect_flags = f.effect_flags | HIR_EFF_PURE }
+    let mut funcs = hir.funcs
+    funcs.index_set(hir_i64(f.def_id), f)
+}
+
+fn check_logical_body(hir: TypedHir, f: HirFunc, kind: String, es: i64, ss: i64) -> void {
+    for i in es..hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_INDIRECT_CALL ||
+           e.kind == HIR_EXPR_NEW || e.kind == HIR_EXPR_SUSPEND || e.kind == HIR_EXPR_SELECT ||
+           e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FN_REF {
+            hir.diags.error("E0988", e.span, "effectful or indirect expression in " + kind + " function")
+        }
+        if e.kind != HIR_EXPR_CALL && e.kind != HIR_EXPR_METHOD_CALL { continue }
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            let name = hir.pool.sym_text(e.data3)
+            if ct_conversion(hir, e) || ct_opt_query(hir, e) || name == "$prim.len" || name == "$prim.is_empty" { continue }
+            if kind == "proof" && (name == "assert" || name == "assert_eq" || name == "builtin.assert" || name == "builtin.assert_eq") { continue }
+        } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) == 0 && hir_i64(e.data0) < hir.funcs.len() {
+            let target = hir.funcs.index_get(hir_i64(e.data0))
+            let mode = hir.attributes.get("$logical$" + hir_fmt_u32(e.data0)) ?? ""
+            if mode == "spec" || (kind == "proof" && mode == "proof") { continue }
+            if kind == "spec" && (target.effect_flags & HIR_EFF_PURE) != 0 &&
+               (target.effect_flags & HIR_EFF_NO_SUSPEND) != 0 && (target.effect_flags & HIR_EFF_NO_ALLOC) != 0 { continue }
+        }
+        hir.diags.error("E0988", e.span, "call is not allowed in a " + kind + " function")
+    }
+    for i in ss..hir.stmts.len() {
+        let stmt = hir.stmts.index_get(i)
+        if stmt.kind == HIR_STMT_DEFER || stmt.kind == HIR_STMT_ERRDEFER ||
+           stmt.kind == HIR_STMT_TRUSTED_PREMISE || (kind == "spec" && stmt.kind == HIR_STMT_ASSIGN) {
+            hir.diags.error("E0988", stmt.span, "impure statement in " + kind + " function")
+        }
+        if stmt.kind == HIR_STMT_WHILE {
+            let mut measured = false
+            for c in hir.contracts {
+                if c.kind == HIR_CONTRACT_LOOP_DECREASES && c.result_local == hir_u32(i) { measured = true }
+            }
+            if !measured { hir.diags.error("E0988", stmt.span, "proof/spec loops require @decreases") }
+        }
+    }
+}
+
+// Use the type checker's call graph here, before the verifier selects goals.
+// A cycle through a forward reference also requires a measure on each member.
+fn logical_is_recursive(hir: TypedHir, root: DefId) -> bool {
+    let work = DomainVec[u32].with_capacity(8)
+    let seen = DomainMap[i64, bool].with_capacity(8)
+    defer work.destroy()
+    defer seen.destroy()
+    work.push(root)
+    while let Some(caller) = work.pop() {
+        for edge in hir.call_edges {
+            if edge.caller_fn_id != caller { continue }
+            let next = edge.callee_fn_id
+            if next == root { return true }
+            if next == HIR_NONE || seen.contains(hir_i64(next)) { continue }
+            let _ = seen.insert(hir_i64(next), true)
+            work.push(next)
+        }
+    }
+    return false
+}
+
+fn check_logical_termination(hir: TypedHir) -> void {
+    for f in hir.funcs {
+        if (f.effect_flags & HIR_EFF_GHOST) == 0 || !hir.attributes.contains("$logical$" + hir_fmt_u32(f.def_id)) { continue }
+        if !logical_is_recursive(hir, f.def_id) { continue }
+        let mut measured = false
+        for c in hir.contracts {
+            if c.kind == HIR_CONTRACT_DECREASES && c.owner_id == f.def_id { measured = true }
+        }
+        if !measured { hir.diags.error("E0988", f.span, "recursive proof/spec functions require @decreases") }
+    }
+}
+
+// Verification needs definitions for imported pure scalar calls. Reuse
+// the checked provider body (and its own contracts), never an axiom based
+// on the callee name. This view is separate from runtime lowering.
+fn import_scalar_proof_bodies(hir: TypedHir, upstream: DomainVec[TypedHir]) -> void {
+    if upstream.len() == 0 { return }
+    let links = DomainMap[String, u32].new()
+    let types = DomainMap[String, u32].new()
+    let sites = DomainMap[i64, i64].new()
+    let session = CrossImportSession.new(upstream.len())
+    defer links.destroy()
+    defer types.destroy()
+    defer sites.destroy()
+    defer session.destroy()
+    for f in hir.funcs {
+        if f.link_sym != HIR_NONE { let _ = links.insert(hir.pool.sym_text(f.link_sym), f.def_id) }
+    }
+    for td in hir.types {
+        let name = hir.pool.sym_text(td.name_sym)
+        let _ = types.insert(hir.pool.sym_text(td.pkg_sym) + "::" + name, td.def_id)
+        if !types.contains(name) { let _ = types.insert(name, td.def_id) }
+    }
+    let required = HIR_EFF_PURE | HIR_EFF_NO_ALLOC | HIR_EFF_NO_SUSPEND
+    let slots = DomainMap[String, AstSpan].new()
+    defer slots.destroy()
+    let start = hir.contracts.len()
+    for ui in 0..upstream.len() {
+        let mut src = upstream.index_get(ui)
+        src.contracts = measure_clone_view(src, slots)
+        defer src.contracts.destroy()
+        for sf in src.funcs {
+            if sf.is_imported || sf.is_generic || sf.is_method || sf.is_extern || sf.body_id == HIR_NONE ||
+               sf.link_sym == HIR_NONE || (sf.effect_flags & required) != required { continue }
+            if sf.ret_type != HIR_TID_BOOL && !src.pool.is_int(sf.ret_type) { continue }
+            let Some(id) = links.get(src.pool.sym_text(sf.link_sym)) else { continue }
+            let f = hir.funcs.index_get(hir_i64(id))
+            if !f.is_imported || f.is_extern || f.body_id != HIR_NONE || f.param_len != sf.param_len ||
+               f.ret_type != sf.ret_type { continue }
+            let mut scalar = true
+            for i in 0..hir_i64(sf.param_len) {
+                let p = src.params.index_get(hir_i64(sf.param_start) + i)
+                if p.is_move || p.is_mut || (p.type_id != HIR_TID_BOOL && !src.pool.is_int(p.type_id)) ||
+                   p.type_id != hir.params.index_get(hir_i64(f.param_start) + i).type_id { scalar = false }
+            }
+            if !scalar { continue }
+            let src_sites = session.get_or_build_src_site_index(ui, src)
+            let _ = mono_import_src_func_body(hir, src, sf.def_id, id, types, links, sites, src_sites)
+        }
+    }
+    restore_cloned_measures(hir, slots, start)
+}
+
 pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
-                                         mut hir: TypedHir, ctx: HirResolveContext,
+                                         hir: TypedHir, ctx: HirResolveContext,
                                          upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
+    let checked = check_package_with_templates(asts, streams, hir, ctx, upstream_hirs)
+    if checked.error_count() == 0 { import_scalar_proof_bodies(checked, upstream_hirs) }
+    return checked
+}
+
+pub fn check_package_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                    mut hir: TypedHir, ctx: HirResolveContext,
+                                    upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
     let verified_mem = hir.module.pkg_name == "std.mem" && hir.attributes.contains("#verified.std.mem")
     check_manager_providers(hir, hir.attributes.contains("#verified." + hir.module.pkg_name))
     validate_transparent_structs(hir, ctx)
+    register_logical_functions(asts, hir, ctx)
     check_struct_field_defaults(asts, hir, ctx)
     check_struct_invariants(asts, streams, hir, ctx)
     check_bodyless_fn_contracts(asts, streams, hir, ctx)
@@ -4534,11 +4940,19 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
             let annotations = arena.extra_at(hir_u32(hdr))
             if annotations != AST_NONE {
                 if let Some(stream) = stream_opt {
+                    st = check_decreases(arena, stream_opt, annotations, hir, ctx, st, HIR_CONTRACT_DECREASES)
                     st = check_fn_contracts(arena, stream, annotations, hir, ctx, st, pb.fn_def_id, f)
                 }
             }
             if !retain_meta_template(hir, f, arena.node(body_ast_id).span, stream_opt) {
+                let body_expr_start = hir.exprs.len()
+                let body_stmt_start = hir.stmts.len()
                 let (rb, bty, st_b) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
+                if fn_is_ghost {
+                    if let Some(kind) = hir.attributes.get("$logical$" + hir_fmt_u32(f.def_id)) {
+                        check_logical_body(hir, f, kind, body_expr_start, body_stmt_start)
+                    }
+                }
                 root_blk = rb
                 if verified_mem { enforce_manager_alignment(hir, f, rb, expr_start) }
                 st_done = st_b
@@ -4638,7 +5052,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
 
     // Run generic + `@effects_of` monomorphization worklist (with cross-package templates) BEFORE final SCC suspend propagation!
     let pre_mono_exprs = hir.exprs.len()
-    hir = hir_mono_with_checker(hir, upstream_hirs, ctx, Some(check_meta_instance))
+    hir = mono_with_measures(hir, upstream_hirs, Some(ctx), 0)
     for ei in pre_mono_exprs..hir.exprs.len() {
         let me = hir.exprs.index_get(ei)
         if me.kind == HIR_EXPR_CALL && (me.flags & HIR_EFLAG_BUILTIN) != 0 && me.data2 == 1 {
@@ -4677,6 +5091,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     // Propagate HIR_EFF_MAY_ALLOC & HIR_EFF_IMPURE across SCCs & enforce @no_alloc / @pure
     hir = hir_propagate_alloc_and_purity_effects(hir)
     check_contracts_post_effects(hir)
+    if hir.error_count() == 0 { check_logical_termination(hir) }
     if hir.error_count() == 0 {
         hir = specialize_sync_hof_calls(hir, upstream_hirs, direct_susp, direct_reasons, direct_spans, closure_direct_susp)
     }
