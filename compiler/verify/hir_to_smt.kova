@@ -379,6 +379,7 @@ struct VerifyCtx {
     debug_guards: DomainVec[DebugGuardRecord],
     cur_fn_name: String,
     root_fn_id: u32,
+    obligations: DomainVec[u32],
     entry_measure: DomainVec[String],
     evaluating_measure: bool,
     frame_depth: i64,
@@ -439,6 +440,11 @@ fn destroy_pending_vcs(vcs: DomainVec[PendingVc]) -> void {
     vcs.destroy()
 }
 
+fn logical_function(hir: TypedHir, fid: u32) -> bool {
+    let origin = hir.mono_origin_fn.get(hir_i64(fid)) ?? fid
+    return hir.attributes.contains("$logical$" + fmt_i64(hir_i64(origin)))
+}
+
 fn verify_expr_mentions_ghost(hir: TypedHir, eid: u32, depth: i64) -> bool {
     if depth > 32 || eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { return false }
     let e = hir.exprs.index_get(hir_i64(eid))
@@ -487,7 +493,7 @@ fn verify_expr_mentions_ghost(hir: TypedHir, eid: u32, depth: i64) -> bool {
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         if (e.flags & HIR_EFLAG_BUILTIN) == 0 && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
             let f = hir.funcs.index_get(hir_i64(e.data0))
-            if (f.effect_flags & HIR_EFF_GHOST) != 0 || hir_fn_is_std_axioms(hir, f) { return true }
+            if (f.effect_flags & HIR_EFF_GHOST) != 0 || logical_function(hir, f.def_id) || hir_fn_is_std_axioms(hir, f) { return true }
         }
         let astart = hir_i64(e.data1)
         let alen = hir_i64(e.data2)
@@ -3101,6 +3107,15 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     // Non-mutual calls to a recursive function `B` are ALWAYS handled modularly on entry
     // (never inlined, never comparing `B`'s measure against the caller's measure).
     if is_modular_rec {
+        // A logical induction hypothesis is conditional on a separate proof
+        // from arbitrary inputs, even when the user selected only its caller.
+        if logical_function(ctx.hir, callee_id) || logical_function(ctx.hir, ctx.root_fn_id) {
+            let mut scheduled = false
+            for id in ctx.obligations {
+                if id == callee_id { scheduled = true; break }
+            }
+            if !scheduled { ctx.obligations.push(callee_id) }
+        }
         if ctx.proof_mode == "exact" { ctx.proof_mode = "inductive" }
         let next_rank = DomainVec[String].with_capacity(2)
         defer next_rank.destroy()
@@ -5498,6 +5513,7 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
 
 pub fn hir_fn_has_contracts(contracts: DomainVec[HirContract], fn_id: u32, hir: TypedHir,
                             loop_owners: DomainMap[i64, u32]) -> bool {
+    if logical_function(hir, fn_id) { return true }
     let mut i: i64 = 0
     while i < contracts.len() {
         let c = contracts.index_get(i)
@@ -5689,6 +5705,41 @@ pub fn hir_build_fn_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id:
 
 pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32,
                                     file_path: String, unroll_bound: i64, rlimit: i64) -> FnVerifyBundle {
+    // Each dependency gets fresh parameters, assumptions and an entry rank.
+    // Keep its VCs in the same all-or-nothing target as the modular caller.
+    let work = DomainVec[u32].with_capacity(4)
+    defer work.destroy()
+    work.push(fn_id)
+    let mut root = build_body_vcs(hir, contracts, fn_id, file_path, unroll_bound, rlimit, work)
+    let mut i: i64 = 1
+    while i < work.len() && root.unsupported_reason == "" {
+        let dep = build_body_vcs(hir, contracts, work.index_get(i), file_path, unroll_bound, rlimit, work)
+        defer dep.destroy()
+        i += 1
+        if dep.unsupported_reason != "" {
+            root.unsupported_reason = dep.fn_name + ": " + dep.unsupported_reason
+            break
+        }
+        for item in dep.goals {
+            let mut goal = item
+            goal.goal_name = dep.fn_name + "_" + goal.goal_name
+            // The dependency's safety facts do not describe the caller's PIR.
+            goal.pco_fact_kind = ""
+            root.goals.push(goal)
+        }
+        dep.goals.clear()
+        for tp in dep.trusted_premises { root.trusted_premises.push(tp) }
+        for ba in dep.builtin_assumes { root.builtin_assumes.push(ba) }
+        for dg in dep.debug_guards { root.debug_guards.push(dg) }
+        for ax in dep.used_axioms { push_unique_axiom(root.used_axioms, ax) }
+        root.uses_builtin_assume = root.uses_builtin_assume || dep.uses_builtin_assume
+        if dep.proof_mode == "bounded" { root.proof_mode = "bounded" }
+    }
+    return root
+}
+
+fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, file_path: String,
+                  unroll_bound: i64, rlimit: i64, obligations: DomainVec[u32]) -> FnVerifyBundle {
     let f = hir.funcs.index_get(hir_i64(fn_id))
     let fn_name = hir.pool.sym_text(f.name_sym)
     let fn_fp = hir_fn_fingerprint(hir, contracts, fn_id)
@@ -5729,6 +5780,7 @@ pub fn hir_build_fn_vcs_with_rlimit(hir: TypedHir, contracts: DomainVec[HirContr
         debug_guards: DomainVec[DebugGuardRecord].with_capacity(4),
         cur_fn_name: fn_name,
         root_fn_id: fn_id,
+        obligations: obligations,
         entry_measure: DomainVec[String].with_capacity(2),
         evaluating_measure: false,
         frame_depth: 0,

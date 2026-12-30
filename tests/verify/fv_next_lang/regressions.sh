@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+reject() {
+    local expected=$1 code=0
+    shift
+    "${KOVA:-kova}" verify "$@" >"$log" 2>&1 || code=$?
+    if [[ $code != 10 ]] || ! grep -Fq "[FAILED] $expected" "$log"; then
+        tail -n 80 "$log" >&2
+        exit 1
+    fi
+}
+
+reject stalled::loop_termination_decreases guard_mutation.kova
+reject impossible::assert standalone_proof.kova
+reject impossible::termination_decreases_impossible recursive_spec.kova
+reject consumer::impossible_ensures_1 --fn consumer recursive_spec.kova
+grep -Fq '[FAILED] consumer::impossible_termination_decreases_impossible' "$log"

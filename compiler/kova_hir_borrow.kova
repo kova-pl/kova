@@ -11741,10 +11741,27 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
 // ── Pass 4 Entrypoint ─────────────────────────────────────────────────────────
 
 pub fn hir_run_borrow_pass(hir: TypedHir) -> TypedHir {
-    return hir_run_borrow_pass_for_target(hir, HirTargetLayout.host_default())
+    return check_borrows(hir, HirTargetLayout.host_default())
 }
 
+// The verifier and PCO reconstruction use this HIR only for proofs. Expose
+// logical roots to contract selection after all ghost-sensitive checks.
+// Normal lowering always retains HIR_EFF_GHOST for erasure and exports.
 fn hir_run_borrow_pass_for_target(input: TypedHir, target: HirTargetLayout) -> TypedHir {
+    let hir = check_borrows(input, target)
+    let mut funcs = hir.funcs
+    for i in 0..funcs.len() {
+        let mut f = funcs.index_get(i)
+        if (f.effect_flags & HIR_EFF_GHOST) == 0 || f.is_imported { continue }
+        let origin = hir.mono_origin_fn.get(i) ?? f.def_id
+        if !hir.attributes.contains("$logical$" + hir_fmt_u32(origin)) { continue }
+        f.effect_flags = f.effect_flags & ~HIR_EFF_GHOST
+        funcs.index_set(i, f)
+    }
+    return hir
+}
+
+fn check_borrows(input: TypedHir, target: HirTargetLayout) -> TypedHir {
     let queries = DomainMap[i64, bool].new()
     defer queries.destroy()
     let mut hir = input
@@ -11962,7 +11979,7 @@ fn lower_package_tokens_with_file_origins(asts: DomainVec[AstArena], streams: Do
         hir.exports.exports_digest = fnv_mix_str(hir.exports.exports_digest, arena.published_summary)
     }
     hir.module.stage1_source = is_stage1_source(hir.module.pkg_name, asts)
-    hir = hir_run_borrow_pass_for_target(hir, target)
+    hir = check_borrows(hir, target)
     if !hir_is_trusted_std_pkg(hir.module.pkg_name) { hir = hir_run_perf_lint_pass(hir) }
     return hir
 }
