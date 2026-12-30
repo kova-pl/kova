@@ -87,6 +87,25 @@ fn mismatch(pool: CbpirInternPool, op: String, want: u32, got: u32) -> String {
     return op + " expected " + describe(pool, want) + ", got " + describe(pool, got)
 }
 
+// HIR checks effect subtyping. Qualifiers can produce separate callable
+// rows even inside a signature. Keep all non-callable leaves invariant.
+fn callable_shape_matches(pool: CbpirInternPool, want: u32, got: u32, depth: i64) -> bool {
+    if want == got { return ix(want) < pool.types.len() }
+    let k = kind(pool, want)
+    if depth == 0 || (k != CBPIR_TY_CLOSURE && k != CBPIR_TY_FNPTR) || k != kind(pool, got) { return false }
+    let x = pool.types.index_get(ix(want))
+    let y = pool.types.index_get(ix(got))
+    if x.extra_len != y.extra_len || !callable_shape_matches(pool, x.first, y.first, depth - 1) { return false }
+    if x.extra_len == 0 { return true }
+    if ix(x.extra_start) + ix(x.extra_len) > pool.extra_u32.len() ||
+       ix(y.extra_start) + ix(y.extra_len) > pool.extra_u32.len() { return false }
+    for i in 0..ix(x.extra_len) {
+        if !callable_shape_matches(pool, pool.extra_u32.index_get(ix(x.extra_start) + i),
+                                   pool.extra_u32.index_get(ix(y.extra_start) + i), depth - 1) { return false }
+    }
+    return true
+}
+
 // The splitter interns its own primitive and pointer rows. Named aggregates
 // retain their nominal identity even when two layouts happen to coincide.
 fn compatible(pool: CbpirInternPool, want: u32, got: u32) -> bool {
@@ -96,18 +115,7 @@ fn compatible(pool: CbpirInternPool, want: u32, got: u32) -> bool {
     if a == 0 || b == 0 { return false }
     if a == b && a < CBPIR_TY_STRUCT { return true }
     if a == b && (a == CBPIR_TY_CLOSURE || a == CBPIR_TY_FNPTR) {
-        let x = pool.types.index_get(ix(want))
-        let y = pool.types.index_get(ix(got))
-        if x.first != y.first || x.extra_len != y.extra_len { return false }
-        if x.extra_len == 0 { return true }
-        if ix(x.extra_start) + ix(x.extra_len) > pool.extra_u32.len() ||
-           ix(y.extra_start) + ix(y.extra_len) > pool.extra_u32.len() { return false }
-        for i in 0..ix(x.extra_len) {
-            if pool.extra_u32.index_get(ix(x.extra_start) + i) != pool.extra_u32.index_get(ix(y.extra_start) + i) {
-                return false
-            }
-        }
-        return true
+        return callable_shape_matches(pool, want, got, 64)
     }
     if pointer(a) && pointer(b) {
         let x = pool.types.index_get(ix(want)).first
