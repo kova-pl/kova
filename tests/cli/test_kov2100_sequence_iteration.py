@@ -153,7 +153,7 @@ fn good(v: [][]mut i64, r: []Resource) -> i64 {
     let Some(first) = cursor.next() else { return }
     let Some(second) = cursor.next() else { return }
     first[0] += second[0]
-}""", "E0712", "while its slice is borrowed")
+}""", "E0712", "while its slice is borrowed", 4)
         for constructor, projection in (("iter", "as_slice"), ("iter_mut", "as_mut_slice")):
             for change in ("v.push(1)", "let _ = v.remove(0)", "v.reserve(10)", "v.clear()",
                            "v.reverse()", "let _ = into_iter[i64](move v)"):
@@ -164,18 +164,18 @@ fn good(v: [][]mut i64, r: []Resource) -> i64 {
     let Some(item) = cursor.next() else {{ return }}
     {change}
     assert_eq(item[0], 7)
-}}""", "E0712", "while its slice is borrowed")
+}}""", "E0712", "while its slice is borrowed", 6)
         self.reject("""fn bad(mut v: Vec[i64]) {
     let mut it = iter[i64](v.as_slice())
     v.clear()
     let _ = it.next()
-}""", "E0712", "while its slice is borrowed")
+}""", "E0712", "while its slice is borrowed", 3)
         self.reject("""fn bad(v: []mut i64) {
     let mut a = iter_mut[i64](v)
     let mut b = iter_mut[i64](v)
     let _ = a.next()
     let _ = b.next()
-}""", "E0712", "while its slice is borrowed")
+}""", "E0712", "while its slice is borrowed", 3)
         self.reject("fn bad(c: SliceMutIter[i64]) -> SliceMutIter[i64] { return c }",
                     "E0713", "borrowed non-Copy parameter")
         self.reject("""fn bad(v: []i64) {
@@ -218,7 +218,7 @@ fn bad(mut src: Vec[i64]) -> i64 {{
     let views = collect[[]i64, SliceViewIter[i64]](it)
     v.reserve(1000)
     return views[0][0]
-}""", "E0712", "while its slice is borrowed")
+}""", "E0712", "while its slice is borrowed", 6)
 
     def test_borrowed_outputs(self):
         self.reject("""fn save(mut out: Vec[[]i64], v: Vec[i64]) {
