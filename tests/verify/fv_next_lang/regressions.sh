@@ -18,3 +18,4 @@ reject impossible::assert standalone_proof.kova
 reject impossible::termination_decreases_impossible recursive_spec.kova
 reject consumer::impossible_ensures_1 --fn consumer recursive_spec.kova
 grep -Fq '[FAILED] consumer::impossible_termination_decreases_impossible' "$log"
+reject ping::pong_termination_decreases_ping mutual_bad/ping.kova

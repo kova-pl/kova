@@ -3107,15 +3107,14 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     // Non-mutual calls to a recursive function `B` are ALWAYS handled modularly on entry
     // (never inlined, never comparing `B`'s measure against the caller's measure).
     if is_modular_rec {
-        // A logical induction hypothesis is conditional on a separate proof
-        // from arbitrary inputs, even when the user selected only its caller.
-        if logical_function(ctx.hir, callee_id) || logical_function(ctx.hir, ctx.root_fn_id) {
-            let mut scheduled = false
-            for id in ctx.obligations {
-                if id == callee_id { scheduled = true; break }
-            }
-            if !scheduled { ctx.obligations.push(callee_id) }
+        // Follow every modular edge transitively. This closes the SCC even
+        // for a single-file or --fn root and also checks recursive callees
+        // outside it. Each body gets its own entry rank exactly once.
+        let mut scheduled = false
+        for id in ctx.obligations {
+            if id == callee_id { scheduled = true; break }
         }
+        if !scheduled { ctx.obligations.push(callee_id) }
         if ctx.proof_mode == "exact" { ctx.proof_mode = "inductive" }
         let next_rank = DomainVec[String].with_capacity(2)
         defer next_rank.destroy()
@@ -3127,11 +3126,11 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         }
         if next_rank.len() == 0 || (is_mutual_or_self_rec && ctx.entry_measure.len() == 0) {
             ctx.add_vc("termination_missing_measure_" + cname, "termination",
-                "recursive call to `" + cname + "` requires @decreases", callee.span, smt_not(callee_st.path_cond))
+                "recursive call to `" + cname + "` requires @decreases", ctx.hir.exprs.index_get(hir_i64(site)).span, smt_not(callee_st.path_cond))
         } else if is_mutual_or_self_rec {
             ctx.add_vc("termination_decreases_" + cname, "termination",
                 "@decreases must strictly decrease lexicographically at call to `" + cname + "`",
-                callee.span, smt_implies(callee_st.path_cond, lexicographic_less(next_rank, ctx.entry_measure)))
+                ctx.hir.exprs.index_get(hir_i64(site)).span, smt_implies(callee_st.path_cond, lexicographic_less(next_rank, ctx.entry_measure)))
         }
 
         // Declare symbolic return value and assume callee `@ensures` + return struct `@invariant`.
