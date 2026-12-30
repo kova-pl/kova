@@ -45,6 +45,10 @@ static void destroy(void* arg) {
     Probe* p = arg;
     assert(!p->destroyed && !p->task->run.wait_linked);
     check((void*)p->task->sched, 0);
+    if (p->mode == 5) {
+        kova_sl_park_link_task(p->task);
+        check((void*)p->task->sched, 1);
+    }
     p->destroyed = true;
 }
 static void* entry(void* arg) { return arg; }
