@@ -7,6 +7,158 @@ import scan
 import std.collections.{Vec}
 import std.internal.utf8.{Utf8Scalar, decode_utf8_scalar}
 
+/// Checked byte access that preserves `byte_at`'s i64 ABI.
+pub fn try_byte_at(s: String, idx: i64) -> Option[u8] {
+    let bytes = s.as_bytes()
+    if idx < 0 || idx >= bytes.len() {
+        return None
+    }
+    return Some(bytes[idx])
+}
+
+impl String {
+    pub fn byte_at_u8(self, idx: i64) -> Option[u8] {
+        let bytes = self.as_bytes()
+        if idx < 0 || idx >= bytes.len() {
+            return None
+        }
+        return Some(bytes[idx])
+    }
+
+    pub fn from_utf8_lossy(bytes: []u8) -> String {
+        return decode_utf8_lossy(bytes)
+    }
+}
+
+// Return the width of a valid UTF-8 scalar, or the negated maximal invalid
+// subpart length when the sequence is ill-formed.
+fn utf8_sequence_step(bytes: []u8, pos: i64) -> i64 {
+    let size = bytes.len()
+    let first = builtin.to[i64](bytes[pos])
+    if first < 128 {
+        return 1
+    }
+    let mut width: i64 = 0
+    let mut first_min: i64 = 128
+    let mut first_max: i64 = 191
+    if first >= 194 && first <= 223 {
+        width = 2
+    } else if first == 224 {
+        width = 3
+        first_min = 160
+    } else if first >= 225 && first <= 236 {
+        width = 3
+    } else if first == 237 {
+        width = 3
+        first_max = 159
+    } else if first >= 238 && first <= 239 {
+        width = 3
+    } else if first == 240 {
+        width = 4
+        first_min = 144
+    } else if first >= 241 && first <= 243 {
+        width = 4
+    } else if first == 244 {
+        width = 4
+        first_max = 143
+    } else {
+        return -1
+    }
+    if size - pos < 2 {
+        return -1
+    }
+    let second = builtin.to[i64](bytes[pos + 1])
+    if second < first_min || second > first_max {
+        return -1
+    }
+    if width == 2 {
+        return 2
+    }
+    if size - pos < 3 {
+        return -2
+    }
+    let third = builtin.to[i64](bytes[pos + 2])
+    if third < 128 || third > 191 {
+        return -2
+    }
+    if width == 3 {
+        return 3
+    }
+    if size - pos < 4 {
+        return -3
+    }
+    let fourth = builtin.to[i64](bytes[pos + 3])
+    if fourth < 128 || fourth > 191 {
+        return -3
+    }
+    return 4
+}
+
+struct Utf8LossyPlan {
+    needed: i64,
+    valid: bool,
+}
+
+fn utf8_lossy_plan(bytes: []u8) -> Utf8LossyPlan {
+    let size = bytes.len()
+    let mut needed: i64 = 0
+    let mut valid = true
+    let mut pos: i64 = 0
+    while pos < size {
+        let step = utf8_sequence_step(bytes, pos)
+        if step < 0 {
+            valid = false
+        }
+        let add = if step > 0 { step } else { 3 }
+        let Some(next) = needed.checked_add(add) else {
+            assert_msg(false, "lossy UTF-8 output size overflow")
+            return Utf8LossyPlan { needed: 0, valid: false }
+        }
+        needed = next
+        pos += if step > 0 { step } else { -step }
+    }
+    return Utf8LossyPlan { needed: needed, valid: valid }
+}
+
+fn decode_utf8_lossy(bytes: []u8) -> String {
+    let size = bytes.len()
+    if size == 0 {
+        return ""
+    }
+    let plan = utf8_lossy_plan(bytes)
+    let buf = unsafe { keel_buf_text_reserve(0, plan.needed) }
+    assert_msg(buf != 0, "text buffer allocation failed")
+    defer { unsafe { keel_buf_free(buf) } }
+    if plan.valid {
+        buf_push_bytes(buf, bytes, 0, size)
+        return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
+    }
+    let replacement: [3]u8 = [239, 191, 189]
+    let mut run_start: i64 = 0
+    let mut pos: i64 = 0
+    while pos < size {
+        let step = utf8_sequence_step(bytes, pos)
+        if step > 0 {
+            pos += step
+            continue
+        }
+        if pos > run_start {
+            buf_push_bytes(buf, bytes, run_start, pos)
+        }
+        buf_push_bytes(buf, replacement[..], 0, 3)
+        pos += -step
+        run_start = pos
+    }
+    if run_start < size {
+        buf_push_bytes(buf, bytes, run_start, size)
+    }
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
+}
+
+pub fn from_utf8_lossy(bytes: []u8) -> String {
+    return decode_utf8_lossy(bytes)
+}
+
 // Bootstrap still uses the as_bytes spelling. Copy before the String
 // parameter (including its inline storage) leaves this frame.
 fn copy_text_range(s: String, start: i64, end: i64) -> String {
