@@ -449,20 +449,18 @@ keel_coro_frame_hdr_t* keel_sl_reactor_wait_fd_init(keel_task_ctx_t* ctx, void* 
 
 /* The reader stays exclusively borrowed across reactor parks. The child
  * frame unregisters the fd before the parent can retire a closed reader. */
-extern int64_t kova_signal_wait_begin(int64_t watcher);
-extern bool kova_signal_wait_finish(void);
-extern int64_t kova_signal_wait_result(intptr_t reader, uint64_t deadline, void* cancel, int32_t status);
-
 typedef struct {
     keel_coro_frame_hdr_t hdr;
     int64_t reader;
     uint64_t deadline;
     int64_t* out;
     int32_t status;
+    bool (*finish)(void);
+    int64_t (*result)(intptr_t, uint64_t, uintptr_t, int32_t);
 } sl_signal_frame_t;
 
 static int32_t sl_signal_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
-    if (!(h->flags & KEEL_CORO_HDR_COMPLETED)) (void)kova_signal_wait_finish();
+    if (!(h->flags & KEEL_CORO_HDR_COMPLETED)) (void)((sl_signal_frame_t*)h)->finish();
     keel_task_frame_free(ctx, h, sizeof(sl_signal_frame_t), h->flags);
     return KEEL_POLL_READY;
 }
@@ -477,29 +475,31 @@ static int32_t sl_signal_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) 
             if (keel_sl_reactor_wait_fd_init(ctx, NULL, f->reader, SL_IO_READ, cancel,
                                               f->deadline, &f->status)) return KEEL_POLL_TAILCALL;
         }
-        int64_t result = kova_signal_wait_result((intptr_t)f->reader, f->deadline, cancel, f->status);
+        int64_t result = f->result((intptr_t)f->reader, f->deadline, (uintptr_t)cancel, f->status);
         if (result == KEEL_OS_BUSY) {
             h->state = 0;
             continue;
         }
-        if (!kova_signal_wait_finish()) result = KEEL_OS_CLOSED;
+        if (!f->finish()) result = KEEL_OS_CLOSED;
         if (f->out) *f->out = result;
         h->flags |= KEEL_CORO_HDR_COMPLETED;
         return KEEL_POLL_READY;
     }
 }
 
-keel_coro_frame_hdr_t* keel_sl_signal_wait_current_init(keel_task_ctx_t* ctx, int64_t watcher,
-                                                        int64_t deadline_ns, int64_t* out) {
-    int64_t reader = deadline_ns < 0 ? KEEL_OS_INVALID : kova_signal_wait_begin(watcher);
+keel_coro_frame_hdr_t* keel_sl_signal_wait_init(
+    keel_task_ctx_t* ctx, int64_t reader, int64_t deadline_ns, int64_t* out,
+    bool (*finish)(void), int64_t (*result)(intptr_t, uint64_t, uintptr_t, int32_t)) {
     if (reader < 0) { if (out) *out = reader; return NULL; }
     uint32_t flags = 0;
     sl_signal_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
     if (!f) {
-        (void)kova_signal_wait_finish();
+        (void)finish();
         if (out) *out = KEEL_OS_ERROR;
         return NULL;
     }
+    f->finish = finish;
+    f->result = result;
     f->reader = reader;
     f->deadline = (uint64_t)deadline_ns;
     f->out = out;
