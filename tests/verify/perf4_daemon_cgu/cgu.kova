@@ -66,7 +66,7 @@ fn check_view(pool: CbpirInternPool, checksum: bool) -> Result[void, String] {
 fn check_inline(pool: CbpirInternPool) -> Result[void, String] {
     let inline = CBPIR_FN_ALWAYSINLINE | CBPIR_FN_WEAK_ODR
     // main -> helper (ordinary cross-shard call), left -> common -> left.
-    // helper -> right via link symbol, right -> common. Dead has no users.
+    // helper -> right via link symbol, right -> common.
     call(pool, 2, 0)
     let mut main = pool.pods.index_get(0)
     main.insts_len = 2
@@ -86,7 +86,11 @@ fn check_inline(pool: CbpirInternPool) -> Result[void, String] {
     let _ = pool.funcs.set(3, right)
     call(pool, 2, 0)
     add_body(pool, "common", inline, 5)?
-    add_body(pool, "dead", inline, 6)?
+    // Only a downstream instantiation of a public template calls this helper.
+    // The unused private specialization and imported copy need no provider.
+    add_body(pool, "template_helper", inline, 6)?
+    add_body(pool, "dead$m$i64", inline, 6)?
+    add_body(pool, "unused_import", CBPIR_FN_ALWAYSINLINE, 6)?
     let blob = pool.serialize(0, CBPIR_NONE, 0, true)?
     defer blob.drop()
     let view = cbpir_validate_view(blob)?
@@ -97,9 +101,10 @@ fn check_inline(pool: CbpirInternPool) -> Result[void, String] {
     assert(shards.len() == 2)
     let a = shards.index_get(0)
     let b = shards.index_get(1)
-    assert(a.fn_ids.len() == 3 && a.inst_weight == 7)
+    assert(a.fn_ids.len() == 4 && a.inst_weight == 8)
     assert(b.fn_ids.len() == 4 && b.inst_weight == 8)
     assert(a.fn_ids.index_get(0) == 0 && a.fn_ids.index_get(1) == 2 && a.fn_ids.index_get(2) == 4)
+    assert(a.fn_ids.index_get(3) == 5)
     assert(b.fn_ids.index_get(0) == 1 && b.fn_ids.index_get(1) == 2 &&
            b.fn_ids.index_get(2) == 3 && b.fn_ids.index_get(3) == 4)
     let mut ins = pool.insts.index_get(4)
@@ -112,14 +117,14 @@ fn check_inline(pool: CbpirInternPool) -> Result[void, String] {
     assert(cbpir_shard_body_digest(view, b)? != cbpir_shard_body_digest(after, b)?)
     let allowed = DomainVec[bool].new()
     defer allowed.drop()
-    for i in 0..6 { allowed.push(i != 1 && i != 3) }
+    for i in 0..pool.funcs.len() { allowed.push(i == 0 || i == 2 || i == 4) }
     let filtered = cbpir_partition_cgus_filtered(view, 2, opts, allowed)?
     defer cbpir_destroy_cgu_shards(filtered)
     assert(filtered.len() == 1 && filtered.index_get(0).fn_ids.len() == 3)
 
     let invalidated = DomainVec[bool].new()
     defer invalidated.drop()
-    for i in 0..6 { invalidated.push(i == 3) }
+    for i in 0..pool.funcs.len() { invalidated.push(i == 3) }
     let keys = DomainVec[String].new()
     defer keys.drop()
     let backend = cbpir_partition_backend_cgus(view, 2, opts, "test", keys, invalidated)?
@@ -132,8 +137,8 @@ fn check_inline(pool: CbpirInternPool) -> Result[void, String] {
     cbpir_cluster_hot(blob, shards, hot)?
     assert(shards.len() == 1)
     let merged = shards.index_get(0)
-    assert(merged.fn_ids.len() == 5 && merged.inst_weight == 11)
-    for i in 0..5 { assert(builtin.to[i64](merged.fn_ids.index_get(i)) == i) }
+    assert(merged.fn_ids.len() == 6 && merged.inst_weight == 12)
+    for i in 0..6 { assert(builtin.to[i64](merged.fn_ids.index_get(i)) == i) }
     return Ok(void)
 }
 
