@@ -80,7 +80,7 @@ fn main()""").replace("assert(scope.spawn(move f).is_ok())", "submit(scope, move
     let permit = mgr.try_spawn_permit[Ticket]() catch { assert(false); return }
     let t = Ticket { id: 40 }
     let result = mgr.spawn(move || { println(f"exec {t.id}") })
-    assert(result == Err(SpawnErr.Overloaded))
+    assert(match result { Err(SpawnErr.Overloaded) => true, _ => false })
 }
 """, ["drop 40"])
 
@@ -101,7 +101,7 @@ fn main()""").replace("assert(scope.spawn(move f).is_ok())", "submit(scope, move
     let result = """ + target + """.spawn(move job)
 """
                 if expected:
-                    program += f"    assert(result == Err(SpawnErr.{expected}))\n}}\n"
+                    program += f"    assert(match result {{ Err(SpawnErr.{expected}) => true, _ => false }})\n}}\n"
                     self.trace(program, ["drop 40"])
                 else:
                     self.trace(program + "    assert(result.is_ok()); assert(scope.join().is_ok())\n}\n",

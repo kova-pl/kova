@@ -167,7 +167,7 @@ fn main() {
     assert_eq(ready.recv() catch { 0 }, 1)
     println("cancel")
     scope.cancel()
-    assert(scope.join() == Err(SpawnErr.Canceled))
+    assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
     println("joined")
 }
 """, ["cancel", "drop 40", "joined"])

@@ -115,7 +115,7 @@ fn main() {
     }).is_ok())
     assert((ready.recv() catch { 0 }) == 1)
     scope.cancel()
-    assert(scope.join() == Err(SpawnErr.Canceled))
+    assert(match scope.join() { Err(SpawnErr.Canceled) => true, _ => false })
 }
 """
 BACKENDS = (("--backend=llvm", "--opt=0", "--verify-llvm"),
