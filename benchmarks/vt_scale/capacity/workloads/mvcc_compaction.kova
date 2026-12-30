@@ -1,5 +1,4 @@
-// File-backed capacity workload, built incrementally. This probe exercises
-// durable versioned segments but does not yet report capacity measurements.
+// File-backed snapshot and compaction probe with one shared engine per process.
 import std.bytes.{Bytes}
 import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs, File}
@@ -13,17 +12,22 @@ import std.process.{env_get}
 import std.text.{parse_i64}
 import std.time.{Deadline}
 
-fn run_cycle(cycle: i64, readers: i64, memory: i64, budget: i64, tier: String) -> i64 {
+fn segment_debt(root: OsFs, dir: String, budget: i64) -> i64 {
+    let mut debt: i64 = 0
+    for version in 0..budget {
+        let path = dir + "/segment-" + fmt_i64(version)
+        if root.exists(path) {
+            let old = root.read_to_string(path, ByteSize.b(4096)) catch { return -1 }
+            debt += old.len()
+        }
+    }
+    return debt
+}
+
+fn run_cycle(cycle: i64, readers: i64, budget: i64, tier: String, ledger: MemLedger, mut admission: AdmissionMgr, root: OsFs, dir: String) -> i64 {
     let started = if tier == "off" { 0 } else { monotonic_now_ns() }
-    let ledger = MemLedger.root("capacity", ByteSize.b(builtin.lossy_to[u64](memory))) catch { return 1 }
-    defer ledger.drop()
-    let mut admission = AdmissionMgr.new(AdmissionPolicy {
-        max_inflight: readers + 1, soft_queue_depth: readers, hard_queue_depth: readers + 1, max_reclaim_backlog: 0,
-    })
-    let root = OsFs.new("/private/tmp") catch { return 3 }
-    defer root.destroy()
-    let dir = root.temp_dir() catch { return 4 }
-    defer { root.remove_all(dir) catch {} }
+    let start_debt = segment_debt(root, dir, budget)
+    if start_debt < 0 { return 37 }
     for version in 0..1 {
         let record = "version-" + fmt_i64(version) + "\n"
         let mut bytes = Bytes.new()
@@ -130,10 +134,13 @@ fn run_cycle(cycle: i64, readers: i64, memory: i64, budget: i64, tier: String) -
     if ledger.used_bytes() != 0 || root.exists(dir + "/segment-0") { return 30 }
     let latest = root.read_to_string(dir + "/compacted", ByteSize.b(4096)) catch { return 31 }
     if latest != "version-" + fmt_i64(budget) + "\n" { return 32 }
+    let end_debt = segment_debt(root, dir, budget)
+    if end_debt < 0 { return 38 }
     let elapsed = if tier == "off" { 0 } else { monotonic_now_ns() - started }
-    println("{\"cycle\":" + fmt_i64(cycle) + ",\"debt_bytes_start\":0,\"debt_bytes_peak\":" +
-        fmt_i64(debt_bytes) + ",\"debt_bytes_end\":0,\"net_debt_delta\":0,\"timed_ns\":" + fmt_i64(elapsed) + "}")
+    println("{\"cycle\":" + fmt_i64(cycle) + ",\"debt_bytes_start\":" + fmt_i64(start_debt) + ",\"debt_bytes_peak\":" +
+        fmt_i64(debt_bytes) + ",\"debt_bytes_end\":" + fmt_i64(end_debt) + ",\"net_debt_delta\":" + fmt_i64(end_debt - start_debt) + ",\"timed_ns\":" + fmt_i64(elapsed) + "}")
     if tier == "detailed" { println("{\"event\":\"reclaim_complete\",\"cycle\":" + fmt_i64(cycle) + "}") }
+    root.remove(dir + "/compacted") catch { return 36 }
     return 0
 }
 
@@ -145,8 +152,17 @@ fn main() -> i64 {
     let tier = env_get("CAP_TELEMETRY") ?? "off"
     if readers < 1 || readers > 64 || memory < readers * 4096 || budget < 2 || budget > 32 || cycles < 3 || cycles > 100 ||
         (tier != "off" && tier != "default" && tier != "detailed") { return 35 }
+    let ledger = MemLedger.root("capacity", ByteSize.b(builtin.lossy_to[u64](memory))) catch { return 1 }
+    defer ledger.drop()
+    let mut admission = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: readers + 1, soft_queue_depth: readers, hard_queue_depth: readers + 1, max_reclaim_backlog: 0,
+    })
+    let root = OsFs.new("/private/tmp") catch { return 3 }
+    defer root.destroy()
+    let dir = root.temp_dir() catch { return 4 }
+    defer { root.remove_all(dir) catch {} }
     for cycle in 0..cycles {
-        let result = run_cycle(cycle, readers, memory, budget, tier)
+        let result = run_cycle(cycle, readers, budget, tier, ledger, mut admission, root, dir)
         if result != 0 { return result }
     }
     println("file_snapshot_compaction_probe_ok")
