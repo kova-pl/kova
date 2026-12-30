@@ -8,51 +8,59 @@ import std.task.{TaskMgr, monotonic_now_ns}
 import std.time.{Deadline}
 import std.task.admission.{AdmissionMgr, AdaptiveConfig, AdmissionMode, LocalPermit}
 import std.task.progress_cell.{ProgressPublisher, ProgressCell}
-import std.task.progress_types.{ProgressSnapshotV1, CONSTRAINT_NONE, UNIT_REQUESTS, UNIT_BYTES}
+import std.task.progress_types.{ProgressSnapshotV1, UNIT_REQUESTS, UNIT_BYTES}
 import std.task.debt_ticket.{DebtLedger, UnitV1}
 import std.task.combined_budget.{CombinedBudget, CombinedLease}
-import std.obs.progress_adapters.{http_queue_progress, http_byte_debt_progress, mvcc_compaction_progress}
+import std.obs.progress_adapters.{bounded_progress, http_queue_progress, http_byte_debt_progress, mvcc_compaction_progress}
 
 fn now() -> u64 { return builtin.lossy_to[u64](monotonic_now_ns()) }
 
-// Each opt-in source has its own history and clock. One permit represents
-// one fixed-size record or request. Only a draining backlog at or below
-// the low watermark is unconstrained. Idle evidence must freeze the limit.
+// One manager per source. Each permit covers one request or fixed-size record.
 @unique
-struct Feed {
+struct Source {
     publisher: ProgressPublisher,
     cell: ProgressCell,
     manager: AdmissionMgr,
     quantum: u64,
 }
 
-impl Feed {
-    fn new(quantum: u64) -> Feed {
+impl Source {
+    fn new(quantum: u64) -> Source {
         let publisher = ProgressPublisher.new()
         let cell = publisher.reader()
         let manager = AdmissionMgr.new_with_adaptive(AdaptiveConfig {
             mode: AdmissionMode.Adaptive, min_limit: 1, max_limit: 2, initial_limit: 2,
             target_rtt_us: 100, backoff_num: 1, backoff_den: 2, sample_window: 1,
         })
-        return Feed { publisher: move publisher, cell: move cell, manager: move manager, quantum: quantum }
+        return Source { publisher: move publisher, cell: move cell, manager: move manager, quantum: quantum }
     }
+}
 
-    fn observe(mut self, sample: ProgressSnapshotV1, ledger: DebtLedger) {
-        let mut s = sample
-        assert_eq(s.debt_unit, ledger.unit().code)
-        assert_eq(s.pending_debt, ledger.snapshot().outstanding)
-        if s.pending_debt <= self.quantum && s.net_completed > 0 {
-            s.constraint_kind = CONSTRAINT_NONE
-        }
-        assert(self.publisher.publish(s))
-        let key = self.manager.authority()
-        let applied = self.manager.refresh_from_cells(key.generation, key.revision,
-            self.cell, now(), 10000000000)
-        assert_eq(applied, s.pending_debt > 0)
-        let limit = builtin.lossy_to[u64](self.manager.adaptive_state().current_limit)
-        let version = ledger.snapshot()
-        assert(ledger.set_target(version.generation, version.revision, limit * self.quantum))
+// Publish the adapter output unchanged. Only the manager chooses a limit.
+fn publish_and_check(mut source: Source, sample: ProgressSnapshotV1, ledger: DebtLedger) {
+    let version = ledger.snapshot()
+    let key = source.manager.authority()
+    assert_eq(sample.debt_unit, ledger.unit().code)
+    assert_eq(sample.pending_debt, version.outstanding)
+    assert_eq(sample.generation, version.generation)
+    assert(source.publisher.publish(sample))
+    // A stale controller must not consume fresh recovery evidence.
+    if key.revision > 0 {
+        assert(!source.manager.refresh_from_cells(key.generation, key.revision - 1,
+            source.cell, now(), 10000000000))
     }
+    let applied = source.manager.refresh_from_cells(key.generation, key.revision,
+        source.cell, now(), 10000000000)
+    assert_eq(applied, sample.pending_debt > 0)
+    if !applied {
+        assert_eq(source.manager.authority().revision, key.revision)
+        return
+    }
+    assert_eq(source.manager.authority().revision, key.revision + 1)
+    let limit = builtin.lossy_to[u64](source.manager.adaptive_state().current_limit)
+    assert(ledger.set_target(version.generation, version.revision, limit * source.quantum))
+    assert(!ledger.set_target(version.generation, version.revision, version.target))
+    assert_eq(ledger.snapshot().outstanding, version.outstanding)
 }
 
 @unique
@@ -72,7 +80,7 @@ fn post(tasks: TaskMgr, port: u16, expected: i64) {
     }).is_ok())
 }
 
-fn enqueue(server: HttpServer, mut queue: Vec[Pending], mut feed: Feed,
+fn enqueue(server: HttpServer, mut queue: Vec[Pending], mut feed: Source,
     requests: DebtLedger, bytes: DebtLedger) -> bool {
     let conn = server.accept_request() catch { assert(false); return false }
     let size = builtin.lossy_to[u64](conn.request.body.len())
@@ -102,15 +110,17 @@ fn finish(mut queue: Vec[Pending]) -> i64 {
 }
 
 fn report_http(queue: Vec[Pending], revision: u64, completed: i64, sent: i64,
-    mut count: Feed, mut data: Feed, requests: DebtLedger, bytes: DebtLedger) {
+    mut count: Source, mut data: Source, requests: DebtLedger, bytes: DebtLedger) {
     let timestamp = now()
     let jobs = queue.as_slice()
     let age = if queue.len() > 0 { timestamp - jobs[0].since } else { 0 }
     let mut debt: u64 = 0
     for i in 0..queue.len() { debt += builtin.lossy_to[u64](jobs[i].conn.request.body.len()) }
-    count.observe(http_queue_progress(1, revision, timestamp, builtin.lossy_to[u64](queue.len()),
-        completed, age, queue.len() > 0), requests)
-    data.observe(http_byte_debt_progress(1, revision, timestamp, debt, sent, age, debt > 0), bytes)
+    let queued = http_queue_progress(1, revision, timestamp, builtin.lossy_to[u64](queue.len()),
+        completed, age, queue.len() > 0)
+    let body = http_byte_debt_progress(1, revision, timestamp, debt, sent, age, debt > 0)
+    publish_and_check(mut count, bounded_progress(queued, requests.snapshot().hard_limit), requests)
+    publish_and_check(mut data, bounded_progress(body, bytes.snapshot().hard_limit), bytes)
 }
 
 @test("opt-in loopback HTTP queue and body byte pressure produce 503 then recover")
@@ -122,8 +132,8 @@ fn http_cycle() {
     let bytes = DebtLedger.new(2, UnitV1 { code: UNIT_BYTES }, 8, 8, 0, 8)
     defer requests.destroy()
     defer bytes.destroy()
-    let mut count = Feed.new(1)
-    let mut data = Feed.new(4)
+    let mut count = Source.new(1)
+    let mut data = Source.new(4)
     let mut queue = Vec[Pending].new()
     for i in 0..2 {
         post(tasks, server.port(), 200)
@@ -135,6 +145,10 @@ fn http_cycle() {
     post(tasks, server.port(), 503)
     assert(!enqueue(server, mut queue, mut count, requests, bytes))
     let mut completed = finish(mut queue)
+    assert_eq(requests.snapshot().outstanding, 1)
+    assert_eq(bytes.snapshot().outstanding, 4)
+    assert(requests.try_reserve(1).is_none())
+    assert(bytes.try_reserve(1).is_none())
     report_http(queue, 2, 1, completed, mut count, mut data, requests, bytes)
     assert_eq(requests.snapshot().target, 2)
     assert_eq(bytes.snapshot().target, 8)
@@ -143,6 +157,8 @@ fn http_cycle() {
     completed += finish(mut queue)
     completed += finish(mut queue)
     report_http(queue, 3, 3, completed, mut count, mut data, requests, bytes)
+    assert_eq(requests.snapshot().outstanding, 0)
+    assert_eq(bytes.snapshot().outstanding, 0)
     assert_eq(completed, 12)
     assert_eq(count.manager.snapshot().inflight, 0)
     assert(tasks.join(Deadline.none()))
@@ -163,7 +179,7 @@ fn read_version(fs: OsFs, path: String) -> String {
 }
 
 fn commit_version(fs: OsFs, head: String, path: String, value: String,
-    mut pending: Vec[Obsolete], mut feed: Feed, writer: DebtLedger, debt: DebtLedger) -> bool {
+    mut pending: Vec[Obsolete], mut feed: Source, writer: DebtLedger, debt: DebtLedger) -> bool {
     let previous = read_version(fs, head)
     let size = byte_len(read_version(fs, previous))
     let mut plan = CombinedBudget.new()
@@ -197,7 +213,7 @@ fn compact(fs: OsFs, mut pending: Vec[Obsolete], pinned: String, readers: DebtLe
     return 0
 }
 
-fn report_storage(fs: OsFs, pending: Vec[Obsolete], mut feed: Feed, debt: DebtLedger,
+fn report_storage(fs: OsFs, pending: Vec[Obsolete], mut feed: Source, debt: DebtLedger,
     revision: u64, reclaimed: i64) {
     let versions = pending.as_slice()
     let mut total: u64 = 0
@@ -206,7 +222,8 @@ fn report_storage(fs: OsFs, pending: Vec[Obsolete], mut feed: Feed, debt: DebtLe
     }
     let timestamp = now()
     let age = if total > 0 { timestamp - versions[0].since } else { 0 }
-    feed.observe(mvcc_compaction_progress(1, revision, timestamp, total, reclaimed, age, total > 0), debt)
+    let storage = mvcc_compaction_progress(1, revision, timestamp, total, reclaimed, age, total > 0)
+    publish_and_check(mut feed, bounded_progress(storage, debt.snapshot().hard_limit), debt)
 }
 
 fn cleanup(fs: OsFs, dir: String) { assert(fs.remove_all(dir).is_ok()) }
@@ -229,7 +246,7 @@ fn storage_cycle() {
     defer debt.destroy()
     let Some(mut pin) = readers.try_reserve(1) else { assert(false); return }
     let snapshot = read_version(fs, head)
-    let mut feed = Feed.new(4)
+    let mut feed = Source.new(4)
     let mut pending = Vec[Obsolete].new()
     assert(commit_version(fs, head, dir + "/v2", "bbbb", mut pending, mut feed, writer, debt))
     assert(commit_version(fs, head, dir + "/v3", "cccc", mut pending, mut feed, writer, debt))
