@@ -38,23 +38,27 @@ fn run_cycle(cycle: i64, readers: i64, memory: i64, budget: i64, tier: String) -
         let stored = root.read_to_string(path, ByteSize.b(4096)) catch { return 11 }
         if stored != record { return 12 }
     }
-    // Two readers hold a version-0 pin until the coordinator releases them.
-    let tasks = TaskMgr.isolated(4, readers + 2)
-    defer tasks.destroy()
+    // Readers hold a version-0 pin until the coordinator releases them.
     let reader_ready = Channel[i64].new(readers)
     defer reader_ready.destroy()
     let reader_gate = Channel[i64].new(0)
     defer reader_gate.destroy()
-    defer reader_gate.close()
     let reader_done = Channel[i64].new(readers)
     defer reader_done.destroy()
     let compact_ready = Channel[i64].new(1)
     defer compact_ready.destroy()
     let compact_gate = Channel[i64].new(0)
     defer compact_gate.destroy()
-    defer compact_gate.close()
     let compact_done = Channel[i64].new(1)
     defer compact_done.destroy()
+    let tasks = TaskMgr.isolated(4, readers + 2)
+    defer tasks.destroy()
+    // Unblock and join spawned tasks before destroying any shared channel.
+    defer {
+        reader_gate.close()
+        compact_gate.close()
+        let _ = tasks.join(Deadline.none())
+    }
     for _ in 0..readers {
         let handle = admission.handle()
         let reader_ledger = ledger.retain()
