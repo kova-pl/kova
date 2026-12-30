@@ -57,8 +57,8 @@ fn with_json_input(text: String, visit: fn([]u8) -> void) -> void {
         buffer[i] = text.as_bytes()[i]
         i += 1
     }
-    let [..bytes] = buffer[0..i]
-    visit(bytes)
+    let view: []u8 = buffer[0..i]
+    visit(view)
 }
 
 @test("owned scalar JSON projection skips nested values")
@@ -479,16 +479,21 @@ fn project_nested_surrogate(bytes: []u8, scratch: []mut u8) -> Result[bool, Json
     let Some(k0) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
     if !slice_eq_str(k0, "skip") { return Ok(false) }
     cursor.skip_value()?
-    let Some(k1) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
+    let mut c1 = JsonSliceCursor { input: bytes, state: cursor.state }
+    let Some(k1) = c1.next_object_key_into_scratch(scratch)? else { return Ok(false) }
     if !slice_eq_str(k1, "n") { return Ok(false) }
-    cursor.expect_object_start()?
-    let Some(nk) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
+    c1.expect_object_start()?
+    let mut c2 = JsonSliceCursor { input: bytes, state: c1.state }
+    let Some(nk) = c2.next_object_key_into_scratch(scratch)? else { return Ok(false) }
     if !slice_eq_str(nk, "k😀") { return Ok(false) }
-    let nv = cursor.read_slice_into_scratch(scratch)?
+    let mut c3 = JsonSliceCursor { input: bytes, state: c2.state }
+    let nv = c3.read_slice_into_scratch(scratch)?
     if !slice_eq_str(nv, "v😀") { return Ok(false) }
-    if let Some(_) = cursor.next_object_key_into_scratch(scratch)? { return Ok(false) }
-    if let Some(_) = cursor.next_object_key_into_scratch(scratch)? { return Ok(false) }
-    cursor.expect_eof()?
+    let mut c4 = JsonSliceCursor { input: bytes, state: c3.state }
+    if let Some(_) = c4.next_object_key_into_scratch(scratch)? { return Ok(false) }
+    let mut c5 = JsonSliceCursor { input: bytes, state: c4.state }
+    if let Some(_) = c5.next_object_key_into_scratch(scratch)? { return Ok(false) }
+    c5.expect_eof()?
     return Ok(true)
 }
 
@@ -831,9 +836,11 @@ fn json_raw_utf8_keys_nested_and_skipped() -> void {
     let mut n_scr = JsonSliceCursor { input: bad_nested[0..16] }
     assert(n_scr.expect_object_start().is_ok())
     assert(n_scr.next_object_key_into_scratch(scratch_buf[0..32]).is_ok())
-    assert(n_scr.expect_object_start().is_ok())
-    assert(n_scr.next_object_key_into_scratch(scratch_buf[0..32]).is_ok())
-    match n_scr.read_slice_into_scratch(scratch_buf[0..32]) {
+    let mut n_scr2 = JsonSliceCursor { input: bad_nested[0..16], state: n_scr.state }
+    assert(n_scr2.expect_object_start().is_ok())
+    assert(n_scr2.next_object_key_into_scratch(scratch_buf[0..32]).is_ok())
+    let mut n_scr3 = JsonSliceCursor { input: bad_nested[0..16], state: n_scr2.state }
+    match n_scr3.read_slice_into_scratch(scratch_buf[0..32]) {
         Err(JsonProjectErr.InvalidSyntax) => {},
         _ => assert(false),
     }

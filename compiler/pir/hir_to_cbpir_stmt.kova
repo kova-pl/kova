@@ -2882,10 +2882,18 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         let bind_ty = h2c_map_ty(ctx, st.type_id)
         if h2c_is_affine_cbpir_ty(ctx, bind_ty) { pb.pinned = true }
         if st.data1 != HIR_NONE && hir_i64(st.data1) < ctx.hir.exprs.len() {
-            let src_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(st.data1)).type_id)
+            let src_hir_ty = ctx.hir.exprs.index_get(hir_i64(st.data1)).type_id
+            let src_ty = h2c_map_ty(ctx, src_hir_ty)
             let dr = h2c_maybe_coerce_dyn(mut ctx, pb, init_id, src_ty, bind_ty, st.span)?
             init_id = dr.0
             pb = dr.1
+            // `comptime` allows mixing integer widths in `let` initializers;
+            // make the conversion explicit for the CBPIR type verifier.
+            if !h2c_is_unreachable_inst(ctx, pb, init_id) &&
+               ctx.hir.pool.is_int(st.type_id) && ctx.hir.pool.is_int(src_hir_ty) &&
+               pb.insts.index_get(h2c_i64(init_id)).type_id != bind_ty {
+                init_id = pb.emit_val(CBPIR_OP_CAST, h2c_numeric_flags(ctx, bind_ty), bind_ty, init_id, 0, 0, st.span)
+            }
         }
         // Handle `let (a, b) = init` tuple destructuring
         if st.data0 != HIR_NONE && hir_i64(st.data0) < ctx.hir.pats.len() {
@@ -3258,6 +3266,15 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
         if h2c_is_unreachable_inst(ctx, pb, rhs_id) {
             stmt_insts.push(pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, rhs_id, 0, 0, st.span))
             return Ok(pb)
+        }
+        // `comptime` allows mixing integer widths in assignments; make the
+        // conversion explicit before snapshot LET / SET / STORE.
+        if st.data2 != HIR_NONE && hir_i64(st.data2) < ctx.hir.exprs.len() {
+            let rhs_hir_ty = ctx.hir.exprs.index_get(hir_i64(st.data2)).type_id
+            if ctx.hir.pool.is_int(lhs_row.type_id) && ctx.hir.pool.is_int(rhs_hir_ty) &&
+               pb.insts.index_get(h2c_i64(rhs_id)).type_id != lhs_cb_ty {
+                rhs_id = pb.emit_val(CBPIR_OP_CAST, h2c_numeric_flags(ctx, lhs_cb_ty), lhs_cb_ty, rhs_id, 0, 0, st.span)
+            }
         }
         // Coroutine frame slots are keyed by symbol and declared type.
         // Snapshot a concrete closure at the erased binding type before SET.
