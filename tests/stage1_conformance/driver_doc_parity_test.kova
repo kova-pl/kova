@@ -276,6 +276,7 @@ fn parity_site(root: String) {
         "@deprecated(\n    since: \"1.2.3\",\n    note: \"Say \\\"hello\\\"\",\n    replace_with: \"fresh\"\n)\n" +
         "@pure\n@no_alloc\n" +
         "pub fn make() -> Label { return fresh() }\n" +
+        "/// Literal ``[`remote.Label`]``.\n" +
         "pub fn fresh() -> Label { return Label {} }\n" +
         "pub enum State {\n    /// Ready to go.\n    Ready,\n    Done { code: i64 },\n}\n"
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/lib.kova", source) }, 0)
@@ -360,7 +361,30 @@ fn parity_site(root: String) {
     let aggregate = parity_ok(driver_tool_read(root + "/combined.md"))
     assert_msg(contains(aggregate, "](#module-b-api-struct.Label)") && contains(aggregate, "id=\"module-b-api-struct.Label\""),
         "aggregate links stay on the page")
+    assert_msg(contains(markdown, "Literal ``[`remote.Label`]``."), "markdown skips link rewriting inside multi-backtick code span")
     assert_eq(errors.len(), 0)
+
+    // Verify --format state machine precedence and conflict rules on the live site fixture.
+    let fmt_argv = DomainVec[String].new(); defer fmt_argv.drop()
+    messages.clear(); errors.clear()
+    for arg in ["kova", "doc", root + "/source", "--format", "html", "--format", "markdown"] { fmt_argv.push(arg) }
+    assert_msg(driver_doc_cli(fmt_argv, "", analyze, write, err) == Some(0), "--format html --format markdown succeeds without -o")
+    assert_eq(errors.len(), 0)
+    assert_msg(messages.len() == 1 && contains(messages.index_get(0), "Literal ``[`remote.Label`]``."), "overridden markdown emitted to stdout")
+    messages.clear(); errors.clear(); fmt_argv.clear()
+    for arg in ["kova", "doc", root + "/source", "--html", "--format=json"] { fmt_argv.push(arg) }
+    assert_msg(driver_doc_cli(fmt_argv, "", analyze, write, err) == Some(0), "--html --format=json succeeds")
+    assert_eq(errors.len(), 0)
+    assert_msg(messages.len() == 1 && parity_json(messages.index_get(0), "kind") == "\"bdoc\"", "overridden bdoc JSON emitted")
+    messages.clear(); errors.clear(); fmt_argv.clear()
+    for arg in ["kova", "doc", root + "/source", "--html", "--json"] { fmt_argv.push(arg) }
+    assert_msg(driver_doc_cli(fmt_argv, "", analyze, write, err) == Some(2), "--html --json conflict exits 2")
+    assert_msg(errors.len() == 1 && errors.index_get(0) == "error: --html and --json cannot be combined\n", "exact conflict error")
+    messages.clear(); errors.clear(); fmt_argv.clear()
+    for arg in ["kova", "doc", root + "/source", "--format=html"] { fmt_argv.push(arg) }
+    assert_msg(driver_doc_cli(fmt_argv, "", analyze, write, err) == Some(2), "--format=html without -o exits 2")
+    assert_msg(errors.len() == 1 && errors.index_get(0) == "error: --html requires -o <dir>\n", "exact missing -o error")
+
     for path in ["html/index.html", "html/a-api.html", "html/b-api.html", "html/index-2.html", "html/lib.html",
         "html/search-index.json", "html/style.css", "html/search.js", "html", "markdown/INDEX.md",
         "markdown/a-api.md", "markdown/b-api.md", "markdown/index-2.md", "markdown/lib.md", "markdown",
@@ -455,12 +479,43 @@ fn parity_cli_separator() {
     assert_msg(cli_out.len() == 1 && contains(cli_out.index_get(0), "Usage: kova doc"), "doc usage before -- preserved")
 }
 
+fn parity_markdown_and_fences() {
+    // Exact rendering assertions for ATX heading flushing, tilde/multi-backtick fences,
+    // info-string backtick rejection, multi-backtick inline code spans, and unmatched backticks.
+    assert_msg(
+        driver_doc_html("Intro line\n## Section\nBody line", None) ==
+            "<p>Intro line</p>\n<h3>Section</h3>\n<p>Body line</p>\n",
+        "ATX heading flushes preceding paragraph and separates following body",
+    )
+    assert_msg(
+        driver_doc_html("````kova\n```nested```\n````", None) ==
+            "<pre class=\"doc-code\"><code>```nested```</code></pre>\n",
+        "4-backtick fence retains inner 3-backtick line",
+    )
+    assert_msg(
+        driver_doc_html("~~~kova\nlet x = 1\n~~~", None) ==
+            "<pre class=\"doc-code\"><code>let x = 1</code></pre>\n",
+        "tilde fence renders code block",
+    )
+    assert_msg(
+        driver_doc_html("```kova `bad`\nstill text", None) ==
+            "<p>```kova <code>bad</code><br>\nstill text</p>\n",
+        "backtick info string containing backtick is rejected as fence",
+    )
+    assert_msg(
+        driver_doc_inline("Use ``a ` b`` and a ` c", None) ==
+            "Use <code>a ` b</code> and a ` c",
+        "multi-backtick code span escapes inner backtick and unmatched backtick stays literal",
+    )
+}
+
 fn parity_suite() -> i64 {
     let root = unsafe { keel_make_temp_dir("keel-doc-parity.") }
     assert_msg(root != "", "private fixture directory")
     defer { let _removed = unsafe { keel_remove_dir(root) } }
-    let root = unsafe { keel_path_realpath(root) }
+    let root = host_root_path(root)
     parity_modules(root); parity_rendering(root); parity_doc_tests(); parity_cli_separator(); parity_paths(root); parity_site(root)
+    parity_markdown_and_fences()
     if unsafe { keel_argc() } > 1 { parity_live(root, unsafe { keel_argv(1) }) }
     return 0
 }
