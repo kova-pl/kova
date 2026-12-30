@@ -112,9 +112,10 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         self.assertIn('args.push("-S")', native)
         self.assertIn('args.push("-x")', native)
         self.assertIn('args.push("/OPT:ICF")', native)
-        self.assertIn("lil_append_windows_link_flags(args, sess)", native)
+        self.assertIn("lil_append_windows_link_flags_for(args, sess, options.crt_mode, bundled_win)", native)
         self.assertIn("lil_append_windows_crt_link_flags(args, options.crt_mode)", native)
         self.assertIn("lil_check_windows_crt_mode(options.crt_mode, bundled_win, sess)?", native)
+        self.assertIn('if bundled_win != "" && options.crt_mode != "static" { args.push("/libpath:" + bundled_win) }', native)
         self.assertIn('args.push("--gc-sections")', native)
         self.assertIn('args.push(if options.obs_mode == "off" { "--strip-all" } else { "--strip-debug" })', native)
         self.assertIn("lil_append_windows_libraries_for(args, options.crt_mode)", native)
@@ -134,8 +135,10 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         self.assertIn("import-library stubs for ucrtbase.dll", win_check)
         self.assertIn("lil_has_windows_static_crt_in_lib_env(bundled_win)", win_check)
 
-        win_flags = _fn_body(self.llvm_lower_link, "fn lil_append_windows_link_flags(")
+        win_flags = _fn_body(self.llvm_lower_link, "pub fn lil_append_windows_link_flags_for(")
         self.assertIn('args.push("/OPT:REF")', win_flags)
+        self.assertIn('let exclude_bundled = crt_mode == "static" && bundled_win != ""', win_flags)
+        self.assertIn("if exclude_bundled && lil_is_same_dir(dir, norm_bundled, canon_bundled) { continue }", win_flags)
 
         ext = _fn_body(self.llvm_lower_link, "pub fn lil_external_link_args_with_options(")
         self.assertIn("-Wl,-dead_strip", ext)

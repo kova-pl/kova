@@ -647,6 +647,14 @@ pub fn lil_resolve_native_runtime_libs(roots: LilRoots, options: LilBackendOptio
     return lil_find_native_runtime_libs_for(roots, prefer_compact, sess)
 }
 
+fn lil_is_same_dir(dir: String, norm_other: String, canon_other: String) -> bool {
+    if norm_other == "" { return false }
+    let norm_dir = lil_normal_path(dir)
+    if norm_dir == norm_other { return true }
+    let canon_dir = lil_canonical_path(dir)
+    return canon_other != "" && canon_dir == canon_other
+}
+
 fn lil_has_windows_static_crt_in_lib_env(bundled_win: String) -> bool {
     let norm_bundled = if bundled_win == "" { "" } else { lil_normal_path(bundled_win) }
     let canon_bundled = if bundled_win == "" { "" } else { lil_canonical_path(bundled_win) }
@@ -657,9 +665,7 @@ fn lil_has_windows_static_crt_in_lib_env(bundled_win: String) -> bool {
     let mut found_ucrt = false
     for dir in search {
         if dir == "" { continue }
-        let norm_dir = lil_normal_path(dir)
-        let canon_dir = lil_canonical_path(dir)
-        if norm_bundled != "" && (norm_dir == norm_bundled || canon_dir == canon_bundled) { continue }
+        if lil_is_same_dir(dir, norm_bundled, canon_bundled) { continue }
         if lil_file_exists(host_path_join(dir, "libcmt.lib")) { found_cmt = true }
         if lil_file_exists(host_path_join(dir, "libvcruntime.lib")) { found_vcrt = true }
         if lil_file_exists(host_path_join(dir, "libucrt.lib")) { found_ucrt = true }
@@ -678,14 +684,26 @@ pub fn lil_check_windows_crt_mode(crt_mode: String, bundled_win: String, sess: C
     return Ok(void)
 }
 
-fn lil_append_windows_link_flags(args: DomainVec[String], sess: CompileSessionConfig) {
+pub fn lil_append_windows_link_flags_for(args: DomainVec[String], sess: CompileSessionConfig,
+                                         crt_mode: String, bundled_win: String) {
     args.push("/OPT:REF")
     args.push("/Brepro")
     if !sess.force_bundled_sysroot {
+        let exclude_bundled = crt_mode == "static" && bundled_win != ""
+        let norm_bundled = if exclude_bundled { lil_normal_path(bundled_win) } else { "" }
+        let canon_bundled = if exclude_bundled { lil_canonical_path(bundled_win) } else { "" }
         let search = domain_split(unsafe { keel_env_get("LIB") }, ";")
         defer search.drop()
-        for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+        for dir in search {
+            if dir == "" { continue }
+            if exclude_bundled && lil_is_same_dir(dir, norm_bundled, canon_bundled) { continue }
+            args.push("/libpath:" + dir)
+        }
     }
+}
+
+fn lil_append_windows_link_flags(args: DomainVec[String], sess: CompileSessionConfig) {
+    lil_append_windows_link_flags_for(args, sess, "", "")
 }
 
 fn lil_canonical_path(path: String) -> String {
@@ -1039,12 +1057,12 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             // Match the runtime worker stack and leave extra room for self-hosting.
             args.push(if options.self_link { "/STACK:33554432" } else { "/STACK:8388608" })
         }
-        lil_append_windows_link_flags(args, sess)
-        if enable_icf { args.push("/OPT:ICF") }
-        lil_append_windows_crt_link_flags(args, options.crt_mode)
         let bundled_win = lil_bundled_sysroot_for(roots, "windows-x86_64", sess)
         lil_check_windows_crt_mode(options.crt_mode, bundled_win, sess)?
-        if bundled_win != "" { args.push("/libpath:" + bundled_win) }
+        lil_append_windows_link_flags_for(args, sess, options.crt_mode, bundled_win)
+        if enable_icf { args.push("/OPT:ICF") }
+        lil_append_windows_crt_link_flags(args, options.crt_mode)
+        if bundled_win != "" && options.crt_mode != "static" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
         if enable_icf { args.push("--icf=safe") }
         if options.strip_diagnostics && !options.release_symbols && options.sanitizer == 0 {
