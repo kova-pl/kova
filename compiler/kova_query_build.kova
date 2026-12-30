@@ -23,6 +23,7 @@ import stage1.direct_aarch64.arm64_lower.{DebugLineCache, arm64_object_bytes_wit
 import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
 import build_cas
 import build_fetch
+import driver_android.{ANDROID_RUNTIME_ARCHIVE_NAME, android_shared_link_plan_for_target, is_android_triple}
 import driver_cli
 import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import driver_stdio
@@ -2512,12 +2513,48 @@ fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, targ
     return Ok(void)
 }
 
+fn qbuild_link_android_shared(objects: DomainVec[String], output: String,
+                              backend_opts: LilBackendOptions, roots: LilRoots) -> Result[void, String] {
+    let project_root = if roots.source != "" { roots.source } else { "." }
+    let plan = android_shared_link_plan_for_target(project_root, backend_opts.android_ndk, backend_opts.target)?
+    defer plan.args.drop()
+    let args = DomainVec[String].new()
+    defer args.drop()
+    let env = DomainVec[HpsEnvironment].new()
+    defer env.drop()
+    let mut ai: i64 = 1
+    while ai < plan.args.len() {
+        args.push(plan.args.as_slice()[ai])
+        ai += 1
+    }
+    args.push("-o")
+    args.push(output)
+    for obj in objects { args.push(obj) }
+    args.push("-Wl,--exclude-libs," + ANDROID_RUNTIME_ARCHIVE_NAME)
+    args.push(plan.runtime_archive)
+    let lines = domain_split(backend_opts.libraries, "\n")
+    defer lines.drop()
+    for line in lines {
+        let arg = if str_len(line) > 0 && str_at(line, str_len(line) - 1) == 13 {
+            str_slice(line, 0, str_len(line) - 1)
+        } else { line }
+        if arg != "" { args.push(arg) }
+    }
+    if hps_run(plan.clang, "", args, env) != 0 {
+        return Err("Android shared library link failed via NDK Clang: " + plan.clang)
+    }
+    return Ok(void)
+}
+
 fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
                       backend_opts: LilBackendOptions, roots: LilRoots, hot_reload: bool) -> Result[void, String] {
     let link_start = kova_obs_phase_begin(6, objects.len())
     defer kova_obs_phase_end(6, link_start)
     let parent = scan_path_dirname(output)
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
+    if kind == 2 && is_android_triple(backend_opts.target) {
+        return qbuild_link_android_shared(objects, output, backend_opts, roots)
+    }
     if hot_reload {
         if kind == 0 { return qbuild_merge_relocatable_obj(objects, output, backend_opts.target) }
         let args = DomainVec[String].new()
@@ -5120,9 +5157,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let test_budget = is_test_cmd && (qbuild_has_test_budget(
         db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id)).cbpir_bytes,
     ) catch err { return qbuild_err(err) })
+    let android_ndk = driver_option(plan, "--ndk") ?? { "" }
     let backend_opts = LilBackendOptions {
         test_heap_budget: test_budget,
-        target: target_triple, cpu: resolved_cpu, opt_level: opt_level, sanitizer: sanitizer, sanitize_mem: sanitize_mem, obs_mode: obs_mode, self_link: self_link,
+        target: target_triple, android_ndk: android_ndk, cpu: resolved_cpu, opt_level: opt_level, sanitizer: sanitizer, sanitize_mem: sanitize_mem, obs_mode: obs_mode, self_link: self_link,
         wasm_bridge: wasm_bridge, wasm_debug: wasm_debug,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
         libc_mode: libc_mode, direct_backend: direct_backend,
