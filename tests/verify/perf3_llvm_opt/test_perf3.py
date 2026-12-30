@@ -113,10 +113,15 @@ class Perf3(unittest.TestCase):
         for fn in (make, forward, body(ir, "wrap"), body(ir, "build_big")):
             self.assertNotRegex(fn, r"llvm\.mem(cpy|move)|load \[10 x i64\]|alloca %struct.Big")
             self.assertNotIn("alloca [10 x i64]", fn)
-        for fn in (make, forward):
-            self.assertIn("sret([10 x i64])", fn)
-        self.assertIn("getelementptr inbounds [10 x i64], ptr %__dps.out", make)
-        self.assertRegex(forward, r"call void @kova_fn_make_large\(.*%__dps.out,")
+        # Package ABI rewriting and direct DPS use different SSA names.
+        # Follow the actual sret parameter through construction and forwarding.
+        def destination(fn):
+            slot = re.search(r"sret\(\[10 x i64\]\)[^,%\n]*(%[\w.]+),", fn.splitlines()[0])
+            self.assertIsNotNone(slot)
+            return slot[1]
+
+        self.assertIn(f"getelementptr inbounds [10 x i64], ptr {destination(make)},", make)
+        self.assertRegex(forward, rf"call void @kova_fn_make_large\(.*{re.escape(destination(forward))},")
         self.assertEqual(main.count("alloca [10 x i64]"), 1)
         self.assertNotRegex(main, r"llvm\.mem(cpy|move)|load \[10 x i64\]")
 
