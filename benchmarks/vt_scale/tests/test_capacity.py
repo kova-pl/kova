@@ -243,3 +243,20 @@ class NativeHttpProbeTests(unittest.TestCase):
                         server.terminate()
                         server.wait(timeout=10)
                         server.stdout.close()
+
+class RecordedCapacityReportsTests(unittest.TestCase):
+    def test_recorded_reverse_sizing_reports_validate_and_are_consistent(self):
+        import json
+        sys.path.insert(0, str(path.parent))
+        import report
+        from schema_validation import validate
+        schema = json.loads((path.parent / 'report.schema.json').read_text())
+        root = path.parents[3] / 'reports' / 'g11' / '0c'
+        for workload in ('http', 'mvcc'):
+            for tier in ('off', 'default', 'detailed'):
+                with self.subTest(workload=workload, tier=tier):
+                    measured = json.loads((root / f'{workload}-{tier}.json').read_text())
+                    validate(measured, schema)
+                    expected = report.make_report(measured['cases'], measured['sla'])
+                    self.assertEqual(measured['selected'], expected['selected'])
+                    self.assertEqual(measured['evidence'], expected['evidence'])
