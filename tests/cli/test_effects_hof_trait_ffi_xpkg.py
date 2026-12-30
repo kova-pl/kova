@@ -1171,13 +1171,13 @@ fn main() -> i64 { return 0 }
             self.assertEqual(diff["l3_abi_drifted"], 1, diff)
 
     def test_manifest_capabilities_never_conjure_handles_and_ffi_callback_escape_rejected(self) -> None:
-        # 1. Manifest declaring `capabilities: ["io", "clock", "fs", "net"]` does NOT conjure
+        # 1. Manifest declaring `capabilities: [.fs, .net]` does NOT conjure
         #    capability handles or waive `@no_io` checks!
         with tempfile.TemporaryDirectory(prefix="kova_cap_manifest_") as tmp:
             root = Path(tmp)
             (root / "mod.kova").write_text(
                 'Mod {\n    name: "cap_demo",\n    version: "0.1.0",\n'
-                '    capabilities: ["io", "clock", "fs", "net"],\n}\n',
+                '    capabilities: [.fs, .net],\n}\n',
                 encoding="utf-8",
             )
             src = root / "src" / "main.kova"
@@ -1195,7 +1195,7 @@ fn bad_conjure() -> i64 { return read_with_cap(io_handle) }
             r_conj = run_kova(["check", str(src)], cwd=root)
             self.assertNotEqual(r_conj.returncode, 0, r_conj.stdout + r_conj.stderr)
 
-            # Manifest `capabilities: ["io"]` also does NOT waive `@no_io` on `context.io` / `println`!
+            # Manifest `capabilities: [.fs, .net]` also does NOT waive `@no_io` on `context.io` / `println`!
             src.write_text(
                 """package cap_demo
 @no_io
