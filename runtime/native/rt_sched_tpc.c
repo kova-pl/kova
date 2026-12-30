@@ -153,6 +153,18 @@ static int64_t pump(keel_sched_tpc_t* s) {
     return keel_local_sched_stats(s->local).active_tasks ? 1000000 : -1;
 }
 
+// Native callbacks have no continuation. Dispatch a peer on this carrier
+// without recursively entering the manager that is running the caller.
+bool kova_tpc_io_step(void) {
+    keel_sched_tpc_t* s = current;
+    if (!s || !s->driving || s->poll_failed) return false;
+    receive(s);
+    int64_t delay = kova_sched_current_ready_task()
+        ? (kova_sched_help_one() ? 0 : 1000000) : pump(s);
+    if (delay == -2 || (atomic_load(&s->publishers) & CLOSED_BIT)) return false;
+    return kova_reactor_local_turn(s->reactor, delay == 0 ? 0 : 1000000);
+}
+
 int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
     if (!s || current != s || s->driving || (s->local && s->local->draining)) return -1;
     s->driving = true;

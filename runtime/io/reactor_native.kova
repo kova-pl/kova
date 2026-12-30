@@ -334,7 +334,30 @@ fn take_subscription(timer: *mut Timer) -> usize {
     }
 }
 
-// Native synchronous calls cannot park the only poller. Keep the watch
+@no_suspend
+extern "C" fn kova_tpc_local_reactor() -> usize
+extern "C" fn kova_tpc_io_step() -> bool
+
+// Service the inbox and both task lanes outside the reactor gate. A
+// process reactor may detach the wait on another thread, so the caller
+// still consumes the final wake before releasing the stack record.
+fn help_until_complete(shard: *mut Shard, wait: *mut ReactorWait) {
+    unsafe {
+        let gate = (*shard).gate
+        while true {
+            keel_os_mutex_lock(gate)
+            let pending = builtin.addr((*wait).watch) != 0 || has_timer(wait)
+            keel_os_mutex_unlock(gate)
+            if !pending { return }
+            if !kova_tpc_io_step() {
+                cancel_wait(builtin.addr(wait))
+                return
+            }
+        }
+    }
+}
+
+// Standalone synchronous calls cannot park the only poller. Keep the watch
 // check and poll registration under one gate so cancellation cannot race
 // between the final pending check and entry to a blocking poll.
 fn poll_until_complete(shard: *mut Shard, wait: *mut ReactorWait) {
@@ -344,8 +367,19 @@ fn poll_until_complete(shard: *mut Shard, wait: *mut ReactorWait) {
         let gate = (*shard).gate
         let batch = builtin.stack_addr(wakes)
         keel_os_mutex_lock(gate)
+        let scheduled = kova_tpc_local_reactor() != 0
         while builtin.addr((*wait).watch) != 0 || has_timer(wait) {
-            let ok = poll_batch(shard, INFINITE, batch, builtin.stack_addr(storage))
+            // A task can also own a second, explicitly created poll set.
+            if scheduled {
+                keel_os_mutex_unlock(gate)
+                if !kova_tpc_io_step() {
+                    cancel_wait(builtin.addr(wait))
+                    return
+                }
+                keel_os_mutex_lock(gate)
+                if builtin.addr((*wait).watch) == 0 && !has_timer(wait) { break }
+            }
+            let ok = poll_batch(shard, if scheduled { 0 } else { INFINITE }, batch, builtin.stack_addr(storage))
             if !ok { put[bool](builtin.addr(shard) + SHARD_STOPPING, true) }
             keel_os_mutex_unlock(gate)
             wake_waiters(*batch)
@@ -395,9 +429,13 @@ fn run_wait(wait: *mut ReactorWait, fd: i64, cancel: usize) -> i32 {
         keel_os_mutex_unlock(gate)
         wake_waiters(*batch)
         let subscription = if pending && cancel != 0 { keel_cancel_subscribe(cancel, cancel_wait, builtin.addr(wait)) } else { 0 }
-        if (*shard).owner != 0 {
-            if pending { poll_until_complete(shard, wait) }
-        } else if events != 0 {
+        let local = kova_tpc_local_reactor()
+        if pending && local != 0 && ((*shard).owner == 0 || builtin.addr(shard_at(local, 0)) == builtin.addr(shard)) {
+            help_until_complete(shard, wait)
+        } else if pending && (*shard).owner != 0 {
+            poll_until_complete(shard, wait)
+        }
+        if events != 0 {
             let _ = park_io(builtin.addr(wait), waker, 0)
         } else {
             let _ = keel_coro_park_with_waker(waker, 0)
@@ -421,6 +459,10 @@ fn wait_on(shard: *mut Shard, fd: i64, events: u32, cancel: usize, until: u64) -
         let mut local = wait_init(shard, deadline, events, timeout)
         if (*shard).owner == 0 { return run_wait(builtin.stack_addr(local), fd, cancel) }
         if (*shard).driving { return IO_OTHER }
+        let owner = kova_tpc_local_reactor()
+        if owner != 0 && builtin.addr(shard_at(owner, 0)) == builtin.addr(shard) {
+            return run_wait(builtin.stack_addr(local), fd, cancel)
+        }
         put[bool](builtin.addr(shard) + SHARD_DRIVING, true)
         let result = run_wait(builtin.stack_addr(local), fd, cancel)
         put[bool](builtin.addr(shard) + SHARD_DRIVING, false)
