@@ -137,13 +137,44 @@ fn check_inline(pool: CbpirInternPool) -> Result[void, String] {
     return Ok(void)
 }
 
-fn check() -> Result[void, String] {
-    let pool = CbpirInternPool.create()?
-    defer pool.destroy()
+fn add_void(pool: CbpirInternPool) {
     pool.types.push(CbpirType {
         kind: CBPIR_TY_VOID, flags: 0, tag_bits: 0, align: 1,
         name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: 0, second: 0, extra_start: 0, extra_len: 0,
     })
+}
+
+fn check_address_of() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    add_void(pool)
+    add_body(pool, "main", 0, 0)?
+    // SymId 1 names FuncId 2, while FuncId 1 is the address taker itself.
+    let target = pool.intern_sym("target")?
+    assert(target == 1)
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_ADDRESS_OF, flags: 0, result_id: 0, type_id: 0,
+        op0: target, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    add_body(pool, "worker", 0, 0)?
+    add_body(pool, "target", CBPIR_FN_ALWAYSINLINE | CBPIR_FN_WEAK_ODR, 1)?
+    let blob = pool.serialize(0, CBPIR_NONE, 0, true)?
+    defer blob.drop()
+    let mut opts = CbpirCguOptions.defaults()
+    opts.mode = CBPIR_CGU_MODE_PER_FILE
+    let shards = cbpir_partition_cgus(blob, 2, opts)?
+    defer cbpir_destroy_cgu_shards(shards)
+    assert(shards.len() == 2)
+    let ids = shards.index_get(1).fn_ids
+    assert(ids.len() == 2 && ids.index_get(0) == 1 && ids.index_get(1) == 2)
+    return Ok(void)
+}
+
+fn check() -> Result[void, String] {
+    check_address_of()?
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    add_void(pool)
     call(pool, 1, 0)
     add_body(pool, "main", 0, 0)?
     add_body(pool, "helper", 0, 1)?
