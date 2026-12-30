@@ -189,6 +189,49 @@ fn bump(x: i32) -> i32 { return x + 1 }
         self.assertIn("contradictory_premise", str(bad["results"]))
         self.assertEqual(json.loads(path.read_bytes())["functions"], [])
 
+    def test_conflict_ledger_distinguishes_same_named_functions(self):
+        functions = []
+        for package in ("first", "second"):
+            source = self.root / (package + ".kova")
+            facts = self.root / (package + ".json")
+            source.write_text(f"package {package}\n@requires(x < 100)\n"
+                              "@ensures(result > x)\n"
+                              "fn bump(x: i32) -> i32 { return x + 1 }\n")
+            proc = subprocess.run([KOVA, "verify", str(source), "--json", "--emit-facts", str(facts)],
+                                  text=True, capture_output=True, timeout=260)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            functions.extend(json.loads(facts.read_text())["functions"])
+        self.assertEqual(len(functions), 2)
+        self.assertNotEqual(functions[0]["function_identity"], functions[1]["function_identity"])
+        self.assertNotEqual(functions[0]["facts"][0]["site_key"], functions[1]["facts"][0]["site_key"])
+        combined = self.root / "combined.json"
+        ledger = self.root / "ledger.json"
+        def reconcile():
+            combined.write_text(json.dumps({"schema": "kova.verify.facts.v1", "functions": functions}))
+            return subprocess.run([KOVA, "verify", "reconcile", "--facts", str(combined),
+                                   "--out-ledger", str(ledger), "--json"],
+                                  text=True, capture_output=True, timeout=260)
+        result = reconcile()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        records = json.loads(ledger.read_text())["facts"]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(len({record["fact_id"] for record in records}), 2)
+        self.assertEqual({record["pco_facts"][0]["site_key"] for record in records},
+                         {item["facts"][0]["site_key"] for item in functions})
+        observation = self.root / "observation.json"
+        observation.write_text(json.dumps({"schema": "kova.obs.verify.observation.v1",
+                                           "function": "bump", "violation_observed": True}))
+        result = subprocess.run([KOVA, "verify", "reconcile", "--ledger", str(ledger),
+                                 "--obs", str(observation), "--json"],
+                                text=True, capture_output=True, timeout=260)
+        self.assertEqual(json.loads(result.stdout)["decisions"][0]["sub_reason"],
+                         "ambiguous_function_identity")
+        for item in functions:
+            del item["function_identity"]
+        result = reconcile()
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("ambiguous legacy function identity", result.stderr)
+
     def test_receipt_check_does_not_export_unrestored_facts(self):
         src = "@requires(x < 100)\n@ensures(result > x)\nfn bump(x: i32) -> i32 { return x + 1 }\n"
         facts = self.root / "facts.json"
