@@ -822,7 +822,7 @@ endfunction()
 # Each VT track owns its probes. Use the source stem as the build and CTest name.
 set(_kova_vt_probe_targets)
 set(_kova_vt_probes tests/rt_c99/test_vtn_abi.c)
-foreach(feature IN ITEMS mail idle tpc edf policy sysmon)
+foreach(feature IN ITEMS mail idle tpc edf policy sysmon shard)
     file(GLOB probes CONFIGURE_DEPENDS "tests/rt_c99/test_vtn_${feature}_*.c")
     list(APPEND _kova_vt_probes ${probes})
 endforeach()
