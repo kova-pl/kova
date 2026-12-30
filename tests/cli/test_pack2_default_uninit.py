@@ -11,6 +11,7 @@ PROBE = r"""package pack2_uninit
 
 import std.fmt.{fmt_i64}
 
+@derive(PartialEq, Eq)
 struct Pair {
     pub first: i64,
     pub second: i64,
