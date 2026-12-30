@@ -32,6 +32,9 @@ WINDOWS_MARKERS = ("windows", "win32", "msvc", "mingw", "pe_coff", "d3d")
 STAGE0_ADAPTER_INPUTS = frozenset({
     "compiler/llvm_ir_analysis_types.kova",
     "compiler/storage/map.kova",
+    "compiler/storage/bytes.kova",
+    "compiler/storage/storage.kova",
+    "compiler/storage/vec.kova",
     "std/bytes/bytes.kova",
     "std/cmp/relations.kova",
     "std/collections/index_map.kova",
