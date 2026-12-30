@@ -98,12 +98,13 @@ impl[Payload] SpawnPermit[Payload] {
     @no_suspend
     pub fn spawn_with_permit(move self, move body: send once fn() -> void) -> void {
         let SpawnPermit { handle: handle } = move self
-        if is_cancelled() {
-            abort_permit(handle)
-            return
-        }
         let slot = handle + builtin.size_of[ReservedJob]()
         unsafe { ptr_store[TaskBody](slot, 0, TaskBody { body: move body, limiter: 0 }) }
+        if is_cancelled() {
+            unsafe { kova_sl_permit_resolve(handle, false) }
+            release_permit(handle, true)
+            return
+        }
         unsafe { kova_sl_permit_resolve(handle, true) }
     }
 }
@@ -129,11 +130,11 @@ fn run_reserved(address: i64) {
     run()
 }
 
-fn release_permit(address: i64, committed: bool) {
+fn release_permit(address: i64, initialized: bool) {
     defer __free_state(address)
     let header = unsafe { ptr_load[ReservedJob](address, 0) }
     defer { if header.limiter != 0 { limit_release_slot(header.limiter) } }
-    if committed && !header.claimed {
+    if initialized && !header.claimed {
         let unused = unsafe { ptr_load[TaskBody](address + builtin.size_of[ReservedJob](), 0) }
     }
 }
