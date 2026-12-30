@@ -426,11 +426,26 @@ keel_task_envelope_64b_t keel_task_envelope_inherit(const keel_task_envelope_64b
     return child;
 }
 
-void keel_task_envelope_release(keel_task_envelope_64b_t* envelope) {
+static void release_retry_budget(keel_task_envelope_64b_t* envelope) {
     keel_retry_budget_t* budget = (keel_retry_budget_t*)envelope->retry_budget_ptr.counter;
     envelope->retry_budget_ptr.address = 0;
     if (budget && atomic_fetch_sub_explicit(&budget->refs, 1, memory_order_acq_rel) == 1)
         free(budget);
+}
+
+static void spare_set_pinned(kova_spare_t* spare, bool pinned) {
+    if (spare->dispatch_pinned == pinned) return;
+    if (pinned) ++spare->pin_count;
+    else --spare->pin_count;
+    spare->dispatch_pinned = pinned;
+}
+
+void keel_task_envelope_release(keel_task_envelope_64b_t* envelope) {
+    /* Task free releases the envelope after unbinding, before returning
+     * from dispatch. Never inspect a possibly freed task after dispatch. */
+    kova_spare_t* spare = kova_running_spare;
+    if (spare && envelope == spare->dispatch_envelope) spare_set_pinned(spare, false);
+    release_retry_budget(envelope);
 }
 
 keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next) {
@@ -441,10 +456,11 @@ keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next
     kova_spare_t* spare = kova_running_spare;
     if (spare && previous && previous == spare->dispatch_envelope) {
         keel_task_ctx_t* ctx = keel_sl_current_ctx();
-        if (ctx && previous == &ctx->envelope && ctx->pin_worker_tls && ctx->sched_task_view) {
+        if (ctx && previous == &ctx->envelope && ctx->sched_task_view) {
             keel_sl_task_layout_t* task = ctx->sched_task_view;
-            task->run.pin = (uintptr_t)spare->physical;
-            spare->pinned = true;
+            bool pinned = ctx->pin_worker_tls != 0;
+            task->run.pin = pinned ? (uintptr_t)spare->physical : 0;
+            spare_set_pinned(spare, pinned);
         }
     }
     active_envelope = next;
@@ -477,7 +493,7 @@ bool keel_task_bind_retry_budget(uint64_t retries) {
      * exits without clearing the binding still releases its reference. */
     keel_task_envelope_64b_t* owner = active_envelope;
     if (!owner) owner = &thread_root()->envelope;
-    keel_task_envelope_release(owner);
+    release_retry_budget(owner);
     owner->retry_budget_ptr.counter = &budget->remaining;
     if (!active_envelope) thread_envelope.retry_budget_ptr = owner->retry_budget_ptr;
     return true;
@@ -485,10 +501,10 @@ bool keel_task_bind_retry_budget(uint64_t retries) {
 
 void keel_task_clear_retry_budget(void) {
     if (active_envelope) {
-        keel_task_envelope_release(active_envelope);
+        release_retry_budget(active_envelope);
     } else if (thread_envelope.retry_budget_ptr.counter) {
         thread_envelope.retry_budget_ptr.address = 0;
-        keel_task_envelope_release(&thread_root()->envelope);
+        release_retry_budget(&thread_root()->envelope);
     }
 }
 

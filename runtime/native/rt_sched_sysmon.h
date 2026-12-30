@@ -20,9 +20,11 @@ typedef struct {
     bool started;
     atomic_bool finished;
     kova_carrier_progress_t progress;
+    /* Only the owning spare binds, retires and counts its physical pins. */
     ws_worker_t* physical;
+    size_t pin_count;
     keel_task_envelope_64b_t* dispatch_envelope;
-    bool pinned;
+    bool dispatch_pinned;
 } kova_spare_t;
 
 struct keel_sched_sysmon {

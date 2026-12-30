@@ -92,24 +92,6 @@ static ready_task_t* evacuate(kova_spare_t* spare, uint32_t* remaining, unsigned
     return probe_first ? NULL : steal_eligible(spare, remaining);
 }
 
-/* There is no unpin notification in v1. After a task pins on this spare,
- * keep the physical inbox until all possible borrowers have retired. */
-static bool pins_drained(kova_spare_t* spare) {
-    if (!spare->pinned) return true;
-    ready_sched_t* sched = spare->monitor->sched;
-    bool drained = true;
-    keel_os_mutex_lock(&sched->admission.gate);
-    keel_sl_sched_layout_t* sl = sched->stackless;
-    if (sl) {
-        keel_os_mutex_t* gate = (void*)(uintptr_t)sl->gate;
-        keel_os_mutex_lock(gate);
-        drained = sl->active == 0;
-        keel_os_mutex_unlock(gate);
-    }
-    keel_os_mutex_unlock(&sched->admission.gate);
-    return drained;
-}
-
 void kova_sched_compensate(void* arg) {
     kova_spare_t* spare = arg;
     keel_sched_sysmon_t* m = spare->monitor;
@@ -132,16 +114,20 @@ void kova_sched_compensate(void* arg) {
             kova_sched_sysmon_progress(&physical, true);
             if ((uintptr_t)task & SL_TAG) {
                 keel_sl_task_layout_t* sl = (void*)((uintptr_t)task & ~SL_TAG);
+                /* A repeated pin request can overwrite run.pin with zero
+                 * while polling. Remember the incoming reference. */
+                spare->dispatch_pinned = sl->run.pin == (uintptr_t)&physical;
                 spare->dispatch_envelope = (void*)(uintptr_t)sl->envelope;
             }
             kova_sched_dispatch_task(m->sched, NULL, task);
             spare->dispatch_envelope = NULL;
+            spare->dispatch_pinned = false;
             kova_sched_sysmon_progress(&physical, false);
             continue;
         }
         uint64_t now = keel_monotonic_now_ns();
         if (!quiet) quiet = now;
-        if (now - quiet >= KOVA_STALL_NS && pins_drained(spare)) break;
+        if (now - quiet >= KOVA_STALL_NS && !spare->pin_count) break;
         uint32_t epoch = kova_sched_park_begin(&m->park);
         if (!atomic_load(&m->stopping)) kova_sched_park_wait(&m->park, epoch, now + KOVA_SAMPLE_NS);
         kova_sched_park_end(&m->park);

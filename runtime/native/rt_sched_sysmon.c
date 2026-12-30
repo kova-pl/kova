@@ -47,7 +47,7 @@ static void activate(keel_sched_sysmon_t* m, size_t index, uint64_t generation, 
         if (spare->started) continue;
         spare->monitor = m;
         spare->cursor = index;
-        spare->pinned = false;
+        spare->pin_count = 0;
         atomic_store(&spare->finished, false);
         if (atomic_load(&m->stopping) || atomic_load(&m->carriers[index].generation) != generation)
             return;

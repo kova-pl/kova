@@ -121,6 +121,12 @@ static keel_coro_frame_hdr_t* init_frame(keel_task_ctx_t* ctx, void* arg, void* 
     return arg;
 }
 
+static void wait_for_retirement(keel_ws_sched_t* pool) {
+    keel_sched_sysmon_t* monitor = pool->ready.sysmon;
+    while (!atomic_load(&monitor->peak) || atomic_load(&monitor->active))
+        CHECK(keel_monotonic_now_ns() < until);
+}
+
 static void test_cancel_pin(void) {
     until = keel_monotonic_now_ns() + 3000000000;
     atomic_store(&blocked, false);
@@ -135,12 +141,74 @@ static void test_cancel_pin(void) {
     CHECK(!keel_ws_sched_spawn(pool, block_owner, NULL));
     while (!atomic_load(&blocked)) CHECK(keel_monotonic_now_ns() < until);
     keel_sl_sched_destroy(sl);
+    wait_for_retirement(pool);
     keel_ws_sched_destroy(pool);
     CHECK(frame.state == 3);
+}
+
+static void unrelated_sleep(void* arg) {
+    frame_t* frame = arg;
+    CHECK(!frame->polls++);
+    CHECK(!keel_sl_sleep_arm(60000000000LL));
+    atomic_store(&sleeping, true);
+}
+
+static frame_t borrowers[2];
+static unsigned bound;
+
+static void borrow_spare(void* arg) {
+    frame_t* frame = arg;
+    CHECK(kova_running_spare);
+    if (!frame->polls++) {
+        frame->owner = keel_os_thread_id();
+        ++bound;
+        keel_sl_pin_current();
+        CHECK(keel_sl_yield_arm() == 1);
+        return;
+    }
+    CHECK(keel_os_thread_is_current(frame->owner));
+    CHECK(keel_monotonic_now_ns() < until);
+    keel_sl_pin_current();
+    keel_task_clear_retry_budget();
+    if (bound < 2) {
+        CHECK(keel_sl_yield_arm() == 1);
+    } else if (frame == &borrowers[0] && !atomic_load(&release)) {
+        /* One pin retires while its sibling sleeps across a quiet period. */
+        atomic_store(&release, true);
+        CHECK(!keel_sl_sleep_arm(3 * KOVA_STALL_NS));
+    } else {
+        frame->resume = NULL;
+    }
+}
+
+static void test_spare_retirement(void) {
+    until = keel_monotonic_now_ns() + 3000000000;
+    atomic_store(&sleeping, false);
+    atomic_store(&blocked, false);
+    atomic_store(&release, false);
+    keel_sched_options_t options = {.compensation_limit = 1};
+    keel_ws_sched_t* pool = kova_ws_create_with_options(1, 4, &options);
+    CHECK(pool);
+    keel_sl_sched_t* sl = kova_sl_attach(pool, 4);
+    frame_t unrelated = {.resume = unrelated_sleep};
+    CHECK(sl && !keel_sl_sched_spawn(sl, entry, &unrelated));
+    while (!atomic_load(&sleeping)) CHECK(keel_monotonic_now_ns() < until);
+    CHECK(!keel_ws_sched_spawn(pool, block_owner, NULL));
+    while (!atomic_load(&blocked)) CHECK(keel_monotonic_now_ns() < until);
+    for (unsigned i = 0; i < 2; ++i) {
+        borrowers[i].resume = borrow_spare;
+        CHECK(!keel_sl_sched_spawn(sl, entry, &borrowers[i]));
+    }
+    while (keel_sl_sched_stats(sl).completed != 2) CHECK(keel_monotonic_now_ns() < until);
+    wait_for_retirement(pool);
+    CHECK(keel_sl_sched_stats(sl).active == 1 && unrelated.polls == 1);
+    keel_sl_sched_destroy(sl);
+    keel_ws_sched_destroy(pool);
 }
 
 int main(void) {
     test_yielding_pin();
     test_cancel_pin();
+    test_spare_retirement();
     return 0;
 }
