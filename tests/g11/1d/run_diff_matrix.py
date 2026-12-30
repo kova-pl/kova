@@ -11,8 +11,9 @@ KOVA = os.environ.get("KOVA", "/private/tmp/wt-kova-052/052-preview/build-052-pr
 ENV = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
 CORPUS = Path(__file__).parent / "corpus"
 EXPECTED = {
-    1: "parked=0,1,0 drops=2 active=0",
-    2: "refund=2 transferred=2 completed=2 active=0",
+    1: "wake parked=1,0 drops=1 active=0\ncancel parked=1,0 drops=1 active=0",
+    2: ("late after_refund=0 transferred=1 completed=1 active=0\n"
+        "early after_refund=0 transferred=1 completed=1 active=0"),
     3: "target=1 outstanding=2 notices=2 settled=1 old=0 current=0",
     4: "saturated=3 rejected=1 drops=1,2 active=0",
     5: "logical=17 progress=1,2 ineligible=2 transfers=1",
@@ -53,8 +54,6 @@ def specialize(source, case, backend):
             change("let _ = tasks.pump(1)", "")
             change("destination.spawn(", "tasks.submit_to(1, ")
             change("assert(destination.join(Deadline.none()))", "")
-    if case == 5 and backend != "local":
-        change("assert_eq(remote, false)", "assert_eq(remote, true)")
     return source
 
 
@@ -76,7 +75,10 @@ def matrix():
                     src.write_text(specialize(path.read_text(), case, backend))
                     run([KOVA, "build", src, opt, "-o", stem])
                     trace = run([stem], tmp).strip()
-                    if trace != expected:
+                    oracle = expected
+                    if case == 5:
+                        oracle += " carrier=" + ("local" if backend == "local" else "remote")
+                    if trace != oracle:
                         raise AssertionError(f"{row}: unexpected trace {trace!r}")
                     row.update(status="pass", classification="measured", trace=trace)
     return rows
