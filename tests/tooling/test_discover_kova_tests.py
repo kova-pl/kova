@@ -228,6 +228,9 @@ print("[PASS] " + suite)
 
     def test_timeout_parallel_and_shard_overflow_bounds(self) -> None:
         for bad in (
+            ("--timeout", "9223372036.855"),
+            ("--timeout", "9223372037"),
+            ("--timeout", "9223372036854775.807"),
             ("--timeout", "9223372036854776"),
             ("--timeout", "9223372036854775.808"),
             ("--parallel", "9223372036854775808"),
@@ -238,13 +241,22 @@ print("[PASS] " + suite)
                 res = self.run_discover("--root", str(self.root), *bad)
                 self.assertEqual(res.returncode, 2, f"bad={bad} rc={res.returncode} stderr={res.stderr}")
 
-        # Exact i64::MAX ms boundary is accepted.
+        # Exact Duration.from_ms safe upper boundary (i64::MAX / 1_000_000 ms) is accepted.
         ok_timeout = self.run_discover(
             "--root", str(self.root), "tests/conformance",
-            "--timeout", "9223372036854775.807", "--list", "--json",
+            "--timeout", "9223372036.854", "--list", "--json",
         )
         self.assertEqual(ok_timeout.returncode, 0, ok_timeout.stderr)
         self.assertEqual(len(json.loads(ok_timeout.stdout)["files"]), 3)
+
+        if os.name != "nt":
+            compiler = self.fake_compiler(jobs=1)
+            exec_timeout = self.run_discover(
+                "--root", str(self.root), "tests/std_utils",
+                "--compiler", str(compiler), "--timeout", "9223372036.854", "--json",
+            )
+            self.assertEqual(exec_timeout.returncode, 0, exec_timeout.stdout + exec_timeout.stderr)
+            self.assertEqual(json.loads(exec_timeout.stdout)["summary"]["passed"], 1)
 
         # Shard 2 / i64::MAX must return the 2nd suite without overflowing i += shard_total.
         ok_shard = self.run_discover(

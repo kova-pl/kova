@@ -43,6 +43,8 @@ class DriverDevOpsBoundsAndRootsTests(unittest.TestCase):
             (("clean", "--cache-dir", str(self.tmp / "cache"), "--keep", "9223372036854775808"), "kova dev clean: invalid --keep value\n"),
             (("clean", "--cache-dir", str(self.tmp / "cache"), "--keep", "0"), "kova dev clean: invalid --keep value\n"),
             (("test", "--parallel", "9223372036854775808", "--no-build"), "kova dev test: invalid --parallel\n"),
+            (("test", "--timeout", "9223372037", "--no-build"), "kova dev test: invalid --timeout\n"),
+            (("test", "--timeout", "9223372036854775", "--no-build"), "kova dev test: invalid --timeout\n"),
             (("test", "--timeout", "9223372036854775808", "--no-build"), "kova dev test: invalid --timeout\n"),
         ]
         for args, expected_err in cases:
