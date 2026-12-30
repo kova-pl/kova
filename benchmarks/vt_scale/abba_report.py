@@ -1452,11 +1452,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     for case in report["cases"]:
         stats = case["statistics"]
         metrics = stats["metrics"] if stats else {}
-        complete = (
-            f"{stats['complete_blocks']}/{stats['expected_blocks']}"
-            if stats
-            else "0"
-        )
+        blocks = case["blocks"]
+        complete_count = sum(1 for block in blocks if block["complete"])
+        complete = f"{complete_count}/{len(blocks)}"
         status = case["status"]
         if case.get("reason"):
             status = f"{status}: {case['reason']}"

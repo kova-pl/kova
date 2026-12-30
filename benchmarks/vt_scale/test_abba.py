@@ -925,6 +925,8 @@ class ReportValidationTests(unittest.TestCase):
         self.assertEqual(
             [run["status"] for run in case["runs"]].count("failed"), 1
         )
+        markdown = abba_report.render_markdown(failed)
+        self.assertIn("| 1/2 | — | — | — |", markdown)
         dropped = copy.deepcopy(failed)
         dropped["failures"] = []
         dropped["status"] = "complete"
