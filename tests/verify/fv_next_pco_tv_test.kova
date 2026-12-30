@@ -3,6 +3,10 @@ package fv_next_pco_tv_test
 
 import stage1.pir.pco_plan
 import stage1.pir.cbpir_emit
+import stage1.llvm_ir_tv.{tv_validate_llvm, tv_receipt_matches}
+import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_pir_blob_to_ll}
+import stage1.pir.cbpir_format.{cbpir_read_section_dir, cbpir_read_inst, CBPIR_OP_ADD}
+import std.text.{replace_all}
 import stage1.driver_build.{build_prove_package}
 import stage1.verify.z3_runner.{z3_resolve_solver}
 import stage1.kova_query_graph.{QueryDb, QK_PROOF_FACTS, QK_PCO_PLAN, DepKey}
@@ -187,4 +191,52 @@ fn native_proof() {
     assert_eq(count, 1)
     let artifact = db.pkg_artifacts.index_get(hir_i64(pid))
     assert(artifact.cbpir_digest != baseline)
+}
+
+@test("bind LLVM and reject mutated traps, ABI, no-wrap and unbacked CBPIR flags")
+fn llvm_mutants() {
+    let db = QueryDb.new()
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let src = "package sample\npub fn safe(x: i64) -> i64 { return x - x }\n" +
+        "pub fn inc(x: i64) -> i64 { return x + 1 }\n" +
+        "pub fn get(a: []i64, i: i64) -> i64 { return a[i] }\n" +
+        "pub fn payload(o: Option[i64]) -> i64 { return o ?? { 0 } }\n"
+    let pid = register(db, "sample.kova", "sample", src, deps)
+    let _ = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    let solver = z3_resolve_solver("") ?? { assert(false); return }
+    let count = build_prove_package(db, pid, solver) catch err { assert_msg(false, err); return }
+    assert_eq(count, 1)
+    let blob = db.pkg_artifacts.index_get(hir_i64(pid)).cbpir_bytes
+    let opts = LilLowerOptions { target: LilTarget { kind: 1, triple: db.config().target.triple, data_layout: "" },
+        entry: false, line_tables: false, optimized: false, split_dwarf_name: "" }
+    let result = lil_lower_pir_blob_to_ll(blob, opts)
+    assert_msg(result.diagnostic == "", result.diagnostic)
+    let ir = result.ll
+    let receipt = tv_validate_llvm(db, pid, blob, opts, ir) catch err { assert_msg(false, err); return }
+    let plan = db.query_pco_plan(pid) ?? { assert(false); return }
+    assert_eq(receipt.checked_ops, 4)
+    assert_eq(receipt.consumed_fact_count, 1)
+    assert(tv_receipt_matches(receipt, blob, plan.receipt, receipt.target_abi, ir))
+    assert(!tv_receipt_matches(receipt, blob, "", receipt.target_abi, ir))
+    for token in ["sub nsw", "llvm.sadd.with.overflow", "trap_with_kind", "icmp uge", "prop.no.", "ret i64", "target triple"] {
+        let mutant = replace_all(ir, token, "tampered")
+        assert(mutant != ir)
+        assert(!tv_receipt_matches(receipt, blob, plan.receipt, receipt.target_abi, mutant))
+        if let Ok(_) = tv_validate_llvm(db, pid, blob, opts, mutant) { assert(false) }
+    }
+    let changed = blob.slice_copy(0, blob.len()) catch { assert(false); return }
+    defer changed.drop()
+    let dir = cbpir_read_section_dir(changed, 9) catch { assert(false); return }
+    for i in 0..builtin.bitcast[i64](dir.count) {
+        let ins = cbpir_read_inst(changed, hir_u32(i)) catch { assert(false); return }
+        if ins.opcode == CBPIR_OP_ADD {
+            changed.set(builtin.bitcast[i64](dir.offset) + i * hir_i64(dir.stride) + 3, 2) catch { assert(false); return }
+        }
+    }
+    assert(!changed.eq(blob))
+    if let Ok(_) = tv_validate_llvm(db, pid, changed, opts, ir) { assert(false) }
+    db.clear_proof_facts(pid)
+    if let Ok(_) = tv_validate_llvm(db, pid, changed, opts, ir) { assert(false) }
 }

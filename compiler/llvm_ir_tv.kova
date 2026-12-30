@@ -1,0 +1,224 @@
+//! Selected CBPIR -> LLVM obligations. Replay binds bytes to the current
+//! proof snapshot. Separately check the backend's ABI and trap decisions.
+//! Unsupported pods are explicitly uncovered, never counted as validated.
+package kova_stage1
+
+import kova_query_graph
+import kova_query_model
+import llvm_ir_lower
+import llvm_lower_cgu
+import stage1.pir.cbpir_format
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.proof_api.{TranslationReceiptV1}
+import std.crypto.{blake3_hex, blake3_hex_bytes}
+import std.text.{byte_len, byte_slice, contains, split, find_byte_offset, starts_with, trim}
+
+fn tv_input(blob: DomainBytes, plan: String) -> String {
+    return blake3_hex("cbpir-tv/v1/" + blake3_hex_bytes(domain_byte_string(blob)) + "/" + plan)
+}
+
+pub fn tv_receipt_matches(receipt: TranslationReceiptV1, blob: DomainBytes, plan: String,
+                           target_abi: String, ir: String) -> bool {
+    return receipt.passed && receipt.input_digest == tv_input(blob, plan) &&
+        receipt.target_abi == target_abi && receipt.output_digest == blake3_hex(ir)
+}
+
+// Independently lower the current HIR with only live, eligible facts. This
+// also accounts for pre-existing local range optimizations and split pods.
+// Comparing the complete blob prevents moving one flag to a sibling operation.
+fn tv_check_origin(db: QueryDb, pid: u32, blob: DomainBytes) -> Result[(String, i64), String] {
+    let idx = qdb_i64(pid)
+    let he = db.pkg_hirs.index_get(idx)
+    if !he.has_hir || he.error_count != 0 || !db.verify_pkg_deps_green(pid, he.meta.deps) {
+        return Err("TV: stale input HIR")
+    }
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    for id in db.pkgs.index_get(idx).file_ids { paths.push(db.files.index_get(qdb_i64(id)).path) }
+    let plan = db.query_pco_plan(pid)
+    let expected = query_encode_with_plan(he.hir, paths, db.config().emit_contracts, plan)?
+    defer expected.drop()
+    if !expected.eq(blob) { return Err("TV: CBPIR differs from current HIR and verified SiteKey plan") }
+    if let Some(p) = plan { return Ok((p.receipt, p.rows.len())) }
+    return Ok(("", 0))
+}
+
+fn tv_scalar(k: u8) -> String {
+    if k == CBPIR_TY_I8 || k == CBPIR_TY_U8 { return "i8" }
+    if k == CBPIR_TY_I16 || k == CBPIR_TY_U16 { return "i16" }
+    if k == CBPIR_TY_I32 || k == CBPIR_TY_U32 { return "i32" }
+    if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 { return "i64" }
+    return ""
+}
+
+fn tv_type(pool: CbpirInternPool, tid: u32) -> String {
+    if qdb_i64(tid) >= pool.types.len() { return "" }
+    let ty = pool.types.index_get(qdb_i64(tid))
+    if ty.kind == CBPIR_TY_SLICE { return "{ ptr, i64 }" }
+    if ty.kind == CBPIR_TY_OPT {
+        let inner = tv_scalar(pool.types.index_get(qdb_i64(ty.first)).kind)
+        if inner != "" { return "{ i1, " + inner + " }" }
+    }
+    return tv_scalar(ty.kind)
+}
+
+fn tv_abi(pool: CbpirInternPool, f: CbpirFuncDecl, header: String, symbol: String) -> bool {
+    let ret = tv_type(pool, f.ret_type)
+    let start = find_byte_offset(header, " " + ret + " @" + symbol + "(", 0) ?? { return false }
+    let mut pos = start + byte_len(ret) + byte_len(symbol) + 4
+    for i in 0..qdb_i64(f.params_len) {
+        let param = pool.fields.index_get(qdb_i64(f.params_start) + i)
+        let ty = tv_type(pool, param.type_id)
+        if ty == "" || !starts_with(byte_slice(header, pos, byte_len(header)), ty + " ") { return false }
+        let end = find_byte_offset(header, "%", pos + byte_len(ty)) ?? { return false }
+        let sep = if i + 1 == qdb_i64(f.params_len) { ")" } else { ", " }
+        let next = find_byte_offset(header, sep, end) ?? { return false }
+        if contains(byte_slice(header, end, next), ",") { return false }
+        pos = next + byte_len(sep)
+    }
+    return f.params_len != 0 || starts_with(byte_slice(header, pos, byte_len(header)), ")")
+}
+
+fn tv_count(lines: DomainVec[String], token: String) -> i64 {
+    let mut n: i64 = 0
+    for line in lines {
+        if !starts_with(line, ";") && contains(line, token) { n += 1 }
+    }
+    return n
+}
+
+// Consume the overflow bit of this exact intrinsic in the trap branch.
+fn tv_checked(lines: DomainVec[String], i: i64, ty: String) -> bool {
+    if i + 2 >= lines.len() { return false }
+    let pair = lines.index_get(i)
+    let bit = lines.index_get(i + 1)
+    let a = find_byte_offset(pair, " = ", 0) ?? { return false }
+    let b = find_byte_offset(bit, " = ", 0) ?? { return false }
+    let extract = " = extractvalue { " + ty + ", i1 } " + byte_slice(pair, 0, a) + ", 1"
+    return starts_with(byte_slice(bit, b, byte_len(bit)), extract) &&
+        starts_with(lines.index_get(i + 2), "br i1 " + byte_slice(bit, 0, b) + ", label %trap.")
+}
+
+fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, ir: String) -> Result[i64, String] {
+    let f = pool.funcs.index_get(qdb_i64(pod.fn_id))
+    let symbol = pool.sym_str(f.link_sym)
+    let ret = tv_type(pool, f.ret_type)
+    if ret == "" || !starts_with(ret, "i") || contains(symbol, "$") { return Ok(0) }
+    for i in 0..qdb_i64(f.params_len) {
+        if tv_type(pool, pool.fields.index_get(qdb_i64(f.params_start) + i).type_id) == "" { return Ok(0) }
+    }
+    let expected = DomainVec[String].new()
+    defer expected.drop()
+    let mut overflow: i64 = 0
+    let mut bounds: i64 = 0
+    let mut options: i64 = 0
+    let mut indexes: i64 = 0
+    let mut extracts: i64 = 0
+    for i in 0..qdb_i64(pod.insts_len) {
+        let ins = pool.insts.index_get(qdb_i64(pod.insts_start) + i)
+        let op = ins.opcode
+        if op == CBPIR_OP_VAR || op == CBPIR_OP_CONST || op == CBPIR_OP_RETURN || op == CBPIR_OP_WITH_EXPR { continue }
+        if op == CBPIR_OP_SLICE_INDEX {
+            indexes += 1
+            if (ins.flags & CBPIR_FLAG_INBOUNDS) == 0 { bounds += 1 }
+        } else if op == CBPIR_OP_ORELSE {
+            options += 1
+        } else if op == CBPIR_OP_EXTRACT && (ins.flags & CBPIR_IF_VERIFIED) != 0 && ins.op1 == 1 {
+            extracts += 1
+        } else if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL {
+            let kind = pool.types.index_get(qdb_i64(ins.type_id)).kind
+            let ty = tv_scalar(kind)
+            if ty == "" { return Ok(0) }
+            let unsigned = kind >= CBPIR_TY_U8 && kind <= CBPIR_TY_U64
+            if unsigned != ((ins.flags & CBPIR_IF_UNSIGNED) != 0) { return Err("TV: signedness mismatch in " + symbol) }
+            let name = if op == CBPIR_OP_ADD { "add" } else if op == CBPIR_OP_SUB { "sub" } else { "mul" }
+            if (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0 {
+                expected.push(" = " + name + (if unsigned { " nuw " } else { " nsw " }) + ty + " ")
+            } else {
+                expected.push("@llvm." + (if unsigned { "u" } else { "s" }) + name + ".with.overflow." + ty + "(")
+                overflow += 1
+            }
+        } else { return Ok(0) }
+    }
+    let count = expected.len() + indexes + options + extracts
+    if count == 0 { return Ok(0) }
+    let needle = " @" + symbol + "("
+    let lines = DomainVec[String].new()
+    defer lines.drop()
+    let mut active = false
+    let mut found = false
+    let mut cursor = split(ir, "\n")
+    while let Some(part) = cursor.next() {
+        cursor = part.rest
+        let line = trim(part.value)
+        if starts_with(line, "define ") && contains(line, needle) {
+            if found || !tv_abi(pool, f, line, symbol) { return Err("TV: ABI mismatch in " + symbol) }
+            active = true
+            found = true
+        } else if active && line == "}" { active = false }
+        else if active && line != "" && !starts_with(line, ";") { lines.push(line) }
+    }
+    if !found || active { return Err("TV: missing definition " + symbol) }
+    let mut n: i64 = 0
+    for i in 0..lines.len() {
+        let line = lines.index_get(i)
+        let checked = contains(line, ".with.overflow.")
+        if !checked && !contains(line, " = add ") && !contains(line, " = sub ") && !contains(line, " = mul ") { continue }
+        if n >= expected.len() || !contains(line, expected.index_get(n)) { return Err("TV: wrong overflow operation in " + symbol) }
+        if checked {
+            let token = expected.index_get(n)
+            let pos = find_byte_offset(token, ".overflow.", 0) ?? { return Err("TV: unexpected overflow intrinsic") }
+            if !tv_checked(lines, i, byte_slice(token, pos + 10, byte_len(token) - 1)) {
+                return Err("TV: disconnected overflow guard in " + symbol)
+            }
+        }
+        n += 1
+    }
+    if n != expected.len() || tv_count(lines, "call void @keel_trap_with_kind(i32 3,") != overflow ||
+        tv_count(lines, "call void @keel_trap_with_kind(i32 2,") != bounds ||
+        tv_count(lines, ", label %trap.") != overflow + bounds ||
+        tv_count(lines, " = icmp uge ") != bounds ||
+        tv_count(lines, " = getelementptr ") != indexes ||
+        tv_count(lines, ", label %prop.no.") != options ||
+        tv_count(lines, " = extractvalue { i1, ") != options * 2 + extracts ||
+        tv_count(lines, "ret " + ret + " ") != 1 {
+        return Err("TV: check, trap or return mismatch in " + symbol)
+    }
+    return Ok(count)
+}
+
+// Audit rendered output before publication. LLVM can fold or vectorize away
+// the operations after optimization. Bind those bytes but do not claim that
+// the straight-line checker proved the optimized instructions.
+pub fn tv_validate_llvm(db: QueryDb, pid: u32, blob: DomainBytes, opts: LilLowerOptions,
+                        ir: String) -> Result[TranslationReceiptV1, String] {
+    let (plan, facts) = tv_check_origin(db, pid, blob)?
+    let storage = DomainVec[DomainBytes].new()
+    defer lil_free_storage(storage)
+    let cgu = lil_cgu_open(LilBackendOptions { target: opts.target.triple, cpu: opts.cpu }, false, storage)?
+    defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let abi = cgu.target
+    if !contains(ir, "\ntarget triple = \"" + abi.triple + "\"\n") ||
+       !contains(ir, "\ntarget datalayout = \"" + abi.data_layout + "\"\n") {
+        return Err("TV: target ABI mismatch")
+    }
+    let (pool, _) = cbpir_decode_to_pool(blob)?
+    defer pool.destroy()
+    let mut checked: i64 = 0
+    let mut uncovered: i64 = 0
+    for pod in pool.pods {
+        let mut count: i64 = 0
+        if !opts.optimized && opts.sanitizer == 0 && abi.kind == 1 {
+            count = tv_observe(pool, pod, ir)?
+        }
+        if count == 0 { uncovered += qdb_i64(pod.insts_len) } else { checked += count }
+    }
+    // Also reject changes outside the selected observations, including
+    // operands, branch destinations, cleanup ordering and trailing metadata.
+    let replay = lil_lower_pir_blob_to_ll(blob, opts)
+    if replay.diagnostic != "" || replay.ll != ir { return Err("TV: LLVM artifact differs from replay") }
+    return Ok(TranslationReceiptV1 { input_digest: tv_input(blob, plan), output_digest: blake3_hex(ir),
+        target_abi: abi.triple + "/" + abi.data_layout, checked_ops: checked, uncovered_ops: uncovered,
+        consumed_fact_count: facts, passed: checked > 0 && uncovered == 0 })
+}
