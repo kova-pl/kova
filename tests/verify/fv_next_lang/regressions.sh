@@ -19,3 +19,7 @@ reject impossible::termination_decreases_impossible recursive_spec.kova
 reject consumer::impossible_ensures_1 --fn consumer recursive_spec.kova
 grep -Fq '[FAILED] consumer::impossible_termination_decreases_impossible' "$log"
 reject ping::pong_termination_decreases_ping mutual_bad/ping.kova
+
+if "${KOVA:-kova}" check bodyless.kova >"$log" 2>&1; then exit 1; fi
+grep -Fq 'error[E0988]: @spec requires a Kova function body' "$log"
+grep -Fq 'error[E0988]: @proof requires a Kova function body' "$log"

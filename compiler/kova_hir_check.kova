@@ -4535,40 +4535,56 @@ fn check_struct_field_defaults(asts: DomainVec[AstArena], hir: TypedHir, ctx: Hi
 // Register the complete set before checking any contract or body so that
 // forward references have the same erasure and call rules as earlier ones.
 fn register_logical_functions(asts: DomainVec[AstArena], hir: TypedHir, ctx: HirResolveContext) -> void {
-    for pb in ctx.pending_bodies {
-        let arena = asts.index_get(pb.file_idx)
-        let node = arena.node(pb.ast_fn_node)
-        if node.kind != AST_FN_DECL { continue }
-        let list_id = arena.extra_at(node.data1)
-        if list_id == AST_NONE { continue }
-        let list = arena.node(list_id)
-        for i in 0..hir_i64(list.data1) {
-            let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
-            if ann.kind != AST_ANNOTATION { continue }
-            let kind = arena.str_at(ann.data0)
-            if kind != "spec" && kind != "proof" { continue }
-            let mut f = hir.funcs.index_get(hir_i64(pb.fn_def_id))
-            let key = "$logical$" + hir_fmt_u32(f.def_id)
-            if hir.attributes.contains(key) || ann.flags != 0 || f.is_extern || f.is_const_fn || f.is_comptime {
-                hir.diags.error("E0988", ann.span, "invalid or conflicting proof/spec declaration")
-                continue
-            }
-            if (kind == "spec") == (f.ret_type == HIR_TID_VOID) {
-                hir.diags.error("E0988", ann.span, "spec functions return a value and proof functions return void")
-            }
-            for pi in 0..hir_i64(f.param_len) {
-                let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
-                if pm.is_mut || pm.is_move || hir.pool.type_row(pm.type_id).kind == HIR_TY_SLICE_MUT {
-                    hir.diags.error("E0988", ann.span, "proof/spec parameters must be read-only")
+    // Pending bodies provide resolved IDs (including synthesized methods),
+    // but do not contain externs or bodyless trait declarations.
+    for fi in 0..asts.len() {
+        let arena = asts.index_get(fi)
+        for ni in 0..arena.nodes.len() {
+            let node = arena.nodes.index_get(ni)
+            if node.kind != AST_FN_DECL { continue }
+            let list_id = arena.extra_at(node.data1)
+            if list_id == AST_NONE { continue }
+            let list = arena.node(list_id)
+            for i in 0..hir_i64(list.data1) {
+                let ann = arena.node(arena.extra_at(list.data0 + hir_u32(i)))
+                if ann.kind != AST_ANNOTATION { continue }
+                let kind = arena.str_at(ann.data0)
+                if kind != "spec" && kind != "proof" { continue }
+                if arena.extra_at(node.data1 + 5) == AST_NONE {
+                    hir.diags.error("E0988", ann.span, "@" + kind + " requires a Kova function body")
+                    continue
+                }
+                for pb in ctx.pending_bodies {
+                    if pb.file_idx == fi && pb.ast_fn_node == hir_u32(ni) {
+                        register_logical_role(hir, pb.fn_def_id, ann, kind)
+                    }
                 }
             }
-            let _ = hir.attributes.insert(key, kind)
-            f.effect_flags = f.effect_flags | HIR_EFF_GHOST | HIR_EFF_NO_ALLOC | HIR_EFF_NO_SUSPEND | HIR_EFF_NO_IO
-            if kind == "spec" { f.effect_flags = f.effect_flags | HIR_EFF_PURE }
-            let mut funcs = hir.funcs
-            funcs.index_set(hir_i64(f.def_id), f)
         }
     }
+}
+
+fn register_logical_role(hir: TypedHir, fid: DefId, ann: AstNode, kind: String) -> void {
+    let mut f = hir.funcs.index_get(hir_i64(fid))
+    let key = "$logical$" + hir_fmt_u32(f.def_id)
+    if hir.attributes.contains(key) || ann.flags != 0 || f.is_extern || f.is_const_fn || f.is_comptime {
+        hir.diags.error("E0988", ann.span, "invalid or conflicting proof/spec declaration")
+        return
+    }
+    if (kind == "spec") == (f.ret_type == HIR_TID_VOID) {
+        hir.diags.error("E0988", ann.span, "spec functions return a value and proof functions return void")
+    }
+    for pi in 0..hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        if pm.is_mut || pm.is_move || hir.pool.type_row(pm.type_id).kind == HIR_TY_SLICE_MUT {
+            hir.diags.error("E0988", ann.span, "proof/spec parameters must be read-only")
+        }
+    }
+    let _ = hir.attributes.insert(key, kind)
+    f.effect_flags = f.effect_flags | HIR_EFF_GHOST | HIR_EFF_NO_ALLOC | HIR_EFF_NO_SUSPEND | HIR_EFF_NO_IO
+    if kind == "spec" { f.effect_flags = f.effect_flags | HIR_EFF_PURE }
+    let mut funcs = hir.funcs
+    funcs.index_set(hir_i64(f.def_id), f)
 }
 
 fn check_logical_body(hir: TypedHir, f: HirFunc, kind: String, es: i64, ss: i64) -> void {
