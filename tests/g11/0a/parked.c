@@ -14,7 +14,7 @@ extern void* kova_sl_sched_raw_ptr(uintptr_t handle);
 // Local schedulers have no background worker. Inspect only between steps.
 static void check(void* scheduler, int64_t expected) {
     keel_sl_sched_layout_t* s = kova_sl_sched_raw_ptr((uintptr_t)scheduler);
-    if (!s) s = scheduler;
+    assert(s != NULL);
     int64_t snapshot[7];
     kova_sl_pressure_snapshot(scheduler, snapshot);
     assert(snapshot[3] == expected);
@@ -32,6 +32,7 @@ static void check(void* scheduler, int64_t expected) {
 typedef struct {
     keel_sl_resume_fn_t resume;
     keel_sl_destroy_fn_t destroy;
+    keel_sl_sched_t* handle;
     keel_sl_task_layout_t* task;
     uint32_t gen;
     int mode;
@@ -50,10 +51,11 @@ static void resume(void* arg) {
 static void destroy(void* arg) {
     Probe* p = arg;
     assert(!p->destroyed && !p->task->run.wait_linked);
-    check((void*)p->task->sched, 0);
+    /* Pass the ORIGINAL external handle after registry closure. */
+    check(p->handle, 0);
     if (p->mode == 5) {
         kova_sl_park_link_task(p->task);
-        check((void*)p->task->sched, 1);
+        check(p->handle, 1);
     }
     p->destroyed = true;
 }
@@ -62,7 +64,7 @@ static void* entry(void* arg) { return arg; }
 int main(void) {
     for (int mode = 0; mode <= 5; ++mode) {
         keel_sl_sched_t* s = keel_sl_sched_create_local(2);
-        Probe p = {resume, destroy, NULL, 0, mode, false};
+        Probe p = {resume, destroy, s, NULL, 0, mode, false};
         assert(s && !keel_sl_sched_spawn(s, entry, &p));
         assert(kova_sl_local_step(s) == 1);
         check(s, mode != 0);

@@ -23,6 +23,7 @@ extern void keel_offload_pool_destroy(void* pool);
 extern void* kova_sl_sched_raw_ptr(uintptr_t handle);
 extern void* kova_sl_sched_reg_acquire(uintptr_t handle, void** out_sched);
 extern void kova_sl_sched_reg_release(void* slot);
+extern void kova_sl_sched_reg_test_set_slot_gen(uintptr_t handle, uint64_t gen);
 
 enum {
     WORKERS = 8,
@@ -791,6 +792,44 @@ static void test_f3_handle_aba_and_aligned_blocks(int64_t baseline_active) {
     CHECK(keel_sl_global_stats().active == baseline_active);
 }
 
+static void test_f3_gen_exhaustion_retires_slot(int64_t baseline_active) {
+    enum { GEN_MASK = 0x7FFFFFFFULL };
+    atomic_init(&aba_b_ran, 0);
+    keel_sl_sched_t* handle_a = keel_sl_sched_create(2, 0);
+    CHECK(handle_a != NULL);
+    uintptr_t idx_a = (uintptr_t)handle_a & 0xFFFFu;
+    keel_sl_sched_t* exhausted = (keel_sl_sched_t*)(((uintptr_t)GEN_MASK << 16) | idx_a);
+    kova_sl_sched_reg_test_set_slot_gen((uintptr_t)handle_a, GEN_MASK);
+    CHECK(kova_sl_sched_raw_ptr((uintptr_t)exhausted) != NULL);
+    CHECK(kova_sl_sched_raw_ptr((uintptr_t)handle_a) == NULL);
+
+    /* Destroying at MAX_GEN must permanently retire the slot instead of wrapping. */
+    keel_sl_sched_destroy(exhausted);
+    void* tmp = NULL;
+    CHECK(kova_sl_sched_reg_acquire((uintptr_t)exhausted, &tmp) == NULL);
+    CHECK(kova_sl_sched_raw_ptr((uintptr_t)exhausted) == NULL);
+
+    keel_sl_sched_t* handle_b = keel_sl_sched_create(2, 0);
+    CHECK(handle_b != NULL);
+    CHECK(((uintptr_t)handle_b & 0xFFFFu) != idx_a);
+    CHECK(handle_b != handle_a && handle_b != exhausted);
+
+    /* Both stale handles must stay dead and never touch B. */
+    CHECK(keel_sl_sched_spawn(handle_a, aba_b_entry, NULL) == KEEL_SPAWN_SHUTTING_DOWN);
+    CHECK(keel_sl_sched_spawn(exhausted, aba_b_entry, NULL) == KEEL_SPAWN_SHUTTING_DOWN);
+    CHECK(keel_sl_sched_wait_idle(handle_a, 0) == 0);
+    CHECK(keel_sl_sched_wait_idle(exhausted, 0) == 0);
+    keel_sl_sched_destroy(handle_a);
+    keel_sl_sched_destroy(exhausted);
+    CHECK(atomic_load_explicit(&aba_b_ran, memory_order_acquire) == 0);
+
+    CHECK(keel_sl_sched_spawn(handle_b, aba_b_entry, NULL) == KEEL_SPAWN_OK);
+    CHECK(keel_sl_sched_wait_idle(handle_b, 0) == 1);
+    CHECK(atomic_load_explicit(&aba_b_ran, memory_order_acquire) == 1);
+    keel_sl_sched_destroy(handle_b);
+    CHECK(keel_sl_global_stats().active == baseline_active);
+}
+
 int main(void) {
     int64_t baseline_active = keel_sl_global_stats().active;
     test_f6_gen_zero_and_stale_rejected(baseline_active);
@@ -801,6 +840,7 @@ int main(void) {
     run_normal_stress(baseline_active);
     shutdown_spawn_race(baseline_active);
     shutdown_park_race(baseline_active);
+    test_f3_gen_exhaustion_retires_slot(baseline_active);
 
     CHECK(atomic_load_explicit(&duplicate_dispatches, memory_order_relaxed) == 0);
     CHECK(atomic_load_explicit(&unexpected_polls, memory_order_relaxed) == 0);

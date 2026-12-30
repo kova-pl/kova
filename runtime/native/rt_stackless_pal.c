@@ -28,6 +28,7 @@ typedef struct {
     keel_os_mutex_t gate;
     kova_sched_park_t park;
     keel_deadline_queue_t timers;
+    _Atomic uintptr_t handle;
 } sl_sched_platform_t;
 
 typedef struct {
@@ -394,6 +395,21 @@ static sl_sched_reg_slot_t* sl_reg_lookup_handle(uintptr_t handle, uint64_t* out
     return &block->slots[idx % SL_SCHED_REG_BLOCK_CAP];
 }
 
+#ifndef KOVA_SL_SCHED_REG_MAX_GEN
+#define KOVA_SL_SCHED_REG_MAX_GEN SL_REG_GEN_MASK
+#endif
+
+static sl_sched_platform_t* sl_sched_platform_from_view(void* view) {
+    const size_t offset = (KOVA_S_SCHED_BYTES + _Alignof(sl_sched_platform_t) - 1) &
+                          ~(size_t)(_Alignof(sl_sched_platform_t) - 1);
+    return (sl_sched_platform_t*)((char*)view + offset);
+}
+
+uintptr_t kova_sl_sched_handle(void* view) {
+    if (!view) return 0u;
+    return atomic_load_explicit(&sl_sched_platform_from_view(view)->handle, memory_order_acquire);
+}
+
 uintptr_t kova_sl_sched_reg_publish(void* sched) {
     if (!sched) return 0u;
     sl_reg_lock();
@@ -413,10 +429,15 @@ uintptr_t kova_sl_sched_reg_publish(void* sched) {
         }
         sl_sched_reg_slot_t* slot = &block->slots[slot_idx];
         uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+        uint64_t cur_gen = cur >> SL_REG_GEN_SHIFT;
         if (atomic_load_explicit(&slot->sched, memory_order_relaxed) == NULL &&
-            (cur & (SL_REG_OPEN_BIT | SL_REG_REF_MASK)) == 0ULL) {
-            uint64_t next_gen = ((cur >> SL_REG_GEN_SHIFT) + 1ULL) & SL_REG_GEN_MASK;
-            if (next_gen == 0ULL) next_gen = 1ULL;
+            (cur & (SL_REG_OPEN_BIT | SL_REG_REF_MASK)) == 0ULL &&
+            cur_gen < KOVA_SL_SCHED_REG_MAX_GEN) {
+            uint64_t next_gen = cur_gen + 1ULL;
+            uintptr_t handle = (uintptr_t)((next_gen << SL_HANDLE_GEN_SHIFT) |
+                                           (uint64_t)(idx + 1u));
+            atomic_store_explicit(&sl_sched_platform_from_view(sched)->handle, handle,
+                                  memory_order_release);
             atomic_store_explicit(&slot->sched, sched, memory_order_release);
             atomic_store_explicit(&slot->state,
                                   (next_gen << SL_REG_GEN_SHIFT) | SL_REG_OPEN_BIT,
@@ -425,11 +446,32 @@ uintptr_t kova_sl_sched_reg_publish(void* sched) {
                 atomic_store_explicit(&g_sl_sched_reg_count, idx + 1u, memory_order_release);
             }
             sl_reg_unlock();
-            return (uintptr_t)((next_gen << SL_HANDLE_GEN_SHIFT) | (uint64_t)(idx + 1u));
+            return handle;
         }
     }
     sl_reg_unlock();
     return 0u;
+}
+
+void kova_sl_sched_reg_test_set_slot_gen(uintptr_t handle, uint64_t gen) {
+    uint64_t cur_gen = 0;
+    sl_sched_reg_slot_t* slot = sl_reg_lookup_handle(handle, &cur_gen);
+    if (!slot || gen == 0ULL || gen > KOVA_SL_SCHED_REG_MAX_GEN) return;
+    sl_reg_lock();
+    uint64_t cur = atomic_load_explicit(&slot->state, memory_order_relaxed);
+    if ((cur >> SL_REG_GEN_SHIFT) == cur_gen) {
+        uint64_t keep = cur & (SL_REG_OPEN_BIT | SL_REG_REF_MASK);
+        void* sched = atomic_load_explicit(&slot->sched, memory_order_relaxed);
+        if (sched) {
+            uintptr_t new_handle = (uintptr_t)((gen << SL_HANDLE_GEN_SHIFT) |
+                                               ((uint64_t)handle & SL_HANDLE_IDX_MASK));
+            atomic_store_explicit(&sl_sched_platform_from_view(sched)->handle, new_handle,
+                                  memory_order_release);
+        }
+        atomic_store_explicit(&slot->state, (gen << SL_REG_GEN_SHIFT) | keep,
+                              memory_order_release);
+    }
+    sl_reg_unlock();
 }
 
 void* kova_sl_sched_reg_acquire(uintptr_t handle, void** out_sched) {
@@ -505,6 +547,7 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     }
     atomic_init(&platform->park.epoch, 0);
     atomic_init(&platform->park.sleepers, 0);
+    atomic_init(&platform->handle, 0u);
     *view = (sl_sched_view_t){&platform->gate, &platform->park, &platform->timers, NULL};
     return view;
 }
