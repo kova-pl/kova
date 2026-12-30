@@ -140,10 +140,42 @@ def specialize_tpc_scope(source, case):
             "    let parents_address = unsafe { builtin.addr(builtin.stack_addr(parents)) }\n"
             "    let Some(mut lim) = ShardGroup.local_scope_with(2, Deadline.none()) else { assert(false); return }\n",
         )
+        change(
+            "    let gate = Channel[i64].new(1)\n"
+            "    defer gate.destroy()\n",
+            "    let gate = Channel[i64].new(1)\n"
+            "    defer gate.destroy()\n"
+            "    let parent_done = ByteBoundedChannel[i64].create(1)\n"
+            "    defer parent_done.destroy()\n"
+            "    let child_done = ByteBoundedChannel[i64].create(1)\n"
+            "    defer child_done.destroy()\n",
+        )
         change("    let parents = TaskScope.new(host, Deadline.none())\n"
                "    let stop = parents.handle()\n", "")
         change("(*ptr.from_addr[*const LimitMgr](address)).try_spawn_permit[i64]()",
                "(*ptr.from_addr[*const ShardScope](address)).try_spawn_permit[i64]()")
+        change(
+            "                assert(!early)\n"
+            "                assert_eq(gate.recv() catch { -1 }, 1)\n"
+            "                assert_eq(leases(address), 2)\n"
+            "            })\n",
+            "                assert(!early)\n"
+            "                assert_eq(gate.recv() catch { -1 }, 1)\n"
+            "                assert_eq(leases(address), 2)\n"
+            "                assert(child_done.try_send(ByteSize.b(1), 1).is_ok())\n"
+            "            })\n",
+        )
+        change(
+            "            if !early { stop.cancel() }\n"
+            "            assert(is_canceled())\n"
+            "            assert_eq(leases(address), if early { 1 } else { 2 })\n"
+            "        }).is_ok())\n",
+            "            if !early { stop.cancel() }\n"
+            "            assert(is_canceled())\n"
+            "            assert_eq(leases(address), if early { 1 } else { 2 })\n"
+            "            assert(parent_done.try_send(ByteSize.b(1), 1).is_ok())\n"
+            "        }).is_ok())\n",
+        )
         change("if early { stop.cancel() }",
                "if early { unsafe { (*ptr.from_addr[*const ShardScope](parents_address)).cancel() } }")
         change("if !early { stop.cancel() }",
@@ -153,7 +185,8 @@ def specialize_tpc_scope(source, case):
             "        assert_eq(host.completed(), 1)\n",
             "        let _ = parents.join()\n"
             "        assert_eq(parents.active(), 0)\n"
-            "        assert_eq(parents.admitted(), 1)\n"
+            "        let parent_completed = parent_done.try_recv() catch { 0 }\n"
+            "        assert_eq(parent_completed, 1)\n"
             "        parents.destroy()\n",
         )
         change("let _ = mgr.pump(1)", "unsafe { keel_coro_yield() }")
@@ -168,11 +201,13 @@ def specialize_tpc_scope(source, case):
             "}\n",
             "    assert(lim.join().is_ok())\n"
             "    assert_eq(lim.active(), 0)\n"
-            "    assert_eq(lim.admitted(), if early { 0 } else { 1 })\n"
+            "    let child_completed = child_done.try_recv() catch { 0 }\n"
+            "    assert_eq(child_completed, if early { 0 } else { 1 })\n"
+            "    assert_eq(lim.admitted(), child_completed)\n"
             "    assert_eq(lim.rejected(), 0)\n"
             "    let order = if early { \"pre\" } else { \"post\" }\n"
             "    println(order + \" parent_cancel=1 drop_leases=2 remaining=1 admitted=\" + fmt_i64(lim.admitted())\n"
-            "        + \" completed=\" + fmt_i64(lim.admitted()) + \" active=\" + fmt_i64(lim.active()))\n"
+            "        + \" completed=\" + fmt_i64(child_completed) + \" active=\" + fmt_i64(lim.active()))\n"
             "    lim.destroy()\n"
             "}\n",
         )
@@ -197,30 +232,35 @@ def specialize_tpc_scope(source, case):
         change("import std.task.{TaskMgr, TaskScope, is_canceled}",
                "import std.task.{ShardGroup, ShardConfig, ShardScope, is_canceled}")
         main_at = source.index("fn main() {")
-        source = source[:main_at] + """fn scenario(scope_ready: Channel[usize], started: ByteBoundedChannel[i64],
-            ready: ByteBoundedChannel[i64], release: Channel[i64],
-            events: ByteBoundedChannel[i64]) {
-    let Some(mut children) = ShardGroup.local_scope_with(1, Deadline.none()) else { assert(false); return }
-    let Some(mut jobs) = ShardGroup.local_scope_with(2, Deadline.none()) else { assert(false); return }
-    let children_address = unsafe { builtin.addr(builtin.stack_addr(children)) }
-    let jobs_address = unsafe { builtin.addr(builtin.stack_addr(jobs)) }
-    assert(scope_ready.send(children_address).is_ok())
-    assert(scope_ready.send(jobs_address).is_ok())
+        source = source[:main_at] + """fn scenario(scope_ready: Channel[usize], saturated: Channel[i64],
+            started: ByteBoundedChannel[i64], ready: ByteBoundedChannel[i64],
+            release: Channel[i64], events: ByteBoundedChannel[i64]) {
+    let Some(mut scope) = ShardGroup.local_scope_with(3, Deadline.none()) else { assert(false); return }
+    assert_eq(scope.capacity(), 3)
+    let scope_address = unsafe { builtin.addr(builtin.stack_addr(scope)) }
+    assert(scope_ready.send(scope_address).is_ok())
     let tree = Cascade { leaf: Leaf { started: started, events: events } }
-    // Saturate the shard-local manager and both remaining admission slots.
-    // Neither normal job can finish until the observer opens the gate.
-    assert(children.spawn(move || {
-        defer tree.drop()
-        assert(ready.try_send(ByteSize.b(1), 1).is_ok())
-        while !is_canceled() {}
+    // One shared three-slot scope saturates on the cascade branch plus both held jobs;
+    // a nested child scope permits canceling only the cascade branch.
+    assert(scope.spawn(move || {
+        let Some(mut children) = ShardGroup.local_scope_with(1, Deadline.none()) else { assert(false); return }
+        let children_address = unsafe { builtin.addr(builtin.stack_addr(children)) }
+        assert(scope_ready.send(children_address).is_ok())
+        assert(children.spawn(move || {
+            defer tree.drop()
+            assert(ready.try_send(ByteSize.b(1), 1).is_ok())
+            while !is_canceled() {}
+        }).is_ok())
+        let _ = children.join()
+        children.destroy()
     }).is_ok())
-    while children.active() != 0 {
+    assert_eq(saturated.recv() catch { -1 }, 1)
+    for i in 0..1000000 {
+        if scope.active() <= 2 { break }
         unsafe { keel_coro_yield() }
     }
-    let _ = children.join()
-    assert_eq(children.active(), 0)
-    assert_eq(jobs.active(), 2)
-    assert_eq(jobs.rejected(), 1)
+    let held = scope.active()
+    assert_eq(held, 2)
     let parent = events.try_recv() catch { -1 }
     let leaf = events.try_recv() catch { -1 }
     assert_eq(parent, 1)
@@ -228,17 +268,16 @@ def specialize_tpc_scope(source, case):
     assert(events.try_recv().is_err())
     assert(release.send(1).is_ok())
     assert(release.send(1).is_ok())
-    assert(jobs.join().is_ok())
-    assert_eq(children.active(), 0)
-    assert_eq(jobs.active(), 0)
-    assert_eq(children.admitted(), 1)
-    assert_eq(jobs.admitted(), 2)
+    assert(scope.join().is_ok())
+    assert_eq(scope.active(), 0)
+    assert_eq(scope.admitted(), 3)
+    assert_eq(scope.rejected(), 1)
     assert(started.try_recv().is_ok())
     assert(started.try_recv().is_ok())
-    println("saturated=3 rejected=1 drops=" + fmt_i64(parent) + ","
-        + fmt_i64(leaf) + " held=2 active=" + fmt_i64(children.active() + jobs.active()))
-    children.destroy()
-    jobs.destroy()
+    println("saturated=" + fmt_i64(scope.admitted()) + " rejected=" + fmt_i64(scope.rejected())
+        + " drops=" + fmt_i64(parent) + "," + fmt_i64(leaf)
+        + " held=" + fmt_i64(held) + " active=" + fmt_i64(scope.active()))
+    scope.destroy()
 }
 
 fn main() {
@@ -253,27 +292,33 @@ fn main() {
     defer release.destroy()
     let events = ByteBoundedChannel[i64].create(4)
     defer events.destroy()
-    let scope_ready = Channel[usize].new(1)
+    let saturated = Channel[i64].new(1)
+    defer saturated.destroy()
+    let scope_ready = Channel[usize].new(2)
     defer scope_ready.destroy()
     assert(group.submit_to(0, move || {
-        scenario(scope_ready, started, ready, release, events)
+        scenario(scope_ready, saturated, started, ready, release, events)
     }).is_ok())
+    let scope_address = scope_ready.recv() catch { 0 }
     let children_address = scope_ready.recv() catch { 0 }
-    let jobs_address = scope_ready.recv() catch { 0 }
-    assert(children_address != 0 && jobs_address != 0)
+    assert(scope_address != 0 && children_address != 0)
     while ready.try_recv().is_err() {}
+    let scope = unsafe { ptr.from_addr[*const ShardScope](scope_address) }
     let children = unsafe { ptr.from_addr[*const ShardScope](children_address) }
-    let jobs = unsafe { ptr.from_addr[*const ShardScope](jobs_address) }
+    assert_eq(unsafe { (*scope).capacity() }, 3)
     for i in 0..2 {
-        assert(unsafe { (*jobs).spawn(move || {
+        assert(unsafe { (*scope).spawn(move || {
             assert(started.try_send(ByteSize.b(1), 1).is_ok())
             assert_eq(release.recv() catch { -1 }, 1)
         }) }.is_ok())
     }
-    assert_eq(unsafe { (*children).active() + (*jobs).active() }, 3)
-    assert(unsafe { (*jobs).spawn(|| {}) }.is_err())
-    assert_eq(unsafe { (*jobs).rejected() }, 1)
+    assert_eq(unsafe { (*scope).active() }, 3)
+    assert(unsafe { (*scope).spawn(|| {}) }.is_err())
+    assert_eq(unsafe { (*scope).rejected() }, 1)
+    assert_eq(unsafe { (*children).active() }, 1)
+    assert_eq(unsafe { (*children).rejected() }, 0)
     unsafe { (*children).cancel() }
+    assert(saturated.send(1).is_ok())
     group.shutdown()
     assert(group.join())
 }
