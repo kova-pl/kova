@@ -226,6 +226,7 @@ static int poll_error(int error) {
 #if defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#define KOVA_POLL_READY_CAP 64
 int32_t kova_pal_poll_kind(void) { return 1; }
 
 static bool eventfd_signal(int fd) {
@@ -273,8 +274,8 @@ int32_t kova_pal_poll_ctl(const intptr_t handles[3], intptr_t fd, uintptr_t gene
 int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change* changes,
                           int32_t count, kova_pal_poll_event* events, uint64_t ns) {
     (void)changes; (void)count;
-    struct epoll_event ready[64];
-    int rc = keel_pal_epoll_wait_tiered((int)handles[0], ready, 64, ns);
+    struct epoll_event ready[KOVA_POLL_READY_CAP];
+    int rc = keel_pal_epoll_wait_tiered((int)handles[0], ready, KOVA_POLL_READY_CAP, ns);
     if (rc < 0) return errno == EINTR ? -2 : -1;
     for (int i = 0; i < rc; ++i) {
         uint32_t flags = ready[i].events;
@@ -288,6 +289,7 @@ int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change
 }
 #else
 #include <sys/event.h>
+#define KOVA_POLL_READY_CAP 64
 int32_t kova_pal_poll_kind(void) { return 2; }
 
 enum {
@@ -362,13 +364,14 @@ int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change
     if (count < 0 || count > KOVA_KQUEUE_MAX_CHANGE_BATCH || (count > 0 && !changes)) {
         return -1;
     }
-    struct kevent pending[KOVA_KQUEUE_PENDING_CAP], ready[256];
+    struct kevent pending[KOVA_KQUEUE_PENDING_CAP], ready[KOVA_POLL_READY_CAP];
     int n = 0, rc;
     for (int32_t i = 0; i < count; ++i) n += kqueue_filters(pending + n, changes + i, false);
     uint64_t interval = ns > UINT64_C(86400000000000) ? UINT64_C(86400000000000) : ns;
     struct timespec timeout = {(time_t)(interval / 1000000000), (long)(interval % 1000000000)};
     do {
-        rc = kevent((int)handles[0], n ? pending : NULL, n, ready, 256, ns == UINT64_MAX ? NULL : &timeout);
+        rc = kevent((int)handles[0], n ? pending : NULL, n, ready, KOVA_POLL_READY_CAP,
+                    ns == UINT64_MAX ? NULL : &timeout);
     } while (n && rc < 0 && errno == EINTR);
     if (rc < 0) return errno == EINTR ? -2 : -1;
     for (int i = 0; i < rc; ++i) {

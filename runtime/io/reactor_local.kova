@@ -3,10 +3,71 @@
 package rt.io.reactor_local
 
 import rt.io.reactor_native.{shard_at, kova_core_os_thread_id, finish_driver}
-import rt.io.poll.{poll_storage, poll_batch}
-import rt.io.watch.{ReactorWait, nil, at, put, SHARD_DRIVING, SHARD_STOPPING,
-    wake_waiters, kova_pal_poll_signal}
+import rt.io.poll.{PollStorage, poll_storage, poll_batch, poll_ready, poll_event,
+    POLL_EVENT_BATCH, POLL_INTERRUPTED}
+import rt.io.watch.{ReactorWait, Shard, nil, at, put, SHARD_DRIVING, SHARD_STOPPING,
+    SHARD_CANCELED, INFINITE, WSAPOLL, IO_OK, dispatch_ready, expire,
+    keel_monotonic_now_ns, wake_waiters, kova_pal_poll_signal}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
+
+fn dispatch_local_ready(shard: *mut Shard, ready: i32, storage: *mut PollStorage,
+                        batch: *mut *mut ReactorWait) {
+    unsafe {
+        if ready <= 0 { return }
+        let count = ready as usize
+        if count == 1 {
+            let event = *poll_event(storage, 0)
+            if event.generation != 0 {
+                dispatch_ready(shard, event.generation, event.events, event.status, batch)
+            }
+            return
+        }
+        let limit = if count < POLL_EVENT_BATCH { count } else { POLL_EVENT_BATCH }
+        let mut i: usize = 0
+        while i < limit {
+            let event = poll_event(storage, i)
+            let generation = (*event).generation
+            if generation != 0 {
+                let mut events = (*event).events
+                let mut status = (*event).status
+                let mut j: usize = i + 1
+                while j < limit {
+                    let later = poll_event(storage, j)
+                    if (*later).generation == generation {
+                        events = events | (*later).events
+                        if (*later).status != IO_OK { status = (*later).status }
+                        (*later).generation = 0
+                    }
+                    j += 1
+                }
+                dispatch_ready(shard, generation, events, status, batch)
+            }
+            i += 1
+        }
+    }
+}
+
+// kqueue/epoll polls one bounded batch and appends unique ready waiters
+// directly to the shard-local ready chain. A watch that reports read and
+// write readiness in the same batch is delivered once with the merged mask.
+fn local_batch(shard: *mut Shard, limit_ns: u64, batch: *mut *mut ReactorWait,
+               storage: *mut PollStorage) -> bool {
+    unsafe {
+        *batch = (*shard).canceled
+        put[*mut ReactorWait](builtin.addr(shard) + SHARD_CANCELED, nil[ReactorWait]())
+        let now = keel_monotonic_now_ns()
+        expire(shard, now, batch)
+        let first = (*shard).timers
+        let delay = if builtin.addr(first) != 0 { (*first).deadline - now } else { INFINITE }
+        let interval: u64 = if builtin.addr(*batch) != 0 { 0 } else if delay < limit_ns { delay } else { limit_ns }
+        let ready = poll_ready(shard, interval, storage)
+        if ready == POLL_INTERRUPTED { return true }
+        if ready < 0 { return false }
+        expire(shard, keel_monotonic_now_ns(), batch)
+        dispatch_local_ready(shard, ready, storage, batch)
+        return true
+    }
+}
 
 @export("kova_reactor_local_signal")
 fn local_signal(reactor: usize) -> bool {
@@ -29,7 +90,11 @@ fn local_turn(reactor: usize, limit_ns: u64) -> bool {
         let gate = (*shard).gate
         let batch = builtin.stack_addr(wakes)
         keel_os_mutex_lock(gate)
-        let ok = poll_batch(shard, limit_ns, batch, builtin.stack_addr(storage))
+        let ok = if (*shard).kind == WSAPOLL {
+            poll_batch(shard, limit_ns, batch, builtin.stack_addr(storage))
+        } else {
+            local_batch(shard, limit_ns, batch, builtin.stack_addr(storage))
+        }
         if !ok { put[bool](builtin.addr(shard) + SHARD_STOPPING, true) }
         keel_os_mutex_unlock(gate)
         wake_waiters(*batch)
