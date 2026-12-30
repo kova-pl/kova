@@ -130,6 +130,38 @@ static void final_cleanup(void) {
     CHECK(m.view.cpu_ns >= m.view.cleanup_ns);
 }
 
+static void* inner_work(void* raw) {
+    KovaExecutionMeter* outer = raw;
+    CHECK(outer->phase == KOVA_PAUSED);
+    for (volatile int i = 0; i < 5000000; ++i) {}
+    return NULL;
+}
+
+static void* outer_work(void* raw) {
+    CHECK(!kova_sl_meter_checkpoint(3, 0, KOVA_CAP_YIELD));
+    CHECK(kova_sl_local_step(raw) == 1);
+    KovaExecutionFactsViewV1 v;
+    CHECK(kova_execution_read(&v) && v.task_id == 82 && v.fuel == 7);
+    CHECK(v.capabilities == KOVA_CAP_YIELD);
+    return NULL;
+}
+
+static void nested(void) {
+    KovaExecutionMeter outer, inner;
+    kova_meter_init(&outer, 82, 10, 0);
+    kova_meter_init(&inner, 83, 10, 0);
+    keel_sl_sched_t* s = keel_sl_sched_create_local(1);
+    keel_sl_sched_t* child = keel_sl_sched_create_local(1);
+    CHECK(s && child);
+    CHECK(!kova_sl_spawn_metered(child, (uintptr_t)inner_work, &outer, NULL, false, &inner));
+    CHECK(!kova_sl_spawn_metered(s, (uintptr_t)outer_work, child, NULL, false, &outer));
+    CHECK(kova_sl_local_step(s) == 1);
+    keel_sl_sched_destroy(child);
+    keel_sl_sched_destroy(s);
+    CHECK(outer.phase == KOVA_FINISHED && inner.phase == KOVA_FINISHED);
+    CHECK(outer.view.cpu_ns < inner.view.cpu_ns);
+}
+
 static void cascade(void) {
     KovaExecutionMeter m;
     kova_meter_init(&m, 78, 1, 0);
@@ -184,6 +216,7 @@ int main(void) {
     handoff();
     suspended_cleanup();
     final_cleanup();
+    nested();
     cascade();
     for (int cancel = 0; cancel < 2; ++cancel) {
         KovaExecutionMeter m;

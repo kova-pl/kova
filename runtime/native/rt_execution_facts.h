@@ -15,7 +15,7 @@ enum {
 };
 
 typedef enum {
-    KOVA_FINISHED, KOVA_READY, KOVA_RUNNING, KOVA_PARKED, KOVA_CLEANUP, KOVA_DROP
+    KOVA_FINISHED, KOVA_READY, KOVA_RUNNING, KOVA_PARKED, KOVA_CLEANUP, KOVA_DROP, KOVA_PAUSED
 } KovaExecutionPhase;
 
 /* One exclusive owner, handed off with the task. CPU is inclusive of cleanup,

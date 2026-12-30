@@ -36,14 +36,14 @@ void kova_meter_transition(KovaExecutionMeter* m, KovaExecutionPhase next,
     KovaExecutionFactsViewV1* v = &m->view;
     if (m->phase == KOVA_READY) charge(m, KOVA_FACT_READY, &v->ready_ns, wall);
     else if (m->phase == KOVA_PARKED) charge(m, KOVA_FACT_PARKED, &v->parked_ns, wall);
-    else if (m->phase != KOVA_FINISHED) {
+    else if (m->phase != KOVA_FINISHED && m->phase != KOVA_PAUSED) {
         charge(m, KOVA_FACT_CPU, &v->cpu_ns, cpu);
         if (m->phase == KOVA_CLEANUP || m->phase == KOVA_DROP)
             charge(m, KOVA_FACT_CLEANUP, &v->cleanup_ns, cpu);
         if (m->phase == KOVA_DROP) charge(m, KOVA_FACT_DROP, &v->cascade_drop_ns, cpu);
     }
     if (next == KOVA_RUNNING && waiting(m->phase)) v->fuel = m->quantum;
-    if (next != KOVA_READY && next != KOVA_PARKED) v->capabilities = 0;
+    if (!waiting(next) && next != KOVA_PAUSED && m->phase != KOVA_PAUSED) v->capabilities = 0;
     m->phase = next;
     m->start = waiting(next) ? wall : cpu;
 }
@@ -133,6 +133,18 @@ void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
         slot->meter = NULL;
         atomic_store_explicit(&slot->task, 0, memory_order_release);
     }
+}
+
+// The synchronous caller owns the saved phase on its stack. A nested
+// driver may itself nest, or run an entirely unmetered continuation.
+uint32_t kova_execution_pause(uintptr_t task) {
+    Slot* slot = lookup(task, false);
+    if (!slot) return 0;
+    KovaExecutionMeter* m = slot->meter;
+    KovaExecutionPhase saved = m->phase;
+    if (saved != KOVA_RUNNING && saved != KOVA_CLEANUP && saved != KOVA_DROP) return 0;
+    kova_meter_transition(m, KOVA_PAUSED, 0, sample(true));
+    return saved;
 }
 
 void kova_execution_free(struct sl_task_view* task) {
