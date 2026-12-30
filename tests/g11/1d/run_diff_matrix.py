@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Build standalone local fixtures and specialize only their executor bindings."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[3]
+KOVA = os.environ.get("KOVA", "/private/tmp/wt-kova-052/052-preview/build-052-preview/kova")
+ENV = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
+CORPUS = Path(__file__).parent / "corpus"
+EXPECTED = {
+    1: "parked=0,1,0 drops=2 active=0",
+    2: "refund=2 transferred=2 completed=2 active=0",
+    3: "target=1 outstanding=2 notices=2 settled=1 old=0 current=0",
+    4: "saturated=3 rejected=1 drops=1,2 active=0",
+    5: "logical=17 progress=1,2 ineligible=2 transfers=1",
+    6: "stale=rejected generation=8 revision=2 target=3",
+}
+
+
+def run(args, cwd=ROOT, expected=0):
+    with tempfile.TemporaryFile(mode="w+") as log:
+        p = subprocess.run(args, cwd=cwd, env=ENV, stdout=log,
+                           stderr=subprocess.STDOUT, timeout=270)
+        log.seek(0)
+        output = log.read()
+    if p.returncode != expected:
+        raise AssertionError(f"{args}: exit {p.returncode}, expected {expected}\n" +
+                             "\n".join(output.splitlines()[-80:]))
+    return output
+
+
+def specialize(source, case, backend):
+    def change(old, new):
+        nonlocal source
+        if old not in source:
+            raise ValueError(f"missing {backend} binding for {old}")
+        source = source.replace(old, new)
+
+    if backend == "pool":
+        change("TaskMgr.local(", "TaskMgr.isolated(1, ")
+    elif backend == "TPC":
+        change("import std.task.{TaskMgr}", "import std.task.{ShardGroup, ShardConfig}")
+        change("let tasks = TaskMgr.local(2)\n    defer tasks.destroy()",
+               "let Some(tasks) = ShardGroup.start(ShardConfig { shards: 2, capacity: 8, "
+               "strict_affinity: false }) else { assert(false); return }")
+        change("tasks.spawn(", "tasks.submit_to(0, ")
+        change("assert(tasks.join(Deadline.none()))", "tasks.shutdown()\n    assert(tasks.join())")
+        if case == 5:
+            change("let destination = TaskMgr.local(2)\n    defer destination.destroy()", "")
+            change("let _ = tasks.pump(1)", "")
+            change("destination.spawn(", "tasks.submit_to(1, ")
+            change("assert(destination.join(Deadline.none()))", "")
+    if case == 5 and backend != "local":
+        change("assert_eq(remote, false)", "assert_eq(remote, true)")
+    return source
+
+
+def matrix():
+    rows = []
+    with tempfile.TemporaryDirectory(prefix="g11-diff-") as tmp:
+        for case, expected in EXPECTED.items():
+            path, = CORPUS.glob(f"f{case}_*.kova")
+            for backend in ("local", "pool", "TPC"):
+                for opt in ("-O0", "-O2"):
+                    row = dict(case=f"F{case}", backend=backend, opt=opt)
+                    rows.append(row)
+                    if backend == "TPC" and case in (1, 2, 4):
+                        row.update(status="skip", classification="unsupported",
+                                   reason="ShardGroup exposes no owned bounded TaskMgr for scope cancellation")
+                        continue
+                    stem = Path(tmp) / f"f{case}_{backend}_{opt[1:]}"
+                    src = stem.with_suffix(".kova")
+                    src.write_text(specialize(path.read_text(), case, backend))
+                    run([KOVA, "build", src, opt, "-o", stem])
+                    trace = run([stem], tmp).strip()
+                    if trace != expected:
+                        raise AssertionError(f"{row}: unexpected trace {trace!r}")
+                    row.update(status="pass", classification="measured", trace=trace)
+    return rows
+
+
+if __name__ == "__main__":
+    print(json.dumps(matrix(), indent=2))
