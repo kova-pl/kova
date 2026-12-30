@@ -16,7 +16,10 @@ DEMO = ROOT / 'tests/fixtures/custom_managers_demo.kova'
 # With-boundary checks run alongside operation authorization.
 # Require both passes at their own source locations.
 EXACT_DIAGNOSTICS = {
-    'unrelated': [('E0223', 5), ('E0224', 6), ('E0724', 6)],
+    'spoof': [('E0223', 11), ('E0223', 12), ('E0224', 12)],
+    'missing_unsafe': [('E0223', 5), ('E0223', 6), ('E0224', 6)],
+    'public_wrapper': [('E0223', 5), ('E0223', 6)],
+    'unrelated': [('E0223', 5), ('E0223', 6), ('E0224', 6), ('E0724', 6)],
     'early-reset': [('E0223', 8), ('E0712', 4)],
     'early-destroy': [('E0223', 8), ('E0712', 4)],
     'demo': [('E0202', 205), ('E0202', 226), ('E0713', 55),
