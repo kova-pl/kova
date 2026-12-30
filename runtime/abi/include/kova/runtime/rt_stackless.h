@@ -194,6 +194,8 @@ keel_coro_frame_hdr_t* keel_sl_yield_init(keel_task_ctx_t* ctx, void* out);
 keel_coro_frame_hdr_t* keel_sl_sleep_init(keel_task_ctx_t* ctx, int64_t ns, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* reactor, uint64_t ns,
                                                   void* cancel, int32_t* out);
+keel_coro_frame_hdr_t* keel_sl_signal_wait_current_init(keel_task_ctx_t* ctx, int64_t watcher,
+                                                        int64_t deadline_ns, int64_t* out);
 keel_coro_frame_hdr_t* keel_sl_reactor_wait_fd_init(keel_task_ctx_t* ctx, void* reactor, int64_t fd,
                                                     uint32_t events, void* cancel, uint64_t deadline_ns,
                                                     int32_t* out);

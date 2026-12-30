@@ -122,50 +122,59 @@ fn await_signal(reader: isize, deadline: u64, cancel: usize) -> i64 {
                 keel_trap("signal await trap")
             }
             let status = keel_reactor_wait_fd(reactor, reader, 1, cancel, deadline)
-            if status == 9 {
-                let cancel_deadline = kova_pal_cancel_deadline(cancel)
-                return if cancel_deadline != 0 && (deadline == 0 || cancel_deadline < deadline) { -4 } else { 0 }
-            }
-            if status != 0 { return if status == 4 { -4 } else { -1 } }
-            let result = kova_pal_signal_read(reader)
+            let result = signal_result(reader, deadline, cancel, status)
             if result != -3 { return result as i64 }
         }
     }
     return -1
 }
 
-pub fn wait_shutdown(handle: i64, deadline: u64, cancel: usize) -> i64 {
+// Both the native call and the stackless frame own a single reader from
+// admission until cleanup. Close cannot retire it while waiting is set.
+@export("kova_signal_wait_begin")
+fn begin_wait(handle: i64) -> i64 {
     unsafe {
         kova_pal_signal_lock()
+        defer { kova_pal_signal_unlock() }
         let state = kova_pal_signal_state()
         let watch = *at[Watch](state)
-        if !watch.active || watch.generation != handle {
-            kova_pal_signal_unlock()
-            return -5
-        }
-        if watch.waiting {
-            kova_pal_signal_unlock()
-            return -3
-        }
+        if !watch.active || watch.generation != handle { return -5 }
+        if watch.waiting { return -3 }
+        store[bool](state + waiting_offset(), true)
+        return watch.reader as i64
+    }
+}
+
+@export("kova_signal_wait_finish")
+fn finish_wait() -> bool {
+    unsafe {
+        kova_pal_signal_lock()
+        defer { kova_pal_signal_unlock() }
+        return finish_wait_locked(kova_pal_signal_state())
+    }
+}
+
+@export("kova_signal_wait_result")
+fn signal_result(reader: isize, deadline: u64, cancel: usize, status: i32) -> i64 {
+    if status == 9 {
+        let cancel_deadline = unsafe { kova_pal_cancel_deadline(cancel) }
+        return if cancel_deadline != 0 && (deadline == 0 || cancel_deadline < deadline) { -4 } else { 0 }
+    }
+    if status != 0 { return if status == 4 { -4 } else { -1 } }
+    return unsafe { kova_pal_signal_read(reader) } as i64
+}
+
+pub fn wait_shutdown(handle: i64, deadline: u64, cancel: usize) -> i64 {
+    let reader = begin_wait(handle)
+    if reader < 0 { return reader }
+    unsafe {
         let mut cleanup_node = CleanupNode { prev: 0, callback: 0, ctx: 0, kind: 0, armed: 0 }
         let node = builtin.addr(builtin.stack_addr(cleanup_node))
-        let cleanup: WaitCleanup = |state_addr: usize, _reason: i32| {
-            unsafe {
-                kova_pal_signal_lock()
-                let _ = finish_wait_locked(state_addr)
-                kova_pal_signal_unlock()
-            }
-        }
-        store[bool](state + waiting_offset(), true)
-        keel_cleanup_push(node, CLEANUP_DEFER, cleanup, state)
-        kova_pal_signal_unlock()
-
-        let result = await_signal(watch.reader, deadline, cancel)
-        kova_pal_signal_lock()
+        let cleanup: WaitCleanup = |_state: usize, _reason: i32| { let _ = finish_wait() }
+        keel_cleanup_push(node, CLEANUP_DEFER, cleanup, 0)
+        let result = await_signal(reader as isize, deadline, cancel)
         keel_cleanup_remove(node)
-        let active = finish_wait_locked(state)
-        kova_pal_signal_unlock()
-        if !active { return -5 }
+        if !finish_wait() { return -5 }
         return result
     }
 }
