@@ -163,10 +163,13 @@ def test_backend(root):
         path = root / ("folded%d.ll" % level)
         invoke("build", SOURCE, "--backend=llvm", "--opt=" + str(level), "--emit-llvm", "-o", path)
         ir = path.read_text()
-        match = re.search(r"^define [^\n]*@kova_fn_kov2144_copy_cost__folded\(ptr[^\n]*\{\n(.*?)^\}",
+        match = re.search(r"^(define [^\n]*@kova_fn_kov2144_copy_cost__folded\()([^\n]*)\{\n(.*?)^\}",
                           ir, re.M | re.S)
-        assert match, "expected pass-by-address parameter"
-        bodies.append(match.group(1))
+        assert match, "missing folded definition"
+        # The package ABI passes Wide directly, local calls may borrow it.
+        expected = "%struct.Wide " if "weak_odr" in match[1] else "ptr "
+        assert match[2].startswith(expected), match[0]
+        bodies.append(match[3])
     assert "alloca %struct.Wide" in bodies[0] and "store %struct.Wide" in bodies[0]
     assert not re.search(r"alloca|store |llvm\.mem(cpy|move)", bodies[1]), bodies[1]
 
