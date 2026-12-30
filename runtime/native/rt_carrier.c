@@ -435,6 +435,18 @@ void keel_task_envelope_release(keel_task_envelope_64b_t* envelope) {
 
 keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next) {
     keel_task_envelope_64b_t* previous = active_envelope;
+    /* Both normal polls and suspendable cancellation unbind the envelope
+     * before publishing a continuation. Match only the dispatched context,
+     * leaving worker TLS (and thus deque-bottom ownership) untouched. */
+    kova_spare_t* spare = kova_running_spare;
+    if (spare && previous && previous == spare->dispatch_envelope) {
+        keel_task_ctx_t* ctx = keel_sl_current_ctx();
+        if (ctx && previous == &ctx->envelope && ctx->pin_worker_tls && ctx->sched_task_view) {
+            keel_sl_task_layout_t* task = ctx->sched_task_view;
+            task->run.pin = (uintptr_t)spare->physical;
+            spare->pinned = true;
+        }
+    }
     active_envelope = next;
     return previous;
 }

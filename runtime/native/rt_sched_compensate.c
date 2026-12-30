@@ -130,7 +130,12 @@ void kova_sched_compensate(void* arg) {
         if (task) {
             quiet = 0;
             kova_sched_sysmon_progress(&physical, true);
+            if ((uintptr_t)task & SL_TAG) {
+                keel_sl_task_layout_t* sl = (void*)((uintptr_t)task & ~SL_TAG);
+                spare->dispatch_envelope = (void*)(uintptr_t)sl->envelope;
+            }
             kova_sched_dispatch_task(m->sched, NULL, task);
+            spare->dispatch_envelope = NULL;
             kova_sched_sysmon_progress(&physical, false);
             continue;
         }

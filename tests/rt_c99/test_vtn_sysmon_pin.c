@@ -5,6 +5,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d\n", __LINE__); abort(); } } while (0)
 
 int64_t kova_vthread_isolated_with_options(int64_t, int64_t, uintptr_t);
+keel_sl_sched_t* kova_sl_attach(keel_ws_sched_t*, size_t);
 
 typedef struct {
     void (*resume)(void*);
@@ -60,7 +61,7 @@ static void drop_frame(void* arg) {
 
 static void* entry(void* arg) { return arg; }
 
-int main(void) {
+static void test_yielding_pin(void) {
     keel_sched_options_t options = {.compensation_limit = 1, .flags = 1};
     int64_t manager = kova_vthread_isolated_with_options(1, 4, (uintptr_t)&options);
     CHECK(manager);
@@ -77,5 +78,69 @@ int main(void) {
     CHECK(keel_vthread_join(manager, (int64_t)until));
     keel_vthread_destroy(manager);
     CHECK(atomic_load(&served) && frame.polls >= 3);
+}
+
+static atomic_bool sleeping;
+static keel_os_thread_id_t cleanup_owner;
+
+static int32_t park_frame(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    (void)frame;
+    ctx->park_kind = KEEL_SL_PARK_TIMER;
+    ctx->park_deadline_ns = keel_monotonic_now_ns() + 60000000000ULL;
+    CHECK(!atomic_exchange(&sleeping, true));
+    return KEEL_POLL_PENDING;
+}
+
+static int32_t cancel_frame(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    keel_sl_task_layout_t* task = ctx->sched_task_view;
+    CHECK(frame->flags & KEEL_CORO_HDR_CANCELLING);
+    CHECK(kova_running_spare && !kova_sched_active_worker());
+    if (++frame->state == 1) {
+        CHECK(!task->run.pin);
+        cleanup_owner = keel_os_thread_id();
+        keel_sl_pin_current();
+        /* Recover the worker while cleanup sleeps past the quiet period. */
+        atomic_store(&release, true);
+        ctx->park_kind = KEEL_SL_PARK_TIMER;
+        ctx->park_deadline_ns = keel_monotonic_now_ns() + 3 * KOVA_STALL_NS;
+        return KEEL_POLL_PENDING;
+    }
+    CHECK(keel_os_thread_is_current(cleanup_owner));
+    CHECK(task->run.pin == (uintptr_t)kova_running_spare->physical);
+    if (frame->state == 2) {
+        keel_sl_pin_current();
+        return KEEL_POLL_PENDING;
+    }
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* init_frame(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    keel_coro_frame_link(ctx, arg, park_frame, cancel_frame, "cancel_pin",
+                         sizeof(keel_coro_frame_hdr_t), 0);
+    return arg;
+}
+
+static void test_cancel_pin(void) {
+    until = keel_monotonic_now_ns() + 3000000000;
+    atomic_store(&blocked, false);
+    atomic_store(&release, false);
+    keel_sched_options_t options = {.compensation_limit = 1, .flags = 1};
+    keel_ws_sched_t* pool = kova_ws_create_with_options(1, 4, &options);
+    CHECK(pool);
+    keel_sl_sched_t* sl = kova_sl_attach(pool, 4);
+    keel_coro_frame_hdr_t frame = {0};
+    CHECK(sl && !keel_sl_sched_spawn_frame(sl, init_frame, &frame, NULL));
+    while (!atomic_load(&sleeping)) CHECK(keel_monotonic_now_ns() < until);
+    CHECK(!keel_ws_sched_spawn(pool, block_owner, NULL));
+    while (!atomic_load(&blocked)) CHECK(keel_monotonic_now_ns() < until);
+    keel_sl_sched_destroy(sl);
+    keel_ws_sched_destroy(pool);
+    CHECK(frame.state == 3);
+}
+
+int main(void) {
+    test_yielding_pin();
+    test_cancel_pin();
     return 0;
 }

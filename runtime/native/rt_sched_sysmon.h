@@ -21,6 +21,7 @@ typedef struct {
     atomic_bool finished;
     kova_carrier_progress_t progress;
     ws_worker_t* physical;
+    keel_task_envelope_64b_t* dispatch_envelope;
     bool pinned;
 } kova_spare_t;
 
