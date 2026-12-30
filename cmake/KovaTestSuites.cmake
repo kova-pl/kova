@@ -819,6 +819,25 @@ function(kova_add_runtime_test module)
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
 
+# Each VT track owns its probes. Use the source stem as the build and CTest name.
+set(_kova_vt_probe_targets)
+set(_kova_vt_probes tests/rt_c99/test_vtn_abi.c)
+foreach(feature IN ITEMS mail idle tpc edf policy sysmon)
+    file(GLOB probes CONFIGURE_DEPENDS "tests/rt_c99/test_vtn_${feature}_*.c")
+    list(APPEND _kova_vt_probes ${probes})
+endforeach()
+foreach(probe IN LISTS _kova_vt_probes)
+    get_filename_component(target "${probe}" NAME_WE)
+    list(APPEND _kova_vt_probe_targets "${target}")
+    add_executable(${target} "${probe}")
+    set_target_properties(${target} PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+    target_include_directories(${target} PRIVATE runtime/native)
+    kova_link_test_runtime(${target})
+    keel_enable_warnings(${target})
+    add_test(NAME ${target} COMMAND ${target})
+    set_tests_properties(${target} PROPERTIES TIMEOUT 90)
+endforeach()
+
 kova_add_runtime_test(carrier_sched)
 if(NOT MSVC)
     target_compile_options(kova_rt_carrier_sched_tests PRIVATE -fexceptions)
@@ -1884,6 +1903,7 @@ endforeach()
 if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
     set(_kova_zerokir_active_ctests
         ${_kova_verify_tests}
+        ${_kova_vt_probe_targets}
         kova_kov2144_copy_cost_cli
         kova_kov2144_copy_cost_o0
         kova_kov2144_copy_cost_o2

@@ -1,3 +1,4 @@
+# verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-vt-step0 -j 2 --target test_vtn_abi kova_rt_carrier_sched_tests kova_rt_sched_pressure_tests kova_rt_sched_deque_tests kova_rt_sched_park_tests && build-vt-step0/test_vtn_abi && build-vt-step0/kova_rt_carrier_sched_tests && build-vt-step0/kova_rt_sched_pressure_tests && build-vt-step0/kova_rt_sched_deque_tests && build-vt-step0/kova_rt_sched_park_tests && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && git diff --check
 # Several test fixtures use the native SDK's C++ compiler.
 if(NOT CMAKE_CXX_COMPILER_LOADED)
     return()
@@ -884,6 +885,13 @@ kova_add_verify_suite(fv_sync_bmc "${Python3_EXECUTABLE}" -B -m unittest discove
 if(UNIX)
     kova_add_verify_suite(vt_runtime "${Python3_EXECUTABLE}" -B
         tests/verify/vt_runtime/run.py "${CMAKE_CURRENT_BINARY_DIR}")
+    foreach(suite IN ITEMS vtn_mail vtn_tpc vtn_policy)
+        file(GLOB runner CONFIGURE_DEPENDS "tests/verify/${suite}/run.py")
+        if(runner)
+            kova_add_verify_suite(${suite} "${Python3_EXECUTABLE}" -B
+                "${runner}" "${CMAKE_CURRENT_BINARY_DIR}")
+        endif()
+    endforeach()
 endif()
 foreach(_case IN ITEMS
     abi_regressions/callback abi_regressions/vec p0_win64_direct/test_abi

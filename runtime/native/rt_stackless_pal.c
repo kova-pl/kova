@@ -45,7 +45,7 @@ typedef struct {
     bool started;
 } sl_task_platform_t;
 
-typedef struct {
+typedef struct sl_task_view {
     keel_timer_node_t timer;
     sl_task_platform_t* platform;
     keel_async_slab_t* slab;
@@ -84,6 +84,13 @@ CHECK_OFFSET(sl_task_view_t, causal, T_CAUSAL);
 CHECK_OFFSET(sl_task_view_t, task_local, T_LOCAL_SLOT);
 CHECK_OFFSET(sl_task_view_t, wait, T_WAIT_OP);
 CHECK_OFFSET(sl_task_view_t, node, T_WAIT_NODE);
+CHECK_OFFSET(keel_sl_task_layout_t, deadline, T_DEADLINE);
+CHECK_OFFSET(keel_sl_task_layout_t, run.next_ready, T_NEXT_READY);
+CHECK_OFFSET(keel_sl_task_layout_t, sched_deadline_ns, T_SCHED_DEADLINE);
+CHECK_OFFSET(keel_sl_task_layout_t, sched_priority, T_SCHED_PRIORITY);
+CHECK_OFFSET(keel_sl_task_layout_t, sched_flags, T_SCHED_FLAGS);
+CHECK_OFFSET(keel_sl_task_layout_t, mail_next, T_MAIL_NEXT);
+CHECK_OFFSET(keel_sl_task_layout_t, bytes, T_BYTES);
 _Static_assert(sizeof(sl_manager_view_t) == KOVA_M_BYTES && _Alignof(sl_manager_view_t) == 8,
                "virtual thread manager");
 CHECK_OFFSET(sl_manager_view_t, cpu_gate, M_CPU_GATE);
@@ -313,12 +320,17 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
     return view;
 }
 
+#define TASK_PLATFORM_OFFSET(n) (((n) + KEEL_TASK_ENVELOPE_BYTES - 1) & ~(size_t)(KEEL_TASK_ENVELOPE_BYTES - 1))
+#define TASK_ALLOCATION(n) (TASK_PLATFORM_OFFSET(n) + sizeof(sl_task_platform_t))
+_Static_assert(TASK_ALLOCATION(KOVA_T_BYTES) == TASK_ALLOCATION(232), "preserve task allocation size");
+
 void* kova_sl_task_alloc(size_t bytes) {
-    const size_t offset = (bytes + KEEL_TASK_ENVELOPE_BYTES - 1) & ~(size_t)(KEEL_TASK_ENVELOPE_BYTES - 1);
-    const size_t allocation = offset + sizeof(sl_task_platform_t);
+    const size_t offset = TASK_PLATFORM_OFFSET(bytes);
+    const size_t allocation = TASK_ALLOCATION(bytes);
     sl_task_view_t* view = keel_task_aligned_alloc(allocation);
     if (!view) return NULL;
     memset(view, 0, allocation);
+    atomic_init(&((keel_sl_task_layout_t*)view)->mail_next, 0);
     sl_task_platform_t* platform = (void*)((char*)view + offset);
     keel_task_ctx_t* ctx = &platform->ctx;
     ctx->sched_task_view = view;
