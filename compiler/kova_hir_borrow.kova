@@ -6155,6 +6155,25 @@ fn local_callback_push(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i64, 
     return f.is_method && hir.pool.sym_text(f.name_sym) == "push" && call_receiver_is_mut_self(hir, call)
 }
 
+// A pushed callback keeps its borrowed bindings alive as well as any
+// backing stores referenced by descriptors in its environment.
+fn record_pushed_callback(hir: TypedHir, bs: BorrowState, holder: LocalId, arg: ExprId,
+                          owners: DomainVec[LocalId]) {
+    let ids = DomainVec[u32].with_capacity(4)
+    defer ids.destroy()
+    collect_closure_ids_for_expr_b(hir, bs, arg, ids, 0)
+    for cid in ids {
+        if hir_i64(cid) >= hir.closures.len() { continue }
+        add_callback_link(bs.own_states.callbacks, ClosureLink { holder: holder, cid: cid })
+        let ci = hir.closures.index_get(hir_i64(cid))
+        for i in 0..hir_i64(ci.capture_len) {
+            let cap = hir.captures.index_get(hir_i64(ci.capture_start) + i)
+            if !cap.by_move { push_unique_local_b(owners, cap.local_id) }
+            collect_capture_sources(hir, bs, cap, owners)
+        }
+    }
+}
+
 fn check_callback_transfer(hir: TypedHir, bs: BorrowState, call: HirExpr, idx: i64,
                            arg: ExprId, name: String, consume: bool) {
     if arg == HIR_NONE || hir.closures.len() == 0 { return }
@@ -9930,8 +9949,13 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
                                     if !any_new {
                                         collect_local_direct_owners(hir, bs, recv_root, prev_owners)
                                     }
-                                    record_escape_links(hir, bs, recv_root, arg_eid, true, e.span)
                                     collect_expr_loan_owners(hir, bs, arg_eid, false, true, new_owners)
+                                    if stores_callbacks && local_callback_push(hir, bs, e, bi_arg, ae.type_id) {
+                                        record_pushed_callback(hir, bs, recv_root, arg_eid, new_owners)
+                                        record_escape_owners(hir, bs, recv_root, arg_eid, true, e.span, new_owners)
+                                    } else {
+                                        record_escape_links(hir, bs, recv_root, arg_eid, true, e.span)
+                                    }
                                     any_new = true
                                 }
                             }
