@@ -1,0 +1,43 @@
+package main
+import std.task.{TaskMgr, TaskScope, LimitMgr, TaskManager, SpawnErr}
+import std.sync.{Channel}
+import std.time.{Deadline}
+
+fn refund(lim: LimitMgr) -> Result[void, SpawnErr] {
+    let permit = lim.try_spawn_permit[i64]()?
+    assert_eq(lim.active_count(), 1)
+    return Err(SpawnErr.Other)
+}
+
+fn replay(early: bool) {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let children = TaskScope.new(mgr, Deadline.none())
+    let stop = children.handle()
+    let lim = LimitMgr.from_scope(move children, 1)
+    assert(refund(lim).is_err())
+    assert_eq(lim.active_count(), 0)
+    assert_eq(mgr.active(), 0)
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let p = lim.try_spawn_permit[i64]() catch { assert(false); return }
+    if early { stop.cancel() }
+    p.spawn_with_permit(move || {
+        let _ = gate.recv()
+    })
+    if !early {
+        let _ = mgr.pump(1)
+        assert_eq(lim.active_count(), 1)
+        stop.cancel()
+    }
+    assert(mgr.join(Deadline.none()))
+    assert_eq(lim.active_count(), 0)
+    assert_eq(mgr.completed(), 1)
+    assert_eq(lim.admitted_count(), 1)
+}
+
+fn main() {
+    replay(false)
+    replay(true)
+    println("refund=2 transferred=2 completed=2 active=0")
+}
