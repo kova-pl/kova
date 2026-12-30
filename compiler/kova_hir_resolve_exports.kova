@@ -4025,27 +4025,35 @@ fn hir_record_ns_key(ns_keys: DomainVec[String], ns_seen: DomainMap[String, bool
     }
 }
 
+fn hir_add_shadowed_sym(shadowed: String, sym: String) -> String {
+    let token = "|" + sym + "|"
+    if contains(shadowed, token) { return shadowed }
+    return shadowed + sym + "|"
+}
+
 fn hir_collect_reexport_ns_candidates(hir: TypedHir, ctx: HirResolveContext, imports: PkgExports,
                                       rpkg: String, ns_alias: String, src_pkg: String,
-                                      parent_pkg: String,
+                                      path_pkgs: String, shadowed_syms: String,
                                       candidates: DomainMap[String, String],
                                       ambiguous: DomainMap[String, bool],
                                       ns_keys: DomainVec[String],
                                       ns_seen: DomainMap[String, bool],
-                                      visited_pkgs: DomainMap[String, bool],
                                       depth: i64) -> void {
     if depth > 16 || hir_internal_module(src_pkg) { return }
-    let visit_key = rpkg + "|" + ns_alias + "|" + src_pkg
-    if visited_pkgs.contains(visit_key) { return }
-    let _ = visited_pkgs.insert(visit_key, true)
+    // Path-scoped cycle guard: prevents infinite recursion on cycles while still
+    // allowing a package to be revisited along a sibling branch with a different
+    // shadowing context.
+    if contains(path_pkgs, "|" + src_pkg + "|") { return }
+    let next_path = path_pkgs + src_pkg + "|"
     let is_star = ns_alias == "*"
     let prefix = if is_star { rpkg + "." } else { rpkg + "." + ns_alias + "." }
-    let has_parent = parent_pkg != ""
+    let mut child_shadowed = shadowed_syms
     // 1. Direct public symbols defined in src_pkg.
     for t in imports.types {
         if t.pkg_name == src_pkg && (t.sema_flags & 1073741824) == 0 {
+            child_shadowed = hir_add_shadowed_sym(child_shadowed, t.name)
             if is_star && hir_pkg_has_direct_symbol(imports, rpkg, t.name) { continue }
-            if has_parent && hir_pkg_has_direct_symbol(imports, parent_pkg, t.name) { continue }
+            if contains(shadowed_syms, "|" + t.name + "|") { continue }
             let k = prefix + t.name
             let canon = hir_canonical_symbol_provider(hir, ctx, src_pkg, t.name)
             hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + t.name)
@@ -4054,8 +4062,9 @@ fn hir_collect_reexport_ns_candidates(hir: TypedHir, ctx: HirResolveContext, imp
     }
     for f in imports.funcs {
         if f.pkg_name == src_pkg && str_eq(f.owner_type, "") {
+            child_shadowed = hir_add_shadowed_sym(child_shadowed, f.name)
             if is_star && hir_pkg_has_direct_symbol(imports, rpkg, f.name) { continue }
-            if has_parent && hir_pkg_has_direct_symbol(imports, parent_pkg, f.name) { continue }
+            if contains(shadowed_syms, "|" + f.name + "|") { continue }
             let k = prefix + f.name
             let canon = hir_canonical_symbol_provider(hir, ctx, src_pkg, f.name)
             hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + f.name)
@@ -4064,8 +4073,9 @@ fn hir_collect_reexport_ns_candidates(hir: TypedHir, ctx: HirResolveContext, imp
     }
     for tr in imports.traits {
         if tr.pkg_name == src_pkg {
+            child_shadowed = hir_add_shadowed_sym(child_shadowed, tr.name)
             if is_star && hir_pkg_has_direct_symbol(imports, rpkg, tr.name) { continue }
-            if has_parent && hir_pkg_has_direct_symbol(imports, parent_pkg, tr.name) { continue }
+            if contains(shadowed_syms, "|" + tr.name + "|") { continue }
             let k = prefix + tr.name
             let canon = hir_canonical_symbol_provider(hir, ctx, src_pkg, tr.name)
             hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + tr.name)
@@ -4074,8 +4084,9 @@ fn hir_collect_reexport_ns_candidates(hir: TypedHir, ctx: HirResolveContext, imp
     }
     for c in imports.consts {
         if c.pkg_name == src_pkg {
+            child_shadowed = hir_add_shadowed_sym(child_shadowed, c.name)
             if is_star && hir_pkg_has_direct_symbol(imports, rpkg, c.name) { continue }
-            if has_parent && hir_pkg_has_direct_symbol(imports, parent_pkg, c.name) { continue }
+            if contains(shadowed_syms, "|" + c.name + "|") { continue }
             let k = prefix + c.name
             let canon = hir_canonical_symbol_provider(hir, ctx, src_pkg, c.name)
             hir_record_reexport_candidate(candidates, ambiguous, k, canon + "." + c.name)
@@ -4087,8 +4098,9 @@ fn hir_collect_reexport_ns_candidates(hir: TypedHir, ctx: HirResolveContext, imp
         if !str_starts_with(entry, "#reexport.") { continue }
         let (epkg, esym, _rhs, ok) = hir_split_reexport_entry(entry, 10)
         if !ok || epkg != src_pkg { continue }
+        child_shadowed = hir_add_shadowed_sym(child_shadowed, esym)
         if is_star && hir_pkg_has_direct_symbol(imports, rpkg, esym) { continue }
-        if has_parent && hir_pkg_has_direct_symbol(imports, parent_pkg, esym) { continue }
+        if contains(shadowed_syms, "|" + esym + "|") { continue }
         let k = prefix + esym
         let (tpkg, tsym, status) = hir_reexport_lookup_chain(hir, src_pkg, esym)
         if status == 3 || status == 2 {
@@ -4107,8 +4119,8 @@ fn hir_collect_reexport_ns_candidates(hir: TypedHir, ctx: HirResolveContext, imp
         if !str_starts_with(entry, "#reexport_ns.") { continue }
         let (epkg, en_alias, next_pkg, ok) = hir_split_reexport_entry(entry, 13)
         if !ok || epkg != src_pkg || en_alias != "*" { continue }
-        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, next_pkg, src_pkg,
-            candidates, ambiguous, ns_keys, ns_seen, visited_pkgs, depth + 1)
+        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, next_pkg,
+            next_path, child_shadowed, candidates, ambiguous, ns_keys, ns_seen, depth + 1)
     }
 }
 
@@ -4156,14 +4168,12 @@ fn hir_hydrate_reexports(hir: TypedHir, ctx: HirResolveContext, imports: PkgExpo
     defer ns_keys.destroy()
     let ns_seen = DomainMap[String, bool].with_capacity(32)
     defer ns_seen.destroy()
-    let visited_pkgs = DomainMap[String, bool].with_capacity(32)
-    defer visited_pkgs.destroy()
     for entry in imports.access_keys {
         if !str_starts_with(entry, "#reexport_ns.") { continue }
         let (rpkg, ns_alias, target_pkg, ok) = hir_split_reexport_entry(entry, 13)
         if !ok { continue }
-        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, target_pkg, "",
-            ns_candidates, ns_ambiguous, ns_keys, ns_seen, visited_pkgs, 0)
+        hir_collect_reexport_ns_candidates(hir, ctx, imports, rpkg, ns_alias, target_pkg,
+            "|" + rpkg + "|", "|", ns_candidates, ns_ambiguous, ns_keys, ns_seen, 0)
     }
     for k in ns_keys {
         if ns_ambiguous.contains(k) {
