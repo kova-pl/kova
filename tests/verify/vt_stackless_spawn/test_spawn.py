@@ -150,7 +150,8 @@ class StacklessSpawn(unittest.TestCase):
     def test_mut_trait_sync_vinit(self):
         source = HERE / "mut_trait/main.kova"
         llvm, _ = self.ir(source)
-        self.assertIn("BigAcc.add$sl_vinit", llvm)
+        self.assertIn("BigAcc.add$sl_sync_thunk", llvm)
+        self.assertIn('BigAcc.add$sl_sync_thunk"(ptr %self', llvm)
         self.assertIn("SuspAcc.add$sl_vinit", llvm)
         log = self.kova("run", source)
         self.assertIn("mut_trait ok", log)
