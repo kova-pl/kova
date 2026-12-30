@@ -1,74 +1,100 @@
 #!/usr/bin/env python3
-"""Run the currently implemented, explicitly scoped G11 proof checks."""
+"""G1D gate. Successful runs write machine-readable measurements to stdout."""
 import json
 import os
 from pathlib import Path
+import re
 import shutil
-import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
-KOVA = os.environ.get("KOVA", "/private/tmp/wt-kova-052/052-preview/build-052-preview/kova")
-ENV = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
+from run_diff_matrix import ENV, KOVA, ROOT, matrix, run
+
 MODEL = ROOT / "verify/g11"
-
-
-def run(args, cwd, expected=0):
-    with tempfile.TemporaryFile(mode="w+") as log:
-        p = subprocess.run([str(x) for x in args], cwd=cwd, env=ENV,
-                           stdout=log, stderr=subprocess.STDOUT, timeout=270)
-        log.seek(0)
-        output = log.read()
-    if p.returncode != expected:
-        raise AssertionError(f"{args}: exit {p.returncode}, expected {expected}\n" +
-                             "\n".join(output.splitlines()[-80:]))
-    return output
+ACTIONS = set("Observe Publish Adjust Reserve Transfer FailSpawn Park Wake Cancel Poll Yield "
+              "Migrate Finish EnqueueCleanup RunCleanup Release RetireGeneration".split())
+QUERIES = {
+    "points": "Poll Yield Migrate Cancel unsafe-effects",
+    "policy": "dispatch eligibility rejection yield park wake",
+    "permits": "initial reserve transfer failed-publication retire stale-settlement release "
+               "duplicate-release wrong-generation target-shrink target-growth blocked-above-target",
+    "cleanup": "enqueue finite-step completion rank",
+    "fairness": "nonnegative progress-point interference forced-turn",
+}
+NEGATIVE = {"cleanup": ("no-execution", "Drain"), "fairness": ("unfair", "EventuallyServed")}
 
 
 class ProofChecks(unittest.TestCase):
+    evidence = {}
+
     @classmethod
     def setUpClass(cls):
+        jar = Path(os.environ.get("KOVA_TLC_JAR") or os.environ.get("TLC_JAR")
+                   or "/tmp/g11-tla2tools.jar").resolve(strict=True)
+        ENV["KOVA_TLC_JAR"] = str(jar)
         cls.tmp = tempfile.TemporaryDirectory(prefix="g11-verification-")
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.work = Path(cls.tmp.name)
         cls.verifier = cls.work / "kova-verify"
-        run([KOVA, "check", ROOT / "tests/g11/1d/skeleton.kova"], ROOT)
-        run([KOVA, "build", "tools/kova_verify", "-o", cls.verifier], ROOT)
+        cls.tlc = ["java", "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", "-config"]
+        run([KOVA, "build", "tools/kova_verify", "-o", cls.verifier])
 
-    def test_permit_arithmetic(self):
-        output = run(["z3", MODEL / "permits-arithmetic.smt2"], ROOT)
-        self.assertEqual(output.splitlines(), [item for label in (
-            "reserve", "transfer", "failed-publication", "retire",
-            "stale-settlement", "duplicate-release", "target-shrink")
-            for item in (label, "unsat")])
+    def test_models(self):
+        manifests = {MODEL / f"g11-{name}.verify.json" for name in QUERIES}
+        self.assertEqual(set(MODEL.glob("*.verify.json")), manifests)
+        actions = set()
+        results = {}
+        for name in QUERIES:
+            manifest = MODEL / f"g11-{name}.verify.json"
+            actions.update(a["name"] for a in json.loads(manifest.read_text())["actions"])
+            output = self.work / f"native-{name}"
+            receipt = json.loads(run([self.verifier, "check", manifest, "--out", output,
+                                      "--timeout-ms", "240000"], self.work))
+            self.assertEqual(receipt["evidence_level"], "FINITE_MODEL_CHECKED")
+            self.assertGreater(receipt["distinct_states"], 0)
+            folder = self.work / name
+            shutil.copytree(MODEL / name, folder)
+            for file in ("System.tla", "System.cfg"):
+                self.assertEqual((output / file).read_bytes(), (folder / file).read_bytes())
+            module = name.title()
+            config = "fair" if name == "fairness" else module
+            log = run(self.tlc + [config + ".cfg", module + ".tla"], folder)
+            self.assertIn("Model checking completed. No error has been found.", log)
+            count = re.search(r"(\d+) distinct states found, 0 states left", log)
+            self.assertIsNotNone(count, log[-1500:])
+            results[name] = dict(classification="measured", native=receipt["distinct_states"],
+                                 companion=int(count[1]))
+            if name in NEGATIVE:
+                negative, prop = NEGATIVE[name]
+                trace = run(self.tlc + [negative + ".cfg", module + ".tla"], folder, 13)
+                self.assertIn(f"Temporal property {prop} was violated", trace)
+                self.assertIn("Stuttering", trace)
+                results[name]["counterexample"] = dict(config=negative, violation=prop, exit=13)
+        self.assertEqual(actions, ACTIONS)
+        self.evidence.update(models=results, tlc_version=receipt["tlc_version"])
 
-    def test_native_permit_model(self):
-        jar = os.environ.get("KOVA_TLC_JAR") or os.environ.get("TLC_JAR")
-        if not jar or not Path(jar).is_file():
-            self.skipTest("set KOVA_TLC_JAR or TLC_JAR to a TLA+ tools JAR")
-        output = run([self.verifier, "check", MODEL / "g11-permits.verify.json",
-                      "--out", "native-out"], self.work)
-        receipt = json.loads(output)
-        self.assertEqual(receipt["evidence_level"], "FINITE_MODEL_CHECKED")
-        self.assertGreater(receipt["distinct_states"], 0)
-        for filename in ("System.tla", "System.cfg"):
-            self.assertEqual((self.work / "native-out" / filename).read_bytes(),
-                             (MODEL / "permits" / filename).read_bytes())
+    def test_induction(self):
+        proofs = {}
+        for name, labels in QUERIES.items():
+            path, = MODEL.glob(name + "-*.smt2")
+            result = run(["z3", path])
+            self.assertEqual(result.splitlines(), [line for tag in labels.split()
+                                                   for line in (tag, "unsat")])
+            proofs[path.name] = dict(classification="proven", unsat=labels.split())
+        self.assertEqual(set(proofs), {p.name for p in MODEL.rglob("*.smt2")})
+        self.evidence.update(proofs=proofs, z3_version=run(["z3", "--version"]).strip())
 
-    def test_fairness_and_starvation(self):
-        jar = os.environ.get("KOVA_TLC_JAR") or os.environ.get("TLC_JAR")
-        if not jar or not Path(jar).is_file():
-            self.skipTest("set KOVA_TLC_JAR or TLC_JAR to a TLA+ tools JAR")
-        folder = self.work / "fairness"
-        shutil.copytree(MODEL / "fairness", folder)
-        cmd = ["java", "-cp", jar, "tlc2.TLC", "-workers", "1", "-cleanup", "-config"]
-        positive = run(cmd + ["fair.cfg", "Fairness.tla"], folder)
-        self.assertIn("Model checking completed. No error has been found.", positive)
-        negative = run(cmd + ["unfair.cfg", "Fairness.tla"], folder, expected=13)
-        self.assertIn("Temporal property EventuallyServed was violated", negative)
-        self.assertIn("Stuttering", negative)
+    def test_differential(self):
+        rows = matrix()
+        self.assertEqual(len(rows), 36)
+        self.assertEqual({(r["case"], r["backend"], r["opt"]) for r in rows if r["status"] == "skip"},
+                         {(f, "TPC", o) for f in ("F1", "F2", "F4") for o in ("-O0", "-O2")})
+        self.assertEqual(sum(r["status"] == "pass" for r in rows), 30)
+        self.evidence.update(matrix=rows)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    outcome = unittest.main(verbosity=2, exit=False)
+    if not outcome.result.wasSuccessful():
+        raise SystemExit(1)
+    print(json.dumps(ProofChecks.evidence, indent=2))
