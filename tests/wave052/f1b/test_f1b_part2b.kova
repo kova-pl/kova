@@ -1,0 +1,307 @@
+//! 0.5.2 Dogfooding Lane F1B Part 2B regression tests:
+//! 1. Generic enum return (`InvocationResult[T]`, `Option[T]`, `Result[T, E]`)
+//!    across early return, tail if/match, untyped let/mut bindings, and non-Copy payloads.
+//! 2. Chained `??` (Copy, non-Copy struct, block form, and dyn trait fallback)
+//!    and inline `if` expressions returning non-Copy structs with String/Vec[i64] fields.
+
+package test_f1b_part2b
+
+import std.collections.{Vec}
+
+enum InvocationResult[T] {
+    Ok(T),
+    Err(String),
+    Pending,
+}
+
+trait Speak {
+    fn speak(self) -> i64
+}
+
+struct Speaker {
+    code: i64,
+}
+
+impl Speak for Speaker {
+    fn speak(self) -> i64 {
+        return self.code
+    }
+}
+
+struct CopyPt {
+    x: i64,
+    y: i64,
+}
+
+struct NonCopy {
+    id: i64,
+    label: String,
+    items: Vec[i64],
+}
+
+struct Holder {
+    cur: NonCopy,
+}
+
+fn make_nc(id: i64) -> NonCopy {
+    let mut items = Vec[i64].new()
+    items.push(id)
+    items.push(id * 2)
+    items.push(id * 3)
+    return NonCopy { id: id, label: "item", items: move items }
+}
+
+fn take_nc(move v: NonCopy) -> i64 {
+    return v.id + v.items.index_get(0) + v.items.index_get(1) + v.items.index_get(2)
+}
+
+// ── Bug 1: Generic enum / Option / Result return paths ────────────────────────
+
+fn inv_early[T](mode: i64, move val: T) -> InvocationResult[T] {
+    if mode == 0 {
+        return InvocationResult.Pending
+    }
+    if mode == 1 {
+        return InvocationResult.Err("bad")
+    }
+    return InvocationResult.Ok(move val)
+}
+
+fn inv_if_untyped_ok_first[T](c: bool, move val: T) -> InvocationResult[T] {
+    let x = if c { InvocationResult.Ok(move val) } else { InvocationResult.Pending }
+    return x
+}
+
+fn inv_if_untyped_unit_first[T](c: bool, move val: T) -> InvocationResult[T] {
+    let x = if c { InvocationResult.Pending } else { InvocationResult.Ok(move val) }
+    return x
+}
+
+fn inv_if_untyped_ok_err[T](c: bool, move val: T) -> InvocationResult[T] {
+    let x = if c { InvocationResult.Ok(move val) } else { InvocationResult.Err("err") }
+    return x
+}
+
+fn inv_elif_untyped[T](m: i64, move val: T) -> InvocationResult[T] {
+    let x = if m == 0 {
+        InvocationResult.Pending
+    } else if m == 1 {
+        InvocationResult.Err("one")
+    } else {
+        InvocationResult.Ok(move val)
+    }
+    return x
+}
+
+fn inv_match_untyped[T](m: i64, move val: T) -> InvocationResult[T] {
+    let x = match m {
+        0 => InvocationResult.Pending,
+        1 => InvocationResult.Err("one"),
+        _ => InvocationResult.Ok(move val),
+    }
+    return x
+}
+
+fn inv_mut_untyped[T](c: bool, move val: T) -> InvocationResult[T] {
+    let mut x = InvocationResult.Pending
+    if c {
+        x = InvocationResult.Ok(move val)
+    }
+    return x
+}
+
+fn inv_nongeneric_if_untyped(c: bool) -> InvocationResult[NonCopy] {
+    let x = if c { InvocationResult.Pending } else { InvocationResult.Ok(make_nc(7)) }
+    return x
+}
+
+fn opt_match_none_first[T](m: i64, move val: T) -> Option[T] {
+    let x = match m {
+        0 => None,
+        _ => Some(move val),
+    }
+    return x
+}
+
+fn opt_if_none_first[T](c: bool, move val: T) -> Option[T] {
+    let x = if c { None } else { Some(move val) }
+    return x
+}
+
+fn res_if_untyped[T](c: bool, move val: T) -> Result[T, String] {
+    let x = if c { Ok(move val) } else { Err("bad") }
+    return x
+}
+
+fn res_match_err_first[T](m: i64, move val: T) -> Result[T, String] {
+    let x = match m {
+        0 => Err("zero"),
+        _ => Ok(move val),
+    }
+    return x
+}
+
+fn inv_nested_res_if[T](c: bool, move val: T) -> Result[InvocationResult[T], String] {
+    let x = if c {
+        Ok(InvocationResult.Ok(move val))
+    } else {
+        Err("nope")
+    }
+    return x
+}
+
+// ── Bug 2: Chained `??` and inline `if` returning non-Copy structs ───────────
+
+fn opt_dyn_single(a: Option[dyn Speak], b: Speaker) -> dyn Speak {
+    return a ?? b
+}
+
+fn opt_dyn_block(a: Option[dyn Speak], b: Speaker) -> dyn Speak {
+    return a ?? { b }
+}
+
+fn opt_dyn_chain(a: Option[dyn Speak], b: Option[dyn Speak], def: Speaker) -> dyn Speak {
+    return a ?? b ?? def
+}
+
+fn opt_chain_copy_struct(a: Option[CopyPt], b: Option[CopyPt]) -> CopyPt {
+    return a ?? b ?? CopyPt { x: 9, y: 10 }
+}
+
+fn opt_chain_nc_expr(move a: Option[NonCopy], move b: Option[NonCopy], move d: NonCopy) -> NonCopy {
+    let x = a ?? b ?? move d
+    return x
+}
+
+fn opt_chain_nc_block(move a: Option[NonCopy], move b: Option[NonCopy]) -> NonCopy {
+    let x = a ?? { b ?? { make_nc(99) } }
+    return x
+}
+
+fn inline_if_nc(c: bool) -> NonCopy {
+    return if c { make_nc(1) } else { make_nc(2) }
+}
+
+fn inline_if_nested_nc(a: bool, b: bool) -> NonCopy {
+    let s = if a {
+        if b { make_nc(1) } else { make_nc(2) }
+    } else if b {
+        make_nc(3)
+    } else {
+        make_nc(4)
+    }
+    return s
+}
+
+fn inline_if_partial_move(c: bool, move existing: NonCopy) -> NonCopy {
+    let s = if c { move existing } else { make_nc(55) }
+    return s
+}
+
+fn inline_if_assign_field(a: bool, b: bool) -> i64 {
+    let mut h = Holder { cur: if a { make_nc(10) } else { make_nc(20) } }
+    h.cur = if b { make_nc(30) } else { make_nc(40) }
+    return h.cur.id + h.cur.items.index_get(2)
+}
+
+@test("Generic enum InvocationResult / Option / Result returns")
+fn test_generic_enum_returns() -> void {
+    match inv_early[i64](2, 42) {
+        InvocationResult.Ok(n) => assert_eq(n, 42),
+        _ => assert_msg(false, "expected Ok(42)"),
+    }
+    match inv_early[String](1, "ignored") {
+        InvocationResult.Err(e) => assert_eq(e, "bad"),
+        _ => assert_msg(false, "expected Err"),
+    }
+    match inv_if_untyped_ok_first[NonCopy](true, make_nc(3)) {
+        InvocationResult.Ok(nc) => assert_eq(nc.id, 3),
+        _ => assert_msg(false, "expected Ok(3)"),
+    }
+    match inv_if_untyped_unit_first[NonCopy](false, make_nc(4)) {
+        InvocationResult.Ok(nc) => assert_eq(nc.items.index_get(2), 12),
+        _ => assert_msg(false, "expected Ok(4)"),
+    }
+    match inv_if_untyped_ok_err[NonCopy](true, make_nc(5)) {
+        InvocationResult.Ok(nc) => assert_eq(nc.id, 5),
+        _ => assert_msg(false, "expected Ok(5)"),
+    }
+    match inv_elif_untyped[NonCopy](2, make_nc(6)) {
+        InvocationResult.Ok(nc) => assert_eq(nc.id, 6),
+        _ => assert_msg(false, "expected Ok(6)"),
+    }
+    match inv_match_untyped[NonCopy](2, make_nc(7)) {
+        InvocationResult.Ok(nc) => assert_eq(nc.id, 7),
+        _ => assert_msg(false, "expected Ok(7)"),
+    }
+    match inv_mut_untyped[NonCopy](true, make_nc(8)) {
+        InvocationResult.Ok(nc) => assert_eq(nc.id, 8),
+        _ => assert_msg(false, "expected Ok(8)"),
+    }
+    match inv_nongeneric_if_untyped(false) {
+        InvocationResult.Ok(nc) => assert_eq(nc.id, 7),
+        _ => assert_msg(false, "expected Ok(7)"),
+    }
+    assert(opt_match_none_first[NonCopy](0, make_nc(1)).is_none())
+    assert(opt_match_none_first[NonCopy](1, make_nc(2)).is_some())
+    assert(opt_if_none_first[NonCopy](false, make_nc(3)).is_some())
+    assert(res_if_untyped[NonCopy](true, make_nc(4)).is_ok())
+    assert(res_if_untyped[NonCopy](false, make_nc(4)).is_err())
+    assert(res_match_err_first[NonCopy](0, make_nc(5)).is_err())
+    assert(res_match_err_first[NonCopy](1, make_nc(6)).is_ok())
+    assert(inv_nested_res_if[NonCopy](true, make_nc(9)).is_ok())
+}
+
+@test("Chained Option ?? across Copy, non-Copy, block, and dyn trait")
+fn test_chained_coalesce() -> void {
+    assert_eq(opt_chain_copy_struct(None, None).x, 9)
+    assert_eq(opt_chain_copy_struct(None, Some(CopyPt { x: 2, y: 3 })).y, 3)
+
+    let d1 = opt_dyn_single(None, Speaker { code: 11 })
+    assert_eq(d1.speak(), 11)
+    let d2 = opt_dyn_block(None, Speaker { code: 22 })
+    assert_eq(d2.speak(), 22)
+    let d3 = opt_dyn_chain(None, Some(Speaker { code: 33 }), Speaker { code: 44 })
+    assert_eq(d3.speak(), 33)
+    let d4 = opt_dyn_chain(None, None, Speaker { code: 55 })
+    assert_eq(d4.speak(), 55)
+
+    let c1 = opt_chain_nc_expr(Some(make_nc(1)), Some(make_nc(2)), make_nc(3))
+    assert_eq(c1.id, 1)
+    let c2 = opt_chain_nc_expr(None, Some(make_nc(2)), make_nc(3))
+    assert_eq(c2.id, 2)
+    let c3 = opt_chain_nc_expr(None, None, make_nc(3))
+    assert_eq(c3.id, 3)
+
+    let b1 = opt_chain_nc_block(None, Some(make_nc(41)))
+    assert_eq(b1.items.index_get(1), 82)
+    let b2 = opt_chain_nc_block(None, None)
+    assert_eq(b2.id, 99)
+}
+
+@test("Inline if expressions returning non-Copy structs with String and Vec")
+fn test_inline_if_non_copy() -> void {
+    let s1 = inline_if_nc(true)
+    assert_eq(s1.id, 1)
+    assert_eq(s1.label, "item")
+    let s2 = inline_if_nc(false)
+    assert_eq(s2.id, 2)
+
+    assert_eq(inline_if_nested_nc(true, true).id, 1)
+    assert_eq(inline_if_nested_nc(true, false).id, 2)
+    assert_eq(inline_if_nested_nc(false, true).id, 3)
+    assert_eq(inline_if_nested_nc(false, false).id, 4)
+
+    assert_eq(take_nc(inline_if_partial_move(true, make_nc(10))), 70)
+    assert_eq(inline_if_partial_move(false, make_nc(10)).id, 55)
+    assert_eq(inline_if_assign_field(true, false), 160)
+
+    let mut list = Vec[NonCopy].new()
+    let mut i: i64 = 0
+    while i < 64 {
+        let item = if (i % 2) == 0 { make_nc(i) } else { make_nc(i * 3) }
+        list.push(move item)
+        i += 1
+    }
+    assert_eq(list.len(), 64)
+}

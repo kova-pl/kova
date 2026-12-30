@@ -166,6 +166,7 @@ pub struct PodBuilder {
     pub old_syms: DomainMap[i64, u32],
     pub drop_flag_syms: DomainMap[i64, u32],
     pub drop_field_flag_syms: DomainMap[String, u32],
+    pub local_type_overrides: DomainMap[i64, u32],
     pub has_defer: bool,
     pub may_suspend: bool,
     pub pinned: bool,
@@ -210,6 +211,7 @@ impl PodBuilder {
             old_syms: DomainMap[i64, u32].with_capacity(4),
             drop_flag_syms: DomainMap[i64, u32].with_capacity(8),
             drop_field_flag_syms: DomainMap[String, u32].with_capacity(16),
+            local_type_overrides: DomainMap[i64, u32].with_capacity(0),
             has_defer: false,
             may_suspend: false,
             pinned: false,
@@ -234,6 +236,7 @@ impl PodBuilder {
         self.old_syms.drop()
         self.drop_flag_syms.drop()
         self.drop_field_flag_syms.drop()
+        self.local_type_overrides.drop()
     }
 
     pub fn local_place(self, lid: u32, sym: u32, ty: u32, span: AstSpan) -> u32 {
@@ -544,6 +547,156 @@ pub fn h2c_map_ty(ctx: H2cCtx, hir_tid: TypeId) -> u32 {
     let idx = hir_i64(hir_tid)
     if idx < 0 || idx >= ctx.type_map.len() { return ctx.void_tid }
     return ctx.type_map.index_get(idx)
+}
+
+pub fn h2c_is_mapped_hir_ty(ctx: H2cCtx, hir_tid: TypeId) -> bool {
+    if hir_tid == HIR_NONE { return false }
+    let idx = hir_i64(hir_tid)
+    if idx < 0 || idx >= ctx.type_map.len() { return false }
+    return ctx.type_map.index_get(idx) != CBPIR_NONE
+}
+
+pub fn h2c_local_eff_hir_ty(pb: PodBuilder, lid: u32, fallback: TypeId) -> TypeId {
+    if lid == HIR_NONE || pb.local_type_overrides.len() == 0 { return fallback }
+    return pb.local_type_overrides.get(hir_i64(lid)) ?? fallback
+}
+
+pub fn h2c_is_incomplete_hir_ty(ctx: H2cCtx, hir_tid: TypeId) -> bool {
+    return h2c_is_incomplete_hir_ty_d(ctx, hir_tid, 0)
+}
+
+fn h2c_is_incomplete_hir_ty_d(ctx: H2cCtx, hir_tid: TypeId, depth: i64) -> bool {
+    if depth > 16 || hir_tid == HIR_NONE { return false }
+    if ctx.hir.pool.is_error_or_unknown(hir_tid) { return true }
+    let row = ctx.hir.pool.type_row(hir_tid)
+    if row.kind == HIR_TY_OPT {
+        return h2c_is_incomplete_hir_ty_d(ctx, row.first, depth + 1)
+    }
+    if row.kind == HIR_TY_RES {
+        return h2c_is_incomplete_hir_ty_d(ctx, row.first, depth + 1) ||
+               h2c_is_incomplete_hir_ty_d(ctx, row.second, depth + 1)
+    }
+    if row.kind == HIR_TY_ENUM && row.def_id != HIR_NONE && hir_i64(row.def_id) < ctx.hir.types.len() {
+        let td = ctx.hir.types.index_get(hir_i64(row.def_id))
+        if row.extra_len == 0 && td.type_param_len > 0 { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(row.extra_len) {
+            if h2c_is_incomplete_hir_ty_d(ctx, ctx.hir.pool.extra_at(row.extra_start + h2c_u32(i)), depth + 1) {
+                return true
+            }
+            i += 1
+        }
+    }
+    return false
+}
+
+fn h2c_hir_ty_refines_d(ctx: H2cCtx, cur: TypeId, cand: TypeId, depth: i64) -> bool {
+    if depth > 16 || cur == cand { return false }
+    if cur == HIR_NONE || cand == HIR_NONE { return false }
+    if ctx.hir.pool.is_error_or_unknown(cand) { return false }
+    if ctx.hir.pool.is_error_or_unknown(cur) { return true }
+    let cr = ctx.hir.pool.type_row(cur)
+    let dr = ctx.hir.pool.type_row(cand)
+    if cr.kind != dr.kind { return false }
+    if cr.kind == HIR_TY_OPT {
+        return h2c_hir_ty_refines_d(ctx, cr.first, dr.first, depth + 1)
+    }
+    if cr.kind == HIR_TY_RES {
+        let ok_same_or_ref = cr.first == dr.first || h2c_hir_ty_refines_d(ctx, cr.first, dr.first, depth + 1) ||
+            ctx.hir.pool.type_row(dr.first).kind == HIR_TY_DYN
+        let err_same_or_ref = cr.second == dr.second || h2c_hir_ty_refines_d(ctx, cr.second, dr.second, depth + 1) ||
+            ctx.hir.pool.type_row(dr.second).kind == HIR_TY_DYN
+        return ok_same_or_ref && err_same_or_ref && (cr.first != dr.first || cr.second != dr.second)
+    }
+    if cr.kind == HIR_TY_ENUM && cr.def_id != HIR_NONE && cr.def_id == dr.def_id {
+        if cr.extra_len == 0 && dr.extra_len > 0 { return true }
+        if cr.extra_len != dr.extra_len || cr.extra_len == 0 { return false }
+        let mut improved = false
+        let mut i: i64 = 0
+        while i < hir_i64(cr.extra_len) {
+            let ca = ctx.hir.pool.extra_at(cr.extra_start + h2c_u32(i))
+            let da = ctx.hir.pool.extra_at(dr.extra_start + h2c_u32(i))
+            if ca != da {
+                if !h2c_hir_ty_refines_d(ctx, ca, da, depth + 1) { return false }
+                improved = true
+            }
+            i += 1
+        }
+        return improved
+    }
+    return false
+}
+
+pub fn h2c_find_existing_opt_ty(ctx: H2cCtx, inner: TypeId) -> TypeId {
+    if inner == HIR_NONE || ctx.hir.pool.is_error_or_unknown(inner) { return HIR_NONE }
+    let limit = if ctx.type_map.len() < ctx.hir.pool.types.len() { ctx.type_map.len() } else { ctx.hir.pool.types.len() }
+    let mut i: i64 = 0
+    while i < limit {
+        let row = ctx.hir.pool.types.index_get(i)
+        if row.kind == HIR_TY_OPT && row.first == inner && ctx.type_map.index_get(i) != CBPIR_NONE {
+            return h2c_u32(i)
+        }
+        i += 1
+    }
+    return HIR_NONE
+}
+
+pub fn h2c_find_existing_res_ty(ctx: H2cCtx, ok_ty: TypeId, err_ty: TypeId) -> TypeId {
+    if ok_ty == HIR_NONE || err_ty == HIR_NONE { return HIR_NONE }
+    let limit = if ctx.type_map.len() < ctx.hir.pool.types.len() { ctx.type_map.len() } else { ctx.hir.pool.types.len() }
+    let mut i: i64 = 0
+    while i < limit {
+        let row = ctx.hir.pool.types.index_get(i)
+        if row.kind == HIR_TY_RES && row.first == ok_ty && row.second == err_ty && ctx.type_map.index_get(i) != CBPIR_NONE {
+            return h2c_u32(i)
+        }
+        i += 1
+    }
+    return HIR_NONE
+}
+
+pub fn h2c_find_existing_enum_inst(ctx: H2cCtx, def_id: u32, arg0: TypeId) -> TypeId {
+    if def_id == HIR_NONE || arg0 == HIR_NONE || ctx.hir.pool.is_error_or_unknown(arg0) { return HIR_NONE }
+    let limit = if ctx.type_map.len() < ctx.hir.pool.types.len() { ctx.type_map.len() } else { ctx.hir.pool.types.len() }
+    let mut i: i64 = 0
+    while i < limit {
+        let row = ctx.hir.pool.types.index_get(i)
+        if row.kind == HIR_TY_ENUM && row.def_id == def_id && row.extra_len == 1 &&
+           ctx.type_map.index_get(i) != CBPIR_NONE &&
+           ctx.hir.pool.extra_at(row.extra_start) == arg0 {
+            return h2c_u32(i)
+        }
+        i += 1
+    }
+    return HIR_NONE
+}
+
+pub fn h2c_eff_expected_hir_ty(ctx: H2cCtx, expr_ty: TypeId, expected_ty: TypeId) -> TypeId {
+    if expected_ty == HIR_NONE || expected_ty == expr_ty || !h2c_is_incomplete_hir_ty(ctx, expr_ty) {
+        return expr_ty
+    }
+    if h2c_is_mapped_hir_ty(ctx, expected_ty) && h2c_hir_ty_refines_d(ctx, expr_ty, expected_ty, 0) {
+        return expected_ty
+    }
+    if expr_ty != HIR_NONE && !ctx.hir.pool.is_error_or_unknown(expr_ty) && !ctx.hir.pool.is_error_or_unknown(expected_ty) {
+        let er = ctx.hir.pool.type_row(expr_ty)
+        let dr = ctx.hir.pool.type_row(expected_ty)
+        if er.kind == HIR_TY_RES && dr.kind == HIR_TY_RES {
+            let ok_ty = if !ctx.hir.pool.is_error_or_unknown(er.first) { h2c_eff_expected_hir_ty(ctx, er.first, dr.first) } else { dr.first }
+            let err_ty = if !ctx.hir.pool.is_error_or_unknown(er.second) { h2c_eff_expected_hir_ty(ctx, er.second, dr.second) } else { dr.second }
+            let combined = h2c_find_existing_res_ty(ctx, ok_ty, err_ty)
+            if combined != HIR_NONE && h2c_hir_ty_refines_d(ctx, expr_ty, combined, 0) {
+                return combined
+            }
+        } else if er.kind == HIR_TY_OPT && dr.kind == HIR_TY_OPT {
+            let inner = h2c_eff_expected_hir_ty(ctx, er.first, dr.first)
+            let combined = h2c_find_existing_opt_ty(ctx, inner)
+            if combined != HIR_NONE && h2c_hir_ty_refines_d(ctx, expr_ty, combined, 0) {
+                return combined
+            }
+        }
+    }
+    return expr_ty
 }
 
 pub fn h2c_is_unsigned_cbpir_ty(ctx: H2cCtx, cb_tid: u32) -> bool {
