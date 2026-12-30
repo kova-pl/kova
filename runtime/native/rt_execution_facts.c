@@ -90,7 +90,12 @@ bool kova_execution_attach(uintptr_t task, KovaExecutionMeter* meter) {
 }
 
 static uint64_t sample(bool thread) {
-#if defined(CLOCK_MONOTONIC)
+#if defined(__APPLE__)
+    /* Darwin returns zero on failure. A zero sample at thread startup
+     * is ambiguous, so conservatively invalidate that interval too. */
+    uint64_t ns = clock_gettime_nsec_np(thread ? CLOCK_THREAD_CPUTIME_ID : CLOCK_MONOTONIC_RAW);
+    return ns ? ns : UINT64_MAX;
+#elif defined(CLOCK_MONOTONIC)
     struct timespec now;
     clockid_t clock = CLOCK_MONOTONIC;
 #if defined(CLOCK_THREAD_CPUTIME_ID)
@@ -120,8 +125,7 @@ void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
     }
 }
 
-static Slot* current(void) {
-    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+static Slot* current(keel_task_ctx_t* ctx) {
     return ctx && ctx->sched_task_view ? lookup((uintptr_t)ctx->sched_task_view, false) : NULL;
 }
 
@@ -134,16 +138,16 @@ bool kova_execution_ready_snapshot(uintptr_t task, KovaExecutionFactsViewV1* out
 }
 
 bool kova_execution_read(KovaExecutionFactsViewV1* out) {
-    Slot* slot = current();
+    Slot* slot = current(keel_sl_current_ctx());
     if (!slot || !out) return false;
     *out = slot->meter->view;
     return true;
 }
 
 bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps) {
-    Slot* slot = current();
-    if (!slot) return false;
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    Slot* slot = current(ctx);
+    if (!slot) return false;
     if (ctx->cleanup_depth || ctx->park_kind || ctx->ctx_frame.shared_write_lock_depth)
         caps = 0;
     return kova_meter_checkpoint(slot->meter, cost, epoch, caps);
