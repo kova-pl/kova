@@ -1227,6 +1227,97 @@ fn sl_finish_reservation_locked(sched: usize, initialized: bool, shutdown: bool,
     return false
 }
 
+fn sl_admit_pool(sched: usize, limit: usize) -> i32 {
+    let mut word = atomic_load_usize(sched + S_ACTIVE, .Acquire)
+    while true {
+        if (word & S_ACTIVE_SHUTDOWN) != 0 { return SPAWN_SHUTTING_DOWN }
+        let active = word & S_ACTIVE_MASK
+        if active >= S_ACTIVE_MASK || !capacity_decision(active, limit, false) {
+            if (atomic_load_usize(sched + S_ACTIVE, .Acquire) & S_ACTIVE_SHUTDOWN) != 0 {
+                return SPAWN_SHUTTING_DOWN
+            }
+            return SPAWN_OVERLOADED
+        }
+        let mut observed: usize = 0
+        if atomic_cmpxchg_usize_raw(sched + S_ACTIVE, word, word + 1,
+                                     builtin.addr(builtin.stack_addr(observed))) {
+            return 0
+        }
+        word = observed
+    }
+    return SPAWN_OVERLOADED
+}
+
+fn sl_retire_active(sched: usize) {
+    while true {
+        let word = atomic_load_usize(sched + S_ACTIVE, .Acquire)
+        let active = word & S_ACTIVE_MASK
+        if active > 1 {
+            let mut observed: usize = 0
+            if atomic_cmpxchg_usize_raw(sched + S_ACTIVE, word, word - 1,
+                                         builtin.addr(builtin.stack_addr(observed))) {
+                return
+            }
+            continue
+        }
+        sl_lock(sched)
+        let current = atomic_load_usize(sched + S_ACTIVE, .Acquire)
+        if (current & S_ACTIVE_MASK) > 1 {
+            sl_unlock(sched)
+            continue
+        }
+        if (current & S_ACTIVE_MASK) == 1 {
+            let _ = atomic_fetch_sub_usize(sched + S_ACTIVE, 1)
+        }
+        sl_signal(sched)
+        sl_unlock(sched)
+        return
+    }
+}
+
+fn sl_task_init(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) -> usize {
+    let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
+    if task != 0 {
+        sl_write[usize](task, T_SCHED, sched)
+        if frame {
+            unsafe { kova_sl_task_set_m23(task, entry, arg, out) }
+        } else {
+            sl_write[usize](task, T_ENTRY, entry)
+            sl_write[usize](task, T_ARG, arg)
+        }
+    }
+    return task
+}
+
+fn sl_submit_pool(sched: usize, entry: usize, arg: usize, out: usize, frame: bool, permit: usize) -> i32 {
+    let limit = sl_read[usize](sched, S_LIMIT)
+    let status = sl_admit_pool(sched, limit)
+    if status != 0 {
+        if status == SPAWN_OVERLOADED {
+            let _ = atomic_fetch_add_usize(sched + S_REJECTED_CAP, 1)
+        }
+        return status
+    }
+    let task = sl_task_init(sched, entry, arg, out, frame)
+    if task == 0 {
+        let shutdown = sl_shutdown(sched)
+        sl_retire_active(sched)
+        return if shutdown { SPAWN_SHUTTING_DOWN } else { SPAWN_OVERLOADED }
+    }
+    if sl_shutdown(sched) {
+        sl_retire_active(sched)
+        unsafe { sl_ffi_kova_sl_task_free(task) }
+        return SPAWN_SHUTTING_DOWN
+    }
+    if permit != 0 {
+        sl_write[usize](task, T_ARG, permit)
+        sl_write[usize](permit, 0, task)
+        return 0
+    }
+    sl_publish_locked(sched, task)
+    return 0
+}
+
 // Replay the gated operations on isolated scheduler storage.
 @requires(active < 18446744073709551615)
 @ensures(r => r == (if initialized && !shutdown && !rejected { active + 1 } else { active }))
@@ -1244,6 +1335,11 @@ pub fn replay_reservation(active: usize, initialized: bool, shutdown: bool, reje
 // ledger slot. The task itself is the linear token, never a reusable ID.
 fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool, permit: usize, meter: usize) -> i32 {
     if sched == 0 || entry == 0 { return SPAWN_SHUTTING_DOWN }
+    let pool = sl_read[usize](sched, S_POOL)
+    let slots = sl_read[i64](sched, S_ADMISSION)
+    if pool != 0 && slots == 0 && !(METERED && meter != 0) {
+        return sl_submit_pool(sched, entry, arg, out, frame, permit)
+    }
     sl_lock(sched)
     let active = sl_active_count(sched)
     let limit = sl_read[usize](sched, S_LIMIT)
@@ -1251,7 +1347,6 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool, pe
         sl_unlock(sched)
         return SPAWN_SHUTTING_DOWN
     }
-    let slots = sl_read[i64](sched, S_ADMISSION)
     if !capacity_decision(active, limit, slots != 0) {
         let _ = atomic_fetch_add_usize(sched + S_REJECTED_CAP, 1)
         sl_unlock(sched)
@@ -1261,16 +1356,7 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool, pe
     sl_reserve_locked(sched, active)
     sl_unlock(sched)
 
-    let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
-    if task != 0 {
-        sl_write[usize](task, T_SCHED, sched)
-        if frame {
-            unsafe { kova_sl_task_set_m23(task, entry, arg, out) }
-        } else {
-            sl_write[usize](task, T_ENTRY, entry)
-            sl_write[usize](task, T_ARG, arg)
-        }
-    }
+    let task = sl_task_init(sched, entry, arg, out, frame)
 
     sl_lock(sched)
     let shutdown = sl_shutdown(sched)
