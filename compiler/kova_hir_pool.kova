@@ -73,6 +73,107 @@ pub fn hir_fmt_u32(v: u32) -> String {
     return hir_fmt_i64(hir_i64(v))
 }
 
+const HIR_KEY_MAX_CAP: i64 = 9223372036854775807
+
+// Checked capacity for `fixed_bytes + 11 * count` (max 10 decimal digits + 1 separator per u32).
+pub fn hir_key_checked_cap(fixed_bytes: i64, count: i64) -> Result[i64, String] {
+    if fixed_bytes < 0 || count < 0 { return Err("hir key: negative capacity") }
+    if count > (HIR_KEY_MAX_CAP - fixed_bytes) / 11 { return Err("hir key: capacity overflow") }
+    return Ok(fixed_bytes + count * 11)
+}
+
+pub fn hir_key_append_u32(out: DomainBytes, value: u32) -> Result[void, String] {
+    if value == 0 {
+        out.push_byte(48) catch { return Err("hir key: oom") }
+        return Ok(void)
+    }
+    let mut digits: [10]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut pos: i64 = 10
+    let mut n = builtin.to[u64](value)
+    while n > 0 {
+        pos -= 1
+        digits[pos] = builtin.truncate[u8](48 + (n % 10))
+        n = n / 10
+    }
+    while pos < 10 {
+        out.push_byte(digits[pos]) catch { return Err("hir key: oom") }
+        pos += 1
+    }
+    return Ok(void)
+}
+
+pub fn hir_key_append_u64_hex(out: DomainBytes, value: u64) -> Result[void, String] {
+    if value == 0 {
+        out.push_byte(48) catch { return Err("hir key: oom") }
+        return Ok(void)
+    }
+    let mut digits: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut pos: i64 = 16
+    let mut n = value
+    while n > 0 {
+        pos -= 1
+        let d = builtin.truncate[u8](n & 15)
+        digits[pos] = if d < 10 { 48 + d } else { 87 + d }
+        n = n >> 4
+    }
+    while pos < 16 {
+        out.push_byte(digits[pos]) catch { return Err("hir key: oom") }
+        pos += 1
+    }
+    return Ok(void)
+}
+
+pub fn hir_key_append_ids(out: DomainBytes, ids: DomainVec[u32], separator: u8) -> Result[void, String] {
+    let mut i: i64 = 0
+    while i < ids.len() {
+        if i > 0 {
+            out.push_byte(separator) catch { return Err("hir key: oom") }
+        }
+        hir_key_append_u32(out, ids.index_get(i))?
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn hir_key_buf_new(fixed_bytes: i64, id_count: i64) -> DomainBytes {
+    let cap = hir_key_checked_cap(fixed_bytes, id_count) catch {
+        assert_msg(false, "hir key: capacity overflow")
+        return DomainBytes.new()
+    }
+    return DomainBytes.try_with_capacity(cap) catch {
+        assert_msg(false, "hir key: oom")
+        return DomainBytes.new()
+    }
+}
+
+fn hir_key_buf_finish(out: DomainBytes) -> String {
+    let s = out.to_str_raw() catch {
+        out.drop()
+        assert_msg(false, "hir key: oom")
+        return ""
+    }
+    out.drop()
+    return s
+}
+
+pub fn hir_key_build_mono(fn_id: DefId, targs: DomainVec[u32], has_eff: bool, eff_susp_mask: u64, suffix: String) -> String {
+    let base_fixed: i64 = if has_eff { 29 } else { 11 }
+    let slen = str_len(suffix)
+    assert_msg(slen <= HIR_KEY_MAX_CAP - base_fixed, "hir key: capacity overflow")
+    let out = hir_key_buf_new(base_fixed + slen, targs.len())
+    hir_key_append_u32(out, fn_id) catch { out.drop(); assert_msg(false, "hir key: oom") }
+    out.push_byte(58) catch { out.drop(); assert_msg(false, "hir key: oom") }
+    hir_key_append_ids(out, targs, 44) catch { out.drop(); assert_msg(false, "hir key: oom") }
+    if has_eff {
+        out.append_str(":e") catch { out.drop(); assert_msg(false, "hir key: oom") }
+        hir_key_append_u64_hex(out, eff_susp_mask) catch { out.drop(); assert_msg(false, "hir key: oom") }
+    }
+    if slen > 0 {
+        out.append_str(suffix) catch { out.drop(); assert_msg(false, "hir key: oom") }
+    }
+    return hir_key_buf_finish(out)
+}
+
 // ── Type Kinds: 1:1 with CBPIR_TY_* (0..37) + HIR-Only (38..42) ───────────────
 
 pub const HIR_TY_INVALID: u8 = CBPIR_TY_INVALID
@@ -769,6 +870,10 @@ impl HirInternPool {
         return start
     }
 
+    pub fn lookup_type_key(self, key: String) -> Option[TypeId] {
+        return self.type_index.get(key)
+    }
+
     pub fn intern_raw(self, key: String, row: HirTypeRow) -> TypeId {
         if !str_eq(key, "") {
             if let Some(existing) = self.type_index.get(key) {
@@ -948,14 +1053,10 @@ impl HirInternPool {
     }
 
     pub fn intern_errunion(self, members: DomainVec[u32]) -> TypeId {
-        let mut key = "union:"
-        let mut i: i64 = 0
-        while i < members.len() {
-            let m = members.index_get(i)
-            if i > 0 { key = key + "|" }
-            key = key + hir_fmt_u32(m)
-            i += 1
-        }
+        let out = hir_key_buf_new(6, members.len())
+        out.append_str("union:") catch { out.drop(); assert_msg(false, "hir key: oom") }
+        hir_key_append_ids(out, members, 124) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        let key = hir_key_buf_finish(out)
         if let Some(existing) = self.type_index.get(key) {
             return existing
         }
@@ -979,14 +1080,10 @@ impl HirInternPool {
 
     pub fn intern_tuple(self, elems: DomainVec[u32]) -> TypeId {
         if elems.len() == 0 { return HIR_TID_VOID }
-        let mut key = "tup:"
-        let mut i: i64 = 0
-        while i < elems.len() {
-            let e = elems.index_get(i)
-            if i > 0 { key = key + "," }
-            key = key + hir_fmt_u32(e)
-            i += 1
-        }
+        let out = hir_key_buf_new(4, elems.len())
+        out.append_str("tup:") catch { out.drop(); assert_msg(false, "hir key: oom") }
+        hir_key_append_ids(out, elems, 44) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        let key = hir_key_buf_finish(out)
         if let Some(existing) = self.type_index.get(key) {
             return existing
         }
@@ -1018,13 +1115,14 @@ impl HirInternPool {
     }
 
     pub fn intern_fn_type(self, fn_kind: u16, params: DomainVec[u32], ret_ty: TypeId) -> TypeId {
-        let mut key = "fn:" + hir_fmt_i64(builtin.to[i64](fn_kind)) + ":" + hir_fmt_u32(ret_ty) + ":"
-        let mut i: i64 = 0
-        while i < params.len() {
-            if i > 0 { key = key + "," }
-            key = key + hir_fmt_u32(params.index_get(i))
-            i += 1
-        }
+        let out = hir_key_buf_new(20, params.len())
+        out.append_str("fn:") catch { out.drop(); assert_msg(false, "hir key: oom") }
+        hir_key_append_u32(out, builtin.to[u32](fn_kind)) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        out.push_byte(58) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        hir_key_append_u32(out, ret_ty) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        out.push_byte(58) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        hir_key_append_ids(out, params, 44) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        let key = hir_key_buf_finish(out)
         if let Some(existing) = self.type_index.get(key) {
             return existing
         }
@@ -1234,14 +1332,13 @@ impl HirInternPool {
     pub fn intern_generic_inst(self, base_tid: TypeId, args: DomainVec[u32]) -> TypeId {
         if args.len() == 0 { return base_tid }
         let base = self.type_row(base_tid)
-        let mut key = "inst:" + hir_fmt_u32(base_tid) + "["
-        let mut i: i64 = 0
-        while i < args.len() {
-            if i > 0 { key = key + "," }
-            key = key + hir_fmt_u32(args.index_get(i))
-            i += 1
-        }
-        key = key + "]"
+        let out = hir_key_buf_new(17, args.len())
+        out.append_str("inst:") catch { out.drop(); assert_msg(false, "hir key: oom") }
+        hir_key_append_u32(out, base_tid) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        out.push_byte(91) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        hir_key_append_ids(out, args, 44) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        out.push_byte(93) catch { out.drop(); assert_msg(false, "hir key: oom") }
+        let key = hir_key_buf_finish(out)
         if let Some(existing) = self.type_index.get(key) {
             return existing
         }
