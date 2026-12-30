@@ -137,6 +137,7 @@ typedef struct keel_sl_sched_layout {
     uint8_t reserved[5];
     uint64_t owner;
     uint64_t ready_count, rejected_cap, admission, cleanup_count, parked_count;
+    uint64_t in_flight_submits, drain_wakes;
 } keel_sl_sched_layout_t;
 
 /* The same intrusive header travels between local, injected, pinned and
@@ -152,7 +153,7 @@ typedef struct keel_run_header {
     uint8_t destroying;
     uint8_t wait_linked;
     uint8_t reserved_link[3];
-    uint32_t obs_wait_gen;
+    _Atomic uint32_t obs_wait_gen;
     uint64_t pin;
 } keel_run_header_t;
 _Static_assert(sizeof(keel_run_header_t) <= 64, "runnable header fits one cache line");
@@ -214,7 +215,10 @@ _Static_assert(offsetof(keel_sl_sched_layout_t, shutdown) == 105, "StacklessSche
 _Static_assert(offsetof(keel_sl_sched_layout_t, draining) == 106, "StacklessSched.draining @ +106");
 _Static_assert(offsetof(keel_sl_sched_layout_t, owner) == 112, "StacklessSched.owner @ +112");
 _Static_assert(offsetof(keel_sl_sched_layout_t, parked_count) == 152, "StacklessSched.parked_count");
-_Static_assert(sizeof(keel_sl_sched_layout_t) == 160, "StacklessSched size");
+_Static_assert(offsetof(keel_sl_sched_layout_t, in_flight_submits) == 160,
+               "StacklessSched.in_flight_submits @ +160");
+_Static_assert(offsetof(keel_sl_sched_layout_t, drain_wakes) == 168, "StacklessSched.drain_wakes @ +168");
+_Static_assert(sizeof(keel_sl_sched_layout_t) == 176, "StacklessSched size");
 
 _Static_assert(offsetof(keel_sl_task_layout_t, slab) == 40, "StacklessTask.slab @ +40");
 _Static_assert(offsetof(keel_sl_task_layout_t, envelope) == 48, "StacklessTask.envelope @ +48");
@@ -251,6 +255,12 @@ _Static_assert(offsetof(keel_sl_task_layout_t, sched_flags) == 241, "StacklessTa
 _Static_assert(offsetof(keel_sl_task_layout_t, sched_reserved) == 242, "StacklessTask.sched_reserved @ +242");
 _Static_assert(offsetof(keel_sl_task_layout_t, mail_next) == 248, "StacklessTask.mail_next @ +248");
 _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask.bytes @ +256");
+
+static inline uint32_t kova_sl_task_wake_gen(const keel_task_ctx_t* ctx) {
+    const keel_sl_task_layout_t* task =
+        ctx && ctx->sched_task_view ? (const keel_sl_task_layout_t*)ctx->sched_task_view : NULL;
+    return task ? atomic_load_explicit(&task->run.obs_wait_gen, memory_order_acquire) : 0;
+}
 
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, handle) == 0, "ReactorNode.handle @ +0");
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, slot) == 8, "ReactorNode.slot @ +8");
