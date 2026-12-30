@@ -4,6 +4,9 @@
 extern int64_t kova_tpc_pump(int64_t manager);
 extern int32_t kova_local_sched_step(keel_local_sched_t* local);
 
+// A control packet can be lost after the owner has already entered poll.
+// Bound even idle polls so recovery never needs another publisher.
+#define IDLE_POLL_NS UINT64_C(50000000)
 #define CLOSED_BIT (UINT64_C(1) << 63)
 
 typedef struct {
@@ -37,6 +40,7 @@ struct kova_tpc_group {
     keel_os_mutex_t gate;
     keel_os_cond_t changed;
     uint32_t count, started;
+    kova_tpc_signal_fn signal;
     bool strict, failed, launched, joined;
     atomic_bool stopping, cancel;
     keel_sched_tpc_t shards[];
@@ -84,6 +88,11 @@ bool kova_tpc_waiting(keel_sched_tpc_t* s) {
     return s && atomic_load(&s->waiting);
 }
 
+static void wake_owner(keel_sched_tpc_t* s) {
+    kova_tpc_signal_fn signal = s->group ? s->group->signal : kova_reactor_local_signal;
+    if (!signal(s->reactor)) atomic_store(&s->waiting, true);
+}
+
 // The high bit seals admission. Lower bits pin the reactor through the
 // final control wake, including a producer preempted after reserving a slot.
 static int32_t publish(keel_sched_tpc_t* s, message_t message) {
@@ -110,7 +119,7 @@ static int32_t publish(keel_sched_tpc_t* s, message_t message) {
             // Pair with register-then-recheck in drive. Only the first
             // publication since registration needs to enter the kernel.
             atomic_store(&slot->ready, true);
-            if (atomic_exchange(&s->waiting, false)) kova_reactor_local_signal(s->reactor);
+            if (atomic_exchange(&s->waiting, false)) wake_owner(s);
             status = KOVA_TPC_ACCEPTED;
             break;
         }
@@ -171,7 +180,7 @@ int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
     receive(s);
     int64_t delay = pump(s);
     if (delay == -2) { s->driving = false; return -1; }
-    uint64_t ns = delay < 0 ? UINT64_MAX : (uint64_t)delay;
+    uint64_t ns = delay < 0 ? IDLE_POLL_NS : (uint64_t)delay;
     if (deadline_ns) {
         uint64_t now = keel_monotonic_now_ns();
         uint64_t left = deadline_ns > now ? deadline_ns - now : 0;
@@ -268,8 +277,7 @@ void kova_tpc_shutdown(kova_tpc_group_t* g) {
     if (!atomic_exchange(&g->stopping, true)) {
         for (uint32_t i = 0; i < g->started; ++i) {
             atomic_fetch_or(&g->shards[i].publishers, CLOSED_BIT);
-            keel_reactor_t* r = g->shards[i].reactor;
-            if (r) kova_reactor_local_signal(r);
+            if (g->shards[i].reactor) wake_owner(&g->shards[i]);
         }
     }
     keel_os_mutex_unlock(&g->gate);
@@ -299,6 +307,12 @@ void kova_tpc_destroy(kova_tpc_group_t* g) {
 }
 
 kova_tpc_group_t* kova_tpc_start(uint32_t count, uint32_t capacity, bool strict) {
+    return kova_tpc_start_with_signal(count, capacity, strict, kova_reactor_local_signal);
+}
+
+kova_tpc_group_t* kova_tpc_start_with_signal(uint32_t count, uint32_t capacity, bool strict,
+                                             kova_tpc_signal_fn signal) {
+    if (!signal) return NULL;
     size_t n = count;
     if (!n || !capacity || n > (SIZE_MAX - sizeof(kova_tpc_group_t)) / sizeof(keel_sched_tpc_t))
         return NULL;
@@ -312,6 +326,7 @@ kova_tpc_group_t* kova_tpc_start(uint32_t count, uint32_t capacity, bool strict)
     }
     atomic_init(&g->stopping, false);
     g->count = count;
+    g->signal = signal;
     atomic_init(&g->cancel, false);
     g->strict = strict;
     uint32_t launched = 0;

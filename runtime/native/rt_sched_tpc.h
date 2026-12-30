@@ -8,6 +8,9 @@ typedef struct kova_tpc_group kova_tpc_group_t;
 /* Startup waits for every carrier. shutdown is idempotent. The external
  * owner joins once and destroys only after all borrowers have returned. */
 kova_tpc_group_t* kova_tpc_start(uint32_t count, uint32_t capacity, bool strict);
+typedef bool (*kova_tpc_signal_fn)(keel_reactor_t*);
+kova_tpc_group_t* kova_tpc_start_with_signal(uint32_t count, uint32_t capacity, bool strict,
+                                             kova_tpc_signal_fn signal);
 void kova_tpc_shutdown(kova_tpc_group_t* group);
 bool kova_tpc_join(kova_tpc_group_t* group);
 void kova_tpc_destroy(kova_tpc_group_t* group);
