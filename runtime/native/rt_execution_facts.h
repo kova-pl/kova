@@ -1,0 +1,35 @@
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+
+typedef struct KovaExecutionFactsViewV1 {
+    uint64_t task_id, cpu_ns, parked_ns, ready_ns, cleanup_ns, cascade_drop_ns;
+    uint64_t fuel;
+    uint32_t unknown_flags, capabilities;
+} KovaExecutionFactsViewV1;
+
+enum {
+    KOVA_FACT_CPU = 1, KOVA_FACT_PARKED = 2, KOVA_FACT_READY = 4,
+    KOVA_FACT_CLEANUP = 8, KOVA_FACT_DROP = 16, KOVA_FACT_ALL = 31,
+    KOVA_CAP_POLL = 1, KOVA_CAP_YIELD = 2, KOVA_CAP_MIGRATE = 4, KOVA_CAP_CANCEL = 8
+};
+
+typedef enum {
+    KOVA_FINISHED, KOVA_READY, KOVA_RUNNING, KOVA_PARKED, KOVA_CLEANUP, KOVA_DROP
+} KovaExecutionPhase;
+
+/* One exclusive owner, handed off with the task. CPU is inclusive of cleanup,
+ * which includes cascade Drop. No CPU interval crosses a worker handoff.
+ * UINT64_MAX denotes a missing sample. Unknown bits are sticky. */
+typedef struct {
+    KovaExecutionFactsViewV1 view;
+    uint64_t quantum, epoch_limit, start;
+    KovaExecutionPhase phase;
+} KovaExecutionMeter;
+
+void kova_meter_init(KovaExecutionMeter* meter, uint64_t id, uint64_t quantum,
+                     uint64_t epoch_limit);
+void kova_meter_transition(KovaExecutionMeter* meter, KovaExecutionPhase next,
+                           uint64_t monotonic_ns, uint64_t thread_ns);
+bool kova_meter_checkpoint(KovaExecutionMeter* meter, uint64_t cost, uint64_t epoch,
+                           uint32_t capabilities);
