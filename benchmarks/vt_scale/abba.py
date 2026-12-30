@@ -136,7 +136,7 @@ def matrix_specs(matrix: str) -> list[WorkloadSpec]:
             ),
             ("E1", configuration("E1", size=64, workers=1, policy="edf")),
             ("C1", configuration("C1", size=4, workers=1)),
-            ("P1", configuration("P1", size=512, workers=4)),
+            ("P1", configuration("P1", size=32768, workers=4)),
         ]
     elif matrix == "medium":
         rows = [

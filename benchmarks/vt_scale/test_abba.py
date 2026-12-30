@@ -751,6 +751,10 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(abba.default_blocks("full"), 10)
         self.assertEqual(abba.default_blocks("smoke"), 2)
         self.assertEqual(abba.default_blocks("medium"), 4)
+        smoke_p1 = next(
+            spec for spec in abba.matrix_specs("smoke") if spec.id == "P1"
+        )
+        self.assertEqual(smoke_p1.configuration["size"], 32768)
 
 
 class ReportValidationTests(unittest.TestCase):
