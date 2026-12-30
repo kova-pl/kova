@@ -166,13 +166,26 @@ class AllocatorMimallocContractTests(unittest.TestCase):
         self.assertIn('"-Wl,-u,_keel_mem_sys_pal_alloc"', ext)
         self.assertIn('"/INCLUDE:keel_mem_sys_pal_alloc"', ext)
         self.assertIn("if libs.alloc != \"\" {", ext)
-        # Finding #6: strict stack-size flag parsing & -Wl,-z,stack-size normalization.
+        # Finding #6: strict stack-size flag parsing & normalization of all single-token forms.
         has_ss = _fn_body(self.llvm_lower_link, "fn lil_has_stack_size_flag(")
         self.assertIn("lil_extract_stack_size_value(arg)", has_ss)
         self.assertIn("lil_is_valid_stack_size_num(", has_ss)
+        extract_ss = _fn_body(self.llvm_lower_link, "fn lil_extract_stack_size_value(")
+        for prefix in ('"-Wl,-z,stack-size="', '"-Wl,-zstack-size="', '"-zstack-size="', '"-z,stack-size="'):
+            self.assertIn(prefix, extract_ss)
         append_in = _fn_body(self.llvm_lower_link, "pub fn lil_append_inputs(")
-        self.assertIn('str_starts_with(arg, "-Wl,-z,stack-size=")', append_in)
+        self.assertIn("else if lil_extract_stack_size_value(arg) != \"\"", append_in)
+        self.assertNotIn('str_starts_with(arg, "-Wl,-z,stack-size=")', append_in)
+        self.assertIn('args.push("-z")', append_in)
         self.assertIn('args.push("stack-size=" + lil_extract_stack_size_value(arg))', append_in)
+        # R2: print-link-args forwards --link-lib into rt_opts.libraries so stack-size overrides suppress default.
+        parse_tool = _fn_body(self.driver_cli, "fn driver_parse_tool(")
+        self.assertIn('name == "--link-lib"', parse_tool)
+        self.assertIn("let allow_dash = link_args && name == \"--link-lib\"", parse_tool)
+        self.assertIn('if opt.name == "--link-lib" && opt.value != ""', self.driver_link_args)
+        self.assertIn("libraries: libraries.into_string()", self.driver_link_args)
+        self.assertIn("pub libraries: String", self.llvm_lower_link)
+        self.assertIn("libraries: opts.libraries,", ext)
 
     def test_cache_keys_and_query_fingerprints_untouched(self) -> None:
         shard_key = _fn_body(self.qbuild, "fn qbuild_shard_cache_key_ext(")
