@@ -327,17 +327,16 @@ void initialize_targets() {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
-#if defined(LLVM_BUILD_LLVM_DYLIB) && !defined(_WIN32)
-#if defined(__aarch64__)
-        constexpr std::string_view other_arch = "X86";
-#else
-        constexpr std::string_view other_arch = "AArch64";
-#endif
-#define LLVM_TARGET(Name) if constexpr (std::string_view(#Name) == other_arch) { \
+#define KOVA_ARCH_STR_(x) #x
+#define KOVA_ARCH_STR(x) KOVA_ARCH_STR_(x)
+        constexpr std::string_view native_arch = KOVA_ARCH_STR(LLVM_NATIVE_ARCH);
+#define LLVM_TARGET(Name) if constexpr (std::string_view(#Name) != native_arch && \
+            (std::string_view(#Name) == "AArch64" || std::string_view(#Name) == "X86")) { \
             LLVMInitialize##Name##TargetInfo(); LLVMInitialize##Name##Target(); \
             LLVMInitialize##Name##TargetMC(); LLVMInitialize##Name##AsmPrinter(); }
 #include <llvm/Config/Targets.def>
-#endif
+#undef KOVA_ARCH_STR_
+#undef KOVA_ARCH_STR
 #ifdef KOVA_LLVM_BRIDGE_HAS_WASM
         LLVMInitializeWebAssemblyTargetInfo();
         LLVMInitializeWebAssemblyTarget();
