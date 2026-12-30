@@ -48,14 +48,27 @@ fn scan(pool: CbpirInternPool, graph: CallGraph, id: i64) -> (WorkCost, bool) {
         return (unknown_work(), false)
     }
     let pod = pool.pods.index_get(builtin.to[i64](f.pod_index))
+    let mut work = fixed_work(builtin.to[i64](pod.insts_len) + 1)
+    // Each row is budgeted once. Replaying a statement can also replay
+    // operands and callees, so one extra unit per reference is insufficient.
+    let seen = DomainVec[bool].with_capacity(builtin.to[i64](pod.insts_len))
+    defer seen.destroy()
+    for j in 0..builtin.to[i64](pod.insts_len) { seen.push(false) }
     for j in 0..builtin.to[i64](pod.blocks_len) {
         let block = pool.blocks.index_get(builtin.to[i64](pod.blocks_start) + j)
+        for k in 0..builtin.to[i64](block.insts_len) {
+            let row = builtin.to[i64](pool.extra_u32.index_get(builtin.to[i64](block.insts_start) + k))
+            if seen.index_get(row) {
+                work = unknown_work()
+                break
+            }
+            seen.set(row, true)
+        }
         if block.cleanups_len != 0 || (block.flags & CBPIR_BLKF_DEFERRED) != 0 {
             graph.record(id, EFFECT_DROP | EFFECT_UNKNOWN)
         }
     }
     let mut loops = 0
-    let mut work = fixed_work(builtin.to[i64](pod.insts_len) + 1)
     for j in 0..builtin.to[i64](pod.insts_len) {
         let ins = pool.insts.index_get(builtin.to[i64](pod.insts_start) + j)
         let op = ins.opcode

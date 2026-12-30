@@ -4,7 +4,7 @@ import stage1.progress.point_caps.{POLL}
 import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
 import stage1.kova_hir_borrow.{lower_source_to_hir}
 import stage1.pir.hir_to_cbpir.{hir_emit_cbpir}
-import stage1.pir.cbpir_format.{cbpir_decode_to_pool, CBPIR_NONE}
+import stage1.pir.cbpir_format.{cbpir_decode_to_pool, CBPIR_NONE, CBPIR_OP_UPDATE}
 import stage1.pir.cbpir_verify.{cbpir_verify}
 import stage1.progress.progress_facts.{progress_points, verify_progress}
 import stage1.progress.total_effect.{EFFECT_DROP, EFFECT_UNKNOWN, EFFECT_DYNAMIC, EFFECT_EXTERN}
@@ -75,4 +75,47 @@ fn compiler_points() {
     assert(!verify_progress(pool, points))
     let _ = points.pop()
     assert(!verify_progress(pool, points))
+}
+
+@test("verified repeated UPDATE references invalidate a single-execution bound")
+fn repeated_update() {
+    let src = "package demo\npub fn bump() -> i64 { let mut n = 0; n += 1; return n }\n"
+    let exports = PkgExports.empty()
+    defer exports.destroy()
+    let hir = lower_source_to_hir(src, "demo.kova", 1, exports, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_eq(hir.error_count(), 0)
+    let blob = hir_emit_cbpir(hir, true) catch err { assert_msg(false, err); return }
+    defer blob.destroy()
+    let (pool, header) = cbpir_decode_to_pool(blob) catch err { assert_msg(false, err); return }
+    defer pool.destroy()
+    let original = progress_points(pool)
+    defer original.destroy()
+    assert(original.index_get(0).bounded)
+    let pod = pool.pods.index_get(0)
+    let entry = builtin.to[i64](pod.blocks_start + pod.entry_block)
+    let mut block = pool.blocks.index_get(entry)
+    let start = builtin.truncate[u32](pool.extra_u32.len())
+    let mut repeated = false
+    for j in 0..builtin.to[i64](block.insts_len) {
+        let row = pool.extra_u32.index_get(builtin.to[i64](block.insts_start) + j)
+        pool.extra_u32.push(row)
+        if pool.insts.index_get(builtin.to[i64](pod.insts_start + row)).opcode == CBPIR_OP_UPDATE {
+            for k in 0..64 { pool.extra_u32.push(row) }
+            repeated = true
+        }
+    }
+    assert(repeated)
+    block.insts_start = start
+    block.insts_len += 64
+    pool.blocks.set(entry, block)
+    let changed = pool.serialize(header.module_flags, header.pkg_name_sym, header.entry_fn_id, true) catch err { assert_msg(false, err); return }
+    defer changed.destroy()
+    let report = cbpir_verify(changed) catch err { assert_msg(false, err); return }
+    defer report.destroy()
+    let points = progress_points(pool)
+    defer points.destroy()
+    assert(!points.index_get(0).bounded)
+    assert(verify_progress(pool, points))
+    assert(!verify_progress(pool, original))
 }
