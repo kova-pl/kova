@@ -54,10 +54,24 @@ fn check_view(pool: CbpirInternPool, checksum: bool) -> Result[void, String] {
         assert(cbpir_shard_body_digest(view, sh)? ==
                cbpir_shard_fn_digest_with_blob(blob, other.fn_ids, other.defines_vtables))
     }
+    // The same FuncIds have a different hot link symbol in the supplied blob.
+    let mut helper = decoded.funcs.index_get(1)
+    helper.link_sym = decoded.intern_sym("helper.hot")?
+    let _ = decoded.funcs.set(1, helper)
+    let renamed = decoded.serialize(0, CBPIR_NONE, 0, checksum)?
+    defer renamed.drop()
+    let hot = DomainMap[String, bool].new()
+    defer hot.drop()
+    let _ = hot.insert("helper.hot", true)
+    cbpir_cluster_hot(renamed, shards, hot)?
+    assert(shards.len() == 1 && shards.index_get(0).fn_ids.len() == 2)
+
     // End the view lifetime before corrupting the checksum or directory.
     let at: i64 = if checksum { 40 } else { 64 }
     blob.set(at, (blob.at(at) ?? 0) ^ 1) catch { return Err("mutation failed") }
     assert(cbpir_validate_blob(blob).is_err())
+    assert(cbpir_cluster_hot(blob, raw, hot).is_err())
+    assert(raw.len() == 2)
     assert(cbpir_partition_cgus(blob, 4, opts).is_err())
     assert(cbpir_decode_to_pool(blob).is_err())
     return Ok(void)
