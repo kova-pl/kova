@@ -1292,15 +1292,24 @@ static int64_t tls_config_create(const tls_settings_t* settings, const char* alp
 
 #if defined(_WIN32)
     if (tls_provider == TLS_PROVIDER_SCHANNEL) {
-        config->schannel = true;
-        if (server || cert_file || key_file) goto fail;
+        if (server || cert_file || key_file) {
+            keel_os_mutex_destroy(&config->session_gate);
+            free(config);
+            return KEEL_TLS_BAD_CONFIG;
+        }
         int32_t error = 0;
         config->schannel_ctx = keel_tls_schannel_client_ctx_create_files(
             config->settings.ca_file, NULL, NULL,
             config->settings.minimum_version,
             alpn_length ? config->alpn : NULL, (size_t)alpn_length,
             1, &error);
-        if (!config->schannel_ctx) goto fail;
+        if (!config->schannel_ctx) {
+            const keel_tls_status_t status = tls_schannel_status(error);
+            keel_os_mutex_destroy(&config->session_gate);
+            free(config);
+            return status;
+        }
+        config->schannel = true;
         return (int64_t)(intptr_t)config;
     }
 #endif
