@@ -1,0 +1,37 @@
+package tests.g11.admission_regression
+
+import std.task.{AdmissionMgr, AdmissionPolicy, DomainPressure, ProgressProvider}
+
+struct Pressure { pending: i64 }
+
+impl ProgressProvider for Pressure {
+    pub fn sample_pressure(self) -> DomainPressure {
+        return DomainPressure { pending_reclaim: self.pending, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
+    }
+}
+
+@test("unregister immediately removes unknown cached pressure")
+fn unregister_unknown() {
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 1, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 1,
+    })
+    let Some(move registration) = mgr.register_provider(Pressure { pending: 0 }) else { assert(false); return }
+    assert(mgr.try_acquire().is_err())
+    registration.unregister()
+    let permit = mgr.try_acquire() catch { assert(false); return }
+    permit.complete()
+}
+
+@test("unregister removes only the detached provider contribution")
+fn unregister_one_of_two() {
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 1, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 2,
+    })
+    let Some(move first) = mgr.register_provider(Pressure { pending: 1 }) else { assert(false); return }
+    let Some(move second) = mgr.register_provider(Pressure { pending: 1 }) else { assert(false); return }
+    assert_eq(mgr.snapshot().reclaim_backlog, 2)
+    first.unregister()
+    let permit = mgr.try_acquire() catch { assert(false); return }
+    permit.complete()
+    second.unregister()
+}

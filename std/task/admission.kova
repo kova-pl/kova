@@ -82,6 +82,7 @@ struct ProviderSlot {
     state: i64,
     generation: u64,
     provider: Option[ProviderCell],
+    cached_backlog: i64,
 }
 
 // Box the concrete value only after switching away from the caller's
@@ -165,9 +166,11 @@ impl ProviderRegistration {
             slot.state = PROVIDER_EMPTY
             detached = slot.provider
             slot.provider = None
+            slot.cached_backlog = 0
             admission_provider_write(self.providers, self.slot, slot)
             let mut state = admission_state(self.state)
             state.provider_revision += 1
+            state.cached_reclaim_backlog = admission_cached_backlog(state.providers)
             admission_store(self.state, state)
         }
         unsafe { keel_sync_resource_publish(gate, builtin.lossy_to[usize](self.state), 0) }
@@ -220,6 +223,19 @@ fn admission_provider_write(address: usize, index: i64, slot: ProviderSlot) -> v
     unsafe { ptr_store[ProviderSlot](builtin.lossy_to[i64](admission_provider_slot(address, index)), 0, slot) }
 }
 
+// Called under the admission gate; unknown providers contribute saturated pressure.
+fn admission_cached_backlog(providers: usize) -> i64 {
+    if providers == 0 { return 0 }
+    let mut total: i64 = 0
+    for index in 0..ADMISSION_PROVIDER_SLOTS {
+        let slot = admission_provider_read(providers, builtin.lossy_to[i64](index))
+        if slot.state == PROVIDER_LIVE && slot.cached_backlog > 0 {
+            total = total.checked_add(slot.cached_backlog) ?? { 9223372036854775807 }
+        }
+    }
+    return total
+}
+
 fn admission_limit(state: AdmissionState) -> i64 {
     if !state.adaptive_mode { return state.policy.max_inflight }
     if state.in_fallback { return builtin.lossy_to[i64](state.adaptive_initial_limit) }
@@ -266,7 +282,17 @@ fn admission_pressure(address: i64, mut gate: usize, mut state: AdmissionState) 
             }
         }
         // Only a scan that never unlocked has a consistent total and count.
-        if !missing { return (total, count) }
+        if !missing {
+            for index in 0..ADMISSION_PROVIDER_SLOTS {
+                let position = builtin.lossy_to[i64](index)
+                let mut slot = admission_provider_read(state.providers, position)
+                if slot.state == PROVIDER_LIVE && slot.generation == generations[index] {
+                    slot.cached_backlog = pending[index]
+                    admission_provider_write(state.providers, position, slot)
+                }
+            }
+            return (total, count)
+        }
         if rounds >= ADMISSION_PROVIDER_SLOTS { return (9223372036854775807, count) }
         rounds += 1
     }
@@ -610,7 +636,7 @@ impl AdmissionMgr {
             let mut index: i64 = 0
             while index < builtin.lossy_to[i64](ADMISSION_PROVIDER_SLOTS) {
                 admission_provider_write(state.providers, index, ProviderSlot {
-                    state: PROVIDER_EMPTY, generation: 0, provider: None,
+                    state: PROVIDER_EMPTY, generation: 0, provider: None, cached_backlog: 0,
                 })
                 index += 1
             }
@@ -641,7 +667,7 @@ impl AdmissionMgr {
             state.cached_reclaim_backlog = 9223372036854775807
         }
         admission_provider_write(state.providers, found, ProviderSlot {
-            state: PROVIDER_LIVE, generation: generation, provider: Some(cell),
+            state: PROVIDER_LIVE, generation: generation, provider: Some(cell), cached_backlog: 9223372036854775807,
         })
         admission_store(self.state, state)
         unsafe { keel_sync_resource_unlock(gate) }
