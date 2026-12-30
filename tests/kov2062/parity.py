@@ -77,10 +77,11 @@ for (let i = 0; i < 13; i++) console.log(e.folded(i));
 
 
 def check_pir(path):
-    funcs = _parse_cbpir(path.read_bytes())["funcs"]
+    ir = _parse_cbpir(path.read_bytes())
+    funcs = ir["funcs"]
 
     def calls(fn):
-        return [list(funcs)[inst["op2"]] for inst in funcs[fn]["insts"]
+        return [ir["function_names"][inst["op2"]] for inst in funcs[fn]["insts"]
                 if inst["opcode"] == CALL_RESOLVED]
 
     # A raw aggregate comparison here would hand user equality to emit_equal.

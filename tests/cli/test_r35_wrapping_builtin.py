@@ -146,12 +146,15 @@ def _parse_cbpir(blob: bytes) -> dict:
 
     fn_stride, fn_off, fn_cnt = sections[CBPIR_SEC_FUNCDECLTAB]
     funcs: dict[str, dict] = {}
+    # Resolved call IDs index declarations, including repeated display names.
+    function_names = []
     for i in range(fn_cnt):
         vals = struct.unpack_from("<10IQ", blob, fn_off + i * fn_stride)
         name_sym = vals[0]
         ret_type = vals[3]
         pod_index = vals[9]
         name = symbols[name_sym] if name_sym < len(symbols) else ""
+        function_names.append(name)
         fn_insts: list[dict[str, int]] = []
         spans_start = 0
         spans_len = 0
@@ -176,6 +179,7 @@ def _parse_cbpir(blob: bytes) -> dict:
         "type_kinds": type_kinds,
         "spans": spans,
         "funcs": funcs,
+        "function_names": function_names,
     }
 
 
