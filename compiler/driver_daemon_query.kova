@@ -20,7 +20,6 @@ import kova_query_scan
 import kova_std_sysroot
 import runtime_abi
 import stage1.storage.map.{DomainMap}
-import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
 import std.mem.{ArenaMgr}
@@ -128,7 +127,7 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
                 workspaces.set(j, workspaces.index_get(j + 1))
                 j += 1
             }
-            let response = workspace_response(active, req.cwd, path, bundle)
+            let response = workspace_response(mut active, req.cwd, path, bundle)
             workspaces.set(j, active)
             return response
         }
@@ -145,9 +144,8 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
         workspace_drop(victim)
     }
     let workspace_arena = ArenaMgr.unbounded()
-    // Each workspace owns its cache. Sharing the owning DomainVec here leaves
-    // two WorkspaceDb values pointing at the same allocation and the next
-    // request can observe a dropped or mutated cache.
+    // Keep only compact per-workspace metadata; QueryDb owns the authoritative
+    // incremental state and full check responses are never mirrored here.
     let cache = with (mem: workspace_arena) { flat_cas_new() }
     let shared_loads = if workspaces.is_empty() && bundle != "" { 1 } else { 0 }
     let shared_hits = if !workspaces.is_empty() && workspaces.index_get(0).shared_sysroot_key == bundle { 1 } else { 0 }
@@ -173,23 +171,15 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
             rehydrate_events: 0,
         }
     }
-    let response = workspace_response(ws, req.cwd, path, bundle)
+    let response = workspace_response(mut ws, req.cwd, path, bundle)
     workspaces.push(ws)
     return response
 }
 
 fn workspace_response(mut ws: WorkspaceDb, cwd: String, path: String, bundle: String) -> String {
-    let source = unsafe { keel_read_file(path) }
-    let key = flat_cas_key("query_pkg", sha256_hex(source), "", ws.key.target, ws.key.mode)
-    let _ = flat_cas_store_contains(ws.flat_cas, key)
     let resp = daemon_query_check_entry(ws.arena, ws.state, ws.compiler_exe, cwd, path, bundle, ws.key.target)
     defer daemon_query_check_response_destroy(resp)
-    let encoded = daemon_encode_query_check_response(resp)
-    if let Ok(blob) = DomainBytes.owned_from_str(encoded) {
-        let _ = flat_cas_store_put(ws.flat_cas, key, blob)
-        blob.drop()
-    }
-    return encoded
+    return daemon_encode_query_check_response(resp)
 }
 
 fn daemon_query_config_from_env() -> QueryDbConfig {
@@ -878,6 +868,12 @@ pub fn daemon_query_memory_stats_json(workspaces: DomainVec[WorkspaceDb]) -> Str
     let mut shared_modules: i64 = 0
     let mut dehydrate_events: i64 = 0
     let mut rehydrate_events: i64 = 0
+    let mut flat_entries: i64 = 0
+    let mut flat_bytes_used: i64 = 0
+    let mut flat_bytes_limit: i64 = 0
+    let mut flat_hits: i64 = 0
+    let mut flat_misses: i64 = 0
+    let mut flat_evictions: i64 = 0
     for ws in workspaces {
         if ws.dehydrated { dehydrated += 1 } else { hydrated += 1 }
         shared_loads += ws.shared_sysroot_loads
@@ -885,9 +881,22 @@ pub fn daemon_query_memory_stats_json(workspaces: DomainVec[WorkspaceDb]) -> Str
         if ws.shared_sysroot_modules > shared_modules { shared_modules = ws.shared_sysroot_modules }
         dehydrate_events += ws.dehydrate_events
         rehydrate_events += ws.rehydrate_events
+        let flat = flat_cas_store_stats(ws.flat_cas)
+        flat_entries += flat.entries
+        flat_bytes_used += flat.bytes_used
+        flat_bytes_limit += flat.bytes_limit
+        flat_hits += flat.hits
+        flat_misses += flat.misses
+        flat_evictions += flat.evictions
     }
-    let flat = if workspaces.is_empty() { flat_cas_global_stats() } else {
-        flat_cas_store_stats(workspaces.index_get(0).flat_cas)
+    if workspaces.is_empty() {
+        let flat = flat_cas_global_stats()
+        flat_entries = flat.entries
+        flat_bytes_used = flat.bytes_used
+        flat_bytes_limit = flat.bytes_limit
+        flat_hits = flat.hits
+        flat_misses = flat.misses
+        flat_evictions = flat.evictions
     }
     return "{\"shared_sysroot_loads\":" + i64_text(shared_loads) +
         ",\"shared_sysroot_hits\":" + i64_text(shared_hits) +
@@ -897,12 +906,12 @@ pub fn daemon_query_memory_stats_json(workspaces: DomainVec[WorkspaceDb]) -> Str
         ",\"workspaces_dehydrated\":" + i64_text(dehydrated) +
         ",\"dehydrate_events\":" + i64_text(dehydrate_events) +
         ",\"rehydrate_events\":" + i64_text(rehydrate_events) +
-        ",\"flat_cas_entries\":" + i64_text(flat.entries) +
-        ",\"flat_cas_bytes_used\":" + i64_text(flat.bytes_used) +
-        ",\"flat_cas_bytes_limit\":" + i64_text(flat.bytes_limit) +
-        ",\"flat_cas_hits\":" + i64_text(flat.hits) +
-        ",\"flat_cas_misses\":" + i64_text(flat.misses) +
-        ",\"flat_cas_evictions\":" + i64_text(flat.evictions) + "}"
+        ",\"flat_cas_entries\":" + i64_text(flat_entries) +
+        ",\"flat_cas_bytes_used\":" + i64_text(flat_bytes_used) +
+        ",\"flat_cas_bytes_limit\":" + i64_text(flat_bytes_limit) +
+        ",\"flat_cas_hits\":" + i64_text(flat_hits) +
+        ",\"flat_cas_misses\":" + i64_text(flat_misses) +
+        ",\"flat_cas_evictions\":" + i64_text(flat_evictions) + "}"
 }
 
 pub fn daemon_query_render_check_output(resp: DaemonQueryCheckResponse, json_mode: bool,

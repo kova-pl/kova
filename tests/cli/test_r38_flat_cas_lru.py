@@ -231,11 +231,97 @@ fn test_owned_copy_and_capacity_limits() {
     emit_bool("owned_after_clear_contains", flat_cas_store_contains(store, "o1"))
 }
 
+fn test_growing_replacement_near_capacity() {
+    let quarter: i64 = 262144
+
+    let exact_store = flat_cas_new()
+    let _ = put_sized(exact_store, "e1", quarter, 1)
+    let _ = put_sized(exact_store, "e2", quarter, 2)
+    let _ = put_sized(exact_store, "e3", quarter, 3)
+    let _ = put_sized(exact_store, "grow_exact", 200000, 4)
+    emit_stats("replace_exact_before", flat_cas_store_stats(exact_store))
+    emit_bool("replace_exact_ok", put_sized(exact_store, "grow_exact", quarter, 5))
+    emit_stats("replace_exact_after", flat_cas_store_stats(exact_store))
+    emit_bool("replace_exact_has_e1", flat_cas_store_contains(exact_store, "e1"))
+    emit_bool("replace_exact_has_grow", flat_cas_store_contains(exact_store, "grow_exact"))
+    flat_cas_store_clear(exact_store)
+
+    let evict_store = flat_cas_new()
+    let _ = put_sized(evict_store, "r1", quarter, 11)
+    let _ = put_sized(evict_store, "r2", quarter, 12)
+    let _ = put_sized(evict_store, "r3", quarter, 13)
+    let _ = put_sized(evict_store, "saved", 200000, 14)
+    let _ = put_sized(evict_store, "grow", 1000, 15)
+    emit_stats("replace_evict_before", flat_cas_store_stats(evict_store))
+    emit_bool("replace_evict_ok", put_sized(evict_store, "grow", quarter, 16))
+    emit_stats("replace_evict_after", flat_cas_store_stats(evict_store))
+    emit_bool("replace_evict_has_r1", flat_cas_store_contains(evict_store, "r1"))
+    emit_bool("replace_evict_has_r2", flat_cas_store_contains(evict_store, "r2"))
+    emit_bool("replace_evict_has_r3", flat_cas_store_contains(evict_store, "r3"))
+    emit_bool("replace_evict_has_saved", flat_cas_store_contains(evict_store, "saved"))
+    emit_bool("replace_evict_has_grow", flat_cas_store_contains(evict_store, "grow"))
+    flat_cas_store_clear(evict_store)
+
+    let failed_store = flat_cas_new()
+    let _ = put_sized(failed_store, "keep", 128, 21)
+    let _ = put_sized(failed_store, "grow_fail", 64, 22)
+    emit_stats("replace_failed_before", flat_cas_store_stats(failed_store))
+    emit_bool("replace_failed_rejected", put_sized(failed_store, "grow_fail", quarter + 1, 23))
+    emit_stats("replace_failed_after", flat_cas_store_stats(failed_store))
+    emit_bool("replace_failed_keep_present", flat_cas_store_contains(failed_store, "keep"))
+    emit_bool("replace_failed_old_present", flat_cas_store_contains(failed_store, "grow_fail"))
+    let old = flat_cas_store_get(failed_store, "grow_fail")
+    match old {
+        Some(move blob) => {
+            emit_i64("replace_failed_old_len", blob.len())
+            blob.drop()
+        },
+        None => {
+            emit_i64("replace_failed_old_len", -1)
+        },
+    }
+    flat_cas_store_clear(failed_store)
+}
+
+fn test_growing_replacement_of_oldest_entry() {
+    let store = flat_cas_new()
+    let quarter: i64 = 262144
+
+    // grow_oldest is inserted first, so it is the oldest entry when replaced.
+    let _ = put_sized(store, "grow_oldest", 1000, 31)
+    let _ = put_sized(store, "old_q1", quarter, 32)
+    let _ = put_sized(store, "old_q2", quarter, 33)
+    let _ = put_sized(store, "old_q3", quarter, 34)
+    let _ = put_sized(store, "old_extra", 200000, 35)
+    emit_stats("replace_oldest_before", flat_cas_store_stats(store))
+    emit_bool("replace_oldest_ok", put_sized(store, "grow_oldest", quarter, 36))
+    emit_stats("replace_oldest_after", flat_cas_store_stats(store))
+
+    let replaced = flat_cas_store_get(store, "grow_oldest")
+    match replaced {
+        Some(move blob) => {
+            emit_i64("replace_oldest_len", blob.len())
+            blob.drop()
+        },
+        None => {
+            emit_i64("replace_oldest_len", -1)
+        },
+    }
+    emit_bool("replace_oldest_has_grow", flat_cas_store_contains(store, "grow_oldest"))
+    emit_bool("replace_oldest_has_q1", flat_cas_store_contains(store, "old_q1"))
+    emit_bool("replace_oldest_has_q2", flat_cas_store_contains(store, "old_q2"))
+    emit_bool("replace_oldest_has_q3", flat_cas_store_contains(store, "old_q3"))
+    emit_bool("replace_oldest_has_extra", flat_cas_store_contains(store, "old_extra"))
+    flat_cas_store_clear(store)
+}
+
 fn run_cases() -> i64 {
     test_get_refreshes_lru()
     test_contains_refreshes_lru()
     test_mixed_hits_misses_and_overwrite()
     test_owned_copy_and_capacity_limits()
+    test_growing_replacement_near_capacity()
+    test_growing_replacement_of_oldest_entry()
     return 0
 }
 
@@ -307,6 +393,21 @@ class FlatCasLruSourceContractTests(unittest.TestCase):
         source = CAS.read_text(encoding="utf-8")
         self.assertIn("entry.last_used = stamp", source)
         self.assertIn("slots.index_set(index, entry)", source)
+
+    def test_replacement_shares_budget_and_preserves_old_entry_on_failure(self) -> None:
+        source = CAS.read_text(encoding="utf-8")
+        put_fn = _extract_fn(source, "flat_cas_store_put")
+        reject_idx = put_fn.find("incoming_size > counts.bytes_limit / 4")
+        copy_idx = put_fn.find("slice_owned")
+        self.assertNotEqual(reject_idx, -1)
+        self.assertLess(reject_idx, copy_idx, "oversized replacement must fail before copying or mutating")
+        self.assertIn("reclaimed", put_fn)
+        self.assertIn("while counts.bytes_used - reclaimed + size > counts.bytes_limit", put_fn)
+        self.assertIn("flat_cas_evict_one_except(store, existing)", put_fn)
+        self.assertIn("if existing >= 0 { existing = flat_cas_find(store, key) }", put_fn)
+        self.assertIn("if !flat_cas_evict_one_except(store, existing)", put_fn)
+        self.assertIn("counts.bytes_used -= old.blob.len()", put_fn)
+        self.assertIn("old.blob.drop()", put_fn)
 
 
 class FlatCasLruRuntimeTests(unittest.TestCase):
@@ -441,6 +542,46 @@ class FlatCasLruRuntimeTests(unittest.TestCase):
 
         self.assertEqual(self.stats["owned_after_clear"], (0, 0, 1048576, 3, 0, 3, 0))
         self.assertFalse(self.bools["owned_after_clear_contains"])
+
+    def test_growing_replacement_near_capacity_stays_within_budget(self) -> None:
+        self.assertEqual(self.stats["replace_exact_before"], (4, 986432, 1048576, 0, 0, 4, 0))
+        self.assertTrue(self.bools["replace_exact_ok"])
+        self.assertEqual(self.stats["replace_exact_after"], (4, 1048576, 1048576, 0, 0, 5, 0))
+        self.assertLessEqual(self.stats["replace_exact_after"][1], self.stats["replace_exact_after"][2])
+        self.assertTrue(self.bools["replace_exact_has_e1"])
+        self.assertTrue(self.bools["replace_exact_has_grow"])
+
+        self.assertEqual(self.stats["replace_evict_before"], (5, 987432, 1048576, 0, 0, 5, 0))
+        self.assertTrue(self.bools["replace_evict_ok"])
+        self.assertEqual(self.stats["replace_evict_after"], (4, 986432, 1048576, 0, 0, 6, 1))
+        self.assertLessEqual(self.stats["replace_evict_after"][1], self.stats["replace_evict_after"][2])
+        self.assertFalse(self.bools["replace_evict_has_r1"])
+        self.assertTrue(self.bools["replace_evict_has_r2"])
+        self.assertTrue(self.bools["replace_evict_has_r3"])
+        self.assertTrue(self.bools["replace_evict_has_saved"])
+        self.assertTrue(self.bools["replace_evict_has_grow"])
+
+        self.assertEqual(self.stats["replace_failed_before"], (2, 192, 1048576, 0, 0, 2, 0))
+        self.assertFalse(self.bools["replace_failed_rejected"])
+        self.assertEqual(self.stats["replace_failed_after"], (2, 192, 1048576, 0, 0, 3, 0))
+        self.assertTrue(self.bools["replace_failed_keep_present"])
+        self.assertTrue(self.bools["replace_failed_old_present"])
+        self.assertEqual(self.ints["replace_failed_old_len"], 64)
+
+    def test_growing_replacement_of_oldest_entry_is_not_evicted(self) -> None:
+        self.assertEqual(self.stats["replace_oldest_before"], (5, 987432, 1048576, 0, 0, 5, 0))
+        self.assertTrue(self.bools["replace_oldest_ok"])
+        self.assertEqual(self.stats["replace_oldest_after"], (4, 986432, 1048576, 0, 0, 6, 1))
+        self.assertLessEqual(
+            self.stats["replace_oldest_after"][1],
+            self.stats["replace_oldest_after"][2],
+        )
+        self.assertEqual(self.ints["replace_oldest_len"], 262144)
+        self.assertTrue(self.bools["replace_oldest_has_grow"])
+        self.assertFalse(self.bools["replace_oldest_has_q1"])
+        self.assertTrue(self.bools["replace_oldest_has_q2"])
+        self.assertTrue(self.bools["replace_oldest_has_q3"])
+        self.assertTrue(self.bools["replace_oldest_has_extra"])
 
 
 if __name__ == "__main__":
