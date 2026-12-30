@@ -28,3 +28,18 @@ def process_cpu_ns(pid):
         stat = open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()
         return (int(stat[11]) + int(stat[12])) * 1_000_000_000 // os.sysconf('SC_CLK_TCK')
     raise RuntimeError(f'live process CPU sampling unsupported on {sys.platform}')
+
+
+def cpu_comparisons(measurements):
+    """Compare matching single-run default and off CPU samples without guessing missing data."""
+    off = {tuple(sorted(m['configuration'].items())): m['steady_cpu_ns']
+           for m in measurements if m['tier'] == 'off'}
+    comparisons = []
+    for sample in measurements:
+        if sample['tier'] != 'default':
+            continue
+        baseline = off.get(tuple(sorted(sample['configuration'].items())))
+        percent = None if not baseline else (sample['steady_cpu_ns'] / baseline - 1) * 100
+        comparisons.append(dict(configuration=sample['configuration'], default_vs_off_percent=percent,
+                                passes_3_percent=None if percent is None else percent <= 3))
+    return comparisons

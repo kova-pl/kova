@@ -13,7 +13,7 @@ import time
 
 from http_adapter import measure
 from report import make_report, write_report
-from process_cpu import process_cpu_ns
+from process_cpu import cpu_comparisons, process_cpu_ns
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / 'workloads' / 'http_server.kova'
@@ -134,7 +134,7 @@ def main():
                     source_sha256=hashlib.sha256(SOURCE.read_bytes()).hexdigest(),
                     duration_seconds=args.duration, arrival_rate=args.rate,
                     note='Four warm-up requests precede measurement; live server CPU is sampled across the measurement window.',
-                    measurements=measurements)
+                    cpu_comparisons=cpu_comparisons(measurements), measurements=measurements)
     (output / 'http-measurements.json').write_text(json.dumps(metadata, indent=2, allow_nan=False) + '\n')
 
 

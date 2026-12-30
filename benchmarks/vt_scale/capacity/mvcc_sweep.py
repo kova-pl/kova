@@ -12,7 +12,7 @@ import time
 
 from core import run_open_loop, summarize
 from report import make_report, write_report
-from process_cpu import process_cpu_ns
+from process_cpu import cpu_comparisons, process_cpu_ns
 
 HERE = Path(__file__).resolve().parent
 SOURCE = HERE / 'workloads' / 'mvcc_compaction.kova'
@@ -115,7 +115,7 @@ def main():
                     duration_seconds=args.duration, arrival_rate=args.rate,
                     note='One shared engine per case; four warm-up cycles precede the measured window. '
                          'CPU is sampled on the live engine around that window.',
-                    measurements=samples)
+                    cpu_comparisons=cpu_comparisons(samples), measurements=samples)
     (output / 'mvcc-measurements.json').write_text(json.dumps(metadata, indent=2, allow_nan=False) + '\n')
 
 

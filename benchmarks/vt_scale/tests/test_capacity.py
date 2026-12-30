@@ -210,6 +210,20 @@ class LiveProcessCpuTests(unittest.TestCase):
         self.assertGreater(elapsed, expected * .7)
         self.assertLess(elapsed, expected * 1.3)
 
+    def test_cpu_comparison_matches_configuration_and_handles_zero(self):
+        sys.path.insert(0, str(path.parent))
+        from process_cpu import cpu_comparisons
+        a = dict(concurrency=1, memory_bytes=4096, compaction_budget=0)
+        b = dict(concurrency=2, memory_bytes=8192, compaction_budget=0)
+        samples = [dict(tier='off', configuration=a, steady_cpu_ns=100),
+                   dict(tier='off', configuration=b, steady_cpu_ns=0),
+                   dict(tier='default', configuration=b, steady_cpu_ns=5),
+                   dict(tier='default', configuration=a, steady_cpu_ns=104)]
+        result = cpu_comparisons(samples)
+        self.assertIsNone(result[0]['passes_3_percent'])
+        self.assertAlmostEqual(result[1]['default_vs_off_percent'], 4)
+        self.assertFalse(result[1]['passes_3_percent'])
+
 class NativeHttpProbeTests(unittest.TestCase):
     def test_connection_accounting_and_telemetry_tiers(self):
         import http.client
