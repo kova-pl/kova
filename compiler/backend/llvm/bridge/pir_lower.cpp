@@ -420,17 +420,13 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
     }
-    std::vector<bool> fn_in_vtable(view_.func_count, false);
     for (uint32_t gi = 0; gi < view_.global_count; ++gi) {
         const auto& g = view_.globals[gi];
         if (g.kind == CBPIR_GLOBAL_VTABLE &&
             static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) <= view_.extra_u32_count) {
             for (uint32_t mi = 0; mi < g.extra_len; ++mi) {
                 uint32_t mfn = view_.extra_u32[g.extra_start + mi];
-                if (mfn < view_.func_count) {
-                    fn_addr_taken[mfn] = true;
-                    fn_in_vtable[mfn] = true;
-                }
+                if (mfn < view_.func_count) fn_addr_taken[mfn] = true;
             }
         }
     }
@@ -684,10 +680,10 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         const bool was_may_suspend =
             (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u || parent_to_sl.count(i) > 0u;
         const bool exclusive = is_exclusive_fn(f);
-        // Imports may see different vtables and suspension facts. Keep
-        // package parameters aggregate on both sides of that boundary.
+        // Indirect callers cannot see package or suspension flags. Keep slices
+        // aggregate across package boundaries and on every address-taken target.
         const bool expand_mut_slice = !(f.flags & CBPIR_FN_PACKAGE_ABI) &&
-            !uses_c_abi(f) && !was_may_suspend && !is_sl_entry && exclusive && !fn_in_vtable[i];
+            !uses_c_abi(f) && !was_may_suspend && !is_sl_entry && exclusive && !fn_addr_taken[i];
         fn_expands_mut_slice_[i] = expand_mut_slice;
         // A coalesced copy must be callable even when only another package sees its address.
         const bool local_abi = !fn_addr_taken[i] && !is_sl_entry &&

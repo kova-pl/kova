@@ -1037,6 +1037,19 @@ foreach(_opt IN ITEMS 0 2)
         ENVIRONMENT "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;${_keel_library_conformance_env}"
         TIMEOUT 180)
 endforeach()
+add_test(NAME kova_indirect_mut_slice
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/indirect_mut_slice.py" "${_keel_public_exe}")
+set_tests_properties(kova_indirect_mut_slice PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_library_conformance_env}" TIMEOUT 180)
+
+add_test(NAME kova_string_update
+    COMMAND "${_keel_public_exe}" run --backend=llvm --coro-mode=stackless --opt=2
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/string_update.kova")
+set_tests_properties(kova_string_update PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    ENVIRONMENT "${_keel_library_conformance_env}" TIMEOUT 180)
+
 if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
     add_test(NAME kova_kov2149_argument_order_direct_cbpir
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/kov2149_direct_cbpir.py" "${_keel_public_exe}")

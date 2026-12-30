@@ -2071,6 +2071,8 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_kov2149_argument_order_llvm_o0
         kova_kov2149_argument_order_llvm_o2
         kova_kov2149_argument_order_direct_cbpir
+        kova_indirect_mut_slice
+        kova_string_update
         kova_kov2108_closure_capture_auth
         kova_kov2110_closure_views
         kova_kov2110_capture_views_bmeta

@@ -42,6 +42,14 @@ class ClosureViews(unittest.TestCase):
             for part in expected:
                 self.assertIn(part, output)
 
+    def test_return_vec_borrowing_scalar(self):
+        self.check(HEADER + """fn bad() -> Vec[fn() -> i64] {
+    let x: i64 = 42
+    let mut out = Vec[fn() -> i64].new()
+    out.push(|| x)
+    return out
+}""", "E0713", "cannot return closure that borrows `x`")
+
     def test_owner_generation(self):
         for definition, use in (
             ("let cb = move || row.bytes.len()", "cb()"),
