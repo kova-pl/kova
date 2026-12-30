@@ -13,8 +13,7 @@ import tempfile
 import time
 import unittest
 
-from run_test_env import environment
-from test_goosedb_numeric import _compiler
+from test_goosedb_numeric import _compiler, _env
 
 
 HERE = Path(__file__).resolve().parent
@@ -97,7 +96,7 @@ class BatchIndexTest(unittest.TestCase):
         cls.kova = _compiler()
         cls.tempdir = tempfile.TemporaryDirectory(prefix="kov2043-index-")
         cls.temp = Path(cls.tempdir.name)
-        cls.env = environment()
+        cls.env = _env()
         FACTS.clear()
         FACTS.update({
             "schema": SCHEMA,
