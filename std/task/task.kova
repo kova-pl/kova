@@ -412,6 +412,18 @@ fn effective_deadline_ns(limit: Deadline) -> i64 {
     return requested
 }
 
+// Inline bodies run on the caller, before a child cancellation context
+// exists. Bind the bound on the task so it survives suspension and unwind.
+// Private negative slot outside both dynamic IDs and Local.named (<= -1025).
+fn inline_deadline() -> Local[i64] { return Local[i64] { id: -7 } }
+
+fn scope_deadline_ns(limit: Deadline) -> i64 {
+    let outer = inline_deadline().get_or(0)
+    let requested = effective_deadline_ns(limit)
+    if outer != 0 && (requested == 0 || outer < requested) { return outer }
+    return requested
+}
+
 @unique
 pub struct TaskScope {
     handle: TaskScopeWord,
@@ -435,7 +447,7 @@ impl TaskScope {
     // The manager must outlive this scope. Deadline.none() still inherits
     // the parent deadline. Use the earlier nonzero bound.
     pub fn new(mgr: TaskMgr, limit: Deadline) -> TaskScope {
-        let handle = unsafe { keel_vthread_scope_create(mgr.handle, effective_deadline_ns(limit)) }
+        let handle = unsafe { keel_vthread_scope_create(mgr.handle, scope_deadline_ns(limit)) }
         assert_eq(if handle != 0 { 1 } else { 0 }, 1)
         return TaskScope { handle: handle, guarded: false }
     }
@@ -934,10 +946,11 @@ fn with_task_scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -
 @scoped(body)
 fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     if is_cancelled() { return Err(cancellation_error()) }
-    if limit.expired() { return Err(SpawnErr.TimedOut) }
+    let bound = scope_deadline_ns(limit)
+    if bound != 0 && monotonic_now_ns() >= bound { return Err(SpawnErr.TimedOut) }
     let guard = __alloc_state(builtin.size_of[ScopeCleanup]())
     assert_msg(guard != 0, "cannot allocate task scope guard")
-    let handle = unsafe { keel_vthread_scope_create(manager, effective_deadline_ns(limit)) }
+    let handle = unsafe { keel_vthread_scope_create(manager, bound) }
     if handle == 0 {
         __free_state(guard)
         return Err(SpawnErr.Other)
@@ -951,7 +964,9 @@ fn with_task_scope_handle[T](manager: i64, limit: Deadline, body: fn(TaskScope) 
     // Children can borrow addresses from the parent's stack until join.
     unsafe { keel_coro_pin_freeze() }
     register_scope_cleanup(guard)
+    let binding = if bound == 0 { 0 } else { inline_deadline().__push(bound) }
     let result = body(children)
+    if binding != 0 { Local[i64].__pop(binding) }
     // The registered node handles runtime unwind while the body is active.
     unsafe { keel_cleanup_pop(guard) }
     // Native destruction takes ownership of the handle. Disarm the local
