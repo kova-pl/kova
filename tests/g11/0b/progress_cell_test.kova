@@ -2,6 +2,7 @@ package tests.g11.progress_cell
 
 import std.task.progress_types.{ProgressSnapshotV1}
 import std.task.{TaskMgr}
+import std.sync.{Channel}
 import std.time.{Deadline}
 import std.task.progress_cell.{ProgressPublisher}
 
@@ -39,6 +40,10 @@ fn versioned_cell() {
 
 @test("parallel readers see only coherent publications")
 fn stress_cell() {
+    let ready = Channel[i64].create(2)
+    defer ready.destroy()
+    let finished = Channel[i64].create(2)
+    defer finished.destroy()
     let tasks = TaskMgr.isolated(2, 4)
     defer tasks.destroy()
     let mut publisher = ProgressPublisher.new()
@@ -46,7 +51,10 @@ fn stress_cell() {
     for i in 0..2 {
         let reader = publisher.reader()
         assert(tasks.spawn(move || {
-            let mut seen: u64 = 0
+            let Some(first) = reader.read(1) else { assert(false); return }
+            assert_eq(first.revision, 1)
+            ready.send(1) catch { assert(false) }
+            let mut seen = first.revision
             for j in 0..20000 {
                 if let Some(s) = reader.read(8) {
                     let r = s.revision
@@ -64,11 +72,16 @@ fn stress_cell() {
                     assert_eq(s.completion_unit, 2)
                 }
             }
-            assert(seen > 0)
+            assert_eq(finished.recv() catch { 0 }, 1)
+            let Some(last) = reader.read(1) else { assert(false); return }
+            assert_eq(last.revision, 20000)
+            assert(last.revision >= seen)
         }).is_ok())
     }
+    for i in 0..2 { assert_eq(ready.recv() catch { 0 }, 1) }
     for n in 2..20001 {
         assert(publisher.publish(sample(1, builtin.lossy_to[u64](n))))
     }
+    for i in 0..2 { finished.send(1) catch { assert(false) } }
     assert(tasks.join(Deadline.none()))
 }
