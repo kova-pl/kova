@@ -1,0 +1,49 @@
+package tests.r28.permit_flow
+
+import std.sync.{Channel}
+import std.task.{AdmissionMgr, AdmissionPolicy}
+
+fn single_slot() -> AdmissionMgr {
+    return AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 1, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0,
+    })
+}
+
+@test("KOV-2162 MQ pull waits for capacity before removing a message")
+fn mq_pull() {
+    let queue = Channel[i64].create(2)
+    defer queue.destroy()
+    queue.send(42) catch { assert(false) }
+    queue.send(43) catch { assert(false) }
+    let mut consumer = single_slot()
+    let processing = consumer.try_acquire() catch { assert(false); return }
+    assert(consumer.with_permit[i64](1, || queue.recv() catch { -1 }).is_none())
+    processing.complete()
+    let next = consumer.with_permit[i64](1, || queue.recv() catch { -1 })
+    assert_eq(next ?? { -1 }, 42)
+    assert_eq(consumer.snapshot().inflight, 0)
+}
+
+@test("KOV-2163 RPC fanout unwinds partial admission and isolates downstreams")
+fn rpc_fanout() {
+    let mut primary = single_slot()
+    let mut secondary = single_slot()
+    let busy = secondary.try_acquire() catch { assert(false); return }
+    let downstream = secondary.handle()
+    let result = primary.with_permit[bool](1, || {
+        let lease = downstream.try_acquire() catch { return false }
+        lease.complete()
+        return true
+    })
+    assert_eq(result ?? { true }, false)
+    assert_eq(primary.snapshot().inflight, 0)
+    assert_eq(secondary.snapshot().inflight, 1)
+    assert(primary.with_permit[i64](1, || 1).is_some())
+    busy.complete()
+    assert(primary.with_permit[bool](1, || {
+        let lease = downstream.try_acquire() catch { return false }
+        lease.complete()
+        return true
+    }) ?? { false })
+    assert_eq(secondary.snapshot().inflight, 0)
+}
