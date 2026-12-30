@@ -1917,7 +1917,9 @@ static void test_plain_step_send_no_progress_deadline(void) {
             if (got <= 0) break;
             ka_drained += (size_t)got;
         }
-        sleep_us(1000);
+        require(keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)ka_fd, ka_ev,
+                                     NULL, keel_monotonic_now_ns() + happy_path_deadline) == KEEL_IO_OK,
+                "wait for plaintext keep-alive send readiness");
     }
     require(stale_dl > 0, "plaintext keep-alive first send observed SOCKET_PENDING");
     while (ka_drained < (size_t)ka_first_total) {
