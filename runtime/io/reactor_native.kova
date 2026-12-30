@@ -336,12 +336,16 @@ fn take_subscription(timer: *mut Timer) -> usize {
 
 @no_suspend
 extern "C" fn kova_tpc_local_reactor() -> usize
+@no_suspend
 extern "C" fn kova_tpc_driving() -> bool
+@no_suspend
+extern "C" fn kova_tpc_wait_begin() -> bool
+@no_suspend
+extern "C" fn kova_tpc_wait_end()
 extern "C" fn kova_tpc_io_step() -> bool
 
-// Service the inbox and both task lanes outside the reactor gate. A
-// process reactor may detach the wait on another thread, so the caller
-// still consumes the final wake before releasing the stack record.
+// A driven wait never parks the carrier. Completion removes it under
+// this gate without handing the stack record to a detached wake list.
 fn help_until_complete(shard: *mut Shard, wait: *mut ReactorWait) {
     unsafe {
         let gate = (*shard).gate
@@ -400,8 +404,14 @@ fn run_wait(wait: *mut ReactorWait, fd: i64, cancel: usize) -> i32 {
     unsafe {
         let shard = (*wait).shard
         let gate = (*shard).gate
-        let waker = keel_coro_arm_waker()
-        if waker.target == 0 { return IO_OTHER }
+        let local = kova_tpc_local_reactor()
+        if local != 0 && !kova_tpc_wait_begin() { return IO_WOULD_BLOCK }
+        defer { if local != 0 { kova_tpc_wait_end() } }
+        let scheduled = kova_tpc_driving()
+        // A poll turn can run callbacks and stackless frames. Keep the
+        // carrier RUNNING so none of them borrows a parking episode.
+        let waker = if scheduled { Wake { target: 0, ops: 0 } } else { keel_coro_arm_waker() }
+        if !scheduled && waker.target == 0 { return IO_OTHER }
         put[Wake](builtin.addr(wait) + REACTOR_WAIT_WAKER, waker)
         keel_os_mutex_lock(gate)
         if (*shard).stopping {
@@ -430,16 +440,17 @@ fn run_wait(wait: *mut ReactorWait, fd: i64, cancel: usize) -> i32 {
         keel_os_mutex_unlock(gate)
         wake_waiters(*batch)
         let subscription = if pending && cancel != 0 { keel_cancel_subscribe(cancel, cancel_wait, builtin.addr(wait)) } else { 0 }
-        let local = kova_tpc_local_reactor()
-        if pending && kova_tpc_driving() && ((*shard).owner == 0 || builtin.addr(shard_at(local, 0)) == builtin.addr(shard)) {
+        if pending && scheduled && ((*shard).owner == 0 || builtin.addr(shard_at(local, 0)) == builtin.addr(shard)) {
             help_until_complete(shard, wait)
         } else if pending && (*shard).owner != 0 {
             poll_until_complete(shard, wait)
         }
-        if events != 0 {
-            let _ = park_io(builtin.addr(wait), waker, 0)
-        } else {
-            let _ = keel_coro_park_with_waker(waker, 0)
+        if !scheduled {
+            if events != 0 {
+                let _ = park_io(builtin.addr(wait), waker, 0)
+            } else {
+                let _ = keel_coro_park_with_waker(waker, 0)
+            }
         }
         keel_cancel_unsubscribe(subscription)
         keel_coro_disarm_waker(waker)
@@ -458,9 +469,10 @@ fn wait_on(shard: *mut Shard, fd: i64, events: u32, cancel: usize, until: u64) -
         let deadline = if earlier { cancel_deadline as u64 } else { until }
         let timeout = if events != 0 || earlier { IO_WOULD_BLOCK } else { IO_OK }
         let mut local = wait_init(shard, deadline, events, timeout)
-        if (*shard).owner == 0 { return run_wait(builtin.stack_addr(local), fd, cancel) }
-        if (*shard).driving { return IO_OTHER }
         let owner = kova_tpc_local_reactor()
+        if owner != 0 && (*shard_at(owner, 0)).driving { return IO_WOULD_BLOCK }
+        if (*shard).owner == 0 { return run_wait(builtin.stack_addr(local), fd, cancel) }
+        if (*shard).driving { return IO_WOULD_BLOCK }
         if kova_tpc_driving() && builtin.addr(shard_at(owner, 0)) == builtin.addr(shard) {
             return run_wait(builtin.stack_addr(local), fd, cancel)
         }

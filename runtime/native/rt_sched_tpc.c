@@ -28,7 +28,7 @@ struct keel_sched_tpc {
     bool poll_failed, was_owner_only;
     int64_t manager;
     keel_reactor_t* reactor;
-    bool driving;
+    bool driving, in_wait;
     kova_tpc_group_t* group;
     keel_os_thread_t thread;
     uint32_t id;
@@ -167,26 +167,35 @@ static int64_t pump(keel_sched_tpc_t* s) {
     return keel_local_sched_stats(s->local).active_tasks ? 1000000 : -1;
 }
 
-// Native callbacks have no continuation. Dispatch a peer on this carrier
-// without recursively entering the manager that is running the caller.
+bool kova_tpc_wait_begin(void) {
+    if (!current || current->in_wait) return false;
+    current->in_wait = true;
+    return true;
+}
+
+void kova_tpc_wait_end(void) {
+    current->in_wait = false;
+}
+
+// Mailbox consumers and native peers run to return. Leave them queued for
+// the outer drive. A native caller can advance its attached stackless lane
+// by one step. A stackless caller is already draining that lane.
 bool kova_tpc_io_step(void) {
     keel_sched_tpc_t* s = current;
-    if (!s || !s->driving || s->poll_failed) return false;
-    // A stackless resume is already inside manager_pump. Only the poller
-    // can be entered here, never the manager's draining lanes.
-    if (keel_sl_current_ctx()) {
-        if (atomic_load(&s->publishers) & CLOSED_BIT) return false;
-        return kova_reactor_local_turn(s->reactor, 1000000);
+    if (!s || !s->driving || !s->in_wait || s->poll_failed ||
+        (atomic_load(&s->publishers) & CLOSED_BIT)) return false;
+    ready_task_t* caller = keel_sl_current_ctx() ? NULL : kova_sched_current_ready_task();
+    bool progressed = false;
+    if (caller) {
+        ready_sched_t* sched = caller->sched;
+        void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
+        progressed = peer && sched->local_step(peer) > 0;
     }
-    receive(s);
-    int64_t delay = kova_sched_current_ready_task()
-        ? (kova_sched_help_one() ? 0 : 1000000) : pump(s);
-    if (delay == -2 || (atomic_load(&s->publishers) & CLOSED_BIT)) return false;
-    return kova_reactor_local_turn(s->reactor, delay == 0 ? 0 : 1000000);
+    return kova_reactor_local_turn(s->reactor, progressed ? 0 : 1000000);
 }
 
 int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
-    if (!s || current != s || s->driving || (s->local && s->local->draining)) return -1;
+    if (!s || current != s || s->driving || s->in_wait || (s->local && s->local->draining)) return -1;
     s->driving = true;
     receive(s);
     int64_t delay = pump(s);
@@ -236,7 +245,7 @@ keel_sched_tpc_t* kova_sched_shard_create(keel_local_sched_t* owner, uint32_t id
 void kova_sched_shard_close(keel_sched_tpc_t* s) {
     if (!s || current != s) return;
     if (s->group) { kova_tpc_shutdown(s->group); return; }
-    if (s->driving || s->local->draining) return;
+    if (s->driving || s->in_wait || s->local->draining) return;
     atomic_fetch_or(&s->publishers, CLOSED_BIT);
     while (kova_sched_shard_drive(s, 0) > 0) {}
     s->local->ready.tpc = NULL;

@@ -28,6 +28,9 @@ bool kova_reactor_local_signal(keel_reactor_t* reactor);
 
 int64_t kova_tpc_local_manager(void);
 bool kova_tpc_driving(void);
+/* Owner-only, while bound. One synchronous wait may span many turns. */
+bool kova_tpc_wait_begin(void);
+void kova_tpc_wait_end(void);
 bool kova_tpc_io_step(void);
 /* Owner-only borrow, valid only while bound to this shard. */
 keel_reactor_t* kova_tpc_local_reactor(void);
