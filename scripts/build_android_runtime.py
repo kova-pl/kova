@@ -390,6 +390,7 @@ def _collect_runtime_sources(repo_root: Path, abi: str) -> list[tuple[Path, list
         "runtime/native/rt_wasm_core.c",
         "runtime/native/rt_wasm_waker.c",
         "runtime/native/rt_mem_storage.c",
+        "runtime/native/rt_mem_alloc_system.c",
         "runtime/native/rt_retry_counter.c",
         "runtime/native/rt_async_frame_pal.c",
         "runtime/native/rt_perf_counters.c",

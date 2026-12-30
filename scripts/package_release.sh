@@ -96,7 +96,7 @@ done
 if [[ -f "$build/libkova_rt_core.a" ]]; then
     python3 "$root/scripts/package_sdk_runtime.py" "$build" "$package/lib/libkova_rt.a" "$build/libkova_rt_core.a"
 fi
-for runtime in "$build"/libkova_rt_{compact,obs_stub}.a \
+for runtime in "$build"/libkova_rt_{compact,obs_stub,alloc_mimalloc}.a \
         "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
     [[ -f "$runtime" ]] || continue
     destination="$package/lib"
@@ -109,6 +109,9 @@ for runtime in "$build"/libkova_rt_{compact,obs_stub}.a \
     fi
     install -m 644 "$runtime" "$destination/${runtime##*/}"
 done
+if [[ "$target" == windows-x86_64 && ! -f "$package/lib/libkova_rt_alloc_mimalloc.a" && -f "$build/kova_rt_alloc_mimalloc.lib" ]]; then
+    install -m 644 "$build/kova_rt_alloc_mimalloc.lib" "$package/lib/libkova_rt_alloc_mimalloc.a"
+fi
 if [[ -d "$build/sysroot" ]]; then
     cp -R "$build/sysroot" "$package/lib/sysroot"
 elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm64 ]] || [[ -n "${KOVA_MUSL_SYSROOT:-}" ]] || [[ -d "/usr/lib/${arch}-linux-musl" ]]; }; then
@@ -133,6 +136,10 @@ for license in AWS-LC.txt OpenSSL-LICENSE.txt; do
         install -m 644 "$build/$license" "$package/share/licenses/"
     fi
 done
+if [[ -f "$package/lib/libkova_rt_alloc_mimalloc.a" && -f "$root/third_party/mimalloc/LICENSE" ]]; then
+    install -d "$package/share/licenses"
+    install -m 644 "$root/third_party/mimalloc/LICENSE" "$package/share/licenses/mimalloc-LICENSE.txt"
+fi
 
 # Split Debuginfo sidecar + binary stripping + strict SDK archive whitelist [KOV-1032]
 debug_name="${name}-debug"

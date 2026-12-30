@@ -475,6 +475,10 @@ pub fn lil_append_inputs(args: DomainVec[String], libraries: String, format: Str
             } else {
                 args.push("--rpath=" + rpath)
             }
+        } else if lil_extract_stack_size_value(arg) != "" &&
+                  (str_starts_with(arg, "-Wl,-z,stack-size=") || str_starts_with(arg, "-Wl,-zstack-size=")) {
+            args.push("-z")
+            args.push("stack-size=" + lil_extract_stack_size_value(arg))
         } else { args.push(arg) }
     }
     return Ok(void)
@@ -660,17 +664,18 @@ pub fn lil_allocator_mode_valid(mode: String) -> bool {
 
 pub fn lil_find_alloc_mimalloc_archive(roots: LilRoots, full_rt: String, sess: CompileSessionConfig) -> String {
     let windows = unsafe { keel_rt_host_os() } == "windows"
-    let installed = if windows { "kova_rt_alloc_mimalloc.lib" } else { "libkova_rt_alloc_mimalloc.a" }
+    let installed = "libkova_rt_alloc_mimalloc.a"
+    let built = if windows { "kova_rt_alloc_mimalloc.lib" } else { installed }
     let exe = lil_executable_dir(roots)
     let configured = lil_normal_path(sess.rt_lib)
     let resolved = if configured == "" { "" } else { unsafe { keel_rt_host_realpath(configured) } }
     let override = if resolved != "" { lil_normal_path(resolved) } else { configured }
     let paths = DomainVec[String].new()
     defer paths.drop()
-    if full_rt != "" { lil_add_path(paths, host_path_join(host_path_dirname(full_rt), installed)) }
-    lil_add_dir(paths, exe, installed, installed)
-    if override != "" { lil_add_dir(paths, host_path_dirname(override), installed, installed) }
-    if exe != "" { lil_add_dir(paths, host_path_join(host_path_dirname(exe), "lib"), installed, installed) }
+    if full_rt != "" { lil_add_dir(paths, host_path_dirname(full_rt), installed, built) }
+    lil_add_dir(paths, exe, installed, built)
+    if override != "" { lil_add_dir(paths, host_path_dirname(override), installed, built) }
+    if exe != "" { lil_add_dir(paths, host_path_join(host_path_dirname(exe), "lib"), installed, built) }
     lil_add_path(paths, roots.alloc)
     for path in paths { if lil_file_exists(path) { return path } }
     return ""
@@ -694,6 +699,9 @@ pub fn lil_resolve_allocator(mode: String, is_static_musl: bool, options: LilBac
         return Err("invalid --allocator value `" + mode + "` (expected auto, system, or mimalloc)")
     }
     if mode == "mimalloc" {
+        if contains(options.target, "-linux-android") {
+            return Err("--allocator=mimalloc is not yet supported on Android targets")
+        }
         if options.sanitizer != 0 || options.sanitize_mem {
             return Err("--allocator=mimalloc cannot be combined with --sanitize")
         }
@@ -845,11 +853,56 @@ fn lil_has_static_link_flag(libraries: String) -> bool {
     return false
 }
 
+fn lil_is_valid_stack_size_num(value: String) -> bool {
+    let n = str_len(value)
+    if n == 0 { return false }
+    let mut i: i64 = 0
+    if n > 2 && str_at(value, 0) == 48 && (str_at(value, 1) == 120 || str_at(value, 1) == 88) {
+        i = 2
+        if i >= n { return false }
+        while i < n {
+            let c = str_at(value, i)
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+            if !ok { return false }
+            i += 1
+        }
+        return true
+    }
+    while i < n {
+        let c = str_at(value, i)
+        if c < 48 || c > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn lil_extract_stack_size_value(arg: String) -> String {
+    let mut val = ""
+    if str_starts_with(arg, "-Wl,-z,stack-size=") { val = lil_tail(arg, 18) }
+    else if str_starts_with(arg, "-Wl,-zstack-size=") { val = lil_tail(arg, 17) }
+    else if str_starts_with(arg, "-zstack-size=") { val = lil_tail(arg, 13) }
+    else if str_starts_with(arg, "-z,stack-size=") { val = lil_tail(arg, 14) }
+    else { return "" }
+    return if lil_is_valid_stack_size_num(val) { val } else { "" }
+}
+
 fn lil_has_stack_size_flag(libraries: String) -> bool {
     let lines = domain_split(libraries, "\n")
     defer lines.drop()
-    for line in lines {
-        if contains(line, "stack-size=") { return true }
+    let n = lines.len()
+    let mut i: i64 = 0
+    while i < n {
+        let line = lines.index_get(i)
+        let arg = if str_len(line) > 0 && str_at(line, str_len(line) - 1) == 13 { lil_slice(line, 0, str_len(line) - 1) } else { line }
+        if lil_extract_stack_size_value(arg) != "" { return true }
+        if arg == "-z" && i + 1 < n {
+            let next_line = lines.index_get(i + 1)
+            let next_arg = if str_len(next_line) > 0 && str_at(next_line, str_len(next_line) - 1) == 13 { lil_slice(next_line, 0, str_len(next_line) - 1) } else { next_line }
+            if str_starts_with(next_arg, "stack-size=") && lil_is_valid_stack_size_num(lil_tail(next_arg, 11)) {
+                return true
+            }
+        }
+        i += 1
     }
     return false
 }
@@ -1269,16 +1322,23 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         lil_append_runtime_archive(args, libs.crypto, format, shared, is_macos)
         if options.obs_mode != "off" { args.push(libs.full) }
     } else if format == "windows" {
-        if libs.alloc != "" { args.push(libs.alloc) }
+        if libs.alloc != "" {
+            args.push("/include:keel_mem_sys_pal_alloc")
+            args.push(libs.alloc)
+        }
         args.push(libs.full)
         if libs.kova_core != "" { args.push(libs.kova_core) }
         args.push(libs.crypto)
     } else {
         // The static runtime serves this image's exports without adding its own
         // entry points to the shared library's public ABI.
-        // Place libkova_rt_alloc_mimalloc.a immediately before libkova_rt.a
-        // (and before the Linux rescan) so all four PAL symbols resolve atomically.
-        if libs.alloc != "" { lil_append_runtime_archive(args, libs.alloc, format, shared, is_macos) }
+        // Force-extract mimalloc's PAL TU before scanning libkova_rt.a so even a
+        // merged single-pass SDK archive never shadows mimalloc with system PAL.
+        if libs.alloc != "" {
+            args.push("-u")
+            args.push(if is_macos { "_keel_mem_sys_pal_alloc" } else { "keel_mem_sys_pal_alloc" })
+            lil_append_runtime_archive(args, libs.alloc, format, shared, is_macos)
+        }
         lil_append_runtime_archive(args, libs.full, format, shared, is_macos)
         lil_append_runtime_archive(args, libs.kova_core, format, shared, is_macos)
         if format == "linux" && libs.kova_core != "" {
@@ -1583,12 +1643,18 @@ pub fn lil_external_link_args_with_options(args: DomainVec[String], requested: S
     } else if os == "linux" {
         if opts.size_opt { args.push("-Wl,--gc-sections") }
         if opts.strip_diagnostics { args.push("-Wl,--strip-debug") }
-        if lil_resolve_linux_static_sysroot_for_opts(rt_opts, roots, false, sess) != "" {
+        if lil_resolve_linux_static_sysroot_for_opts(rt_opts, roots, false, sess) != "" &&
+           !lil_has_stack_size_flag(rt_opts.libraries) {
             args.push("-Wl,-z,stack-size=8388608")
         }
     } else { return Err("unsupported native linker host " + os) }
     if libs.compact != "" { args.push(libs.compact) }
-    if libs.alloc != "" { args.push(libs.alloc) }
+    if libs.alloc != "" {
+        if os == "windows" { args.push("/INCLUDE:keel_mem_sys_pal_alloc") }
+        else if os == "macos" || os == "darwin" { args.push("-Wl,-u,_keel_mem_sys_pal_alloc") }
+        else { args.push("-Wl,-u,keel_mem_sys_pal_alloc") }
+        args.push(libs.alloc)
+    }
     args.push(libs.full)
     if libs.kova_core != "" {
         // Build trees and older SDKs still have two archives. The release SDK

@@ -515,6 +515,12 @@ add_library(kova_rt_c_core STATIC $<TARGET_OBJECTS:kova_rt_core_objects>)
 add_library(kova_rt_sys STATIC $<TARGET_OBJECTS:kova_rt_sys_objects>)
 set_target_properties(kova_rt_compact_objects kova_rt_core_objects kova_rt_sys_objects
     kova_rt_compact kova_rt_c_core kova_rt_sys PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Embedded LLD links generated executables directly, without the compiler
+# driver's builtins archive. Generate inline atomics for the Linux arm64
+# runtime archives that those executables consume.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(_keel_rt_atomic_flags -mno-outline-atomics)
+endif()
 # Optional pluggable mimalloc PAL archive. Linked ahead of libkova_rt.a when
 # --allocator=mimalloc is selected (or auto on Linux Static-Musl non-size builds).
 # Never define MI_MALLOC_OVERRIDE because src/alloc-override.c checks #if defined().
@@ -530,7 +536,7 @@ if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND EXISTS "${CMAKE_CURRENT_SOURCE
         MI_OVERRIDE=0 MI_OSX_ZONE=0 MI_SECURE=0 MI_DEBUG=0 MI_PADDING=0)
     set_target_properties(kova_rt_alloc_mimalloc PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(MSVC)
-        target_compile_options(kova_rt_alloc_mimalloc PRIVATE /Gy /utf-8 /O2 /U MI_MALLOC_OVERRIDE)
+        target_compile_options(kova_rt_alloc_mimalloc PRIVATE /Gy /utf-8 "$<$<NOT:$<CONFIG:Debug>>:/O2>" /U MI_MALLOC_OVERRIDE)
         target_compile_definitions(kova_rt_alloc_mimalloc PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     else()
         target_compile_options(kova_rt_alloc_mimalloc PRIVATE
@@ -629,12 +635,6 @@ endif()
 foreach(runtime_archive IN ITEMS kova_rt_c_core kova_rt_sys kova_rt)
     target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
-# Embedded LLD links generated executables directly, without the compiler
-# driver's builtins archive. Generate inline atomics for the Linux arm64
-# runtime archives that those executables consume.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(_keel_rt_atomic_flags -mno-outline-atomics)
-endif()
 foreach(runtime_objects IN ITEMS kova_rt_core_objects kova_rt_sys_objects kova_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE runtime/abi/include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)

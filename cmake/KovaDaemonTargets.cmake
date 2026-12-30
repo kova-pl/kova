@@ -60,6 +60,7 @@ install(FILES "$<TARGET_FILE:kova_crypto_rt>" DESTINATION lib RENAME libkova_cry
 install(FILES "$<TARGET_FILE:kova_rt_compact>" DESTINATION lib RENAME libkova_rt_compact.a)
 if(TARGET kova_rt_alloc_mimalloc)
     install(FILES "$<TARGET_FILE:kova_rt_alloc_mimalloc>" DESTINATION lib RENAME libkova_rt_alloc_mimalloc.a)
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mimalloc/LICENSE" DESTINATION share/licenses RENAME mimalloc-LICENSE.txt)
 endif()
 install(FILES "$<TARGET_FILE:kova_rt_obs_stub>" DESTINATION lib RENAME libkova_rt_obs_stub.a)
 if(_keel_wasm_archives)
