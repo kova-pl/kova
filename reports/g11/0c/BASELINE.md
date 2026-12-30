@@ -1,96 +1,82 @@
-# G0C baseline: incomplete
+# G0C fixed-rate baseline: telemetry guardrail unmet
 
-The capacity gate remains **unmet**. Preliminary measurements include file
-reclaim cycles and telemetry CPU deltas, but do not establish sustained
-capacity or shared-engine debt stability. The adjacent `baseline.json` is a
-blocker record, not a schema-validated reverse-sizing report; gate-level
-metrics remain null.
+The shared-engine measurements now support reverse-sizing selections at the
+**offered rates**, but Gate G0C remains **blocked**: the HTTP default tier used
+more than 3% additional CPU in all three single-sample comparisons. These
+five-second runs are not evidence of maximum throughput or a statistically
+stable telemetry overhead. The native `std.http` workload is not the `kova-web`
+binary; the latter has only been smoke-tested.
 
-The approved replacement for `goosedb-kova` is the real `kova-web` server and a
-native Kova file-I/O MVCC/compaction workload. The original goosedb candidate
-was an in-memory columnar OLAP engine; no background storage compaction debt or
-transactional snapshot pinning interface was identified. Its earlier benchmark
-also failed to compile with this compiler.
+The six `http-{off,default,detailed}.json` and
+`mvcc-{off,default,detailed}.json` files are schema-validated reverse-sizing
+reports. All 18 cases had valid generators, no rejected or failed arrivals,
+and complete recorded boundaries with zero net debt. Their selections are the
+smallest passing fixed configurations under the specified SLA:
 
-The `kova-web` example at revision `3b3bbf6d0905dac4e37bd35dc57260cf318d75dd`
-was copied to a temporary directory in this worktree and built with the preview
-compiler, without modifying the original checkout. A local `/healthz` request
-returned HTTP 200 and the process exited cleanly on SIGTERM. This is a smoke
-check, not a capacity measurement. The separate native `std.http` probe
-mirrors the concurrent admission pattern and records connection and ledger
-charges; it is not the `kova-web` binary.
+| Workload | Offered rate | Selected concurrency | Memory budget | Compaction budget |
+| --- | ---: | ---: | ---: | ---: |
+| Native MVCC | 5 cycles/s | 2 readers | 32,768 B | 2 |
+| Native HTTP | 100 requests/s | 4 | 32,768 B | 0 |
 
-The compiler was `/private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova`
-(SHA-256 `74ac048d51442c178b07478f3711157ac2a6deab5bb0f36385a7d79a55e8d247`),
-with `KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std` and compiler
-checkout revision `7e2a76e9eb731e2e2ac7f26b011a980047ff010e`. The native
-`mvcc_compaction.kova` probe compiles and exercises real file append, fsync,
-rewrite and unlink operations, pinned readers with `MemLedger` charges and
-`AdmissionMgr` permits, and a background compaction task. It supports a
-configurable reader count, ledger budget, compaction budget, cycle count and
-telemetry tier, and emits per-cycle debt measurements.
+Each MVCC case uses one process, ledger, admission manager and temporary
+directory throughout four warm-up cycles and 25 measured cycles. The Python
+scheduler offers arrivals independently of completion, with one worker and a
+bounded queue; queue overflow is a failure. Each cycle writes and syncs files,
+holds snapshot readers, rewrites and removes obsolete segments, and records
+segment debt before and after reclaim. HTTP uses four warm-up requests, then
+500 measured requests through the native server; each completed request emits
+its ledger debt before charge and after reclaim. The metrics response reports
+its own 4 KiB charge separately from `reclaim_debt_bytes`, and metrics requests
+are excluded from completed reclaim-cycle records. No metrics requests are
+issued during the measurement window. Raw cycle records, generator summaries,
+and timing samples are in the adjacent `*-measurements.json` files.
 
-Remaining work: retain a shared native engine across arrivals, add a proper
-duration-controlled arrival driver, collect complete HTTP reclaim-cycle
-boundaries, and establish sustainable-capacity evidence.
+SLA thresholds were 4 cycles/s or 80 requests/s respectively, with 1 s p99
+and p99.9 deadlines and a 100 ms generator-lag limit. Observed p99 ranges were
+12.69–13.85 ms for MVCC and 5.42–5.61 ms for HTTP. All measured cycles had
+zero individual debt delta. These debt dimensions describe obsolete segment
+bytes and connection ledger charges, respectively; they are not total RSS or
+proof about unmeasured debt dimensions.
 
-## Preliminary native HTTP sweep (not a G0C baseline)
+Live process user plus system CPU was sampled immediately around the steady
+window, excluding process startup, warm-up and shutdown. macOS Mach CPU ticks
+are converted using the platform timebase. Default-versus-off percentages use
+`100 * (default_cpu / off_cpu - 1)` for each matching configuration:
 
-The instrumented `std.http` server at workload commit `de212367e` was built
-with the compiler above. One 2-second run per case used 100 scheduled GETs/s,
-three `(concurrency, memory budget)` configurations `(4, 32768)`, `(8, 65536)`,
-`(16, 131072)`, a 1-second request deadline, and a 100-ms generator-lag limit.
-All nine cases completed 200 on-time operations, with no failed arrivals and a
-valid generator. P99 latencies were 2.90–3.15 ms. This offered rate does not
-establish maximum throughput.
+| Workload | Configurations in ascending order | Default vs off CPU | <= 3%? |
+| --- | --- | --- | --- |
+| MVCC | readers 2, 3, 4 | −0.33%, −8.79%, −7.79% | yes, for these samples |
+| HTTP | concurrency 4, 8, 16 | +7.71%, +12.66%, +4.41% | no |
 
-The observed default-versus-off process CPU deltas were **−1.09%, +8.60%,
-and +16.31%**, respectively. These are single samples including server
-startup and shutdown, not a statistically reliable telemetry guardrail. All
-three tiers have base admission, ledger and completion accounting; default
-adds request timing and detailed also emits per-request logs.
+Each comparison is one sequential sample per tier, so negative values reflect
+measurement variation rather than evidence that telemetry saves CPU. The
+HTTP guardrail result warrants repeated, longer and preferably randomized
+measurements before drawing a stable performance conclusion. Detailed telemetry
+also emits per-request logging; all tiers emit the required cycle evidence.
 
-The two `/metrics` snapshots per case reported one active connection and
-4,096 charged bytes; those values include the metrics request itself. Snapshot
-pairs do not prove multi-cycle debt stability. The three `http-*.json` reports
-are validated against `report.schema.json` by the bundled validator and have
-null selections because complete reclaim-cycle boundary evidence is missing.
-`http-measurements.json` is raw sample metadata, not a reverse-sizing report.
-The optional `jsonschema` package was unavailable on this host.
+The approved replacement for `goosedb-kova` was a real `kova-web` server and a
+native file-I/O MVCC workload. The original goosedb candidate was an in-memory
+columnar OLAP engine without an identified background storage compaction or
+transactional snapshot pinning interface, and failed to compile with this
+compiler. `kova-web` revision `3b3bbf6d0905dac4e37bd35dc57260cf318d75dd`
+was built in a temporary checkout and `/healthz` returned HTTP 200; that was a
+smoke check only.
 
-Reproduce (the runner rebuilds the HTTP workload):
+Measurements used macOS arm64 and compiler
+`/private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova` (SHA-256
+`74ac048d51442c178b07478f3711157ac2a6deab5bb0f36385a7d79a55e8d247`),
+`KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std`, and compiler
+checkout revision `7e2a76e9eb731e2e2ac7f26b011a980047ff010e`. The workload
+source hashes are recorded in the measurement files.
 
-```sh
-KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std \
-python3 -B benchmarks/vt_scale/capacity/http_sweep.py \
-  --compiler /private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova \
-  --output-dir /tmp/g0c-http-sweep --duration 2 --rate 100
-```
-
-## Preliminary process-isolated file sweep
-
-The native workload at commit `1adfa740f` was measured in nine cases: three
-reader/memory/compaction configurations `(2, 32768, 2)`, `(3, 65536, 3)`,
-`(4, 131072, 4)` across the three telemetry tiers. Each case scheduled ten
-operations at 5/s over a 2-second window, with a 1-second deadline and
-100-ms generator-lag limit. Each operation starts a fresh Kova process and
-runs three independently created file reclaim cycles; process startup is part
-of measured latency and CPU. All 90 operations completed on time and all 270
-cycles reported zero end debt. The individual cycle records are in
-`mvcc-measurements.json`.
-
-Default-versus-off child CPU deltas were **+2.80%, +4.56%, and +1.35%** for
-the three configurations, respectively. These single short samples include
-process startup, and do not establish the telemetry guardrail. Since each
-operation has an independent ledger and temporary directory, its cycle
-boundaries cannot establish stability of one shared engine under continuous
-load. The validated `mvcc-*.json` reports therefore have null selections.
-
-Reproduce:
+Reproduce sequentially, to avoid concurrent CPU measurement interference:
 
 ```sh
-KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std \
+export KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std
 python3 -B benchmarks/vt_scale/capacity/mvcc_sweep.py \
   --compiler /private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova \
-  --output-dir /tmp/g0c-mvcc-sweep --duration 2 --rate 5
+  --output-dir /tmp/g0c-mvcc-sweep --duration 5 --rate 5
+python3 -B benchmarks/vt_scale/capacity/http_sweep.py \
+  --compiler /private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova \
+  --output-dir /tmp/g0c-http-sweep --duration 5 --rate 100
 ```

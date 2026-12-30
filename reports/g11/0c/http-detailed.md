@@ -2,4 +2,4 @@
 
 Evidence: measured
 
-No measured configuration meets the SLA with complete debt evidence.
+Selected configuration: `{"compaction_budget": 0, "concurrency": 4, "memory_bytes": 32768}`.

@@ -18,8 +18,8 @@ concurrency, then compaction budget; it does not perform a sweep itself.
 zero-dependency validator and checks selection and evidence before writing.
 Its input must be real measured cases; it does not collect or authenticate them.
 
-This is not yet a complete G0C benchmark: the HTTP sweep has snapshots but no
-complete reclaim-cycle sampler, and the native file and snapshot sweep uses a
-fresh process and ledger per arrival rather than a shared engine. There is no
-evidence for a sustainable capacity or the telemetry guardrail. See `reports/g11/0c/` for the observed
-workload and compiler blockers.
+The MVCC sweep drives one shared native engine per case after warm-up; the HTTP
+sweep records request reclaim boundaries and excludes its metrics connection
+from the debt snapshot. Both sample live-process CPU around the measured
+window. The recorded fixed-rate selections and the telemetry guardrail result
+are in `reports/g11/0c/`; the runs do not establish maximum throughput.

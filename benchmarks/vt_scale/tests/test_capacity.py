@@ -298,3 +298,17 @@ class RecordedCapacityReportsTests(unittest.TestCase):
                     expected = report.make_report(measured['cases'], measured['sla'])
                     self.assertEqual(measured['selected'], expected['selected'])
                     self.assertEqual(measured['evidence'], expected['evidence'])
+                    raw = json.loads((root / f'{workload}-measurements.json').read_text())
+                    samples = [m for m in raw['measurements'] if m['tier'] == tier]
+                    self.assertEqual(len(samples), len(measured['cases']))
+                    for case, sample in zip(measured['cases'], samples):
+                        self.assertEqual(sample['configuration'], case['configuration'])
+                        cycles = sample['cycle_records']
+                        self.assertGreaterEqual(len(cycles), 4)
+                        dimension = 'segment_bytes' if workload == 'mvcc' else 'connection_bytes'
+                        start = 'debt_bytes_start' if workload == 'mvcc' else 'start_debt_bytes'
+                        end = 'debt_bytes_end' if workload == 'mvcc' else 'end_debt_bytes'
+                        self.assertEqual(case['cycles'][0][dimension], cycles[0][start])
+                        self.assertEqual([c[dimension] for c in case['cycles'][1:]],
+                                         [c[end] for c in cycles])
+                        self.assertTrue(all(c['net_debt_delta'] == c[end] - c[start] for c in cycles))
