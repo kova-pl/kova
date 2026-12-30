@@ -8,6 +8,7 @@ int main(void) {
     ready_sched_t sched = {.num_workers = 2};
     ws_worker_t workers[2] = {{.sched = &sched}, {.sched = &sched, .index = 1}};
     sched.workers = workers;
+    CHECK(kova_sched_idle_init(workers) && kova_sched_idle_init(workers + 1));
     ws_worker_t* w = workers;
     CHECK(kova_sched_policy_init(&sched, NULL) && !sched.edf);
     CHECK(kova_sched_policy_init(&sched, &(keel_sched_options_t){.flags = 1}));
@@ -63,5 +64,7 @@ int main(void) {
     urgent.run.pin = (uintptr_t)w;
     CHECK(!kova_sched_edf_enqueue(w, &urgent));
     kova_sched_policy_destroy(&sched);
+    kova_sched_idle_destroy(workers + 1);
+    kova_sched_idle_destroy(workers);
     return 0;
 }
