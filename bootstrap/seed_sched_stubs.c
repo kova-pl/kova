@@ -26,6 +26,41 @@ uintptr_t kova_sched_deque_steal(kova_sched_deque_t* deque) {
     return 0;
 }
 
+/* The seed uses the injection queue only. It has no stackless tasks,
+ * priority lanes or deadline heap until it builds the Kova core. */
+uint32_t kova_sched_deque_depth(uintptr_t deque) {
+    (void)deque;
+    return 0;
+}
+
+uintptr_t kova_mail_consume(_Atomic uintptr_t* head, uintptr_t* tail, _Atomic uintptr_t* stub) {
+    if (*tail != (uintptr_t)stub || atomic_load(head) != (uintptr_t)stub) abort();
+    return 0;
+}
+
+void kova_sched_edf_repair(uintptr_t heap, size_t count, size_t index) {
+    (void)heap; (void)count; (void)index;
+    abort();
+}
+
+uint32_t kova_sched_priority_lane(bool normal, bool high, bool background, bool deadline,
+                                  bool outside, uint32_t urgent, uint32_t elevated,
+                                  uint32_t age, uint32_t local) {
+    (void)outside; (void)urgent; (void)elevated; (void)age; (void)local;
+    if (normal || high || background || deadline) abort();
+    return 4; /* regular worker */
+}
+
+void kova_sched_worker_register(_Atomic uint32_t* word, uint32_t epoch) {
+    atomic_store(word, epoch);
+}
+
+bool kova_sched_worker_wait(_Atomic uint32_t* word, uint32_t epoch, uint64_t deadline_ns) {
+    if (atomic_load(word) != epoch) return false;
+    kova_sched_os_wait(word, epoch, deadline_ns);
+    return true;
+}
+
 uint32_t kova_sched_park_begin(kova_sched_park_t* park) {
     uint32_t epoch = atomic_load(&park->epoch);
     atomic_fetch_add(&park->sleepers, 1);
