@@ -1143,6 +1143,14 @@ fn mono_remap_local(mctx: MonoCloneCtx, lid: LocalId) -> LocalId {
     return lid
 }
 
+// A projection stores its root type ID in first, not a parameter index.
+fn mono_signature_type(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
+    if !hir.pool.is_trait_projection(tid) { return hir_subst_type_list(hir, tid, targs) }
+    let root = hir_subst_type_list(hir, hir.pool.trait_projection_root(tid), targs)
+    let projected = hir_unique_trait_assoc_projection(hir, root, hir.pool.trait_projection_name(tid))
+    return if projected == HIR_NONE { tid } else { projected }
+}
+
 fn mono_subst_type(hir: TypedHir, mctx: MonoCloneCtx, tid: TypeId) -> TypeId {
     if tid == HIR_NONE || (mctx.targs.len() == 0 && mctx.closure_map.len() == 0) { return tid }
     let r = hir.pool.type_row(tid)
@@ -2830,7 +2838,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
             let mut pi: i64 = 0
             while pi < hir_i64(orig_f.param_len) {
                 let opm = hir.params.index_get(hir_i64(orig_f.param_start) + pi)
-                let mut npty = hir_subst_type_list(hir, opm.type_id, targs)
+                let mut npty = mono_signature_type(hir, opm.type_id, targs)
                 let nplid = if opm.local_id != HIR_NONE { local_map.get(hir_i64(opm.local_id)) ?? HIR_NONE } else { HIR_NONE }
                 if has_eff && pi < 64 {
                     let bit: u64 = 1 << builtin.bitcast[u64](pi)
@@ -2876,7 +2884,7 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 hir.module.local_namespace
             } else { hir.module.pkg_name }, local_spec_name, false, false, false)
             let upstream = shared && hir.imported_shared_monos.contains(spec_link)
-            let spec_ret = hir_subst_type_list(hir, orig_f.ret_type, targs)
+            let spec_ret = mono_signature_type(hir, orig_f.ret_type, targs)
             let mut spec_flags = (orig_f.cbpir_flags & ~(CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_IMPORTED)) | CBPIR_FN_WEAK_ODR
             if upstream {
                 spec_flags = (spec_flags & ~CBPIR_FN_WEAK_ODR) | CBPIR_FN_IMPORTED | CBPIR_FN_PACKAGE_ABI
@@ -3130,6 +3138,9 @@ fn hir_mono_with_checker_from(hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                 ce.data1 = spec_fid
             } else {
                 ce.data0 = spec_fid
+                if hir.pool.is_trait_projection(ce.type_id) {
+                    ce.type_id = hir.funcs.index_get(hir_i64(spec_fid)).ret_type
+                }
             }
             let mut es = hir.exprs
             es.index_set(hir_i64(call_eid), ce)
