@@ -31,3 +31,10 @@ reject 'descend$m$bool::loop_termination_decreases' generic_bad.kova
 grep -Fq '[FAILED] descend$m$i64::termination_decreases_descend$m$i64' "$log"
 reject 'caller::step$m$bool_loop_termination_decreases' imported_rank.kova
 grep -Fq '[PROVED] caller::step$m$bool_termination_decreases_step$m$bool' "$log"
+
+"${KOVA:-kova}" verify ../../../std/collections/ring_core.kova >"$log" 2>&1
+grep -Fq '[PROVED] pop_preserves_order::ensures_' "$log"
+grep -Fq '[PROVED] push_preserves_prefix::ensures_' "$log"
+"${KOVA:-kova}" verify ../../../std/collections/deque_heap.kova >"$log" 2>&1
+grep -Fq '[PROVED] Deque.push_back_reserved_metadata$m$i64::ensures_' "$log"
+grep -Fq '[PROVED] Deque.pop_front_metadata$m$i64::ensures_' "$log"

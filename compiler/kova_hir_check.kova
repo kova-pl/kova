@@ -16,6 +16,7 @@ import kova_hir_pattern
 import kova_hir_check_closures
 import kova_hir_effects
 import kova_hir_mono
+import kova_hir_mono_xpkg.{CrossImportSession, mono_import_src_func_body}
 import kova_hir_derive.{hir_wire_kind}
 import kova_hir_check_expr
 import kova_hir_contracts.{check_bodyless_fn_contracts, check_contract_purity, check_contracts_post_effects, check_fn_contracts, check_struct_invariants}
@@ -2987,7 +2988,16 @@ fn mono_with_measures(mut hir: TypedHir, upstream: DomainVec[TypedHir],
         hir = hir_run_monomorphize_new_sites(hir, sources, start)
     }
     for src in sources { src.contracts.destroy() }
-    for i in original.len()..hir.contracts.len() {
+    restore_cloned_measures(hir, slots, original.len())
+    for i in original.len()..hir.contracts.len() { original.push(hir.contracts.index_get(i)) }
+    hir.contracts.destroy()
+    hir.contracts = original
+    return hir
+}
+
+fn restore_cloned_measures(hir: TypedHir, slots: DomainMap[String, AstSpan], start: i64) {
+    let mut contracts = hir.contracts
+    for i in start..contracts.len() {
         let mut c = hir.contracts.index_get(i)
         if c.kind == HIR_CONTRACT_REQUIRES && c.reason != "" {
             if c.reason == "$decreases$" {
@@ -3013,11 +3023,8 @@ fn mono_with_measures(mut hir: TypedHir, upstream: DomainVec[TypedHir],
                 }
             }
         }
-        original.push(c)
+        contracts.index_set(i, c)
     }
-    hir.contracts.destroy()
-    hir.contracts = original
-    return hir
 }
 
 fn collect_body_exprs(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32]) -> void {
@@ -4768,9 +4775,68 @@ fn check_logical_termination(hir: TypedHir) -> void {
     }
 }
 
+// Verification needs definitions for imported pure scalar calls. Reuse
+// the checked provider body (and its own contracts), never an axiom based
+// on the callee name. This view is separate from runtime lowering.
+fn import_scalar_proof_bodies(hir: TypedHir, upstream: DomainVec[TypedHir]) -> void {
+    if upstream.len() == 0 { return }
+    let links = DomainMap[String, u32].new()
+    let types = DomainMap[String, u32].new()
+    let sites = DomainMap[i64, i64].new()
+    let session = CrossImportSession.new(upstream.len())
+    defer links.destroy()
+    defer types.destroy()
+    defer sites.destroy()
+    defer session.destroy()
+    for f in hir.funcs {
+        if f.link_sym != HIR_NONE { let _ = links.insert(hir.pool.sym_text(f.link_sym), f.def_id) }
+    }
+    for td in hir.types {
+        let name = hir.pool.sym_text(td.name_sym)
+        let _ = types.insert(hir.pool.sym_text(td.pkg_sym) + "::" + name, td.def_id)
+        if !types.contains(name) { let _ = types.insert(name, td.def_id) }
+    }
+    let required = HIR_EFF_PURE | HIR_EFF_NO_ALLOC | HIR_EFF_NO_SUSPEND
+    let slots = DomainMap[String, AstSpan].new()
+    defer slots.destroy()
+    let start = hir.contracts.len()
+    for ui in 0..upstream.len() {
+        let mut src = upstream.index_get(ui)
+        src.contracts = measure_clone_view(src, slots)
+        defer src.contracts.destroy()
+        for sf in src.funcs {
+            if sf.is_imported || sf.is_generic || sf.is_method || sf.is_extern || sf.body_id == HIR_NONE ||
+               sf.link_sym == HIR_NONE || (sf.effect_flags & required) != required { continue }
+            if sf.ret_type != HIR_TID_BOOL && !src.pool.is_int(sf.ret_type) { continue }
+            let Some(id) = links.get(src.pool.sym_text(sf.link_sym)) else { continue }
+            let f = hir.funcs.index_get(hir_i64(id))
+            if !f.is_imported || f.is_extern || f.body_id != HIR_NONE || f.param_len != sf.param_len ||
+               f.ret_type != sf.ret_type { continue }
+            let mut scalar = true
+            for i in 0..hir_i64(sf.param_len) {
+                let p = src.params.index_get(hir_i64(sf.param_start) + i)
+                if p.is_move || p.is_mut || (p.type_id != HIR_TID_BOOL && !src.pool.is_int(p.type_id)) ||
+                   p.type_id != hir.params.index_get(hir_i64(f.param_start) + i).type_id { scalar = false }
+            }
+            if !scalar { continue }
+            let src_sites = session.get_or_build_src_site_index(ui, src)
+            let _ = mono_import_src_func_body(hir, src, sf.def_id, id, types, links, sites, src_sites)
+        }
+    }
+    restore_cloned_measures(hir, slots, start)
+}
+
 pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
-                                         mut hir: TypedHir, ctx: HirResolveContext,
+                                         hir: TypedHir, ctx: HirResolveContext,
                                          upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
+    let checked = check_package_with_templates(asts, streams, hir, ctx, upstream_hirs)
+    if checked.error_count() == 0 { import_scalar_proof_bodies(checked, upstream_hirs) }
+    return checked
+}
+
+pub fn check_package_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                                    mut hir: TypedHir, ctx: HirResolveContext,
+                                    upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
     let verified_mem = hir.module.pkg_name == "std.mem" && hir.attributes.contains("#verified.std.mem")
     check_manager_providers(hir, hir.attributes.contains("#verified." + hir.module.pkg_name))
     validate_transparent_structs(hir, ctx)

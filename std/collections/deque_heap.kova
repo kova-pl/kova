@@ -156,24 +156,41 @@ impl[T] Deque[T] {
         self.count = ring_core.pushed(length, self.cap)
     }
 
-    /// COL-08 `push_back_reserved`: zero growth (`max_allocs: 0`), returns unconsumed `value` when full.
+    // Commit the metadata and return the physical slot, or -1 if full.
+    // No storage access or callback occurs during this transition.
+    @inline(always)
     @no_alloc
     @no_suspend
     @requires(self.inv_spec())
     @ensures(self.inv_spec() && self.cap_spec() == old(self.cap))
-    @ensures(self.len_spec() == old(self.count) + (if result.is_ok() { 1 } else { 0 }))
-    @ensures(result.is_ok() == (old(self.count) < old(self.cap)))
-    @ensures(self.head == old(self.head))
-    pub fn push_back_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+    @ensures(self.len_spec() == old(self.count) + (if result >= 0 { 1 } else { 0 }))
+    @ensures((result >= 0) == (old(self.count) < old(self.cap)))
+    @ensures(self.head == old(self.head) && self.data == old(self.data))
+    @ensures(result >= 0 || result == -1)
+    @ensures(result < 0 || result == ring_core.physical(self.head, old(self.count), self.cap))
+    @ensures(result < self.cap)
+    fn push_back_reserved_metadata(mut self) -> i64 {
         let length = self.len()
-        if !deque_has_room(length, self.capacity()) {
+        if !deque_has_room(length, self.capacity()) { return -1 }
+        let slot = ring_core.physical(self.head, length, self.cap)
+        self.count = ring_core.pushed(length, self.cap)
+        return slot
+    }
+
+    /// COL-08 `push_back_reserved`: zero growth (`max_allocs: 0`), returns unconsumed `value` when full.
+    @no_alloc
+    @no_suspend
+    pub fn push_back_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
+        let slot = self.push_back_reserved_metadata()
+        if slot < 0 {
             return Err(CapacityRejected[T] {
                 kind: CollectionErrorKind.CapacityExceeded,
                 value: move value,
             })
         }
-        self.write(length, move value)
-        self.count = ring_core.pushed(length, self.cap)
+        // Initialize the reserved slot immediately, before exposing the deque.
+        let slots = RawSlots[T] { address: self.data }
+        unsafe { slots.write(slot, move value) }
         return Ok(void)
     }
 
@@ -209,21 +226,31 @@ impl[T] Deque[T] {
         return Ok(void)
     }
 
+    @inline(always)
+    @no_alloc
+    @no_suspend
     @requires(self.inv_spec())
     @ensures(self.inv_spec() && self.cap_spec() == old(self.cap))
-    @ensures(self.len_spec() == old(self.count) - (if result.is_some() { 1 } else { 0 }))
-    @ensures(result.is_some() == (old(self.count) > 0))
-    pub fn pop_front(mut self) -> Option[T] {
-        let length = self.len()
-        if length == 0 {
-            return None
-        }
-        let value = self.read(0)
-        let capacity = self.capacity()
-        let head = self.head
-        self.head = ring_core.popped_head(head, length, capacity)
+    @ensures(self.len_spec() == old(self.count) - (if result >= 0 { 1 } else { 0 }))
+    @ensures((result >= 0) == (old(self.count) > 0))
+    @ensures(self.data == old(self.data))
+    @ensures(result == old(self.at_spec(0)))
+    @ensures(result < self.cap)
+    @ensures(old(self.count) != 1 || self.head == 0)
+    fn pop_front_metadata(mut self) -> i64 {
+        let length = self.count
+        if length == 0 { return -1 }
+        let slot = self.head
+        self.head = ring_core.popped_head(slot, length, self.cap)
         self.count = ring_core.popped(length)
-        return Some(move value)
+        return slot
+    }
+
+    pub fn pop_front(mut self) -> Option[T] {
+        let slot = self.pop_front_metadata()
+        if slot < 0 { return None }
+        let slots = RawSlots[T] { address: self.data }
+        return Some(unsafe { slots.read(slot) })
     }
 
     pub fn pop_back(mut self) -> Option[T] {
