@@ -96,6 +96,7 @@ class Openness(unittest.TestCase):
         self.addCleanup(self.cli, "daemon", "stop", "--socket", socket)
         return ("daemon", "query-check", "--socket", socket)
 
+    @unittest.skipIf(sys.platform == "win32", "daemon worker spawn requires POSIX")
     def test_explicit_daemon_client_mode(self):
         self.source.write_text("package seed\npub struct New {}\n", encoding="utf-8", newline="\n")
         args = (*self.start_query_daemon(), "seed.kova")
@@ -134,9 +135,10 @@ class Openness(unittest.TestCase):
             "package app\nimport relay\nimport seed\n"
             "fn take(x: relay.Alias) -> seed.Point { return x }\nfn main() {}\n", encoding="utf-8", newline="\n")
         self.cli("check", "main.kova")
-        query = (*self.start_query_daemon(), "main.kova")
-        self.cli(*query)
-        self.cli(*query)
+        if sys.platform != "win32":
+            query = (*self.start_query_daemon(), "main.kova")
+            self.cli(*query)
+            self.cli(*query)
         info = json.loads(self.cli("query", "relay.Alias", "--file", "main.kova", "--json"))
         self.assertEqual(info["openness"], "closed")
         self.assertEqual(info["canonical_symbol"], "seed.Point")
@@ -148,10 +150,13 @@ class Openness(unittest.TestCase):
         header["summary"]["required_features"].remove("type_openness_v1")
         metadata.write_text(json.dumps(header), encoding="utf-8", newline="\n")
         self.assertIn("rebuild", self.cli("check", "main.kova", ok=False))
+        if sys.platform == "win32":
+            return
         self.assertIn("rebuild", self.cli(*query, ok=False))
         (self.work / "main.kova").write_text("package app\nfn main() {}\n", encoding="utf-8", newline="\n")
         self.cli(*query)
 
+    @unittest.skipIf(sys.platform == "win32", "daemon worker spawn requires POSIX")
     def test_daemon_recovers_after_stale_header_pin(self):
         # Keep both headers individually valid so the error occurs only when
         # the daemon checks relay's pin against the replacement seed.
