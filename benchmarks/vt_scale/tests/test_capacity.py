@@ -182,8 +182,19 @@ class NativeCompactionProbeTests(unittest.TestCase):
             binary = str(Path(directory) / 'probe')
             subprocess.run([compiler, 'build', '--release', str(source), '-o', binary],
                            check=True, capture_output=True, timeout=240)
-            result = subprocess.run([binary], check=True, capture_output=True, text=True, timeout=30)
-            self.assertIn('file_snapshot_compaction_probe_ok', result.stdout)
+            import json
+            for tier, readers, budget in [('off', 2, 2), ('default', 3, 3), ('detailed', 4, 4)]:
+                env = dict(os.environ, CAP_TELEMETRY=tier, CAP_CONCURRENCY=str(readers),
+                           CAP_MEMORY_BYTES=str(readers * 4096), CAP_COMPACTION_BUDGET=str(budget))
+                result = subprocess.run([binary], env=env, check=True, capture_output=True, text=True, timeout=30)
+                self.assertIn('file_snapshot_compaction_probe_ok', result.stdout)
+                records = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
+                cycles = [record for record in records if 'debt_bytes_peak' in record]
+                self.assertEqual(len(cycles), 3)
+                for cycle in cycles:
+                    self.assertEqual(cycle['debt_bytes_peak'], sum(len(f'version-{i}\n') for i in range(budget)))
+                    self.assertEqual((cycle['debt_bytes_start'], cycle['debt_bytes_end'], cycle['net_debt_delta']), (0, 0, 0))
+                    self.assertEqual(cycle['timed_ns'] == 0, tier == 'off')
 
 class NativeHttpProbeTests(unittest.TestCase):
     def test_connection_accounting_and_telemetry_tiers(self):
