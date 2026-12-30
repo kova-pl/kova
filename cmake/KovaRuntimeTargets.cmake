@@ -323,6 +323,7 @@ add_library(kova_rt_sys_objects OBJECT
     runtime/native/kova_pal_io.c
     runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
+    runtime/native/rt_tls_schannel.c
     runtime/native/rt_tls_sansio.c
     ${_keel_http_sources}
     runtime/native/rt_tls_os_roots.c
@@ -659,7 +660,7 @@ if(WIN32)
 endif()
 
 if(WIN32)
-    set(_keel_rt_system_libraries ws2_32 bcrypt synchronization advapi32 crypt32 user32)
+    set(_keel_rt_system_libraries ws2_32 secur32 crypt32 bcrypt synchronization advapi32 user32)
     if(TARGET kova_crypto_rt)
         target_link_libraries(kova_crypto_rt INTERFACE crypt32 user32 advapi32)
     endif()

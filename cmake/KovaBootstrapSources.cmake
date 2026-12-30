@@ -272,7 +272,7 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     configure_file("${_keel_static_sdk_root}/share/licenses/${_keel_crypto_license}"
         "${_keel_packaged_crypto_license}" COPYONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
-    add_library(kova_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
+    add_library(kova_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_schannel.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
     target_include_directories(kova_rt_tls_static PRIVATE runtime/abi/include)
     target_compile_definitions(kova_rt_tls_static PRIVATE _GNU_SOURCE)
     if(_keel_static_aws_lc)
@@ -510,7 +510,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
             "$<${_keel_win_crt_static}:lib>vcruntime${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>ucrt${_keel_win_crt_suffix}.lib"
             legacy_stdio_definitions.lib kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib
-            advapi32.lib crypt32.lib user32.lib)
+            advapi32.lib secur32.lib crypt32.lib user32.lib)
     else()
         if(KOVA_STATIC_TOOLCHAIN)
             set(_keel_seed_crt_dir "${KOVA_MUSL_SYSROOT}/lib")

@@ -4,6 +4,11 @@
 
 #include "rt_tls_schannel.h"
 
+#if defined(_WIN32)
+#include "kova/runtime/rt_tls_dyn.h"
+#include "rt_tls_config.h"
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,6 +166,8 @@ static void test_version_mapping(void) {
 
 static void test_stub_honesty(void) {
 #if defined(_WIN32)
+    CHECK(keel_tls_schannel_backend_available() != 0);
+    CHECK(strcmp(keel_tls_schannel_backend_name(), "schannel") == 0);
     int32_t error = 0;
     const uint8_t good_alpn[] = {2, 'h', '2'};
     CHECK(keel_tls_schannel_client_ctx_create_pem(
@@ -221,8 +228,6 @@ static void test_stub_honesty(void) {
               KEEL_TLS_SANSIO_WANT_READ);
         keel_tls_schannel_session_destroy(session);
         keel_tls_schannel_ctx_destroy(ctx);
-    } else {
-        CHECK(strcmp(keel_tls_schannel_backend_name(), "none") == 0);
     }
 #else
     CHECK(keel_tls_schannel_backend_available() == 0);
@@ -261,12 +266,25 @@ static void test_stub_honesty(void) {
 #endif
 }
 
+#if defined(_WIN32)
+static void test_unsupported_server_config(void) {
+    CHECK(_putenv_s("KEEL_TLS_PROVIDER", "schannel") == 0);
+    CHECK(keel_tls_backend_status() == KEEL_TLS_OK);
+    CHECK(keel_tls_server_config_create(
+              "unsupported-cert.pem", "unsupported-key.pem", NULL,
+              KEEL_TLS_VERSION_1_2, 0) == KEEL_TLS_BAD_CONFIG);
+}
+#endif
+
 int main(void) {
     test_state_machine();
     test_alpn_wire();
     test_extra_compaction();
     test_version_mapping();
     test_stub_honesty();
+#if defined(_WIN32)
+    test_unsupported_server_config();
+#endif
     puts("test_rt_tls_schannel PASSED");
     return EXIT_SUCCESS;
 }
