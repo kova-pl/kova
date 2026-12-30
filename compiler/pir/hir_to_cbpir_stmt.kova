@@ -596,8 +596,16 @@ fn h2c_callable_sig_key_from_fn(hir: TypedHir, f: HirFunc, skip_env: bool) -> St
     return key + ")->" + hir.pool.canonical_abi_type_key(f.ret_type)
 }
 
-fn h2c_type_contains_suspend_sig(ctx: H2cCtx, tid: TypeId, want_key: String, depth: i64) -> bool {
+fn h2c_type_contains_suspend_sig(ctx: H2cCtx, tid: TypeId, want_key: String, depth: i64,
+                                 min_depth: DomainVec[u8]) -> bool {
     if depth > 6 || tid == HIR_NONE { return false }
+    let tix = hir_i64(tid)
+    if tix >= 0 && tix < min_depth.len() {
+        let prev = min_depth.index_get(tix)
+        if builtin.to[i64](prev) <= depth { return false }
+        let mut md = min_depth
+        md.index_set(tix, builtin.truncate[u8](depth))
+    }
     let r = ctx.hir.pool.type_row(tid)
     if r.kind == HIR_TY_DYN {
         if want_key == "" { return true }
@@ -621,7 +629,7 @@ fn h2c_type_contains_suspend_sig(ctx: H2cCtx, tid: TypeId, want_key: String, dep
                 let midx = hir_i64(tr.method_start) + mi
                 if midx >= ctx.hir.trait_methods.len() { break }
                 let tm = ctx.hir.trait_methods.index_get(midx)
-                if h2c_type_contains_suspend_sig(ctx, tm.ret_type, want_key, depth + 1) { return true }
+                if h2c_type_contains_suspend_sig(ctx, tm.ret_type, want_key, depth + 1, min_depth) { return true }
                 mi += 1
             }
         }
@@ -632,21 +640,21 @@ fn h2c_type_contains_suspend_sig(ctx: H2cCtx, tid: TypeId, want_key: String, dep
            (want_key == "" || h2c_callable_sig_key_from_type(ctx.hir, tid) == want_key) {
             return true
         }
-        return h2c_type_contains_suspend_sig(ctx, r.first, want_key, depth + 1)
+        return h2c_type_contains_suspend_sig(ctx, r.first, want_key, depth + 1, min_depth)
     }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_SLICE ||
        r.kind == HIR_TY_SLICE_MUT || r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT ||
        r.kind == HIR_TY_REF || r.kind == HIR_TY_MAYBE_UNINIT {
-        return h2c_type_contains_suspend_sig(ctx, r.first, want_key, depth + 1)
+        return h2c_type_contains_suspend_sig(ctx, r.first, want_key, depth + 1, min_depth)
     }
     if r.kind == HIR_TY_RES {
-        return h2c_type_contains_suspend_sig(ctx, r.first, want_key, depth + 1) ||
-               h2c_type_contains_suspend_sig(ctx, r.second, want_key, depth + 1)
+        return h2c_type_contains_suspend_sig(ctx, r.first, want_key, depth + 1, min_depth) ||
+               h2c_type_contains_suspend_sig(ctx, r.second, want_key, depth + 1, min_depth)
     }
     if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
         let mut ti: i64 = 0
         while ti < hir_i64(r.extra_len) {
-            if h2c_type_contains_suspend_sig(ctx, ctx.hir.pool.extra_at(r.extra_start + h2c_u32(ti)), want_key, depth + 1) {
+            if h2c_type_contains_suspend_sig(ctx, ctx.hir.pool.extra_at(r.extra_start + h2c_u32(ti)), want_key, depth + 1, min_depth) {
                 return true
             }
             ti += 1
@@ -654,14 +662,49 @@ fn h2c_type_contains_suspend_sig(ctx: H2cCtx, tid: TypeId, want_key: String, dep
         return false
     }
     if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
-        let targs = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-        defer targs.drop()
-        let mut ai: i64 = 0
-        while ai < hir_i64(r.extra_len) {
-            let targ = ctx.hir.pool.extra_at(r.extra_start + h2c_u32(ai))
-            targs.push(targ)
-            if h2c_type_contains_suspend_sig(ctx, targ, want_key, depth + 1) { return true }
-            ai += 1
+        let has_targs = r.extra_len > 0
+        if has_targs {
+            let targs = DomainVec[u32].try_owned_with_capacity(hir_i64(r.extra_len)) ?? DomainVec[u32].with_capacity(hir_i64(r.extra_len))
+            defer targs.destroy()
+            let mut ai: i64 = 0
+            while ai < hir_i64(r.extra_len) {
+                let targ = ctx.hir.pool.extra_at(r.extra_start + h2c_u32(ai))
+                targs.push(targ)
+                if h2c_type_contains_suspend_sig(ctx, targ, want_key, depth + 1, min_depth) { return true }
+                ai += 1
+            }
+            if r.def_id != HIR_NONE && hir_i64(r.def_id) < ctx.hir.types.len() {
+                let td = ctx.hir.types.index_get(hir_i64(r.def_id))
+                if r.kind == HIR_TY_STRUCT {
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(td.field_len) {
+                        let fidx = hir_i64(td.field_start) + fi
+                        if fidx >= ctx.hir.fields.len() { break }
+                        let raw_fty = ctx.hir.fields.index_get(fidx).type_id
+                        let fty = hir_subst_type_list(ctx.hir, raw_fty, targs)
+                        if h2c_type_contains_suspend_sig(ctx, fty, want_key, depth + 1, min_depth) { return true }
+                        fi += 1
+                    }
+                } else {
+                    let mut vi: i64 = 0
+                    while vi < hir_i64(td.variant_len) {
+                        let vidx = hir_i64(td.variant_start) + vi
+                        if vidx >= ctx.hir.variants.len() { break }
+                        let v = ctx.hir.variants.index_get(vidx)
+                        let mut pi: i64 = 0
+                        while pi < hir_i64(v.payload_len) {
+                            let pidx = hir_i64(v.payload_start) + pi
+                            if pidx >= ctx.hir.extra_u32.len() { break }
+                            let raw_pty = ctx.hir.extra_u32.index_get(pidx)
+                            let pty = hir_subst_type_list(ctx.hir, raw_pty, targs)
+                            if h2c_type_contains_suspend_sig(ctx, pty, want_key, depth + 1, min_depth) { return true }
+                            pi += 1
+                        }
+                        vi += 1
+                    }
+                }
+            }
+            return false
         }
         if r.def_id != HIR_NONE && hir_i64(r.def_id) < ctx.hir.types.len() {
             let td = ctx.hir.types.index_get(hir_i64(r.def_id))
@@ -671,8 +714,7 @@ fn h2c_type_contains_suspend_sig(ctx: H2cCtx, tid: TypeId, want_key: String, dep
                     let fidx = hir_i64(td.field_start) + fi
                     if fidx >= ctx.hir.fields.len() { break }
                     let raw_fty = ctx.hir.fields.index_get(fidx).type_id
-                    let fty = if targs.len() > 0 { hir_subst_type_list(ctx.hir, raw_fty, targs) } else { raw_fty }
-                    if h2c_type_contains_suspend_sig(ctx, fty, want_key, depth + 1) { return true }
+                    if h2c_type_contains_suspend_sig(ctx, raw_fty, want_key, depth + 1, min_depth) { return true }
                     fi += 1
                 }
             } else {
@@ -686,8 +728,7 @@ fn h2c_type_contains_suspend_sig(ctx: H2cCtx, tid: TypeId, want_key: String, dep
                         let pidx = hir_i64(v.payload_start) + pi
                         if pidx >= ctx.hir.extra_u32.len() { break }
                         let raw_pty = ctx.hir.extra_u32.index_get(pidx)
-                        let pty = if targs.len() > 0 { hir_subst_type_list(ctx.hir, raw_pty, targs) } else { raw_pty }
-                        if h2c_type_contains_suspend_sig(ctx, pty, want_key, depth + 1) { return true }
+                        if h2c_type_contains_suspend_sig(ctx, raw_pty, want_key, depth + 1, min_depth) { return true }
                         pi += 1
                     }
                     vi += 1
@@ -1006,37 +1047,65 @@ pub fn h2c_boundary_uses_suspend_abi(ctx: H2cCtx, want_key: String) -> bool {
         }
         fri += 1
     }
+    let min_depth = DomainVec[u8].try_owned_with_capacity(ctx.hir.pool.types.len()) ?? DomainVec[u8].with_capacity(ctx.hir.pool.types.len())
+    defer min_depth.destroy()
+    let mut mdi: i64 = 0
+    while mdi < ctx.hir.pool.types.len() { min_depth.push(7); mdi += 1 }
+    // Pass 1: check `has_main` and called imported specializations first so a
+    // local `pub` declaration visiting the same callback type `T` cannot shadow
+    // a required imported match via `min_depth` when `has_main` is true.
     let mut fi: i64 = 0
     while fi < nf {
         let f = ctx.hir.funcs.index_get(fi)
         if !f.is_imported && !f.is_extern && !f.is_method && ctx.hir.pool.sym_text(f.name_sym) == "main" {
             has_main = true
         }
-        let chk_pub = f.is_pub && !f.is_imported && !f.is_extern && !(f.is_generic && f.type_param_len > 0)
         let is_called_imp = f.is_imported && !f.is_extern && imp_called.index_get(fi) &&
             !hir_internal_callback_abi(ctx.hir.generic_providers.get(fi) ?? "")
-        // A synchronous function can store or forward a suspending callback.
-        // Its own effects say nothing about the callback's eventual invocation.
-        if chk_pub || is_called_imp {
+        if is_called_imp {
             let mut pi: i64 = 0
             while pi < hir_i64(f.param_len) {
                 let pty = ctx.hir.params.index_get(hir_i64(f.param_start) + pi).type_id
-                if h2c_type_contains_suspend_sig(ctx, pty, want_key, 0) {
-                    if is_called_imp { return true }
-                    has_pub_match = true
+                if h2c_type_contains_suspend_sig(ctx, pty, want_key, 0, min_depth) {
+                    return true
                 }
                 pi += 1
             }
-        }
-        if (chk_pub || is_called_imp) && f.ret_type != HIR_NONE {
-            if h2c_type_contains_suspend_sig(ctx, f.ret_type, want_key, 0) {
-                if is_called_imp { return true }
-                has_pub_match = true
+            if f.ret_type != HIR_NONE &&
+               h2c_type_contains_suspend_sig(ctx, f.ret_type, want_key, 0, min_depth) {
+                return true
             }
         }
         fi += 1
     }
-    return !has_main && has_pub_match
+    if has_main { return false }
+    // Pass 2: library mode (`!has_main`). Reusing `min_depth` is sound because
+    // Pass 1 returned false for every node already recorded at `<= depth`.
+    fi = 0
+    while fi < nf {
+        let f = ctx.hir.funcs.index_get(fi)
+        let chk_pub = f.is_pub && !f.is_imported && !f.is_extern && !(f.is_generic && f.type_param_len > 0)
+        // A synchronous function can store or forward a suspending callback.
+        // Its own effects say nothing about the callback's eventual invocation.
+        if chk_pub {
+            let mut pi: i64 = 0
+            while pi < hir_i64(f.param_len) {
+                let pty = ctx.hir.params.index_get(hir_i64(f.param_start) + pi).type_id
+                if h2c_type_contains_suspend_sig(ctx, pty, want_key, 0, min_depth) {
+                    has_pub_match = true
+                    break
+                }
+                pi += 1
+            }
+            if has_pub_match { return true }
+            if f.ret_type != HIR_NONE &&
+               h2c_type_contains_suspend_sig(ctx, f.ret_type, want_key, 0, min_depth) {
+                return true
+            }
+        }
+        fi += 1
+    }
+    return has_pub_match
 }
 
 pub fn h2c_mut_arg_ptr_type(mut ctx: H2cCtx, ty: u32) -> Result[u32, String] {
@@ -1222,49 +1291,51 @@ fn h2c_adapt_sync_pair(mut ctx: H2cCtx, pb: PodBuilder, src: u32, ty: u32,
 
 pub fn h2c_lower_expr_with_expected(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32,
                                 dst_hir_ty: TypeId) -> Result[(u32, PodBuilder), String] {
-    if expr_id != HIR_NONE && hir_i64(expr_id) < ctx.hir.exprs.len() &&
-       (hir_polymorphic_callable(ctx.hir, dst_hir_ty) ||
-        (h2c_is_suspend_fn_type(ctx.hir, dst_hir_ty) && h2c_fn_sig_uses_suspend_abi(ctx, dst_hir_ty))) {
+    if expr_id != HIR_NONE && hir_i64(expr_id) < ctx.hir.exprs.len() {
         let e = ctx.hir.exprs.index_get(hir_i64(expr_id))
-        if e.kind == HIR_EXPR_CLOSURE {
-            return h2c_lower_closure_expr(mut ctx, pb, expr_id, true)
-        }
-        if e.kind == HIR_EXPR_FN_REF && hir_i64(e.data0) < ctx.fn_map.len() {
-            let cb_fid = ctx.fn_map.index_get(hir_i64(e.data0))
-            let fdecl = ctx.pool.funcs.index_get(h2c_i64(cb_fid))
-            let target_fn = if (fdecl.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
-                h2c_get_or_emit_sl_vinit_decl(mut ctx, cb_fid, false)?
-            } else {
-                h2c_get_or_emit_sl_sync_thunk(mut ctx, cb_fid, false)?
+        if (e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FN_REF || e.kind == HIR_EXPR_LOCAL) &&
+           (hir_polymorphic_callable(ctx.hir, dst_hir_ty) ||
+            (h2c_is_suspend_fn_type(ctx.hir, dst_hir_ty) && h2c_fn_sig_uses_suspend_abi(ctx, dst_hir_ty))) {
+            if e.kind == HIR_EXPR_CLOSURE {
+                return h2c_lower_closure_expr(mut ctx, pb, expr_id, true)
             }
-            let target_sym = ctx.pool.funcs.index_get(h2c_i64(target_fn)).name_sym
-            let ptr_void_ty = h2c_ptr_mut_void_ty(mut ctx)?
-            let zcid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)?
-            let zval = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zcid, 0, 0, e.span)
-            let null_env = pb.emit_val(CBPIR_OP_CAST, 0, ptr_void_ty, zval, 0, 0, e.span)
-            let cl = pb.emit_val(CBPIR_OP_CLOSURE, 0, h2c_map_ty(ctx, dst_hir_ty), target_fn, null_env, target_sym, e.span)
-            return Ok((cl, pb))
-        }
-        if e.kind == HIR_EXPR_LOCAL && hir_i64(e.data0) < ctx.hir.locals.len() {
-            let loc = ctx.hir.locals.index_get(hir_i64(e.data0))
-            if ctx.hir.pool.is_callable(loc.type_id) &&
-               (ctx.hir.pool.type_row(loc.type_id).tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == HIR_FN_KIND_NO_SUSPEND {
-                let r0 = pb.invoke_lower_expr(mut ctx, expr_id)?
-                let src_val = r0.0
-                pb = r0.1
-                if loc.is_mut || loc.closure_id == HIR_NONE || hir_i64(loc.closure_id) >= ctx.hir.closures.len() {
-                    let adapted = h2c_adapt_sync_pair(mut ctx, pb, src_val, h2c_map_ty(ctx, loc.type_id),
-                        h2c_map_ty(ctx, dst_hir_ty), e.span)?
-                    return Ok((adapted, pb))
+            if e.kind == HIR_EXPR_FN_REF && hir_i64(e.data0) < ctx.fn_map.len() {
+                let cb_fid = ctx.fn_map.index_get(hir_i64(e.data0))
+                let fdecl = ctx.pool.funcs.index_get(h2c_i64(cb_fid))
+                let target_fn = if (fdecl.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                    h2c_get_or_emit_sl_vinit_decl(mut ctx, cb_fid, false)?
+                } else {
+                    h2c_get_or_emit_sl_sync_thunk(mut ctx, cb_fid, false)?
                 }
-                let ci = ctx.hir.closures.index_get(hir_i64(loc.closure_id))
-                let lifted_cb_fn = ctx.fn_map.index_get(hir_i64(ci.lifted_fn_id))
-                let thunk_fn = h2c_get_or_emit_sl_sync_thunk(mut ctx, lifted_cb_fn, false)?
-                let thunk_sym = ctx.pool.funcs.index_get(h2c_i64(thunk_fn)).name_sym
+                let target_sym = ctx.pool.funcs.index_get(h2c_i64(target_fn)).name_sym
                 let ptr_void_ty = h2c_ptr_mut_void_ty(mut ctx)?
-                let env_ptr = pb.emit_val(CBPIR_OP_EXTRACT, 0, ptr_void_ty, src_val, 1, 0, e.span)
-                let cl = pb.emit_val(CBPIR_OP_CLOSURE, 0, h2c_map_ty(ctx, dst_hir_ty), thunk_fn, env_ptr, thunk_sym, e.span)
+                let zcid = ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)?
+                let zval = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zcid, 0, 0, e.span)
+                let null_env = pb.emit_val(CBPIR_OP_CAST, 0, ptr_void_ty, zval, 0, 0, e.span)
+                let cl = pb.emit_val(CBPIR_OP_CLOSURE, 0, h2c_map_ty(ctx, dst_hir_ty), target_fn, null_env, target_sym, e.span)
                 return Ok((cl, pb))
+            }
+            if e.kind == HIR_EXPR_LOCAL && hir_i64(e.data0) < ctx.hir.locals.len() {
+                let loc = ctx.hir.locals.index_get(hir_i64(e.data0))
+                if ctx.hir.pool.is_callable(loc.type_id) &&
+                   (ctx.hir.pool.type_row(loc.type_id).tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == HIR_FN_KIND_NO_SUSPEND {
+                    let r0 = pb.invoke_lower_expr(mut ctx, expr_id)?
+                    let src_val = r0.0
+                    pb = r0.1
+                    if loc.is_mut || loc.closure_id == HIR_NONE || hir_i64(loc.closure_id) >= ctx.hir.closures.len() {
+                        let adapted = h2c_adapt_sync_pair(mut ctx, pb, src_val, h2c_map_ty(ctx, loc.type_id),
+                            h2c_map_ty(ctx, dst_hir_ty), e.span)?
+                        return Ok((adapted, pb))
+                    }
+                    let ci = ctx.hir.closures.index_get(hir_i64(loc.closure_id))
+                    let lifted_cb_fn = ctx.fn_map.index_get(hir_i64(ci.lifted_fn_id))
+                    let thunk_fn = h2c_get_or_emit_sl_sync_thunk(mut ctx, lifted_cb_fn, false)?
+                    let thunk_sym = ctx.pool.funcs.index_get(h2c_i64(thunk_fn)).name_sym
+                    let ptr_void_ty = h2c_ptr_mut_void_ty(mut ctx)?
+                    let env_ptr = pb.emit_val(CBPIR_OP_EXTRACT, 0, ptr_void_ty, src_val, 1, 0, e.span)
+                    let cl = pb.emit_val(CBPIR_OP_CLOSURE, 0, h2c_map_ty(ctx, dst_hir_ty), thunk_fn, env_ptr, thunk_sym, e.span)
+                    return Ok((cl, pb))
+                }
             }
         }
     }

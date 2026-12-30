@@ -29,7 +29,8 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.text.{starts_with}
+import std.mem.{ArenaMgr}
+import std.text.{copy_string, starts_with}
 import std.fmt.{fmt_i64}
 
 fn ix(id: u32) -> i64 { return builtin.to[i64](id) }
@@ -762,9 +763,19 @@ pub fn verify_types(pool: CbpirInternPool) -> Result[void, String] {
         let pod = pool.pods.index_get(i)
         if ix(pod.fn_id) >= pool.funcs.len() { return Err("cbpir types: invalid function for pod " + fmt_i64(i)) }
         let fd = pool.funcs.index_get(ix(pod.fn_id))
-        verify_pod(pool, pod, fd) catch msg {
-            return Err("cbpir types: pod " + fmt_i64(i) + " " + pool.sym_str(fd.name_sym) + " " + msg)
+        // `verify_pod` is strictly read-only; reclaim per-pod work/visited buffers immediately.
+        let pod_arena = ArenaMgr.unbounded()
+        let mut ok = true
+        let mut err_raw = ""
+        with (mem: pod_arena) {
+            match verify_pod(pool, pod, fd) {
+                Ok(_) => { ok = true },
+                Err(msg) => { ok = false; err_raw = msg },
+            }
         }
+        let err_out = if ok { "" } else { copy_string("cbpir types: pod " + fmt_i64(i) + " " + pool.sym_str(fd.name_sym) + " " + err_raw) }
+        pod_arena.destroy()
+        if !ok { return Err(err_out) }
     }
     return Ok(void)
 }

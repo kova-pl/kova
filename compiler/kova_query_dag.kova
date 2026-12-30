@@ -825,7 +825,7 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
     }
 
     // Collect transitive upstream exports for `target_pid` (all ancestors are already finished in the DAG!)
-    let mut u_merged = PkgExports.new("")
+    let mut u_merged = PkgExports.new_owned("")
     u_merged.verified_std_mem = u_in.verified_std_mem
     defer u_merged.destroy()
     let u_dep_q = u_in.upstream
@@ -951,7 +951,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     }
 
     // Assemble thread-local merged `PkgExports` from direct + transitive upstream packages
-    let mut merged_deps = PkgExports.new("")
+    let mut merged_deps = PkgExports.new_owned("")
     merged_deps.verified_std_mem = inp.verified_std_mem
     defer merged_deps.destroy()
     let dep_q = inp.upstream
@@ -1801,10 +1801,17 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             if fe_out.has_new_hir {
                 let mut di: i64 = 0
                 while di < fe_out.new_hir.diags.items.len() {
-                    let d = fe_out.new_hir.diags.items.index_get(di)
-                    let hint_sfx = diagnostic_hint_suffix(hir_diagnostic_hint(d, diagnostic_recipe_hint(d.code),
-                        (env_get("KOVA_SUGGESTIONS") ?? "") != "0"))
-                    diagnostics.push(dag_format_diagnostic(db, rec, fe_out.new_hir, d) + hint_sfx)
+                    let diag_arena = ArenaMgr.unbounded()
+                    let mut formatted = ""
+                    with (mem: diag_arena) {
+                        let d = fe_out.new_hir.diags.items.index_get(di)
+                        let hint_sfx = diagnostic_hint_suffix(hir_diagnostic_hint(d, diagnostic_recipe_hint(d.code),
+                            (env_get("KOVA_SUGGESTIONS") ?? "") != "0"))
+                        formatted = dag_format_diagnostic(db, rec, fe_out.new_hir, d) + hint_sfx
+                    }
+                    let detached = copy_string(formatted)
+                    diag_arena.destroy()
+                    diagnostics.push(detached)
                     di += 1
                 }
             }
