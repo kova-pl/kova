@@ -1,0 +1,75 @@
+package tests.g11.debt
+import std.task.debt_ticket.{DebtLedger, UnitV1}
+import std.task.progress_types.{UNIT_BYTES}
+
+@test("initial capacity")
+fn initial_capacity() {
+    let ledger = DebtLedger.new(1, UnitV1 { code: UNIT_BYTES }, 10, 8, 2, 8)
+    defer ledger.destroy()
+    assert_eq(ledger.snapshot().capacity, 10)
+}
+
+fn bytes() -> DebtLedger {
+    return DebtLedger.new(1, UnitV1 { code: UNIT_BYTES }, 10, 8, 2, 8)
+}
+
+@test("only the issuing ledger can settle a live ticket once")
+fn origin() {
+    let a = bytes()
+    let b = bytes()
+    defer a.destroy()
+    defer b.destroy()
+    let Some(mut x) = a.try_reserve(4) else { assert(false); return }
+    let Some(mut y) = b.try_reserve(4) else { assert(false); return }
+    assert_eq(x.resource_id(), 1)
+    assert_eq(x.generation(), 1)
+    assert_eq(x.amount(), 4)
+    assert_eq(x.unit().code, UNIT_BYTES)
+    assert(!b.settle(mut x))
+    assert(!a.drain_retired(mut x))
+    assert(a.settle(mut x))
+    assert(!a.settle(mut x))
+    assert_eq(b.snapshot().outstanding, 4)
+    assert(b.settle(mut y))
+}
+
+@test("multiple retired generations occupy physical capacity until explicit drain")
+fn rotate() {
+    let a = bytes()
+    defer a.destroy()
+    let Some(mut x) = a.try_reserve(8) else { assert(false); return }
+    assert(a.rotate())
+    assert(!a.settle(mut x))
+    assert(a.try_reserve(3).is_none())
+    let Some(mut y) = a.try_reserve(2) else { assert(false); return }
+    assert(x.unique_ticket_id() != y.unique_ticket_id())
+    assert(a.rotate())
+    assert_eq(a.snapshot().retired_outstanding, 10)
+    assert(a.try_reserve(1).is_none())
+    assert(a.drain_retired(mut y))
+    assert(!a.drain_retired(mut y))
+    let Some(mut z) = a.try_reserve(2) else { assert(false); return }
+    assert(a.drain_retired(mut x))
+    assert_eq(a.snapshot().retired_outstanding, 0)
+    assert_eq(a.snapshot().outstanding, 2)
+    assert(a.settle(mut z))
+}
+
+@test("shrink drains naturally without revocation or overflow")
+fn shrink() {
+    let a = bytes()
+    defer a.destroy()
+    assert(!a.set_target(9))
+    assert(a.try_reserve(0).is_none())
+    let Some(mut x) = a.try_reserve(5) else { assert(false); return }
+    let Some(mut y) = a.try_reserve(3) else { assert(false); return }
+    assert(a.try_reserve(18446744073709551615).is_none())
+    assert(a.set_target(3))
+    assert_eq(a.snapshot().outstanding, 8)
+    assert(a.try_reserve(1).is_none())
+    assert(a.settle(mut x))
+    assert(a.try_reserve(1).is_none())
+    assert(a.settle(mut y))
+    let Some(mut z) = a.try_reserve(3) else { assert(false); return }
+    assert(a.settle(mut z))
+}

@@ -1,0 +1,169 @@
+package std.task
+
+import std.sync.{Mutex, MutexGuard}
+import std.collections.{HashMap}
+import std.mem.{__alloc_state, __free_state}
+
+pub struct UnitV1 {
+    pub code: u16,
+}
+
+@unique
+pub struct DebtTicket {
+    resource_id: u64,
+    generation: u64,
+    unit: UnitV1,
+    amount: u64,
+    unique_ticket_id: u64,
+    origin: i64,
+}
+
+pub struct DebtSnapshot {
+    pub capacity: u64,
+    pub hard_limit: u64,
+    pub reserve: u64,
+    pub target: u64,
+    pub outstanding: u64,
+    pub retired_outstanding: u64,
+    pub generation: u64,
+}
+
+impl DebtTicket {
+    pub fn resource_id(self) -> u64 { return self.resource_id }
+    pub fn generation(self) -> u64 { return self.generation }
+    pub fn unit(self) -> UnitV1 { return self.unit }
+    pub fn amount(self) -> u64 { return self.amount }
+    pub fn unique_ticket_id(self) -> u64 { return self.unique_ticket_id }
+}
+
+struct DebtState {
+    view: DebtSnapshot,
+    serial: u64,
+    live: HashMap[u64, u64],
+}
+
+/// Copies share a single authority. Destroy once after all users have
+/// finished and all tickets (including retired ones) have drained.
+pub struct DebtLedger {
+    resource_id: u64,
+    unit: UnitV1,
+    origin: i64,
+    state: Mutex[DebtState],
+}
+
+@unique
+pub struct DebtGuard {
+    ledger: DebtLedger,
+    guard: MutexGuard[DebtState],
+}
+
+fn fits(s: DebtState, amount: u64) -> bool {
+    let v = s.view
+    return amount > 0 && s.serial < 18446744073709551615 &&
+        v.outstanding < v.target && amount <= v.target - v.outstanding &&
+        amount <= v.capacity - v.retired_outstanding - v.outstanding
+}
+
+impl DebtGuard {
+    pub fn accepts(self, amount: u64) -> bool {
+        return self.guard.with_lock[bool](|mut s| { return fits(s, amount) })
+    }
+
+    pub fn issue(self, amount: u64) -> DebtTicket {
+        let ledger = self.ledger
+        return self.guard.with_lock[DebtTicket](|mut s| {
+            assert(fits(s, amount))
+            s.serial += 1
+            s.view.outstanding += amount
+            let _ = s.live.insert(s.serial, amount)
+            return DebtTicket { resource_id: ledger.resource_id, unit: ledger.unit,
+                generation: s.view.generation, unique_ticket_id: s.serial,
+                origin: ledger.origin, amount: amount }
+        })
+    }
+}
+
+impl DebtLedger {
+    pub fn new(id: u64, unit: UnitV1, p: u64, h: u64, r: u64, t: u64) -> DebtLedger {
+        assert(h <= p && r <= p - h && t <= h && unit.code != 0)
+        let initial = DebtSnapshot { capacity: p, hard_limit: h, reserve: r, target: t,
+            outstanding: 0, retired_outstanding: 0, generation: 1 }
+        // Distinguish even simultaneous replacements with identical wire IDs.
+        let origin = __alloc_state(1)
+        assert(origin != 0)
+        return DebtLedger { resource_id: id, unit: unit, origin: origin,
+            state: Mutex[DebtState].new(DebtState { view: initial, serial: 0,
+                live: HashMap[u64, u64].new() }) }
+    }
+
+    pub fn resource_id(self) -> u64 { return self.resource_id }
+    pub fn unit(self) -> UnitV1 { return self.unit }
+
+    pub fn snapshot(self) -> DebtSnapshot {
+        return self.state.with_lock[DebtSnapshot](|mut s| { return s.view })
+    }
+
+    pub fn set_target(self, target: u64) -> bool {
+        return self.state.with_lock[bool](|mut s| {
+            if target > s.view.hard_limit { return false }
+            s.view.target = target
+            return true
+        })
+    }
+
+    pub fn rotate(self) -> bool {
+        return self.state.with_lock[bool](|mut s| {
+            if s.view.generation == 18446744073709551615 { return false }
+            s.view.generation += 1
+            s.view.retired_outstanding += s.view.outstanding
+            s.view.outstanding = 0
+            return true
+        })
+    }
+
+    @internal
+    pub fn lock_debt(self) -> DebtGuard {
+        return DebtGuard { ledger: self, guard: self.state.lock() }
+    }
+
+    pub fn try_reserve(self, amount: u64) -> Option[DebtTicket] {
+        let guard = self.lock_debt()
+        if !guard.accepts(amount) { return None }
+        return Some(guard.issue(amount))
+    }
+
+    fn discharge(self, mut ticket: DebtTicket, retired: bool) -> bool {
+        if ticket.origin != self.origin || ticket.resource_id != self.resource_id ||
+            ticket.unit.code != self.unit.code { return false }
+        let id = ticket.unique_ticket_id
+        let amount = ticket.amount
+        let generation = ticket.generation
+        let ok = self.state.with_lock[bool](|mut s| {
+            if generation > s.view.generation || (generation < s.view.generation) != retired { return false }
+            let Some(entry) = s.live.get(id) else { return false }
+            if entry[0] != amount { return false }
+            let _ = s.live.remove(id)
+            if retired { s.view.retired_outstanding -= amount }
+            else { s.view.outstanding -= amount }
+            return true
+        })
+        // A spent ticket must remain inert even after destroy/address reuse.
+        if ok { ticket.origin = 0 }
+        return ok
+    }
+
+    pub fn settle(self, mut ticket: DebtTicket) -> bool {
+        return self.discharge(mut ticket, false)
+    }
+
+    pub fn drain_retired(self, mut ticket: DebtTicket) -> bool {
+        return self.discharge(mut ticket, true)
+    }
+
+    pub fn destroy(move self) {
+        let v = self.snapshot()
+        assert(v.outstanding == 0 && v.retired_outstanding == 0)
+        self.state.destroy()
+        __free_state(self.origin)
+    }
+}
