@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "kova/runtime/rt_coro.h"
+#include "kova/runtime/rt_stackless.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define SEED_WEAK __attribute__((weak))
@@ -240,6 +242,20 @@ int64_t keel_vthread_offload_cpu(int64_t manager, int64_t (*entry)(int64_t),
     (void)entry;
     (void)arg;
     return -1;
+}
+
+/* The bootstrap compiler has no scheduler. Reject admission without
+ * consuming the caller's frame or invoking its initializer. */
+#ifndef _WIN32
+SEED_WEAK
+#endif
+int32_t keel_vscope_spawn_stackless(int64_t scope, keel_sl_init_fn_t init_fn,
+    void* arg, void* out) {
+    (void)scope;
+    (void)init_fn;
+    (void)arg;
+    (void)out;
+    return KEEL_SPAWN_SHUTTING_DOWN;
 }
 
 SEED_WEAK int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry,
