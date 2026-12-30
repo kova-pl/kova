@@ -242,6 +242,12 @@ class Z3PoolContractTests(unittest.TestCase):
         solve_fn = session_src.split("fn solve_vc(", 1)[1].split("fn operation_site(", 1)[0]
         self.assertNotIn("z3_pool_open(", solve_fn)
         self.assertIn("z3_smt2_classify(", solve_fn)
+        # Verify production verify_driver.kova wires invocation-scoped pool ownership.
+        driver_src = (REPO_ROOT / "compiler/verify/verify_driver.kova").read_text(encoding="utf-8")
+        self.assertIn("open_session_pool(session,", driver_src)
+        self.assertIn("defer close_session_pool(pool)", driver_src)
+        self.assertIn("verify_vc_pooled(pool, session,", driver_src)
+        self.assertNotIn("verify_vc(session,", driver_src)
         # Ensure ProofSession struct fields remain compatible with verify_driver.kova.
         struct_block = session_src.split("pub struct ProofSession {", 1)[1].split("}", 1)[0]
         self.assertEqual(
@@ -369,11 +375,13 @@ class RealZ3PoolTests(unittest.TestCase):
             self.assertEqual((r3["mode"], r3["verdict"]), ("oneshot_fallback", "sat"))
             self.assertIn("global-declarations", r3["fallback_reason"])
 
-            # Existing persistent worker stays healthy and reused.
+            # With jobs=1, fallback evicted the idle worker to keep live processes <= 1;
+            # subsequent clean solve lazily spawns a healthy replacement worker.
             r4 = pool.solve_smt2(clean, timeout_ms=5000)
             self.assertEqual((r4["mode"], r4["verdict"]), ("pool", "unsat"))
-            self.assertEqual(pool.spawned_total, 1)
+            self.assertEqual(pool.spawned_total, 2)
             self.assertEqual(pool.fallback_total, 2)
+            self.assertLessEqual(pool.live_process_count(), 1)
 
     def test_p0_echo_spoofing_and_channel_redirection_rejected_outright(self):
         # P0 #1: `(echo "unsat")` MUST NEVER manufacture a proved verdict via fallback.
@@ -900,6 +908,138 @@ for line in sys.stdin:
                 self.assertEqual(pool.spawned_total, 1)
                 self.assertEqual(pool.completed_total, 10)
                 self.assertEqual(pool._live_workers, 0)
+
+    def test_r2_jobs1_fallback_evicts_idle_worker_never_exceeds_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pid_log = t / "pids.txt"
+            mock = _make_mock_solver(
+                t,
+                "mock_evict.py",
+                f"""
+with open({str(pid_log)!r}, "a", encoding="utf-8") as _pf:
+    _pf.write(f"{{os.getpid()}}\\n")
+if "-t:" in " ".join(sys.argv):
+    sys.stdin.read()
+    sys.stdout.write("sat\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="r2-jobs1-evict") as pool:
+                r1 = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                self.assertEqual((r1["status"], r1["verdict"]), ("proved", "unsat"))
+                first_pid = int(pid_log.read_text(encoding="utf-8").splitlines()[0])
+                self.assertTrue(_pid_alive(first_pid))
+                self.assertEqual(pool.live_process_count(), 1)
+
+                unsafe_reset = "(reset)\n(check-sat)\n"
+                r2 = pool.solve_smt2(unsafe_reset, timeout_ms=5000)
+                self.assertEqual((r2["mode"], r2["verdict"]), ("oneshot_fallback", "sat"))
+                # Idle worker MUST have been evicted & reaped before fallback ran.
+                self.assertTrue(_wait_pid_dead(first_pid))
+                self.assertEqual(pool.live_process_count(), 0)
+
+    def test_r2_shutdown_waits_for_retiring_worker_reap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_retire.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            pool = SolverPool(str(mock), jobs=1, policy="r2-retire-wait", recycle_obligations=1)
+            r1 = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+            self.assertEqual((r1["status"], r1["verdict"]), ("proved", "unsat"))
+            self.assertEqual(pool.recycled_total, 1)
+            self.assertEqual(len(pool._retiring_workers), 0)
+            self.assertEqual(pool.live_process_count(), 0)
+
+            # Simulate a retiring worker whose kill() is slow; shutdown MUST wait for it.
+            class SlowRetire:
+                def __init__(self):
+                    self.reaped = False
+                    self.started = threading.Event()
+                    self.gate = threading.Event()
+                def kill(self):
+                    self.started.set()
+                    self.gate.wait(timeout=2.0)
+                    self.reaped = True
+
+            fake = SlowRetire()
+            with pool._cond:
+                pool._retiring_workers.add(fake)
+            done = threading.Event()
+            def run_shutdown():
+                pool.shutdown(wait_timeout=3.0)
+                done.set()
+            th = threading.Thread(target=run_shutdown)
+            th.start()
+            time.sleep(0.15)
+            # shutdown MUST still be waiting while fake retiring worker is unreaped.
+            self.assertFalse(done.is_set())
+            with pool._cond:
+                pool._retiring_workers.discard(fake)
+                pool._cond.notify_all()
+            fake.gate.set()
+            th.join(timeout=2.0)
+            self.assertTrue(done.is_set())
+            self.assertEqual(pool.live_process_count(), 0)
+
+    def test_r2_stderr_lock_prevents_read_to_poison_race(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_late_stderr.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "ACK-'):
+        sys.stderr.write("late-diagnostic\\n")
+        sys.stderr.flush()
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            with SolverPool(str(mock), jobs=1, policy="r2-stderr-race") as pool:
+                for _ in range(10):
+                    r = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                    self.assertNotEqual(r["status"], "proved", r)
+                    self.assertNotEqual(r["verdict"], "unsat", r)
+                self.assertEqual(pool.live_process_count(), 0)
 
 
 if __name__ == "__main__":
