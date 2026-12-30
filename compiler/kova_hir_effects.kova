@@ -2361,6 +2361,14 @@ fn eff_propagate_dim(n: i64, direct: DomainVec[bool],
         if d { work.push(i) }
         i += 1
     }
+    eff_propagate_reverse(out, rev_head, rev_next, rev_src, work)
+}
+
+// Mark on enqueue so each incoming edge is visited at most once, even in cycles.
+fn eff_propagate_reverse(out: DomainVec[bool], rev_head: DomainVec[i64],
+                         rev_next: DomainVec[i64], rev_src: DomainVec[i64],
+                         work: DomainVec[i64]) -> void {
+    let n = out.len()
     while let Some(callee) = work.pop() {
         let mut re = rev_head.index_get(callee)
         while re >= 0 {
@@ -2373,6 +2381,34 @@ fn eff_propagate_dim(n: i64, direct: DomainVec[bool],
             re = rev_next.index_get(re)
         }
     }
+}
+
+// Seed may_suspend with direct and imported facts. Ignore non-local IDs.
+// Only the summary changes here. Reasons, spans and diagnostics stay with the caller.
+pub fn hir_propagate_suspend_worklist(edges: DomainVec[HirCallEdge], may_suspend: DomainVec[bool]) -> void {
+    let n = may_suspend.len()
+    let mut head = DomainVec[i64].with_capacity(n)
+    defer head.destroy()
+    let next = DomainVec[i64].with_capacity(edges.len())
+    defer next.destroy()
+    let src = DomainVec[i64].with_capacity(edges.len())
+    defer src.destroy()
+    let work = DomainVec[i64].with_capacity(n)
+    defer work.destroy()
+    for i in 0..n {
+        head.push(-1)
+        if may_suspend.index_get(i) { work.push(i) }
+    }
+    for edge in edges {
+        let caller = hir_i64(edge.caller_fn_id)
+        let callee = hir_i64(edge.callee_fn_id)
+        if caller < n && callee < n {
+            next.push(head.index_get(callee))
+            head.index_set(callee, src.len())
+            src.push(caller)
+        }
+    }
+    eff_propagate_reverse(may_suspend, head, next, src, work)
 }
 
 fn eff_lookup_impl_trait_effects_of(hir: TypedHir, fn_idx: i64) -> Option[u64] {

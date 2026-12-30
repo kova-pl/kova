@@ -6,7 +6,7 @@ package stage1.pir.cbpir_cgu
 import std.internal.rt.{byte_slice_raw}
 import stage1.compile_baseline.cgu_partition.{r20_assign_hash_bucket}
 import stage1.pir.cbpir_format.{
-    CbpirConst,
+    CbpirConst, CbpirFuncDecl, CBPIR_PAYLOAD_OFFSET,
     CBPIR_TY_CLOSURE, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR, CBPIR_TY_STRING, CBPIR_TY_STRUCT,
     CBPIR_TY_TRAIT,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
@@ -20,7 +20,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH,
     CBPIR_OP_TRY, CBPIR_OP_WITH_MEM, CBPIR_XTAG_BINDING,
     CBPIR_XTAG_SYM, cbpir_hash_str, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_global,
-    cbpir_read_block, cbpir_read_const, cbpir_read_field, cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span,
+    cbpir_read_const, cbpir_read_field, cbpir_read_section_dir,
+    cbpir_view_block, cbpir_view_const, cbpir_view_field, cbpir_view_inst, cbpir_view_pod,
+    cbpir_view_span, cbpir_view_type, cbpir_view_extra_u32, cbpir_view_sym_str,
     cbpir_read_sym_str, cbpir_read_type, cbpir_read_variant,
     CbpirView, cbpir_validate_view, cbpir_view_func, cbpir_view_global,
 }
@@ -96,6 +98,7 @@ pub fn cbpir_hash_shard(name: String, shard_count: i64) -> i64 {
 struct DefinedFnMeta {
     fn_id: u32,
     is_entry: bool,
+    shared_mono: bool,
     file_id: u16,
     name_hash: u64,
     inst_weight: i64,
@@ -237,7 +240,6 @@ struct CguBodySet {
 }
 
 fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainVec[bool], String] {
-    let blob = view.blob
     let fn_count = view.counts[6]
     let entry_fn_id = view.header.entry_fn_id
     let reachable = DomainVec[bool].with_capacity(fn_count + 1)
@@ -251,29 +253,32 @@ fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainV
     let queue = DomainVec[i64].with_capacity(fn_count + 1)
     defer queue.drop()
 
+    let owner = match shard {
+        Some(bodies) => bodies.defines_vtables,
+        None => true,
+    }
     let mut has_prunable = false
     let mut first_sl = fn_count
     i = 0
     while i < fn_count {
         let fd = cbpir_view_func(view, cgu_u32(i))?
-        let name = cbpir_read_sym_str(blob, fd.name_sym)?
+        let name = cbpir_view_sym_str(view, fd.name_sym)?
         if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 && first_sl == fn_count { first_sl = i }
         if name != "" { let _ = sym_to_fn.insert(name, i) }
         if fd.link_sym != CBPIR_NONE && fd.link_sym != fd.name_sym {
-            let lname = cbpir_read_sym_str(blob, fd.link_sym)?
+            let lname = cbpir_view_sym_str(view, fd.link_sym)?
             if lname != "" { let _ = sym_to_fn.insert(lname, i) }
         }
         // Freezing a signature alone does not make a specialization public.
         // Mirror the bridge, including the decoded shared-mono marker.
-        if cgu_is_prunable_local(fd.flags, fd.export_sym, name) {
-            has_prunable = true
-        } else {
-            if !reachable.index_get(i) {
-                let _ = reachable.set(i, true)
-                queue.push(i)
-            }
+        let prunable = cgu_is_prunable_local(fd.flags, fd.export_sym, name)
+        if prunable { has_prunable = true }
+        let root = match shard {
+            Some(bodies) => bodies.assigned.index_get(i),
+            None => !prunable,
         }
-        if fd.tls_dtor_fn != CBPIR_NONE {
+        if root { cgu_enqueue(reachable, queue, i) }
+        if owner && fd.tls_dtor_fn != CBPIR_NONE {
             let d = builtin.to[i64](fd.tls_dtor_fn)
             if d < fn_count && !reachable.index_get(d) {
                 let _ = reachable.set(d, true)
@@ -288,10 +293,10 @@ fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainV
     while i < fn_count {
         let fd = cbpir_view_func(view, cgu_u32(i))?
         if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
-            let name = cbpir_read_sym_str(blob, fd.name_sym)?
+            let name = cbpir_view_sym_str(view, fd.name_sym)?
             let base = cgu_strip_sl_suffix(name)
             let pid = sym_to_fn.get(base) ?? -1
-            if pid >= 0 && !reachable.index_get(pid) {
+            if shard.is_none() && pid >= 0 && !reachable.index_get(pid) {
                 let _ = reachable.set(pid, true)
                 queue.push(pid)
             }
@@ -306,43 +311,24 @@ fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainV
                             include = bodies.assigned.index_get(pid)
                         }
                     }
-                    if include { bodies.ids.push(cgu_u32(i)) }
+                    if include {
+                        bodies.ids.push(cgu_u32(i))
+                        cgu_enqueue(reachable, queue, i)
+                    }
                 }
             }
         }
         i += 1
     }
     if !has_prunable { return Ok(reachable) }
-    if entry_fn_id != CBPIR_NONE {
+    if shard.is_none() && entry_fn_id != CBPIR_NONE {
         let eid = builtin.to[i64](entry_fn_id)
         if eid < fn_count && !reachable.index_get(eid) {
             let _ = reachable.set(eid, true)
             queue.push(eid)
         }
     }
-    if view.counts[5] > 0 {
-        let g_count = view.counts[5]
-        let mut gi: i64 = 0
-        while gi < g_count {
-            let g = cbpir_view_global(view, cgu_u32(gi)) catch { break }
-            if g.kind == CBPIR_GLOBAL_VTABLE {
-                let mut mi: i64 = 0
-                let mlen = builtin.to[i64](g.extra_len)
-                while mi < mlen {
-                    let extra_index = cbpir_cgu_index_add(g.extra_start, cgu_u32(mi)) ?? { break }
-                    if let Ok(mfn) = cbpir_read_extra_u32(blob, extra_index) {
-                        let mf = builtin.to[i64](mfn)
-                        if mf < fn_count && !reachable.index_get(mf) {
-                            let _ = reachable.set(mf, true)
-                            queue.push(mf)
-                        }
-                    }
-                    mi += 1
-                }
-            }
-            gi += 1
-        }
-    }
+    if owner { cgu_enqueue_vtables(view, reachable, queue) }
 
     let mut qh: i64 = 0
     while qh < queue.len() {
@@ -352,7 +338,7 @@ fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainV
         if fd.pod_index == CBPIR_NONE { continue }
         if let Some(bodies) = shard {
             if !bodies.assigned.index_get(fi) {
-                let name = cbpir_read_sym_str(blob, fd.name_sym)?
+                let name = cbpir_view_sym_str(view, fd.name_sym)?
                 if cgu_is_prunable_local(fd.flags, fd.export_sym, name) {
                     bodies.ids.push(cgu_u32(fi))
                 } else if (fd.flags & (CBPIR_FN_ALWAYSINLINE | CBPIR_FN_SL_ENTRY)) == 0 {
@@ -360,100 +346,76 @@ fn cgu_walk_bodies(view: CbpirView, shard: Option[CguBodySet]) -> Result[DomainV
                 }
             }
         }
-        let pod = cbpir_read_pod(blob, fd.pod_index)?
-        let mut k: i64 = 0
-        let ilen = builtin.to[i64](pod.insts_len)
-        while k < ilen {
-            let inst_index = cbpir_cgu_index_add(pod.insts_start, cgu_u32(k)) ?? {
-                return Err("cbpir: instruction index overflow")
-            }
-            let ins = cbpir_read_inst(blob, inst_index)?
-            let op = ins.opcode
-            if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
-                if (ins.flags & CBPIR_IF_AUX_A) != 0 {
-                    if let Ok(s) = cbpir_read_sym_str(blob, ins.op2) {
-                        if let Some(tid) = sym_to_fn.get(s) {
-                            if tid < fn_count && !reachable.index_get(tid) {
-                                let _ = reachable.set(tid, true)
-                                queue.push(tid)
-                            }
-                        }
-                    }
-                } else {
-                    let tid = builtin.to[i64](ins.op2)
-                    if tid < fn_count && !reachable.index_get(tid) {
-                        let _ = reachable.set(tid, true)
-                        queue.push(tid)
-                    }
-                }
-            } else if op == CBPIR_OP_ADDRESS_OF {
-                let cand = builtin.to[i64](ins.op0)
-                if cand < fn_count && !reachable.index_get(cand) {
-                    let _ = reachable.set(cand, true)
-                    queue.push(cand)
-                }
-                if let Ok(s) = cbpir_read_sym_str(blob, ins.op0) {
-                    if let Some(tid) = sym_to_fn.get(s) {
-                        if tid < fn_count && !reachable.index_get(tid) {
-                            let _ = reachable.set(tid, true)
-                            queue.push(tid)
-                        }
-                    }
-                }
-            } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR {
-                let cand = builtin.to[i64](ins.op0)
-                if ins.op0 != CBPIR_NONE && cand < fn_count {
-                    if !reachable.index_get(cand) {
-                        let _ = reachable.set(cand, true)
-                        queue.push(cand)
-                    }
-                } else {
-                    let sid = if op == CBPIR_OP_CLOSURE { ins.op2 } else { ins.op1 }
-                    if let Ok(s) = cbpir_read_sym_str(blob, sid) {
-                        if let Some(tid) = sym_to_fn.get(s) {
-                            if tid < fn_count && !reachable.index_get(tid) {
-                                let _ = reachable.set(tid, true)
-                                queue.push(tid)
-                            }
-                        }
-                    }
-                }
-            } else if op == CBPIR_OP_SPAWN_CLOSURE {
-                let mut pos: i64 = 0
-                let wlen = builtin.to[i64](ins.op1)
-                while pos + 1 < wlen {
-                    let tag_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos)) ?? { break }
-                    let tag = cbpir_read_extra_u32(blob, tag_index) catch { break }
-                    if tag == CBPIR_XTAG_BINDING {
-                        pos += 3
-                        continue
-                    }
-                    if tag == CBPIR_XTAG_SYM {
-                        let sid_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos + 1)) ?? { break }
-                        if let Ok(sid) = cbpir_read_extra_u32(blob, sid_index) {
-                            if let Ok(s) = cbpir_read_sym_str(blob, sid) {
-                                if let Some(tid) = sym_to_fn.get(s) {
-                                    if tid < fn_count && !reachable.index_get(tid) {
-                                        let _ = reachable.set(tid, true)
-                                        queue.push(tid)
-                                    }
-                                }
-                                if let Some(tid2) = sym_to_fn.get(s + "$sl_init") {
-                                    if tid2 < fn_count && !reachable.index_get(tid2) {
-                                        let _ = reachable.set(tid2, true)
-                                        queue.push(tid2)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    pos += 2
-                }
-            }
-            k += 1
-        }
+        cgu_enqueue_calls(view, fd.pod_index, sym_to_fn, reachable, queue)?
     }
     return Ok(reachable)
+}
+
+fn cgu_enqueue(seen: DomainVec[bool], queue: DomainVec[i64], id: i64) {
+    if id >= 0 && id < seen.len() && !seen.index_get(id) {
+        let _ = seen.set(id, true)
+        queue.push(id)
+    }
+}
+
+fn cgu_enqueue_vtables(view: CbpirView, seen: DomainVec[bool], queue: DomainVec[i64]) {
+    for gi in 0..view.counts[5] {
+        let g = cbpir_view_global(view, cgu_u32(gi)) catch { break }
+        if g.kind != CBPIR_GLOBAL_VTABLE { continue }
+        for mi in 0..builtin.to[i64](g.extra_len) {
+            let index = cbpir_cgu_index_add(g.extra_start, cgu_u32(mi)) ?? { break }
+            let fid = cbpir_view_extra_u32(view, index) catch { break }
+            cgu_enqueue(seen, queue, builtin.to[i64](fid))
+        }
+    }
+}
+
+// Keep package pruning, shard digests and inline replication on the same wire
+// semantics as the LLVM bridge. INVOKE consumes a value, not a FuncId.
+fn cgu_enqueue_calls(view: CbpirView, pod_id: u32, names: DomainMap[String, i64],
+                     seen: DomainVec[bool], queue: DomainVec[i64]) -> Result[void, String] {
+    let pod = cbpir_view_pod(view, pod_id)?
+    for k in 0..builtin.to[i64](pod.insts_len) {
+        let index = cbpir_cgu_index_add(pod.insts_start, cgu_u32(k)) ?? {
+            return Err("cbpir: instruction index overflow")
+        }
+        let ins = cbpir_view_inst(view, index)?
+        let op = ins.opcode
+        let mut sym = CBPIR_NONE
+        if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
+            if (ins.flags & CBPIR_IF_AUX_A) != 0 { sym = ins.op2 }
+            else { cgu_enqueue(seen, queue, builtin.to[i64](ins.op2)) }
+        } else if op == CBPIR_OP_ADDRESS_OF {
+            sym = ins.op0
+        } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR {
+            let id = builtin.to[i64](ins.op0)
+            if id < seen.len() { cgu_enqueue(seen, queue, id) }
+            else if op == CBPIR_OP_CLOSURE { sym = ins.op2 }
+            else { sym = ins.op1 }
+        } else if op == CBPIR_OP_SPAWN_CLOSURE {
+            let mut pos: i64 = 0
+            while pos + 1 < builtin.to[i64](ins.op1) {
+                let at = cbpir_cgu_index_add(ins.op0, cgu_u32(pos)) ?? { break }
+                let tag = cbpir_view_extra_u32(view, at) catch { break }
+                if tag == CBPIR_XTAG_BINDING { pos += 3; continue }
+                if tag == CBPIR_XTAG_SYM {
+                    let word = cbpir_cgu_index_add(at, 1) ?? { break }
+                    let sid = cbpir_view_extra_u32(view, word) catch { break }
+                    if let Ok(name) = cbpir_view_sym_str(view, sid) {
+                        cgu_enqueue(seen, queue, names.get(name) ?? -1)
+                        cgu_enqueue(seen, queue, names.get(name + "$sl_init") ?? -1)
+                    }
+                }
+                pos += 2
+            }
+        }
+        if sym != CBPIR_NONE {
+            if let Ok(name) = cbpir_view_sym_str(view, sym) {
+                cgu_enqueue(seen, queue, names.get(name) ?? -1)
+            }
+        }
+    }
+    return Ok(void)
 }
 
 fn cbpir_cgu_sort_defined_lpt(mut xs: DomainVec[DefinedFnMeta]) -> void {
@@ -500,8 +462,11 @@ fn cbpir_const_semantic_hash(blob: DomainBytes, c: CbpirConst, is_undef: bool) -
     let ty = cbpir_read_type(blob, c.type_id) catch { return c.bits_or_off }
     if ty.kind != CBPIR_TY_STRING { return c.bits_or_off }
     let dir = cbpir_read_section_dir(blob, 0) catch { return c.bits_or_off }
+    return cbpir_string_const_hash(blob, c, dir.offset)
+}
+
+fn cbpir_string_const_hash(blob: DomainBytes, c: CbpirConst, dir_offset: u64) -> u64 {
     let max_i64: u64 = 0x7fffffffffffffff
-    let dir_offset = builtin.to[u64](dir.offset)
     let value_offset = builtin.to[u64](c.bits_or_off)
     let value_len = builtin.to[u64](c.len_or_hi)
     if dir_offset > max_i64 || value_offset > max_i64 - dir_offset { return c.bits_or_off }
@@ -531,7 +496,7 @@ pub fn cbpir_shard_body_digest(view: CbpirView, sh: CbpirCguShard) -> Result[u64
         assigned: assigned, ids: ids, defines_vtables: sh.defines_vtables
     }))?
     reachable.drop()
-    return Ok(cbpir_shard_fn_digest_with_blob(view.blob, ids, sh.defines_vtables))
+    return Ok(cbpir_shard_fn_digest_with_view(view, ids, sh.defines_vtables))
 }
 
 // CBPIR v1 stores both positional and tagged operands as a word slice in
@@ -548,15 +513,15 @@ fn cgu_has_operand_slice(op: u16) -> bool {
            (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_EXPR_STMT)
 }
 
-fn cgu_match_arm_words(blob: DomainBytes, start: u32) -> Result[u32, String] {
+fn cgu_match_arm_words(view: CbpirView, start: u32) -> Result[u32, String] {
     // Pattern tag (two words), member, argument count, then tagged bindings.
     let count_at = cbpir_cgu_index_add(start, 3) ?? { return Err("cbpir: match header overflow") }
-    let count = cbpir_read_extra_u32(blob, count_at)?
+    let count = cbpir_view_extra_u32(view, count_at)?
     let mut words: u32 = 4
     let mut i: u32 = 0
     while i < count {
         let at = cbpir_cgu_index_add(start, words) ?? { return Err("cbpir: match argument overflow") }
-        let tag = cbpir_read_extra_u32(blob, at)?
+        let tag = cbpir_view_extra_u32(view, at)?
         let width: u32 = if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
         words = cbpir_cgu_index_add(words, width) ?? { return Err("cbpir: match length overflow") }
         i += 1
@@ -564,13 +529,13 @@ fn cgu_match_arm_words(blob: DomainBytes, start: u32) -> Result[u32, String] {
     return Ok(words)
 }
 
-fn cgu_hash_operands(blob: DomainBytes, seed: u64, start: u32, words: u32) -> Result[u64, String] {
+fn cgu_hash_operands(view: CbpirView, seed: u64, start: u32, words: u32) -> Result[u64, String] {
     let prime: u64 = 0x00000100000001b3
     let mut h = (seed ^ builtin.to[u64](words)).wrapping_mul(prime)
     let mut i: u32 = 0
     while i < words {
         let at = cbpir_cgu_index_add(start, i) ?? { return Err("cbpir: operand index overflow") }
-        let word = cbpir_read_extra_u32(blob, at)?
+        let word = cbpir_view_extra_u32(view, at)?
         h = (h ^ builtin.to[u64](word)).wrapping_mul(prime)
         i += 1
     }
@@ -578,6 +543,11 @@ fn cgu_hash_operands(blob: DomainBytes, seed: u64, start: u32, words: u32) -> Re
 }
 
 pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32], defines_vtables: bool) -> u64 {
+    let view = cbpir_validate_view(blob) catch { return 0 }
+    return cbpir_shard_fn_digest_with_view(view, fn_ids, defines_vtables)
+}
+
+fn cbpir_shard_fn_digest_with_view(view: CbpirView, fn_ids: DomainVec[u32], defines_vtables: bool) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325
     let prime: u64 = 0x00000100000001b3
     h = (h ^ (if defines_vtables { 1 } else { 0 })).wrapping_mul(prime)
@@ -585,37 +555,37 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
     let mut i: i64 = 0
     while i < fn_ids.len() {
         let fid = fn_ids.index_get(i)
-        let fd = cbpir_read_func(blob, fid) catch { return h }
-        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, fd.name_sym) catch { "" })).wrapping_mul(prime)
-        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, fd.link_sym) catch { "" })).wrapping_mul(prime)
-        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, fd.export_sym) catch { "" })).wrapping_mul(prime)
-        let ret = cbpir_read_type(blob, fd.ret_type) catch { return h }
+        let fd = cbpir_view_func(view, fid) catch { return h }
+        h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, fd.name_sym) catch { "" })).wrapping_mul(prime)
+        h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, fd.link_sym) catch { "" })).wrapping_mul(prime)
+        h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, fd.export_sym) catch { "" })).wrapping_mul(prime)
+        let ret = cbpir_view_type(view, fd.ret_type) catch { return h }
         h = (h ^ builtin.to[u64](ret.kind)).wrapping_mul(prime)
         h = (h ^ builtin.to[u64](ret.flags)).wrapping_mul(prime)
-        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ret.name_sym) catch { "" })).wrapping_mul(prime)
+        h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, ret.name_sym) catch { "" })).wrapping_mul(prime)
         h = (h ^ builtin.to[u64](fd.params_len)).wrapping_mul(prime)
         let mut pi: u32 = 0
         while pi < fd.params_len {
             let param_index = cbpir_cgu_index_add(fd.params_start, pi) ?? { return h }
-            let param = cbpir_read_field(blob, param_index) catch { return h }
-            h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, param.name_sym) catch { "" })).wrapping_mul(prime)
-            let pty = cbpir_read_type(blob, param.type_id) catch { return h }
+            let param = cbpir_view_field(view, param_index) catch { return h }
+            h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, param.name_sym) catch { "" })).wrapping_mul(prime)
+            let pty = cbpir_view_type(view, param.type_id) catch { return h }
             h = (h ^ builtin.to[u64](pty.kind)).wrapping_mul(prime)
             h = (h ^ builtin.to[u64](pty.flags)).wrapping_mul(prime)
-            h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, pty.name_sym) catch { "" })).wrapping_mul(prime)
+            h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, pty.name_sym) catch { "" })).wrapping_mul(prime)
             h = (h ^ builtin.to[u64](param.flags)).wrapping_mul(prime)
             pi += 1
         }
         h = (h ^ builtin.to[u64](fd.flags)).wrapping_mul(prime)
         h = (h ^ fd.effect_mask).wrapping_mul(prime)
         if fd.pod_index != CBPIR_NONE {
-            let pod = cbpir_read_pod(blob, fd.pod_index) catch { return h }
+            let pod = cbpir_view_pod(view, fd.pod_index) catch { return h }
             h = (h ^ builtin.to[u64](pod.blocks_len)).wrapping_mul(prime)
             h = (h ^ builtin.to[u64](pod.insts_len)).wrapping_mul(prime)
             let mut bi: i64 = 0
             while bi < builtin.to[i64](pod.blocks_len) {
                 let block_index = cbpir_cgu_index_add(pod.blocks_start, builtin.lossy_to[u32](bi)) ?? { return h }
-                let block = cbpir_read_block(blob, block_index) catch { return h }
+                let block = cbpir_view_block(view, block_index) catch { return h }
                 h = (h ^ builtin.to[u64](block.insts_len)).wrapping_mul(prime)
                 let tail = if block.tail_inst == CBPIR_NONE || block.tail_inst < pod.insts_start {
                     0
@@ -629,47 +599,50 @@ pub fn cbpir_shard_fn_digest_with_blob(blob: DomainBytes, fn_ids: DomainVec[u32]
             let mut ii: i64 = 0
             while ii < builtin.to[i64](pod.insts_len) {
                 let inst_index = cbpir_cgu_index_add(pod.insts_start, builtin.lossy_to[u32](ii)) ?? { return h }
-                let inst = cbpir_read_inst(blob, inst_index) catch { return h }
+                let inst = cbpir_view_inst(view, inst_index) catch { return h }
                 h = (h ^ builtin.to[u64](inst.opcode)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](inst.flags)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](inst.result_id)).wrapping_mul(prime)
-                let ity = cbpir_read_type(blob, inst.type_id) catch { return h }
+                let ity = cbpir_view_type(view, inst.type_id) catch { return h }
                 h = (h ^ builtin.to[u64](ity.kind)).wrapping_mul(prime)
                 h = (h ^ builtin.to[u64](ity.flags)).wrapping_mul(prime)
-                h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ity.name_sym) catch { "" })).wrapping_mul(prime)
+                h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, ity.name_sym) catch { "" })).wrapping_mul(prime)
                 if inst.opcode == 3 {
-                    let c = cbpir_read_const(blob, inst.op0) catch { return h }
+                    let c = cbpir_view_const(view, inst.op0) catch { return h }
                     let is_undef = (inst.flags & CBPIR_IF_AUX_A) != 0 && c.len_or_hi == CBPIR_CONST_UNDEF
-                    h = (h ^ cbpir_const_semantic_hash(blob, c, is_undef)).wrapping_mul(prime)
+                    let ct = cbpir_view_type(view, c.type_id) catch { return h }
+                    let bits = if !is_undef && ct.kind == CBPIR_TY_STRING {
+                        cbpir_string_const_hash(view.blob, c, builtin.bitcast[u64](CBPIR_PAYLOAD_OFFSET))
+                    } else { c.bits_or_off }
+                    h = (h ^ bits).wrapping_mul(prime)
                     h = (h ^ builtin.to[u64](c.len_or_hi)).wrapping_mul(prime)
-                    let ct = cbpir_read_type(blob, c.type_id) catch { return h }
                     h = (h ^ builtin.to[u64](ct.kind)).wrapping_mul(prime)
-                    h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, ct.name_sym) catch { "" })).wrapping_mul(prime)
+                    h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, ct.name_sym) catch { "" })).wrapping_mul(prime)
                 } else if cgu_has_operand_slice(inst.opcode) && !(inst.opcode == CBPIR_OP_ASSERT && inst.op1 == 0) {
-                    h = cgu_hash_operands(blob, h, inst.op0, inst.op1) catch { return h }
+                    h = cgu_hash_operands(view, h, inst.op0, inst.op1) catch { return h }
                     if inst.opcode != CBPIR_OP_CALL && inst.opcode != CBPIR_OP_CALL_RESOLVED {
                         h = (h ^ builtin.to[u64](inst.op2)).wrapping_mul(prime)
                     } else if (inst.flags & CBPIR_IF_AUX_A) != 0 {
-                        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, inst.op2) catch { "" })).wrapping_mul(prime)
+                        h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, inst.op2) catch { "" })).wrapping_mul(prime)
                     } else {
-                        let target = cbpir_read_func(blob, inst.op2) catch { return h }
-                        h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, target.name_sym) catch { "" })).wrapping_mul(prime)
+                        let target = cbpir_view_func(view, inst.op2) catch { return h }
+                        h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, target.name_sym) catch { "" })).wrapping_mul(prime)
                     }
                 } else if inst.opcode == CBPIR_OP_MATCH {
                     h = (h ^ builtin.to[u64](inst.op0)).wrapping_mul(prime)
-                    h = cgu_hash_operands(blob, h, inst.op1, inst.op2) catch { return h }
+                    h = cgu_hash_operands(view, h, inst.op1, inst.op2) catch { return h }
                 } else if inst.opcode == CBPIR_OP_MATCH_ARM {
-                    let words = cgu_match_arm_words(blob, inst.op2) catch { return h }
+                    let words = cgu_match_arm_words(view, inst.op2) catch { return h }
                     h = (h ^ builtin.to[u64](inst.op0)).wrapping_mul(prime)
                     h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
-                    h = cgu_hash_operands(blob, h, inst.op2, words) catch { return h }
+                    h = cgu_hash_operands(view, h, inst.op2, words) catch { return h }
                 } else if inst.opcode == CBPIR_OP_ATOMIC_CMPXCHG {
-                    h = cgu_hash_operands(blob, h, inst.op0, 4) catch { return h }
+                    h = cgu_hash_operands(view, h, inst.op0, 4) catch { return h }
                     h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
                     h = (h ^ builtin.to[u64](inst.op2)).wrapping_mul(prime)
                 } else if inst.opcode == CBPIR_OP_FN_ADDR || inst.opcode == CBPIR_OP_ADDRESS_OF {
                     let sid = if inst.opcode == CBPIR_OP_FN_ADDR { inst.op1 } else { inst.op0 }
-                    h = (h ^ cbpir_hash_str(cbpir_read_sym_str(blob, sid) catch { "" })).wrapping_mul(prime)
+                    h = (h ^ cbpir_hash_str(cbpir_view_sym_str(view, sid) catch { "" })).wrapping_mul(prime)
                 } else {
                     h = (h ^ builtin.to[u64](inst.op0)).wrapping_mul(prime)
                     h = (h ^ builtin.to[u64](inst.op1)).wrapping_mul(prime)
@@ -974,9 +947,8 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
     let mut p: i64 = 0
     while p < pkg_count {
         let view = views.index_get(p)
-        let blob = view.blob
         let hdr = view.header
-        let pkg_name = cbpir_read_sym_str(blob, hdr.pkg_name_sym) catch { "" }
+        let pkg_name = cbpir_view_sym_str(view, hdr.pkg_name_sym) catch { "" }
         let prefix = cgu_mangle_pkg_prefix(pkg_name)
         let fn_count = view.counts[6]
 
@@ -1003,9 +975,9 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
         fi = 0
         while fi < fn_count {
             let fd = cbpir_view_func(view, cgu_u32(fi))?
-            let name = cbpir_read_sym_str(blob, fd.name_sym)?
+            let name = cbpir_view_sym_str(view, fd.name_sym)?
             let mut link = if fd.link_sym != CBPIR_NONE {
-                cbpir_read_sym_str(blob, fd.link_sym)?
+                cbpir_view_sym_str(view, fd.link_sym)?
             } else { name }
             if link == "" { link = name }
 
@@ -1030,7 +1002,7 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
                 if !is_weak {
                     if link != "" { let _ = strong_defs.insert(link, packed) }
                     if fd.export_sym != CBPIR_NONE {
-                        let ename = cbpir_read_sym_str(blob, fd.export_sym) catch { "" }
+                        let ename = cbpir_view_sym_str(view, fd.export_sym) catch { "" }
                         if ename != "" { let _ = strong_defs.insert(ename, packed) }
                     }
                 } else if link != "" {
@@ -1050,14 +1022,14 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
         while fi < fn_count {
             let fd = cbpir_view_func(view, cgu_u32(fi))?
             if (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0 {
-                let name = cbpir_read_sym_str(blob, fd.name_sym)?
+                let name = cbpir_view_sym_str(view, fd.name_sym)?
                 let mut parent_opt: Option[i64] = None
                 let base = cgu_strip_sl_suffix(name)
                 if base != "" {
                     parent_opt = local_sym.get(base)
                 }
                 if parent_opt.is_none() && fd.link_sym != CBPIR_NONE {
-                    let lstr = cbpir_read_sym_str(blob, fd.link_sym) catch { "" }
+                    let lstr = cbpir_view_sym_str(view, fd.link_sym) catch { "" }
                     let lbase = cgu_strip_sl_suffix(lstr)
                     if lbase != "" { parent_opt = local_sym.get(lbase) }
                 }
@@ -1092,7 +1064,6 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
     p = 0
     while p < pkg_count {
         let view = views.index_get(p)
-        let blob = view.blob
         let fn_count = pkg_fn_counts.index_get(p)
         let is_entry = p < is_entry_flags.len() && is_entry_flags.index_get(p)
         let entry_id = pkg_entry_ids.index_get(p)
@@ -1104,7 +1075,7 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
             let fd = cbpir_view_func(view, cgu_u32(fi))?
             let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
             let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
-            let name = cbpir_read_sym_str(blob, fd.name_sym)?
+            let name = cbpir_view_sym_str(view, fd.name_sym)?
             let is_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0 || starts_with(name, "$tls.")
             let is_defined = !is_extern && !is_imported && !is_tls && fd.pod_index != CBPIR_NONE
             if is_defined {
@@ -1153,10 +1124,9 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
         qh += 1
 
         let view = views.index_get(cp)
-        let blob = view.blob
         let fn_count = pkg_fn_counts.index_get(cp)
         let fd = cbpir_view_func(view, cgu_u32(fi))?
-        let name = cbpir_read_sym_str(blob, fd.name_sym)?
+        let name = cbpir_view_sym_str(view, fd.name_sym)?
 
         if fd.tls_dtor_fn != CBPIR_NONE {
             cgu_wp_enqueue(cp, builtin.to[i64](fd.tls_dtor_fn), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
@@ -1171,7 +1141,7 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
             // Follow cross-package edge to the defining package
             if !is_tls {
                 let mut link = if fd.link_sym != CBPIR_NONE {
-                    cbpir_read_sym_str(blob, fd.link_sym) catch { name }
+                    cbpir_view_sym_str(view, fd.link_sym) catch { name }
                 } else { name }
                 if link == "" { link = name }
                 let resolved = cgu_wp_resolve_cross(link, strong_defs, weak_defs, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
@@ -1203,7 +1173,7 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
                         let mut mi: i64 = 0
                         while mi < mlen {
                             let extra_index = cbpir_cgu_index_add(g.extra_start, cgu_u32(mi)) ?? { break }
-                            if let Ok(mfn) = cbpir_read_extra_u32(blob, extra_index) {
+                            if let Ok(mfn) = cbpir_view_extra_u32(view, extra_index) {
                                 if mfn != CBPIR_NONE {
                                     cgu_wp_enqueue(cp, builtin.to[i64](mfn), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                                 }
@@ -1254,18 +1224,18 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
         }
 
         // Scan body instructions for direct/indirect calls, closures, function addresses & spawns
-        let pod = cbpir_read_pod(blob, fd.pod_index)?
+        let pod = cbpir_view_pod(view, fd.pod_index)?
         let ilen = builtin.to[i64](pod.insts_len)
         let mut k: i64 = 0
         while k < ilen {
             let inst_index = cbpir_cgu_index_add(pod.insts_start, cgu_u32(k)) ?? {
                 return Err("cbpir: instruction index overflow")
             }
-            let ins = cbpir_read_inst(blob, inst_index)?
+            let ins = cbpir_view_inst(view, inst_index)?
             let op = ins.opcode
             if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
                 if (ins.flags & CBPIR_IF_AUX_A) != 0 {
-                    if let Ok(s) = cbpir_read_sym_str(blob, ins.op2) {
+                    if let Ok(s) = cbpir_view_sym_str(view, ins.op2) {
                         cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
                             pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                     }
@@ -1273,7 +1243,7 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
                     cgu_wp_enqueue(cp, builtin.to[i64](ins.op2), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                 }
             } else if op == CBPIR_OP_ADDRESS_OF {
-                if let Ok(s) = cbpir_read_sym_str(blob, ins.op0) {
+                if let Ok(s) = cbpir_view_sym_str(view, ins.op0) {
                     cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
                         pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                 }
@@ -1283,7 +1253,7 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
                     cgu_wp_enqueue(cp, cand, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                 } else {
                     let sid = if op == CBPIR_OP_CLOSURE { ins.op2 } else { ins.op1 }
-                    if let Ok(s) = cbpir_read_sym_str(blob, sid) {
+                    if let Ok(s) = cbpir_view_sym_str(view, sid) {
                         cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
                             pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                     }
@@ -1293,15 +1263,15 @@ pub fn cbpir_compute_whole_program_reachability(views: DomainVec[CbpirView],
                 let wlen = builtin.to[i64](ins.op1)
                 while pos + 1 < wlen {
                     let tag_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos)) ?? { break }
-                    let tag = cbpir_read_extra_u32(blob, tag_index) catch { break }
+                    let tag = cbpir_view_extra_u32(view, tag_index) catch { break }
                     if tag == CBPIR_XTAG_BINDING {
                         pos += 3
                         continue
                     }
                     if tag == CBPIR_XTAG_SYM {
                         let sid_index = cbpir_cgu_index_add(ins.op0, cgu_u32(pos + 1)) ?? { break }
-                        if let Ok(sid) = cbpir_read_extra_u32(blob, sid_index) {
-                            if let Ok(s) = cbpir_read_sym_str(blob, sid) {
+                        if let Ok(sid) = cbpir_view_extra_u32(view, sid_index) {
+                            if let Ok(s) = cbpir_view_sym_str(view, sid) {
                                 cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
                                     pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
                                 cgu_wp_resolve_sym_from_pkg(cp, s + "$sl_init", pkg_sym_to_fn, strong_defs, weak_defs,
@@ -1354,9 +1324,107 @@ pub fn cbpir_is_local_inline(flags: u32) -> bool {
            (flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI)) == 0
 }
 
+fn cgu_replicable(fd: CbpirFuncDecl, fid: u32, entry: u32, name: String) -> bool {
+    return cbpir_is_local_inline(fd.flags) && fd.export_sym == CBPIR_NONE &&
+           (fd.flags & CBPIR_FN_SL_ENTRY) == 0 && fid != entry && name != "main" && name != "keel_vthread_entry"
+}
+
+// An inline body may be needed through a private specialization or through
+// a stackless entry the backend emits implicitly alongside its parent.
+fn cgu_expand_inline(view: CbpirView, shards: DomainVec[CbpirCguShard],
+                     weights: DomainMap[i64, i64]) -> Result[void, String] {
+    if weights.is_empty() { return Ok(void) }
+    let n = view.counts[6]
+    let names = DomainMap[String, i64].with_capacity(n * 2)
+    defer names.drop()
+    let seen = DomainVec[bool].with_capacity(n)
+    defer seen.drop()
+    let queue = DomainVec[i64].with_capacity(n)
+    defer queue.drop()
+    let tls = DomainVec[i64].new()
+    defer tls.drop()
+    let providers = DomainSet[i64].new()
+    defer providers.drop()
+    let sl_head = DomainMap[i64, i64].new()
+    defer sl_head.drop()
+    let sl_next = DomainMap[i64, i64].new()
+    defer sl_next.drop()
+    let sl = DomainVec[i64].new()
+    defer sl.drop()
+    for i in 0..n {
+        seen.push(false)
+        let fd = cbpir_view_func(view, cgu_u32(i))?
+        let name = cbpir_view_sym_str(view, fd.name_sym)?
+        if name != "" { let _ = names.insert(name, i) }
+        if fd.link_sym != CBPIR_NONE && fd.link_sym != fd.name_sym {
+            let link = cbpir_view_sym_str(view, fd.link_sym)?
+            if link != "" { let _ = names.insert(link, i) }
+        }
+        if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 { sl.push(i) }
+        if fd.tls_dtor_fn != CBPIR_NONE { tls.push(builtin.to[i64](fd.tls_dtor_fn)) }
+        // Downstream template instantiations can call private weak_odr helpers
+        // without a local edge. Imported inline copies lack weak_odr linkage.
+        if weights.contains(i) &&
+           ((fd.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_PINNED)) != 0 ||
+            ((fd.flags & CBPIR_FN_WEAK_ODR) != 0 && !cgu_is_prunable_local(fd.flags, fd.export_sym, name))) {
+            let _ = providers.insert(i)
+        }
+    }
+    for id in sl {
+        let fd = cbpir_view_func(view, cgu_u32(id))?
+        let parent = cgu_strip_sl_suffix(cbpir_view_sym_str(view, fd.name_sym)?)
+        if let Some(pid) = names.get(parent) {
+            let _ = sl_next.insert(id, sl_head.get(pid) ?? -1)
+            let _ = sl_head.insert(pid, id)
+        }
+    }
+    // Visit the vtable owner last. Only externally callable bodies that
+    // have no provider in a consumer shard still need a fallback definition.
+    for step in 0..shards.len() {
+        let si = shards.len() - 1 - step
+        let mut sh = shards.index_get(si)
+        for fid in sh.fn_ids { cgu_enqueue(seen, queue, builtin.to[i64](fid)) }
+        let roots = queue.len()
+        if sh.defines_vtables {
+            cgu_enqueue_vtables(view, seen, queue)
+            for id in tls { cgu_enqueue(seen, queue, id) }
+            for id in providers { cgu_enqueue(seen, queue, id) }
+        }
+        let mut q: i64 = 0
+        while q < queue.len() {
+            let id = queue.index_get(q)
+            let root = q < roots
+            q += 1
+            let fd = cbpir_view_func(view, cgu_u32(id))?
+            if fd.pod_index == CBPIR_NONE || (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
+            if let Some(weight) = weights.get(id) {
+                sh.fn_ids.push(cgu_u32(id))
+                sh.inst_weight += weight
+                let _ = providers.remove(id)
+            } else if !root && (fd.flags & CBPIR_FN_SL_ENTRY) == 0 {
+                let name = cbpir_view_sym_str(view, fd.name_sym)?
+                // A missing replicable body was excluded by the whole-program mask.
+                if cgu_replicable(fd, cgu_u32(id), view.header.entry_fn_id, name) { continue }
+                if !cgu_is_prunable_local(fd.flags, fd.export_sym, name) &&
+                   (fd.flags & CBPIR_FN_ALWAYSINLINE) == 0 { continue }
+            }
+            let mut child = sl_head.get(id) ?? -1
+            while child >= 0 {
+                cgu_enqueue(seen, queue, child)
+                child = sl_next.get(child) ?? -1
+            }
+            cgu_enqueue_calls(view, fd.pod_index, names, seen, queue)?
+        }
+        let _ = shards.set(si, sh)
+        // Reset only touched slots, never scan all candidates for each CGU.
+        for id in queue { let _ = seen.set(id, false) }
+        queue.clear()
+    }
+    return Ok(void)
+}
+
 fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: CbpirCguOptions,
                                   reachable: DomainVec[bool]) -> Result[DomainVec[CbpirCguShard], String] {
-    let blob = view.blob
     let hdr = view.header
     let fn_count = view.counts[6]
 
@@ -1364,9 +1432,8 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
     defer defined.drop()
     let defined_names = DomainMap[String, bool].with_capacity(fn_count + 4)
     defer defined_names.drop()
-    let local_inline = DomainVec[u32].new()
+    let local_inline = DomainMap[i64, i64].new()
     defer local_inline.drop()
-    let mut inline_weight: i64 = 0
     let sl_candidates = DomainVec[u32].with_capacity(16)
     defer sl_candidates.drop()
     let mut unique_files = DomainVec[u16].with_capacity(16)
@@ -1388,20 +1455,18 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
             if is_sl_entry {
                 sl_candidates.push(fid)
             } else {
-                let pod = cbpir_read_pod(blob, fd.pod_index)?
-                let name = cbpir_read_sym_str(blob, fd.name_sym)?
+                let pod = cbpir_view_pod(view, fd.pod_index)?
+                let name = cbpir_view_sym_str(view, fd.name_sym)?
                 if name != "" { let _ = defined_names.insert(name, true) }
-                if cbpir_is_local_inline(fd.flags) && fid != hdr.entry_fn_id && name != "main" &&
-                   name != "keel_vthread_entry" && fd.export_sym == CBPIR_NONE {
-                    local_inline.push(fid)
-                    inline_weight += builtin.to[i64](pod.insts_len) + 1
+                if cgu_replicable(fd, fid, hdr.entry_fn_id, name) {
+                    let _ = local_inline.insert(i, builtin.to[i64](pod.insts_len) + 1)
                     i += 1
                     continue
                 }
                 let is_entry = (hdr.entry_fn_id != CBPIR_NONE && fid == hdr.entry_fn_id) || name == "main"
                 let mut file_id: u16 = 0
                 if fd.decl_span != CBPIR_NONE {
-                    if let Ok(sp) = cbpir_read_span(blob, fd.decl_span) {
+                    if let Ok(sp) = cbpir_view_span(view, fd.decl_span) {
                         file_id = sp.file_id
                     }
                 }
@@ -1423,6 +1488,7 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
                 defined.push(DefinedFnMeta {
                     fn_id: fid,
                     is_entry: is_entry,
+                    shared_mono: (fd.flags & CBPIR_LOCAL_SHARED_MONO) != 0,
                     file_id: file_id,
                     name_hash: cbpir_cgu_hash_str(name),
                     inst_weight: w
@@ -1481,7 +1547,8 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
     while i < defined.len() {
         let item = defined.index_get(i)
         let mut target: i64 = 0
-        if shard_count <= 1 || item.is_entry {
+        // qbuild_batch_monos takes its inline providers from shard zero.
+        if shard_count <= 1 || item.is_entry || (item.shared_mono && !local_inline.is_empty()) {
             target = 0
         } else if use_balanced {
             // Greedy lowest-weight bucket (deterministic tie-break by lowest shard_id).
@@ -1526,7 +1593,7 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
         while sci < sl_candidates.len() {
             let sfid = sl_candidates.index_get(sci)
             let sfd = cbpir_view_func(view, sfid)?
-            let sname = cbpir_read_sym_str(blob, sfd.name_sym)?
+            let sname = cbpir_view_sym_str(view, sfd.name_sym)?
             let base = cgu_strip_sl_suffix(sname)
             if base == "" || !defined_names.contains(base) {
                 sh0.fn_ids.push(sfid)
@@ -1534,6 +1601,11 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
             sci += 1
         }
         let _ = shards.set(0, sh0)
+    }
+
+    cgu_expand_inline(view, shards, local_inline) catch err {
+        cbpir_destroy_cgu_shards(shards)
+        return Err(err)
     }
 
     // Compact out empty non-zero shards (always preserve shard 0 for vtables/entry)
@@ -1544,10 +1616,6 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
     while i < shards.len() {
         let mut sh = shards.index_get(i)
         if i == 0 || sh.fn_ids.len() > 0 {
-            // Include reachable local bodies once per retained shard, including
-            // transitive inline callees, before sorting and computing cache keys.
-            for fid in local_inline { sh.fn_ids.push(fid) }
-            sh.inst_weight += inline_weight
             cbpir_cgu_sort_u32_vec(mut sh.fn_ids)
             sh.shard_id = cgu_u32(next_id)
             sh.defines_vtables = next_id == 0
@@ -1567,36 +1635,62 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
 pub fn cbpir_cluster_hot(blob: DomainBytes, shards: DomainVec[CbpirCguShard],
                          hot: DomainMap[String, bool]) -> Result[void, String] {
     if shards.len() < 2 || hot.is_empty() { return Ok(void) }
+    let view = cbpir_validate_view(blob)?
+    // Check every FuncId before compaction can destroy an earlier shard.
+    let fn_count = view.counts[6]
+    for i in 0..shards.len() {
+        let ids = shards.index_get(i).fn_ids
+        for j in 0..ids.len() {
+            if builtin.to[i64](ids.index_get(j)) >= fn_count {
+                return Err("cbpir: fn_id out of range")
+            }
+        }
+    }
     let mut first = shards.index_get(0)
+    let weights = DomainMap[i64, i64].new()
+    defer weights.drop()
     let mut next: i64 = 1
-    for i in 1..shards.len() {
+    for i in 0..shards.len() {
         let mut shard = shards.index_get(i)
         let mut keep: i64 = 0
         for j in 0..shard.fn_ids.len() {
             let fid = shard.fn_ids.index_get(j)
-            let fd = cbpir_read_func(blob, fid)?
-            let link = if fd.link_sym == CBPIR_NONE { "" } else { cbpir_read_sym_str(blob, fd.link_sym)? }
-            let name = if link == "" { cbpir_read_sym_str(blob, fd.name_sym)? } else { link }
-            if hot.contains(name) && !cbpir_is_local_inline(fd.flags) {
-                let pod = cbpir_read_pod(blob, fd.pod_index)?
+            let fd = cbpir_view_func(view, fid)?
+            let name = cbpir_view_sym_str(view, fd.name_sym)?
+            let link = if fd.link_sym == CBPIR_NONE || fd.link_sym == fd.name_sym {
+                name
+            } else { cbpir_view_sym_str(view, fd.link_sym)? }
+            // Strip old copies and recompute the closure after moving roots.
+            let replica = cgu_replicable(fd, fid, view.header.entry_fn_id, name)
+            if replica || (i != 0 && hot.contains(if link == "" { name } else { link })) {
+                let pod = cbpir_view_pod(view, fd.pod_index)?
                 let weight = builtin.to[i64](pod.insts_len) + 1
-                first.inst_weight += weight
                 shard.inst_weight -= weight
-                first.fn_ids.push(fid)
+                if replica {
+                    let _ = weights.insert(builtin.to[i64](fid), weight)
+                } else {
+                    first.inst_weight += weight
+                    first.fn_ids.push(fid)
+                }
             } else {
                 if keep != j { let _ = shard.fn_ids.set(keep, fid) }
                 keep += 1
             }
         }
         while shard.fn_ids.len() > keep { let _ = shard.fn_ids.pop() }
+        if i == 0 { first = shard; continue }
         if keep == 0 { shard.destroy(); continue }
         shard.shard_id = cgu_u32(next)
         let _ = shards.set(next, shard)
         next += 1
     }
     while shards.len() > next { let _ = shards.pop() }
-    cbpir_cgu_sort_u32_vec(mut first.fn_ids)
     let _ = shards.set(0, first)
+    cgu_expand_inline(view, shards, weights)?
+    for i in 0..next {
+        let mut sh = shards.index_get(i)
+        cbpir_cgu_sort_u32_vec(mut sh.fn_ids)
+    }
     return Ok(void)
 }
 
@@ -1666,7 +1760,6 @@ pub fn cbpir_view_vtable_count(view: CbpirView) -> i64 {
 }
 
 pub fn cbpir_auto_cgus_view(view: CbpirView, release: bool) -> i64 {
-    let blob = view.blob
     let fn_count = view.counts[6]
     let mut definitions: i64 = 0
     let files = DomainSet[i64].create()
@@ -1680,7 +1773,7 @@ pub fn cbpir_auto_cgus_view(view: CbpirView, release: bool) -> i64 {
         if !is_extern && !is_imported && !is_sl_entry && fd.pod_index != CBPIR_NONE {
             definitions += 1
             if fd.decl_span != CBPIR_NONE {
-                if let Ok(sp) = cbpir_read_span(blob, fd.decl_span) {
+                if let Ok(sp) = cbpir_view_span(view, fd.decl_span) {
                     let _ = files.insert(builtin.to[i64](sp.file_id))
                 }
             }
