@@ -1,6 +1,8 @@
 package tests.g11.admission_regression
 
-import std.task.{AdmissionMgr, AdmissionPolicy, DomainPressure, ProgressProvider}
+import std.task.{AdmissionMgr, AdmissionPolicy, DomainPressure, ProgressProvider, TaskMgr}
+import std.sync.{Channel}
+import std.time.{Deadline}
 
 struct Pressure { pending: i64 }
 
@@ -34,4 +36,49 @@ fn unregister_one_of_two() {
     let permit = mgr.try_acquire() catch { assert(false); return }
     permit.complete()
     second.unregister()
+}
+
+struct ReorderedPressure {
+    order: Channel[i64],
+    entered: Channel[i64],
+    resume: Channel[i64],
+}
+
+impl ProgressProvider for ReorderedPressure {
+    pub fn sample_pressure(self) -> DomainPressure {
+        let order = self.order.recv() catch { assert(false); 0 }
+        if order == 0 {
+            self.entered.send(1) catch { assert(false) }
+            let _ = self.resume.recv() catch { assert(false); 0 }
+        }
+        return DomainPressure { pending_reclaim: order, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
+    }
+}
+
+@test("older concurrent snapshot cannot replace newer pressure")
+fn snapshot_rejects_stale_sample() {
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let order = Channel[i64].create(2)
+    defer order.destroy()
+    let entered = Channel[i64].create(1)
+    defer entered.destroy()
+    let resume = Channel[i64].create(1)
+    defer resume.destroy()
+    order.send(0) catch { assert(false) }
+    order.send(1) catch { assert(false) }
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 1, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 1,
+    })
+    let Some(move registration) = mgr.register_provider(ReorderedPressure {
+        order: order, entered: entered, resume: resume,
+    }) else { assert(false); return }
+    let handle = mgr.handle()
+    assert(workers.spawn(move || { assert_eq(handle.snapshot().reclaim_backlog, 1) }).is_ok())
+    assert_eq(entered.recv() catch { 0 }, 1)
+    assert_eq(mgr.snapshot().reclaim_backlog, 1)
+    resume.send(1) catch { assert(false) }
+    assert(workers.join(Deadline.none()))
+    assert(mgr.try_acquire().is_err())
+    registration.unregister()
 }
