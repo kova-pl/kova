@@ -35,3 +35,32 @@ class CapacityTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class ReverseSizingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(path.parent))
+        import report
+        cls.report = report
+
+    def test_select_requires_stable_debt(self):
+        summary = core.summarize([core.Arrival(0, 0, 1, True)] * 10, 1, 10)
+        sla = dict(throughput=10, p99_ns=10, p999_ns=10)
+        bad = dict(configuration=dict(concurrency=1, memory_bytes=1, compaction_budget=1),
+                   generator_valid=True, summary=summary, cycles=[{'bytes': 1}, {'bytes': 2}, {'bytes': 3}], debt_dimensions=['bytes'])
+        good = dict(bad, configuration=dict(concurrency=2, memory_bytes=2, compaction_budget=1), cycles=[{'bytes': 3}, {'bytes': 2}, {'bytes': 1}])
+        self.assertEqual(self.report.select([bad, good], sla), good['configuration'])
+        self.assertIsNone(self.report.select([bad], sla))
+
+    def test_json_schema(self):
+        try:
+            import jsonschema
+        except ImportError:
+            self.skipTest('jsonschema is required for report output')
+        import json
+        schema = json.loads((path.parent / 'report.schema.json').read_text())
+        result = self.report.make_report([], dict(throughput=1, p99_ns=10, p999_ns=10))
+        jsonschema.validate(result, schema)
+        result['sla']['p99_ns'] = -1
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(result, schema)
