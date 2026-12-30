@@ -1009,6 +1009,124 @@ for line in sys.stdin:
             self.assertTrue(done.is_set())
             self.assertEqual(pool.live_process_count(), 0)
 
+    def test_r4_oneshot_whitespace_stderr_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock_ws = _make_mock_solver(
+                t,
+                "mock_ws_stderr.py",
+                """
+if "-t:" in " ".join(sys.argv):
+    sys.stdin.read()
+    sys.stderr.write("   \\n")
+    sys.stderr.flush()
+    sys.stdout.write("unsat\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s == "(check-sat)":
+        sys.stderr.write(" ")
+        sys.stderr.flush()
+        sys.stdout.write("sat\\n")
+        sys.stdout.flush()
+    elif s == "(exit)":
+        sys.exit(0)
+""",
+            )
+            with SolverPool(str(mock_ws), jobs=1, policy="r4-ws-stderr") as pool:
+                pool.persistent_supported = False
+                res = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                self.assertEqual(res["status"], "solver_error", res)
+                self.assertEqual(res["reason"], "stderr_nonempty", res)
+                self.assertEqual(res["payload"], "")
+                with self.assertRaisesRegex(Failure, "solver_error"):
+                    pool.run_session(lambda s: s.sat(), 5000)
+                self.assertEqual(pool.live_process_count(), 0)
+
+    def test_r4_oneshot_session_unknown_kills_and_reaps_before_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pid_file = t / "oneshot_pid"
+            mock_stay_alive = _make_mock_solver(
+                t,
+                "mock_stay_alive.py",
+                f"""
+with open({str(pid_file)!r}, "w", encoding="utf-8") as _pf:
+    _pf.write(str(os.getpid()))
+    _pf.flush()
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s == "(check-sat)":
+        sys.stdout.write("unknown\\n")
+        sys.stdout.flush()
+        # Stay alive ignoring stdin closure to prove finally kills & reaps!
+        time.sleep(20)
+        break
+""",
+            )
+            with SolverPool(str(mock_stay_alive), jobs=1, policy="r4-session-reap") as pool:
+                pool.persistent_supported = False
+                t0 = time.monotonic()
+                with self.assertRaisesRegex(Failure, "unknown"):
+                    pool.run_session(lambda s: s.sat(), 5000)
+                self.assertLess(time.monotonic() - t0, 3.0)
+                pid = int(pid_file.read_text(encoding="utf-8"))
+                self.assertTrue(_wait_pid_dead(pid, timeout=1.0), "solver leaked after failed one-shot session")
+                self.assertEqual(pool.live_process_count(), 0)
+                self.assertEqual(len(pool._active_fallback_procs), 0)
+
+    def test_r4_shutdown_entry_deadline_retains_unreaped_idle_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_idle_reap.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            pool = SolverPool(str(mock), jobs=1, policy="r4-entry-deadline")
+            r = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+            self.assertEqual((r["status"], r["verdict"]), ("proved", "unsat"), r)
+            self.assertEqual(len(pool._idle), 1)
+            from tools.fv_verify.bmc_solver import _PoolWorker
+            orig_kill = _PoolWorker.kill
+
+            def slow_kill(self_w, deadline=None):
+                if deadline is not None and deadline <= time.monotonic():
+                    return False
+                return orig_kill(self_w, deadline=deadline)
+
+            _PoolWorker.kill = slow_kill
+            try:
+                with self.assertRaises(TimeoutError):
+                    pool.shutdown(wait_timeout=0)
+                # Idle worker whose kill did not complete stays accounted in _retiring_workers.
+                self.assertEqual(len(pool._idle), 0)
+                self.assertEqual(len(pool._retiring_workers), 1)
+                self.assertEqual(pool.live_process_count(), 1)
+            finally:
+                _PoolWorker.kill = orig_kill
+            self.assertTrue(pool.shutdown(wait_timeout=5.0))
+            self.assertEqual(pool.live_process_count(), 0)
+
     def test_r3_retiring_worker_charged_exactly_once_and_no_spurious_eviction(self):
         # Verify atomic active -> retiring transfer never double-counts a process.
         with tempfile.TemporaryDirectory() as tmp:
@@ -1037,11 +1155,13 @@ for line in sys.stdin:
                 from tools.fv_verify.bmc_solver import _PoolWorker
                 orig_kill = _PoolWorker.kill
 
-                def hooked_kill(self_w):
+                def hooked_kill(self_w, deadline=None):
                     observed_counts.append((pool.live_process_count(), pool._live_workers, pool._active_slots, len(pool._retiring_workers)))
                     in_kill.set()
+                    if deadline is not None and deadline <= time.monotonic():
+                        return False
                     release_kill.wait(timeout=2.0)
-                    return orig_kill(self_w)
+                    return orig_kill(self_w, deadline=deadline)
 
                 _PoolWorker.kill = hooked_kill
                 try:

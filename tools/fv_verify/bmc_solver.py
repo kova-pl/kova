@@ -130,9 +130,13 @@ def persistent_pool_supported():
     )
 
 
-def _kill_process_tree(process):
+def _kill_process_tree(process, deadline=None):
+    """Send SIGKILL to the process tree and reap up to `deadline`.
+
+    Returns True iff the process is confirmed terminated and reaped.
+    """
     if process is None:
-        return
+        return True
     try:
         if os.name == "posix":
             os.killpg(process.pid, signal.SIGKILL)
@@ -143,14 +147,22 @@ def _kill_process_tree(process):
             process.kill()
         except OSError:
             pass
-    try:
-        process.wait(timeout=5)
-    except (subprocess.TimeoutExpired, OSError):
+    if process.poll() is not None:
+        return True
+    if deadline is None:
         try:
-            process.kill()
-            process.wait()
-        except OSError:
-            pass
+            process.wait(timeout=5.0)
+            return process.poll() is not None
+        except (subprocess.TimeoutExpired, OSError):
+            return process.poll() is not None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return process.poll() is not None
+    try:
+        process.wait(timeout=remaining)
+        return process.poll() is not None
+    except (subprocess.TimeoutExpired, OSError):
+        return process.poll() is not None
 
 
 def _make_preexec_fn(memory_limit_mib):
@@ -951,17 +963,34 @@ class _PoolWorker:
         return (not self.dead and not self.poisoned
                 and self.process.poll() is None)
 
-    def kill(self):
-        # Serialize kill() so concurrent callers (e.g. shutdown() vs _release())
-        # both wait until termination and reaping have completed.
-        with self._kill_lock:
+    def kill(self, deadline=None):
+        """Terminate and reap worker up to `deadline`.
+
+        Returns True iff termination, reaping, and stderr thread join completed.
+        """
+        if deadline is None:
+            acquired = self._kill_lock.acquire()
+        else:
+            rem = max(0.0, deadline - time.monotonic())
+            acquired = self._kill_lock.acquire(timeout=rem)
+        if not acquired:
+            return False
+        try:
             if self._killed:
-                return
+                return True
             self.dead = True
             self._stop_event.set()
-            _kill_process_tree(self.process)
+            if not _kill_process_tree(self.process, deadline=deadline):
+                return False
             if self._stderr_thread is not None:
-                self._stderr_thread.join(timeout=2)
+                if deadline is None:
+                    self._stderr_thread.join(timeout=2.0)
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem > 0:
+                        self._stderr_thread.join(timeout=rem)
+                if self._stderr_thread.is_alive():
+                    return False
             for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
                 if pipe is not None:
                     try:
@@ -969,6 +998,9 @@ class _PoolWorker:
                     except OSError:
                         pass
             self._killed = True
+            return True
+        finally:
+            self._kill_lock.release()
 
     def stderr_text(self):
         with self._state_lock:
@@ -1040,20 +1072,22 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
 
     out_chunks = []
     err_chunks = []
+    out_state = {"done": False, "error": None}
+    err_state = {"done": False, "error": None}
 
-    def _drain(stream, target):
+    def _drain(stream, target, state):
         try:
             while True:
                 rem = budget_tracker.remaining()
                 chunk = stream.read(min(4096, rem + 1) if rem > 0 else 1)
                 if not chunk:
+                    state["done"] = True
                     break
                 budget_tracker.charge(len(chunk))
                 target.append(chunk)
-        except Failure:
+        except BaseException as exc:
+            state["error"] = exc
             _kill_process_tree(process)
-        except OSError:
-            pass
 
     def _feed():
         try:
@@ -1063,8 +1097,8 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
             pass
 
     t_in = threading.Thread(target=_feed, daemon=True)
-    t_out = threading.Thread(target=_drain, args=(process.stdout, out_chunks), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(process.stderr, err_chunks), daemon=True)
+    t_out = threading.Thread(target=_drain, args=(process.stdout, out_chunks, out_state), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(process.stderr, err_chunks, err_state), daemon=True)
     t_in.start()
     t_out.start()
     t_err.start()
@@ -1087,9 +1121,10 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
     finally:
         if process.poll() is None:
             _kill_process_tree(process)
-        t_in.join(timeout=2)
-        t_out.join(timeout=2)
-        t_err.join(timeout=2)
+        join_budget = min(2.0, max(0.05, deadline - time.monotonic()))
+        t_in.join(timeout=join_budget)
+        t_out.join(timeout=join_budget)
+        t_err.join(timeout=join_budget)
         for pipe in (process.stdin, process.stdout, process.stderr):
             if pipe is not None:
                 try:
@@ -1118,14 +1153,31 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
             elapsed_ms=elapsed_ms, mode="oneshot_fallback", fallback_reason=fallback_reason,
             worker_id=None, solver_version="", error_msg="solver timed out",
         )
-    stdout_s = b"".join(out_chunks).decode("utf-8", errors="replace")
-    stderr_s = b"".join(err_chunks).decode("utf-8", errors="replace")
-    if stderr_s.strip():
+    if t_err.is_alive() or not err_state["done"] or err_state["error"] is not None:
         return dict(
-            status="solver_error", verdict="malformed", payload="", reason="",
+            status="solver_error", verdict="solver_error", payload="",
+            reason="stderr_drain_incomplete",
             elapsed_ms=elapsed_ms, mode="oneshot_fallback", fallback_reason=fallback_reason,
             worker_id=None, solver_version="",
-            error_msg=f"solver emitted stderr: {stderr_s.strip()[:512]}",
+            error_msg="stderr drainage did not complete cleanly",
+        )
+    if t_out.is_alive() or not out_state["done"] or out_state["error"] is not None:
+        return dict(
+            status="solver_error", verdict="solver_error", payload="",
+            reason="stdout_drain_incomplete",
+            elapsed_ms=elapsed_ms, mode="oneshot_fallback", fallback_reason=fallback_reason,
+            worker_id=None, solver_version="",
+            error_msg="stdout drainage did not complete cleanly",
+        )
+    stdout_s = b"".join(out_chunks).decode("utf-8", errors="replace")
+    stderr_bytes = b"".join(err_chunks)
+    if stderr_bytes:
+        stderr_s = stderr_bytes.decode("utf-8", errors="replace")
+        return dict(
+            status="solver_error", verdict="malformed", payload="", reason="stderr_nonempty",
+            elapsed_ms=elapsed_ms, mode="oneshot_fallback", fallback_reason=fallback_reason,
+            worker_id=None, solver_version="",
+            error_msg=f"solver emitted stderr: {stderr_s[:512]!r}",
         )
     if process.returncode != 0:
         return dict(
@@ -1176,6 +1228,7 @@ def _run_oneshot_session(solver, operation, deadline, cancelled, *,
 
     budget_tracker = _OutputBudget(max_output_bytes)
     stderr_chunks = []
+    err_state = {"done": False, "error": None}
     replies = Queue()
 
     def _drain_err():
@@ -1183,10 +1236,12 @@ def _run_oneshot_session(solver, operation, deadline, cancelled, *,
             while True:
                 chunk = process.stderr.read(4096)
                 if not chunk:
+                    err_state["done"] = True
                     break
                 stderr_chunks.append(chunk)
                 budget_tracker.charge(len(chunk.encode("utf-8", errors="replace")))
-        except (Failure, OSError, ValueError):
+        except BaseException as exc:
+            err_state["error"] = exc
             _kill_process_tree(process)
 
     def _runner():
@@ -1205,7 +1260,6 @@ def _run_oneshot_session(solver, operation, deadline, cancelled, *,
     t_run = threading.Thread(target=_runner, daemon=True)
     t_err.start()
     t_run.start()
-    completed = False
     try:
         while True:
             if cancelled and cancelled():
@@ -1219,20 +1273,23 @@ def _run_oneshot_session(solver, operation, deadline, cancelled, *,
                 ok, value = replies.get(timeout=min(remaining, 0.02))
             except Empty:
                 continue
-            completed = True
             if ok:
-                t_err.join(timeout=2)
-                if "".join(stderr_chunks).strip():
+                t_err.join(timeout=min(2.0, max(0.05, deadline - time.monotonic())))
+                if t_err.is_alive() or not err_state["done"] or err_state["error"] is not None:
+                    raise Failure("stderr_drain_incomplete")
+                if "".join(stderr_chunks):
                     raise Failure("solver_error")
                 return value
             if isinstance(value, Failure):
                 raise value
             raise Failure("solver_error") from value
     finally:
-        if not completed:
+        # Always confirm process termination & reap before unregistering and
+        # releasing the capacity slot — including on Failure("unknown") / malformed replies.
+        if process.poll() is None:
             _kill_process_tree(process)
-        t_run.join(timeout=2)
-        t_err.join(timeout=2)
+        t_run.join(timeout=2.0)
+        t_err.join(timeout=2.0)
         for pipe in (process.stdin, process.stdout, process.stderr):
             if pipe is not None:
                 try:
@@ -1781,6 +1838,8 @@ class SolverPool:
                 self._release(worker, reusable)
 
     def shutdown(self, wait_timeout=5.0):
+        # Compute deadline at VERY entry so synchronous termination is bounded too.
+        end = None if wait_timeout is None else time.monotonic() + max(0.0, float(wait_timeout))
         self._shutdown_event.set()
         with self._cond:
             self._closed = True
@@ -1788,20 +1847,34 @@ class SolverPool:
             self._idle.clear()
             self._retiring_workers.update(idle_workers)
             active_workers = list(self._active_workers)
+            retiring_real = [
+                w for w in self._retiring_workers
+                if isinstance(w, _PoolWorker) and w not in idle_workers
+            ]
             active_fallbacks = list(self._active_fallback_procs)
             self._cond.notify_all()
         for worker in idle_workers:
+            reaped = False
             try:
-                worker.kill()
+                reaped = bool(worker.kill(deadline=end))
             finally:
-                with self._cond:
-                    self._retiring_workers.discard(worker)
-                    self._cond.notify_all()
+                if reaped:
+                    with self._cond:
+                        self._retiring_workers.discard(worker)
+                        self._cond.notify_all()
+        for worker in retiring_real:
+            reaped = False
+            try:
+                reaped = bool(worker.kill(deadline=end))
+            finally:
+                if reaped:
+                    with self._cond:
+                        self._retiring_workers.discard(worker)
+                        self._cond.notify_all()
         for worker in active_workers:
-            worker.kill()
+            worker.kill(deadline=end)
         for proc in active_fallbacks:
-            _kill_process_tree(proc)
-        end = None if wait_timeout is None else time.monotonic() + max(0.0, float(wait_timeout))
+            _kill_process_tree(proc, deadline=end)
         with self._cond:
             while (
                 self._active_slots > 0
