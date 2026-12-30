@@ -284,9 +284,9 @@ PIMAGE_TLS_CALLBACK const kova_track_tls_callback __attribute__((section(".CRT$X
 
 static kova_track_storage_t* kova_track_local(void) {
 #ifndef __APPLE__
-    kova_track_storage_t* storage = kova_track_state_ptr;
-    if (storage == KOVA_TRACK_DRAINED) return kova_track_drained_storage();
-    if (storage != NULL) return storage;
+    kova_track_storage_t* cached = kova_track_state_ptr;
+    if (cached == KOVA_TRACK_DRAINED) return kova_track_drained_storage();
+    if (cached != NULL) return cached;
 #endif
 #ifndef _WIN32
     if (pthread_once(&kova_track_tls_once, kova_track_tls_init) != 0) abort();
