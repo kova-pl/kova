@@ -1138,10 +1138,18 @@ static void pool_exit_cache(scope_cache_t* cache) {
     pool_dispose_list(retired);
 }
 
-static void pool_init_locks(void) {
-    if (!keel_lightlock_init(&pool_registry_lock)) { fflush(NULL); abort(); }
-    for (unsigned i = 0; i < POOL_SHARDS; ++i)
-        if (!keel_lightlock_init(&pool_shards[i].lock)) { fflush(NULL); abort(); }
+static bool pool_locks_ok;
+
+static bool pool_init_locks(void) {
+    if (!keel_lightlock_init(&pool_registry_lock)) return false;
+    for (unsigned i = 0; i < POOL_SHARDS; ++i) {
+        if (!keel_lightlock_init(&pool_shards[i].lock)) {
+            while (i > 0) keel_lightlock_destroy(&pool_shards[--i].lock);
+            keel_lightlock_destroy(&pool_registry_lock);
+            return false;
+        }
+    }
+    return true;
 }
 
 #if !defined(__APPLE__)
@@ -1184,12 +1192,15 @@ PIMAGE_TLS_CALLBACK const keel_pool_thread_detach_cb __attribute__((section(".CR
 #endif
 static BOOL CALLBACK pool_init(PINIT_ONCE once, PVOID arg, PVOID* ctx) {
     (void)once; (void)arg; (void)ctx;
-    pool_init_locks();
+    pool_locks_ok = pool_init_locks();
+    if (!pool_locks_ok) return TRUE;
     pool_key = FlsAlloc(pool_exit);
     (void)atexit(pool_drain_at_exit);
     return TRUE;
 }
-static void pool_ready(void) { InitOnceExecuteOnce(&pool_once, pool_init, NULL, NULL); }
+static bool pool_ready(void) {
+    return InitOnceExecuteOnce(&pool_once, pool_init, NULL, NULL) && pool_locks_ok;
+}
 static scope_cache_t* pool_current(void) { return pool_key == FLS_OUT_OF_INDEXES ? NULL : FlsGetValue(pool_key); }
 static bool pool_attach(scope_cache_t* c) { return pool_key != FLS_OUT_OF_INDEXES && FlsSetValue(pool_key, c); }
 #else
@@ -1230,11 +1241,15 @@ static void pool_exit(void* arg) {
     pool_exit_cache(arg);
 }
 static void pool_init(void) {
-    pool_init_locks();
+    pool_locks_ok = pool_init_locks();
+    if (!pool_locks_ok) return;
     pool_has_key = pthread_key_create(&pool_key, pool_exit) == 0;
     (void)atexit(pool_drain_at_exit);
 }
-static void pool_ready(void) { pthread_once(&pool_once, pool_init); }
+static bool pool_ready(void) {
+    pthread_once(&pool_once, pool_init);
+    return pool_locks_ok;
+}
 static scope_cache_t* pool_current(void) {
     if (!pool_has_key) return NULL;
     void* raw = pthread_getspecific(pool_key);
@@ -1269,7 +1284,10 @@ static scope_cache_t* pool_local(void) {
 
 int64_t keel_scope_pool_acquire(int64_t cls) {
     if ((uint64_t)cls >= POOL_CLASSES) return 0;
-    pool_ready();
+    if (!pool_ready()) {
+        atomic_fetch_add(&pool_misses, 1);
+        return 0;
+    }
     scope_idle_t* block = NULL;
     scope_cache_t* cache = pool_current();
     if (cache && cls < 2) {
@@ -1305,8 +1323,7 @@ int64_t keel_scope_pool_acquire(int64_t cls) {
 /* Prefer evicting shared blocks. Serialize eviction with cache destruction
  * so a TLS block cannot migrate to a shard we have already scanned. */
 static void pool_trim_to(int64_t target) {
-    if (atomic_load(&g_pool_idle_bytes) <= target) return;
-    pool_ready();
+    if (atomic_load(&g_pool_idle_bytes) <= target || !pool_ready()) return;
     scope_idle_t* retired = NULL;
     keel_lightlock_lock(&pool_registry_lock);
     for (unsigned i = 0; i < POOL_SHARDS && atomic_load(&g_pool_idle_bytes) > target; ++i) {
@@ -1332,8 +1349,12 @@ static void pool_trim_to(int64_t target) {
 
 void keel_scope_pool_release(int64_t cls, int64_t addr, int64_t root, keel_pool_dispose_fn dispose) {
     if ((uint64_t)cls >= POOL_CLASSES || !addr || !dispose) { fflush(NULL); abort(); }
-    pool_ready();
     int64_t bytes = pool_sizes[cls];
+    if (!pool_ready()) {
+        atomic_fetch_add(&pool_frees, 1);
+        dispose(root, addr, bytes);
+        return;
+    }
     scope_idle_t* block = (scope_idle_t*)(uintptr_t)addr;
     *block = (scope_idle_t){NULL, root, dispose, bytes};
 #if !defined(__wasm__) && !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
@@ -1379,10 +1400,11 @@ int64_t keel_scope_pool_stat(int64_t field) {
 
 static void destroy_runtime_roots(keel_domain_t* domain, keel_shutdown_phase_t phase, void* ctx) {
     (void)domain; (void)phase; (void)ctx;
-    pool_ready();
-    keel_chunk_pool_drain_all();
-    scope_cache_t* cache = pool_current();
-    if (cache && pool_attach(NULL)) pool_exit_cache(cache);
+    if (pool_ready()) {
+        keel_chunk_pool_drain_all();
+        scope_cache_t* cache = pool_current();
+        if (cache && pool_attach(NULL)) pool_exit_cache(cache);
+    }
     keel_chunk_mgr_dispose(atomic_exchange_explicit(&g_virtual_root_arena, NULL, memory_order_acq_rel));
     if (init_arena_key()) {
         keel_chunk_mgr_t* arena = get_thread_arena();
