@@ -87,6 +87,12 @@ int main(int argc, char **argv) {
     n = strtoul(argv[1], NULL, 10);
     producers = strtoul(argv[2], NULL, 10);
     if (!producers || producers > 32 || n < producers || n > 1000000) return 1;
+#if __has_include("rt_sched_idle.h")
+    // Retrying a contested drain can notify another consumer.
+    ready_sched_t sched = {.num_workers = 1, .workers = &inbox};
+    inbox.sched = &sched;
+    if (!kova_sched_idle_init(&inbox)) return 2;
+#endif
     tasks = calloc(n, sizeof(*tasks));
     latencies = calloc(n, sizeof(*latencies));
     bool *seen = calloc(n, sizeof(*seen));
@@ -119,6 +125,9 @@ int main(int argc, char **argv) {
            end - begin, received, checksum, last - begin, misses);
     for (size_t i = 0; i < n; ++i) printf("%" PRIu64 "\n", latencies[i]);
     kova_sched_mail_destroy(&inbox);
+#if __has_include("rt_sched_idle.h")
+    kova_sched_idle_destroy(&inbox);
+#endif
     free(tasks);
     free(seen);
     free(latencies);
