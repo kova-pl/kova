@@ -190,7 +190,13 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
     ready_sched_t* sched = worker->sched;
     bool stolen = false;
     for (;;) {
-        if ((worker->pops & 15) != 0) {
+        bool timer_due = false;
+        if ((worker->pops & 15) == 0) {
+            uint64_t next_timer = atomic_load_explicit(&sched->next_timer_ns,
+                                                        memory_order_acquire);
+            if (next_timer != UINT64_MAX) timer_due = next_timer <= keel_monotonic_now_ns();
+        }
+        if (!timer_due) {
             ready_task_t* fast = worker_take(worker, &stolen, true);
             if (fast) {
                 worker_count_dispatch(worker, stolen);
