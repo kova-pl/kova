@@ -178,6 +178,21 @@ fn tv_definitions(ir: String, bodies: DomainMap[String, String]) -> Result[void,
     return Ok(void)
 }
 
+fn tv_line_has_ssa_operands(line: String) -> bool {
+    let pos = find_byte_offset(line, " = ", 0) ?? { return false }
+    return contains(byte_slice(line, pos + 3, byte_len(line)), "%")
+}
+
+fn tv_operand_is_const(pool: CbpirInternPool, pod: CbpirPod,
+                       result_to_local: DomainMap[u32, u32], vid: u32) -> bool {
+    if vid == CBPIR_NONE { return false }
+    let mut local = vid
+    if let Some(found) = result_to_local.get(vid) { local = found }
+    if builtin.to[i64](local) >= builtin.to[i64](pod.insts_len) { return false }
+    let ins = pool.insts.index_get(builtin.to[i64](pod.insts_start) + builtin.to[i64](local))
+    return ins.opcode == CBPIR_OP_CONST
+}
+
 fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, String]) -> Result[i64, String] {
     let f = pool.funcs.index_get(builtin.to[i64](pod.fn_id))
     let symbol = pool.sym_str(f.link_sym)
@@ -190,12 +205,22 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
     }
     let expected = DomainVec[String].new()
     defer expected.drop()
+    let folded = DomainVec[bool].new()
+    defer folded.drop()
     let mut overflow: i64 = 0
     let mut bounds: i64 = 0
     let mut options: i64 = 0
     let indexes = DomainVec[bool].new()
     defer indexes.drop()
     let mut extracts: i64 = 0
+    let result_to_local = DomainMap[u32, u32].with_capacity(builtin.to[i64](pod.insts_len) + 1)
+    defer result_to_local.drop()
+    for i in 0..builtin.to[i64](pod.insts_len) {
+        let ins = pool.insts.index_get(builtin.to[i64](pod.insts_start) + i)
+        if ins.result_id != CBPIR_NONE {
+            let _ = result_to_local.insert(ins.result_id, builtin.truncate[u32](i))
+        }
+    }
     for i in 0..builtin.to[i64](pod.insts_len) {
         let ins = pool.insts.index_get(builtin.to[i64](pod.insts_start) + i)
         let op = ins.opcode
@@ -221,8 +246,16 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
             let name = if op == CBPIR_OP_ADD { "add" } else if op == CBPIR_OP_SUB || op == CBPIR_OP_NEG { "sub" } else { "mul" }
             if (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0 {
                 expected.push(" = " + name + (if unsigned { " nuw " } else { " nsw " }) + ty + " ")
+                let const_only = if op == CBPIR_OP_NEG {
+                    tv_operand_is_const(pool, pod, result_to_local, ins.op0)
+                } else {
+                    tv_operand_is_const(pool, pod, result_to_local, ins.op0) &&
+                        tv_operand_is_const(pool, pod, result_to_local, ins.op1)
+                }
+                folded.push(const_only)
             } else {
                 expected.push("@llvm." + (if unsigned { "u" } else { "s" }) + name + ".with.overflow." + ty + "(")
+                folded.push(false)
                 overflow += 1
             }
         } else { return Ok(0) }
@@ -243,10 +276,16 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
     }
     if !tv_index_guards(lines, indexes) { return Err("TV: misplaced bounds guard in " + symbol) }
     let mut n: i64 = 0
+    let mut folded_seen = false
     for i in 0..lines.len() {
         let line = lines.index_get(i)
         let checked = contains(line, ".with.overflow.")
         if !checked && !contains(line, " = add ") && !contains(line, " = sub ") && !contains(line, " = mul ") { continue }
+        while n < expected.len() && folded.index_get(n) &&
+              (!contains(line, expected.index_get(n)) || tv_line_has_ssa_operands(line)) {
+            folded_seen = true
+            n += 1
+        }
         if n >= expected.len() || !contains(line, expected.index_get(n)) { return Err("TV: wrong overflow operation in " + symbol) }
         if checked {
             let token = expected.index_get(n)
@@ -257,6 +296,10 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
         }
         n += 1
     }
+    while n < expected.len() && folded.index_get(n) {
+        folded_seen = true
+        n += 1
+    }
     if n != expected.len() || tv_count(lines, "call void @keel_trap_with_kind(i32 3,") != overflow ||
         tv_count(lines, "call void @keel_trap_with_kind(i32 2,") != bounds ||
         tv_count(lines, ", label %trap.") != overflow + bounds ||
@@ -265,6 +308,7 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
         tv_count(lines, "ret " + ret + " ") != 1 {
         return Err("TV: check, trap or return mismatch in " + symbol)
     }
+    if folded_seen { return Ok(0) }
     return Ok(count)
 }
 

@@ -257,6 +257,33 @@ fn native_proof() {
     assert(!db.query_pco_plan(pid).is_some())
 }
 
+@test("folded verifier-proved constant i32 addition is classified as uncovered")
+fn constant_folded_add() {
+    let solver = z3_resolve_solver("") ?? { assert_msg(false, "folded constant test needs z3"); return }
+    let db = QueryDb.new()
+    defer db.destroy()
+    let deps = DomainVec[u32].new()
+    defer deps.drop()
+    let src = "package sample\npub fn cadd() -> i32 { return 1 + 2 }\n"
+    let pid = register(db, "cadd.kova", "sample", src, deps)
+    let _ = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    let count = build_prove_package(db, pid, solver) catch err { assert_msg(false, err); return }
+    assert_eq(count, 1)
+    let art = db.pkg_artifacts.index_get(hir_i64(pid))
+    let opts = LilLowerOptions { target: LilTarget { kind: 1, triple: db.config().target.triple, data_layout: "" },
+        entry: false, line_tables: false, optimized: false, split_dwarf_name: "" }
+    let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, opts)
+    assert_msg(result.diagnostic == "", result.diagnostic)
+    assert(!contains(result.ll, "add nsw"))
+    let receipt = tv_validate_llvm(db, pid, art.cbpir_bytes, opts, result.ll) catch err {
+        assert_msg(false, err)
+        return
+    }
+    assert_eq(receipt.checked_ops, 0)
+    assert(receipt.uncovered_ops > 0)
+    assert(!receipt.passed)
+}
+
 @test("bind LLVM and reject mutated traps, ABI, no-wrap and unbacked CBPIR flags")
 fn llvm_mutants() {
     let db = QueryDb.new()
