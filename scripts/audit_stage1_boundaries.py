@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B -m unittest tests/tooling/test_stage1_boundaries.py && git diff --check
 """Audit stage1 import acyclicity, facade direction, and repository layering."""
 
 import argparse
@@ -45,6 +46,7 @@ def compiler_package_layer(module):
         "session_config",
         "diagnostics/registry",
         "build_dag_json",
+        "verify/proof_api",
     ):
         return 0
     if module.startswith(("kova_hir_", "hir/", "hir_facts/")):

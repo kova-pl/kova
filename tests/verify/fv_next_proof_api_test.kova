@@ -1,0 +1,270 @@
+// Run with kova test tests/verify/fv_next_proof_api_test.kova
+package fv_next_proof_api_test
+
+import stage1.verify.proof_api
+import std.collections.{Vec}
+
+fn one(move value: String) -> Vec[String] {
+    let mut values = Vec[String].new()
+    values.push(move value)
+    return move values
+}
+
+fn proof_input() -> ProofInputV1 {
+    return ProofInputV1 { package_identity: "pkg", function_id: "decl:1", function_name: "read",
+        concrete_type_args: one("i32"), body_digest: "body", contract_digest: "requires",
+        measure_digest: "measure", dependency_digest: "deps", frame_digest: "frame",
+        target_id: "host", target_config: "abi64" }
+}
+
+fn operation() -> SiteKey {
+    return SiteKey { function_key: FunctionKey.new(proof_input()), operation_id: "hir:7",
+        operation_kind: "index", fact_kind: Some(FactKind.InBounds), operand_identity: "arr,i",
+        type_identity: "i32", bit_width: 32, signedness: true, control_flow_context: "bb1" }
+}
+
+fn descriptor(site: SiteKey) -> VcDescriptorV1 {
+    return VcDescriptorV1.new("vc1", site, "bounds", "(< i n)", one("(>= i 0)"),
+        one("LIA"), "v1", "default", 500)
+}
+
+fn exact(key: VcKey) -> ProofOutcomeV1 {
+    return ProofOutcomeV1 { vc_key: key, verdict: Verdict.Proved, proof_kind: ProofKind.Exact,
+        coverage: Coverage.Complete, trust_mode: TrustMode.ModeA, solver_id: "fixture",
+        elapsed_ms: 1, witness_summary: "", dep_digest: "deps" }
+}
+
+@test("V1 keys preserve canonical field boundaries and stable semantic identity")
+fn stable_keys() {
+    let site = operation()
+    let vc = descriptor(site)
+    assert_eq(site.function_key.format(), "454cc14e14eda2f12071bf2fd1b3a0a528dfba76bf0975ee8189fe991cee67b6")
+    assert_eq(site.format(), "ac5ac1651affc69a5bfa6707e3af6fe96bdad8346b50c400b1a9e7ab043352ef")
+    assert_eq(vc.vc_key.format(), "fcef948489c6ffb18f755024a02dea13189c66279e71cf3e5f254ab29eeca291")
+    let replay = descriptor(operation())
+    assert_eq(replay.site_key.function_key.format(), site.function_key.format())
+    assert_eq(replay.site_key.format(), site.format())
+    assert_eq(replay.vc_key.format(), vc.vc_key.format())
+}
+
+@test("all function inputs participate in specialization and invalidate downstream keys")
+fn function_inputs() {
+    let site = operation()
+    let base = descriptor(site)
+    for change in 0..11 {
+        let mut input = proof_input()
+        if change == 0 { input.package_identity = "other" }
+        if change == 1 { input.function_id = "decl:2" }
+        if change == 2 { input.function_name = "write" }
+        if change == 3 { input.concrete_type_args.push("u8") }
+        if change == 4 { input.body_digest = "new" }
+        if change == 5 { input.contract_digest = "new" }
+        if change == 6 { input.measure_digest = "new" }
+        if change == 7 { input.dependency_digest = "new" }
+        if change == 8 { input.frame_digest = "new" }
+        if change == 9 { input.target_id = "wasm" }
+        if change == 10 { input.target_config = "abi32" }
+        let mut other = operation()
+        other.function_key = FunctionKey.new(input)
+        assert(other.function_key.format() != site.function_key.format())
+        assert(other.format() != site.format())
+        assert(descriptor(other).vc_key.format() != base.vc_key.format())
+    }
+    let mut a = proof_input()
+    let mut b = proof_input()
+    a.package_identity = "a:b"
+    a.function_id = "c"
+    b.package_identity = "a"
+    b.function_id = "b:c"
+    assert(FunctionKey.new(a).format() != FunctionKey.new(b).format())
+}
+
+@test("VC keys bind logical inputs and policy while excluding diagnostic IDs and deadlines")
+fn vc_inputs() {
+    let site = operation()
+    let vc = descriptor(site)
+    let retry = VcDescriptorV1.new("retry", site, "bounds", "(< i n)", one("(>= i 0)"),
+        one("LIA"), "v1", "default", 10)
+    assert_eq(vc.vc_key.format(), retry.vc_key.format())
+    for change in 0..6 {
+        let mut other = descriptor(site)
+        if change == 0 { other.obligation_kind = "different" }
+        if change == 1 { other.canonical_smt = "(<= i n)" }
+        if change == 2 { other.assumptions.push("false") }
+        if change == 3 { other.theory_features.push("BV") }
+        if change == 4 { other.encoding_version = "v2" }
+        if change == 5 { other.solver_policy = "strict" }
+        let key = VcKey.new(site, other.obligation_kind, other.canonical_smt, other.assumptions,
+            other.theory_features, other.encoding_version, other.solver_policy)
+        assert(key.format() != vc.vc_key.format())
+        // The old key cannot be reused with the modified descriptor.
+        if let Some(_) = VerifiedFactV1.from_vc(other, true) { assert(false) }
+    }
+}
+
+fn expect(decision: EligibilityDecision, reason: String) {
+    assert_eq(decision.eligible, reason == "")
+    assert_eq(decision.reject_reason, reason)
+}
+
+fn evaluate(fact: VerifiedFactV1, outcome: ProofOutcomeV1) -> EligibilityDecision {
+    return check_evidence(fact, outcome, operation(), "host", true, true)
+}
+
+@test("only complete exact or inductive Mode-A proofs have authority")
+fn proof_policy() {
+    let vc = descriptor(operation())
+    let fact = VerifiedFactV1.from_vc(vc, true) ?? { assert(false); return }
+    let mut outcome = exact(vc.vc_key)
+    expect(evaluate(fact, outcome), "")
+    outcome.proof_kind = ProofKind.Inductive
+    expect(evaluate(fact, outcome), "")
+    outcome.proof_kind = ProofKind.Bounded
+    expect(evaluate(fact, outcome), "inexact_proof")
+    outcome.proof_kind = ProofKind.Exact
+    outcome.coverage = Coverage.Partial
+    expect(evaluate(fact, outcome), "incomplete_coverage")
+    outcome.coverage = Coverage.Complete
+    outcome.trust_mode = TrustMode.TrustedPremise
+    expect(evaluate(fact, outcome), "untrusted")
+    outcome.trust_mode = TrustMode.ImportedUnvalidated
+    expect(evaluate(fact, outcome), "untrusted")
+    outcome.trust_mode = TrustMode.ModeA
+    for verdict in [Verdict.Counterexample, Verdict.Timeout, Verdict.Unknown, Verdict.Unsupported, Verdict.Error] {
+        outcome.verdict = verdict
+        expect(evaluate(fact, outcome), "not_proved")
+    }
+}
+
+@test("freshness, premises, entry conditions, target and proof reference are independent gates")
+fn evidence_context() {
+    let site = operation()
+    let vc = descriptor(site)
+    let mut fact = VerifiedFactV1.from_vc(vc, true) ?? { assert(false); return }
+    let mut outcome = exact(vc.vc_key)
+    expect(check_evidence(fact, outcome, site, "host", true, false), "inconsistent_premises")
+    expect(check_evidence(fact, outcome, site, "host", false, true), "stale_dependencies")
+    expect(check_evidence(fact, outcome, site, "wasm", true, true), "target_mismatch")
+    fact.target_id = "wasm"
+    expect(evaluate(fact, outcome), "target_mismatch")
+    expect(check_evidence(fact, outcome, site, "wasm", true, true), "target_mismatch")
+    fact.target_id = "host"
+    fact.entry_preconditions_applicable = false
+    expect(evaluate(fact, outcome), "inapplicable_entry")
+    fact.entry_preconditions_applicable = true
+    outcome.dep_digest = "old"
+    expect(evaluate(fact, outcome), "stale_dependencies")
+    outcome.dep_digest = "deps"
+    outcome.vc_key = VcKey.new(site, "bounds", "(<= i n)", vc.assumptions, vc.theory_features, "v1", "default")
+    expect(evaluate(fact, outcome), "vc_mismatch")
+}
+
+@test("exact operation matching covers specialization, operands, type and control flow")
+fn operation_identity() {
+    let site = operation()
+    let vc = descriptor(site)
+    let fact = VerifiedFactV1.from_vc(vc, true) ?? { assert(false); return }
+    let outcome = exact(vc.vc_key)
+    let mut input = proof_input()
+    input.concrete_type_args.push("i8")
+    for change in 0..9 {
+        let mut other = operation()
+        if change == 0 { other.function_key = FunctionKey.new(input) }
+        if change == 1 { other.operation_id = "hir:8" }
+        if change == 2 { other.operation_kind = "slice" }
+        if change == 3 { other.fact_kind = Some(FactKind.NoOverflow) }
+        if change == 4 { other.operand_identity = "arr,j" }
+        if change == 5 { other.type_identity = "index" }
+        if change == 6 { other.bit_width = 64 }
+        if change == 7 { other.signedness = false }
+        if change == 8 { other.control_flow_context = "bb2" }
+        assert(site.format() != other.format())
+        expect(check_evidence(fact, outcome, other, "host", true, true), "operation_mismatch")
+    }
+    for change in 0..6 {
+        let mut altered = VerifiedFactV1.from_vc(vc, true) ?? { assert(false); return }
+        if change == 0 { altered.function_key = FunctionKey.new(input) }
+        if change == 1 { altered.fact_kind = FactKind.NonZeroDiv }
+        if change == 2 { altered.operand_identity = "arr,j" }
+        if change == 3 { altered.bit_width = 16 }
+        if change == 4 { altered.signedness = false }
+        if change == 5 { altered.site_key.operation_id = "hir:8" }
+        expect(evaluate(altered, outcome), "operation_mismatch")
+    }
+    let mut diagnostic = operation()
+    diagnostic.fact_kind = None
+    if let Some(_) = VerifiedFactV1.from_vc(descriptor(diagnostic), true) { assert(false) }
+}
+
+@test("a matching fact and outcome cannot transplant a proof from a different site")
+fn foreign_proof() {
+    let site = operation()
+    let mut other = operation()
+    other.operation_id = "hir:8"
+    let vc = descriptor(other)
+    let mut fact = VerifiedFactV1.from_vc(vc, true) ?? { assert(false); return }
+    fact.site_key = site
+    expect(evaluate(fact, exact(vc.vc_key)), "operation_mismatch")
+    let mut table = VerifiedFactTable.new()
+    assert(!table.insert(move fact))
+
+    // Even a self-consistent wildcard is insufficient to identify an operation.
+    other.operation_id = ""
+    let wildcard = descriptor(other)
+    let incomplete = VerifiedFactV1.from_vc(wildcard, true) ?? { assert(false); return }
+    expect(check_evidence(incomplete, exact(wildcard.vc_key), other, "host", true, true),
+        "operation_mismatch")
+    assert(!table.insert(move incomplete))
+}
+
+@test("table isolates predicates and retains inactive, quarantined and revoked facts")
+fn fact_lifecycle() {
+    let mut table = VerifiedFactTable.new()
+    let site = operation()
+    if let Some(_) = table.lookup(site) { assert(false) }
+    assert(!table.invalidate(site))
+    assert(!table.quarantine(site))
+    assert(!table.revoke(site))
+    let kinds = [FactKind.InBounds, FactKind.NoOverflow, FactKind.NonZeroDiv, FactKind.IsSome, FactKind.NonNull]
+    for kind in kinds {
+        let mut key = operation()
+        key.fact_kind = Some(kind)
+        let fact = VerifiedFactV1.from_vc(descriptor(key), true) ?? { assert(false); return }
+        assert(table.insert(move fact))
+    }
+    for kind in kinds {
+        let mut key = operation()
+        key.fact_kind = Some(kind)
+        let vc = descriptor(key)
+        let outcome = exact(vc.vc_key)
+        let mut reason = ""
+        match kind {
+            FactKind.InBounds => { assert(table.invalidate(key)); reason = "inactive" },
+            FactKind.NoOverflow => { assert(table.quarantine(key)); reason = "quarantined" },
+            FactKind.NonZeroDiv => { assert(table.revoke(key)); reason = "revoked" },
+            _ => {},
+        }
+        let duplicate = VerifiedFactV1.from_vc(vc, true) ?? { assert(false); return }
+        assert(!table.insert(move duplicate))
+        let view = table.lookup(key) ?? { assert(false); return }
+        expect(check_evidence(view[0], outcome, key, "host", true, true), reason)
+    }
+}
+
+@test("coverage, independent CFG validation and translation success default to false")
+fn conservative_records() {
+    let frame = FrameFactsV1 { place_identity: "a", projection: "items", interval_start: 2,
+        interval_end: 4, generation: 3, permission: "read", live_start: 1, live_end: 9,
+        invalidators: one("write") }
+    assert(!frame.complete_coverage)
+    assert_eq(frame.invalidators.as_slice()[0], "write")
+    let cert = CoroCertificateV1 { original_pod_digest: "original", emitted_pod_digests: one("resume"),
+        slot_mapping_count: 2, cleanup_word_count: 1, max_scratch_bytes: 64, child_embedded_count: 1 }
+    assert(!cert.verified_independent_cfg)
+    assert_eq(cert.emitted_pod_digests.as_slice()[0], "resume")
+    let receipt = TranslationReceiptV1 { input_digest: cert.original_pod_digest,
+        output_digest: "lowered", target_abi: "abi64", checked_ops: 3, uncovered_ops: 1,
+        consumed_fact_count: 2 }
+    assert(!receipt.passed)
+    assert_eq(receipt.input_digest, "original")
+}
