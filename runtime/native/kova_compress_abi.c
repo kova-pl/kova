@@ -4,8 +4,8 @@
 #if defined(__wasm__)
 #include "kova_pal_tls.h"
 
-/* The Zstd cache registers only after native allocation. Wasm never creates
- * a native context, but its shared call sites still reference this symbol. */
+/* Wasm has no native context cache, but shared call sites reference the TLS API. */
+bool keel_tls_tearing_down(void) { return false; }
 void keel_tls_register(void* cell, void (*destroy)(void*)) {
     (void)cell;
     (void)destroy;
