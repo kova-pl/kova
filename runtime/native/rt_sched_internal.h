@@ -109,6 +109,78 @@ typedef struct {
     bool closing;
 } admission_t;
 
+enum {
+    KOVA_STEAL_BATCH_MAX = 16,
+    KOVA_MAIL_BATCH_MAX  = 8,
+};
+
+enum {
+    KOVA_TW_SLOTS      = 256u,
+    KOVA_TW_TICK_NS    = 1000000ULL,
+    KOVA_TW_HORIZON_NS = KOVA_TW_SLOTS * KOVA_TW_TICK_NS,
+};
+
+enum {
+    KOVA_TW_STATE_IDLE     = 0u,
+    KOVA_TW_STATE_ARMED    = 1u,
+    KOVA_TW_STATE_CANCELED = 2u,
+    KOVA_TW_STATE_FIRED    = 3u,
+};
+
+typedef struct kova_tw_entry kova_tw_entry_t;
+typedef void (*kova_tw_cb_t)(kova_tw_entry_t* entry, void* arg);
+
+struct kova_tw_entry {
+    keel_timer_node_t overflow_node; /* Must remain at offset +0 for radix heap casts. */
+    kova_tw_entry_t* next;
+    kova_tw_entry_t* prev;
+    _Atomic(kova_tw_entry_t*) remote_next;
+    uint64_t deadline_ns;
+    kova_tw_cb_t on_fire;
+    kova_tw_cb_t on_reclaim;
+    void* arg;
+    _Atomic uint32_t state;
+    uint16_t slot;
+    uint8_t in_overflow;
+    uint8_t in_wheel;
+};
+
+typedef struct {
+    kova_tw_entry_t* head;
+    kova_tw_entry_t* tail;
+} kova_tw_slot_t;
+
+typedef struct kova_timer_wheel {
+    kova_tw_slot_t slots[KOVA_TW_SLOTS];
+    uint64_t occupied[4];
+    uint64_t current_tick;
+    uint64_t wheel_min_ns;
+    size_t count;
+    keel_deadline_queue_t overflow;
+    size_t overflow_count;
+    _Alignas(64) _Atomic(kova_tw_entry_t*) remote_head;
+    _Atomic uint64_t remote_min_ns;
+    _Atomic uint64_t next_deadline_ns;
+    bool initialized;
+    uint64_t owner_inserts;
+    uint64_t remote_inserts;
+    uint64_t overflow_inserts;
+    uint64_t fired_count;
+    uint64_t canceled_reclaimed;
+    uint64_t drain_reclaimed;
+} kova_timer_wheel_t;
+_Static_assert(_Alignof(kova_timer_wheel_t) == 64, "timer wheel cacheline alignment");
+
+typedef struct {
+    uint64_t steal_batch_calls;
+    uint64_t steal_batch_items;
+    uint64_t steal_batch_max;
+    uint64_t mail_drain_calls;
+    uint64_t mail_drain_items;
+    uint64_t mail_drain_max;
+    uint64_t poll_epochs;
+} kova_ws_batch_metrics_t;
+
 typedef struct {
     ready_sched_t* sched;
     size_t index;
@@ -119,9 +191,18 @@ typedef struct {
     keel_os_mutex_t inbox_gate;
     _Atomic bool has_mail[2];
     keel_sl_task_layout_t *head[2], *tail[2];
+    keel_sl_task_layout_t* pinned_buf[KOVA_MAIL_BATCH_MAX];
+    uint8_t pinned_head, pinned_count;
     keel_ws_worker_stats_t stats;
     _Atomic uint64_t dispatch_count;
     _Atomic uint64_t idle_wait_count;
+    _Atomic uint64_t steal_batch_calls;
+    _Atomic uint64_t steal_batch_items;
+    _Atomic uint64_t steal_batch_max;
+    _Atomic uint64_t mail_drain_calls;
+    _Atomic uint64_t mail_drain_items;
+    _Atomic uint64_t mail_drain_max;
+    uint64_t poll_epoch;
     _Atomic bool sleeping;
     /* One L1-hot handoff slot. Only the owning worker publishes into it;
      * thieves may claim it with an exchange when the deque is empty. */
@@ -129,6 +210,7 @@ typedef struct {
     uint32_t pops, run_next_streak;
     keel_sched_mail_t* mail;
     keel_sched_idle_t* idle;
+    kova_timer_wheel_t* timer_wheel;
     keel_sched_obs_worker_t obs;
 } ws_worker_t;
 _Static_assert(_Alignof(ws_worker_t) == 64, "worker array alignment");
@@ -256,3 +338,35 @@ uint64_t kova_sched_obs_wait_deadline(keel_sched_obs_worker_t* obs, uint64_t dea
 ready_task_t* kova_sched_current_ready_task(void);
 void kova_sched_finish_handoff_locked(ready_task_t* task);
 void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task);
+
+/* VT-Perf Lane C1: Owner-local hashed timer wheel, batch metrics, and
+ * clock-free ordinary poll toggle.
+ * Cancellation is strictly logical (CAS ARMED -> CANCELED; FIRED/IDLE are
+ * never overwritten). Entry storage MUST remain valid until the owning
+ * wheel invokes entry->on_reclaim during tick or shutdown drain. */
+bool kova_timer_wheel_init(kova_timer_wheel_t* tw, uint64_t now_ns);
+void kova_timer_wheel_destroy(kova_timer_wheel_t* tw);
+void kova_timer_wheel_insert_owner(kova_timer_wheel_t* tw, kova_tw_entry_t* entry,
+                                   uint64_t deadline_ns, uint64_t now_ns);
+void kova_timer_wheel_insert_remote(kova_timer_wheel_t* tw, kova_tw_entry_t* entry,
+                                    uint64_t deadline_ns);
+bool kova_timer_wheel_cancel(kova_tw_entry_t* entry);
+size_t kova_timer_wheel_tick(kova_timer_wheel_t* tw, uint64_t now_ns);
+size_t kova_timer_wheel_drain(kova_timer_wheel_t* tw);
+uint64_t kova_timer_wheel_next_deadline(const kova_timer_wheel_t* tw);
+kova_timer_wheel_t* kova_ws_worker_timer_wheel(keel_ws_sched_t* pool, size_t index);
+void kova_ws_timer_wheel_schedule_remote(keel_ws_sched_t* pool, size_t index,
+                                         kova_tw_entry_t* entry, uint64_t deadline_ns);
+void kova_ws_get_batch_metrics(keel_ws_sched_t* pool, kova_ws_batch_metrics_t* out);
+bool kova_sl_poll_needs_clock(void);
+void kova_sl_set_stall_warn(bool enabled);
+void kova_sl_refresh_stall_env(void);
+bool kova_heartbeat_clock_required(void);
+void kova_heartbeat_set_flight_active(bool active);
+bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns);
+bool kova_sl_task_tw_has_entry(void* task);
+bool kova_sl_task_tw_detach_locked(void* task);
+uintptr_t kova_sl_task_tw_take_locked(void* task);
+void kova_sl_task_tw_finish_detach(uintptr_t pending);
+void kova_sl_tw_stats_read(uint64_t* armed, uint64_t* fired, uint64_t* canceled);
+void kova_sl_tw_stats_reset(void);
