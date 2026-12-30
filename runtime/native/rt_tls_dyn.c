@@ -896,6 +896,8 @@ static keel_tls_status_t tls_schannel_status(int32_t code) {
 
 static int32_t tls_schannel_flush(tls_stream_t* stream, uint64_t deadline, bool wait) {
     for (;;) {
+        const keel_tls_status_t ready = tls_ready(deadline);
+        if (ready != KEEL_TLS_OK) return (int32_t)ready;
         if (stream->tx_off < stream->tx_len) {
             const size_t remaining = stream->tx_len - stream->tx_off;
             const int chunk = remaining > (size_t)INT_MAX ? INT_MAX : (int)remaining;
@@ -1023,6 +1025,11 @@ static int64_t tls_schannel_transfer(
         uint64_t deadline, bool wait) {
     if (input) {
         if (stream->schannel_write_pending) {
+            const keel_tls_status_t ready = tls_ready(deadline);
+            if (ready != KEEL_TLS_OK) {
+                stream->failed = true;
+                return ready;
+            }
             const int64_t consumed = stream->schannel_pending_write;
             const int32_t rc = tls_schannel_flush(stream, deadline, wait);
             if (rc == (int32_t)KEEL_TLS_OK) {
