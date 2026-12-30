@@ -7,6 +7,9 @@ import std.fs.capability.{OpenOptions}
 import std.fmt.{fmt_i64}
 import std.mem.ledger.{MemLedger}
 import std.task.admission.{AdmissionMgr, AdmissionPolicy}
+import std.sync.{Channel}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
 
 fn main() -> i64 {
     let ledger = MemLedger.root("capacity", ByteSize.b(1048576)) catch { return 1 }
@@ -14,8 +17,6 @@ fn main() -> i64 {
     let mut admission = AdmissionMgr.new(AdmissionPolicy {
         max_inflight: 4, soft_queue_depth: 4, hard_queue_depth: 8, max_reclaim_backlog: 8,
     })
-    let permit = admission.try_acquire() catch { return 2 }
-    defer permit.drop()
     let root = OsFs.new("/private/tmp") catch { return 3 }
     defer root.destroy()
     let dir = root.temp_dir() catch { return 4 }
@@ -33,14 +34,69 @@ fn main() -> i64 {
         let stored = root.read_to_string(path, ByteSize.b(4096)) catch { return 11 }
         if stored != "versioned-record\n" { return 12 }
     }
-    let compacted = dir + "/compacted"
-    root.write_atomic(compacted, "versioned-record\n") catch { return 13 }
-    let compact_file = File.open(root, compacted, OpenOptions.read_write()) catch { return 14 }
-    defer compact_file.drop()
-    compact_file.fsync() catch { return 15 }
-    for version in 0..3 {
-        root.remove(dir + "/segment-" + fmt_i64(version)) catch { return 16 }
+    // Two readers hold a version-0 pin until the coordinator releases them.
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+    let reader_ready = Channel[i64].new(2)
+    defer reader_ready.destroy()
+    let reader_gate = Channel[i64].new(0)
+    defer reader_gate.destroy()
+    defer reader_gate.close()
+    let reader_done = Channel[i64].new(2)
+    defer reader_done.destroy()
+    let compact_ready = Channel[i64].new(1)
+    defer compact_ready.destroy()
+    let compact_gate = Channel[i64].new(0)
+    defer compact_gate.destroy()
+    defer compact_gate.close()
+    let compact_done = Channel[i64].new(1)
+    defer compact_done.destroy()
+    for _ in 0..2 {
+        let handle = admission.handle()
+        let reader_ledger = ledger.retain()
+        let snapshot_path = dir + "/segment-0"
+        tasks.spawn(move || {
+            let permit = handle.try_acquire() catch { reader_ready.send(-1) catch {}; return }
+            defer permit.drop()
+            reader_ledger.try_charge(4096) catch { reader_ready.send(-2) catch {}; return }
+            defer reader_ledger.uncharge(4096)
+            let fs = OsFs.new("/private/tmp") catch { reader_ready.send(-3) catch {}; return }
+            defer fs.destroy()
+            let snapshot = fs.read_to_string(snapshot_path, ByteSize.b(4096)) catch { reader_ready.send(-4) catch {}; return }
+            if snapshot != "versioned-record\n" { reader_ready.send(-5) catch {}; return }
+            reader_ready.send(1) catch { return }
+            let _ = reader_gate.recv()
+            // A pinned version must remain readable until this reader releases it.
+            let held = fs.read_to_string(snapshot_path, ByteSize.b(4096)) catch { reader_done.send(-1) catch {}; return }
+            reader_done.send(if held == snapshot { 1 } else { -2 }) catch {}
+        }) catch { return 17 }
     }
-    println("file_compaction_probe_ok")
+    for _ in 0..2 { if (reader_ready.recv() catch { return 18 }) != 1 { return 19 } }
+    if ledger.used_bytes() != 8192 || admission.handle().snapshot().inflight != 2 { return 20 }
+    let compact_dir = dir + ""
+    tasks.spawn(move || {
+        let fs = OsFs.new("/private/tmp") catch { compact_ready.send(-1) catch {}; return }
+        defer fs.destroy()
+        let compacted = compact_dir + "/compacted"
+        fs.write_atomic(compacted, "versioned-record\n") catch { compact_ready.send(-2) catch {}; return }
+        let compact_file = File.open(fs, compacted, OpenOptions.read_write()) catch { compact_ready.send(-3) catch {}; return }
+        defer compact_file.drop()
+        compact_file.fsync() catch { compact_ready.send(-4) catch {}; return }
+        compact_ready.send(1) catch { return }
+        let _ = compact_gate.recv()
+        for version in 0..3 {
+            fs.remove(compact_dir + "/segment-" + fmt_i64(version)) catch { compact_done.send(-1) catch {}; return }
+        }
+        compact_done.send(1) catch {}
+    }) catch { return 21 }
+    if (compact_ready.recv() catch { return 22 }) != 1 { return 23 }
+    if !root.exists(dir + "/segment-0") { return 24 }
+    reader_gate.close()
+    for _ in 0..2 { if (reader_done.recv() catch { return 25 }) != 1 { return 26 } }
+    compact_gate.close()
+    if (compact_done.recv() catch { return 27 }) != 1 { return 28 }
+    if !tasks.join(Deadline.none()) { return 29 }
+    if ledger.used_bytes() != 0 || root.exists(dir + "/segment-0") { return 30 }
+    println("file_snapshot_compaction_probe_ok")
     return 0
 }

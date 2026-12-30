@@ -168,3 +168,19 @@ class HttpAdapterTests(unittest.TestCase):
             server.shutdown()
             thread.join()
             server.server_close()
+
+class NativeCompactionProbeTests(unittest.TestCase):
+    def test_snapshot_pins_hold_segments_until_readers_finish(self):
+        import os
+        import subprocess
+        import tempfile
+        compiler = os.environ.get('KOVA_BIN')
+        if not compiler:
+            self.skipTest('set KOVA_BIN and KOVA_STD_DIR to compile the native probe')
+        source = path.parent / 'workloads' / 'mvcc_compaction.kova'
+        with tempfile.TemporaryDirectory() as directory:
+            binary = str(Path(directory) / 'probe')
+            subprocess.run([compiler, 'build', '--release', str(source), '-o', binary],
+                           check=True, capture_output=True, timeout=240)
+            result = subprocess.run([binary], check=True, capture_output=True, text=True, timeout=30)
+            self.assertIn('file_snapshot_compaction_probe_ok', result.stdout)
