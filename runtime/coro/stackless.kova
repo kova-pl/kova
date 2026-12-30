@@ -7,7 +7,6 @@ import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_cmpxchg_u32_raw, ato
 
 // The separate metered object specializes this constant at build time.
 const METERED: bool = false
-const FACT_FINISH: u32 = 0
 const FACT_READY: u32 = 1
 const FACT_RUN: u32 = 2
 const FACT_PARK: u32 = 3
@@ -168,6 +167,7 @@ extern "C" fn free(ptr: usize)
 extern "C" fn abort()
 extern "C" fn kova_sl_sched_alloc(bytes: usize, workers: usize) -> SlSchedulerHandle
 extern "C" fn kova_sl_task_alloc(bytes: usize) -> SlTaskHandle
+extern "C" fn kova_execution_free(task: SlTaskHandle)
 extern "C" fn kova_sl_task_free(task: SlTaskHandle)
 extern "C" fn kova_sl_bind_ctx(task: SlTaskHandle)
 extern "C" fn kova_sl_unbind_ctx(task: SlTaskHandle)
@@ -554,6 +554,15 @@ fn sl_retire_locked(sched: usize) {
     if active == 0 { sl_signal(sched) }
 }
 
+// Keep S_ACTIVE until callbacks and task-local Drop finish outside the gate.
+fn sl_reclaim_locked(sched: usize, task: usize) {
+    if METERED {
+        sl_unlock(sched)
+        unsafe { kova_execution_free(ptr.from_addr[*mut SlTaskOpaque](task)) }
+        sl_lock(sched)
+    }
+}
+
 fn sl_complete(sched: usize, task: usize) {
     sl_lock(sched)
     atomic_store_u32(task + T_STATE, COMPLETED, .Release)
@@ -576,16 +585,16 @@ fn sl_complete(sched: usize, task: usize) {
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
     }
     sl_finish_permit(task)
-    sl_charge(task, FACT_FINISH)
     atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, 1, .AcqRel)
     atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
     sl_lock(sched)
     sl_detach_parked_locked(sched, task)
+    sl_reclaim_locked(sched, task)
     let completed = sl_read[usize](sched, S_COMPLETED)
     if completed < MAX_SIZE { sl_write[usize](sched, S_COMPLETED, completed + 1) }
     sl_retire_locked(sched)
     sl_unlock(sched)
-    unsafe { sl_ffi_kova_sl_task_free(task) }
+    if !METERED { unsafe { sl_ffi_kova_sl_task_free(task) } }
 }
 
 fn sl_bind(task: usize) {
@@ -1009,15 +1018,15 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
         let _ = kova_obs_finish_poll(started)
         sl_finish_permit(task)
-        sl_charge(task, FACT_FINISH)
         sl_lock(sched)
         // A suspending destroy callback can register another wait after
         // the initial detach. Retire that registration before freeing.
         sl_detach_parked_locked(sched, task)
+        sl_reclaim_locked(sched, task)
         atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
         sl_retire_locked(sched)
         sl_unlock(sched)
-        sl_ffi_kova_sl_task_free(task)
+        if !METERED { sl_ffi_kova_sl_task_free(task) }
     }
 }
 
@@ -1229,8 +1238,9 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool, pe
     if !sl_finish_reservation_locked(sched, task != 0, shutdown, rejected) {
         sl_signal(sched)
         sl_unlock(sched)
-        if METERED && attached { sl_charge(task, FACT_FINISH) }
-        if task != 0 { unsafe { sl_ffi_kova_sl_task_free(task) } }
+        if METERED && attached {
+            unsafe { kova_execution_free(ptr.from_addr[*mut SlTaskOpaque](task)) }
+        } else if task != 0 { unsafe { sl_ffi_kova_sl_task_free(task) } }
         return if shutdown { SPAWN_SHUTTING_DOWN } else { SPAWN_OVERLOADED }
     }
     if permit != 0 {

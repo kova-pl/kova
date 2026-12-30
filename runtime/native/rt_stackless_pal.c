@@ -379,7 +379,7 @@ void* kova_sl_task_alloc(size_t bytes) {
     return view;
 }
 
-void kova_sl_task_free(sl_task_view_t* view) {
+void kova_sl_task_release(sl_task_view_t* view) {
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
     if (ctx->draining_frames || ctx->cleanup_depth)
@@ -401,6 +401,10 @@ void kova_sl_task_free(sl_task_view_t* view) {
     keel_cancel_owner_release(platform->inherited_cancel);
     platform->inherited_cancel = NULL;
     keel_task_causal_clear_admissions(&ctx->causal);
+}
+
+void kova_sl_task_free(sl_task_view_t* view) {
+    kova_sl_task_release(view);
     keel_task_aligned_free(view);
 }
 

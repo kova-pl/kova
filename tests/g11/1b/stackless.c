@@ -101,6 +101,35 @@ static void suspended_cleanup(void) {
     CHECK(before_resume && m.view.cpu_ns >= m.view.cleanup_ns);
 }
 
+static uint64_t before_free;
+
+static void final_callback(void* raw) {
+    KovaExecutionMeter* m = raw;
+    CHECK(m->phase == KOVA_CLEANUP);
+    for (volatile int i = 0; i < 100000; ++i) {}
+    // Record closed intervals before the final sample.
+    before_free = m->view.cleanup_ns;
+}
+
+static void* register_callback(void* raw) {
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    ctx->park_cancel_fn = final_callback;
+    ctx->park_cancel_arg = raw;
+    return NULL;
+}
+
+static void final_cleanup(void) {
+    KovaExecutionMeter m;
+    kova_meter_init(&m, 81, 0, 0);
+    keel_sl_sched_t* s = keel_sl_sched_create_local(1);
+    before_free = UINT64_MAX;
+    CHECK(s && !kova_sl_spawn_metered(s, (uintptr_t)register_callback, &m, NULL, false, &m));
+    CHECK(kova_sl_local_step(s) == 1);
+    keel_sl_sched_destroy(s);
+    CHECK(m.phase == KOVA_FINISHED && m.view.cleanup_ns > before_free);
+    CHECK(m.view.cpu_ns >= m.view.cleanup_ns);
+}
+
 static void cascade(void) {
     KovaExecutionMeter m;
     kova_meter_init(&m, 78, 1, 0);
@@ -154,6 +183,7 @@ int main(void) {
     CHECK(!kova_execution_due(1, 10, 15));
     handoff();
     suspended_cleanup();
+    final_cleanup();
     cascade();
     for (int cancel = 0; cancel < 2; ++cancel) {
         KovaExecutionMeter m;

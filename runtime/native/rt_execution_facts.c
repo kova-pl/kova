@@ -3,6 +3,7 @@
 #endif
 #include "rt_execution_facts.h"
 #include "rt_stackless_internal.h"
+#include "task_envelope.h"
 #include <time.h>
 
 _Static_assert(sizeof(keel_task_envelope_64b_t) == 64, "Envelope ABI");
@@ -132,6 +133,13 @@ void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
         slot->meter = NULL;
         atomic_store_explicit(&slot->task, 0, memory_order_release);
     }
+}
+
+void kova_execution_free(struct sl_task_view* task) {
+    kova_execution_phase((uintptr_t)task, KOVA_CLEANUP);
+    kova_sl_task_release(task);
+    kova_execution_phase((uintptr_t)task, KOVA_FINISHED);
+    keel_task_aligned_free(task);
 }
 
 static void deferred_cleanup(uintptr_t task, bool entering) {
