@@ -715,9 +715,7 @@ void keel_task_cancel_exec(keel_exec_rec_t* rec) {
 void keel_task_cancel_current(void) {
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) {
-        if (!atomic_exchange_explicit(&sl_ctx->canceled, 1, memory_order_acq_rel)) {
-            keel_cancel_notify_task(NULL, &sl_ctx->task_cancel);
-        }
+        keel_task_ctx_notify_canceled(sl_ctx);
         return;
     }
     keel_task_cancel_exec(bound_rec);
@@ -738,7 +736,12 @@ void keel_task_restore_shield(keel_cancel_shield_state_t state) {
     if (sl_ctx) {
         sl_ctx->cancel_shield_depth = state.depth;
         sl_ctx->cancel_shield_deadline = state.deadline_ns;
-        sl_ctx->shield_cancel.deadline_ns = state.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)state.deadline_ns;
+        if (state.depth > 0 || keel_task_ctx_cold_ro(sl_ctx)) {
+            keel_cancel_state_t* shield = keel_task_ctx_shield_cancel(sl_ctx);
+            if (shield) {
+                shield->deadline_ns = state.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)state.deadline_ns;
+            }
+        }
         return;
     }
     keel_exec_rec_t* rec = bound_rec;
@@ -789,10 +792,10 @@ keel_cancel_state_t* keel_task_io_cancel(void) {
     static keel_cancel_state_t cleanup_cancel = {.shielded = true, .deadline_ns = 0};
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) {
-        if (sl_ctx->cancel_shield_depth) return &sl_ctx->shield_cancel;
+        if (sl_ctx->cancel_shield_depth) return keel_task_ctx_shield_cancel(sl_ctx);
         if (sl_ctx->cleanup_depth) return &cleanup_cancel;
         keel_cancel_state_t* inherited = keel_current_frame()->cancel_state;
-        return inherited ? inherited : &sl_ctx->task_cancel;
+        return inherited ? inherited : keel_task_ctx_task_cancel(sl_ctx);
     }
     keel_exec_rec_t* rec = bound_rec;
     if (rec && rec->cancel_shield_depth) return &rec->shield_cancel;

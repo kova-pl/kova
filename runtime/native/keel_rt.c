@@ -237,10 +237,23 @@ static keel_scope_stacks_t* current_scopes(void) {
     return exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
 }
 
+static const keel_isolation_state_t* current_isolation_state_ro(void) {
+    static const keel_isolation_state_t g_empty_isolation = {0};
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) {
+        const keel_isolation_state_t* iso = keel_task_ctx_isolation_ro(sl_ctx);
+        return iso ? iso : &g_empty_isolation;
+    }
+#endif
+    keel_exec_rec_t* exec = keel_carrier_bound();
+    return exec ? keel_carrier_isolation(exec) : &g_tls_isolation;
+}
+
 static keel_isolation_state_t* current_isolation_state(void) {
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
-    if (sl_ctx) return &sl_ctx->isolation;
+    if (sl_ctx) return keel_task_ctx_isolation(sl_ctx);
 #endif
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_isolation(exec) : &g_tls_isolation;
@@ -266,7 +279,7 @@ void keel_cleanup_pop(keel_cleanup_node_t* node) {
         node->armed = 0;
         return;
     }
-    keel_isolation_frame_t* frame = current_isolation_state()->isolation_top;
+    keel_isolation_frame_t* frame = current_isolation_state_ro()->isolation_top;
     if (node && frame && frame->trapped) {
         const uintptr_t address = (uintptr_t)node;
         bool found = forget_detached_cleanup(frame->detached_nodes, &frame->detached_count, address);
@@ -284,7 +297,7 @@ void keel_cleanup_pop(keel_cleanup_node_t* node) {
     keel_rt_fatal_trap("cleanup pop out of order");
 }
 
-const char* keel_rt_last_trap_message(void) { return current_isolation_state()->last_trap; }
+const char* keel_rt_last_trap_message(void) { return current_isolation_state_ro()->last_trap; }
 
 static void remember_trap_message(keel_isolation_state_t* state, const char* msg) {
     const char* text = msg ? msg : "unknown trap";
@@ -299,8 +312,8 @@ void keel_trap_info_clear(keel_isolation_state_t* state) {
     state->last_trap[0] = '\0';
 }
 
-bool keel_trap_policy_active(void) { return current_isolation_state()->in_trap_handler; }
-bool keel_trap_unwinding(void) { const keel_isolation_state_t* s = current_isolation_state(); return s->unwinding_trap || (s->isolation_top && s->isolation_top->trapped); }
+bool keel_trap_policy_active(void) { return current_isolation_state_ro()->in_trap_handler; }
+bool keel_trap_unwinding(void) { const keel_isolation_state_t* s = current_isolation_state_ro(); return s->unwinding_trap || (s->isolation_top && s->isolation_top->trapped); }
 
 #if defined(_WIN32)
 #if defined(_MSC_VER)
@@ -375,21 +388,24 @@ int64_t keel_rt_trap_try_call(keel_isolated_fn fn, void* arg,
 
 void kova_rt_ffi_trap_enter(void* guard) {
     kova_ffi_trap_guard_t* g = (kova_ffi_trap_guard_t*)guard;
-    keel_isolation_state_t* state = current_isolation_state();
+    const keel_isolation_state_t* state_ro = current_isolation_state_ro();
     keel_scope_stacks_t* scopes = current_scopes();
-    g->saved_isolation_top = state->isolation_top;
+    g->saved_isolation_top = state_ro->isolation_top;
     g->saved_err_top = scopes->err_top;
     g->saved_cleanup_floor = g_tls_ffi_cleanup_floor;
-    state->isolation_top = NULL;
+    if (state_ro->isolation_top != NULL) {
+        current_isolation_state()->isolation_top = NULL;
+    }
     scopes->err_top = NULL;
     g_tls_ffi_cleanup_floor = *cleanup_slot();
 }
 
 void kova_rt_ffi_trap_exit(void* guard) {
     const kova_ffi_trap_guard_t* g = (const kova_ffi_trap_guard_t*)guard;
-    keel_isolation_state_t* state = current_isolation_state();
     keel_scope_stacks_t* scopes = current_scopes();
-    state->isolation_top = (keel_isolation_frame_t*)g->saved_isolation_top;
+    if (g->saved_isolation_top != NULL || current_isolation_state_ro()->isolation_top != NULL) {
+        current_isolation_state()->isolation_top = (keel_isolation_frame_t*)g->saved_isolation_top;
+    }
     scopes->err_top = (keel_evidence_frame_t*)g->saved_err_top;
     g_tls_ffi_cleanup_floor = (keel_cleanup_node_t*)g->saved_cleanup_floor;
 }

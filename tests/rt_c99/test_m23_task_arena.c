@@ -2548,12 +2548,12 @@ static void test_tcp_connect_loopback_ownership_and_cancel(void) {
         keel_task_ctx_t* ctx = create_wait_ctx();
         keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
         if ((i & 1) == 0) {
-            keel_cancel_trigger(&ctx->task_cancel);
+            keel_cancel_trigger(keel_task_ctx_task_cancel(ctx));
         }
         int64_t out_fd = -99;
         keel_coro_frame_hdr_t* frame = keel_sl_tcp_connect_loopback_init(ctx, port, &out_fd);
         if (frame) {
-            keel_cancel_trigger(&ctx->task_cancel);
+            keel_cancel_trigger(keel_task_ctx_task_cancel(ctx));
             require(wait_sync_notified(ctx, kTimeoutNs),
                     "reactor did not notify canceled loopback connect");
             require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,

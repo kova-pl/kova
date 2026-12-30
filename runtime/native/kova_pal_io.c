@@ -187,6 +187,7 @@ int32_t kova_pal_poll_ctl(const intptr_t handles[3], intptr_t fd, uintptr_t gene
 size_t kova_pal_wsapoll_size(void) { return sizeof(WSAPOLLFD); }
 
 int32_t kova_pal_wsapoll(void* storage, kova_pal_poll_event* events, uint32_t count, uint64_t ns) {
+    if (!storage || !events || count == 0 || count > (uint32_t)INT32_MAX) return -1;
     WSAPOLLFD* fds = storage;
     for (uint32_t i = 0; i < count; ++i) {
         short mask = (events[i].events & KEEL_REACTOR_READ ? POLLRDNORM : 0) |
@@ -199,13 +200,26 @@ int32_t kova_pal_wsapoll(void* storage, kova_pal_poll_event* events, uint32_t co
         char bytes[64];
         while (recv(fds[0].fd, bytes, sizeof(bytes), 0) > 0) {}
     }
+    /* Windows WSAPoll does not count POLLNVAL in its return value (it can even
+     * return 0 while setting POLLNVAL on a closed handle), so scan all entries
+     * up to count while compacting ready events into events[0..written).
+     * Because i >= 1 and written increments at most once per i, written < i always. */
+    uint32_t written = 0;
     for (uint32_t i = 1; i < count; ++i) {
         short mask = fds[i].revents;
-        events[i].events = (mask & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL) ? KEEL_REACTOR_READ : 0) |
-                           (mask & (POLLWRNORM | POLLERR | POLLHUP | POLLNVAL) ? KEEL_REACTOR_WRITE : 0);
-        events[i].status = mask & POLLNVAL ? KEEL_IO_CLOSED : KEEL_IO_OK;
+        if (!mask) continue;
+        uint32_t ready_events =
+            (mask & (POLLRDNORM | POLLERR | POLLHUP | POLLNVAL) ? KEEL_REACTOR_READ : 0) |
+            (mask & (POLLWRNORM | POLLERR | POLLHUP | POLLNVAL) ? KEEL_REACTOR_WRITE : 0);
+        if (!ready_events) continue;
+        events[written++] = (kova_pal_poll_event){
+            events[i].fd,
+            events[i].generation,
+            ready_events,
+            mask & POLLNVAL ? KEEL_IO_CLOSED : KEEL_IO_OK
+        };
     }
-    return result;
+    return (int32_t)written;
 }
 
 int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change* changes,
