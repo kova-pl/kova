@@ -86,7 +86,7 @@ fn emit_sl_vinit_forwarder(pool: CbpirInternPool, abi: CoroAbiTypes,
     }
     let res = b.call_fn(pool, sl_init_fn, cargs, abi.t_ptr_void, false)?
     b.ret(res, abi.t_void)
-    let _ = b.finalize(pool, vinit_fn, CBPIR_NONE)?
+    let _ = b.finalize(pool, vinit_fn, vfd.pod_index)?
     return Ok(void)
 }
 
@@ -549,6 +549,28 @@ fn split_pool(pool: CbpirInternPool, mod_flags: u32,
             let _ = batch.originals.insert(pod.fn_id, pod)
         }
     }
+
+    // A lifted callback can acquire suspension transitively after HIR chose
+    // a sync thunk. Keep the published entry address but return its child
+    // frame to the scheduler instead of blocking the only local worker.
+    for fi in 0..orig_fn_count {
+        let fd = pool.funcs.index_get(fi)
+        if fd.pod_index == CBPIR_NONE || (fd.flags & CBPIR_FN_SL_ENTRY) == 0 ||
+           (fd.flags & CBPIR_FN_NO_SUSPEND) == 0 { continue }
+        let pod = pool.pods.index_get(cf_i64(fd.pod_index))
+        for ii in 0..cf_i64(pod.insts_len) {
+            let ins = pool.insts.index_get(cf_i64(pod.insts_start) + ii)
+            if ins.opcode != CBPIR_OP_CALL_RESOLVED || cf_i64(ins.op2) >= orig_fn_count { continue }
+            let init = sl_init_map.index_get(cf_i64(ins.op2))
+            if init == CBPIR_NONE { continue }
+            let target = pool.funcs.index_get(cf_i64(ins.op2))
+            if pool.sym_str(fd.link_sym) == pool.sym_str(target.link_sym) + "$sl_sync_thunk" {
+                emit_sl_vinit_forwarder(pool, abi, cf_u32(fi), init)?
+                break
+            }
+        }
+    }
+
     let graph = EmbedGraph.build(pool, sl_resume_map)
     defer graph.destroy()
     for order_idx in 0..graph.order.len() {

@@ -3332,6 +3332,24 @@ fn hir_body_is_sync_given_cb_params(src_hir: TypedHir, src_fn: HirFunc, cb_mask:
     return true
 }
 
+// A recursive adapter can only suspend by invoking this same shared
+// callback. Reuse the specialization proof to exclude unrelated waits.
+pub fn hir_recursive_callback(hir: TypedHir, caller: DefId, call: HirExpr) -> LocalId {
+    if call.kind != HIR_EXPR_CALL || (call.flags & (HIR_EFLAG_BUILTIN | HIR_EFLAG_TRAIT_METHOD)) != 0 ||
+       caller != call.data0 || hir_i64(caller) >= hir.funcs.len() { return HIR_NONE }
+    let f = hir.funcs.index_get(hir_i64(caller))
+    let mask = hir_fn_susp_cb_param_mask(hir, f)
+    if mask == 0 || (mask & (mask - 1)) != 0 || call.data2 != f.param_len { return HIR_NONE }
+    for i in 0..hir_i64(f.param_len) {
+        if (mask & (1 << builtin.bitcast[u64](i))) == 0 { continue }
+        let param = hir.params.index_get(hir_i64(f.param_start) + i)
+        let arg = hir.exprs.index_get(hir_i64(hir.extra_u32.index_get(hir_i64(call.data1) + i)))
+        if !param.is_move && arg.kind == HIR_EXPR_LOCAL && arg.data0 == param.local_id &&
+           hir_body_is_sync_given_cb_params(hir, f, mask, false, false) { return param.local_id }
+    }
+    return HIR_NONE
+}
+
 fn specialize_sync_hof_calls(mut hir: TypedHir, upstream_hirs: DomainVec[TypedHir],
                              direct_susp: DomainVec[bool], direct_reasons: DomainVec[String],
                              direct_spans: DomainVec[AstSpan], closure_direct_susp: DomainVec[bool]) -> TypedHir {

@@ -1339,6 +1339,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
     let scanned_pkg_dirs = DomainMap[String, bool].with_capacity(16); defer scanned_pkg_dirs.destroy()
     let import_file_map = DomainMap[String, String].with_capacity(16); defer import_file_map.destroy()
     let file_pkg_map = DomainMap[String, String].with_capacity(16); defer file_pkg_map.destroy()
+    let sdk_root = if roots.std_dir == "" { "" } else { scan_normalize_path(unsafe { keel_rt_host_realpath(roots.std_dir) }) }
     let std_prune_enabled = !str_eq(roots.std_dir, "") && session.opts.std_prune
     let std_demand = StdDemandState.new(roots.std_dir, include_tests); defer std_demand.destroy()
     queue.push(entry_abs); let _ = visited.insert(entry_abs, true)
@@ -1479,6 +1480,10 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String, sessi
         let mut files = db.files
         let mut source = files.index_get(qdb_i64(fid))
         source.verified_source = cur_is_trusted && !ends_with(cur_path, ".bmeta")
+        if source.verified_source && starts_with(pname, "std.") && sdk_root != "" &&
+           scan_trust_relative(sdk_root, scan_trust_path(unsafe { keel_rt_host_realpath(cur_path) })) != "" {
+            source.verified_std_root = sdk_root
+        }
         files.index_set(qdb_i64(fid), source)
         let file_allows_exp = if cur_is_trusted { true } else { qbuild_file_allows_experimental(content) }
         let mut ii: i64 = 0
@@ -4655,7 +4660,23 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         qdb_cfg.max_memory_bytes = 0
     }
     let db = QueryDb.with_config(qdb_cfg); defer db.destroy()
-    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, root_entry, dep_roots, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only, false) catch err_msg { return qbuild_err(err_msg) }
+    let graph = qbuild_discover_graph(db, input, compiler_exe, plan.session, has_locked_deps, root_entry, dep_roots, locked_dep_roots, qbuild_resolve_direct_triple(target_triple), metadata, emit_obj && !export_only, false) catch err_msg {
+        // Header integrity failures happen before a graph exists. Report them
+        // through the same JSON protocol as semantic fact decoding failures.
+        let prefix = "invalid or incompatible package metadata, rebuild "
+        if plan.command == "check" && (driver_option(plan, "--format") == Some("json") || driver_has_option(plan, "--json")) &&
+           starts_with(err_msg, prefix) {
+            let errors = DomainVec[QbuildImportDiag].new()
+            defer errors.destroy()
+            errors.push(QbuildImportDiag {
+                code: "KFCT0003", is_error: true, file: str_slice(err_msg, str_len(prefix), str_len(err_msg)),
+                line: 1, col: 1, package: "", message: err_msg,
+            })
+            qbuild_check_json_import_diags(errors, input)
+            return 1
+        }
+        return qbuild_err(err_msg)
+    }
     let abi_target = qbuild_resolve_direct_triple(target_triple)
     let mut package_abi = ""
     // Only library objects need to match a separately emitted metadata header.
@@ -4723,7 +4744,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Header publication and inspection need the full HIR, not just cached exports.
     let need_comptime_check_hir = plan.command == "check" && !driver_has_option(plan, "--syntax-only") && has_comptime_check_candidates(db, input)
     let lint_std = driver_has_option(plan, "--lint-std") || (env_get("KOVA_LINT_STD") ?? "") == "1"
-    let needs_hir = lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir
+    // An explicit CBPIR dump exposes the complete declaration table. Sparse
+    // cached exports can omit or reorder otherwise unused imported methods.
+    let needs_hir = emit_cbpir_path != "" || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir
     if !str_eq(qdb_cache_dir, "") && !needs_hir {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }

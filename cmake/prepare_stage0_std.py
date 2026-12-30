@@ -455,28 +455,6 @@ def apply_seed_key_adapters(destination):
 
 
 def rewrite_seed_0_5_0_equality(destination):
-    # The seed can leave nested layout specializations undefined when
-    # importing generic constructors. Pass the layout to scalar helpers
-    # while retaining the original zero-size and alignment handling.
-    storage = destination / "compiler/storage/storage.kova"
-    source = storage.read_text(encoding="utf-8")
-    source = source.replace("fn domain_contiguous_size[T]() -> i64 {\n    let size = builtin.size_of[T]()",
-                            "fn domain_contiguous_size(size: i64) -> i64 {")
-    source = source.replace("fn domain_contiguous_align[T]() -> i64 {\n    let alignment = builtin.align_of[T]()",
-                            "fn domain_contiguous_align(alignment: i64) -> i64 {")
-    source = source.replace("fn domain_contiguous_stride[T]()", "fn domain_contiguous_stride(width: i64, align: i64)")
-    source = source.replace("domain_contiguous_size[T]()", "domain_contiguous_size(width)")
-    source = source.replace("domain_contiguous_align[T]()", "domain_contiguous_align(align)")
-    storage.write_text(source, encoding="utf-8")
-    for name, ty in (("compiler/storage/vec.kova", "T"), ("compiler/storage/bytes.kova", "T"),
-                     ("compiler/storage/map.kova", "DomainMapEntry[K, V]")):
-        path = destination / name
-        source = path.read_text(encoding="utf-8")
-        source = source.replace(f"domain_contiguous_stride[{ty}]()",
-                                f"domain_contiguous_stride(builtin.size_of[{ty}](), builtin.align_of[{ty}]())")
-        source = source.replace(f"domain_contiguous_align[{ty}]()", f"domain_contiguous_align(builtin.align_of[{ty}]())")
-        path.write_text(source, encoding="utf-8")
-
     # The 0.5.0 seed type-checks PartialEq.eq but emits a pointer-valued
     # $unresolved_call for primitive keys in both generic probe methods.
     # Use the equality operator (also the body of their PartialEq impls)

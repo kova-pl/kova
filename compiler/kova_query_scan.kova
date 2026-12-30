@@ -3127,6 +3127,30 @@ pub fn query_package_identity(db: QueryDb, rec: PkgRecord) -> String {
     return scan_package_identity(db.files, db.pkgs, rec, memo)
 }
 
+// A selective SDK import and a full import can activate different files
+// in the same package. Pin the verified SDK sources independently of that
+// demand. Directory entries are sorted and paths are relative to the SDK.
+fn scan_sdk_digest(dir: String) -> String {
+    let names = DomainVec[String].new()
+    defer names.drop()
+    if !scan_list_dir_names(dir, names) { return "" }
+    let mut material = "kova.sdk.v1"
+    for name in names {
+        if scan_starts_with(name, ".") { continue }
+        let path = scan_path_join(dir, name)
+        let mut digest = ""
+        if scan_dir_exists(path) {
+            if scan_normalize_path(unsafe { keel_rt_host_realpath(path) }) != path { return "" }
+            digest = scan_sdk_digest(path)
+        } else if scan_ends_with(name, ".kova") && !scan_ends_with(name, "_test.kova") {
+            digest = query_hash_blake3_hex(unsafe { keel_read_file(path) })
+        } else { continue }
+        if digest == "" { return "" }
+        material = material + "\n" + name + "=" + digest
+    }
+    return query_hash_blake3_hex(material)
+}
+
 // Graph construction may still contain a cycle before diagnostics run.
 // Memoize completed subgraphs and bound recursion on an active edge.
 fn scan_package_identity(files: DomainVec[FileTextEntry], pkgs: DomainVec[PkgRecord],
@@ -3140,6 +3164,15 @@ fn scan_package_identity(files: DomainVec[FileTextEntry], pkgs: DomainVec[PkgRec
         if file.published_instance != "" {
             let _ = memo.insert(rec.pkg_id, file.published_instance)
             return file.published_instance
+        }
+        if file.verified_source && file.verified_std_root != "" {
+            let sdk = memo.get(QDB_NONE) ?? scan_sdk_digest(file.verified_std_root)
+            if sdk != "" {
+                let _ = memo.insert(QDB_NONE, sdk)
+                let id = query_hash_blake3_hex(rec.pkg_name + "\n" + sdk)
+                let _ = memo.insert(rec.pkg_id, id)
+                return id
+            }
         }
         rows.push(scan_path_basename(file.path) + "=" + file.blake3_hex)
     }
@@ -3338,6 +3371,7 @@ fn scan_mark_verified_std_package(db: QueryDb, fids: DomainVec[u32], std_dir: St
     let mut files = db.files
     for fid in fids {
         let mut ft = files.index_get(qdb_i64(fid))
+        ft.verified_std_root = root
         ft.verified_source = true
         files.index_set(qdb_i64(fid), ft)
     }
