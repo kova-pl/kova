@@ -162,9 +162,14 @@ fn wrong(p: Point, c: Color, v: Option[i32], a: [2]i32, xs: []i32) -> i32 {
 
     def test_durable_repro(self):
         src = """
+fn unrelated() -> i32 {
+    return 23
+}
+fn leaf() -> i32 { return 0 }
+fn helper() -> i32 { return leaf() }
 @requires(x > 0)
 @ensures(result == x)
-fn wrong(x: i32) -> i32 { return 0 }
+fn wrong(x: i32) -> i32 { return helper() }
 """
         out = self.root / "regressions"
         def generate():
@@ -174,7 +179,11 @@ fn wrong(x: i32) -> i32 { return 0 }
             meta = out / goal["repro"]["metadata"]
             test = out / goal["repro"]["test"]
             self.assertEqual(json.loads(meta.read_bytes())["status"], "reproduced")
-            self.assertIn("let __rp_0: i32 = 1", test.read_text())
+            source = test.read_text()
+            self.assertIn("let __rp_0: i32 = 1", source)
+            self.assertNotIn("unrelated", source)
+            self.assertIn("fn helper", source)
+            self.assertIn("fn leaf", source)
             proc = subprocess.run([KOVA, "test", str(test)], capture_output=True, timeout=260)
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn(b"contract violation: @ensures(result == x)", proc.stderr + proc.stdout)
@@ -185,12 +194,16 @@ fn wrong(x: i32) -> i32 { return 0 }
     def test_exact_site(self):
         out = self.root / "regressions"
         report = self.verify("""
+fn unrelated() -> i32 {
+    return 23
+}
 @ensures(result > x)
 fn bump(x: i32) -> i32 { return x + 1 }
 """, "--emit-repro=" + str(out), code=10)
         failed = next(r for r in report["results"] if r["status"] == "failed")
         self.assertEqual(failed["goal"], "overflow_add")
         self.assertEqual(failed["repro"]["status"], "reproduced")
+        self.assertNotIn("unrelated", (out / failed["repro"]["test"]).read_text())
         # The two failing VCs replay the same input. Only the first guard
         # actually traps, so the second obligation must remain symbolic.
         report = self.verify("""

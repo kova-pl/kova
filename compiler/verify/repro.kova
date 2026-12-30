@@ -9,11 +9,13 @@ import std.json.{JsonBuilder}
 import std.crypto.{blake3_hex}
 import stage1.kova_hir_pool.{hir_i64}
 import stage1.storage.vec.{DomainVec}
+import stage1.verify.semantic_closure.{SemanticGraph}
+import stage1.verify.semantic_hir.{proof_symbol}
 import stage1.verify.hir_to_smt.{VerifyVcGoal}
 import stage1.verify.smt_enum.{hir_enum_payload_type}
 import stage1.verify.smt_emit.{smt_type_from_hir, smt_sanitize_ident, smt_scalar_sort, SmtParamInfo}
 import stage1.verify.z3_runner.{CounterexampleBinding}
-import std.fmt.{fmt_i64, fmt_u64}
+import std.fmt.{Buf, fmt_i64, fmt_u64}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, trim, ends_with, starts_with, contains}
 
 const COLLECTION_LIMIT: i64 = 16
@@ -280,7 +282,50 @@ pub fn repro_site(hir: TypedHir, f: HirFunc, streams: DomainVec[SyntaxTokenStrea
     return plain
 }
 
-pub fn instrument_site(src: String, site: ReproSite) -> String {
+// Slice the source snapshot used to produce this VC, before discarding HIR.
+// Keep imports, types, methods and ambiguous declaration boundaries intact.
+// Preserving newlines lets runtime contract locations identify the same guard.
+pub fn replay_source(src: String, hir: TypedHir, f: HirFunc, stream: SyntaxTokenStream,
+                     graph: SemanticGraph, site: ReproSite) -> String {
+    let roots = DomainVec[String].new()
+    defer roots.destroy()
+    roots.push(proof_symbol(hir, f))
+    let needed = graph.reachable_from(roots)
+    defer needed.destroy()
+    let mut out = Buf.new()
+    defer out.drop()
+    let mut pos: i64 = 0
+    let mut shift: i64 = 0
+    for other in hir.funcs {
+        if other.is_imported || other.is_method || other.is_generic || other.is_header ||
+            other.span.file_id != f.span.file_id || hir.mono_origin_fn.contains(hir_i64(other.def_id)) ||
+            needed.contains(proof_symbol(hir, other)) { continue }
+        let first = hir_i64(other.span.tok_start)
+        let last = hir_i64(other.span.tok_end) - 1
+        if first >= last || last >= stream.len() || stream.texts.index_get(last) != "}" { continue }
+        let head = stream.texts.index_get(first)
+        if head != "fn" && head != "pub" && head != "@" { continue }
+        if first > 0 && stream.texts.index_get(first - 1) != "}" &&
+            !(first == 2 && stream.texts.index_get(0) == "package") { continue }
+        let start = stream.offsets.index_get(first)
+        let end = stream.offsets.index_get(last) + stream.lengths.index_get(last)
+        if start < pos || end > src.len() || (start < site.end && end > site.start) { continue }
+        out.append(byte_slice(src, pos, start))
+        let mut removed = end - start
+        for i in start..end {
+            if byte_at(src, i) == 10 { out.append("\n"); removed -= 1 }
+        }
+        if end <= site.start { shift += removed }
+        pos = end
+    }
+    out.append(byte_slice(src, pos, src.len()))
+    let mut adjusted = site
+    adjusted.start -= shift
+    adjusted.end -= shift
+    return instrument_site(out.finish(), adjusted)
+}
+
+fn instrument_site(src: String, site: ReproSite) -> String {
     if site.op == "" || site.end > src.len() { return src }
     let call = "__fv_op(" + site.left + ", " + site.right + ")"
     let helper = "\nfn __fv_op(a: " + site.ty + ", b: " + site.ty + ") -> " + site.ty + " {\n" +
