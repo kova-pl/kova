@@ -334,12 +334,65 @@ static int kqueue_filters(struct kevent* out, const kova_pal_poll_change* change
     for (uint32_t bit = KEEL_REACTOR_READ; bit <= KEEL_REACTOR_WRITE; bit <<= 1) {
         if (!(change->events & bit)) continue;
         unsigned flags = remove ? EV_DELETE | EV_RECEIPT :
-            (change->enabled & bit ? EV_ADD | EV_ENABLE | EV_DISPATCH : EV_ADD | EV_DISPATCH);
+            (change->enabled & bit ? EV_ENABLE | EV_DISPATCH : EV_ADD | EV_ENABLE | EV_DISPATCH);
         EV_SET(&out[count], (uintptr_t)change->fd,
             bit == KEEL_REACTOR_READ ? EVFILT_READ : EVFILT_WRITE, flags, 0, 0, (void*)change->generation);
         ++count;
     }
     return count;
+}
+
+static uint32_t kqueue_filter_events(int filter) {
+    return filter == EVFILT_READ ? KEEL_REACTOR_READ
+         : filter == EVFILT_WRITE ? KEEL_REACTOR_WRITE : 0;
+}
+
+static kova_pal_poll_event kqueue_event(const struct kevent* event) {
+    return (kova_pal_poll_event){0, (uintptr_t)event->udata,
+        kqueue_filter_events(event->filter),
+        event->flags & EV_ERROR ? poll_error((int)event->data) : KEEL_IO_OK};
+}
+
+static void kqueue_record_receipt(kova_pal_poll_event* events, int* event_count,
+                                  const struct kevent* event) {
+    if (!(event->flags & EV_ERROR)) {
+        if (*event_count < KOVA_POLL_READY_CAP) events[(*event_count)++] = kqueue_event(event);
+        return;
+    }
+    if (event->data == 0) return;
+    uint32_t mask = kqueue_filter_events(event->filter);
+    uintptr_t generation = (uintptr_t)event->udata;
+    for (int i = 0; i < *event_count; ++i) {
+        if (events[i].generation != generation) continue;
+        events[i].events |= mask;
+        if (events[i].status == KEEL_IO_OK) events[i].status = poll_error((int)event->data);
+        return;
+    }
+    if (*event_count < KOVA_POLL_READY_CAP) {
+        events[*event_count] = (kova_pal_poll_event){0, generation, mask,
+                                                     poll_error((int)event->data)};
+        ++*event_count;
+    }
+}
+
+static int kqueue_register(int fd, struct kevent* pending, int count,
+                           kova_pal_poll_event* events, int* event_count) {
+    struct kevent receipts[KOVA_POLL_READY_CAP];
+    struct timespec zero = {0, 0};
+    for (int offset = 0; offset < count; offset += KOVA_POLL_READY_CAP) {
+        int chunk = count - offset;
+        if (chunk > KOVA_POLL_READY_CAP) chunk = KOVA_POLL_READY_CAP;
+        for (int i = 0; i < chunk; ++i) pending[offset + i].flags |= EV_RECEIPT;
+        int rc;
+        do {
+            rc = kevent(fd, pending + offset, chunk, receipts, chunk, &zero);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0) return -1;
+        for (int i = 0; i < rc; ++i) {
+            kqueue_record_receipt(events, event_count, &receipts[i]);
+        }
+    }
+    return 0;
 }
 
 int32_t kova_pal_poll_ctl(const intptr_t handles[3], intptr_t fd, uintptr_t generation,
@@ -365,21 +418,26 @@ int32_t kova_pal_poll_wait(const intptr_t handles[3], const kova_pal_poll_change
         return -1;
     }
     struct kevent pending[KOVA_KQUEUE_PENDING_CAP], ready[KOVA_POLL_READY_CAP];
-    int n = 0, rc;
+    int n = 0;
     for (int32_t i = 0; i < count; ++i) n += kqueue_filters(pending + n, changes + i, false);
-    uint64_t interval = ns > UINT64_C(86400000000000) ? UINT64_C(86400000000000) : ns;
+    int event_count = 0;
+    if (n && kqueue_register((int)handles[0], pending, n, events, &event_count) != 0) {
+        return -1;
+    }
+    if (event_count >= KOVA_POLL_READY_CAP) return event_count;
+    uint64_t wait_ns = event_count ? 0 : ns;
+    uint64_t interval = wait_ns > UINT64_C(86400000000000) ? UINT64_C(86400000000000) : wait_ns;
     struct timespec timeout = {(time_t)(interval / 1000000000), (long)(interval % 1000000000)};
+    int rc;
     do {
-        rc = kevent((int)handles[0], n ? pending : NULL, n, ready, KOVA_POLL_READY_CAP,
-                    ns == UINT64_MAX ? NULL : &timeout);
-    } while (n && rc < 0 && errno == EINTR);
+        rc = kevent((int)handles[0], NULL, 0, ready, KOVA_POLL_READY_CAP - event_count,
+                    wait_ns == UINT64_MAX ? NULL : &timeout);
+    } while (rc < 0 && errno == EINTR && wait_ns == 0);
     if (rc < 0) return errno == EINTR ? -2 : -1;
     for (int i = 0; i < rc; ++i) {
-        events[i] = (kova_pal_poll_event){0, (uintptr_t)ready[i].udata,
-            ready[i].filter == EVFILT_READ ? KEEL_REACTOR_READ : KEEL_REACTOR_WRITE,
-            ready[i].flags & EV_ERROR ? poll_error((int)ready[i].data) : KEEL_IO_OK};
+        events[event_count + i] = kqueue_event(&ready[i]);
     }
-    return rc;
+    return event_count + rc;
 }
 #endif
 #endif
