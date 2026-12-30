@@ -307,6 +307,7 @@ endforeach()
 add_library(kova_rt_sys_objects OBJECT
     runtime/native/keel_rt.c
     runtime/native/rt_core_pal.c
+    runtime/native/rt_math_pal.c
     runtime/native/rt_stackless_pal.c
     runtime/native/rt_stackless_core.c
     runtime/native/rt_stackless_park.c
