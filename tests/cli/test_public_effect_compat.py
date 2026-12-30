@@ -680,7 +680,13 @@ fn main() -> i64 { return 0 }
             )
             inj_res = run_cmd([KOVA, "check", str(src)], cwd=root)
             self.assertNotEqual(inj_res.returncode, 0, inj_res.stdout + inj_res.stderr)
-            self.assertIn("[E0209]", inj_res.stdout + inj_res.stderr)
+            self.assertIn("invalid trusted_pure_ffi symbol `foo|bar`", inj_res.stdout + inj_res.stderr)
+            # A valid entry must only exempt the exact symbol.
+            manifest = root / "mod.kova"
+            manifest.write_text(manifest.read_text(encoding="utf-8").replace("foo|bar", "foo"), encoding="utf-8")
+            bar_res = run_cmd([KOVA, "check", str(src)], cwd=root)
+            self.assertNotEqual(bar_res.returncode, 0, bar_res.stdout + bar_res.stderr)
+            self.assertIn("[E0209]", bar_res.stdout + bar_res.stderr)
 
         # 4. `kova diff effects` on valid `--emit-analysis` snapshot with empty `"functions": []`
         #    MUST report `compatible: false, public_symbols_removed: 1` (not crash as invalid snapshot).
