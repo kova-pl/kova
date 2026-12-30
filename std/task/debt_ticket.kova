@@ -26,6 +26,7 @@ pub struct DebtSnapshot {
     pub outstanding: u64,
     pub retired_outstanding: u64,
     pub generation: u64,
+    pub revision: u64,
 }
 
 impl DebtTicket {
@@ -91,7 +92,7 @@ impl DebtLedger {
     pub fn new(id: u64, unit: UnitV1, p: u64, h: u64, r: u64, t: u64) -> DebtLedger {
         assert(h <= p && r <= p - h && t <= h && unit.code != 0)
         let initial = DebtSnapshot { capacity: p, hard_limit: h, reserve: r, target: t,
-            outstanding: 0, retired_outstanding: 0, generation: 1 }
+            outstanding: 0, retired_outstanding: 0, generation: 1, revision: 0 }
         // Distinguish even simultaneous replacements with identical wire IDs.
         let origin = __alloc_state(1)
         assert(origin != 0)
@@ -107,18 +108,21 @@ impl DebtLedger {
         return self.state.with_lock[DebtSnapshot](|mut s| { return s.view })
     }
 
-    pub fn set_target(self, target: u64) -> bool {
+    pub fn set_target(self, expected_generation: u64, expected_revision: u64, new_target: u64) -> bool {
         return self.state.with_lock[bool](|mut s| {
-            if target > s.view.hard_limit { return false }
-            s.view.target = target
+            if expected_generation != s.view.generation || expected_revision != s.view.revision ||
+                s.view.revision == 18446744073709551615 || new_target > s.view.hard_limit { return false }
+            s.view.target = new_target
+            s.view.revision += 1
             return true
         })
     }
 
     pub fn rotate(self) -> bool {
         return self.state.with_lock[bool](|mut s| {
-            if s.view.generation == 18446744073709551615 { return false }
+            if s.view.revision == 18446744073709551615 || s.view.generation == 18446744073709551615 { return false }
             s.view.generation += 1
+            s.view.revision += 1
             s.view.retired_outstanding += s.view.outstanding
             s.view.outstanding = 0
             return true
