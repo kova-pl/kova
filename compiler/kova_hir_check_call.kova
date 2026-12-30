@@ -863,6 +863,19 @@ fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hi
     return Some((eid, cur_st))
 }
 
+// A bare generic enum path inherits arguments only from an expected
+// instance of that same enum. Never replace explicit arguments or Self.
+pub fn hir_enum_ctor_type(hir: TypedHir, receiver: TypeId, expected: TypeId) -> TypeId {
+    if expected == HIR_NONE { return receiver }
+    let base = hir.pool.type_row(receiver)
+    let target = hir.pool.type_row(expected)
+    if base.kind == HIR_TY_ENUM && target.kind == HIR_TY_ENUM && base.def_id != HIR_NONE &&
+       base.def_id == target.def_id && base.extra_len == 0 && target.extra_len > 0 {
+        return expected
+    }
+    return receiver
+}
+
 // Single payloads use data1 directly. For multiple fields data1 points to
 // an ordered list of expression IDs in extra_u32 and data2 holds its length.
 fn hir_enum_payload_expected(hir: TypedHir, enum_tid: TypeId, vd: HirVariantDef, idx: i64) -> TypeId {
@@ -1377,14 +1390,15 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     return (hir.alloc_expr(HIR_EXPR_ERROR, 0, HIR_TID_ERROR, node.span, 0, 0, 0, 0), st)
                 }
                 let mut cur_st = st
+                let ctor_ty = hir_enum_ctor_type(hir, static_inst_tid, expected)
                 if a_len > 1 {
-                    return check_multi_enum_ctor(arena, stream_opt, hir, ctx, st, node, static_inst_tid, hir.pool.intern_sym(mname))
+                    return check_multi_enum_ctor(arena, stream_opt, hir, ctx, st, node, ctor_ty, hir.pool.intern_sym(mname))
                 }
                 let mut pay_e: ExprId = HIR_NONE
                 if a_len == 1 {
                     let mut pay_exp: TypeId = HIR_NONE
                     if let Some(vd) = hir_find_variant_on_def(hir, owner_def_id, mname) {
-                        pay_exp = hir_enum_payload_expected(hir, static_inst_tid, vd, 0)
+                        pay_exp = hir_enum_payload_expected(hir, ctor_ty, vd, 0)
                     }
                     let (a0, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
                     let (e0, st1) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, pay_exp)
@@ -1405,7 +1419,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     pay_e = e0
                     cur_st = st1
                 }
-                let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, static_inst_tid, node.span, hir.pool.intern_sym(mname), pay_e, hir_u32(a_len), 0)
+                let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, ctor_ty, node.span, hir.pool.intern_sym(mname), pay_e, hir_u32(a_len), 0)
                 return (eid, cur_st)
             }
             if meth_targs_ast != AST_NONE {
