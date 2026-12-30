@@ -1,4 +1,4 @@
-// verify_cmd: python3 -B scripts/check_cpp_loc_guard.py && cmake --build build --target kova_llvm_bridge kova_llvm_bridge_abi_tests && ctest --test-dir build -R '^kova_llvm_bridge_abi_tests$' --output-on-failure
+// verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-perf3 --target kova -j 2 && KOVA_BIN=build-perf3/kova python3 -B tests/verify/perf3_llvm_opt/test_perf3.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_stage1_boundaries.py
 #include "pir_lower_internal.h"
 
 #include <llvm/ADT/ArrayRef.h>
@@ -134,66 +134,6 @@ bool is_safe_load_to_point(llvm::LoadInst* ld, llvm::BasicBlock* cur_bb,
     return true;
 }
 
-llvm::AllocaInst* create_fn_entry_alloca(llvm::Function* fn, llvm::Type* ty, uint64_t align,
-                                         const llvm::Twine& name) {
-    llvm::BasicBlock& entry = fn->getEntryBlock();
-    llvm::IRBuilder<> eb(&entry, entry.getFirstInsertionPt());
-    auto* al = eb.CreateAlloca(ty, nullptr, name);
-    al->setAlignment(llvm::Align(std::max<uint64_t>(1u, align)));
-    return al;
-}
-
-llvm::Align compute_aggregate_field_align(const llvm::DataLayout& dl,
-                                          llvm::Type* agg_ty,
-                                          llvm::Type* field_ty,
-                                          llvm::ArrayRef<llvm::Value*> gep_indices,
-                                          llvm::Align base_align) {
-    if (!agg_ty || !field_ty || !agg_ty->isSized() || !field_ty->isSized() || gep_indices.empty()) {
-        return llvm::Align(1);
-    }
-    llvm::Type* cur_ty = agg_ty;
-    for (size_t i = 0; i < gep_indices.size(); ++i) {
-        auto* ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(gep_indices[i]);
-        if (!ci || ci->isNegative() || ci->getValue().getActiveBits() > 64u) {
-            return llvm::Align(1);
-        }
-        const uint64_t idx_val = ci->getZExtValue();
-        if (i == 0u) {
-            if (dl.getTypeAllocSize(cur_ty).isScalable()) {
-                return llvm::Align(1);
-            }
-            continue;
-        }
-        if (auto* st = llvm::dyn_cast<llvm::StructType>(cur_ty)) {
-            if (idx_val >= st->getNumElements()) {
-                return llvm::Align(1);
-            }
-            cur_ty = st->getElementType(static_cast<unsigned>(idx_val));
-        } else if (auto* at = llvm::dyn_cast<llvm::ArrayType>(cur_ty)) {
-            if (idx_val >= at->getNumElements()) {
-                return llvm::Align(1);
-            }
-            cur_ty = at->getElementType();
-        } else {
-            return llvm::Align(1);
-        }
-        if (!cur_ty || !cur_ty->isSized() || dl.getTypeAllocSize(cur_ty).isScalable()) {
-            return llvm::Align(1);
-        }
-    }
-    if (cur_ty != field_ty) {
-        return llvm::Align(1);
-    }
-    const int64_t byte_offset = dl.getIndexedOffsetInType(agg_ty, gep_indices);
-    if (byte_offset < 0) {
-        return llvm::Align(1);
-    }
-    const llvm::Align offset_guaranteed =
-        llvm::commonAlignment(base_align, static_cast<uint64_t>(byte_offset));
-    const llvm::Align field_abi_align = dl.getABITypeAlign(field_ty);
-    return std::min(offset_guaranteed, field_abi_align);
-}
-
 } // namespace
 
 bool PirLowerer::is_large_agg_type(llvm::Type* ty) const noexcept {
@@ -222,7 +162,6 @@ void PirLowerer::emit_store_val(FnCtx& fctx, llvm::Value* val, llvm::Value* dst_
                         builder_.CreateMemMove(dst_ptr, llvm::Align(eff_align), src_ptr, ld->getAlign(), sz);
                     }
                 }
-                if (ld->use_empty()) ld->eraseFromParent();
                 return;
             }
         }
@@ -756,7 +695,10 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec_name(logical_name));
         const bool compact_res = local_abi && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
-        const bool dps_sret = local_abi && !compact_res && types_.is_dps_sret_eligible(i, err);
+        const bool large_result = !fn_addr_taken[i] && !uses_c_abi(f) && !compact_res && f.export_sym == CBPIR_NONE &&
+            logical_name != "main" && logical_name != "keel_vthread_entry" &&
+            is_large_agg_type(types_.get_type(f.ret_type, err));
+        const bool dps_sret = large_result || (local_abi && !compact_res && types_.is_dps_sret_eligible(i, err));
         if (!err.empty()) return false;
         fn_is_compact_res_[i] = compact_res;
         fn_is_dps_sret_[i] = dps_sret;
@@ -2060,426 +2002,201 @@ bool PirLowerer::emit_entry_wrapper(std::string& err) {
     return true;
 }
 
-bool PirLowerer::rewrite_large_aggregates(std::string& err) {
-    (void)err;
-    const llvm::DataLayout& dl = mod_.getDataLayout();
-    auto* void_ty = llvm::Type::getVoidTy(ctx_);
-    auto* ptr_ty = types_.ptr_type();
-    auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
-    struct RewrittenFnInfo {
-        llvm::Function* new_fn = nullptr;
-        llvm::FunctionType* old_ft = nullptr;
-        llvm::FunctionType* new_ft = nullptr;
-        bool need_sret = false;
-        std::vector<bool> param_indirect;
+// A final store into the only sret destination can also absorb construction
+// loops. For a struct field, prove that every sibling uses a distinct field.
+static bool exclusive_result(llvm::MemCpyInst& copy) {
+    using namespace llvm;
+    auto* fn = copy.getFunction();
+    if (!fn->hasStructRetAttr() || !isa<ReturnInst>(copy.getNextNode())) return false;
+    auto* out = fn->getArg(0);
+    if (copy.getRawDest() == out) return out->hasOneUse();
+    auto* field = dyn_cast<GetElementPtrInst>(copy.getRawDest());
+    if (!field || field->getPointerOperand() != out || !field->hasOneUse() ||
+        !field->getSourceElementType()->isStructTy()) return false;
+    for (auto* u : out->users()) {
+        auto* gep = dyn_cast<GetElementPtrInst>(u);
+        if (!gep || gep->getSourceElementType() != field->getSourceElementType() ||
+            gep->getNumIndices() != 2 || !gep->hasAllConstantIndices() ||
+            !cast<ConstantInt>(gep->getOperand(1))->isZero() ||
+            (gep != field && gep->getOperand(2) == field->getOperand(2))) return false;
+    }
+    return true;
+}
+
+// Only sink a private, write-only construction into its final destination.
+// Check uses after SSA lowering so a later read cannot lose its snapshot.
+static void forward_destination(llvm::MemCpyInst& copy, const llvm::DataLayout& dl) {
+    using namespace llvm;
+    auto* src = dyn_cast<AllocaInst>(copy.getRawSource());
+    auto* dst = copy.getRawDest();
+    auto* len = dyn_cast<ConstantInt>(copy.getLength());
+    if (!src || !len || copy.isVolatile() || src->isArrayAllocation() ||
+        !len->equalsInt(dl.getTypeAllocSize(src->getAllocatedType())) ||
+        copy.getDestAlign().valueOrOne() < src->getAlign()) return;
+    auto* base = strip_ptr_base(dst);
+    if (base == src || (!isa<AllocaInst>(base) && (!copy.getFunction()->hasStructRetAttr() ||
+        base != copy.getFunction()->getArg(0) || !copy.getFunction()->getArg(0)->hasNoAliasAttr()))) return;
+    bool exclusive = exclusive_result(copy);
+    auto* field = dyn_cast<GetElementPtrInst>(dst);
+    SmallVector<Instruction*, 8> delayed;
+    if (auto* slot = dyn_cast<AllocaInst>(dst)) {
+        if (slot->getAllocatedType() != src->getAllocatedType() || PointerMayBeCaptured(slot, true)) return;
+        for (auto* u : slot->users()) {
+            auto* i = cast<Instruction>(u);
+            if (i->getParent() == copy.getParent() && i->comesBefore(&copy)) return;
+        }
+    } else if (!field && dst != base) return;
+    SmallVector<Value*, 8> work{src};
+    while (!work.empty()) {
+        for (auto& use : work.pop_back_val()->uses()) {
+            auto* i = cast<Instruction>(use.getUser());
+            if (i == &copy) continue;
+            if (!exclusive && (i->getParent() != copy.getParent() || !i->comesBefore(&copy))) return;
+            if (field && !exclusive) {
+                // Preserve earlier initialization (e.g. zeroing an Option)
+                // by sinking only private address computations and stores.
+                if (!isa<GetElementPtrInst, StoreInst>(i)) return;
+                delayed.push_back(i);
+            }
+            if (isa<GetElementPtrInst>(i)) work.push_back(i);
+            else if (auto* st = dyn_cast<StoreInst>(i)) {
+                if (!st->isSimple() || use.getOperandNo() != 1) return;
+            } else if (auto* m = dyn_cast<MemIntrinsic>(i)) {
+                if (m->isVolatile() || use.getOperandNo() != 0) return;
+            } else if (auto* c = dyn_cast<CallInst>(i)) {
+                if (!c->getCalledFunction() || !c->hasStructRetAttr() || use.getOperandNo() != 0 ||
+                    !c->paramHasAttr(0, Attribute::WriteOnly)) return;
+            } else return;
+        }
+    }
+    if (field && exclusive) field->moveAfter(src);
+    llvm::sort(delayed, [](auto* a, auto* b) { return a->comesBefore(b); });
+    for (auto* i : delayed) i->moveBefore(copy.getIterator());
+    src->replaceAllUsesWith(dst);
+    src->eraseFromParent();
+    copy.eraseFromParent();
+}
+
+// Kova function pointers, exports and by-value arguments still need a uniform
+// ABI across shards. Adapt only those signatures left after direct DPS lowering.
+bool PirLowerer::rewrite_large_aggregates(std::string&) {
+    using namespace llvm;
+    const auto& dl = mod_.getDataLayout();
+    auto large = [&](Type* t) { return is_large_agg_type(t); };
+    auto signature = [&](FunctionType* ft) -> FunctionType* {
+        auto* ret = ft->getReturnType();
+        if (ft->isVarArg() || (!large(ret) && !any_of(ft->params(), large))) return nullptr;
+        SmallVector<Type*, 8> args;
+        if (large(ret)) args.push_back(types_.ptr_type());
+        for (auto* t : ft->params()) args.push_back(large(t) ? types_.ptr_type() : t);
+        return FunctionType::get(large(ret) ? builder_.getVoidTy() : ret, args, false);
     };
-    auto emit_copy_val_to_ptr = [&](llvm::IRBuilder<>& b, llvm::Value* val, llvm::Value* dst,
-                                    uint64_t dst_align,
-                                    llvm::SmallVectorImpl<llvm::Instruction*>& dead_loads) {
-        if (!val || !dst || llvm::isa<llvm::UndefValue>(val)) return;
-        const uint64_t eff_align = std::max<uint64_t>(1u, dst_align);
-        llvm::Type* vty = val->getType();
-        if (is_large_agg_type(vty)) {
-            const uint64_t sz = dl.getTypeAllocSize(vty).getFixedValue();
-            if (auto* c = llvm::dyn_cast<llvm::Constant>(val); c && c->isNullValue()) {
-                b.CreateMemSet(dst, b.getInt8(0), sz, llvm::Align(eff_align));
-                return;
-            }
-            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(val)) {
-                if (is_safe_load_to_point(ld, b.GetInsertBlock(), b.GetInsertPoint())) {
-                    llvm::Value* src = ld->getPointerOperand();
-                    if (src != dst) {
-                        if (are_provably_disjoint_ptrs(dst, src)) {
-                            b.CreateMemCpy(dst, llvm::Align(eff_align), src, ld->getAlign(), sz);
-                        } else {
-                            b.CreateMemMove(dst, llvm::Align(eff_align), src, ld->getAlign(), sz);
-                        }
-                    }
-                    dead_loads.push_back(ld);
-                    return;
-                }
-            }
-        }
-        b.CreateAlignedStore(val, dst, llvm::Align(eff_align));
+    auto attributes = [&](auto* target, FunctionType* ft, AttributeList old) {
+        auto* ret = ft->getReturnType();
+        SmallVector<AttributeSet, 8> params(large(ret));
+        for (unsigned i = 0; i < ft->getNumParams(); ++i)
+            params.push_back(large(ft->getParamType(i)) ? AttributeSet() : old.getParamAttrs(i));
+        target->setAttributes(AttributeList::get(ctx_, old.getFnAttrs(),
+            large(ret) ? AttributeSet() : old.getRetAttrs(), params));
+        auto slot = [&](unsigned i, Type* t, bool result) {
+            apply_copy_slot_attrs(target, i, t, dl.getTypeAllocSize(t), dl.getABITypeAlign(t).value(), result);
+        };
+        if (large(ret)) slot(0, ret, true);
+        for (unsigned i = 0; i < ft->getNumParams(); ++i)
+            if (large(ft->getParamType(i))) slot(i + large(ret), ft->getParamType(i), false);
     };
-    auto needs_rewrite = [&](llvm::FunctionType* ft) {
-        if (ft->isVarArg()) return false;
-        if (is_large_agg_type(ft->getReturnType())) return true;
-        for (auto* ty : ft->params())
-            if (is_large_agg_type(ty)) return true;
-        return false;
-    };
-    auto rewrite_signature = [&](llvm::FunctionType* ft) {
-        RewrittenFnInfo info;
-        info.old_ft = ft;
-        info.need_sret = is_large_agg_type(ft->getReturnType());
-        llvm::SmallVector<llvm::Type*, 8> params;
-        if (info.need_sret) params.push_back(ptr_ty);
-        for (auto* ty : ft->params()) {
-            info.param_indirect.push_back(is_large_agg_type(ty));
-            params.push_back(info.param_indirect.back() ? ptr_ty : ty);
+    SmallVector<std::pair<Function*, Function*>, 16> replacements;
+    for (auto& old : mod_) {
+        if (!large_abi_candidates_.count(&old)) continue;
+        auto* ft = old.getFunctionType();
+        auto* abi = signature(ft);
+        if (!abi) continue;
+        auto* fn = Function::Create(abi, old.getLinkage(), "", mod_);
+        fn->takeName(&old);
+        fn->copyAttributesFrom(&old);
+        fn->copyMetadata(&old, 0);
+        old.setSubprogram(nullptr);
+        attributes(fn, ft, old.getAttributes());
+        replacements.emplace_back(&old, fn);
+        if (old.isDeclaration()) continue;
+        fn->splice(fn->begin(), &old);
+        bool result = large(old.getReturnType());
+        IRBuilder<> entry(&fn->front(), fn->front().getFirstInsertionPt());
+        for (auto& arg : old.args()) {
+            auto* ptr = fn->getArg(arg.getArgNo() + result);
+            ptr->takeName(&arg);
+            auto* t = arg.getType();
+            arg.replaceAllUsesWith(large(t) ? entry.CreateAlignedLoad(t, ptr, dl.getABITypeAlign(t))
+                                             : static_cast<Value*>(ptr));
         }
-        auto* ret = info.need_sret ? void_ty : ft->getReturnType();
-        info.new_ft = llvm::FunctionType::get(ret, params, false);
-        return info;
-    };
-    // Phase 1: Rewrite eligible Kova functions (defined and declared) with >64B aggregate
-    // return values to sret and >64B aggregate by-value parameters to readonly ptr.
-    // Deterministic across all packages, shards, Debug (-O0) and Release (-O2/-O3).
-    std::unordered_map<llvm::Function*, RewrittenFnInfo> rewritten;
-    std::vector<llvm::Function*> old_fns_ordered;
-    for (llvm::Function& f : mod_) {
-        if (large_abi_candidates_.count(&f) == 0u) continue;
-        if (!needs_rewrite(f.getFunctionType())) continue;
-        old_fns_ordered.push_back(&f);
-        rewritten.emplace(&f, rewrite_signature(f.getFunctionType()));
-    }
-    llvm::SmallVector<llvm::Instruction*, 64> dead_loads;
-    for (llvm::Function* old_fn : old_fns_ordered) {
-        auto& info = rewritten[old_fn];
-        llvm::FunctionType* old_ft = info.old_ft;
-        llvm::Type* old_ret_ty = old_ft->getReturnType();
-        auto* new_fn = llvm::Function::Create(info.new_ft, old_fn->getLinkage(), "", &mod_);
-        new_fn->takeName(old_fn);
-        new_fn->setVisibility(old_fn->getVisibility());
-        new_fn->setDSOLocal(old_fn->isDSOLocal());
-        new_fn->setCallingConv(old_fn->getCallingConv());
-        new_fn->setUnnamedAddr(old_fn->getUnnamedAddr());
-        if (old_fn->hasUWTable()) new_fn->setUWTableKind(old_fn->getUWTableKind());
-        if (old_fn->hasSection()) new_fn->setSection(old_fn->getSection());
-        if (old_fn->hasComdat()) new_fn->setComdat(old_fn->getComdat());
-        // Copy attributes cleanly (shifting param indices when sret is prepended).
-        const llvm::AttributeList old_attrs = old_fn->getAttributes();
-        new_fn->addFnAttrs(llvm::AttrBuilder(ctx_, old_attrs.getFnAttrs()));
-        if (!info.need_sret) {
-            new_fn->addRetAttrs(llvm::AttrBuilder(ctx_, old_attrs.getRetAttrs()));
-        } else {
-            const uint64_t ret_align = std::max<uint64_t>(1u, dl.getABITypeAlign(old_ret_ty).value());
-            apply_copy_slot_attrs(new_fn, 0u, old_ret_ty, dl.getTypeAllocSize(old_ret_ty), ret_align, true);
-        }
-        const unsigned shift = info.need_sret ? 1u : 0u;
-        for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
-            const unsigned ni = pi + shift;
-            if (info.param_indirect[pi]) {
-                llvm::Type* pty = old_ft->getParamType(pi);
-                const uint64_t p_align = std::max<uint64_t>(1u, dl.getABITypeAlign(pty).value());
-                apply_copy_slot_attrs(new_fn, ni, pty, dl.getTypeAllocSize(pty), p_align, false);
-            } else {
-                new_fn->addParamAttrs(ni, llvm::AttrBuilder(ctx_, old_attrs.getParamAttrs(pi)));
-            }
-        }
-        // Transfer metadata & DWARF subprogram.
-        llvm::SmallVector<std::pair<unsigned, llvm::MDNode*>, 4> mds;
-        old_fn->getAllMetadata(mds);
-        for (const auto& [kind, node] : mds) {
-            new_fn->setMetadata(kind, node);
-        }
-        if (auto* sp = old_fn->getSubprogram()) {
-            new_fn->setSubprogram(sp);
-            old_fn->setSubprogram(nullptr);
-        }
-        info.new_fn = new_fn;
-        if (!old_fn->isDeclaration()) {
-            new_fn->splice(new_fn->begin(), old_fn);
-            for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
-                const unsigned ni = pi + shift;
-                llvm::Argument* old_arg = old_fn->getArg(pi);
-                llvm::Argument* new_arg = new_fn->getArg(ni);
-                new_arg->setName(old_arg->getName());
-                if (!info.param_indirect[pi]) {
-                    old_arg->replaceAllUsesWith(new_arg);
-                    continue;
-                }
-                llvm::Type* pty = old_ft->getParamType(pi);
-                const uint64_t psz = dl.getTypeAllocSize(pty).getFixedValue();
-                const uint64_t palign = std::max<uint64_t>(1u, dl.getABITypeAlign(pty).value());
-                llvm::SmallVector<llvm::StoreInst*, 4> arg_stores;
-                for (llvm::User* u : old_arg->users()) {
-                    if (auto* st = llvm::dyn_cast<llvm::StoreInst>(u)) {
-                        if (st->getValueOperand() == old_arg && !st->isVolatile() && !st->isAtomic()) {
-                            arg_stores.push_back(st);
-                        }
-                    }
-                }
-                for (llvm::StoreInst* st : arg_stores) {
-                    llvm::IRBuilder<> sb(st);
-                    sb.SetCurrentDebugLocation(st->getDebugLoc());
-                    llvm::Value* dst = st->getPointerOperand();
-                    if (llvm::isa<llvm::AllocaInst>(strip_ptr_base(dst))) {
-                        sb.CreateMemCpy(dst, st->getAlign(), new_arg, llvm::Align(palign), psz);
-                    } else {
-                        sb.CreateMemMove(dst, st->getAlign(), new_arg, llvm::Align(palign), psz);
-                    }
-                    st->eraseFromParent();
-                }
-                if (!old_arg->use_empty()) {
-                    llvm::BasicBlock& entry = new_fn->getEntryBlock();
-                    llvm::IRBuilder<> eb(ctx_);
-                    auto it = entry.getFirstInsertionPt();
-                    if (it != entry.end()) eb.SetInsertPoint(&*it);
-                    else eb.SetInsertPoint(&entry);
-                    auto* ld = eb.CreateAlignedLoad(pty, new_arg, llvm::Align(palign),
-                                                    new_arg->getName() + ".val");
-                    old_arg->replaceAllUsesWith(ld);
-                }
-            }
-            if (info.need_sret) {
-                llvm::Argument* sret_arg = new_fn->getArg(0);
-                sret_arg->setName("__large.sret");
-                const uint64_t ret_align = std::max<uint64_t>(1u, dl.getABITypeAlign(old_ret_ty).value());
-                llvm::SmallVector<llvm::ReturnInst*, 8> rets;
-                for (llvm::BasicBlock& bb : *new_fn) {
-                    if (auto* ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
-                        rets.push_back(ri);
-                    }
-                }
-                for (llvm::ReturnInst* ri : rets) {
-                    llvm::IRBuilder<> rb(ri);
-                    rb.SetCurrentDebugLocation(ri->getDebugLoc());
-                    if (llvm::Value* rv = ri->getReturnValue()) {
-                        emit_copy_val_to_ptr(rb, rv, sret_arg, ret_align, dead_loads);
-                    }
-                    rb.CreateRetVoid();
-                    ri->eraseFromParent();
-                }
+        if (result) {
+            fn->getArg(0)->setName("__large.sret");
+            for (auto& bb : *fn) if (auto* ret = dyn_cast<ReturnInst>(bb.getTerminator())) {
+                IRBuilder<> b(ret);
+                b.CreateStore(ret->getReturnValue(), fn->getArg(0));
+                b.CreateRetVoid();
+                ret->eraseFromParent();
             }
         }
     }
-    // Phase 2: Rewrite all direct calls to rewritten functions AND indirect calls
-    // with >64B aggregate return or parameter types.
-    std::vector<llvm::CallInst*> calls_to_rewrite;
-    for (llvm::Function& f : mod_) {
-        for (llvm::BasicBlock& bb : f) {
-            for (llvm::Instruction& inst : bb) {
-                auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst);
-                if (!ci || ci->isInlineAsm()) continue;
-                if (auto* cf = ci->getCalledFunction()) {
-                    if (rewritten.count(cf)) calls_to_rewrite.push_back(ci);
-                } else if (ci->isIndirectCall() && !ci->hasFnAttr("keel.c_abi_indirect") &&
-                           needs_rewrite(ci->getFunctionType())) {
-                    calls_to_rewrite.push_back(ci);
-                }
-            }
-        }
+    // Opaque pointers allow replacing vtable entries and direct callees together.
+    for (auto [old, fn] : replacements) {
+        old->replaceAllUsesWith(fn);
+        old->eraseFromParent();
     }
-    for (auto* ci : calls_to_rewrite) {
-        auto* caller = ci->getFunction();
-        auto* old_ft = ci->getFunctionType();
-        auto* old_ret_ty = old_ft->getReturnType();
-        auto* direct = ci->getCalledFunction();
-        const auto info = direct ? rewritten.at(direct) : rewrite_signature(old_ft);
-        const bool need_sret = info.need_sret;
-        const auto& p_ind = info.param_indirect;
-        auto* callee_val = direct ? info.new_fn : ci->getCalledOperand();
-        llvm::IRBuilder<> cb(ci);
-        cb.SetCurrentDebugLocation(ci->getDebugLoc());
-        llvm::SmallVector<llvm::Value*, 8> new_args;
-        llvm::AllocaInst* sret_slot = nullptr;
-        uint64_t ret_align = 1u;
-        if (need_sret) {
-            ret_align = std::max<uint64_t>(1u, dl.getABITypeAlign(old_ret_ty).value());
-            sret_slot = create_fn_entry_alloca(caller, old_ret_ty, ret_align, "large.sret");
-            new_args.push_back(sret_slot);
+    IRBuilderBase::InsertPointGuard guard(builder_);
+    FnCtx scratch;
+    for (auto& fn : mod_) {
+        if (fn.isDeclaration()) continue;
+        scratch.entry_bb = &fn.front();
+        SmallVector<MemCpyInst*, 8> copies;
+        for (auto& bb : fn) for (auto& inst : make_early_inc_range(bb)) {
+            auto* ci = dyn_cast<CallInst>(&inst);
+            if (!ci || ci->isInlineAsm() || ci->hasFnAttr("keel.c_abi_indirect")) continue;
+            auto* ft = ci->getFunctionType();
+            auto* direct = ci->getCalledFunction();
+            if (direct && direct->getFunctionType() == ft) continue;
+            auto* abi = signature(ft);
+            if (!abi) continue;
+            builder_.SetInsertPoint(ci);
+            SmallVector<Value*, 8> args;
+            auto spill = [&](Type* t, const char* name) {
+                return create_entry_alloca(scratch, t, dl.getABITypeAlign(t).value(), name);
+            };
+            bool result = large(ci->getType());
+            if (result) args.push_back(spill(ci->getType(), "large.sret"));
+            for (Value* v : ci->args()) {
+                auto* t = v->getType();
+                if (large(t)) {
+                    auto* ptr = spill(t, "large.arg");
+                    builder_.CreateStore(v, ptr);
+                    v = ptr;
+                }
+                args.push_back(v);
+            }
+            auto* call = builder_.CreateCall(abi, ci->getCalledOperand(), args);
+            call->setCallingConv(ci->getCallingConv());
+            attributes(call, ft, ci->getAttributes());
+            if (!ci->use_empty())
+                ci->replaceAllUsesWith(result ? builder_.CreateLoad(ci->getType(), args[0]) : static_cast<Value*>(call));
+            ci->eraseFromParent();
         }
-        for (unsigned pi = 0; pi < ci->arg_size(); ++pi) {
-            if (pi < p_ind.size() && p_ind[pi]) {
-                llvm::Value* av = ci->getArgOperand(pi);
-                llvm::Type* pty = old_ft->getParamType(pi);
-                const uint64_t palign = std::max<uint64_t>(1u, dl.getABITypeAlign(pty).value());
-                auto* arg_slot = create_fn_entry_alloca(caller, pty, palign, "large.arg");
-                emit_copy_val_to_ptr(cb, av, arg_slot, palign, dead_loads);
-                new_args.push_back(arg_slot);
-            } else {
-                new_args.push_back(ci->getArgOperand(pi));
+        for (auto& bb : fn) for (auto& inst : make_early_inc_range(bb)) {
+            auto* st = dyn_cast<StoreInst>(&inst);
+            if (!st || !st->isSimple() || !large(st->getValueOperand()->getType())) continue;
+            builder_.SetInsertPoint(st);
+            emit_store_val(scratch, st->getValueOperand(), st->getPointerOperand(), st->getAlign().value());
+            st->eraseFromParent();
+        }
+        for (auto& bb : fn) for (auto& inst : make_early_inc_range(bb)) {
+            if (auto* ld = dyn_cast<LoadInst>(&inst); ld && ld->use_empty() && ld->isSimple() && large(ld->getType()))
+                ld->eraseFromParent();
+            else if (auto* copy = dyn_cast<MemCpyInst>(&inst)) {
+                auto* src = dyn_cast<AllocaInst>(copy->getRawSource());
+                if (src && large(src->getAllocatedType())) copies.push_back(copy);
             }
         }
-        auto* new_call = cb.CreateCall(info.new_ft, callee_val, new_args);
-        new_call->setCallingConv(ci->getCallingConv());
-        const llvm::AttributeList old_call_attrs = ci->getAttributes();
-        for (const llvm::Attribute& attr : old_call_attrs.getFnAttrs()) {
-            new_call->addFnAttr(attr);
-        }
-        const unsigned shift = need_sret ? 1u : 0u;
-        if (need_sret)
-            apply_copy_slot_attrs(new_call, 0u, old_ret_ty, dl.getTypeAllocSize(old_ret_ty), ret_align, true);
-        for (unsigned pi = 0; pi < ci->arg_size(); ++pi) {
-            const unsigned ni = pi + shift;
-            if (pi < p_ind.size() && p_ind[pi]) {
-                llvm::Type* pty = old_ft->getParamType(pi);
-                const uint64_t palign = std::max<uint64_t>(1u, dl.getABITypeAlign(pty).value());
-                apply_copy_slot_attrs(new_call, ni, pty, dl.getTypeAllocSize(pty), palign, false);
-            } else {
-                for (const llvm::Attribute& attr : old_call_attrs.getParamAttrs(pi)) {
-                    new_call->addParamAttr(ni, attr);
-                }
-            }
-        }
-        if (need_sret) {
-            if (!ci->use_empty()) {
-                auto* ld = cb.CreateAlignedLoad(old_ret_ty, sret_slot, llvm::Align(ret_align));
-                ci->replaceAllUsesWith(ld);
-            }
-        } else if (!ci->getType()->isVoidTy()) {
-            ci->replaceAllUsesWith(new_call);
-        }
-        ci->eraseFromParent();
-    }
-    for (llvm::Instruction* dl_inst : dead_loads) {
-        if (dl_inst->getParent() && dl_inst->use_empty()) {
-            dl_inst->eraseFromParent();
-        }
-    }
-    dead_loads.clear();
-    // Phase 3: Replace non-call uses of old_fn (vtables, closures, fn_addr) and erase old_fn.
-    for (llvm::Function* old_fn : old_fns_ordered) {
-        llvm::Function* new_fn = rewritten[old_fn].new_fn;
-        old_fn->replaceAllUsesWith(new_fn);
-        old_fn->eraseFromParent();
-    }
-
-    // Phase 4: Iterative large-aggregate load/extract/store/insert -> GEP + memcpy/memset cleanup.
-    for (llvm::Function& f : mod_) {
-        if (f.isDeclaration()) continue;
-        for (int round = 0; round < 4; ++round) {
-            bool changed = false;
-
-            // 4a. Rewrite extractvalue(load %Big, ptr %p) -> GEP + load
-            llvm::SmallVector<llvm::ExtractValueInst*, 16> evs;
-            for (llvm::BasicBlock& bb : f) {
-                for (llvm::Instruction& inst : bb) {
-                    if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&inst)) {
-                        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(ev->getAggregateOperand())) {
-                            if (is_large_agg_type(ld->getType()) &&
-                                is_safe_load_to_point(ld, &bb, ev->getIterator())) {
-                                evs.push_back(ev);
-                            }
-                        }
-                    }
-                }
-            }
-            for (llvm::ExtractValueInst* ev : evs) {
-                auto* ld = llvm::cast<llvm::LoadInst>(ev->getAggregateOperand());
-                llvm::IRBuilder<> eb(ev);
-                eb.SetCurrentDebugLocation(ev->getDebugLoc());
-                llvm::SmallVector<llvm::Value*, 4> idx;
-                idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
-                for (unsigned k : ev->indices()) {
-                    idx.push_back(llvm::ConstantInt::get(i32_ty, k));
-                }
-                auto* gep = eb.CreateInBoundsGEP(ld->getType(), ld->getPointerOperand(), idx);
-                const llvm::Align field_align = compute_aggregate_field_align(
-                    dl, ld->getType(), ev->getType(), idx, ld->getAlign());
-                auto* sub_ld = eb.CreateAlignedLoad(ev->getType(), gep, field_align);
-                ev->replaceAllUsesWith(sub_ld);
-                ev->eraseFromParent();
-                changed = true;
-            }
-
-            // 4b. Rewrite large-aggregate stores (null -> memset, load -> memcpy/memmove,
-            //     insertvalue chain -> base + GEP stores).
-            llvm::SmallVector<llvm::StoreInst*, 16> stores;
-            for (llvm::BasicBlock& bb : f) {
-                for (llvm::Instruction& inst : bb) {
-                    if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-                        if (!st->isVolatile() && !st->isAtomic() &&
-                            is_large_agg_type(st->getValueOperand()->getType())) {
-                            stores.push_back(st);
-                        }
-                    }
-                }
-            }
-            for (llvm::StoreInst* st : stores) {
-                llvm::Value* v = st->getValueOperand();
-                llvm::Value* dst = st->getPointerOperand();
-                llvm::Type* vty = v->getType();
-                const uint64_t sz = dl.getTypeAllocSize(vty).getFixedValue();
-                llvm::IRBuilder<> sb(st);
-                sb.SetCurrentDebugLocation(st->getDebugLoc());
-
-                if (auto* c = llvm::dyn_cast<llvm::Constant>(v); c && c->isNullValue()) {
-                    sb.CreateMemSet(dst, sb.getInt8(0), sz, st->getAlign());
-                    st->eraseFromParent();
-                    changed = true;
-                    continue;
-                }
-                if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(v)) {
-                    if (is_safe_load_to_point(ld, st->getParent(), st->getIterator())) {
-                        llvm::Value* src = ld->getPointerOperand();
-                        if (src != dst) {
-                            if (are_provably_disjoint_ptrs(dst, src)) {
-                                sb.CreateMemCpy(dst, st->getAlign(), src, ld->getAlign(), sz);
-                            } else {
-                                sb.CreateMemMove(dst, st->getAlign(), src, ld->getAlign(), sz);
-                            }
-                        }
-                        st->eraseFromParent();
-                        changed = true;
-                        continue;
-                    }
-                }
-                if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(v)) {
-                    llvm::SmallVector<llvm::InsertValueInst*, 8> chain;
-                    llvm::Value* base = iv;
-                    while (auto* cur = llvm::dyn_cast<llvm::InsertValueInst>(base)) {
-                        chain.push_back(cur);
-                        base = cur->getAggregateOperand();
-                    }
-                    bool base_ok = false;
-                    if (auto* bc = llvm::dyn_cast<llvm::Constant>(base); bc && bc->isNullValue()) {
-                        base_ok = true;
-                    } else if (auto* bld = llvm::dyn_cast<llvm::LoadInst>(base);
-                               bld && is_safe_load_to_point(bld, st->getParent(), st->getIterator())) {
-                        base_ok = true;
-                    }
-                    if (base_ok && llvm::isa<llvm::AllocaInst>(strip_ptr_base(dst))) {
-                        llvm::SmallVector<llvm::Instruction*, 4> tmp_dead;
-                        emit_copy_val_to_ptr(sb, base, dst, st->getAlign().value(), tmp_dead);
-                        for (auto rit = chain.rbegin(); rit != chain.rend(); ++rit) {
-                            llvm::InsertValueInst* cur = *rit;
-                            llvm::Value* elem = cur->getInsertedValueOperand();
-                            llvm::SmallVector<llvm::Value*, 4> idx;
-                            idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
-                            for (unsigned k : cur->indices()) {
-                                idx.push_back(llvm::ConstantInt::get(i32_ty, k));
-                            }
-                            auto* gep = sb.CreateInBoundsGEP(vty, dst, idx);
-                            const llvm::Align field_align = compute_aggregate_field_align(
-                                dl, vty, elem->getType(), idx, st->getAlign());
-                            emit_copy_val_to_ptr(sb, elem, gep, field_align.value(), tmp_dead);
-                        }
-                        st->eraseFromParent();
-                        changed = true;
-                        continue;
-                    }
-                }
-            }
-
-            // 4c. Erase dead large-aggregate loads and insertvalues.
-            llvm::SmallVector<llvm::Instruction*, 16> dead;
-            for (llvm::BasicBlock& bb : f) {
-                for (auto it = bb.rbegin(); it != bb.rend(); ++it) {
-                    llvm::Instruction& inst = *it;
-                    if (!inst.use_empty()) continue;
-                    if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-                        if (!ld->isVolatile() && !ld->isAtomic() && is_large_agg_type(ld->getType())) {
-                            dead.push_back(ld);
-                        }
-                    } else if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(&inst)) {
-                        if (is_large_agg_type(iv->getType())) {
-                            dead.push_back(iv);
-                        }
-                    }
-                }
-            }
-            for (llvm::Instruction* d : dead) {
-                if (d->use_empty()) {
-                    d->eraseFromParent();
-                    changed = true;
-                }
-            }
-
-            if (!changed) break;
-        }
+        for (auto* copy : llvm::reverse(copies)) forward_destination(*copy, dl);
     }
     return true;
 }
