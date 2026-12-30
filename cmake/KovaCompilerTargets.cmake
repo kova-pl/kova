@@ -2,25 +2,56 @@
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
 set(_kova_obs_copy)
+set(_kova_query_root "${CMAKE_CURRENT_SOURCE_DIR}")
+set(_kova_public_env)
+set(_kova_query_outputs)
+set(_kova_query_stage)
+set(_kova_query_deps compiler/query_fingerprints.kova)
+set(_kova_public_deps)
+if(KOVA_GENERATED_QUERY_FINGERPRINTS)
+    # Stage-1 still uses the checked-in module to break the dependency cycle.
+    # Only the public compiler needs the constants for the packaged indexes.
+    set(_kova_query_root "${CMAKE_CURRENT_BINARY_DIR}/query-sources")
+    set(_kova_query_outputs "${_kova_query_root}/compiler/query_fingerprints.kova")
+    set(_kova_query_stage COMMAND "${CMAKE_COMMAND}" "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageQuerySources.cmake")
+    set(_kova_query_deps cmake/StageQuerySources.cmake CMakeLists.txt
+        ${_keel_bootstrap_source_deps} ${_kova_rt_sources})
+    set(_kova_public_env "KOVA_SOURCE_ROOT=${_kova_query_root}" "KEEL_SOURCE_ROOT=${_kova_query_root}"
+        "KOVA_STD_DIR=${_kova_query_root}/std" "KEEL_STD_DIR=${_kova_query_root}/std")
+endif()
+if(NOT _keel_compiler_only)
+    set(_kova_public_deps kova_rt kova_rt_compact kova_crypto_rt kova_rt_core)
+endif()
 if(KOVA_COMPILER_OBS_LITE AND NOT _keel_compiler_only)
     # Stage 1 can be relinked from a cached object. Generate symbols at the
     # final self-link so the build ID and RVAs describe the public binary.
     set(_kova_obs_sym "${_keel_public_exe}.kova_sym")
-    add_custom_command(OUTPUT "${_keel_public_exe}" "${_kova_obs_sym}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
-        COMMAND ${_keel_stage1_bootstrap_env}
-                "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KOVA_NO_CACHE=1"
-                "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link --obs=lite
-                "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
-                "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
-                kova_rt kova_rt_compact kova_crypto_rt kova_rt_core
-        JOB_POOL keel_stage1_compile
-        VERBATIM
-        COMMENT "Building self-hosted kova with OBS lite")
+    set(_kova_obs_flag --obs=lite)
     set(_kova_obs_copy COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${_kova_obs_sym}" "${_keel_public_alias}.kova_sym")
+endif()
+if(_kova_obs_sym OR KOVA_GENERATED_QUERY_FINGERPRINTS)
+    set(_kova_self_link OUTPUT "${_keel_public_exe}" ${_kova_obs_sym}
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
+        COMMAND ${_keel_stage1_bootstrap_env} ${_kova_public_env}
+                "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}" "KOVA_NO_CACHE=1"
+                "${_keel_stage1_exe}" build "${_keel_stage1_entry}" --self-link ${_kova_obs_flag}
+                "$<IF:$<CONFIG:Debug>,--opt=0,--release>" -o "${_keel_public_exe}"
+        WORKING_DIRECTORY "${_kova_query_root}"
+        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
+                "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
+                ${_kova_public_deps} ${_kova_query_outputs}
+        VERBATIM)
+    if(_kova_obs_sym)
+        add_custom_command(${_kova_self_link}
+            JOB_POOL keel_stage1_compile
+            COMMENT "Building self-hosted kova with OBS lite")
+    else()
+        add_custom_command(${_kova_self_link}
+            JOB_POOL keel_stage1_compile
+            COMMENT "Building self-hosted kova with generated query fingerprints")
+    endif()
 elseif(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
     add_custom_command(OUTPUT "${_keel_public_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
@@ -57,7 +88,11 @@ if(KEEL_PREBUILT_STAGE1_COMPILER)
     add_dependencies(keel_stage1_backend kova_rt kova_rt_compact kova_crypto_rt kova_rt_obs_stub kova_rt_wasm)
     add_dependencies(kova keel_stage1_backend)
 endif()
-install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+if(KOVA_GENERATED_QUERY_FINGERPRINTS)
+    install(PROGRAMS "${_keel_public_exe}" DESTINATION bin)
+else()
+    install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+endif()
 if(_keel_compiler_only_bridge_install)
     install(FILES "${_keel_compiler_only_bridge_install}" DESTINATION bin)
 elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET kova_llvm_bridge)
@@ -75,17 +110,18 @@ set(_kova_query_inputs ${_keel_std_sources} ${_keel_extension_sources})
 list(JOIN _kova_query_inputs "\n" _kova_query_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     CONTENT "@_kova_query_sources@\n" @ONLY)
-add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}"
+add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" ${_kova_query_outputs}
+    ${_kova_query_stage}
     COMMAND "${_keel_stage1_exe}" query --reindex
-        --root "${CMAKE_CURRENT_SOURCE_DIR}"
+        --root "${_kova_query_root}"
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
         --update-fingerprints
     DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_compiler_only_bridge_files} ${_kova_query_inputs}
-        contracts/std_core_manifest.json compiler/kova_s1.kova compiler/query_fingerprints.kova
+        contracts/std_core_manifest.json compiler/kova_s1.kova ${_kova_query_deps}
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     VERBATIM
     COMMENT "Generating the offline std query index and doc-tests")
-add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}")
+add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" ${_kova_query_outputs})
 add_dependencies(kova std-query-index)
 install(FILES "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" DESTINATION index)
 
