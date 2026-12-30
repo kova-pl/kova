@@ -12,8 +12,8 @@ ENV = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"
 CORPUS = Path(__file__).parent / "corpus"
 EXPECTED = {
     1: "wake parked=1,0 drops=1 active=0\ncancel parked=1,0 drops=1 active=0",
-    2: ("late after_refund=0 transferred=1 completed=1 active=0\n"
-        "early after_refund=0 transferred=1 completed=1 active=0"),
+    2: ("post parent_cancel=1 drop_leases=2 remaining=1 admitted=1 completed=1 active=0\n"
+        "pre parent_cancel=1 drop_leases=2 remaining=1 admitted=0 completed=0 active=0"),
     3: "target=1 outstanding=2 notices=2 settled=1 old=0 current=0",
     4: "saturated=3 rejected=1 drops=1,2 active=0",
     5: "logical=17 progress=1,2 ineligible=2 transfers=1",

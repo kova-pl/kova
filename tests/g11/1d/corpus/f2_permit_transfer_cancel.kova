@@ -1,47 +1,81 @@
 package main
 import std.fmt.{fmt_i64}
-import std.task.{TaskMgr, TaskScope, LimitMgr, TaskManager, SpawnErr}
+import std.task.{TaskMgr, TaskScope, LimitMgr, TaskManager, is_canceled}
 import std.sync.{Channel}
 import std.time.{Deadline}
+import std.bytes.bytesize.{ByteSize}
+import std.sync.byte_channel.{ByteBoundedChannel}
 
-fn refund(lim: LimitMgr) -> Result[void, SpawnErr] {
-    let permit = lim.try_spawn_permit[i64]()?
-    assert_eq(lim.active_count(), 1)
-    return Err(SpawnErr.Other)
+// The owner stays at a stable address until both managers have joined.
+fn leases(address: usize) -> i64 {
+    return unsafe { (*ptr.from_addr[*const LimitMgr](address)).active_count() }
+}
+
+@unique
+struct Capture { events: ByteBoundedChannel[i64], address: usize }
+impl Drop for Capture {
+    fn drop(move self) {
+        assert(self.events.try_send(ByteSize.b(1), leases(self.address)).is_ok())
+    }
 }
 
 fn replay(early: bool) {
-    let mgr = TaskMgr.local(1)
+    let host = TaskMgr.local(1)
+    defer host.destroy()
+    let mgr = TaskMgr.local(2)
     defer mgr.destroy()
-    let children = TaskScope.new(mgr, Deadline.none())
-    let stop = children.handle()
-    let lim = LimitMgr.from_scope(move children, 1)
-    assert(refund(lim).is_err())
-    assert_eq(lim.active_count(), 0)
-    let refunded = mgr.active()
-    assert_eq(refunded, 0)
+    let mut lim = LimitMgr.from_scope(move TaskScope.new(mgr, Deadline.none()), 2)
+    let address = unsafe { builtin.addr(builtin.stack_addr(lim)) }
+    let events = ByteBoundedChannel[i64].create(3)
+    defer events.destroy()
     let gate = Channel[i64].new(1)
     defer gate.destroy()
-    let p = lim.try_spawn_permit[i64]() catch { assert(false); return }
-    if early { stop.cancel() }
-    p.spawn_with_permit(move || {
-        let _ = gate.recv()
-    })
-    if !early {
-        let _ = mgr.pump(1)
+    let parents = TaskScope.new(host, Deadline.none())
+    let stop = parents.handle()
+    {
+        let sentinel = lim.try_spawn_permit[i64]() catch { assert(false); return }
+        assert(parents.spawn(move || {
+            let p = unsafe { (*ptr.from_addr[*const LimitMgr](address)).try_spawn_permit[i64]() }
+                catch { assert(false); return }
+            let capture = Capture { events: events, address: address }
+            assert_eq(leases(address), 2)
+            if early { stop.cancel() }
+            assert_eq(is_canceled(), early)
+            p.spawn_with_permit(move || {
+                defer capture.drop()
+                assert(!early)
+                assert_eq(gate.recv() catch { -1 }, 1)
+                assert_eq(leases(address), 2)
+            })
+            if !early { stop.cancel() }
+            assert(is_canceled())
+            assert_eq(leases(address), if early { 1 } else { 2 })
+        }).is_ok())
+        assert(host.join(Deadline.none()))
+        assert_eq(host.completed(), 1)
+        if !early {
+            assert_eq(lim.active_count(), 2)
+            assert(events.try_recv().is_err())
+            assert(gate.send(1).is_ok())
+        }
+        for i in 0..1000000 {
+            let _ = mgr.pump(1)
+            if lim.active_count() == 1 { break }
+        }
         assert_eq(lim.active_count(), 1)
-        stop.cancel()
+        assert_eq(events.try_recv() catch { -1 }, 2)
+        assert(events.try_recv().is_err())
     }
     assert(mgr.join(Deadline.none()))
     assert_eq(lim.active_count(), 0)
-    assert_eq(mgr.completed(), 1)
-    assert_eq(lim.admitted_count(), 1)
-    let order = if early { "early" } else { "late" }
-    println(order + " after_refund=" + fmt_i64(refunded) + " transferred=" + fmt_i64(lim.admitted_count())
+    assert_eq(mgr.completed(), if early { 0 } else { 1 })
+    assert_eq(lim.admitted_count(), mgr.completed())
+    let order = if early { "pre" } else { "post" }
+    println(order + " parent_cancel=1 drop_leases=2 remaining=1 admitted=" + fmt_i64(lim.admitted_count())
         + " completed=" + fmt_i64(mgr.completed()) + " active=" + fmt_i64(lim.active_count()))
 }
 
 fn main() {
-    replay(false)
     replay(true)
+    replay(false)
 }
