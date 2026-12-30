@@ -24,12 +24,13 @@ with `KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std` and compiler
 checkout revision `7e2a76e9eb731e2e2ac7f26b011a980047ff010e`. The native
 `mvcc_compaction.kova` probe compiles and exercises real file append, fsync,
 rewrite and unlink operations, two pinned readers with `MemLedger` charges
-and `AdmissionMgr` permits, and a background compaction task. It is a
-single-cycle correctness probe, not a configurable capacity workload.
+and `AdmissionMgr` permits, and a background compaction task. It now supports configurable reader count,
+ledger budget, compaction budget, cycle count and telemetry tier, and emits
+per-cycle debt measurements.
 
-Remaining work: implement a configurable native workload and per-cycle debt
-sampler, collect complete HTTP reclaim-cycle boundaries, run the native
-three-tier sweep, and produce sustainable-capacity evidence.
+Remaining work: retain a shared native engine across arrivals, add a proper
+duration-controlled arrival driver, collect complete HTTP reclaim-cycle
+boundaries, and establish sustainable-capacity evidence.
 
 ## Preliminary native HTTP sweep (not a G0C baseline)
 
@@ -62,4 +63,32 @@ KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std \
 python3 -B benchmarks/vt_scale/capacity/http_sweep.py \
   --compiler /private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova \
   --output-dir /tmp/g0c-http-sweep --duration 2 --rate 100
+```
+
+## Preliminary process-isolated file sweep
+
+The native workload at commit `1adfa740f` was measured in nine cases: three
+reader/memory/compaction configurations `(2, 32768, 2)`, `(3, 65536, 3)`,
+`(4, 131072, 4)` across the three telemetry tiers. Each case scheduled ten
+operations at 5/s over a 2-second window, with a 1-second deadline and
+100-ms generator-lag limit. Each operation starts a fresh Kova process and
+runs three independently created file reclaim cycles; process startup is part
+of measured latency and CPU. All 90 operations completed on time and all 270
+cycles reported zero end debt. The individual cycle records are in
+`mvcc-measurements.json`.
+
+Default-versus-off child CPU deltas were **+2.80%, +4.56%, and +1.35%** for
+the three configurations, respectively. These single short samples include
+process startup, and do not establish the telemetry guardrail. Since each
+operation has an independent ledger and temporary directory, its cycle
+boundaries cannot establish stability of one shared engine under continuous
+load. The validated `mvcc-*.json` reports therefore have null selections.
+
+Reproduce:
+
+```sh
+KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std \
+python3 -B benchmarks/vt_scale/capacity/mvcc_sweep.py \
+  --compiler /private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova \
+  --output-dir /tmp/g0c-mvcc-sweep --duration 2 --rate 5
 ```

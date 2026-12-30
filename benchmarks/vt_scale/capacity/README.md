@@ -19,7 +19,7 @@ zero-dependency validator and checks selection and evidence before writing. Its 
 cases; it does not collect or authenticate them.
 
 This is not yet a complete G0C benchmark: the HTTP sweep has snapshots but no
-complete reclaim-cycle sampler, and the native file and snapshot probe is not
-yet a configurable capacity workload. In particular, there is no evidence for a sustainable
+complete reclaim-cycle sampler, and the native file and snapshot sweep uses a fresh process and ledger per
+arrival rather than a shared engine. In particular, there is no evidence for a sustainable
 capacity or the telemetry guardrail. See `reports/g11/0c/` for the observed
 workload and compiler blockers.
