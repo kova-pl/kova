@@ -8855,6 +8855,7 @@ fn invalidate_call_argument(hir: TypedHir, mut bs: BorrowState, call: HirExpr,
     if writes {
         let root = extract_assign_root_local(hir, eid)
         if root != HIR_NONE && bs.slot(root) >= 0 {
+            let _ = record_place_access(hir, bs, eid, bs.cfg_events.len(), true)
             let (_, field) = immediate_owner_field(hir, eid)
             let _b = bs.emit_cfg_event(HirLifetimeEvent {
                 projection: match_place_projection(hir, eid),
@@ -9085,6 +9086,34 @@ fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
         return bs
     }
 
+    // Associate the maximal projection with the base's next CFG event.
+    // Index operands are separate expressions and keep their own accesses.
+    let is_base = bs.projection_base == expr_id
+    bs.projection_base = HIR_NONE
+    let deref = e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR
+    let projected = e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX || e.kind == HIR_EXPR_FIELD_OP || deref
+    if hir.closures.len() > 0 && (projected || e.kind == HIR_EXPR_LOCAL) {
+        let destructive = (consume_value || (e.flags & HIR_EFLAG_MOVE) != 0) &&
+            (borrow_is_move_or_unknown_copy(hir, bs, e.type_id) || is_once_fn_expr(hir, expr_id))
+        let writes = destructive || (e.flags & HIR_EFLAG_MUT_ARG) != 0 ||
+            (e.kind == HIR_EXPR_FIELD_OP && (e.data3 == HIR_FOP_SET || e.data3 == HIR_FOP_WRITE || e.data3 == HIR_FOP_BORROW_MUT)) ||
+            (e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 && hir.pool.type_row(e.type_id).kind == HIR_TY_SLICE_MUT)
+        if is_base || record_place_access(hir, bs, expr_id, bs.cfg_events.len(), writes) {
+            if projected { bs.projection_base = if deref || e.kind == HIR_EXPR_FIELD_OP { e.data1 } else { e.data0 } }
+        }
+    }
+
+    if bs.assignments.len() > 0 && e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_MUT_ARG) != 0 {
+        check_assignment_access(hir, bs, expr_id, false)
+    }
+    if bs.assignments.len() > 0 && (e.kind == HIR_EXPR_LOCAL || e.kind == HIR_EXPR_GLOBAL ||
+       e.kind == HIR_EXPR_FIELD || (e.kind == HIR_EXPR_UNARY && hir_i64(e.data0) == TOK_STAR)) {
+        if (e.flags & HIR_EFLAG_MUT_ARG) != 0 {
+            check_assignment_access(hir, bs, expr_id, false)
+        } else if (consume_value || (e.flags & HIR_EFLAG_MOVE) != 0) && borrow_is_move_or_unknown_copy(hir, bs, e.type_id) {
+            check_assignment_access(hir, bs, expr_id, true)
+        }
+    }
     if e.kind == HIR_EXPR_LOCAL {
         let lid = e.data0
         let force_move = (e.flags & HIR_EFLAG_MOVE) != 0
