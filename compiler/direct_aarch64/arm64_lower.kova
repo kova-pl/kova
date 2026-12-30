@@ -35,6 +35,7 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.alloc.{Layout, SystemAllocator}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice}
 
@@ -48,12 +49,328 @@ fn debug_enabled() -> bool {
     let argv = current_args()
     defer argv.drop()
     for i in 1..argv.len() {
-        let arg = argv[i]
-        if arg == "--" { break }
-        if arg == "--release-symbols" && i + 1 < argv.len() && argv[i + 1] == "none" { return false }
-        if arg == "--no-debug-info" || arg == "--release-symbols=none" { return false }
+        if argv[i] == "--" { break }
+        if argv[i] == "--release-symbols" && i + 1 < argv.len() && argv[i + 1] == "none" { return false }
+        if argv[i] == "--no-debug-info" || argv[i] == "--release-symbols=none" { return false }
     }
     return true
+}
+
+pub fn debug_lines_enabled() -> bool {
+    return debug_enabled()
+}
+
+// ---------------------------------------------------------------------------
+// Shared Immutable Cross-Shard Debug Line Table (SystemAllocator-backed)
+// ---------------------------------------------------------------------------
+// Built once per module before parallel CGU shard fan-out and borrowed read-only
+// across all worker threads. Destroyed strictly after all workers have joined.
+pub const SHARED_DEBUG_LINE_TABLE_VERSION: u32 = 1
+
+@repr(.c)
+pub struct SharedDebugLineEntry {
+    pub path_offset: u64,
+    pub path_len: u64,
+    pub lines_offset: u64,
+    pub line_count: u64,
+    pub path_hash: u64,
+}
+
+@repr(.c)
+pub struct SharedDebugLineTable {
+    pub version: u32,
+    pub entry_count: u32,
+    pub path_bytes_len: u64,
+    pub lines_len: u64,
+    pub entries: *const SharedDebugLineEntry,
+    pub path_bytes: *const u8,
+    pub lines: *const i64,
+}
+
+pub struct SharedDebugLineTableOwner {
+    header_addr: i64,
+    entries_addr: i64,
+    entries_size: i64,
+    path_bytes_addr: i64,
+    path_bytes_size: i64,
+    lines_addr: i64,
+    lines_size: i64,
+    entry_count: i64,
+}
+
+impl SharedDebugLineTableOwner {
+    pub fn ptr_addr(self) -> i64 { return self.header_addr }
+
+    pub fn len(self) -> i64 { return self.entry_count }
+
+    pub fn destroy(self) {
+        let mut allocator = SystemAllocator.create()
+        if self.header_addr != 0 {
+            allocator.free(self.header_addr, Layout {
+                size: builtin.size_of[SharedDebugLineTable](),
+                align: builtin.align_of[SharedDebugLineTable](),
+            })
+        }
+        if self.entries_addr != 0 {
+            allocator.free(self.entries_addr, Layout {
+                size: self.entries_size,
+                align: builtin.align_of[SharedDebugLineEntry](),
+            })
+        }
+        if self.path_bytes_addr != 0 {
+            allocator.free(self.path_bytes_addr, Layout {
+                size: self.path_bytes_size,
+                align: 1,
+            })
+        }
+        if self.lines_addr != 0 {
+            allocator.free(self.lines_addr, Layout {
+                size: self.lines_size,
+                align: 8,
+            })
+        }
+    }
+
+    pub fn drop(self) { self.destroy() }
+}
+
+fn debug_path_hash(path: String) -> u64 {
+    let mut h: u64 = 14695981039346656037
+    let n = byte_len(path)
+    for i in 0..n {
+        h = (h ^ builtin.lossy_to[u64](byte_at(path, i))).wrapping_mul(1099511628211)
+    }
+    return h
+}
+
+fn shared_bytes_eq_str(base_addr: i64, offset: i64, len: i64, s: String) -> bool {
+    if len != byte_len(s) { return false }
+    for i in 0..len {
+        let b = unsafe { ptr_load[u8](base_addr, offset + i) }
+        if builtin.to[i64](b) != byte_at(s, i) { return false }
+    }
+    return true
+}
+
+fn shared_table_find(tbl_addr: i64, path: String) -> Option[(i64, i64)] {
+    if tbl_addr == 0 { return None }
+    let header = unsafe { ptr_load[SharedDebugLineTable](tbl_addr, 0) }
+    if header.version != SHARED_DEBUG_LINE_TABLE_VERSION || header.entry_count == 0 {
+        return None
+    }
+    let entries_addr = builtin.lossy_to[i64](builtin.addr(header.entries))
+    if entries_addr == 0 { return None }
+    let path_bytes_addr = builtin.lossy_to[i64](builtin.addr(header.path_bytes))
+    let lines_base = builtin.lossy_to[i64](builtin.addr(header.lines))
+    let count = a64_u32_i64(header.entry_count)
+    let plen_i64 = byte_len(path)
+    let plen_u64 = builtin.lossy_to[u64](plen_i64)
+    let phash = debug_path_hash(path)
+    for i in 0..count {
+        let entry = unsafe { ptr_load[SharedDebugLineEntry](entries_addr, i) }
+        if entry.path_hash != phash || entry.path_len != plen_u64 { continue }
+        let po = builtin.bitcast[i64](entry.path_offset)
+        let pblen = builtin.bitcast[i64](header.path_bytes_len)
+        if po < 0 || plen_i64 < 0 || po > pblen - plen_i64 { continue }
+        if plen_i64 > 0 && path_bytes_addr == 0 { continue }
+        if !shared_bytes_eq_str(path_bytes_addr, po, plen_i64, path) { continue }
+        let lcnt = builtin.bitcast[i64](entry.line_count)
+        let lo = builtin.bitcast[i64](entry.lines_offset)
+        let total_lines = builtin.bitcast[i64](header.lines_len)
+        if lcnt <= 0 || lines_base == 0 || lo < 0 || lo > total_lines - lcnt {
+            return None
+        }
+        return Some((lines_base + lo * 8, lcnt))
+    }
+    return None
+}
+
+pub fn build_shared_debug_line_table_from_paths(paths: DomainVec[String]) -> Result[SharedDebugLineTableOwner, String] {
+    let entries_vec = DomainVec[SharedDebugLineEntry].new()
+    defer entries_vec.drop()
+    let path_bytes_vec = DomainVec[u8].new()
+    defer path_bytes_vec.drop()
+    let lines_vec = DomainVec[i64].new()
+    defer lines_vec.drop()
+
+    for i in 0..paths.len() {
+        let path = paths.index_get(i)
+        let phash = debug_path_hash(path)
+        let plen = byte_len(path)
+        let plen_u64 = builtin.lossy_to[u64](plen)
+        let mut dup = false
+        for j in 0..entries_vec.len() {
+            let prev = entries_vec.index_get(j)
+            if prev.path_hash != phash || prev.path_len != plen_u64 { continue }
+            let po = builtin.bitcast[i64](prev.path_offset)
+            let mut same = true
+            for k in 0..plen {
+                if builtin.to[i64](path_bytes_vec.index_get(po + k)) != byte_at(path, k) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                dup = true
+                break
+            }
+        }
+        if dup { continue }
+
+        let path_off = path_bytes_vec.len()
+        for k in 0..plen {
+            path_bytes_vec.push(builtin.lossy_to[u8](byte_at(path, k)))
+        }
+        let lines_off = lines_vec.len()
+        let src = unsafe { keel_read_file(path) }
+        let mut line_cnt: i64 = 0
+        if src != "" {
+            let stream = lex_syntax_source(src, path, 0)
+            line_cnt = stream.len()
+            for ti in 0..line_cnt {
+                lines_vec.push(stream.lines.index_get(ti))
+            }
+            stream.destroy()
+        }
+        entries_vec.push(SharedDebugLineEntry {
+            path_offset: builtin.lossy_to[u64](path_off),
+            path_len: plen_u64,
+            lines_offset: builtin.lossy_to[u64](lines_off),
+            line_count: builtin.lossy_to[u64](line_cnt),
+            path_hash: phash,
+        })
+    }
+
+    let mut owner = SharedDebugLineTableOwner {
+        header_addr: 0,
+        entries_addr: 0,
+        entries_size: 0,
+        path_bytes_addr: 0,
+        path_bytes_size: 0,
+        lines_addr: 0,
+        lines_size: 0,
+        entry_count: entries_vec.len(),
+    }
+    let mut allocator = SystemAllocator.create()
+
+    let ne = entries_vec.len()
+    if ne > 0 {
+        let esize = ne * builtin.size_of[SharedDebugLineEntry]()
+        let eaddr = allocator.alloc(Layout {
+            size: esize,
+            align: builtin.align_of[SharedDebugLineEntry](),
+        }) catch {
+            return Err("cannot allocate SharedDebugLineTable entries")
+        }
+        owner.entries_addr = eaddr
+        owner.entries_size = esize
+        for i in 0..ne {
+            unsafe { ptr_store[SharedDebugLineEntry](eaddr, i, entries_vec.index_get(i)) }
+        }
+    }
+
+    let np = path_bytes_vec.len()
+    if np > 0 {
+        let paddr = allocator.alloc(Layout { size: np, align: 1 }) catch {
+            owner.drop()
+            return Err("cannot allocate SharedDebugLineTable path bytes")
+        }
+        owner.path_bytes_addr = paddr
+        owner.path_bytes_size = np
+        for i in 0..np {
+            unsafe { ptr_store[u8](paddr, i, path_bytes_vec.index_get(i)) }
+        }
+    }
+
+    let nl = lines_vec.len()
+    if nl > 0 {
+        let lsize = nl * 8
+        let laddr = allocator.alloc(Layout { size: lsize, align: 8 }) catch {
+            owner.drop()
+            return Err("cannot allocate SharedDebugLineTable lines")
+        }
+        owner.lines_addr = laddr
+        owner.lines_size = lsize
+        for i in 0..nl {
+            unsafe { ptr_store[i64](laddr, i, lines_vec.index_get(i)) }
+        }
+    }
+
+    let haddr = allocator.alloc(Layout {
+        size: builtin.size_of[SharedDebugLineTable](),
+        align: builtin.align_of[SharedDebugLineTable](),
+    }) catch {
+        owner.drop()
+        return Err("cannot allocate SharedDebugLineTable header")
+    }
+    let header = SharedDebugLineTable {
+        version: SHARED_DEBUG_LINE_TABLE_VERSION,
+        entry_count: a64_i64_u32(ne),
+        path_bytes_len: builtin.lossy_to[u64](np),
+        lines_len: builtin.lossy_to[u64](nl),
+        entries: unsafe { ptr.from_addr[*const SharedDebugLineEntry](builtin.lossy_to[usize](owner.entries_addr)) },
+        path_bytes: unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](owner.path_bytes_addr)) },
+        lines: unsafe { ptr.from_addr[*const i64](builtin.lossy_to[usize](owner.lines_addr)) },
+    }
+    unsafe { ptr_store[SharedDebugLineTable](haddr, 0, header) }
+    owner.header_addr = haddr
+    return Ok(owner)
+}
+
+pub fn build_shared_debug_line_table_from_cbpir(blob_addr: i64, blob_len: i64,
+                                               source_name: String) -> Result[SharedDebugLineTableOwner, String] {
+    let cur = CbpirCursor.open_raw(blob_addr, blob_len) catch err {
+        return Err(err.message())
+    }
+    // CBPIR v1 SPAN_SCOPE (section 13) and FILETAB (section 14).
+    let span_dir = 64 + 12 * 24
+    let span_base = builtin.bitcast[i64](cur.read_u64(span_dir + 8))
+    let span_count = builtin.bitcast[i64](cur.read_u64(span_dir + 16))
+    let file_dir = 64 + 13 * 24
+    let file_base = builtin.bitcast[i64](cur.read_u64(file_dir + 8))
+    let file_count = builtin.bitcast[i64](cur.read_u64(file_dir + 16))
+    let effective_count = if file_count == 0 {
+        if source_name == "" { 0 } else { 1 }
+    } else {
+        file_count
+    }
+
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    if effective_count == 0 || span_count == 0 {
+        return build_shared_debug_line_table_from_paths(paths)
+    }
+
+    let mut used = DomainVec[bool].with_capacity(effective_count)
+    defer used.drop()
+    for _ in 0..effective_count { used.push(false) }
+
+    for pi in 0..cur.pod_count {
+        let pod = cur.pod_row(pi) catch err { return Err(err.message()) }
+        let pstart = a64_u32_i64(pod.spans_start)
+        let plen = a64_u32_i64(pod.spans_len)
+        for s in 0..plen {
+            let idx = pstart + s
+            if idx >= span_count { break }
+            let file = builtin.to[i64](cur.read_u16(span_base + idx * 8 + 6))
+            if file >= 0 && file < effective_count {
+                used.index_set(file, true)
+            }
+        }
+    }
+
+    if file_count == 0 {
+        if used.index_get(0) { paths.push(source_name) }
+    } else {
+        for f in 0..file_count {
+            if !used.index_get(f) { continue }
+            let path = cur.sym_str(cur.read_u32(file_base + f * 8)) catch err {
+                return Err(err.message())
+            }
+            paths.push(path)
+        }
+    }
+    return build_shared_debug_line_table_from_paths(paths)
 }
 
 // Caller-owned per-build-session cache of lexed token-index -> source-line tables.
@@ -151,7 +468,7 @@ impl DebugLineCache {
     }
 }
 
-pub fn resolve_debug_lines_with_cache(unit: ObjUnit, cache: Option[DebugLineCache]) {
+pub fn resolve_debug_lines_shared(unit: ObjUnit, debug_lines_addr: i64, cache: Option[DebugLineCache]) {
     let mut rows = unit.debug_lines
     let nrows = rows.len()
     let nfiles = unit.debug_files.len()
@@ -200,7 +517,17 @@ pub fn resolve_debug_lines_with_cache(unit: ObjUnit, cache: Option[DebugLineCach
         let end = offsets.index_get(file + 1)
         if start == end { continue }
         let path = unit.debug_files.index_get(file)
-        if let Some(c) = cache {
+        if debug_lines_addr != 0 {
+            let Some((lines_base, nlines)) = shared_table_find(debug_lines_addr, path) else { continue }
+            for bi in start..end {
+                let ri = bucket_rows.index_get(bi)
+                let mut row = rows.index_get(ri)
+                if row.line >= 0 && row.line < nlines {
+                    row.line = unsafe { ptr_load[i64](lines_base, row.line) }
+                    rows.index_set(ri, row)
+                }
+            }
+        } else if let Some(c) = cache {
             let Some(lines) = c.get_or_lex(path) else { continue }
             let nlines = lines.len()
             for bi in start..end {
@@ -229,35 +556,51 @@ pub fn resolve_debug_lines_with_cache(unit: ObjUnit, cache: Option[DebugLineCach
     }
 }
 
+pub fn resolve_debug_lines_with_cache(unit: ObjUnit, cache: Option[DebugLineCache]) {
+    resolve_debug_lines_shared(unit, 0, cache)
+}
+
 pub fn resolve_debug_lines(unit: ObjUnit) {
-    resolve_debug_lines_with_cache(unit, None)
+    resolve_debug_lines_shared(unit, 0, None)
 }
 
 fn resolve_lines(unit: ObjUnit) {
-    resolve_debug_lines_with_cache(unit, None)
+    resolve_debug_lines_shared(unit, 0, None)
 }
 
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
                                 opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_with_cache(blob_addr, blob_len, opts, false, None)
+    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, None, 0)
 }
 
 pub fn direct_aarch64_lower_raw_with_cache(blob_addr: i64, blob_len: i64,
                                            opts: DirectLowerOptions,
                                            cache: Option[DebugLineCache]) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_with_cache(blob_addr, blob_len, opts, false, cache)
+    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, cache, 0)
+}
+
+pub fn direct_aarch64_lower_raw_shared(blob_addr: i64, blob_len: i64,
+                                       opts: DirectLowerOptions,
+                                       debug_lines_addr: i64) -> Result[DomainBytes, DirectError] {
+    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, None, debug_lines_addr)
 }
 
 pub fn arm64_object_bytes(addr: i64, len: i64, opts: DirectLowerOptions, hot_reload: bool) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_with_cache(addr, len, opts, hot_reload, None)
+    return arm64_object_bytes_shared(addr, len, opts, hot_reload, None, 0)
 }
 
 pub fn arm64_object_bytes_with_cache(addr: i64, len: i64, opts: DirectLowerOptions,
                                      hot_reload: bool, cache: Option[DebugLineCache]) -> Result[DomainBytes, DirectError] {
+    return arm64_object_bytes_shared(addr, len, opts, hot_reload, cache, 0)
+}
+
+pub fn arm64_object_bytes_shared(addr: i64, len: i64, opts: DirectLowerOptions,
+                                 hot_reload: bool, cache: Option[DebugLineCache],
+                                 debug_lines_addr: i64) -> Result[DomainBytes, DirectError] {
     let unit = ObjUnit.create()?
     defer unit.destroy()
     lower_unit(unit, addr, len, opts, hot_reload, false)?
-    resolve_debug_lines_with_cache(unit, cache)
+    resolve_debug_lines_shared(unit, debug_lines_addr, cache)
     return serialize_arm64_object(opts.target, unit, opts.source_name)
 }
 
