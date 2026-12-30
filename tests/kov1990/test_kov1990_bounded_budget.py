@@ -283,7 +283,7 @@ class BoundedBudgetTest(unittest.TestCase):
             self.assertIsNone(document, "exhaustion must not publish a partial analysis document")
             text = proc.stdout + proc.stderr
             self.assertIn("E0202", text)
-            self.assertRegex(text, r"overflow\.kova:19:8: error\[E0202\]:")
+            self.assertRegex(text, r"overflow\.kova:21:8: error\[E0202\]:")
             self.assertIn("specialization limit (3) exceeded", text)
             self.assertIn("while instantiating `lt`", text)
             self.assertNotIn("E0721", text)
@@ -403,14 +403,14 @@ class BoundedBudgetTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         assert document is not None
         self.assertEqual([Path(source["path"]).name for source in document["sources"]],
-                         ["generic.kova", "cmp.kova"])
+                         ["generic.kova", "cmp.kova", "relations.kova"])
         self.assertEqual([source["package"] for source in document["sources"]],
-                         ["kov1990.families.generic", "std.cmp"])
+                         ["kov1990.families.generic", "std.cmp", "std.cmp"])
         self.assertEqual(document["target_triple"], document["target_triple"])
         self.facts["traceability"] = {
             "fixture_package": "kov1990.families.generic",
             "fixture_source": FAMILIES["generic"].relative_to(ROOT).as_posix(),
-            "fixture_dependencies": ["std/cmp/cmp.kova (PartialOrd bound)"],
+            "fixture_dependencies": ["std/cmp/cmp.kova (PartialOrd bound)", "std/cmp/relations.kova"],
             "budget_input": "KOVA_MONO_MAX_SPECS",
             "budget_source": "compiler/kova_hir_mono.kova:2497",
             "diagnostic_site": "compiler/kova_hir_mono.kova:2663-2665 (E0202)",
@@ -453,4 +453,6 @@ class BoundedBudgetTest(unittest.TestCase):
 
 if __name__ == "__main__":
     _consume_compiler_arg()
+    if RECORD_FLAG in sys.argv:
+        sys.argv.remove(RECORD_FLAG)
     unittest.main()
