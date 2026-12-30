@@ -12,7 +12,7 @@ import std.fmt.{Buf, fmt_i64}
 
 import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ALLOCA, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
-    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_BITCAST, CBPIR_OP_BRANCH, CBPIR_OP_CONST, CBPIR_OP_FIELD,
+    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_CAST, CBPIR_OP_BITCAST, CBPIR_OP_BRANCH, CBPIR_OP_CONST, CBPIR_OP_FIELD,
     CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM,
     CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CbpirInst,
     CBPIR_OP_SIZEOF, CBPIR_TY_ARRAY, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U64,
@@ -422,6 +422,42 @@ fn dispatch_targets(pool: CbpirInternPool, pod: CbpirPod, frame: u32,
     return Ok(dispatch)
 }
 
+// Follow address formation, never a value load. Once a pointer is
+// spilled or passed out, a reload can outlive every direct use of its
+// pointee. Require exclusive storage even if the planner missed the pin.
+fn escaped_root(e: EmittedPods, pod: CbpirPod, id: u32) -> Result[u32, String] {
+    let mut cursor = id
+    while cursor != CBPIR_NONE {
+        let op = inst(e.pool, pod, cursor) ?? { return Err("missing pointer operand") }
+        if op.opcode == CBPIR_OP_ALLOCA { return location(e, pod, cursor, CBPIR_NONE) }
+        let mut next = op.op0
+        if op.opcode == CBPIR_OP_ADDR_LOCAL && op.op1 == 1 {
+            let slot = location(e, pod, cursor, CBPIR_NONE)?
+            if slot != CBPIR_NONE { return Ok(slot) }
+            let field = inst(e.pool, pod, op.op0) ?? { return Err("missing place") }
+            if field.opcode != CBPIR_OP_FIELD { break }
+            next = field.op0
+        } else if op.opcode != CBPIR_OP_BITCAST && op.opcode != CBPIR_OP_CAST && op.opcode != CBPIR_OP_ADD {
+            break
+        }
+        if next >= cursor { return Err("cyclic pointer") }
+        cursor = next
+    }
+    return Ok(CBPIR_NONE)
+}
+
+fn require_exclusive(p: PirCoroPlan, slot: u32) -> Result[void, String] {
+    if slot == CBPIR_NONE || slot < CORO_FLD_FIRST_PAYLOAD { return Ok(void) }
+    let idx = cf_i64(slot - CORO_FLD_FIRST_PAYLOAD)
+    if idx >= p.slots.len() { return Err("invalid escaped slot") }
+    let home = p.physical.index_get(idx)
+    if home == CBPIR_NONE { return Err("escaped scratch") }
+    for i in 0..p.physical.len() {
+        if i != idx && p.physical.index_get(i) == home { return Err("escaped slot reused") }
+    }
+    return Ok(void)
+}
+
 fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, block: i64) -> Result[u32, String] {
     let pool = e.pool
     let p = e.plan
@@ -444,9 +480,8 @@ fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, bloc
                 base.type_id != p.frame_ptr_type_id { return Err("wrong child region") }
             continue
         }
-        let arg = inst(pool, pod, id) ?? { return Err("missing argument") }
-        if arg.opcode != CBPIR_OP_BITCAST && arg.opcode != CBPIR_OP_ADDR_LOCAL && arg.opcode != CBPIR_OP_ALLOCA { continue }
-        let slot = location(e, pod, id, CBPIR_NONE)?
+        if pod.fn_id == e.init { continue }
+        let slot = escaped_root(e, pod, id)?
         if slot == CBPIR_NONE { continue }
         let idx = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
         // Out-parameter ABI: immediate completion initializes it, or the
@@ -456,7 +491,10 @@ fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, bloc
         if output {
             cfg.invalidate(block, slot)
             result = slot
-        } else { cfg.access(block, slot, false) }
+        } else {
+            require_exclusive(p, slot)?
+            cfg.access(block, slot, false)
+        }
     }
     return Ok(result)
 }
@@ -498,6 +536,9 @@ fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
                 let address = if code == CBPIR_OP_FIELD { id } else { op.op0 }
                 let slot = location(e, pod, address, op.op1)?
                 if slot != CBPIR_NONE { cfg.access(block, slot, write) }
+                if write && pod.fn_id != e.init {
+                    require_exclusive(e.plan, escaped_root(e, pod, op.op1)?)?
+                }
                 if write && slot == CORO_HDR_STATE {
                     state = scalar(pool, pod, op.op1) ?? { return Err("nonconstant state") }
                     if pod.fn_id == e.init && state != 0 { return Err("nonzero initial state") }

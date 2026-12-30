@@ -10,7 +10,7 @@ import stage1.pir.coro_certificate.{
 import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count}
 import stage1.pir.pir_coro_split.{split_with_evidence, pir_coro_split_certified, pir_coro_split_pool_with_cleanup_check}
 import stage1.pir.cbpir_format.{
-    CbpirInternPool, CBPIR_NONE, CbpirFuncDecl, CbpirField, CBPIR_OP_DEFER, CBPIR_OP_VAR,
+    CbpirInternPool, CBPIR_NONE, CbpirFuncDecl, CbpirField, CBPIR_OP_DEFER, CBPIR_OP_VAR, CBPIR_OP_SET, CBPIR_OP_LET, CBPIR_XTAG_VALUE,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_FN_MAY_SUSPEND, CBPIR_MOD_HAS_CORO, CBPIR_OP_STORE,
     CBPIR_OP_CALL_RESOLVED, CBPIR_OP_PARAM, CBPIR_OP_NOP, CBPIR_OP_BRANCH, CBPIR_OP_NE, CBPIR_OP_CALL, CBPIR_OP_FIELD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
 }
@@ -312,6 +312,57 @@ fn pending_child_read(e: EmittedPods) -> Result[void, String] {
         return Ok(void)
     }
     return Err("missing pending child")
+}
+
+// Lower a place assignment whose RHS suspends. Its pointer is spilled
+// before the call, then reloaded to write the result after resumption.
+@test
+fn spilled_place_cannot_alias_child_output() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    fixture(pool, 0)?
+    let abi = coro_intern_abi_types(pool)?
+    let name = pool.intern_sym("assign")?
+    let x = pool.intern_sym("local")?
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: name, link_sym: name, export_sym: CBPIR_NONE, ret_type: abi.t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: CBPIR_NONE, effect_mask: 0,
+    })
+    let mut b = RawPodBuilder.create(); defer b.destroy()
+    let arg = b.c_scalar(pool, 17, abi.t_i64)?
+    let _ = b.emit_void(CBPIR_OP_LET, 0, abi.t_void, x, arg, abi.t_i64)
+    let place = b.emit_expr(CBPIR_OP_VAR, 0, abi.t_i64, x, 0, 0)
+    let args = pool.push_extra(arg)?
+    let value = b.emit_expr(CBPIR_OP_CALL_RESOLVED, 0, abi.t_i64, args, 1, 0)
+    let pair = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(place)?
+    let _ = pool.push_extra(CBPIR_XTAG_VALUE)?
+    let _ = pool.push_extra(value)?
+    let _ = b.emit_void(CBPIR_OP_SET, 0, abi.t_void, pair, 4, 0)
+    b.ret(arg, abi.t_void)
+    let _ = b.finalize(pool, 1, CBPIR_NONE)?
+    let (_, batch) = split_with_evidence(pool, CBPIR_MOD_HAS_CORO)?
+    defer batch.destroy()
+    let e = batch.entries.index_get(1)
+    check_emission(e) catch |err| { assert_msg(false, err) }
+    let p = e.plan
+    let local = p.local_slot_by_sym.index_get(x)
+    let home = p.physical_field(local)
+    let child = p.inst_child_slot.index_get(cf_i64(value))
+    let _ = p.physical.set(cf_i64(child) - 10, home)
+    let pod = pool.pods.index_get(cf_i64(pool.funcs.index_get(cf_i64(e.resume)).pod_index))
+    for i in 0..p.resume_origins.iter_len() {
+        let origin = p.resume_origins.iter_get(i)
+        if origin.value != child { continue }
+        let pos = cf_i64(pod.insts_start + origin.key)
+        let mut field = pool.insts.index_get(pos)
+        field.op1 = home
+        let _ = pool.insts.set(pos, field)
+    }
+    let _ = check_storage(e)?
+    check_emission(e) catch |err| { assert_msg(err == "escaped slot reused", err); return Ok(void) }
+    return Err("escaped pointee overlapped child output")
 }
 
 @test
