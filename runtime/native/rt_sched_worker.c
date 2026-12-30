@@ -22,6 +22,9 @@ void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task) {
     kova_sched_ready_push(&sched->injection, task, false);
 }
 
+/* A spare publishes new pins under the scheduler gate at envelope unbind. */
+uintptr_t kova_ws_pin_owner(void) { return (uintptr_t)current_worker; }
+
 /* A spare owns its pinned mailbox but never the logical worker's deque. */
 uintptr_t kova_ws_owner(void) {
     return (uintptr_t)(kova_running_spare ? kova_running_spare->physical : current_worker);
