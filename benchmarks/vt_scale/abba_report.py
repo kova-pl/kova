@@ -1518,11 +1518,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             "",
             f"`B_marginal = {marginal['formula']}`",
             "",
-            "`M(N)` is the process-lifetime `wait4` peak RSS, so fixed "
-            "scheduler, binary and verification-buffer memory is not attributed "
-            "to per-task storage. The ordinary least-squares intercept estimates "
-            "that fixed component; the slope estimates marginal bytes per live "
-            "task after allocator rounding and metadata.",
+            "`M(N)` is the whole-process `wait4` peak RSS. The ordinary "
+            "least-squares slope estimates whole-process marginal RSS per live "
+            "task, including population-dependent channel and verification "
+            "storage; differencing removes only size-independent overhead such "
+            "as fixed scheduler and binary memory. Allocator rounding and "
+            "metadata remain in the estimate.",
             "",
             "| Tasks | A peak RSS (B) | B peak RSS (B) |",
             "|---:|---:|---:|",
