@@ -476,7 +476,10 @@ struct scope_state {
     uint32_t owner_shard_id;
 };
 
-#define TPC_SCOPE_SLOT_COUNT 1024u
+#define TPC_SCOPE_SLOT_BITS 10u
+#define TPC_SCOPE_SLOT_COUNT (1u << TPC_SCOPE_SLOT_BITS)
+#define TPC_SCOPE_SLOT_MASK (TPC_SCOPE_SLOT_COUNT - 1u)
+#define TPC_SCOPE_MAX_GENERATION ((UINT64_C(1) << (64u - TPC_SCOPE_SLOT_BITS)) - 1u)
 
 typedef struct {
     scope_state_t* scope;
@@ -486,7 +489,7 @@ typedef struct {
 
 static scope_slot_t scope_slots[TPC_SCOPE_SLOT_COUNT];
 static atomic_flag scope_table_gate = ATOMIC_FLAG_INIT;
-static uint32_t scope_next_generation = 1;
+static uint64_t scope_next_generation = 1;
 
 static void scope_table_lock(void) {
     unsigned spins = 0;
@@ -504,8 +507,9 @@ static void scope_table_unlock(void) {
 }
 
 static scope_state_t* scope_acquire(kova_tpc_scope_t handle, uint32_t* slot_out) {
-    uint32_t slot = (uint32_t)handle;
-    if (!handle || slot >= TPC_SCOPE_SLOT_COUNT) return NULL;
+    uint32_t slot = (uint32_t)(handle & TPC_SCOPE_SLOT_MASK);
+    uint64_t generation = handle >> TPC_SCOPE_SLOT_BITS;
+    if (!generation || slot >= TPC_SCOPE_SLOT_COUNT) return NULL;
     scope_table_lock();
     scope_slot_t* entry = &scope_slots[slot];
     scope_state_t* scope = entry->key == handle ? entry->scope : NULL;
@@ -519,8 +523,9 @@ static scope_state_t* scope_acquire(kova_tpc_scope_t handle, uint32_t* slot_out)
 
 static bool scope_start_destroy(kova_tpc_scope_t handle, uint32_t* slot_out,
                                 scope_state_t** scope_out) {
-    uint32_t slot = (uint32_t)handle;
-    if (!handle || slot >= TPC_SCOPE_SLOT_COUNT) return false;
+    uint32_t slot = (uint32_t)(handle & TPC_SCOPE_SLOT_MASK);
+    uint64_t generation = handle >> TPC_SCOPE_SLOT_BITS;
+    if (!generation || slot >= TPC_SCOPE_SLOT_COUNT) return false;
     scope_table_lock();
     scope_slot_t* entry = &scope_slots[slot];
     scope_state_t* scope = entry->key == handle ? entry->scope : NULL;
@@ -544,10 +549,12 @@ static kova_tpc_scope_t scope_publish(scope_state_t* scope) {
             break;
         }
     }
-    if (slot < TPC_SCOPE_SLOT_COUNT) {
-        if (!scope_next_generation) scope_next_generation = 1;
-        uint32_t generation = scope_next_generation++;
-        handle = ((uint64_t)generation << 32) | slot;
+    if (slot < TPC_SCOPE_SLOT_COUNT && scope_next_generation != 0 &&
+        scope_next_generation <= TPC_SCOPE_MAX_GENERATION) {
+        uint64_t generation = scope_next_generation;
+        scope_next_generation =
+            generation == TPC_SCOPE_MAX_GENERATION ? 0 : generation + 1;
+        handle = (generation << TPC_SCOPE_SLOT_BITS) | slot;
         atomic_store_explicit(&scope_slots[slot].refs, 0, memory_order_relaxed);
         scope_slots[slot].scope = scope;
         scope_slots[slot].key = handle;
