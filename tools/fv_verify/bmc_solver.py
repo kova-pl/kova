@@ -25,7 +25,7 @@ def budget(schedule, depth, timeout_ms):
 class Session:
     def __init__(self, process):
         self.process = process
-        self.version = self.ask("(get-info :version)", r'\(:version "([0-9.]+)"\)')
+        self.version = self.ask("(get-info :version)", r'\(:version "([0-9.]+)(?:[^"]*)"\)')
 
     def send(self, text):
         self.process.stdin.write(text + "\n")
