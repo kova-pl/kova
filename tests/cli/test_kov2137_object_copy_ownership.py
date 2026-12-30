@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -100,15 +101,19 @@ class ObjectCopyOwnership(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.kova = Path(os.environ.get("KOVA_BIN", DEFAULT_KOVA))
-        cls.result = subprocess.run(
-            [sys.executable, "-B", str(PACKAGE / "run.py"), "--kovabin", str(cls.kova)],
+        output_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(output_dir.cleanup)
+        report = Path(output_dir.name) / "report.json"
+        subprocess.run(
+            [sys.executable, "-B", str(PACKAGE / "run.py"), "--kovabin", str(cls.kova),
+             "--output", str(report)],
             cwd=ROOT,
             capture_output=True,
             text=True,
-            check=False,
+            check=True,
             timeout=300, encoding="utf-8",
         )
-        cls.report = json.loads((PACKAGE / "report.json").read_text(encoding="utf-8"))
+        cls.report = json.loads(report.read_text(encoding="utf-8"))
 
     def test_envelope(self):
         schema = json.loads((PACKAGE / "schema-v1.json").read_text(encoding="utf-8"))
@@ -153,7 +158,6 @@ class ObjectCopyOwnership(unittest.TestCase):
                 self.assertIn("observed", row)
                 self.assertIn("check_rc", row["observed"])
                 self.assertIn("run_rc", row["observed"])
-        self.assertEqual(self.result.returncode, 0, self.result.stderr + self.result.stdout)
 
     def test_clone_boundary_is_observed_not_invented(self):
         rows = {row["case"]: row for row in self.report["records"]}
@@ -163,11 +167,9 @@ class ObjectCopyOwnership(unittest.TestCase):
         self.assertEqual(rows["vec_file_clone"]["observed"]["check_rc"], 1)
         self.assertEqual(rows["vec_file_clone"]["observed"]["diagnostics"][0]["code"], "E0210")
         self.assertIsNone(rows["vec_file_clone"]["observed"]["run_rc"])
-        self.assertIn(rows["nested_vec_clone"]["observed"]["run_rc"], CRASH_STATUSES)
-        self.assertTrue(
-            _load_runner()._crash_stdout(rows["nested_vec_clone"]["observed"]["stdout"]),
-            rows["nested_vec_clone"]["observed"]["stdout"],
-        )
+        nested = rows["nested_vec_clone"]["observed"]
+        self.assertEqual(nested["run_rc"], 0)
+        self.assertEqual(nested["stdout"], "1 1\n")
         self.assertEqual(rows["unique_field"]["observed"]["diagnostics"][0]["code"], "E0208")
         self.assertEqual(rows["map_move"]["observed"]["diagnostics"][0]["code"], "E0208")
         self.assertEqual(rows["set_move"]["observed"]["diagnostics"][0]["code"], "E0208")

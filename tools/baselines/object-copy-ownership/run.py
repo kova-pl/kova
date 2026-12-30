@@ -123,24 +123,6 @@ def _nonzero_run_rc(run_rc) -> bool:
     return run_rc is not None and run_rc != 0
 
 
-def _crash_stdout(stdout) -> bool:
-    if stdout in ("", "1 1\n"):
-        return True
-    lower = stdout.lower()
-    return "[stderr]" in stdout and (
-        "double free" in lower
-        or "free():" in lower
-        or "corrupted" in lower
-        or "abort" in lower
-        or "sanitizer" in lower
-        or "heap" in lower
-    )
-
-
-def _crash_run_rc(run_rc) -> bool:
-    return run_rc in CRASH_STATUSES
-
-
 def _contains_all(*fragments: str):
     return lambda text: all(fragment in text for fragment in fragments)
 
@@ -434,6 +416,7 @@ fn main() -> i64 {
         # Shared and exclusive borrows cannot overlap on the same owner.
         view_reject = FIXTURES / "view_exclusive_mismatch.kova"
         view_rc, view_diags = _check(kova, directory, view_reject)
+        view_run_rc, view_output = _run(kova, directory, view_reject)
         records.append(
             _row(
                 "view_exclusive_mismatch",
@@ -453,8 +436,8 @@ fn main() -> i64 {
                 {
                     "check_rc": view_rc,
                     "diagnostics": view_diags,
-                    "run_rc": None,
-                    "stdout": "",
+                    "run_rc": view_run_rc,
+                    "stdout": view_output,
                 },
                 "overlapping shared/exclusive borrows must be rejected before lowering",
                 "type checking rejects a shared slice passed as an exclusive view",
@@ -755,8 +738,7 @@ def main() -> int:
         "passed": sum(1 for row in report["records"] if row["passed"]),
         "failed": sum(1 for row in report["records"] if not row["passed"]),
     }, sort_keys=True))
-    # The baseline is reproducible when every observed row was checked; one
-    # deliberate failed row records the nested sanitizer crash.
+    # The test separately checks that each observation matches its expectation.
     return 0 if all("observed" in row for row in report["records"]) else 1
 
 
