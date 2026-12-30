@@ -1,0 +1,150 @@
+import std.net.{
+    DnsMode,
+    DnsRecordType,
+    NetErr,
+    dns_decode_response,
+    dns_encode_query,
+    dns_lookup_hosts,
+    dns_mode,
+    dns_nsswitch_allows_async,
+    dns_parse_hosts,
+    dns_parse_resolv_conf,
+    dns_resolve_all,
+    dns_resolve,
+}
+import std.text.scan.{find_byte_offset}
+
+@test("RFC 1035 wire decode: A, AAAA, CNAME, SRV, TC=1 flag, and malformed rejection")
+fn dns_wire_records_and_malformed() {
+    let q = dns_encode_query(0x1234, "www.example.com", DnsRecordType.A) catch {
+        assert(false)
+        return
+    }
+    assert(q == "12340100000100000000000003777777076578616d706c6503636f6d0000010001")
+
+    // TC=1 truncated response
+    let tc_hex = "12348380000100000000000003777777076578616d706c6503636f6d0000010001"
+    let tc_resp = dns_decode_response(tc_hex) catch {
+        assert(false)
+        return
+    }
+    assert(tc_resp.is_truncated())
+    assert(tc_resp.ipv4_count == 0)
+
+    // AAAA response (2001:0db8::1)
+    let aaaa_hex =
+        "abcd81800001000100000000" +
+        "03777777076578616d706c6503636f6d00001c0001" +
+        "c00c001c00010000003c0010" +
+        "20010db8000000000000000000000001"
+    let aaaa_resp = dns_decode_response(aaaa_hex) catch {
+        assert(false)
+        return
+    }
+    assert(!aaaa_resp.is_truncated())
+    assert(aaaa_resp.ipv6_count == 1)
+    let v6 = aaaa_resp.aaaa_answer(0) ?? { assert(false); return }
+    assert(v6.address == "2001:db8:0:0:0:0:0:1")
+    assert(v6.ttl == 60)
+
+    // CNAME response (alias.test -> leaf.test)
+    let cname_hex =
+        "010281800001000100000000" +
+        "05616c69617304746573740000050001" +
+        "c00c0005000100000078000b" +
+        "046c656166047465737400"
+    let cname_resp = dns_decode_response(cname_hex) catch {
+        assert(false)
+        return
+    }
+    assert(cname_resp.cname_count == 1)
+    let cn = cname_resp.cname_answer(0) ?? { assert(false); return }
+    assert(cn.name == "alias.test")
+    assert(cn.target == "leaf.test")
+
+    // SRV response (_http._tcp.svc.test -> prio=10 weight=50 port=443 api.svc.test)
+    let srv_hex =
+        "223381800001000100000000" +
+        "055f68747470045f7463700373766304746573740000210001" +
+        "c00c002100010000001e0014" +
+        "000a003201bb" +
+        "0361706903737663047465737400"
+    let srv_resp = dns_decode_response(srv_hex) catch {
+        assert(false)
+        return
+    }
+    assert(srv_resp.srv_count == 1)
+    let srv = srv_resp.srv_answer(0) ?? { assert(false); return }
+    assert(srv.priority == 10)
+    assert(srv.weight == 50)
+    assert(srv.port == 443)
+    assert(srv.target == "api.svc.test")
+
+    // Malformed packets: self-pointer, forward pointer, bad AAAA len, bad SRV len
+    let self_ptr = "123481800001000000000000c00c00010001"
+    assert(dns_decode_response(self_ptr).is_err())
+    let fwd_ptr = "123481800001000000000000c04000010001"
+    assert(dns_decode_response(fwd_ptr).is_err())
+    let bad_aaaa =
+        "abcd81800001000100000000" +
+        "016100001c0001" +
+        "c00c001c00010000003c000401020304"
+    assert(dns_decode_response(bad_aaaa).is_err())
+    let bad_srv =
+        "abcd81800001000100000000" +
+        "01610000210001" +
+        "c00c002100010000003c000400010002"
+    assert(dns_decode_response(bad_srv).is_err())
+}
+
+@test("/etc/hosts, /etc/resolv.conf, and /etc/nsswitch.conf parsing edge cases")
+fn dns_config_parsers() {
+    let hosts_text =
+        "# comment line\n" +
+        "127.0.0.1 localhost localhost.localdomain # inline\n" +
+        "::1       LOCALHOST ip6-localhost\n" +
+        "10.0.0.5  db.internal. DB.\n"
+    let hosts = dns_parse_hosts(hosts_text)
+    let lh = dns_lookup_hosts(hosts, "LocalHost.")
+    assert(lh.len() == 2)
+    assert(lh[0] == "127.0.0.1")
+    assert(lh[1] == "::1")
+    let db = dns_lookup_hosts(hosts, "db")
+    assert(db.len() == 1)
+    assert(db[0] == "10.0.0.5")
+
+    let resolv_text =
+        "# generated\n" +
+        "; legacy comment\n" +
+        "domain old.example\n" +
+        "search corp.example. svc.local\n" +
+        "nameserver 192.0.2.53\n" +
+        "nameserver 2001:db8::53\n" +
+        "options ndots:3 timeout:2 attempts:4\n"
+    let rc = dns_parse_resolv_conf(resolv_text)
+    assert(rc.nameservers.len() == 2)
+    assert(rc.nameservers[0] == "192.0.2.53")
+    assert(rc.nameservers[1] == "2001:db8::53")
+    assert(rc.search_domains.len() == 2)
+    assert(rc.search_domains[0] == "corp.example")
+    assert(rc.search_domains[1] == "svc.local")
+    assert(rc.ndots == 3)
+    assert(rc.timeout_secs == 2)
+    assert(rc.attempts == 4)
+
+    assert(dns_nsswitch_allows_async("hosts: files dns\n"))
+    assert(dns_nsswitch_allows_async("hosts: files myhostname resolve [!UNAVAIL=return] dns\n"))
+    assert(!dns_nsswitch_allows_async("hosts: files mdns4_minimal [NOTFOUND=return] dns\n"))
+    assert(!dns_nsswitch_allows_async("hosts: files ldap dns\n"))
+    assert(dns_nsswitch_allows_async("passwd: files ldap\n"))
+}
+
+@test("numeric IP and localhost fast-paths")
+fn dns_fast_paths() {
+    let _ = dns_mode()
+    let v4 = dns_resolve("127.0.0.1") catch { assert(false); return }
+    assert(v4 == "127.0.0.1")
+    let all = dns_resolve_all("localhost") catch { assert(false); return }
+    assert((find_byte_offset(all, "127.0.0.1", 0) ?? -1) >= 0 ||
+           (find_byte_offset(all, "::1", 0) ?? -1) >= 0)
+}

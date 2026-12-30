@@ -19,6 +19,7 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abo
 #include "kova_pal_tls.h"
 #include "kova/runtime/rt_internal.h"
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -577,5 +578,205 @@ int64_t kova_pal_http_sendv(int64_t fd, const char* head, int32_t head_size,
     struct msghdr message = {.msg_iov = parts, .msg_iovlen = 2};
     return transfer_result(sendmsg((keel_socket_t)fd, &message, KEEL_SEND_FLAGS));
 #endif
+}
+
+/* ---- KOV-2179: Thin C99 PAL helpers for pure Kova async DNS resolver ---- */
+
+#define KOVA_AI_SYNTHETIC_MAGIC 0x4B4F5641
+
+typedef struct {
+    struct addrinfo ai;
+    struct sockaddr_storage ss;
+} kova_pal_dns_addr_node_t;
+
+bool kova_pal_dns_is_windows(void) {
+#if defined(_WIN32)
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool fill_dns_sockaddr(int32_t family, const uint8_t* addr, uint16_t port,
+                              struct sockaddr_storage* ss, keel_socklen_t* out_len) {
+    if (!addr || !ss || !out_len) return false;
+    memset(ss, 0, sizeof(*ss));
+    if (family == 4) {
+        struct sockaddr_in* v4 = (struct sockaddr_in*)ss;
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons(port);
+        memcpy(&v4->sin_addr, addr, 4);
+        *out_len = (keel_socklen_t)sizeof(*v4);
+        return true;
+    }
+    if (family == 6) {
+        struct sockaddr_in6* v6 = (struct sockaddr_in6*)ss;
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons(port);
+        memcpy(&v6->sin6_addr, addr, 16);
+        *out_len = (keel_socklen_t)sizeof(*v6);
+        return true;
+    }
+    return false;
+}
+
+int64_t kova_pal_dns_socket(int32_t family, bool tcp) {
+    int af = (family == 4) ? AF_INET : (family == 6) ? AF_INET6 : 0;
+    if (af == 0) return -1;
+    keel_socket_t fd = socket_create_nonblocking(af, tcp ? SOCK_STREAM : SOCK_DGRAM, 0);
+    if (fd == KEEL_INVALID_SOCKET) return -1;
+    if (!socket_disable_sigpipe(fd) || (tcp && !socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY))) {
+        socket_close_native(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t kova_pal_dns_sendto(int64_t fd, int32_t family, const uint8_t* addr, uint16_t port,
+                            const uint8_t* data, int32_t len) {
+    if (fd < 0 || !data || len <= 0) return -1;
+    struct sockaddr_storage ss;
+    keel_socklen_t slen = 0;
+    if (!fill_dns_sockaddr(family, addr, port, &ss, &slen)) return -1;
+    return transfer_result(sendto((keel_socket_t)fd, (const char*)data, len,
+                                  KEEL_SEND_FLAGS, (const struct sockaddr*)&ss, slen));
+}
+
+/* Returns >= 0 packet length, -2 would_block, -3 interrupted, -4 source mismatch, -1 error. */
+int64_t kova_pal_dns_recvfrom(int64_t fd, int32_t family, const uint8_t* expect_addr,
+                              uint16_t expect_port, uint8_t* out, int32_t max_len) {
+    if (fd < 0 || !expect_addr || !out || max_len <= 0) return -1;
+    struct sockaddr_storage src;
+    memset(&src, 0, sizeof(src));
+    keel_socklen_t srclen = (keel_socklen_t)sizeof(src);
+    int64_t count = recvfrom((keel_socket_t)fd, (char*)out, max_len,
+                             KOVA_RECV_FLAGS, (struct sockaddr*)&src, &srclen);
+    if (count < 0) return transfer_result(count);
+    if (family == 4) {
+        if (src.ss_family != AF_INET || srclen < (keel_socklen_t)sizeof(struct sockaddr_in)) {
+            return -4;
+        }
+        const struct sockaddr_in* v4 = (const struct sockaddr_in*)&src;
+        if (ntohs(v4->sin_port) != expect_port || memcmp(&v4->sin_addr, expect_addr, 4) != 0) {
+            return -4;
+        }
+        return count;
+    }
+    if (family == 6) {
+        if (src.ss_family != AF_INET6 || srclen < (keel_socklen_t)sizeof(struct sockaddr_in6)) {
+            return -4;
+        }
+        const struct sockaddr_in6* v6 = (const struct sockaddr_in6*)&src;
+        if (ntohs(v6->sin6_port) != expect_port || memcmp(&v6->sin6_addr, expect_addr, 16) != 0) {
+            return -4;
+        }
+        return count;
+    }
+    return -1;
+}
+
+int32_t kova_pal_dns_connect(int64_t fd, int32_t family, const uint8_t* addr, uint16_t port) {
+    if (fd < 0) return -1;
+    struct sockaddr_storage ss;
+    keel_socklen_t slen = 0;
+    if (!fill_dns_sockaddr(family, addr, port, &ss, &slen)) return -1;
+    if (connect((keel_socket_t)fd, (const struct sockaddr*)&ss, slen) == 0) return 0;
+    int err = socket_error();
+    if (socket_connecting(err) || socket_would_block(err)) return KOVA_SOCKET_PENDING;
+    return socket_interrupted(err) ? KOVA_SOCKET_INTERRUPTED : KOVA_SOCKET_FAILED;
+}
+
+bool kova_pal_dns_connected(int64_t fd) {
+    if (fd < 0) return false;
+    int err = 0;
+    keel_socklen_t len = (keel_socklen_t)sizeof(err);
+    return getsockopt((keel_socket_t)fd, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == 0 && err == 0;
+}
+
+int64_t kova_pal_dns_send(int64_t fd, const uint8_t* data, int32_t len) {
+    if (fd < 0 || !data || len <= 0) return -1;
+    return transfer_result(send((keel_socket_t)fd, (const char*)data, len, KEEL_SEND_FLAGS));
+}
+
+int64_t kova_pal_dns_recv(int64_t fd, uint8_t* out, int32_t max_len) {
+    if (fd < 0 || !out || max_len <= 0) return -1;
+    return transfer_result(recv((keel_socket_t)fd, (char*)out, max_len, KOVA_RECV_FLAGS));
+}
+
+void kova_pal_dns_close(int64_t fd) {
+    if (fd < 0) return;
+    keel_reactor_t* reactor = keel_default_reactor();
+    if (reactor) {
+        (void)keel_reactor_close_fd(reactor, (intptr_t)fd);
+    } else {
+        socket_close_native((keel_socket_t)fd);
+    }
+}
+
+struct addrinfo* kova_pal_net_addr_make(int32_t family, const uint8_t* bytes,
+                                        uint16_t port, bool udp) {
+    kova_pal_dns_addr_node_t* node = (kova_pal_dns_addr_node_t*)calloc(1, sizeof(*node));
+    if (!node) return NULL;
+    keel_socklen_t slen = 0;
+    if (!fill_dns_sockaddr(family, bytes, port, &node->ss, &slen)) {
+        free(node);
+        return NULL;
+    }
+    node->ai.ai_flags = KOVA_AI_SYNTHETIC_MAGIC;
+    node->ai.ai_family = (family == 4) ? AF_INET : AF_INET6;
+    node->ai.ai_socktype = udp ? SOCK_DGRAM : SOCK_STREAM;
+    node->ai.ai_protocol = udp ? IPPROTO_UDP : IPPROTO_TCP;
+    node->ai.ai_addrlen = (keel_socklen_t)slen;
+    node->ai.ai_addr = (struct sockaddr*)&node->ss;
+    node->ai.ai_canonname = NULL;
+    node->ai.ai_next = NULL;
+    return &node->ai;
+}
+
+void kova_pal_net_addr_link(struct addrinfo* tail, struct addrinfo* next) {
+    if (tail) tail->ai_next = next;
+}
+
+void kova_pal_net_addr_free(struct addrinfo* list) {
+    if (!list) return;
+    if (list->ai_flags == KOVA_AI_SYNTHETIC_MAGIC) {
+        struct addrinfo* cur = list;
+        while (cur) {
+            struct addrinfo* next = cur->ai_next;
+            free(cur);
+            cur = next;
+        }
+        return;
+    }
+    freeaddrinfo(list);
+}
+
+bool kova_pal_dns_format_ip(int32_t family, const uint8_t* bytes, char* out, int32_t cap) {
+    if (!bytes || !out || cap <= 0) return false;
+#if defined(_WIN32)
+    int af = (family == 4) ? AF_INET : (family == 6) ? AF_INET6 : 0;
+    if (af == 0) return false;
+    return InetNtopA(af, bytes, out, (size_t)cap) != NULL;
+#else
+    int af = (family == 4) ? AF_INET : (family == 6) ? AF_INET6 : 0;
+    if (af == 0) return false;
+    return inet_ntop(af, bytes, out, (socklen_t)cap) != NULL;
+#endif
+}
+
+int64_t kova_pal_dns_read_file(const char* path, uint8_t* out, size_t max_bytes) {
+    if (!path || !out || max_bytes < 2) return -1;
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+    size_t total = 0;
+    size_t limit = max_bytes - 1;
+    while (total < limit) {
+        size_t got = fread(out + total, 1, limit - total, f);
+        total += got;
+        if (got == 0) break;
+    }
+    fclose(f);
+    out[total] = 0;
+    return (int64_t)total;
 }
 #endif

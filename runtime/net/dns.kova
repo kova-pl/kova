@@ -3,6 +3,9 @@ package rt.net.dns
 import rt.atomic.{atomic_cmpxchg_usize_raw, atomic_fetch_sub_u32, atomic_load_usize,
                  atomic_store_usize, atomic_load_bool, atomic_store_bool}
 import rt.mem.allocation.{calloc, free}
+import rt.net.dns_async.{DNS_MODE_KOVA, DNS_MODE_SYSTEM, STATUS_INTERRUPTED, STATUS_NOT_FOUND,
+                        STATUS_OK, dns_mode, kova_pal_net_addr_free, resolve_addrs_async,
+                        resolve_srv_system, resolve_srv_with_server, resolve_with_server}
 import rt.net.egress.{check, read, write}
 import rt.sync.cancel_layout.{kova_cancel_deadline}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock,
@@ -88,11 +91,17 @@ const JOB_HOST: usize = 56
 fn job_refs(job: usize) -> usize { return job + builtin.size_of[[4]usize]() as usize }
 fn job_abandoned(job: usize) -> usize { return job_refs(job) + 4 }
 
+pub fn free_addrs(address: usize) {
+    if address != 0 {
+        unsafe { kova_pal_net_addr_free(address) }
+    }
+}
+
 fn release(job: usize) {
     if atomic_fetch_sub_u32(job_refs(job), 1) == 1 {
         let addresses = read[usize](job + JOB_ADDRESSES)
         unsafe {
-            if addresses != 0 { freeaddrinfo(addresses) }
+            free_addrs(addresses)
             free(job)
         }
     }
@@ -101,7 +110,7 @@ fn release(job: usize) {
 fn finish(job: usize, addresses: usize) {
     if addresses != 0 {
         if atomic_load_bool(job_abandoned(job), .Acquire) {
-            unsafe { freeaddrinfo(addresses) }
+            free_addrs(addresses)
         } else {
             write[usize](job + JOB_ADDRESSES, addresses)
         }
@@ -316,6 +325,23 @@ pub fn resolve(host: usize, port: i64, udp: bool, mode: i32) -> usize {
     }
     // An IP rule cannot authorize a listener's hostname lookup.
     if mode == BIND && !check(host, port, 0, false) { return 0 }
+    let active_mode = dns_mode()
+    if active_mode != DNS_MODE_SYSTEM {
+        let out_addrs = unsafe { calloc(1, builtin.size_of[usize]() as usize) }
+        if out_addrs != 0 {
+            defer { unsafe { free(out_addrs) } }
+            let async_status = resolve_addrs_async(
+                host, length, port, udp, active_mode, cancel, deadline, out_addrs,
+            )
+            if async_status == STATUS_OK {
+                return read[usize](out_addrs)
+            }
+            if async_status == STATUS_INTERRUPTED ||
+               (async_status == STATUS_NOT_FOUND && active_mode == DNS_MODE_KOVA) {
+                return 0
+            }
+        }
+    }
     let q = queue()
     if builtin.addr(q) == 0 { return 0 }
     let job = create(host, length, text, udp, deadline)
@@ -358,7 +384,7 @@ pub fn burst_for_test() -> i64 {
         let addresses = wait(jobs[i], 0, deadline)
         if addresses != 0 {
             completed += 1
-            unsafe { freeaddrinfo(addresses) }
+            free_addrs(addresses)
         }
     }
     return completed
@@ -371,7 +397,7 @@ pub fn resolve_host(host: usize, port: i64) -> usize {
     if addresses == 0 { return empty }
     let buffer = unsafe { calloc(1, HOST_CAPACITY) }
     if buffer == 0 {
-        unsafe { freeaddrinfo(addresses) }
+        free_addrs(addresses)
         return empty
     }
     defer { unsafe { free(buffer) } }
@@ -381,7 +407,7 @@ pub fn resolve_host(host: usize, port: i64) -> usize {
         if check(host, port, addr, false) && unsafe { kova_pal_net_name(addr, buffer, 1025) } {
             let extra = unsafe { strlen(buffer) } + 1
             if extra > (~(0 as usize)) - size {
-                unsafe { freeaddrinfo(addresses) }
+                free_addrs(addresses)
                 return empty
             }
             size += extra
@@ -405,6 +431,55 @@ pub fn resolve_host(host: usize, port: i64) -> usize {
         }
         write[u8](result + (if used == 0 { 0 } else { used - 1 }), 0)
     }
-    unsafe { freeaddrinfo(addresses) }
+    free_addrs(addresses)
     return if result == 0 { empty } else { result }
+}
+
+pub fn current_dns_mode() -> i32 {
+    return dns_mode()
+}
+
+pub fn resolve_host_with_server(
+    host: usize,
+    server_ip: usize,
+    server_port: i64,
+    timeout_ms: i64,
+    attempts: i64,
+) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if host == 0 || !check(host, 0, 0, true) { return empty }
+    let cancel = unsafe { keel_cancel_current() }
+    if unsafe { keel_task_is_canceled() || keel_cancel_is_canceled(cancel) } { return empty }
+    let now = unsafe { keel_monotonic_now_ns() }
+    let deadline = effective_deadline(cancel, now)
+    if deadline <= now { return empty }
+    return resolve_with_server(host, server_ip, server_port, timeout_ms, attempts, cancel, deadline)
+}
+
+pub fn resolve_srv(name: usize) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if name == 0 || !check(name, 0, 0, true) { return empty }
+    let cancel = unsafe { keel_cancel_current() }
+    if unsafe { keel_task_is_canceled() || keel_cancel_is_canceled(cancel) } { return empty }
+    let now = unsafe { keel_monotonic_now_ns() }
+    let deadline = effective_deadline(cancel, now)
+    if deadline <= now { return empty }
+    return resolve_srv_system(name, cancel, deadline)
+}
+
+pub fn resolve_srv_custom(
+    name: usize,
+    server_ip: usize,
+    server_port: i64,
+    timeout_ms: i64,
+    attempts: i64,
+) -> usize {
+    let empty = unsafe { kova_core_empty_cstr() }
+    if name == 0 || !check(name, 0, 0, true) { return empty }
+    let cancel = unsafe { keel_cancel_current() }
+    if unsafe { keel_task_is_canceled() || keel_cancel_is_canceled(cancel) } { return empty }
+    let now = unsafe { keel_monotonic_now_ns() }
+    let deadline = effective_deadline(cancel, now)
+    if deadline <= now { return empty }
+    return resolve_srv_with_server(name, server_ip, server_port, timeout_ms, attempts, cancel, deadline)
 }
