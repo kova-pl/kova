@@ -160,6 +160,17 @@ fn wrong(p: Point, c: Color, v: Option[i32], a: [2]i32, xs: []i32) -> i32 {
         self.assertEqual(model["v.is_some"], "false")
         self.assertEqual(model["c.Red.0"], "0")
 
+    def test_replay_uses_verified_snapshot(self):
+        # Simulate an editor saving the file while the solver is running.
+        self.install('echo "package example" > "${0%/*}/example.kova"\nexec z3 "$@"\n')
+        report = self.verify("""
+@ensures(result == x)
+fn wrong(x: i32) -> i32 { return 0 }
+""", "--replay-counterexamples", code=10)
+        self.assertEqual(self.src.read_text(), "package example\n")
+        failed = next(r for r in report["results"] if r["status"] == "failed")
+        self.assertEqual(failed["replay"]["status"], "confirmed")
+
     def test_durable_repro(self):
         src = """
 fn unrelated() -> i32 {
