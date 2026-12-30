@@ -1,63 +1,95 @@
-; Integer abstraction, one resource; old generation liabilities remain in stale.
-; The following queries negate preservation for each listed transition.
+; One fungible resource. R is reserved capacity. Retired tickets
+; remain in outstanding. Counts assume disjoint owner classes.
 (set-logic QF_LIA)
 (declare-const P Int)
 (declare-const H Int)
 (declare-const R Int)
 (declare-const T Int)
-(declare-const reservation Int)
-(declare-const lease Int)
-(declare-const stale Int)
-(define-fun inv ((t Int) (r Int) (l Int) (s Int)) Bool
-  (and (<= 0 t) (<= t H) (<= 0 r) (<= 0 l) (<= 0 s)
-       (<= (+ r l s) H) (<= 0 R) (<= (+ H R) P)))
-(assert (inv T reservation lease stale))
-; A successful reserve can use only current target capacity.
+(declare-const target Int)
+(declare-const r Int)
+(declare-const l Int)
+(declare-const s Int)
+(declare-const n Int)
+(declare-const amount Int)
+(declare-const ticket Int)
+(declare-const request Int)
+(declare-const generation Int)
+(declare-const origin Int)
+(define-fun inv ((t Int) (a Int) (b Int) (c Int) (total Int)) Bool
+ (and (<= 0 t H) (<= 0 a) (<= 0 b) (<= 0 c)
+      (= total (+ a b c)) (<= total H) (<= 0 R) (<= (+ H R) P)))
+(assert (and (<= 0 H) (<= 0 R) (<= (+ H R) P) (> amount 0)))
+(define-fun pre () Bool (inv T r l s n))
+(define-fun debit () Int (ite (and (= request ticket) (= origin generation)) amount 0))
+
+(echo "initial")
+(push)
+(assert (not (inv H 0 0 0 0)))
+(check-sat)
+(pop)
+
 (echo "reserve")
 (push)
-(assert (< (+ reservation lease stale) T))
-(assert (not (inv T (+ reservation 1) lease stale)))
+(assert (and pre (<= (+ n amount) T) (not (inv T (+ r amount) l s (+ n amount)))))
 (check-sat)
 (pop)
-; Transfer does not create a unit.
+
 (echo "transfer")
 (push)
-(assert (> reservation 0))
-(assert (not (inv T (- reservation 1) (+ lease 1) stale)))
+(assert (and pre (<= amount r) (not (inv T (- r amount) (+ l amount) s n))))
 (check-sat)
 (pop)
-; Failed publication rolls back the reservation.
+
 (echo "failed-publication")
 (push)
-(assert (> reservation 0))
-(assert (not (inv T (- reservation 1) lease stale)))
+(assert (and pre (<= amount r) (not (inv T (- r amount) l s (- n amount)))))
 (check-sat)
 (pop)
-; Retirement reclassifies, never forgives, old live obligations.
+
 (echo "retire")
 (push)
-(assert (not (inv T 0 0 (+ stale reservation lease))))
+(assert (and pre (not (inv T 0 0 (+ s r l) n))))
 (check-sat)
 (pop)
-; A stale release settles exactly one old obligation.
+
 (echo "stale-settlement")
 (push)
-(assert (> stale 0))
-(assert (not (inv T reservation lease (- stale 1))))
+(assert (and pre (<= amount s) (not (inv T r l (- s amount) (- n amount)))))
 (check-sat)
 (pop)
-; Duplicate release is a no-op after the relevant obligation is absent.
+
+(echo "release")
+(push)
+(assert (and pre (<= amount l) (not (inv T r (- l debit) s (- n debit)))))
+(check-sat)
+(pop)
+
 (echo "duplicate-release")
 (push)
-(assert (= stale 0))
-(assert (not (inv T reservation lease stale)))
+(assert (and pre (distinct ticket request) (distinct (- n debit) n)))
 (check-sat)
 (pop)
-; Shrink does not revoke existing liabilities; it only constrains new reserves.
-(echo "target-shrink")
-(declare-const T2 Int)
+
+(echo "wrong-generation")
 (push)
-(assert (and (<= 0 T2) (<= T2 T)))
-(assert (not (inv T2 reservation lease stale)))
+(assert (and pre (distinct origin generation) (distinct (- l debit) l)))
+(check-sat)
+(pop)
+
+(echo "target-shrink")
+(push)
+(assert (and pre (<= 0 target T) (not (inv target r l s n))))
+(check-sat)
+(pop)
+
+(echo "target-growth")
+(push)
+(assert (and pre (<= T target H) (not (inv target r l s n))))
+(check-sat)
+(pop)
+
+(echo "blocked-above-target")
+(push)
+(assert (and pre (> n T) (<= (+ n amount) T)))
 (check-sat)
 (pop)
