@@ -1,4 +1,5 @@
 #include "rt_sched_sysmon.h"
+#include "kova/runtime/rt_sync.h"
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -206,9 +207,75 @@ static void test_spare_retirement(void) {
     keel_ws_sched_destroy(pool);
 }
 
+typedef struct {
+    frame_t frame;
+    keel_mpmc_chan_t* channel;
+    int64_t slot;
+    bool pin;
+    atomic_bool armed;
+} receiver_t;
+
+static void arm_receiver(void* arg) {
+    receiver_t* r = arg;
+    CHECK(kova_running_spare && !r->frame.polls++);
+    r->frame.owner = keel_os_thread_id();
+    if (r->pin) keel_sl_pin_current();
+    CHECK(keel_sl_chan_recv_arm((intptr_t)r->channel, (intptr_t)&r->slot) == KEEL_SL_PENDING);
+    keel_sl_task_layout_t* task = keel_sl_current_ctx()->sched_task_view;
+    keel_sl_sched_layout_t* sched = (void*)(uintptr_t)task->sched;
+    kova_sched_park_t* park = (void*)(uintptr_t)sched->park;
+    atomic_store(&r->armed, true);
+    /* Destroy is the only sleeper. Keep the poll running through its first
+     * scan without establishing a happens-before edge back to unbind. */
+    while (!atomic_load_explicit(&park->sleepers, memory_order_relaxed))
+        CHECK(keel_monotonic_now_ns() < until);
+}
+
+static void drop_receiver(void* arg) {
+    receiver_t* r = arg;
+    keel_sl_task_layout_t* task = keel_sl_current_ctx()->sched_task_view;
+    CHECK(kova_running_spare);
+    CHECK(task->run.pin == (r->pin ? (uintptr_t)kova_running_spare->physical : 0));
+    drop_frame(&r->frame);
+}
+
+static void test_channel_shutdown(bool pin) {
+    until = keel_monotonic_now_ns() + 3000000000;
+    atomic_store(&blocked, false);
+    atomic_store(&release, false);
+    atomic_store(&dropped, false);
+    keel_sched_options_t options = {.compensation_limit = 1};
+    keel_ws_sched_t* pool = kova_ws_create_with_options(1, 4, &options);
+    CHECK(pool);
+    keel_sl_sched_t* sl = kova_sl_attach(pool, 4);
+    CHECK(sl && !keel_ws_sched_spawn(pool, block_owner, NULL));
+    while (!atomic_load(&blocked)) CHECK(keel_monotonic_now_ns() < until);
+    receiver_t r = {.frame = {.resume = arm_receiver, .destroy = drop_receiver},
+                    .channel = keel_mpmc_chan_create(0), .pin = pin};
+    CHECK(r.channel && !keel_sl_sched_spawn(sl, entry, &r));
+    while (!atomic_load(&r.armed)) CHECK(keel_monotonic_now_ns() < until);
+
+    /* Mirror retirement's gated pin read for TSan builds where the Kova
+     * scheduler itself is uninstrumented. */
+    keel_sl_sched_layout_t* sched = (void*)sl;
+    keel_os_mutex_t* gate = (void*)(uintptr_t)sched->gate;
+    keel_os_mutex_lock(gate);
+    keel_sl_task_layout_t* waiter = (void*)(uintptr_t)sched->wait_head;
+    CHECK(waiter && waiter->run.wait_armed && !waiter->run.pin);
+    keel_os_mutex_unlock(gate);
+    keel_sl_sched_destroy(sl);
+    CHECK(atomic_load(&dropped) && r.frame.polls == 1);
+    atomic_store(&release, true);
+    keel_ws_sched_destroy(pool);
+    CHECK(!keel_mpmc_chan_try_send(r.channel, 1));
+    keel_mpmc_chan_destroy(r.channel);
+}
+
 int main(void) {
     test_yielding_pin();
     test_cancel_pin();
     test_spare_retirement();
+    test_channel_shutdown(false);
+    test_channel_shutdown(true);
     return 0;
 }
