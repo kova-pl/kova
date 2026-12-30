@@ -88,11 +88,19 @@ def percentile(values, p):
     return values[max(0, math.ceil(p * len(values)) - 1)]
 
 
-def summarize(arrivals, duration_seconds, deadline_ns):
-    if duration_seconds <= 0 or deadline_ns <= 0:
-        raise ValueError("duration and deadline must be positive")
+def summarize(arrivals, duration_seconds, deadline_ns, max_lag_ns):
+    if (not math.isfinite(duration_seconds) or duration_seconds <= 0
+            or not isinstance(deadline_ns, int) or isinstance(deadline_ns, bool) or deadline_ns <= 0
+            or not isinstance(max_lag_ns, int) or isinstance(max_lag_ns, bool) or max_lag_ns < 0):
+        raise ValueError("positive duration and deadline and nonnegative lag required")
+    window_ns = round(duration_seconds * 1_000_000_000)
+    if window_ns <= 0:
+        raise ValueError("measurement window must be at least one nanosecond")
     latencies = [a.completed_ns - a.scheduled_ns for a in arrivals if a.success and a.completed_ns is not None]
     return {
+        "window_ns": window_ns,
+        "max_lag_ns": max_lag_ns,
+        "deadline_ns": deadline_ns,
         "arrivals": len(arrivals),
         "rejected_or_failed": len(arrivals) - len(latencies),
         "on_time_per_second": sum(v <= deadline_ns for v in latencies) / duration_seconds,

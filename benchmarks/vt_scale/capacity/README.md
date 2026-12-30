@@ -4,7 +4,8 @@
 Each scheduled request gets a dispatch timestamp; a full bounded queue records
 an unsuccessful request instead of hiding it. A run is invalid if any dispatch
 lag exceeds its configured tolerance. Latency is measured from scheduled time.
-The caller must choose and report a lag tolerance and measurement window. The
+Each summary records the validated `window_ns`, `max_lag_ns`, and
+`deadline_ns` supplied by the caller; these fields are required in reports. The
 queue holds up to `concurrency` waiting requests in addition to active workers.
 The operation callback must finish; there is no timeout or cancellation support.
 

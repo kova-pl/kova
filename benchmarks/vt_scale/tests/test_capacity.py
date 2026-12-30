@@ -49,9 +49,16 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(len(results), 10)
         self.assertGreater(sum(not a.success for a in results), 0)
 
+    def test_summary_preserves_and_validates_measurement_parameters(self):
+        summary = core.summarize([], 0.5, 100, 25)
+        self.assertEqual((summary["window_ns"], summary["deadline_ns"], summary["max_lag_ns"]), (500_000_000, 100, 25))
+        for duration, deadline, lag in [(0, 1, 0), (float("nan"), 1, 0), (1, 0, 0), (1, 1, -1)]:
+            with self.assertRaises(ValueError):
+                core.summarize([], duration, deadline, lag)
+
     def test_debt_growth_invalidates_low_latency(self):
         arrivals = [core.Arrival(0, 0, 1, True)] * 10
-        summary = core.summarize(arrivals, 1, 10)
+        summary = core.summarize(arrivals, 1, 10, 5)
         sla = dict(throughput=10, p99_ns=10, p999_ns=10)
         self.assertFalse(core.sustainable(summary, True, [{'bytes': 1}, {'bytes': 2}, {'bytes': 3}], ['bytes'], sla))
         self.assertTrue(core.sustainable(summary, True, [{'bytes': 3}, {'bytes': 2}, {'bytes': 1}], ['bytes'], sla))
@@ -69,7 +76,7 @@ class ReverseSizingTests(unittest.TestCase):
         cls.report = report
 
     def test_select_requires_stable_debt(self):
-        summary = core.summarize([core.Arrival(0, 0, 1, True)] * 10, 1, 10)
+        summary = core.summarize([core.Arrival(0, 0, 1, True)] * 10, 1, 10, 5)
         sla = dict(throughput=10, p99_ns=10, p999_ns=10)
         bad = dict(configuration=dict(concurrency=1, memory_bytes=1, compaction_budget=1),
                    generator_valid=True, summary=summary, cycles=[{'bytes': 1}, {'bytes': 2}, {'bytes': 3}], debt_dimensions=['bytes'])
