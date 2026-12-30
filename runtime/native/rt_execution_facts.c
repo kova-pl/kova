@@ -40,7 +40,7 @@ void kova_meter_transition(KovaExecutionMeter* m, KovaExecutionPhase next,
         if (m->phase == KOVA_DROP) charge(m, KOVA_FACT_DROP, &v->cascade_drop_ns, cpu);
     }
     if (next == KOVA_RUNNING && waiting(m->phase)) v->fuel = m->quantum;
-    if (next != KOVA_READY) v->capabilities = 0;
+    if (next != KOVA_READY && next != KOVA_PARKED) v->capabilities = 0;
     m->phase = next;
     m->start = waiting(next) ? wall : cpu;
 }
@@ -123,6 +123,14 @@ void kova_execution_phase(uintptr_t task, KovaExecutionPhase next) {
 static Slot* current(void) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     return ctx && ctx->sched_task_view ? lookup((uintptr_t)ctx->sched_task_view, false) : NULL;
+}
+
+/* Called synchronously by the publishing owner before queue transfer. */
+bool kova_execution_ready_snapshot(uintptr_t task, KovaExecutionFactsViewV1* out) {
+    Slot* slot = lookup(task, false);
+    if (!slot || slot->meter->phase != KOVA_READY) return false;
+    *out = slot->meter->view;
+    return true;
 }
 
 bool kova_execution_read(KovaExecutionFactsViewV1* out) {
