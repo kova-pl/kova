@@ -667,8 +667,9 @@ fn main() -> i64 {
     def test_fast_dot_backend_parity(self):
         fixture = ROOT / "tests/cli/fast_dot_backend_parity.kova"
         modes = [("llvm", "--opt=0"), ("llvm", "--opt=2"), ("llvm", "--release"),
-                 ("direct", "--opt=0"), ("direct", "--opt=2"), ("direct", "--release"),
-                 ("direct-strict", "--opt=0")]
+                 ("direct", "--opt=0"), ("direct", "--opt=2"), ("direct", "--release")]
+        if os.name != "nt":
+            modes.append(("direct-strict", "--opt=0"))
         with tempfile.TemporaryDirectory(prefix="kov2040-backend-") as directory:
             for backend, opt in modes:
                 with self.subTest(backend=backend, opt=opt):

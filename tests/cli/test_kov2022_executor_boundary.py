@@ -22,6 +22,8 @@ if not args.probe and not args.skip_probe:
     parser.error("a runtime probe is required unless --skip-probe is specified")
 KOVA = Path(args.kova).resolve()
 PROBE = Path(args.probe).resolve() if args.probe else None
+if PROBE and os.name == "nt" and PROBE.suffix.lower() != ".exe":
+    PROBE = PROBE.with_suffix(".exe")
 sys.argv[1:] = remaining
 
 def _no_unsupported_evidence(record):
