@@ -1,0 +1,66 @@
+package stage1.progress.work_cost
+
+import stage1.progress.total_effect.{CallGraph, EFFECT_UNKNOWN}
+import stage1.storage.vec.{DomainVec}
+
+// Static instruction units, not elapsed time. N bounds the trip count of
+// every counted loop in the call tree. A second symbolic factor is nonlinear.
+pub struct WorkCost {
+    pub known: bool,
+    pub constant: i64,
+    pub linear: i64,
+}
+
+pub fn unknown_work() -> WorkCost {
+    return WorkCost { known: false, constant: 0, linear: 0 }
+}
+
+pub fn fixed_work(units: i64) -> WorkCost {
+    if units < 0 { return unknown_work() }
+    return WorkCost { known: true, constant: units, linear: 0 }
+}
+
+pub fn add_work(a: WorkCost, b: WorkCost) -> WorkCost {
+    let limit: i64 = 9223372036854775807
+    if !a.known || !b.known || a.constant < 0 || b.constant < 0 || a.linear < 0 || b.linear < 0 ||
+       a.constant > limit - b.constant || a.linear > limit - b.linear { return unknown_work() }
+    return WorkCost { known: true, constant: a.constant + b.constant, linear: a.linear + b.linear }
+}
+
+// Charge the entire body once for setup/exit and once per iteration.
+// This also covers calls outside the loop without requiring path analysis.
+pub fn counted_work(body: WorkCost) -> WorkCost {
+    if !body.known || body.linear != 0 || body.constant < 0 { return unknown_work() }
+    return WorkCost { known: true, constant: body.constant, linear: body.constant }
+}
+
+// Kahn traversal from leaves. Recursive components and all their callers
+// never reach zero pending edges, so their result stays Unknown.
+pub fn close_work(graph: CallGraph, local: DomainVec[WorkCost], counted: DomainVec[bool]) -> DomainVec[WorkCost] {
+    let pending = graph.pending.clone()
+    let sums = local.clone()
+    let ready = DomainVec[i64].new()
+    defer pending.destroy()
+    defer sums.destroy()
+    defer ready.destroy()
+    let rows = DomainVec[WorkCost].new()
+    for i in 0..graph.local.len() {
+        rows.push(unknown_work())
+        if pending.index_get(i) == 0 { ready.push(i) }
+    }
+    while let Some(id) = ready.pop() {
+        let mut cost = sums.index_get(id)
+        if (graph.local.index_get(id).flags & EFFECT_UNKNOWN) != 0 { cost = unknown_work() }
+        if counted.index_get(id) { cost = counted_work(cost) }
+        rows.set(id, cost)
+        let parents = graph.callers.index_get(id)
+        for i in 0..parents.len() {
+            let p = parents.index_get(i)
+            sums.set(p, add_work(sums.index_get(p), cost))
+            let left = pending.index_get(p) - 1
+            pending.set(p, left)
+            if left == 0 { ready.push(p) }
+        }
+    }
+    return rows
+}
