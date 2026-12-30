@@ -1195,7 +1195,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1]
+        shard: [1, 2, 3, 4]
     env:
       BUILD_DIR: build/linux-x64-release
       BUILD_JOB: linux-x64-build
@@ -1263,21 +1263,53 @@ jobs:
             --fallback-tag "$CACHE_PREFIX" --target-dir "$RUNNER_TEMP/kova-ci-cas"
 
       - &linux-z3
-        name: Install Z3 for proof tests
+        name: Install Z3 5.4.1 for proof tests
         run: |
-          if ! command -v z3 >/dev/null; then
-            if [[ "$(id -u)" == 0 ]]; then
-              apt_prefix=()
-            elif command -v sudo >/dev/null; then
-              apt_prefix=(sudo)
-            else
-              echo 'Cannot install z3 without root or sudo.' >&2
-              exit 1
-            fi
-            "${apt_prefix[@]}" apt-get update
-            "${apt_prefix[@]}" apt-get install -y --no-install-recommends z3
+          z3_dir="$RUNNER_TEMP/z3-5.4.1/bin"
+          if ! command -v z3 >/dev/null || ! z3 --version | grep -q '5\.4\.1'; then
+            python3 - "$z3_dir" <<'PY'
+          import hashlib, os, sys, urllib.request, zipfile
+
+          out_dir = sys.argv[1]
+          url = "https://github.com/Z3Prover/z3/releases/download/z3-5.4.1/z3-5.4.1-x64-glibc-2.39.zip"
+          expected_sha256 = "b548bac48ef2452b4e09ea2945cf4b011d5f43fcf39e4799df268ee7e0769d85"
+          archive = os.path.join(os.path.dirname(out_dir), "z3-5.4.1-x64-glibc-2.39.zip")
+
+          os.makedirs(out_dir, exist_ok=True)
+          urllib.request.urlretrieve(url, archive)
+          h = hashlib.sha256()
+          with open(archive, "rb") as f:
+              for chunk in iter(lambda: f.read(1 << 20), b""):
+                  h.update(chunk)
+          actual = h.hexdigest()
+          if actual != expected_sha256:
+              raise SystemExit(f"Z3 sha256 mismatch: expected {expected_sha256}, got {actual}")
+
+          extracted = False
+          with zipfile.ZipFile(archive) as zf:
+              for info in zf.infolist():
+                  name = info.filename
+                  if "/bin/" not in name or name.endswith("/"):
+                      continue
+                  rel = name.split("/bin/", 1)[1]
+                  if not rel or ".." in rel.split("/"):
+                      continue
+                  dest = os.path.join(out_dir, rel)
+                  os.makedirs(os.path.dirname(dest), exist_ok=True)
+                  with zf.open(info) as src, open(dest, "wb") as dst:
+                      dst.write(src.read())
+                  if os.path.basename(dest) == "z3" or ".so" in os.path.basename(dest):
+                      os.chmod(dest, 0o755)
+                  if os.path.basename(dest) == "z3":
+                      extracted = True
+          if not extracted:
+              raise SystemExit("Z3 binary not found under */bin/ in archive")
+          os.unlink(archive)
+          PY
+            printf '%s\n' "$z3_dir" >> "$GITHUB_PATH"
+            export PATH="$z3_dir:$PATH"
           fi
-          z3 --version
+          z3 --version | tee /dev/stderr | grep -q '5\.4\.1'
 
       - name: Test Stage-1, external std imports, and native libraries
         env:
