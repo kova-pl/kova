@@ -1,3 +1,4 @@
+# verify_cmd: python3 -B -m unittest benchmarks/vt_scale/test_abba.py benchmarks/vt_scale/tests/test_vt_scale.py benchmarks/vt_scale/tests/test_capacity.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 """Run paired VT-Next-4 ABBA benchmarks and marginal memory audits."""
 
 from __future__ import annotations
