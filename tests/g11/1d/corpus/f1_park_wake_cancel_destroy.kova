@@ -1,5 +1,5 @@
 package main
-import std.task.{TaskMgr, TaskScope}
+import std.task.{TaskMgr, TaskScope, LimitMgr}
 import std.sync.{Channel}
 import std.time.{Deadline}
 import std.bytes.bytesize.{ByteSize}
@@ -12,7 +12,8 @@ fn parked(mgr: TaskMgr) -> i64 {
     let mut owner = mgr
     let mut raw: [7]i64 = [0; 7]
     unsafe {
-        keel_vthread_pressure_snapshot(*ptr.from_addr[*const i64](builtin.addr(builtin.stack_addr(owner))), builtin.addr(builtin.stack_addr(raw)))
+        let word = *ptr.from_addr[*const i64](builtin.addr(builtin.stack_addr(owner)))
+        keel_vthread_pressure_snapshot(word, builtin.addr(builtin.stack_addr(raw)))
     }
     return raw[3]
 }
@@ -35,19 +36,22 @@ fn replay(wake_first: bool) {
     defer events.destroy()
     let probe = Probe { events: events }
     let children = TaskScope.new(mgr, Deadline.none())
+    let stop = children.handle()
+    let owner = LimitMgr.from_scope(move children, 1)
     assert_eq(parked(mgr), 0)
-    assert(children.spawn(move || {
+    assert(owner.spawn(move || {
         defer probe.drop()
         let _ = gate.recv()
     }).is_ok())
     let _ = mgr.pump(1)
     for i in 0..1000000 { if parked(mgr) != 0 { break } }
     assert_eq(parked(mgr), 1)
-    if !wake_first { children.cancel() }
+    if !wake_first { stop.cancel() }
     assert(gate.send(1).is_ok())
-    children.cancel()
+    stop.cancel()
+    // Destruction drives local cancellation while the frame is still live.
+    owner.destroy()
     assert(mgr.join(Deadline.none()))
-    children.destroy()
     assert_eq(parked(mgr), 0)
     assert_eq(mgr.active(), 0)
     assert_eq(events.try_recv() catch { -1 }, 1)
