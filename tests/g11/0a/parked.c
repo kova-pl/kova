@@ -6,6 +6,7 @@ _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask ABI
 extern int32_t kova_sl_local_step(keel_sl_sched_t*);
 extern void kova_sl_pressure_snapshot(void*, int64_t*);
 extern void kova_sl_wait_wake(void*, int32_t);
+extern int32_t kova_sl_wait_wake_gen(void*, int32_t, uint32_t);
 extern void kova_sl_park_link_task(void*);
 extern void kova_sl_park_unlink_task(void*);
 
@@ -30,6 +31,7 @@ typedef struct {
     keel_sl_resume_fn_t resume;
     keel_sl_destroy_fn_t destroy;
     keel_sl_task_layout_t* task;
+    uint32_t gen;
     int mode;
     bool destroyed;
 } Probe;
@@ -39,7 +41,8 @@ static void resume(void* arg) {
     if (p->task) { p->resume = NULL; return; }
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     p->task = ctx->sched_task_view;
-    if (p->mode == 0) kova_sl_wait_wake(p->task, 0); // abort before link
+    p->gen = kova_sl_task_begin_wait_gen(ctx);
+    if (p->mode == 0) kova_sl_wait_wake_gen(p->task, 0, p->gen); // abort before link
     keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, p->mode == 3 ? 1 : 0, NULL, NULL);
 }
 static void destroy(void* arg) {
@@ -57,7 +60,7 @@ static void* entry(void* arg) { return arg; }
 int main(void) {
     for (int mode = 0; mode <= 5; ++mode) {
         keel_sl_sched_t* s = keel_sl_sched_create_local(2);
-        Probe p = {resume, destroy, NULL, mode, false};
+        Probe p = {resume, destroy, NULL, 0, mode, false};
         assert(s && !keel_sl_sched_spawn(s, entry, &p));
         assert(kova_sl_local_step(s) == 1);
         check(s, mode != 0);
@@ -72,12 +75,12 @@ int main(void) {
             assert(kova_mail_task(kova_mail_poll(&mailbox)) == p.task);
             check(s, 1);
             int32_t status = mode == 1 ? 0 : -1073741824;
-            kova_sl_wait_wake(p.task, status);
-            kova_sl_wait_wake(p.task, status);
+            kova_sl_wait_wake_gen(p.task, status, p.gen);
+            kova_sl_wait_wake_gen(p.task, status, p.gen);
         } else if (mode == 3) {
             assert(kova_sl_local_step(s) == 1); // timer promotion
             check(s, 0);
-            kova_sl_wait_wake(p.task, 1);
+            kova_sl_wait_wake_gen(p.task, 1, p.gen);
         } else if (mode == 4) {
             // Exclusive fixture ownership simulates a handoff. Production
             // worker steals stay on the same scheduler.
@@ -91,7 +94,7 @@ int main(void) {
             check(dst, 0);
             p.task->sched = (uintptr_t)s;
             keel_sl_sched_destroy(dst);
-            kova_sl_wait_wake(p.task, 0);
+            kova_sl_wait_wake_gen(p.task, 0, p.gen);
         }
         if (mode != 5) {
             check(s, 0);

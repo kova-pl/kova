@@ -5,7 +5,7 @@
 #include <stdio.h>
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%d %s\n", __LINE__, #x); abort(); } } while (0)
 extern int32_t kova_sl_local_step(keel_sl_sched_t*);
-extern void kova_sl_wait_wake(void*, int32_t);
+extern int32_t kova_sl_wait_wake_gen(void*, int32_t, uint32_t);
 
 static void work(void) {
     // GetThreadTimes can advance in scheduler ticks.
@@ -316,7 +316,7 @@ int main(void) {
         CHECK(kova_sl_local_step(s) == 1 && p.polls == 3);
         work();
         if (!cancel) {
-            kova_sl_wait_wake(p.task, 0);
+            kova_sl_wait_wake_gen(p.task, 0, kova_sl_task_wait_gen(p.task));
             CHECK(kova_sl_local_step(s) == 1 && p.polls == 4);
         }
         keel_sl_sched_destroy(s);

@@ -2344,7 +2344,11 @@ static void sl_drain_repoll_while_blocked(SlDrainTestArg* arg, int repolls) {
     keel_task_ctx_t* parent_ctx = test_load_explicit(&arg->parent_ctx, TEST_ACQUIRE);
     CHECK(0, parent_ctx != NULL);
     for (int i = 0; i < repolls; ++i) {
-        keel_sl_park_notify(parent_ctx, 0, 0);
+        extern void* kova_sl_ctx_sched_task(keel_task_ctx_t* ctx);
+        extern uint32_t kova_sl_task_wait_gen(void* view);
+        extern int32_t kova_sl_wait_wake_gen(void* task, int32_t status, uint32_t expected_gen);
+        void* view = kova_sl_ctx_sched_task(parent_ctx);
+        (void)kova_sl_wait_wake_gen(view, 0, kova_sl_task_wait_gen(view));
         sleep_ms(5);
         CHECK(0, !test_load_explicit(&arg->child_exited, TEST_ACQUIRE));
         CHECK(0, !test_load_explicit(&arg->parent_done, TEST_ACQUIRE));
@@ -2456,7 +2460,14 @@ static void test_stackless_uninterruptible_drains(void) {
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 2);
         sleep_ms(35);
-        keel_sl_park_notify(test_load_explicit(&arg.parent_ctx, TEST_ACQUIRE), 0, 0);
+        {
+            extern void* kova_sl_ctx_sched_task(keel_task_ctx_t* ctx);
+            extern uint32_t kova_sl_task_wait_gen(void* view);
+            extern int32_t kova_sl_wait_wake_gen(void* task, int32_t status, uint32_t expected_gen);
+            keel_task_ctx_t* parent_ctx = test_load_explicit(&arg.parent_ctx, TEST_ACQUIRE);
+            void* view = kova_sl_ctx_sched_task(parent_ctx);
+            (void)kova_sl_wait_wake_gen(view, 0, kova_sl_task_wait_gen(view));
+        }
         sleep_ms(5);
         CHECK(0, !test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
         test_semaphore_post(&arg.release_child);
@@ -2483,7 +2494,14 @@ static void test_stackless_uninterruptible_drains(void) {
         CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
         sl_drain_repoll_while_blocked(&arg, 2);
         sleep_ms(25);
-        keel_sl_park_notify(test_load_explicit(&arg.parent_ctx, TEST_ACQUIRE), 0, 0);
+        {
+            extern void* kova_sl_ctx_sched_task(keel_task_ctx_t* ctx);
+            extern uint32_t kova_sl_task_wait_gen(void* view);
+            extern int32_t kova_sl_wait_wake_gen(void* task, int32_t status, uint32_t expected_gen);
+            keel_task_ctx_t* parent_ctx = test_load_explicit(&arg.parent_ctx, TEST_ACQUIRE);
+            void* view = kova_sl_ctx_sched_task(parent_ctx);
+            (void)kova_sl_wait_wake_gen(view, 0, kova_sl_task_wait_gen(view));
+        }
         sleep_ms(5);
         CHECK(0, !test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
         test_semaphore_post(&arg.release_child);

@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(cond)                                                            \
     do {                                                                       \
@@ -15,6 +16,10 @@
     } while (0)
 
 extern void kova_sl_wait_wake(void* task, int32_t status);
+extern int32_t kova_sl_wait_wake_gen(void* task, int32_t status, uint32_t expected_gen);
+extern int32_t kova_sl_wait_wake_cancel(void* task);
+extern void* keel_offload_pool_create(size_t workers, size_t queue_cap);
+extern void keel_offload_pool_destroy(void* pool);
 
 enum {
     WORKERS = 8,
@@ -55,6 +60,7 @@ typedef struct {
     keel_sl_resume_fn_t resume;
     keel_sl_destroy_fn_t destroy;
     void* task;
+    uint32_t gen;
     atomic_int in_poll;
     atomic_int polls;
     atomic_int drops;
@@ -132,9 +138,11 @@ static void park_resume(void* raw) {
     poll_enter(&task->in_poll);
     int poll = atomic_fetch_add_explicit(&task->polls, 1, memory_order_relaxed);
     if (poll == 0) {
-        task->task = keel_sl_current_ctx()->sched_task_view;
+        keel_task_ctx_t* ctx = keel_sl_current_ctx();
+        task->task = ctx->sched_task_view;
+        task->gen = kova_sl_task_begin_wait_gen(ctx);
         atomic_store_explicit(&task->arm_published, 1, memory_order_release);
-        if (keel_sl_park_commit(keel_sl_current_ctx(), KEEL_SL_PARK_WAIT_OP, 0, NULL, NULL) !=
+        if (keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, 0, NULL, NULL) !=
             KEEL_POLL_PENDING)
             atomic_fetch_add_explicit(&unexpected_events, 1, memory_order_relaxed);
     } else if (poll == 1) {
@@ -226,7 +234,7 @@ static void* waker_main(void* raw) {
             if (keel_monotonic_now_ns() >= limit) abort();
             keel_wait_spin_yield();
         }
-        kova_sl_wait_wake(park_tasks[i].task, WAKE_STATUS);
+        CHECK(kova_sl_wait_wake_gen(park_tasks[i].task, WAKE_STATUS, park_tasks[i].gen) == 1);
     }
     return NULL;
 }
@@ -466,8 +474,268 @@ static void shutdown_park_race(int64_t baseline_active) {
     free(tasks);
 }
 
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_sl_task_layout_t* task;
+    uint32_t gen_a;
+    uint32_t gen_b;
+    atomic_int polls;
+    atomic_int drops;
+} gen_guard_task_t;
+
+static void gen_guard_destroy(void* raw) {
+    gen_guard_task_t* t = raw;
+    atomic_fetch_add_explicit(&t->drops, 1, memory_order_relaxed);
+}
+
+static void gen_guard_resume(void* raw) {
+    gen_guard_task_t* t = raw;
+    keel_task_ctx_t* ctx = keel_sl_current_ctx();
+    int poll = atomic_fetch_add_explicit(&t->polls, 1, memory_order_relaxed);
+    if (poll == 0) {
+        t->task = ctx->sched_task_view;
+        t->gen_a = kova_sl_task_begin_wait_gen(ctx);
+        CHECK(t->gen_a != 0u);
+        keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, 0, NULL, NULL);
+    } else if (poll == 1) {
+        CHECK(keel_sl_last_status() == 111);
+        kova_sl_task_invalidate_wait_gen(ctx, t->gen_a);
+        t->gen_b = kova_sl_task_begin_wait_gen(ctx);
+        CHECK(t->gen_b != 0u && t->gen_b != t->gen_a);
+        keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, 0, NULL, NULL);
+    } else if (poll == 2) {
+        CHECK(keel_sl_last_status() == 222);
+        t->resume = NULL;
+    } else {
+        abort();
+    }
+}
+
+static void* gen_guard_entry(void* raw) {
+    gen_guard_task_t* t = raw;
+    t->resume = gen_guard_resume;
+    t->destroy = gen_guard_destroy;
+    return t;
+}
+
+extern int32_t kova_sl_local_step(keel_sl_sched_t* sched);
+
+static void test_f6_gen_zero_and_stale_rejected(int64_t baseline_active) {
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(1);
+    CHECK(sched != NULL);
+    gen_guard_task_t t = {0};
+    atomic_init(&t.polls, 0);
+    atomic_init(&t.drops, 0);
+    CHECK(keel_sl_sched_spawn(sched, gen_guard_entry, &t) == KEEL_SPAWN_OK);
+    CHECK(kova_sl_local_step(sched) == 1);
+    CHECK(t.task != NULL && t.gen_a != 0u);
+
+    /* Legacy gen==0 notifications must not wake, alter status, or unlink. */
+    kova_sl_wait_wake(t.task, 999);
+    CHECK(kova_sl_wait_wake_gen(t.task, 999, 0u) == 0);
+    keel_task_ctx_t fake_ctx = {0};
+    fake_ctx.sched_task_view = t.task;
+    keel_sl_park_notify(&fake_ctx, 999, 0);
+    CHECK(t.task->run.state == 0);
+    CHECK(t.task->status != 999);
+    CHECK(kova_sl_local_step(sched) == 0);
+
+    /* Valid generation A wakes suspension A. */
+    CHECK(kova_sl_wait_wake_gen(t.task, 111, t.gen_a) == 1);
+    CHECK(kova_sl_local_step(sched) == 1);
+    CHECK(t.gen_b != 0u && t.gen_b != t.gen_a);
+
+    /* Delayed duplicate for suspension A must be rejected while parked on B. */
+    CHECK(kova_sl_wait_wake_gen(t.task, 888, t.gen_a) == 0);
+    kova_sl_wait_wake(t.task, 888);
+    CHECK(kova_sl_wait_wake_gen(t.task, 888, 0u) == 0);
+    keel_sl_park_notify(&fake_ctx, 888, 0);
+    CHECK(t.task->status == 111);
+    CHECK(kova_sl_local_step(sched) == 0);
+
+    /* Valid generation B completes suspension B. */
+    CHECK(kova_sl_wait_wake_gen(t.task, 222, t.gen_b) == 1);
+    CHECK(kova_sl_local_step(sched) == 1);
+    CHECK(atomic_load_explicit(&t.polls, memory_order_relaxed) == 3);
+    CHECK(atomic_load_explicit(&t.drops, memory_order_relaxed) == 1);
+    keel_sl_sched_destroy(sched);
+    CHECK(keel_sl_global_stats().active == baseline_active);
+}
+
+typedef struct {
+    keel_sl_sched_t* sched;
+    atomic_int stop;
+    atomic_int accepted;
+    atomic_int rejected;
+} ext_spawn_arg_t;
+
+static void* ext_noop_entry(void* raw) {
+    (void)raw;
+    return NULL;
+}
+
+static void* ext_spawner_main(void* raw) {
+    ext_spawn_arg_t* arg = raw;
+    while (!atomic_load_explicit(&arg->stop, memory_order_acquire)) {
+        int32_t st = keel_sl_sched_spawn(arg->sched, ext_noop_entry, NULL);
+        if (st == KEEL_SPAWN_OK) {
+            atomic_fetch_add_explicit(&arg->accepted, 1, memory_order_relaxed);
+        } else if (st == KEEL_SPAWN_SHUTTING_DOWN || st == KEEL_SPAWN_OVERLOADED) {
+            atomic_fetch_add_explicit(&arg->rejected, 1, memory_order_relaxed);
+        } else {
+            abort();
+        }
+    }
+    return NULL;
+}
+
+static void test_f3_external_destroy_spawn_race(int64_t baseline_active) {
+    for (int iter = 0; iter < 64; ++iter) {
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+        CHECK(sched != NULL);
+        ext_spawn_arg_t arg = {.sched = sched};
+        atomic_init(&arg.stop, 0);
+        atomic_init(&arg.accepted, 0);
+        atomic_init(&arg.rejected, 0);
+        pthread_t threads[4];
+        for (int i = 0; i < 4; ++i) CHECK(pthread_create(&threads[i], NULL, ext_spawner_main, &arg) == 0);
+        keel_wait_spin_yield();
+        keel_sl_sched_destroy(sched);
+        /* Post-destroy calls on the closed handle must return SHUTTING_DOWN safely. */
+        CHECK(keel_sl_sched_spawn(sched, ext_noop_entry, NULL) == KEEL_SPAWN_SHUTTING_DOWN);
+        CHECK(keel_sl_sched_wait_idle(sched, 0) == 0);
+        atomic_store_explicit(&arg.stop, 1, memory_order_release);
+        for (int i = 0; i < 4; ++i) CHECK(pthread_join(threads[i], NULL) == 0);
+    }
+    CHECK(keel_sl_global_stats().active == baseline_active);
+}
+
+typedef struct {
+    keel_sl_sched_t* sched;
+    atomic_int done;
+} idle_submit_arg_t;
+
+static void* slow_noop_entry(void* raw) {
+    (void)raw;
+    for (volatile int i = 0; i < 2000; ++i) {}
+    return NULL;
+}
+
+static void* idle_submit_main(void* raw) {
+    idle_submit_arg_t* arg = raw;
+    for (int i = 0; i < 20000; ++i) {
+        int32_t st = keel_sl_sched_spawn(arg->sched, slow_noop_entry, NULL);
+        CHECK(st == KEEL_SPAWN_OK);
+    }
+    atomic_store_explicit(&arg->done, 1, memory_order_release);
+    return NULL;
+}
+
+static void test_wait_idle_indefinite_never_fails(int64_t baseline_active) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+    CHECK(sched != NULL);
+    idle_submit_arg_t arg = {.sched = sched};
+    atomic_init(&arg.done, 0);
+    pthread_t submitter;
+    CHECK(pthread_create(&submitter, NULL, idle_submit_main, &arg) == 0);
+    for (int i = 0; i < 200; ++i) {
+        CHECK(keel_sl_sched_wait_idle(sched, 0) == 1);
+        if (atomic_load_explicit(&arg.done, memory_order_acquire)) break;
+    }
+    CHECK(pthread_join(submitter, NULL) == 0);
+    CHECK(keel_sl_sched_wait_idle(sched, 0) == 1);
+    keel_sl_sched_destroy(sched);
+    CHECK(keel_sl_global_stats().active == baseline_active);
+}
+
+typedef struct {
+    atomic_int allow_exit;
+    atomic_int entered;
+} offload_gate_t;
+
+static int64_t offload_gated_fn(void* raw) {
+    offload_gate_t* g = raw;
+    atomic_store_explicit(&g->entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&g->allow_exit, memory_order_acquire)) {
+        keel_wait_spin_yield();
+    }
+    return 77;
+}
+
+typedef struct {
+    void* pool;
+    offload_gate_t* gate;
+    keel_cancel_state_t* cancel;
+    keel_task_ctx_t* task_ctx;
+    int64_t result;
+    int32_t status;
+    atomic_int armed;
+    atomic_int done;
+} offload_race_arg_t;
+
+static keel_coro_frame_hdr_t* offload_race_init(keel_task_ctx_t* ctx, void* raw, void* out) {
+    (void)out;
+    offload_race_arg_t* arg = raw;
+    arg->task_ctx = ctx;
+    keel_coro_frame_hdr_t* frame = keel_sl_offload_run_init(
+        ctx, arg->pool, offload_gated_fn, arg->gate, arg->cancel, &arg->result, &arg->status);
+    atomic_store_explicit(&arg->armed, 1, memory_order_release);
+    if (!frame) atomic_store_explicit(&arg->done, 1, memory_order_release);
+    return frame;
+}
+
+static void test_offload_cancel_wake_never_lost(int64_t baseline_active) {
+    void* pool = keel_offload_pool_create(2, 16);
+    CHECK(pool != NULL);
+    for (int iter = 0; iter < 128; ++iter) {
+        keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+        CHECK(sched != NULL);
+        offload_gate_t gate;
+        atomic_init(&gate.allow_exit, 0);
+        atomic_init(&gate.entered, 0);
+        keel_cancel_state_t cancel;
+        keel_cancel_init(&cancel, NULL, 0);
+        offload_race_arg_t arg = {
+            .pool = pool,
+            .gate = &gate,
+            .cancel = &cancel,
+            .task_ctx = NULL,
+            .result = 0,
+            .status = -1,
+        };
+        atomic_init(&arg.armed, 0);
+        atomic_init(&arg.done, 0);
+        CHECK(keel_sl_sched_spawn_frame(sched, offload_race_init, &arg, NULL) == KEEL_SPAWN_OK);
+        uint64_t limit = keel_monotonic_now_ns() + UINT64_C(5000000000);
+        while (!atomic_load_explicit(&gate.entered, memory_order_acquire)) {
+            CHECK(keel_monotonic_now_ns() < limit);
+            keel_wait_spin_yield();
+        }
+        keel_cancel_trigger(&cancel);
+        if (arg.task_ctx && arg.task_ctx->sched_task_view) {
+            kova_sl_wait_wake_cancel(arg.task_ctx->sched_task_view);
+        }
+        /* Release worker concurrently with the cancel poll re-parking. */
+        if ((iter & 1) == 0) {
+            atomic_store_explicit(&gate.allow_exit, 1, memory_order_release);
+        } else {
+            for (volatile int s = 0; s < 500; ++s) {}
+            atomic_store_explicit(&gate.allow_exit, 1, memory_order_release);
+        }
+        CHECK(keel_sl_sched_wait_idle(sched, (int64_t)limit) == 1);
+        keel_sl_sched_destroy(sched);
+    }
+    keel_offload_pool_destroy(pool);
+    CHECK(keel_sl_global_stats().active == baseline_active);
+}
+
 int main(void) {
     int64_t baseline_active = keel_sl_global_stats().active;
+    test_f6_gen_zero_and_stale_rejected(baseline_active);
+    test_f3_external_destroy_spawn_race(baseline_active);
+    test_wait_idle_indefinite_never_fails(baseline_active);
+    test_offload_cancel_wake_never_lost(baseline_active);
     run_normal_stress(baseline_active);
     shutdown_spawn_race(baseline_active);
     shutdown_park_race(baseline_active);

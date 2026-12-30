@@ -159,6 +159,9 @@ void kova_sl_ctx_note_suspend(void) {
 int32_t keel_sl_park_commit(keel_task_ctx_t* ctx, uint32_t park_kind, uint64_t deadline_ns,
                             void (*cancel_fn)(void*), void* cancel_arg) {
     if (!ctx) return KEEL_POLL_PENDING;
+    if (ctx->sched_task_view && kova_sl_task_wait_gen(ctx->sched_task_view) == 0u) {
+        (void)kova_sl_task_begin_wait_gen(ctx);
+    }
     ctx->park_kind = park_kind;
     ctx->park_deadline_ns = deadline_ns;
     ctx->park_cancel_fn = cancel_fn;
@@ -176,15 +179,8 @@ static void sl_park_notify_gen(keel_task_ctx_t* ctx, int64_t status, int64_t res
                                uint32_t gen) {
     if (!ctx) return;
     if (ctx->sched_task_view) {
-        if (gen == 0) {
-            ctx->wait_status = status;
-            ctx->wait_result = result;
-            (void)kova_sl_wait_wake_gen(ctx->sched_task_view, (int32_t)status, gen);
-            return;
-        }
-        if (!kova_sl_wait_wake_gen(ctx->sched_task_view, (int32_t)status, gen)) return;
-        ctx->wait_status = status;
-        ctx->wait_result = result;
+        if (gen == 0u) return;
+        (void)kova_sl_wait_wake_gen(ctx->sched_task_view, (int32_t)status, gen);
         return;
     }
     ctx->wait_status = status;
@@ -353,6 +349,7 @@ typedef struct {
 static void sl_reactor_park_unlink(sl_reactor_frame_t* f, keel_task_ctx_t* ctx) {
     if (!f || f->park_unlinked) return;
     f->park_unlinked = true;
+    kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
     kova_sl_ctx_park_unlink(ctx);
 }
 
@@ -388,7 +385,6 @@ static int32_t sl_reactor_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
             st = (int32_t)io_st;
         }
         if (!ready) {
-            f->wake.gen = kova_sl_task_wake_gen(ctx);
             h->state = 1;
             h->async_hdr.suspend_point = 1;
             return keel_sl_park_commit(ctx, KEEL_SL_PARK_REACTOR, 0, sl_reactor_cancel_hook, f);
@@ -425,7 +421,7 @@ keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* re
         if (out) *out = 10;
         return NULL;
     }
-    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_wake_gen(ctx)};
+    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_begin_wait_gen(ctx)};
     f->handle = NULL;
     f->is_fd = false;
     f->shielded = cancel && ((const keel_cancel_state_t*)cancel)->shielded;
@@ -436,6 +432,7 @@ keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* re
     keel_io_err_t st = keel_reactor_sleep_async((keel_reactor_t*)reactor, ns, (keel_cancel_state_t*)cancel,
                                                 reactor_io_notify_cb, &f->wake, &timer);
     if (!timer) {
+        kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
         kova_sl_ctx_park_unlink(ctx);
         keel_task_frame_free(ctx, f, sizeof(*f), flags);
         if (out) *out = (int32_t)st;
@@ -457,7 +454,7 @@ keel_coro_frame_hdr_t* keel_sl_reactor_wait_fd_init(keel_task_ctx_t* ctx, void* 
         if (out) *out = 10;
         return NULL;
     }
-    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_wake_gen(ctx)};
+    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_begin_wait_gen(ctx)};
     f->handle = NULL;
     f->is_fd = true;
     f->shielded = cancel && ((const keel_cancel_state_t*)cancel)->shielded;
@@ -468,6 +465,7 @@ keel_coro_frame_hdr_t* keel_sl_reactor_wait_fd_init(keel_task_ctx_t* ctx, void* 
     int32_t st = keel_reactor_wait_fd_async(reactor, fd, events, cancel, deadline_ns,
                                             reactor_notify_cb, &f->wake, &handle);
     if (!handle) {
+        kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
         kova_sl_ctx_park_unlink(ctx);
         keel_task_frame_free(ctx, f, sizeof(*f), flags);
         if (out) *out = st;
@@ -1309,11 +1307,12 @@ static int32_t sl_io_park_fd(sl_io_step_frame_t* f, keel_task_ctx_t* ctx, int64_
                              uint32_t events, void* cancel, uint64_t deadline, int32_t* imm_status) {
     void* reactor = sl_default_reactor();
     void* handle = NULL;
-    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_wake_gen(ctx)};
+    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_begin_wait_gen(ctx)};
     kova_sl_ctx_park_link(ctx);
     int32_t st = keel_reactor_wait_fd_async(reactor, fd, events, cancel ? cancel : keel_cancel_current(),
                                             deadline, reactor_notify_cb, &f->wake, &handle);
     if (!handle) {
+        kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
         kova_sl_ctx_park_unlink(ctx);
         *imm_status = st;
         return 0; /* immediate result */
@@ -1329,9 +1328,9 @@ static int32_t sl_io_step_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
     int32_t ready_status = SL_IO_OK;
     if (f->wait_handle) {
         if (!keel_reactor_wait_fd_poll(f->wait_handle, &ready_status)) {
-            f->wake.gen = kova_sl_task_wake_gen(ctx);
             return keel_sl_park_commit(ctx, KEEL_SL_PARK_REACTOR, 0, sl_io_step_cancel_hook, f);
         }
+        kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
         keel_sl_park_clear(ctx);
         void* wh = f->wait_handle;
         f->wait_handle = NULL;
@@ -1530,6 +1529,7 @@ complete:
 static int32_t sl_io_step_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_io_step_frame_t* f = (sl_io_step_frame_t*)h;
     if (ctx && ctx->park_cancel_arg == f) keel_sl_park_clear(ctx);
+    kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
     sl_io_step_cancel_hook(f);
     keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
     return KEEL_POLL_READY;
@@ -1893,6 +1893,7 @@ typedef struct {
 static void sl_offload_park_unlink(sl_offload_frame_t* f, keel_task_ctx_t* ctx) {
     if (!f || f->park_unlinked) return;
     f->park_unlinked = true;
+    kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
     kova_sl_ctx_park_unlink(ctx);
 }
 
@@ -1942,7 +1943,6 @@ static int32_t sl_offload_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
         }
         /* The worker is actively RUNNING and still borrows caller arg. Keep the
          * frame parked until callback(arg) exits and signals completion. */
-        f->wake.gen = kova_sl_task_wake_gen(ctx);
         h->state = 1;
         h->async_hdr.suspend_point = 1;
         return keel_sl_park_commit(ctx, KEEL_SL_PARK_OFFLOAD, 0, sl_offload_cancel_hook, f);
@@ -1951,7 +1951,6 @@ static int32_t sl_offload_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
     int64_t val = 0;
     if (f->job) {
         if (!kova_offload_poll_async(f->job, &st, &val)) {
-            f->wake.gen = kova_sl_task_wake_gen(ctx);
             h->state = 1;
             h->async_hdr.suspend_point = 1;
             return keel_sl_park_commit(ctx, KEEL_SL_PARK_OFFLOAD, 0, sl_offload_cancel_hook, f);
@@ -2016,7 +2015,7 @@ static keel_coro_frame_hdr_t* sl_offload_init_impl(keel_task_ctx_t* ctx, void* p
         if (result_out) *result_out = is_connect_addr ? -1 : 0;
         return NULL;
     }
-    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_wake_gen(ctx)};
+    f->wake = (sl_wake_ref_t){ctx, kova_sl_task_begin_wait_gen(ctx)};
     f->job = NULL;
     f->result_out = result_out;
     f->status_out = status_out;
@@ -2030,6 +2029,7 @@ static keel_coro_frame_hdr_t* sl_offload_init_impl(keel_task_ctx_t* ctx, void* p
     int32_t st = kova_offload_arm_async(pool, (void*)(uintptr_t)callback, arg, cancel,
                                         wait_admission, reactor_notify_cb, &f->wake, &job);
     if (!job) {
+        kova_sl_task_invalidate_wait_gen(ctx, f->wake.gen);
         kova_sl_ctx_park_unlink(ctx);
         keel_task_frame_free(ctx, f, sizeof(*f), flags);
         free(owned_arg);

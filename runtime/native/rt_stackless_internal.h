@@ -256,10 +256,14 @@ _Static_assert(offsetof(keel_sl_task_layout_t, sched_reserved) == 242, "Stackles
 _Static_assert(offsetof(keel_sl_task_layout_t, mail_next) == 248, "StacklessTask.mail_next @ +248");
 _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask.bytes @ +256");
 
+uint32_t kova_sl_task_begin_wait_gen(keel_task_ctx_t* ctx);
+void kova_sl_task_invalidate_wait_gen(keel_task_ctx_t* ctx, uint32_t expected_gen);
+uint32_t kova_sl_task_wait_gen(struct sl_task_view* view);
+
 static inline uint32_t kova_sl_task_wake_gen(const keel_task_ctx_t* ctx) {
-    const keel_sl_task_layout_t* task =
-        ctx && ctx->sched_task_view ? (const keel_sl_task_layout_t*)ctx->sched_task_view : NULL;
-    return task ? atomic_load_explicit(&task->run.obs_wait_gen, memory_order_acquire) : 0;
+    return ctx && ctx->sched_task_view
+        ? kova_sl_task_wait_gen((struct sl_task_view*)ctx->sched_task_view)
+        : 0u;
 }
 
 _Static_assert(offsetof(keel_sl_reactor_node_layout_t, handle) == 0, "ReactorNode.handle @ +0");
