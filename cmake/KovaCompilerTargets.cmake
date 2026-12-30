@@ -83,6 +83,7 @@ add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_ko
     DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_compiler_only_bridge_files} ${_kova_query_inputs}
         contracts/std_core_manifest.json compiler/kova_s1.kova compiler/query_fingerprints.kova
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
+    JOB_POOL keel_stage1_compile
     VERBATIM
     COMMENT "Generating the offline std query index and doc-tests")
 add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}")

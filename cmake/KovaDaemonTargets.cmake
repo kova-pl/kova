@@ -79,6 +79,7 @@ add_custom_command(OUTPUT "${_kova_std_index}" "${_kova_std_index_files}"
     DEPENDS "${_keel_stage1_exe}" "${_kova_std_index_script}" "${_kova_std_policy}" ${_kova_query_inputs}
         scripts/std_visibility.py compiler/driver_std.kova
         scripts/audit_std_core_boundaries.py "${CMAKE_CURRENT_BINARY_DIR}/kova_std_index_sources.txt"
+    JOB_POOL keel_stage1_compile
     VERBATIM
     COMMENT "Generating the offline std capability index")
 add_custom_target(std-capability-index DEPENDS "${_kova_std_index}" "${_kova_std_index_files}")
