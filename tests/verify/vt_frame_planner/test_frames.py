@@ -146,13 +146,26 @@ class CleanupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             obj = Path(tmp) / "owned.o"
             exe = Path(tmp) / "drive"
-            build(source, obj, "--emit-obj", "--shared")
             runtime = KOVA.parent / ("libkova_rt.dylib" if sys.platform == "darwin"
                                      else "libkova_rt.so")
+            static = sys.platform != "darwin" and not runtime.exists()
+            build(source, obj, "--emit-obj", *(() if static else ("--shared",)))
+            link = [runtime, f"-Wl,-rpath,{runtime.parent}"]
+            if static:
+                link = ["-Wl,--start-group",
+                        KOVA.parent / "libkova_rt.a",
+                        KOVA.parent / "libkova_rt_core.a",
+                        KOVA.parent / "libkova_crypto_rt.a"]
+                tls = KOVA.parent / "libkova_rt_tls_static.a"
+                if tls.exists():
+                    link.append(tls)
+                link.extend(["-Wl,--end-group", "-pthread", "-lm"])
+                sysroot = os.environ.get("KOVA_MUSL_SYSROOT")
+                if sysroot:
+                    link.extend([f"--sysroot={sysroot}", "-static"])
             run(os.environ.get("CC", "cc"), "-I", "runtime/abi/include", "-I", "runtime/native",
                 f"-DYIELDS={yields}", f"-DINIT=kova_fn_vt_owned__{entry}$sl_init",
-                HERE / "drive.c", obj, runtime,
-                f"-Wl,-rpath,{runtime.parent}", "-o", exe)
+                HERE / "drive.c", obj, *link, "-o", exe)
             rows = [list(map(int, line.split())) for line in run(exe).splitlines()]
 
         self.assertEqual(len(rows), 2 * (yields + 2))
