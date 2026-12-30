@@ -81,14 +81,22 @@ def _semver_key(name: str) -> tuple[tuple[int, ...], str]:
     return (nums, name)
 
 
+def _is_complete_prebuilt(candidate: Path) -> bool:
+    bin_dir = candidate / "bin"
+    sysroot_usr = candidate / "sysroot" / "usr"
+    for tool in ("clang", "llvm-ar", "llvm-readelf"):
+        if not (bin_dir / _tool_filename(tool)).is_file():
+            return False
+    return (sysroot_usr / "include").is_dir() and (sysroot_usr / "lib").is_dir()
+
+
 def _find_prebuilt_dir(ndk_root: Path) -> Path | None:
     prebuilt_root = ndk_root / "toolchains" / "llvm" / "prebuilt"
     if not prebuilt_root.is_dir():
         return None
-    clang_name = _tool_filename("clang")
     for tag in _host_prebuilt_tags():
         candidate = prebuilt_root / tag
-        if (candidate / "bin" / clang_name).is_file():
+        if _is_complete_prebuilt(candidate):
             return candidate
     return None
 
@@ -138,7 +146,12 @@ def discover_ndk(explicit: str | None = None) -> Path:
          ``~/Android/Sdk/ndk``, ``%LOCALAPPDATA%/Android/Sdk/ndk``)
     """
     clang_name = _tool_filename("clang")
-    expected_layout = f"toolchains/llvm/prebuilt/<host>/bin/{clang_name}"
+    ar_name = _tool_filename("llvm-ar")
+    readelf_name = _tool_filename("llvm-readelf")
+    expected_layout = (
+        f"toolchains/llvm/prebuilt/<host>/{{bin/({clang_name},{ar_name},{readelf_name}),"
+        "sysroot/usr/{include,lib}}"
+    )
 
     if explicit is not None and explicit.strip() != "":
         candidate = Path(explicit).expanduser()
@@ -266,11 +279,22 @@ def verify_android_so_16kb_alignment(
     dynamic_segments: list[tuple[int, int]] = []
     for idx in range(e_phnum):
         ph_off = e_phoff + idx * e_phentsize
-        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, p_align = (
+        p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_align = (
             ELF64_PHDR.unpack_from(data, ph_off)
         )
         if p_type == PT_LOAD:
             load_segments += 1
+            if p_filesz > p_memsz:
+                raise ElfValidationError(
+                    f"{path}: PT_LOAD[{idx}] has p_filesz=0x{p_filesz:x} > "
+                    f"p_memsz=0x{p_memsz:x}"
+                )
+            seg_end = p_offset + p_filesz
+            if seg_end > len(data):
+                raise ElfValidationError(
+                    f"{path}: PT_LOAD[{idx}] truncated out of bounds "
+                    f"({seg_end} > {len(data)} bytes)"
+                )
             if p_align < PAGE_16KB:
                 raise ElfValidationError(
                     f"{path}: PT_LOAD[{idx}] has p_align=0x{p_align:x} "
@@ -550,6 +574,7 @@ def build_android_runtime(
     ndk: str | None = None,
     abis: list[str] | None = None,
     api: int = ANDROID_DEFAULT_API,
+    abi_apis: dict[str, int] | None = None,
     dry_run: bool = False,
     jobs: int | None = None,
     repo_root: Path | None = None,
@@ -559,9 +584,17 @@ def build_android_runtime(
     root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent
     out_root = Path(output_dir)
     selected_abis = list(abis) if abis else list(ABI_SPECS.keys())
+    resolved_apis: dict[str, int] = {}
     for abi in selected_abis:
         if abi not in ABI_SPECS:
             raise ValueError(f"unsupported Android ABI: {abi}")
+        abi_api = abi_apis[abi] if abi_apis and abi in abi_apis else api
+        _validate_api(abi_api)
+        resolved_apis[abi] = abi_api
+    for extra_abi, extra_api in (abi_apis or {}).items():
+        if extra_abi not in ABI_SPECS:
+            raise ValueError(f"unsupported Android ABI: {extra_abi}")
+        _validate_api(extra_api)
 
     if dry_run:
         try:
@@ -582,6 +615,7 @@ def build_android_runtime(
     archives: list[Path] = []
 
     for abi in selected_abis:
+        abi_api = resolved_apis[abi]
         expected_machine = int(ABI_SPECS[abi]["machine"])
         archive_path = out_root / abi / ANDROID_RUNTIME_ARCHIVE_NAME
         sources = _collect_runtime_sources(root, abi)
@@ -589,12 +623,12 @@ def build_android_runtime(
             raise FileNotFoundError(f"no runtime sources found under {root / 'runtime'}")
 
         if dry_run:
-            print(f"[dry-run] ABI={abi} API={api} archive={archive_path}")
+            print(f"[dry-run] ABI={abi} API={abi_api} archive={archive_path}")
             print(f"[dry-run] clang={clang} llvm-ar={llvm_ar} units={len(sources)}")
             sample_src, sample_extra = sources[0]
             sample_cmd = [
                 str(clang),
-                *_base_compile_flags(root, abi, api, sample_src.suffix in (".S", ".s")),
+                *_base_compile_flags(root, abi, abi_api, sample_src.suffix in (".S", ".s")),
                 *sample_extra,
                 "-c",
                 str(sample_src),
@@ -623,7 +657,7 @@ def build_android_runtime(
                         clang,
                         root,
                         abi,
-                        api,
+                        abi_api,
                         expected_machine,
                         source,
                         extra_flags,
@@ -686,8 +720,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    api = args.api
     selected_abis: list[str] = []
+    target_apis: dict[str, int] = {}
     for raw in args.abis or []:
         for part in raw.split(","):
             abi, _ = resolve_android_abi(part)
@@ -696,7 +730,13 @@ def main(argv: list[str] | None = None) -> int:
     for raw in args.targets or []:
         abi, triple_api = resolve_android_abi(raw)
         if triple_api is not None:
-            api = triple_api
+            _validate_api(triple_api)
+            if abi in target_apis and target_apis[abi] != triple_api:
+                raise ValueError(
+                    f"conflicting Android API levels for {abi}: "
+                    f"API {target_apis[abi]} vs API {triple_api}"
+                )
+            target_apis[abi] = triple_api
         if abi not in selected_abis:
             selected_abis.append(abi)
 
@@ -704,7 +744,8 @@ def main(argv: list[str] | None = None) -> int:
         output_dir=args.output_dir,
         ndk=args.ndk,
         abis=selected_abis or None,
-        api=api,
+        api=args.api,
+        abi_apis=target_apis or None,
         dry_run=args.dry_run,
         jobs=args.jobs,
     )

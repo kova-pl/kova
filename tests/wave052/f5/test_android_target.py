@@ -31,13 +31,29 @@ def _host_tag_for_test() -> str:
     return "linux-x86_64"
 
 
-def _make_fake_ndk(root: Path, host_tag: str | None = None, include_clang: bool = True) -> Path:
+def _make_fake_ndk(
+    root: Path,
+    host_tag: str | None = None,
+    *,
+    include_clang: bool = True,
+    include_ar: bool = True,
+    include_readelf: bool = True,
+    include_sysroot: bool = True,
+) -> Path:
     tag = host_tag or _host_tag_for_test()
-    bin_dir = root / "toolchains" / "llvm" / "prebuilt" / tag / "bin"
+    prebuilt = root / "toolchains" / "llvm" / "prebuilt" / tag
+    bin_dir = prebuilt / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
+    exe_suffix = ".exe" if sys.platform.startswith("win") else ""
     if include_clang:
-        clang_name = "clang.exe" if sys.platform.startswith("win") else "clang"
-        (bin_dir / clang_name).write_text("#!/bin/sh\n", encoding="utf-8")
+        (bin_dir / f"clang{exe_suffix}").write_text("#!/bin/sh\n", encoding="utf-8")
+    if include_ar:
+        (bin_dir / f"llvm-ar{exe_suffix}").write_text("#!/bin/sh\n", encoding="utf-8")
+    if include_readelf:
+        (bin_dir / f"llvm-readelf{exe_suffix}").write_text("#!/bin/sh\n", encoding="utf-8")
+    if include_sysroot:
+        (prebuilt / "sysroot" / "usr" / "include").mkdir(parents=True, exist_ok=True)
+        (prebuilt / "sysroot" / "usr" / "lib").mkdir(parents=True, exist_ok=True)
     return root
 
 
@@ -49,7 +65,9 @@ def _build_elf64(
     ei_class: int = bar.ELFCLASS64,
     ei_data: int = bar.ELFDATA2LSB,
     loads: list[tuple[int, int, int]] | None = None,
+    load_segments: list[tuple[int, int, int, int, int]] | None = None,
     dynamic_entries: list[tuple[int, int]] | None = None,
+    pad_to_segments: bool = True,
 ) -> bytes:
     """Construct a minimal synthetic ELF64 image for validator tests."""
     e_ident = bytearray(16)
@@ -60,9 +78,16 @@ def _build_elf64(
 
     phdrs: list[tuple[int, int, int, int, int, int, int, int]] = []
     extra = bytearray()
+    max_file_end = 0
 
-    for p_offset, p_vaddr, p_align in loads or []:
-        phdrs.append((bar.PT_LOAD, 0x5, p_offset, p_vaddr, p_vaddr, 0x100, 0x100, p_align))
+    raw_loads = load_segments if load_segments is not None else [
+        (p_offset, p_vaddr, 0x100, 0x100, p_align)
+        for p_offset, p_vaddr, p_align in (loads or [])
+    ]
+    for p_offset, p_vaddr, p_filesz, p_memsz, p_align in raw_loads:
+        phdrs.append((bar.PT_LOAD, 0x5, p_offset, p_vaddr, p_vaddr, p_filesz, p_memsz, p_align))
+        if pad_to_segments:
+            max_file_end = max(max_file_end, p_offset + p_filesz)
 
     ph_count = len(phdrs) + (1 if dynamic_entries is not None else 0)
     e_phoff = bar.ELF64_EHDR.size if ph_count > 0 else 0
@@ -97,6 +122,8 @@ def _build_elf64(
     for ph in phdrs:
         out.extend(bar.ELF64_PHDR.pack(*ph))
     out.extend(extra)
+    if pad_to_segments and max_file_end > len(out):
+        out.extend(b"\x00" * (max_file_end - len(out)))
     return bytes(out)
 
 
@@ -155,7 +182,14 @@ class TestDiscoverNdk(unittest.TestCase):
             sdk_root = base / "sdk_root"
             _make_fake_ndk(sdk_root / "ndk" / "27.2.999")
             highest_valid = _make_fake_ndk(sdk_root / "ndk" / "27.10.1")
+            # Missing clang
             _make_fake_ndk(sdk_root / "ndk" / "99.0.0", include_clang=False)
+            # Has clang, missing llvm-ar
+            _make_fake_ndk(sdk_root / "ndk" / "98.0.0", include_ar=False)
+            # Has tools, missing sysroot
+            _make_fake_ndk(sdk_root / "ndk" / "97.0.0", include_sysroot=False)
+            # Has clang + llvm-ar + sysroot, missing llvm-readelf
+            _make_fake_ndk(sdk_root / "ndk" / "96.0.0", include_readelf=False)
             android_home = base / "android_home"
             _make_fake_ndk(android_home / "ndk" / "40.0.0")
 
@@ -309,6 +343,36 @@ class TestElfValidators(unittest.TestCase):
                 bar.verify_android_so_16kb_alignment(so, bar.EM_X86_64)
             self.assertIn("16384", str(ctx.exception))
 
+    def test_verify_android_so_rejects_truncated_and_invalid_memsz_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            truncated = self._write(
+                tmp,
+                "truncated.so",
+                _build_elf64(
+                    e_type=bar.ET_DYN,
+                    e_machine=bar.EM_AARCH64,
+                    load_segments=[(0x0, 0x0, 0x1000, 0x1000, 0x4000)],
+                    pad_to_segments=False,
+                ),
+            )
+            with self.assertRaises(bar.ElfValidationError) as ctx:
+                bar.verify_android_so_16kb_alignment(truncated, bar.EM_AARCH64)
+            self.assertIn("truncated", str(ctx.exception))
+
+            bad_memsz = self._write(
+                tmp,
+                "bad_memsz.so",
+                _build_elf64(
+                    e_type=bar.ET_DYN,
+                    e_machine=bar.EM_AARCH64,
+                    load_segments=[(0x0, 0x0, 0x2000, 0x1000, 0x4000)],
+                    pad_to_segments=True,
+                ),
+            )
+            with self.assertRaises(bar.ElfValidationError) as ctx2:
+                bar.verify_android_so_16kb_alignment(bad_memsz, bar.EM_AARCH64)
+            self.assertIn("p_memsz", str(ctx2.exception))
+
     def test_verify_android_so_rejects_dt_textrel_and_df_textrel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             so_dt = self._write(
@@ -358,6 +422,61 @@ class TestCliAndCrossEmit(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             bar.resolve_android_abi("mips-linux-android24")
+
+    def test_dry_run_preserves_per_abi_api_and_rejects_conflicts(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = bar.main(
+                [
+                    "--dry-run",
+                    "--target=aarch64-linux-android21",
+                    "--target=x86_64-linux-android24",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        output = buf.getvalue()
+        self.assertIn("ABI=arm64-v8a API=21", output)
+        self.assertIn("--target=aarch64-linux-android21", output)
+        self.assertIn("-D__ANDROID_API__=21", output)
+        self.assertIn("ABI=x86_64 API=24", output)
+        self.assertIn("--target=x86_64-linux-android24", output)
+        self.assertIn("-D__ANDROID_API__=24", output)
+
+        with self.assertRaises(ValueError) as ctx_low:
+            bar.main(
+                [
+                    "--dry-run",
+                    "--target=aarch64-linux-android19",
+                    "--target=x86_64-linux-android24",
+                ]
+            )
+        self.assertIn("19", str(ctx_low.exception))
+
+        with self.assertRaises(ValueError) as ctx_conflict:
+            bar.main(
+                [
+                    "--dry-run",
+                    "--target=aarch64-linux-android21",
+                    "--target=aarch64-linux-android28",
+                ]
+            )
+        self.assertIn("conflicting", str(ctx_conflict.exception))
+
+    def test_compiler_cli_and_shared_link_wiring(self) -> None:
+        driver_cli = (REPO_ROOT / "compiler" / "driver_cli.kova").read_text(encoding="utf-8")
+        driver_android = (REPO_ROOT / "compiler" / "driver_android.kova").read_text(encoding="utf-8")
+        qbuild = (REPO_ROOT / "compiler" / "kova_query_build.kova").read_text(encoding="utf-8")
+        lower_link = (REPO_ROOT / "compiler" / "llvm_lower_link.kova").read_text(encoding="utf-8")
+
+        self.assertIn('"--ndk"', driver_cli)
+        self.assertIn('--ndk requires an Android target', driver_cli)
+        self.assertIn("pub fn android_api_from_triple(", driver_android)
+        self.assertIn("pub fn android_shared_link_plan_for_target(", driver_android)
+        self.assertIn("qbuild_link_android_shared", qbuild)
+        self.assertIn("android_shared_link_plan_for_target", qbuild)
+        self.assertIn("driver_option(plan, \"--ndk\")", qbuild)
+        self.assertIn('contains(target.triple, "-linux-android")', lower_link)
+        self.assertIn("android_shared_link_plan", lower_link)
 
     def test_cross_emit_smoke_with_preview_compiler(self) -> None:
         if not PREVIEW_KOVA.is_file():
