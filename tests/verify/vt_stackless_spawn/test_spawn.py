@@ -147,6 +147,28 @@ class StacklessSpawn(unittest.TestCase):
         log = self.kova("run", source)
         self.assertIn("elision ok", log)
 
+    def test_mut_trait_sync_vinit(self):
+        source = HERE / "mut_trait/main.kova"
+        llvm, _ = self.ir(source)
+        self.assertIn("BigAcc.add$sl_vinit", llvm)
+        self.assertIn("SuspAcc.add$sl_vinit", llvm)
+        log = self.kova("run", source)
+        self.assertIn("mut_trait ok", log)
+
+    def test_non_hook_substring_extern_not_suspending(self):
+        source = self.work / "fake_yield.kova"
+        source.write_text(
+            'package tests.verify.vt_stackless_spawn.fake_yield\n'
+            'extern "C" fn fake_coro_yield_helper(x: i64) -> i64\n'
+            'pub fn wrap(x: i64) -> i64 { return unsafe { fake_coro_yield_helper(x) } }\n'
+            'fn main() {}\n',
+            encoding="utf-8",
+        )
+        llvm, data = self.ir(source)
+        self.assertNotIn("wrap$sl_init", llvm)
+        self.assertNotIn("fake_coro_yield_helper$sl_init", llvm)
+        self.assertNotIn(b"wrap$sl_init", data)
+
     def test_retired_mode(self):
         source = HERE / "callbacks/main.kova"
         flag = self.kova("build", source, "--coro-mode=stackful", reject=True)
