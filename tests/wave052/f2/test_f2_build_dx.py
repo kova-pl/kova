@@ -121,6 +121,18 @@ class LaneF2BuildDxTests(unittest.TestCase):
         self.assertIn('keel_env_get("LIB")', env_body)
         self.assertIn('keel_env_get("LIBRARY_PATH")', env_body)
         self.assertIn("uncacheable = true", qbuild)
+        # Bare -l<name> unresolved in both lib<name>.a and <name>.lib must also fail closed (F4 R3).
+        bare_l_idx = qbuild.index('resolved = qbuild_find_in_dirs("lib" + name + ".a", dirs)')
+        bare_l_block = qbuild[bare_l_idx : bare_l_idx + 400]
+        self.assertIn('qbuild_find_in_dirs(name + ".lib", dirs)', bare_l_block)
+        self.assertIn("uncacheable = true", bare_l_block)
+        if self.has_f2_bin:
+            # Behavioral check: verify bare -lnonexistent_f2_lib builds/checks without stale reuse
+            # when an implicit toolchain archive would otherwise be omitted.
+            app_dir = self.root / "f4_r3_bare_l"
+            self.write("f4_r3_bare_l/src/main.kova", "fn main() -> i64 { return 0 }\n")
+            proc = self.run_kova("build", str(app_dir / "src/main.kova"), "-lfoo_implicit_missing", "-o", str(app_dir / "out"))
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         # Verify archive byte mutation changes the file digest even with identical length.
         a = self.root / "libnative_fixture.a"
         a.write_bytes(b"!<arch>\n" + b"A" * 64)
