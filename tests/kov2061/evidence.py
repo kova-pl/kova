@@ -12,12 +12,13 @@ sys.path.insert(0, str(ROOT / "tests/cli"))
 from test_r35_wrapping_builtin import _parse_cbpir
 
 MIXED = (HERE / "mixed.kova").read_text(encoding="utf-8")
-DERIVED = MIXED.split("impl PartialEq")[0].replace("@derive(Hash", "@derive(Eq, Hash") + """
+DERIVED = MIXED.split("impl PartialEq")[0].replace("@derive(Hash", "@derive(PartialEq, Eq, PartialOrd, Hash") + """
 fn main() {
     let a = User { id: 1, label: 2 }
     let b = User { id: 1, label: 3 }
     assert(a != b)
-    assert(a.hash() != b.hash())
+    let hasher = XxHash3Builder.new()
+    assert(hasher.hash_one[User](a) != hasher.hash_one[User](b))
     assert(a.cmp(b) == Ordering.Less)
 }
 """
@@ -59,14 +60,15 @@ def exercise(exe, root, mode):
         assert rows == json.loads(invoke(*args).split("  comparisons: ")[1].splitlines()[0])
         for row in rows:
             assert Path(row["file"]).resolve() == source.resolve()
-            assert row["col"] == 1 and row["tok_end"] > row["tok_start"]
+            assert row["tok_end"] > row["tok_start"]
             line = source.read_text(encoding="utf-8").splitlines()[row["line"] - 1]
             if row["origin"] == "manual":
-                assert line.startswith("impl " + row["trait"])
+                assert row["col"] == 1 and line.startswith("impl " + row["trait"])
                 assert row["fields"] == row["field_basis"] == row["cost"] == "unknown"
                 assert row["evidence_status"] == "impl_only"
             else:
                 assert line.startswith("@derive") and row["origin"] == "derived"
+                assert line[row["col"] - 1:].startswith(row["trait"]), row
                 assert row["fields"] == ["id", "label"] and row["field_basis"] == "all_fields"
                 assert row["cost"] != "unknown" and row["evidence_status"] == "structural_recipe"
         assert len(rows) == len({row["trait"] for row in rows})
@@ -81,7 +83,7 @@ def exercise(exe, root, mode):
         invoke("check", source, "--emit-cbpir=ops.pir", "--opt=0")
         ir = _parse_cbpir((root / "ops.pir").read_bytes())
         funcs = ir["funcs"]
-        calls = [list(funcs)[i["op2"]] for i in funcs["main"]["insts"] if i["opcode"] == 26]
+        calls = [ir["function_names"][i["op2"]] for i in funcs["main"]["insts"] if i["opcode"] == 26]
         selected = [c for c in calls if c in ("User.eq", "User.partial_cmp")]
         assert selected == ["User.eq"] * 2 + ["User.partial_cmp"] * 4, calls
         trace = invoke("run", source, "--opt=0")
@@ -110,7 +112,7 @@ fn main() {{}}
         for name in ("Hash", "Ord"):
             [item] = [w for w in warnings if "derived " + name in w["message"]]
             assert item["severity"] == "warning" and "manual PartialEq" in item["message"]
-            assert item["offset"] == MIXED.index("@derive")
+            assert item["offset"] == MIXED.index(name, MIXED.index("@derive"))
         before = dispatch()
         assert not lint("--preset=minimal")
         (root / "mod.kova").write_text(
