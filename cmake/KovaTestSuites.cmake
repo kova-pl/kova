@@ -2321,6 +2321,9 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         cli_final_wave_a_obligations_cache
         cli_final_wave_a_signoff_parity
     )
+    if(NOT WIN32)
+        list(APPEND _kova_zerokir_active_ctests kova_rt_async_dns_tests)
+    endif()
     get_property(_kova_all_ctests DIRECTORY PROPERTY TESTS)
     foreach(_kova_t IN LISTS _kova_all_ctests)
         list(FIND _kova_zerokir_active_ctests "${_kova_t}" _kova_idx)

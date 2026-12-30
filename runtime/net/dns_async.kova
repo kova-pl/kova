@@ -36,7 +36,7 @@ extern "C" fn kova_pal_net_addr_make(family: i32, bytes: usize, port: u16, udp: 
 extern "C" fn kova_pal_net_addr_link(tail: usize, next: usize)
 pub extern "C" fn kova_pal_net_addr_free(list: usize)
 extern "C" fn kova_pal_dns_format_ip(family: i32, bytes: usize, out: usize, cap: i32) -> bool
-extern "C" fn kova_pal_dns_read_file(path: String, out: usize, max_bytes: usize) -> i64
+extern "C" fn kova_pal_dns_read_file_async(path: String, out: usize, max_bytes: usize, deadline_ns: u64, cancel: usize) -> i64
 
 pub const DNS_MODE_AUTO: i32 = 0
 pub const DNS_MODE_KOVA: i32 = 1
@@ -733,13 +733,15 @@ pub fn nsswitch_allows_async_for_test(text: usize) -> bool {
     return nsswitch_allows_async_text(text, unsafe { strlen(text) })
 }
 
-fn nsswitch_allows_async() -> bool {
+// Returns 1 if allowed, 0 if disallowed (delegate to system), -2 if interrupted.
+fn nsswitch_allows_async(cancel: usize, deadline_ns: u64) -> i32 {
     let buf = unsafe { calloc(1, MAX_CONFIG_FILE) }
-    if buf == 0 { return true }
+    if buf == 0 { return 1 }
     defer { unsafe { free(buf) } }
-    let n = unsafe { kova_pal_dns_read_file("/etc/nsswitch.conf", buf, MAX_CONFIG_FILE) }
-    if n <= 0 { return true }
-    return nsswitch_allows_async_text(buf, builtin.lossy_to[usize](n))
+    let n = unsafe { kova_pal_dns_read_file_async("/etc/nsswitch.conf", buf, MAX_CONFIG_FILE, deadline_ns, cancel) }
+    if n == -2 { return -2 }
+    if n <= 0 { return 1 }
+    return if nsswitch_allows_async_text(buf, builtin.lossy_to[usize](n)) { 1 } else { 0 }
 }
 
 fn parse_resolv_options(line: usize, end: usize, cfg: usize) {
@@ -825,13 +827,15 @@ fn parse_resolv_conf_from_text(buf: usize, total: usize, cfg: usize) -> bool {
     return read[i32](cfg) > 0
 }
 
-fn parse_resolv_conf(cfg: usize) -> bool {
+// Returns 1 if valid nameservers loaded, 0 if missing/empty, -2 if interrupted.
+fn parse_resolv_conf(cfg: usize, cancel: usize, deadline_ns: u64) -> i32 {
     let buf = unsafe { calloc(1, MAX_CONFIG_FILE) }
-    if buf == 0 { return false }
+    if buf == 0 { return 0 }
     defer { unsafe { free(buf) } }
-    let n = unsafe { kova_pal_dns_read_file("/etc/resolv.conf", buf, MAX_CONFIG_FILE) }
-    if n <= 0 { return false }
-    return parse_resolv_conf_from_text(buf, builtin.lossy_to[usize](n), cfg)
+    let n = unsafe { kova_pal_dns_read_file_async("/etc/resolv.conf", buf, MAX_CONFIG_FILE, deadline_ns, cancel) }
+    if n == -2 { return -2 }
+    if n <= 0 { return 0 }
+    return if parse_resolv_conf_from_text(buf, builtin.lossy_to[usize](n), cfg) { 1 } else { 0 }
 }
 
 pub fn parse_resolv_options_for_test(
@@ -869,16 +873,18 @@ fn append_ip_unique(list: usize, count_ptr: usize, family: i32, addr_ptr: usize)
     write[i32](count_ptr, count + 1)
 }
 
-fn lookup_hosts_ips(host: usize, host_raw_len: usize, list: usize, count_ptr: usize) {
+// Returns 0 on normal completion, -2 if interrupted (cancel/deadline).
+fn lookup_hosts_ips(host: usize, host_raw_len: usize, list: usize, count_ptr: usize, cancel: usize, deadline_ns: u64) -> i32 {
     let host_len = strip_trailing_dot(host, host_raw_len)
-    if host_len == 0 { return }
+    if host_len == 0 { return 0 }
     let buf = unsafe { calloc(1, MAX_CONFIG_FILE + 160) }
-    if buf == 0 { return }
+    if buf == 0 { return 0 }
     defer { unsafe { free(buf) } }
     let tmp_ip = buf + MAX_CONFIG_FILE
     let raw_bytes = tmp_ip + 128
-    let n = unsafe { kova_pal_dns_read_file("/etc/hosts", buf, MAX_CONFIG_FILE) }
-    if n <= 0 { return }
+    let n = unsafe { kova_pal_dns_read_file_async("/etc/hosts", buf, MAX_CONFIG_FILE, deadline_ns, cancel) }
+    if n == -2 { return -2 }
+    if n <= 0 { return 0 }
     let total = builtin.lossy_to[usize](n)
     let mut pos: usize = 0
     while pos < total {
@@ -917,6 +923,7 @@ fn lookup_hosts_ips(host: usize, host_raw_len: usize, list: usize, count_ptr: us
         }
         pos = eol + 1
     }
+    return 0
 }
 
 fn append_localhost_ips(list: usize, count_ptr: usize) {
@@ -1122,8 +1129,9 @@ fn resolve_ips_with_cfg(
     let mut last_st = EXCH_NET_ERR
     if try_direct_first {
         last_st = query_fqdn_ips(servers, server_count, timeout_ms, attempts, host, norm_len, cancel, deadline_ns, out_ips, ip_count_ptr)
+        if last_st == EXCH_CANCELED || check_interrupt(cancel, 0) == EXCH_CANCELED { return STATUS_INTERRUPTED }
         if read[i32](ip_count_ptr) > 0 { return STATUS_OK }
-        if last_st == EXCH_CANCELED || last_st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
+        if last_st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
     }
     if use_search && !has_trailing_dot && search_count > 0 {
         let cand = unsafe { calloc(1, 256) }
@@ -1140,8 +1148,9 @@ fn resolve_ips_with_cfg(
                     write[u8](cand + norm_len + 1 + dlen, 0)
                     let st = query_fqdn_ips(servers, server_count, timeout_ms, attempts, cand, norm_len + 1 + dlen, cancel, deadline_ns, out_ips, ip_count_ptr)
                     last_st = st
+                    if st == EXCH_CANCELED || check_interrupt(cancel, 0) == EXCH_CANCELED { return STATUS_INTERRUPTED }
                     if read[i32](ip_count_ptr) > 0 { return STATUS_OK }
-                    if st == EXCH_CANCELED || st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
+                    if st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
                 }
                 i += 1
             }
@@ -1149,8 +1158,9 @@ fn resolve_ips_with_cfg(
     }
     if !try_direct_first {
         last_st = query_fqdn_ips(servers, server_count, timeout_ms, attempts, host, norm_len, cancel, deadline_ns, out_ips, ip_count_ptr)
+        if last_st == EXCH_CANCELED || check_interrupt(cancel, 0) == EXCH_CANCELED { return STATUS_INTERRUPTED }
         if read[i32](ip_count_ptr) > 0 { return STATUS_OK }
-        if last_st == EXCH_CANCELED || last_st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
+        if last_st == EXCH_DEADLINE { return STATUS_INTERRUPTED }
     }
     if last_st == EXCH_OK { return STATUS_NOT_FOUND }
     return STATUS_FALLBACK
@@ -1262,14 +1272,16 @@ pub fn resolve_addrs_async(
     if mode == DNS_MODE_AUTO {
         if unsafe { kova_pal_dns_is_windows() } { return STATUS_FALLBACK }
         if is_mdns_name(host, host_len) { return STATUS_FALLBACK }
-        if !nsswitch_allows_async() { return STATUS_FALLBACK }
+        let nss = nsswitch_allows_async(cancel, deadline_ns)
+        if nss == -2 { return STATUS_INTERRUPTED }
+        if nss == 0 { return STATUS_FALLBACK }
         if check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
     }
 
-    // 4. /etc/hosts lookup (using 5s TTL snapshot cache; recheck cancel/deadline before & after).
+    // 4. /etc/hosts lookup (5s TTL snapshot cache; off-worker on cold miss; recheck cancel/deadline).
     if !unsafe { kova_pal_dns_is_windows() } {
-        lookup_hosts_ips(host, host_len, ips, count_ptr)
-        if check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
+        let hst = lookup_hosts_ips(host, host_len, ips, count_ptr, cancel, deadline_ns)
+        if hst == -2 || check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
         if read[i32](count_ptr) > 0 {
             let list = ips_to_addrinfo(ips, read[i32](count_ptr), port_u16, udp)
             if list != 0 {
@@ -1283,11 +1295,11 @@ pub fn resolve_addrs_async(
     let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
     if cfg == 0 { return STATUS_FALLBACK }
     defer { unsafe { free(cfg) } }
-    if !parse_resolv_conf(cfg) {
-        if check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
+    let rct = parse_resolv_conf(cfg, cancel, deadline_ns)
+    if rct == -2 || check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
+    if rct == 0 {
         return if mode == DNS_MODE_KOVA { STATUS_NOT_FOUND } else { STATUS_FALLBACK }
     }
-    if check_interrupt(cancel, deadline_ns) != EXCH_OK { return STATUS_INTERRUPTED }
     let st = resolve_ips_with_cfg(host, host_len, cfg, true, cancel, deadline_ns, ips, count_ptr)
     if st == STATUS_OK {
         let list = ips_to_addrinfo(ips, read[i32](count_ptr), port_u16, udp)
@@ -1665,6 +1677,6 @@ pub fn resolve_srv_system(name: usize, cancel: usize, deadline_ns: u64) -> usize
     let cfg = unsafe { calloc(1, builtin.size_of[ResolvConfig]() as usize) }
     if cfg == 0 { return empty }
     defer { unsafe { free(cfg) } }
-    if !parse_resolv_conf(cfg) { return empty }
+    if parse_resolv_conf(cfg, cancel, deadline_ns) != 1 { return empty }
     return resolve_srv_with_cfg(name, unsafe { strlen(name) }, cfg, cancel, deadline_ns)
 }

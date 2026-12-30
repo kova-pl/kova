@@ -525,6 +525,7 @@ static void* cancel_after_thread(void* arg) {
 
 typedef struct {
     keel_cancel_state_t* token;
+    const char* host;
     uint16_t port;
     _Atomic bool done;
     _Atomic bool was_empty;
@@ -537,7 +538,7 @@ static void* run_canceled_query(void* arg) {
     keel_cancel_state_t* prev = frame->cancel_state;
     frame->cancel_state = q->token;
     uint64_t t0 = keel_monotonic_now_ns();
-    const char* res = kova_dns_resolve_with_server("blackhole.test", "127.0.0.1", q->port, 10000, 1);
+    const char* res = kova_dns_resolve_with_server(q->host, "127.0.0.1", q->port, 10000, 1);
     uint64_t t1 = keel_monotonic_now_ns();
     frame->cancel_state = prev;
     atomic_store(&q->was_empty, res && res[0] == '\0');
@@ -657,7 +658,7 @@ int main(void) {
     /* 15. Structured cancellation aborts in-flight blackhole UDP query promptly */
     keel_cancel_source_t csrc;
     keel_cancel_source_init(&csrc);
-    cancel_query_arg_t qarg = {keel_cancel_source_token(&csrc), srv.port, false, false, 0};
+    cancel_query_arg_t qarg = {keel_cancel_source_token(&csrc), "blackhole.test", srv.port, false, false, 0};
     cancel_arg_t carg = {&csrc, 60};
     pthread_t qth, cth;
     ASSERT_TRUE(pthread_create(&qth, NULL, run_canceled_query, &qarg) == 0);
@@ -709,12 +710,25 @@ int main(void) {
     ASSERT_TRUE(atomic_load(&sf_srv.udp_queries) >= 2);
     stop_mock_server(&sf_srv, sf_th);
 
-    /* 21. Zero leaked file descriptors */
+    /* 21. Partial A result followed by cancellation mid-AAAA must propagate cancellation */
+    keel_cancel_source_t psrc;
+    keel_cancel_source_init(&psrc);
+    cancel_query_arg_t pqarg = {keel_cancel_source_token(&psrc), "v4only-slow6.test", srv.port, false, false, 0};
+    cancel_arg_t pcarg = {&psrc, 60};
+    pthread_t pqth, pcth;
+    ASSERT_TRUE(pthread_create(&pqth, NULL, run_canceled_query, &pqarg) == 0);
+    ASSERT_TRUE(pthread_create(&pcth, NULL, cancel_after_thread, &pcarg) == 0);
+    pthread_join(pcth, NULL);
+    pthread_join(pqth, NULL);
+    ASSERT_TRUE(atomic_load(&pqarg.done) && atomic_load(&pqarg.was_empty));
+    ASSERT_TRUE(atomic_load(&pqarg.elapsed_ns) < UINT64_C(1000000000));
+
+    /* 22. Zero leaked file descriptors */
     int fd_after = count_open_fds();
     ASSERT_TRUE(fd_after == fd_baseline);
 
     stop_mock_server(&srv, th);
-    puts("PASS: KOV-2179 async DNS end-to-end suite (UDP/TCP fallback, CNAME, multi-RR, family timeout, SERVFAIL failover, SRV, CSPRNG TXID, anti-spoof, options/NSS, deadline, cancel, 0 fd leak)");
+    puts("PASS: KOV-2179 async DNS end-to-end suite (UDP/TCP fallback, CNAME, multi-RR, family timeout, partial-A cancel, SERVFAIL failover, SRV, CSPRNG TXID, anti-spoof, options/NSS, deadline, cancel, 0 fd leak)");
     return 0;
 }
 #endif
