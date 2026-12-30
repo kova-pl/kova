@@ -251,20 +251,20 @@ static void sansio_initialize_impl(void) {
 #define SANSIO_WIN_ARCH ""
 #endif
     const char* requested = getenv("KEEL_TLS_PROVIDER");
-    const bool force_openssl = requested && strcmp(requested, "openssl") == 0;
-    const bool force_schannel = requested && strcmp(requested, "schannel") == 0;
-    char app[MAX_PATH];
-    char sys[MAX_PATH];
-    const char* dirs[] = { NULL, NULL, "C:\\Program Files\\OpenSSL-Win64\\bin",
-                           "C:\\Program Files\\OpenSSL-Win32\\bin" };
-    DWORD app_len = GetModuleFileNameA(NULL, app, sizeof(app));
-    if (app_len && app_len < sizeof(app)) {
-        char* end = strrchr(app, '\\');
-        if (end) { *end = '\0'; dirs[0] = app; }
-    }
-    UINT sys_len = GetSystemDirectoryA(sys, sizeof(sys));
-    if (sys_len && sys_len < sizeof(sys)) dirs[1] = sys;
-    if (!force_schannel) {
+    const bool want_openssl = requested && strcmp(requested, "openssl") == 0;
+    const bool want_schannel = !requested || strcmp(requested, "schannel") == 0;
+    if (want_openssl) {
+        char app[MAX_PATH];
+        char sys[MAX_PATH];
+        const char* dirs[] = { NULL, NULL, "C:\\Program Files\\OpenSSL-Win64\\bin",
+                               "C:\\Program Files\\OpenSSL-Win32\\bin" };
+        DWORD app_len = GetModuleFileNameA(NULL, app, sizeof(app));
+        if (app_len && app_len < sizeof(app)) {
+            char* end = strrchr(app, '\\');
+            if (end) { *end = '\0'; dirs[0] = app; }
+        }
+        UINT sys_len = GetSystemDirectoryA(sys, sizeof(sys));
+        if (sys_len && sys_len < sizeof(sys)) dirs[1] = sys;
         for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
             if (dirs[i] &&
                 (sansio_load_pair(dirs[i], "libcrypto-3" SANSIO_WIN_ARCH ".dll", "libssl-3" SANSIO_WIN_ARCH ".dll") ||
@@ -273,7 +273,7 @@ static void sansio_initialize_impl(void) {
             }
         }
     }
-    if (!force_openssl && keel_tls_schannel_backend_available()) {
+    if (want_schannel && keel_tls_schannel_backend_available()) {
         sansio_ready = true;
         sansio_backend_id = keel_tls_schannel_backend_name();
     }
