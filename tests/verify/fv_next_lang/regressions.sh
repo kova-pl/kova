@@ -23,3 +23,11 @@ reject ping::pong_termination_decreases_ping mutual_bad/ping.kova
 if "${KOVA:-kova}" check bodyless.kova >"$log" 2>&1; then exit 1; fi
 grep -Fq 'error[E0988]: @spec requires a Kova function body' "$log"
 grep -Fq 'error[E0988]: @proof requires a Kova function body' "$log"
+
+"${KOVA:-kova}" verify generic.kova >"$log" 2>&1
+grep -Fq '[PROVED] descend$m$bool::loop_termination_decreases' "$log"
+grep -Fq '[PROVED] descend$m$i64::termination_decreases_descend$m$i64' "$log"
+reject 'descend$m$bool::loop_termination_decreases' generic_bad.kova
+grep -Fq '[FAILED] descend$m$i64::termination_decreases_descend$m$i64' "$log"
+reject 'caller::step$m$bool_loop_termination_decreases' imported_rank.kova
+grep -Fq '[PROVED] caller::step$m$bool_termination_decreases_step$m$bool' "$log"

@@ -2917,7 +2917,114 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     return hir
 }
 
+// Both mono cloners already specialize contract expressions, including
+// generic calls and local bindings. Give them a private contract view for
+// the duration of cloning. Neither a rank nor a statement ID can be used
+// as a boolean precondition or a result local outside that pass.
+fn measure_loops(hir: TypedHir, fid: DefId) -> DomainVec[u32] {
+    let loops = DomainVec[u32].new()
+    let f = hir.funcs.index_get(hir_i64(fid))
+    if f.body_id == HIR_NONE { return loops }
+    let exprs = DomainVec[u32].new()
+    defer exprs.destroy()
+    walk_body(hir, hir.bodies.index_get(hir_i64(f.body_id)).root_block, exprs, Some(loops))
+    return loops
+}
+
+fn has_measures(hir: TypedHir) -> bool {
+    for c in hir.contracts {
+        if c.kind == HIR_CONTRACT_DECREASES || c.kind == HIR_CONTRACT_LOOP_DECREASES { return true }
+    }
+    return false
+}
+
+fn measure_clone_view(hir: TypedHir, slots: DomainMap[String, AstSpan]) -> DomainVec[HirContract] {
+    let view = DomainVec[HirContract].with_capacity(hir.contracts.len())
+    for item in hir.contracts {
+        let mut c = item
+        if c.kind == HIR_CONTRACT_DECREASES || c.kind == HIR_CONTRACT_LOOP_DECREASES {
+            // Never send a statement ID through the local-ID map. Keep
+            // the source anchor, then resolve it inside the cloned body.
+            c.reason = "$decreases$"
+            if c.kind == HIR_CONTRACT_LOOP_DECREASES && hir_i64(c.result_local) < hir.stmts.len() {
+                c.reason = "$loop_decreases$" + hir_fmt_i64(slots.len())
+                let _ = slots.insert(c.reason, hir.stmts.index_get(hir_i64(c.result_local)).span)
+            }
+            c.kind = HIR_CONTRACT_REQUIRES
+            c.result_local = HIR_NONE
+        }
+        view.push(c)
+    }
+    return view
+}
+
+fn mono_with_measures(mut hir: TypedHir, upstream: DomainVec[TypedHir],
+                      checker: Option[HirResolveContext], start: i64) -> TypedHir {
+    let mut needed = has_measures(hir)
+    if !needed {
+        for src in upstream {
+            if has_measures(src) { needed = true; break }
+        }
+    }
+    if !needed {
+        if let Some(ctx) = checker { return hir_mono_with_checker(hir, upstream, ctx, Some(check_meta_instance)) }
+        return hir_run_monomorphize_new_sites(hir, upstream, start)
+    }
+    let slots = DomainMap[String, AstSpan].new()
+    let sources = DomainVec[TypedHir].with_capacity(upstream.len())
+    defer slots.destroy()
+    defer sources.destroy()
+    for src in upstream {
+        let mut copy = src
+        copy.contracts = measure_clone_view(src, slots)
+        sources.push(copy)
+    }
+    let original = hir.contracts
+    hir.contracts = measure_clone_view(hir, slots)
+    if let Some(ctx) = checker {
+        hir = hir_mono_with_checker(hir, sources, ctx, Some(check_meta_instance))
+    } else {
+        hir = hir_run_monomorphize_new_sites(hir, sources, start)
+    }
+    for src in sources { src.contracts.destroy() }
+    for i in original.len()..hir.contracts.len() {
+        let mut c = hir.contracts.index_get(i)
+        if c.kind == HIR_CONTRACT_REQUIRES && c.reason != "" {
+            if c.reason == "$decreases$" {
+                c.kind = HIR_CONTRACT_DECREASES
+                c.reason = ""
+            } else if let Some(anchor) = slots.get(c.reason) {
+                let loops = measure_loops(hir, c.owner_id)
+                defer loops.destroy()
+                c.kind = HIR_CONTRACT_LOOP_DECREASES
+                c.reason = ""
+                for sid in loops {
+                    let span = hir.stmts.index_get(hir_i64(sid)).span
+                    if span.file_id != anchor.file_id || span.tok_start != anchor.tok_start ||
+                       span.tok_end != anchor.tok_end { continue }
+                    if c.result_local != HIR_NONE {
+                        hir.diags.error("E0891", c.span, "ambiguous specialized @decreases loop")
+                        break
+                    }
+                    c.result_local = sid
+                }
+                if c.result_local == HIR_NONE {
+                    hir.diags.error("E0891", c.span, "cannot resolve specialized @decreases loop")
+                }
+            }
+        }
+        original.push(c)
+    }
+    hir.contracts.destroy()
+    hir.contracts = original
+    return hir
+}
+
 fn collect_body_exprs(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32]) -> void {
+    walk_body(hir, root_block, out_exprs, None)
+}
+
+fn walk_body(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32], loops: Option[DomainVec[u32]]) -> void {
     if root_block == HIR_NONE || hir_i64(root_block) >= hir.blocks.len() { return }
     let block_work = DomainVec[u32].with_capacity(8)
     let expr_work = DomainVec[u32].with_capacity(16)
@@ -2938,6 +3045,9 @@ fn collect_body_exprs(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32])
                 let sid = hir.extra_u32.index_get(s_idx)
                 if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
                     let st = hir.stmts.index_get(hir_i64(sid))
+                    if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
+                        if let Some(ids) = loops { ids.push(sid) }
+                    }
                     if st.kind == HIR_STMT_LET {
                         if st.data1 != HIR_NONE { expr_work.push(st.data1) }
                         if st.data3 != HIR_NONE { block_work.push(st.data3) }
@@ -3032,7 +3142,7 @@ fn collect_body_exprs(hir: TypedHir, root_block: u32, out_exprs: DomainVec[u32])
                     if sub != HIR_NONE { expr_work.push(sub) }
                     k += 1
                 }
-            } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+            } else if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_GHOST {
                 if e.data0 != HIR_NONE { block_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_WITH {
                 if e.data0 != HIR_NONE { block_work.push(e.data0) }
@@ -3429,7 +3539,7 @@ fn specialize_sync_hof_calls(mut hir: TypedHir, upstream_hirs: DomainVec[TypedHi
         k += 1
     }
     let prev_fn_count = hir.funcs.len()
-    hir = hir_run_monomorphize_new_sites(hir, upstream_hirs, start_site_idx)
+    hir = mono_with_measures(hir, upstream_hirs, None, start_site_idx)
 
     // Restore original `effects_of_param_mask = 0` and trim temporary sync-HOF sites.
     cli = 0
@@ -4895,7 +5005,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
 
     // Run generic + `@effects_of` monomorphization worklist (with cross-package templates) BEFORE final SCC suspend propagation!
     let pre_mono_exprs = hir.exprs.len()
-    hir = hir_mono_with_checker(hir, upstream_hirs, ctx, Some(check_meta_instance))
+    hir = mono_with_measures(hir, upstream_hirs, Some(ctx), 0)
     for ei in pre_mono_exprs..hir.exprs.len() {
         let me = hir.exprs.index_get(ei)
         if me.kind == HIR_EXPR_CALL && (me.flags & HIR_EFLAG_BUILTIN) != 0 && me.data2 == 1 {
