@@ -36,6 +36,16 @@ struct PerfContext {
     in_loop: bool = false,
     skip_clone: bool = false,
     skip_alloc: bool = false,
+    site_span: AstSpan,
+}
+
+fn perf_pick_span(primary: AstSpan, fallback: AstSpan) -> AstSpan {
+    return if primary.line > 0 { primary } else { fallback }
+}
+
+fn perf_expr_span(hir: TypedHir, id: ExprId, fallback: AstSpan) -> AstSpan {
+    if id == HIR_NONE || hir_i64(id) >= hir.exprs.len() { return fallback }
+    return perf_pick_span(hir.exprs.index_get(hir_i64(id)).span, fallback)
 }
 
 fn record_copy(hir: TypedHir, ctx: PerfContext, ty: TypeId, span: AstSpan,
@@ -162,7 +172,7 @@ fn perf_call(hir: TypedHir, e: HirExpr, mut ctx: PerfContext) -> PerfContext {
     if !ctx.skip_alloc && (name == "Vec.new" || name == "Bytes.new" ||
         starts_with(name, "Vec.new$m$") || starts_with(name, "Bytes.new$m$") ||
         (name == "new" && (owner == "Vec" || owner == "Bytes"))) {
-        perf_warn_alloc(hir, e.span)
+        perf_warn_alloc(hir, perf_pick_span(e.span, ctx.site_span))
     }
     return ctx
 }
@@ -177,6 +187,7 @@ fn perf_expr(hir: TypedHir, id: ExprId, mut ctx: PerfContext) -> void {
     if id == HIR_NONE { return }
     let e = hir.exprs.index_get(hir_i64(id))
     let k = e.kind
+    ctx.site_span = perf_pick_span(e.span, ctx.site_span)
     if ctx.costs.is_some() {
         if k == HIR_EXPR_CALL || k == HIR_EXPR_METHOD_CALL || k == HIR_EXPR_INDIRECT_CALL {
             copy_call(hir, ctx, e)
@@ -201,7 +212,9 @@ fn perf_expr(hir: TypedHir, id: ExprId, mut ctx: PerfContext) -> void {
     } else if k == HIR_EXPR_BINARY || k == HIR_EXPR_FIELD_OP {
         if k == HIR_EXPR_BINARY && ctx.in_loop && !ctx.skip_alloc &&
             hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
-            perf_warn_alloc(hir, e.span)
+            let rhs_span = perf_expr_span(hir, e.data2, ctx.site_span)
+            let lhs_span = perf_expr_span(hir, e.data1, rhs_span)
+            perf_warn_alloc(hir, perf_pick_span(e.span, lhs_span))
         }
         perf_expr(hir, e.data1, ctx)
         perf_expr(hir, e.data2, ctx)
@@ -253,13 +266,15 @@ fn perf_block(hir: TypedHir, id: u32, ctx: PerfContext) -> void {
     for i in 0..hir_i64(block.stmt_len) {
         let sid = hir.extra_u32.index_get(hir_i64(block.stmt_start) + i)
         let st = hir.stmts.index_get(hir_i64(sid))
+        let mut sctx = ctx
+        sctx.site_span = perf_pick_span(st.span, ctx.site_span)
         if ctx.costs.is_some() {
-            if st.kind == HIR_STMT_LET { copy_operand(hir, ctx, st.data1, "binding", "", false, false) }
-            if st.kind == HIR_STMT_ASSIGN && hir_i64(st.data0) == TOK_EQ { copy_operand(hir, ctx, st.data2, "assignment", "", false, false) }
-            if st.kind == HIR_STMT_RETURN { copy_operand(hir, ctx, st.data0, "return", "", false, false) }
+            if st.kind == HIR_STMT_LET { copy_operand(hir, sctx, st.data1, "binding", "", false, false) }
+            if st.kind == HIR_STMT_ASSIGN && hir_i64(st.data0) == TOK_EQ { copy_operand(hir, sctx, st.data2, "assignment", "", false, false) }
+            if st.kind == HIR_STMT_RETURN { copy_operand(hir, sctx, st.data0, "return", "", false, false) }
         }
         if st.kind == HIR_STMT_FOR || st.kind == HIR_STMT_WHILE {
-            let mut inner = ctx
+            let mut inner = sctx
             inner.in_loop = true
             if ctx.costs.is_some() && hir.attributes.contains(hir_perf_allow_key(st.span, "W1207")) { inner.suppressed = true }
             if hir.attributes.contains(hir_perf_allow_key(st.span, "W0960")) { inner.skip_clone = true }
@@ -268,26 +283,28 @@ fn perf_block(hir: TypedHir, id: u32, ctx: PerfContext) -> void {
                 perf_expr(hir, st.data0, inner)
             } else {
                 // Bounds run once per entry into this loop, under its W1207 policy.
-                let mut bounds = ctx
+                let mut bounds = sctx
                 bounds.suppressed = inner.suppressed
                 perf_expr(hir, st.data0, bounds)
                 perf_expr(hir, st.data2, bounds)
             }
             perf_block(hir, st.data1, inner)
         } else if st.kind == HIR_STMT_LET {
-            perf_expr(hir, st.data1, ctx)
-            perf_block(hir, st.data3, ctx)
+            perf_expr(hir, st.data1, sctx)
+            perf_block(hir, st.data3, sctx)
         } else if st.kind == HIR_STMT_ASSIGN {
             if ctx.in_loop && !ctx.skip_alloc && hir_i64(st.data0) == TOK_PLUS_EQ &&
                 st.data1 != HIR_NONE && hir_i64(st.data1) < hir.exprs.len() &&
                 hir.exprs.index_get(hir_i64(st.data1)).type_id == HIR_TID_STRING {
-                perf_warn_alloc(hir, st.span)
+                let rhs_span = perf_expr_span(hir, st.data2, sctx.site_span)
+                let lhs_span = perf_expr_span(hir, st.data1, rhs_span)
+                perf_warn_alloc(hir, perf_pick_span(st.span, lhs_span))
             }
-            perf_expr(hir, st.data1, ctx)
-            perf_expr(hir, st.data2, ctx)
+            perf_expr(hir, st.data1, sctx)
+            perf_expr(hir, st.data2, sctx)
         } else if st.kind == HIR_STMT_EXPR || st.kind == HIR_STMT_RETURN ||
             st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
-            perf_expr(hir, st.data0, ctx)
+            perf_expr(hir, st.data0, sctx)
         }
     }
     perf_expr(hir, block.tail_expr, ctx)
@@ -301,6 +318,7 @@ pub fn hir_run_perf_lint_pass(hir: TypedHir) -> TypedHir {
             costs: None, suppressed: false, deferred: false, in_loop: false,
             skip_clone: hir.attributes.contains(hir_perf_allow_key(f.span, "W0960")),
             skip_alloc: hir.attributes.contains(hir_perf_allow_key(f.span, "W0961")),
+            site_span: f.span,
         }
         if !ctx.skip_clone || !ctx.skip_alloc { perf_block(hir, body.root_block, ctx) }
     }
@@ -321,6 +339,7 @@ pub fn hir_collect_copy_costs(hir: TypedHir, target: HirTargetLayout, rows: Doma
             costs: Some(collector), deferred: false, in_loop: false,
             suppressed: hir.attributes.contains(hir_perf_allow_key(f.span, "W1207")),
             skip_clone: true, skip_alloc: true,
+            site_span: f.span,
         }
         perf_block(hir, body.root_block, ctx)
     }

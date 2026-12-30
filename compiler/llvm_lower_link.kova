@@ -145,7 +145,7 @@ fn lil_dir_exists(path: String) -> bool {
     return true
 }
 
-fn lil_file_exists(path: String) -> bool {
+pub fn lil_file_exists(path: String) -> bool {
     if path == "" { return false }
     if unsafe { keel_rt_host_file_size(path) } > 0 { return true }
     // Resolve links before checking zero-length files through the confined
@@ -156,6 +156,26 @@ fn lil_file_exists(path: String) -> bool {
     if fs == 0 { return false }
     defer { unsafe { keel_fs_os_destroy(fs) } }
     return unsafe { keel_fs_os_is_file(fs, host_path_basename(real)) } != 0
+}
+
+pub fn lil_file_blake3(path: String) -> Result[String, String] {
+    let real = unsafe { keel_rt_host_realpath(path) }
+    let target = if real != "" { real } else { path }
+    let parent = host_path_dirname(target)
+    let base = host_path_basename(target)
+    if base == "" { return Err("cannot read link archive: " + path) }
+    let fs = BuildCacheFs.open(if parent == "" { "." } else { parent }) catch {
+        return Err("cannot read link archive: " + path)
+    }
+    defer fs.destroy()
+    let bytes = fs.read_bytes(base, 268435456) catch err {
+        if err == "CAS blob exceeds read limit" {
+            return Ok("")
+        }
+        return Err("cannot read link archive: " + path)
+    }
+    defer bytes.drop()
+    return Ok(build_blake3_bytes(bytes))
 }
 
 pub fn lil_backend_installed_root(roots: LilRoots) -> String {
@@ -556,6 +576,14 @@ fn lil_select_linux_gcc_dir(arch: String, shared: bool, roots: [3]String) -> Str
 fn lil_linux_gcc_dir(target: LilTarget, shared: bool) -> String {
     return lil_select_linux_gcc_dir(lil_linux_arch(target), shared,
         ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"])
+}
+
+pub fn lil_linux_system_lib_dir(triple: String, roots: LilRoots) -> String {
+    return lil_linux_library(LilTarget { kind: 0, triple: triple, data_layout: "" }, roots, "")
+}
+
+pub fn lil_linux_gcc_lib_dir(triple: String, shared: bool) -> String {
+    return lil_linux_gcc_dir(LilTarget { kind: 0, triple: triple, data_layout: "" }, shared)
 }
 
 fn lil_append_linux_libraries(args: DomainVec[String], target: LilTarget, roots: LilRoots, gcc: String,
