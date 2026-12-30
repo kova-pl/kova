@@ -1,4 +1,4 @@
-// verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-vtn3 -j 2 --target test_vtn_abi test_vtn_edf_order test_vtn_policy_install test_vtn_policy_routing test_vtn_sysmon_evacuate test_vtn_sysmon_pin test_vtn_sysmon_progress test_vtn_sysmon_race kova_rt_carrier_sched_tests && ctest --test-dir build-vtn3 --no-tests=error --output-on-failure -R '^(test_vtn_(abi|edf_.*|policy_.*|sysmon_.*)|kova_verify_vtn_policy)$' && build-vtn3/kova_rt_carrier_sched_tests && git diff --check
+// verify_cmd: KOVA_CGU_JOBS=2 cmake --build build-vtn3 -j 2 --target test_vtn_abi test_vtn_edf_order test_vtn_policy_install test_vtn_policy_routing test_vtn_sysmon_evacuate test_vtn_sysmon_pin test_vtn_sysmon_progress test_vtn_sysmon_race kova_rt_carrier_sched_tests kova_obs_task_envelope_tests && ctest --test-dir build-vtn3 --no-tests=error --output-on-failure -R '^(test_vtn_(abi|edf_.*|policy_.*|sysmon_.*)|kova_verify_vtn_policy|kova_obs_task_envelope_tests)$' && build-vtn3/kova_rt_carrier_sched_tests && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && python3 -B scripts/audit_std_core_boundaries.py && git diff --check
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
