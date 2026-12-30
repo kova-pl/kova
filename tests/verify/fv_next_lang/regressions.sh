@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# verify_cmd: bash tests/verify/fv_next_lang/regressions.sh
 set -eu
 case ${KOVA:-kova} in
     /*) ;;
