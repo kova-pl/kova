@@ -1,0 +1,1090 @@
+// Independent validation of the committed frame and raw split pods.
+package stage1.pir.coro_certificate
+
+import stage1.verify.proof_api.{
+    CoroCertificateV1, ProofOutcomeV1, ProofInputV1, FunctionKey, SiteKey, VcKey,
+    Verdict, Coverage, ProofKind, TrustMode,
+}
+import stage1.storage.bytes.{domain_byte_string}
+import std.crypto.{blake3_hex, blake3_hex_bytes}
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64}
+
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_PINNED, CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_ALLOCA, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED,
+    CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_CAST, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BRANCH, CBPIR_OP_CONST, CBPIR_OP_FIELD,
+    CBPIR_OP_FN_ADDR, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM,
+    CBPIR_OP_RETURN, CBPIR_OP_STORE, CBPIR_OP_SWITCH, CBPIR_OP_UNREACHABLE, CbpirInst,
+    CBPIR_OP_SIZEOF, CBPIR_TY_ARRAY, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U64,
+    CBPIR_OP_MEM_OP, CBPIR_MEM_CTX_PUSH, CBPIR_XTAG_BINDING, CBPIR_XTAG_VALUE, CbpirInternPool, CbpirPod,
+}
+import stage1.pir.pir_coro_frame.{
+    CORO_CLEANUP_CTX_POP, CORO_FLD_FIRST_PAYLOAD, CORO_FLD_CLEANUP_MASK, CORO_SLOT_CHILD_OUT, CORO_SLOT_PARAM,
+    CORO_HDR_FLAGS, KOVA_CORO_HDR_EMBEDDED, KOVA_CORO_HDR_HAS_DEFER, KOVA_CORO_HDR_PINNED,
+    CORO_HDR_RESUME_FN, CORO_HDR_DESTROY_FN, CORO_HDR_STATE, KOVA_CORO_STATE_DONE,
+    PirCoroPlan, cf_i64, cf_u32,
+}
+import stage1.pir.pir_coro_layout.{StorageShape, cleanup_bit, storage_shape, storage_fits}
+import stage1.pir.cleanup_coro_verify.{check_original_cleanup}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+// Borrowed view for the lifetime of the plan. Preserve the input pod rows
+// before the splitter replaces callees with synchronous wrappers.
+pub struct EmittedPods {
+    pub pool: CbpirInternPool,
+    pub originals: DomainMap[u32, CbpirPod],
+    pub plan: PirCoroPlan,
+    pub init: u32,
+    pub in_place: u32,
+    pub resume: u32,
+    pub destroy: u32,
+}
+
+fn pod_for(pool: CbpirInternPool, id: u32) -> Option[CbpirPod] {
+    if cf_i64(id) >= pool.funcs.len() { return None }
+    let idx = cf_i64(pool.funcs.index_get(cf_i64(id)).pod_index)
+    if idx >= pool.pods.len() { return None }
+    let pod = pool.pods.index_get(idx)
+    if pod.fn_id != id || pod.entry_block >= pod.blocks_len ||
+        cf_i64(pod.insts_start) + cf_i64(pod.insts_len) > pool.insts.len() ||
+        cf_i64(pod.blocks_start) + cf_i64(pod.blocks_len) > pool.blocks.len() { return None }
+    return Some(pod)
+}
+
+@pure @no_alloc @no_suspend
+@ensures(r => !r || (used >= 0 && used <= 8192 && size > 0 && size <= 4096))
+pub fn scratch_fits(used: i64, size: i64, alignment: u32) -> bool {
+    if size <= 0 || size > 4096 || used < 0 || used > 8192 || alignment == 0 || alignment > 16 { return false }
+    return ((size + 15) / 16) * 16 <= 8192 - used
+}
+
+@pure @no_alloc @no_suspend
+@ensures(r => !r || (!recursive && needed <= reserved && alignment <= region_align))
+pub fn child_fits(reserved: i64, region_align: u32, needed: i64, alignment: u32, recursive: bool) -> bool {
+    return !recursive && needed > 0 && needed <= reserved && reserved <= 512 &&
+        alignment > 0 && alignment <= 16 && region_align == 16
+}
+
+// Rewalk direct calls, independently of EmbedGraph's SCC partition.
+fn recursive_child(e: EmittedPods, root: u32) -> bool {
+    let work = DomainVec[u32].new(); defer work.drop()
+    let seen = DomainMap[u32, bool].new(); defer seen.drop()
+    work.push(root)
+    while let Some(id) = work.pop() {
+        if seen.contains(id) { continue }
+        let _ = seen.insert(id, true)
+        let pod = e.originals.get(id) ?? { return true }
+        for i in 0..cf_i64(pod.insts_len) {
+            let ins = e.pool.insts.index_get(cf_i64(pod.insts_start) + i)
+            if (ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED) &&
+                (ins.flags & CBPIR_IF_AUX_A) == 0 {
+                if ins.op2 == root { return true }
+                if e.originals.contains(ins.op2) { work.push(ins.op2) }
+            }
+        }
+    }
+    return false
+}
+
+fn check_children(e: EmittedPods, shapes: DomainMap[u32, StorageShape]) -> bool {
+    let p = e.plan
+    let pool = e.pool
+    if p.children.is_empty() { return p.child_field == CBPIR_NONE }
+    let parent = pool.types.index_get(cf_i64(p.frame_type_id))
+    if p.child_field < CORO_FLD_FIRST_PAYLOAD || p.child_field >= parent.extra_len { return false }
+    let region = pool.fields.index_get(cf_i64(parent.extra_start) + cf_i64(p.child_field))
+    if cf_i64(region.type_id) >= pool.types.len() { return false }
+    let array = pool.types.index_get(cf_i64(region.type_id))
+    if array.kind != CBPIR_TY_ARRAY || cf_i64(array.first) >= pool.types.len() ||
+        pool.types.index_get(cf_i64(array.first)).kind != CBPIR_TY_U8 ||
+        cf_i64(array.second) >= pool.consts.len() || parent.align < region.align { return false }
+    let reserved = pool.consts.index_get(cf_i64(array.second)).bits_or_off
+    if reserved > 512 { return false }
+    for j in 0..p.children.iter_len() {
+        let pair = p.children.iter_get(j)
+        let init = pod_for(pool, pair.value) ?? { return false }
+        if pair.key == p.fn_id || cf_i64(pair.key) >= pool.funcs.len() { return false }
+        let name = pool.sym_str(pool.funcs.index_get(cf_i64(pair.key)).name_sym)
+        if pool.sym_str(pool.funcs.index_get(cf_i64(pair.value)).name_sym) != name + "$sl_init_in_place" { return false }
+        let mut frame = CBPIR_NONE
+        for i in 0..cf_i64(init.insts_len) {
+            let ins = pool.insts.index_get(cf_i64(init.insts_start) + i)
+            if ins.opcode == CBPIR_OP_SIZEOF { frame = ins.op0; break }
+        }
+        if cf_i64(frame) >= pool.types.len() { return false }
+        let ty = pool.types.index_get(cf_i64(frame))
+        if ty.kind != CBPIR_TY_STRUCT || pool.sym_str(ty.name_sym) != name + "$Frame" { return false }
+        let mut size: i64 = 0
+        for i in 0..cf_i64(ty.extra_len) {
+            let f = pool.fields.index_get(cf_i64(ty.extra_start) + i)
+            let shape = storage_shape(pool, shapes, f.type_id, 0)
+            let a = cf_i64(if f.align > shape.alignment { f.align } else { shape.alignment })
+            if a <= 0 || a > 16 || shape.bytes < 0 || shape.bytes > 512 { return false }
+            size = ((size + a - 1) / a) * a + shape.bytes
+        }
+        if !child_fits(builtin.lossy_to[i64](reserved), region.align, ((size + 15) / 16) * 16,
+            ty.align, recursive_child(e, pair.key)) { return false }
+    }
+    return true
+}
+
+pub fn cleanup_location(index: u32, word: u32, mask: u64) -> bool {
+    let one: u64 = 1
+    return word == (index >> 6) && mask == (one << builtin.to[u64](index & 63))
+}
+
+fn words(sites: i64) -> i64 {
+    return if sites == 0 { 1 } else { (sites + 63) / 64 }
+}
+
+// Recompute shapes in a fresh cache. Count a logical scratch reservation
+// once even when both entrypoints need a separate native alloca.
+pub fn check_storage(e: EmittedPods) -> Result[i64, String] {
+    let p = e.plan
+    let pool = e.pool
+    let n = p.slots.len()
+    if cf_i64(p.frame_type_id) >= pool.types.len() || p.physical.len() != n + words(p.cleanups.len()) - 1 ||
+        p.live.persistent.len() != n { return Err("missing frame mapping") }
+    let ty = pool.types.index_get(cf_i64(p.frame_type_id))
+    if ty.kind != CBPIR_TY_STRUCT || ty.extra_len < CORO_FLD_FIRST_PAYLOAD ||
+        cf_i64(ty.extra_start) + cf_i64(ty.extra_len) > pool.fields.len() { return Err("invalid frame") }
+    let shapes = DomainMap[u32, StorageShape].new(); defer shapes.drop()
+    let occupied = DomainMap[u32, bool].new(); defer occupied.drop()
+    let scratch = DomainMap[u32, bool].new(); defer scratch.drop()
+    let mut total: i64 = 0
+    for phase in 0..2 {
+        let pod = pod_for(pool, if phase == 0 { e.resume } else { e.destroy }) ?? { return Err("missing step") }
+        let origins = if phase == 0 { p.resume_origins } else { p.destroy_origins }
+        for i in 0..cf_i64(pod.insts_len) {
+            let ins = pool.insts.index_get(cf_i64(pod.insts_start) + i)
+            if ins.opcode != CBPIR_OP_ALLOCA { continue }
+            let logical = origins.get(cf_u32(i)) ?? { return Err("unmapped scratch") }
+            let idx = cf_i64(logical) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
+            if idx < 0 || idx >= n || p.physical.index_get(idx) != CBPIR_NONE ||
+                ins.type_id != p.slots.index_get(idx).ptr_type_id { return Err("scratch type") }
+            if let Some(prev) = scratch.get(logical) {
+                if prev == (phase == 1) { return Err("duplicate scratch") }
+                let _ = scratch.insert(logical, true)
+                continue
+            }
+            let _ = scratch.insert(logical, phase == 1)
+            let item = storage_shape(pool, shapes, p.slots.index_get(idx).type_id, 0)
+            if !scratch_fits(total, item.bytes, item.alignment) { return Err("scratch budget") }
+            total += ((item.bytes + 15) / 16) * 16
+        }
+    }
+    for i in 0..p.physical.len() {
+        let home = p.physical.index_get(i)
+        if home == CBPIR_NONE {
+            if i >= n || p.live.persistent.index_get(i) || p.slots.index_get(i).kind == CORO_SLOT_PARAM ||
+                p.slots.index_get(i).kind == CORO_SLOT_CHILD_OUT { return Err("missing persistent slot") }
+            continue
+        }
+        if home < CORO_FLD_FIRST_PAYLOAD || home >= ty.extra_len || home == p.child_field ||
+            (ty.align > 16 && home == ty.extra_len - 1) { return Err("invalid field") }
+        let field = pool.fields.index_get(cf_i64(ty.extra_start) + cf_i64(home))
+        if cf_i64(field.type_id) >= pool.types.len() { return Err("invalid type") }
+        if i >= n {
+            if occupied.contains(home) || pool.types.index_get(cf_i64(field.type_id)).kind != CBPIR_TY_U64 {
+                return Err("overlapping cleanup word")
+            }
+        } else {
+            let slot = p.slots.index_get(i)
+            let need = storage_shape(pool, shapes, slot.type_id, 0)
+            if slot.field_idx != CORO_FLD_FIRST_PAYLOAD + cf_u32(i) || field.align < need.alignment ||
+                field.align > ty.align || (field.type_id != slot.type_id &&
+                !storage_fits(storage_shape(pool, shapes, field.type_id, 0), need)) { return Err("incompatible storage") }
+        }
+        let _ = occupied.insert(home, true)
+    }
+    for i in 0..p.cleanups.len() {
+        let site = p.cleanups.index_get(i)
+        let expected = if i < 64 { CORO_FLD_CLEANUP_MASK } else { CORO_FLD_FIRST_PAYLOAD + cf_u32(n + i / 64 - 1) }
+        if site.bit_idx != cf_u32(i) || p.cleanup_field(site.bit_idx) != expected ||
+            !cleanup_location(cf_u32(i), site.bit_idx / 64, cleanup_bit(site.bit_idx)) { return Err("cleanup index") }
+    }
+    if !check_children(e, shapes) { return Err("embedded child") }
+    return Ok(total)
+}
+
+// A logical value is live at a point if some reachable suffix reads it
+// before its next definition. Walk backwards from uses, stopping at the
+// first definition on each path. A store to a different occupant on that
+// suffix is interference. Reaching entry proves a missing initialization.
+struct Access {
+    slot: u32,
+    write: bool,
+    invalidate: bool,
+    prev: i64,
+}
+
+struct Edge {
+    source: i64,
+    target: i64,
+    suspend: bool,
+    prev: i64,
+}
+
+struct MaskUpdate {
+    block: i64,
+    word: i64,
+    bits: u64,
+    enable: bool,
+}
+
+struct MaskGuard {
+    word: i64,
+    bits: u64,
+    active: bool,
+}
+
+pub struct FrameCfg {
+    heads: DomainVec[i64],
+    preds: DomainVec[i64],
+    accesses: DomainVec[Access],
+    edges: DomainVec[Edge],
+    updates: DomainVec[MaskUpdate],
+    guards: DomainMap[i64, MaskGuard],
+}
+
+impl FrameCfg {
+    pub fn create(blocks: i64) -> FrameCfg {
+        let cfg = FrameCfg {
+            heads: DomainVec[i64].with_capacity(blocks), preds: DomainVec[i64].with_capacity(blocks),
+            accesses: DomainVec[Access].new(), edges: DomainVec[Edge].new(),
+            updates: DomainVec[MaskUpdate].new(), guards: DomainMap[i64, MaskGuard].new(),
+        }
+        for _ in 0..blocks { cfg.heads.push(-1); cfg.preds.push(-1) }
+        return cfg
+    }
+
+    pub fn destroy(self) {
+        self.heads.drop(); self.preds.drop(); self.accesses.drop(); self.edges.drop()
+        self.updates.drop(); self.guards.drop()
+    }
+
+    pub fn access(self, block: i64, slot: u32, write: bool) {
+        self.accesses.push(Access { slot: slot, write: write, invalidate: false, prev: self.heads.index_get(block) })
+        let _ = self.heads.set(block, self.accesses.len() - 1)
+    }
+
+    fn invalidate(self, block: i64, slot: u32) {
+        self.accesses.push(Access { slot: slot, write: true, invalidate: true, prev: self.heads.index_get(block) })
+        let _ = self.heads.set(block, self.accesses.len() - 1)
+    }
+
+    fn completion(self, slot: u32) -> i64 {
+        let block = self.heads.len()
+        self.heads.push(-1); self.preds.push(-1)
+        self.access(block, slot, true)
+        return block
+    }
+
+    pub fn edge(self, from: i64, to: i64, suspend: bool) {
+        self.edges.push(Edge { source: from, target: to, suspend: suspend, prev: self.preds.index_get(to) })
+        let _ = self.preds.set(to, self.edges.len() - 1)
+    }
+
+    // Specialize reachable blocks by their incoming cleanup words. In
+    // particular, destroy reached from init has all bits clear, while each
+    // pending return carries exactly the registrations made on that path.
+    fn check_masks(self, homes: DomainVec[u32], entry: i64, width: i64) -> Result[void, String] {
+        if self.guards.is_empty() { return self.check(homes, entry) }
+        let graph = FrameCfg.create(0); defer graph.destroy()
+        let blocks = DomainVec[i64].new(); defer blocks.drop()
+        let masks = DomainVec[u64].new(); defer masks.drop()
+        let next = DomainVec[i64].new(); defer next.drop()
+        let first = DomainVec[i64].new(); defer first.drop()
+        let outgoing = DomainVec[i64].new(); defer outgoing.drop()
+        let links = DomainVec[i64].new(); defer links.drop()
+        let updates = DomainVec[i64].new(); defer updates.drop()
+        for _ in 0..self.heads.len() { first.push(-1); outgoing.push(-1); updates.push(-1) }
+        for i in 0..self.edges.len() {
+            let b = self.edges.index_get(i).source
+            links.push(outgoing.index_get(b))
+            let _ = outgoing.set(b, i)
+        }
+        // Updates within one block are consecutive and in execution order.
+        for i in 0..self.updates.len() {
+            let b = self.updates.index_get(i).block
+            if updates.index_get(b) < 0 { let _ = updates.set(b, i) }
+        }
+        let state = DomainVec[u64].with_capacity(width); defer state.drop()
+        for _ in 0..width { state.push(0); masks.push(0) }
+        blocks.push(entry); next.push(-1)
+        let _ = first.set(entry, 0)
+        graph.heads.push(self.heads.index_get(entry)); graph.preds.push(-1)
+        let mut node: i64 = 0
+        while node < blocks.len() {
+            let b = blocks.index_get(node)
+            for w in 0..width { let _ = state.set(w, masks.index_get(node * width + w)) }
+            let mut u = updates.index_get(b)
+            while u >= 0 && u < self.updates.len() {
+                let update = self.updates.index_get(u)
+                if update.block != b { break }
+                let old = state.index_get(update.word)
+                let _ = state.set(update.word, if update.enable { old | update.bits } else { old & update.bits })
+                u += 1
+            }
+            let mut j = outgoing.index_get(b)
+            while j >= 0 {
+                let edge = self.edges.index_get(j)
+                let guard = self.guards.get(j)
+                j = links.index_get(j)
+                if let Some(g) = guard {
+                    if ((state.index_get(g.word) & g.bits) != 0) != g.active { continue }
+                }
+                let target = edge.target
+                let mut dest = first.index_get(target)
+                while dest >= 0 {
+                    let mut equal = true
+                    for w in 0..width {
+                        if masks.index_get(dest * width + w) != state.index_get(w) { equal = false; break }
+                    }
+                    if equal { break }
+                    dest = next.index_get(dest)
+                }
+                if dest < 0 {
+                    // Fall back to the conservative graph for pathological
+                    // combinations of independently conditional registrations.
+                    if blocks.len() >= 32 * self.heads.len() { return self.check(homes, entry) }
+                    dest = blocks.len()
+                    next.push(first.index_get(target))
+                    let _ = first.set(target, dest)
+                    blocks.push(target)
+                    for w in 0..width { masks.push(state.index_get(w)) }
+                    graph.heads.push(self.heads.index_get(target)); graph.preds.push(-1)
+                }
+                graph.edge(node, dest, edge.suspend)
+            }
+            node += 1
+        }
+        return graph.check_accesses(homes, 0, self.accesses)
+    }
+
+    pub fn check(self, homes: DomainVec[u32], entry: i64) -> Result[void, String] {
+        return self.check_accesses(homes, entry, self.accesses)
+    }
+
+    fn check_accesses(self, homes: DomainVec[u32], entry: i64, accesses: DomainVec[Access]) -> Result[void, String] {
+        let n = self.heads.len()
+        if entry < 0 || entry >= n { return Err("invalid entry") }
+        let reachable = DomainVec[bool].with_capacity(n); defer reachable.drop()
+        let visited = DomainVec[i64].with_capacity(n); defer visited.drop()
+        let work = DomainVec[i64].new(); defer work.drop()
+        for b in 0..n { reachable.push(b == entry); visited.push(-1) }
+        let mut changed = true
+        while changed {
+            changed = false
+            for j in 0..self.edges.len() {
+                let edge = self.edges.index_get(j)
+                if reachable.index_get(edge.source) && !reachable.index_get(edge.target) {
+                    let _ = reachable.set(edge.target, true)
+                    changed = true
+                }
+            }
+        }
+        for i in 0..accesses.len() {
+            if cf_i64(accesses.index_get(i).slot) >= homes.len() { return Err("unknown slot") }
+        }
+        for s in 0..homes.len() {
+            let home = homes.index_get(s)
+            // First visit checks every block with empty live-out. Revisit
+            // with live-out set at most once, even for irreducible loops.
+            for b in 0..n {
+                if reachable.index_get(b) { work.push(b) }
+            }
+            while let Some(b) = work.pop() {
+                let mut live = visited.index_get(b) == s
+                let mut k = self.heads.index_get(b)
+                while k >= 0 {
+                    let a = accesses.index_get(k)
+                    if cf_i64(a.slot) == s {
+                        if live && a.invalidate { return Err("read before initialization") }
+                        live = !a.write
+                    }
+                    else if live && a.write && home != CBPIR_NONE && homes.index_get(cf_i64(a.slot)) == home {
+                        return Err("store clobbers live slot")
+                    }
+                    k = a.prev
+                }
+                if !live { continue }
+                if b == entry { return Err("read before initialization") }
+                let mut j = self.preds.index_get(b)
+                while j >= 0 {
+                    let edge = self.edges.index_get(j)
+                    if reachable.index_get(edge.source) {
+                        if edge.suspend && home == CBPIR_NONE { return Err("scratch live across suspension") }
+                        if visited.index_get(edge.source) != s {
+                            let _ = visited.set(edge.source, s)
+                            work.push(edge.source)
+                        }
+                    }
+                    j = edge.prev
+                }
+            }
+        }
+        return Ok(void)
+    }
+}
+
+fn inst(pool: CbpirInternPool, pod: CbpirPod, id: u32) -> Option[CbpirInst] {
+    if id >= pod.insts_len { return None }
+    return Some(pool.insts.index_get(cf_i64(pod.insts_start) + cf_i64(id)))
+}
+
+fn scalar(pool: CbpirInternPool, pod: CbpirPod, id: u32) -> Option[u64] {
+    let value = inst(pool, pod, id) ?? { return None }
+    if value.opcode != CBPIR_OP_CONST || cf_i64(value.op0) >= pool.consts.len() { return None }
+    return Some(pool.consts.index_get(cf_i64(value.op0)).bits_or_off)
+}
+
+// Resolve direct frame fields, scratch and representation-changing pointers.
+// A bare field on the frame is always accounted for, including in destroy.
+// An origin can disambiguate occupants but cannot override the actual address.
+fn location(e: EmittedPods, pod: CbpirPod, id: u32, value: u32) -> Result[u32, String] {
+    let pool = e.pool
+    let p = e.plan
+    let initializing = pod.fn_id == e.init || pod.fn_id == e.in_place
+    let mut cursor = id
+    let origins = if pod.fn_id == e.resume { p.resume_origins } else { p.destroy_origins }
+    while cursor != CBPIR_NONE {
+        let op = inst(pool, pod, cursor) ?? { return Err("bad frame operand") }
+        if op.opcode == CBPIR_OP_BITCAST || (op.opcode == CBPIR_OP_ADDR_LOCAL && op.op1 == 1) {
+            if op.op0 >= cursor { return Err("cyclic address") }
+            cursor = op.op0
+            continue
+        }
+        if op.opcode == CBPIR_OP_ALLOCA && !initializing {
+            return Ok(origins.get(cursor) ?? { return Err("unknown alloca") })
+        }
+        if op.opcode != CBPIR_OP_FIELD { return Ok(CBPIR_NONE) }
+        let base = inst(pool, pod, op.op0) ?? { return Err("bad field base") }
+        if base.type_id != p.frame_ptr_type_id {
+            if !initializing && origins.contains(cursor) { return Err("frame base mismatch") }
+            return Ok(CBPIR_NONE)
+        }
+        let ty = pool.types.index_get(cf_i64(p.frame_type_id))
+        if op.op1 >= ty.extra_len { return Err("frame field out of bounds") }
+        let field = pool.fields.index_get(cf_i64(ty.extra_start) + cf_i64(op.op1))
+        if op.type_id != field.type_id { return Err("frame access type mismatch") }
+        if op.op1 < CORO_FLD_FIRST_PAYLOAD { return Ok(op.op1) }
+        if op.op1 == p.child_field { return Err("unexpected child region access") }
+        if ty.align > 16 && op.op1 == ty.extra_len - 1 {
+            return Ok(CORO_FLD_FIRST_PAYLOAD + cf_u32(p.physical.len()))
+        }
+        let mut logical = CBPIR_NONE
+        if initializing {
+            let v = inst(pool, pod, value) ?? { return Err("missing initialization") }
+            if v.opcode == CBPIR_OP_PARAM && v.op0 > 0 && cf_i64(v.op0) <= p.param_field_ids.len() {
+                logical = p.param_field_ids.index_get(cf_i64(v.op0) - 1)
+            } else {
+                for w in p.slots.len()..p.physical.len() {
+                    if p.physical.index_get(w) == op.op1 { logical = CORO_FLD_FIRST_PAYLOAD + cf_u32(w) }
+                }
+            }
+        } else { logical = origins.get(cursor) ?? { return Err("unattributed frame access") } }
+        let offset = cf_i64(logical) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
+        if offset < 0 || offset >= p.physical.len() || p.physical.index_get(offset) != op.op1 {
+            return Err("emitted field disagrees with mapping")
+        }
+        return Ok(logical)
+    }
+    return Ok(CBPIR_NONE)
+}
+
+fn dispatch_targets(pool: CbpirInternPool, pod: CbpirPod, frame: u32,
+                    targets: DomainMap[u64, u32]) -> Result[u32, String] {
+    let mut dispatch = CBPIR_NONE
+    for i in 0..cf_i64(pod.insts_len) {
+        let op = pool.insts.index_get(cf_i64(pod.insts_start) + i)
+        if op.opcode != CBPIR_OP_SWITCH { continue }
+        if op.op1 == 0 || op.op1 % 2 == 0 || cf_i64(op.op0) + cf_i64(op.op1) > pool.extra_u32.len() {
+            return Err("invalid switch table")
+        }
+        let selector = inst(pool, pod, op.op2) ?? { return Err("missing switch selector") }
+        if selector.opcode != CBPIR_OP_FIELD || selector.op1 != CORO_HDR_STATE { continue }
+        let base = inst(pool, pod, selector.op0) ?? { return Err("missing state base") }
+        if base.type_id != frame { continue }
+        if dispatch != CBPIR_NONE { return Err("ambiguous dispatch") }
+        dispatch = cf_u32(i)
+        let mut k: i64 = 1
+        while k < cf_i64(op.op1) {
+            let c = cf_i64(pool.extra_u32.index_get(cf_i64(op.op0) + k))
+            let dest = pool.extra_u32.index_get(cf_i64(op.op0) + k + 1)
+            if c >= pool.consts.len() || dest >= pod.blocks_len { return Err("invalid dispatch case") }
+            let state = pool.consts.index_get(c).bits_or_off
+            if targets.contains(state) { return Err("duplicate continuation") }
+            let _ = targets.insert(state, dest)
+            k += 2
+        }
+    }
+    return Ok(dispatch)
+}
+
+// Follow address formation, never a value load. Once a pointer is
+// spilled or passed out, a reload can outlive every direct use of its
+// pointee. Require exclusive storage even if the planner missed the pin.
+fn escaped_root(e: EmittedPods, pod: CbpirPod, id: u32) -> Result[u32, String] {
+    let mut cursor = id
+    while cursor != CBPIR_NONE {
+        let op = inst(e.pool, pod, cursor) ?? { return Err("missing pointer operand") }
+        if op.opcode == CBPIR_OP_ALLOCA { return location(e, pod, cursor, CBPIR_NONE) }
+        let mut next = op.op0
+        if op.opcode == CBPIR_OP_ADDR_LOCAL && op.op1 == 1 {
+            let slot = location(e, pod, cursor, CBPIR_NONE)?
+            if slot != CBPIR_NONE { return Ok(slot) }
+            let field = inst(e.pool, pod, op.op0) ?? { return Err("missing place") }
+            if field.opcode != CBPIR_OP_FIELD { break }
+            next = field.op0
+        } else if op.opcode != CBPIR_OP_BITCAST && op.opcode != CBPIR_OP_CAST && op.opcode != CBPIR_OP_ADD {
+            break
+        }
+        if next >= cursor { return Err("cyclic pointer") }
+        cursor = next
+    }
+    return Ok(CBPIR_NONE)
+}
+
+fn require_exclusive(p: PirCoroPlan, slot: u32) -> Result[void, String] {
+    if slot == CBPIR_NONE || slot < CORO_FLD_FIRST_PAYLOAD { return Ok(void) }
+    let idx = cf_i64(slot - CORO_FLD_FIRST_PAYLOAD)
+    if idx >= p.slots.len() { return Err("invalid escaped slot") }
+    let home = p.physical.index_get(idx)
+    if home == CBPIR_NONE { return Err("escaped scratch") }
+    for i in 0..p.physical.len() {
+        if i != idx && p.physical.index_get(i) == home { return Err("escaped slot reused") }
+    }
+    return Ok(void)
+}
+
+fn record_call(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, block: i64) -> Result[u32, String] {
+    let pool = e.pool
+    let p = e.plan
+    if cf_i64(op.op0) + cf_i64(op.op1) > pool.extra_u32.len() { return Err("invalid call arguments") }
+    let mut result = CBPIR_NONE
+    let mut embedded = false
+    for j in 0..p.children.iter_len() {
+        if op.opcode == CBPIR_OP_CALL && p.children.iter_get(j).value == op.op2 { embedded = true }
+    }
+    if embedded && op.op1 < 2 { return Err("missing child region") }
+    for i in 0..cf_i64(op.op1) {
+        let id = pool.extra_u32.index_get(cf_i64(op.op0) + i)
+        if embedded && i + 1 == cf_i64(op.op1) {
+            let cast = inst(pool, pod, id) ?? { return Err("missing child pointer") }
+            let addr = inst(pool, pod, cast.op0) ?? { return Err("missing child address") }
+            let field = inst(pool, pod, addr.op0) ?? { return Err("missing child field") }
+            let base = inst(pool, pod, field.op0) ?? { return Err("missing child base") }
+            if cast.opcode != CBPIR_OP_BITCAST || addr.opcode != CBPIR_OP_ADDR_LOCAL ||
+                field.opcode != CBPIR_OP_FIELD || field.op1 != p.child_field ||
+                base.type_id != p.frame_ptr_type_id { return Err("wrong child region") }
+            continue
+        }
+        if pod.fn_id == e.init || pod.fn_id == e.in_place { continue }
+        let slot = escaped_root(e, pod, id)?
+        if slot == CBPIR_NONE { continue }
+        let idx = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
+        // Out-parameter ABI: immediate completion initializes it, or the
+        // child writes it before the trampoline transfers back to the parent.
+        let output = idx >= 0 && idx < p.slots.len() && p.slots.index_get(idx).kind == CORO_SLOT_CHILD_OUT &&
+            i + (if embedded { 2 } else { 1 }) == cf_i64(op.op1)
+        if output {
+            cfg.invalidate(block, slot)
+            result = slot
+        } else {
+            require_exclusive(p, slot)?
+            cfg.access(block, slot, false)
+        }
+    }
+    return Ok(result)
+}
+
+// The last three VALUE operands of a frame-backed context push are
+// the installed value and the two destinations retained until ctx_pop.
+fn record_context(e: EmittedPods, pod: CbpirPod, op: CbpirInst, cfg: FrameCfg, block: i64) -> Result[void, String] {
+    let pool = e.pool
+    let p = e.plan
+    let mut i = cf_i64(op.op0)
+    let end = i + cf_i64(op.op1)
+    if end > pool.extra_u32.len() || (op.flags & CBPIR_IF_AUX_A) == 0 { return Err("invalid context push") }
+    let mut value = CBPIR_NONE
+    let mut hdr = CBPIR_NONE
+    let mut dest = CBPIR_NONE
+    while i + 1 < end {
+        let tag = pool.extra_u32.index_get(i)
+        if tag == CBPIR_XTAG_VALUE {
+            value = hdr
+            hdr = dest
+            dest = pool.extra_u32.index_get(i + 1)
+        }
+        i += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+    }
+    let source = inst(pool, pod, value) ?? { return Err("missing context value") }
+    let header = escaped_root(e, pod, hdr)?
+    let storage = escaped_root(e, pod, dest)?
+    if i != end || header < CORO_FLD_FIRST_PAYLOAD || storage < CORO_FLD_FIRST_PAYLOAD ||
+        header == CBPIR_NONE || storage == CBPIR_NONE || header == storage {
+        return Err("invalid context destinations")
+    }
+    require_exclusive(p, header)?
+    require_exclusive(p, storage)?
+    for j in 0..p.cleanups.len() {
+        let site = p.cleanups.index_get(j)
+        if site.kind != CORO_CLEANUP_CTX_POP || site.blk_local != header { continue }
+        let idx = cf_i64(site.orig_inst)
+        if idx >= p.inst_loop_end_slot.len() || p.inst_loop_end_slot.index_get(idx) != storage ||
+            p.slot_at(storage).type_id != source.type_id { return Err("wrong context storage") }
+        cfg.access(block, storage, true)
+        cfg.access(block, header, true)
+        return Ok(void)
+    }
+    return Err("unmatched context header")
+}
+
+fn mask_word(p: PirCoroPlan, slot: u32) -> i64 {
+    if slot == CORO_FLD_CLEANUP_MASK { return 0 }
+    let word = cf_i64(slot) - cf_i64(CORO_FLD_FIRST_PAYLOAD) - p.slots.len() + 1
+    return if word > 0 && word < words(p.cleanups.len()) { word } else { -1 }
+}
+
+// Only use a guard on the current word loaded in this block. Unknown
+// conditions retain both edges, including unrelated flag tests.
+fn mask_branch(pool: CbpirInternPool, pod: CbpirPod, cfg: FrameCfg, test: u32, load: u32, word: i64) {
+    if load == CBPIR_NONE { return }
+    let cmp = inst(pool, pod, test) ?? { return }
+    if cmp.opcode != CBPIR_OP_NE || (scalar(pool, pod, cmp.op1) ?? { 1 }) != 0 { return }
+    let masked = inst(pool, pod, cmp.op0) ?? { return }
+    if masked.opcode != CBPIR_OP_BIT_AND || masked.op0 != load { return }
+    let bits = scalar(pool, pod, masked.op1) ?? { return }
+    let _ = cfg.guards.insert(cfg.edges.len() - 2, MaskGuard { word: word, bits: bits, active: true })
+    let _ = cfg.guards.insert(cfg.edges.len() - 1, MaskGuard { word: word, bits: bits, active: false })
+}
+
+// Embedded activations must never reach the allocator's free path.
+// Allocating initializers inherit the allocator's dynamic ownership flags.
+fn check_initial_flags(e: EmittedPods, pod: CbpirPod, value: u32) -> Result[void, String] {
+    let pool = e.pool
+    let orig = pool.funcs.index_get(cf_i64(e.plan.fn_id))
+    let mut required: u64 = 0
+    if !e.plan.cleanups.is_empty() { required = KOVA_CORO_HDR_HAS_DEFER }
+    if (orig.flags & CBPIR_FN_PINNED) != 0 { required = required | KOVA_CORO_HDR_PINNED }
+    let mut flags = value
+    if required != 0 {
+        let op = inst(pool, pod, flags) ?? { return Err("missing initial flags") }
+        if op.opcode != CBPIR_OP_BIT_OR || (scalar(pool, pod, op.op1) ?? { 0 }) != required {
+            return Err("wrong static flags")
+        }
+        flags = op.op0
+    }
+    if pod.fn_id == e.in_place {
+        if (scalar(pool, pod, flags) ?? { 0 }) != KOVA_CORO_HDR_EMBEDDED { return Err("wrong embedded flags") }
+    } else {
+        let load = inst(pool, pod, flags) ?? { return Err("missing allocation flags") }
+        let slot = inst(pool, pod, load.op0) ?? { return Err("missing allocation slot") }
+        if load.opcode != CBPIR_OP_LOAD || slot.opcode != CBPIR_OP_ALLOCA { return Err("wrong allocation flags") }
+    }
+    return Ok(void)
+}
+
+struct PendingChild {
+    completion: i64,
+    continuation: u32,
+}
+
+fn add_pod(e: EmittedPods, pod: CbpirPod, cfg: FrameCfg, start: i64,
+           resume_entry: i64, destroy_entry: i64) -> Result[void, String] {
+    let pool = e.pool
+    let initializing = pod.fn_id == e.init || pod.fn_id == e.in_place
+    let targets = DomainMap[u64, u32].new(); defer targets.drop()
+    let dispatch = dispatch_targets(pool, pod, e.plan.frame_ptr_type_id, targets)?
+    if pod.fn_id == e.resume && !targets.contains(0) { return Err("missing initial dispatch") }
+    let used = DomainMap[u64, bool].new(); defer used.drop()
+    // Resolve pending returns after scanning all blocks, independent of block order.
+    let returns = DomainMap[u32, u32].new(); defer returns.drop()
+    let pending = DomainMap[u32, PendingChild].new(); defer pending.drop()
+    let attached = DomainMap[u32, bool].new(); defer attached.drop()
+    for b in 0..cf_i64(pod.blocks_len) {
+        let block = start + b
+        let row = pool.blocks.index_get(cf_i64(pod.blocks_start) + b)
+        if row.tail_inst != CBPIR_NONE || cf_i64(row.insts_start) + cf_i64(row.insts_len) > pool.extra_u32.len() {
+            return Err("invalid raw block")
+        }
+        let mut mask_load = CBPIR_NONE
+        let mut loaded_word: i64 = -1
+        let mut child = CBPIR_NONE
+        let mut output = CBPIR_NONE
+        let mut terminated = false
+        let mut state: u64 = KOVA_CORO_STATE_DONE
+        for k in 0..cf_i64(row.insts_len) {
+            let id = pool.extra_u32.index_get(cf_i64(row.insts_start) + k)
+            let op = inst(pool, pod, id) ?? { return Err("invalid instruction") }
+            if terminated || attached.contains(id) { return Err("invalid instruction order") }
+            let _ = attached.insert(id, true)
+            let code = op.opcode
+            if code == CBPIR_OP_FIELD || code == CBPIR_OP_LOAD || code == CBPIR_OP_STORE {
+                let write = code == CBPIR_OP_STORE
+                let address = if code == CBPIR_OP_FIELD { id } else { op.op0 }
+                let slot = location(e, pod, address, op.op1)?
+                if slot != CBPIR_NONE { cfg.access(block, slot, write) }
+                if write && !initializing {
+                    require_exclusive(e.plan, escaped_root(e, pod, op.op1)?)?
+                }
+                if write && slot == CORO_HDR_STATE {
+                    state = scalar(pool, pod, op.op1) ?? { return Err("nonconstant state") }
+                    if initializing && state != 0 { return Err("nonzero initial state") }
+                }
+                let word = mask_word(e.plan, slot)
+                if word >= 0 {
+                    if !write {
+                        mask_load = id
+                        loaded_word = word
+                    } else if initializing {
+                        if (scalar(pool, pod, op.op1) ?? { 1 }) != 0 { return Err("nonzero initial mask") }
+                    } else {
+                        let update = inst(pool, pod, op.op1) ?? { return Err("missing mask update") }
+                        if word != loaded_word || update.op0 != mask_load || mask_load == CBPIR_NONE ||
+                            (update.opcode != CBPIR_OP_BIT_OR && update.opcode != CBPIR_OP_BIT_AND) {
+                            return Err("invalid cleanup update")
+                        }
+                        let bits = scalar(pool, pod, update.op1) ?? { return Err("nonconstant mask") }
+                        cfg.updates.push(MaskUpdate { block: block, word: word, bits: bits,
+                            enable: update.opcode == CBPIR_OP_BIT_OR })
+                        mask_load = CBPIR_NONE
+                    }
+                }
+                if write && initializing && slot == CORO_HDR_FLAGS { check_initial_flags(e, pod, op.op1)? }
+                if write && initializing && (slot == CORO_HDR_RESUME_FN || slot == CORO_HDR_DESTROY_FN) {
+                    let addr = inst(pool, pod, op.op1) ?? { return Err("missing entry") }
+                    let expected = if slot == CORO_HDR_RESUME_FN { e.resume } else { e.destroy }
+                    if addr.opcode != CBPIR_OP_FN_ADDR || addr.op0 != expected { return Err("wrong entry") }
+                }
+            } else if code == CBPIR_OP_MEM_OP && op.op2 == CBPIR_MEM_CTX_PUSH {
+                record_context(e, pod, op, cfg, block)?
+            } else if code == CBPIR_OP_CALL || code == CBPIR_OP_CALL_RESOLVED || code == CBPIR_OP_INVOKE {
+                let slot = record_call(e, pod, op, cfg, block)?
+                if slot != CBPIR_NONE {
+                    if child != CBPIR_NONE { return Err("multiple pending calls") }
+                    child = id
+                    output = slot
+                }
+            } else if code == CBPIR_OP_JUMP || code == CBPIR_OP_BRANCH {
+                let dst = if code == CBPIR_OP_JUMP { op.op0 } else { op.op1 }
+                if dst >= pod.blocks_len { return Err("invalid control edge") }
+                cfg.edge(block, start + cf_i64(dst), false)
+                if code == CBPIR_OP_BRANCH {
+                    if op.op2 >= pod.blocks_len { return Err("invalid false edge") }
+                    let immediate = start + cf_i64(op.op2)
+                    if child == CBPIR_NONE {
+                        cfg.edge(block, immediate, false)
+                        mask_branch(pool, pod, cfg, op.op0, mask_load, loaded_word)
+                    } else {
+                        let test = inst(pool, pod, op.op0) ?? { return Err("missing pending test") }
+                        if test.opcode != CBPIR_OP_NE || test.op0 != child || (scalar(pool, pod, test.op1) ?? { 1 }) != 0 ||
+                            op.op1 == op.op2 || pending.contains(op.op1) { return Err("invalid pending test") }
+                        let done = cfg.completion(output)
+                        cfg.edge(block, done, false)
+                        cfg.edge(done, immediate, false)
+                        let _ = pending.insert(op.op1, PendingChild { completion: done, continuation: op.op2 })
+                        child = CBPIR_NONE
+                    }
+                }
+                terminated = true
+            } else if code == CBPIR_OP_SWITCH {
+                // State zero and cancellation default are normal entries.
+                // Other dispatch edges must carry a matching retained state.
+                if id == dispatch && pod.fn_id == e.resume {
+                    cfg.edge(block, start + cf_i64(targets.index_get(0)), false)
+                }
+                let mut j: i64 = 0
+                while j < cf_i64(op.op1) {
+                    let dst = pool.extra_u32.index_get(cf_i64(op.op0) + j)
+                    if dst >= pod.blocks_len { return Err("invalid switch edge") }
+                    if id != dispatch || j == 0 { cfg.edge(block, start + cf_i64(dst), false) }
+                    j += 2
+                }
+                terminated = true
+            } else if code == CBPIR_OP_RETURN {
+                if initializing {
+                    // Both entrypoints must publish a complete frame, even
+                    // for a parameter unused by the resume and destroy pods.
+                    for field in 0..cf_i64(CORO_FLD_FIRST_PAYLOAD) { cfg.access(block, cf_u32(field), false) }
+                    for word in 1..words(e.plan.cleanups.len()) {
+                        cfg.access(block, e.plan.cleanup_field(cf_u32(word * 64)), false)
+                    }
+                    for i in 0..e.plan.param_field_ids.len() {
+                        let param = e.plan.param_field_ids.index_get(i)
+                        if param != CBPIR_NONE { cfg.access(block, param, false) }
+                    }
+                    if pod.fn_id == e.in_place {
+                        let raw = inst(pool, pod, op.op0) ?? { return Err("missing embedded frame") }
+                        if raw.opcode != CBPIR_OP_PARAM || cf_i64(raw.op0) != e.plan.param_field_ids.len() + 2 {
+                            return Err("wrong embedded frame")
+                        }
+                    }
+                    cfg.edge(block, resume_entry, true)
+                    cfg.edge(block, destroy_entry, true)
+                } else {
+                    let status = scalar(pool, pod, op.op0) ?? { return Err("unknown transfer") }
+                    if status == 2 {
+                        let target = targets.get(state) ?? { return Err("missing continuation") }
+                        if state == 0 || state == KOVA_CORO_STATE_DONE { return Err("invalid continuation") }
+                        let _ = used.insert(state, true)
+                        let _ = returns.insert(cf_u32(b), target)
+                        if pod.fn_id == e.resume { cfg.edge(block, destroy_entry, true) }
+                    } else if status != 0 { return Err("unsupported transfer") }
+                }
+                terminated = true
+            } else if code == CBPIR_OP_UNREACHABLE { terminated = true }
+        }
+        if !terminated { return Err("unterminated raw block") }
+        if child != CBPIR_NONE { return Err("missing pending branch") }
+    }
+    for i in 0..returns.iter_len() {
+        let pair = returns.iter_get(i)
+        let target = start + cf_i64(pair.value)
+        let from = start + cf_i64(pair.key)
+        if let Some(result) = pending.get(pair.key) {
+            if pair.value != result.continuation { return Err("mismatched child continuation") }
+            cfg.edge(from, result.completion, true)
+        } else { cfg.edge(from, target, true) }
+    }
+    for i in 0..pending.iter_len() {
+        let id = pending.iter_get(i).key
+        let pred = cfg.preds.index_get(start + cf_i64(id))
+        if !returns.contains(id) || pred < 0 || cfg.edges.index_get(pred).prev >= 0 {
+            return Err("invalid child transfer")
+        }
+    }
+    let initial: i64 = if pod.fn_id == e.resume { 1 } else { 0 }
+    if used.len() + initial != targets.len() || (dispatch != CBPIR_NONE && !attached.contains(dispatch)) {
+        return Err("unmatched continuation")
+    }
+    return Ok(void)
+}
+
+pub fn check_emission(e: EmittedPods) -> Result[void, String] {
+    let init = pod_for(e.pool, e.init) ?? { return Err("missing init") }
+    let resume = pod_for(e.pool, e.resume) ?? { return Err("missing resume") }
+    let destroy = pod_for(e.pool, e.destroy) ?? { return Err("missing destroy") }
+    // A common root keeps the two initializer paths independent up to
+    // publication, then shares their normal and unstarted successors.
+    let embedded = pod_for(e.pool, e.in_place)
+    let second = 1 + cf_i64(init.blocks_len)
+    let mut r = second
+    if e.in_place != CBPIR_NONE {
+        let pod = embedded ?? { return Err("missing in-place init") }
+        let name = e.pool.sym_str(e.pool.funcs.index_get(cf_i64(e.plan.fn_id)).name_sym)
+        if e.init == e.in_place || e.pool.sym_str(e.pool.funcs.index_get(cf_i64(e.in_place)).name_sym) != name + "$sl_init_in_place" {
+            return Err("wrong in-place init")
+        }
+        r += cf_i64(pod.blocks_len)
+    }
+    let d = r + cf_i64(resume.blocks_len)
+    let cfg = FrameCfg.create(d + cf_i64(destroy.blocks_len)); defer cfg.destroy()
+    let homes = DomainVec[u32].new(); defer homes.drop()
+    for i in 0..cf_i64(CORO_FLD_FIRST_PAYLOAD) { homes.push(cf_u32(i)) }
+    for i in 0..e.plan.physical.len() { homes.push(e.plan.physical.index_get(i)) }
+    let ty = e.pool.types.index_get(cf_i64(e.plan.frame_type_id))
+    if ty.align > 16 { homes.push(ty.extra_len - 1) }
+    let re = r + cf_i64(resume.entry_block)
+    let de = d + cf_i64(destroy.entry_block)
+    cfg.edge(0, 1 + cf_i64(init.entry_block), false)
+    add_pod(e, init, cfg, 1, re, de)?
+    if let Some(pod) = embedded {
+        cfg.edge(0, second + cf_i64(pod.entry_block), false)
+        add_pod(e, pod, cfg, second, re, de)?
+    }
+    add_pod(e, resume, cfg, r, re, de)?
+    add_pod(e, destroy, cfg, d, re, de)?
+    cfg.check_masks(homes, 0, words(e.plan.cleanups.len()))?
+    let original = e.originals.get(e.plan.fn_id) ?? { return Err("missing original") }
+    check_original_cleanup(e.pool, original, e.plan, e.init, e.resume, e.destroy)?
+    if e.in_place != CBPIR_NONE {
+        check_original_cleanup(e.pool, original, e.plan, e.in_place, e.resume, e.destroy)?
+    }
+    return Ok(void)
+}
+
+// V1 has three digest slots in emission order. Bind the entire interned
+// dependency image (including constants, switch tables and child layouts)
+// and the logical identities, which are deliberately absent from raw CBPIR.
+pub fn coro_image_digest(pool: CbpirInternPool) -> String {
+    let bytes = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch { return "" }
+    defer bytes.drop()
+    return blake3_hex_bytes(domain_byte_string(bytes))
+}
+
+fn number(mut buf: Buf, n: u32) {
+    buf.append("/")
+    buf.append(fmt_i64(cf_i64(n)))
+}
+
+fn row_key(pod: CbpirPod) -> String {
+    let mut buf = Buf.new(); defer buf.drop()
+    number(mut buf, pod.fn_id); number(mut buf, pod.entry_block)
+    number(mut buf, pod.blocks_start); number(mut buf, pod.blocks_len)
+    number(mut buf, pod.insts_start); number(mut buf, pod.insts_len)
+    number(mut buf, pod.spans_start); number(mut buf, pod.spans_len)
+    number(mut buf, pod.scopes_start); number(mut buf, pod.scopes_len)
+    number(mut buf, pod.decl_span_id); number(mut buf, pod.reserved)
+    return buf.finish()
+}
+
+fn input_digest(pool: CbpirInternPool, pod: CbpirPod) -> String {
+    if cf_i64(pod.insts_start) + cf_i64(pod.insts_len) > pool.insts.len() ||
+        cf_i64(pod.blocks_start) + cf_i64(pod.blocks_len) > pool.blocks.len() { return "" }
+    let mut buf = Buf.new(); defer buf.drop()
+    buf.append("coro.input.v1")
+    buf.append(row_key(pod))
+    for i in 0..cf_i64(pod.insts_len) {
+        let op = pool.insts.index_get(cf_i64(pod.insts_start) + i)
+        number(mut buf, builtin.to[u32](op.opcode)); number(mut buf, builtin.to[u32](op.flags))
+        number(mut buf, op.type_id); number(mut buf, op.result_id)
+        number(mut buf, op.op0); number(mut buf, op.op1); number(mut buf, op.op2)
+        number(mut buf, op.span_id); number(mut buf, op.scope_id)
+    }
+    for b in 0..cf_i64(pod.blocks_len) {
+        let block = pool.blocks.index_get(cf_i64(pod.blocks_start) + b)
+        if cf_i64(block.insts_start) + cf_i64(block.insts_len) > pool.extra_u32.len() { return "" }
+        number(mut buf, block.flags); number(mut buf, block.tail_inst)
+        number(mut buf, block.cleanups_start); number(mut buf, block.cleanups_len)
+        number(mut buf, block.insts_len)
+        for k in 0..cf_i64(block.insts_len) {
+            number(mut buf, pool.extra_u32.index_get(cf_i64(block.insts_start) + k))
+        }
+    }
+    return blake3_hex(buf.finish())
+}
+
+fn mapping_digest(p: PirCoroPlan) -> String {
+    let mut buf = Buf.new(); defer buf.drop()
+    buf.append("coro.mapping.v1")
+    number(mut buf, p.fn_id); number(mut buf, p.frame_type_id)
+    number(mut buf, p.frame_ptr_type_id); number(mut buf, p.child_field)
+    number(mut buf, cf_u32(p.physical.len()))
+    for i in 0..p.physical.len() { number(mut buf, p.physical.index_get(i)) }
+    number(mut buf, cf_u32(p.param_field_ids.len()))
+    for i in 0..p.param_field_ids.len() { number(mut buf, p.param_field_ids.index_get(i)) }
+    number(mut buf, cf_u32(p.slots.len()))
+    for i in 0..p.slots.len() {
+        let slot = p.slots.index_get(i)
+        number(mut buf, slot.field_idx); number(mut buf, slot.type_id)
+        number(mut buf, slot.kind); number(mut buf, slot.orig_inst)
+        number(mut buf, slot.ptr_type_id); number(mut buf, slot.name_sym)
+    }
+    number(mut buf, cf_u32(p.cleanups.len()))
+    for i in 0..p.cleanups.len() {
+        let site = p.cleanups.index_get(i)
+        number(mut buf, site.bit_idx); number(mut buf, site.kind)
+        number(mut buf, site.orig_inst); number(mut buf, site.blk_local)
+    }
+    for j in 0..3 {
+        let map = if j == 0 { p.children } else if j == 1 { p.resume_origins } else { p.destroy_origins }
+        number(mut buf, cf_u32(map.iter_len()))
+        for i in 0..map.iter_len() {
+            let pair = map.iter_get(i)
+            number(mut buf, pair.key); number(mut buf, pair.value)
+        }
+    }
+    return blake3_hex(buf.finish())
+}
+
+fn inspect_plan(original: CbpirPod, p: PirCoroPlan, e: EmittedPods) -> Result[i64, String] {
+    let saved = e.originals.get(p.fn_id) ?? { return Err("unknown source pod") }
+    if original.fn_id != p.fn_id || row_key(original) != row_key(saved) ||
+        mapping_digest(p) != mapping_digest(e.plan) { return Err("source or mapping mismatch") }
+    let cost = check_storage(e)?
+    check_emission(e)?
+    return Ok(cost)
+}
+
+fn issue(original: CbpirPod, p: PirCoroPlan, e: EmittedPods, image: String) -> CoroCertificateV1 {
+    let input = input_digest(e.pool, original)
+    let mut digests = Vec[String].new()
+    let mapping = mapping_digest(p)
+    for id in [e.init, e.resume, e.destroy] {
+        if let Some(pod) = pod_for(e.pool, id) {
+            let mut rows = row_key(pod)
+            if id == e.init {
+                if let Some(other) = pod_for(e.pool, e.in_place) { rows = rows + "/" + row_key(other) }
+            }
+            digests.push(blake3_hex("coro.output.v1/" + image + input + mapping + rows))
+        }
+    }
+    let mut cost: i64 = -1
+    if image != "" && input != "" && digests.len() == 3 {
+        if let Ok(bytes) = inspect_plan(original, p, e) { cost = bytes }
+    }
+    return CoroCertificateV1 {
+        original_pod_digest: input, emitted_pod_digests: move digests,
+        slot_mapping_count: p.physical.len(), cleanup_word_count: words(p.cleanups.len()),
+        max_scratch_bytes: cost, child_embedded_count: p.children.len(),
+        verified_independent_cfg: cost >= 0,
+    }
+}
+
+pub fn certify_coro(original_pod: CbpirPod, plan: PirCoroPlan, emitted_pods: EmittedPods) -> CoroCertificateV1 {
+    return issue(original_pod, plan, emitted_pods, coro_image_digest(emitted_pods.pool))
+}
+
+// Batch production shares exactly one immutable image hash. Validation
+// always hashes the current pool again, including after in-place mutations.
+pub fn certify_batch(entries: DomainVec[EmittedPods]) -> Vec[CoroCertificateV1] {
+    let mut certificates = Vec[CoroCertificateV1].new()
+    if !entries.is_empty() {
+        let image = coro_image_digest(entries.index_get(0).pool)
+        for i in 0..entries.len() {
+            let e = entries.index_get(i)
+            certificates.push(issue(e.originals.index_get(e.plan.fn_id), e.plan, e, image))
+        }
+    }
+    return move certificates
+}
+
+fn outcome(e: EmittedPods, input: String, dep: String, verdict: Verdict, detail: String) -> ProofOutcomeV1 {
+    let key = FunctionKey.new(ProofInputV1 {
+        package_identity: "stage1.pir", function_id: fmt_i64(cf_i64(e.plan.fn_id)), function_name: "coro",
+        concrete_type_args: Vec[String].new(), body_digest: input, contract_digest: "coro.cfg.v1",
+        measure_digest: "", dependency_digest: dep, frame_digest: mapping_digest(e.plan),
+        target_id: "cbpir-v1", target_config: "stackless",
+    })
+    let site = SiteKey { function_key: key, operation_id: fmt_i64(cf_i64(e.resume)),
+        operation_kind: "coro.frame", fact_kind: None, operand_identity: fmt_i64(cf_i64(e.destroy)),
+        type_identity: fmt_i64(cf_i64(e.plan.frame_type_id)), bit_width: 64,
+        signedness: false, control_flow_context: dep }
+    let vc = VcKey.new(site, "coro.cfg", "backward-may-live", Vec[String].new(), Vec[String].new(),
+        "v1", "structural")
+    return ProofOutcomeV1 { vc_key: vc, verdict: verdict, proof_kind: ProofKind.Inductive,
+        coverage: match verdict { Verdict.Proved => Coverage.Complete, _ => Coverage.Partial },
+        trust_mode: TrustMode.ModeA, solver_id: "cbpir.cfg.v1", elapsed_ms: 0,
+        witness_summary: detail, dep_digest: dep }
+}
+
+pub fn validate_coro(certificate: CoroCertificateV1, emitted_pods: EmittedPods) -> ProofOutcomeV1 {
+    let e = emitted_pods
+    let image = coro_image_digest(e.pool)
+    let original = e.originals.get(e.plan.fn_id) ?? {
+        return outcome(e, "", image, Verdict.Unsupported, "missing input")
+    }
+    let fresh = issue(original, e.plan, e, image)
+    let input = fresh.original_pod_digest
+    if !fresh.verified_independent_cfg {
+        inspect_plan(original, e.plan, e) catch |reason| {
+            return outcome(e, input, image, Verdict.Unsupported, reason)
+        }
+        return outcome(e, input, image, Verdict.Error, "could not bind pod digests")
+    }
+    if !certificate.verified_independent_cfg || input != certificate.original_pod_digest ||
+        certificate.emitted_pod_digests.len() != 3 || fresh.slot_mapping_count != certificate.slot_mapping_count ||
+        fresh.cleanup_word_count != certificate.cleanup_word_count || fresh.max_scratch_bytes != certificate.max_scratch_bytes ||
+        fresh.child_embedded_count != certificate.child_embedded_count {
+        return outcome(e, input, image, Verdict.Counterexample, "certificate summary mismatch")
+    }
+    for i in 0..3 {
+        if certificate.emitted_pod_digests.as_slice()[i] != fresh.emitted_pod_digests.as_slice()[i] {
+            return outcome(e, input, image, Verdict.Counterexample, "stale emitted pod")
+        }
+    }
+    return outcome(e, input, image, Verdict.Proved, "")
+}

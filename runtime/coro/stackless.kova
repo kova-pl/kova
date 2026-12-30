@@ -319,9 +319,23 @@ fn sl_notify(task: usize) {
     let _changed = atomic_cmpxchg_u32_raw(task + T_STATE, RUNNING, NOTIFIED, 0)
 }
 
+// S_GATE serializes ready publication and park commitment. SCHEDULED is
+// published with release, and a successful claim CAS owns the sole poll.
+@pure @no_alloc @no_suspend
+@ensures(r => r == (state == 0 || state == 2 || state == 3))
+pub fn ready_decision(state: u32) -> bool {
+    return state == IDLE || state == RUNNING || state == NOTIFIED
+}
+
+@pure @no_alloc @no_suspend
+@ensures(r => r == (pin == 0 || pin == worker))
+pub fn owner_decision(pin: usize, worker: usize) -> bool {
+    return pin == 0 || pin == worker
+}
+
 fn sl_ready_push(sched: usize, task: usize) {
     let state = sl_state(task)
-    if state == SCHEDULED || state == COMPLETED || state == CANCELLED { return }
+    if !ready_decision(state) { return }
     atomic_store_u32(task + T_STATE, SCHEDULED, .Release)
     sl_write[usize](task, T_NEXT_READY, 0)
     sl_write[usize](sched, S_READY_COUNT, sl_read[usize](sched, S_READY_COUNT) + 1)
@@ -419,22 +433,27 @@ fn kova_obs_ready(sched: usize, task: usize, reason: u8) {
     kova_obs_unpark(kova_obs_task_id(id), sl_read[u32](task, KOVA_OBS_WAIT_GEN) as u64, reason)
 }
 
+// Return the target state. Repeated notifications coalesce until the
+// owner consumes NOTIFIED. Only an IDLE transition publishes new work.
+@pure @no_alloc @no_suspend
+@ensures(r => state != 0 || r == 1)
+@ensures(r => state != 2 || r == 3)
+@ensures(r => state == 0 || state == 2 || r == state)
+pub fn wake_decision(state: u32) -> u32 {
+    if state == RUNNING { return NOTIFIED }
+    if state == IDLE { return SCHEDULED }
+    return state
+}
+
 fn sl_wake_locked(sched: usize, task: usize, reason: u8) {
     sl_detach_parked_locked(sched, task)
     let state = sl_state(task)
-    if sl_read[bool](task, T_DESTROYING) {
-        if state == RUNNING { sl_notify(task) }
-        else if state == IDLE {
-            sl_ready_push(sched, task)
-            sl_signal(sched)
-        }
-        return
-    }
-    if state == RUNNING { sl_notify(task) }
-    if state == IDLE {
-        kova_obs_ready(sched, task, reason)
-        sl_signal(sched)
-    }
+    let next = wake_decision(state)
+    if next == state { return }
+    if next == NOTIFIED { sl_notify(task); return }
+    if sl_read[bool](task, T_DESTROYING) { sl_ready_push(sched, task) }
+    else { kova_obs_ready(sched, task, reason) }
+    sl_signal(sched)
 }
 
 const CANCEL_WAKE_STATUS: i32 = -1073741824
@@ -666,6 +685,25 @@ fn sl_drop_handle(task: usize) {
     }
 }
 
+// Explicit yield, timer, resource wait, legacy wait, legacy timer or
+// implicit yield. Keep the two yield actions distinct for clear_park.
+@pure @no_alloc @no_suspend
+@requires(state == 2 || state == 3)
+@ensures(r => (r == 1) == (state == 3 || kind == 1))
+@ensures(r => (r == 2) == (state != 3 && kind == 2))
+@ensures(r => (r == 3) == (state != 3 && kind >= 3 && kind <= 5))
+@ensures(r => (r == 6) == (state != 3 && (kind == 0 || kind > 5) && wait))
+@ensures(r => (r == 7) == (state != 3 && (kind == 0 || kind > 5) && !wait && timer))
+@ensures(r => (r == 0) == (state != 3 && (kind == 0 || kind > 5) && !wait && !timer))
+pub fn park_decision(state: u32, kind: u32, wait: bool, timer: bool) -> u32 {
+    if state == NOTIFIED || kind == 1 { return 1 }
+    if kind == 2 { return 2 }
+    if kind >= 3 && kind <= 5 { return 3 }
+    if wait { return 6 }
+    if timer { return 7 }
+    return 0
+}
+
 fn sl_run(task: usize) {
     let sched = sl_read[usize](task, T_SCHED)
     let previous_task = sl_current()
@@ -710,27 +748,29 @@ fn sl_run(task: usize) {
 
     sl_lock(sched)
     let park_kind = unsafe { sl_ffi_kova_sl_task_park_kind(task) }
-    let mut kova_obs_reason = park_kind
     let park_deadline = unsafe { sl_ffi_kova_sl_task_park_deadline(task) }
+    sl_commit_park_locked(sched, task, park_kind, park_deadline, kova_obs_id)
+    sl_unlock(sched)
+}
+
+fn sl_commit_park_locked(sched: usize, task: usize, park_kind: u32, park_deadline: u64, kova_obs_id: u32) {
+    let mut kova_obs_reason = park_kind
     let mut need_signal = false
-    if sl_state(task) == NOTIFIED {
+    let action = park_decision(sl_state(task), park_kind,
+        sl_read[bool](task, T_WAIT_ARMED) || sl_read[bool](task, T_WAIT_LINKED), sl_read[bool](task, T_TIMER_ARMED))
+    if action == 1 {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
         sl_detach_parked_locked(sched, task)
         sl_ready_push(sched, task)
         need_signal = true
-    } else if park_kind == 1 {
-        unsafe { sl_ffi_kova_sl_task_clear_park(task) }
-        sl_detach_parked_locked(sched, task)
-        sl_ready_push(sched, task)
-        need_signal = true
-    } else if park_kind == 2 {
+    } else if action == 2 {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
         atomic_store_u32(task + T_STATE, IDLE, .Release)
         let timers = sl_read[usize](sched, S_TIMERS)
         let prev_next = unsafe { sl_ffi_kova_timer_next(timers) }
         unsafe { sl_ffi_kova_timer_insert(timers, task, park_deadline) }
         if prev_next == 0 || park_deadline < prev_next { need_signal = true }
-    } else if park_kind == 3 || park_kind == 4 || park_kind == 5 {
+    } else if action == 3 {
         unsafe { sl_ffi_kova_sl_task_clear_park(task) }
         atomic_store_u32(task + T_STATE, IDLE, .Release)
         sl_wait_link(sched, task)
@@ -740,11 +780,11 @@ fn sl_run(task: usize) {
             unsafe { sl_ffi_kova_timer_insert(timers, task, park_deadline) }
             if prev_next == 0 || park_deadline < prev_next { need_signal = true }
         }
-    } else if sl_read[bool](task, T_WAIT_ARMED) || sl_read[bool](task, T_WAIT_LINKED) {
+    } else if action == 6 {
         kova_obs_reason = 3
         if sl_read[bool](task, T_WAIT_ARMED) { sl_wait_link(sched, task) }
         atomic_store_u32(task + T_STATE, IDLE, .Release)
-    } else if sl_read[bool](task, T_TIMER_ARMED) {
+    } else if action == 7 {
         kova_obs_reason = 2
         sl_write[bool](task, T_TIMER_ARMED, false)
         atomic_store_u32(task + T_STATE, IDLE, .Release)
@@ -773,7 +813,31 @@ fn sl_run(task: usize) {
         unsafe { kova_ws_timer_changed(sl_read[usize](sched, S_POOL)) }
     }
     if (need_signal && sl_read[bool](sched, S_LOCAL)) || sl_read[bool](sched, S_SHUTDOWN) { sl_signal(sched) }
-    sl_unlock(sched)
+}
+
+// Exercise the same gated transitions with a local FIFO and no worker.
+// Observe both the queue links and the poll owner's successful claim.
+@requires(position >= 0 && position <= 2)
+pub fn replay_wake_commit(position: i64) -> bool {
+    let sched = sl_create_local(1)
+    if sched == 0 { return false }
+    defer sl_free_scheduler(sched)
+    let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
+    if task == 0 { return false }
+    defer sl_ffi_kova_sl_task_free(task)
+    sl_write[usize](task, T_SCHED, sched)
+    atomic_store_u32(task + T_STATE, RUNNING, .Release)
+    sl_lock(sched)
+    defer sl_unlock(sched)
+    for event in 0..3 {
+        if event == position { sl_commit_park_locked(sched, task, 3, 0, 0) }
+        else { sl_wake_locked(sched, task, 3) }
+    }
+    return sl_state(task) == SCHEDULED && sl_read[usize](sched, S_READY_COUNT) == 1 &&
+        sl_read[usize](sched, S_READY_HEAD) == task && sl_read[usize](sched, S_READY_TAIL) == task &&
+        sl_read[usize](task, T_NEXT_READY) == 0 && sl_ready_pop(sched) == task &&
+        sl_state(task) == RUNNING && sl_read[usize](sched, S_READY_COUNT) == 0 &&
+        sl_ready_pop(sched) == 0
 }
 
 // Raw scheduler shutdown can abandon parked work. The task manager normally
@@ -787,7 +851,7 @@ fn sl_retire_parked(sched: usize) {
         let pin = sl_read[usize](task, T_PIN)
         if !sl_read[bool](task, T_DESTROYING) &&
             sl_state(task) == IDLE &&
-            (!sl_read[bool](sched, S_LOCAL) || pin == 0 || pin == self_tls) {
+            (!sl_read[bool](sched, S_LOCAL) || owner_decision(pin, self_tls)) {
             sl_detach_parked_locked(sched, task)
             sl_write[bool](task, T_DESTROYING, true)
             sl_ready_push(sched, task)
@@ -836,6 +900,8 @@ fn sl_tick(sched: usize, now: u64) -> u64 {
 fn sl_dispatch(task: usize) {
     let sched = sl_read[usize](task, T_SCHED)
     sl_lock(sched)
+    let pin = sl_read[usize](task, T_PIN)
+    if pin != 0 && !owner_decision(pin, unsafe { kova_ws_owner() }) { unsafe { abort() } }
     sl_dequeued(sched, task)
     if sl_read[bool](sched, S_SHUTDOWN) || sl_read[bool](task, T_DESTROYING) {
         sl_write[bool](task, T_DESTROYING, true)
@@ -848,6 +914,15 @@ fn sl_dispatch(task: usize) {
     }
     sl_unlock(sched)
     sl_run(task)
+}
+
+// A pending cancel retains the entire frame chain. The native trampoline
+// pops children before their parent. After the final unlink, wait_drain
+// acquires the last delivery release before either slab can be destroyed.
+@pure @no_alloc @no_suspend
+@ensures(r => r == (!pending && park == 0 && !frames))
+pub fn reclaim_decision(pending: bool, park: u32, frames: bool) -> bool {
+    return !pending && park == 0 && !frames
 }
 
 fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
@@ -864,12 +939,13 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
         let cancel_status = sl_ffi_kova_sl_task_cancel_m23(task)
         let park_kind = sl_ffi_kova_sl_task_park_kind(task)
         let park_deadline = sl_ffi_kova_sl_task_park_deadline(task)
-        if cancel_status == 1 || park_kind != 0 {
+        let frames = sl_ffi_kova_sl_task_is_m23(task) && sl_ffi_kova_sl_task_frame_head(task) != 0
+        if !reclaim_decision(cancel_status == PENDING, park_kind, frames) {
             sl_ffi_kova_sl_unbind_ctx(task)
             sl_set_current(previous)
             sl_lock(sched)
             sl_ffi_kova_sl_task_clear_park(task)
-            if sl_state(task) == NOTIFIED || park_kind == 1 {
+            if sl_state(task) == NOTIFIED || park_kind == 1 || park_kind == 0 {
                 sl_detach_parked_locked(sched, task)
                 sl_ready_push(sched, task)
             } else {
@@ -901,6 +977,13 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
     }
 }
 
+fn sl_free_scheduler(sched: usize) {
+    unsafe {
+        keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
+        free(sched)
+    }
+}
+
 @export("keel_sl_sched_destroy")
 fn sl_destroy(sched: usize) {
     if sched == 0 { return }
@@ -925,8 +1008,7 @@ fn sl_destroy(sched: usize) {
             sl_unlock(sched)
             kova_ws_detach(pool)
             if sl_read[bool](sched, S_OWNS_POOL) { keel_ws_sched_destroy(pool) }
-            keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
-            free(sched)
+            sl_free_scheduler(sched)
             return
         }
         let destroy_tls = sl_ffi_kova_sl_tls()
@@ -968,8 +1050,7 @@ fn sl_destroy(sched: usize) {
             sl_unlock(sched)
             sl_destroy_idle(sched, task, armed)
         }
-        keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
-        free(sched)
+        sl_free_scheduler(sched)
     }
 }
 
@@ -1018,6 +1099,46 @@ fn sl_share_admission(sched: usize, slots: usize) {
     sl_write[i64](sched, S_ADMISSION, builtin.lossy_to[i64](slots))
 }
 
+// Local capacity is checked before allocation. Shared ledgers enforce
+// their own bound later with a successful reservation CAS.
+@pure @no_alloc @no_suspend
+@ensures(r => r == (active < 18446744073709551615 && (shared || limit == 0 || active < limit)))
+pub fn capacity_decision(active: usize, limit: usize, shared: bool) -> bool {
+    return active != MAX_SIZE && (shared || limit == 0 || active < limit)
+}
+
+// Publication under S_GATE transfers the capture. Until then the caller
+// owns it, including allocation failure, shutdown and shared-lane rejection.
+@pure @no_alloc @no_suspend
+@ensures(r => r == (initialized && !shutdown && !rejected))
+pub fn admission_decision(initialized: bool, shutdown: bool, rejected: bool) -> bool {
+    return initialized && !shutdown && !rejected
+}
+
+// The gate is released during allocation. Roll back against the current
+// count so concurrent reservations and retirements are preserved.
+fn sl_reserve_locked(sched: usize, active: usize) {
+    sl_write[usize](sched, S_ACTIVE, active + 1)
+}
+
+fn sl_finish_reservation_locked(sched: usize, initialized: bool, shutdown: bool, rejected: bool) -> bool {
+    if admission_decision(initialized, shutdown, rejected) { return true }
+    sl_write[usize](sched, S_ACTIVE, sl_read[usize](sched, S_ACTIVE) - 1)
+    return false
+}
+
+// Replay the gated operations on isolated scheduler storage.
+@requires(active < 18446744073709551615)
+@ensures(r => r == (if initialized && !shutdown && !rejected { active + 1 } else { active }))
+pub fn replay_reservation(active: usize, initialized: bool, shutdown: bool, rejected: bool) -> usize {
+    let mut storage: [19]usize = [0; 19]
+    let sched = builtin.addr(builtin.stack_addr(storage))
+    sl_write[usize](sched, S_ACTIVE, active)
+    sl_reserve_locked(sched, active)
+    let _ = sl_finish_reservation_locked(sched, initialized, shutdown, rejected)
+    return sl_read[usize](sched, S_ACTIVE)
+}
+
 fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) -> i32 {
     if sched == 0 || entry == 0 { return SPAWN_SHUTTING_DOWN }
     sl_lock(sched)
@@ -1028,13 +1149,13 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) ->
         return SPAWN_SHUTTING_DOWN
     }
     let slots = sl_read[i64](sched, S_ADMISSION)
-    if active == MAX_SIZE || (slots == 0 && limit != 0 && active >= limit) {
+    if !capacity_decision(active, limit, slots != 0) {
         sl_write[usize](sched, S_REJECTED_CAP, sl_read[usize](sched, S_REJECTED_CAP).wrapping_add(1))
         sl_unlock(sched)
         return SPAWN_OVERLOADED
     }
     // Drain and shutdown wait on S_ACTIVE, including unpublished reservations.
-    sl_write[usize](sched, S_ACTIVE, active + 1)
+    sl_reserve_locked(sched, active)
     sl_unlock(sched)
 
     let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
@@ -1056,8 +1177,7 @@ fn sl_submit(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) ->
     if rejected {
         sl_write[usize](sched, S_REJECTED_CAP, sl_read[usize](sched, S_REJECTED_CAP).wrapping_add(1))
     }
-    if task == 0 || shutdown || rejected {
-        sl_write[usize](sched, S_ACTIVE, sl_read[usize](sched, S_ACTIVE) - 1)
+    if !sl_finish_reservation_locked(sched, task != 0, shutdown, rejected) {
         sl_signal(sched)
         sl_unlock(sched)
         if task != 0 { unsafe { sl_ffi_kova_sl_task_free(task) } }

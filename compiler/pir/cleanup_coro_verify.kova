@@ -193,7 +193,11 @@ fn ccv_cancel_site(pool: CbpirInternPool, pod: CbpirPod, reachable: DomainVec[bo
 
 pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init: u32, resume: u32,
                                 destroy: u32) -> Result[void, String] {
-    let orig = pool.pods.index_get(cf_i64(plan.pod_idx))
+    return check_original_cleanup(pool, pool.pods.index_get(cf_i64(plan.pod_idx)), plan, init, resume, destroy)
+}
+
+pub fn check_original_cleanup(pool: CbpirInternPool, orig: CbpirPod, plan: PirCoroPlan,
+                              init: u32, resume: u32, destroy: u32) -> Result[void, String] {
     let name = pool.sym_str(pool.funcs.index_get(cf_i64(plan.fn_id)).name_sym)
     let loc = "cleanup_obligations: leaked_cleanup at " + name
     let init_fn = pool.funcs.index_get(cf_i64(init))
@@ -226,30 +230,42 @@ pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init:
     if zero_words != cleanup_word_count(plan.cleanups.len()) || !zero_state || !destroy_address {
         return Err(loc + " unstarted frame must have a zero cleanup mask and its own destroy entry")
     }
+    let resume_reachable = ccv_reachable(pool, resume_pod, resume_pod.entry_block, CBPIR_NONE, plan, false)
+    defer resume_reachable.drop()
     let reachable = ccv_reachable(pool, destroy_pod, destroy_pod.entry_block, CBPIR_NONE, plan, false)
     let unstarted = ccv_reachable(pool, destroy_pod, destroy_pod.entry_block, CBPIR_NONE, plan, true)
     defer reachable.drop()
     defer unstarted.drop()
     for i in 0..plan.cleanups.len() {
         let site = plan.cleanups.index_get(i)
-        if site.kind != CORO_CLEANUP_DEFER { continue }
-        let drops = ccv_original_drops(pool, plan, orig, site.blk_local)
-        defer drops.drop()
-        if drops.is_empty() { continue }
         let word = plan.physical_field(plan.cleanup_field(site.bit_idx))
         let bit = cleanup_bit(site.bit_idx)
         let (run, skip) = ccv_cancel_site(pool, destroy_pod, reachable, frame_ty, word, bit) ?? {
             return Err(loc + " cancellation is missing an installed cleanup-mask action")
         }
+        if unstarted.index_get(cf_i64(run)) {
+            return Err("cleanup_obligations: premature_reuse at " + name + " unstarted cleanup arm")
+        }
         let mut installed = false
         let registration = ccv_inst(pool, orig, site.orig_inst) ?? { return Err(loc + " missing original defer") }
-        for j in 0..cf_i64(resume_pod.insts_len) {
-            let ins = pool.insts.index_get(cf_i64(resume_pod.insts_start) + j)
-            if ins.span_id == registration.span_id && ccv_mask_update(pool, resume_pod, ins, frame_ty, word, CBPIR_OP_BIT_OR, bit) {
-                installed = true
+        for b in 0..cf_i64(resume_pod.blocks_len) {
+            if installed { break }
+            if !resume_reachable.index_get(b) { continue }
+            let block = pool.blocks.index_get(cf_i64(resume_pod.blocks_start) + b)
+            for j in 0..cf_i64(block.insts_len) {
+                let ins = ccv_inst(pool, resume_pod, ccv_extra(pool, block.insts_start, j)) ?? { continue }
+                if (site.kind != CORO_CLEANUP_DEFER || ins.span_id == registration.span_id) &&
+                    ccv_mask_update(pool, resume_pod, ins, frame_ty, word, CBPIR_OP_BIT_OR, bit) {
+                    installed = true
+                    break
+                }
             }
         }
         if !installed { return Err(loc + " resume never installs the capture cleanup") }
+        if site.kind != CORO_CLEANUP_DEFER { continue }
+        let drops = ccv_original_drops(pool, plan, orig, site.blk_local)
+        defer drops.drop()
+        if drops.is_empty() { continue }
         let action = ccv_reachable(pool, destroy_pod, run, skip, plan, false)
         defer action.drop()
         for d in 0..drops.len() {
@@ -257,7 +273,7 @@ pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init:
             if !ccv_has_drop(pool, destroy_pod, action, drop, frame_ty) {
                 return Err(loc + " cancellation lost the destructor for a captured value")
             }
-            if unstarted.index_get(cf_i64(run)) || ccv_has_drop(pool, destroy_pod, unstarted, drop, frame_ty) {
+            if ccv_has_drop(pool, destroy_pod, unstarted, drop, frame_ty) {
                 return Err("cleanup_obligations: premature_reuse at " + name + " an unstarted frame can drop a capture")
             }
         }

@@ -445,6 +445,12 @@ pub struct PirCoroPlan {
     pub live: CoroLive,
     pub shapes: DomainMap[u32, StorageShape],
     pub physical: DomainVec[u32],
+    // Pod-local FIELD/ALLOCA instruction -> pre-coloring field number.
+    // These are identities only. The certificate reads the final operands,
+    // block order and edges from the pool, never the probe's access lists.
+    pub record_origins: bool = true,
+    pub resume_origins: DomainMap[u32, u32],
+    pub destroy_origins: DomainMap[u32, u32],
     pub child_field: u32,
     pub children: DomainMap[u32, u32],
     pub param_field_ids: DomainVec[u32],
@@ -469,6 +475,8 @@ impl PirCoroPlan {
         self.live.destroy()
         self.shapes.drop()
         self.physical.drop()
+        self.resume_origins.drop()
+        self.destroy_origins.drop()
         self.children.drop()
         self.slots.drop()
         self.param_field_ids.drop()
@@ -1299,6 +1307,7 @@ pub fn coro_build_plan_with_abi(pool: CbpirInternPool, abi: CoroAbiTypes,
         ret_ptr_type_id: ret_ptr_tid,
         child_field: CBPIR_NONE, children: DomainMap[u32, u32].new(),
         shapes: DomainMap[u32, StorageShape].new(),
+        resume_origins: DomainMap[u32, u32].new(), destroy_origins: DomainMap[u32, u32].new(),
         slots: slots, live: live, physical: DomainVec[u32].with_capacity(field_rows.len()),
         param_field_ids: param_field_ids,
         local_slots: local_slots,
@@ -1435,6 +1444,7 @@ struct SlotAccess {
 pub struct RawPodBuilder {
     frame: u32,
     storage: DomainVec[SlotAccess],
+    origins: Option[DomainMap[u32, u32]],
     pub insts: DomainVec[CbpirInst],
     pub blk_insts: DomainVec[u32],
     pub blk_owners: DomainVec[u32],
@@ -1451,7 +1461,7 @@ pub struct RawPodBuilder {
 impl RawPodBuilder {
     pub fn create() -> RawPodBuilder {
         let mut b = RawPodBuilder {
-            frame: CBPIR_NONE, storage: DomainVec[SlotAccess].new(),
+            frame: CBPIR_NONE, origins: None, storage: DomainVec[SlotAccess].new(),
             insts: DomainVec[CbpirInst].with_capacity(64),
             blk_insts: DomainVec[u32].with_capacity(64),
             blk_owners: DomainVec[u32].with_capacity(64),
@@ -1534,14 +1544,16 @@ impl RawPodBuilder {
     // Entry allocas dominate the entire dispatch. Never allocate a local
     // inside a loop or keep a native pointer across a return to the trampoline.
     pub fn bind_frame(mut self, pool: CbpirInternPool, plan: PirCoroPlan, fp: u32,
-                      reads: DomainVec[bool]) -> Result[void, String] {
+                      reads: DomainVec[bool], origins: DomainMap[u32, u32]) -> Result[void, String] {
         let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
         self.frame = fp
+        if plan.record_origins && !plan.physical.is_empty() { self.origins = Some(origins) }
         for i in 0..plan.physical.len() {
             let field = plan.physical.index_get(i)
             let mut ptr = CBPIR_NONE
             if field == CBPIR_NONE && reads.index_get(i) {
                 ptr = self.emit(CBPIR_OP_ALLOCA, 0, plan.slots.index_get(i).ptr_type_id, 0, 0, 0)
+                if plan.record_origins { let _ = origins.insert(ptr, CORO_FLD_FIRST_PAYLOAD + cf_u32(i)) }
             }
             if field != CBPIR_NONE && i < plan.slots.len() {
                 let sl = plan.slots.index_get(i)
@@ -1549,6 +1561,7 @@ impl RawPodBuilder {
                 if storage_ty != sl.type_id {
                     let pt = coro_intern_ptr_mut(pool, storage_ty)?
                     let expr = self.emit_expr(CBPIR_OP_FIELD, 0, storage_ty, fp, field, CBPIR_NONE)
+                    if plan.record_origins { let _ = origins.insert(expr, sl.field_idx) }
                     let addr = self.emit(CBPIR_OP_ADDR_LOCAL, 0, pt, expr, 1, 0)
                     ptr = self.emit(CBPIR_OP_BITCAST, 0, sl.ptr_type_id, addr, 0, 0)
                 }
@@ -1565,16 +1578,25 @@ impl RawPodBuilder {
         return SlotAccess { field: idx, ptr: CBPIR_NONE }
     }
 
+    fn record_origin(self, base: u32, field: u32, id: u32) {
+        if base == self.frame && field >= CORO_FLD_FIRST_PAYLOAD {
+            if let Some(map) = self.origins { let _ = map.insert(id, field) }
+        }
+    }
+
     pub fn field_ptr(self, base_ptr: u32, fidx: u32, fty: u32, fptr_ty: u32) -> u32 {
         let home = self.access(base_ptr, fidx)
         if home.ptr != CBPIR_NONE { return home.ptr }
         let f_expr = self.emit_expr(CBPIR_OP_FIELD, 0, fty, base_ptr, home.field, CBPIR_NONE)
+        self.record_origin(base_ptr, fidx, f_expr)
         return self.emit(CBPIR_OP_ADDR_LOCAL, 0, fptr_ty, f_expr, 1, 0)
     }
     pub fn load_field(self, base_ptr: u32, fidx: u32, fty: u32) -> u32 {
         let home = self.access(base_ptr, fidx)
         if home.ptr != CBPIR_NONE { return self.emit(CBPIR_OP_LOAD, 0, fty, home.ptr, 0, 0) }
-        return self.emit(CBPIR_OP_FIELD, 0, fty, base_ptr, home.field, CBPIR_NONE)
+        let id = self.emit(CBPIR_OP_FIELD, 0, fty, base_ptr, home.field, CBPIR_NONE)
+        self.record_origin(base_ptr, fidx, id)
+        return id
     }
     pub fn store_field(self, base_ptr: u32, fidx: u32, fty: u32, fptr_ty: u32, val: u32, void_ty: u32) {
         let home = self.access(base_ptr, fidx)
