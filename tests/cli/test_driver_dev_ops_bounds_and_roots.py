@@ -82,5 +82,21 @@ class DriverDevOpsBoundsAndRootsTests(unittest.TestCase):
         self.assertIn("refusing to remove", root_res.stderr)
 
 
+    def test_verify_rejects_filesystem_root_wildcard(self) -> None:
+        res = subprocess.run(
+            [str(KOVA_BIN), "verify", "/..."],
+            cwd=self.tmp,
+            env=os.environ.copy(),
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+        self.assertIn(
+            "cannot enumerate filesystem root with the current directory ABI",
+            res.stderr,
+        )
+
 if __name__ == "__main__":
     unittest.main()
