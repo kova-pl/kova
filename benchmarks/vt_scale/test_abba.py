@@ -231,28 +231,13 @@ def _marginal() -> dict:
     }
 
 
-def _base_report() -> dict:
-    configuration = {
-        "size": 512,
-        "workers": 4,
-        "producers": 0,
-        "shards": 0,
-        "mode": "ws",
-        "policy": "default",
-        "requests": 1,
-        "payload_bytes": 0,
-        "channel_capacity": 0,
-    }
-    workload = {
-        "id": "S1-512",
-        "case": "S1",
-        "configuration": copy.deepcopy(configuration),
-        "provider": None,
-    }
+def _measured_case(spec: abba.WorkloadSpec, *, blocks_count: int = 2) -> dict:
+    configuration = copy.deepcopy(spec.configuration)
+    expected_size = configuration["size"] * configuration["requests"]
     runs = []
     blocks = []
     sequence = 0
-    for block_index in range(2):
+    for block_index in range(blocks_count):
         a_elapsed = [1000 + block_index * 200, 1120 + block_index * 200]
         b_elapsed = [800 + block_index * 200, 860 + block_index * 200]
         times = [a_elapsed[0], b_elapsed[0], b_elapsed[1], a_elapsed[1]]
@@ -260,19 +245,24 @@ def _base_report() -> dict:
         cpu = [1000, 900, 920, 1010]
         start = len(runs)
         for slot, revision in enumerate(abba_report.ABBA_ORDER):
-            runs.append(
-                _run(
-                    sequence,
-                    revision,
-                    "measured",
-                    size=512,
-                    block=block_index,
-                    slot=slot,
-                    elapsed=times[slot],
-                    rss=rss[slot],
-                    cpu=cpu[slot],
-                )
+            run = _run(
+                sequence,
+                revision,
+                "measured",
+                size=expected_size,
+                case=spec.case,
+                block=block_index,
+                slot=slot,
+                elapsed=times[slot],
+                rss=rss[slot],
+                cpu=cpu[slot],
             )
+            if spec.case == "P1":
+                run["metrics"]["policy_calls"] = (
+                    expected_size
+                    * abba_report.POLICY_MULTIPLIER[configuration["policy"]]
+                )
+            runs.append(run)
             sequence += 1
         block_runs = runs[start : start + 4]
         a_runs = [block_runs[0], block_runs[3]]
@@ -280,13 +270,19 @@ def _base_report() -> dict:
         metric_names = set.intersection(
             *(set(run["metrics"]) for run in block_runs)
         )
-        ratios = {
-            metric: abba_report.paired_block_ratio(
-                [run["metrics"][metric] for run in a_runs],
-                [run["metrics"][metric] for run in b_runs],
-            )
-            for metric in sorted(metric_names)
-        }
+        ratios = {}
+        for metric in sorted(metric_names):
+            a_values = [run["metrics"][metric] for run in a_runs]
+            b_values = [run["metrics"][metric] for run in b_runs]
+            if all(
+                type(value) in (int, float)
+                and math.isfinite(value)
+                and value > 0
+                for value in a_values + b_values
+            ):
+                ratios[metric] = abba_report.paired_block_ratio(
+                    a_values, b_values
+                )
         blocks.append(
             {
                 "block": block_index,
@@ -305,11 +301,11 @@ def _base_report() -> dict:
             "ci95": abba_report.bootstrap_ci(ratios, resamples=200, seed=7),
             "ratios": ratios,
         }
-    case = {
-        "id": "S1-512",
-        "case": "S1",
-        "configuration": copy.deepcopy(configuration),
-        "provider": None,
+    return {
+        "id": spec.id,
+        "case": spec.case,
+        "configuration": configuration,
+        "provider": spec.provider,
         "status": "measured",
         "revisions": {
             revision: {
@@ -320,20 +316,33 @@ def _base_report() -> dict:
                     "command": ["kova", "build"],
                 },
                 "binary_sha256": "c" * 64,
-                "source": "workloads/spawn_join.kova",
+                "source": f"fake/{spec.case}",
             }
             for revision in ("A", "B")
         },
         "runs": runs,
         "blocks": blocks,
         "statistics": {
-            "complete_blocks": 2,
-            "expected_blocks": 2,
+            "complete_blocks": blocks_count,
+            "expected_blocks": blocks_count,
             "minimum_complete_blocks": 10,
-            "minimum_met": False,
+            "minimum_met": blocks_count >= 10,
             "metrics": metrics,
         },
     }
+
+
+def _base_report(matrix: str = "smoke") -> dict:
+    specs = abba.matrix_specs(matrix)
+    workloads = [
+        {
+            "id": spec.id,
+            "case": spec.case,
+            "configuration": copy.deepcopy(spec.configuration),
+            "provider": spec.provider,
+        }
+        for spec in specs
+    ]
     return {
         "schema": "vt-perf-abba-v1",
         "schema_version": 1,
@@ -344,7 +353,7 @@ def _base_report() -> dict:
         "host": _host(),
         "manifest": {
             "schema": "vt-perf-abba-v1",
-            "matrix": "smoke",
+            "matrix": matrix,
             "revisions": {
                 "A": _revision_manifest("0.5.1"),
                 "B": _revision_manifest("0.5.2"),
@@ -367,7 +376,7 @@ def _base_report() -> dict:
                 "bootstrap_resamples": 200,
                 "bootstrap_seed": 7,
             },
-            "workloads": [workload],
+            "workloads": workloads,
         },
         "tools": {
             "cc": {
@@ -382,7 +391,7 @@ def _base_report() -> dict:
                 "source_sha256": "b" * 64,
             },
         },
-        "cases": [case],
+        "cases": [_measured_case(spec, blocks_count=2) for spec in specs],
         "marginal": _marginal(),
         "failures": [],
     }
@@ -390,24 +399,13 @@ def _base_report() -> dict:
 
 def _feature_report() -> dict:
     report = _base_report()
-    configuration = {
-        "size": 512,
-        "workers": 4,
-        "producers": 0,
-        "shards": 4,
-        "mode": "tpc",
-        "policy": "default",
-        "requests": 1,
-        "payload_bytes": 0,
-        "channel_capacity": 0,
-    }
-    workload = {
-        "id": "T1",
-        "case": "T1",
-        "configuration": configuration,
-        "provider": "rt_sched_tpc.c",
-    }
-    report["manifest"]["workloads"] = [workload]
+    t1_index = next(
+        index
+        for index, workload in enumerate(report["manifest"]["workloads"])
+        if workload["id"] == "T1"
+    )
+    workload = report["manifest"]["workloads"][t1_index]
+    configuration = copy.deepcopy(workload["configuration"])
     runs = []
     blocks = []
     sequence = 0
@@ -419,7 +417,7 @@ def _feature_report() -> dict:
                     sequence,
                     "B",
                     "measured",
-                    size=512,
+                    size=configuration["size"],
                     case="T1",
                     block=block_index,
                     slot=slot,
@@ -439,38 +437,36 @@ def _feature_report() -> dict:
                 "reason": "feature_unavailable on 0.5.1 baseline",
             }
         )
-    report["cases"] = [
-        {
-            "id": "T1",
-            "case": "T1",
-            "configuration": configuration,
-            "provider": "rt_sched_tpc.c",
-            "status": "feature_unavailable",
-            "reason": "A: feature_unavailable (rt_sched_tpc.c); B: measured",
-            "revisions": {
-                "A": {
-                    "status": "feature_unavailable",
-                    "provider_present": False,
+    report["cases"][t1_index] = {
+        "id": "T1",
+        "case": "T1",
+        "configuration": configuration,
+        "provider": "rt_sched_tpc.c",
+        "status": "feature_unavailable",
+        "reason": "A: feature_unavailable (rt_sched_tpc.c); B: measured",
+        "revisions": {
+            "A": {
+                "status": "feature_unavailable",
+                "provider_present": False,
+                "reason": "provider missing: rt_sched_tpc.c",
+                "build": {
+                    "status": "not_run",
+                    "command": [],
                     "reason": "provider missing: rt_sched_tpc.c",
-                    "build": {
-                        "status": "not_run",
-                        "command": [],
-                        "reason": "provider missing: rt_sched_tpc.c",
-                    },
-                },
-                "B": {
-                    "status": "measured",
-                    "provider_present": True,
-                    "build": {"status": "ok", "command": ["kova", "build"]},
-                    "binary_sha256": "c" * 64,
-                    "source": "workloads/shard_compare.kova",
                 },
             },
-            "runs": runs,
-            "blocks": blocks,
-            "statistics": None,
-        }
-    ]
+            "B": {
+                "status": "measured",
+                "provider_present": True,
+                "build": {"status": "ok", "command": ["kova", "build"]},
+                "binary_sha256": "c" * 64,
+                "source": "workloads/shard_compare.kova",
+            },
+        },
+        "runs": runs,
+        "blocks": blocks,
+        "statistics": None,
+    }
     return report
 
 
@@ -802,6 +798,38 @@ class ReportValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             abba_report.validate_report(corrupt)
 
+    def test_rejects_partial_matrix(self):
+        full = _base_report("full")
+        self.assertEqual(len(full["manifest"]["workloads"]), 15)
+        partial = copy.deepcopy(full)
+        partial["manifest"]["workloads"].pop()
+        partial["cases"].pop()
+        with self.assertRaisesRegex(ValueError, "matrix"):
+            abba_report.validate_report(partial)
+
+        smoke = _base_report()
+        changed_id = copy.deepcopy(smoke)
+        changed_id["manifest"]["workloads"][0]["id"] = "S1-wrong"
+        with self.assertRaisesRegex(ValueError, "matrix"):
+            abba_report.validate_report(changed_id)
+        changed_config = copy.deepcopy(smoke)
+        changed_config["manifest"]["workloads"][0]["configuration"]["size"] = 1024
+        with self.assertRaisesRegex(ValueError, "matrix"):
+            abba_report.validate_report(changed_config)
+        changed_provider = copy.deepcopy(smoke)
+        t1_index = next(
+            index
+            for index, item in enumerate(changed_provider["manifest"]["workloads"])
+            if item["id"] == "T1"
+        )
+        changed_provider["manifest"]["workloads"][t1_index]["provider"] = "fake.c"
+        with self.assertRaisesRegex(ValueError, "matrix"):
+            abba_report.validate_report(changed_provider)
+        changed_matrix = copy.deepcopy(smoke)
+        changed_matrix["manifest"]["matrix"] = "medium"
+        with self.assertRaisesRegex(ValueError, "matrix"):
+            abba_report.validate_report(changed_matrix)
+
     def test_rejects_reordered_abba_runs(self):
         report = _base_report()
         case = report["cases"][0]
@@ -905,7 +933,12 @@ class ReportValidationTests(unittest.TestCase):
 
     def test_feature_unavailable_is_distinct_from_measured(self):
         report = abba_report.validate_report(_feature_report())
-        case = report["cases"][0]
+        t1_index = next(
+            index
+            for index, item in enumerate(report["cases"])
+            if item["id"] == "T1"
+        )
+        case = report["cases"][t1_index]
         self.assertEqual(case["status"], "feature_unavailable")
         self.assertEqual(case["revisions"]["A"]["status"], "feature_unavailable")
         self.assertEqual(case["revisions"]["B"]["status"], "measured")
@@ -917,27 +950,38 @@ class ReportValidationTests(unittest.TestCase):
         self.assertEqual(report["failures"], [])
         self.assertEqual(report["status"], "complete")
         corrupt = copy.deepcopy(report)
-        corrupt["cases"][0]["revisions"]["A"]["provider_present"] = True
+        corrupt["cases"][t1_index]["revisions"]["A"]["provider_present"] = True
         with self.assertRaisesRegex(ValueError, "provider"):
             abba_report.validate_report(corrupt)
         corrupt = copy.deepcopy(report)
-        corrupt["cases"][0]["provider"] = None
-        corrupt["manifest"]["workloads"][0]["provider"] = None
+        s1_index = next(
+            index
+            for index, item in enumerate(corrupt["cases"])
+            if item["case"] == "S1"
+        )
+        corrupt["cases"][s1_index]["status"] = "feature_unavailable"
+        corrupt["cases"][s1_index]["statistics"] = None
+        corrupt["cases"][s1_index]["reason"] = "core workload unavailable"
         with self.assertRaisesRegex(ValueError, "core workload"):
             abba_report.validate_report(corrupt)
         corrupt = copy.deepcopy(report)
-        corrupt["cases"][0]["blocks"][0]["complete"] = True
-        corrupt["cases"][0]["blocks"][0]["ratios"] = {"elapsed_ns": 1.0}
+        corrupt["cases"][t1_index]["blocks"][0]["complete"] = True
+        corrupt["cases"][t1_index]["blocks"][0]["ratios"] = {"elapsed_ns": 1.0}
         with self.assertRaises(ValueError):
             abba_report.validate_report(corrupt)
 
     def test_candidate_feature_unavailable_requires_hard_failure(self):
         original = _feature_report()
+        t1_index = next(
+            index
+            for index, item in enumerate(original["cases"])
+            if item["id"] == "T1"
+        )
         complete = copy.deepcopy(original)
-        case = complete["cases"][0]
+        case = complete["cases"][t1_index]
         case["revisions"]["A"] = copy.deepcopy(case["revisions"]["B"])
         case["revisions"]["B"] = copy.deepcopy(
-            original["cases"][0]["revisions"]["A"]
+            original["cases"][t1_index]["revisions"]["A"]
         )
         case["reason"] = "B: feature_unavailable (rt_sched_tpc.c); A: measured"
         for run in case["runs"]:
@@ -951,7 +995,7 @@ class ReportValidationTests(unittest.TestCase):
             abba_report.validate_report(complete)
 
         hard_failure = copy.deepcopy(complete)
-        case = hard_failure["cases"][0]
+        case = hard_failure["cases"][t1_index]
         case["status"] = "failed"
         case["reason"] = "candidate lost feature support: provider missing: rt_sched_tpc.c"
         case["revisions"]["A"] = {
@@ -1236,24 +1280,10 @@ class RunnerTests(unittest.TestCase):
             revisions = _fake_revisions(
                 root, providers_b=("rt_sched_tpc.c",)
             )
-            specs = [
-                abba.workload_spec(
-                    "S1", abba.configuration("S1", size=3, workers=2)
-                ),
-                abba.workload_spec(
-                    "T1",
-                    abba.configuration(
-                        "T1", size=3, workers=2, shards=2, mode="tpc"
-                    ),
-                ),
-            ]
             output_dir = root / "out"
             argv = _test_cli_args(output_dir, **{"--warmups": "1"})
             args = abba.build_parser().parse_args(argv)
             with (
-                mock.patch.object(
-                    abba, "matrix_specs", return_value=specs
-                ),
                 mock.patch.object(
                     abba,
                     "_manifest_revisions",
@@ -1276,18 +1306,43 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(report["failures"], [])
             self.assertEqual(
                 [case["id"] for case in report["cases"]],
-                ["S1-3", "T1"],
+                [
+                    "S1-512",
+                    "S2-512",
+                    "W1-1w",
+                    "W1-2w",
+                    "M1",
+                    "M2",
+                    "L1",
+                    "T1",
+                    "E1",
+                    "C1",
+                    "P1",
+                ],
             )
             self.assertEqual(
                 [case["status"] for case in report["cases"]],
-                ["measured", "feature_unavailable"],
+                [
+                    "measured",
+                    "measured",
+                    "measured",
+                    "measured",
+                    "measured",
+                    "measured",
+                    "measured",
+                    "feature_unavailable",
+                    "feature_unavailable",
+                    "feature_unavailable",
+                    "feature_unavailable",
+                ],
             )
+            t1 = next(case for case in report["cases"] if case["id"] == "T1")
             self.assertEqual(
-                report["cases"][1]["revisions"]["A"]["status"],
+                t1["revisions"]["A"]["status"],
                 "feature_unavailable",
             )
             self.assertEqual(
-                report["cases"][1]["revisions"]["B"]["status"], "measured"
+                t1["revisions"]["B"]["status"], "measured"
             )
             self.assertEqual(report["marginal"]["sizes"], [10, 20])
             self.assertEqual(len(report["marginal"]["runs"]), 4)
@@ -1327,12 +1382,6 @@ class RunnerTests(unittest.TestCase):
                 providers_a=("rt_sched_tpc.c",),
                 providers_b=("rt_sched_tpc.c",),
             )
-            spec = abba.workload_spec(
-                "T1",
-                abba.configuration(
-                    "T1", size=3, workers=2, shards=2, mode="tpc"
-                ),
-            )
             output_dir = root / "failed-out"
             argv = _test_cli_args(
                 output_dir,
@@ -1343,9 +1392,6 @@ class RunnerTests(unittest.TestCase):
             )
             args = abba.build_parser().parse_args(argv)
             with (
-                mock.patch.object(
-                    abba, "matrix_specs", return_value=[spec]
-                ),
                 mock.patch.object(
                     abba,
                     "_manifest_revisions",
@@ -1368,7 +1414,9 @@ class RunnerTests(unittest.TestCase):
                 report = abba.run_abba(args)
             self.assertEqual(report["status"], "failed")
             self.assertTrue(report["failures"])
-            case = report["cases"][0]
+            case = next(
+                case for case in report["cases"] if case["id"] == "T1"
+            )
             self.assertEqual(case["status"], "failed")
             self.assertNotEqual(case["status"], "feature_unavailable")
             self.assertEqual(case["revisions"]["B"]["status"], "failed")

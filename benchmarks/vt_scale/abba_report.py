@@ -38,6 +38,163 @@ METRIC_DIRECTIONS = {
     "enqueues_per_second": "higher_is_better",
 }
 POLICY_MULTIPLIER = {"default": 0, "custom": 1, "batch": 2}
+FEATURE_PROVIDERS = {
+    "T1": "rt_sched_tpc.c",
+    "E1": "rt_sched_policy.c",
+    "C1": "rt_sched_sysmon.c",
+    "P1": "rt_sched_policy.c",
+}
+
+
+def configuration(
+    case: str,
+    *,
+    size: int,
+    workers: int = 4,
+    producers: int = 0,
+    shards: int = 0,
+    mode: str = "ws",
+    policy: str = "default",
+    requests: int = 1,
+    payload_bytes: int = 0,
+    channel_capacity: int = 0,
+) -> dict[str, Any]:
+    return {
+        "size": size,
+        "workers": workers,
+        "producers": producers,
+        "shards": shards,
+        "mode": mode,
+        "policy": policy,
+        "requests": requests,
+        "payload_bytes": payload_bytes,
+        "channel_capacity": channel_capacity,
+    }
+
+
+def workload_id(case: str, cfg: dict[str, Any]) -> str:
+    if case in ("S1", "S2"):
+        return f"{case}-{cfg['size']}"
+    if case == "W1":
+        return f"W1-{cfg['workers']}w"
+    return case
+
+
+def canonical_matrix(matrix: str) -> list[dict[str, Any]]:
+    if matrix == "smoke":
+        rows = [
+            ("S1", configuration("S1", size=512, workers=4)),
+            ("S2", configuration("S2", size=512, workers=4)),
+            ("W1", configuration("W1", size=512, workers=1)),
+            ("W1", configuration("W1", size=512, workers=2)),
+            ("M1", configuration("M1", size=512, workers=1, producers=2)),
+            ("M2", configuration("M2", size=512, workers=4, producers=2)),
+            (
+                "L1",
+                configuration(
+                    "L1", size=512, workers=1, channel_capacity=1
+                ),
+            ),
+            (
+                "T1",
+                configuration(
+                    "T1", size=512, workers=4, shards=4, mode="tpc"
+                ),
+            ),
+            ("E1", configuration("E1", size=64, workers=1, policy="edf")),
+            ("C1", configuration("C1", size=4, workers=1)),
+            ("P1", configuration("P1", size=32768, workers=4)),
+        ]
+    elif matrix == "medium":
+        rows = [
+            ("S1", configuration("S1", size=100000, workers=4)),
+            ("S2", configuration("S2", size=100000, workers=4)),
+            ("W1", configuration("W1", size=100000, workers=1)),
+            ("W1", configuration("W1", size=100000, workers=2)),
+            ("W1", configuration("W1", size=100000, workers=4)),
+            (
+                "M1",
+                configuration("M1", size=100000, workers=1, producers=4),
+            ),
+            (
+                "M2",
+                configuration("M2", size=100000, workers=4, producers=4),
+            ),
+            (
+                "L1",
+                configuration(
+                    "L1", size=100000, workers=1, channel_capacity=1
+                ),
+            ),
+            (
+                "T1",
+                configuration(
+                    "T1",
+                    size=100000,
+                    workers=4,
+                    shards=4,
+                    mode="tpc",
+                ),
+            ),
+            (
+                "E1",
+                configuration("E1", size=100000, workers=1, policy="edf"),
+            ),
+            ("C1", configuration("C1", size=100, workers=1)),
+            ("P1", configuration("P1", size=100000, workers=4)),
+        ]
+    elif matrix == "full":
+        rows = [
+            ("S1", configuration("S1", size=100000, workers=4)),
+            ("S1", configuration("S1", size=1000000, workers=4)),
+            ("S2", configuration("S2", size=100000, workers=4)),
+            ("S2", configuration("S2", size=1000000, workers=4)),
+            ("W1", configuration("W1", size=100000, workers=1)),
+            ("W1", configuration("W1", size=100000, workers=2)),
+            ("W1", configuration("W1", size=100000, workers=4)),
+            ("W1", configuration("W1", size=100000, workers=8)),
+            (
+                "M1",
+                configuration("M1", size=100000, workers=1, producers=4),
+            ),
+            (
+                "M2",
+                configuration("M2", size=100000, workers=4, producers=4),
+            ),
+            (
+                "L1",
+                configuration(
+                    "L1", size=100000, workers=1, channel_capacity=1
+                ),
+            ),
+            (
+                "T1",
+                configuration(
+                    "T1",
+                    size=100000,
+                    workers=4,
+                    shards=4,
+                    mode="tpc",
+                ),
+            ),
+            (
+                "E1",
+                configuration("E1", size=100000, workers=1, policy="edf"),
+            ),
+            ("C1", configuration("C1", size=100, workers=1)),
+            ("P1", configuration("P1", size=100000, workers=4)),
+        ]
+    else:
+        raise ValueError(f"unknown matrix: {matrix}")
+    return [
+        {
+            "id": workload_id(case, cfg),
+            "case": case,
+            "configuration": cfg,
+            "provider": FEATURE_PROVIDERS.get(case),
+        }
+        for case, cfg in rows
+    ]
 
 
 def _require(condition: bool, message: str) -> None:
@@ -1114,6 +1271,10 @@ def validate_report(report: dict[str, Any]) -> dict[str, Any]:
     workloads = manifest["workloads"]
     workload_ids = [item["id"] for item in workloads]
     _require(len(workload_ids) == len(set(workload_ids)), "duplicate workload id")
+    _require(
+        workloads == canonical_matrix(manifest["matrix"]),
+        f"manifest workloads do not match {manifest['matrix']} matrix",
+    )
     case_ids = [case["id"] for case in report["cases"]]
     _require(case_ids == workload_ids, "cases do not match manifest workloads")
     for case, workload in zip(report["cases"], workloads, strict=True):

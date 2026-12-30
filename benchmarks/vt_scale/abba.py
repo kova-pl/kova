@@ -32,12 +32,7 @@ import run as vt_run
 import validate as vt_validate
 
 SCHEMA = "vt-perf-abba-v1"
-FEATURE_PROVIDERS = {
-    "T1": "rt_sched_tpc.c",
-    "E1": "rt_sched_policy.c",
-    "C1": "rt_sched_sysmon.c",
-    "P1": "rt_sched_policy.c",
-}
+FEATURE_PROVIDERS = abba_report.FEATURE_PROVIDERS
 PROBE_CASES = {"M1", "E1", "C1", "P1"}
 SOURCES = {
     "S1": "spawn_join",
@@ -84,25 +79,22 @@ def configuration(
     payload_bytes: int = 0,
     channel_capacity: int = 0,
 ) -> dict[str, Any]:
-    return {
-        "size": size,
-        "workers": workers,
-        "producers": producers,
-        "shards": shards,
-        "mode": mode,
-        "policy": policy,
-        "requests": requests,
-        "payload_bytes": payload_bytes,
-        "channel_capacity": channel_capacity,
-    }
+    return abba_report.configuration(
+        case,
+        size=size,
+        workers=workers,
+        producers=producers,
+        shards=shards,
+        mode=mode,
+        policy=policy,
+        requests=requests,
+        payload_bytes=payload_bytes,
+        channel_capacity=channel_capacity,
+    )
 
 
 def workload_id(case: str, cfg: dict[str, Any]) -> str:
-    if case in ("S1", "S2"):
-        return f"{case}-{cfg['size']}"
-    if case == "W1":
-        return f"W1-{cfg['workers']}w"
-    return case
+    return abba_report.workload_id(case, cfg)
 
 
 def workload_spec(case: str, cfg: dict[str, Any]) -> WorkloadSpec:
@@ -115,112 +107,15 @@ def workload_spec(case: str, cfg: dict[str, Any]) -> WorkloadSpec:
 
 
 def matrix_specs(matrix: str) -> list[WorkloadSpec]:
-    if matrix == "smoke":
-        rows = [
-            ("S1", configuration("S1", size=512, workers=4)),
-            ("S2", configuration("S2", size=512, workers=4)),
-            ("W1", configuration("W1", size=512, workers=1)),
-            ("W1", configuration("W1", size=512, workers=2)),
-            ("M1", configuration("M1", size=512, workers=1, producers=2)),
-            ("M2", configuration("M2", size=512, workers=4, producers=2)),
-            (
-                "L1",
-                configuration(
-                    "L1", size=512, workers=1, channel_capacity=1
-                ),
-            ),
-            (
-                "T1",
-                configuration(
-                    "T1", size=512, workers=4, shards=4, mode="tpc"
-                ),
-            ),
-            ("E1", configuration("E1", size=64, workers=1, policy="edf")),
-            ("C1", configuration("C1", size=4, workers=1)),
-            ("P1", configuration("P1", size=32768, workers=4)),
-        ]
-    elif matrix == "medium":
-        rows = [
-            ("S1", configuration("S1", size=100000, workers=4)),
-            ("S2", configuration("S2", size=100000, workers=4)),
-            ("W1", configuration("W1", size=100000, workers=1)),
-            ("W1", configuration("W1", size=100000, workers=2)),
-            ("W1", configuration("W1", size=100000, workers=4)),
-            (
-                "M1",
-                configuration("M1", size=100000, workers=1, producers=4),
-            ),
-            (
-                "M2",
-                configuration("M2", size=100000, workers=4, producers=4),
-            ),
-            (
-                "L1",
-                configuration(
-                    "L1", size=100000, workers=1, channel_capacity=1
-                ),
-            ),
-            (
-                "T1",
-                configuration(
-                    "T1",
-                    size=100000,
-                    workers=4,
-                    shards=4,
-                    mode="tpc",
-                ),
-            ),
-            (
-                "E1",
-                configuration("E1", size=100000, workers=1, policy="edf"),
-            ),
-            ("C1", configuration("C1", size=100, workers=1)),
-            ("P1", configuration("P1", size=100000, workers=4)),
-        ]
-    elif matrix == "full":
-        rows = [
-            ("S1", configuration("S1", size=100000, workers=4)),
-            ("S1", configuration("S1", size=1000000, workers=4)),
-            ("S2", configuration("S2", size=100000, workers=4)),
-            ("S2", configuration("S2", size=1000000, workers=4)),
-            ("W1", configuration("W1", size=100000, workers=1)),
-            ("W1", configuration("W1", size=100000, workers=2)),
-            ("W1", configuration("W1", size=100000, workers=4)),
-            ("W1", configuration("W1", size=100000, workers=8)),
-            (
-                "M1",
-                configuration("M1", size=100000, workers=1, producers=4),
-            ),
-            (
-                "M2",
-                configuration("M2", size=100000, workers=4, producers=4),
-            ),
-            (
-                "L1",
-                configuration(
-                    "L1", size=100000, workers=1, channel_capacity=1
-                ),
-            ),
-            (
-                "T1",
-                configuration(
-                    "T1",
-                    size=100000,
-                    workers=4,
-                    shards=4,
-                    mode="tpc",
-                ),
-            ),
-            (
-                "E1",
-                configuration("E1", size=100000, workers=1, policy="edf"),
-            ),
-            ("C1", configuration("C1", size=100, workers=1)),
-            ("P1", configuration("P1", size=100000, workers=4)),
-        ]
-    else:
-        raise ValueError(f"unknown matrix: {matrix}")
-    return [workload_spec(case, cfg) for case, cfg in rows]
+    return [
+        WorkloadSpec(
+            id=item["id"],
+            case=item["case"],
+            configuration=copy.deepcopy(item["configuration"]),
+            provider=item["provider"],
+        )
+        for item in abba_report.canonical_matrix(matrix)
+    ]
 
 
 def default_blocks(matrix: str) -> int:
