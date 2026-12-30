@@ -1594,9 +1594,12 @@ static void test_reactor_sleep_results(void) {
     keel_sl_sched_destroy(sched);
 }
 
+extern uint64_t kova_sl_inline_frame_hits(void);
+
 static void test_ten_thousand_sleeping_tasks(void) {
     enum { task_count = 10000 };
     const keel_sl_stats_t before = keel_sl_global_stats();
+    const uint64_t inline_before = kova_sl_inline_frame_hits();
     keel_atomic_i64_t completed = {0};
     keel_reactor_t* reactor = keel_reactor_create();
     keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
@@ -1617,8 +1620,10 @@ static void test_ten_thousand_sleeping_tasks(void) {
     keel_reactor_destroy(reactor);
 
     const keel_sl_stats_t after = keel_sl_global_stats();
+    const uint64_t inline_delta = kova_sl_inline_frame_hits() - inline_before;
     require(after.frame_bytes_live == before.frame_bytes_live, "task frame slab leak");
-    require(after.frame_bytes_peak > before.frame_bytes_peak, "sleeping tasks must allocate real frames");
+    require(after.frame_bytes_peak > before.frame_bytes_peak || inline_delta >= (uint64_t)task_count,
+            "sleeping tasks must allocate real frames (arena or 192B inline slot)");
     require(after.frame_bytes_peak / task_count < 1024, "sleeping frames must stay under 1 KiB per task");
 }
 

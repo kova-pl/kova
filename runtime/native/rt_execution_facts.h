@@ -36,6 +36,7 @@ bool kova_meter_checkpoint(KovaExecutionMeter* meter, uint64_t cost, uint64_t ep
 
 struct sl_task_view;
 void kova_sl_task_release(struct sl_task_view* task);
+void kova_sl_task_recycle(struct sl_task_view* task);
 
 typedef void (*KovaCleanupHook)(uintptr_t task, bool entering);
 void kova_sl_install_cleanup_hook(KovaCleanupHook hook);

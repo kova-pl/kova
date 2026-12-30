@@ -176,6 +176,8 @@ extern "C" fn malloc(bytes: usize) -> usize
 extern "C" fn free(ptr: usize)
 extern "C" fn abort()
 extern "C" fn kova_sl_sched_alloc(bytes: usize, workers: usize) -> SlSchedulerHandle
+extern "C" fn kova_sl_sched_free(sched: usize)
+extern "C" fn kova_sl_sched_bind_pool(sched: usize, pool: usize)
 extern "C" fn kova_sl_sched_reg_publish(sched: usize) -> usize
 extern "C" fn kova_sl_sched_handle(sched: usize) -> usize
 extern "C" fn kova_sl_sched_reg_acquire(handle: usize, out_sched: usize) -> usize
@@ -183,6 +185,7 @@ extern "C" fn kova_sl_sched_reg_release(slot: usize)
 extern "C" fn kova_sl_sched_reg_close(slot: usize) -> bool
 extern "C" fn kova_sl_sched_reg_finish(slot: usize)
 extern "C" fn kova_sl_task_alloc(bytes: usize) -> SlTaskHandle
+extern "C" fn kova_sl_task_alloc_for_sched(sched: usize, bytes: usize) -> SlTaskHandle
 extern "C" fn kova_sl_task_wait_gen(task: SlTaskHandle) -> u32
 extern "C" fn kova_sl_task_begin_wait_gen_task(task: SlTaskHandle) -> u32
 extern "C" fn kova_execution_free(task: SlTaskHandle)
@@ -201,6 +204,7 @@ extern "C" fn kova_sl_task_frame_head(task: SlTaskHandle) -> usize
 extern "C" fn kova_sl_task_set_pin_tls(task: SlTaskHandle, tls: SlTlsHandle)
 extern "C" fn kova_timer_remove(timers: SlTimerHandle, task: SlTaskHandle) -> bool
 extern "C" fn keel_ws_sched_create(workers: usize, limit: usize) -> usize
+extern "C" fn keel_ws_sched_num_workers(pool: usize) -> usize
 extern "C" fn keel_ws_sched_destroy(pool: usize)
 extern "C" fn kova_ws_attach(pool: usize, sl: usize, poll: SlPoll, tick: SlTick)
 extern "C" fn kova_ws_detach(pool: usize)
@@ -258,6 +262,7 @@ extern "C" fn keel_reactor_timer_release(timer: usize)
 fn sl_ffi_kova_sl_tls() -> usize { return builtin.addr(unsafe { kova_sl_tls() }) }
 fn sl_ffi_kova_sl_sched_alloc(bytes: usize, workers: usize) -> usize { return builtin.addr(unsafe { kova_sl_sched_alloc(bytes, workers) }) }
 fn sl_ffi_kova_sl_task_alloc(bytes: usize) -> usize { return builtin.addr(unsafe { kova_sl_task_alloc(bytes) }) }
+fn sl_ffi_kova_sl_task_alloc_for_sched(sched: usize, bytes: usize) -> usize { return builtin.addr(unsafe { kova_sl_task_alloc_for_sched(sched, bytes) }) }
 fn sl_ffi_kova_sl_task_free(task: usize) { unsafe { kova_sl_task_free(ptr.from_addr[*mut SlTaskOpaque](task)) } }
 fn sl_ffi_kova_sl_bind_ctx(task: usize) { unsafe { kova_sl_bind_ctx(ptr.from_addr[*mut SlTaskOpaque](task)) } }
 fn sl_ffi_kova_sl_unbind_ctx(task: usize) { unsafe { kova_sl_unbind_ctx(ptr.from_addr[*mut SlTaskOpaque](task)) } }
@@ -749,9 +754,12 @@ fn sl_complete(sched: usize, task: usize) {
     sl_detach_parked_locked(sched, task)
     sl_reclaim_locked(sched, task)
     let _ = atomic_fetch_add_usize(sched + S_COMPLETED, 1)
-    sl_retire_locked(sched)
+    if METERED { sl_retire_locked(sched) }
     sl_unlock(sched)
-    if !METERED { unsafe { sl_ffi_kova_sl_task_free(task) } }
+    if !METERED {
+        unsafe { sl_ffi_kova_sl_task_free(task) }
+        sl_retire_active(sched)
+    }
 }
 
 fn sl_bind(task: usize) {
@@ -1224,17 +1232,19 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
         sl_detach_parked_locked(sched, task)
         sl_reclaim_locked(sched, task)
         atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
-        sl_retire_locked(sched)
+        if METERED { sl_retire_locked(sched) }
         sl_unlock(sched)
-        if !METERED { sl_ffi_kova_sl_task_free(task) }
+        if !METERED {
+            sl_ffi_kova_sl_task_free(task)
+            sl_retire_active(sched)
+        }
     }
     if METERED && saved != 0 { sl_charge(previous_task, saved) }
 }
 
 fn sl_free_scheduler(sched: usize) {
     unsafe {
-        keel_os_mutex_destroy(sl_read[usize](sched, S_GATE))
-        free(sched)
+        kova_sl_sched_free(sched)
     }
 }
 
@@ -1337,8 +1347,10 @@ fn sl_destroy(handle: usize) {
 }
 
 fn sl_attach_impl(pool: usize, max_tasks: usize, owns_pool: bool) -> usize {
-    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, 0) }
+    let workers = unsafe { keel_ws_sched_num_workers(pool) }
+    let sched = unsafe { sl_ffi_kova_sl_sched_alloc(S_SCHED_BYTES, workers) }
     if sched == 0 { return 0 }
+    unsafe { kova_sl_sched_bind_pool(sched, pool) }
     sl_write[usize](sched, S_POOL, pool)
     sl_write[usize](sched, S_LIMIT, max_tasks)
     sl_write[bool](sched, S_OWNS_POOL, owns_pool)
@@ -1477,7 +1489,7 @@ fn sl_retire_active(sched: usize) {
 }
 
 fn sl_task_init(sched: usize, entry: usize, arg: usize, out: usize, frame: bool) -> usize {
-    let task = unsafe { sl_ffi_kova_sl_task_alloc(T_BYTES) }
+    let task = unsafe { sl_ffi_kova_sl_task_alloc_for_sched(sched, T_BYTES) }
     if task != 0 {
         sl_write[usize](task, T_SCHED, sched)
         if frame {
