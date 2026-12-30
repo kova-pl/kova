@@ -65,8 +65,11 @@ fn fits(s: DebtState, amount: u64) -> bool {
 }
 
 impl DebtGuard {
-    pub fn accepts(self, amount: u64) -> bool {
-        return self.guard.with_lock[bool](|mut s| { return fits(s, amount) })
+    pub fn prepare(self, amount: u64) -> bool {
+        // Grow bookkeeping before any authority in a transaction is charged.
+        return self.guard.with_lock[bool](|mut s| {
+            return fits(s, amount) && s.live.try_reserve(1).is_ok()
+        })
     }
 
     pub fn issue(self, amount: u64) -> DebtTicket {
@@ -74,8 +77,9 @@ impl DebtGuard {
         return self.guard.with_lock[DebtTicket](|mut s| {
             assert(fits(s, amount))
             s.serial += 1
+            let inserted = s.live.insert_reserved(s.serial, amount)
+            assert(inserted.is_ok())
             s.view.outstanding += amount
-            let _ = s.live.insert(s.serial, amount)
             return DebtTicket { resource_id: ledger.resource_id, unit: ledger.unit,
                 generation: s.view.generation, unique_ticket_id: s.serial,
                 origin: ledger.origin, amount: amount }
@@ -128,7 +132,7 @@ impl DebtLedger {
 
     pub fn try_reserve(self, amount: u64) -> Option[DebtTicket] {
         let guard = self.lock_debt()
-        if !guard.accepts(amount) { return None }
+        if !guard.prepare(amount) { return None }
         return Some(guard.issue(amount))
     }
 
