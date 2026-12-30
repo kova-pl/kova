@@ -1099,7 +1099,7 @@ impl QueryDb {
         if key.kind == QK_PKG_ARTIFACT {
             if idx < 0 || idx >= self.pkg_artifacts.len() { return None }
             let e = self.pkg_artifacts.index_get(idx)
-            if !e.has_artifact { return None }
+            if !e.has_artifact || !self.artifact_proofs_current(key.id, e.meta.deps) { return None }
             return Some(e.meta.value_digest)
         }
         return None
@@ -1769,7 +1769,7 @@ impl QueryDb {
         }
         let rev = self.revision()
         let mut ae = self.pkg_artifacts.index_get(idx)
-        if ae.has_artifact && ae.meta.verified_at == rev {
+        if ae.has_artifact && ae.meta.verified_at == rev && self.artifact_proofs_current(pkg_id, ae.meta.deps) {
             ae.meta.last_access = self.next_access_tick()
             let mut am = self.pkg_artifacts
             am.index_set(idx, ae)
@@ -1791,7 +1791,7 @@ impl QueryDb {
             }
         }
         ae = self.pkg_artifacts.index_get(idx)
-        if ae.has_artifact && self.verify_pkg_deps_green(pkg_id, ae.meta.deps) {
+        if ae.has_artifact && self.artifact_proofs_current(pkg_id, ae.meta.deps) && self.verify_pkg_deps_green(pkg_id, ae.meta.deps) {
             ae.meta.verified_at = rev
             ae.meta.last_access = self.next_access_tick()
             let mut am = self.pkg_artifacts
@@ -2282,7 +2282,8 @@ fn proof_source(db: QueryDb, pid: u32) -> String {
     for id in rec.file_ids {
         let file = db.files.index_get(qdb_i64(id))
         key = query_hash_blake3_hex(key + query_hash_blake3_hex(file.path) + file.blake3_hex +
-            query_hash_blake3_hex(file.resolved_imports) + query_hash_blake3_hex(file.published_instance))
+            query_hash_blake3_hex(file.resolved_imports) + query_hash_blake3_hex(file.resolved_package) +
+            query_hash_blake3_hex(file.published_instance) + query_hash_blake3_hex(file.published_dependencies))
     }
     for dep in rec.dep_pkg_ids {
         key = query_hash_blake3_hex(key + query_hash_blake3_hex(db.pkgs.index_get(qdb_i64(dep)).pkg_name))
@@ -2320,6 +2321,23 @@ pub fn query_encode_with_plan(hir: TypedHir, paths: DomainVec[String], contracts
 }
 
 impl QueryDb {
+    // An edit followed by a revert may make a snapshot current again. A
+    // baseline artifact built in between has no proof edges to invalidate.
+    fn artifact_proofs_current(self, pid: u32, deps: DomainVec[QueryDep]) -> bool {
+        if !self.proof_queries.contains(pid) { return true }
+        let plan = self.query_pco_plan(pid)
+        let mut facts = false
+        let mut lowering = false
+        for dep in deps {
+            if dep.key.kind != QK_PROOF_FACTS && dep.key.kind != QK_PCO_PLAN { continue }
+            let p = plan ?? { return false }
+            if dep.key.id != pid { return false }
+            if dep.key.kind == QK_PROOF_FACTS { facts = dep.digest == p.facts_digest }
+            else { lowering = dep.digest == p.plan_digest }
+        }
+        return facts == plan.is_some() && lowering == plan.is_some()
+    }
+
     pub fn query_proof_context(self, pid: u32) -> PcoContext {
         let cfg = self.config()
         let t = cfg.target

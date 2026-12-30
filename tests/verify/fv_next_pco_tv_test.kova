@@ -163,6 +163,9 @@ fn proof_queries() {
     db.clear_proof_facts(pid)
     assert(!db.pkg_artifacts.index_get(hir_i64(pid)).has_artifact)
     assert(db.publish_proof_facts(pid, rows))
+    let mut mismatch = DagExecOptions.parallel(2)
+    mismatch.emit_contracts = false
+    if let Ok(_) = execute_dag_incremental(db, mismatch) { assert(false) }
     let rep = execute_dag_incremental(db, DagExecOptions.parallel(2)) catch err { assert_msg(false, err); return }
     defer rep.destroy()
     assert_eq(rep.total_errors, 0)
@@ -172,6 +175,10 @@ fn proof_queries() {
     assert(!db.current_dep_digest(plan).is_some())
     let reverted = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
     assert_eq(reverted, baseline)
+    assert(db.update_file_text(0, "package leaf\n@requires(x > 1) pub fn f(x: i64) -> i64 { return x }", 2, -1))
+    let restored = db.query_pkg_artifact(pid) catch err { assert_msg(false, err); return }
+    assert_eq(restored, optimized)
+    assert(db.update_file_text(1, replace_all(src, "a[i]", "a[i + 1]"), 3, -1))
     assert(!db.publish_proof_facts(pid, rows))
 }
 
@@ -191,6 +198,10 @@ fn native_proof() {
     assert_eq(count, 1)
     let artifact = db.pkg_artifacts.index_get(hir_i64(pid))
     assert(artifact.cbpir_digest != baseline)
+    assert(db.update_file_text(0, replace_all(src, "x - x", "x - 1"), 1, -1))
+    let after = build_prove_package(db, pid, solver) catch err { assert_msg(false, err); return }
+    assert_eq(after, 0)
+    assert(!db.query_pco_plan(pid).is_some())
 }
 
 @test("bind LLVM and reject mutated traps, ABI, no-wrap and unbacked CBPIR flags")
@@ -237,6 +248,8 @@ fn llvm_mutants() {
     }
     assert(!changed.eq(blob))
     if let Ok(_) = tv_validate_llvm(db, pid, changed, opts, ir) { assert(false) }
+    let stale = blob.slice_copy(0, blob.len()) catch { assert(false); return }
+    defer stale.drop()
     db.clear_proof_facts(pid)
-    if let Ok(_) = tv_validate_llvm(db, pid, changed, opts, ir) { assert(false) }
+    if let Ok(_) = tv_validate_llvm(db, pid, stale, opts, ir) { assert(false) }
 }
