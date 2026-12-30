@@ -1,5 +1,6 @@
 package tests.conformance
 
+import std.obs.progress.{ProgressProvider as ObservationSource}
 import std.bytes.bytesize.{ByteSize}
 import std.ffi.{out_i64}
 import std.mem.epoch_domain.{EpochDomain}
@@ -14,6 +15,16 @@ struct Payload {
 impl Drop for Payload {
     fn drop(move self) -> void {
         unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn recover_with_progress(mut mgr: AdmissionMgr) {
+    let mut source = ObservationSource.new(2)
+    for n in 1..4 {
+        let tick = builtin.lossy_to[u64](n)
+        let key = mgr.authority()
+        let observation = source.observe_v1(key.generation, tick, tick, tick, 1, 1)
+        assert(mgr.apply_progress_snapshot(key.generation, key.revision, observation, tick, 10))
     }
 }
 
@@ -52,7 +63,9 @@ fn kov2161_adaptive_sample_fallback_restore() {
     let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config())
     assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 100000, dropped: true, queue_depth: 0 }), 2)
     assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 2)
-    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 3)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 2)
+    recover_with_progress(mut mgr)
+    assert_eq(mgr.adaptive_state().current_limit, 3)
     mgr.fallback_to_fixed()
     assert(mgr.adaptive_state().in_fallback)
     assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 4)

@@ -1,10 +1,21 @@
 package std.task
 
+import std.task.progress_types.{ProgressSnapshotV1, progress_rate_usable,
+    progress_field_usable, progress_debt_usable, CONSTRAINT_NONE, UNIT_TOKENS}
+import std.task.progress_cell.{ProgressCell, ProgressPublisher}
 import rt.atomic.{atomic_fetch_add_u64}
 import std.sync.permit_pool.{PermitErr, PermitPool}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.internal.rt.{keel_monotonic_now_ns}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_publish, keel_sync_resource_unlock}
+
+pub struct AdmissionAuthority {
+    pub generation: u64,
+    pub revision: u64,
+    pub hard: u32,
+    pub reserve: u32,
+    pub physical: u32,
+}
 
 pub enum AdmitErr { Overloaded, Backpressure, ShuttingDown, Canceled }
 
@@ -104,9 +115,10 @@ struct AdmissionState {
     pool: PermitPool,
     closed: bool,
     policy: AdmissionPolicy,
+    authority: AdmissionAuthority,
+    previous: Option[ProgressSnapshotV1],
     adaptive_mode: bool,
     adaptive_min_limit: u32,
-    adaptive_max_limit: u32,
     adaptive_initial_limit: u32,
     adaptive_target_rtt_us: u64,
     adaptive_backoff_num: u32,
@@ -408,6 +420,13 @@ pub struct AdmissionMgr {
     state: i64,
 }
 
+fn admission_backoff(mut state: AdmissionState) {
+    let scaled = builtin.to[u64](state.current_limit) * builtin.to[u64](state.adaptive_backoff_num)
+    let reduced = builtin.lossy_to[u32](scaled / builtin.to[u64](state.adaptive_backoff_den))
+    state.current_limit = if reduced < state.adaptive_min_limit { state.adaptive_min_limit } else { reduced }
+    state.samples = 0
+}
+
 impl AdmissionMgr {
     pub fn new(policy: AdmissionPolicy) -> AdmissionMgr {
         assert_msg(policy.max_inflight > 0, "AdmissionMgr requires positive max_inflight")
@@ -425,9 +444,10 @@ impl AdmissionMgr {
                 pool: pool,
                 closed: false,
                 policy: policy,
+                authority: AdmissionAuthority { generation: 1, revision: 0, hard: capacity, reserve: 0, physical: capacity },
+                previous: None,
                 adaptive_mode: false,
                 adaptive_min_limit: 1,
-                adaptive_max_limit: capacity,
                 adaptive_initial_limit: capacity,
                 adaptive_target_rtt_us: 0,
                 adaptive_backoff_num: 1,
@@ -468,7 +488,6 @@ impl AdmissionMgr {
         let mut state = unsafe { ptr_load[AdmissionState](manager.state, 0) }
         state.adaptive_mode = cfg.mode == AdmissionMode.Adaptive
         state.adaptive_min_limit = cfg.min_limit
-        state.adaptive_max_limit = cfg.max_limit
         state.adaptive_initial_limit = cfg.initial_limit
         state.adaptive_target_rtt_us = cfg.target_rtt_us
         state.adaptive_backoff_num = cfg.backoff_num
@@ -481,6 +500,71 @@ impl AdmissionMgr {
         state.in_fallback = false
         unsafe { ptr_store[AdmissionState](manager.state, 0, state) }
         return manager
+    }
+
+    /// Each manager owns one resource and one registered progress source.
+    /// Allocate a fresh generation on replacement. Reserve is never lendable.
+    pub fn new_bounded(cfg: AdaptiveConfig, generation: u64, physical: u32, reserve: u32) -> Option[AdmissionMgr] {
+        if generation == 0 || reserve > physical || cfg.max_limit > physical - reserve { return None }
+        let manager = AdmissionMgr.new_with_adaptive(cfg)
+        let mut state = admission_state(manager.state)
+        state.authority.generation = generation
+        state.authority.physical = physical
+        state.authority.reserve = reserve
+        admission_store(manager.state, state)
+        return Some(move manager)
+    }
+
+    pub fn authority(self) -> AdmissionAuthority {
+        let gate = admission_lock(self.state)
+        let key = admission_state(self.state).authority
+        unsafe { keel_sync_resource_unlock(gate) }
+        return key
+    }
+
+    pub fn refresh_from_cells(mut self, expected_generation: u64, expected_revision: u64,
+        cell: ProgressCell, now_ns: u64, max_age_ns: u64) -> bool {
+        let Some(s) = cell.read(8) else { return false }
+        return self.apply_progress_snapshot(expected_generation, expected_revision, s, now_ns, max_age_ns)
+    }
+
+    /// Supply the registered source and its monotonic clock. A successful
+    /// compare-and-set consumes one observation, even for a baseline or hold.
+    pub fn apply_progress_snapshot(mut self, expected_generation: u64, expected_revision: u64,
+        s: ProgressSnapshotV1, now_ns: u64, max_age_ns: u64) -> bool {
+        if !progress_field_usable(s, 31, expected_generation, now_ns, max_age_ns, true)
+            || !progress_debt_usable(s, expected_generation, s.debt_unit, now_ns, max_age_ns, true)
+            || s.completion_unit == 0 || s.completion_unit > UNIT_TOKENS || s.pending_debt == 0 { return false }
+        // Linearize both key comparisons, evidence consumption and the target
+        // store under the same gate used by fallback and reservation accounting.
+        let gate = admission_lock(self.state)
+        defer unsafe { keel_sync_resource_unlock(gate) }
+        let mut state = admission_state(self.state)
+        if state.closed || !state.adaptive_mode || state.in_fallback
+            || state.authority.generation != expected_generation || state.authority.revision != expected_revision
+            || expected_revision == 18446744073709551615 { return false }
+        let mut advanced = false
+        if let Some(prev) = state.previous {
+            if s.revision <= prev.revision || s.timestamp_ns <= prev.timestamp_ns
+                || s.debt_unit != prev.debt_unit || s.completion_unit != prev.completion_unit { return false }
+            advanced = progress_rate_usable(prev, s, expected_generation, s.completion_unit, now_ns, max_age_ns, true)
+                && s.net_completed > prev.net_completed && s.pending_debt <= prev.pending_debt
+        }
+        if s.constraint_kind != CONSTRAINT_NONE {
+            admission_backoff(mut state)
+        } else if advanced {
+            state.samples += 1
+            if state.samples >= state.adaptive_sample_window {
+                if state.current_limit < state.authority.hard { state.current_limit += 1 }
+                state.samples = 0
+            }
+        } else {
+            state.samples = 0
+        }
+        state.previous = Some(s)
+        state.authority.revision += 1
+        admission_store(self.state, state)
+        return true
     }
 
     pub fn policy(self) -> AdmissionPolicy {
@@ -581,42 +665,28 @@ impl AdmissionMgr {
             unsafe { keel_sync_resource_unlock(gate) }
             return limit
         }
-        let mut current = state.current_limit
-        let mut samples = state.samples
-        let max_limit = state.adaptive_max_limit
-        let min_limit = state.adaptive_min_limit
-        let backoff_num = state.adaptive_backoff_num
-        let backoff_den = state.adaptive_backoff_den
-        let window = state.adaptive_sample_window
+        // Legacy RTT evidence can shed load but cannot authorize recovery.
         let target = state.adaptive_target_rtt_us
         let over_target = target > 0 && sample.rtt_us > target && sample.rtt_us - target > target
-        if sample.dropped || over_target {
-            // The product of two u32 values fits in u64. The validated ratio
-            // guarantees the quotient cannot exceed current.
-            let scaled = builtin.to[u64](current) * builtin.to[u64](backoff_num)
-            let reduced = builtin.lossy_to[u32](scaled / builtin.to[u64](backoff_den))
-            current = if reduced < min_limit { min_limit } else { reduced }
-            samples = 0
-        } else {
-            samples += 1
-            if samples >= window {
-                samples = 0
-                if current < max_limit {
-                    current += 1
-                }
-            }
+        if (sample.dropped || over_target) && state.authority.revision < 18446744073709551615 {
+            admission_backoff(mut state)
+            state.authority.revision += 1
+            admission_store(self.state, state)
         }
-        state.current_limit = current
-        state.samples = samples
-        admission_store(self.state, state)
         unsafe { keel_sync_resource_unlock(gate) }
-        return current
+        return state.current_limit
     }
 
     pub fn fallback_to_fixed(mut self) -> void {
         if self.state == 0 { return }
         let gate = admission_lock(self.state)
         let mut state = admission_state(self.state)
+        if state.in_fallback == true || state.authority.revision == 18446744073709551615 {
+            unsafe { keel_sync_resource_unlock(gate) }
+            return
+        }
+        state.authority.revision += 1
+        state.samples = 0
         state.in_fallback = true
         admission_store(self.state, state)
         unsafe { keel_sync_resource_unlock(gate) }
@@ -626,6 +696,12 @@ impl AdmissionMgr {
         if self.state == 0 { return }
         let gate = admission_lock(self.state)
         let mut state = admission_state(self.state)
+        if state.in_fallback == false || state.authority.revision == 18446744073709551615 {
+            unsafe { keel_sync_resource_unlock(gate) }
+            return
+        }
+        state.authority.revision += 1
+        state.samples = 0
         state.in_fallback = false
         admission_store(self.state, state)
         unsafe { keel_sync_resource_unlock(gate) }

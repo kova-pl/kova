@@ -1,11 +1,22 @@
 package tests.std_units.task
 
+import std.obs.progress.{ProgressProvider as ObservationSource}
 import std.sync.{Channel}
 import std.time.{Deadline}
 import std.mem.{ScopeArena}
 import std.task.{
     AdmissionMgr, AdmissionMode, AdmissionPolicy, AdmissionSample, AdaptiveConfig,
     DomainPressure, ProgressProvider, ProviderRegistration, TaskMgr,
+}
+
+fn recover_with_progress(mut mgr: AdmissionMgr) {
+    let mut source = ObservationSource.new(2)
+    for n in 1..4 {
+        let tick = builtin.lossy_to[u64](n)
+        let key = mgr.authority()
+        let observation = source.observe_v1(key.generation, tick, tick, tick, 1, 1)
+        assert(mgr.apply_progress_snapshot(key.generation, key.revision, observation, tick, 10))
+    }
 }
 
 fn adaptive_config(mode: AdmissionMode, initial: u32) -> AdaptiveConfig {
@@ -37,7 +48,9 @@ fn kov2161_adaptive_aimd_backoff_and_recovery() {
     defer mgr.close()
     assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 500, dropped: false, queue_depth: 0 }), 4)
     assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 4)
-    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 5)
+    assert_eq(mgr.record_sample(AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }), 4)
+    recover_with_progress(mut mgr)
+    assert_eq(mgr.adaptive_state().current_limit, 5)
 }
 
 @test("fallback to fixed and restore")
@@ -130,7 +143,9 @@ fn admission_fallback_limit() {
     let mut mgr = AdmissionMgr.new_with_adaptive(adaptive_config(AdmissionMode.Adaptive, 2))
     let sample = AdmissionSample { rtt_us: 1, dropped: false, queue_depth: 0 }
     let _ = mgr.record_sample(sample)
-    assert_eq(mgr.record_sample(sample), 3)
+    assert_eq(mgr.record_sample(sample), 2)
+    recover_with_progress(mut mgr)
+    assert_eq(mgr.adaptive_state().current_limit, 3)
     mgr.fallback_to_fixed()
     assert_eq(mgr.snapshot().max_inflight, 2)
     assert_eq(mgr.adaptive_state().current_limit, 2)
