@@ -1,0 +1,120 @@
+// Consume HIR effect masks and the lowered CBPIR call graph together.
+// Scan complete POD ranges, including deferred blocks and implicit Drops.
+package stage1.progress.progress_facts
+
+import stage1.kova_hir_model.{
+    HIR_EFF_MAY_SUSPEND, HIR_EFF_INFERRED_SUSPEND, HIR_EFF_NO_SUSPEND,
+    HIR_EFF_NO_ALLOC, HIR_EFF_PURE, HIR_EFF_NO_IO, HIR_EFF_NO_PANIC,
+}
+import stage1.pir.cbpir_format.{
+    CbpirInternPool, CBPIR_NONE, CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_HAS_DEFER,
+    CBPIR_FN_PINNED, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_TLS_CELL,
+    CBPIR_BLKF_DEFERRED, CBPIR_IF_HAS_CLEANUPS, CBPIR_IF_AUX_A,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_DEFER, CBPIR_OP_DYN_CALL,
+    CBPIR_OP_INVOKE, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_FOR, CBPIR_OP_WHILE,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SELECT_WAIT,
+    CBPIR_OP_STR_CONCAT, CBPIR_OP_ORELSE,
+    CBPIR_OP_WRAP, CBPIR_OP_SLICE_SUB, CBPIR_OP_EXPR_STMT, CBPIR_OP_VOID_VAL,
+    CBPIR_OP_JUMP, CBPIR_OP_BRANCH, CBPIR_OP_SWITCH, CBPIR_OP_BOX_OP,
+}
+import stage1.pir.progress_points.{ProgressPoint, emit_progress_points, verify_progress_points}
+import stage1.progress.total_effect.{
+    CallGraph, close_effects, EFFECT_UNKNOWN, EFFECT_DROP, EFFECT_EXTERN, EFFECT_DYNAMIC,
+    EFFECT_PINNED, EFFECT_SUSPEND,
+}
+import stage1.progress.work_cost.{WorkCost, close_work, fixed_work, unknown_work}
+import stage1.progress.point_caps.{execution_facts, POLL, YIELD, MIGRATE, CANCEL}
+import stage1.storage.vec.{DomainVec}
+
+fn scalar_op(op: u16) -> bool {
+    return op < CBPIR_OP_STR_CONCAT ||
+        (op > CBPIR_OP_STR_CONCAT && op <= CBPIR_OP_ORELSE) ||
+        (op >= CBPIR_OP_WRAP && op <= CBPIR_OP_SLICE_SUB) ||
+        op == CBPIR_OP_EXPR_STMT || op == CBPIR_OP_VOID_VAL
+}
+
+fn scan(pool: CbpirInternPool, graph: CallGraph, id: i64) -> (WorkCost, bool) {
+    let f = pool.funcs.index_get(id)
+    let suspend = HIR_EFF_MAY_SUSPEND | HIR_EFF_INFERRED_SUSPEND
+    let understood = suspend | HIR_EFF_NO_SUSPEND | HIR_EFF_NO_ALLOC | HIR_EFF_PURE | HIR_EFF_NO_IO | HIR_EFF_NO_PANIC
+    if (f.effect_mask & understood) != f.effect_mask { graph.record(id, EFFECT_UNKNOWN) }
+    if (f.effect_mask & suspend) != 0 || (f.flags & CBPIR_FN_MAY_SUSPEND) != 0 { graph.record(id, EFFECT_SUSPEND) }
+    if (f.flags & (CBPIR_FN_PINNED | CBPIR_FN_TLS_CELL)) != 0 { graph.record(id, EFFECT_PINNED) }
+    if (f.flags & CBPIR_FN_HAS_DEFER) != 0 { graph.record(id, EFFECT_DROP | EFFECT_UNKNOWN) }
+    if f.tls_dtor_fn != CBPIR_NONE { graph.call(id, builtin.to[i64](f.tls_dtor_fn), true) }
+    if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { graph.record(id, EFFECT_EXTERN) }
+    if f.pod_index == CBPIR_NONE {
+        graph.record(id, EFFECT_UNKNOWN)
+        return (unknown_work(), false)
+    }
+    let pod = pool.pods.index_get(builtin.to[i64](f.pod_index))
+    for j in 0..builtin.to[i64](pod.blocks_len) {
+        let block = pool.blocks.index_get(builtin.to[i64](pod.blocks_start) + j)
+        if block.cleanups_len != 0 || (block.flags & CBPIR_BLKF_DEFERRED) != 0 {
+            graph.record(id, EFFECT_DROP | EFFECT_UNKNOWN)
+        }
+    }
+    let mut loops = 0
+    let mut work = fixed_work(builtin.to[i64](pod.insts_len) + 1)
+    for j in 0..builtin.to[i64](pod.insts_len) {
+        let ins = pool.insts.index_get(builtin.to[i64](pod.insts_start) + j)
+        let op = ins.opcode
+        if (ins.flags & CBPIR_IF_HAS_CLEANUPS) != 0 || op == CBPIR_OP_DEFER || op == CBPIR_OP_BOX_OP {
+            graph.record(id, EFFECT_DROP | EFFECT_UNKNOWN)
+        }
+        if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+            if (ins.flags & CBPIR_IF_AUX_A) != 0 { graph.record(id, EFFECT_EXTERN) }
+            else { graph.call(id, builtin.to[i64](ins.op2), false) }
+        } else if op == CBPIR_OP_INVOKE || op == CBPIR_OP_DYN_CALL || op == CBPIR_OP_SPAWN_CLOSURE {
+            graph.record(id, EFFECT_DYNAMIC)
+        } else if op == CBPIR_OP_SELECT_WAIT || (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK) {
+            graph.record(id, EFFECT_SUSPEND)
+            work = unknown_work()
+        } else if op == CBPIR_OP_FOR && ins.op1 == 11 {
+            loops += 1
+            if loops > 1 { work = unknown_work() }
+        } else if op == CBPIR_OP_FOR || op == CBPIR_OP_WHILE || op == CBPIR_OP_BRANCH ||
+                  op == CBPIR_OP_JUMP || op == CBPIR_OP_SWITCH {
+            work = unknown_work()
+        } else if !scalar_op(op) {
+            graph.record(id, EFFECT_UNKNOWN)
+        }
+    }
+    return (work, loops == 1)
+}
+
+// Precondition: cbpir_verify succeeded for this pool.
+pub fn progress_points(pool: CbpirInternPool) -> DomainVec[ProgressPoint] {
+    let graph = CallGraph.new(pool.funcs.len())
+    defer graph.destroy()
+    let local = DomainVec[WorkCost].new()
+    let counted = DomainVec[bool].new()
+    defer local.destroy()
+    defer counted.destroy()
+    for i in 0..pool.funcs.len() {
+        let summary = scan(pool, graph, i)
+        local.push(summary.0)
+        counted.push(summary.1)
+    }
+    let effects = close_effects(graph)
+    let costs = close_work(graph, local, counted)
+    defer effects.destroy()
+    defer costs.destroy()
+    let points = DomainVec[ProgressPoint].new()
+    for i in 0..pool.funcs.len() {
+        let f = pool.funcs.index_get(i)
+        let sites = if (f.flags & CBPIR_FN_NO_SUSPEND) != 0 { POLL } else { POLL | YIELD | MIGRATE | CANCEL }
+        let facts = execution_facts(effects.index_get(i), costs.index_get(i), sites)
+        emit_progress_points(pool, points, ProgressPoint {
+            function: i, instruction: CBPIR_NONE, effects: facts.effect.flags, caps: facts.caps,
+            bounded: facts.work.known, constant: facts.work.constant, linear: facts.work.linear,
+        })
+    }
+    return points
+}
+
+pub fn verify_progress(pool: CbpirInternPool, points: DomainVec[ProgressPoint]) -> bool {
+    let expected = progress_points(pool)
+    defer expected.destroy()
+    return verify_progress_points(points, expected)
+}
