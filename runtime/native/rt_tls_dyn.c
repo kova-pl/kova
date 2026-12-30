@@ -484,7 +484,7 @@ static void tls_initialize_backend(void) {
 #else
     const char* requested = getenv("KEEL_TLS_PROVIDER");
     const bool want_openssl = requested && strcmp(requested, "openssl") == 0;
-    const bool want_schannel = !requested || strcmp(requested, "schannel") == 0;
+    const bool want_schannel = !want_openssl;
     if (want_openssl) tls_initialize();
     if (want_openssl && socket_method) tls_provider = TLS_PROVIDER_OPENSSL;
     else if (want_schannel && keel_tls_schannel_backend_available()) tls_provider = TLS_PROVIDER_SCHANNEL;

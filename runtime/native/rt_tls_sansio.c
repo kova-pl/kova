@@ -252,7 +252,7 @@ static void sansio_initialize_impl(void) {
 #endif
     const char* requested = getenv("KEEL_TLS_PROVIDER");
     const bool want_openssl = requested && strcmp(requested, "openssl") == 0;
-    const bool want_schannel = !requested || strcmp(requested, "schannel") == 0;
+    const bool want_schannel = !want_openssl;
     if (want_openssl) {
         char app[MAX_PATH];
         char sys[MAX_PATH];
