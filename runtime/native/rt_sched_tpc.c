@@ -352,3 +352,64 @@ kova_tpc_group_t* kova_tpc_start_with_signal(uint32_t count, uint32_t capacity, 
 kova_tpc_group_t* kova_tpc_current_group(void) {
     return current ? current->group : NULL;
 }
+
+// Each Watch embeds one link. Its shard gate protects the watch, and the
+// bucket gate protects the link until the shard is locked or the lookup
+// retries. Never block on a shard while holding a bucket (drop takes both).
+typedef struct fd_link {
+    struct fd_link* next;
+    void* shard;
+    keel_os_mutex_t* gate;
+    int64_t fd;
+} fd_link_t;
+_Static_assert(sizeof(fd_link_t) == 4 * sizeof(uintptr_t), "Watch.owner_link ABI");
+
+typedef struct {
+    keel_wait_gate_t gate;
+    fd_link_t* head;
+} fd_bucket_t;
+
+static fd_bucket_t* fd_bucket(int64_t fd) {
+    static fd_bucket_t buckets[1024];
+    return &buckets[((uint64_t)fd ^ ((uint64_t)fd >> 10)) % 1024];
+}
+
+void kova_tpc_watch_link(void* storage, void* shard, keel_os_mutex_t* gate, int64_t fd) {
+    fd_link_t* link = storage;
+    fd_bucket_t* bucket = fd_bucket(fd);
+    keel_wait_gate_lock(&bucket->gate);
+    *link = (fd_link_t){bucket->head, shard, gate, fd};
+    bucket->head = link;
+    keel_wait_gate_unlock(&bucket->gate);
+}
+
+void kova_tpc_watch_unlink(void* storage) {
+    fd_link_t* link = storage;
+    fd_bucket_t* bucket = fd_bucket(link->fd);
+    keel_wait_gate_lock(&bucket->gate);
+    fd_link_t** cursor = &bucket->head;
+    while (*cursor != link) cursor = &(*cursor)->next;
+    *cursor = link->next;
+    keel_wait_gate_unlock(&bucket->gate);
+}
+
+void* kova_tpc_lock_watch_owner(int64_t fd, void* except) {
+    fd_bucket_t* bucket = fd_bucket(fd);
+    for (;;) {
+        keel_wait_gate_lock(&bucket->gate);
+        fd_link_t* link = bucket->head;
+        while (link && (link->fd != fd || link->shard == except)) link = link->next;
+        void* owner = NULL;
+        if (link) {
+#ifdef _WIN32
+            if (TryEnterCriticalSection(link->gate)) owner = link->shard;
+#else
+            if (pthread_mutex_trylock(keel_os_mutex_native(link->gate)) == 0) owner = link->shard;
+#endif
+        }
+        bool retry = link && !owner;
+        keel_wait_gate_unlock(&bucket->gate);
+        if (!retry) return owner;
+        keel_wait_spin_yield();
+    }
+}

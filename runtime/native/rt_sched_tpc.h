@@ -41,3 +41,8 @@ bool kova_tpc_waiting(keel_sched_tpc_t* shard);
  * release the closed endpoint once all submitters have stopped using it. */
 void kova_tpc_release_endpoint(keel_sched_tpc_t* shard);
 kova_tpc_group_t* kova_tpc_current_group(void);
+
+void kova_tpc_watch_link(void* storage, void* shard, keel_os_mutex_t* gate, int64_t fd);
+void kova_tpc_watch_unlink(void* storage);
+/* Returns a shard with its gate held, or NULL. */
+void* kova_tpc_lock_watch_owner(int64_t fd, void* except);
