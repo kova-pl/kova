@@ -695,7 +695,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec_name(logical_name));
         const bool compact_res = local_abi && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
-        const bool large_result = !fn_addr_taken[i] && !uses_c_abi(f) && !compact_res && f.export_sym == CBPIR_NONE &&
+        const bool large_result = !(f.flags & CBPIR_FN_PACKAGE_ABI) && !fn_addr_taken[i] && !uses_c_abi(f) && !compact_res && f.export_sym == CBPIR_NONE &&
             logical_name != "main" && logical_name != "keel_vthread_entry" &&
             is_large_agg_type(types_.get_type(f.ret_type, err));
         const bool dps_sret = large_result || (local_abi && !compact_res && types_.is_dps_sret_eligible(i, err));
