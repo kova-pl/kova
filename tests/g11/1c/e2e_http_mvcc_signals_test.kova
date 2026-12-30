@@ -1,0 +1,146 @@
+package tests.g11.signals
+
+import std.http.{HttpServer, HttpClientConn, HttpConn, HttpResponse, HttpStatus}
+import std.collections.{Vec}
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+import std.task.admission.{AdmissionMgr, AdaptiveConfig, AdmissionMode, LocalPermit}
+import std.task.progress_cell.{ProgressPublisher, ProgressCell}
+import std.task.progress_types.{ProgressSnapshotV1, CONSTRAINT_NONE, UNIT_REQUESTS, UNIT_BYTES}
+import std.task.debt_ticket.{DebtLedger, UnitV1}
+import std.task.combined_budget.{CombinedBudget, CombinedLease}
+import std.obs.progress_adapters.{http_queue_progress, http_byte_debt_progress, mvcc_compaction_progress}
+
+fn now() -> u64 { return builtin.lossy_to[u64](monotonic_now_ns()) }
+
+// Each opt-in source has its own history and clock. One permit represents
+// one fixed-size record or request. Only a draining backlog at or below
+// the low watermark is unconstrained. Idle evidence must freeze the limit.
+@unique
+struct Feed {
+    publisher: ProgressPublisher,
+    cell: ProgressCell,
+    manager: AdmissionMgr,
+    quantum: u64,
+}
+
+impl Feed {
+    fn new(quantum: u64) -> Feed {
+        let publisher = ProgressPublisher.new()
+        let cell = publisher.reader()
+        let manager = AdmissionMgr.new_with_adaptive(AdaptiveConfig {
+            mode: AdmissionMode.Adaptive, min_limit: 1, max_limit: 2, initial_limit: 2,
+            target_rtt_us: 100, backoff_num: 1, backoff_den: 2, sample_window: 1,
+        })
+        return Feed { publisher: move publisher, cell: move cell, manager: move manager, quantum: quantum }
+    }
+
+    fn observe(mut self, sample: ProgressSnapshotV1, ledger: DebtLedger) {
+        let mut s = sample
+        assert_eq(s.debt_unit, ledger.unit().code)
+        assert_eq(s.pending_debt, ledger.snapshot().outstanding)
+        if s.pending_debt <= self.quantum && s.net_completed > 0 {
+            s.constraint_kind = CONSTRAINT_NONE
+        }
+        assert(self.publisher.publish(s))
+        let key = self.manager.authority()
+        let applied = self.manager.refresh_from_cells(key.generation, key.revision,
+            self.cell, now(), 10000000000)
+        assert_eq(applied, s.pending_debt > 0)
+        let limit = builtin.lossy_to[u64](self.manager.adaptive_state().current_limit)
+        assert(ledger.set_target(limit * self.quantum))
+    }
+}
+
+@unique
+struct Pending {
+    conn: HttpConn,
+    permit: LocalPermit,
+    lease: CombinedLease,
+    since: u64,
+}
+
+fn post(tasks: TaskMgr, port: u16, expected: i64) {
+    assert(tasks.spawn(move || {
+        let client = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+        defer client.close()
+        let response = client.post("/item", "text/plain", "data") catch { assert(false); return }
+        assert_eq(response.status, expected)
+    }).is_ok())
+}
+
+fn enqueue(server: HttpServer, mut queue: Vec[Pending], mut feed: Feed,
+    requests: DebtLedger, bytes: DebtLedger) -> bool {
+    let conn = server.accept_request() catch { assert(false); return false }
+    let size = builtin.lossy_to[u64](conn.request.body.len())
+    assert_eq(size, 4)
+    let mut plan = CombinedBudget.new()
+    assert(plan.add(requests, 1))
+    assert(plan.add(bytes, size))
+    let permit = feed.manager.try_acquire() catch {
+        assert(plan.try_reserve().is_none())
+        let mut busy = HttpResponse.text(HttpStatus.custom(503), "busy")
+        assert(conn.respond(mut busy).is_ok())
+        return false
+    }
+    let Some(move lease) = plan.try_reserve() else { assert(false); return false }
+    queue.push(Pending { conn: move conn, permit: move permit, lease: move lease, since: now() })
+    return true
+}
+
+fn finish(mut queue: Vec[Pending]) -> i64 {
+    let Some(move job) = queue.remove(0) else { assert(false); return 0 }
+    let size = job.conn.request.body.len()
+    let mut ok = HttpResponse.ok("stored")
+    assert(job.conn.respond(mut ok).is_ok())
+    job.lease.release()
+    job.permit.complete()
+    return size
+}
+
+fn report_http(queue: Vec[Pending], revision: u64, completed: i64, sent: i64,
+    mut count: Feed, mut data: Feed, requests: DebtLedger, bytes: DebtLedger) {
+    let timestamp = now()
+    let jobs = queue.as_slice()
+    let age = if queue.len() > 0 { timestamp - jobs[0].since } else { 0 }
+    let mut debt: u64 = 0
+    for i in 0..queue.len() { debt += builtin.lossy_to[u64](jobs[i].conn.request.body.len()) }
+    count.observe(http_queue_progress(1, revision, timestamp, builtin.lossy_to[u64](queue.len()),
+        completed, age, queue.len() > 0), requests)
+    data.observe(http_byte_debt_progress(1, revision, timestamp, debt, sent, age, debt > 0), bytes)
+}
+
+@test("opt-in loopback HTTP queue and body byte pressure produce 503 then recover")
+fn http_cycle() {
+    let server = HttpServer.bind_loopback() catch { assert(false); return }
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+    let requests = DebtLedger.new(1, UnitV1 { code: UNIT_REQUESTS }, 2, 2, 0, 2)
+    let bytes = DebtLedger.new(2, UnitV1 { code: UNIT_BYTES }, 8, 8, 0, 8)
+    defer requests.destroy()
+    defer bytes.destroy()
+    let mut count = Feed.new(1)
+    let mut data = Feed.new(4)
+    let mut queue = Vec[Pending].new()
+    for i in 0..2 {
+        post(tasks, server.port(), 200)
+        assert(enqueue(server, mut queue, mut count, requests, bytes))
+    }
+    report_http(queue, 1, 0, 0, mut count, mut data, requests, bytes)
+    assert_eq(requests.snapshot().target, 1)
+    assert_eq(bytes.snapshot().target, 4)
+    post(tasks, server.port(), 503)
+    assert(!enqueue(server, mut queue, mut count, requests, bytes))
+    let mut completed = finish(mut queue)
+    report_http(queue, 2, 1, completed, mut count, mut data, requests, bytes)
+    assert_eq(requests.snapshot().target, 2)
+    assert_eq(bytes.snapshot().target, 8)
+    post(tasks, server.port(), 200)
+    assert(enqueue(server, mut queue, mut count, requests, bytes))
+    completed += finish(mut queue)
+    completed += finish(mut queue)
+    report_http(queue, 3, 3, completed, mut count, mut data, requests, bytes)
+    assert_eq(completed, 12)
+    assert_eq(count.manager.snapshot().inflight, 0)
+    assert(tasks.join(Deadline.none()))
+}
