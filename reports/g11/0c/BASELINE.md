@@ -15,19 +15,51 @@ The `kova-web` example at revision `3b3bbf6d0905dac4e37bd35dc57260cf318d75dd`
 was copied to a temporary directory in this worktree and built with the preview
 compiler, without modifying the original checkout. A local `/healthz` request
 returned HTTP 200 and the process exited cleanly on SIGTERM. This is a smoke
-check, not a capacity measurement. The HTTP adapter does not yet capture server
-connection or memory debt and deliberately cannot select a configuration in
-its absence.
+check, not a capacity measurement. The separate native `std.http` probe mirrors the concurrent admission pattern
+and records connection and ledger charges; it is not the `kova-web` binary.
 
 The compiler was `/private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova`
 (SHA-256 `74ac048d51442c178b07478f3711157ac2a6deab5bb0f36385a7d79a55e8d247`),
 with `KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std` and compiler
 checkout revision `7e2a76e9eb731e2e2ac7f26b011a980047ff010e`. The native
-`mvcc_compaction.kova` probe compiles and creates a real `MemLedger` and
-`AdmissionMgr`; it does not yet implement file I/O, snapshot pins, background
-compaction, or telemetry tiers.
+`mvcc_compaction.kova` probe compiles and exercises real file append, fsync,
+rewrite and unlink operations, two pinned readers with `MemLedger` charges
+and `AdmissionMgr` permits, and a background compaction task. It is a
+single-cycle correctness probe, not a configurable capacity workload.
 
-Remaining work: implement and verify the real native workload and per-cycle
-debt sampler, instrument the web workload's connection and memory debt, run
-fixed-configuration sweeps across all three telemetry tiers, and generate
-schema-validated reverse-sizing reports with CPU and overhead measurements.
+Remaining work: implement a configurable native workload and per-cycle debt
+sampler, collect complete HTTP reclaim-cycle boundaries, run the native
+three-tier sweep, and produce sustainable-capacity evidence.
+
+## Preliminary native HTTP sweep (not a G0C baseline)
+
+The instrumented `std.http` server at workload commit `de212367e` was built
+with the compiler above. One 2-second run per case used 100 scheduled GETs/s,
+three `(concurrency, memory budget)` configurations `(4, 32768)`, `(8, 65536)`,
+`(16, 131072)`, a 1-second request deadline, and a 100-ms generator-lag limit.
+All nine cases completed 200 on-time operations, with no failed arrivals and a
+valid generator. P99 latencies were 2.90–3.15 ms. This offered rate does not
+establish maximum throughput.
+
+The observed default-versus-off process CPU deltas were **−1.09%, +8.60%,
+and +16.31%**, respectively. These are single samples including server
+startup and shutdown, not a statistically reliable telemetry guardrail. All
+three tiers have base admission, ledger and completion accounting; default
+adds request timing and detailed also emits per-request logs.
+
+The two `/metrics` snapshots per case reported one active connection and
+4,096 charged bytes; those values include the metrics request itself. Snapshot
+pairs do not prove multi-cycle debt stability. The three `http-*.json` reports
+are validated against `report.schema.json` by the bundled validator and have
+null selections because complete reclaim-cycle boundary evidence is missing.
+`http-measurements.json` is raw sample metadata, not a reverse-sizing report.
+The optional `jsonschema` package was unavailable on this host.
+
+Reproduce (the runner rebuilds the HTTP workload):
+
+```sh
+KOVA_STD_DIR=/private/tmp/wt-kova-next/preview-all-ready/std \
+python3 -B benchmarks/vt_scale/capacity/http_sweep.py \
+  --compiler /private/tmp/wt-kova-next/preview-all-ready/build-mac-rel/kova \
+  --output-dir /tmp/g0c-http-sweep --duration 2 --rate 100
+```
