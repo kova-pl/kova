@@ -1,3 +1,4 @@
+// verify_cmd: cc -std=c11 -Wall -Wextra -O2 -pthread -Iruntime/abi/include -Iruntime/native runtime/native/rt_core_pal.c runtime/native/rt_host_daemon_pal.c tests/rt_c99/test_rt_lazy_tls.c -o /tmp/f1a_test_rt_lazy_tls && /tmp/f1a_test_rt_lazy_tls && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #elif defined(__linux__) && !defined(_DEFAULT_SOURCE)
