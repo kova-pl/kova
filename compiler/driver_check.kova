@@ -93,8 +93,32 @@ pub fn driver_find_project_root(start: String) -> String {
     return ""
 }
 
+fn driver_is_ascii_alpha(b: i64) -> bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn driver_split_recursive_target_for_os(input: String, windows: bool) -> (String, bool) {
+    if input == "..." || input == "./..." || (windows && input == ".\\...") {
+        return (".", true)
+    }
+    if ends_with(input, "/...") || (windows && ends_with(input, "\\...")) {
+        let base = str_slice(input, 0, str_len(input) - 4)
+        if base == "" { return ("/", true) }
+        if windows && str_len(base) == 2 && driver_is_ascii_alpha(str_at(base, 0)) && str_at(base, 1) == 58 {
+            return (base + "/", true)
+        }
+        return (base, true)
+    }
+    return (input, false)
+}
+
+fn driver_split_recursive_target(input: String) -> (String, bool) {
+    return driver_split_recursive_target_for_os(input, host_os() == "windows")
+}
+
 pub fn driver_check_is_collection(input: String) -> bool {
-    if input == "..." || ends_with(input, "/...") { return true }
+    let (_, recursive) = driver_split_recursive_target(input)
+    if recursive { return true }
     let absolute = hps_real(input)
     if absolute == "" || (unsafe { keel_file_exists(host_path_join(absolute, ".")) }) == 0 { return false }
     return !driver_project_directory(absolute)
@@ -103,11 +127,7 @@ pub fn driver_check_is_collection(input: String) -> bool {
 fn driver_add_source_input(input: String, files: DomainVec[String]) -> Result[void, String] {
     if input == "" { return Err("empty target path") }
     if standard_input_path(input) { driver_unique_push(files, "<stdin>"); return Ok(void) }
-    let mut base = input; let mut recursive = false
-    if input == "..." || input == "./..." { base = "."; recursive = true }
-    else if ends_with(input, "/...") { base = str_slice(input, 0, str_len(input) - 4); recursive = true
-        if base == "" { base = "." }
-    }
+    let (base, recursive) = driver_split_recursive_target(input)
     let full = hps_real(base)
     if full != "" {
         let parent = host_path_dirname(full)
@@ -575,10 +595,11 @@ fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: Dom
         return
     }
     for input in plan.inputs {
-        if input == "." || input == "..." || input == "./..." {
+        let (base, recursive) = driver_split_recursive_target(input)
+        if input == "." || (recursive && base == ".") {
             driver_unique_push(roots, root)
-        } else if ends_with(input, "/...") {
-            driver_unique_push(roots, str_slice(input, 0, str_len(input) - 4))
+        } else if recursive {
+            driver_unique_push(roots, base)
         } else {
             let absolute = hps_real(input)
             driver_unique_push(roots, if canonical_file(absolute) == "" { absolute } else { host_path_dirname(absolute) })
