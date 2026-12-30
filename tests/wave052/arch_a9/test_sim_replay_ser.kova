@@ -2,7 +2,8 @@
 
 import std.bytes.{from_utf8}
 import std.collections.{Vec}
-import std.fmt.{Buf, fmt_bool, fmt_i64, fmt_u64}
+import std.fmt.{Buf, FmtErr, fmt_bool, fmt_i64, fmt_u64}
+import std.mem.{ArenaMgr, ByteSize}
 import std.os.{host_arch, host_os}
 import std.testing.sim.{CLOCK_ADVANCE, DecisionLog, STEP_TASK}
 import std.testing.sim.replay.{
@@ -13,6 +14,8 @@ import std.testing.sim.replay.{
 }
 import std.testing.sim.scoped.{SimWorld, clock_cap_slot, obs_cap_slot, rng_cap_slot}
 import std.text.{byte_slice, contains}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
 
 const LARGE_TRACE_INPUTS: i64 = 100000
 
@@ -321,6 +324,47 @@ fn append_utf8_bytes(mut out: Vec[u8], text: String) -> void {
     }
 }
 
+fn append_ascii_a(mut out: Buf, count: i64) -> void {
+    let chunk = "aaaaaaaaaaaaaaaa"
+    let mut remaining = count
+    while remaining >= 16 {
+        out.push_str(chunk)
+        remaining -= 16
+    }
+    while remaining > 0 {
+        out.push_str("a")
+        remaining -= 1
+    }
+}
+
+fn long_unescaped_text() -> String {
+    let mut out = Buf.with_capacity(200)
+    append_ascii_a(mut out, 200)
+    return out.into_string()
+}
+
+fn long_json_probe_text() -> String {
+    let mut out = Buf.with_capacity(610)
+    append_ascii_a(mut out, 200)
+    out.push_str("\"")
+    append_ascii_a(mut out, 200)
+    out.push_str("\"")
+    append_ascii_a(mut out, 200)
+    return out.into_string()
+}
+
+fn long_json_control_text() -> String {
+    let mut out = Buf.with_capacity(600)
+    let mut i = 0
+    while i < 25 {
+        append_ascii_a(mut out, 22)
+        out.push_str("\"")
+        i += 1
+    }
+    append_ascii_a(mut out, 4)
+    return out.into_string()
+}
+
 fn build_escape_probe() -> String {
     let mut raw = Vec[u8].new()
     defer raw.drop()
@@ -394,6 +438,106 @@ fn trace_detail_for(index: i64) -> String {
     if slot == 6 { return "trailing\n" }
     if slot == 7 { return nul_control_text() }
     return "detail-ascii"
+}
+
+@test("Buf.push_str_range borrows long byte ranges without temporary allocations")
+fn test_buf_push_str_range_zero_alloc() -> void {
+    let source = long_unescaped_text()
+    assert_eq(source.len(), 200)
+    let expected = byte_slice(source, 7, 193)
+    let mut out = Buf.with_capacity(256)
+    let arena = ArenaMgr.new(ByteSize.b(64 * 1024))
+    defer arena.destroy()
+
+    assert(match out.write_str_range(source, -1, 2) {
+        Err(FmtErr.InvalidSpec) => true,
+        _ => false,
+    })
+    assert(match out.write_str_range(source, 10, 9) {
+        Err(FmtErr.InvalidSpec) => true,
+        _ => false,
+    })
+    assert(match out.write_str_range(source, 0, 201) {
+        Err(FmtErr.InvalidSpec) => true,
+        _ => false,
+    })
+    assert_eq(out.len(), 0)
+
+    with (mem: arena) {
+        let before = unsafe { keel_rt_audit_alloc_total() }
+        let before_arena = arena.used()
+        out.push_str_range(source, 7, 193)
+        assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
+        assert_eq(arena.used(), before_arena)
+    }
+    assert_eq(out.len(), 186)
+    assert_eq(out.into_string(), expected)
+}
+
+@test("replay JSON long unescaped segments allocate no temporary strings")
+fn test_replay_json_long_unescaped_zero_temp_alloc() -> void {
+    let probe = long_json_probe_text()
+    let control = long_json_control_text()
+    assert_eq(probe.len(), 602)
+    assert_eq(control.len(), 579)
+
+    let sim = SimWorld.seeded(0x200B)
+    defer sim.destroy()
+    let clock = clock_cap_slot()
+    let rng = rng_cap_slot()
+    let obs = obs_cap_slot()
+    let mut probe_ref = RefEnvelope.new(0x200B)
+    defer probe_ref.destroy()
+    let mut control_ref = RefEnvelope.new(0x200B)
+    defer control_ref.destroy()
+    let arena = ArenaMgr.new(ByteSize.b(1024 * 1024))
+    defer arena.destroy()
+
+    with (clock: sim.clock, rng: sim.rng, obs: sim.ledger) {
+        with (mem: arena) {
+            let mut probe_env = ReplayEnvelope.new(0x200B)
+            defer probe_env.destroy()
+            let mut control_env = ReplayEnvelope.new(0x200B)
+            defer control_env.destroy()
+
+            let _ = probe_env.record_input(probe, 7, -11, "detail")
+            probe_ref.input_sequence.push(RefInputEntry {
+                seq: 0,
+                kind: probe,
+                subject: 7,
+                value: -11,
+                detail: "detail",
+            })
+            let _ = control_env.record_input(control, 7, -11, "detail")
+            control_ref.input_sequence.push(RefInputEntry {
+                seq: 0,
+                kind: control,
+                subject: 7,
+                value: -11,
+                detail: "detail",
+            })
+
+            let warm_probe = probe_env.to_json()
+            let warm_control = control_env.to_json()
+            assert_eq(warm_probe.len(), warm_control.len())
+
+            let probe_before = arena.used()
+            let probe_json = probe_env.to_json()
+            let probe_bytes = arena.used() - probe_before
+
+            let control_before = arena.used()
+            let control_json = control_env.to_json()
+            let control_bytes = arena.used() - control_before
+
+            assert_eq(probe_json, probe_ref.to_json())
+            assert_eq(control_json, control_ref.to_json())
+            assert_eq(probe_json.len(), control_json.len())
+            assert_msg(
+                probe_bytes == control_bytes,
+                "long unescaped replay segments must not allocate temporary strings",
+            )
+        }
+    }
 }
 
 @test("replay JSON quoting is byte-identical across all escape edge cases")
