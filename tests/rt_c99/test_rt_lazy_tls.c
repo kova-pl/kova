@@ -656,7 +656,7 @@ static void competing_destructor(void* raw) {
     ctx->passes += 1;
     if (ctx->passes >= 2) {
         void* storage = kova_core_track_storage();
-        CHECK(storage != NULL);
+        CHECK(storage == NULL);
         CHECK(kova_core_track_storage() == storage);
         CHECK(kova_core_track_live_storage_count() == 0);
         CHECK(kd_add(0) == -1);
@@ -693,12 +693,55 @@ static void test_competing_pthread_destructor(void) {
     CHECK(kd_interests_live_storage_count() == 0);
     CHECK(pthread_key_delete(ctx.competing_key) == 0);
 }
+#else
+typedef struct {
+    DWORD fls_key;
+    uintptr_t storage_address;
+    void* exit_storage;
+    size_t exit_live_count;
+    unsigned calls;
+} windows_competing_destructor_ctx_t;
+
+static void CALLBACK windows_competing_destructor(PVOID raw) {
+    windows_competing_destructor_ctx_t* ctx = raw;
+    ctx->calls += 1;
+    ctx->exit_storage = kova_core_track_storage();
+    ctx->exit_live_count = kova_core_track_live_storage_count();
+}
+
+static DWORD WINAPI windows_competing_destructor_worker(LPVOID raw) {
+    windows_competing_destructor_ctx_t* ctx = raw;
+    void* storage = kova_core_track_storage();
+    CHECK(storage != NULL);
+    CHECK(kova_core_track_storage() == storage);
+    CHECK(kova_core_track_live_storage_count() == 1);
+    ctx->storage_address = (uintptr_t)storage;
+    CHECK(FlsSetValue(ctx->fls_key, ctx) != 0);
+    return 0;
+}
+
+static void test_competing_windows_destructor(void) {
+    windows_competing_destructor_ctx_t ctx = {0};
+    ctx.fls_key = FlsAlloc(windows_competing_destructor);
+    CHECK(ctx.fls_key != FLS_OUT_OF_INDEXES);
+    HANDLE thread = CreateThread(NULL, 0, windows_competing_destructor_worker, &ctx, 0, NULL);
+    CHECK(thread != NULL);
+    CHECK(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    CHECK(CloseHandle(thread) != 0);
+    CHECK(ctx.calls == 1);
+    CHECK((ctx.exit_storage == NULL && ctx.exit_live_count == 0) ||
+          ((uintptr_t)ctx.exit_storage == ctx.storage_address && ctx.exit_live_count == 1));
+    CHECK(kova_core_track_live_storage_count() == 0);
+    CHECK(FlsFree(ctx.fls_key) != 0);
+}
 #endif
 
 int main(void) {
     test_object_tls_sections();
     test_explicit_teardown();
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    test_competing_windows_destructor();
+#else
     test_competing_pthread_destructor();
 #endif
     test_thread_churn();

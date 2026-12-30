@@ -79,6 +79,10 @@ pub fn kova_track_storage() -> i64 { return unsafe { kova_core_track_storage() }
 pub fn kova_track_acquire_shared_domain(domain: i64) -> i64 {
     unsafe { kova_core_track_domains_lock() }
     let storage = unsafe { kova_core_track_storage_for_domain(domain) }
+    if storage == 0 {
+        unsafe { kova_core_track_domains_unlock() }
+        return 0
+    }
     kova_track_lock(storage)
     unsafe { kova_core_track_domains_unlock() }
     return storage
@@ -87,6 +91,7 @@ pub fn kova_track_acquire_domain(domain: i64) -> i64 {
     let frame = unsafe { keel_current_frame() }
     if frame == 0 || kova_track_read[i64](frame + KOVA_FRAME_DOMAIN) != domain {
         let storage = kova_track_storage()
+        if storage == 0 { return 0 }
         kova_track_lock(storage)
         return storage
     }
@@ -99,6 +104,7 @@ fn kova_track_acquire_active() -> i64 {
         if domain != 0 { return kova_track_acquire_shared_domain(domain) }
     }
     let storage = kova_track_storage()
+    if storage == 0 { return 0 }
     kova_track_lock(storage)
     return storage
 }
@@ -148,6 +154,7 @@ pub fn kova_track_enable(category: i64) -> bool {
     }
     if mask == 0 { return false }
     let storage = kova_track_acquire_active()
+    if storage == 0 { return false }
     if kova_track_read[u64](storage + KOVA_TRACK_START_TIME) == 0 {
         kova_track_write[u64](storage + KOVA_TRACK_START_TIME, unsafe { keel_monotonic_now_ns() })
     }
@@ -174,6 +181,7 @@ pub fn kova_track_start_domain(domain: i64) {
     }
     if mask == 0 { return }
     let storage = kova_track_acquire_shared_domain(domain)
+    if storage == 0 { return }
     if kova_track_read[u64](storage + KOVA_TRACK_START_TIME) == 0 {
         kova_track_write[u64](storage + KOVA_TRACK_START_TIME, unsafe { keel_monotonic_now_ns() })
     }
@@ -194,6 +202,7 @@ pub fn kova_track_start() {
 @io
 pub fn kova_track_disable() {
     let storage = kova_track_acquire_active()
+    if storage == 0 { return }
     kova_track_publish(storage, 0)
     kova_track_unlock(storage)
 }
@@ -201,6 +210,7 @@ pub fn kova_track_disable() {
 @export("keel_alloc_track_reset")
 pub fn kova_track_reset() {
     let storage = kova_track_acquire_active()
+    if storage == 0 { return }
     let _cleared = unsafe { memset(storage + KOVA_TRACK_TABLE, 0, (KOVA_TRACK_CAP * KOVA_TRACK_SLOT_BYTES) as usize) }
     kova_track_write[i64](storage + KOVA_TRACK_COUNT, 0)
     kova_track_write[u64](storage + KOVA_TRACK_DROPPED, 0)
@@ -213,6 +223,7 @@ pub fn kova_track_reset() {
 
 pub fn kova_track_reset_domain(domain: i64) {
     let storage = kova_track_acquire_shared_domain(domain)
+    if storage == 0 { return }
     let _cleared = unsafe { memset(storage + KOVA_TRACK_TABLE, 0, (KOVA_TRACK_CAP * KOVA_TRACK_SLOT_BYTES) as usize) }
     kova_track_write[i64](storage + KOVA_TRACK_COUNT, 0)
     kova_track_write[u64](storage + KOVA_TRACK_DROPPED, 0)
@@ -296,6 +307,7 @@ fn kova_track_new(id: u64, generation: u32, category: u32, bytes: usize, owner: 
 @export("keel_alloc_track_record")
 fn kova_track_record(id: u64, generation: u32, category: u32, bytes: usize, owner: u64) {
     let storage = kova_track_storage()
+    if storage == 0 { return }
     if (kova_track_flags(storage) & category & KOVA_TRACK_ALL) == 0 || !kova_track_valid_category(category) { return }
     kova_track_lock(storage)
     if (kova_track_flags(storage) & category) != 0 {
@@ -325,8 +337,9 @@ fn kova_track_domain_record(id: u64, category: u32, bytes: usize) {
     let domain = kova_track_read[i64](frame + KOVA_FRAME_DOMAIN)
     if domain == 0 { return }
     let fallback = kova_track_storage()
-    let fallback_mask = kova_track_flags(fallback) & KOVA_TRACK_ALL
+    let fallback_mask = if fallback == 0 { 0 } else { kova_track_flags(fallback) & KOVA_TRACK_ALL }
     let domain_storage = kova_track_acquire_shared_domain(domain)
+    if domain_storage == 0 { return }
     if (kova_track_flags(domain_storage) & category & KOVA_TRACK_ALL) == 0 && (fallback_mask & category) != 0 {
         if kova_track_read[u64](domain_storage + KOVA_TRACK_START_TIME) == 0 {
             kova_track_write[u64](domain_storage + KOVA_TRACK_START_TIME, unsafe { keel_monotonic_now_ns() })
@@ -340,6 +353,7 @@ fn kova_track_domain_record(id: u64, category: u32, bytes: usize) {
 }
 
 fn kova_track_release_key(storage: i64, id: u64, generation: u32, key: u32) {
+    if storage == 0 { return }
     if !kova_track_has_live(storage) { return }
     kova_track_lock(storage)
     let index = kova_track_find(storage, id, generation, key)
@@ -367,6 +381,7 @@ pub fn kova_track_domain_release(id: u64, category: u32) {
 }
 
 fn kova_track_transfer_key(storage: i64, id: u64, generation: u32, key: u32, owner: u64) {
+    if storage == 0 { return }
     if !kova_track_has_live(storage) { return }
     kova_track_lock(storage)
     let index = kova_track_find(storage, id, generation, key)
@@ -396,6 +411,13 @@ fn kova_track_domain_transfer(id: u64, category: u32) {
 @export("keel_alloc_track_snapshot")
 fn kova_track_snapshot(out: i64, entries: i64, capacity: usize) -> usize {
     let storage = kova_track_acquire_active()
+    if storage == 0 {
+        if out != 0 {
+            let summary = KovaAllocationSummary { mask: 0, live: 0, transferred: 0, dropped: 0 }
+            kova_track_write[KovaAllocationSummary](out, summary)
+        }
+        return 0
+    }
     let mut summary = KovaAllocationSummary {
         mask: kova_track_flags(storage) & KOVA_TRACK_ALL,
         live: builtin.lossy_to[usize](kova_track_read[i64](storage + KOVA_TRACK_COUNT)),

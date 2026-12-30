@@ -153,26 +153,13 @@ typedef struct {
     kova_track_slot_t slots[KEEL_ALLOC_TRACK_CAP];
 } kova_track_storage_t;
 
-typedef struct {
-    _Atomic uint32_t mask;
-    _Atomic uint32_t gate;
-    size_t count;
-    uint64_t dropped;
-    uint64_t start;
-    uint32_t generation;
-    uint32_t missing;
-} kova_track_header_t;
-
 _Static_assert(offsetof(kova_track_storage_t, slots) == 40 && sizeof(kova_track_slot_t) == 88 &&
                offsetof(keel_alloc_track_entry_t, create_site_pcs) == 40,
                "allocation tracker ABI used by runtime/core/allocation.kova");
-_Static_assert(sizeof(kova_track_header_t) == offsetof(kova_track_storage_t, slots),
-               "allocation tracker fallback header ABI");
 _Static_assert(sizeof(keel_test_domain_t) == 3168 && offsetof(keel_test_domain_t, domain) == 2632 &&
                offsetof(keel_test_domain_t, live_allocations) == 3136 &&
                offsetof(keel_context_frame_t, domain) == 8,
                "test domain ABI used by runtime/core/test_domain.kova");
-static kova_track_header_t kova_track_drained_header;
 static _Atomic size_t kova_track_live_storages;
 
 /* Non-domain capture remains carrier-local. Domain capture uses a shared slot
@@ -195,10 +182,6 @@ static bool kova_track_tls_is_tombstone(const void* value) {
 static void kova_track_tls_destroy(void* value);
 static void kova_track_tls_init(void);
 #endif
-
-static kova_track_storage_t* kova_track_drained_storage(void) {
-    return (kova_track_storage_t*)&kova_track_drained_header;
-}
 
 static void kova_track_free_storage(kova_track_storage_t* storage) {
     free(storage);
@@ -285,13 +268,13 @@ PIMAGE_TLS_CALLBACK const kova_track_tls_callback __attribute__((section(".CRT$X
 static kova_track_storage_t* kova_track_local(void) {
 #ifndef __APPLE__
     kova_track_storage_t* cached = kova_track_state_ptr;
-    if (cached == KOVA_TRACK_DRAINED) return kova_track_drained_storage();
+    if (cached == KOVA_TRACK_DRAINED) return NULL;
     if (cached != NULL) return cached;
 #endif
 #ifndef _WIN32
     if (pthread_once(&kova_track_tls_once, kova_track_tls_init) != 0) abort();
     void* keyed = pthread_getspecific(kova_track_tls_key);
-    if (kova_track_tls_is_tombstone(keyed)) return kova_track_drained_storage();
+    if (kova_track_tls_is_tombstone(keyed)) return NULL;
     if (keyed != NULL) return (kova_track_storage_t*)keyed;
 #endif
     kova_track_storage_t* storage = calloc(1, sizeof(*storage));
