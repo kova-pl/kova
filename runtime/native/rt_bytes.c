@@ -4,6 +4,7 @@
 #define KEEL_RT_WASM_INTERNAL
 #include "kova/runtime/rt_wasm.h"
 #include "kova/runtime/rt_audit_internal.h"
+#include "rt_memops_simd.h"
 
 #if !defined(__wasm__)
 #include "kova/runtime/rt_internal.h"
@@ -103,7 +104,7 @@ static bool bytes_reserve(bytes_t* buffer, size_t extra) {
     if (!data) return false;
     if (buffer->arena_backed) {
         memset(data, 0, capacity);
-        if (old_capacity) memcpy(data, buffer->ptr, old_capacity);
+        if (old_capacity) keel_rt_memcpy_fast(data, buffer->ptr, old_capacity);
     } else {
         memset(data + old_capacity, 0, capacity - old_capacity);
     }
@@ -121,7 +122,7 @@ static int64_t bytes_copy(const char* data, size_t length, void* arena) {
     if (length > byte_limit()) return 0;
     int64_t handle = bytes_create((int64_t)length, arena);
     if (handle && length) {
-        memcpy(bytes(handle)->ptr, data, length);
+        keel_rt_memcpy_fast(bytes(handle)->ptr, data, length);
         bytes(handle)->len = length;
     }
     return handle;
@@ -162,7 +163,7 @@ KEEL_WASM_ABI int32_t keel_bytes_append(int64_t handle, int64_t source) {
     if (!bytes_reserve(buffer, input->len)) return 0;
     /* This also handles self-append. The source pointer is read after reserve
      * and the initialized source and destination ranges are adjacent. */
-    memcpy(buffer->ptr + buffer->len, input->ptr, input->len);
+    keel_rt_memcpy_fast(buffer->ptr + buffer->len, input->ptr, input->len);
     buffer->len += input->len;
     return 1;
 }
@@ -178,9 +179,9 @@ KEEL_WASM_ABI int32_t keel_bytes_append_str(int64_t handle, const char* text) {
     const size_t offset = aliased ? (size_t)(source - base) : 0;
     if (!bytes_reserve(buffer, length)) return 0;
     if (aliased) {
-        memmove(buffer->ptr + buffer->len, buffer->ptr + offset, length);
+        keel_rt_memmove_fast(buffer->ptr + buffer->len, buffer->ptr + offset, length);
     } else {
-        memcpy(buffer->ptr + buffer->len, text, length);
+        keel_rt_memcpy_fast(buffer->ptr + buffer->len, text, length);
     }
     buffer->len += length;
     return 1;
@@ -218,7 +219,7 @@ KEEL_WASM_ABI int32_t keel_bytes_eq(int64_t left, int64_t right) {
     const bytes_t* a = bytes(left);
     const bytes_t* b = bytes(right);
     if (!a || !b) return 0;
-    return a->len == b->len && (!a->len || memcmp(a->ptr, b->ptr, a->len) == 0);
+    return a->len == b->len && (!a->len || keel_rt_memcmp_fast(a->ptr, b->ptr, a->len) == 0);
 }
 
 KEEL_WASM_ABI int32_t keel_bytes_starts_with(int64_t handle, int64_t prefix) {
@@ -226,7 +227,7 @@ KEEL_WASM_ABI int32_t keel_bytes_starts_with(int64_t handle, int64_t prefix) {
     const bytes_t* part = bytes(prefix);
     if (!buffer || !part) return 0;
     return part->len == 0 || (part->len <= buffer->len &&
-           memcmp(buffer->ptr, part->ptr, part->len) == 0);
+           keel_rt_memcmp_fast(buffer->ptr, part->ptr, part->len) == 0);
 }
 
 KEEL_WASM_ABI int32_t keel_bytes_ends_with(int64_t handle, int64_t suffix) {
@@ -234,7 +235,7 @@ KEEL_WASM_ABI int32_t keel_bytes_ends_with(int64_t handle, int64_t suffix) {
     const bytes_t* part = bytes(suffix);
     if (!buffer || !part) return 0;
     return part->len == 0 || (part->len <= buffer->len &&
-           memcmp(buffer->ptr + (buffer->len - part->len), part->ptr, part->len) == 0);
+           keel_rt_memcmp_fast(buffer->ptr + (buffer->len - part->len), part->ptr, part->len) == 0);
 }
 
 KEEL_WASM_ABI int64_t keel_bytes_index_of_byte(int64_t handle, int64_t byte, int64_t start) {
@@ -286,7 +287,7 @@ KEEL_WASM_ABI const char* keel_bytes_to_str(int64_t handle) {
     if (!scoped_arena() && !keel_rt_audit_allow_alloc()) return NULL;
     char* text = keel_rt_alloc_cstr(buffer->len);
     if (!text) return NULL;
-    memcpy(text, buffer->ptr, buffer->len);
+    keel_rt_memcpy_fast(text, buffer->ptr, buffer->len);
     text[buffer->len] = '\0';
     return text;
 }
