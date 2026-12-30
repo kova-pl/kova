@@ -106,7 +106,14 @@ static void handoff(void) {
           (previous && m.view.cpu_ns > previous && m.view.cascade_drop_ns));
 }
 
+extern bool kova_execution_ready_snapshot(uintptr_t task, KovaExecutionFactsViewV1* out);
+extern bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps);
+
 int main(void) {
+    KovaExecutionFactsViewV1 empty = {0};
+    kova_execution_phase(0, KOVA_RUNNING);
+    CHECK(!kova_execution_ready_snapshot(0, &empty));
+    CHECK(!kova_execution_due(1, 10, 15));
     handoff();
     cascade();
     for (int cancel = 0; cancel < 2; ++cancel) {

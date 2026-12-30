@@ -11,6 +11,8 @@ _Static_assert(sizeof(KovaExecutionFactsViewV1) == 64, "bounded facts ABI");
 /* bytes is an offset marker, not part of the allocation prefix. */
 _Static_assert(offsetof(keel_sl_task_layout_t, bytes) == 256, "StacklessTask ABI");
 
+_Static_assert(_Alignof(keel_sl_task_layout_t) == 8, "StacklessTask alignment");
+
 void kova_meter_init(KovaExecutionMeter* m, uint64_t id, uint64_t quantum, uint64_t limit) {
     *m = (KovaExecutionMeter){
         .view = {.task_id = id, .fuel = quantum}, .quantum = quantum, .epoch_limit = limit
@@ -68,6 +70,7 @@ typedef struct {
 static Slot slots[SLOTS];
 
 static Slot* lookup(uintptr_t task, bool insert) {
+    if (!task) return NULL;
     size_t home = ((task >> 6) * UINT64_C(11400714819323198485)) >> 52;
     for (unsigned i = 0; i < PROBES; ++i) {
         Slot* slot = &slots[(home + i) % SLOTS];
