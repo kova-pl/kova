@@ -1009,6 +1009,104 @@ for line in sys.stdin:
             self.assertTrue(done.is_set())
             self.assertEqual(pool.live_process_count(), 0)
 
+    def test_r5_unreaped_fallback_stays_tracked_and_blocks_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock_stay = _make_mock_solver(
+                t,
+                "mock_r5_unreaped_fb.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s == "(check-sat)":
+        sys.stdout.write("unknown\\n")
+        sys.stdout.flush()
+        time.sleep(20)
+        break
+""",
+            )
+            import tools.fv_verify.bmc_solver as bmc_mod
+            orig_kill_tree = bmc_mod._kill_process_tree
+            pool = SolverPool(str(mock_stay), jobs=1, policy="r5-unreaped-fb")
+            pool.persistent_supported = False
+            fail_kill = True
+
+            def flaky_kill_tree(proc, deadline=None):
+                if fail_kill:
+                    return False
+                return orig_kill_tree(proc, deadline=deadline)
+
+            bmc_mod._kill_process_tree = flaky_kill_tree
+            try:
+                with self.assertRaisesRegex(Failure, "unknown"):
+                    pool.run_session(lambda s: s.sat(), 5000)
+                # Process was NOT confirmed reaped: stays tracked & reserved!
+                self.assertEqual(len(pool._retiring_fallback_procs), 1)
+                self.assertEqual(pool.live_process_count(), 1)
+                with self.assertRaises(TimeoutError):
+                    pool.shutdown(wait_timeout=0)
+                self.assertEqual(len(pool._retiring_fallback_procs), 1)
+                self.assertEqual(pool.live_process_count(), 1)
+                # Once reap succeeds, shutdown drains cleanly to zero.
+                fail_kill = False
+                self.assertTrue(pool.shutdown(wait_timeout=5.0))
+                self.assertEqual(len(pool._retiring_fallback_procs), 0)
+                self.assertEqual(pool.live_process_count(), 0)
+            finally:
+                bmc_mod._kill_process_tree = orig_kill_tree
+
+    def test_r5_release_retains_worker_when_kill_returns_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_r5_retire_false.py",
+                """
+for line in sys.stdin:
+    s = line.strip()
+    if s == "(get-info :version)":
+        sys.stdout.write('(:version "5.5.0")\\n')
+        sys.stdout.flush()
+    elif s.startswith('(echo "END-'):
+        sys.stdout.write("unsat\\n" + s[7:-2] + "\\n")
+        sys.stdout.flush()
+    elif s.startswith('(echo "'):
+        sys.stdout.write(s[7:-2] + "\\n")
+        sys.stdout.flush()
+""",
+            )
+            from tools.fv_verify.bmc_solver import _PoolWorker
+            orig_kill = _PoolWorker.kill
+            pool = SolverPool(str(mock), jobs=1, policy="r5-retire-false", recycle_obligations=1)
+            fail_kill = True
+
+            def flaky_kill(self_w, deadline=None):
+                if fail_kill:
+                    return False
+                return orig_kill(self_w, deadline=deadline)
+
+            _PoolWorker.kill = flaky_kill
+            try:
+                r = pool.solve_smt2(self._simple_smt(), timeout_ms=5000)
+                self.assertEqual((r["status"], r["verdict"]), ("proved", "unsat"), r)
+                # _release() MUST keep unreaped worker in _retiring_workers!
+                self.assertEqual(len(pool._retiring_workers), 1)
+                self.assertEqual(pool.live_process_count(), 1)
+                with self.assertRaises(TimeoutError):
+                    pool.shutdown(wait_timeout=0)
+                self.assertEqual(len(pool._retiring_workers), 1)
+                self.assertEqual(pool.live_process_count(), 1)
+                # Once reap succeeds, shutdown drains cleanly to zero.
+                fail_kill = False
+                self.assertTrue(pool.shutdown(wait_timeout=5.0))
+                self.assertEqual(len(pool._retiring_workers), 0)
+                self.assertEqual(pool.live_process_count(), 0)
+            finally:
+                _PoolWorker.kill = orig_kill
+
     def test_r4_oneshot_whitespace_stderr_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

@@ -1119,20 +1119,22 @@ def _run_oneshot_smt2(solver, smt2, *, deadline, need_model, expected_verdicts,
                 break
             time.sleep(0.01)
     finally:
-        if process.poll() is None:
-            _kill_process_tree(process)
+        reaped = process.poll() is not None
+        if not reaped:
+            reaped = bool(_kill_process_tree(process))
         join_budget = min(2.0, max(0.05, deadline - time.monotonic()))
         t_in.join(timeout=join_budget)
         t_out.join(timeout=join_budget)
         t_err.join(timeout=join_budget)
-        for pipe in (process.stdin, process.stdout, process.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-        if unregister_proc is not None:
-            unregister_proc(process)
+        if reaped:
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            if unregister_proc is not None:
+                unregister_proc(process)
 
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if was_cancelled:
@@ -1286,18 +1288,20 @@ def _run_oneshot_session(solver, operation, deadline, cancelled, *,
     finally:
         # Always confirm process termination & reap before unregistering and
         # releasing the capacity slot — including on Failure("unknown") / malformed replies.
-        if process.poll() is None:
-            _kill_process_tree(process)
+        reaped = process.poll() is not None
+        if not reaped:
+            reaped = bool(_kill_process_tree(process))
         t_run.join(timeout=2.0)
         t_err.join(timeout=2.0)
-        for pipe in (process.stdin, process.stdout, process.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-        if unregister_proc is not None:
-            unregister_proc(process)
+        if reaped:
+            for pipe in (process.stdin, process.stdout, process.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            if unregister_proc is not None:
+                unregister_proc(process)
 
 
 class SolverPool:
@@ -1339,6 +1343,7 @@ class SolverPool:
         self._active_workers = set()
         self._retiring_workers = set()
         self._active_fallback_procs = set()
+        self._retiring_fallback_procs = set()
         self._active_slots = 0
         self._pending = 0
         self._next_worker_id = 1
@@ -1358,12 +1363,17 @@ class SolverPool:
     def _live_workers(self):
         """Count of non-idle leased/retiring worker slots."""
         with self._lock:
-            return self._active_slots + len(self._retiring_workers)
+            return self._active_slots + len(self._retiring_workers) + len(self._retiring_fallback_procs)
 
     def live_process_count(self):
         """Count of all accounted solver slots (active + idle + retiring)."""
         with self._lock:
-            return self._active_slots + len(self._idle) + len(self._retiring_workers)
+            return (
+                self._active_slots
+                + len(self._idle)
+                + len(self._retiring_workers)
+                + len(self._retiring_fallback_procs)
+            )
 
     def __enter__(self):
         return self
@@ -1382,7 +1392,12 @@ class SolverPool:
         return lambda: self._shutdown_event.is_set() or bool(cancelled())
 
     def _reserved_locked(self):
-        return self._active_slots + len(self._idle) + len(self._retiring_workers)
+        return (
+            self._active_slots
+            + len(self._idle)
+            + len(self._retiring_workers)
+            + len(self._retiring_fallback_procs)
+        )
 
     def _try_grant_locked(self, take_idle):
         if take_idle and self._idle:
@@ -1427,12 +1442,14 @@ class SolverPool:
                         continue
                 # Kill & reap evicted idle worker outside lock while keeping it
                 # tracked in _retiring_workers so its slot is not reused early.
+                reaped = False
                 try:
-                    evict.kill()
+                    reaped = bool(evict.kill())
                 finally:
-                    with self._cond:
-                        self._retiring_workers.discard(evict)
-                        self._cond.notify_all()
+                    if reaped:
+                        with self._cond:
+                            self._retiring_workers.discard(evict)
+                            self._cond.notify_all()
         finally:
             if pending_added:
                 with self._cond:
@@ -1469,12 +1486,14 @@ class SolverPool:
                     self._active_slots -= 1
             self._cond.notify_all()
         if to_kill is not None:
+            reaped = False
             try:
-                to_kill.kill()
+                reaped = bool(to_kill.kill())
             finally:
-                with self._cond:
-                    self._retiring_workers.discard(to_kill)
-                    self._cond.notify_all()
+                if reaped:
+                    with self._cond:
+                        self._retiring_workers.discard(to_kill)
+                        self._cond.notify_all()
 
     def _acquire_worker(self, deadline, cancelled=None):
         """Acquire one active slot and return a healthy, live, non-recycled worker.
@@ -1499,12 +1518,14 @@ class SolverPool:
                     elif worker.completed >= self.recycle_obligations:
                         self.recycled_total += 1
                     self._cond.notify_all()
+                reaped = False
                 try:
-                    worker.kill()
+                    reaped = bool(worker.kill())
                 finally:
-                    with self._cond:
-                        self._retiring_workers.discard(worker)
-                        self._cond.notify_all()
+                    if reaped:
+                        with self._cond:
+                            self._retiring_workers.discard(worker)
+                            self._cond.notify_all()
                 continue
             slot_held = True
             try:
@@ -1541,12 +1562,14 @@ class SolverPool:
                                 self.resolved_solver, self.solver_version, self.policy
                             )
                 if kill_now:
+                    reaped = False
                     try:
-                        new_worker.kill()
+                        reaped = bool(new_worker.kill())
                     finally:
-                        with self._cond:
-                            self._retiring_workers.discard(new_worker)
-                            self._cond.notify_all()
+                        if reaped:
+                            with self._cond:
+                                self._retiring_workers.discard(new_worker)
+                                self._cond.notify_all()
                     raise Failure("pool_closed")
                 return new_worker
             except BaseException:
@@ -1556,6 +1579,37 @@ class SolverPool:
                             self._active_slots -= 1
                         self._cond.notify_all()
                 raise
+
+    def _retire_unreaped_fallbacks(self, procs):
+        if not procs:
+            self._release(None, False)
+            return
+        with self._cond:
+            for proc in procs:
+                self._active_fallback_procs.discard(proc)
+                self._retiring_fallback_procs.add(proc)
+            if self._active_slots > 0:
+                self._active_slots -= 1
+            self._cond.notify_all()
+
+    def _run_with_fallback_tracking(self, fn):
+        tracked = []
+
+        def _reg(proc):
+            if not self._register_fallback_proc(proc):
+                return False
+            tracked.append(proc)
+            return True
+
+        def _unreg(proc):
+            self._unregister_fallback_proc(proc)
+            if proc in tracked:
+                tracked.remove(proc)
+
+        try:
+            return fn(_reg, _unreg)
+        finally:
+            self._retire_unreaped_fallbacks(tracked)
 
     def _register_fallback_proc(self, proc):
         with self._lock:
@@ -1626,13 +1680,15 @@ class SolverPool:
                 acquired = True
                 with self._lock:
                     self.fallback_total += 1
-                return _run_oneshot_smt2(
-                    self.resolved_solver, smt2, deadline=deadline,
-                    need_model=need_model, expected_verdicts=expected_verdicts,
-                    max_output_bytes=self.max_output_bytes, cancelled=eff_cancel,
-                    fallback_reason=reason_detail,
-                    register_proc=self._register_fallback_proc,
-                    unregister_proc=self._unregister_fallback_proc,
+                return self._run_with_fallback_tracking(
+                    lambda reg, unreg: _run_oneshot_smt2(
+                        self.resolved_solver, smt2, deadline=deadline,
+                        need_model=need_model, expected_verdicts=expected_verdicts,
+                        max_output_bytes=self.max_output_bytes, cancelled=eff_cancel,
+                        fallback_reason=reason_detail,
+                        register_proc=reg,
+                        unregister_proc=unreg,
+                    )
                 )
             except Failure as exc:
                 r = str(exc)
@@ -1643,31 +1699,25 @@ class SolverPool:
                     mode="oneshot_fallback", fallback_reason=reason_detail,
                     worker_id=None, solver_version=self.solver_version, error_msg=r,
                 )
-            finally:
-                if acquired:
-                    self._release(None, False)
 
         acquired = False
         worker = None
         reusable = False
         if not self.persistent_supported:
-            try:
-                self._acquire(deadline, eff_cancel, take_idle=False)
-                acquired = True
-                with self._lock:
-                    self.fallback_total += 1
-                return _run_oneshot_session(
+            self._acquire(deadline, eff_cancel, take_idle=False)
+            with self._lock:
+                self.fallback_total += 1
+            return self._run_with_fallback_tracking(
+                lambda reg, unreg: _run_oneshot_session(
                     self.resolved_solver,
                     operation,
                     deadline,
                     eff_cancel,
                     max_output_bytes=self.max_output_bytes,
-                    register_proc=self._register_fallback_proc,
-                    unregister_proc=self._unregister_fallback_proc,
+                    register_proc=reg,
+                    unregister_proc=unreg,
                 )
-            finally:
-                if acquired:
-                    self._release(None, False)
+            )
         try:
             worker = self._acquire_worker(deadline, eff_cancel)
             acquired = True
@@ -1773,23 +1823,20 @@ class SolverPool:
         worker = None
         reusable = False
         if not self.persistent_supported:
-            try:
-                self._acquire(deadline, eff_cancel, take_idle=False)
-                acquired = True
-                with self._lock:
-                    self.fallback_total += 1
-                return _run_oneshot_session(
+            self._acquire(deadline, eff_cancel, take_idle=False)
+            with self._lock:
+                self.fallback_total += 1
+            return self._run_with_fallback_tracking(
+                lambda reg, unreg: _run_oneshot_session(
                     self.resolved_solver,
                     operation,
                     deadline,
                     eff_cancel,
                     max_output_bytes=self.max_output_bytes,
-                    register_proc=self._register_fallback_proc,
-                    unregister_proc=self._unregister_fallback_proc,
+                    register_proc=reg,
+                    unregister_proc=unreg,
                 )
-            finally:
-                if acquired:
-                    self._release(None, False)
+            )
         try:
             worker = self._acquire_worker(deadline, eff_cancel)
             acquired = True
@@ -1852,6 +1899,7 @@ class SolverPool:
                 if isinstance(w, _PoolWorker) and w not in idle_workers
             ]
             active_fallbacks = list(self._active_fallback_procs)
+            retiring_fallbacks = list(self._retiring_fallback_procs)
             self._cond.notify_all()
         for worker in idle_workers:
             reaped = False
@@ -1875,12 +1923,24 @@ class SolverPool:
             worker.kill(deadline=end)
         for proc in active_fallbacks:
             _kill_process_tree(proc, deadline=end)
+        for proc in retiring_fallbacks:
+            if _kill_process_tree(proc, deadline=end):
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                with self._cond:
+                    self._retiring_fallback_procs.discard(proc)
+                    self._cond.notify_all()
         with self._cond:
             while (
                 self._active_slots > 0
                 or self._idle
                 or self._retiring_workers
                 or self._active_fallback_procs
+                or self._retiring_fallback_procs
             ):
                 if end is not None:
                     remaining = end - time.monotonic()
@@ -1889,7 +1949,8 @@ class SolverPool:
                             "SolverPool.shutdown timed out before all workers drained: "
                             f"active={self._active_slots}, idle={len(self._idle)}, "
                             f"retiring={len(self._retiring_workers)}, "
-                            f"fallback={len(self._active_fallback_procs)}"
+                            f"fallback={len(self._active_fallback_procs)}, "
+                            f"retiring_fallback={len(self._retiring_fallback_procs)}"
                         )
                     self._cond.wait(timeout=min(remaining, 0.05))
                 else:
