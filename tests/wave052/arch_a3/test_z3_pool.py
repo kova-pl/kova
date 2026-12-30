@@ -1009,6 +1009,55 @@ for line in sys.stdin:
             self.assertTrue(done.is_set())
             self.assertEqual(pool.live_process_count(), 0)
 
+    def test_r6_shutdown_drains_concurrent_already_reaped_fallback_transfer(self):
+        # Case 1: _retire_unreaped_fallbacks() drops an already-reaped proc immediately.
+        # Case 2: a proc transferred into _retiring_fallback_procs while shutdown() waits
+        # is drained cleanly in shutdown()'s loop and shutdown() returns True.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            mock = _make_mock_solver(
+                t,
+                "mock_r6_fb.py",
+                "sys.stdin.read(); sys.stdout.write('unsat\\n'); sys.stdout.flush()\n",
+            )
+            p1 = subprocess.Popen(
+                [str(mock)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, start_new_session=(os.name == "posix"),
+            )
+            p1.stdin.close()
+            p1.wait(timeout=3.0)
+            pool = SolverPool(str(mock), jobs=1, policy="r6-already-reaped")
+            with pool._cond:
+                pool._active_slots = 1
+                pool._active_fallback_procs.add(p1)
+            pool._retire_unreaped_fallbacks([p1])
+            self.assertEqual(len(pool._retiring_fallback_procs), 0)
+            self.assertEqual(len(pool._active_fallback_procs), 0)
+            self.assertEqual(pool.live_process_count(), 0)
+            self.assertTrue(pool.shutdown(wait_timeout=1.0))
+
+            p2 = subprocess.Popen(
+                [str(mock)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, start_new_session=(os.name == "posix"),
+            )
+            pool2 = SolverPool(str(mock), jobs=1, policy="r6-late-transfer")
+            with pool2._cond:
+                pool2._active_slots = 1
+            def late_transfer():
+                time.sleep(0.05)
+                p2.stdin.close()
+                p2.wait(timeout=3.0)
+                with pool2._cond:
+                    pool2._retiring_fallback_procs.add(p2)
+                    pool2._active_slots = 0
+                    pool2._cond.notify_all()
+            th = threading.Thread(target=late_transfer)
+            th.start()
+            self.assertTrue(pool2.shutdown(wait_timeout=3.0))
+            th.join(timeout=2.0)
+            self.assertEqual(len(pool2._retiring_fallback_procs), 0)
+            self.assertEqual(pool2.live_process_count(), 0)
+
     def test_r5_unreaped_fallback_stays_tracked_and_blocks_shutdown(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

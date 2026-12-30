@@ -1584,8 +1584,24 @@ class SolverPool:
         if not procs:
             self._release(None, False)
             return
+        reaped_now = []
+        still_alive = []
+        for proc in procs:
+            if proc.poll() is not None:
+                reaped_now.append(proc)
+            else:
+                still_alive.append(proc)
+        for proc in reaped_now:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
         with self._cond:
-            for proc in procs:
+            for proc in reaped_now:
+                self._active_fallback_procs.discard(proc)
+            for proc in still_alive:
                 self._active_fallback_procs.discard(proc)
                 self._retiring_fallback_procs.add(proc)
             if self._active_slots > 0:
@@ -1934,14 +1950,16 @@ class SolverPool:
                 with self._cond:
                     self._retiring_fallback_procs.discard(proc)
                     self._cond.notify_all()
-        with self._cond:
-            while (
-                self._active_slots > 0
-                or self._idle
-                or self._retiring_workers
-                or self._active_fallback_procs
-                or self._retiring_fallback_procs
-            ):
+        while True:
+            with self._cond:
+                if not (
+                    self._active_slots > 0
+                    or self._idle
+                    or self._retiring_workers
+                    or self._active_fallback_procs
+                    or self._retiring_fallback_procs
+                ):
+                    return True
                 if end is not None:
                     remaining = end - time.monotonic()
                     if remaining <= 0:
@@ -1952,10 +1970,39 @@ class SolverPool:
                             f"fallback={len(self._active_fallback_procs)}, "
                             f"retiring_fallback={len(self._retiring_fallback_procs)}"
                         )
-                    self._cond.wait(timeout=min(remaining, 0.05))
                 else:
-                    self._cond.wait(timeout=0.05)
-        return True
+                    remaining = None
+                pending_fb = list(self._retiring_fallback_procs)
+                pending_rt = [w for w in self._retiring_workers if isinstance(w, _PoolWorker)]
+                if not pending_fb and not pending_rt:
+                    self._cond.wait(timeout=0.05 if remaining is None else min(remaining, 0.05))
+                    continue
+            # Retry reaping any newly-transferred retiring entries outside _cond
+            # so a concurrent transfer of an already-reaped proc drains cleanly.
+            progressed = False
+            for proc in pending_fb:
+                if proc.poll() is not None or _kill_process_tree(proc, deadline=end):
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+                    with self._cond:
+                        self._retiring_fallback_procs.discard(proc)
+                        self._cond.notify_all()
+                    progressed = True
+            for worker in pending_rt:
+                if worker.kill(deadline=end):
+                    with self._cond:
+                        self._retiring_workers.discard(worker)
+                        self._cond.notify_all()
+                    progressed = True
+            if not progressed:
+                with self._cond:
+                    wait_for = 0.05 if end is None else max(0.0, min(end - time.monotonic(), 0.05))
+                    if wait_for > 0:
+                        self._cond.wait(timeout=wait_for)
 
 
 def supervised(command, operation, timeout_ms, cancelled=None):
