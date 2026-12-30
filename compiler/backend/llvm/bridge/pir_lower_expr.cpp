@@ -1773,7 +1773,6 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
     auto* ret_ty = types_.get_type(ret_tid, err);
     if (!ret_ty) return false;
 
-    const bool expand_mut_slice = (ct && ct->kind == CBPIR_TY_CLOSURE);
     llvm::SmallVector<llvm::Value*, 8> args;
     llvm::SmallVector<llvm::Type*, 8> arg_tys;
     for (uint32_t i = 0; i < std::max(ins.op1, nparams); ++i) {
@@ -1787,25 +1786,6 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 if (!eval_mut_arg(fctx, id, false, av.v, err)) return false;
             } else if (!eval_val(fctx, id, av, err)) return false;
             if (is_block_terminated()) { out = {}; return true; }
-        }
-        const uint32_t param_tid = tid != CBPIR_NONE ? tid : av.type_id;
-        if (expand_mut_slice && !by_ref && is_mut_slice_type(param_tid)) {
-            auto* slice_ty = types_.get_type(param_tid, err);
-            if (!slice_ty) return false;
-            if (av.v && !av.v->getType()->isPointerTy()) {
-                if (!coerce_val(fctx, av, param_tid, av, err)) return false;
-            } else if (!av.v) {
-                av.v = llvm::Constant::getNullValue(slice_ty);
-            }
-            if (!av.v->getType()->isPointerTy()) {
-                llvm::Value* data_ptr = builder_.CreateExtractValue(av.v, {0u});
-                llvm::Value* slice_len = builder_.CreateExtractValue(av.v, {1u});
-                args.push_back(data_ptr);
-                arg_tys.push_back(data_ptr->getType());
-                args.push_back(slice_len);
-                arg_tys.push_back(slice_len->getType());
-                continue;
-            }
         }
         auto* ty = by_ref ? types_.ptr_type() : types_.get_type(tid, err);
         if (!ty) return false;
