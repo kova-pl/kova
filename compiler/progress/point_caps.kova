@@ -1,0 +1,62 @@
+package stage1.progress.point_caps
+
+import stage1.progress.total_effect.{TotalEffect, EFFECT_DROP, EFFECT_PINNED, EFFECT_SUSPEND}
+import stage1.progress.work_cost.{WorkCost}
+
+pub const POLL: u32 = 1
+pub const YIELD: u32 = 2
+pub const MIGRATE: u32 = 4
+pub const CANCEL: u32 = 8
+
+pub struct ExecutionFacts {
+    pub effect: TotalEffect,
+    pub work: WorkCost,
+    pub caps: u32,
+}
+
+// Only explicitly understood effects can grant evidence. A resolved Drop
+// may allow observation, never interruption. Unresolved Drop carries Unknown.
+pub fn execution_facts(effect: TotalEffect, work: WorkCost, sites: u32) -> ExecutionFacts {
+    let mut bits = sites & (POLL | YIELD | MIGRATE | CANCEL)
+    let known = EFFECT_PINNED | EFFECT_DROP | EFFECT_SUSPEND
+    if (effect.flags & known) != effect.flags { bits = 0 }
+    if (effect.flags & EFFECT_DROP) != 0 { bits = bits & POLL }
+    if (effect.flags & EFFECT_PINNED) != 0 { bits = bits & (POLL | YIELD | CANCEL) }
+    return ExecutionFacts { effect: effect, work: work, caps: bits }
+}
+
+// Positive evidence only. Sample immediately before the transition.
+// MVS and runtime guard masks occupy separate namespaces.
+pub const OWNED: u32 = 1
+pub const BORROWS_CLEAR: u32 = 2
+pub const TRANSFERABLE: u32 = 4
+pub const DROP_READY: u32 = 8
+pub const RUNNING: u32 = 1
+pub const PREEMPTIBLE: u32 = 2
+pub const AFFINITY_OK: u32 = 4
+pub const CANCEL_PENDING: u32 = 8
+pub const UNSHIELDED: u32 = 16
+
+pub struct PointPredicate {
+    pub mvs: u32,
+    pub guard: u32,
+}
+
+pub fn predicate(kind: u32) -> Option[PointPredicate] {
+    if kind == POLL { return Some(PointPredicate { mvs: OWNED, guard: RUNNING }) }
+    let stable = OWNED | BORROWS_CLEAR
+    let interruptible = RUNNING | PREEMPTIBLE
+    if kind == YIELD { return Some(PointPredicate { mvs: stable, guard: interruptible }) }
+    if kind == MIGRATE {
+        return Some(PointPredicate { mvs: stable | TRANSFERABLE, guard: interruptible | AFFINITY_OK })
+    }
+    if kind == CANCEL {
+        return Some(PointPredicate { mvs: stable | DROP_READY, guard: interruptible | CANCEL_PENDING | UNSHIELDED })
+    }
+    return None
+}
+
+pub fn can_execute(facts: ExecutionFacts, kind: u32, pre: PointPredicate) -> bool {
+    let Some(req) = predicate(kind) else { return false }
+    return (facts.caps & kind) != 0 && (pre.mvs & req.mvs) == req.mvs && (pre.guard & req.guard) == req.guard
+}
