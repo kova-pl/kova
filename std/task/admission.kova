@@ -122,6 +122,7 @@ struct AdmissionState {
     admitted: i64,
     ewma_ns: i64,
     progress_seq: u64,
+    cached_reclaim_backlog: i64,
     providers: usize,
     provider_revision: u64,
 }
@@ -350,13 +351,8 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
     if state_addr == 0 { return Err(AdmitErr.ShuttingDown) }
     let permits = if requested == 0 { 1 } else { requested }
     let permit_count = builtin.lossy_to[i64](permits)
-    let mut gate = admission_lock(state_addr)
+    let gate = admission_lock(state_addr)
     let mut state = admission_state(state_addr)
-    if state.closed {
-        unsafe { keel_sync_resource_unlock(gate) }
-        return Err(AdmitErr.ShuttingDown)
-    }
-    let (pressure, _) = admission_pressure(state_addr, mut gate, mut state)
     if state.closed {
         unsafe { keel_sync_resource_unlock(gate) }
         return Err(AdmitErr.ShuttingDown)
@@ -367,9 +363,9 @@ fn admission_try_acquire_n(pool: PermitPool, state_addr: i64, requested: u32) ->
         unsafe { keel_sync_resource_unlock(gate) }
         return Err(AdmitErr.Overloaded)
     }
-    if pressure > 0
+    if state.cached_reclaim_backlog > 0
         && state.policy.max_reclaim_backlog > 0
-        && pressure >= state.policy.max_reclaim_backlog {
+        && state.cached_reclaim_backlog >= state.policy.max_reclaim_backlog {
         state.rejected += 1
         admission_store(state_addr, state)
         unsafe { keel_sync_resource_unlock(gate) }
@@ -407,6 +403,8 @@ fn admission_snapshot(state_addr: i64) -> AdmissionSnapshot {
     let mut gate = admission_lock(state_addr)
     let mut projection = admission_state(state_addr)
     let (pressure, provider_count) = admission_pressure(state_addr, mut gate, mut projection)
+    projection.cached_reclaim_backlog = pressure
+    admission_store(state_addr, projection)
     unsafe { keel_sync_resource_unlock(gate) }
     return AdmissionSnapshot {
         max_inflight: admission_limit(projection),
@@ -461,6 +459,7 @@ impl AdmissionMgr {
                 admitted: 0,
                 ewma_ns: 0,
                 progress_seq: 0,
+                cached_reclaim_backlog: 0,
                 providers: 0,
                 provider_revision: 1,
             })
@@ -569,6 +568,10 @@ impl AdmissionMgr {
         }
         let generation = state.provider_revision
         state.provider_revision += 1
+        // An unobserved source must not be interpreted as zero pressure.
+        if state.policy.max_reclaim_backlog > 0 {
+            state.cached_reclaim_backlog = 9223372036854775807
+        }
         admission_provider_write(state.providers, found, ProviderSlot {
             state: PROVIDER_LIVE, generation: generation, provider: Some(cell),
         })

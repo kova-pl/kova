@@ -179,7 +179,7 @@ impl ProgressProvider for PausedPressure {
     }
 }
 
-@test("sampling allows concurrent detach and validates the replacement before admission")
+@test("control-path sampling validates a concurrently replaced provider")
 fn admission_concurrent_detach() {
     let workers = TaskMgr.isolated(1, 2)
     defer workers.destroy()
@@ -194,6 +194,7 @@ fn admission_concurrent_detach() {
     let Some(move token) = mgr.register_provider(source) else { assert(false); return }
     let handle = mgr.handle()
     assert(workers.spawn(move || {
+        assert_eq(handle.snapshot().reclaim_backlog, 3)
         assert(handle.try_acquire().is_err())
     }).is_ok())
     assert_eq(entered.recv() catch { 0 }, 1)
@@ -214,6 +215,24 @@ impl ProgressProvider for CountingPressure {
         self.calls.send(count + 1) catch { assert(false) }
         return DomainPressure { pending_reclaim: 3, soft_limit: 0, hard_limit: 0, progress_seq: 0 }
     }
+}
+
+@test("acquisition never invokes registered providers")
+fn admission_acquire_does_not_sample_provider() {
+    let calls = Channel[i64].create(1)
+    defer calls.destroy()
+    calls.send(0) catch { assert(false) }
+    let mut mgr = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 2, soft_queue_depth: 0, hard_queue_depth: 0, max_reclaim_backlog: 0,
+    })
+    let Some(move registration) = mgr.register_provider(CountingPressure { calls: calls }) else { assert(false); return }
+    let permit = mgr.try_acquire() catch { assert(false); return }
+    permit.complete()
+    assert_eq(calls.recv() catch { -1 }, 0)
+    calls.send(0) catch { assert(false) }
+    assert_eq(mgr.snapshot().reclaim_backlog, 3)
+    assert_eq(calls.recv() catch { -1 }, 1)
+    registration.unregister()
 }
 
 @test("detaching a peer skips its callback and preserves the first provider's sample")
