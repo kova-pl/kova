@@ -623,6 +623,61 @@ pub fn lil_compact_rt_compatible(options: LilBackendOptions, shared: bool, sess:
            !sess.crash_out_set && !sess.bench_build
 }
 
+pub fn lil_resolve_native_runtime_libs(roots: LilRoots, options: LilBackendOptions,
+                                       shared: bool, sess: CompileSessionConfig) -> Result[LilNativeRuntimeLibs, String] {
+    let compat_compact = lil_compact_rt_compatible(options, shared, sess)
+    if options.compact_rt && !compat_compact {
+        if sess.crash_out_set {
+            return Err("--compact-rt cannot be combined with KOVA_CRASH_OUT")
+        }
+        if sess.bench_build {
+            return Err("--compact-rt cannot be combined with KOVA_BENCH_BUILD")
+        }
+        return Err("--compact-rt cannot be combined with --shared, --release-symbols=line-tables, or --sanitize")
+    }
+    let prefer_compact = !options.compact_rt && compat_compact && (options.opt_level > 0 || options.size_opt)
+    if options.compact_rt {
+        return lil_find_native_runtime_libs_for(roots, true, sess)
+    }
+    if prefer_compact && options.size_opt {
+        return Ok(lil_find_native_runtime_libs_for(roots, true, sess) catch {
+            lil_find_native_runtime_libs_for(roots, false, sess)?
+        })
+    }
+    return lil_find_native_runtime_libs_for(roots, prefer_compact, sess)
+}
+
+fn lil_has_windows_static_crt_in_lib_env(bundled_win: String) -> bool {
+    let norm_bundled = if bundled_win == "" { "" } else { lil_normal_path(bundled_win) }
+    let canon_bundled = if bundled_win == "" { "" } else { lil_canonical_path(bundled_win) }
+    let search = domain_split(unsafe { keel_env_get("LIB") }, ";")
+    defer search.drop()
+    let mut found_cmt = false
+    let mut found_vcrt = false
+    let mut found_ucrt = false
+    for dir in search {
+        if dir == "" { continue }
+        let norm_dir = lil_normal_path(dir)
+        let canon_dir = lil_canonical_path(dir)
+        if norm_bundled != "" && (norm_dir == norm_bundled || canon_dir == canon_bundled) { continue }
+        if lil_file_exists(host_path_join(dir, "libcmt.lib")) { found_cmt = true }
+        if lil_file_exists(host_path_join(dir, "libvcruntime.lib")) { found_vcrt = true }
+        if lil_file_exists(host_path_join(dir, "libucrt.lib")) { found_ucrt = true }
+    }
+    return found_cmt && found_vcrt && found_ucrt
+}
+
+pub fn lil_check_windows_crt_mode(crt_mode: String, bundled_win: String, sess: CompileSessionConfig) -> Result[void, String] {
+    if crt_mode != "static" { return Ok(void) }
+    if sess.force_bundled_sysroot {
+        return Err("--crt=static requires genuine MSVC/Windows SDK static CRT archives (libcmt.lib, libvcruntime.lib, libucrt.lib); bundled Windows sysroot contains import-library stubs for ucrtbase.dll. Use --crt=system-ucrt or unset KOVA_FORCE_BUNDLED_SYSROOT with LIB pointing to the MSVC/Windows SDK")
+    }
+    if bundled_win != "" && !lil_has_windows_static_crt_in_lib_env(bundled_win) {
+        return Err("--crt=static requires genuine MSVC/Windows SDK static CRT archives (libcmt.lib, libvcruntime.lib, libucrt.lib) in LIB; refusing to fall back to bundled Windows import-library stubs for ucrtbase.dll. Use --crt=system-ucrt or set LIB to the MSVC/Windows SDK")
+    }
+    return Ok(void)
+}
+
 fn lil_append_windows_link_flags(args: DomainVec[String], sess: CompileSessionConfig) {
     args.push("/OPT:REF")
     args.push("/Brepro")
@@ -918,20 +973,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     if options.crt_mode == "system-ucrt" && format != "windows" {
         return Err("--crt=system-ucrt is only supported on Windows targets")
     }
-    let compat_compact = lil_compact_rt_compatible(options, shared, sess)
-    if options.compact_rt && !compat_compact {
-        return Err("--compact-rt cannot be combined with --shared, --release-symbols=line-tables, or --sanitize")
-    }
-    let prefer_compact = !options.compact_rt && compat_compact && (options.opt_level > 0 || options.size_opt)
-    let libs = if options.compact_rt {
-        lil_find_native_runtime_libs_for(roots, true, sess)?
-    } else if prefer_compact && options.size_opt {
-        lil_find_native_runtime_libs_for(roots, true, sess) catch {
-            lil_find_native_runtime_libs_for(roots, false, sess)?
-        }
-    } else {
-        lil_find_native_runtime_libs_for(roots, prefer_compact, sess)?
-    }
+    let libs = lil_resolve_native_runtime_libs(roots, options, shared, sess)?
     let compact = libs.compact != ""
     if format == "linux" && options.sanitizer != 0 && !shared {
         if options.libc_mode == "musl" || contains(target.triple, "musl") ||
@@ -1001,6 +1043,7 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         if enable_icf { args.push("/OPT:ICF") }
         lil_append_windows_crt_link_flags(args, options.crt_mode)
         let bundled_win = lil_bundled_sysroot_for(roots, "windows-x86_64", sess)
+        lil_check_windows_crt_mode(options.crt_mode, bundled_win, sess)?
         if bundled_win != "" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
         if enable_icf { args.push("--icf=safe") }
@@ -1375,19 +1418,22 @@ pub fn lil_external_link_args_with_options(args: DomainVec[String], requested: S
     if unsafe { kova_llvm_bridge_default_host_triple(buffer.as_mut_ptr(), 256) } != 0 {
         return Err("cannot determine native SDK target")
     }
-    let libs = if opts.compact_rt {
-        lil_find_native_runtime_libs(roots, true)?
-    } else if opts.size_opt {
-        lil_find_native_runtime_libs(roots, true) catch {
-            lil_find_native_runtime_libs(roots, false)?
-        }
-    } else {
-        lil_find_native_runtime_libs(roots, false)?
+    let sess = compile_session_config_from_env()
+    let rt_opts = LilBackendOptions {
+        opt_level: if opts.size_opt { 4 } else { 0 },
+        size_opt: opts.size_opt,
+        strip_diagnostics: opts.strip_diagnostics,
+        compact_rt: opts.compact_rt,
+        crt_mode: opts.crt_mode,
+        session: sess,
     }
+    let libs = lil_resolve_native_runtime_libs(roots, rt_opts, false, sess)?
     if os == "macos" || os == "darwin" {
         if opts.size_opt { args.push("-Wl,-dead_strip") }
         if opts.strip_diagnostics { args.push("-Wl,-S") }
     } else if os == "windows" {
+        let bundled_win = lil_bundled_sysroot_for(roots, "windows-x86_64", sess)
+        lil_check_windows_crt_mode(opts.crt_mode, bundled_win, sess)?
         if opts.size_opt {
             args.push("/OPT:REF")
             args.push("/OPT:ICF")

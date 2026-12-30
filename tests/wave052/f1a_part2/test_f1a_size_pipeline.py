@@ -114,13 +114,25 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         self.assertIn('args.push("/OPT:ICF")', native)
         self.assertIn("lil_append_windows_link_flags(args, sess)", native)
         self.assertIn("lil_append_windows_crt_link_flags(args, options.crt_mode)", native)
+        self.assertIn("lil_check_windows_crt_mode(options.crt_mode, bundled_win, sess)?", native)
         self.assertIn('args.push("--gc-sections")', native)
         self.assertIn('args.push(if options.obs_mode == "off" { "--strip-all" } else { "--strip-debug" })', native)
         self.assertIn("lil_append_windows_libraries_for(args, options.crt_mode)", native)
-        self.assertIn("lil_compact_rt_compatible(options, shared, sess)", native)
-        self.assertIn("--compact-rt cannot be combined with", native)
-        self.assertIn("prefer_compact && options.size_opt", native)
+        self.assertIn("lil_resolve_native_runtime_libs(roots, options, shared, sess)?", native)
         self.assertIn("--crt=system-ucrt is only supported on Windows targets", native)
+
+        resolver = _fn_body(self.llvm_lower_link, "pub fn lil_resolve_native_runtime_libs(")
+        self.assertIn("lil_compact_rt_compatible(options, shared, sess)", resolver)
+        self.assertIn("--compact-rt cannot be combined with KOVA_CRASH_OUT", resolver)
+        self.assertIn("--compact-rt cannot be combined with KOVA_BENCH_BUILD", resolver)
+        self.assertIn("--compact-rt cannot be combined with --shared", resolver)
+        self.assertIn("prefer_compact && options.size_opt", resolver)
+
+        win_check = _fn_body(self.llvm_lower_link, "pub fn lil_check_windows_crt_mode(")
+        self.assertIn('if crt_mode != "static" { return Ok(void) }', win_check)
+        self.assertIn("sess.force_bundled_sysroot", win_check)
+        self.assertIn("import-library stubs for ucrtbase.dll", win_check)
+        self.assertIn("lil_has_windows_static_crt_in_lib_env(bundled_win)", win_check)
 
         win_flags = _fn_body(self.llvm_lower_link, "fn lil_append_windows_link_flags(")
         self.assertIn('args.push("/OPT:REF")', win_flags)
@@ -132,6 +144,8 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         self.assertIn("-Wl,--strip-debug", ext)
         self.assertIn('"/OPT:REF"', ext)
         self.assertIn('"/OPT:ICF"', ext)
+        self.assertIn("lil_resolve_native_runtime_libs(roots, rt_opts, false, sess)?", ext)
+        self.assertIn("lil_check_windows_crt_mode(opts.crt_mode, bundled_win, sess)?", ext)
         self.assertIn("lil_append_windows_crt_link_flags(args, opts.crt_mode)", ext)
         self.assertIn("lil_append_windows_libraries_for(args, opts.crt_mode)", ext)
         self.assertIn('if libs.compact != "" { args.push(libs.compact) }', ext)
@@ -139,6 +153,39 @@ class DogfoodF1APart2ContractTests(unittest.TestCase):
         wasm = _fn_body(self.llvm_lower_link, "fn lil_wasm_inputs(")
         self.assertIn("options.size_opt || options.strip_diagnostics", wasm)
         self.assertIn('args.push("--strip-all")', wasm)
+
+    def test_strip_diagnostics_disables_split_dwarf(self) -> None:
+        want_split = _fn_body(self.qbuild, "fn qbuild_want_split_dwarf(")
+        self.assertIn("if cfg.strip_diagnostics { return false }", want_split)
+
+        ir_build = _fn_body(self.llvm_ir_lower, "pub fn lil_backend_build_cbpir(")
+        self.assertIn("let dwarf = !options.strip_diagnostics &&", ir_build)
+
+    def test_runtime_identity_resolved_before_cache_validation(self) -> None:
+        rt_id = _fn_body(self.qbuild, "fn qbuild_resolve_runtime_identity(")
+        self.assertIn("lil_resolve_native_runtime_libs(", rt_id)
+        self.assertIn("lil_check_windows_crt_mode(", rt_id)
+        self.assertIn('qbuild_archive_identity("compact", libs.compact)', rt_id)
+        self.assertIn('qbuild_archive_identity("full", libs.full)', rt_id)
+
+        rt_pos = self.qbuild.index("fn qbuild_resolve_runtime_identity(")
+        rt_call_pos = self.qbuild.index("let (rt_compact_path, rt_cache_id) = if need_native_rt")
+        noop_call_pos = self.qbuild.index("qbuild_try_noop_fastpath(cas_root,")
+        self.assertLess(rt_pos, rt_call_pos)
+        self.assertLess(rt_call_pos, noop_call_pos)
+
+        collect_ext = _fn_body(self.qbuild, "fn qbuild_collect_external_link_inputs(")
+        self.assertIn("rt_compact", collect_ext)
+
+        link_fp = _fn_body(self.qbuild, "fn qbuild_link_fingerprint(")
+        self.assertIn('";rt=" + cfg.rt_cache_id', link_fp)
+        self.assertIn("cfg.rt_compact_path", link_fp)
+
+        noop_key = _fn_body(self.qbuild, "fn qbuild_noop_manifest_key(")
+        self.assertIn(r'"\nrt=" + cfg.rt_cache_id', noop_key)
+
+        write_noop = _fn_body(self.qbuild, "fn qbuild_write_noop_manifest(")
+        self.assertIn("qbuild_collect_external_link_inputs(libraries_str, rt_lib, rt_compact)", write_noop)
 
     def test_llvm_cgu_strip_diagnostics_disables_line_tables(self) -> None:
         lower_opts = _fn_body(self.llvm_lower_cgu, "pub fn lil_lower_options(")
