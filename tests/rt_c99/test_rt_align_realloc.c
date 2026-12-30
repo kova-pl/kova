@@ -122,6 +122,16 @@ static void test_invalid_alignment_and_failure(void) {
     check(pattern_matches(ptr, old_size), "allocation failure preserves original bytes");
     keel_mem_sys_pal_free(ptr, ordinary_align);
 
+    const size_t ordinary_malloc_align = 8;
+    ptr = keel_mem_sys_pal_alloc(ordinary_malloc_align, old_size);
+    check_alignment(ptr, ordinary_malloc_align);
+    fill_pattern(ptr, 0, old_size);
+    check(keel_mem_sys_pal_realloc(ptr, old_size, ordinary_malloc_align, SIZE_MAX - 64) == NULL,
+          "ordinary-alignment allocation failure returns null");
+    check(pattern_matches(ptr, old_size),
+          "ordinary-alignment allocation failure preserves original bytes");
+    keel_mem_sys_pal_free(ptr, ordinary_malloc_align);
+
     const size_t over_align = 4096;
     ptr = keel_mem_sys_pal_alloc(over_align, old_size);
     check_alignment(ptr, over_align);
