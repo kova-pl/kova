@@ -1,6 +1,6 @@
 package rt.sched.park
 
-import rt.atomic.{atomic_load_u32, atomic_fetch_add_u32, atomic_fetch_sub_u32, atomic_fence_seq_cst}
+import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_fetch_add_u32, atomic_fetch_sub_u32, atomic_fence_seq_cst}
 
 extern "C" fn kova_sched_os_wait(word: *const void, current: u32, deadline_ns: u64)
 extern "C" fn kova_sched_os_wake(word: *mut void, count: u32)
@@ -29,9 +29,7 @@ fn park_end(park: *mut void) {
 
 @export("kova_sched_park_wait")
 fn park_wait(park: *const void, epoch: u32, deadline_ns: u64) {
-    if atomic_load_u32(builtin.addr(park), .Acquire) != epoch { return }
-    // The OS compares the word again as it enqueues the sleeper.
-    unsafe { kova_sched_os_wait(park, epoch, deadline_ns) }
+    let _ = worker_wait(park, epoch, deadline_ns)
 }
 
 @export("kova_sched_park_publish")
@@ -44,4 +42,22 @@ fn park_publish(park: *mut void, count: usize) {
     if wake != 0 {
         unsafe { kova_sched_os_wake(park, builtin.lossy_to[u32](wake)) }
     }
+}
+
+// A worker has a private wait address. Registration precedes the final
+// timer and queue checks, just as it does for shared park_begin above.
+@export("kova_sched_worker_register")
+@no_alloc
+@no_suspend
+fn worker_register(word: *mut void, epoch: u32) {
+    atomic_store_u32(builtin.addr(word), epoch, .Release)
+    atomic_fence_seq_cst()
+}
+
+@export("kova_sched_worker_wait")
+fn worker_wait(word: *const void, epoch: u32, deadline_ns: u64) -> bool {
+    if atomic_load_u32(builtin.addr(word), .Acquire) != epoch { return false }
+    // The OS compares the word again as it enqueues the sleeper.
+    unsafe { kova_sched_os_wait(word, epoch, deadline_ns) }
+    return true
 }
