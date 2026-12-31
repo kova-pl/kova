@@ -58,6 +58,12 @@ def main():
                 entry.write_text(entry.read_text().replace("fn main()", "fn obsd_binary_entry()"))
                 entry = package / fixture.name
                 shutil.copyfile(fixture, entry)
+            if name == "s5_native":
+                # Share the conformance target, its request encoder and
+                # close counters with the stalled audit writer test.
+                server = ROOT / "tests/stage1_conformance/obs_server_test.kova"
+                (package / server.name).write_text(
+                    server.read_text().replace("fn main()", "fn server_fixture_entry()"))
             binary = output / name
             if args.sanitize:
                 obj = root / f"{name}.o"

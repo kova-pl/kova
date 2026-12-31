@@ -2,6 +2,10 @@ package kova_stage1
 
 import obsd_main
 import obs_session_pool
+import obs_server
+import obs_server_test
+import obs_client
+import std.text.{contains}
 import obs_manifest_cache
 import obs_protocol.{obs_manifest_identity}
 import obs_audit
@@ -54,9 +58,41 @@ fn check_sync_failure(path: String, directory: bool) {
     assert_eq(unsafe { keel_read_file(path) }, "{}\n")
 }
 
+fn check_stalled_terminal(path: String) {
+    defer { let _ = unsafe { keel_remove_file(path) } }
+    let queue = obs_audit_queue(path); defer queue.destroy()
+    let token = SessionToken { slot: 1, generation: 2 }
+    let counts = ServerCounts.new(); defer counts.destroy()
+    let mut config = server_test_config(counts)
+    config.audit = |record: String| -> bool {
+        if contains(record, "\"status\":\"ok\"") {
+            // No writer is scheduled until the server requests compensation.
+            return queue.append(token, 19, 1, OBS_AUDIT_TERMINAL, record)
+        }
+        let phase = if contains(record, "\"status\":\"pending\"") { OBS_AUDIT_PENDING } else { OBS_AUDIT_RECOVERY }
+        let seq = queue.enqueue(token, 19, 1, phase, record)
+        assert_msg(obs_audit_drain(queue), "resume writer")
+        let Some(ack) = queue.acknowledge(seq, obsd_now() + 1000000) else { return false }
+        return ack.durable
+    }
+    defer config.targets.drop()
+    let mut request = server_test_request(3, "app.sock"); defer request.payload.drop()
+    let Some(reply) = obs_route_config(config, "operator", mut request, 65536) else {
+        assert_msg(false, "expected denial"); return
+    }
+    defer reply.payload.drop()
+    assert_eq(reply.status, OBS_DENIED)
+    assert_eq(counts.index_get(2), 1)
+    assert_eq(counts.index_get(3), 1)
+    let log = unsafe { keel_read_file(path) }
+    assert_msg(contains(log, "pending") && contains(log, "compensated"), "durable compensation")
+    assert_msg(!contains(log, "\"status\":\"ok\""), "no success for a revoked lease")
+}
+
 fn check_audit() {
     let root = unsafe { keel_make_temp_dir("s5-native") }
     assert_msg(root != "", "private directory")
+    check_stalled_terminal(root + "/terminal")
     let path = root + "/audit"
     defer { let _ = unsafe { keel_remove_file(path) }; let _ = unsafe { keel_remove_dir(root) } }
     assert_msg(obsd_audit(path, "{}\n"), "initial boundary")
