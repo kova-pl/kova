@@ -50,6 +50,20 @@ static void withdraw(void* arg) {
     ++callbacks;
 }
 
+static keel_os_thread_t reader;
+
+static void lease_reader(void* raw) {
+    Ctx* ctx = raw;
+    void* task = ctx->sched_task_view;
+    uint64_t word;
+    do {
+        word = kova_sl_tc_load(task);
+    } while (kova_tc_phase(word) == KOVA_TC_ARMING);
+    CHECK(kova_tc_phase(word) == KOVA_TC_EARLY_NOTIFIED);
+    CHECK(ctx->park_cancel_fn == withdraw && ctx->park_cancel_arg == ctx);
+    CHECK(!kova_sl_tc_cancel_lease_release(task, kova_tc_gen(word)));
+}
+
 static int32_t fail(Frame* f, Ctx* ctx) {
     (void)f;
     void* task = ctx->sched_task_view;
@@ -59,6 +73,9 @@ static int32_t fail(Frame* f, Ctx* ctx) {
     ctx->park_cancel_arg = ctx;
     ctx->park_cancel_fn = withdraw;
     ctx->park_kind = KEEL_SL_PARK_WAIT_OP;
+    bool leased = false;
+    CHECK(kova_sl_tc_cancel_request(task, &leased, NULL) == KOVA_TC_CANCEL_LEASED);
+    CHECK(leased && keel_os_thread_start(&reader, lease_reader, ctx));
     ctx->vthread_scope = NULL; /* The driver must use the pre-resume key. */
     keel_trap("isolated child");
     return KEEL_POLL_READY;
@@ -120,6 +137,7 @@ static void exercise(int mode) {
     callbacks = drops = resumes = 0;
     task->run.budget = 16;
     int32_t status = mode ? kova_execution_step((void*)task) : kova_sl_task_step_m23((void*)task);
+    keel_os_thread_join(reader);
     CHECK(status == KEEL_POLL_PENDING && drops == 2 && callbacks == 1);
     CHECK(inner.trapped && !outer.trapped && !ctx->park_kind && !resumes);
     CHECK(!attached || meter.phase == KOVA_RUNNING);
@@ -143,6 +161,44 @@ static void exercise(int mode) {
     task->run.budget = 5;
     ctx->park_kind = KEEL_SL_PARK_NONE;
     CHECK(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY && resumes == 9);
+    kova_sl_unbind_ctx(task);
+    kova_execution_phase((uintptr_t)task, KOVA_FINISHED);
+    kova_sl_task_free((void*)task);
+}
+
+static int32_t nested(Frame* frame, Ctx* ctx) {
+    (void)frame;
+    uintptr_t task = (uintptr_t)ctx->sched_task_view;
+    KovaExecutionFactsViewV1 facts;
+    CHECK(kova_execution_read(&facts) && facts.task_id == 91);
+    uint32_t saved = kova_execution_pause(task);
+    CHECK(saved == KOVA_RUNNING);
+    exercise(2);
+    CHECK(keel_sl_current_ctx() == ctx);
+    kova_execution_phase(task, (KovaExecutionPhase)saved);
+    CHECK(kova_execution_read(&facts) && facts.task_id == 91 && facts.fuel == 6);
+    return KEEL_POLL_READY;
+}
+
+static void nested_driver(void) {
+    keel_sl_task_layout_t* task = kova_sl_task_alloc(256);
+    KovaExecutionMeter meter;
+    kova_meter_init(&meter, 91, 7, 0);
+    CHECK(kova_execution_attach((uintptr_t)task, &meter));
+    kova_execution_phase((uintptr_t)task, KOVA_RUNNING);
+    kova_sl_bind_ctx(task);
+    Ctx* ctx = keel_sl_current_ctx();
+    Scope scope = {0};
+    uintptr_t key = (uintptr_t)&scope;
+    CHECK(keel_task_timeout_trap_register(key, key));
+    ctx->vthread_scope = (struct keel_vscope*)key;
+    Frame frame;
+    keel_coro_frame_link(ctx, &frame, nested, NULL, "outer", sizeof(frame), 0);
+    task->run.budget = 2;
+    CHECK(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY);
+    CHECK(!scope.trapped && meter.phase == KOVA_RUNNING);
+    keel_task_timeout_trap_unregister(key);
+    ctx->vthread_scope = NULL;
     kova_sl_unbind_ctx(task);
     kova_execution_phase((uintptr_t)task, KOVA_FINISHED);
     kova_sl_task_free((void*)task);
@@ -218,6 +274,13 @@ int main(void) {
     reservations();
     publication();
     init_cases();
-    for (int mode = 0; mode < 3; ++mode) exercise(mode);
+    const char* rounds = getenv("RT053_REPLAY_ROUNDS");
+    int repeat = rounds ? atoi(rounds) : 1;
+    CHECK(repeat > 0);
+    for (int i = 0; i < repeat; ++i) {
+        exercise(0);
+        exercise(1);
+        nested_driver();
+    }
     return 0;
 }

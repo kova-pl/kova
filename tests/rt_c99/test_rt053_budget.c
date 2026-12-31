@@ -196,15 +196,20 @@ static void unsafe(void) {
 #endif
 
 int main(void) {
-    protected_exit();
-    hard_fuel();
+    const char* rounds = getenv("RT053_REPLAY_ROUNDS");
+    int repeat = rounds ? atoi(rounds) : 1;
+    CHECK(repeat > 0);
+    for (int i = 0; i < repeat; ++i) {
+        protected_exit();
+        hard_fuel();
 #ifdef KOVA_RT_TEST_HOOKS
-    calibration();
-    quality();
-    nested();
-    leased_dispatch();
-    unsafe();
-    kova_run_test_clock(NULL);
+        calibration();
+        quality();
+        nested();
+        leased_dispatch();
+        unsafe();
+        kova_run_test_clock(NULL);
 #endif
+    }
     return 0;
 }
