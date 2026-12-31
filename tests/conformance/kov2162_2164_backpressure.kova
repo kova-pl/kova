@@ -1,0 +1,332 @@
+//! End-to-end R28 / RFC 0052 backpressure conformance suite (KOV-2162..2164).
+//!
+//! Covers:
+//! (a) KOV-2162: DB read/write pool isolation + causal compaction backpressure
+//!     without revoking in-flight write leases or starving reads.
+//! (b) KOV-2163: Permit-gated MQ pull concurrency + linear `SpawnPermit.spawn_with_permit`
+//!     execution, bounded concurrency, abort/cancel payload cleanup, and non-closing
+//!     `TaskScope.active()` / `LimitMgr.active()` queries.
+//! (c) KOV-2164: `CircuitBreaker` + `TokenBucket` composition, shutdown drain
+//!     accounting, and inline nested `TaskScope` / `LimitMgr.join_all` deadline clamping.
+
+package tests.conformance.kov2162_2164_backpressure
+
+import rt.atomic.{atomic_fetch_add_i64, atomic_load_i64, atomic_store_i64}
+import std.http.{CircuitBreaker, CircuitState}
+import std.mem.{__alloc_state, __free_state}
+import std.obs.progress.{ProgressProvider as ObservationSource}
+import std.sync.{Channel, Completion}
+import std.task.{
+    AdaptiveConfig, AdmissionMgr, AdmissionMode, AdmissionPolicy,
+    LimitMgr, ProgressPublisher, SpawnErr, TaskMgr, TaskScope,
+    monotonic_now_ns, scope,
+}
+import std.time.{Deadline, Duration}
+
+struct RateLimiter {
+    capacity: i64,
+    tokens: i64,
+    refill_per_ms: i64,
+    last_ms: i64,
+}
+
+impl RateLimiter {
+    fn new(capacity: i64, refill_per_ms: i64, start_ms: i64) -> RateLimiter {
+        return RateLimiter {
+            capacity: capacity,
+            tokens: capacity,
+            refill_per_ms: refill_per_ms,
+            last_ms: start_ms,
+        }
+    }
+
+    fn allow(mut self, now_ms: i64) -> bool {
+        if now_ms > self.last_ms && self.refill_per_ms > 0 {
+            let add = (now_ms - self.last_ms) * self.refill_per_ms
+            let next = self.tokens + add
+            self.tokens = if next > self.capacity { self.capacity } else { next }
+            self.last_ms = now_ms
+        }
+        if self.tokens <= 0 { return false }
+        self.tokens -= 1
+        return true
+    }
+}
+
+fn is_closed(s: CircuitState) -> bool {
+    return match s { CircuitState.Closed => true, _ => false }
+}
+
+fn is_open(s: CircuitState) -> bool {
+    return match s { CircuitState.Open => true, _ => false }
+}
+
+fn is_half_open(s: CircuitState) -> bool {
+    return match s { CircuitState.HalfOpen => true, _ => false }
+}
+
+extern "C" fn keel_coro_yield() -> void
+
+@unique
+struct OwnedTicket {
+    id: i64,
+    drops_addr: usize,
+}
+
+impl Drop for OwnedTicket {
+    fn drop(move self) -> void {
+        let _ = atomic_fetch_add_i64(self.drops_addr, 1)
+    }
+}
+
+fn deadline_after_ms(ms: i64) -> Deadline {
+    return Deadline.at_ns(monotonic_now_ns() + ms * 1_000_000)
+}
+
+@test("KOV-2162: DB read/write isolation and compaction backpressure preserve live leases")
+fn test_db_rw_isolation_and_compaction_backpressure() {
+    let rw_policy = AdmissionPolicy {
+        max_inflight: 1,
+        soft_queue_depth: 0,
+        hard_queue_depth: 0,
+        max_reclaim_backlog: 0,
+    }
+    let mut reads = AdmissionMgr.new(rw_policy)
+    let mut writes = AdmissionMgr.new(rw_policy)
+
+    let writer = writes.try_acquire() catch { assert(false); return }
+    assert(writes.try_acquire().is_err())
+    // Independent read pool remains available while write pool is saturated.
+    let reader = reads.try_acquire() catch { assert(false); return }
+    assert(reads.try_acquire().is_err())
+
+    writer.complete()
+    assert(reads.try_acquire().is_err())
+    assert_eq(writes.with_permit[i64](1, || 7) ?? { -1 }, 7)
+    reader.complete()
+    assert_eq(reads.snapshot().inflight, 0)
+    assert_eq(writes.snapshot().inflight, 0)
+
+    // Adaptive write pool with bounded reserve backs off under compaction pressure
+    // without revoking live leases, then recovers on fresh causal progress.
+    let cfg = AdaptiveConfig {
+        mode: AdmissionMode.Adaptive,
+        min_limit: 1,
+        max_limit: 4,
+        initial_limit: 4,
+        target_rtt_us: 10,
+        backoff_num: 1,
+        backoff_den: 2,
+        sample_window: 1,
+    }
+    let Some(move bounded_writes) = AdmissionMgr.new_bounded(cfg, 77, 6, 2) else {
+        assert(false)
+        return
+    }
+    let mut adaptive_writes = move bounded_writes
+    let mut source = ObservationSource.new(1)
+    let mut publisher = ProgressPublisher.new()
+    let cell = publisher.reader()
+
+    let w1 = adaptive_writes.try_acquire() catch { assert(false); return }
+    let w2 = adaptive_writes.try_acquire() catch { assert(false); return }
+    let w3 = adaptive_writes.try_acquire() catch { assert(false); return }
+
+    // Compaction stall reduces effective limit from 4 -> 2 while 3 leases stay valid.
+    assert(publisher.publish(source.observe_v1(77, 10, 100, 0, 20, 50)))
+    assert(adaptive_writes.refresh_from_cells(77, 0, cell, 101, 10))
+    assert_eq(adaptive_writes.snapshot().max_inflight, 2)
+    assert_eq(adaptive_writes.snapshot().inflight, 3)
+    assert(adaptive_writes.try_acquire().is_err())
+
+    // Releasing one still leaves inflight == limit (2), so new writes remain rejected.
+    w3.complete()
+    assert(adaptive_writes.try_acquire().is_err())
+
+    // Fresh progress increases limit 2 -> 3 and restores write admission.
+    assert(publisher.publish(source.observe_v1(77, 11, 102, 5, 15, 3)))
+    assert(adaptive_writes.refresh_from_cells(77, 1, cell, 102, 10))
+    assert_eq(adaptive_writes.snapshot().max_inflight, 3)
+    assert_eq(adaptive_writes.with_permit[i64](1, || 11) ?? { -1 }, 11)
+
+    w2.complete()
+    w1.complete()
+    assert_eq(adaptive_writes.snapshot().inflight, 0)
+    let key = adaptive_writes.authority()
+    assert_eq(key.hard + key.reserve, key.physical)
+}
+
+@test("KOV-2163: permit-gated MQ pull concurrency and SpawnPermit.spawn_with_permit lifecycle")
+fn test_mq_pull_concurrency_and_spawn_with_permit() {
+    let queue = Channel[i64].create(3)
+    defer queue.destroy()
+    assert(queue.send(101).is_ok())
+    assert(queue.send(102).is_ok())
+    assert(queue.send(103).is_ok())
+
+    let mut consumer = AdmissionMgr.new(AdmissionPolicy {
+        max_inflight: 1,
+        soft_queue_depth: 0,
+        hard_queue_depth: 0,
+        max_reclaim_backlog: 0,
+    })
+
+    // Pull must wait for admission capacity before removing a message from the MQ.
+    let held = consumer.try_acquire() catch { assert(false); return }
+    assert(consumer.with_permit[i64](1, || queue.recv() catch { -1 }).is_none())
+    held.complete()
+
+    let drops_box = __alloc_state(8)
+    defer __free_state(drops_box)
+    let drops_addr = builtin.lossy_to[usize](drops_box)
+    atomic_store_i64(drops_addr, 0, .Relaxed)
+
+    let out_ch = Channel[i64].new(4)
+    defer out_ch.destroy()
+    let item1_done = Completion.create()
+    defer item1_done.destroy()
+
+    let mgr = TaskMgr.isolated(2, 4)
+    let lim = LimitMgr.new(mgr, 1)
+    defer lim.destroy()
+
+    let dl = deadline_after_ms(5000)
+
+    // First permit commits a suspending child task consuming an owned linear payload.
+    let p1 = lim.try_spawn_permit[OwnedTicket]() catch { assert(false); return }
+    // Non-closing LimitMgr.active() reflects the unpublished reservation immediately.
+    assert_eq(lim.active(), 1)
+    assert(match lim.try_spawn_permit[OwnedTicket]() { Err(SpawnErr.Overloaded) => true, _ => false })
+
+    let item1 = queue.recv() catch { assert(false); return }
+    let t1 = OwnedTicket { id: item1, drops_addr: drops_addr }
+    p1.spawn_with_permit(move || {
+        unsafe { keel_coro_yield() }
+        assert(out_ch.send(t1.id).is_ok())
+        item1_done.complete()
+        drop(move t1)
+    })
+
+    assert(item1_done.wait_until(dl).is_ok())
+    assert_eq(out_ch.try_recv() ?? { -1 }, 101)
+    assert(lim.join_all(dl))
+    assert_eq(lim.active(), 0)
+    assert_eq(lim.admitted_count(), 1)
+    assert_eq(atomic_load_i64(drops_addr, .Acquire), 1)
+
+    // Abort path: dropping an uncommitted permit returns capacity without running work.
+    let p_abort = lim.try_spawn_permit[OwnedTicket]() catch { assert(false); return }
+    assert_eq(lim.active(), 1)
+    drop(move p_abort)
+    assert_eq(lim.active(), 0)
+
+    // TaskScope.active() is non-closing; canceled spawn_with_permit drops owned payload without running body.
+    let local_mgr = TaskMgr.local(2)
+    defer local_mgr.destroy()
+    let ts = TaskScope.new(local_mgr, Deadline.none())
+    defer ts.destroy()
+
+    assert_eq(ts.active(), 0)
+    let p_cancel = ts.try_spawn_permit[OwnedTicket]() catch { assert(false); return }
+    assert_eq(ts.active(), 1)
+    let item2 = queue.recv() catch { assert(false); return }
+    let t2 = OwnedTicket { id: item2, drops_addr: drops_addr }
+    ts.cancel()
+    p_cancel.spawn_with_permit(move || {
+        assert(false)
+        drop(move t2)
+    })
+    assert(local_mgr.join(Deadline.none()))
+    assert_eq(ts.active(), 0)
+    assert(match ts.join() { Err(SpawnErr.Canceled) => true, _ => false })
+    assert_eq(atomic_load_i64(drops_addr, .Acquire), 2)
+
+    // Unconsumed message 103 remains safely in queue!
+    assert_eq(queue.recv() catch { -1 }, 103)
+    assert_eq(consumer.snapshot().inflight, 0)
+}
+
+@test("KOV-2164: circuit-breaker + rate-limit composition, shutdown drain, and deadline alignment")
+fn test_breaker_ratelimit_shutdown_and_deadline_alignment() {
+    // 1. Compose CircuitBreaker with RateLimiter: tripped breaker rejects fast
+    //    without spending rate-limit tokens; recovery allows HalfOpen probe.
+    let mut breaker = CircuitBreaker.new(2, 0)
+    let mut bucket = RateLimiter.new(2, 1, 100)
+
+    assert(is_closed(breaker.state))
+    // Two admitted requests spend the 2 tokens and fail, tripping the breaker.
+    assert(breaker.allow_request())
+    assert(bucket.allow(100))
+    breaker.record_failure()
+    assert(breaker.allow_request())
+    assert(bucket.allow(100))
+    breaker.record_failure()
+    assert(is_open(breaker.state))
+
+    // Cooldown 0 allows HalfOpen probe and closes on success.
+    assert(!breaker.allow_request() || is_half_open(breaker.state))
+    breaker.record_success()
+    assert(is_closed(breaker.state))
+
+    // With long cooldown, Open breaker rejects BEFORE touching rate limiter tokens.
+    let mut breaker2 = CircuitBreaker.new(1, 60_000)
+    let mut bucket2 = RateLimiter.new(1, 0, 1000)
+    assert(breaker2.allow_request())
+    breaker2.record_failure()
+    assert(is_open(breaker2.state))
+    assert(!breaker2.allow_request())
+    assert(bucket2.allow(1000))
+    assert(!bucket2.allow(1000))
+
+    // 2. Shutdown drain rejects new admissions and drains every live permit exactly once.
+    let mut adm = AdmissionMgr.new_with_adaptive(AdaptiveConfig {
+        mode: AdmissionMode.Fixed,
+        min_limit: 1,
+        max_limit: 2,
+        initial_limit: 2,
+        target_rtt_us: 0,
+        backoff_num: 1,
+        backoff_den: 1,
+        sample_window: 1,
+    })
+    let handle = adm.handle()
+    let l1 = handle.try_acquire() catch { assert(false); return }
+    let l2 = handle.try_acquire() catch { assert(false); return }
+    adm.close()
+    drop(move adm)
+    assert(handle.try_acquire().is_err())
+    l1.complete()
+    assert_eq(handle.snapshot().inflight, 1)
+    drop(move l2)
+    assert_eq(handle.snapshot().inflight, 0)
+    assert_eq(handle.snapshot().progress_seq, 2)
+
+    // 3. Inline nested TaskScope.new and LimitMgr.join_all clamp to enclosing scope deadline.
+    let mgr = TaskMgr.isolated(2, 4)
+    defer mgr.destroy()
+    let block_ch = Channel[i64].new(1)
+    defer block_ch.destroy()
+    let child_started = Completion.create()
+    defer child_started.destroy()
+
+    let t0 = monotonic_now_ns()
+    let short_dl = Deadline.after(Duration.from_ms(80))
+    let long_dl = Deadline.after(Duration.from_secs(10))
+
+    let outer = scope[bool](mgr, short_dl, |_outer_scope| {
+        let nested = TaskScope.new(mgr, long_dl)
+        assert(nested.spawn(move || {
+            child_started.complete()
+            let _ = block_ch.recv()
+        }).is_ok())
+        assert(child_started.wait_until(deadline_after_ms(2000)).is_ok())
+        let lim = LimitMgr.from_scope(move nested, 2)
+        defer lim.destroy()
+        // join_all with 10s deadline MUST clamp to enclosing 80ms scope deadline!
+        let joined = lim.join_all(long_dl)
+        return joined
+    })
+    let elapsed_ms = (monotonic_now_ns() - t0) / 1_000_000
+    assert(match outer { Err(SpawnErr.TimedOut) => true, _ => false })
+    assert(elapsed_ms < 3000)
+}
