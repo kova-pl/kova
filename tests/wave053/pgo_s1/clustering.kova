@@ -1,0 +1,94 @@
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_FN_COLD, CbpirBlock, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
+    CbpirType, cbpir_validate_view,
+}
+import stage1.pir.cbpir_cgu.{
+    CbpirCguOptions, CBPIR_CGU_MODE_BALANCED, cbpir_partition_cgus_filtered,
+    cbpir_partition_profiled, cbpir_destroy_cgu_shards,
+}
+import stage1.pir.cbpir_pgo.{PgoDeclaration, cbpir_pgo_catalog}
+import stage1.pir.cbpir_pgo_plan.{PgoAffinity, PgoEvidence, CbpirPgoPlan, cbpir_pgo_layout}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+fn exercise(reverse: bool) -> Result[String, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let pkg = pool.intern_sym("std.example")?
+    let _ = pool.intern_type("void", CbpirType { kind: 1, flags: 0, tag_bits: 0, align: 1,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 })?
+    let allowed = DomainVec[bool].new()
+    defer allowed.drop()
+    for i in 0..40 {
+        let id = builtin.lossy_to[u32](i)
+        let number = if reverse && i != 0 { 40 - i } else { i }
+        let sym = pool.intern_sym("f" + fmt_i64(number))?
+        allowed.push(true)
+        pool.funcs.push(CbpirFuncDecl { name_sym: sym, link_sym: sym, export_sym: sym, ret_type: 0,
+            params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: if number == 39 { CBPIR_FN_COLD } else { 0 }, pod_index: id, effect_mask: 0 })
+        pool.pods.push(CbpirPod { fn_id: id, blocks_start: id, blocks_len: 1, insts_start: id, insts_len: 1,
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
+        let offset = pool.push_extra(0)?
+        pool.blocks.push(CbpirBlock { insts_start: offset, insts_len: 1, tail_inst: CBPIR_NONE,
+            flags: 1, cleanups_start: 0, cleanups_len: 0 })
+        pool.insts.push(CbpirInst { opcode: 20, flags: 0, type_id: 0, result_id: CBPIR_NONE,
+            op0: CBPIR_NONE, op1: 0, op2: 0, scope_id: CBPIR_NONE, span_id: id })
+    }
+    let blob = pool.serialize(0, pkg, 0, false)?
+    defer blob.drop()
+    let view = cbpir_validate_view(blob)?
+    let meta = DomainMap[i64, PgoDeclaration].new()
+    defer meta.drop()
+    let cat = cbpir_pgo_catalog(blob, meta)?
+    defer cat.destroy()
+    let plan = CbpirPgoPlan.create(cat.digest)
+    defer plan.destroy()
+    let mut caller = ""
+    let mut callee = ""
+    for i in 0..cat.functions.len() {
+        let r = cat.functions.index_get(i)
+        if r.symbol == "f0" { caller = r.sym_hash }
+        if r.symbol == "f1" { callee = r.sym_hash }
+        plan.counts.push(1000)
+        plan.evidence.push(PgoEvidence { site: cat.sites.index_get(i), source: 1, quality: 0,
+            observations: 1000, lost: 0, first: i, count: 1, absent: false })
+    }
+    plan.affinity.push(PgoAffinity { caller: caller, callee: callee, calls: 900, estimated: false })
+    let order = cbpir_pgo_layout(cat, plan, 0)?
+    defer order.drop()
+    assert(order.len() == 40 && order.index_get(39).tier == 3 && order.index_get(39).conflict)
+    let mut options = CbpirCguOptions.defaults()
+    options.mode = CBPIR_CGU_MODE_BALANCED
+    for n in [1, 2, 8, 32] {
+        let original = cbpir_partition_cgus_filtered(view, n, options, allowed)?
+        defer cbpir_destroy_cgu_shards(original)
+        assert(original.len() == n)
+        let shards = cbpir_partition_profiled(view, n, options, allowed, cat, plan)?
+        defer cbpir_destroy_cgu_shards(shards)
+        let again = cbpir_pgo_catalog(blob, meta)?
+        defer again.destroy()
+        assert(again.digest == cat.digest && shards.len() == n)
+        let mut count: i64 = 0
+        for j in 0..shards.len() {
+            let sh = shards.index_get(j)
+            assert(sh.defines_vtables == (j == 0))
+            for k in 0..sh.fn_ids.len() {
+                let id = sh.fn_ids.index_get(k)
+                if id == 0 || id == (if reverse { 39 } else { 1 }) { assert(j == 0) }
+                if k != 0 { assert(sh.fn_ids.index_get(k - 1) < id) }
+                count += 1
+            }
+        }
+        assert(count == 40)
+    }
+    return Ok(cat.digest)
+}
+
+pub fn main() -> i32 {
+    let a = exercise(false) catch err { println(err); return 1 }
+    let b = exercise(true) catch err { println(err); return 1 }
+    assert(a == b)
+    return 0
+}

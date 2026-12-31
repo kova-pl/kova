@@ -5,6 +5,8 @@ package stage1.pir.cbpir_cgu
 
 import std.internal.rt.{byte_slice_raw}
 import stage1.compile_baseline.cgu_partition.{r20_assign_hash_bucket}
+import stage1.pir.cbpir_pgo.{PgoCatalog}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, cbpir_pgo_layout}
 import stage1.pir.cbpir_format.{
     CbpirConst, CbpirFuncDecl, CBPIR_PAYLOAD_OFFSET,
     CBPIR_TY_CLOSURE, CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR, CBPIR_TY_STRING, CBPIR_TY_STRUCT,
@@ -1424,7 +1426,7 @@ fn cgu_expand_inline(view: CbpirView, shards: DomainVec[CbpirCguShard],
 }
 
 fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: CbpirCguOptions,
-                                  reachable: DomainVec[bool]) -> Result[DomainVec[CbpirCguShard], String] {
+                                  reachable: DomainVec[bool], placement: Option[DomainMap[i64, i64]]) -> Result[DomainVec[CbpirCguShard], String] {
     let hdr = view.header
     let fn_count = view.counts[6]
 
@@ -1547,9 +1549,15 @@ fn cbpir_partition_cgus_with_mask(view: CbpirView, max_cgus: i64, options: Cbpir
     while i < defined.len() {
         let item = defined.index_get(i)
         let mut target: i64 = 0
+        let mut cluster: i64 = -1
+        if let Some(assignments) = placement {
+            cluster = assignments.get(builtin.to[i64](item.fn_id)) ?? -1
+        }
         // qbuild_batch_monos takes its inline providers from shard zero.
         if shard_count <= 1 || item.is_entry || (item.shared_mono && !local_inline.is_empty()) {
             target = 0
+        } else if cluster >= 0 {
+            target = cluster % shard_count
         } else if use_balanced {
             // Greedy lowest-weight bucket (deterministic tie-break by lowest shard_id).
             let mut best: i64 = 0
@@ -1706,13 +1714,29 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
 pub fn cbpir_partition_view(view: CbpirView, max_cgus: i64, options: CbpirCguOptions) -> Result[DomainVec[CbpirCguShard], String] {
     let reachable = cbpir_compute_reachable_fns(view)?
     defer reachable.drop()
-    return cbpir_partition_cgus_with_mask(view, max_cgus, options, reachable)
+    return cbpir_partition_cgus_with_mask(view, max_cgus, options, reachable, None)
+}
+
+// Apply placement before expanding inline replicas and sorting FuncIds.
+// The caller passes the same reachability mask used to freeze the catalog.
+pub fn cbpir_partition_profiled(view: CbpirView, max_cgus: i64, options: CbpirCguOptions,
+                                allowed: DomainVec[bool], cat: PgoCatalog,
+                                plan: CbpirPgoPlan) -> Result[DomainVec[CbpirCguShard], String] {
+    let layout = cbpir_pgo_layout(cat, plan, view.header.entry_fn_id)?
+    defer layout.drop()
+    let placements = DomainMap[i64, i64].new()
+    defer placements.drop()
+    for i in 0..layout.len() {
+        let item = layout.index_get(i)
+        if item.tier != 2 { let _ = placements.insert(builtin.to[i64](item.id), item.cluster) }
+    }
+    return cbpir_partition_cgus_with_mask(view, max_cgus, options, allowed, Some(placements))
 }
 
 // Deterministic CGU partitioner restricted to a whole-program cross-package reachable mask.
 pub fn cbpir_partition_cgus_filtered(view: CbpirView, max_cgus: i64, options: CbpirCguOptions,
                                      allowed_fns: DomainVec[bool]) -> Result[DomainVec[CbpirCguShard], String] {
-    return cbpir_partition_cgus_with_mask(view, max_cgus, options, allowed_fns)
+    return cbpir_partition_cgus_with_mask(view, max_cgus, options, allowed_fns, None)
 }
 
 pub struct CbpirBackendShard {
