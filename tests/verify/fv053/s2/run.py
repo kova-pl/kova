@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parent
 KOVA = os.environ["KOVA_BIN"]
@@ -11,7 +12,7 @@ KOVA = os.environ["KOVA_BIN"]
 def verify(path, *options, expected="proved"):
     cmd = [KOVA, "verify", "--json", *options, ROOT / path]
     run = subprocess.run(cmd, capture_output=True, timeout=240)
-    assert run.returncode == (0 if expected == "proved" else 10), (cmd, run.stderr, run.stdout[-1500:])
+    assert run.returncode == (0 if expected == "proved" else 10), (cmd, run.stderr, run.stdout[1100:1700])
     report = json.loads(run.stdout)
     assert report["status"] == expected and report["results"], report
     return report["results"]
@@ -42,3 +43,24 @@ bounded = differential("loops/frontier_test.kova", "--unroll", "3")
 assert all(v["proof_mode"] == "bounded" for v in bounded)
 bad = verify("loops/negative.kova", "--unroll", "3", expected="failed")
 assert failures(bad) == [("exceeds", "bounded_unroll_limit"), ("guard_traps", "div_by_zero")], failures(bad)
+
+paths = verify("invariants/paths.kova", expected="failed")
+assert failures(paths) == [
+    ("siblings", "ctor_invariant_1"),
+    ("siblings", "ctor_invariant_right_1"),
+    ("siblings", "return_edge_invariant_right_1"),
+    ("local_only", "ctor_invariant_1"),
+]
+assert any(v["goal"] == "return_edge_invariant_left_1" for v in paths)
+recursive = verify("invariants/recursive.kova", expected="unknown")
+assert "recursive_invariant_summary_missing" in recursive[0]["detail"]
+
+# Exceed the declaration budget without relying on parser nesting limits.
+
+with tempfile.TemporaryDirectory() as tmp:
+    source = Path(tmp) / "budget.kova"
+    source.write_text("package budget\n@invariant(self.n >= 0)\nstruct N0 { n: i64 }\n" +
+                      "".join(f"struct N{i} {{ next: N{i-1} }}\n" for i in range(1, 258)) +
+                      "@ensures(result == 1)\nfn depth257(x: N257) -> i64 { return 1 }\n")
+    budget = verify(source, expected="unknown")
+    assert "invariant_materialization_budget" in budget[0]["detail"]
