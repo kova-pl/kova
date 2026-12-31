@@ -149,6 +149,33 @@ static void endpoint_lifetime(void) {
     keel_sl_sched_destroy(sl);
 }
 
+static void expired(void* arg, keel_io_err_t status) {
+    assert(status == KEEL_IO_OK);
+    ++*(unsigned*)arg;
+}
+
+static void bounded_expiry(void) {
+    keel_reactor_t* r = kova_reactor_local_create();
+    assert(r);
+    unsigned count = 0;
+    keel_reactor_timer_t* timers[96];
+    for (unsigned i = 0; i < 96; ++i) {
+        assert(!keel_reactor_sleep_async(r, 1000000, NULL, expired, &count, timers+i));
+        assert(timers[i]);
+    }
+    uint64_t end = keel_monotonic_now_ns() + 1000000;
+    while (keel_monotonic_now_ns() < end) keel_wait_spin_yield();
+    // Both the pre-poll and post-poll passes have a 32-entry limit.
+    assert(kova_reactor_local_turn(r, 0));
+    assert(count <= 64);
+    while (count < 96) {
+        assert(keel_monotonic_now_ns() < end + 5000000000ULL);
+        assert(kova_reactor_local_turn(r, 0));
+    }
+    for (unsigned i = 0; i < 96; ++i) keel_reactor_timer_release(timers[i]);
+    keel_reactor_destroy(r);
+}
+
 int main(void) {
     int64_t manager = keel_vthread_local_create(4);
     assert(manager && kova_vthread_next_deadline(manager) == UINT64_MAX);
@@ -183,6 +210,7 @@ int main(void) {
     assert(calls == 70);
     kova_tpc_release_endpoint(shard);
     keel_local_sched_destroy(owner);
+    bounded_expiry();
     endpoint_lifetime();
     native_wake();
     channel_wake();

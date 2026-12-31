@@ -10,6 +10,7 @@ import rt.io.watch.{put,
     WATCH_INSTALLED,
 
     Shard, ReactorWait, KQUEUE, WSAPOLL, at, nil, dispatch_ready, expire, fd_bucket,
+    service_drain, complete, refresh,
     finish_closes, keel_monotonic_now_ns, remove_change, watch_events,
 }
 
@@ -101,8 +102,33 @@ fn capacity(shard: *mut Shard, needed: usize) -> bool {
     }
 }
 
-fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> bool {
+// Closing watches retain ownership of their timers until service_drain
+// unlinks them. Keep their overdue root visible for a nonblocking retry.
+pub fn expire_local(shard: *mut Shard, batch: *mut *mut ReactorWait) {
+    let start = unsafe { keel_monotonic_now_ns() }
+    service_drain(shard, batch)
+    let mut count = 0
     unsafe {
+        while count < 32 && builtin.addr((*shard).timers) != 0 {
+            let now = keel_monotonic_now_ns()
+            let wait = (*shard).timers
+            if (*wait).deadline > now || now - start >= 10000 { break }
+            let watch = (*wait).watch
+            if builtin.addr(watch) != 0 && (*watch).closing {
+                (*shard).timers = nil[ReactorWait]()
+                break
+            }
+            complete(wait, (*wait).timer_result, batch)
+            if builtin.addr(watch) != 0 { refresh(shard, watch) }
+            count += 1
+        }
+    }
+}
+
+pub fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait, local: bool) -> bool {
+    unsafe {
+        (*shard).drained = false
+        let delay: u64 = if builtin.addr((*shard).drain_head) != 0 { 0 } else { ns }
         let watch_count = (*shard).count
         if watch_count >= MAX_WSAPOLL_FDS { return false }
         let upper_bound = watch_count + 1
@@ -131,7 +157,7 @@ fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> boo
         keel_os_mutex_unlock(gate)
         // A failed UDP control send must not strand a remote close
         // waiting for this snapshot to retire.
-        let limit: u64 = if ns > CONTROL_RECHECK_NS { CONTROL_RECHECK_NS } else { ns }
+        let limit: u64 = if delay > CONTROL_RECHECK_NS { CONTROL_RECHECK_NS } else { delay }
         let ready = kova_pal_wsapoll(storage, at[PollEvent](base), count as u32, limit)
         kova_pal_io_record_poll(limit == 0, ready == 0)
         keel_os_mutex_lock(gate)
@@ -139,7 +165,8 @@ fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> boo
         finish_closes(shard)
         if (*shard).stopping { return false }
         if ready < 0 { return ready == -2 }
-        expire(shard, keel_monotonic_now_ns(), wakes)
+        if local { expire_local(shard, wakes) }
+        else { expire(shard, keel_monotonic_now_ns(), wakes) }
         let mut i: i32 = 0
         while i < ready {
             let event = *event_at(base, i as usize)
@@ -197,9 +224,7 @@ pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
                  storage: *mut PollStorage) -> bool {
     unsafe {
         if (*shard).kind == WSAPOLL {
-            (*shard).drained = false
-            let delay: u64 = if builtin.addr((*shard).drain_head) != 0 { 0 } else { ns }
-            return windows_poll(shard, delay, wakes)
+            return windows_poll(shard, ns, wakes, (*shard).owner != 0)
         }
         let ready = poll_ready(shard, ns, storage)
         if ready == POLL_INTERRUPTED { return true }

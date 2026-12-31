@@ -3,10 +3,10 @@
 package rt.io.reactor_local
 
 import rt.io.reactor_native.{shard_at, kova_core_os_thread_id, finish_driver}
-import rt.io.poll.{PollStorage, poll_storage, poll_turn, poll_ready, poll_event,
+import rt.io.poll.{PollStorage, poll_storage, windows_poll, expire_local, poll_ready, poll_event,
     POLL_EVENT_BATCH, POLL_INTERRUPTED}
 import rt.io.watch.{ReactorWait, Shard, nil, at, put, SHARD_DRIVING, SHARD_STOPPING,
-    SHARD_CANCELED, INFINITE, WSAPOLL, IO_OK, dispatch_ready, service_drain, complete, refresh,
+    SHARD_CANCELED, INFINITE, WSAPOLL, IO_OK, dispatch_ready,
     keel_monotonic_now_ns, wake_waiters, kova_pal_poll_signal}
 import rt.sync.os_mutex.{keel_os_mutex_lock, keel_os_mutex_unlock}
 
@@ -47,29 +47,6 @@ fn dispatch_local_ready(shard: *mut Shard, ready: i32, storage: *mut PollStorage
     }
 }
 
-// Closing watches retain ownership of their timers until service_drain
-// unlinks them. Keep their overdue root visible for a nonblocking retry.
-fn expire_local(shard: *mut Shard, batch: *mut *mut ReactorWait) {
-    let start = unsafe { keel_monotonic_now_ns() }
-    service_drain(shard, batch)
-    let mut count = 0
-    unsafe {
-        while count < 32 && builtin.addr((*shard).timers) != 0 {
-            let now = keel_monotonic_now_ns()
-            let wait = (*shard).timers
-            if (*wait).deadline > now || now - start >= 10000 { break }
-            let watch = (*wait).watch
-            if builtin.addr(watch) != 0 && (*watch).closing {
-                (*shard).timers = nil[ReactorWait]()
-                break
-            }
-            complete(wait, (*wait).timer_result, batch)
-            if builtin.addr(watch) != 0 { refresh(shard, watch) }
-            count += 1
-        }
-    }
-}
-
 // kqueue/epoll polls one bounded batch and appends unique ready waiters
 // directly to the shard-local ready chain. A watch that reports read and
 // write readiness in the same batch is delivered once with the merged mask.
@@ -93,7 +70,7 @@ fn local_batch(shard: *mut Shard, limit_ns: u64, batch: *mut *mut ReactorWait,
         let delay: u64 = if builtin.addr(first) == 0 { INFINITE }
             else if (*first).deadline <= now { 0 } else { (*first).deadline - now }
         let interval: u64 = if builtin.addr(*batch) != 0 || builtin.addr((*shard).drain_head) != 0 { 0 } else if delay < limit_ns { delay } else { limit_ns }
-        if (*shard).kind == WSAPOLL { return poll_turn(shard, interval, batch, storage) }
+        if (*shard).kind == WSAPOLL { return windows_poll(shard, interval, batch, true) }
         let ready = poll_ready(shard, interval, storage)
         if ready == POLL_INTERRUPTED { return true }
         if ready < 0 { return false }
