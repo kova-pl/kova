@@ -13,8 +13,6 @@ import stage1.direct_aarch64.arm64_isa.{
 import stage1.storage.vec.{DomainVec}
 
 // Physical home of a local binding or parameter (stack slot vs callee-saved GPR/FPR).
-// W1-C keeps scalar promotion disabled (all locals stay `Stack(off)`); W2-B/W2-C consume
-// these accessors without duplicating physical storage logic.
 pub enum LocalStorage {
     Stack(i32),
     Gpr(Reg),
@@ -43,8 +41,33 @@ impl LocalStorage {
     }
 }
 
+// Non-negative values represent stack slot offsets `[sp, #off]`.
+// Negative sentinel ranges encode promoted callee-saved registers without
+// altering `LocalSlot`: GPR `x19..x28` -> `-(100 + raw)`, FPR `d8..d15` -> `-(200 + raw)`.
+pub fn encode_local_storage(loc: LocalStorage) -> i32 {
+    return match loc {
+        LocalStorage.Stack(off) => off,
+        LocalStorage.Gpr(r) => -(100 + builtin.to[i32](r.raw)),
+        LocalStorage.Fpr(fr) => -(200 + builtin.to[i32](fr.raw)),
+    }
+}
+
 pub fn local_slot_storage(slot_off: i32) -> LocalStorage {
+    if slot_off <= -200 && slot_off >= -231 {
+        return LocalStorage.Fpr(FReg { raw: builtin.truncate[u8](-(slot_off + 200)) })
+    }
+    if slot_off <= -100 && slot_off >= -131 {
+        return LocalStorage.Gpr(Reg { raw: builtin.truncate[u8](-(slot_off + 100)) })
+    }
     return LocalStorage.Stack(slot_off)
+}
+
+pub fn is_callee_saved_gp(r: Reg) -> bool {
+    return r.raw >= 19 && r.raw <= 28
+}
+
+pub fn is_callee_saved_fp(r: FReg) -> bool {
+    return r.raw >= 8 && r.raw <= 15
 }
 
 // Strongly-typed value location during single-pass lowering.
@@ -71,6 +94,16 @@ const RA_CACHE_SIGNED: i64 = 7
 
 pub struct RegAlloc {
     st: DomainVec[i64],
+    promo_locals: DomainVec[i64],   // stride 3: [name_sym, encoded_storage, dwarf_reg]
+    promo_for_ends: DomainVec[i64], // stride 2: [inst_local, encoded_storage]
+}
+
+pub fn is_callee_saved_op(op: Operand) -> bool {
+    return match op {
+        Operand.Reg(r, _, _) => is_callee_saved_gp(r),
+        Operand.FReg(f, _) => is_callee_saved_fp(f),
+        _ => false,
+    }
 }
 
 // X14 and X15 are reserved for aggregate copy loops.
@@ -99,11 +132,61 @@ impl RegAlloc {
     pub fn new() -> RegAlloc {
         let st = DomainVec[i64].new()
         for _ in 0..8 { st.push(0) }
-        return RegAlloc { st: st }
+        return RegAlloc {
+            st: st,
+            promo_locals: DomainVec[i64].new(),
+            promo_for_ends: DomainVec[i64].new(),
+        }
     }
 
     pub fn destroy(self) {
         self.st.drop()
+        self.promo_locals.drop()
+        self.promo_for_ends.drop()
+    }
+
+    pub fn set_promoted_local(self, name_sym: u32, storage: LocalStorage, dwarf_reg: i32) {
+        let mut p = self.promo_locals
+        p.push(a64_u32_i64(name_sym))
+        p.push(builtin.to[i64](encode_local_storage(storage)))
+        p.push(builtin.to[i64](dwarf_reg))
+    }
+
+    pub fn promoted_local(self, name_sym: u32) -> Option[(LocalStorage, i32)] {
+        let n = self.promo_locals.len()
+        if n == 0 { return None }
+        let key = a64_u32_i64(name_sym)
+        let mut i: i64 = 0
+        while i + 2 < n {
+            if self.promo_locals.index_get(i) == key {
+                let enc = builtin.truncate[i32](self.promo_locals.index_get(i + 1))
+                let dreg = builtin.truncate[i32](self.promo_locals.index_get(i + 2))
+                return Some((local_slot_storage(enc), dreg))
+            }
+            i += 3
+        }
+        return None
+    }
+
+    pub fn set_promoted_for_end(self, inst_local: u32, storage: LocalStorage) {
+        let mut p = self.promo_for_ends
+        p.push(a64_u32_i64(inst_local))
+        p.push(builtin.to[i64](encode_local_storage(storage)))
+    }
+
+    pub fn promoted_for_end(self, inst_local: u32) -> Option[LocalStorage] {
+        let n = self.promo_for_ends.len()
+        if n == 0 { return None }
+        let key = a64_u32_i64(inst_local)
+        let mut i: i64 = 0
+        while i + 1 < n {
+            if self.promo_for_ends.index_get(i) == key {
+                let enc = builtin.truncate[i32](self.promo_for_ends.index_get(i + 1))
+                return Some(local_slot_storage(enc))
+            }
+            i += 2
+        }
+        return None
     }
 
     fn gp_used(self) -> u32 { return a64_i64_u32(self.st.index_get(RA_GP_USED)) }

@@ -21,19 +21,22 @@ import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
     CodeBuf, Cond, SP, V0, X0, X1, X8, X16, X17, XZR,
 }
-import stage1.direct_aarch64.arm64_lower_body.{closure_thunk_name, eval_val, lower_inst, lower_structured_block, record_line, record_slot}
+import stage1.direct_aarch64.arm64_lower_body.{
+    closure_thunk_name, eval_val, lower_inst, lower_structured_block, record_line, record_slot, record_slot_reg,
+}
 import stage1.direct_aarch64.arm64_lower_ops.{
     CleanupEntry, EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PhiIncoming,
 }
 import stage1.direct_aarch64.arm64_hotpatch.{indirect_externals}
 import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
-import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
+import stage1.direct_aarch64.arm64_promotion.{analyze_arm64_promotions}
+import stage1.direct_aarch64.arm64_regalloc.{LocalStorage, Operand, RegAlloc, encode_local_storage, local_slot_storage}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_WEAK_ODR, CBPIR_FN_IMPORTED, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL, CBPIR_GLOBAL_CTX_KEY,
     CBPIR_GLOBAL_CTX_SLOT, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_TLS, CBPIR_NONE,
     CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_PARAM,
-    CBPIR_OP_FN_ADDR, CBPIR_TY_CLOSURE, CBPIR_OP_PHI, CBPIR_OP_SWITCH, CBPIR_OP_VAR, CbpirGlobal, CbpirPod,
+    CBPIR_OP_FN_ADDR, CBPIR_TY_BOOL, CBPIR_TY_CLOSURE, CBPIR_OP_PHI, CBPIR_OP_SWITCH, CBPIR_OP_VAR, CbpirGlobal, CbpirPod,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -1020,9 +1023,15 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         }
     }
 
-    // Prologue: canonical `Arm64FramePlan` (G=0, F=0 by default in W1-C).
+    // One-way pipeline: Value Analysis -> Promotion Select -> Frame Plan -> Emit -> Unwind.
+    let large_abi = fn_uses_large_agg_abi(cur, fd)?
+    let promo_plan = analyze_arm64_promotions(cur, fd, pod, is_raw_ssa, large_abi, fctx.result_to_inst)?
+    defer promo_plan.destroy()
+    promo_plan.apply_to_regalloc(fctx.ra)
+
+    // Prologue: canonical `Arm64FramePlan` with exact promoted `(G, F)` callee-saved pairs.
     // Reserves an 8-byte (2-inst) `sub sp, sp, #frame` slot patched after body lowering.
-    let prolog_plan = Arm64FramePlan.fp_only(0)?
+    let prolog_plan = Arm64FramePlan.create(promo_plan.gpr_pairs, promo_plan.fp_pairs, 0)?
     let frame_events = DomainVec[ObjFrameEvent].new()
     defer frame_events.drop()
     let (sub_sp_at, prolog_size) = prolog_plan.emit_prologue_reservable(fctx.code, frame_events)?
@@ -1031,7 +1040,6 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     defer results.drop()
     let params = DomainVec[AbiLeaf].new()
     defer params.drop()
-    let large_abi = fn_uses_large_agg_abi(cur, fd)?
     let large_sret = large_abi && (is_large_kova_agg(cur, fd.ret_type)?)
     if !ret_l.is_void {
         let rs = fctx.ra.alloc_slot(ret_l.size, ret_l.align)
@@ -1050,6 +1058,14 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     defer large_param_dsts.drop()
     let large_param_sizes = DomainVec[i64].new()
     defer large_param_sizes.drop()
+    let promo_param_slots = DomainVec[i32].new()
+    defer promo_param_slots.drop()
+    let promo_param_storages = DomainVec[i32].new()
+    defer promo_param_storages.drop()
+    let promo_param_sizes = DomainVec[i64].new()
+    defer promo_param_sizes.drop()
+    let promo_param_flags = DomainVec[u8].new() // bit0=is_float, bit1=is_signed, bit2=is_bool
+    defer promo_param_flags.drop()
     let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     for pi in 0..a64_u32_i64(fd.params_len) {
         let pm = cur.field_row(a64_u32_i64(fd.params_start) + pi)?
@@ -1066,16 +1082,44 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         } else {
             abi_value(cur, params, if addr { CBPIR_NONE } else { pm.type_id }, slot, false, false)?
         }
-        fctx.param_slots.push(slot)
-        fctx.param_types.push(pm.type_id)
-        if pm.name_sym != CBPIR_NONE {
-            if !addr && unit.debug_files.len() > 0 {
-                record_slot(unit, cur.sym_str(pm.name_sym)?, slot, true)
+        let mut promo_info: Option[(LocalStorage, i32)] = None
+        if !addr && !large_param && pm.name_sym != CBPIR_NONE {
+            if let Some((st, dreg)) = fctx.ra.promoted_local(pm.name_sym) {
+                if st.is_reg() { promo_info = Some((st, dreg)) }
+            }
+        }
+        if let Some((st, dreg)) = promo_info {
+            let enc = encode_local_storage(st)
+            let is_bool = (cur.type_row(pm.type_id)?).kind == CBPIR_TY_BOOL
+            let mut flags: u8 = 0
+            if pl.is_float { flags |= 1 }
+            if pl.is_signed { flags |= 2 }
+            if is_bool { flags |= 4 }
+            promo_param_slots.push(slot)
+            promo_param_storages.push(enc)
+            promo_param_sizes.push(pl.size)
+            promo_param_flags.push(flags)
+            fctx.param_slots.push(enc)
+            fctx.param_types.push(pm.type_id)
+            if unit.debug_files.len() > 0 {
+                record_slot_reg(unit, cur.sym_str(pm.name_sym)?, dreg, true)
             }
             fctx.locals.push(LocalSlot {
-                name_sym: pm.name_sym, slot_off: slot, type_id: pm.type_id, size: pl.size,
-                is_float: pl.is_float, is_signed: pl.is_signed, is_ptr_indirect: addr,
+                name_sym: pm.name_sym, slot_off: enc, type_id: pm.type_id, size: pl.size,
+                is_float: pl.is_float, is_signed: pl.is_signed, is_ptr_indirect: false,
             })
+        } else {
+            fctx.param_slots.push(slot)
+            fctx.param_types.push(pm.type_id)
+            if pm.name_sym != CBPIR_NONE {
+                if !addr && unit.debug_files.len() > 0 {
+                    record_slot(unit, cur.sym_str(pm.name_sym)?, slot, true)
+                }
+                fctx.locals.push(LocalSlot {
+                    name_sym: pm.name_sym, slot_off: slot, type_id: pm.type_id, size: pl.size,
+                    is_float: pl.is_float, is_signed: pl.is_signed, is_ptr_indirect: addr,
+                })
+            }
         }
     }
     abi_transfer(fctx.code, params, is_macos, true, 0, false)
@@ -1083,6 +1127,27 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         fctx.code.ldr_uoff(X17, SP, builtin.to[i64](large_param_ptrs.index_get(li)), 8, false)
         fctx.code.compute_addr(X16, SP, builtin.to[i64](large_param_dsts.index_get(li)))
         fctx.ra.emit_memcpy_regs(fctx.code, X16, X17, large_param_sizes.index_get(li))
+    }
+    // Load each promoted scalar parameter into its authoritative callee-saved register once.
+    for pp in 0..promo_param_slots.len() {
+        let staging = promo_param_slots.index_get(pp)
+        let enc = promo_param_storages.index_get(pp)
+        let sz = promo_param_sizes.index_get(pp)
+        let flags = promo_param_flags.index_get(pp)
+        let is_float = (flags & 1) != 0
+        let is_signed = (flags & 2) != 0
+        let is_bool = (flags & 4) != 0
+        match local_slot_storage(enc) {
+            LocalStorage.Gpr(r) => {
+                fctx.code.ldr_uoff(r, SP, builtin.to[i64](staging), sz, is_signed)
+                if is_bool { fctx.code.and_imm1(r, r) }
+            },
+            LocalStorage.Fpr(fr) => {
+                let _ = is_float
+                fctx.code.ldr_fp_uoff(fr, SP, builtin.to[i64](staging), sz == 8)
+            },
+            _ => {},
+        }
     }
 
     let blocks_len = a64_u32_i64(pod.blocks_len)
@@ -1109,8 +1174,10 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     let mut locals = unit.debug_locals
     for i in first_local..locals.len() {
         let mut local = locals.index_get(i)
-        local.frame_offset -= final_plan.local_frame_bytes + builtin.to[i64](final_plan.callee_save_bytes())
-        locals.index_set(i, local)
+        if local.loc.is_none() {
+            local.frame_offset -= final_plan.local_frame_bytes + builtin.to[i64](final_plan.callee_save_bytes())
+            locals.index_set(i, local)
+        }
     }
     fctx.code.patch_sub_sp_pair(sub_sp_at, final_plan.local_frame_bytes)?
     let _ = shift_frame_and_debug_pcs(unit, fctx.code.base_offset, first_line, frame_events, fctx.code)?
