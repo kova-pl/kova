@@ -1,5 +1,7 @@
 package kova_verify
 
+import std.fs.{read_to_string, path_join}
+import std.process.{env_or}
 import std.collections.{Vec}
 import std.testing.sim.{SimUniverse, DecisionLog, STEP_TASK}
 import std.time.{Duration, now_mono_ns}
@@ -105,6 +107,7 @@ pub struct ReplayBudget {
 }
 
 struct LockAdapter {
+    source_identity: String,
     fixed: bool,
     stutter: bool,
     lock: BrokenLock,
@@ -122,7 +125,7 @@ impl SimSutAdapter for LockAdapter {
         return if self.fixed { "broken_lock.FixedLockAdapter" } else { "broken_lock.BrokenLockAdapter" }
     }
     pub fn implementation_digest(self) -> String {
-        return sha256_hex("be56b925bec2ce9c5874078413173b86c1cf3f996f3304c760ce6422ffc3cbef" + ":" + self.adapter_id())
+        return sha256_hex(self.source_identity + ":" + self.adapter_id())
     }
     pub fn refinement_map_digest(self) -> String { return self.mapping }
     pub fn reset(mut self, seed: u64, sim: SimUniverse) -> Result[void,String] {
@@ -322,7 +325,11 @@ fn resolve_lock(raw: String, m: SystemModel, files: Artifacts) -> Result[LockAda
     let fixed = id == "broken_lock.FixedLockAdapter"
     let cycle = j_get(a,a.root,"cycle")
     let stutter = j_get_str(a,cycle,"close_action") == "Stuttering" && j_get_str(a,cycle,"method") == "stutter"
-    let adapter = LockAdapter { fixed:fixed, stutter:stutter, mapping:blake3_hex(raw), lock:BrokenLock { alice:false,bob:false }, node:-1,event:"" }
+    let dir = path_join(env_or("KOVA_SOURCE_ROOT","."),"tools/kova_verify")
+    let lock_source = read_to_string(path_join(dir,"broken_lock.kova")) catch { return Err("missing lock source") }
+    let adapter_source = read_to_string(path_join(dir,"sim_sut_adapter.kova")) catch { return Err("missing adapter source") }
+    let identity = sha256_hex(lock_source) + ":" + sha256_hex(adapter_source)
+    let adapter = LockAdapter { source_identity:identity, fixed:fixed, stutter:stutter, mapping:blake3_hex(raw), lock:BrokenLock { alice:false,bob:false }, node:-1,event:"" }
     let vars = j_get(a,a.root,"variables")
     let actions = j_get(a,a.root,"actions")
     let properties = j_get(a,a.root,"properties")

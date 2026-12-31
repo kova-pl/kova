@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 import subprocess
 import tempfile
 import unittest
@@ -25,12 +26,25 @@ class Replay(unittest.TestCase):
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
         return json.loads(p.stdout)
 
+    def test_changed_implementation_rejects_stale_map(self):
+        folder = self.out / "tools/kova_verify"
+        folder.mkdir(parents=True)
+        names = ("broken_lock.kova", "sim_sut_adapter.kova")
+        with patch.dict(os.environ, KOVA_SOURCE_ROOT=str(self.out)):
+            for changed in (None, *names):
+                for name in names:
+                    src = HERE.parents[3] / "tools/kova_verify" / name
+                    (folder / name).write_bytes(src.read_bytes() + (b"\n" if name == changed else b""))
+                self.invoke("sim-replay", MODEL, LOG, HERE / "broken.json", code=2 if changed else 0)
+
     def test_pair(self):
         for name, status, divergence in (("broken", "reproduced", None), ("fixed", "diverged", 2)):
             path = HERE / (name + ".json")
             mapping = json.loads(path.read_bytes())
             source = HERE.parents[3] / "tools/kova_verify/broken_lock.kova"
-            identity = hashlib.sha256(source.read_bytes()).hexdigest() + ":" + mapping["adapter"]
+            hashes = [hashlib.sha256(f.read_bytes()).hexdigest()
+                      for f in (source, source.with_name("sim_sut_adapter.kova"))]
+            identity = ":".join([*hashes, mapping["adapter"]])
             self.assertEqual(hashlib.sha256(identity.encode()).hexdigest(), mapping["implementation_digest"])
             r = self.invoke("sim-replay", MODEL, LOG, path)
             self.assertEqual(r["status"], status)
