@@ -151,6 +151,7 @@ static void flight_stop_watchdog(void) {
 }
 
 keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_t** out) {
+    if (!out) return NULL;
     keel_obs_flight_start();
     pthread_mutex_lock(&flight_lock);
     keel_obs_shm_header_t* hdr = process_flight.hdr;
@@ -183,5 +184,6 @@ keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_
 }
 
 void keel_obs_flight_detach(keel_flight_carrier_state_t* state) {
+    if (!state) return;
     atomic_store_explicit(&state->registered, 0u, memory_order_release);
 }
