@@ -4,6 +4,7 @@
 #include "kova/runtime/rt_perf_counters.h"
 #include "rt_alloc_alignment.h"
 #include "rt_execution_facts.h"
+#include "obs_runtime_hooks.h"
 #include "rt_causal_internal.h"
 #include "rt_mem_internal.h"
 #include "rt_sched_internal.h"
@@ -1729,9 +1730,8 @@ static void sl_task_reset_linked_reuse(void* sched, sl_task_view_t* view,
     atomic_store_explicit(&t->run.wait_armed, 0u, memory_order_relaxed);
     atomic_store_explicit(&t->run.destroying, 0u, memory_order_release);
     atomic_store_explicit(&t->run.wait_linked, 0u, memory_order_relaxed);
-    t->run.reserved_link[0] = 0u;
-    t->run.reserved_link[1] = 0u;
-    t->run.reserved_link[2] = 0u;
+    t->run.facts = 0u;
+    t->run.delivery = 0;
     atomic_store_explicit(&t->run.obs_wait_gen, 0u, memory_order_relaxed);
     t->run.pin = 0u;
     t->reactor_timer = 0u;
@@ -1925,7 +1925,7 @@ void kova_sl_task_recycle(sl_task_view_t* view) {
 
 void kova_sl_task_free(sl_task_view_t* view) {
     if (!view) return;
-    if (((keel_sl_task_layout_t*)view)->run.reserved_link[0]) {
+    if (((keel_sl_task_layout_t*)view)->run.facts) {
         kova_execution_free(view);
         return;
     }
@@ -3582,6 +3582,7 @@ int32_t kova_sl_tc_wake_gen(void* task, uint64_t gen) {
                     W2_INC(g_w2_tc_ready_held);
                     return KOVA_TC_WAKE_HELD;
                 }
+                ((keel_sl_task_layout_t*)task)->sched_reserved[0] = 1;
                 return KOVA_TC_WAKE_PUBLISH;
             }
             continue;
@@ -3776,6 +3777,7 @@ void kova_sl_tc_force_notified_locked(void* task) {
                                                       memory_order_acquire)) {
                 if (next_phase == KOVA_TC_SCHEDULED) {
                     void* sched = (void*)(uintptr_t)((keel_sl_task_layout_t*)task)->sched;
+                    ((keel_sl_task_layout_t*)task)->sched_reserved[0] = 2;
                     if (sched) kova_sl_ready_publish_atomic(sched, task, true);
                 }
                 return;
@@ -3816,6 +3818,25 @@ uint64_t kova_sl_task_get_active_gen(void* task) {
 
 extern void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wake);
 
+void obs_sl_enqueue(void* task, uint64_t admission, uint16_t reason) {
+    if (!kova_obs_active()) return;
+    keel_sl_task_layout_t* t = task;
+    keel_sl_sched_layout_t* sched = (void*)(uintptr_t)t->sched;
+    keel_task_envelope_64b_t* env = (void*)(uintptr_t)t->envelope;
+    if (!env || !sched || t->run.delivery) return;
+    if (!env->task_id_gen) env->task_id_gen = obs_next_incarnation() | (UINT64_C(1) << 63);
+    obs_identity_v3_t id = obs_task_identity(env->task_id_gen, env);
+    uint16_t lane = !sched->pool ? 0 : t->run.pin ? 1 : t->sched_deadline_ns ? 2 : 3;
+    t->run.delivery = obs_enqueue(id, kova_sl_sched_handle(sched), sched->ready_count, lane,
+        admission, reason ? atomic_load(&t->run.obs_wait_gen) : 0, reason);
+}
+
+void obs_sl_dequeue(void* task) {
+    keel_sl_task_layout_t* t = task;
+    obs_dequeue(t->run.delivery);
+    t->run.delivery = 0;
+}
+
 void kova_sl_ready_publish_atomic(void* sched, void* task, bool wake) {
     if (!sched || !task) return;
     keel_sl_sched_layout_t* s = (keel_sl_sched_layout_t*)sched;
@@ -3826,6 +3847,8 @@ void kova_sl_ready_publish_atomic(void* sched, void* task, bool wake) {
     if (atomic_load_explicit(&t->run.destroying, memory_order_acquire) != 0u) {
         atomic_fetch_add_explicit(&s->cleanup_count, 1u, memory_order_relaxed);
     }
+    obs_sl_enqueue(task, 0, t->sched_reserved[0]);
+    t->sched_reserved[0] = 0;
     kova_ws_submit((keel_ws_sched_t*)pool, t, wake);
 }
 
@@ -3838,6 +3861,8 @@ void kova_sl_ready_publish_batch_atomic(void* sched, void** tasks, size_t count)
     size_t destroying_n = 0;
     for (size_t i = 0; i < count; ++i) {
         keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)tasks[i];
+        obs_sl_enqueue(t, 0, t->sched_reserved[0]);
+        t->sched_reserved[0] = 0;
         if (atomic_load_explicit(&t->run.destroying, memory_order_acquire) != 0u) {
             ++destroying_n;
         }

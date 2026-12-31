@@ -58,6 +58,8 @@ void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* run
         sched->poll((void*)((uintptr_t)task & ~SL_TAG));
         return;
     }
+    obs_dequeue(task->delivery);
+    task->delivery = 0;
     keel_exec_rec_t* rec = task->rec;
     keel_sim_chaos_t* chaos = sched->chaos;
     const uint64_t sim_id = task->sim_id;
@@ -104,6 +106,7 @@ void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* run
         }
     }
     if (finished) {
+        obs_runtime_event(OBS_COMPLETE, task->task_id, 0, 0, 0, 0);
         keel_exec_dispose(rec);
         ready_task_retire(task, true);
     }

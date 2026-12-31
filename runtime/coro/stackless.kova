@@ -12,6 +12,8 @@ import rt.atomic.{
 
 // The separate metered object specializes this constant at build time.
 const METERED: bool = false
+extern "C" fn obs_sl_enqueue(task: usize, admission: u64, reason: u16)
+extern "C" fn obs_sl_dequeue(task: usize)
 extern "C" fn obs_poll_enter(frame: usize, started: u64, site: u32)
 extern "C" fn obs_poll_leave(end: u64, reason: u16) -> u64
 const FACT_READY: u32 = 1
@@ -493,7 +495,7 @@ pub fn owner_decision(pin: usize, worker: usize) -> bool {
     return pin == 0 || pin == worker
 }
 
-fn sl_ready_push_ex(sched: usize, task: usize, is_spawn: bool) {
+fn sl_ready_push_ex(sched: usize, task: usize, is_spawn: bool, reason: u16, admission: u64) {
     let state = sl_state(task)
     if !ready_decision(state) { return }
     let destroying = atomic_load_u8(task + T_DESTROYING, .Acquire) != 0
@@ -508,6 +510,9 @@ fn sl_ready_push_ex(sched: usize, task: usize, is_spawn: bool) {
     sl_write[usize](task, T_NEXT_READY, 0)
     let _ = atomic_fetch_add_usize(sched + S_READY_COUNT, 1)
     if destroying { let _ = atomic_fetch_add_usize(sched + S_CLEANUP_COUNT, 1) }
+    if kova_obs_enabled() {
+        unsafe { obs_sl_enqueue(task, admission, reason) }
+    }
     if pool != 0 {
         sl_pool_submit(pool, task, wake)
         return
@@ -519,7 +524,7 @@ fn sl_ready_push_ex(sched: usize, task: usize, is_spawn: bool) {
 }
 
 fn sl_ready_push(sched: usize, task: usize) {
-    sl_ready_push_ex(sched, task, false)
+    sl_ready_push_ex(sched, task, false, 0, 0)
 }
 
 // TLS addresses identify the worker for its whole lifetime. Pin the task,
@@ -538,6 +543,7 @@ fn sl_pin_current() {
 }
 
 fn sl_dequeued_claimed(sched: usize, task: usize, destroying: bool) {
+    if sl_read[u16](task, 194) != 0 { unsafe { obs_sl_dequeue(task) } }
     let _ = atomic_fetch_sub_usize(sched + S_READY_COUNT, 1)
     if destroying {
         let _ = atomic_fetch_sub_usize(sched + S_CLEANUP_COUNT, 1)
@@ -610,7 +616,7 @@ fn kova_obs_ready(sched: usize, task: usize, reason: u8) {
     let envelope = sl_read[usize](task, T_ENVELOPE)
     let gen = atomic_load_u32(task + KOVA_OBS_WAIT_GEN, .Acquire)
     kova_obs_unpark(envelope, gen as u64, reason)
-    sl_ready_push(sched, task)
+    sl_ready_push_ex(sched, task, false, reason as u16, 0)
 }
 
 // Return the target state. Repeated notifications coalesce until the
@@ -623,6 +629,11 @@ pub fn wake_decision(state: u32) -> u32 {
     if state == RUNNING { return NOTIFIED }
     if state == IDLE { return SCHEDULED }
     return state
+}
+
+@export("kova_replay_wake_decision_v1")
+fn replay_wake_decision_v1(state: u32) -> u32 {
+    return wake_decision(state)
 }
 
 fn sl_wake_locked(sched: usize, task: usize, reason: u8) {
@@ -1799,6 +1810,7 @@ fn sl_task_init(sched: usize, entry: usize, arg: usize, out: usize, frame: bool)
 
 fn sl_submit_inflight(sched: usize, entry: usize, arg: usize, out: usize,
                        frame: bool, permit: usize, meter: usize) -> i32 {
+    let admission = if kova_obs_enabled() { unsafe { keel_monotonic_now_ns() } } else { 0 as u64 }
     if sl_shutdown(sched) { return SPAWN_SHUTTING_DOWN }
     let pool = sl_read[usize](sched, S_POOL)
     let slots = sl_read[i64](sched, S_ADMISSION)
@@ -1873,7 +1885,7 @@ fn sl_submit_inflight(sched: usize, entry: usize, arg: usize, out: usize,
             sl_write[usize](permit, 0, task)
             return 0
         }
-        sl_publish(sched, task)
+        sl_publish(sched, task, admission)
         return 0
     }
     sl_lock(sched)
@@ -1893,7 +1905,7 @@ fn sl_submit_inflight(sched: usize, entry: usize, arg: usize, out: usize,
         sl_unlock(sched)
         return 0
     }
-    sl_publish(sched, task)
+    sl_publish(sched, task, admission)
     sl_unlock(sched)
     return 0
 }
@@ -1929,7 +1941,7 @@ fn sl_submit(handle: usize, entry: usize, arg: usize, out: usize, frame: bool, p
     return status
 }
 
-fn sl_publish(sched: usize, task: usize) {
+fn sl_publish(sched: usize, task: usize, admission: u64) {
     let is_local = sl_read[bool](sched, S_LOCAL)
     unsafe { kova_sl_live_reg_insert(sched, task) }
     let _ = atomic_fetch_add_usize(sched + S_SPAWNED, 1)
@@ -1937,7 +1949,7 @@ fn sl_publish(sched: usize, task: usize) {
         kova_sl_stat_add(SL_STAT_SPAWNED, 1)
         kova_sl_stat_add(SL_STAT_ACTIVE, 1)
     }
-    sl_ready_push_ex(sched, task, true)
+    sl_ready_push_ex(sched, task, true, 0, admission)
     if is_local { sl_signal(sched) }
 }
 
@@ -2019,6 +2031,7 @@ fn sl_permit_reserve(handle: i64, scoped: bool, init: usize, job: usize) -> i32 
 
 @export("kova_sl_permit_resolve")
 fn sl_permit_resolve(job: usize, commit: bool) {
+    let admission = if kova_obs_enabled() { unsafe { keel_monotonic_now_ns() } } else { 0 as u64 }
     let task = sl_read[usize](job, 0)
     let desc = sl_read[usize](job, 8)
     let sched = sl_read[usize](task, T_SCHED)
@@ -2026,10 +2039,10 @@ fn sl_permit_resolve(job: usize, commit: bool) {
     if commit {
         if sl_read[bool](sched, S_LOCAL) {
             sl_lock(sched)
-            sl_publish(sched, task)
+            sl_publish(sched, task, admission)
             sl_unlock(sched)
         } else {
-            sl_publish(sched, task)
+            sl_publish(sched, task, admission)
         }
         return
     }

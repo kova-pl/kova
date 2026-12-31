@@ -198,6 +198,7 @@ size_t kova_sched_ready_pop_batch(ready_queue_t* queue, ready_task_t** out,
 
 static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     if (!kova_sched_admission_init(&sched->admission, max_tasks)) return false;
+    sched->queue_incarnation = obs_next_incarnation();
     ready_queue_t* queues[] = {&sched->injection, &sched->cleanup};
     size_t initialized = 0;
     for (; initialized < sizeof(queues) / sizeof(*queues); ++initialized)
@@ -312,6 +313,18 @@ static void ready_sched_commit_locked(ready_task_t* task) {
         ++sched->chaos->leaked_tasks;
         keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_SPAWN, task->sim_id, 0);
     }
+    if (kova_obs_active()) {
+        uint64_t depth = task->admission_lane ? sched->cleanup.len : sched->injection.len;
+        obs_identity_v3_t child = obs_task_identity(task->task_id, NULL);
+        const keel_task_envelope_64b_t* parent = keel_obs_task_envelope_current();
+        if (parent) {
+            child.trace_id_hi = parent->trace_id_hi;
+            child.trace_id_lo = parent->trace_id_lo;
+            child.parent_span_id = parent->span_id;
+        }
+        task->delivery = obs_enqueue(child, sched->queue_incarnation, depth + 1, task->admission_lane,
+                                     task->admission_start, 0, 0);
+    }
     if (task->admission_lane) kova_sched_ready_push(&sched->cleanup, task, false);
     else kova_sched_queue_task(sched, task);
     kova_sched_publish_work_fast(sched, false);
@@ -323,11 +336,13 @@ static keel_spawn_err_t ready_sched_spawn_impl(keel_ws_sched_t* ws, keel_local_s
     if (!ws && !local) return KEEL_SPAWN_SHUTTING_DOWN;
     if (!lane && charge_op) kova_sched_consume_op();
     ready_sched_t* sched = ws ? &ws->ready : &local->ready;
+    uint64_t start = kova_obs_active() ? keel_monotonic_now_ns() : 0;
     keel_os_mutex_lock(&sched->admission.gate);
     ready_task_t* task;
     keel_spawn_err_t status = ready_sched_prepare_locked(sched, fn, arg, lane, &task);
     if (status == KEEL_SPAWN_OVERLOADED && !lane) ++sched->admission.overload_rejections;
     if (status == KEEL_SPAWN_OK) {
+        task->admission_start = start;
         /* Only raw local C peers can use a compensation carrier. Managed
          * callbacks, including direct native spawns, may be non-Send. */
         task->owner_only = local && (local->owner_only || reservation || lane || sched->chaos);

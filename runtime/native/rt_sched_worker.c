@@ -843,6 +843,13 @@ static size_t deque_free_slots(const ws_worker_t* worker) {
     return depth < cap ? (size_t)(cap - depth) : 0u;
 }
 
+static void observe_transfer(ready_task_t* task, uint32_t from, uint32_t to, uint32_t ordinal, uint16_t method) {
+    if (!task || !kova_obs_active()) return;
+    uint16_t index = ((uintptr_t)task & SL_TAG)
+        ? ((keel_sl_task_layout_t*)((uintptr_t)task & ~SL_TAG))->run.delivery : task->delivery;
+    obs_transfer(index, from, to, ordinal, method);
+}
+
 static ready_task_t* take_mail_batch(ws_worker_t* thief, ws_worker_t* src) {
     size_t cap = (size_t)(thief->deque.mask + 1u);
     size_t half_cap = cap > 1u ? (cap / 2u) : 1u;
@@ -858,6 +865,7 @@ static ready_task_t* take_mail_batch(ws_worker_t* thief, ws_worker_t* src) {
     record_max_u64(&thief->mail_drain_max, (uint64_t)n);
     bool redistributed = false;
     for (size_t i = 1; i < n; ++i) {
+        if (thief != src) observe_transfer(sl_item(batch[i]), src->index, thief->index, i, 2);
         if (kova_sched_deque_push(&thief->deque, (uintptr_t)sl_item(batch[i]))) {
             redistributed = true;
         } else {
@@ -884,6 +892,7 @@ static ready_task_t* take_injection_batch(ws_worker_t* worker) {
     size_t n = kova_sched_ready_pop_batch(&sched->injection, batch, max_items, sched->num_workers);
     if (!n) return NULL;
     bool redistributed = false;
+    for (size_t i = 0; i < n; ++i) observe_transfer(batch[i], UINT32_MAX, worker->index, i, 3);
     for (size_t i = 1u; i < n; ++i) {
         if (kova_sched_deque_push(&worker->deque, (uintptr_t)batch[i])) {
             redistributed = true;
@@ -994,6 +1003,7 @@ static ready_task_t* steal_deque_batch(ws_worker_t* thief, ws_worker_t* victim, 
         if (!kova_sched_deque_depth((uintptr_t)&victim->deque)) break;
         ready_task_t* extra = take_deque(victim, true, native);
         if (!extra) break;
+        observe_transfer(extra, victim->index, thief->index, claimed, 1);
         if (!kova_sched_deque_push(&thief->deque, (uintptr_t)extra)) {
             if ((uintptr_t)extra & SL_TAG) {
                 kova_sched_mail_push(thief, KEEL_MAIL_STEALABLE,
@@ -1104,14 +1114,16 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
         }
         ws_worker_t* target = &sched->workers[victim];
         task = NULL;
+        uint16_t method = 4;
         if (sched->edf) {
             keel_sl_task_layout_t* edf_task = kova_sched_edf_try_steal(target);
             if (edf_task) task = sl_item(edf_task);
         }
-        if (!task) task = steal_deque_batch(worker, target, native);
-        if (!task) task = take_mail_batch(worker, target);
-        if (!task) task = worker_take_run_next(target);
+        if (!task) { method = 1; task = steal_deque_batch(worker, target, native); }
+        if (!task) { method = 2; task = take_mail_batch(worker, target); }
+        if (!task) { method = 5; task = worker_take_run_next(target); }
         if (task) {
+            observe_transfer(task, target->index, worker->index, 0, method);
             if ((uintptr_t)task & SL_TAG) kova_record_sl_steal();
             *stolen = true;
             return task;

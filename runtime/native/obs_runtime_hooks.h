@@ -53,4 +53,25 @@ obs_identity_v3_t obs_task_identity(uint64_t task, const keel_task_envelope_64b_
 void obs_runtime_event(uint16_t kind, uint64_t task, uint32_t site, uint64_t a, uint64_t b, uint16_t reason);
 void obs_wait_event(uint16_t kind, const keel_task_envelope_64b_t* target, uint64_t object,
                     uint64_t wait_gen, uint16_t reason);
+
+enum {
+    OBS_SPAWN = 0x1100, OBS_ENQUEUE = 0x1102, OBS_STEAL = 0x1104, OBS_TPC = 0x1106,
+    OBS_IO = 0x1108, OBS_RUNNABLE = 0x110a, OBS_LOCK = 0x110c, OBS_CHANNEL = 0x110e,
+    OBS_ARENA = 0x1110, OBS_CANCEL = 0x1112, OBS_RELEASE = 0x1114, OBS_RETIRE = 0x1115,
+    OBS_LOSER = 0x1116, OBS_CLEANUP = 0x1117, OBS_JOIN = 0x111a, OBS_COMPLETE = 0x111e
+};
+enum {
+    OBS_PARENT = 1, OBS_TICKET = 2, OBS_RESOURCE = 4, OBS_PEER = 8, OBS_WAIT = 16,
+    OBS_TERMINAL = 32, OBS_WIN = 64, OBS_CANCELLED = 128, OBS_OWNER = 256,
+    OBS_NO_PROVENANCE = 0x800
+};
+bool kova_obs_active(void);
+void obs_edge(uint16_t kind, const obs_identity_v3_t* id, uint64_t a, uint64_t b,
+              obs_extension_v3_t ext);
+uint16_t obs_enqueue(obs_identity_v3_t id, uint64_t queue, uint64_t depth, uint16_t lane,
+                     uint64_t admission, uint64_t wait, uint16_t reason);
+void obs_dequeue(uint16_t index);
+void obs_transfer(uint16_t index, uint32_t victim, uint32_t thief, uint32_t ordinal, uint16_t method);
+void obs_sl_enqueue(void* task, uint64_t admission, uint16_t reason);
+void obs_sl_dequeue(void* task);
 #endif

@@ -100,3 +100,85 @@ uint64_t obs_poll_leave(uint64_t end, uint16_t reason) {
     }
     return f->identity.task_id64;
 }
+
+void obs_edge(uint16_t kind, const obs_identity_v3_t* id, uint64_t a, uint64_t b,
+              obs_extension_v3_t ext) {
+    if (!kova_obs_active()) return;
+    obs_write(keel_monotonic_now_ns(), (kova_obs_record_t){.event_kind=kind,
+        .arg0=a, .arg1=b}, id && id->task_id64 ? id : NULL, &ext);
+}
+
+/* Queue entries carry a 16-bit lease, never an event pointer. The existing
+ * enqueue release and dequeue acquire transfer exclusive payload ownership. */
+typedef struct {
+    atomic_bool used;
+    obs_identity_v3_t id;
+    uint64_t admission, admitted, spawn, ticket, queue, depth, eligible;
+    uint16_t lane;
+} obs_delivery_t;
+enum { OBS_DELIVERIES = 16384 };
+static obs_delivery_t deliveries[OBS_DELIVERIES];
+
+static void delivery_edge(obs_delivery_t* d, bool end) {
+    obs_extension_v3_t e = {.op_ticket=d->ticket, .detail=d->lane, .flags=OBS_TICKET,
+        .resource_id=d->queue, .resource_incarnation=d->queue, .aux=d->queue};
+    if (d->queue) e.flags |= OBS_RESOURCE;
+    if (end) e.flags |= OBS_TERMINAL | OBS_WIN;
+    if (d->spawn) {
+        obs_extension_v3_t spawn = {.op_ticket=d->spawn, .detail=d->lane, .aux=d->id.span_id,
+            .flags=OBS_TICKET | OBS_NO_PROVENANCE | (end ? OBS_TERMINAL | OBS_WIN : 0)};
+        obs_edge(OBS_SPAWN + end, &d->id, d->admission, d->admitted, spawn);
+    }
+    obs_edge(OBS_ENQUEUE + end, &d->id, d->depth, d->eligible, e);
+}
+
+uint16_t obs_enqueue(obs_identity_v3_t id, uint64_t queue, uint64_t depth, uint16_t lane,
+                     uint64_t admission, uint64_t wait, uint16_t reason) {
+    if (!id.task_id64 || !kova_obs_active()) return 0;
+    uint64_t ticket = obs_next_incarnation();
+    for (unsigned probe = 0; probe < 8; ++probe) {
+        unsigned i = (ticket + probe) % OBS_DELIVERIES;
+        obs_delivery_t* d = &deliveries[i];
+        bool free_slot = false;
+        if (!atomic_compare_exchange_strong(&d->used, &free_slot, true)) continue;
+        d->id = id;
+        d->queue = queue;
+        d->depth = depth;
+        d->lane = lane;
+        d->ticket = ticket;
+        d->spawn = admission ? obs_next_incarnation() : 0;
+        d->admission = admission;
+        d->eligible = d->admitted = keel_monotonic_now_ns();
+        if (wait) {
+            obs_extension_v3_t e = {.op_ticket=obs_next_incarnation(), .wait_gen=wait, .aux=ticket,
+                .detail=reason, .flags=OBS_TICKET | OBS_WAIT | OBS_WIN | OBS_NO_PROVENANCE};
+            // The timed sink does not return a committed sequence. Keep it
+            // unknown instead of guessing across rotations or time epochs.
+            obs_edge(OBS_RUNNABLE, &id, 0, d->eligible, e);
+            e.flags |= OBS_TERMINAL;
+            obs_edge(OBS_RUNNABLE + 1, &id, 0, d->eligible, e);
+        }
+        delivery_edge(d, false);
+        return (uint16_t)(i + 1);
+    }
+    obs_runtime_event(0x111c, id.task_id64, 0, OBS_ENQUEUE, 1, 0);
+    return 0;
+}
+
+void obs_dequeue(uint16_t index) {
+    if (!index || index > OBS_DELIVERIES) return;
+    obs_delivery_t* d = &deliveries[index - 1];
+    delivery_edge(d, true);
+    obs_runtime_event(0x100e, d->id.task_id64, 0, d->ticket, d->queue, 0);
+    atomic_store_explicit(&d->used, false, memory_order_release);
+}
+
+void obs_transfer(uint16_t index, uint32_t victim, uint32_t thief, uint32_t ordinal, uint16_t method) {
+    if (!index || index > OBS_DELIVERIES) return;
+    obs_delivery_t* d = &deliveries[index - 1];
+    obs_extension_v3_t e = {.op_ticket=d->ticket, .resource_id=d->queue, .resource_incarnation=d->queue,
+        .aux=ordinal, .detail=method, .flags=OBS_TICKET | (d->queue ? OBS_RESOURCE : 0)};
+    obs_edge(OBS_STEAL, &d->id, victim, thief, e);
+    e.flags |= OBS_TERMINAL | OBS_WIN;
+    obs_edge(OBS_STEAL + 1, &d->id, victim, thief, e);
+}

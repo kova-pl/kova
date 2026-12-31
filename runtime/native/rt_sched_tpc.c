@@ -1,5 +1,6 @@
 // verify_cmd: cc -std=c11 -Wall -Wextra -Iruntime/abi/include -Iruntime/native -Iruntime/obs -c runtime/native/rt_sched_tpc.c -o /tmp/c2_tpc.o && python3 -B -m py_compile tests/g11/1d/run_diff_matrix.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 #include "rt_sched_tpc.h"
+#include "obs_runtime_hooks.h"
 #include "kova/runtime/rt_conc.h"
 #include <stdlib.h>
 
@@ -19,10 +20,12 @@ typedef struct {
 typedef struct {
     atomic_bool ready;
     message_t message;
+    uint64_t sender;
 } slot_t;
 
 struct keel_sched_tpc {
     slot_t* slots;
+    uint64_t incarnation;
     uint32_t capacity;
     _Atomic uint64_t head, tail, publishers;
     atomic_bool waiting;
@@ -87,6 +90,7 @@ static bool mailbox_init(keel_sched_tpc_t* s, uint32_t capacity) {
     s->slots = calloc(capacity, sizeof(slot_t));
     if (!s->slots) return false;
     s->capacity = capacity;
+    s->incarnation = obs_next_incarnation();
     atomic_init(&s->head, 0);
     atomic_init(&s->tail, 0);
     atomic_init(&s->publishers, 0);
@@ -97,6 +101,20 @@ static bool mailbox_init(keel_sched_tpc_t* s, uint32_t capacity) {
 
 bool kova_tpc_waiting(keel_sched_tpc_t* s) {
     return s && atomic_load(&s->waiting);
+}
+
+static void mailbox_edge(keel_sched_tpc_t* s, bool receive, uint64_t head, uint64_t tail,
+                         uint64_t ticket, uint64_t peer, uint16_t outcome) {
+    if (!kova_obs_active()) return;
+    const keel_task_envelope_64b_t* e = keel_obs_task_envelope_current();
+    obs_identity_v3_t id = obs_task_identity(e ? e->task_id_gen : 0, e);
+    obs_extension_v3_t ext = {.resource_id=s->incarnation, .resource_incarnation=s->incarnation,
+        .op_ticket=ticket, .aux=ticket, .detail=outcome, .flags=OBS_RESOURCE | OBS_TICKET,
+        .peer_task_id64=peer, .peer_incarnation=peer};
+    if (peer) ext.flags |= OBS_PEER;
+    if (receive) ext.flags |= OBS_TERMINAL | (outcome ? OBS_CANCELLED : OBS_WIN);
+    if (outcome == 2) ext.flags = OBS_RESOURCE | OBS_TERMINAL | OBS_CANCELLED;
+    obs_edge(OBS_TPC + receive, &id, head, tail, ext);
 }
 
 static void wake_owner(keel_sched_tpc_t* s) {
@@ -127,6 +145,9 @@ static int32_t publish(keel_sched_tpc_t* s, message_t message) {
             if (!atomic_compare_exchange_weak(&s->tail, &ticket, ticket + 1)) continue;
             slot_t* slot = &s->slots[ticket % s->capacity];
             slot->message = message;
+            const keel_task_envelope_64b_t* e = kova_obs_active() ? keel_obs_task_envelope_current() : NULL;
+            slot->sender = e ? e->task_id_gen : 0;
+            mailbox_edge(s, false, head, ticket + 1, ticket, 0, 0);
             // Pair with register-then-recheck in drive. Only the first
             // publication since registration needs to enter the kernel.
             atomic_store(&slot->ready, true);
@@ -135,6 +156,7 @@ static int32_t publish(keel_sched_tpc_t* s, message_t message) {
             break;
         }
     }
+    if (status != KOVA_TPC_ACCEPTED) mailbox_edge(s, false, s->head, s->tail, 0, 0, 2);
     atomic_fetch_sub(&s->publishers, 1);
     return status;
 }
@@ -158,9 +180,11 @@ static void receive(keel_sched_tpc_t* s) {
         slot_t* slot = &s->slots[head % s->capacity];
         if (!atomic_load(&slot->ready)) break;
         message_t m = slot->message;
+        uint64_t sender = slot->sender;
         atomic_store(&slot->ready, false);
         atomic_store(&s->head, head + 1);
         bool cancel = m.discard && s->group && atomic_load(&s->group->cancel);
+        mailbox_edge(s, true, head, s->tail, head, sender, cancel ? 1 : 0);
         (cancel ? m.discard : m.run)(m.payload);
     }
 }

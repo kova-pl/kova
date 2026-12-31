@@ -11,6 +11,7 @@
 #include "rt_sched_park.h"
 #include "rt_stackless_internal.h"
 #include "task_envelope.h"
+#include "obs_runtime_hooks.h"
 
 typedef struct keel_sched_mail keel_sched_mail_t;
 typedef struct keel_sched_idle keel_sched_idle_t;
@@ -34,7 +35,8 @@ typedef struct ready_task {
     struct ready_task *prev, *next;
     ready_sched_t* sched;
     keel_exec_rec_t* rec;
-    uint64_t sim_id, task_id;
+    uint64_t sim_id, task_id, admission_start;
+    uint16_t delivery;
     struct ready_task *active_next, **active_link;
     uint8_t admission_lane, ops, phase;
     uint16_t resource_wait;
@@ -267,6 +269,7 @@ _Static_assert(_Alignof(ws_worker_t) == 64, "worker array alignment");
 
 struct ready_sched {
     admission_t admission;
+    uint64_t queue_incarnation;
     /* Both lists are protected by admission.gate. Active includes permits. */
     ready_task_t *active, *free_tasks;
     size_t cached_tasks;
