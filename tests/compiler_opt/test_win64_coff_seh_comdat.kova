@@ -1,0 +1,723 @@
+//! Verification suite for Windows x86_64 COFF SEH `.pdata`/`.xdata` (from
+//! canonical `ObjFrameEvent` streams), COFF COMDAT sections (`NODUPLICATES`,
+//! `ANY`, `ASSOCIATIVE`), long section names (`/N`), and Weak Externals.
+
+package compiler_opt_win64_coff_seh_comdat_tests
+
+import stage1.direct_common.direct_frame.{
+    DWARF_X64_R12, DWARF_X64_R13, DWARF_X64_R14, DWARF_X64_R15,
+    DWARF_X64_RBP, DWARF_X64_RBX, DWARF_X64_RSP,
+    ObjFrameEvent, ObjFrameEventKind,
+}
+import stage1.direct_common.direct_obj.{
+    ObjRelocEntry, ObjRelocKind, ObjUnit, ObjUnwindInfo, ObjUnwindOp,
+    UNWIND_OP_ALLOC_LARGE, UNWIND_OP_PUSH_NONVOL,
+}
+import stage1.direct_common.direct_types.{DirectError, DirectTarget}
+import stage1.direct_x86_64.x64_obj.{
+    emit_win64_coff_comdat_object, encode_win64_xdata, serialize_x64_object,
+    translate_frame_events_to_win64_ops,
+}
+import stage1.opt.coff_x86_64_writer.{
+    CoffComdatSpec, CoffExtraSection, CoffSymbolDef, CoffUnwindRecord, CoffWeakExternal,
+    IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_ASSOCIATIVE, IMAGE_COMDAT_SELECT_NODUPLICATES,
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB, IMAGE_REL_AMD64_REL32,
+    IMAGE_SCN_LNK_COMDAT, IMAGE_SYM_CLASS_WEAK_EXTERNAL,
+    IMAGE_WEAK_EXTERN_SEARCH_ALIAS, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY,
+    build_coff_x86_64_relocatable_full,
+}
+import stage1.opt.elf64_direct_writer.{
+    ELF_ALLOC, ELF_EXEC, ElfError, ElfRelocation, R_X86_64_32,
+    binary_buffer, binary_zeroes,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_at}
+
+extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn fopen(path: String, mode: String) -> i64
+extern "C" fn fwrite(ptr: i64, size: i64, count: i64, stream: i64) -> i64
+extern "C" fn fclose(stream: i64) -> i32
+
+fn read_le(bytes: DomainBytes, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | builtin.to[u64](bytes.at(offset + i) ?? 0)
+    }
+    return value
+}
+
+fn field(bytes: DomainBytes, at: i64, width: i64) -> i64 {
+    return builtin.lossy_to[i64](read_le(bytes, at, width))
+}
+
+fn read_bytes_str(bytes: DomainBytes, start: i64, end: i64) -> String {
+    if end <= start { return "" }
+    let out = DomainBytes.try_with_capacity(end - start) catch { return "" }
+    defer out.drop()
+    for i in start..end {
+        out.push_byte(bytes.at(i) ?? 0) catch { return "" }
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn read_cstr(bytes: DomainBytes, at: i64) -> String {
+    let mut end = at
+    while end < bytes.len() && (bytes.at(end) ?? 0) != 0 {
+        end += 1
+    }
+    return read_bytes_str(bytes, at, end)
+}
+
+fn coff_symbol_name(obj: DomainBytes, sym_at: i64, strtab_off: i64) -> String {
+    if read_le(obj, sym_at, 4) == 0 {
+        let off = field(obj, sym_at + 4, 4)
+        return read_cstr(obj, strtab_off + off)
+    }
+    let mut end = sym_at
+    while end < sym_at + 8 && (obj.at(end) ?? 0) != 0 {
+        end += 1
+    }
+    return read_bytes_str(obj, sym_at, end)
+}
+
+fn coff_section_name(obj: DomainBytes, hdr_at: i64, strtab_off: i64) -> String {
+    if builtin.to[i64](obj.at(hdr_at) ?? 0) == byte_at("/", 0) {
+        let mut off: i64 = 0
+        let mut i = hdr_at + 1
+        while i < hdr_at + 8 {
+            let b = obj.at(i) ?? 0
+            if b == 0 { break }
+            off = off * 10 + builtin.to[i64](b - (48 as u8))
+            i += 1
+        }
+        return read_cstr(obj, strtab_off + off)
+    }
+    let mut end = hdr_at
+    while end < hdr_at + 8 && (obj.at(end) ?? 0) != 0 {
+        end += 1
+    }
+    return read_bytes_str(obj, hdr_at, end)
+}
+
+fn find_coff_section(obj: DomainBytes, name: String) -> Option[(i64, i64)] {
+    let nsecs = field(obj, 2, 2)
+    let sym_off = field(obj, 8, 4)
+    let nsyms = field(obj, 12, 4)
+    let strtab_off = sym_off + nsyms * 18
+    for i in 0..nsecs {
+        let hdr = 20 + i * 40
+        if coff_section_name(obj, hdr, strtab_off) == name {
+            return Some((i + 1, hdr))
+        }
+    }
+    return None
+}
+
+fn find_coff_symbol(obj: DomainBytes, name: String) -> Option[(i64, i64)] {
+    let sym_off = field(obj, 8, 4)
+    let nsyms = field(obj, 12, 4)
+    let strtab_off = sym_off + nsyms * 18
+    let mut i = 0
+    while i < nsyms {
+        let at = sym_off + i * 18
+        if coff_symbol_name(obj, at, strtab_off) == name {
+            return Some((i, at))
+        }
+        let naux = field(obj, at + 17, 1)
+        i += 1 + naux
+    }
+    return None
+}
+
+fn maybe_dump_obj(filename: String, data: DomainBytes) {
+    let dump_dir = unsafe { keel_env_get("KOVA_WIN64_DUMP_DIR") }
+    if dump_dir == "" { return }
+    let path = dump_dir + "/" + filename
+    let f = unsafe { fopen(path, "wb") }
+    if f == 0 {
+        assert_msg(false, "failed to open dump file: " + path)
+        return
+    }
+    let ptr = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let written = unsafe { fwrite(ptr, 1, data.len(), f) }
+    let _ = unsafe { fclose(f) }
+    assert_eq(written, data.len())
+}
+
+@test("Win64 SEH .pdata/.xdata from ObjFrameEvent handles all opcodes, sorting, padding, and FrameOffset")
+fn test_win64_seh_from_frame_events_multifunc() {
+    let unit = ObjUnit.create() catch { assert_msg(false, "create unit"); return }
+    defer unit.destroy()
+    // 3 functions laid out at [0, 32), [32, 80), [80, 128).
+    // Fill with 0x90 (nop) and 0xc3 (ret) at each end so llvm-readobj sees valid code sections.
+    for _ in 0..128 {
+        unit.text.push_byte(0x90 as u8) catch { assert_msg(false, "push nop"); return }
+    }
+    let f1 = unit.define_func("fn_small_fp", true, 0, 32)
+    let f2 = unit.define_func("fn_large_save", true, 32, 48)
+    let f3 = unit.define_func("fn_huge_far", true, 80, 48)
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+
+    // fn3: non-zero SetFpReg offset (32 -> FrameOffset=2), huge AllocStack (524288 -> OpInfo=1),
+    //      SaveNonVol FAR (524288), SaveXmm128 FAR (1048576).
+    //      Intentionally inserted OUT OF ORDER (both events and unwind_info order)!
+    let ev3 = DomainVec[ObjFrameEvent].new()
+    defer ev3.drop()
+    ev3.push(ObjFrameEvent { code_off: 16, kind: ObjFrameEventKind.SaveXmm128(7, 1048576) })
+    ev3.push(ObjFrameEvent { code_off: 1, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RBP) })
+    ev3.push(ObjFrameEvent { code_off: 12, kind: ObjFrameEventKind.SaveNonVol(DWARF_X64_R12, 524288) })
+    ev3.push(ObjFrameEvent { code_off: 8, kind: ObjFrameEventKind.AllocStack(524288) })
+    ev3.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SetFpReg(DWARF_X64_RBP, 32) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f3, begin_offset: 80, end_offset: 128, prolog_size: 16, frame_bytes: 524288,
+        saved_gpr_mask: 0x1020, saved_xmm_mask: 0x80, uses_frame_ptr: false,
+        frame_reg: 0, frame_offset: 0, uses_chkstk: true, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev3)
+
+    // fn1: PushNonVol RBX, R12, RBP + SetFpReg(RBP, 0) + AllocStack(64) (ALLOC_SMALL)
+    let ev1 = DomainVec[ObjFrameEvent].new()
+    defer ev1.drop()
+    ev1.push(ObjFrameEvent { code_off: 1, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RBX) })
+    ev1.push(ObjFrameEvent { code_off: 3, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_R12) })
+    ev1.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RBP) })
+    ev1.push(ObjFrameEvent { code_off: 7, kind: ObjFrameEventKind.SetFpReg(DWARF_X64_RBP, 0) })
+    ev1.push(ObjFrameEvent { code_off: 11, kind: ObjFrameEventKind.AllocStack(64) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f1, begin_offset: 0, end_offset: 32, prolog_size: 11, frame_bytes: 64,
+        saved_gpr_mask: 0x1028, saved_xmm_mask: 0, uses_frame_ptr: true,
+        frame_reg: 5, frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev1)
+
+    // fn2: PushNonVol R13, R14, R15 + AllocStack(4096) (ALLOC_LARGE OpInfo=0) +
+    //      SaveNonVol(RBX, 32) + SaveXmm128(XMM6, 16) + SaveXmm128(XMM15, 32)
+    let ev2 = DomainVec[ObjFrameEvent].new()
+    defer ev2.drop()
+    ev2.push(ObjFrameEvent { code_off: 2, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_R13) })
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_R14) })
+    ev2.push(ObjFrameEvent { code_off: 6, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_R15) })
+    ev2.push(ObjFrameEvent { code_off: 13, kind: ObjFrameEventKind.AllocStack(4096) })
+    ev2.push(ObjFrameEvent { code_off: 18, kind: ObjFrameEventKind.SaveNonVol(DWARF_X64_RBX, 32) })
+    ev2.push(ObjFrameEvent { code_off: 24, kind: ObjFrameEventKind.SaveXmm128(6, 16) })
+    ev2.push(ObjFrameEvent { code_off: 30, kind: ObjFrameEventKind.SaveXmm128(15, 32) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f2, begin_offset: 32, end_offset: 80, prolog_size: 30, frame_bytes: 4096,
+        saved_gpr_mask: 0xE008, saved_xmm_mask: 0x8040, uses_frame_ptr: false,
+        frame_reg: 0, frame_offset: 0, uses_chkstk: true, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev2)
+
+    let obj = serialize_x64_object(DirectTarget.WindowsX86_64, unit, "win64_seh.kova") catch err {
+        assert_msg(false, "emit win64 seh obj: " + err.message()); return
+    }
+    defer obj.drop()
+    assert_eq(read_le(obj, 0, 2), IMAGE_FILE_MACHINE_AMD64)
+    maybe_dump_obj("win64_seh.obj", obj)
+
+    // Verify .pdata is sorted by BeginAddress ascending: [0,32), [32,80), [80,128).
+    let Some((_, pdata_hdr)) = find_coff_section(obj, ".pdata") else {
+        assert_msg(false, "missing .pdata"); return
+    }
+    let pdata_raw = field(obj, pdata_hdr + 20, 4)
+    let pdata_rel = field(obj, pdata_hdr + 24, 4)
+    assert_eq(field(obj, pdata_hdr + 16, 4), 36)
+    assert_eq(field(obj, pdata_hdr + 32, 2), 9)
+    assert_eq(field(obj, pdata_raw + 0, 4), 0)
+    assert_eq(field(obj, pdata_raw + 4, 4), 32)
+    assert_eq(field(obj, pdata_raw + 12, 4), 32)
+    assert_eq(field(obj, pdata_raw + 16, 4), 80)
+    assert_eq(field(obj, pdata_raw + 24, 4), 80)
+    assert_eq(field(obj, pdata_raw + 28, 4), 128)
+    for ri in 0..9 {
+        assert_eq(field(obj, pdata_rel + ri * 10 + 8, 2), builtin.to[i64](IMAGE_REL_AMD64_ADDR32NB))
+    }
+
+    // Verify .xdata blocks are all 4-byte aligned and contain exact UNWIND_INFO bytes.
+    let Some((_, xdata_hdr)) = find_coff_section(obj, ".xdata") else {
+        assert_msg(false, "missing .xdata"); return
+    }
+    let xdata_raw = field(obj, xdata_hdr + 20, 4)
+    let xdata_size = field(obj, xdata_hdr + 16, 4)
+    assert_eq(xdata_size % 4, 0)
+
+    // fn3 UNWIND_INFO is first in .xdata (offset 0):
+    //   Slots: SaveXmm128_FAR(3) + SaveNonVol_FAR(3) + AllocLarge_1(3) + SetFpReg(1) + PushNonVol(1) = 11 (odd -> padded to 12)
+    //   Size = 4 + 12 * 2 = 28 bytes.
+    //   FrameRegister=RBP(5), FrameOffset=2 (32/16) -> 0x25 (derived directly from SetFpReg!)
+    let u3 = xdata_raw + field(obj, pdata_raw + 24 + 8, 4)
+    assert_eq(obj.at(u3 + 0) ?? 0, 0x01 as u8) // Version=1, Flags=0
+    assert_eq(obj.at(u3 + 1) ?? 0, 16 as u8)   // SizeOfProlog=16
+    assert_eq(obj.at(u3 + 2) ?? 0, 11 as u8)   // CountOfCodes=11
+    assert_eq(obj.at(u3 + 3) ?? 0, 0x25 as u8) // FrameOffset=2, FrameReg=5(RBP)
+    // [0] code_off 16: UWOP_SAVE_XMM128_FAR (op=9, info=7 -> 0x79), u32 = 1048576
+    assert_eq(obj.at(u3 + 4) ?? 0, 16 as u8)
+    assert_eq(obj.at(u3 + 5) ?? 0, 0x79 as u8)
+    assert_eq(read_le(obj, u3 + 6, 4), 1048576)
+    // [1] code_off 12: UWOP_SAVE_NONVOL_FAR (op=5, info=12 -> 0xC5), u32 = 524288
+    assert_eq(obj.at(u3 + 10) ?? 0, 12 as u8)
+    assert_eq(obj.at(u3 + 11) ?? 0, 0xC5 as u8)
+    assert_eq(read_le(obj, u3 + 12, 4), 524288)
+    // [2] code_off 8: UWOP_ALLOC_LARGE (op=1, info=1 -> 0x11), u32 = 524288
+    assert_eq(obj.at(u3 + 16) ?? 0, 8 as u8)
+    assert_eq(obj.at(u3 + 17) ?? 0, 0x11 as u8)
+    assert_eq(read_le(obj, u3 + 18, 4), 524288)
+    // [3] code_off 4: UWOP_SET_FPREG (op=3, info=0 -> 0x03)
+    assert_eq(obj.at(u3 + 22) ?? 0, 4 as u8)
+    assert_eq(obj.at(u3 + 23) ?? 0, 0x03 as u8)
+    // [4] code_off 1: UWOP_PUSH_NONVOL (op=0, info=5 -> 0x50)
+    assert_eq(obj.at(u3 + 24) ?? 0, 1 as u8)
+    assert_eq(obj.at(u3 + 25) ?? 0, 0x50 as u8)
+    // Even padding (2 zero bytes)
+    assert_eq(read_le(obj, u3 + 26, 2), 0)
+
+    // fn1 UNWIND_INFO (offset 28):
+    //   Slots: AllocSmall(64 -> info=7)(1) + SetFpReg(1) + Push RBP(1) + Push R12(1) + Push RBX(1) = 5 (padded to 6)
+    let u1 = xdata_raw + field(obj, pdata_raw + 8, 4)
+    assert_eq(field(obj, pdata_raw + 8, 4), 28)
+    assert_eq(obj.at(u1 + 0) ?? 0, 0x01 as u8)
+    assert_eq(obj.at(u1 + 1) ?? 0, 11 as u8)
+    assert_eq(obj.at(u1 + 2) ?? 0, 5 as u8)
+    assert_eq(obj.at(u1 + 3) ?? 0, 0x05 as u8) // FrameOffset=0, FrameReg=5(RBP)
+    assert_eq(obj.at(u1 + 4) ?? 0, 11 as u8)
+    assert_eq(obj.at(u1 + 5) ?? 0, 0x72 as u8) // AllocSmall(64): (7<<4)|2
+    assert_eq(obj.at(u1 + 6) ?? 0, 7 as u8)
+    assert_eq(obj.at(u1 + 7) ?? 0, 0x03 as u8) // SetFpReg
+    assert_eq(obj.at(u1 + 8) ?? 0, 4 as u8)
+    assert_eq(obj.at(u1 + 9) ?? 0, 0x50 as u8) // Push RBP(5)
+    assert_eq(obj.at(u1 + 10) ?? 0, 3 as u8)
+    assert_eq(obj.at(u1 + 11) ?? 0, 0xC0 as u8) // Push R12(12)
+    assert_eq(obj.at(u1 + 12) ?? 0, 1 as u8)
+    assert_eq(obj.at(u1 + 13) ?? 0, 0x30 as u8) // Push RBX(3)
+    assert_eq(read_le(obj, u1 + 14, 2), 0)
+
+    // fn2 UNWIND_INFO (offset 44):
+    //   Slots: SaveXmm128(15)(2) + SaveXmm128(6)(2) + SaveNonVol(RBX)(2) + AllocLarge_0(4096)(2) + Push R15/R14/R13(3) = 11 (padded to 12)
+    let u2 = xdata_raw + field(obj, pdata_raw + 12 + 8, 4)
+    assert_eq(field(obj, pdata_raw + 12 + 8, 4), 44)
+    assert_eq(obj.at(u2 + 0) ?? 0, 0x01 as u8)
+    assert_eq(obj.at(u2 + 1) ?? 0, 30 as u8)
+    assert_eq(obj.at(u2 + 2) ?? 0, 11 as u8)
+    assert_eq(obj.at(u2 + 3) ?? 0, 0x00 as u8) // no frame reg
+    assert_eq(obj.at(u2 + 4) ?? 0, 30 as u8)
+    assert_eq(obj.at(u2 + 5) ?? 0, 0xF8 as u8) // SaveXmm128(15)
+    assert_eq(read_le(obj, u2 + 6, 2), 2)      // 32 / 16
+    assert_eq(obj.at(u2 + 8) ?? 0, 24 as u8)
+    assert_eq(obj.at(u2 + 9) ?? 0, 0x68 as u8) // SaveXmm128(6)
+    assert_eq(read_le(obj, u2 + 10, 2), 1)     // 16 / 16
+    assert_eq(obj.at(u2 + 12) ?? 0, 18 as u8)
+    assert_eq(obj.at(u2 + 13) ?? 0, 0x34 as u8) // SaveNonVol(RBX=3)
+    assert_eq(read_le(obj, u2 + 14, 2), 4)      // 32 / 8
+    assert_eq(obj.at(u2 + 16) ?? 0, 13 as u8)
+    assert_eq(obj.at(u2 + 17) ?? 0, 0x01 as u8) // AllocLarge OpInfo=0
+    assert_eq(read_le(obj, u2 + 18, 2), 512)    // 4096 / 8
+    assert_eq(obj.at(u2 + 20) ?? 0, 6 as u8)
+    assert_eq(obj.at(u2 + 21) ?? 0, 0xF0 as u8) // Push R15
+    assert_eq(obj.at(u2 + 22) ?? 0, 4 as u8)
+    assert_eq(obj.at(u2 + 23) ?? 0, 0xE0 as u8) // Push R14
+    assert_eq(obj.at(u2 + 24) ?? 0, 2 as u8)
+    assert_eq(obj.at(u2 + 25) ?? 0, 0xD0 as u8) // Push R13
+    assert_eq(read_le(obj, u2 + 26, 2), 0)
+}
+
+@test("Win64 SEH AllocStack exact boundaries: 128B (SMALL), 136B (LARGE0), 524280B (LARGE0), 524288B (LARGE1)")
+fn test_win64_alloc_stack_boundaries() {
+    let unit = ObjUnit.create() catch { assert_msg(false, "create unit"); return }
+    defer unit.destroy()
+    binary_zeroes(unit.text, 16) catch { assert_msg(false, "zero text"); return }
+    let f = unit.define_func("alloc_b", true, 0, 16)
+    let evs = DomainVec[ObjFrameEvent].new()
+    defer evs.drop()
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.AllocStack(128) })
+    evs.push(ObjFrameEvent { code_off: 8, kind: ObjFrameEventKind.AllocStack(136) })
+    evs.push(ObjFrameEvent { code_off: 12, kind: ObjFrameEventKind.AllocStack(524280) })
+    evs.push(ObjFrameEvent { code_off: 16, kind: ObjFrameEventKind.AllocStack(524288) })
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f, begin_offset: 0, end_offset: 16, prolog_size: 16, frame_bytes: 524288,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: true, ops_start: 0, ops_len: 0,
+    }, empty_ops, evs)
+    let xdata = binary_buffer(64) catch { assert_msg(false, "alloc xdata"); return }
+    defer xdata.drop()
+    let recs = DomainVec[CoffUnwindRecord].new()
+    defer recs.drop()
+    encode_win64_xdata(unit, xdata, recs) catch err {
+        assert_msg(false, "encode boundaries: " + err.message()); return
+    }
+    // Descending order: 16 (LARGE1 524288), 12 (LARGE0 65535), 8 (LARGE0 17), 4 (SMALL 15 -> 0xF2)
+    assert_eq(xdata.at(2) ?? 0, 8 as u8) // 3 + 2 + 2 + 1 = 8 slots (even)
+    assert_eq(xdata.at(4) ?? 0, 16 as u8)
+    assert_eq(xdata.at(5) ?? 0, 0x11 as u8)
+    assert_eq(read_le(xdata, 6, 4), 524288)
+    assert_eq(xdata.at(10) ?? 0, 12 as u8)
+    assert_eq(xdata.at(11) ?? 0, 0x01 as u8)
+    assert_eq(read_le(xdata, 12, 2), 65535)
+    assert_eq(xdata.at(14) ?? 0, 8 as u8)
+    assert_eq(xdata.at(15) ?? 0, 0x01 as u8)
+    assert_eq(read_le(xdata, 16, 2), 17)
+    assert_eq(xdata.at(18) ?? 0, 4 as u8)
+    assert_eq(xdata.at(19) ?? 0, 0xF2 as u8)
+}
+
+fn expect_encode_err(res: Result[void, DirectError], msg: String) {
+    match res {
+        Ok(_) => { assert_msg(false, "expected DirectError.Encode: " + msg) },
+        Err(DirectError.Encode(_)) => {},
+        Err(other) => { assert_msg(false, "expected Encode, got: " + other.message() + " (" + msg + ")") },
+    }
+}
+
+@test("Win64 SEH encoder fails closed with DirectError.Encode on invalid offsets, alignment, and OOB slices")
+fn test_win64_seh_negative_errors() {
+    let out_ops = DomainVec[ObjUnwindOp].new()
+    defer out_ops.drop()
+    let evs = DomainVec[ObjFrameEvent].new()
+    defer evs.drop()
+
+    // 1. Prolog offset > 255
+    evs.push(ObjFrameEvent { code_off: 256, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RBX) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "code_off > 255")
+
+    // 2. Negative prolog offset
+    evs.clear()
+    evs.push(ObjFrameEvent { code_off: -1, kind: ObjFrameEventKind.AllocStack(16) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "code_off < 0")
+
+    // 3. Unaligned AllocStack
+    evs.clear()
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.AllocStack(12) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "unaligned AllocStack")
+
+    // 4. PushNonVol RSP rejected
+    evs.clear()
+    evs.push(ObjFrameEvent { code_off: 1, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RSP) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "push RSP")
+
+    // 5. Invalid SetFpReg offset (unaligned & > 240)
+    evs.clear()
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SetFpReg(DWARF_X64_RBP, 24) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "unaligned SetFpReg")
+    evs.clear()
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SetFpReg(DWARF_X64_RBP, 256) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "SetFpReg > 240")
+
+    // 6. Unaligned SaveNonVol / SaveXmm128 / invalid XMM register
+    evs.clear()
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveNonVol(DWARF_X64_RBX, 12) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "unaligned SaveNonVol")
+    evs.clear()
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveXmm128(6, 24) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "unaligned SaveXmm128")
+    evs.clear()
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveXmm128(16, 16) })
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 0, 1, out_ops), "invalid XMM16")
+
+    // 7. OOB frame_events slice (no panic)
+    expect_encode_err(translate_frame_events_to_win64_ops(evs, 5, 2, out_ops), "OOB frame_events")
+
+    let unit = ObjUnit.create() catch { assert_msg(false, "create unit"); return }
+    defer unit.destroy()
+    let f = unit.define_func("bad_fn", true, 0, 32)
+    let xdata = binary_buffer(32) catch { assert_msg(false, "alloc xdata"); return }
+    defer xdata.drop()
+    let recs = DomainVec[CoffUnwindRecord].new()
+    defer recs.drop()
+
+    // 8. OOB frame_events slice via encode_win64_xdata
+    unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: f, begin_offset: 0, end_offset: 32, prolog_size: 8, frame_bytes: 0,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0, frame_events_start: 10, frame_events_len: 2,
+    })
+    expect_encode_err(encode_win64_xdata(unit, xdata, recs), "OOB unit frame_events")
+
+    // 9. OOB unwind_ops slice via encode_win64_xdata
+    unit.unwind_infos.clear()
+    unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: f, begin_offset: 0, end_offset: 32, prolog_size: 8, frame_bytes: 0,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: false, ops_start: 4, ops_len: 2,
+    })
+    expect_encode_err(encode_win64_xdata(unit, xdata, recs), "OOB unit unwind_ops")
+
+    // 10. Unaligned AllocLarge (524290)
+    unit.unwind_infos.clear()
+    let bad_ops = DomainVec[ObjUnwindOp].new()
+    defer bad_ops.drop()
+    bad_ops.push(ObjUnwindOp { code_offset: 4, op: UNWIND_OP_ALLOC_LARGE, reg_or_info: 0, imm: 524290 })
+    unit.add_unwind_info(ObjUnwindInfo {
+        func_sym_id: f, begin_offset: 0, end_offset: 32, prolog_size: 8, frame_bytes: 524290,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: true, ops_start: 0, ops_len: 0,
+    }, bad_ops)
+    expect_encode_err(encode_win64_xdata(unit, xdata, recs), "unaligned AllocLarge")
+
+    // 11. FrameRegister / FrameOffset out of range
+    unit.unwind_infos.clear()
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+    unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: f, begin_offset: 0, end_offset: 32, prolog_size: 8, frame_bytes: 0,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 16, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+    expect_encode_err(encode_win64_xdata(unit, xdata, recs), "FrameRegister > 15")
+
+    unit.unwind_infos.clear()
+    unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: f, begin_offset: 0, end_offset: 32, prolog_size: 8, frame_bytes: 0,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 5, frame_offset: 16,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
+    expect_encode_err(encode_win64_xdata(unit, xdata, recs), "FrameOffset > 15")
+
+    // 12. code_offset > prolog_size
+    unit.unwind_infos.clear()
+    let late_ops = DomainVec[ObjUnwindOp].new()
+    defer late_ops.drop()
+    late_ops.push(ObjUnwindOp { code_offset: 12, op: UNWIND_OP_PUSH_NONVOL, reg_or_info: 3, imm: 0 })
+    unit.add_unwind_info(ObjUnwindInfo {
+        func_sym_id: f, begin_offset: 0, end_offset: 32, prolog_size: 8, frame_bytes: 0,
+        saved_gpr_mask: 0x08, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, late_ops)
+    expect_encode_err(encode_win64_xdata(unit, xdata, recs), "code_offset > prolog_size")
+}
+
+@test("Win64 COFF COMDAT emits NODUPLICATES/ANY/ASSOCIATIVE sections, /N long names, and Weak Externals")
+fn test_win64_coff_comdat_and_weak_externals() {
+    let unit = ObjUnit.create() catch { assert_msg(false, "create unit"); return }
+    defer unit.destroy()
+
+    // fn_global_comdat_long_name: [0, 12) = call ext_fallback_fn (E8 00 00 00 00) + nops + ret
+    unit.text.push_byte(0xE8 as u8) catch { assert_msg(false, "push call"); return }
+    for _ in 0..4 { unit.text.push_byte(0x00 as u8) catch { return } }
+    for _ in 0..6 { unit.text.push_byte(0x90 as u8) catch { return } }
+    unit.text.push_byte(0xC3 as u8) catch { return }
+
+    // fn_weak_comdat_long_name: [12, 20) = nops + ret
+    for _ in 0..7 { unit.text.push_byte(0x90 as u8) catch { return } }
+    unit.text.push_byte(0xC3 as u8) catch { return }
+
+    let fg = unit.define_func("fn_global_comdat_long_name", true, 0, 12)
+    let fw = unit.define_func("fn_weak_comdat_long_name", true, 12, 8)
+    unit.mark_weak(fw, true)
+    let ext_fb = unit.intern_sym("ext_fallback_fn")
+    unit.text_relocs.push(ObjRelocEntry { offset: 1, sym_id: ext_fb, kind: ObjRelocKind.X64Plt32, addend: -4 })
+
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+
+    let ev_g = DomainVec[ObjFrameEvent].new()
+    defer ev_g.drop()
+    ev_g.push(ObjFrameEvent { code_off: 1, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RBX) })
+    ev_g.push(ObjFrameEvent { code_off: 5, kind: ObjFrameEventKind.AllocStack(32) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: fg, begin_offset: 0, end_offset: 12, prolog_size: 5, frame_bytes: 32,
+        saved_gpr_mask: 0x08, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev_g)
+
+    let ev_w = DomainVec[ObjFrameEvent].new()
+    defer ev_w.drop()
+    ev_w.push(ObjFrameEvent { code_off: 1, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_R12) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: fw, begin_offset: 12, end_offset: 20, prolog_size: 1, frame_bytes: 0,
+        saved_gpr_mask: 0x1000, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev_w)
+
+    let weak_exts = DomainVec[CoffWeakExternal].new()
+    defer weak_exts.drop()
+    weak_exts.push(CoffWeakExternal {
+        name: "weak_alias_fn",
+        default_target: "fn_global_comdat_long_name",
+        characteristics: IMAGE_WEAK_EXTERN_SEARCH_ALIAS,
+        is_func: true,
+    })
+    weak_exts.push(CoffWeakExternal {
+        name: "weak_lib_fn",
+        default_target: "ext_fallback_fn",
+        characteristics: IMAGE_WEAK_EXTERN_SEARCH_LIBRARY,
+        is_func: true,
+    })
+
+    let obj = emit_win64_coff_comdat_object(unit, weak_exts) catch err {
+        assert_msg(false, "emit comdat obj: " + err.message()); return
+    }
+    defer obj.drop()
+    maybe_dump_obj("win64_comdat.obj", obj)
+
+    // 6 sections: .text$fn_global..., .xdata$fn_global..., .pdata$fn_global...,
+    //             .text$fn_weak...,   .xdata$fn_weak...,   .pdata$fn_weak...
+    assert_eq(field(obj, 2, 2), 6)
+    let sym_off = field(obj, 8, 4)
+    let nsyms = field(obj, 12, 4)
+    let strtab_off = sym_off + nsyms * 18
+
+    let g_text_name = ".text$fn_global_comdat_long_name"
+    let g_xdata_name = ".xdata$fn_global_comdat_long_name"
+    let g_pdata_name = ".pdata$fn_global_comdat_long_name"
+    let w_text_name = ".text$fn_weak_comdat_long_name"
+    let w_xdata_name = ".xdata$fn_weak_comdat_long_name"
+    let w_pdata_name = ".pdata$fn_weak_comdat_long_name"
+
+    let Some((gt_num, gt_hdr)) = find_coff_section(obj, g_text_name) else { assert_msg(false, "missing g_text"); return }
+    let Some((_, gx_hdr)) = find_coff_section(obj, g_xdata_name) else { assert_msg(false, "missing g_xdata"); return }
+    let Some((_, gp_hdr)) = find_coff_section(obj, g_pdata_name) else { assert_msg(false, "missing g_pdata"); return }
+    let Some((wt_num, wt_hdr)) = find_coff_section(obj, w_text_name) else { assert_msg(false, "missing w_text"); return }
+    let Some((_, _)) = find_coff_section(obj, w_xdata_name) else { assert_msg(false, "missing w_xdata"); return }
+    let Some((_, _)) = find_coff_section(obj, w_pdata_name) else { assert_msg(false, "missing w_pdata"); return }
+
+    // Long section names use "/<offset>" encoding.
+    assert_eq(builtin.to[i64](obj.at(gt_hdr) ?? 0), byte_at("/", 0))
+    assert_eq(builtin.to[i64](obj.at(gx_hdr) ?? 0), byte_at("/", 0))
+    assert_eq(builtin.to[i64](obj.at(gp_hdr) ?? 0), byte_at("/", 0))
+    // IMAGE_SCN_LNK_COMDAT set on all COMDAT sections.
+    assert((read_le(obj, gt_hdr + 36, 4) & IMAGE_SCN_LNK_COMDAT) != 0)
+    assert((read_le(obj, wt_hdr + 36, 4) & IMAGE_SCN_LNK_COMDAT) != 0)
+    // Rebased REL32 relocation in .text$fn_global_comdat_long_name at offset 1.
+    assert_eq(field(obj, gt_hdr + 32, 2), 1)
+    let gt_rel = field(obj, gt_hdr + 24, 4)
+    assert_eq(field(obj, gt_rel, 4), 1)
+    assert_eq(field(obj, gt_rel + 8, 2), builtin.to[i64](IMAGE_REL_AMD64_REL32))
+
+    // Verify AUX section definition records for NODUPLICATES, ANY, and ASSOCIATIVE.
+    let Some((_, gt_sym_at)) = find_coff_symbol(obj, g_text_name) else { assert_msg(false, "missing g_text sym"); return }
+    let gt_aux = gt_sym_at + 18
+    assert_eq(field(obj, gt_aux + 0, 4), 12) // Length
+    assert_eq(field(obj, gt_aux + 4, 2), 1)  // NumberOfRelocations
+    assert_eq(field(obj, gt_aux + 12, 2), 0) // Number = 0
+    assert_eq(field(obj, gt_aux + 14, 1), builtin.to[i64](IMAGE_COMDAT_SELECT_NODUPLICATES))
+
+    let Some((_, gp_sym_at)) = find_coff_symbol(obj, g_pdata_name) else { assert_msg(false, "missing g_pdata sym"); return }
+    let gp_aux = gp_sym_at + 18
+    assert_eq(field(obj, gp_aux + 0, 4), 12)
+    assert_eq(field(obj, gp_aux + 4, 2), 3)
+    assert_eq(field(obj, gp_aux + 12, 2), gt_num) // associated with .text$fn_global...
+    assert_eq(field(obj, gp_aux + 14, 1), builtin.to[i64](IMAGE_COMDAT_SELECT_ASSOCIATIVE))
+
+    let Some((_, wt_sym_at)) = find_coff_symbol(obj, w_text_name) else { assert_msg(false, "missing w_text sym"); return }
+    let wt_aux = wt_sym_at + 18
+    assert_eq(field(obj, wt_aux + 14, 1), builtin.to[i64](IMAGE_COMDAT_SELECT_ANY))
+
+    let Some((_, wx_sym_at)) = find_coff_symbol(obj, w_xdata_name) else { assert_msg(false, "missing w_xdata sym"); return }
+    let wx_aux = wx_sym_at + 18
+    assert_eq(field(obj, wx_aux + 12, 2), wt_num) // associated with .text$fn_weak...
+    assert_eq(field(obj, wx_aux + 14, 1), builtin.to[i64](IMAGE_COMDAT_SELECT_ASSOCIATIVE))
+
+    // Verify strtab deduplication: section header and section symbol share the exact same offset!
+    assert_eq(read_le(obj, gt_sym_at, 4), 0)
+    let sym_str_off = field(obj, gt_sym_at + 4, 4)
+    assert_eq(read_cstr(obj, strtab_off + sym_str_off), g_text_name)
+    assert_eq(coff_section_name(obj, gt_hdr, strtab_off), g_text_name)
+
+    // Verify Weak External symbol records (IMAGE_SYM_CLASS_WEAK_EXTERNAL = 105).
+    let Some((fg_idx, _)) = find_coff_symbol(obj, "fn_global_comdat_long_name") else { assert_msg(false, "missing fg sym"); return }
+    let Some((ext_idx, _)) = find_coff_symbol(obj, "ext_fallback_fn") else { assert_msg(false, "missing ext sym"); return }
+
+    let Some((_, wa_at)) = find_coff_symbol(obj, "weak_alias_fn") else { assert_msg(false, "missing weak_alias_fn"); return }
+    assert_eq(read_le(obj, wa_at + 16, 1), IMAGE_SYM_CLASS_WEAK_EXTERNAL)
+    assert_eq(field(obj, wa_at + 17, 1), 1)
+    assert_eq(field(obj, wa_at + 18, 4), fg_idx)
+    assert_eq(read_le(obj, wa_at + 22, 4), builtin.to[u64](IMAGE_WEAK_EXTERN_SEARCH_ALIAS))
+
+    let Some((_, wl_at)) = find_coff_symbol(obj, "weak_lib_fn") else { assert_msg(false, "missing weak_lib_fn"); return }
+    assert_eq(read_le(obj, wl_at + 16, 1), IMAGE_SYM_CLASS_WEAK_EXTERNAL)
+    assert_eq(field(obj, wl_at + 17, 1), 1)
+    assert_eq(field(obj, wl_at + 18, 4), ext_idx)
+    assert_eq(read_le(obj, wl_at + 22, 4), builtin.to[u64](IMAGE_WEAK_EXTERN_SEARCH_LIBRARY))
+}
+
+@test("COFF writer rejects invalid associative COMDAT, weak externals, and overlapping .pdata")
+fn test_coff_comdat_and_weak_rejections() {
+    let text = binary_buffer(16) catch { assert_msg(false, "alloc text"); return }
+    defer text.drop()
+    binary_zeroes(text, 16) catch { return }
+    let xdata = binary_buffer(8) catch { assert_msg(false, "alloc xdata"); return }
+    defer xdata.drop()
+    binary_zeroes(xdata, 8) catch { return }
+    let defs = DomainVec[CoffSymbolDef].new()
+    defer defs.drop()
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    let weaks = DomainVec[CoffWeakExternal].new()
+    defer weaks.drop()
+    let empty_relocs = DomainVec[ElfRelocation].new()
+    defer empty_relocs.drop()
+    let extras = DomainVec[CoffExtraSection].new()
+    defer extras.drop()
+    let unwinds = DomainVec[CoffUnwindRecord].new()
+    defer unwinds.drop()
+
+    // 1. Overlapping .pdata ranges -> InvalidSymbol
+    unwinds.push(CoffUnwindRecord { begin_offset: 0, end_offset: 10, xdata_offset: 0 })
+    unwinds.push(CoffUnwindRecord { begin_offset: 8, end_offset: 16, xdata_offset: 0 })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weaks, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected err on overlapping pdata") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
+    }
+    unwinds.clear()
+
+    // 2. Weak external with missing default target -> UnknownTarget
+    weaks.push(CoffWeakExternal {
+        name: "w_missing", default_target: "no_such_target",
+        characteristics: IMAGE_WEAK_EXTERN_SEARCH_ALIAS, is_func: true,
+    })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weaks, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected UnknownTarget") },
+        Err(e) => { assert_eq(e, ElfError.UnknownTarget) },
+    }
+
+    // 3. Weak external self-alias -> InvalidSymbol
+    weaks.clear()
+    weaks.push(CoffWeakExternal {
+        name: "w_self", default_target: "w_self",
+        characteristics: IMAGE_WEAK_EXTERN_SEARCH_ALIAS, is_func: true,
+    })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weaks, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSymbol for self-alias") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
+    }
+    weaks.clear()
+
+    // 4. Associative COMDAT targeting non-COMDAT `.text` -> InvalidSection
+    extras.push(CoffExtraSection {
+        name: ".pdata$bad", flags: ELF_ALLOC, alignment: 4, data: xdata, relocations: empty_relocs,
+        comdat: Some(CoffComdatSpec {
+            selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE, assoc_section: ".text", checksum: 0,
+        }),
+    })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weaks, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSection for non-COMDAT assoc") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSection) },
+    }
+
+    // 5. Associative COMDAT chaining (assoc -> assoc) -> InvalidSection
+    extras.clear()
+    extras.push(CoffExtraSection {
+        name: ".text$ok", flags: ELF_ALLOC | ELF_EXEC, alignment: 16, data: text, relocations: empty_relocs,
+        comdat: Some(CoffComdatSpec {
+            selection: IMAGE_COMDAT_SELECT_ANY, assoc_section: "", checksum: 0,
+        }),
+    })
+    extras.push(CoffExtraSection {
+        name: ".xdata$a1", flags: ELF_ALLOC, alignment: 4, data: xdata, relocations: empty_relocs,
+        comdat: Some(CoffComdatSpec {
+            selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE, assoc_section: ".text$ok", checksum: 0,
+        }),
+    })
+    extras.push(CoffExtraSection {
+        name: ".pdata$a2", flags: ELF_ALLOC, alignment: 4, data: xdata, relocations: empty_relocs,
+        comdat: Some(CoffComdatSpec {
+            selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE, assoc_section: ".xdata$a1", checksum: 0,
+        }),
+    })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weaks, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSection for assoc chain") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSection) },
+    }
+}
