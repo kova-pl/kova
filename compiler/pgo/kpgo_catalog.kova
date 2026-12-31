@@ -1,9 +1,10 @@
 //! Driver boundary between immutable PIR sites and v2 records.
 package stage1.pgo.kpgo_catalog
 
-import stage1.pir.cbpir_pgo.{PgoCatalog, PgoFunction}
+import stage1.pir.cbpir_pgo.{PgoCatalog, PgoFunction, pgo_append_entry, pgo_reindex}
 import stage1.pir.cbpir_pgo_hash.{Frame}
-import stage1.pgo.kpgo_codec_v2.{Function, Target}
+import stage1.pgo.kpgo_codec_v2.{Function, Target, kpgo_decode_v2, le}
+import std.text.{starts_with}
 
 // Semantics are canonical producer manifests, never compiler version strings.
 pub fn kpgo_target(triple: String, abi: String, pointer_bytes: i64, manager: String,
@@ -25,4 +26,29 @@ pub fn kpgo_target(triple: String, abi: String, pointer_bytes: i64, manager: Str
 pub fn kpgo_function(row: PgoFunction) -> Function {
     return Function { pkg: row.pkg, symbol: row.symbol, signature: row.signature, cfg: row.cfg,
         sym_hash: row.sym_hash, first: row.first, count: row.count }
+}
+
+// The runtime comparison set comes from the selected archive's independent
+// root catalog. A measured profile must never define its own denominator.
+pub fn kpgo_add_runtime(mut cat: PgoCatalog, wire: String, target: Target) -> Result[void, String] {
+    let p = kpgo_decode_v2(wire, Some(target))?
+    defer p.destroy()
+    if p.functions.len() == 0 || p.runs.len() != 0 || p.slow.len() != 0 || p.dropped != 0 || p.flags != 1 {
+        return Err("kpgo: expected unmeasured runtime catalog")
+    }
+    for i in 0..p.functions.len() {
+        let f = p.functions.index_get(i)
+        if (f.pkg != "rt" && !starts_with(f.pkg, "rt.")) || f.count != 1 {
+            return Err("kpgo: expected runtime root")
+        }
+        let e = p.sites.index_get(f.first)
+        if e.kind != 1 || e.ordinal != 0 || e.source != 1 || e.quality != 0 ||
+            e.observations != 0 || e.lost != 0 || le(e.payload, 0, 8) != 0 {
+            return Err("kpgo: expected unmeasured runtime entry")
+        }
+        pgo_append_entry(mut cat, PgoFunction { id: 0xffffffff, pkg: f.pkg, symbol: f.symbol,
+            signature: f.signature, cfg: f.cfg, sym_hash: f.sym_hash, first: 0, count: 1,
+            text_bytes: 0, flags: 0 }, e.shape)?
+    }
+    return pgo_reindex(mut cat)
 }

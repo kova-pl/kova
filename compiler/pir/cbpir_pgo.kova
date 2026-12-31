@@ -153,6 +153,44 @@ fn emit(mut cat: PgoCatalog, idx: i64, local: u32, sub: u16, kind: u8, edges: u3
     return Ok(void)
 }
 
+// Runtime archive fragments retain only the entry of each eligible root.
+// Recreate its key through the same emitter as a local CBPIR declaration.
+pub fn pgo_append_entry(mut cat: PgoCatalog, mut row: PgoFunction, shape: String) -> Result[void, String] {
+    row.first = cat.sites.len()
+    row.count = 1
+    cat.functions.push(row)
+    emit(mut cat, cat.functions.len() - 1, CBPIR_NONE, 0, PGO_FN_ENTRY, 1, 0, -1)?
+    if cat.sites.index_get(row.first).shape_hash != shape { return Err("kpgo: runtime entry shape") }
+    return Ok(void)
+}
+
+pub fn pgo_reindex(mut cat: PgoCatalog) -> Result[void, String] {
+    cat.functions.sort_by(precedes)
+    let digest = Frame.start("kova.kpgo.catalog.v2")
+    defer digest.drop()
+    let old = cat.sites
+    defer old.drop()
+    cat.sites = DomainVec[CbpirPgoSite].new()
+    cat.counters = 0
+    for i in 0..cat.functions.len() {
+        let mut row = cat.functions.index_get(i)
+        if i > 0 && !precedes(cat.functions.index_get(i - 1), row) { return Err("pgo: duplicate function") }
+        let first = row.first
+        row.first = cat.sites.len()
+        let _ = cat.functions.set(i, row)
+        for j in first..first + row.count {
+            let mut site = old.index_get(j)
+            site.function_index = builtin.lossy_to[u32](i)
+            site.counter_offset = cat.counters
+            cat.counters += site.edge_count
+            cat.sites.push(site)
+            digest.raw(site.key)
+        }
+    }
+    cat.digest = digest.digest()
+    return Ok(void)
+}
+
 fn allocator(name: String) -> bool {
     return name == "malloc" || name == "calloc" || name == "realloc" ||
         name == "keel_alloc" || name == "keel_mem_alloc" || name == "alloc"

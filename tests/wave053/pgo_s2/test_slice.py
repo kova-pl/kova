@@ -329,6 +329,10 @@ class Profiles(Scratch):
             if mode == "train":
                 profile = (self.work / "member.kpgo").read_bytes()
                 self.assertEqual(u32(profile, 8), 1)
+                (self.work / "consumer.kova").write_text("package app\nfn main() {}\n")
+                self.run_tool(KOVA, "build", "--opt=0", "consumer.kova", "--pgo-use=member.kpgo",
+                              "--pgo-runtime-catalog=runtime.kpgo", "--pgo-require-runtime",
+                              "--pgo-report=runtime.json", "-o", "consumer")
                 [raw] = self.work.glob("member.kpgo.raw.*")
                 tool = build / ("kpgo-recover.exe" if WINDOWS else "kpgo-recover")
                 self.run_tool(tool, "--input", raw, "--out", "member-recovered.kpgo")

@@ -92,8 +92,25 @@ The explicit v2 report build compiles the application and analyzes the
 resulting catalog. It warns that the current backend only applies v1 profiles
 to code generation. The v2 hints are advisory. `safe` is the default,
 `off` suppresses decisions and `experimental` permits evaluation subject to
-the sizing gates. `--pgo-require-runtime` requires full runtime function
-coverage. Required linker ordering fails on this backend.
+the sizing gates. Required linker ordering fails on this backend.
+
+An application build exports its entry package. Supply the current runtime
+archive's independent root catalog to include runtime units in a map or report.
+
+```sh
+kova build app.kova --opt=0 --pgo-use=candidate.kpgo --pgo-report=match.json \
+  --pgo-runtime-catalog=build/kpgo/train/runtime.kpgo --pgo-require-runtime -o candidate
+```
+
+With `--pgo-require-runtime`, the default catalog is `kpgo/train/runtime.kpgo`
+beside the selected native runtime archive. Missing, measured, empty or
+target-incompatible catalogs fail the build. The profile must contain a run
+and a matching entry with zero site loss for every eligible runtime root.
+An exact measured zero counts, and sampled entries need observations.
+The denominator excludes imported definitions, protected roots and native
+PAL code. It depends on the runtime modules selected for training. The CMake
+full-runtime certification gate remains separate. Inspect `rt.current_fns`
+and `rt.matched_entries` in the report to check coverage.
 
 Review attribution, loss, drift and match coverage before measuring a
 candidate on a disjoint holdout. Run `evaluate_capacity` and

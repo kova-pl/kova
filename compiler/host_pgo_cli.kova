@@ -21,7 +21,10 @@ import driver_stdio
 import driver_verify.{replay_remove_tree}
 import kova_s1_driver.{stage1_dispatch_compiler}
 import host_frontend_cache.{hfc_read_bytes, hfc_canonical}
-import runtime_abi.{keel_make_temp_dir, host_weak_path}
+import runtime_abi.{keel_make_temp_dir, host_weak_path, host_path_join, host_path_dirname}
+import session_config.{compile_session_config_resolve}
+import llvm_lower_link.{host_llvm_default_roots_for, lil_find_native_runtime_libs_for}
+import stage1.pgo.kpgo_catalog.{kpgo_add_runtime}
 import host_platform.{host_os}
 import kova_query_model.{query_stat_file, query_stat_same_identity}
 import std.text.{to_lower}
@@ -210,12 +213,23 @@ fn pgo_alias(a: String, b: String) -> bool {
     return query_stat_same_identity(query_stat_file(x), query_stat_file(y))
 }
 
-fn pgo_check_paths(plan: DriverCommandPlan, output: String) -> Result[void, String] {
+fn pgo_runtime_path(plan: DriverCommandPlan, required: bool) -> Result[String, String] {
+    if let Some(path) = driver_option(plan, "--pgo-runtime-catalog") {
+        return Ok(driver_session_path(plan.session.cwd, path))
+    }
+    if !required { return Ok("") }
+    let cfg = compile_session_config_resolve(plan.session.config)
+    let libs = lil_find_native_runtime_libs_for(host_llvm_default_roots_for(cfg), false, cfg)?
+    return Ok(host_path_join(host_path_dirname(libs.full), "kpgo/train/runtime.kpgo"))
+}
+
+fn pgo_check_paths(plan: DriverCommandPlan, output: String, roots: String) -> Result[void, String] {
     let outputs = DomainVec[String].new()
     defer outputs.drop()
     let inputs = DomainVec[String].new()
     defer inputs.drop()
     let cwd = plan.session.cwd
+    if roots != "" { inputs.push(roots) }
     outputs.push(output)
     outputs.push(output + ".kova_sym")
     if driver_has_option(plan, "--release-symbols") {
@@ -255,12 +269,20 @@ pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> 
     if driver_option(plan, "--pgo-layout") == Some("required") {
         return Err("kpgo: required linker ordering unavailable on this backend")
     }
-    if map == "" && report == "" && !strict && !runtime { return Ok(compile(plan)) }
+    let roots = pgo_runtime_path(plan, runtime)?
+    if map == "" && report == "" && !strict && !runtime {
+        if roots != "" { return Err("kpgo: runtime catalog requires a map or report") }
+        return Ok(compile(plan))
+    }
     let cwd = plan.session.cwd
     let output = driver_session_path(cwd, driver_output_path(plan))
     let path = driver_session_path(cwd, map)
     let result = driver_session_path(cwd, report)
-    pgo_check_paths(plan, output)?
+    pgo_check_paths(plan, output, roots)?
+    let mut bundle = ""
+    if roots != "" {
+        bundle = read_raw(roots) catch { return Err("kpgo: runtime coverage unavailable, cannot read " + roots) }
+    }
     if map != "" && (driver_has_option(plan, "--emit-obj") || driver_has_option(plan, "--emit-llvm") ||
         driver_option(plan, "--obs") == Some("off")) {
         return Err("kpgo: expected native OBS executable")
@@ -298,8 +320,9 @@ pub fn pgo_build(mut plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> 
     let status = compile(plan)
     if status != 0 { return Ok(status) }
     let target = pgo_resolved_target(manifest)?
-    let cat = pgo_catalog_file(catalog)?
+    let mut cat = pgo_catalog_file(catalog)?
     defer cat.destroy()
+    if roots != "" { kpgo_add_runtime(mut cat, bundle, target)? }
     let mut json = ""
     let mut wire = ""
     if profile != "" {

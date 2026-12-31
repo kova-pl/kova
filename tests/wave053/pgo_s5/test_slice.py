@@ -110,6 +110,37 @@ class Feedback(unittest.TestCase):
             self.assertFalse((self.work / "candidate").exists())
         self.invoke(KOVA, "build", "app.kova", "--cpu=generic", *args)
 
+    def test_runtime_coverage(self):
+        # An independent one-entry runtime unit supplies the same zeroed
+        # root catalog format as the archive planner.
+        (self.work / "unit.kova").write_text(
+            'package rt.fixture\n@export("work")\npub fn main() -> i32 { return 0 }\n')
+        self.invoke(KOVA, "build", "unit.kova", "--pgo-map", "app.map", "-o", "app")
+        data = (self.work / "app.map").read_bytes()
+        nr, nl, size = struct.unpack_from("<III", data, 148)
+        start = 160 + 12 * nr + 4 * nl
+        catalog = self.work / "runtime.kpgo"
+        catalog.write_bytes(data[start:start + size])
+        (self.work / self.capture(data)).rename(self.work / "runtime-run.kpgo")
+        app = self.capture(self.build_map())
+        args = ("--pgo-runtime-catalog", catalog, "--pgo-require-runtime",
+                "--pgo-report", "report", "-o", "candidate")
+        for missing in (app, catalog):
+            self.invoke(KOVA, "build", "app.kova", "--pgo-use", missing, *args,
+                        error="runtime coverage unavailable")
+            self.assertFalse((self.work / "candidate").exists())
+        self.invoke(KOVA, "pgo", "merge", "--input", app, "--input", "runtime-run.kpgo",
+                    "--out", "combined.kpgo")
+        self.invoke(KOVA, "build", "app.kova", "--pgo-use", "combined.kpgo", *args,
+                    "--pgo-strict", "--pgo-min-match=100", "--pgo-map", "combined.map")
+        report = json.loads((self.work / "report").read_text())
+        self.assertEqual(report["rt"]["current_fns"], 1)
+        self.assertEqual(report["rt"]["matched_entries"], 1)
+        self.assertEqual(report["application"]["matched_entries"], 1)
+        self.assertEqual(report["overall"]["matched_fns"], 2)
+        self.invoke(KOVA, "build", "app.kova", "--pgo-runtime-catalog", catalog,
+                    "--pgo-map", "./runtime.kpgo", "-o", "bad", error="output aliases input")
+
     def test_strict_publication(self):
         profile = self.capture(self.build_map())
         args = ("--pgo-use", profile, "--pgo-report", "match.json", "--pgo-strict",
@@ -147,7 +178,7 @@ class Feedback(unittest.TestCase):
         self.assertFalse((self.work / "app").exists())
 
     def test_duplicate_options(self):
-        for flag in ("--pgo-use", "--pgo-report", "--pgo-map", "--pgo-min-match"):
+        for flag in ("--pgo-use", "--pgo-report", "--pgo-map", "--pgo-min-match", "--pgo-runtime-catalog"):
             with self.subTest(flag=flag):
                 self.invoke(KOVA, "build", HERE / "feedback.kova", flag, "1", flag + "=2",
                             error="duplicate option " + flag)

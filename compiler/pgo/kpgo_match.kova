@@ -20,6 +20,7 @@ pub struct Coverage {
     pub matched: i64,
     pub eligible: i64,
     pub current: i64,
+    pub matched_entries: i64,
     pub matched_edges: i64,
     pub edges: i64,
     pub hits: f64,
@@ -108,6 +109,7 @@ fn summarize(mut dst: Coverage, src: Coverage) -> Coverage {
     dst.current += src.current
     dst.eligible += src.eligible
     dst.matched += src.matched
+    dst.matched_entries += src.matched_entries
     dst.edges += src.edges
     dst.matched_edges += src.matched_edges
     dst.hits += src.hits
@@ -145,6 +147,7 @@ fn join(p: Profile, cat: PgoCatalog, absent: DomainMap[String, bool], report: Ma
         else if signatures.contains(r.pkg + r.signature) { c.cfg_changed += 1 }
         else if symbols.contains(r.pkg + r.sym_hash) { c.signature_changed += 1 }
         else { c.missing_symbol += 1 }
+        let mut entry = false
         for n in r.first..r.first + r.count {
             let row = p.sites.index_get(n)
             let edges = edge_count(row)
@@ -157,10 +160,13 @@ fn join(p: Profile, cat: PgoCatalog, absent: DomainMap[String, bool], report: Ma
             let site = cat.sites.index_get(cur.first + row.ordinal)
             if builtin.to[i64](site.kind) != row.kind || site.shape_hash != row.shape { continue }
             if edges != builtin.to[i64](site.edge_count) { return Err("kpgo: catalog edge cardinality") }
+            if row.kind == 1 && row.ordinal == 0 && row.lost == 0 &&
+                (row.source == 1 || row.observations != 0) { entry = true }
             c.matched_edges += edges
             c.hits += mass
             attach(report.plan, site, row, cur.sym_hash, absent.get(site.key) ?? { false })
         }
+        if entry { c.matched_entries += 1 }
         let _ = stats.set(k, c)
     }
     for i in 1..4 { let _ = stats.set(0, summarize(stats.index_get(0), stats.index_get(i))) }
@@ -174,7 +180,7 @@ pub fn kpgo_match(wire: String, target: Target, cat: PgoCatalog, absent: DomainM
     defer p.destroy()
     let report = MatchReport { plan: CbpirPgoPlan.create(cat.digest), summaries: DomainVec[Coverage].new() }
     for i in 0..4 {
-        report.summaries.push(Coverage { matched: 0, eligible: 0, current: 0, matched_edges: 0, edges: 0,
+        report.summaries.push(Coverage { matched: 0, eligible: 0, current: 0, matched_entries: 0, matched_edges: 0, edges: 0,
             hits: 0.0, mass: 0.0, missing_symbol: 0, signature_changed: 0, cfg_changed: 0 })
     }
     join(p, cat, absent, report) catch err { report.destroy(); return Err(err) }
