@@ -1115,6 +1115,41 @@ fn test_r2_approval_regressions() -> Result[void, String] {
         flags: 0, pod_index: 1, effect_mask: 0,
     })
 
+    // Function 2: Named non-void ZST let + SET + place-based ADDR_LOCAL (op1 == 1)
+    let t_ptr_zst = add_full_ty(pool, CbpirType {
+        kind: CBPIR_TY_PTR, flags: 0, tag_bits: 0, align: 8, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: t_zst, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    })
+    let s_zaddr = add_sym(pool, "zst_addr_set_fn")?
+    let s_zl = add_sym(pool, "zl")?
+    let i2_start = builtin.truncate[u32](builtin.bitcast[u64](pool.insts.len()))
+    let b2_start = builtin.truncate[u32](builtin.bitcast[u64](pool.blocks.len()))
+    let zagg2 = push_inst(pool, mk_inst(CBPIR_OP_AGGREGATE, 0, t_zst, 0, 0, CBPIR_NONE))
+    let zlet2 = push_inst(pool, mk_inst(CBPIR_OP_LET, 0, t_void, s_zl, zagg2 - i2_start, t_zst))
+    let zvar2 = push_inst(pool, mk_inst(CBPIR_OP_VAR, 0, t_zst, s_zl, 0, 0))
+    let zset_args = push_extra(pool, CBPIR_XTAG_SYM)
+    let _ = push_extra(pool, s_zl)
+    let _ = push_extra(pool, CBPIR_XTAG_VALUE)
+    let _ = push_extra(pool, zagg2 - i2_start)
+    let zset2 = push_inst(pool, mk_inst(CBPIR_OP_SET, 0, t_void, zset_args, 4, 0))
+    let zaddr2 = push_inst(pool, mk_inst(CBPIR_OP_ADDR_LOCAL, 0, t_ptr_zst, zvar2 - i2_start, 1, 0))
+    let zret2 = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, zaddr2 - i2_start, 0, 0))
+    let ids2 = DomainVec[u32].new(); defer ids2.drop()
+    ids2.push(zagg2 - i2_start); ids2.push(zlet2 - i2_start); ids2.push(zvar2 - i2_start)
+    ids2.push(zset2 - i2_start); ids2.push(zaddr2 - i2_start); ids2.push(zret2 - i2_start)
+    let _ = push_blk(pool, ids2, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+    pool.pods.push(CbpirPod {
+        fn_id: 2, blocks_start: b2_start, blocks_len: 1,
+        insts_start: i2_start, insts_len: 6,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_zaddr, link_sym: s_zaddr, export_sym: CBPIR_NONE, ret_type: t_ptr_zst,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 2, effect_mask: 0,
+    })
+
     let blob = pool.serialize(0, CBPIR_NONE, 0, false)?
     defer blob.drop()
     let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
@@ -1180,7 +1215,20 @@ fn test_r2_approval_regressions() -> Result[void, String] {
         X64AbiCallEmitter {}, x64_promote_default_config(),
     ) catch err { return Err(err.message()) }
 
-    // R2 P1 #5: 9th spilled FCA f32 zeros full 8B outgoing slot before movss_store (F3 0F 11)!
+    // R3 P1: Place-based ADDR_LOCAL (op1 == 1) + SET on a named non-void ZST local MUST allocate
+    // a negative scratch slot (NEVER `lea rax, [rbp + 0]` = 48 8D 45 00)!
+    let u_za = ObjUnit.create() catch err { return Err(err.message()) }
+    defer u_za.destroy()
+    let _ = x64_lower_func_body_full(
+        cur, u_za, DirectAbi.SysVAmd64, 2, "zst_addr_set_fn", true, false,
+        X64AbiCallEmitter {}, x64_promote_default_config(),
+    ) catch err { return Err(err.message()) }
+    assert_msg(!find_seq4(u_za.text, 0x48, 0x8D, 0x45, 0x00),
+               "R3 P1: place-based ZST ADDR_LOCAL MUST NOT emit lea rax, [rbp+0]")
+    assert_msg(find_seq3(u_za.text, 0x48, 0x8D, 0x45),
+               "R3 P1: place-based ZST ADDR_LOCAL emits negative scratch RBP lea")
+
+    // R2 P1 #5: 9th spilled FCA f32 zeros full 8B outgoing slot STRICTLY BEFORE movss_store (F3 0F 11)!
     let f9_t = DomainVec[u32].new(); defer f9_t.drop()
     let f9_v = DomainVec[X64Val].new(); defer f9_v.drop()
     let f9_e = DomainVec[u32].new(); defer f9_e.drop()
@@ -1197,8 +1245,22 @@ fn test_r2_approval_regressions() -> Result[void, String] {
     defer p_f9.destroy()
     let _ = x64_emit_unified_call(cur, unit, c_f9, f_f9, p_f9, t_void, f9_v,
                                   Some(unit.intern_sym("fp9_fn")), None, None) catch err { return Err(err.message()) }
-    // Zero R11 (`45 31 DB`), store 8B zero to `[rsp]` (`4C 89 1C 24`), then `movss [rsp], xmm0` (`F3 0F 11 04 24`).
-    assert_msg(find_seq4(c_f9.buf, 0x4C, 0x89, 0x1C, 0x24), "R2 P1 #5: spilled FCA f32 zeros 8B outgoing slot")
-    assert_msg(find_seq3(c_f9.buf, 0xF3, 0x0F, 0x11), "R2 P1 #5: spilled FCA f32 emits movss store")
+    // 8B zero store `4C 89 1C 24` MUST appear STRICTLY BEFORE `F3 0F 11 04 24`.
+    let mut zero_pos: i64 = -1
+    let mut movss_pos: i64 = -1
+    if c_f9.buf.len() >= 5 {
+        for i in 0..(c_f9.buf.len() - 4) {
+            if zero_pos < 0 && byte_at(c_f9.buf, i) == 0x4C && byte_at(c_f9.buf, i + 1) == 0x89 &&
+               byte_at(c_f9.buf, i + 2) == 0x1C && byte_at(c_f9.buf, i + 3) == 0x24 {
+                zero_pos = i
+            }
+            if movss_pos < 0 && byte_at(c_f9.buf, i) == 0xF3 && byte_at(c_f9.buf, i + 1) == 0x0F &&
+               byte_at(c_f9.buf, i + 2) == 0x11 && byte_at(c_f9.buf, i + 3) == 0x04 && byte_at(c_f9.buf, i + 4) == 0x24 {
+                movss_pos = i
+            }
+        }
+    }
+    assert_msg(zero_pos >= 0 && movss_pos > zero_pos,
+               "R2 P1 #5: spilled FCA f32 8B zero store strictly precedes movss_store")
     return Ok(void)
 }
