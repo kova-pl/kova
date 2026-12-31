@@ -29,6 +29,7 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
+import stage1.storage.region.{ScopeArena}
 import std.text.{starts_with}
 import std.fmt.{fmt_i64}
 
@@ -762,8 +763,17 @@ pub fn verify_types(pool: CbpirInternPool) -> Result[void, String] {
         let pod = pool.pods.index_get(i)
         if ix(pod.fn_id) >= pool.funcs.len() { return Err("cbpir types: invalid function for pod " + fmt_i64(i)) }
         let fd = pool.funcs.index_get(ix(pod.fn_id))
-        verify_pod(pool, pod, fd) catch msg {
-            return Err("cbpir types: pod " + fmt_i64(i) + " " + pool.sym_str(fd.name_sym) + " " + msg)
+        // `verify_pod` is read-only on `pool`; isolate its temporary maps/scopes
+        // in a per-pod arena (re-run once on error so returned msg stays valid).
+        let pod_region = ScopeArena.new_pass("cbpir.verify_pod")
+        let mut ok = true
+        with (mem: pod_region.mgr()) {
+            verify_pod(pool, pod, fd) catch { ok = false }
+        }
+        if !ok {
+            verify_pod(pool, pod, fd) catch msg {
+                return Err("cbpir types: pod " + fmt_i64(i) + " " + pool.sym_str(fd.name_sym) + " " + msg)
+            }
         }
     }
     return Ok(void)
