@@ -5201,7 +5201,7 @@ fn ct_width(c: CtFrame, t: TypeId) -> i64 {
 }
 
 fn ct_unsigned(t: TypeId) -> bool {
-    return (t >= HIR_TID_U8 && t <= HIR_TID_U64) || t == HIR_TID_USIZE || t == HIR_TID_CHAR
+    return (t >= HIR_TID_U8 && t <= HIR_TID_U128) || t == HIR_TID_USIZE || t == HIR_TID_CHAR
 }
 
 fn ct_cast(c: CtFrame, t: TypeId, v: i64) -> i64 {
@@ -5571,6 +5571,9 @@ fn ct_binary(c: CtFrame, t: TypeId, op: i64, a: i64, b: i64) -> Result[i64, Stri
         }
         return Ok(1 - different)
     }
+    if t == HIR_TID_I128 || t == HIR_TID_U128 {
+        return Err("unsupported 128-bit integer operation in const evaluation")
+    }
     let ua = builtin.bitcast[u64](a)
     let ub = builtin.bitcast[u64](b)
     let uns = ct_unsigned(t)
@@ -5680,6 +5683,9 @@ fn ct_place(c: CtFrame, e: HirExpr) -> Result[i64, String] {
         return Ok(slot)
     }
     if e.kind != HIR_EXPR_INDEX && e.kind != HIR_EXPR_FIELD { return Err("invalid const assignment target") }
+    if e.kind == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+        return Err("subslice expressions are not supported in const evaluation")
+    }
     let base = ct_expr(c, e.data0)?
     if c.cells.index_get(1) != 0 { return Ok(0) }
     let t = c.hir.exprs.index_get(hir_i64(e.data0)).type_id
@@ -5853,6 +5859,9 @@ fn ct_expr(c: CtFrame, id: ExprId) -> Result[i64, String] {
     if k == HIR_EXPR_GLOBAL && e.data0 != HIR_NONE {
         return ct_global(c, e.data0)
     }
+    if k == HIR_EXPR_INDEX && (e.flags & HIR_EFLAG_SUBSLICE) != 0 {
+        return Err("subslice expressions are not supported in const evaluation")
+    }
     if k == HIR_EXPR_LOCAL || k == HIR_EXPR_FIELD || k == HIR_EXPR_INDEX {
         let slot = ct_place(c, e)?
         if c.cells.index_get(1) != 0 { return Ok(0) }
@@ -5888,7 +5897,12 @@ fn ct_expr(c: CtFrame, id: ExprId) -> Result[i64, String] {
                 return ct_binary(c, e.type_id, op, 0, a)
             }
             if op == TOK_BANG { return Ok(if a == 0 { 1 } else { 0 }) }
-            if op == TOK_TILDE { return Ok(ct_cast(c, e.type_id, ~a)) }
+            if op == TOK_TILDE {
+                if e.type_id == HIR_TID_I128 || e.type_id == HIR_TID_U128 {
+                    return Err("unsupported 128-bit integer operation in const evaluation")
+                }
+                return Ok(ct_cast(c, e.type_id, ~a))
+            }
             if op == TOK_PLUS { return Ok(a) }
             return Err("unsupported const unary operation")
         }
