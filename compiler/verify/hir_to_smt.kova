@@ -7,7 +7,13 @@
 //! conditions with ZERO intermediate JSON and ZERO regex source parsing.
 package stage1.verify.hir_to_smt
 
+import stage1.verify.manager_boundary.{
+    ManagerFrame, ManagerState, PendingExit, manager_plan, manager_exit_name, schedule_manager,
+    EXIT_NORMAL, EXIT_RETURN, EXIT_ERROR, EXIT_BREAK, EXIT_CONTINUE, EXIT_CANCEL, EXIT_UNWIND,
+}
+import stage1.verify.manager_smt.{manager_writable, manager_merge, manager_return_tag, manager_pop_goal, manager_remaining}
 import stage1.kova_hir_model.{
+    HIR_EXPR_SUSPEND, HIR_EXPR_TRY,
     HirBlock, HirContract, HirExpr, HirFunc, HirParam, HirPattern, HirStmt,
     HirTypeDef, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
@@ -247,6 +253,7 @@ struct PendingVc {
 }
 
 struct SymState {
+    manager: ManagerState,
     keys: DomainVec[String],
     vals: DomainVec[SymVal],
     path_cond: String,
@@ -261,6 +268,7 @@ struct SymState {
 impl SymState {
     fn new() -> SymState {
         return SymState {
+            manager: ManagerState {},
             keys: DomainVec[String].with_capacity(32),
             vals: DomainVec[SymVal].with_capacity(32),
             path_cond: "true",
@@ -283,6 +291,7 @@ impl SymState {
             i += 1
         }
         return SymState {
+            manager: self.manager,
             keys: ks,
             vals: vs,
             path_cond: self.path_cond,
@@ -350,6 +359,7 @@ fn copy_state_into(mut dst: SymState, src: SymState) -> void {
         dst.vals.push(src.vals.index_get(i))
         i += 1
     }
+    dst.manager = src.manager
     dst.returned = src.returned
     dst.broken = src.broken
     dst.continued = src.continued
@@ -370,6 +380,7 @@ struct VerifyCtx {
     debug_guards: DomainVec[DebugGuardRecord],
     cur_fn_name: String,
     root_fn_id: u32,
+    frames: DomainVec[ManagerFrame],
     obligations: DomainVec[u32],
     entry_measure: DomainVec[String],
     evaluating_measure: bool,
@@ -1112,6 +1123,7 @@ fn merge_sym_val(mut ctx: VerifyCtx, cond: String, a: SymVal, b: SymVal,
 fn merge_states(mut ctx: VerifyCtx, cond: String, then_st: SymState, else_st: SymState,
                 base_path: String) -> (SymState, VerifyCtx) {
     let mut out = SymState.new()
+    out.manager = manager_merge(cond, then_st.manager, else_st.manager)
     out.path_cond = base_path
     let ret_e = smt_ite(cond, then_st.returned, else_st.returned)
     let (ret_s, n1) = if ret_e == "true" || ret_e == "false" { (ret_e, ctx) } else { ctx.bind_ssa("ret_flag", "Bool", ret_e) }
@@ -3039,6 +3051,9 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     // Flush any deferred field-update invariant before calling another function.
     ctx = flush_deferred_update_inv(ctx, mut caller_st)
     if ctx.unsupported != "" { return (sym_void(), ctx) }
+    if !schedule_manager(ctx.hir, site, callee_id, ctx.obligations) {
+        return (sym_void(), ctx.fail_unsupported("E1824 manager_incomplete_provider: unresolved operation"))
+    }
     let callee = ctx.hir.funcs.index_get(hir_i64(callee_id))
     let cname = ctx.hir.pool.sym_text(callee.name_sym)
     if callee.is_extern || callee.body_id == HIR_NONE || hir_i64(callee.body_id) >= ctx.hir.bodies.len() {
@@ -3121,6 +3136,9 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     let mut callee_st = SymState.new()
     defer callee_st.destroy()
     callee_st.path_cond = caller_st.active()
+    callee_st.manager.ambient = caller_st.manager.ambient
+    callee_st.manager.call_base = ctx.frames.len()
+    callee_st.manager.loop_base = ctx.frames.len()
     let mut pi: i64 = 0
     while pi < hir_i64(callee.param_len) && pi < arg_vals.len() {
         let pm = ctx.hir.params.index_get(hir_i64(callee.param_start) + pi)
@@ -3381,12 +3399,84 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     return (final_val, ctx)
 }
 
+// An exit consumes exactly the frames between its source and destination.
+// Cancellation and unwind fork an interrupt path and leave the resume path live.
+fn drain_manager(mut ctx: VerifyCtx, st: SymState, kind: u16, guard: String, target: i64, span: AstSpan) -> VerifyCtx {
+    if guard == "false" || ctx.frames.len() == target { return ctx }
+    let exit = PendingExit { kind: kind, guard: guard, target: target }
+    let mut current = st.manager.ambient
+    let mut i = ctx.frames.len()
+    while i > exit.target {
+        i -= 1
+        let mut frame = ctx.frames.index_get(i)
+        let (post, nc) = ctx.bind_ssa("mgr_pop", "(_ BitVec 64)", smt_ite(guard, frame.saved, current))
+        ctx = nc
+        ctx.add_vc("manager_exit_" + manager_exit_name(kind) + "_" + fmt_i64(hir_i64(frame.plan.boundary_id)),
+            "safety", "restore the previous ambient owner and consume the live binding once", span,
+            manager_pop_goal(frame, exit, current, post))
+        if kind != EXIT_CANCEL && kind != EXIT_UNWIND {
+            let (live, next) = ctx.bind_ssa("mgr_live", "Bool", manager_remaining(frame, exit))
+            ctx = next
+            frame.live = live
+            ctx.frames.index_set(i, frame)
+        }
+        current = post
+    }
+    return ctx
+}
+
+fn eval_manager(mut ctx: VerifyCtx, mut st: SymState, id: u32, e: HirExpr) -> (SymVal, VerifyCtx) {
+    let Some(plan) = manager_plan(ctx.hir, id) else {
+        return (sym_void(), ctx.fail_unsupported("E1821 manager_missing_exit: no resolved cleanup plan"))
+    }
+    let (mgr, n1) = eval_expr(ctx, mut st, plan.entry_expr)
+    ctx = n1
+    if ctx.unsupported != "" || st.active() == "false" { return (sym_void(), ctx) }
+    let Some(handle) = st.get(field_key(mgr.prefix, "handle")) else {
+        return (sym_void(), ctx.fail_unsupported("E1820 manager_invalid_contract: no handle"))
+    }
+    let mut saved = st.manager.ambient
+    if saved == "" {
+        let (initial, n2) = ctx.fresh_const("ambient_entry", "(_ BitVec 64)")
+        ctx = n2
+        saved = initial
+    }
+    let guard = st.active()
+    let word = smt_cast_bv(handle.expr, handle.ty.bits, handle.ty.signed, false, 64, false)
+    let (bound, n3) = ctx.bind_ssa("mgr_push", "(_ BitVec 64)", smt_ite(guard, word, saved))
+    ctx = n3
+    let depth = ctx.frames.len()
+    ctx.frames.push(ManagerFrame { plan: plan, saved: saved, bound: bound, live: guard })
+    let mut inner = st.clone_state()
+    inner.manager.ambient = bound
+    let (value, after, n4) = eval_block(ctx, inner, plan.body_block)
+    ctx = n4
+    if ctx.unsupported == "" {
+        ctx = drain_manager(ctx, after, EXIT_NORMAL, after.active(), depth, e.span)
+        ctx = drain_manager(ctx, after, EXIT_UNWIND, smt_and(guard, after.aborted), depth, e.span)
+        let top = ctx.frames.index_get(depth)
+        ctx.add_vc("manager_cleanup_coverage_" + fmt_i64(hir_i64(id)), "safety",
+            "E1821 manager_missing_exit: every successful push must have a matching pop", e.span,
+            smt_implies(smt_not(after.aborted), smt_not(top.live)))
+    }
+    let _ = ctx.frames.pop()
+    let previous = st.manager.ambient
+    copy_state_into(mut st, after)
+    st.manager.ambient = previous
+    after.destroy()
+    return (value, ctx)
+}
+
 fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, VerifyCtx) {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() {
         return (sym_void(), ctx)
     }
     let e = hir_scalar_comparison(ctx.hir, ctx.hir.exprs.index_get(hir_i64(expr_id)), V_TOK_EQEQ)
 
+    if e.kind == HIR_EXPR_GHOST && e.data0 == HIR_NONE && e.data3 == HIR_NONE {
+        if !ctx.in_contract_eval { return (sym_void(), ctx.fail_unsupported("E0988 boundary_exit outside contract")) }
+        return (sym_scalar(st.manager.exit_tag, smt_type_bv(64, true, "i64"), HIR_TID_I64), ctx)
+    }
     if e.kind == HIR_EXPR_FLOAT {
         return (sym_void(), ctx.fail_unsupported("floating-point expression requires exact FP encoding"))
     }
@@ -3756,6 +3846,41 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         }
         return (sym_void(), ctx.fail_unsupported("unresolved enum variant `" + vname + "`"))
     }
+    if e.kind == HIR_EXPR_TRY {
+        let (rv, next) = eval_expr(ctx, mut st, e.data0)
+        ctx = next
+        if ctx.unsupported != "" { return (sym_void(), ctx) }
+        if e.data1 != HIR_NONE || (!rv.ty.is_result && !rv.ty.is_option) || missing_variant_payload(ctx.hir, st, rv) {
+            return (sym_void(), ctx.fail_unsupported("unresolved error conversion or propagation payload"))
+        }
+        let fid = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
+        let tid = ctx.hir.funcs.index_get(hir_i64(fid)).ret_type
+        let tag = st.get(rv.prefix + ".tag") ?? { sym_bool(rv.expr) }
+        let failed = smt_and(st.active(), smt_not(tag.expr))
+        if failed != "false" {
+            ctx = drain_manager(ctx, st, EXIT_ERROR, failed, st.manager.call_base, e.span)
+            st.manager.exit_tag = manager_return_tag(st.manager.exit_tag, failed, "true", false)
+            let (prefix, nc) = ctx.fresh_name("propagate")
+            ctx = nc
+            st.set(prefix + ".tag", sym_bool("false"))
+            if let Some(err) = st.get(rv.prefix + ".err") {
+                if err.prefix != "" { copy_aggregate_fields(st, prefix + ".err", err.prefix) }
+                st.set(prefix + ".err", rebase_sym_val_prefix(err, err.prefix, prefix + ".err"))
+            }
+            let error = SymVal { expr: "false", prefix: prefix, len_expr: "",
+                ty: smt_type_from_hir_bits(ctx.hir, tid, ctx.target_ptr_bits), hir_tid: tid }
+            if st.has_ret {
+                let (merged, nm) = merge_sym_val(ctx, failed, error, st.ret_val, st, st, st, "RET")
+                st.ret_val = merged
+                ctx = nm
+            } else {
+                st.ret_val = error
+                st.has_ret = true
+            }
+            st.returned = smt_or(st.returned, failed)
+        }
+        return (st.get(rv.prefix + ".val") ?? { sym_void() }, ctx)
+    }
     if e.kind == HIR_EXPR_CATCH {
         let (rv, n1) = eval_expr(ctx, mut st, e.data0)
         ctx = n1
@@ -4050,6 +4175,19 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
     if e.kind == HIR_EXPR_UNSAFE && ctx.frame_depth > 0 {
         return (sym_void(), ctx.fail_unsupported("unsafe code invalidates exclusive borrow frame"))
     }
+    if e.kind == HIR_EXPR_SUSPEND && ctx.frames.len() > 0 {
+        for i in 0..hir_i64(e.data2) {
+            let (_, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(hir_i64(e.data1) + i))
+            ctx = nc
+        }
+        ctx = drain_manager(ctx, st, EXIT_CANCEL, st.active(), 0, e.span)
+        let op = ctx.hir.pool.sym_text(e.data0)
+        if op != "yield" && op != "sleep" && op != "suspend" {
+            return (sym_void(), ctx.fail_unsupported("E1821 manager_missing_exit: unmodeled suspension effects"))
+        }
+        return (sym_void(), ctx)
+    }
+    if e.kind == HIR_EXPR_WITH && e.data1 != 0 { return eval_manager(ctx, mut st, expr_id, e) }
     if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE {
         let (bv, end_st, nc) = eval_block(ctx, st.clone_state(), e.data0)
         ctx = nc
@@ -4101,6 +4239,7 @@ fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, mut out: ModifiedLo
         return
     }
     if ex.kind == HIR_EXPR_BLOCK || ex.kind == HIR_EXPR_WITH || ex.kind == HIR_EXPR_UNSAFE || ex.kind == HIR_EXPR_GHOST {
+        if ex.kind == HIR_EXPR_WITH && ex.data1 != 0 { collect_modified_locals_expr(hir, ex.data2, mut out, depth + 1) }
         collect_modified_locals_block(hir, ex.data0, mut out, depth + 1)
         return
     }
@@ -4144,7 +4283,7 @@ fn collect_modified_locals_expr(hir: TypedHir, expr_id: u32, mut out: ModifiedLo
         }
         return
     }
-    if ex.kind == HIR_EXPR_CAST || ex.kind == HIR_EXPR_FIELD {
+    if ex.kind == HIR_EXPR_CAST || ex.kind == HIR_EXPR_FIELD || ex.kind == HIR_EXPR_TRY {
         collect_modified_locals_expr(hir, ex.data0, mut out, depth + 1)
         return
     }
@@ -4921,26 +5060,34 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
             st.has_ret = true
             st.ret_val = sym_void()
         }
+        let error = if st.ret_val.ty.is_result { smt_not(st.ret_val.expr) } else { "false" }
+        let base = st.manager.call_base
+        ctx = drain_manager(ctx, st, EXIT_ERROR, smt_and(active, error), base, s.span)
+        ctx = drain_manager(ctx, st, EXIT_RETURN, smt_and(active, smt_not(error)), base, s.span)
+        st.manager.exit_tag = manager_return_tag(st.manager.exit_tag, active, error, ctx.frames.len() > base)
         st.returned = smt_or(st.returned, active)
         return (st, ctx)
     }
 
     if s.kind == HIR_STMT_BREAK {
+        ctx = drain_manager(ctx, st, EXIT_BREAK, st.active(), st.manager.loop_base, s.span)
         st.broken = smt_or(st.broken, st.active())
         return (st, ctx)
     }
 
     if s.kind == HIR_STMT_CONTINUE {
+        ctx = drain_manager(ctx, st, EXIT_CONTINUE, st.active(), st.manager.loop_base, s.span)
         st.continued = smt_or(st.continued, st.active())
         return (st, ctx)
     }
 
-    if s.kind == HIR_STMT_WHILE {
-        return eval_while_stmt(ctx, st, stmt_id, s)
-    }
-
-    if s.kind == HIR_STMT_FOR {
-        return eval_for_stmt(ctx, st, stmt_id, s)
+    if s.kind == HIR_STMT_WHILE || s.kind == HIR_STMT_FOR {
+        let outer = st.manager.loop_base
+        st.manager.loop_base = ctx.frames.len()
+        let (mut after, nc) = if s.kind == HIR_STMT_FOR { eval_for_stmt(ctx, st, stmt_id, s) }
+            else { eval_while_stmt(ctx, st, stmt_id, s) }
+        after.manager.loop_base = outer
+        return (after, nc)
     }
 
     return (st, ctx.fail_unsupported("unsupported HIR statement kind " + fmt_i64(builtin.to[i64](s.kind))))
@@ -5102,6 +5249,14 @@ fn hash_hir_expr(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: 
     h = fnv64_mix(h, builtin.to[u64](e.kind))
     h = fnv64_mix(h, builtin.to[u64](e.flags))
     h = fnv64_mix(h, builtin.to[u64](e.type_id))
+    if e.kind == HIR_EXPR_TRY { return hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1) }
+    if e.kind == HIR_EXPR_WITH && e.data1 != 0 {
+        h = hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)
+    }
+    if let Some(b) = hir.manager_boundaries.get(hir_i64(eid)) {
+        h = fnv64_str(h, b.owner_identity)
+        if let Some(mc) = hir.manager_contracts.get(hir_i64(b.contract_id)) { h = fnv64_str(h, mc.contract_digest) }
+    }
     if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_CHAR || e.kind == HIR_EXPR_STR || e.kind == HIR_EXPR_FLOAT {
         return fnv64_str(h, hir.pool.sym_text(e.data0))
     }
@@ -5320,6 +5475,7 @@ pub fn hir_fn_fingerprint(hir: TypedHir, contracts: DomainVec[HirContract], fn_i
     if fn_id == HIR_NONE || hir_i64(fn_id) >= hir.funcs.len() { return u64_to_hex16(h) }
     let f = hir.funcs.index_get(hir_i64(fn_id))
     h = fnv64_str(h, hir.pool.sym_text(f.name_sym))
+    if let Some(mc) = hir.manager_contracts.get(hir_i64(fn_id)) { h = fnv64_str(h, mc.contract_digest) }
     h = fnv64_mix(h, builtin.to[u64](f.param_len))
     let mut pi: i64 = 0
     while pi < hir_i64(f.param_len) {
@@ -5927,6 +6083,7 @@ fn pre_eval_ensures_olds(mut ctx: VerifyCtx, mut st: SymState, eid: u32, depth: 
 }
 
 fn destroy_verify_ctx_resources(ctx: VerifyCtx) -> void {
+    ctx.frames.drop()
     ctx.script.destroy()
     destroy_pending_vcs(ctx.vcs)
     ctx.entry_state.destroy()
@@ -6055,6 +6212,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         debug_guards: DomainVec[DebugGuardRecord].with_capacity(4),
         cur_fn_name: fn_name,
         root_fn_id: fn_id,
+        frames: DomainVec[ManagerFrame].new(),
         obligations: obligations,
         entry_measure: DomainVec[String].with_capacity(2),
         evaluating_measure: false,
@@ -6193,7 +6351,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
 
     // Freeze the entry assertion prefix before old(), body or postcondition facts.
     // The ordinary renderer negates the goal, so false adds no constraint here.
-    if ctx.script.asserts.len() > 0 {
+    if ctx.script.asserts.len() > 0 || hir.manager_contracts.contains(hir_i64(fn_id)) {
         ctx.add_vc("premise_consistency", "premise_consistency",
             "entry assumptions must be satisfiable", f.span, "false")
     }
@@ -6262,7 +6420,31 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
     }
 
     // Postconditions and their WD checks run only after a normal exit.
+    if let Some(manager) = hir.manager_contracts.get(hir_i64(fn_id)) {
+        // Compare the scalar leaves of parameter places against the pre-state.
+        // This also covers writes from inlined callees and slice writebacks.
+        for p in 0..hir_i64(f.param_len) {
+            let pm = hir.params.index_get(hir_i64(f.param_start) + p)
+            let local = local_key(pm.local_id)
+            for k in 0..ctx.entry_state.keys.len() {
+                let key = ctx.entry_state.keys.index_get(k)
+                if key != local && !starts_with(key, local + ".") { continue }
+                if manager_writable(hir, manager, hir_u32(p), local, key) { continue }
+                let old_value = ctx.entry_state.vals.index_get(k)
+                if old_value.prefix != "" && !old_value.ty.is_array { continue }
+                let Some(value) = end_st.get(key) else {
+                    ctx = ctx.fail_unsupported("E1822 manager_frame_violation: lost state root " + key)
+                    return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
+                }
+                ctx.add_vc("manager_frame_" + key, "safety", "preserve untouched Manager state " + key,
+                    f.span, smt_implies(smt_not(end_st.aborted), "(= " + value.expr + " " + old_value.expr + ")"))
+            }
+        }
+    }
     let fallthrough_guard = end_st.active()
+    if final_ret.ty.is_result {
+        end_st.manager.exit_tag = manager_return_tag(end_st.manager.exit_tag, fallthrough_guard, smt_not(final_ret.expr), false)
+    }
     let fn_aborted = end_st.aborted
     end_st.path_cond = smt_not(fn_aborted)
     end_st.returned = "false"
