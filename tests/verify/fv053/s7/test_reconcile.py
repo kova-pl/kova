@@ -16,8 +16,10 @@ class Reconcile(unittest.TestCase):
             out = Path(folder) / "facts.json"
             command = [os.environ["KOVA"], "verify", "reconcile", "--ledger", LEDGER,
                        "--emit-effective-facts", out]
-            subprocess.run(command, check=True, capture_output=True, timeout=270)
-            self.assertTrue(json.loads(out.read_bytes())["functions"])
+            missing = subprocess.run(command, capture_output=True, timeout=270)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn(b"requires --evidence-graph", missing.stderr)
+            self.assertFalse(out.exists())
             command.extend(["--evidence-graph", HERE / "tlc_graph.json"])
             result = subprocess.run(command, capture_output=True, timeout=270)
             self.assertEqual(result.returncode, 12, result.stderr)
