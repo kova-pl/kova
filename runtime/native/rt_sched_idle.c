@@ -16,6 +16,35 @@ static bool can_spin(size_t workers) {
     return cpus > 1 && workers <= (size_t)cpus;
 }
 
+static inline unsigned idle_ctz32(uint32_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctz(v);
+#else
+    unsigned n = 0u;
+    while ((v & 1u) == 0u) {
+        v >>= 1;
+        ++n;
+    }
+    return n;
+#endif
+}
+
+static inline uint64_t idle_search_cap(size_t workers) {
+    return workers <= 1u ? 1u : (uint64_t)(workers / 2u);
+}
+
+static inline void idle_clear_sleep_bit_locked(ready_sched_t* sched, size_t index) {
+    uint64_t bit = 1ULL << index;
+    uint64_t cur = atomic_load_explicit(&sched->idle_state, memory_order_acquire);
+    while (cur & bit) {
+        uint64_t next = (cur & ~bit) - KOVA_IDLE_SLEEP_ONE;
+        if (atomic_compare_exchange_weak_explicit(&sched->idle_state, &cur, next,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
 bool kova_sched_idle_init(ws_worker_t* worker) {
     keel_sched_idle_t* idle = keel_task_aligned_alloc(sizeof(*idle));
     if (!idle) return false;
@@ -31,6 +60,8 @@ bool kova_sched_idle_init(ws_worker_t* worker) {
     idle->dispatches = 0;
     idle->generation = 0;
     idle->redirect_pending = false;
+    idle->is_searching = false;
+    idle->in_sleep_mask = false;
     worker->idle = idle;
     return true;
 }
@@ -40,18 +71,95 @@ void kova_sched_idle_destroy(ws_worker_t* worker) {
     worker->idle = NULL;
 }
 
+uint64_t kova_sched_idle_state_load(const ready_sched_t* sched) {
+    return atomic_load_explicit(&sched->idle_state, memory_order_acquire);
+}
+
+uint64_t kova_sched_idle_linear_scans(const ready_sched_t* sched) {
+    return atomic_load_explicit(&sched->idle_linear_scans, memory_order_relaxed);
+}
+
+bool kova_sched_idle_try_search(ws_worker_t* worker) {
+    keel_sched_idle_t* idle = worker->idle;
+    if (idle->is_searching) return true;
+    ready_sched_t* sched = worker->sched;
+    if (sched->num_workers <= 1u) return false;
+    if (sched->num_workers > KOVA_IDLE_PACKED_MAX_WORKERS) return true;
+    uint64_t cap = idle_search_cap(sched->num_workers);
+    uint64_t cur = atomic_load_explicit(&sched->idle_state, memory_order_relaxed);
+    for (;;) {
+        if (KOVA_IDLE_SEARCHING(cur) >= cap) return false;
+        uint64_t next = cur + KOVA_IDLE_SEARCH_ONE;
+        if (atomic_compare_exchange_weak_explicit(&sched->idle_state, &cur, next,
+                                                  memory_order_acq_rel, memory_order_relaxed)) {
+            idle->is_searching = true;
+            return true;
+        }
+    }
+}
+
+void kova_sched_idle_stop_searching(ws_worker_t* worker) {
+    keel_sched_idle_t* idle = worker->idle;
+    if (!idle->is_searching) return;
+    idle->is_searching = false;
+    if (worker->sched->num_workers > KOVA_IDLE_PACKED_MAX_WORKERS) return;
+    atomic_fetch_sub_explicit(&worker->sched->idle_state, KOVA_IDLE_SEARCH_ONE,
+                              memory_order_acq_rel);
+}
+
+void kova_sched_idle_leave_search_for_work(ws_worker_t* worker) {
+    keel_sched_idle_t* idle = worker->idle;
+    if (!idle->is_searching) return;
+    idle->is_searching = false;
+    ready_sched_t* sched = worker->sched;
+    if (sched->num_workers > KOVA_IDLE_PACKED_MAX_WORKERS) return;
+    uint64_t prev = atomic_fetch_sub_explicit(&sched->idle_state, KOVA_IDLE_SEARCH_ONE,
+                                              memory_order_acq_rel);
+    /* Last-searching-worker handoff: if we were the sole searcher and at least
+     * one worker is sleeping, wake a replacement to inspect remaining work. */
+    if (KOVA_IDLE_SEARCHING(prev) == 1u && KOVA_IDLE_SLEEPING(prev) > 0u) {
+        kova_sched_idle_publish(sched, NULL, false);
+    }
+}
+
 uint32_t kova_sched_idle_prepare(ws_worker_t* worker) {
     keel_sched_idle_t* idle = worker->idle;
+    ready_sched_t* sched = worker->sched;
     idle->generation += 4;
     idle->waited = false;
     uint32_t epoch = idle->generation | KOVA_IDLE_PROBING;
+    if (sched->num_workers <= KOVA_IDLE_PACKED_MAX_WORKERS &&
+        worker->index < KOVA_IDLE_PACKED_MAX_WORKERS) {
+        keel_lightlock_lock(&sched->idle_sleep_gate);
+        atomic_store_explicit(&idle->word, epoch, memory_order_release);
+        uint64_t bit = 1ULL << worker->index;
+        bool dec_search = idle->is_searching;
+        idle->is_searching = false;
+        idle->in_sleep_mask = true;
+        uint64_t cur = atomic_load_explicit(&sched->idle_state, memory_order_acquire);
+        for (;;) {
+            uint64_t next = cur | bit;
+            if (!(cur & bit)) next += KOVA_IDLE_SLEEP_ONE;
+            if (dec_search && KOVA_IDLE_SEARCHING(cur) > 0u) next -= KOVA_IDLE_SEARCH_ONE;
+            if (atomic_compare_exchange_weak_explicit(&sched->idle_state, &cur, next,
+                                                      memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
+        }
+        keel_lightlock_unlock(&sched->idle_sleep_gate);
+        /* Mandatory store-load barrier: pairs with producer publish() so either
+         * the final re-check observes published work or publish sees our sleep bit. */
+        atomic_thread_fence(memory_order_seq_cst);
+        return epoch;
+    }
     kova_sched_worker_register(&idle->word, epoch);
     return epoch;
 }
 
 /* Only the publisher retiring a PARKED registration makes a wake call.
  * Changing a PROBING word also prevents its transition to PARKED. */
-static bool notify(keel_sched_idle_t* idle, uint32_t signal) {
+static bool notify_reserve(keel_sched_idle_t* idle, uint32_t signal, bool* need_wake) {
+    *need_wake = false;
     uint32_t word = atomic_load_explicit(&idle->word, memory_order_acquire);
     while ((word & KOVA_IDLE_MASK) == KOVA_IDLE_PROBING ||
            (word & KOVA_IDLE_MASK) == KOVA_IDLE_PARKED) {
@@ -59,12 +167,19 @@ static bool notify(keel_sched_idle_t* idle, uint32_t signal) {
                                                      memory_order_acq_rel, memory_order_acquire)) {
             if ((word & KOVA_IDLE_MASK) == KOVA_IDLE_PARKED) {
                 atomic_fetch_add_explicit(&idle->wake_calls, 1, memory_order_relaxed);
-                kova_sched_os_wake(&idle->word, 1);
+                *need_wake = true;
             }
             return true;
         }
     }
     return false;
+}
+
+static bool notify(keel_sched_idle_t* idle, uint32_t signal) {
+    bool need_wake = false;
+    bool ok = notify_reserve(idle, signal, &need_wake);
+    if (need_wake) kova_sched_os_wake(&idle->word, 1);
+    return ok;
 }
 
 void kova_sched_idle_publish(ready_sched_t* sched, ws_worker_t* target, bool broadcast) {
@@ -75,21 +190,95 @@ void kova_sched_idle_publish(ready_sched_t* sched, ws_worker_t* target, bool bro
         if (!sched->workers) return;
     }
 
-    /* Work is already published. Pair with worker_register's Store-Load
-     * fence so either the probe sees work or we see its registration. */
+    /* Work is already published. Pair with prepare's Store-Load fence so
+     * either the post-registration probe sees work or we see the sleeper. */
     atomic_thread_fence(memory_order_seq_cst);
+
     if (broadcast) {
         if (target) {
+            if (sched->num_workers <= KOVA_IDLE_PACKED_MAX_WORKERS &&
+                target->index < KOVA_IDLE_PACKED_MAX_WORKERS) {
+                uint64_t s = atomic_load_explicit(&sched->idle_state, memory_order_acquire);
+                if (!(s & (1ULL << target->index))) return;
+                keel_lightlock_lock(&sched->idle_sleep_gate);
+                idle_clear_sleep_bit_locked(sched, target->index);
+                bool need_wake = false;
+                (void)notify_reserve(target->idle, KOVA_IDLE_ACTIVE, &need_wake);
+                keel_lightlock_unlock(&sched->idle_sleep_gate);
+                if (need_wake) kova_sched_os_wake(&target->idle->word, 1);
+                return;
+            }
             notify(target->idle, KOVA_IDLE_ACTIVE);
+        } else if (sched->num_workers <= KOVA_IDLE_PACKED_MAX_WORKERS) {
+            uint32_t wake_mask = 0u;
+            keel_lightlock_lock(&sched->idle_sleep_gate);
+            uint64_t cur = atomic_load_explicit(&sched->idle_state, memory_order_acquire);
+            for (;;) {
+                uint64_t next = cur & (KOVA_IDLE_COUNT_MASK << KOVA_IDLE_SEARCH_SHIFT);
+                if (atomic_compare_exchange_weak_explicit(&sched->idle_state, &cur, next,
+                                                          memory_order_acq_rel, memory_order_acquire)) {
+                    break;
+                }
+            }
+            for (size_t i = 0; i < sched->num_workers; ++i) {
+                bool need_wake = false;
+                (void)notify_reserve(sched->workers[i].idle, KOVA_IDLE_ACTIVE, &need_wake);
+                if (need_wake) wake_mask |= (1u << i);
+            }
+            keel_lightlock_unlock(&sched->idle_sleep_gate);
+            while (wake_mask) {
+                unsigned idx = idle_ctz32(wake_mask);
+                wake_mask &= wake_mask - 1u;
+                kova_sched_os_wake(&sched->workers[idx].idle->word, 1);
+            }
         } else {
+            atomic_fetch_add_explicit(&sched->idle_linear_scans, 1u, memory_order_relaxed);
             for (size_t i = 0; i < sched->num_workers; ++i)
                 notify(sched->workers[i].idle, KOVA_IDLE_ACTIVE);
         }
         return;
     }
 
-    /* Stealable or undirected work (including an earlier timer). A busy
-     * owner must not hide work from a sleeping thief. */
+    /* Fast path for undirected work (W <= 32): single acquire load after the
+     * seq_cst fence. If a searcher is already active or no worker is sleeping,
+     * return immediately with ZERO locks, ZERO writes, and ZERO syscalls. */
+    if (sched->num_workers <= KOVA_IDLE_PACKED_MAX_WORKERS) {
+        uint64_t s = atomic_load_explicit(&sched->idle_state, memory_order_acquire);
+        if (KOVA_IDLE_SEARCHING(s) > 0u || KOVA_IDLE_SLEEPING(s) == 0u) return;
+
+        size_t start = (target && target->index < sched->num_workers) ? target->index : 0u;
+        ws_worker_t* wake_target = NULL;
+        keel_lightlock_lock(&sched->idle_sleep_gate);
+        for (;;) {
+            s = atomic_load_explicit(&sched->idle_state, memory_order_acquire);
+            if (KOVA_IDLE_SEARCHING(s) > 0u || KOVA_IDLE_SLEEPING(s) == 0u) break;
+            uint32_t mask = KOVA_IDLE_SLEEP_MASK(s);
+            if (!mask) break;
+            uint32_t rot = start ? ((mask >> start) | (mask << (32u - start))) : mask;
+            size_t idx = (start + idle_ctz32(rot)) & 31u;
+            if (idx >= sched->num_workers) break;
+            uint64_t bit = 1ULL << idx;
+            uint64_t next = (s & ~bit) - KOVA_IDLE_SLEEP_ONE + KOVA_IDLE_SEARCH_ONE;
+            if (!atomic_compare_exchange_strong_explicit(&sched->idle_state, &s, next,
+                                                         memory_order_acq_rel, memory_order_acquire)) {
+                continue;
+            }
+            bool need_wake = false;
+            if (notify_reserve(sched->workers[idx].idle, KOVA_IDLE_REDIRECT, &need_wake)) {
+                if (need_wake) wake_target = &sched->workers[idx];
+                break;
+            }
+            /* Rare race where word was already ACTIVE; release search token and retry. */
+            atomic_fetch_sub_explicit(&sched->idle_state, KOVA_IDLE_SEARCH_ONE,
+                                      memory_order_acq_rel);
+        }
+        keel_lightlock_unlock(&sched->idle_sleep_gate);
+        if (wake_target) kova_sched_os_wake(&wake_target->idle->word, 1);
+        return;
+    }
+
+    /* Fallback linear scan only when W > 32. */
+    atomic_fetch_add_explicit(&sched->idle_linear_scans, 1u, memory_order_relaxed);
     size_t index = target ? target->index : 0;
     for (size_t i = 0; i < sched->num_workers; ++i) {
         if (notify(sched->workers[index].idle, KOVA_IDLE_REDIRECT)) return;
@@ -139,17 +328,47 @@ void kova_sched_idle_wait(ws_worker_t* worker, uint32_t epoch, uint64_t deadline
     }
 }
 
-void kova_sched_idle_cancel(ws_worker_t* worker) {
+static bool idle_cancel_impl(ws_worker_t* worker, bool keep_search) {
     keel_sched_idle_t* idle = worker->idle;
-    uint32_t word = atomic_exchange_explicit(&idle->word, KOVA_IDLE_ACTIVE, memory_order_acq_rel);
+    ready_sched_t* sched = worker->sched;
+    uint32_t word;
+    if (sched->num_workers <= KOVA_IDLE_PACKED_MAX_WORKERS &&
+        worker->index < KOVA_IDLE_PACKED_MAX_WORKERS) {
+        keel_lightlock_lock(&sched->idle_sleep_gate);
+        word = atomic_exchange_explicit(&idle->word, KOVA_IDLE_ACTIVE, memory_order_acq_rel);
+        if (idle->in_sleep_mask) {
+            idle->in_sleep_mask = false;
+            idle_clear_sleep_bit_locked(sched, worker->index);
+        }
+        keel_lightlock_unlock(&sched->idle_sleep_gate);
+    } else {
+        word = atomic_exchange_explicit(&idle->word, KOVA_IDLE_ACTIVE, memory_order_acq_rel);
+    }
+    if (word == KOVA_IDLE_REDIRECT && sched->num_workers <= KOVA_IDLE_PACKED_MAX_WORKERS) {
+        idle->is_searching = true;
+    }
     if (idle->waited) {
         /* Selection happens after cancel. Keep the wake until we know
          * whether pinned mail displaces the undirected work. */
-        idle->redirect_pending = word == KOVA_IDLE_REDIRECT;
-        return;
+        idle->redirect_pending = (word == KOVA_IDLE_REDIRECT);
+        if (word == KOVA_IDLE_REDIRECT && !keep_search) {
+            kova_sched_idle_stop_searching(worker);
+        }
+        return idle->is_searching;
     }
     /* The final probe found a task before we could wait. Pass a racing
      * undirected signal on before entering potentially blocking user code. */
-    if (word == KOVA_IDLE_REDIRECT)
-        kova_sched_idle_publish(worker->sched, NULL, false);
+    if (word == KOVA_IDLE_REDIRECT) {
+        kova_sched_idle_stop_searching(worker);
+        kova_sched_idle_publish(sched, NULL, false);
+    }
+    return idle->is_searching;
+}
+
+void kova_sched_idle_cancel(ws_worker_t* worker) {
+    (void)idle_cancel_impl(worker, false);
+}
+
+bool kova_sched_idle_cancel_for_loop(ws_worker_t* worker) {
+    return idle_cancel_impl(worker, true);
 }

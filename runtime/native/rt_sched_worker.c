@@ -7,6 +7,7 @@
 extern bool kova_obs_active(void);
 
 static KEEL_THREAD_LOCAL ws_worker_t* current_worker;
+static KEEL_THREAD_LOCAL ready_sched_t* g_ticking_sched;
 static _Atomic bool g_sl_stall_warn_enabled;
 
 void kova_sl_refresh_stall_env(void) {
@@ -582,9 +583,12 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
  * an empty deadline queue and becomes the UINT64_MAX sentinel. */
 void kova_ws_set_next_timer(keel_ws_sched_t* pool, uint64_t deadline_ns) {
     if (!pool) return;
-    atomic_store_explicit(&pool->ready.next_timer_ns,
-                          deadline_ns ? deadline_ns : UINT64_MAX,
-                          memory_order_release);
+    uint64_t val = deadline_ns ? deadline_ns : UINT64_MAX;
+    uint64_t prev = atomic_exchange_explicit(&pool->ready.next_timer_ns,
+                                             val, memory_order_acq_rel);
+    if (val != prev && g_ticking_sched != &pool->ready) {
+        atomic_fetch_add_explicit(&pool->ready.sl_timer_epoch, 1u, memory_order_release);
+    }
 }
 
 static void record_max_u64(_Atomic uint64_t* slot, uint64_t val) {
@@ -604,8 +608,11 @@ static size_t deque_free_slots(const ws_worker_t* worker) {
 }
 
 static ready_task_t* take_mail_batch(ws_worker_t* thief, ws_worker_t* src) {
+    size_t cap = (size_t)(thief->deque.mask + 1u);
+    size_t half_cap = cap > 1u ? (cap / 2u) : 1u;
     size_t room = deque_free_slots(thief);
     size_t limit = 1u + room;
+    if (limit > half_cap) limit = half_cap;
     if (limit > KOVA_MAIL_BATCH_MAX) limit = KOVA_MAIL_BATCH_MAX;
     keel_sl_task_layout_t* batch[KOVA_MAIL_BATCH_MAX];
     size_t n = kova_sched_mail_drain(src, KEEL_MAIL_STEALABLE, batch, limit);
@@ -624,6 +631,55 @@ static ready_task_t* take_mail_batch(ws_worker_t* thief, ws_worker_t* src) {
     }
     if (redistributed) kova_sched_idle_publish(thief->sched, thief, false);
     return sl_item(batch[0]);
+}
+
+/* Amortized batch drain from global injection queue:
+ *   n = min(cap / 2, max(1, global_len / W), KOVA_INJECT_BATCH_MAX) */
+static ready_task_t* take_injection_batch(ws_worker_t* worker) {
+    ready_sched_t* sched = worker->sched;
+    if (!atomic_load_explicit(&sched->injection.has_tasks, memory_order_acquire)) return NULL;
+    size_t cap = (size_t)(worker->deque.mask + 1u);
+    size_t half_cap = cap > 1u ? (cap / 2u) : 1u;
+    size_t room = deque_free_slots(worker);
+    size_t max_items = 1u + room;
+    if (max_items > half_cap) max_items = half_cap;
+    if (max_items > KOVA_INJECT_BATCH_MAX) max_items = KOVA_INJECT_BATCH_MAX;
+    ready_task_t* batch[KOVA_INJECT_BATCH_MAX];
+    size_t n = kova_sched_ready_pop_batch(&sched->injection, batch, max_items, sched->num_workers);
+    if (!n) return NULL;
+    bool redistributed = false;
+    for (size_t i = 1u; i < n; ++i) {
+        if (kova_sched_deque_push(&worker->deque, (uintptr_t)batch[i])) {
+            redistributed = true;
+        } else {
+            kova_sched_ready_push(&sched->injection, batch[i], false);
+            redistributed = true;
+        }
+    }
+    if (redistributed) kova_sched_publish_work_fast(sched, false);
+    return batch[0];
+}
+
+static void worker_update_ewma_poll(ws_worker_t* worker) {
+    uint64_t now = keel_monotonic_now_ns();
+    if (worker->poll_window_start_ns && now > worker->poll_window_start_ns &&
+        worker->poll_window_dispatches) {
+        uint64_t avg_ns = (now - worker->poll_window_start_ns) / worker->poll_window_dispatches;
+        if (!worker->ewma_dispatch_ns) {
+            worker->ewma_dispatch_ns = avg_ns;
+        } else {
+            worker->ewma_dispatch_ns = (worker->ewma_dispatch_ns * 3u + avg_ns) >> 2;
+        }
+        uint64_t denom = worker->ewma_dispatch_ns ? worker->ewma_dispatch_ns : 1u;
+        uint64_t next_iv = KOVA_GLOBAL_POLL_TARGET_NS / denom;
+        if (next_iv < KOVA_GLOBAL_POLL_MIN) next_iv = KOVA_GLOBAL_POLL_MIN;
+        if (next_iv > KOVA_GLOBAL_POLL_MAX) next_iv = KOVA_GLOBAL_POLL_MAX;
+        worker->global_poll_interval = (uint32_t)next_iv;
+    }
+    worker->poll_window_start_ns = now;
+    worker->poll_window_dispatches = 0u;
+    worker->global_poll_countdown = worker->global_poll_interval
+        ? worker->global_poll_interval : KOVA_GLOBAL_POLL_INIT;
 }
 
 static ready_task_t* take_pinned_mail(ws_worker_t* worker) {
@@ -723,26 +779,34 @@ static ready_task_t* steal_deque_batch(ws_worker_t* thief, ws_worker_t* victim, 
     return first;
 }
 
-static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native) {
+static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
+                                 bool force_steal) {
     ready_sched_t* sched = worker->sched;
     ++worker->pops;
+    bool global_due = false;
+    if (KEEL_UNLIKELY(worker->global_poll_countdown <= 1u)) {
+        global_due = true;
+        worker_update_ewma_poll(worker);
+    } else {
+        --worker->global_poll_countdown;
+    }
     ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
     if (cleanup) return cleanup;
     if (sched->edf) {
         keel_sl_task_layout_t* task = kova_sched_edf_try_take(worker);
         if (task) return sl_item(task);
     }
-    /* Check periodic oldest-deque ((pops & 15) == 0) AND mailbox/injection
-     * ((pops & 15) == 8) service BEFORE direct run_next handoffs so neither
-     * ping-pong handoffs nor self-yielding deque tasks can starve either. */
+    /* Check periodic oldest-deque ((pops & 15) == 0) AND adaptive global
+     * injection/mail service (EWMA [16, 128] or (pops & 15) == 8) BEFORE
+     * direct run_next handoffs so fairness bounds remain strict. */
     if ((worker->pops & 15) == 0) {
         ready_task_t* oldest = take_deque(worker, true, native);
         if (oldest) {
             worker->run_next_streak = 0;
             return oldest;
         }
-    } else if ((worker->pops & 15) == 8) {
-        ready_task_t* mail = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
+    } else if (global_due || (worker->pops & 15) == 8) {
+        ready_task_t* mail = native ? take_injection_batch(worker) : NULL;
         if (!mail && atomic_load_explicit(&worker->has_mail[KEEL_MAIL_STEALABLE], memory_order_acquire))
             mail = take_mail_batch(worker, worker);
         if (!mail && (worker->pinned_count ||
@@ -767,18 +831,24 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
     }
     ready_task_t* task = NULL;
     if ((worker->pops & 1) != 0) task = take_pinned_mail(worker);
-    if (!task && (fair || (worker->pops & 15) == 8)) {
-        task = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
+    if (!task && (fair || global_due || (worker->pops & 15) == 8)) {
+        task = native ? take_injection_batch(worker) : NULL;
         if (!task) task = take_mail_batch(worker, worker);
     }
     if (!task) task = take_deque(worker, false, native);
     if (!task) task = take_pinned_mail(worker);
     if (!task) task = take_mail_batch(worker, worker);
-    if (!task) task = native ? kova_sched_ready_pop(&sched->injection, true) : NULL;
+    if (!task) task = native ? take_injection_batch(worker) : NULL;
     if (task) return task;
     /* The fair turn skipped the direct slot above; drain it before sleep. */
     task = worker_take_run_next(worker);
     if (task) return task;
+
+    if (sched->num_workers <= 1u) return NULL;
+    /* Throttle concurrent steal storms to max(1, W / 2). The mandatory
+     * post-prepare final re-check sets force_steal=true so the last searcher
+     * can never sleep while sibling work exists. */
+    if (!force_steal && !kova_sched_idle_try_search(worker)) return NULL;
 
     size_t victim = worker->index;
     /* Rotate the starting point only. Every peer still gets one probe. */
@@ -811,6 +881,7 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native)
 
 static void worker_count_dispatch(ws_worker_t* worker, bool stolen) {
     ++worker->poll_epoch;
+    ++worker->poll_window_dispatches;
     atomic_fetch_add_explicit(&worker->dispatch_count, 1, memory_order_relaxed);
     if (stolen) atomic_fetch_add_explicit(&worker->sched->admission.steal_count, 1,
                                           memory_order_relaxed);
@@ -818,7 +889,37 @@ static void worker_count_dispatch(ws_worker_t* worker, bool stolen) {
 
 /* admission.gate pins the attached scheduler through timer promotion. */
 static uint64_t tick_stackless_locked(ready_sched_t* sched) {
-    return sched->stackless ? sched->tick(sched->stackless, keel_monotonic_now_ns()) : 0;
+    if (!sched->stackless) return 0u;
+    ready_sched_t* prev = g_ticking_sched;
+    g_ticking_sched = sched;
+    uint64_t ep = atomic_load_explicit(&sched->sl_timer_epoch, memory_order_acquire);
+    uint64_t dl = sched->tick(sched->stackless, keel_monotonic_now_ns());
+    g_ticking_sched = prev;
+    if (atomic_load_explicit(&sched->sl_timer_epoch, memory_order_acquire) == ep) {
+        atomic_store_explicit(&sched->sl_timer_next_ns, dl, memory_order_release);
+        atomic_store_explicit(&sched->sl_timer_synced_epoch, ep, memory_order_release);
+    }
+    return dl;
+}
+
+/* Lock-free miss-path check for legacy stackless timers. Only acquires
+ * admission.gate / S_GATE when timer state actually changed or a cached
+ * legacy deadline is due. */
+static uint64_t sync_stackless_timer(ready_sched_t* sched) {
+    if (!atomic_load_explicit(&sched->sl_attached, memory_order_acquire)) return 0u;
+    uint64_t ep = atomic_load_explicit(&sched->sl_timer_epoch, memory_order_acquire);
+    uint64_t synced = atomic_load_explicit(&sched->sl_timer_synced_epoch, memory_order_acquire);
+    if (KEEL_LIKELY(ep == synced)) {
+        uint64_t cached = atomic_load_explicit(&sched->sl_timer_next_ns, memory_order_acquire);
+        if (atomic_load_explicit(&sched->sl_timer_epoch, memory_order_acquire) == ep) {
+            if (cached == 0u) return 0u;
+            if (cached > keel_monotonic_now_ns()) return cached;
+        }
+    }
+    keel_os_mutex_lock(&sched->admission.gate);
+    uint64_t dl = tick_stackless_locked(sched);
+    keel_os_mutex_unlock(&sched->admission.gate);
+    return dl;
 }
 
 static uint64_t tick_worker_wheel(ws_worker_t* worker) {
@@ -853,33 +954,39 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
         }
         (void)tick_worker_wheel(worker);
         if (!timer_due) {
-            ready_task_t* fast = worker_take(worker, &stolen, true);
+            ready_task_t* fast = worker_take(worker, &stolen, true, false);
             if (fast) {
+                kova_sched_idle_leave_search_for_work(worker);
                 worker_count_dispatch(worker, stolen);
                 return fast;
             }
         }
         kova_sched_obs_boundary(&worker->obs);
-        keel_os_mutex_lock(&sched->admission.gate);
-        if (sched->stopped) {
-            keel_os_mutex_unlock(&sched->admission.gate);
+        /* Zero-lock miss path: check atomic stopped, register in packed
+         * idle_state (with mandatory seq_cst barrier & last-searcher transfer),
+         * then re-check stopped, timers, global inject, and ALL sibling deques. */
+        if (atomic_load_explicit(&sched->stopped, memory_order_acquire)) {
+            kova_sched_idle_stop_searching(worker);
             return NULL;
         }
-        /* Register before checking both timer and queue publications. */
         uint32_t epoch = kova_sched_idle_prepare(worker);
-        uint64_t deadline = tick_stackless_locked(sched);
-        keel_os_mutex_unlock(&sched->admission.gate);
+        if (atomic_load_explicit(&sched->stopped, memory_order_acquire)) {
+            kova_sched_idle_cancel(worker);
+            return NULL;
+        }
+        uint64_t deadline = sync_stackless_timer(sched);
         uint64_t tw_deadline = tick_worker_wheel(worker);
         deadline = merge_deadlines(deadline, tw_deadline);
-        ready_task_t* task = worker_take(worker, &stolen, true);
+        ready_task_t* task = worker_take(worker, &stolen, true, true);
         if (!task) {
             atomic_fetch_add_explicit(&worker->idle_wait_count, 1, memory_order_relaxed);
             atomic_store_explicit(&worker->sleeping, true, memory_order_relaxed);
             kova_sched_idle_wait(worker, epoch, kova_sched_obs_wait_deadline(&worker->obs, deadline));
             atomic_store_explicit(&worker->sleeping, false, memory_order_relaxed);
         }
-        kova_sched_idle_cancel(worker);
+        (void)kova_sched_idle_cancel_for_loop(worker);
         if (task) {
+            kova_sched_idle_leave_search_for_work(worker);
             worker_count_dispatch(worker, stolen);
             return task;
         }
@@ -1027,7 +1134,11 @@ bool kova_sched_help_one(void) {
     }
     bool stolen = false;
     bool saturated = atomic_load_explicit(&sched->native_workers, memory_order_relaxed) == sched->num_workers;
-    ready_task_t* task = worker ? worker_take(worker, &stolen, saturated) : kova_sched_local_take(sched);
+    ready_task_t* task = worker ? worker_take(worker, &stolen, saturated, false) : kova_sched_local_take(sched);
+    if (worker) {
+        if (task) kova_sched_idle_leave_search_for_work(worker);
+        else kova_sched_idle_stop_searching(worker);
+    }
     if (!task) {
         void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
         return peer && sched->local_step(peer) > 0;

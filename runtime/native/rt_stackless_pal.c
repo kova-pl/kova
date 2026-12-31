@@ -1297,12 +1297,6 @@ void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
     };
 }
 
-static size_t sl_next_pow2(size_t v) {
-    size_t p = 1u;
-    while (p < v && p <= (SIZE_MAX >> 1)) p <<= 1;
-    return p;
-}
-
 static bool sl_live_shards_init(sl_sched_platform_t* sp, size_t workers) {
     size_t count = 4u * sl_next_pow2(workers ? workers : 1u);
     size_t bytes = count * sizeof(sl_live_task_shard_t);

@@ -11,6 +11,7 @@ struct keel_sched_idle {
     _Alignas(64) _Atomic uint32_t word;
     uint32_t generation;
     bool waited, spin_enabled, woke, redirect_pending;
+    bool is_searching, in_sleep_mask;
     unsigned misses;
     uint64_t dispatches;
     _Atomic uint64_t successful_spins, empty_spins, wake_calls, empty_wakeups, parks;
@@ -22,6 +23,7 @@ static inline void kova_sched_idle_took_pinned(ws_worker_t* worker) {
     keel_sched_idle_t* idle = worker->idle;
     if (!idle->redirect_pending) return;
     idle->redirect_pending = false;
+    kova_sched_idle_stop_searching(worker);
     if (idle->dispatches == atomic_load_explicit(&worker->dispatch_count, memory_order_relaxed))
         kova_sched_idle_publish(worker->sched, NULL, false);
 }
