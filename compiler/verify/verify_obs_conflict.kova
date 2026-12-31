@@ -28,19 +28,22 @@
 //!      receipts MUST NOT clear quarantine.
 package stage1.verify.verify_obs_conflict
 
+import stage1.build_dag_json.{build_json_raw}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.verify_receipt.{
     FrameworkEvidence,
+    ParsedVerifyReceipt,
     VERIFY_RECEIPT_SCHEMA,
     receipt_sort_dedup,
     verify_compute_master_invalidation,
     verify_compute_receipt_digest,
-    verify_parse_receipt_json,
+    verify_parse_receipt_json_for_check,
 }
 import std.crypto.{sha256_hex}
 import std.fmt.{fmt_i64}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
+import std.text.{starts_with}
 
 pub const VERIFY_CONFLICT_LEDGER_SCHEMA: String = "kova.verify.conflict.ledger.v1"
 pub const VERIFY_CONFLICT_REPORT_SCHEMA: String = "kova.verify.conflict.v1"
@@ -800,6 +803,10 @@ fn conflict_fact_claims_guarantee(f: ProofFactRecord) -> bool {
     return ev == "proof" || ev == "conditional"
 }
 
+fn conflict_strong_guarantee_allowed(f: ProofFactRecord) -> bool {
+    return f.verify_evidence_kind == "proof" && f.proof_mode != "bounded" && f.proof_mode != "mode_b"
+}
+
 fn conflict_fact_is_mode_a_proved(f: ProofFactRecord) -> bool {
     let ev = conflict_classify_raw_verify_evidence(
         f.verify_verdict, f.premises_consistent, f.reachable, f.empty_domain,
@@ -972,7 +979,7 @@ fn ledger_enforce_honesty_invariants(ledger: ConflictLedger) -> void {
             f.strong_guarantee_allowed = false
         } else {
             f.status = "active"
-            f.strong_guarantee_allowed = (f.verify_evidence_kind == "proof")
+            f.strong_guarantee_allowed = conflict_strong_guarantee_allowed(f)
         }
         let _ = ledger.facts.set(i, f)
         i += 1
@@ -1034,6 +1041,16 @@ pub fn conflict_propagate_quarantine(ledger: ConflictLedger) -> void {
                 oi += 1
             }
             let _ = ledger.facts.set(i, f)
+        } else if f.status == "quarantined_transitive" {
+            f.quarantine_roots.clear()
+            if starts_with(f.quarantine_reason, "transitive consumer of quarantined fact ") {
+                f.quarantine_reason = ""
+            } else if starts_with(f.quarantine_reason, "awaiting non-active upstream: ") {
+                f.quarantine_reason = ""
+            } else if f.quarantine_reason == "upstream root recovered; consumer awaits its own fresh post-fix verification receipt" {
+                f.quarantine_reason = ""
+            }
+            let _ = ledger.facts.set(i, f)
         }
         i += 1
     }
@@ -1072,6 +1089,29 @@ pub fn conflict_propagate_quarantine(ledger: ConflictLedger) -> void {
             }
         }
         reached.destroy()
+    }
+
+    // Backfill quarantine_reason for any remaining quarantined_transitive fact whose
+    // direct quarantined roots were cleared (e.g. root recovered or reloaded from ledger).
+    let empty_cands = DomainMap[i64, bool].with_capacity(1)
+    defer empty_cands.drop()
+    let mut fi: i64 = 0
+    while fi < ledger.facts.len() {
+        let mut f = ledger.facts.index_get(fi)
+        if f.status == "quarantined_transitive" {
+            if f.quarantine_roots.len() == 0 {
+                if f.quarantine_reason == "" {
+                    let (still_blocked, _, block_detail) = fact_find_blocking_upstream(ledger, f, empty_cands)
+                    if !still_blocked {
+                        f.quarantine_reason = "upstream root recovered; consumer awaits its own fresh post-fix verification receipt"
+                    } else {
+                        f.quarantine_reason = "awaiting non-active upstream: " + block_detail
+                    }
+                    let _ = ledger.facts.set(fi, f)
+                }
+            }
+        }
+        fi += 1
     }
 }
 
@@ -1318,6 +1358,16 @@ pub fn conflict_parse_ledger_json(raw: String) -> Result[ConflictLedger, String]
 
 // ── Seed Ledger Directly from Real `kova verify` Receipts & Facts ─────────────
 
+fn raw_receipt_has_v2_structure(raw_json: String) -> bool {
+    if raw_json == "" { return false }
+    if build_json_raw(raw_json, "tcb") != "" { return true }
+    if build_json_raw(raw_json, "framework_digest") != "" { return true }
+    if build_json_raw(raw_json, "framework_model") != "" { return true }
+    if build_json_raw(raw_json, "evidence") != "" { return true }
+    if build_json_raw(raw_json, "targets") != "" { return true }
+    return false
+}
+
 fn verify_receipt_digest_integrity(r: RecoveryReceiptInput) -> bool {
     if !r.has_full_verify_receipt || !r.has_invalidation_components {
         return false
@@ -1327,11 +1377,24 @@ fn verify_receipt_digest_integrity(r: RecoveryReceiptInput) -> bool {
     )
     if r.invalidation_digest == "" || r.invalidation_digest != expected_master { return false }
     if r.receipt_digest == "" { return false }
-    // Prefer #970's v2 `receipt_digest` ("receipt_integrity:v2"), which binds
-    // `tcb_evidence_digest`, recomputed from the recovered receipt's verbatim bytes when the
-    // input is the raw receipt itself. Wrapped `kova.verify.recovery.v1` inputs are not a
-    // receipt document, so they fall back to the pre-#970 v1 projection below.
-    if receipt_v2_digest_matches(r) { return true }
+    let raw_has_v2 = raw_receipt_has_v2_structure(r.raw_receipt_json)
+    if r.raw_receipt_json != "" {
+        let parsed_res = verify_parse_receipt_json_for_check(r.raw_receipt_json)
+        if let Ok(parsed) = parsed_res {
+            defer parsed.destroy()
+            let is_v2 = raw_has_v2 || parsed.framework_digest_mismatch ||
+                parsed.has_tcb || parsed.has_evidence || parsed.has_targets
+            if is_v2 {
+                if parsed.framework_digest_mismatch { return false }
+                return receipt_v2_digest_matches(r, parsed)
+            }
+            if receipt_v2_digest_matches(r, parsed) { return true }
+        } else if raw_has_v2 {
+            // Raw JSON carries v2 TCB/framework structure but failed to parse: fail closed,
+            // never downgrade to legacy_v1.
+            return false
+        }
+    }
     let expected_rd_v1 = verify_compute_receipt_digest_legacy_v1(
         r.verdict, r.status, r.exit_code,
         r.functions_checked, r.goals_total, r.goals_proved,
@@ -1343,11 +1406,23 @@ fn verify_receipt_digest_integrity(r: RecoveryReceiptInput) -> bool {
     return r.receipt_digest == expected_rd_v1
 }
 
-fn receipt_v2_digest_matches(r: RecoveryReceiptInput) -> bool {
-    if r.raw_receipt_json == "" { return false }
-    let parsed = verify_parse_receipt_json(r.raw_receipt_json) catch { return false }
-    defer parsed.destroy()
+fn receipt_v2_digest_matches(r: RecoveryReceiptInput, parsed: ParsedVerifyReceipt) -> bool {
     if parsed.invalidation_digest != r.invalidation_digest { return false }
+    if conflict_canonical_verdict(parsed.verdict) != conflict_canonical_verdict(r.verdict) { return false }
+    if parsed.status != r.status { return false }
+    if parsed.exit_code != r.exit_code { return false }
+    if parsed.functions_checked != r.functions_checked { return false }
+    if parsed.goals_total != r.goals_total { return false }
+    if parsed.goals_proved != r.goals_proved { return false }
+    if parsed.goals_failed != r.goals_failed { return false }
+    if parsed.goals_timeout != r.goals_timeout { return false }
+    if parsed.goals_unknown != r.goals_unknown { return false }
+    if parsed.goals_unsupported != r.goals_unsupported { return false }
+    if parsed.goals_emitted != r.goals_emitted { return false }
+    if parsed.goals_infra_error != r.goals_infra_error { return false }
+    if parsed.skipped_count != r.skipped_count { return false }
+    if parsed.trusted_premise_count != r.trusted_premise_count { return false }
+    if parsed.builtin_assume_count != r.builtin_assume_count { return false }
     let expected = verify_compute_receipt_digest(
         parsed.verdict, parsed.status, parsed.exit_code,
         parsed.functions_checked, parsed.goals_total, parsed.goals_proved,
@@ -1739,7 +1814,33 @@ pub fn conflict_parse_observations_json(raw: String) -> Result[DomainVec[ObsObse
 
 // ── JSON Parsing: Recovery Receipts (native kova.verify.receipt.v1 + recovery.v1)
 
-fn parse_verify_receipt_fields_into(cursor: JsonCursor, mut rec: RecoveryReceiptInput) -> Result[RecoveryReceiptInput, String] {
+struct ReceiptFieldPresence {
+    exit_code: bool,
+    premises_consistent: bool,
+    reachable: bool,
+    empty_domain: bool,
+    trusted_premise_count: bool,
+    builtin_assume_count: bool,
+}
+
+impl ReceiptFieldPresence {
+    fn none() -> ReceiptFieldPresence {
+        return ReceiptFieldPresence {
+            exit_code: false,
+            premises_consistent: false,
+            reachable: false,
+            empty_domain: false,
+            trusted_premise_count: false,
+            builtin_assume_count: false,
+        }
+    }
+}
+
+fn parse_verify_receipt_fields_into(
+    cursor: JsonCursor,
+    mut rec: RecoveryReceiptInput,
+    mut seen_fields: ReceiptFieldPresence,
+) -> Result[(RecoveryReceiptInput, ReceiptFieldPresence), String] {
     cursor.expect_object_start() catch err { return Err("verify_receipt object: " + conflict_json_err_str(err)) }
     let seen = DomainMap[String, bool].with_capacity(24)
     defer seen.drop()
@@ -1764,7 +1865,10 @@ fn parse_verify_receipt_fields_into(cursor: JsonCursor, mut rec: RecoveryReceipt
             }
             rec.status = s
         }
-        else if key == "exit_code" { rec.exit_code = cursor.read_i64() catch err { return Err("receipt.exit_code: " + conflict_json_err_str(err)) } }
+        else if key == "exit_code" {
+            rec.exit_code = cursor.read_i64() catch err { return Err("receipt.exit_code: " + conflict_json_err_str(err)) }
+            seen_fields.exit_code = true
+        }
         else if key == "receipt_digest" {
             let d = read_opt_string(cursor, "receipt.receipt_digest")?
             if rec.receipt_digest != "" && d != "" && rec.receipt_digest != d {
@@ -1797,9 +1901,18 @@ fn parse_verify_receipt_fields_into(cursor: JsonCursor, mut rec: RecoveryReceipt
         else if key == "model_id" { rec.model_id = read_opt_string(cursor, "receipt.model_id")? }
         else if key == "model_version" { rec.model_version = read_opt_string(cursor, "receipt.model_version")? }
         else if key == "platform" { rec.platform = read_opt_string(cursor, "receipt.platform")? }
-        else if key == "premises_consistent" { rec.premises_consistent = cursor.read_bool() catch err { return Err("receipt.premises_consistent: " + conflict_json_err_str(err)) } }
-        else if key == "reachable" { rec.reachable = cursor.read_bool() catch err { return Err("receipt.reachable: " + conflict_json_err_str(err)) } }
-        else if key == "empty_domain" { rec.empty_domain = cursor.read_bool() catch err { return Err("receipt.empty_domain: " + conflict_json_err_str(err)) } }
+        else if key == "premises_consistent" {
+            rec.premises_consistent = cursor.read_bool() catch err { return Err("receipt.premises_consistent: " + conflict_json_err_str(err)) }
+            seen_fields.premises_consistent = true
+        }
+        else if key == "reachable" {
+            rec.reachable = cursor.read_bool() catch err { return Err("receipt.reachable: " + conflict_json_err_str(err)) }
+            seen_fields.reachable = true
+        }
+        else if key == "empty_domain" {
+            rec.empty_domain = cursor.read_bool() catch err { return Err("receipt.empty_domain: " + conflict_json_err_str(err)) }
+            seen_fields.empty_domain = true
+        }
         else if key == "target_fact_ids" { read_str_array(cursor, rec.target_fact_ids, "receipt.target_fact_ids")? }
         else if key == "target_functions" {
             rec.has_scope_target_functions = true
@@ -1840,8 +1953,14 @@ fn parse_verify_receipt_fields_into(cursor: JsonCursor, mut rec: RecoveryReceipt
                 else if mk == "goals_emitted" { rec.goals_emitted = cursor.read_i64() catch err { return Err("summary.goals_emitted: " + conflict_json_err_str(err)) } }
                 else if mk == "goals_infra_error" { rec.goals_infra_error = cursor.read_i64() catch err { return Err("summary.goals_infra_error: " + conflict_json_err_str(err)) } }
                 else if mk == "skipped_targets" { rec.skipped_count = cursor.read_i64() catch err { return Err("summary.skipped_targets: " + conflict_json_err_str(err)) } }
-                else if mk == "trusted_premise_count" { rec.trusted_premise_count = cursor.read_i64() catch err { return Err("summary.trusted_premise_count: " + conflict_json_err_str(err)) } }
-                else if mk == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64() catch err { return Err("summary.builtin_assume_count: " + conflict_json_err_str(err)) } }
+                else if mk == "trusted_premise_count" {
+                    rec.trusted_premise_count = cursor.read_i64() catch err { return Err("summary.trusted_premise_count: " + conflict_json_err_str(err)) }
+                    seen_fields.trusted_premise_count = true
+                }
+                else if mk == "builtin_assume_count" {
+                    rec.builtin_assume_count = cursor.read_i64() catch err { return Err("summary.builtin_assume_count: " + conflict_json_err_str(err)) }
+                    seen_fields.builtin_assume_count = true
+                }
                 else { cursor.skip_value() catch err { return Err("summary." + mk + ": " + conflict_json_err_str(err)) } }
             }
         } else {
@@ -1858,7 +1977,7 @@ fn parse_verify_receipt_fields_into(cursor: JsonCursor, mut rec: RecoveryReceipt
        rec.dependency_digest != "" && rec.certificate_digest != "" {
         rec.has_invalidation_components = true
     }
-    return Ok(rec)
+    return Ok((rec, seen_fields))
 }
 
 fn parse_single_recovery_object(
@@ -1875,6 +1994,17 @@ fn parse_single_recovery_object(
     defer seen.drop()
     let mut has_summary = false
     let mut has_inv = false
+    let mut has_verify_receipt = false
+    let mut has_outer_summary = false
+    let mut has_outer_invalidation = false
+    let mut rec_seen = ReceiptFieldPresence.none()
+    let mut wrap_seen = ReceiptFieldPresence.none()
+    let mut wrap_exit_code: i64 = 0
+    let mut wrap_premises_consistent = true
+    let mut wrap_reachable = true
+    let mut wrap_empty_domain = false
+    let mut wrap_trusted_premise_count: i64 = 0
+    let mut wrap_builtin_assume_count: i64 = 0
     while let Some(key) = (cursor.next_object_key() catch err { rec.destroy(); return Err("recovery key: " + conflict_json_err_str(err)) }) {
         if seen.contains(key) { rec.destroy(); return Err("duplicate JSON key `" + key + "` in recovery receipt") }
         let _ = seen.insert(key, true)
@@ -1914,7 +2044,10 @@ fn parse_single_recovery_object(
             }
             if s != "" { rec.status = s }
         }
-        else if key == "exit_code" { rec.exit_code = cursor.read_i64() catch err { rec.destroy(); return Err("rec.exit_code: " + conflict_json_err_str(err)) } }
+        else if key == "exit_code" {
+            wrap_exit_code = cursor.read_i64() catch err { rec.destroy(); return Err("rec.exit_code: " + conflict_json_err_str(err)) }
+            wrap_seen.exit_code = true
+        }
         else if key == "receipt_fresh" {
             let rf = cursor.read_bool() catch err { rec.destroy(); return Err("rec.receipt_fresh: " + conflict_json_err_str(err)) }
             if !rf { rec.receipt_fresh = false }
@@ -1938,11 +2071,26 @@ fn parse_single_recovery_object(
             }
             if inv != "" { rec.invalidation_digest = inv }
         }
-        else if key == "premises_consistent" { rec.premises_consistent = cursor.read_bool() catch err { rec.destroy(); return Err("rec.premises_consistent: " + conflict_json_err_str(err)) } }
-        else if key == "reachable" { rec.reachable = cursor.read_bool() catch err { rec.destroy(); return Err("rec.reachable: " + conflict_json_err_str(err)) } }
-        else if key == "empty_domain" { rec.empty_domain = cursor.read_bool() catch err { rec.destroy(); return Err("rec.empty_domain: " + conflict_json_err_str(err)) } }
-        else if key == "trusted_premise_count" { rec.trusted_premise_count = cursor.read_i64() catch err { rec.destroy(); return Err("rec.trusted_premise_count: " + conflict_json_err_str(err)) } }
-        else if key == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64() catch err { rec.destroy(); return Err("rec.builtin_assume_count: " + conflict_json_err_str(err)) } }
+        else if key == "premises_consistent" {
+            wrap_premises_consistent = cursor.read_bool() catch err { rec.destroy(); return Err("rec.premises_consistent: " + conflict_json_err_str(err)) }
+            wrap_seen.premises_consistent = true
+        }
+        else if key == "reachable" {
+            wrap_reachable = cursor.read_bool() catch err { rec.destroy(); return Err("rec.reachable: " + conflict_json_err_str(err)) }
+            wrap_seen.reachable = true
+        }
+        else if key == "empty_domain" {
+            wrap_empty_domain = cursor.read_bool() catch err { rec.destroy(); return Err("rec.empty_domain: " + conflict_json_err_str(err)) }
+            wrap_seen.empty_domain = true
+        }
+        else if key == "trusted_premise_count" {
+            wrap_trusted_premise_count = cursor.read_i64() catch err { rec.destroy(); return Err("rec.trusted_premise_count: " + conflict_json_err_str(err)) }
+            wrap_seen.trusted_premise_count = true
+        }
+        else if key == "builtin_assume_count" {
+            wrap_builtin_assume_count = cursor.read_i64() catch err { rec.destroy(); return Err("rec.builtin_assume_count: " + conflict_json_err_str(err)) }
+            wrap_seen.builtin_assume_count = true
+        }
         else if key == "target_fact_ids" { read_str_array(cursor, rec.target_fact_ids, "rec.target_fact_ids") catch err { rec.destroy(); return Err(err) } }
         else if key == "target_functions" {
             rec.has_scope_target_functions = true
@@ -1951,7 +2099,13 @@ fn parse_single_recovery_object(
         else if key == "fix_commit" { rec.fix_commit = read_opt_string(cursor, "rec.fix_commit") catch err { rec.destroy(); return Err(err) } }
         else if key == "reviewer_note" { rec.reviewer_note = read_opt_string(cursor, "rec.reviewer_note") catch err { rec.destroy(); return Err(err) } }
         else if key == "verify_receipt" {
-            rec = parse_verify_receipt_fields_into(cursor, rec) catch err { rec.destroy(); return Err(err) }
+            has_verify_receipt = true
+            let sub_raw = cursor.read_raw_value() catch err { rec.destroy(); return Err("rec.verify_receipt: " + conflict_json_err_str(err)) }
+            rec.raw_receipt_json = sub_raw
+            let sub_cursor = JsonCursor.create(sub_raw)
+            let (next_rec, next_seen) = parse_verify_receipt_fields_into(sub_cursor, rec, rec_seen) catch err { rec.destroy(); return Err(err) }
+            rec = next_rec
+            rec_seen = next_seen
         }
         else if key == "scope" {
             cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.scope: " + conflict_json_err_str(err)) }
@@ -1965,6 +2119,7 @@ fn parse_single_recovery_object(
         }
         else if key == "invalidation" {
             has_inv = true
+            has_outer_invalidation = true
             cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.invalidation: " + conflict_json_err_str(err)) }
             while let Some(ik) = (cursor.next_object_key() catch err { rec.destroy(); return Err("rec.invalidation key: " + conflict_json_err_str(err)) }) {
                 if ik == "scope_digest" { rec.scope_digest = read_opt_string(cursor, "inv.scope_digest") catch err { rec.destroy(); return Err(err) } }
@@ -1978,6 +2133,7 @@ fn parse_single_recovery_object(
         }
         else if key == "summary" {
             has_summary = true
+            has_outer_summary = true
             cursor.expect_object_start() catch err { rec.destroy(); return Err("rec.summary: " + conflict_json_err_str(err)) }
             while let Some(mk) = (cursor.next_object_key() catch err { rec.destroy(); return Err("rec.summary key: " + conflict_json_err_str(err)) }) {
                 if mk == "functions" { rec.functions_checked = cursor.read_i64() catch err { rec.destroy(); return Err("summary.functions: " + conflict_json_err_str(err)) } }
@@ -1990,14 +2146,66 @@ fn parse_single_recovery_object(
                 else if mk == "goals_emitted" { rec.goals_emitted = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_emitted: " + conflict_json_err_str(err)) } }
                 else if mk == "goals_infra_error" { rec.goals_infra_error = cursor.read_i64() catch err { rec.destroy(); return Err("summary.goals_infra_error: " + conflict_json_err_str(err)) } }
                 else if mk == "skipped_targets" { rec.skipped_count = cursor.read_i64() catch err { rec.destroy(); return Err("summary.skipped_targets: " + conflict_json_err_str(err)) } }
-                else if mk == "trusted_premise_count" { rec.trusted_premise_count = cursor.read_i64() catch err { rec.destroy(); return Err("summary.trusted_premise_count: " + conflict_json_err_str(err)) } }
-                else if mk == "builtin_assume_count" { rec.builtin_assume_count = cursor.read_i64() catch err { rec.destroy(); return Err("summary.builtin_assume_count: " + conflict_json_err_str(err)) } }
+                else if mk == "trusted_premise_count" {
+                    rec.trusted_premise_count = cursor.read_i64() catch err { rec.destroy(); return Err("summary.trusted_premise_count: " + conflict_json_err_str(err)) }
+                    rec_seen.trusted_premise_count = true
+                }
+                else if mk == "builtin_assume_count" {
+                    rec.builtin_assume_count = cursor.read_i64() catch err { rec.destroy(); return Err("summary.builtin_assume_count: " + conflict_json_err_str(err)) }
+                    rec_seen.builtin_assume_count = true
+                }
                 else { cursor.skip_value() catch err { rec.destroy(); return Err("summary." + mk + ": " + conflict_json_err_str(err)) } }
             }
         }
         else {
             cursor.skip_value() catch err { rec.destroy(); return Err("rec." + key + ": " + conflict_json_err_str(err)) }
         }
+    }
+    if has_verify_receipt {
+        if has_outer_summary {
+            rec.destroy()
+            return Err("conflicting `summary` between recovery wrapper and `verify_receipt`")
+        }
+        if has_outer_invalidation {
+            rec.destroy()
+            return Err("conflicting `invalidation` between recovery wrapper and `verify_receipt`")
+        }
+    }
+    if wrap_seen.exit_code {
+        if rec_seen.exit_code && wrap_exit_code != rec.exit_code {
+            rec.destroy(); return Err("conflicting `exit_code` between recovery wrapper and `verify_receipt`")
+        }
+        if !rec_seen.exit_code { rec.exit_code = wrap_exit_code }
+    }
+    if wrap_seen.premises_consistent {
+        if rec_seen.premises_consistent && wrap_premises_consistent != rec.premises_consistent {
+            rec.destroy(); return Err("conflicting `premises_consistent` between recovery wrapper and `verify_receipt`")
+        }
+        if !rec_seen.premises_consistent { rec.premises_consistent = wrap_premises_consistent }
+    }
+    if wrap_seen.reachable {
+        if rec_seen.reachable && wrap_reachable != rec.reachable {
+            rec.destroy(); return Err("conflicting `reachable` between recovery wrapper and `verify_receipt`")
+        }
+        if !rec_seen.reachable { rec.reachable = wrap_reachable }
+    }
+    if wrap_seen.empty_domain {
+        if rec_seen.empty_domain && wrap_empty_domain != rec.empty_domain {
+            rec.destroy(); return Err("conflicting `empty_domain` between recovery wrapper and `verify_receipt`")
+        }
+        if !rec_seen.empty_domain { rec.empty_domain = wrap_empty_domain }
+    }
+    if wrap_seen.trusted_premise_count {
+        if rec_seen.trusted_premise_count && wrap_trusted_premise_count != rec.trusted_premise_count {
+            rec.destroy(); return Err("conflicting `trusted_premise_count` between recovery wrapper and `verify_receipt`")
+        }
+        if !rec_seen.trusted_premise_count { rec.trusted_premise_count = wrap_trusted_premise_count }
+    }
+    if wrap_seen.builtin_assume_count {
+        if rec_seen.builtin_assume_count && wrap_builtin_assume_count != rec.builtin_assume_count {
+            rec.destroy(); return Err("conflicting `builtin_assume_count` between recovery wrapper and `verify_receipt`")
+        }
+        if !rec_seen.builtin_assume_count { rec.builtin_assume_count = wrap_builtin_assume_count }
     }
     if has_summary && has_inv {
         rec.has_full_verify_receipt = true
@@ -2065,7 +2273,14 @@ pub fn conflict_parse_recovery_json(
                 out.destroy()
                 return Err("recoveries elem: " + conflict_json_err_str(err))
             }) {
-                let item = parse_single_recovery_object(cursor, raw, idx, build_id_override, spec_version_override) catch err {
+                let elem_raw = cursor.read_raw_value() catch err {
+                    let mut ci: i64 = 0
+                    while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
+                    out.destroy()
+                    return Err("recoveries elem: " + conflict_json_err_str(err))
+                }
+                let elem_cursor = JsonCursor.create(elem_raw)
+                let item = parse_single_recovery_object(elem_cursor, elem_raw, idx, build_id_override, spec_version_override) catch err {
                     let mut ci: i64 = 0
                     while ci < out.len() { out.index_get(ci).destroy(); ci += 1 }
                     out.destroy()
@@ -2879,12 +3094,22 @@ pub fn conflict_apply_recoveries(
                 let canon = conflict_canonical_verdict(rec.verdict)
                 f.verify_verdict = canon
                 f.verify_status = conflict_verdict_slug(canon)
+                f.trusted_premise_count = rec.trusted_premise_count
+                f.builtin_assume_count = rec.builtin_assume_count
+                f.premises_consistent = rec.premises_consistent
+                f.reachable = rec.reachable
+                f.empty_domain = rec.empty_domain
                 f.verify_evidence_kind = conflict_classify_raw_verify_evidence(
                     canon, rec.premises_consistent, rec.reachable, rec.empty_domain,
                     rec.trusted_premise_count, rec.builtin_assume_count,
                 )
+                if f.verify_evidence_kind == "proof" && f.proof_mode == "mode_b" {
+                    f.proof_mode = "exact"
+                } else if f.verify_evidence_kind == "conditional" && f.proof_mode == "exact" {
+                    f.proof_mode = "mode_b"
+                }
                 f.status = "active"
-                f.strong_guarantee_allowed = (f.verify_evidence_kind == "proof")
+                f.strong_guarantee_allowed = conflict_strong_guarantee_allowed(f)
                 f.runtime_protections_intact = true
                 f.build_id = rec.build_id
                 if rec.build_generation != "" { f.build_generation = rec.build_generation }
@@ -2941,25 +3166,8 @@ pub fn conflict_apply_recoveries(
         targets.destroy()
     }
 
-    // Refresh quarantine_roots for any remaining transitive consumers whose upstreams are all
-    // resolved and active, while keeping them quarantined until they get their own fresh receipt.
-    let empty_cands = DomainMap[i64, bool].with_capacity(1)
-    defer empty_cands.drop()
-    let mut fi: i64 = 0
-    while fi < ledger.facts.len() {
-        let mut f = ledger.facts.index_get(fi)
-        if f.status == "quarantined_transitive" {
-            let (still_blocked, _, _) = fact_find_blocking_upstream(ledger, f, empty_cands)
-            if !still_blocked {
-                f.quarantine_roots.clear()
-                f.quarantine_reason = "upstream root recovered; consumer awaits its own fresh post-fix verification receipt"
-                let _ = ledger.facts.set(fi, f)
-            }
-        }
-        fi += 1
-    }
-
-    // Re-enforce closure from any still-quarantined direct roots.
+    // Re-enforce closure from any still-quarantined direct roots and backfill reasons
+    // for remaining transitive consumers whose direct roots recovered.
     conflict_propagate_quarantine(ledger)
 }
 
