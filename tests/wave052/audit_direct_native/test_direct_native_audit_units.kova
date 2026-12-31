@@ -7,7 +7,7 @@ package audit_direct_native_unit_tests
 
 import stage1.direct_aarch64.arm64_abi.{AbiLeaf, abi_stack, abi_stack_slot, gp_leaf}
 import stage1.direct_aarch64.arm64_frame.{Arm64FramePlan}
-import stage1.direct_aarch64.arm64_isa.{CodeBuf}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf, Cond}
 import stage1.direct_common.direct_frame.{ObjFrameEvent, ObjFrameEventKind}
 import stage1.direct_common.direct_types.{DirectAbi}
 import stage1.direct_x86_64.x64_frame.{X64FramePlan, x64_frame_emit_epilogue, x64_frame_emit_prologue}
@@ -25,7 +25,14 @@ fn read_u32_le(code: CodeBuf, off: i64) -> u32 {
 fn agg16_leaf(off: i64, align16: bool) -> AbiLeaf {
     return AbiLeaf {
         off: off, size: 16, fp: false, boolean: false, signed: false,
-        standalone: false, align16: align16,
+        standalone: false, align16: align16, hfa_count: 0,
+    }
+}
+
+fn fp_hfa_leaf(off: i64, size: i64, hfa_count: i64) -> AbiLeaf {
+    return AbiLeaf {
+        off: off, size: size, fp: true, boolean: false, signed: false,
+        standalone: false, align16: false, hfa_count: hfa_count,
     }
 }
 
@@ -211,9 +218,90 @@ fn test_sysv_x64_frame_16b_alignment() -> Result[void, String] {
     return Ok(void)
 }
 
+fn test_arm64_hfa_no_v7_straddle() -> Result[void, String] {
+    // 7 f64 args (V0..V6) + 2-f64 HFA -> entire HFA spills to stack (16B).
+    let leaves = DomainVec[AbiLeaf].new()
+    defer leaves.drop()
+    for i in 0..7 { leaves.push(fp_hfa_leaf(i * 8, 8, 0)) }
+    leaves.push(fp_hfa_leaf(56, 8, 2))
+    leaves.push(fp_hfa_leaf(64, 8, 0))
+    assert_true(abi_stack(leaves, false, false) == 16, "linux 7f64+Hfa2 must spill full 16B")?
+    assert_true(abi_stack(leaves, true, false) == 16, "darwin 7f64+Hfa2 must spill full 16B")?
+
+    // Trailing f64 scalar must NOT backfill V7.
+    leaves.push(fp_hfa_leaf(72, 8, 0))
+    assert_true(abi_stack(leaves, false, false) == 32, "linux trailing f64 must not backfill V7")?
+    assert_true(abi_stack(leaves, true, false) == 32, "darwin trailing f64 must not backfill V7")?
+
+    // 6 f64 + 2-f64 HFA fits in V6, V7 with 0 stack bytes.
+    let fit = DomainVec[AbiLeaf].new()
+    defer fit.drop()
+    for i in 0..6 { fit.push(fp_hfa_leaf(i * 8, 8, 0)) }
+    fit.push(fp_hfa_leaf(48, 8, 2))
+    fit.push(fp_hfa_leaf(56, 8, 0))
+    assert_true(abi_stack(fit, false, false) == 0, "6f64+Hfa2 fits in V6,V7")?
+    assert_true(abi_stack(fit, true, false) == 0, "darwin 6f64+Hfa2 fits in V6,V7")?
+
+    // 6 f32 + 3-f32 HFA + trailing f32: Linux rounds HFA slot to 8B (12->16 + 8 = 24 -> 32);
+    // Darwin packs at 4B (12 + 4 = 16).
+    let f32s = DomainVec[AbiLeaf].new()
+    defer f32s.drop()
+    for i in 0..6 { f32s.push(fp_hfa_leaf(i * 4, 4, 0)) }
+    f32s.push(fp_hfa_leaf(24, 4, 3))
+    f32s.push(fp_hfa_leaf(28, 4, 0))
+    f32s.push(fp_hfa_leaf(32, 4, 0))
+    f32s.push(fp_hfa_leaf(36, 4, 0))
+    assert_true(abi_stack(f32s, false, false) == 32, "linux 6f32+Hfa3+f32 must align stack slots to 8B")?
+    assert_true(abi_stack(f32s, true, false) == 16, "darwin 6f32+Hfa3+f32 packs at 4B")?
+    return Ok(void)
+}
+
+fn decode_b26_target(inst: u32, pc: i64) -> i64 {
+    let raw = builtin.to[i64](inst & 0x03ffffff)
+    let signed = if (raw & 0x02000000) != 0 { raw - 0x04000000 } else { raw }
+    return pc + signed * 4
+}
+
+fn test_arm64_stack_probe_branch_relaxation() -> Result[void, String] {
+    let code = CodeBuf.with_capacity(1100000) catch { return Err("oom relax buf") }
+    defer code.destroy()
+    // Reserved prologue slot at offset 0..8
+    code.nop()
+    code.nop()
+    // Conditional branch at offset 8 spanning > 1 MiB (262145 NOPs -> forces +4B relaxation).
+    let far_lbl = code.new_label()
+    code.b_cond_label(Cond.Eq, far_lbl)
+    for _ in 0..262145 { code.nop() }
+    code.bind_label(far_lbl)
+    code.ret()
+
+    let old_probe_pc = code.pos()
+    let pc_locs = DomainVec[i64].new()
+    defer pc_locs.drop()
+    pc_locs.push(old_probe_pc)
+    code.patch_sub_sp_pair(0, 16384) catch { return Err("patch 16384 failed") }
+    let relaxed = code.patch_branches_shifting(pc_locs) catch { return Err("relax failed") }
+    assert_true(relaxed == 1, "expected exactly 1 relaxed conditional branch")?
+
+    let new_probe_pc = pc_locs.index_get(0)
+    assert_true(new_probe_pc == old_probe_pc + 4, "probe_pc must shift by +4B after relaxation")?
+
+    let fwd_inst = read_u32_le(code, 0)
+    assert_true((fwd_inst & 0xfc000000) == 0x14000000, "offset 0 must remain B imm26")?
+    assert_true(decode_b26_target(fwd_inst, 0) == new_probe_pc, "forward probe B must target shifted probe_pc")?
+
+    let ret_pc = code.pos() - 4
+    let ret_inst = read_u32_le(code, ret_pc)
+    assert_true((ret_inst & 0xfc000000) == 0x14000000, "probe tail must remain B imm26")?
+    assert_true(decode_b26_target(ret_inst, ret_pc) == 8, "probe return B must target exact at+8")?
+    return Ok(void)
+}
+
 pub fn run_all() -> Result[void, String] {
     test_arm64_16b_composite_no_x7_straddle()?
+    test_arm64_hfa_no_v7_straddle()?
     test_arm64_stack_probe_encoding()?
+    test_arm64_stack_probe_branch_relaxation()?
     test_sysv_x64_frame_16b_alignment()?
     return Ok(void)
 }

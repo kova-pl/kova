@@ -10,7 +10,7 @@ import stage1.kova_syntax_arena.{lex_syntax_source}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, direct_expand_coro_shard, direct_shard_contains,
 }
-import stage1.direct_common.direct_frame.{ObjFrameEvent}
+import stage1.direct_common.direct_frame.{ObjFrameEvent, ObjFrameEventKind}
 import stage1.direct_common.direct_obj.{ObjUnit, ObjUnwindOp}
 import stage1.direct_common.direct_types.{DirectError, DirectLowerOptions, DirectTarget, str_starts_with_ascii}
 import stage1.direct_aarch64.arm64_abi.{
@@ -1214,6 +1214,13 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
             fctx.ra.emit_memcpy_regs(fctx.code, X16, X17, ret_l.size)
         } else { abi_transfer(fctx.code, results, is_macos, false, 0, true) }
     }
+    let has_probe_stub = fctx.ra.aligned_frame_size() >= 4096
+    if has_probe_stub {
+        frame_events.push(ObjFrameEvent {
+            code_off: builtin.truncate[i32](fctx.code.pos()),
+            kind: ObjFrameEventKind.RememberState,
+        })
+    }
     prolog_plan.emit_epilogue(fctx.code, frame_events)
 
     let final_plan = Arm64FramePlan.create(prolog_plan.gpr_pairs, prolog_plan.fp_pairs, fctx.ra.aligned_frame_size())?
@@ -1224,6 +1231,12 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
             local.frame_offset -= final_plan.local_frame_bytes + builtin.to[i64](final_plan.callee_save_bytes())
             locals.index_set(i, local)
         }
+    }
+    if has_probe_stub {
+        frame_events.push(ObjFrameEvent {
+            code_off: builtin.truncate[i32](fctx.code.pos()),
+            kind: ObjFrameEventKind.RestoreState,
+        })
     }
     fctx.code.patch_sub_sp_pair(sub_sp_at, final_plan.local_frame_bytes)?
     let _ = shift_frame_and_debug_pcs(unit, fctx.code.base_offset, first_line, frame_events, fctx.code)?

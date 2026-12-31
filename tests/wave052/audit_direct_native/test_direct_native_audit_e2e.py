@@ -437,6 +437,77 @@ fn main() {
             # 1+..+7 = 28; r1 = 28 + 80 + 900 + 2000 = 3008; r2 = 28 + 20 + 300 + 4000 + 50000 = 54348
             self.assertEqual(run.stdout, "3008\n54348\n")
 
+    @unittest.skipUnless(is_darwin_arm64(), "requires native macOS ARM64 host")
+    def test_bs4_arm64_v7_hfa_c_oracle_interop(self) -> None:
+        self.assertIsNotNone(self.cc, "C compiler required")
+        self.assertTrue(self.rt_lib, "libkova_rt.a required")
+        c_src = """#include <stdint.h>
+typedef struct { double x; double y; } Hfa2;
+typedef struct { float a; float b; float c; } Hfa3f;
+int64_t check_hfa2_at_v7(double d0, double d1, double d2, double d3,
+                         double d4, double d5, double d6, Hfa2 h, double tail) {
+    double sum = d0 + d1 + d2 + d3 + d4 + d5 + d6 + h.x * 10.0 + h.y * 100.0 + tail * 1000.0;
+    return (int64_t)sum;
+}
+int64_t check_hfa3f_at_v6(float f0, float f1, float f2, float f3,
+                          float f4, float f5, Hfa3f h, float tail) {
+    double sum = f0 + f1 + f2 + f3 + f4 + f5 + h.a * 10.0 + h.b * 100.0 + h.c * 1000.0 + tail * 10000.0;
+    return (int64_t)sum;
+}
+"""
+        kova_src = """package main
+
+@repr(.c)
+pub struct Hfa2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+@repr(.c)
+pub struct Hfa3f {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+}
+
+extern "C" fn check_hfa2_at_v7(d0: f64, d1: f64, d2: f64, d3: f64,
+                               d4: f64, d5: f64, d6: f64, h: Hfa2, tail: f64) -> i64
+extern "C" fn check_hfa3f_at_v6(f0: f32, f1: f32, f2: f32, f3: f32,
+                                f4: f32, f5: f32, h: Hfa3f, tail: f32) -> i64
+
+fn main() {
+    let r1 = unsafe { check_hfa2_at_v7(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, Hfa2 { x: 8.0, y: 9.0 }, 2.0) }
+    let r2 = unsafe { check_hfa3f_at_v6(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, Hfa3f { a: 2.0, b: 3.0, c: 4.0 }, 5.0) }
+    print_i64(r1)
+    print_i64(r2)
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="kova-bs4-hfa-") as td:
+            root = Path(td)
+            c_file = root / "hfa_oracle.c"
+            c_obj = root / "hfa_oracle.o"
+            c_file.write_text(c_src)
+            cc_res = run_cmd([self.cc, "-c", str(c_file), "-o", str(c_obj)])
+            self.assertEqual(cc_res.returncode, 0, cc_res.stderr)
+
+            k_file = root / "main.kova"
+            k_file.write_text(kova_src)
+            exe = root / "main"
+            cache = root / "cache"
+            r = run_cmd(
+                [
+                    str(self.kova), "build", "--backend=direct-strict", "--opt=0",
+                    str(k_file), f"--link-lib={c_obj}", "-o", str(exe),
+                    "--global-cache-dir", str(cache),
+                ],
+                env=base_env(self.kova, cache),
+            )
+            self.assertEqual(r.returncode, 0, f"direct-strict V7 HFA C interop failed:\n{r.stdout}\n{r.stderr}")
+            run = run_cmd([str(exe)])
+            self.assertEqual(run.returncode, 0, run.stderr)
+            # r1 = 28 + 80 + 900 + 2000 = 3008; r2 = 21 + 20 + 300 + 4000 + 50000 = 54341
+            self.assertEqual(run.stdout, "3008\n54341\n")
+
     def test_bs6_x64_sysv_eh_frame_and_alignment(self) -> None:
         self.assertIsNotNone(self.objdump, "llvm-objdump required")
         src_text = """package main
@@ -542,6 +613,25 @@ fn main() {
                 dis = run_cmd([self.objdump, "-d", str(obj)])
                 self.assertEqual(dis.returncode, 0, dis.stdout + dis.stderr)
                 self.assertIn("str\txzr, [sp]", dis.stdout, "large frame must probe pages with str xzr, [sp]")
+            if self.dwarfdump:
+                # Verify ELF64 .eh_frame emits DW_CFA_remember_state / DW_CFA_restore_state around the probe stub.
+                elf_obj = root / "probe_linux.o"
+                rl = run_cmd(
+                    [
+                        str(self.kova), "build", "--backend=direct-strict", "--opt=0",
+                        "--emit-obj", "--target=aarch64-unknown-linux-gnu",
+                        str(src), "-o", str(elf_obj), "--global-cache-dir", str(cache),
+                    ],
+                    env=base_env(self.kova, cache),
+                )
+                self.assertEqual(rl.returncode, 0, rl.stdout + rl.stderr)
+                ver = run_cmd([self.dwarfdump, "--verify", str(elf_obj)])
+                self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+                self.assertIn("No errors.", ver.stdout)
+                eh = run_cmd([self.dwarfdump, "--eh-frame", str(elf_obj)])
+                self.assertEqual(eh.returncode, 0, eh.stdout + eh.stderr)
+                self.assertIn("DW_CFA_remember_state", eh.stdout, "probe stub must save pre-epilogue CFI state")
+                self.assertIn("DW_CFA_restore_state", eh.stdout, "probe stub must restore pre-epilogue CFI state")
 
             rb = run_cmd(
                 [

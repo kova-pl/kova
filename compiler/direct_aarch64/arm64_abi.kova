@@ -18,7 +18,7 @@ import stage1.storage.vec.{DomainVec}
 
 pub struct AbiLeaf {
     pub off: i64, pub size: i64, pub fp: bool, pub boolean: bool, pub signed: bool,
-    pub standalone: bool, pub align16: bool,
+    pub standalone: bool, pub align16: bool, pub hfa_count: i64,
 }
 
 pub struct AbiStackSlot {
@@ -28,14 +28,14 @@ pub struct AbiStackSlot {
 pub fn gp_leaf(off: i64, size: i64) -> AbiLeaf {
     return AbiLeaf {
         off: off, size: size, fp: false, boolean: false, signed: false, standalone: false,
-        align16: size == 16,
+        align16: size == 16, hfa_count: 0,
     }
 }
 
 pub fn scalar_leaf(off: i64, size: i64, fp: bool, boolean: bool, signed: bool, standalone: bool) -> AbiLeaf {
     return AbiLeaf {
         off: off, size: size, fp: fp, boolean: boolean, signed: signed, standalone: standalone,
-        align16: !fp && size == 16,
+        align16: !fp && size == 16, hfa_count: 0,
     }
 }
 
@@ -230,13 +230,18 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
         defer fields.drop()
         flatten(cur, fields, eff_tid, off, 5, true)?
         if homogeneous(fields, off, size) {
-            for i in 0..fields.len() { out.push(fields.index_get(i)) }
+            let n = fields.len()
+            for i in 0..n {
+                let mut f = fields.index_get(i)
+                if i == 0 && n > 1 { f.hfa_count = n }
+                out.push(f)
+            }
         } else if !abi_native_memory(AbiTarget.Aarch64Darwin, size) {
             // Keep 9..16B C composites grouped so they never straddle X7 and stack.
             if size > 8 {
                 out.push(AbiLeaf {
                     off: off, size: 16, fp: false, boolean: false, signed: false,
-                    standalone: false, align16: sl.align >= 16,
+                    standalone: false, align16: sl.align >= 16, hfa_count: 0,
                 })
             } else if size > 0 {
                 out.push(gp_leaf(off, 8))
@@ -261,8 +266,23 @@ pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
     let mut gp: i64 = 0
     let mut fp: i64 = 0
     let mut stack: i64 = 0
-    for i in 0..leaves.len() {
+    let mut i: i64 = 0
+    while i < leaves.len() {
         let a = leaves.index_get(i)
+        if a.fp && a.hfa_count > 1 {
+            // AAPCS64: keep HFA elements together; never straddle V7 + stack.
+            let count = a.hfa_count
+            if fp + count <= 8 {
+                fp += count
+            } else {
+                fp = 8
+                let elem_align = if mac { a.size } else { 8 }
+                stack = align_up(stack, elem_align) + count * a.size
+                if !mac { stack = align_up(stack, 8) }
+            }
+            i += count
+            continue
+        }
         if !a.fp && a.size == 16 {
             // AAPCS64 (Linux): 16-byte aligned integer args align to an even GPR.
             // Apple arm64 (Darwin) and LLVM return values pack into consecutive GPRs.
@@ -275,6 +295,7 @@ pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
                 let slot = abi_stack_slot(a, mac)
                 stack = align_up(stack, slot.align) + slot.size
             }
+            i += 1
             continue
         }
         let reg = if a.fp { fp } else { gp }
@@ -283,6 +304,7 @@ pub fn abi_stack(leaves: DomainVec[AbiLeaf], mac: bool, is_ret: bool) -> i64 {
             let slot = abi_stack_slot(a, mac)
             stack = align_up(stack, slot.align) + slot.size
         }
+        i += 1
     }
     return align_up(stack, 16)
 }
@@ -319,9 +341,40 @@ pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incomi
     let mut gp: i64 = 0
     let mut fp: i64 = 0
     let mut stack: i64 = 0
-    for i in 0..leaves.len() {
+    let mut i: i64 = 0
+    while i < leaves.len() {
         let a = leaves.index_get(i)
         let off = a.off + bias
+        if a.fp && a.hfa_count > 1 {
+            let count = a.hfa_count
+            if fp + count <= 8 {
+                for k in 0..count {
+                    let leaf = leaves.index_get(i + k)
+                    let r = FReg { raw: builtin.truncate[u8](fp + k) }
+                    if incoming { code.str_fp_uoff(r, SP, leaf.off + bias, leaf.size == 8) }
+                    else { code.ldr_fp_uoff(r, SP, leaf.off + bias, leaf.size == 8) }
+                }
+                fp += count
+            } else {
+                fp = 8
+                let elem_align = if mac { a.size } else { 8 }
+                stack = align_up(stack, elem_align)
+                for k in 0..count {
+                    let leaf = leaves.index_get(i + k)
+                    if incoming {
+                        code.ldr_uoff(X14, FP, 16 + stack, leaf.size, false)
+                        code.str_uoff(X14, SP, leaf.off + bias, leaf.size)
+                    } else {
+                        code.ldr_uoff(X14, SP, leaf.off + bias, leaf.size, false)
+                        code.str_uoff(X14, SP, stack, leaf.size)
+                    }
+                    stack += leaf.size
+                }
+                if !mac { stack = align_up(stack, 8) }
+            }
+            i += count
+            continue
+        }
         if !a.fp && a.size == 16 {
             if a.align16 && !mac && !is_ret && (gp & 1) != 0 { gp += 1 }
             if gp + 2 <= 8 {
@@ -352,6 +405,7 @@ pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incomi
                 }
                 stack += slot.size
             }
+            i += 1
             continue
         }
         let reg = if a.fp { fp } else { gp }
@@ -381,5 +435,6 @@ pub fn abi_transfer(code: CodeBuf, leaves: DomainVec[AbiLeaf], mac: bool, incomi
                 code.ldr_uoff(r, SP, off, a.size, a.signed)
             }
         }
+        i += 1
     }
 }

@@ -572,9 +572,23 @@ impl CodeBuf {
         return Ok(void)
     }
 
+    // Insert a branch fixup keeping `self.fixups` sorted ascending by `inst_off`.
+    fn insert_fixup_sorted(self, fx_new: BranchFixup) {
+        let mut fx_mut = self.fixups
+        let n = fx_mut.len()
+        fx_mut.push(fx_new)
+        let mut i = n
+        while i > 0 && fx_mut.index_get(i - 1).inst_off > fx_new.inst_off {
+            fx_mut.index_set(i, fx_mut.index_get(i - 1))
+            i -= 1
+        }
+        fx_mut.index_set(i, fx_new)
+    }
+
     // Patch a reserved 2-instruction (8-byte) `sub sp, sp, #frame_size` slot in prologue.
     // Frames < 4096B patch in place; frames >= 4096B jump to a cold page-probing stub
-    // (4096B stride, `str xzr, [sp]`) so guard pages are never skipped.
+    // (4096B stride, `str xzr, [sp]`) using tracked Branch26 fixups so branch relaxation
+    // shifts both jumps cleanly.
     pub fn patch_sub_sp_pair(self, at: i64, frame_size: i64) -> Result[void, DirectError] {
         if frame_size < 0 || frame_size > 16777200 {
             return Err(DirectError.Fallback("stack frame exceeds 16MiB direct limit"))
@@ -595,15 +609,35 @@ impl CodeBuf {
         if (fwd_bytes & 3) != 0 || fwd_bytes < -134217728 || fwd_bytes > 134217724 {
             return Err(DirectError.Fallback("stack probe branch out of range"))
         }
+        let probe_lbl = self.new_label()
+        self.bind_label(probe_lbl)
         self.patch_u32(at, 0x14000000 | (i64_to_u32(fwd_bytes / 4) & 0x03ffffff))
         self.patch_u32(at + 4, 0xd503201f)
+        self.insert_fixup_sorted(BranchFixup {
+            inst_off: at,
+            label_id: probe_lbl,
+            kind: FixupKind.Branch26,
+            cond_or_reg: 0,
+            is64: true,
+        })
         self.emit_stack_probe_sub_sp(frame_size)?
         if probe_pc > at + 8 {
-            let ret_bytes = (at + 8) - self.pos()
+            let resume_lbl = self.new_label()
+            let mut lbl_mut = self.labels
+            lbl_mut.index_set(u32_to_i64(resume_lbl), Some(builtin.truncate[i32](at + 8)))
+            let ret_pc = self.pos()
+            let ret_bytes = (at + 8) - ret_pc
             if (ret_bytes & 3) != 0 || ret_bytes < -134217728 || ret_bytes > 134217724 {
                 return Err(DirectError.Fallback("stack probe return branch out of range"))
             }
             self.emit_u32(0x14000000 | (i64_to_u32(ret_bytes / 4) & 0x03ffffff))
+            self.fixups.push(BranchFixup {
+                inst_off: ret_pc,
+                label_id: resume_lbl,
+                kind: FixupKind.Branch26,
+                cond_or_reg: 0,
+                is64: true,
+            })
         }
         return Ok(void)
     }
