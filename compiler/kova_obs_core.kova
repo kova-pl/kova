@@ -1,6 +1,7 @@
 package kova_stage1
 
 import obs_client
+import kova_obs_bundle
 import obs_protocol.{obs_stub_codes_valid}
 import obs_agent_stream.{obs_agent_quote}
 import kova_obs_cards
@@ -237,7 +238,16 @@ pub struct KovaObsHeader {
     pub clock_kind: u64, pub flags: u64, pub first_seq: u64,
 }
 
-pub fn kova_obs_header(data: []u8) -> Result[KovaObsHeader, String] {
+fn obs_frame_header(data: []u8) -> Result[KovaObsHeader, String] {
+    if obs_read_le(data,4,2) == 3 {
+        if !obs_v3_validate(data) { return Err("invalid KOBS v3 frame") }
+        return Ok(KovaObsHeader { identity: kova_obs_wire_identity(data,8,24)?, registry_version: 3,
+            text_rva: obs_read_le(data,16,8), ticks_per_second: 1000000000, next_seq: obs_read_le(data,64,8),
+            origin_ticks: obs_read_le(data,72,8), origin_unix_ns: obs_read_le(data,80,8),
+            run_id: obs_hex(data[88..104],16), worker_id: obs_read_le(data,104,4), slot_count: obs_read_le(data,108,4),
+            dropped_events: obs_read_le(data,112,8), clock_kind: obs_read_le(data,122,2),
+            flags: obs_read_le(data,124,4), first_seq: obs_read_le(data,128,8) })
+    }
     if data.len() < 128 || obs_read_le(data,0,4) != 0x53424f4b || obs_read_le(data,4,2) != 2 ||
         obs_read_le(data,6,2) != 128 || obs_read_le(data,120,2) != 32 {
         return Err("incompatible .kobs recording: expected KOBS v2.0, 128-byte header and 32-byte slots")
@@ -251,7 +261,10 @@ pub fn kova_obs_header(data: []u8) -> Result[KovaObsHeader, String] {
     }
     let seq = obs_read_le(data,64,8)
     // One spare slot protects against a partially published write.
-    let first = if seq >= capacity { seq - capacity + 1 } else { 0 }
+    let merged = obs_read_le(data,104,4) == 0xffffffff && seq == capacity &&
+        obs_read_le(data,124,4) == 1 && obs_read_le(data,128,4) == 0 &&
+        obs_read_le(data,132,2) == 1 && obs_read_le(data,144,8) == obs_read_le(data,72,8)
+    let first = if seq >= capacity && !merged { seq - capacity + 1 } else { 0 }
     return Ok(KovaObsHeader { identity: kova_obs_wire_identity(data,8,24)?, registry_version: registry,
         text_rva: obs_read_le(data,16,8), ticks_per_second: rate, next_seq: seq,
         origin_ticks: obs_read_le(data,72,8), origin_unix_ns: obs_read_le(data,80,8),
@@ -265,22 +278,126 @@ pub struct KovaObsRecord {
     pub loc_id: u32, pub arg0: u64, pub arg1: u64,
 }
 
-pub fn kova_obs_decode(data: []u8, mut events: Vec[KovaObsRecord]) -> Result[KovaObsHeader, String] {
-    let h = kova_obs_header(data)?
-    let mut epoch = h.origin_ticks
+pub struct DecodedObsTime {
+    pub ticks: Option[u64], pub clock_generation: u64,
+    pub uncertainty_ns: Option[u64], pub reason: u8,
+}
+
+pub struct DecodedObsEvent {
+    pub time: DecodedObsTime, pub seq: u64, pub worker: u64, pub binding: u64,
+    pub kind: u16, pub flags: u16, pub task_id: u32, pub loc_id: u32, pub arg0: u64, pub arg1: u64,
+}
+
+fn kobs_decode_frame(data: []u8, mut events: Vec[DecodedObsEvent]) -> Result[KovaObsHeader, String] {
+    let h = obs_frame_header(data)?
+    let v3 = h.registry_version == 3
+    let mut known = if v3 { obs_read_le(data,152,4) == 1 } else { h.first_seq == 0 }
+    let mut epoch = if v3 { obs_read_le(data,136,8) } else { h.origin_ticks }
+    let binding = if v3 { obs_read_le(data,232,4) } else { 0 }
+    let mut generation: u64 = if v3 { obs_read_le(data,184,8) } else { 0 }
+    let mut anchor = if v3 { obs_read_le(data,160,8) } else { 0 }
     let mut seq = h.first_seq
     while seq < h.next_seq {
-        let at = 128 + builtin.lossy_to[i64](seq % h.slot_count)*32
+        let at = if v3 { 256 + builtin.lossy_to[i64](seq-h.first_seq)*32 }
+            else { 128 + builtin.lossy_to[i64](seq % h.slot_count)*32 }
         let kind = builtin.lossy_to[u16](obs_read_le(data,at+4,2))
+        let flags = builtin.lossy_to[u16](obs_read_le(data,at+6,2))
         let arg0 = obs_read_le(data,at+16,8)
         let delta = obs_read_le(data,at,4)
-        if kind == 1 { epoch = arg0 }
-        else if epoch > 18446744073709551615 - delta { return Err("invalid .kobs tick overflow") }
-        events.push(KovaObsRecord { ticks: if kind == 1 { epoch } else { epoch + delta },
-            kind: kind, flags: builtin.lossy_to[u16](obs_read_le(data,at+6,2)),
-            task_id: builtin.lossy_to[u32](obs_read_le(data,at+8,4)),
+        if kind == 1 {
+            if v3 && (flags & 0x1000) != 0 {
+                anchor = 0
+                if generation < 0xffffffffffffffff { generation += 1 }
+            }
+            known = arg0 != 0 && (!v3 || (flags & 0x200) == 0)
+            epoch = arg0
+        }
+        let mut ticks: Option[u64] = None
+        let mut uncertainty: Option[u64] = None
+        if known && (!v3 || (flags & 0x200) == 0) {
+            if kind != 1 && epoch > 0xffffffffffffffff - delta { return Err("invalid .kobs tick overflow") }
+            let value = if kind == 1 { epoch } else { epoch + delta }
+            ticks = Some(value)
+            if anchor != 0 {
+                let dist = if value >= anchor { value-anchor } else { anchor-value }
+                let base = obs_read_le(data,176,8)
+                if dist <= 10000000000 && base <= 0xffffffffffffffff - 1000000 {
+                    uncertainty = Some(base + (dist+9999)/10000)
+                }
+            }
+        }
+        let time = DecodedObsTime { ticks: ticks, clock_generation: generation,
+            uncertainty_ns: uncertainty, reason: if ticks.is_none() { 1 } else { 0 } }
+        events.push(DecodedObsEvent { time: time, seq: seq, worker: h.worker_id, binding: binding,
+            kind: kind, flags: flags, task_id: builtin.lossy_to[u32](obs_read_le(data,at+8,4)),
             loc_id: builtin.lossy_to[u32](obs_read_le(data,at+12,4)), arg0: arg0, arg1: obs_read_le(data,at+24,8) })
         seq += 1
+    }
+    return Ok(h)
+}
+
+// Keep sequence spaces separate. A missing selector is valid only for a
+// single-worker recording. The directory API also serves partial queries.
+pub fn kova_obs_decode_timed(data: []u8, worker: Option[u64], mut events: Vec[DecodedObsEvent]) -> Result[KovaObsHeader, String] {
+    if obs_read_le(data,0,4) != 0x444e424b {
+        let h = kobs_decode_frame(data,mut events)?
+        if let Some(id) = worker { if id != h.worker_id { return Err("worker unavailable") } }
+        return Ok(h)
+    }
+    let n = obs_bundle_validate(data)?
+    let dir = data[64..64+n*32]
+    let mut selected = worker
+    let mut count: u64 = 0
+    let mut first: u64 = 0
+    let mut last = -1
+    for i in 0..n {
+        let e = obs_bundle_entry(dir,i)
+        if e.kind != 1 { continue }
+        if let Some(id) = selected {
+            if id != e.worker {
+                if worker.is_none() { return Err("select one KBND worker") }
+                continue
+            }
+        } else { selected = Some(e.worker) }
+        if last < 0 { first = obs_read_le(data,e.offset+128,8) }
+        count += obs_read_le(data,e.offset+236,4)
+        if count > 524288 { return Err("partial KBND query: select a segment") }
+        last = i
+    }
+    if last < 0 { return Err("worker unavailable") }
+    let e = obs_bundle_entry(dir,last)
+    let mut h = obs_frame_header(data[e.offset..e.offset+e.length])?
+    h.first_seq = first
+    h.dropped_events = h.next_seq - count
+    for i in 0..n {
+        let part = obs_bundle_entry(dir,i)
+        if part.kind == 1 && part.worker == h.worker_id {
+            let _frame = kobs_decode_frame(data[part.offset..part.offset+part.length],mut events)?
+        }
+    }
+    return Ok(h)
+}
+
+pub fn kova_obs_header(data: []u8) -> Result[KovaObsHeader, String] {
+    if obs_read_le(data,0,4) != 0x444e424b { return obs_frame_header(data) }
+    let mut events = Vec[DecodedObsEvent].new()
+    defer events.drop()
+    return kova_obs_decode_timed(data,None,mut events)
+}
+
+// Numeric-only consumers cannot distinguish a measured zero from missing
+// evidence. Fail closed before appending any events to their output.
+pub fn kova_obs_decode(data: []u8, mut events: Vec[KovaObsRecord]) -> Result[KovaObsHeader, String] {
+    let mut timed = Vec[DecodedObsEvent].new()
+    defer timed.drop()
+    let h = kova_obs_decode_timed(data,None,mut timed)?
+    for ev in timed.as_slice() {
+        if ev.time.ticks.is_none() { return Err("timing_unknown: retained prefix lacks an epoch") }
+    }
+    for ev in timed.as_slice() {
+        let Some(ticks) = ev.time.ticks else { return Err("timing_unknown") }
+        events.push(KovaObsRecord { ticks: ticks, kind: ev.kind, flags: ev.flags,
+            task_id: ev.task_id, loc_id: ev.loc_id, arg0: ev.arg0, arg1: ev.arg1 })
     }
     return Ok(h)
 }

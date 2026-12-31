@@ -1,0 +1,59 @@
+import stage1.kova_obs_core.{DecodedObsEvent, kova_obs_decode_timed}
+import stage1.kova_obs_bundle.{obs_crc, obs_v3_validate, obs_bundle_validate}
+import stage1.obs_client.{obs_write_le}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+@test
+fn clock_v2_wrapped_prefix() {
+    let mut d = Bytes.new()
+    defer d.drop()
+    for _ in 0..256 { d.push_byte(0) catch { assert(false); return } }
+    assert(obs_write_le(mut d,0,8,0x0080000253424f4b))
+    assert(obs_write_le(mut d,12,4,2))
+    assert(obs_write_le(mut d,56,8,1000000000))
+    assert(obs_write_le(mut d,64,8,6))
+    assert(obs_write_le(mut d,72,8,123))
+    assert(obs_write_le(mut d,108,4,4))
+    assert(obs_write_le(mut d,120,2,32))
+    assert(obs_write_le(mut d,228,2,0x1003))
+    assert(obs_write_le(mut d,132,2,1))
+    assert(obs_write_le(mut d,144,8,5000))
+    assert(obs_write_le(mut d,160,4,3))
+    let mut events = Vec[DecodedObsEvent].new()
+    defer events.drop()
+    let Ok(h) = kova_obs_decode_timed(d.as_slice(),None,mut events) else { assert(false); return }
+    assert(h.first_seq == 3 && events.len() == 3)
+    assert(events.index_get(0).time.ticks.is_none())
+    assert((events.index_get(1).time.ticks ?? 0) == 5000)
+    assert((events.index_get(2).time.ticks ?? 0) == 5003)
+}
+
+@test
+fn clock_v3_retained_anchor() {
+    let mut d = Bytes.new()
+    defer d.drop()
+    for _ in 0..432 { d.push_byte(0) catch { assert(false); return } }
+    assert(obs_write_le(mut d,0,8,0x0100000353424f4b))
+    assert(obs_write_le(mut d,12,4,3))
+    assert(obs_write_le(mut d,56,8,1000000000))
+    assert(obs_write_le(mut d,64,8,901))
+    assert(obs_write_le(mut d,108,4,256))
+    assert(obs_write_le(mut d,120,2,32))
+    assert(obs_write_le(mut d,122,2,1))
+    assert(obs_write_le(mut d,128,8,900))
+    assert(obs_write_le(mut d,136,8,12345))
+    assert(obs_write_le(mut d,144,8,879))
+    for pos in [152,200,232,236,240,244] { assert(obs_write_le(mut d,pos,4,1)) }
+    let sum = obs_crc(d.as_slice()[0..256],252)
+    assert(obs_write_le(mut d,252,4,sum))
+    assert(obs_write_le(mut d,256,4,17))
+    assert(obs_v3_validate(d.as_slice()))
+    let mut events = Vec[DecodedObsEvent].new()
+    defer events.drop()
+    let Ok(h) = kova_obs_decode_timed(d.as_slice(),None,mut events) else { assert(false); return }
+    assert(h.first_seq == 900 && (events.index_get(0).time.ticks ?? 0) == 12362)
+    assert(obs_write_le(mut d,128,8,899))
+    assert(!obs_v3_validate(d.as_slice()))
+    assert(obs_bundle_validate(d.as_slice()).is_err())
+}
