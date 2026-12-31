@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -178,6 +179,68 @@ fn main() {}
         for name in names:
             self.assertEqual(name in out.read_text(),
                              any(name in row["backend_location"] for row in doc["rows"]))
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "POSIX rename interposition")
+    def test_publication_rollback(self):
+        shim = self.root / "publication_fault.so"
+        mac = sys.platform == "darwin"
+        subprocess.run(["cc", "-dynamiclib" if mac else "-shared", "-fPIC",
+                        Path(__file__).with_name("publication_fault.c"), "-o", shim,
+                        *([] if mac else ["-ldl"])], check=True, capture_output=True, timeout=240)
+        suffix = ".kova.opt-evidence.json"
+        for mode, existing in (("artifact", True), ("evidence", True), ("evidence", False)):
+            with self.subTest(failure=mode, prior_pair=existing):
+                out = self.root / f"{mode}-{existing}.ll"
+                sidecar = Path(str(out) + suffix)
+                if existing:
+                    self.build(out.name, 2, "--emit-llvm")
+                    original = (out.read_bytes(), sidecar.read_bytes())
+                    inodes = (out.stat().st_ino, sidecar.stat().st_ino)
+                self.source.write_text(SOURCE.replace("safe", "changed"))
+                marker = self.root / f"marker-{mode}-{existing}"
+                target = out.name if mode == "artifact" else sidecar.name
+                env = dict(os.environ, KOVA_TEST_FAIL_RENAME=target,
+                           KOVA_TEST_PARENT=str(os.getpid()), KOVA_TEST_MARKER=str(marker),
+                           KOVA_VERIFY_CACHE_DIR=str(self.root / "proofs"),
+                           KOVA_GLOBAL_CACHE_DIR=str(self.root / f"fault-cache-{mode}-{existing}"))
+                env["DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD"] = str(shim)
+                result = subprocess.run(
+                    [KOVA, "build", "--use-verified-facts=live", "--emit-llvm", "--opt=0",
+                     "-o", out, self.source], capture_output=True, text=True, timeout=240, env=env)
+                self.assertTrue(marker.exists(), result.stderr[-2000:])
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                if existing:
+                    self.assertEqual((out.read_bytes(), sidecar.read_bytes()), original)
+                    self.assertEqual((out.stat().st_ino, sidecar.stat().st_ino), inodes)
+                else:
+                    self.assertFalse(out.exists())
+                    self.assertFalse(sidecar.exists())
+                self.source.write_text(SOURCE)
+
+        for mode in ("artifact", "evidence"):
+            with self.subTest(bundle_failure=mode):
+                self.source.write_text("package sample\nfn main() {}\n")
+                out = self.root / f"bundle-{mode}"
+                sidecar = Path(str(out) + suffix)
+                command = [KOVA, "build", "--target=wasm32-unknown-unknown", "--release",
+                           "--wasm-chunks=layered", "-o", out, self.source]
+                env = dict(os.environ, KOVA_GLOBAL_CACHE_DIR=str(self.root / f"bundle-cache-{mode}"))
+                initial = subprocess.run(command, capture_output=True, text=True, timeout=240, env=env)
+                self.assertEqual(initial.returncode, 0, initial.stderr[-2000:])
+                original = {p.name: p.read_bytes() for p in out.iterdir()}
+                original_sidecar = sidecar.read_bytes()
+                inodes = (out.stat().st_ino, sidecar.stat().st_ino)
+                self.source.write_text("package sample\npub fn changed() -> i32 { return 42 }\nfn main() {}\n")
+                marker = self.root / f"marker-bundle-{mode}"
+                env.update(KOVA_TEST_FAIL_RENAME=out.name if mode == "artifact" else sidecar.name,
+                           KOVA_TEST_PARENT=str(os.getpid()), KOVA_TEST_MARKER=str(marker))
+                env["DYLD_INSERT_LIBRARIES" if mac else "LD_PRELOAD"] = str(shim)
+                result = subprocess.run(command, capture_output=True, text=True, timeout=240, env=env)
+                self.assertTrue(marker.exists(), result.stderr[-2000:])
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in out.iterdir()}, original)
+                self.assertEqual(sidecar.read_bytes(), original_sidecar)
+                self.assertEqual((out.stat().st_ino, sidecar.stat().st_ino), inodes)
 
     def test_layered_release(self):
         self.source.write_text("package sample\nfn main() {}\n")
