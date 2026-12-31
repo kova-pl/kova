@@ -60,7 +60,10 @@ fn driver_lint_apply_fixes(report: DriverLintRun, originals: DomainVec[DomainByt
             let source = original.to_str() catch { continue }
             let mut offset = 0
             let mut count = 0
-            let mut candidate = ""
+            let candidate_buf = DomainBytes.new()
+            defer candidate_buf.drop()
+            candidate_buf.reserve(length) catch { continue }
+            let mut buf_ok = true
             let mut edit_index = 0
             while edit_index < edits.len() {
                 let edit = edits.index_get(edit_index)
@@ -76,20 +79,23 @@ fn driver_lint_apply_fixes(report: DriverLintRun, originals: DomainVec[DomainByt
                     }
                     edit_index = group_end
                     if pos < offset || conflict { continue }
-                    candidate = candidate + str_slice(source, offset, pos) + edit.fix_replacement
+                    candidate_buf.append_range(original, offset, pos) catch { buf_ok = false; break }
+                    candidate_buf.append_str(edit.fix_replacement) catch { buf_ok = false; break }
                     offset = pos
                     count += 1
                     continue
                 }
                 edit_index += 1
                 if edit.fix_start < offset { continue }
-                candidate = candidate + str_slice(source, offset, edit.fix_start) + edit.fix_replacement
+                candidate_buf.append_range(original, offset, edit.fix_start) catch { buf_ok = false; break }
+                candidate_buf.append_str(edit.fix_replacement) catch { buf_ok = false; break }
                 offset = edit.fix_end
                 count += 1
             }
-            if count == 0 { continue }
-            candidate = candidate + str_slice(source, offset, length)
-            if candidate == source { continue }
+            if !buf_ok || count == 0 { continue }
+            candidate_buf.append_range(original, offset, length) catch { continue }
+            if candidate_buf.eq(original) { continue }
+            let candidate = candidate_buf.to_str() catch { continue }
             let validation = DomainVec[DriverToolDiagnostic].new()
             defer validation.drop()
             let _context = analyze(path, candidate, DriverLintAnalysisOutput { findings: validation, source_cache: None }) catch { continue }

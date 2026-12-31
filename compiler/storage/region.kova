@@ -14,6 +14,11 @@ package compiler.storage
 import std.bytes.bytesize.{ByteSize}
 import std.mem.{ArenaMgr, __arena_handle, __arena_from_handle}
 
+// Read-only arena chunk census exported by `runtime/mem/arena_core.kova`
+// (`kova_arena_attribution_report_t`: 176 bytes = 22 x u64, with
+// `committed_chunk_bytes` at byte offset 32 / word index 4).
+extern "C" fn kova_mem_arena_census(manager: usize, out_report: usize, out_sites: usize, sites_cap: usize) -> bool
+
 /// Default budget for package-level / whole-compilation regions (4 GiB).
 pub const REGION_BUDGET_PACKAGE: u64 = 4294967296
 /// Default budget for pass-level scratch regions (512 MiB).
@@ -53,13 +58,19 @@ fn region_clamp_budget(budget: ByteSize) -> i64 {
     return builtin.lossy_to[i64](raw)
 }
 
-@pure
-@no_alloc
 @no_suspend
-fn region_round_reserved(live: i64) -> i64 {
-    if live <= 0 { return 0 }
-    let chunks = (live + REGION_CHUNK_GRANULARITY - 1) / REGION_CHUNK_GRANULARITY
-    return chunks * REGION_CHUNK_GRANULARITY
+fn region_reserved_bytes(handle: i64) -> i64 {
+    if handle == 0 { return 0 }
+    let mut report: [22]u64 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let words = report[0..22]
+    let addr = unsafe { builtin.addr(words.as_ptr()) }
+    if unsafe { kova_mem_arena_census(builtin.lossy_to[usize](handle), addr, 0, 0) } {
+        return builtin.lossy_to[i64](report[4])
+    }
+    return 0
 }
 
 /// Move-only RAII bounded compiler region wrapping a labeled `ArenaMgr`.
@@ -192,7 +203,7 @@ impl ScopeArena {
         }
         let mgr = __arena_from_handle(self.handle)
         let live = mgr.used()
-        let reserved = region_round_reserved(live)
+        let reserved = region_reserved_bytes(self.handle)
         let peak = if reserved > self.peak_reserved { reserved } else { self.peak_reserved }
         let allocs = mgr.live()
         return RegionStats {

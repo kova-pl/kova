@@ -98,6 +98,13 @@ pub struct WorkspaceDb {
     rehydrate_events: i64,
 }
 
+fn workspace_should_retire(ws: WorkspaceDb) -> bool {
+    let limit = ws.arena.limit_bytes()
+    if limit <= 0 { return false }
+    let reserve = limit / 4
+    return ws.arena.used() >= limit - reserve
+}
+
 pub fn workspace_drop(ws: WorkspaceDb) {
     flat_cas_store_clear(ws.flat_cas)
     if !ws.dehydrated { daemon_query_state_destroy(ws.state) }
@@ -119,7 +126,39 @@ pub fn workspace_query(mut workspaces: DomainVec[WorkspaceDb], compiler: String,
         let key = ws.key
         if key.root == root && key.target == req.target && key.mode == mode && key.sysroot == bundle {
             let mut active = ws
-            if active.dehydrated {
+            if !active.dehydrated && workspace_should_retire(active) {
+                let victim_state = active.state
+                let victim_arena = active.arena
+                let victim_cas = active.flat_cas
+                let fresh_arena = ScopeArena.new_package("daemon.workspace").into_raw()
+                let (fresh_key, fresh_cas, fresh_exe, fresh_entry, fresh_sysroot_key, fresh_state) = with (mem: fresh_arena) {
+                    (
+                        WorkspaceKey {
+                            root: copy_string(active.key.root),
+                            target: copy_string(active.key.target),
+                            mode: copy_string(active.key.mode),
+                            sysroot: copy_string(active.key.sysroot),
+                        },
+                        flat_cas_new(),
+                        copy_string(active.compiler_exe),
+                        copy_string(active.retained_entry_path),
+                        copy_string(active.shared_sysroot_key),
+                        daemon_query_state_for_bundle(active.compiler_exe, bundle),
+                    )
+                }
+                active.key = fresh_key
+                active.arena = fresh_arena
+                active.flat_cas = fresh_cas
+                active.compiler_exe = fresh_exe
+                active.retained_entry_path = fresh_entry
+                active.shared_sysroot_key = fresh_sysroot_key
+                active.state = fresh_state
+                active.dehydrated = false
+                active.dirty_files_count = 0
+                flat_cas_store_clear(victim_cas)
+                daemon_query_state_destroy(victim_state)
+                victim_arena.destroy()
+            } else if active.dehydrated {
                 active.state = with (mem: active.arena) { daemon_query_state_for_bundle(active.compiler_exe, bundle) }
                 active.dehydrated = false
                 active.rehydrate_events += 1
@@ -423,21 +462,28 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                                 cwd: String, entry_path: String,
                                 sysroot_override: String, target: String) -> DaemonQueryCheckResponse {
     let started_ns = unsafe { keel_monotonic_now_ns() }
-    return with (mem: server_arena) {
+    let req_region = ScopeArena.new_request("daemon.query.request")
+    return with (mem: req_region.mgr()) {
         if sysroot_override != "" {
-            let _ = daemon_query_hydrate_sysroot(state, sysroot_override)
+            with (mem: server_arena) {
+                let _ = daemon_query_hydrate_sysroot(state, sysroot_override)
+            }
         }
         let resolved_input = copy_string(daemon_query_resolve_entry(cwd, entry_path))
         if resolved_input == "" {
-            return daemon_query_make_error_resp(entry_path, "missing entry file path", state, started_ns)
+            return with (mem: server_arena) {
+                daemon_query_make_error_resp(copy_string(entry_path), "missing entry file path", state, started_ns)
+            }
         }
         let project_root = scan_find_project_root(resolved_input)
         let (locked, root_entry, dependencies) = host_load_locked_dependency_instances(project_root) catch err {
-            return daemon_query_make_error_resp(resolved_input, err, state, started_ns)
+            return with (mem: server_arena) {
+                daemon_query_make_error_resp(copy_string(resolved_input), copy_string(err), state, started_ns)
+            }
         }
         defer dependencies.drop()
         let roots = scan_discover_search_roots_locked(resolved_input, "", locked, root_entry)
-            // The DAG includes every registered package. Retire the old graph when
+        // The DAG includes every registered package. Retire the old graph when
         // a binding changes, including removed edges and same-content moves.
         let mut key = query_hash_fnv64(roots.mod_name + "\n" + root_entry)
         // Lookup order matters. Only the explicit prefix participates in
@@ -461,22 +507,26 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             key = qdb_fnv_mix_str(key, dep.importer + "\n" + dep.alias + "\n" + dep.package + "\n" +
                 dep.instance + "\n" + dep.root + "\n" + dep.entry_file + "\n")
         }
-        if state.dependency_key != key && state.dependency_key != 0 {
-            daemon_query_state_destroy(state)
-            state = daemon_query_state_for_bundle(compiler, sysroot_override)
+        with (mem: server_arena) {
+            if state.dependency_key != key && state.dependency_key != 0 {
+                daemon_query_state_destroy(state)
+                state = daemon_query_state_for_bundle(compiler, sysroot_override)
+            }
+            state.dependency_key = key
+            let mut st_cfg = state.db.state.index_get(0)
+            st_cfg.config.target.trusted_pure_ffi_csv = copy_string(roots.trusted_pure_ffi_csv)
+            st_cfg.config.has_allow_unsafe = roots.has_allow_unsafe
+            st_cfg.config.allow_unsafe_ffi = roots.allow_unsafe_ffi
+            st_cfg.config.allow_unsafe_mem = roots.allow_unsafe_mem
+            let mut st_box = state.db.state
+            st_box.index_set(0, st_cfg)
         }
-        state.dependency_key = key
-        let mut st_cfg = state.db.state.index_get(0)
-        st_cfg.config.target.trusted_pure_ffi_csv = roots.trusted_pure_ffi_csv
-        st_cfg.config.has_allow_unsafe = roots.has_allow_unsafe
-        st_cfg.config.allow_unsafe_ffi = roots.allow_unsafe_ffi
-        st_cfg.config.allow_unsafe_mem = roots.allow_unsafe_mem
-        let mut st_box = state.db.state
-        st_box.index_set(0, st_cfg)
         let entry_abs = copy_string(if !str_eq(roots.entry_file, "") { roots.entry_file } else { resolved_input })
         let st = query_stat_file(entry_abs)
         if !st.exists {
-            return daemon_query_make_error_resp(entry_abs, "file not found: " + entry_abs, state, started_ns)
+            return with (mem: server_arena) {
+                daemon_query_make_error_resp(copy_string(entry_abs), copy_string("file not found: " + entry_abs), state, started_ns)
+            }
         }
 
         let include_tests = ends_with(entry_abs, "_test.kova")
@@ -529,9 +579,22 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         while q_head < queue.len() {
             let cur_path = queue.index_get(q_head)
             q_head += 1
-            let input_db = if ends_with(cur_path, ".bmeta") { headers } else { state.db }
-            let (fid, content) = daemon_query_register_or_refresh_file(input_db, cur_path, target) catch err_msg {
-                return daemon_query_make_error_resp(entry_abs, err_msg, state, started_ns)
+            let is_header = ends_with(cur_path, ".bmeta")
+            let input_db = if is_header { headers } else { state.db }
+            let (fid, content) = if is_header {
+                daemon_query_register_or_refresh_file(headers, cur_path, target) catch err_msg {
+                    return with (mem: server_arena) {
+                        daemon_query_make_error_resp(copy_string(entry_abs), copy_string(err_msg), state, started_ns)
+                    }
+                }
+            } else {
+                with (mem: server_arena) {
+                    daemon_query_register_or_refresh_file(state.db, cur_path, target)
+                } catch err_msg {
+                    return with (mem: server_arena) {
+                        daemon_query_make_error_resp(copy_string(entry_abs), copy_string(err_msg), state, started_ns)
+                    }
+                }
             }
             let hdr = scan_package_imports(content)
             let file = input_db.files.index_get(qdb_i64(fid))
@@ -563,7 +626,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             source_entry.verified_source = cur_is_trusted && !ends_with(cur_path, ".bmeta")
             if source_entry.verified_source && starts_with(pname, "std.") && sdk_root != "" &&
                scan_trust_relative(sdk_root, scan_trust_path(unsafe { keel_rt_host_realpath(cur_path) })) != "" {
-                source_entry.verified_std_root = sdk_root
+                source_entry.verified_std_root = if is_header { sdk_root } else { with (mem: server_arena) { copy_string(sdk_root) } }
             }
             db_files.index_set(qdb_i64(fid), source_entry)
             if scan_package_experimental(content) {
@@ -621,7 +684,9 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                 let imp_key = pname + "\n" + imp
                 let bound = scan_bound_import(roots, dependencies, importer, imp, include_tests, resolved_files) catch err {
                     hdr.destroy()
-                    return daemon_query_make_error_resp(entry_abs, err, state, started_ns)
+                    return with (mem: server_arena) {
+                        daemon_query_make_error_resp(copy_string(entry_abs), copy_string(err), state, started_ns)
+                    }
                 }
                 let mut cached: Option[u32] = None
                 if !bound { cached = resolve_import_to_pkg(imp, state.db.pkg_by_name) }
@@ -668,14 +733,22 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             let elapsed_us = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
             let err_cnt = import_policy_diags.len()
             import_policy_returned = true
-            return DaemonQueryCheckResponse {
-                ok: true, error: "", exit_code: 1, entry: entry_abs,
-                revision: builtin.bitcast[i64](state.db.revision()),
-                total_pkgs: state.db.pkgs.len(), recomputed_pkgs: 0, green_skipped_pkgs: 0,
-                exports_green_cutoffs: 0, exports_red_changes: 0, total_errors: err_cnt,
-                sysroot_loaded: m.sysroot_loaded, sysroot_modules: m.sysroot_modules,
-                elapsed_us: if elapsed_us < 0 { 0 } else { elapsed_us },
-                diagnostics: import_policy_diags,
+            return with (mem: server_arena) {
+                let out_diags = DomainVec[String].with_capacity(err_cnt)
+                let mut idi: i64 = 0
+                while idi < err_cnt {
+                    out_diags.push(copy_string(import_policy_diags.index_get(idi)))
+                    idi += 1
+                }
+                DaemonQueryCheckResponse {
+                    ok: true, error: "", exit_code: 1, entry: copy_string(entry_abs),
+                    revision: builtin.bitcast[i64](state.db.revision()),
+                    total_pkgs: state.db.pkgs.len(), recomputed_pkgs: 0, green_skipped_pkgs: 0,
+                    exports_green_cutoffs: 0, exports_red_changes: 0, total_errors: err_cnt,
+                    sysroot_loaded: m.sysroot_loaded, sysroot_modules: m.sysroot_modules,
+                    elapsed_us: if elapsed_us < 0 { 0 } else { elapsed_us },
+                    diagnostics: out_diags,
+                }
             }
         }
 
@@ -691,7 +764,9 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         let file_base = state.db.files.len()
         for header in headers.files {
             let Some(idx) = disc_by_name.get(header.resolved_package) else {
-                return daemon_query_make_error_resp(entry_abs, "missing package for " + header.path, state, started_ns)
+                return with (mem: server_arena) {
+                    daemon_query_make_error_resp(copy_string(entry_abs), copy_string("missing package for " + header.path), state, started_ns)
+                }
             }
             discovered.index_get(idx).file_ids.push(qdb_u32(file_base + qdb_i64(header.file_id)))
         }
@@ -789,110 +864,118 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         }
         let files_to_check = if inputs.is_empty() { state.db.files } else { inputs }
         scan_validate_header_graph(files_to_check, proposed, names) catch msg {
-            return daemon_query_make_error_resp(entry_abs, msg, state, started_ns)
+            return with (mem: server_arena) {
+                daemon_query_make_error_resp(copy_string(entry_abs), copy_string(msg), state, started_ns)
+            }
         }
 
         // Validation guarantees a header is the sole file in its package.
         // Publish the exact projection checked above, without rereading disk,
         // and avoid overwriting content_hash / bumping revision when unchanged.
-        for dp in discovered {
-            let mut ids = dp.file_ids
-            let mut header_unchanged = false
-            if ids.len() == 1 && qdb_i64(ids.index_get(0)) >= file_base {
-                let header = headers.files.index_get(qdb_i64(ids.index_get(0)) - file_base)
-                let norm_path = scan_normalize_path(header.path)
-                let has_bindings = dp.bindings != "" || starts_with(dp.pkg_name, "ki_")
-                let expected_imports = if has_bindings {
-                    header.resolved_imports + dp.bindings
-                } else {
-                    header.resolved_imports
-                }
-                let expected_hash = if has_bindings {
-                    qdb_fnv_mix_str(header.content_hash, dp.pkg_name + "\n" + dp.bindings)
-                } else {
-                    header.content_hash
-                }
-                let mut entries = state.db.files
-                if let Some(existing_id) = state.db.file_by_path.get(norm_path) {
-                    let mut entry = entries.index_get(qdb_i64(existing_id))
-                    let content_changed = entry.content != header.content
-                    let meta_changed = entry.resolved_imports != expected_imports ||
-                        entry.resolved_package != dp.pkg_name ||
-                        entry.published_instance != header.published_instance ||
-                        entry.published_dependencies != header.published_dependencies ||
-                        entry.content_hash != expected_hash
-                    if !content_changed && !meta_changed {
-                        entry.mtime_ns = header.mtime_ns
-                        entry.size = header.size
-                        entry.verified_at = state.db.revision()
-                        entries.index_set(qdb_i64(existing_id), entry)
-                        ids.index_set(0, existing_id)
-                        header_unchanged = true
+        with (mem: server_arena) {
+            for dp in discovered {
+                let mut ids = dp.file_ids
+                let db_pkg_name = copy_string(dp.pkg_name)
+                let db_bindings = copy_string(dp.bindings)
+                let mut header_unchanged = false
+                if ids.len() == 1 && qdb_i64(ids.index_get(0)) >= file_base {
+                    let header = headers.files.index_get(qdb_i64(ids.index_get(0)) - file_base)
+                    let norm_path = scan_normalize_path(header.path)
+                    let has_bindings = db_bindings != "" || starts_with(db_pkg_name, "ki_")
+                    let expected_imports = if has_bindings {
+                        header.resolved_imports + db_bindings
                     } else {
-                        let id = if content_changed {
-                            state.db.register_file(header.path, header.content, header.mtime_ns, header.size)
+                        header.resolved_imports
+                    }
+                    let expected_hash = if has_bindings {
+                        qdb_fnv_mix_str(header.content_hash, db_pkg_name + "\n" + db_bindings)
+                    } else {
+                        header.content_hash
+                    }
+                    let mut entries = state.db.files
+                    if let Some(existing_id) = state.db.file_by_path.get(norm_path) {
+                        let mut entry = entries.index_get(qdb_i64(existing_id))
+                        let content_changed = entry.content != header.content
+                        let meta_changed = entry.resolved_imports != expected_imports ||
+                            entry.resolved_package != db_pkg_name ||
+                            entry.published_instance != header.published_instance ||
+                            entry.published_dependencies != header.published_dependencies ||
+                            entry.content_hash != expected_hash
+                        if !content_changed && !meta_changed {
+                            entry.mtime_ns = header.mtime_ns
+                            entry.size = header.size
+                            entry.verified_at = state.db.revision()
+                            entries.index_set(qdb_i64(existing_id), entry)
+                            ids.index_set(0, existing_id)
+                            header_unchanged = true
                         } else {
-                            let new_rev = state.db.bump_revision()
-                            entry.revision = new_rev
-                            entry.verified_at = new_rev
-                            existing_id
+                            let id = if content_changed {
+                                state.db.register_file(copy_string(header.path), copy_string(header.content), header.mtime_ns, header.size)
+                            } else {
+                                let new_rev = state.db.bump_revision()
+                                entry.revision = new_rev
+                                entry.verified_at = new_rev
+                                existing_id
+                            }
+                            if content_changed {
+                                entry = entries.index_get(qdb_i64(id))
+                            }
+                            entry.mtime_ns = header.mtime_ns
+                            entry.size = header.size
+                            entry.resolved_imports = copy_string(header.resolved_imports)
+                            entry.resolved_package = copy_string(header.resolved_package)
+                            entry.published_instance = copy_string(header.published_instance)
+                            entry.published_dependencies = copy_string(header.published_dependencies)
+                            entry.content_hash = header.content_hash
+                            entries.index_set(qdb_i64(id), entry)
+                            ids.index_set(0, id)
                         }
-                        if content_changed {
-                            entry = entries.index_get(qdb_i64(id))
-                        }
-                        entry.mtime_ns = header.mtime_ns
-                        entry.size = header.size
-                        entry.resolved_imports = header.resolved_imports
-                        entry.resolved_package = header.resolved_package
-                        entry.published_instance = header.published_instance
-                        entry.published_dependencies = header.published_dependencies
+                    } else {
+                        let id = state.db.register_file(copy_string(header.path), copy_string(header.content), header.mtime_ns, header.size)
+                        let mut entry = entries.index_get(qdb_i64(id))
+                        entry.resolved_imports = copy_string(header.resolved_imports)
+                        entry.resolved_package = copy_string(header.resolved_package)
+                        entry.published_instance = copy_string(header.published_instance)
+                        entry.published_dependencies = copy_string(header.published_dependencies)
                         entry.content_hash = header.content_hash
                         entries.index_set(qdb_i64(id), entry)
                         ids.index_set(0, id)
                     }
-                } else {
-                    let id = state.db.register_file(header.path, header.content, header.mtime_ns, header.size)
-                    let mut entry = entries.index_get(qdb_i64(id))
-                    entry.resolved_imports = header.resolved_imports
-                    entry.resolved_package = header.resolved_package
-                    entry.published_instance = header.published_instance
-                    entry.published_dependencies = header.published_dependencies
-                    entry.content_hash = header.content_hash
-                    entries.index_set(qdb_i64(id), entry)
-                    ids.index_set(0, id)
                 }
-            }
-            if !header_unchanged {
-                // Header registration reinstalls its own metadata. Source files may
-                // retain bindings from a previous traversal of the same workspace.
-                let mut files = state.db.files
-                for fid in dp.file_ids {
-                    let mut file = files.index_get(qdb_i64(fid))
-                    if file.published_instance == "" && (file.resolved_imports != "" || file.resolved_package != "") {
-                        file.resolved_imports = ""
-                        file.resolved_package = ""
-                        file.content_hash = query_hash_fnv64(file.content)
-                        files.index_set(qdb_i64(fid), file)
-                    }
-                }
-                if external.contains(dp.pkg_name) {
-                    let mut tfiles = state.db.files
+                if !header_unchanged {
+                    // Header registration reinstalls its own metadata. Source files may
+                    // retain bindings from a previous traversal of the same workspace.
+                    let mut files = state.db.files
                     for fid in dp.file_ids {
-                        if !trusted_files.contains(fid) { continue }
-                        let mut tf = tfiles.index_get(qdb_i64(fid))
-                        tf.resolved_imports = tf.resolved_imports + "#source=file\n"
-                        tf.content_hash = qdb_fnv_mix_str(tf.content_hash, "#source=file\n")
-                        tfiles.index_set(qdb_i64(fid), tf)
+                        let mut file = files.index_get(qdb_i64(fid))
+                        if file.published_instance == "" && (file.resolved_imports != "" || file.resolved_package != "") {
+                            file.resolved_imports = ""
+                            file.resolved_package = ""
+                            file.content_hash = query_hash_fnv64(file.content)
+                            files.index_set(qdb_i64(fid), file)
+                        }
                     }
+                    if external.contains(dp.pkg_name) {
+                        let mut tfiles = state.db.files
+                        for fid in dp.file_ids {
+                            if !trusted_files.contains(fid) { continue }
+                            let mut tf = tfiles.index_get(qdb_i64(fid))
+                            tf.resolved_imports = tf.resolved_imports + "#source=file\n"
+                            tf.content_hash = qdb_fnv_mix_str(tf.content_hash, "#source=file\n")
+                            tfiles.index_set(qdb_i64(fid), tf)
+                        }
+                    }
+                    scan_bind_files(state.db, dp.file_ids, db_pkg_name, db_bindings)
                 }
-                scan_bind_files(state.db, dp.file_ids, dp.pkg_name, dp.bindings)
+                let _ = state.db.register_package(db_pkg_name, dp.file_ids, dp.deps)
             }
-            let _ = state.db.register_package(dp.pkg_name, dp.file_ids, dp.deps)
+            state.db.rebuild_reverse_deps()
         }
-        state.db.rebuild_reverse_deps()
 
         if let Some(cycle_msg) = daemon_query_detect_cycle(state.db) {
-            return daemon_query_make_error_resp(entry_abs, cycle_msg, state, started_ns)
+            return with (mem: server_arena) {
+                daemon_query_make_error_resp(copy_string(entry_abs), copy_string(cycle_msg), state, started_ns)
+            }
         }
 
         let workers = if discovered.len() > 1 { DAEMON_QUERY_WORKERS } else { 1 }
@@ -900,14 +983,20 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         if workers > 1 {
             if state.worker_arenas_addr == 0 {
                 state.worker_arenas_addr = daemon_worker_arenas() catch msg {
-                    return daemon_query_make_error_resp(entry_abs, msg, state, started_ns)
+                    return with (mem: server_arena) {
+                        daemon_query_make_error_resp(copy_string(entry_abs), copy_string(msg), state, started_ns)
+                    }
                 }
             }
             exec_opts.worker_arenas_addr = state.worker_arenas_addr
         }
         exec_opts.emit_artifacts = false
-        let rep = execute_dag_incremental(state.db, exec_opts) catch err_msg {
-            return daemon_query_make_error_resp(entry_abs, err_msg, state, started_ns)
+        let rep = with (mem: server_arena) {
+            execute_dag_incremental(state.db, exec_opts)
+        } catch err_msg {
+            return with (mem: server_arena) {
+                daemon_query_make_error_resp(copy_string(entry_abs), copy_string(err_msg), state, started_ns)
+            }
         }
         defer rep.destroy()
         state.workers_used = rep.workers_used
@@ -923,7 +1012,9 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
                     starts_with(rec.pkg_name, "core.") || starts_with(rec.pkg_name, "x.") { continue }
                 let mut he = state.db.pkg_hirs.index_get(qdb_i64(pid))
                 if !he.has_hir {
-                    let _ok = state.db.query_pkg_hir(pid)
+                    with (mem: server_arena) {
+                        let _ok = state.db.query_pkg_hir(pid)
+                    }
                     he = state.db.pkg_hirs.index_get(qdb_i64(pid))
                 }
                 if !he.has_hir {
@@ -948,72 +1039,74 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
 
         // Enforce bounded LRU eviction; if process RSS exceeds KOVA_DAEMON_MAX_RSS_MB,
         // shed cached AST/HIR payloads proactively while keeping lightweight exports intact.
-        state.db.evict_lru_if_needed()
-        if host_daemon_rss_exceeded() {
-            let mut ai: i64 = 0
-            while ai < state.db.asts.len() {
-                let mut ae = state.db.asts.index_get(ai)
-                if ae.has_arena {
-                    ae.has_arena = false
-                    ae.meta.approx_bytes = 0
-                    let mut am = state.db.asts
-                    am.index_set(ai, ae)
-                    let retired = state.db.asts.index_get(ai).arena
-                    retired.destroy()
-                    state.db.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+        with (mem: server_arena) {
+            state.db.evict_lru_if_needed()
+            if host_daemon_rss_exceeded() {
+                let mut ai: i64 = 0
+                while ai < state.db.asts.len() {
+                    let mut ae = state.db.asts.index_get(ai)
+                    if ae.has_arena {
+                        ae.has_arena = false
+                        ae.meta.approx_bytes = 0
+                        let mut am = state.db.asts
+                        am.index_set(ai, ae)
+                        let retired = state.db.asts.index_get(ai).arena
+                        retired.destroy()
+                        state.db.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+                    }
+                    ai += 1
                 }
-                ai += 1
-            }
-            let mut hi: i64 = 0
-            while hi < state.db.pkg_hirs.len() {
-                let mut he = state.db.pkg_hirs.index_get(hi)
-                if he.has_hir {
-                    he.has_hir = false
-                    he.meta.approx_bytes = 0
-                    let mut hm = state.db.pkg_hirs
-                    hm.index_set(hi, he)
-                    let retired = state.db.pkg_hirs.index_get(hi).hir
-                    retired.destroy()
-                    state.db.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+                let mut hi: i64 = 0
+                while hi < state.db.pkg_hirs.len() {
+                    let mut he = state.db.pkg_hirs.index_get(hi)
+                    if he.has_hir {
+                        he.has_hir = false
+                        he.meta.approx_bytes = 0
+                        let mut hm = state.db.pkg_hirs
+                        hm.index_set(hi, he)
+                        let retired = state.db.pkg_hirs.index_get(hi).hir
+                        retired.destroy()
+                        state.db.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+                    }
+                    hi += 1
                 }
-                hi += 1
             }
-        }
 
-        let mut m = state.qmeta.index_get(0)
-        m.query_checks_served += 1
-        let mut box = state.qmeta
-        box.index_set(0, m)
+            let mut m = state.qmeta.index_get(0)
+            m.query_checks_served += 1
+            let mut box = state.qmeta
+            box.index_set(0, m)
 
-        let total_errors = rep.total_errors + policy_errors
-        let diags = DomainVec[String].with_capacity(rep.diagnostics.len() + policy_diags.len())
-        let mut di: i64 = 0
-        while di < rep.diagnostics.len() {
-            diags.push(copy_string(rep.diagnostics.index_get(di)))
-            di += 1
-        }
-        di = 0
-        while di < policy_diags.len() {
-            diags.push(copy_string(policy_diags.index_get(di)))
-            di += 1
-        }
-        let elapsed_us = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
-        DaemonQueryCheckResponse {
-            ok: true,
-            error: "",
-            exit_code: if total_errors == 0 { 0 } else { 1 },
-            entry: entry_abs,
-            revision: builtin.bitcast[i64](state.db.revision()),
-            total_pkgs: rep.total_pkgs,
-            recomputed_pkgs: rep.recomputed_pkgs,
-            green_skipped_pkgs: rep.green_skipped_pkgs,
-            exports_green_cutoffs: rep.exports_green_cutoffs,
-            exports_red_changes: rep.exports_red_changes,
-            total_errors: total_errors,
-            sysroot_loaded: m.sysroot_loaded,
-            sysroot_modules: m.sysroot_modules,
-            elapsed_us: if elapsed_us < 0 { 0 } else { elapsed_us },
-            diagnostics: diags,
+            let total_errors = rep.total_errors + policy_errors
+            let diags = DomainVec[String].with_capacity(rep.diagnostics.len() + policy_diags.len())
+            let mut di: i64 = 0
+            while di < rep.diagnostics.len() {
+                diags.push(copy_string(rep.diagnostics.index_get(di)))
+                di += 1
+            }
+            di = 0
+            while di < policy_diags.len() {
+                diags.push(copy_string(policy_diags.index_get(di)))
+                di += 1
+            }
+            let elapsed_us = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
+            DaemonQueryCheckResponse {
+                ok: true,
+                error: "",
+                exit_code: if total_errors == 0 { 0 } else { 1 },
+                entry: copy_string(entry_abs),
+                revision: builtin.bitcast[i64](state.db.revision()),
+                total_pkgs: rep.total_pkgs,
+                recomputed_pkgs: rep.recomputed_pkgs,
+                green_skipped_pkgs: rep.green_skipped_pkgs,
+                exports_green_cutoffs: rep.exports_green_cutoffs,
+                exports_red_changes: rep.exports_red_changes,
+                total_errors: total_errors,
+                sysroot_loaded: m.sysroot_loaded,
+                sysroot_modules: m.sysroot_modules,
+                elapsed_us: if elapsed_us < 0 { 0 } else { elapsed_us },
+                diagnostics: diags,
+            }
         }
     }
 }

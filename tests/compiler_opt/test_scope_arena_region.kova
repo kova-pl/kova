@@ -82,6 +82,29 @@ fn test_scope_arena_region_stats_telemetry() {
     assert(after.allocation_count >= 1)
 }
 
+extern "C" fn kova_arena_alloc_aligned(manager: usize, size: usize, alignment: usize) -> usize
+
+@test("scope_arena_fragmented_reserved_bytes_exact")
+fn test_scope_arena_fragmented_reserved_bytes_exact() {
+    let mut region = ScopeArena.new_pass_with_budget("test.fragmented", ByteSize.b(4 * 1024 * 1024))
+    let initial = region.stats()
+    assert(initial.reserved_bytes == 65536)
+
+    // Three separate 40 KiB allocations cannot share a 64 KiB chunk, so the
+    // allocator reserves 3 chunks = 196608 bytes (192 KiB), NOT 128 KiB.
+    let raw_mgr = region.mgr()
+    let handle = unsafe { std.mem.__arena_handle(raw_mgr) }
+    let p1 = unsafe { kova_arena_alloc_aligned(builtin.lossy_to[usize](handle), 40960, 16) }
+    let p2 = unsafe { kova_arena_alloc_aligned(builtin.lossy_to[usize](handle), 40960, 16) }
+    let p3 = unsafe { kova_arena_alloc_aligned(builtin.lossy_to[usize](handle), 40960, 16) }
+    assert(p1 != 0 && p2 != 0 && p3 != 0)
+
+    let snap = region.record_peak()
+    assert(snap.reserved_bytes == 196608)
+    assert(snap.peak_reserved_bytes == 196608)
+    assert(snap.reserved_bytes > 131072)
+}
+
 @test("scope_arena_nested_pass_region_cleanup")
 fn test_scope_arena_nested_pass_region_cleanup() {
     let pkg = ScopeArena.new_package_with_budget("test.parent.pkg", ByteSize.b(16 * 1024 * 1024))
