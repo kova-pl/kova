@@ -268,6 +268,12 @@ keel_coro_frame_hdr_t* keel_sl_yield_init(keel_task_ctx_t* ctx, void* out) {
 static inline bool sl_effective_canceled(const keel_task_ctx_t* ctx) {
     if (ctx && (ctx->cancel_shield_depth != 0 || ctx->cleanup_depth != 0)) return false;
     if (keel_task_is_canceled()) return true;
+    const keel_cancel_state_t* ambient = keel_task_ambient_cancel();
+    if (ambient &&
+        (keel_cancel_is_canceled(ambient) ||
+         (ambient->deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)ambient->deadline_ns))) {
+        return true;
+    }
     if (!ctx) return false;
     if (atomic_load_explicit(&ctx->canceled, memory_order_acquire) != 0) return true;
     if (ctx->ctx_frame.cancel_state && keel_cancel_is_canceled(ctx->ctx_frame.cancel_state)) return true;
@@ -4521,14 +4527,15 @@ static int32_t sl_task_sleep_deadline_sync(keel_task_ctx_t* ctx, uint64_t deadli
             unbounded = false;
         }
     }
-    keel_cancel_state_t* cs = (ctx || keel_task_current_exec()) ? keel_task_io_cancel() : NULL;
+    keel_cancel_state_t* cs = keel_task_io_cancel();
     if (cs) {
         sl_sync_sleep_waiter_t w;
         w.canceled = false;
         if (keel_os_mutex_init(&w.gate)) {
             if (keel_os_cond_init(&w.cond)) {
                 keel_cancel_subscription_t* sub = keel_cancel_subscribe(cs, sl_sync_sleep_cancel_cb, &w);
-                if (sub || (!sl_effective_canceled(ctx) && !sl_shield_expired(ctx, shield_dl))) {
+                if (sub || (!sl_effective_canceled(ctx) && !keel_cancel_is_canceled(cs) &&
+                            !sl_shield_expired(ctx, shield_dl))) {
                     keel_os_mutex_lock(&w.gate);
                     while (!w.canceled && !sl_effective_canceled(ctx) &&
                            !sl_shield_expired(ctx, shield_dl)) {
@@ -4543,11 +4550,13 @@ static int32_t sl_task_sleep_deadline_sync(keel_task_ctx_t* ctx, uint64_t deadli
                             (void)keel_os_cond_wait(&w.cond, &w.gate, 0);
                         }
                     }
+                    bool was_canceled = w.canceled;
                     keel_os_mutex_unlock(&w.gate);
                     if (sub) keel_cancel_unsubscribe(sub);
                     keel_os_cond_destroy(&w.cond);
                     keel_os_mutex_destroy(&w.gate);
-                    return (sl_effective_canceled(ctx) || sl_shield_expired(ctx, shield_dl))
+                    return (was_canceled || sl_effective_canceled(ctx) ||
+                            sl_shield_expired(ctx, shield_dl))
                         ? (int32_t)KEEL_IO_CANCELED
                         : 0;
                 }

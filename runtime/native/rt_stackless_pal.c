@@ -242,9 +242,40 @@ static _Atomic uint64_t g_slab_spill_pushes;
 static _Atomic uint64_t g_slab_spill_pops;
 static _Atomic uint64_t g_slab_overflow_frees;
 static _Atomic uint64_t g_slab_drain_frees;
-static _Atomic uint64_t g_inline_frame_hits;
-static _Atomic uint64_t g_inline_frame_misses;
-static _Atomic uint64_t g_inline_frame_frees;
+enum {
+    SL_DIAG_SHARDS = 64u,
+    SL_STAT_COUNT  = 5u,
+};
+
+typedef struct {
+    _Alignas(64) _Atomic uint64_t inline_hits;
+    _Atomic uint64_t inline_misses;
+    _Atomic uint64_t inline_frees;
+} sl_inline_diag_shard_t;
+_Static_assert(sizeof(sl_inline_diag_shard_t) == 64, "inline diag shard fits one cache line");
+
+typedef struct {
+    _Alignas(64) _Atomic int64_t counters[SL_STAT_COUNT];
+} sl_stat_shard_t;
+_Static_assert(sizeof(sl_stat_shard_t) == 64, "stat shard fits one cache line");
+
+static sl_inline_diag_shard_t g_inline_diag_shards[SL_DIAG_SHARDS];
+static sl_stat_shard_t g_sl_stat_shards[SL_DIAG_SHARDS];
+static _Atomic uint32_t g_diag_tls_next;
+static KEEL_THREAD_LOCAL uint32_t g_diag_tls_shard = UINT32_MAX;
+
+static inline uint32_t sl_diag_shard_index(void) {
+    int64_t widx = keel_vthread_worker_index();
+    if (widx >= 0) return (uint32_t)widx & (SL_DIAG_SHARDS - 1u);
+    uint32_t s = g_diag_tls_shard;
+    if (s == UINT32_MAX) {
+        s = atomic_fetch_add_explicit(&g_diag_tls_next, 1u, memory_order_relaxed) &
+            (SL_DIAG_SHARDS - 1u);
+        g_diag_tls_shard = s;
+    }
+    return s;
+}
+
 static _Atomic uint64_t g_cold_allocs;
 static _Atomic uint64_t g_cold_frees;
 static _Atomic uint64_t g_wait_frame_allocs;
@@ -270,12 +301,13 @@ void keel_task_ctx_single_wait_free(keel_task_ctx_t* ctx) {
 }
 
 void kova_sl_inline_frame_record(bool hit, bool is_free) {
+    sl_inline_diag_shard_t* s = &g_inline_diag_shards[sl_diag_shard_index()];
     if (is_free) {
-        atomic_fetch_add_explicit(&g_inline_frame_frees, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&s->inline_frees, 1u, memory_order_relaxed);
     } else if (hit) {
-        atomic_fetch_add_explicit(&g_inline_frame_hits, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&s->inline_hits, 1u, memory_order_relaxed);
     } else {
-        atomic_fetch_add_explicit(&g_inline_frame_misses, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&s->inline_misses, 1u, memory_order_relaxed);
     }
 }
 
@@ -752,8 +784,40 @@ void keel_sl_cleanup_leave(void) {
 }
 
 void* kova_sl_stat_storage(void) {
-    static _Atomic int64_t counters[5];
-    return counters;
+    return g_sl_stat_shards[0].counters;
+}
+
+void kova_sl_stat_add(size_t index, int64_t delta) {
+    if (index >= SL_STAT_COUNT) return;
+    sl_stat_shard_t* s = &g_sl_stat_shards[sl_diag_shard_index()];
+    atomic_fetch_add_explicit(&s->counters[index], delta, memory_order_relaxed);
+}
+
+int64_t kova_sl_stat_sum(size_t index) {
+    if (index >= SL_STAT_COUNT) return 0;
+    int64_t total = 0;
+    for (size_t i = 0; i < SL_DIAG_SHARDS; ++i) {
+        total += atomic_load_explicit(&g_sl_stat_shards[i].counters[index], memory_order_relaxed);
+    }
+    return total;
+}
+
+void kova_sl_stat_read_all(int64_t out[5]) {
+    if (!out) return;
+    for (size_t k = 0; k < SL_STAT_COUNT; ++k) out[k] = 0;
+    for (size_t i = 0; i < SL_DIAG_SHARDS; ++i) {
+        for (size_t k = 0; k < SL_STAT_COUNT; ++k) {
+            out[k] += atomic_load_explicit(&g_sl_stat_shards[i].counters[k], memory_order_relaxed);
+        }
+    }
+}
+
+void kova_sl_stat_reset_all(void) {
+    for (size_t i = 0; i < SL_DIAG_SHARDS; ++i) {
+        for (size_t k = 0; k < SL_STAT_COUNT; ++k) {
+            atomic_store_explicit(&g_sl_stat_shards[i].counters[k], 0, memory_order_relaxed);
+        }
+    }
 }
 
 #define SL_SCHED_REG_BLOCK_CAP 64u
@@ -1445,8 +1509,32 @@ static bool sl_task_slab_free_raw(sl_task_slab_pool_t* pool, sl_task_view_t* vie
     return true;
 }
 
+static uint64_t sl_inline_hits_sum(void) {
+    uint64_t total = 0u;
+    for (size_t i = 0; i < SL_DIAG_SHARDS; ++i) {
+        total += atomic_load_explicit(&g_inline_diag_shards[i].inline_hits, memory_order_relaxed);
+    }
+    return total;
+}
+
+static uint64_t sl_inline_misses_sum(void) {
+    uint64_t total = 0u;
+    for (size_t i = 0; i < SL_DIAG_SHARDS; ++i) {
+        total += atomic_load_explicit(&g_inline_diag_shards[i].inline_misses, memory_order_relaxed);
+    }
+    return total;
+}
+
+static uint64_t sl_inline_frees_sum(void) {
+    uint64_t total = 0u;
+    for (size_t i = 0; i < SL_DIAG_SHARDS; ++i) {
+        total += atomic_load_explicit(&g_inline_diag_shards[i].inline_frees, memory_order_relaxed);
+    }
+    return total;
+}
+
 uint64_t kova_sl_inline_frame_hits(void) {
-    return atomic_load_explicit(&g_inline_frame_hits, memory_order_relaxed);
+    return sl_inline_hits_sum();
 }
 
 void kova_sl_slab_stats_reset(void) {
@@ -1458,9 +1546,11 @@ void kova_sl_slab_stats_reset(void) {
     atomic_store_explicit(&g_slab_spill_pops, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_slab_overflow_frees, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_slab_drain_frees, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_inline_frame_hits, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_inline_frame_misses, 0u, memory_order_relaxed);
-    atomic_store_explicit(&g_inline_frame_frees, 0u, memory_order_relaxed);
+    for (size_t i = 0; i < SL_DIAG_SHARDS; ++i) {
+        atomic_store_explicit(&g_inline_diag_shards[i].inline_hits, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_inline_diag_shards[i].inline_misses, 0u, memory_order_relaxed);
+        atomic_store_explicit(&g_inline_diag_shards[i].inline_frees, 0u, memory_order_relaxed);
+    }
     atomic_store_explicit(&g_cold_allocs, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_cold_frees, 0u, memory_order_relaxed);
     atomic_store_explicit(&g_wait_frame_allocs, 0u, memory_order_relaxed);
@@ -1478,9 +1568,9 @@ void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out) {
         .task_slab_spill_pops = atomic_load_explicit(&g_slab_spill_pops, memory_order_relaxed),
         .task_slab_overflow_frees = atomic_load_explicit(&g_slab_overflow_frees, memory_order_relaxed),
         .task_slab_drain_frees = atomic_load_explicit(&g_slab_drain_frees, memory_order_relaxed),
-        .inline_frame_hits = atomic_load_explicit(&g_inline_frame_hits, memory_order_relaxed),
-        .inline_frame_misses = atomic_load_explicit(&g_inline_frame_misses, memory_order_relaxed),
-        .inline_frame_frees = atomic_load_explicit(&g_inline_frame_frees, memory_order_relaxed),
+        .inline_frame_hits = sl_inline_hits_sum(),
+        .inline_frame_misses = sl_inline_misses_sum(),
+        .inline_frame_frees = sl_inline_frees_sum(),
         .cold_allocs = atomic_load_explicit(&g_cold_allocs, memory_order_relaxed),
         .cold_frees = atomic_load_explicit(&g_cold_frees, memory_order_relaxed),
         .wait_frame_allocs = atomic_load_explicit(&g_wait_frame_allocs, memory_order_relaxed),
@@ -1608,6 +1698,73 @@ void kova_sl_sched_free(void* sched) {
     free(sched);
 }
 
+static void sl_task_reset_linked_reuse(void* sched, sl_task_view_t* view,
+                                       sl_task_platform_t* platform, size_t offset) {
+    /* R-S3: If a recycled slab slot is still visible in the live task registry,
+     * never plain-memset over live atomic fields (ctrl, wait_mode, force_destroy,
+     * run.destroying, etc.) that retire_all / live_reg_count may scan atomically.
+     * Unlink first if a shard enumeration is active, waiting for enum_refs -> 0. */
+    atomic_store_explicit(&platform->wait_mode, KOVA_WAIT_MODE_LEGACY, memory_order_release);
+    if (sched && platform->ever_atomic != 0u) {
+        sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
+        if (sp->live_shards && platform->live_shard < sp->live_shard_count) {
+            atomic_thread_fence(memory_order_seq_cst);
+            sl_live_task_shard_t* shard = &sp->live_shards[platform->live_shard];
+            if (KEEL_UNLIKELY(atomic_load_explicit(&shard->enum_active, memory_order_acquire) != 0u)) {
+                kova_sl_live_reg_remove(sched, view);
+            }
+        }
+    }
+    keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)view;
+    memset(view, 0, offsetof(keel_sl_task_layout_t, status));
+    view->platform = platform;
+    atomic_store_explicit(&t->status, 0, memory_order_relaxed);
+    t->wait_channel = 0u;
+    t->run.next_ready = 0u;
+    t->run.prev_wait = 0u;
+    t->run.next_wait = 0u;
+    atomic_store_explicit(&t->run.state, 0u, memory_order_relaxed);
+    t->run.budget = 0u;
+    t->run.timer_armed = 0u;
+    atomic_store_explicit(&t->run.wait_armed, 0u, memory_order_relaxed);
+    atomic_store_explicit(&t->run.destroying, 0u, memory_order_release);
+    atomic_store_explicit(&t->run.wait_linked, 0u, memory_order_relaxed);
+    t->run.reserved_link[0] = 0u;
+    t->run.reserved_link[1] = 0u;
+    t->run.reserved_link[2] = 0u;
+    atomic_store_explicit(&t->run.obs_wait_gen, 0u, memory_order_relaxed);
+    t->run.pin = 0u;
+    t->reactor_timer = 0u;
+    t->reactor_timer_slot = 0u;
+    t->reactor_timer_extra = 0u;
+    t->sched_deadline_ns = 0u;
+    t->sched_priority = 0u;
+    t->sched_flags = 0u;
+    t->sched_reserved[0] = 0u;
+    t->sched_reserved[1] = 0u;
+    t->cancel_inflight = 0u;
+    atomic_store_explicit(&t->mail_next, 0u, memory_order_relaxed);
+    if (offset > offsetof(keel_sl_task_layout_t, bytes)) {
+        memset((char*)view + offsetof(keel_sl_task_layout_t, bytes), 0,
+               offset - offsetof(keel_sl_task_layout_t, bytes));
+    }
+    memset(&platform->ctx, 0, KEEL_TASK_CTX_PAYLOAD_BYTES);
+    platform->inherited_cancel = NULL;
+    platform->saved_cancel = NULL;
+    platform->saved_envelope = NULL;
+    platform->bound_carrier = NULL;
+    atomic_store_explicit(&platform->wake_target.claimed, 0u, memory_order_relaxed);
+    atomic_store_explicit(&platform->wake_target.gen, 0u, memory_order_relaxed);
+    atomic_store_explicit(&platform->wake_target.wait_reg_gen, 0u, memory_order_relaxed);
+    atomic_store_explicit(&platform->tw_sleep_entry, NULL, memory_order_relaxed);
+    platform->slab_next = NULL;
+    platform->ever_atomic = 0u;
+    atomic_store_explicit(&platform->force_destroy, 0u, memory_order_release);
+    platform->started = false;
+    platform->slab_owner_idx = 0;
+    platform->slab_in_cache = 0u;
+}
+
 void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     const size_t offset = TASK_PLATFORM_OFFSET(bytes);
     const size_t allocation = TASK_ALLOCATION(bytes);
@@ -1625,14 +1782,19 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
         view = keel_task_aligned_alloc(allocation);
         if (!view) return NULL;
     }
-    /* Zero every observable field while skipping the 192B inline_frame payload
-     * and preserving slab-persistent live_reg membership across recycles. */
-    memset(view, 0, offset + offsetof(sl_task_platform_t, inline_frame));
     sl_task_platform_t* platform = (void*)((char*)view + offset);
-    view->platform = platform; /* Keep platform pointer valid for concurrent retire_all scans. */
-    memset((char*)platform + offsetof(sl_task_platform_t, inherited_cancel), 0,
-           offsetof(sl_task_platform_t, live_linked) - offsetof(sl_task_platform_t, inherited_cancel));
-    atomic_init(&((keel_sl_task_layout_t*)view)->mail_next, 0);
+    bool linked_reuse = from_slab && (platform->live_linked != 0u);
+    if (linked_reuse) {
+        sl_task_reset_linked_reuse(sched, view, platform, offset);
+    } else {
+        /* Zero every observable field while skipping the 192B inline_frame payload
+         * and preserving slab-persistent live_reg membership across recycles. */
+        memset(view, 0, offset + offsetof(sl_task_platform_t, inline_frame));
+        view->platform = platform; /* Keep platform pointer valid for concurrent retire_all scans. */
+        memset((char*)platform + offsetof(sl_task_platform_t, inherited_cancel), 0,
+               offsetof(sl_task_platform_t, live_linked) - offsetof(sl_task_platform_t, inherited_cancel));
+        atomic_init(&((keel_sl_task_layout_t*)view)->mail_next, 0);
+    }
     ((keel_sl_task_layout_t*)view)->sched = (uint64_t)(uintptr_t)sched;
     platform->slab_next = NULL;
     platform->slab_owner_idx = (int16_t)owner_idx;
@@ -1655,21 +1817,31 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     ctx->ctx_frame.mem_ledger = 0;
     ctx->ctx_frame.shared_write_lock_depth = 0;
     ctx->ctx_frame_ptr = &ctx->ctx_frame;
-    atomic_init(&ctx->cold, NULL);
-    atomic_init(&ctx->wait_status, 0);
-    atomic_init(&ctx->wait_result, 0);
-    atomic_init(&ctx->wait_phase, KEEL_SL_WAIT_IDLE);
-    atomic_init(&ctx->canceled, 0);
+    if (linked_reuse) {
+        atomic_store_explicit(&ctx->cold, NULL, memory_order_relaxed);
+        atomic_store_explicit(&ctx->wait_status, 0, memory_order_relaxed);
+        atomic_store_explicit(&ctx->wait_result, 0, memory_order_relaxed);
+        atomic_store_explicit(&ctx->wait_phase, KEEL_SL_WAIT_IDLE, memory_order_relaxed);
+        atomic_store_explicit(&ctx->canceled, 0, memory_order_relaxed);
+    } else {
+        atomic_init(&ctx->cold, NULL);
+        atomic_init(&ctx->wait_status, 0);
+        atomic_init(&ctx->wait_result, 0);
+        atomic_init(&ctx->wait_phase, KEEL_SL_WAIT_IDLE);
+        atomic_init(&ctx->canceled, 0);
+    }
     ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     ctx->task_local = keel_task_local_retain(*keel_task_local_current());
     /* Only heap-owned lineage may outlive the spawning frame. */
     ctx->ctx_frame.deadline_ns = 0;
     platform->inherited_cancel = kova_task_inherit_cancel(keel_task_ambient_cancel());
     ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)platform->inherited_cancel;
-    atomic_init(&platform->wake_target.claimed, 0);
-    atomic_init(&platform->wake_target.gen, 0);
-    atomic_init(&platform->wake_target.wait_reg_gen, 0);
-    atomic_init(&platform->tw_sleep_entry, NULL);
+    if (!linked_reuse) {
+        atomic_init(&platform->wake_target.claimed, 0);
+        atomic_init(&platform->wake_target.gen, 0);
+        atomic_init(&platform->wake_target.wait_reg_gen, 0);
+        atomic_init(&platform->tw_sleep_entry, NULL);
+    }
     atomic_store_explicit(&platform->ctrl, kova_tc_pack(KOVA_TC_SCHEDULED, false, 0u, 1ULL),
                           memory_order_release);
     atomic_store_explicit(&platform->wait_mode, KOVA_WAIT_MODE_LEGACY, memory_order_release);
@@ -2393,7 +2565,7 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
         return false;
     }
     sl_sched_view_t* sv = (sl_sched_view_t*)sched;
-    if (!sv->pool) return false;
+    if (!sv->pool || kova_ws_has_sysmon(sv->pool)) return false;
     uintptr_t sched_handle = kova_sl_sched_handle(sched);
     if (!sched_handle) return false;
     int64_t widx = kova_ws_physical_worker_index(sv->pool);
@@ -3855,7 +4027,8 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
             atomic_load_explicit(&t->run.wait_armed, memory_order_acquire) == 0u &&
             atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) == NULL) {
             sl_sched_view_t* sv = (sl_sched_view_t*)sched;
-            uintptr_t sched_handle = sv->pool ? kova_sl_sched_handle(sched) : 0u;
+            uintptr_t sched_handle = (sv->pool && !kova_ws_has_sysmon(sv->pool))
+                ? kova_sl_sched_handle(sched) : 0u;
             int64_t widx = (sv->pool && sched_handle) ? kova_ws_physical_worker_index(sv->pool) : -1;
             kova_timer_wheel_t* tw = (widx >= 0) ? kova_ws_worker_timer_wheel(sv->pool, (size_t)widx) : NULL;
             if (tw) {
@@ -4140,6 +4313,13 @@ void kova_sl_live_reg_retire_all(void* sched) {
     if (!sched) return;
     sl_sched_platform_t* sp = sl_sched_platform_from_view(sched);
     if (!sp->live_shards) return;
+    /* R-S3: Quiesce in-flight submissions before the first destructive
+     * enumeration so a submitter cannot reinitialize a recycled slab slot
+     * concurrently with retire_all scanning it. */
+    keel_sl_sched_layout_t* s = (keel_sl_sched_layout_t*)sched;
+    while (atomic_load_explicit(&s->in_flight_submits, memory_order_acquire) != 0u) {
+        keel_wait_spin_yield();
+    }
     enum { BATCH_CAP = 64 };
     for (size_t i = 0; i < sp->live_shard_count; ++i) {
         sl_live_task_shard_t* shard = &sp->live_shards[i];

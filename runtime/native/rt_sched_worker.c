@@ -106,10 +106,12 @@ static void tw_slot_push(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entr
     s->tail = entry;
     tw->occupied[slot_idx >> 6] |= (1ULL << (slot_idx & 63u));
     ++tw->count;
+    if (wake_ns < s->min_ns) s->min_ns = wake_ns;
     if (wake_ns < tw->wheel_min_ns) tw->wheel_min_ns = wake_ns;
 }
 
-static void tw_slot_unlink(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry) {
+static bool tw_slot_unlink(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry,
+                           uint64_t wake_ns) {
     kova_tw_slot_t* s = &tw->slots[slot_idx];
     if (entry->prev) entry->prev->next = entry->next;
     else s->head = entry->next;
@@ -117,12 +119,44 @@ static void tw_slot_unlink(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_en
     else s->tail = entry->prev;
     entry->prev = entry->next = NULL;
     entry->in_wheel = 0u;
-    if (!s->head) tw->occupied[slot_idx >> 6] &= ~(1ULL << (slot_idx & 63u));
     --tw->count;
+    if (!s->head) {
+        uint64_t old_min = s->min_ns;
+        s->min_ns = UINT64_MAX;
+        tw->occupied[slot_idx >> 6] &= ~(1ULL << (slot_idx & 63u));
+        tw->slot_dirty[slot_idx >> 6] &= ~(1ULL << (slot_idx & 63u));
+        return old_min <= tw->wheel_min_ns || wake_ns <= tw->wheel_min_ns;
+    }
+    if (wake_ns <= s->min_ns) {
+        tw->slot_dirty[slot_idx >> 6] |= (1ULL << (slot_idx & 63u));
+        return wake_ns <= tw->wheel_min_ns;
+    }
+    return false;
 }
 
-static uint64_t tw_recompute_wheel_min(const kova_timer_wheel_t* tw) {
-    if (!tw->count) return UINT64_MAX;
+static uint64_t tw_recompute_wheel_min(kova_timer_wheel_t* tw) {
+    ++tw->min_recompute_calls;
+    if (!tw->count) {
+        tw->slot_dirty[0] = tw->slot_dirty[1] = tw->slot_dirty[2] = tw->slot_dirty[3] = 0ULL;
+        return UINT64_MAX;
+    }
+    /* Only scan entries in slots that actually lost their minimum entry. */
+    for (unsigned w = 0; w < 4u; ++w) {
+        uint64_t dirty = tw->slot_dirty[w] & tw->occupied[w];
+        tw->slot_dirty[w] = 0ULL;
+        while (dirty) {
+            unsigned bit = tw_ctz64(dirty);
+            dirty &= dirty - 1ULL;
+            unsigned slot_idx = (w << 6) | bit;
+            uint64_t smin = UINT64_MAX;
+            for (const kova_tw_entry_t* e = tw->slots[slot_idx].head; e; e = e->next) {
+                ++tw->min_scan_visits;
+                uint64_t wake_ns = tw_entry_wake_ns(e);
+                if (wake_ns < smin) smin = wake_ns;
+            }
+            tw->slots[slot_idx].min_ns = smin;
+        }
+    }
     uint64_t best = UINT64_MAX;
     for (unsigned w = 0; w < 4u; ++w) {
         uint64_t bits = tw->occupied[w];
@@ -130,10 +164,7 @@ static uint64_t tw_recompute_wheel_min(const kova_timer_wheel_t* tw) {
             unsigned bit = tw_ctz64(bits);
             bits &= bits - 1ULL;
             unsigned slot_idx = (w << 6) | bit;
-            for (const kova_tw_entry_t* e = tw->slots[slot_idx].head; e; e = e->next) {
-                uint64_t wake_ns = tw_entry_wake_ns(e);
-                if (wake_ns < best) best = wake_ns;
-            }
+            if (tw->slots[slot_idx].min_ns < best) best = tw->slots[slot_idx].min_ns;
         }
     }
     return best;
@@ -178,6 +209,9 @@ static void tw_insert_owner_inner(kova_timer_wheel_t* tw, kova_tw_entry_t* entry
 bool kova_timer_wheel_init(kova_timer_wheel_t* tw, uint64_t now_ns) {
     if (!tw) return false;
     *tw = (kova_timer_wheel_t){0};
+    for (unsigned i = 0; i < KOVA_TW_SLOTS; ++i) {
+        tw->slots[i].min_ns = UINT64_MAX;
+    }
     tw->current_tick = now_ns / KOVA_TW_TICK_NS;
     tw->wheel_min_ns = UINT64_MAX;
     tw->overflow.anchor = now_ns;
@@ -302,17 +336,17 @@ static size_t tw_collect_slot_batch(kova_timer_wheel_t* tw, unsigned slot_idx, u
         kova_tw_entry_t* next = cur->next;
         uint32_t st = atomic_load_explicit(&cur->state, memory_order_acquire);
         if (st != KOVA_TW_STATE_ARMED) {
-            tw_slot_unlink(tw, slot_idx, cur);
+            uint64_t wns = tw_entry_wake_ns(cur);
+            if (tw_slot_unlink(tw, slot_idx, cur, wns)) *wheel_dirty = true;
             reclaim_batch[(*reclaim_n)++] = cur;
             ++tw->canceled_reclaimed;
-            *wheel_dirty = true;
             if (*reclaim_n == KOVA_TW_WAKE_BATCH_CAP) {
                 tw_flush_reclaim_batch(reclaim_batch, reclaim_n);
             }
         } else if (cur->deadline_ns <= now_ns) {
-            tw_slot_unlink(tw, slot_idx, cur);
+            uint64_t wns = tw_entry_wake_ns(cur);
+            if (tw_slot_unlink(tw, slot_idx, cur, wns)) *wheel_dirty = true;
             due_batch[(*due_n)++] = cur;
-            *wheel_dirty = true;
             if (*due_n == KOVA_TW_WAKE_BATCH_CAP) {
                 *hit_cap = true;
                 break;
@@ -452,10 +486,14 @@ size_t kova_timer_wheel_tick_budgeted(kova_timer_wheel_t* tw, uint64_t now_ns,
 
     tw->more_due = budget_hit;
     if (out_more_due) *out_more_due = budget_hit;
-    if (wheel_dirty) tw->wheel_min_ns = tw_recompute_wheel_min(tw);
     if (budget_hit) {
+        if (wheel_dirty) tw->wheel_min_dirty = true;
         atomic_store_explicit(&tw->next_deadline_ns, 0ULL, memory_order_release);
     } else {
+        if (wheel_dirty || tw->wheel_min_dirty) {
+            tw->wheel_min_ns = tw_recompute_wheel_min(tw);
+            tw->wheel_min_dirty = false;
+        }
         uint64_t local_min = tw_min_u64(tw->wheel_min_ns, tw_overflow_next(tw));
         atomic_store_explicit(&tw->next_deadline_ns, local_min, memory_order_release);
     }
@@ -493,7 +531,7 @@ size_t kova_timer_wheel_drain(kova_timer_wheel_t* tw) {
             kova_tw_entry_t* cur = tw->slots[slot_idx].head;
             while (cur) {
                 kova_tw_entry_t* next = cur->next;
-                tw_slot_unlink(tw, slot_idx, cur);
+                (void)tw_slot_unlink(tw, slot_idx, cur, UINT64_MAX);
                 cur->next = reclaim_head;
                 reclaim_head = cur;
                 ++drained;
@@ -501,9 +539,11 @@ size_t kova_timer_wheel_drain(kova_timer_wheel_t* tw) {
             }
         }
         tw->occupied[w] = 0ULL;
+        tw->slot_dirty[w] = 0ULL;
     }
     tw->count = 0;
     tw->wheel_min_ns = UINT64_MAX;
+    tw->wheel_min_dirty = false;
 
     while (tw->overflow_count) {
         keel_timer_node_t* node = kova_timer_pop(&tw->overflow, UINT64_MAX);
@@ -620,6 +660,26 @@ int64_t kova_ws_physical_worker_index(keel_ws_sched_t* sched) {
     return (sched && current_worker && current_worker->sched == &sched->ready)
         ? (int64_t)current_worker->index
         : -1;
+}
+
+bool kova_ws_has_sysmon(const keel_ws_sched_t* pool) {
+    return pool && pool->ready.sysmon != NULL;
+}
+
+uint64_t keel_local_sched_next_deadline_ns(const keel_local_sched_t* manager) {
+    if (!manager) return 0u;
+    const ready_sched_t* sched = &manager->ready;
+    uint64_t t1 = atomic_load_explicit(&sched->next_timer_ns, memory_order_acquire);
+    uint64_t t2 = atomic_load_explicit(&sched->sl_timer_next_ns, memory_order_acquire);
+    if (t1 == UINT64_MAX) t1 = 0u;
+    if (t1 == 0u) return t2;
+    if (t2 == 0u) return t1;
+    return t1 < t2 ? t1 : t2;
+}
+
+uint64_t keel_local_sched_wakeup_gen(const keel_local_sched_t* manager) {
+    if (!manager) return 0u;
+    return atomic_load_explicit(&manager->ready.wakeup_gen, memory_order_acquire);
 }
 
 void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task) {

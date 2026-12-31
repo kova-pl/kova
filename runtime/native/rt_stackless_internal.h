@@ -278,6 +278,17 @@ typedef struct kova_sl_slab_stats {
 void kova_sl_slab_stats_reset(void);
 void kova_sl_slab_stats_read(kova_sl_slab_stats_t* out);
 
+/* Sharded per-worker diagnostic counters (A6). */
+void kova_sl_stat_add(size_t index, int64_t delta);
+int64_t kova_sl_stat_sum(size_t index);
+void kova_sl_stat_read_all(int64_t out[5]);
+void kova_sl_stat_reset_all(void);
+
+/* Timeout trap registry probe diagnostics (A4). */
+uint64_t kova_sl_timeout_trap_probe_count(void);
+void kova_sl_timeout_trap_probe_reset(void);
+uint32_t kova_sl_timeout_trap_count(void);
+
 #if defined(__LP64__) || defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
 _Static_assert(sizeof(void*) == 8, "stackless ABI requires 64-bit pointers");
 _Static_assert(sizeof(keel_coro_frame_hdr_t) == 48, "KeelCoroFrameHeader must be 48 bytes");
@@ -362,7 +373,8 @@ typedef struct keel_sl_sched_layout {
     uint64_t rejected_cap, admission;
     _Atomic uint64_t cleanup_count;
     uint64_t parked_count;
-    uint64_t in_flight_submits, drain_wakes;
+    _Atomic uint64_t in_flight_submits;
+    uint64_t drain_wakes;
 } keel_sl_sched_layout_t;
 
 /* The same intrusive header travels between local, injected, pinned and
