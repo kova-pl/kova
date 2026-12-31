@@ -27,7 +27,9 @@ static bool copy_shard(kpgo_header *h, uint32_t id, uint64_t *out) {
         out[0] = id + 1;
         out[1] = atomic_load_explicit(&s->flags, memory_order_relaxed);
         out[2] = before;
-        for (uint32_t j = 0; j < h->counters; ++j)
+        // Sample loop exits before entries. Concurrent forward progress
+        // must not turn an interrupted loop into more exits than entries.
+        for (uint32_t j = h->counters; j-- > 0;)
             out[3 + j] = atomic_load_explicit(&s->data[j], memory_order_relaxed);
         kpgo_icp_cache *c = (kpgo_icp_cache *)(s->data + h->counters);
         uint64_t *p = out + 3 + h->counters;
@@ -86,7 +88,14 @@ bool kpgo_checkpoint(kpgo_mapping *m, bool final) {
     return kpgo_sync(m, final);
 }
 
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal notification needs lock-free atomic int");
+static atomic_uint requested;
 static atomic_bool stopping;
+
+void kpgo_request_checkpoint(void) {
+    atomic_store_explicit(&requested, 1, memory_order_relaxed);
+}
+
 static uint32_t period;
 
 #ifdef _WIN32
@@ -109,6 +118,7 @@ static void *timer(void *arg)
             nanosleep(&delay, NULL);
 #endif
             if (atomic_load(&stopping)) return 0;
+            if (atomic_exchange_explicit(&requested, 0, memory_order_relaxed)) break;
             left -= ms;
         }
         if (!kpgo_checkpoint(m, false)) atomic_store(&m->header->lost, KPGO_LOSS);
@@ -118,6 +128,7 @@ static void *timer(void *arg)
 
 bool kpgo_timer_start(kpgo_mapping *m, uint32_t interval) {
     period = interval ? interval : 1000;
+    atomic_store(&requested, 0);
     atomic_store(&stopping, false);
 #ifdef _WIN32
     thread = CreateThread(NULL, 0, timer, m, 0, NULL);

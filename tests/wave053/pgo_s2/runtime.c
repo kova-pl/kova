@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 bool keel_rt_on_flush(keel_shutdown_fn fn, void *ctx) { (void)fn; (void)ctx; return true; }
+void keel_perf_counters_reset(void) {}
 void keel_perf_counters_snapshot(keel_perf_counters_t *s) { memset(s, 0, sizeof(*s)); }
 int32_t kova_train_export(void) { abort(); }
 int32_t kova_train_export_v2(const char *raw, const char *path) { (void)raw; (void)path; return 0; }
@@ -49,6 +50,14 @@ int main(void) {
     kpgo_mapping m = {0};
     kpgo_config cfg = {"sample", catalog, sizeof catalog, 4, 3, 1, NULL, 0, 256, 0};
     kpgo_increment(kpgo_tls, 0);
+    hist[0] = UINT64_MAX;
+    flags = 0;
+    kpgo_increment(local, 0);
+#ifdef KPGO_CHECKED
+    assert(hist[0] == UINT64_MAX && flags == KPGO_OVERFLOW);
+#else
+    assert(hist[0] == 0);
+#endif
     assert(!kpgo_open(&m, &cfg));
     cfg.limit_bytes = 0;
     assert(kpgo_open(&m, &cfg));

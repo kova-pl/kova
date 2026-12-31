@@ -249,6 +249,8 @@ bool kpgo_finish(void) {
         return false;
     }
     atomic_store(&h->state, KPGO_FINALIZING);
+    // The exporter can itself use instrumented runtime services.
+    kpgo_tls = (kpgo_tls_state){0};
     kpgo_unlock();
     kpgo_timer_stop();
     bool ok = kpgo_checkpoint(&training, true) &&
@@ -273,6 +275,7 @@ bool kpgo_start(const kpgo_config *config) {
     }
     // Successful mapping creation already checked room for the raw suffix.
     memcpy(destination, config->output, strlen(config->output) + 1);
+    keel_perf_counters_reset();
     if (kpgo_worker_enter() && kpgo_timer_start(&training, config->interval_ms)) {
         if (keel_rt_on_flush(finish_training, (void *)(uintptr_t)generation)) return true;
         kpgo_timer_stop();

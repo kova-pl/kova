@@ -43,6 +43,8 @@ typedef struct {
 bool kpgo_start(const kpgo_config *config);
 bool kpgo_finish(void);
 bool kpgo_worker_enter(void);
+// May be called by a host signal handler. The timer owns all I/O.
+void kpgo_request_checkpoint(void);
 
 static inline void kpgo_increment(kpgo_tls_state worker, uint32_t offset) {
     if (!worker.base) return;
