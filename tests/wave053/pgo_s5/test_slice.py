@@ -171,23 +171,43 @@ class Feedback(unittest.TestCase):
                 self.assertEqual(len(self.native("-g", "-fsanitize=" + mode,
                                                 "-fno-sanitize-recover=all")), 64)
 
+    @unittest.skipIf(os.name == "nt", "requires Mach-O or ELF assembler labels")
+    def test_folded_dispatch(self):
+        # Put two catalogued dispatch symbols at one address and a unique
+        # destroy symbol immediately after them in the final executable.
+        prefix = "_" if sys.platform == "darwin" else ""
+        names = [prefix + "kova_fn_" + name for name in
+                 ("main$sl_resume", "app__work$sl_resume", "main$sl_destroy")]
+        asm = ["nop"]
+        for name in names:
+            asm.append(".globl " + name)
+            if not prefix:
+                asm.append(".type " + name + ", %function")
+        asm.extend([names[0] + ":", names[1] + ":", "nop", names[2] + ":", "nop"])
+        (self.work / "folded.c").write_text(
+            'int folded(void) { __asm__ volatile("' + r"\n".join(asm) + '"); return 0; }\n')
+        self.invoke(os.environ.get("CC", "cc"), "-c", "folded.c", "-o", "folded.o")
+        self.invoke("ar", "rcs", "libfolded.a", "folded.o")
+        (self.work / "app.kova").write_text(
+            'package app\nextern "C" fn folded() -> i32\n'
+            'pub fn work(n: i32) -> i32 { return n + 1 }\n'
+            'fn main() -> i32 { return work(unsafe { folded() }) - 1 }\n')
+        self.invoke(KOVA, "build", "app.kova", "--link-lib=" + str(self.work / "libfolded.a"),
+                    "--pgo-map", "app.map", "-o", "app")
+        symbols = {row[2]: int(row[0], 16) for line in self.invoke("nm", "app").decode().splitlines()
+                   if len(row := line.split()) == 3 and row[2] in names}
+        self.assertEqual(symbols[names[0]], symbols[names[1]])
+        width = symbols[names[2]] - symbols[names[0]]
+        self.assertGreater(width, 0)
+        data = (self.work / "app.map").read_bytes()
+        nr, = struct.unpack_from("<I", data, 148)
+        rows = list(struct.iter_unpack("<III", data[160:160 + 12 * nr]))
+        [unique] = [start for start, _, owner in rows if owner >> 24 == 7]
+        self.assertIn((unique - width, unique, 0xffffffff), rows)
+
     def test_native_feedback(self):
         (self.work / "counters").write_bytes(self.native())
 
-        # Minimal Mach-O with two different dispatch owners at 256 and
-        # duplicate entries for one unambiguous symbol at 272.
-        image = bytearray(384)
-        struct.pack_into("<6I", image, 0, 0xfeedfacf, 0x100000c, 0, 2, 3, 200)
-        struct.pack_into("<II16s", image, 32, 0x19, 152, b"__TEXT")
-        struct.pack_into("<I", image, 96, 1)
-        struct.pack_into("<16s16sQQ", image, 104, b"__text", b"__TEXT", 256, 32)
-        struct.pack_into("<II16s", image, 184, 0x1b, 24, b"folded")
-        names = b"_work\0_work$sl_resume\0"
-        struct.pack_into("<6I", image, 208, 2, 24, 232, 4, 296, len(names))
-        image[296:296 + len(names)] = names
-        for i, name in enumerate((0, 6, 0, 0)):
-            struct.pack_into("<IBBHQ", image, 232 + i * 16, name, 14, 1, 0, 256 + i // 2 * 16)
-        (self.work / "folded").write_bytes(image)
         exe = self.work / "feedback"
         self.invoke(KOVA, "build", "--opt=0", HERE / "feedback.kova", "-o", exe)
         obs, summary, match, off, fallback, quality, stale, lost = map(json.loads, self.invoke(exe).splitlines())
