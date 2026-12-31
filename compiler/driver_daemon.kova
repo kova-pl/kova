@@ -24,6 +24,7 @@ import host_platform
 import host_uds
 import runtime_abi
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.region.{ScopeArena}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
@@ -316,8 +317,8 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
                        compiler: String, err: fn(String) -> bool) -> i64 {
     let recording = kova_obs_compiler_start()
     defer kova_obs_compiler_finish(recording)
-    let server_arena = ArenaMgr.unbounded()
-    defer server_arena.destroy()
+    let server_region = ScopeArena.new_package("daemon.server")
+    let server_arena = server_region.mgr()
     return with (mem: server_arena) {
         let compiler_exe = copy_string(daemon_compiler_executable(compiler))
         let compiler_digest = copy_string(daemon_compiler_digest(compiler_exe))
@@ -383,8 +384,8 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
                     break
                 }
             }
-            let tick = ArenaMgr.unbounded()
-            let incoming = with (mem: tick) {
+            let tick_region = ScopeArena.new_request("daemon.tick")
+            let incoming = with (mem: tick_region.mgr()) {
                 scheduler_dispatch(pool, compiler_exe)
                 let listener = unsafe { kd_add(listen_fd) }
                 scheduler_interest(pool)
@@ -396,18 +397,18 @@ fn driver_daemon_serve(ready_fd: i32, sock_override: String, idle_secs: i64,
                 }
                 count > 0 && unsafe { kd_ready(listener) } != 0
             }
-            tick.destroy()
+            tick_region.close()
             if !incoming { continue }
             let client_fd = host_uds_accept(listen_fd, 0)
             if client_fd == -2 { continue }
             if client_fd < 0 { break }
-            let conn_arena = ArenaMgr.unbounded()
-            let outcome = with (mem: conn_arena) {
+            let conn_region = ScopeArena.new_request("daemon.connection")
+            let outcome = with (mem: conn_region.mgr()) {
                 daemon_handle_connection(client_fd, server_arena, pid, sock_path, compiler_exe, compiler_digest,
                     start_ms, idle_ttl_ms, pool, watches, sessions, query_state, workspaces,
                     requests_served, next_session_num, last_activity_ms)
             }
-            conn_arena.destroy()
+            conn_region.close()
             requests_served = outcome.requests_served
             next_session_num = outcome.next_session_num
             last_activity_ms = outcome.last_activity_ms

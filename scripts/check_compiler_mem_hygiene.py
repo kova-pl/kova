@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Gate D: Deterministic static ratchet for compiler memory ownership hygiene.
 
-Enforces Phase 1 of the Compiler Memory Ownership & Anti-Leak RFC:
+Enforces Phase 1 + Phase 2 of the Compiler Memory Ownership & Anti-Leak RFC:
 1. Zero `DomainBytes.try_with_capacity` call sites in `compiler/`.
 2. Zero `DomainVec.*try_owned_with_capacity` / `try_clone_owned` call sites
-   outside `compiler/storage/vec.kova` and `compiler/storage/owned.kova`.
-3. `ArenaMgr.unbounded()` call sites in `compiler/` must not exceed the
-   ratcheted baseline (24) until Phase 2 retires them.
-4. Raw `keel_rt_host_dir_close` / `keel_fs_os_destroy` calls:
+   outside `compiler/storage/owned.kova`.
+3. Zero `ArenaMgr.unbounded()` call sites in `compiler/` outside
+   `compiler/storage/region.kova` (ratcheted from 24 down to 0 in Phase 2).
+4. Zero public `pub fn destroy(...)` on `DomainVec`/`DomainMap`/`DomainSet`/
+   `DomainBytes` in `compiler/storage/{vec,map,bytes}.kova` and zero
+   `<domain_var>.destroy()` calls on `Domain*` locals in `compiler/`.
+5. Raw `keel_rt_host_dir_close` / `keel_fs_os_destroy` calls:
    - Zero allowed in `compiler/driver_*.kova`.
    - Outside the host platform layer (`compiler/host_*.kova`,
      `compiler/runtime_abi.kova`), total call sites must not exceed the
@@ -32,18 +35,38 @@ TRY_CLONE_OWNED_RE = re.compile(r"\btry_clone_owned\s*\(")
 ARENA_UNBOUNDED_RE = re.compile(r"\bArenaMgr\s*\.\s*unbounded\s*\(")
 RAW_HOST_CLOSE_RE = re.compile(r"\b(?:keel_rt_host_dir_close|keel_fs_os_destroy)\s*\(")
 EXTERN_DECL_RE = re.compile(r"^\s*(?:pub\s+)?extern\s+\"C\"\s+fn\s+")
+PUB_FN_DESTROY_RE = re.compile(r"\bpub\s+fn\s+destroy\s*\(")
+FN_START_RE = re.compile(r"^\s*(?:pub\s+)?fn\s+[a-zA-Z_]\w*")
+LET_DOMAIN_DECL_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::\s*([^=\n]+?))?\s*=\s*([^\n]+)"
+)
+DOMAIN_TYPE_PREFIX_RE = re.compile(r"^\s*(?:DomainVec|DomainMap|DomainSet|DomainBytes)\b")
+DESTROY_CALL_RE = re.compile(r"\b([a-zA-Z_]\w*)\s*\.\s*destroy\s*\(\s*\)")
 
 DOMAIN_VEC_OWNED_ALLOWLIST = frozenset(
     {
-        "compiler/storage/vec.kova",
         "compiler/storage/owned.kova",
+    }
+)
+
+ARENA_UNBOUNDED_ALLOWLIST = frozenset(
+    {
+        "compiler/storage/region.kova",
+    }
+)
+
+DOMAIN_STORAGE_ARENA_FILES = frozenset(
+    {
+        "compiler/storage/vec.kova",
+        "compiler/storage/map.kova",
+        "compiler/storage/bytes.kova",
     }
 )
 
 HOST_PLATFORM_ALLOWLIST_PREFIXES = ("compiler/host_",)
 HOST_PLATFORM_ALLOWLIST_EXACT = frozenset({"compiler/runtime_abi.kova"})
 
-ARENA_UNBOUNDED_BASELINE = 24
+ARENA_UNBOUNDED_BASELINE = 0
 RAW_HOST_CLOSE_NON_HOST_BASELINE = 20
 
 
@@ -186,6 +209,26 @@ def _iter_domain_vec_owned_offsets(cleaned: str) -> Iterable[int]:
         yield m.start()
 
 
+def _iter_domain_destroy_lines(cleaned_lines: list[str]) -> Iterable[int]:
+    """Yield 1-based line numbers of `<domain_var>.destroy()` calls on Domain* locals."""
+    domain_vars: set[str] = set()
+    for idx, line in enumerate(cleaned_lines, 1):
+        if FN_START_RE.match(line):
+            domain_vars = set()
+        m_let = LET_DOMAIN_DECL_RE.search(line)
+        if m_let:
+            var_name = m_let.group(1)
+            ty = (m_let.group(2) or "").strip()
+            rhs = m_let.group(3).strip()
+            if DOMAIN_TYPE_PREFIX_RE.match(ty) or DOMAIN_TYPE_PREFIX_RE.match(rhs):
+                domain_vars.add(var_name)
+            else:
+                domain_vars.discard(var_name)
+        for dm in DESTROY_CALL_RE.finditer(line):
+            if dm.group(1) in domain_vars:
+                yield idx
+
+
 def is_host_platform_file(rel_path: str) -> bool:
     if rel_path in HOST_PLATFORM_ALLOWLIST_EXACT:
         return True
@@ -206,6 +249,7 @@ def scan_compiler_tree(
         "domain_bytes_try_with_capacity": [],
         "domain_vec_owned_escape": [],
         "arena_unbounded": [],
+        "domain_destroy": [],
         "raw_host_close_driver": [],
         "raw_host_close_non_host": [],
     }
@@ -215,6 +259,7 @@ def scan_compiler_tree(
         raw_text = path.read_text(encoding="utf-8")
         raw_lines = raw_text.splitlines()
         cleaned_text = strip_comments_and_strings_text(raw_text)
+        cleaned_lines = cleaned_text.splitlines()
         line_starts = _line_starts(cleaned_text)
 
         def _add(rule: str, offset: int) -> None:
@@ -229,8 +274,17 @@ def scan_compiler_tree(
             for offset in _iter_domain_vec_owned_offsets(cleaned_text):
                 _add("domain_vec_owned_escape", offset)
 
-        for m in ARENA_UNBOUNDED_RE.finditer(cleaned_text):
-            _add("arena_unbounded", m.start())
+        if rel_path not in ARENA_UNBOUNDED_ALLOWLIST:
+            for m in ARENA_UNBOUNDED_RE.finditer(cleaned_text):
+                _add("arena_unbounded", m.start())
+
+        if rel_path in DOMAIN_STORAGE_ARENA_FILES:
+            for m in PUB_FN_DESTROY_RE.finditer(cleaned_text):
+                _add("domain_destroy", m.start())
+
+        for line_no in _iter_domain_destroy_lines(cleaned_lines):
+            snippet = raw_lines[line_no - 1].strip() if 1 <= line_no <= len(raw_lines) else ""
+            results["domain_destroy"].append(Finding("domain_destroy", rel_path, line_no, snippet))
 
         if not is_host_platform_file(rel_path):
             for m in RAW_HOST_CLOSE_RE.finditer(cleaned_text):
@@ -279,9 +333,18 @@ def check_hygiene(
     arena_count = len(findings["arena_unbounded"])
     if arena_count > arena_unbounded_ceiling:
         errors.append(
-            f"ArenaMgr.unbounded() ratchet exceeded ({arena_count} > {arena_unbounded_ceiling}):"
+            f"ArenaMgr.unbounded() outside compiler/storage/region.kova ratchet exceeded "
+            f"({arena_count} > {arena_unbounded_ceiling}):"
         )
         for item in findings["arena_unbounded"]:
+            errors.append(f"  {item.rel_path}:{item.line}: {item.snippet}")
+
+    if findings["domain_destroy"]:
+        errors.append(
+            f"Forbidden Domain*.destroy() definitions or call sites found "
+            f"({len(findings['domain_destroy'])} > 0):"
+        )
+        for item in findings["domain_destroy"]:
             errors.append(f"  {item.rel_path}:{item.line}: {item.snippet}")
 
     if findings["raw_host_close_driver"]:
@@ -316,7 +379,10 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
         "--arena-unbounded-ceiling",
         type=int,
         default=ARENA_UNBOUNDED_BASELINE,
-        help=f"Maximum allowed ArenaMgr.unbounded() call sites (default: {ARENA_UNBOUNDED_BASELINE})",
+        help=(
+            "Maximum allowed ArenaMgr.unbounded() call sites outside compiler/storage/region.kova "
+            f"(default: {ARENA_UNBOUNDED_BASELINE})"
+        ),
     )
     parser.add_argument(
         "--raw-host-close-ceiling",
@@ -343,6 +409,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         f"DomainBytes.try_with_capacity={len(findings['domain_bytes_try_with_capacity'])}/0, "
         f"DomainVec_owned_escape={len(findings['domain_vec_owned_escape'])}/0, "
         f"ArenaMgr.unbounded={len(findings['arena_unbounded'])}/{args.arena_unbounded_ceiling}, "
+        f"Domain_destroy={len(findings['domain_destroy'])}/0, "
         f"driver_raw_host_close={len(findings['raw_host_close_driver'])}/0, "
         f"non_host_raw_host_close={len(findings['raw_host_close_non_host'])}/{args.raw_host_close_ceiling}"
     )

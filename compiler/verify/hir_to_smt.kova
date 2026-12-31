@@ -164,8 +164,6 @@ pub struct VerifyVcGoal {
 
 impl VerifyVcGoal {
     pub fn destroy(self) -> void {
-        self.params.destroy()
-        self.used_axioms.destroy()
     }
 }
 
@@ -187,17 +185,11 @@ pub struct FnVerifyBundle {
 
 impl FnVerifyBundle {
     pub fn destroy(self) -> void {
-        self.inputs.destroy()
         let mut i: i64 = 0
         while i < self.goals.len() {
             self.goals.index_get(i).destroy()
             i += 1
         }
-        self.goals.destroy()
-        self.trusted_premises.destroy()
-        self.builtin_assumes.destroy()
-        self.used_axioms.destroy()
-        self.debug_guards.destroy()
     }
 }
 
@@ -304,8 +296,6 @@ impl SymState {
     }
 
     fn destroy(self) -> void {
-        self.keys.destroy()
-        self.vals.destroy()
     }
 
     fn set(self, key: String, val: SymVal) -> void {
@@ -439,10 +429,9 @@ fn clone_used_axioms(src: DomainVec[UsedAxiomRecord]) -> DomainVec[UsedAxiomReco
 fn destroy_pending_vcs(vcs: DomainVec[PendingVc]) -> void {
     let mut i: i64 = 0
     while i < vcs.len() {
-        vcs.index_get(i).used_axioms.destroy()
+        vcs.index_get(i).used_axioms.drop()
         i += 1
     }
-    vcs.destroy()
 }
 
 fn logical_function(hir: TypedHir, fid: u32) -> bool {
@@ -2928,7 +2917,6 @@ fn loop_rank(mut ctx: VerifyCtx, st: SymState, sid: u32, guard: String,
     if !post { return eval_rank(ctx, st, fid, sid, guard, "loop_termination_nonneg", before) }
     if before.len() == 0 { return ctx }
     let after = DomainVec[String].with_capacity(before.len())
-    defer after.destroy()
     ctx = eval_rank(ctx, st, fid, sid, guard, "loop_termination_nonneg_post", after)
     ctx.add_vc("loop_termination_decreases", "termination", "loop @decreases must strictly decrease",
         ctx.hir.stmts.index_get(hir_i64(sid)).span, smt_implies(guard, lexicographic_less(after, before)))
@@ -3064,9 +3052,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         return (sym_void(), ctx.fail_unsupported("deeply nested call to `" + cname + "` exceeds inline limit"))
     }
     let slots = DomainVec[FrameSlot].new()
-    defer slots.destroy()
     let arg_vals = DomainVec[SymVal].with_capacity(alen)
-    defer arg_vals.destroy()
     if alen != hir_i64(callee.param_len) { return (sym_void(), ctx.fail_unsupported("call arity mismatch")) }
     for ai in 0..alen {
         let arg_eid = ctx.hir.extra_u32.index_get(astart + ai)
@@ -3240,7 +3226,6 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         if !scheduled { ctx.obligations.push(callee_id) }
         if ctx.proof_mode == "exact" { ctx.proof_mode = "inductive" }
         let next_rank = DomainVec[String].with_capacity(2)
-        defer next_rank.destroy()
         ctx = eval_rank(ctx, callee_st, callee_id, HIR_NONE, callee_st.path_cond,
             "termination_nonneg_" + cname, next_rank)
         if ctx.unsupported != "" {
@@ -3283,7 +3268,6 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         let mut callee_entry_st = callee_st.clone_state()
         defer callee_entry_st.destroy()
         let callee_old_vals = DomainMap[i64, SymVal].with_capacity(4)
-        defer callee_old_vals.destroy()
         let saved_entry_state = ctx.entry_state
         let saved_old_vals = ctx.old_vals
         let saved_has_entry = ctx.has_entry_state
@@ -4322,7 +4306,6 @@ fn eval_loop_invariants_conj(mut ctx: VerifyCtx, mut st: SymState, inv_indices: 
             let (iv, nc) = eval_expr(ctx, mut lc_st, cl.expr_id)
             ctx = nc
             if ctx.unsupported != "" {
-                clauses.destroy()
                 ctx.in_contract_eval = saved_in
                 ctx.suppress_wd_vcs = saved_sup
                 return ("false", ctx)
@@ -4331,7 +4314,6 @@ fn eval_loop_invariants_conj(mut ctx: VerifyCtx, mut st: SymState, inv_indices: 
             lc_st.path_cond = smt_and(lc_st.path_cond, iv.expr)
             ki += 1
         }
-        clauses.destroy()
         i += 1
     }
     ctx.in_contract_eval = saved_in
@@ -4348,7 +4330,6 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
     }
     // Check if loop invariants are attached to this while statement.
     let inv_indices = DomainVec[i64].with_capacity(4)
-    defer inv_indices.destroy()
     let mut ci: i64 = 0
     while ci < ctx.contracts.len() {
         let c = ctx.contracts.index_get(ci)
@@ -4369,7 +4350,6 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
             "loop invariant must hold on loop entry", s.span, smt_implies(active, inv_base))
 
         let mut writes = ModifiedLocals { ids: DomainVec[u32].with_capacity(8), complete: true }
-        defer writes.ids.destroy()
         collect_modified_locals_expr(ctx.hir, s.data0, mut writes, 0)
         collect_modified_locals_block(ctx.hir, s.data1, mut writes, 0)
         if !writes.complete {
@@ -4413,7 +4393,6 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         step_st.path_cond = step_path
 
         let before = DomainVec[String].with_capacity(2)
-        defer before.destroy()
         ctx = loop_rank(ctx, rank_head, stmt_id, step_path, before, false)
         if ctx.unsupported != "" { step_st.destroy(); return (st, ctx) }
         let (_bv, mut body_end, n3) = eval_block(ctx, step_st, s.data1)
@@ -4479,7 +4458,6 @@ fn eval_while_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStm
         body_in.path_cond = guard
         body_in.continued = "false"
         let before = DomainVec[String].with_capacity(2)
-        defer before.destroy()
         ctx = loop_rank(ctx, rank_head, stmt_id, guard, before, false)
         if ctx.unsupported != "" { body_in.destroy(); return (cur_st, ctx) }
         let (_bv, mut body_out, n2) = eval_block(ctx, body_in, s.data1)
@@ -4560,7 +4538,6 @@ fn eval_for_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32, s: HirStmt)
         body_in.path_cond = guard
         body_in.continued = "false"
         let before = DomainVec[String].with_capacity(2)
-        defer before.destroy()
         ctx = loop_rank(ctx, body_in, stmt_id, guard, before, false)
         if ctx.unsupported != "" { body_in.destroy(); return (cur_st, ctx) }
         let (_bv, mut body_out, nb) = eval_block(ctx, body_in, s.data1)
@@ -5353,7 +5330,6 @@ pub fn hir_fn_fingerprint(hir: TypedHir, contracts: DomainVec[HirContract], fn_i
         }
         ci += 1
     }
-    visited_fns.destroy()
     return u64_to_hex16(h)
 }
 
@@ -5482,7 +5458,6 @@ fn type_has_any_invariant(hir: TypedHir, contracts: DomainVec[HirContract], raw_
     if row.kind == HIR_TY_STRUCT && row.def_id != HIR_NONE && hir_i64(row.def_id) < hir.types.len() {
         let invs = find_struct_invariants(contracts, row.def_id)
         let has = invs.len() > 0
-        invs.destroy()
         if has { return true }
         let td = hir.types.index_get(hir_i64(row.def_id))
         let mut fi: i64 = 0
@@ -5564,13 +5539,11 @@ fn assume_nested_struct_invariants(mut ctx: VerifyCtx, mut st: SymState, raw_tid
             ctx.suppress_wd_vcs = saved_sup
             if ctx.unsupported != "" {
                 let _ = ctx.active_inv_types.pop()
-                invs.destroy()
                 return ctx
             }
             ctx.script.add_assert(smt_implies(path_guard, iv.expr))
             ii += 1
         }
-        invs.destroy()
         if val.prefix != "" {
             let td = ctx.hir.types.index_get(hir_i64(row.def_id))
             let mut fi: i64 = 0
@@ -5683,8 +5656,6 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
                 if ctx.unsupported != "" {
                     let _ = ctx.active_inv_types.pop()
                     inv_st.destroy()
-                    clauses.destroy()
-                    invs.destroy()
                     return ctx
                 }
                 let cname = if clauses.len() > 1 {
@@ -5703,10 +5674,8 @@ fn emit_nested_struct_invariant_vcs(mut ctx: VerifyCtx, mut st: SymState, raw_ti
                 ki += 1
             }
             inv_st.destroy()
-            clauses.destroy()
             ii += 1
         }
-        invs.destroy()
         if val.prefix != "" {
             let td = ctx.hir.types.index_get(hir_i64(row.def_id))
             let mut fi: i64 = 0
@@ -5945,13 +5914,7 @@ fn pre_eval_ensures_olds(mut ctx: VerifyCtx, mut st: SymState, eid: u32, depth: 
 fn destroy_verify_ctx_resources(ctx: VerifyCtx) -> void {
     ctx.script.destroy()
     destroy_pending_vcs(ctx.vcs)
-    ctx.used_axioms.destroy()
-    ctx.entry_measure.destroy()
-    ctx.call_stack.destroy()
-    ctx.quant_binders.destroy()
     ctx.entry_state.destroy()
-    ctx.old_vals.destroy()
-    ctx.active_inv_types.destroy()
 }
 
 fn bundle_unsupported_from_ctx(ctx: VerifyCtx, st: SymState, fn_name: String, ret_type_name: String,
@@ -6006,7 +5969,6 @@ pub fn hir_build_fn_vcs_with_target(hir: TypedHir, contracts: DomainVec[HirContr
     // Each dependency gets fresh parameters, assumptions and an entry rank.
     // Keep its VCs in the same all-or-nothing target as the modular caller.
     let work = DomainVec[u32].with_capacity(4)
-    defer work.destroy()
     work.push(fn_id)
     let mut root = build_body_vcs(hir, contracts, fn_id, file_path, unroll_bound, rlimit, ptr_bits, work)
     let mut i: i64 = 1
@@ -6174,13 +6136,11 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
                 ctx = nc
                 ctx.in_contract_eval = false
                 if ctx.unsupported != "" {
-                    clauses.destroy()
                     return bundle_unsupported_from_ctx(ctx, st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
                 }
                 ctx.script.add_assert(rv.expr)
                 ki += 1
             }
-            clauses.destroy()
             let has_dbg = !verify_expr_mentions_ghost(hir, c.expr_id, 0)
             if c.kind == HIR_CONTRACT_TRUSTED_PREMISE {
                 ctx.trusted_premises.push(TrustedPremiseRecord {
@@ -6324,7 +6284,6 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
                 ctx.in_contract_eval = false
                 if ctx.unsupported != "" {
                     clause_st.destroy()
-                    clauses.destroy()
                     return bundle_unsupported_from_ctx(ctx, end_st, fn_name, ret_type_name, fn_fp, f.span, inputs, goals)
                 }
                 let gname = if clauses.len() > 1 {
@@ -6343,7 +6302,6 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
                 ki += 1
             }
             clause_st.destroy()
-            clauses.destroy()
             if !verify_expr_mentions_ghost(hir, c.expr_id, 0) {
                 ctx.debug_guards.push(DebugGuardRecord {
                     fn_name: fn_name,
