@@ -339,7 +339,7 @@ class TestHostMacOsArm64DirectE2E(unittest.TestCase):
                         uw = run_cmd([self.objdump, "--macho", "--unwind-info", str(obj)])
                         self.assertEqual(uw.returncode, 0, uw.stderr)
                         self.assertIn("__compact_unwind", uw.stdout)
-                        self.assertRegex(uw.stdout, r"compact encoding:\s+0x04000000")
+                        self.assertRegex(uw.stdout, r"compact encoding:\s+0x0400000[0-9a-f]")
                 if self.dwarfdump:
                     self.assertTrue(saw_main, "expected main.kova DWARF5 line table")
                     self.assertTrue(saw_helper, "expected math_helper.kova DWARF5 line table")

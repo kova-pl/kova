@@ -7,7 +7,7 @@ import rt.atomic.{
     atomic_load_u8, atomic_store_u8, atomic_load_u32, atomic_store_u32, atomic_cmpxchg_u32_raw,
     atomic_load_usize, atomic_store_usize, atomic_fetch_add_usize, atomic_fetch_sub_usize,
     atomic_cmpxchg_usize_raw, atomic_fetch_or_usize,
-    atomic_load_i64, atomic_store_i64, atomic_fetch_add_i64_ordered,
+    atomic_load_i64, atomic_store_i64,
 }
 
 // The separate metered object specializes this constant at build time.
@@ -164,14 +164,15 @@ type SlTimerHandle = *mut SlTimerOpaque
 type SlCoroHandle = *mut SlCoroOpaque
 type SlTlsHandle = *mut SlTlsOpaque
 
-const G_SPAWNED: usize = 0
-const G_COMPLETED: usize = 8
-const G_ACTIVE: usize = 16
-const G_SUSPENDS: usize = 24
-const G_FALLBACKS: usize = 32
+const SL_STAT_SPAWNED: usize = 0
+const SL_STAT_COMPLETED: usize = 1
+const SL_STAT_ACTIVE: usize = 2
+const SL_STAT_SUSPENDS: usize = 3
+const SL_STAT_FALLBACKS: usize = 4
 
 extern "C" fn kova_core_os_thread_id() -> u64
-extern "C" fn kova_sl_stat_storage() -> usize
+extern "C" fn kova_sl_stat_add(index: usize, delta: i64)
+extern "C" fn kova_sl_stat_sum(index: usize) -> i64
 @no_suspend
 extern "C" fn kova_sl_tls() -> SlTlsHandle
 extern "C" fn malloc(bytes: usize) -> usize
@@ -814,8 +815,10 @@ fn sl_complete_pool(sched: usize, task: usize) {
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
     }
     sl_finish_permit(task)
-    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, 1, .AcqRel)
-    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
+    unsafe {
+        kova_sl_stat_add(SL_STAT_COMPLETED, 1)
+        kova_sl_stat_add(SL_STAT_ACTIVE, -1)
+    }
     let _ = atomic_fetch_add_usize(sched + S_COMPLETED, 1)
     let linked = atomic_load_u8(task + T_WAIT_LINKED, .Acquire) != 0
     if linked {
@@ -863,8 +866,10 @@ fn sl_complete(sched: usize, task: usize) {
         keel_async_slab_destroy(sl_read[usize](task, T_SLAB))
     }
     sl_finish_permit(task)
-    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, 1, .AcqRel)
-    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
+    unsafe {
+        kova_sl_stat_add(SL_STAT_COMPLETED, 1)
+        kova_sl_stat_add(SL_STAT_ACTIVE, -1)
+    }
     sl_lock(sched)
     let tw_pending2 = unsafe { kova_sl_task_tw_take_locked(task) }
     sl_detach_parked_locked(sched, task)
@@ -1493,7 +1498,7 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
             sl_lock(sched)
         }
         sl_reclaim_locked(sched, task)
-        atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, -1, .AcqRel)
+        kova_sl_stat_add(SL_STAT_ACTIVE, -1)
         if METERED { sl_retire_locked(sched) }
         sl_unlock(sched)
         if !METERED {
@@ -1909,9 +1914,10 @@ fn sl_publish(sched: usize, task: usize) {
     let is_local = sl_read[bool](sched, S_LOCAL)
     unsafe { kova_sl_live_reg_insert(sched, task) }
     let _ = atomic_fetch_add_usize(sched + S_SPAWNED, 1)
-    let stats = unsafe { kova_sl_stat_storage() }
-    atomic_fetch_add_i64_ordered(stats + G_SPAWNED, 1, .AcqRel)
-    atomic_fetch_add_i64_ordered(stats + G_ACTIVE, 1, .AcqRel)
+    unsafe {
+        kova_sl_stat_add(SL_STAT_SPAWNED, 1)
+        kova_sl_stat_add(SL_STAT_ACTIVE, 1)
+    }
     sl_ready_push_ex(sched, task, true)
     if is_local { sl_signal(sched) }
 }
@@ -2156,9 +2162,9 @@ fn sl_read_stats(handle: usize, out: usize, global: bool) {
     let mut stats = SlStats { spawned: 0, completed: 0, active: 0, suspends: 0,
         frame_bytes_live: 0, frame_bytes_peak: 0, stackful_fallbacks: 0 }
     if global {
-        stats.spawned = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_SPAWNED, .Relaxed)
-        stats.completed = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_COMPLETED, .Relaxed)
-        stats.active = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_ACTIVE, .Relaxed)
+        stats.spawned = unsafe { kova_sl_stat_sum(SL_STAT_SPAWNED) }
+        stats.completed = unsafe { kova_sl_stat_sum(SL_STAT_COMPLETED) }
+        stats.active = unsafe { kova_sl_stat_sum(SL_STAT_ACTIVE) }
     } else if handle != 0 {
         let mut sched: usize = 0
         let slot = unsafe { kova_sl_sched_reg_acquire(handle, builtin.addr(builtin.stack_addr(sched))) }
@@ -2173,8 +2179,8 @@ fn sl_read_stats(handle: usize, out: usize, global: bool) {
         }
     }
     if global || handle != 0 {
-        stats.suspends = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_SUSPENDS, .Relaxed)
-        stats.stackful_fallbacks = atomic_load_i64((unsafe { kova_sl_stat_storage() }) + G_FALLBACKS, .Relaxed)
+        stats.suspends = unsafe { kova_sl_stat_sum(SL_STAT_SUSPENDS) }
+        stats.stackful_fallbacks = unsafe { kova_sl_stat_sum(SL_STAT_FALLBACKS) }
     }
     sl_write[SlStats](out, 0, stats)
     if global || handle != 0 { unsafe { keel_async_slab_read_stats(out) } }
@@ -2211,12 +2217,12 @@ fn sl_pressure_snapshot(handle: usize, out: usize) {
 
 @export("keel_sl_record_stackful_fallback")
 fn sl_record_fallback() {
-    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_FALLBACKS, 1, .Relaxed)
+    unsafe { kova_sl_stat_add(SL_STAT_FALLBACKS, 1) }
     unsafe { kova_sl_perf_fallback() }
 }
 
 fn sl_suspend() {
-    atomic_fetch_add_i64_ordered((unsafe { kova_sl_stat_storage() }) + G_SUSPENDS, 1, .AcqRel)
+    unsafe { kova_sl_stat_add(SL_STAT_SUSPENDS, 1) }
     unsafe { kova_sl_perf_suspend() }
 }
 

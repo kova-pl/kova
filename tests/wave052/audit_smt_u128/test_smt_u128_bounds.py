@@ -43,13 +43,13 @@ class AuditSmtU128SourceContractTests(unittest.TestCase):
         self.assertIn("canonical_pco_op(goal.goal_name)", op_fn)
         self.assertIn("op_token_matches(goal.goal_name,", op_fn)
         self.assertIn('hir_fmt_u32(lhs) + "/" + hir_fmt_u32(rhs)', op_fn)
-        self.assertIn('hir_fmt_u32(base_tid) + "/" + hir_fmt_u32(tid)', op_fn)
+        self.assertIn('hir.pool.canonical_type_key(base_tid) + "/" + hir.pool.canonical_type_key(tid)', op_fn)
         self.assertIn('"body:" + hir_fmt_u32(f.body_id) + "/" + ctx_digest', op_fn)
         self.assertIn("pub fn pco_operation_site(", op_fn)
         self.assertIn("pco_function_key(", proof_session)
         self.assertIn("fn canonical_evidence_site(", proof_session)
         self.assertGreaterEqual(proof_session.count("canonical_evidence_site("), 3)
-        self.assertNotIn("hir.pool.canonical_type_key(base_tid)", op_fn)
+        self.assertNotIn('hir_fmt_u32(base_tid) + "/" + hir_fmt_u32(tid)', op_fn)
         self.assertNotIn('f"hir:{ordinal}"', op_fn)
 
         # Indexed store VC must use lhs_e.span so operation_site resolves HIR_EXPR_INDEX.
