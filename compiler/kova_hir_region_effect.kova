@@ -382,6 +382,114 @@ pub fn walk_hir_effects(hir: TypedHir, owner: u32, w: EffectWalk, start: HirVisi
     if !w.direct_only { finalize_effect_digest(hir, owner, mut out) }
 }
 
+// Use the same typed, arena-independent encoding for bodies and place bounds.
+pub fn encode_hir_trace(hir: TypedHir, w: EffectWalk, base: i64, mut buf: Buf) -> bool {
+    let mut valid = true
+    for j in 0..w.trace.len() {
+        let visit = w.trace.index_get(j)
+        let id = hir_i64(visit.id)
+        if visit.kind == VISIT_PATTERN {
+            let p = hir.pats.index_get(id)
+            buf.append(f"P{p.kind}/{p.flags}/" + key_field(hir.pool.canonical_type_key(p.type_id)))
+            if p.kind == HIR_PAT_LIT {
+                buf.append(f"{p.data0}/" + key_field(hir.pool.sym_text(p.data1)))
+            } else if p.kind == HIR_PAT_VARIANT {
+                buf.append(key_field(hir.pool.sym_text(p.data0)))
+            } else if p.kind == HIR_PAT_BIND {
+                let ordinal = hir_i64(p.local_id) - base
+                buf.append(f"{ordinal}/{p.data0}/{p.data1}/")
+                if let Some(local) = hir.locals.get(hir_i64(p.local_id)) {
+                    buf.append(key_field(hir.pool.sym_text(local.name_sym)))
+                } else { valid = false }
+            } else if p.kind == HIR_PAT_TUPLE || p.kind == HIR_PAT_SLICE || p.kind == HIR_PAT_OR {
+                buf.append(key_field(hir_fmt_u32(p.data1)))
+            }
+        } else if visit.kind == VISIT_FIELD {
+            buf.append("F" + key_field(hir.pool.sym_text(visit.id)))
+        } else if visit.kind >= VISIT_ARM {
+            buf.append(f"A{visit.kind}/{visit.id}/")
+        } else if visit.kind == 1 {
+            let b = hir.blocks.index_get(id)
+            buf.append(f"B{b.stmt_len}/{b.scope_depth}/")
+        } else if visit.kind == 2 {
+            let s = hir.stmts.index_get(id)
+            buf.append(f"S{s.kind}/{s.flags}/" + key_field(hir.pool.canonical_type_key(s.type_id)))
+            if s.kind == HIR_STMT_ASSIGN { buf.append(key_field(hir_fmt_u32(s.data0))) }
+        } else {
+            let e = hir.exprs.index_get(id)
+            buf.append(f"E{e.kind}/{e.flags}/" + key_field(hir.pool.canonical_type_key(e.type_id)))
+            if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_INDIRECT_CALL {
+                buf.append(key_field(hir_fmt_u32(e.data2)))
+            }
+            if e.kind == HIR_EXPR_LOCAL {
+                buf.append(key_field(hir_fmt_i64(hir_i64(e.data0) - base)))
+            } else if e.kind == HIR_EXPR_FIELD {
+                buf.append(key_field(hir.pool.sym_text(e.data1)) + key_field(hir_fmt_u32(e.data2)))
+            } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_FN_REF {
+                if (e.flags & HIR_EFLAG_BUILTIN) != 0 { buf.append(key_field(hir.pool.sym_text(e.data3))) }
+                else if let Some(callee) = hir.funcs.get(hir_i64(e.data0)) { buf.append(key_field(hir.pool.sym_text(callee.link_sym))) }
+            } else if e.kind == HIR_EXPR_ENUM_CTOR || e.kind == HIR_EXPR_STR || e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_CHAR {
+                buf.append(key_field(hir.pool.sym_text(e.data0)))
+            } else if e.kind == HIR_EXPR_GLOBAL {
+                if let Some(g) = hir.globals.get(hir_i64(e.data0)) {
+                    buf.append(key_field(hir.pool.sym_text(g.name_sym)) + key_field(hir_fmt_i64(g.const_int)))
+                    buf.append(key_field(hir.pool.sym_text(g.const_str_sym)))
+                    if !g.is_const || g.init_expr != HIR_NONE { valid = false }
+                } else { valid = false }
+            } else if e.kind <= HIR_EXPR_BOOL {
+                buf.append(f"{e.data0}/{e.data1}/{e.data2}/{e.data3}/")
+            } else if e.kind == HIR_EXPR_BINARY || e.kind == HIR_EXPR_UNARY {
+                buf.append(key_field(hir_fmt_u32(e.data0)))
+            } else if e.kind == HIR_EXPR_INDEX {
+                buf.append(f"{e.data3}/{e.data1 == HIR_NONE}/{e.data2 == HIR_NONE}/")
+            }
+        }
+    }
+    return valid
+}
+
+fn local_base(hir: TypedHir, owner: u32) -> i64 {
+    let f = hir.funcs.get(hir_i64(owner)) ?? { return 0 }
+    let body = hir.bodies.get(hir_i64(f.body_id)) ?? { return 0 }
+    return hir_i64(body.local_start)
+}
+
+fn bound_key(hir: TypedHir, owner: u32, id: u32) -> String {
+    if id == HIR_NONE { return "" }
+    let mut w = effect_walk()
+    w.direct_only = true
+    let mut scratch = empty_write_set()
+    walk_hir_effects(hir, owner, w, HirVisit { kind: EXPR, id: id }, DomainVec[WriteSetSummary].new(), mut scratch)
+    let mut buf = Buf.new()
+    defer buf.drop()
+    let _ = encode_hir_trace(hir, w, local_base(hir, owner), mut buf)
+    return blake3_hex(buf.finish())
+}
+
+fn access_key(access: RegionAccess) -> String {
+    match access {
+        RegionAccess.Read => return "read",
+        RegionAccess.Write => return "write",
+        RegionAccess.ReadWrite => return "read-write",
+        RegionAccess.Rebind => return "rebind",
+        RegionAccess.Invalidate => return "invalidate",
+        RegionAccess.Escape => return "escape",
+        RegionAccess.Unknown => return "unknown",
+    }
+}
+
+fn root_key(hir: TypedHir, owner: u32, e: RegionEffect) -> String {
+    if e.root_kind == RegionRootKind.Global {
+        let g = hir.globals.get(hir_i64(e.root_id)) ?? { return "missing global" }
+        return "global" + key_field(hir.module.pkg_name) + key_field(hir.pool.sym_text(g.name_sym))
+    }
+    if e.root_kind == RegionRootKind.Parameter { return "param" + hir_fmt_i64(e.parameter_ordinal) }
+    let local = hir.locals.get(hir_i64(e.root_id)) ?? { return "missing local" }
+    let name = key_field(hir.pool.sym_text(local.name_sym))
+    return "local" + name + key_field(hir.pool.canonical_type_key(local.type_id)) +
+        key_field(hir_fmt_i64(hir_i64(e.root_id) - local_base(hir, owner)))
+}
+
 pub fn finalize_effect_digest(hir: TypedHir, owner: u32, mut out: WriteSetSummary) {
     let mut buf = Buf.new()
     defer buf.drop()
@@ -393,11 +501,15 @@ pub fn finalize_effect_digest(hir: TypedHir, owner: u32, mut out: WriteSetSummar
     for i in 0..out.effects.len() {
         let effect = out.effects.index_get(i)
         buf.append(key_field(effect.permission) + key_field(hir_fmt_i64(effect.parameter_ordinal)))
-        buf.append(key_field(hir_fmt_u32(effect.root_id)))
-        buf.append(if effect.access == RegionAccess.Invalidate { "1" } else { "0" })
+        buf.append(key_field(root_key(hir, owner, effect)) + key_field(access_key(effect.access)))
+        buf.append(f"{effect.generation}/{effect.complete}/{effect.projection_len}/")
         for j in 0..hir_i64(effect.projection_len) {
             let p = out.projections.index_get(hir_i64(effect.projection_start) + j)
             buf.append(key_field(hir_fmt_u32(builtin.to[u32](p.kind))) + key_field(hir_fmt_u32(p.field_ordinal)))
+            buf.append(key_field(hir.pool.sym_text(p.field_sym)))
+            buf.append(key_field(bound_key(hir, owner, p.index_expr)))
+            buf.append(key_field(bound_key(hir, owner, p.lo_expr)))
+            buf.append(key_field(bound_key(hir, owner, p.hi_expr)))
             buf.append(if p.inclusive { "1" } else { "0" })
         }
     }
