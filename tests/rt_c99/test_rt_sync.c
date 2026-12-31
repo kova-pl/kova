@@ -3345,6 +3345,84 @@ static void test_stackless_completion_wait_task_cancel(void) {
     }
 }
 
+typedef struct {
+    keel_task_ctx_t* ctx;
+    TestSemaphore go;
+    TEST_ATOMIC(int) canceller_done;
+    bool visible_immediately;
+} SlCancelVisArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlCancelVisArg* arg;
+} SlCancelVisFrame;
+
+static void sl_cancel_vis_racer(void* raw) {
+    SlCancelVisArg* arg = (SlCancelVisArg*)raw;
+    CHECK(0, test_semaphore_wait(&arg->go, (uint64_t)after(5 * second)));
+    keel_task_ctx_notify_canceled(arg->ctx);
+    test_store(&arg->canceller_done, 1);
+}
+
+static int32_t sl_cancel_vis_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    SlCancelVisFrame* f = (SlCancelVisFrame*)h;
+    SlCancelVisArg* arg = f->arg;
+    if (h->state == 0) {
+        h->state = 1;
+        /* Materialize cold/cancel box before racing remote notify vs cancel_current(). */
+        keel_cancel_state_t* tok = keel_task_io_cancel();
+        CHECK(0, tok != NULL && !keel_cancel_is_canceled(tok));
+        arg->ctx = ctx;
+        test_semaphore_post(&arg->go);
+        keel_task_cancel_current();
+        /* MUST be visible in the cancel registry immediately upon synchronous return. */
+        arg->visible_immediately = keel_cancel_is_canceled(keel_task_io_cancel());
+    }
+    if (!test_load(&arg->canceller_done)) {
+        return keel_sl_park_commit(ctx, KEEL_SL_PARK_TIMER,
+                                   keel_monotonic_now_ns() + 1000000ULL, NULL, NULL);
+    }
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_cancel_vis_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_cancel_vis_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlCancelVisFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlCancelVisArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_cancel_vis_resume, sl_cancel_vis_destroy,
+                         "sl_cancel_vis", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_stackless_cancel_current_visible_under_race(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+    CHECK(0, sched != NULL);
+    for (int i = 0; i < 64; ++i) {
+        SlCancelVisArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.go);
+        test_init(&arg.canceller_done, 0);
+        keel_os_thread_t racer = start_thread(sl_cancel_vis_racer, &arg);
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_cancel_vis_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        keel_os_thread_join(racer);
+        CHECK(0, arg.visible_immediately);
+        test_semaphore_destroy(&arg.go);
+    }
+    keel_sl_sched_destroy(sched);
+}
+
 int main(void) {
     const char* selected = getenv("KOVA_SYNC_TEST");
     if (selected && strcmp(selected, "select_budget") == 0) {
@@ -3361,6 +3439,7 @@ int main(void) {
         test_stackless_cancel_subscription_outlives_task();
         test_stackless_blocking_select_task_cancel();
         test_stackless_completion_wait_task_cancel();
+        test_stackless_cancel_current_visible_under_race();
         return 0;
     }
     test_mutex_owners();
@@ -3395,5 +3474,6 @@ int main(void) {
     test_stackless_cancel_subscription_outlives_task();
     test_stackless_blocking_select_task_cancel();
     test_stackless_completion_wait_task_cancel();
+    test_stackless_cancel_current_visible_under_race();
     return 0;
 }

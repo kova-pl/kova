@@ -301,9 +301,12 @@ static void sl_cancel_box_release(keel_sl_task_cancel_box_t* box) {
 
 static void sl_notify_cancel_box(keel_sl_task_cancel_box_t* box) {
     if (!box) return;
-    if (atomic_exchange_explicit(&box->notified, 1u, memory_order_acq_rel) == 0u) {
-        keel_cancel_notify_task(NULL, &box->state);
-    }
+    /* Fast path only: box is retained by the caller across keel_cancel_notify_task,
+     * which deduplicates under registry.gate. Store notified=1 AFTER propagation
+     * completes so any caller observing notified==1 sees the registry bit set. */
+    if (atomic_load_explicit(&box->notified, memory_order_acquire) != 0u) return;
+    keel_cancel_notify_task(NULL, &box->state);
+    atomic_store_explicit(&box->notified, 1u, memory_order_release);
 }
 
 keel_cancel_state_t* keel_task_ctx_task_cancel_retain(keel_task_ctx_t* ctx) {
