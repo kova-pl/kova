@@ -962,9 +962,10 @@ fn lil_publish_misses(missed: DomainVec[LilShardWork], jobs: i64, cache_root: St
 fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
                            vtable_count: i64, shards: DomainVec[CbpirBackendShard], jobs: i64,
                            options: LilBackendOptions, kind: u32, target: LilTarget,
-                           legacy_spawn: bool, scratch: String, cache: LilCacheConfig,
+                           legacy_spawn: bool, cache: LilCacheConfig,
                            ops: Option[LilCacheServices], dwarf: bool,
-                           objects: DomainVec[String], keys: DomainVec[String]) -> Result[String, String] {
+                           objects: DomainVec[String], keys: DomainVec[String],
+                           scratch_out: DomainVec[String], cleanup_paths: DomainVec[String]) -> Result[String, String] {
     let all_work = DomainVec[LilShardWork].new()
     defer all_work.drop()
     defer {
@@ -982,9 +983,15 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
     } else { false }
     let vt_per_entry = if options.opt_level == 0 { 4 } else { 1 }
     let vtable_weight = vtable_count * vt_per_entry
+    let mut scratch = ""
+    if ops.is_none() {
+        scratch = lil_object_scratch("keel-cgu-", options)
+        if scratch == "" { return Err("cannot create CGU scratch directory") }
+        scratch_out.push(scratch)
+    }
     for i in 0..shards.len() {
         let shard = shards.index_get(i)
-        let object = host_path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+        let object = if scratch != "" { host_path_join(scratch, "module-" + i64_text(shard.index) + ".o") } else { "" }
         let weight = shard.weight + (if shard.defines_vtables { vtable_weight } else { 0 })
         let work = LilShardWork { shard: shard, options: options, object: object, work_index: i, weight: weight }
         if prechecked && prechecked_paths.index_get(i) != "" {
@@ -1000,6 +1007,23 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
     defer missed.drop()
     for work in all_work {
         if work.cached == "" { missed.push(work) }
+    }
+    if missed.len() > 0 {
+        if scratch == "" {
+            scratch = lil_object_scratch("keel-cgu-", options)
+            if scratch == "" { return Err("cannot create CGU scratch directory") }
+            scratch_out.push(scratch)
+        }
+        for mi in 0..missed.len() {
+            let mut mw = missed.index_get(mi)
+            if mw.object == "" {
+                mw.object = host_path_join(scratch, "module-" + i64_text(mw.shard.index) + ".o")
+                if dwarf && ops.is_some() { mw.options.split_dwarf_output = mw.object + ".dwo" }
+                let _ = missed.set(mi, mw)
+                let _ = all_work.set(mw.work_index, mw)
+            }
+            cleanup_paths.push(mw.object)
+        }
     }
     if missed.len() > 1 {
         missed.sort_by(|a: LilShardWork, b: LilShardWork| {
@@ -1065,20 +1089,21 @@ pub fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: 
     lil_check_link_abi(blob_addr, blob_len, lil_lower_options(options, cgu.target, false), kind == 2, true) catch message {
         return lil_backend_status(3, message)
     }
-    let scratch = lil_object_scratch("keel-cgu-", options)
-    if scratch == "" { return lil_backend_status(3, "cannot create CGU scratch directory") }
     let objects = DomainVec[String].new()
     let keys = DomainVec[String].new()
+    let scratch_out = DomainVec[String].new()
+    let cleanup_paths = DomainVec[String].new()
     defer objects.drop()
     defer keys.drop()
+    defer scratch_out.drop()
+    defer cleanup_paths.drop()
     let mut retain = false
     defer {
-        if !retain {
-            for shard in shards {
-                let object = host_path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+        if !retain && scratch_out.len() > 0 {
+            for object in cleanup_paths {
                 unsafe { keel_remove_file(object); keel_remove_file(object + ".dwo") }
             }
-            unsafe { keel_remove_dir(scratch) }
+            unsafe { keel_remove_dir(scratch_out.index_get(0)) }
         }
     }
     backend.timings.index_set(4, shards.len())
@@ -1086,7 +1111,7 @@ pub fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: 
     let sess = compile_session_config_resolve(options.session)
     let jobs = lil_shard_jobs(sess)
     let first_miss = lil_link_shards_dynamic(backend, blob_addr, blob_len, vtable_count, shards, jobs,
-        options, kind, cgu.target, legacy_spawn, scratch, cache, ops, dwarf, objects, keys) catch message {
+        options, kind, cgu.target, legacy_spawn, cache, ops, dwarf, objects, keys, scratch_out, cleanup_paths) catch message {
         return lil_backend_status(3, "CBPIR CGU codegen error: " + message)
     }
     if ops.is_some() && build_cas_trace_enabled() {

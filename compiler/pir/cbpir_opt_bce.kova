@@ -657,10 +657,8 @@ fn ob_term_is_nonneg(env: ObEnv, pool: CbpirInternPool, term: ObTerm, tid: u32) 
     return false
 }
 
-fn ob_is_trap_name(name: String) -> bool {
-    return starts_with(name, "keel_trap") || starts_with(name, "keel_panic") ||
-           starts_with(name, "kova_trap") || name == "keel_abort" ||
-           starts_with(name, "std.todo") || starts_with(name, "std.unreachable")
+fn ob_is_canonical_trap_name(name: String) -> bool {
+    return name == "keel_trap" || name == "keel_trap_with_kind" || name == "keel_rt_fatal_trap"
 }
 
 fn ob_is_assume_name(name: String) -> bool {
@@ -885,16 +883,20 @@ fn ob_inst_always_exits(pool: CbpirInternPool, pod: CbpirPod,
             return ob_inst_always_exits(pool, pod, index, pool.insts.index_get(inner_gi), depth + 1)
         }
     }
-    if ins.opcode == CBPIR_OP_CALL && (ins.flags & CBPIR_IF_AUX_A) != 0 &&
-       ob_is_trap_name(pool.sym_str(ins.op2)) { return true }
+    if (ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED) &&
+       (ins.flags & CBPIR_IF_AUX_A) != 0 {
+        // AUX_A calls store a symbol ID in op2, not a pool.funcs index;
+        // never alias pool.funcs[op2] or assume noreturn from a bare symbol.
+        return false
+    }
     if (ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED) &&
        ins.op2 != CBPIR_NONE && ob_i64(ins.op2) < pool.funcs.len() {
         let fd = pool.funcs.index_get(ob_i64(ins.op2))
         if fd.pod_index == CBPIR_NONE &&
-           (fd.flags & (CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME | CBPIR_FN_EXTERN)) != 0 &&
-           (ob_is_trap_name(pool.sym_str(fd.name_sym)) ||
-            ob_is_trap_name(pool.sym_str(fd.link_sym))) {
-            return true
+           (fd.flags & (CBPIR_FN_RUNTIME | CBPIR_FN_EXTERN)) != 0 {
+            let link = pool.sym_str(fd.link_sym)
+            let target = if link != "" { link } else { pool.sym_str(fd.name_sym) }
+            if ob_is_canonical_trap_name(target) { return true }
         }
     }
     return false

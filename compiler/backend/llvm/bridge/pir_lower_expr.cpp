@@ -784,7 +784,9 @@ llvm::Value* PirLowerer::emit_simd_op(FnCtx& fctx, unsigned op, llvm::Type* resu
     if (fp && op >= CBPIR_SIMD_AND && op <= CBPIR_SIMD_ROTL) return nullptr;
     if (y->getType() != arr && !(shift && y->getType()->isIntegerTy())) return nullptr;
     auto* rhs = y->getType() == arr ? arr_to_vec(fctx, y) : y;
-    if (!fctx.is_raw_ssa && (op == CBPIR_SIMD_SHL || op == CBPIR_SIMD_LSHR)) {
+    const bool check_arith = !fctx.is_raw_ssa ||
+        (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
+    if (check_arith && (op == CBPIR_SIMD_SHL || op == CBPIR_SIMD_LSHR)) {
         auto* limit = ConstantInt::get(rhs->getType(), elem->getIntegerBitWidth());
         auto* oob = b.CreateICmpUGE(rhs, limit);
         if (oob->getType()->isVectorTy()) oob = b.CreateOrReduce(oob);
@@ -921,11 +923,14 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
             err = "cbpir: integer add/sub/mul on pointer operand in " + fname + " @" + bbname;
             return false;
         }
-        // Raw SSA with explicit nuw/nsw or checked arithmetic with overflow trap
+        // Raw SSA (non-coroutine) or explicit nuw/nsw/NO_OVERFLOW skips overflow traps.
+        // Split coroutine functions ($sl_*) remain raw SSA because of PARAM/SWITCH/BLOCK,
+        // so checked arithmetic must stay active unless an op carries explicit exemption flags.
+        const bool is_sl = fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u;
         const bool no_ov = (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0u;
         const bool has_nuw = ((ins.flags & CBPIR_IF_NUW) != 0u) || (no_ov && is_uns);
         const bool has_nsw = ((ins.flags & CBPIR_IF_NSW) != 0u) || (no_ov && !is_uns);
-        if (fctx.is_raw_ssa || has_nuw || has_nsw) {
+        if ((fctx.is_raw_ssa && !is_sl) || has_nuw || has_nsw) {
             llvm::Value* v = (op == CBPIR_OP_ADD) ? builder_.CreateAdd(lhs.v, rhs.v, "", has_nuw, has_nsw)
                            : (op == CBPIR_OP_SUB) ? builder_.CreateSub(lhs.v, rhs.v, "", has_nuw, has_nsw)
                                                   : builder_.CreateMul(lhs.v, rhs.v, "", has_nuw, has_nsw);
@@ -952,7 +957,9 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
             return true;
         }
         auto* ity = lhs.v->getType();
-        if (!fctx.is_raw_ssa) {
+        const bool check_arith = !fctx.is_raw_ssa ||
+            (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
+        if (check_arith) {
             auto* is_zero = builder_.CreateICmpEQ(rhs.v, llvm::ConstantInt::get(ity, 0));
             emit_trap_if(fctx, is_zero, 4, (op == CBPIR_OP_DIV) ? "division by zero" : "modulo by zero");
             if (!is_uns) {
@@ -981,7 +988,9 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
     if (op == CBPIR_OP_BIT_XOR) { out = {builder_.CreateXor(lhs.v, rhs.v), res_tid, 0}; return true; }
     if (op == CBPIR_OP_SHL || op == CBPIR_OP_SHR) {
         auto* ity = lhs.v->getType();
-        if (!fctx.is_raw_ssa) {
+        const bool check_arith = !fctx.is_raw_ssa ||
+            (fctx.fn_id < view_.func_count && (view_.funcs[fctx.fn_id].flags & CBPIR_FN_SL_ENTRY) != 0u);
+        if (check_arith) {
             auto* oob = builder_.CreateICmpUGE(rhs.v, llvm::ConstantInt::get(ity, ity->getIntegerBitWidth()));
             emit_trap_if(fctx, oob, 0, "shift count out of bounds");
         }

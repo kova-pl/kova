@@ -440,7 +440,7 @@ OwnedCguAnalysis build_cgu_analysis(const CbpirView& v) {
                     out.flags[mfn] |= KOVA_CGU_AN_FLAG_ADDRESS_TAKEN | KOVA_CGU_AN_FLAG_VTABLE_TARGET;
     }
     static constexpr std::string_view kSlSuf[] = {
-        "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy", "$sl_resume", "$sl_vinit", "$sl_init"};
+        "$sl_init_in_place", "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy", "$sl_resume", "$sl_vinit", "$sl_init"};
     std::vector<std::vector<uint32_t>> sl_kids(fc);
     for (uint32_t i = 0; i < fc; ++i) {
         if ((v.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
@@ -636,7 +636,19 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec(i));
         const bool compact_res = local_abi && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
-        const bool large_result = !(f.flags & CBPIR_FN_PACKAGE_ABI) && !is_addr_taken(i) && !uses_c_abi(f) && !compact_res && f.export_sym == CBPIR_NONE &&
+        // Separate external PACKAGE_ABI from private internal >64B DPS sret optimization.
+        // hir_to_cbpir sets WEAK_ODR on ordinary private package-local functions; exclude
+        // only coalesced mono specs, pub/exported/imported/runtime/alwaysinline/pinned/
+        // multiversion/sl/addr-taken functions so private >64B returns emit direct
+        // __dps.out lowering cleanly across every shard and match Direct Native sret ABI.
+        const bool is_private_internal = f.pod_index != CBPIR_NONE && !is_addr_taken(i) &&
+            !is_sl_entry && !uses_c_abi(f) && f.export_sym == CBPIR_NONE &&
+            !((f.flags & CBPIR_FN_WEAK_ODR) && is_mono_spec(i)) &&
+            (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_IMPORTED | CBPIR_FN_RUNTIME |
+                        CBPIR_FN_ALWAYSINLINE | CBPIR_FN_PINNED |
+                        CBPIR_FN_MULTIVERSION)) == 0u;
+        const bool large_result = (!(f.flags & CBPIR_FN_PACKAGE_ABI) || is_private_internal) &&
+            !is_addr_taken(i) && !uses_c_abi(f) && !compact_res && f.export_sym == CBPIR_NONE &&
             logical_name != "main" && logical_name != "keel_vthread_entry" &&
             is_large_agg_type(types_.get_type(f.ret_type, err));
         const bool dps_sret = large_result || (local_abi && !compact_res && types_.is_dps_sret_eligible(i, err));
