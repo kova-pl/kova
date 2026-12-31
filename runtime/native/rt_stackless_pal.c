@@ -23,6 +23,7 @@ __attribute__((weak)) void rt053_test_hook(rt053_hook_t point, void* task, uint6
 #include "rt_mem_internal.h"
 #include "rt_sched_internal.h"
 #include "rt_sched_sysmon.h"
+#include "rt_completion.h"
 #include "rt_sched_park.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_stackless_internal.h"
@@ -1717,6 +1718,23 @@ static kova_park_stripe_t* sl_stripe(sl_task_platform_t* p) {
     return slot ? &slot->pressure->stripes[slot->meta.slot_index & 63u] : NULL;
 }
 
+extern void kova_sl_io_cancel(void*);
+
+bool kova_sl_io_bind(void* task, kova_io_completion_t* record) {
+    if (!task || kova_running_spare) return false;
+    keel_sl_sched_layout_t* s = (void*)(uintptr_t)((keel_sl_task_layout_t*)task)->sched;
+    if (!s || s->local || !s->pool) return false;
+    kova_task_slot_t* slot = ((sl_task_view_t*)task)->platform->sched_slot;
+    record->wait_generation = kova_tc_gen(kova_sl_tc_load(task));
+    if (!slot || !kova_sl_delivery_retain(task, record->wait_generation)) return false;
+    record->scheduler = (uintptr_t)s;
+    record->slot_generation = slot->hot.slot_generation;
+    record->task_slot = slot->meta.slot_index;
+    record->home_worker = slot->hot.home_worker;
+    atomic_store_explicit(&record->task, (uintptr_t)task, memory_order_release);
+    return true;
+}
+
 void kova_sl_registration(void* task, bool enter) {
     kova_park_stripe_t* stripe = sl_stripe(((sl_task_view_t*)task)->platform);
     if (!stripe) return;
@@ -2375,6 +2393,10 @@ void kova_sl_bind_ctx(sl_task_view_t* view) {
      * keel_sl_park_commit(..., KEEL_SL_PARK_TIMER, ...) callers). */
     kova_sl_task_tw_resume_atomic(ctx);
     sl_channel_consume(ctx);
+    if (keel_task_ctx_has_park_cancel(ctx) && ctx->park_cancel_fn == kova_sl_io_cancel) {
+        keel_sl_park_clear(ctx);
+        kova_sl_task_set_wait_mode(view, KOVA_WAIT_MODE_LEGACY, 0);
+    }
     platform->bound_carrier = keel_task_current_exec();
     ctx->saved_ctx = keel_sl_swap_ctx(ctx);
     platform->saved_envelope = keel_task_envelope_swap(&ctx->envelope);
@@ -4430,7 +4452,8 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
     if (!park_kind && mode == KOVA_WAIT_MODE_ATOMIC && ctx->park_cancel_fn == sl_channel_cancel)
         park_kind = KEEL_SL_PARK_WAIT_OP;
     if (mode == KOVA_WAIT_MODE_ATOMIC && armed_gen != 0ULL && deadline == 0ULL &&
-        (park_kind == KEEL_SL_PARK_WAIT_OP || park_kind == KEEL_SL_PARK_YIELD)) {
+        (park_kind == KEEL_SL_PARK_WAIT_OP || park_kind == KEEL_SL_PARK_YIELD ||
+         park_kind == KEEL_SL_PARK_REACTOR || park_kind == KEEL_SL_PARK_OFFLOAD)) {
         /* Clear owner-only park metadata BEFORE relinquishing execution ownership. */
         ctx->park_kind = KEEL_SL_PARK_NONE;
         ctx->park_deadline_ns = 0ULL;

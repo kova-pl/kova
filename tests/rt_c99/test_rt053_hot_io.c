@@ -1,4 +1,5 @@
 #include "rt_stackless_internal.h"
+#include "kova/runtime/rt_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,104 @@
 
 enum { TURN = 65536, TOTAL = 3 * TURN + 19 };
 static unsigned char source[TOTAL], copy[TOTAL];
+
+extern int32_t kova_sl_wait_wake_cancel(void* task);
+
+typedef struct {
+    int fd;
+    keel_reactor_t* reactor;
+    int32_t result;
+    _Atomic(void*) task;
+} Reader;
+
+static keel_coro_frame_hdr_t* read_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    Reader* r = arg;
+    keel_coro_frame_hdr_t* frame = keel_sl_reactor_wait_fd_init(
+        ctx, r->reactor, r->fd, KEEL_REACTOR_READ, NULL, 0, &r->result);
+    CHECK(frame);
+    atomic_store(&r->task, ctx->sched_task_view);
+    return frame;
+}
+
+static void readiness(int action) {
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    Reader r = {.reactor = keel_reactor_create(), .fd = pair[0], .result = -1};
+    void* sched = keel_sl_sched_create(2, 8);
+    CHECK(sched && !keel_sl_sched_spawn_frame(sched, read_init, &r, NULL));
+    uint64_t until = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    void* task;
+    while (!(task = atomic_load(&r.task)) || kova_tc_phase(kova_sl_tc_load(task)) != KOVA_TC_PARKED) {
+        CHECK(keel_monotonic_now_ns() < until);
+        keel_wait_spin_yield();
+    }
+    CHECK(kova_sl_task_get_wait_mode(task) == KOVA_WAIT_MODE_ATOMIC);
+    if (action == 0) CHECK(write(pair[1], "x", 1) == 1);
+    if (action == 1) CHECK(kova_sl_wait_wake_cancel(task));
+    if (action != 2) {
+        CHECK(keel_sl_sched_wait_idle(sched, until) == 1);
+    }
+    keel_sl_sched_destroy(sched);
+    if (action != 2) CHECK(r.result == (action ? KEEL_IO_CANCELED : KEEL_IO_OK));
+    keel_reactor_destroy(r.reactor);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+typedef struct {
+    keel_offload_pool_t* pool;
+    _Atomic(void*) task;
+    _Atomic bool started, release, returned;
+    int32_t status;
+    int64_t value;
+} Job;
+
+static int64_t work(void* arg) {
+    Job* j = arg;
+    uint64_t until = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    atomic_store(&j->started, true);
+    while (!atomic_load(&j->release)) {
+        CHECK(keel_monotonic_now_ns() < until);
+        keel_wait_spin_yield();
+    }
+    atomic_store(&j->returned, true);
+    return 42;
+}
+
+static keel_coro_frame_hdr_t* job_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    Job* j = arg;
+    keel_coro_frame_hdr_t* frame = keel_sl_offload_run_init(
+        ctx, j->pool, work, j, NULL, &j->value, &j->status);
+    CHECK(frame);
+    atomic_store(&j->task, ctx->sched_task_view);
+    return frame;
+}
+
+static void offload(bool cancel) {
+    Job j = {.pool = keel_offload_pool_create(1, 8), .status = -1};
+    void* sched = keel_sl_sched_create(2, 8);
+    CHECK(j.pool && sched && !keel_sl_sched_spawn_frame(sched, job_init, &j, NULL));
+    uint64_t until = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    void* task;
+    while (!atomic_load(&j.started) || !(task = atomic_load(&j.task)) ||
+           kova_tc_phase(kova_sl_tc_load(task)) != KOVA_TC_PARKED) {
+        CHECK(keel_monotonic_now_ns() < until);
+        keel_wait_spin_yield();
+    }
+    CHECK(kova_sl_task_get_wait_mode(task) == KOVA_WAIT_MODE_ATOMIC);
+    if (cancel) {
+        CHECK(kova_sl_wait_wake_cancel(task));
+        CHECK(kova_tc_phase(kova_sl_tc_load(task)) == KOVA_TC_PARKED);
+    }
+    atomic_store(&j.release, true);
+    CHECK(keel_sl_sched_wait_idle(sched, until) == 1 && atomic_load(&j.returned));
+    keel_sl_sched_destroy(sched);
+    keel_offload_pool_destroy(j.pool);
+    CHECK(j.status == (cancel ? KEEL_IO_CANCELED : KEEL_IO_OK));
+    if (!cancel) CHECK(j.value == 42);
+}
 
 static void transfer(bool cancel) {
     int pair[2];
@@ -68,6 +167,9 @@ int main(void) {
     for (size_t i = 0; i < TOTAL; ++i) source[i] = (unsigned char)(1 + i % 251);
     transfer(false);
     transfer(true);
+    offload(false);
+    offload(true);
+    for (int action = 0; action < 3; ++action) readiness(action);
 #endif
     return 0;
 }
