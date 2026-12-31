@@ -331,6 +331,10 @@ fn driver_lint_tok(tokens: DomainVec[DriverLintToken], index: i64) -> String {
     if index < 0 || index >= tokens.len() || tokens.index_get(index).literal { return "" }; return tokens.index_get(index).text
 }
 
+fn driver_lint_raw_tok(tokens: DomainVec[DriverLintToken], index: i64) -> String {
+    if index < 0 || index >= tokens.len() { return "" }; return tokens.index_get(index).text
+}
+
 // Both legacy budgets and ByteSize constructors accept Kova integer prefixes.
 fn driver_lint_budget_radix(text: String) -> i64 {
     if starts_with(text, "0x") || starts_with(text, "0X") { return 16 }
@@ -1240,7 +1244,7 @@ fn driver_lint_progressive(check: DriverLintSourceCheck, file: String, source: S
                 driver_lint_tok(tokens, i + 2) != "(" { continue }
             let close = driver_lint_match(tokens, i + 2, "(", ")")
             if close >= tokens.len() || driver_lint_allow_reason(tokens, i + 4, close) != "" { continue }
-            let rule = driver_lint_tok(tokens, i + 3)
+            let rule = driver_lint_raw_tok(tokens, i + 3)
             driver_lint_emit(items, file, source, "W1205",
                 "`@allow(" + rule + ")` is missing a mandatory `reason: \"...\"`; it will not suppress the finding", tokens.index_get(i))
         }
@@ -1370,10 +1374,11 @@ fn driver_lint_inline_allows(tokens: DomainVec[DriverLintToken]) -> DomainVec[Dr
         if driver_lint_tok(tokens, i) != "@" || driver_lint_tok(tokens, i + 1) != "allow" ||
             driver_lint_tok(tokens, i + 2) != "(" { i += 1; continue }
         let close = driver_lint_match(tokens, i + 2, "(", ")")
-        let rule = driver_lint_tok(tokens, i + 3)
+        let rule = driver_lint_raw_tok(tokens, i + 3)
         let reason = driver_lint_allow_reason(tokens, i + 4, close)
-        if reason != "" && close + 1 < tokens.len() {
-            allows.push(DriverLintAllow { rule: driver_lint_rule(driver_lint_policy_name(rule)),
+        let canonical_rule = driver_lint_rule(driver_lint_policy_name(rule))
+        if canonical_rule != "" && reason != "" && close + 1 < tokens.len() {
+            allows.push(DriverLintAllow { rule: canonical_rule,
                 reason: reason, start: i, close: close, target: tokens.index_get(close + 1) })
         }
         i = close + 1
@@ -1385,7 +1390,7 @@ fn driver_lint_inline(mut finding: DriverLintFinding, allows: DomainVec[DriverLi
     tokens: DomainVec[DriverLintToken], symbols: DomainVec[DriverLintSymbol]) -> DriverLintFinding {
     let offset = finding.diagnostic.offset
     for allow in allows {
-        if allow.rule != finding.diagnostic.rule { continue }
+        if allow.rule == "" || allow.rule != finding.diagnostic.rule { continue }
         let target = allow.target
         let mut applies = target.text == "package" || (target.line == finding.diagnostic.line && target.offset <= offset)
         if !applies {

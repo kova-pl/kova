@@ -6,7 +6,7 @@ package arg_governor
 import g00_baseline_contract
 import g04_whole_profile_ledger
 import g06_recoverable_wal
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
 fn sample_env(gid: i64, pid: i64, birth: i64) -> GrantEnvelope {
     return GrantEnvelope {
@@ -32,7 +32,7 @@ fn sample_env(gid: i64, pid: i64, birth: i64) -> GrantEnvelope {
 
 @test("g06_persist_before_grant_quarantine_pid_reuse_orphan_and_stale_ack_isolation")
 fn g06_persist_before_grant_quarantine_pid_reuse_orphan_and_stale_ack_isolation() {
-    let wal = Vec[GrantEnvelope].new()
+    let wal = DomainVec[GrantEnvelope].new()
 
     // 1. Storage failure -> fail-closed BEFORE issuing grant!
     assert_eq(g06_persist_envelope_before_grant(wal, false, sample_env(1, 5001, 90001)), WAL_ERR_STORAGE_FAIL_CLOSED)
@@ -70,6 +70,17 @@ fn g06_persist_before_grant_quarantine_pid_reuse_orphan_and_stale_ack_isolation(
     assert_eq(wal.index_get(0).cpu_milli, 0)
     assert_eq(wal.index_get(0).mem_reserved_bytes, 268435456)
     assert_eq(wal.index_get(0).lease_state, LEASE_PARKED)
+
+    // 6. Out-of-bounds idx and released lease must be ignored without resurrecting LEASE_RELEASED!
+    assert_eq(g06_reconcile_quarantined_envelope(wal, -1, 3, true, true, 90001, false), WAL_IGNORE_STALE_EPOCH_OR_REV)
+    assert_eq(g06_reconcile_quarantined_envelope(wal, wal.len(), 3, true, true, 90001, false), WAL_IGNORE_STALE_EPOCH_OR_REV)
+    assert_eq(g06_apply_revision_guarded_ack(wal, -1, 2, 2, true), WAL_IGNORE_STALE_EPOCH_OR_REV)
+    assert_eq(g06_apply_revision_guarded_ack(wal, wal.len(), 2, 2, true), WAL_IGNORE_STALE_EPOCH_OR_REV)
+    let released_rev = wal.index_get(1).grant_revision
+    assert_eq(wal.index_get(1).lease_state, LEASE_RELEASED)
+    assert_eq(g06_reconcile_quarantined_envelope(wal, 1, 3, true, true, 90002, false), WAL_IGNORE_STALE_EPOCH_OR_REV)
+    assert_eq(wal.index_get(1).lease_state, LEASE_RELEASED)
+    assert_eq(wal.index_get(1).grant_revision, released_rev)
 
     wal.drop()
 }

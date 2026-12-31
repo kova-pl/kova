@@ -1,4 +1,5 @@
 import stage1.pgo.kpgo_codec.{kpgo_encode, kpgo_decode, kpgo_validate}
+import std.crypto.{blake3_hex}
 import std.text.{replace_all}
 
 const H: String = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -52,4 +53,56 @@ fn main() {
     reject(s, "\"arena\"", "\"generic\"")
     reject(s, "\"histogram\":[", "\"histogram\":[\"0\",")
     reject(s, "\"histogram\":[\"1\",\"0\"", "\"histogram\":[\"1\",\"18446744073709551615\"")
+
+    // FINDING-6: taken > calls validation on generic calls rows with type_args_hash == blake3_hex("[]")
+    let empty_args_hash = blake3_hex("[]")
+    let base_gen = replace_all(s, "\"type_args_hash\":\"" + H + "\"", "\"type_args_hash\":\"" + empty_args_hash + "\"")
+    let equal_gen = replace_all(replace_all(base_gen, "\"attributed_cost\":\"9\"", "\"attributed_cost\":\"5\""), "\"sampled_calls\":\"9\"", "\"sampled_calls\":\"5\"")
+    assert(kpgo_validate(equal_gen).is_ok())
+    let eq_bin = kpgo_encode(equal_gen) catch err { assert_msg(false, err); return }
+    let eq_dec = kpgo_decode(eq_bin.as_slice()) catch err { assert_msg(false, err); return }
+    assert(eq_dec == equal_gen)
+
+    let bad_gen = replace_all(equal_gen, "\"attributed_cost\":\"5\"", "\"attributed_cost\":\"10\"")
+    match kpgo_validate(bad_gen) {
+        Ok(_) => { assert_msg(false, "kpgo_validate must reject taken > calls") }
+        Err(msg) => { assert_msg(msg == "taken exceeds branch evaluations", "kpgo_validate exact error") }
+    }
+    match kpgo_encode(bad_gen) {
+        Ok(_) => { assert_msg(false, "kpgo_encode must reject taken > calls") }
+        Err(msg) => { assert_msg(msg == "taken exceeds branch evaluations", "kpgo_encode exact error") }
+    }
+    // Build a validly framed KPGO container around bad_gen to test kpgo_decode directly
+    let mut bad_frame = Bytes.with_capacity(64 + bad_gen.len())
+    let bad_digest = blake3_hex(bad_gen)
+    let mut hb: i64 = 0
+    while hb < 64 {
+        let mut b: u8 = 0
+        if hb < 4 { b = "KPGO".as_bytes()[hb] }
+        else if hb == 4 || hb == 12 { b = 1 }
+        else if hb == 6 { b = 64 }
+        else if hb >= 16 && hb < 24 { b = builtin.lossy_to[u8](bad_gen.len() >> ((hb - 16) * 8)) }
+        else if hb >= 24 && hb < 56 {
+            let j = (hb - 24) * 2
+            let c1 = bad_digest.as_bytes()[j]
+            let c2 = bad_digest.as_bytes()[j + 1]
+            let n1: u8 = if c1 >= 48 && c1 <= 57 { c1 - 48 } else { c1 - 87 }
+            let n2: u8 = if c2 >= 48 && c2 <= 57 { c2 - 48 } else { c2 - 87 }
+            b = n1 * 16 + n2
+        }
+        assert(bad_frame.push_byte(b).is_ok())
+        hb += 1
+    }
+    assert(bad_frame.append_str(bad_gen).is_ok())
+    match kpgo_decode(bad_frame.as_slice()) {
+        Ok(_) => { assert_msg(false, "kpgo_decode must reject taken > calls") }
+        Err(msg) => { assert_msg(msg == "taken exceeds branch evaluations", "kpgo_decode exact error") }
+    }
+
+    // Non-calls metric ("cpu") with attributed_cost > sampled_calls must remain Ok
+    let cpu_gen = replace_all(replace_all(equal_gen, "\"cost_metric\":\"calls\"", "\"cost_metric\":\"cpu\""), "\"attributed_cost\":\"5\"", "\"attributed_cost\":\"100\"")
+    assert(kpgo_validate(cpu_gen).is_ok())
+    let cpu_bin = kpgo_encode(cpu_gen) catch err { assert_msg(false, err); return }
+    let cpu_dec = kpgo_decode(cpu_bin.as_slice()) catch err { assert_msg(false, err); return }
+    assert(cpu_dec == cpu_gen)
 }

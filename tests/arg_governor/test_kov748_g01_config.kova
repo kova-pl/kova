@@ -118,3 +118,54 @@ fn g01_longest_prefix_test_matching_and_workspace_group_isolation() {
 
     rules.drop()
 }
+
+@test("g01_overflow_guards_and_zero_vs_negative_host_mem")
+fn g01_overflow_guards_and_zero_vs_negative_host_mem() {
+    assert_eq(g01_parse_binary_bytes(8589934592, "GiB"), -1)
+    assert_eq(g01_parse_binary_bytes(8589934591, "GiB"), 8589934591 * ONE_GIB)
+    assert_eq(g01_parse_binary_bytes(8796093022208, "MiB"), -1)
+    assert_eq(g01_parse_binary_bytes(9007199254740992, "KiB"), -1)
+
+    let base_user = UserGlobalPolicyInput {
+        schema_version: 1,
+        root_mode: GOV_MODE_ADAPTIVE,
+        profile: PROF_THROUGHPUT,
+        has_custom_target_util: false,
+        custom_target_util_milli: 0,
+        user_max_cpu_milli: 0,
+        user_reserve_bytes: 0,
+        user_soft_ceiling_bytes: 0,
+        cpu_enforcement: ENFORCE_BEST_EFFORT,
+        mem_enforcement: ENFORCE_BEST_EFFORT,
+        prefer_running: true,
+    }
+    let sess = ProjectAndSessionInput {
+        project_max_cpu_milli: 0,
+        project_max_mem_bytes: 0,
+        project_attempted_root_escalation: false,
+        project_attempted_custom_endpoint: false,
+        session_req_mode: REQ_MODE_ADAPTIVE,
+        cli_jobs: 0,
+        outer_jobserver_cpu_milli: 0,
+    }
+
+    // Negative host_mem_total_bytes must be rejected; zero must remain CFG_OK.
+    let neg_mem = g01_synthesize_effective_policy(4000, -1, false, false, base_user, sess, 1)
+    assert_eq(neg_mem.status, CFG_ERR_NAN_OR_RANGE)
+    let zero_mem = g01_synthesize_effective_policy(4000, 0, false, false, base_user, sess, 1)
+    assert_eq(zero_mem.status, CFG_OK)
+    assert_eq(zero_mem.effective_root_cpu_milli, 3200)
+
+    // Extreme cli_jobs == I64_MAX must not overflow or tighten session CPU.
+    let mut huge_cli = sess
+    huge_cli.cli_jobs = 9223372036854775807
+    let eff_cli = g01_synthesize_effective_policy(8000, 0, false, false, base_user, huge_cli, 2)
+    assert_eq(eff_cli.status, CFG_OK)
+    assert_eq(eff_cli.effective_session_cpu_milli, 6400)
+    assert_eq(eff_cli.cpu_winning_source, SRC_HOST_DOMAIN)
+
+    // Large host_cpu_capacity_milli * util_milli must not overflow i64.
+    let huge_cpu = g01_synthesize_effective_policy(10000000000000000, 0, false, false, base_user, sess, 3)
+    assert_eq(huge_cpu.status, CFG_OK)
+    assert_eq(huge_cpu.effective_root_cpu_milli, 8000000000000000)
+}

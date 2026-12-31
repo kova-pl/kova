@@ -126,3 +126,97 @@ fn test_c2_uleb128_bounds_and_max63() {
     assert_eq(m_next, 9)
     max63.drop()
 }
+
+@test("c2_covfun_negative_delta_line_preserves_prev_line_sync")
+fn c2_covfun_negative_delta_line_preserves_prev_line_sync() {
+    let vfiles = DomainVec[i64].new()
+    vfiles.push(0)
+
+    // Unsorted regions 10 -> 4 -> 12 must encode delta_line = [10, 0, 2] (cumulative 10, 10, 12)
+    let exprs = DomainVec[CounterBinaryExpr].new()
+    let regs = DomainVec[SourceRegion].new()
+    regs.push(SourceRegion {
+        kind: REGION_CODE, file_id: 0, line_start: 10, col_start: 1, line_end: 10, col_end: 8,
+        primary_counter: cov_counter_ref(0), secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    regs.push(SourceRegion {
+        kind: REGION_CODE, file_id: 0, line_start: 4, col_start: 2, line_end: 4, col_end: 9,
+        primary_counter: cov_counter_ref(0), secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    regs.push(SourceRegion {
+        kind: REGION_CODE, file_id: 0, line_start: 12, col_start: 3, line_end: 12, col_end: 10,
+        primary_counter: cov_counter_ref(0), secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    let plan = FunctionCoveragePlan {
+        file_id: 0, num_physical_counters: 1, next_ssa_temp_id: 0, structural_func_hash: 11,
+        exprs: exprs, regions: regs,
+    }
+    let payload = cov_encode_covfun_payload(vfiles, plan)
+    let (vf_cnt, o1) = cov_read_uleb128(payload, 0)
+    assert_eq(vf_cnt, 1)
+    let (vf0, o2) = cov_read_uleb128(payload, o1)
+    assert_eq(vf0, 0)
+    let (ex_cnt, o3) = cov_read_uleb128(payload, o2)
+    assert_eq(ex_cnt, 0)
+    let (reg_cnt, mut off) = cov_read_uleb128(payload, o3)
+    assert_eq(reg_cnt, 3)
+
+    let deltas = DomainVec[i64].new()
+    let mut ri: i64 = 0
+    while ri < reg_cnt {
+        let (_hdr, n1) = cov_read_uleb128(payload, off)
+        let (dl, n2) = cov_read_uleb128(payload, n1)
+        let (_cs, n3) = cov_read_uleb128(payload, n2)
+        let (_nl, n4) = cov_read_uleb128(payload, n3)
+        let (_ce, n5) = cov_read_uleb128(payload, n4)
+        deltas.push(dl)
+        off = n5
+        ri = ri + 1
+    }
+    assert_eq(off, payload.len())
+    assert_eq(deltas.len(), 3)
+    assert_eq(deltas.index_get(0), 10)
+    assert_eq(deltas.index_get(1), 0)
+    assert_eq(deltas.index_get(2), 2)
+    deltas.drop()
+    payload.drop()
+    cov_destroy_fn_plan(plan)
+
+    // Negative first region line_start (-3 -> 5) must clamp first delta to 0 and encode next delta as 5
+    let exprs_neg = DomainVec[CounterBinaryExpr].new()
+    let regs_neg = DomainVec[SourceRegion].new()
+    regs_neg.push(SourceRegion {
+        kind: REGION_CODE, file_id: 0, line_start: -3, col_start: 1, line_end: 0, col_end: 2,
+        primary_counter: cov_counter_ref(0), secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    regs_neg.push(SourceRegion {
+        kind: REGION_CODE, file_id: 0, line_start: 5, col_start: 1, line_end: 5, col_end: 4,
+        primary_counter: cov_counter_ref(0), secondary_counter: COUNTER_TAG_ZERO, ssa_once_binding_id: 0,
+    })
+    let plan_neg = FunctionCoveragePlan {
+        file_id: 0, num_physical_counters: 1, next_ssa_temp_id: 0, structural_func_hash: 12,
+        exprs: exprs_neg, regions: regs_neg,
+    }
+    let p_neg = cov_encode_covfun_payload(vfiles, plan_neg)
+    let (_vfc, p1) = cov_read_uleb128(p_neg, 0)
+    let (_vfv, p2) = cov_read_uleb128(p_neg, p1)
+    let (_exc, p3) = cov_read_uleb128(p_neg, p2)
+    let (rc2, mut off2) = cov_read_uleb128(p_neg, p3)
+    assert_eq(rc2, 2)
+    let (_h0, q1) = cov_read_uleb128(p_neg, off2)
+    let (d0, q2) = cov_read_uleb128(p_neg, q1)
+    let (_c0, q3) = cov_read_uleb128(p_neg, q2)
+    let (_l0, q4) = cov_read_uleb128(p_neg, q3)
+    let (_e0, q5) = cov_read_uleb128(p_neg, q4)
+    let (_h1, q6) = cov_read_uleb128(p_neg, q5)
+    let (d1, q7) = cov_read_uleb128(p_neg, q6)
+    let (_c1, q8) = cov_read_uleb128(p_neg, q7)
+    let (_l1, q9) = cov_read_uleb128(p_neg, q8)
+    let (_e1, q10) = cov_read_uleb128(p_neg, q9)
+    assert_eq(q10, p_neg.len())
+    assert_eq(d0, 0)
+    assert_eq(d1, 5)
+    p_neg.drop()
+    cov_destroy_fn_plan(plan_neg)
+    vfiles.drop()
+}
