@@ -594,6 +594,7 @@ static int init_pool(const kova_obs_config_v3_t *cfg, uint64_t incarnation, cons
             uint8_t *p = (uint8_t *)backing.hdr + (i * obs.depth + j) * obs.stride;
             obs_segment_t *s = (void *)p;
             w->segments[j] = s;
+            s->writer_index = i;
             s->records = (void *)(p + 4096);
             s->ids = (void *)(s->records + obs.slots);
             s->ext = (void *)(s->ids + obs.slots);
@@ -688,8 +689,13 @@ void kova_obs_unbind_v3(void) {
     local.writer = NULL;
 }
 
-static int bind_index(uint32_t id, kova_obs_producer_key_t *out) {
+static int bind_index(uint32_t id, kova_obs_producer_key_t *out, bool indexed) {
     if (!obs_enter()) return KOVA_OBS_CLOSED;
+    if (indexed && obs.legacy) {
+        kova_obs_unbind_v3();
+        obs_leave();
+        return KOVA_OBS_INCOMPATIBLE_POOL;
+    }
     int rc = KOVA_OBS_NO_BUDGET;
     obs_writer_t *w = id < obs.workers ? obs.writers + id : NULL;
     if (!live() || w != local.writer || local.cookie != atomic_load(&w->owner)) {
@@ -724,7 +730,7 @@ done:
 }
 
 int kova_obs_bind_v3(uint32_t id, kova_obs_producer_key_t *out) {
-    return bind_index(id, out);
+    return bind_index(id, out, true);
 }
 
 static void append(obs_writer_t *w, kova_obs_record_t r, const obs_identity_v3_t *id,
@@ -849,7 +855,7 @@ const kova_obs_ring_header_t *kova_obs_ring_acquire_worker(uint32_t id) {
             }
         }
         uint32_t index = w ? (uint32_t)(w - obs.writers) : obs.legacy ? obs.workers : id;
-        if (bind_index(index, NULL) == KOVA_OBS_OK) h = &local.writer->header;
+        if (bind_index(index, NULL, false) == KOVA_OBS_OK) h = &local.writer->header;
     }
     atomic_flag_clear(&lifecycle);
     return h;

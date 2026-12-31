@@ -6,6 +6,29 @@
 #ifndef _WIN32
 #include <pthread.h>
 
+static void *mixed_binding(void *unused) {
+    (void)unused;
+    assert(kova_obs_bind_v3(1, NULL) == KOVA_OBS_INCOMPATIBLE_POOL);
+    assert(!kova_obs_ring_acquire_worker(1));
+    kova_obs_emit(2, 0, 0, 0, 99, 0);
+    return NULL;
+}
+
+static void legacy_exclusion(void) {
+    assert(kova_obs_ring_init(7, NULL));
+    // Sparse ID 1 occupies physical slot 0. Indexed binding would claim slot 1.
+    assert(kova_obs_ring_acquire_worker(1));
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, mixed_binding, NULL));
+    kova_obs_emit(2, 0, 0, 0, 42, 0);
+    assert(!pthread_join(thread, NULL));
+    assert(!atomic_load(&obs.writers[1].generation));
+    kova_obs_freeze_summary_t summary;
+    assert(kova_obs_ring_freeze(0, 0, &summary));
+    assert(summary.workers == 1 && summary.retained == 1);
+    kova_obs_ring_test_reset();
+}
+
 static void *duplicate(void *unused) {
     (void)unused;
     assert(kova_obs_bind_v3(0, NULL) == KOVA_OBS_DUPLICATE_WRITER);
@@ -140,6 +163,7 @@ int main(void) {
     binding();
     for (uint32_t n = 64; n <= 512; n *= 2) scale(n);
 #ifndef _WIN32
+    legacy_exclusion();
     reader_races();
 #endif
 }

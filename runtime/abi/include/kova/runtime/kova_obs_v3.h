@@ -67,7 +67,8 @@ enum {
     KOVA_OBS_STALE = 6,
     KOVA_OBS_IO_ERROR = 7,
     KOVA_OBS_UNSUPPORTED_ATOMICS = 8,
-    KOVA_OBS_CLOSED = 9
+    KOVA_OBS_CLOSED = 9,
+    KOVA_OBS_INCOMPATIBLE_POOL = 10
 };
 
 int kova_obs_init_v3(

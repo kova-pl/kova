@@ -193,7 +193,7 @@ static bool publish(uint64_t cut) {
     for (uint32_t i = 0; i < obs.workers; ++i) {
         obs_writer_t *w = obs.writers + i;
         uint32_t start = at;
-        while (atomic_load(&w->generation) && at < next->count && next->items[at]->frame.base.worker_id == w->header.worker_id) ++at;
+        while (at < next->count && next->items[at]->writer_index == i) ++at;
         for (uint32_t j = 0; j < obs.depth; ++j) {
             obs_segment_t *s = w->segments[j];
             if (atomic_load(&s->state) != OBS_SEG_HELD) continue;
@@ -245,7 +245,7 @@ static void collect(void) {
         ++ctrl.registered;
         if (atomic_load(&w->failed) == e) row->status = KOVA_OBS_NO_SPARE;
         uint32_t start = at, stop = at;
-        while (at < d->count && d->items[at]->frame.base.worker_id == id) {
+        while (at < d->count && d->items[at]->writer_index == i) {
             const kova_obs_header_v3_t *f = &d->items[at++]->frame;
             if (f->seal_mono_ns <= end && (f->capture_epoch == e ||
                 (!atomic_load(&w->owner) && f->seal_mono_ns <= ctrl.ticket.requested_mono_ns)))
