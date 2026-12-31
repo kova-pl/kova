@@ -1,9 +1,10 @@
 import stage1.pgo.kpgo_codec_v2.{
-    Profile, Run, Function, Site, Slow, Target, ABSENT, MAX_COUNTER, le, kpgo_encode_v2, kpgo_decode_v2,
+    checksum, Profile, Run, Function, Site, Slow, Target, ABSENT, MAX_COUNTER, le, kpgo_encode_v2, kpgo_decode_v2,
 }
 import stage1.pgo.kpgo_merge.{WeightedProfile, kpgo_merge}
 import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
 import stage1.storage.vec.{DomainVec}
+import std.internal.rt.{byte_slice_raw}
 import std.encoding.{hex_encode}
 
 fn sample(name: String, value: u64) -> Result[String, String] {
@@ -57,6 +58,14 @@ fn rejects(a: String, w: i64, b: String) {
     assert(false)
 }
 
+fn corrupt(wire: String, pos: i64, bytes: String) {
+    let bad = byte_slice_raw(wire, 0, pos) + bytes + byte_slice_raw(wire, pos + bytes.len(), wire.len())
+    let signed = byte_slice_raw(bad, 0, 80) + checksum(bad) + byte_slice_raw(bad, 112, bad.len())
+    let invalid = kpgo_decode_v2(signed, None) catch { return }
+    invalid.destroy()
+    assert(false)
+}
+
 fn verify() -> Result[void, String] {
     let a = sample("a", 2)?
     let b = sample("b", 3)?
@@ -81,6 +90,17 @@ fn verify() -> Result[void, String] {
     let s = q.sites.index_get(3).payload
     assert(le(s, 0, 8) == 24 && le(s, 8, 8) == 3 && le(s, 16, 8) == 4)
     assert((q.flags & 64) != 0)
+    // Recompute the checksum to exercise the record validators.
+    corrupt(five, 169 + 112, byte_slice_raw(five, 169, 201))
+    let function = 169 + 5 * 112
+    let site = function + 108 + 8
+    corrupt(five, function + 104, "xx")
+    corrupt(five, site + 12, "xxxx")
+    corrupt(five, site + 56, byte_slice_raw(five, site, site + 10))
+    let icp = site + 56 + 64 + 68 + 48
+    corrupt(five, icp + 24 + 40, byte_slice_raw(five, icp + 24, icp + 56))
+    corrupt(five, icp + 8, "x")
+    corrupt(five, five.len() - 1, "x")
     println(hex_encode(five))
     return Ok(void)
 }
