@@ -3403,7 +3403,36 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
 // An exit consumes exactly the frames between its source and destination.
 // Cancellation and unwind fork an interrupt path and leave the resume path live.
 fn drain_manager(mut ctx: VerifyCtx, st: SymState, kind: u16, guard: String, target: i64, span: AstSpan) -> VerifyCtx {
-    if guard == "false" || ctx.frames.len() == target { return ctx }
+    if guard == "false" { return ctx }
+    // A non-returning path has no result value. Only clauses explicitly
+    // selecting this exit apply, using the state at the interruption point.
+    if ctx.inline_depth == 0 && !ctx.in_contract_eval &&
+       (kind == EXIT_CANCEL || kind == EXIT_UNWIND ||
+        ((kind == EXIT_BREAK || kind == EXIT_CONTINUE) && ctx.frames.len() > target)) &&
+       ctx.hir.manager_contracts.contains(hir_i64(ctx.root_fn_id)) {
+        for c in ctx.contracts {
+            if c.owner_id != ctx.root_fn_id || c.kind != HIR_CONTRACT_ENSURES ||
+               (c.manager_exit_cases & kind) == 0 { continue }
+            let mut path = st.clone_state()
+            defer path.destroy()
+            path.path_cond = guard
+            path.aborted = "false"
+            path.manager.exit_tag = if kind == EXIT_CANCEL { "(_ bv5 64)" }
+                else if kind == EXIT_UNWIND { "(_ bv6 64)" }
+                else if kind == EXIT_BREAK { "(_ bv3 64)" } else { "(_ bv4 64)" }
+            let saved_entry = ctx.has_entry_state
+            ctx.has_entry_state = true
+            ctx.in_contract_eval = true
+            let (post, next) = eval_expr(ctx, mut path, c.expr_id)
+            ctx = next
+            ctx.in_contract_eval = false
+            ctx.has_entry_state = saved_entry
+            if ctx.unsupported != "" { return ctx }
+            ctx.add_vc("manager_ensures_" + manager_exit_name(kind), "ensures",
+                c.source_text, span, smt_implies(guard, post.expr))
+        }
+    }
+    if ctx.frames.len() == target { return ctx }
     let exit = PendingExit { kind: kind, guard: guard, target: target }
     let mut current = st.manager.ambient
     let mut i = ctx.frames.len()
@@ -3476,7 +3505,8 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
 
     if e.kind == HIR_EXPR_GHOST && e.data0 == HIR_NONE && e.data3 == HIR_NONE {
         if !ctx.in_contract_eval { return (sym_void(), ctx.fail_unsupported("E0988 boundary_exit outside contract")) }
-        return (sym_scalar(st.manager.exit_tag, smt_type_bv(64, true, "i64"), HIR_TID_I64), ctx)
+        let tag = if e.data1 == 0 { st.manager.exit_tag } else { smt_bv_u64(builtin.to[u64](e.data2), 64) }
+        return (sym_scalar(tag, smt_type_bv(64, true, "i64"), HIR_TID_I64), ctx)
     }
     if e.kind == HIR_EXPR_FLOAT {
         return (sym_void(), ctx.fail_unsupported("floating-point expression requires exact FP encoding"))
@@ -4176,7 +4206,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
     if e.kind == HIR_EXPR_UNSAFE && ctx.frame_depth > 0 {
         return (sym_void(), ctx.fail_unsupported("unsafe code invalidates exclusive borrow frame"))
     }
-    if e.kind == HIR_EXPR_SUSPEND && ctx.frames.len() > 0 {
+    if e.kind == HIR_EXPR_SUSPEND && (ctx.frames.len() > 0 || ctx.hir.manager_contracts.contains(hir_i64(ctx.root_fn_id))) {
         for i in 0..hir_i64(e.data2) {
             let (_, nc) = eval_expr(ctx, mut st, ctx.hir.extra_u32.index_get(hir_i64(e.data1) + i))
             ctx = nc
@@ -5250,6 +5280,9 @@ fn hash_hir_expr(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: 
     h = fnv64_mix(h, builtin.to[u64](e.kind))
     h = fnv64_mix(h, builtin.to[u64](e.flags))
     h = fnv64_mix(h, builtin.to[u64](e.type_id))
+    if e.kind == HIR_EXPR_GHOST && e.data0 == HIR_NONE && e.data3 == HIR_NONE {
+        return fnv64_mix(h, builtin.to[u64](e.data1))
+    }
     if e.kind == HIR_EXPR_TRY { return hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1) }
     if e.kind == HIR_EXPR_WITH && e.data1 != 0 {
         h = hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)

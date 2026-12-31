@@ -132,10 +132,15 @@ class ManagerTests(unittest.TestCase):
         for edge in ("normal", "early_return", "error", "break", "continue", "cancel"):
             self.assertTrue(any(r["goal"].startswith(f"manager_exit_{edge}_") for r in results), edge)
 
+        for edge in ("break", "continue", "cancel"):
+            self.assertTrue(any(r["goal"] == f"manager_ensures_{edge}" for r in results), edge)
+
     def test_provider(self):
         verify(HERE / "provider.kova")
         for fn, goal in (("skipped_reset", "ensures"), ("client", "skipped_reset_ensures"),
-                         ("violates_entry", "call_requires_skipped_reset")):
+                         ("violates_entry", "call_requires_skipped_reset"),
+                         ("unprotected_cancel", "manager_ensures_cancel"),
+                         ("unprotected_return", "ensures"), ("unprotected_error", "ensures")):
             with self.subTest(fn=fn):
                 results = verify(HERE / "invalid_provider.kova", "--fn", fn, expected=10)
                 self.assertTrue(any(r["goal"].startswith(goal) and r["status"] == "failed"

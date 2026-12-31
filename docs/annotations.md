@@ -164,6 +164,13 @@ marks a function or method as a Manager operation. The verifier checks
 Leaving `with (mem: arena)` restores the previous binding. Storage remains
 live until the provider performs the corresponding reset or destruction.
 
+In a Manager postcondition, use `boundary_exit()` with `BoundaryExit.Normal`,
+`.Error`, `.EarlyReturn`, `.Break`, `.Continue`, `.Cancel` or `.Unwind`.
+For example, `@ensures(boundary_exit() != BoundaryExit.Cancel || ready)`
+requires `ready` at a supported cancellation point. Keep conditions for
+non-returning exits separate from clauses referring to `result`. These
+ghost values are erased during lowering.
+
 `@no_pgo` marks a function for exclusion from profile instrumentation.
 It takes no arguments and has no effect on verification.
 
