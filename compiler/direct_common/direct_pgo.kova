@@ -1,47 +1,130 @@
-//! Immutable during lowering. Catalog indices are sorted independently of FuncId.
+//! Target-independent placement. All block numbers remain pod-local.
 package stage1.direct_common.direct_pgo
 
-import stage1.pir.cbpir_pgo.{PgoCatalog, PGO_FN_ENTRY, PGO_COND_BRANCH}
-import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan}
-import stage1.storage.map.{DomainMap}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_types.{NativePlan, DirectError, u32_to_i64, i64_to_u32}
+import stage1.pir.cbpir_format.{
+    CbpirPod, CBPIR_NONE, CBPIR_OP_BRANCH, CBPIR_OP_JUMP, CBPIR_OP_RETURN,
+    CBPIR_OP_UNREACHABLE, CBPIR_OP_DEFER, CBPIR_OP_CATCH,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SUSPEND_CHUNK,
+}
+import stage1.storage.vec.{DomainVec}
 
-pub struct NativePlan {
-    pub plan: CbpirPgoPlan,
-    index: DomainMap[u64, i64],
+// Avoid forming either T+F or 3*F in u64.
+pub fn decisive(hot: u64, other: u64) -> bool {
+    if hot < other || (hot < 64 && hot + other < 64) { return false }
+    return hot - other >= other / 2 + other % 2
 }
 
-fn coordinate(id: u32, inst: u32) -> u64 {
-    return (builtin.to[u64](id) << 32) | builtin.to[u64](inst)
+pub fn cold_edge(n: u64, entry: u64) -> bool {
+    return entry >= 1000 && n <= entry / 200
 }
 
-impl NativePlan {
-    // The caller retains ownership of the matched plan and its counter storage.
-    pub fn create(cat: PgoCatalog, plan: CbpirPgoPlan) -> Result[NativePlan, String] {
-        if cat.digest != plan.catalog_digest { return Err("direct: profile catalog mismatch") }
-        let index = DomainMap[u64, i64].new()
-        for i in 0..plan.evidence.len() {
-            let e = plan.evidence.index_get(i)
-            if e.absent || e.lost != 0 { continue }
-            let site = e.site
-            if site.kind != PGO_FN_ENTRY && site.kind != PGO_COND_BRANCH { continue }
-            let fi = builtin.to[i64](site.function_index)
-            if fi >= cat.functions.len() { continue }
-            let f = cat.functions.index_get(fi)
-            let ordinal = builtin.to[i64](site.ordinal)
-            if ordinal >= f.count || e.count != (if site.kind == PGO_FN_ENTRY { 1 } else { 2 }) ||
-                e.first < 0 || e.first > plan.counts.len() - e.count { continue }
-            let matched = cat.sites.index_get(f.first + ordinal)
-            if matched.kind != site.kind || matched.key != site.key ||
-                matched.pod_local_inst != site.pod_local_inst { continue }
-            let key = coordinate(f.id, site.pod_local_inst)
-            if index.contains(key) {
-                index.drop()
-                return Err("direct: duplicate profile coordinate")
-            }
-            let _ = index.insert(key, e.first)
-        }
-        return Ok(NativePlan { plan: plan, index: index })
+pub struct ArmOrder {
+    pub first: u32,
+    pub second: u32,
+    pub inverted: bool,
+    pub cold: bool,
+}
+
+pub fn arm_order(view: Option[NativePlan], id: u32, inst: u32, yes: u32, no: u32) -> ArmOrder {
+    let normal = ArmOrder { first: yes, second: no, inverted: false, cold: false }
+    let Some(p) = view else { return normal }
+    let Some(t) = p.count(id, inst, 0) else { return normal }
+    let f = p.count(id, inst, 1) ?? { return normal }
+    let entry = p.count(id, CBPIR_NONE, 0) ?? { 0 }
+    if decisive(f, t) {
+        return ArmOrder { first: no, second: yes, inverted: true, cold: cold_edge(t, entry) }
     }
+    return ArmOrder { first: yes, second: no, inverted: false, cold: decisive(t, f) && cold_edge(f, entry) }
+}
 
-    pub fn destroy(self) { self.index.drop() }
+struct TraceSeed {
+    block: i64,
+    hits: u64,
+    tier: i64,
+}
+
+fn earlier(a: TraceSeed, b: TraceSeed) -> bool {
+    if a.tier != b.tier { return a.tier < b.tier }
+    if a.hits != b.hits { return a.hits > b.hits }
+    return a.block < b.block
+}
+
+pub fn movable(cur: CbpirCursor, pod: CbpirPod) -> Result[bool, DirectError] {
+    for i in 0..u32_to_i64(pod.insts_len) {
+        let op = (cur.inst_row(u32_to_i64(pod.insts_start) + i)?).opcode
+        if op == CBPIR_OP_DEFER || op == CBPIR_OP_CATCH ||
+            (op >= CBPIR_OP_SUSPEND_YIELD && op <= CBPIR_OP_SUSPEND_CHUNK) { return Ok(false) }
+    }
+    return Ok(true)
+}
+
+// Empty order means exact source order, including the old entry jump.
+// Only fully terminated CFGs can be permuted. Unmeasured joins stay warm.
+pub fn trace_order(cur: CbpirCursor, pod: CbpirPod, view: Option[NativePlan],
+                   order: DomainVec[i64]) -> Result[void, DirectError] {
+    let Some(p) = view else { return Ok(void) }
+    let n = u32_to_i64(pod.blocks_len)
+    let entry = u32_to_i64(pod.entry_block)
+    if entry >= n || !(movable(cur, pod)?) { return Ok(void) }
+    let hits = DomainVec[Option[u64]].new(); defer hits.drop()
+    let preferred = DomainVec[i64].new(); defer preferred.drop()
+    let traps = DomainVec[bool].new(); defer traps.drop()
+    let placed = DomainVec[bool].new(); defer placed.drop()
+    let seeds = DomainVec[TraceSeed].new(); defer seeds.drop()
+    let tiers = DomainVec[i64].new(); defer tiers.drop()
+    for _ in 0..n { hits.push(None); placed.push(false) }
+    let mut guided = false
+    for i in 0..n {
+        let b = cur.block_row(u32_to_i64(pod.blocks_start) + i)?
+        if b.insts_len == 0 { return Ok(void) }
+        let il = cur.extra_at(u32_to_i64(b.insts_start) + u32_to_i64(b.insts_len) - 1)?
+        let ins = cur.inst_row(u32_to_i64(pod.insts_start) + u32_to_i64(il))?
+        traps.push(ins.opcode == CBPIR_OP_UNREACHABLE)
+        let mut next: i64 = -1
+        if ins.opcode == CBPIR_OP_BRANCH {
+            let t = p.count(pod.fn_id, il, 0) ?? { return Ok(void) }
+            let f = p.count(pod.fn_id, il, 1) ?? { return Ok(void) }
+            let yes = u32_to_i64(ins.op1)
+            let no = u32_to_i64(ins.op2)
+            if yes >= n || no >= n { return Ok(void) }
+            for edge in 0..2 {
+                let dest = if edge == 0 { yes } else { no }
+                let count = if edge == 0 { t } else { f }
+                let old = hits.index_get(dest) ?? { 0 }
+                let max: u64 = 18446744073709551615
+                let _ = hits.set(dest, Some(if count > max - old { max } else { old + count }))
+            }
+            if decisive(t, f) { next = yes }
+            if decisive(f, t) { next = no }
+            if next >= 0 { guided = true }
+        } else if ins.opcode == CBPIR_OP_JUMP {
+            next = u32_to_i64(ins.op0)
+        } else if ins.opcode != CBPIR_OP_RETURN && ins.opcode != CBPIR_OP_UNREACHABLE {
+            return Ok(void)
+        }
+        preferred.push(next)
+    }
+    if !guided { return Ok(void) }
+    let calls = p.count(pod.fn_id, CBPIR_NONE, 0) ?? { 0 }
+    for i in 0..n {
+        let count = hits.index_get(i) ?? { 0 }
+        let tier: i64 = if i == entry { -1 } else if traps.index_get(i) { 2 }
+            else if hits.index_get(i).is_some() && cold_edge(count, calls) { 1 } else { 0 }
+        tiers.push(tier)
+        seeds.push(TraceSeed { block: i, hits: count, tier: tier })
+    }
+    seeds.sort_by(earlier)
+    for i in 0..n {
+        let seed = seeds.index_get(i)
+        let mut j = seed.block
+        while j >= 0 && j < n && !placed.index_get(j) {
+            if tiers.index_get(j) > 0 && tiers.index_get(j) > seed.tier { break }
+            order.push(j)
+            let _ = placed.set(j, true)
+            j = preferred.index_get(j)
+        }
+    }
+    return Ok(void)
 }
