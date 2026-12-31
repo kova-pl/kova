@@ -13,6 +13,8 @@ __attribute__((weak)) uint64_t keel_monotonic_now_ns(void) {
 // Host timer providers may supply strong definitions. Bare Wasm reports
 // KEEL_SLEEP_UNSUPPORTED (16) for non-zero or unbounded sleeps while honoring
 // cancellation and zero-duration immediate completion.
+__attribute__((weak)) bool keel_task_sleep_supported(void) { return false; }
+
 __attribute__((weak)) int32_t keel_task_sleep_ns(int64_t ns) {
     if (ns < 0) return 10; /* KEEL_IO_OTHER */
     if (keel_task_is_canceled()) return 4; /* KEEL_IO_CANCELED */

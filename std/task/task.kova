@@ -1315,6 +1315,16 @@ pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Resul
 extern "C" fn keel_vthread_is_retired(manager: i64) -> bool
 @no_suspend
 extern "C" fn keel_vthread_is_registered(manager: i64) -> bool
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_sleep_supported() -> bool
+@no_alloc
+@no_suspend
+extern "C" fn keel_task_is_canceled() -> bool
+@no_suspend
+extern "C" fn keel_task_timeout_trap_register(scope_handle: i64, trap_flag_addr: i64) -> void
+@no_suspend
+extern "C" fn keel_task_timeout_trap_unregister(scope_handle: i64) -> void
 
 // ===========================================================================
 // KOV-2183A: Structured Timeout (`timeout` / `timeout_until`)
@@ -1337,14 +1347,18 @@ const TIMEOUT_TRAPPED: i64 = 2
 const TIMEOUT_TIMED_OUT: i64 = 3
 const TIMEOUT_CANCELED: i64 = 4
 
+// `trapped` MUST remain at offset 0 for wait-free release store from
+// `keel_sl_trampoline_run` when a child step traps under isolation.
+@repr(.c)
 struct TimeoutState {
+    trapped: i64,
     winner: i64,
 }
 
 fn timeout_state_alloc() -> i64 {
     let address = __alloc_state(builtin.size_of[TimeoutState]())
     if address == 0 { return 0 }
-    unsafe { ptr_store[TimeoutState](address, 0, TimeoutState { winner: TIMEOUT_OPEN }) }
+    unsafe { ptr_store[TimeoutState](address, 0, TimeoutState { trapped: 0, winner: TIMEOUT_OPEN }) }
     return address
 }
 
@@ -1396,11 +1410,11 @@ fn timeout_mark_winner(state_addr: i64, candidate: i64) -> i64 {
     return winner
 }
 
-fn timeout_read_winner(state_addr: i64) -> i64 {
+fn timeout_read_state(state_addr: i64) -> TimeoutState {
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](state_addr)) }
-    let winner = unsafe { ptr_load[TimeoutState](state_addr, 0) }.winner
+    let state = unsafe { ptr_load[TimeoutState](state_addr, 0) }
     unsafe { keel_sync_resource_unlock(gate) }
-    return winner
+    return state
 }
 
 @scoped(body)
@@ -1412,12 +1426,14 @@ fn timeout_execute[T: Send](
     bound: i64,
     body: fn() -> T,
 ) -> void {
-    if is_cancelled() {
-        let _ = timeout_mark_winner(state_addr, TIMEOUT_CANCELED)
-        return
-    }
+    // Check absolute deadline BEFORE cancellation so an expired scope deadline
+    // is never misclassified as explicit cancellation via `is_cancelled()`.
     if bound != 0 && monotonic_now_ns() >= bound {
         let _ = timeout_mark_winner(state_addr, TIMEOUT_TIMED_OUT)
+        return
+    }
+    if unsafe { keel_task_is_canceled() } {
+        let _ = timeout_mark_winner(state_addr, TIMEOUT_CANCELED)
         return
     }
     let value = body()
@@ -1461,10 +1477,22 @@ pub fn timeout[T: Send](
     duration: Duration,
     body: fn() -> T,
 ) -> Result[T, TimeoutErr] {
-    if is_cancelled() { return Err(TimeoutErr.Canceled) }
+    if unsafe { keel_task_is_canceled() } {
+        if !active_clock().is_sim() && unsafe { keel_task_sleep_supported() } {
+            let inherited = scope_deadline_ns(Deadline.none())
+            if inherited != 0 && monotonic_now_ns() >= inherited {
+                return Err(TimeoutErr.TimedOut)
+            }
+        }
+        return Err(TimeoutErr.Canceled)
+    }
     let ns = duration.as_ns()
     if ns <= 0 { return Err(TimeoutErr.TimedOut) }
     if active_clock().is_sim() { return Err(TimeoutErr.Unsupported) }
+    if !unsafe { keel_task_sleep_supported() } { return Err(TimeoutErr.Unsupported) }
+    let inherited = scope_deadline_ns(Deadline.none())
+    if inherited != 0 && monotonic_now_ns() >= inherited { return Err(TimeoutErr.TimedOut) }
+    if is_cancelled() { return Err(TimeoutErr.Canceled) }
     let now = monotonic_now_ns()
     let target = now.saturating_add(ns)
     let limit = Deadline.at_ns(if target <= 0 { 1 } else { target })
@@ -1488,11 +1516,13 @@ pub fn timeout_until[T: Send](
     limit: Deadline,
     body: fn() -> T,
 ) -> Result[T, TimeoutErr] {
-    if is_cancelled() { return Err(TimeoutErr.Canceled) }
     let requested = limit.as_ns()
     if requested != 0 && active_clock().is_sim() { return Err(TimeoutErr.Unsupported) }
+    if !unsafe { keel_task_sleep_supported() } { return Err(TimeoutErr.Unsupported) }
     let bound = scope_deadline_ns(limit)
     if bound != 0 && monotonic_now_ns() >= bound { return Err(TimeoutErr.TimedOut) }
+    if unsafe { keel_task_is_canceled() } { return Err(TimeoutErr.Canceled) }
+    if is_cancelled() { return Err(TimeoutErr.Canceled) }
 
     let state_addr = timeout_state_alloc()
     if state_addr == 0 { return Err(TimeoutErr.Spawn(SpawnErr.Overloaded)) }
@@ -1506,6 +1536,9 @@ pub fn timeout_until[T: Send](
         mgr.handle,
         limit,
         |children| {
+            let scope_handle = children.handle
+            unsafe { keel_task_timeout_trap_register(scope_handle, state_addr) }
+            defer { unsafe { keel_task_timeout_trap_unregister(scope_handle) } }
             let job: scoped send once fn() -> void = move || {
                 timeout_execute[T](state_addr, slot_addr, bound, body)
             }
@@ -1524,8 +1557,14 @@ pub fn timeout_until[T: Send](
         Err(e) => Some(e),
     }
 
-    if is_cancelled() { return Err(TimeoutErr.Canceled) }
-    let winner = timeout_read_winner(state_addr)
+    let parent_explicit_canceled = unsafe { keel_task_is_canceled() }
+    let state = timeout_read_state(state_addr)
+    let winner = state.winner
+    if state.trapped != 0 || winner == TIMEOUT_TRAPPED { return Err(TimeoutErr.Trapped) }
+    if parent_explicit_canceled {
+        if bound != 0 && monotonic_now_ns() >= bound { return Err(TimeoutErr.TimedOut) }
+        return Err(TimeoutErr.Canceled)
+    }
     if winner == TIMEOUT_VALUE {
         // Preserve a success that committed strictly before the deadline even
         // if the parent resumed after `bound`.
@@ -1542,11 +1581,16 @@ pub fn timeout_until[T: Send](
         return Err(TimeoutErr.Canceled)
     }
     if winner == TIMEOUT_TIMED_OUT { return Err(TimeoutErr.TimedOut) }
-    if winner == TIMEOUT_TRAPPED { return Err(TimeoutErr.Trapped) }
-    if winner == TIMEOUT_CANCELED { return Err(TimeoutErr.Canceled) }
+    if winner == TIMEOUT_CANCELED {
+        if bound != 0 && monotonic_now_ns() >= bound { return Err(TimeoutErr.TimedOut) }
+        return Err(TimeoutErr.Canceled)
+    }
     match join_err {
         Some(SpawnErr.TimedOut) => { return Err(TimeoutErr.TimedOut) },
-        Some(SpawnErr.Canceled) => { return Err(TimeoutErr.Canceled) },
+        Some(SpawnErr.Canceled) => {
+            if bound != 0 && monotonic_now_ns() >= bound { return Err(TimeoutErr.TimedOut) }
+            return Err(TimeoutErr.Canceled)
+        },
         Some(e) => { return Err(TimeoutErr.Spawn(e)) },
         None => {},
     };

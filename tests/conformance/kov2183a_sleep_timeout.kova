@@ -1,0 +1,234 @@
+package main
+
+import std.alloc.{Layout, SystemAllocator}
+import std.time.{Duration, Deadline, SleepErr, sleep, sleep_until, now_mono_ns}
+import std.task.{TaskMgr, TimeoutErr, timeout, timeout_until, scope, cancel_current, with_cancel_shield}
+
+@unique
+struct DropToken {
+    counter: i64,
+}
+
+impl Drop for DropToken {
+    @no_alloc
+    @no_suspend
+    fn drop(move self) -> void {
+        unsafe {
+            let n = ptr_load[i64](self.counter, 0)
+            ptr_store[i64](self.counter, 0, n + 1)
+        }
+    }
+}
+
+fn read_i64(addr: i64) -> i64 {
+    return unsafe { ptr_load[i64](addr, 0) }
+}
+
+fn write_i64(addr: i64, v: i64) -> void {
+    unsafe { ptr_store[i64](addr, 0, v) }
+}
+
+fn main() -> void {
+    let mut alloc = SystemAllocator.new()
+    let layout = Layout { size: 96, align: 8 }
+    let base = alloc.alloc(layout) catch { assert(false); return }
+    defer alloc.free(base, layout)
+    let called_addr = base
+    let drained_addr = base + 8
+    let drops_addr = base + 16
+    let cancel_res_addr = base + 24
+    let shield_ok_addr = base + 32
+    let shield_after_addr = base + 40
+    let shield_forever_addr = base + 48
+    let exp_scope_addr = base + 56
+    write_i64(called_addr, 0)
+    write_i64(drained_addr, 0)
+    write_i64(drops_addr, 0)
+    write_i64(cancel_res_addr, 0)
+    write_i64(shield_ok_addr, 0)
+    write_i64(shield_after_addr, 0)
+    write_i64(shield_forever_addr, 0)
+    write_i64(exp_scope_addr, 0)
+
+    // 1. sleep(0) and sleep(-5) return Ok(void) immediately
+    assert(sleep(Duration.zero()).is_ok())
+    assert(sleep(Duration.from_ns(-5)).is_ok())
+
+    // 2. expired sleep_until returns Ok(void) immediately
+    assert(sleep_until(Deadline.at_ns(now_mono_ns())).is_ok())
+
+    // 3. finite sleep honors monotonic deadline (never early)
+    let t0 = now_mono_ns()
+    assert(sleep(Duration.from_ms(15)).is_ok())
+    assert(now_mono_ns() - t0 >= 14000000)
+
+    // 4. finite sleep_until honors monotonic deadline
+    let t2 = now_mono_ns()
+    assert(sleep_until(Deadline.after(Duration.from_ms(15))).is_ok())
+    assert(now_mono_ns() - t2 >= 14000000)
+
+    // 5. timeout(d <= 0) returns TimedOut WITHOUT invoking body
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    let tr0 = timeout[i64](mgr, Duration.zero(), || {
+        write_i64(called_addr, 1)
+        return 42
+    })
+    match tr0 {
+        Err(TimeoutErr.TimedOut) => {},
+        _ => { assert_msg(false, "timeout(0) must return TimedOut") },
+    }
+    assert_eq(read_i64(called_addr), 0)
+
+    // 6. already-expired timeout_until returns TimedOut WITHOUT invoking body
+    let tr_exp = timeout_until[i64](mgr, Deadline.at_ns(now_mono_ns()), || {
+        write_i64(called_addr, 2)
+        return 42
+    })
+    match tr_exp {
+        Err(TimeoutErr.TimedOut) => {},
+        _ => { assert_msg(false, "expired timeout_until must return TimedOut") },
+    }
+    assert_eq(read_i64(called_addr), 0)
+
+    // 7. timeout success returns value
+    let tr_ok = timeout[i64](mgr, Duration.from_ms(500), || { return 12345 })
+    match tr_ok {
+        Ok(v) => { assert_eq(v, 12345) },
+        _ => { assert_msg(false, "timeout ok must return Ok(12345)") },
+    }
+
+    // 8. timeout expiration with finite non-cooperative CPU body drains before returning!
+    let tr_slow = timeout[i64](mgr, Duration.from_ms(10), || {
+        let end = now_mono_ns() + 60000000
+        while now_mono_ns() < end {}
+        write_i64(drained_addr, 1)
+        return 99
+    })
+    match tr_slow {
+        Err(TimeoutErr.TimedOut) => {},
+        _ => { assert_msg(false, "slow body must return TimedOut") },
+    }
+    assert_eq(read_i64(drained_addr), 1)
+
+    // 9. move-only Drop type: exactly-once destruction on Ok AND TimedOut
+    let tr_tok_ok = timeout[DropToken](mgr, Duration.from_ms(500), || {
+        return DropToken { counter: drops_addr }
+    })
+    match move tr_tok_ok {
+        Ok(move tok) => { drop(move tok) },
+        _ => { assert_msg(false, "DropToken ok must return Ok") },
+    }
+    assert_eq(read_i64(drops_addr), 1)
+
+    let tr_tok_to = timeout[DropToken](mgr, Duration.from_ms(10), || {
+        let end = now_mono_ns() + 60000000
+        while now_mono_ns() < end {}
+        return DropToken { counter: drops_addr }
+    })
+    match move tr_tok_to {
+        Err(TimeoutErr.TimedOut) => {},
+        _ => { assert_msg(false, "DropToken timeout must return TimedOut") },
+    }
+    assert_eq(read_i64(drops_addr), 2)
+
+    // 10. timeout_until(Deadline.none()) runs structurally
+    let tr_none = timeout_until[i64](mgr, Deadline.none(), || { return 77 })
+    match tr_none {
+        Ok(v) => { assert_eq(v, 77) },
+        _ => { assert_msg(false, "timeout_until(none) must return Ok(77)") },
+    }
+
+    // 11. cancellation precedence + shield interaction + bounded shield wakeup
+    let sc_res = scope[void](mgr, Deadline.none(), |children| {
+        let _ = children.spawn(move || {
+            cancel_current()
+            match sleep(Duration.zero()) {
+                Err(SleepErr.Canceled) => { write_i64(cancel_res_addr, 1) },
+                _ => {},
+            }
+            let shield_ok = with_cancel_shield[bool](Duration.from_ms(100), || {
+                return sleep(Duration.zero()).is_ok()
+            })
+            if shield_ok { write_i64(shield_ok_addr, 1) }
+            match sleep(Duration.zero()) {
+                Err(SleepErr.Canceled) => { write_i64(shield_after_addr, 1) },
+                _ => {},
+            }
+        })
+    })
+    assert(sc_res.is_ok())
+    assert_eq(read_i64(cancel_res_addr), 1)
+    assert_eq(read_i64(shield_ok_addr), 1)
+    assert_eq(read_i64(shield_after_addr), 1)
+
+    // P0 regression: bounded cancel shield wakes sleep_until(Deadline.none())
+    let sc_sh = scope[void](mgr, Deadline.none(), |children| {
+        let _ = children.spawn(move || {
+            let st0 = now_mono_ns()
+            let r = with_cancel_shield[bool](Duration.from_ms(15), || {
+                match sleep_until(Deadline.none()) {
+                    Err(SleepErr.Canceled) => { return true },
+                    _ => { return false },
+                }
+            })
+            let elapsed = now_mono_ns() - st0
+            if r && elapsed >= 14000000 && elapsed < 500000000 {
+                write_i64(shield_forever_addr, 1)
+            }
+        })
+    })
+    assert(sc_sh.is_ok())
+    assert_eq(read_i64(shield_forever_addr), 1)
+
+    // 12. borrowed capture inside timeout
+    let captured_val: i64 = 700
+    let tr_borrow = timeout[i64](mgr, Duration.from_ms(500), || {
+        return captured_val + 77
+    })
+    match tr_borrow {
+        Ok(v) => { assert_eq(v, 777) },
+        _ => { assert_msg(false, "borrowed capture timeout must return Ok(777)") },
+    }
+
+    // 13. nested timeout: inner deadline shorter than outer
+    let tr_nested = timeout[i64](mgr, Duration.from_ms(500), || {
+        match timeout[i64](mgr, Duration.from_ms(10), || {
+            let end = now_mono_ns() + 50000000
+            while now_mono_ns() < end {}
+            return 1
+        }) {
+            Err(TimeoutErr.TimedOut) => { return 42 },
+            _ => { return -1 },
+        }
+    })
+    match tr_nested {
+        Ok(v) => { assert_eq(v, 42) },
+        _ => { assert_msg(false, "nested timeout must preserve inner TimedOut -> Ok(42)") },
+    }
+
+    // 14. P1 regression: expired ambient scope deadline reports TimedOut, NOT Canceled
+    let sc_exp = scope[void](mgr, Deadline.after(Duration.from_ms(50)), |children| {
+        let _ = children.spawn(move || {
+            let _ = sleep(Duration.from_ms(80))
+            match timeout[i64](mgr, Duration.from_ms(100), || { return 1 }) {
+                Err(TimeoutErr.TimedOut) => { write_i64(exp_scope_addr, 1) },
+                _ => {},
+            }
+        })
+    })
+    let _ = sc_exp.is_ok()
+    assert_eq(read_i64(exp_scope_addr), 1)
+
+    // 15. P1 regression: trapping body is isolated and returns Err(TimeoutErr.Trapped)
+    let tr_trap = timeout[i64](mgr, Duration.from_ms(500), || {
+        assert_eq(1, 2)
+        return 0
+    })
+    match tr_trap {
+        Err(TimeoutErr.Trapped) => {},
+        _ => { assert_msg(false, "trapping body must return Err(TimeoutErr.Trapped)") },
+    }
+
+    print("ALL KOV-2183A KOVA TESTS PASSED\n")
+}

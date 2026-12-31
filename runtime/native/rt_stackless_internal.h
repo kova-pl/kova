@@ -204,6 +204,9 @@ static inline sl_waitop_frame_t* keel_task_ctx_single_wait(keel_task_ctx_t* ctx)
 void kova_sl_inline_frame_record(bool hit, bool is_free);
 uint64_t kova_sl_inline_frame_hits(void);
 
+/* Internal lookup for per-scope timeout trap isolation (KOV-2183A). */
+bool kova_sl_timeout_trap_has_scope(uintptr_t scope_handle);
+
 typedef struct kova_sl_slab_stats {
     uint64_t task_slab_hits;
     uint64_t task_slab_misses;

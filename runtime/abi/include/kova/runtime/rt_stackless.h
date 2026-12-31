@@ -27,6 +27,7 @@ typedef enum keel_poll_status {
 #define KEEL_CORO_HDR_PINNED        (1u << 2) /* Task pinned to carrier OS thread (affine / !Send / TLS ref) */
 #define KEEL_CORO_HDR_CANCELLING    (1u << 3) /* Frame currently draining cleanups on cancel/destroy */
 #define KEEL_CORO_HDR_COMPLETED     (1u << 4) /* Output already written; destroy only frees storage */
+#define KEEL_CORO_HDR_ISOLATE_TRAPS (1u << 5) /* Isolate synchronous poll-step traps (KOV-2183A timeout) */
 
 typedef enum keel_sl_park_kind {
     KEEL_SL_PARK_NONE     = 0,
@@ -301,10 +302,18 @@ void keel_reactor_wait_fd_release(void* handle);
 
 /* Unbounded cancellation-only stackless sleep initializer (KOV-2183A). */
 keel_coro_frame_hdr_t* keel_sl_sleep_forever_init(keel_task_ctx_t* ctx, int32_t* out);
+
+/* Per-scope trap-flag registration for structured timeout isolation (KOV-2183A). */
+void keel_task_timeout_trap_register(int64_t scope_handle, int64_t trap_flag_addr);
+void keel_task_timeout_trap_unregister(int64_t scope_handle);
 #endif
 
 /* Status code for targets without host timer support (outside KEEL_IO_* 0..15). */
 #define KEEL_SLEEP_UNSUPPORTED 16
+
+/* Non-trapping capability probe for host timer / monotonic clock support.
+ * Returns true on native OS targets and weak false on bare WASM. */
+bool keel_task_sleep_supported(void);
 
 /* Synchronous task sleep entry points (additive KOV-2183A ABI).
  * Lowered in stackless contexts via keel_sl_sleep_init / keel_sl_sleep_forever_init. */
