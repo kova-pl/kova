@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -42,12 +43,25 @@ class Feedback(unittest.TestCase):
         self.invoke(KOVA, "build", HERE / "feedback.kova", "--pgo-strict", "--pgo-strict",
                     error="duplicate option --pgo-strict")
 
-    def test_native_feedback(self):
+    def native(self, *flags):
         exe = self.work / "runtime"
         libs = [BUILD / f"libkova_{name}.a" for name in ("rt", "rt_core", "rt", "crypto_rt")]
+        if sys.platform == "darwin":
+            # Kova archives contain packed pointers that ld cannot chain.
+            flags = (*flags, "-Wl,-no_fixup_chains")
         self.invoke(os.environ.get("CC", "cc"), "-std=c99", "-Wall", "-Wextra", "-Werror",
-                    HERE / "runtime.c", *libs, "-lpthread", "-lm", "-o", exe)
-        (self.work / "counters").write_bytes(self.invoke(exe))
+                    "-I", ROOT / "runtime/abi/include", *flags, HERE / "runtime.c", *libs, "-lpthread", "-lm", "-o", exe)
+        return self.invoke(exe)
+
+    @unittest.skipIf(os.name == "nt", "requires POSIX sanitizer runtimes")
+    def test_sanitizers(self):
+        for mode in ("address,undefined", "thread"):
+            with self.subTest(mode=mode):
+                self.assertEqual(len(self.native("-g", "-fsanitize=" + mode,
+                                                "-fno-sanitize-recover=all")), 64)
+
+    def test_native_feedback(self):
+        (self.work / "counters").write_bytes(self.native())
 
         exe = self.work / "feedback"
         self.invoke(KOVA, "build", "--opt=0", HERE / "feedback.kova", "-o", exe)

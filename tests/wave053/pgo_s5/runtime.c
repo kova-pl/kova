@@ -3,6 +3,53 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <kova/runtime/kova_obs.h>
+#include <kova/runtime/rt_stackless.h>
+
+extern uint64_t keel_monotonic_now_ns(void);
+
+static void resume(void *handle) {
+    (void)handle;
+    (void)keel_sl_sleep_arm(1000000000);
+}
+
+static uint64_t elapsed;
+static void destroy(void *handle) {
+    (void)handle;
+    uint64_t begin = keel_monotonic_now_ns();
+    do {
+        elapsed = keel_monotonic_now_ns() - begin;
+    } while (elapsed < 1000000);
+}
+
+static void *entry(void *arg) { return arg; }
+
+static void test_legacy_drop(void) {
+    const uint8_t run[16] = {1};
+    assert(kova_obs_ring_init(1, run));
+    assert(kova_obs_ring_acquire_worker(1));
+    keel_sl_sched_t *sched = keel_sl_sched_create_local(1);
+    void (*handle[])(void *) = {resume, destroy};
+    assert(sched && keel_sl_sched_spawn(sched, entry, handle) == 0);
+    assert(!keel_sl_sched_wait_idle(sched, (int64_t)keel_monotonic_now_ns() + 10000000));
+    assert(!elapsed);
+    keel_sl_sched_destroy(sched);
+    assert(elapsed);
+    kova_obs_record_t records[64];
+    kova_obs_decoded_snapshot_t snapshot = {.slots = records, .capacity = 64};
+    assert(kova_obs_ring_read_worker_snapshot(1, &snapshot));
+    uint32_t loc = kova_obs_pc_to_loc_rva((uintptr_t)destroy);
+    assert(loc);
+    unsigned ends = 0;
+    for (size_t i = 0; i < snapshot.count; ++i) {
+        if (records[i].event_kind == KOVA_OBS_EV_POLL_END && records[i].loc_id == loc) {
+            assert(records[i].arg0 >= elapsed);
+            ++ends;
+        }
+    }
+    assert(ends == 1);
+    kova_obs_ring_shutdown();
+}
 
 typedef void (*sink_t)(uint32_t, uint32_t, uint32_t, uint64_t);
 extern void kova_pgo_slow_install(sink_t);
@@ -35,6 +82,7 @@ static void record(uint32_t site, uint32_t role, uint32_t field, uint64_t amount
 }
 
 int main(void) {
+    test_legacy_drop();
     assert(kova_pgo_site_enter(0, 1) == 0);
     uintptr_t arena = kova_arena_create_budget(128 * 65536);
     assert(arena);
