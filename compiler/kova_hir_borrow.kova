@@ -587,7 +587,7 @@ fn collect_capture_sources(hir: TypedHir, bs: BorrowState, cap: HirCapture, owne
         collect_local_direct_owners(hir, bs, cap.local_id, sources)
         if sources.len() == 0 { push_unique_local_b(owners, cap.local_id) }
         for i in 0..sources.len() { push_unique_local_b(owners, sources.index_get(i)) }
-    } else if hir.pool.is_callable(cap.type_id) {
+    } else if type_may_hold_callable(hir, cap.type_id) {
         collect_local_direct_owners(hir, bs, cap.local_id, owners)
     }
 }
@@ -664,11 +664,11 @@ fn record_closure_loans(hir: TypedHir, bs: BorrowState, holder: LocalId, expr: E
         }
         for j in 0..hir_i64(ci.capture_len) {
             let cap = hir.captures.index_get(hir_i64(ci.capture_start) + j)
-            // Follow concrete environment edges even after erasure into dyn.
-            if capture_contains_borrow(hir, cap) {
+            // Follow concrete environment edges even after erasure into dyn or by-move callable wrappers.
+            if capture_contains_borrow(hir, cap) || type_may_hold_callable(hir, cap.type_id) {
                 collect_capture_sources(hir, bs, cap, sources)
             }
-            if !cap.by_move && type_may_hold_callable(hir, cap.type_id) {
+            if type_may_hold_callable(hir, cap.type_id) {
                 collect_callback_links(bs.own_states.callbacks, cap.local_id, ids)
             }
             if cap.by_move { continue }
@@ -9236,13 +9236,13 @@ fn check_assignment_callback(hir: TypedHir, bs: BorrowState, id: ExprId) -> void
 }
 
 fn borrow_check_expr_mode(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
-                          consume_value: bool, move_flag: u16) -> BorrowState {
+                          consume_value: bool, move_flag: u32) -> BorrowState {
     return borrow_walk_expr(hir, bs, expr_id, consume_value, move_flag, false)
 }
 
 // A transfer slot consumes even non-affine non-Copy projections such as String.
 fn borrow_walk_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId,
-                    consume_value: bool, move_flag: u16, transfer: bool) -> BorrowState {
+                    consume_value: bool, move_flag: u32, transfer: bool) -> BorrowState {
     if expr_id == HIR_NONE { return bs }
     let e = hir.exprs.index_get(hir_i64(expr_id))
 
@@ -11279,13 +11279,17 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
                 hir.pool.type_row(hir.exprs.index_get(hir_i64(lhs.data0)).type_id).kind == HIR_TY_SLICE_MUT
             let record_cfg_store = is_borrow_store &&
                 !(is_slice_mut_elem_store && hir_type_contains_mut_slice(hir, rhs.type_id))
+            let record_closure_store = type_may_hold_callable(hir, rhs.type_id) &&
+                !(is_slice_mut_elem_store && hir_type_contains_mut_slice(hir, rhs.type_id))
             let mut has_new_owners = false
             let new_owners = DomainVec[LocalId].with_capacity(4)
             defer new_owners.destroy()
             let prev_owners = DomainVec[LocalId].with_capacity(4)
             defer prev_owners.destroy()
-            if record_cfg_store {
+            if record_cfg_store || record_closure_store {
                 collect_local_direct_owners(hir, bs, lhs_root, prev_owners)
+            }
+            if record_cfg_store {
                 collect_expr_loan_owners(hir, bs, rhs_e, true, false, new_owners)
                 let mut ni: i64 = 0
                 while ni < new_owners.len() {
@@ -11309,15 +11313,25 @@ fn commit_assign_ownership(hir: TypedHir, mut bs: BorrowState, st: HirStmt) -> B
                 invalidates: true
             })
             let _ = record_place_access(hir, bs, lhs_e, assign_blk, true)
-            if type_may_hold_callable(hir, rhs.type_id) {
+            let cfg_loans_before = bs.cfg_loans.len()
+            if record_closure_store {
                 record_closure_loans(hir, bs, lhs_root, rhs_e, assign_blk)
             }
-            if has_new_owners {
+            let added_closure_loans = bs.cfg_loans.len() > cfg_loans_before
+            if added_closure_loans && !has_new_owners {
+                let mut ev = bs.cfg_events.index_get(assign_blk)
+                ev.defines = true
+                let mut evs = bs.cfg_events
+                evs.index_set(assign_blk, ev)
+            }
+            if has_new_owners || added_closure_loans {
                 if prev_owners.len() > 0 {
                     let lhs_root_ty = hir.locals.index_get(hir_i64(lhs_root)).type_id
                     bs_record_loans_for_holder_list(hir, bs, lhs_root, prev_owners, assign_blk, HIR_NONE,
                         hir_type_is_mut_slice_view_depth(hir, lhs_root_ty, 0))
                 }
+            }
+            if has_new_owners {
                 bs_record_loans_for_holder_list(hir, bs, lhs_root, new_owners, assign_blk, rhs_e,
                     expr_creates_mut_slice_loan(hir, rhs_e, rhs.type_id))
             }
