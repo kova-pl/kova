@@ -1,9 +1,11 @@
 // verify_cmd: cc -std=c11 -Wall -Wextra -Iruntime/abi/include -Iruntime/native -Iruntime/obs -c runtime/native/rt_sched_tpc.c -o /tmp/c2_tpc.o && python3 -B -m py_compile tests/g11/1d/run_diff_matrix.py && python3 -B scripts/check_cpp_loc_guard.py --enforce --limit 15466 && git diff --check
 #include "rt_sched_tpc.h"
+#include "rt_sched_precise.h"
 #include "kova/runtime/rt_conc.h"
 #include <stdlib.h>
 
-extern int64_t kova_tpc_pump(int64_t manager);
+extern int64_t kova_tpc_pump(int64_t manager, uint64_t end, bool integrated);
+extern int64_t kova_vthread_cleanup_until(int64_t manager, uint64_t end);
 extern int32_t kova_local_sched_step(keel_local_sched_t* local);
 
 // A control packet can be lost after the owner has already entered poll.
@@ -152,8 +154,26 @@ static bool pending(keel_sched_tpc_t* s) {
     return atomic_load(&s->slots[atomic_load(&s->head) % s->capacity].ready);
 }
 
+#ifdef KOVA_RT_TEST_HOOKS
+static KEEL_THREAD_LOCAL uint64_t (*turn_clock)(void);
+void kova_tpc_set_clock(uint64_t (*clock)(void)) { turn_clock = clock; }
+#endif
+
+static uint64_t turn_now(void) {
+#ifdef KOVA_RT_TEST_HOOKS
+    if (turn_clock) return turn_clock();
+#endif
+    return keel_monotonic_now_ns();
+}
+
+static uint64_t phase_end(uint64_t budget) {
+    uint64_t now = turn_now();
+    return UINT64_MAX - now < budget ? UINT64_MAX : now + budget;
+}
+
 static void receive(keel_sched_tpc_t* s) {
-    for (unsigned n = 0; n < 64; ++n) {
+    uint64_t end = phase_end(20000);
+    for (unsigned n = 0; n < 32 && turn_now() < end; ++n) {
         uint64_t head = atomic_load(&s->head);
         slot_t* slot = &s->slots[head % s->capacity];
         if (!atomic_load(&slot->ready)) break;
@@ -162,15 +182,22 @@ static void receive(keel_sched_tpc_t* s) {
         atomic_store(&s->head, head + 1);
         bool cancel = m.discard && s->group && atomic_load(&s->group->cancel);
         (cancel ? m.discard : m.run)(m.payload);
+        if (turn_now() >= end) break;
     }
 }
 
 static int64_t pump(keel_sched_tpc_t* s) {
-    if (!s->local) return kova_tpc_pump(s->manager);
-    int32_t step = kova_local_sched_step(s->local);
-    if (step < 0) return -2;
-    if (step) return 0;
-    return keel_local_sched_stats(s->local).active_tasks ? 1000000 : -1;
+    uint64_t end = phase_end(25000);
+    if (!s->local) return kova_tpc_pump(s->manager, end, false);
+    unsigned n = 0;
+    for (; n < 32 && turn_now() < end; ++n) {
+        int32_t step = kova_local_sched_step(s->local);
+        if (step < 0) return -2;
+        if (!step) break;
+        if (turn_now() >= end) return 0;
+    }
+    if (n) return 0;
+    return keel_local_sched_stats(s->local).active_tasks ? 100000 : -1;
 }
 
 bool kova_tpc_wait_begin(void) {
@@ -197,7 +224,7 @@ bool kova_tpc_io_step(void) {
         void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
         progressed = peer && sched->local_step(peer) > 0;
     }
-    return kova_reactor_local_turn(s->reactor, progressed ? 0 : 1000000);
+    return kova_reactor_local_turn(s->reactor, progressed ? 0 : 100000);
 }
 
 int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
@@ -207,14 +234,19 @@ int32_t kova_sched_shard_drive(keel_sched_tpc_t* s, uint64_t deadline_ns) {
     int64_t delay = pump(s);
     if (delay == -2) { s->driving = false; return -1; }
     uint64_t ns = delay < 0 ? IDLE_POLL_NS : (uint64_t)delay;
-    if (deadline_ns) {
-        uint64_t now = keel_monotonic_now_ns();
-        uint64_t left = deadline_ns > now ? deadline_ns - now : 0;
-        if (ns > left) ns = left;
+    if (!s->local) {
+        int64_t cleaned = kova_vthread_cleanup_until(s->manager, phase_end(10000));
+        if (cleaned < 0) { s->driving = false; return -1; }
+        if (cleaned) ns = 0;
     }
     if (ns) atomic_store(&s->waiting, true);
     uint64_t refs = atomic_load(&s->publishers);
     bool mail = pending(s);
+    uint64_t next = s->local ? kova_local_next_deadline(s->local)
+                             : kova_vthread_next_deadline(s->manager);
+    if (deadline_ns && deadline_ns < next) next = deadline_ns;
+    uint64_t left = kova_precise_delay(turn_now(), next, mail);
+    if (left < ns) ns = left;
     bool done = refs == CLOSED_BIT && !mail && delay == -1;
     if (mail || (refs & CLOSED_BIT && refs != CLOSED_BIT)) ns = 0;
     if (!done && !s->poll_failed && !kova_reactor_local_turn(s->reactor, ns)) {

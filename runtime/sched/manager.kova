@@ -589,8 +589,24 @@ fn manager_join_cleanup(handle: i64, deadline: i64) -> i64 {
     return -2
 }
 
-fn manager_step(manager: usize, stackless: bool) -> i32 {
-    if stackless { return unsafe { kova_sl_local_step(manager_stackless(manager)) } }
+extern "C" fn kova_sl_local_step_until(sl: usize, deadline: u64, cleanup: bool) -> i32
+extern "C" fn kova_sl_local_next_deadline(sl: usize) -> u64
+extern "C" fn kova_local_next_deadline(sched: usize) -> u64
+
+@export("kova_vthread_next_deadline")
+fn manager_next_deadline(handle: i64) -> u64 {
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
+    if manager == 0 || manager_isolated(manager) { return MAX_U64 }
+    let native = unsafe { kova_local_next_deadline(manager_sched(manager)) }
+    let sl = unsafe { kova_sl_local_next_deadline(manager_stackless(manager)) }
+    return if native < sl { native } else { sl }
+}
+
+fn manager_step(manager: usize, stackless: bool, deadline: u64, cleanup: bool) -> i32 {
+    if deadline != MAX_U64 && unsafe { keel_monotonic_now_ns() } >= deadline { return 0 }
+    if stackless { return unsafe { kova_sl_local_step_until(manager_stackless(manager), deadline, cleanup) } }
+    if cleanup { return 0 }
     return unsafe { kova_local_sched_step(manager_sched(manager)) }
 }
 
@@ -604,6 +620,20 @@ fn vthread_can_wait_bounded(handle: i64) -> bool {
 // Remember the next lane across calls, including hosts with a one-step budget.
 @export("keel_vthread_pump")
 fn manager_pump(handle: i64, limit: i64) -> i64 {
+    return pump_steps(handle, limit, MAX_U64, false)
+}
+
+@export("kova_vthread_pump_until")
+fn manager_pump_until(handle: i64, limit: i64, deadline_ns: u64) -> i64 {
+    return pump_steps(handle, limit, deadline_ns, false)
+}
+
+@export("kova_vthread_cleanup_until")
+fn manager_cleanup_until(handle: i64, deadline_ns: u64) -> i64 {
+    return pump_steps(handle, 32, deadline_ns, true)
+}
+
+fn pump_steps(handle: i64, limit: i64, deadline: u64, cleanup: bool) -> i64 {
     let manager = manager_acquire(handle)
     if manager == 0 { return -1 }
     defer manager_release(manager)
@@ -613,15 +643,16 @@ fn manager_pump(handle: i64, limit: i64) -> i64 {
     let mut steps: i64 = 0
     while steps < limit {
         let mut lane = manager_read[bool](manager, M_PUMP_SL)
-        let mut status = manager_step(manager, lane)
+        let mut status = manager_step(manager, lane, deadline, cleanup)
         if status == 0 {
             lane = !lane
-            status = manager_step(manager, lane)
+            status = manager_step(manager, lane, deadline, cleanup)
         }
         if status < 0 { return -1 }
         if status == 0 { break }
         manager_write[bool](manager, M_PUMP_SL, !lane)
         steps += 1
+        if deadline != MAX_U64 && unsafe { keel_monotonic_now_ns() } >= deadline { break }
     }
     return steps
 }
