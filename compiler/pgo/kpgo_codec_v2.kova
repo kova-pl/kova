@@ -198,17 +198,38 @@ fn check_site(r: Site, ptr: i64) -> Result[void, String] {
         let peak = le(s, 16, 8)
         let sum = le(s, 8, 8)
         let mut total: u64 = 0
-        let mut highest: i64 = 0
-        for j in 0..65 {
-            let count = le(s, 26 + j * 8, 8)
-            total = checked_sum(total, count)?
-            if count > 0 { highest = j }
-        }
         let mut bits: i64 = 0
         let mut size = peak
         while size != 0 { size = size >> 1; bits += 1 }
-        if bits != highest || bits > ptr * 8 || peak > sum || (peak == 0 && sum != 0) ||
-            total != le(s, 0, 8) { return Err("kpgo: histogram mass or peak") }
+        if bits > ptr * 8 { return Err("kpgo: histogram peak width") }
+        // One observation must attain a nonzero peak. Cap only the upper
+        // bound, since an overflowing minimum rules out every wire sum.
+        let mut minimum = peak
+        let mut maximum: u64 = 0
+        let mut lower: u64 = 1
+        for j in 0..65 {
+            let count = le(s, 26 + j * 8, 8)
+            total = checked_sum(total, count)?
+            if j == 0 { continue }
+            if j > bits {
+                if count != 0 { return Err("kpgo: bucket above peak") }
+                continue
+            }
+            let mut remaining = count
+            let mut upper = peak
+            if j == bits {
+                if count == 0 { return Err("kpgo: missing peak") }
+                remaining -= 1
+            } else { upper = lower * 2 - 1 }
+            if remaining > (MAX_COUNTER - minimum) / lower { return Err("kpgo: histogram overflow") }
+            minimum += remaining * lower
+            if count > (MAX_COUNTER - maximum) / upper { maximum = MAX_COUNTER }
+            else { maximum += count * upper }
+            if j < bits { lower *= 2 }
+        }
+        if sum < minimum || sum > maximum || total != le(s, 0, 8) {
+            return Err("kpgo: histogram mass or sum")
+        }
         return Ok(void)
     }
     return Err("kpgo: payload length or totals")
