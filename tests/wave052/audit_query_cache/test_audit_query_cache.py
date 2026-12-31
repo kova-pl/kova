@@ -45,6 +45,7 @@ class AuditQueryCacheContractsTest(unittest.TestCase):
         self.assertIn("fn qbuild_atomic_install_output(", qbuild)
         self.assertIn("fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, String]", qbuild)
         self.assertIn('keel_rt_host_realpath("/tmp")', qbuild)
+        self.assertIn('keel_rt_host_realpath("C:\\\\ProgramData")', qbuild)
         self.assertIn('"kova-pub-locks"', qbuild)
         self.assertIn("fn qbuild_try_noop_fastpath_locked(", qbuild)
         self.assertNotIn('".kova-pub-"', qbuild)
