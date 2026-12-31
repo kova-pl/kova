@@ -10,6 +10,10 @@ package stage1.verify.hir_to_smt
 import stage1.kova_hir_invariant_index.{
     InvariantDiscovery, InvariantIndex, build_invariant_index, discover_invariants, invariant_summary, invariant_type_key,
 }
+import stage1.verify.proof_api.{
+    DimensionCoverage, DimensionVerdict, ObligationClass, VerificationCoverage, key_field, stable_operation_id,
+}
+import std.crypto.{blake3_hex}
 import stage1.abi_flags.{CBPIR_FN_BORROW_MUT_SELF}
 import stage1.kova_hir_proof_index.{ModuleProofIndex, ProofTarget, build_module_proof_index}
 import stage1.kova_hir_region_effect.{
@@ -156,7 +160,44 @@ pub struct TrustedPremiseRecord {
     pub span: AstSpan,
 }
 
+pub struct VcOrigin {
+    pub owner_fn_id: u32,
+    pub expr_id: u32,
+    pub stmt_id: u32,
+    pub site_ordinal: u32,
+    pub operation_kind: String,
+    pub operation_id: String,
+    pub instance_id: String,
+    pub path_digest: String,
+    pub obligation_class: ObligationClass,
+}
+
+pub struct IncompleteObligation {
+    pub owner_fn_id: u32,
+    pub dimension: ObligationClass,
+    pub reason: String,
+    pub type_path: String,
+    pub depth: i64,
+    pub span: AstSpan,
+    pub path_condition: String,
+}
+
+fn empty_dimension() -> DimensionCoverage {
+    return DimensionCoverage { verdict: DimensionVerdict.NotApplicable, expected: 0, generated: 0,
+        discharged: 0, failed: 0, incomplete: 0, reason: "no applicable operations" }
+}
+
+fn empty_coverage() -> VerificationCoverage {
+    let d = empty_dimension()
+    return VerificationCoverage { functional: d, runtime_safety: d, termination: d, cleanup_order: d,
+        resource_effects: d, concurrency: d }
+}
+
 pub struct VerifyVcGoal {
+    pub origin: Option[VcOrigin] = None,
+    pub assumption_ids: Option[DomainVec[String]] = None,
+    pub required: bool = true,
+    pub formula_digest: String = "",
     pub fn_name: String,
     pub goal_name: String,
     pub kind: String,
@@ -173,10 +214,16 @@ pub struct VerifyVcGoal {
 
 impl VerifyVcGoal {
     pub fn destroy(self) -> void {
+        if let Some(ids) = self.assumption_ids { ids.drop() }
     }
 }
 
 pub struct FnVerifyBundle {
+    pub instance_id: String = "",
+    pub coverage: Option[VerificationCoverage] = None,
+    pub incomplete: Option[DomainVec[IncompleteObligation]] = None,
+    pub optional_goals: Option[DomainVec[VerifyVcGoal]] = None,
+    pub trivial_true: Option[DomainVec[VcOrigin]] = None,
     pub fn_name: String,
     pub ret_type_name: String,
     pub proof_mode: String,
@@ -194,6 +241,12 @@ pub struct FnVerifyBundle {
 
 impl FnVerifyBundle {
     pub fn destroy(self) -> void {
+        if let Some(items) = self.trivial_true { items.drop() }
+        if let Some(items) = self.incomplete { items.drop() }
+        if let Some(items) = self.optional_goals {
+            for goal in items { goal.destroy() }
+            items.drop()
+        }
         let mut i: i64 = 0
         while i < self.goals.len() {
             self.goals.index_get(i).destroy()
@@ -290,6 +343,10 @@ struct EvaluatedPlace {
 }
 
 struct PendingVc {
+    origin: VcOrigin,
+    path_condition: String,
+    required: bool,
+    assumption_ids: DomainVec[String],
     name: String,
     kind: String,
     detail: String,
@@ -419,6 +476,15 @@ fn copy_state_into(mut dst: SymState, src: SymState) -> void {
 }
 
 struct VerifyCtx {
+    current_expr: u32,
+    current_stmt: u32,
+    current_path: String,
+    expr_ordinals: DomainMap[i64, u32],
+    stmt_ordinals: DomainMap[i64, u32],
+    assertion_ids: DomainVec[String],
+    trivial_true: DomainVec[VcOrigin],
+    incomplete: DomainVec[IncompleteObligation],
+    optional_goals: DomainVec[VerifyVcGoal],
     hir: TypedHir,
     contracts: DomainVec[HirContract],
     script: SmtScript,
@@ -499,6 +565,7 @@ fn destroy_pending_vcs(vcs: DomainVec[PendingVc]) -> void {
         vcs.index_get(i).used_axioms.drop()
         i += 1
     }
+    vcs.drop()
 }
 
 fn logical_function(hir: TypedHir, fid: u32) -> bool {
@@ -567,6 +634,187 @@ fn verify_expr_mentions_ghost(hir: TypedHir, eid: u32, depth: i64) -> bool {
     return false
 }
 
+fn obligation_dimension(kind: String) -> ObligationClass {
+    if kind == "safety" { return ObligationClass.RuntimeSafety }
+    if kind == "bounded_check" || kind == "termination" { return ObligationClass.Termination }
+    if kind == "cleanup_order" { return ObligationClass.CleanupOrder }
+    if kind == "resource_effects" { return ObligationClass.ResourceEffects }
+    if kind == "concurrency" { return ObligationClass.Concurrency }
+    if kind == "premise_consistency" { return ObligationClass.PremiseConsistency }
+    if kind == "optimization_candidate" { return ObligationClass.OptimizationCandidate }
+    return ObligationClass.Functional
+}
+
+fn verdict_priority(v: DimensionVerdict) -> i64 {
+    if v == DimensionVerdict.Error { return 9 }
+    if v == DimensionVerdict.Failed { return 8 }
+    if v == DimensionVerdict.Timeout { return 7 }
+    if v == DimensionVerdict.Unknown { return 6 }
+    if v == DimensionVerdict.Unsupported { return 5 }
+    if v == DimensionVerdict.Premised { return 4 }
+    if v == DimensionVerdict.Bounded { return 3 }
+    if v == DimensionVerdict.Proved { return 2 }
+    if v == DimensionVerdict.NotRequested { return 1 }
+    return 0
+}
+
+fn account_dimension(mut d: DimensionCoverage, status: DimensionVerdict, reason: String,
+                     generated: bool) -> DimensionCoverage {
+    d.expected += 1
+    if generated { d.generated += 1 }
+    if status == DimensionVerdict.Failed { d.failed += 1 }
+    else if status == DimensionVerdict.Proved || status == DimensionVerdict.Bounded ||
+            status == DimensionVerdict.Premised { d.discharged += 1 }
+    else { d.incomplete += 1 }
+    if verdict_priority(status) > verdict_priority(d.verdict) {
+        d.verdict = status
+        d.reason = reason
+    }
+    return d
+}
+
+fn account(mut c: VerificationCoverage, dimension: ObligationClass, status: DimensionVerdict,
+           reason: String, generated: bool) -> VerificationCoverage {
+    if dimension == ObligationClass.RuntimeSafety {
+        c.runtime_safety = account_dimension(c.runtime_safety, status, reason, generated)
+    } else if dimension == ObligationClass.Termination {
+        c.termination = account_dimension(c.termination, status, reason, generated)
+    } else if dimension == ObligationClass.CleanupOrder {
+        c.cleanup_order = account_dimension(c.cleanup_order, status, reason, generated)
+    } else if dimension == ObligationClass.ResourceEffects {
+        c.resource_effects = account_dimension(c.resource_effects, status, reason, generated)
+    } else if dimension == ObligationClass.Concurrency {
+        c.concurrency = account_dimension(c.concurrency, status, reason, generated)
+    } else {
+        c.functional = account_dimension(c.functional, status, reason, generated)
+    }
+    return c
+}
+
+// Outcomes follow the required solver goal order. Missing outcomes are
+// pending, never proof. Optional SAT/timeout leaves the fallback intact.
+pub fn reduce_coverage(bundle: FnVerifyBundle, outcomes: DomainVec[DimensionVerdict]) -> VerificationCoverage {
+    let mut c = empty_coverage()
+    if let Some(items) = bundle.trivial_true {
+        for origin in items {
+            c = account(c, origin.obligation_class, DimensionVerdict.Proved, "trivial_true", false)
+        }
+    }
+    for i in 0..bundle.goals.len() {
+        let goal = bundle.goals.index_get(i)
+        if !goal.required { continue }
+        let mut status = outcomes.get(i) ?? DimensionVerdict.Unknown
+        if status == DimensionVerdict.NotApplicable || status == DimensionVerdict.NotRequested {
+            status = DimensionVerdict.Unknown
+        }
+        let Some(origin) = goal.origin else {
+            c = account(c, obligation_dimension(goal.kind), DimensionVerdict.Unsupported, "missing origin", true)
+            continue
+        }
+        if status == DimensionVerdict.Proved {
+            if bundle.trusted_premises.len() > 0 || bundle.uses_builtin_assume { status = DimensionVerdict.Premised }
+            else if bundle.proof_mode == "bounded" { status = DimensionVerdict.Bounded }
+        }
+        c = account(c, origin.obligation_class, status, goal.goal_name, true)
+    }
+    if let Some(items) = bundle.incomplete {
+        for item in items {
+            c = account(c, item.dimension, DimensionVerdict.Unsupported, item.reason, false)
+        }
+    }
+    if bundle.unsupported_reason != "" {
+        if c.functional.incomplete == 0 {
+            c = account(c, ObligationClass.Functional, DimensionVerdict.Unsupported, bundle.unsupported_reason, false)
+        }
+    }
+    if bundle.proof_mode == "bounded" && verdict_priority(c.termination.verdict) < verdict_priority(DimensionVerdict.Bounded) {
+        c.termination.verdict = DimensionVerdict.Bounded
+        c.termination.reason = "bounded execution"
+    }
+    return c
+}
+
+pub fn coverage_eligible(bundle: FnVerifyBundle, coverage: VerificationCoverage) -> bool {
+    if bundle.instance_id == "" || bundle.unsupported_reason != "" || bundle.proof_mode == "bounded" ||
+       bundle.trusted_premises.len() > 0 || bundle.uses_builtin_assume || bundle.coverage.is_none() { return false }
+    for d in [coverage.functional, coverage.runtime_safety, coverage.termination, coverage.cleanup_order,
+              coverage.resource_effects, coverage.concurrency] {
+        if d.verdict == DimensionVerdict.NotApplicable && d.expected == 0 && d.reason != "" { continue }
+        if d.verdict != DimensionVerdict.Proved || d.expected == 0 || d.discharged != d.expected ||
+           d.incomplete != 0 || d.failed != 0 { return false }
+    }
+    return true
+}
+
+fn operation_name(name: String, statement: bool) -> String {
+    let prefix = if statement { "update." } else { "" }
+    if name == "overflow_add" { return prefix + "add" }
+    if name == "overflow_sub" { return prefix + "sub" }
+    if name == "overflow_mul" { return prefix + "mul" }
+    if name == "overflow_neg" { return "neg" }
+    if name == "index_bounds_store" || name == "index_bounds" { return "index" }
+    if name == "option_is_some" { return "option.some" }
+    if name == "div_by_zero" || name == "division_overflow" { return "div" }
+    if name == "rem_by_zero" { return "rem" }
+    return name
+}
+
+// Invert the function-local traversal once. A shared HIR node has no
+// unique static occurrence and must never be used as rewrite authority.
+fn index_ordinals(nodes: DomainVec[u32], ordinals: DomainMap[i64, u32]) -> void {
+    for i in 0..nodes.len() {
+        let id = hir_i64(nodes.index_get(i))
+        let ordinal = if ordinals.contains(id) { HIR_NONE } else { hir_u32(i) }
+        let _ = ordinals.insert(id, ordinal)
+    }
+}
+
+fn current_origin(ctx: VerifyCtx, name: String, kind: String) -> VcOrigin {
+    let owner = ctx.call_stack.last() ?? ctx.root_fn_id
+    let statement = ctx.current_expr == HIR_NONE
+    let id = if statement { ctx.current_stmt } else { ctx.current_expr }
+    let op = operation_name(name, statement)
+    let mut instance = ""
+    let mut operation = ""
+    let mut ordinal: u32 = HIR_NONE
+    if let Some(module) = ctx.module_index {
+        if let Some(row) = module.functions.get(hir_i64(owner)) {
+            if row.instance.complete { instance = row.instance.concrete_fn_id }
+            let owners = if statement { module.stmt_owner } else { module.expr_owner }
+            if id != HIR_NONE && (owners.get(hir_i64(id)) ?? HIR_NONE) == owner {
+                let ordinals = if statement { ctx.stmt_ordinals } else { ctx.expr_ordinals }
+                if !ordinals.contains(hir_i64(id)) {
+                    index_ordinals(if statement { row.statements } else { row.expressions }, ordinals)
+                }
+                ordinal = ordinals.get(hir_i64(id)) ?? HIR_NONE
+            }
+            if ordinal != HIR_NONE && instance != "" {
+                let tid = if statement {
+                    let stmt = ctx.hir.stmts.index_get(hir_i64(id))
+                    if stmt.kind == HIR_STMT_ASSIGN { ctx.hir.exprs.index_get(hir_i64(stmt.data1)).type_id }
+                    else { stmt.type_id }
+                }
+                    else { ctx.hir.exprs.index_get(hir_i64(id)).type_id }
+                let typed = blake3_hex(key_field(row.body_digest) + key_field(invariant_type_key(ctx.hir, tid)) +
+                    key_field(fmt_i64(ctx.target_ptr_bits)) + key_field(fmt_i64(hir_i64(ordinal))))
+                operation = stable_operation_id(instance, statement, ordinal, op, typed, row.body_digest)
+            }
+        }
+    }
+    return VcOrigin { owner_fn_id: owner, expr_id: ctx.current_expr,
+        stmt_id: if statement { ctx.current_stmt } else { HIR_NONE },
+        site_ordinal: if name == "division_overflow" { 1 } else { 0 },
+        operation_kind: op, operation_id: operation, instance_id: instance,
+        path_digest: blake3_hex(ctx.current_path), obligation_class: obligation_dimension(kind) }
+}
+
+
+fn record_incomplete(ctx: VerifyCtx, dimension: ObligationClass, reason: String, path: String,
+                     depth: i64, span: AstSpan, guard: String) -> void {
+    ctx.incomplete.push(IncompleteObligation { owner_fn_id: ctx.call_stack.last() ?? ctx.root_fn_id,
+        dimension: dimension, reason: reason, type_path: path, depth: depth, span: span, path_condition: guard })
+}
+
 impl VerifyCtx {
     fn fresh_name(mut self, prefix: String) -> (String, VerifyCtx) {
         self.ssa_counter += 1
@@ -631,7 +879,22 @@ impl VerifyCtx {
     }
 
     fn add_vc(self, name: String, kind: String, detail: String, span: AstSpan, goal_expr: String) -> void {
-        if goal_expr == "true" { return }
+        self.record_obligation(current_origin(self, name, kind), name, kind, detail, span, goal_expr, true)
+    }
+
+    fn record_obligation(self, origin: VcOrigin, name: String, kind: String, detail: String,
+                         span: AstSpan, goal_expr: String, required: bool) -> void {
+        if required && goal_expr == "true" {
+            self.trivial_true.push(origin)
+            return
+        }
+        let ids = DomainVec[String].with_capacity(self.script.asserts.len())
+        // The assertion log is append-only. Snapshot the exact prefix before
+        // evaluating any later expressions or postconditions.
+        for i in self.assertion_ids.len()..self.script.asserts.len() {
+            self.assertion_ids.push(blake3_hex(self.script.asserts.index_get(i)))
+        }
+        ids.extend(self.assertion_ids)
         let mut final_goal = goal_expr
         if self.quant_binders.len() > 0 {
             let mut qi = self.quant_binders.len() - 1
@@ -641,7 +904,10 @@ impl VerifyCtx {
                 qi -= 1
             }
         }
-        let pco_kind = if name == "overflow_add" || name == "overflow_sub" || name == "overflow_mul" || name == "overflow_neg" {
+        let pco_kind = if origin.operation_id == "" || origin.owner_fn_id != self.root_fn_id ||
+                          self.in_ghost_eval || self.in_contract_eval || self.in_old_eval { "" }
+        else if name == "option_is_some" { "proved_is_some" }
+        else if name == "overflow_add" || name == "overflow_sub" || name == "overflow_mul" || name == "overflow_neg" {
             "proved_no_overflow"
         } else if name == "index_bounds" || name == "index_bounds_store" {
             "proved_in_bounds"
@@ -649,6 +915,7 @@ impl VerifyCtx {
             "proved_nonzero_div"
         } else { "" }
         self.vcs.push(PendingVc {
+            origin: origin, required: required, assumption_ids: ids, path_condition: self.current_path,
             name: name,
             kind: kind,
             detail: detail,
@@ -851,6 +1118,7 @@ fn check_index_access(mut ctx: VerifyCtx, mut st: SymState, index: SymVal, lengt
         return ("false", ctx.fail_unsupported("unsupported_place_projection: invalid index width or length"))
     }
     let safe = smt_safe_index_bits(index.expr, index.ty.bits, index.ty.signed, length, ctx.target_ptr_bits)
+    ctx.current_path = st.active()
     let goal = smt_implies(st.active(), safe)
     if ctx.in_contract_eval {
         if !ctx.suppress_wd_vcs {
@@ -911,8 +1179,13 @@ fn eval_place(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, stmt_id: u3
             let (iv, ni) = eval_expr(ctx, mut st, e.data1)
             ctx = ni
             if ctx.unsupported != "" { parts.drop(); return (None, ctx) }
+            let saved_expr = ctx.current_expr
+            let saved_path = ctx.current_path
+            ctx.current_expr = eid
             let (safe, ns) = check_index_access(ctx, mut st, iv, parent.len_expr, e.span, for_store)
             ctx = ns
+            ctx.current_expr = saved_expr
+            ctx.current_path = saved_path
             p.kind = PlaceProjectionKind.Index
             p.raw_index = iv.expr
             p.index_bits = iv.ty.bits
@@ -1932,6 +2205,7 @@ fn eval_pattern_match(mut ctx: VerifyCtx, mut st: SymState, pat_id: u32,
 fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv: SymVal,
                   res_tid: TypeId, span: AstSpan) -> (SymVal, VerifyCtx) {
     let active = st.active()
+    ctx.current_path = active
     if op == V_TOK_ANDAND {
         return (sym_bool(smt_and(lv.expr, rv.expr)), ctx)
     }
@@ -2006,7 +2280,13 @@ fn eval_binary_op(mut ctx: VerifyCtx, mut st: SymState, op: i64, lv: SymVal, rv:
             if ctx.in_contract_eval {
                 ctx.add_vc("wd_div_by_zero", "well_definedness", "contract well-definedness: division by zero / signed min overflow check", span, smt_implies(active, safe))
             } else {
-                ctx.add_vc("div_by_zero", "safety", "division by zero / signed min overflow check", span, smt_implies(active, safe))
+                let nonzero = smt_safe_rem(rhs_aligned, bits)
+                ctx.add_vc("div_by_zero", "safety", "division by zero check", span, smt_implies(active, nonzero))
+                if signed {
+                    ctx.current_path = smt_and(active, nonzero)
+                    ctx.add_vc("division_overflow", "safety", "signed minimum divided by -1", span,
+                        smt_implies(smt_and(active, nonzero), safe))
+                }
             }
             st.abort_unless(safe, ctx.in_ghost_eval)
         }
@@ -3246,7 +3526,13 @@ fn loop_rank(mut ctx: VerifyCtx, st: SymState, sid: u32, guard: String,
              before: DomainVec[String], post: bool) -> VerifyCtx {
     let fid = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
     if !post { return eval_rank(ctx, st, fid, sid, guard, "loop_termination_nonneg", before) }
-    if before.len() == 0 { return ctx }
+    if before.len() == 0 {
+        if ctx.proof_mode != "bounded" {
+            record_incomplete(ctx, ObligationClass.Termination, "loop has no decreases clause", "",
+                0, ctx.hir.stmts.index_get(hir_i64(sid)).span, guard)
+        }
+        return ctx
+    }
     let after = DomainVec[String].with_capacity(before.len())
     ctx = eval_rank(ctx, st, fid, sid, guard, "loop_termination_nonneg_post", after)
     ctx.add_vc("loop_termination_decreases", "termination", "loop @decreases must strictly decrease",
@@ -3753,6 +4039,16 @@ fn normal_scope_exit(st: SymState, entered: String) -> String {
 }
 
 fn eval_with_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirExpr) -> (SymVal, VerifyCtx) {
+    let guard = st.active()
+    let (v, next) = eval_with_body(ctx, mut st, expr_id, e)
+    if starts_with(next.unsupported, "incomplete_effect:") {
+        let dimension = if e.data1 == 0 { ObligationClass.Concurrency } else { ObligationClass.ResourceEffects }
+        record_incomplete(next, dimension, next.unsupported, "", 0, e.span, guard)
+    }
+    return (v, next)
+}
+
+fn eval_with_body(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirExpr) -> (SymVal, VerifyCtx) {
     if e.data1 == 0 {
         let (v, out, nc) = eval_block(ctx, st.clone_state(), e.data0)
         ctx = nc
@@ -3859,6 +4155,20 @@ fn execute_scope_cleanup(mut ctx: VerifyCtx, mut st: SymState, base: i64, block_
 }
 
 fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, VerifyCtx) {
+    let expr = ctx.current_expr
+    let stmt = ctx.current_stmt
+    let path = ctx.current_path
+    ctx.current_expr = expr_id
+    ctx.current_path = st.active()
+    let (out, next) = eval_expr_inner(ctx, mut st, expr_id)
+    ctx = next
+    ctx.current_expr = expr
+    ctx.current_stmt = stmt
+    ctx.current_path = path
+    return (out, ctx)
+}
+
+fn eval_expr_inner(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, VerifyCtx) {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() {
         return (sym_void(), ctx)
     }
@@ -3951,6 +4261,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         if op == V_TOK_TILDE { return (sym_scalar("(bvnot " + v1.expr + ")", v1.ty, e.type_id), ctx) }
         if op == V_TOK_MINUS {
             if !ctx.suppress_wd_vcs {
+                ctx.current_path = st.active()
                 let safe = smt_no_overflow_neg(v1.expr, v1.ty.bits, v1.ty.signed)
                 if ctx.in_contract_eval {
                     ctx.add_vc("wd_overflow_neg", "well_definedness", "contract well-definedness: integer negation overflow check", e.span, smt_implies(st.active(), safe))
@@ -4307,6 +4618,17 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
             return (sym_void(), ctx.fail_unsupported("missing Option payload in ??"))
         }
         let tag_v = st.get(ov.prefix + ".tag") ?? { sym_bool(ov.expr) }
+        // The fallback is executable even if the optional tag proof fails.
+        if ov.ty.is_option && !ctx.in_contract_eval && !ctx.in_ghost_eval && !ctx.in_old_eval &&
+           ctx.hir.pool.is_int(e.type_id) && ctx.hir.pool.type_row(ov.hir_tid).kind == HIR_TY_OPT &&
+           ctx.hir.pool.type_row(ov.hir_tid).first == e.type_id {
+            ctx.current_path = st.active()
+            let origin = current_origin(ctx, "option_is_some", "optimization_candidate")
+            if origin.operation_id != "" && origin.owner_fn_id == ctx.root_fn_id {
+                ctx.record_obligation(origin, "option_is_some", "optimization_candidate",
+                    "Option payload is present", e.span, smt_implies(st.active(), tag_v.expr), false)
+            }
+        }
         let some_val = st.get(ov.prefix + ".val") ?? { sym_void() }
         let mut fb_st = st.clone_state()
         defer fb_st.destroy()
@@ -5127,6 +5449,21 @@ fn flush_deferred_update_inv(mut ctx: VerifyCtx, mut st: SymState) -> VerifyCtx 
 }
 
 fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, VerifyCtx) {
+    let expr = ctx.current_expr
+    let stmt = ctx.current_stmt
+    let path = ctx.current_path
+    ctx.current_expr = HIR_NONE
+    ctx.current_stmt = stmt_id
+    ctx.current_path = st.active()
+    let (out, next) = eval_stmt_inner(ctx, mut st, stmt_id)
+    ctx = next
+    ctx.current_expr = expr
+    ctx.current_stmt = stmt
+    ctx.current_path = path
+    return (out, ctx)
+}
+
+fn eval_stmt_inner(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, VerifyCtx) {
     if stmt_id == HIR_NONE || hir_i64(stmt_id) >= ctx.hir.stmts.len() {
         return (st, ctx)
     }
@@ -5931,13 +6268,20 @@ fn walk_invariants(mut ctx: VerifyCtx, mut st: SymState, raw_tid: TypeId,
         }
         if let InvariantDiscovery.Absent = summary.discovery { continue }
         if item.depth > ctx.inv_index.max_materialized_depth || ctx.inv_paths >= ctx.inv_index.max_paths {
+            record_incomplete(ctx, ObligationClass.Functional, "invariant_materialization_budget",
+                item.path, item.depth, site, item.guard)
             return ctx.fail_unsupported("invariant_materialization_budget " + item.path + " depth " + fmt_i64(item.depth))
         }
         ctx.inv_paths += 1
         if let InvariantDiscovery.Incomplete(reason, path, d) = summary.discovery {
             missing = reason + " " + path + " depth " + fmt_i64(d)
         }
-        if item.guard == "false" { continue }
+        if item.guard == "false" {
+            if !assume && summary.has_known_invariant {
+                ctx.add_vc(item.path, "invariant", item.label, site, "true")
+            }
+            continue
+        }
         if item.value.prefix == "" && summary.recursive_scc != "" {
             missing = "recursive_invariant_summary_missing " + item.path
             continue
@@ -6238,6 +6582,9 @@ fn pre_eval_ensures_olds(mut ctx: VerifyCtx, mut st: SymState, eid: u32, depth: 
 }
 
 fn destroy_verify_ctx_resources(ctx: VerifyCtx) -> void {
+    ctx.expr_ordinals.drop()
+    ctx.stmt_ordinals.drop()
+    ctx.assertion_ids.drop()
     ctx.resources.drop()
     ctx.cleanups.drop()
     ctx.active_inv_types.drop()
@@ -6250,6 +6597,16 @@ fn bundle_unsupported_from_ctx(ctx: VerifyCtx, st: SymState, fn_name: String, re
                                fn_fp: String, span: AstSpan, inputs: DomainVec[FnParamSpec],
                                goals: DomainVec[VerifyVcGoal]) -> FnVerifyBundle {
     let reason = ctx.unsupported
+    // Unsupported bodies return no solver scripts. Preserve the disposition
+    // of every required check already seen, including non-functional checks.
+    for vc in ctx.vcs {
+        if vc.required {
+            ctx.incomplete.push(IncompleteObligation { owner_fn_id: vc.origin.owner_fn_id,
+                dimension: vc.origin.obligation_class, reason: reason, type_path: "", depth: 0,
+                span: vc.span, path_condition: vc.path_condition })
+        }
+        vc.assumption_ids.drop()
+    }
     let pmode = ctx.proof_mode
     let used_assume = ctx.uses_builtin_assume
     let tps = ctx.trusted_premises
@@ -6262,6 +6619,8 @@ fn bundle_unsupported_from_ctx(ctx: VerifyCtx, st: SymState, fn_name: String, re
         fn_name: fn_name,
         ret_type_name: ret_type_name,
         proof_mode: pmode,
+        incomplete: Some(ctx.incomplete), optional_goals: Some(ctx.optional_goals),
+        trivial_true: Some(ctx.trivial_true),
         unsupported_reason: reason,
         fn_hir_fingerprint: fn_fp,
         uses_builtin_assume: used_assume,
@@ -6349,6 +6708,12 @@ fn build_with_index(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32
         let dep = build_body_vcs(hir, contracts, work.index_get(i), file_path, unroll_bound, rlimit, ptr_bits, work, index, module, summaries)
         defer dep.destroy()
         i += 1
+        if let Some(items) = dep.trivial_true {
+            if let Some(all) = root.trivial_true { all.extend(items) }
+        }
+        if let Some(items) = dep.incomplete {
+            if let Some(all) = root.incomplete { all.extend(items) }
+        }
         if dep.unsupported_reason != "" {
             root.unsupported_reason = dep.fn_name + ": " + dep.unsupported_reason
             break
@@ -6368,13 +6733,24 @@ fn build_with_index(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32
         root.uses_builtin_assume = root.uses_builtin_assume || dep.uses_builtin_assume
         if dep.proof_mode == "bounded" { root.proof_mode = "bounded" }
     }
+    if let Some(proof_index) = module {
+        let instance = proof_index.functions.index_get(hir_i64(fn_id)).instance
+        if instance.complete { root.instance_id = instance.concrete_fn_id }
+    }
+    return with_pending_coverage(root)
+}
+
+fn with_pending_coverage(mut root: FnVerifyBundle) -> FnVerifyBundle {
+    let pending = DomainVec[DimensionVerdict].new()
+    defer pending.drop()
+    root.coverage = Some(reduce_coverage(root, pending))
     return root
 }
 
 fn unavailable_bundle(hir: TypedHir, fn_id: u32, reason: String) -> FnVerifyBundle {
     let f = hir.funcs.index_get(hir_i64(fn_id))
     let fn_name = hir.pool.sym_text(f.name_sym)
-    return FnVerifyBundle {
+    return with_pending_coverage(FnVerifyBundle {
         fn_name: fn_name,
         ret_type_name: hir.pool.canonical_type_key(f.ret_type),
         proof_mode: "exact",
@@ -6388,7 +6764,7 @@ fn unavailable_bundle(hir: TypedHir, fn_id: u32, reason: String) -> FnVerifyBund
         builtin_assumes: DomainVec[BuiltinAssumeRecord].new(),
         used_axioms: DomainVec[UsedAxiomRecord].new(),
         debug_guards: DomainVec[DebugGuardRecord].new(),
-    }
+    })
 }
 
 fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, file_path: String,
@@ -6409,6 +6785,10 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
     let mut script = SmtScript.new()
     if rlimit > 0 { script.rlimit = rlimit }
     let mut ctx = VerifyCtx {
+        current_expr: HIR_NONE, current_stmt: HIR_NONE, current_path: "true",
+        expr_ordinals: DomainMap[i64, u32].new(), stmt_ordinals: DomainMap[i64, u32].new(),
+        assertion_ids: DomainVec[String].new(), trivial_true: DomainVec[VcOrigin].new(),
+        incomplete: DomainVec[IncompleteObligation].new(), optional_goals: DomainVec[VerifyVcGoal].new(),
         hir: hir,
         contracts: contracts,
         script: script,
@@ -6459,6 +6839,9 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         target_ptr_bits: target_ptr_bits,
     }
     ctx.call_stack.push(fn_id)
+    if hir.bodies.index_get(hir_i64(f.body_id)).may_suspend {
+        record_incomplete(ctx, ObligationClass.Concurrency, "suspension effects unavailable", "", 0, f.span, "true")
+    }
 
     let mut st = SymState.new()
 
@@ -6777,7 +7160,11 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         ctx.script.add_comment("detail: " + eff_detail)
         let smt2 = ctx.script.render_base_prefix(vc.goal_expr, vc.assert_count)
         let efp = hir_vc_expr_fingerprint(fn_fp, vc.name, eff_detail, vc.span)
-        goals.push(VerifyVcGoal {
+        let digest = ctx.script.formula_digest(vc.assert_count, vc.goal_expr,
+            VERIFY_AXIOM_KERNEL_VERSION + "/" + fmt_i64(ctx.target_ptr_bits))
+        let goal = VerifyVcGoal {
+            origin: Some(vc.origin), required: vc.required,
+            assumption_ids: Some(vc.assumption_ids), formula_digest: digest,
             fn_name: fn_name,
             goal_name: vc.name,
             kind: vc.kind,
@@ -6790,7 +7177,9 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
             smt2: smt2,
             params: clone_params(ctx.script.params),
             used_axioms: clone_used_axioms(vc.used_axioms),
-        })
+        }
+        if vc.required { goals.push(goal) }
+        else { ctx.optional_goals.push(goal) }
         vi += 1
     }
 
@@ -6806,6 +7195,8 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         fn_name: fn_name,
         ret_type_name: ret_type_name,
         proof_mode: final_mode,
+        incomplete: Some(ctx.incomplete), optional_goals: Some(ctx.optional_goals),
+        trivial_true: Some(ctx.trivial_true),
         unsupported_reason: "",
         fn_hir_fingerprint: fn_fp,
         uses_builtin_assume: used_assume,

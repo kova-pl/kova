@@ -1,0 +1,159 @@
+package fv_s2_coverage_test
+
+import stage1.kova_hir_model
+import stage1.kova_hir_pool
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.hir_to_smt.{FnVerifyBundle, coverage_eligible, hir_build_fn_vcs, reduce_coverage}
+import stage1.verify.proof_api
+
+// Deliberately give every node the same span. Only HIR ownership and
+// executable traversal order can disambiguate the operations.
+fn span() -> AstSpan {
+    return AstSpan { file_id: 0, line: 1, col: 1, tok_start: 0, tok_end: 1 }
+}
+
+fn param(h: TypedHir, name: String, tid: TypeId) -> ExprId {
+    let sym = h.pool.intern_sym(name)
+    let id = hir_u32(h.params.len())
+    h.params.push(HirParam { name_sym: sym, type_id: tid, is_mut: false, is_move: false,
+        is_self: false, is_callback: false, local_id: id })
+    h.locals.push(HirLocal { local_id: id, name_sym: sym, type_id: tid, is_mut: true,
+        is_param: true, is_unique: false, is_tls_ref: false, is_effects_of_cb: false,
+        closure_id: HIR_NONE, field_proj_id: HIR_NONE, loan_owner_local: HIR_NONE, span: span() })
+    return h.alloc_expr(HIR_EXPR_LOCAL, 0, tid, span(), id, 0, 0, 0)
+}
+
+fn build(h: TypedHir, tail: ExprId) -> FnVerifyBundle {
+    let name = h.pool.intern_sym("sample")
+    h.funcs.push(HirFunc { def_id: 0, name_sym: name, link_sym: name, export_sym: HIR_NONE,
+        owner_type_id: HIR_NONE, impl_id: HIR_NONE, is_pub: true, is_imported: false,
+        is_method: false, is_extern: false, is_const_fn: false, is_comptime: false,
+        is_generic: false, is_poly_witness: false, type_param_start: 0, type_param_len: 0,
+        param_start: 0, param_len: hir_u32(h.params.len()), ret_type: HIR_TID_I64,
+        cbpir_flags: 0, effect_flags: 0, effects_of_param_mask: 0, body_id: 0, span: span() })
+    let root = hir_u32(h.blocks.len())
+    h.blocks.push(HirBlock { block_id: root, stmt_start: 0, stmt_len: hir_u32(h.extra_u32.len()),
+        tail_expr: tail, scope_depth: 1, span: span() })
+    h.bodies.push(HirBody { body_id: 0, sdk_origin: 0, fn_id: 0, root_block: root,
+        local_start: 0, local_len: hir_u32(h.locals.len()), drop_start: 0, drop_len: 0,
+        cfg_block_count: 0, has_defer: false, has_errdefer: false, may_suspend: false,
+        is_poly_witness: false, allow_arena_growth: false, allow_unbounded_arena: false })
+    let yes = h.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span(), 1, 0, 0, 0)
+    h.contracts.push(HirContract { kind: HIR_CONTRACT_ENSURES, owner_id: 0, expr_id: yes,
+        result_local: HIR_NONE, span: span(), source_text: "true", reason: "" })
+    return hir_build_fn_vcs(h, h.contracts, 0, "sample.kova", 0)
+}
+
+fn read(h: TypedHir, name: String) -> ExprId {
+    let a = param(h, name, h.pool.intern_slice(HIR_TID_I64, false))
+    let i = param(h, name + "_index", HIR_TID_I64)
+    return h.alloc_expr(HIR_EXPR_INDEX, 0, HIR_TID_I64, span(), a, i, 0, 0)
+}
+
+@test("same-line reads, compound update and signed division keep distinct check identities")
+fn operations() {
+    let h = TypedHir.new("sample")
+    defer h.destroy()
+    let x = param(h, "x", HIR_TID_I64)
+    let rhs = read(h, "a")
+    h.extra_u32.push(h.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_I64, span(), 18, x, rhs, 0)) // +=
+    let lhs = read(h, "b")
+    let divisor = param(h, "d", HIR_TID_I64)
+    let b = build(h, h.alloc_expr(HIR_EXPR_BINARY, 0, HIR_TID_I64, span(), 47, lhs, divisor, 0)) // /
+    defer b.destroy()
+    assert_msg(b.unsupported_reason == "", b.unsupported_reason)
+    assert(b.instance_id != "")
+    let mut first = ""
+    let mut div = ""
+    let mut count: i64 = 0
+    for g in b.goals {
+        let o = g.origin ?? { assert(false); return }
+        assert(g.required && g.formula_digest != "" && g.assumption_ids.is_some())
+        if g.kind != "safety" { continue }
+        assert(o.owner_fn_id == 0 && o.instance_id == b.instance_id)
+        assert(o.operation_id != "" && o.path_digest != "")
+        if g.goal_name == "division_overflow" {
+            assert(o.site_ordinal == 1 && o.operation_id == div && g.pco_fact_kind == "")
+            continue
+        }
+        assert(g.pco_fact_kind != "" && o.site_ordinal == 0)
+        count += 1
+        if o.operation_kind == "index" {
+            assert(o.expr_id != HIR_NONE && o.stmt_id == HIR_NONE)
+            assert(first != o.operation_id)
+            first = o.operation_id
+        } else if o.operation_kind == "update.add" {
+            assert(o.expr_id == HIR_NONE && o.stmt_id != HIR_NONE)
+        } else {
+            assert(o.operation_kind == "div")
+            div = o.operation_id
+        }
+    }
+    assert(count == 4 && first != "" && div != "")
+}
+
+@test("optional tag checks stay outside required outcomes")
+fn fallback() {
+    let h = TypedHir.new("sample")
+    defer h.destroy()
+    let opt = param(h, "o", h.pool.intern_opt(HIR_TID_I64))
+    let other = param(h, "fallback", HIR_TID_I64)
+    let b = build(h, h.alloc_expr(HIR_EXPR_ORELSE, 0, HIR_TID_I64, span(), opt, other, 0, 0))
+    defer b.destroy()
+    assert_msg(b.unsupported_reason == "", b.unsupported_reason)
+    let candidates = b.optional_goals ?? { assert(false); return }
+    assert_eq(candidates.len(), 1)
+    let g = candidates.index_get(0)
+    let o = g.origin ?? { assert(false); return }
+    assert(!g.required && g.pco_fact_kind == "proved_is_some" && g.goal_name == "option_is_some")
+    assert(o.operation_kind == "option.some" && o.operation_id != "" && o.owner_fn_id == 0)
+    let ObligationClass.OptimizationCandidate = o.obligation_class else { assert(false); return }
+    let outcomes = DomainVec[DimensionVerdict].new()
+    defer outcomes.drop()
+    for goal in b.goals {
+        assert(goal.required && goal.goal_name != "option_is_some")
+        outcomes.push(DimensionVerdict.Proved)
+    }
+    assert(coverage_eligible(b, reduce_coverage(b, outcomes)))
+}
+
+@test("safety failures and incomplete solver outcomes reduce independently of normal return")
+fn verdicts() {
+    let h = TypedHir.new("sample")
+    defer h.destroy()
+    let b = build(h, read(h, "a"))
+    defer b.destroy()
+    let pending = b.coverage ?? { assert(false); return }
+    let DimensionVerdict.Unknown = pending.runtime_safety.verdict else { assert(false); return }
+    assert(!coverage_eligible(b, pending))
+    let results = DomainVec[DimensionVerdict].new()
+    defer results.drop()
+    for g in b.goals {
+        results.push(if g.kind == "safety" { DimensionVerdict.Failed } else { DimensionVerdict.Proved })
+    }
+    let c = reduce_coverage(b, results)
+    let DimensionVerdict.Proved = c.functional.verdict else { assert(false); return }
+    assert(c.functional.discharged > 0)
+    let DimensionVerdict.Failed = c.runtime_safety.verdict else { assert(false); return }
+    assert(c.runtime_safety.failed == 1)
+    assert(c.runtime_safety.generated == 1 && c.runtime_safety.expected == 1)
+    for d in [c.termination, c.cleanup_order, c.resource_effects, c.concurrency] {
+        let DimensionVerdict.NotApplicable = d.verdict else { assert(false); return }
+        assert(d.expected == 0 && d.reason != "")
+    }
+    assert(!coverage_eligible(b, c))
+}
+
+@test("unsupported manager effects are explicitly incomplete")
+fn manager() {
+    let h = TypedHir.new("sample")
+    defer h.destroy()
+    let x = param(h, "x", HIR_TID_I64)
+    h.blocks.push(HirBlock { block_id: 0, stmt_start: 0, stmt_len: 0, tail_expr: x, scope_depth: 2, span: span() })
+    let b = build(h, h.alloc_expr(HIR_EXPR_WITH, 0, HIR_TID_I64, span(), 0, 1, x, 0))
+    defer b.destroy()
+    let c = b.coverage ?? { assert(false); return }
+    let DimensionVerdict.Unsupported = c.resource_effects.verdict else { assert(false); return }
+    assert(c.resource_effects.incomplete == 1 && !coverage_eligible(b, c))
+}
