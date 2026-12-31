@@ -1,0 +1,317 @@
+//! Focused regression tests for 0.5.2 M2 ARM64 ABI fixes:
+//! - M2-BUG-1: `niche_opt` enums (`Option[bool]`, `Option[UnitEnum]`) do not set
+//!   `boolean = true` (avoiding `and_imm1` corruption of `None (2)` -> `Some(false) (0)`)
+//!   and preserve `standalone = !in_aggregate` for Darwin ARM64 1B/2B stack slots.
+//! - M2-BUG-4: `abi_value` and `indirect_c_struct` unwrap `CBPIR_TYF_TRANSPARENT`
+//!   single non-ZST field structs for external C ABI so narrow-int signedness,
+//!   Darwin ARM64 1B/2B stack slots, and transparent `String` match LLVM/Clang.
+
+package compiler_opt_m2_052_fh_arm64_abi_tests
+
+import stage1.direct_aarch64.arm64_abi.{
+    AbiLeaf, abi_stack_slot, abi_transfer, abi_value, indirect_c_struct,
+}
+import stage1.direct_aarch64.arm64_isa.{CodeBuf}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_TY_BOOL, CBPIR_TY_ENUM, CBPIR_TY_I8, CBPIR_TY_I64,
+    CBPIR_TY_OPT, CBPIR_TY_STRING, CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_U16,
+    CBPIR_TY_VOID, CBPIR_TYF_TRANSPARENT, CbpirField, CbpirInternPool, CbpirType,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+fn le_u32(bytes: DomainBytes, off: i64) -> u32 {
+    let mut val: u32 = 0
+    for i in 0..4 {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u32](b) << builtin.truncate[u32](i * 8))
+    }
+    return val
+}
+
+fn has_and_imm1(bytes: DomainBytes) -> bool {
+    let count = bytes.len() / 4
+    for i in 0..count {
+        let inst = le_u32(bytes, i * 4)
+        if (inst & 0xfffffc00) == 0x92400000 {
+            return true
+        }
+    }
+    return false
+}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn struct_type(name_sym: u32, flags: u16, extra_start: u32, extra_len: u32) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: flags, tag_bits: 0, align: 0, name_sym: name_sym,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: extra_start, extra_len: extra_len,
+    }
+}
+
+fn enum_type(name_sym: u32, tag_bits: u16) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_ENUM, flags: 0, tag_bits: tag_bits, align: 0, name_sym: name_sym,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn niche_opt_type(inner_tid: u32, tag_bits: u16) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_OPT, flags: 0, tag_bits: tag_bits, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: inner_tid, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn run_m2_bug1_niche_opt_checks() -> Result[void, String] {
+    let pool = CbpirInternPool.create() catch err { return Err(err) }
+    defer pool.destroy()
+
+    let t_bool = pool.intern_type("bool", prim_type(CBPIR_TY_BOOL)) catch err { return Err(err) }
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8)) catch err { return Err(err) }
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64)) catch err { return Err(err) }
+    let s_e8 = pool.intern_sym("UnitEnum8") catch err { return Err(err) }
+    let s_e16 = pool.intern_sym("UnitEnum16") catch err { return Err(err) }
+    let s_holder = pool.intern_sym("OptHolder") catch err { return Err(err) }
+    let s_f0 = pool.intern_sym("opt") catch err { return Err(err) }
+    let s_f1 = pool.intern_sym("pad") catch err { return Err(err) }
+
+    let t_e8 = pool.intern_type("UnitEnum8", enum_type(s_e8, 8)) catch err { return Err(err) }
+    let t_e16 = pool.intern_type("UnitEnum16", enum_type(s_e16, 16)) catch err { return Err(err) }
+    let t_opt_bool = pool.intern_type("Option[bool]", niche_opt_type(t_bool, 1)) catch err { return Err(err) }
+    let t_opt_e8 = pool.intern_type("Option[UnitEnum8]", niche_opt_type(t_e8, 1)) catch err { return Err(err) }
+    let t_opt_e16 = pool.intern_type("Option[UnitEnum16]", niche_opt_type(t_e16, 2)) catch err { return Err(err) }
+
+    let f_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_f0, type_id: t_opt_bool, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_f1, type_id: t_u8, align: 0, flags: 0 })
+    let t_holder = pool.intern_type("OptHolder", struct_type(s_holder, 0, f_start, 2)) catch err { return Err(err) }
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(err) }
+    defer blob.drop()
+    let cur = CbpirCursor.from_bytes(blob) catch err { return Err(err.message()) }
+
+    // 1. Top-level Option[bool]: boolean MUST be false, standalone MUST be true, Darwin slot 1B.
+    let leaves = DomainVec[AbiLeaf].new()
+    defer leaves.drop()
+    abi_value(cur, leaves, t_opt_bool, 0, false, false) catch err { return Err(err.message()) }
+    if leaves.len() != 1 {
+        return Err("Option[bool] expected 1 leaf, got " + fmt_i64(leaves.len()))
+    }
+    let l0 = leaves.index_get(0)
+    if l0.size != 1 || l0.fp || l0.boolean || l0.signed || !l0.standalone {
+        return Err("Option[bool] leaf attributes wrong")
+    }
+    let slot0 = abi_stack_slot(l0, true)
+    if slot0.size != 1 || slot0.align != 1 || slot0.width != 1 {
+        return Err("Option[bool] Darwin stack slot should be 1/1/1")
+    }
+
+    // 2. Incoming register and stack transfers for Option[bool] MUST NOT emit `and_imm1`.
+    let reg_code = CodeBuf.new()
+    defer reg_code.drop()
+    abi_transfer(reg_code, leaves, true, true, false)
+    if has_and_imm1(reg_code.bytes) {
+        return Err("Option[bool] register transfer must not emit and_imm1")
+    }
+
+    let stack_leaves = DomainVec[AbiLeaf].new()
+    defer stack_leaves.drop()
+    for i in 0..8 {
+        abi_value(cur, stack_leaves, t_i64, builtin.truncate[i32](i * 8), false, false) catch err {
+            return Err(err.message())
+        }
+    }
+    abi_value(cur, stack_leaves, t_opt_bool, 64, false, false) catch err { return Err(err.message()) }
+    let stk_code = CodeBuf.new()
+    defer stk_code.drop()
+    abi_transfer(stk_code, stack_leaves, true, true, false)
+    if has_and_imm1(stk_code.bytes) {
+        return Err("Option[bool] stack transfer must not emit and_imm1")
+    }
+
+    // 3. Option[bool] inside a struct: boolean MUST still be false, standalone MUST be false.
+    let agg_leaves = DomainVec[AbiLeaf].new()
+    defer agg_leaves.drop()
+    abi_value(cur, agg_leaves, t_holder, 0, false, false) catch err { return Err(err.message()) }
+    if agg_leaves.len() != 2 {
+        return Err("OptHolder expected 2 leaves, got " + fmt_i64(agg_leaves.len()))
+    }
+    let a0 = agg_leaves.index_get(0)
+    if a0.size != 1 || a0.boolean || a0.standalone {
+        return Err("OptHolder.opt leaf should be non-boolean, non-standalone 1B")
+    }
+
+    // 4. Option[UnitEnum8] and Option[UnitEnum16]: standalone Darwin 1B/2B stack slots.
+    let e8_leaves = DomainVec[AbiLeaf].new()
+    defer e8_leaves.drop()
+    abi_value(cur, e8_leaves, t_opt_e8, 0, false, false) catch err { return Err(err.message()) }
+    if e8_leaves.len() != 1 { return Err("Option[UnitEnum8] expected 1 leaf") }
+    let le8 = e8_leaves.index_get(0)
+    if le8.size != 1 || le8.boolean || !le8.standalone {
+        return Err("Option[UnitEnum8] leaf attributes wrong")
+    }
+    let se8 = abi_stack_slot(le8, true)
+    if se8.size != 1 || se8.align != 1 || se8.width != 1 {
+        return Err("Option[UnitEnum8] Darwin stack slot should be 1/1/1")
+    }
+
+    let e16_leaves = DomainVec[AbiLeaf].new()
+    defer e16_leaves.drop()
+    abi_value(cur, e16_leaves, t_opt_e16, 0, false, false) catch err { return Err(err.message()) }
+    if e16_leaves.len() != 1 { return Err("Option[UnitEnum16] expected 1 leaf") }
+    let le16 = e16_leaves.index_get(0)
+    if le16.size != 2 || le16.boolean || !le16.standalone {
+        return Err("Option[UnitEnum16] leaf attributes wrong")
+    }
+    let se16 = abi_stack_slot(le16, true)
+    if se16.size != 2 || se16.align != 2 || se16.width != 2 {
+        return Err("Option[UnitEnum16] Darwin stack slot should be 2/2/2")
+    }
+    return Ok(void)
+}
+
+fn run_m2_bug4_transparent_c_abi_checks() -> Result[void, String] {
+    let pool = CbpirInternPool.create() catch err { return Err(err) }
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(err) }
+    let t_bool = pool.intern_type("bool", prim_type(CBPIR_TY_BOOL)) catch err { return Err(err) }
+    let t_i8 = pool.intern_type("i8", prim_type(CBPIR_TY_I8)) catch err { return Err(err) }
+    let t_u16 = pool.intern_type("u16", prim_type(CBPIR_TY_U16)) catch err { return Err(err) }
+    let t_str = pool.intern_type("String", prim_type(CBPIR_TY_STRING)) catch err { return Err(err) }
+
+    let s_wi8 = pool.intern_sym("WrapI8") catch err { return Err(err) }
+    let s_wu16 = pool.intern_sym("WrapU16") catch err { return Err(err) }
+    let s_wbool = pool.intern_sym("WrapBool") catch err { return Err(err) }
+    let s_nested = pool.intern_sym("NestedI8") catch err { return Err(err) }
+    let s_wstr = pool.intern_sym("WrapStr") catch err { return Err(err) }
+    let s_plain = pool.intern_sym("PlainI8") catch err { return Err(err) }
+    let s_z = pool.intern_sym("z") catch err { return Err(err) }
+    let s_v = pool.intern_sym("v") catch err { return Err(err) }
+
+    let f_wi8 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_i8, align: 0, flags: 0 })
+    let t_wi8 = pool.intern_type("WrapI8", struct_type(s_wi8, CBPIR_TYF_TRANSPARENT, f_wi8, 1)) catch err { return Err(err) }
+
+    let f_wu16 = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_z, type_id: t_void, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_u16, align: 0, flags: 0 })
+    let t_wu16 = pool.intern_type("WrapU16", struct_type(s_wu16, CBPIR_TYF_TRANSPARENT, f_wu16, 2)) catch err { return Err(err) }
+
+    let f_wbool = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_bool, align: 0, flags: 0 })
+    let t_wbool = pool.intern_type("WrapBool", struct_type(s_wbool, CBPIR_TYF_TRANSPARENT, f_wbool, 1)) catch err { return Err(err) }
+
+    let f_nested = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_wi8, align: 0, flags: 0 })
+    let t_nested = pool.intern_type("NestedI8", struct_type(s_nested, CBPIR_TYF_TRANSPARENT, f_nested, 1)) catch err { return Err(err) }
+
+    let f_wstr = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_str, align: 0, flags: 0 })
+    let t_wstr = pool.intern_type("WrapStr", struct_type(s_wstr, CBPIR_TYF_TRANSPARENT, f_wstr, 1)) catch err { return Err(err) }
+
+    let f_plain = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_v, type_id: t_i8, align: 0, flags: 0 })
+    let t_plain = pool.intern_type("PlainI8", struct_type(s_plain, 0, f_plain, 1)) catch err { return Err(err) }
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(err) }
+    defer blob.drop()
+    let cur = CbpirCursor.from_bytes(blob) catch err { return Err(err.message()) }
+
+    // 1. Transparent i8: signed=true, size=1, standalone=true, Darwin 1B slot.
+    let l_wi8 = DomainVec[AbiLeaf].new()
+    defer l_wi8.drop()
+    abi_value(cur, l_wi8, t_wi8, 0, true, false) catch err { return Err(err.message()) }
+    if l_wi8.len() != 1 { return Err("WrapI8 expected 1 leaf") }
+    let a_i8 = l_wi8.index_get(0)
+    if a_i8.size != 1 || !a_i8.signed || a_i8.boolean || !a_i8.standalone {
+        return Err("WrapI8 external ABI leaf should unwrap to standalone signed i8")
+    }
+    let s_i8 = abi_stack_slot(a_i8, true)
+    if s_i8.size != 1 || s_i8.align != 1 || s_i8.width != 1 {
+        return Err("WrapI8 Darwin stack slot should be 1/1/1")
+    }
+
+    // 2. Transparent { void, u16 }: ignores ZST, unwraps to standalone unsigned u16, Darwin 2B slot.
+    let l_wu16 = DomainVec[AbiLeaf].new()
+    defer l_wu16.drop()
+    abi_value(cur, l_wu16, t_wu16, 0, true, false) catch err { return Err(err.message()) }
+    if l_wu16.len() != 1 { return Err("WrapU16 expected 1 leaf") }
+    let a_u16 = l_wu16.index_get(0)
+    if a_u16.size != 2 || a_u16.signed || a_u16.boolean || !a_u16.standalone {
+        return Err("WrapU16 external ABI leaf should unwrap to standalone unsigned u16")
+    }
+    let s_u16 = abi_stack_slot(a_u16, true)
+    if s_u16.size != 2 || s_u16.align != 2 || s_u16.width != 2 {
+        return Err("WrapU16 Darwin stack slot should be 2/2/2")
+    }
+
+    // 3. Transparent bool: unwraps to standalone boolean leaf.
+    let l_wbool = DomainVec[AbiLeaf].new()
+    defer l_wbool.drop()
+    abi_value(cur, l_wbool, t_wbool, 0, true, false) catch err { return Err(err.message()) }
+    if l_wbool.len() != 1 { return Err("WrapBool expected 1 leaf") }
+    let a_bool = l_wbool.index_get(0)
+    if a_bool.size != 1 || !a_bool.boolean || a_bool.signed || !a_bool.standalone {
+        return Err("WrapBool external ABI leaf should unwrap to standalone bool")
+    }
+
+    // 4. Nested transparent struct unwraps transitively to i8.
+    let l_nested = DomainVec[AbiLeaf].new()
+    defer l_nested.drop()
+    abi_value(cur, l_nested, t_nested, 0, true, false) catch err { return Err(err.message()) }
+    if l_nested.len() != 1 { return Err("NestedI8 expected 1 leaf") }
+    let a_nested = l_nested.index_get(0)
+    if a_nested.size != 1 || !a_nested.signed || !a_nested.standalone {
+        return Err("NestedI8 external ABI leaf should unwrap transitively to signed i8")
+    }
+
+    // 5. Transparent String wrapper is passed as a single C pointer, not indirect struct.
+    let ind = indirect_c_struct(cur, t_wstr) catch err { return Err(err.message()) }
+    if ind { return Err("WrapStr must not be classified as indirect C struct") }
+    let l_wstr = DomainVec[AbiLeaf].new()
+    defer l_wstr.drop()
+    abi_value(cur, l_wstr, t_wstr, 0, true, false) catch err { return Err(err.message()) }
+    if l_wstr.len() != 1 || l_wstr.index_get(0).size != 8 {
+        return Err("WrapStr external ABI leaf should be 1x8B GP pointer")
+    }
+
+    // 6. Non-transparent struct { i8 } stays a C struct (non-standalone GP leaf, not signed i8).
+    let l_plain = DomainVec[AbiLeaf].new()
+    defer l_plain.drop()
+    abi_value(cur, l_plain, t_plain, 0, true, false) catch err { return Err(err.message()) }
+    if l_plain.len() != 1 { return Err("PlainI8 expected 1 leaf") }
+    let a_plain = l_plain.index_get(0)
+    if a_plain.signed || a_plain.standalone {
+        return Err("PlainI8 (non-transparent) must not unwrap to standalone signed i8")
+    }
+    return Ok(void)
+}
+
+@test
+fn test_m2_bug1_niche_opt_arm64_abi() {
+    match run_m2_bug1_niche_opt_checks() {
+        Ok(_) => {},
+        Err(msg) => assert(false, msg),
+    }
+}
+
+@test
+fn test_m2_bug4_transparent_struct_arm64_abi() {
+    match run_m2_bug4_transparent_c_abi_checks() {
+        Ok(_) => {},
+        Err(msg) => assert(false, msg),
+    }
+}

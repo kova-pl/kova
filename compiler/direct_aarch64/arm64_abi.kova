@@ -73,6 +73,17 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
         return Ok(void)
     }
     let t = cur.type_row(tid)?
+    if t.kind == CBPIR_TY_OPT && cur.niche_opt(tid) {
+        let inner = cur.type_row(t.first)?
+        if inner.kind == CBPIR_TY_BOOL {
+            out.push(scalar_leaf(off, 1, false, false, false, !in_aggregate))
+        } else if inner.kind == CBPIR_TY_ENUM {
+            out.push(scalar_leaf(off, enum_tag_size(inner.tag_bits), false, false, false, !in_aggregate))
+        } else {
+            flatten(cur, out, t.first, off, limit, in_aggregate)?
+        }
+        return Ok(void)
+    }
     if l.is_scalar {
         out.push(scalar_leaf(off, l.size, l.is_float, t.kind == CBPIR_TY_BOOL, l.is_signed, !in_aggregate))
     } else if l.is_text {
@@ -113,9 +124,11 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
             }
         }
     } else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES {
-        if !cur.nullable_opt(tid) && !cur.niche_opt(tid) {
-            out.push(scalar_leaf(off, 1, false, true, false, false))
+        if cur.nullable_opt(tid) {
+            flatten(cur, out, t.first, off, limit, in_aggregate)?
+            return Ok(void)
         }
+        out.push(scalar_leaf(off, 1, false, true, false, false))
         flatten(cur, out, t.first, off + (cur.sum_offset(tid, false)?), limit, true)?
         if t.kind == CBPIR_TY_RES {
             flatten(cur, out, t.second, off + (cur.sum_offset(tid, true)?), limit, true)?
@@ -160,13 +173,40 @@ pub fn fn_uses_large_agg_abi(cur: CbpirCursor, fd: CbpirFuncDecl) -> Result[bool
     return direct_fn_uses_large_agg_abi(cur, fd)
 }
 
+fn unwrap_transparent_c_struct(cur: CbpirCursor, tid: u32) -> Result[u32, DirectError] {
+    let mut cur_tid = tid
+    let fields = DomainVec[StructPhysicalField].new()
+    defer fields.drop()
+    for _ in 0..64 {
+        if cur_tid == CBPIR_NONE { return Ok(cur_tid) }
+        let t = cur.type_row(cur_tid)?
+        if t.kind != CBPIR_TY_STRUCT || (t.flags & CBPIR_TYF_TRANSPARENT) == 0 {
+            return Ok(cur_tid)
+        }
+        fields.clear()
+        let _ = cur.struct_physical_fields(t, 0, direct_data_layout_for_abi(DirectAbi.Aapcs64Darwin), fields)?
+        let mut non_zst: i64 = 0
+        let mut inner_tid = CBPIR_NONE
+        for i in 0..fields.len() {
+            let f = fields.index_get(i)
+            if f.size == 0 { continue }
+            non_zst += 1
+            if non_zst == 1 { inner_tid = f.type_id }
+        }
+        if non_zst != 1 { return Ok(cur_tid) }
+        cur_tid = inner_tid
+    }
+    return Ok(cur_tid)
+}
+
 pub fn indirect_c_struct(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
-    if tid == CBPIR_NONE || (cur.type_row(tid)?).kind != CBPIR_TY_STRUCT { return Ok(false) }
-    let l = cur.type_layout(tid)?
+    let eff = unwrap_transparent_c_struct(cur, tid)?
+    if eff == CBPIR_NONE || (cur.type_row(eff)?).kind != CBPIR_TY_STRUCT { return Ok(false) }
+    let l = cur.type_layout(eff)?
     if !abi_native_memory(AbiTarget.Aarch64Darwin, l.size) { return Ok(false) }
     let fields = DomainVec[AbiLeaf].new()
     defer fields.drop()
-    flatten(cur, fields, tid, 0, 5, true)?
+    flatten(cur, fields, eff, 0, 5, true)?
     return Ok(!homogeneous(fields, 0, l.size))
 }
 
@@ -174,14 +214,15 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
                  external: bool, result: bool) -> Result[void, DirectError] {
     let off = builtin.to[i64](slot)
     if result && cur.is_void(tid) { return Ok(void) }
-    if tid == CBPIR_NONE || (external && cur.is_text(tid)) {
+    let eff_tid = if external { unwrap_transparent_c_struct(cur, tid)? } else { tid }
+    if eff_tid == CBPIR_NONE || (external && cur.is_text(eff_tid)) {
         out.push(gp_leaf(off, 8))
-    } else if external && (cur.type_row(tid)?).kind == CBPIR_TY_STRUCT {
-        let sl = cur.type_layout(tid)?
+    } else if external && (cur.type_row(eff_tid)?).kind == CBPIR_TY_STRUCT {
+        let sl = cur.type_layout(eff_tid)?
         let size = sl.size
         let fields = DomainVec[AbiLeaf].new()
         defer fields.drop()
-        flatten(cur, fields, tid, off, 5, true)?
+        flatten(cur, fields, eff_tid, off, 5, true)?
         if homogeneous(fields, off, size) {
             for i in 0..fields.len() { out.push(fields.index_get(i)) }
         } else if !abi_native_memory(AbiTarget.Aarch64Darwin, size) {
@@ -193,16 +234,16 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
                 if size > 8 { out.push(gp_leaf(off + 8, 8)) }
             }
         } else { return Err(DirectError.Encode("unstaged indirect C aggregate")) }
-    } else if external && (cur.type_row(tid)?).kind == CBPIR_TY_ENUM {
-        let et = cur.type_row(tid)?
+    } else if external && (cur.type_row(eff_tid)?).kind == CBPIR_TY_ENUM {
+        let et = cur.type_row(eff_tid)?
         if (cur.union_capacity(et, 0)?) == 0 {
             out.push(scalar_leaf(off, enum_tag_size(et.tag_bits), false, false, false, true))
         } else {
-            flatten(cur, out, tid, off, if result { 17 } else { 513 }, false)?
+            flatten(cur, out, eff_tid, off, if result { 17 } else { 513 }, false)?
         }
     } else {
         // Seventeen leaves always force sret, regardless of the GP/FP split.
-        flatten(cur, out, tid, off, if result { 17 } else { 513 }, false)?
+        flatten(cur, out, eff_tid, off, if result { 17 } else { 513 }, false)?
     }
     if out.len() > 512 { return Err(DirectError.Fallback("huge flattened parameter leaf count")) }
     return Ok(void)
