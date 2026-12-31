@@ -185,4 +185,8 @@ keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_
 
 void keel_obs_flight_detach(keel_flight_carrier_state_t* state) {
     atomic_store_explicit(&state->registered, 0u, memory_order_release);
+    if (flight_binding.lease) {
+        pthread_setspecific(flight_key, NULL);
+        flight_unregister(&flight_binding);
+    }
 }

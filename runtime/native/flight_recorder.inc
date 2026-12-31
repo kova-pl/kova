@@ -25,14 +25,14 @@ static uint64_t flight_monotonic_now(void) {
 enum { FLIGHT_WAITS = 4096 };
 typedef struct {
     _Atomic unsigned head, tail;
+    _Atomic uint64_t lease;
     uint64_t sequence;
     _Atomic uint64_t loss_seq;
     obs_lock_lifecycle_t events[256];
 } flight_queue_t;
 typedef struct {
-    uint64_t generation, salt, observed_loss;
+    uint64_t generation, salt;
     unsigned version, capacity;
-    _Atomic unsigned registered;
     _Atomic uint64_t lock_tracking_overflow;
     obs_lock_cell_t cells[65536];
     _Atomic uint64_t waits[FLIGHT_WAITS], parked[FLIGHT_WAITS], waiter[FLIGHT_WAITS];
@@ -41,6 +41,18 @@ typedef struct {
 } flight_registry_t;
 
 static void flight_collect_edges(void);
+static void flight_unregister(void* binding);
+static _Thread_local struct flight_binding {
+    uint64_t generation, lease;
+    unsigned index;
+} flight_binding;
+static pthread_key_t flight_key;
+static pthread_once_t flight_key_once = PTHREAD_ONCE_INIT;
+static bool flight_key_ready;
+
+static void flight_create_key(void) {
+    flight_key_ready = pthread_key_create(&flight_key, flight_unregister) == 0;
+}
 static uint64_t flight_next_id(void);
 typedef struct flight_writer {
     keel_obs_shm_oob_handle_t* handle;
@@ -327,6 +339,7 @@ static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
         out->hdr->carriers[i].carrier_id = i;
     __atomic_store_n(&out->hdr->magic, KEEL_OBS_SHM_MAGIC, __ATOMIC_RELEASE);
     if (out == &process_flight) {
+        pthread_once(&flight_key_once, flight_create_key);
         long cpus = sysconf(_SC_NPROCESSORS_ONLN);
         unsigned cap = cpus > 128 && cpus <= 2048 ? (unsigned)cpus * 2 : 256;
         flight_registry_t* r = calloc(1, sizeof(*r) + cap * sizeof(flight_queue_t));
@@ -486,24 +499,78 @@ static void flight_loss(flight_registry_t* r) {
     atomic_fetch_add(&r->lock_tracking_overflow, 1);
 }
 
-static void flight_enqueue(flight_registry_t* r, obs_lock_lifecycle_t ev) {
-    static _Thread_local uint64_t binding;
-    static _Thread_local unsigned index;
-    if (binding != r->generation) {
-        binding = r->generation;
-        index = atomic_fetch_add(&r->registered, 1);
+// A retired queue cannot be claimed until the sole consumer has drained
+// the final release-published head. The consumer is serialized by flight_lock.
+#define FLIGHT_RETIRED UINT64_MAX
+static void flight_drain(flight_registry_t* r, flight_queue_t* q) {
+    bool retired = atomic_load_explicit(&q->lease, memory_order_acquire) == FLIGHT_RETIRED;
+    unsigned tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
+    unsigned head = atomic_load_explicit(&q->head, memory_order_acquire);
+    while (tail != head) {
+        obs_lock_lifecycle_t e = q->events[tail++ % 256];
+        unsigned index = e.task_id % FLIGHT_WAITS;
+        if (e.action == KEEL_FLIGHT_MUTEX_WAIT && r->waits[index] == e.wait_gen)
+            r->graph[index] = e;
     }
-    if (index >= r->capacity) { flight_loss(r); return; }
-    flight_queue_t* q = &r->queues[index];
+    atomic_store_explicit(&q->tail, tail, memory_order_release);
+    if (retired) atomic_store_explicit(&q->lease, 0, memory_order_release);
+}
+
+static void flight_unregister(void* binding) {
+    struct flight_binding* b = binding;
+    if (!b->lease) return;
+    // TLS never retains a registry pointer across close/reopen.
+    flight_writer_t* w = flight_pin(&process_flight);
+    flight_registry_t* r = w ? w->registry : NULL;
+    if (r && b->generation == r->generation && b->index < r->capacity) {
+        flight_queue_t* q = &r->queues[b->index];
+        uint64_t expected = b->lease;
+        if (atomic_compare_exchange_strong(&q->lease, &expected, FLIGHT_RETIRED) &&
+            pthread_mutex_trylock(&flight_lock) == 0) {
+            flight_drain(r, q);
+            pthread_mutex_unlock(&flight_lock);
+        }
+    }
+    if (w) flight_unpin(w);
+    b->lease = 0;
+}
+
+static flight_queue_t* flight_producer(flight_registry_t* r) {
+    struct flight_binding* b = &flight_binding;
+    if (b->lease && b->generation == r->generation && b->index < r->capacity &&
+        atomic_load(&r->queues[b->index].lease) == b->lease)
+        return &r->queues[b->index];
+    if (!flight_key_ready || pthread_setspecific(flight_key, b)) return NULL;
+    uint64_t lease = flight_next_id();
+    for (unsigned i = 0; i < r->capacity; ++i) {
+        unsigned index = (lease + i) % r->capacity;
+        flight_queue_t* q = &r->queues[index];
+        uint64_t empty = 0;
+        if (!atomic_compare_exchange_strong(&q->lease, &empty, lease)) continue;
+        *b = (struct flight_binding){r->generation, lease, index};
+        return q;
+    }
+    return NULL;
+}
+
+static void flight_enqueue(flight_registry_t* r, obs_lock_lifecycle_t ev) {
+    flight_queue_t* q = flight_producer(r);
+    if (!q) goto lost;
     ev.seq = ++q->sequence;
     unsigned head = atomic_load_explicit(&q->head, memory_order_relaxed);
     if (head - atomic_load_explicit(&q->tail, memory_order_acquire) >= 256) {
         atomic_store(&q->loss_seq, ev.seq);
-        flight_loss(r);
-        return;
+        goto lost;
     }
     q->events[head % 256] = ev;
     atomic_store_explicit(&q->head, head + 1, memory_order_release);
+    return;
+lost:
+    // Ownership changes and retirements already update the canonical cells.
+    // Only a lost wait/park can leave a live wait without usable evidence.
+    if (ev.wait_gen)
+        atomic_compare_exchange_strong(&r->waits[ev.task_id % FLIGHT_WAITS], &ev.wait_gen, 0);
+    flight_loss(r);
 }
 
 static bool flight_held(obs_lock_cell_t* c, uintptr_t key, obs_lock_lifecycle_t* e) {
@@ -530,7 +597,13 @@ static void flight_track(flight_registry_t* r, uintptr_t key, uint64_t task,
     bool acquire = action == KEEL_FLIGHT_MUTEX_ACQUIRE;
     bool init = action == KEEL_FLIGHT_MUTEX_INIT;
     obs_lock_cell_t* c = match ? match : (init || acquire ? available : NULL);
-    if (!c) { flight_loss(r); return; }
+    if (!c) {
+        if (task && r->waiter[task % FLIGHT_WAITS] == task &&
+            (action == KEEL_FLIGHT_MUTEX_WAIT || action == KEEL_FLIGHT_MUTEX_RETIRE))
+            r->waits[task % FLIGHT_WAITS] = 0;
+        flight_loss(r);
+        return;
+    }
     obs_lock_lifecycle_t e = {.mono_ns=flight_monotonic_now(), .task_id=task, .task_incarnation=task,
         .resource_id=(uint64_t)(c - r->cells) + 1, .action=action, .site_id=site};
     if (action == KEEL_FLIGHT_MUTEX_WAIT || action == KEEL_FLIGHT_MUTEX_RETIRE ||
@@ -551,6 +624,7 @@ static void flight_track(flight_registry_t* r, uintptr_t key, uint64_t task,
             flight_enqueue(r, e);
             return;
         }
+        if (r->waiter[index] == task) atomic_store(wait, 0);
         if (!flight_held(c, key, &e) || (generation && e.resource_gen != generation) ||
             (expected && expected != e.observed_owner)) return;
         e.site_id = site; // Wait events carry the waiting site, not the hold site.
@@ -627,24 +701,8 @@ static void flight_collect_edges(void) {
     flight_writer_t* w = process_flight_writer;
     flight_registry_t* r = w ? w->registry : NULL;
     if (!r) goto done;
-    unsigned count = atomic_load(&r->registered);
-    for (unsigned i = 0; i < count && i < r->capacity; ++i) {
-        flight_queue_t* q = &r->queues[i];
-        unsigned tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
-        unsigned head = atomic_load_explicit(&q->head, memory_order_acquire);
-        while (tail != head) {
-            obs_lock_lifecycle_t e = q->events[tail++ % 256];
-            unsigned index = e.task_id % FLIGHT_WAITS;
-            if (e.action == KEEL_FLIGHT_MUTEX_WAIT && r->waits[index] == e.wait_gen)
-                r->graph[index] = e;
-        }
-        atomic_store_explicit(&q->tail, tail, memory_order_release);
-    }
-    uint64_t loss = r->lock_tracking_overflow;
-    if (loss != r->observed_loss) {
-        memset(r->graph, 0, sizeof(r->graph));
-        r->observed_loss = loss;
-    }
+    for (unsigned i = 0; i < r->capacity; ++i)
+        if (atomic_load(&r->queues[i].lease)) flight_drain(r, &r->queues[i]);
     keel_obs_shm_header_t* hdr = w->handle->hdr;
     keel_obs_shm_lock_edge_t edges[KEEL_OBS_MAX_LOCK_EDGES];
     uint32_t n = 0;

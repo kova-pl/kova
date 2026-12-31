@@ -328,6 +328,36 @@ static void test_fatal_during_projection(keel_obs_shm_header_t* mapping) {
     assert(!(mapping->edge_sequence & 1));
 }
 
+static void* short_producer(void* lock) {
+    keel_obs_flight_comutex(lock, 71, KEEL_FLIGHT_MUTEX_WAIT);
+    keel_obs_flight_comutex(lock, 71, KEEL_FLIGHT_MUTEX_PARK);
+    return NULL;
+}
+
+static void test_producer_reuse(keel_obs_shm_header_t* mapping) {
+    flight_registry_t* r = atomic_load(&process_flight_writer)->registry;
+    uint64_t before = r->lock_tracking_overflow;
+    int lock = 0;
+    keel_obs_flight_comutex(&lock, 70, KEEL_FLIGHT_MUTEX_ACQUIRE);
+    for (unsigned i = 0; i < r->capacity + 32; ++i) {
+        pthread_t t;
+        assert(!pthread_create(&t, NULL, short_producer, &lock));
+        assert(!pthread_join(t, NULL));
+    }
+    assert(r->lock_tracking_overflow == before);
+    flight_collect_edges();
+    assert(mapping->lock_edge_count == 1 && mapping->lock_edges[0].waiter_task_id_gen == 71);
+    // Overflow the main producer. The exited producer's live edge survives.
+    for (unsigned i = 0; i < 300; ++i)
+        keel_obs_flight_comutex(&lock, 72, KEEL_FLIGHT_MUTEX_WAIT);
+    assert(r->lock_tracking_overflow > before);
+    flight_collect_edges();
+    assert(mapping->lock_edge_count == 1 && mapping->lock_edges[0].waiter_task_id_gen == 71);
+    keel_obs_flight_comutex(&lock, 70, KEEL_FLIGHT_MUTEX_RELEASE);
+    flight_collect_edges();
+    assert(!mapping->lock_edge_count);
+}
+
 static void test_process_recorder(const char* dir, const char* path) {
     assert(unsetenv("KEEL_OBS_FLIGHT_RECORDER") == 0);
     keel_obs_flight_start();
@@ -337,6 +367,7 @@ static void test_process_recorder(const char* dir, const char* path) {
     assert(fd >= 0);
     test_fatal_during_secondary_close(mapping);
     test_edge_removal_during_fatal(mapping);
+    test_producer_reuse(mapping);
     test_bounded_owners(mapping);
     test_fatal_during_projection(mapping);
     flight_start_watchdog(mapping);
