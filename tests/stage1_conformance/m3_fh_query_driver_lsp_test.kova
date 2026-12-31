@@ -395,6 +395,60 @@ fn test_r1_serial_file_order_and_dep_imports_invalidation() {
     assert_msg(db.stats().artifact_recomputes >= 1, "serial query_pkg_artifact must recompute after dependency_imports mutation")
 }
 
+@test("M3-R2-P1: upstream dependency_imports mutation invalidates downstream B serial exports and artifact")
+fn test_r2_upstream_dep_imports_invalidation() {
+    let db = QueryDb.new(); defer db.destroy()
+    let fa = db.register_file("/virtual/r2_up_a.kova", "package up_a\npub fn val() -> i64 { return 7 }\n", 0, -1)
+    let fb = db.register_file("/virtual/r2_dn_b.kova", "package dn_b\nimport up_a\npub fn use_val() -> i64 { return up_a.val() }\n", 0, -1)
+
+    let files_a = DomainVec[u32].new(); defer files_a.destroy(); files_a.push(fa)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+    let pid_a = db.register_package("up_a", files_a, empty_deps)
+
+    let files_b = DomainVec[u32].new(); defer files_b.destroy(); files_b.push(fb)
+    let deps_b = DomainVec[u32].new(); defer deps_b.destroy(); deps_b.push(pid_a)
+    let pid_b = db.register_package("dn_b", files_b, deps_b)
+
+    let _ea = db.query_pkg_exports(pid_a)
+    let _eb = db.query_pkg_exports(pid_b)
+    let _ab = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "initial B artifact failed: " + msg)
+        return
+    }
+    let rev_before = db.revision()
+
+    // 1. Mutate upstream A's dependency_imports at the same revision -> querying B exports must invalidate both A and B.
+    db.reset_stats()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "up_alias_1",
+        package: "ki_10.up_alias_1"
+    })
+    assert_eq(db.revision(), rev_before)
+    let _eb2 = db.query_pkg_exports(pid_b)
+    assert_msg(db.stats().exports_recomputes >= 2, "mutating upstream A dependency_imports must recompute both A and B exports")
+    let _ab2 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "recomputed B artifact after exports failed: " + msg)
+        return
+    }
+    assert_msg(db.stats().artifact_recomputes >= 1, "B artifact must recompute after upstream A exports invalidation")
+
+    // 2. Mutate upstream A's dependency_imports again at the same revision -> querying B artifact directly must also invalidate!
+    db.reset_stats()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "up_alias_2",
+        package: "ki_11.up_alias_2"
+    })
+    assert_eq(db.revision(), rev_before)
+    let _ab3 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "direct B artifact after upstream mutation failed: " + msg)
+        return
+    }
+    assert_msg(db.stats().exports_recomputes >= 2, "direct B artifact query must recompute both A and B exports")
+    assert_msg(db.stats().artifact_recomputes >= 1, "direct B artifact query must recompute B artifact")
+}
+
 @test("M3-R1-P1: POSIX literal backslash filenames remain distinct from slash paths in LSP and QueryDb")
 fn test_r1_posix_backslash_filename_distinct() {
     if unsafe { keel_rt_host_os() } == "windows" { return }

@@ -1397,7 +1397,28 @@ impl QueryDb {
         let idx = qdb_i64(pkg_id)
         if idx < 0 || idx >= self.pkgs.len() { return false }
         if self.pkgs.index_get(idx).file_order_changed { return false }
-        return self.pkg_dep_imports_current(pkg_id, deps)
+        if !self.pkg_dep_imports_current(pkg_id, deps) { return false }
+        // Verify transitive upstream packages have no un-recomputed file-order
+        // or dependency-import mutations before accepting a fast path.
+        let upstream = self.collect_upstream_packages(pkg_id)
+        defer upstream.destroy()
+        let mut ui: i64 = 0
+        while ui < upstream.len() {
+            let up_id = upstream.index_get(ui)
+            let up_idx = qdb_i64(up_id)
+            if up_idx < 0 || up_idx >= self.pkgs.len() { return false }
+            if self.pkgs.index_get(up_idx).file_order_changed { return false }
+            let up_ee = self.pkg_exports.index_get(up_idx)
+            if up_ee.has_exports && !self.pkg_dep_imports_current(up_id, up_ee.meta.deps) {
+                return false
+            }
+            let up_he = self.pkg_hirs.index_get(up_idx)
+            if up_he.has_hir && !self.pkg_dep_imports_current(up_id, up_he.meta.deps) {
+                return false
+            }
+            ui += 1
+        }
+        return true
     }
 
     fn query_pkg_exports_checked(self, pkg_id: u32) -> Option[u64] {
@@ -1408,7 +1429,8 @@ impl QueryDb {
         }
         let rev = self.revision()
         let mut ee = self.pkg_exports.index_get(idx)
-        if ee.has_exports && ee.meta.verified_at == rev && self.pkg_same_rev_current(pkg_id, ee.meta.deps) {
+        let meta_ok = self.pkg_same_rev_current(pkg_id, ee.meta.deps)
+        if ee.has_exports && ee.meta.verified_at == rev && meta_ok {
             ee.meta.last_access = self.next_access_tick()
             let mut em = self.pkg_exports
             em.index_set(idx, ee)
@@ -1429,7 +1451,7 @@ impl QueryDb {
         }
         // Check O(deps) Red-Green fast path (without re-parsing if files & transitive upstream match!)
         ee = self.pkg_exports.index_get(idx)
-        if ee.has_exports && self.verify_pkg_deps_green(pkg_id, ee.meta.deps) {
+        if meta_ok && ee.has_exports && self.verify_pkg_deps_green(pkg_id, ee.meta.deps) {
             ee.meta.verified_at = rev
             ee.meta.last_access = self.next_access_tick()
             let mut em = self.pkg_exports
@@ -1438,6 +1460,9 @@ impl QueryDb {
             return Some(ee.meta.value_digest)
         }
         // Compute via `query_pkg_hir_with_upstream` (which updates both PkgHir and PkgExports with Red-Green cutoff!)
+        if !meta_ok {
+            self.invalidate_pkg_meta(pkg_id)
+        }
         let _ok = self.query_pkg_hir_with_upstream(pkg_id, upstream)
         return Some(self.pkg_exports.index_get(idx).meta.value_digest)
     }
@@ -1467,7 +1492,8 @@ impl QueryDb {
         }
         let rev = self.revision()
         let mut he = self.pkg_hirs.index_get(idx)
-        if he.has_hir && he.meta.verified_at == rev && self.pkg_same_rev_current(pkg_id, he.meta.deps) {
+        let meta_ok = self.pkg_same_rev_current(pkg_id, he.meta.deps)
+        if he.has_hir && he.meta.verified_at == rev && meta_ok {
             he.meta.last_access = self.next_access_tick()
             let mut hm = self.pkg_hirs
             hm.index_set(idx, he)
@@ -1487,6 +1513,9 @@ impl QueryDb {
                 self.clear_pkg_hir(pkg_id)
                 return false
             }
+        }
+        if !meta_ok {
+            self.invalidate_pkg_meta(pkg_id)
         }
         return self.query_pkg_hir_with_upstream(pkg_id, upstream)
     }
@@ -1860,7 +1889,8 @@ impl QueryDb {
         }
         let rev = self.revision()
         let mut ae = self.pkg_artifacts.index_get(idx)
-        if ae.has_artifact && ae.meta.verified_at == rev && self.artifact_proofs_current(pkg_id, ae.meta.deps) && self.pkg_same_rev_current(pkg_id, ae.meta.deps) {
+        let meta_ok = self.pkg_same_rev_current(pkg_id, ae.meta.deps)
+        if ae.has_artifact && ae.meta.verified_at == rev && self.artifact_proofs_current(pkg_id, ae.meta.deps) && meta_ok {
             ae.meta.last_access = self.next_access_tick()
             let mut am = self.pkg_artifacts
             am.index_set(idx, ae)
@@ -1882,7 +1912,7 @@ impl QueryDb {
             }
         }
         ae = self.pkg_artifacts.index_get(idx)
-        if ae.has_artifact && self.artifact_proofs_current(pkg_id, ae.meta.deps) && self.verify_pkg_deps_green(pkg_id, ae.meta.deps) {
+        if meta_ok && ae.has_artifact && self.artifact_proofs_current(pkg_id, ae.meta.deps) && self.verify_pkg_deps_green(pkg_id, ae.meta.deps) {
             ae.meta.verified_at = rev
             ae.meta.last_access = self.next_access_tick()
             let mut am = self.pkg_artifacts
@@ -1892,6 +1922,9 @@ impl QueryDb {
         }
 
         // Ensure HIR is materialized before encoding CBPIR
+        if !meta_ok {
+            self.invalidate_pkg_meta(pkg_id)
+        }
         let _ok = self.query_pkg_hir_with_upstream(pkg_id, upstream)
         // HIR materialization clears stale artifacts. Reload the entry so the
         // replacement path does not drop a buffer that was already released.
