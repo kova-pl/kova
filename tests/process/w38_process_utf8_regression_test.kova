@@ -1,0 +1,124 @@
+//! End-to-end regression tests for UTF-8 invariants in `std.process.env_get`
+//! and `std.process.current_args`.
+
+package tests.process.w38_process_utf8_regression_test
+
+import std.bytes.{Bytes}
+import std.process.{Child, current_args, env_get}
+
+fn assert_valid_utf8_exact(value: String, expected: String) {
+    let raw = Bytes.from_str(value) catch {
+        assert_msg(false, "Bytes.from_str failed")
+        return
+    }
+    defer raw.drop()
+    let validated = raw.to_str() catch {
+        assert_msg(false, "string failed strict UTF-8 validation")
+        return
+    }
+    assert_eq(validated, expected)
+}
+
+fn replacement_utf8(count: i64) -> String {
+    let mut out = Bytes.with_capacity(count * 3)
+    defer out.drop()
+    let mut i: i64 = 0
+    while i < count {
+        out.push_byte(239) catch { assert(false); return "" }
+        out.push_byte(191) catch { assert(false); return "" }
+        out.push_byte(189) catch { assert(false); return "" }
+        i += 1
+    }
+    return out.to_str() catch {
+        assert(false)
+        return ""
+    }
+}
+
+@test("env_get rejects invalid UTF-8 and current_args replaces maximal subparts with U+FFFD")
+fn process_env_get_and_current_args_utf8_invariants() {
+    if env_get("W38_UTF8_CHILD") == Some("1") {
+        // Invalid UTF-8 env vars must return None.
+        assert_msg(env_get("W38_BAD_FFFE") == None, "0xff 0xfe env must return None")
+        assert_msg(env_get("W38_BAD_TRUNC3") == None, "truncated 3-byte env must return None")
+        assert_msg(env_get("W38_BAD_OVERLONG") == None, "overlong 0xc0 0xaf env must return None")
+        assert_msg(env_get("W38_BAD_SURROGATE") == None, "UTF-16 surrogate env must return None")
+        assert_msg(env_get("W38_BAD_OVERLONG4") == None, "overlong 4-byte 0xf0 0x80 0x80 0x80 env must return None")
+        assert_msg(env_get("W38_BAD_ABOVE_MAX") == None, "above U+10FFFF 0xf4 0x90 0x80 0x80 env must return None")
+
+        // Empty and valid multi-byte UTF-8 env vars must return exact values.
+        assert_msg(env_get("W38_EMPTY_VAR") == Some(""), "empty env var must return Some(\"\")")
+        assert_msg(env_get("W38_VALID_UTF8") == Some("你好🚀"), "valid UTF-8 env var must match exactly")
+
+        // current_args must preserve 1:1 argv indices and replace ill-formed maximal subparts with U+FFFD.
+        let args = current_args()
+        defer args.drop()
+        assert_eq(args.len(), 11)
+
+        let rep1 = replacement_utf8(1)
+        let rep2 = replacement_utf8(2)
+        let rep3 = replacement_utf8(3)
+        let rep4 = replacement_utf8(4)
+
+        assert_valid_utf8_exact(args.as_slice()[1], rep2)
+        assert_valid_utf8_exact(args.as_slice()[2], rep1)
+        assert_valid_utf8_exact(args.as_slice()[3], rep2)
+        assert_valid_utf8_exact(args.as_slice()[4], rep3)
+        assert_valid_utf8_exact(args.as_slice()[5], rep1)
+        assert_valid_utf8_exact(args.as_slice()[6], rep1)
+        assert_valid_utf8_exact(args.as_slice()[7], rep4)
+        assert_valid_utf8_exact(args.as_slice()[8], rep4)
+        assert_valid_utf8_exact(args.as_slice()[9], "a" + rep1 + "🚀")
+        assert_valid_utf8_exact(args.as_slice()[10], "ok")
+        return
+    }
+
+    // Windows does not use /bin/sh raw-byte argv/env; verify baseline UTF-8 invariant on Windows.
+    if env_get("OS") == Some("Windows_NT") {
+        let args = current_args()
+        defer args.drop()
+        assert(args.len() >= 1)
+        let first = args.as_slice()[0]
+        assert_valid_utf8_exact(first, first)
+        return
+    }
+
+    let parent_args = current_args()
+    defer parent_args.drop()
+    assert(parent_args.len() >= 1)
+    let self_exe = parent_args.as_slice()[0]
+    assert(self_exe != "")
+
+    let script = "W38_UTF8_CHILD=1 " +
+        "W38_BAD_FFFE=\"$(printf '\\377\\376')\" " +
+        "W38_BAD_TRUNC3=\"$(printf '\\342\\202')\" " +
+        "W38_BAD_OVERLONG=\"$(printf '\\300\\257')\" " +
+        "W38_BAD_SURROGATE=\"$(printf '\\355\\240\\200')\" " +
+        "W38_BAD_OVERLONG4=\"$(printf '\\360\\200\\200\\200')\" " +
+        "W38_BAD_ABOVE_MAX=\"$(printf '\\364\\220\\200\\200')\" " +
+        "W38_EMPTY_VAR=\"\" " +
+        "W38_VALID_UTF8=\"你好🚀\" " +
+        "exec \"$1\" " +
+        "\"$(printf '\\377\\376')\" " +
+        "\"$(printf '\\342\\202')\" " +
+        "\"$(printf '\\300\\257')\" " +
+        "\"$(printf '\\355\\240\\200')\" " +
+        "\"$(printf '\\360\\237')\" " +
+        "\"$(printf '\\360\\237\\230')\" " +
+        "\"$(printf '\\360\\200\\200\\200')\" " +
+        "\"$(printf '\\364\\220\\200\\200')\" " +
+        "\"$(printf 'a\\377')🚀\" " +
+        "\"ok\""
+
+    let spawn_args: []String = ["-c", script, "w38-probe", self_exe]
+    let mut child = Child.spawn("/bin/sh", spawn_args) catch {
+        assert_msg(false, "failed to spawn POSIX child probe")
+        return
+    }
+    defer child.destroy()
+    let exit_code = child.wait() catch {
+        assert_msg(false, "failed waiting for POSIX child probe")
+        return
+    }
+    assert_eq(exit_code, 0)
+}

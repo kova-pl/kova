@@ -1,0 +1,123 @@
+//! Regression tests for HttpKeepAliveConn.respond_chunked disconnecting on mid-stream errors
+//! while preserving keep-alive reuse on successful chunked responses.
+
+package tests.http.w38_http_wire_purefix_test
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.http.{HttpErr, HttpKeepAliveConn, HttpLimits, HttpResponse, HttpStatus, HttpTimeouts}
+import std.io.{write_buffer}
+import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
+import std.text.{byte_len, contains}
+
+fn test_timeouts() -> HttpTimeouts {
+    return HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+}
+
+fn send_raw(mut stream: TcpStream, text: String) -> Result[void, HttpErr] {
+    let mut data = Bytes.from_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    defer data.drop()
+    write_buffer(mut stream, mut data) catch { return Err(HttpErr.Incomplete) }
+    return Ok(void)
+}
+
+fn recv_all(stream: TcpStream) -> Result[String, HttpErr] {
+    let mut out = Bytes.new()
+    defer out.drop()
+    while true {
+        let chunk = stream.recv_bounded(ByteSize.b(4096)) catch { return Err(HttpErr.Incomplete) }
+        if byte_len(chunk) == 0 {
+            break
+        }
+        out.append_str(chunk) catch { return Err(HttpErr.OutOfMemory) }
+    }
+    return Ok(out.to_str() catch { return Err(HttpErr.Malformed) })
+}
+
+fn check_respond_chunked_limit_exceeded_disconnects_keep_alive() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client.close()
+    let peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let mut limits = HttpLimits.defaults()
+    limits.body_bytes = 8
+    let conn = HttpKeepAliveConn.from_stream(peer).with_limits(limits)
+    conn.set_timeouts(test_timeouts())
+    send_raw(mut client,
+        "GET /chunked-limit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n" +
+        "GET /never-served HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+
+    let Some(req) = conn.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(req.path, "/chunked-limit")
+
+    let chunks: []String = ["1234", "56789"]
+    let res = conn.respond_chunked(HttpStatus.ok(), "text/plain", chunks, true)
+    assert_msg(match res {
+        Err(HttpErr.MessageTooLarge) => true,
+        _ => false,
+    }, "respond_chunked must return HttpErr.MessageTooLarge when chunk exceeds body_bytes limit")
+
+    // Connection must be disconnected so a follow-up error response cannot smuggle into the half-written chunked stream.
+    let mut follow_up = HttpResponse.text(HttpStatus.custom(500), "smuggled-limit")
+    assert_msg(conn.respond(mut follow_up, false).is_err(),
+        "subsequent respond must fail after body_bytes limit failure")
+
+    // No further requests may be read on the disconnected keep-alive socket.
+    let next = conn.next_request_stream()?
+    assert_msg(match next {
+        None => true,
+        Some(_) => false,
+    }, "next_request_stream must return None after mid-stream respond_chunked disconnect")
+
+    // Peer must see EOF without any stitched follow-up response.
+    let wire = recv_all(client)?
+    assert_msg(byte_len(wire) > 0, "peer should have received response head before disconnect")
+    assert_msg(!contains(wire, "smuggled-limit"),
+        "peer must not receive a stitched follow-up response after disconnect")
+    return Ok(void)
+}
+
+fn check_respond_chunked_success_preserves_keep_alive() -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+    defer client.close()
+    let peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
+
+    let conn = HttpKeepAliveConn.from_stream(peer)
+    conn.set_timeouts(test_timeouts())
+    send_raw(mut client,
+        "GET /first HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n" +
+        "GET /second HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+
+    let Some(req1) = conn.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(req1.path, "/first")
+    let chunks: []String = ["hel", "lo"]
+    conn.respond_chunked(HttpStatus.ok(), "text/plain", chunks, true)?
+
+    let Some(req2) = conn.next_request_stream()? else { return Err(HttpErr.Incomplete) }
+    assert_eq(req2.path, "/second")
+    let mut resp2 = HttpResponse.ok("done")
+    conn.respond(mut resp2, false)?
+
+    let raw = recv_all(client)?
+    assert_msg(contains(raw, "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\nHTTP/1.1 200 OK"),
+        "chunked first response and keep-alive second response must appear in sequence")
+    assert_msg(contains(raw, "\r\n\r\ndone"),
+        "second response body on reused keep-alive connection must arrive")
+    return Ok(void)
+}
+
+@test("respond_chunked disconnects keep-alive socket on body_bytes limit error")
+fn respond_chunked_limit_exceeded_disconnects_keep_alive() {
+    assert_msg(check_respond_chunked_limit_exceeded_disconnects_keep_alive().is_ok(),
+        "respond_chunked body_bytes disconnect regression")
+}
+
+@test("respond_chunked preserves keep-alive reuse when all chunks succeed")
+fn respond_chunked_success_preserves_keep_alive() {
+    assert_msg(check_respond_chunked_success_preserves_keep_alive().is_ok(),
+        "respond_chunked keep-alive success regression")
+}
