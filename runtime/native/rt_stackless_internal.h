@@ -325,9 +325,9 @@ typedef struct keel_run_header {
     _Atomic uint32_t state;
     uint8_t budget;
     uint8_t timer_armed;
-    uint8_t wait_armed;
+    _Atomic uint8_t wait_armed;
     _Atomic uint8_t destroying;
-    uint8_t wait_linked;
+    _Atomic uint8_t wait_linked;
     uint8_t reserved_link[3];
     _Atomic uint32_t obs_wait_gen;
     uint64_t pin;

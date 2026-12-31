@@ -479,7 +479,42 @@ static void test_r1_p0_5_permit_and_close_drain(void) {
         CHECK(atomic_load(&wst[i]) == 4);
     }
     kova_chan1_destroy(ch3);
-    printf("  [OK] r1_p0_5_permit_and_close_drain (abort_rs, send_after_close, drain32)\n");
+
+    /* R2-P0-1: 12 senders + 12 receivers + permit.abort() must wake ALL 24 without overflow/hang. */
+    void* ch4 = kova_chan1_create(true);
+    CHECK(kova_chan1_try_op(ch4, true, true, 0, NULL) == 1);
+    enum { PAIRS = 12 };
+    struct { void* ch; _Atomic int* started; _Atomic int32_t* st; _Atomic int64_t* val; } pr_args[PAIRS];
+    struct { void* ch; int64_t val; _Atomic int* started; _Atomic int32_t* st; } ps_args[PAIRS];
+    _Atomic int pr_s[PAIRS], ps_s[PAIRS];
+    _Atomic int32_t pr_st[PAIRS], ps_st[PAIRS];
+    _Atomic int64_t pr_v[PAIRS];
+    pthread_t pr_t[PAIRS], ps_t[PAIRS];
+    for (int i = 0; i < PAIRS; ++i) {
+        atomic_init(&pr_s[i], 0); atomic_init(&ps_s[i], 0);
+        atomic_init(&pr_st[i], 0); atomic_init(&ps_st[i], 0);
+        atomic_init(&pr_v[i], -1);
+        pr_args[i].ch = ch4; pr_args[i].started = &pr_s[i]; pr_args[i].st = &pr_st[i]; pr_args[i].val = &pr_v[i];
+        ps_args[i].ch = ch4; ps_args[i].val = i + 1; ps_args[i].started = &ps_s[i]; ps_args[i].st = &ps_st[i];
+        CHECK(pthread_create(&pr_t[i], NULL, recv_once_thread, &pr_args[i]) == 0);
+        CHECK(pthread_create(&ps_t[i], NULL, send_once_thread, &ps_args[i]) == 0);
+    }
+    for (int i = 0; i < PAIRS; ++i) {
+        while (!atomic_load(&pr_s[i]) || !atomic_load(&ps_s[i])) keel_rt_host_sleep_ms(1);
+    }
+    keel_rt_host_sleep_ms(10);
+    kova_chan1_finish_permit(ch4, false, 0); /* abort permit -> pumps ALL 12 pairs! */
+    int64_t sum = 0;
+    for (int i = 0; i < PAIRS; ++i) {
+        pthread_join(pr_t[i], NULL);
+        pthread_join(ps_t[i], NULL);
+        CHECK(atomic_load(&pr_st[i]) == 1);
+        CHECK(atomic_load(&ps_st[i]) == 1);
+        sum += atomic_load(&pr_v[i]);
+    }
+    CHECK(sum == PAIRS * (PAIRS + 1) / 2);
+    kova_chan1_destroy(ch4);
+    printf("  [OK] r1_p0_5_permit_and_close_drain (abort_rs, send_after_close, drain32, abort_12pairs)\n");
 }
 
 typedef struct {

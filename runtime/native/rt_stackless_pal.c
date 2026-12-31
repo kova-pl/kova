@@ -2847,8 +2847,8 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
         armed_gen == 0ULL) {
         /* P1-3: Never skip sl_detach_parked_locked when linked/armed/timer-wheel attached. */
         keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)task;
-        if (atomic_load_explicit((_Atomic uint8_t*)&t->run.wait_linked, memory_order_acquire) != 0u ||
-            atomic_load_explicit((_Atomic uint8_t*)&t->run.wait_armed, memory_order_acquire) != 0u ||
+        if (atomic_load_explicit(&t->run.wait_linked, memory_order_acquire) != 0u ||
+            atomic_load_explicit(&t->run.wait_armed, memory_order_acquire) != 0u ||
             kova_sl_task_tw_has_entry(task)) {
             return false;
         }
@@ -3012,7 +3012,7 @@ void kova_sl_live_reg_remove(void* sched, void* task) {
     atomic_store_explicit(slot_ptr, NULL, memory_order_release);
     atomic_thread_fence(memory_order_seq_cst);
     W2_INC(g_w2_live_reg_removes);
-    if (__builtin_expect(atomic_load_explicit(&shard->enum_active, memory_order_acquire) != 0u, 0)) {
+    if (KEEL_UNLIKELY(atomic_load_explicit(&shard->enum_active, memory_order_acquire) != 0u)) {
         /* Synchronize with any concurrent retire_all scanning this shard. */
         keel_lightlock_lock(&shard->lock);
         keel_lightlock_unlock(&shard->lock);

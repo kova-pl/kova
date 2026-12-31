@@ -1219,6 +1219,7 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
          * receiver (using address-ordered dual op lock for generic/generic pairs)
          * before buffering into c->slot so receivers never strand. */
         if (s->kind == KOVA_CH1_NODE_COMPACT) {
+            if (*wake_count + 2u > max_wakes) break;
             ch1_q_unlink(&c->send_head, &c->send_tail, s);
             bool handed = ch1_handoff_to_recv_locked(c, s->value, wakes, wake_count, max_wakes);
             if (!handed) {
@@ -1239,6 +1240,7 @@ static void ch1_pump_senders_locked(kova_chan1_t* c, kova_ch1_wake_t* wakes,
         kova_chan1_gen_node_t* g = (kova_chan1_gen_node_t*)s;
         void* sop = g->generic_op;
         if (!sop) {
+            if (*wake_count + 2u > max_wakes) break;
             ch1_q_unlink(&c->send_head, &c->send_tail, s);
             bool handed = ch1_handoff_to_recv_locked(c, g->base.value, wakes, wake_count, max_wakes);
             if (!handed) {
@@ -1506,12 +1508,31 @@ void kova_chan1_close(void* ch) {
     if (more) ch1_drain_closed_all(c);
 }
 
+static void ch1_drain_pending_all(kova_chan1_t* c) {
+    for (;;) {
+        kova_ch1_wake_t wakes[16];
+        size_t n = 0u;
+        keel_lightlock_lock(&c->lock);
+        bool can_pump = ((c->flags & (KOVA_CH1_CLOSED | KOVA_CH1_OCCUPIED)) == 0u) &&
+                        (c->reserved == 0ULL) && (c->send_head != NULL);
+        if (can_pump) ch1_pump_senders_locked(c, wakes, &n, 16u);
+        if (ch1_has_closed_waiters_locked(c)) ch1_drain_closed_locked(c, wakes, &n, 16u);
+        bool more = (((c->flags & (KOVA_CH1_CLOSED | KOVA_CH1_OCCUPIED)) == 0u) &&
+                     (c->reserved == 0ULL) && (c->send_head != NULL)) ||
+                    ch1_has_closed_waiters_locked(c);
+        keel_lightlock_unlock(&c->lock);
+        if (n == 0u && !more) return;
+        ch1_deliver_wakes(wakes, n);
+        if (!more) return;
+    }
+}
+
 void kova_chan1_finish_permit(void* ch, bool send, int64_t value) {
     kova_chan1_t* c = (kova_chan1_t*)ch;
     if (!c) return;
     kova_ch1_wake_t wakes[16];
     size_t n = 0u;
-    bool more_closed = false;
+    bool more_pending = false;
     keel_lightlock_lock(&c->lock);
     if (c->reserved == 0ULL) {
         keel_lightlock_unlock(&c->lock);
@@ -1538,10 +1559,12 @@ void kova_chan1_finish_permit(void* ch, bool send, int64_t value) {
             ch1_drain_closed_locked(c, wakes, &n, 16u);
         }
     }
-    more_closed = ch1_has_closed_waiters_locked(c);
+    more_pending = (((c->flags & (KOVA_CH1_CLOSED | KOVA_CH1_OCCUPIED)) == 0u) &&
+                    (c->reserved == 0ULL) && (c->send_head != NULL)) ||
+                   ch1_has_closed_waiters_locked(c);
     keel_lightlock_unlock(&c->lock);
     ch1_deliver_wakes(wakes, n);
-    if (more_closed) ch1_drain_closed_all(c);
+    if (more_pending) ch1_drain_pending_all(c);
 }
 
 int32_t kova_chan1_try_op(void* ch, bool send, bool reserve, int64_t value, int64_t* out_slot) {
@@ -1949,6 +1972,9 @@ static int32_t sl_chan1_wait_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* c
             keel_lightlock_lock(&c->lock);
             st = atomic_load_explicit(&cw->node.outcome, memory_order_acquire);
             if (st == SL_WAIT_PENDING && task_view) {
+                /* Publish cancel callback BEFORE begin_arm so concurrent cancel leases see valid state. */
+                ctx->park_cancel_fn = kova_chan1_cancel_cb;
+                ctx->park_cancel_arg = cw;
                 bool creq = false;
                 uint64_t new_gen = kova_sl_tc_begin_arm(task_view, &creq);
                 if (new_gen == 0ULL) {
@@ -1970,8 +1996,6 @@ static int32_t sl_chan1_wait_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* c
                     keel_lightlock_unlock(&c->lock);
                 } else {
                     cw->node.wait_gen = new_gen;
-                    ctx->park_cancel_fn = kova_chan1_cancel_cb;
-                    ctx->park_cancel_arg = cw;
                     kova_sl_task_set_wait_mode(task_view, KOVA_WAIT_MODE_ATOMIC, new_gen);
                     keel_lightlock_unlock(&c->lock);
                     h->state = 1;
