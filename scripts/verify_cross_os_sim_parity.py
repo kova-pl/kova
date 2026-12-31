@@ -59,7 +59,7 @@ def verify_kst1_and_kss1(
     state_bytes: bytes,
     expected_seed: int,
 ) -> dict[str, Any]:
-    """Independently parse KST1 v2 trace & KSS1 v2 state and recompute rolling SHA-256."""
+    """Independently parse KST1 v3 trace & KSS1 v3 state and recompute rolling SHA-256."""
     if len(trace_bytes) < 4 or trace_bytes[:4] != b"KST1":
         raise ValueError("missing KST1 magic header")
     if len(state_bytes) < 4 or state_bytes[:4] != b"KSS1":
@@ -68,13 +68,13 @@ def verify_kst1_and_kss1(
     off = 4
     version = struct.unpack_from(">H", trace_bytes, off)[0]
     off += 2
-    if version != 2:
+    if version != 3:
         raise ValueError(f"unsupported KST1 version: {version}")
 
     contract, off = _read_len_str(trace_bytes, off)
     workload, off = _read_len_str(trace_bytes, off)
     scenario, off = _read_len_str(trace_bytes, off)
-    if (contract, workload, scenario) != ("ds1", "det_sched_torture", "full_matrix_v2"):
+    if (contract, workload, scenario) != ("ds1", "det_sched_torture", "full_matrix_v3"):
         raise ValueError(f"unexpected header identity: {(contract, workload, scenario)}")
 
     root_seed = trace_bytes[off : off + 32]
@@ -145,8 +145,10 @@ def verify_kst1_and_kss1(
     if state_sha != terminal_state_sha:
         raise ValueError("KST1 terminal state_sha256 does not match KSS1 bytes")
 
-    if terminal_codes != (1, 1, 4, 1001, 1002):
-        raise ValueError(f"unexpected guard return codes: {terminal_codes}")
+    # Exact real runtime guard outcomes:
+    # (sim_cap_active_ok, sim_cap_restored_ok, SpawnErr.Canceled, SimUniverse cap=256, TaskMgr.pump(-1)=0xFFFFFFFF)
+    if terminal_codes != (1, 1, 4, 256, 0xFFFFFFFF):
+        raise ValueError(f"unexpected real runtime guard return codes: {terminal_codes}")
 
     return {
         "contract_version": contract,
@@ -325,10 +327,10 @@ def main() -> int:
             )
 
     receipt = {
-        "schema": "kova.sim.ds1.golden.v2",
+        "schema": "kova.sim.ds1.golden.v3",
         "contract_version": "ds1",
         "workload_id": "det_sched_torture",
-        "scenario_id": "full_matrix_v2",
+        "scenario_id": "full_matrix_v3",
         "seed_count": len(entries),
         "seeds": entries,
     }
