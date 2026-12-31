@@ -5,8 +5,9 @@ package kova_stage1
 // --self-link and KOVA_BACKEND_RSP pointing to the existing backend response.
 import host_debug_decode
 import driver_c_bindgen
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.bytes.{Bytes}
+import std.json.{JsonCursor}
 import std.text.{contains}
 
 fn hdd_fixture_put(wire: Bytes, offset: i64, width: i64, mut value: u64) {
@@ -44,7 +45,7 @@ fn hdd_test_packets() {
 
 fn hdd_test_diagnostics() {
     assert_msg(hdd_json_string("a\n\t\"\\é") == "\"a\\u000a\\u0009\\\"\\\\é\"", "probe JSON escaping")
-    let diagnostics = Vec[HddDiagnostic].new()
+    let diagnostics = DomainVec[HddDiagnostic].new()
     defer diagnostics.drop()
     diagnostics.push(HddDiagnostic { code: "A", offset: 5, length: 2, message: "a\tb", hint: "try again" })
     diagnostics.push(HddDiagnostic { code: "B", severity: HddSeverity.Warning, offset: 8, message: "end" })
@@ -80,9 +81,9 @@ fn hdd_test_snapshot() {
 }
 
 fn hdd_test_interop() {
-    let records = Vec[CHeaderRecord].new()
-    let exports = Vec[CHeaderExport].new()
-    let params = Vec[CHeaderField].new()
+    let records = DomainVec[CHeaderRecord].new()
+    let exports = DomainVec[CHeaderExport].new()
+    let params = DomainVec[CHeaderField].new()
     defer {
         params.drop()
         exports.drop()
@@ -96,9 +97,46 @@ fn hdd_test_interop() {
     assert_msg(contains(bindings, "fn visit(data: *const u8) -> i32"), "bindgen preserves pointee constness")
 }
 
+fn hdd_make_ctrl_text(prefix: String, b0: i64, b1: i64, suffix: String) -> String {
+    let out = buf_new()
+    buf_push_str(out, prefix)
+    buf_push_byte(out, b0)
+    buf_push_byte(out, b1)
+    buf_push_str(out, suffix)
+    return build_buf_as_str(out)
+}
+
+fn hdd_test_diagnostics_controls_and_overflow() {
+    let path = hdd_make_ctrl_text("p", 0, 27, ".kova")
+    let msg = hdd_make_ctrl_text("m", 8, 12, "x")
+    let hint = hdd_make_ctrl_text("h", 0, 27, "!")
+    let diagnostics = DomainVec[HddDiagnostic].new()
+    defer diagnostics.drop()
+    diagnostics.push(HddDiagnostic { code: "E0001", offset: 0, length: 1, message: msg, hint: hint })
+    let emitted = hdd_emit_diagnostics_json(path, "a", diagnostics)
+    let expected = "{\n  \"file\": \"p\\u0000\\u001b.kova\",\n  \"error_count\": 1,\n  \"diagnostics\": [" +
+        "\n    {\"code\": \"E0001\", \"severity\": \"error\", \"line\": 1, \"col\": 1, \"end_line\": 1, \"end_col\": 2," +
+        " \"message\": \"m\\u0008\\u000cx\", \"hint\": \"h\\u0000\\u001b!\"}\n  ]\n}\n"
+    assert_msg(emitted == expected, "RFC 8259 control byte escaping in diagnostics JSON")
+    let cursor = JsonCursor.create(emitted)
+    let parsed_ok = hdd_skip_json(cursor)
+    assert_msg(parsed_ok.is_ok(), "diagnostics JSON with control bytes must parse cleanly")
+    assert_msg(cursor.expect_eof().is_ok(), "diagnostics JSON must reach EOF cleanly")
+
+    let ovf = DomainVec[HddDiagnostic].new()
+    defer ovf.drop()
+    ovf.push(HddDiagnostic { code: "E0002", offset: 4294967295, length: 5, message: "max" })
+    let emitted_ovf = hdd_emit_diagnostics_json("src.kova", "x", ovf)
+    let expected_ovf = "{\n  \"file\": \"src.kova\",\n  \"error_count\": 1,\n  \"diagnostics\": [" +
+        "\n    {\"code\": \"E0002\", \"severity\": \"error\", \"line\": 1, \"col\": 4294967296," +
+        " \"end_line\": 1, \"end_col\": 4294967301, \"message\": \"max\"}\n  ]\n}\n"
+    assert_msg(emitted_ovf == expected_ovf, "u32 max offset + length must not wrap")
+}
+
 pub fn hdd_conformance_main() -> i64 {
     hdd_test_packets()
     hdd_test_diagnostics()
+    hdd_test_diagnostics_controls_and_overflow()
     hdd_test_snapshot()
     hdd_test_interop()
     return 0

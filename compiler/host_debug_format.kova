@@ -16,8 +16,8 @@ const HDD_HEX = "0123456789abcdef"
 enum HddQuoteStyle { Probe, Diagnostic, Crash, }
 
 fn hdd_push_quoted(out: i64, text: String, style: HddQuoteStyle) {
-    // Probe strings escape all controls as hex. The diagnostic renderer
-    // historically escapes only newline, CR and tab. Crash reports use JSON.
+    // Probe strings escape all controls as hex. Diagnostic and crash reports
+    // use RFC 8259 JSON escaping (short escapes for \n/\r/\t, \u00xx for < 0x20).
     buf_push_byte(out, 34)
     let text_bytes = text.as_bytes()
     for i in 0..text.len() {
@@ -27,7 +27,7 @@ fn hdd_push_quoted(out: i64, text: String, style: HddQuoteStyle) {
             buf_push_byte(out, byte)
         } else if style != HddQuoteStyle.Probe && (byte == 10 || byte == 13 || byte == 9) {
             buf_push_str(out, if byte == 10 { "\\n" } else if byte == 13 { "\\r" } else { "\\t" })
-        } else if byte < 32 && style != HddQuoteStyle.Diagnostic {
+        } else if byte < 32 {
             buf_push_str(out, "\\u00")
             buf_push_byte(out, byte_at(HDD_HEX, byte / 16))
             buf_push_byte(out, byte_at(HDD_HEX, byte % 16))
@@ -273,8 +273,7 @@ fn hdd_line_starts(source: String) -> DomainVec[i64] {
     return starts
 }
 
-fn hdd_line_col(starts: DomainVec[i64], offset: u32) -> HddLineCol {
-    let position = builtin.to[i64](offset)
+fn hdd_line_col(starts: DomainVec[i64], position: i64) -> HddLineCol {
     let mut lo = 0
     let mut hi = starts.len()
     while hi - lo > 1 {
@@ -282,8 +281,7 @@ fn hdd_line_col(starts: DomainVec[i64], offset: u32) -> HddLineCol {
         if starts.index_get(middle) <= position { lo = middle }
         else { hi = middle }
     }
-    let column = builtin.lossy_to[u32](position - starts.index_get(lo) + 1)
-    return HddLineCol { line: lo + 1, column: builtin.to[i64](column) }
+    return HddLineCol { line: lo + 1, column: position - starts.index_get(lo) + 1 }
 }
 
 fn hdd_push_text(out: i64, text: String, start: i64, end: i64) {
@@ -296,7 +294,7 @@ pub fn hdd_emit_diagnostics_human(path: String, source: String, diagnostics: Dom
     defer starts.drop()
     let out = buf_new()
     for item in diagnostics {
-        let location = hdd_line_col(starts, item.offset)
+        let location = hdd_line_col(starts, builtin.to[i64](item.offset))
         let line = location.line
         let column = location.column
         let severity = hdd_severity_text(item.severity)
@@ -341,8 +339,8 @@ pub fn hdd_emit_diagnostics_json(path: String, source: String, diagnostics: Doma
     buf_push_str(out, f",\n  \"error_count\": {errors},\n  \"diagnostics\": [")
     for i in 0..diagnostics.len() {
         let item = diagnostics.index_get(i)
-        let start = hdd_line_col(starts, item.offset)
-        let end = hdd_line_col(starts, builtin.lossy_to[u32](builtin.to[u64](item.offset) + builtin.to[u64](item.length)))
+        let start = hdd_line_col(starts, builtin.to[i64](item.offset))
+        let end = hdd_line_col(starts, builtin.to[i64](item.offset) + builtin.to[i64](item.length))
         if i > 0 { buf_push_byte(out, 44) }
         buf_push_str(out, "\n    {\"code\": ")
         hdd_push_quoted(out, item.code, HddQuoteStyle.Diagnostic)

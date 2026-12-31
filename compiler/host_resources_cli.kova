@@ -49,6 +49,21 @@ fn resources_tighten(value: i64, limit: i64) -> i64 {
     return if value < 0 { limit } else { resources_min(value, limit) }
 }
 
+fn resources_quota_milli(cap: i64, window: i64) -> i64 {
+    if cap <= 0 || window <= 0 { return ARG_METRIC_UNSUPPORTED }
+    let max_safe = 9223372036854775
+    if cap <= max_safe { return resources_max(1, cap * 1000 / window) }
+    let q = cap / window
+    if q >= max_safe { return max_safe * 1000 }
+    let rem = cap % window
+    let frac = if rem <= max_safe {
+        rem * 1000 / window
+    } else {
+        resources_min(999, rem / (window / 1000))
+    }
+    return resources_max(1, q * 1000 + frac)
+}
+
 fn resources_native_base() -> ResourceHostSample {
     let cpus = unsafe { keel_rt_host_cpu_count() }
     let total = unsafe { keel_rt_host_total_memory_bytes() }
@@ -83,7 +98,8 @@ fn resources_linux() -> ResourceHostSample {
             let (limit, period) = parts
             let cap = resources_number(limit)
             let window = resources_number(period)
-            if cap > 0 && window > 0 { quota = resources_tighten(quota, resources_max(1, cap * 1000 / window)) }
+            let milli = resources_quota_milli(cap, window)
+            if milli > 0 { quota = resources_tighten(quota, milli) }
         }
         let limit = resources_number(resources_read_text(directory + "/memory.max"))
         if limit >= 0 {
