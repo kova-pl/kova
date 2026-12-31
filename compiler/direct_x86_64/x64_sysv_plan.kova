@@ -1,0 +1,868 @@
+//! Unified dual-ABI x86_64 call planner (`SysVAmd64 | Win64` × `LlvmFca | CAbi`).
+//!
+//! Produces an immutable `X64UnifiedCallPlan` consumed identically by callers and callees:
+//! - Linux SysV AMD64 C ABI: eightbyte classification (`<=16B` atomic pair with rollback and
+//!   exact partial eightbyte widths, `>16B` `MemoryByVal`/`Sret`), `i128` consecutive GPR pair
+//!   or 16B-aligned stack, C text (`String`/`Bytes`) as 1 `ptr`, `@transparent` unwrapping,
+//!   0B shadow, variadic `%al` XMM count (`0..8`) + default promotions (`i1/i8/i16 -> i32`,
+//!   `f32 -> f64`, applied before stack spilling).
+//! - Linux SysV AMD64 LLVM-FCA: recursive leaf flattening (`<=64B`), independent scalar leaf
+//!   allocation, `void` parameter `i8` placeholder (`pir_lower.cpp:695`), mutable by-ref
+//!   pointer params (`CBPIR_FIELDF_SCOPED_MUT`/`CBPIR_FN_BORROW_MUT_SELF`), `CBPIR_FN_DPS_SRET`
+//!   and explicit fallback for `CBPIR_FN_COMPACT_RESULT`, verified `RetCC_X86_64_C` return
+//!   registers, explicit closure `env` ordering (`[sret?] [env?] [params...]`).
+//! - Windows Win64 C ABI & LLVM-FCA: positional `RCX/XMM0..R9/XMM3` slots, 32B shadow space,
+//!   outgoing `[RSP+32]` (callee entry `[RSP+40]`), C `1/2/4/8B` vs indirect, C text as 1 `ptr`,
+//!   `@transparent` FP unwrapping to XMM, FCA flattening (`{i64, i64, i64}`, `%keel.text`, `i128`),
+//!   variadic FP duplication (`XMM + GPR` for ALL register-resident FP args, named and variadic),
+//!   and `__chkstk` probe threshold (`>= 4096B`).
+
+package stage1.direct_x86_64.x64_sysv_plan
+
+import stage1.direct_common.direct_cbpir.{
+    CbpirCursor, StructPhysicalField, direct_data_layout_for_abi, direct_fn_uses_large_agg_abi,
+}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError, align_up, u32_to_i64}
+import stage1.direct_x86_64.x64_abi.{
+    X64EightbyteClass, X64PassMode, X64_WIN64_CHKSTK_THRESHOLD, X64_WIN64_SHADOW_BYTES,
+    x64_arg_gpr, x64_arg_xmm, x64_classify_type, x64_sret_gpr,
+}
+import stage1.direct_x86_64.x64_fca.{
+    X64AbiPolicy, X64FcaLeaf, X64FcaLeafKind, X64FcaLeafLoc, X64FcaRetLeafLoc,
+    X64MachineAbi, X64SigKind, X64_FCA_MAX_AGG_BYTES, x64_direct_abi_from_machine,
+    x64_fca_alloc_gpr_leaf, x64_fca_assign_param, x64_fca_assign_return,
+    x64_fca_cursor_new, x64_fca_flatten_type, x64_policy_for_func, x64_ret_gpr, x64_ret_xmm,
+}
+import stage1.direct_x86_64.x64_isa.{X64Reg, X64Xmm, reg_rdi, reg_rdx, xmm_0, xmm_1}
+import stage1.pir.cbpir_format.{
+    CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT,
+    CBPIR_FN_DPS_SRET, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_SL_ENTRY, CBPIR_NONE,
+    CBPIR_TYF_TRANSPARENT, CBPIR_TY_BOOL, CBPIR_TY_F32, CBPIR_TY_I128, CBPIR_TY_I16,
+    CBPIR_TY_I8, CBPIR_TY_STRUCT, CBPIR_TY_U128, CBPIR_TY_U16, CBPIR_TY_U8, CBPIR_TY_VOID,
+    CbpirFuncDecl,
+}
+import stage1.storage.vec.{DomainVec}
+
+pub const X64_PARAM_IDX_SRET: i64 = -2
+pub const X64_PARAM_IDX_ENV: i64 = -1
+
+pub enum X64UnifiedParamMode {
+    Void,
+    DirectLeaf,
+    DirectPair,
+    FlattenedFca,
+    IndirectPtr,
+    MemoryByVal,
+    VariadicFpDual,
+}
+
+pub struct X64UnifiedParamPlan {
+    pub param_idx: i64, // -2 = hidden sret, -1 = hidden closure env, >= 0 = source param
+    pub type_id: u32,
+    pub size: i64,
+    pub align: i64,
+    pub promoted_size: i64,
+    pub is_variadic_arg: bool,
+    pub is_signed: bool,
+    pub needs_zext: bool,
+    pub needs_sext: bool,
+    pub mode: X64UnifiedParamMode,
+    pub leaf_start: i64,
+    pub leaf_len: i64,
+    pub mem_off: i64,
+    pub mem_size: i64,
+    pub mem_align: i64,
+    pub dual_xmm: Option[X64Xmm],
+    pub dual_gpr: Option[X64Reg],
+}
+
+pub struct X64UnifiedCallPlan {
+    pub policy: X64AbiPolicy,
+    pub abi: DirectAbi,
+    pub has_sret: bool,
+    pub sret_gpr: Option[X64Reg],
+    pub returns_sret_in_rax: bool,
+    pub has_env: bool,
+    pub env_gpr: Option[X64Reg],
+    pub shadow_bytes: i64,
+    pub chkstk_threshold_bytes: i64,
+    pub ret_type_id: u32,
+    pub ret_is_sret: bool,
+    pub ret_leaves: DomainVec[X64FcaRetLeafLoc],
+    pub params: DomainVec[X64UnifiedParamPlan],
+    pub param_leaves: DomainVec[X64FcaLeafLoc],
+    pub param_leaf_meta: DomainVec[X64FcaLeaf],
+    pub vararg_xmm_count: i64, // SysV C variadic %al (0..8)
+    pub outgoing_stack_bytes: i64,
+}
+
+impl X64UnifiedCallPlan {
+    pub fn destroy(self) {
+        self.ret_leaves.drop()
+        self.params.drop()
+        self.param_leaves.drop()
+        self.param_leaf_meta.drop()
+    }
+
+    pub fn vararg_al_byte(self) -> u8 {
+        if self.policy.machine != X64MachineAbi.SysVAmd64 || self.policy.sig_kind != X64SigKind.CAbi {
+            return 0
+        }
+        if !self.policy.is_variadic {
+            return 0
+        }
+        let n = if self.vararg_xmm_count < 0 { 0 } else if self.vararg_xmm_count > 8 { 8 } else { self.vararg_xmm_count }
+        return builtin.truncate[u8](builtin.bitcast[u64](n))
+    }
+
+    pub fn needs_chkstk(self, alloc_bytes: i64) -> bool {
+        if self.policy.machine != X64MachineAbi.Win64 { return false }
+        return alloc_bytes >= self.chkstk_threshold_bytes
+    }
+
+    pub fn callee_first_stack_arg_rsp_offset(self) -> i64 {
+        // At callee entry, [RSP+0] holds the return address (8B).
+        return 8 + self.shadow_bytes
+    }
+}
+
+fn c_vararg_promoted_size(kind: u8, raw_size: i64) -> i64 {
+    if kind == CBPIR_TY_BOOL || kind == CBPIR_TY_I8 || kind == CBPIR_TY_U8 ||
+       kind == CBPIR_TY_I16 || kind == CBPIR_TY_U16 {
+        return 4
+    }
+    if kind == CBPIR_TY_F32 {
+        return 8
+    }
+    return raw_size
+}
+
+fn c_extend_flags(kind: u8) -> (bool, bool) {
+    if kind == CBPIR_TY_BOOL || kind == CBPIR_TY_U8 || kind == CBPIR_TY_U16 {
+        return (true, false)
+    }
+    if kind == CBPIR_TY_I8 || kind == CBPIR_TY_I16 {
+        return (false, true)
+    }
+    return (false, false)
+}
+
+fn sysv_eb_occupied_size(total_size: i64, eb: i64) -> i64 {
+    let rem = total_size - eb * 8
+    if rem >= 8 { return 8 }
+    if rem <= 0 { return 0 }
+    return rem
+}
+
+// Compute actual physical field coverage in eightbyte `eb` (excluding trailing struct padding),
+// matching `pir_lower_rt.cpp:682-705` (e.g. `{i64, f32}` rounded to 16B has eb 1 width 4B -> F32).
+fn sysv_eb_leaf_occupied_size(cur: CbpirCursor, tid: u32, eb: i64, total_size: i64) -> i64 {
+    let leaves = DomainVec[X64FcaLeaf].new()
+    defer leaves.drop()
+    x64_fca_flatten_type(cur, DirectAbi.SysVAmd64, tid, leaves) catch {
+        return sysv_eb_occupied_size(total_size, eb)
+    }
+    let eb_start = eb * 8
+    let eb_end = eb_start + 8
+    let mut max_end: i64 = eb_start
+    for i in 0..leaves.len() {
+        let lf = leaves.index_get(i)
+        if lf.is_padding { continue }
+        let lo = lf.offset
+        let hi = lf.offset + lf.size
+        if lo >= eb_end || hi <= eb_start { continue }
+        if hi > max_end { max_end = hi }
+    }
+    if max_end > eb_start {
+        let d = max_end - eb_start
+        return if d > 8 { 8 } else { d }
+    }
+    return sysv_eb_occupied_size(total_size, eb)
+}
+
+// Mirror `pir_lower_rt.cpp:584-589`: unwrap `@transparent` structs to their single
+// nonzero-sized physical field before C ABI classification so FP/text wrappers preserve
+// their inner calling convention (e.g. Win64 `@transparent struct F(f64)` -> XMM0).
+fn unwrap_c_transparent_type(cur: CbpirCursor, abi: DirectAbi, tid: u32) -> Result[u32, DirectError] {
+    let dl = direct_data_layout_for_abi(abi)
+    let mut cur_tid = tid
+    for depth in 0..64 {
+        if cur_tid == CBPIR_NONE || cur.is_void(cur_tid) { return Ok(cur_tid) }
+        let t = cur.type_row(cur_tid)?
+        if t.kind != CBPIR_TY_STRUCT || (t.flags & CBPIR_TYF_TRANSPARENT) == 0 {
+            return Ok(cur_tid)
+        }
+        let fields = DomainVec[StructPhysicalField].with_capacity(u32_to_i64(t.extra_len))
+        defer fields.drop()
+        let _ = cur.struct_physical_fields(t, depth, dl, fields)?
+        let mut found: u32 = CBPIR_NONE
+        let mut found_cnt: i64 = 0
+        for i in 0..fields.len() {
+            let f = fields.index_get(i)
+            if f.size == 0 || f.is_void { continue }
+            if found_cnt > 0 {
+                return Err(DirectError.Fallback("C ABI transparent struct has multiple nonzero fields"))
+            }
+            found = f.type_id
+            found_cnt += 1
+        }
+        if found_cnt == 0 { return Ok(cur_tid) }
+        cur_tid = found
+    }
+    return Err(DirectError.Fallback("recursive transparent struct in C ABI"))
+}
+
+fn push_indirect_param(params: DomainVec[X64UnifiedParamPlan], param_leaves: DomainVec[X64FcaLeafLoc],
+                       param_leaf_meta: DomainVec[X64FcaLeaf], param_idx: i64, tid: u32,
+                       size: i64, align: i64, is_vararg: bool, loc: X64FcaLeafLoc) {
+    let mut ps = params
+    let mut pls = param_leaves
+    let mut pms = param_leaf_meta
+    let start = pls.len()
+    pls.push(loc)
+    pms.push(X64FcaLeaf {
+        kind: X64FcaLeafKind.Ptr,
+        offset: 0,
+        size: 8,
+        align: 8,
+        is_i128_half: false,
+        is_padding: false,
+    })
+    ps.push(X64UnifiedParamPlan {
+        param_idx: param_idx,
+        type_id: tid,
+        size: size,
+        align: align,
+        promoted_size: size,
+        is_variadic_arg: is_vararg,
+        is_signed: false,
+        needs_zext: false,
+        needs_sext: false,
+        mode: X64UnifiedParamMode.IndirectPtr,
+        leaf_start: start,
+        leaf_len: 1,
+        mem_off: 0,
+        mem_size: 0,
+        mem_align: 0,
+        dual_xmm: None,
+        dual_gpr: None,
+    })
+}
+
+fn push_void_param(params: DomainVec[X64UnifiedParamPlan], param_idx: i64, tid: u32,
+                   is_vararg: bool, leaf_start: i64) {
+    let mut ps = params
+    ps.push(X64UnifiedParamPlan {
+        param_idx: param_idx,
+        type_id: tid,
+        size: 0,
+        align: 1,
+        promoted_size: 0,
+        is_variadic_arg: is_vararg,
+        is_signed: false,
+        needs_zext: false,
+        needs_sext: false,
+        mode: X64UnifiedParamMode.Void,
+        leaf_start: leaf_start,
+        leaf_len: 0,
+        mem_off: 0,
+        mem_size: 0,
+        mem_align: 0,
+        dual_xmm: None,
+        dual_gpr: None,
+    })
+}
+
+fn c_ret_to_fca_leaves(cur: CbpirCursor, abi: DirectAbi, ret_tid: u32,
+                       out_leaves: DomainVec[X64FcaRetLeafLoc]) -> Result[Option[X64Reg], DirectError] {
+    let eff_tid = unwrap_c_transparent_type(cur, abi, ret_tid)?
+    let mut dst = out_leaves
+    // Mirror `pir_lower_rt.cpp:532-538`: C ABI String/Bytes return as a single pointer (`RAX`).
+    if eff_tid != CBPIR_NONE && cur.is_text(eff_tid) {
+        dst.push(X64FcaRetLeafLoc {
+            leaf: X64FcaLeaf {
+                kind: X64FcaLeafKind.Ptr, offset: 0, size: 8, align: 8,
+                is_i128_half: false, is_padding: false,
+            },
+            is_xmm: false,
+            gpr: Some(x64_ret_gpr(0) ?? reg_rdx()),
+            xmm: None,
+        })
+        return Ok(None)
+    }
+    let rc = x64_classify_type(cur, abi, eff_tid, true, false)?
+    if rc.pass_mode == X64PassMode.Void { return Ok(None) }
+    if rc.pass_mode == X64PassMode.Sret { return Ok(Some(x64_sret_gpr(abi))) }
+    if rc.eightbytes == 1 {
+        let is_fp = rc.cls0 == X64EightbyteClass.Sse
+        let kind = if is_fp {
+            if rc.size == 4 { X64FcaLeafKind.F32 } else { X64FcaLeafKind.F64 }
+        } else {
+            let w = if rc.size > 8 { 8 } else if rc.size <= 0 { 8 } else { rc.size }
+            X64FcaLeafKind.Int(w, rc.is_signed)
+        }
+        dst.push(X64FcaRetLeafLoc {
+            leaf: X64FcaLeaf {
+                kind: kind, offset: 0, size: rc.size, align: rc.align,
+                is_i128_half: false, is_padding: false,
+            },
+            is_xmm: is_fp,
+            gpr: if is_fp { None } else { Some(x64_ret_gpr(0) ?? reg_rdx()) },
+            xmm: if is_fp { Some(xmm_0()) } else { None },
+        })
+        return Ok(None)
+    }
+    let mut gp_idx: i64 = 0
+    let mut fp_idx: i64 = 0
+    for eb in 0..2 {
+        let cls = if eb == 0 { rc.cls0 } else { rc.cls1 }
+        let occ = sysv_eb_leaf_occupied_size(cur, eff_tid, eb, rc.size)
+        let is_fp = cls == X64EightbyteClass.Sse
+        let kind = if is_fp {
+            if occ == 4 { X64FcaLeafKind.F32 } else { X64FcaLeafKind.F64 }
+        } else {
+            X64FcaLeafKind.Int(occ, false)
+        }
+        if is_fp {
+            let xr = x64_ret_xmm(fp_idx) ?? xmm_1()
+            fp_idx += 1
+            dst.push(X64FcaRetLeafLoc {
+                leaf: X64FcaLeaf {
+                    kind: kind, offset: eb * 8, size: occ, align: if occ >= 8 { 8 } else { 4 },
+                    is_i128_half: false, is_padding: false,
+                },
+                is_xmm: true,
+                gpr: None,
+                xmm: Some(xr),
+            })
+        } else {
+            let gr = x64_ret_gpr(gp_idx) ?? reg_rdx()
+            gp_idx += 1
+            dst.push(X64FcaRetLeafLoc {
+                leaf: X64FcaLeaf {
+                    kind: kind, offset: eb * 8, size: occ, align: if occ >= 8 { 8 } else { occ },
+                    is_i128_half: false, is_padding: false,
+                },
+                is_xmm: false,
+                gpr: Some(gr),
+                xmm: None,
+            })
+        }
+    }
+    return Ok(None)
+}
+
+fn plan_single_c_param(
+    cur: CbpirCursor,
+    machine: X64MachineAbi,
+    abi: DirectAbi,
+    ptid: u32,
+    param_idx: i64,
+    call_is_variadic: bool,
+    arg_is_variadic: bool,
+    gp_in: i64,
+    fp_in: i64,
+    slot_in: i64,
+    stack_in: i64,
+    xmm_used_in: i64,
+    params: DomainVec[X64UnifiedParamPlan],
+    param_leaves: DomainVec[X64FcaLeafLoc],
+    param_leaf_meta: DomainVec[X64FcaLeaf],
+) -> Result[(i64, i64, i64, i64, i64), DirectError] {
+    let mut gp = gp_in
+    let mut fp = fp_in
+    let mut slot = slot_in
+    let mut stack_off = stack_in
+    let mut xmm_used = xmm_used_in
+    let mut ps = params
+    let mut pls = param_leaves
+    let mut pms = param_leaf_meta
+
+    let eff_tid = unwrap_c_transparent_type(cur, abi, ptid)?
+    if eff_tid == CBPIR_NONE {
+        push_void_param(ps, param_idx, ptid, arg_is_variadic, pls.len())
+        return Ok((gp, fp, slot, stack_off, xmm_used))
+    }
+
+    // Mirror `pir_lower_rt.cpp:532-538`: C ABI String/Bytes pass as a single pointer (1 GPR).
+    if cur.is_text(eff_tid) {
+        let start = pls.len()
+        let loc = if machine == X64MachineAbi.Win64 {
+            let l = if let Some(gr) = x64_arg_gpr(DirectAbi.Win64, slot) {
+                X64FcaLeafLoc.Gpr(gr)
+            } else {
+                let off = slot * 8
+                if off + 8 > stack_off { stack_off = off + 8 }
+                X64FcaLeafLoc.Stack(off, 8, 8)
+            }
+            slot += 1
+            l
+        } else {
+            if let Some(gr) = x64_arg_gpr(DirectAbi.SysVAmd64, gp) {
+                gp += 1
+                X64FcaLeafLoc.Gpr(gr)
+            } else {
+                let off = stack_off
+                stack_off += 8
+                X64FcaLeafLoc.Stack(off, 8, 8)
+            }
+        }
+        pls.push(loc)
+        pms.push(X64FcaLeaf {
+            kind: X64FcaLeafKind.Ptr, offset: 0, size: 8, align: 8,
+            is_i128_half: false, is_padding: false,
+        })
+        ps.push(X64UnifiedParamPlan {
+            param_idx: param_idx, type_id: ptid, size: 8, align: 8,
+            promoted_size: 8, is_variadic_arg: arg_is_variadic, is_signed: false,
+            needs_zext: false, needs_sext: false,
+            mode: X64UnifiedParamMode.DirectLeaf,
+            leaf_start: start, leaf_len: 1,
+            mem_off: 0, mem_size: 0, mem_align: 0,
+            dual_xmm: None, dual_gpr: None,
+        })
+        return Ok((gp, fp, slot, stack_off, xmm_used))
+    }
+
+    let pc = x64_classify_type(cur, abi, eff_tid, false, false)?
+    let trow = cur.type_row(eff_tid)?
+    if pc.pass_mode == X64PassMode.Void {
+        push_void_param(ps, param_idx, ptid, arg_is_variadic, pls.len())
+        return Ok((gp, fp, slot, stack_off, xmm_used))
+    }
+    let prom_size = if arg_is_variadic { c_vararg_promoted_size(trow.kind, pc.size) } else { pc.size }
+    // Only widen alignment when a scalar default promotion actually widens the type;
+    // unpromoted aggregates preserve `max(8, natural_align)` per `pir_lower_rt.cpp:75-76`.
+    let scalar_promoted = arg_is_variadic && prom_size != pc.size
+    let eff_align = if scalar_promoted && prom_size > pc.align { prom_size } else { pc.align }
+    let (needs_zext, needs_sext) = c_extend_flags(trow.kind)
+
+    if machine == X64MachineAbi.Win64 {
+        let start = pls.len()
+        if pc.pass_mode == X64PassMode.IndirectPtr || pc.pass_mode == X64PassMode.MemoryByVal {
+            let loc = if let Some(gr) = x64_arg_gpr(DirectAbi.Win64, slot) {
+                X64FcaLeafLoc.Gpr(gr)
+            } else {
+                let off = slot * 8
+                if off + 8 > stack_off { stack_off = off + 8 }
+                X64FcaLeafLoc.Stack(off, 8, 8)
+            }
+            slot += 1
+            push_indirect_param(ps, pls, pms, param_idx, ptid, pc.size, pc.align, arg_is_variadic, loc)
+            return Ok((gp, fp, slot, stack_off, xmm_used))
+        }
+        let is_fp = pc.cls0 == X64EightbyteClass.Sse
+        // Win64 x64 ABI: on a variadic call, ALL register-resident FP args (named and variadic)
+        // must be duplicated in both XMMi and the corresponding positional GPR slot.
+        if is_fp && call_is_variadic {
+            if let Some(xr) = x64_arg_xmm(DirectAbi.Win64, slot) {
+                let gr = x64_arg_gpr(DirectAbi.Win64, slot) ?? reg_rdx()
+                slot += 1
+                pls.push(X64FcaLeafLoc.Xmm(xr))
+                pls.push(X64FcaLeafLoc.Gpr(gr))
+                pms.push(X64FcaLeaf {
+                    kind: if prom_size == 4 { X64FcaLeafKind.F32 } else { X64FcaLeafKind.F64 },
+                    offset: 0, size: prom_size, align: eff_align,
+                    is_i128_half: false, is_padding: false,
+                })
+                pms.push(X64FcaLeaf {
+                    kind: X64FcaLeafKind.Int(8, false), offset: 0, size: 8, align: 8,
+                    is_i128_half: false, is_padding: true,
+                })
+                ps.push(X64UnifiedParamPlan {
+                    param_idx: param_idx, type_id: ptid, size: pc.size, align: pc.align,
+                    promoted_size: prom_size, is_variadic_arg: arg_is_variadic, is_signed: true,
+                    needs_zext: false, needs_sext: false,
+                    mode: X64UnifiedParamMode.VariadicFpDual,
+                    leaf_start: start, leaf_len: 2,
+                    mem_off: 0, mem_size: 0, mem_align: 0,
+                    dual_xmm: Some(xr), dual_gpr: Some(gr),
+                })
+                return Ok((gp, fp, slot, stack_off, xmm_used))
+            }
+        }
+        let loc = if is_fp {
+            if let Some(xr) = x64_arg_xmm(DirectAbi.Win64, slot) {
+                X64FcaLeafLoc.Xmm(xr)
+            } else {
+                let off = slot * 8
+                if off + 8 > stack_off { stack_off = off + 8 }
+                X64FcaLeafLoc.Stack(off, prom_size, 8)
+            }
+        } else {
+            if let Some(gr) = x64_arg_gpr(DirectAbi.Win64, slot) {
+                X64FcaLeafLoc.Gpr(gr)
+            } else {
+                let off = slot * 8
+                if off + 8 > stack_off { stack_off = off + 8 }
+                X64FcaLeafLoc.Stack(off, prom_size, 8)
+            }
+        }
+        slot += 1
+        pls.push(loc)
+        pms.push(X64FcaLeaf {
+            kind: if is_fp {
+                if prom_size == 4 { X64FcaLeafKind.F32 } else { X64FcaLeafKind.F64 }
+            } else {
+                X64FcaLeafKind.Int(prom_size, pc.is_signed)
+            },
+            offset: 0, size: prom_size, align: eff_align, is_i128_half: false, is_padding: false,
+        })
+        ps.push(X64UnifiedParamPlan {
+            param_idx: param_idx, type_id: ptid, size: pc.size, align: pc.align,
+            promoted_size: prom_size, is_variadic_arg: arg_is_variadic, is_signed: pc.is_signed,
+            needs_zext: needs_zext, needs_sext: needs_sext,
+            mode: X64UnifiedParamMode.DirectLeaf,
+            leaf_start: start, leaf_len: 1,
+            mem_off: 0, mem_size: 0, mem_align: 0,
+            dual_xmm: None, dual_gpr: None,
+        })
+        return Ok((gp, fp, slot, stack_off, xmm_used))
+    }
+
+    // SysV AMD64 C ABI.
+    let start = pls.len()
+    if pc.pass_mode == X64PassMode.MemoryByVal {
+        let salign = if eff_align > 8 { align_up(eff_align, 8) } else { 8 }
+        stack_off = align_up(stack_off, salign)
+        let slot_size = align_up(prom_size, 8)
+        let mem_off = stack_off
+        stack_off += slot_size
+        pls.push(X64FcaLeafLoc.Stack(mem_off, prom_size, salign))
+        pms.push(X64FcaLeaf {
+            kind: X64FcaLeafKind.Int(8, false), offset: 0, size: prom_size, align: salign,
+            is_i128_half: false, is_padding: false,
+        })
+        ps.push(X64UnifiedParamPlan {
+            param_idx: param_idx, type_id: ptid, size: pc.size, align: pc.align,
+            promoted_size: prom_size, is_variadic_arg: arg_is_variadic, is_signed: pc.is_signed,
+            needs_zext: needs_zext, needs_sext: needs_sext,
+            mode: X64UnifiedParamMode.MemoryByVal,
+            leaf_start: start, leaf_len: 1,
+            mem_off: mem_off, mem_size: prom_size, mem_align: salign,
+            dual_xmm: None, dual_gpr: None,
+        })
+        return Ok((gp, fp, slot, stack_off, xmm_used))
+    }
+    let need_gp: i64 = (if pc.cls0 == X64EightbyteClass.Integer { 1 } else { 0 }) +
+        (if pc.eightbytes == 2 && pc.cls1 == X64EightbyteClass.Integer { 1 } else { 0 })
+    let need_fp: i64 = (if pc.cls0 == X64EightbyteClass.Sse { 1 } else { 0 }) +
+        (if pc.eightbytes == 2 && pc.cls1 == X64EightbyteClass.Sse { 1 } else { 0 })
+    // Atomic allocation with rollback: if registers run out, entire arg spills to stack without
+    // consuming partial GPR/XMM registers (verified psABI §3.2.3 + Clang + LLVM 23).
+    if gp + need_gp <= 6 && fp + need_fp <= 8 {
+        for eb in 0..pc.eightbytes {
+            let cls = if eb == 0 { pc.cls0 } else { pc.cls1 }
+            let occ = if pc.eightbytes == 1 { prom_size } else { sysv_eb_leaf_occupied_size(cur, eff_tid, eb, pc.size) }
+            let is_fp = cls == X64EightbyteClass.Sse
+            if is_fp {
+                let xr = x64_arg_xmm(DirectAbi.SysVAmd64, fp) ?? xmm_0()
+                fp += 1
+                xmm_used += 1
+                pls.push(X64FcaLeafLoc.Xmm(xr))
+                pms.push(X64FcaLeaf {
+                    kind: if occ == 4 { X64FcaLeafKind.F32 } else { X64FcaLeafKind.F64 },
+                    offset: eb * 8, size: occ,
+                    align: if occ >= 8 { 8 } else { 4 },
+                    is_i128_half: false, is_padding: false,
+                })
+            } else {
+                let gr = x64_arg_gpr(DirectAbi.SysVAmd64, gp) ?? reg_rdi()
+                gp += 1
+                let is_i128 = trow.kind == CBPIR_TY_I128 || trow.kind == CBPIR_TY_U128
+                pls.push(X64FcaLeafLoc.Gpr(gr))
+                pms.push(X64FcaLeaf {
+                    kind: X64FcaLeafKind.Int(occ, if pc.eightbytes == 1 { pc.is_signed } else { false }),
+                    offset: eb * 8, size: occ,
+                    align: if occ >= 8 { 8 } else { occ },
+                    is_i128_half: is_i128, is_padding: false,
+                })
+            }
+        }
+        ps.push(X64UnifiedParamPlan {
+            param_idx: param_idx, type_id: ptid, size: pc.size, align: pc.align,
+            promoted_size: prom_size, is_variadic_arg: arg_is_variadic, is_signed: pc.is_signed,
+            needs_zext: needs_zext, needs_sext: needs_sext,
+            mode: if pc.eightbytes == 2 { X64UnifiedParamMode.DirectPair } else { X64UnifiedParamMode.DirectLeaf },
+            leaf_start: start, leaf_len: pc.eightbytes,
+            mem_off: 0, mem_size: 0, mem_align: 0,
+            dual_xmm: None, dual_gpr: None,
+        })
+        return Ok((gp, fp, slot, stack_off, xmm_used))
+    }
+    // Spilled scalar/aggregate: use promoted physical width & align consistently across stack slot
+    // and leaf metadata (e.g. spilled variadic f32 -> 8B, i8/i16/bool -> 4B).
+    let salign = if eff_align > 8 { align_up(eff_align, 8) } else { 8 }
+    stack_off = align_up(stack_off, salign)
+    let slot_size = align_up(prom_size, 8)
+    let mem_off = stack_off
+    stack_off += slot_size
+    let spill_is_fp = pc.eightbytes == 1 && pc.cls0 == X64EightbyteClass.Sse
+    let spill_kind = if spill_is_fp {
+        if prom_size == 4 { X64FcaLeafKind.F32 } else { X64FcaLeafKind.F64 }
+    } else {
+        X64FcaLeafKind.Int(if prom_size > 8 { 8 } else { prom_size }, pc.is_signed)
+    }
+    pls.push(X64FcaLeafLoc.Stack(mem_off, prom_size, salign))
+    pms.push(X64FcaLeaf {
+        kind: spill_kind, offset: 0, size: prom_size, align: salign,
+        is_i128_half: trow.kind == CBPIR_TY_I128 || trow.kind == CBPIR_TY_U128, is_padding: false,
+    })
+    ps.push(X64UnifiedParamPlan {
+        param_idx: param_idx, type_id: ptid, size: pc.size, align: pc.align,
+        promoted_size: prom_size, is_variadic_arg: arg_is_variadic, is_signed: pc.is_signed,
+        needs_zext: needs_zext, needs_sext: needs_sext,
+        mode: X64UnifiedParamMode.MemoryByVal,
+        leaf_start: start, leaf_len: 1,
+        mem_off: mem_off, mem_size: prom_size, mem_align: salign,
+        dual_xmm: None, dual_gpr: None,
+    })
+    return Ok((gp, fp, slot, stack_off, xmm_used))
+}
+
+fn plan_unified_call_inner(
+    cur: CbpirCursor,
+    policy: X64AbiPolicy,
+    fixed_param_tids: DomainVec[u32],
+    fixed_param_is_ptr: DomainVec[bool],
+    vararg_param_tids: DomainVec[u32],
+    ret_tid: u32,
+    kova_large_agg_abi: bool,
+    force_sret: bool,
+) -> Result[X64UnifiedCallPlan, DirectError] {
+    if vararg_param_tids.len() > 0 && (!policy.is_variadic || policy.sig_kind != X64SigKind.CAbi) {
+        return Err(DirectError.Fallback("non-empty vararg_param_tids requires variadic C ABI policy"))
+    }
+    if policy.is_variadic && policy.sig_kind == X64SigKind.LlvmFca {
+        return Err(DirectError.Fallback("LLVM-FCA calling convention does not support variadic args"))
+    }
+    if policy.has_env && policy.sig_kind == X64SigKind.CAbi {
+        return Err(DirectError.Fallback("C ABI function cannot carry hidden closure env"))
+    }
+    if force_sret && policy.sig_kind != X64SigKind.LlvmFca {
+        return Err(DirectError.Fallback("DPS sret flag is only valid for LLVM-FCA functions"))
+    }
+    let abi = x64_direct_abi_from_machine(policy.machine)
+    let shadow = if policy.machine == X64MachineAbi.Win64 { X64_WIN64_SHADOW_BYTES } else { 0 }
+
+    let ret_leaves = DomainVec[X64FcaRetLeafLoc].new()
+    let mut sret_gpr: Option[X64Reg] = None
+    if force_sret {
+        sret_gpr = Some(x64_sret_gpr(abi))
+    } else {
+        sret_gpr = match policy.sig_kind {
+            X64SigKind.LlvmFca => x64_fca_assign_return(cur, policy.machine, ret_tid, kova_large_agg_abi, ret_leaves),
+            X64SigKind.CAbi => c_ret_to_fca_leaves(cur, abi, ret_tid, ret_leaves),
+        } catch err {
+            ret_leaves.drop()
+            return Err(err)
+        }
+    }
+    let has_sret = sret_gpr.is_some()
+
+    let params = DomainVec[X64UnifiedParamPlan].new()
+    let param_leaves = DomainVec[X64FcaLeafLoc].new()
+    let param_leaf_meta = DomainVec[X64FcaLeaf].new()
+    let mut env_gpr: Option[X64Reg] = None
+    let mut xmm_used: i64 = 0
+    let mut out_stack: i64 = shadow
+
+    if policy.sig_kind == X64SigKind.LlvmFca {
+        let mut fca_state = x64_fca_cursor_new(policy.machine, has_sret)
+        if policy.has_env {
+            let (next_state, loc) = x64_fca_alloc_gpr_leaf(policy.machine, fca_state)
+            fca_state = next_state
+            env_gpr = match loc { X64FcaLeafLoc.Gpr(gr) => Some(gr), _ => None }
+            push_indirect_param(params, param_leaves, param_leaf_meta, X64_PARAM_IDX_ENV, CBPIR_NONE, 8, 8, false, loc)
+        }
+        for i in 0..fixed_param_tids.len() {
+            let ptid = fixed_param_tids.index_get(i)
+            let start = param_leaves.len()
+            let is_byref = i < fixed_param_is_ptr.len() && fixed_param_is_ptr.index_get(i)
+            // Mutable self / scoped_mut parameters always lower to a single pointer in LLVM IR.
+            if is_byref {
+                let lay_opt = if ptid != CBPIR_NONE && !cur.is_void(ptid) {
+                    Some(cur.type_layout_for_abi(ptid, abi) catch err {
+                        ret_leaves.drop(); params.drop(); param_leaves.drop(); param_leaf_meta.drop()
+                        return Err(err)
+                    })
+                } else { None }
+                let (sz, al) = match lay_opt { Some(l) => (l.size, l.align), None => (8, 8) }
+                let (next_state, loc) = x64_fca_alloc_gpr_leaf(policy.machine, fca_state)
+                fca_state = next_state
+                push_indirect_param(params, param_leaves, param_leaf_meta, i, ptid, sz, al, false, loc)
+                continue
+            }
+            // Mirror `pir_lower.cpp:695`: LLVM replaces `void` params with an `i8` placeholder.
+            if ptid == CBPIR_NONE || cur.is_void(ptid) {
+                let (next_state, loc) = x64_fca_alloc_gpr_leaf(policy.machine, fca_state)
+                fca_state = next_state
+                param_leaves.push(loc)
+                param_leaf_meta.push(X64FcaLeaf {
+                    kind: X64FcaLeafKind.Int(1, false), offset: 0, size: 1, align: 1,
+                    is_i128_half: false, is_padding: false,
+                })
+                params.push(X64UnifiedParamPlan {
+                    param_idx: i, type_id: ptid, size: 1, align: 1,
+                    promoted_size: 1, is_variadic_arg: false, is_signed: false,
+                    needs_zext: false, needs_sext: false,
+                    mode: X64UnifiedParamMode.DirectLeaf,
+                    leaf_start: start, leaf_len: 1,
+                    mem_off: 0, mem_size: 0, mem_align: 0,
+                    dual_xmm: None, dual_gpr: None,
+                })
+                continue
+            }
+            let lay = cur.type_layout_for_abi(ptid, abi) catch err {
+                ret_leaves.drop(); params.drop(); param_leaves.drop(); param_leaf_meta.drop()
+                return Err(err)
+            }
+            // Genuinely empty non-void aggregates (e.g. `{}` or `[0 x T]`) occupy 0 slots.
+            if lay.size == 0 {
+                push_void_param(params, i, ptid, false, start)
+                continue
+            }
+            if lay.size > X64_FCA_MAX_AGG_BYTES && !lay.is_scalar {
+                if !kova_large_agg_abi {
+                    ret_leaves.drop(); params.drop(); param_leaves.drop(); param_leaf_meta.drop()
+                    return Err(DirectError.Fallback("LLVM-FCA param aggregate exceeds 64B without rewrite"))
+                }
+                let (next_state, loc) = x64_fca_alloc_gpr_leaf(policy.machine, fca_state)
+                fca_state = next_state
+                push_indirect_param(params, param_leaves, param_leaf_meta, i, ptid, lay.size, lay.align, false, loc)
+                continue
+            }
+            let leaves = DomainVec[X64FcaLeaf].new()
+            defer leaves.drop()
+            x64_fca_flatten_type(cur, abi, ptid, leaves) catch err {
+                ret_leaves.drop(); params.drop(); param_leaves.drop(); param_leaf_meta.drop()
+                return Err(err)
+            }
+            let trow = cur.type_row(ptid) catch err {
+                ret_leaves.drop(); params.drop(); param_leaves.drop(); param_leaf_meta.drop()
+                return Err(err)
+            }
+            let is_i128 = trow.kind == CBPIR_TY_I128 || trow.kind == CBPIR_TY_U128
+            fca_state = x64_fca_assign_param(policy.machine, fca_state, is_i128, leaves, param_leaves)
+            for li in 0..leaves.len() {
+                param_leaf_meta.push(leaves.index_get(li))
+            }
+            let (needs_zext, needs_sext) = c_extend_flags(trow.kind)
+            let mode = if leaves.len() == 0 {
+                X64UnifiedParamMode.Void
+            } else if leaves.len() == 1 {
+                X64UnifiedParamMode.DirectLeaf
+            } else {
+                X64UnifiedParamMode.FlattenedFca
+            }
+            params.push(X64UnifiedParamPlan {
+                param_idx: i, type_id: ptid, size: lay.size, align: lay.align,
+                promoted_size: lay.size, is_variadic_arg: false, is_signed: lay.is_signed,
+                needs_zext: needs_zext, needs_sext: needs_sext,
+                mode: mode, leaf_start: start, leaf_len: leaves.len(),
+                mem_off: 0, mem_size: 0, mem_align: 0,
+                dual_xmm: None, dual_gpr: None,
+            })
+        }
+        out_stack = fca_state.stack_off
+    } else {
+        let mut gp: i64 = if has_sret { 1 } else { 0 }
+        let mut fp: i64 = 0
+        let mut slot: i64 = if has_sret { 1 } else { 0 }
+        let mut stack_off: i64 = shadow
+        for i in 0..fixed_param_tids.len() {
+            let (ng, nf, ns, no, nx) = plan_single_c_param(
+                cur, policy.machine, abi, fixed_param_tids.index_get(i), i,
+                policy.is_variadic, false,
+                gp, fp, slot, stack_off, xmm_used, params, param_leaves, param_leaf_meta,
+            ) catch err {
+                ret_leaves.drop(); params.drop(); param_leaves.drop(); param_leaf_meta.drop()
+                return Err(err)
+            }
+            gp = ng; fp = nf; slot = ns; stack_off = no; xmm_used = nx
+        }
+        for i in 0..vararg_param_tids.len() {
+            let p_idx = fixed_param_tids.len() + i
+            let (ng, nf, ns, no, nx) = plan_single_c_param(
+                cur, policy.machine, abi, vararg_param_tids.index_get(i), p_idx,
+                true, true,
+                gp, fp, slot, stack_off, xmm_used, params, param_leaves, param_leaf_meta,
+            ) catch err {
+                ret_leaves.drop(); params.drop(); param_leaves.drop(); param_leaf_meta.drop()
+                return Err(err)
+            }
+            gp = ng; fp = nf; slot = ns; stack_off = no; xmm_used = nx
+        }
+        out_stack = stack_off
+    }
+
+    let capped_xmm = if xmm_used > 8 { 8 } else { xmm_used }
+    return Ok(X64UnifiedCallPlan {
+        policy: policy,
+        abi: abi,
+        has_sret: has_sret,
+        sret_gpr: sret_gpr,
+        returns_sret_in_rax: has_sret,
+        has_env: policy.has_env,
+        env_gpr: env_gpr,
+        shadow_bytes: shadow,
+        chkstk_threshold_bytes: if policy.machine == X64MachineAbi.Win64 { X64_WIN64_CHKSTK_THRESHOLD } else { 0 },
+        ret_type_id: ret_tid,
+        ret_is_sret: has_sret,
+        ret_leaves: ret_leaves,
+        params: params,
+        param_leaves: param_leaves,
+        param_leaf_meta: param_leaf_meta,
+        vararg_xmm_count: if policy.is_variadic { capped_xmm } else { 0 },
+        outgoing_stack_bytes: align_up(out_stack, 16),
+    })
+}
+
+pub fn x64_plan_unified_call(
+    cur: CbpirCursor,
+    policy: X64AbiPolicy,
+    fixed_param_tids: DomainVec[u32],
+    vararg_param_tids: DomainVec[u32],
+    ret_tid: u32,
+    kova_large_agg_abi: bool,
+) -> Result[X64UnifiedCallPlan, DirectError] {
+    let empty_ptrs = DomainVec[bool].new()
+    defer empty_ptrs.drop()
+    return plan_unified_call_inner(
+        cur, policy, fixed_param_tids, empty_ptrs, vararg_param_tids, ret_tid, kova_large_agg_abi, false,
+    )
+}
+
+pub fn x64_plan_unified_func(cur: CbpirCursor, abi: DirectAbi, fd: CbpirFuncDecl,
+                             has_env: bool) -> Result[X64UnifiedCallPlan, DirectError] {
+    if (fd.flags & CBPIR_FN_COMPACT_RESULT) != 0 {
+        return Err(DirectError.Fallback("CBPIR_FN_COMPACT_RESULT requires compact {ok, i64} lowering"))
+    }
+    let policy = x64_policy_for_func(abi, fd, has_env)
+    let has_dps = (fd.flags & CBPIR_FN_DPS_SRET) != 0
+    if has_dps && (policy.sig_kind != X64SigKind.LlvmFca ||
+                   (fd.flags & (CBPIR_FN_PACKAGE_ABI | CBPIR_FN_SL_ENTRY)) != 0) {
+        return Err(DirectError.Fallback("CBPIR_FN_DPS_SRET invalid for this signature kind"))
+    }
+    let kova_large = direct_fn_uses_large_agg_abi(cur, fd)?
+    let pstart = u32_to_i64(fd.params_start)
+    let plen = u32_to_i64(fd.params_len)
+    let fixed = DomainVec[u32].try_with_capacity(plen) catch {
+        return Err(DirectError.Encode("oom x64 unified fn params"))
+    }
+    defer fixed.drop()
+    let is_ptrs = DomainVec[bool].try_with_capacity(plen) catch {
+        return Err(DirectError.Encode("oom x64 unified fn ptr flags"))
+    }
+    defer is_ptrs.drop()
+    for i in 0..plen {
+        let fld = cur.field_row(pstart + i)?
+        fixed.push(fld.type_id)
+        let mut_ref = (i == 0 && (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0) ||
+                      (fld.flags & CBPIR_FIELDF_SCOPED_MUT) != 0
+        is_ptrs.push(mut_ref && policy.sig_kind == X64SigKind.LlvmFca)
+    }
+    let empty_va = DomainVec[u32].new()
+    defer empty_va.drop()
+    return plan_unified_call_inner(cur, policy, fixed, is_ptrs, empty_va, fd.ret_type, kova_large, has_dps)
+}
