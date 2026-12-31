@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 from unittest.mock import patch
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -26,16 +28,30 @@ class Replay(unittest.TestCase):
         self.assertEqual(p.returncode, code, p.stdout + p.stderr)
         return json.loads(p.stdout)
 
-    def test_changed_implementation_rejects_stale_map(self):
+    def test_identity_changes_only_on_rebuild(self):
         folder = self.out / "tools/kova_verify"
-        folder.mkdir(parents=True)
-        names = ("broken_lock.kova", "sim_sut_adapter.kova")
-        with patch.dict(os.environ, KOVA_SOURCE_ROOT=str(self.out)):
-            for changed in (None, *names):
-                for name in names:
-                    src = HERE.parents[3] / "tools/kova_verify" / name
-                    (folder / name).write_bytes(src.read_bytes() + (b"\n" if name == changed else b""))
-                self.invoke("sim-replay", MODEL, LOG, HERE / "broken.json", code=2 if changed else 0)
+        shutil.copytree(HERE.parents[3] / "tools/kova_verify", folder)
+        original = HERE / "broken.json"
+        edited = self.out / "edited.json"
+        rebuilt = self.out / "kova-verify"
+        sources = [folder / name for name in ("broken_lock.kova", "sim_sut_adapter.kova")]
+        for source in sources:
+            before = source.read_bytes()
+            source.write_bytes(before + b"\n// changed after compilation\n")
+            mapping = json.loads(original.read_bytes())
+            hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in sources]
+            identity = ":".join([*hashes, mapping["adapter"]])
+            mapping["implementation_digest"] = hashlib.sha256(identity.encode()).hexdigest()
+            edited.write_text(json.dumps(mapping))
+            with patch.dict(os.environ, KOVA_SOURCE_ROOT=str(self.out)):
+                self.invoke("sim-replay", MODEL, LOG, original)
+                self.invoke("sim-replay", MODEL, LOG, edited, code=2)
+            subprocess.run([sys.executable, folder / "build.py", "-o", rebuilt],
+                           check=True, timeout=270)
+            source.write_bytes(before)
+            with patch.dict(os.environ, KOVA_VERIFY_BIN=str(rebuilt)):
+                self.invoke("sim-replay", MODEL, LOG, original, code=2)
+                self.invoke("sim-replay", MODEL, LOG, edited)
 
     def test_pair(self):
         for name, status, divergence in (("broken", "reproduced", None), ("fixed", "diverged", 2)):
