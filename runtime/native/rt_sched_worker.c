@@ -714,6 +714,7 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
     unsigned lane = owner ? KEEL_MAIL_PINNED : KEEL_MAIL_STEALABLE;
     ws_worker_t* w = current_worker;
     bool local = w && w->sched == sched;
+    if (sched->edf && (owner || kova_sched_sidecar(task))) kova_sched_edf_cancel(sched, task);
     if (wake && !local && !sched->sysmon && kova_completion_route(sched, task)) return;
     if (owner) {
         w = owner;
@@ -790,7 +791,7 @@ void kova_ws_submit_batch(keel_ws_sched_t* pool, keel_sl_task_layout_t** tasks, 
     for (size_t i = 0; i < count; ++i) {
         keel_sl_task_layout_t* task = tasks[i];
         ws_worker_t* owner = (ws_worker_t*)(uintptr_t)task->run.pin;
-        if (kova_sched_sidecar(task)) {
+        if (kova_sched_sidecar(task) || (owner && sched->edf)) {
             kova_ws_submit(pool, task, true);
             continue;
         }

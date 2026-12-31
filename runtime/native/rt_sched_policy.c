@@ -1,4 +1,5 @@
 #include "rt_sched_sysmon.h"
+#include "rt_sched_mail.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -100,7 +101,7 @@ struct keel_sched_edf {
     keel_lightlock_t gate;
     _Atomic size_t total;
     edf_entry_t* heap;
-    size_t count, capacity;
+    size_t count, capacity, reserved_count, limit;
     uint64_t sequence, storage_version;
     fifo_t queue[3], cleanup, overflow;
     uint32_t urgent, elevated, age, local;
@@ -126,6 +127,9 @@ static bool edf_init(ready_sched_t* sched) {
         size_t capacity = sched->admission.slots.lanes[KEEL_ADMISSION_NORMAL].limit / sched->num_workers;
         if (capacity < 128) capacity = 128;
         if (capacity > 4096) capacity = 4096;
+        size_t limit = sched->admission.slots.lanes[KEEL_ADMISSION_NORMAL].limit;
+        queues[i].limit = limit ? limit : SIZE_MAX;
+        if (capacity > queues[i].limit) capacity = queues[i].limit;
         queues[i].capacity = capacity;
         queues[i].heap = malloc(capacity * sizeof(edf_entry_t));
         if (!queues[i].heap || !keel_lightlock_init(&queues[i].gate)) {
@@ -143,25 +147,61 @@ static bool edf_init(ready_sched_t* sched) {
 static bool reserve_locked(keel_sched_edf_t* q) {
     for (;;) {
         keel_lightlock_lock(&q->gate);
-        if (q->count < q->capacity) return true;
+        if (q->count + q->reserved_count < q->capacity) return true;
         size_t capacity = q->capacity;
         uint64_t version = q->storage_version;
         keel_lightlock_unlock(&q->gate);
-        if (capacity > SIZE_MAX / 2 / sizeof(edf_entry_t)) return false;
-        edf_entry_t* candidate = malloc(2 * capacity * sizeof(*candidate));
+        if (capacity == q->limit || capacity > SIZE_MAX / 2 / sizeof(edf_entry_t)) return false;
+        size_t next = 2 * capacity < q->limit ? 2 * capacity : q->limit;
+        edf_entry_t* candidate = malloc(next * sizeof(*candidate));
         if (!candidate) return false;
         keel_lightlock_lock(&q->gate);
-        if (version == q->storage_version && q->count == capacity) {
-            memcpy(candidate, q->heap, capacity * sizeof(*candidate));
+        if (version == q->storage_version && q->count + q->reserved_count == capacity) {
+            memcpy(candidate, q->heap, q->count * sizeof(*candidate));
             edf_entry_t* old = q->heap;
             q->heap = candidate;
-            q->capacity = 2 * capacity;
+            q->capacity = next;
             ++q->storage_version;
             candidate = old;
         }
         keel_lightlock_unlock(&q->gate);
         free(candidate);
     }
+}
+
+/* The two reserved bytes travel with the task across steals. Zero means
+ * no outstanding admission. Neither the timer nor mail links are borrowed. */
+static keel_sched_edf_t* reservation(ready_sched_t* sched, keel_sl_task_layout_t* task) {
+    uint16_t owner;
+    memcpy(&owner, task->sched_reserved, sizeof(owner));
+    return owner && owner <= sched->num_workers ? &sched->edf[owner-1] : NULL;
+}
+
+bool kova_sched_edf_admit(ws_worker_t* w, keel_sl_task_layout_t* task) {
+    if (reservation(w->sched, task)) return true;
+    if (w->index >= UINT16_MAX) return false;
+    keel_sched_edf_t* q = &w->sched->edf[w->index];
+    if (!reserve_locked(q)) return false;
+    ++q->reserved_count;
+    uint16_t owner = (uint16_t)(w->index + 1);
+    memcpy(task->sched_reserved, &owner, sizeof(owner));
+    keel_lightlock_unlock(&q->gate);
+    return true;
+}
+
+static void consume_locked(keel_sched_edf_t* q, keel_sl_task_layout_t* task) {
+    if (!q->reserved_count) keel_rt_fatal_trap("missing EDF reservation");
+    --q->reserved_count;
+    memset(task->sched_reserved, 0, sizeof(task->sched_reserved));
+}
+
+bool kova_sched_edf_cancel(ready_sched_t* sched, keel_sl_task_layout_t* task) {
+    keel_sched_edf_t* q = reservation(sched, task);
+    if (!q) return false;
+    keel_lightlock_lock(&q->gate);
+    consume_locked(q, task);
+    keel_lightlock_unlock(&q->gate);
+    return true;
 }
 
 static void heap_remove(keel_sched_edf_t* q, size_t index) {
@@ -209,19 +249,41 @@ static keel_sl_task_layout_t* deadline_pop(keel_sched_edf_t* q) {
 }
 
 bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
-    if (!worker->sched->edf || task->run.pin) return false;
+    if (!worker->sched->edf) return false;
+    if (task->run.pin) {
+        kova_sched_edf_cancel(worker->sched, task);
+        return false;
+    }
     keel_sched_edf_t* q = &worker->sched->edf[worker->index];
 
     bool destroying = atomic_load_explicit(&task->run.destroying, memory_order_acquire) != 0u;
     if (task->sched_deadline_ns && !destroying) {
-        bool reserved = reserve_locked(q);
-        if (!reserved) keel_lightlock_lock(&q->gate);
+        keel_sched_edf_t* home = reservation(worker->sched, task);
+        /* Migration acquires destination capacity before releasing home.
+         * If growth fails the original slot is still guaranteed and stealable. */
+        bool reserved = home != q && reserve_locked(q);
+        if (!reserved) {
+            if (home) q = home;
+            keel_lightlock_lock(&q->gate);
+        }
+        if (home == q) {
+            consume_locked(q, task);
+            reserved = true;
+        } else if (home) {
+            /* Don't nest queue gates or touch the task after publication. */
+            ++q->reserved_count;
+            keel_lightlock_unlock(&q->gate);
+            kova_sched_edf_cancel(worker->sched, task);
+            keel_lightlock_lock(&q->gate);
+            --q->reserved_count;
+        }
         if (!reserved || q->overflow.head) overflow_insert(&q->overflow, task);
         else {
             q->heap[q->count++] = (edf_entry_t){task, task->sched_deadline_ns, q->sequence++};
             kova_sched_edf_repair((uintptr_t)q->heap, q->count, q->count - 1);
         }
     } else {
+        kova_sched_edf_cancel(worker->sched, task);
         keel_lightlock_lock(&q->gate);
         unsigned lane = destroying ? CLEANUP :
                         task->sched_priority <= BACKGROUND ? task->sched_priority : NORMAL;
@@ -315,6 +377,7 @@ keel_sl_task_layout_t* kova_sched_edf_try_steal(ws_worker_t* victim) {
 
 bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task) {
     if (!worker->sched->edf) return false;
+    if (kova_sched_edf_cancel(worker->sched, task)) return true;
     keel_sched_edf_t* q = &worker->sched->edf[worker->index];
     keel_lightlock_lock(&q->gate);
     bool found = false;
@@ -407,10 +470,10 @@ bool kova_sched_set_priority(uint64_t deadline_ns, uint8_t priority) {
     keel_sl_task_layout_t* task = ctx ? ctx->sched_task_view : NULL;
     if (!task || priority > BACKGROUND) return false;
     ws_worker_t* w = kova_sched_active_worker();
-    if (deadline_ns && !task->sched_deadline_ns && w && w->sched->edf && !task->run.pin) {
-        keel_sched_edf_t* q = &w->sched->edf[w->index];
-        if (!reserve_locked(q)) return false;
-        keel_lightlock_unlock(&q->gate);
+    if (w && w->sched->edf) {
+        if (!deadline_ns || task->run.pin || kova_sched_sidecar(task))
+            kova_sched_edf_cancel(w->sched, task);
+        else if (!kova_sched_edf_admit(w, task)) return false;
     }
     task->sched_deadline_ns = deadline_ns;
     task->sched_priority = priority;

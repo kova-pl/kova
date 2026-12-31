@@ -79,6 +79,10 @@ static inline uint64_t kova_lifo_budget(unsigned streak, uint64_t start, uint64_
     return streak < 3 && now - start < 20000 ? 20000 - (now - start) : 0;
 }
 
+/* A reservation follows the sole owner of an unpublished continuation. */
+bool kova_sched_edf_admit(ws_worker_t*, keel_sl_task_layout_t*);
+bool kova_sched_edf_cancel(ready_sched_t*, keel_sl_task_layout_t*);
+
 enum { COMPLETION_DRAIN_MAX = 32, COMPLETION_DRAIN_NS = 15000 };
 size_t kova_mail_depth(ws_worker_t*, unsigned);
 bool kova_completion_route(ready_sched_t*, keel_sl_task_layout_t*);

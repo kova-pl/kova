@@ -21,6 +21,59 @@ static void publish(void* arg) {
     }
 }
 
+typedef struct {
+    ws_worker_t* worker;
+    keel_sl_task_layout_t task;
+    atomic_uint* started;
+    bool admitted;
+} admission_tester_t;
+
+static void admit_deadline(void* arg) {
+    admission_tester_t* a = arg;
+    ++*a->started;
+    while (*a->started != 4) keel_wait_spin_yield();
+    a->admitted = kova_sched_edf_admit(a->worker, &a->task);
+}
+
+static void admission_cap(void) {
+    ready_sched_t sched = {.num_workers = 2};
+    ws_worker_t w[] = {{.sched = &sched}, {.sched = &sched, .index = 1}};
+    sched.admission.slots.lanes[KEEL_ADMISSION_NORMAL].limit = 2;
+    CHECK(kova_sched_policy_init(&sched, &(keel_sched_options_t){.flags = 1}));
+    atomic_uint started = 0;
+    admission_tester_t a[4] = {0};
+    keel_os_thread_t threads[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        a[i].worker = w;
+        a[i].started = &started;
+        a[i].task.sched_deadline_ns = 1;
+        CHECK(keel_os_thread_start(&threads[i], admit_deadline, a+i));
+    }
+    keel_sl_task_layout_t* won[4], *lost[4];
+    unsigned n = 0, m = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        keel_os_thread_join(threads[i]);
+        if (a[i].admitted) won[n++] = &a[i].task;
+        else lost[m++] = &a[i].task;
+    }
+    CHECK(n == 2 && m == 2);
+    CHECK(kova_sched_edf_admit(w, won[0])); /* An update retains its slot. */
+    CHECK(kova_sched_edf_enqueue(w, won[0]));
+    CHECK(!kova_sched_edf_admit(w, lost[0]));
+    CHECK(kova_sched_edf_enqueue(w+1, won[1])); /* Transfer releases home. */
+    CHECK(kova_sched_edf_admit(w, lost[0]));
+    CHECK(!kova_sched_edf_admit(w, lost[1]));
+    CHECK(kova_sched_edf_remove(w, lost[0]));
+    CHECK(kova_sched_edf_admit(w, lost[1]));
+    CHECK(kova_sched_edf_admit(w+1, lost[0]));
+    CHECK(kova_sched_edf_enqueue(w+1, lost[1])); /* Full target uses home. */
+    CHECK(kova_sched_edf_remove(w+1, lost[0]));
+    CHECK(kova_sched_edf_try_steal(w+1) == won[1]);
+    CHECK(kova_sched_edf_try_steal(w) == won[0]);
+    CHECK(kova_sched_edf_try_steal(w) == lost[1]);
+    kova_sched_policy_destroy(&sched);
+}
+
 static void growth(void) {
     ready_sched_t sched = {.num_workers = 1};
     ws_worker_t worker = {.sched = &sched};
@@ -378,5 +431,6 @@ int main(void) {
     rejected_native();
     parent_share();
     hierarchy();
+    admission_cap();
     growth();
 }
