@@ -1154,8 +1154,25 @@ impl ObsPipeline {
 
     /// Drain up to `max_batch_size` events per exporter channel plus any pending map snapshots and slices.
     pub fn drain_batch(mut self, max_batch_size: i64, now_ns: u64) -> i64 {
+        let (exported, _failed, _undelivered, _timed_out) = self.drain_batch_bounded(max_batch_size, now_ns, 0)
+        return exported
+    }
+
+    /// Bounded variant of `drain_batch` that checks `deadline_ns` before and after each exporter
+    /// invocation, retains unpopped slices on expiry, and reports `(exported_events, failed_hooks,
+    /// undelivered_snapshots_or_slices, timed_out)`.
+    fn drain_batch_bounded(
+        mut self,
+        max_batch_size: i64,
+        now_ns: u64,
+        deadline_ns: u64,
+    ) -> (i64, i64, u64, bool) {
         if is_in_exporter_callback() {
-            return 0
+            return (0, 0, 0, false)
+        }
+        if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+            let skipped = builtin.lossy_to[u64](self.pending_maps.len() + self.pending_slices.len())
+            return (0, 0, skipped, true)
         }
         let limit = if max_batch_size > 0 { max_batch_size } else { 64 }
 
@@ -1169,11 +1186,15 @@ impl ObsPipeline {
         }
         self.pending_maps.clear()
         let maps_slice = maps_buf.as_slice()
+        let maps_count = builtin.lossy_to[u64](maps_slice.len())
 
         let mut batch_buf = Vec[ObsEventRecord].with_capacity(limit)
         defer batch_buf.drop()
 
         let mut total_exported: i64 = 0
+        let mut failed_hooks: i64 = 0
+        let mut undelivered_items: u64 = 0
+        let mut timed_out = false
         let mut max_pulled: i64 = 0
         let mut add_batches: u64 = 0
         let mut add_events: u64 = 0
@@ -1188,9 +1209,22 @@ impl ObsPipeline {
                     ch_idx += 1
                     continue
                 }
+                if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+                    timed_out = true
+                    if maps_count > 0 {
+                        let mut rem_ch = ch_idx
+                        while rem_ch < channels.len() {
+                            if !channels[rem_ch].cancelled {
+                                undelivered_items = undelivered_items.wrapping_add(maps_count)
+                            }
+                            rem_ch += 1
+                        }
+                    }
+                    break
+                }
                 let pending_len = channels[ch_idx].pending.len()
                 let take_n = if pending_len < limit { pending_len } else { limit }
-                if take_n > 0 || maps_slice.len() > 0 {
+                if take_n > 0 || maps_count > 0 {
                     batch_buf.clear()
                     let mut pulled: i64 = 0
                     while pulled < take_n {
@@ -1233,7 +1267,24 @@ impl ObsPipeline {
                             channels[ch_idx].errors = channels[ch_idx].errors.wrapping_add(1)
                             channels[ch_idx].failed_export_events = channels[ch_idx].failed_export_events.wrapping_add(builtin.lossy_to[u64](pulled))
                             add_errors = add_errors.wrapping_add(1)
+                            failed_hooks += 1
+                            if maps_count > 0 {
+                                undelivered_items = undelivered_items.wrapping_add(maps_count)
+                            }
                         },
+                    }
+                    if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+                        timed_out = true
+                        if maps_count > 0 {
+                            let mut rem_ch = ch_idx + 1
+                            while rem_ch < channels.len() {
+                                if !channels[rem_ch].cancelled {
+                                    undelivered_items = undelivered_items.wrapping_add(maps_count)
+                                }
+                                rem_ch += 1
+                            }
+                        }
+                        break
                     }
                 }
                 ch_idx += 1
@@ -1255,8 +1306,12 @@ impl ObsPipeline {
             ObsOverflowPolicy.DropOldest => {},
         }
 
-        // Export any frozen Hindsight Causal Slices to every registered exporter.
-        while self.pending_slices.len() > 0 {
+        // Export any frozen Hindsight Causal Slices to every registered exporter within budget.
+        while !timed_out && self.pending_slices.len() > 0 {
+            if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+                timed_out = true
+                break
+            }
             let Some(move slice) = self.pending_slices.remove(0) else { break }
             let slice_view = slice.as_view()
             let mut slice_ok: u64 = 0
@@ -1268,6 +1323,17 @@ impl ObsPipeline {
                     if channels[idx].cancelled {
                         idx += 1
                         continue
+                    }
+                    if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+                        timed_out = true
+                        let mut rem_idx = idx
+                        while rem_idx < channels.len() {
+                            if !channels[rem_idx].cancelled {
+                                undelivered_items = undelivered_items.wrapping_add(1)
+                            }
+                            rem_idx += 1
+                        }
+                        break
                     }
                     let res = {
                         let cb_depth = exporter_callback_depth_slot().get_or(0)
@@ -1283,7 +1349,20 @@ impl ObsPipeline {
                         Err(_) => {
                             channels[idx].errors = channels[idx].errors.wrapping_add(1)
                             slice_err = slice_err.wrapping_add(1)
+                            failed_hooks += 1
+                            undelivered_items = undelivered_items.wrapping_add(1)
                         },
+                    }
+                    if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+                        timed_out = true
+                        let mut rem_idx = idx + 1
+                        while rem_idx < channels.len() {
+                            if !channels[rem_idx].cancelled {
+                                undelivered_items = undelivered_items.wrapping_add(1)
+                            }
+                            rem_idx += 1
+                        }
+                        break
                     }
                     idx += 1
                 }
@@ -1293,7 +1372,11 @@ impl ObsPipeline {
             slice.drop()
         }
 
-        return total_exported
+        if self.pending_slices.len() > 0 {
+            undelivered_items = undelivered_items.wrapping_add(builtin.lossy_to[u64](self.pending_slices.len()))
+        }
+
+        return (total_exported, failed_hooks, undelivered_items, timed_out)
     }
 
     /// Synchronously drain every pending record and frozen slice, then flush every exporter.
@@ -1474,12 +1557,18 @@ impl ObsPipeline {
             if timed_out { break }
         }
 
+        let mut snapshot_unexported: u64 = 0
         // Drain any remaining map snapshots / frozen slices if still within budget.
         if !timed_out && (self.pending_maps.len() > 0 || self.pending_slices.len() > 0) {
-            let _ = self.drain_batch(self.ring_cap, monotonic_u64())
-            if deadline_ns > 0 && monotonic_u64() >= deadline_ns {
+            let (_exp_snap, snap_failed, snap_undelivered, snap_timed_out) =
+                self.drain_batch_bounded(self.ring_cap, monotonic_u64(), deadline_ns)
+            failed_hooks += snap_failed
+            snapshot_unexported = snapshot_unexported.wrapping_add(snap_undelivered)
+            if snap_timed_out {
                 timed_out = true
             }
+        } else if timed_out && (self.pending_maps.len() > 0 || self.pending_slices.len() > 0) {
+            snapshot_unexported = snapshot_unexported.wrapping_add(builtin.lossy_to[u64](self.pending_maps.len() + self.pending_slices.len()))
         }
 
         // Flush each non-cancelled channel if budget remains.
@@ -1548,7 +1637,9 @@ impl ObsPipeline {
             }
         }
         let failed_events_now = after_failed_events.saturating_sub(before_failed_events)
-        let unexported = builtin.lossy_to[u64](self.pending_events_total()).wrapping_add(failed_events_now)
+        let unexported = builtin.lossy_to[u64](self.pending_events_total())
+            .wrapping_add(failed_events_now)
+            .wrapping_add(snapshot_unexported)
         let elapsed = monotonic_u64().saturating_sub(start_ns)
         let guarantee = if timed_out || unexported > 0 || failed_hooks > 0 {
             FlushGuarantee.BestEffortTimedOut

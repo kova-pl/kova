@@ -4,12 +4,12 @@ package tests.std_units.obs.panic_flush_deadline_test
 
 import std.err.{isolate}
 import std.mem.{SharedHandle}
-import std.obs.causal_graph.{BoundaryOp, CausalSliceView, ObsBatchView, ObsEventRecord, TaskId}
+import std.obs.causal_graph.{BoundaryOp, CausalSliceView, ObsBatchView, ObsEventRecord, ObsMapSnapshot, TaskId}
 import std.obs.exporter.{
     BoundedFlushReport, FlushGuarantee, FlushReason, ObsExportErr, ObsExporter, ObsPipeline,
     SyncFlushRegistry, forced_termination_flush_report, is_in_exporter_callback,
-    register_pipeline_for_sync_flush, register_sync_flush_hook, sync_flush_on_panic_bounded,
-    with_sync_flush_registry,
+    is_in_panic_flush, register_pipeline_for_sync_flush, register_sync_flush_hook,
+    sync_flush_on_panic_bounded, with_sync_flush_registry,
 }
 import std.obs.sinks.otel_sink.{OtelSink}
 import std.task.{monotonic_now_ns}
@@ -155,5 +155,158 @@ fn test_panic_flush_preserves_original_panic_and_otel_flushes() {
         }
     })
     assert(!is_in_exporter_callback())
+    assert(!is_in_panic_flush())
     assert_eq(otel_view.flush_count(), 1)
+}
+
+@unique
+struct CallCounterState {
+    calls: u64,
+}
+
+@unique
+struct SlowSliceSink {
+    state: SharedHandle[CallCounterState],
+    overrun_ns: u64,
+}
+
+impl ObsExporter for SlowSliceSink {
+    @no_suspend
+    fn name(self) -> String { return "test.slow_slice_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let _ = self.state.try_with_lock(|mut s| -> void { s.calls = s.calls.wrapping_add(1) })
+        spin_ns(self.overrun_ns)
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+}
+
+impl Drop for SlowSliceSink {
+    fn drop(move self) -> void {
+        let SlowSliceSink { state: move st, .. } = move self
+        st.drop()
+    }
+}
+
+@unique
+struct CountingSliceSink {
+    state: SharedHandle[CallCounterState],
+}
+
+impl ObsExporter for CountingSliceSink {
+    @no_suspend
+    fn name(self) -> String { return "test.counting_slice_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        let _ = self.state.try_with_lock(|mut s| -> void { s.calls = s.calls.wrapping_add(1) })
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+}
+
+impl Drop for CountingSliceSink {
+    fn drop(move self) -> void {
+        let CountingSliceSink { state: move st } = move self
+        st.drop()
+    }
+}
+
+struct FailingSnapshotSink {}
+
+impl ObsExporter for FailingSnapshotSink {
+    @no_suspend
+    fn name(self) -> String { return "test.failing_snapshot_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        return Err(ObsExportErr.TimedOut)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Err(ObsExportErr.TimedOut)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+}
+
+@test("drain_batch stops before remaining slice exporters once deadline expires")
+fn test_drain_batch_stops_after_deadline() {
+    let slow_st = SharedHandle[CallCounterState].new(CallCounterState { calls: 0 })
+    let second_st = SharedHandle[CallCounterState].new(CallCounterState { calls: 0 })
+    defer slow_st.drop()
+    defer second_st.drop()
+
+    let mut pipe = ObsPipeline.new(8)
+        .add(SlowSliceSink { state: slow_st.clone_handle(), overrun_ns: 15_000_000 })
+        .add(CountingSliceSink { state: second_st.clone_handle() })
+    let _ = pipe.trigger_hindsight_freeze("slice_1", 1, TaskId.root(), 100)
+    let _ = pipe.trigger_hindsight_freeze("slice_2", 2, TaskId.root(), 200)
+
+    let shared_pipe = SharedHandle[ObsPipeline].new(move pipe)
+    defer shared_pipe.drop()
+    let rep = shared_pipe.try_with_lock(|mut p| -> BoundedFlushReport {
+        return p.flush_with_timeout(FlushReason.FatalPanic, 2_000_000)
+    }) catch {
+        forced_termination_flush_report(0)
+    }
+    assert(rep.timed_out)
+    let is_best_effort = match rep.guarantee {
+        FlushGuarantee.BestEffortTimedOut => true,
+        _ => false,
+    }
+    assert(is_best_effort)
+    assert(rep.unexported_events > 0)
+    assert_eq(slow_st.try_with_lock(|mut s| -> u64 { return s.calls }) catch { 99 }, 1)
+    assert_eq(second_st.try_with_lock(|mut s| -> u64 { return s.calls }) catch { 99 }, 0)
+    assert(!is_in_exporter_callback())
+    assert(!is_in_panic_flush())
+}
+
+@test("drain_batch map and slice failures prevent Guaranteed even when flush succeeds")
+fn test_drain_batch_failure_prevents_guaranteed() {
+    let mut pipe = ObsPipeline.new(8).add(FailingSnapshotSink {})
+    pipe.record_map_snapshot(ObsMapSnapshot.counter(7, "req_total", 42, 100))
+    let _ = pipe.trigger_hindsight_freeze("fail_slice", 7, TaskId.root(), 200)
+
+    let shared_pipe = SharedHandle[ObsPipeline].new(move pipe)
+    defer shared_pipe.drop()
+    let rep = shared_pipe.try_with_lock(|mut p| -> BoundedFlushReport {
+        return p.flush_with_timeout(FlushReason.FatalPanic, 50_000_000)
+    }) catch {
+        forced_termination_flush_report(0)
+    }
+    let is_best_effort = match rep.guarantee {
+        FlushGuarantee.BestEffortTimedOut => true,
+        _ => false,
+    }
+    assert(is_best_effort)
+    assert(rep.hooks_failed >= 2)
+    assert(rep.unexported_events >= 2)
+    assert(!is_in_exporter_callback())
+    assert(!is_in_panic_flush())
 }
