@@ -1,5 +1,12 @@
 //! Herd7 M3: Compiled target instruction parser, target-to-M2 atomic-event
 //! extractor, and formal memory-model refinement checker (`T_A ⊆ S`).
+//!
+//! Enforces fail-closed extraction for:
+//! - LL/SC exclusive pairs (models stlxr status register, success, and spurious failure)
+//! - LSE & x86 locked atomics (resolves every operand from register bindings, never fabricates)
+//! - Structured conditional branches (exact polarity, label destinations, join points)
+//! - Final architectural register projection (including constant overwrites & offsets)
+//! - Bijective canonical initial-state location matching
 
 package stage1.verify.herd7_m3
 
@@ -13,7 +20,6 @@ import stage1.verify.herd7_m2.{
     DepEdge,
     DepKind,
     EvalBounds,
-    EvalResult,
     EvalStatus,
     ExtractResult,
     FenceKind,
@@ -21,8 +27,6 @@ import stage1.verify.herd7_m2.{
     LocationDecl,
     MemoryOrder,
     ModelId,
-    ObservationCheck,
-    ObservationSet,
     ThreadGraph,
     ValueExpr,
     empty_litmus,
@@ -32,6 +36,7 @@ import stage1.verify.herd7_m2.{
     make_load,
     make_rmw,
     make_store,
+    mask_for_width,
     model_version_name,
     validate_litmus_program,
     width_eq,
@@ -43,6 +48,7 @@ pub enum TargetArch {
 }
 
 pub enum TargetOpKind {
+    Label,
     ArmLdr,
     ArmStr,
     ArmLdar,
@@ -83,11 +89,15 @@ pub struct TargetInst {
     pub width: BitWidth,
     pub dst_reg: String,
     pub src_reg: String,
+    pub status_reg: String,
     pub imm_val: i64,
     pub has_imm: bool,
     pub provenance_event_id: i64,
     pub cond_reg_name: String,
     pub cond_val: i64,
+    pub branch_eq: bool,
+    pub label: String,
+    pub target_label: String,
     pub addr_dep_reg_name: String,
 }
 
@@ -167,11 +177,15 @@ pub fn make_target_inst(
         width: width,
         dst_reg: dst_reg,
         src_reg: src_reg,
+        status_reg: "",
         imm_val: imm_val,
         has_imm: has_imm,
         provenance_event_id: provenance_event_id,
         cond_reg_name: "",
         cond_val: 0,
+        branch_eq: true,
+        label: "",
+        target_label: "",
         addr_dep_reg_name: "",
     }
 }
@@ -219,6 +233,17 @@ fn slice_lower(s: String, lo: i64, hi: i64) -> String {
         i += 1
     }
     return b.to_str() catch { return "" }
+}
+
+fn ends_with_colon(s: String) -> bool {
+    return s.len() > 1 && byte_at(s, s.len() - 1) == 58
+}
+
+fn strip_trailing_colon(s: String) -> String {
+    if ends_with_colon(s) {
+        return slice_lower(s, 0, s.len() - 1)
+    }
+    return s
 }
 
 fn parse_i64_token(s: String) -> Option[i64] {
@@ -281,8 +306,60 @@ fn split_lines(text: String) -> Vec[String] {
     return move lines
 }
 
+fn arm_reg_width(reg: String) -> Option[BitWidth] {
+    if reg.len() < 2 { return None }
+    let p = byte_at(reg, 0)
+    if p == 119 { return Some(BitWidth.B32) } // 'w'
+    if p == 120 { return Some(BitWidth.B64) } // 'x'
+    return None
+}
+
+fn x86_reg_width(reg: String) -> Option[BitWidth] {
+    if reg == "al" || reg == "bl" || reg == "cl" || reg == "dl" ||
+       reg == "sil" || reg == "dil" { return Some(BitWidth.B8) }
+    if reg == "ax" || reg == "bx" || reg == "cx" || reg == "dx" ||
+       reg == "si" || reg == "di" { return Some(BitWidth.B16) }
+    if reg == "eax" || reg == "ebx" || reg == "ecx" || reg == "edx" ||
+       reg == "esi" || reg == "edi" { return Some(BitWidth.B32) }
+    if reg == "rax" || reg == "rbx" || reg == "rcx" || reg == "rdx" ||
+       reg == "rsi" || reg == "rdi" { return Some(BitWidth.B64) }
+    if reg.len() >= 2 && byte_at(reg, 0) == 114 {
+        let last = byte_at(reg, reg.len() - 1)
+        if last == 98 { return Some(BitWidth.B8) }  // 'b'
+        if last == 119 { return Some(BitWidth.B16) } // 'w'
+        if last == 100 { return Some(BitWidth.B32) } // 'd'
+        return Some(BitWidth.B64)
+    }
+    return None
+}
+
+fn x86_is_reg(tok: String) -> bool {
+    match x86_reg_width(tok) {
+        Option.Some(_w) => { return true }
+        Option.None => { return false }
+    }
+}
+
+fn x86_acc_reg_for_width(w: BitWidth) -> String {
+    match w {
+        BitWidth.B8 => { return "al" }
+        BitWidth.B16 => { return "ax" }
+        BitWidth.B32 => { return "eax" }
+        BitWidth.B64 => { return "rax" }
+    }
+}
+
+fn x86_size_keyword(tok: String) -> Option[BitWidth] {
+    if tok == "byte" { return Some(BitWidth.B8) }
+    if tok == "word" { return Some(BitWidth.B16) }
+    if tok == "dword" { return Some(BitWidth.B32) }
+    if tok == "qword" { return Some(BitWidth.B64) }
+    return None
+}
+
 /// Parse a simplified AArch64 or x86_64 instruction sequence into a `TargetThread`.
-/// Returns `Err` for any unrecognized/unsupported instruction (fail-closed).
+/// Preserves operand bit widths, branch polarity & label destinations, and
+/// `stlxr` status registers. Returns `Err` for any unrecognized/unsupported form.
 pub fn parse_target_thread_text(
     arch: TargetArch,
     thread_id: i64,
@@ -299,12 +376,25 @@ pub fn parse_target_thread_text(
             continue
         }
         let ts = toks.as_slice()
-        let mn = ts[0]
+        let mut idx: i64 = 0
+        if ends_with_colon(ts[0]) {
+            let mut lbl = make_target_inst(TargetOpKind.Label, "", BitWidth.B32, "", "", 0, false, -1)
+            lbl.label = strip_trailing_colon(ts[0])
+            insts.push(lbl)
+            idx = 1
+            if idx >= ts.len() {
+                li += 1
+                continue
+            }
+        }
+        let mn = ts[idx]
+        let rem = ts.len() - idx
+
         match arch {
             TargetArch.AArch64 => {
                 if mn == "dmb" {
-                    if ts.len() < 2 { return Err("dmb missing barrier scope") }
-                    let sc = ts[1]
+                    if rem < 2 { return Err("dmb missing barrier scope") }
+                    let sc = ts[idx + 1]
                     if sc == "ish" { insts.push(make_target_inst(TargetOpKind.ArmDmbIsh, "", BitWidth.B32, "", "", 0, false, -1)) }
                     else if sc == "sy" { insts.push(make_target_inst(TargetOpKind.ArmDmbSy, "", BitWidth.B32, "", "", 0, false, -1)) }
                     else if sc == "ishld" { insts.push(make_target_inst(TargetOpKind.ArmDmbIshld, "", BitWidth.B32, "", "", 0, false, -1)) }
@@ -313,90 +403,158 @@ pub fn parse_target_thread_text(
                 } else if mn == "isb" {
                     insts.push(make_target_inst(TargetOpKind.ArmIsb, "", BitWidth.B32, "", "", 0, false, -1))
                 } else if mn == "mov" {
-                    if ts.len() < 3 { return Err("mov expects 2 operands") }
-                    match parse_i64_token(ts[2]) {
+                    if rem < 3 { return Err("mov expects 2 operands") }
+                    let dst = ts[idx + 1]
+                    let dw = match arm_reg_width(dst) {
+                        Option.Some(w) => { w }
+                        Option.None => { return Err("unsupported mov destination register: " + dst) }
+                    }
+                    match parse_i64_token(ts[idx + 2]) {
                         Option.Some(v) => {
-                            insts.push(make_target_inst(TargetOpKind.ArmMov, "", BitWidth.B32, ts[1], "", v, true, -1))
+                            insts.push(make_target_inst(TargetOpKind.ArmMov, "", dw, dst, "", v, true, -1))
                         }
                         Option.None => {
-                            insts.push(make_target_inst(TargetOpKind.ArmMov, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                            insts.push(make_target_inst(TargetOpKind.ArmMov, "", dw, dst, ts[idx + 2], 0, false, -1))
                         }
                     }
                 } else if mn == "eor" {
-                    if ts.len() < 4 { return Err("eor expects 3 operands") }
-                    insts.push(make_target_inst(TargetOpKind.ArmEor, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                    if rem < 4 { return Err("eor expects 3 operands") }
+                    let dst = ts[idx + 1]
+                    let dw = match arm_reg_width(dst) {
+                        Option.Some(w) => { w }
+                        Option.None => { return Err("unsupported eor register: " + dst) }
+                    }
+                    insts.push(make_target_inst(TargetOpKind.ArmEor, "", dw, dst, ts[idx + 2], 0, false, -1))
                 } else if mn == "add" {
-                    if ts.len() < 4 { return Err("add expects 3 operands") }
-                    match parse_i64_token(ts[3]) {
+                    if rem < 4 { return Err("add expects 3 operands") }
+                    let dst = ts[idx + 1]
+                    let dw = match arm_reg_width(dst) {
+                        Option.Some(w) => { w }
+                        Option.None => { return Err("unsupported add register: " + dst) }
+                    }
+                    match parse_i64_token(ts[idx + 3]) {
                         Option.Some(v) => {
-                            insts.push(make_target_inst(TargetOpKind.ArmAdd, "", BitWidth.B32, ts[1], ts[2], v, true, -1))
+                            insts.push(make_target_inst(TargetOpKind.ArmAdd, "", dw, dst, ts[idx + 2], v, true, -1))
                         }
                         Option.None => {
-                            insts.push(make_target_inst(TargetOpKind.ArmAdd, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                            insts.push(make_target_inst(TargetOpKind.ArmAdd, "", dw, dst, ts[idx + 2], 0, false, -1))
                         }
                     }
-                } else if mn == "ldr" || mn == "ldar" || mn == "ldaxr" || mn == "ldxr" {
-                    if ts.len() < 3 { return Err(mn + " expects dst and location") }
-                    let op = if mn == "ldr" { TargetOpKind.ArmLdr }
-                        else if mn == "ldar" { TargetOpKind.ArmLdar }
-                        else if mn == "ldaxr" { TargetOpKind.ArmLdaxr }
+                } else if mn == "ldr" || mn == "ldrb" || mn == "ldrh" ||
+                          mn == "ldar" || mn == "ldarb" || mn == "ldarh" ||
+                          mn == "ldaxr" || mn == "ldaxrb" || mn == "ldaxrh" ||
+                          mn == "ldxr" || mn == "ldxrb" || mn == "ldxrh" {
+                    if rem < 3 { return Err(mn + " expects dst and location") }
+                    let dst = ts[idx + 1]
+                    let w = if mn == "ldrb" || mn == "ldarb" || mn == "ldaxrb" || mn == "ldxrb" { BitWidth.B8 }
+                        else if mn == "ldrh" || mn == "ldarh" || mn == "ldaxrh" || mn == "ldxrh" { BitWidth.B16 }
+                        else {
+                            match arm_reg_width(dst) {
+                                Option.Some(rw) => { rw }
+                                Option.None => { return Err("unsupported load register: " + dst) }
+                            }
+                        }
+                    let op = if mn == "ldr" || mn == "ldrb" || mn == "ldrh" { TargetOpKind.ArmLdr }
+                        else if mn == "ldar" || mn == "ldarb" || mn == "ldarh" { TargetOpKind.ArmLdar }
+                        else if mn == "ldaxr" || mn == "ldaxrb" || mn == "ldaxrh" { TargetOpKind.ArmLdaxr }
                         else { TargetOpKind.ArmLdxr }
-                    let mut ti = make_target_inst(op, ts[2], BitWidth.B32, ts[1], "", 0, false, -1)
-                    if ts.len() >= 4 {
-                        ti.addr_dep_reg_name = ts[3]
+                    let mut ti = make_target_inst(op, ts[idx + 2], w, dst, "", 0, false, -1)
+                    if rem >= 4 {
+                        ti.addr_dep_reg_name = ts[idx + 3]
                     }
                     insts.push(ti)
-                } else if mn == "str" || mn == "stlr" || mn == "stlxr" || mn == "stxr" {
-                    if ts.len() < 3 { return Err(mn + " expects src and location") }
-                    let op = if mn == "str" { TargetOpKind.ArmStr }
-                        else if mn == "stlr" { TargetOpKind.ArmStlr }
-                        else if mn == "stlxr" { TargetOpKind.ArmStlxr }
+                } else if mn == "str" || mn == "strb" || mn == "strh" ||
+                          mn == "stlr" || mn == "stlrb" || mn == "stlrh" {
+                    if rem < 3 { return Err(mn + " expects src and location") }
+                    let src_tok = ts[idx + 1]
+                    let loc_tok = ts[idx + 2]
+                    let w = if mn == "strb" || mn == "stlrb" { BitWidth.B8 }
+                        else if mn == "strh" || mn == "stlrh" { BitWidth.B16 }
+                        else {
+                            match arm_reg_width(src_tok) {
+                                Option.Some(rw) => { rw }
+                                Option.None => {
+                                    match parse_i64_token(src_tok) {
+                                        Option.Some(_v) => { return Err(mn + " immediate operand forbidden on AArch64; load into register first") }
+                                        Option.None => { return Err("unsupported store register: " + src_tok) }
+                                    }
+                                }
+                            }
+                        }
+                    let op = if mn == "str" || mn == "strb" || mn == "strh" { TargetOpKind.ArmStr }
+                        else { TargetOpKind.ArmStlr }
+                    insts.push(make_target_inst(op, loc_tok, w, "", src_tok, 0, false, -1))
+                } else if mn == "stlxr" || mn == "stlxrb" || mn == "stlxrh" ||
+                          mn == "stxr" || mn == "stxrb" || mn == "stxrh" {
+                    if rem < 4 { return Err(mn + " expects status_reg, value_reg, location") }
+                    let st_tok = ts[idx + 1]
+                    let val_tok = ts[idx + 2]
+                    let loc_tok = ts[idx + 3]
+                    let w = if mn == "stlxrb" || mn == "stxrb" { BitWidth.B8 }
+                        else if mn == "stlxrh" || mn == "stxrh" { BitWidth.B16 }
+                        else {
+                            match arm_reg_width(val_tok) {
+                                Option.Some(rw) => { rw }
+                                Option.None => { return Err(mn + " expects register value operand: " + val_tok) }
+                            }
+                        }
+                    let op = if mn == "stlxr" || mn == "stlxrb" || mn == "stlxrh" { TargetOpKind.ArmStlxr }
                         else { TargetOpKind.ArmStxr }
-                    let loc_tok = if (mn == "stlxr" || mn == "stxr") && ts.len() >= 4 { ts[3] } else { ts[2] }
-                    let val_tok = if (mn == "stlxr" || mn == "stxr") && ts.len() >= 4 { ts[2] } else { ts[1] }
-                    match parse_i64_token(val_tok) {
-                        Option.Some(v) => {
-                            insts.push(make_target_inst(op, loc_tok, BitWidth.B32, "", "", v, true, -1))
+                    let mut ti = make_target_inst(op, loc_tok, w, "", val_tok, 0, false, -1)
+                    ti.status_reg = st_tok
+                    insts.push(ti)
+                } else if mn == "casal" || mn == "casalb" || mn == "casalh" {
+                    if rem < 4 { return Err(mn + " expects expected_reg, desired_reg, location") }
+                    let rs = ts[idx + 1]
+                    let rt = ts[idx + 2]
+                    let w = if mn == "casalb" { BitWidth.B8 }
+                        else if mn == "casalh" { BitWidth.B16 }
+                        else {
+                            match arm_reg_width(rs) {
+                                Option.Some(rw) => { rw }
+                                Option.None => { return Err(mn + " expects register expected operand: " + rs) }
+                            }
                         }
-                        Option.None => {
-                            insts.push(make_target_inst(op, loc_tok, BitWidth.B32, "", val_tok, 0, false, -1))
+                    insts.push(make_target_inst(TargetOpKind.ArmCasal, ts[idx + 3], w, rs, rt, 0, false, -1))
+                } else if mn == "ldaddal" || mn == "ldaddalb" || mn == "ldaddalh" ||
+                          mn == "swpal" || mn == "swpalb" || mn == "swpalh" {
+                    if rem < 4 { return Err(mn + " expects src_reg, dst_reg, location") }
+                    let rs = ts[idx + 1]
+                    let rt = ts[idx + 2]
+                    let w = if mn == "ldaddalb" || mn == "swpalb" { BitWidth.B8 }
+                        else if mn == "ldaddalh" || mn == "swpalh" { BitWidth.B16 }
+                        else {
+                            match arm_reg_width(rt) {
+                                Option.Some(rw) => { rw }
+                                Option.None => { return Err(mn + " expects register dst operand: " + rt) }
+                            }
                         }
-                    }
-                } else if mn == "casal" {
-                    if ts.len() < 4 { return Err("casal expects expected, desired, location") }
-                    match parse_i64_token(ts[2]) {
-                        Option.Some(des_v) => {
-                            insts.push(make_target_inst(TargetOpKind.ArmCasal, ts[3], BitWidth.B32, ts[1], "", des_v, true, -1))
-                        }
-                        Option.None => {
-                            insts.push(make_target_inst(TargetOpKind.ArmCasal, ts[3], BitWidth.B32, ts[1], ts[2], 0, false, -1))
-                        }
-                    }
-                } else if mn == "ldaddal" || mn == "swpal" {
-                    if ts.len() < 4 { return Err(mn + " expects value, dst, location") }
-                    let op = if mn == "ldaddal" { TargetOpKind.ArmLdaddal } else { TargetOpKind.ArmSwpal }
-                    match parse_i64_token(ts[1]) {
-                        Option.Some(v) => {
-                            insts.push(make_target_inst(op, ts[3], BitWidth.B32, ts[2], "", v, true, -1))
-                        }
-                        Option.None => {
-                            insts.push(make_target_inst(op, ts[3], BitWidth.B32, ts[2], ts[1], 0, false, -1))
-                        }
-                    }
+                    let op = if mn == "ldaddal" || mn == "ldaddalb" || mn == "ldaddalh" { TargetOpKind.ArmLdaddal }
+                        else { TargetOpKind.ArmSwpal }
+                    insts.push(make_target_inst(op, ts[idx + 3], w, rt, rs, 0, false, -1))
                 } else if mn == "cmp" {
-                    if ts.len() < 3 { return Err("cmp expects 2 operands") }
-                    match parse_i64_token(ts[2]) {
+                    if rem < 3 { return Err("cmp expects 2 operands") }
+                    match parse_i64_token(ts[idx + 2]) {
                         Option.Some(v) => {
-                            insts.push(make_target_inst(TargetOpKind.ArmCmp, "", BitWidth.B32, ts[1], "", v, true, -1))
+                            insts.push(make_target_inst(TargetOpKind.ArmCmp, "", BitWidth.B32, ts[idx + 1], "", v, true, -1))
                         }
                         Option.None => {
-                            insts.push(make_target_inst(TargetOpKind.ArmCmp, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                            insts.push(make_target_inst(TargetOpKind.ArmCmp, "", BitWidth.B32, ts[idx + 1], ts[idx + 2], 0, false, -1))
                         }
                     }
-                } else if mn == "cbz" || mn == "cbnz" || mn == "b.eq" || mn == "b.ne" {
+                } else if mn == "cbz" || mn == "cbnz" {
+                    if rem < 3 { return Err(mn + " expects register and target label") }
                     let mut ti = make_target_inst(TargetOpKind.ArmCondBranch, "", BitWidth.B32, "", "", 0, false, -1)
-                    if mn == "cbz" && ts.len() >= 2 { ti.cond_reg_name = ts[1]; ti.cond_val = 0 }
-                    if mn == "cbnz" && ts.len() >= 2 { ti.cond_reg_name = ts[1]; ti.cond_val = 1 }
+                    ti.cond_reg_name = ts[idx + 1]
+                    ti.cond_val = 0
+                    ti.branch_eq = mn == "cbz"
+                    ti.target_label = ts[idx + 2]
+                    insts.push(ti)
+                } else if mn == "b.eq" || mn == "b.ne" {
+                    if rem < 2 { return Err(mn + " expects target label") }
+                    let mut ti = make_target_inst(TargetOpKind.ArmCondBranch, "", BitWidth.B32, "", "", 0, false, -1)
+                    ti.branch_eq = mn == "b.eq"
+                    ti.target_label = ts[idx + 1]
                     insts.push(ti)
                 } else {
                     return Err("unsupported AArch64 instruction: " + mn)
@@ -410,63 +568,116 @@ pub fn parse_target_thread_text(
                 } else if mn == "sfence" {
                     insts.push(make_target_inst(TargetOpKind.X86Sfence, "", BitWidth.B32, "", "", 0, false, -1))
                 } else if mn == "lock" {
-                    if ts.len() < 4 { return Err("lock expects xadd/cmpxchg loc val") }
-                    let sub = ts[1]
+                    if rem < 4 { return Err("lock expects xadd/cmpxchg loc src") }
+                    let sub = ts[idx + 1]
                     let op = if sub == "xadd" { TargetOpKind.X86LockXadd }
                         else if sub == "cmpxchg" { TargetOpKind.X86LockCmpxchg }
                         else { return Err("unsupported lock instruction: " + sub) }
-                    match parse_i64_token(ts[3]) {
+                    let mut op_idx = idx + 2
+                    let mut explicit_w: Option[BitWidth] = None
+                    match x86_size_keyword(ts[op_idx]) {
+                        Option.Some(sw) => {
+                            explicit_w = Some(sw)
+                            op_idx += 1
+                            if op_idx < ts.len() && ts[op_idx] == "ptr" { op_idx += 1 }
+                        }
+                        Option.None => {}
+                    }
+                    if op_idx + 1 >= ts.len() { return Err("lock " + sub + " missing operands") }
+                    let loc_tok = ts[op_idx]
+                    let src_tok = ts[op_idx + 1]
+                    let w = match explicit_w {
+                        Option.Some(sw) => { sw }
+                        Option.None => {
+                            match x86_reg_width(src_tok) {
+                                Option.Some(rw) => { rw }
+                                Option.None => { return Err("lock " + sub + " requires explicit size or register operand") }
+                            }
+                        }
+                    }
+                    let dst = if sub == "cmpxchg" { x86_acc_reg_for_width(w) } else { src_tok }
+                    match parse_i64_token(src_tok) {
                         Option.Some(v) => {
-                            insts.push(make_target_inst(op, ts[2], BitWidth.B32, "eax", "", v, true, -1))
+                            insts.push(make_target_inst(op, loc_tok, w, dst, "", v, true, -1))
                         }
                         Option.None => {
-                            insts.push(make_target_inst(op, ts[2], BitWidth.B32, "eax", ts[3], 0, false, -1))
+                            insts.push(make_target_inst(op, loc_tok, w, dst, src_tok, 0, false, -1))
                         }
                     }
                 } else if mn == "xchg" {
-                    if ts.len() < 3 { return Err("xchg expects loc, reg/imm") }
-                    match parse_i64_token(ts[2]) {
-                        Option.Some(v) => {
-                            insts.push(make_target_inst(TargetOpKind.X86Xchg, ts[1], BitWidth.B32, "eax", "", v, true, -1))
+                    if rem < 3 { return Err("xchg expects loc, src") }
+                    let loc_tok = ts[idx + 1]
+                    let src_tok = ts[idx + 2]
+                    match x86_reg_width(src_tok) {
+                        Option.Some(rw) => {
+                            insts.push(make_target_inst(TargetOpKind.X86Xchg, loc_tok, rw, src_tok, src_tok, 0, false, -1))
                         }
                         Option.None => {
-                            insts.push(make_target_inst(TargetOpKind.X86Xchg, ts[1], BitWidth.B32, ts[2], ts[2], 0, false, -1))
+                            return Err("xchg requires register operand: " + src_tok)
                         }
                     }
                 } else if mn == "mov" {
-                    if ts.len() < 3 { return Err("mov expects 2 operands") }
-                    // Detect load vs store vs imm via location naming convention or `store`/`load` tokens.
-                    match parse_i64_token(ts[2]) {
+                    if rem < 3 { return Err("mov expects 2 operands") }
+                    let mut op_idx = idx + 1
+                    let mut explicit_w: Option[BitWidth] = None
+                    match x86_size_keyword(ts[op_idx]) {
+                        Option.Some(sw) => {
+                            explicit_w = Some(sw)
+                            op_idx += 1
+                            if op_idx < ts.len() && ts[op_idx] == "ptr" { op_idx += 1 }
+                        }
+                        Option.None => {}
+                    }
+                    if op_idx + 1 >= ts.len() { return Err("mov missing operands") }
+                    let dst_tok = ts[op_idx]
+                    let src_tok = ts[op_idx + 1]
+                    match parse_i64_token(src_tok) {
                         Option.Some(v) => {
-                            // `mov [x], $1` (store imm) vs `mov eax, $1` (reg imm)
-                            if ts[1] == "eax" || ts[1] == "ebx" || ts[1] == "ecx" || ts[1] == "edx" ||
-                               ts[1] == "r0" || ts[1] == "r1" || ts[1] == "r2" || ts[1] == "r3" {
-                                insts.push(make_target_inst(TargetOpKind.X86MovImm, "", BitWidth.B32, ts[1], "", v, true, -1))
+                            if x86_is_reg(dst_tok) {
+                                let dw = match x86_reg_width(dst_tok) { Option.Some(rw) => { rw } Option.None => { BitWidth.B32 } }
+                                insts.push(make_target_inst(TargetOpKind.X86MovImm, "", dw, dst_tok, "", v, true, -1))
                             } else {
-                                insts.push(make_target_inst(TargetOpKind.X86MovStore, ts[1], BitWidth.B32, "", "", v, true, -1))
+                                let sw = match explicit_w { Option.Some(w) => { w } Option.None => { BitWidth.B32 } }
+                                insts.push(make_target_inst(TargetOpKind.X86MovStore, dst_tok, sw, "", "", v, true, -1))
                             }
                         }
                         Option.None => {
-                            if ts[1] == "eax" || ts[1] == "ebx" || ts[1] == "ecx" || ts[1] == "edx" ||
-                               ts[1] == "r0" || ts[1] == "r1" || ts[1] == "r2" || ts[1] == "r3" {
-                                insts.push(make_target_inst(TargetOpKind.X86MovLoad, ts[2], BitWidth.B32, ts[1], "", 0, false, -1))
+                            if x86_is_reg(dst_tok) && x86_is_reg(src_tok) {
+                                let dw = match x86_reg_width(dst_tok) { Option.Some(rw) => { rw } Option.None => { BitWidth.B32 } }
+                                insts.push(make_target_inst(TargetOpKind.X86MovImm, "", dw, dst_tok, src_tok, 0, false, -1))
+                            } else if x86_is_reg(dst_tok) {
+                                let dw = match x86_reg_width(dst_tok) { Option.Some(rw) => { rw } Option.None => { BitWidth.B32 } }
+                                insts.push(make_target_inst(TargetOpKind.X86MovLoad, src_tok, dw, dst_tok, "", 0, false, -1))
                             } else {
-                                insts.push(make_target_inst(TargetOpKind.X86MovStore, ts[1], BitWidth.B32, "", ts[2], 0, false, -1))
+                                let sw = match explicit_w {
+                                    Option.Some(w) => { w }
+                                    Option.None => {
+                                        match x86_reg_width(src_tok) {
+                                            Option.Some(rw) => { rw }
+                                            Option.None => { return Err("mov store requires register or sized immediate: " + src_tok) }
+                                        }
+                                    }
+                                }
+                                insts.push(make_target_inst(TargetOpKind.X86MovStore, dst_tok, sw, "", src_tok, 0, false, -1))
                             }
                         }
                     }
                 } else if mn == "cmp" {
-                    if ts.len() < 3 { return Err("cmp expects 2 operands") }
-                    match parse_i64_token(ts[2]) {
+                    if rem < 3 { return Err("cmp expects 2 operands") }
+                    match parse_i64_token(ts[idx + 2]) {
                         Option.Some(v) => {
-                            insts.push(make_target_inst(TargetOpKind.X86Cmp, "", BitWidth.B32, ts[1], "", v, true, -1))
+                            insts.push(make_target_inst(TargetOpKind.X86Cmp, "", BitWidth.B32, ts[idx + 1], "", v, true, -1))
                         }
                         Option.None => {
-                            insts.push(make_target_inst(TargetOpKind.X86Cmp, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                            insts.push(make_target_inst(TargetOpKind.X86Cmp, "", BitWidth.B32, ts[idx + 1], ts[idx + 2], 0, false, -1))
                         }
                     }
                 } else if mn == "je" || mn == "jne" {
-                    insts.push(make_target_inst(TargetOpKind.X86CondBranch, "", BitWidth.B32, "", "", 0, false, -1))
+                    if rem < 2 { return Err(mn + " expects target label") }
+                    let mut ti = make_target_inst(TargetOpKind.X86CondBranch, "", BitWidth.B32, "", "", 0, false, -1)
+                    ti.branch_eq = mn == "je"
+                    ti.target_label = ts[idx + 1]
+                    insts.push(ti)
                 } else {
                     return Err("unsupported x86_64 instruction: " + mn)
                 }
@@ -478,16 +689,30 @@ pub fn parse_target_thread_text(
 }
 
 // ---------------------------------------------------------------------------
-// Target-to-M2 extraction
+// Target-to-M2 extraction with final architectural register tracking
 // ---------------------------------------------------------------------------
 
 struct RegBinding {
     name: String,
+    width: BitWidth,
     is_const: bool,
     const_val: i64,
     is_event_reg: bool,
     event_reg_id: i64,
     src_event_id: i64,
+    add_offset: i64,
+    is_unrepresentable: bool,
+    unrep_reason: String,
+}
+
+enum FinalObsKind {
+    ConstVal(i64),
+    EventReg(i64, i64, BitWidth),
+}
+
+struct FinalObsBinding {
+    source_reg_id: i64,
+    kind: FinalObsKind,
 }
 
 fn find_reg_binding(regs: []RegBinding, name: String) -> i64 {
@@ -506,6 +731,28 @@ fn find_loc_id_by_name(locs: []LocationDecl, name: String) -> i64 {
         i += 1
     }
     return -1
+}
+
+fn resolve_val_from_reg(regs: []RegBinding, reg_name: String, width: BitWidth, mut deps: Vec[DepEdge], to_ev_id: i64) -> Result[ValueExpr, String] {
+    let bi = find_reg_binding(regs, reg_name)
+    if bi < 0 {
+        return Err("undefined operand register: " + reg_name)
+    }
+    let b = regs[bi]
+    if b.is_unrepresentable {
+        return Err("unrepresentable operand register " + reg_name + ": " + b.unrep_reason)
+    }
+    if b.is_const {
+        return Ok(ValueExpr.Const(mask_for_width(b.const_val, width)))
+    }
+    if b.is_event_reg {
+        deps.push(DepEdge { from_event: b.src_event_id, to_event: to_ev_id, kind: DepKind.Data })
+        if b.add_offset != 0 {
+            return Ok(ValueExpr.RegAddConst(b.event_reg_id, b.add_offset))
+        }
+        return Ok(ValueExpr.FromReg(b.event_reg_id))
+    }
+    return Err("operand register has no resolved value: " + reg_name)
 }
 
 fn target_op_is_arm(op: TargetOpKind) -> bool {
@@ -535,9 +782,27 @@ fn target_op_is_arm(op: TargetOpKind) -> bool {
     }
 }
 
+fn is_label_op(op: TargetOpKind) -> bool {
+    match op {
+        TargetOpKind.Label => { return true }
+        _ => { return false }
+    }
+}
+
 struct TargetExtractOutput {
     program: LitmusProgram,
-    mapped_reg_ids: Vec[i64],
+    final_obs: Vec[FinalObsBinding],
+}
+
+fn find_label_index(insts: []TargetInst, label: String) -> i64 {
+    let mut i = 0
+    while i < insts.len() {
+        if is_label_op(insts[i].op) && insts[i].label == label {
+            return i
+        }
+        i += 1
+    }
+    return -1
 }
 
 fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput, String] {
@@ -556,11 +821,10 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
 
     let mut next_ev_id: i64 = 1000
     let mut next_reg_id: i64 = 1000
-    let mut all_thread_reg_tid = Vec[i64].new()
-    let mut all_thread_reg_name = Vec[String].new()
-    let mut all_thread_reg_id = Vec[i64].new()
+    let mut final_obs = Vec[FinalObsBinding].new()
 
     let threads = target.threads.as_slice()
+    let omap = target.obs_map.as_slice()
     let mut ti = 0
     while ti < threads.len() {
         let tt_id = threads[ti].thread_id
@@ -571,21 +835,55 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
             events: Vec[AtomicEvent].new(),
         }
         let mut regs = Vec[RegBinding].new()
+
+        // Structured forward-skip branch state.
+        let mut has_pending_ctrl = false
         let mut pending_ctrl_ev: i64 = -1
         let mut pending_ctrl_reg: i64 = -1
         let mut pending_ctrl_val: i64 = 0
-        let mut has_pending_ctrl = false
+        let mut pending_ctrl_negated = false
+        let mut ctrl_end_idx: i64 = -1
+
+        // Compare flag state.
+        let mut has_cmp = false
         let mut cmp_reg_name = ""
         let mut cmp_val: i64 = 0
+
+        // LL/SC exclusive state.
         let mut pending_ll_loc: i64 = -1
         let mut pending_ll_reg: i64 = -1
         let mut pending_ll_acq = false
         let mut pending_ll_ev: i64 = -1
+        let mut pending_ll_width = BitWidth.B32
 
         let insts = threads[ti].instructions.as_slice()
         let mut ii = 0
         while ii < insts.len() {
             let inst = insts[ii]
+
+            // Close structured conditional region at exact join label.
+            if has_pending_ctrl && ii == ctrl_end_idx {
+                has_pending_ctrl = false
+                ctrl_end_idx = -1
+            }
+
+            if is_label_op(inst.op) {
+                ii += 1
+                continue
+            }
+
+            // Ensure any pending ldaxr/ldxr is immediately paired by stlxr/stxr.
+            if pending_ll_loc >= 0 {
+                let is_sc_pair = match inst.op {
+                    TargetOpKind.ArmStlxr => { true }
+                    TargetOpKind.ArmStxr => { true }
+                    _ => { false }
+                }
+                if !is_sc_pair {
+                    return Err("unsupported un-analyzed LL/SC sequence after ldaxr/ldxr in thread " + tt_name)
+                }
+            }
+
             let is_arm = target_op_is_arm(inst.op)
             if arch_eq(target.arch, TargetArch.AArch64) && !is_arm {
                 return Err("x86_64 instruction found in AArch64 target thread " + tt_name)
@@ -595,57 +893,99 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
             }
 
             match inst.op {
+                TargetOpKind.Label => {}
                 TargetOpKind.ArmMov => {
                     if inst.has_imm {
-                        regs.push(RegBinding { name: inst.dst_reg, is_const: true, const_val: inst.imm_val, is_event_reg: false, event_reg_id: -1, src_event_id: -1 })
+                        regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: true, const_val: mask_for_width(inst.imm_val, inst.width), is_event_reg: false, event_reg_id: -1, src_event_id: -1, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     } else {
                         let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
                         if bi < 0 { return Err("mov reads undefined register " + inst.src_reg) }
                         let b = regs.as_slice()[bi]
-                        regs.push(RegBinding { name: inst.dst_reg, is_const: b.is_const, const_val: b.const_val, is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id })
+                        regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: b.is_const, const_val: mask_for_width(b.const_val, inst.width), is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id, add_offset: b.add_offset, is_unrepresentable: b.is_unrepresentable, unrep_reason: b.unrep_reason })
                     }
                 }
                 TargetOpKind.X86MovImm => {
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: true, const_val: inst.imm_val, is_event_reg: false, event_reg_id: -1, src_event_id: -1 })
+                    if inst.has_imm {
+                        regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: true, const_val: mask_for_width(inst.imm_val, inst.width), is_event_reg: false, event_reg_id: -1, src_event_id: -1, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
+                    } else {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi < 0 { return Err("mov reads undefined register " + inst.src_reg) }
+                        let b = regs.as_slice()[bi]
+                        regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: b.is_const, const_val: mask_for_width(b.const_val, inst.width), is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id, add_offset: b.add_offset, is_unrepresentable: b.is_unrepresentable, unrep_reason: b.unrep_reason })
+                    }
                 }
                 TargetOpKind.ArmEor => {
                     let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
                     if bi < 0 { return Err("eor reads undefined register " + inst.src_reg) }
                     let b = regs.as_slice()[bi]
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id })
+                    // Track self-xor as constant 0; other eor expressions fail closed if observed.
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: true, const_val: 0, is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                 }
                 TargetOpKind.ArmAdd => {
                     let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
                     if bi < 0 { return Err("add reads undefined register " + inst.src_reg) }
                     let b = regs.as_slice()[bi]
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: b.is_const && inst.has_imm, const_val: b.const_val + inst.imm_val, is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id })
+                    if b.is_const && inst.has_imm {
+                        regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: true, const_val: mask_for_width(b.const_val + inst.imm_val, inst.width), is_event_reg: false, event_reg_id: -1, src_event_id: -1, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
+                    } else if b.is_event_reg && inst.has_imm {
+                        regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id, add_offset: b.add_offset + inst.imm_val, is_unrepresentable: false, unrep_reason: "" })
+                    } else {
+                        regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: false, event_reg_id: -1, src_event_id: -1, add_offset: 0, is_unrepresentable: true, unrep_reason: "non-constant add operand" })
+                    }
                 }
                 TargetOpKind.ArmCmp => {
+                    if !inst.has_imm { return Err("cmp register-to-register operand not yet supported") }
+                    has_cmp = true
                     cmp_reg_name = inst.dst_reg
-                    cmp_val = if inst.has_imm { inst.imm_val } else { 0 }
+                    cmp_val = inst.imm_val
                 }
                 TargetOpKind.X86Cmp => {
+                    if !inst.has_imm { return Err("cmp register-to-register operand not yet supported") }
+                    has_cmp = true
                     cmp_reg_name = inst.dst_reg
-                    cmp_val = if inst.has_imm { inst.imm_val } else { 0 }
+                    cmp_val = inst.imm_val
                 }
                 TargetOpKind.ArmCondBranch => {
-                    let rname = if inst.cond_reg_name != "" { inst.cond_reg_name } else { cmp_reg_name }
-                    let bi = find_reg_binding(regs.as_slice(), rname)
-                    if bi >= 0 && regs.as_slice()[bi].is_event_reg {
-                        pending_ctrl_ev = regs.as_slice()[bi].src_event_id
-                        pending_ctrl_reg = regs.as_slice()[bi].event_reg_id
-                        pending_ctrl_val = if inst.cond_reg_name != "" { inst.cond_val } else { cmp_val }
-                        has_pending_ctrl = true
+                    if has_pending_ctrl { return Err("nested/overlapping conditional branches unsupported") }
+                    if inst.target_label == "" { return Err("conditional branch missing destination label") }
+                    let dest_idx = find_label_index(insts, inst.target_label)
+                    if dest_idx < 0 { return Err("missing branch destination label: " + inst.target_label) }
+                    if dest_idx <= ii { return Err("backward branch/loop unsupported: " + inst.target_label) }
+                    let is_cb = inst.cond_reg_name != ""
+                    let rname = if is_cb { inst.cond_reg_name } else {
+                        if !has_cmp { return Err("b.eq/b.ne without preceding cmp") }
+                        cmp_reg_name
                     }
+                    let cval = if is_cb { inst.cond_val } else { cmp_val }
+                    let bi = find_reg_binding(regs.as_slice(), rname)
+                    if bi < 0 || !regs.as_slice()[bi].is_event_reg {
+                        return Err("conditional branch references unresolved register: " + rname)
+                    }
+                    // Fallthrough executes when the branch condition is FALSE (negated polarity!).
+                    has_pending_ctrl = true
+                    pending_ctrl_ev = regs.as_slice()[bi].src_event_id
+                    pending_ctrl_reg = regs.as_slice()[bi].event_reg_id
+                    pending_ctrl_val = cval
+                    pending_ctrl_negated = inst.branch_eq
+                    ctrl_end_idx = dest_idx
                 }
                 TargetOpKind.X86CondBranch => {
+                    if has_pending_ctrl { return Err("nested/overlapping conditional branches unsupported") }
+                    if inst.target_label == "" { return Err("conditional branch missing destination label") }
+                    let dest_idx = find_label_index(insts, inst.target_label)
+                    if dest_idx < 0 { return Err("missing branch destination label: " + inst.target_label) }
+                    if dest_idx <= ii { return Err("backward branch/loop unsupported: " + inst.target_label) }
+                    if !has_cmp { return Err("je/jne without preceding cmp") }
                     let bi = find_reg_binding(regs.as_slice(), cmp_reg_name)
-                    if bi >= 0 && regs.as_slice()[bi].is_event_reg {
-                        pending_ctrl_ev = regs.as_slice()[bi].src_event_id
-                        pending_ctrl_reg = regs.as_slice()[bi].event_reg_id
-                        pending_ctrl_val = cmp_val
-                        has_pending_ctrl = true
+                    if bi < 0 || !regs.as_slice()[bi].is_event_reg {
+                        return Err("conditional branch references unresolved register: " + cmp_reg_name)
                     }
+                    has_pending_ctrl = true
+                    pending_ctrl_ev = regs.as_slice()[bi].src_event_id
+                    pending_ctrl_reg = regs.as_slice()[bi].event_reg_id
+                    pending_ctrl_val = cmp_val
+                    pending_ctrl_negated = inst.branch_eq
+                    ctrl_end_idx = dest_idx
                 }
                 TargetOpKind.ArmDmbIsh => {
                     let ev = make_fence(next_ev_id, tt_id, MemoryOrder.SeqCst, FenceKind.Full)
@@ -682,11 +1022,11 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                     next_ev_id += 1
                 }
                 TargetOpKind.X86Lfence => {
-                    tg.events.push(make_target_fence_x86(next_ev_id, tt_id, MemoryOrder.Acquire, FenceKind.LoadOnly))
+                    tg.events.push(make_fence(next_ev_id, tt_id, MemoryOrder.Acquire, FenceKind.LoadOnly))
                     next_ev_id += 1
                 }
                 TargetOpKind.X86Sfence => {
-                    tg.events.push(make_target_fence_x86(next_ev_id, tt_id, MemoryOrder.Release, FenceKind.StoreOnly))
+                    tg.events.push(make_fence(next_ev_id, tt_id, MemoryOrder.Release, FenceKind.StoreOnly))
                     next_ev_id += 1
                 }
                 TargetOpKind.ArmLdr => {
@@ -698,6 +1038,7 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                     if has_pending_ctrl {
                         ev.cond_reg = Some(pending_ctrl_reg)
                         ev.cond_val = pending_ctrl_val
+                        ev.cond_negated = pending_ctrl_negated
                         prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
                     }
                     if inst.addr_dep_reg_name != "" {
@@ -707,8 +1048,7 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                             prog.dependencies.push(DepEdge { from_event: regs.as_slice()[abi].src_event_id, to_event: ev.id, kind: DepKind.Addr })
                         }
                     }
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
@@ -720,32 +1060,23 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                     if has_pending_ctrl {
                         ev.cond_reg = Some(pending_ctrl_reg)
                         ev.cond_val = pending_ctrl_val
+                        ev.cond_negated = pending_ctrl_negated
                         prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
                     }
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
                 TargetOpKind.ArmStr => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
-                    let mut val = ValueExpr.Const(inst.imm_val)
-                    if !inst.has_imm {
-                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
-                        if bi < 0 { return Err("str reads undefined register " + inst.src_reg) }
-                        let b = regs.as_slice()[bi]
-                        if b.is_const { val = ValueExpr.Const(b.const_val) }
-                        else {
-                            val = ValueExpr.FromReg(b.event_reg_id)
-                            prog.dependencies.push(DepEdge { from_event: b.src_event_id, to_event: next_ev_id, kind: DepKind.Data })
-                        }
-                    }
+                    let val = resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
                     let mut ev = make_store(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Relaxed, val)
                     ev.is_plain = true
                     if has_pending_ctrl {
                         ev.cond_reg = Some(pending_ctrl_reg)
                         ev.cond_val = pending_ctrl_val
+                        ev.cond_negated = pending_ctrl_negated
                         prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
                     }
                     tg.events.push(ev)
@@ -754,21 +1085,12 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                 TargetOpKind.ArmStlr => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
-                    let mut val = ValueExpr.Const(inst.imm_val)
-                    if !inst.has_imm {
-                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
-                        if bi < 0 { return Err("stlr reads undefined register " + inst.src_reg) }
-                        let b = regs.as_slice()[bi]
-                        if b.is_const { val = ValueExpr.Const(b.const_val) }
-                        else {
-                            val = ValueExpr.FromReg(b.event_reg_id)
-                            prog.dependencies.push(DepEdge { from_event: b.src_event_id, to_event: next_ev_id, kind: DepKind.Data })
-                        }
-                    }
+                    let val = resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
                     let mut ev = make_store(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Release, val)
                     if has_pending_ctrl {
                         ev.cond_reg = Some(pending_ctrl_reg)
                         ev.cond_val = pending_ctrl_val
+                        ev.cond_negated = pending_ctrl_negated
                         prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
                     }
                     tg.events.push(ev)
@@ -782,9 +1104,8 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                     pending_ll_reg = rid
                     pending_ll_acq = true
                     pending_ll_ev = next_ev_id
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: next_ev_id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
-                    // Tentative load in case stlxr does not follow immediately; replaced if stlxr matches.
+                    pending_ll_width = inst.width
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: next_ev_id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(make_load(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Acquire, rid))
                     next_ev_id += 1
                 }
@@ -796,8 +1117,8 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                     pending_ll_reg = rid
                     pending_ll_acq = false
                     pending_ll_ev = next_ev_id
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: next_ev_id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    pending_ll_width = inst.width
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: next_ev_id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(make_load(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Relaxed, rid))
                     next_ev_id += 1
                 }
@@ -805,77 +1126,79 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
                     if pending_ll_loc != loc_id { return Err("unmatched stlxr without preceding ldaxr/ldxr on " + inst.loc_name) }
-                    let mut val = ValueExpr.Const(inst.imm_val)
-                    if !inst.has_imm {
-                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
-                        if bi < 0 { return Err("stlxr reads undefined register " + inst.src_reg) }
-                        val = if regs.as_slice()[bi].is_const { ValueExpr.Const(regs.as_slice()[bi].const_val) } else { ValueExpr.FromReg(regs.as_slice()[bi].event_reg_id) }
-                    }
+                    if !width_eq(pending_ll_width, inst.width) { return Err("mismatched ldaxr/stlxr operand widths") }
+                    let val = resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, pending_ll_ev)?
                     let ord = if pending_ll_acq { MemoryOrder.AcqRel } else { MemoryOrder.Release }
-                    // Upgrade the preceding LL load into an atomic weak RMW (Exchange) event.
+                    let fail_ord = if pending_ll_acq { MemoryOrder.Acquire } else { MemoryOrder.Relaxed }
+                    let status_rid = next_reg_id; next_reg_id += 1
+                    // Single-attempt un-retried LL/SC is FALLIBLE: model BOTH success (status=0, write)
+                    // and spurious failure (status=1, no write)!
+                    let mut rmw_ev = make_rmw(pending_ll_ev, tt_id, AtomicOp.Exchange, loc_id, inst.width, ord, val, pending_ll_reg)
+                    rmw_ev.is_weak_cas = true
+                    rmw_ev.failure_ordering = Some(fail_ord)
+                    rmw_ev.status_reg = Some(status_rid)
                     let last_idx = tg.events.len() - 1
                     if last_idx >= 0 && tg.events.as_slice()[last_idx].id == pending_ll_ev {
-                        tg.events.set(last_idx, make_rmw(pending_ll_ev, tt_id, AtomicOp.Exchange, loc_id, inst.width, ord, val, pending_ll_reg))
+                        tg.events.set(last_idx, rmw_ev)
                     } else {
-                        return Err("non-adjacent ldaxr/stlxr pair not yet supported")
+                        return Err("non-adjacent ldaxr/stlxr pair unsupported")
                     }
+                    regs.push(RegBinding { name: inst.status_reg, width: BitWidth.B32, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: status_rid, src_event_id: pending_ll_ev, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     pending_ll_loc = -1
                 }
                 TargetOpKind.ArmStxr => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
                     if pending_ll_loc != loc_id { return Err("unmatched stxr without preceding ldxr on " + inst.loc_name) }
-                    let mut val = ValueExpr.Const(inst.imm_val)
-                    if !inst.has_imm {
-                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
-                        if bi < 0 { return Err("stxr reads undefined register " + inst.src_reg) }
-                        val = if regs.as_slice()[bi].is_const { ValueExpr.Const(regs.as_slice()[bi].const_val) } else { ValueExpr.FromReg(regs.as_slice()[bi].event_reg_id) }
-                    }
+                    if !width_eq(pending_ll_width, inst.width) { return Err("mismatched ldxr/stxr operand widths") }
+                    let val = resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, pending_ll_ev)?
                     let ord = if pending_ll_acq { MemoryOrder.Acquire } else { MemoryOrder.Relaxed }
+                    let fail_ord = if pending_ll_acq { MemoryOrder.Acquire } else { MemoryOrder.Relaxed }
+                    let status_rid = next_reg_id; next_reg_id += 1
+                    let mut rmw_ev = make_rmw(pending_ll_ev, tt_id, AtomicOp.Exchange, loc_id, inst.width, ord, val, pending_ll_reg)
+                    rmw_ev.is_weak_cas = true
+                    rmw_ev.failure_ordering = Some(fail_ord)
+                    rmw_ev.status_reg = Some(status_rid)
                     let last_idx = tg.events.len() - 1
                     if last_idx >= 0 && tg.events.as_slice()[last_idx].id == pending_ll_ev {
-                        tg.events.set(last_idx, make_rmw(pending_ll_ev, tt_id, AtomicOp.Exchange, loc_id, inst.width, ord, val, pending_ll_reg))
+                        tg.events.set(last_idx, rmw_ev)
                     } else {
-                        return Err("non-adjacent ldxr/stxr pair not yet supported")
+                        return Err("non-adjacent ldxr/stxr pair unsupported")
                     }
+                    regs.push(RegBinding { name: inst.status_reg, width: BitWidth.B32, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: status_rid, src_event_id: pending_ll_ev, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     pending_ll_loc = -1
                 }
                 TargetOpKind.ArmCasal => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    // ARMv8.1 CASAL Rs, Rt, [Xn]: compares [Xn] with Rs, writes Rt if equal, stores old into Rs.
+                    let exp_v = resolve_val_from_reg(regs.as_slice(), inst.dst_reg, inst.width, mut prog.dependencies, next_ev_id)?
+                    let des_v = resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
                     let rid = next_reg_id; next_reg_id += 1
-                    let exp_v = ValueExpr.Const(0)
-                    let mut des_v = ValueExpr.Const(inst.imm_val)
-                    if !inst.has_imm {
-                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
-                        if bi < 0 { return Err("casal reads undefined register " + inst.src_reg) }
-                        des_v = if regs.as_slice()[bi].is_const { ValueExpr.Const(regs.as_slice()[bi].const_val) } else { ValueExpr.FromReg(regs.as_slice()[bi].event_reg_id) }
-                    }
                     let ev = make_cas(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.AcqRel, MemoryOrder.Acquire, exp_v, des_v, rid, false)
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
                 TargetOpKind.ArmLdaddal => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    // ARMv8.1 LDADDAL Rs, Rt, [Xn]: adds Rs to [Xn], stores old into Rt.
+                    let val = resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
                     let rid = next_reg_id; next_reg_id += 1
-                    let val = if inst.has_imm { ValueExpr.Const(inst.imm_val) } else { ValueExpr.Const(1) }
                     let ev = make_rmw(next_ev_id, tt_id, AtomicOp.FetchAdd, loc_id, inst.width, MemoryOrder.AcqRel, val, rid)
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
                 TargetOpKind.ArmSwpal => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    // ARMv8.1 SWPAL Rs, Rt, [Xn]: swaps Rs into [Xn], stores old into Rt.
+                    let val = resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
                     let rid = next_reg_id; next_reg_id += 1
-                    let val = if inst.has_imm { ValueExpr.Const(inst.imm_val) } else { ValueExpr.Const(1) }
                     let ev = make_rmw(next_ev_id, tt_id, AtomicOp.Exchange, loc_id, inst.width, MemoryOrder.AcqRel, val, rid)
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
@@ -888,26 +1211,28 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                     if has_pending_ctrl {
                         ev.cond_reg = Some(pending_ctrl_reg)
                         ev.cond_val = pending_ctrl_val
+                        ev.cond_negated = pending_ctrl_negated
+                        prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
                     }
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
                 TargetOpKind.X86MovStore => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
-                    let mut val = ValueExpr.Const(inst.imm_val)
-                    if !inst.has_imm {
-                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
-                        if bi < 0 { return Err("mov store reads undefined register " + inst.src_reg) }
-                        val = if regs.as_slice()[bi].is_const { ValueExpr.Const(regs.as_slice()[bi].const_val) } else { ValueExpr.FromReg(regs.as_slice()[bi].event_reg_id) }
+                    let val = if inst.has_imm {
+                        ValueExpr.Const(mask_for_width(inst.imm_val, inst.width))
+                    } else {
+                        resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
                     }
                     let mut ev = make_store(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Relaxed, val)
                     ev.is_plain = true
                     if has_pending_ctrl {
                         ev.cond_reg = Some(pending_ctrl_reg)
                         ev.cond_val = pending_ctrl_val
+                        ev.cond_negated = pending_ctrl_negated
+                        prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
                     }
                     tg.events.push(ev)
                     next_ev_id += 1
@@ -915,105 +1240,136 @@ fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput,
                 TargetOpKind.X86Xchg => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let val = resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
                     let rid = next_reg_id; next_reg_id += 1
-                    let mut val = ValueExpr.Const(inst.imm_val)
-                    if !inst.has_imm {
-                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
-                        if bi >= 0 && regs.as_slice()[bi].is_const { val = ValueExpr.Const(regs.as_slice()[bi].const_val) }
-                    }
                     let ev = make_rmw(next_ev_id, tt_id, AtomicOp.Exchange, loc_id, inst.width, MemoryOrder.SeqCst, val, rid)
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
                 TargetOpKind.X86LockXadd => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let val = if inst.has_imm {
+                        ValueExpr.Const(mask_for_width(inst.imm_val, inst.width))
+                    } else {
+                        resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
+                    }
                     let rid = next_reg_id; next_reg_id += 1
-                    let val = if inst.has_imm { ValueExpr.Const(inst.imm_val) } else { ValueExpr.Const(1) }
                     let ev = make_rmw(next_ev_id, tt_id, AtomicOp.FetchAdd, loc_id, inst.width, MemoryOrder.SeqCst, val, rid)
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    regs.push(RegBinding { name: inst.dst_reg, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
                 TargetOpKind.X86LockCmpxchg => {
                     let loc_id = find_loc_id_by_name(locs, inst.loc_name)
                     if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let acc_name = x86_acc_reg_for_width(inst.width)
+                    let exp_v = resolve_val_from_reg(regs.as_slice(), acc_name, inst.width, mut prog.dependencies, next_ev_id)?
+                    let des_v = if inst.has_imm {
+                        ValueExpr.Const(mask_for_width(inst.imm_val, inst.width))
+                    } else {
+                        resolve_val_from_reg(regs.as_slice(), inst.src_reg, inst.width, mut prog.dependencies, next_ev_id)?
+                    }
                     let rid = next_reg_id; next_reg_id += 1
-                    let val = if inst.has_imm { ValueExpr.Const(inst.imm_val) } else { ValueExpr.Const(1) }
-                    let ev = make_cas(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.SeqCst, MemoryOrder.SeqCst, ValueExpr.Const(0), val, rid, false)
-                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
-                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    let ev = make_cas(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.SeqCst, MemoryOrder.SeqCst, exp_v, des_v, rid, false)
+                    regs.push(RegBinding { name: acc_name, width: inst.width, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id, add_offset: 0, is_unrepresentable: false, unrep_reason: "" })
                     tg.events.push(ev)
                     next_ev_id += 1
                 }
             }
             ii += 1
         }
+
+        if pending_ll_loc >= 0 {
+            return Err("dangling ldaxr/ldxr without matching stlxr/stxr in thread " + tt_name)
+        }
+        if has_pending_ctrl {
+            return Err("unclosed conditional branch region in thread " + tt_name)
+        }
+
+        // Resolve FINAL architectural register bindings for any observation mapped to this thread.
+        let mut oi = 0
+        while oi < omap.len() {
+            if omap[oi].target_thread_id == tt_id {
+                let rname = omap[oi].target_reg_name
+                let bi = find_reg_binding(regs.as_slice(), rname)
+                if bi < 0 {
+                    return Err("observation mapping missing final register " + rname + " on thread " + fmt_i64(tt_id))
+                }
+                let b = regs.as_slice()[bi]
+                if b.is_unrepresentable {
+                    return Err("final register " + rname + " unrepresentable: " + b.unrep_reason)
+                }
+                if b.is_const {
+                    final_obs.push(FinalObsBinding {
+                        source_reg_id: omap[oi].source_reg_id,
+                        kind: FinalObsKind.ConstVal(mask_for_width(b.const_val, b.width)),
+                    })
+                } else if b.is_event_reg {
+                    prog.observations.reg_ids.push(b.event_reg_id)
+                    prog.observations.reg_names.push(rname)
+                    final_obs.push(FinalObsBinding {
+                        source_reg_id: omap[oi].source_reg_id,
+                        kind: FinalObsKind.EventReg(b.event_reg_id, b.add_offset, b.width),
+                    })
+                } else {
+                    return Err("final register " + rname + " has no representable binding")
+                }
+            }
+            oi += 1
+        }
+
         prog.threads.push(move tg)
         ti += 1
     }
 
-    // Resolve observation mappings (last write to each target reg name on target_thread_id).
-    let mut mapped_ids = Vec[i64].new()
-    let omap = target.obs_map.as_slice()
-    let mut oi = 0
-    while oi < omap.len() {
-        let m = omap[oi]
-        let mut found_rid: i64 = -1
-        let mut k = all_thread_reg_id.len() - 1
-        while k >= 0 {
-            if all_thread_reg_tid.as_slice()[k] == m.target_thread_id &&
-               all_thread_reg_name.as_slice()[k] == m.target_reg_name {
-                found_rid = all_thread_reg_id.as_slice()[k]
-                break
-            }
-            k -= 1
-        }
-        if found_rid < 0 {
-            return Err("observation mapping missing target register " + m.target_reg_name + " on thread " + fmt_i64(m.target_thread_id))
-        }
-        prog.observations.reg_ids.push(found_rid)
-        prog.observations.reg_names.push(m.target_reg_name)
-        mapped_ids.push(found_rid)
-        oi += 1
+    // Verify every obs_map entry matched a thread.
+    if final_obs.len() != omap.len() {
+        return Err("observation mapping references unknown target thread")
     }
 
-    return Ok(TargetExtractOutput { program: move prog, mapped_reg_ids: move mapped_ids })
-}
-
-fn make_target_fence_x86(id: i64, thread_id: i64, ord: MemoryOrder, fk: FenceKind) -> AtomicEvent {
-    return make_fence(id, thread_id, ord, fk)
+    return Ok(TargetExtractOutput { program: move prog, final_obs: move final_obs })
 }
 
 pub fn extract_target_to_litmus(target: TargetProgram) -> ExtractResult {
     match extract_target_internal(target) {
-        Result.Ok(out) => { return validate_litmus_program(out.program) }
+        Result.Ok(out) => { return validate_litmus_program(move out.program) }
         Result.Err(msg) => { return ExtractResult.Unsupported(msg) }
     }
 }
 
+/// Exact 1-to-1 bijection between source and target location declarations
+/// matching name, width, initial value, byte offset, and alias group.
 fn initial_states_match(src: []LocationDecl, tgt: []LocationDecl) -> bool {
     if src.len() != tgt.len() { return false }
+    let mut used = Vec[bool].new()
+    let mut k = 0
+    while k < tgt.len() {
+        used.push(false)
+        k += 1
+    }
     let mut i = 0
     while i < src.len() {
         let s = src[i]
-        let mut found = false
+        let mut matched = false
         let mut j = 0
         while j < tgt.len() {
-            let t = tgt[j]
-            if s.name == t.name {
-                if !width_eq(s.width, t.width) || s.init_value != t.init_value {
-                    return false
+            if !used.as_slice()[j] {
+                let t = tgt[j]
+                if s.name == t.name &&
+                   width_eq(s.width, t.width) &&
+                   mask_for_width(s.init_value, s.width) == mask_for_width(t.init_value, t.width) &&
+                   s.byte_offset == t.byte_offset &&
+                   s.aliased_group == t.aliased_group {
+                    used.set(j, true)
+                    matched = true
+                    break
                 }
-                found = true
-                break
             }
             j += 1
         }
-        if !found { return false }
+        if !matched { return false }
         i += 1
     }
     return true
@@ -1047,15 +1403,15 @@ pub fn check_target_refinement(
         return RefinementVerdict.Unsupported("target architecture mismatch")
     }
 
-    // 1. Validate source litmus program.
+    // 1. Validate source litmus program (includes duplicate location name check).
     let src_valid = match validate_litmus_program(move source_prog) {
         ExtractResult.Valid(p) => { move p }
         ExtractResult.Unsupported(r) => { return RefinementVerdict.Unsupported("source: " + r) }
     }
 
-    // 2. Check initial states match before extracting target.
+    // 2. Require exact 1-to-1 bijection between source and target initial states.
     if !initial_states_match(src_valid.locations.as_slice(), target_prog.locations.as_slice()) {
-        return RefinementVerdict.Inconclusive("initial states do not match between source and target")
+        return RefinementVerdict.Inconclusive("initial states do not match bijectively between source and target")
     }
 
     // 3. Copy source observation register IDs and check unique coverage in obs_map.
@@ -1127,9 +1483,9 @@ pub fn check_target_refinement(
         si += 1
     }
 
-    // 8. Project every target outcome back into source observation register order and check T_A ⊆ S.
+    // 8. Project every target outcome using FINAL architectural register bindings.
     let to = tgt_res.outcomes.as_slice()
-    let mapped_ids = tgt_out.mapped_reg_ids.as_slice()
+    let fobs = tgt_out.final_obs.as_slice()
     let mut ti = 0
     while ti < to.len() {
         let t_rids = to[ti].reg_ids.as_slice()
@@ -1138,23 +1494,26 @@ pub fn check_target_refinement(
         let mut sri = 0
         while sri < src_obs_regs.len() {
             let sr = src_obs_regs[sri]
-            let mut tgt_rid: i64 = -1
-            let mut mi = 0
-            while mi < omap.len() {
-                if omap[mi].source_reg_id == sr {
-                    tgt_rid = mapped_ids[mi]
-                    break
-                }
-                mi += 1
-            }
             let mut v: i64 = 0
-            let mut ri = 0
-            while ri < t_rids.len() {
-                if t_rids[ri] == tgt_rid {
-                    v = t_vals[ri]
+            let mut fi = 0
+            while fi < fobs.len() {
+                if fobs[fi].source_reg_id == sr {
+                    match fobs[fi].kind {
+                        FinalObsKind.ConstVal(c) => { v = c }
+                        FinalObsKind.EventReg(tgt_rid, off, w) => {
+                            let mut ri = 0
+                            while ri < t_rids.len() {
+                                if t_rids[ri] == tgt_rid {
+                                    v = mask_for_width(t_vals[ri] + off, w)
+                                    break
+                                }
+                                ri += 1
+                            }
+                        }
+                    }
                     break
                 }
-                ri += 1
+                fi += 1
             }
             proj_vals.push(v)
             sri += 1

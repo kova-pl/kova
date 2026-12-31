@@ -94,7 +94,9 @@ pub struct AtomicEvent {
     pub is_plain: bool,
     pub cond_reg: Option[i64],
     pub cond_val: i64,
+    pub cond_negated: bool,
     pub addr_dep_reg: Option[i64],
+    pub status_reg: Option[i64],
 }
 
 pub struct DepEdge {
@@ -191,6 +193,16 @@ pub fn width_bytes(w: BitWidth) -> i64 {
 
 pub fn width_eq(a: BitWidth, b: BitWidth) -> bool {
     return width_bytes(a) == width_bytes(b)
+}
+
+/// Unsigned modular wrap to the declared atomic width (0.5.0 cold-seed safe, no shifts).
+pub fn mask_for_width(val: i64, width: BitWidth) -> i64 {
+    match width {
+        BitWidth.B8 => { return ((val % 256) + 256) % 256 }
+        BitWidth.B16 => { return ((val % 65536) + 65536) % 65536 }
+        BitWidth.B32 => { return ((val % 4294967296) + 4294967296) % 4294967296 }
+        BitWidth.B64 => { return val }
+    }
 }
 
 pub fn order_name(o: MemoryOrder) -> String {
@@ -293,7 +305,9 @@ pub fn make_load(id: i64, thread: i64, loc_id: i64, width: BitWidth, ordering: M
         is_plain: false,
         cond_reg: None,
         cond_val: 0,
+        cond_negated: false,
         addr_dep_reg: None,
+        status_reg: None,
     }
 }
 
@@ -314,7 +328,9 @@ pub fn make_store(id: i64, thread: i64, loc_id: i64, width: BitWidth, ordering: 
         is_plain: false,
         cond_reg: None,
         cond_val: 0,
+        cond_negated: false,
         addr_dep_reg: None,
+        status_reg: None,
     }
 }
 
@@ -335,7 +351,9 @@ pub fn make_rmw(id: i64, thread: i64, op: AtomicOp, loc_id: i64, width: BitWidth
         is_plain: false,
         cond_reg: None,
         cond_val: 0,
+        cond_negated: false,
         addr_dep_reg: None,
+        status_reg: None,
     }
 }
 
@@ -367,7 +385,9 @@ pub fn make_cas(
         is_plain: false,
         cond_reg: None,
         cond_val: 0,
+        cond_negated: false,
         addr_dep_reg: None,
+        status_reg: None,
     }
 }
 
@@ -388,7 +408,9 @@ pub fn make_fence(id: i64, thread: i64, ordering: MemoryOrder, kind: FenceKind) 
         is_plain: false,
         cond_reg: None,
         cond_val: 0,
+        cond_negated: false,
         addr_dep_reg: None,
+        status_reg: None,
     }
 }
 
@@ -516,6 +538,9 @@ pub fn validate_litmus_program(move prog: LitmusProgram) -> ExtractResult {
     let mut i = 0
     while i < locs.len() {
         let a = locs[i]
+        if a.name == "" {
+            return ExtractResult.Unsupported("empty location name on id " + fmt_i64(a.id))
+        }
         if a.aliased_group < 0 {
             return ExtractResult.Unsupported("unresolved alias group on location " + a.name)
         }
@@ -528,6 +553,9 @@ pub fn validate_litmus_program(move prog: LitmusProgram) -> ExtractResult {
             let b = locs[j]
             if a.id == b.id {
                 return ExtractResult.Unsupported("duplicate location id " + fmt_i64(a.id))
+            }
+            if a.name == b.name {
+                return ExtractResult.Unsupported("duplicate location name " + a.name)
             }
             if a.aliased_group == b.aliased_group {
                 let wb_b = width_bytes(b.width)
@@ -633,7 +661,18 @@ pub fn validate_litmus_program(move prog: LitmusProgram) -> ExtractResult {
                         Option.None => { return ExtractResult.Unsupported("RMW event " + fmt_i64(ev.id) + " missing result register") }
                     }
                     match ev.failure_ordering {
-                        Option.Some(_fo) => { return ExtractResult.Unsupported("non-CAS RMW event must not specify failure_ordering") }
+                        Option.Some(fo) => {
+                            if !(ot == 2 && ev.is_weak_cas) {
+                                return ExtractResult.Unsupported("non-CAS RMW event must not specify failure_ordering")
+                            }
+                            let ft = order_tag(fo)
+                            if ft == 2 || ft == 3 {
+                                return ExtractResult.Unsupported("fallible LL/SC failure_ordering cannot be Release or AcqRel on event " + fmt_i64(ev.id))
+                            }
+                            if cas_fail_strength(fo) > cas_fail_strength(ev.ordering) {
+                                return ExtractResult.Unsupported("fallible LL/SC failure_ordering cannot be stronger than success_ordering on event " + fmt_i64(ev.id))
+                            }
+                        }
                         Option.None => {}
                     }
                 } else if ot == 4 {
@@ -673,6 +712,16 @@ pub fn validate_litmus_program(move prog: LitmusProgram) -> ExtractResult {
                     }
                     t_regs.push(r)
                     all_defined_regs.push(r)
+                }
+                Option.None => {}
+            }
+            match ev.status_reg {
+                Option.Some(sr) => {
+                    if vec_contains_i64(all_defined_regs.as_slice(), sr) {
+                        return ExtractResult.Unsupported("duplicate status register id " + fmt_i64(sr))
+                    }
+                    t_regs.push(sr)
+                    all_defined_regs.push(sr)
                 }
                 Option.None => {}
             }
@@ -740,6 +789,7 @@ struct FlatEvent {
     po_idx: i64,
     op: i64,         // 0=Load,1=Store,2=Exchange,3=FetchAdd,4=CAS,5=Fence
     loc_idx: i64,    // -1 for fence
+    width: BitWidth,
     ord: i64,        // 0=rlx,1=acq,2=rel,3=acq_rel,4=sc
     fail_ord: i64,   // 0=rlx,1=acq,4=sc
     has_fail_ord: bool,
@@ -752,8 +802,11 @@ struct FlatEvent {
     has_cond: bool,
     cond_reg: i64,
     cond_val: i64,
+    cond_negated: bool,
     has_addr_dep: bool,
     addr_dep_reg: i64,
+    has_status_reg: bool,
+    status_reg_id: i64,
 }
 
 fn mat_get(m: []bool, n: i64, i: i64, j: i64) -> bool {
@@ -825,23 +878,42 @@ fn is_active_read(op: i64, active: bool) -> bool {
 
 fn is_active_write(op: i64, active: bool, cas_succeeded: bool) -> bool {
     if !active { return false }
-    if op == 1 || op == 2 || op == 3 { return true }
-    if op == 4 { return cas_succeeded }
+    if op == 1 { return true }
+    if op == 2 || op == 3 || op == 4 { return cas_succeeded }
     return false
 }
 
 fn is_active_rmw_write(op: i64, active: bool, cas_succeeded: bool) -> bool {
     if !active { return false }
-    if op == 2 || op == 3 { return true }
-    if op == 4 { return cas_succeeded }
+    if op == 2 || op == 3 || op == 4 { return cas_succeeded }
     return false
 }
 
 fn eff_read_ord(ev: FlatEvent, cas_succeeded: bool) -> i64 {
-    if ev.op == 4 && !cas_succeeded && ev.has_fail_ord {
-        return ev.fail_ord
+    if (ev.op == 4 || (ev.op == 2 && ev.is_weak_cas)) && !cas_succeeded {
+        if ev.has_fail_ord { return ev.fail_ord }
+        return 0
     }
     return ev.ord
+}
+
+fn eff_write_ord(ev: FlatEvent, cas_succeeded: bool) -> i64 {
+    if (ev.op == 4 || (ev.op == 2 && ev.is_weak_cas)) && !cas_succeeded {
+        return -1
+    }
+    return ev.ord
+}
+
+fn is_eff_sc(ev: FlatEvent, active: bool, cas_succeeded: bool) -> bool {
+    if !active { return false }
+    if ev.op == 5 { return ev.ord == 4 }
+    if ev.op == 1 { return ev.ord == 4 }
+    if ev.op == 0 { return ev.ord == 4 }
+    if ev.op == 4 || (ev.op == 2 && ev.is_weak_cas) {
+        if cas_succeeded { return ev.ord == 4 }
+        return eff_read_ord(ev, false) == 4
+    }
+    return ev.ord == 4
 }
 
 fn ord_is_acq(o: i64) -> bool {
@@ -1170,79 +1242,125 @@ fn check_c11_v1(
         i += 1
     }
 
-    // SC axiom (RC11 psc_base acyclicity).
+    // SC axiom: complete RC11 (psc_base ∪ psc_F) acyclicity using hb closure
+    // and effective execution-specific SC membership (failed CAS with Relaxed
+    // failure ordering does NOT participate in S).
     let mut is_sc_node = Vec[bool].new()
     i = 0
     while i < n {
-        let sc_ev = i >= num_locs && active[i] && events[i].ord == 4
+        let sc_ev = i >= num_locs && is_eff_sc(events[i], active[i], cas_ok[i])
         is_sc_node.push(sc_ev)
         i += 1
     }
 
-    // Build sc_base:
-    // - sc_hb: hb restricted to SC events
-    // - sc_eco: eco restricted to SC events
-    // - sc_fence: f1 -po-> a -eco-> b -po-> f2 (or f1 -po-> a -eco-> b_sc, a_sc -eco-> b -po-> f2)
-    let mut sc_must = mat_new(n)
+    // Reflexive hb: hbe = hb ∪ id (over active nodes).
+    let mut hbe = mat_new(n)
+    i = 0
+    while i < n {
+        if active[i] { hbe.set(i * n + i, true) }
+        let mut j = 0
+        while j < n {
+            if hb.as_slice()[i * n + j] { hbe.set(i * n + j, true) }
+            j += 1
+        }
+        i += 1
+    }
+
+    // Compute scb = po ∪ ((po \ poloc) ; hb ; (po \ poloc)) ∪ (hb ∩ loc) ∪ co ∪ fr
+    let mut scb = mat_new(n)
+    i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            let same_loc = events[i].loc_idx >= 0 && events[i].loc_idx == events[j].loc_idx
+            if (active[i] && active[j] && po[idx]) || co_edge[idx] || fr[idx] ||
+               (same_loc && hb.as_slice()[idx]) {
+                scb.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // (po \ poloc) ; hb ; (po \ poloc)
+    let mut a1 = num_locs
+    while a1 < n {
+        if active[a1] {
+            let mut u1 = num_locs
+            while u1 < n {
+                if active[u1] && po[a1 * n + u1] && events[a1].loc_idx != events[u1].loc_idx {
+                    let mut v1 = num_locs
+                    while v1 < n {
+                        if hb.as_slice()[u1 * n + v1] {
+                            let mut b1 = num_locs
+                            while b1 < n {
+                                if active[b1] && po[v1 * n + b1] && events[v1].loc_idx != events[b1].loc_idx {
+                                    scb.set(a1 * n + b1, true)
+                                }
+                                b1 += 1
+                            }
+                        }
+                        v1 += 1
+                    }
+                }
+                u1 += 1
+            }
+        }
+        a1 += 1
+    }
+
+    // Build psc = psc_base ∪ psc_F.
+    let mut psc = mat_new(n)
     let s_sc = is_sc_node.as_slice()
+    let scb_s = scb.as_slice()
+    let hbe_s = hbe.as_slice()
+    let eco_s = eco.as_slice()
+
     let mut x = num_locs
     while x < n {
         if s_sc[x] {
+            let x_is_fence = events[x].op == 5
             let mut y = num_locs
             while y < n {
-                if s_sc[y] {
+                if s_sc[y] && x != y {
+                    let y_is_fence = events[y].op == 5
                     let idx = x * n + y
-                    if hb.as_slice()[idx] || co_edge[idx] || fr[idx] ||
+                    // Direct psc_base on SC events (plus rf between SC events).
+                    if scb_s[idx] || hb.as_slice()[idx] ||
                        (is_active_read(events[y].op, active[y]) && rf_src[y] == x) {
-                        sc_must.set(idx, true)
+                        psc.set(idx, true)
+                    }
+                    // psc_base involving SC fences: Fsc ; hbe ; scb ; hbe ; Fsc
+                    // (and SC ; eco ; hbe ; Fsc, Fsc ; hbe ; eco ; SC).
+                    if x_is_fence || y_is_fence {
+                        let mut u = 0
+                        while u < n {
+                            if hbe_s[x * n + u] {
+                                let mut v = 0
+                                while v < n {
+                                    if (eco_s[u * n + v] || scb_s[u * n + v]) && hbe_s[v * n + y] {
+                                        if x_is_fence && y_is_fence {
+                                            // Full RC11 psc_F: Fsc ; hbe ; eco ; hbe ; Fsc
+                                            psc.set(idx, true)
+                                        } else if x_is_fence && v == y && eco_s[u * n + v] {
+                                            psc.set(idx, true)
+                                        } else if y_is_fence && u == x && eco_s[u * n + v] {
+                                            psc.set(idx, true)
+                                        }
+                                    }
+                                    v += 1
+                                }
+                            }
+                            u += 1
+                        }
                     }
                 }
                 y += 1
             }
-            if events[x].op == 5 {
-                // x is an SC fence
-                let mut u = 0
-                while u < n {
-                    if po[x * n + u] && active[u] {
-                        let mut v = 0
-                        while v < n {
-                            if eco.as_slice()[u * n + v] {
-                                if s_sc[v] {
-                                    sc_must.set(x * n + v, true)
-                                }
-                                let mut f2 = num_locs
-                                while f2 < n {
-                                    if s_sc[f2] && events[f2].op == 5 && po[v * n + f2] {
-                                        sc_must.set(x * n + f2, true)
-                                    }
-                                    f2 += 1
-                                }
-                            }
-                            v += 1
-                        }
-                    }
-                    u += 1
-                }
-                // Also direct hb to SC fence from SC event already added above;
-                // add a_sc -eco-> b -po-> f_x.
-                let mut v2 = 0
-                while v2 < n {
-                    if po[v2 * n + x] && active[v2] {
-                        let mut u2 = num_locs
-                        while u2 < n {
-                            if s_sc[u2] && eco.as_slice()[u2 * n + v2] {
-                                sc_must.set(u2 * n + x, true)
-                            }
-                            u2 += 1
-                        }
-                    }
-                    v2 += 1
-                }
-            }
         }
         x += 1
     }
-    if !mat_is_acyclic(mut sc_must, n) {
+    if !mat_is_acyclic(mut psc, n) {
         return false
     }
     return true
@@ -1310,29 +1428,43 @@ fn check_arm64_v8_v1(
     dep_data: []bool,
     dep_ctrl: []bool,
 ) -> bool {
-    // 1. Compute preserved program order (ppo_arm):
-    //    - addr: R -> R/W
-    //    - data: R -> W
-    //    - ctrl: R -> W (and R -> ISB -> R)
-    //    - stlr: * -po-> stlr (Release/AcqRel/SeqCst write)
-    //    - ldar: ldar -po-> * (Acquire/AcqRel/SeqCst read)
-    //    - RCsc: stlr -po-> ldar (only when both are SeqCst, or stlr/ldar pair)
-    //    - dmb ish / dmb sy (Full fence): * -po-> dmb -po-> *
-    //    - dmb ishld (LoadOnly fence): R -po-> dmb_ld -po-> R/W
-    //    - dmb ishst (StoreOnly fence): W -po-> dmb_st -po-> W
-    let mut ppo = mat_new(n)
-    let mut fence_full = mat_new(n)
-    let mut fence_ld = mat_new(n)
-    let mut fence_st = mat_new(n)
+    // ARMv8-A (2017+ MCA) `aarch64.cat` external axiom:
+    //   ob = (obs ∪ dob ∪ bob)+ must be acyclic.
+    //
+    // - obs = rfe ∪ coe ∪ fre (other-multi-copy-atomic external communication)
+    // - dob = addr | data | (ctrl ; [W]) | (ctrl ; [ISB] ; po ; [R])
+    // - bob = (po ; [dmb.ish/sy] ; po)
+    //       | ([R] ; po ; [dmb.ishld] ; po)
+    //       | ([W] ; po ; [dmb.ishst] ; po ; [W])
+    //       | (po ; [L]) | ([A] ; po) | ([L] ; po ; [A])
+    //   using effective execution-specific read/write orderings so failed CAS
+    //   with Relaxed failure ordering does NOT emit Acquire/Release/SC edges.
+    let mut ob = mat_new(n)
 
-    let mut i = num_locs
+    // 1. obs = rfe ∪ coe ∪ fre.
+    let mut i = 0
+    while i < n {
+        let mut j = 0
+        while j < n {
+            let idx = i * n + j
+            let ext = events[i].thread_idx != events[j].thread_idx
+            if rfe[idx] || (ext && (co_edge[idx] || fr[idx])) {
+                ob.set(idx, true)
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // 2. dob ∪ bob.
+    i = num_locs
     while i < n {
         if active[i] {
             let ei = events[i]
             let i_r = is_active_read(ei.op, active[i])
             let i_w = is_active_write(ei.op, active[i], cas_ok[i])
             let i_ldar = i_r && ord_is_acq(eff_read_ord(ei, cas_ok[i]))
-            let i_stlr = i_w && ord_is_rel(ei.ord)
+            let i_stlr = i_w && ord_is_rel(eff_write_ord(ei, cas_ok[i]))
 
             let mut j = num_locs
             while j < n {
@@ -1341,59 +1473,45 @@ fn check_arm64_v8_v1(
                     let j_r = is_active_read(ej.op, active[j])
                     let j_w = is_active_write(ej.op, active[j], cas_ok[j])
                     let j_ldar = j_r && ord_is_acq(eff_read_ord(ej, cas_ok[j]))
-                    let j_stlr = j_w && ord_is_rel(ej.ord)
+                    let j_stlr = j_w && ord_is_rel(eff_write_ord(ej, cas_ok[j]))
                     let idx = i * n + j
 
-                    if i_r && (j_r || j_w) && dep_addr[idx] {
-                        ppo.set(idx, true)
-                    }
-                    if i_r && j_w && dep_data[idx] {
-                        ppo.set(idx, true)
-                    }
-                    if i_r && j_w && dep_ctrl[idx] {
-                        ppo.set(idx, true)
-                    }
-                    if i_ldar && (j_r || j_w) {
-                        ppo.set(idx, true)
-                    }
-                    if (i_r || i_w) && j_stlr {
-                        ppo.set(idx, true)
-                    }
-                    if i_stlr && j_ldar {
-                        ppo.set(idx, true)
-                    }
-                    // ctrl; isb; po
+                    // dob
+                    if i_r && (j_r || j_w) && dep_addr[idx] { ob.set(idx, true) }
+                    if i_r && j_w && dep_data[idx] { ob.set(idx, true) }
+                    if i_r && j_w && dep_ctrl[idx] { ob.set(idx, true) }
                     if i_r && j_r {
                         let mut mid = num_locs
                         while mid < n {
                             if active[mid] && events[mid].op == 5 && events[mid].fence_kind == 3 {
                                 if dep_ctrl[i * n + mid] && po[mid * n + j] {
-                                    ppo.set(idx, true)
+                                    ob.set(idx, true)
                                 }
                             }
                             mid += 1
                         }
                     }
-                    // Barriers
-                    if i_r || i_w {
-                        if j_r || j_w {
-                            let mut f = num_locs
-                            while f < n {
-                                if active[f] && events[f].op == 5 && po[i * n + f] && po[f * n + j] {
-                                    let fk = events[f].fence_kind
-                                    if fk == 0 {
-                                        ppo.set(idx, true)
-                                        fence_full.set(idx, true)
-                                    } else if fk == 1 && i_r {
-                                        ppo.set(idx, true)
-                                        fence_ld.set(idx, true)
-                                    } else if fk == 2 && i_w && j_w {
-                                        ppo.set(idx, true)
-                                        fence_st.set(idx, true)
-                                    }
+
+                    // bob: STLR / LDAR (RCsc)
+                    if i_ldar && (j_r || j_w) { ob.set(idx, true) }
+                    if (i_r || i_w) && j_stlr { ob.set(idx, true) }
+                    if i_stlr && j_ldar { ob.set(idx, true) }
+
+                    // bob: DMB barriers
+                    if (i_r || i_w) && (j_r || j_w) {
+                        let mut f = num_locs
+                        while f < n {
+                            if active[f] && events[f].op == 5 && po[i * n + f] && po[f * n + j] {
+                                let fk = events[f].fence_kind
+                                if fk == 0 {
+                                    ob.set(idx, true)
+                                } else if fk == 1 && i_r {
+                                    ob.set(idx, true)
+                                } else if fk == 2 && i_w && j_w {
+                                    ob.set(idx, true)
                                 }
-                                f += 1
                             }
+                            f += 1
                         }
                     }
                 }
@@ -1403,135 +1521,7 @@ fn check_arm64_v8_v1(
         i += 1
     }
 
-    // 2. hb_arm = (ppo ∪ rfe)+ must be acyclic (no-thin-air).
-    let mut hb_arm = mat_new(n)
-    i = 0
-    while i < n {
-        let mut j = 0
-        while j < n {
-            let idx = i * n + j
-            if ppo.as_slice()[idx] || rfe[idx] {
-                hb_arm.set(idx, true)
-            }
-            j += 1
-        }
-        i += 1
-    }
-    if !mat_is_acyclic(mut hb_arm, n) {
-        return false
-    }
-
-    // 3. Observation axiom: fre ; hb_arm is irreflexive (forbids MP when ordered, LB, etc.).
-    i = 0
-    while i < n {
-        let mut j = 0
-        while j < n {
-            if fr[i * n + j] && hb_arm.as_slice()[j * n + i] {
-                return false
-            }
-            j += 1
-        }
-        i += 1
-    }
-
-    // 4. Propagation (non-MCA ARMv8.0 style):
-    //    - A-cumulative full barriers: rfe? ; fence_full ; hb_arm*
-    //    - stlr -> ldar SC-ordered pairs (for SB with stlr/ldar)
-    //    - Explicit SeqCst writes/reads enforce SC total order (forbids IRIW SeqCst)
-    //    - Non-SeqCst Release/Acquire IRIW without dmb ish remains ALLOWED.
-    let mut prop = mat_new(n)
-    i = 0
-    while i < n {
-        let mut j = 0
-        while j < n {
-            let idx = i * n + j
-            if fence_full.as_slice()[idx] || fence_st.as_slice()[idx] {
-                prop.set(idx, true)
-            }
-            // stlr -po-> ldar orders SB on ARMv8.
-            if i >= num_locs && j >= num_locs && active[i] && active[j] && po[idx] {
-                let i_stlr = is_active_write(events[i].op, active[i], cas_ok[i]) && ord_is_rel(events[i].ord)
-                let j_ldar = is_active_read(events[j].op, active[j]) && ord_is_acq(eff_read_ord(events[j], cas_ok[j]))
-                if i_stlr && j_ldar {
-                    prop.set(idx, true)
-                }
-            }
-            j += 1
-        }
-        i += 1
-    }
-    // A-cumulativity for full barriers: rfe ; fence_full
-    i = 0
-    while i < n {
-        let mut mid = 0
-        while mid < n {
-            if rfe[i * n + mid] {
-                let mut j = 0
-                while j < n {
-                    if fence_full.as_slice()[mid * n + j] {
-                        prop.set(i * n + j, true)
-                    }
-                    j += 1
-                }
-            }
-            mid += 1
-        }
-        i += 1
-    }
-
-    // Propagation + coherence cycle check: (co ∪ (fre ; prop))+ must be acyclic.
-    let mut obs_cyc = mat_new(n)
-    i = 0
-    while i < n {
-        let mut j = 0
-        while j < n {
-            if co_edge[i * n + j] {
-                obs_cyc.set(i * n + j, true)
-            }
-            if fr[i * n + j] {
-                let mut k = 0
-                while k < n {
-                    if prop.as_slice()[j * n + k] {
-                        obs_cyc.set(i * n + k, true)
-                    }
-                    k += 1
-                }
-            }
-            if prop.as_slice()[i * n + j] {
-                obs_cyc.set(i * n + j, true)
-            }
-            j += 1
-        }
-        i += 1
-    }
-    if !mat_is_acyclic(mut obs_cyc, n) {
-        return false
-    }
-
-    // 5. Explicit SeqCst ordering (e.g. ARM64 SC lowering): if both sides are SeqCst,
-    //    rfe ∪ co ∪ fr ∪ ppo must be acyclic across SC events.
-    let mut sc_arm = mat_new(n)
-    i = num_locs
-    while i < n {
-        if active[i] && events[i].ord == 4 {
-            let mut j = num_locs
-            while j < n {
-                if active[j] && events[j].ord == 4 {
-                    let idx = i * n + j
-                    if hb_arm.as_slice()[idx] || co_edge[idx] || fr[idx] || rfe[idx] {
-                        sc_arm.set(idx, true)
-                    }
-                }
-                j += 1
-            }
-        }
-        i += 1
-    }
-    if !mat_is_acyclic(mut sc_arm, n) {
-        return false
-    }
-
-    return true
+    return mat_is_acyclic(mut ob, n)
 }
 
 // Record unique outcome into result vector.
@@ -1654,6 +1644,10 @@ fn enumerate_co_for_locs(
                     if active[ei] && ev.has_reg && ev.reg_id == target_r {
                         let w = rf_src[ei]
                         if w >= 0 { v = write_val[w] }
+                        break
+                    }
+                    if active[ei] && ev.has_status_reg && ev.status_reg_id == target_r {
+                        v = if cas_ok[ei] { 0 } else { 1 }
                         break
                     }
                     ei += 1
@@ -1822,11 +1816,11 @@ fn resolve_candidate_values(
     let mut reg_vals = Vec[i64].new()
     let mut reg_known = Vec[bool].new()
 
-    // Initialize synthetic init writes.
+    // Initialize synthetic init writes (masked to declared BitWidth).
     let mut li = 0
     while li < num_locs {
         active.set(li, true)
-        write_val.set(li, locs[li].init_value)
+        write_val.set(li, mask_for_width(locs[li].init_value, locs[li].width))
         cas_ok.set(li, false)
         li += 1
     }
@@ -1835,11 +1829,22 @@ fn resolve_candidate_values(
         let ev = events[ei]
         active.set(ei, !ev.has_cond)
         write_val.set(ei, 0)
-        cas_ok.set(ei, false)
+        if ev.op == 2 && ev.is_weak_cas {
+            cas_ok.set(ei, !cas_spurious_fail[ei])
+        } else if ev.op == 2 || ev.op == 3 {
+            cas_ok.set(ei, true)
+        } else {
+            cas_ok.set(ei, false)
+        }
         if ev.has_reg {
             reg_ids.push(ev.reg_id)
             reg_vals.push(0)
             reg_known.push(false)
+        }
+        if ev.has_status_reg {
+            reg_ids.push(ev.status_reg_id)
+            reg_vals.push(if cas_ok.as_slice()[ei] { 0 } else { 1 })
+            reg_known.push(true)
         }
         ei += 1
     }
@@ -1865,7 +1870,8 @@ fn resolve_candidate_values(
                 while ri < reg_ids.len() {
                     if reg_ids.as_slice()[ri] == ev.cond_reg {
                         if reg_known.as_slice()[ri] {
-                            let want_active = reg_vals.as_slice()[ri] == ev.cond_val
+                            let rv_c = reg_vals.as_slice()[ri]
+                            let want_active = if ev.cond_negated { rv_c != ev.cond_val } else { rv_c == ev.cond_val }
                             if active.as_slice()[ei] != want_active {
                                 active.set(ei, want_active)
                                 changed = true
@@ -1906,11 +1912,11 @@ fn resolve_candidate_values(
                         }
                     }
                     if ev.op == 3 {
-                        // FetchAdd
+                        // FetchAdd (modular wrap to declared BitWidth)
                         match eval_value_expr(ev.value, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
                             Option.Some(add_v) => {
                                 if !write_known.as_slice()[ei] {
-                                    write_val.set(ei, rv + add_v)
+                                    write_val.set(ei, mask_for_width(rv + add_v, ev.width))
                                     write_known.set(ei, true)
                                     changed = true
                                 }
@@ -1918,16 +1924,17 @@ fn resolve_candidate_values(
                             Option.None => {}
                         }
                     } else if ev.op == 4 {
-                        // CompareExchange
+                        // CompareExchange (expected/desired wrapped to declared BitWidth)
                         match eval_value_expr(ev.expected, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
                             Option.Some(exp_v) => {
-                                let succ = (rv == exp_v) && !cas_spurious_fail[ei]
+                                let exp_m = mask_for_width(exp_v, ev.width)
+                                let succ = (rv == exp_m) && !cas_spurious_fail[ei]
                                 cas_ok.set(ei, succ)
                                 if succ {
                                     match eval_value_expr(ev.value, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
                                         Option.Some(des_v) => {
                                             if !write_known.as_slice()[ei] {
-                                                write_val.set(ei, des_v)
+                                                write_val.set(ei, mask_for_width(des_v, ev.width))
                                                 write_known.set(ei, true)
                                                 changed = true
                                             }
@@ -1942,16 +1949,18 @@ fn resolve_candidate_values(
                 }
             }
             if ev.op == 1 || ev.op == 2 {
-                // Store or Exchange
-                match eval_value_expr(ev.value, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
-                    Option.Some(wv) => {
-                        if !write_known.as_slice()[ei] {
-                            write_val.set(ei, wv)
-                            write_known.set(ei, true)
-                            changed = true
+                // Store or Exchange (masked to declared BitWidth)
+                if ev.op == 1 || cas_ok.as_slice()[ei] {
+                    match eval_value_expr(ev.value, reg_ids.as_slice(), reg_vals.as_slice(), reg_known.as_slice()) {
+                        Option.Some(wv) => {
+                            if !write_known.as_slice()[ei] {
+                                write_val.set(ei, mask_for_width(wv, ev.width))
+                                write_known.set(ei, true)
+                                changed = true
+                            }
                         }
+                        Option.None => {}
                     }
-                    Option.None => {}
                 }
             }
             ei += 1
@@ -2042,7 +2051,7 @@ fn rf_dfs(
                 cas_spurious_fail.set(ev_idx, false)
                 rf_dfs(mut ctx, ev_idx + 1, mut rf_src, mut cas_spurious_fail)
                 if ctx.hit_limit { return }
-                if ev.op == 4 && ev.is_weak_cas {
+                if (ev.op == 4 || ev.op == 2) && ev.is_weak_cas {
                     cas_spurious_fail.set(ev_idx, true)
                     rf_dfs(mut ctx, ev_idx + 1, mut rf_src, mut cas_spurious_fail)
                     if ctx.hit_limit { return }
@@ -2100,20 +2109,24 @@ pub fn evaluate_outcomes(move prog: LitmusProgram, model: ModelId, bounds: EvalB
                     po_idx: -1,
                     op: 1,
                     loc_idx: li,
+                    width: locs[li].width,
                     ord: 0,
                     fail_ord: 0,
                     has_fail_ord: false,
                     fence_kind: 0,
                     expected: ValueExpr.None,
-                    value: ValueExpr.Const(locs[li].init_value),
+                    value: ValueExpr.Const(mask_for_width(locs[li].init_value, locs[li].width)),
                     has_reg: false,
                     reg_id: -1,
                     is_weak_cas: false,
                     has_cond: false,
                     cond_reg: -1,
                     cond_val: 0,
+                    cond_negated: false,
                     has_addr_dep: false,
                     addr_dep_reg: -1,
+                    has_status_reg: false,
+                    status_reg_id: -1,
                 })
                 li += 1
             }
@@ -2157,6 +2170,12 @@ pub fn evaluate_outcomes(move prog: LitmusProgram, model: ModelId, bounds: EvalB
                         Option.Some(ar) => { has_a = true; aid = ar }
                         Option.None => {}
                     }
+                    let mut has_s = false
+                    let mut sid: i64 = -1
+                    match ev.status_reg {
+                        Option.Some(sr) => { has_s = true; sid = sr }
+                        Option.None => {}
+                    }
                     orig_id_to_flat.push(ev.id)
                     flat_idx_list.push(events.len())
                     events.push(FlatEvent {
@@ -2165,6 +2184,7 @@ pub fn evaluate_outcomes(move prog: LitmusProgram, model: ModelId, bounds: EvalB
                         po_idx: ei,
                         op: op_tag(ev.operation),
                         loc_idx: loc_idx,
+                        width: ev.width,
                         ord: order_tag(ev.ordering),
                         fail_ord: fail_ord,
                         has_fail_ord: has_fo,
@@ -2177,8 +2197,11 @@ pub fn evaluate_outcomes(move prog: LitmusProgram, model: ModelId, bounds: EvalB
                         has_cond: has_c,
                         cond_reg: cid,
                         cond_val: ev.cond_val,
+                        cond_negated: ev.cond_negated,
                         has_addr_dep: has_a,
                         addr_dep_reg: aid,
+                        has_status_reg: has_s,
+                        status_reg_id: sid,
                     })
                     ei += 1
                 }
@@ -2378,40 +2401,45 @@ fn emit_event_lisa(ev: AtomicEvent, locs: []LocationDecl) -> String {
     }
 }
 
-fn emit_event_aarch64(ev: AtomicEvent, locs: []LocationDecl) -> String {
+fn emit_event_aarch64_lines(ev: AtomicEvent, locs: []LocationDecl, mut lines: Vec[String]) {
     let ln = find_loc_name(locs, ev.location)
     match ev.operation {
         AtomicOp.Load => {
             let mut r = "W0"
             match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
             let op = if is_acquire_order(ev.ordering) { "LDAR" } else { "LDR" }
-            return op + " " + r + ",[" + ln + "]"
+            lines.push(op + " " + r + ",[" + ln + "]")
         }
         AtomicOp.Store => {
             let op = if is_release_order(ev.ordering) { "STLR" } else { "STR" }
-            return op + " #" + value_expr_text(ev.value) + ",[" + ln + "]"
+            lines.push("MOV W9,#" + value_expr_text(ev.value))
+            lines.push(op + " W9,[" + ln + "]")
         }
         AtomicOp.Exchange => {
             let mut r = "W0"
             match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            return "SWPAL #" + value_expr_text(ev.value) + "," + r + ",[" + ln + "]"
+            lines.push("MOV W9,#" + value_expr_text(ev.value))
+            lines.push("SWPAL W9," + r + ",[" + ln + "]")
         }
         AtomicOp.FetchAdd => {
             let mut r = "W0"
             match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            return "LDADDAL #" + value_expr_text(ev.value) + "," + r + ",[" + ln + "]"
+            lines.push("MOV W9,#" + value_expr_text(ev.value))
+            lines.push("LDADDAL W9," + r + ",[" + ln + "]")
         }
         AtomicOp.CompareExchange => {
             let mut r = "W0"
             match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            return "CASAL #" + value_expr_text(ev.expected) + ",#" + value_expr_text(ev.value) + "," + r + ",[" + ln + "]"
+            lines.push("MOV " + r + ",#" + value_expr_text(ev.expected))
+            lines.push("MOV W9,#" + value_expr_text(ev.value))
+            lines.push("CASAL " + r + ",W9,[" + ln + "]")
         }
         AtomicOp.Fence => {
             match ev.fence_kind {
-                FenceKind.Full => { return "DMB ISH" }
-                FenceKind.LoadOnly => { return "DMB ISHLD" }
-                FenceKind.StoreOnly => { return "DMB ISHST" }
-                FenceKind.Isb => { return "ISB" }
+                FenceKind.Full => { lines.push("DMB ISH") }
+                FenceKind.LoadOnly => { lines.push("DMB ISHLD") }
+                FenceKind.StoreOnly => { lines.push("DMB ISHST") }
+                FenceKind.Isb => { lines.push("ISB") }
             }
         }
     }
@@ -2469,30 +2497,38 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
     b.append("}\n")
 
     let threads = prog.threads.as_slice()
+    let mut cols = Vec[Vec[String]].new()
     let mut max_rows: i64 = 0
     let mut ti = 0
     while ti < threads.len() {
         if ti > 0 { b.append(" | ") }
         b.append(threads[ti].name)
-        if threads[ti].events.len() > max_rows {
-            max_rows = threads[ti].events.len()
+        let mut lines = Vec[String].new()
+        let evs = threads[ti].events.as_slice()
+        let mut ei = 0
+        while ei < evs.len() {
+            match model {
+                ModelId.KovaSourceC11_v1 => { lines.push(emit_event_lisa(evs[ei], locs)) }
+                ModelId.ARM64_v8_v1 => { emit_event_aarch64_lines(evs[ei], locs, mut lines) }
+                ModelId.X86_TSO_v1 => { lines.push(emit_event_x86(evs[ei], locs)) }
+            }
+            ei += 1
         }
+        if lines.len() > max_rows { max_rows = lines.len() }
+        cols.push(move lines)
         ti += 1
     }
     b.append(" ;\n")
 
+    let cols_s = cols.as_slice()
     let mut row = 0
     while row < max_rows {
         ti = 0
-        while ti < threads.len() {
+        while ti < cols_s.len() {
             if ti > 0 { b.append(" | ") }
-            let evs = threads[ti].events.as_slice()
-            if row < evs.len() {
-                match model {
-                    ModelId.KovaSourceC11_v1 => { b.append(emit_event_lisa(evs[row], locs)) }
-                    ModelId.ARM64_v8_v1 => { b.append(emit_event_aarch64(evs[row], locs)) }
-                    ModelId.X86_TSO_v1 => { b.append(emit_event_x86(evs[row], locs)) }
-                }
+            let col = cols_s[ti].as_slice()
+            if row < col.len() {
+                b.append(col[row])
             }
             ti += 1
         }
