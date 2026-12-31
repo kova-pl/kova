@@ -2683,6 +2683,27 @@ static void sl_tw_sleep_drop(sl_tw_sleep_entry_t* e) {
     }
 }
 
+/* Caller owns DETACH_FIRING and a scheduler registration. Stamp before
+ * handing ownership to the wake path, including for wheel batches. */
+static bool sl_tw_fire_atomic(sl_tw_sleep_entry_t* e) {
+    uint64_t ctrl_gen = e->wake_gen & ~SL_TW_GEN_ATOMIC_BIT;
+    void* task = e->task_view;
+    sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
+    kova_latency_sample_t* sample = sl_sample(p);
+    // A direct sleep has no separate result record. Do not
+    // invent settlement/publication timestamps for it.
+    if (sample) kova_latency_now(sample, KOVA_T1_OBSERVED);
+    int32_t wres = kova_sl_tc_wake_gen(task, ctrl_gen);
+    void* cur = e;
+    if (p && atomic_compare_exchange_strong_explicit(&p->tw_sleep_entry, &cur, NULL,
+                                                     memory_order_acq_rel,
+                                                     memory_order_acquire)) {
+        sl_tw_sleep_drop(e);
+    }
+    atomic_store_explicit(&e->detach_state, SL_TW_DETACH_DONE, memory_order_release);
+    return wres == KOVA_TC_WAKE_PUBLISH;
+}
+
 static void sl_tw_sleep_fire(kova_tw_entry_t* tw, void* raw) {
     (void)tw;
     sl_tw_sleep_entry_t* e = (sl_tw_sleep_entry_t*)raw;
@@ -2698,24 +2719,7 @@ static void sl_tw_sleep_fire(kova_tw_entry_t* tw, void* raw) {
     if (slot && sched) {
         atomic_fetch_add_explicit(&g_sl_tw_fired, 1u, memory_order_relaxed);
         if ((e->wake_gen & SL_TW_GEN_ATOMIC_BIT) != 0ULL) {
-            uint64_t ctrl_gen = e->wake_gen & ~SL_TW_GEN_ATOMIC_BIT;
-            void* task = e->task_view;
-            sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
-            kova_latency_sample_t* sample = sl_sample(p);
-            // A direct sleep has no separate result record. Do not
-            // invent settlement/publication timestamps for it.
-            if (sample) kova_latency_now(sample, KOVA_T1_OBSERVED);
-            int32_t wres = kova_sl_tc_wake_gen(task, ctrl_gen);
-            void* cur = e;
-            if (p && atomic_compare_exchange_strong_explicit(&p->tw_sleep_entry, &cur, NULL,
-                                                             memory_order_acq_rel,
-                                                             memory_order_acquire)) {
-                sl_tw_sleep_drop(e);
-            }
-            atomic_store_explicit(&e->detach_state, SL_TW_DETACH_DONE, memory_order_release);
-            if (wres == KOVA_TC_WAKE_PUBLISH) {
-                kova_sl_ready_publish_atomic(sched, task, true);
-            }
+            if (sl_tw_fire_atomic(e)) kova_sl_ready_publish_atomic(sched, e->task_view, true);
             kova_sl_sched_reg_release(slot);
             return;
         }
@@ -2782,20 +2786,7 @@ static void kova_sl_tw_fire_batch(kova_tw_entry_t** entries, size_t count) {
             sl_tw_sleep_entry_t* e = active[j];
             ++total_fired;
             if ((e->wake_gen & SL_TW_GEN_ATOMIC_BIT) != 0ULL) {
-                uint64_t ctrl_gen = e->wake_gen & ~SL_TW_GEN_ATOMIC_BIT;
-                void* task = e->task_view;
-                sl_task_platform_t* p = ((sl_task_view_t*)task)->platform;
-                int32_t wres = kova_sl_tc_wake_gen(task, ctrl_gen);
-                void* cur = e;
-                if (p && atomic_compare_exchange_strong_explicit(&p->tw_sleep_entry, &cur, NULL,
-                                                                 memory_order_acq_rel,
-                                                                 memory_order_acquire)) {
-                    sl_tw_sleep_drop(e);
-                }
-                atomic_store_explicit(&e->detach_state, SL_TW_DETACH_DONE, memory_order_release);
-                if (wres == KOVA_TC_WAKE_PUBLISH) {
-                    pub_tasks[pub_n++] = task;
-                }
+                if (sl_tw_fire_atomic(e)) pub_tasks[pub_n++] = e->task_view;
             } else {
                 kova_sl_timer_wheel_wake(sched, e->task_view, (uint32_t)e->wake_gen);
                 atomic_store_explicit(&e->detach_state, SL_TW_DETACH_DONE, memory_order_release);

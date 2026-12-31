@@ -70,6 +70,52 @@ static uint64_t count(unsigned source, unsigned metric) {
     return n;
 }
 
+static kova_tw_entry_t blockers[KOVA_PRECISE_DEFAULT_CAPACITY];
+
+static int32_t fallback_poll(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    ws_worker_t* w = kova_sched_active_worker();
+    bool precise = kova_pal_timer_capability() == KOVA_NANOSECOND_WAIT;
+    if (!frame->state++) {
+        if (precise) {
+            uint64_t now = keel_monotonic_now_ns();
+            assert(w->precise.capacity == KOVA_PRECISE_DEFAULT_CAPACITY);
+            for (unsigned i = 0; i < w->precise.capacity; ++i) {
+                kova_precise_ticket_t ticket;
+                assert(!kova_precise_arm(w, blockers+i, now+60000000000ULL, now, false, &ticket));
+            }
+        }
+        return keel_sl_park_commit(ctx, KEEL_SL_PARK_TIMER, keel_monotonic_now_ns()+2000000,
+                                   NULL, NULL);
+    }
+    if (precise) assert(w->precise.rejected == 1);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* fallback_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    keel_coro_frame_link(ctx, arg, fallback_poll, NULL, "rt053.fallback",
+                         sizeof(keel_coro_frame_hdr_t), 0);
+    return arg;
+}
+
+static void wheel_fallback(void) {
+    keel_ws_sched_t* pool = keel_ws_sched_create(1, 8);
+    assert(pool);
+    keel_sl_sched_t* sl = kova_sl_attach(pool, 8);
+    kova_worker_diag_t* diag = kova_worker_latency(pool->ready.workers);
+    keel_coro_frame_hdr_t frame = {0};
+    assert(sl && kova_latency_configure(diag, 0));
+    assert(!keel_sl_sched_spawn_frame(sl, fallback_init, &frame, NULL));
+    assert(keel_sl_sched_wait_idle(sl, keel_monotonic_now_ns()+5000000000ULL));
+    assert(kova_latency_snapshot(diag, &stats, true));
+    assert(stats.samples == 1 && !stats.dropped && !stats.clock_errors);
+    assert(count(KOVA_COMPLETION_TIMER, KOVA_LAT_DETECTION) == 1);
+    /* Atomic sleeps have no separate settlement or result. */
+    for (unsigned m = KOVA_LAT_QUEUE; m < KOVA_LAT_METRICS; ++m)
+        assert(count(KOVA_COMPLETION_TIMER, m) == 1);
+    keel_sl_sched_destroy(sl);
+    keel_ws_sched_destroy(pool);
+}
+
 int main(void) {
     request_t requests[TASKS] = {0};
     keel_ws_sched_t* pool = keel_ws_sched_create(2, TASKS);
@@ -132,5 +178,7 @@ int main(void) {
     assert(!snapshot.inflight_io && !snapshot.pending_reclaim);
     assert(kova_rg_set_limit(group.id, group.generation, KOVA_RES_LIVE_TASK, 0));
     kova_rg_release(group.id, group.generation);
+    stats = (kova_latency_snapshot_t){0};
+    wheel_fallback();
     return 0;
 }
