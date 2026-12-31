@@ -40,6 +40,39 @@ class Replay(unittest.TestCase):
             self.assertEqual(r["states_checked"], 3 if divergence is None else 2)
             self.assertEqual(r, self.invoke("sim-replay", MODEL, LOG, path))
 
+    def test_bound_stutter_requires_weak_fairness(self):
+        log = self.out / "trace"
+        log.write_text(LOG.read_text().replace("Invariant I_Exclusive is violated",
+                                               "Temporal property L_FreeAgain was violated")
+                       + "\nBack to state 3\n")
+        model = self.out / "lock.json"
+        path = self.out / "sut.json"
+        evidence = self.out / "out"
+        for fair in (True, False):
+            descriptor = json.loads(MODEL.read_bytes())
+            descriptor["actions"][-1]["fair"] = fair
+            model.write_text(json.dumps(descriptor))
+            self.invoke("check", model, "--emit-only", "--out", evidence)
+            binding = json.loads((evidence / "binding.json").read_bytes())
+            diagnostic = self.invoke("diagnose", log, evidence / "sourcemap.json")
+            encoded = json.dumps(diagnostic, separators=(",", ":")).encode()
+            mapping = json.loads((HERE / "broken.json").read_bytes())
+            mapping["model_sha256"] = binding["model_sha256"]
+            mapping["properties"]["L_FreeAgain"] = "free_again"
+            mapping["cycle"] = dict(close_action="Stuttering", method="stutter",
+                                    fairness_digest=binding["fairness_digest"],
+                                    diagnostic_sha256=hashlib.sha256(encoded).hexdigest())
+            path.write_text(json.dumps(mapping))
+            r = self.invoke("sim-replay", model, log, path)
+            self.assertTrue(r["cycle_closed"] and r["fairness_checked"], r)
+            self.assertEqual(r["transitions_executed"], 3)
+            # Release stays enabled but never runs on the stuttering loop.
+            self.assertEqual(r["status"], "inconclusive_liveness_replay" if fair else "reproduced")
+            del mapping["cycle"]["fairness_digest"]
+            path.write_text(json.dumps(mapping))
+            incomplete = self.invoke("sim-replay", model, log, path)
+            self.assertEqual(incomplete["status"], "inconclusive_liveness_replay")
+
     def test_protect_mapping(self):
         original = (HERE / "broken.json").read_bytes()
         for name in ("binding.json", "evidence.json", "replay.json", "receipt.json"):

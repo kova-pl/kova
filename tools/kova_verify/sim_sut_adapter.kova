@@ -9,7 +9,7 @@ import std.fmt.{fmt_i64, fmt_u64}
 import broken_lock.{BrokenLock}
 import json_ast.{JsonArena, json_parse_doc, j_get, j_get_str, j_get_int, j_at, j_len, j_kind, J_OBJ}
 import sys_model.{SystemModel}
-import tla_emit.{Artifacts}
+import tla_emit.{Artifacts, model_sections, operator_name}
 
 pub struct SimValue {
     pub name: String,
@@ -89,6 +89,8 @@ pub struct SimTrace {
     pub states: Vec[SimTraceState],
     pub back_to_state: i64,
     pub close_action: String,
+    pub weak_fair: Vec[String],
+    pub fairness_bound: bool,
     pub model_digest: String,
     pub diagnostic_digest: String,
     pub refinement_map_digest: String,
@@ -103,6 +105,7 @@ pub struct ReplayBudget {
 
 struct LockAdapter {
     fixed: bool,
+    stutter: bool,
     lock: BrokenLock,
     mapping: String,
     node: i64,
@@ -135,6 +138,7 @@ impl SimSutAdapter for LockAdapter {
             if self.fixed { accepted = self.lock.take_bob_fixed() }
             else { accepted = self.lock.take_bob() }
         } else if action.action == "A_Release" { accepted = self.lock.release() }
+        else if self.stutter && action.action == "Stuttering" { accepted = true }
         else { return Err("unmapped action") }
         if !log.push(STEP_TASK,builtin.bitcast[u64](action.actor),builtin.bitcast[u64](action.number)) ||
             !sim.send(self.node,self.node,Duration.from_ns(1),Duration.zero(),action.actor) {
@@ -152,6 +156,7 @@ impl SimSutAdapter for LockAdapter {
         if !self.lock.alice && !self.lock.bob { enabled.push("A_TakeAlice") }
         if !self.lock.bob && (!self.fixed || !self.lock.alice) { enabled.push("A_TakeBob") }
         if self.lock.alice || self.lock.bob { enabled.push("A_Release") }
+        if self.stutter { enabled.push("Stuttering") }
         let digest = blake3_hex(values[0].canonical_value + ":" + values[1].canonical_value)
         return Ok(SimObservation { state:move values, enabled_actions:move enabled,
             implementation_state_digest:digest, event_digest:self.event, error:"" })
@@ -186,6 +191,8 @@ pub struct ImplementationReplayReceipt {
     pub trace_digest: String,
     pub decision_digest: String,
     pub deterministic: bool,
+    pub cycle_closed: bool,
+    pub fairness_checked: bool,
 }
 
 fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
@@ -200,11 +207,29 @@ fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
     let mut count = 0
     let mut events = 0
     let mut mismatch = -1
-    for i in 0..trace.states.len() {
+    let cycle = trace.violation_kind == "LIVENESS" && trace.back_to_state > 0 &&
+        trace.close_action != "" && trace.fairness_bound
+    let mut fair = Vec[bool].new()
+    for _ in trace.weak_fair.as_slice() { fair.push(false) }
+    let mut violated = true
+    let mut entry = ""
+    let mut closed = false
+    let steps = trace.states.len() + (if cycle { 1 } else { 0 })
+    if steps-1 > budget.max_steps { return Err("cycle exceeds replay budget") }
+    for i in 0..steps {
+        let closing = i == trace.states.len()
+        let idx = if closing { trace.back_to_state-1 } else { i }
         if now_mono_ns() - start >= budget.timeout_ms * 1000000 { return Err("replay timed out") }
         if i > 0 {
-            let name = trace.states[i].incoming_action
+            let name = if closing { trace.close_action } else { trace.states[i].incoming_action }
             let prev = adapter.observe()?
+            // WF holds on a repeated loop if the action fires or is disabled at
+            // some loop state. The edge entering the loop is not part of it.
+            if cycle && i >= trace.back_to_state {
+                for k in 0..fair.len() {
+                    if !enabled(prev,trace.weak_fair[k]) || name == trace.weak_fair[k] { fair[k] = true }
+                }
+            }
             if !enabled(prev,name) { mismatch = i; break }
             let actor = if name == "A_TakeAlice" { 1 } else { if name == "A_TakeBob" { 2 } else { 0 } }
             let action = SimAction { number:i, action:name, actor:actor, arguments:Vec[SimValue].new(),
@@ -222,12 +247,21 @@ fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
         }
         let obs = adapter.observe()?
         actual += obs.implementation_state_digest + obs.event_digest + fmt_u64(sim.trace_hash())
-        if !matches_state(trace.states[i],obs) { mismatch = i; break }
+        if !matches_state(trace.states[idx],obs) { mismatch = i; break }
+        if cycle && i+1 >= trace.back_to_state {
+            if adapter.property_holds(trace.operator)? { violated = false }
+            if i+1 == trace.back_to_state { entry = obs.implementation_state_digest }
+            if closing { closed = entry != "" && entry == obs.implementation_state_digest }
+        }
     }
     let mut status = "diverged"
     if trace.violation_kind == "LIVENESS" {
-        // v1 diagnostics lack closing-action and fairness witnesses.
         status = "inconclusive_liveness_replay"
+        if closed && mismatch < 0 {
+            let mut satisfied = true
+            for ok in fair.as_slice() { if !ok { satisfied = false } }
+            if satisfied && violated { status = "reproduced" }
+        }
     } else if mismatch < 0 {
         if trace.violation_kind == "INVARIANT" && !adapter.property_holds(trace.operator)? {
             status = "reproduced"
@@ -238,7 +272,7 @@ fn run_once[A: SimSutAdapter](mut adapter: A, trace: SimTrace, seed: u64,
         if status == "diverged" { mismatch = count }
     }
     return Ok(ImplementationReplayReceipt { status:status, states_checked:if mismatch < 0 { count+1 } else { mismatch },
-        transitions_executed:count, first_divergence:mismatch, trace_digest:blake3_hex(actual),
+        transitions_executed:count, first_divergence:mismatch, cycle_closed:closed, fairness_checked:closed, trace_digest:blake3_hex(actual),
         decision_digest:blake3_hex(log.format_json()), deterministic:false })
 }
 
@@ -247,10 +281,14 @@ pub fn replay_implementation_trace[A: SimSutAdapter](mut adapter: A, trace: SimT
     if trace.states.len() == 0 || trace.states.len()-1 > budget.max_steps ||
         trace.refinement_map_digest == "" || trace.refinement_map_digest != adapter.refinement_map_digest() ||
         trace.model_digest == "" || trace.diagnostic_digest == "" { return Err("invalid replay binding or budget") }
+    if trace.back_to_state < 0 || trace.back_to_state > trace.states.len() { return Err("invalid cycle entry") }
+    for i in 0..trace.states.len() {
+        if trace.states[i].number != i+1 { return Err("noncanonical state sequence") }
+    }
     let mut first = run_once(mut adapter,trace,seed,budget)?
     let second = run_once(mut adapter,trace,seed,budget)?
     first.deterministic = first.trace_digest == second.trace_digest && first.decision_digest == second.decision_digest &&
-        first.status == second.status && first.first_divergence == second.first_divergence
+        first.status == second.status && first.cycle_closed == second.cycle_closed && first.first_divergence == second.first_divergence
     if !first.deterministic { first.status = "inconclusive_nondeterministic" }
     return Ok(first)
 }
@@ -271,7 +309,9 @@ fn resolve_lock(raw: String, m: SystemModel, files: Artifacts) -> Result[LockAda
     let a = json_parse_doc(raw)?
     let id = j_get_str(a,a.root,"adapter")
     let fixed = id == "broken_lock.FixedLockAdapter"
-    let adapter = LockAdapter { fixed:fixed, mapping:blake3_hex(raw), lock:BrokenLock { alice:false,bob:false }, node:-1,event:"" }
+    let cycle = j_get(a,a.root,"cycle")
+    let stutter = j_get_str(a,cycle,"close_action") == "Stuttering" && j_get_str(a,cycle,"method") == "stutter"
+    let adapter = LockAdapter { fixed:fixed, stutter:stutter, mapping:blake3_hex(raw), lock:BrokenLock { alice:false,bob:false }, node:-1,event:"" }
     let vars = j_get(a,a.root,"variables")
     let actions = j_get(a,a.root,"actions")
     let properties = j_get(a,a.root,"properties")
@@ -284,7 +324,8 @@ fn resolve_lock(raw: String, m: SystemModel, files: Artifacts) -> Result[LockAda
         j_len(a,vars) != 2 || !variable(a,vars,"v_alice","alice") || !variable(a,vars,"v_bob","bob") ||
         j_len(a,actions) != 3 || !method(a,actions,"A_TakeAlice","take_alice",1) ||
         !method(a,actions,"A_TakeBob",if fixed { "take_bob_fixed" } else { "take_bob" },2) ||
-        !method(a,actions,"A_Release","release",0) || j_len(a,properties) != 1 ||
+        !method(a,actions,"A_Release","release",0) || (j_len(a,properties) != 1 &&
+            !(j_len(a,properties) == 2 && j_get_str(a,properties,"L_FreeAgain") == "free_again")) ||
         j_get_str(a,properties,"I_Exclusive") != "exclusive" { return Err("unresolved or stale SUT map") }
     return Ok(adapter)
 }
@@ -326,8 +367,30 @@ pub fn replay_lock(raw: String, m: SystemModel, files: Artifacts, diagnostic: St
         }
         steps.push(SimTraceState { number:i+1, incoming_action:name, expected:move vals, source:sha256_hex(files.mapping) })
     }
+    let map = json_parse_doc(raw)?
+    let cycle = j_get(map,map.root,"cycle")
+    let mut close = ""
+    let mut weak_fair = Vec[String].new()
+    let mut bound = false
+    if kind == "LIVENESS" && op == "L_FreeAgain" && cycle >= 0 && back > 0 &&
+        j_get_str(map,j_get(map,map.root,"properties"),op) == "free_again" {
+        let (_,fairness,_) = model_sections(m)
+        let action = j_get_str(map,cycle,"close_action")
+        let mut resolved = action == "Stuttering" && adapter.stutter
+        let mut property_found = false
+        for rule in m.rules.as_slice() {
+            if rule.kind == "actions" && operator_name(rule) == action { resolved = true }
+            if rule.kind == "liveness" && operator_name(rule) == op { property_found = true }
+            if rule.fair { weak_fair.push(operator_name(rule)) }
+        }
+        if resolved && property_found && j_get_str(map,cycle,"diagnostic_sha256") == sha256_hex(diagnostic) &&
+            j_get_str(map,cycle,"fairness_digest") == fairness {
+            close = action
+            bound = true
+        }
+    }
     let trace = SimTrace { model:m.name, violation_kind:kind, operator:op, states:move steps,
-        back_to_state:back, close_action:"", model_digest:blake3_hex(files.module),
+        back_to_state:back, close_action:close, weak_fair:move weak_fair, fairness_bound:bound, model_digest:blake3_hex(files.module),
         diagnostic_digest:blake3_hex(diagnostic), refinement_map_digest:adapter.mapping }
     let budget = ReplayBudget { max_steps:256,max_events:256,max_decisions:256,timeout_ms:5000 }
     let r = replay_implementation_trace(mut adapter,trace,1,budget)?
@@ -346,8 +409,8 @@ pub fn replay_lock(raw: String, m: SystemModel, files: Artifacts, diagnostic: St
     j.field_i64("transitions_executed",r.transitions_executed)
     if r.first_divergence < 0 { j.field_null("first_divergence") } else { j.field_i64("first_divergence",r.first_divergence) }
     j.field_bool("property_violation_observed",r.status == "reproduced")
-    j.field_bool("cycle_closed",false)
-    j.field_bool("fairness_checked",false)
+    j.field_bool("cycle_closed",r.cycle_closed)
+    j.field_bool("fairness_checked",r.fairness_checked)
     j.field_str("trace_digest",r.trace_digest)
     j.field_str("decision_digest",r.decision_digest)
     j.field_bool("deterministic",r.deterministic)
