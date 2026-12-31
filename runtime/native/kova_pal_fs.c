@@ -45,7 +45,7 @@ void keel_pal_fs_registry_unlock(void) { keel_wait_gate_unlock(&registry_gate); 
 #endif
 
 /* POSIX exchanges names. Windows also needs the exclusive staging handle. */
-int keel_pal_fs_exchange_held(int64_t parent, int64_t held, const char *stage, const char *target) {
+int keel_pal_fs_exchange_held(int64_t parent, int64_t held, char *stage, const char *target) {
     (void)held;
 #if defined(__APPLE__)
     return renameatx_np((int)parent, stage, (int)parent, target, RENAME_SWAP)
@@ -423,41 +423,59 @@ int keel_pal_fs_rename(int64_t file, int64_t source, const char *from, int64_t p
     return error ? win_error(error) : 0;
 }
 
-/* FileRenameInformation with ReplaceIfExists clear. A concurrent save in
- * either vacant slot must survive, including during failure recovery. */
-static int move_unique(int64_t file, int64_t parent, const char *to) {
-    struct { ULONG mode; HANDLE parent; ULONG bytes; wchar_t name[256]; } info = {0};
-    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, to, -1, info.name, 256);
-    if (!n) return KEEL_IO_INVALID_PATH;
-    info.parent = HANDLE_OF(parent);
-    info.bytes = (ULONG)((n - 1) * sizeof(*info.name));
-    DWORD error = set_info(HANDLE_OF(file), &info, sizeof(info), 10);
-    return error ? win_error(error) : 0;
+/* ReplaceFileW needs absolute names. Resolve the pinned parent once and
+ * keep the extended-length prefix, including for UNC directories. */
+static int child_path(wchar_t *path, const wchar_t *parent, DWORD length, const char *name) {
+    memcpy(path, parent, length * sizeof(*path));
+    if (path[length - 1] != L'\\') path[length++] = L'\\';
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, path + length, 256)
+        ? KEEL_IO_OK : KEEL_IO_INVALID_PATH;
 }
 
-/* NT has no two-name exchange. Pin both entries against delete/rename and
- * rotate them through a fresh recovery name in the pinned directory. */
-int keel_pal_fs_exchange_held(int64_t parent, int64_t held, const char *stage, const char *target) {
-    uint64_t nonce;
-    char spare[32];
-    if (!keel_pal_fs_entropy(&nonce, sizeof(nonce))) return KEEL_IO_OTHER;
-    snprintf(spare, sizeof(spare), ".kfix-%016llx", (unsigned long long)nonce);
-    int64_t other = nt_child(parent, target, PAL_FS_DELETE | PAL_FS_LOCK, 1);
-    if (other < 0) return (int)-other;
+int keel_pal_fs_exchange_held(int64_t parent, int64_t held, char *stage, const char *target) {
+    uint64_t nonce[2];
+    char backup[39];
+    if (!keel_pal_fs_entropy(nonce, sizeof(nonce))) return KEEL_IO_OTHER;
+    snprintf(backup, sizeof(backup), ".kfix-%016llx%016llx",
+        (unsigned long long)nonce[0], (unsigned long long)nonce[1]);
     keel_pal_fs_info entry;
-    int status = keel_pal_fs_stat(other, NULL, &entry);
+    int status = keel_pal_fs_stat(parent, backup, &entry);
+    if (status != KEEL_IO_NOT_FOUND) return status ? status : KEEL_IO_WOULD_BLOCK;
+    DWORD size = GetFinalPathNameByHandleW(HANDLE_OF(parent), NULL, 0, 0);
+    if (!size) return keel_pal_fs_errno();
+    size_t stride = (size_t)size + 256;
+    wchar_t *dir = calloc(4 * stride, sizeof(*dir));
+    if (!dir) return KEEL_IO_OTHER;
+    wchar_t *live = dir + stride, *source = live + stride, *saved = source + stride;
+    DWORD length = GetFinalPathNameByHandleW(HANDLE_OF(parent), dir, size, 0);
+    status = !length || length >= size ? KEEL_IO_INVALID_PATH : KEEL_IO_OK;
+    if (!status) status = child_path(live, dir, length, target);
+    if (!status) status = child_path(source, dir, length, stage);
+    if (!status) status = child_path(saved, dir, length, backup);
+    if (!status) status = keel_pal_fs_stat(parent, target, &entry);
     if (!status && entry.kind != 1) status = KEEL_IO_INVALID_PATH;
-    if (!status) status = move_unique(held, parent, spare);
-    if (!status) {
-        status = move_unique(other, parent, stage);
-        if (!status) {
-            status = move_unique(held, parent, target);
-            if (status && move_unique(other, parent, target)) status = KEEL_IO_WOULD_BLOCK;
-        }
-        // Leave the displaced file linked if a racing writer claimed its name.
-        if (status && move_unique(held, parent, stage)) status = KEEL_IO_WOULD_BLOCK;
+    if (!status) status = keel_pal_fs_stat(parent, stage, &entry);
+    if (!status && entry.kind != 1) status = KEEL_IO_INVALID_PATH;
+    if (!status && held >= 0) {
+        keel_pal_fs_info pinned;
+        status = keel_pal_fs_stat(held, NULL, &pinned);
+        if (!status && (entry.device != pinned.device || entry.inode != pinned.inode))
+            status = KEEL_IO_WOULD_BLOCK;
     }
-    CloseHandle(HANDLE_OF(other));
+    if (!status) {
+        /* The replacement is opened without sharing. Once released, never
+         * unlink either name on error: the backup may already be live. */
+        if (held >= 0 && !CloseHandle(HANDLE_OF(held))) status = keel_pal_fs_errno();
+        else if (!ReplaceFileW(live, source, saved, 0, NULL, NULL)) {
+            DWORD error = GetLastError();
+            /* Windows may have moved the original but failed to install
+             * its replacement. Never overwrite a concurrent save. */
+            if (error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2)
+                (void)MoveFileExW(saved, live, 0);
+            status = -win_error(error);
+        } else memcpy(stage, backup, sizeof(backup));
+    }
+    free(dir);
     return status;
 }
 

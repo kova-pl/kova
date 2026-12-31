@@ -108,3 +108,35 @@ class PublicationTests(unittest.TestCase):
 
     def test_displaced_read_error_restores_current_file(self):
         self.check_read_failure("displaced")
+
+
+@unittest.skipUnless(os.name == "nt", "Win32 ReplaceFileW")
+class WindowsPublicationTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "sample.kova"
+        self.path.write_bytes(SOURCE.encode())
+        self.original = self.path.stat().st_ino
+
+    def apply_fix(self):
+        return subprocess.run([KOVA, "fix", "--apply", self.path], cwd=ROOT,
+                              capture_output=True, encoding="utf-8", timeout=240)
+
+    def test_replacement_retains_original(self):
+        result = self.apply_fix()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [backup] = self.path.parent.glob(".kfix-*")
+        self.assertEqual(backup.stat().st_ino, self.original)
+        self.assertEqual(backup.read_bytes(), SOURCE.encode())
+        self.assertIn(b"let mut n = n;", self.path.read_bytes())
+
+    def test_sharing_failure_includes_current_file_in_guarded_rollback(self):
+        # The Windows CRT permits reads and writes but denies delete sharing.
+        with self.path.open("rb"):
+            result = self.apply_fix()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("cannot finish publication", result.stderr)
+        self.assertIn("rollback: concurrent change", result.stderr)
+        self.assertEqual(self.path.stat().st_ino, self.original)
+        self.assertEqual(self.path.read_bytes(), SOURCE.encode())
