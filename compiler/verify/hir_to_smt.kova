@@ -198,6 +198,8 @@ pub struct VerifyVcGoal {
     pub assumption_ids: Option[DomainVec[String]] = None,
     pub required: bool = true,
     pub formula_digest: String = "",
+    pub assumption_digest: String = "",
+    pub coverage_digest: String = "",
     pub fn_name: String,
     pub goal_name: String,
     pub kind: String,
@@ -219,6 +221,7 @@ impl VerifyVcGoal {
 }
 
 pub struct FnVerifyBundle {
+    pub owner_fn_id: u32 = HIR_NONE,
     pub instance_id: String = "",
     pub coverage: Option[VerificationCoverage] = None,
     pub incomplete: Option[DomainVec[IncompleteObligation]] = None,
@@ -738,6 +741,9 @@ pub fn reduce_coverage(bundle: FnVerifyBundle, outcomes: DomainVec[DimensionVerd
 pub fn coverage_eligible(bundle: FnVerifyBundle, coverage: VerificationCoverage) -> bool {
     if bundle.instance_id == "" || bundle.unsupported_reason != "" || bundle.proof_mode == "bounded" ||
        bundle.trusted_premises.len() > 0 || bundle.uses_builtin_assume || bundle.coverage.is_none() { return false }
+    for g in bundle.goals {
+        if g.pco_fact_kind != "" && validated_pco_origin(bundle, g).is_none() { return false }
+    }
     for d in [coverage.functional, coverage.runtime_safety, coverage.termination, coverage.cleanup_order,
               coverage.resource_effects, coverage.concurrency] {
         if d.verdict == DimensionVerdict.NotApplicable && d.expected == 0 && d.reason != "" { continue }
@@ -745,6 +751,85 @@ pub fn coverage_eligible(bundle: FnVerifyBundle, coverage: VerificationCoverage)
            d.incomplete != 0 || d.failed != 0 { return false }
     }
     return true
+}
+
+// Frame the ordered assertion prefix, including the empty prefix.
+fn assumption_digest(ids: DomainVec[String]) -> String {
+    let mut digest = blake3_hex("kova.fv053.assumptions.v1")
+    for id in ids {
+        if id == "" { return "" }
+        digest = blake3_hex(key_field(digest) + key_field(id))
+    }
+    return digest
+}
+
+// Bind a candidate to the pending obligation inventory. This is a snapshot
+// of what needs proving, never a claim that the solver has discharged it.
+fn coverage_binding(bundle: FnVerifyBundle, goal: VerifyVcGoal, o: VcOrigin) -> String {
+    let Some(c) = bundle.coverage else { return "" }
+    let mut data = key_field("kova.fv053.goal-coverage.v1") + key_field(bundle.instance_id) +
+        key_field(bundle.proof_mode) + key_field(goal.goal_name) + key_field(goal.pco_fact_kind) +
+        key_field(o.operation_id) + key_field(o.operation_kind) + key_field(o.path_digest) +
+        key_field(goal.assumption_digest) + key_field(goal.formula_digest)
+    for d in [c.functional, c.runtime_safety, c.termination, c.cleanup_order, c.resource_effects, c.concurrency] {
+        data = data + key_field(fmt_i64(d.expected)) + key_field(fmt_i64(d.generated)) +
+            key_field(fmt_i64(d.discharged)) + key_field(fmt_i64(d.failed)) + key_field(fmt_i64(d.incomplete))
+    }
+    return blake3_hex(data)
+}
+
+// Legacy/default goal fields are deliberately inert. A checked candidate
+// still requires complete solver coverage before admission.
+pub fn validated_pco_origin(bundle: FnVerifyBundle, goal: VerifyVcGoal) -> Option[VcOrigin] {
+    let Some(o) = goal.origin else { return None }
+    let Some(ids) = goal.assumption_ids else { return None }
+    if bundle.unsupported_reason != "" || bundle.uses_builtin_assume || bundle.trusted_premises.len() > 0 ||
+       (bundle.proof_mode != "exact" && bundle.proof_mode != "inductive") || goal.proof_mode != bundle.proof_mode ||
+       o.owner_fn_id == HIR_NONE || o.owner_fn_id != bundle.owner_fn_id || goal.fn_name == "" || goal.fn_name != bundle.fn_name ||
+       o.instance_id == "" || o.instance_id != bundle.instance_id || o.operation_id == "" || o.path_digest == "" ||
+       (o.expr_id == HIR_NONE) == (o.stmt_id == HIR_NONE) || o.site_ordinal != 0 ||
+       o.operation_kind != operation_name(goal.goal_name, o.stmt_id != HIR_NONE) ||
+       o.obligation_class != obligation_dimension(goal.kind) || goal.required != (goal.kind == "safety") ||
+       goal.pco_fact_kind == "" || goal.pco_fact_kind != pco_kind_for(goal.goal_name) ||
+       goal.formula_digest == "" || goal.assumption_digest == "" || goal.assumption_digest != assumption_digest(ids) ||
+       goal.coverage_digest == "" || goal.coverage_digest != coverage_binding(bundle, goal, o) { return None }
+    return Some(o)
+}
+
+fn bind_candidates(bundle: FnVerifyBundle, goals: DomainVec[VerifyVcGoal]) {
+    let seen = DomainMap[String, bool].new()
+    defer seen.drop()
+    for goal in goals {
+        if goal.pco_fact_kind == "" { continue }
+        if let Some(o) = goal.origin {
+            let unique = !seen.contains(o.operation_id)
+            let _ = seen.insert(o.operation_id, unique)
+        }
+    }
+    for i in 0..goals.len() {
+        let mut goal = goals.index_get(i)
+        if goal.pco_fact_kind == "" { continue }
+        if let Some(o) = goal.origin {
+            if seen.get(o.operation_id) ?? false {
+                goal.coverage_digest = coverage_binding(bundle, goal, o)
+            }
+        }
+        if validated_pco_origin(bundle, goal).is_none() {
+            goal.pco_fact_kind = ""
+            goal.coverage_digest = ""
+        }
+        let _ = goals.set(i, goal)
+    }
+}
+
+fn pco_kind_for(name: String) -> String {
+    if name == "option_is_some" { return "proved_is_some" }
+    if name == "overflow_add" || name == "overflow_sub" || name == "overflow_mul" || name == "overflow_neg" {
+        return "proved_no_overflow"
+    }
+    if name == "index_bounds" || name == "index_bounds_store" { return "proved_in_bounds" }
+    if name == "div_by_zero" || name == "rem_by_zero" { return "proved_nonzero_div" }
+    return ""
 }
 
 fn operation_name(name: String, statement: bool) -> String {
@@ -907,14 +992,7 @@ impl VerifyCtx {
         }
         let pco_kind = if origin.operation_id == "" || origin.owner_fn_id != self.root_fn_id ||
                           self.in_ghost_eval || self.in_contract_eval || self.in_old_eval { "" }
-        else if name == "option_is_some" { "proved_is_some" }
-        else if name == "overflow_add" || name == "overflow_sub" || name == "overflow_mul" || name == "overflow_neg" {
-            "proved_no_overflow"
-        } else if name == "index_bounds" || name == "index_bounds_store" {
-            "proved_in_bounds"
-        } else if name == "div_by_zero" || name == "rem_by_zero" {
-            "proved_nonzero_div"
-        } else { "" }
+        else { pco_kind_for(name) }
         self.vcs.push(PendingVc {
             origin: origin, required: required, assumption_ids: ids, path_condition: self.current_path,
             name: name,
@@ -6833,6 +6911,7 @@ fn build_with_index(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32
         let instance = proof_index.functions.index_get(hir_i64(fn_id)).instance
         if instance.complete { root.instance_id = instance.concrete_fn_id }
     }
+    root.owner_fn_id = fn_id
     return with_pending_coverage(root)
 }
 
@@ -6840,6 +6919,8 @@ fn with_pending_coverage(mut root: FnVerifyBundle) -> FnVerifyBundle {
     let pending = DomainVec[DimensionVerdict].new()
     defer pending.drop()
     root.coverage = Some(reduce_coverage(root, pending))
+    bind_candidates(root, root.goals)
+    if let Some(items) = root.optional_goals { bind_candidates(root, items) }
     return root
 }
 
@@ -7272,6 +7353,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         let goal = VerifyVcGoal {
             origin: Some(vc.origin), required: vc.required,
             assumption_ids: Some(vc.assumption_ids), formula_digest: digest,
+            assumption_digest: if vc.pco_fact_kind == "" { "" } else { assumption_digest(vc.assumption_ids) },
             fn_name: fn_name,
             goal_name: vc.name,
             kind: vc.kind,

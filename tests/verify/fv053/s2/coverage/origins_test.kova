@@ -4,7 +4,7 @@ import stage1.kova_hir_model
 import stage1.kova_hir_pool
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.storage.vec.{DomainVec}
-import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT, FnVerifyBundle, coverage_eligible, hir_build_fn_vcs, reduce_coverage}
+import stage1.verify.hir_to_smt.{HIR_CONTRACT_LOOP_INVARIANT, FnVerifyBundle, coverage_eligible, hir_build_fn_vcs, reduce_coverage, validated_pco_origin}
 import stage1.verify.proof_api
 
 // Deliberately give every node the same span. Only HIR ownership and
@@ -78,6 +78,7 @@ fn operations() {
             continue
         }
         assert(g.pco_fact_kind != "" && o.site_ordinal == 0)
+        assert(validated_pco_origin(b, g).is_some())
         count += 1
         if o.operation_kind == "index" {
             assert(o.expr_id != HIR_NONE && o.stmt_id == HIR_NONE)
@@ -107,6 +108,7 @@ fn fallback() {
     let g = candidates.index_get(0)
     let o = g.origin ?? { assert(false); return }
     assert(!g.required && g.pco_fact_kind == "proved_is_some" && g.goal_name == "option_is_some")
+    assert(validated_pco_origin(b, g).is_some())
     assert(o.operation_kind == "option.some" && o.operation_id != "" && o.owner_fn_id == 0)
     let ObligationClass.OptimizationCandidate = o.obligation_class else { assert(false); return }
     let outcomes = DomainVec[DimensionVerdict].new()
@@ -199,4 +201,36 @@ fn suspension() {
     assert(b.unsupported_reason != "" && b.goals.len() == 0)
     assert(c.cleanup_order.incomplete > 0 && c.resource_effects.incomplete > 0)
     assert(c.concurrency.incomplete > 0 && !coverage_eligible(b, c))
+}
+
+@test("default or altered PCO metadata cannot authorize a check removal")
+fn invalid_evidence() {
+    let h = TypedHir.new("sample")
+    defer h.destroy()
+    let b = build(h, read(h, "a"))
+    defer b.destroy()
+    let g = b.goals.index_get(0)
+    let mut o = validated_pco_origin(b, g) ?? { assert(false); return }
+    let mut bad = g
+    bad.origin = None
+    assert(validated_pco_origin(b, bad).is_none())
+    o.operation_id = ""
+    bad.origin = Some(o)
+    assert(validated_pco_origin(b, bad).is_none())
+    o = g.origin ?? { assert(false); return }
+    o.owner_fn_id = HIR_NONE
+    bad.origin = Some(o)
+    assert(validated_pco_origin(b, bad).is_none())
+    bad = g
+    bad.assumption_ids = None
+    assert(validated_pco_origin(b, bad).is_none())
+    bad = g
+    bad.assumption_digest = ""
+    assert(validated_pco_origin(b, bad).is_none())
+    bad = g
+    bad.formula_digest = "changed"
+    assert(validated_pco_origin(b, bad).is_none())
+    bad = g
+    bad.coverage_digest = ""
+    assert(validated_pco_origin(b, bad).is_none())
 }
