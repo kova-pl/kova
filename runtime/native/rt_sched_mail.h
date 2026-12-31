@@ -77,3 +77,17 @@ void kova_fair_handoff(ws_worker_t*, ready_task_t*);
 static inline uint64_t kova_lifo_budget(unsigned streak, uint64_t start, uint64_t now) {
     return streak < 3 && now - start < 20000 ? 20000 - (now - start) : 0;
 }
+
+enum { COMPLETION_DRAIN_MAX = 32, COMPLETION_DRAIN_NS = 15000 };
+size_t kova_mail_depth(ws_worker_t*, unsigned);
+bool kova_completion_route(ready_sched_t*, keel_sl_task_layout_t*);
+size_t kova_completion_drain(ws_worker_t*);
+
+/* S7 installs these on the owner before inserting a far timer. Returning
+ * true transfers both firing and reclamation to the precise timer owner. */
+typedef struct {
+    bool (*promote)(ws_worker_t*, kova_tw_entry_t*);
+    void (*dispatch_due)(ws_worker_t*, uint64_t);
+} kova_timer_hooks_t;
+kova_timer_hooks_t* kova_worker_timer_hooks(ws_worker_t*);
+uint64_t kova_worker_deadline(ws_worker_t*, uint64_t now, uint64_t deadline);

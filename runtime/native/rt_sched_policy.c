@@ -433,7 +433,7 @@ bool kova_sched_edf_pending(ws_worker_t* worker) {
     if (!worker->sched->edf) return false;
     keel_sched_edf_t* q = &worker->sched->edf[worker->index];
     keel_lightlock_lock(&q->gate);
-    bool pending = q->count || q->cleanup.head || q->queue[NORMAL].head ||
+    bool pending = q->count || q->overflow.head || q->cleanup.head || q->queue[NORMAL].head ||
                    q->queue[HIGH].head || q->queue[BACKGROUND].head;
     keel_lightlock_unlock(&q->gate);
     return pending;

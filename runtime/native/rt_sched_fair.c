@@ -62,6 +62,7 @@ typedef struct {
 typedef struct {
     local_t** heap;
     size_t count, capacity;
+    _Atomic size_t published_groups;
     claim_t claim;
     unsigned streak;
 } worker_t;
@@ -314,6 +315,11 @@ static uint64_t waiting_since(ready_task_t* item) {
     return sl ? kova_sched_sidecar(sl)->ready_since_ns : 0;
 }
 
+static bool overdue(ready_task_t* item, uint64_t now, uint64_t threshold) {
+    uint64_t since = waiting_since(item);
+    return now >= since && now - since >= threshold;
+}
+
 static void append(queue_t* q, ready_task_t* item, unsigned lane) {
     link_item(item, NULL);
     if (q->tail[lane]) link_item(q->tail[lane], item);
@@ -399,7 +405,7 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
     }
     bool contested = g->backlog[0] || g->backlog[1] || g->backlog[2] || g->backlog[CLEAN];
     bool due = source[CLEAN] && (g->cleanup >= 0 || atomic_load(&w->sched->stopped) ||
-        now - waiting_since(source[CLEAN]->queue[pinned].head[CLEAN]) >= 250000);
+        overdue(source[CLEAN]->queue[pinned].head[CLEAN], now, 250000));
     kova_resource_group_t* policy = g->policy.shared ? &g->policy : g->owner;
     g->next_refill = UINT64_MAX;
     for (unsigned pass = 0; pass < 4; ++pass) {
@@ -416,7 +422,7 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
             if (contested && g->deadline_credit < (int64_t)quantum) quantum = g->deadline_credit;
         } else {
             if (!mask) continue;
-            promoted = source[BG] && now - waiting_since(source[BG]->queue[pinned].head[BG]) >= 500000;
+            promoted = source[BG] && overdue(source[BG]->queue[pinned].head[BG], now, 500000);
             lane = promoted ? BG : ordinary(g, mask);
             if (lane == NONE) continue;
             if (!promoted && g->deficit[lane] < (int64_t)quantum) quantum = g->deficit[lane];
@@ -500,7 +506,10 @@ bool kova_fair_ingest(ws_worker_t* w, ready_task_t* item, uint64_t now) {
         free(heap);
         keel_lightlock_lock(&p->gate);
     }
-    if (!l->queue[0].count && !l->queue[1].count) worker->heap[worker->count++] = l;
+    if (!l->queue[0].count && !l->queue[1].count) {
+        worker->heap[worker->count++] = l;
+        atomic_store_explicit(&worker->published_groups, worker->count, memory_order_relaxed);
+    }
     for (group_t* a = g; a != p->root; a = a->parent) {
         if (!a->runnable++ && !a->running) {
             uint64_t min = a->parent->minimum_vruntime;
@@ -647,6 +656,7 @@ static ready_task_t* take(ws_worker_t* w, uint64_t now, kova_run_lease_t* out, b
             size_t i = 0;
             while (src->heap[i] != l) ++i;
             src->heap[i] = src->heap[--src->count];
+            atomic_store_explicit(&src->published_groups, src->count, memory_order_relaxed);
         }
         kova_queue_transition(hot, KOVA_QUEUE_GROUP, KOVA_QUEUE_DISPATCH_LEASED);
         if (hot) hot->last_worker = (uint16_t)w->index;
@@ -754,11 +764,7 @@ void kova_fair_dispatch(ws_worker_t* w, keel_sched_obs_worker_t* running, ready_
 
 size_t kova_fair_load(ws_worker_t* w) {
     fair_pool_t* p = pool(w);
-    if (!p) return 0;
-    keel_lightlock_lock(&p->gate);
-    size_t n = p->worker[w->index].count;
-    keel_lightlock_unlock(&p->gate);
-    return n;
+    return p ? atomic_load_explicit(&p->worker[w->index].published_groups, memory_order_relaxed) : 0;
 }
 
 uint64_t kova_fair_next_refill(ws_worker_t* w, uint64_t now) {
