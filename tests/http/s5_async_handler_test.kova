@@ -1,11 +1,26 @@
 package s5_async_handler_test
 
 import std.http
-import std.sync.{Channel}
+import std.sync.{Channel, TryRecv}
 import std.task.{AdmissionMgr, AdmissionPolicy, TaskMgr, monotonic_now_ns}
 import std.time.{Deadline}
 
+extern "C" fn keel_rt_host_sleep_ms(ms: i64) -> void
+
 const TEST_TIMEOUT_NS: i64 = 12000000000
+
+fn recv_before(ch: Channel[i64], deadline_ns: i64) -> Option[i64] {
+    while true {
+        match ch.try_recv_status() {
+            TryRecv.Value(v) => { return Some(v) },
+            TryRecv.Closed => { return None },
+            TryRecv.Empty => {},
+        }
+        if monotonic_now_ns() >= deadline_ns { return None }
+        unsafe { keel_rt_host_sleep_ms(1) }
+    }
+    return None
+}
 
 struct BlockingAsyncHandler {
     entered: Channel[i64],
@@ -76,6 +91,8 @@ fn test_async_handler_concurrent_suspension() {
     let server = HttpServer.bind_loopback() catch { assert(false); return }
     let port = server.port()
     let timeouts = default_timeouts()
+    let deadline_ns = monotonic_now_ns() + TEST_TIMEOUT_NS
+    let deadline = Deadline.at_ns(deadline_ns)
 
     assert(runner.spawn(move || {
         let res = server.serve_async_with_admission(
@@ -112,24 +129,53 @@ fn test_async_handler_concurrent_suspension() {
         }
     }).is_ok())
 
-    let got_entered = entered.recv() catch { assert(false); return }
+    // Bounded wait: fail cleanly instead of hanging if client fails before reaching handler.
+    let Some(got_entered) = recv_before(entered, deadline_ns) else {
+        gate.close()
+        shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+        let _ = clients.join(deadline)
+        let _ = runner.join(deadline)
+        assert_msg(false, "timed out waiting for /slow handler entry (possible client connect failure)")
+        return
+    }
     assert_eq(got_entered, 1)
     assert(shutdown.active() >= 1)
 
     // Connection 2 must progress and complete while connection 1 is suspended.
-    let fast_conn = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    let fast_conn = HttpClientConn.connect_loopback(port) catch {
+        gate.close()
+        shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+        let _ = clients.join(deadline)
+        let _ = runner.join(deadline)
+        assert(false)
+        return
+    }
     fast_conn.set_timeouts(timeouts)
-    let fast_resp = fast_conn.get("/fast") catch { fast_conn.close(); assert(false); return }
+    let fast_resp = fast_conn.get("/fast") catch {
+        fast_conn.close()
+        gate.close()
+        shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+        let _ = clients.join(deadline)
+        let _ = runner.join(deadline)
+        assert(false)
+        return
+    }
     assert_eq(fast_resp.status, 200)
     assert_eq(fast_resp.body_text() catch { fast_conn.close(); assert(false); return }, "fast-ok")
     fast_conn.close()
 
-    // Resume connection 1 and verify its response.
+    // Resume connection 1 and verify its response with a bounded wait.
     assert(gate.send(42).is_ok())
-    let slow_outcome = slow_done.recv() catch { assert(false); return }
+    let Some(slow_outcome) = recv_before(slow_done, deadline_ns) else {
+        gate.close()
+        shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+        let _ = clients.join(deadline)
+        let _ = runner.join(deadline)
+        assert_msg(false, "timed out waiting for /slow client completion")
+        return
+    }
     assert_eq(slow_outcome, 1)
 
-    let deadline = Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT_NS)
     shutdown.signal(deadline)
     assert(clients.join(deadline))
     assert(runner.join(deadline))
@@ -165,6 +211,8 @@ fn test_async_handler_shutdown_during_suspension() {
     let server = HttpServer.bind_loopback() catch { assert(false); return }
     let port = server.port()
     let timeouts = default_timeouts()
+    let deadline_ns = monotonic_now_ns() + TEST_TIMEOUT_NS
+    let join_deadline = Deadline.at_ns(deadline_ns)
 
     assert(runner.spawn(move || {
         let res = server.serve_async_with_admission(
@@ -181,7 +229,7 @@ fn test_async_handler_shutdown_during_suspension() {
 
     assert(clients.spawn(move || {
         let conn = HttpClientConn.connect_loopback(port) catch {
-            client_done.send(1) catch {}
+            client_done.send(-1) catch {}
             return
         }
         defer conn.close()
@@ -193,28 +241,88 @@ fn test_async_handler_shutdown_during_suspension() {
         client_done.send(3) catch {}
     }).is_ok())
 
-    let got_entered = entered.recv() catch { assert(false); return }
+    let Some(got_entered) = recv_before(entered, deadline_ns) else {
+        gate.close()
+        shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
+        let _ = clients.join(join_deadline)
+        let _ = runner.join(join_deadline)
+        assert_msg(false, "timed out waiting for /park handler entry (possible client connect failure)")
+        return
+    }
     assert_eq(got_entered, 1)
     assert(shutdown.active() >= 1)
     assert_eq(mgr.snapshot().inflight, 1)
 
     // Signal immediate shutdown while handler is suspended, then close gate so
     // the cooperating handler unwinds cleanly.
-    let now_deadline = Deadline.at_ns(monotonic_now_ns())
-    shutdown.signal(now_deadline)
+    shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
     gate.close()
 
-    let join_deadline = Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT_NS)
-    let _ = client_done.recv() catch { assert(false); return }
+    let Some(client_code) = recv_before(client_done, deadline_ns) else {
+        let _ = clients.join(join_deadline)
+        let _ = runner.join(join_deadline)
+        assert_msg(false, "timed out waiting for parked client exit")
+        return
+    }
+    assert(client_code == 2 || client_code == 3)
     assert(clients.join(join_deadline))
     assert(runner.join(join_deadline))
 
-    let srv_code = server_status.recv() catch { assert(false); return }
+    let Some(srv_code) = recv_before(server_status, deadline_ns) else {
+        assert_msg(false, "timed out waiting for server status")
+        return
+    }
     // Either immediate deadline fired before handler exited (Timeout=1) or it
     // drained immediately after gate closed (Ok=0).
     assert(srv_code == 0 || srv_code == 1)
     assert_eq(mgr.snapshot().inflight, 0)
     assert_eq(shutdown.active(), 0)
+}
+
+@test("S5: serve_async_with_shutdown consumes and closes the listener on return")
+fn test_async_handler_closes_listener_on_return() {
+    let entered = Channel[i64].new(1)
+    defer entered.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 4)
+    defer workers.destroy()
+    let shutdown = ServerShutdown.create() catch { assert(false); return }
+    defer shutdown.close()
+    let server = HttpServer.bind_loopback() catch { assert(false); return }
+    let port = server.port()
+    let timeouts = default_timeouts()
+
+    assert(runner.spawn(move || {
+        let res = server.serve_async_with_shutdown(
+            shutdown, workers, timeouts,
+            BlockingAsyncHandler { entered: entered, gate: gate },
+        )
+        assert(res.is_ok())
+    }).is_ok())
+
+    let conn = HttpClientConn.connect_loopback(port) catch { assert(false); return }
+    conn.set_timeouts(timeouts)
+    let resp = conn.get("/fast") catch { conn.close(); assert(false); return }
+    assert_eq(resp.status, 200)
+    conn.close()
+
+    let deadline = Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT_NS)
+    shutdown.signal(deadline)
+    assert(runner.join(deadline))
+    assert_eq(shutdown.active(), 0)
+
+    // Listener socket must already be closed immediately after serve_async_with_shutdown returns.
+    match HttpClientConn.connect_loopback(port) {
+        Ok(unexpected) => {
+            unexpected.close()
+            assert_msg(false, "listener remained open after serve_async_with_shutdown returned")
+        },
+        Err(_) => {},
+    }
 }
 
 @test("S5: synchronous HttpPeerHandler routes through shared lifecycle unchanged")
