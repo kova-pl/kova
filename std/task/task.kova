@@ -6,6 +6,8 @@ package std.task
 import local
 import std.time.{Duration, Deadline}
 
+import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomic_fetch_sub_u64,
+                  atomic_fetch_or_u64, atomic_fetch_and_u64, atomic_cmpxchg_u64_raw}
 import std.internal.opaque.{OpaqueHandle}
 import std.mem.buffer.{buffer_copy}
 import std.mem.{__alloc_state, __free_state}
@@ -107,11 +109,11 @@ impl[Payload] SpawnPermit[Payload] {
         unsafe { ptr_store[TaskBody](slot, 0, TaskBody { body: move body, limiter: 0 }) }
         if is_cancelled() {
             unsafe { kova_sl_permit_resolve(handle, false) }
-            release_permit(handle, true)
+            release_permit_canceled(handle)
             return
         }
         let limiter = unsafe { ptr_load[ReservedJob](handle, 0) }.limiter
-        if limiter != 0 { limit_record_admission(limiter) }
+        if limiter != 0 { limit_commit_reserved(limiter) }
         unsafe { kova_sl_permit_resolve(handle, true) }
     }
 }
@@ -140,8 +142,22 @@ fn run_reserved(address: i64) {
 fn release_permit(address: i64, initialized: bool) {
     defer __free_state(address)
     let header = unsafe { ptr_load[ReservedJob](address, 0) }
-    defer { if header.limiter != 0 { limit_release_slot(header.limiter) } }
+    defer {
+        if header.limiter != 0 {
+            if initialized { limit_release_held(header.limiter) }
+            else { limit_release_reserved(header.limiter) }
+        }
+    }
     if initialized && !header.claimed {
+        let unused = unsafe { ptr_load[TaskBody](address + builtin.size_of[ReservedJob](), 0) }
+    }
+}
+
+fn release_permit_canceled(address: i64) {
+    defer __free_state(address)
+    let header = unsafe { ptr_load[ReservedJob](address, 0) }
+    defer { if header.limiter != 0 { limit_release_reserved(header.limiter) } }
+    if !header.claimed {
         let unused = unsafe { ptr_load[TaskBody](address + builtin.size_of[ReservedJob](), 0) }
     }
 }
@@ -220,7 +236,7 @@ fn run_task(address: i64) -> void {
     // Keep the lease through destruction even if cancellation arrived in
     // the ready queue. Register both outer cleanups before taking the owner.
     let limiter = unsafe { ptr_load[TaskDescriptor](address, 0) }.limiter
-    defer { if limiter != 0 { limit_release_slot(limiter) } }
+    defer { if limiter != 0 { limit_release_held(limiter) } }
     // The descriptor prefix is the two-word callable (initializer, environment).
     let job = unsafe { ptr_load[TaskBody](address, 0) }
     if is_cancelled() { return }
@@ -610,88 +626,221 @@ impl TaskManager for TaskMgr {
     }
 }
 
+// Single-cache-line atomic permit & lifecycle state for LimitMgr.
+// Every mutable field is accessed exclusively via rt.atomic at its offset:
+//   offset 0:  permits (bits 0..62: available, bit 63: LIMIT_WAITERS_BIT)
+//   offset 8:  users_state (bits 0..61: users, bit 62: RETIRING, bit 63: FREE_ON_ZERO)
+//   offset 16: held (atomic u64)
+//   offset 24: reserved (atomic u64; unpublished permits / waiter deliveries)
+//   offset 32: admitted (atomic u64)
+//   offset 40: rejected (atomic u64)
+//   offset 48: max_concurrent (immutable i64 after init)
+//   offset 56: queued_waiters (atomic u64, modified under resource lock)
+//
+// Invariant: available + held + reserved == max_concurrent.
+@repr(.c, align: 8)
 struct LimitState {
-    admitted: i64,
-    rejected: i64,
-    inflight: i64,
+    permits: u64,
+    users_state: u64,
+    held: u64,
+    reserved: u64,
+    admitted: u64,
+    rejected: u64,
     max_concurrent: i64,
-    users: i64,
-    retiring: bool,
-    free_on_zero: bool,
+    queued_waiters: u64,
 }
 
-fn limit_state(address: i64) -> LimitState {
-    return unsafe { ptr_load[LimitState](address, 0) }
+const LIMIT_PERMITS_OFF: i64 = 0
+const LIMIT_USERS_OFF: i64 = 8
+const LIMIT_HELD_OFF: i64 = 16
+const LIMIT_RESERVED_OFF: i64 = 24
+const LIMIT_ADMITTED_OFF: i64 = 32
+const LIMIT_REJECTED_OFF: i64 = 40
+const LIMIT_MAX_OFF: i64 = 48
+const LIMIT_WAITERS_OFF: i64 = 56
+
+const LIMIT_PERMIT_MASK: u64 = 9223372036854775807
+const LIMIT_WAITERS_BIT: u64 = 9223372036854775808
+const LIMIT_USERS_MASK: u64 = 4611686018427387903
+const LIMIT_RETIRING_BIT: u64 = 4611686018427387904
+const LIMIT_FREE_BIT: u64 = 9223372036854775808
+
+fn limit_init(address: i64, max_concurrent: i64) -> void {
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF), builtin.lossy_to[u64](max_concurrent), .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_USERS_OFF), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_HELD_OFF), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_RESERVED_OFF), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_ADMITTED_OFF), 0, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_REJECTED_OFF), 0, .Relaxed)
+    unsafe { ptr_store[i64](address + LIMIT_MAX_OFF, 0, max_concurrent) }
+    atomic_store_u64(builtin.lossy_to[usize](address + LIMIT_WAITERS_OFF), 0, .Relaxed)
 }
 
-fn limit_store(address: i64, state: LimitState) -> void {
-    unsafe { ptr_store[LimitState](address, 0, state) }
+fn limit_max(address: i64) -> i64 {
+    return unsafe { ptr_load[i64](address + LIMIT_MAX_OFF, 0) }
 }
 
-// Every limiter operation holds a state lease. Spawn leases remain held until
-// the runtime invokes the completion callback, including failed reservations.
-fn limit_enter(address: i64) -> bool {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    if state.retiring {
-        unsafe { keel_sync_resource_unlock(gate) }
-        return false
+// Every limiter operation holds a state lease. Spawn leases acquire 2 at once
+// (caller + completion callback) in a single CAS so a fast child cannot free
+// state before record_admission() finishes.
+fn limit_enter_n(address: i64, count: u64) -> bool {
+    let addr = builtin.lossy_to[usize](address + LIMIT_USERS_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(addr, .Acquire)
+    while true {
+        if (cur & LIMIT_RETIRING_BIT) != 0 {
+            return false
+        }
+        if atomic_cmpxchg_u64_raw(addr, cur, cur + count, out) {
+            return true
+        }
+        cur = observed
     }
-    state.users += 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    return true
+    return false
 }
 
-fn limit_exit(address: i64) -> void {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.users -= 1
-    let should_free = state.free_on_zero && state.users == 0
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    if should_free {
+fn limit_enter(address: i64) -> bool {
+    return limit_enter_n(address, 1)
+}
+
+fn limit_exit_n(address: i64, count: u64) -> void {
+    let old = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + LIMIT_USERS_OFF), count)
+    if (old & LIMIT_FREE_BIT) != 0 && (old & LIMIT_USERS_MASK) == count {
         __free_state(address)
     }
 }
 
-// A successful reservation keeps one lease for the submitting operation and
-// one lease for the runtime callback. The callback lease prevents a fast task
-// from freeing state before record_admission() finishes.
-fn limit_retain(address: i64) -> void {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.users += 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
+fn limit_exit(address: i64) -> void {
+    limit_exit_n(address, 1)
 }
 
 fn limit_retire(address: i64) -> bool {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    if state.retiring {
-        unsafe { keel_sync_resource_unlock(gate) }
-        return false
+    let addr = builtin.lossy_to[usize](address + LIMIT_USERS_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(addr, .Acquire)
+    while true {
+        if (cur & LIMIT_RETIRING_BIT) != 0 {
+            return false
+        }
+        if atomic_cmpxchg_u64_raw(addr, cur, cur | LIMIT_RETIRING_BIT, out) {
+            return true
+        }
+        cur = observed
     }
-    state.retiring = true
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    return true
+    return false
 }
 
 fn limit_unretire(address: i64) -> void {
+    let _ = atomic_fetch_and_u64(builtin.lossy_to[usize](address + LIMIT_USERS_OFF), ~LIMIT_RETIRING_BIT)
+}
+
+fn limit_users(address: i64) -> u64 {
+    return atomic_load_u64(builtin.lossy_to[usize](address + LIMIT_USERS_OFF), .Acquire) & LIMIT_USERS_MASK
+}
+
+// Slow path invoked only when LIMIT_WAITERS_BIT is set so new arrivals do not
+// starve queued waiters. Serialized on the resource-local gate.
+fn limit_try_acquire_slow(address: i64) -> bool {
     let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.retiring = false
-    limit_store(address, state)
+    let permits_addr = builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut acquired = false
+    let mut cur = atomic_load_u64(permits_addr, .Acquire)
+    while true {
+        let avail = cur & LIMIT_PERMIT_MASK
+        let waiters = atomic_load_u64(builtin.lossy_to[usize](address + LIMIT_WAITERS_OFF), .Acquire)
+        if avail == 0 || waiters != 0 {
+            break
+        }
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, avail - 1, out) {
+            acquired = true
+            break
+        }
+        cur = observed
+    }
+    unsafe { keel_sync_resource_unlock(gate) }
+    return acquired
+}
+
+fn limit_release_slow(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    let permits_addr = builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF)
+    let max_c = builtin.lossy_to[u64](limit_max(address))
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(permits_addr, .Acquire)
+    while true {
+        let avail = cur & LIMIT_PERMIT_MASK
+        assert_msg(avail < max_c, "LimitMgr permit overflow")
+        let waiters = atomic_load_u64(builtin.lossy_to[usize](address + LIMIT_WAITERS_OFF), .Acquire)
+        let next_flags = if waiters != 0 { LIMIT_WAITERS_BIT } else { 0 }
+        let next = (avail + 1) | next_flags
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, next, out) {
+            break
+        }
+        cur = observed
+    }
     unsafe { keel_sync_resource_unlock(gate) }
 }
 
-fn limit_users(address: i64) -> i64 {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let users = limit_state(address).users
-    unsafe { keel_sync_resource_unlock(gate) }
-    return users
+// Atomic permit acquisition fast path (zero OS mutex when uncontended and no
+// waiters are queued). Acquires `leases` state leases on success.
+fn limit_acquire_permit(address: i64, leases: u64, as_reserved: bool) -> bool {
+    if !limit_enter_n(address, leases) { return false }
+    let permits_addr = builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(permits_addr, .Acquire)
+    while true {
+        if (cur & LIMIT_WAITERS_BIT) != 0 {
+            if limit_try_acquire_slow(address) {
+                break
+            }
+            let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_REJECTED_OFF), 1)
+            limit_exit_n(address, leases)
+            return false
+        }
+        let avail = cur & LIMIT_PERMIT_MASK
+        if avail == 0 {
+            let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_REJECTED_OFF), 1)
+            limit_exit_n(address, leases)
+            return false
+        }
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, avail - 1, out) {
+            break
+        }
+        cur = observed
+    }
+    let counter_off = if as_reserved { LIMIT_RESERVED_OFF } else { LIMIT_HELD_OFF }
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + counter_off), 1)
+    return true
+}
+
+fn limit_release_permit(address: i64, from_reserved: bool) -> void {
+    let counter_off = if from_reserved { LIMIT_RESERVED_OFF } else { LIMIT_HELD_OFF }
+    let _ = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + counter_off), 1)
+    let permits_addr = builtin.lossy_to[usize](address + LIMIT_PERMITS_OFF)
+    let max_c = builtin.lossy_to[u64](limit_max(address))
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(permits_addr, .Acquire)
+    while true {
+        if (cur & LIMIT_WAITERS_BIT) != 0 {
+            limit_release_slow(address)
+            limit_exit(address)
+            return
+        }
+        let avail = cur & LIMIT_PERMIT_MASK
+        assert_msg(avail < max_c, "LimitMgr permit overflow")
+        if atomic_cmpxchg_u64_raw(permits_addr, cur, avail + 1, out) {
+            limit_exit(address)
+            return
+        }
+        cur = observed
+    }
 }
 
 // Concurrency-capped TaskManager. Each admitted task owns one slot until its
@@ -721,49 +870,34 @@ impl LimitMgr {
         if limit <= 0 { limit = 1 }
         let address = __alloc_state(builtin.size_of[LimitState]())
         assert_eq(if address != 0 { 1 } else { 0 }, 1)
-        limit_store(address, LimitState {
-            admitted: 0,
-            rejected: 0,
-            inflight: 0,
-            max_concurrent: limit,
-            users: 0,
-            retiring: false,
-            free_on_zero: false
-        })
+        limit_init(address, limit)
         return LimitMgr { inner: inner, scope: scope, state: OpaqueHandle[LimitState].from_raw(address) }
     }
 
     @doc(hidden)
     pub fn create(inner: TaskMgr, max_concurrent: i64) -> LimitMgr { return LimitMgr.new(inner, max_concurrent) }
 
-    fn lock(self) -> usize {
-        return unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state.raw())) }
-    }
-
     pub fn admitted_count(self) -> i64 {
-        if !limit_enter(self.state.raw()) { return 0 }
-        let gate = self.lock()
-        let admitted = limit_state(self.state.raw()).admitted
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(self.state.raw())
+        let raw = self.state.raw()
+        if !limit_enter(raw) { return 0 }
+        let admitted = builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](raw + LIMIT_ADMITTED_OFF), .Acquire))
+        limit_exit(raw)
         return admitted
     }
 
     pub fn rejected_count(self) -> i64 {
-        if !limit_enter(self.state.raw()) { return 0 }
-        let gate = self.lock()
-        let rejected = limit_state(self.state.raw()).rejected
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(self.state.raw())
+        let raw = self.state.raw()
+        if !limit_enter(raw) { return 0 }
+        let rejected = builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](raw + LIMIT_REJECTED_OFF), .Acquire))
+        limit_exit(raw)
         return rejected
     }
 
     pub fn max_concurrent(self) -> i64 {
-        if !limit_enter(self.state.raw()) { return 0 }
-        let gate = self.lock()
-        let max_concurrent = limit_state(self.state.raw()).max_concurrent
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(self.state.raw())
+        let raw = self.state.raw()
+        if !limit_enter(raw) { return 0 }
+        let max_concurrent = limit_max(raw)
+        limit_exit(raw)
         return max_concurrent
     }
 
@@ -782,14 +916,8 @@ impl LimitMgr {
             unsafe { keel_vthread_scope_destroy(scope) }
         }
         let raw = state.raw()
-        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](raw)) }
-        let mut s = limit_state(raw)
-        s.retiring = true
-        s.free_on_zero = true
-        let should_free = s.users == 0
-        limit_store(raw, s)
-        unsafe { keel_sync_resource_unlock(gate) }
-        if should_free {
+        let old = atomic_fetch_or_u64(builtin.lossy_to[usize](raw + LIMIT_USERS_OFF), LIMIT_RETIRING_BIT | LIMIT_FREE_BIT)
+        if (old & LIMIT_USERS_MASK) == 0 {
             __free_state(raw)
         }
         return inner
@@ -831,9 +959,9 @@ impl LimitMgr {
     /// The local lease follows the same linear owner as the scheduler slot.
     pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
         let state = self.state.raw()
-        if !limit_reserve_slot(state) { return Err(SpawnErr.Overloaded) }
+        if !limit_reserve_reserved(state) { return Err(SpawnErr.Overloaded) }
         let permit = reserve_permit[Payload](self.owner(), self.scope != 0, state) catch error {
-            limit_release_slot(state)
+            limit_release_reserved(state)
             return Err(error)
         }
         return Ok(move permit)
@@ -841,62 +969,54 @@ impl LimitMgr {
 
     pub fn spawn(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
         let state = self.state.raw()
-        if !limit_reserve_slot(state) { return Err(SpawnErr.Overloaded) }
-        limit_retain(state)
+        if !limit_reserve_held(state, 2) { return Err(SpawnErr.Overloaded) }
         defer limit_exit(state)
         let result = spawn_owned(self.owner(), self.scope != 0, state, move body)
         if result.is_ok() { limit_record_admission(state) }
-        else { limit_release_slot(state) }
+        else { limit_release_held(state) }
         return result
     }
 
     @internal
     pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
         let state = self.state.raw()
-        if !limit_reserve_slot(state) { return Err(SpawnErr.Overloaded) }
         // The task can complete before publish returns. Hold an independent
         // reference for accounting even if the worker already released its slot.
-        limit_retain(state)
+        if !limit_reserve_held(state, 2) { return Err(SpawnErr.Overloaded) }
         defer limit_exit(state)
         let result = spawn_task(self.owner(), self.scope != 0, state, init, env, size, alignment)
         if result.is_ok() { limit_record_admission(state) }
-        else { limit_release_slot(state) }
+        else { limit_release_held(state) }
         return result
     }
 }
 
-fn limit_reserve_slot(address: i64) -> bool {
-    if !limit_enter(address) { return false }
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    if state.inflight >= state.max_concurrent {
-        state.rejected += 1
-        limit_store(address, state)
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(address)
-        return false
-    }
-    state.inflight += 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    return true
+fn limit_reserve_held(address: i64, leases: u64) -> bool {
+    return limit_acquire_permit(address, leases, false)
+}
+
+fn limit_reserve_reserved(address: i64) -> bool {
+    return limit_acquire_permit(address, 1, true)
+}
+
+fn limit_commit_reserved(address: i64) -> void {
+    // Runs before kova_sl_permit_resolve commits the child, so reserved -> held
+    // strictly precedes the worker's release_held().
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_HELD_OFF), 1)
+    let _ = atomic_fetch_sub_u64(builtin.lossy_to[usize](address + LIMIT_RESERVED_OFF), 1)
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_ADMITTED_OFF), 1)
 }
 
 fn limit_record_admission(address: i64) -> void {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.admitted += 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](address + LIMIT_ADMITTED_OFF), 1)
 }
 
-fn limit_release_slot(address: i64) -> void {
-    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
-    let mut state = limit_state(address)
-    state.inflight -= 1
-    limit_store(address, state)
-    unsafe { keel_sync_resource_unlock(gate) }
-    limit_exit(address)
+fn limit_release_held(address: i64) -> void {
+    limit_release_permit(address, false)
+}
+
+fn limit_release_reserved(address: i64) -> void {
+    limit_release_permit(address, true)
 }
 
 impl TaskManager for LimitMgr {
@@ -935,12 +1055,12 @@ impl TaskManager for LimitMgr {
     }
 
     pub fn active_count(self) -> i64 {
-        if !limit_enter(self.state.raw()) { return 0 }
-        let gate = self.lock()
-        let active = limit_state(self.state.raw()).inflight
-        unsafe { keel_sync_resource_unlock(gate) }
-        limit_exit(self.state.raw())
-        return active
+        let raw = self.state.raw()
+        if !limit_enter(raw) { return 0 }
+        let max_c = limit_max(raw)
+        let avail = builtin.lossy_to[i64](atomic_load_u64(builtin.lossy_to[usize](raw + LIMIT_PERMITS_OFF), .Acquire) & LIMIT_PERMIT_MASK)
+        limit_exit(raw)
+        return max_c - avail
     }
 }
 
