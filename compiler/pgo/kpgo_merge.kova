@@ -1,0 +1,278 @@
+//! Canonical n-way merge. Retain the complete target distribution until
+//! every input in the group has contributed, then truncate exactly once.
+package stage1.pgo.kpgo_merge
+
+import stage1.pgo.kpgo_codec_v2.{
+    Profile, Run, Function, Site, Slow, ABSENT, MAX_COUNTER, checked_sum, le, put, edge_count,
+    run_less, function_less, site_less, slow_less, kpgo_decode_v2, kpgo_encode_v2,
+}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_before}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import std.internal.rt.{byte_slice_raw}
+
+pub struct WeightedProfile {
+    pub wire: String,
+    pub weight: i64,
+}
+
+struct Contribution {
+    row: Site,
+    weight: u64,
+}
+
+struct Measurement {
+    row: Slow,
+    weight: u64,
+}
+
+struct Count {
+    name: String,
+    count: u64,
+}
+
+fn heavier(a: Count, b: Count) -> bool {
+    if a.count != b.count { return a.count > b.count }
+    return pgo_before(a.name, b.name)
+}
+
+fn contribution_less(a: Contribution, b: Contribution) -> bool { return site_less(a.row, b.row) }
+fn measurement_less(a: Measurement, b: Measurement) -> bool { return slow_less(a.row, b.row) }
+
+// All terms are nonnegative. Checking before multiplication is equivalent
+// to computing a wide sum and checking its final range.
+fn add(base: u64, count: u64, w: u64) -> Result[u64, String] {
+    if count > (MAX_COUNTER - base) / w { return Err("kpgo: weighted overflow") }
+    return Ok(base + count * w)
+}
+
+fn icp(rows: DomainVec[Contribution], start: i64, end: i64, out: Frame) -> Result[bool, String] {
+    let sums = DomainMap[String, u64].new()
+    defer sums.drop()
+    let mut total: u64 = 0
+    for i in start..end {
+        let r = rows.index_get(i)
+        let s = r.row.payload
+        total = add(total, le(s, 0, 8), r.weight)?
+        for j in 0..builtin.bitcast[i64](le(s, 16, 1)) {
+            let pos = 24 + 40 * j
+            let key = byte_slice_raw(s, pos, pos + 32)
+            let old = sums.get(key) ?? { 0 }
+            let _ = sums.insert(key, add(old, le(s, pos + 32, 8), r.weight)?)
+        }
+    }
+    let keys = sums.keys()
+    defer keys.drop()
+    let ranks = DomainVec[Count].new()
+    defer ranks.drop()
+    for j in 0..keys.len() {
+        let key = keys.index_get(j)
+        ranks.push(Count { name: key, count: sums.index_get(key) })
+    }
+    ranks.sort_by(heavier)
+    let n = if ranks.len() > 4 { 4 } else { ranks.len() }
+    let mut other = total
+    for j in 0..n { other -= ranks.index_get(j).count }
+    out.number(total, 8)
+    out.number(other, 8)
+    put(out, n, 8)
+    for j in 0..n {
+        let target = ranks.index_get(j)
+        out.raw(target.name)
+        out.number(target.count, 8)
+    }
+    return Ok(ranks.len() > 4)
+}
+
+fn merge_group(rows: DomainVec[Contribution], start: i64, end: i64, mut p: Profile) -> Result[void, String] {
+    let mut result = rows.index_get(start).row
+    result.observations = 0
+    result.lost = 0
+    let n = edge_count(result)
+    for i in start..end {
+        let r = rows.index_get(i)
+        if r.row.shape != result.shape || edge_count(r.row) != n { return Err("kpgo: incompatible site") }
+        result.quality = result.quality | r.row.quality
+        result.observations = add(result.observations, r.row.observations, r.weight)?
+        result.lost = add(result.lost, r.row.lost, r.weight)?
+    }
+    let out = Frame.start("")
+    defer out.drop()
+    if result.kind == 4 {
+        let truncated = icp(rows, start, end, out)?
+        if truncated { p.flags = p.flags | 64 }
+    } else {
+        if result.kind == 3 { put(out, n, 4) }
+        for k in 0..n {
+            if result.kind == 6 && k == 3 { put(out, 65, 2) }
+            let pos = out.bytes.len()
+            let mut sum: u64 = 0
+            for i in start..end {
+                let r = rows.index_get(i)
+                let value = le(r.row.payload, pos, 8)
+                if result.kind == 6 && k == 2 {
+                    if value > sum { sum = value }
+                } else { sum = add(sum, value, r.weight)? }
+            }
+            out.number(sum, 8)
+        }
+    }
+    result.payload = out.snapshot()
+    p.sites.push(result)
+    return Ok(void)
+}
+
+fn merge_slow(rows: DomainVec[Measurement], p: Profile) -> Result[void, String] {
+    rows.sort_by(measurement_less)
+    let mut start: i64 = 0
+    while start < rows.len() {
+        let mut result = rows.index_get(start).row
+        let mut end = start + 1
+        while end < rows.len() && !slow_less(result, rows.index_get(end).row) {
+            result.known = result.known & rows.index_get(end).row.known
+            end += 1
+        }
+        let out = Frame.start("")
+        defer out.drop()
+        for k in 0..12 {
+            let mut sum: u64 = 0
+            if ((result.known >> k) & 1) != 0 {
+                for i in start..end {
+                    let r = rows.index_get(i)
+                    let value = le(r.row.values, 8 * k, 8)
+                    if k == 10 {
+                        if sum < value { sum = value }
+                    } else { sum = add(sum, value, r.weight)? }
+                }
+            }
+            out.number(sum, 8)
+        }
+        result.values = out.snapshot()
+        p.slow.push(result)
+        start = end
+    }
+    return Ok(void)
+}
+
+fn gather(src: Profile, w: i64, mut dst: Profile, funcs: DomainVec[Function],
+          sites: DomainVec[Contribution], slow: DomainVec[Measurement]) -> Result[void, String] {
+    let weight = builtin.bitcast[u64](w)
+    dst.flags = dst.flags | src.flags
+    dst.dropped = add(dst.dropped, src.dropped, weight)?
+    if dst.runs.len() + src.runs.len() > 65536 { return Err("kpgo: run limit") }
+    for i in 0..src.runs.len() {
+        let mut r = src.runs.index_get(i)
+        r.weight *= w
+        if r.weight > ABSENT { return Err("kpgo: run weight") }
+        dst.runs.push(r)
+    }
+    let base = funcs.len()
+    for i in 0..src.functions.len() {
+        let mut r = src.functions.index_get(i)
+        r.first = base + i
+        funcs.push(r)
+    }
+    for i in 0..src.sites.len() {
+        let mut r = src.sites.index_get(i)
+        if r.kind == 4 && src.runs.len() > 1 { dst.flags = dst.flags | 64 }
+        r.function += base
+        sites.push(Contribution { row: r, weight: weight })
+    }
+    for i in 0..src.slow.len() {
+        let mut r = src.slow.index_get(i)
+        if r.scope != 0 { r.function += base }
+        slow.push(Measurement { row: r, weight: weight })
+    }
+    return Ok(void)
+}
+
+fn canonicalize(mut p: Profile, funcs: DomainVec[Function], sites: DomainVec[Contribution],
+                slow: DomainVec[Measurement]) -> Result[void, String] {
+    p.runs.sort_by(run_less)
+    if p.runs.len() > 1 { p.flags = p.flags | 8 }
+    let builds = DomainVec[String].new()
+    defer builds.drop()
+    for i in 0..p.runs.len() {
+        let run = p.runs.index_get(i)
+        if i > 0 && run.digest == p.runs.index_get(i - 1).digest { return Err("kpgo: duplicate run") }
+        builds.push(run.build)
+    }
+    builds.sort_by(pgo_before)
+    let frame = Frame.start("kova.kpgo.builds.v2")
+    defer frame.drop()
+    for i in 0..builds.len() {
+        if i == 0 || builds.index_get(i) != builds.index_get(i - 1) { frame.raw(builds.index_get(i)) }
+    }
+    p.builds = frame.digest()
+    let remap = DomainVec[i64].new()
+    defer remap.drop()
+    let packages = DomainVec[i64].new()
+    defer packages.drop()
+    for i in 0..funcs.len() { remap.push(0) }
+    funcs.sort_by(function_less)
+    let mut owner: i64 = 0
+    for i in 0..funcs.len() {
+        let r = funcs.index_get(i)
+        if i == 0 || funcs.index_get(i - 1).pkg != r.pkg { owner = p.functions.len() }
+        if i == 0 || function_less(funcs.index_get(i - 1), r) {
+            p.functions.push(r)
+            packages.push(owner)
+        } else if funcs.index_get(i - 1).symbol != r.symbol || funcs.index_get(i - 1).sym_hash != r.sym_hash {
+            return Err("kpgo: conflicting linkage")
+        }
+        let _ = remap.set(r.first, p.functions.len() - 1)
+    }
+    for i in 0..sites.len() {
+        let mut r = sites.index_get(i)
+        r.row.function = remap.index_get(r.row.function)
+        let _ = sites.set(i, r)
+    }
+    for i in 0..slow.len() {
+        let mut r = slow.index_get(i)
+        if r.row.scope == 0 { continue }
+        r.row.function = remap.index_get(r.row.function)
+        if r.row.scope == 1 { r.row.function = packages.index_get(r.row.function) }
+        let _ = slow.set(i, r)
+    }
+    sites.sort_by(contribution_less)
+    let mut pos: i64 = 0
+    for i in 0..p.functions.len() {
+        let mut row = p.functions.index_get(i)
+        row.first = p.sites.len()
+        while pos < sites.len() && sites.index_get(pos).row.function == i {
+            let start = pos
+            pos += 1
+            while pos < sites.len() && !contribution_less(sites.index_get(start), sites.index_get(pos)) { pos += 1 }
+            merge_group(sites, start, pos, mut p)?
+        }
+        row.count = p.sites.len() - row.first
+        let _ = p.functions.set(i, row)
+    }
+    return merge_slow(slow, p)
+}
+
+pub fn kpgo_merge(inputs: DomainVec[WeightedProfile]) -> Result[String, String] {
+    if inputs.is_empty() { return Err("kpgo: no inputs") }
+    let first = kpgo_decode_v2(inputs.index_get(0).wire, None)?
+    defer first.destroy()
+    let mut p = Profile.create(first.target, "")
+    defer p.destroy()
+    let funcs = DomainVec[Function].new()
+    defer funcs.drop()
+    let sites = DomainVec[Contribution].new()
+    defer sites.drop()
+    let slow = DomainVec[Measurement].new()
+    defer slow.drop()
+    for i in 0..inputs.len() {
+        let input = inputs.index_get(i)
+        if input.weight < 1 || input.weight > 1000000 { return Err("kpgo: weight outside 1..1000000") }
+        if i == 0 { gather(first, input.weight, mut p, funcs, sites, slow)? }
+        else {
+            let src = kpgo_decode_v2(input.wire, Some(first.target))?
+            defer src.destroy()
+            gather(src, input.weight, mut p, funcs, sites, slow)?
+        }
+    }
+    canonicalize(mut p, funcs, sites, slow)?
+    return kpgo_encode_v2(p)
+}

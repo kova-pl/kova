@@ -1,0 +1,91 @@
+import stage1.pgo.kpgo_codec_v2.{
+    Profile, Run, Function, Site, Slow, Target, ABSENT, MAX_COUNTER, le, kpgo_encode_v2, kpgo_decode_v2,
+}
+import stage1.pgo.kpgo_merge.{WeightedProfile, kpgo_merge}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
+import stage1.storage.vec.{DomainVec}
+import std.encoding.{hex_encode}
+
+fn sample(name: String, value: u64) -> Result[String, String] {
+    let d = pgo_digest(name)
+    let t = Target { triple: "aarch64", abi: "v1", compatibility: pgo_digest("abi"), pointer_bytes: 8 }
+    let p = Profile.create(t, d)
+    defer p.destroy()
+    p.runs.push(Run { digest: d, build: d, workload: d, weight: 1, source: 1, quality: 0, duration: 100 })
+    p.functions.push(Function { pkg: "app", symbol: "entry", signature: pgo_digest("sig"), cfg: pgo_digest("cfg"),
+        sym_hash: pgo_digest("entry"), first: 0, count: 6 })
+    for k in 1..7 {
+        let f = Frame.start("")
+        defer f.drop()
+        if k == 3 { f.word(2) }
+        f.number(value, 8)
+        if k == 2 || k == 3 { f.number(0, 8) }
+        if k == 4 {
+            f.number(0, 8)
+            f.number(1, 8)
+            f.raw(d)
+            f.number(value, 8)
+        }
+        if k == 5 { f.number(0, 8); f.number(value, 8) }
+        if k == 6 {
+            f.number(value, 8)
+            f.number(1, 8)
+            f.number(65, 2)
+            for j in 0..65 { f.number(if j == 1 { value } else { 0 }, 8) }
+        }
+        p.sites.push(Site { function: 0, ordinal: k - 1, kind: k, source: 1, quality: 0,
+            shape: "0123456789abcdef", observations: value, lost: 0, payload: f.snapshot() })
+    }
+    let slow = Frame.start("")
+    defer slow.drop()
+    for j in 0..12 { slow.number(if j == 0 && name != "b" { value } else { 0 }, 8) }
+    p.slow.push(Slow { scope: 0, source: 1, known: if name == "b" { 0 } else { 1 },
+        function: ABSENT, ordinal: ABSENT, values: slow.snapshot() })
+    return kpgo_encode_v2(p)
+}
+
+fn pair(a: String, w: i64, b: String, x: i64) -> Result[String, String] {
+    let inputs = DomainVec[WeightedProfile].new()
+    defer inputs.drop()
+    inputs.push(WeightedProfile { wire: a, weight: w })
+    inputs.push(WeightedProfile { wire: b, weight: x })
+    return kpgo_merge(inputs)
+}
+
+fn rejects(a: String, w: i64, b: String) {
+    let _ = pair(a, w, b, 1) catch { return }
+    assert(false)
+}
+
+fn verify() -> Result[void, String] {
+    let a = sample("a", 2)?
+    let b = sample("b", 3)?
+    let c = sample("c", 4)?
+    let ab = pair(a, 3, b, 1)?
+    let ba = pair(b, 1, a, 3)?
+    assert(ab == ba)
+    let left = pair(ab, 1, c, 1)?
+    let right = pair(a, 3, pair(b, 1, c, 1)?, 1)?
+    assert(left == right)
+    let p = kpgo_decode_v2(ab, None)?
+    defer p.destroy()
+    assert(p.slow.index_get(0).known == 0)
+    assert(le(p.sites.index_get(0).payload, 0, 8) == 9)
+    assert(le(p.sites.index_get(5).payload, 16, 8) == 1)
+    rejects(a, 1, a)
+    rejects(a, 0, b)
+    rejects(sample("huge", MAX_COUNTER)?, 2, b)
+    let five = pair(left, 1, pair(sample("d", 5)?, 1, sample("e", 6)?, 1)?, 1)?
+    let q = kpgo_decode_v2(five, None)?
+    defer q.destroy()
+    let s = q.sites.index_get(3).payload
+    assert(le(s, 0, 8) == 24 && le(s, 8, 8) == 3 && le(s, 16, 8) == 4)
+    assert((q.flags & 64) != 0)
+    println(hex_encode(five))
+    return Ok(void)
+}
+
+pub fn main() -> i32 {
+    verify() catch err { println(err); return 1 }
+    return 0
+}
