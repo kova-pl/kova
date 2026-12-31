@@ -29,6 +29,12 @@ def main():
     stub = output / "libkova_rt_obs_stub.a"
     env = dict(os.environ, KOVA=str(kova), PYTHONDONTWRITEBYTECODE="1")
 
+    # A staged compiler can retain the bootstrap installation's runtime
+    # paths. Link the same archives as the observation stub when available.
+    runtime = output / "libkova_rt.a"
+    if runtime.is_file():
+        env.update(KOVA_RT_LIB=str(runtime), KEEL_RT_LIB=str(runtime))
+
     def run(*cmd):
         subprocess.run(cmd, env=env, timeout=300, check=True)
 
