@@ -546,7 +546,9 @@ fn safe_f64_div(a: f64, b: f64) -> f64 {
 
 @obs_probe
 fn ok_probe(x: i64, a: f64, b: f64) -> (i64, f64) {
-    return (x.wrapping_add(1), safe_f64_div(a, b))
+    let z0 = 0 * 1
+    let z1 = 1 * 0
+    return (x.wrapping_add(1).wrapping_add(z0).wrapping_add(z1), safe_f64_div(a, b))
 }
 
 fn main() -> i64 { return 0 }
@@ -594,6 +596,19 @@ fn main() -> i64 { return 0 }
         self.assertNotEqual(res_hm.returncode, 0, msg=res_hm.stdout + res_hm.stderr)
         self.assertIn("E0300", res_hm.stdout + res_hm.stderr)
         self.assertIn("mutate_arg", res_hm.stdout + res_hm.stderr)
+
+        # >12 levels deep nested aggregate hiding `*mut i64` must still fail closed.
+        layers = ["struct L0 { ptr: *mut i64 }"]
+        for d in range(1, 16):
+            layers.append(f"struct L{d} {{ inner: L{d - 1} }}")
+        src_deep = (
+            "package probe_deep_mut\n"
+            + "\n".join(layers)
+            + "\n@obs_probe\nfn bad_deep(x: L15) -> i64 { return 0 }\nfn main() -> i64 { return 0 }\n"
+        )
+        res_deep = self.check_source("probe_deep_mut.kova", src_deep)
+        self.assertNotEqual(res_deep.returncode, 0, msg=res_deep.stdout + res_deep.stderr)
+        self.assertIn("E0300", res_deep.stdout + res_deep.stderr)
 
     def test_replay_rejects_conflicting_digest_aliases_and_preserves_utf8(self):
         base = make_causal_capsule()
@@ -867,6 +882,30 @@ fn main() -> i64 { return 0 }
         res_contra = self.run_kova("obs", "replay", str(contra_path), "--json")
         self.assertNotEqual(res_contra.returncode, 0, msg=res_contra.stdout + res_contra.stderr)
         self.assertIn("contradicts", res_contra.stdout + res_contra.stderr)
+
+        # Duplicate/conflicting observed error keys in events_payload -> FAIL CLOSED.
+        dup_path = self.root / "dup_obs_v1.kova-capsule"
+        dup_path.write_text(
+            json.dumps(
+                make_v1_replay_capsule(
+                    fields=[
+                        {
+                            "name": "events_payload",
+                            "value": '{"request_id":"req-9","error":"oom","error":"timeout","causal_edge":"queue_full"}',
+                            "provenance": "captured",
+                            "source_ref": "component:ev-0",
+                            "redaction_applied": False,
+                            "required_for_replay": True,
+                            "note": "duplicate observed error key",
+                        }
+                    ]
+                )
+            ),
+            encoding="utf-8",
+        )
+        res_dup = self.run_kova("obs", "replay", str(dup_path), "--json")
+        self.assertNotEqual(res_dup.returncode, 0, msg=res_dup.stdout + res_dup.stderr)
+        self.assertIn("duplicate or conflicting", res_dup.stdout + res_dup.stderr)
 
         # Valid diagnostic_material_only capsule can be inspected, but MUST refuse --emit-regression.
         diag_path = self.root / "diag_only_v1.kova-capsule"
