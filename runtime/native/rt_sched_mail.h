@@ -56,3 +56,20 @@ keel_sl_task_layout_t* kova_sched_mail_pop_for_test(ws_worker_t* worker,
 unsigned kova_ingress_select(ws_worker_t*, unsigned mask, bool native, bool age,
                              bool due, uint64_t now);
 void kova_ingress_served(ws_worker_t*, unsigned source, uint64_t now);
+
+/* Mail storage and the arbiter have the same lifetime as the worker pool.
+ * A physical spare never owns the logical worker's arbiter. */
+typedef struct fair_pool fair_pool_t;
+_Atomic(fair_pool_t*)* kova_fair_cell(ws_worker_t*);
+void kova_fair_destroy(fair_pool_t*);
+ready_task_t* kova_fair_pick(ws_worker_t*, uint64_t now, bool* stolen);
+void kova_fair_dispatch(ws_worker_t*, keel_sched_obs_worker_t*, ready_task_t*);
+void kova_fair_finish(ws_worker_t*, kova_run_lease_t*, uint64_t wall, uint64_t cpu);
+size_t kova_fair_load(ws_worker_t*);
+
+/* Set only after S3 binds the live platform slot. Short legacy layouts
+ * never access the platform extension. */
+enum { KOVA_SCHED_SIDECAR = 0x80 };
+kova_task_sched_sidecar_t* kova_sched_sidecar(keel_sl_task_layout_t*);
+void kova_queue_transition(kova_task_sched_sidecar_t*, unsigned from, unsigned to);
+void kova_fair_handoff(ws_worker_t*, ready_task_t*);

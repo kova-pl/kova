@@ -10,6 +10,7 @@ enum { FREE, CLAIMED, CONTENDED };
 struct keel_sched_mail {
     _Alignas(64) kova_mail_queue_t queue;
     atomic_uint claim;
+    _Atomic(fair_pool_t*) fair;
 };
 
 bool kova_sched_mail_init(ws_worker_t* worker) {
@@ -19,6 +20,7 @@ bool kova_sched_mail_init(ws_worker_t* worker) {
         keel_sched_mail_t* mail = &worker->mail[i];
         kova_mail_queue_init(&mail->queue);
         atomic_init(&mail->claim, FREE);
+        atomic_init(&mail->fair, NULL);
         atomic_init(&worker->has_mail[i], false);
         if (!atomic_is_lock_free(&mail->queue.head) || !atomic_is_lock_free(&mail->claim)) {
             kova_sched_mail_destroy(worker);
@@ -28,7 +30,12 @@ bool kova_sched_mail_init(ws_worker_t* worker) {
     return true;
 }
 
+_Atomic(fair_pool_t*)* kova_fair_cell(ws_worker_t* worker) {
+    return &worker->sched->workers[0].mail->fair;
+}
+
 void kova_sched_mail_destroy(ws_worker_t* worker) {
+    if (worker->mail) kova_fair_destroy(atomic_load(&worker->mail->fair));
     keel_task_aligned_free(worker->mail);
     worker->mail = NULL;
 }

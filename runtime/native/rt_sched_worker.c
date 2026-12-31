@@ -684,6 +684,8 @@ uint64_t keel_local_sched_wakeup_gen(const keel_local_sched_t* manager) {
 
 void kova_sched_queue_task(ready_sched_t* sched, ready_task_t* task) {
     ws_worker_t* worker = current_worker;
+    if (task->group && !sched->sysmon && !sched->local_obs &&
+        kova_fair_ingest(&sched->workers[task->obs_owner->worker_id], task, keel_monotonic_now_ns())) return;
     if (worker && worker->sched == sched &&
         kova_sched_deque_push(&worker->deque, (uintptr_t)task)) return;
     kova_sched_ready_push(&sched->injection, task, false);
@@ -721,6 +723,11 @@ void kova_ws_submit(keel_ws_sched_t* pool, keel_sl_task_layout_t* task, bool wak
             if (target < sched->num_workers) index = target;
         }
         w = &sched->workers[index];
+    }
+    if ((!owner || owner == &sched->workers[w->index]) && kova_sched_sidecar(task) &&
+        kova_fair_ingest(w, sl_item(task), keel_monotonic_now_ns())) {
+        kova_sched_idle_publish(sched, w, owner != NULL);
+        return;
     }
     if (!owner && sched->edf && kova_sched_edf_enqueue(w, task)) {
         kova_sched_idle_publish(sched, w, false);
@@ -774,6 +781,10 @@ void kova_ws_submit_batch(keel_ws_sched_t* pool, keel_sl_task_layout_t** tasks, 
     for (size_t i = 0; i < count; ++i) {
         keel_sl_task_layout_t* task = tasks[i];
         ws_worker_t* owner = (ws_worker_t*)(uintptr_t)task->run.pin;
+        if (kova_sched_sidecar(task)) {
+            kova_ws_submit(pool, task, true);
+            continue;
+        }
         if (owner) {
             kova_sched_mail_push(owner, KEEL_MAIL_PINNED, task);
             kova_sched_idle_publish(sched, owner, true);
@@ -1083,6 +1094,10 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen, bool native,
     if (ingress) return ingress;
     ready_task_t* cleanup = native ? kova_sched_ready_pop(&sched->cleanup, true) : NULL;
     if (cleanup) return cleanup;
+    if (native) {
+        ready_task_t* managed = kova_fair_pick(worker, keel_monotonic_now_ns(), stolen);
+        if (managed) return managed;
+    }
     if (sched->edf) {
         keel_sl_task_layout_t* task = kova_sched_edf_try_take(worker);
         if (task) return sl_item(task);
@@ -1283,6 +1298,7 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
         deadline = merge_deadlines(deadline, tw_deadline);
         ready_task_t* task = worker_take(worker, &stolen, true, true);
         if (!task) {
+            deadline = merge_deadlines(deadline, kova_fair_next_refill(worker, keel_monotonic_now_ns()));
             atomic_fetch_add_explicit(&worker->idle_wait_count, 1, memory_order_relaxed);
             atomic_store_explicit(&worker->sleeping, true, memory_order_relaxed);
             kova_sched_idle_wait(worker, epoch, kova_sched_obs_wait_deadline(&worker->obs, deadline));
@@ -1334,7 +1350,7 @@ void kova_sched_worker_main(void* arg) {
             if (sched->sysmon) kova_sched_sysmon_progress(worker, true);
             worker->lifo_enabled = !native && (worker->lifo_streak < KOVA_MAX_LIFO_POLLS_PER_TICK);
             worker->dispatching = !native;
-            kova_sched_dispatch_task(sched, &worker->obs, task);
+            kova_fair_dispatch(worker, &worker->obs, task);
             worker->dispatching = false;
             if (sched->sysmon) kova_sched_sysmon_progress(worker, false);
             if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
@@ -1481,6 +1497,7 @@ bool kova_sched_help_one(void) {
         return peer && sched->local_step(peer) > 0;
     }
     if ((worker || caller->park_committed) && !((uintptr_t)task & SL_TAG) && !task->owner_only) {
+        if (worker) kova_fair_handoff(worker, task);
         if (!start_native_peer(sched, task)) return false;
         if (worker) worker_count_dispatch(worker, stolen);
         return true;
@@ -1493,7 +1510,8 @@ bool kova_sched_help_one(void) {
         worker->dispatching = false;
     }
     ++depth;
-    kova_sched_dispatch_task(sched, kova_sched_obs_running, task);
+    if (worker) kova_fair_dispatch(worker, kova_sched_obs_running, task);
+    else kova_sched_dispatch_task(sched, kova_sched_obs_running, task);
     --depth;
     if (worker) {
         worker_flush_lifo_slot(worker);
