@@ -232,7 +232,12 @@ static keel_coro_frame_hdr_t *receive(keel_task_ctx_t *ctx, void *p, void *out) 
         assert(wait);
     } else {
         wait = keel_sl_mpmc_chan_recv_wait_init(ctx, r->ch, &r->value, &r->cancel, 0, &r->status);
-        assert(keel_task_ctx_cold_ro(ctx) == NULL);
+        // Interruptible waits subscribe to task cancellation as well as
+        // r->cancel. The task cancel box lives in cold storage, while the
+        // single wait must still use the reusable task-local frame.
+        keel_task_cold_t *cold = keel_task_ctx_cold_ro(ctx);
+        assert(cold && cold->task_cancel_box);
+        assert(keel_task_stackless_cancel() != &r->cancel);
         assert(ctx->single_wait && wait == &ctx->single_wait->hdr);
     }
     assert(!atomic_exchange(&r->armed, true));
