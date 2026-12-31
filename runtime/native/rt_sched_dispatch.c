@@ -55,7 +55,8 @@ void keel_sched_abort_spawn(void* reservation) {
 
 void kova_sched_dispatch_task(ready_sched_t* sched, keel_sched_obs_worker_t* running, ready_task_t* task) {
     if ((uintptr_t)task & SL_TAG) {
-        sched->poll((void*)((uintptr_t)task & ~SL_TAG));
+        void (*poll)(void*) = atomic_load_explicit(&sched->poll, memory_order_acquire);
+        poll((void*)((uintptr_t)task & ~SL_TAG));
         return;
     }
     obs_dequeue(task->delivery);

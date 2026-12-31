@@ -227,6 +227,7 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     atomic_init(&sched->park.sleepers, 0);
     atomic_init(&sched->in_flight_wakes, 0);
     atomic_init(&sched->next_timer_ns, UINT64_MAX);
+    atomic_init(&sched->poll, NULL);
     atomic_init(&sched->sl_attached, false);
     atomic_init(&sched->sl_timer_epoch, 0u);
     atomic_init(&sched->sl_timer_synced_epoch, 0u);
@@ -399,7 +400,7 @@ void kova_ws_attach(keel_ws_sched_t* pool, void* sl, void (*poll)(void*),
      * poll. Queue publication never acquires the admission gate. */
     keel_os_mutex_lock(&sched->admission.gate);
     sched->stackless = sl;
-    sched->poll = poll;
+    atomic_store_explicit(&sched->poll, poll, memory_order_release);
     sched->tick = tick;
     atomic_store_explicit(&sched->sl_attached, sl != NULL, memory_order_release);
     atomic_store_explicit(&sched->sl_timer_next_ns, 0u, memory_order_release);

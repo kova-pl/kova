@@ -278,7 +278,7 @@ struct ready_sched {
     /* Destroy waits for active tasks and the tail of each wake callback. */
     _Atomic size_t in_flight_wakes;
     void* stackless;
-    void (*poll)(void*);
+    _Atomic(void (*)(void*)) poll; // dispatch reads outside admission.gate
     uint64_t (*tick)(void*, uint64_t);
     _Atomic size_t inject_cursor;
     _Atomic uint64_t next_timer_ns;
