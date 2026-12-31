@@ -431,6 +431,76 @@ static void test_m5_bug11a_unconditional_shield_reacquire(void) {
     printf("  [OK] m5_bug11a_unconditional_shield_reacquire\n");
 }
 
+/* ============================================================
+ * Checkpoint 6: M5-BUG-11b synchronized channel ABI try ops
+ * ============================================================ */
+typedef struct {
+    keel_chan_i64_t* ch;
+    _Atomic int64_t* sum;
+    _Atomic int* remaining;
+    int64_t start;
+    int64_t count;
+} chan_i64_arg_t;
+
+static void* chan_i64_producer(void* raw) {
+    chan_i64_arg_t* a = (chan_i64_arg_t*)raw;
+    for (int64_t i = 0; i < a->count; ++i) {
+        while (!keel_chan_i64_try_send(a->ch, a->start + i)) {
+            keel_wait_spin_yield();
+        }
+    }
+    return NULL;
+}
+
+static void* chan_i64_consumer(void* raw) {
+    chan_i64_arg_t* a = (chan_i64_arg_t*)raw;
+    int64_t local_sum = 0;
+    for (;;) {
+        int64_t v = 0;
+        if (keel_chan_i64_try_recv(a->ch, &v)) {
+            local_sum += v;
+            atomic_fetch_sub_explicit(a->remaining, 1, memory_order_acq_rel);
+        } else if (atomic_load_explicit(a->remaining, memory_order_acquire) <= 0) {
+            break;
+        } else {
+            keel_wait_spin_yield();
+        }
+    }
+    atomic_fetch_add_explicit(a->sum, local_sum, memory_order_relaxed);
+    return NULL;
+}
+
+static void test_m5_bug11b_chan_i64_sync(void) {
+    keel_chan_i64_t ch;
+    keel_chan_i64_init(&ch, 8);
+    CHECK(keel_chan_i64_try_send(&ch, 10));
+    CHECK(keel_chan_i64_try_send(&ch, 20));
+    int64_t v = 0;
+    CHECK(keel_chan_i64_try_recv(&ch, &v) && v == 10);
+    CHECK(keel_chan_i64_try_recv(&ch, &v) && v == 20);
+    CHECK(!keel_chan_i64_try_recv(&ch, &v));
+
+    /* Concurrent 2P/2C stress (TSan verified). */
+    enum { PER_PROD = 500, TOTAL = PER_PROD * 2 };
+    _Atomic int64_t sum = 0;
+    _Atomic int remaining = TOTAL;
+    chan_i64_arg_t p0 = {.ch = &ch, .start = 1, .count = PER_PROD};
+    chan_i64_arg_t p1 = {.ch = &ch, .start = 1 + PER_PROD, .count = PER_PROD};
+    chan_i64_arg_t c0 = {.ch = &ch, .sum = &sum, .remaining = &remaining};
+    chan_i64_arg_t c1 = {.ch = &ch, .sum = &sum, .remaining = &remaining};
+    pthread_t th[4];
+    CHECK(pthread_create(&th[0], NULL, chan_i64_producer, &p0) == 0);
+    CHECK(pthread_create(&th[1], NULL, chan_i64_producer, &p1) == 0);
+    CHECK(pthread_create(&th[2], NULL, chan_i64_consumer, &c0) == 0);
+    CHECK(pthread_create(&th[3], NULL, chan_i64_consumer, &c1) == 0);
+    for (int i = 0; i < 4; ++i) pthread_join(th[i], NULL);
+    int64_t expected = (int64_t)TOTAL * (TOTAL + 1) / 2;
+    CHECK(atomic_load_explicit(&sum, memory_order_acquire) == expected);
+    keel_chan_i64_free(&ch);
+
+    printf("  [OK] m5_bug11b_chan_i64_sync\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -438,6 +508,7 @@ int main(void) {
     test_m5_bug8_fifo_queued_locks();
     test_m5_bug10_offload_preserve_completed();
     test_m5_bug11a_unconditional_shield_reacquire();
+    test_m5_bug11b_chan_i64_sync();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }

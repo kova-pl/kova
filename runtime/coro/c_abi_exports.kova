@@ -265,51 +265,45 @@ fn manager_stats(manager: *mut TaskManager, out: *mut TaskStats) {
     unsafe { *out = stats }
 }
 
+extern "C" fn keel_mpmc_chan_create(capacity: usize) -> usize
+extern "C" fn keel_mpmc_chan_destroy(ch: usize)
+extern "C" fn keel_mpmc_chan_try_send(ch: usize, value: i64) -> bool
+extern "C" fn keel_mpmc_chan_try_recv(ch: usize, out: *mut i64) -> bool
+
 @export("keel_chan_i64_init")
 fn channel_init(ch: *mut Channel, capacity: usize) {
+    if builtin.addr(ch) == 0 { return }
     let capacity: usize = if capacity == 0 { 1 } else { capacity }
+    let core = unsafe { keel_mpmc_chan_create(capacity) }
     unsafe {
-        let buffer = calloc(capacity, builtin.lossy_to[usize](builtin.size_of[i64]()))
-        *ch = Channel { buffer: buffer, capacity: capacity, head: 0, tail: 0, count: 0 }
+        *ch = Channel { buffer: core, capacity: capacity, head: 0, tail: 0, count: 0 }
     }
 }
 
 @export("keel_chan_i64_free")
 fn channel_free(ch: *mut Channel) {
+    if builtin.addr(ch) == 0 { return }
     unsafe {
-        free((*ch).buffer)
+        let core = (*ch).buffer
+        if core != 0 { keel_mpmc_chan_destroy(core) }
         *ch = Channel { buffer: 0, capacity: 0, head: 0, tail: 0, count: 0 }
     }
 }
 
 @export("keel_chan_i64_try_send")
 fn channel_send(ch: *mut Channel, value: i64) -> bool {
-    let addr = builtin.addr(ch)
-    if addr == 0 { return false }
-    let buf = read_word[usize](addr, CH_BUFFER)
-    let count = read_word[usize](addr, CH_COUNT)
-    let cap = read_word[usize](addr, CH_CAPACITY)
-    if buf == 0 || count >= cap { return false }
-    let slot = read_word[usize](addr, CH_TAIL)
-    write_word[i64](buf, slot * WORD, value)
-    write_word[usize](addr, CH_TAIL, (slot + 1) % cap)
-    write_word[usize](addr, CH_COUNT, count + 1)
-    return true
+    if builtin.addr(ch) == 0 { return false }
+    let core = unsafe { (*ch).buffer }
+    if core == 0 { return false }
+    return unsafe { keel_mpmc_chan_try_send(core, value) }
 }
 
 @export("keel_chan_i64_try_recv")
 fn channel_recv(ch: *mut Channel, out: *mut i64) -> bool {
-    let addr = builtin.addr(ch)
-    if addr == 0 { return false }
-    let count = read_word[usize](addr, CH_COUNT)
-    if count == 0 { return false }
-    let slot = read_word[usize](addr, CH_HEAD)
-    if builtin.addr(out) != 0 {
-        unsafe { *out = read_word[i64](read_word[usize](addr, CH_BUFFER), slot * WORD) }
-    }
-    write_word[usize](addr, CH_HEAD, (slot + 1) % read_word[usize](addr, CH_CAPACITY))
-    write_word[usize](addr, CH_COUNT, count - 1)
-    return true
+    if builtin.addr(ch) == 0 { return false }
+    let core = unsafe { (*ch).buffer }
+    if core == 0 { return false }
+    return unsafe { keel_mpmc_chan_try_recv(core, out) }
 }
 
 @export("keel_atomic_i64_load")
