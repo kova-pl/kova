@@ -31,10 +31,18 @@ terms of the MIT license. A copy of the license can be found in the file
 
 #if defined(__linux__)
   #include <features.h>
+  #if defined(__GLIBC__) || defined(__ANDROID__)
   #include <linux/prctl.h>  // PR_SET_VMA
+  #endif
   //#if defined(MI_NO_THP)
-  #include <sys/prctl.h>    // THP disable
+  #include <sys/prctl.h>    // THP disable (musl defines prctl_mm_map here)
   //#endif
+  #ifndef PR_SET_VMA
+  #define PR_SET_VMA 0x53564d41
+  #endif
+  #ifndef PR_SET_VMA_ANON_NAME
+  #define PR_SET_VMA_ANON_NAME 0
+  #endif
   #if defined(__GLIBC__)
   #include <linux/mman.h>   // linux mmap flags
   #else
