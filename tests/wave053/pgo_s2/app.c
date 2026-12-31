@@ -2,16 +2,42 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "kpgo_internal.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+#define chdir _chdir
+typedef HANDLE worker_thread;
+#define WORKER_RESULT DWORD WINAPI
+static void spawn(worker_thread *thread, LPTHREAD_START_ROUTINE fn) {
+    *thread = CreateThread(NULL, 0, fn, NULL, 0, NULL);
+    assert(*thread);
+}
+
+static void join(worker_thread thread) {
+    assert(WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+    assert(CloseHandle(thread));
+}
+#else
 #include <signal.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <time.h>
 #include <pthread.h>
 #include <unistd.h>
-#include <assert.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+typedef pthread_t worker_thread;
+#define WORKER_RESULT void *
+static void spawn(worker_thread *thread, void *(*fn)(void *)) {
+    assert(!pthread_create(thread, NULL, fn, NULL));
+}
+
+static void join(worker_thread thread) {
+    assert(!pthread_join(thread, NULL));
+}
 
 static void request(int signo) {
     (void)signo;
@@ -42,20 +68,22 @@ int renameat(int source, const char *from, int parent, const char *to) {
     abort();
 }
 
-static void *extra_worker(void *arg) {
+#endif
+
+static WORKER_RESULT extra_worker(void *arg) {
     (void)arg;
-    if (!kpgo_worker_enter()) return NULL;
+    if (!kpgo_worker_enter()) return 0;
     kpgo_increment(kpgo_tls, 0);
     kpgo_indirect(kpgo_tls, 0, 0x1122334455667788ULL);
     kpgo_worker_leave();
-    return NULL;
+    return 0;
 }
 
 extern void keel_exit(int64_t code);
 static atomic_int phase;
-static pthread_t live;
+static worker_thread live;
 
-static void *live_worker(void *unused) {
+static WORKER_RESULT live_worker(void *unused) {
     (void)unused;
     assert(kpgo_worker_enter());
     kpgo_tls_state cached = kpgo_tls;
@@ -65,12 +93,12 @@ static void *live_worker(void *unused) {
     kpgo_increment(cached, 0);
     assert(cached.base[0] == 1 && !kpgo_worker_enter());
     kpgo_worker_leave();
-    return NULL;
+    return 0;
 }
 
 static void after_flush(void) {
     atomic_store(&phase, 2);
-    assert(!pthread_join(live, NULL));
+    join(live);
 }
 
 int32_t train_fixture(void) {
@@ -121,7 +149,7 @@ int32_t train_fixture(void) {
         return 0;
     }
     if (active) {
-        assert(!pthread_create(&live, NULL, live_worker, NULL));
+        spawn(&live, live_worker);
         while (!atomic_load(&phase)) {}
         if (!strcmp(mode, "live_exit")) {
             assert(!atexit(after_flush));
@@ -134,9 +162,9 @@ int32_t train_fixture(void) {
     if (!strcmp(mode, "broken_loop")) kpgo_increment(t, 8);
     if (!strcmp(mode, "early")) _Exit(33);
     if (!strcmp(mode, "threaded") || !strcmp(mode, "capacity")) {
-        pthread_t threads[4];
-        for (int i = 0; i < 4; ++i) assert(!pthread_create(&threads[i], NULL, extra_worker, NULL));
-        for (int i = 0; i < 4; ++i) assert(!pthread_join(threads[i], NULL));
+        worker_thread threads[4];
+        for (int i = 0; i < 4; ++i) spawn(&threads[i], extra_worker);
+        for (int i = 0; i < 4; ++i) join(threads[i]);
         return 0;
     }
     if (!strcmp(mode, "overflow")) {
@@ -149,19 +177,30 @@ int32_t train_fixture(void) {
         return 0;
     }
     if (!strcmp(mode, "normal") || !strcmp(mode, "large")) return 0;
+#ifndef _WIN32
     struct sigaction sa = {0};
     sa.sa_handler = request;
     sigemptyset(&sa.sa_mask);
     assert(sigaction(SIGUSR1, &sa, NULL) == 0);
+#endif
     kpgo_header *h = kpgo_current->header;
     uint64_t start = h->sequence;
     for (unsigned i = 0; h->sequence < start + 2; ++i) {
         assert(i < 5000);
+#ifdef _WIN32
+        if (!strcmp(mode, "notify")) kpgo_request_checkpoint();
+        Sleep(1);
+#else
         if (!strcmp(mode, "notify")) raise(SIGUSR1);
         struct timespec delay = {0, 1000000};
         nanosleep(&delay, NULL);
+#endif
     }
+#ifdef _WIN32
+    if (!strcmp(mode, "kill")) TerminateProcess(GetCurrentProcess(), 34);
+#else
     if (!strcmp(mode, "kill")) kill(getpid(), SIGKILL);
     if (!strcmp(mode, "term")) raise(SIGTERM);
+#endif
     _Exit(35);
 }

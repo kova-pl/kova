@@ -204,12 +204,13 @@ CBPIR coverage. `KOVA_PGO_REQUIRE_RUNTIME=ON` rejects partial variant builds.
 
 ## Verification
 
-The Unix CTest gate builds a C99 client, normal and checked sanitizer
-fixtures, the Kova codec and a linked training application. It exercises
+The native CTest gate builds the C99 client, Kova codec and linked training
+application on Unix and Windows. Unix also runs sanitizer fixtures. It exercises
 worker exhaustion, fork isolation, zero-trip loops, switch counts, ICP,
 allocation histograms, overflow, early exit, torn snapshots and malformed
-catalogs. It repeats each of SIGKILL, SIGTERM, abnormal exit and interruption
-during publication 100 times. The harness owns every terminated process.
+catalogs. Unix repeats each of SIGKILL, SIGTERM, abnormal exit and interruption
+at the production rename 100 times. Windows exercises TerminateProcess
+and abnormal exit with the same recovery checks. The harness owns every terminated process.
 MinGW cross-checks the Windows sources and links the mapping fixture when
 available. Native Windows execution and its crash repetition gate require
 a Windows runner.

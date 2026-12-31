@@ -10,7 +10,9 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-CC = os.environ.get("CC", "clang")
+WINDOWS = os.name == "nt"
+CC = "clang" if WINDOWS else os.environ.get("CC", "clang")
+AR = "llvm-ar" if WINDOWS else "ar"
 KOVA = os.environ.get("KOVA_BIN")
 OBS = ROOT / "runtime/obs"
 SOURCES = sorted(OBS.glob("kpgo*.c"))
@@ -37,6 +39,10 @@ class Scratch(unittest.TestCase):
 
     @classmethod
     def run_tool(cls, *args, expected=0, mode="normal"):
+        if WINDOWS and args[0] == KOVA and "-o" in args and "--emit-obj" not in args:
+            args = (*args[:-1], str(args[-1]) + ".exe")
+        if WINDOWS and str(args[0]).startswith("./"):
+            args = (cls.work / (args[0][2:] + ".exe"), *args[1:])
         with (cls.work / "command.log").open("w+b") as log:
             proc = subprocess.run(args, cwd=cls.work, env=dict(cls.env, KPGO_TEST=mode),
                                   stdout=log, stderr=subprocess.STDOUT, timeout=270)
@@ -64,14 +70,14 @@ class Native(Scratch):
     @unittest.skipUnless(os.name == "nt" or shutil.which("x86_64-w64-mingw32-gcc"), "requires MinGW")
     def test_win32(self):
         cc = CC if os.name == "nt" else "x86_64-w64-mingw32-gcc"
-        self.run_tool(cc, "-std=c11", "-Werror", *INCLUDES, "-fsyntax-only", *SOURCES)
+        self.run_tool(cc, "-std=c11", "-Werror", *INCLUDES, "-fsyntax-only", *SOURCES,
+                      HERE / "app.c", HERE / "member.c")
         self.run_tool(cc, "-std=c11", "-Werror", *INCLUDES, HERE / "mapping_win.c",
                       OBS / "kpgo_mapping_win.c", "-ladvapi32", "-o", "win.exe")
         if os.name == "nt":
             self.run_tool(self.work / "win.exe")
 
 
-@unittest.skipIf(os.name == "nt", "POSIX signal fixture")
 @unittest.skipUnless(KOVA, "set KOVA_BIN to an existing Stage-1 compiler")
 class Profiles(Scratch):
     @classmethod
@@ -81,10 +87,11 @@ class Profiles(Scratch):
         cls.run_tool(CC, "-std=c99", "-O2", "-DKPGO_CHECKED", *INCLUDES, "-c", HERE / "app.c")
         cls.run_tool(KOVA, "build", ROOT / "compiler/pgo/kpgo_export.kova", "--emit-obj",
                      "--export-only", "--release", "-o", "export.o")
-        cls.run_tool("ar", "rcs", "libtest.a", *sorted(cls.work.glob("*.o")))
+        objects = [p for p in cls.work.iterdir() if p.suffix in (".o", ".obj")]
+        cls.run_tool(AR, "rcs", "libtest.a", *sorted(objects))
         cls.run_tool(CC, "-std=c11", "-DKPGO_PATHS_ONLY", *INCLUDES, "-c",
                      OBS / ("kpgo_mapping_win.c" if os.name == "nt" else "kpgo_mapping.c"), "-o", "paths.o")
-        cls.run_tool("ar", "rcs", "libpaths.a", "paths.o")
+        cls.run_tool(AR, "rcs", "libpaths.a", "paths.o")
         cls.paths = "--link-lib=" + str(cls.work / "libpaths.a")
         for name in ("catalog", "recover", "app"):
             libs = ["--link-lib=" + str(cls.work / "libtest.a")] if name == "app" else [cls.paths]
@@ -97,7 +104,8 @@ class Profiles(Scratch):
     def train(self, mode, status=0):
         self.run_tool("./app-bin", mode=mode, expected=status)
         [path] = self.work.glob("profile.kpgo.raw.*")
-        self.assertFalse(path.stat().st_mode & 0o077)
+        if not WINDOWS:
+            self.assertFalse(path.stat().st_mode & 0o077)
         path.replace(self.raw)
         data = self.raw.read_bytes()
         self.assertEqual(data[:4], b"KPR2")
@@ -236,7 +244,10 @@ class Profiles(Scratch):
     def test_crash(self):
         self.train("normal")
         before = self.output.read_bytes()
-        for mode, code in (("kill", -signal.SIGKILL), ("term", -signal.SIGTERM), ("abnormal", 35)):
+        cases = [("kill", 34 if WINDOWS else -signal.SIGKILL), ("abnormal", 35)]
+        if not WINDOWS:
+            cases.append(("term", -signal.SIGTERM))
+        for mode, code in cases:
             for _ in range(100):
                 raw = self.train(mode, code)
                 self.assertGreaterEqual(u64(raw, 168), 2)
@@ -244,6 +255,7 @@ class Profiles(Scratch):
                 self.run_tool("./recover-bin")
                 self.verify(self.recovered, recovered=True)
 
+    @unittest.skipIf(WINDOWS, "POSIX renameat interposition")
     def test_interrupted_publication(self):
         self.train("normal")
         old = self.output.read_bytes()

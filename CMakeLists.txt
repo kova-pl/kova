@@ -71,13 +71,11 @@ fn main() -> i32 { return recover_command() }
         VERBATIM)
     add_custom_target(kpgo_recover DEPENDS "${kpgo_recover_bin}")
     install(PROGRAMS "${kpgo_recover_bin}" DESTINATION bin OPTIONAL)
-    if(UNIX)
-        add_test(NAME wave053_pgo_s2
-            COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${kpgo_tool_compiler}"
-                "KOVA_TEST_TMPDIR=${CMAKE_CURRENT_BINARY_DIR}"
-                "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/wave053/pgo_s2/test_slice.py")
-        set_tests_properties(wave053_pgo_s2 PROPERTIES TIMEOUT 290 LABELS "pgo;runtime")
-    endif()
+    add_test(NAME wave053_pgo_s2
+        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${kpgo_tool_compiler}"
+            "KOVA_TEST_TMPDIR=${CMAKE_CURRENT_BINARY_DIR}"
+            "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/wave053/pgo_s2/test_slice.py" -v)
+    set_tests_properties(wave053_pgo_s2 PROPERTIES TIMEOUT 290 LABELS "pgo;runtime")
 endif()
 
 if(TARGET kova_rt_sys_objects)
