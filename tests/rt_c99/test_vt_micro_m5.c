@@ -323,11 +323,71 @@ static void test_m5_bug8_fifo_queued_locks(void) {
     printf("  [OK] m5_bug8_fifo_queued_locks\n");
 }
 
+/* ============================================================
+ * Checkpoint 4: M5-BUG-10 preserve completed offload results
+ * ============================================================ */
+extern void* kova_offload_default_pool(void);
+extern int32_t kova_offload_arm_async(void* pool, void* callback, void* arg, void* cancel,
+                                      bool wait_admission, void (*notify_cb)(void*, int32_t),
+                                      void* notify_ctx, void** out_job);
+extern bool kova_offload_poll_async(void* job, int32_t* out_status, int64_t* out_result);
+extern bool kova_offload_cancel_async(void* job);
+extern void kova_offload_release_async(void* job);
+
+static int64_t offload_return_42(void* arg) {
+    (void)arg;
+    return 42;
+}
+
+static void offload_noop_notify(void* ctx, int32_t status) {
+    (void)status;
+    atomic_store_explicit((_Atomic bool*)ctx, true, memory_order_release);
+}
+
+static void test_m5_bug10_offload_preserve_completed(void) {
+    void* pool = kova_offload_default_pool();
+    CHECK(pool != NULL);
+
+    /* 1. Pre-canceled token must be rejected BEFORE enqueueing. */
+    keel_cancel_state_t canceled;
+    keel_cancel_init(&canceled, NULL, 0);
+    keel_cancel_trigger(&canceled);
+    _Atomic bool notified = false;
+    void* job = NULL;
+    int32_t arm_st = kova_offload_arm_async(pool, (void*)(uintptr_t)offload_return_42, NULL,
+                                            &canceled, true, offload_noop_notify, &notified, &job);
+    CHECK(arm_st == (int32_t)KEEL_IO_CANCELED);
+    CHECK(job == NULL);
+
+    /* 2. Canceling after completion MUST preserve DONE && IO_OK && result == 42. */
+    atomic_store_explicit(&notified, false, memory_order_release);
+    arm_st = kova_offload_arm_async(pool, (void*)(uintptr_t)offload_return_42, NULL,
+                                    NULL, true, offload_noop_notify, &notified, &job);
+    CHECK(arm_st == (int32_t)KEEL_IO_OK && job != NULL);
+    int32_t poll_st = -1;
+    int64_t poll_val = -1;
+    uint64_t deadline = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!kova_offload_poll_async(job, &poll_st, &poll_val)) {
+        CHECK(keel_monotonic_now_ns() < deadline);
+        keel_wait_spin_yield();
+    }
+    CHECK(poll_st == (int32_t)KEEL_IO_OK && poll_val == 42);
+    CHECK(kova_offload_cancel_async(job) == true);
+    poll_st = -1;
+    poll_val = -1;
+    CHECK(kova_offload_poll_async(job, &poll_st, &poll_val) == true);
+    CHECK(poll_st == (int32_t)KEEL_IO_OK && poll_val == 42);
+    kova_offload_release_async(job);
+
+    printf("  [OK] m5_bug10_offload_preserve_completed\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
     test_m5_bug7_preserve_poisoned_ownership();
     test_m5_bug8_fifo_queued_locks();
+    test_m5_bug10_offload_preserve_completed();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }
