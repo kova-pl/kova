@@ -14,7 +14,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_NONE, CBPIR_CONST_INT, CBPIR_OP_CONST, CBPIR_OP_VAR, CBPIR_OP_ADD, CBPIR_OP_IF_EXPR,
     CBPIR_OP_PARAM, CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_FN_EXTERN, CBPIR_OP_UNREACHABLE, CBPIR_OP_JUMP,
     CBPIR_OP_RETURN, CBPIR_TY_I64, CBPIR_TY_VOID,
-    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirSpan, CbpirType,
 }
 import stage1.pir.cbpir_pgo.{PgoCatalog, PgoDeclaration, cbpir_pgo_catalog}
 import stage1.storage.bytes.{DomainBytes}
@@ -85,6 +85,7 @@ const CHOOSE: u8 = 0
 const TRAP: u8 = 1
 const IMPLICIT_VOID: u8 = 2
 const CROSS_BLOCK: u8 = 3
+const DEBUG_LINES: u8 = 4
 
 // choose(flag, left, right) = (if flag { left + left + 111 } else { right + right + 222 }) + 333
 fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, fixture: u8) -> Result[void, String] {
@@ -151,11 +152,32 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, fixture:
         p.insts.push(ins(CBPIR_OP_ADD, 13, 11, 12, 0))
         // The void variant ends with the addition as a continuation statement.
         if !implicit { p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 13, 0, 0)) }
-        let start = p.push_extra(if implicit { 13 } else { 14 })?
-        for i in 0..3 {
-            p.blocks.push(CbpirBlock { insts_start: start, insts_len: if i == 0 { 1 } else { 0 },
-                tail_inst: if i == 0 { CBPIR_NONE } else if i == 1 { 5 } else { 10 },
-                flags: if i == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
+        if fixture == DEBUG_LINES {
+            // Record each arm at its first statement and the continuation at
+            // the return. The first few tokens of choose.kova are all on line 1.
+            for i in 0..3 {
+                let index: i64 = if i == 0 { 4 } else if i == 1 { 9 } else { 14 }
+                let mut stmt = p.insts.index_get(index)
+                stmt.span_id = builtin.lossy_to[u32](i)
+                let _ = p.insts.set(index, stmt)
+                p.spans.push(CbpirSpan { line: builtin.lossy_to[u32](2 + i), col: 1, file_id: 0 })
+            }
+            let _ = p.push_extra(11)?
+            let _ = p.push_extra(14)?
+            let _ = p.push_extra(4)?
+            let _ = p.push_extra(9)?
+            for i in 0..3 {
+                p.blocks.push(CbpirBlock { insts_start: if i == 0 { 0 } else if i == 1 { 2 } else { 3 },
+                    insts_len: if i == 0 { 2 } else { 1 }, tail_inst: if i == 0 { CBPIR_NONE } else if i == 1 { 5 } else { 10 },
+                    flags: if i == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
+            }
+        } else {
+            let start = p.push_extra(if implicit { 13 } else { 14 })?
+            for i in 0..3 {
+                p.blocks.push(CbpirBlock { insts_start: start, insts_len: if i == 0 { 1 } else { 0 },
+                    tail_inst: if i == 0 { CBPIR_NONE } else if i == 1 { 5 } else { 10 },
+                    flags: if i == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
+            }
         }
     }
     p.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: name, ret_type: if implicit { 0 } else { 1 },
@@ -168,7 +190,7 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, fixture:
             flags: CBPIR_FN_EXTERN, pod_index: CBPIR_NONE, effect_mask: 0 })
     }
     p.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: if raw { 4 } else { 3 }, insts_start: 0, insts_len: builtin.lossy_to[u32](p.insts.len()),
-        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
+        spans_start: 0, spans_len: builtin.lossy_to[u32](p.spans.len()), scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
     let blob = p.serialize(0, pkg, CBPIR_NONE, false)?
     defer blob.drop()
     let meta = DomainMap[i64, PgoDeclaration].new(); defer meta.drop()
@@ -254,6 +276,7 @@ fn verify() -> Result[void, String] {
     exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, false, CROSS_BLOCK)?
     exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, false, CROSS_BLOCK)?
     exercise(DirectTarget.MacOsArm64, "aarch64-apple-darwin", true, false, CROSS_BLOCK)?
+    exercise(DirectTarget.MacOsArm64, "aarch64-apple-darwin", true, true, DEBUG_LINES)?
     return Ok(void)
 }
 

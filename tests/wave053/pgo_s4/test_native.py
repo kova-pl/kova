@@ -56,10 +56,14 @@ class Native(unittest.TestCase):
         cls.work = Path(tmp.name)
         exe = cls.work / "native"
         cls.invoke(KOVA, "build", "--opt=0", HERE / "native.kova", "-o", exe)
+        (cls.work / "choose.kova").write_text("fn choose(flag: i64) -> i64 {\n"
+                                              "    let n = if flag != 0 { 111 }\n"
+                                              "        else { 222 }\n"
+                                              "    return n + 333\n}\n")
         cls.objects = {}
         for legacy in (False, True):
             lines = cls.invoke(exe, legacy=legacy).splitlines()
-            extras = ("void", "aarch64", "x86_64", "darwin")
+            extras = ("void", "aarch64", "x86_64", "darwin", "lines")
             if len(lines) != 20 + 2 * len(extras):
                 raise AssertionError("missing native objects")
             for i, line in enumerate(lines):
@@ -183,6 +187,18 @@ class Native(unittest.TestCase):
         self.assertLess(start.start(), asm.index("$0xde"))
         self.assertLess(asm.index("$0xde"), exit_pc.start())
         self.assertRegex(asm[exit_pc.start():], r"(?s)^\s*[0-9a-f]+:\s+(?:addq|leaq|popq|leave).*\bretq")
+
+    def test_cold_dwarf_lines(self):
+        key = ("lines", False, 1)
+        self.inspect_obj("dwarfdump", key, "--verify")
+        table = self.inspect_obj("dwarfdump", key, "--debug-line")
+        rows = [(int(pc, 16), int(line)) for pc, line in
+                re.findall(r"(?m)^(0x[0-9a-f]+)\s+(\d+)\s+.*is_stmt$", table)]
+        self.assertEqual([line for _, line in rows], [2, 4, 3], table)
+        asm = self.code(key)
+        branch = re.search(r"\bcbz\s+w\d+, 0x([0-9a-f]+)", asm)
+        self.assertIsNotNone(branch, asm)
+        self.assertEqual(rows[-1][0], int(branch[1], 16), asm)
 
     def test_metadata(self):
         for i in (1, 3, 5, 9, 11, 13, 17, 19):
