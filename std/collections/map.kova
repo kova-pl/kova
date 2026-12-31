@@ -1295,9 +1295,18 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         return state
     }
 
-    fn dense_index_for_rank(self, state: MapHeader, target_rank: i64) -> i64 {
+    /// Explicitly materialize the Fenwick rank index for O(log n) random-rank
+    /// queries across holes. Returns true if the index is valid (or no holes exist).
+    pub fn build_rank_index(mut self) -> bool {
+        if self.header == 0 { return true }
+        let state = map_load_header(self.header)
+        if state.holes == 0 || state.rank_index_valid { return true }
+        return self.ensure_rank_index(state).rank_index_valid
+    }
+
+    fn dense_index_for_rank_no_alloc(self, state: MapHeader, target_rank: i64) -> i64 {
         if state.holes == 0 { return target_rank }
-        let mut cur = self.ensure_rank_index(state)
+        let mut cur = state
         if cur.cursor_dense >= 0 && cur.cursor_rank == target_rank {
             return cur.cursor_dense
         }
@@ -1369,6 +1378,12 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
         return -1
     }
 
+    fn dense_index_for_rank(self, state: MapHeader, target_rank: i64) -> i64 {
+        if state.holes == 0 { return target_rank }
+        let cur = self.ensure_rank_index(state)
+        return self.dense_index_for_rank_no_alloc(cur, target_rank)
+    }
+
     fn rank_for_dense_index(self, state: MapHeader, target_dense: i64) -> i64 {
         if state.holes == 0 { return target_dense }
         let mut cur = self.ensure_rank_index(state)
@@ -1435,16 +1450,18 @@ impl[K: Eq + Hash, V] HashMap[K, V] {
     fn entry_address_at(self, index: i64) -> i64 {
         let state = map_load_header(self.header)
         if index < 0 || index >= state.length { return 0 }
-        let dense = if state.holes == 0 { index } else { self.dense_index_for_rank(state, index) }
+        let dense = if state.holes == 0 { index } else { self.dense_index_for_rank_no_alloc(state, index) }
         if dense < 0 { return 0 }
         return unsafe { keel_typed_buf_data(state.entries) } + dense * contiguous_stride[MapEntry[K, V]]()
     }
 
-    /// Borrow both fields without copying either owner. Rank skips tombstones.
+    /// Borrow both fields without copying either owner. Rank skips tombstones
+    /// using the cursor scan without eagerly allocating the Fenwick rank index.
+    /// Call `build_rank_index()` when O(log n) random-rank access is required.
     pub fn entry_at(self, index: i64) -> Option[MapEntryRef[K, V]] {
         let state = map_load_header(self.header)
         if index < 0 || index >= state.length { return None }
-        let dense = if state.holes == 0 { index } else { self.dense_index_for_rank(state, index) }
+        let dense = if state.holes == 0 { index } else { self.dense_index_for_rank_no_alloc(state, index) }
         if dense < 0 { return None }
         return Some(map_entry_ref[K, V](state.entries, dense))
     }

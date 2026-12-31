@@ -3155,6 +3155,16 @@ pub struct IsolatedObsHub {
     depth_rejected_fields: u64,
 }
 
+/// Enqueue contention strategy for `IsolatedObsHub`.
+pub enum ObsEmitMode {
+    /// Strict non-blocking enqueue via `try_with_lock`: immediately drops and
+    /// accounts a contention drop instead of waiting on a busy sink queue lock.
+    NonBlocking,
+    /// Cooperative enqueue via `with_lock` over the O(1) sink queue lock (never
+    /// held across downstream `export_batch` calls) to avoid spurious drops.
+    Backpressure,
+}
+
 impl IsolatedObsHub {
     pub fn new(ring_capacity: i64) -> IsolatedObsHub {
         let cap = if ring_capacity > 0 { ring_capacity } else { 256 }
@@ -3261,10 +3271,24 @@ impl IsolatedObsHub {
     @no_suspend
     pub fn dropped_events(self) -> u64 { return self.obs_dropped_events }
 
-    /// Non-blocking hot-path emit: scrubs with default redaction, records into Hindsight ring,
-    /// and enqueues into every sink's independent queue via `try_with_lock` so a slow/blocked
-    /// exporter NEVER blocks business `emit()`.
+    /// Cooperative hot-path emit: scrubs with default redaction, records into Hindsight ring,
+    /// and enqueues into every sink's independent queue via `with_lock` (O(1) ring push/pop,
+    /// NEVER held across downstream `export_batch`). Use `try_emit` / `emit_with_mode(...,
+    /// ObsEmitMode.NonBlocking)` when contention must drop immediately via `try_with_lock`.
     pub fn emit(mut self, record: ObsEventRecord) -> ObsEmitOutcome {
+        return self.emit_with_mode(record, ObsEmitMode.Backpressure)
+    }
+
+    /// Strict non-blocking emit: enqueues into every sink's independent queue via
+    /// `try_with_lock`, immediately recording a drop on lock contention without waiting.
+    pub fn try_emit(mut self, record: ObsEventRecord) -> ObsEmitOutcome {
+        return self.emit_with_mode(record, ObsEmitMode.NonBlocking)
+    }
+
+    /// Emit with an explicit enqueue contention mode (`NonBlocking` uses `try_with_lock`
+    /// and counts contention drops; `Backpressure` uses cooperative `with_lock` over the
+    /// O(1) queue lock and never holds the lock across `export_batch`).
+    pub fn emit_with_mode(mut self, record: ObsEventRecord, mode: ObsEmitMode) -> ObsEmitOutcome {
         let t0 = monotonic_u64()
         let (mut stamped, red_audit) = sanitize_event_record(record, self.redaction)
         if red_audit.redacted_count > 0 {
@@ -3293,23 +3317,36 @@ impl IsolatedObsHub {
             // Clone the handle before locking so no slice borrow of `self.sinks`
             // remains live across the cooperative lock suspension point.
             let sink = self.sinks.as_slice()[i].clone_handle()
-            // Queue lock is ONLY held for O(1) ring push/pop (never across export_batch),
-            // so `with_lock` avoids spurious producer/consumer contention drops without
-            // ever blocking on a slow, hung, or failing downstream exporter.
-            let enq_res = sink.queue.with_lock(|mut q| -> bool {
-                if q.cancelled || q.closed {
-                    q.dropped = q.dropped.wrapping_add(1)
-                    return false
-                }
-                let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
-                let cur = q.pending.len()
-                if cur > q.peak_pending { q.peak_pending = cur }
-                if overflowed {
-                    q.dropped = q.dropped.wrapping_add(1)
-                    return false
-                }
-                return true
-            })
+            let enq_res = match mode {
+                ObsEmitMode.NonBlocking => sink.queue.try_with_lock(|mut q| -> bool {
+                    if q.cancelled || q.closed {
+                        q.dropped = q.dropped.wrapping_add(1)
+                        return false
+                    }
+                    let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
+                    let cur = q.pending.len()
+                    if cur > q.peak_pending { q.peak_pending = cur }
+                    if overflowed {
+                        q.dropped = q.dropped.wrapping_add(1)
+                        return false
+                    }
+                    return true
+                }),
+                ObsEmitMode.Backpressure => sink.queue.with_lock(|mut q| -> bool {
+                    if q.cancelled || q.closed {
+                        q.dropped = q.dropped.wrapping_add(1)
+                        return false
+                    }
+                    let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
+                    let cur = q.pending.len()
+                    if cur > q.peak_pending { q.peak_pending = cur }
+                    if overflowed {
+                        q.dropped = q.dropped.wrapping_add(1)
+                        return false
+                    }
+                    return true
+                }),
+            }
             sink.drop()
             match enq_res {
                 Ok(true) => {},

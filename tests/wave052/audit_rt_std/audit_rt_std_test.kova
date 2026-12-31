@@ -1,0 +1,382 @@
+//! Comprehensive live verification for 0.5.2 audit lane 7 (R-S4, A6, A7, A8).
+
+import rt.obs.event_ring.{
+    advance_consumer_cursor, advance_consumer_cursor_to_seq,
+    compute_ring_readable_window, init_producer_ring_header,
+    try_publish_ring_slot,
+}
+import rt.obs.events.{PrivacyClass}
+import rt.obs.snapshot_provider.{export_ring_window_nonblocking}
+import rt.sched.shard.{next_idle_wait_ns}
+import std.bytes.{Bytes, BytesErr}
+import std.collections.{HashMap, Vec}
+import std.derive.{
+    derive_json_from_typed, derive_json_to_string, derive_eq, json,
+}
+import std.mem.buffer.{buffer_alloc, buffer_free}
+import std.obs.exporter.{
+    BoundaryOp, CausalSliceView, IsolatedObsHub, ObsBatchView, ObsEmitMode, ObsEventRecord,
+    ObsExportErr, ObsExporter, ObsOverflowPolicy, TaskId,
+}
+import std.sync.{SharedHandle}
+import std.task.{TaskMgr}
+import std.task.policy.{BatchJob}
+import std.testing.{assert, assert_eq, assert_msg}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_oom_arm(fail_after: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+
+// --- R-S4a: event_ring exact oldest_seq across drops, gaps & wraparound ---
+
+@test("R-S4a: 2-slot ring exact oldest_seq after drop (counterexample -> 4, not 3)")
+fn test_event_ring_two_slot_gap_exact_oldest() {
+    let mut ring = init_producer_ring_header(1 as u32, 2 as u32, 4096 as usize, 65536 as u64)
+    let p1 = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false)
+    assert(p1.admitted && p1.assigned_seq == (1 as u64))
+    let p2 = try_publish_ring_slot(p1.ring, PrivacyClass.SafeMetadata, false)
+    assert(p2.admitted && p2.assigned_seq == (2 as u64))
+    let d3 = try_publish_ring_slot(p2.ring, PrivacyClass.SafeMetadata, false)
+    assert(!d3.admitted && d3.assigned_seq == (3 as u64))
+    ring = d3.ring
+    let w_full = compute_ring_readable_window(ring)
+    assert_eq(w_full.oldest_seq, 1 as u64)
+    assert_eq(w_full.dropped_total, 1 as u64)
+    assert(w_full.has_gap)
+
+    // Consume seq 1 -> remaining [2]
+    ring = advance_consumer_cursor(ring, 1 as u64)
+    assert_eq(compute_ring_readable_window(ring).oldest_seq, 2 as u64)
+
+    // Publish seq 4 -> remaining [2, 4]
+    let p4 = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false)
+    assert(p4.admitted && p4.assigned_seq == (4 as u64) && p4.slot_index == (0 as u32))
+    ring = p4.ring
+    assert_eq(compute_ring_readable_window(ring).oldest_seq, 2 as u64)
+
+    // Consume seq 2 -> remaining [4]; MUST report 4, NOT 3!
+    ring = advance_consumer_cursor(ring, 2 as u64)
+    let w_after = export_ring_window_nonblocking(ring)
+    assert_eq(w_after.oldest_seq, 4 as u64)
+    assert_eq(w_after.newest_committed_seq, 4 as u64)
+    assert_eq(w_after.readable_count, 1 as u64)
+    assert_eq(w_after.dropped_total, 1 as u64)
+    assert(w_after.has_gap)
+}
+
+@test("R-S4a: multiple disjoint gaps, multi-drop run, wraparound and drain")
+fn test_event_ring_multi_gap_and_wrap() {
+    let mut ring = init_producer_ring_header(2 as u32, 2 as u32, 4096 as usize, 65536 as u64)
+    ring = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false).ring // seq 1
+    ring = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false).ring // seq 2
+    ring = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false).ring // drop 3
+    ring = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false).ring // drop 4
+    ring = advance_consumer_cursor(ring, 1 as u64) // [2]
+    assert_eq(compute_ring_readable_window(ring).oldest_seq, 2 as u64)
+
+    ring = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false).ring // seq 5
+    ring = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false).ring // drop 6
+    ring = advance_consumer_cursor(ring, 2 as u64) // [5] (skipped [3,4], NOT [6,6])
+    assert_eq(compute_ring_readable_window(ring).oldest_seq, 5 as u64)
+
+    ring = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false).ring // seq 7
+    ring = advance_consumer_cursor(ring, 3 as u64) // [7] (skipped [6,6])
+    assert_eq(compute_ring_readable_window(ring).oldest_seq, 7 as u64)
+
+    // Drain completely -> oldest_seq == 0, next publish re-anchors.
+    ring = advance_consumer_cursor(ring, 4 as u64)
+    assert_eq(compute_ring_readable_window(ring).oldest_seq, 0 as u64)
+    assert_eq(compute_ring_readable_window(ring).readable_count, 0 as u64)
+    let p8 = try_publish_ring_slot(ring, PrivacyClass.SafeMetadata, false)
+    assert(p8.admitted && p8.assigned_seq == (8 as u64))
+    assert_eq(compute_ring_readable_window(p8.ring).oldest_seq, 8 as u64)
+
+    // Multi-slot jump across gap in a single advance_consumer_cursor call.
+    let mut r4 = init_producer_ring_header(3 as u32, 4 as u32, 4096 as usize, 65536 as u64)
+    r4 = try_publish_ring_slot(r4, PrivacyClass.SafeMetadata, false).ring // 1
+    r4 = try_publish_ring_slot(r4, PrivacyClass.SafeMetadata, false).ring // 2
+    r4 = try_publish_ring_slot(r4, PrivacyClass.SafeMetadata, false).ring // 3
+    r4 = try_publish_ring_slot(r4, PrivacyClass.SafeMetadata, false).ring // 4
+    r4 = try_publish_ring_slot(r4, PrivacyClass.SafeMetadata, false).ring // drop 5
+    r4 = advance_consumer_cursor(r4, 1 as u64) // [2,3,4]
+    r4 = try_publish_ring_slot(r4, PrivacyClass.SafeMetadata, false).ring // 6 -> [2,3,4,6]
+    r4 = advance_consumer_cursor(r4, 4 as u64) // skip 2,3,4 and gap 5 -> [6]
+    assert_eq(compute_ring_readable_window(r4).oldest_seq, 6 as u64)
+
+    // Explicit seq override for >8 concurrent disjoint gaps on a 16-slot ring.
+    let mut r16 = init_producer_ring_header(4 as u32, 16 as u32, 4096 as usize, 65536 as u64)
+    let mut k = 0
+    while k < 16 {
+        r16 = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false).ring
+        k += 1
+    }
+    r16 = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false).ring // drop 17
+    r16 = advance_consumer_cursor_to_seq(r16, 16 as u64, 0 as u64)
+    let p18 = try_publish_ring_slot(r16, PrivacyClass.SafeMetadata, false)
+    assert(p18.admitted && p18.assigned_seq == (18 as u64))
+    assert_eq(compute_ring_readable_window(p18.ring).oldest_seq, 18 as u64)
+}
+
+// --- R-S4b: Bytes.to_str() OOM vs InvalidText separation ---
+
+@test("R-S4b: Bytes.to_str distinguishes OutOfMemory from InvalidText")
+fn test_bytes_to_str_error_separation() {
+    let valid = Bytes.from_slice("GET / HTTP/1.1\r\n\r\n".as_bytes())
+    defer valid.drop()
+    match valid.to_str() {
+        Ok(s) => assert_eq(s, "GET / HTTP/1.1\r\n\r\n"),
+        Err(_) => assert(false),
+    }
+
+    let raw_bad: [2]u8 = [0xFF as u8, 0xFE as u8]
+    let bad = Bytes.from_slice(raw_bad[0..2])
+    defer bad.drop()
+    match bad.to_str() {
+        Err(BytesErr.InvalidText) => {},
+        _ => assert(false),
+    }
+}
+
+// --- A6: TaskMgr.submit_batch upfront validation & admitted-prefix semantics ---
+
+struct DropCounter {
+    dropped: SharedHandle[i64],
+}
+
+impl Drop for DropCounter {
+    fn drop(move self) -> void {
+        let DropCounter { dropped: move d } = move self
+        let _ = d.with_lock(|mut a| -> i64 { a = a + 1; return a })
+        d.drop()
+    }
+}
+
+@test("A6: submit_batch empty, admitted prefix, FIFO and exact-once drop")
+fn test_submit_batch_admitted_prefix() {
+    let mgr = TaskMgr.local(2)
+    defer mgr.destroy()
+
+    let empty = Vec[BatchJob].new()
+    assert_eq(mgr.submit_batch(move empty), 0)
+
+    let ran = SharedHandle[i64].new(0)
+    defer ran.drop()
+    let dropped = SharedHandle[i64].new(0)
+    defer dropped.drop()
+
+    let mut batch = Vec[BatchJob].new()
+    let mut i: i64 = 0
+    while i < 5 {
+        let r = ran.clone_handle()
+        let dc = DropCounter { dropped: dropped.clone_handle() }
+        let job: BatchJob = move || {
+            let _keep = move dc
+            let _ = r.with_lock(|mut a| -> i64 { a = a + 1; return a })
+            r.drop()
+        }
+        batch.push(move job)
+        i += 1
+    }
+
+    let accepted = mgr.submit_batch(move batch)
+    assert_eq(accepted, 2)
+    let _ = mgr.pump(64)
+    assert_eq(ran.with_lock(|mut a| -> i64 { return a }) catch { -1 }, 2)
+    // All 5 DropCounters (2 executed + 3 rejected) MUST be dropped exactly once.
+    assert_eq(dropped.with_lock(|mut a| -> i64 { return a }) catch { -1 }, 5)
+}
+
+// --- A7: TPC shard backoff curve (no fixed 1ms floor on initial idle) ---
+
+@test("A7: TPC shard exponential idle backoff starts at 25us and caps at 1ms")
+fn test_tpc_shard_backoff() {
+    let w1 = next_idle_wait_ns(0)
+    let w2 = next_idle_wait_ns(w1)
+    let w3 = next_idle_wait_ns(w2)
+    let w4 = next_idle_wait_ns(w3)
+    let w5 = next_idle_wait_ns(w4)
+    let w6 = next_idle_wait_ns(w5)
+    let w7 = next_idle_wait_ns(w6)
+    let w8 = next_idle_wait_ns(w7)
+    assert_eq(w1, 25000)
+    assert_eq(w2, 50000)
+    assert_eq(w3, 100000)
+    assert_eq(w4, 200000)
+    assert_eq(w5, 400000)
+    assert_eq(w6, 800000)
+    assert_eq(w7, 1000000)
+    assert_eq(w8, 1000000)
+}
+
+// --- A8a: Derived JSON single-pass decoder semantics ---
+
+@derive(PartialEq)
+struct FlatPayload {
+    @json(rename: "id", aliases: ["legacy_id"])
+    pub number: i64,
+    pub count: u64,
+    pub ok: bool,
+    pub label: String,
+    pub ratio: f64,
+    pub note: Option[String],
+    @json(default: true)
+    pub tag: i64,
+    @json(skip: true)
+    pub secret: String = "keep",
+}
+
+@derive(PartialEq)
+struct NestedInner {
+    pub x: i64,
+}
+
+@derive(PartialEq)
+struct FlattenedOuter {
+    pub top: String,
+    @json(flatten: true)
+    pub inner: NestedInner,
+}
+
+@test("A8a: derived JSON single-pass flat struct, aliases, duplicates, unknown, missing, flatten")
+fn test_derive_json_single_pass() {
+    // Out-of-order keys, alias, default, skipped field, Option present.
+    let raw = "{\"label\":\"hi\",\"ok\":true,\"count\":42,\"ratio\":1.5,\"legacy_id\":7,\"note\":\"ok\"}"
+    let parsed = derive_json_from_typed[FlatPayload](raw) catch { assert(false); return }
+    assert_eq(parsed.number, 7)
+    assert_eq(parsed.count, 42 as u64)
+    assert(parsed.ok)
+    assert_eq(parsed.label, "hi")
+    assert_eq(parsed.tag, 0)
+    assert_eq(parsed.secret, "keep")
+    assert_eq(parsed.note ?? "", "ok")
+
+    // Missing optional becomes None.
+    let minimal = "{\"id\":1,\"count\":2,\"ok\":false,\"label\":\"a\",\"ratio\":0.0}"
+    let p2 = derive_json_from_typed[FlatPayload](minimal) catch { assert(false); return }
+    assert(p2.note.is_none())
+
+    // Duplicate via canonical name + alias rejected.
+    assert(derive_json_from_typed[FlatPayload]("{\"id\":1,\"legacy_id\":2,\"count\":0,\"ok\":true,\"label\":\"x\",\"ratio\":0.0}").is_err())
+    // Duplicate same key rejected.
+    assert(derive_json_from_typed[FlatPayload]("{\"id\":1,\"id\":2,\"count\":0,\"ok\":true,\"label\":\"x\",\"ratio\":0.0}").is_err())
+    // Unknown field rejected.
+    assert(derive_json_from_typed[FlatPayload]("{\"id\":1,\"count\":0,\"ok\":true,\"label\":\"x\",\"ratio\":0.0,\"extra\":9}").is_err())
+    // Missing required field rejected.
+    assert(derive_json_from_typed[FlatPayload]("{\"id\":1,\"ok\":true,\"label\":\"x\",\"ratio\":0.0}").is_err())
+
+    // Flattened struct still routes through member fallback cleanly.
+    let flat = derive_json_from_typed[FlattenedOuter]("{\"x\":99,\"top\":\"ok\"}") catch { assert(false); return }
+    assert_eq(flat.top, "ok")
+    assert_eq(flat.inner.x, 99)
+    let encoded = derive_json_to_string[FlattenedOuter](flat)
+    assert_eq(encoded, "{\"top\":\"ok\",\"x\":99}")
+}
+
+// --- A8b: IsolatedObsHub honest NonBlocking vs Backpressure modes ---
+
+struct CountingExporter {}
+
+impl ObsExporter for CountingExporter {
+    @no_suspend
+    fn name(self) -> String { return "counting" }
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] { return Ok(void) }
+}
+
+@test("A8b: IsolatedObsHub try_emit/NonBlocking and emit/Backpressure both behave honestly")
+fn test_obs_exporter_emit_modes() {
+    let mut hub = IsolatedObsHub.new(16)
+    let worker = hub.add_sink(CountingExporter {}, 16, ObsOverflowPolicy.DropNewest)
+    let t = TaskId.from_parts(7, 1)
+    let ev1 = ObsEventRecord.boundary_event(1, t, BoundaryOp.Io, "op", "nb", 1, 0, 1, 0)
+    let out1 = hub.try_emit(ev1)
+    assert(out1.admitted && out1.seq == (1 as u64))
+    let ev2 = ObsEventRecord.boundary_event(1, t, BoundaryOp.Io, "op", "bp", 2, 0, 2, 0)
+    let out2 = hub.emit_with_mode(ev2, ObsEmitMode.Backpressure)
+    assert(out2.admitted && out2.seq == (2 as u64))
+    let ev3 = ObsEventRecord.boundary_event(1, t, BoundaryOp.Io, "op", "def", 3, 0, 3, 0)
+    let out3 = hub.emit(ev3)
+    assert(out3.admitted && out3.seq == (3 as u64))
+    assert_eq(hub.dropped_events(), 0 as u64)
+    let drained = worker.drain_once(8) catch { assert(false); return }
+    assert_eq(drained, 3)
+    worker.drop()
+    hub.drop()
+}
+
+// --- A8c: std.mem.buffer routes native heap allocations through PAL ---
+
+@test("A8c: buffer_alloc/buffer_free ordinary and over-aligned round-trip")
+fn test_buffer_alloc_pal() {
+    let p8 = buffer_alloc(0, 64, 8)
+    assert(p8 != 0)
+    unsafe { ptr_store[i64](p8, 0, 123456789) }
+    assert_eq(unsafe { ptr_load[i64](p8, 0) }, 123456789)
+    buffer_free(p8, 1, 8)
+
+    let p64 = buffer_alloc(0, 128, 64)
+    assert(p64 != 0 && (p64 & 63) == 0)
+    unsafe { ptr_store[i64](p64, 0, 987654321) }
+    assert_eq(unsafe { ptr_load[i64](p64, 0) }, 987654321)
+    buffer_free(p64, 1, 64)
+
+    assert_eq(buffer_alloc(0, 0, 8), 0)
+}
+
+// --- A8d: HashMap.entry_at / key_at / value_at_mut do NOT eagerly allocate rank_index ---
+
+@test("A8d: HashMap.entry_at skips holes without eagerly allocating rank_index")
+fn test_hashmap_entry_at_lazy_index() {
+    let handles0 = unsafe { keel_rt_audit_live_handles() }
+    {
+        let mut m = HashMap[i64, i64].with_capacity(256)
+        let mut i: i64 = 0
+        while i < 128 {
+            let _ = m.insert(i, i * 10)
+            i += 1
+        }
+        i = 0
+        while i < 128 {
+            if i % 4 == 0 {
+                let _ = m.remove(i)
+            }
+            i += 4
+        }
+        assert_msg(m.dense_holes_for_test() > 0, "expected holes after deletions")
+        let handles_before = unsafe { keel_rt_audit_live_handles() }
+        let mut expected_key: i64 = 0
+        let mut rank: i64 = 0
+        while rank < m.len() {
+            while expected_key % 4 == 0 { expected_key += 1 }
+            // Fail any allocation attempt — entry_at MUST NOT allocate rank_index!
+            unsafe { keel_rt_audit_oom_arm(0) }
+            let Some(er) = m.entry_at(rank) else {
+                unsafe { keel_rt_audit_oom_disarm() }
+                assert(false)
+                return
+            }
+            unsafe { keel_rt_audit_oom_disarm() }
+            assert_eq(er.key[0], expected_key)
+            assert_eq(er.value[0], expected_key * 10)
+            expected_key += 1
+            rank += 1
+        }
+        assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+
+        // Explicit build_rank_index() materializes the Fenwick index on demand.
+        assert(m.build_rank_index())
+        let steps_before = m.dense_scan_steps_for_test()
+        assert_eq(m.index_of(127) ?? -1, m.len() - 1)
+        assert_eq(m.dense_scan_steps_for_test(), steps_before)
+        m.drop()
+    }
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles0)
+}

@@ -10,6 +10,8 @@ import rt.obs.events.{
     PrivacyClass, RtSemanticEvent, admit_event_privacy, rt_semantic_event_stride_bytes,
 }
 
+const GAP_QUEUE_CAP: u32 = 8
+
 @repr(.c)
 pub struct ProducerRingHeader {
     pub producer_id: u32,
@@ -31,6 +33,12 @@ pub struct ProducerRingHeader {
     pub reserved_pad: u32,
     pub backing_bytes: u64,
     pub global_cap_bytes: u64,
+    gap_q_head: u32,
+    gap_q_len: u32,
+    gap_q_overflowed: u32,
+    gap_q_run_queued: u32,
+    gap_starts: [8]u64,
+    gap_ends: [8]u64,
 }
 
 @repr(.c)
@@ -102,6 +110,12 @@ pub fn init_producer_ring_header(
         reserved_pad: builtin.lossy_to[u32](0),
         backing_bytes: builtin.to[u64](aligned_bytes),
         global_cap_bytes: global_cap_bytes,
+        gap_q_head: builtin.lossy_to[u32](0),
+        gap_q_len: builtin.lossy_to[u32](0),
+        gap_q_overflowed: builtin.lossy_to[u32](0),
+        gap_q_run_queued: builtin.lossy_to[u32](0),
+        gap_starts: [builtin.lossy_to[u64](0); 8],
+        gap_ends: [builtin.lossy_to[u64](0); 8],
     }
 }
 
@@ -161,6 +175,21 @@ pub fn try_publish_ring_slot(
             if next.first_gap_start_seq == builtin.lossy_to[u64](0) {
                 next.first_gap_start_seq = seq
             }
+            if next.gap_q_overflowed == builtin.lossy_to[u32](0) && next.gap_q_len < GAP_QUEUE_CAP {
+                let tail = (next.gap_q_head + next.gap_q_len) % GAP_QUEUE_CAP
+                let tail_idx = builtin.to[i64](tail)
+                next.gap_starts[tail_idx] = seq
+                next.gap_ends[tail_idx] = seq
+                next.gap_q_len = next.gap_q_len + builtin.lossy_to[u32](1)
+                next.gap_q_run_queued = builtin.lossy_to[u32](1)
+            } else {
+                next.gap_q_overflowed = builtin.lossy_to[u32](1)
+                next.gap_q_run_queued = builtin.lossy_to[u32](0)
+            }
+        } else if next.gap_q_run_queued != builtin.lossy_to[u32](0) && next.gap_q_len > builtin.lossy_to[u32](0) {
+            let last = (next.gap_q_head + next.gap_q_len - builtin.lossy_to[u32](1)) % GAP_QUEUE_CAP
+            let last_idx = builtin.to[i64](last)
+            next.gap_ends[last_idx] = seq
         }
         next.last_gap_end_seq = seq
         return RingPublishResult {
@@ -172,6 +201,7 @@ pub fn try_publish_ring_slot(
     }
 
     next.in_gap_run = builtin.lossy_to[u32](0)
+    next.gap_q_run_queued = builtin.lossy_to[u32](0)
     next.committed_seq = seq
     let mask = builtin.to[u64](next.capacity_slots - 1)
     let slot_idx = builtin.lossy_to[u32](next.producer_slots_written & mask)
@@ -193,10 +223,70 @@ pub fn try_publish_ring_slot(
 pub fn advance_consumer_cursor(ring: ProducerRingHeader, slots_read: u64) -> ProducerRingHeader {
     let mut next = ring
     if slots_read > next.consumer_slots_read && slots_read <= next.producer_slots_written {
-        // The physical cursor counts admitted slots. Dropped sequence numbers never
-        // occupy backing storage. Readers use the stored event sequence across gaps.
-        next.readable_seq_floor += slots_read - next.consumer_slots_read
+        if slots_read == next.producer_slots_written {
+            // Ring is completely drained; next admission resets readable_seq_floor directly.
+            next.readable_seq_floor = builtin.lossy_to[u64](0)
+            next.gap_q_head = builtin.lossy_to[u32](0)
+            next.gap_q_len = builtin.lossy_to[u32](0)
+            next.gap_q_overflowed = builtin.lossy_to[u32](0)
+            next.gap_q_run_queued = builtin.lossy_to[u32](0)
+            next.consumer_slots_read = slots_read
+            return next
+        }
+        let mut steps = slots_read - next.consumer_slots_read
+        let mut seq = next.readable_seq_floor
+        while steps > builtin.lossy_to[u64](0) {
+            seq = seq + builtin.lossy_to[u64](1)
+            if next.gap_q_len > builtin.lossy_to[u32](0) {
+                let head_idx = builtin.to[i64](next.gap_q_head)
+                if next.gap_starts[head_idx] == seq {
+                    seq = next.gap_ends[head_idx] + builtin.lossy_to[u64](1)
+                    next.gap_q_head = (next.gap_q_head + builtin.lossy_to[u32](1)) % GAP_QUEUE_CAP
+                    next.gap_q_len = next.gap_q_len - builtin.lossy_to[u32](1)
+                }
+            }
+            steps = steps - builtin.lossy_to[u64](1)
+        }
+        next.readable_seq_floor = seq
         next.consumer_slots_read = slots_read
+    }
+    return next
+}
+
+/// Advance the consumer cursor using the exact sequence number read from the
+/// next occupied backing slot (handles rings with more than 8 concurrent gaps).
+@pure
+@no_alloc
+@no_suspend
+pub fn advance_consumer_cursor_to_seq(
+    ring: ProducerRingHeader,
+    slots_read: u64,
+    next_oldest_seq: u64,
+) -> ProducerRingHeader {
+    let mut next = ring
+    if slots_read > next.consumer_slots_read && slots_read <= next.producer_slots_written {
+        next.consumer_slots_read = slots_read
+        if slots_read == next.producer_slots_written {
+            next.readable_seq_floor = builtin.lossy_to[u64](0)
+            next.gap_q_head = builtin.lossy_to[u32](0)
+            next.gap_q_len = builtin.lossy_to[u32](0)
+            next.gap_q_overflowed = builtin.lossy_to[u32](0)
+            next.gap_q_run_queued = builtin.lossy_to[u32](0)
+        } else {
+            next.readable_seq_floor = next_oldest_seq
+            while next.gap_q_len > builtin.lossy_to[u32](0) {
+                let head_idx = builtin.to[i64](next.gap_q_head)
+                if next.gap_ends[head_idx] < next_oldest_seq {
+                    next.gap_q_head = (next.gap_q_head + builtin.lossy_to[u32](1)) % GAP_QUEUE_CAP
+                    next.gap_q_len = next.gap_q_len - builtin.lossy_to[u32](1)
+                } else {
+                    break
+                }
+            }
+            if next.gap_q_len == builtin.lossy_to[u32](0) && next.gap_q_overflowed != builtin.lossy_to[u32](0) {
+                next.gap_q_overflowed = builtin.lossy_to[u32](0)
+            }
+        }
     }
     return next
 }
