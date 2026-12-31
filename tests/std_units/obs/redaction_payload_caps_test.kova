@@ -24,7 +24,8 @@ import std.obs.logging.types.{LogLevel, LogValue}
 import std.obs.redaction.{
     FieldClassification, OBS_REDACTED_MARKER, OBS_REDACTED_UNCLASSIFIED_MARKER,
     OBS_REJECTED_DEPTH_MARKER, OBS_TRUNCATED_SUFFIX, RedactionAction,
-    RedactionPolicy, sanitize_attr, sanitize_classified_value, scrub_text_patterns,
+    RedactionPolicy, sanitize_attr, sanitize_classified_value, sanitize_report_payload,
+    scrub_text_patterns,
 }
 import std.obs.sinks.log_sink.{LogSink}
 import std.obs.sinks.otel_sink.{OtelSink}
@@ -330,4 +331,63 @@ fn test_redaction_auth_header_report_fields_and_binary_layout() {
     assert(!contains(bin_ascii, "rawBinaryTok888"))
     assert(contains(bin_ascii, OBS_REDACTED_MARKER))
     assert(contains(bin_ascii, OBS_REJECTED_DEPTH_MARKER))
+}
+
+@test("JSON redaction escapes all control chars, avoids double-escaping unicode/escapes, and enforces strict marker idempotency")
+fn test_redaction_json_escaping_unescaping_and_quoted_idempotency() {
+    let pol = RedactionPolicy.default()
+
+    // 1. Control characters (0x00, 0x08, 0x0B, 0x0C, 0x1B, 0x1F) must be escaped per RFC 8259.
+    let mut ctrl_buf = Bytes.new()
+    defer ctrl_buf.drop()
+    let _ = ctrl_buf.append_str("{\"fields\":[{\"key\":\"msg\",\"value\":\"a")
+    let _ = ctrl_buf.push_byte(builtin.truncate[u8](0))
+    let _ = ctrl_buf.push_byte(builtin.truncate[u8](8))
+    let _ = ctrl_buf.push_byte(builtin.truncate[u8](11))
+    let _ = ctrl_buf.push_byte(builtin.truncate[u8](12))
+    let _ = ctrl_buf.push_byte(builtin.truncate[u8](27))
+    let _ = ctrl_buf.push_byte(builtin.truncate[u8](31))
+    let _ = ctrl_buf.append_str(" token=raw_tok_123\"}]}")
+    let ctrl_in = ctrl_buf.to_str() catch { "" }
+    let (ctrl_out, ctrl_audit) = sanitize_report_payload(ctrl_in, pol)
+    assert_eq(ctrl_audit.redacted_count, 1)
+    assert_eq(
+        ctrl_out,
+        "{\"fields\":[{\"key\":\"msg\",\"value\":\"a\\u0000\\b\\u000b\\f\\u001b\\u001f token=[REDACTED]\"}]}",
+    )
+
+    // 2. Existing JSON escapes (\n, \", \\, \u001b, \u4e2d, UTF-16 surrogate pair \uD83D\uDE00) must NOT double-escape.
+    let esc_in = "{\"fields\":[{\"key\":\"msg\",\"value\":\"line1\\n\\\"quoted\\\"\\\\slash \\u001b \\u4e2d \\uD83D\\uDE00 token=raw_tok_456\"}]}"
+    let (esc_out, esc_audit) = sanitize_report_payload(esc_in, pol)
+    assert_eq(esc_audit.redacted_count, 1)
+    assert_eq(
+        esc_out,
+        "{\"fields\":[{\"key\":\"msg\",\"value\":\"line1\\n\\\"quoted\\\"\\\\slash \\u001b 中 😀 token=[REDACTED]\"}]}",
+    )
+
+    // 3. Unmodified field preserves original \uXXXX encoding verbatim (fast path).
+    let unchanged_in = "{\"fields\":[{\"key\":\"msg\",\"value\":\"ok \\u4e2d\"}]}"
+    let (unchanged_out, unchanged_audit) = sanitize_report_payload(unchanged_in, pol)
+    assert_eq(unchanged_audit.redacted_count, 0)
+    assert_eq(unchanged_out, unchanged_in)
+
+    // 4. Quoted KV secret redaction is strictly idempotent on complete markers...
+    let (q1, q1_changed) = scrub_text_patterns("{\"password\":\"hunter2_secret\"}", pol)
+    assert(q1_changed)
+    assert_eq(q1, "{\"password\":\"[REDACTED]\"}")
+    let (q2, q2_changed) = scrub_text_patterns(q1, pol)
+    assert(!q2_changed)
+    assert_eq(q2, "{\"password\":\"[REDACTED]\"}")
+    let (q2_rep, q2_audit) = sanitize_report_payload(q1, pol)
+    assert_eq(q2_audit.redacted_count, 0)
+    assert_eq(q2_rep, "{\"password\":\"[REDACTED]\"}")
+
+    // 5. ...and NEVER bypassed by trailing secret text after a marker prefix!
+    let (bypass1, b1_changed) = scrub_text_patterns("{\"password\":\"[REDACTED] real_secret\"}", pol)
+    assert(b1_changed)
+    assert_eq(bypass1, "{\"password\":\"[REDACTED]\"}")
+
+    let (bypass2, b2_changed) = scrub_text_patterns("{\"password\":\"[REDACTED] real_secret [x]\"}", pol)
+    assert(b2_changed)
+    assert_eq(bypass2, "{\"password\":\"[REDACTED]\"}")
 }

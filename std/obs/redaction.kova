@@ -446,6 +446,9 @@ fn match_kv_secret_end(text: String, pos: i64, n: i64) -> (i64, i64) {
             }
         }
         if end > val_start {
+            if is_complete_redaction_marker(text, val_start, end) {
+                return (-1, -1)
+            }
             return (val_start, end)
         }
         return (-1, -1)
@@ -829,6 +832,164 @@ fn find_json_string_end(text: String, quote_start: i64, n: i64) -> i64 {
     return -1
 }
 
+@no_suspend
+fn is_complete_redaction_marker(text: String, start: i64, end: i64) -> bool {
+    let len = end - start
+    if len < 10 || byte_at(text, end - 1) != 93 {
+        return false
+    }
+    let mut has_prefix = false
+    if starts_with_ci(text, start, "[redacted") {
+        if len >= 10 { has_prefix = true }
+    } else if starts_with_ci(text, start, "[rejected:") {
+        if len >= 11 { has_prefix = true }
+    }
+    if !has_prefix {
+        return false
+    }
+    let mut k = start + 1
+    while k < end - 1 {
+        let ch = byte_at(text, k)
+        if ch == 93 || ch <= 32 {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+@no_suspend
+fn hex_digit_lower(v: i64) -> u8 {
+    if v < 10 {
+        return builtin.truncate[u8](48 + v)
+    }
+    return builtin.truncate[u8](87 + v)
+}
+
+@no_suspend
+fn parse_hex_digit(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+@no_suspend
+fn parse_hex4(text: String, pos: i64, n: i64) -> i64 {
+    if pos + 4 > n { return -1 }
+    let d0 = parse_hex_digit(byte_at(text, pos))
+    let d1 = parse_hex_digit(byte_at(text, pos + 1))
+    let d2 = parse_hex_digit(byte_at(text, pos + 2))
+    let d3 = parse_hex_digit(byte_at(text, pos + 3))
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { return -1 }
+    return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+fn append_utf8_codepoint(mut buf: Bytes, cp: i64) -> void {
+    if cp <= 0x7F {
+        let _ = buf.push_byte(builtin.truncate[u8](cp))
+    } else if cp <= 0x7FF {
+        let _ = buf.push_byte(builtin.truncate[u8](0xC0 | (cp >> 6)))
+        let _ = buf.push_byte(builtin.truncate[u8](0x80 | (cp & 0x3F)))
+    } else if cp <= 0xFFFF {
+        let _ = buf.push_byte(builtin.truncate[u8](0xE0 | (cp >> 12)))
+        let _ = buf.push_byte(builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3F)))
+        let _ = buf.push_byte(builtin.truncate[u8](0x80 | (cp & 0x3F)))
+    } else if cp <= 0x10FFFF {
+        let _ = buf.push_byte(builtin.truncate[u8](0xF0 | (cp >> 18)))
+        let _ = buf.push_byte(builtin.truncate[u8](0x80 | ((cp >> 12) & 0x3F)))
+        let _ = buf.push_byte(builtin.truncate[u8](0x80 | ((cp >> 6) & 0x3F)))
+        let _ = buf.push_byte(builtin.truncate[u8](0x80 | (cp & 0x3F)))
+    }
+}
+
+fn unescape_json_string(raw: String) -> String {
+    let n = byte_len(raw)
+    let mut has_esc = false
+    let mut scan: i64 = 0
+    while scan < n {
+        if byte_at(raw, scan) == 92 {
+            has_esc = true
+            break
+        }
+        scan += 1
+    }
+    if !has_esc {
+        return raw
+    }
+    let mut buf = Bytes.new()
+    defer buf.drop()
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(raw, i)
+        if ch == 92 && i + 1 < n {
+            let esc = byte_at(raw, i + 1)
+            if esc == 34 {
+                let _ = buf.push_byte(builtin.truncate[u8](34))
+                i += 2
+            } else if esc == 92 {
+                let _ = buf.push_byte(builtin.truncate[u8](92))
+                i += 2
+            } else if esc == 47 {
+                let _ = buf.push_byte(builtin.truncate[u8](47))
+                i += 2
+            } else if esc == 98 {
+                let _ = buf.push_byte(builtin.truncate[u8](8))
+                i += 2
+            } else if esc == 102 {
+                let _ = buf.push_byte(builtin.truncate[u8](12))
+                i += 2
+            } else if esc == 110 {
+                let _ = buf.push_byte(builtin.truncate[u8](10))
+                i += 2
+            } else if esc == 114 {
+                let _ = buf.push_byte(builtin.truncate[u8](13))
+                i += 2
+            } else if esc == 116 {
+                let _ = buf.push_byte(builtin.truncate[u8](9))
+                i += 2
+            } else if esc == 117 {
+                let cp = parse_hex4(raw, i + 2, n)
+                if cp >= 0 {
+                    if cp >= 0xD800 && cp <= 0xDBFF {
+                        if i + 12 <= n && byte_at(raw, i + 6) == 92 && byte_at(raw, i + 7) == 117 {
+                            let lo = parse_hex4(raw, i + 8, n)
+                            if lo >= 0xDC00 && lo <= 0xDFFF {
+                                let full = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+                                append_utf8_codepoint(mut buf, full)
+                                i += 12
+                                continue
+                            }
+                        }
+                        append_utf8_codepoint(mut buf, 0xFFFD)
+                        i += 6
+                    } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                        append_utf8_codepoint(mut buf, 0xFFFD)
+                        i += 6
+                    } else {
+                        append_utf8_codepoint(mut buf, cp)
+                        i += 6
+                    }
+                } else {
+                    let _ = buf.push_byte(builtin.truncate[u8](92))
+                    i += 1
+                }
+            } else {
+                let _ = buf.push_byte(builtin.truncate[u8](92))
+                let _ = buf.push_byte(builtin.truncate[u8](esc))
+                i += 2
+            }
+        } else {
+            let _ = buf.push_byte(builtin.truncate[u8](ch))
+            i += 1
+        }
+    }
+    return match buf.to_str() {
+        Ok(s) => s,
+        Err(_) => raw,
+    }
+}
+
 fn append_json_escaped(mut buf: Bytes, text: String) -> void {
     let n = byte_len(text)
     let mut i: i64 = 0
@@ -838,12 +999,20 @@ fn append_json_escaped(mut buf: Bytes, text: String) -> void {
             let _ = buf.append_str("\\\"")
         } else if ch == 92 {
             let _ = buf.append_str("\\\\")
+        } else if ch == 8 {
+            let _ = buf.append_str("\\b")
+        } else if ch == 12 {
+            let _ = buf.append_str("\\f")
         } else if ch == 10 {
             let _ = buf.append_str("\\n")
         } else if ch == 13 {
             let _ = buf.append_str("\\r")
         } else if ch == 9 {
             let _ = buf.append_str("\\t")
+        } else if ch >= 0 && ch < 32 {
+            let _ = buf.append_str("\\u00")
+            let _ = buf.push_byte(hex_digit_lower((ch >> 4) & 15))
+            let _ = buf.push_byte(hex_digit_lower(ch & 15))
         } else {
             let _ = buf.push_byte(builtin.truncate[u8](ch))
         }
@@ -876,8 +1045,9 @@ fn scrub_report_json_fields(payload: String, policy: RedactionPolicy) -> (String
                 if v_end >= v_start {
                     let k = byte_slice(payload, k_start, k_end)
                     let v = byte_slice(payload, v_start, v_end)
-                    let out = sanitize_attr(k, v, policy)
-                    if out.redacted || out.truncated || out.rejected || out.value != v {
+                    let raw_v = unescape_json_string(v)
+                    let out = sanitize_attr(k, raw_v, policy)
+                    if out.redacted || out.truncated || out.rejected || out.value != raw_v {
                         any_change = true
                         break
                     }
@@ -905,7 +1075,8 @@ fn scrub_report_json_fields(payload: String, policy: RedactionPolicy) -> (String
                 if v_end >= v_start {
                     let k = byte_slice(payload, k_start, k_end)
                     let v = byte_slice(payload, v_start, v_end)
-                    let out = sanitize_attr(k, v, policy)
+                    let raw_v = unescape_json_string(v)
+                    let out = sanitize_attr(k, raw_v, policy)
                     if out.redacted {
                         audit.redacted_count = audit.redacted_count.wrapping_add(1)
                         match out.action {
@@ -918,7 +1089,7 @@ fn scrub_report_json_fields(payload: String, policy: RedactionPolicy) -> (String
                     if out.truncated { audit.truncated_count = audit.truncated_count.wrapping_add(1) }
                     if out.rejected { audit.depth_rejected_count = audit.depth_rejected_count.wrapping_add(1) }
                     let _ = buf.append_str(byte_slice(payload, i, v_start))
-                    if out.redacted || out.truncated || out.rejected || out.value != v {
+                    if out.redacted || out.truncated || out.rejected || out.value != raw_v {
                         append_json_escaped(mut buf, out.value)
                     } else {
                         let _ = buf.append_str(v)
