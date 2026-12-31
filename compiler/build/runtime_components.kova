@@ -86,6 +86,7 @@ pub struct RuntimeLinkRequest {
     pub size_opt: bool = false,
     pub sanitizer: u32 = 0,
     pub lib_dir: String = "",
+    pub archive_layout: String = "",
     pub use_wasm_micro: bool = false,
 }
 
@@ -235,6 +236,17 @@ impl RuntimeComponentGraph {
         let mut si: i64 = 0
         while si < self.system_libs.len() {
             let sl = self.system_libs.index_get(si)
+            if sl == "-framework" {
+                if si + 1 >= self.system_libs.len() {
+                    return Err("runtime_components: dangling `-framework` in system_libs")
+                }
+                let fw_key = "framework:" + self.system_libs.index_get(si + 1)
+                if !sys_seen.insert(fw_key) {
+                    return Err("runtime_components: duplicate framework `" + self.system_libs.index_get(si + 1) + "`")
+                }
+                si += 2
+                continue
+            }
             if !sys_seen.insert(sl) {
                 return Err("runtime_components: duplicate system_lib `" + sl + "`")
             }
@@ -363,6 +375,25 @@ fn rc_push_unique(dst: DomainVec[String], value: String) {
         i += 1
     }
     dst.push(value)
+}
+
+fn rc_push_system_lib(dst: DomainVec[String], items: DomainVec[String], start_idx: i64) -> i64 {
+    let entry = items.index_get(start_idx)
+    if entry == "-framework" && start_idx + 1 < items.len() {
+        let fw_name = items.index_get(start_idx + 1)
+        let mut i: i64 = 1
+        while i < dst.len() {
+            if dst.index_get(i - 1) == "-framework" && dst.index_get(i) == fw_name {
+                return start_idx + 2
+            }
+            i += 1
+        }
+        dst.push("-framework")
+        dst.push(fw_name)
+        return start_idx + 2
+    }
+    rc_push_unique(dst, entry)
+    return start_idx + 1
 }
 
 fn rc_push_dll_unique(dst: DomainVec[DllManifestEntry], name: String, kind: String,
@@ -631,6 +662,9 @@ fn rc_validate_request(target: RuntimeTargetSpec, req: RuntimeLinkRequest) -> Re
     if req.crt_mode != "" && req.crt_mode != "static" && req.crt_mode != "system-ucrt" {
         return Err("runtime_components: invalid crt_mode `" + req.crt_mode + "`")
     }
+    if req.archive_layout != "" && req.archive_layout != "build" && req.archive_layout != "installed" {
+        return Err("runtime_components: invalid archive_layout `" + req.archive_layout + "`")
+    }
     if req.crt_mode == "system-ucrt" && !target.is_windows {
         return Err("runtime_components: crt_mode=system-ucrt is only supported on Windows targets")
     }
@@ -654,17 +688,19 @@ fn rc_validate_request(target: RuntimeTargetSpec, req: RuntimeLinkRequest) -> Re
     return Ok(void)
 }
 
-fn rc_resolve_allocator(target: RuntimeTargetSpec, req: RuntimeLinkRequest) -> String {
+fn rc_resolve_allocator(target: RuntimeTargetSpec, req: RuntimeLinkRequest,
+                        effective_static_musl: bool) -> String {
     if req.allocator_mode == "mimalloc" { return "mimalloc" }
     if req.allocator_mode == "system" { return "system" }
-    if target.is_linux && target.is_static_musl && !req.size_opt &&
+    if target.is_linux && effective_static_musl && !req.size_opt &&
        !req.compact_rt && req.sanitizer == 0 {
         return "mimalloc"
     }
     return "system"
 }
 
-fn rc_resolve_crt_mode(target: RuntimeTargetSpec, req: RuntimeLinkRequest) -> String {
+fn rc_resolve_crt_mode(target: RuntimeTargetSpec, req: RuntimeLinkRequest,
+                       effective_static_musl: bool) -> String {
     if target.is_macos { return "libSystem" }
     if target.is_android { return "bionic" }
     if target.is_wasm {
@@ -673,16 +709,22 @@ fn rc_resolve_crt_mode(target: RuntimeTargetSpec, req: RuntimeLinkRequest) -> St
     if target.is_windows {
         return if req.crt_mode == "system-ucrt" { "system-ucrt" } else { "static" }
     }
-    if target.is_static_musl { return "musl" }
+    if effective_static_musl { return "musl" }
+    if target.abi == "musl" { return "dynamic" }
     return "glibc"
 }
 
-fn rc_archive_name(target: RuntimeTargetSpec, unix_name: String, win_name: String) -> String {
-    return if target.is_windows { win_name } else { unix_name }
+fn rc_archive_name(target: RuntimeTargetSpec, req: RuntimeLinkRequest,
+                   unix_name: String, win_build_name: String) -> String {
+    if target.is_windows && req.archive_layout != "installed" {
+        return win_build_name
+    }
+    return unix_name
 }
 
-fn rc_append_linux_system_libs(rt_node: RuntimeComponentNode, target: RuntimeTargetSpec, req: RuntimeLinkRequest) {
-    if target.is_static_musl {
+fn rc_append_linux_system_libs(rt_node: RuntimeComponentNode, effective_static_musl: bool,
+                               req: RuntimeLinkRequest) {
+    if effective_static_musl {
         rt_node.system_libs.push("libunwind.a")
         rt_node.system_libs.push("-lc")
         rt_node.system_libs.push("libcompiler_rt.a")
@@ -753,6 +795,20 @@ fn rc_build_wasm_nodes(nodes: DomainVec[RuntimeComponentNode], target: RuntimeTa
                                 req.lib_dir, true, "", false, false)
     let math_node = rc_new_node("rt_math", ComponentKind.StaticArchive,
                                 "libkova_rt_math" + suffix, req.lib_dir, false, "", false, false)
+    // Match llvm_lower_link.kova: math follows micro/core.
+    core_node.deps.push("rt_math")
+    if req.use_wasm_micro {
+        let packs: [6]String = ["collections", "bytes", "err", "json", "debug", "task"]
+        let mut pi: i64 = 0
+        while pi < 6 {
+            let p = packs[pi]
+            let pack_node = rc_new_node("rt_" + p, ComponentKind.StaticArchive,
+                                        "libkova_rt_" + p + suffix, req.lib_dir, true, "", false, false)
+            pack_node.deps.push(core_id)
+            nodes.push(pack_node)
+            pi += 1
+        }
+    }
     if target.is_wasip2 {
         let wasi_node = rc_new_node("rt_wasip2", ComponentKind.StaticArchive,
                                     "libkova_rt_wasip2.a", req.lib_dir, true, "", false, false)
@@ -790,36 +846,78 @@ fn rc_dll_kind(target: RuntimeTargetSpec) -> String {
     return "so"
 }
 
-pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[RuntimeComponentGraph, String] {
-    let target = parse_runtime_target(req.triple, req.libc_mode)?
-    rc_validate_request(target, req)?
-    let allocator = rc_resolve_allocator(target, req)
-    let crt_mode = rc_resolve_crt_mode(target, req)
+fn rc_append_obs_roots(linker_args: DomainVec[String], target: RuntimeTargetSpec) {
+    let syms: [9]String = [
+        "kova_obs_ring_init", "kova_obs_ring_shutdown", "kova_obs_ring_acquire_worker",
+        "kova_obs_emit_slot", "kova_obs_ring_freeze", "kova_obs_ring_decode_file",
+        "kova_obs_slot_expand_v1", "kova_obs_ring_worker_path", "kova_obs_ring_mapped_bytes",
+    ]
+    let mut i: i64 = 0
+    while i < 9 {
+        let sym = syms[i]
+        if target.is_windows {
+            linker_args.push("/include:" + sym)
+        } else {
+            linker_args.push("-u")
+            linker_args.push(if target.is_macos { "_" + sym } else { sym })
+        }
+        i += 1
+    }
+}
 
-    let mut nodes = DomainVec[RuntimeComponentNode].with_capacity(8)
+pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[RuntimeComponentGraph, String] {
+    let parsed_target = parse_runtime_target(req.triple, req.libc_mode)?
+    rc_validate_request(parsed_target, req)?
+    // Effective static-musl linkage applies only to non-shared, non-sanitizer Linux executables.
+    let effective_static_musl = parsed_target.is_linux && parsed_target.is_static_musl &&
+                                !req.shared_lib && req.sanitizer == 0
+    let target = RuntimeTargetSpec {
+        kind: parsed_target.kind,
+        triple: parsed_target.triple,
+        os: parsed_target.os,
+        arch: parsed_target.arch,
+        abi: parsed_target.abi,
+        api_level: parsed_target.api_level,
+        is_macos: parsed_target.is_macos,
+        is_linux: parsed_target.is_linux,
+        is_static_musl: effective_static_musl,
+        is_windows: parsed_target.is_windows,
+        is_android: parsed_target.is_android,
+        is_wasm: parsed_target.is_wasm,
+        is_wasip2: parsed_target.is_wasip2,
+    }
+    let allocator = rc_resolve_allocator(target, req, effective_static_musl)
+    let crt_mode = rc_resolve_crt_mode(target, req, effective_static_musl)
+
+    let mut nodes = DomainVec[RuntimeComponentNode].with_capacity(12)
     let mut graph_ok = false
     defer {
         if !graph_ok { rc_destroy_nodes(nodes) }
     }
+
+    let mut use_debug_dylib = false
+    let mut need_core = false
 
     if target.is_wasm {
         rc_build_wasm_nodes(nodes, target, req)
     } else if target.is_android {
         rc_build_android_nodes(nodes, target, req)
     } else {
-        let use_debug_dylib = target.is_macos && req.debug_dylib && !req.shared_lib &&
-                              !req.compact_rt && allocator != "mimalloc" && req.sanitizer == 0
+        use_debug_dylib = target.is_macos && req.debug_dylib && !req.shared_lib &&
+                          !req.compact_rt && allocator != "mimalloc" && req.sanitizer == 0
+        let merged_windows_sdk = target.is_windows && req.archive_layout == "installed"
+        need_core = req.include_rt_core && !use_debug_dylib && !merged_windows_sdk
         let rt_name = if use_debug_dylib {
             "libkova_rt.dylib"
         } else {
-            rc_archive_name(target, "libkova_rt.a", "kova_rt.lib")
+            rc_archive_name(target, req, "libkova_rt.a", "kova_rt.lib")
         }
         let rt_kind = if use_debug_dylib {
             ComponentKind.SharedLibrary
         } else {
             ComponentKind.StaticArchive
         }
-        let rt_rescan = target.is_linux && req.include_rt_core && !use_debug_dylib
+        let rt_rescan = target.is_linux && need_core
         let rt_node = rc_new_node("rt", rt_kind, rt_name, req.lib_dir, true, "",
                                   req.shared_lib && !use_debug_dylib, rt_rescan)
         if use_debug_dylib {
@@ -830,16 +928,15 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
         } else if target.is_windows {
             rc_append_windows_system_libs(rt_node, crt_mode, req.include_tls)
         } else if target.is_linux {
-            rc_append_linux_system_libs(rt_node, target, req)
+            rc_append_linux_system_libs(rt_node, effective_static_musl, req)
         }
 
-        let need_core = req.include_rt_core && !use_debug_dylib
         if need_core {
             rt_node.deps.push("rt_core")
             let core_node = rc_new_node(
                 "rt_core",
                 ComponentKind.StaticArchive,
-                rc_archive_name(target, "libkova_rt_core.a", "kova_rt_core.lib"),
+                rc_archive_name(target, req, "libkova_rt_core.a", "kova_rt_core.lib"),
                 req.lib_dir,
                 true,
                 "",
@@ -853,7 +950,7 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
             let compact_node = rc_new_node(
                 "rt_compact",
                 ComponentKind.StaticArchive,
-                rc_archive_name(target, "libkova_rt_compact.a", "kova_rt_compact.lib"),
+                rc_archive_name(target, req, "libkova_rt_compact.a", "kova_rt_compact.lib"),
                 req.lib_dir,
                 true,
                 "",
@@ -868,7 +965,7 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
             let mimalloc_node = rc_new_node(
                 "mimalloc",
                 ComponentKind.StaticArchive,
-                rc_archive_name(target, "libkova_rt_alloc_mimalloc.a", "kova_rt_alloc_mimalloc.lib"),
+                rc_archive_name(target, req, "libkova_rt_alloc_mimalloc.a", "kova_rt_alloc_mimalloc.lib"),
                 req.lib_dir,
                 true,
                 "keel_mem_sys_pal_alloc",
@@ -883,19 +980,46 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
             let crypto_node = rc_new_node(
                 "rt_crypto",
                 ComponentKind.StaticArchive,
-                rc_archive_name(target, "libkova_crypto_rt.a", "kova_crypto_rt.lib"),
+                rc_archive_name(target, req, "libkova_crypto_rt.a", "kova_crypto_rt.lib"),
                 req.lib_dir,
                 true,
                 "",
                 req.shared_lib,
                 false,
             )
+            if use_debug_dylib && req.include_obs {
+                let obs_full = rc_new_node(
+                    "rt_obs_full",
+                    ComponentKind.StaticArchive,
+                    "libkova_rt.a",
+                    req.lib_dir,
+                    true,
+                    "",
+                    false,
+                    false,
+                )
+                crypto_node.deps.push("rt_obs_full")
+                nodes.push(obs_full)
+            }
             rt_node.deps.push("rt_crypto")
             nodes.push(crypto_node)
+        } else if use_debug_dylib && req.include_obs {
+            let obs_full = rc_new_node(
+                "rt_obs_full",
+                ComponentKind.StaticArchive,
+                "libkova_rt.a",
+                req.lib_dir,
+                true,
+                "",
+                false,
+                false,
+            )
+            rt_node.deps.push("rt_obs_full")
+            nodes.push(obs_full)
         }
 
         if req.include_tls {
-            if target.is_static_musl {
+            if effective_static_musl {
                 let tls_node = rc_new_node(
                     "rt_tls",
                     ComponentKind.StaticArchive,
@@ -903,14 +1027,37 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
                     req.lib_dir,
                     true,
                     "",
-                    req.shared_lib,
+                    false,
                     false,
                 )
+                let ssl_node = rc_new_node(
+                    "rt_ssl",
+                    ComponentKind.StaticArchive,
+                    "libssl.a",
+                    req.lib_dir,
+                    true,
+                    "",
+                    false,
+                    false,
+                )
+                let libcrypto_node = rc_new_node(
+                    "rt_libcrypto",
+                    ComponentKind.StaticArchive,
+                    "libcrypto.a",
+                    req.lib_dir,
+                    true,
+                    "",
+                    false,
+                    false,
+                )
+                tls_node.deps.push("rt_ssl")
+                tls_node.deps.push("rt_libcrypto")
                 tls_node.deps.push("rt")
-                if req.include_crypto {
-                    tls_node.deps.push("rt_crypto")
-                }
+                ssl_node.deps.push("rt_libcrypto")
+                libcrypto_node.deps.push("rt")
                 nodes.push(tls_node)
+                nodes.push(ssl_node)
+                nodes.push(libcrypto_node)
             } else if target.is_windows {
                 let tls_node = rc_new_node(
                     "rt_tls",
@@ -938,7 +1085,8 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
                     false,
                 )
                 tls_node.deps.push("rt")
-                tls_node.system_libs.push("-framework Security")
+                tls_node.system_libs.push("-framework")
+                tls_node.system_libs.push("Security")
                 nodes.push(tls_node)
             } else if target.is_linux {
                 let tls_node = rc_new_node(
@@ -967,7 +1115,16 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
     let link_order = compute_topological_link_order(nodes)?
     let mut system_libs = DomainVec[String].with_capacity(12)
     let mut dll_manifest = DomainVec[DllManifestEntry].with_capacity(12)
-    let mut linker_args = DomainVec[String].with_capacity(24)
+    let mut linker_args = DomainVec[String].with_capacity(32)
+
+    if target.is_windows && crt_mode == "system-ucrt" {
+        linker_args.push("/NODEFAULTLIB:libcmt.lib")
+        linker_args.push("/NODEFAULTLIB:libvcruntime.lib")
+        linker_args.push("/NODEFAULTLIB:libucrt.lib")
+    }
+    if req.include_obs && !target.is_wasm {
+        rc_append_obs_roots(linker_args, target)
+    }
 
     let dkind = rc_dll_kind(target)
     let mut oi: i64 = 0
@@ -1000,11 +1157,30 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
                         }
                     }
                     linker_args.push(n.artifact_path)
+                    // Linux split-archive rescan: repeat mimalloc (if active) + rt
+                    // immediately after rt_core and BEFORE rt_crypto.
+                    if target.is_linux && need_core && !use_debug_dylib && n.id == "rt_core" {
+                        let mut ri: i64 = 0
+                        while ri < nodes.len() {
+                            let rn = nodes.index_get(ri)
+                            if rn.id == "mimalloc" {
+                                linker_args.push(rn.artifact_path)
+                            }
+                            ri += 1
+                        }
+                        ri = 0
+                        while ri < nodes.len() {
+                            let rn = nodes.index_get(ri)
+                            if rn.id == "rt" && rn.rescan_group {
+                                linker_args.push(rn.artifact_path)
+                            }
+                            ri += 1
+                        }
+                    }
                 }
                 let mut si: i64 = 0
                 while si < n.system_libs.len() {
-                    rc_push_unique(system_libs, n.system_libs.index_get(si))
-                    si += 1
+                    si = rc_push_system_lib(system_libs, n.system_libs, si)
                 }
                 let mut di: i64 = 0
                 while di < n.dll_deps.len() {
@@ -1016,26 +1192,6 @@ pub fn resolve_runtime_component_graph(req: RuntimeLinkRequest) -> Result[Runtim
             ni += 1
         }
         oi += 1
-    }
-
-    // Linux split-archive rescan: repeat mimalloc (if active) + rt after rt_core.
-    if target.is_linux && req.include_rt_core && !req.debug_dylib {
-        let mut ni: i64 = 0
-        while ni < nodes.len() {
-            let n = nodes.index_get(ni)
-            if n.id == "mimalloc" {
-                linker_args.push(n.artifact_path)
-            }
-            ni += 1
-        }
-        ni = 0
-        while ni < nodes.len() {
-            let n = nodes.index_get(ni)
-            if n.id == "rt" && n.rescan_group {
-                linker_args.push(n.artifact_path)
-            }
-            ni += 1
-        }
     }
 
     let mut sl_i: i64 = 0

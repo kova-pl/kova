@@ -17,6 +17,24 @@ fn find_arg_index(args: DomainVec[String], needle: String) -> i64 {
     return -1
 }
 
+fn find_pair_index(args: DomainVec[String], first: String, second: String) -> i64 {
+    let mut i: i64 = 1
+    while i < args.len() {
+        if args.index_get(i - 1) == first && args.index_get(i) == second { return i - 1 }
+        i += 1
+    }
+    return -1
+}
+
+fn find_arg_index_from(args: DomainVec[String], needle: String, start: i64) -> i64 {
+    let mut i: i64 = start
+    while i < args.len() {
+        if args.index_get(i) == needle { return i }
+        i += 1
+    }
+    return -1
+}
+
 fn find_order_index(order: DomainVec[String], needle: String) -> i64 {
     return find_arg_index(order, needle)
 }
@@ -52,7 +70,11 @@ fn test_macos_arm64() {
     assert(g.has_component("rt_crypto"))
     assert(g.has_component("rt_tls"))
     assert(g.has_system_lib("-lSystem"))
-    assert(g.has_system_lib("-framework Security"))
+    assert(g.has_system_lib("-framework"))
+    assert(g.has_system_lib("Security"))
+    assert(find_pair_index(g.system_libs, "-framework", "Security") >= 0)
+    assert(find_pair_index(g.linker_args, "-framework", "Security") >= 0)
+    assert(find_arg_index(g.linker_args, "-framework Security") == -1)
     assert(find_order_index(g.link_order, "rt_compact") < find_order_index(g.link_order, "rt"))
     assert(find_order_index(g.link_order, "rt") < find_order_index(g.link_order, "rt_core"))
     assert(find_arg_index(g.linker_args, "Security.framework") == -1)
@@ -79,7 +101,30 @@ fn test_macos_arm64() {
     defer dbg.destroy()
     assert(dbg.has_dll("libkova_rt.dylib"))
     assert(!dbg.has_component("rt_core"))
+    assert(!dbg.has_component("rt_obs_full"))
     assert(find_arg_index(dbg.linker_args, "libkova_rt.dylib") >= 0)
+    assert(find_arg_index(dbg.linker_args, "libkova_rt.a") == -1)
+
+    // P1-8: include_obs roots all 9 recorder symbols and appends libkova_rt.a in debug_dylib mode.
+    let dbg_obs = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "aarch64-apple-darwin",
+        debug_dylib: true,
+        include_crypto: true,
+        include_obs: true,
+    }) catch {
+        assert_msg(false, "macOS debug dylib + obs graph failed")
+        return
+    }
+    defer dbg_obs.destroy()
+    let obs_root = find_pair_index(dbg_obs.linker_args, "-u", "_kova_obs_ring_init")
+    let obs_end = find_pair_index(dbg_obs.linker_args, "-u", "_kova_obs_ring_mapped_bytes")
+    let dylib_idx = find_arg_index(dbg_obs.linker_args, "libkova_rt.dylib")
+    let crypto_idx = find_arg_index(dbg_obs.linker_args, "libkova_crypto_rt.a")
+    let full_idx = find_arg_index(dbg_obs.linker_args, "libkova_rt.a")
+    assert(obs_root >= 0 && obs_end > obs_root)
+    assert(obs_end < dylib_idx)
+    assert(dylib_idx < crypto_idx && crypto_idx < full_idx)
+    assert(dbg_obs.has_component("rt_obs_full"))
 }
 
 @test("KOV-2174 Linux static-musl selects mimalloc and static TLS with zero DLLs")
@@ -98,14 +143,30 @@ fn test_linux_static_musl() {
     assert_eq(g.crt_mode, "musl")
     assert(g.has_component("mimalloc"))
     assert(g.has_component("rt_tls"))
+    assert(g.has_component("rt_ssl"))
+    assert(g.has_component("rt_libcrypto"))
     assert(g.has_component("rt"))
     assert(g.has_component("rt_core"))
     assert(g.has_component("rt_crypto"))
     assert_eq(g.dll_manifest.len(), 0)
     assert(find_order_index(g.link_order, "mimalloc") < find_order_index(g.link_order, "rt"))
-    assert(find_order_index(g.link_order, "rt_tls") < find_order_index(g.link_order, "rt"))
+    assert(find_order_index(g.link_order, "rt_tls") < find_order_index(g.link_order, "rt_ssl"))
+    assert(find_order_index(g.link_order, "rt_ssl") < find_order_index(g.link_order, "rt_libcrypto"))
+    assert(find_order_index(g.link_order, "rt_libcrypto") < find_order_index(g.link_order, "rt"))
     assert(find_arg_index(g.linker_args, "keel_mem_sys_pal_alloc") >= 0)
-    assert(find_arg_index(g.linker_args, "libkova_rt_tls_static.a") >= 0)
+    let tls_i = find_arg_index(g.linker_args, "libkova_rt_tls_static.a")
+    let ssl_i = find_arg_index(g.linker_args, "libssl.a")
+    let lcrypto_i = find_arg_index(g.linker_args, "libcrypto.a")
+    let mi1_i = find_arg_index(g.linker_args, "libkova_rt_alloc_mimalloc.a")
+    let rt1_i = find_arg_index(g.linker_args, "libkova_rt.a")
+    let core_i = find_arg_index(g.linker_args, "libkova_rt_core.a")
+    let mi2_i = find_arg_index_from(g.linker_args, "libkova_rt_alloc_mimalloc.a", core_i + 1)
+    let rt2_i = find_arg_index_from(g.linker_args, "libkova_rt.a", core_i + 1)
+    let kcrypto_i = find_arg_index(g.linker_args, "libkova_crypto_rt.a")
+    // P1-1 + P1-6: static TLS -> ssl -> libcrypto -> rt -> rt_core -> [mimalloc, rt rescan] -> rt_crypto.
+    assert(tls_i >= 0 && tls_i < ssl_i && ssl_i < lcrypto_i && lcrypto_i < rt1_i)
+    assert(mi1_i >= 0 && mi1_i < rt1_i && rt1_i < core_i)
+    assert(core_i < mi2_i && mi2_i < rt2_i && rt2_i < kcrypto_i)
     assert(g.has_system_lib("-lc"))
     assert(g.has_system_lib("libcompiler_rt.a"))
     verify_json_valid(g.to_json())
@@ -126,13 +187,14 @@ fn test_linux_static_musl() {
     assert(!g_arm.has_component("mimalloc"))
 }
 
-@test("KOV-2174 Linux glibc shared library hides archives and exports DLL manifest")
+@test("KOV-2174 Linux glibc shared library and shared musl disable static-musl deps")
 fn test_linux_glibc() {
     let g = resolve_runtime_component_graph(RuntimeLinkRequest {
         triple: "x86_64-unknown-linux-gnu",
         shared_lib: true,
         include_tls: true,
         include_crypto: true,
+        include_obs: true,
     }) catch {
         assert_msg(false, "linux glibc shared graph failed")
         return
@@ -149,7 +211,37 @@ fn test_linux_glibc() {
     assert(g.has_dll("libcrypto.so.3"))
     assert(find_arg_index(g.linker_args, "--exclude-libs=libkova_rt.a") >= 0)
     assert(find_arg_index(g.linker_args, "libssl.so.3") == -1)
+    assert(find_pair_index(g.linker_args, "-u", "kova_obs_ring_init") >= 0)
+    assert(find_pair_index(g.linker_args, "-u", "kova_obs_ring_init") < find_arg_index(g.linker_args, "libkova_rt.a"))
+    let core_i = find_arg_index(g.linker_args, "libkova_rt_core.a")
+    let rescan_i = find_arg_index_from(g.linker_args, "libkova_rt.a", core_i + 1)
+    let crypto_i = find_arg_index(g.linker_args, "libkova_crypto_rt.a")
+    assert(core_i >= 0 && core_i < rescan_i && rescan_i < crypto_i)
     verify_json_valid(g.to_json())
+
+    // P1-7: libc_mode="musl" with shared_lib=true must NOT select static-musl deps.
+    let g_sm = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "x86_64-unknown-linux-gnu",
+        libc_mode: "musl",
+        shared_lib: true,
+        include_tls: true,
+        include_crypto: true,
+    }) catch {
+        assert_msg(false, "linux shared musl graph failed")
+        return
+    }
+    defer g_sm.destroy()
+    assert(!g_sm.target.is_static_musl)
+    assert_eq(g_sm.target.abi, "musl")
+    assert_eq(g_sm.crt_mode, "dynamic")
+    assert_eq(g_sm.allocator, "system")
+    assert(!g_sm.has_component("mimalloc"))
+    assert(!g_sm.has_component("rt_ssl"))
+    assert(find_arg_index(g_sm.linker_args, "libkova_rt_tls_static.a") == -1)
+    assert(g_sm.has_system_lib("-lpthread"))
+    assert(g_sm.has_dll("libc.so.6"))
+    assert(g_sm.has_dll("libpthread.so.0"))
+    assert(g_sm.has_dll("libssl.so.3"))
 }
 
 @test("KOV-2174 Windows MSVC static CRT and system-ucrt DLL manifests")
@@ -182,6 +274,7 @@ fn test_windows_msvc() {
         triple: "x86_64-pc-windows-msvc",
         crt_mode: "system-ucrt",
         include_tls: false,
+        include_obs: true,
     }) catch {
         assert_msg(false, "windows system-ucrt graph failed")
         return
@@ -192,6 +285,34 @@ fn test_windows_msvc() {
     assert(g_ucrt.has_dll("ucrtbase.dll"))
     assert(g_ucrt.has_dll("vcruntime140.dll"))
     assert(!g_ucrt.has_dll("secur32.dll"))
+    // P1-4: /NODEFAULTLIB static CRT exclusions precede runtime archives.
+    let nd_cmt = find_arg_index(g_ucrt.linker_args, "/NODEFAULTLIB:libcmt.lib")
+    let nd_vc = find_arg_index(g_ucrt.linker_args, "/NODEFAULTLIB:libvcruntime.lib")
+    let nd_ucrt = find_arg_index(g_ucrt.linker_args, "/NODEFAULTLIB:libucrt.lib")
+    let rt_win = find_arg_index(g_ucrt.linker_args, "kova_rt.lib")
+    assert(nd_cmt >= 0 && nd_vc >= 0 && nd_ucrt >= 0)
+    assert(nd_cmt < rt_win && nd_vc < rt_win && nd_ucrt < rt_win)
+    // P1-8: Windows recorder symbol roots use /include:<sym>.
+    let obs_win = find_arg_index(g_ucrt.linker_args, "/include:kova_obs_ring_init")
+    assert(obs_win >= 0 && obs_win < rt_win)
+
+    // P1-3: Installed release SDK layout uses merged lib*.a names (no separate rt_core).
+    let g_inst = resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "x86_64-pc-windows-msvc",
+        archive_layout: "installed",
+        lib_dir: "C:/kova/lib",
+        allocator_mode: "mimalloc",
+        include_crypto: true,
+    }) catch {
+        assert_msg(false, "windows installed SDK graph failed")
+        return
+    }
+    defer g_inst.destroy()
+    assert(!g_inst.has_component("rt_core"))
+    assert(find_arg_index(g_inst.linker_args, "C:/kova/lib/libkova_rt.a") >= 0)
+    assert(find_arg_index(g_inst.linker_args, "C:/kova/lib/libkova_crypto_rt.a") >= 0)
+    assert(find_arg_index(g_inst.linker_args, "C:/kova/lib/libkova_rt_alloc_mimalloc.a") >= 0)
+    assert(find_arg_index(g_inst.linker_args, "C:/kova/lib/kova_rt_core.lib") == -1)
 }
 
 @test("KOV-2174 Android Bionic and WASM32/WASI-P2/WASM64 targets")
@@ -227,7 +348,18 @@ fn test_android_and_wasm() {
     assert(g_wasi.has_component("rt_math"))
     assert_eq(g_wasi.dll_manifest.len(), 0)
     assert_eq(g_wasi.system_libs.len(), 0)
-    assert(find_order_index(g_wasi.link_order, "rt_wasip2") < find_order_index(g_wasi.link_order, "rt"))
+    // P1-5: all 6 WASM helper packs precede micro, and math follows micro.
+    let micro_idx = find_order_index(g_wasi.link_order, "rt")
+    let math_idx = find_order_index(g_wasi.link_order, "rt_math")
+    assert(find_order_index(g_wasi.link_order, "rt_wasip2") < micro_idx)
+    assert(find_order_index(g_wasi.link_order, "rt_collections") < micro_idx)
+    assert(find_order_index(g_wasi.link_order, "rt_bytes") < micro_idx)
+    assert(find_order_index(g_wasi.link_order, "rt_err") < micro_idx)
+    assert(find_order_index(g_wasi.link_order, "rt_json") < micro_idx)
+    assert(find_order_index(g_wasi.link_order, "rt_debug") < micro_idx)
+    assert(find_order_index(g_wasi.link_order, "rt_task") < micro_idx)
+    assert(micro_idx < math_idx)
+    assert(find_arg_index(g_wasi.linker_args, "libkova_rt_collections_wasm32.a") < find_arg_index(g_wasi.linker_args, "libkova_rt_micro_wasm32.a"))
     verify_json_valid(g_wasi.to_json())
 
     let g_w64 = resolve_runtime_component_graph(RuntimeLinkRequest {
@@ -263,6 +395,10 @@ fn test_validation_and_cycles() {
         triple: "aarch64-apple-darwin",
         compact_rt: true,
         shared_lib: true,
+    }).is_err())
+    assert(resolve_runtime_component_graph(RuntimeLinkRequest {
+        triple: "x86_64-pc-windows-msvc",
+        archive_layout: "bogus",
     }).is_err())
     assert(parse_runtime_target("aarch64-linux-android19", "").is_err())
 
