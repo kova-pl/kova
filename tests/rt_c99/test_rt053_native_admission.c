@@ -264,6 +264,79 @@ static void cooperative_renewal(void) {
     kova_credit_destroy(&g);
 }
 
+typedef enum { DIRECT_YIELD, NESTED_DISPATCH, INLINE_CLEANUP } boundary_t;
+
+typedef struct {
+    kova_resource_group_t *a, *b;
+    boundary_t boundary;
+    keel_local_sched_t *nested;
+    bool ran_b;
+} renewal_t;
+
+static void eligible_peer(void *arg) {
+    renewal_t *test = arg;
+    check_owner(test->b);
+    kova_group_shared_t *s = test->a->shared;
+    CHECK(s->stats[0].throttled && s->stats[0].throttle_count == 1);
+    CHECK(s->cpu.debt_ns && !s->active_running && !s->cpu.outstanding_ns);
+    test->ran_b = true;
+}
+
+static void throttled_boundary(void *arg) {
+    renewal_t *test = arg;
+    check_owner(test->a);
+    uint64_t until = keel_monotonic_now_ns() + KOVA_CPU_MAX_NS;
+    while (keel_monotonic_now_ns() < until) {}
+    switch (test->boundary) {
+    case DIRECT_YIELD:
+        keel_coro_yield();
+        break;
+    case NESTED_DISPATCH:
+        CHECK(keel_local_sched_wait_idle(test->nested, 0));
+        break;
+    case INLINE_CLEANUP:
+        keel_sched_run_cleanup_inline(KEEL_CLEANUP_IO_DRAIN, check_owner, test->a);
+        break;
+    }
+    check_owner(test->a);
+    kova_group_shared_t *s = test->a->shared;
+    CHECK(test->ran_b && !s->stats[0].throttled && !s->cpu.debt_ns);
+    CHECK(s->active_running == 1 && s->cpu.outstanding_ns);
+}
+
+static void single_worker_renewal(boundary_t boundary) {
+    kova_group_shared_t sa, sb;
+    kova_resource_group_t a = policy(NULL, 1), b = policy(NULL, 2);
+    a.cpu_burst_ns = KOVA_CPU_MIN_NS;
+    a.cpu_rate_ns = KOVA_CPU_PERIOD_NS / 50;
+    CHECK(kova_credit_init(&a, &sa, 0) && kova_credit_init(&b, &sb, 0));
+    /* Local reservations run only on the draining thread. B cannot make
+     * progress through a spare or a handoff while A repays its debt. */
+    keel_local_sched_t *local = keel_local_sched_create(2);
+    renewal_t test = {.a = &a, .b = &b, .boundary = boundary};
+    if (boundary == NESTED_DISPATCH) {
+        test.nested = keel_local_sched_create(1);
+        void *peer;
+        CHECK(test.nested && kova_sched_prepare_group(NULL, test.nested, &b, 0, check_owner,
+                                                     &b, &peer) == KEEL_SPAWN_OK);
+        keel_sched_commit_spawn(peer);
+    }
+    void *first, *second;
+    CHECK(local && kova_sched_prepare_group(NULL, local, &a, 0, throttled_boundary, &test,
+                                           &first) == KEEL_SPAWN_OK);
+    CHECK(kova_sched_prepare_group(NULL, local, &b, 0, eligible_peer, &test,
+                                   &second) == KEEL_SPAWN_OK);
+    keel_sched_commit_spawn(first);
+    keel_sched_commit_spawn(second);
+    CHECK(keel_local_sched_wait_idle(local, 0));
+    CHECK(keel_local_sched_stats(local).completed_total == 2);
+    CHECK(a.refs == 1 && b.refs == 1 && !sa.active_running && !sb.active_running);
+    if (test.nested) keel_local_sched_destroy(test.nested);
+    keel_local_sched_destroy(local);
+    kova_credit_destroy(&b);
+    kova_credit_destroy(&a);
+}
+
 static void cleanup_under_zero_credit(void) {
     kova_group_shared_t root_state, state;
     kova_resource_group_t root = policy(NULL, 1), g = policy(&root, 2);
@@ -388,6 +461,9 @@ static void compensation(void) {
 
 int main(void) {
     cooperative_renewal();
+    single_worker_renewal(DIRECT_YIELD);
+    single_worker_renewal(NESTED_DISPATCH);
+    single_worker_renewal(INLINE_CLEANUP);
     inline_cleanup();
     deferred_cleanup();
     single_slot_dependency();

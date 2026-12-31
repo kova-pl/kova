@@ -72,6 +72,13 @@ static suspended_lease_t suspend_lease(void) {
     return saved;
 }
 
+static void wait_unleased(void) {
+    uint32_t idle = 0;
+    kova_sched_blocking_enter();
+    kova_sched_os_wait(&idle, 0, keel_monotonic_now_ns() + KOVA_CPU_BASE_NS);
+    kova_sched_blocking_leave();
+}
+
 static void resume_lease(suspended_lease_t saved) {
     kova_run_lease_t* lease = saved.frame;
     if (!lease) return;
@@ -79,9 +86,17 @@ static void resume_lease(suspended_lease_t saved) {
     kova_cpu_lane_t lane = lease->lane;
     uint64_t quantum = lane == KOVA_CPU_CLEANUP ? KOVA_CPU_CLEANUP_NS : KOVA_CPU_BASE_NS;
     bool emergency = lease->flags & KOVA_CREDIT_EMERGENCY;
+    unsigned attempts = 0;
     while (!(emergency ? kova_credit_emergency(saved.group, keel_monotonic_now_ns(), lease)
-                       : kova_credit_reserve(saved.group, lane, quantum, keel_monotonic_now_ns(), lease)))
-        keel_wait_spin_yield();
+                       : kova_credit_reserve(saved.group, lane, quantum, keel_monotonic_now_ns(), lease))) {
+        /* The suspended frame owns no slot. Help a peer before retrying.
+         * A hit may just requeue another throttled task, so bound those
+         * probes too when the only source of new credit is the clock. */
+        if (!kova_sched_help_one() || ++attempts == 8) {
+            wait_unleased();
+            attempts = 0;
+        }
+    }
     lease->flags |= flags;
     lease->start_cpu_ns = kova_credit_thread_cpu_ns();
     active_lease = lease;
@@ -123,12 +138,7 @@ void kova_legacy_dispatch(keel_exec_rec_t* rec, bool (*help)(void));
 
 static bool help_parked(void) {
     suspended_lease_t parent = suspend_lease();
-    if (!kova_sched_help_one()) {
-        uint32_t idle = 0;
-        kova_sched_blocking_enter();
-        kova_sched_os_wait(&idle, 0, keel_monotonic_now_ns() + KOVA_CPU_BASE_NS);
-        kova_sched_blocking_leave();
-    }
+    if (!kova_sched_help_one()) wait_unleased();
     resume_lease(parent);
     return true;
 }
