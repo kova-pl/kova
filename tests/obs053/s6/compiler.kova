@@ -1,0 +1,70 @@
+package probe_certificate_test
+
+import stage1.pir.cbpir_format
+import stage1.pir.cbpir_probe_cost.{PROBE_PREFIX, probe_le, probe_payload_valid}
+import std.text.{byte_len, byte_slice, starts_with}
+
+@test("probe cost survives pool round trip, tampering fails validation")
+fn certificate() {
+    let mut src = CbpirInternPool.create() catch err { assert_msg(false,err); return }
+    defer src.destroy()
+    let name = src.intern_sym("bounded") catch { assert(false); return }
+    src.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: CBPIR_NONE,
+        ret_type: 0, params_start: 0, params_len: 0, decl_span: CBPIR_NONE,
+        tls_dtor_fn: CBPIR_NONE, flags: CBPIR_FN_OBS_PROBE, pod_index: 0, effect_mask: 0 })
+    src.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: 0, insts_start: 0,
+        insts_len: 1, spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 7 })
+    src.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE,
+        type_id: 0, op0: CBPIR_NONE, op1: 0, op2: 0, span_id: 0, scope_id: 0 })
+    assert(src.serialize(0,CBPIR_NONE,CBPIR_NONE,false).is_err())
+    let header = "4b50524201004000"+probe_le(cbpir_hash_str("bounded"),4)+
+        "00000000010000000000000000000000000000000100000000000100"+
+        "00000000000000000000000000000000"
+    let fp = cbpir_probe_fingerprint(src,0,header) catch { assert(false); return }
+    let _ = src.intern_sym(PROBE_PREFIX+header+fp) catch { assert(false); return }
+    let blob = src.serialize(0,CBPIR_NONE,CBPIR_NONE,false) catch err { assert_msg(false,err); return }
+    defer blob.drop()
+    let (pool,h) = cbpir_decode_to_pool(blob) catch err { assert_msg(false,err); return }
+    defer pool.destroy()
+    let copy = pool.serialize(h.module_flags,h.pkg_name_sym,h.entry_fn_id,false) catch err { assert_msg(false,err); return }
+    defer copy.drop()
+    let (restored,_) = cbpir_decode_to_pool(copy) catch err { assert_msg(false,err); return }
+    defer restored.destroy()
+    let mut found = 0
+    for i in 0..restored.funcs.len() {
+        let f = restored.funcs.index_get(i)
+        if (f.flags & CBPIR_FN_OBS_PROBE) != 0 { found += 1 }
+    }
+    assert_eq(found,1)
+    let strings = cbpir_read_section_dir(copy,0) catch { assert(false); return }
+    let mut descriptors = 0
+    for i in 0..pool.syms.len() {
+        let text = pool.sym_str(builtin.lossy_to[u32](i))
+        if !starts_with(text,PROBE_PREFIX) { continue }
+        descriptors += 1
+        let p = byte_slice(text,byte_len(PROBE_PREFIX),byte_len(text))
+        assert(probe_payload_valid(p))
+        let start = builtin.lossy_to[i64](strings.offset)+builtin.to[i64](pool.syms.index_get(i).str_off)
+        for j in 0..byte_len(text) {
+            let saved = copy.at(start+j) ?? 0
+            copy.set(start+j,255) catch { assert(false); return }
+            assert(cbpir_decode_to_pool(copy).is_err())
+            copy.set(start+j,saved) catch { assert(false); return }
+        }
+    }
+    assert_eq(descriptors,1)
+    let mut f = pool.funcs.index_get(0)
+    f.flags &= ~CBPIR_FN_OBS_PROBE
+    let mut funcs = pool.funcs
+    funcs.index_set(0,f)
+    assert(cbpir_validate_probes(pool).is_err())
+    let mut pod = restored.pods.index_get(0)
+    assert_eq(pod.reserved,7)
+    let mut insts = restored.insts
+    insts.push(insts.index_get(0))
+    pod.insts_len = 2
+    let mut pods = restored.pods
+    pods.index_set(0,pod)
+    assert(cbpir_validate_probes(restored).is_err())
+}
