@@ -60,12 +60,25 @@ fn transitive(n: bool) { helper(n) }
 struct Secret { n: u64 }
 @obs_probe
 fn reveal(s: Secret) -> u64 { return s.n }
+@obs_probe
+fn result_ok(s: Result[Secret, i64]) -> bool { return true }
+@obs_probe
+fn result_err(s: Result[i64, Secret]) -> bool { return true }
+struct Large { values: [64]i64 }
+@obs_probe
+fn too_large(s: Large) -> bool { return true }
 struct Inner { x: []mut i64 }
 struct Outer { inner: Inner }
 @obs_probe
 fn nested(t: Outer) -> bool { return true }
 fn main() -> i32 { return 0 }
 """
+
+for i in range(15):
+    inner = "Secret" if i == 0 else f"Layer{i-1}"
+    BAD += f"struct Layer{i} {{ inner: {inner} }}\n"
+BAD += "@obs_probe\nfn deep(s: Layer14) -> bool { return true }\n"
+
 
 def run(*args):
     return subprocess.run([sys.argv[1], *args], text=True, timeout=270,
@@ -79,10 +92,13 @@ with tempfile.TemporaryDirectory(dir=os.getenv("KOVA_GATE_BUILD_DIR", "/tmp/bld-
     src.write_text(BAD)
     result = run("check", src)
     assert result.returncode != 0, result.stdout
-    for name in ("recursive", "mutual_a", "over", "dynamic", "transitive"):
+    for name in ("recursive", "mutual_a", "over", "dynamic", "transitive", "too_large"):
         assert any("obs_probe_unbounded_cost" in line and name in line
                    for line in result.stdout.splitlines()), result.stdout
     for name in ("left", "right", "wide", "negative", "update_left", "update_right"):
         assert any("@no_panic" in line and f"`{name}`" in line
                    for line in result.stdout.splitlines()), result.stdout
-    assert "E0295" in result.stdout and "nested" in result.stdout, result.stdout
+    for name in ("reveal", "deep", "result_ok", "result_err"):
+        assert any("E0295" in line and f"`{name}`" in line
+                   for line in result.stdout.splitlines()), result.stdout
+    assert "nested" in result.stdout, result.stdout

@@ -91,6 +91,33 @@ fn probe_width(t: u32) -> i64 {
     return 257
 }
 
+// Bound scalar-field aggregates independently of field reordering. Round
+// each member up to the largest supported scalar alignment, including tail
+// padding. Other layouts require a proof before admission.
+fn probe_param_width(h: TypedHir, tid: u32, depth: i64) -> i64 {
+    if tid <= HIR_TID_CHAR { return probe_width(tid) }
+    if depth > 32 || hir_i64(tid) >= h.pool.types.len() { return 257 }
+    let row = h.pool.type_row(tid)
+    if row.kind == HIR_TY_ARRAY {
+        let elem = probe_param_width(h,row.first,depth+1)
+        if elem > 256 || row.second > 256 { return 257 }
+        return elem*hir_i64(row.second)
+    }
+    if row.kind != HIR_TY_STRUCT || row.align > 16 || hir_i64(row.def_id) >= h.types.len() { return 257 }
+    let td = h.types.index_get(hir_i64(row.def_id))
+    if td.kind != HIR_TY_STRUCT || td.align > 16 || td.field_len > 16 ||
+       hir_i64(td.field_start)+hir_i64(td.field_len) > h.fields.len() { return 257 }
+    let mut size: i64 = 0
+    for i in 0..hir_i64(td.field_len) {
+        let field = h.fields.index_get(hir_i64(td.field_start)+i)
+        let width = probe_param_width(h,field.type_id,depth+1)
+        if field.align > 16 || width > 256 { return 257 }
+        size += ((width+15)/16)*16
+        if size > 256 { return 257 }
+    }
+    return size
+}
+
 fn probe_expr(h: TypedHir, id: u32, depth: i64, fuel: i64) -> ProbeBound {
     if id == HIR_NONE { return ProbeBound {} }
     if fuel <= 0 { return unknown_cost() }
@@ -180,9 +207,9 @@ fn probe_function(h: TypedHir, idx: i64, depth: i64) -> ProbeBound {
     let mut frame: i64 = 0
     for i in 0..hir_i64(b.local_len) {
         let l = h.locals.index_get(hir_i64(b.local_start)+i)
-        let width = probe_width(l.type_id)
-        if width > 16 && !l.is_param { return unknown_cost() }
-        frame += if width == 16 { 16 } else { 8 }
+        let width = if l.is_param { probe_param_width(h,l.type_id,0) } else { probe_width(l.type_id) }
+        if width > 256 { return unknown_cost() }
+        frame += ((width+7)/8)*8
         if frame > 256 { return unknown_cost() }
     }
     let mut c = probe_block(h,b.root_block,depth,128)

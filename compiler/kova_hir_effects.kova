@@ -50,32 +50,48 @@ fn eff_base_type_def_id(hir: TypedHir, tid: TypeId) -> DefId {
     return HIR_NONE
 }
 
-fn eff_type_contains_secret(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
-    if tid == HIR_NONE || depth > 12 { return false }
+fn eff_type_contains_secret(hir: TypedHir, tid: TypeId) -> bool {
+    if tid <= HIR_TID_CHAR { return false }
+    let seen = DomainMap[i64,bool].new()
+    defer seen.drop()
+    return eff_secret_visit(hir, tid, 0, seen)
+}
+
+fn eff_secret_visit(hir: TypedHir, tid: TypeId, depth: i64, seen: DomainMap[i64,bool]) -> bool {
+    if tid <= HIR_TID_CHAR { return false }
+    let idx = hir_i64(tid)
+    if idx >= hir.pool.types.len() { return true }
+    if seen.contains(idx) { return false }
+    if depth > 64 { return true }
+    let _ = seen.insert(idx,true)
     let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_INVALID || row.kind == HIR_TY_UNKNOWN || row.kind == HIR_TY_ERROR ||
+       row.kind == HIR_TY_INFER || row.kind == HIR_TY_PARAM || row.kind == HIR_TY_FIELD_PROJ { return true }
     if str_eq(hir.pool.sym_text(row.name_sym), "SecretString") { return true }
     if row.kind == HIR_TY_REF || row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT ||
-       row.kind == HIR_TY_OPT || row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
+       row.kind == HIR_TY_RES || row.kind == HIR_TY_OPT || row.kind == HIR_TY_SLICE || row.kind == HIR_TY_SLICE_MUT ||
        row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_MAYBE_UNINIT {
-        if row.first != HIR_NONE && eff_type_contains_secret(hir, row.first, depth + 1) { return true }
+        if eff_secret_visit(hir, row.first, depth + 1, seen) { return true }
     }
-    if row.kind == HIR_TY_RES && row.second != HIR_NONE &&
-       eff_type_contains_secret(hir, row.second, depth + 1) { return true }
+    if row.kind == HIR_TY_RES &&
+       eff_secret_visit(hir, row.second, depth + 1, seen) { return true }
     if (row.kind == HIR_TY_TUPLE || row.kind == HIR_TY_ERRUNION ||
         row.kind == HIR_TY_STRUCT || row.kind == HIR_TY_ENUM) && row.extra_len > 0 {
         let mut gi: i64 = 0
         while gi < hir_i64(row.extra_len) {
             let at = hir_i64(row.extra_start) + gi
-            if at < hir.pool.extra_u32.len() {
-                let et = hir.pool.extra_u32.index_get(at)
-                if et != HIR_NONE && eff_type_contains_secret(hir, et, depth + 1) { return true }
-            }
+            if at >= hir.pool.extra_u32.len() { return true }
+            let et = hir.pool.extra_u32.index_get(at)
+            if eff_secret_visit(hir, et, depth + 1, seen) { return true }
             gi += 1
         }
     }
+    if row.kind != HIR_TY_STRUCT && row.kind != HIR_TY_ENUM { return false }
     let def = row.def_id
-    if def == HIR_NONE || hir_i64(def) >= hir.types.len() { return false }
+    if def == HIR_NONE || hir_i64(def) >= hir.types.len() { return true }
     let td = hir.types.index_get(hir_i64(def))
+    if td.kind != row.kind || hir_i64(td.field_start)+hir_i64(td.field_len) > hir.fields.len() && td.field_len > 0 ||
+       hir_i64(td.variant_start)+hir_i64(td.variant_len) > hir.variants.len() && td.variant_len > 0 { return true }
     if hir.attributes.contains(hir_attr_prefix(hir, td, "") + "sensitive") { return true }
     if td.kind == HIR_TY_STRUCT {
         let mut fi: i64 = 0
@@ -83,7 +99,7 @@ fn eff_type_contains_secret(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
             let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
             let fname = hir.pool.sym_text(f.name_sym)
             if hir.attributes.contains(hir_attr_prefix(hir, td, fname) + "sensitive") { return true }
-            if eff_type_contains_secret(hir, f.type_id, depth + 1) { return true }
+            if eff_secret_visit(hir, f.type_id, depth + 1, seen) { return true }
             fi += 1
         }
     } else if td.kind == HIR_TY_ENUM {
@@ -92,10 +108,11 @@ fn eff_type_contains_secret(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
             let v = hir.variants.index_get(hir_i64(td.variant_start) + vi)
             let vname = hir.pool.sym_text(v.name_sym)
             if hir.attributes.contains(hir_attr_prefix(hir, td, vname) + "sensitive") { return true }
+            if v.payload_len > 0 && hir_i64(v.payload_start)+hir_i64(v.payload_len) > hir.extra_u32.len() { return true }
             let mut pi: i64 = 0
             while pi < hir_i64(v.payload_len) {
                 let ptid = hir.extra_u32.index_get(hir_i64(v.payload_start) + pi)
-                if eff_type_contains_secret(hir, ptid, depth + 1) { return true }
+                if eff_secret_visit(hir, ptid, depth + 1, seen) { return true }
                 pi += 1
             }
             vi += 1
@@ -114,7 +131,7 @@ fn eff_field_access_is_secret(hir: TypedHir, recv_tid: TypeId, fname: String) ->
         let f = hir.fields.index_get(hir_i64(td.field_start) + fi)
         if str_eq(hir.pool.sym_text(f.name_sym), fname) {
             if hir.attributes.contains(hir_attr_prefix(hir, td, fname) + "sensitive") { return true }
-            return eff_type_contains_secret(hir, f.type_id, 0)
+            return eff_type_contains_secret(hir, f.type_id)
         }
         fi += 1
     }
@@ -1762,7 +1779,7 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                 if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.exprs.len() {
                     let recv_e = hir.exprs.index_get(hir_i64(e.data0))
                     let fname = hir.pool.sym_text(e.data1)
-                    if eff_type_contains_secret(hir, e.type_id, 0) ||
+                    if eff_type_contains_secret(hir, e.type_id) ||
                        eff_field_access_is_secret(hir, recv_e.type_id, fname) {
                         eff_mark_secret(st, owner_idx, "read of @secret field `" + fname + "`", e.span)
                     }
@@ -1927,7 +1944,7 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     while ai < alen && (astart + ai) < hir.extra_u32.len() {
                         let ae_id = hir.extra_u32.index_get(astart + ai)
                         if !callee_redacts && ae_id != HIR_NONE && hir_i64(ae_id) < hir.exprs.len() &&
-                           eff_type_contains_secret(hir, hir.exprs.index_get(hir_i64(ae_id)).type_id, 0) {
+                           eff_type_contains_secret(hir, hir.exprs.index_get(hir_i64(ae_id)).type_id) {
                             eff_mark_secret(st, owner_idx, "passing @secret value to `" + cname + "`", e.span)
                         }
                         let is_eff_param = eff_mask != 0 && ai < 64 && (eff_mask & (1 << builtin.bitcast[u64](ai))) != 0
@@ -2213,7 +2230,7 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                     k += 1
                 }
             } else if e.kind == HIR_EXPR_FIELD_OP {
-                if eff_type_contains_secret(hir, e.type_id, 0) {
+                if eff_type_contains_secret(hir, e.type_id) {
                     eff_mark_secret(st, owner_idx, "projection of @secret value", e.span)
                 }
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
@@ -3365,7 +3382,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                             "`@obs_probe` function `" + probe_name + "` parameter `" + pname +
                             "` cannot expose a mutable view (`[]mut T` / `*mut T`, directly or inside an aggregate); probes are strictly read-only")
                     }
-                    if eff_type_contains_secret(hir, pm.type_id, 0) {
+                    if eff_type_contains_secret(hir, pm.type_id) {
                         hir.diags.error("E0295", f.span,
                             "`@obs_probe` function `" + probe_name + "` parameter `" + pname +
                             "` carries @secret data; probes cannot observe secret fields or types")
@@ -3373,7 +3390,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     }
                     pi += 1
                 }
-                if eff_type_contains_secret(hir, f.ret_type, 0) {
+                if eff_type_contains_secret(hir, f.ret_type) {
                     hir.diags.error("E0295", f.span,
                         "`@obs_probe` function `" + probe_name + "` cannot return @secret data")
                     obs_probe_secret_reported = true
