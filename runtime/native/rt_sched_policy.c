@@ -101,8 +101,8 @@ struct keel_sched_edf {
     _Atomic size_t total;
     edf_entry_t* heap;
     size_t count, capacity;
-    uint64_t sequence;
-    fifo_t queue[3], cleanup;
+    uint64_t sequence, storage_version;
+    fifo_t queue[3], cleanup, overflow;
     uint32_t urgent, elevated, age, local;
     bool served_outside;
 };
@@ -123,7 +123,13 @@ static bool edf_init(ready_sched_t* sched) {
     keel_sched_edf_t* queues = calloc(sched->num_workers, sizeof(*queues));
     if (!queues) return false;
     for (size_t i = 0; i < sched->num_workers; ++i) {
-        if (!keel_lightlock_init(&queues[i].gate)) {
+        size_t capacity = sched->admission.slots.lanes[KEEL_ADMISSION_NORMAL].limit / sched->num_workers;
+        if (capacity < 128) capacity = 128;
+        if (capacity > 4096) capacity = 4096;
+        queues[i].capacity = capacity;
+        queues[i].heap = malloc(capacity * sizeof(edf_entry_t));
+        if (!queues[i].heap || !keel_lightlock_init(&queues[i].gate)) {
+            free(queues[i].heap);
             edf_free(queues, i);
             return false;
         }
@@ -132,18 +138,30 @@ static bool edf_init(ready_sched_t* sched) {
     return true;
 }
 
-static bool heap_push(keel_sched_edf_t* q, keel_sl_task_layout_t* task) {
-    if (q->count == q->capacity) {
-        if (q->capacity > SIZE_MAX / 2 / sizeof(*q->heap)) return false;
-        size_t capacity = q->capacity ? q->capacity * 2 : 32;
-        edf_entry_t* heap = realloc(q->heap, capacity * sizeof(*heap));
-        if (!heap) return false;
-        q->heap = heap;
-        q->capacity = capacity;
+/* Return with the gate held on success, so a concurrent publisher
+ * cannot consume the reserved slot before insertion. */
+static bool reserve_locked(keel_sched_edf_t* q) {
+    for (;;) {
+        keel_lightlock_lock(&q->gate);
+        if (q->count < q->capacity) return true;
+        size_t capacity = q->capacity;
+        uint64_t version = q->storage_version;
+        keel_lightlock_unlock(&q->gate);
+        if (capacity > SIZE_MAX / 2 / sizeof(edf_entry_t)) return false;
+        edf_entry_t* candidate = malloc(2 * capacity * sizeof(*candidate));
+        if (!candidate) return false;
+        keel_lightlock_lock(&q->gate);
+        if (version == q->storage_version && q->count == capacity) {
+            memcpy(candidate, q->heap, capacity * sizeof(*candidate));
+            edf_entry_t* old = q->heap;
+            q->heap = candidate;
+            q->capacity = 2 * capacity;
+            ++q->storage_version;
+            candidate = old;
+        }
+        keel_lightlock_unlock(&q->gate);
+        free(candidate);
     }
-    q->heap[q->count++] = (edf_entry_t){task, task->sched_deadline_ns, q->sequence++};
-    kova_sched_edf_repair((uintptr_t)q->heap, q->count, q->count - 1);
-    return true;
 }
 
 static void heap_remove(keel_sched_edf_t* q, size_t index) {
@@ -164,15 +182,47 @@ static fifo_t* fifo(keel_sched_edf_t* q, unsigned lane) {
     return lane == CLEANUP ? &q->cleanup : &q->queue[lane];
 }
 
+/* An already published continuation cannot be rejected. Its intrusive
+ * link guarantees one emergency slot even on OOM. Keep all new entries
+ * here until the list drains, so equal heap deadlines always win ties. */
+static void overflow_insert(fifo_t* list, keel_sl_task_layout_t* task) {
+    keel_sl_task_layout_t *prev = NULL, *next = list->head;
+    while (next && next->sched_deadline_ns <= task->sched_deadline_ns) {
+        prev = next;
+        next = (void*)(uintptr_t)next->run.next_ready;
+    }
+    task->run.next_ready = (uintptr_t)next;
+    if (prev) prev->run.next_ready = (uintptr_t)task;
+    else list->head = task;
+    if (!next) list->tail = task;
+}
+
+static keel_sl_task_layout_t* deadline_pop(keel_sched_edf_t* q) {
+    keel_sl_task_layout_t* first = q->overflow.head;
+    if (first && (!q->count || first->sched_deadline_ns < q->heap[0].deadline)) {
+        unlink_task(&q->overflow, NULL, first);
+        return first;
+    }
+    first = q->heap[0].task;
+    heap_remove(q, 0);
+    return first;
+}
+
 bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
     if (!worker->sched->edf || task->run.pin) return false;
     keel_sched_edf_t* q = &worker->sched->edf[worker->index];
-    keel_lightlock_lock(&q->gate);
-    bool accepted = true;
+
     bool destroying = atomic_load_explicit(&task->run.destroying, memory_order_acquire) != 0u;
     if (task->sched_deadline_ns && !destroying) {
-        accepted = heap_push(q, task);
+        bool reserved = reserve_locked(q);
+        if (!reserved) keel_lightlock_lock(&q->gate);
+        if (!reserved || q->overflow.head) overflow_insert(&q->overflow, task);
+        else {
+            q->heap[q->count++] = (edf_entry_t){task, task->sched_deadline_ns, q->sequence++};
+            kova_sched_edf_repair((uintptr_t)q->heap, q->count, q->count - 1);
+        }
     } else {
+        keel_lightlock_lock(&q->gate);
         unsigned lane = destroying ? CLEANUP :
                         task->sched_priority <= BACKGROUND ? task->sched_priority : NORMAL;
         fifo_t* queue = fifo(q, lane);
@@ -181,9 +231,9 @@ bool kova_sched_edf_enqueue(ws_worker_t* worker, keel_sl_task_layout_t* task) {
         else queue->head = task;
         queue->tail = task;
     }
-    if (accepted) atomic_fetch_add_explicit(&q->total, 1, memory_order_release);
+    atomic_fetch_add_explicit(&q->total, 1, memory_order_release);
     keel_lightlock_unlock(&q->gate);
-    return accepted;
+    return true;
 }
 
 keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
@@ -205,11 +255,10 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
     if (q->served_outside && (q->queue[NORMAL].head || q->queue[HIGH].head)) outside = false;
     unsigned lane = q->cleanup.head ? CLEANUP : kova_sched_priority_lane(
         q->queue[NORMAL].head != NULL, q->queue[HIGH].head != NULL, q->queue[BACKGROUND].head != NULL,
-        q->count != 0, outside, q->urgent, q->elevated, q->age, q->local);
+        q->count != 0 || q->overflow.head, outside, q->urgent, q->elevated, q->age, q->local);
     keel_sl_task_layout_t* task = NULL;
     if (lane == DEADLINE) {
-        task = q->heap[0].task;
-        heap_remove(q, 0);
+        task = deadline_pop(q);
     } else if (lane != OUTSIDE) {
         fifo_t* queue = fifo(q, lane);
         task = queue->head;
@@ -224,7 +273,7 @@ keel_sl_task_layout_t* kova_sched_edf_try_take(ws_worker_t* worker) {
     q->age = lane == BACKGROUND || !q->queue[BACKGROUND].head ? 0 : q->age + 1;
     /* A thief may race our ordinary turn. Invalidate a pending park if
      * this worker must come back for another service turn. */
-    bool retry = !task && (q->count || q->queue[NORMAL].head || q->queue[HIGH].head ||
+    bool retry = !task && (q->count || q->overflow.head || q->queue[NORMAL].head || q->queue[HIGH].head ||
                            q->queue[BACKGROUND].head);
     keel_lightlock_unlock(&q->gate);
     if (retry) kova_sched_idle_publish(sched, worker, true);
@@ -243,11 +292,10 @@ keel_sl_task_layout_t* kova_sched_edf_try_steal(ws_worker_t* victim) {
     }
     unsigned lane = q->cleanup.head ? CLEANUP : kova_sched_priority_lane(
         q->queue[NORMAL].head != NULL, q->queue[HIGH].head != NULL, q->queue[BACKGROUND].head != NULL,
-        q->count != 0, false, q->urgent, q->elevated, q->age, q->local);
+        q->count != 0 || q->overflow.head, false, q->urgent, q->elevated, q->age, q->local);
     keel_sl_task_layout_t* task = NULL;
     if (lane == DEADLINE) {
-        task = q->heap[0].task;
-        heap_remove(q, 0);
+        task = deadline_pop(q);
     } else if (lane != OUTSIDE) {
         fifo_t* queue = fifo(q, lane);
         task = queue->head;
@@ -277,8 +325,8 @@ bool kova_sched_edf_remove(ws_worker_t* worker, keel_sl_task_layout_t* task) {
             break;
         }
     }
-    for (unsigned i = 0; !found && i <= 3; ++i) {
-        fifo_t* queue = i == 3 ? &q->cleanup : &q->queue[i];
+    for (unsigned i = 0; !found && i <= 4; ++i) {
+        fifo_t* queue = i == 4 ? &q->overflow : i == 3 ? &q->cleanup : &q->queue[i];
         keel_sl_task_layout_t* prev = NULL;
         for (keel_sl_task_layout_t* p = queue->head; p; p = (void*)(uintptr_t)p->run.next_ready) {
             if (p == task) {
@@ -358,6 +406,12 @@ bool kova_sched_set_priority(uint64_t deadline_ns, uint8_t priority) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     keel_sl_task_layout_t* task = ctx ? ctx->sched_task_view : NULL;
     if (!task || priority > BACKGROUND) return false;
+    ws_worker_t* w = kova_sched_active_worker();
+    if (deadline_ns && !task->sched_deadline_ns && w && w->sched->edf && !task->run.pin) {
+        keel_sched_edf_t* q = &w->sched->edf[w->index];
+        if (!reserve_locked(q)) return false;
+        keel_lightlock_unlock(&q->gate);
+    }
     task->sched_deadline_ns = deadline_ns;
     task->sched_priority = priority;
     return true;
