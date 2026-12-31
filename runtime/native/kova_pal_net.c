@@ -19,6 +19,7 @@ int64_t keel_net_recv_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abo
 #include "kova_pal_net.h"
 extern bool kova_fd_prepare(void **);
 extern int64_t kova_fd_publish(void *, int64_t);
+extern int64_t kova_fd_publish_gen(void *, int64_t, uint64_t *);
 extern int kova_io_begin(int64_t, int32_t *, bool, void **);
 extern int64_t kova_io_end(void *, int64_t);
 #include "kova/runtime/rt_internal.h"
@@ -482,7 +483,9 @@ bool kova_pal_net_name(const struct addrinfo* addr, char* text, int32_t capacity
                        NULL, 0, NI_NUMERICHOST) == 0;
 }
 
-int64_t kova_pal_net_open(const struct addrinfo *addr, bool udp, int64_t listener) {
+int64_t kova_pal_net_open_gen(const struct addrinfo *addr, bool udp, int64_t listener, uint64_t *issued) {
+    if (issued)
+        *issued = 0;
     int64_t failure = addr ? -1 : -5;
     if (addr && !kova_pal_net_address(addr, NULL))
         return failure;
@@ -500,9 +503,13 @@ int64_t kova_pal_net_open(const struct addrinfo *addr, bool udp, int64_t listene
     }
     if (socket_nonblocking(fd) && socket_disable_sigpipe(fd) &&
         (udp || socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY)))
-        return kova_fd_publish(pending, (int64_t)fd);
+        return kova_fd_publish_gen(pending, (int64_t)fd, issued);
     socket_close_native(fd);
     return kova_fd_publish(pending, failure);
+}
+
+int64_t kova_pal_net_open(const struct addrinfo *addr, bool udp, int64_t listener) {
+    return kova_pal_net_open_gen(addr, udp, listener, NULL);
 }
 
 bool kova_pal_net_bind(int64_t handle, const struct addrinfo* addr, bool udp) {

@@ -9,12 +9,33 @@ extern "C" fn kova_pal_net_bind(fd: i64, address: usize, udp: bool) -> bool
 extern "C" fn kova_pal_net_connect(fd: i64, address: usize) -> bool
 extern "C" fn kova_pal_net_local(fd: i64) -> i64
 extern "C" fn kova_pal_net_send(fd: i64, data: usize, length: i32, address: usize) -> i64
-extern "C" fn keel_tcp_close(fd: i64)
+extern "C" fn kova_pal_net_open_gen(address: usize, udp: bool, listener: i64, issued: usize) -> i64
+pub extern "C" fn kova_pal_socket_close_gen(fd: i64, expected_gen: u64) -> i32
 extern "C" fn keel_tcp_recv_bytes(fd: i64, data: usize, len: i64, peek: i32) -> i64
 extern "C" fn keel_bytes_data(buffer: i64) -> usize
 extern "C" fn keel_bytes_len(buffer: i64) -> i64
 extern "C" fn keel_bytes_capacity(buffer: i64) -> i64
 extern "C" fn keel_bytes_commit(buffer: i64, size: i64)
+
+// Keep the issuing generation with the fd until ownership is transferred.
+// A delayed close must never look up the current generation by fd.
+@unique
+pub struct Socket {
+    pub fd: i64,
+    pub fd_gen: u64,
+}
+
+impl Socket {
+    pub fn open(address: usize, udp: bool, listener: i64) -> Socket {
+        let mut generation: u64 = 0
+        let fd = unsafe { kova_pal_net_open_gen(address, udp, listener, builtin.addr(builtin.stack_addr(generation))) }
+        return Socket { fd: fd, fd_gen: generation }
+    }
+
+    pub fn close(move self) -> i32 {
+        return unsafe { kova_pal_socket_close_gen(self.fd, self.fd_gen) }
+    }
+}
 
 pub fn local_port(fd: i64) -> i64 {
     let local = unsafe { kova_pal_net_local(fd) }
@@ -29,10 +50,11 @@ pub fn bind_address(host: usize, port: i64, udp: bool) -> i64 {
     let mut addr = addresses
     unsafe {
         while addr != 0 {
-            fd = kova_pal_net_open(addr, udp, -1)
+            let socket = Socket.open(addr, udp, -1)
+            fd = socket.fd
             if fd >= 0 {
                 if kova_pal_net_bind(fd, addr, udp) { break }
-                keel_tcp_close(fd)
+                let _ = socket.close()
                 fd = -1
             }
             addr = kova_pal_net_next(addr)
@@ -51,10 +73,11 @@ pub fn connect_address(host: usize, port: i64) -> i64 {
     unsafe {
         while addr != 0 && !keel_cancel_is_canceled(keel_cancel_current()) {
             if check(host, port, addr, false) {
-                fd = kova_pal_net_open(addr, false, -1)
+                let socket = Socket.open(addr, false, -1)
+                fd = socket.fd
                 if fd >= 0 {
                     if kova_pal_net_connect(fd, addr) { break }
-                    keel_tcp_close(fd)
+                    let _ = socket.close()
                     fd = -1
                 }
             }

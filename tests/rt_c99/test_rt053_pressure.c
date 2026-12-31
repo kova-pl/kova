@@ -16,7 +16,7 @@ extern void *kova_heap_frame_alloc(kova_resource_group_t *, size_t,
 extern void kova_heap_frame_free(void *, kova_resource_txn_t *);
 #include "kova_pal_io.h"
 extern uint64_t kova_fd_generation(int64_t);
-extern int32_t kova_fd_close_generation(int64_t, uint64_t);
+extern int32_t kova_pal_socket_close_gen(int64_t, uint64_t);
 extern void *kova_owned_chan1_create(bool);
 extern void kova_owned_chan1_destroy(void *);
 extern void *kova_ring_alloc(size_t, size_t);
@@ -35,11 +35,20 @@ static void test_pal(kova_resource_group_handle_t a) {
   void *offload = NULL;
   assert(kova_io_begin(fd, &whole, true, &offload) == -3);
   keel_sl_swap_ctx(saved);
-  assert(!kova_pal_socket_close(fd));
-  fd = kova_pal_socket_open(false);
-  assert(fd >= 0 && kova_fd_generation(fd) != old);
-  assert(kova_fd_close_generation(fd, old) < 0);
-  assert(!kova_pal_socket_close(fd));
+  assert(kova_pal_socket_close(fd) < 0);
+  assert(!kova_pal_socket_close_gen(fd, old));
+  int64_t reused = kova_pal_socket_open(false);
+#if !defined(_WIN32)
+  assert(reused == fd);
+#endif
+  uint64_t next = kova_fd_generation(reused);
+  assert(reused >= 0 && next && next != old);
+  assert(kova_pal_socket_close_gen(reused, old) < 0);
+  assert(kova_pal_socket_close(reused) < 0);
+  assert(kova_fd_generation(reused) == next && kova_pal_socket_port(reused) >= 0);
+  assert(!kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
+  assert(!kova_pal_socket_close_gen(reused, next));
+  assert(kova_rg_limit(g, KOVA_RES_FD_HANDLE, 0));
   assert(kova_rg_limit(g, KOVA_RES_CHANNEL_STORAGE, 80));
   void *ring = kova_ring_alloc(96, 80);
   assert(ring && !kova_ring_alloc(16, 1));

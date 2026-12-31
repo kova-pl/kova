@@ -50,7 +50,9 @@ bool kova_fd_prepare(void **out) {
     *out = o;
     return true;
 }
-int64_t kova_fd_publish(void *pending, int64_t fd) {
+int64_t kova_fd_publish_gen(void *pending, int64_t fd, uint64_t *issued) {
+    if (issued)
+        *issued = 0;
     fd_owner_t *o = pending;
     if (!o)
         return fd;
@@ -64,9 +66,14 @@ int64_t kova_fd_publish(void *pending, int64_t fd) {
     keel_lightlock_lock(&fd_gate);
     o->next = owners[fd & 255];
     owners[fd & 255] = o;
+    if (issued)
+        *issued = o->generation;
     atomic_fetch_add(&owned_count, 1);
     keel_lightlock_unlock(&fd_gate);
     return fd;
+}
+int64_t kova_fd_publish(void *pending, int64_t fd) {
+    return kova_fd_publish_gen(pending, fd, NULL);
 }
 static fd_owner_t **fd_link(int64_t fd) {
     fd_owner_t **link = &owners[fd & 255];
@@ -215,11 +222,13 @@ size_t kova_pal_socket_readable(int64_t fd) {
 
 // Reactor retirement precedes this leaf. Serialize close with publication
 // of a recycled integer. Settle only the detached generation outside the gate.
-int32_t kova_fd_close_generation(int64_t fd, uint64_t expected) {
+int32_t kova_pal_socket_close_gen(int64_t fd, uint64_t expected) {
     keel_lightlock_lock(&fd_gate);
     fd_owner_t **link = fd_link(fd);
     fd_owner_t *o = *link;
-    if (expected && (!o || o->generation != expected)) {
+    // Zero denotes a raw descriptor, never a wildcard. Deferred callers must
+    // save the issuing token before handing the descriptor to the reactor.
+    if ((o ? o->generation : 0) != expected) {
         keel_lightlock_unlock(&fd_gate);
         return -1;
     }
@@ -239,7 +248,10 @@ int32_t kova_fd_close_generation(int64_t fd, uint64_t expected) {
     }
     return rc;
 }
-int32_t kova_pal_socket_close(int64_t fd) { return kova_fd_close_generation(fd, 0); }
+int32_t kova_fd_close_generation(int64_t fd, uint64_t expected) {
+    return kova_pal_socket_close_gen(fd, expected);
+}
+int32_t kova_pal_socket_close(int64_t fd) { return kova_pal_socket_close_gen(fd, 0); }
 
 #include "kova/runtime/rt_internal.h"
 #include "rt_stackless_internal.h"
