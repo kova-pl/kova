@@ -730,3 +730,141 @@ fn test_r1_race_ok_deadline_and_supervisor_ring() {
     assert(rep.restarts >= 4)
     assert(!rep.exhausted)
 }
+
+@test("R2: early ScopedJoinHandle.join(), pre-dispatch scope cancel, local(1) scoped handle")
+fn test_r2_scoped_handle_single_slot_and_precancel() {
+    // 1. Repeated early ScopedJoinHandle.join() (zero UAF under ASan/mem-san)
+    let mgr = TaskMgr.isolated(4, 32)
+    defer mgr.destroy()
+    let s = TaskScope.new(mgr, Deadline.none())
+    let mut i: i64 = 0
+    while i < 50 {
+        let v = i
+        let h = s.spawn_handle(move || { return v + 1 }) catch { assert_msg(false, "scoped spawn"); return }
+        match h.join() {
+            Ok(got) => assert_eq(got, v + 1),
+            _ => assert_msg(false, "expected Ok"),
+        }
+        i += 1
+    }
+    assert(s.join().is_ok())
+    s.destroy()
+
+    // 2. Pre-dispatch enclosing-scope cancel of ScopedJoinHandle never hangs
+    let s_pre = TaskScope.new(mgr, Deadline.none())
+    let gate_pre = Channel[i64].new(1)
+    defer gate_pre.destroy()
+    let h_pre = s_pre.spawn_handle(move || {
+        let _ = gate_pre.recv()
+        return 7
+    }) catch { assert_msg(false, "pre-cancel spawn_handle"); return }
+    s_pre.cancel()
+    match h_pre.join() {
+        Err(JoinErr.Canceled) => {},
+        Ok(_) => {},
+        _ => assert_msg(false, "expected Canceled or early Ok"),
+    }
+    let _ = s_pre.join()
+    s_pre.destroy()
+
+    // 3. TaskScope.spawn_handle on TaskMgr.local(1) succeeds in 1 slot AND cancels parked child
+    let lm = TaskMgr.local(1)
+    defer lm.destroy()
+    let ls = TaskScope.new(lm, Deadline.none())
+    let lg = Channel[i64].new(1)
+    defer lg.destroy()
+    let lh = ls.spawn_handle(move || {
+        let _ = lg.recv()
+        return 99
+    }) catch { assert_msg(false, "local(1) scoped spawn_handle failed"); return }
+    lh.cancel()
+    assert(lm.join(Deadline.after(Duration.from_ms(2000))))
+    match lh.join() {
+        Err(JoinErr.Canceled) => {},
+        _ => assert_msg(false, "expected local(1) scoped handle canceled"),
+    }
+    let _ = ls.join()
+    ls.destroy()
+
+    // 4. TaskScope.spawn_handle on TaskMgr.local(1) returns value cleanly
+    let lm2 = TaskMgr.local(1)
+    defer lm2.destroy()
+    let ls2 = TaskScope.new(lm2, Deadline.none())
+    let lh2 = ls2.spawn_handle(move || { return 1234 }) catch { assert_msg(false, "local(1) val"); return }
+    assert(lm2.join(Deadline.after(Duration.from_ms(2000))))
+    match lh2.join() {
+        Ok(v) => assert_eq(v, 1234),
+        _ => assert_msg(false, "expected Ok(1234) on local(1)"),
+    }
+    assert(ls2.join().is_ok())
+    ls2.destroy()
+}
+
+@test("R2: FailFast cancels sibling after drain(), ring overflow rejected, cross-thread saturated drop")
+fn test_r2_failfast_drain_ring_overflow_and_xthread_drop() {
+    let mgr = TaskMgr.isolated(4, 32)
+    defer mgr.destroy()
+
+    // 1. FailFast child failing AFTER drain() begins must cancel parked sibling
+    let sup = Supervisor.new(mgr, SupervisorPolicy.FailFast) catch { assert_msg(false, "sup"); return }
+    let parked_gate = Channel[i64].new(1)
+    defer parked_gate.destroy()
+    let sib_started = Channel[i64].new(1)
+    defer sib_started.destroy()
+    let fail_trigger = Channel[i64].new(1)
+    defer fail_trigger.destroy()
+
+    assert(sup.spawn(move || {
+        let _ = sib_started.send(1)
+        let _ = parked_gate.recv()
+    }).is_ok())
+    let fail_cfg = RestartConfig.never()
+    assert(sup.spawn_supervised(fail_cfg, move || {
+        let _ = fail_trigger.recv()
+        return Err(42)
+    }).is_ok())
+    assert(sib_started.recv().is_ok())
+    // Release the failing child asynchronously after drain starts
+    let _ = mgr.spawn(move || {
+        spin_ms(15)
+        let _ = fail_trigger.send(1)
+    })
+    let rep = sup.drain()
+    assert_eq(rep.trapped, 1)
+    assert_eq(rep.errors.len(), 1)
+
+    // 2. RestartConfig.always(1152921504606846976, 1, 0) rejected cleanly without leaking active count
+    let sup2 = Supervisor.new(mgr, SupervisorPolicy.IsolateFailures) catch { assert_msg(false, "sup2"); return }
+    let bad_cfg = RestartConfig.always(1152921504606846976, 1, 0)
+    match sup2.spawn_supervised(bad_cfg, move || { return Ok(void) }) {
+        Err(SpawnErr.Other) => {},
+        _ => assert_msg(false, "expected overflow RestartConfig rejection"),
+    }
+    assert_eq(sup2.active(), 0)
+    let rep2 = sup2.drain()
+    assert_eq(rep2.completed, 0)
+    assert_eq(rep2.trapped, 0)
+
+    // 3. Cross-thread saturated drop on bounded isolated manager (zero leaks!)
+    let sat = TaskMgr.isolated(2, 2)
+    let g_sat = Channel[i64].new(2)
+    defer g_sat.destroy()
+    let s_sat = Channel[i64].new(2)
+    defer s_sat.destroy()
+    let mut h_opt = sat.spawn_handle(move || {
+        let _ = s_sat.send(1)
+        let _ = g_sat.recv()
+        return 1
+    }) catch { assert_msg(false, "sat h1"); return }
+    // Drop handle from a worker task while manager is at capacity (2/2)
+    let worker_done = Channel[i64].new(1)
+    defer worker_done.destroy()
+    assert(sat.spawn(move || {
+        assert(s_sat.recv().is_ok())
+        drop(move h_opt)
+        let _ = worker_done.send(1)
+    }).is_ok())
+    assert(worker_done.recv().is_ok())
+    assert(sat.join(Deadline.after(Duration.from_ms(2000))))
+    sat.destroy()
+}

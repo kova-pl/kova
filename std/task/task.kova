@@ -274,6 +274,31 @@ fn publish_task_always(handle: i64, scoped: bool, address: i64) -> Result[void, 
     return spawn_result(status as i64)
 }
 
+// Structured-handle flag: when true, the immediately following
+// `TaskScope.__spawn_stackless` or `__spawn_owned` call uses `run_task_always`
+// so internal completion wrappers execute even when pre-canceled.
+@thread_local
+let mut next_scope_spawn_always: bool = false
+
+@no_suspend
+fn scope_spawn_always_set(val: bool) -> void {
+    next_scope_spawn_always = val
+}
+
+fn spawn_task_always(handle: i64, scoped: bool, limiter: i64, init: TaskInit, env: i64,
+                     size: i64, alignment: i64) -> Result[void, SpawnErr] {
+    if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
+    let mask = alignment - 1
+    let address = __alloc_state(builtin.size_of[TaskDescriptor]() + mask + size)
+    if address == 0 { return Err(SpawnErr.Overloaded) }
+    let data = (address + builtin.size_of[TaskDescriptor]() + mask) & ~mask
+    buffer_copy(data, env, size)
+    unsafe { ptr_store[TaskDescriptor](address, 0, TaskDescriptor { init: init, env: data, limiter: limiter }) }
+    let result = publish_task_always(handle, scoped, address)
+    if !result.is_ok() { __free_state(address) }
+    return result
+}
+
 fn spawn_owned_always(handle: i64, scoped: bool, limiter: i64, move body: once fn() -> void) -> Result[void, SpawnErr] {
     if is_cancelled() { return Err(SpawnErr.ShuttingDown) }
     let address = __alloc_state(builtin.size_of[TaskBody]())
@@ -432,17 +457,13 @@ impl TaskMgr {
     // or exits. This bounds steps, not elapsed time. Returns -1 on a negative
     // limit, isolated manager, foreign thread or recursive drive.
     pub fn pump(self, limit: i64) -> i64 {
-        let stepped = unsafe { keel_vthread_pump(self.handle, limit) }
-        reap_deferred_scopes(self.handle)
-        return stepped
+        return unsafe { keel_vthread_pump(self.handle, limit) }
     }
 
     // Join from outside the manager's tasks. For a local manager, the creating
     // thread runs its tasks here. Use Deadline.none() for an unbounded wait.
     pub fn join(self, deadline: Deadline) -> bool {
-        let joined = unsafe { keel_vthread_join(self.handle, deadline.as_ns()) } == 1
-        reap_deferred_scopes(self.handle)
-        return joined
+        return unsafe { keel_vthread_join(self.handle, deadline.as_ns()) } == 1
     }
 
     pub fn spawned(self) -> i64 {
@@ -479,7 +500,6 @@ impl TaskMgr {
     /// Structured scopes must still join even when this call returns.
     pub fn drain_until(self, limit: Deadline) -> Result[CleanupDrain, DrainErr] {
         let status = unsafe { keel_vthread_join_cleanup(self.handle, effective_deadline_ns(limit)) }
-        reap_deferred_scopes(self.handle)
         if status == 0 { return Ok(CleanupDrain.Drained) }
         if status == -2 { return Ok(CleanupDrain.Pending) }
         if status == -3 { return Err(DrainErr.Canceled) }
@@ -491,7 +511,6 @@ impl TaskMgr {
     /// failure, including failures already observed via drain_until.
     /// Invalid means the caller cannot destroy the manager.
     pub fn destroy_checked(self) -> Result[void, DrainErr] {
-        reap_deferred_scopes_on_destroy(self.handle)
         let status = unsafe { keel_vthread_destroy_checked(self.handle) }
         if status == 0 { return Ok(void) }
         if status > 0 { return Err(DrainErr.Failed(status)) }
@@ -504,7 +523,6 @@ impl TaskMgr {
     // With cleanup reporting, call destroy_checked or observe the terminal
     // drain result first. Unobserved cleanup failures abort on destroy.
     pub fn destroy(move self) -> void {
-        reap_deferred_scopes_on_destroy(self.handle)
         unsafe { keel_vthread_destroy(self.handle) }
     }
 }
@@ -564,6 +582,11 @@ impl TaskScope {
 
     @internal
     pub fn __spawn_stackless(self, init: TaskInit, env: i64, size: i64, alignment: i64) -> Result[void, SpawnErr] {
+        let always = next_scope_spawn_always
+        next_scope_spawn_always = false
+        if always {
+            return spawn_task_always(self.handle, true, 0, init, env, size, alignment)
+        }
         return spawn_task(self.handle, true, 0, init, env, size, alignment)
     }
 
@@ -576,6 +599,11 @@ impl TaskScope {
 
     @internal
     pub fn __spawn_owned(self, move body: once fn() -> void) -> Result[void, SpawnErr] {
+        let always = next_scope_spawn_always
+        next_scope_spawn_always = false
+        if always {
+            return spawn_owned_always(self.handle, true, 0, move body)
+        }
         return spawn_owned(self.handle, true, 0, move body)
     }
 

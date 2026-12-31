@@ -190,25 +190,25 @@ fn race_claim_winner(st: i64, winner: u64, loser_off: i64) -> bool {
 }
 
 // Centralized RaceOk arbitration: open-phase-only CAS preserves error bits,
-// leaves every terminal phase immutable, and checks parent cancellation and
-// effective deadline before accepting either success OR dual error.
+// leaves every terminal phase immutable, and recomputes parent cancellation and
+// effective deadline precedence inside EACH retry iteration (fixes R2 P1 #7).
 @no_suspend
 fn ro_try_claim_outcome(st: i64, desired_phase: u64, loser_off: i64, check_limits: bool) -> bool {
-    let mut effective = desired_phase
-    let mut cancel_both = false
-    if check_limits {
-        if race_parent_canceled(st) {
-            effective = RO_CANCELED
-            cancel_both = true
-        } else if race_deadline_expired(st) {
-            effective = RO_TIMED_OUT
-            cancel_both = true
-        }
-    }
     let mut observed: u64 = 0
     let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
     let mut cur = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
     while (cur & RO_PHASE_MASK) == RO_OPEN {
+        let mut effective = desired_phase
+        let mut cancel_both = false
+        if check_limits {
+            if race_parent_canceled(st) {
+                effective = RO_CANCELED
+                cancel_both = true
+            } else if race_deadline_expired(st) {
+                effective = RO_TIMED_OUT
+                cancel_both = true
+            }
+        }
         let next = (cur & RO_ERR_MASK) | effective
         if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
             if cancel_both {
@@ -354,6 +354,8 @@ pub fn race[A: Send, B: Send](
     match l_res {
         Ok(_) => {},
         Err(err) => {
+            let _ = race_claim_winner(st, RS_CANCELED, RS_LEFT_SCOPE_OFF)
+            race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
             start.complete()
             left_s.handle = 0
             right_s.handle = 0
@@ -370,6 +372,10 @@ pub fn race[A: Send, B: Send](
     match r_res {
         Ok(_) => {},
         Err(err) => {
+            // Cancel left and close race state BEFORE releasing start barrier so
+            // left never executes user code on failed right admission (R2 P1 #6).
+            let _ = race_claim_winner(st, RS_CANCELED, RS_LEFT_SCOPE_OFF)
+            race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
             start.complete()
             left_s.handle = 0
             right_s.handle = 0
@@ -556,6 +562,8 @@ pub fn race_ok[T: Send, E: Send](
     match l_res {
         Ok(_) => {},
         Err(err) => {
+            let _ = ro_try_claim_outcome(st, RO_CANCELED, RS_LEFT_SCOPE_OFF, false)
+            race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
             start.complete()
             left_s.handle = 0
             right_s.handle = 0
@@ -574,6 +582,9 @@ pub fn race_ok[T: Send, E: Send](
     match r_res {
         Ok(_) => {},
         Err(err) => {
+            // Cancel left and close race state BEFORE releasing start barrier (R2 P1 #6).
+            let _ = ro_try_claim_outcome(st, RO_CANCELED, RS_LEFT_SCOPE_OFF, false)
+            race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
             start.complete()
             left_s.handle = 0
             right_s.handle = 0

@@ -1,5 +1,7 @@
 //! Public Supervisor with failure policies, bounded circular-buffer restart
-//! history, adoption, non-blocking Drop, and deterministic graceful shutdown.
+//! history, adoption, OwnedCancel-backed non-blocking Drop (zero TaskScope
+//! destruction, zero deferred reapers, zero TLS fallback), and FailFast-safe
+//! graceful shutdown.
 
 package std.task
 
@@ -9,6 +11,10 @@ import std.internal.rt.{keel_monotonic_now_ns, keel_task_ambient_cancel}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock, keel_sync_resource_publish}
 import std.mem.{__alloc_state, __free_state}
 import std.time.{Deadline}
+
+// Hard cap on sliding-window ring entries (134,217,728 * 8 = 1 GiB) so `cap * 8`
+// can never overflow signed i64 during allocation.
+const SUP_MAX_RING_CAP: i64 = 134217728
 
 /// Failure-handling policy for supervised children.
 @derive(PartialEq, Eq)
@@ -102,21 +108,21 @@ pub struct SupervisorReport {
 //   offset 80:  policy: i64 (0=IsolateFailures, 1=FailFast, 2=CollectErrors)
 //   offset 88:  flags: u64 (SUP_CLOSING = 1, SUP_STOPPING = 2, SUP_EXHAUSTED = 4)
 //   offset 96:  mgr_handle: i64
-//   offset 104: scope: i64
+//   offset 104: oc: i64 (OwnedCancel kept alive until ctrl.refs hits 0 — FailFast-safe!)
 //   offset 112: completed: u64 (atomic)
 //   offset 120: canceled: u64 (atomic)
 //   offset 128: trapped: u64 (atomic)
 //   offset 136: restarts: u64 (atomic)
 //   offset 144: err_head: i64 (intrusive linked list of collected JoinErr nodes)
 //   offset 152: err_tail: i64
-//   offset 160: refs: u64 (atomic: 1 for Supervisor + 1 per live child; last frees ctrl)
+//   offset 160: refs: u64 (atomic: 1 for Supervisor + 1 per live child; last frees ctrl + oc)
 const SUP_STOP_COMP_OFF: i64 = 32
 const SUP_ACTIVE_OFF: i64 = 64
 const SUP_LIMIT_OFF: i64 = 72
 const SUP_POLICY_OFF: i64 = 80
 const SUP_FLAGS_OFF: i64 = 88
 const SUP_MGR_OFF: i64 = 96
-const SUP_SCOPE_OFF: i64 = 104
+const SUP_OC_OFF: i64 = 104
 const SUP_COMPLETED_OFF: i64 = 112
 const SUP_CANCELED_OFF: i64 = 120
 const SUP_TRAPPED_OFF: i64 = 128
@@ -134,9 +140,6 @@ const SUP_POL_ISOLATE: i64 = 0
 const SUP_POL_FAIL_FAST: i64 = 1
 const SUP_POL_COLLECT: i64 = 2
 
-// Intrusive error node for CollectErrors policy:
-//   offset 0: next: i64
-//   offset 8: kind: i64 (0 = Canceled, 1 = Trapped)
 const SUP_ERR_NODE_SIZE: i64 = 16
 
 @repr(.c)
@@ -147,6 +150,7 @@ struct SupCleanup {
     kind: u32,
     armed: u32,
     ctrl: i64,
+    prev_cancel: i64,
 }
 
 fn sup_policy_code(policy: SupervisorPolicy) -> i64 {
@@ -177,18 +181,20 @@ fn sup_is_stopping(ctrl: i64) -> bool {
     return stopping
 }
 
+// Note: `oc` remains valid in `ctrl` until `ctrl.refs` drops to 0, so `stop()`
+// and `FailFast` sibling cancellation work reliably even mid-drain (R2 P0 #5).
 @no_suspend
 fn sup_trigger_stop(ctrl: i64, close_only: bool) -> void {
     let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
     let mut flags = unsafe { ptr_load[u64](ctrl + SUP_FLAGS_OFF, 0) } | SUP_CLOSING
     if !close_only { flags = flags | SUP_STOPPING }
     unsafe { ptr_store[u64](ctrl + SUP_FLAGS_OFF, 0, flags) }
-    let scope = unsafe { ptr_load[i64](ctrl + SUP_SCOPE_OFF, 0) }
+    let oc = unsafe { ptr_load[i64](ctrl + SUP_OC_OFF, 0) }
     unsafe { keel_sync_resource_unlock(source) }
     if !close_only {
         unsafe { keel_completion_signal(ctrl + SUP_STOP_COMP_OFF) }
-        if scope != 0 {
-            unsafe { keel_vthread_scope_cancel(scope) }
+        if oc != 0 {
+            oc_trigger(oc)
         }
     }
 }
@@ -237,20 +243,26 @@ fn sup_child_finish(ctrl: i64, outcome: i64, exhausted: bool) -> void {
             sup_record_error_locked(ctrl, 1)
         }
     }
+    let oc = unsafe { ptr_load[i64](ctrl + SUP_OC_OFF, 0) }
     let active = unsafe { ptr_load[i64](ctrl + SUP_ACTIVE_OFF, 0) } - 1
     unsafe { ptr_store[i64](ctrl + SUP_ACTIVE_OFF, 0, active) }
-    let scope = unsafe { ptr_load[i64](ctrl + SUP_SCOPE_OFF, 0) }
-    if active == 0 {
+    // Keep ctrl alive until after FailFast trigger if needed (we already hold 1 ref).
+    if trigger_fail_fast {
+        unsafe { keel_sync_resource_unlock(source) }
+        unsafe { keel_completion_signal(ctrl + SUP_STOP_COMP_OFF) }
+        if oc != 0 {
+            oc_trigger(oc)
+        }
+        if active == 0 {
+            let s2 = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+            unsafe { ptr_store[bool](ctrl, 0, true) }
+            unsafe { keel_sync_resource_publish(s2, builtin.lossy_to[usize](ctrl), builtin.lossy_to[usize](ctrl + 8)) }
+        }
+    } else if active == 0 {
         unsafe { ptr_store[bool](ctrl, 0, true) }
         unsafe { keel_sync_resource_publish(source, builtin.lossy_to[usize](ctrl), builtin.lossy_to[usize](ctrl + 8)) }
     } else {
         unsafe { keel_sync_resource_unlock(source) }
-    }
-    if trigger_fail_fast {
-        unsafe { keel_completion_signal(ctrl + SUP_STOP_COMP_OFF) }
-        if scope != 0 {
-            unsafe { keel_vthread_scope_cancel(scope) }
-        }
     }
     sup_ctrl_release(ctrl)
 }
@@ -258,17 +270,19 @@ fn sup_child_finish(ctrl: i64, outcome: i64, exhausted: bool) -> void {
 fn sup_cleanup_on_unwind(address: i64, _reason: i32) -> void {
     let guard = unsafe { ptr_load[SupCleanup](address, 0) }
     __free_state(address)
+    oc_restore_frame(guard.prev_cancel)
     if guard.ctrl != 0 {
         sup_child_finish(guard.ctrl, 2, false)
     }
 }
 
-fn sup_push_trap_guard(ctrl: i64) -> i64 {
+fn sup_push_trap_guard(ctrl: i64, prev_cancel: i64) -> i64 {
     let guard = __alloc_state(builtin.size_of[SupCleanup]())
     if guard == 0 { return 0 }
     unsafe {
         ptr_store[SupCleanup](guard, 0, SupCleanup {
-            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, ctrl: ctrl
+            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0,
+            ctrl: ctrl, prev_cancel: prev_cancel
         })
     }
     let entry: extern "C" fn(i64, i32) -> void = |ctx_addr: i64, reason: i32| {
@@ -319,6 +333,10 @@ fn sup_build_report(ctrl: i64) -> SupervisorReport {
 
 @no_suspend
 fn sup_free_ctrl(ctrl: i64) -> void {
+    let oc = unsafe { ptr_load[i64](ctrl + SUP_OC_OFF, 0) }
+    if oc != 0 {
+        oc_destroy(oc)
+    }
     let mut err_node = unsafe { ptr_load[i64](ctrl + SUP_ERR_HEAD_OFF, 0) }
     while err_node != 0 {
         let next = unsafe { ptr_load[i64](err_node, 0) }
@@ -341,14 +359,14 @@ fn sup_admit_slot(ctrl: i64) -> Result[i64, SpawnErr] {
         unsafe { keel_sync_resource_unlock(source) }
         return Err(SpawnErr.Overloaded)
     }
-    let scope = unsafe { ptr_load[i64](ctrl + SUP_SCOPE_OFF, 0) }
+    let mgr_handle = unsafe { ptr_load[i64](ctrl + SUP_MGR_OFF, 0) }
     unsafe {
         ptr_store[i64](ctrl + SUP_ACTIVE_OFF, 0, active + 1)
         ptr_store[bool](ctrl, 0, false)
         sup_ctrl_retain(ctrl)
         keel_sync_resource_unlock(source)
     }
-    return Ok(scope)
+    return Ok(mgr_handle)
 }
 
 fn sup_release_slot_on_err(ctrl: i64) -> void {
@@ -365,8 +383,9 @@ fn sup_release_slot_on_err(ctrl: i64) -> void {
 }
 
 /// Owned supervisor managing independent background tasks with explicit
-/// failure policies, optional bounded restarts, adoption, non-blocking Drop,
-/// and graceful cooperative drain.
+/// failure policies, optional bounded restarts, adoption, non-blocking Drop
+/// (zero TaskScope destruction, zero deferred reapers, zero TLS fallback), and
+/// FailFast-safe graceful cooperative drain.
 @unique
 pub struct Supervisor {
     ctrl: i64,
@@ -378,13 +397,13 @@ impl Supervisor {
     }
 
     pub fn bounded(mgr: TaskMgr, limit: usize, policy: SupervisorPolicy) -> Result[Supervisor, SpawnErr] {
-        reap_deferred_scopes(mgr.handle)
-        let scope = unsafe { keel_vthread_scope_create(mgr.handle, 0) }
-        if scope == 0 { return Err(SpawnErr.ShuttingDown) }
         let ctrl = __alloc_state(SUP_CTRL_SIZE)
-        if ctrl == 0 {
-            unsafe { keel_vthread_scope_destroy(scope) }
-            return Err(SpawnErr.Overloaded)
+        if ctrl == 0 { return Err(SpawnErr.Overloaded) }
+        let oc = oc_new(0)
+        // Propagate parent-scope cancellation automatically if created inside a scope.
+        let ambient = unsafe { builtin.lossy_to[i64](builtin.addr(keel_task_ambient_cancel())) }
+        if ambient != 0 {
+            oc_attach_parent(oc, ambient)
         }
         unsafe {
             keel_completion_init(ctrl)
@@ -395,7 +414,7 @@ impl Supervisor {
             ptr_store[i64](ctrl + SUP_POLICY_OFF, 0, sup_policy_code(policy))
             ptr_store[u64](ctrl + SUP_FLAGS_OFF, 0, 0)
             ptr_store[i64](ctrl + SUP_MGR_OFF, 0, mgr.handle)
-            ptr_store[i64](ctrl + SUP_SCOPE_OFF, 0, scope)
+            ptr_store[i64](ctrl + SUP_OC_OFF, 0, oc)
             atomic_store_u64(builtin.lossy_to[usize](ctrl + SUP_COMPLETED_OFF), 0, .Relaxed)
             atomic_store_u64(builtin.lossy_to[usize](ctrl + SUP_CANCELED_OFF), 0, .Relaxed)
             atomic_store_u64(builtin.lossy_to[usize](ctrl + SUP_TRAPPED_OFF), 0, .Relaxed)
@@ -409,18 +428,26 @@ impl Supervisor {
 
     pub fn spawn(self, move body: send once fn() -> void) -> Result[void, SpawnErr] {
         let ctrl = self.ctrl
-        let scope = sup_admit_slot(ctrl)?
+        let mgr_handle = sup_admit_slot(ctrl)?
         let job: send once fn() -> void = move || {
+            let oc = unsafe { ptr_load[i64](ctrl + SUP_OC_OFF, 0) }
             if sup_is_stopping(ctrl) || is_cancelled() {
                 sup_child_finish(ctrl, 1, false)
                 return
             }
-            let guard = sup_push_trap_guard(ctrl)
+            let prev_cancel = oc_install_frame(oc)
+            if sup_is_stopping(ctrl) || is_cancelled() {
+                oc_restore_frame(prev_cancel)
+                sup_child_finish(ctrl, 1, false)
+                return
+            }
+            let guard = sup_push_trap_guard(ctrl, prev_cancel)
             body()
             sup_pop_trap_guard(guard)
+            oc_restore_frame(prev_cancel)
             sup_child_finish(ctrl, 0, false)
         }
-        match spawn_owned_always(scope, true, 0, move job) {
+        match spawn_owned_always(mgr_handle, false, 0, move job) {
             Ok(_) => { return Ok(void) },
             Err(err) => {
                 sup_release_slot_on_err(ctrl)
@@ -431,23 +458,33 @@ impl Supervisor {
 
     /// Spawns a repeatable supervised worker with a bounded restart policy,
     /// fixed-size circular sliding window (`window_ns`), and cancel-responsive
-    /// backoff. When `window_ns <= 0`, tracks only a scalar counter (O(1) memory).
+    /// backoff. Rejects unrepresentable `max_restarts` before admission (R2 P1 #9).
     pub fn spawn_supervised(self, config: RestartConfig, factory: send fn() -> Result[void, i64]) -> Result[void, SpawnErr] {
+        if config.window_ns > 0 && config.max_restarts > SUP_MAX_RING_CAP {
+            return Err(SpawnErr.Other)
+        }
         let ctrl = self.ctrl
-        let scope = sup_admit_slot(ctrl)?
+        let mgr_handle = sup_admit_slot(ctrl)?
+        let cap = if config.window_ns > 0 && config.max_restarts > 0 { config.max_restarts } else { 0 }
+        let ring = if cap > 0 { __alloc_state(cap * 8) } else { 0 }
+        if cap > 0 && ring == 0 {
+            sup_release_slot_on_err(ctrl)
+            return Err(SpawnErr.Overloaded)
+        }
         let job: send once fn() -> void = move || {
-            let cap = if config.window_ns > 0 && config.max_restarts > 0 { config.max_restarts } else { 0 }
-            let ring = if cap > 0 { __alloc_state(cap * 8) } else { 0 }
             defer { if ring != 0 { __free_state(ring) } }
+            let oc = unsafe { ptr_load[i64](ctrl + SUP_OC_OFF, 0) }
+            let prev_cancel = oc_install_frame(oc)
             let mut head: i64 = 0
             let mut count: i64 = 0
             let mut total_restarts: i64 = 0
             while true {
                 if sup_is_stopping(ctrl) || is_cancelled() {
+                    oc_restore_frame(prev_cancel)
                     sup_child_finish(ctrl, 1, false)
                     return
                 }
-                let guard = sup_push_trap_guard(ctrl)
+                let guard = sup_push_trap_guard(ctrl, prev_cancel)
                 let res = factory()
                 sup_pop_trap_guard(guard)
 
@@ -457,6 +494,7 @@ impl Supervisor {
                     RestartPolicy.Always => true,
                 }
                 if !should_restart {
+                    oc_restore_frame(prev_cancel)
                     if res.is_ok() {
                         sup_child_finish(ctrl, 0, false)
                     } else {
@@ -465,11 +503,11 @@ impl Supervisor {
                     return
                 }
                 if sup_is_stopping(ctrl) || is_cancelled() {
+                    oc_restore_frame(prev_cancel)
                     sup_child_finish(ctrl, 1, false)
                     return
                 }
-                if cap > 0 && ring != 0 {
-                    // Fixed circular buffer physically overwrites expired timestamps (P1 #10).
+                if cap > 0 {
                     let now = unsafe { keel_monotonic_now_ns() }
                     let cutoff = now - config.window_ns
                     while count > 0 {
@@ -482,6 +520,7 @@ impl Supervisor {
                         }
                     }
                     if count >= config.max_restarts {
+                        oc_restore_frame(prev_cancel)
                         sup_child_finish(ctrl, 2, true)
                         return
                     }
@@ -490,6 +529,7 @@ impl Supervisor {
                     count += 1
                 } else {
                     if total_restarts >= config.max_restarts {
+                        oc_restore_frame(prev_cancel)
                         sup_child_finish(ctrl, 2, true)
                         return
                     }
@@ -500,15 +540,17 @@ impl Supervisor {
                     let until = unsafe { keel_monotonic_now_ns() }.saturating_add(config.backoff_ns)
                     let st = unsafe { keel_completion_wait(ctrl + SUP_STOP_COMP_OFF, keel_task_ambient_cancel(), until) }
                     if st == 1 || st == 2 || sup_is_stopping(ctrl) || is_cancelled() {
+                        oc_restore_frame(prev_cancel)
                         sup_child_finish(ctrl, 1, false)
                         return
                     }
                 }
             }
         }
-        match spawn_owned_always(scope, true, 0, move job) {
+        match spawn_owned_always(mgr_handle, false, 0, move job) {
             Ok(_) => { return Ok(void) },
             Err(err) => {
+                if ring != 0 { __free_state(ring) }
                 sup_release_slot_on_err(ctrl)
                 return Err(err)
             },
@@ -535,7 +577,6 @@ impl Supervisor {
             unsafe { keel_sync_resource_unlock(source) }
             return Err((move child, AdoptErr.Full))
         }
-        let scope = unsafe { ptr_load[i64](ctrl + SUP_SCOPE_OFF, 0) }
         unsafe {
             ptr_store[i64](ctrl + SUP_ACTIVE_OFF, 0, active + 1)
             ptr_store[bool](ctrl, 0, false)
@@ -551,6 +592,8 @@ impl Supervisor {
         unsafe { ptr_store[JoinHandle[T]](box_addr, 0, move child) }
 
         let watcher: send once fn() -> void = move || {
+            let oc = unsafe { ptr_load[i64](ctrl + SUP_OC_OFF, 0) }
+            let prev_cancel = oc_install_frame(oc)
             let adopted = unsafe { ptr_load[JoinHandle[T]](box_addr, 0) }
             __free_state(box_addr)
             let outcome = match adopted.join() {
@@ -561,9 +604,10 @@ impl Supervisor {
                 Err(JoinErr.Canceled) => 1,
                 Err(JoinErr.Trapped) => 2,
             }
+            oc_restore_frame(prev_cancel)
             sup_child_finish(ctrl, outcome, false)
         }
-        match spawn_owned_always(scope, true, 0, move watcher) {
+        match spawn_owned_always(sup_mgr, false, 0, move watcher) {
             Ok(_) => { return Ok(void) },
             Err(_) => {
                 sup_release_slot_on_err(ctrl)
@@ -582,27 +626,33 @@ impl Supervisor {
     }
 
     /// Closes admission and waits cooperatively until every supervised child
-    /// drains under an unconditional cancellation shield.
+    /// drains under an unconditional cancellation shield. `SUP_OC_OFF` stays
+    /// live throughout the drain so a `FailFast` failure can still cancel
+    /// parked siblings (R2 P0 #5).
     pub fn drain(move self) -> SupervisorReport {
         let Supervisor { ctrl: ctrl } = move self
         sup_trigger_stop(ctrl, true)
-        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
-        let scope = unsafe { ptr_load[i64](ctrl + SUP_SCOPE_OFF, 0) }
-        let mgr_handle = unsafe { ptr_load[i64](ctrl + SUP_MGR_OFF, 0) }
-        unsafe { ptr_store[i64](ctrl + SUP_SCOPE_OFF, 0, 0) }
-        unsafe { keel_sync_resource_unlock(source) }
-        if scope != 0 {
+        while true {
+            let s = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
+            let active = unsafe { ptr_load[i64](ctrl + SUP_ACTIVE_OFF, 0) }
+            if active == 0 {
+                unsafe { keel_sync_resource_unlock(s) }
+                break
+            }
+            unsafe { ptr_store[bool](ctrl, 0, false) }
+            unsafe { keel_sync_resource_unlock(s) }
             let mut prev_depth: u32 = 0
             let prev_deadline = unsafe {
                 kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
             }
-            let _ = unsafe { keel_vthread_scope_join(scope) }
-            unsafe { keel_vthread_scope_destroy(scope) }
+            let st = unsafe { keel_completion_wait(ctrl, ptr.from_addr[*mut void](0), 0) }
             unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+            if st != 1 {
+                unsafe { keel_coro_yield() }
+            }
         }
         let report = sup_build_report(ctrl)
         sup_ctrl_release(ctrl)
-        reap_deferred_scopes(mgr_handle)
         return move report
     }
 
@@ -616,22 +666,8 @@ impl Supervisor {
             let active = unsafe { ptr_load[i64](ctrl + SUP_ACTIVE_OFF, 0) }
             unsafe { keel_sync_resource_unlock(source) }
             if active == 0 {
-                let s_end = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
-                let scope = unsafe { ptr_load[i64](ctrl + SUP_SCOPE_OFF, 0) }
-                let mgr_handle = unsafe { ptr_load[i64](ctrl + SUP_MGR_OFF, 0) }
-                unsafe { ptr_store[i64](ctrl + SUP_SCOPE_OFF, 0, 0) }
-                unsafe { keel_sync_resource_unlock(s_end) }
-                if scope != 0 {
-                    let mut prev_depth: u32 = 0
-                    let prev_deadline = unsafe {
-                        kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
-                    }
-                    unsafe { keel_vthread_scope_destroy(scope) }
-                    unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
-                }
                 let report = sup_build_report(ctrl)
                 sup_ctrl_release(ctrl)
-                reap_deferred_scopes(mgr_handle)
                 return Ok(move report)
             }
             match tr_check_interrupted(limit) {
@@ -661,19 +697,11 @@ impl Supervisor {
 }
 
 impl Drop for Supervisor {
+    @no_suspend
     fn drop(move self) -> void {
         let ctrl = self.ctrl
         if ctrl == 0 { return }
         sup_trigger_stop(ctrl, false)
-        let source = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](ctrl)) }
-        let scope = unsafe { ptr_load[i64](ctrl + SUP_SCOPE_OFF, 0) }
-        let mgr_handle = unsafe { ptr_load[i64](ctrl + SUP_MGR_OFF, 0) }
-        unsafe { ptr_store[i64](ctrl + SUP_SCOPE_OFF, 0, 0) }
-        unsafe { keel_sync_resource_unlock(source) }
-        // Non-blocking handoff: never block on undispatched local-manager work.
-        if scope != 0 {
-            deferred_scope_retire(mgr_handle, scope, true)
-        }
         sup_ctrl_release(ctrl)
     }
 }
