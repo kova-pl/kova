@@ -5,11 +5,25 @@
 
 package stage1.direct_aarch64.arm64_obj
 
+import stage1.direct_common.direct_frame.{
+    DWARF_ARM64_V8, DWARF_ARM64_V15, DWARF_ARM64_X19, DWARF_ARM64_X28,
+    ObjFrameEventKind, arm64_compact_unwind_encoding,
+}
 import stage1.direct_common.direct_obj.{
-    ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymDef, ObjSymKind, ObjUnit,
-    obj_sym_is_extdef, obj_sym_is_local, obj_sym_is_weak,
+    ObjDebugLoc, ObjRelocEntry, ObjRelocKind, ObjSection, ObjSymDef, ObjSymKind, ObjSymVisibility,
+    ObjUnit, ObjUnwindInfo, obj_sym_is_extdef, obj_sym_is_local, obj_sym_is_weak,
 }
 import stage1.direct_common.direct_types.{DirectError, DirectTarget, align_up, i64_to_u32, u32_to_i64}
+import stage1.opt.dwarf5_ehframe_writer.{
+    DwarfError, DwarfFunction, DwarfLine, DwarfLocal, build_elf_dwarf5_multifile_sections,
+}
+import stage1.opt.elf64_direct_writer.{
+    ELF_ALLOC, ELF_BIND_GLOBAL, ELF_BIND_LOCAL, ELF_BIND_WEAK, ELF_FUNC, ELF_OBJECT, ELF_WRITE,
+    ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbolEx,
+    R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_PG_HI21,
+    R_AARCH64_CALL26, R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_PREL32,
+    STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED, build_elf64_relocatable_ex,
+}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 
@@ -148,14 +162,56 @@ pub fn macho_compact_unwind_reloc(offset: i64, macho_sym_idx: u32, out: DomainBy
     return Ok(void)
 }
 
+fn popcount_u32(value: u32) -> i32 {
+    let mut rem = value
+    let mut count: i32 = 0
+    while rem != 0 {
+        rem = rem & (rem - (1 as u32))
+        count += 1
+    }
+    return count
+}
+
+pub fn derive_arm64_compact_unwind(unit: ObjUnit, frame: ObjUnwindInfo) -> u32 {
+    if frame.frame_events_len > 0 {
+        let start = u32_to_i64(frame.frame_events_start)
+        let count = u32_to_i64(frame.frame_events_len)
+        let mut gpr_bits: u32 = 0
+        let mut fp_bits: u32 = 0
+        for i in 0..count {
+            let ev = unit.frame_events.index_get(start + i)
+            let reg: i32 = match ev.kind {
+                ObjFrameEventKind.SaveReg(r, _) => r,
+                ObjFrameEventKind.SaveNonVol(r, _) => r,
+                ObjFrameEventKind.SaveXmm128(r, _) => if r >= 0 && r < 32 { 64 + r } else { r },
+                _ => -1,
+            }
+            if reg >= DWARF_ARM64_X19 && reg <= DWARF_ARM64_X28 {
+                let bit = builtin.truncate[u32](reg - DWARF_ARM64_X19)
+                gpr_bits = gpr_bits | ((1 as u32) << bit)
+            } else if reg >= DWARF_ARM64_V8 && reg <= DWARF_ARM64_V15 {
+                let bit = builtin.truncate[u32](reg - DWARF_ARM64_V8)
+                fp_bits = fp_bits | ((1 as u32) << bit)
+            }
+        }
+        let gpr_pairs = (popcount_u32(gpr_bits) + 1) / 2
+        let fp_pairs = (popcount_u32(fp_bits) + 1) / 2
+        return arm64_compact_unwind_encoding(gpr_pairs, fp_pairs)
+    }
+    let gpr_pairs = (popcount_u32(builtin.to[u32](frame.saved_gpr_mask)) + 1) / 2
+    let fp_pairs = (popcount_u32(builtin.to[u32](frame.saved_xmm_mask)) + 1) / 2
+    return arm64_compact_unwind_encoding(gpr_pairs, fp_pairs)
+}
+
 fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: DomainVec[u32]) -> Result[void, DirectError] {
     if unit.unwind_infos.len() == 0 { return Ok(void) }
     let sec = add_section(sections, "__LD", "__compact_unwind")?
     for i in 0..unit.unwind_infos.len() {
         let frame = unit.unwind_infos.index_get(i)
+        let enc = derive_arm64_compact_unwind(unit, frame)
         put_zeroes(sec.data, 8)?
         put_le(sec.data, builtin.bitcast[u64](frame.end_offset - frame.begin_offset), 4)?
-        put_le(sec.data, 0x04000000, 4)? // MODE_FRAME, no additional saved pairs
+        put_le(sec.data, builtin.to[u64](enc), 4)?
         put_zeroes(sec.data, 16)? // personality and LSDA
         // Mach-O relocation records are ordered by descending address.
         let j = unit.unwind_infos.len() - 1 - i
@@ -225,7 +281,8 @@ fn dwarf_info(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, D
     put_zeroes(out, 4)? // abbreviation offset
     put_le(out, 1, 1)?
     let _ = append_cstr(out, unit.debug_files.index_get(0))?
-    let _ = append_cstr(out, ".")?
+    let comp_dir = if unit.debug_dirs.len() > 0 { unit.debug_dirs.index_get(0) } else { "." }
+    let _ = append_cstr(out, comp_dir)?
     put_zeroes(out, 4)? // stmt_list
     text_address(info, 0)?
     put_le(out, builtin.bitcast[u64](unit.text.len()), 8)?
@@ -244,10 +301,23 @@ fn dwarf_info(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, D
             if local.function_pc != begin { break }
             put_le(out, if local.parameter { 5 } else { 4 }, 1)?
             let _ = append_cstr(out, local.name)?
-            // One byte suffices for the length of an opcode plus an i64 SLEB.
             let at = out.len()
-            put_le(out, 0x9100, 2)? // length placeholder, DW_OP_fbreg
-            append_sleb(out, local.frame_offset)?
+            match local.resolved_loc() {
+                ObjDebugLoc.FbReg(off) => {
+                    put_le(out, 0x9100, 2)? // length placeholder, DW_OP_fbreg
+                    append_sleb(out, off)?
+                },
+                ObjDebugLoc.DwarfReg(reg) => {
+                    if reg < 0 { return Err(DirectError.Encode("negative dwarf reg in MachOArm64Emitter")) }
+                    if reg < 32 {
+                        put_le(out, 0, 1)? // length placeholder
+                        put_le(out, 0x50 + builtin.lossy_to[u64](reg), 1)? // DW_OP_reg0..31
+                    } else {
+                        put_le(out, 0x9000, 2)? // length placeholder, DW_OP_regx
+                        append_uleb(out, builtin.lossy_to[u64](reg))?
+                    }
+                },
+            }
             patch_le(out, at, builtin.bitcast[u64](out.len() - at - 1), 1)
             j += 1
         }
@@ -268,8 +338,16 @@ fn dwarf_lines(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, 
     for byte in [1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1] {
         put_le(out, builtin.lossy_to[u64](byte), 1)?
     }
-    put_le(out, 0x01080101, 4)? // path/string, one directory
-    let _ = append_cstr(out, ".")?
+    put_le(out, 0x010801, 3)? // path/string
+    if unit.debug_dirs.len() > 0 {
+        append_uleb(out, builtin.bitcast[u64](unit.debug_dirs.len()))?
+        for i in 0..unit.debug_dirs.len() {
+            let _ = append_cstr(out, unit.debug_dirs.index_get(i))?
+        }
+    } else {
+        append_uleb(out, 1)?
+        let _ = append_cstr(out, ".")?
+    }
     put_le(out, 0x0f02080102, 5)? // path/string, directory index/udata
     append_uleb(out, builtin.bitcast[u64](unit.debug_files.len()))?
     for i in 0..unit.debug_files.len() {
@@ -647,279 +725,261 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
 
 // ---------------------------------------------------------------------------
 // Linux AArch64 ELF64 Relocatable Object Writer (`ET_REL`, `EM_AARCH64 = 183`)
-// Supports R_AARCH64_CALL26 (283), R_AARCH64_ADR_PREL_PG_HI21 (275),
-// R_AARCH64_ADD_ABS_LO12_NC (277), and R_AARCH64_ABS64 (257).
+// Thin adapter delegating to `elf64_direct_writer` + `dwarf5_ehframe_writer`.
+// Preserves weak `STV_HIDDEN`, `$x` mapping symbol, `.note.GNU-stack`, dynamic
+// `.eh_frame` CFI, and optional multi-file DWARF5 debug sections.
 // ---------------------------------------------------------------------------
 pub struct Elf64Arm64Emitter {}
 
-fn elf_reloc_type(kind: ObjRelocKind) -> Result[u64, DirectError] {
+fn elf_error_to_direct(err: ElfError, ctx: String) -> DirectError {
+    let detail = match err {
+        ElfError.OutOfMemory => "out of memory",
+        ElfError.TooLarge => "object too large",
+        ElfError.InvalidName => "invalid symbol or section name",
+        ElfError.DuplicateSection => "duplicate section",
+        ElfError.DuplicateSymbol => "duplicate symbol",
+        ElfError.InvalidSection => "invalid section",
+        ElfError.InvalidSymbol => "invalid symbol",
+        ElfError.UnknownTarget => "unknown relocation target symbol",
+        ElfError.InvalidRelocation => "invalid relocation",
+    }
+    return DirectError.Encode(ctx + ": " + detail)
+}
+
+fn dwarf_error_to_direct(err: DwarfError, ctx: String) -> DirectError {
+    return match err {
+        DwarfError.InvalidSource => DirectError.Encode(ctx + ": invalid debug source"),
+        DwarfError.InvalidFunction => DirectError.Encode(ctx + ": invalid function range"),
+        DwarfError.InvalidLine => DirectError.Encode(ctx + ": invalid debug line"),
+        DwarfError.InvalidLocal => DirectError.Encode(ctx + ": invalid debug local"),
+        DwarfError.Object(e) => elf_error_to_direct(e, ctx),
+    }
+}
+
+fn elf_section_name(sec: ObjSection) -> String {
+    return match sec {
+        ObjSection.Text => ".text",
+        ObjSection.Rodata => ".rodata",
+        ObjSection.Data => ".data",
+    }
+}
+
+fn elf_visibility(vis: ObjSymVisibility) -> u8 {
+    return match vis {
+        ObjSymVisibility.Default => STV_DEFAULT,
+        ObjSymVisibility.Hidden => STV_HIDDEN,
+        ObjSymVisibility.Internal => STV_INTERNAL,
+        ObjSymVisibility.Protected => STV_PROTECTED,
+    }
+}
+
+fn elf_reloc_type(kind: ObjRelocKind) -> Result[u32, DirectError] {
     return match kind {
-        ObjRelocKind.Abs64 => Ok(257),            // R_AARCH64_ABS64
-        ObjRelocKind.Arm64Page21 => Ok(275),      // R_AARCH64_ADR_PREL_PG_HI21
-        ObjRelocKind.Arm64PageOff12 => Ok(277),   // R_AARCH64_ADD_ABS_LO12_NC
-        ObjRelocKind.Arm64Branch26 => Ok(283),    // R_AARCH64_CALL26
+        ObjRelocKind.Abs64 => Ok(R_AARCH64_ABS64),
+        ObjRelocKind.Arm64Prel32 => Ok(R_AARCH64_PREL32),
+        ObjRelocKind.Arm64Page21 => Ok(R_AARCH64_ADR_PREL_PG_HI21),
+        ObjRelocKind.Arm64PageOff12 => Ok(R_AARCH64_ADD_ABS_LO12_NC),
+        ObjRelocKind.Arm64Jump26 => Ok(R_AARCH64_JUMP26),
+        ObjRelocKind.Arm64Branch26 => Ok(R_AARCH64_CALL26),
+        ObjRelocKind.Arm64AdrGotPage => Ok(R_AARCH64_ADR_GOT_PAGE),
+        ObjRelocKind.Arm64Ld64GotLo12Nc => Ok(R_AARCH64_LD64_GOT_LO12_NC),
         _ => Err(DirectError.Encode("non-aarch64 reloc kind in Elf64Arm64Emitter")),
     }
 }
 
-fn elf_append_shdr(shdrs: DomainBytes, name: u64, kind: u64, flags: u64,
-                   offset: u64, size: u64, link: u64, info: u64,
-                   align: u64, entsize: u64) -> Result[void, DirectError] {
-    let at = shdrs.len()
-    put_zeroes(shdrs, 64)?
-    patch_le(shdrs, at, name, 4)
-    patch_le(shdrs, at + 4, kind, 4)
-    patch_le(shdrs, at + 8, flags, 8)
-    patch_le(shdrs, at + 24, offset, 8)
-    patch_le(shdrs, at + 32, size, 8)
-    patch_le(shdrs, at + 40, link, 4)
-    patch_le(shdrs, at + 44, info, 4)
-    patch_le(shdrs, at + 48, align, 8)
-    patch_le(shdrs, at + 56, entsize, 8)
+fn convert_elf_relocs(unit: ObjUnit, src: DomainVec[ObjRelocEntry],
+                      out: DomainVec[ElfRelocation]) -> Result[void, DirectError] {
+    for i in 0..src.len() {
+        let rel = src.index_get(i)
+        let sidx = u32_to_i64(rel.sym_id)
+        if sidx < 0 || sidx >= unit.syms.len() {
+            return Err(DirectError.Encode("arm64 reloc sym_id out of range"))
+        }
+        let target_name = unit.syms.index_get(sidx).name
+        let rkind = elf_reloc_type(rel.kind)?
+        out.push(ElfRelocation {
+            offset: rel.offset,
+            target: target_name,
+            kind: rkind,
+            addend: rel.addend,
+        })
+    }
     return Ok(void)
 }
 
-fn elf_append_sym(symtab: DomainBytes, name: u64, info: u64, shndx: u64,
-                  value: u64, size: u64) -> Result[void, DirectError] {
-    let at = symtab.len()
-    put_zeroes(symtab, 24)?
-    patch_le(symtab, at, name, 4)
-    patch_le(symtab, at + 4, info, 1)
-    if (info >> 4) == 2 { patch_le(symtab, at + 5, 2, 1) }
-    patch_le(symtab, at + 6, shndx, 2)
-    patch_le(symtab, at + 8, value, 8)
-    patch_le(symtab, at + 16, size, 8)
-    return Ok(void)
+fn build_elf_dwarf_functions(unit: ObjUnit, out_fns: DomainVec[DwarfFunction]) {
+    let emit_debug = unit.debug_files.len() > 0
+    for i in 0..unit.unwind_infos.len() {
+        let frame = unit.unwind_infos.index_get(i)
+        let begin = frame.begin_offset
+        let end = frame.end_offset
+        let lines = DomainVec[DwarfLine].new()
+        let locals = DomainVec[DwarfLocal].new()
+        let mut decl_file: i64 = -1
+        let mut decl_line: i64 = 0
+        if emit_debug {
+            let mut prev_pc = begin - 1
+            for j in 0..unit.debug_lines.len() {
+                let row = unit.debug_lines.index_get(j)
+                if row.pc >= begin && row.pc < end && row.pc > prev_pc && row.line > 0 {
+                    let fidx = if row.file >= 0 && row.file < unit.debug_files.len() { row.file } else { 0 }
+                    if decl_file < 0 {
+                        decl_file = fidx
+                        decl_line = row.line
+                    }
+                    lines.push(DwarfLine { pc: row.pc, line: row.line, file: fidx })
+                    prev_pc = row.pc
+                }
+            }
+            for j in 0..unit.debug_locals.len() {
+                let local = unit.debug_locals.index_get(j)
+                if local.function_pc == begin {
+                    let mut rbp_off = local.frame_offset
+                    let mut dreg: Option[i32] = None
+                    match local.resolved_loc() {
+                        ObjDebugLoc.FbReg(off) => { rbp_off = off },
+                        ObjDebugLoc.DwarfReg(r) => { dreg = Some(r) },
+                    }
+                    locals.push(DwarfLocal {
+                        name: local.name,
+                        rbp_offset: rbp_off,
+                        parameter: local.parameter,
+                        dwarf_reg: dreg,
+                        file: local.file,
+                        line: local.line,
+                    })
+                }
+            }
+        }
+        out_fns.push(DwarfFunction {
+            name: unit.syms.index_get(u32_to_i64(frame.func_sym_id)).name,
+            offset: begin,
+            size: end - begin,
+            lines: lines,
+            locals: locals,
+            frame_restored_at: None,
+            decl_file: decl_file,
+            decl_line: decl_line,
+            events_start: u32_to_i64(frame.frame_events_start),
+            events_len: u32_to_i64(frame.frame_events_len),
+            uses_frame_ptr: frame.uses_frame_ptr,
+        })
+    }
 }
 
-fn elf_build_rela(relocs: DomainVec[ObjRelocEntry], sym_map: DomainVec[u32]) -> Result[DomainBytes, DirectError] {
-    let buf = DomainBytes.try_with_capacity(relocs.len() * 24) catch {
-        return Err(DirectError.Encode("oom elf rela"))
+fn destroy_elf_dwarf_functions(fns: DomainVec[DwarfFunction]) {
+    for i in 0..fns.len() {
+        let f = fns.index_get(i)
+        f.lines.drop()
+        f.locals.drop()
     }
-    for i in 0..relocs.len() {
-        let rel = relocs.index_get(i)
-        let sym_idx = builtin.to[u64](sym_map.index_get(u32_to_i64(rel.sym_id)))
-        let rtype = elf_reloc_type(rel.kind) catch err { buf.drop(); return Err(err) }
-        put_le(buf, builtin.bitcast[u64](rel.offset), 8) catch err { buf.drop(); return Err(err) }
-        put_le(buf, (sym_idx << 32) | rtype, 8) catch err { buf.drop(); return Err(err) }
-        put_le(buf, builtin.bitcast[u64](rel.addend), 8) catch err { buf.drop(); return Err(err) }
-    }
-    return Ok(buf)
+    fns.drop()
 }
 
 impl Arm64ObjEmitter for Elf64Arm64Emitter {
     fn emit_object(self, unit: ObjUnit, source: String) -> Result[DomainBytes, DirectError] {
-        let out = DomainBytes.try_with_capacity(unit.text.len() + unit.rodata.len() + unit.data.len() + 2048) catch {
-            return Err(DirectError.Encode("oom elf output"))
-        }
-        let shdrs = DomainBytes.try_with_capacity(64 * 12) catch {
-            out.drop(); return Err(DirectError.Encode("oom elf shdrs"))
-        }
-        defer shdrs.drop()
-        let shstr = DomainBytes.try_with_capacity(128) catch {
-            out.drop(); return Err(DirectError.Encode("oom elf shstr"))
-        }
-        defer shstr.drop()
-        let strtab = DomainBytes.try_with_capacity(unit.syms.len() * 24 + 64) catch {
-            out.drop(); return Err(DirectError.Encode("oom elf strtab"))
-        }
-        defer strtab.drop()
-        let symtab = DomainBytes.try_with_capacity((unit.syms.len() + 8) * 24) catch {
-            out.drop(); return Err(DirectError.Encode("oom elf symtab"))
-        }
-        defer symtab.drop()
+        let defs = DomainVec[ElfSymbolEx].new()
+        defer defs.drop()
+        let externs = DomainVec[String].new()
+        defer externs.drop()
+        let text_relocs = DomainVec[ElfRelocation].new()
+        defer text_relocs.drop()
+        let rodata_relocs = DomainVec[ElfRelocation].new()
+        defer rodata_relocs.drop()
+        let data_relocs = DomainVec[ElfRelocation].new()
+        defer data_relocs.drop()
+        let extras = DomainVec[ElfExtraSection].new()
+        defer extras.drop()
 
-        // Reserve 64-byte ELF header, null section header, leading NUL strings, null symbol.
-        put_zeroes(out, 64) catch err { out.drop(); return Err(err) }
-        put_zeroes(shdrs, 64) catch err { out.drop(); return Err(err) }
-        shstr.push_byte(0) catch { out.drop(); return Err(DirectError.Encode("oom")) }
-        strtab.push_byte(0) catch { out.drop(); return Err(DirectError.Encode("oom")) }
-        put_zeroes(symtab, 24) catch err { out.drop(); return Err(err) }
-
-        let mut sec_count: u64 = 1
-        // 1: .text
-        let text_shidx = sec_count
-        let text_name = append_cstr(shstr, ".text") catch err { out.drop(); return Err(err) }
-        let text_off = builtin.bitcast[u64](out.len())
-        out.append_bytes(unit.text) catch { out.drop(); return Err(DirectError.Encode("oom elf text")) }
-        elf_append_shdr(shdrs, text_name, 1, 6, text_off, builtin.bitcast[u64](unit.text.len()), 0, 0, 4, 0) catch err { out.drop(); return Err(err) }
-        sec_count += 1
-
-        // Optional .rodata
-        let has_rodata = unit.rodata.len() > 0
-        let mut rodata_shidx: u64 = 0
-        if has_rodata {
-            rodata_shidx = sec_count
-            let n = append_cstr(shstr, ".rodata") catch err { out.drop(); return Err(err) }
-            put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
-            let off = builtin.bitcast[u64](out.len())
-            out.append_bytes(unit.rodata) catch { out.drop(); return Err(DirectError.Encode("oom elf rodata")) }
-            elf_append_shdr(shdrs, n, 1, 2, off, builtin.bitcast[u64](unit.rodata.len()), 0, 0, 8, 0) catch err { out.drop(); return Err(err) }
-            sec_count += 1
-        }
-
-        // Optional .data
-        let has_data = unit.data.len() > 0
-        let mut data_shidx: u64 = 0
-        if has_data {
-            data_shidx = sec_count
-            let n = append_cstr(shstr, ".data") catch err { out.drop(); return Err(err) }
-            put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
-            let off = builtin.bitcast[u64](out.len())
-            out.append_bytes(unit.data) catch { out.drop(); return Err(DirectError.Encode("oom elf data")) }
-            elf_append_shdr(shdrs, n, 1, 3, off, builtin.bitcast[u64](unit.data.len()), 0, 0, 8, 0) catch err { out.drop(); return Err(err) }
-            sec_count += 1
-        }
-
-        // .note.GNU-stack
-        let note_name = append_cstr(shstr, ".note.GNU-stack") catch err { out.drop(); return Err(err) }
-        elf_append_shdr(shdrs, note_name, 1, 0, builtin.bitcast[u64](out.len()), 0, 0, 0, 1, 0) catch err { out.drop(); return Err(err) }
-        sec_count += 1
-
-        // Build ELF symtab: FILE, $x mapping symbol, local symbols, then globals + externs.
-        let src_str = if source == "" { "module.kova" } else { source }
-        let file_str = append_cstr(strtab, src_str) catch err { out.drop(); return Err(err) }
-        elf_append_sym(symtab, file_str, 4, 0xfff1, 0, 0) catch err { out.drop(); return Err(err) }
-        if unit.text.len() > 0 {
-            let xmap = append_cstr(strtab, "$x") catch err { out.drop(); return Err(err) }
-            elf_append_sym(symtab, xmap, 0, text_shidx, 0, 0) catch err { out.drop(); return Err(err) }
-        }
-
-        let nsyms = unit.syms.len()
-        let sym_map = DomainVec[u32].try_with_capacity(nsyms) catch {
-            out.drop(); return Err(DirectError.Encode("oom elf sym map"))
-        }
-        defer sym_map.drop()
-        for _ in 0..nsyms { sym_map.push(0) }
-
-        // Pass 1: Local symbols (STB_LOCAL = 0)
-        for i in 0..nsyms {
-            let s = unit.syms.index_get(i)
-            if obj_sym_is_local(s.kind) {
-                let elf_idx = i64_to_u32(symtab.len() / 24)
-                let mut m = sym_map
-                m.index_set(i, elf_idx)
-                let nm = append_cstr(strtab, s.name) catch err { out.drop(); return Err(err) }
-                let stype: u64 = match s.kind { ObjSymKind.LocalFunc => 2, _ => 1 }
-                let shndx: u64 = match s.section {
-                    ObjSection.Text => text_shidx,
-                    ObjSection.Rodata => rodata_shidx,
-                    ObjSection.Data => data_shidx,
-                }
-                elf_append_sym(symtab, nm, stype, shndx, builtin.bitcast[u64](s.offset), builtin.bitcast[u64](s.size)) catch err { out.drop(); return Err(err) }
+        for i in 0..unit.syms.len() {
+            let sym = unit.syms.index_get(i)
+            match sym.kind {
+                ObjSymKind.ExternUndef => { externs.push(sym.name) },
+                _ => {
+                    let kind: u8 = match sym.kind {
+                        ObjSymKind.LocalFunc => ELF_FUNC,
+                        ObjSymKind.GlobalFunc => ELF_FUNC,
+                        ObjSymKind.WeakFunc => ELF_FUNC,
+                        _ => ELF_OBJECT,
+                    }
+                    let binding: u8 = if obj_sym_is_local(sym.kind) {
+                        ELF_BIND_LOCAL
+                    } else if obj_sym_is_weak(sym.kind) {
+                        ELF_BIND_WEAK
+                    } else {
+                        ELF_BIND_GLOBAL
+                    }
+                    let mut vis = elf_visibility(sym.visibility)
+                    // Preserve existing weak STV_HIDDEN default on Linux AArch64.
+                    if binding == ELF_BIND_WEAK && vis == STV_DEFAULT {
+                        vis = STV_HIDDEN
+                    }
+                    defs.push(ElfSymbolEx {
+                        name: sym.name,
+                        section: elf_section_name(sym.section),
+                        offset: sym.offset,
+                        size: sym.size,
+                        kind: kind,
+                        binding: binding,
+                        visibility: vis,
+                    })
+                },
             }
         }
 
-        let first_global = builtin.bitcast[u64](symtab.len() / 24)
+        convert_elf_relocs(unit, unit.text_relocs, text_relocs)?
+        if unit.rodata.len() > 0 {
+            convert_elf_relocs(unit, unit.rodata_relocs, rodata_relocs)?
+            extras.push(ElfExtraSection {
+                name: ".rodata",
+                flags: ELF_ALLOC,
+                alignment: 8,
+                data: unit.rodata,
+                relocations: rodata_relocs,
+            })
+        }
+        if unit.data.len() > 0 {
+            convert_elf_relocs(unit, unit.data_relocs, data_relocs)?
+            extras.push(ElfExtraSection {
+                name: ".data",
+                flags: ELF_ALLOC | ELF_WRITE,
+                alignment: 8,
+                data: unit.data,
+                relocations: data_relocs,
+            })
+        }
 
-        // Pass 2: Global defined + undefined extern symbols (STB_GLOBAL = 1)
-        for i in 0..nsyms {
-            let s = unit.syms.index_get(i)
-            if !obj_sym_is_local(s.kind) {
-                let elf_idx = i64_to_u32(symtab.len() / 24)
-                let mut m = sym_map
-                m.index_set(i, elf_idx)
-                let nm = append_cstr(strtab, s.name) catch err { out.drop(); return Err(err) }
-                match s.kind {
-                    ObjSymKind.WeakFunc => {
-                        elf_append_sym(symtab, nm, 0x22, text_shidx, builtin.bitcast[u64](s.offset), builtin.bitcast[u64](s.size)) catch err { out.drop(); return Err(err) }
-                    },
-                    ObjSymKind.WeakData => {
-                        elf_append_sym(symtab, nm, 0x21, data_shidx, builtin.bitcast[u64](s.offset), builtin.bitcast[u64](s.size)) catch err { out.drop(); return Err(err) }
-                    },
-                    ObjSymKind.GlobalFunc => {
-                        elf_append_sym(symtab, nm, 0x12, text_shidx, builtin.bitcast[u64](s.offset), builtin.bitcast[u64](s.size)) catch err { out.drop(); return Err(err) }
-                    },
-                    ObjSymKind.GlobalData => {
-                        let shndx: u64 = match s.section { ObjSection.Rodata => rodata_shidx, _ => data_shidx }
-                        elf_append_sym(symtab, nm, 0x11, shndx, builtin.bitcast[u64](s.offset), builtin.bitcast[u64](s.size)) catch err { out.drop(); return Err(err) }
-                    },
-                    _ => {
-                        elf_append_sym(symtab, nm, 0x10, 0, 0, 0) catch err { out.drop(); return Err(err) }
-                    },
-                }
+        let src_name = if source == "" { "module.kova" } else { source }
+        if unit.unwind_infos.len() > 0 {
+            let dwarf_fns = DomainVec[DwarfFunction].new()
+            defer destroy_elf_dwarf_functions(dwarf_fns)
+            build_elf_dwarf_functions(unit, dwarf_fns)
+            let file_dirs = DomainVec[i64].new()
+            defer file_dirs.drop()
+            let emit_debug = unit.debug_files.len() > 0
+            let debug_secs = build_elf_dwarf5_multifile_sections(
+                ElfMachine.AArch64, unit.debug_dirs, unit.debug_files, file_dirs,
+                unit.text.len(), dwarf_fns, unit.frame_events, emit_debug,
+            ) catch err {
+                return Err(dwarf_error_to_direct(err, "arm64 elf64 dwarf5/eh_frame"))
             }
+            defer debug_secs.destroy()
+            for i in 0..debug_secs.sections.len() {
+                extras.push(debug_secs.sections.index_get(i))
+            }
+            let out = build_elf64_relocatable_ex(
+                ElfMachine.AArch64, src_name, unit.text, defs, externs, text_relocs, extras,
+            ) catch err {
+                return Err(elf_error_to_direct(err, "arm64 elf64 writer"))
+            }
+            return Ok(out)
         }
 
-        // Count RELA sections to determine exact .symtab section index.
-        let mut rela_cnt: u64 = 0
-        if unit.text_relocs.len() > 0 { rela_cnt += 1 }
-        if has_rodata && unit.rodata_relocs.len() > 0 { rela_cnt += 1 }
-        if has_data && unit.data_relocs.len() > 0 { rela_cnt += 1 }
-        let symtab_shidx = sec_count + rela_cnt
-        let strtab_shidx = symtab_shidx + 1
-        let shstr_shidx = symtab_shidx + 2
-
-        // Emit RELA sections
-        if unit.text_relocs.len() > 0 {
-            let rela = elf_build_rela(unit.text_relocs, sym_map) catch err { out.drop(); return Err(err) }
-            defer rela.drop()
-            let n = append_cstr(shstr, ".rela.text") catch err { out.drop(); return Err(err) }
-            put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
-            let off = builtin.bitcast[u64](out.len())
-            out.append_bytes(rela) catch { out.drop(); return Err(DirectError.Encode("oom rela")) }
-            elf_append_shdr(shdrs, n, 4, 0x40, off, builtin.bitcast[u64](rela.len()), symtab_shidx, text_shidx, 8, 24) catch err { out.drop(); return Err(err) }
-            sec_count += 1
+        let out = build_elf64_relocatable_ex(
+            ElfMachine.AArch64, src_name, unit.text, defs, externs, text_relocs, extras,
+        ) catch err {
+            return Err(elf_error_to_direct(err, "arm64 elf64 writer"))
         }
-        if has_rodata && unit.rodata_relocs.len() > 0 {
-            let rela = elf_build_rela(unit.rodata_relocs, sym_map) catch err { out.drop(); return Err(err) }
-            defer rela.drop()
-            let n = append_cstr(shstr, ".rela.rodata") catch err { out.drop(); return Err(err) }
-            put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
-            let off = builtin.bitcast[u64](out.len())
-            out.append_bytes(rela) catch { out.drop(); return Err(DirectError.Encode("oom rela")) }
-            elf_append_shdr(shdrs, n, 4, 0x40, off, builtin.bitcast[u64](rela.len()), symtab_shidx, rodata_shidx, 8, 24) catch err { out.drop(); return Err(err) }
-            sec_count += 1
-        }
-        if has_data && unit.data_relocs.len() > 0 {
-            let rela = elf_build_rela(unit.data_relocs, sym_map) catch err { out.drop(); return Err(err) }
-            defer rela.drop()
-            let n = append_cstr(shstr, ".rela.data") catch err { out.drop(); return Err(err) }
-            put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
-            let off = builtin.bitcast[u64](out.len())
-            out.append_bytes(rela) catch { out.drop(); return Err(DirectError.Encode("oom rela")) }
-            elf_append_shdr(shdrs, n, 4, 0x40, off, builtin.bitcast[u64](rela.len()), symtab_shidx, data_shidx, 8, 24) catch err { out.drop(); return Err(err) }
-            sec_count += 1
-        }
-
-        // .symtab
-        let symtab_name = append_cstr(shstr, ".symtab") catch err { out.drop(); return Err(err) }
-        put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
-        let symtab_off = builtin.bitcast[u64](out.len())
-        out.append_bytes(symtab) catch { out.drop(); return Err(DirectError.Encode("oom symtab")) }
-        elf_append_shdr(shdrs, symtab_name, 2, 0, symtab_off, builtin.bitcast[u64](symtab.len()), strtab_shidx, first_global, 8, 24) catch err { out.drop(); return Err(err) }
-        sec_count += 1
-
-        // .strtab
-        let strtab_name = append_cstr(shstr, ".strtab") catch err { out.drop(); return Err(err) }
-        let strtab_off = builtin.bitcast[u64](out.len())
-        out.append_bytes(strtab) catch { out.drop(); return Err(DirectError.Encode("oom strtab")) }
-        elf_append_shdr(shdrs, strtab_name, 3, 0, strtab_off, builtin.bitcast[u64](strtab.len()), 0, 0, 1, 0) catch err { out.drop(); return Err(err) }
-        sec_count += 1
-
-        // .shstrtab
-        let shstr_name = append_cstr(shstr, ".shstrtab") catch err { out.drop(); return Err(err) }
-        let shstr_off = builtin.bitcast[u64](out.len())
-        out.append_bytes(shstr) catch { out.drop(); return Err(DirectError.Encode("oom shstr")) }
-        elf_append_shdr(shdrs, shstr_name, 3, 0, shstr_off, builtin.bitcast[u64](shstr.len()), 0, 0, 1, 0) catch err { out.drop(); return Err(err) }
-        sec_count += 1
-
-        // Section headers table
-        put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
-        let shoff = builtin.bitcast[u64](out.len())
-        out.append_bytes(shdrs) catch { out.drop(); return Err(DirectError.Encode("oom shdrs")) }
-
-        // Patch 64-byte ELF header
-        patch_le(out, 0, 0x464c457f, 4) // \x7fELF
-        patch_le(out, 4, 0x010102, 3)   // ELFCLASS64, ELFDATA2LSB, EV_CURRENT
-        patch_le(out, 16, 1, 2)         // ET_REL
-        patch_le(out, 18, 183, 2)       // EM_AARCH64
-        patch_le(out, 20, 1, 4)         // EV_CURRENT
-        patch_le(out, 40, shoff, 8)
-        patch_le(out, 52, 64, 2)        // e_ehsize
-        patch_le(out, 58, 64, 2)        // e_shentsize
-        patch_le(out, 60, sec_count, 2)
-        patch_le(out, 62, shstr_shidx, 2)
         return Ok(out)
     }
 }

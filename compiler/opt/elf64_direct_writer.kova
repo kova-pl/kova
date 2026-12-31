@@ -13,12 +13,20 @@ pub enum ElfMachine { X86_64, AArch64 }
 pub const R_X86_64_64: u32 = 1
 pub const R_X86_64_PC32: u32 = 2
 pub const R_X86_64_PLT32: u32 = 4
+pub const R_X86_64_GOTPCREL: u32 = 9
 pub const R_X86_64_32: u32 = 10
 pub const R_X86_64_32S: u32 = 11
+pub const R_X86_64_GOTPCRELX: u32 = 41
+pub const R_X86_64_REX_GOTPCRELX: u32 = 42
 pub const R_AARCH64_ABS64: u32 = 257
 pub const R_AARCH64_ABS32: u32 = 258
 pub const R_AARCH64_PREL32: u32 = 261
+pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275
+pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277
+pub const R_AARCH64_JUMP26: u32 = 282
 pub const R_AARCH64_CALL26: u32 = 283
+pub const R_AARCH64_ADR_GOT_PAGE: u32 = 311
+pub const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312
 
 pub const ELF_WRITE: u64 = 1
 pub const ELF_ALLOC: u64 = 2
@@ -28,6 +36,10 @@ pub const ELF_FUNC: u8 = 2
 pub const ELF_BIND_LOCAL: u8 = 0
 pub const ELF_BIND_GLOBAL: u8 = 1
 pub const ELF_BIND_WEAK: u8 = 2
+pub const STV_DEFAULT: u8 = 0
+pub const STV_INTERNAL: u8 = 1
+pub const STV_HIDDEN: u8 = 2
+pub const STV_PROTECTED: u8 = 3
 
 pub enum ElfError {
     OutOfMemory,
@@ -56,6 +68,7 @@ pub struct ElfSymbolEx {
     pub size: i64,
     pub kind: u8,
     pub binding: u8,
+    pub visibility: u8 = STV_DEFAULT,
 }
 
 pub struct ElfRelocation {
@@ -174,12 +187,13 @@ impl Sections {
     }
 }
 
-fn append_symbol(table: DomainBytes, name: u64, info: u64, section: u64, value: u64, size: u64) -> Result[void, ElfError] {
+fn append_symbol(table: DomainBytes, name: u64, info: u64, other: u64, section: u64, value: u64, size: u64) -> Result[void, ElfError] {
     let at = table.len()
     if at / SYMBOL_SIZE >= 4294967295 { return Err(ElfError.TooLarge) }
     binary_zeroes(table, SYMBOL_SIZE)?
     binary_patch_le(table, at, name, 4)
     binary_patch_le(table, at + 4, info, 1)
+    binary_patch_le(table, at + 5, other, 1)
     binary_patch_le(table, at + 6, section, 2)
     binary_patch_le(table, at + 8, value, 8)
     binary_patch_le(table, at + 16, size, 8)
@@ -189,14 +203,26 @@ fn append_symbol(table: DomainBytes, name: u64, info: u64, section: u64, value: 
 fn relocation_width(machine: ElfMachine, kind: u32) -> i64 {
     if machine == ElfMachine.X86_64 {
         if kind == R_X86_64_64 { return 8 }
-        if kind == R_X86_64_PC32 || kind == R_X86_64_PLT32 || kind == R_X86_64_32 || kind == R_X86_64_32S {
+        if kind == R_X86_64_PC32 || kind == R_X86_64_PLT32 || kind == R_X86_64_32 || kind == R_X86_64_32S ||
+            kind == R_X86_64_GOTPCREL || kind == R_X86_64_GOTPCRELX || kind == R_X86_64_REX_GOTPCRELX {
             return 4
         }
     } else {
         if kind == R_AARCH64_ABS64 { return 8 }
-        if kind == R_AARCH64_ABS32 || kind == R_AARCH64_PREL32 || kind == R_AARCH64_CALL26 { return 4 }
+        if kind == R_AARCH64_ABS32 || kind == R_AARCH64_PREL32 || kind == R_AARCH64_CALL26 ||
+            kind == R_AARCH64_JUMP26 || kind == R_AARCH64_ADR_PREL_PG_HI21 ||
+            kind == R_AARCH64_ADD_ABS_LO12_NC || kind == R_AARCH64_ADR_GOT_PAGE ||
+            kind == R_AARCH64_LD64_GOT_LO12_NC {
+            return 4
+        }
     }
     return 0
+}
+
+fn aarch64_reloc_needs_align4(kind: u32) -> bool {
+    return kind == R_AARCH64_CALL26 || kind == R_AARCH64_JUMP26 ||
+        kind == R_AARCH64_ADR_PREL_PG_HI21 || kind == R_AARCH64_ADD_ABS_LO12_NC ||
+        kind == R_AARCH64_ADR_GOT_PAGE || kind == R_AARCH64_LD64_GOT_LO12_NC
 }
 
 fn append_relocations(sections: Sections, machine: ElfMachine, name: String, relocations: DomainVec[ElfRelocation],
@@ -210,7 +236,7 @@ fn append_relocations(sections: Sections, machine: ElfMachine, name: String, rel
         let rel = relocations.index_get(i)
         let width = relocation_width(machine, rel.kind)
         if width == 0 || rel.offset < 0 || rel.offset > section.size - width ||
-            (machine == ElfMachine.AArch64 && rel.kind == R_AARCH64_CALL26 && rel.offset % 4 != 0) {
+            (machine == ElfMachine.AArch64 && aarch64_reloc_needs_align4(rel.kind) && rel.offset % 4 != 0) {
             return Err(ElfError.InvalidRelocation)
         }
         let Some(index) = symbols.get(rel.target) else { return Err(ElfError.UnknownTarget) }
@@ -285,9 +311,9 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
     defer empty.drop()
     sections.add(".note.GNU-stack", 1, 0, 1, empty, 0, 0, 0)?
     let file_name = append_string(strings, source)?
-    append_symbol(symtab, file_name, 4, 0xfff1, 0, 0)? // STT_FILE, SHN_ABS.
+    append_symbol(symtab, file_name, 4, 0, 0xfff1, 0, 0)? // STT_FILE, SHN_ABS.
     let _ = symbols.insert(".text", 2)
-    append_symbol(symtab, 0, 3, 1, 0, 0)? // STT_SECTION.
+    append_symbol(symtab, 0, 3, 0, 1, 0, 0)? // STT_SECTION.
 
     let mut rela_count = if text_relocations.len() > 0 { 1 } else { 0 }
     let mut i = 0
@@ -297,13 +323,13 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
         let index = sections.count()
         sections.add(extra.name, 1, extra.flags, extra.alignment, extra.data, 0, 0, 0)?
         let _ = symbols.insert(extra.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
-        append_symbol(symtab, 0, 3, index, 0, 0)?
+        append_symbol(symtab, 0, 3, 0, index, 0, 0)?
         if extra.relocations.len() > 0 { rela_count += 1 }
         i += 1
     }
     if machine == ElfMachine.AArch64 && text.len() > 0 {
         let mapping = append_string(strings, "$x")?
-        append_symbol(symtab, mapping, 0, 1, 0, 0)? // AArch64 code mapping symbol.
+        append_symbol(symtab, mapping, 0, 0, 1, 0, 0)? // AArch64 code mapping symbol.
     }
 
     // Emit STB_LOCAL defined symbols before `first_global` (ELF64 symtab ordering invariant).
@@ -314,11 +340,11 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
             if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
             if symbols.contains(def.name) { return Err(ElfError.DuplicateSymbol) }
             let Some(section) = by_name.get(def.section) else { return Err(ElfError.InvalidSection) }
-            if def.kind > ELF_FUNC || def.offset < 0 || def.size < 0 ||
+            if def.kind > ELF_FUNC || def.visibility > STV_PROTECTED || def.offset < 0 || def.size < 0 ||
                 def.offset > section.size || def.size > section.size - def.offset { return Err(ElfError.InvalidSymbol) }
             let name = append_string(strings, def.name)?
             let _ = symbols.insert(def.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
-            append_symbol(symtab, name, builtin.to[u64](def.kind), section.index,
+            append_symbol(symtab, name, builtin.to[u64](def.kind), builtin.to[u64](def.visibility), section.index,
                 builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))?
         }
         i += 1
@@ -332,13 +358,14 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
             if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
             if symbols.contains(def.name) { return Err(ElfError.DuplicateSymbol) }
             let Some(section) = by_name.get(def.section) else { return Err(ElfError.InvalidSection) }
-            if def.kind > ELF_FUNC || def.binding > ELF_BIND_WEAK || def.offset < 0 || def.size < 0 ||
+            if def.kind > ELF_FUNC || def.binding > ELF_BIND_WEAK || def.visibility > STV_PROTECTED ||
+                def.offset < 0 || def.size < 0 ||
                 def.offset > section.size || def.size > section.size - def.offset { return Err(ElfError.InvalidSymbol) }
             let name = append_string(strings, def.name)?
             let _ = symbols.insert(def.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
             let bind_bits = builtin.to[u64](def.binding) << 4
-            append_symbol(symtab, name, bind_bits | builtin.to[u64](def.kind), section.index,
-                builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))?
+            append_symbol(symtab, name, bind_bits | builtin.to[u64](def.kind), builtin.to[u64](def.visibility),
+                section.index, builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))?
         }
         i += 1
     }
@@ -350,7 +377,7 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
         if !symbols.contains(external) {
             let name = append_string(strings, external)?
             let _ = symbols.insert(external, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
-            append_symbol(symtab, name, 0x10, 0, 0, 0)? // STB_GLOBAL, SHN_UNDEF.
+            append_symbol(symtab, name, 0x10, 0, 0, 0, 0)? // STB_GLOBAL, SHN_UNDEF.
         }
         i += 1
     }

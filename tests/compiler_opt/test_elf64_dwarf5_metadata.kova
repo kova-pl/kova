@@ -1,0 +1,517 @@
+package compiler_opt_elf64_dwarf5_metadata_tests
+
+import stage1.direct_aarch64.arm64_obj.{derive_arm64_compact_unwind, serialize_arm64_object}
+import stage1.direct_common.direct_frame.{
+    DWARF_ARM64_FP, DWARF_ARM64_LR, DWARF_ARM64_SP,
+    DWARF_ARM64_V8, DWARF_ARM64_V9, DWARF_ARM64_V10, DWARF_ARM64_V11,
+    DWARF_ARM64_V12, DWARF_ARM64_V13, DWARF_ARM64_V14, DWARF_ARM64_V15,
+    DWARF_ARM64_X19, DWARF_ARM64_X20, DWARF_ARM64_X21, DWARF_ARM64_X22, DWARF_ARM64_X23,
+    DWARF_ARM64_X24, DWARF_ARM64_X25, DWARF_ARM64_X26, DWARF_ARM64_X27, DWARF_ARM64_X28,
+    DWARF_X64_RBP, DWARF_X64_RBX, DWARF_X64_RSP,
+    ObjFrameEvent, ObjFrameEventKind,
+}
+import stage1.direct_common.direct_obj.{
+    ObjDebugLine, ObjDebugLoc, ObjDebugLocal, ObjRelocEntry, ObjRelocKind, ObjSection,
+    ObjSymKind, ObjSymVisibility, ObjUnit, ObjUnwindInfo, ObjUnwindOp,
+}
+import stage1.direct_common.direct_types.{DirectTarget}
+import stage1.direct_x86_64.x64_obj.{
+    encode_win64_xdata, serialize_x64_object, translate_frame_events_to_win64_ops,
+}
+import stage1.opt.coff_x86_64_writer.{CoffUnwindRecord}
+import stage1.opt.dwarf5_ehframe_writer.{
+    DwarfFunction, DwarfLine, DwarfLocal, build_elf_dwarf5_multifile_sections,
+}
+import stage1.opt.elf64_direct_writer.{
+    ELF_ALLOC, ELF_BIND_GLOBAL, ELF_BIND_LOCAL, ELF_BIND_WEAK, ELF_FUNC, ELF_OBJECT, ELF_WRITE,
+    ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbolEx,
+    R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_PG_HI21,
+    R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC,
+    R_X86_64_GOTPCREL, R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX,
+    STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED,
+    binary_buffer, binary_zeroes, build_elf64_relocatable_ex,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn read_le(bytes: DomainBytes, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | builtin.to[u64](bytes.at(offset + i) ?? 0)
+    }
+    return value
+}
+
+fn read_cstr(bytes: DomainBytes, offset: i64) -> String {
+    let mut end = offset
+    while end < bytes.len() && (bytes.at(end) ?? 0) != 0 {
+        end += 1
+    }
+    let out = DomainBytes.try_with_capacity(end - offset) catch { return "" }
+    defer out.drop()
+    for i in offset..end {
+        out.push_byte(bytes.at(i) ?? 0) catch { return "" }
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn find_elf_section(obj: DomainBytes, target: String) -> Option[(i64, i64, i64, i64)] {
+    let shoff = builtin.lossy_to[i64](read_le(obj, 40, 8))
+    let shnum = builtin.lossy_to[i64](read_le(obj, 60, 2))
+    let shstrndx = builtin.lossy_to[i64](read_le(obj, 62, 2))
+    let shstr_hdr = shoff + shstrndx * 64
+    let shstr_off = builtin.lossy_to[i64](read_le(obj, shstr_hdr + 24, 8))
+    for i in 0..shnum {
+        let hdr = shoff + i * 64
+        let name_off = builtin.lossy_to[i64](read_le(obj, hdr, 4))
+        if read_cstr(obj, shstr_off + name_off) == target {
+            let off = builtin.lossy_to[i64](read_le(obj, hdr + 24, 8))
+            let sz = builtin.lossy_to[i64](read_le(obj, hdr + 32, 8))
+            let link = builtin.lossy_to[i64](read_le(obj, hdr + 40, 4))
+            let info = builtin.lossy_to[i64](read_le(obj, hdr + 44, 4))
+            return Some((off, sz, link, info))
+        }
+    }
+    return None
+}
+
+fn find_elf_symbol(obj: DomainBytes, target: String) -> Option[(u8, u8, i64)] {
+    let Some((sym_off, sym_sz, str_idx, _)) = find_elf_section(obj, ".symtab") else { return None }
+    let shoff = builtin.lossy_to[i64](read_le(obj, 40, 8))
+    let str_off = builtin.lossy_to[i64](read_le(obj, shoff + str_idx * 64 + 24, 8))
+    let count = sym_sz / 24
+    for i in 0..count {
+        let at = sym_off + i * 24
+        let nm_off = builtin.lossy_to[i64](read_le(obj, at, 4))
+        if read_cstr(obj, str_off + nm_off) == target {
+            let info = builtin.truncate[u8](read_le(obj, at + 4, 1))
+            let other = builtin.truncate[u8](read_le(obj, at + 5, 1))
+            let shndx = builtin.lossy_to[i64](read_le(obj, at + 6, 2))
+            return Some((info, other, shndx))
+        }
+    }
+    return None
+}
+
+fn read_cstr_max(bytes: DomainBytes, offset: i64, max_len: i64) -> String {
+    let mut end = offset
+    let limit = if offset + max_len < bytes.len() { offset + max_len } else { bytes.len() }
+    while end < limit && (bytes.at(end) ?? 0) != 0 {
+        end += 1
+    }
+    let out = DomainBytes.try_with_capacity(end - offset) catch { return "" }
+    defer out.drop()
+    for i in offset..end {
+        out.push_byte(bytes.at(i) ?? 0) catch { return "" }
+    }
+    return out.to_str() catch { return "" }
+}
+
+fn find_macho_compact_unwind_encoding(obj: DomainBytes, idx: i64) -> Option[u32] {
+    let ncmds = builtin.lossy_to[i64](read_le(obj, 16, 4))
+    let mut cmd = 32
+    for _ in 0..ncmds {
+        let kind = read_le(obj, cmd, 4)
+        let sz = builtin.lossy_to[i64](read_le(obj, cmd + 4, 4))
+        if kind == 0x19 {
+            let nsects = builtin.lossy_to[i64](read_le(obj, cmd + 64, 4))
+            for s in 0..nsects {
+                let sh = cmd + 72 + s * 80
+                if read_cstr_max(obj, sh, 16) == "__compact_unwind" {
+                    let off = builtin.lossy_to[i64](read_le(obj, sh + 48, 4))
+                    let enc = builtin.truncate[u32](read_le(obj, off + idx * 32 + 12, 4))
+                    return Some(enc)
+                }
+            }
+        }
+        cmd += sz
+    }
+    return None
+}
+
+fn find_macho_section(obj: DomainBytes, name: String) -> Option[(i64, i64)] {
+    let ncmds = builtin.lossy_to[i64](read_le(obj, 16, 4))
+    let mut cmd = 32
+    for _ in 0..ncmds {
+        let kind = read_le(obj, cmd, 4)
+        let sz = builtin.lossy_to[i64](read_le(obj, cmd + 4, 4))
+        if kind == 0x19 {
+            let nsects = builtin.lossy_to[i64](read_le(obj, cmd + 64, 4))
+            for s in 0..nsects {
+                let sh = cmd + 72 + s * 80
+                if read_cstr_max(obj, sh, 16) == name {
+                    let off = builtin.lossy_to[i64](read_le(obj, sh + 48, 4))
+                    let sec_sz = builtin.lossy_to[i64](read_le(obj, sh + 40, 8))
+                    return Some((off, sec_sz))
+                }
+            }
+        }
+        cmd += sz
+    }
+    return None
+}
+
+fn bytes_contain(haystack: DomainBytes, start: i64, length: i64, a: u8, b: u8, c: u8) -> bool {
+    let end = start + length - 2
+    let mut i = start
+    while i < end {
+        if (haystack.at(i) ?? 0) == a && (haystack.at(i + 1) ?? 0) == b && (haystack.at(i + 2) ?? 0) == c {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn bytes_contain2(haystack: DomainBytes, start: i64, length: i64, a: u8, b: u8) -> bool {
+    let end = start + length - 1
+    let mut i = start
+    while i < end {
+        if (haystack.at(i) ?? 0) == a && (haystack.at(i + 1) ?? 0) == b {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+@test("ELF64 emits st_other visibility, PIE/PIC relocs, and .data.rel.ro sections")
+fn test_elf64_visibility_pie_relro() {
+    let text = binary_buffer(32) catch { assert_msg(false, "alloc text"); return }
+    defer text.drop()
+    binary_zeroes(text, 32) catch { assert_msg(false, "zero text"); return }
+    let relro = binary_buffer(16) catch { assert_msg(false, "alloc relro"); return }
+    defer relro.drop()
+    binary_zeroes(relro, 16) catch { assert_msg(false, "zero relro"); return }
+
+    let defs = DomainVec[ElfSymbolEx].new()
+    defer defs.drop()
+    defs.push(ElfSymbolEx { name: "g_prot", section: ".text", offset: 0, size: 8, kind: ELF_FUNC, binding: ELF_BIND_GLOBAL, visibility: STV_PROTECTED })
+    defs.push(ElfSymbolEx { name: "w_hid", section: ".text", offset: 8, size: 8, kind: ELF_FUNC, binding: ELF_BIND_WEAK, visibility: STV_HIDDEN })
+    defs.push(ElfSymbolEx { name: "l_int", section: ".text", offset: 16, size: 8, kind: ELF_FUNC, binding: ELF_BIND_LOCAL, visibility: STV_INTERNAL })
+    defs.push(ElfSymbolEx { name: "rt_tbl", section: ".data.rel.ro", offset: 0, size: 16, kind: ELF_OBJECT, binding: ELF_BIND_GLOBAL, visibility: STV_DEFAULT })
+
+    let externs = DomainVec[String].new()
+    defer externs.drop()
+    externs.push("ext_sym")
+
+    let x64_relocs = DomainVec[ElfRelocation].new()
+    defer x64_relocs.drop()
+    x64_relocs.push(ElfRelocation { offset: 0, target: "ext_sym", kind: R_X86_64_GOTPCREL, addend: -4 })
+    x64_relocs.push(ElfRelocation { offset: 8, target: "ext_sym", kind: R_X86_64_GOTPCRELX, addend: -4 })
+    x64_relocs.push(ElfRelocation { offset: 16, target: "ext_sym", kind: R_X86_64_REX_GOTPCRELX, addend: -4 })
+
+    let relro_relocs = DomainVec[ElfRelocation].new()
+    defer relro_relocs.drop()
+    relro_relocs.push(ElfRelocation { offset: 0, target: "g_prot", kind: R_X86_64_GOTPCREL, addend: 0 })
+
+    let extras = DomainVec[ElfExtraSection].new()
+    defer extras.drop()
+    extras.push(ElfExtraSection { name: ".data.rel.ro", flags: ELF_ALLOC | ELF_WRITE, alignment: 8, data: relro, relocations: relro_relocs })
+
+    let x64_obj = build_elf64_relocatable_ex(ElfMachine.X86_64, "pie.kova", text, defs, externs, x64_relocs, extras) catch {
+        assert_msg(false, "emit x64 pie elf"); return
+    }
+    defer x64_obj.drop()
+
+    let Some((g_info, g_other, _)) = find_elf_symbol(x64_obj, "g_prot") else { assert_msg(false, "missing g_prot"); return }
+    assert_eq(g_info, 0x12)
+    assert_eq(g_other, STV_PROTECTED)
+    let Some((w_info, w_other, _)) = find_elf_symbol(x64_obj, "w_hid") else { assert_msg(false, "missing w_hid"); return }
+    assert_eq(w_info, 0x22)
+    assert_eq(w_other, STV_HIDDEN)
+    let Some((l_info, l_other, _)) = find_elf_symbol(x64_obj, "l_int") else { assert_msg(false, "missing l_int"); return }
+    assert_eq(l_info, 0x02)
+    assert_eq(l_other, STV_INTERNAL)
+    assert_msg(find_elf_section(x64_obj, ".data.rel.ro") != None, ".data.rel.ro present")
+    assert_msg(find_elf_section(x64_obj, ".rela.data.rel.ro") != None, ".rela.data.rel.ro present")
+
+    // Verify all 3 x86_64 GOT relocation codes.
+    let Some((r_off, r_sz, _, _)) = find_elf_section(x64_obj, ".rela.text") else { assert_msg(false, "missing .rela.text"); return }
+    assert_eq(r_sz, 72)
+    assert_eq(read_le(x64_obj, r_off + 8, 4), builtin.to[u64](R_X86_64_GOTPCREL))
+    assert_eq(read_le(x64_obj, r_off + 32, 4), builtin.to[u64](R_X86_64_GOTPCRELX))
+    assert_eq(read_le(x64_obj, r_off + 56, 4), builtin.to[u64](R_X86_64_REX_GOTPCRELX))
+
+    // Verify AArch64 PIE/PIC/tail-call relocs and unaligned rejection.
+    let arm_relocs = DomainVec[ElfRelocation].new()
+    defer arm_relocs.drop()
+    arm_relocs.push(ElfRelocation { offset: 0, target: "ext_sym", kind: R_AARCH64_ADR_PREL_PG_HI21, addend: 0 })
+    arm_relocs.push(ElfRelocation { offset: 4, target: "ext_sym", kind: R_AARCH64_ADD_ABS_LO12_NC, addend: 0 })
+    arm_relocs.push(ElfRelocation { offset: 8, target: "ext_sym", kind: R_AARCH64_JUMP26, addend: 0 })
+    arm_relocs.push(ElfRelocation { offset: 12, target: "ext_sym", kind: R_AARCH64_ADR_GOT_PAGE, addend: 0 })
+    arm_relocs.push(ElfRelocation { offset: 16, target: "ext_sym", kind: R_AARCH64_LD64_GOT_LO12_NC, addend: 0 })
+    let no_extras = DomainVec[ElfExtraSection].new()
+    defer no_extras.drop()
+    let arm_defs = DomainVec[ElfSymbolEx].new()
+    defer arm_defs.drop()
+    let arm_obj = build_elf64_relocatable_ex(ElfMachine.AArch64, "pie_arm.kova", text, arm_defs, externs, arm_relocs, no_extras) catch {
+        assert_msg(false, "emit arm64 pie elf"); return
+    }
+    defer arm_obj.drop()
+    let Some((ar_off, ar_sz, _, _)) = find_elf_section(arm_obj, ".rela.text") else { assert_msg(false, "missing arm .rela.text"); return }
+    assert_eq(ar_sz, 120)
+    assert_eq(read_le(arm_obj, ar_off + 8, 4), builtin.to[u64](R_AARCH64_ADR_PREL_PG_HI21))
+    assert_eq(read_le(arm_obj, ar_off + 32, 4), builtin.to[u64](R_AARCH64_ADD_ABS_LO12_NC))
+    assert_eq(read_le(arm_obj, ar_off + 56, 4), builtin.to[u64](R_AARCH64_JUMP26))
+    assert_eq(read_le(arm_obj, ar_off + 80, 4), builtin.to[u64](R_AARCH64_ADR_GOT_PAGE))
+    assert_eq(read_le(arm_obj, ar_off + 104, 4), builtin.to[u64](R_AARCH64_LD64_GOT_LO12_NC))
+
+    // Unaligned AArch64 GOT relocation must fail.
+    let bad_relocs = DomainVec[ElfRelocation].new()
+    defer bad_relocs.drop()
+    bad_relocs.push(ElfRelocation { offset: 2, target: "ext_sym", kind: R_AARCH64_ADR_GOT_PAGE, addend: 0 })
+    let bad_res = build_elf64_relocatable_ex(ElfMachine.AArch64, "bad.kova", text, arm_defs, externs, bad_relocs, no_extras)
+    match bad_res {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidRelocation for unaligned ADR_GOT_PAGE") },
+        Err(e) => { assert_eq(e, ElfError.InvalidRelocation) },
+    }
+}
+
+@test("DWARF5 emits dynamic .eh_frame without debug info and multi-file CU with DW_OP_regx")
+fn test_dynamic_eh_frame_and_multifile_dwarf5() {
+    let dirs = DomainVec[String].new()
+    defer dirs.drop()
+    dirs.push("src/a")
+    dirs.push("src/b")
+    let files = DomainVec[String].new()
+    defer files.drop()
+    files.push("main.kova")
+    files.push("helper.kova")
+    let file_dirs = DomainVec[i64].new()
+    defer file_dirs.drop()
+    file_dirs.push(0)
+    file_dirs.push(1)
+
+    let events = DomainVec[ObjFrameEvent].new()
+    defer events.drop()
+    events.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.DefCfaOffset(32) })
+    events.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    events.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
+    events.push(ObjFrameEvent { code_off: 8, kind: ObjFrameEventKind.DefCfaRegister(DWARF_ARM64_FP) })
+    events.push(ObjFrameEvent { code_off: 12, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_V8, -24) })
+    events.push(ObjFrameEvent { code_off: 16, kind: ObjFrameEventKind.RememberState })
+    events.push(ObjFrameEvent { code_off: 20, kind: ObjFrameEventKind.RestoreReg(DWARF_ARM64_V8) })
+    events.push(ObjFrameEvent { code_off: 24, kind: ObjFrameEventKind.RestoreState })
+
+    let lines = DomainVec[DwarfLine].new()
+    defer lines.drop()
+    lines.push(DwarfLine { pc: 4, line: 10, file: 0 })
+    lines.push(DwarfLine { pc: 16, line: 42, file: 1 })
+    let locals = DomainVec[DwarfLocal].new()
+    defer locals.drop()
+    locals.push(DwarfLocal { name: "p", rbp_offset: 0, parameter: true, dwarf_reg: Some(DWARF_ARM64_X19), file: 0, line: 9 })
+    locals.push(DwarfLocal { name: "v", rbp_offset: 0, parameter: false, dwarf_reg: Some(DWARF_ARM64_V8), file: 1, line: 41 })
+    locals.push(DwarfLocal { name: "s", rbp_offset: -16, parameter: false, dwarf_reg: None, file: 0, line: 10 })
+
+    let fns = DomainVec[DwarfFunction].new()
+    defer fns.drop()
+    fns.push(DwarfFunction {
+        name: "f_arm", offset: 0, size: 32, lines: lines, locals: locals,
+        frame_restored_at: None, decl_file: 0, decl_line: 8, events_start: 0, events_len: events.len(),
+    })
+
+    // 1. .eh_frame emitted independently when emit_debug_info == false.
+    let eh_only = build_elf_dwarf5_multifile_sections(
+        ElfMachine.AArch64, dirs, files, file_dirs, 32, fns, events, false,
+    ) catch { assert_msg(false, "eh-only emit"); return }
+    defer eh_only.destroy()
+    assert_eq(eh_only.sections.len(), 1)
+    let eh_sec = eh_only.sections.index_get(0)
+    assert_eq(eh_sec.name, ".eh_frame")
+    // DW_CFA_offset_extended (0x05) for DWARF v8 (72 = 0x48) factored offset 3 (-24 / -8).
+    assert_msg(bytes_contain(eh_sec.data, 0, eh_sec.data.len(), 0x05, 72, 3), "DW_CFA_offset_extended v8")
+    // DW_CFA_restore_extended (0x06) for DWARF v8 (72).
+    assert_msg(bytes_contain2(eh_sec.data, 0, eh_sec.data.len(), 0x06, 72), "DW_CFA_restore_extended v8")
+    // DW_CFA_remember_state (0x0a) and DW_CFA_restore_state (0x0b).
+    assert_msg(bytes_contain2(eh_sec.data, 0, eh_sec.data.len(), 0x0a, 0x44), "DW_CFA_remember_state")
+    assert_msg(bytes_contain2(eh_sec.data, 0, eh_sec.data.len(), 0x44, 0x0b), "DW_CFA_restore_state")
+
+    // 2. Multi-file DWARF5 with DW_LNS_set_file transitions and DW_OP_regx.
+    let full = build_elf_dwarf5_multifile_sections(
+        ElfMachine.AArch64, dirs, files, file_dirs, 32, fns, events, true,
+    ) catch { assert_msg(false, "full dwarf5 emit"); return }
+    defer full.destroy()
+    assert_eq(full.sections.len(), 4)
+    let line_sec = full.sections.index_get(2)
+    assert_msg(bytes_contain2(line_sec.data, 0, line_sec.data.len(), 0x04, 0x01), "DW_LNS_set_file 1")
+    let info_sec = full.sections.index_get(3)
+    // DW_OP_reg19 (0x63) with exprloc len 1 -> 0x01, 0x63
+    assert_msg(bytes_contain2(info_sec.data, 0, info_sec.data.len(), 0x01, 0x63), "DW_OP_reg19")
+    // DW_OP_regx 72 (0x90, 0x48) with exprloc len 2 -> 0x02, 0x90, 0x48
+    assert_msg(bytes_contain(info_sec.data, 0, info_sec.data.len(), 0x02, 0x90, 0x48), "DW_OP_regx v8")
+}
+
+@test("Mach-O ARM64 derives compact unwind dynamically and emits DW_OP_reg/regx")
+fn test_macho_compact_unwind_and_dwarf_reg() {
+    let unit = ObjUnit.create() catch { assert_msg(false, "create unit"); return }
+    defer unit.destroy()
+    binary_zeroes(unit.text, 64) catch { assert_msg(false, "zero text"); return }
+    unit.debug_dirs.push("src")
+    unit.debug_files.push("cu.kova")
+
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+
+    // (0, 0) -> 0x04000000
+    let f0 = unit.define_func("f_0_0", true, 0, 16)
+    let ev0 = DomainVec[ObjFrameEvent].new()
+    defer ev0.drop()
+    ev0.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_FP, -16) })
+    ev0.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_LR, -8) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f0, begin_offset: 0, end_offset: 16, prolog_size: 8, frame_bytes: 16,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev0)
+
+    // (1, 0) -> 0x04000001
+    let f1 = unit.define_func("f_1_0", true, 16, 16)
+    let ev1 = DomainVec[ObjFrameEvent].new()
+    defer ev1.drop()
+    ev1.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X19, -24) })
+    ev1.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X20, -32) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f1, begin_offset: 16, end_offset: 32, prolog_size: 8, frame_bytes: 32,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev1)
+
+    // (2, 1) -> 0x04000103
+    let f2 = unit.define_func("f_2_1", true, 32, 16)
+    let ev2 = DomainVec[ObjFrameEvent].new()
+    defer ev2.drop()
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X19, -24) })
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X20, -32) })
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X21, -40) })
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_X22, -48) })
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_V8, -56) })
+    ev2.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(DWARF_ARM64_V9, -64) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f2, begin_offset: 32, end_offset: 48, prolog_size: 8, frame_bytes: 64,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev2)
+
+    // (5, 4) -> 0x04000F1F
+    let f3 = unit.define_func("f_5_4", true, 48, 16)
+    let ev3 = DomainVec[ObjFrameEvent].new()
+    defer ev3.drop()
+    for reg in [
+        DWARF_ARM64_X19, DWARF_ARM64_X20, DWARF_ARM64_X21, DWARF_ARM64_X22, DWARF_ARM64_X23,
+        DWARF_ARM64_X24, DWARF_ARM64_X25, DWARF_ARM64_X26, DWARF_ARM64_X27, DWARF_ARM64_X28,
+        DWARF_ARM64_V8, DWARF_ARM64_V9, DWARF_ARM64_V10, DWARF_ARM64_V11,
+        DWARF_ARM64_V12, DWARF_ARM64_V13, DWARF_ARM64_V14, DWARF_ARM64_V15,
+    ] {
+        ev3.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SaveReg(reg, -24) })
+    }
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f3, begin_offset: 48, end_offset: 64, prolog_size: 8, frame_bytes: 160,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 29, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev3)
+
+    // Register-promoted locals for Mach-O __debug_info.
+    unit.debug_locals.push(ObjDebugLocal {
+        function_pc: 0, name: "rx", frame_offset: 0, parameter: true,
+        loc: Some(ObjDebugLoc.DwarfReg(DWARF_ARM64_X19)),
+    })
+    unit.debug_locals.push(ObjDebugLocal {
+        function_pc: 0, name: "rv", frame_offset: 0, parameter: false,
+        loc: Some(ObjDebugLoc.DwarfReg(DWARF_ARM64_V8)),
+    })
+    unit.debug_lines.push(ObjDebugLine { pc: 0, file: 0, line: 5 })
+
+    assert_eq(derive_arm64_compact_unwind(unit, unit.unwind_infos.index_get(0)), 0x04000000 as u32)
+    assert_eq(derive_arm64_compact_unwind(unit, unit.unwind_infos.index_get(1)), 0x04000001 as u32)
+    assert_eq(derive_arm64_compact_unwind(unit, unit.unwind_infos.index_get(2)), 0x04000103 as u32)
+    assert_eq(derive_arm64_compact_unwind(unit, unit.unwind_infos.index_get(3)), 0x04000F1F as u32)
+
+    let macho = serialize_arm64_object(DirectTarget.MacOsArm64, unit, "cu.kova") catch {
+        assert_msg(false, "emit macho"); return
+    }
+    defer macho.drop()
+    assert_eq(find_macho_compact_unwind_encoding(macho, 0), Some(0x04000000 as u32))
+    assert_eq(find_macho_compact_unwind_encoding(macho, 1), Some(0x04000001 as u32))
+    assert_eq(find_macho_compact_unwind_encoding(macho, 2), Some(0x04000103 as u32))
+    assert_eq(find_macho_compact_unwind_encoding(macho, 3), Some(0x04000F1F as u32))
+    let Some((di_off, di_sz)) = find_macho_section(macho, "__debug_info") else { assert_msg(false, "missing __debug_info"); return }
+    assert_msg(bytes_contain2(macho, di_off, di_sz, 0x01, 0x63), "Mach-O DW_OP_reg19")
+    assert_msg(bytes_contain(macho, di_off, di_sz, 0x02, 0x90, 0x48), "Mach-O DW_OP_regx v8")
+
+    // Also verify Linux AArch64 consolidated Elf64Arm64Emitter emits weak STV_HIDDEN + .eh_frame + DWARF5.
+    let w_id = unit.define_func("weak_arm", true, 48, 16)
+    unit.mark_weak(w_id, true)
+    let elf_arm = serialize_arm64_object(DirectTarget.LinuxAarch64, unit, "cu.kova") catch {
+        assert_msg(false, "emit linux arm64 elf"); return
+    }
+    defer elf_arm.drop()
+    let Some((wi, wo, _)) = find_elf_symbol(elf_arm, "weak_arm") else { assert_msg(false, "missing weak_arm"); return }
+    assert_eq(wi, 0x22)
+    assert_eq(wo, STV_HIDDEN)
+    assert_msg(find_elf_symbol(elf_arm, "$x") != None, "$x mapping symbol preserved")
+    assert_msg(find_elf_section(elf_arm, ".note.GNU-stack") != None, ".note.GNU-stack preserved")
+    assert_msg(find_elf_section(elf_arm, ".eh_frame") != None, "arm64 .eh_frame emitted")
+    assert_msg(find_elf_section(elf_arm, ".debug_info") != None, "arm64 .debug_info emitted")
+}
+
+@test("x86_64 ELF64 wires visibility, GOT relocs, SEH-event .eh_frame, and Win64 op translation")
+fn test_x64_obj_visibility_ehframe_and_win64_ops() {
+    let unit = ObjUnit.create() catch { assert_msg(false, "create unit"); return }
+    defer unit.destroy()
+    binary_zeroes(unit.text, 32) catch { assert_msg(false, "zero text"); return }
+    let f_id = unit.define_func("x64_fn", true, 0, 32)
+    unit.set_sym_visibility(f_id, ObjSymVisibility.Hidden)
+    let ext_id = unit.intern_sym("ext_got")
+    unit.text_relocs.push(ObjRelocEntry { offset: 3, sym_id: ext_id, kind: ObjRelocKind.X64RexGotPcRelX, addend: -4 })
+
+    let evs = DomainVec[ObjFrameEvent].new()
+    defer evs.drop()
+    evs.push(ObjFrameEvent { code_off: 1, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RBP) })
+    evs.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SetFpReg(DWARF_X64_RBP, 0) })
+    evs.push(ObjFrameEvent { code_off: 8, kind: ObjFrameEventKind.AllocStack(48) })
+    evs.push(ObjFrameEvent { code_off: 12, kind: ObjFrameEventKind.SaveNonVol(DWARF_X64_RBX, 32) })
+    evs.push(ObjFrameEvent { code_off: 20, kind: ObjFrameEventKind.SaveXmm128(6, 16) })
+
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f_id, begin_offset: 0, end_offset: 32, prolog_size: 20, frame_bytes: 48,
+        saved_gpr_mask: 0x08, saved_xmm_mask: 0x40, uses_frame_ptr: true, frame_reg: 5,
+        frame_offset: 0, uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, evs)
+
+    // No debug_files set -> .eh_frame must still be emitted, without .debug_info!
+    let elf_x64 = serialize_x64_object(DirectTarget.LinuxX86_64, unit, "x64.kova") catch {
+        assert_msg(false, "emit linux x64 elf"); return
+    }
+    defer elf_x64.drop()
+    let Some((fi, fo, _)) = find_elf_symbol(elf_x64, "x64_fn") else { assert_msg(false, "missing x64_fn"); return }
+    assert_eq(fi, 0x12)
+    assert_eq(fo, STV_HIDDEN)
+    assert_msg(find_elf_section(elf_x64, ".eh_frame") != None, "x64 .eh_frame emitted independently")
+    assert_msg(find_elf_section(elf_x64, ".debug_info") == None, "no .debug_info when debug_files empty")
+    let Some((rel_off, _, _, _)) = find_elf_section(elf_x64, ".rela.text") else { assert_msg(false, "missing .rela.text"); return }
+    assert_eq(read_le(elf_x64, rel_off + 8, 4), builtin.to[u64](R_X86_64_REX_GOTPCRELX))
+
+    // Verify Win64 SEH translation helper & fallback in encode_win64_xdata.
+    let win_ops = DomainVec[ObjUnwindOp].new()
+    defer win_ops.drop()
+    translate_frame_events_to_win64_ops(evs, 0, evs.len(), win_ops) catch {
+        assert_msg(false, "translate win64 ops"); return
+    }
+    assert_eq(win_ops.len(), 5)
+    assert_eq(win_ops.index_get(0).reg_or_info, 5 as u8) // DWARF RBP(6) -> Win64 RBP(5)
+
+    let xdata = binary_buffer(64) catch { assert_msg(false, "alloc xdata"); return }
+    defer xdata.drop()
+    let recs = DomainVec[CoffUnwindRecord].new()
+    defer recs.drop()
+    encode_win64_xdata(unit, xdata, recs) catch {
+        assert_msg(false, "encode win64 xdata from events"); return
+    }
+    assert_eq(recs.len(), 1)
+    assert_msg(xdata.len() >= 16, "win64 xdata populated")
+}
