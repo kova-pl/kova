@@ -1,4 +1,4 @@
-//! Persistent bounded Z3 worker pool with reset-isolated sessions.
+//! Bounded one-shot Z3 workers with isolated subprocesses.
 //!
 //! Ownership is strictly per verification invocation and partitioned by
 //! resolved solver executable, version, and verification policy.
@@ -7,7 +7,9 @@ package stage1.verify.z3_pool
 
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{SmtParamInfo}
-import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, VcDeadline, VERIFY_STATUS_SOLVER_ERROR, z3_run_with_deadline}
+import stage1.verify.z3_runner.{CounterexampleBinding, Z3RunResult, VcDeadline, VERIFY_STATUS_SOLVER_ERROR}
+import stage1.verify.z3_scheduler.{SolverJob, SolverSchedulerConfig, SolverTelemetry, schedule,
+    dispatch, scheduler_config, budget_for, script_class}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, trim}
@@ -530,9 +532,10 @@ pub fn z3_pool_run_with_deadline(self: Z3Pool, smt2: String, need_model: bool,
             counterexample: DomainVec[CounterexampleBinding].new(),
         }
     }
-    return z3_run_with_deadline(
-        self.config.solver, smt2, need_model, params, deadline, definitions, shrink
-    )
+    let budget = budget_for(scheduler_config(self.max_workers), script_class(smt2))
+    let mut bounded = deadline.capped(budget.solve_ms)
+    return dispatch(self.config.solver, SolverJob { ordinal: 0, smt2: smt2, needs_model: need_model,
+        params: params, definitions: definitions, shrink: shrink }, mut bounded, budget)
 }
 
 pub fn z3_pool_run(self: Z3Pool, smt2: String, need_model: bool,
@@ -544,4 +547,23 @@ pub fn z3_pool_run(self: Z3Pool, smt2: String, need_model: bool,
 
 pub fn z3_pool_close(self: Z3Pool) -> void {
     let _ = self
+}
+
+// Only validated cache misses reach the scheduler. Reject the whole batch
+// before starting any worker if a script or its partition is inadmissible.
+pub fn run_solver_batch(pool: Z3Pool, config: SolverSchedulerConfig, jobs: DomainVec[SolverJob],
+    mut telemetry: SolverTelemetry) -> Result[DomainVec[Z3RunResult], String] {
+    let c = pool.config
+    if !z3_pool_matches_partition(pool, c.solver, c.solver_version, c.policy) || config.jobs > pool.max_workers {
+        return Err("solver pool partition or capacity mismatch")
+    }
+    for job in jobs {
+        let (mode, reason) = z3_smt2_classify(job.smt2)
+        if mode == "reject" {
+            telemetry.rejected += 1
+            return Err("rejected unsafe SMT script: " + reason)
+        }
+        if mode != "pool" { telemetry.fallback += 1 }
+    }
+    return schedule(c.solver, c.timeout_ms, config, jobs, mut telemetry)
 }

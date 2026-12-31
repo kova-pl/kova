@@ -222,11 +222,17 @@ pub fn z3_missing_solver_hint() -> String {
 pub struct VcDeadline {
     start_ns: i64,
     budget_ms: i64,
+    pub memory_mib: i64,
 }
 
 impl VcDeadline {
     pub fn new(ms: i64) -> VcDeadline {
-        return VcDeadline { start_ns: Instant.now().as_ns(), budget_ms: ms }
+        return VcDeadline { start_ns: Instant.now().as_ns(), budget_ms: ms, memory_mib: 512 }
+    }
+
+    pub fn capped(self, ms: i64) -> VcDeadline {
+        return VcDeadline { start_ns: self.start_ns, memory_mib: self.memory_mib,
+            budget_ms: if ms < self.budget_ms { ms } else { self.budget_ms } }
     }
 
     pub fn elapsed_ms(self) -> i64 { return (Instant.now().as_ns() - self.start_ns) / 1000000 }
@@ -252,6 +258,7 @@ fn z3_exec_stdin(solver: String, smt2: String, deadline: VcDeadline) -> Result[(
     cmd.stdin_str(smt2)
     let remaining = deadline.remaining_ms()
     if remaining <= 0 { return Ok((124, "", "timeout", true)) }
+    cmd.push_arg("-memory:" + fmt_i64(deadline.memory_mib))
     cmd.push_arg("-t:" + fmt_i64(remaining))
     cmd.set_timeout(Duration.from_millis(remaining))
     let out = (move cmd).output() catch err {
@@ -260,8 +267,9 @@ fn z3_exec_stdin(solver: String, smt2: String, deadline: VcDeadline) -> Result[(
         }
         return Err("failed to execute z3 solver `" + solver + "`")
     }
-    let stdout_s = out.stdout_str() catch { "" }
-    let stderr_s = out.stderr_str() catch { "" }
+    let stdout_s = out.stdout_str() catch { return Err("invalid solver stdout") }
+    let stderr_s = out.stderr_str() catch { return Err("invalid solver stderr") }
+    if byte_len(stdout_s) + byte_len(stderr_s) >= 4194304 { return Err("solver output limit exceeded") }
     let code = out.exit_code
     let timed = out.timed_out || deadline.remaining_ms() == 0
     return Ok((code, stdout_s, stderr_s, timed))

@@ -1,0 +1,65 @@
+package scheduler_test
+
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.z3_pool.{z3_pool_open, z3_pool_config, run_solver_batch}
+import stage1.verify.z3_scheduler.{SolverJob, scheduler_config, solver_telemetry}
+import std.process.{env_get}
+import std.fmt.{fmt_i64}
+
+@test("bounded one-shot solver lanes publish by ordinal")
+fn parallel_jobs() {
+    let solver = env_get("S3_SOLVER") ?? ""
+    assert(solver != "")
+    let params = DomainVec[SmtParamInfo].new()
+    defer params.drop()
+    let jobs = DomainVec[SolverJob].new()
+    defer jobs.drop()
+    for i in 0..10 {
+        let tag = if i < 3 { "(assert (forall ((x Bool)) x))" }
+            else if i < 5 { "(declare-const a (Array Bool Bool))" } else { "(assert true)" }
+        jobs.push(SolverJob { ordinal: 9 - i, smt2: "; " + fmt_i64(i) + "\n" + tag + "\n(check-sat)\n",
+            params: params, needs_model: false, definitions: "", shrink: false })
+    }
+    for index in 0..3 {
+        let n: i64 = if index == 0 { 1 } else if index == 1 { 4 } else { 8 }
+        let pool = z3_pool_open(z3_pool_config(solver, "fixture", "test", n, 3000))
+        let mut stats = solver_telemetry()
+        let results = run_solver_batch(pool, scheduler_config(n), jobs, mut stats) catch {
+            assert(false)
+            return
+        }
+        assert_eq(stats.max_running, n)
+        assert_eq(stats.completed, 10)
+        assert_eq(stats.poisoned, 0)
+        for j in 0..10 {
+            let expected = if j % 2 == 0 { "unsat" } else { "sat" }
+            assert_eq(results.index_get(j).raw_verdict, expected)
+            results.index_get(j).counterexample.drop()
+        }
+        results.drop()
+    }
+}
+
+@test("poisoned and overlong output never prove a goal")
+fn poison() {
+    let solver = env_get("S3_SOLVER") ?? ""
+    let pool = z3_pool_open(z3_pool_config(solver, "fixture", "test", 2, 3000))
+    let params = DomainVec[SmtParamInfo].new()
+    defer params.drop()
+    let jobs = DomainVec[SolverJob].new()
+    defer jobs.drop()
+    for i in 0..2 {
+        jobs.push(SolverJob { ordinal: i, smt2: "; " + fmt_i64(10 + i) + "\n(check-sat)\n",
+            params: params, needs_model: false, definitions: "", shrink: false })
+    }
+    let mut stats = solver_telemetry()
+    let results = run_solver_batch(pool, scheduler_config(2), jobs, mut stats) catch { assert(false); return }
+    assert_eq(stats.poisoned, 2)
+    for r in results {
+        assert(r.raw_verdict != "unsat")
+        assert(r.error_msg != "")
+        r.counterexample.drop()
+    }
+    results.drop()
+}
