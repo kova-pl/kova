@@ -1,0 +1,106 @@
+//! KPMAP002. All addresses are image-relative. The embedded v2 catalog
+//! supplies identities and shapes only. Its zero counters are never evidence.
+package stage1.pgo.kpgo_attribution
+
+import stage1.pgo.kpgo_codec_v2.{Profile, Target, Site, ABSENT, small, put, kpgo_decode_v2, kpgo_encode_v2}
+import stage1.pgo.kpgo_catalog.{kpgo_function}
+import stage1.pir.cbpir_pgo.{PgoCatalog}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
+import std.internal.rt.{byte_slice_raw}
+
+pub struct Attribution {
+    pub wire: String,
+    pub catalog: Profile,
+    pub ranges: i64,
+    pub locations: i64,
+    pub build: String,
+    pub text: i64,
+}
+
+impl Attribution {
+    pub fn destroy(self) { self.catalog.destroy() }
+
+    pub fn dispatch(self, rva: i64) -> i64 {
+        let mut lo = 0
+        let mut hi = self.ranges
+        while lo < hi {
+            let mid = (hi + lo) / 2
+            let pos = 160 + 12 * mid
+            if rva < small(self.wire, pos, 4) { hi = mid }
+            else if rva >= small(self.wire, pos + 4, 4) { lo = mid + 1 }
+            else { return small(self.wire, pos + 8, 4) }
+        }
+        return ABSENT
+    }
+
+    pub fn owner(self, rva: i64) -> i64 {
+        let id = self.dispatch(rva)
+        return if id == ABSENT { ABSENT } else { id & 16777215 }
+    }
+
+    pub fn location(self, loc: i64) -> i64 {
+        if loc >= 2147483648 { return self.owner(loc - 2147483648) }
+        if loc < 1 || loc > self.locations { return ABSENT }
+        let id = small(self.wire, 160 + 12 * self.ranges + 4 * (loc - 1), 4)
+        return if id == ABSENT { ABSENT } else { id & 16777215 }
+    }
+}
+
+pub fn attribution_open(s: String) -> Result[Attribution, String] {
+    if s.len() < 192 || byte_slice_raw(s, 0, 8) != "KPMAP002" || small(s, 8, 4) != 2 ||
+        small(s, 19, 1) == 0 || small(s, 19, 1) > 32 || small(s, 18, 1) == 0 ||
+        pgo_digest(byte_slice_raw(s, 0, s.len() - 32)) != byte_slice_raw(s, s.len() - 32, s.len()) {
+        return Err("kpgo: invalid map identity or checksum")
+    }
+    let nr = small(s, 148, 4)
+    let nl = small(s, 152, 4)
+    let at = 160 + nr * 12 + nl * 4
+    if at + small(s, 156, 4) != s.len() - 32 { return Err("kpgo: invalid map length") }
+    let cat = kpgo_decode_v2(byte_slice_raw(s, at, s.len() - 32), None)?
+    let mut end = 0
+    for i in 0..(nr + nl) {
+        let pos = 160 + 12 * i
+        if i < nr {
+            let start = small(s, pos, 4)
+            if start < end || start >= small(s, pos + 4, 4) { cat.destroy(); return Err("kpgo: overlapping ranges") }
+            end = small(s, pos + 4, 4)
+        }
+        let offset = if i < nr { pos + 8 } else { 160 + 12 * nr + 4 * (i - nr) }
+        let id = small(s, offset, 4)
+        let role = id >> 24
+        if id != ABSENT && ((id & 16777215) >= cat.functions.len() || (role != 0 && role != 6 && role != 7)) { cat.destroy(); return Err("kpgo: invalid owner") }
+    }
+    for i in 0..cat.functions.len() {
+        let row = cat.functions.index_get(i)
+        if row.count == 0 || cat.sites.index_get(row.first).kind != 1 || cat.sites.index_get(row.first).ordinal != 0 {
+            cat.destroy()
+            return Err("kpgo: missing entry anchor")
+        }
+    }
+    return Ok(Attribution { wire: s, catalog: cat, ranges: nr, locations: nl,
+        build: byte_slice_raw(s, 20, 20 + small(s, 19, 1)), text: small(s, 12, 4) })
+}
+
+pub fn attribution_catalog(cat: PgoCatalog, target: Target, build: String) -> Result[String, String] {
+    let p = Profile.create(target, build)
+    defer p.destroy()
+    for i in 0..cat.functions.len() { p.functions.push(kpgo_function(cat.functions.index_get(i))) }
+    for i in 0..cat.sites.len() {
+        let site = cat.sites.index_get(i)
+        let f = Frame.start("")
+        defer f.drop()
+        let kind = builtin.to[i64](site.kind)
+        if kind == 3 { f.word(site.edge_count) }
+        if kind == 6 {
+            for j in 0..3 { f.number(0, 8) }
+            f.number(65, 2)
+            for j in 0..65 { f.number(0, 8) }
+        } else {
+            let n = if kind == 4 || kind == 5 { 3 } else { builtin.to[i64](site.edge_count) }
+            for j in 0..n { f.number(0, 8) }
+        }
+        p.sites.push(Site { function: builtin.to[i64](site.function_index), ordinal: builtin.to[i64](site.ordinal),
+            kind: kind, shape: site.shape_hash, source: 1, quality: 0, observations: 0, lost: 0, payload: f.snapshot() })
+    }
+    return kpgo_encode_v2(p)
+}

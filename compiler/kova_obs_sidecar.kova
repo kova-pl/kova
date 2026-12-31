@@ -765,3 +765,37 @@ fn kova_obs_apply_lines(d: []u8, sections: KovaObsLineSections, base: i64, mut r
         rows[i] = row
     }
 }
+
+// Match the recorder's first executable PT_LOAD / PE code section / __TEXT.
+pub fn kova_obs_text_rva(d: []u8) -> Result[i64, String] {
+    let magic = kova_obs_word(d, 0, 4)
+    if magic == 0xfeedfacf { return Ok(0) }
+    if magic == 0x464c457f {
+        let ph = kova_obs_word(d, 32, 8)
+        let count = kova_obs_word(d, 56, 2)
+        if ph < 0 || ph > d.len() - count * 56 { return Err("bad ELF program headers") }
+        let mut base = 9223372036854775807
+        let mut text = -1
+        for i in 0..count {
+            let at = ph + i * 56
+            if kova_obs_word(d, at, 4) != 1 { continue }
+            let addr = kova_obs_word(d, at + 16, 8)
+            if addr < 0 { return Err("bad ELF load address") }
+            if addr < base { base = addr }
+            if text < 0 && (kova_obs_word(d, at + 4, 4) & 1) != 0 { text = addr }
+        }
+        if text >= base && text - base <= 4294967295 { return Ok(text - base) }
+    } else if (magic & 65535) == 0x5a4d {
+        let pe = kova_obs_word(d, 60, 4)
+        let sections = pe + 24 + kova_obs_word(d, pe + 20, 2)
+        for i in 0..kova_obs_word(d, pe + 6, 2) {
+            let at = sections + 40 * i
+            if (kova_obs_word(d, at + 36, 4) & 0x20000000) != 0 { return Ok(kova_obs_word(d, at + 12, 4)) }
+        }
+    }
+    return Err("kpgo: missing executable text")
+}
+
+pub fn kova_obs_sidecar_function(d: []u8, layout: KovaObsSymLayout, at: i64) -> String {
+    return kova_obs_name(d, layout.strings, layout.functions + 8 * kova_obs_word(d, at, 4))
+}

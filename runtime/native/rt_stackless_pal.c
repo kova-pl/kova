@@ -2044,6 +2044,51 @@ void kova_sl_task_set_m23(sl_task_view_t* view, keel_sl_init_fn_t init_fn, void*
     ctx->init_out = out;
 }
 
+/* The optional recorder must stay out of off-mode links. Read both ABIs
+ * before calling user code: even a pending cleanup can release this frame. */
+#if defined(__APPLE__)
+#include <mach-o/ldsyms.h>
+#include <mach-o/getsect.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
+static uint32_t sl_dispatch_rva(uintptr_t pc) {
+    if (!pc) return 0;
+#if defined(__APPLE__)
+    const uintptr_t base = (uintptr_t)&_mh_execute_header;
+    unsigned long length = 0;
+    if (!getsegmentdata(&_mh_execute_header, "__TEXT", &length) ||
+        pc < base || pc - base >= length) return 0;
+#elif defined(_WIN32)
+    const uintptr_t base = (uintptr_t)GetModuleHandleW(NULL);
+    if (!base) return 0;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (pc < base || pc - base >= nt->OptionalHeader.SizeOfImage) return 0;
+#elif defined(__ELF__)
+    extern char __executable_start[] __attribute__((weak));
+    extern char etext[] __attribute__((weak));
+    const uintptr_t base = (uintptr_t)__executable_start;
+    if (!base || pc < base || pc >= (uintptr_t)etext) return 0;
+#else
+    const uintptr_t base = 0;
+    return 0;
+#endif
+    return pc - base < 0x80000000u ? 0x80000000u | (uint32_t)(pc - base) : 0;
+}
+
+uint32_t kova_sl_poll_location(sl_task_view_t* view, void* handle, bool destroying) {
+    if (!view || !view->platform) return 0;
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    uintptr_t pc = 0;
+    if (ctx->is_m23_frame) {
+        const keel_coro_frame_hdr_t* frame = ctx->active_frame;
+        if (frame) pc = destroying ? (uintptr_t)frame->destroy_fn : (uintptr_t)frame->resume_fn;
+    } else if (handle) {
+        memcpy(&pc, (unsigned char*)handle + (destroying ? sizeof(pc) : 0), sizeof(pc));
+    }
+    return sl_dispatch_rva(pc);
+}
+
 bool kova_sl_task_is_m23(sl_task_view_t* view) {
     return view && view->platform->ctx.is_m23_frame != 0;
 }

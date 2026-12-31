@@ -1,6 +1,9 @@
 //! Offline profile operations. Never publish an unchecked or partially reduced file.
 package kova_stage1
 
+import kova_obs_pgo_map.{kova_obs_pgo_map}
+import llvm_ir_tv.{tv_resolve_effective_target}
+import stage1.pgo.kpgo_catalog.{kpgo_target}
 import driver_cli
 import driver_stdio
 import driver_verify.{replay_remove_tree}
@@ -165,4 +168,30 @@ pub fn host_pgo_cli(argv: DomainVec[String]) -> Option[i64] {
     }
     if report != "" && !stage1_stdout(report + "\n") { return Some(1) }
     return Some(0)
+}
+
+// The driver already has an entry-package CBPIR export path. Reuse the
+// artifact from this compilation, including cache hits, then join final RVAs.
+pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64) -> Result[i64, String] {
+    let Some(path) = driver_option(plan, "--pgo-map") else { return Ok(compile(plan)) }
+    let output = if plan.output_specified { driver_output_path(plan) } else { "a.out" }
+    if path == output || path == output + ".kova_sym" || driver_has_option(plan, "--emit-obj") ||
+        driver_has_option(plan, "--emit-llvm") || driver_option(plan, "--obs") == Some("off") {
+        return Err("kpgo: map requires a distinct path and native OBS executable")
+    }
+    let dir = unsafe { keel_make_temp_dir("kova-map-") }
+    if dir == "" { return Err("kpgo: temporary directory") }
+    defer replay_remove_tree(dir)
+    if !driver_has_option(plan, "--emit-cbpir") {
+        plan.options.push(DriverOption { name: "--emit-cbpir", value: dir + "/catalog.cbpir" })
+    }
+    let status = compile(plan)
+    if status != 0 { return Ok(status) }
+    let cat = pgo_catalog_file(driver_option(plan, "--emit-cbpir") ?? { "" })?
+    defer cat.destroy()
+    let (triple, width) = tv_resolve_effective_target(driver_option(plan, "--target") ?? { "" })?
+    let target = kpgo_target(triple, "1", width, "", "", "", "", "")
+    let wire = kova_obs_pgo_map(read_raw(output)?, read_raw(output + ".kova_sym")?, cat, target)?
+    pgo_publish(path, wire)?
+    return Ok(0)
 }
