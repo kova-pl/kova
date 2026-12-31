@@ -2,11 +2,10 @@ package stage1.verify.z3_scheduler
 
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.smt_emit.{SmtParamInfo}
-import stage1.verify.z3_runner.{Z3RunResult, VcDeadline, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_SOLVER_ERROR, z3_run_with_deadline}
-import std.fmt.{fmt_i64}
+import stage1.verify.z3_runner.{bounded_script, CounterexampleBinding, Z3RunResult, VcDeadline, VERIFY_STATUS_TIMEOUT, VERIFY_STATUS_SOLVER_ERROR, z3_run_with_deadline}
 import std.task.{TaskMgr}
 import std.time.{Deadline}
-import std.text.{byte_at, byte_len, contains, find_byte_offset, byte_slice, parse_i64}
+import std.text.{byte_at, byte_len, contains, find_byte_offset}
 import std.time.{Instant}
 pub enum SolverClass {
     Cheap,
@@ -118,19 +117,10 @@ pub fn budget_for(config: SolverSchedulerConfig, class: SolverClass) -> SolverCl
 
 pub fn dispatch(solver: String, job: SolverJob, mut deadline: VcDeadline, budget: SolverClassBudget) -> Z3RunResult {
     deadline.memory_mib = budget.memory_mib
-    // The emitter writes one decimal rlimit. Keep a stricter caller limit.
-    let mut script = job.smt2
-    let option = "(set-option :rlimit "
-    if let Some(offset) = find_byte_offset(script, option, 0) {
-        let begin = offset + byte_len(option)
-        if let Some(end) = find_byte_offset(script, ")", begin) {
-            let requested = parse_i64(byte_slice(script, begin, end)) ?? 0
-            if requested <= 0 || requested > budget.rlimit {
-                script = byte_slice(script, 0, begin) + fmt_i64(budget.rlimit) + byte_slice(script, end, byte_len(script))
-            }
-        }
-    } else {
-        script = option + fmt_i64(budget.rlimit) + ")\n" + script
+    let script = bounded_script(job.smt2, budget.rlimit) catch reason {
+        return Z3RunResult { status: VERIFY_STATUS_SOLVER_ERROR, raw_verdict: "rejected",
+            raw_output: "", error_msg: reason, elapsed_ms: deadline.elapsed_ms(),
+            counterexample: DomainVec[CounterexampleBinding].new() }
     }
     return z3_run_with_deadline(solver, script, job.needs_model, job.params, deadline, job.definitions, job.shrink)
 }
