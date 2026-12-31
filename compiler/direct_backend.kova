@@ -5,7 +5,7 @@
 package kova_stage1
 
 import stage1.direct_aarch64.arm64_lower.{
-    DebugLineCache, SharedDebugLineTableOwner, build_shared_debug_line_table_from_cbpir,
+    arm64_lower_to_unit, resolve_debug_lines, DebugLineCache, SharedDebugLineTableOwner, build_shared_debug_line_table_from_cbpir,
     debug_lines_enabled, direct_aarch64_lower_raw, direct_aarch64_lower_raw_shared,
     direct_aarch64_lower_raw_with_cache,
 }
@@ -14,7 +14,13 @@ import stage1.direct_common.direct_types.{
     DIRECT_TRIPLE_WINDOWS_X86_64, DirectAbi, DirectArch, DirectError, DirectLowerOptions,
     DirectMode, DirectOs, DirectTarget, str_starts_with_ascii,
 }
-import stage1.direct_x86_64.x64_lower.{direct_x86_64_lower_raw, direct_x86_64_lower_shard}
+import stage1.direct_common.direct_tv.{direct_unit_site, direct_record_operation, direct_validate_operation, direct_text_offset}
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
+import stage1.direct_x86_64.x64_obj.{serialize_x64_object}
+import stage1.verify.proof_api.{DirectOperationReceipt, TvCoverage}
+import stage1.direct_x86_64.x64_lower.{win64_x64_lower_unit, direct_x86_64_lower_raw, direct_x86_64_lower_shard}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 
@@ -178,6 +184,42 @@ pub fn direct_object_from_cbpir(cbpir: DomainBytes, input: String,
     }
     let obj = res catch err {
         return Err(err.message_for(dt.error_prefix()))
+    }
+    return Ok(obj)
+}
+
+// Recording is scoped to the unit, including nested compilations. Recheck
+// offsets against serialized bytes after branch relaxation and relocations.
+pub fn direct_emit_recorded(blob: DomainBytes, opts: DirectLowerOptions,
+                            receipts: DomainVec[DirectOperationReceipt]) -> Result[DomainBytes, DirectError] {
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    let arm = opts.target.arch() == DirectArch.Aarch64
+    let unit = if arm { arm64_lower_to_unit(addr, blob.len(), opts)? } else { ObjUnit.create()? }
+    defer unit.destroy()
+    if arm { resolve_debug_lines(unit) }
+    else if opts.target == DirectTarget.WindowsX86_64 {
+        win64_x64_lower_unit(CbpirCursor.open_bytes(blob)?, unit, opts, true)?
+    } else {
+        // The SysV shard writer does not expose its finalized unit.
+        return direct_x86_64_lower_raw(addr, blob.len(), opts)
+    }
+    let obj = if arm { serialize_arm64_object(opts.target, unit, opts.source_name)? }
+              else { serialize_x64_object(opts.target, unit, opts.source_name)? }
+    if unit.counters.len() == 1 { return Ok(obj) }
+    let base = direct_text_offset(obj, unit.text) ?? { return Ok(obj) }
+    let section = if opts.target.is_macho() { "__text" } else { ".text" }
+    let arch = if arm { "aarch64" } else { "x86_64" }
+    let mut i: i64 = 1
+    while i < unit.counters.len() {
+        if let Some(site) = direct_unit_site(unit, arch, section, base, i) {
+            let row = direct_record_operation(obj, site)
+            if row.validation == TvCoverage.Validated && !direct_validate_operation(obj, site, row) {
+                obj.drop()
+                return Err(DirectError.Encode("stale native operation interval"))
+            }
+            receipts.push(row)
+        }
+        i += 7
     }
     return Ok(obj)
 }

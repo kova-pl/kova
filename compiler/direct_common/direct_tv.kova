@@ -1,0 +1,161 @@
+//! Native operation intervals are half-open file offsets. Decode bytes
+//! independently of both ISA encoders. Only fixed-width register arithmetic
+//! with no relocation inside the arithmetic instruction is supported.
+package stage1.direct_common.direct_tv
+
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.verify.proof_api.{DirectOperationReceipt, TvCoverage, key_field}
+import stage1.pir.cbpir_format.{CBPIR_OP_ADD, CBPIR_OP_SUB, CBPIR_FLAG_NO_OVERFLOW}
+import std.crypto.{blake3_hex, blake3_hex_bytes}
+
+pub struct DirectSite {
+    pub operation_id: String,
+    pub architecture: String,
+    pub symbol: String,
+    pub section: String,
+    pub offset: i64,
+    pub end: i64,
+    pub opcode: u16,
+    pub width: i64,
+    pub signed: bool,
+    pub checked: bool,
+}
+
+pub fn direct_supported_operation(arch: String, op: u16, width: i64) -> bool {
+    return (arch == "aarch64" || arch == "x86_64") &&
+        (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB) && (width == 32 || width == 64)
+}
+
+pub fn direct_needs_check(flags: u16, sign_flag: u16) -> bool {
+    return (flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
+}
+
+fn byte(code: DomainBytes, i: i64) -> i64 {
+    return builtin.to[i64](code.at(i) ?? 0)
+}
+
+fn word(code: DomainBytes, i: i64) -> i64 {
+    return byte(code, i) | (byte(code, i + 1) << 8) | (byte(code, i + 2) << 16) | (byte(code, i + 3) << 24)
+}
+
+pub fn direct_decode(code: DomainBytes, arch: String, start: i64, end: i64, op: u16,
+                     width: i64, signed: bool, checked: bool) -> bool {
+    if start < 0 || end <= start || end > code.len() || !direct_supported_operation(arch, op, width) { return false }
+    let sub = op == CBPIR_OP_SUB
+    let size = end - start
+    if arch == "x86_64" {
+        // SysV uses r10 as source and Win64 uses rcx. Destination is rax.
+        let rex = byte(code, start)
+        let sysv = rex == (if width == 64 { 0x4c } else { 0x44 })
+        let prefix: i64 = if sysv || width == 64 { 1 } else { 0 }
+        if !sysv && width == 64 && rex != 0x48 { return false }
+        let at = start + prefix
+        if size != prefix + (if checked { 10 } else { 2 }) ||
+            byte(code, at) != (if sub { 0x29 } else { 0x01 }) ||
+            byte(code, at + 1) != (if sysv { 0xd0 } else { 0xc8 }) { return false }
+        if !checked { return true }
+        // JNO/JAE must skip exactly the UD2 instruction.
+        return byte(code, at + 2) == 0x0f && byte(code, at + 3) == (if signed { 0x81 } else { 0x83 }) &&
+            word(code, at + 4) == 2 && byte(code, at + 8) == 0x0f && byte(code, at + 9) == 0x0b
+    }
+    if start % 4 != 0 || size != (if checked { 28 } else { 4 }) { return false }
+    let inst = word(code, start)
+    let mode: i64 = if width == 64 { 0x80000000 } else { 0 }
+    let flags: i64 = if checked { 0x20000000 } else { 0 }
+    let base: i64 = if sub { 0x4b000000 } else { 0x0b000000 }
+    if (inst & 0xffe0fc00) != (mode | flags | base) || (inst & 31) == 31 { return false }
+    if !checked { return true }
+    // B.VC, B.CS (unsigned subtraction) or B.CC (unsigned addition),
+    // followed by the inline overflow stub. Shared cold stubs are uncovered.
+    let cc: i64 = if signed { 7 } else if sub { 2 } else { 3 }
+    return word(code, start + 4) == (0x540000c0 | cc) && word(code, start + 8) == 0xd2800060 &&
+        (word(code, start + 12) & 0x9f00001f) == 0x90000001 &&
+        (word(code, start + 16) & 0xffc003ff) == 0x91000021 &&
+        (word(code, start + 20) & 0xfc000000) == 0x94000000 && word(code, start + 24) == 0xd4200060
+}
+
+pub fn direct_record_operation(obj: DomainBytes, site: DirectSite) -> DirectOperationReceipt {
+    let digest = blake3_hex_bytes(domain_byte_string(obj))
+    let kind = f"{site.opcode}/{site.width}/{site.signed}/{site.checked}"
+    let ok = site.operation_id != "" && site.symbol != "" && (site.section == ".text" || site.section == "__text") &&
+        direct_decode(obj, site.architecture, site.offset, site.end, site.opcode, site.width, site.signed, site.checked)
+    let mut bytes = ""
+    if ok {
+        if let Ok(interval) = obj.slice_copy(site.offset, site.end) {
+            bytes = blake3_hex_bytes(domain_byte_string(interval))
+            interval.drop()
+        }
+    }
+    let binding = key_field(site.operation_id) + key_field(site.architecture) + key_field(site.symbol) +
+        key_field(site.section) + f"{site.offset}/{site.end}/" + kind
+    // Hash the full object including relocation and symbol tables. Changing
+    // a relocated call destination must invalidate even identical code bytes.
+    return DirectOperationReceipt { operation_id: site.operation_id,
+        emitted_operation_id: blake3_hex("direct/v1/" + binding + digest), backend: "direct",
+        architecture: site.architecture, symbol: site.symbol, section: site.section, start_offset: site.offset,
+        end_offset: site.end, relocation_digest: blake3_hex("object/" + digest + binding),
+        instruction_digest: bytes, byte_digest: digest, check_kind: kind, checked_sequence: site.checked,
+        validation: if ok && bytes != "" { TvCoverage.Validated } else { TvCoverage.Uncovered } }
+}
+
+pub fn direct_validate_operation(obj: DomainBytes, site: DirectSite, receipt: DirectOperationReceipt) -> bool {
+    if receipt.validation != TvCoverage.Validated || receipt.backend != "direct" { return false }
+    let r = direct_record_operation(obj, site)
+    return r.validation == TvCoverage.Validated && r.operation_id == receipt.operation_id &&
+        r.emitted_operation_id == receipt.emitted_operation_id && r.architecture == receipt.architecture &&
+        r.symbol == receipt.symbol && r.section == receipt.section && r.start_offset == receipt.start_offset &&
+        r.end_offset == receipt.end_offset && r.relocation_digest == receipt.relocation_digest &&
+        r.instruction_digest == receipt.instruction_digest && r.byte_digest == receipt.byte_digest &&
+        r.check_kind == receipt.check_kind && r.checked_sequence == receipt.checked_sequence
+}
+
+// ObjUnit owns the recorder for exactly one CGU. Slot zero is reserved by
+// intern_cstr. Keep candidate offsets until prologues and branches are fixed.
+pub fn direct_note_interval(unit: ObjUnit, start: i64, end: i64, op: u16, bits: i64,
+                            signed: bool, result: u32) {
+    let log = unit.counters
+    log.push(unit.text.len())
+    log.push(start)
+    log.push(end)
+    log.push(builtin.to[i64](op))
+    log.push(bits)
+    log.push(if signed { 1 } else { 0 })
+    log.push(builtin.to[i64](result))
+}
+
+// Require a unique placement of the complete text section. If the object
+// writer has changed the code or split it into COMDATs, do not guess a PC.
+pub fn direct_text_offset(obj: DomainBytes, code: DomainBytes) -> Option[i64] {
+    if code.len() == 0 || code.len() > obj.len() { return None }
+    let mut found: Option[i64] = None
+    for i in 0..(obj.len() - code.len() + 1) {
+        if obj.at(i) != code.at(0) || obj.at(i + code.len() - 1) != code.at(code.len() - 1) { continue }
+        let part = obj.slice(i, i + code.len()) catch { return None }
+        let equal = part.eq(code)
+        part.drop()
+        if !equal { continue }
+        if found.is_some() { return None }
+        found = Some(i)
+    }
+    return found
+}
+
+pub fn direct_unit_site(unit: ObjUnit, arch: String, section: String, base: i64, i: i64) -> Option[DirectSite] {
+    let log = unit.counters
+    if i < 1 || i + 7 > log.len() { return None }
+    let fn_offset = log.index_get(i)
+    let start = fn_offset + log.index_get(i + 1)
+    let end = fn_offset + log.index_get(i + 2)
+    let op = builtin.truncate[u16](log.index_get(i + 3))
+    let width = log.index_get(i + 4)
+    let signed = log.index_get(i + 5) == 1
+    let result = log.index_get(i + 6)
+    for sym in unit.syms {
+        if sym.offset != fn_offset || sym.size == 0 || end > sym.offset + sym.size { continue }
+        return Some(DirectSite { operation_id: blake3_hex(key_field(sym.name) + f"{result}/{op}/{start}"),
+            architecture: arch, symbol: sym.name, section: section, offset: base + start, end: base + end,
+            opcode: op, width: width, signed: signed, checked: false })
+    }
+    return None
+}

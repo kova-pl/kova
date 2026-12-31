@@ -1,6 +1,7 @@
 //! Structured CBPIR lowering for Windows AMD64.
 package stage1.direct_x86_64.win64_body
 
+import stage1.direct_common.direct_tv.{direct_needs_check, direct_note_interval}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, StructPhysicalField, TaggedArg, direct_shard_contains, enum_tag_size,
 }
@@ -451,7 +452,9 @@ fn binary_op(b: Win64Body, op: u16, x: Win64Slot, y: Win64Slot, dst: Win64Slot, 
     load(c, a, x)
     load(c, r, y)
     if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB {
+        let start = c.buf.len()
         c.alu_rr(if op == CBPIR_OP_ADD { ALU_ADD } else { ALU_SUB }, a, r, bits)
+        if !checked { direct_note_interval(b.unit, start, c.buf.len(), op, bits, x.signed, CBPIR_NONE) }
         if checked { win64_trap_if(b, if x.signed { X64Cond.O } else { X64Cond.B }, 3, "arithmetic overflow")? }
     } else if op == CBPIR_OP_MUL {
         if x.signed { c.imul_rr64(a, r) } else { c.mul_r64(r) }
@@ -505,7 +508,7 @@ fn binary(b: Win64Body, ins: CbpirInst, x: Win64Slot, y: Win64Slot, dst: Win64Sl
     // Defensive sign-gated overflow exemption: unsigned ops check NUW, signed ops check NSW,
     // and CBPIR_FLAG_NO_OVERFLOW always exempts.
     let sign_flag = if x.signed { CBPIR_IF_NSW } else { CBPIR_IF_NUW }
-    let checked = (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
+    let checked = direct_needs_check(ins.flags, sign_flag)
     return binary_op(b, ins.opcode, x, y, dst, checked)
 }
 
@@ -865,7 +868,7 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         if op == CBPIR_OP_NEG {
             c.neg(a, dst.size * 8)
             let sign_flag = if dst.signed { CBPIR_IF_NSW } else { CBPIR_IF_NUW }
-            if (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0 {
+            if direct_needs_check(ins.flags, sign_flag) {
                 win64_trap_if(b, if dst.signed { X64Cond.O } else { X64Cond.B }, 3, "arithmetic overflow")?
             }
         } else if op == CBPIR_OP_BIT_NOT { c.not_reg(a, 64) }

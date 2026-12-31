@@ -11,6 +11,7 @@
 
 package stage1.direct_x86_64.x64_lower_ops
 
+import stage1.direct_common.direct_tv.{direct_needs_check, direct_note_interval}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, StructPhysicalField, enum_tag_size,
 }
@@ -619,7 +620,7 @@ fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
     x64_load_i128(code, rhs, lo_b, hi_b)
 
     let sign_flag = if signed { CBPIR_IF_NSW } else { CBPIR_IF_NUW }
-    let checked = (flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
+    let checked = direct_needs_check(flags, sign_flag)
     if op == CBPIR_OP_ADD {
         code.add_rr64(lo_a, lo_b)
         code.adc_rr64(hi_a, hi_b)
@@ -809,7 +810,7 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
 
     let unsigned = (ins.flags & CBPIR_IF_UNSIGNED) != 0 || !llay.is_signed
     let sign_flag = if unsigned { CBPIR_IF_NUW } else { CBPIR_IF_NSW }
-    let checked = (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
+    let checked = direct_needs_check(ins.flags, sign_flag)
     if llay.size == 16 || dlay.size == 16 {
         return emit_i128_binary(code, frame, op, ins.flags, lhs, rhs, !unsigned, ins.type_id, allow_checked_i128_mul)
     }
@@ -829,7 +830,11 @@ pub fn x64_emit_binary_ex(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
     }
 
     if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB {
+        let start = code.buf.len()
         code.alu_rr(if op == CBPIR_OP_ADD { ALU_ADD } else { ALU_SUB }, a, b, bits)
+        if !checked && (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0 {
+            direct_note_interval(unit, start, code.buf.len(), op, bits, !unsigned, ins.result_id)
+        }
         if checked {
             let ok_lbl = code.new_label()
             code.jcc_label(if unsigned { X64Cond.Ae } else { X64Cond.No }, ok_lbl)
@@ -964,7 +969,7 @@ pub fn x64_emit_unary(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
     }
     let unsigned = (ins.flags & CBPIR_IF_UNSIGNED) != 0 || !lay.is_signed
     let sign_flag = if unsigned { CBPIR_IF_NUW } else { CBPIR_IF_NSW }
-    let checked = (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
+    let checked = direct_needs_check(ins.flags, sign_flag)
     if lay.size == 16 {
         let lo = reg_rax()
         let hi = reg_rdx()
