@@ -283,6 +283,100 @@ def compute_receipt_integrity(
     return doc
 
 
+def compute_receipt_integrity_v2(
+    *,
+    verdict: str = "PROVED",
+    status: str = "proved",
+    exit_code: int = 0,
+    functions: int = 1,
+    goals_total: int = 2,
+    goals_proved: int = 2,
+    goals_failed: int = 0,
+    goals_timeout: int = 0,
+    goals_unknown: int = 0,
+    goals_unsupported: int = 0,
+    goals_emitted: int = 0,
+    goals_infra_error: int = 0,
+    skipped_targets: int = 0,
+    trusted_premise_count: int = 0,
+    builtin_assume_count: int = 0,
+    target_functions: list[str] | None = None,
+    salt: str = "postfix-v2-tcb",
+    kernel_version: str = "kova-verify-kernel-v1",
+) -> dict:
+    """Build a cryptographically valid v2 kova.verify.receipt.v1 object (receipt_integrity:v2)."""
+    doc = compute_receipt_integrity(
+        verdict=verdict,
+        status=status,
+        exit_code=exit_code,
+        functions=functions,
+        goals_total=goals_total,
+        goals_proved=goals_proved,
+        goals_failed=goals_failed,
+        goals_timeout=goals_timeout,
+        goals_unknown=goals_unknown,
+        goals_unsupported=goals_unsupported,
+        goals_emitted=goals_emitted,
+        goals_infra_error=goals_infra_error,
+        skipped_targets=skipped_targets,
+        trusted_premise_count=trusted_premise_count,
+        builtin_assume_count=builtin_assume_count,
+        target_functions=target_functions,
+        salt=salt,
+    )
+    inv_d = doc["invalidation"]["invalidation_digest"]
+    te_payload = (
+        f"tcb_evidence:v1\nkernel_version={kernel_version}\n"
+        f"used_axioms_count=0\nunused_axioms_excluded=1\n"
+        f"debug_runtime_guards_do_not_prove=1\n"
+        f"fp_goals_total={goals_total}\nfp_goals_proved={goals_proved}\n"
+        f"fp_goals_failed={goals_failed}\nfp_goals_timeout={goals_timeout}\n"
+        f"fp_goals_unknown={goals_unknown}\nfp_goals_unsupported={goals_unsupported}\n"
+        f"fp_goals_emitted={goals_emitted}\nfp_mode_a_targets={functions}\n"
+        f"fp_mode_b_targets=0\nfp_unverified_targets=0\n"
+        f"[used_axioms]\n[trusted_entry_points]\n[debug_runtime_guards]\n[targets]"
+    )
+    te_dig = hashlib.sha256(te_payload.encode()).hexdigest()
+    rd_v2_payload = (
+        f"receipt_integrity:v2\nverdict={verdict}\nstatus={status}\n"
+        f"exit_code={exit_code}\nfunctions={functions}\ngoals_total={goals_total}\n"
+        f"goals_proved={goals_proved}\ngoals_failed={goals_failed}\n"
+        f"goals_timeout={goals_timeout}\ngoals_unknown={goals_unknown}\n"
+        f"goals_unsupported={goals_unsupported}\ngoals_emitted={goals_emitted}\n"
+        f"goals_infra_error={goals_infra_error}\nskipped_targets={skipped_targets}\n"
+        f"trusted_premise_count={trusted_premise_count}\n"
+        f"builtin_assume_count={builtin_assume_count}\n"
+        f"invalidation_digest={inv_d}\n"
+        f"tcb_evidence_digest={te_dig}"
+    )
+    doc["receipt_digest"] = hashlib.sha256(rd_v2_payload.encode()).hexdigest()
+    doc["tcb"] = {
+        "kernel_version": kernel_version,
+        "used_axioms_count": 0,
+        "unused_axioms_excluded": True,
+        "used_axioms": [],
+        "trusted_entry_points": [],
+    }
+    doc["evidence"] = {
+        "debug_runtime_guards_do_not_prove": True,
+        "debug_runtime_guards": [],
+        "formal_proof": {
+            "goals_total": goals_total,
+            "goals_proved": goals_proved,
+            "goals_failed": goals_failed,
+            "goals_timeout": goals_timeout,
+            "goals_unknown": goals_unknown,
+            "goals_unsupported": goals_unsupported,
+            "goals_emitted": goals_emitted,
+            "mode_a_targets": functions,
+            "mode_b_targets": 0,
+            "unverified_targets": 0,
+        },
+    }
+    doc["targets"] = []
+    return doc
+
+
 def make_recovery(
     *,
     receipt_id: str = "rec-postfix-v2",
@@ -1540,6 +1634,7 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
                         "build_id": BUILD_ID_A_HEX,
                         "depends_on": ["A_cyc"],
                         "runtime_protections": ["guard_b"],
+                        "pco_facts": [{"kind": "no_overflow", "expr": "y >= 0"}],
                         "status": "active",
                     },
                 ],
@@ -1660,6 +1755,350 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             self.assertEqual(blk_outcomes["B_cyc"], "rejected_upstream_inactive")
             self.assertEqual(blk_outcomes["A_cyc"], "rejected_upstream_quarantined")
 
+
+    # ── 13. v2 Receipt Integrity in Wrapped/Batch Recovery & Anti-Downgrade ──
+
+    def test_13_v2_receipt_wrapped_batch_and_fail_closed_anti_downgrade(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            # Single quarantined fact
+            q_ledger = {
+                "schema": "kova.verify.conflict.ledger.v1",
+                "facts": [
+                    {
+                        "fact_id": "fact:orders::reserve_slot",
+                        "function": "orders::reserve_slot",
+                        "verify_verdict": "PROVED",
+                        "proof_mode": "exact",
+                        "build_id": BUILD_ID_A_HEX,
+                        "build_generation": "gen-1",
+                        "spec_version": "spec-v1",
+                        "rule_version": "rule-v1",
+                        "impl_version": "impl-v1",
+                        "model_id": "bv64-slot-model",
+                        "model_version": "model-v1",
+                        "depends_on": [],
+                        "runtime_protections": ["guard_slot"],
+                        "status": "quarantined_direct",
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                        "quarantine_reason": "same-build violation",
+                    }
+                ],
+                "preserved_witnesses": [],
+                "generation_entries": [],
+                "spec_inheritance_blocks": [],
+            }
+            lp = self.write_json(td, "q_ledger.json", q_ledger)
+
+            # 13a: Valid v2 receipt in wrapped mode (`verify_receipt`) -> recovered
+            vr_v2 = compute_receipt_integrity_v2(
+                target_functions=["orders::reserve_slot"],
+                salt="v2-wrapped",
+            )
+            wrapped = make_recovery(
+                receipt_id="rec-v2-wrapped",
+                target_fact_ids=["fact:orders::reserve_slot"],
+                verify_receipt=vr_v2,
+            )
+            rp_wrap = self.write_json(td, "rec_v2_wrapped.json", wrapped)
+            r_wrap = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_wrap), "--json"])
+            self.assertEqual(r_wrap.returncode, 0, f"stdout={r_wrap.stdout}\nstderr={r_wrap.stderr}")
+            w_doc = json.loads(r_wrap.stdout)
+            self.assertEqual(len(w_doc["recoveries"]), 1)
+            self.assertEqual(w_doc["recoveries"][0]["outcome"], "recovered")
+            self.assertTrue(w_doc["recoveries"][0]["accepted"])
+
+            # 13b: Valid v2 receipt in batch mode (`recoveries` array) -> recovered
+            vr_v2_batch = compute_receipt_integrity_v2(
+                target_functions=["orders::reserve_slot"],
+                salt="v2-batch",
+            )
+            vr_v2_batch["build_id"] = BUILD_ID_B_HEX
+            vr_v2_batch["spec_version"] = "spec-v1"
+            vr_v2_batch["rule_version"] = "rule-v1"
+            vr_v2_batch["impl_version"] = "impl-v1"
+            vr_v2_batch["model_id"] = "bv64-slot-model"
+            vr_v2_batch["model_version"] = "model-v1"
+            batch_doc = {
+                "schema": "kova.verify.recovery.v1",
+                "recoveries": [vr_v2_batch],
+            }
+            rp_batch = self.write_json(td, "rec_v2_batch.json", batch_doc)
+            r_batch = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_batch), "--json"])
+            self.assertEqual(r_batch.returncode, 0, f"stdout={r_batch.stdout}\nstderr={r_batch.stderr}")
+            b_doc = json.loads(r_batch.stdout)
+            self.assertEqual(len(b_doc["recoveries"]), 1)
+            self.assertEqual(b_doc["recoveries"][0]["outcome"], "recovered")
+            self.assertTrue(b_doc["recoveries"][0]["accepted"])
+
+            # 13c: Raw v2 receipt tampered in tcb.used_axioms + forged legacy v1 digest -> fail-closed rejected
+            tampered_v2 = copy.deepcopy(vr_v2_batch)
+            tampered_v2["tcb"]["used_axioms"] = [{"name": "evil_axiom", "kind": "assume", "module": "x", "file": "x.kova", "line": 1, "verified": False}]
+            tampered_v2["tcb"]["used_axioms_count"] = 1
+            forged_v1 = compute_receipt_integrity(
+                target_functions=["orders::reserve_slot"],
+                salt="v2-batch",
+            )
+            tampered_v2["receipt_digest"] = forged_v1["receipt_digest"]
+            rp_tamp = self.write_json(td, "rec_v2_tampered_v1_downgrade.json", tampered_v2)
+            r_tamp = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_tamp), "--json"])
+            self.assertEqual(r_tamp.returncode, 12, f"stdout={r_tamp.stdout}\nstderr={r_tamp.stderr}")
+            t_doc = json.loads(r_tamp.stdout)
+            self.assertEqual(len(t_doc["recoveries"]), 1)
+            self.assertEqual(t_doc["recoveries"][0]["outcome"], "rejected_tampered_digest")
+            self.assertFalse(t_doc["recoveries"][0]["accepted"])
+
+            # 13d: Raw v2 receipt with tampered framework_model + forged v1 digest -> fail-closed rejected
+            tampered_fw = copy.deepcopy(vr_v2_batch)
+            tampered_fw["framework_model"] = {"kind": "tampered"}
+            tampered_fw["framework_digest"] = "0" * 64
+            tampered_fw["receipt_digest"] = forged_v1["receipt_digest"]
+            rp_fw = self.write_json(td, "rec_v2_tampered_fw.json", tampered_fw)
+            r_fw = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_fw), "--json"])
+            self.assertEqual(r_fw.returncode, 12, f"stdout={r_fw.stdout}\nstderr={r_fw.stderr}")
+            fw_doc = json.loads(r_fw.stdout)
+            self.assertEqual(len(fw_doc["recoveries"]), 1)
+            self.assertEqual(fw_doc["recoveries"][0]["outcome"], "rejected_tampered_digest")
+            self.assertFalse(fw_doc["recoveries"][0]["accepted"])
+
+            # 13e: Wrapper overriding trusted_premise_count / exit_code / premises_consistent conflicts with verify_receipt
+            for field, bad_val, inner_setup in (
+                ("trusted_premise_count", 9, {}),
+                ("exit_code", 1, {}),
+                ("premises_consistent", False, {"premises_consistent": True}),
+            ):
+                vr_inner = copy.deepcopy(vr_v2)
+                vr_inner.update(inner_setup)
+                # Key order 1: outer field before verify_receipt
+                conflict_a = {
+                    "schema": "kova.verify.recovery.v1",
+                    "receipt_id": f"rec-conflict-{field}-a",
+                    "build_id": BUILD_ID_B_HEX,
+                    field: bad_val,
+                    "verify_receipt": vr_inner,
+                }
+                rp_ca = self.write_json(td, f"conflict_{field}_a.json", conflict_a)
+                r_ca = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_ca), "--json"])
+                self.assertEqual(r_ca.returncode, 2, f"{field} order A should fail parse: {r_ca.stdout} {r_ca.stderr}")
+                self.assertIn(f"conflicting `{field}`", r_ca.stderr)
+
+                # Key order 2: verify_receipt before outer field
+                conflict_b = {
+                    "schema": "kova.verify.recovery.v1",
+                    "receipt_id": f"rec-conflict-{field}-b",
+                    "build_id": BUILD_ID_B_HEX,
+                    "verify_receipt": vr_inner,
+                    field: bad_val,
+                }
+                rp_cb = self.write_json(td, f"conflict_{field}_b.json", conflict_b)
+                r_cb = self.run_kova(["verify", "reconcile", "--ledger", str(lp), "--recover", str(rp_cb), "--json"])
+                self.assertEqual(r_cb.returncode, 2, f"{field} order B should fail parse: {r_cb.stdout} {r_cb.stderr}")
+                self.assertIn(f"conflicting `{field}`", r_cb.stderr)
+
+    # ── 14. Recovery Premise/Mode Sync & Bounded/Mode-B Honesty Invariant ────
+
+    def test_14_recovery_premise_mode_sync_and_bounded_honesty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            # 14a: PREMISED (trusted_premise_count=1, proof_mode="mode_b") recovered by unconditional PROVED
+            prem_ledger = {
+                "schema": "kova.verify.conflict.ledger.v1",
+                "facts": [
+                    {
+                        "fact_id": "fact:orders::premised_fn",
+                        "function": "orders::premised_fn",
+                        "verify_verdict": "PREMISED",
+                        "trusted_premise_count": 1,
+                        "builtin_assume_count": 0,
+                        "proof_mode": "mode_b",
+                        "build_id": BUILD_ID_A_HEX,
+                        "spec_version": "spec-v1",
+                        "depends_on": [],
+                        "runtime_protections": ["guard_p"],
+                        "pco_facts": [{"kind": "no_overflow", "expr": "x >= 0"}],
+                        "status": "quarantined_direct",
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                        "quarantine_reason": "violation under premise",
+                    }
+                ],
+                "preserved_witnesses": [],
+                "generation_entries": [],
+                "spec_inheritance_blocks": [],
+            }
+            lp_prem = self.write_json(td, "prem_ledger.json", prem_ledger)
+            vr_proved = compute_receipt_integrity_v2(
+                verdict="PROVED",
+                status="proved",
+                exit_code=0,
+                trusted_premise_count=0,
+                builtin_assume_count=0,
+                target_functions=["orders::premised_fn"],
+                salt="prem-to-proved",
+            )
+            rec_proved = make_recovery(
+                receipt_id="rec-prem-to-proved",
+                build_id=BUILD_ID_B_HEX,
+                spec_version="spec-v1",
+                rule_version="",
+                impl_version="",
+                model_id="",
+                model_version="",
+                target_fact_ids=["fact:orders::premised_fn"],
+                verify_receipt=vr_proved,
+            )
+            rp_proved = self.write_json(td, "rec_proved.json", rec_proved)
+            out_ledger = td / "out_prem_recovered.json"
+            eff_facts = td / "eff_prem_recovered.json"
+            r_rec = self.run_kova([
+                "verify", "reconcile",
+                "--ledger", str(lp_prem),
+                "--recover", str(rp_proved),
+                "--out-ledger", str(out_ledger),
+                "--emit-effective-facts", str(eff_facts),
+                "--json",
+            ])
+            self.assertEqual(r_rec.returncode, 0, f"stdout={r_rec.stdout}\nstderr={r_rec.stderr}")
+            rec_doc = json.loads(r_rec.stdout)
+            f_rec = self.fact_map(rec_doc)["fact:orders::premised_fn"]
+            self.assertEqual(f_rec["status"], "active")
+            self.assertEqual(f_rec["trusted_premise_count"], 0)
+            self.assertEqual(f_rec["builtin_assume_count"], 0)
+            self.assertEqual(f_rec["proof_mode"], "exact")
+            self.assertTrue(f_rec["strong_guarantee_allowed"])
+
+            self.assertTrue(rec_doc["proved"])
+            eff_doc = json.loads(eff_facts.read_text(encoding="utf-8"))
+            self.assertEqual([fn["function"] for fn in eff_doc["functions"]], ["orders::premised_fn"])
+
+            # Round-trip reload of out_ledger MUST be 100% idempotent
+            eff_rt = td / "eff_roundtrip.json"
+            r_rt = self.run_kova([
+                "verify", "reconcile",
+                "--ledger", str(out_ledger),
+                "--emit-effective-facts", str(eff_rt),
+                "--json",
+            ])
+            self.assertEqual(r_rt.returncode, 0, f"stdout={r_rt.stdout}\nstderr={r_rt.stderr}")
+            rt_doc = json.loads(r_rt.stdout)
+            f_rt = self.fact_map(rt_doc)["fact:orders::premised_fn"]
+            self.assertEqual(f_rt["status"], "active")
+            self.assertEqual(f_rt["trusted_premise_count"], 0)
+            self.assertEqual(f_rt["proof_mode"], "exact")
+            self.assertTrue(f_rt["strong_guarantee_allowed"])
+            self.assertTrue(rt_doc["proved"])
+            eff_rt_doc = json.loads(eff_rt.read_text(encoding="utf-8"))
+            self.assertEqual([fn["function"] for fn in eff_rt_doc["functions"]], ["orders::premised_fn"])
+
+            # 14b: PROVED with proof_mode="bounded" -> strong_guarantee_allowed == False & excluded from effective_facts
+            bounded_ledger = {
+                "schema": "kova.verify.conflict.ledger.v1",
+                "facts": [
+                    {
+                        "fact_id": "fact:orders::bounded_fn",
+                        "function": "orders::bounded_fn",
+                        "verify_verdict": "PROVED",
+                        "trusted_premise_count": 0,
+                        "builtin_assume_count": 0,
+                        "proof_mode": "bounded",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": [],
+                        "runtime_protections": ["guard_b"],
+                        "pco_facts": [{"kind": "no_overflow", "expr": "y >= 0"}],
+                        "status": "active",
+                    }
+                ],
+                "preserved_witnesses": [],
+                "generation_entries": [],
+                "spec_inheritance_blocks": [],
+            }
+            lp_bnd = self.write_json(td, "bounded_ledger.json", bounded_ledger)
+            eff_bnd = td / "eff_bounded.json"
+            r_bnd = self.run_kova([
+                "verify", "reconcile",
+                "--ledger", str(lp_bnd),
+                "--emit-effective-facts", str(eff_bnd),
+                "--json",
+            ])
+            self.assertEqual(r_bnd.returncode, 0, f"stdout={r_bnd.stdout}\nstderr={r_bnd.stderr}")
+            bnd_doc = json.loads(r_bnd.stdout)
+            f_bnd = self.fact_map(bnd_doc)["fact:orders::bounded_fn"]
+            self.assertFalse(f_bnd["strong_guarantee_allowed"])
+            self.assertFalse(bnd_doc["proved"])
+            eff_bnd_doc = json.loads(eff_bnd.read_text(encoding="utf-8"))
+            self.assertEqual(eff_bnd_doc["functions"], [])
+
+    # ── 15. Diamond Partial Recovery Clears Stale Quarantine Root ────────────
+
+    def test_15_diamond_partial_recovery_drops_recovered_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            diamond_ledger = {
+                "schema": "kova.verify.conflict.ledger.v1",
+                "facts": [
+                    {
+                        "fact_id": "R1",
+                        "function": "fn_r1",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": [],
+                        "runtime_protections": ["guard_r1"],
+                        "status": "quarantined_direct",
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                        "quarantine_reason": "r1 direct conflict",
+                    },
+                    {
+                        "fact_id": "R2",
+                        "function": "fn_r2",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": [],
+                        "runtime_protections": ["guard_r2"],
+                        "status": "quarantined_direct",
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                        "quarantine_reason": "r2 direct conflict",
+                    },
+                    {
+                        "fact_id": "C",
+                        "function": "fn_c",
+                        "verify_verdict": "PROVED",
+                        "build_id": BUILD_ID_A_HEX,
+                        "depends_on": ["R1", "R2"],
+                        "runtime_protections": ["guard_c"],
+                        "status": "quarantined_transitive",
+                        "quarantine_roots": ["R1", "R2"],
+                        "quarantine_build_id": BUILD_ID_A_HEX,
+                        "quarantine_reason": "transitive consumer of quarantined fact `R1`",
+                    },
+                ],
+                "preserved_witnesses": [],
+                "generation_entries": [],
+                "spec_inheritance_blocks": [],
+            }
+            lp_d = self.write_json(td, "diamond_ledger.json", diamond_ledger)
+            rec_r1 = make_recovery(
+                receipt_id="rec-r1-only",
+                build_id=BUILD_ID_B_HEX,
+                spec_version="",
+                rule_version="",
+                impl_version="",
+                model_id="",
+                model_version="",
+                target_fact_ids=["R1"],
+                verify_receipt=compute_receipt_integrity_v2(
+                    target_functions=["fn_r1"],
+                    salt="diamond-r1",
+                ),
+            )
+            rp_r1 = self.write_json(td, "rec_r1.json", rec_r1)
+            r_d = self.run_kova(["verify", "reconcile", "--ledger", str(lp_d), "--recover", str(rp_r1), "--json"])
+            self.assertEqual(r_d.returncode, 12, f"stdout={r_d.stdout}\nstderr={r_d.stderr}")
+            d_doc = json.loads(r_d.stdout)
+            fmap = self.fact_map(d_doc)
+            self.assertEqual(fmap["R1"]["status"], "active")
+            self.assertEqual(fmap["R2"]["status"], "quarantined_direct")
+            self.assertEqual(fmap["C"]["status"], "quarantined_transitive")
+            self.assertEqual(fmap["C"]["quarantine_roots"], ["R2"])
+            self.assertEqual(fmap["C"]["quarantine_reason"], "transitive consumer of quarantined fact `R2`")
 
 if __name__ == "__main__":
     unittest.main()
