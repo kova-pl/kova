@@ -184,6 +184,20 @@ impl VerificationBounds {
             self.max_steps >= required.max_steps
     }
 
+    // Least upper bound (join) used to propagate parent obligations into dependencies.
+    pub fn join(self, other: VerificationBounds) -> VerificationBounds {
+        if self.unbounded || other.unbounded {
+            return VerificationBounds.unrestricted()
+        }
+        return VerificationBounds {
+            max_pages: if self.max_pages >= other.max_pages { self.max_pages } else { other.max_pages },
+            max_generations: if self.max_generations >= other.max_generations { self.max_generations } else { other.max_generations },
+            max_threads: if self.max_threads >= other.max_threads { self.max_threads } else { other.max_threads },
+            max_steps: if self.max_steps >= other.max_steps { self.max_steps } else { other.max_steps },
+            unbounded: false,
+        }
+    }
+
     pub fn eq(self, other: VerificationBounds) -> bool {
         return self.unbounded == other.unbounded &&
             self.max_pages == other.max_pages &&
@@ -301,11 +315,15 @@ pub struct AbstractContractDescriptor {
     pub preconditions: Vec[String],
     pub postconditions: Vec[String],
     pub abstract_invariants: Vec[String],
+    pub transition_guarantees: Vec[String],
     pub framing_effects: Vec[String],
     pub abstract_types: Vec[AbstractTypeIdentity],
     pub ghost_defs: Vec[GhostDefinition],
+    pub concurrency_assumptions: Vec[String],
     pub memory_model_assumptions: Vec[String],
+    pub layout_assumptions: Vec[String],
     pub arithmetic_semantics: String,
+    pub verification_semantics: String,
     pub imported_dependencies: Vec[LogicalDependency],
 }
 
@@ -340,14 +358,69 @@ pub fn compute_contract_digest(desc: AbstractContractDescriptor) -> String {
     out.append(encode_sorted_list("abstract_invariants", desc.abstract_invariants))
     out.append(encode_sorted_list("abstract_types", type_items))
     out.append(encode_tagged("arithmetic_semantics", desc.arithmetic_semantics))
+    out.append(encode_sorted_list("concurrency_assumptions", desc.concurrency_assumptions))
     out.append(encode_sorted_list("framing_effects", desc.framing_effects))
     out.append(encode_sorted_list("ghost_defs", ghost_items))
     out.append(encode_sorted_list("imported_dependencies", dep_items))
+    out.append(encode_sorted_list("layout_assumptions", desc.layout_assumptions))
     out.append(encode_sorted_list("memory_model_assumptions", desc.memory_model_assumptions))
     out.append(encode_tagged("module_id", desc.module_id))
     out.append(encode_tagged("package_id", desc.package_id))
     out.append(encode_sorted_list("postconditions", desc.postconditions))
     out.append(encode_sorted_list("preconditions", desc.preconditions))
+    out.append(encode_sorted_list("transition_guarantees", desc.transition_guarantees))
+    out.append(encode_tagged("verification_semantics", desc.verification_semantics))
+    return sha256_hex(out.finish())
+}
+
+fn encode_dep_list(tag: String, deps: Vec[LogicalDependency]) -> String {
+    let deps_s = deps.as_slice()
+    let mut dep_items = Vec[String].with_capacity(deps_s.len())
+    let mut i: i64 = 0
+    while i < deps_s.len() {
+        dep_items.push(deps_s[i].canonical_encoding())
+        i += 1
+    }
+    return encode_sorted_list(tag, dep_items)
+}
+
+// Canonical binding digest for ProofCertificate.evidence_digest.
+pub fn compute_client_evidence_digest(
+    theorem_digest: String,
+    assumptions: Vec[LogicalDependency],
+    verification_context: ContextDigest,
+    bounds: VerificationBounds,
+    solver_status: SolverStatus,
+) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(PROOF_ENCAP_DOMAIN + "/client-evidence")
+    out.append(encode_dep_list("assumptions", assumptions))
+    out.append(encode_tagged("bounds", bounds.canonical_encoding()))
+    out.append(encode_tagged("solver_status", solver_status_name(solver_status)))
+    out.append(encode_tagged("theorem_digest", theorem_digest))
+    out.append(encode_tagged("verification_context", verification_context.canonical_encoding()))
+    return sha256_hex(out.finish())
+}
+
+// Canonical binding digest for ProviderCertificate.refinement_evidence_digest.
+pub fn compute_provider_evidence_digest(
+    contract_digest: String,
+    implementation_digest: String,
+    dependencies: Vec[LogicalDependency],
+    verification_context: ContextDigest,
+    bounds: VerificationBounds,
+    solver_status: SolverStatus,
+) -> String {
+    let mut out = Buf.new()
+    defer out.drop()
+    out.append(PROOF_ENCAP_DOMAIN + "/provider-evidence")
+    out.append(encode_tagged("bounds", bounds.canonical_encoding()))
+    out.append(encode_tagged("contract_digest", contract_digest))
+    out.append(encode_dep_list("dependencies", dependencies))
+    out.append(encode_tagged("implementation_digest", implementation_digest))
+    out.append(encode_tagged("solver_status", solver_status_name(solver_status)))
+    out.append(encode_tagged("verification_context", verification_context.canonical_encoding()))
     return sha256_hex(out.finish())
 }
 
@@ -447,6 +520,7 @@ pub fn decision_to_string(decision: CertDecision) -> String {
 pub struct ResolvedPackageGraph {
     pub context: ContextDigest,
     pub required_bounds: VerificationBounds,
+    pub resolved_impls: HashMap[String, String],
     pub providers: HashMap[String, ProviderCertificate],
 }
 
@@ -455,18 +529,55 @@ impl ResolvedPackageGraph {
         return ResolvedPackageGraph {
             context: context,
             required_bounds: required_bounds,
+            resolved_impls: HashMap[String, String].new(),
             providers: HashMap[String, ProviderCertificate].new(),
         }
     }
 
-    pub fn insert_provider(mut self, move cert: ProviderCertificate) -> void {
-        let key = cert.key()
-        let _ = self.providers.insert(key, move cert)
+    // Sets the authoritative resolved implementation identity for a package/module.
+    pub fn resolve_package_impl(mut self, package_id: String, module_id: String, implementation_digest: String) -> void {
+        let key = provider_key(package_id, module_id)
+        let _ = self.resolved_impls.insert(key, implementation_digest)
     }
 
-    pub fn replace_provider(mut self, move cert: ProviderCertificate) -> void {
+    pub fn resolved_impl(self, package_id: String, module_id: String) -> Option[[]String] {
+        return self.resolved_impls.get(provider_key(package_id, module_id))
+    }
+
+    // Rejects conflicting duplicate provider registrations for the same package/module.
+    pub fn insert_provider(mut self, move cert: ProviderCertificate) -> Result[void, String] {
+        if cert.package_id == "" || cert.module_id == "" || cert.implementation_digest == "" {
+            return Err("provider missing package_id, module_id, or implementation_digest")
+        }
         let key = cert.key()
+        if self.providers.contains(key) {
+            return Err("duplicate provider identity: " + cert.package_id + "::" + cert.module_id)
+        }
+        if let Some(existing_impl) = self.resolved_impls.get(key) {
+            if existing_impl[0] != cert.implementation_digest {
+                return Err("provider implementation_digest does not match resolved graph identity")
+            }
+        } else {
+            let _ = self.resolved_impls.insert(key, cert.implementation_digest)
+        }
         let _ = self.providers.insert(key, move cert)
+        return Ok(void)
+    }
+
+    // Explicit resolution transition validated against authoritative resolved_impls.
+    pub fn replace_provider(mut self, move cert: ProviderCertificate) -> Result[void, String] {
+        if cert.package_id == "" || cert.module_id == "" || cert.implementation_digest == "" {
+            return Err("provider missing package_id, module_id, or implementation_digest")
+        }
+        let key = cert.key()
+        let expected = self.resolved_impls.get(key) ?? {
+            return Err("no authoritative resolved implementation for " + cert.package_id + "::" + cert.module_id)
+        }
+        if expected[0] != cert.implementation_digest {
+            return Err("replacement provider implementation_digest mismatches resolved graph")
+        }
+        let _ = self.providers.insert(key, move cert)
+        return Ok(void)
     }
 
     pub fn get_provider(self, package_id: String, module_id: String) -> Option[[]ProviderCertificate] {
@@ -490,13 +601,14 @@ fn combine_failure(current: CertDecision, candidate: CertDecision) -> CertDecisi
 fn check_provider_deps(
     deps: Vec[LogicalDependency],
     graph: ResolvedPackageGraph,
+    parent_required: VerificationBounds,
     mut colors: HashMap[String, i64],
 ) -> CertDecision {
     let deps_s = deps.as_slice()
     let mut best = CertDecision.Accepted
     let mut i: i64 = 0
     while i < deps_s.len() {
-        let sub = discharge_dependency(deps_s[i], graph, colors)
+        let sub = discharge_dependency(deps_s[i], graph, parent_required, colors)
         best = combine_failure(best, sub)
         match best {
             CertDecision.Invalidated(InvalidationReason.DependencyCycle) => { return best },
@@ -510,6 +622,7 @@ fn check_provider_deps(
 fn discharge_dependency(
     dep: LogicalDependency,
     graph: ResolvedPackageGraph,
+    parent_required: VerificationBounds,
     mut colors: HashMap[String, i64],
 ) -> CertDecision {
     let key = dep.key()
@@ -531,8 +644,20 @@ fn discharge_dependency(
         return CertDecision.Invalidated(InvalidationReason.ContractChanged)
     }
 
-    // Provider refinement evidence must be present.
+    // Provider refinement evidence must be cryptographically bound to contract,
+    // implementation, dependencies, context, bounds, and solver status.
     if provider_view[0].implementation_digest == "" || provider_view[0].refinement_evidence_digest == "" {
+        return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    }
+    let expected_prov_ev = compute_provider_evidence_digest(
+        provider_view[0].contract_digest,
+        provider_view[0].implementation_digest,
+        provider_view[0].dependencies,
+        provider_view[0].verification_context,
+        provider_view[0].bounds,
+        provider_view[0].solver_status,
+    )
+    if provider_view[0].refinement_evidence_digest != expected_prov_ev {
         return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
     }
 
@@ -541,52 +666,82 @@ fn discharge_dependency(
         return CertDecision.Invalidated(InvalidationReason.ContextMismatch)
     }
 
-    // SolverUnknown / Failed / Refuted are NEVER upgraded to pass.
+    // Propagate parent required bounds so bounded evidence can NEVER certify
+    // a wider or unrestricted theorem.
+    let effective_required = dep.required_bounds.join(parent_required)
+
+    // Accumulate local suspensions WITHOUT short-circuiting descendant checks,
+    // so transitive invalidations (contract changes / cycles) ALWAYS dominate.
+    let mut local = CertDecision.Accepted
     match provider_view[0].solver_status {
-        SolverStatus.Unknown => { return CertDecision.Suspended(SuspendReason.SolverUnknown) },
-        SolverStatus.Failed => { return CertDecision.Suspended(SuspendReason.UndischargedProvider) },
-        SolverStatus.Refuted => { return CertDecision.Suspended(SuspendReason.UndischargedProvider) },
+        SolverStatus.Unknown => {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.SolverUnknown))
+        },
+        SolverStatus.Failed => {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.UndischargedProvider))
+        },
+        SolverStatus.Refuted => {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.UndischargedProvider))
+        },
         SolverStatus.Proved => {},
     }
 
-    // Undischarged replacement provider temporarily suspends the client proof.
     if !provider_view[0].discharged {
-        return CertDecision.Suspended(SuspendReason.UndischargedProvider)
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.UndischargedProvider))
     }
 
-    // Bounded evidence must cover the required domain bounds.
-    if !provider_view[0].bounds.covers(dep.required_bounds) {
-        return CertDecision.Suspended(SuspendReason.BoundsInsufficient)
+    // Authoritative resolved implementation identity must match the certificate.
+    let impl_matches = if let Some(ri) = graph.resolved_impls.get(key) {
+        ri[0] == provider_view[0].implementation_digest
+    } else {
+        false
+    }
+    if !impl_matches {
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.UndischargedProvider))
     }
 
-    // Already fully validated on a prior DAG path with no cycle.
+    if !provider_view[0].bounds.covers(effective_required) {
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.BoundsInsufficient))
+    }
+
+    // Already fully validated on a prior DAG path with no cycle or invalidation.
     if existing_color == COLOR_BLACK {
-        return CertDecision.Accepted
+        return local
     }
 
     let _ = colors.insert(key, COLOR_GRAY)
-    let dep_decision = check_provider_deps(provider_view[0].dependencies, graph, colors)
-    if is_accepted(dep_decision) {
+    let dep_decision = check_provider_deps(provider_view[0].dependencies, graph, effective_required, colors)
+    let combined = combine_failure(local, dep_decision)
+    if is_accepted(combined) {
         let _ = colors.insert(key, COLOR_BLACK)
         return CertDecision.Accepted
     }
     let _ = colors.insert(key, COLOR_WHITE)
-    return dep_decision
+    return combined
 }
 
 // Soundness rule (RFC 0064 §B2):
 // Accept(P, G) <=> ValidEvidence(P) && CompatibleContext(P, G) && CoveredBounds(P, G)
 //                  && forall a in Assumptions(P): MatchLogicalIdentity(a, G) && Discharged(a, G)
 pub fn accept_proof_certificate(cert: ProofCertificate, graph: ResolvedPackageGraph) -> CertDecision {
-    // ValidEvidence(P)
+    // ValidEvidence(P): cryptographically bind theorem, assumptions, context, bounds, solver status.
     if cert.theorem_digest == "" || cert.evidence_digest == "" {
         return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
     }
+    let expected_ev = compute_client_evidence_digest(
+        cert.theorem_digest,
+        cert.assumptions,
+        cert.verification_context,
+        cert.bounds,
+        cert.solver_status,
+    )
+    if cert.evidence_digest != expected_ev {
+        return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid)
+    }
     match cert.solver_status {
-        SolverStatus.Unknown => { return CertDecision.Suspended(SuspendReason.SolverUnknown) },
         SolverStatus.Failed => { return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid) },
         SolverStatus.Refuted => { return CertDecision.Invalidated(InvalidationReason.EvidenceInvalid) },
-        SolverStatus.Proved => {},
+        _ => {},
     }
 
     // CompatibleContext(P, G)
@@ -594,14 +749,22 @@ pub fn accept_proof_certificate(cert: ProofCertificate, graph: ResolvedPackageGr
         return CertDecision.Invalidated(InvalidationReason.ContextMismatch)
     }
 
-    // CoveredBounds(P, G)
+    // Accumulate local suspension so descendant invalidations still dominate.
+    let mut local = CertDecision.Accepted
+    match cert.solver_status {
+        SolverStatus.Unknown => {
+            local = combine_failure(local, CertDecision.Suspended(SuspendReason.SolverUnknown))
+        },
+        _ => {},
+    }
     if !cert.bounds.covers(graph.required_bounds) {
-        return CertDecision.Suspended(SuspendReason.BoundsInsufficient)
+        local = combine_failure(local, CertDecision.Suspended(SuspendReason.BoundsInsufficient))
     }
 
-    // Check every assumption recursively with cycle detection.
+    let parent_required = graph.required_bounds.join(cert.bounds)
     let mut colors = HashMap[String, i64].new()
-    return check_provider_deps(cert.assumptions, graph, colors)
+    let dep_decision = check_provider_deps(cert.assumptions, graph, parent_required, colors)
+    return combine_failure(local, dep_decision)
 }
 
 // ---------------------------------------------------------------------------
@@ -669,6 +832,14 @@ fn expect_array(cursor: JsonCursor, ctx: String) -> Result[void, String] {
         Ok(_) => { return Ok(void) },
         Err(e) => { return Err(ctx + ": " + json_err_msg(e)) },
     }
+}
+
+fn record_key(mut seen: HashMap[String, i64], key: String, ctx: String) -> Result[void, String] {
+    if seen.contains(key) {
+        return Err(ctx + ": duplicate field " + key)
+    }
+    let _ = seen.insert(key, 1)
+    return Ok(void)
 }
 
 fn next_elem(cursor: JsonCursor, ctx: String) -> Result[bool, String] {
@@ -754,8 +925,10 @@ fn read_bounds(cursor: JsonCursor) -> Result[VerificationBounds, String] {
     let mut has_threads = false
     let mut has_steps = false
     let mut has_unbounded = false
+    let mut seen = HashMap[String, i64].new()
     while true {
         let Some(field) = (next_field(cursor, "bounds field")?) else { break }
+        record_key(seen, field, "bounds")?
         if field == "max_pages" {
             max_pages = read_i64_field(cursor, "max_pages")?
             has_pages = true
@@ -799,8 +972,10 @@ fn read_context(cursor: JsonCursor) -> Result[ContextDigest, String] {
     let mut has_target = false
     let mut has_semantics = false
     let mut has_solver = false
+    let mut seen = HashMap[String, i64].new()
     while true {
         let Some(field) = (next_field(cursor, "context field")?) else { break }
+        record_key(seen, field, "context")?
         if field == "toolchain_version" {
             toolchain_version = read_str_field(cursor, "toolchain_version")?
             has_toolchain = true
@@ -842,8 +1017,10 @@ fn read_dep(cursor: JsonCursor) -> Result[LogicalDependency, String] {
     let mut has_mod = false
     let mut has_contract = false
     let mut has_bounds = false
+    let mut seen = HashMap[String, i64].new()
     while true {
         let Some(field) = (next_field(cursor, "dep field")?) else { break }
+        record_key(seen, field, "dep")?
         if field == "package_id" {
             package_id = read_str_field(cursor, "package_id")?
             has_pkg = true
@@ -928,8 +1105,10 @@ pub fn proof_cert_from_json(json: String) -> Result[ProofCertificate, String] {
     let mut has_context = false
     let mut assumptions = Vec[LogicalDependency].new()
     let mut has_assumptions = false
+    let mut seen = HashMap[String, i64].new()
     while true {
         let Some(field) = (next_field(cursor, "proof_cert field")?) else { break }
+        record_key(seen, field, "proof_cert")?
         if field == "schema_version" {
             schema_version = read_i64_field(cursor, "schema_version")?
             has_schema = true
@@ -1023,8 +1202,10 @@ pub fn provider_cert_from_json(json: String) -> Result[ProviderCertificate, Stri
     let mut has_context = false
     let mut dependencies = Vec[LogicalDependency].new()
     let mut has_deps = false
+    let mut seen = HashMap[String, i64].new()
     while true {
         let Some(field) = (next_field(cursor, "provider_cert field")?) else { break }
+        record_key(seen, field, "provider_cert")?
         if field == "schema_version" {
             schema_version = read_i64_field(cursor, "schema_version")?
             has_schema = true
@@ -1125,6 +1306,7 @@ pub fn contract_descriptor_to_json(desc: AbstractContractDescriptor) -> String {
     b.end_array()
 
     b.field_str("arithmetic_semantics", desc.arithmetic_semantics)
+    write_sorted_str_array(b, "concurrency_assumptions", desc.concurrency_assumptions)
     write_sorted_str_array(b, "framing_effects", desc.framing_effects)
 
     // Canonical order for ghost_defs by contract_encoding.
@@ -1164,11 +1346,14 @@ pub fn contract_descriptor_to_json(desc: AbstractContractDescriptor) -> String {
     b.end_array()
 
     write_deps_field(b, "imported_dependencies", desc.imported_dependencies)
+    write_sorted_str_array(b, "layout_assumptions", desc.layout_assumptions)
     write_sorted_str_array(b, "memory_model_assumptions", desc.memory_model_assumptions)
     b.field_str("module_id", desc.module_id)
     b.field_str("package_id", desc.package_id)
     write_sorted_str_array(b, "postconditions", desc.postconditions)
     write_sorted_str_array(b, "preconditions", desc.preconditions)
+    write_sorted_str_array(b, "transition_guarantees", desc.transition_guarantees)
+    b.field_str("verification_semantics", desc.verification_semantics)
     b.end_object()
     return b.finish()
 }
@@ -1183,8 +1368,10 @@ fn read_abstract_type(cursor: JsonCursor) -> Result[AbstractTypeIdentity, String
     let mut has_nc = false
     let mut has_lt = false
     let mut has_flags = false
+    let mut seen = HashMap[String, i64].new()
     while true {
         let Some(field) = (next_field(cursor, "abstract_type field")?) else { break }
+        record_key(seen, field, "abstract_type")?
         if field == "name" {
             name = read_str_field(cursor, "name")?
             has_name = true
@@ -1222,8 +1409,10 @@ fn read_ghost_def(cursor: JsonCursor) -> Result[GhostDefinition, String] {
     let mut has_sig = false
     let mut has_trans = false
     let mut has_body = false
+    let mut seen = HashMap[String, i64].new()
     while true {
         let Some(field) = (next_field(cursor, "ghost_def field")?) else { break }
+        record_key(seen, field, "ghost_def")?
         if field == "name" {
             name = read_str_field(cursor, "name")?
             has_name = true
@@ -1262,24 +1451,34 @@ pub fn contract_descriptor_from_json(json: String) -> Result[AbstractContractDes
     let mut has_mod = false
     let mut arithmetic_semantics = ""
     let mut has_arith = false
+    let mut verification_semantics = ""
+    let mut has_ver_sem = false
     let mut preconditions = Vec[String].new()
     let mut has_pre = false
     let mut postconditions = Vec[String].new()
     let mut has_post = false
     let mut abstract_invariants = Vec[String].new()
     let mut has_inv = false
+    let mut transition_guarantees = Vec[String].new()
+    let mut has_trans = false
     let mut framing_effects = Vec[String].new()
     let mut has_effects = false
+    let mut concurrency_assumptions = Vec[String].new()
+    let mut has_conc = false
     let mut memory_model_assumptions = Vec[String].new()
     let mut has_mem = false
+    let mut layout_assumptions = Vec[String].new()
+    let mut has_layout = false
     let mut abstract_types = Vec[AbstractTypeIdentity].new()
     let mut has_types = false
     let mut ghost_defs = Vec[GhostDefinition].new()
     let mut has_ghosts = false
     let mut imported_dependencies = Vec[LogicalDependency].new()
     let mut has_deps = false
+    let mut seen = HashMap[String, i64].new()
     while true {
         let Some(field) = (next_field(cursor, "contract field")?) else { break }
+        record_key(seen, field, "contract")?
         if field == "schema_version" {
             schema_version = read_i64_field(cursor, "schema_version")?
             has_schema = true
@@ -1292,6 +1491,9 @@ pub fn contract_descriptor_from_json(json: String) -> Result[AbstractContractDes
         } else if field == "arithmetic_semantics" {
             arithmetic_semantics = read_str_field(cursor, "arithmetic_semantics")?
             has_arith = true
+        } else if field == "verification_semantics" {
+            verification_semantics = read_str_field(cursor, "verification_semantics")?
+            has_ver_sem = true
         } else if field == "preconditions" {
             preconditions = read_str_array(cursor)?
             has_pre = true
@@ -1301,12 +1503,21 @@ pub fn contract_descriptor_from_json(json: String) -> Result[AbstractContractDes
         } else if field == "abstract_invariants" {
             abstract_invariants = read_str_array(cursor)?
             has_inv = true
+        } else if field == "transition_guarantees" {
+            transition_guarantees = read_str_array(cursor)?
+            has_trans = true
         } else if field == "framing_effects" {
             framing_effects = read_str_array(cursor)?
             has_effects = true
+        } else if field == "concurrency_assumptions" {
+            concurrency_assumptions = read_str_array(cursor)?
+            has_conc = true
         } else if field == "memory_model_assumptions" {
             memory_model_assumptions = read_str_array(cursor)?
             has_mem = true
+        } else if field == "layout_assumptions" {
+            layout_assumptions = read_str_array(cursor)?
+            has_layout = true
         } else if field == "abstract_types" {
             expect_array(cursor, "abstract_types")?
             while next_elem(cursor, "abstract_types elem")? {
@@ -1332,8 +1543,9 @@ pub fn contract_descriptor_from_json(json: String) -> Result[AbstractContractDes
     if !has_schema || schema_version != PROOF_ENCAP_SCHEMA_VERSION {
         return Err("unsupported schema_version")
     }
-    if !has_pkg || !has_mod || !has_arith || !has_pre || !has_post || !has_inv ||
-        !has_effects || !has_mem || !has_types || !has_ghosts || !has_deps {
+    if !has_pkg || !has_mod || !has_arith || !has_ver_sem || !has_pre || !has_post ||
+        !has_inv || !has_trans || !has_effects || !has_conc || !has_mem || !has_layout ||
+        !has_types || !has_ghosts || !has_deps {
         return Err("contract missing required field")
     }
     return Ok(AbstractContractDescriptor {
@@ -1342,11 +1554,15 @@ pub fn contract_descriptor_from_json(json: String) -> Result[AbstractContractDes
         preconditions: move preconditions,
         postconditions: move postconditions,
         abstract_invariants: move abstract_invariants,
+        transition_guarantees: move transition_guarantees,
         framing_effects: move framing_effects,
         abstract_types: move abstract_types,
         ghost_defs: move ghost_defs,
+        concurrency_assumptions: move concurrency_assumptions,
         memory_model_assumptions: move memory_model_assumptions,
+        layout_assumptions: move layout_assumptions,
         arithmetic_semantics: arithmetic_semantics,
+        verification_semantics: verification_semantics,
         imported_dependencies: move imported_dependencies,
     })
 }
