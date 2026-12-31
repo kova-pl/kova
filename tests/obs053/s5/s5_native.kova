@@ -1,0 +1,78 @@
+package kova_stage1
+
+import obsd_main
+import obs_session_pool
+import obs_audit
+import obs_audit_queue
+import runtime_abi
+import rt.sys.mod.{HostOsKind}
+import std.mem.{ArenaMgr, ByteSize}
+
+fn check_tokens() {
+    let mut limits = obsd_pool_defaults()
+    assert_msg(obsd_pool_fits(limits), "daemon allocation ceiling")
+    limits.bulk_workers = 64
+    assert_msg(!obsd_pool_fits(limits), "reject oversized pools")
+    let sessions = obsd_sessions(1); defer sessions.destroy()
+    let Some(old) = sessions.claim(10) else { assert_msg(false, "first claim"); return }
+    assert_msg(sessions.claim(11).is_none(), "bounded session ownership")
+    sessions.release(old)
+    let Some(next) = sessions.claim(11) else { assert_msg(false, "recycled claim"); return }
+    sessions.release(old)
+    assert_msg(sessions.lookup(old).is_none(), "stale token must not resolve")
+    let Some(slot) = sessions.lookup(next) else { assert_msg(false, "stale release"); return }
+    assert_eq(slot.stream, 11)
+    sessions.release(next)
+}
+
+fn check_sync_failure(path: String, directory: bool) {
+    let result = obsd_with_audit(path, |parent: i32, fd: i32, current: AuditCurrent| -> i64 {
+        let sync: fn(HostOsKind, bool, i32) -> bool = |os: HostOsKind, arm64: bool, value: i32| -> bool {
+            if (value == parent) == directory { return false }
+            return obs_audit_sync(os, arm64, value)
+        }
+        return obs_audit_commit(parent, fd, "{}\n", current, sync)
+    })
+    assert_eq(result, -1)
+    assert_eq(unsafe { keel_read_file(path) }, "{}\n")
+}
+
+fn check_audit() {
+    let root = unsafe { keel_make_temp_dir("s5-native") }
+    assert_msg(root != "", "private directory")
+    let path = root + "/audit"
+    defer { let _ = unsafe { keel_remove_file(path) }; let _ = unsafe { keel_remove_dir(root) } }
+    assert_msg(obsd_audit(path, "{}\n"), "initial boundary")
+    check_sync_failure(path, false)
+    check_sync_failure(path, true)
+
+    // Drive the single writer explicitly to make capacity and timeout deterministic.
+    let queue = obs_audit_queue(path); defer queue.destroy()
+    let token = SessionToken { slot: 0, generation: 1 }
+    for i in 0..960 {
+        let id = builtin.lossy_to[u64](i + 1)
+        assert_eq(queue.enqueue(token, id, 2, OBS_AUDIT_PENDING, "{}\n"), id)
+    }
+    assert_eq(queue.enqueue(token, 961, 2, OBS_AUDIT_PENDING, "{}\n"), 0)
+    for i in 0..64 {
+        let id = builtin.lossy_to[u64](i + 961)
+        assert_eq(queue.enqueue(token, id, 2, OBS_AUDIT_TERMINAL, "{}\n"), id)
+    }
+    assert_eq(queue.enqueue(token, 1025, 2, OBS_AUDIT_TERMINAL, "{}\n"), 0)
+    assert_msg(queue.acknowledge(1, obsd_now() + 1000000).is_none(), "unwritten sequence")
+    assert_msg(obs_audit_drain(queue), "write one batch")
+    for i in 0..32 {
+        let id = builtin.lossy_to[u64](i + 1)
+        let Some(ack) = queue.acknowledge(id, obsd_now() + 1000000) else { assert_msg(false, "missing ack"); return }
+        assert_msg(ack.durable, "durable ack")
+        assert_eq(ack.audit_seq, id)
+        assert_eq(ack.committed_offset, 3 + id * 3)
+    }
+    assert_msg(queue.acknowledge(33, obsd_now() + 1000000).is_none(), "batch boundary")
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(ByteSize.b(16777216)); defer arena.destroy()
+    with (mem: arena) { check_tokens(); check_audit() }
+    return 0
+}

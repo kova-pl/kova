@@ -17,6 +17,25 @@ pub fn obsd_pool_defaults() -> ObsdPoolLimits {
         session_bytes: 1048576, total_bytes: 536870912 }
 }
 
+const OBSD_MAIN_BYTES: u64 = 16777216
+const OBSD_WORK_BYTES: u64 = 8388608
+const OBSD_DISCOVERY_BYTES: u64 = 1048576
+
+// Reserve full arenas even for idle slots. Framing scratch is active on at
+// most eight slots and queued requests use only 64 KiB of each reservation.
+// The fixed allowance covers the audit ring, writer, manifests and lane data.
+// Leave the index service its entire allowance even without an open index.
+fn obsd_pool_fits(limits: ObsdPoolLimits) -> bool {
+    if limits.sessions != 64 || limits.audit_entries != 1024 || limits.handshakes > limits.sessions ||
+        limits.session_bytes != 1048576 || limits.capture_workers < 2 { return false }
+    let workers = builtin.to[u64](limits.interactive_workers) + builtin.to[u64](limits.capture_workers) +
+        builtin.to[u64](limits.bulk_workers)
+    let reserved = OBSD_MAIN_BYTES + 16777216 + 268435456 +
+        builtin.to[u64](limits.sessions) * limits.session_bytes +
+        workers * OBSD_WORK_BYTES + builtin.to[u64](limits.discovery_workers) * OBSD_DISCOVERY_BYTES
+    return reserved <= limits.total_bytes && reserved <= 536870912
+}
+
 // Blocking TLS, UDS and file operations need independent native carriers.
 // No worker retains a pointer into the scratch arena of another worker.
 extern "C" fn keel_os_thread_start(thread: *mut usize, entry: extern "C" fn(i64), context: i64) -> bool

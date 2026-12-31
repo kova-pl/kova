@@ -38,10 +38,10 @@ fn obsd_same_generation(a: TargetGeneration, b: TargetGeneration) -> bool {
 // pointers to request strings, identity tokens or credentials enter the cache.
 struct ObsdManifest {
     key: TargetGeneration, name: [256]u8, length: i64, data: [256]u8,
-    request: u64, deadline: u64, expires: u64, serial: u32, pending: bool, valid: bool,
+    request: u64, deadline: u64, expires: u64, serial: u32, pending: bool, valid: bool, timed_out: bool,
 }
 struct ObsdCache { monitor: ObsdMonitor, entries: i64, directory: ObsdDirectory, }
-struct ObsdDiscovery { cache: ObsdCache, lane: i64, context: i64, }
+struct ObsdDiscovery { enumerator: ObsdMonitor, cache: ObsdCache, lane: i64, context: i64, }
 fn obsd_discovery(directory: ObsdDirectory, workers: i64) -> ObsdDiscovery {
     let bytes = 128 * builtin.size_of[ObsdManifest]()
     assert_msg(bytes <= 1048576, "manifest cache exceeds 1 MiB")
@@ -51,7 +51,7 @@ fn obsd_discovery(directory: ObsdDirectory, workers: i64) -> ObsdDiscovery {
     for i in 0..bytes { unsafe { ptr_store[u8](entries, i, 0) } }
     let cache = ObsdCache { monitor: obsd_monitor(), entries: entries, directory: directory }
     unsafe { ptr_store[ObsdCache](context, 0, cache) }
-    return ObsdDiscovery { cache: cache, context: context, lane: obsd_lane(workers, 128, context, 1048576, obsd_lookup_worker) }
+    return ObsdDiscovery { enumerator: obsd_monitor(), cache: cache, context: context, lane: obsd_lane(workers, 128, context, OBSD_DISCOVERY_BYTES, obsd_lookup_worker) }
 }
 fn obsd_lookup_worker(context: i64, token: SessionToken, cancel: bool) {
     let cache = unsafe { ptr_load[ObsdCache](context, 0) }
@@ -70,14 +70,18 @@ fn obsd_lookup_worker(context: i64, token: SessionToken, cancel: bool) {
 }
 fn obsd_fetch_manifest(directory: ObsdDirectory, mut item: ObsdManifest) -> bool {
     let now = obsd_now()
-    if now >= item.deadline { return false }
+    if now >= item.deadline { item.timed_out = true; return false }
     let until = if now + 50000000 < item.deadline { now + 50000000 } else { item.deadline }
     let mut bytes = Bytes.try_with_capacity(item.length) catch { return false }
     for i in 0..item.length { bytes.push_byte(item.name[i]) catch { return false } }
     let name = bytes.to_str() catch { return false }
     let header = ObsStubFrameHeader { opcode: 1, request_id: item.request, flags: 0, status: OBS_OK }
     let empty = Bytes.new()
-    let Some(move reply) = obsd_exchange_pinned(directory, name, header, empty.as_slice(), until, item.key) else { return false }
+    let Some(move reply) = obsd_exchange_pinned(directory, name, header, empty.as_slice(), until, item.key) else {
+        // Native UDS deadlines round down to whole milliseconds.
+        item.timed_out = obsd_now() + 1000000 >= until
+        return false
+    }
     if reply.opcode != 1 || reply.request_id != item.request || reply.flags != 0 || reply.status != OBS_OK { return false }
     let Some(identity) = obs_manifest_identity(reply.payload.as_slice()) else { return false }
     if !obs_server_manifest_valid(reply.payload.as_slice()[0..256], reply.payload.as_slice()[0..32]) { return false }
@@ -90,7 +94,7 @@ fn obsd_fetch_manifest(directory: ObsdDirectory, mut item: ObsdManifest) -> bool
 impl ObsdDiscovery {
     fn destroy(self) {
         obsd_lane_join(self.lane, -1)
-        self.cache.monitor.destroy(); __free_state(self.context); __free_state(self.cache.entries)
+        self.enumerator.destroy(); self.cache.monitor.destroy(); __free_state(self.context); __free_state(self.cache.entries)
     }
     // One active fetch per socket. A refresh atomically replaces all identity
     // fields, so old generation tickets cannot observe a replacement.
@@ -120,6 +124,7 @@ impl ObsdDiscovery {
         item.deadline = deadline
         item.pending = true
         item.valid = false
+        item.timed_out = false
         let token = SessionToken { slot: builtin.lossy_to[u32](selected), generation: item.serial }
         unsafe { ptr_store[ObsdManifest](cache.entries, selected, item) }
         if !obsd_submit(self.lane, token) {
@@ -129,6 +134,17 @@ impl ObsdDiscovery {
             return None
         }
         return Some(token)
+    }
+    fn missing_reason(self, name: String, deadline: u64) -> String {
+        let Some(key) = obsd_socket_key(self.cache.directory, name) else { return "unavailable" }
+        self.cache.monitor.lock(); defer self.cache.monitor.unlock()
+        for i in 0..128 {
+            let item = unsafe { ptr_load[ObsdManifest](self.cache.entries, i) }
+            if item.length == 0 || !obsd_same_socket(item.key, key) { continue }
+            if item.timed_out || (item.pending && obsd_now() >= deadline) { return "timeout" }
+            return "unavailable"
+        }
+        return if obsd_now() >= deadline { "timeout" } else { "restarted" }
     }
     fn finish(self, ticket: SessionToken, deadline: u64) -> Option[ObsdManifest] {
         let cache = self.cache

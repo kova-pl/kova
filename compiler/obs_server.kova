@@ -303,6 +303,14 @@ fn obs_server_build_json(mut build: Bytes) -> String {
 // is needed, and scheduler coverage is explicitly absent. Budget includes the
 // complete JSON envelope, with equal byte/tokens counts (byte_bounded).
 pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerDiscovery, peer: String, mut frame: ObsFrame, max_tokens: i64, deadline: u64) -> Option[ObsFrame] {
+    let reason: fn(String) -> String = |_name: String| -> String {
+        if deadline != 0 && builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return "timeout" }
+        return "unavailable"
+    }
+    return obs_server_catalog_rows(mut config, mut discovery, peer, mut frame, max_tokens, deadline, reason)
+}
+fn obs_server_catalog_rows(mut config: ObsServerConfig, mut discovery: ObsServerDiscovery, peer: String,
+    mut frame: ObsFrame, max_tokens: i64, deadline: u64, missing_reason: fn(String) -> String) -> Option[ObsFrame] {
     let request = ObsRequestId { opcode: frame.opcode, request_id: frame.request_id }
     let audit = config.audit
     let finish: fn(i64, String) -> Option[ObsFrame] = move |status: i64, json: String| -> Option[ObsFrame] {
@@ -322,6 +330,7 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
     // An empty successful catalog can fit even when the denial envelope cannot.
     let minimum = obs_server_catalog_json(OBS_OK, discovery.names.len(), "", "", mut rows)
     if byte_len(minimum) > budget { return finish(OBS_DENIED, "") }
+    let mut exhausted = false
     let mut missing_target = false; let mut row_bytes = 0
     let mut missing_rows = ""; let mut participating = 0
     for i in 0..discovery.names.len() {
@@ -339,9 +348,11 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
             }
         }
         if !available {
+            let reason = missing_reason(name)
+            if reason == "timeout" { exhausted = true }
             missing_target = true
             if missing_rows != "" { missing_rows = missing_rows + "," }
-            missing_rows = missing_rows + "{\"instance\":" + obs_agent_quote(name) + ",\"reason\":\"unavailable\"}"
+            missing_rows = missing_rows + "{\"instance\":" + obs_agent_quote(name) + ",\"reason\":" + obs_agent_quote(reason) + "}"
         } else { participating += 1 }
         let row = "{\"instance_id\":" + obs_agent_quote(name) + ",\"build_id\":" + build_id +
             ",\"status\":" + obs_agent_quote(if available { "ok" } else { "unavailable" }) +
@@ -360,7 +371,7 @@ pub fn obs_server_catalog(mut config: ObsServerConfig, mut discovery: ObsServerD
         let mut details = ""
         if missing_target && rows.len() == discovery.names.len() {
             details = "\"schema\":\"kova.obs.catalog.v3\",\"expected\":" + f"{discovery.names.len()},\"participating\":{participating}," +
-                "\"missing\":[" + missing_rows + "],"
+                "\"missing\":[" + missing_rows + "],\"deadline_exhausted\":" + (if exhausted { "true," } else { "false," })
         }
         let json = obs_server_catalog_json(status, discovery.names.len(), missing, details, mut rows)
         if byte_len(json) <= budget { return finish(status, json) }

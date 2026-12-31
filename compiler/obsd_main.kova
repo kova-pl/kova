@@ -140,13 +140,16 @@ fn obsd_socket_identity(directory: ObsdDirectory, name: String) -> Option[Bytes]
     return obs_uds_identify(unsafe { keel_rt_host_dir_fd(directory.handle) }, name)
 }
 fn obsd_discover(directory: ObsdDirectory, limit: i64) -> Result[ObsServerDiscovery, ObsMtlsErr] {
+    return obsd_enumerate(directory, limit, 0)
+}
+fn obsd_enumerate(directory: ObsdDirectory, limit: i64, deadline: u64) -> Result[ObsServerDiscovery, ObsMtlsErr] {
     unsafe { keel_rt_host_dir_rewind(directory.handle) }
     let mut cursor = Bytes.try_with_capacity(8) catch { return Err(ObsMtlsErr.Memory) }
     defer cursor.drop()
     let kind = unsafe { builtin.ptr_cast[*mut i64](cursor.as_mut_ptr()) }
     // Discovery runs synchronously while the directory and cursor are live.
     let next: fn() -> Result[Option[String], ObsMtlsErr] = || -> Result[Option[String], ObsMtlsErr] {
-        if !obsd_directory_current(directory) { return Err(ObsMtlsErr.Io) }
+        if (deadline != 0 && obsd_now() >= deadline) || !obsd_directory_current(directory) { return Err(ObsMtlsErr.Io) }
         let name = unsafe { keel_rt_host_dir_next(directory.handle, kind) }
         let status = unsafe { *kind }
         if status < 0 { return Err(ObsMtlsErr.Io) }
@@ -264,9 +267,9 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, m
         if request.opcode != 2 || request.status != OBS_OK || request.payload.len() != 8 { return finish(OBS_BAD_REQUEST) }
         let bound = obsd_now() + 200000000
         let until = if bound < deadline { bound } else { deadline }
-        targets.monitor.lock()
-        let found = obsd_discover(directory, options.max_instances)
-        targets.monitor.unlock()
+        manifests.enumerator.lock()
+        let found = obsd_enumerate(directory, options.max_instances, until)
+        manifests.enumerator.unlock()
         let mut discovery = move found catch { return finish(OBS_UNAVAILABLE) }; defer discovery.names.drop()
         for name in discovery.names.as_slice() {
             if let Some(key) = obsd_socket_key(directory, name) {
@@ -281,7 +284,8 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, m
             return obsd_public_manifest(item, frame.request_id)
         }
         let mut config = ObsServerConfig { targets: Vec[ObsServerTarget].new(), authorize: obsd_authorize, exchange: catalog, audit: audit }
-        return obs_server_catalog(mut config, mut discovery, peer, mut request, options.max_tokens, 0)
+        let reason: fn(String) -> String = |name: String| -> String { return manifests.missing_reason(name, until) }
+        return obs_server_catalog_rows(mut config, mut discovery, peer, mut request, options.max_tokens, 0, reason)
     }
     if request.flags != OBS_SERVER_INSTANCE_ROUTE || request.payload.len() < 2 { return finish(OBS_BAD_REQUEST) }
     let size = builtin.lossy_to[i64](obs_read_le(request.payload.as_slice(), 0, 1)); if size < 1 || request.payload.len() < 1 + size { return finish(OBS_BAD_REQUEST) }
@@ -410,6 +414,7 @@ fn obsd_request(context: i64, token: SessionToken, cancel: bool) {
 extern "C" fn kova_tcp_step_accept(fd: i64) -> i64
 fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: ObsdOptions, watcher: i64) -> i64 {
     let limits = obsd_pool_defaults()
+    if !obsd_pool_fits(limits) { return 1 }
     let context = __alloc_state(builtin.size_of[ObsdService]())
     if context == 0 { return 1 }
     defer __free_state(context)
@@ -420,10 +425,10 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     let writer = obs_audit_writer(options.audit_log); defer writer.destroy()
     if writer.thread == 0 { return 1 }
     let routes = ObsdRoutes {
-        interactive: obsd_lane(builtin.to[i64](limits.interactive_workers), 32, context, 8388608, obsd_request),
-        capture: obsd_lane(builtin.to[i64](limits.capture_workers) - 1, 11, context, 8388608, obsd_request),
-        control: obsd_lane(1, 1, context, 8388608, obsd_request),
-        bulk: obsd_lane(builtin.to[i64](limits.bulk_workers), 6, context, 8388608, obsd_request),
+        interactive: obsd_lane(builtin.to[i64](limits.interactive_workers), 32, context, OBSD_WORK_BYTES, obsd_request),
+        capture: obsd_lane(builtin.to[i64](limits.capture_workers) - 1, 11, context, OBSD_WORK_BYTES, obsd_request),
+        control: obsd_lane(1, 1, context, OBSD_WORK_BYTES, obsd_request),
+        bulk: obsd_lane(builtin.to[i64](limits.bulk_workers), 6, context, OBSD_WORK_BYTES, obsd_request),
         requests: __alloc_state(sessions.count * builtin.size_of[ObsdRequest]()), payloads: __alloc_state(sessions.count * 65536),
     }
     defer routes.destroy()
@@ -481,7 +486,7 @@ pub fn obsd_run(arguments: []String) -> i64 {
     return obsd_serve(listener, directory, options, watcher)
 }
 fn main() -> i64 {
-    let arena = ArenaMgr.create(ByteSize.b(67108864)); defer arena.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(OBSD_MAIN_BYTES)); defer arena.destroy()
     let mut status = 1
     with (mem: arena) { let mut arguments = Vec[String].new(); defer arguments.drop(); for i in 0..unsafe { keel_argc() } { arguments.push(unsafe { keel_argv(i) }) }; status = obsd_run(arguments.as_slice()) }
     return status
