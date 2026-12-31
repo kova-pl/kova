@@ -34,13 +34,16 @@ int main(int argc, char **argv) {
 # Supply the unmanaged thread context for the cross-linked compact runtime.
 # The cleanup stack, isolate boundary and register restoration are real.
 HOTPATCH_CROSS_BOOT = """
-#include "kova/runtime/rt_internal.h"
+#include "rt_stackless_internal.h"
 #include <stdlib.h>
 #include <time.h>
 
 void __wrap_keel_rt_domain_boot(void) {}
 void __wrap_keel_rt_domain_shutdown(void) {}
 keel_context_frame_t *keel_current_frame(void) { static keel_context_frame_t frame; return &frame; }
+keel_task_ctx_t *keel_sl_current_ctx(void) { return NULL; }
+keel_task_cold_t *keel_task_ctx_cold(keel_task_ctx_t *ctx) { (void)ctx; abort(); }
+keel_scope_stacks_t *keel_task_ctx_scopes(keel_task_ctx_t *ctx) { (void)ctx; abort(); }
 keel_exec_rec_t *keel_carrier_bound(void) { return NULL; }
 keel_cleanup_node_t **keel_carrier_cleanup_slot(keel_exec_rec_t *rec) { (void)rec; abort(); }
 keel_scope_stacks_t *keel_carrier_scopes(keel_exec_rec_t *rec) { (void)rec; abort(); }
