@@ -368,3 +368,66 @@ SEED_WEAK void keel_fs_stream_dir_destroy(int64_t snapshot);
 void keel_fs_stream_dir_destroy(int64_t snapshot) {
     (void)snapshot;
 }
+
+SEED_WEAK int64_t keel_fs_stream_read(int64_t file, int64_t offset,
+    int64_t len, int64_t bytes);
+int64_t keel_fs_stream_read(int64_t file, int64_t offset,
+    int64_t len, int64_t bytes) {
+    (void)file;
+    (void)offset;
+    (void)len;
+    (void)bytes;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_write(int64_t file, int64_t offset,
+    int64_t bytes);
+int64_t keel_fs_stream_write(int64_t file, int64_t offset, int64_t bytes) {
+    (void)file;
+    (void)offset;
+    (void)bytes;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_sync(int64_t file, bool data_only);
+int64_t keel_fs_stream_sync(int64_t file, bool data_only) {
+    (void)file;
+    (void)data_only;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_close(int64_t file);
+int64_t keel_fs_stream_close(int64_t file) {
+    (void)file;
+    return -1;
+}
+
+SEED_WEAK int64_t keel_fs_stream_write_cleanup(int64_t file, int64_t bytes);
+int64_t keel_fs_stream_write_cleanup(int64_t file, int64_t bytes) {
+    (void)file;
+    (void)bytes;
+    return -1;
+}
+
+SEED_WEAK keel_coro_frame_hdr_t* keel_sl_signal_wait_current_init(
+    keel_task_ctx_t* ctx, int64_t watcher, int64_t deadline_ns, int64_t* out);
+keel_coro_frame_hdr_t* keel_sl_signal_wait_current_init(
+    keel_task_ctx_t* ctx, int64_t watcher, int64_t deadline_ns, int64_t* out) {
+    (void)ctx;
+    (void)watcher;
+    (void)deadline_ns;
+    if (out) { *out = -1; }
+    return NULL;
+}
+
+SEED_WEAK bool kova_vscope_close(uintptr_t scope);
+bool kova_vscope_close(uintptr_t scope) {
+    (void)scope;
+    return false;
+}
+
+SEED_WEAK bool kova_vthread_can_wait_bounded(int64_t handle);
+bool kova_vthread_can_wait_bounded(int64_t handle) {
+    (void)handle;
+    return false;
+}
