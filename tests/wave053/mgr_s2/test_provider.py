@@ -1,5 +1,6 @@
 """Exercise the live verifier, including --fn, across revisions of the same file."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -173,6 +174,30 @@ exec "{}" "$@"
         clean = UNSAFE.replace('@trusted_premise(x == 0, reason: "unreviewed")', '').replace(
             "        x\n", "        0\n")
         self.assertTrue(self.verify(clean)["manager_certificates"])
+
+    def approve(self, row):
+        store = self.path.parent / "reviews"
+        store.mkdir()
+        record = store / "reviews.v1"
+        record.write_text(f'kova.manager.reviews.v1\n{row["review_key"]} audit-17\n')
+        self.env.update(KOVA_MANAGER_REVIEW_STORE=str(store),
+                        KOVA_MANAGER_REVIEW_SHA256=hashlib.sha256(record.read_bytes()).hexdigest())
+        return record
+
+    def test_reviewed_premise_is_local_and_pinned(self):
+        denied = self.verify(UNSAFE, "release", status=10)
+        row, = denied["manager_tcb"]
+        record = self.approve(row)
+        result = self.verify(UNSAFE, "release")
+        self.assertEqual(result["verdict"], "PREMISED")
+        self.assertFalse(result["manager_certificates"][0]["pco_eligible"])
+        self.assertTrue(result["manager_tcb"][0]["review_record"].endswith("/audit-17"))
+        self.verify(UNSAFE, "caller", status=10)
+        self.verify(UNSAFE.replace("unreviewed", "different"), "release", status=10)
+        record.write_text(record.read_text().replace("17", "18"))
+        self.verify(UNSAFE, "release", status=10)
+        record.unlink()
+        self.verify(UNSAFE, "release", status=10)
 
     def test_refinement_requires_explicit_evidence(self):
         for operation in ("yield()", "unsafe { yield() }", "defer cleanup()"):

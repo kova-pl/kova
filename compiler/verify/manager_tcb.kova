@@ -3,6 +3,10 @@
 package stage1.verify.manager_tcb
 
 import stage1.verify.proof_encap.{encode_field}
+import stage1.storage.artifact.{ArtifactRoot}
+import stage1.storage.map.{DomainSet}
+import std.os.{env_get}
+import std.text.{starts_with, find_byte_offset, byte_slice}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder}
 
@@ -26,17 +30,44 @@ pub fn review_key(r: PremiseReceipt) -> String {
     return sha256_hex(TCB_SCHEMA + encode_field(r.provider) + encode_field(r.operation) +
         encode_field(r.premise_digest) + encode_field(r.implementation_digest) +
         encode_field(r.primitive) + encode_field(r.reason) + encode_field(r.target) +
-        encode_field(r.policy_digest) + encode_field(r.source_site))
+        encode_field(r.policy_digest) + encode_field(r.source_site) + encode_field(r.dependent_vcs))
 }
 
 pub fn receipt_digest(r: PremiseReceipt) -> String {
     return sha256_hex(review_key(r) + encode_field(r.review_record) + encode_field(r.dependent_vcs))
 }
 
-// Only a human-maintained policy can register a review. There are currently
-// no approved keys. No source annotation, JSON or CLI option can add one.
+// The trusted operator configures both an absolute store and an independent
+// pin. The compiler never accepts a pin from a source, receipt or cache.
 pub fn approved_review(key: String) -> String {
-    return ""
+    let path = env_get("KOVA_MANAGER_REVIEW_STORE") ?? ""
+    let pin = env_get("KOVA_MANAGER_REVIEW_SHA256") ?? ""
+    if !starts_with(path, "/") || pin.len() != 64 || key.len() != 64 { return "" }
+    let store = ArtifactRoot.open(path) catch { return "" }
+    defer store.destroy()
+    let raw = store.read_to_string("reviews.v1", 1048576) catch { return "" }
+    let header = "kova.manager.reviews.v1\n"
+    if sha256_hex(raw) != pin || !starts_with(raw, header) { return "" }
+    let mut pos = header.len()
+    let mut found = ""
+    let seen = DomainSet[String].create()
+    while pos < raw.len() {
+        let end = find_byte_offset(raw, "\n", pos) ?? { return "" }
+        if end <= pos + 65 || end > pos + 193 || byte_slice(raw, pos + 64, pos + 65) != " " { return "" }
+        let digest = byte_slice(raw, pos, pos + 64)
+        let id = byte_slice(raw, pos + 65, end)
+        for c in digest.as_bytes() {
+            if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return "" }
+        }
+        for c in id.as_bytes() {
+            if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 122) && !(c >= 65 && c <= 90) &&
+               c != 45 && c != 95 && c != 46 { return "" }
+        }
+        if !seen.insert(digest) { return "" }
+        if digest == key { found = pin + "/" + id }
+        pos = end + 1
+    }
+    return found
 }
 
 pub fn reviewed(r: PremiseReceipt) -> bool {
@@ -54,6 +85,7 @@ pub fn write_receipt(mut jb: JsonBuilder, r: PremiseReceipt) {
     jb.field_str("primitive", r.primitive)
     jb.field_str("reason", r.reason)
     jb.field_str("target", r.target)
+    jb.field_str("review_key", review_key(r))
     jb.field_str("review_record", r.review_record)
     jb.field_str("policy_digest", r.policy_digest)
     jb.field_str("source_site", r.source_site)

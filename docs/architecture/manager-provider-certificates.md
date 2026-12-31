@@ -42,9 +42,22 @@ on `pages`, `generations`, `threads` and `steps` specify required coverage.
 The driver also accepts nonnegative minimums via `KOVA_VERIFY_MANAGER_PAGES`,
 `KOVA_VERIFY_MANAGER_GENERATIONS`, `KOVA_VERIFY_MANAGER_THREADS` and
 `KOVA_VERIFY_MANAGER_STEPS`. These demands cannot expand solver coverage.
-The human review allowlist is empty. `manager_tcb` records premise provenance
+`manager_tcb` records premise provenance
 and dependent verification conditions even when the verifier rejects a premise.
 Source annotations and cache bytes cannot supply review approval.
+
+## Trusted review store
+
+The operator supplies an absolute directory in `KOVA_MANAGER_REVIEW_STORE`
+and independently pins the lowercase SHA-256 of `reviews.v1` in
+`KOVA_MANAGER_REVIEW_SHA256`. The file starts with the line
+`kova.manager.reviews.v1`. Each subsequent line contains one lowercase
+64-digit `review_key`, a space and a human review identifier (1–128 ASCII
+letters, digits, dots, hyphens or underscores). Every line ends in LF.
+Duplicate keys and malformed records invalidate the file. The key in
+`manager_tcb` binds the dependent VCs as well as the premise, site, policy,
+implementation and target. Only the operator's pin confers trust. A reviewed
+provider remains PREMISED and cannot lend its private premise to a caller.
 
 ## Identity and cache invalidation
 
