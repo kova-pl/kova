@@ -38,8 +38,11 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH, CBPIR_OP_TRY, CBPIR_OP_TYPED_ALLOC,
     CBPIR_OP_UNREACHABLE, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WHILE, CBPIR_OP_WIDEN,
     CBPIR_OP_WITH_CTX, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM, CBPIR_OP_WRAP,
-    CBPIR_TY_ARRAY, CBPIR_TY_DYN, CBPIR_TY_I64, CBPIR_TY_ISIZE, CBPIR_TY_OPT, CBPIR_TY_REF,
-    CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_USIZE, CBPIR_TY_VOID,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_BYTES, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN,
+    CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32,
+    CBPIR_TY_I64, CBPIR_TY_I128, CBPIR_TY_ISIZE, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT,
+    CBPIR_TY_REF, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING, CBPIR_TY_STRUCT,
+    CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U128, CBPIR_TY_USIZE, CBPIR_TY_VOID,
     CBPIR_UPD_ADD, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_REM, CBPIR_UPD_SUB,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE,
     cbpir_decode_to_pool, cbpir_validate_blob,
@@ -63,6 +66,7 @@ const OB_MAX_OFFSET: i64 = 1048576
 const OB_MAX_DELTA: i64 = 1000000000
 const OB_MAX_FACTS: i64 = 256
 const OB_I64_MAX_U64: u64 = 9223372036854775807
+const OB_I64_MAX: i64 = 9223372036854775807
 
 struct ObTerm {
     kind: u8,
@@ -117,6 +121,7 @@ struct ObWhileIv {
     strict_upper: bool,
     head_slack: i64,
     cond_add_gi: i64,
+    cond_add_offset: i64,
     rhs_term: ObTerm,
     rhs_is_slice_len: bool,
 }
@@ -1682,8 +1687,115 @@ fn ob_term_slice_len_bound(env: ObEnv, term: ObTerm) -> ObTerm {
 fn ob_none_while_iv() -> ObWhileIv {
     return ObWhileIv {
         valid: false, iv_sym: CBPIR_NONE, iv_tid: CBPIR_NONE, strict_upper: false,
-        head_slack: 0, cond_add_gi: -1, rhs_term: ob_term_none(), rhs_is_slice_len: false,
+        head_slack: 0, cond_add_gi: -1, cond_add_offset: 0, rhs_term: ob_term_none(), rhs_is_slice_len: false,
     }
+}
+
+fn ob_type_min_size(pool: CbpirInternPool, tid: u32, depth: i64) -> i64 {
+    if tid == CBPIR_NONE || depth > 16 || ob_i64(tid) >= pool.types.len() { return 0 }
+    let t = pool.types.index_get(ob_i64(tid))
+    let k = t.kind
+    if k == CBPIR_TY_VOID { return 0 }
+    if k == CBPIR_TY_BOOL || k == CBPIR_TY_I8 || k == CBPIR_TY_U8 { return 1 }
+    if k == CBPIR_TY_I16 || k == CBPIR_TY_U16 { return 2 }
+    if k == CBPIR_TY_I32 || k == CBPIR_TY_U32 || k == CBPIR_TY_F32 || k == CBPIR_TY_CHAR { return 4 }
+    if k == CBPIR_TY_I64 || k == CBPIR_TY_U64 || k == CBPIR_TY_ISIZE || k == CBPIR_TY_USIZE ||
+       k == CBPIR_TY_F64 || k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF ||
+       k == CBPIR_TY_FNPTR {
+        return 4
+    }
+    if k == CBPIR_TY_I128 || k == CBPIR_TY_U128 || k == CBPIR_TY_SLICE || k == CBPIR_TY_SLICE_MUT ||
+       k == CBPIR_TY_CLOSURE || k == CBPIR_TY_DYN || k == CBPIR_TY_STRING || k == CBPIR_TY_BYTES {
+        return 8
+    }
+    if k == CBPIR_TY_ARRAY {
+        let len = ob_array_len(pool, tid)
+        if len <= 0 { return 0 }
+        let esz = ob_type_min_size(pool, t.first, depth + 1)
+        if esz <= 0 { return 0 }
+        if len >= 16 || esz >= 16 { return 16 }
+        let prod = len * esz
+        return if prod > 16 { 16 } else { prod }
+    }
+    if k == CBPIR_TY_STRUCT {
+        let start = ob_i64(t.extra_start)
+        let count = ob_i64(t.extra_len)
+        let mut total: i64 = 0
+        let mut fi: i64 = 0
+        while fi < count && start + fi < pool.fields.len() {
+            let f = pool.fields.index_get(start + fi)
+            let fsz = ob_type_min_size(pool, f.type_id, depth + 1)
+            total += fsz
+            if total >= 16 { return 16 }
+            fi += 1
+        }
+        return total
+    }
+    return 0
+}
+
+fn ob_sym_type_id(pool: CbpirInternPool, pod: CbpirPod, sym: u32) -> u32 {
+    if sym == CBPIR_NONE { return CBPIR_NONE }
+    if ob_i64(pod.fn_id) < pool.funcs.len() {
+        let f = pool.funcs.index_get(ob_i64(pod.fn_id))
+        let pstart = ob_i64(f.params_start)
+        let plen = ob_i64(f.params_len)
+        let mut pi: i64 = 0
+        while pi < plen && pstart + pi < pool.fields.len() {
+            let pf = pool.fields.index_get(pstart + pi)
+            if pf.name_sym == sym && pf.type_id != CBPIR_NONE { return pf.type_id }
+            pi += 1
+        }
+    }
+    let start = ob_i64(pod.insts_start)
+    let end = start + ob_i64(pod.insts_len)
+    let mut gi = start
+    while gi < end && gi < pool.insts.len() {
+        let ins = pool.insts.index_get(gi)
+        if ins.opcode == CBPIR_OP_VAR && ins.op0 == sym && ins.type_id != CBPIR_NONE {
+            return ins.type_id
+        }
+        gi += 1
+    }
+    return CBPIR_NONE
+}
+
+fn ob_slice_elem_min_size(pool: CbpirInternPool, slice_tid: u32) -> i64 {
+    if slice_tid == CBPIR_NONE || ob_i64(slice_tid) >= pool.types.len() { return 0 }
+    let st = pool.types.index_get(ob_i64(slice_tid))
+    if st.kind == CBPIR_TY_STRING || st.kind == CBPIR_TY_BYTES { return 1 }
+    if st.kind == CBPIR_TY_SLICE || st.kind == CBPIR_TY_SLICE_MUT {
+        return ob_type_min_size(pool, st.first, 0)
+    }
+    return 0
+}
+
+fn ob_rhs_bounded_for_add(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, iv: ObWhileIv) -> bool {
+    if iv.cond_add_gi < 0 || iv.cond_add_gi >= pool.insts.len() { return false }
+    if iv.cond_add_offset <= 0 || iv.cond_add_offset > 1024 { return false }
+    let add_tid = pool.insts.index_get(iv.cond_add_gi).type_id
+    let add_kind = ob_type_kind(pool, add_tid)
+    let type_max: i64 = if add_kind == CBPIR_TY_I64 || add_kind == CBPIR_TY_U64 {
+        OB_I64_MAX
+    } else if add_kind == CBPIR_TY_ISIZE || add_kind == CBPIR_TY_USIZE {
+        2147483647
+    } else {
+        return false
+    }
+    let max_safe = type_max - iv.cond_add_offset
+    if ob_prove_slack_need(env, iv.rhs_term, ob_term_const(max_safe), 0) >= 0 {
+        return true
+    }
+    if iv.rhs_term.kind != OB_TERM_SLICE_LEN { return false }
+    let slice_tid = ob_sym_type_id(pool, pod, iv.rhs_term.id)
+    let elem_sz = ob_slice_elem_min_size(pool, slice_tid)
+    if ob_is_unsigned_word(pool, add_tid) {
+        return elem_sz >= 1
+    }
+    if ob_is_signed_word(pool, add_tid) {
+        return elem_sz >= 2
+    }
+    return false
 }
 
 fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: DomainMap[u32, i64],
@@ -1698,15 +1810,22 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
         let left = ob_find_while_iv(env, pool, pod, index, ins.op0, depth + 1)
         let right = ob_find_while_iv(env, pool, pod, index, ins.op1, depth + 1)
         if left.valid && right.valid && left.iv_sym == right.iv_sym {
-            let best_slack = if left.head_slack >= right.head_slack { left.head_slack } else { right.head_slack }
-            let use_left = left.cond_add_gi >= 0 && left.rhs_is_slice_len
+            let pick_left = if left.head_slack > right.head_slack {
+                true
+            } else if right.head_slack > left.head_slack {
+                false
+            } else {
+                left.cond_add_gi >= 0 && left.rhs_is_slice_len
+            }
+            let chosen = if pick_left { left } else { right }
             return ObWhileIv {
                 valid: true, iv_sym: left.iv_sym, iv_tid: left.iv_tid,
                 strict_upper: left.strict_upper || right.strict_upper,
-                head_slack: best_slack,
-                cond_add_gi: if use_left { left.cond_add_gi } else { right.cond_add_gi },
-                rhs_term: if use_left { left.rhs_term } else { right.rhs_term },
-                rhs_is_slice_len: if use_left { left.rhs_is_slice_len } else { right.rhs_is_slice_len },
+                head_slack: chosen.head_slack,
+                cond_add_gi: chosen.cond_add_gi,
+                cond_add_offset: chosen.cond_add_offset,
+                rhs_term: chosen.rhs_term,
+                rhs_is_slice_len: chosen.rhs_is_slice_len,
             }
         }
         if left.valid { return left }
@@ -1734,6 +1853,7 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
     let head_slack: i64 = la.offset + extra_strict + rhs_slack
     let strict = head_slack >= 1
     let mut cond_add_gi: i64 = -1
+    let mut cond_add_offset: i64 = 0
     let mut rhs_term = ob_term_none()
     let mut rhs_is_slice_len = false
     if la.offset > 0 && la.offset <= 1024 && ra.valid && ra.offset == 0 {
@@ -1742,6 +1862,7 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
             let bound = ob_term_slice_len_bound(env, ra.term)
             if bound.kind == OB_TERM_SLICE_LEN {
                 cond_add_gi = li
+                cond_add_offset = la.offset
                 rhs_term = bound
                 rhs_is_slice_len = true
             }
@@ -1749,7 +1870,7 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
     }
     return ObWhileIv {
         valid: true, iv_sym: la.term.id, iv_tid: la.tid, strict_upper: strict,
-        head_slack: head_slack, cond_add_gi: cond_add_gi,
+        head_slack: head_slack, cond_add_gi: cond_add_gi, cond_add_offset: cond_add_offset,
         rhs_term: rhs_term, rhs_is_slice_len: rhs_is_slice_len,
     }
 }
@@ -2585,8 +2706,10 @@ fn ob_handle_while_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
         scan = ob_scan_iv_updates_blk(pool, pod, index, body_blk, iv.iv_sym, iv.head_slack, scan, 0)
     }
     let iv_ok = iv.valid && scan.bad_writes == 0 && scan.step1_count == 1
-    if iv_ok && iv.cond_add_gi >= 0 && iv.rhs_is_slice_len {
-        if ob_prove_slack(env, ob_term_sym(iv.iv_sym), iv.rhs_term) >= 0 {
+    if iv_ok && iv.cond_add_gi >= 0 && iv.rhs_is_slice_len &&
+       !eff.mutated.contains(iv.rhs_term.id) && !env.escaped.contains(iv.rhs_term.id) {
+        if ob_prove_slack(env, ob_term_sym(iv.iv_sym), iv.rhs_term) >= 0 &&
+           ob_rhs_bounded_for_add(env, pool, pod, iv) {
             ob_mark_flag(pool, iv.cond_add_gi, CBPIR_FLAG_NO_OVERFLOW)
         }
     }
