@@ -210,8 +210,9 @@ impl OsFs {
         return Ok(OsFs { handle: OpaqueHandle[OsFsTag].from_raw(handle), root: root })
     }
 
-    pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
-        if !self.valid_relative(path) { return Err(FsErr.InvalidPath) }
+    pub fn mkdir_all(self, input: String) -> Result[void, FsErr] {
+        let path = native_separators(input)
+        self.check_relative(path)?
         if !io_manifest_check_write_fence(path_join(self.root, path)) {
             return Err(FsErr.PathEscape)
         }
@@ -477,11 +478,15 @@ impl OsFs {
     }
 
     fn valid_relative(self, path: String) -> bool {
+        return self.check_relative(path).is_ok()
+    }
+
+    fn check_relative(self, path: String) -> Result[void, FsErr] {
         if has_nul(path) || path == "" {
-            return false
+            return Err(FsErr.InvalidPath)
         }
         if unsafe { keel_str_byte_at(path, 0) } == 47 {
-            return false
+            return Err(FsErr.InvalidPath)
         }
         // Reject parent-directory components before handing the path to the
         // capability root, matching the sandbox's no-escape contract.
@@ -490,7 +495,7 @@ impl OsFs {
         while index < size {
             let b = unsafe { keel_str_byte_at(path, index) }
             if b == 92 || b == 58 {
-                return false
+                return Err(FsErr.InvalidPath)
             }
             if b == 46 {
                 let end = index + 2
@@ -498,12 +503,12 @@ impl OsFs {
                     unsafe { keel_str_byte_at(path, index + 1) } == 46 &&
                     (index == 0 || unsafe { keel_str_byte_at(path, index - 1) } == 47) &&
                     (end == size || unsafe { keel_str_byte_at(path, end) } == 47) {
-                    return false
+                    return Err(FsErr.PermissionDenied)
                 }
             }
             index += 1
         }
-        return true
+        return Ok(void)
     }
 
     fn valid_non_root_relative(self, path: String) -> bool {
