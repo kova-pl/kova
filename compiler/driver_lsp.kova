@@ -7,6 +7,7 @@ import driver_lsp_query_nav
 import driver_lsp_semantic
 import driver_stdio
 
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.json.{JsonCursor, JsonBuilder, json_get_path, json_get_raw, json_get_string, json_get_i64}
 import std.text.{copy_string, byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower, byte_address, starts_with, replace_all}
@@ -17,18 +18,12 @@ pub const LSP_MAX_BODY: i64 = 67108864
 pub const LSP_MAX_HEADER: i64 = 8192
 pub struct LspFrame { pub body: String, pub consumed: i64, }
 
-// None means incomplete input. An error is terminal: there is no reliable
-// resynchronization point after a malformed Content-Length header.
-pub fn lsp_decode_frame(input: String) -> Result[Option[LspFrame], String] {
-    let Some(end) = find_byte_offset(input, "\r\n\r\n", 0) else {
-        if byte_len(input) > LSP_MAX_HEADER { return Err("LSP header too large") }
-        return Ok(None)
-    }
-    if end + 4 > LSP_MAX_HEADER { return Err("LSP header too large") }
+fn lsp_parse_header_length(header: String) -> Result[i64, String] {
     let mut at = 0; let mut length = -1
+    let end = byte_len(header) - 4
     while at <= end {
-        let Some(next) = find_byte_offset(input, "\r\n", at) else { return Err("invalid LSP header") }
-        let line = byte_slice(input, at, next)
+        let Some(next) = find_byte_offset(header, "\r\n", at) else { return Err("invalid LSP header") }
+        let line = byte_slice(header, at, next)
         let Some(colon) = find_byte_offset(line, ":", 0) else { return Err("invalid LSP header") }
         if colon == 0 { return Err("empty LSP header name") }
         for i in 0..colon {
@@ -58,9 +53,55 @@ pub fn lsp_decode_frame(input: String) -> Result[Option[LspFrame], String] {
         at = next + 2
     }
     if length < 0 { return Err("missing Content-Length") }
+    return Ok(length)
+}
+
+// None means incomplete input. An error is terminal: there is no reliable
+// resynchronization point after a malformed Content-Length header.
+pub fn lsp_decode_frame(input: String) -> Result[Option[LspFrame], String] {
+    let Some(end) = find_byte_offset(input, "\r\n\r\n", 0) else {
+        if byte_len(input) > LSP_MAX_HEADER { return Err("LSP header too large") }
+        return Ok(None)
+    }
+    if end + 4 > LSP_MAX_HEADER { return Err("LSP header too large") }
+    let length = lsp_parse_header_length(byte_slice(input, 0, end + 4))?
     let consumed = end + 4 + length
     if byte_len(input) < consumed { return Ok(None) }
     return Ok(Some(LspFrame { body: byte_slice(input, end + 4, consumed), consumed: consumed }))
+}
+
+fn lsp_find_header_end(buf: DomainBytes) -> i64 {
+    let n = buf.len()
+    let mut i: i64 = 0
+    while i + 3 < n {
+        if (buf.at(i) ?? { 0 }) == 13 &&
+           (buf.at(i + 1) ?? { 0 }) == 10 &&
+           (buf.at(i + 2) ?? { 0 }) == 13 &&
+           (buf.at(i + 3) ?? { 0 }) == 10 {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_decode_frame_bytes(buf: DomainBytes) -> Result[Option[LspFrame], String] {
+    let end = lsp_find_header_end(buf)
+    if end < 0 {
+        if buf.len() > LSP_MAX_HEADER { return Err("LSP header too large") }
+        return Ok(None)
+    }
+    if end + 4 > LSP_MAX_HEADER { return Err("LSP header too large") }
+    let hdr_bytes = buf.slice_owned(0, end + 4) catch { return Err("cannot allocate LSP header buffer") }
+    defer hdr_bytes.drop()
+    let header = hdr_bytes.to_str() catch { return Err("invalid LSP header") }
+    let length = lsp_parse_header_length(header)?
+    let consumed = end + 4 + length
+    if buf.len() < consumed { return Ok(None) }
+    let body_bytes = buf.slice_owned(end + 4, consumed) catch { return Err("cannot allocate LSP body buffer") }
+    defer body_bytes.drop()
+    let body = body_bytes.to_str() catch { return Err("invalid UTF-8 in LSP frame") }
+    return Ok(Some(LspFrame { body: body, consumed: consumed }))
 }
 
 pub fn lsp_encode_frame(body: String) -> Result[String, String] {
@@ -918,13 +959,42 @@ fn lsp_copy_server(server: LspServer) -> LspServer {
     return copy
 }
 
-fn lsp_stdio_read(mut server: LspServer, pending: String) -> Result[Option[String], String] {
-    let Some(chunk) = (stage1_read_stdin()?) else {
-        if pending != "" { return Err("truncated LSP frame") }
-        return Ok(None)
+pub fn lsp_protocol_rotate_threshold(live_used: i64) -> i64 {
+    if live_used <= 0 { return LSP_PROTOCOL_ARENA_ROTATE_BYTES }
+    let doubled = if live_used > 4611686018427387903 { 9223372036854775807 } else { live_used * 2 }
+    return if doubled > LSP_PROTOCOL_ARENA_ROTATE_BYTES { doubled } else { LSP_PROTOCOL_ARENA_ROTATE_BYTES }
+}
+
+fn lsp_consume_frame_bytes(mut server: LspServer, pending: DomainBytes, write: fn(String) -> bool,
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> Result[void, String] {
+    while true {
+        let Some(frame) = (lsp_decode_frame_bytes(pending)?) else { break }
+        if frame.consumed >= pending.len() {
+            pending.clear()
+        } else {
+            let tail = pending.slice_owned(frame.consumed, pending.len()) catch {
+                return Err("cannot compact LSP buffer")
+            }
+            pending.clear()
+            let appended = pending.append_bytes(tail)
+            tail.drop()
+            appended catch { return Err("cannot compact LSP buffer") }
+        }
+        let replies = lsp_dispatch_messages(mut server, frame.body, query); defer replies.drop()
+        for reply in replies { if !write(lsp_encode_frame(reply)?) { return Err("LSP write failed") } }
+        if lsp_exited(server) { break }
     }
-    let rest = lsp_consume_frames(mut server, pending, chunk, stage1_stdout, lsp_semantic_query)?
-    return Ok(Some(rest))
+    return Ok(void)
+}
+
+fn lsp_stdio_read_bytes(mut server: LspServer, pending: DomainBytes) -> Result[bool, String] {
+    let count = stage1_read_stdin_raw(pending)?
+    if count == 0 {
+        if !pending.is_empty() { return Err("truncated LSP frame") }
+        return Ok(false)
+    }
+    lsp_consume_frame_bytes(mut server, pending, stage1_stdout, lsp_semantic_query)?
+    return Ok(true)
 }
 
 pub fn lsp_rotate_protocol_arena(mut server: LspServer, pending: String, arena: ArenaMgr) -> (LspServer, String, ArenaMgr) {
@@ -949,24 +1019,30 @@ pub fn driver_lsp_run_stdio() -> i64 {
     let mut arena = ArenaMgr.create(ByteSize.b(LSP_ARENA_BUDGET_BYTES))
     let mut server = with (mem: arena) { lsp_server_new() }
     server.use_semantic_cache = true
-    let mut pending = ""
+    let pending = DomainBytes.try_with_capacity(4096) catch {
+        unsafe { keel_eprintln("cannot allocate LSP buffer") }
+        lsp_server_destroy(server)
+        arena.destroy()
+        return 1
+    }
+    defer pending.drop()
+    let mut rotate_at = LSP_PROTOCOL_ARENA_ROTATE_BYTES
     let mut status = 1
     while true {
-        let result = with (mem: arena) { lsp_stdio_read(mut server, pending) }
-        let next = result catch error {
+        let result = with (mem: arena) { lsp_stdio_read_bytes(mut server, pending) }
+        let more = result catch error {
             unsafe { keel_eprintln(error) }
             break
         }
-        let Some(rest) = next else { status = lsp_exit_status(server); break }
-        if lsp_exited(server) { status = lsp_exit_status(server); break }
-        pending = rest
+        if !more || lsp_exited(server) { status = lsp_exit_status(server); break }
         // Retain live overlays, incomplete frame, and persistent QueryDb
         // (which owns its own query_arena) while reclaiming protocol scratch.
-        if arena.used() > LSP_PROTOCOL_ARENA_ROTATE_BYTES {
-            let (next_server, next_pending, next_arena) = lsp_rotate_protocol_arena(mut server, pending, arena)
+        // Scale threshold with live baseline so open docs > 8 MiB do not thrash.
+        if arena.used() > rotate_at {
+            let (next_server, _next_pending, next_arena) = lsp_rotate_protocol_arena(mut server, "", arena)
             server = next_server
-            pending = next_pending
             arena = next_arena
+            rotate_at = lsp_protocol_rotate_threshold(arena.used())
         }
     }
     lsp_server_destroy(server)

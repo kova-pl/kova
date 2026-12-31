@@ -712,35 +712,90 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         }
 
         // Validation guarantees a header is the sole file in its package.
-        // Publish the exact projection checked above, without rereading disk.
+        // Publish the exact projection checked above, without rereading disk,
+        // and avoid overwriting content_hash / bumping revision when unchanged.
         for dp in discovered {
             let mut ids = dp.file_ids
+            let mut header_unchanged = false
             if ids.len() == 1 && qdb_i64(ids.index_get(0)) >= file_base {
                 let header = headers.files.index_get(qdb_i64(ids.index_get(0)) - file_base)
-                let id = state.db.register_file(header.path, header.content, header.mtime_ns, header.size)
+                let norm_path = scan_normalize_path(header.path)
+                let has_bindings = dp.bindings != "" || starts_with(dp.pkg_name, "ki_")
+                let expected_imports = if has_bindings {
+                    header.resolved_imports + dp.bindings
+                } else {
+                    header.resolved_imports
+                }
+                let expected_hash = if has_bindings {
+                    qdb_fnv_mix_str(header.content_hash, dp.pkg_name + "\n" + dp.bindings)
+                } else {
+                    header.content_hash
+                }
                 let mut entries = state.db.files
-                let mut entry = entries.index_get(qdb_i64(id))
-                entry.resolved_imports = header.resolved_imports
-                entry.resolved_package = header.resolved_package
-                entry.published_instance = header.published_instance
-                entry.published_dependencies = header.published_dependencies
-                entry.content_hash = header.content_hash
-                entries.index_set(qdb_i64(id), entry)
-                ids.index_set(0, id)
-            }
-            // Header registration reinstalls its own metadata. Source files may
-            // retain bindings from a previous traversal of the same workspace.
-            let mut files = state.db.files
-            for fid in dp.file_ids {
-                let mut file = files.index_get(qdb_i64(fid))
-                if file.published_instance == "" && (file.resolved_imports != "" || file.resolved_package != "") {
-                    file.resolved_imports = ""
-                    file.resolved_package = ""
-                    file.content_hash = query_hash_fnv64(file.content)
-                    files.index_set(qdb_i64(fid), file)
+                if let Some(existing_id) = state.db.file_by_path.get(norm_path) {
+                    let mut entry = entries.index_get(qdb_i64(existing_id))
+                    let content_changed = entry.content != header.content
+                    let meta_changed = entry.resolved_imports != expected_imports ||
+                        entry.resolved_package != dp.pkg_name ||
+                        entry.published_instance != header.published_instance ||
+                        entry.published_dependencies != header.published_dependencies ||
+                        entry.content_hash != expected_hash
+                    if !content_changed && !meta_changed {
+                        entry.mtime_ns = header.mtime_ns
+                        entry.size = header.size
+                        entry.verified_at = state.db.revision()
+                        entries.index_set(qdb_i64(existing_id), entry)
+                        ids.index_set(0, existing_id)
+                        header_unchanged = true
+                    } else {
+                        let id = if content_changed {
+                            state.db.register_file(header.path, header.content, header.mtime_ns, header.size)
+                        } else {
+                            let new_rev = state.db.bump_revision()
+                            entry.revision = new_rev
+                            entry.verified_at = new_rev
+                            existing_id
+                        }
+                        if content_changed {
+                            entry = entries.index_get(qdb_i64(id))
+                        }
+                        entry.mtime_ns = header.mtime_ns
+                        entry.size = header.size
+                        entry.resolved_imports = header.resolved_imports
+                        entry.resolved_package = header.resolved_package
+                        entry.published_instance = header.published_instance
+                        entry.published_dependencies = header.published_dependencies
+                        entry.content_hash = header.content_hash
+                        entries.index_set(qdb_i64(id), entry)
+                        ids.index_set(0, id)
+                    }
+                } else {
+                    let id = state.db.register_file(header.path, header.content, header.mtime_ns, header.size)
+                    let mut entry = entries.index_get(qdb_i64(id))
+                    entry.resolved_imports = header.resolved_imports
+                    entry.resolved_package = header.resolved_package
+                    entry.published_instance = header.published_instance
+                    entry.published_dependencies = header.published_dependencies
+                    entry.content_hash = header.content_hash
+                    entries.index_set(qdb_i64(id), entry)
+                    ids.index_set(0, id)
                 }
             }
-            scan_bind_files(state.db, dp.file_ids, dp.pkg_name, dp.bindings)
+            if !header_unchanged {
+                // Header registration reinstalls its own metadata. Source files may
+                // retain bindings from a previous traversal of the same workspace.
+                let mut files = state.db.files
+                for fid in dp.file_ids {
+                    let mut file = files.index_get(qdb_i64(fid))
+                    if file.published_instance == "" && (file.resolved_imports != "" || file.resolved_package != "") {
+                        file.resolved_imports = ""
+                        file.resolved_package = ""
+                        file.content_hash = query_hash_fnv64(file.content)
+                        files.index_set(qdb_i64(fid), file)
+                    }
+                }
+                scan_bind_files(state.db, dp.file_ids, dp.pkg_name, dp.bindings)
+            }
             let _ = state.db.register_package(dp.pkg_name, dp.file_ids, dp.deps)
         }
         state.db.rebuild_reverse_deps()
@@ -835,14 +890,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
 fn daemon_idle_dehydrate_ns() -> i64 {
     let raw = env_get("KOVA_DAEMON_IDLE_DEHYDRATE_SEC") ?? { "15" }
     if raw == "0" || starts_with(raw, "-") { return 0 }
-    let mut sec: i64 = 0
-    let mut i: i64 = 0
-    while i < raw.len() {
-        let c = str_at(raw, i)
-        if c < 48 || c > 57 { return 15000000000 }
-        sec = sec * 10 + builtin.to[i64](c - 48)
-        i += 1
-    }
+    let Some(sec) = driver_positive_i64_bounded(raw, 9223372036) else { return 15000000000 }
     return sec * 1000000000
 }
 
@@ -854,11 +902,37 @@ pub fn workspace_dehydrate_idle(mut workspaces: DomainVec[WorkspaceDb], now_ns: 
     while i < workspaces.len() {
         let mut ws = workspaces.index_get(i)
         if !ws.dehydrated && ws.dirty_files_count == 0 && now_ns - ws.last_used_ns >= threshold {
+            let victim_state = ws.state
+            let victim_arena = ws.arena
+            let victim_cas = ws.flat_cas
+            // Reclaim ws.arena by moving tiny metadata into a fresh arena before destroying the old one.
+            let fresh_arena = ArenaMgr.unbounded()
+            let (fresh_key, fresh_cas, fresh_exe, fresh_entry, fresh_sysroot_key) = with (mem: fresh_arena) {
+                (
+                    WorkspaceKey {
+                        root: copy_string(ws.key.root),
+                        target: copy_string(ws.key.target),
+                        mode: copy_string(ws.key.mode),
+                        sysroot: copy_string(ws.key.sysroot),
+                    },
+                    flat_cas_new(),
+                    copy_string(ws.compiler_exe),
+                    copy_string(ws.retained_entry_path),
+                    copy_string(ws.shared_sysroot_key),
+                )
+            }
+            ws.key = fresh_key
+            ws.arena = fresh_arena
+            ws.flat_cas = fresh_cas
+            ws.compiler_exe = fresh_exe
+            ws.retained_entry_path = fresh_entry
+            ws.shared_sysroot_key = fresh_sysroot_key
             ws.dehydrated = true
             ws.dehydrate_events += 1
-            let victim_state = ws.state
             workspaces.index_set(i, ws)
+            flat_cas_store_clear(victim_cas)
             daemon_query_state_destroy(victim_state)
+            victim_arena.destroy()
             count += 1
         }
         i += 1

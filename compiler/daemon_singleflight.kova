@@ -40,17 +40,28 @@ fn flight_manifest(root: String, name: String) -> String {
     return driver_tool_read(host_path_join(root, name)) catch { "" }
 }
 
-fn flight_append_files(parts: DomainVec[String], root: String, files: DomainVec[String]) -> bool {
-    if root == "" || files.is_empty() { return false }
-    let relative_files = DomainVec[String].new()
-    defer relative_files.drop()
+fn flight_append_files(parts: DomainVec[String], root: String, files: DomainVec[String]) -> i64 {
+    if files.is_empty() { return 0 }
+    let keys = DomainVec[String].new()
+    defer keys.drop()
+    let paths = DomainVec[String].new()
+    defer paths.drop()
+    let order = DomainVec[i64].new()
+    defer order.drop()
     for file in files {
-        let relative = flight_relative(root, file)
-        if relative == "" { continue }
-        relative_files.push(relative)
+        let relative = if root != "" { flight_relative(root, file) } else { "" }
+        let key = if relative != "" {
+            relative
+        } else {
+            "abs:" + flight_normalize("", file)
+        }
+        order.push(keys.len())
+        keys.push(key)
+        paths.push(file)
     }
-    if relative_files.is_empty() { return false }
-    relative_files.sort_by(|a: String, b: String| {
+    order.sort_by(|ai: i64, bi: i64| {
+        let a = keys.index_get(ai)
+        let b = keys.index_get(bi)
         let mut i: i64 = 0
         while i < str_len(a) && i < str_len(b) {
             if str_at(a, i) != str_at(b, i) { return str_at(a, i) < str_at(b, i) }
@@ -58,12 +69,14 @@ fn flight_append_files(parts: DomainVec[String], root: String, files: DomainVec[
         }
         return str_len(a) < str_len(b)
     })
-    for relative in relative_files {
-        let source = driver_tool_read(host_path_join(root, relative)) catch { return false }
-        parts.push(relative)
+    for idx in order {
+        let key = keys.index_get(idx)
+        let full = paths.index_get(idx)
+        let source = driver_tool_read(full) catch { return -1 }
+        parts.push(key)
         parts.push(sha256_hex(source))
     }
-    return true
+    return 1
 }
 
 fn flight_append_args(parts: DomainVec[String], req: DaemonRequest, root: String) {
@@ -127,12 +140,14 @@ pub fn flight_key(req: DaemonRequest, path: String) -> String {
     parts.push(req.compiler_digest)
     parts.push(host_os())
     parts.push(host_arch())
-    if !flight_append_files(parts, root, sources.files) {
-        // Some project layouts expose an entry path outside the discovered
-        // source root. Keep coalescing safe by hashing the requested source
-        // instead of disabling singleflight for the whole request.
+    let file_state = flight_append_files(parts, root, sources.files)
+    if file_state < 0 { return "" }
+    if file_state == 0 {
+        // No discovered source files: include normalized absolute path alongside
+        // content hash so distinct out-of-root entries cannot collide.
         let entry_source = driver_tool_read(path) catch { return "" }
         parts.push("entry-fallback")
+        parts.push(flight_normalize("", path))
         parts.push(sha256_hex(entry_source))
     }
     for name in ["kova.toml", "keel.toml", "mod.kova", "kova.lock", "keel.lock"] {
