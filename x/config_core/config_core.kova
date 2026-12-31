@@ -284,18 +284,42 @@ struct ConfigObjects {
     defaults: ConfigObject,
 }
 
+fn config_alias_rank(text: String, aliases: String) -> i64 {
+    if aliases == "[]" { return -1 }
+    let cursor = JsonCursor.create(aliases)
+    cursor.expect_array_start() catch { return -1 }
+    let mut rank: i64 = 0
+    while cursor.next_array_elem() catch { false } {
+        let alias = cursor.read_string() catch { return -1 }
+        if alias == text { return rank }
+        rank += 1
+    }
+    return -1
+}
+
 fn config_object_member(raw: String, name: String, aliases: String) -> Result[Option[String], void] {
     let cursor = JsonCursor.create(raw)
     cursor.expect_object_start() catch { return Err(void) }
-    let mut found: Option[String] = None
+    let mut canonical: Option[String] = None
+    let mut alias_value: Option[String] = None
+    let mut best_rank: i64 = -1
     while true {
         let next = cursor.next_object_key() catch { return Err(void) }
         let Some(key) = next else { break }
         let value = cursor.read_raw_value() catch { return Err(void) }
-        if key == name || config_enum_alias(key, aliases) { found = Some(value) }
+        if key == name {
+            canonical = Some(value)
+        } else {
+            let rank = config_alias_rank(key, aliases)
+            if rank >= 0 && (best_rank < 0 || rank <= best_rank) {
+                best_rank = rank
+                alias_value = Some(value)
+            }
+        }
     }
     cursor.expect_eof() catch { return Err(void) }
-    return Ok(found)
+    if let Some(value) = canonical { return Ok(Some(value)) }
+    return Ok(alias_value)
 }
 
 fn config_object(raw: Option[String], path: String) -> ConfigObject {
@@ -538,6 +562,10 @@ fn config_duration(value: ConfigValue) -> Result[Duration, void] {
     return Ok(Duration.from_ns(ns))
 }
 
+fn config_float_is_finite(value: f64) -> bool {
+    return value >= -1.7976931348623157e308 && value <= 1.7976931348623157e308
+}
+
 fn config_enum_alias(text: String, aliases: String) -> bool {
     let cursor = JsonCursor.create(aliases)
     cursor.expect_array_start() catch { return false }
@@ -581,7 +609,7 @@ fn config_decode_value[T](value: ConfigValue) -> Result[T, void] {
         let number = cursor.read_f64() catch { return Err(void) }
         cursor.expect_eof() catch { return Err(void) }
         let converted = builtin.lossy_to[T](number)
-        if builtin.to[f64](converted) > 1.7976931348623157e308 || builtin.to[f64](converted) < -1.7976931348623157e308 { return Err(void) }
+        if !config_float_is_finite(builtin.to[f64](converted)) { return Err(void) }
         return Ok(converted)
     } else if meta.config_kind[T]() == 6 {
         return Ok(SecretString.create(config_text(value)?))
@@ -622,6 +650,7 @@ fn config_render[T](value: T) -> String {
     } else if meta.config_kind[T]() == 4 {
         return f"{value}"
     } else if meta.config_kind[T]() == 5 {
+        if !config_float_is_finite(builtin.to[f64](value)) { return "null" }
         return f"{value}"
     } else if meta.config_kind[T]() == 6 {
         return "\"[REDACTED]\""

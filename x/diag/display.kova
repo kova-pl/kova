@@ -46,8 +46,8 @@ fn is_keycap_base(code: i64) -> bool {
 
 fn display_properties(code: i64) -> i64 {
     if code < 0x20 || (code >= 0x7F && code <= 0x9F) {
-        if code == 13 { return GCB_CR }
-        if code == 10 { return GCB_LF }
+        if code == 13 { return GCB_CR | ZERO_WIDTH }
+        if code == 10 { return GCB_LF | ZERO_WIDTH }
         return GCB_CONTROL
     }
     if code < 0x7F { return if is_keycap_base(code) { EMOJI_VARIATION } else { 0 } }
@@ -106,12 +106,18 @@ fn scalar_cells(properties: i64, next_code: i64) -> i64 {
 // Measure the next extended grapheme using a zero-based display column.
 // Ambiguous East Asian widths are narrow, and tabs advance to a four-cell stop.
 pub fn next_display_cluster(source: Scanner, start: i64, limit: i64, column: i64) -> DisplayCluster {
+    if start >= limit {
+        return DisplayCluster { end: start, width: 0, replacement: false }
+    }
     let first = source.decode_at(start)
-    if first.width == 0 || start >= limit {
+    if first.width == 0 {
         return DisplayCluster { end: start, width: 0, replacement: false }
     }
     if first.code == 9 {
         return DisplayCluster { end: start + 1, width: TAB_WIDTH - column % TAB_WIDTH, replacement: false }
+    }
+    if first.width > limit - start {
+        return DisplayCluster { end: start + 1, width: 1, replacement: true }
     }
     if !first.valid || (first.width == 1 && first.code < 0x20 && first.code != 13 && first.code != 10) ||
        (first.code >= 0x7F && first.code <= 0x9F) {
@@ -129,7 +135,7 @@ pub fn next_display_cluster(source: Scanner, start: i64, limit: i64, column: i64
     let mut keycap_prefix = is_keycap_base(first.code)
     while end < limit {
         let next = source.decode_at(end)
-        if !next.valid { break }
+        if !next.valid || next.width == 0 || next.width > limit - end { break }
         let props = display_properties(next.code)
         let emoji_join = pictographic_zwj && (props & PICTOGRAPHIC) != 0
         if !grapheme_continues(prev, props, indic_linked, emoji_join, regional_pair) { break }
