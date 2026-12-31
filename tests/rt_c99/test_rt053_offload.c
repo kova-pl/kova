@@ -28,6 +28,58 @@ static int arm(void *pool, keel_blocking_fn_t fn, atomic_int *flag, void **job) 
     return kova_offload_arm_async(pool, (void *)(uintptr_t)fn, NULL, NULL, true, ready, flag, job);
 }
 
+static atomic_int inputs, results;
+static void drop_input(void *arg) {
+    CHECK(arg == &inputs && atomic_load(&resume));
+    atomic_fetch_add(&inputs, 1);
+}
+static void drop_result(int64_t result) {
+    CHECK(result == 42);
+    atomic_fetch_add(&results, 1);
+}
+
+static void owned(bool cancel_running) {
+    atomic_store(&started, 0);
+    atomic_store(&resume, 0);
+    atomic_store(&inputs, 0);
+    atomic_store(&results, 0);
+    kova_offload_limits_t limits = {1, 1, 1, 4096, UINT64_C(30000000000)};
+    keel_offload_pool_t *pool = kova_offload_pool_create_with_limits(&limits);
+    CHECK(pool);
+    keel_cancel_state_t cancel;
+    keel_cancel_init(&cancel, NULL, 0);
+    kova_io_completion_t c, other;
+    rt053_completion_init(&c, 1, 1, 1);
+    rt053_completion_init(&other, 1, 2, 1);
+    void *job, *extra;
+    CHECK(kova_offload_submit_sized(pool, stalled, &inputs, NULL, true, UINT64_MAX, 0,
+          drop_input, drop_result, &c, &job) == KEEL_IO_LIMIT_EXCEEDED && !job);
+    CHECK(!kova_offload_submit_sized(pool, stalled, &inputs, &cancel, true, 3500, 0,
+          drop_input, drop_result, &c, &job) && job);
+    while (!atomic_load(&started)) {}
+    int32_t status;
+    int64_t result;
+    if (cancel_running) {
+        keel_cancel_trigger(&cancel);
+        CHECK(kova_offload_poll_async(job, &status, &result) && status == KEEL_IO_CANCELED);
+        kova_offload_release_async(job);
+        CHECK(!atomic_load(&inputs) && !atomic_load(&results));
+        CHECK(kova_offload_submit_sized(pool, unexpected, NULL, NULL, true, 1024, 0,
+              NULL, NULL, &other, &extra) == KEEL_IO_LIMIT_EXCEEDED && !extra);
+        atomic_store(&resume, 1);
+    } else {
+        atomic_store(&resume, 1);
+        while (!kova_offload_poll_async(job, &status, &result)) {}
+        CHECK(status == KEEL_IO_OK && result == 42);
+        kova_offload_release_async(job);
+    }
+    keel_offload_pool_destroy(pool);
+    CHECK(atomic_load(&inputs) == 1 && atomic_load(&results) == cancel_running);
+    CHECK(atomic_load(&c.refs) == 1 && atomic_load(&other.refs) == 1);
+    completion_release(&c);
+    completion_release(&other);
+}
+
 int main(void) {
     kova_offload_limits_t limits = {0, 1, 1, 65536, 500000000};
     CHECK(!kova_offload_pool_create_with_limits(&limits));
@@ -61,5 +113,7 @@ int main(void) {
     pool = kova_offload_pool_create_with_limits(&limits);
     CHECK(pool && arm(pool, unexpected, &queued, &extra) == KEEL_IO_LIMIT_EXCEEDED && !extra);
     keel_offload_pool_destroy(pool);
+    owned(true);
+    owned(false);
     return 0;
 }

@@ -213,6 +213,17 @@ typedef struct keel_offload_pool keel_offload_pool_t;
  * The explicit constructor accepts the internal kova_offload_limits_t. */
 keel_offload_pool_t* kova_offload_pool_create_with_limits(const void *limits);
 keel_offload_pool_t* keel_offload_pool_create(size_t workers, size_t capacity);
+/* Success transfers arg to the job. drop_input runs after the last worker
+ * access. Poll with a result destination to take a successful owned result,
+ * otherwise drop_result handles it on retirement. Release once per success.
+ * The caller retains its original completion reference. */
+int32_t kova_offload_submit_sized(keel_offload_pool_t *pool, keel_blocking_fn_t fn,
+    void *arg, void *cancel, bool wait_admission, uint64_t bytes, uint64_t deadline_ns,
+    void (*drop_input)(void *), void (*drop_result)(int64_t),
+    kova_io_completion_t *completion, void **out_job);
+bool kova_offload_poll_async(void *job, int32_t *status, int64_t *result);
+bool kova_offload_cancel_async(void *job);
+void kova_offload_release_async(void *job);
 /* Close admission and drain accepted work. Exclude new API calls during
  * destruction and call from outside the pool and its waiting tasks. */
 void keel_offload_pool_destroy(keel_offload_pool_t* pool);

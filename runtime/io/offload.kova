@@ -2,11 +2,14 @@
 // the borrowed callback argument.
 package rt.sync.io_offload
 
+import rt.atomic.{atomic_fetch_sub_usize, kova_atomic_fetch_add_usize_relaxed}
 import rt.mem.allocation.{calloc, free}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_cond_create,
     keel_os_mutex_lock, keel_os_mutex_unlock}
 import rt.io.reactor_native.{wait_for_users}
 import rt.io.watch.{
+    completion_retain, completion_release, kova_completion_read, kova_completion_publish_io,
+    kova_completion_detach, kova_cancel_detach_owned,
     Wake, IoCallback, IO_OK, IO_CLOSED, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER, INFINITE, at, put, abort,
     keel_cancel_subscribe, keel_cancel_unsubscribe, keel_cancel_is_canceled,
     keel_coro_arm_waker, keel_coro_disarm_waker, park_io,
@@ -33,6 +36,7 @@ const QUEUED: i32 = 1
 const RUNNING: i32 = 2
 const DONE: i32 = 3
 const ADMISSION_WAIT: i32 = 4
+const CANCELING: i32 = 5
 const IO_LIMIT_EXCEEDED: i32 = 3
 
 @repr(.c)
@@ -70,9 +74,17 @@ struct Job {
     admission_deadline_ns: u64,
     pending_bytes: u64,
     timer_index: usize,
+    completion: usize,
+    refs: usize,
+    drop_input: usize,
+    drop_result: usize,
+    returned: bool,
+    taken: bool,
 }
 
 struct NotifyPlan {
+    completion: usize,
+    value: i64,
     waker: Wake,
     cb: usize,
     ctx: usize,
@@ -194,6 +206,7 @@ fn disarm(pool: *mut Pool, job: *mut Job) {
         if index == 0 { return }
         let last = (*pool).timer_count
         (*pool).timer_count = last - 1
+        if last == 1 && (*pool).stopping { keel_os_cond_broadcast((*pool).notify_done) }
         (*job).timer_index = 0
         if index != last { repair(pool, index, at[Job](*entry(pool, last))) }
     }
@@ -249,6 +262,7 @@ fn promote(address: usize, pool: *mut Pool) {
 
 fn finish_and_claim_notify(job: *mut Job, status: i32, result: i64) -> NotifyPlan {
     let address = builtin.addr(job)
+    let canceling = unsafe { (*job).phase == CANCELING }
     refund(job)
     put[i32](address + JOB_PHASE, DONE)
     put[i32](address + JOB_STATUS, status)
@@ -264,7 +278,10 @@ fn finish_and_claim_notify(job: *mut Job, status: i32, result: i64) -> NotifyPla
             put[usize](address + JOB_NOTIFY_CB, 0)
             put[bool](address + JOB_NOTIFY_IN_FLIGHT, true)
         }
-        return NotifyPlan { waker: waker, cb: cb, ctx: ctx, status: status }
+        let c: usize = if canceling { 0 } else { (*job).completion }
+        if c != 0 { completion_retain(c) }
+        return NotifyPlan { waker: waker, cb: cb, ctx: ctx, status: status,
+            completion: c, value: if status == IO_OK { result } else { 0 } }
     }
 }
 
@@ -274,6 +291,10 @@ fn expired(deadline: u64) -> bool {
 
 fn deliver_notify(pool: *mut Pool, job: *mut Job, plan: NotifyPlan) {
     unsafe {
+        if plan.completion != 0 {
+            kova_completion_publish_io(plan.completion, plan.status, plan.value, 3)
+            completion_release(plan.completion)
+        }
         if plan.cb != 0 {
             let mut cb_addr = plan.cb
             let cb = *at[IoCallback](builtin.addr(builtin.stack_addr(cb_addr)))
@@ -289,13 +310,71 @@ fn deliver_notify(pool: *mut Pool, job: *mut Job, plan: NotifyPlan) {
     }
 }
 
+// Owned jobs have one handle reference, one per installed subscription,
+// and a worker reference from dequeue until the callback's final access.
+type DropInput = extern "C" fn(usize)
+type DropResult = extern "C" fn(i64)
+
+fn hold_job(address: usize) {
+    let _old = kova_atomic_fetch_add_usize_relaxed(address + builtin.offset_of[Job](refs) as usize, 1)
+}
+
+fn drop_job(address: usize) {
+    if atomic_fetch_sub_usize(address + builtin.offset_of[Job](refs) as usize, 1) != 1 { return }
+    unsafe {
+        let job = at[Job](address)
+        let pool = at[Pool]((*job).pool)
+        if (*job).returned && !(*job).taken && (*job).drop_result != 0 {
+            let release = *at[DropResult](address + builtin.offset_of[Job](drop_result) as usize)
+            release((*job).result)
+        }
+        if (*job).drop_input != 0 {
+            let release = *at[DropInput](address + builtin.offset_of[Job](drop_input) as usize)
+            release((*job).arg)
+        }
+        completion_release((*job).completion)
+        let gate = (*pool).gate
+        keel_os_mutex_lock(gate)
+        (*pool).users -= 1
+        if (*pool).users == 0 { keel_waker_wake((*pool).drain) }
+        keel_os_mutex_unlock(gate)
+        free(address)
+    }
+}
+
+fn withdraw_job(job: *mut Job) {
+    unsafe {
+        let sub = (*job).subscription
+        if sub != 0 {
+            let _state = kova_cancel_detach_owned(sub, drop_job, builtin.addr(job))
+        }
+    }
+}
+
+fn release_owned_job(job: *mut Job) -> bool {
+    unsafe {
+        withdraw_job(job)
+        let pool = at[Pool]((*job).pool)
+        let gate = (*pool).gate
+        let c = (*job).completion
+        kova_completion_detach(c)
+        keel_os_mutex_lock(gate)
+        let running = (*job).phase == RUNNING || (*job).phase == CANCELING
+        (*job).detached = true
+        keel_os_mutex_unlock(gate)
+        cancel_job(builtin.addr(job))
+        drop_job(builtin.addr(job))
+        return running
+    }
+}
+
 fn cancel_job(address: usize) {
     let job = at[Job](address)
     unsafe {
         let owner = (*job).pool
         let pool = at[Pool](owner)
         let gate = (*pool).gate
-        let mut plan = NotifyPlan { waker: Wake { target: 0, ops: 0 }, cb: 0, ctx: 0, status: IO_CANCELED }
+        let mut plan = NotifyPlan { completion: 0, value: 0, waker: Wake { target: 0, ops: 0 }, cb: 0, ctx: 0, status: IO_CANCELED }
         let mut fire = false
         keel_os_mutex_lock(gate)
         put[bool](address + JOB_CANCELED, true)
@@ -303,6 +382,13 @@ fn cancel_job(address: usize) {
             remove(job)
             promote(owner, pool)
             plan = finish_and_claim_notify(job, IO_CANCELED, 0)
+            fire = true
+        } else if (*job).phase == RUNNING && (*job).completion != 0 {
+            // Inputs remain charged until the worker exits. The consumer
+            // may observe cancellation immediately for transferred inputs.
+            (*job).phase = CANCELING
+            plan.completion = (*job).completion
+            completion_retain(plan.completion)
             fire = true
         }
         keel_os_mutex_unlock(gate)
@@ -324,6 +410,8 @@ fn worker(address: usize) {
             let first = (*pool).queue.head
             if first == 0 { break }
             let job = at[Job](first)
+            let owned = (*job).completion != 0
+            if owned { hold_job(first) }
             remove(job)
             disarm(pool, job)
             promote(address, pool)
@@ -336,10 +424,11 @@ fn worker(address: usize) {
                 keel_os_mutex_unlock(gate)
                 result = callback(arg)
                 keel_os_mutex_lock(gate)
+                (*job).returned = true
                 if (*job).canceled { status = IO_CANCELED }
                 else if !expired((*job).deadline) { status = IO_OK }
             }
-            let free_now = (*job).detached
+            let free_now = !owned && (*job).detached
             let plan = finish_and_claim_notify(job, status, result)
             if free_now {
                 let users = at[usize](address + POOL_USERS)
@@ -352,6 +441,7 @@ fn worker(address: usize) {
                 free(first)
             } else {
                 deliver_notify(pool, job, plan)
+                if owned { drop_job(first) }
             }
             keel_os_mutex_lock(gate)
         }
@@ -542,7 +632,8 @@ fn run(address: usize, callback: usize, arg: usize, cancel: usize,
         let mut local = Job { pool: address, prev: 0, next: 0, queue: 0, callback: callback,
             arg: arg, waker: waker, deadline: deadline, result: 0, phase: 0, status: IO_OTHER, canceled: false,
             notify_cb: 0, notify_ctx: 0, subscription: 0, detached: false, notify_in_flight: false,
-            enqueue_ns: 0, admission_deadline_ns: 0, pending_bytes: builtin.size_of[Job]() as u64, timer_index: 0 }
+            enqueue_ns: 0, admission_deadline_ns: 0, pending_bytes: builtin.size_of[Job]() as u64, timer_index: 0,
+            completion: 0, refs: 1, drop_input: 0, drop_result: 0, returned: false, taken: false }
         let job = builtin.stack_addr(local)
         let pool = at[Pool](address)
         let gate = (*pool).gate
@@ -599,12 +690,34 @@ pub fn offload_default_pool() -> usize {
 pub fn offload_arm_async(address: usize, callback: usize, arg: usize, cancel: usize,
                          wait_admission: bool, notify_cb: usize, notify_ctx: usize,
                          out_job: usize) -> i32 {
-    if out_job != 0 { unsafe { put[usize](out_job, 0) } }
-    if address == 0 || callback == 0 || notify_cb == 0 { return IO_OTHER }
+    return submit(address, callback, arg, cancel, wait_admission, notify_cb, notify_ctx,
+                  0, 0, 0, 0, 0, out_job)
+}
+
+@export("kova_offload_submit_sized")
+pub fn submit_sized(address: usize, callback: usize, arg: usize, cancel: usize,
+                    wait_admission: bool, bytes: u64, deadline: u64, drop_input: usize,
+                    drop_result: usize, completion: usize, out_job: usize) -> i32 {
+    if completion == 0 || (arg != 0 && drop_input == 0) {
+        if out_job != 0 { put[usize](out_job, 0) }
+        return IO_OTHER
+    }
+    return submit(address, callback, arg, cancel, wait_admission, 0, 0,
+                  bytes, deadline, drop_input, drop_result, completion, out_job)
+}
+
+fn submit(address: usize, callback: usize, arg: usize, cancel: usize,
+          wait_admission: bool, notify_cb: usize, notify_ctx: usize,
+          bytes: u64, caller: u64, drop_input: usize, drop_result: usize,
+          c: usize, out_job: usize) -> i32 {
+    if out_job == 0 { return IO_OTHER }
+    put[usize](out_job, 0)
+    if address == 0 || callback == 0 || (notify_cb == 0 && c == 0) { return IO_OTHER }
+    if bytes > INFINITE - builtin.size_of[Job]() as u64 { return IO_LIMIT_EXCEEDED }
     unsafe {
         if *kova_pal_active_offload() == address { return IO_WOULD_BLOCK }
         let limit = kova_pal_cancel_deadline(cancel)
-        let deadline = if limit > 0 { limit as u64 } else { 0 }
+        let deadline = if limit != 0 && (caller == 0 || limit < caller) { limit } else { caller }
         if cancel != 0 && keel_cancel_is_canceled(cancel) { return IO_CANCELED }
         if expired(deadline) { return IO_WOULD_BLOCK }
         let job_addr = calloc(1, builtin.size_of[Job]() as usize)
@@ -615,16 +728,19 @@ pub fn offload_arm_async(address: usize, callback: usize, arg: usize, cancel: us
             phase: 0, status: IO_OTHER, canceled: false,
             notify_cb: notify_cb, notify_ctx: notify_ctx, subscription: 0, detached: false,
             notify_in_flight: false,
-            enqueue_ns: 0, admission_deadline_ns: 0, pending_bytes: builtin.size_of[Job]() as u64, timer_index: 0 }
+            enqueue_ns: 0, admission_deadline_ns: 0, pending_bytes: bytes + builtin.size_of[Job]() as u64, timer_index: 0,
+            completion: c, refs: 1, drop_input: drop_input, drop_result: drop_result, returned: false, taken: false }
         let pool = at[Pool](address)
         let gate = (*pool).gate
         keel_os_mutex_lock(gate)
         let users = at[usize](address + POOL_USERS)
         *users = *users + 1
         keel_os_mutex_unlock(gate)
+        if c != 0 { completion_retain(c) }
         let subscription = if cancel != 0 {
             keel_cancel_subscribe(cancel, cancel_job, job_addr)
         } else { 0 }
+        if c != 0 && subscription != 0 { hold_job(job_addr) }
         put[usize](job_addr + JOB_SUBSCRIPTION, subscription)
         keel_os_mutex_lock(gate)
         if cancel != 0 && keel_cancel_is_canceled(cancel) {
@@ -634,6 +750,12 @@ pub fn offload_arm_async(address: usize, callback: usize, arg: usize, cancel: us
         if !queued {
             let status = (*job).status
             keel_os_mutex_unlock(gate)
+            if c != 0 {
+                (*job).drop_input = 0
+                withdraw_job(job)
+                drop_job(job_addr)
+                return status
+            }
             // P0 #3: Keep POOL_USERS held across cancel_unsubscribe so concurrent
             // pool_destroy() cannot free pool/gate while cancel_job() can run.
             if subscription != 0 { keel_cancel_unsubscribe(subscription) }
@@ -658,6 +780,12 @@ pub fn offload_poll_async(job_addr: usize, out_status: usize, out_result: usize)
         let pool = at[Pool]((*job).pool)
         let gate = (*pool).gate
         keel_os_mutex_lock(gate)
+        if (*job).completion != 0 {
+            let published = kova_completion_read((*job).completion, out_status, out_result)
+            if published && out_result != 0 && (*job).status == IO_OK { (*job).taken = true }
+            keel_os_mutex_unlock(gate)
+            return published
+        }
         let done = (*job).phase == DONE
         if done {
             if out_status != 0 { put[i32](out_status, (*job).status) }
@@ -673,6 +801,10 @@ pub fn offload_cancel_async(job_addr: usize) -> bool {
     if job_addr == 0 { return true }
     let job = at[Job](job_addr)
     unsafe {
+        if (*job).completion != 0 {
+            cancel_job(job_addr)
+            return kova_completion_read((*job).completion, 0, 0)
+        }
         let owner = (*job).pool
         let pool = at[Pool](owner)
         let gate = (*pool).gate
@@ -698,6 +830,7 @@ fn release_async_impl(job_addr: usize) -> bool {
     if job_addr == 0 { return false }
     let job = at[Job](job_addr)
     unsafe {
+        if (*job).completion != 0 { return release_owned_job(job) }
         if (*job).subscription != 0 { keel_cancel_unsubscribe((*job).subscription) }
         let owner = (*job).pool
         let pool = at[Pool](owner)
