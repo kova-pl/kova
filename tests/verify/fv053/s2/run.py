@@ -64,3 +64,13 @@ with tempfile.TemporaryDirectory() as tmp:
                       "@ensures(result == 1)\nfn depth257(x: N257) -> i64 { return 1 }\n")
     budget = verify(source, expected="unknown")
     assert "invariant_materialization_budget" in budget[0]["detail"]
+
+differential("resources/cleanup_test.kova", "--unroll", "3")
+manager = verify("resources/manager.kova", "--fn", "once")
+for name in ("overflow_add", "memory_pop", "cleanup_order"):
+    assert sum(v["goal"] == name for v in manager) == 2
+for path in ("resources/unframed.kova", "resources/unsupported.kova"):
+    unsupported = verify(path, expected="unknown")
+    assert "incomplete_effect: unsupported_resource_manager" in unsupported[0]["detail"]
+err = verify("resources/errdefer.kova", expected="failed")
+assert failures(err) == [("error", "div_by_zero")]

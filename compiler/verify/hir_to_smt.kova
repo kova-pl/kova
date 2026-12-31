@@ -28,7 +28,7 @@ import stage1.kova_hir_model.{
     HIR_PAT_BIND, HIR_PAT_LIT, HIR_PAT_OR, HIR_PAT_STRUCT, HIR_PAT_TUPLE,
     HIR_PAT_VARIANT, HIR_PAT_WILDCARD,
     HIR_SFLAG_GHOST,
-    HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_EMPTY,
+    HIR_STMT_DEFER, HIR_STMT_ERRDEFER, HIR_STMT_ASSIGN, HIR_STMT_BREAK, HIR_STMT_CONTINUE, HIR_STMT_EMPTY,
     HIR_STMT_ERROR, HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET,
     HIR_STMT_RETURN, HIR_STMT_TRUSTED_PREMISE, HIR_STMT_WHILE,
     hir_expr_targets_ghost,
@@ -457,6 +457,9 @@ struct VerifyCtx {
     defer_update_inv_lid: u32,
     deferred_inv_lid: u32,
     deferred_inv_span: AstSpan,
+    resources: DomainVec[ResourceFrame],
+    cleanups: DomainVec[CleanupAction],
+    in_cleanup: bool,
     inv_index: InvariantIndex,
     inv_paths: i64,
     active_inv_types: DomainVec[String],
@@ -3703,6 +3706,135 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     return (final_val, ctx)
 }
 
+struct ResourceFrame {
+    scope_id: u32,
+    manager_expr: ExprId,
+    manager_tid: TypeId,
+    handle: String,
+    entered_guard: String,
+    generation: i64,
+    cleanup_base: i64,
+    span: AstSpan,
+}
+
+struct CleanupAction {
+    stmt_id: u32,
+    expr_id: ExprId,
+    registration_guard: String,
+    error_only: bool,
+    span: AstSpan,
+}
+
+fn normal_scope_exit(st: SymState, entered: String) -> String {
+    return smt_and(entered, smt_and(st.path_cond, smt_and(smt_not(st.aborted), smt_not(st.bound_exhausted))))
+}
+
+fn eval_with_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: ExprId, e: HirExpr) -> (SymVal, VerifyCtx) {
+    if e.data1 == 0 {
+        let (v, out, nc) = eval_block(ctx, st.clone_state(), e.data0)
+        ctx = nc
+        if ctx.unsupported != "" {
+            ctx.unsupported = "incomplete_effect: unsupported_task_local " + ctx.unsupported
+        }
+        copy_state_into(mut st, out)
+        return (v, ctx)
+    }
+    let Some(manager) = ctx.hir.exprs.get(hir_i64(e.data2)) else {
+        return (sym_void(), ctx.fail_unsupported("incomplete_effect: missing resource manager"))
+    }
+    let tid = manager.type_id
+    if hir_i64(tid) >= ctx.hir.pool.type_count() {
+        return (sym_void(), ctx.fail_unsupported("incomplete_effect: missing manager type"))
+    }
+    let reason = "incomplete_effect: unsupported_resource_manager " + invariant_type_key(ctx.hir, tid) +
+        " expression " + fmt_i64(hir_i64(e.data2))
+    let (value, nc) = eval_expr(ctx, mut st, e.data2)
+    ctx = nc
+    if ctx.unsupported != "" {
+        ctx.unsupported = reason + " " + ctx.unsupported
+        return (sym_void(), ctx)
+    }
+    let row = ctx.hir.pool.type_row(tid)
+    if row.kind != HIR_TY_STRUCT || ctx.hir.pool.sym_text(row.pkg_sym) != "std.mem" ||
+       ctx.hir.pool.sym_text(row.name_sym) != "ArenaMgr" {
+        return (sym_void(), ctx.fail_unsupported(reason + " manager_lowering_mismatch"))
+    }
+    let Some(handle) = st.get(field_key(value.prefix, "handle")) else {
+        return (sym_void(), ctx.fail_unsupported(reason + " missing handle"))
+    }
+    if handle.ty.bits != 64 || handle.expr == "" {
+        return (sym_void(), ctx.fail_unsupported(reason + " invalid handle"))
+    }
+    let entered = st.active()
+    if entered == "false" { return (sym_void(), ctx) }
+    let depth = ctx.resources.len()
+    ctx.resources.push(ResourceFrame {
+        scope_id: expr_id, manager_expr: e.data2, manager_tid: tid, handle: handle.expr,
+        entered_guard: entered, cleanup_base: ctx.cleanups.len(), generation: ctx.ssa_counter, span: e.span,
+    })
+    let (v, out, nb) = eval_block(ctx, st.clone_state(), e.data0)
+    ctx = nb
+    copy_state_into(mut st, out)
+    // The lexical stack is shared by disjoint paths. One guarded pop
+    // represents all normal exits, after body defers and before outer ones.
+    let Some(frame) = ctx.resources.pop() else { return (sym_void(), ctx.fail_unsupported("missing memory pop")) }
+    if frame.scope_id != expr_id || ctx.resources.len() != depth || ctx.cleanups.len() != frame.cleanup_base {
+        return (sym_void(), ctx.fail_unsupported("incomplete_effect: cleanup depth mismatch"))
+    }
+    let pop = normal_scope_exit(st, frame.entered_guard)
+    ctx.add_vc("memory_pop", "resource_effects", "memory pop requires successful entry", e.span,
+        smt_implies(pop, frame.entered_guard))
+    ctx.add_vc("cleanup_order", "cleanup_order", "normal exit restores enclosing manager", e.span,
+        smt_implies(normal_scope_exit(st, entered), pop))
+    return (v, ctx)
+}
+
+fn execute_scope_cleanup(mut ctx: VerifyCtx, mut st: SymState, base: i64, block_id: u32, tail: SymVal) -> VerifyCtx {
+    while ctx.cleanups.len() > base {
+        let Some(action) = ctx.cleanups.pop() else { break }
+        if ctx.unsupported != "" { continue }
+        let mut run = normal_scope_exit(st, action.registration_guard)
+        if action.error_only {
+            let mut err = "false"
+            if st.has_ret && st.ret_val.ty.is_result {
+                err = smt_and(st.returned, smt_not(st.ret_val.expr))
+            }
+            if tail.ty.is_result && ctx.call_stack.len() > 0 {
+                let owner = ctx.hir.funcs.index_get(hir_i64(ctx.call_stack.index_get(ctx.call_stack.len() - 1)))
+                if ctx.hir.bodies.index_get(hir_i64(owner.body_id)).root_block == block_id {
+                    err = smt_or(err, smt_and(st.active(), smt_not(tail.expr)))
+                }
+            }
+            run = smt_and(run, err)
+        }
+        if run == "false" { continue }
+        let mut tmp = st.clone_state()
+        tmp.path_cond = run
+        tmp.returned = "false"
+        tmp.broken = "false"
+        tmp.continued = "false"
+        tmp.has_ret = false
+        let saved = ctx.in_cleanup
+        ctx.in_cleanup = true
+        let (_v, nc) = eval_expr(ctx, mut tmp, action.expr_id)
+        ctx = nc
+        ctx.in_cleanup = saved
+        if tmp.has_ret || tmp.broken != "false" || tmp.continued != "false" {
+            return ctx.fail_unsupported("incomplete_effect: control transfer in cleanup")
+        }
+        // Restore the pending exit without discarding cleanup writes or traps.
+        tmp.returned = st.returned
+        tmp.broken = st.broken
+        tmp.continued = st.continued
+        tmp.has_ret = st.has_ret
+        tmp.ret_val = st.ret_val
+        copy_state_into(mut st, tmp)
+        ctx.add_vc("defer_order", "cleanup_order", "defer executes after registration", action.span,
+            smt_implies(run, action.registration_guard))
+    }
+    return ctx
+}
+
 fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, VerifyCtx) {
     if expr_id == HIR_NONE || hir_i64(expr_id) >= ctx.hir.exprs.len() {
         return (sym_void(), ctx)
@@ -4388,7 +4520,8 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
     if e.kind == HIR_EXPR_UNSAFE && ctx.frame_depth > 0 {
         return (sym_void(), ctx.fail_unsupported("unsafe code invalidates exclusive borrow frame"))
     }
-    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_UNSAFE {
+    if e.kind == HIR_EXPR_WITH { return eval_with_expr(ctx, mut st, expr_id, e) }
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
         let (bv, end_st, nc) = eval_block(ctx, st.clone_state(), e.data0)
         ctx = nc
         copy_state_into(mut st, end_st)
@@ -5075,6 +5208,16 @@ fn eval_stmt(mut ctx: VerifyCtx, mut st: SymState, stmt_id: u32) -> (SymState, V
     }
     let s = ctx.hir.stmts.index_get(hir_i64(stmt_id))
     if s.kind == HIR_STMT_EMPTY || s.kind == HIR_STMT_ERROR { return (st, ctx) }
+    if s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+        if ctx.in_cleanup || hir_i64(s.data0) >= ctx.hir.exprs.len() {
+            return (st, ctx.fail_unsupported("incomplete_effect: recursive or missing cleanup"))
+        }
+        ctx.cleanups.push(CleanupAction {
+            stmt_id: stmt_id, expr_id: s.data0, registration_guard: st.active(),
+            error_only: s.kind == HIR_STMT_ERRDEFER, span: s.span,
+        })
+        return (st, ctx)
+    }
 
     if s.kind == HIR_STMT_TRUSTED_PREMISE {
         if ctx.quant_binders.len() > 0 {
@@ -5286,6 +5429,7 @@ fn eval_block(mut ctx: VerifyCtx, mut st: SymState, blk_id: u32) -> (SymVal, Sym
     if blk_id == HIR_NONE || hir_i64(blk_id) >= ctx.hir.blocks.len() {
         return (sym_void(), st, ctx)
     }
+    let cleanup_base = ctx.cleanups.len()
     let blk = ctx.hir.blocks.index_get(hir_i64(blk_id))
     let mut si: i64 = 0
     while si < hir_i64(blk.stmt_len) {
@@ -5313,11 +5457,20 @@ fn eval_block(mut ctx: VerifyCtx, mut st: SymState, blk_id: u32) -> (SymVal, Sym
     }
     ctx = flush_deferred_update_inv(ctx, mut st)
     if ctx.unsupported != "" { return (sym_void(), st, ctx) }
+    let mut result = sym_void()
     if blk.tail_expr != HIR_NONE {
         let (tv, nc) = eval_expr(ctx, mut st, blk.tail_expr)
-        return (tv, st, nc)
+        ctx = nc
+        result = tv
+        if ctx.cleanups.len() > cleanup_base && tv.prefix != "" {
+            let (snap, ns) = ctx.fresh_name("before_cleanup")
+            ctx = ns
+            copy_aggregate_fields(st, snap, tv.prefix)
+            result = rebase_sym_val_prefix(tv, tv.prefix, snap)
+        }
     }
-    return (sym_void(), st, ctx)
+    ctx = execute_scope_cleanup(ctx, mut st, cleanup_base, blk_id, result)
+    return (result, st, ctx)
 }
 
 // ── Top-Level Function Verification Condition Builder ─────────────────────────
@@ -6148,6 +6301,8 @@ fn pre_eval_ensures_olds(mut ctx: VerifyCtx, mut st: SymState, eid: u32, depth: 
 }
 
 fn destroy_verify_ctx_resources(ctx: VerifyCtx) -> void {
+    ctx.resources.drop()
+    ctx.cleanups.drop()
     ctx.active_inv_types.drop()
     ctx.script.destroy()
     destroy_pending_vcs(ctx.vcs)
@@ -6320,6 +6475,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         defer_update_inv_lid: HIR_NONE,
         deferred_inv_lid: HIR_NONE,
         deferred_inv_span: f.span,
+        resources: DomainVec[ResourceFrame].new(), cleanups: DomainVec[CleanupAction].new(), in_cleanup: false,
         inv_index: index, inv_paths: 0,
         active_inv_types: DomainVec[String].with_capacity(4),
         target_ptr_bits: target_ptr_bits,
