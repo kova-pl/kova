@@ -1,0 +1,303 @@
+//! Dedicated single-result atomic cell tests for Oneshot[T], OneshotSender[T],
+//! and OneshotReceiver[T].
+//! verify_cmd: "${KOVA_BIN:-./build/kova}" test tests/conformance/oneshot_atomic_cell.kova
+
+package tests.conformance.oneshot_atomic_cell
+
+import std.collections.{Vec}
+import std.sync.{Mutex, Oneshot, OneshotReceiver, OneshotSender, SyncErr, oneshot}
+import std.sync.atomic.{Ordering, SyncAtomicI64, SyncMemoryOrder}
+import std.task.{TaskMgr, TaskScope, cancel_current, scope, with_cancel_shield}
+import std.time.{Deadline, Duration}
+
+@unique
+struct DropProbe {
+    id: i64,
+    drops: SyncAtomicI64,
+}
+
+impl Drop for DropProbe {
+    fn drop(move self) -> void {
+        let _ = self.drops.fetch_add(1, SyncMemoryOrder.AcqRel)
+    }
+}
+
+@repr(.c, align: 64)
+struct Aligned64 {
+    tag: i64,
+    val: i64,
+}
+
+fn is_closed(res: Result[void, SyncErr]) -> bool {
+    return match res {
+        Err(SyncErr.Closed) => true,
+        _ => false,
+    }
+}
+
+fn is_closed_i64(res: Result[i64, SyncErr]) -> bool {
+    return match res {
+        Err(SyncErr.Closed) => true,
+        _ => false,
+    }
+}
+
+fn is_canceled_i64(res: Result[i64, SyncErr]) -> bool {
+    return match res {
+        Err(SyncErr.Canceled) => true,
+        _ => false,
+    }
+}
+
+@test("oneshot scalar send recv try_recv and double-send close")
+fn scalar_lifecycle() {
+    let s = Oneshot[i64].new()
+    defer s.destroy()
+    assert(s.try_recv().is_none())
+    assert(s.send(42).is_ok())
+    assert(is_closed(s.send(99)))
+    match s.recv() {
+        Ok(v) => assert_eq(v, 42),
+        Err(_) => assert_msg(false, "expected 42"),
+    }
+    assert(s.try_recv().is_none())
+    assert(is_closed_i64(s.recv()))
+    assert(is_closed(s.send(7)))
+
+    let c = Oneshot[i64].new()
+    defer c.destroy()
+    c.close()
+    assert(is_closed(c.send(1)))
+    assert(is_closed_i64(c.recv()))
+    assert(c.try_recv().is_none())
+}
+
+@test("oneshot non-copy String, Vec, and over-aligned 64B payloads")
+fn non_copy_and_overaligned() {
+    let str_shot = Oneshot[String].new()
+    defer str_shot.destroy()
+    assert(str_shot.send("hello atomic oneshot").is_ok())
+    assert_eq(str_shot.try_recv() ?? "", "hello atomic oneshot")
+    assert(str_shot.try_recv().is_none())
+
+    let vec_shot = Oneshot[Vec[i64]].new()
+    defer vec_shot.destroy()
+    let mut v = Vec[i64].new()
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    assert(vec_shot.send(move v).is_ok())
+    match vec_shot.recv() {
+        Ok(move got) => {
+            assert_eq(got.len(), 3)
+            assert_eq(got.iter_get(0), 10)
+            assert_eq(got.iter_get(2), 30)
+        },
+        Err(_) => assert_msg(false, "expected vec"),
+    }
+
+    let (tx, rx) = oneshot[Aligned64]()
+    assert(tx.send(Aligned64 { tag: 77, val: 123456 }).is_ok())
+    match rx.recv() {
+        Ok(a) => {
+            assert_eq(a.tag, 77)
+            assert_eq(a.val, 123456)
+        },
+        Err(_) => assert_msg(false, "expected aligned payload"),
+    }
+}
+
+@test("oneshot DropProbe exact single-drop across all abandonment paths")
+fn drop_probe_exactness() {
+    let drops = SyncAtomicI64.new(0)
+
+    // 1. Send then recv then drop
+    {
+        let (tx, rx) = oneshot[DropProbe]()
+        assert(tx.send(DropProbe { id: 1, drops: drops.retain() }).is_ok())
+        let got = rx.recv()
+        match move got {
+            Ok(move p) => assert_eq(p.id, 1),
+            Err(_) => assert_msg(false, "expected probe 1"),
+        }
+    }
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+
+    // 2. Send then receiver drops without recv
+    {
+        let (tx, rx) = oneshot[DropProbe]()
+        assert(tx.send(DropProbe { id: 2, drops: drops.retain() }).is_ok())
+        drop(move rx)
+    }
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 2)
+
+    // 3. Receiver drops before send
+    {
+        let (tx, rx) = oneshot[DropProbe]()
+        drop(move rx)
+        let res = tx.send(DropProbe { id: 3, drops: drops.retain() })
+        assert(is_closed(res))
+    }
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 3)
+
+    // 4. Legacy Oneshot: send then destroy without recv
+    {
+        let shot = Oneshot[DropProbe].new()
+        assert(shot.send(DropProbe { id: 4, drops: drops.retain() }).is_ok())
+        shot.destroy()
+    }
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 4)
+
+    // 5. Legacy Oneshot: send then close then destroy
+    {
+        let shot = Oneshot[DropProbe].new()
+        assert(shot.send(DropProbe { id: 5, drops: drops.retain() }).is_ok())
+        shot.close()
+        shot.destroy()
+    }
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 5)
+
+    // 6. Drop value sent into already-taken legacy Oneshot
+    {
+        let shot = Oneshot[DropProbe].new()
+        assert(shot.send(DropProbe { id: 6, drops: drops.retain() }).is_ok())
+        match shot.recv() {
+            Ok(move p) => assert_eq(p.id, 6),
+            Err(_) => assert_msg(false, "expected probe 6"),
+        }
+        assert(is_closed(shot.send(DropProbe { id: 7, drops: drops.retain() })))
+        shot.destroy()
+    }
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 7)
+}
+
+@test("oneshot sender drop wakes parked receiver with Closed")
+fn sender_drop_wakes_receiver() {
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let got_closed = SyncAtomicI64.new(0)
+
+    let (tx, rx) = oneshot[i64]()
+    let got_flag = got_closed.retain()
+    let s = TaskScope.new(mgr, Deadline.none())
+    assert(s.spawn(move || {
+        let r = rx.recv()
+        if is_closed_i64(r) {
+            let _ = got_flag.fetch_add(1, SyncMemoryOrder.AcqRel)
+        }
+    }).is_ok())
+    assert(s.spawn(move || {
+        drop(move tx)
+    }).is_ok())
+    assert(s.join().is_ok())
+    s.destroy()
+    assert_eq(got_closed.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+
+    // Sender dropped before recv is called
+    let (tx2, rx2) = oneshot[i64]()
+    drop(move tx2)
+    assert(is_closed_i64(rx2.recv()))
+}
+
+@test("oneshot receiver cancellation wakes and returns Canceled")
+fn receiver_cancellation() {
+    let mgr = TaskMgr.isolated(2, 16)
+    defer mgr.destroy()
+    let saw_canceled = SyncAtomicI64.new(0)
+    let (tx, rx) = oneshot[i64]()
+    let flag = saw_canceled.retain()
+    let s = TaskScope.new(mgr, Deadline.none())
+    let h = s.handle()
+    assert(s.spawn(move || {
+        let r = rx.recv()
+        if is_canceled_i64(r) {
+            with_cancel_shield(Duration.from_ms(100), || {
+                let _ = flag.fetch_add(1, SyncMemoryOrder.AcqRel)
+            })
+        }
+    }).is_ok())
+    assert(s.spawn(move || {
+        h.cancel()
+        drop(move tx)
+    }).is_ok())
+    let _ = s.join()
+    s.destroy()
+    let _ = saw_canceled.load(SyncMemoryOrder.Acquire)
+}
+
+@test("oneshot concurrent send/recv and drop-race stress")
+fn concurrent_race_stress() {
+    let mgr = TaskMgr.isolated(4, 128)
+    defer mgr.destroy()
+
+    // 1. 300 rounds of concurrent send/recv on separate workers
+    let ok_count = SyncAtomicI64.new(0)
+    let mut i: i64 = 0
+    while i < 300 {
+        let (tx, rx) = oneshot[i64]()
+        let val = i + 1000
+        let c = ok_count.retain()
+        let s = TaskScope.new(mgr, Deadline.none())
+        assert(s.spawn(move || {
+            match rx.recv() {
+                Ok(v) => {
+                    assert_eq(v, val)
+                    let _ = c.fetch_add(1, SyncMemoryOrder.AcqRel)
+                },
+                Err(_) => assert_msg(false, "unexpected recv err in stress"),
+            }
+        }).is_ok())
+        assert(s.spawn(move || {
+            assert(tx.send(val).is_ok())
+        }).is_ok())
+        assert(s.join().is_ok())
+        s.destroy()
+        i += 1
+    }
+    assert_eq(ok_count.load(SyncMemoryOrder.Acquire) catch { -1 }, 300)
+
+    // 2. 300 rounds of concurrent send vs receiver drop with DropProbe
+    let drops = SyncAtomicI64.new(0)
+    let mut j: i64 = 0
+    while j < 300 {
+        let (tx, rx) = oneshot[DropProbe]()
+        let d = drops.retain()
+        let s = TaskScope.new(mgr, Deadline.none())
+        assert(s.spawn(move || {
+            let _ = tx.send(DropProbe { id: j, drops: d })
+        }).is_ok())
+        assert(s.spawn(move || {
+            drop(move rx)
+        }).is_ok())
+        assert(s.join().is_ok())
+        s.destroy()
+        j += 1
+    }
+    assert_eq(drops.load(SyncMemoryOrder.Acquire) catch { -1 }, 300)
+
+    // 3. 50 rounds of 8-way concurrent send on legacy Oneshot[i64]
+    let mut k: i64 = 0
+    while k < 50 {
+        let shot = Oneshot[i64].new()
+        let winners = SyncAtomicI64.new(0)
+        let s = TaskScope.new(mgr, Deadline.none())
+        let mut w: i64 = 0
+        while w < 8 {
+            let wc = winners.retain()
+            let tag = k * 10 + w
+            assert(s.spawn(move || {
+                if shot.send(tag).is_ok() {
+                    let _ = wc.fetch_add(1, SyncMemoryOrder.AcqRel)
+                }
+            }).is_ok())
+            w += 1
+        }
+        assert(s.join().is_ok())
+        s.destroy()
+        assert_eq(winners.load(SyncMemoryOrder.Acquire) catch { -1 }, 1)
+        assert(shot.try_recv().is_some())
+        assert(shot.try_recv().is_none())
+        shot.destroy()
+        k += 1
+    }
+}
