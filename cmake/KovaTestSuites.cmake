@@ -2184,6 +2184,11 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_hotpatch_v2
         kova_rt_wasm_json_tests
         kova_obs_ring_tests
+        kova_obs_safepoint_tests
+        kova_obs_pool_tests
+        kova_obs_rotation_tests
+        kova_obs_persistence_tests
+        kova_obs_clock_tests
         kova_rt_sched_pressure_tests
         kova_rt_sched_deque_tests
         kova_rt_sched_timer_tests
