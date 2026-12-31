@@ -233,6 +233,9 @@ const char* keel_fs_os_temp_dir(int64_t fs);
  * advances it to the new inode. Negative status means published but not durable. */
 uintptr_t keel_fs_os_snapshot(int64_t fs, const char* path);
 void keel_fs_os_snapshot_drop(uintptr_t snapshot);
+int32_t keel_fs_os_kind_status(int64_t fs, const char* path);
+int32_t keel_fs_os_create_atomic(int64_t fs, const char* path, const char* content, uintptr_t* snapshot_out);
+int32_t keel_fs_os_remove_checked(int64_t fs, const char* path, uintptr_t snapshot, const char* expected);
 int32_t keel_fs_os_replace_checked(int64_t fs, const char* path, uintptr_t snapshot,
                                    const char* expected, const char* replacement);
 int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* content);

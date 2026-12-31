@@ -264,6 +264,21 @@ int32_t keel_fs_os_replace_checked(int64_t fs, const char *path, uintptr_t snaps
     (void)fs; (void)path; (void)snapshot; (void)expected; (void)replacement;
     return PAL_FS_UNSUPPORTED;
 }
+int32_t keel_fs_os_kind_status(int64_t fs, const char *path) {
+    (void)fs; (void)path;
+    return -PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_create_atomic(int64_t fs, const char *path, const char *content,
+                                 uintptr_t *snapshot_out) {
+    (void)fs; (void)path; (void)content;
+    if (snapshot_out) *snapshot_out = 0;
+    return PAL_FS_UNSUPPORTED;
+}
+int32_t keel_fs_os_remove_checked(int64_t fs, const char *path, uintptr_t snapshot,
+                                  const char *expected) {
+    (void)fs; (void)path; (void)snapshot; (void)expected;
+    return PAL_FS_UNSUPPORTED;
+}
 
 int64_t keel_fs_os_rename(int64_t fs, const char *from, const char *to) {
     (void)fs; (void)from; (void)to; return KEEL_IO_CLOSED;

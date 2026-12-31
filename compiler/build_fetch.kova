@@ -262,10 +262,15 @@ fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir:
     return Ok(void)
 }
 pub fn fetch_tree_digest(root: String, git: bool) -> Result[String, String] {
-    return fetch_package_digest(root, git)
+    return fetch_package_digest_staged(root, git, "", "")
 }
 
 fn fetch_package_digest(root: String, git: bool) -> Result[String, String] {
+    return fetch_package_digest_staged(root, git, "", "")
+}
+
+fn fetch_package_digest_staged(root: String, git: bool, staged_root: String,
+    staged_manifest: String) -> Result[String, String] {
     let real = fetch_package_root(root)?; let fs = BuildCacheFs.open(real) catch { return Err("cannot open dependency tree") }; defer fs.destroy()
     let parent = host_path_dirname(real); let leaf = host_path_basename(real)
     let handle = unsafe { keel_fs_os_open(parent) }
@@ -287,6 +292,12 @@ fn fetch_package_digest(root: String, git: bool) -> Result[String, String] {
     let framed = build_bytes(); defer framed.drop()
     build_append_text(framed, if git { "keel.package.tree.v1" } else { "keel.fetch.path.v1" }); i = 0
     while i < files.len() { let path = files.index_get(i)
+        if path == "mod.kova" && staged_root != "" && real == staged_root {
+            let size = staged_manifest.len(); let len = path.len()
+            build_append_text(framed, f"{len}:" + path + f"{size}:" + staged_manifest)
+            i += 1
+            continue
+        }
         let contents = fs.read_bytes(path, 1073741824) catch { return Err("cannot read dependency file: " + path) }
         defer contents.drop()
         if fetch_native_input(path) { fetch_check_native_header(contents, path)? }
@@ -685,6 +696,8 @@ struct FetchState {
     root_package: String = "", root_links_native: String = "",
     candidate_identity_error: String = "",
     allow_new_path_package: String = "",
+    staged_root: String = "",
+    staged_manifest: String = "",
     load_manifest: Option[fn(String) -> Result[FetchManifest, String]] = None,
 }
 pub struct LoadedDependencySources { pub manifest: DomainBuildManifest, pub sources: DomainVec[DependencySource], }
@@ -717,7 +730,7 @@ fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, hos
         if selected.error != "" { return Err(selected.error) }
         selected.path
     } else { build_cache_root_path(host_path_join(root, ".kova-cache"))? }
-    return Ok(FetchState { root_package: "", root_links_native: "", candidate_identity_error: "", allow_new_path_package: "", root: root, cache: cache, global: global, options: options, prior: prior,
+    return Ok(FetchState { root_package: "", root_links_native: "", candidate_identity_error: "", allow_new_path_package: "", staged_root: "", staged_manifest: "", root: root, cache: cache, global: global, options: options, prior: prior,
         result: FetchLock { entries: DomainVec[FetchLockEntry].new() }, sources: DomainVec[DependencySource].new(), candidate_sources: DomainVec[DependencySource].new(), candidate_entries: DomainVec[FetchLockEntry].new(), visiting: DomainVec[String].new(), selected: DomainVec[String].new(), links: DomainVec[ManifestEntry].new(),
         solver_requirements: DomainVec[solver.SolverRequirement].new(), solver_candidates: DomainVec[solver.SolverCandidate].new(), solver_candidate_identities: DomainVec[String].new(), grant_chain: DomainVec[String].new(), import_edges: DomainVec[FetchImportEdge].new(),
         load_manifest: None })
@@ -1044,7 +1057,7 @@ fn fetch_collect_one(state: FetchState, declaring: String, domain: DomainBuildMa
         let relative = if state.root == source { "." } else { path_relative(state.root, source) }
         entry.url = "path:" + (fetch_normal_path(relative)?)
         pin = fetch_pin(state, dep, entry.url)?
-        let hash = fetch_package_digest(source, false)?
+        let hash = fetch_package_digest_staged(source, false, state.staged_root, state.staged_manifest)?
         entry.hash = hash
         if state.options.offline {
             let mut missing_pin = false

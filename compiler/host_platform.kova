@@ -667,9 +667,47 @@ pub fn driver_tool_read(path: String) -> Result[String, String] {
 
 extern "C" fn keel_fs_os_snapshot(fs: i64, name: String) -> usize
 extern "C" fn keel_fs_os_snapshot_drop(address: usize)
+extern "C" fn keel_fs_os_kind_status(fs: i64, path: String) -> i32
+extern "C" fn keel_fs_os_create_atomic(fs: i64, name: String, content: String, snapshot_out: usize) -> i32
+extern "C" fn keel_fs_os_remove_checked(fs: i64, name: String, address: usize, expected: String) -> i32
 extern "C" fn keel_fs_os_replace_checked(fs: i64, name: String, address: usize, before: String, after: String) -> i32
 extern "C" fn keel_fs_os_exists(fs: i64, path: String) -> i64
 extern "C" fn keel_remove_file(path: String) -> i64
+
+pub struct DriverCreateResult {
+    pub status: i32,
+    pub snapshot: usize,
+}
+
+// Returns >0 for existing entry kind, 0 ONLY on confirmed NotFound, <0 on probe/symlink/permission error.
+pub fn driver_tool_entry_status(path: String) -> i32 {
+    let parent = host_path_dirname(path)
+    let fs = unsafe { keel_fs_os_open(parent) }
+    if fs == 0 { return -1 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_kind_status(fs, host_path_basename(path)) }
+}
+
+// Atomically creates a new file only if absent and returns its published snapshot identity.
+// Negative status means the file was published before parent directory sync failed.
+pub fn driver_tool_create_checked(path: String, content: String) -> DriverCreateResult {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return DriverCreateResult { status: 2, snapshot: 0 } }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    let slot = unsafe { calloc(1, 8) }
+    if slot == 0 { return DriverCreateResult { status: 2, snapshot: 0 } }
+    defer { unsafe { free(slot) } }
+    let status = unsafe { keel_fs_os_create_atomic(fs, host_path_basename(path), content, builtin.lossy_to[usize](slot)) }
+    let snap = unsafe { ptr_load[usize](builtin.lossy_to[usize](slot), 0) }
+    return DriverCreateResult { status: status, snapshot: snap }
+}
+
+pub fn driver_tool_remove_checked(path: String, address: usize, expected: String) -> i32 {
+    let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }
+    if fs == 0 { return 2 }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_remove_checked(fs, host_path_basename(path), address, expected) }
+}
 
 pub fn driver_tool_exists(path: String) -> bool {
     let fs = unsafe { keel_fs_os_open(host_path_dirname(path)) }

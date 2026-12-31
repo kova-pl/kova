@@ -283,13 +283,22 @@ pub struct HostFetchOutcome {
     pub package_count: i64,
 }
 
-fn hpb_refresh_lock_entries(lock: FetchLock, package_name: String) -> FetchLock {
-    if package_name == "" { return lock }
+fn hpb_vec_contains(items: DomainVec[String], value: String) -> bool {
+    let mut i = 0
+    while i < items.len() {
+        if items.index_get(i) == value { return true }
+        i += 1
+    }
+    return false
+}
+
+fn hpb_refresh_lock_entries_set(lock: FetchLock, refresh_packages: DomainVec[String]) -> FetchLock {
+    if refresh_packages.len() == 0 { return lock }
     let kept = DomainVec[FetchLockEntry].new()
     let mut i = 0
     while i < lock.entries.len() {
         let entry = lock.entries.index_get(i)
-        if entry.name == package_name {
+        if hpb_vec_contains(refresh_packages, entry.name) {
             fetch_lock_entry_destroy(entry)
         } else {
             kept.push(entry)
@@ -298,6 +307,127 @@ fn hpb_refresh_lock_entries(lock: FetchLock, package_name: String) -> FetchLock 
     }
     lock.entries.drop()
     return FetchLock { entries: kept }
+}
+
+fn hpb_lock_entry_root(owner: String, entry: FetchLockEntry) -> String {
+    if build_text_starts(entry.url, "path:") {
+        let rel = build_text_slice(entry.url, 5, entry.url.len())
+        return hpb_real(if rel == "." { owner } else { host_path_join(owner, rel) })
+    }
+    if entry.git_revision != "" {
+        let configured_opt = compile_session_config_from_env().global_cache
+        let opt = if configured_opt != "" { configured_opt } else { unsafe { keel_env_get("KEEL_GLOBAL_CACHE") } }
+        let global = build_cas_has_explicit_root() || (opt != "" && opt != "0" && opt != "false")
+        let cache = if global {
+            let selected = build_cas_resolve_root("", fetch_host_os())
+            if selected.error != "" { return "" }
+            selected.path
+        } else {
+            build_cache_root_path(host_path_join(owner, ".kova-cache")) catch { return "" }
+        }
+        if global && entry.hash != "" {
+            return hpb_real(cache + "/" + fetch_global_cache_relpath(entry.hash))
+        }
+        let base = cache + "/" + replace_all(entry.name, "/", "@") + "@" + entry.git_revision
+        let sub = if entry.subdir != "" { host_path_join(base, entry.subdir) } else { base }
+        return hpb_real(sub)
+    }
+    return ""
+}
+
+fn hpb_resolve_alias_to_package(manifest: DomainBuildManifest, alias: String) -> String {
+    let mut group = 0
+    while group < 3 {
+        let deps = hpb_dependency_group(manifest, group)
+        let mut i = 0
+        while i < deps.len() {
+            let dep = deps.index_get(i)
+            if dep.alias == alias && dep.package != "" { return dep.package }
+            i += 1
+        }
+        group += 1
+    }
+    return alias
+}
+
+// Computes the canonical preserved closure reachable from unaffected root
+// declarations (after resolving workspace inheritance and alias->package edges),
+// plus the complementary set of exclusively affected lockfile entries to refresh.
+pub fn hpb_compute_preserved_closure(owner: String, project_root: String, existing: FetchLock,
+    skip_package: String, preserved: DomainVec[String],
+    refresh_packages: DomainVec[String]) -> Result[void, String] {
+    let workspace = hpb_find_workspace(project_root)?
+    defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
+    let member_roots = DomainVec[String].new()
+    defer member_roots.drop()
+    if let Some(w) = workspace {
+        hpb_workspace_scope(w, HpbWorkspaceScope { libc_mode: "", all: true, packages: "" }, member_roots)?
+    } else {
+        member_roots.push(project_root)
+    }
+    let queue = DomainVec[String].new()
+    defer queue.drop()
+    for i in 0..member_roots.len() {
+        let mroot = member_roots.index_get(i)
+        let parsed = hpb_manifest(mroot, hpb_manifest_file(mroot), workspace)?
+        defer fetch_manifest_destroy(parsed)
+        let mut group = 0
+        while group < 3 {
+            let deps = hpb_dependency_group(parsed.manifest, group)
+            let mut j = 0
+            while j < deps.len() {
+                let pkg = deps.index_get(j).package
+                if pkg != "" && pkg != skip_package && !hpb_vec_contains(preserved, pkg) {
+                    preserved.push(pkg)
+                    queue.push(pkg)
+                }
+                j += 1
+            }
+            group += 1
+        }
+    }
+    let mut head = 0
+    while head < queue.len() {
+        let current = queue.index_get(head)
+        head += 1
+        let mut idx = -1
+        for i in 0..existing.entries.len() {
+            if existing.entries.index_get(i).name == current { idx = i; break }
+        }
+        if idx < 0 { continue }
+        let entry = existing.entries.index_get(idx)
+        let entry_root = hpb_lock_entry_root(owner, entry)
+        let mut parsed_opt: Option[FetchManifest] = None
+        if entry_root != "" && hpb_is_file(host_path_join(entry_root, "mod.kova")) {
+            let parsed = hpb_manifest(entry_root, "mod.kova", None) catch {
+                FetchManifest { manifest: domain_manifest_new(), git_sources: DomainVec[FetchGitSource].new() }
+            }
+            if parsed.manifest.name != "" { parsed_opt = Some(parsed) }
+            else { fetch_manifest_destroy(parsed) }
+        }
+        for j in 0..entry.dependencies.len() {
+            let dep_alias = entry.dependencies.index_get(j).name
+            let target_pkg = match parsed_opt {
+                Some(p) => hpb_resolve_alias_to_package(p.manifest, dep_alias),
+                None => dep_alias,
+            }
+            if target_pkg != "" && target_pkg != skip_package && !hpb_vec_contains(preserved, target_pkg) {
+                preserved.push(target_pkg)
+                queue.push(target_pkg)
+            }
+        }
+        if let Some(p) = parsed_opt { fetch_manifest_destroy(p) }
+    }
+    if skip_package != "" && !hpb_vec_contains(refresh_packages, skip_package) {
+        refresh_packages.push(skip_package)
+    }
+    for i in 0..existing.entries.len() {
+        let name = existing.entries.index_get(i).name
+        if name != "" && !hpb_vec_contains(preserved, name) && !hpb_vec_contains(refresh_packages, name) {
+            refresh_packages.push(name)
+        }
+    }
+    return Ok(void)
 }
 
 pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, String] {
@@ -313,6 +443,16 @@ pub fn host_fetch_project_mode(input: String, options: FetchOptions, write_lock:
 pub fn host_fetch_project_staged(input: String, options: FetchOptions, write_lock: bool,
     refresh_package: String, allow_new_path_package: String,
     staged_root: String, staged_manifest: String) -> Result[HostFetchOutcome, String] {
+    let refresh_set = DomainVec[String].new()
+    defer refresh_set.drop()
+    if refresh_package != "" { refresh_set.push(refresh_package) }
+    return host_fetch_project_staged_set(input, options, write_lock, refresh_set,
+        allow_new_path_package, staged_root, staged_manifest)
+}
+
+pub fn host_fetch_project_staged_set(input: String, options: FetchOptions, write_lock: bool,
+    refresh_packages: DomainVec[String], allow_new_path_package: String,
+    staged_root: String, staged_manifest: String) -> Result[HostFetchOutcome, String] {
     if options.update && options.offline { return Err("--update and --offline cannot be combined") }
     let dir = hpb_real(input)
     if dir == "" { return Err("cannot find project directory") }
@@ -326,11 +466,13 @@ pub fn host_fetch_project_staged(input: String, options: FetchOptions, write_loc
     if let Some(w) = workspace { hpb_workspace_scope(w, HpbWorkspaceScope { libc_mode: "", all: true, packages: "" }, roots)? }
     else { roots.push(owner) }
     let prior = fetch_prior(owner)?
-    let lock = hpb_refresh_lock_entries(prior, refresh_package)
+    let lock = hpb_refresh_lock_entries_set(prior, refresh_packages)
     defer fetch_lock_destroy(lock)
     fetch_validate_lock_oids(lock)?
     let mut state = hpb_fetch_state(owner, lock, options)?
     state.allow_new_path_package = allow_new_path_package
+    state.staged_root = staged_root
+    state.staged_manifest = staged_manifest
     defer fetch_state_destroy(state)
     state.load_manifest = Some(|root: String| {
         let member_workspace: Option[HpbWorkspace] = if hpb_contains(roots, root) { workspace } else { None }

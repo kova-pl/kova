@@ -1,7 +1,7 @@
 package rt.fs.atomic
 
 import rt.fs.beneath.{
-    CREATE, EXCLUSIVE, READ, UNSUPPORTED, WRITE, close_fd, keel_pal_fs_errno, keel_pal_fs_mkdir,
+    CREATE, EXCLUSIVE, READ, UNSUPPORTED, WRITE, close_fd, keel_pal_fs_errno, keel_pal_fs_link_exclusive, keel_pal_fs_mkdir,
     keel_pal_fs_rename, keel_pal_fs_sync, keel_pal_fs_unlink, path_beneath, posix_errno, posix_status,
     Info, info, regular, same_entry,
 }
@@ -357,6 +357,73 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
     }
     // An editor may still hold a writable descriptor after our last check.
     // Keep the displaced inode linked on both publication and rollback.
+    return -sync_parent_dir_fd(at.parent)
+}
+
+// Atomically creates a new regular file only if absent (hard-link of an fsynced
+// temporary inode), returning its published CheckedSnapshot through snapshot_out.
+// Negative return status means the target entry was published before directory sync failed.
+pub fn create_atomic(fs: usize, path: PathView, data: usize, size: usize, snapshot_out: usize) -> i32 {
+    if snapshot_out == 0 { return INVALID }
+    store[usize](snapshot_out, 0)
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    if data == 0 && size != 0 { return OTHER }
+    if !valid_range(0, size) { return LIMIT }
+    let target = walk(fs, path, false, false) catch error { return error }
+    defer walk_close(target)
+    let existing = kind(target)
+    if existing >= 0 { return BUSY }
+    if existing != -MISSING { return -existing }
+    let temp = create_temporary(target, target.leaf, false) catch error { return error }
+    defer release_temp(temp)
+    let mut status = transfer(temp.fd, 0, data, size, true, 0)
+    if status == OK {
+        status = unsafe { keel_pal_fs_chmod(temp.fd, 0x1a4) }
+    }
+    if status == OK { status = unsafe { keel_pal_fs_sync(temp.fd, 0) } }
+    if status == OK { status = verify_temp(target, temp) }
+    if status != OK {
+        let _ = discard(target, temp)
+        return status
+    }
+    let linked = keel_pal_fs_link_exclusive(target.parent, temp.name, target.leaf)
+    if linked != OK {
+        let _ = discard(target, temp)
+        return linked
+    }
+    let fallback = info(temp.fd, 0)
+    let _ = discard(target, temp)
+    let post = info(target.parent, target.leaf)
+    let use_pending = post.kind != 1
+    let created = if use_pending { fallback } else { post }
+    if created.kind != 1 { return -OTHER }
+    let snap_addr = unsafe { malloc(builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())) }
+    if snap_addr == 0 { return -OTHER }
+    store[CheckedSnapshot](snap_addr, CheckedSnapshot { state: created, pending_stat: use_pending })
+    store[usize](snapshot_out, snap_addr)
+    let synced = sync_parent_dir_fd(target.parent)
+    if synced != OK { return -synced }
+    return OK
+}
+
+// Removes a regular file only if its identity and full bytes still match the snapshot.
+pub fn remove_checked(fs: usize, path: PathView, address: usize, expected_text: usize) -> i32 {
+    if address == 0 || expected_text == 0 { return INVALID }
+    if !unsafe { keel_cap_require(FS_READ) } { return DENIED }
+    if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+    let at = walk(fs, path, false, false) catch error { return error }
+    defer walk_close(at)
+    let saved = load[CheckedSnapshot](address)
+    let status = entry_status(at, at.leaf, saved.state, expected_text, saved.pending_stat)
+    if status != OK { return status }
+    let fd = regular(at.root, at.parent, at.relative, at.leaf, at.leaf, READ)
+    if fd < 0 { return if fd == -builtin.to[i64](MISSING) { BUSY } else { OTHER } }
+    defer close_fd(fd)
+    let current = info(fd, 0)
+    if current.kind != 1 || !version(current, saved.state) ||
+        (!saved.pending_stat && current.changed != saved.state.changed) { return BUSY }
+    let unlinked = unsafe { keel_pal_fs_unlink(fd, at.parent, at.leaf, false) }
+    if unlinked != OK { return unlinked }
     return -sync_parent_dir_fd(at.parent)
 }
 
