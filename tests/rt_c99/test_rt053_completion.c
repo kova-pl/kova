@@ -110,8 +110,13 @@ extern bool kova_channel_completion_arm(keel_wait_op_t *, keel_task_ctx_t *);
 extern void kova_channel_completion_finish(keel_wait_op_t *);
 
 static void high_token(void) {
-    void *task = kova_sl_task_alloc(offsetof(keel_sl_task_layout_t, bytes));
+    keel_sl_sched_layout_t *sched = kova_sl_sched_alloc(sizeof(*sched), 1);
+    CHECK(sched);
+    keel_sl_task_layout_t *task = kova_sl_task_alloc_for_sched(sched, offsetof(keel_sl_task_layout_t, bytes));
     CHECK(task && kova_sl_tc_claim_scheduled(task));
+    task->sched = (uintptr_t)sched;
+    atomic_store(&task->run.state, 2); /* RUNNING in stackless.kova */
+    atomic_store(&task->run.wait_armed, 1);
     kova_sl_bind_ctx(task);
     keel_task_ctx_t *ctx = keel_sl_current_ctx();
     keel_wait_op_t op = {.token = (UINT64_C(1) << 48) + 7};
@@ -121,10 +126,13 @@ static void high_token(void) {
     CHECK(keel_wait_op_begin_park(&op));
     CHECK(keel_wait_op_try_complete(&op, KEEL_WAIT_COMPLETED, 3, 77));
     CHECK(keel_wait_op_finish_stackless(&op, false, false) == KEEL_WAIT_COMPLETED);
+    CHECK(!atomic_load(&task->run.wait_armed));
+    CHECK(atomic_load(&task->run.state) == 3); /* NOTIFIED */
     CHECK(op.winning_arm == 3 && op.result == 77);
     kova_channel_completion_finish(&op);
     kova_sl_unbind_ctx(task);
-    kova_sl_task_free(task);
+    kova_sl_task_free((void *)task);
+    kova_sl_sched_free(sched);
 }
 
 static void generated_channel(size_t capacity) {
