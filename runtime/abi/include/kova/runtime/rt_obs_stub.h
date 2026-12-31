@@ -206,6 +206,28 @@ typedef struct {
     keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX];
 } keel_obs_open_req_t;
 
+/* Extended scalar leases use the same 96-byte prefix. Flags and function_id
+ * are zero. FNV-1a-64 covers build_id[32], cost[0..56) and count instructions.
+ * The instance token authenticates the request separately. */
+#define KOVA_PROBE_COST_MAGIC UINT32_C(0x4252504b)
+typedef struct {
+    uint32_t magic;
+    uint16_t version, bytes;
+    uint32_t site_id, function_id;
+    uint32_t max_instructions, max_field_reads, max_traversal_nodes, max_bytes_read;
+    uint16_t max_call_depth, max_stack_bytes, vm_instruction_count, flags;
+    uint64_t allowed_fields, sensitive_fields, plan_fingerprint;
+} kova_probe_cost_v1_t;
+
+typedef struct {
+    keel_obs_auth_t auth;
+    uint8_t idempotency_key[16];
+    uint64_t ttl_ns;
+    uint32_t site_id, count;
+    kova_probe_cost_v1_t cost;
+    keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX];
+} keel_obs_open_v1_t;
+
 typedef struct {
     uint64_t lease_id;
     uint64_t expires_mono_ns;
@@ -303,6 +325,7 @@ typedef struct {
 typedef union {
     keel_obs_auth_t auth;
     keel_obs_open_req_t open;
+    keel_obs_open_v1_t open_v1;
     keel_obs_poll_req_t poll;
     keel_obs_close_req_t close;
     keel_obs_lease_t lease;
@@ -359,8 +382,8 @@ void keel_obs_destroy(keel_obs_stub_t *stub);
 void keel_obs_worker_tick(keel_obs_stub_t *stub, uint32_t worker_id);
 keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
                                      keel_obs_event_rec_t event);
-/* Tick and emit a generation-1 event with {tag, worker, 1} fields. Map the
- * worker to a ring only when a lease is active. */
+/* Tick and emit a generation-1 event with {tag, worker, 1} fields. Reject
+ * out-of-range worker IDs instead of aliasing another producer. */
 keel_obs_emit_result_t keel_obs_emit_tagged(keel_obs_stub_t *stub, int64_t worker,
                                            int64_t tag, uint32_t site_id);
 

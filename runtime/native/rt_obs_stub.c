@@ -86,6 +86,9 @@ _Static_assert(KOVA_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE) 
                "worker publication and ring indexes must be lock-free");
 _Static_assert(sizeof(keel_obs_tier0_site_t) == 8, "manifest site layout");
 _Static_assert(offsetof(keel_obs_open_req_t, plan) == 96, "open lease prefix layout");
+_Static_assert(sizeof(kova_probe_cost_v1_t) == 64 && offsetof(keel_obs_open_v1_t, cost) == 96 &&
+               offsetof(keel_obs_open_v1_t, plan) == 160 && sizeof(keel_obs_open_v1_t) == 672,
+               "bounded scalar plan layout");
 _Static_assert(offsetof(keel_obs_page_t, records) == 8, "ring page prefix layout");
 _Static_assert(sizeof(keel_obs_read_state_t) == sizeof(uint32_t), "read window state layout");
 _Static_assert(offsetof(keel_obs_read_page_t, count) + sizeof(uint32_t) ==

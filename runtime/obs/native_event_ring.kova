@@ -1,8 +1,8 @@
 // Native SPSC rings and worker-side lease publication.
 package rt.obs.native_event_ring
 
-import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_load_u64, atomic_store_u64, atomic_fence_acq_rel}
-import rt.obs.pred_vm.{NativePredInsn, eval_native_plan}
+import rt.atomic.{atomic_exchange_u32, atomic_load_u32, atomic_store_u32, atomic_load_u64, atomic_store_u64, atomic_fence_acq_rel}
+import rt.obs.pred_vm.{NativePredInsn, eval_verified_plan}
 
 @repr(.c)
 pub struct NativeEvent {
@@ -35,6 +35,9 @@ const PUBLISHED: i64 = 8
 const TAIL: i64 = 16
 const ATTEMPTS: i64 = 20
 const PAGE_UNITS: i64 = 24
+const PLAN_UNITS: i64 = 28
+const REMAINING_UNITS: i64 = 32
+const REMAINING_BYTES: i64 = 40
 
 const INACTIVE: u32 = 0
 const FILTERED: u32 = 1
@@ -95,7 +98,12 @@ pub fn set_worker_page_units(worker: i64, units: u32) -> void {
     unsafe { ptr_store[u32](worker + PAGE_UNITS, 0, units) }
 }
 
-pub fn reset_worker(worker: i64, attempts: u32, pages: u32) -> void {
+pub fn reset_worker(worker: i64, attempts: u32, pages: u32, units: u32) -> void {
+    unsafe {
+        ptr_store[u32](worker + PLAN_UNITS,0,units)
+        ptr_store[u64](worker + REMAINING_UNITS,0,builtin.to[u64](attempts)*32)
+        ptr_store[u64](worker + REMAINING_BYTES,0,builtin.to[u64](attempts)*64)
+    }
     unsafe { ptr_store[u32](worker + ATTEMPTS, 0, attempts) }
     set_worker_page_units(worker, pages)
     atomic_store_u64(builtin.lossy_to[usize](worker + PUBLISHED), 0, .Relaxed)
@@ -104,6 +112,8 @@ pub fn reset_worker(worker: i64, attempts: u32, pages: u32) -> void {
 }
 
 fn enter_plan(stub: i64, worker: i64) -> u32 {
+    // An overlapping producer must never clear another reader's announcement.
+    if atomic_exchange_u32(builtin.lossy_to[usize](worker + READING_PLAN),1) != 0 { return 0xffffffff }
     atomic_store_u32(builtin.lossy_to[usize](worker + READING_PLAN), 1, .SeqCst)
     return active_site(stub)
 }
@@ -122,7 +132,9 @@ pub fn tick_native_worker(stub: i64, id: u32) -> void {
 fn tick_active_worker(stub: i64, id: u32) -> void {
     if id >= worker_count(stub) { return }
     let worker = worker_address(stub, id)
-    if enter_plan(stub, worker) != 0 && native_now(stub) >= unsafe { ptr_load[u64](stub + EXPIRES, 0) } {
+    let site = enter_plan(stub,worker)
+    if site == 0xffffffff { return }
+    if site != 0 && native_now(stub) >= unsafe { ptr_load[u64](stub + EXPIRES, 0) } {
         publish_site(stub, 0)
     }
     leave_plan(worker)
@@ -142,15 +154,27 @@ fn emit_to_ring(stub: i64, worker: i64, id: u32, initial_event: NativeEvent) -> 
         publish_site(stub, 0)
         return INACTIVE
     }
-    unsafe { ptr_store[u32](worker + ATTEMPTS, 0, attempts - 1) }
-    if attempts == 1 {
+    let cost = builtin.to[u64](unsafe { ptr_load[u32](worker+PLAN_UNITS,0) })
+    let units = unsafe { ptr_load[u64](worker+REMAINING_UNITS,0) }
+    let bytes = unsafe { ptr_load[u64](worker+REMAINING_BYTES,0) }
+    if cost == 0 || units < cost || bytes < 64 {
+        atomic_store_u32(builtin.lossy_to[usize](worker + EXHAUSTED),1,.Relaxed)
+        return THROTTLED
+    }
+    // Reserve the worst case before touching the VM, including failed matches.
+    unsafe {
+        ptr_store[u32](worker + ATTEMPTS, 0, attempts - 1)
+        ptr_store[u64](worker+REMAINING_UNITS,0,units-cost)
+        ptr_store[u64](worker+REMAINING_BYTES,0,bytes-64)
+    }
+    if attempts == 1 || units-cost < cost || bytes == 64 {
         atomic_store_u32(builtin.lossy_to[usize](worker + EXHAUSTED), 1, .Relaxed)
     }
     let projection = unsafe { ptr_load[u32](stub + PROJECTION, 0) }
     for i in 0..3 {
         if (projection & ((1 as u32) << builtin.lossy_to[u32](i))) == 0 { event.fields[i] = 0 }
     }
-    if !eval_native_plan(ptr.from_addr[*const NativePredInsn](builtin.lossy_to[usize](stub + PLAN)),
+    if !eval_verified_plan(ptr.from_addr[*const NativePredInsn](builtin.lossy_to[usize](stub + PLAN)),
         unsafe { ptr_load[u32](stub + PLAN_COUNT, 0) },
         event.fields) {
         return FILTERED
@@ -179,13 +203,16 @@ pub fn emit_active_event(stub: i64, id: u32, event: NativeEvent, site: u32) -> u
     atomic_fence_acq_rel()
     let worker = worker_address(stub, id)
     if worker_exhausted(worker) { return THROTTLED }
-    let result = if enter_plan(stub, worker) == event.site_id { emit_to_ring(stub, worker, id, event) } else { INACTIVE }
+    let current = enter_plan(stub,worker)
+    if current == 0xffffffff { return THROTTLED }
+    let result = if current != 0 && current == event.site_id { emit_to_ring(stub, worker, id, event) } else { INACTIVE }
     leave_plan(worker)
     return result
 }
 
 pub fn emit_tagged_active_event(stub: i64, worker: i64, tag: i64, site_id: u32) -> u32 {
-    let id = builtin.truncate[u32](worker) % worker_count(stub)
+    if worker < 0 || worker >= builtin.to[i64](worker_count(stub)) { return INACTIVE }
+    let id = builtin.lossy_to[u32](worker)
     tick_active_worker(stub, id)
     let site = active_site(stub)
     if site == 0 || site != site_id { return INACTIVE }

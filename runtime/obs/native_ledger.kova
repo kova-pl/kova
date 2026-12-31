@@ -6,7 +6,7 @@ import rt.obs.native_event_ring.{EXPIRES, PLAN_COUNT, PROJECTION, PLAN, WORKERS,
     WORKER_COUNT, RING_CAPACITY, READ_DONE,
     native_copy, native_now, active_site, publish_site, worker_count, worker_address, workers_quiescent,
     worker_exhausted, worker_page_units, set_worker_page_units, reset_worker, ring_drops, read_native_ring}
-import rt.obs.pred_vm.{NativePredInsn, verify_native_plan}
+import rt.obs.pred_vm.{native_plan_units}
 import rt.obs.wire.{LEASE_FRESH, LEASE_REPLAYED}
 
 // Native state offsets are asserted beside the PAL allocation in rt_obs_stub.c.
@@ -221,7 +221,18 @@ fn open_lease(stub: i64, body: i64, input: u32, out: i64, now: u64) -> NativeRes
     if now == MAX_U64 { return status(UNAVAILABLE) }
     if input < OPEN_PREFIX { return status(BAD_REQUEST) }
     let count = read_u32(body + 92)
-    if count > 32 || input != OPEN_PREFIX + count * 16 { return status(BAD_REQUEST) }
+    if count == 0 || count > 32 { return status(BAD_REQUEST) }
+    let legacy = OPEN_PREFIX + count*16
+    if input != legacy && input != legacy+64 { return status(BAD_REQUEST) }
+    let site = read_u32(body + 88)
+    if site == 0 || site > SITE_COUNT { return status(BAD_REQUEST) }
+    let anchor = unsafe { keel_obs_pal_sites() } + builtin.to[i64](site - 1) * 8
+    let allowed = builtin.to[u64](unsafe { ptr_load[u8](anchor, 6) })
+    let sensitive = builtin.to[u64](unsafe { ptr_load[u8](anchor, 7) })
+    let descriptor = if input == legacy { 0 } else { body+96 }
+    let source_plan = if input == legacy { body+96 } else { body+160 }
+    let units = native_plan_units(source_plan,count,site,allowed,sensitive,descriptor,stub)
+    if units == 0 { return status(BAD_REQUEST) }
 
     let active = active_site(stub)
     let used = read_u32(stub + USED_KEYS)
@@ -242,18 +253,11 @@ fn open_lease(stub: i64, body: i64, input: u32, out: i64, now: u64) -> NativeRes
         (!probe && now < read_u64(stub + NEXT_ADMIT)) || used == MAX_KEYS {
         return status(DENIED)
     }
-    let site = read_u32(body + 88)
     let ttl = read_u64(body + 80)
     let probe_window = read_u64(stub + PROBE_WINDOW)
-    if site == 0 || site > SITE_COUNT || ttl == 0 || ttl > read_u64(stub + MAX_TTL) || (probe && ttl < probe_window) {
+    if ttl == 0 || ttl > read_u64(stub + MAX_TTL) || (probe && ttl < probe_window) {
         return status(BAD_REQUEST)
     }
-    let sites = unsafe { keel_obs_pal_sites() }
-    let anchor = sites + builtin.to[i64](site - 1) * 8
-    let allowed = builtin.to[u64](unsafe { ptr_load[u8](anchor, 6) })
-    let sensitive = builtin.to[u64](unsafe { ptr_load[u8](anchor, 7) })
-    let source_plan = body + builtin.to[i64](OPEN_PREFIX)
-    if !verify_native_plan(ptr.from_addr[*const NativePredInsn](builtin.lossy_to[usize](source_plan)), count, allowed, sensitive) { return status(BAD_REQUEST) }
     if !workers_quiescent(stub) { return status(UNAVAILABLE) }
     if read_u32(stub + RINGS_LIVE) == 0 {
         if !unsafe { keel_obs_pal_warm(stub) } { return status(UNAVAILABLE) }
@@ -266,10 +270,11 @@ fn open_lease(stub: i64, body: i64, input: u32, out: i64, now: u64) -> NativeRes
     for i in 0..builtin.to[i64](worker_count(stub)) {
         let attempts = if !probe { attempt_budget } else if i == 0 { probe_budget / 2 } else { 0 as u32 }
         let pages = if !probe { page_budget } else if i == 0 { probe_budget - attempts } else { 0 as u32 }
-        reset_worker(worker_address(stub, builtin.lossy_to[u32](i)), attempts, pages)
+        reset_worker(worker_address(stub, builtin.lossy_to[u32](i)), attempts, pages, units)
     }
 
-    write_u32(stub + PROJECTION, builtin.truncate[u32](allowed & ~sensitive))
+    let projection = if descriptor != 0 { read_u64(descriptor+40) } else { allowed & ~sensitive }
+    write_u32(stub + PROJECTION, builtin.truncate[u32](projection))
     write_u32(stub + PLAN_COUNT, count)
     native_copy(stub + PLAN, source_plan, builtin.to[usize](count) * 16)
     let expires = native_deadline(now, if probe { probe_window } else { ttl })
