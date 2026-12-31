@@ -18,7 +18,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_ADD, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_DYN_CALL, CBPIR_OP_FN_ADDR,
     CBPIR_OP_INVOKE,
-    CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SIZEOF, CBPIR_OP_STORE,
+    CBPIR_OP_LE, CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SIZEOF, CBPIR_OP_STORE,
     CBPIR_OP_SELECT_WAIT, CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV,
     CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
     CBPIR_OP_UNREACHABLE,
@@ -242,22 +242,36 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
 
     let p_ctx = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 0, 0, 0)
     let p_out = b.emit(CBPIR_OP_PARAM, 0, plan.ret_ptr_type_id, cf_u32(1 + plen), 0, 0)
+    let mut allocation = CBPIR_NONE
+    if in_place {
+        allocation = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, cf_u32(2 + plen), 0, 0)
+    }
     let sz_raw = b.emit(CBPIR_OP_SIZEOF, 0, abi.t_u64, plan.frame_type_id, 0, 0)
+    let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
+    let align_pad: u64 = if ty.align > 16 { builtin.to[u64](ty.align) } else { 0 }
+    if 15 + align_pad >= 0xFFFFFFFF {
+        return Err("pir_coro_split: coroutine frame alignment exceeds u32::MAX")
+    }
     let mask15: u64 = 15
+    // Validate before alignment arithmetic, allocation, frame writes, or ctx publication.
+    let max_sz_raw: u64 = (0xFFFFFFFF - align_pad) & ~mask15
+    let size_ok_bb = b.new_block(); let size_fail_bb = b.new_block()
+    b.branch(b.emit(CBPIR_OP_LE, 0, abi.t_bool, sz_raw, b.c_scalar(pool, max_sz_raw, abi.t_u64)?, 0), size_ok_bb, size_fail_bb, abi.t_void)
+
+    b.set_block(size_fail_bb)
+    emit_alloc_fail_trap(pool, abi, b, fatal_trap_fn, "coroutine frame size exceeds u32::MAX")?
+
+    b.set_block(size_ok_bb)
     let sz_aligned = b.emit(CBPIR_OP_BIT_AND, 0, abi.t_u64,
         b.emit(CBPIR_OP_ADD, 0, abi.t_u64, sz_raw, b.c_scalar(pool, 15, abi.t_u64)?, 0),
         b.c_scalar(pool, ~mask15, abi.t_u64)?, 0)
-
-    let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
     let reservation = if ty.align > 16 {
-        b.emit(CBPIR_OP_ADD, 0, abi.t_u64, sz_aligned, b.c_scalar(pool, builtin.to[u64](ty.align), abi.t_u64)?, 0)
+        b.emit(CBPIR_OP_ADD, 0, abi.t_u64, sz_aligned, b.c_scalar(pool, align_pad, abi.t_u64)?, 0)
     } else { sz_aligned }
     let c0_u32 = b.c_scalar(pool, 0, abi.t_u32)?
     let c_null = b.c_scalar(pool, 0, abi.t_ptr_void)?
-    let mut allocation = CBPIR_NONE
     let mut alloc_flg = CBPIR_NONE
     if in_place {
-        allocation = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, cf_u32(2 + plen), 0, 0)
         alloc_flg = b.c_scalar(pool, KOVA_CORO_HDR_EMBEDDED, abi.t_u32)?
     } else {
         let flags_alloca = b.emit(CBPIR_OP_ALLOCA, 0, abi.t_ptr_u32, 0, 0, 0)
