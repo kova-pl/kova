@@ -940,6 +940,54 @@ static void kova_obs_start(void) {
     }
 }
 
+static void snapshot_push(obs_snapshot_t *snap, kova_obs_record_t rec) {
+    kova_obs_decoded_snapshot_t *out = snap->out;
+    if (out->count == out->capacity) {
+        const kova_obs_record_t *old = &out->slots[snap->head];
+        if (old->event_kind == KOVA_OBS_EV_TIME_EPOCH) snap->first_epoch = old->arg0;
+    } else ++out->count;
+    out->slots[snap->head] = rec;
+    if (++snap->head == out->capacity) snap->head = 0;
+    if (rec.event_kind == KOVA_OBS_EV_TIME_EPOCH) snap->epoch = rec.arg0;
+}
+
+void obs_snapshot_append(obs_snapshot_t *snap, const kova_obs_header_v3_t *f,
+                         uint32_t ordinal, kova_obs_record_t record) {
+    if (!snap->out->capacity) return;
+    if (!ordinal) {
+        uint64_t anchor = f->retained.valid ? f->retained.epoch_ticks : 0;
+        if (!snap->out->count) snap->first_epoch = snap->epoch = anchor;
+        else if (anchor != snap->epoch && record.event_kind != KOVA_OBS_EV_TIME_EPOCH)
+            snapshot_push(snap, (kova_obs_record_t){.event_kind=KOVA_OBS_EV_TIME_EPOCH,
+                .arg0=anchor, .flags=anchor ? 0 : KOVA_OBS_TIME_UNKNOWN});
+    }
+    if (!snap->epoch && record.event_kind != KOVA_OBS_EV_TIME_EPOCH)
+        record.flags |= KOVA_OBS_TIME_UNKNOWN;
+    snapshot_push(snap, record);
+}
+
+static void reverse_records(kova_obs_record_t *slots, size_t n) {
+    for (size_t i = 0; i < n / 2; ++i) {
+        kova_obs_record_t tmp = slots[i];
+        slots[i] = slots[n-1-i];
+        slots[n-1-i] = tmp;
+    }
+}
+
+void obs_snapshot_finish(obs_snapshot_t *snap) {
+    kova_obs_decoded_snapshot_t *out = snap->out;
+    if (!out->count) return;
+    if (snap->head && snap->head < out->count) {
+        reverse_records(out->slots, snap->head);
+        reverse_records(out->slots + snap->head, out->count - snap->head);
+        reverse_records(out->slots, out->count);
+    }
+    if (out->header.origin_ticks != snap->first_epoch) {
+        out->header.origin_ticks = snap->first_epoch;
+        out->header.origin_unix_ns = 0;
+    }
+}
+
 // Compatibility inspection is restricted to quiescent workers. Pin the
 // current epoch to prevent recycling during the ordered copy.
 bool kova_obs_ring_read_worker_snapshot(uint32_t id, kova_obs_decoded_snapshot_t *out) {
@@ -949,29 +997,25 @@ bool kova_obs_ring_read_worker_snapshot(uint32_t id, kova_obs_decoded_snapshot_t
     if (w) {
         out->header = w->header;
         out->count = 0;
-        uint64_t before = UINT64_MAX;
-        for (uint32_t n = 0; n < obs.depth && out->count < out->capacity; ++n) {
+        obs_snapshot_t snap = {.out=out};
+        uint64_t after = 0;
+        for (uint32_t n = 0; n < obs.depth && out->capacity; ++n) {
             obs_segment_t *best = NULL;
             for (uint32_t j = 0; j < obs.depth; ++j) {
                 obs_segment_t *s = w->segments[j];
                 uint32_t state = atomic_load(&s->state);
                 if (state == OBS_SEG_FREE || state == OBS_SEG_RETIRED) continue;
-                if (s->frame.segment_gen < before && (!best || s->frame.segment_gen > best->frame.segment_gen))
+                if (s->frame.segment_gen > after && (!best || s->frame.segment_gen < best->frame.segment_gen))
                     best = s;
             }
             if (!best) break;
-            before = best->frame.segment_gen;
-            uint32_t i = best->head;
-            for (uint32_t j = 0; j < best->frame.record_count && out->count < out->capacity; ++j) {
-                if (!i) i = obs.slots;
-                out->slots[out->count++] = best->records[--i];
+            after = best->frame.segment_gen;
+            for (uint32_t j = 0; j < best->frame.record_count; ++j) {
+                uint32_t i = best->frame.record_count == obs.slots ? obs_index(best, j) : j;
+                obs_snapshot_append(&snap, &best->frame, j, best->records[i]);
             }
         }
-        for (size_t i = 0; i < out->count / 2; ++i) {
-            kova_obs_record_t tmp = out->slots[i];
-            out->slots[i] = out->slots[out->count-1-i];
-            out->slots[out->count-1-i] = tmp;
-        }
+        obs_snapshot_finish(&snap);
     }
     kova_obs_reader_release(r);
     return w != NULL;

@@ -81,6 +81,23 @@ int main(void) {
     kova_obs_record_t late = {.event_kind=0x1002};
     kova_obs_emit_at(now-1,&late,NULL,NULL);
     assert(w->lost == 1 && w->header.next_seq == 8193);
+    // Push the oldest marker out, leaving its event as the retained prefix.
+    kova_obs_emit_at(now+1, &late, NULL, NULL);
+    uint64_t segment = s->frame.segment_gen, anchor = s->frame.retained.epoch_ticks;
+    assert(anchor == now - UINT64_C(0xf0000000)*127);
+    kova_obs_unbind_v3();
     kova_obs_reader_release(reader);
+    assert(kova_obs_ring_freeze(0, 0, NULL));
+    kova_obs_record_t records[256];
+    kova_obs_header_v3_t frame;
+    assert(kova_obs_bundle_read_frame(obs.path, 0, segment, &frame, records, 256));
+    assert(frame.retained.valid && frame.retained.epoch_ticks == anchor);
+    assert(records[0].event_kind == 0x1002 && !records[0].delta_ticks);
+    kova_obs_decoded_snapshot_t snap = {.slots=records, .capacity=256};
+    assert(kova_obs_ring_decode_file(obs.path, &snap) && snap.header.origin_ticks == anchor);
+    snap.capacity = 1;
+    assert(kova_obs_ring_decode_file(obs.path, &snap) && snap.count == 1);
+    assert(snap.header.origin_ticks == now && records[0].delta_ticks == 1);
+    assert(kova_obs_ring_read_worker_snapshot(0, &snap) && snap.header.origin_ticks == now);
     kova_obs_ring_test_reset();
 }

@@ -577,6 +577,33 @@ static bool validate_bundle(FILE *file, kova_obs_bundle_header_t *h,
     return coverage && end == h->file_bytes;
 }
 
+bool kova_obs_bundle_read_frame(const char *path, uint32_t worker, uint64_t segment_gen,
+                                kova_obs_header_v3_t *header, kova_obs_record_t *slots, size_t capacity) {
+    if (!path || !header || (!slots && capacity)) return false;
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    kova_obs_bundle_header_t h;
+    kova_obs_bundle_entry_t *entries = NULL;
+    bool ok = false;
+    if (validate_bundle(file, &h, &entries)) {
+        for (uint32_t i = 0; i < h.entry_count; ++i) {
+            const kova_obs_bundle_entry_t *e = entries+i;
+            if (e->type != 1 || e->worker_id != worker) continue;
+            kova_obs_header_v3_t f;
+            if (fseek(file, (long)e->offset, SEEK_SET) || fread(&f, sizeof(f), 1, file) != 1) break;
+            if (f.segment_gen != segment_gen) continue;
+            if (slots && (f.record_count > capacity ||
+                fread(slots, sizeof(*slots), f.record_count, file) != f.record_count)) break;
+            *header = f;
+            ok = true;
+            break;
+        }
+    }
+    free(entries);
+    fclose(file);
+    return ok;
+}
+
 static bool read_worker(const char *path, uint32_t worker, bool single, kova_obs_decoded_snapshot_t *out) {
     if (!path || !out || (out->capacity && !out->slots)) return false;
     FILE *file = fopen(path,"rb");
@@ -584,6 +611,7 @@ static bool read_worker(const char *path, uint32_t worker, bool single, kova_obs
     kova_obs_bundle_header_t h;
     kova_obs_bundle_entry_t *entries = NULL;
     bool ok = false;
+    obs_snapshot_t snap = {.out=out};
     out->count = 0;
     if (!validate_bundle(file, &h, &entries)) goto done;
     if (single) {
@@ -607,19 +635,16 @@ static bool read_worker(const char *path, uint32_t worker, bool single, kova_obs
         out->header = f.base;
         ok = true;
         if (!out->capacity) continue;
-        size_t take = f.record_count < out->capacity ? f.record_count : out->capacity;
-        size_t keep = out->capacity - take;
-        if (out->count > keep) {
-            memmove(out->slots, out->slots+out->count-keep, keep*32);
-            out->count = keep;
+        for (uint32_t j = 0; j < f.record_count; ++j) {
+            kova_obs_record_t record;
+            if (fread(&record, sizeof(record), 1, file) != 1) {
+                ok = false;
+                goto done;
+            }
+            obs_snapshot_append(&snap, &f, j, record);
         }
-        if (fseek(file,(long)((f.record_count-take)*32),SEEK_CUR) ||
-            fread(out->slots + out->count,32,take,file) != take) {
-            ok = false;
-            break;
-        }
-        out->count += take;
     }
+    if (ok) obs_snapshot_finish(&snap);
 done:
     free(entries);
     fclose(file);
