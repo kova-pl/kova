@@ -12,6 +12,11 @@ pub fn watch_latency(latency_ns: u64, order_cents: i64) -> bool {
     if order_cents > 1000000 && latency_ns > 5000000 { return true }
     return false
 }
+struct Quote { bid: i64, ask: i64 }
+@obs_probe
+pub fn select_price(q: Quote, buy: bool) -> i64 {
+    if buy { return q.ask } else { return q.bid }
+}
 @obs_probe
 pub fn bounded() -> bool { for i in 0..16 {} ; return true }
 @obs_probe
