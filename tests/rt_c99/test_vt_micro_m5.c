@@ -114,9 +114,49 @@ static void test_m5_bug9_completion_latch_race(void) {
     printf("  [OK] m5_bug9_completion_latch_race\n");
 }
 
+/* ============================================================
+ * Checkpoint 2: M5-BUG-7 preserve poisoned lock ownership
+ * ============================================================ */
+extern uint64_t keel_carrier_current_owner_id(void);
+
+static void test_m5_bug7_preserve_poisoned_ownership(void) {
+    keel_mutex_t mtx;
+    keel_mutex_init(&mtx);
+    CHECK(keel_mutex_lock(&mtx));
+    keel_mutex_mark_poisoned(&mtx);
+    /* Ownership and cleanup registration must remain intact until unlock! */
+    CHECK(atomic_load_explicit(&mtx.poisoned, memory_order_acquire) == true);
+    CHECK(atomic_load_explicit(&mtx.locked, memory_order_acquire) == 1);
+    CHECK(mtx.cleanup.armed != 0u);
+    CHECK(atomic_load_explicit(&mtx.owner_task_id_gen, memory_order_acquire) ==
+          keel_carrier_current_owner_id());
+    keel_mutex_unlock(&mtx);
+    CHECK(atomic_load_explicit(&mtx.locked, memory_order_acquire) == 0);
+    CHECK(mtx.cleanup.armed == 0u);
+    CHECK(atomic_load_explicit(&mtx.poisoned, memory_order_acquire) == true);
+    CHECK(!keel_mutex_lock(&mtx));
+
+    keel_rwlock_t rw;
+    keel_rwlock_init(&rw);
+    CHECK(keel_rwlock_write_lock(&rw));
+    keel_rwlock_mark_poisoned(&rw);
+    CHECK(atomic_load_explicit(&rw.poisoned, memory_order_acquire) == true);
+    CHECK(atomic_load_explicit(&rw.state, memory_order_acquire) == -1);
+    CHECK(rw.cleanup.armed != 0u);
+    keel_rwlock_write_unlock(&rw);
+    CHECK(atomic_load_explicit(&rw.state, memory_order_acquire) == 0);
+    CHECK(rw.cleanup.armed == 0u);
+    CHECK(atomic_load_explicit(&rw.poisoned, memory_order_acquire) == true);
+    CHECK(!keel_rwlock_read_lock(&rw));
+    CHECK(!keel_rwlock_write_lock(&rw));
+
+    printf("  [OK] m5_bug7_preserve_poisoned_ownership\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
+    test_m5_bug7_preserve_poisoned_ownership();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }
