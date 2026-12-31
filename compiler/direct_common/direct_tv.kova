@@ -7,6 +7,7 @@ import stage1.direct_common.direct_obj.{ObjUnit}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.verify.proof_api.{DirectOperationReceipt, TvCoverage, key_field}
 import stage1.pir.cbpir_format.{CBPIR_OP_ADD, CBPIR_OP_SUB, CBPIR_FLAG_NO_OVERFLOW}
+import std.text.{byte_at, byte_len}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
 
 pub struct DirectSite {
@@ -14,6 +15,8 @@ pub struct DirectSite {
     pub architecture: String,
     pub symbol: String,
     pub section: String,
+    pub function_offset: i64,
+    pub registers: i64,
     pub offset: i64,
     pub end: i64,
     pub opcode: u16,
@@ -75,11 +78,217 @@ pub fn direct_decode(code: DomainBytes, arch: String, start: i64, end: i64, op: 
         (word(code, start + 20) & 0xfc000000) == 0x94000000 && word(code, start + 24) == 0xd4200060
 }
 
+// The direct writers emit small, little-endian relocatable objects. Reject
+// unsupported layouts instead of inferring ownership from a byte search.
+fn half(obj: DomainBytes, p: i64) -> i64 {
+    return byte(obj, p) | (byte(obj, p + 1) << 8)
+}
+
+fn small64(obj: DomainBytes, p: i64) -> i64 {
+    if word(obj, p + 4) != 0 { return -1 }
+    return word(obj, p)
+}
+
+fn named(obj: DomainBytes, p: i64, end: i64, name: String) -> bool {
+    let n = byte_len(name)
+    if p < 0 || p + n >= end || end > obj.len() || byte(obj, p + n) != 0 { return false }
+    for i in 0..n { if byte(obj, p + i) != byte_at(name, i) { return false } }
+    return true
+}
+
+fn overlaps(site: DirectSite, start: i64, size: i64) -> bool {
+    return start < site.end && start + size > site.offset
+}
+
+fn contains_site(site: DirectSite, base: i64, size: i64) -> bool {
+    return base >= 0 && size > 0 && site.offset >= base && site.end <= base + size
+}
+
+fn elf_owner(obj: DomainBytes, site: DirectSite) -> bool {
+    if site.section != ".text" || byte(obj, 4) != 2 || byte(obj, 5) != 1 || half(obj, 16) != 1 ||
+        half(obj, 18) != (if site.architecture == "aarch64" { 183 } else { 62 }) || half(obj, 58) != 64 { return false }
+    let sh = small64(obj, 40)
+    let count = half(obj, 60)
+    let names = half(obj, 62)
+    if sh < 64 || sh + count * 64 > obj.len() || names >= count { return false }
+    let strings = small64(obj, sh + names * 64 + 24)
+    let limit = strings + small64(obj, sh + names * 64 + 32)
+    let mut text: i64 = 0
+    let mut base: i64 = 0
+    let mut table: i64 = 0
+    for i in 1..count {
+        let h = sh + i * 64
+        if word(obj, h + 4) == 2 {
+            if table != 0 { return false }
+            table = h
+        }
+        if !named(obj, strings + word(obj, h), limit, ".text") { continue }
+        if text != 0 || word(obj, h + 4) != 1 || (word(obj, h + 8) & 6) != 6 { return false }
+        text = i
+        base = small64(obj, h + 24)
+        let size = small64(obj, h + 32)
+        if base + size > obj.len() || !contains_site(site, base, size) { return false }
+    }
+    if text == 0 || table == 0 || small64(obj, table + 56) != 24 { return false }
+    for i in 1..count {
+        let h = sh + i * 64
+        let kind = word(obj, h + 4)
+        if word(obj, h + 44) != text || (kind != 4 && kind != 9) { continue }
+        let off = small64(obj, h + 24)
+        let size = small64(obj, h + 32)
+        if kind != 4 || off < 0 || size < 0 || off + size > obj.len() || size % 24 != 0 ||
+            small64(obj, h + 56) != 24 { return false }
+        for j in 0..(size / 24) {
+            let rel = off + j * 24
+            let target = small64(obj, rel)
+            let ty = word(obj, rel + 8)
+            let width: i64 = if site.architecture == "aarch64" && ty != 257 { 4 }
+                else if ty == 2 || ty == 4 { 4 } else { 8 }
+            if target < 0 || overlaps(site, base + target, width) { return false }
+        }
+    }
+    let link = word(obj, table + 40)
+    if link >= count { return false }
+    let strtab = small64(obj, sh + link * 64 + 24)
+    let end = strtab + small64(obj, sh + link * 64 + 32)
+    let syms = small64(obj, table + 24)
+    let size = small64(obj, table + 32)
+    if syms < 0 || size < 0 || size % 24 != 0 || syms + size > obj.len() { return false }
+    let mut found = false
+    for i in 0..(size / 24) {
+        let s = syms + i * 24
+        if half(obj, s + 6) != text || (byte(obj, s + 4) & 15) != 2 { continue }
+        let addr = small64(obj, s + 8)
+        let len = small64(obj, s + 16)
+        if named(obj, strtab + word(obj, s), end, site.symbol) {
+            if found || addr != site.function_offset || !contains_site(site, base + addr, len) { return false }
+            found = true
+        } else if addr != site.function_offset && overlaps(site, base + addr, len) { return false }
+    }
+    return found
+}
+
+// Mach-O and COFF omit function sizes. Bound a definition by the next
+// defined symbol in the same text section, ignoring COFF auxiliary records.
+fn native_owner(obj: DomainBytes, site: DirectSite, mach: bool) -> bool {
+    let mut text: i64 = 0
+    let mut base: i64 = 0
+    let mut size: i64 = 0
+    let mut relocs: i64 = 0
+    let mut nrel: i64 = 0
+    let mut syms: i64 = 0
+    let mut count: i64 = 0
+    let mut strings: i64 = 0
+    let mut limit: i64 = 0
+    if mach {
+        if site.section != "__text" || site.architecture != "aarch64" || word(obj, 4) != 0x0100000c ||
+            word(obj, 12) != 1 || word(obj, 32) != 0x19 || word(obj, 96) == 0 ||
+            !named(obj, 104, 120, "__text") || !named(obj, 120, 136, "__TEXT") || small64(obj, 136) != 0 { return false }
+        text = 1
+        base = word(obj, 152)
+        size = small64(obj, 144)
+        relocs = word(obj, 160)
+        nrel = word(obj, 164)
+        let mut cmd: i64 = 32
+        for _ in 0..word(obj, 16) {
+            let len = word(obj, cmd + 4)
+            if len < 8 || cmd + len > obj.len() { return false }
+            if word(obj, cmd) == 2 {
+                if syms != 0 || len != 24 { return false }
+                syms = word(obj, cmd + 8)
+                count = word(obj, cmd + 12)
+                strings = word(obj, cmd + 16)
+                limit = strings + word(obj, cmd + 20)
+            }
+            cmd += len
+        }
+    } else {
+        if site.section != ".text" || site.architecture != "x86_64" || half(obj, 0) != 0x8664 || half(obj, 16) != 0 { return false }
+        for i in 0..half(obj, 2) {
+            let h = 20 + 40 * i
+            if !named(obj, h, h + 8, ".text") { continue }
+            if text != 0 || (word(obj, h + 36) & 0x20000000) == 0 { return false }
+            text = i + 1
+            size = word(obj, h + 16)
+            base = word(obj, h + 20)
+            relocs = word(obj, h + 24)
+            nrel = half(obj, h + 32)
+            if nrel == 65535 { return false }
+        }
+        syms = word(obj, 8)
+        count = word(obj, 12)
+        strings = syms + count * 18
+        limit = strings + word(obj, strings)
+    }
+    let stride: i64 = if mach { 16 } else { 18 }
+    let step: i64 = if mach { 8 } else { 10 }
+    if text == 0 || base + size > obj.len() || !contains_site(site, base, size) ||
+       syms == 0 || syms + count * stride > strings || limit > obj.len() ||
+       relocs + nrel * step > obj.len() || (nrel > 0 && relocs == 0) { return false }
+    for j in 0..nrel {
+        let r = relocs + j * step
+        let off = word(obj, r)
+        let width: i64 = if mach { 1 << ((byte(obj, r + 7) >> 1) & 3) }
+            else if half(obj, r + 8) == 1 { 8 } else { 4 }
+        if off >= size || overlaps(site, base + off, width) { return false }
+    }
+    let mut found = false
+    let mut i: i64 = 0
+    while i < count {
+        let s = syms + i * stride
+        i += if mach { 1 } else { 1 + byte(obj, s + 17) }
+        if i > count { return false }
+        if mach {
+            if byte(obj, s + 5) != text || (byte(obj, s + 4) & 0x0e) != 0x0e { continue }
+        } else if half(obj, s + 12) != text || half(obj, s + 14) != 32 { continue }
+        let addr = if mach { small64(obj, s + 8) } else { word(obj, s + 8) }
+        if addr < 0 || (addr > site.function_offset && base + addr < site.end) { return false }
+        let name = if mach && (byte(obj, s + 4) & 1) != 0 { "_" + site.symbol } else { site.symbol }
+        let matches = if mach { named(obj, strings + word(obj, s), limit, name) }
+            else if word(obj, s) == 0 { named(obj, strings + word(obj, s + 4), limit, name) }
+            else { named(obj, s, s + 8, name) }
+        if matches {
+            if found || addr != site.function_offset || base + addr > site.offset { return false }
+            found = true
+        }
+    }
+    return found
+}
+
+fn owns_interval(obj: DomainBytes, site: DirectSite) -> bool {
+    if site.function_offset < 0 || site.function_offset > site.offset || obj.len() < 64 { return false }
+    if word(obj, 0) == 0x464c457f { return elf_owner(obj, site) }
+    return native_owner(obj, site, word(obj, 0) == 0xfeedfacf)
+}
+
+// Capture allocation results independently of instruction encoding. x86
+// arithmetic reads and overwrites the first register (two-address form).
+pub fn direct_registers(dst: u8, lhs: u8, rhs: u8) -> i64 {
+    return builtin.to[i64](dst) | (builtin.to[i64](lhs) << 8) | (builtin.to[i64](rhs) << 16)
+}
+
+fn operands_match(obj: DomainBytes, site: DirectSite) -> bool {
+    if site.architecture == "aarch64" {
+        let inst = word(obj, site.offset)
+        let dst = inst & 31
+        let lhs = (inst >> 5) & 31
+        let rhs = (inst >> 16) & 31
+        return lhs != 31 && rhs != 31 && site.registers == (dst | (lhs << 8) | (rhs << 16))
+    }
+    let first = byte(obj, site.offset)
+    let rex = if (first & 0xf0) == 0x40 { first } else { 0 }
+    let modrm = byte(obj, site.offset + (if rex == 0 { 1 } else { 2 }))
+    let dst = (modrm & 7) | ((rex & 1) << 3)
+    let rhs = ((modrm >> 3) & 7) | ((rex & 4) << 1)
+    return site.registers == (dst | (dst << 8) | (rhs << 16))
+}
+
 pub fn direct_record_operation(obj: DomainBytes, site: DirectSite) -> DirectOperationReceipt {
     let digest = blake3_hex_bytes(domain_byte_string(obj))
     let kind = f"{site.opcode}/{site.width}/{site.signed}/{site.checked}"
     let ok = site.operation_id != "" && site.symbol != "" && (site.section == ".text" || site.section == "__text") &&
-        direct_decode(obj, site.architecture, site.offset, site.end, site.opcode, site.width, site.signed, site.checked)
+        direct_decode(obj, site.architecture, site.offset, site.end, site.opcode, site.width, site.signed, site.checked) &&
+        operands_match(obj, site) && owns_interval(obj, site)
     let mut bytes = ""
     if ok {
         if let Ok(interval) = obj.slice_copy(site.offset, site.end) {
@@ -88,11 +297,12 @@ pub fn direct_record_operation(obj: DomainBytes, site: DirectSite) -> DirectOper
         }
     }
     let binding = key_field(site.operation_id) + key_field(site.architecture) + key_field(site.symbol) +
-        key_field(site.section) + f"{site.offset}/{site.end}/" + kind
+        key_field(site.section) + f"{site.function_offset}/{site.registers}/{site.offset}/{site.end}/" + kind
     // Hash the full object including relocation and symbol tables. Changing
     // a relocated call destination must invalidate even identical code bytes.
     return DirectOperationReceipt { operation_id: site.operation_id,
         emitted_operation_id: blake3_hex("direct/v1/" + binding + digest), backend: "direct",
+        function_offset: site.function_offset, registers: site.registers,
         architecture: site.architecture, symbol: site.symbol, section: site.section, start_offset: site.offset,
         end_offset: site.end, relocation_digest: blake3_hex("object/" + digest + binding),
         instruction_digest: bytes, byte_digest: digest, check_kind: kind, checked_sequence: site.checked,
@@ -102,7 +312,8 @@ pub fn direct_record_operation(obj: DomainBytes, site: DirectSite) -> DirectOper
 pub fn direct_validate_operation(obj: DomainBytes, site: DirectSite, receipt: DirectOperationReceipt) -> bool {
     if receipt.validation != TvCoverage.Validated || receipt.backend != "direct" { return false }
     let r = direct_record_operation(obj, site)
-    return r.validation == TvCoverage.Validated && r.operation_id == receipt.operation_id &&
+    return r.validation == TvCoverage.Validated && r.registers == receipt.registers &&
+        r.function_offset == receipt.function_offset && r.operation_id == receipt.operation_id &&
         r.emitted_operation_id == receipt.emitted_operation_id && r.architecture == receipt.architecture &&
         r.symbol == receipt.symbol && r.section == receipt.section && r.start_offset == receipt.start_offset &&
         r.end_offset == receipt.end_offset && r.relocation_digest == receipt.relocation_digest &&
@@ -112,8 +323,10 @@ pub fn direct_validate_operation(obj: DomainBytes, site: DirectSite, receipt: Di
 
 // ObjUnit owns the recorder for exactly one CGU. Slot zero is reserved by
 // intern_cstr. Keep candidate offsets until prologues and branches are fixed.
+pub const DIRECT_INTERVAL_SIZE: i64 = 8
+
 pub fn direct_note_interval(unit: ObjUnit, start: i64, end: i64, op: u16, bits: i64,
-                            signed: bool, result: u32) {
+                            signed: bool, result: u32, registers: i64) {
     let log = unit.counters
     log.push(unit.text.len())
     log.push(start)
@@ -122,6 +335,7 @@ pub fn direct_note_interval(unit: ObjUnit, start: i64, end: i64, op: u16, bits: 
     log.push(bits)
     log.push(if signed { 1 } else { 0 })
     log.push(builtin.to[i64](result))
+    log.push(registers)
 }
 
 // x64 generates the body before the final frame size is known.
@@ -131,7 +345,7 @@ pub fn direct_rebase_intervals(unit: ObjUnit, first: i64, prologue: i64) {
     while i < log.len() {
         log.index_set(i + 1, log.index_get(i + 1) + prologue)
         log.index_set(i + 2, log.index_get(i + 2) + prologue)
-        i += 7
+        i += DIRECT_INTERVAL_SIZE
     }
 }
 
@@ -154,7 +368,7 @@ pub fn direct_text_offset(obj: DomainBytes, code: DomainBytes) -> Option[i64] {
 
 pub fn direct_unit_site(unit: ObjUnit, arch: String, section: String, base: i64, i: i64) -> Option[DirectSite] {
     let log = unit.counters
-    if i < 1 || i + 7 > log.len() { return None }
+    if i < 1 || i + DIRECT_INTERVAL_SIZE > log.len() { return None }
     let fn_offset = log.index_get(i)
     let start = fn_offset + log.index_get(i + 1)
     let end = fn_offset + log.index_get(i + 2)
@@ -165,6 +379,7 @@ pub fn direct_unit_site(unit: ObjUnit, arch: String, section: String, base: i64,
     for sym in unit.syms {
         if sym.offset != fn_offset || sym.size == 0 || end > sym.offset + sym.size { continue }
         return Some(DirectSite { operation_id: direct_result_key(sym.name, result, op),
+            function_offset: fn_offset, registers: log.index_get(i + 7),
             architecture: arch, symbol: sym.name, section: section, offset: base + start, end: base + end,
             opcode: op, width: width, signed: signed, checked: false })
     }

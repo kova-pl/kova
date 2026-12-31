@@ -25,22 +25,14 @@ fn direct_bytes() {
     defer obj.drop()
     let bytes: [12]u8 = [0x4c, 1, 0xd0, 0x0f, 0x81, 2, 0, 0, 0, 0x0f, 0x0b, 9]
     for b in bytes { obj.push_byte(b) catch { assert(false); return } }
-    let mut site = DirectSite { architecture: "x86_64", operation_id: "op", symbol: "caller",
-        section: ".text", offset: 0, end: 11, opcode: CBPIR_OP_ADD, width: 64, signed: true, checked: true }
-    let receipt = direct_record_operation(obj, site)
-    assert(direct_validate_operation(obj, site, receipt))
-    for i in 0..12 {
-        obj.set(i, bytes[i] ^ 1) catch { assert(false); return }
-        assert(!direct_validate_operation(obj, site, receipt))
-        obj.set(i, bytes[i]) catch { assert(false); return }
-    }
-    site.width = 32
-    if let TvCoverage.Uncovered = direct_record_operation(obj, site).validation {} else { assert(false) }
-    site.width = 64
-    site.signed = false
-    assert(!direct_validate_operation(obj, site, receipt))
-    site.architecture = "wasm32"
-    if let TvCoverage.Uncovered = direct_record_operation(obj, site).validation {} else { assert(false) }
+    assert(direct_decode(obj, "x86_64", 0, 11, CBPIR_OP_ADD, 64, true, true))
+    assert(!direct_decode(obj, "x86_64", 0, 11, CBPIR_OP_ADD, 32, true, true))
+    assert(!direct_decode(obj, "x86_64", 0, 11, CBPIR_OP_ADD, 64, false, true))
+    let site = DirectSite { architecture: "x86_64", operation_id: "op", symbol: "caller",
+        function_offset: 0, registers: direct_registers(0, 0, 10), section: ".text",
+        offset: 0, end: 11, opcode: CBPIR_OP_ADD, width: 64, signed: true, checked: true }
+    // Correct instruction bytes without an object owner cannot earn a receipt.
+    assert(direct_record_operation(obj, site).validation == TvCoverage.Uncovered)
 }
 
 @test("ARM64 add and sub have distinct encodings and register widths")
@@ -419,6 +411,14 @@ fn chained_routes() {
     assert_eq(calls, 2)
 }
 
+fn write_word(obj: DomainBytes, at: i64, value: i64) {
+    let mut v = value
+    for i in 0..4 {
+        obj.set(at + i, builtin.truncate[u8](v)) catch { assert(false); return }
+        v = v >> 8
+    }
+}
+
 @test("SysV and Win64 record repeated operations at distinct finalized PCs")
 fn x64_intervals() -> Result[void, String] {
     let exports = PkgExports.new("")
@@ -435,7 +435,7 @@ fn x64_intervals() -> Result[void, String] {
     }
     let blob = hir_emit_cbpir(h, false)?
     defer blob.drop()
-    for target in [DirectTarget.LinuxX86_64, DirectTarget.WindowsX86_64] {
+    for target in [DirectTarget.LinuxX86_64, DirectTarget.WindowsX86_64, DirectTarget.LinuxAarch64, DirectTarget.MacOsArm64] {
         let receipts = DomainVec[DirectOperationReceipt].new()
         defer receipts.drop()
         let obj = direct_emit_recorded(blob, DirectLowerOptions { target: target, source_name: "sample.kova",
@@ -444,7 +444,29 @@ fn x64_intervals() -> Result[void, String] {
         }
         defer obj.drop()
         assert_eq(receipts.len(), 2)
-        for r in receipts { assert(r.validation == TvCoverage.Validated) }
+        for r in receipts {
+            assert_msg(r.validation == TvCoverage.Validated, target.error_prefix() + " unvalidated")
+            let mut site = DirectSite { architecture: r.architecture, operation_id: r.operation_id,
+                function_offset: r.function_offset, registers: r.registers, symbol: r.symbol, section: r.section,
+                offset: r.start_offset, end: r.end_offset, opcode: CBPIR_OP_SUB, width: 64, signed: true, checked: false }
+            assert(direct_validate_operation(obj, site, r))
+            site.registers = site.registers ^ 65536
+            assert(direct_record_operation(obj, site).validation == TvCoverage.Uncovered)
+            site.registers = r.registers
+            if target.is_macho() {
+                let mutant = obj.slice_copy(0, obj.len()) catch { return Err("cannot copy object") }
+                defer mutant.drop()
+                let reloc = mutant.len()
+                for _ in 0..8 { mutant.push_byte(0) catch { return Err("cannot append relocation") } }
+                write_word(mutant, 160, reloc)
+                write_word(mutant, 164, 1)
+                write_word(mutant, reloc, site.offset - le(mutant, 152, 4))
+                write_word(mutant, reloc + 4, 0x04000001)
+                assert(direct_record_operation(mutant, site).validation == TvCoverage.Uncovered)
+            }
+            site.symbol = "unrelated"
+            assert(direct_record_operation(obj, site).validation == TvCoverage.Uncovered)
+        }
         assert(receipts.index_get(0).operation_id != receipts.index_get(1).operation_id)
         assert(receipts.index_get(0).end_offset <= receipts.index_get(1).start_offset)
     }

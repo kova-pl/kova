@@ -188,8 +188,21 @@ fn main() {}
         self.assertEqual(doc["object_digests"], [doc["artifact_digest"]])
         self.assertTrue(all(row["backend"] == "direct" for row in doc["rows"]))
         obj = bytearray((self.root / "sample.o").read_bytes())
-        obj[int(doc["rows"][0]["backend_location"].split("/")[-2])] ^= 1
-        self.assertNotEqual(doc["artifact_digest"], digest(bytes(obj)))
+        row = doc["rows"][0]
+        symbol, section, function, registers, start, end = row["backend_location"].split("/")
+        arm = doc["target_triple"].startswith(("aarch64", "arm64"))
+        # Flip Rm or ModRM.reg while preserving the opcode.
+        obj[int(start) + 2] ^= 1 if arm else 8
+        (self.root / "tampered.o").write_bytes(obj)
+        result = subprocess.run(
+            [KOVA, "test", Path(__file__).with_name("receipt_test.kova")],
+            capture_output=True, text=True, timeout=240,
+            env=dict(os.environ, KOVA_RECEIPT_ROOT=str(self.root),
+                     KOVA_RECEIPT_ARCH="aarch64" if arm else "x86_64",
+                     KOVA_RECEIPT_ID=row["operation_id"], KOVA_RECEIPT_SYMBOL=symbol,
+                     KOVA_RECEIPT_FUNCTION=function, KOVA_RECEIPT_REGISTERS=registers,
+                     KOVA_RECEIPT_SECTION=section, KOVA_RECEIPT_START=start, KOVA_RECEIPT_END=end))
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-2000:])
 
 
 if __name__ == "__main__":
