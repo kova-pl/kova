@@ -68,6 +68,9 @@ static void exercise(size_t capacity, bool send, int action) {
     else if (action == CANCEL) CHECK(kova_sl_wait_wake_cancel(task));
     if (action != SHUTDOWN) {
         CHECK(keel_sl_sched_wait_idle(sched, 0) == 1);
+    }
+    keel_sl_sched_destroy(sched);
+    if (action != SHUTDOWN) {
         CHECK(p.results == 1);
         CHECK(p.status == (action == MATCH ? KEEL_WAIT_OK :
                           action == CLOSE ? KEEL_SYNC_WAIT_CLOSED : KEEL_SYNC_WAIT_CANCELED));
@@ -79,7 +82,6 @@ static void exercise(size_t capacity, bool send, int action) {
             }
         }
     }
-    keel_sl_sched_destroy(sched);
     keel_mpmc_chan_close(p.ch);
     keel_mpmc_chan_destroy(p.ch);
 }

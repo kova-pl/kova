@@ -22,6 +22,9 @@ static _Atomic unsigned recycled;
 static _Atomic unsigned published;
 static void* owner;
 static uint64_t generation;
+enum { NORMAL, EXHAUST, BEFORE_LINK, CLOSE_FIRST, CANCEL_FIRST, MATCH_FIRST, SHUTDOWN };
+static int scenario;
+extern void kova_sl_mark_canceled(void*);
 
 static void await_flag(bool* flag) {
     struct timespec until;
@@ -31,6 +34,10 @@ static void await_flag(bool* flag) {
 }
 
 static void hook(rt053_hook_t point, void* task, uint64_t gen) {
+    if (point == RT053_H_ARM_CAS && scenario == BEFORE_LINK)
+        kova_sl_mark_canceled(task); /* No blocking under the channel lock. */
+    if (point == RT053_H_CHANNEL_LINKED && scenario == EXHAUST)
+        ((keel_sl_task_layout_t*)task)->run.budget = 0;
     if (point == RT053_H_PRE_PUBLISH) atomic_fetch_add(&published, 1);
     if (point == RT053_H_PRE_RECYCLE) atomic_fetch_add(&recycled, 1);
     if (point == RT053_H_POST_COMMIT) {
@@ -53,6 +60,15 @@ static void hook(rt053_hook_t point, void* task, uint64_t gen) {
     generation = gen;
     reached = true;
     pthread_cond_broadcast(&changed);
+    if (scenario == SHUTDOWN) {
+        pthread_mutex_unlock(&gate);
+        uint64_t until = keel_monotonic_now_ns() + UINT64_C(5000000000);
+        while (!kova_sl_task_is_force_destroy(task)) {
+            CHECK(keel_monotonic_now_ns() < until);
+            keel_wait_spin_yield();
+        }
+        return;
+    }
     await_flag(&proceed);
     departed = true;
     pthread_cond_broadcast(&changed);
@@ -72,8 +88,15 @@ static int32_t poll_wait(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     Probe* p = (Probe*)h;
     CHECK(atomic_fetch_add(&p->polling, 1) == 0);
     if (!h->state++) {
-        CHECK(kova_chan1_sl_wait(ctx, p->channel, 42, &p->value, p->op != 0,
-                                 p->op == 2, NULL, 0, &p->status, NULL));
+        keel_coro_frame_hdr_t* child = kova_chan1_sl_wait(ctx, p->channel, 42, &p->value, p->op != 0,
+                                 p->op == 2, NULL, 0, &p->status, NULL);
+        if (scenario == BEFORE_LINK) {
+            CHECK(!child && p->status == KEEL_SYNC_WAIT_CANCELED);
+            atomic_fetch_add(&p->results, 1);
+            atomic_fetch_sub(&p->polling, 1);
+            return KEEL_POLL_READY;
+        }
+        CHECK(child);
         atomic_fetch_sub(&p->polling, 1);
         return KEEL_POLL_TAILCALL;
     }
@@ -114,9 +137,24 @@ static void exercise(int op, rt053_hook_t point, unsigned leases, bool delay) {
 #else
     CHECK(!keel_sl_sched_spawn_frame(sched, init, &p, NULL));
 #endif
+    if (scenario == BEFORE_LINK) {
+        CHECK(keel_sl_sched_wait_idle(sched, 0) == 1);
+        keel_sl_sched_destroy(sched);
+        CHECK(p.results == 1 && recycled == 1 && published == 1);
+        rt053_set_hook(NULL);
+        kova_chan1_destroy(p.channel);
+        return;
+    }
     pthread_mutex_lock(&gate);
     await_flag(&reached);
     pthread_mutex_unlock(&gate);
+    if (scenario == SHUTDOWN) {
+        keel_sl_sched_destroy(sched);
+        CHECK(recycled == 1 && !p.polling && p.results <= 1);
+        rt053_set_hook(NULL);
+        kova_chan1_destroy(p.channel);
+        return;
+    }
     bool early = point != RT053_H_POST_COMMIT;
     bool immediate = point == RT053_H_CHANNEL_LINKED;
     for (unsigned i = 0; i < leases; ++i) {
@@ -133,8 +171,21 @@ static void exercise(int op, rt053_hook_t point, unsigned leases, bool delay) {
     CHECK(!held && registered == 1);
     if (!immediate) CHECK(kova_sl_pressure_frames(raw) == ((sizeof(p) + 15u) & ~15u));
     int64_t val = 0;
-    CHECK(kova_chan1_try_op(p.channel, !op, false, 42, &val) == 1);
+    int expected = KEEL_WAIT_OK;
+    if (scenario == CLOSE_FIRST) {
+        kova_chan1_close(p.channel);
+        expected = KEEL_SYNC_WAIT_CLOSED;
+    } else if (scenario == CANCEL_FIRST) {
+        CHECK(kova_sl_task_cancel_atomic(owner, false));
+        expected = KEEL_SYNC_WAIT_CANCELED;
+    }
+    int32_t peer = kova_chan1_try_op(p.channel, !op, false, 42, &val);
+    if (expected == KEEL_WAIT_OK || op) CHECK(peer == KEEL_WAIT_OK);
     if (op) CHECK(val == 17);
+    if (scenario >= CLOSE_FIRST) {
+        kova_chan1_close(p.channel);
+        CHECK(kova_sl_task_cancel_atomic(owner, false));
+    }
     if (early && !delay) CHECK(kova_tc_phase(kova_sl_tc_load(owner)) == KOVA_TC_EARLY_NOTIFIED);
     pthread_mutex_lock(&gate);
     proceed = true;
@@ -158,16 +209,16 @@ static void exercise(int op, rt053_hook_t point, unsigned leases, bool delay) {
     keel_sl_sched_layout_t* layout = raw;
     CHECK(!atomic_load(&layout->active) && !atomic_load(&layout->cleanup_count));
     CHECK(!atomic_load(&layout->ready_count));
-    CHECK(generation && published == (immediate ? 1 : 2) && p.results == 1 && p.status == 1);
-    if (!op) CHECK(p.value == 42);
-    if (op == 2) kova_chan1_finish_permit(p.channel, false, 0);
+    keel_sl_sched_destroy(sched);
+    CHECK(generation && published == (immediate ? 1 : 2) && p.results == 1 && p.status == expected);
+    if (!op) CHECK(p.value == (expected == KEEL_WAIT_OK ? 42 : 0));
+    if (op == 2 && expected == KEEL_WAIT_OK) kova_chan1_finish_permit(p.channel, false, 0);
     kova_sl_wave2_stats_t stats;
     kova_sl_wave2_stats_read(&stats);
     CHECK(!stats.sched_gate_park && !stats.sched_gate_wake && stats.tc_park_atomic == !immediate);
 #ifdef RT053_METER_ATTACHED
     CHECK(meter.phase == KOVA_FINISHED && (immediate ? meter.view.parked_ns == 0 : meter.view.parked_ns > 0));
 #endif
-    keel_sl_sched_destroy(sched);
     rt053_set_hook(NULL);
     CHECK(recycled == 1);
     kova_chan1_destroy(p.channel);
@@ -208,12 +259,21 @@ int main(void) {
 #ifdef KOVA_RT_TEST_HOOKS
     kova_sl_wave2_stats_enable(true);
     for (int op = 0; op < 3; ++op) {
+        scenario = NORMAL;
         exercise(op, RT053_H_CHANNEL_LINKED, 0, false); /* E1 */
         exercise(op, RT053_H_PRE_COMMIT, 0, false);     /* E2 */
         exercise(op, RT053_H_POST_COMMIT, 0, false);    /* E3 */
         exercise(op, RT053_H_PRE_COMMIT, 1, false);     /* E4 */
         exercise(op, RT053_H_PRE_COMMIT, 2, false);     /* E5 */
         exercise(op, RT053_H_CHANNEL_LINKED, 0, true);  /* E6, E12 */
+        scenario = EXHAUST;
+        exercise(op, RT053_H_POST_COMMIT, 0, false);    /* E7 */
+        scenario = BEFORE_LINK;
+        exercise(op, RT053_H_CHANNEL_LINKED, 0, false); /* E8 */
+        for (scenario = CLOSE_FIRST; scenario <= MATCH_FIRST; ++scenario)
+            exercise(op, RT053_H_PRE_COMMIT, 0, false); /* E9 */
+        scenario = SHUTDOWN;
+        exercise(op, RT053_H_PRE_COMMIT, 0, false);     /* E10 */
     }
 #endif
     return 0;
