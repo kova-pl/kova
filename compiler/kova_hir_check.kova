@@ -22,13 +22,14 @@ import kova_hir_check_expr
 import kova_hir_contracts.{check_bodyless_fn_contracts, check_contract_purity, check_contracts_post_effects, check_fn_contracts, check_struct_invariants}
 import kova_hir_budget.{hir_budget_prepare, hir_run_budget_pass}
 import kova_hir_state_machine.{hir_run_state_machine_pass}
-import kova_hir_check_call.{ct_getter, check_call_trait_bounds, check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs}
+import kova_hir_check_call.{ct_getter, check_call_trait_bounds, check_builtin_bitcast, check_builtin_numeric_conv, validate_transparent_structs, validate_layout_witness_derives}
 import std.text.{parse_f32, parse_f64}
 import kova_hir_manager
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_CORO,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
+    CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG,
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -1488,7 +1489,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let len_args = DomainVec[u32].with_capacity(1)
             len_args.push(iter_ref1)
             let len_as = hir.push_extra_vec(len_args)
-            let len_pf: u16 = if len_f.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
+            let len_pf: u32 = if len_f.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
             let len_call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, len_pf, HIR_TID_I64, sn.span, len_fid, len_as, 1, 0)
             if iter_targs.len() > 0 {
                 hir_record_effect_mono_call(hir, len_call, len_fid, st4.fn_def_id, iter_targs, 0)
@@ -1500,7 +1501,7 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             get_args.push(iter_ref2)
             get_args.push(idx_ref)
             let get_as = hir.push_extra_vec(get_args)
-            let get_pf: u16 = if get_f.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
+            let get_pf: u32 = if get_f.is_generic { HIR_EFLAG_POLY_WITNESS } else { HIR_EFLAG_NONE }
             let elem_call = hir.alloc_expr(HIR_EXPR_METHOD_CALL, get_pf, bind_ty, sn.span, get_fid, get_as, 2, 0)
             if iter_targs.len() > 0 {
                 hir_record_effect_mono_call(hir, elem_call, get_fid, st4.fn_def_id, iter_targs, 0)
@@ -4738,6 +4739,7 @@ pub fn check_package_with_templates(asts: DomainVec[AstArena], streams: DomainVe
     let verified_mem = hir.module.pkg_name == "std.mem" && hir.attributes.contains("#verified.std.mem")
     check_manager_providers(hir, hir.attributes.contains("#verified." + hir.module.pkg_name))
     validate_transparent_structs(hir, ctx)
+    validate_layout_witness_derives(hir, ctx)
     register_logical_functions(asts, hir, ctx)
     check_struct_field_defaults(asts, hir, ctx)
     check_struct_invariants(asts, streams, hir, ctx)
@@ -5555,7 +5557,14 @@ fn ct_member(c: CtFrame, t: TypeId, i: i64) -> TypeId {
     if row.kind == HIR_TY_ARRAY { return row.first }
     if row.kind == HIR_TY_TUPLE { return c.hir.pool.extra_at(row.extra_start + hir_u32(i)) }
     let td = c.hir.types.index_get(hir_i64(row.def_id))
-    return c.hir.fields.index_get(hir_i64(td.field_start) + i).type_id
+    let fty = c.hir.fields.index_get(hir_i64(td.field_start) + i).type_id
+    if row.extra_len == 0 { return fty }
+    let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+    defer args.drop()
+    for ai in 0..hir_i64(row.extra_len) {
+        args.push(c.hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+    }
+    return hir_subst_type_list(c.hir, fty, args)
 }
 
 fn ct_alloc(c: CtFrame, n: i64) -> Result[i64, String] {
@@ -5578,6 +5587,18 @@ fn ct_copy(c: CtFrame, t: TypeId, value: i64) -> Result[i64, String] {
     if n < 0 || value < 4 || value > c.cells.len() - n { return Err("invalid const aggregate") }
     let dst = ct_alloc(c, n)?
     let mut cells = c.cells
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let td = c.hir.types.index_get(hir_i64(row.def_id))
+        for i in 0..n {
+            if (c.hir.fields.index_get(hir_i64(td.field_start) + i).cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 {
+                continue
+            }
+            let v = ct_copy(c, ct_member(c, t, i), cells.index_get(value + i))?
+            cells.index_set(dst + i, v)
+        }
+        return Ok(dst)
+    }
     for i in 0..n {
         let v = ct_copy(c, ct_member(c, t, i), cells.index_get(value + i))?
         cells.index_set(dst + i, v)
@@ -5967,64 +5988,207 @@ fn ct_block(c: CtFrame, id: u32) -> Result[i64, String] {
     return ct_expr(c, block.tail_expr)
 }
 
-// Layout follows the target's natural integer alignment, including trailing
-// padding so an array of records has the same stride as its LLVM type.
-fn ct_align(c: CtFrame, t: TypeId, depth: i64) -> Result[i64, String] {
+struct CtFieldLayout {
+    raw_index: i64,
+    type_id: TypeId,
+    rel_offset: i64,
+    size: i64,
+    align: i64,
+}
+
+fn ct_align_up(val: i64, align: i64) -> i64 {
+    if align <= 1 { return val }
+    return ((val + align - 1) / align) * align
+}
+
+fn ct_struct_layout(c: CtFrame, t: TypeId, depth: i64, mut out: DomainVec[CtFieldLayout]) -> Result[(i64, i64), String] {
+    let row = c.hir.pool.type_row(t)
+    let td = c.hir.types.index_get(hir_i64(row.def_id))
+    let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+    defer args.drop()
+    for ai in 0..hir_i64(row.extra_len) {
+        args.push(c.hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+    }
+    let packed = (row.cbpir_flags & CBPIR_TYF_PACKED) != 0
+    let transparent = (row.cbpir_flags & CBPIR_TYF_TRANSPARENT) != 0
+    let reorder = td.field_len > 1 && (row.cbpir_flags & (CBPIR_TYF_PACKED | CBPIR_TYF_STRUCT_C |
+        CBPIR_TYF_TRANSPARENT | CBPIR_TYF_EXPLICIT_TAG)) == 0
+    let mut max_align: i64 = if !transparent && row.align > 0 { hir_i64(row.align) } else { 1 }
+    let base_len = out.len()
+    for i in 0..hir_i64(td.field_len) {
+        let fd = c.hir.fields.index_get(hir_i64(td.field_start) + i)
+        if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+        let fty = if args.len() > 0 { hir_subst_type_list(c.hir, fd.type_id, args) } else { fd.type_id }
+        let (fs, natural) = ct_size_align(c, fty, depth + 1)?
+        let mut fa = if packed && !transparent { 1 } else { natural }
+        if !transparent && hir_i64(fd.align) > fa { fa = hir_i64(fd.align) }
+        if transparent && fs == 0 { fa = 1 }
+        if fa > max_align { max_align = fa }
+        let entry = CtFieldLayout { raw_index: i, type_id: fty, rel_offset: 0, size: fs, align: fa }
+        let count = out.len() - base_len
+        out.push(entry)
+        let mut j = count
+        while reorder && j > 0 && out.index_get(base_len + j - 1).align < fa {
+            out.index_set(base_len + j, out.index_get(base_len + j - 1))
+            j -= 1
+        }
+        if j != count { out.index_set(base_len + j, entry) }
+    }
+    let mut cursor: i64 = 0
+    let flen = out.len() - base_len
+    for i in 0..flen {
+        let mut fl = out.index_get(base_len + i)
+        cursor = ct_align_up(cursor, fl.align)
+        fl.rel_offset = if transparent && fl.size == 0 { 0 } else { cursor }
+        out.index_set(base_len + i, fl)
+        cursor += fl.size
+    }
+    return Ok((ct_align_up(cursor, max_align), max_align))
+}
+
+// Compute each aggregate's intrinsic (size, align) independent of its offset
+// in an enclosing struct, matching `direct_cbpir.kova` ABI layout.
+fn ct_size_align(c: CtFrame, t: TypeId, depth: i64) -> Result[(i64, i64), String] {
     if depth > 128 { return Err("const aggregate nesting limit exceeded") }
     let width = ct_width(c, t)
-    if width > 0 { return Ok(width) }
+    if width > 0 { return Ok((width, width)) }
     let row = c.hir.pool.type_row(t)
-    if row.kind == HIR_TY_ARRAY { return ct_align(c, row.first, depth + 1) }
+    if row.kind == HIR_TY_ARRAY {
+        let (es, ea) = ct_size_align(c, row.first, depth + 1)?
+        let stride = ct_align_up(es, ea)
+        return Ok((stride * hir_i64(row.second), ea))
+    }
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let mut fields = DomainVec[CtFieldLayout].with_capacity(4)
+        defer fields.drop()
+        return ct_struct_layout(c, t, depth, mut fields)
+    }
     let n = ct_count(c, t)
     if n < 0 { return Err("unsupported const aggregate type") }
-    let mut align: i64 = if row.kind == HIR_TY_STRUCT && row.align > 0 { hir_i64(row.align) } else { 1 }
+    let mut cursor: i64 = 0
+    let mut max_align: i64 = 1
     for i in 0..n {
-        let a = ct_align(c, ct_member(c, t, i), depth + 1)?
-        if a > align { align = a }
+        let (es, ea) = ct_size_align(c, ct_member(c, t, i), depth + 1)?
+        cursor = ct_align_up(cursor, ea) + es
+        if ea > max_align { max_align = ea }
     }
-    return Ok(align)
+    return Ok((ct_align_up(cursor, max_align), max_align))
+}
+
+fn ct_align(c: CtFrame, t: TypeId, depth: i64) -> Result[i64, String] {
+    let (_sz, al) = ct_size_align(c, t, depth)?
+    return Ok(al)
 }
 
 // Decode previously folded tables, including data copied from another
-// package. Offsets are relative to the blob, not the shared byte arena.
+// package. All child offsets and intrinsic trailing padding are relative
+// to each aggregate's base offset, never the absolute blob position.
 fn ct_read(c: CtFrame, t: TypeId, blob: HirRodataBlob, offset: i64) -> Result[(i64, i64), String] {
-    let align = ct_align(c, t, 0)?
-    let mut pos = ((offset + align - 1) / align) * align
+    let (sz, _al) = ct_size_align(c, t, 0)?
+    let val = ct_read_at(c, t, blob, offset)?
+    return Ok((val, offset + sz))
+}
+
+fn ct_read_at(c: CtFrame, t: TypeId, blob: HirRodataBlob, base: i64) -> Result[i64, String] {
     let width = ct_width(c, t)
     if width > 0 {
-        if pos + width > hir_i64(blob.byte_len) { return Err("truncated const data") }
+        if base < 0 || base + width > hir_i64(blob.byte_len) { return Err("truncated const data") }
         let mut bits: i64 = 0
         for i in 0..width {
-            let b = c.hir.rodata_bytes.index_get(hir_i64(blob.byte_start) + pos + i)
+            let b = c.hir.rodata_bytes.index_get(hir_i64(blob.byte_start) + base + i)
             bits = bits | (builtin.to[i64](b) << (i * 8))
         }
-        return Ok((ct_cast(c, t, bits), pos + width))
+        return Ok(ct_cast(c, t, bits))
+    }
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_ARRAY {
+        let count = hir_i64(row.second)
+        let (es, ea) = ct_size_align(c, row.first, 0)?
+        let stride = ct_align_up(es, ea)
+        let dst = ct_alloc(c, count)?
+        let mut cells = c.cells
+        for i in 0..count {
+            let v = ct_read_at(c, row.first, blob, base + i * stride)?
+            cells.index_set(dst + i, v)
+        }
+        return Ok(dst)
     }
     let n = ct_count(c, t)
     let dst = ct_alloc(c, n)?
     let mut cells = c.cells
-    for i in 0..n {
-        let item = ct_read(c, ct_member(c, t, i), blob, pos)?
-        cells.index_set(dst + i, item.0)
-        pos = item.1
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let mut fields = DomainVec[CtFieldLayout].with_capacity(n)
+        defer fields.drop()
+        let (_sz, _al) = ct_struct_layout(c, t, 0, mut fields)?
+        for i in 0..fields.len() {
+            let fl = fields.index_get(i)
+            let v = ct_read_at(c, fl.type_id, blob, base + fl.rel_offset)?
+            cells.index_set(dst + fl.raw_index, v)
+        }
+        return Ok(dst)
     }
-    return Ok((dst, ((pos + align - 1) / align) * align))
+    let mut rel: i64 = 0
+    for i in 0..n {
+        let elem_ty = ct_member(c, t, i)
+        let (es, ea) = ct_size_align(c, elem_ty, 0)?
+        rel = ct_align_up(rel, ea)
+        let v = ct_read_at(c, elem_ty, blob, base + rel)?
+        cells.index_set(dst + i, v)
+        rel += es
+    }
+    return Ok(dst)
 }
 
 fn ct_write(c: CtFrame, t: TypeId, v: i64, bytes: DomainVec[u8]) -> Result[void, String] {
-    let align = ct_align(c, t, 0)?
-    while bytes.len() % align != 0 { bytes.push(0) }
+    let base = bytes.len()
+    return ct_write_at(c, t, v, bytes, base)
+}
+
+fn ct_write_at(c: CtFrame, t: TypeId, v: i64, bytes: DomainVec[u8], base: i64) -> Result[void, String] {
+    while bytes.len() < base { bytes.push(0) }
     let width = ct_width(c, t)
     if width > 0 {
         for i in 0..width { bytes.push(builtin.lossy_to[u8](v >> (8 * i))) }
-    } else {
-        let n = ct_count(c, t)
-        if v < 4 || v > c.cells.len() - n { return Err("invalid const aggregate value") }
-        for i in 0..n {
-            ct_write(c, ct_member(c, t, i), c.cells.index_get(v + i), bytes)?
-        }
-        while bytes.len() % align != 0 { bytes.push(0) }
+        return Ok(void)
     }
+    let row = c.hir.pool.type_row(t)
+    if row.kind == HIR_TY_ARRAY {
+        let count = hir_i64(row.second)
+        if v < 4 || v > c.cells.len() - count { return Err("invalid const aggregate value") }
+        let (es, ea) = ct_size_align(c, row.first, 0)?
+        let stride = ct_align_up(es, ea)
+        for i in 0..count {
+            ct_write_at(c, row.first, c.cells.index_get(v + i), bytes, base + i * stride)?
+        }
+        let target_end = base + stride * count
+        while bytes.len() < target_end { bytes.push(0) }
+        return Ok(void)
+    }
+    let n = ct_count(c, t)
+    if v < 4 || v > c.cells.len() - n { return Err("invalid const aggregate value") }
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let mut fields = DomainVec[CtFieldLayout].with_capacity(n)
+        defer fields.drop()
+        let (total_sz, _al) = ct_struct_layout(c, t, 0, mut fields)?
+        for i in 0..fields.len() {
+            let fl = fields.index_get(i)
+            ct_write_at(c, fl.type_id, c.cells.index_get(v + fl.raw_index), bytes, base + fl.rel_offset)?
+        }
+        let target_end = base + total_sz
+        while bytes.len() < target_end { bytes.push(0) }
+        return Ok(void)
+    }
+    let (total_sz, _al) = ct_size_align(c, t, 0)?
+    let mut rel: i64 = 0
+    for i in 0..n {
+        let elem_ty = ct_member(c, t, i)
+        let (es, ea) = ct_size_align(c, elem_ty, 0)?
+        rel = ct_align_up(rel, ea)
+        ct_write_at(c, elem_ty, c.cells.index_get(v + i), bytes, base + rel)?
+        rel += es
+    }
+    let target_end = base + total_sz
+    while bytes.len() < target_end { bytes.push(0) }
     return Ok(void)
 }
 
@@ -6034,6 +6198,21 @@ fn ct_rodata_supported(c: CtFrame, t: TypeId, depth: i64) -> bool {
     if ct_width(c, t) > 0 { return true }
     let row = c.hir.pool.type_row(t)
     if row.kind == HIR_TY_ARRAY { return ct_rodata_supported(c, row.first, depth + 1) }
+    if row.kind == HIR_TY_STRUCT && hir_i64(row.def_id) < c.hir.types.len() {
+        let td = c.hir.types.index_get(hir_i64(row.def_id))
+        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+        defer args.drop()
+        for ai in 0..hir_i64(row.extra_len) {
+            args.push(c.hir.pool.extra_at(row.extra_start + hir_u32(ai)))
+        }
+        for i in 0..hir_i64(td.field_len) {
+            let fd = c.hir.fields.index_get(hir_i64(td.field_start) + i)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let fty = if args.len() > 0 { hir_subst_type_list(c.hir, fd.type_id, args) } else { fd.type_id }
+            if !ct_rodata_supported(c, fty, depth + 1) { return false }
+        }
+        return true
+    }
     let n = ct_count(c, t)
     if n < 0 { return false }
     for i in 0..n {

@@ -448,6 +448,8 @@ pub struct HirInternPool {
     pub extra_u32: DomainVec[u32],
     infer_counter: DomainVec[u32],
     pub tparam_value_masks: DomainMap[i64, u64],
+    pub tparam_send_direct_masks: DomainMap[i64, u64],
+    pub tparam_send_via_sync_masks: DomainMap[i64, u64],
     // Session-local evidence. Keys are resolved Trait and concrete Type IDs.
     pub manager_traits: DomainMap[i64, bool],
     pub manager_impls: DomainMap[i64, DefId],
@@ -497,7 +499,9 @@ impl HirInternPool {
             infer_counter: DomainVec[u32].with_capacity(1),
             manager_traits: DomainMap[i64, bool].with_capacity(2),
             manager_impls: DomainMap[i64, DefId].with_capacity(8),
-            tparam_value_masks: DomainMap[i64, u64].with_capacity(16)
+            tparam_value_masks: DomainMap[i64, u64].with_capacity(16),
+            tparam_send_direct_masks: DomainMap[i64, u64].with_capacity(16),
+            tparam_send_via_sync_masks: DomainMap[i64, u64].with_capacity(16)
         }
         pool.infer_counter.push(0)
         let copy_send_sync = HIR_TSEMA_COPY | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
@@ -530,6 +534,18 @@ impl HirInternPool {
     }
 
     pub fn destroy(self) -> void {
+        self.strings.drop()
+        self.sym_hashes.drop()
+        self.sym_index.drop()
+        self.types.drop()
+        self.type_index.drop()
+        self.extra_u32.drop()
+        self.infer_counter.drop()
+        self.manager_traits.drop()
+        self.manager_impls.drop()
+        self.tparam_value_masks.drop()
+        self.tparam_send_direct_masks.drop()
+        self.tparam_send_via_sync_masks.drop()
     }
 
     pub fn set_tparam_value_mask(self, base_tid: TypeId, mask: u64) -> void {
@@ -548,6 +564,19 @@ impl HirInternPool {
             return (mask & (1 << builtin.bitcast[u64](param_idx))) != 0
         }
         return true
+    }
+
+    pub fn set_tparam_send_masks(self, base_tid: TypeId, direct_mask: u64, via_sync_mask: u64) -> void {
+        let key = hir_i64(base_tid)
+        let prev_d = self.tparam_send_direct_masks.get(key)
+        let prev_s = self.tparam_send_via_sync_masks.get(key)
+        let _ = self.tparam_send_direct_masks.insert(key, direct_mask)
+        let _ = self.tparam_send_via_sync_masks.insert(key, via_sync_mask)
+        let ch_d = if let Some(old) = prev_d { old != direct_mask } else { true }
+        let ch_s = if let Some(old) = prev_s { old != via_sync_mask } else { true }
+        if ch_d || ch_s {
+            self.refresh_composite_sema_flags()
+        }
     }
 
     pub fn intern_sym(self, text: String) -> SymId {
@@ -633,9 +662,15 @@ impl HirInternPool {
         let mut sema = if is_mut { HIR_TSEMA_NONE } else { HIR_TSEMA_COPY }
         if (inner_sema & HIR_TSEMA_THREAD_BOUND) != 0 {
             sema = sema | HIR_TSEMA_THREAD_BOUND
-        } else {
+        } else if is_mut {
+            // []mut T: Send iff T: Send; Sync iff T: Sync.
             if (inner_sema & HIR_TSEMA_SEND) != 0 { sema = sema | HIR_TSEMA_SEND }
             if (inner_sema & HIR_TSEMA_SYNC) != 0 { sema = sema | HIR_TSEMA_SYNC }
+        } else {
+            // []T: Send iff T: Sync; Sync iff T: Sync.
+            if (inner_sema & HIR_TSEMA_SYNC) != 0 {
+                sema = sema | HIR_TSEMA_SEND | HIR_TSEMA_SYNC
+            }
         }
         return sema
     }
@@ -744,7 +779,21 @@ impl HirInternPool {
                     if (asema & HIR_TSEMA_THREAD_BOUND) != 0 {
                         sema = (sema & ~(HIR_TSEMA_SEND | HIR_TSEMA_SYNC)) | HIR_TSEMA_THREAD_BOUND
                     } else {
-                        if (asema & HIR_TSEMA_SEND) == 0 { sema = sema & ~HIR_TSEMA_SEND }
+                        let d_opt = self.tparam_send_direct_masks.get(hir_i64(base_tid))
+                        let s_opt = self.tparam_send_via_sync_masks.get(hir_i64(base_tid))
+                        if d_opt.is_some() && s_opt.is_some() && i >= 0 && i < 64 {
+                            let bit: u64 = 1 << builtin.bitcast[u64](i)
+                            let dm = d_opt ?? 0
+                            let sm = s_opt ?? 0
+                            if (dm & bit) != 0 && (asema & HIR_TSEMA_SEND) == 0 {
+                                sema = sema & ~HIR_TSEMA_SEND
+                            }
+                            if (sm & bit) != 0 && (asema & HIR_TSEMA_SYNC) == 0 {
+                                sema = sema & ~HIR_TSEMA_SEND
+                            }
+                        } else if (asema & HIR_TSEMA_SEND) == 0 {
+                            sema = sema & ~HIR_TSEMA_SEND
+                        }
                         if (asema & HIR_TSEMA_SYNC) == 0 { sema = sema & ~HIR_TSEMA_SYNC }
                     }
                 }

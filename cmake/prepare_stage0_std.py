@@ -463,7 +463,7 @@ def rewrite_seed_0_5_0_equality(destination):
     # PartialEq.eq(Bytes). Rename the slice overload and its staged callers.
     for name, call, replacement, count in (
         ("compiler/storage/map.kova", "key.eq(entry.key)", "key == entry.key", 1),
-        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key", 1),
+        ("std/collections/map.kova", "(*slot_ptr).key.eq(key)", "(*slot_ptr).key == key", 2),
         ("std/bytes/bytes.kova", "fn eq(self, other: []u8)", "fn eq_slice(self, other: []u8)", 1),
         ("std/fs/mem/mem.kova", ".name.eq(name.as_bytes())", ".name.eq_slice(name.as_bytes())", 1),
         ("std/compress/lz4.kova", "out.eq(expected)", "out.eq_slice(expected)", 2),

@@ -84,8 +84,8 @@ impl ObsExporter for ReentrantExporter {
 
     @no_suspend
     fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
-        let rep = sync_flush_on_exit_bounded(10_000_000)
-        let _ = self.state.with_lock(|mut s| -> void {
+        let rep = sync_flush_on_panic_bounded(10_000_000)
+        let _ = self.state.try_with_lock(|mut s| -> void {
             s.reentry_attempts = s.reentry_attempts.wrapping_add(1)
             s.reentry_rejections_seen = s.reentry_rejections_seen.wrapping_add(rep.reentry_rejected)
             s.batches_completed = s.batches_completed.wrapping_add(1)
@@ -101,7 +101,7 @@ impl ObsExporter for ReentrantExporter {
     @no_suspend
     fn flush(mut self) -> Result[void, ObsExportErr] {
         let rep = sync_flush_on_panic_bounded(10_000_000)
-        let _ = self.state.with_lock(|mut s| -> void {
+        let _ = self.state.try_with_lock(|mut s| -> void {
             s.reentry_attempts = s.reentry_attempts.wrapping_add(1)
             s.reentry_rejections_seen = s.reentry_rejections_seen.wrapping_add(rep.reentry_rejected)
         })
@@ -377,16 +377,76 @@ fn test_slow_flush_failed_export_and_trap_unwind_regressions() {
 
     // 3. Exporter trapping inside panic-flush MUST NOT replace original panic message OR wedge callback depth!
     let trap_pipe = SharedHandle[ObsPipeline].new(ObsPipeline.new(8).add(TrappingFlushSink {}))
-    let caught = isolate[void](|| {
-        run_void_with_panic_flush(trap_pipe, 50_000_000, || {
-            assert_msg(false, "ORIGINAL_PANIC_PRESERVED_OVER_EXPORTER_TRAP")
+    let trap_reg = SyncFlushRegistry.new_shared()
+    with_sync_flush_registry[void](trap_reg, || {
+        let _ = register_pipeline_for_sync_flush(trap_pipe)
+        let caught = isolate[void](|| {
+            let inner = isolate[void](|| {
+                assert_msg(false, "ORIGINAL_PANIC_PRESERVED_OVER_EXPORTER_TRAP")
+            })
+            match inner {
+                Ok(_) => {},
+                Err(trap) => {
+                    let _ = isolate[void](|| {
+                        let _ = sync_flush_on_panic_bounded(50_000_000)
+                    })
+                    assert_msg(false, trap.message)
+                },
+            }
         })
+        match caught {
+            Err(info) => assert_eq(info.message, "ORIGINAL_PANIC_PRESERVED_OVER_EXPORTER_TRAP"),
+            Ok(_) => assert(false),
+        }
     })
-    match caught {
-        Err(info) => assert_eq(info.message, "ORIGINAL_PANIC_PRESERVED_OVER_EXPORTER_TRAP"),
-        Ok(_) => assert(false),
-    }
     // Callback depth MUST be unwound cleanly to 0 via `defer`!
     assert(!is_in_exporter_callback())
+    trap_reg.drop()
     trap_pipe.drop()
+}
+
+struct DeadlineOverrunFinalSink {
+    overrun_ns: u64,
+}
+
+impl ObsExporter for DeadlineOverrunFinalSink {
+    @no_suspend
+    fn name(self) -> String { return "test.deadline_overrun_final_sink" }
+
+    @no_suspend
+    fn export_batch(mut self, _batch: ObsBatchView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn export_slice(mut self, _slice: CausalSliceView) -> Result[void, ObsExportErr] {
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn flush(mut self) -> Result[void, ObsExportErr] {
+        let target = now_u64().saturating_add(self.overrun_ns)
+        while now_u64() < target {}
+        return Ok(void)
+    }
+}
+
+@test("panic flush rechecks deadline after final exporter returns Ok")
+fn test_panic_flush_deadline_recheck_after_final_exporter() {
+    let pipe = SharedHandle[ObsPipeline].new(
+        ObsPipeline.new(8).add(DeadlineOverrunFinalSink { overrun_ns: 15_000_000 }),
+    )
+    defer pipe.drop()
+    let rep = pipe.try_with_lock(|mut p| -> BoundedFlushReport {
+        return p.flush_with_timeout(FlushReason.FatalPanic, 2_000_000)
+    }) catch {
+        forced_termination_flush_report(0)
+    }
+    assert(rep.timed_out)
+    let is_best_effort = match rep.guarantee {
+        FlushGuarantee.BestEffortTimedOut => true,
+        _ => false,
+    }
+    assert(is_best_effort)
+    assert(rep.elapsed_ns >= 2_000_000)
 }

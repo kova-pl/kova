@@ -201,6 +201,38 @@ fn tar_dec_string(mut v: i64) -> Result[String, CompressErr] {
     return Ok(text)
 }
 
+fn tar_signed_dec_string(v: i64) -> Result[String, CompressErr] {
+    if v == 0 {
+        return Ok("0")
+    }
+    let i64_min: i64 = -9223372036854775807 - 1
+    if v == i64_min {
+        return Ok("-9223372036854775808")
+    }
+    let neg = v < 0
+    let mut mag = if neg { -v } else { v }
+    let mut b = buf_new_cap(24)?
+    defer b.drop()
+    let mut digits = vec_i64_zeros(24)?
+    defer digits.drop()
+    let mut n = 0
+    while mag > 0 {
+        digits.set(n, 48 + (mag % 10))
+        mag /= 10
+        n += 1
+    }
+    if neg {
+        b.push_byte(to_u8(45)) catch { return Err(CompressErr.QuotaExceeded) }
+    }
+    let mut i = n - 1
+    while i >= 0 {
+        b.push_byte(to_u8(digits[i])) catch { return Err(CompressErr.QuotaExceeded) }
+        i -= 1
+    }
+    let text = b.to_str() catch { return Err(CompressErr.InvalidText) }
+    return Ok(text)
+}
+
 fn tar_is_ascii_only(text: String) -> bool {
     let raw = text.as_bytes()
     let mut i = 0
@@ -230,33 +262,42 @@ impl TarWriter {
     pub fn add_file(mut self, path: String, data: []u8, mode: i64, mtime: i64) -> Result[void, CompressErr] {
         let safe_path = validate_safe_archive_path(path)?
         let size = data.len()
-        let need_pax = byte_len(safe_path) > 100 || !tar_is_ascii_only(safe_path) || size > 8589934591
+        let need_path_pax = byte_len(safe_path) > 100 || !tar_is_ascii_only(safe_path)
+        let need_size_pax = size > 8589934591
+        let need_mtime_pax = mtime < 0 || mtime > 8589934591
+        let need_pax = need_path_pax || need_size_pax || need_mtime_pax
         if need_pax {
             let mut pax_path = tar_format_pax_record("path", safe_path)?
             defer pax_path.drop()
-            if size > 8589934591 {
+            if need_size_pax {
                 let pax_size = tar_format_pax_record("size", tar_dec_string(size)?)?
                 defer pax_size.drop()
                 buf_append_range(mut pax_path, pax_size.as_slice(), 0, pax_size.len())?
+            }
+            if need_mtime_pax {
+                let pax_mtime = tar_format_pax_record("mtime", tar_signed_dec_string(mtime)?)?
+                defer pax_mtime.drop()
+                buf_append_range(mut pax_path, pax_mtime.as_slice(), 0, pax_mtime.len())?
             }
             tar_emit_raw_ustar_header(mut self.out, "PaxHeader/entry", "", 0o644, pax_path.len(), 0, 120)? // 'x'
             buf_append_range(mut self.out, pax_path.as_slice(), 0, pax_path.len())?
             let pax_pad = (512 - (pax_path.len() % 512)) % 512
             tar_write_zeros(mut self.out, pax_pad)?
         }
-        let short_name = if byte_len(safe_path) <= 100 && tar_is_ascii_only(safe_path) {
+        let short_name = if !need_path_pax {
             safe_path
         } else {
             "pax_entry"
         }
-        let ustar_size = if size > 8589934591 { 0 } else { size }
+        let ustar_size = if need_size_pax { 0 } else { size }
+        let ustar_mtime = if need_mtime_pax { 0 } else { mtime }
         tar_emit_raw_ustar_header(
             mut self.out,
             short_name,
             "",
             if mode <= 0 { 420 } else { mode },
             ustar_size,
-            mtime,
+            ustar_mtime,
             48, // '0'
         )?
         buf_append_range(mut self.out, data, 0, size)?
@@ -270,17 +311,24 @@ impl TarWriter {
         defer raw.drop()
         let safe_dir = validate_safe_archive_path_range(raw.as_slice(), 0, raw.len(), true)?
         let dir_wire = safe_dir + "/"
-        if byte_len(dir_wire) > 100 || !tar_is_ascii_only(dir_wire) {
+        let need_path_pax = byte_len(dir_wire) > 100 || !tar_is_ascii_only(dir_wire)
+        let need_mtime_pax = mtime < 0 || mtime > 8589934591
+        if need_path_pax || need_mtime_pax {
             let mut pax_path = tar_format_pax_record("path", dir_wire)?
             defer pax_path.drop()
+            if need_mtime_pax {
+                let pax_mtime = tar_format_pax_record("mtime", tar_signed_dec_string(mtime)?)?
+                defer pax_mtime.drop()
+                buf_append_range(mut pax_path, pax_mtime.as_slice(), 0, pax_mtime.len())?
+            }
             tar_emit_raw_ustar_header(mut self.out, "PaxHeader/dir", "", 0o644, pax_path.len(), 0, 120)?
             buf_append_range(mut self.out, pax_path.as_slice(), 0, pax_path.len())?
             let pax_pad = (512 - (pax_path.len() % 512)) % 512
             tar_write_zeros(mut self.out, pax_pad)?
-            tar_emit_raw_ustar_header(mut self.out, "pax_dir/", "", if mode <= 0 { 493 } else { mode }, 0, mtime, 53)?
-        } else {
-            tar_emit_raw_ustar_header(mut self.out, dir_wire, "", if mode <= 0 { 493 } else { mode }, 0, mtime, 53)? // '5'
         }
+        let short_dir = if !need_path_pax { dir_wire } else { "pax_dir/" }
+        let ustar_mtime = if need_mtime_pax { 0 } else { mtime }
+        tar_emit_raw_ustar_header(mut self.out, short_dir, "", if mode <= 0 { 493 } else { mode }, 0, ustar_mtime, 53)? // '5'
         return Ok(void)
     }
 
@@ -378,6 +426,8 @@ struct TarPaxParsed {
     path_end: i64,
     size_state: TarPaxAttrState,
     size_val: i64,
+    mtime_state: TarPaxAttrState,
+    mtime_val: i64,
     linkpath_state: TarPaxAttrState,
 }
 
@@ -392,16 +442,18 @@ fn tar_pax_state_is_pending(state: TarPaxAttrState) -> bool {
 fn tar_has_pending_local_pax(
     path_state: TarPaxAttrState,
     size_state: TarPaxAttrState,
+    mtime_state: TarPaxAttrState,
     linkpath_state: TarPaxAttrState,
 ) -> bool {
     return tar_pax_state_is_pending(path_state) ||
         tar_pax_state_is_pending(size_state) ||
+        tar_pax_state_is_pending(mtime_state) ||
         tar_pax_state_is_pending(linkpath_state)
 }
 
 // Parses PAX extended header `<len> <key>=<value>\n` records, distinguishing
 // absent keys, explicit assignments, and empty-value deletions for `path`,
-// `size`, and `linkpath`, while rejecting `linkpath` traversal or malformed records.
+// `size`, `mtime`, and `linkpath`, while rejecting `linkpath` traversal or malformed records.
 fn tar_parse_pax_records(
     buf: []u8,
     start: i64,
@@ -414,6 +466,8 @@ fn tar_parse_pax_records(
     let mut path_end = 0
     let mut size_state = TarPaxAttrState.Unset
     let mut size_val = -1
+    let mut mtime_state = TarPaxAttrState.Unset
+    let mut mtime_val = 0
     let mut linkpath_state = TarPaxAttrState.Unset
     while pos < end {
         let rec_start = pos
@@ -494,6 +548,70 @@ fn tar_parse_pax_records(
                 size_state = TarPaxAttrState.Set
                 size_val = parsed_sz
             }
+        } else if key_str == "mtime" {
+            if val_start >= val_end {
+                if is_global {
+                    mtime_state = TarPaxAttrState.Deleted
+                    mtime_val = 0
+                } else {
+                    return Err(CompressErr.Malformed)
+                }
+            } else {
+                let mut k = val_start
+                let mut neg = false
+                if u8_to_i64(buf[k]) == 45 {
+                    neg = true
+                    k += 1
+                }
+                if k >= val_end {
+                    return Err(CompressErr.Malformed)
+                }
+                let mut int_digits = 0
+                let mut parsed_mt: i64 = 0
+                let i64_min: i64 = -9223372036854775807 - 1
+                while k < val_end {
+                    let ch = u8_to_i64(buf[k])
+                    if ch == 46 {
+                        break
+                    }
+                    if ch < 48 || ch > 57 {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let digit = ch - 48
+                    if neg {
+                        if parsed_mt < (i64_min + digit) / 10 {
+                            return Err(CompressErr.Malformed)
+                        }
+                        parsed_mt = parsed_mt * 10 - digit
+                    } else {
+                        if parsed_mt > (9223372036854775807 - digit) / 10 {
+                            return Err(CompressErr.Malformed)
+                        }
+                        parsed_mt = parsed_mt * 10 + digit
+                    }
+                    int_digits += 1
+                    k += 1
+                }
+                if int_digits == 0 {
+                    return Err(CompressErr.Malformed)
+                }
+                if k < val_end {
+                    // Optional POSIX PAX fractional seconds `.dddddd`; validate digits and truncate to integer seconds.
+                    k += 1
+                    if k >= val_end {
+                        return Err(CompressErr.Malformed)
+                    }
+                    while k < val_end {
+                        let fc = u8_to_i64(buf[k])
+                        if fc < 48 || fc > 57 {
+                            return Err(CompressErr.Malformed)
+                        }
+                        k += 1
+                    }
+                }
+                mtime_state = TarPaxAttrState.Set
+                mtime_val = parsed_mt
+            }
         }
         pos = rec_end
     }
@@ -503,6 +621,8 @@ fn tar_parse_pax_records(
         path_end: path_end,
         size_state: size_state,
         size_val: size_val,
+        mtime_state: mtime_state,
+        mtime_val: mtime_val,
         linkpath_state: linkpath_state,
     })
 }
@@ -517,6 +637,8 @@ pub struct TarReader {
     global_pax_path_start: i64,
     global_pax_path_end: i64,
     global_pax_size: i64,
+    global_pax_has_mtime: bool,
+    global_pax_mtime: i64,
     global_pax_linkpath: bool,
 }
 
@@ -535,6 +657,8 @@ impl TarReader {
             global_pax_path_start: 0,
             global_pax_path_end: 0,
             global_pax_size: -1,
+            global_pax_has_mtime: false,
+            global_pax_mtime: 0,
             global_pax_linkpath: false,
         })
     }
@@ -552,6 +676,8 @@ impl TarReader {
         let mut local_path_end = 0
         let mut local_size_state = TarPaxAttrState.Unset
         let mut local_size_val = -1
+        let mut local_mtime_state = TarPaxAttrState.Unset
+        let mut local_mtime_val = 0
         let mut local_linkpath_state = TarPaxAttrState.Unset
 
         while self.pos < self.archive.len() {
@@ -559,7 +685,7 @@ impl TarReader {
                 return Err(CompressErr.Malformed)
             }
             if tar_block_is_zero(self.archive, self.pos) {
-                if tar_has_pending_local_pax(local_path_state, local_size_state, local_linkpath_state) {
+                if tar_has_pending_local_pax(local_path_state, local_size_state, local_mtime_state, local_linkpath_state) {
                     return Err(CompressErr.Malformed)
                 }
                 // Require at least one more 512-byte zero block and all trailing blocks zero
@@ -636,6 +762,17 @@ impl TarReader {
                         },
                         TarPaxAttrState.Unset => {},
                     }
+                    match parsed.mtime_state {
+                        TarPaxAttrState.Set => {
+                            self.global_pax_has_mtime = true
+                            self.global_pax_mtime = parsed.mtime_val
+                        },
+                        TarPaxAttrState.Deleted => {
+                            self.global_pax_has_mtime = false
+                            self.global_pax_mtime = 0
+                        },
+                        TarPaxAttrState.Unset => {},
+                    }
                     match parsed.linkpath_state {
                         TarPaxAttrState.Set => {
                             self.global_pax_linkpath = true
@@ -667,6 +804,17 @@ impl TarReader {
                         TarPaxAttrState.Deleted => {
                             local_size_state = TarPaxAttrState.Deleted
                             local_size_val = -1
+                        },
+                        TarPaxAttrState.Unset => {},
+                    }
+                    match parsed.mtime_state {
+                        TarPaxAttrState.Set => {
+                            local_mtime_state = TarPaxAttrState.Set
+                            local_mtime_val = parsed.mtime_val
+                        },
+                        TarPaxAttrState.Deleted => {
+                            local_mtime_state = TarPaxAttrState.Deleted
+                            local_mtime_val = 0
                         },
                         TarPaxAttrState.Unset => {},
                     }
@@ -763,17 +911,22 @@ impl TarReader {
                 let payload = copy_bytes(self.archive, data_off, data_off + eff_size)?
                 self.bytes_unpacked += eff_size
                 self.pos = data_off + padded_size
+                let eff_mtime = match local_mtime_state {
+                    TarPaxAttrState.Set => local_mtime_val,
+                    TarPaxAttrState.Deleted => mtime,
+                    TarPaxAttrState.Unset => if self.global_pax_has_mtime { self.global_pax_mtime } else { mtime },
+                }
                 let kind = if is_dir { TarEntryKind.Directory } else { TarEntryKind.Regular }
                 return Ok(Some(TarArchiveEntry {
                     path: safe_path,
                     data: move payload,
                     mode: mode,
-                    mtime: mtime,
+                    mtime: eff_mtime,
                     kind: kind,
                 }))
             }
         }
-        if tar_has_pending_local_pax(local_path_state, local_size_state, local_linkpath_state) {
+        if tar_has_pending_local_pax(local_path_state, local_size_state, local_mtime_state, local_linkpath_state) {
             return Err(CompressErr.Malformed)
         }
         self.finished = true
