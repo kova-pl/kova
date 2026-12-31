@@ -1329,6 +1329,8 @@ pub struct ScannedModManifest {
     pub has_allow_unsafe: bool,
     pub allow_unsafe_ffi: bool,
     pub allow_unsafe_mem: bool,
+    pub has_capability_ceiling: bool,
+    pub capability_ceiling: u64,
     pub trusted_pure_ffi_csv: String,
 }
 
@@ -1363,6 +1365,46 @@ fn scan_is_valid_ffi_sym(sym: String) -> bool {
     return true
 }
 
+fn scan_capability_bit(name: String) -> u64 {
+    if str_eq(name, "fs") { return 1 }
+    if str_eq(name, "net") { return 2 }
+    if str_eq(name, "env") { return 4 }
+    if str_eq(name, "proc") { return 8 }
+    if str_eq(name, "ffi") { return 16 }
+    if str_eq(name, "unsafe") { return 32 }
+    return 0
+}
+
+fn scan_capability_value(src: String, n: i64, start: i64) -> (bool, i64) {
+    let mut i = scan_skip_ws_and_comments(src, n, start)
+    if i >= n { return (false, i) }
+    let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+    if ch == 91 {
+        i += 1
+        let mut found = false
+        while i < n {
+            i = scan_skip_ws_and_comments(src, n, i)
+            if i >= n { break }
+            let c = unsafe { keel_str_byte_at_known(src, n, i) }
+            if c == 93 { i += 1; break }
+            if c == 34 {
+                let (value, next) = scan_read_quoted_value(src, n, i)
+                if !str_eq(value, "") { found = true }
+                i = next
+                continue
+            }
+            i += 1
+        }
+        return (found, i)
+    }
+    if ch == 116 && i + 4 <= n && str_eq(str_slice(src, i, i + 4), "true") {
+        return (true, i + 4)
+    }
+    let mut end = i
+    while end < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, end) }) { end += 1 }
+    return (false, end)
+}
+
 pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest {
     let n = str_len(src)
     let paths = DomainVec[String].with_capacity(4)
@@ -1373,6 +1415,10 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
     let mut has_allow_unsafe = false
     let mut allow_unsafe_ffi = false
     let mut allow_unsafe_mem = false
+    let mut has_capability_ceiling = false
+    let mut capability_ceiling: u64 = 0
+    let mut capability_section = false
+    let mut capability_inline_depth: i64 = -1
     let mut trusted_pure_ffi_csv = ""
     let mut depth: i64 = 0
     let mut i: i64 = 0
@@ -1385,25 +1431,67 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
             i = scan_skip_quoted(src, n, i, ch)
             continue
         }
+        if ch == 91 && depth == 0 {
+            let probe = scan_skip_ws_and_comments(src, n, i + 1)
+            if probe < n && scan_is_ident_start(unsafe { keel_str_byte_at_known(src, n, probe) }) {
+                let mut end = probe + 1
+                while end < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, end) }) { end += 1 }
+                let after = scan_skip_ws_and_comments(src, n, end)
+                if after < n && unsafe { keel_str_byte_at_known(src, n, after) } == 93 {
+                    if str_eq(str_slice(src, probe, end), "capabilities") {
+                        capability_section = true
+                        has_capability_ceiling = true
+                    } else {
+                        capability_section = false
+                    }
+                    i = after + 1
+                    continue
+                }
+            }
+        }
         if ch == 123 { // '{'
             depth += 1
             i += 1
             continue
         }
         if ch == 125 { // '}'
-            if depth > 0 { depth -= 1 }
+            if depth > 0 {
+                depth -= 1
+                if capability_inline_depth >= 0 && depth == capability_inline_depth {
+                    capability_inline_depth = -1
+                }
+            }
             i += 1
             continue
         }
-        if (depth == 1 || depth == 0) && scan_is_ident_start(ch) {
+        let in_inline_caps = capability_inline_depth >= 0 && depth == capability_inline_depth + 1
+        if (depth == 1 || depth == 0 || in_inline_caps) && scan_is_ident_start(ch) {
             let start = i
             i += 1
             while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, i) }) { i += 1 }
             let key = str_slice(src, start, i)
             let after_key = scan_skip_ws_and_comments(src, n, i)
             let sep_ch = if after_key < n { unsafe { keel_str_byte_at_known(src, n, after_key) } } else { 0 }
-            if (depth == 1 && sep_ch == 58) || (depth == 0 && sep_ch == 61) { // ':' or '='
+            if (depth == 1 && sep_ch == 58) || (depth == 0 && sep_ch == 61) ||
+               (in_inline_caps && (sep_ch == 58 || sep_ch == 61)) { // ':' or '='
                 let val_pos = scan_skip_ws_and_comments(src, n, after_key + 1)
+                if depth == 1 && str_eq(key, "capabilities") && sep_ch == 58 &&
+                   val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 123 {
+                    has_capability_ceiling = true
+                    capability_inline_depth = 1
+                    i = val_pos
+                    continue
+                }
+                let cap_bit = scan_capability_bit(key)
+                let in_capabilities = (capability_section && depth == 0 && sep_ch == 61) ||
+                    (capability_inline_depth >= 0 && depth == capability_inline_depth + 1 &&
+                     (sep_ch == 58 || sep_ch == 61))
+                if in_capabilities && cap_bit != 0 {
+                    let parsed = scan_capability_value(src, n, val_pos)
+                    if parsed.0 { capability_ceiling = capability_ceiling | cap_bit }
+                    i = parsed.1
+                    continue
+                }
                 if depth == 1 && str_eq(key, "name") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 34 {
                     let (v, nxt) = scan_read_quoted_value(src, n, val_pos)
                     name = v
@@ -1546,6 +1634,8 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
         allow_unsafe_mem: allow_unsafe_mem,
+        has_capability_ceiling: has_capability_ceiling,
+        capability_ceiling: capability_ceiling,
         trusted_pure_ffi_csv: trusted_pure_ffi_csv
     }
 }
@@ -1586,6 +1676,8 @@ pub struct QuerySearchRoots {
     pub has_allow_unsafe: bool,
     pub allow_unsafe_ffi: bool,
     pub allow_unsafe_mem: bool,
+    pub has_capability_ceiling: bool,
+    pub capability_ceiling: u64,
     pub trusted_pure_ffi_csv: String,
 }
 
@@ -1707,6 +1799,8 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
     let mut has_allow_unsafe = false
     let mut allow_unsafe_ffi = false
     let mut allow_unsafe_mem = false
+    let mut has_capability_ceiling = false
+    let mut capability_ceiling: u64 = 0
     let mut trusted_pure_ffi_csv = ""
     if !str_eq(project_root, "") {
         let mod_path = scan_path_join(project_root, "mod.kova")
@@ -1719,6 +1813,8 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
             has_allow_unsafe = man.has_allow_unsafe
             allow_unsafe_ffi = man.allow_unsafe_ffi
             allow_unsafe_mem = man.allow_unsafe_mem
+            has_capability_ceiling = man.has_capability_ceiling
+            capability_ceiling = man.capability_ceiling
             trusted_pure_ffi_csv = man.trusted_pure_ffi_csv
             let mut si: i64 = 0
             while si < man.source_dirs.len() {
@@ -1903,6 +1999,8 @@ pub fn scan_discover_search_roots_locked(entry_or_dir: String, compiler_exe: Str
         has_allow_unsafe: has_allow_unsafe,
         allow_unsafe_ffi: allow_unsafe_ffi,
         allow_unsafe_mem: allow_unsafe_mem,
+        has_capability_ceiling: has_capability_ceiling,
+        capability_ceiling: capability_ceiling,
         trusted_pure_ffi_csv: trusted_pure_ffi_csv
     }
 }

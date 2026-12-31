@@ -3026,3 +3026,364 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
 
     return hir
 }
+
+// ── RFC 0035 mod.kova Capability Ceiling Enforcement (E0997) ─────────────────
+
+const EFF_CAP_FS: u64 = 1
+const EFF_CAP_NET: u64 = 2
+const EFF_CAP_ENV: u64 = 4
+const EFF_CAP_PROC: u64 = 8
+const EFF_CAP_FFI: u64 = 16
+const EFF_CAP_UNSAFE: u64 = 32
+const EFF_CAP_ALL: u64 = 63
+
+fn eff_cap_label(mask: u64) -> String {
+    let mut out = ""
+    if (mask & EFF_CAP_FS) != 0 { out = out + (if str_eq(out, "") { "fs" } else { ", fs" }) }
+    if (mask & EFF_CAP_NET) != 0 { out = out + (if str_eq(out, "") { "net" } else { ", net" }) }
+    if (mask & EFF_CAP_ENV) != 0 { out = out + (if str_eq(out, "") { "env" } else { ", env" }) }
+    if (mask & EFF_CAP_PROC) != 0 { out = out + (if str_eq(out, "") { "proc" } else { ", proc" }) }
+    if (mask & EFF_CAP_FFI) != 0 { out = out + (if str_eq(out, "") { "ffi" } else { ", ffi" }) }
+    if (mask & EFF_CAP_UNSAFE) != 0 { out = out + (if str_eq(out, "") { "unsafe" } else { ", unsafe" }) }
+    if str_eq(out, "") { return "none" }
+    return out
+}
+
+fn eff_cap_for_imported(f: HirFunc, link: String) -> u64 {
+    let has_io = (f.effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0
+    let declared_no_io = (f.effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) != 0 &&
+        (f.effect_flags & HIR_EFF_IO) == 0
+    // Pure / in-memory imported helpers (e.g. `std.http.format_http_host`,
+    // `std.fs.path_join`) carry neither HIR_EFF_IO nor HIR_EFF_MAY_IO and must
+    // remain usable under empty or restricted [capabilities] ceilings.
+    if !has_io || declared_no_io { return 0 }
+    if str_starts_with(link, "kova_fn_std_fs__") ||
+       str_starts_with(link, "kova_fn_std_fs_capability__") {
+        return EFF_CAP_FS
+    }
+    if str_starts_with(link, "kova_fn_std_net__") ||
+       str_starts_with(link, "kova_fn_std_net_unix__") ||
+       str_starts_with(link, "kova_fn_std_http__") ||
+       str_starts_with(link, "kova_fn_std_tls__") {
+        return EFF_CAP_NET
+    }
+    if str_starts_with(link, "kova_fn_std_process__") {
+        if str_eq(link, "kova_fn_std_process__env_get") ||
+           str_eq(link, "kova_fn_std_process__env_or") ||
+           str_starts_with(link, "kova_fn_std_process__env_") {
+            return EFF_CAP_ENV
+        }
+        return EFF_CAP_PROC
+    }
+    if str_starts_with(link, "kova_fn_std_os__") {
+        if str_eq(link, "kova_fn_std_os__cwd") { return EFF_CAP_FS }
+        if str_eq(link, "kova_fn_std_os__args") ||
+           str_eq(link, "kova_fn_std_os__home_dir") ||
+           str_eq(link, "kova_fn_std_os__temp_dir") ||
+           str_starts_with(link, "kova_fn_std_os__Env") {
+            return EFF_CAP_ENV
+        }
+    }
+    return 0
+}
+
+fn eff_cap_for_extern(name: String) -> u64 {
+    if eff_is_known_non_alloc_intrinsic(name) { return 0 }
+    if str_eq(name, "open") || str_eq(name, "openat") ||
+       str_eq(name, "read") || str_eq(name, "write") ||
+       str_eq(name, "pread") || str_eq(name, "pwrite") ||
+       str_eq(name, "fopen") || str_eq(name, "fclose") ||
+       str_eq(name, "fread") || str_eq(name, "fwrite") ||
+       str_eq(name, "unlink") || str_eq(name, "rename") ||
+       str_eq(name, "mkdir") || str_eq(name, "rmdir") ||
+       str_eq(name, "stat") || str_eq(name, "fstat") ||
+       str_eq(name, "lstat") || str_eq(name, "fsync") ||
+       str_eq(name, "getcwd") || str_eq(name, "remove") ||
+       str_eq(name, "symlink") || str_eq(name, "readlink") ||
+       str_eq(name, "chmod") || str_eq(name, "chown") ||
+       str_eq(name, "flock") ||
+       str_starts_with(name, "keel_fs_") ||
+       str_starts_with(name, "keel_osfs_") ||
+       str_starts_with(name, "kova_rt_fs_") ||
+       str_eq(name, "kova_pal_flock") ||
+       str_eq(name, "kova_pal_unlock") ||
+       str_eq(name, "kova_pal_readlink") ||
+       str_eq(name, "kova_pal_symlink") {
+        return EFF_CAP_FS | EFF_CAP_FFI
+    }
+    if str_eq(name, "socket") || str_eq(name, "connect") ||
+       str_eq(name, "bind") || str_eq(name, "listen") ||
+       str_eq(name, "accept") || str_eq(name, "send") ||
+       str_eq(name, "recv") || str_eq(name, "sendto") ||
+       str_eq(name, "recvfrom") || str_eq(name, "setsockopt") ||
+       str_eq(name, "getsockopt") || str_eq(name, "getaddrinfo") ||
+       str_eq(name, "freeaddrinfo") ||
+       str_starts_with(name, "keel_net_") ||
+       str_starts_with(name, "keel_tcp_") ||
+       str_starts_with(name, "keel_udp_") ||
+       str_starts_with(name, "keel_http_") ||
+       (str_starts_with(name, "keel_tls_") && !str_starts_with(name, "keel_tls_sansio_")) ||
+       str_starts_with(name, "kova_dns_") ||
+       str_starts_with(name, "kova_http_") ||
+       str_starts_with(name, "kova_rt_net_") ||
+       str_starts_with(name, "kova_rt_http_") ||
+       str_starts_with(name, "kova_rt_tls_") ||
+       str_starts_with(name, "kova_pal_http_") ||
+       str_eq(name, "kova_pal_unix_bind") ||
+       str_starts_with(name, "kova_pal_host_unix_") {
+        return EFF_CAP_NET | EFF_CAP_FFI
+    }
+    if str_eq(name, "getenv") || str_eq(name, "setenv") ||
+       str_eq(name, "unsetenv") || str_eq(name, "putenv") ||
+       str_starts_with(name, "keel_env_") ||
+       str_starts_with(name, "keel_rt_get_env") ||
+       str_starts_with(name, "keel_rt_set_env") ||
+       str_starts_with(name, "keel_os_env_") ||
+       str_starts_with(name, "kova_rt_env_") {
+        return EFF_CAP_ENV | EFF_CAP_FFI
+    }
+    if str_eq(name, "system") || str_eq(name, "popen") ||
+       str_eq(name, "fork") || str_eq(name, "vfork") ||
+       str_eq(name, "execve") || str_eq(name, "execv") ||
+       str_eq(name, "execvp") || str_eq(name, "execl") ||
+       str_eq(name, "execlp") || str_eq(name, "posix_spawn") ||
+       str_eq(name, "posix_spawnp") || str_eq(name, "waitpid") ||
+       str_eq(name, "kill") || str_eq(name, "exit") || str_eq(name, "_exit") ||
+       str_starts_with(name, "keel_proc_") ||
+       str_starts_with(name, "keel_process_") ||
+       str_starts_with(name, "kova_proc_") ||
+       str_starts_with(name, "kova_rt_proc_") ||
+       str_starts_with(name, "kova_rt_process_") ||
+       str_starts_with(name, "kova_pal_child_") {
+        return EFF_CAP_PROC | EFF_CAP_FFI
+    }
+    return EFF_CAP_FFI
+}
+
+pub fn hir_validate_capability_ceiling(hir: TypedHir, restricted: bool, ceiling: u64) -> void {
+    if !restricted { return }
+    let allowed = ceiling & EFF_CAP_ALL
+    let denied = allowed ^ EFF_CAP_ALL
+    if denied == 0 { return }
+    let ceiling_label = eff_cap_label(allowed)
+    let fn_count = hir.funcs.len()
+    let fn_caps = DomainVec[u64].with_capacity(fn_count + 1)
+    defer fn_caps.destroy()
+    let mut fi: i64 = 0
+    while fi < fn_count {
+        let f = hir.funcs.index_get(fi)
+        let mut req: u64 = 0
+        if f.is_extern {
+            req = eff_cap_for_extern(hir.pool.sym_text(f.name_sym))
+        } else if f.is_imported {
+            let link = if f.link_sym != HIR_NONE { hir.pool.sym_text(f.link_sym) } else { "" }
+            req = eff_cap_for_imported(f, link)
+        }
+        fn_caps.push(req)
+        fi += 1
+    }
+
+    let block_work = DomainVec[u32].with_capacity(32)
+    let expr_work = DomainVec[ExprId].with_capacity(64)
+    let visited_expr = DomainMap[i64, bool].with_capacity(64)
+    defer {
+        block_work.destroy()
+        expr_work.destroy()
+        visited_expr.destroy()
+    }
+
+    let mut bi: i64 = 0
+    while bi < hir.bodies.len() {
+        let body = hir.bodies.index_get(bi)
+        bi += 1
+        if body.fn_id == HIR_NONE || hir_i64(body.fn_id) >= fn_count { continue }
+        let f = hir.funcs.index_get(hir_i64(body.fn_id))
+        if f.is_imported || f.is_extern { continue }
+        let template = hir.mono_origin_fn.get(hir_i64(body.fn_id)) ?? body.fn_id
+        if body.sdk_origin != HIR_SOURCE_USER ||
+           hir.attributes.contains("$std_body$" + hir_fmt_u32(template)) {
+            continue
+        }
+        let ffid = builtin.to[i64](f.span.file_id)
+        if ffid >= 0 && ffid < hir.file_sdk_origins.len() &&
+           hir.file_sdk_origins.index_get(ffid) != HIR_SOURCE_USER {
+            continue
+        }
+        if body.root_block != HIR_NONE && hir_i64(body.root_block) < hir.blocks.len() {
+            block_work.push(body.root_block)
+        }
+    }
+
+    while block_work.len() > 0 || expr_work.len() > 0 {
+        while let Some(bid) = block_work.pop() {
+            if bid == HIR_NONE || hir_i64(bid) >= hir.blocks.len() { continue }
+            let blk = hir.blocks.index_get(hir_i64(bid))
+            if blk.tail_expr != HIR_NONE { expr_work.push(blk.tail_expr) }
+            let mut si: i64 = 0
+            while si < hir_i64(blk.stmt_len) {
+                let sidx = hir_i64(blk.stmt_start) + si
+                if sidx >= hir.extra_u32.len() { break }
+                let sid = hir.extra_u32.index_get(sidx)
+                if sid != HIR_NONE && hir_i64(sid) < hir.stmts.len() {
+                    let s = hir.stmts.index_get(hir_i64(sid))
+                    if s.kind == HIR_STMT_LET {
+                        if s.data1 != HIR_NONE { expr_work.push(s.data1) }
+                        if s.data3 != HIR_NONE { block_work.push(s.data3) }
+                    } else if s.kind == HIR_STMT_ASSIGN {
+                        if s.data1 != HIR_NONE { expr_work.push(s.data1) }
+                        if s.data2 != HIR_NONE { expr_work.push(s.data2) }
+                    } else if s.kind == HIR_STMT_RETURN || s.kind == HIR_STMT_EXPR ||
+                              s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+                        if s.data0 != HIR_NONE { expr_work.push(s.data0) }
+                    } else if s.kind == HIR_STMT_WHILE {
+                        if s.data0 != HIR_NONE { expr_work.push(s.data0) }
+                        if s.data1 != HIR_NONE { block_work.push(s.data1) }
+                    } else if s.kind == HIR_STMT_FOR {
+                        if s.data0 != HIR_NONE { expr_work.push(s.data0) }
+                        if s.data1 != HIR_NONE { block_work.push(s.data1) }
+                        if s.data2 != HIR_NONE { expr_work.push(s.data2) }
+                    }
+                }
+                si += 1
+            }
+        }
+        while let Some(eid) = expr_work.pop() {
+            if eid == HIR_NONE || hir_i64(eid) >= hir.exprs.len() { continue }
+            let eidx = hir_i64(eid)
+            if visited_expr.contains(eidx) { continue }
+            let _ = visited_expr.insert(eidx, true)
+            let e = hir.exprs.index_get(eidx)
+            let efid = builtin.to[i64](e.span.file_id)
+            let is_user_span = !(efid >= 0 && efid < hir.file_sdk_origins.len() &&
+                hir.file_sdk_origins.index_get(efid) != HIR_SOURCE_USER)
+            if is_user_span {
+                if e.kind == HIR_EXPR_UNSAFE {
+                    let need = if e.data1 == HIR_UNSAFE_FFI { EFF_CAP_FFI } else { EFF_CAP_UNSAFE }
+                    let extra = need & denied
+                    if extra != 0 {
+                        hir.diags.error("E0997", e.span,
+                            "capability_ceiling.exceeded: `" + eff_cap_label(extra) +
+                            "` is denied by mod.kova [capabilities] ceiling `" + ceiling_label + "`")
+                    }
+                } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+                    let is_builtin = (e.flags & HIR_EFLAG_BUILTIN) != 0
+                    let is_trait = (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0
+                    if !is_builtin && !is_trait && e.data0 != HIR_NONE {
+                        let tidx = hir_i64(e.data0)
+                        if tidx >= 0 && tidx < fn_count {
+                            let extra = fn_caps.index_get(tidx) & denied
+                            if extra != 0 {
+                                let callee = eff_display_fn_name(hir, tidx)
+                                hir.diags.error("E0997", e.span,
+                                    "capability_ceiling.exceeded: call to `" + callee + "` requires capability `" +
+                                    eff_cap_label(extra) + "` denied by mod.kova [capabilities] ceiling `" +
+                                    ceiling_label + "`")
+                            }
+                        }
+                    }
+                } else if e.kind == HIR_EXPR_FN_REF {
+                    if e.data0 != HIR_NONE {
+                        let tidx = hir_i64(e.data0)
+                        if tidx >= 0 && tidx < fn_count {
+                            let extra = fn_caps.index_get(tidx) & denied
+                            if extra != 0 {
+                                let callee = eff_display_fn_name(hir, tidx)
+                                hir.diags.error("E0997", e.span,
+                                    "capability_ceiling.exceeded: reference to `" + callee + "` requires capability `" +
+                                    eff_cap_label(extra) + "` denied by mod.kova [capabilities] ceiling `" +
+                                    ceiling_label + "`")
+                            }
+                        }
+                    }
+                }
+            }
+            if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+                if e.data0 != HIR_NONE { block_work.push(e.data0) }
+            } else if e.kind == HIR_EXPR_WITH {
+                if e.data0 != HIR_NONE { block_work.push(e.data0) }
+                if e.data1 != 0 && e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_IF {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { block_work.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_MATCH {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let base = hir_i64(e.data1) + k * 3
+                    if base + 2 >= hir.extra_u32.len() { break }
+                    let guard_e = hir.extra_u32.index_get(base + 1)
+                    let body_e = hir.extra_u32.index_get(base + 2)
+                    if guard_e != HIR_NONE { expr_work.push(guard_e) }
+                    if body_e != HIR_NONE { expr_work.push(body_e) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL ||
+                      e.kind == HIR_EXPR_INDIRECT_CALL || e.kind == HIR_EXPR_STRUCT_LIT ||
+                      e.kind == HIR_EXPR_SUSPEND {
+                if e.kind == HIR_EXPR_INDIRECT_CALL && e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                let mut k: i64 = 0
+                while k < hir_i64(e.data2) {
+                    let idx = hir_i64(e.data1) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_ENUM_CTOR {
+                if e.data2 > 1 {
+                    let mut k: i64 = 0
+                    while k < hir_i64(e.data2) {
+                        let idx = hir_i64(e.data1) + k
+                        if idx >= hir.extra_u32.len() { break }
+                        let sub = hir.extra_u32.index_get(idx)
+                        if sub != HIR_NONE { expr_work.push(sub) }
+                        k += 1
+                    }
+                } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len() {
+                    expr_work.push(e.data1)
+                }
+            } else if e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+                let mut k: i64 = 0
+                while k < hir_i64(e.data1) {
+                    let idx = hir_i64(e.data0) + k
+                    if idx >= hir.extra_u32.len() { break }
+                    let sub = hir.extra_u32.index_get(idx)
+                    if sub != HIR_NONE { expr_work.push(sub) }
+                    k += 1
+                }
+            } else if e.kind == HIR_EXPR_ARRAY_LIT {
+                if (e.flags & HIR_EFLAG_ARRAY_REPEAT) != 0 {
+                    if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+                } else {
+                    let mut k: i64 = 0
+                    while k < hir_i64(e.data1) {
+                        let idx = hir_i64(e.data0) + k
+                        if idx >= hir.extra_u32.len() { break }
+                        let sub = hir.extra_u32.index_get(idx)
+                        if sub != HIR_NONE { expr_work.push(sub) }
+                        k += 1
+                    }
+                }
+            } else if e.kind == HIR_EXPR_BINARY {
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_UNARY {
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+            } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_FIELD_COMPOSE {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+            } else if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+            } else if e.kind == HIR_EXPR_INDEX {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+                if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            } else if e.kind == HIR_EXPR_FIELD_OP {
+                if e.data0 != HIR_NONE { expr_work.push(e.data0) }
+                if e.data1 != HIR_NONE { expr_work.push(e.data1) }
+                if e.data2 != HIR_NONE { expr_work.push(e.data2) }
+            }
+        }
+    }
+}
