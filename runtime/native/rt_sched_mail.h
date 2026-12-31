@@ -73,3 +73,7 @@ enum { KOVA_SCHED_SIDECAR = 0x80 };
 kova_task_sched_sidecar_t* kova_sched_sidecar(keel_sl_task_layout_t*);
 void kova_queue_transition(kova_task_sched_sidecar_t*, unsigned from, unsigned to);
 void kova_fair_handoff(ws_worker_t*, ready_task_t*);
+
+static inline uint64_t kova_lifo_budget(unsigned streak, uint64_t start, uint64_t now) {
+    return streak < 3 && now - start < 20000 ? 20000 - (now - start) : 0;
+}

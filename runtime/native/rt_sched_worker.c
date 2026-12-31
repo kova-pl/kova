@@ -1343,6 +1343,7 @@ void kova_sched_worker_main(void* arg) {
         worker->inline_handoff = false;
         worker->inline_budget = (uint8_t)KOVA_COOP_BUDGET_INIT;
         worker->next_driver_check_ns = 0u;
+        uint64_t chain_start = keel_monotonic_now_ns();
         for (;;) {
             /* Count occupied worker stacks, never queued jobs or reservations. */
             bool native = !((uintptr_t)task & SL_TAG);
@@ -1356,7 +1357,7 @@ void kova_sched_worker_main(void* arg) {
             if (native) atomic_fetch_sub_explicit(&sched->native_workers, 1, memory_order_relaxed);
 
             if (KEEL_LIKELY(!worker->lifo_slot)) break;
-            bool need_service = (worker->lifo_streak >= KOVA_MAX_LIFO_POLLS_PER_TICK) ||
+            bool need_service = !kova_lifo_budget(worker->lifo_streak, chain_start, keel_monotonic_now_ns()) ||
                                 (worker->inline_budget == 0u) ||
                                 (atomic_load_explicit(&sched->next_timer_ns, memory_order_relaxed) != UINT64_MAX);
             if (!need_service && worker->timer_wheel && worker->timer_wheel->initialized) {

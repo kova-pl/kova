@@ -2,6 +2,7 @@
 #include "rt_sched_credit.h"
 #include "rt_sched_mail.h"
 #include <stdio.h>
+#include <string.h>
 #include <stdlib.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d %s\n", __LINE__, #x); abort(); } } while (0)
@@ -140,7 +141,120 @@ static void simultaneous(void) {
     teardown(&f);
 }
 
+typedef struct {
+    keel_sl_task_layout_t task;
+    unsigned char platform[1024 - sizeof(keel_sl_task_layout_t)];
+    kova_task_sched_sidecar_t hot;
+} managed_t;
+
+static void init_task(managed_t* t, kova_resource_group_t* group, unsigned priority,
+                      uint64_t deadline, bool cleanup) {
+    t->hot = (kova_task_sched_sidecar_t){.group = group, .slot_generation = 1};
+    t->task.sched_flags = KOVA_SCHED_SIDECAR;
+    t->task.sched_priority = priority;
+    t->task.sched_deadline_ns = deadline;
+    t->task.run.destroying = cleanup;
+    void* hot = &t->hot;
+    memcpy((char*)t + 256 + 736, &hot, sizeof(hot));
+}
+
+static ready_task_t* turn(ws_worker_t* w, uint64_t now, uint64_t cpu) {
+    kova_run_lease_t lease;
+    ready_task_t* item = kova_fair_take(w, now, &lease);
+    CHECK(item && lease.reserved_cpu_ns);
+    kova_fair_finish(w, &lease, now+cpu, cpu);
+    return item;
+}
+
+static void bandwidth(void) {
+    fixture_t f = {0};
+    setup(&f);
+    managed_t t[10] = {0};
+    for (int i = 0; i < 10; ++i) {
+        init_task(t+i, f.g, i%5, i%5 == 3, i%5 == 4);
+        CHECK(kova_fair_ingest(f.w, sl_item(&t[i].task), 1));
+    }
+    unsigned counts[5] = {0};
+    for (unsigned i = 0; i < 16000; ++i) {
+        uint64_t now = 100 + i * 2500;
+        ready_task_t* item = turn(f.w, now, 2500);
+        unsigned j = 0;
+        while (j < 10 && item != sl_item(&t[j].task)) ++j;
+        CHECK(j < 10);
+        ++counts[j%5];
+        CHECK(counts[3] <= (i+1+20)/2);
+        t[j].hot.ready_since_ns = 0;
+        CHECK(kova_fair_ingest(f.w, item, now));
+    }
+    CHECK(counts[4] == 1000);
+    CHECK(counts[3] >= 7990 && counts[3] <= 8010);
+    CHECK(counts[1] >= 3480 && counts[1] <= 3520);
+    CHECK(counts[0] >= 2605 && counts[0] <= 2645);
+    CHECK(counts[2] >= 855 && counts[2] <= 895);
+    for (unsigned i = 0; i < 10; ++i) turn(f.w, 40000100, 1);
+    teardown(&f);
+}
+
+static void promotion(void) {
+    fixture_t f = {0};
+    setup(&f);
+    managed_t t[5] = {0};
+    for (int i = 0; i < 5; ++i) {
+        init_task(t+i, f.g, i == 0 ? 1 : 2, 0, i >= 3);
+        CHECK(kova_fair_ingest(f.w, sl_item(&t[i].task), 1));
+    }
+    CHECK(turn(f.w, 1, 10000) == sl_item(&t[3].task));
+    CHECK(turn(f.w, 250001, 10000) == sl_item(&t[4].task));
+    CHECK(turn(f.w+1, 500001, 2000) == sl_item(&t[1].task));
+    CHECK(t[1].hot.ready_since_ns == 1 && t[1].hot.last_worker == 1 && !t[1].hot.flags);
+    CHECK(turn(f.w, 500002, 2000) == sl_item(&t[2].task));
+    CHECK(turn(f.w, 500003, 2000) == sl_item(&t[0].task));
+    teardown(&f);
+}
+
+static void deadline_pages(void) {
+    fixture_t f = {0};
+    setup(&f);
+    managed_t* t = calloc(150, sizeof(*t));
+    CHECK(t);
+    for (int i = 0; i < 150; ++i) {
+        init_task(t+i, f.g, 0, 75-i/2, false);
+        CHECK(kova_fair_ingest(f.w+(i%2), sl_item(&t[i].task), 1));
+    }
+    for (int i = 148; i >= 0; i -= 2) {
+        CHECK(turn(f.w, 2, 1000) == sl_item(&t[i].task));
+        CHECK(turn(f.w, 2, 1000) == sl_item(&t[i+1].task));
+    }
+    free(t);
+    teardown(&f);
+}
+
+static void deadline_rate(void) {
+    fixture_t f = {0};
+    setup(&f);
+    f.g->deadline_rate_ns = 1000000;
+    managed_t t[2] = {0};
+    for (int i = 0; i < 2; ++i) {
+        init_task(t+i, f.g, 0, 1, false);
+        CHECK(kova_fair_ingest(f.w, sl_item(&t[i].task), 1));
+    }
+    CHECK(turn(f.w, 1, 50000) == sl_item(&t[0].task));
+    kova_run_lease_t lease;
+    CHECK(!kova_fair_take(f.w, 50001, &lease));
+    uint64_t refill = kova_fair_next_refill(f.w, 50001);
+    CHECK(refill >= 2000000 && refill <= 2050001);
+    CHECK(turn(f.w, refill, 2000) == sl_item(&t[1].task));
+    teardown(&f);
+}
+
 int main(void) {
+    CHECK(kova_lifo_budget(2, 1, 20000) == 1);
+    CHECK(!kova_lifo_budget(3, 1, 2));
+    CHECK(!kova_lifo_budget(0, 1, 20001));
+    bandwidth();
+    deadline_rate();
+    deadline_pages();
+    promotion();
     simultaneous();
     hierarchy();
     growth();
