@@ -18,7 +18,7 @@ import stage1.verify.proof_session.{ProofSession}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import std.process.{env_get}
 import stage1.verify.proof_encap
-import std.crypto.{blake3_hex}
+import std.crypto.{blake3_hex, random_hex}
 import stage1.verify.termination.{HIR_CONTRACT_DECREASES}
 
 fn span() -> AstSpan { return AstSpan { file_id: 0, tok_start: 0, tok_end: 1, line: 1, col: 1 } }
@@ -202,7 +202,7 @@ fn lifecycle() {
 }
 
 fn session() -> ProofSession {
-    return ProofSession { root: env_get("S4_STORE") ?? "", solver: env_get("S4_Z3") ?? "z3",
+    return ProofSession { root: "", solver: env_get("S4_Z3") ?? "z3",
         policy: "checked", target: "arm64", timeout_ms: 2000, unroll: 8, rlimit: 0 }
 }
 
@@ -309,6 +309,16 @@ fn edit_provider(h: TypedHir) {
     let _ = h.blocks.set(0, block)
 }
 
+fn isolated_store() -> String {
+    let root = env_get("S4_STORE") ?? "/tmp"
+    let fs = ArtifactRoot.open(root) catch { assert(false); return "" }
+    defer fs.destroy()
+    let nonce = random_hex(12) catch { assert(false); return "" }
+    let dir = "kova-fv053-" + nonce
+    assert(fs.mkdir_all(dir))
+    return root + "/" + dir
+}
+
 fn reuse(n: i64, root: String) {
     let h = forwarding_module(n)
     let mut s = session()
@@ -319,12 +329,20 @@ fn reuse(n: i64, root: String) {
     let before = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
     let cold = evaluate_incremental(ws, h, h.contracts, before, req, streams, s) catch { assert(false); return }
     assert(!cold.partial && cold.evaluations.len() == n + 1 && cold.required == n + 1)
+    if root != "" {
+        req.allow_solver = false
+        let fresh = evaluate_incremental(ProofWorkspace.new(), h, h.contracts, before, req, streams, s) catch { assert(false); return }
+        assert(!fresh.partial && fresh.solved == 0 && fresh.reused == cold.required)
+        assert(fresh.evaluations.len() == n + 1)
+    }
     edit_provider(h)
     let after = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
     req.allow_solver = false
     if root != "" {
         let copied = evaluate_incremental(ProofWorkspace.new(), h, h.contracts, after, req, streams, s) catch { assert(false); return }
-        assert(copied.partial && copied.evaluations.len() == 0 && copied.admitted.len() == 0 && copied.reused == 0)
+        assert(copied.partial && copied.evaluations.len() == n && copied.admitted.len() == 0)
+        assert(copied.reused == n && copied.solved == 0)
+        for e in copied.evaluations { assert(e.reason == "Suspended(MissingProvider)") }
     }
     let pending = evaluate_incremental(ws, h, h.contracts, after, req, streams, s) catch { assert(false); return }
     assert(pending.partial && pending.reused == n && pending.solved == 0 && pending.admitted.len() == 0)
@@ -341,7 +359,7 @@ fn reuse(n: i64, root: String) {
 }
 
 @test("retain suspended client objects and recheck without re-solving")
-fn persisted_reuse() { reuse(3, session().root) }
+fn persisted_reuse() { reuse(3, isolated_store()) }
 
 @test("reuse at least 99 percent across the full fanout")
 fn fanout() { reuse(10000, "") }
@@ -445,7 +463,7 @@ fn loop_entry_mutant() {
 fn generation_revocation() {
     let h = forwarding_module(0)
     let mut s = session()
-    s.root = env_get("S4_STORE") ?? "/tmp"
+    s.root = isolated_store()
     s.policy = "checked-generation"
     let fs = ArtifactRoot.open(s.root) catch { assert(false); return }
     defer fs.destroy()
@@ -587,4 +605,39 @@ fn candidate_reuse() {
     let warm = evaluate_incremental(ws, h, h.contracts, after, req, streams, s) catch { assert(false); return }
     assert(!warm.partial && warm.solved == 1 && warm.reused * 100 >= warm.required * 99)
     assert(warm.admitted.len() == n)
+}
+
+@test("a content-valid replacement discharge cannot inherit the compiler attestation")
+fn forged_discharge() {
+    let h = candidate_module(1)
+    let mut s = session()
+    s.root = isolated_store()
+    let streams = DomainVec[SyntaxTokenStream].new()
+    let mut req = request()
+    let index = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let cold = evaluate_proof_request(h, h.contracts, index, req, streams, s) catch { assert(false); return }
+    assert(!cold.partial && cold.admitted.len() == 1)
+    req.allow_solver = false
+    let fresh = evaluate_proof_request(h, h.contracts, index, req, streams, s) catch { assert(false); return }
+    assert(!fresh.partial && fresh.solved == 0 && fresh.reused == cold.required && fresh.admitted.len() == 1)
+    let fs = ArtifactRoot.open(s.root) catch { assert(false); return }
+    defer fs.destroy()
+    let files = fs.files("fv053-v1/snapshots", 16) ?? { assert(false); return }
+    assert(files.len() == 2)
+    for file in files {
+        let id = fs.read_to_string("fv053-v1/snapshots/" + file, 64) catch { assert(false); return }
+        let seal = read_graph(s.root, id) ?? { assert(false); return }
+        let head = read_graph(s.root, seal.children.index_get(0)) ?? { assert(false); return }
+        let claim = proof_object("provider-certificate", blake3_hex("forged"), "{\"discharged\":true}")
+        let fake = put_object(s.root, claim) ?? { assert(false); return }
+        let _ = head.children.set(head.children.len() - 1, fake)
+        let replacement = put_object(s.root, head) ?? { assert(false); return }
+        assert(publish_graph(s.root, replacement))
+        let _ = seal.children.set(0, replacement)
+        let copied = put_object(s.root, seal) ?? { assert(false); return }
+        assert(publish_graph(s.root, copied))
+    }
+    let rejected = evaluate_proof_request(h, h.contracts, index, req, streams, s) catch { assert(false); return }
+    assert(rejected.partial && rejected.reused == 0 && rejected.solved == 0)
+    assert(rejected.evaluations.len() == 0 && rejected.admitted.len() == 0)
 }

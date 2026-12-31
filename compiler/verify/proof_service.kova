@@ -10,15 +10,15 @@ import stage1.verify.smt_emit.{SmtScript, smt_bv_from_lit, smt_no_overflow_add,
     smt_no_overflow_sub, smt_implies, smt_and, smt_or, smt_not}
 import stage1.kova_hir_pool.{hir_i64, HIR_NONE, HIR_TID_I64, HIR_TID_BOOL}
 import stage1.kova_hir_proof_index.{ModuleProofIndex, SummaryKind}
-import stage1.build_dag_json.{build_quote}
+import stage1.build_dag_json.{build_quote, build_json_text}
 import stage1.kova_syntax_arena.{SyntaxTokenStream}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.proof_api.{VerifiedFactTable, VerifiedFactV1}
 import stage1.verify.proof_session.{ProofSession, FunctionProof, FormulaReceipt, CallObligation, solve_formula, summary_member, PROOF_ENCODING_VERSION, proof_key,
-    verify_function, verify_vc, publish_facts}
+    verify_function, verify_vc, publish_facts, ProofAuthority, body_descriptor, replay_vc}
 import stage1.verify.proof_encap
 import stage1.verify.proof_registry
-import stage1.verify.proof_store.{proof_object, put_object, publish_graph, lookup_graph, cache_enabled}
+import stage1.verify.proof_store.{proof_object, put_object, publish_graph, lookup_graph, read_graph, cache_enabled}
 import stage1.verify.semantic_hir.{ComponentPlan, component_plans}
 import stage1.verify.semantic_closure.{semantic_field}
 import std.crypto.{blake3_hex}
@@ -68,7 +68,7 @@ pub fn proof_environment(session: ProofSession, request: ProofRequest, index: Mo
 
 fn ground(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIndex,
           streams: DomainVec[SyntaxTokenStream], session: ProofSession, plan: ComponentPlan,
-          ctx: ContextDigest, mut batch: ProofBatch) -> Result[Grounding, String] {
+          ctx: ContextDigest, replay: Option[DomainVec[FormulaReceipt]], mut batch: ProofBatch) -> Result[Grounding, String] {
     let proofs = DomainVec[FunctionProof].new()
     let vcs = DomainVec[String].new()
     let descriptors = DomainVec[String].new()
@@ -101,9 +101,15 @@ fn ground(hir: TypedHir, contracts: DomainVec[HirContract], index: ModuleProofIn
             let goal = bundle.goals.index_get(i)
             if goal.kind == "termination" { decreases = true }
             coverage.append(semantic_field(goal.kind))
-            descriptors.push(semantic_field(goal.kind) + semantic_field(goal.semantic_smt))
-            let _ = verify_vc(session, key, mut proof, hir, f, "", false)
-            batch.solved += 1
+            if let Some(receipts) = replay {
+                let receipt = receipts.get(descriptors.len()) ?? { return Err("incomplete replay") }
+                replay_vc(session, mut proof, hir, f, receipt)?
+                batch.reused += 1
+            } else {
+                let _ = verify_vc(session, key, mut proof, hir, f, "", false)
+                batch.solved += 1
+            }
+            descriptors.push(body_descriptor(goal))
         }
         if row.recursive && (!decreases || bundle.proof_mode != "inductive") { return Err("ungrounded induction") }
         for i in 0..bundle.goals.len() {
@@ -124,7 +130,34 @@ fn bind_grounding(plan: ComponentPlan, ctx: ContextDigest, function_key: String,
     return Grounding { binding: binding, formulas: DomainVec[FormulaReceipt].new(), proofs: proofs, vcs: vcs, descriptors: descriptors }
 }
 
-fn persist(root: String, plan: ComponentPlan, proof: Grounding, client: ProofCertificate,
+struct Replay {
+    formulas: DomainVec[FormulaReceipt],
+    theorem: String,
+}
+
+fn restore_graph(root: String, lookup: String, authority: ProofAuthority) -> Option[Replay] {
+    if !authority.available() { return None }
+    let seal = lookup_graph(root, "evidence-attestation", lookup) ?? { return None }
+    if seal.children.len() != 1 { return None }
+    let id = seal.children.index_get(0)
+    let head = read_graph(root, id) ?? { return None }
+    if head.kind != "function-result" || head.children.len() < 4 { return None }
+    let current = lookup_graph(root, head.kind, head.key) ?? { return None }
+    if current.object_id != id { return None }
+    let descriptors = DomainVec[String].new()
+    // Coverage precedes the ordered outcomes, followed by the two certificates.
+    for i in 1..(head.children.len() - 2) {
+        let outcome = read_graph(root, head.children.index_get(i)) ?? { return None }
+        if outcome.kind != "vc-outcome" || outcome.data != "proved" || outcome.children.len() != 1 { return None }
+        let desc = read_graph(root, outcome.children.index_get(0)) ?? { return None }
+        if desc.kind != "vc-descriptor" || desc.key != outcome.key { return None }
+        descriptors.push(desc.data)
+    }
+    let formulas = authority.authenticate(lookup, id, seal.data, descriptors) ?? { return None }
+    return Some(Replay { formulas: formulas, theorem: build_json_text(head.data, "theorem_digest") })
+}
+
+fn persist(root: String, lookup: String, authority: ProofAuthority, plan: ComponentPlan, proof: Grounding, client: ProofCertificate,
            provider: ProviderCertificate) -> Option[String] {
     let b = proof.binding
     let children = DomainVec[String].new()
@@ -173,6 +206,13 @@ fn persist(root: String, plan: ComponentPlan, proof: Grounding, client: ProofCer
     reference.children.push(provider_id)
     let ref_id = put_object(root, reference) ?? { return None }
     if !publish_graph(root, ref_id) { return None }
+    if authority.available() {
+        let tag = authority.attest(lookup, id, proof.descriptors, proof.formulas, proof.proofs) ?? { return None }
+        let seal = proof_object("evidence-attestation", lookup, tag)
+        seal.children.push(id)
+        let sealed_id = put_object(root, seal) ?? { return None }
+        if !publish_graph(root, sealed_id) { return None }
+    }
     return Some(id)
 }
 
@@ -367,9 +407,8 @@ fn call_obligations(hir: TypedHir, index: ModuleProofIndex, plans: DomainVec[Com
     return Some(goals)
 }
 
-// Only receipts minted by this instance can skip a solve. No deserializer
-// constructs an entry in this table. In particular, a writable proof root
-// can cause a miss but cannot supply its own theorem or outcome set.
+// In-memory receipts and independently authenticated disk receipts share
+// the same semantic lookup. Neither carries forward provider authority.
 pub struct ProofWorkspace {
     receipts: DomainMap[String, Grounding],
 }
@@ -417,7 +456,9 @@ fn summary_proof(hir: TypedHir, plan: ComponentPlan, goals: DomainVec[CallObliga
         // site-specific VC and coverage identities are still distinct.
         if goal.operation != HIR_NONE { candidates = true }
         if let Some(saved) = replay {
-            formulas.push(saved.get(i) ?? { return Err("missing formula") })
+            let receipt = saved.get(i) ?? { return Err("missing formula") }
+            if !receipt.matches(descriptor) { return Err("call obligation mismatch") }
+            formulas.push(receipt)
             batch.reused += 1
         } else if let Some(receipt) = discharged.get(logical) {
             formulas.push(receipt)
@@ -440,14 +481,14 @@ fn summary_proof(hir: TypedHir, plan: ComponentPlan, goals: DomainVec[CallObliga
     }
     let mut result = bind_grounding(plan, ctx, key.format(), blake3_hex(outcomes.finish()),
         blake3_hex(coverage.finish()), proofs, vcs, descriptors)
-    if candidates { result.formulas = formulas }
+    result.formulas = formulas
     return Ok(result)
 }
 
 fn resolved_proof(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec[HirContract],
         index: ModuleProofIndex, plans: DomainVec[ComponentPlan], plan: ComponentPlan,
         streams: DomainVec[SyntaxTokenStream], live: ProofSession, ctx: ContextDigest,
-        request: ProofRequest, root: String, shared: DomainMap[String, FormulaReceipt], mut batch: ProofBatch) -> Result[Grounding, String] {
+        request: ProofRequest, root: String, authority: ProofAuthority, shared: DomainMap[String, FormulaReceipt], mut batch: ProofBatch) -> Result[Grounding, String] {
     let goals = call_obligations(hir, index, plans, plan)
     if plan.needs_summary && goals.is_none() { return Err("summary_required") }
     let dependency = if let Some(items) = goals { plan.assumptions + call_digest(items) } else { plan.expanded }
@@ -471,18 +512,36 @@ fn resolved_proof(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec
             return Ok(saved)
         }
     }
+    if let Some(saved) = restore_graph(root, lookup, authority) {
+        // Regenerate current VCs and sites. A mismatch falls through to a
+        // live solve if permitted. No certificate is imported from JSON.
+        let required = batch.required
+        let reused = batch.reused
+        let restored = if let Some(items) = goals {
+            summary_proof(hir, plan, items, ctx, live, shared, Some(saved.formulas), mut batch)
+        } else {
+            ground(hir, contracts, index, streams, live, plan, ctx, Some(saved.formulas), mut batch)
+        }
+        if let Ok(proof) = restored {
+            if proof.vcs.len() == saved.formulas.len() && proof.binding.theorem_digest == saved.theorem {
+                return Ok(proof)
+            }
+        }
+        batch.required = required
+        batch.reused = reused
+    }
     if !request.allow_solver { return Err("untrusted_cache") }
     let proof = if let Some(items) = goals {
         summary_proof(hir, plan, items, ctx, live, shared, None, mut batch)?
     } else {
-        ground(hir, contracts, index, streams, live, plan, ctx, mut batch)?
+        ground(hir, contracts, index, streams, live, plan, ctx, None, mut batch)?
     }
     let bounds = VerificationBounds.unrestricted()
     let mut object_id = ""
     if cache_enabled(root) {
         let client = issue_client_certificate(plan, proof.binding, ctx, bounds)?
         let provider = issue_provider_certificate(plan, proof.binding, ctx, bounds)?
-        object_id = persist(root, plan, proof, client, provider) ?? { return Err("unpublished or revoked proof") }
+        object_id = persist(root, lookup, authority, plan, proof, client, provider) ?? { return Err("unpublished or revoked proof") }
     }
     // Cache only coordinate-free summaries. A body containing a PCO
     // candidate needs its current HIR site reconstructed on every revision.
@@ -494,7 +553,8 @@ fn resolved_proof(workspace: ProofWorkspace, hir: TypedHir, contracts: DomainVec
     }
     if reusable || proof.formulas.len() > 0 {
         let _ = workspace.receipts.insert(lookup, Grounding { binding: proof.binding, vcs: proof.vcs,
-            object_id: object_id, formulas: proof.formulas, descriptors: DomainVec[String].new(), proofs: DomainVec[FunctionProof].new() })
+            object_id: object_id, formulas: if reusable { DomainVec[FormulaReceipt].new() } else { proof.formulas },
+            descriptors: DomainVec[String].new(), proofs: DomainVec[FunctionProof].new() })
     }
     return Ok(proof)
 }
@@ -527,8 +587,8 @@ pub fn evaluate_with_providers(workspace: ProofWorkspace, hir: TypedHir, contrac
         admitted: DomainVec[VerifiedFactV1].new(), rejected: DomainVec[String].new(),
         required: 0, solved: 0, reused: 0, shared: 0, partial: false }
     let mut table = VerifiedFactTable.new()
-    // Disk objects are untrusted. Only current-session discharges enter
-    // the independent registry, never a serialized 'discharged' flag.
+    let authority = ProofAuthority.open(cache_enabled(session.root), request.allow_solver)
+    // Disable the legacy, unauthenticated report cache for all live VCs.
     let mut live = session
     live.root = ""
     for plan in plans {
@@ -539,7 +599,7 @@ pub fn evaluate_with_providers(workspace: ProofWorkspace, hir: TypedHir, contrac
         }
         if plan.imported_contract { continue }
         let proof = resolved_proof(workspace, hir, contracts, index, plans, plan, streams, live, ctx,
-            request, session.root, shared, mut batch) catch err {
+            request, session.root, authority, shared, mut batch) catch err {
             batch.partial = true
             batch.rejected.push(err)
             continue

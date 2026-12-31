@@ -1,6 +1,11 @@
 //! Proof service shared by native verification and incremental consumers.
 package stage1.verify.proof_session
 
+import stage1.build_cas.{BuildCacheFs, keel_fs_os_cache_lock}
+import stage1.runtime_abi.{keel_rt_host_unlock_file}
+import stage1.storage.artifact.{ArtifactRoot}
+import std.process.{env_get}
+import stage1.verify.proof_store.{valid_digest}
 import stage1.verify_cache.{read_proved, publish_proved}
 import stage1.kova_hir_model.{TypedHir, HirFunc, HirContract, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_LOOP_INVARIANT, HIR_EFLAG_SUBSLICE, HIR_EXPR_BINARY, HIR_EXPR_INDEX, HIR_EXPR_UNARY}
 import stage1.kova_hir_pool.{hir_fmt_u32, hir_i64, hir_u32, HIR_NONE}
@@ -22,7 +27,7 @@ import stage1.verify.z3_runner.{z3_run_smt2, CounterexampleBinding, Z3RunResult,
 import stage1.verify.proof_api
 import std.collections.{Vec}
 import std.fmt.{Buf, fmt_i64}
-import std.crypto.{blake3_hex}
+import std.crypto.{blake3_hex, hmac_sha256_hex, constant_time_eq, random_hex}
 import std.text.{byte_slice, find_byte_offset, parse_i64}
 
 // Bump whenever SMT encoding semantics change so stale cached proofs are invalidated.
@@ -546,6 +551,118 @@ pub struct FormulaReceipt {
     digest: String,
 }
 
+impl FormulaReceipt {
+    pub fn matches(self, descriptor: String) -> bool { return self.digest == blake3_hex(descriptor) }
+}
+
+// The user-selected CAS is never a source of trust. The compiler keeps
+// its local authentication key under the user's private home capability.
+// An unavailable key disables cross-workspace reuse, not verification.
+fn authority_key(create: bool) -> String {
+    let home = env_get("HOME") ?? (env_get("USERPROFILE") ?? "")
+    if home == "" { return "" }
+    let fs = ArtifactRoot.open(home) catch { return "" }
+    defer fs.destroy()
+    let dir = ".kova/fv053"
+    let path = dir + "/discharge.key"
+    if let Ok(secret) = fs.read_to_string(path, 64) {
+        return if valid_digest(secret) { secret } else { "" }
+    }
+    if !create || !fs.mkdir_all(dir) { return "" }
+    let locks = BuildCacheFs.open(home) catch { return "" }
+    defer locks.destroy()
+    let lock = unsafe { keel_fs_os_cache_lock(locks.handle, dir + "/discharge.lock", 1) }
+    if lock == 0 { return "" }
+    defer { unsafe { keel_rt_host_unlock_file(lock) } }
+    if let Ok(existing) = fs.read_to_string(path, 64) {
+        return if valid_digest(existing) { existing } else { "" }
+    }
+    let secret = random_hex(32) catch { return "" }
+    if !valid_digest(secret) || !fs.write_atomic(path, secret) { return "" }
+    return secret
+}
+
+pub struct ProofAuthority {
+    secret: String,
+}
+
+fn receipt_message(lookup: String, object_id: String, descriptors: DomainVec[String]) -> String {
+    let mut message = Buf.new()
+    defer message.drop()
+    message.append("kova.fv053.discharge.v1/" + semantic_field(lookup) + semantic_field(object_id))
+    for descriptor in descriptors { message.append(blake3_hex(descriptor)) }
+    return message.finish()
+}
+
+impl ProofAuthority {
+    pub fn open(enabled: bool, create: bool) -> ProofAuthority {
+        return ProofAuthority { secret: if enabled { authority_key(create) } else { "" } }
+    }
+
+    pub fn available(self) -> bool { return self.secret != "" }
+
+    // Never sign a descriptor supplied solely by a serialized claim.
+    pub fn attest(self, lookup: String, id: String, descriptors: DomainVec[String],
+                  formulas: DomainVec[FormulaReceipt], proofs: DomainVec[FunctionProof]) -> Option[String] {
+        if !self.available() || descriptors.len() == 0 { return None }
+        if formulas.len() > 0 {
+            if formulas.len() != descriptors.len() { return None }
+            for i in 0..formulas.len() {
+                if !formulas.index_get(i).matches(descriptors.index_get(i)) { return None }
+            }
+        } else {
+            let mut pos: i64 = 0
+            for proof in proofs {
+                if !proof.fresh || !proof.complete() { return None }
+                for goal in proof.bundle.goals {
+                    let desc = descriptors.get(pos) ?? { return None }
+                    if desc != body_descriptor(goal) { return None }
+                    pos += 1
+                }
+            }
+            if pos != descriptors.len() { return None }
+        }
+        return Some(hmac_sha256_hex(self.secret, receipt_message(lookup, id, descriptors)))
+    }
+
+    pub fn authenticate(self, lookup: String, id: String, tag: String,
+                        descriptors: DomainVec[String]) -> Option[DomainVec[FormulaReceipt]] {
+        if !self.available() || tag.len() != 64 || descriptors.len() == 0 { return None }
+        let expected = hmac_sha256_hex(self.secret, receipt_message(lookup, id, descriptors))
+        if !constant_time_eq(tag.as_bytes(), expected.as_bytes()) { return None }
+        let receipts = DomainVec[FormulaReceipt].new()
+        for descriptor in descriptors { receipts.push(FormulaReceipt { digest: blake3_hex(descriptor) }) }
+        return Some(receipts)
+    }
+}
+
+pub fn body_descriptor(goal: VerifyVcGoal) -> String {
+    return semantic_field("body") + semantic_field(goal.kind) + semantic_field(goal.goal_name) +
+        semantic_field(goal.proof_mode) + semantic_field(goal.pco_fact_kind) + semantic_field(goal.semantic_smt)
+}
+
+fn record_verified(session: ProofSession, mut proof: FunctionProof, hir: TypedHir, f: HirFunc, goal: VerifyVcGoal) {
+    let site = evidence_site(hir, f, proof.key, session, goal, session_ptr_bits(hir, session))
+    let empty = Vec[String].new()
+    proof.outcomes.push(ProofOutcomeV1 {
+        vc_key: VcKey.new(site, goal.kind, goal.semantic_smt, empty, empty, PROOF_ENCODING_VERSION, session.policy),
+        verdict: Verdict.Proved, proof_kind: if goal.proof_mode == "exact" { ProofKind.Exact } else { ProofKind.Inductive },
+        coverage: Coverage.Complete, trust_mode: TrustMode.ModeA, solver_id: session.solver,
+        elapsed_ms: 0, witness_summary: "", dep_digest: proof.key.dependency_digest() })
+}
+
+pub fn replay_vc(session: ProofSession, mut proof: FunctionProof, hir: TypedHir, f: HirFunc,
+                 receipt: FormulaReceipt) -> Result[void, String] {
+    let goal = proof.bundle.goals.index_get(proof.outcomes.len())
+    if receipt.digest != blake3_hex(body_descriptor(goal)) ||
+       (goal.proof_mode != "exact" && goal.proof_mode != "inductive") ||
+       proof.bundle.uses_builtin_assume || proof.bundle.trusted_premises.len() != 0 {
+        return Err("body obligation mismatch")
+    }
+    record_verified(session, mut proof, hir, f, goal)
+    return Ok(void)
+}
+
 pub fn solve_formula(session: ProofSession, script: String, premise: bool) -> Result[FormulaReceipt, String] {
     let result = z3_run_smt2(session.solver, script, false, DomainVec[SmtParamInfo].new(), session.timeout_ms)
     defer result.destroy()
@@ -590,13 +707,7 @@ pub fn summary_member(session: ProofSession, key: FunctionKey, hir: TypedHir, f:
             smt2: item.script, semantic_smt: item.script, params: DomainVec[SmtParamInfo].new(),
             used_axioms: DomainVec[UsedAxiomRecord].new() }
         bundle.goals.push(goal)
-        let site = evidence_site(hir, f, key, session, goal, session_ptr_bits(hir, session))
-        let empty = Vec[String].new()
-        proof.outcomes.push(ProofOutcomeV1 {
-            vc_key: VcKey.new(site, kind, item.script, empty, empty, PROOF_ENCODING_VERSION, session.policy),
-            verdict: Verdict.Proved, proof_kind: ProofKind.Exact, coverage: Coverage.Complete,
-            trust_mode: TrustMode.ModeA, solver_id: session.solver, elapsed_ms: 0, witness_summary: "",
-            dep_digest: key.dependency_digest() })
+        record_verified(session, mut proof, hir, f, goal)
     }
     return Ok(proof)
 }
