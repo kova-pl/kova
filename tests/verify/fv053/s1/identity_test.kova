@@ -166,8 +166,43 @@ fn impl_method(h: TypedHir, line: u32, generic: bool) -> HirFunc {
         origin.type_param_len = 1
         origin.is_generic = true
     }
+    origin.param_len = 1
+    h.params.push(self_param(h, origin.owner_type_id))
     h.funcs.push(origin)
     return origin
+}
+
+fn self_param(h: TypedHir, receiver: TypeId) -> HirParam {
+    return HirParam { name_sym: h.pool.intern_sym("self"), type_id: receiver, is_mut: false,
+        is_move: false, is_self: true, is_callback: false, local_id: HIR_NONE }
+}
+
+@test("SIV rejects forged names, contracts and unlisted origins on a legal impl")
+fn forged_method() {
+    let h = TypedHir.new("pkg")
+    let f = impl_method(h, 1, false)
+    let _ = h.impl_trait_ids.insert(0, 0)
+    let audit = method_audit(h) catch { assert(false); return }
+    defer audit.legal_impls.drop()
+    let r = audit.legal_impls.index_get(0)
+    let id = concrete_fn_identity(h, f, "pkg", "mod", "") catch { assert(false); return }
+    assert(id.complete && id.impl_digest != "")
+    let contract = siv_contract_digest(id.signature_digest, f.def_id, f.def_id, h.contracts)
+    let args = Vec[String].new()
+    let valid = siv_bind_method(audit, r.canonical_key, r.receiver_term_json, "id", args, contract) catch {
+        assert(false); return
+    }
+    assert(valid.binding_digest == id.impl_digest)
+    if let Ok(_) = siv_bind_method(audit, r.canonical_key, r.receiver_term_json, "forged", args, contract) { assert(false) }
+    if let Ok(_) = siv_bind_method(audit, r.canonical_key, r.receiver_term_json, "id", args, "forged") { assert(false) }
+    if let Ok(_) = siv_bind_hir_method(h, audit, f, "forged") { assert(false) }
+
+    // Same impl_id, method name and signature, but no slot in the impl.
+    let mut unlisted = f
+    unlisted.def_id = 1
+    h.funcs.push(unlisted)
+    let forged = concrete_fn_identity(h, unlisted, "pkg", "mod", "") catch { assert(false); return }
+    assert(!forged.complete && forged.impl_digest == "")
 }
 
 @test("inherent methods require no trait binding")
@@ -181,30 +216,54 @@ fn inherent_dispatch() {
     assert(inherent.complete && inherent.impl_digest == "")
 }
 
+fn specialize(h: TypedHir, origin: HirFunc, arg: TypeId, name: String) -> HirFunc {
+    let args = DomainVec[u32].new()
+    args.push(arg)
+    let mut f = test_fn(h)
+    f.def_id = hir_u32(h.funcs.len())
+    f.link_sym = h.pool.intern_sym(name)
+    f.name_sym = f.link_sym
+    f.impl_id = origin.impl_id
+    f.param_start = hir_u32(h.params.len())
+    f.param_len = 1
+    h.params.push(self_param(h, hir_subst_type_list(h, origin.owner_type_id, args)))
+    h.funcs.push(f)
+    let start = hir_u32(h.concrete_instance_args.len())
+    h.concrete_instance_args.push(arg)
+    let _ = h.concrete_instances.insert(hir_i64(f.def_id), HirConcreteInstance {
+        origin_fn: origin.def_id, concrete_fn: f.def_id, type_arg_start: start, type_arg_len: 1,
+        effect_mask: 0, has_effect_specialization: false, implementation_id: "forged", complete: true })
+    return f
+}
+
 @test("lowered trait specializations require audited contracts")
 fn dispatch() {
     let h = TypedHir.new("pkg")
     let origin = impl_method(h, 1, true)
-    let span = origin.span
-    let mut f = test_fn(h)
-    f.def_id = 1
-    f.link_sym = h.pool.intern_sym("id_i32")
-    h.funcs.push(f)
-    h.concrete_instance_args.push(HIR_TID_I32)
-    let _ = h.concrete_instances.insert(1, HirConcreteInstance { origin_fn: 0, concrete_fn: 1,
-        type_arg_start: 0, type_arg_len: 1, effect_mask: 0, has_effect_specialization: false,
-        implementation_id: "forged", complete: true })
+    let f = specialize(h, origin, HIR_TID_I32, "id_i32")
+    let g = specialize(h, origin, HIR_TID_U32, "id_u32")
     let missing = concrete_fn_identity(h, f, "pkg", "mod", "") catch { assert(false); return }
     assert(!missing.complete && missing.impl_digest == "")
     let _ = h.impl_trait_ids.insert(0, 0)
     let bound = concrete_fn_identity(h, f, "pkg", "mod", "") catch err { println(err); assert(false); return }
     assert(bound.complete && bound.impl_digest != "")
     assert(h.concrete_instances.index_get(1).implementation_id == bound.impl_digest)
+    let audit = method_audit(h) catch { assert(false); return }
+    defer audit.legal_impls.drop()
+    let original = siv_contract_digest(bound.signature_digest, origin.def_id, f.def_id, h.contracts)
+    let checked = siv_bind_hir_method(h, audit, f, original) catch { assert(false); return }
+    assert(checked.binding_digest == bound.impl_digest)
+    if let Ok(_) = siv_bind_hir_method(h, audit, f, "forged") { assert(false) }
+
     h.contracts.push(HirContract { kind: HIR_CONTRACT_REQUIRES, owner_id: 0, expr_id: 0,
-        result_local: HIR_NONE, span: span, source_text: "x > 0", reason: "" })
+        result_local: HIR_NONE, span: origin.span, source_text: "x > 0", reason: "" })
     let changed = concrete_fn_identity(h, f, "pkg", "mod", "") catch { assert(false); return }
     assert(changed.complete && changed.impl_digest != bound.impl_digest)
-    let _ = h.concrete_instance_args.set(0, HIR_TID_U32)
-    let other = concrete_fn_identity(h, f, "pkg", "mod", "") catch { assert(false); return }
-    assert(other.complete && other.impl_digest != changed.impl_digest)
+    // The new concrete digest is genuine, but the old audit has a stale template.
+    let updated = siv_contract_digest(changed.signature_digest, origin.def_id, f.def_id, h.contracts)
+    if let Ok(_) = siv_bind_hir_method(h, audit, f, updated) { assert(false) }
+    let other = concrete_fn_identity(h, g, "pkg", "mod", "") catch { assert(false); return }
+    assert(other.complete && other.impl_digest != "" && other.impl_digest != changed.impl_digest)
+    assert(other.signature_digest != changed.signature_digest)
+    assert(h.concrete_instances.index_get(2).implementation_id == other.impl_digest)
 }
