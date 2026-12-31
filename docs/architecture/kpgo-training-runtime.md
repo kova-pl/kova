@@ -170,8 +170,11 @@ Each `kpgo/<mode>/` directory holds `members.txt`, per-root coverage and
 catalog fragments, and the canonical `runtime.kpgo`. The training archive
 provides default offset constants for that runtime-only catalog. A combined
 image must supply all `kpgo_offset_<site-key>` constants for its own sorted
-catalog before extracting the archive's fallback table. Never mix offsets
-and catalog versions. `KOVA_PGO_RUNTIME_MODULES` selects a development
+catalog before extracting the archive's fallback table. Also supply
+`const unsigned char *kpgo_linked_catalog(void)` returning the combined
+catalog's 32 checksum bytes at offset 80. The generated default table
+exports this function. Startup rejects a mismatched catalog before mapping
+or enabling TLS. `KOVA_PGO_RUNTIME_MODULES` selects a development
 subset by member stem.
 
 **Coverage is partial.** Stage-1 exports CBPIR only for the object root.

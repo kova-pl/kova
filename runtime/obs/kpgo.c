@@ -24,6 +24,25 @@ static uint64_t aligned(uint64_t n, uint64_t a) {
     return (n + a - 1) & ~(a - 1);
 }
 
+// The archive member defining the offset constants also supplies the
+// digest of the only catalog for which those offsets are meaningful.
+// An application-only image has no such member.
+#ifdef _MSC_VER
+const unsigned char *kpgo_no_catalog(void) { return NULL; }
+#pragma comment(linker, "/alternatename:kpgo_linked_catalog=kpgo_no_catalog")
+extern const unsigned char *kpgo_linked_catalog(void);
+#else
+// Supply a weak definition because static Mach-O links through LLD do
+// not necessarily permit unresolved weak imports.
+__attribute__((weak, noinline))
+const unsigned char *kpgo_linked_catalog(void) { return NULL; }
+#endif
+
+static bool matches_image(const uint8_t *catalog) {
+    const unsigned char *expected = kpgo_linked_catalog();
+    return !expected || memcmp(expected, catalog + 80, 32) == 0;
+}
+
 bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg) {
     uint16_t endian = 1;
     if (!cfg || !cfg->output || !*cfg->output || !cfg->catalog || cfg->catalog_bytes < 160 ||
@@ -38,6 +57,10 @@ bool kpgo_open(kpgo_mapping *m, const kpgo_config *cfg) {
     uint64_t size = dir + 3 * span + 128;
     if (size > limit || size > KPGO_MAX_BYTES) {
         fprintf(stderr, "kpgo: requested mapping exceeds memory limit\n");
+        return false;
+    }
+    if (!matches_image(catalog)) {
+        fprintf(stderr, "kpgo: linked runtime catalog mismatch\n");
         return false;
     }
     if (kova_train_validate_v2(catalog, cfg->catalog_bytes, cfg->counters, cfg->icp_sites)) return false;

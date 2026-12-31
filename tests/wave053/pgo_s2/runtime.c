@@ -11,6 +11,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static unsigned char expected_digest[32];
+const unsigned char *kpgo_linked_catalog(void) { return expected_digest; }
+
 bool keel_rt_on_flush(keel_shutdown_fn fn, void *ctx) { (void)fn; (void)ctx; return true; }
 void keel_perf_counters_reset(void) {}
 void keel_perf_counters_snapshot(keel_perf_counters_t *s) { memset(s, 0, sizeof(*s)); }
@@ -60,6 +63,9 @@ int main(void) {
 #endif
     assert(!kpgo_open(&m, &cfg));
     cfg.limit_bytes = 0;
+    expected_digest[0] = 1;
+    assert(!kpgo_open(&m, &cfg) && !m.header);
+    expected_digest[0] = 0;
     assert(kpgo_open(&m, &cfg));
     struct stat st;
     assert(!stat(m.path, &st) && !(st.st_mode & 077) && st.st_size == m.header->bytes);
