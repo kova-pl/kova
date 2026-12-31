@@ -156,6 +156,106 @@ fn main() -> i64 {
 """
         self.output(self.build(source, ("--opt=0",)))
 
+    def test_u64_preopt_without_unsigned_flag(self):
+        # Raw CBPIR with CBPIR_TY_U64 and flags = 0 must use unsigned semantics
+        # for comparisons and checked overflow preservation, matching all backends.
+        source = """
+import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
+import stage1.pir.cbpir_format.{
+    CbpirInternPool, CbpirFuncDecl, CbpirInst, CbpirPod, CbpirType,
+    CBPIR_NONE, CBPIR_CONST_INT, CBPIR_CONST_BOOL, CBPIR_IF_UNSIGNED,
+    CBPIR_OP_CONST, CBPIR_OP_ADD, CBPIR_OP_SUB, CBPIR_OP_MUL,
+    CBPIR_OP_LT, CBPIR_OP_GT,
+    CBPIR_TY_I64, CBPIR_TY_U64, CBPIR_TY_BOOL,
+}
+fn prim(k: u8) -> CbpirType {
+    return CbpirType { kind: k, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 }
+}
+fn emit(p: CbpirInternPool, op: u16, flags: u16, id: u32, t: u32, a: u32, b: u32) {
+    p.insts.push(CbpirInst { opcode: op, flags: flags, result_id: id, type_id: t,
+        op0: a, op1: b, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+}
+fn check() -> Result[void, String] {
+    let p = CbpirInternPool.create()?
+    defer p.destroy()
+    let tu = p.intern_type("u64", prim(CBPIR_TY_U64))?
+    let ti = p.intern_type("i64", prim(CBPIR_TY_I64))?
+    let tb = p.intern_type("bool", prim(CBPIR_TY_BOOL))?
+    let c_max = p.intern_const_scalar(18446744073709551615, CBPIR_CONST_INT, tu)?
+    let c_max_m1 = p.intern_const_scalar(18446744073709551614, CBPIR_CONST_INT, tu)?
+    let c_zero = p.intern_const_scalar(0, CBPIR_CONST_INT, tu)?
+    let c_one = p.intern_const_scalar(1, CBPIR_CONST_INT, tu)?
+    let c_two = p.intern_const_scalar(2, CBPIR_CONST_INT, tu)?
+    let ci_neg1 = p.intern_const_scalar(18446744073709551615, CBPIR_CONST_INT, ti)?
+    let ci_zero = p.intern_const_scalar(0, CBPIR_CONST_INT, ti)?
+    let name = p.intern_sym("probe_u64")?
+    p.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: CBPIR_NONE,
+        ret_type: tu, params_start: 0, params_len: 0, decl_span: 0, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0 })
+    p.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0,
+        insts_len: 15, spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: 0, entry_block: 0, reserved: 0 })
+    emit(p, CBPIR_OP_CONST, 0, 0, tu, c_max, 0)
+    emit(p, CBPIR_OP_CONST, 0, 1, tu, c_max_m1, 0)
+    emit(p, CBPIR_OP_CONST, 0, 2, tu, c_zero, 0)
+    emit(p, CBPIR_OP_CONST, 0, 3, tu, c_one, 0)
+    emit(p, CBPIR_OP_CONST, 0, 4, tu, c_two, 0)
+    emit(p, CBPIR_OP_CONST, 0, 5, ti, ci_neg1, 0)
+    emit(p, CBPIR_OP_CONST, 0, 6, ti, ci_zero, 0)
+    emit(p, CBPIR_OP_LT, 0, 7, tb, 0, 2)
+    emit(p, CBPIR_OP_GT, 0, 8, tb, 0, 2)
+    emit(p, CBPIR_OP_ADD, 0, 9, tu, 0, 3)
+    emit(p, CBPIR_OP_SUB, 0, 10, tu, 2, 3)
+    emit(p, CBPIR_OP_MUL, 0, 11, tu, 0, 4)
+    emit(p, CBPIR_OP_ADD, 0, 12, tu, 1, 3)
+    emit(p, CBPIR_OP_SUB, 0, 13, tu, 0, 3)
+    emit(p, CBPIR_OP_LT, CBPIR_IF_UNSIGNED, 14, tb, 5, 6)
+    cbpir_preopt_pool(p)?
+
+    let lt_ins = p.insts.index_get(7)
+    assert(lt_ins.opcode == CBPIR_OP_CONST)
+    let lt_c = p.consts.index_get(builtin.to[i64](lt_ins.op0))
+    assert(lt_c.len_or_hi == CBPIR_CONST_BOOL)
+    assert(lt_c.bits_or_off == 0)
+
+    let gt_ins = p.insts.index_get(8)
+    assert(gt_ins.opcode == CBPIR_OP_CONST)
+    let gt_c = p.consts.index_get(builtin.to[i64](gt_ins.op0))
+    assert(gt_c.len_or_hi == CBPIR_CONST_BOOL)
+    assert(gt_c.bits_or_off == 1)
+
+    assert(p.insts.index_get(9).opcode == CBPIR_OP_ADD)
+    assert(p.insts.index_get(10).opcode == CBPIR_OP_SUB)
+    assert(p.insts.index_get(11).opcode == CBPIR_OP_MUL)
+
+    let add_ins = p.insts.index_get(12)
+    assert(add_ins.opcode == CBPIR_OP_CONST)
+    let add_c = p.consts.index_get(builtin.to[i64](add_ins.op0))
+    assert(add_c.len_or_hi == CBPIR_CONST_INT)
+    assert(add_c.bits_or_off == 18446744073709551615)
+
+    let sub_ins = p.insts.index_get(13)
+    assert(sub_ins.opcode == CBPIR_OP_CONST)
+    let sub_c = p.consts.index_get(builtin.to[i64](sub_ins.op0))
+    assert(sub_c.len_or_hi == CBPIR_CONST_INT)
+    assert(sub_c.bits_or_off == 18446744073709551614)
+
+    let i_lt_ins = p.insts.index_get(14)
+    assert(i_lt_ins.opcode == CBPIR_OP_CONST)
+    let i_lt_c = p.consts.index_get(builtin.to[i64](i_lt_ins.op0))
+    assert(i_lt_c.len_or_hi == CBPIR_CONST_BOOL)
+    assert(i_lt_c.bits_or_off == 0)
+
+    return Ok(void)
+}
+fn main() -> i64 {
+    check() catch { return 1 }
+    return 0
+}
+"""
+        self.output(self.build(source, ("--opt=0",)))
+
     def test_checked_overflow(self):
         source = "fn main() { let x: i64 = 9223372036854775807 + 1; print_i64(x) }"
         for flags in DEBUG:
