@@ -286,9 +286,8 @@ kova_resource_group_t *kova_bound_group(void) {
 
 // A null owner is unmanaged only on success. Never turn failed admission
 // into an unmetered allocation on a legacy lazy-binding path.
-int32_t kova_rg_current_checked(kova_resource_group_t **out) {
+static int32_t task_owner(keel_task_ctx_t *ctx, kova_resource_group_t **out) {
     *out = NULL;
-    keel_task_ctx_t *ctx = keel_sl_current_ctx();
     if (!ctx)
         return 0;
     binding_t *b = binding_find(&ctx->arena, false);
@@ -305,6 +304,10 @@ int32_t kova_rg_current_checked(kova_resource_group_t **out) {
     }
     *out = b ? b->owner : NULL;
     return 0;
+}
+
+int32_t kova_rg_current_checked(kova_resource_group_t **out) {
+    return task_owner(keel_sl_current_ctx(), out);
 }
 
 static void retire_binding(binding_t *b) {
@@ -367,6 +370,60 @@ void kova_heap_frame_free(void *ptr, kova_resource_txn_t *t) {
     kova_txn_end(t);
 }
 
+// Native task frames may be allocated off-carrier. Resolve the supplied
+// context, and return the heap ticket to the caller for non-LIFO destruction.
+// Inline and slab frames already have an owner in the binding or chunk.
+void *kova_task_frame_alloc_checked(keel_task_ctx_t *ctx, size_t bytes, uint32_t flags,
+                                    kova_resource_txn_t **heap) {
+    if (heap)
+        *heap = NULL;
+    kova_resource_group_t *g;
+    if (bytes > SIZE_MAX - 15 || task_owner(ctx, &g))
+        return NULL;
+    if (!g)
+        return keel_task_frame_alloc(ctx, bytes, &flags);
+    if (flags & KEEL_CORO_HDR_HEAP_FALLBACK)
+        return kova_heap_frame_alloc(g, bytes, heap);
+
+    size_t minimum = bytes ? bytes : 1;
+    void *slot = keel_task_ctx_inline_frame(ctx);
+    if (slot && !ctx->inline_frame_in_use && minimum <= KEEL_TASK_INLINE_FRAME_BYTES &&
+        (uintptr_t)slot % _Alignof(max_align_t) == 0) {
+        size_t n = (minimum + 15) & ~(size_t)15;
+        if (!kova_frame_delta(g, n, true, true))
+            return NULL;
+        void *frame = keel_task_frame_alloc(ctx, bytes, &flags);
+        if (frame == slot)
+            binding_find(&ctx->arena, false)->inline_bytes = n;
+        else
+            kova_frame_delta(g, n, false, true);
+        return frame;
+    }
+
+    if (slot)
+        kova_sl_inline_frame_record(false, false);
+    if (!ctx->arena.current && !ctx->arena.limit)
+        ctx->arena.limit = KEEL_ASYNC_FRAME_LIMIT;
+    return kova_owned_slab_alloc(&ctx->arena, bytes, (struct kova_resource_owner *)g);
+}
+
+void kova_task_frame_free_checked(keel_task_ctx_t *ctx, void *frame, size_t bytes, uint32_t flags,
+                                  kova_resource_txn_t *heap) {
+    if (!frame)
+        return;
+    // Preserve the native cleanup unwind before releasing the charge.
+    bool inlined = ctx && frame == keel_task_ctx_inline_frame(ctx);
+    keel_task_frame_free(ctx, frame, bytes, flags);
+    if (inlined) {
+        binding_t *b = binding_find(&ctx->arena, false);
+        if (b && b->inline_bytes) {
+            kova_frame_delta(b->owner, b->inline_bytes, false, true);
+            b->inline_bytes = 0;
+        }
+    }
+    kova_txn_end(heap);
+}
+
 extern keel_async_slab_t *kova_sl_current_slab(void);
 
 /* Read the process setting once. No scheduler locks or extra frame fields.
@@ -415,20 +472,7 @@ KEEL_WASM_ABI void* keel_async_frame_alloc(size_t bytes) {
 #if !defined(__wasm__)
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (ctx) {
-        if (bytes > SIZE_MAX - 15) keel_rt_fatal_trap("frame size overflow");
-        kova_resource_group_t *g;
-        if (kova_rg_current_checked(&g))
-            return NULL;
-        bool inlined = g && keel_task_ctx_inline_frame(ctx) && !ctx->inline_frame_in_use &&
-                       minimum <= KEEL_TASK_INLINE_FRAME_BYTES;
-        size_t n = (minimum + 15) & ~(size_t)15;
-        if (inlined && !kova_frame_delta(g, n, true, true)) return NULL;
-        uint32_t flags = 0;
-        frame = keel_task_frame_alloc(ctx, bytes, &flags);
-        if (inlined) {
-            if (frame == keel_task_ctx_inline_frame(ctx)) binding_find(&ctx->arena, false)->inline_bytes = n;
-            else kova_frame_delta(g, n, false, true);
-        }
+        frame = kova_task_frame_alloc_checked(ctx, bytes, 0, NULL);
     } else {
         keel_async_slab_t* slab = kova_sl_current_slab();
         if (slab) frame = keel_async_slab_alloc(slab, bytes);
@@ -450,14 +494,7 @@ KEEL_WASM_ABI void keel_async_frame_free(void* ptr, size_t bytes) {
 #else
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (ctx) {
-        keel_task_frame_free(ctx, ptr, bytes, 0);
-        if (ptr == keel_task_ctx_inline_frame(ctx)) {
-            binding_t *b = binding_find(&ctx->arena, false);
-            if (b && b->inline_bytes) {
-                kova_frame_delta(b->hot->group, b->inline_bytes, false, true);
-                b->inline_bytes = 0;
-            }
-        }
+        kova_task_frame_free_checked(ctx, ptr, bytes, 0, NULL);
         return;
     }
     keel_async_slab_t* slab = kova_sl_current_slab();

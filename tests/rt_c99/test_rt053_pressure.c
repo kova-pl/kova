@@ -252,6 +252,32 @@ extern bool kova_task_block_cache(keel_task_ctx_t *, void **);
 extern void kova_task_block_evict(void **);
 extern int32_t kova_rg_current_checked(kova_resource_group_t **);
 
+extern void *kova_task_frame_alloc_checked(keel_task_ctx_t *, size_t, uint32_t,
+                                            kova_resource_txn_t **);
+extern void kova_task_frame_free_checked(keel_task_ctx_t *, void *, size_t, uint32_t,
+                                         kova_resource_txn_t *);
+
+static void test_native_frames(keel_task_ctx_t *ctx, kova_resource_group_t *g) {
+  // No carrier TLS. Both inline and heap allocation must use this context.
+  assert(kova_rg_limit(g, KOVA_RES_FRAME_BYTES, 16));
+  void *slot = kova_task_frame_alloc_checked(ctx, 16, 0, NULL);
+  assert(slot && slot == keel_task_ctx_inline_frame(ctx));
+  kova_resource_txn_t *ticket = NULL;
+  uint32_t heap = KEEL_CORO_HDR_HEAP_FALLBACK;
+  assert(!kova_task_frame_alloc_checked(ctx, 16, heap, &ticket) && !ticket);
+  assert(!kova_task_frame_alloc_checked(ctx, 16, 0, NULL));
+  assert(kova_rg_limit(g, KOVA_RES_FRAME_BYTES, 288));
+  void *branch = kova_task_frame_alloc_checked(ctx, 16, heap, &ticket);
+  void *slab = kova_task_frame_alloc_checked(ctx, 256, 0, NULL);
+  assert(branch && ticket && slab);
+  assert(kova_rg_frames(g)->inline_live == 16 && kova_rg_frames(g)->heap_live == 16);
+  assert(kova_rg_frames(g)->frame_live == 288);
+  kova_task_frame_free_checked(ctx, branch, 16, heap, ticket);
+  kova_task_frame_free_checked(ctx, slab, 256, 0, NULL);
+  kova_task_frame_free_checked(ctx, slot, 16, 0, NULL);
+  assert(!kova_rg_frames(g)->frame_live && !kova_rg_frames(g)->heap_live);
+}
+
 static void test_admission(void) {
   kova_resource_group_config_t config = {.weight = 1, .max_parallelism = 1};
   kova_resource_group_handle_t h;
@@ -296,6 +322,8 @@ static void test_admission(void) {
   assert(!kova_task_admit(ctx, &block) && !block);
   assert(kova_rg_snapshot(h.id, h.generation, &s) && !s.retained_cache &&
          s.physical_committed == total);
+  assert(kova_rg_limit(g, KOVA_RES_COUNT, UINT64_MAX));
+  test_native_frames(ctx, g);
   assert(kova_task_block_cache(ctx, &block));
   view->sched = 0;
   kova_sl_task_free((struct sl_task_view *)view);
