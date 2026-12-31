@@ -1309,7 +1309,10 @@ fn check_c11_v1(
         a1 += 1
     }
 
-    // Build psc = psc_base ∪ psc_F.
+    // Build psc = psc_base ∪ psc_F (literal Lahav et al., PLDI 2017):
+    //   psc_base = (([SC] ∪ ([Fsc] ; hb?)) ; scb ; ([SC] ∪ (hb? ; [Fsc])))
+    //   psc_F    = [Fsc] ; hb? ; eco ; hb? ; [Fsc]
+    // Extended `eco` composition is strictly restricted to Fsc -> Fsc endpoints.
     let mut psc = mat_new(n)
     let s_sc = is_sc_node.as_slice()
     let scb_s = scb.as_slice()
@@ -1325,34 +1328,46 @@ fn check_c11_v1(
                 if s_sc[y] && x != y {
                     let y_is_fence = events[y].op == 5
                     let idx = x * n + y
-                    // Direct psc_base on SC events (plus rf between SC events).
-                    if scb_s[idx] || hb.as_slice()[idx] ||
-                       (is_active_read(events[y].op, active[y]) && rf_src[y] == x) {
-                        psc.set(idx, true)
+
+                    // psc_base: (x == u || (x_is_fence && hbe[x,u])) && scb[u,v] && (v == y || (y_is_fence && hbe[v,y]))
+                    let mut in_psc = false
+                    let mut u = num_locs
+                    while u < n && !in_psc {
+                        let lhs_ok = (u == x) || (x_is_fence && hbe_s[x * n + u])
+                        if lhs_ok {
+                            let mut v = num_locs
+                            while v < n {
+                                let rhs_ok = (v == y) || (y_is_fence && hbe_s[v * n + y])
+                                if rhs_ok && scb_s[u * n + v] {
+                                    in_psc = true
+                                    break
+                                }
+                                v += 1
+                            }
+                        }
+                        u += 1
                     }
-                    // psc_base involving SC fences: Fsc ; hbe ; scb ; hbe ; Fsc
-                    // (and SC ; eco ; hbe ; Fsc, Fsc ; hbe ; eco ; SC).
-                    if x_is_fence || y_is_fence {
-                        let mut u = 0
-                        while u < n {
-                            if hbe_s[x * n + u] {
-                                let mut v = 0
-                                while v < n {
-                                    if (eco_s[u * n + v] || scb_s[u * n + v]) && hbe_s[v * n + y] {
-                                        if x_is_fence && y_is_fence {
-                                            // Full RC11 psc_F: Fsc ; hbe ; eco ; hbe ; Fsc
-                                            psc.set(idx, true)
-                                        } else if x_is_fence && v == y && eco_s[u * n + v] {
-                                            psc.set(idx, true)
-                                        } else if y_is_fence && u == x && eco_s[u * n + v] {
-                                            psc.set(idx, true)
-                                        }
+
+                    // psc_F: strictly Fsc -> Fsc via hbe ; eco ; hbe.
+                    if !in_psc && x_is_fence && y_is_fence {
+                        let mut uf = 0
+                        while uf < n && !in_psc {
+                            if hbe_s[x * n + uf] {
+                                let mut vf = 0
+                                while vf < n {
+                                    if eco_s[uf * n + vf] && hbe_s[vf * n + y] {
+                                        in_psc = true
+                                        break
                                     }
-                                    v += 1
+                                    vf += 1
                                 }
                             }
-                            u += 1
+                            uf += 1
                         }
+                    }
+
+                    if in_psc {
+                        psc.set(idx, true)
                     }
                 }
                 y += 1
@@ -2401,38 +2416,76 @@ fn emit_event_lisa(ev: AtomicEvent, locs: []LocationDecl) -> String {
     }
 }
 
+fn arm_addr_reg(locs: []LocationDecl, loc_id: Option[i64]) -> String {
+    match loc_id {
+        Option.Some(lid) => {
+            let idx = find_loc_idx(locs, lid)
+            if idx >= 0 { return "X" + fmt_i64(10 + idx) }
+            return "X10"
+        }
+        Option.None => { return "X10" }
+    }
+}
+
+fn arm_value_to_reg(expr: ValueExpr, scratch: String, mut lines: Vec[String]) -> String {
+    match expr {
+        ValueExpr.None => {
+            lines.push("MOV " + scratch + ",#0")
+            return scratch
+        }
+        ValueExpr.Const(c) => {
+            lines.push("MOV " + scratch + ",#" + fmt_i64(c))
+            return scratch
+        }
+        ValueExpr.FromReg(r) => {
+            return "W" + fmt_i64(r)
+        }
+        ValueExpr.RegAddConst(r, c) => {
+            lines.push("ADD " + scratch + ",W" + fmt_i64(r) + ",#" + fmt_i64(c))
+            return scratch
+        }
+        ValueExpr.RegXorSelf(r) => {
+            lines.push("EOR " + scratch + ",W" + fmt_i64(r) + ",W" + fmt_i64(r))
+            return scratch
+        }
+    }
+}
+
 fn emit_event_aarch64_lines(ev: AtomicEvent, locs: []LocationDecl, mut lines: Vec[String]) {
-    let ln = find_loc_name(locs, ev.location)
+    let addr = arm_addr_reg(locs, ev.location)
     match ev.operation {
         AtomicOp.Load => {
             let mut r = "W0"
             match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
             let op = if is_acquire_order(ev.ordering) { "LDAR" } else { "LDR" }
-            lines.push(op + " " + r + ",[" + ln + "]")
+            lines.push(op + " " + r + ",[" + addr + "]")
         }
         AtomicOp.Store => {
             let op = if is_release_order(ev.ordering) { "STLR" } else { "STR" }
-            lines.push("MOV W9,#" + value_expr_text(ev.value))
-            lines.push(op + " W9,[" + ln + "]")
+            let vreg = arm_value_to_reg(ev.value, "W9", mut lines)
+            lines.push(op + " " + vreg + ",[" + addr + "]")
         }
         AtomicOp.Exchange => {
             let mut r = "W0"
             match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            lines.push("MOV W9,#" + value_expr_text(ev.value))
-            lines.push("SWPAL W9," + r + ",[" + ln + "]")
+            let vreg = arm_value_to_reg(ev.value, "W9", mut lines)
+            lines.push("SWPAL " + vreg + "," + r + ",[" + addr + "]")
         }
         AtomicOp.FetchAdd => {
             let mut r = "W0"
             match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            lines.push("MOV W9,#" + value_expr_text(ev.value))
-            lines.push("LDADDAL W9," + r + ",[" + ln + "]")
+            let vreg = arm_value_to_reg(ev.value, "W9", mut lines)
+            lines.push("LDADDAL " + vreg + "," + r + ",[" + addr + "]")
         }
         AtomicOp.CompareExchange => {
             let mut r = "W0"
             match ev.result { Option.Some(rid) => { r = "W" + fmt_i64(rid) } Option.None => {} }
-            lines.push("MOV " + r + ",#" + value_expr_text(ev.expected))
-            lines.push("MOV W9,#" + value_expr_text(ev.value))
-            lines.push("CASAL " + r + ",W9,[" + ln + "]")
+            let ereg = arm_value_to_reg(ev.expected, r, mut lines)
+            if ereg != r {
+                lines.push("MOV " + r + "," + ereg)
+            }
+            let vreg = arm_value_to_reg(ev.value, "W9", mut lines)
+            lines.push("CASAL " + r + "," + vreg + ",[" + addr + "]")
         }
         AtomicOp.Fence => {
             match ev.fence_kind {
@@ -2485,6 +2538,7 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
     b.append(prog.name)
     b.append("\n{\n")
     let locs = prog.locations.as_slice()
+    let threads = prog.threads.as_slice()
     let mut li = 0
     while li < locs.len() {
         b.append("  ")
@@ -2494,9 +2548,28 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
         b.append(";\n")
         li += 1
     }
+    match model {
+        ModelId.ARM64_v8_v1 => {
+            let mut ti_init = 0
+            while ti_init < threads.len() {
+                li = 0
+                while li < locs.len() {
+                    b.append("  ")
+                    b.append(fmt_i64(ti_init))
+                    b.append(":X")
+                    b.append(fmt_i64(10 + li))
+                    b.append(" = ")
+                    b.append(locs[li].name)
+                    b.append(";\n")
+                    li += 1
+                }
+                ti_init += 1
+            }
+        }
+        _ => {}
+    }
     b.append("}\n")
 
-    let threads = prog.threads.as_slice()
     let mut cols = Vec[Vec[String]].new()
     let mut max_rows: i64 = 0
     let mut ti = 0
@@ -2545,10 +2618,43 @@ pub fn emit_litmus(prog: LitmusProgram, model: ModelId) -> String {
     let mut ci = 0
     while ci < checks.len() {
         if ci > 0 { b.append(" /\\ ") }
-        b.append("r")
-        b.append(fmt_i64(checks[ci].reg_id))
-        b.append("=")
-        b.append(fmt_i64(checks[ci].expected_value))
+        match model {
+            ModelId.ARM64_v8_v1 => {
+                // Architecture-qualified register name: `<thread_idx>:X<reg_id>=<val>`.
+                let mut owner_tid: i64 = 0
+                let mut found_owner = false
+                let mut tk = 0
+                while tk < threads.len() && !found_owner {
+                    let evs_k = threads[tk].events.as_slice()
+                    let mut ek = 0
+                    while ek < evs_k.len() {
+                        match evs_k[ek].result {
+                            Option.Some(rid) => {
+                                if rid == checks[ci].reg_id {
+                                    owner_tid = tk
+                                    found_owner = true
+                                    break
+                                }
+                            }
+                            Option.None => {}
+                        }
+                        ek += 1
+                    }
+                    tk += 1
+                }
+                b.append(fmt_i64(owner_tid))
+                b.append(":X")
+                b.append(fmt_i64(checks[ci].reg_id))
+                b.append("=")
+                b.append(fmt_i64(checks[ci].expected_value))
+            }
+            _ => {
+                b.append("r")
+                b.append(fmt_i64(checks[ci].reg_id))
+                b.append("=")
+                b.append(fmt_i64(checks[ci].expected_value))
+            }
+        }
         ci += 1
     }
     b.append(")\n")
