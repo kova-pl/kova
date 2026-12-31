@@ -436,3 +436,127 @@ impl CaptureIndex {
         return p.runnable
     }
 }
+
+pub enum EvidenceGrade { Unknown, Candidate, Observed, Confirmed }
+
+pub fn grade_name(g: EvidenceGrade) -> String {
+    return match g {
+        EvidenceGrade.Unknown => "unknown",
+        EvidenceGrade.Candidate => "candidate",
+        EvidenceGrade.Observed => "observed",
+        EvidenceGrade.Confirmed => "confirmed",
+    }
+}
+
+pub struct TaskIdentity {
+    pub task_id64: u64, pub incarnation: u64, pub process: u64,
+}
+
+@unique
+pub struct WaitVerdict {
+    pub confirmed_wait_duration: Option[u64],
+    pub observed_resource_holder: Option[TaskIdentity],
+    pub confirmed_wake_origin: Option[EventId],
+    pub duration_grade: EvidenceGrade,
+    pub holder_grade: EvidenceGrade,
+    pub wake_grade: EvidenceGrade,
+    pub classification: String,
+    pub reasons: Vec[u16],
+    pub holder_row: i64,
+    pub release_row: i64,
+}
+
+impl Drop for WaitVerdict {
+    fn drop(move self) -> void {
+        let WaitVerdict { reasons: move reasons, .. } = move self
+        reasons.drop()
+    }
+}
+
+// The holder at the park boundary is context only. Follow that exact
+// acquisition to release, never a replacement owner later in the wait.
+fn ownership(index: CaptureIndex, row: i64, pair: WaitPair) -> (i64,i64) {
+    let events = index.event_rows.as_slice()
+    let wait = events[row]
+    if pair.contend == -2 || index.gap_flags.as_slice()[row] != 0 { return (-1,-1) }
+    let resource = if pair.contend >= 0 { events[pair.contend].resource } else { wait.resource }
+    if resource.id == 0 { return (-1,-1) }
+    let mut owner: i64 = -1
+    for i in index.resource_rows.as_slice() {
+        let e = events[i]
+        if !same_resource(e.resource,resource) { continue }
+        if e.time <= wait.time {
+            if index.gap_flags.as_slice()[i] != 0 || e.kind == RELEASE { owner = -1 }
+            else if e.kind == ACQUIRE {
+                owner = if e.task.task != 0 && !same_task(e.task,wait.task) &&
+                    e.hold_gen != 0 && (wait.hold_gen == 0 || wait.hold_gen == e.hold_gen) { i } else { -1 }
+            }
+        } else if owner >= 0 {
+            if index.gap_flags.as_slice()[i] != 0 || e.kind == ACQUIRE { return (-1,-1) }
+            if e.kind == RELEASE {
+                if same_task(events[owner].task,e.task) && events[owner].hold_gen == e.hold_gen { return (owner,i) }
+                return (-1,-1)
+            }
+        }
+    }
+    return (owner,-1)
+}
+
+// Normalized timestamps use nanoseconds. The KOBS adapter converts native
+// ticks at the boundary. A partial task hint is never an EventId.
+pub fn wait_verdict(index: CaptureIndex, row: i64, drift: bool, task_hint: bool) -> WaitVerdict {
+    let p = index.wait(row)
+    let events = index.event_rows.as_slice()
+    let gaps = index.gap_flags.as_slice()
+    let terminal = if p.runnable == -1 { p.acquire } else { p.runnable }
+    let mut v = WaitVerdict { confirmed_wait_duration: None, observed_resource_holder: None,
+        confirmed_wake_origin: None, duration_grade: EvidenceGrade.Unknown,
+        holder_grade: EvidenceGrade.Unknown, wake_grade: EvidenceGrade.Unknown,
+        classification: "unknown", reasons: Vec[u16].new(), holder_row: -1, release_row: -1 }
+    let mut clock_bad = drift
+    if p.begin >= 0 && terminal >= 0 {
+        let start = events[p.begin]
+        let end = events[terminal]
+        clock_bad = drift || end.time < start.time
+        // Missing parent provenance affects the wake claim, not elapsed time.
+        if !clock_bad && start.task.task != 0 &&
+            ((gaps[p.begin] | gaps[terminal]) & (DUPLICATE | LOST)) == 0 {
+            v.confirmed_wait_duration = Some(end.time-start.time)
+            v.duration_grade = EvidenceGrade.Confirmed
+        }
+    }
+    let (holder,release) = ownership(index,row,p)
+    if holder >= 0 && !clock_bad {
+        let t = events[holder].task
+        v.observed_resource_holder = Some(TaskIdentity { task_id64: t.task,
+            incarnation: t.incarnation, process: t.process })
+        v.holder_grade = EvidenceGrade.Observed
+        v.holder_row = holder
+        v.release_row = release
+    }
+    let partial = task_hint || p.winner != -1 || (p.runnable >= 0 &&
+        (events[p.runnable].parent.sequence != 0 || events[p.runnable].parent.producer != 0))
+    if partial { v.wake_grade = EvidenceGrade.Candidate }
+    if !clock_bad && p.winner >= 0 && p.runnable >= 0 && index.parents.as_slice()[p.runnable] == p.winner {
+        let w = events[p.winner]
+        let r = events[p.runnable]
+        if w.ticket != 0 && w.ticket == r.ticket && w.task.task != 0 &&
+            same_task(w.task,r.task) && w.wait_gen == r.wait_gen &&
+            (w.time < r.time || (w.time == r.time && w.id.producer == r.id.producer && w.id.sequence < r.id.sequence)) &&
+            (p.begin < 0 || events[p.begin].time <= w.time) &&
+            gaps[p.winner] == 0 && gaps[p.runnable] == 0 {
+            v.confirmed_wake_origin = Some(w.id)
+            v.wake_grade = EvidenceGrade.Confirmed
+        }
+    }
+    if clock_bad { v.classification = "clock_drift_degraded" }
+    else if v.confirmed_wait_duration.is_some() && v.confirmed_wake_origin.is_some() {
+        v.classification = "confirmed_causal"
+    } else if v.confirmed_wait_duration.is_some() || holder >= 0 || partial {
+        v.classification = "candidate"
+    }
+    if v.confirmed_wait_duration.is_none() { v.reasons.push(1) }
+    if v.confirmed_wake_origin.is_none() { v.reasons.push(if p.winner == -2 { 3 } else { 2 }) }
+    if p.begin == -2 || p.runnable == -2 { v.reasons.push(4) }
+    return move v
+}

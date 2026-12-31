@@ -1,7 +1,7 @@
 """End-to-end CLI/JSON/Agent/Text tests for `kova obs why` & `kova obs diff` (KOV-1888).
 
 Covers all 4 required sample classes on the same wait/stall scenario:
-  1. Complete causal chain -> `confirmed_causal` (high confidence, exact causal links)
+  1. Legacy task hint without a winning event -> candidate
   2. Missing wakeup / broken edge -> distinguishes `candidate` vs `unknown` (never fabricates confirmed causality)
   3. Clock / timestamp drift -> `clock_drift_degraded` (downgraded confidence, explicit drift flag, wait_us withheld)
   4. Incompatible build / schema / registry versions -> `diff` refuses and forbids numeric delta (`delta: null`, non-zero exit)
@@ -116,7 +116,7 @@ class KovaObsWhyDiffTests(unittest.TestCase):
                 self.assertIn("resource_id", ref)
                 self.assertIn("wait_gen", ref)
 
-    def test_class1_complete_causal_chain(self):
+    def test_class1_legacy_waker_is_only_a_hint(self):
         # Complete post-commit lock + wait + release + wake chain on lock 0x9001, wait_gen=7.
         records = [
             (100_000, 0x100a, 0, 202, 2, 0x9001, 7),      # lock_acquire by holder 202
@@ -133,12 +133,19 @@ class KovaObsWhyDiffTests(unittest.TestCase):
             self.assertNotIn("/home/", res.stdout)
             data = json.loads(res.stdout)
             self.assertEqual(data["kind"], "obs_why")
-            self.assertEqual(data["classification"], "confirmed_causal")
-            self.assertEqual(data["confidence"], "high")
+            self.assertEqual(data["classification"], "candidate")
+            self.assertEqual(data["confidence"], "medium")
             self.assertEqual(data["coverage"], "complete")
-            self.assertEqual(data["target_task_id"], 101)
-            self.assertEqual(data["root_blocker_task_id"], 202)
+            self.assertEqual(data["target_task_id"], "101")
+            self.assertEqual(data["root_blocker_task_id"], "202")
             self.assertEqual(data["wait_us"], 1500)
+            self.assertEqual(data["confirmed_wait_duration"], 1500000)
+            self.assertEqual(data["observed_resource_holder"]["task_id64"], "202")
+            self.assertIsNone(data["confirmed_wake_origin"])
+            self.assertEqual(data["duration_grade"], "confirmed")
+            self.assertEqual(data["holder_grade"], "observed")
+            self.assertEqual(data["wake_grade"], "candidate")
+            self.assertIn("wake_provenance_missing", data["reasons"])
             self.assertFalse(data["missing_wakeup"])
             self.assertFalse(data["clock_drift_detected"])
             self.assert_all_traceable(data, "complete.kobs", BUILD_ID_A.hex())
@@ -149,12 +156,12 @@ class KovaObsWhyDiffTests(unittest.TestCase):
 
         # Text format & tight agent budget enforcement.
         txt = self.run_obs("why", "--capture", f"file:{cap}", "--format", "text").stdout
-        self.assertIn("classification=confirmed_causal", txt)
-        self.assertIn("confidence=high", txt)
+        self.assertIn("classification=candidate", txt)
+        self.assertIn("confidence=medium", txt)
         tight = self.run_obs("why", cap, "--format=agent", "--budget", "120").stdout
         self.assertLessEqual(len(tight.encode("utf-8")), 480)
         tight_data = json.loads(tight)
-        self.assertEqual(tight_data["classification"], "confirmed_causal")
+        self.assertEqual(tight_data["classification"], "candidate")
         self.assertTrue(tight_data["truncated"])
 
     def test_class2_missing_wakeup_candidate_vs_unknown(self):
@@ -172,7 +179,7 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         self.assertEqual(cand_data["confidence"], "medium")
         self.assertEqual(cand_data["coverage"], "partial")
         self.assertTrue(cand_data["missing_wakeup"])
-        self.assertEqual(cand_data["root_blocker_task_id"], 202)
+        self.assertEqual(cand_data["root_blocker_task_id"], "0")
         self.assertNotEqual(cand_data["classification"], "confirmed_causal")
         self.assert_all_traceable(cand_data, "missing_wake_candidate.kobs", BUILD_ID_A.hex())
         cand_roles = {it["role"] for it in cand_data["explanations"]}
@@ -190,7 +197,7 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         self.assertEqual(unk_data["confidence"], "low")
         self.assertEqual(unk_data["coverage"], "partial")
         self.assertTrue(unk_data["missing_wakeup"])
-        self.assertEqual(unk_data["root_blocker_task_id"], 0)
+        self.assertEqual(unk_data["root_blocker_task_id"], "0")
         self.assert_all_traceable(unk_data, "missing_wake_unknown.kobs", BUILD_ID_A.hex())
         self.assertIn("missing_wakeup", {it["role"] for it in unk_data["explanations"]})
 
@@ -213,7 +220,7 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         rel_cap.write_bytes(make_kobs(released_holder_records))
         rel_data = json.loads(self.run_obs("why", rel_cap, "--json").stdout)
         self.assertEqual(rel_data["classification"], "unknown")
-        self.assertEqual(rel_data["root_blocker_task_id"], 0)
+        self.assertEqual(rel_data["root_blocker_task_id"], "0")
         self.assertTrue(rel_data["missing_wakeup"])
 
         # 2e. Earlier completed wait (gen=1) MUST NOT hide subsequent stuck wait (gen=2)!
@@ -227,7 +234,34 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         stall_data = json.loads(self.run_obs("why", stall_cap, "--json").stdout)
         self.assertEqual(stall_data["classification"], "unknown")
         self.assertTrue(stall_data["missing_wakeup"])
-        self.assertEqual(stall_data["explanations"][0]["evidence_ref"]["wait_gen"], 2)
+        self.assertEqual(stall_data["explanations"][0]["evidence_ref"]["wait_gen"], "2")
+
+    def test_holder_never_supplies_wake_provenance(self):
+        cap = self.root / "holder.kobs"
+        lock = 9007199254741003
+        rows = [(1, 0x100a, 0, 202, 2, lock, 7),
+                (2, 0x1003, 0, 101, 2, lock, 8),
+                (3, 0x1004, 0, 101, 2, 0, 8),
+                (4, 0x1003, 0, 103, 2, lock, 9),
+                (5, 0x100b, 0, 202, 2, lock, 7),
+                (6, 0x100a, 0, 303, 2, lock, 8),
+                (7, 0x1004, 0, 103, 2, 0, 9)]
+        for count in (3, 7):
+            cap.write_bytes(make_kobs(rows[:count]))
+            data = json.loads(self.run_obs("why", cap, "--format=agent").stdout)
+            self.assertEqual(data["root_blocker_task_id"], "0")
+            self.assertEqual(data["observed_resource_holder"]["task_id64"], "202")
+            self.assertEqual(data["explanations"][0]["evidence_ref"]["resource_id"], str(lock))
+            self.assertIsNone(data["confirmed_wake_origin"])
+            self.assertEqual(data["wake_grade"], "unknown")
+        cap.write_bytes(make_kobs(rows + [rows[-1]]))
+        bad = json.loads(self.run_obs("why", cap, "--json").stdout)
+        self.assertIsNone(bad["confirmed_wait_duration"])
+        self.assertIn("ambiguous_wait", bad["reasons"])
+        cap.write_bytes(make_kobs(rows[:3], dropped_events=1))
+        lost = json.loads(self.run_obs("why", cap, "--json").stdout)
+        self.assertIsNone(lost["observed_resource_holder"])
+        self.assertIsNone(lost["confirmed_wait_duration"])
 
     def test_class3_clock_timestamp_drift(self):
         # Same wait/stall chain, except unpark tick regresses BEFORE park tick (200_000 < 500_000 -> -300_000ns drift!).
@@ -248,7 +282,7 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         self.assert_all_traceable(data, "clock_drift.kobs", BUILD_ID_A.hex())
         drift_items = [it for it in data["explanations"] if it["role"] == "clock_drift"]
         self.assertEqual(len(drift_items), 1)
-        self.assertEqual(drift_items[0]["evidence_ref"]["seq"], 3)
+        self.assertEqual(drift_items[0]["evidence_ref"]["seq"], "3")
 
         # Header unreliable clock_kind=0 also downgrades even with monotonic ticks.
         hdr_drift_cap = self.root / "clock_unreliable_hdr.kobs"
@@ -303,8 +337,8 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         self.assertTrue(ok_data["compatible"])
         self.assertFalse(ok_data["refused"])
         self.assertTrue(ok_data["numeric_delta_emitted"])
-        self.assertEqual(ok_data["classification"], "confirmed_causal")
-        self.assertEqual(ok_data["confidence"], "high")
+        self.assertEqual(ok_data["classification"], "candidate")
+        self.assertEqual(ok_data["confidence"], "medium")
         self.assertEqual(ok_data["delta"]["wait_count"], 1)
         self.assertEqual(ok_data["delta"]["lock_contentions"], 1)
         self.assertEqual(ok_data["delta"]["wait_us"], 1500)
@@ -399,20 +433,20 @@ class KovaObsWhyDiffTests(unittest.TestCase):
         kobs_b, = dir_b.glob("kova_obs_*.kobs")
 
         why_out = json.loads(self.run_obs("why", kobs_a, "--stuck", "--json").stdout)
-        self.assertEqual(why_out["classification"], "confirmed_causal")
-        self.assertEqual(why_out["confidence"], "high")
-        self.assertEqual(why_out["target_task_id"], 101)
-        self.assertEqual(why_out["root_blocker_task_id"], 202)
+        self.assertEqual(why_out["classification"], "candidate")
+        self.assertEqual(why_out["confidence"], "medium")
+        self.assertEqual(why_out["target_task_id"], "101")
+        self.assertEqual(why_out["root_blocker_task_id"], "202")
         self.assertFalse(why_out["missing_wakeup"])
         self.assertFalse(why_out["clock_drift_detected"])
         self.assertGreaterEqual(len(why_out["explanations"]), 3)
-        self.assertEqual(why_out["explanations"][0]["evidence_ref"]["wait_gen"], 7)
+        self.assertEqual(why_out["explanations"][0]["evidence_ref"]["wait_gen"], "7")
 
         if why_out["build_id"]:
             diff_out = json.loads(self.run_obs("diff", kobs_a, kobs_b, "--json", expect_rc=0).stdout)
             self.assertTrue(diff_out["compatible"])
             self.assertFalse(diff_out["refused"])
-            self.assertEqual(diff_out["classification"], "confirmed_causal")
+            self.assertEqual(diff_out["classification"], "candidate")
             self.assertEqual(diff_out["delta"]["wait_count"], 0)
             self.assertEqual(diff_out["delta"]["lock_contentions"], 0)
         else:
