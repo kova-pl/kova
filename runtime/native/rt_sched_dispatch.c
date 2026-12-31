@@ -12,6 +12,17 @@ KEEL_THREAD_LOCAL keel_sched_obs_worker_t* kova_sched_obs_running;
 /* Charge before taking locks or publishing borrowed state. The counter
  * travels with the task and is replenished on each actual dispatch. */
 void kova_sched_consume_op(void) {
+    const kova_run_lease_t* lease = kova_sched_stackless_lease();
+    if (lease) {
+        /* Latch expiry. Only a continuation boundary may suspend a ready
+         * operation, after its result has been written. */
+        if (keel_monotonic_now_ns() >= lease->dispatch_limit_ns) {
+            keel_task_ctx_t* ctx = keel_sl_current_ctx();
+            keel_sl_task_layout_t* sl = ctx ? ctx->sched_task_view : NULL;
+            if (sl) sl->run.budget = 0;
+        }
+        return;
+    }
     ready_task_t* task = kova_sched_current_ready_task();
     if (!task) return;
     kova_sched_renew_expired_lease();
@@ -58,18 +69,35 @@ void keel_sched_abort_spawn(void* reservation) {
  * synchronous suspension, including a helper running on a different stack. */
 static KEEL_THREAD_LOCAL kova_run_lease_t* active_lease;
 
+/* A nested helper settles one segment and resumes on fresh credit. Keep
+ * the outer dispatch deadline and charge only its own execution segments. */
+typedef struct {
+    uint64_t deadline, quantum, service;
+} stackless_run_t;
+static KEEL_THREAD_LOCAL stackless_run_t* active_run;
+
+const kova_run_lease_t* kova_sched_stackless_lease(void) {
+    return active_run ? active_lease : NULL;
+}
+
 typedef struct {
     kova_run_lease_t* frame;
     kova_resource_group_t* group;
+    stackless_run_t* run;
 } suspended_lease_t;
 
 static suspended_lease_t suspend_lease(void) {
     kova_run_lease_t* lease = active_lease;
     if (!lease) return (suspended_lease_t){0};
-    suspended_lease_t saved = {lease, lease->group};
+    suspended_lease_t saved = {lease, lease->group, active_run};
+    active_run = NULL;
     active_lease = NULL;
     uint64_t cpu = kova_credit_thread_cpu_ns();
-    kova_fair_settle(NULL, lease, keel_monotonic_now_ns(), cpu);
+    uint64_t wall = keel_monotonic_now_ns();
+    if (saved.run)
+        saved.run->service += cpu != UINT64_MAX && cpu > lease->start_cpu_ns
+            ? cpu - lease->start_cpu_ns : wall - lease->start_wall_ns;
+    kova_fair_settle(NULL, lease, wall, cpu);
     return saved;
 }
 
@@ -86,6 +114,7 @@ static void resume_lease(suspended_lease_t saved) {
     uint32_t flags = lease->flags & KOVA_CREDIT_COMPENSATION;
     kova_cpu_lane_t lane = lease->lane;
     uint64_t quantum = lane == KOVA_CPU_CLEANUP ? KOVA_CPU_CLEANUP_NS : KOVA_CPU_BASE_NS;
+    if (saved.run) quantum = saved.run->quantum;
     bool emergency = lease->flags & KOVA_CREDIT_EMERGENCY;
     unsigned attempts = 0;
     while (!(emergency ? kova_credit_emergency(saved.group, keel_monotonic_now_ns(), lease)
@@ -98,13 +127,16 @@ static void resume_lease(suspended_lease_t saved) {
             attempts = 0;
         }
     }
+    if (saved.run && lease->dispatch_limit_ns > saved.run->deadline)
+        lease->dispatch_limit_ns = saved.run->deadline;
+    active_run = saved.run;
     lease->flags |= flags;
     lease->start_cpu_ns = kova_credit_thread_cpu_ns();
     active_lease = lease;
 }
 
 void kova_sched_renew_expired_lease(void) {
-    if (active_lease && keel_monotonic_now_ns() >= active_lease->dispatch_limit_ns &&
+    if (!active_run && active_lease && keel_monotonic_now_ns() >= active_lease->dispatch_limit_ns &&
         keel_carrier_on_coro_stack() && !keel_trap_policy_active())
         resume_lease(suspend_lease());
 }
@@ -125,7 +157,7 @@ void kova_sched_cleanup_scope(keel_coro_fn_t fn, void* arg) {
         .lane = KOVA_CPU_CLEANUP,
         .flags = KOVA_CREDIT_EMERGENCY | (parent.frame->flags & KOVA_CREDIT_COMPENSATION)
     };
-    resume_lease((suspended_lease_t){&emergency, parent.group});
+    resume_lease((suspended_lease_t){&emergency, parent.group, NULL});
     fn(arg);
     suspend_lease();
     resume_lease(parent);
@@ -278,9 +310,22 @@ void keel_sched_carrier_hb128_step(keel_carrier_heartbeat_128b_t* slot, uint32_t
 }
 
 bool kova_sched_dispatch_fair(ready_sched_t* sched, keel_sched_obs_worker_t* running,
-                              ready_task_t* task) {
+                              ready_task_t* task, kova_run_lease_t* lease, uint64_t* service) {
     suspended_lease_t parent = suspend_lease();
+    stackless_run_t run = {0};
+    if (lease) {
+        run.deadline = lease->dispatch_limit_ns;
+        run.quantum = lease->reserved_cpu_ns;
+        lease->start_wall_ns = keel_monotonic_now_ns();
+        lease->start_cpu_ns = kova_credit_thread_cpu_ns();
+        active_run = &run;
+        active_lease = lease;
+    }
     bool ran = dispatch_claim(sched, running, task, false, true);
+    if (lease) {
+        suspend_lease();
+        *service = run.service;
+    }
     resume_lease(parent);
     return ran;
 }

@@ -211,6 +211,75 @@ static void init_task(managed_t* t, kova_resource_group_t* group, unsigned prior
     memcpy((char*)t + 256 + 736, &hot, sizeof(hot));
 }
 
+typedef struct {
+    managed_t first, next;
+    uint64_t start;
+    unsigned polls;
+} chain_t;
+
+static void nested_cleanup(void* arg) {
+    (void)arg;
+    CHECK(!kova_sched_stackless_lease());
+}
+
+static void chain_poll(void* arg) {
+    keel_sl_task_layout_t* task = arg;
+    chain_t* chain = (void*)task->arg;
+    const kova_run_lease_t* lease = kova_sched_stackless_lease();
+    CHECK(lease && lease->group);
+    if (!chain->polls++) {
+        CHECK(task == &chain->first.task);
+        CHECK(kova_fair_ingest(kova_sched_active_worker(), sl_item(&chain->next.task), chain->start));
+        return;
+    }
+    CHECK(task == &chain->next.task && lease->reserved_cpu_ns == 15000);
+    uint64_t limit = lease->dispatch_limit_ns;
+    CHECK(limit == chain->start + 20000);
+    kova_sched_cleanup_scope(nested_cleanup, NULL);
+    CHECK(kova_sched_stackless_lease() == lease && lease->dispatch_limit_ns == limit);
+    keel_task_ctx_t ctx = {.sched_task_view = task};
+    keel_task_ctx_t* prev = keel_sl_swap_ctx(&ctx);
+    task->run.budget = 128;
+    while (keel_monotonic_now_ns() < limit) keel_wait_spin_yield();
+    kova_sched_consume_op();
+    CHECK(kova_sl_poll_due(&ctx));
+    keel_sl_swap_ctx(prev);
+}
+
+static void run_chain(void* arg) {
+    chain_t* chain = arg;
+    ws_worker_t* w = kova_sched_active_worker();
+    bool stolen = false;
+    chain->start = keel_monotonic_now_ns();
+    CHECK(kova_fair_ingest(w, sl_item(&chain->first.task), chain->start));
+    for (unsigned i = 0; i < 2; ++i) {
+        ready_task_t* item = kova_fair_pick(w, chain->start + i*5000, &stolen);
+        CHECK(item && !stolen);
+        kova_fair_dispatch(w, &w->obs, item);
+        CHECK(!kova_sched_stackless_lease());
+    }
+}
+
+static void lifo_lease(void) {
+    keel_ws_sched_t* ws = keel_ws_sched_create(1, 4);
+    CHECK(ws);
+    kova_resource_group_t g = {.weight = 1024, .max_parallelism = 1,
+        .generation = 1, .cpu_rate_ns = UINT64_MAX, .refs = 1};
+    kova_group_shared_t shared;
+    CHECK(kova_credit_init(&g, &shared, 0));
+    chain_t chain = {0};
+    init_task(&chain.first, &g, 0, 0, false);
+    init_task(&chain.next, &g, 0, 0, false);
+    chain.first.task.arg = chain.next.task.arg = (uintptr_t)&chain;
+    ws->ready.poll = chain_poll;
+    CHECK(keel_ws_sched_spawn(ws, run_chain, &chain) == KEEL_SPAWN_OK);
+    CHECK(keel_ws_sched_wait_idle(ws, keel_monotonic_now_ns()+5000000000ULL));
+    CHECK(chain.polls == 2 && shared.next_lease_id == 4);
+    CHECK(!shared.active_running && g.refs == 1);
+    keel_ws_sched_destroy(ws);
+    kova_credit_destroy(&g);
+}
+
 static ready_task_t* turn(ws_worker_t* w, uint64_t now, uint64_t cpu) {
     kova_run_lease_t lease;
     ready_task_t* item = kova_fair_take(w, now, &lease);
@@ -418,6 +487,7 @@ static void bound_timer_wake(void) {
 }
 
 int main(void) {
+    lifo_lease();
     bound_timer_wake();
     CHECK(kova_lifo_budget(2, 1, 20000) == 1);
     CHECK(!kova_lifo_budget(3, 1, 2));

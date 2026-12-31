@@ -821,11 +821,19 @@ void kova_fair_dispatch(ws_worker_t* w, keel_sched_obs_worker_t* running, ready_
     executing = &c;
     c.lease.start_wall_ns = keel_monotonic_now_ns();
     c.lease.start_cpu_ns = kova_credit_thread_cpu_ns();
-    bool ran = kova_sched_dispatch_fair(w->sched, running, item);
+    uint64_t service = 0, reserved = c.lease.reserved_cpu_ns;
+    bool ran = kova_sched_dispatch_fair(w->sched, running, item,
+                                        c.native_dispatch ? NULL : &c.lease, &service);
     uint64_t cpu = kova_credit_thread_cpu_ns();
     executing = previous;
-    if (ran) finish(p, c, &c.lease, keel_monotonic_now_ns(), cpu);
-    else account(p, c, UINT64_MAX);
+    if (!ran) account(p, c, UINT64_MAX);
+    else if (c.native_dispatch) finish(p, c, &c.lease, keel_monotonic_now_ns(), cpu);
+    else {
+        /* Credit was settled by dispatch. Release the original virtual
+         * reservation even if a nested operation obtained a smaller grant. */
+        c.lease.reserved_cpu_ns = reserved;
+        account(p, c, service);
+    }
     if (atomic_load(&p->pending)) kova_sched_idle_publish(w->sched, NULL, false);
 }
 
