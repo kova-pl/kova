@@ -270,6 +270,9 @@ void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit) {
         ctx->cancel_shield_depth = 1;
     }
     atomic_init(&ctx->cold, NULL);
+    atomic_init(&ctx->wait_status, 0);
+    atomic_init(&ctx->wait_result, 0);
+    atomic_init(&ctx->wait_phase, KEEL_SL_WAIT_IDLE);
     atomic_init(&ctx->canceled, 0);
     ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     ctx->task_local = keel_task_local_retain(*keel_task_local_current());
@@ -1067,6 +1070,9 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     ctx->ctx_frame.shared_write_lock_depth = 0;
     ctx->ctx_frame_ptr = &ctx->ctx_frame;
     atomic_init(&ctx->cold, NULL);
+    atomic_init(&ctx->wait_status, 0);
+    atomic_init(&ctx->wait_result, 0);
+    atomic_init(&ctx->wait_phase, KEEL_SL_WAIT_IDLE);
     atomic_init(&ctx->canceled, 0);
     ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     ctx->task_local = keel_task_local_retain(*keel_task_local_current());

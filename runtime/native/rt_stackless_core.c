@@ -179,6 +179,7 @@ static void sync_wait_park_once(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
             sw->notified = false;
             keel_os_mutex_unlock(&sw->gate);
         }
+        (void)keel_sl_wait_consume(ctx, NULL, NULL);
         bool canceled = interruptible && keel_task_exec_canceled(keel_task_interruptible_exec());
         keel_sl_swap_ctx(ctx);
         keel_task_envelope_swap(&ctx->envelope);
@@ -202,6 +203,7 @@ static void sync_wait_park_once(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
     }
     sw->notified = false;
     keel_os_mutex_unlock(&sw->gate);
+    (void)keel_sl_wait_consume(ctx, NULL, NULL);
 }
 
 static void run_sync_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
@@ -427,6 +429,7 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
             ctx->frame_head = g->prev_frame_head;
             ctx->park_kind = KEEL_SL_PARK_NONE;
             ctx->park_deadline_ns = 0;
+            keel_sl_wait_phase_reset(ctx);
             ctx->wait_op = (keel_wait_op_t){0};
             ctx->wait_node = (keel_carrier_wait_node_t){0};
 

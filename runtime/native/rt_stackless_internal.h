@@ -59,6 +59,13 @@ typedef struct keel_task_cold {
     _Atomic uint8_t         task_cancel_notified;
 } keel_task_cold_t;
 
+enum {
+    KEEL_SL_WAIT_IDLE    = 0u,
+    KEEL_SL_WAIT_ARMED   = 1u,
+    KEEL_SL_WAIT_CLAIMED = 2u,
+    KEEL_SL_WAIT_READY   = 3u,
+};
+
 /* Unified TaskLocalCtx: embedded inside sl_task_platform_t for scheduled tasks,
  * or stack-allocated inside keel_sl_block_on_frame for sync dual-entry callers.
  * Travels with the task across carrier worker migrations via one TLS pointer swap. */
@@ -91,27 +98,75 @@ struct keel_task_ctx {
     void                    (*park_cancel_fn)(void*); /* +264 optional cancel hook on task destroy */
     void*                     park_cancel_arg;    /* +272 argument for park_cancel_fn */
     uint64_t                  park_deadline_ns;   /* +280 deadline for KEEL_SL_PARK_TIMER / WAIT_OP / REACTOR */
-    int64_t                   wait_status;        /* +288 last wait status / outcome */
-    int64_t                   wait_result;        /* +296 last wait payload / fd / byte count */
+    _Atomic int64_t           wait_status;        /* +288 latched wait status / outcome */
+    _Atomic int64_t           wait_result;        /* +296 latched wait payload / fd / byte count */
     uint64_t                  cancel_shield_deadline; /* +304 */
     _Atomic uint32_t          canceled;           /* +312 */
     uint32_t                  cancel_shield_depth;/* +316 */
-    uint32_t                  park_kind;          /* +320 keel_sl_park_kind_t */
+    uint8_t                   park_kind;          /* +320 keel_sl_park_kind_t */
+    _Atomic uint8_t           wait_phase;         /* +321 KEEL_SL_WAIT_* completion latch */
+    uint8_t                   is_m23_frame;       /* +322 1 when task runs M23 2-arg $sl_init/$sl_resume */
+    uint8_t                   m23_started;        /* +323 1 after init_fn has been invoked */
     uint32_t                  draining_frames;    /* +324 active managed defer frame count */
     uint32_t                  cleanup_depth;      /* +328 nested cleanup shield depth */
     uint8_t                   cancelled_exit;     /* +332 latched cancellation bit during cleanup */
     uint8_t                   is_sync_block_on;   /* +333 1 when driven by keel_sl_block_on_frame */
-    uint8_t                   is_m23_frame;       /* +334 1 when task runs M23 2-arg $sl_init/$sl_resume */
-    uint8_t                   m23_started;        /* +335 1 after init_fn has been invoked */
-    uint8_t                   inline_frame_in_use;/* +336 1 when 192B inline frame slot is occupied */
-    uint8_t                   inline_frame_enabled;/* +337 1 when inline_frame_ptr backs a 192B slot */
-    uint8_t                   reserved_inline[6]; /* +338 padding to 8-byte boundary */
+    uint8_t                   inline_frame_in_use;/* +334 1 when 192B inline frame slot is occupied */
+    uint8_t                   inline_frame_enabled;/* +335 1 when inline_frame_ptr backs a 192B slot */
+    sl_waitop_frame_t*        single_wait;        /* +336 lazy standalone single-wait frame (NULL until Checkpoint 7) */
     void*                     inline_frame_ptr;   /* +344 private max_align_t-aligned 192B buffer (or NULL) */
 
     /* Reusable wait registration primitives (addresses exposed via sl_task_view_t). */
     keel_wait_op_t            wait_op;            /* +352 (104B) */
     keel_carrier_wait_node_t  wait_node;          /* +456 (56B) */
 };
+
+static inline void keel_sl_wait_phase_begin(keel_task_ctx_t* ctx) {
+    if (!ctx) return;
+    atomic_store_explicit(&ctx->wait_status, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctx->wait_result, 0, memory_order_relaxed);
+    atomic_store_explicit(&ctx->wait_phase, KEEL_SL_WAIT_ARMED, memory_order_release);
+}
+
+static inline void keel_sl_wait_phase_ensure_armed(keel_task_ctx_t* ctx) {
+    if (!ctx) return;
+    uint8_t expected = KEEL_SL_WAIT_IDLE;
+    (void)atomic_compare_exchange_strong_explicit(&ctx->wait_phase, &expected,
+                                                  KEEL_SL_WAIT_ARMED,
+                                                  memory_order_release,
+                                                  memory_order_relaxed);
+}
+
+static inline bool keel_sl_wait_try_publish(keel_task_ctx_t* ctx, int64_t status, int64_t result) {
+    if (!ctx) return false;
+    uint8_t expected = KEEL_SL_WAIT_ARMED;
+    if (!atomic_compare_exchange_strong_explicit(&ctx->wait_phase, &expected,
+                                                 KEEL_SL_WAIT_CLAIMED,
+                                                 memory_order_acq_rel,
+                                                 memory_order_acquire)) {
+        return false;
+    }
+    atomic_store_explicit(&ctx->wait_status, status, memory_order_relaxed);
+    atomic_store_explicit(&ctx->wait_result, result, memory_order_relaxed);
+    atomic_store_explicit(&ctx->wait_phase, KEEL_SL_WAIT_READY, memory_order_release);
+    return true;
+}
+
+static inline bool keel_sl_wait_consume(keel_task_ctx_t* ctx, int64_t* out_status, int64_t* out_result) {
+    if (!ctx) return false;
+    if (atomic_load_explicit(&ctx->wait_phase, memory_order_acquire) != KEEL_SL_WAIT_READY) {
+        return false;
+    }
+    if (out_status) *out_status = atomic_load_explicit(&ctx->wait_status, memory_order_relaxed);
+    if (out_result) *out_result = atomic_load_explicit(&ctx->wait_result, memory_order_relaxed);
+    atomic_store_explicit(&ctx->wait_phase, KEEL_SL_WAIT_IDLE, memory_order_release);
+    return true;
+}
+
+static inline void keel_sl_wait_phase_reset(keel_task_ctx_t* ctx) {
+    if (!ctx) return;
+    atomic_store_explicit(&ctx->wait_phase, KEEL_SL_WAIT_IDLE, memory_order_release);
+}
 
 keel_task_cold_t* keel_task_ctx_cold(keel_task_ctx_t* ctx);
 void keel_task_ctx_notify_canceled(keel_task_ctx_t* ctx);
@@ -184,8 +239,36 @@ _Static_assert(offsetof(keel_task_ctx_t, arena) == 16, "TaskLocalCtx.arena @ +16
 _Static_assert(offsetof(keel_task_ctx_t, sched_task_view) == 48, "TaskLocalCtx.sched_task_view @ +48");
 _Static_assert(offsetof(keel_task_ctx_t, pin_worker_tls) == 56, "TaskLocalCtx.pin_worker_tls @ +56");
 _Static_assert(offsetof(keel_task_ctx_t, ctx_frame) == 64, "TaskLocalCtx.ctx_frame @ +64");
+_Static_assert(offsetof(keel_task_ctx_t, ctx_frame_ptr) == 112, "TaskLocalCtx.ctx_frame_ptr @ +112");
 _Static_assert(offsetof(keel_task_ctx_t, cold) == 120, "TaskLocalCtx.cold @ +120");
 _Static_assert(offsetof(keel_task_ctx_t, envelope) == 128, "TaskLocalCtx.envelope @ +128");
+_Static_assert(offsetof(keel_task_ctx_t, wait_status) == 288, "TaskLocalCtx.wait_status @ +288");
+_Static_assert(offsetof(keel_task_ctx_t, wait_result) == 296, "TaskLocalCtx.wait_result @ +296");
+_Static_assert(offsetof(keel_task_ctx_t, cancel_shield_deadline) == 304, "TaskLocalCtx.cancel_shield_deadline @ +304");
+_Static_assert(offsetof(keel_task_ctx_t, canceled) == 312, "TaskLocalCtx.canceled @ +312");
+_Static_assert(offsetof(keel_task_ctx_t, cancel_shield_depth) == 316, "TaskLocalCtx.cancel_shield_depth @ +316");
+_Static_assert(offsetof(keel_task_ctx_t, park_kind) == 320, "TaskLocalCtx.park_kind @ +320");
+_Static_assert(offsetof(keel_task_ctx_t, wait_phase) == 321, "TaskLocalCtx.wait_phase @ +321");
+_Static_assert(offsetof(keel_task_ctx_t, is_m23_frame) == 322, "TaskLocalCtx.is_m23_frame @ +322");
+_Static_assert(offsetof(keel_task_ctx_t, m23_started) == 323, "TaskLocalCtx.m23_started @ +323");
+_Static_assert(offsetof(keel_task_ctx_t, draining_frames) == 324, "TaskLocalCtx.draining_frames @ +324");
+_Static_assert(offsetof(keel_task_ctx_t, cleanup_depth) == 328, "TaskLocalCtx.cleanup_depth @ +328");
+_Static_assert(offsetof(keel_task_ctx_t, cancelled_exit) == 332, "TaskLocalCtx.cancelled_exit @ +332");
+_Static_assert(offsetof(keel_task_ctx_t, is_sync_block_on) == 333, "TaskLocalCtx.is_sync_block_on @ +333");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_in_use) == 334, "TaskLocalCtx.inline_frame_in_use @ +334");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_enabled) == 335, "TaskLocalCtx.inline_frame_enabled @ +335");
+_Static_assert(offsetof(keel_task_ctx_t, single_wait) == 336, "TaskLocalCtx.single_wait @ +336");
+_Static_assert(offsetof(keel_task_ctx_t, inline_frame_ptr) == 344, "TaskLocalCtx.inline_frame_ptr @ +344");
+_Static_assert(offsetof(keel_task_ctx_t, wait_op) == 352, "TaskLocalCtx.wait_op @ +352");
+_Static_assert(offsetof(keel_task_ctx_t, wait_node) == 456, "TaskLocalCtx.wait_node @ +456");
+_Static_assert(sizeof(_Atomic int64_t) == 8 && _Alignof(_Atomic int64_t) == 8, "atomic wait payload layout");
+_Static_assert(sizeof(_Atomic uint8_t) == 1 && _Alignof(_Atomic uint8_t) == 1, "atomic wait_phase layout");
+_Static_assert(KEEL_SL_PARK_NONE >= 0 && KEEL_SL_PARK_NONE <= UINT8_MAX, "park_kind NONE fits u8");
+_Static_assert(KEEL_SL_PARK_YIELD >= 0 && KEEL_SL_PARK_YIELD <= UINT8_MAX, "park_kind YIELD fits u8");
+_Static_assert(KEEL_SL_PARK_TIMER >= 0 && KEEL_SL_PARK_TIMER <= UINT8_MAX, "park_kind TIMER fits u8");
+_Static_assert(KEEL_SL_PARK_WAIT_OP >= 0 && KEEL_SL_PARK_WAIT_OP <= UINT8_MAX, "park_kind WAIT_OP fits u8");
+_Static_assert(KEEL_SL_PARK_REACTOR >= 0 && KEEL_SL_PARK_REACTOR <= UINT8_MAX, "park_kind REACTOR fits u8");
+_Static_assert(KEEL_SL_PARK_OFFLOAD >= 0 && KEEL_SL_PARK_OFFLOAD <= UINT8_MAX, "park_kind OFFLOAD fits u8");
 _Static_assert(sizeof(keel_task_ctx_t) == 512, "hot TaskLocalCtx fits 8 cache lines");
 
 /* The stackless Kova implementation addresses these records by byte offset.
