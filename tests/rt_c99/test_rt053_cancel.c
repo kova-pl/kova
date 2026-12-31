@@ -1,5 +1,6 @@
 #include "rt053_fixture.h"
 #include "kova/runtime/rt_conc.h"
+#include "kova/runtime/rt_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #ifndef _WIN32
@@ -16,8 +17,49 @@ static void notify(void *arg) {
     atomic_fetch_add(&count, 1);
 }
 
-#ifndef _WIN32
 extern int32_t kova_cancel_detach_owned(void *, void (*)(void *), void *);
+
+// Mirror rt.sync.cancel_owner's private prefix so the fixture can create
+// owned descendants without spawning a scheduler or thousands of tasks.
+struct keel_cancel_owner {
+    keel_cancel_state_t state;
+    struct keel_cancel_owner *parent;
+    _Atomic size_t refs;
+};
+
+static void deep_detach(bool owned) {
+    enum { DEPTH = 4096 };
+    keel_cancel_state_t borrowed;
+    keel_cancel_init(&borrowed, NULL, 0);
+    keel_cancel_state_t *leaf = owned ? NULL : &borrowed;
+    struct keel_cancel_owner *root = NULL;
+    for (int i = 0; i < DEPTH; ++i) {
+        struct keel_cancel_owner *node = calloc(1, sizeof(*node));
+        CHECK(node);
+        keel_cancel_init(&node->state, leaf, 0);
+        node->state.owner = node;
+        // Transfer the previous reference to the new child.
+        node->parent = leaf ? leaf->owner : NULL;
+        atomic_init(&node->refs, 1);
+        if (!root) root = node;
+        leaf = &node->state;
+    }
+    CHECK(keel_cancel_owner_retain(&root->state) == root);
+    void *sub = keel_cancel_subscribe(leaf, notify, NULL);
+    CHECK(sub && kova_cancel_detach_owned(sub, NULL, NULL) == KOVA_SUB_REMOVED);
+    if (!owned) {
+        // Even a heap leaf cannot defer access to a borrowed ancestor.
+        CHECK(!borrowed.children[3]);
+        keel_cancel_init(&borrowed, NULL, 0);
+    }
+    keel_cancel_owner_release(leaf->owner);
+    keel_cancel_trigger(&root->state);
+    while (atomic_load(&root->refs) != 1) {}
+    CHECK(!root->state.children[3] && !atomic_load(&count));
+    keel_cancel_owner_release(root);
+}
+
+#ifndef _WIN32
 static void retire(void *arg) {
     CHECK(arg == &retired && atomic_load(&resume));
     CHECK(atomic_fetch_add(&retired, 1) == 0);
@@ -29,6 +71,8 @@ static void *trigger(void *root) {
 #endif
 
 int main(void) {
+    deep_detach(false);
+    deep_detach(true);
     keel_cancel_state_t chain[145];
     keel_cancel_subscription_t *subs[97];
     for (int i = 0; i < 145; i++)

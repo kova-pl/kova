@@ -40,6 +40,8 @@ struct KovaCancelHeapSub {
     refs: usize,
     retire: usize,
     retire_arg: usize,
+    primary_route: Route,
+    secondary_route: Route,
     secondary: KovaCancelSubscription,
 }
 
@@ -147,10 +149,30 @@ fn root_of(state: usize) -> usize {
     return 0
 }
 
-fn cancel_shard_index(state: usize) -> usize {
-    let root = builtin.lossy_to[u64](root_of(state))
+fn shard_index(address: usize) -> usize {
+    let root = builtin.lossy_to[u64](address)
     let mixed = (root >> 6).wrapping_mul(0x9e3779b97f4a7c15)
     return builtin.lossy_to[usize]((mixed >> 58) & (CANCEL_SHARDS as u64 - 1))
+}
+
+fn cancel_shard_index(state: usize) -> usize { return shard_index(root_of(state)) }
+
+// Cache routing before publishing either heap arm. An owned leaf may
+// descend from a borrowed scope, which must never escape detach.
+@repr(.c)
+struct Route { index: usize, owned: bool }
+
+fn route(state: usize) -> Route {
+    let mut current = state
+    let mut owned = true
+    while true {
+        let owner = current + builtin.offset_of[KovaCancelStorage](owner) as usize
+        if unsafe { *slot(owner) } == 0 { owned = false }
+        let parent = cancel_parent_at(current)
+        if parent == 0 || cancel_shielded_at(current) { break }
+        current = parent
+    }
+    return Route { index: shard_index(current), owned: owned }
 }
 
 fn cancel_shard_for(state: usize) -> *mut CancelShard {
@@ -206,9 +228,92 @@ fn prune_one(current: usize) -> usize {
     }
 }
 
-fn prune_branch(state: usize) {
+fn prune_step(state: usize, until: u64) -> usize {
     let mut current = state
-    while current != 0 { current = prune_one(current) }
+    let mut visits = 0
+    while current != 0 {
+        current = prune_one(current)
+        visits += 1
+        if visits == 64 || unsafe { keel_monotonic_now_ns() } >= until { break }
+    }
+    return current
+}
+
+// A shard's first two reserved words hold a FIFO of retained cursors.
+// The next link uses a spare lineage word, independent of the trigger cursor.
+@repr(.c)
+struct PruneQueue { head: usize, tail: usize }
+
+fn prune_queue(shard: *mut CancelShard) -> *mut PruneQueue {
+    return unsafe { ptr.from_addr[*mut PruneQueue](builtin.addr(shard) + builtin.offset_of[CancelShard](_pad) as usize) }
+}
+
+fn prune_next(state: usize) -> *mut usize {
+    return slot(cursor_slot(state) + builtin.size_of[usize]() as usize)
+}
+
+fn enqueue_prune(queue: *mut PruneQueue, state: usize) {
+    unsafe {
+        if (*queue).tail == state || *prune_next(state) != 0 { return }
+        let owner = kova_cancel_owner_retain(state)
+        if owner == 0 { abort() }
+        if (*queue).tail == 0 { (*queue).head = state }
+        else { *prune_next((*queue).tail) = state }
+        (*queue).tail = state
+    }
+}
+
+extern "C" fn keel_os_thread_start(thread: *mut usize, entry: KovaCancelNotify, ctx: usize) -> bool
+extern "C" fn keel_os_thread_detach(thread: usize)
+
+// Only the empty-to-nonempty transition starts a drainer. Rotate unfinished
+// chains and release the old pin outside the gate, even on startup failure.
+fn drain_prunes(index: usize) {
+    let shard = cancel_shard_at(index)
+    let queue = prune_queue(shard)
+    unsafe {
+        while true {
+            keel_os_mutex_lock((*shard).gate)
+            let state = (*queue).head
+            (*queue).head = *prune_next(state)
+            *prune_next(state) = 0
+            if (*queue).head == 0 { (*queue).tail = 0 }
+            let rest = prune_step(state, keel_monotonic_now_ns().wrapping_add(10000))
+            if rest != 0 { enqueue_prune(queue, rest) }
+            let done = (*queue).head == 0
+            keel_os_mutex_unlock((*shard).gate)
+            kova_cancel_owner_release(state)
+            if done { return }
+        }
+    }
+}
+
+// Consumes the shard gate. Borrowed storage remains pinned by the caller
+// across bounded passes. Only fully owned paths can be transferred.
+fn finish_prune(shard: *mut CancelShard, path: Route, state: usize) {
+    unsafe {
+        let mut current = state
+        while current != 0 {
+            current = prune_step(current, keel_monotonic_now_ns().wrapping_add(10000))
+            if current == 0 { break }
+            if path.owned {
+                let queue = prune_queue(shard)
+                let start = (*queue).head == 0
+                enqueue_prune(queue, current)
+                keel_os_mutex_unlock((*shard).gate)
+                if start {
+                    let mut thread: usize = 0
+                    if keel_os_thread_start(builtin.stack_addr(thread), drain_prunes, path.index) {
+                        keel_os_thread_detach(thread)
+                    } else { drain_prunes(path.index) }
+                }
+                return
+            }
+            keel_os_mutex_unlock((*shard).gate)
+            keel_os_mutex_lock((*shard).gate)
+        }
+        keel_os_mutex_unlock((*shard).gate)
+    }
 }
 
 // Sticky task cancellation is independent of the token tree. Only heap
@@ -238,11 +343,11 @@ fn unlink_subscription(shard: *mut CancelShard, sub: usize) -> usize {
     }
 }
 
-fn kova_cancel_unlink_locked(shard: *mut CancelShard, sub: usize) {
-    prune_branch(unlink_subscription(shard, sub))
+pub fn kova_cancel_attach(sub: usize, state: usize, task: usize, notify: usize, arg: usize) -> bool {
+    return attach_in(cancel_shard_index(state), sub, state, task, notify, arg)
 }
 
-pub fn kova_cancel_attach(sub: usize, state: usize, task: usize, notify: usize, arg: usize) -> bool {
+fn attach_in(index: usize, sub: usize, state: usize, task: usize, notify: usize, arg: usize) -> bool {
     unsafe {
         let storage = ptr.from_addr[*mut KovaCancelSubscription](sub)
         *storage = KovaCancelSubscription {
@@ -253,7 +358,7 @@ pub fn kova_cancel_attach(sub: usize, state: usize, task: usize, notify: usize, 
             flags: KovaCancelSubscriptionFlags { linked: false, firing: false, deferred: false, secondary: false },
         }
         if state == 0 { return false }
-        let shard = cancel_shard_for(state)
+        let shard = cancel_shard_at(index)
         keel_os_mutex_lock((*shard).gate)
         let prev_task_subs = (*shard).task_subs
         if task != 0 {
@@ -293,8 +398,10 @@ pub fn kova_cancel_detach(sub: usize) {
         // an earlier batch. Let it claim this subscription before retiring it.
         if (*flags).linked {
             if !kova_cancel_is_set_locked(subject.state) && !keel_task_exec_canceled(subject.task) {
-                kova_cancel_unlink_locked(shard, sub)
-                *flags = KovaCancelSubscriptionFlags { linked: false, firing: false, deferred: false, secondary: false }
+                let current = unlink_subscription(shard, sub)
+                (*flags).linked = false
+                finish_prune(shard, Route { index: 0, owned: false }, current)
+                return
             }
         }
         while (*flags).linked || (*flags).firing {
@@ -341,6 +448,8 @@ pub fn kova_cancel_subscribe(state: usize, notify: usize, arg: usize) -> usize {
         let sub = malloc(builtin.size_of[KovaCancelHeapSub]() as usize)
         if sub == 0 { abort() }
         let heap = ptr.from_addr[*mut KovaCancelHeapSub](sub)
+        (*heap).primary_route = route(state)
+        if dual { (*heap).secondary_route = route(sl_cancel) }
         (*heap).refs = 1
         (*heap).retire = 0
         (*heap).retire_arg = 0
@@ -351,7 +460,7 @@ pub fn kova_cancel_subscribe(state: usize, notify: usize, arg: usize) -> usize {
         (*heap).sl_cancel = sl_cancel
         if task != 0 { keel_exec_retain(task) }
         if !dual {
-            if kova_cancel_attach(sub, state, task, notify, arg) { return sub }
+            if attach_in((*heap).primary_route.index, sub, state, task, notify, arg) { return sub }
             if task != 0 { keel_exec_release(task) }
             if sl_cancel != 0 { keel_task_stackless_cancel_release(sl_cancel) }
             free(sub)
@@ -368,13 +477,13 @@ pub fn kova_cancel_subscribe(state: usize, notify: usize, arg: usize) -> usize {
             }
         }
         let forward_addr = *ptr.from_addr[*const usize](builtin.addr(builtin.stack_addr(forward)))
-        if !kova_cancel_attach(sub, state, task, forward_addr, sub) {
+        if !attach_in((*heap).primary_route.index, sub, state, task, forward_addr, sub) {
             if task != 0 { keel_exec_release(task) }
             keel_task_stackless_cancel_release(sl_cancel)
             free(sub)
             return 0
         }
-        if !kova_cancel_attach(heap_sub_secondary_addr(sub), sl_cancel, 0, forward_addr, sub) {
+        if !attach_in((*heap).secondary_route.index, heap_sub_secondary_addr(sub), sl_cancel, 0, forward_addr, sub) {
             kova_cancel_detach(sub)
             if task != 0 { keel_exec_release(task) }
             keel_task_stackless_cancel_release(sl_cancel)
@@ -420,27 +529,27 @@ fn heap_release(sub: usize) {
 
 // The caller owns a heap subscription until both gates have been visited.
 // A firing arm takes one additional reference, released outside its gate.
-fn detach_arm(heap: usize, sub: usize) -> bool {
+fn detach_arm(heap: usize, sub: usize, path: Route) -> bool {
     unsafe {
-        let shard = cancel_shard_for((*kova_cancel_payload(sub)).subject.state)
+        let shard = cancel_shard_at(path.index)
         keel_os_mutex_lock((*shard).gate)
         let flags = kova_cancel_flags(sub)
+        let mut current: usize = 0
         if (*flags).linked {
-            kova_cancel_unlink_locked(shard, sub)
+            current = unlink_subscription(shard, sub)
             (*flags).linked = false
         }
         let firing = (*flags).firing
         if firing {
-            // A firing arm can still be pruning before notification. Stop
-            // borrowing the caller's lineage before async detach returns.
+            // Take the unfinished cursor before finish_claim can resume.
             let links = kova_cancel_links(sub)
-            prune_branch((*links).previous)
+            current = (*links).previous
             (*links).previous = 0
             let _old = kova_atomic_fetch_add_usize_relaxed(heap + builtin.offset_of[KovaCancelHeapSub](refs) as usize, 1)
             (*flags).deferred = true
             (*flags).secondary = heap != sub
         }
-        keel_os_mutex_unlock((*shard).gate)
+        finish_prune(shard, path, current)
         return firing
     }
 }
@@ -452,8 +561,8 @@ pub fn detach_owned(sub: usize, retire: usize, arg: usize) -> i32 {
         let heap = ptr.from_addr[*mut KovaCancelHeapSub](sub)
         (*heap).retire = retire
         (*heap).retire_arg = arg
-        let first = detach_arm(sub, sub)
-        let second = (*heap).has_secondary && detach_arm(sub, heap_sub_secondary_addr(sub))
+        let first = detach_arm(sub, sub, (*heap).primary_route)
+        let second = (*heap).has_secondary && detach_arm(sub, heap_sub_secondary_addr(sub), (*heap).secondary_route)
         heap_release(sub)
         return if first || second { 1 } else { 0 }
     }
@@ -499,14 +608,10 @@ fn finish_claim(d: *mut CancelDrain, until: u64) {
         let flags = kova_cancel_flags(sub)
         let links = kova_cancel_links(sub)
         keel_os_mutex_lock((*shard).gate)
-        let mut visits: usize = 0
-        while (*links).previous != 0 {
-            (*links).previous = prune_one((*links).previous)
-            visits += 1
-            if visits == 64 || keel_monotonic_now_ns() >= until {
-                keel_os_mutex_unlock((*shard).gate)
-                return
-            }
+        (*links).previous = prune_step((*links).previous, until)
+        if (*links).previous != 0 {
+            keel_os_mutex_unlock((*shard).gate)
+            return
         }
         (*d).pending = 0
         keel_os_mutex_unlock((*shard).gate)
