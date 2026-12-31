@@ -6,6 +6,7 @@ package kova_stage1
 
 import runtime_abi
 import kinds
+import kova_hir_probe_cost
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
@@ -118,40 +119,6 @@ fn eff_field_access_is_secret(hir: TypedHir, recv_tid: TypeId, fname: String) ->
         fi += 1
     }
     return false
-}
-
-fn eff_const_nonneg_i64(hir: TypedHir, expr_id: u32) -> Option[i64] {
-    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return None }
-    let e = hir.exprs.index_get(hir_i64(expr_id))
-    if e.kind != HIR_EXPR_INT { return None }
-    let text = hir.pool.sym_text(e.data0)
-    let n = str_len(text)
-    if n == 0 { return None }
-    let mut base: i64 = 10
-    let mut i: i64 = 0
-    if n >= 2 && str_at(text, 0) == 48 {
-        let p = str_at(text, 1)
-        if p == 120 || p == 88 { base = 16; i = 2 }
-        else if p == 98 || p == 66 { base = 2; i = 2 }
-        else if p == 111 || p == 79 { base = 8; i = 2 }
-    }
-    let mut val: i64 = 0
-    let mut saw_digit = false
-    while i < n {
-        let ch = str_at(text, i)
-        if ch == 95 { i += 1; continue }
-        let d = if ch >= 48 && ch <= 57 { ch - 48 }
-            else if ch >= 97 && ch <= 102 { ch - 87 }
-            else if ch >= 65 && ch <= 70 { ch - 55 }
-            else { return None }
-        if d >= base { return None }
-        if val > (9223372036854775807 - d) / base { return None }
-        val = val * base + d
-        saw_digit = true
-        i += 1
-    }
-    if !saw_digit { return None }
-    return Some(val)
 }
 
 fn eff_index_is_proven_inbounds(hir: TypedHir, e: HirExpr) -> bool {
@@ -3289,6 +3256,10 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
             }
             if is_obs_probe {
                 let probe_name = eff_display_fn_name(hir, i)
+                if !probe_cost_valid(probe_cost(hir, i)) {
+                    hir.diags.error("E0300", f.span,
+                        "`@obs_probe` obs_probe_unbounded_cost: cannot certify bounded execution of " + probe_name)
+                }
                 if (f.effect_flags & HIR_EFF_IO) != 0 {
                     hir.diags.error("E0300", f.span,
                         "`@obs_probe` function `" + probe_name + "` cannot declare `@io`")
