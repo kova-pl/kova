@@ -269,7 +269,8 @@ fn lw_param_has_bound(hir: TypedHir, ctx: HirResolveContext, caller_fn_id: DefId
                       is_impl_owner: bool, impl_id: DefId, param_idx: u32, trait_id: DefId) -> bool {
     if trait_id == HIR_NONE { return false }
     if is_impl_owner {
-        return owner_param_has_trait_bound(hir, ctx, caller_fn_id, true, param_idx, trait_id)
+        let owner_id = if impl_id != HIR_NONE { impl_id } else { caller_fn_id }
+        return owner_param_has_trait_bound(hir, ctx, owner_id, true, param_idx, trait_id)
     }
     return bound_in_scope(hir, ctx, caller_fn_id, impl_id, param_idx, trait_id)
 }
@@ -422,12 +423,16 @@ fn lw_type_is_no_padding_ctx(hir: TypedHir, ctx: HirResolveContext, caller_fn_id
         let mut sum_sizes: i64 = 0
         let mut non_ghost_count: i64 = 0
         let mut saw_param_field = false
+        let mut saw_explicit_field_align = false
         let mut ok = true
         visited.push(tid)
         for fi in 0..hir_i64(td.field_len) {
             let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
             if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
             non_ghost_count += 1
+            if !transparent && hir_i64(fd.align) > 1 {
+                saw_explicit_field_align = true
+            }
             let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
             if !lw_type_is_no_padding_ctx(hir, ctx, caller_fn_id, is_impl_owner, impl_id, trait_id, target, fty, depth + 1, visited, allow_unbound_param) { ok = false; break }
             if lw_type_has_param(hir, fty, 0) {
@@ -447,8 +452,13 @@ fn lw_type_is_no_padding_ctx(hir: TypedHir, ctx: HirResolveContext, caller_fn_id
         }
         let _ = visited.pop()
         if ok && !saw_param_field && builtin_align_up(cursor, max_align) != sum_sizes { ok = false }
-        // Multi-field non-packed structs with unresolved type params cannot prove zero padding.
-        if ok && !allow_unbound_param && saw_param_field && !packed && non_ghost_count > 1 { ok = false }
+        // Multi-field non-packed structs, or explicitly aligned aggregates/fields,
+        // with unresolved type params cannot prove zero padding.
+        if ok && !allow_unbound_param && saw_param_field {
+            if !packed && non_ghost_count > 1 { ok = false }
+            if !transparent && td.align > 1 { ok = false }
+            if !transparent && saw_explicit_field_align { ok = false }
+        }
         return ok
     }
     return false

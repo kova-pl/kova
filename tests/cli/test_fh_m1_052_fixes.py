@@ -197,6 +197,82 @@ fn main() { fwd[bool](Bits[bool] { x: true }) }
             self.assertNotEqual(r_fwd.returncode, 0, r_fwd.stdout + r_fwd.stderr)
             self.assertIn("error[E0210]", r_fwd.stdout + r_fwd.stderr)
 
+            # 6) Explicitly aligned generic NoPadding wrappers cannot forward (R3-2).
+            aligned_fwd_bad = root / "aligned_np_fwd_bad.kova"
+            aligned_fwd_bad.write_text(
+                """package main
+import std.mem.{NoPadding}
+@repr(.c)
+@align(8)
+@derive(NoPadding)
+struct Aligned[T] { x: T }
+fn need_np[T: NoPadding](v: T) { let _ = v }
+fn fwd[T: NoPadding](v: Aligned[T]) { need_np(v) }
+fn main() { fwd[u8](Aligned[u8] { x: 1u8 }) }
+""",
+                encoding="utf-8",
+            )
+            r_afwd = self._run_kova(["check", str(aligned_fwd_bad)], root)
+            self.assertNotEqual(r_afwd.returncode, 0, r_afwd.stdout + r_afwd.stderr)
+            self.assertIn("error[E0210]", r_afwd.stdout + r_afwd.stderr)
+
+            faligned_fwd_bad = root / "faligned_np_fwd_bad.kova"
+            faligned_fwd_bad.write_text(
+                """package main
+import std.mem.{NoPadding}
+@repr(.c)
+@derive(NoPadding)
+struct FieldAligned[T] { @align(8) x: T }
+fn need_np[T: NoPadding](v: T) { let _ = v }
+fn fwd[T: NoPadding](v: FieldAligned[T]) { need_np(v) }
+fn main() { fwd[u8](FieldAligned[u8] { x: 1u8 }) }
+""",
+                encoding="utf-8",
+            )
+            r_fafwd = self._run_kova(["check", str(faligned_fwd_bad)], root)
+            self.assertNotEqual(r_fafwd.returncode, 0, r_fafwd.stdout + r_fafwd.stderr)
+            self.assertIn("error[E0210]", r_fafwd.stdout + r_fafwd.stderr)
+
+            aligned_ok = root / "aligned_np_ok.kova"
+            aligned_ok.write_text(
+                """package main
+import std.mem.{NoPadding}
+@repr(.c)
+@align(8)
+@derive(NoPadding)
+struct Aligned[T] { x: T }
+fn need_np[T: NoPadding](v: T) { let _ = v }
+fn main() { need_np(Aligned[u64] { x: 1u64 }) }
+""",
+                encoding="utf-8",
+            )
+            r_aok = self._run_kova(["check", str(aligned_ok)], root)
+            self.assertEqual(r_aok.returncode, 0, r_aok.stdout + r_aok.stderr)
+
+            # 7) Generic impl whose supertrait requires a layout witness uses impl_id bounds (R3-3).
+            impl_super_ok = root / "impl_lw_super_ok.kova"
+            impl_super_ok.write_text(
+                """package main
+import std.mem.{AnyBitPattern}
+@repr(.c)
+@derive(AnyBitPattern)
+struct Bits[T] { x: T }
+trait Wire: AnyBitPattern {
+    fn tag(self) -> i64
+}
+impl[T: AnyBitPattern] Wire for Bits[T] {
+    fn tag(self) -> i64 { return 1 }
+}
+fn main() {
+    let b = Bits[u32] { x: 7u32 }
+    assert_eq(b.tag(), 1)
+}
+""",
+                encoding="utf-8",
+            )
+            r_isup = self._run_kova(["check", str(impl_super_ok)], root)
+            self.assertEqual(r_isup.returncode, 0, r_isup.stdout + r_isup.stderr)
+
     def test_m1_bug2_ctfe_rodata_struct_abi_layout(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fh_m1_bug2_") as td:
             root = Path(td)
@@ -351,6 +427,28 @@ fn main() {
             res = self._run_kova(["check", str(src)], root)
             self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
             self.assertIn("cannot move or modify an owner while its slice is borrowed", res.stdout + res.stderr)
+
+            # R3-1: sibling field assignment before suspension must NOT hide E0912
+            # on a live non-Send closure held in the aggregate.
+            susp = root / "proj_suspend_closure.kova"
+            susp.write_text(
+                """package main
+extern "C" fn keel_coro_yield()
+struct Flag { ok: bool }
+struct CbHolder { cb: mut fn() -> void, flag: Flag }
+fn main() {
+    let mut count: i64 = 0
+    let mut h = CbHolder { cb: mut || { count += 1 }, flag: Flag { ok: false } }
+    h.flag = Flag { ok: true }
+    unsafe { keel_coro_yield() }
+    h.cb()
+}
+""",
+                encoding="utf-8",
+            )
+            r_susp = self._run_kova(["check", str(susp)], root)
+            self.assertNotEqual(r_susp.returncode, 0, r_susp.stdout + r_susp.stderr)
+            self.assertIn("error[E0912]", r_susp.stdout + r_susp.stderr)
 
     def test_m1_bug4_slice_send_sync_deep_wrapper_chain(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fh_m1_bug4_") as td:
