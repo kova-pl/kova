@@ -773,6 +773,20 @@ void keel_cancel_shield_leave(uint64_t prev_deadline_ns) {
     keel_task_restore_shield((keel_cancel_shield_state_t){prev_deadline_ns, state.depth - 1});
 }
 
+uint64_t kova_cancel_shield_begin_unconditional(uint32_t* out_prev_depth) {
+    keel_cancel_shield_state_t prev = keel_task_shield_state();
+    if (out_prev_depth) *out_prev_depth = prev.depth;
+    if (!keel_sl_current_ctx() && !bound_rec) return 0;
+    if (prev.depth == UINT32_MAX) keel_rt_fatal_trap("cancel shield nesting overflow");
+    keel_task_restore_shield((keel_cancel_shield_state_t){0u, prev.depth + 1u});
+    return prev.deadline_ns;
+}
+
+void kova_cancel_shield_end_unconditional(uint64_t prev_deadline_ns, uint32_t prev_depth) {
+    if (!keel_sl_current_ctx() && !bound_rec) return;
+    keel_task_restore_shield((keel_cancel_shield_state_t){prev_deadline_ns, prev_depth});
+}
+
 keel_cancel_state_t* keel_task_ambient_cancel(void) {
     keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
     if (sl_ctx) {

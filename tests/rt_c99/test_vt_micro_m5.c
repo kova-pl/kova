@@ -382,12 +382,62 @@ static void test_m5_bug10_offload_preserve_completed(void) {
     printf("  [OK] m5_bug10_offload_preserve_completed\n");
 }
 
+/* ============================================================
+ * Checkpoint 5: M5-BUG-11a unconditional lock reacquisition
+ * ============================================================ */
+extern uint64_t kova_cancel_shield_begin_unconditional(uint32_t* out_prev_depth);
+extern void kova_cancel_shield_end_unconditional(uint64_t prev_deadline_ns, uint32_t prev_depth);
+extern uint64_t keel_task_deadline_ns(void);
+
+static void test_m5_bug11a_unconditional_shield_reacquire(void) {
+    keel_task_ctx_t* ctx = keel_task_ctx_create(4096);
+    CHECK(ctx != NULL);
+    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(ctx);
+
+    /* Activate an already-expired outer shield AND mark task canceled. */
+    uint64_t expired_dl = keel_monotonic_now_ns() - 1000000ULL;
+    ctx->cancel_shield_depth = 2;
+    ctx->cancel_shield_deadline = expired_dl;
+    keel_cancel_state_t* sc = keel_task_ctx_shield_cancel(ctx);
+    sc->deadline_ns = (int64_t)expired_dl;
+    atomic_store_explicit(&ctx->canceled, 1u, memory_order_release);
+
+    uint32_t saved_depth = 0;
+    uint64_t saved_dl = kova_cancel_shield_begin_unconditional(&saved_depth);
+    CHECK(saved_depth == 2u);
+    CHECK(saved_dl == expired_dl);
+    /* During reacquisition, deadline is unbounded (0) and shield is active. */
+    CHECK(ctx->cancel_shield_depth == 3u);
+    CHECK(ctx->cancel_shield_deadline == 0u);
+    CHECK(keel_task_deadline_ns() == 0u);
+    /* Pending cancellation MUST be preserved throughout. */
+    CHECK(atomic_load_explicit(&ctx->canceled, memory_order_acquire) == 1u);
+
+    /* Reacquiring a CoMutex succeeds even under the expired outer shield. */
+    keel_comutex_t comtx = {0};
+    keel_comutex_init(&comtx);
+    CHECK(keel_comutex_lock(&comtx, keel_task_ambient_cancel(), 0) == KEEL_WAIT_OK);
+    keel_comutex_unlock(&comtx);
+
+    /* Restoring recovers exact prior depth & expired deadline AND keeps canceled=1. */
+    kova_cancel_shield_end_unconditional(saved_dl, saved_depth);
+    CHECK(ctx->cancel_shield_depth == 2u);
+    CHECK(ctx->cancel_shield_deadline == expired_dl);
+    CHECK(keel_task_ctx_shield_cancel(ctx)->deadline_ns == (int64_t)expired_dl);
+    CHECK(atomic_load_explicit(&ctx->canceled, memory_order_acquire) == 1u);
+
+    keel_sl_swap_ctx(prev_ctx);
+    keel_task_ctx_free(ctx);
+    printf("  [OK] m5_bug11a_unconditional_shield_reacquire\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
     test_m5_bug7_preserve_poisoned_ownership();
     test_m5_bug8_fifo_queued_locks();
     test_m5_bug10_offload_preserve_completed();
+    test_m5_bug11a_unconditional_shield_reacquire();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }
