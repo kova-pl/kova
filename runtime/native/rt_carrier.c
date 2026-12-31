@@ -394,6 +394,7 @@ void kova_obs_publish_causal_site(uint32_t site_id, const keel_task_causal_slot_
 #if defined(__linux__)
 /* Standalone flight recorder clients can link the carrier without stackless tasks. */
 #pragma weak keel_stackless_causal_slot
+#pragma weak keel_stackless_causal_slot_peek
 #pragma weak keel_stackless_causal_slot_ensure
 #pragma weak kova_obs_active
 #endif
@@ -417,6 +418,17 @@ bool keel_obs_causal_capture_active(void) {
 #else
     return kova_obs_active();
 #endif
+}
+
+keel_task_causal_slot_t* keel_carrier_causal_slot_peek(void) {
+    if (keel_sl_current_ctx() != NULL) {
+#if defined(__linux__)
+        return keel_stackless_causal_slot_peek ? keel_stackless_causal_slot_peek() : NULL;
+#else
+        return keel_stackless_causal_slot_peek();
+#endif
+    }
+    return bound_rec ? &bound_rec->causal : NULL;
 }
 
 keel_task_causal_slot_t* keel_carrier_causal_slot(void) {

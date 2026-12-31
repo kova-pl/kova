@@ -27,6 +27,7 @@ typedef struct {
 } keel_task_causal_slot_t;
 
 keel_task_causal_slot_t* keel_carrier_causal_slot(void);
+keel_task_causal_slot_t* keel_carrier_causal_slot_peek(void);
 keel_task_causal_slot_t* keel_carrier_causal_slot_ensure(void);
 bool keel_carrier_in_stackless_task(void);
 keel_task_causal_slot_t* keel_carrier_thread_causal_slot(bool create);
