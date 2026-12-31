@@ -4,6 +4,16 @@ package kova_stage1
 import kova_obs_pgo_map.{kova_obs_pgo_map}
 import llvm_ir_tv.{tv_resolve_effective_target}
 import stage1.pgo.kpgo_catalog.{kpgo_target}
+import kova_obs_core.{KovaObsRecord, kova_obs_decode}
+import kova_obs_sidecar.{kova_obs_sidecar_layout}
+import stage1.pgo.kpgo_attribution.{attribution_open}
+import stage1.pgo.kpgo_from_obs.{Capture, build_hex}
+import stage1.pgo.kpgo_hw_samples.{Sample, hardware_json, perf_script}
+import stage1.pgo.kpgo_codec_v2.{small, checked_sum}
+import stage1.pir.cbpir_pgo_hash.{pgo_digest}
+import std.internal.rt.{byte_slice_raw}
+import std.collections.{Vec}
+import std.fmt.{fmt_u64, fmt_i64}
 import driver_cli
 import driver_stdio
 import driver_verify.{replay_remove_tree}
@@ -21,7 +31,8 @@ import stage1.pgo.kpgo_codec_v2.{kpgo_decode_v2}
 import std.bytes.{Bytes}
 import std.text.{starts_with, byte_slice}
 
-const PGO_HELP: String = "kova pgo inspect PROFILE [--against SOURCE | --diff BASE] [--top N] [--format=json]\n" +
+const PGO_HELP: String = "kova pgo from-obs --map MAP --out PROFILE [--report JSON] [--kobs FILE --symbols SYM] [--binary EXE --perf-script FILE|--lbr-json FILE|--spe-json FILE]\n" +
+    "kova pgo inspect PROFILE [--against SOURCE | --diff BASE] [--top N] [--format=json]\n" +
     "kova pgo diff BASE PROFILE\nkova pgo merge [--input PROFILE [--weight N]]... --out PATH [--allow-duplicate-runs]\n" +
     "kova pgo recover --input RAW --out PATH (also merge --recover)\n"
 
@@ -155,6 +166,7 @@ fn pgo_command(argv: DomainVec[String]) -> Result[String, String] {
     if argv.len() < 3 { return Err(PGO_HELP) }
     let cmd = argv.index_get(2)
     if cmd == "--help" || (argv.len() == 4 && argv.index_get(3) == "--help") { return Ok(PGO_HELP) }
+    if cmd == "from-obs" { return pgo_from_obs(argv) }
     if cmd == "inspect" || cmd == "diff" { return pgo_inspect(argv, cmd == "diff") }
     if cmd == "merge" || cmd == "recover" { return pgo_merge_files(argv, cmd == "recover") }
     return Err(PGO_HELP)
@@ -194,4 +206,112 @@ pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64)
     let wire = kova_obs_pgo_map(read_raw(output)?, read_raw(output + ".kova_sym")?, cat, target)?
     pgo_publish(path, wire)?
     return Ok(0)
+}
+
+fn pgo_kobs(mut capture: Capture, data: String) -> Result[void, String] {
+    let mut events = Vec[KovaObsRecord].new()
+    defer events.drop()
+    let h = kova_obs_decode(data.as_bytes(), mut events)?
+    let m = capture.map
+    if h.identity.id != build_hex(m.build) || h.identity.kind != builtin.bitcast[u64](small(m.wire, 18, 1)) ||
+        h.identity.machine != builtin.bitcast[u64](small(m.wire, 16, 2)) || h.text_rva != builtin.bitcast[u64](m.text) {
+        return Err("kpgo: KOBS build mismatch")
+    }
+    capture.run(2, data)
+    capture.lost = checked_sum(h.dropped_events, h.first_seq)?
+    // A decoded ring belongs to one worker and one run. Epoch changes
+    // invalidate open pairs, even when the producer reuses a sequence.
+    let pending = DomainMap[String, i64].new()
+    defer pending.drop()
+    let mut epoch = 0
+    let mut open = 0
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.kind == 1 { epoch += 1; continue }
+        if e.kind == 0x1005 || e.kind == 0x1006 { capture.cancellations += 1; continue }
+        if e.kind != 0x1001 && e.kind != 0x1002 {
+            if e.kind == 0x2001 || e.kind == 0x2002 { capture.unknown += 1 }
+            continue
+        }
+        let key = fmt_i64(epoch) + "/" + fmt_i64(builtin.to[i64](e.task_id)) + "/" + fmt_u64(e.arg1)
+        if e.kind == 0x1001 {
+            if pending.get(key).is_some() {
+                let _ = pending.insert(key, -1)
+                capture.unknown += 1
+            } else {
+                let _ = pending.insert(key, i)
+                open += 1
+            }
+        } else {
+            let Some(index) = pending.remove(key) else { capture.unknown += 1; continue }
+            open -= 1
+            if index < 0 || events[index].ticks > e.ticks || events[index].loc_id != e.loc_id ||
+                events[index].arg0 != 0 || e.task_id == 0 {
+                capture.unknown += 1
+                continue
+            }
+            capture.poll(builtin.to[i64](e.loc_id), e.arg0)?
+        }
+    }
+    capture.unknown += builtin.bitcast[u64](open)
+    return Ok(void)
+}
+
+fn pgo_from_obs(argv: DomainVec[String]) -> Result[String, String] {
+    let opts = DomainMap[String, String].new()
+    defer opts.drop()
+    let mut i = 3
+    while i < argv.len() {
+        let key = argv.index_get(i)
+        if i + 1 >= argv.len() || opts.get(key).is_some() ||
+            (key != "--map" && key != "--kobs" && key != "--binary" && key != "--symbols" && key != "--out" &&
+             key != "--report" && key != "--lbr-json" && key != "--spe-json" && key != "--perf-script") { return Err(PGO_HELP) }
+        let value = argv.index_get(i + 1)
+        if value == "" { return Err(PGO_HELP) }
+        let _ = opts.insert(key, value)
+        i += 2
+    }
+    let out = opts.get("--out") ?? { return Err(PGO_HELP) }
+    let report = opts.get("--report") ?? { "" }
+    let path = opts.get("--map") ?? { return Err(PGO_HELP) }
+    let hardware = opts.get("--perf-script").is_some() || opts.get("--lbr-json").is_some() || opts.get("--spe-json").is_some()
+    if !hardware && opts.get("--kobs").is_none() { return Err(PGO_HELP) }
+    if out == report { return Err("kpgo: report aliases profile") }
+    for name in ["--map", "--binary", "--kobs", "--symbols", "--lbr-json", "--spe-json", "--perf-script"] {
+        if let Some(input) = opts.get(name) {
+            if out == input || report == input || hfc_canonical(out) == hfc_canonical(input) ||
+                (report != "" && hfc_canonical(report) == hfc_canonical(input)) { return Err("kpgo: output aliases input") }
+        }
+    }
+    let map = attribution_open(read_raw(path)?)?
+    defer map.destroy()
+    let mut capture = Capture.create(map)
+    defer capture.destroy()
+    if let Some(file) = opts.get("--symbols") {
+        let sym = read_raw(file)?
+        let _ = kova_obs_sidecar_layout(sym.as_bytes())?
+        if pgo_digest(sym) != byte_slice_raw(map.wire, 84, 116) ||
+            byte_slice_raw(sym, 10, 14) != byte_slice_raw(map.wire, 16, 20) ||
+            byte_slice_raw(sym, 16, 48) != byte_slice_raw(map.wire, 20, 52) { return Err("kpgo: mismatched symbols") }
+    } else if opts.get("--kobs").is_some() { return Err("kpgo: --symbols required for KOBS") }
+    if let Some(file) = opts.get("--binary") {
+        if pgo_digest(read_raw(file)?) != byte_slice_raw(map.wire, 116, 148) { return Err("kpgo: mismatched image") }
+    } else if hardware { return Err("kpgo: --binary required for hardware samples") }
+    if let Some(file) = opts.get("--kobs") { pgo_kobs(mut capture, read_raw(file)?)? }
+    let build = build_hex(map.build)
+    for name in ["--perf-script", "--lbr-json", "--spe-json"] {
+        let Some(file) = opts.get(name) else { continue }
+        let rows = DomainVec[Sample].new()
+        defer rows.drop()
+        let data = read_raw(file)?
+        let source = if name == "--perf-script" { "perf" } else if name == "--lbr-json" { "lbr" } else { "spe" }
+        if source == "perf" { perf_script(data, build, rows)? }
+        else { hardware_json(data, source, build, rows)? }
+        capture.hardware(source, data, rows)?
+    }
+    let profile = capture.encode()?
+    let summary = capture.report()
+    pgo_publish(out, profile)?
+    if report != "" { pgo_publish(report, summary + "\n")? }
+    return Ok(summary)
 }
