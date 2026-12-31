@@ -554,6 +554,12 @@ def contract_violations(root: Path) -> list[Violation]:
                         # LoadedConfig.value is decoded output for callers, not an input policy.
                         if (path, name, field) == ("x/config_core/config_core.kova", "LoadedConfig", "value"):
                             continue
+                        # dns_parse_resolv_conf returns these decoded /etc/resolv.conf
+                        # fields to callers. They aren't resolver policy inputs.
+                        if (path, name) == ("std/net/dns.kova", "DnsResolvConfig") and field in {
+                            "nameservers", "search_domains", "ndots", "timeout_secs", "attempts",
+                        }:
+                            continue
                         if (name, field) not in reads:
                             failures.append(Violation("LINT-STD-DEAD-POLICY",
                                                       f"{name}.{field} has no runtime read", path))

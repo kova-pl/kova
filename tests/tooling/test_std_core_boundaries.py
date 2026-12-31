@@ -181,6 +181,24 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(violation["kind"], "LINT-STD-DEAD-POLICY")
         self.assertIn("ReadPolicy.limit", violation["message"])
 
+    def test_only_decoded_resolv_conf_fields_are_exempt(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/net/dns.kova", """
+            package std.net
+            pub struct DnsResolvConfig {
+                pub nameservers: Vec[String], pub search_domains: Vec[String],
+                pub ndots: i64, pub timeout_secs: i64, pub attempts: i64,
+                pub retry_limit: i64,
+            }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        violation, = report["violations"]
+        self.assertEqual(violation["kind"], "LINT-STD-DEAD-POLICY")
+        self.assertIn("DnsResolvConfig.retry_limit", violation["message"])
+
     def test_policy_reads_are_scoped_to_the_receiver(self):
         self.write_manifest()
         self.write("runtime/main.kova", "package rt")
