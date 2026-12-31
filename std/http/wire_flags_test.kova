@@ -1,10 +1,37 @@
 //! Regression tests verifying HttpSocket.set_request and set_body_incomplete
-//! preserve deadline flag bits (HTTP_FLAG_SEND_DEADLINE and HTTP_FLAG_CLOSE_DEADLINE).
+//! preserve deadline flag bits (HTTP_FLAG_SEND_DEADLINE and HTTP_FLAG_CLOSE_DEADLINE),
+//! and HttpKeepAliveConn.respond_chunked disconnects keep-alive sockets on mid-stream
+//! prepare_op_wire / check_op_after_io deadline errors.
 
 package std.http
 
 import wire
-import std.net.{tcp_connect_loopback, tcp_listen_loopback}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.io.{write_buffer}
+import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback}
+import std.text.{byte_len, contains}
+import std.time.{Deadline, now_mono_ns}
+
+fn test_send_raw(mut stream: TcpStream, text: String) -> Result[void, HttpErr] {
+    let mut data = Bytes.from_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    defer data.drop()
+    write_buffer(mut stream, mut data) catch { return Err(HttpErr.Incomplete) }
+    return Ok(void)
+}
+
+fn test_recv_all(stream: TcpStream) -> Result[String, HttpErr] {
+    let mut out = Bytes.new()
+    defer out.drop()
+    while true {
+        let chunk = stream.recv_bounded(ByteSize.b(4096)) catch { return Err(HttpErr.Incomplete) }
+        if byte_len(chunk) == 0 {
+            break
+        }
+        out.append_str(chunk) catch { return Err(HttpErr.OutOfMemory) }
+    }
+    return Ok(out.to_str() catch { return Err(HttpErr.Malformed) })
+}
 
 @test("set_request and set_body_incomplete preserve SEND_DEADLINE and CLOSE_DEADLINE bits")
 fn http_socket_flag_updates_preserve_deadline_bits() {
@@ -59,4 +86,76 @@ fn http_socket_flag_updates_preserve_deadline_bits() {
     assert_eq(f4 & HTTP_FLAG_BODY_INCOMPLETE, 0)
     assert_eq(f4 & HTTP_FLAG_SEND_DEADLINE, HTTP_FLAG_SEND_DEADLINE)
     assert_eq(f4 & HTTP_FLAG_CLOSE_DEADLINE, HTTP_FLAG_CLOSE_DEADLINE)
+}
+
+@test("respond_chunked disconnects keep-alive socket when mid-stream deadline expires")
+fn respond_chunked_mid_stream_deadline_disconnects_keep_alive() {
+    let mut listener = tcp_listen_loopback() catch { assert(false); return }
+    defer listener.close()
+    let mut client = tcp_connect_loopback(listener.port) catch { assert(false); return }
+    defer client.close()
+    let peer = listener.accept() catch { assert(false); return }
+
+    let timeouts = HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+    let base_conn = HttpKeepAliveConn.from_stream(peer)
+    base_conn.set_timeouts(timeouts)
+    test_send_raw(mut client,
+        "GET /chunked-timeout HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n" +
+        "GET /never-served HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n") catch {
+        assert(false)
+        return
+    }
+
+    let req_opt = base_conn.next_request_stream() catch { assert(false); return }
+    let Some(req) = req_opt else { assert(false); return }
+    assert_eq(req.path, "/chunked-timeout")
+
+    // Prepare many 1-byte chunks so total payload fits in the loopback buffer without blocking
+    // send(), while iterating long enough to cross a short operation deadline in prepare_op_wire()
+    // or check_op_after_io() after begin_chunked has already written the response head.
+    let mut chunks = Vec[String].with_capacity(20000)
+    defer chunks.drop()
+    let mut i: i64 = 0
+    while i < 20000 {
+        chunks.push("x")
+        i += 1
+    }
+
+    let HttpKeepAliveConn { socket: base_sock, peer: conn_peer } = move base_conn
+    let deadline = Deadline.at_ns(now_mono_ns() + 15000000)
+    let timed_sock = base_sock.with_op_budget(timeouts, deadline, HttpLimits.defaults())
+    let timed_conn = HttpKeepAliveConn { socket: timed_sock, peer: conn_peer }
+
+    let res = timed_conn.respond_chunked(HttpStatus.ok(), "text/plain", chunks.as_slice(), true)
+    assert_msg(match res {
+        Err(HttpErr.Timeout) => true,
+        _ => false,
+    }, "respond_chunked must return HttpErr.Timeout when operation deadline expires mid-stream")
+
+    // Verify the underlying socket was disconnected by respond_chunked (not merely blocked by the
+    // expired op_deadline_ns on a still-open socket).
+    let HttpKeepAliveConn { socket: after_sock, peer: after_peer } = move timed_conn
+    assert_msg(!after_sock.is_open(),
+        "respond_chunked must disconnect the keep-alive socket after mid-stream deadline failure")
+
+    // Clear the operation deadline and verify a follow-up respond/next_request_stream cannot reuse
+    // the connection or smuggle a response into the half-written chunked stream.
+    let cleared_sock = after_sock.with_op_budget(timeouts, Deadline.none(), HttpLimits.defaults())
+    let cleared_conn = HttpKeepAliveConn { socket: cleared_sock, peer: after_peer }
+
+    let mut follow_up = HttpResponse.text(HttpStatus.custom(500), "smuggled-timeout")
+    assert_msg(cleared_conn.respond(mut follow_up, false).is_err(),
+        "subsequent respond must fail on disconnected keep-alive socket")
+
+    let next = cleared_conn.next_request_stream() catch { assert(false); return }
+    assert_msg(match next {
+        None => true,
+        Some(_) => false,
+    }, "next_request_stream must return None after mid-stream deadline disconnect")
+
+    let wire = test_recv_all(client) catch { assert(false); return }
+    assert_msg(contains(wire, "Transfer-Encoding: chunked"),
+        "peer must have received chunked response head before mid-stream disconnect")
+    assert_msg(!contains(wire, "smuggled-timeout"),
+        "peer must not receive a stitched follow-up response after mid-stream disconnect")
 }
