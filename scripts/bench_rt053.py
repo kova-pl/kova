@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 CPU = ("l0", "l1", "groups_1_2_4", "mixed_431")
+CERTIFIED_WORKERS = (1, 2, 4, 8)
 METRICS = ("producer_ns", "external_ns", "channel_internal_ns", "settlement_resume_ns",
            "firing_ns", "timer_internal_ns", "timer_resume_ns", "timer_external_ns")
 PIN = "57ce2fa88"
@@ -232,7 +233,8 @@ def main():
     p.add_argument("action", choices=["run", "calibrate"], nargs="?", default="run")
     p.add_argument("--binary", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--workers", type=numbers, default=[1])
+    p.add_argument("--workers", type=numbers,
+                   help="comma-separated counts (default: 1, or all required counts with --certify)")
     p.add_argument("--rate", type=int, default=20000, help="initial calibration or fixed rate")
     p.add_argument("--loads", type=numbers, default=[70])
     p.add_argument("--timer-us", type=numbers, default=[250])
@@ -246,6 +248,8 @@ def main():
     p.add_argument("--candidate-l0", type=Path)
     p.add_argument("--certify", action="store_true", help="fail on any scoped gate or missing evidence")
     args = p.parse_args()
+    if args.workers is None:
+        args.workers = list(CERTIFIED_WORKERS) if args.certify else [1]
     if (args.repetitions < 1 or not 1 <= args.seconds <= 120 or not 0 <= args.warmup_seconds <= 120
             or not 1 <= args.probe_seconds <= 120 or not 1 <= args.rate <= 1000000
             or not all(1 <= w <= 256 for w in args.workers)
@@ -260,6 +264,10 @@ def main():
                   quantiles=["p50", "p99", "p99.9"], workers={})
     modes = ["interactive", *(f"timer_{us}" for us in args.timer_us)]
     failed = []
+    if args.certify:
+        missing = [str(w) for w in CERTIFIED_WORKERS if w not in args.workers]
+        if missing:
+            failed.append("missing required worker counts: " + ", ".join(missing))
     try:
         for workers in args.workers:
             section = report["workers"][str(workers)] = dict(calibration={}, runs=[])

@@ -1,6 +1,10 @@
+import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from scripts.bench_rt053 import CPU, PIN, fairness, gates
+from scripts.bench_rt053 import CPU, PIN, fairness, gates, main
 
 
 class RuntimeGates(unittest.TestCase):
@@ -32,6 +36,34 @@ class RuntimeGates(unittest.TestCase):
 
     def failures(self):
         return {k for k, v in gates(self.rows, self.cal, self.modes).items() if not v["passed"]}
+
+    def run_cli(self, *options, failure=None):
+        def passing_run(args, report, workers, section, modes):
+            section["gates"] = gates(self.rows, self.cal, modes)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report.json"
+            argv = ["bench_rt053", "--binary", "unused", "--output", str(output), *options]
+            with patch("sys.argv", argv), patch("scripts.bench_rt053.run", passing_run):
+                if failure:
+                    with self.assertRaisesRegex(SystemExit, failure):
+                        main()
+                else:
+                    main()
+            return json.loads(output.read_text())
+
+    def test_certification_rejects_passing_single_worker(self):
+        reason = "missing required worker counts: 2, 4, 8"
+        report = self.run_cli("--certify", "--workers", "1", failure=reason)
+        self.assertEqual(list(report["workers"]), ["1"])
+        self.assertEqual(report["failed_gates"], [reason])
+        self.assertFalse(report["scoped_gates_certified"])
+
+    def test_worker_defaults(self):
+        report = self.run_cli("--certify")
+        self.assertEqual(list(report["workers"]), ["1", "2", "4", "8"])
+        self.assertTrue(report["scoped_gates_certified"])
+        self.assertEqual(list(self.run_cli()["workers"]), ["1"])
 
     def test_inclusive_boundaries_and_weight_normalization(self):
         self.assertFalse(self.failures())
