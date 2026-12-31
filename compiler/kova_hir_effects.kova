@@ -421,6 +421,7 @@ struct EffCbExpectation {
     req_tag_bits: u16,
     span: AstSpan,
     target_fn_idx: i64,
+    caller_fn_idx: i64,
 }
 
 struct EffTargetMask {
@@ -508,6 +509,7 @@ struct EffScanState {
     edge_seen: DomainMap[i64, i64],
     edge_via: DomainMap[i64, String],
     cb_checks: DomainVec[EffCbExpectation],
+    cur_owner: DomainVec[i64],
 }
 
 fn eff_mark_alloc(st: EffScanState, fn_idx: i64, reason: String, span: AstSpan) -> void {
@@ -851,6 +853,7 @@ fn eff_record_cb_expectation_depth(hir: TypedHir, st: EffScanState, arg_eid: Exp
                 req_tag_bits: req,
                 span: span,
                 target_fn_idx: targets.index_get(ti),
+                caller_fn_idx: st.cur_owner.index_get(0),
             })
             ti += 1
         }
@@ -876,6 +879,7 @@ fn eff_record_cb_expectation_depth(hir: TypedHir, st: EffScanState, arg_eid: Exp
                 req_tag_bits: unk_req,
                 span: span,
                 target_fn_idx: -1,
+                caller_fn_idx: st.cur_owner.index_get(0),
             })
         }
         return
@@ -1226,6 +1230,8 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                       drop_by_type_key: DomainMap[String, i64],
                       owner_seen_tys: DomainMap[i64, bool]) -> void {
     let n = hir.funcs.len()
+    let mut cur_owner_slot = st.cur_owner
+    cur_owner_slot.index_set(0, owner_idx)
     let block_work = DomainVec[u32].with_capacity(8)
     let expr_work = DomainVec[u32].with_capacity(16)
     let local_init_expr = DomainMap[i64, u32].with_capacity(8)
@@ -2447,17 +2453,6 @@ pub fn hir_is_verified_suspend_exempt_fn(hir: TypedHir, fn_idx: i64) -> bool {
     return hir_is_verified_suspend_exempt_pkg(hir)
 }
 
-fn eff_is_suspend_exempt_span(hir: TypedHir, span: AstSpan) -> bool {
-    if hir.file_sdk_origins.len() > 0 {
-        let fid = hir_i64(builtin.to[u32](span.file_id))
-        if fid >= 0 && fid < hir.file_sdk_origins.len() {
-            return hir_origin_allows_suspend_exempt(hir.module.pkg_name, hir.file_sdk_origins.index_get(fid), false)
-        }
-        return false
-    }
-    return hir_is_verified_suspend_exempt_pkg(hir)
-}
-
 // ── Public Pass Entrypoint (Unified 5-Dimensional Effect Lattice) ─────────────
 
 pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
@@ -2487,7 +2482,9 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
         edge_seen: DomainMap[i64, i64].with_capacity(n * 2 + 16),
         edge_via: DomainMap[i64, String].with_capacity(16),
         cb_checks: DomainVec[EffCbExpectation].with_capacity(16),
+        cur_owner: DomainVec[i64].with_capacity(1),
     }
+    st.cur_owner.push(-1)
 
     let empty_sp = eff_empty_span()
     let mut i: i64 = 0
@@ -2994,7 +2991,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     "panicking callable `" + eff_display_fn_name(hir, tidx) +
                     "` passed where `@no_panic fn` is required (call chain: " + chain + ")")
             }
-            if !(hir_is_verified_suspend_exempt_fn(hir, tidx) && eff_is_suspend_exempt_span(hir, chk.span)) &&
+            if !(hir_is_verified_suspend_exempt_fn(hir, tidx) && hir_is_verified_suspend_exempt_fn(hir, chk.caller_fn_idx)) &&
                (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 && may_suspend.index_get(tidx) && !reported_susp.index_get(tidx) {
                 let chain = eff_build_call_chain(hir, tidx, st.direct_suspend, st.direct_suspend_reason, fwd_head, fwd_next, fwd_dst, st.edge_via)
                 hir.diags.error("E0971", chk.span,
@@ -3018,7 +3015,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 hir.diags.error("E0239", chk.span,
                     "callable cannot be statically verified as `@no_panic fn`")
             }
-            if !eff_is_suspend_exempt_span(hir, chk.span) && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 {
+            if !hir_is_verified_suspend_exempt_fn(hir, chk.caller_fn_idx) && (chk.req_tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 {
                 hir.diags.error("E0971", chk.span,
                     "callable cannot be statically verified as `@no_suspend fn`")
             }
