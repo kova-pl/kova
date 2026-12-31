@@ -20,14 +20,27 @@ class Feedback(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.work = Path(scratch.name)
 
-    def invoke(self, *args):
+    def invoke(self, *args, error=None):
         result = subprocess.run(
             args, cwd=self.work, capture_output=True, timeout=270,
             env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KEEL_SOURCE_ROOT=str(ROOT),
                      KOVA_CGU_COUNT="1", KOVA_CGU_JOBS="2"),
         )
-        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
+        log = (result.stdout + result.stderr)[-4000:]
+        if error is None:
+            self.assertEqual(result.returncode, 0, log)
+        else:
+            self.assertGreater(result.returncode, 0, log)
+            self.assertIn(error.encode(), log)
         return result.stdout
+
+    def test_duplicate_options(self):
+        for flag in ("--pgo-use", "--pgo-report", "--pgo-map", "--pgo-min-match"):
+            with self.subTest(flag=flag):
+                self.invoke(KOVA, "build", HERE / "feedback.kova", flag, "1", flag + "=2",
+                            error="duplicate option " + flag)
+        self.invoke(KOVA, "build", HERE / "feedback.kova", "--pgo-strict", "--pgo-strict",
+                    error="duplicate option --pgo-strict")
 
     def test_native_feedback(self):
         exe = self.work / "runtime"
