@@ -48,6 +48,11 @@ void kova_sl_install_cleanup_hook(KovaCleanupHook hook);
 int32_t kova_sl_spawn_metered(void* sched, uintptr_t entry, void* arg, void* out,
                               bool frame, KovaExecutionMeter* meter);
 int32_t kova_sl_meter_checkpoint(uint64_t cost, uint64_t epoch, uint32_t caps);
+bool kova_execution_attach(uintptr_t task, KovaExecutionMeter* meter);
+void kova_execution_phase(uintptr_t task, KovaExecutionPhase next);
+uint32_t kova_execution_pause(uintptr_t task);
+bool kova_execution_due(uint64_t cost, uint64_t epoch, uint32_t caps);
+bool kova_execution_ready_snapshot(uintptr_t task, KovaExecutionFactsViewV1* out);
 bool kova_execution_read(KovaExecutionFactsViewV1* out);
 
 /* Stack owned so a nested driver cannot overwrite the outer Drop phase. */

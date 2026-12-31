@@ -9,8 +9,6 @@ extern void kova_sl_task_set_m23(void*, keel_sl_init_fn_t, void*, void*);
 extern int32_t kova_sl_task_cancel_m23(void*);
 extern void kova_sl_bind_ctx(void*);
 extern void kova_sl_unbind_ctx(void*);
-extern bool kova_execution_attach(uintptr_t, KovaExecutionMeter*);
-extern void kova_execution_phase(uintptr_t, KovaExecutionPhase);
 
 typedef keel_coro_frame_hdr_t Frame;
 typedef keel_task_ctx_t Ctx;
@@ -149,7 +147,43 @@ static void exercise(int mode) {
     kova_sl_task_free((void*)task);
 }
 
+static void dispatch(void* raw) {
+    keel_sl_task_layout_t* task = raw;
+    while (!__atomic_load_n(&task->frame_head, __ATOMIC_ACQUIRE)) {}
+    kova_execution_ready_begin(task);
+    KovaExecutionFactsViewV1 snapshot;
+    CHECK(kova_execution_ready_snapshot((uintptr_t)task, &snapshot));
+    CHECK(snapshot.task_id == 42 && snapshot.fuel == 17);
+    kova_execution_phase((uintptr_t)task, KOVA_FINISHED);
+}
+
+static void publication(void) {
+    keel_sl_task_layout_t task = {0};
+    KovaExecutionMeter meter;
+    keel_os_thread_t worker;
+    CHECK(keel_os_thread_start(&worker, dispatch, &task));
+    kova_meter_init(&meter, 42, 17, 0);
+    CHECK(kova_execution_attach((uintptr_t)&task, &meter));
+    keel_os_thread_join(worker);
+    CHECK(!task.frame_head && meter.phase == KOVA_FINISHED);
+
+    enum { N = 4097 };
+    keel_sl_task_layout_t* tasks = calloc(N, sizeof(*tasks));
+    KovaExecutionMeter* meters = calloc(N, sizeof(*meters));
+    CHECK(tasks && meters);
+    for (int i = 0; i < N; ++i) {
+        kova_meter_init(&meters[i], i + 1, 10, 0);
+        CHECK(kova_execution_attach((uintptr_t)&tasks[i], &meters[i]));
+        CHECK(!kova_execution_attach((uintptr_t)&tasks[i], &meter));
+    }
+    for (int i = 0; i < N; ++i)
+        kova_execution_phase((uintptr_t)&tasks[i], KOVA_FINISHED);
+    free(tasks);
+    free(meters);
+}
+
 int main(void) {
+    publication();
     init_cases();
     for (int mode = 0; mode < 3; ++mode) exercise(mode);
     return 0;
