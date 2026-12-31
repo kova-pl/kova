@@ -24,7 +24,8 @@ import stage1.direct_x86_64.x64_isa.{
     reg_r10, reg_r11, reg_rax, reg_rbp, reg_rcx, reg_rdx, xmm_0, xmm_1,
 }
 import stage1.pir.cbpir_format.{
-    CBPIR_CONST_UNDEF, CBPIR_IF_AUX_A, CBPIR_IF_UNSIGNED,
+    CBPIR_CONST_UNDEF, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_AUX_A, CBPIR_IF_NSW,
+    CBPIR_IF_NUW, CBPIR_IF_UNSIGNED,
     CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_MUL, CBPIR_INTOP_CHECKED_SUB,
     CBPIR_INTOP_CTZ, CBPIR_INTOP_ROTL, CBPIR_INTOP_ROTR,
     CBPIR_INTOP_SATURATING_ADD, CBPIR_INTOP_SATURATING_SUB,
@@ -401,7 +402,7 @@ fn emit_sse2_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
 }
 
 fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
-                    lhs: X64Val, rhs: X64Val, signed: bool, dst_tid: u32) -> Result[X64Val, DirectError] {
+                    flags: u16, lhs: X64Val, rhs: X64Val, signed: bool, dst_tid: u32) -> Result[X64Val, DirectError] {
     let lo_a = reg_rax()
     let hi_a = reg_rdx()
     let lo_b = reg_r10()
@@ -409,12 +410,26 @@ fn emit_i128_binary(code: X64CodeBuf, frame: X64FramePlan, op: u16,
     x64_load_i128(code, lhs, lo_a, hi_a)
     x64_load_i128(code, rhs, lo_b, hi_b)
 
+    let sign_flag = if signed { CBPIR_IF_NSW } else { CBPIR_IF_NUW }
+    let checked = (flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
     if op == CBPIR_OP_ADD {
         code.add_rr64(lo_a, lo_b)
         code.adc_rr64(hi_a, hi_b)
+        if checked {
+            let ok_lbl = code.new_label()
+            code.jcc_label(if signed { X64Cond.No } else { X64Cond.Ae }, ok_lbl)
+            code.ud2()
+            code.bind_label(ok_lbl)
+        }
     } else if op == CBPIR_OP_SUB {
         code.sub_rr64(lo_a, lo_b)
         code.sbb_rr64(hi_a, hi_b)
+        if checked {
+            let ok_lbl = code.new_label()
+            code.jcc_label(if signed { X64Cond.No } else { X64Cond.Ae }, ok_lbl)
+            code.ud2()
+            code.bind_label(ok_lbl)
+        }
     } else if op == CBPIR_OP_MUL {
         // (hi_a:lo_a) * (hi_b:lo_b) mod 2^128 = (lo_a * lo_b) + ((lo_a * hi_b + hi_a * lo_b) << 64)
         let save_lo_a = reg_rcx()
@@ -514,8 +529,10 @@ pub fn x64_emit_binary(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
     }
 
     let unsigned = (ins.flags & CBPIR_IF_UNSIGNED) != 0 || !llay.is_signed
+    let sign_flag = if unsigned { CBPIR_IF_NUW } else { CBPIR_IF_NSW }
+    let checked = (ins.flags & (sign_flag | CBPIR_FLAG_NO_OVERFLOW)) == 0
     if llay.size == 16 || dlay.size == 16 {
-        return emit_i128_binary(code, frame, op, lhs, rhs, !unsigned, ins.type_id)
+        return emit_i128_binary(code, frame, op, ins.flags, lhs, rhs, !unsigned, ins.type_id)
     }
 
     let bits = if llay.size <= 1 { 8 } else if llay.size <= 2 { 16 } else if llay.size <= 4 { 32 } else { 64 }
@@ -532,10 +549,38 @@ pub fn x64_emit_binary(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 1, false, false), type_id: ins.type_id })
     }
 
-    if op == CBPIR_OP_ADD { code.alu_rr(ALU_ADD, a, b, bits) }
-    else if op == CBPIR_OP_SUB { code.alu_rr(ALU_SUB, a, b, bits) }
-    else if op == CBPIR_OP_MUL { code.alu_rr(ALU_IMUL, a, b, if bits < 16 { 32 } else { bits }) }
-    else if op == CBPIR_OP_BIT_AND { code.alu_rr(ALU_AND, a, b, 64) }
+    if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB {
+        code.alu_rr(if op == CBPIR_OP_ADD { ALU_ADD } else { ALU_SUB }, a, b, bits)
+        if checked {
+            let ok_lbl = code.new_label()
+            code.jcc_label(if unsigned { X64Cond.Ae } else { X64Cond.No }, ok_lbl)
+            code.ud2()
+            code.bind_label(ok_lbl)
+        }
+    } else if op == CBPIR_OP_MUL {
+        if bits == 64 {
+            if unsigned { code.mul_r64(b) } else { code.imul_rr64(a, b) }
+            if checked {
+                let ok_lbl = code.new_label()
+                code.jcc_label(X64Cond.No, ok_lbl)
+                code.ud2()
+                code.bind_label(ok_lbl)
+            }
+        } else {
+            code.sign_or_zero_extend(a, bits, !unsigned)
+            code.sign_or_zero_extend(b, bits, !unsigned)
+            code.imul_rr64(a, b)
+            if checked {
+                code.mov_rr64(reg_rcx(), a)
+                code.sign_or_zero_extend(reg_rcx(), bits, !unsigned)
+                code.alu_rr(ALU_CMP, a, reg_rcx(), 64)
+                let ok_lbl = code.new_label()
+                code.jcc_label(X64Cond.E, ok_lbl)
+                code.ud2()
+                code.bind_label(ok_lbl)
+            }
+        }
+    } else if op == CBPIR_OP_BIT_AND { code.alu_rr(ALU_AND, a, b, 64) }
     else if op == CBPIR_OP_BIT_OR { code.alu_rr(ALU_OR, a, b, 64) }
     else if op == CBPIR_OP_BIT_XOR { code.alu_rr(ALU_XOR, a, b, 64) }
     else if op == CBPIR_OP_SHL || op == CBPIR_OP_SHR {
@@ -549,13 +594,38 @@ pub fn x64_emit_binary(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         }
     } else if op == CBPIR_OP_DIV || op == CBPIR_OP_REM {
         // Fixed-register discipline: RAX:RDX dividend, divisor in R10.
-        let eff_bits = if bits < 32 { 32 } else { bits }
         code.sign_or_zero_extend(a, bits, !unsigned)
         code.sign_or_zero_extend(b, bits, !unsigned)
-        code.div_rem(b, eff_bits, !unsigned)
+        let nz_lbl = code.new_label()
+        code.cmp_ri(b, 0, 64)
+        code.jcc_label(X64Cond.Ne, nz_lbl)
+        code.ud2()
+        code.bind_label(nz_lbl)
+        let done_lbl = code.new_label()
+        if !unsigned {
+            let normal_lbl = code.new_label()
+            code.cmp_ri(b, -1, 64)
+            code.jcc_label(X64Cond.Ne, normal_lbl)
+            if op == CBPIR_OP_REM {
+                // Signed MIN % -1 == 0 (avoid #DE trap).
+                code.mov_ri64(a, 0)
+                code.jmp_label(done_lbl)
+            } else {
+                // Signed MIN / -1 traps cleanly at original source width.
+                code.neg(a, bits)
+                let ok_lbl = code.new_label()
+                code.jcc_label(X64Cond.No, ok_lbl)
+                code.ud2()
+                code.bind_label(ok_lbl)
+                code.jmp_label(done_lbl)
+            }
+            code.bind_label(normal_lbl)
+        }
+        code.div_rem(b, 64, !unsigned)
         if op == CBPIR_OP_REM {
             code.mov_rr64(a, reg_rdx())
         }
+        code.bind_label(done_lbl)
     } else {
         return Err(DirectError.Fallback("unsupported scalar binary op " + fmt_u64(builtin.to[u64](op))))
     }
@@ -635,6 +705,7 @@ pub fn x64_emit_intop(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
     let bits = if lay.size <= 1 { 8 } else if lay.size <= 2 { 16 } else if lay.size <= 4 { 32 } else { 64 }
     if kind == CBPIR_INTOP_WRAPPING_ADD || kind == CBPIR_INTOP_WRAPPING_SUB || kind == CBPIR_INTOP_WRAPPING_MUL {
         let mut fake = ins
+        fake.flags = ins.flags | CBPIR_FLAG_NO_OVERFLOW
         fake.opcode = if kind == CBPIR_INTOP_WRAPPING_ADD { CBPIR_OP_ADD }
             else if kind == CBPIR_INTOP_WRAPPING_SUB { CBPIR_OP_SUB }
             else { CBPIR_OP_MUL }
@@ -671,16 +742,43 @@ pub fn x64_emit_intop(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
             code.bind_label(ok_lbl)
         }
     } else if kind == CBPIR_INTOP_CHECKED_ADD || kind == CBPIR_INTOP_CHECKED_SUB || kind == CBPIR_INTOP_CHECKED_MUL {
+        // Must return full `Option[T]` layout (tag byte + payload at sum_offset_for_abi) without trapping.
+        let opt_row = cur.type_row(ins.type_id)?
+        if opt_row.kind != CBPIR_TY_OPT || cur.nullable_opt(ins.type_id) || cur.niche_opt(ins.type_id) {
+            return Err(DirectError.Fallback("direct_x86_64: checked intop requires tagged Option result"))
+        }
+        let opt_lay = cur.type_layout_for_abi(ins.type_id, abi)?
+        let pay_off = cur.sum_offset_for_abi(ins.type_id, false, abi)?
         let unsigned = !lay.is_signed
         x64_val_load_gp(code, unit, abi, rhs, b)
-        if kind == CBPIR_INTOP_CHECKED_ADD { code.alu_rr(ALU_ADD, a, b, bits) }
-        else if kind == CBPIR_INTOP_CHECKED_SUB { code.alu_rr(ALU_SUB, a, b, bits) }
-        else { code.alu_rr(ALU_IMUL, a, b, if bits < 16 { 32 } else { bits }) }
-        let ok_lbl = code.new_label()
-        let ovf_cc = if unsigned && kind != CBPIR_INTOP_CHECKED_MUL { X64Cond.Ae } else { X64Cond.No }
-        code.jcc_label(ovf_cc, ok_lbl)
-        code.ud2()
-        code.bind_label(ok_lbl)
+        let mut valid_cc = X64Cond.No
+        if kind == CBPIR_INTOP_CHECKED_ADD || kind == CBPIR_INTOP_CHECKED_SUB {
+            code.alu_rr(if kind == CBPIR_INTOP_CHECKED_ADD { ALU_ADD } else { ALU_SUB }, a, b, bits)
+            valid_cc = if unsigned { X64Cond.Ae } else { X64Cond.No }
+        } else if bits == 64 {
+            if unsigned { code.mul_r64(b) } else { code.imul_rr64(a, b) }
+            valid_cc = X64Cond.No
+        } else {
+            code.sign_or_zero_extend(a, bits, !unsigned)
+            code.sign_or_zero_extend(b, bits, !unsigned)
+            code.imul_rr64(a, b)
+            code.mov_rr64(reg_rcx(), a)
+            code.sign_or_zero_extend(reg_rcx(), bits, !unsigned)
+            code.alu_rr(ALU_CMP, a, reg_rcx(), 64)
+            valid_cc = X64Cond.E
+        }
+        // Capture `valid` flag before any flag-clobbering zero materialization.
+        code.setcc_zx64(valid_cc, reg_rcx())
+        code.mov_ri64(reg_rdx(), 0)
+        code.cmp_ri(reg_rcx(), 0, 8)
+        code.cmovcc64(X64Cond.E, a, reg_rdx())
+        let off = frame.alloc_slot(opt_lay.size, opt_lay.align)
+        code.store_mem(reg_rcx(), reg_rbp(), off, 1)
+        x64_store_gp_slot(code, a, off + pay_off, lay.size)
+        return Ok(X64Val {
+            loc: X64ValLoc.StackSlot(off, opt_lay.size, false, false),
+            type_id: ins.type_id,
+        })
     } else {
         return Err(DirectError.Fallback("unsupported intop " + fmt_i64(u32_to_i64(kind))))
     }
@@ -783,6 +881,30 @@ pub fn x64_emit_cast(cur: CbpirCursor, unit: ObjUnit, code: X64CodeBuf,
         let off = frame.alloc_slot(16, 16)
         x64_store_i128_slot(code, a, hi, off)
         return Ok(X64Val { loc: X64ValLoc.StackSlot(off, 16, dlay.is_signed, false), type_id: dst_tid })
+    }
+    // Wide i128/u128 -> char cast MUST validate upper 64 bits == 0 and Unicode scalar range.
+    if dst_row.kind == CBPIR_TY_CHAR && src_row.kind != CBPIR_TY_CHAR && slay.size == 16 {
+        let ok_hi64 = code.new_label()
+        let ok_hi = code.new_label()
+        let ok_sur = code.new_label()
+        x64_load_i128(code, val, reg_rax(), reg_rdx())
+        code.cmp_ri(reg_rdx(), 0, 64)
+        code.jcc_label(X64Cond.E, ok_hi64)
+        code.ud2()
+        code.bind_label(ok_hi64)
+        code.cmp_ri(reg_rax(), 0x10FFFF, 64)
+        code.jcc_label(X64Cond.Be, ok_hi)
+        code.ud2()
+        code.bind_label(ok_hi)
+        code.mov_rr64(reg_rcx(), reg_rax())
+        code.sub_ri64(reg_rcx(), 0xD800)
+        code.cmp_ri(reg_rcx(), 0x7FF, 64)
+        code.jcc_label(X64Cond.A, ok_sur)
+        code.ud2()
+        code.bind_label(ok_sur)
+        let off = frame.alloc_slot(8, 8)
+        x64_store_gp_slot(code, reg_rax(), off, dlay.size)
+        return Ok(X64Val { loc: X64ValLoc.StackSlot(off, dlay.size, dlay.is_signed, false), type_id: dst_tid })
     }
     if slay.size == 16 && dlay.size <= 8 {
         x64_load_i128(code, val, reg_rax(), reg_rdx())
