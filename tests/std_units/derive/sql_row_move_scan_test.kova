@@ -1,0 +1,114 @@
+import std.collections.{Vec}
+import std.derive.{sql, SqlRow}
+
+pub enum ScanErr {
+    IndexOutOfBounds,
+    MissingColumn(String),
+    AmbiguousColumn(String),
+    NullValue,
+    TypeMismatch,
+    InvalidValue,
+}
+
+pub enum SqlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(Vec[u8]),
+}
+
+impl i64 {
+    pub fn scan_value(move value: SqlValue) -> Result[i64, ScanErr] {
+        return match move value {
+            SqlValue.Int(n) => Ok(n),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl f64 {
+    pub fn scan_value(value: SqlValue) -> Result[f64, ScanErr] {
+        return match value {
+            SqlValue.Float(n) => Ok(n),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl bool {
+    pub fn scan_value(value: SqlValue) -> Result[bool, ScanErr] {
+        return match value {
+            SqlValue.Bool(b) => Ok(b),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl String {
+    pub fn scan_value(move value: SqlValue) -> Result[String, ScanErr] {
+        return match move value {
+            SqlValue.Text(s) => Ok(move s),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+pub struct TagId { pub value: i64 }
+
+impl TagId {
+    pub fn scan_value(move value: SqlValue) -> Result[TagId, ScanErr] {
+        return match move value {
+            SqlValue.Int(n) => Ok(TagId { value: n }),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+pub struct SqlRowField { pub name: String, pub nullable: bool }
+
+pub trait SqlRow {
+    fn column_count(self) -> i64
+    @io
+    fn column_name(self, index: i64) -> Option[String]
+    @io
+    fn value_at(self, index: i64) -> Result[SqlValue, ScanErr]
+}
+
+pub trait SqlRowModel {
+    fn sql_fields(mut fields: Vec[SqlRowField]) -> void
+    @io
+    fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[Self, ScanErr]
+}
+
+@derive(SqlRow)
+pub struct MoveScanRow {
+    pub id: i64,
+    pub title: String,
+    pub tag: TagId,
+    pub score: f64,
+}
+
+@io
+@test("SqlRow handles non-Copy SqlValue with both move and borrowed scan_value")
+fn test_sql_row_move_scan_value() -> void {
+    let row = MoveScanRow.sql_decode([0, 1, 2, 3], |idx: i64| {
+        if idx == 0 { return Ok(SqlValue.Int(7)) }
+        if idx == 1 { return Ok(SqlValue.Text("ok")) }
+        if idx == 2 { return Ok(SqlValue.Int(99)) }
+        return Ok(SqlValue.Float(3.5))
+    }) catch {
+        assert(false)
+        return
+    }
+    assert_eq(row.id, 7)
+    assert_eq(row.title, "ok")
+    assert_eq(row.tag.value, 99)
+    assert(row.score == 3.5)
+}

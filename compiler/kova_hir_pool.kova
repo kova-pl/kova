@@ -1721,9 +1721,79 @@ impl HirInternPool {
             (actual.sema_flags & HIR_TSEMA_COPY) == 0
     }
 
+    pub fn has_callable_copy_mismatch(self, expected: TypeId, actual: TypeId) -> bool {
+        if expected == actual { return false }
+        if self.is_error_or_unknown(expected) || self.is_error_or_unknown(actual) { return false }
+        let er = self.type_row(expected)
+        let ar = self.type_row(actual)
+        if er.kind == HIR_TY_PARAM || ar.kind == HIR_TY_PARAM { return false }
+        if self.callable_copy_mismatch(er, ar) { return true }
+        if er.kind == HIR_TY_OPT && ar.kind == HIR_TY_OPT {
+            return self.has_callable_copy_mismatch(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_RES && ar.kind == HIR_TY_RES {
+            let ok_m = self.has_callable_copy_mismatch(er.first, ar.first)
+            let err_m = self.has_callable_copy_mismatch(er.second, ar.second)
+            let ok_ok = self.types_compatible(er.first, ar.first) || ok_m
+            let err_ok = self.types_compatible(er.second, ar.second) || err_m
+            return ok_ok && err_ok && (ok_m || err_m)
+        }
+        if er.kind == HIR_TY_TUPLE && ar.kind == HIR_TY_TUPLE && er.extra_len == ar.extra_len {
+            let mut any_m = false
+            let mut ti: i64 = 0
+            while ti < hir_i64(er.extra_len) {
+                let et = self.extra_at(er.extra_start + hir_u32(ti))
+                let at = self.extra_at(ar.extra_start + hir_u32(ti))
+                let m = self.has_callable_copy_mismatch(et, at)
+                if m { any_m = true }
+                else if !self.types_compatible(et, at) { return false }
+                ti += 1
+            }
+            return any_m
+        }
+        if (er.kind == HIR_TY_SLICE || er.kind == HIR_TY_SLICE_MUT) &&
+           (ar.kind == HIR_TY_ARRAY || ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT) {
+            if er.kind == HIR_TY_SLICE_MUT && ar.kind == HIR_TY_SLICE { return false }
+            return self.has_callable_copy_mismatch(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_ARRAY && ar.kind == HIR_TY_ARRAY {
+            if er.second == ar.second || er.second == 0 || ar.second == 0 ||
+               (er.second & 0x80000000) != 0 || (ar.second & 0x80000000) != 0 {
+                return self.has_callable_copy_mismatch(er.first, ar.first)
+            }
+            return false
+        }
+        if (er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT) && (ar.kind == HIR_TY_PTR || ar.kind == HIR_TY_PTR_MUT) {
+            if er.kind == HIR_TY_PTR_MUT && ar.kind == HIR_TY_PTR { return false }
+            return self.has_callable_copy_mismatch(er.first, ar.first)
+        }
+        if er.kind == HIR_TY_REF && ar.kind == HIR_TY_REF {
+            let exp_mut = er.tag_bits == HIR_REF_MUT || er.tag_bits == HIR_REF_SCOPED_MUT
+            let act_mut = ar.tag_bits == HIR_REF_MUT || ar.tag_bits == HIR_REF_SCOPED_MUT
+            if exp_mut && !act_mut { return false }
+            if er.tag_bits == HIR_REF_FROZEN && ar.tag_bits == HIR_REF_SHARED { return false }
+            return self.has_callable_copy_mismatch(er.first, ar.first)
+        }
+        if (er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM) && er.kind == ar.kind &&
+           er.def_id != HIR_NONE && er.def_id == ar.def_id && er.extra_len > 0 && er.extra_len == ar.extra_len {
+            let mut any_m = false
+            let mut gi: i64 = 0
+            while gi < hir_i64(er.extra_len) {
+                let ea = self.extra_at(er.extra_start + hir_u32(gi))
+                let aa = self.extra_at(ar.extra_start + hir_u32(gi))
+                let m = self.has_callable_copy_mismatch(ea, aa)
+                if m { any_m = true }
+                else if !self.types_invariant_compatible(ea, aa) { return false }
+                gi += 1
+            }
+            return any_m
+        }
+        return false
+    }
+
     pub fn mismatch_actual(self, expected: TypeId, actual: TypeId) -> String {
         let name = self.canonical_type_key(actual)
-        if self.callable_copy_mismatch(self.type_row(expected), self.type_row(actual)) {
+        if self.has_callable_copy_mismatch(expected, actual) {
             return "`" + name + "` with a non-Copy environment where `Copy` is required"
         }
         return "`" + name + "`"
