@@ -1,0 +1,67 @@
+package compiler_opt_owned_domain_raii_tests
+
+import stage1.storage.owned.{OwnedDomainVec, OwnedDomainBytes}
+import stage1.host_platform.{HostDir, HostFile}
+
+fn owned_vec_early_return(trigger_early: bool) -> i64 {
+    let mut xs = OwnedDomainVec[i64].with_capacity(8)
+    xs.push(10)
+    xs.push(20)
+    xs.push(30)
+    if trigger_early {
+        // Automatic Drop must reclaim `xs` without leaking.
+        return xs.index_get(1)
+    }
+    xs.set(1, 25)
+    return xs.index_get(0) + xs.index_get(1) + xs.index_get(2)
+}
+
+@test
+fn test_owned_domain_vec_raii_and_idempotent_drop() {
+    assert(owned_vec_early_return(true) == 20)
+    assert(owned_vec_early_return(false) == 65)
+
+    let mut ys = OwnedDomainVec[i64].new()
+    assert(ys.is_empty())
+    ys.push(7)
+    ys.push(11)
+    assert(ys.len() == 2)
+    let cloned = ys.clone_owned()
+    assert(cloned.len() == 2)
+    assert(cloned.index_get(0) == 7)
+    assert(cloned.index_get(1) == 11)
+    // Explicit destroy followed by implicit Drop at scope exit must be safe and idempotent.
+    ys.destroy()
+    assert(ys.len() == 0)
+}
+
+@test
+fn test_owned_domain_bytes_raii_and_idempotent_drop() {
+    let mut buf = OwnedDomainBytes.with_capacity(16)
+    assert(buf.is_empty())
+    buf.push(65)
+    buf.push(66)
+    buf.push(67)
+    assert(buf.len() == 3)
+    assert(buf.byte_at(0) == 65)
+    assert(buf.byte_at(2) == 67)
+    assert(buf.as_string() == "ABC")
+    buf.destroy()
+    assert(buf.len() == 0)
+}
+
+@test
+fn test_host_dir_and_file_raii_missing_and_existing() {
+    let missing_dir = HostDir.open("/nonexistent_kova_raii_probe_dir_9f8e7d6c")
+    assert(!missing_dir.exists())
+    let _ = missing_dir.finish()
+
+    let missing_file = HostFile.open("/nonexistent_kova_raii_probe_file_9f8e7d6c")
+    assert(!missing_file.exists())
+    let _ = missing_file.finish()
+
+    // Opening current directory should succeed and close cleanly on Drop.
+    let cwd = HostDir.open(".")
+    assert(cwd.exists())
+    assert(cwd.raw_handle() != 0)
+}

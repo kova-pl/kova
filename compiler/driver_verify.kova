@@ -11,7 +11,7 @@ package kova_stage1
 import driver_check.{driver_discover_sources, driver_sources_destroy}
 import driver_cli.{DRIVER_SUCCESS, DRIVER_USAGE, driver_unsigned, driver_write}
 import host_frontend_cache.{hfc_read_bytes, hfc_file_digest_cached}
-import host_platform.{driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
+import host_platform.{HostDir, driver_tool_read, driver_tool_write, hps_create_directory, hps_real}
 import kinds.{TOK_AT, TOK_IDENT, TOK_STR}
 import kova_obs_core.{kova_obs_header}
 import kova_comptime_check.{cc_has_project_rules}
@@ -76,7 +76,7 @@ import kova_syntax_decl.{parse_syntax_tokens, syn_parse_block}
 import kova_syntax_expr.{parse_expr, syntax_parser_from_stream}
 import runtime_abi.{
     host_path_dirname, host_path_join, keel_remove_dir, keel_remove_file,
-    keel_rt_host_dir_close, keel_rt_host_dir_next, keel_rt_host_dir_open,
+    keel_rt_host_dir_next,
     keel_rt_host_resolve_leaf,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -1295,7 +1295,7 @@ fn replay_trap_matches_entry_requires(report: VerifyReport, fn_name: String, com
 // KOVA_BOOTSTRAP_WITHOUT_RT_CORE.
 fn replay_is_symlink(path: String) -> bool {
     if path == "" || path == "/" || path == "\\" { return false }
-    let mut status = DomainBytes.try_with_capacity(4) catch { return true }
+    let mut status = DomainBytes.owned_with_capacity(4) catch { return true }
     defer status.drop()
     let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
     unsafe { *is_link = 0 }
@@ -1308,28 +1308,28 @@ pub fn replay_remove_tree(path: String) -> void {
         let _removed = unsafe { keel_remove_file(path) }
         return
     }
-    let directory = unsafe { keel_rt_host_dir_open(path) }
-    if directory == 0 {
-        let _removed = unsafe { keel_remove_file(path) }
-        return
-    }
     let names = DomainVec[String].new()
     defer names.drop()
-    let mut cursor = DomainBytes.try_with_capacity(8) catch {
-        unsafe { keel_rt_host_dir_close(directory) }
-        return
-    }
-    defer cursor.drop()
-    let kind = unsafe { builtin.ptr_cast[*mut i64](cursor.as_mut_ptr()) }
-    while true {
-        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
-        let status = unsafe { *kind }
-        if status <= 0 { break }
-        if name != "." && name != ".." {
-            names.push(name)
+    {
+        let Some(dir_handle) = HostDir.open(path) else {
+            let _removed = unsafe { keel_remove_file(path) }
+            return
+        }
+        let directory = dir_handle.raw_handle()
+        let mut cursor = DomainBytes.owned_with_capacity(8) catch {
+            return
+        }
+        defer cursor.drop()
+        let kind = unsafe { builtin.ptr_cast[*mut i64](cursor.as_mut_ptr()) }
+        while true {
+            let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+            let status = unsafe { *kind }
+            if status <= 0 { break }
+            if name != "." && name != ".." {
+                names.push(name)
+            }
         }
     }
-    unsafe { keel_rt_host_dir_close(directory) }
     let mut i: i64 = 0
     while i < names.len() {
         let child = host_path_join(path, names.index_get(i))
@@ -1338,9 +1338,7 @@ pub fn replay_remove_tree(path: String) -> void {
             let _removed = unsafe { keel_remove_file(child) }
             continue
         }
-        let child_dir = unsafe { keel_rt_host_dir_open(child) }
-        if child_dir != 0 {
-            unsafe { keel_rt_host_dir_close(child_dir) }
+        if HostDir.exists(child) {
             replay_remove_tree(child)
         } else {
             let _removed = unsafe { keel_remove_file(child) }

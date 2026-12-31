@@ -1,6 +1,21 @@
 #!/usr/bin/env python3
 # verify_cmd: python3 -B scripts/audit_stage1_boundaries.py && python3 -B scripts/audit_std_core_boundaries.py && python3 -B scripts/check_arch_ratchet.py && python3 -B scripts/check_cpp_loc_guard.py && python3 -m unittest tests/tooling/test_ci_telemetry_rss_ratchet.py && git diff --check
-"""Validate and summarize keel.build-timings.v1 telemetry for CI."""
+"""Validate and summarize Kova compiler telemetry and peak RSS ratchets for CI.
+
+Supports three modes:
+1. `--timings-json <path>` / `--build-cmd <cmd...>`:
+   Validates `keel.build-timings.v1` JSON (e.g., single-file `hello.kova` smoke)
+   and enforces `peak_rss_mib <= --max-rss-mib`.
+2. `--monorepo-json <path>`:
+   Validates `scripts/bench_incremental_monorepo.py` summary JSON across all
+   monorepo scenarios (`cold`, `leaf_body_edit`, `root_interface_edit`,
+   `worktree2_cold`) and enforces peak RSS `<= --max-rss-mib`.
+3. `--aggregate-rss-cmd <cmd...>`:
+   Runs a full build command (such as the Linux self-hosted build), streaming
+   stdout/stderr live while sampling aggregate process-tree RSS on Linux via
+   `/proc` (plus `os.wait4` `ru_maxrss` floor), and enforces the aggregate peak
+   RSS ceiling (e.g., `<= 12288.0 MiB` = 12 GiB on 15 GiB Linux runners).
+"""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +24,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -16,6 +32,15 @@ from typing import Any, Mapping, Sequence
 SCHEMA = "keel.build-timings.v1"
 PHASES = ("parse_us", "typecheck_us", "borrowcheck_us", "pir_lower_us",
           "cgu_lower_us", "llvm_opt_us", "link_us")
+MONOREPO_SCENARIOS = (
+    "cold",
+    "leaf_body_edit",
+    "leaf_body_edit_warm",
+    "root_interface_edit",
+    "root_interface_edit_warm",
+    "worktree2_cold",
+    "worktree2_warm",
+)
 
 
 def load_report(path: Path) -> dict[str, Any]:
@@ -32,6 +57,169 @@ def load_report(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict) or value.get("schema") != SCHEMA:
         raise ValueError(f"timings JSON must have schema {SCHEMA!r}")
     return value
+
+
+def load_monorepo_report(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+        value = json.loads(raw)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(f"cannot read monorepo summary JSON {path}: {exc}") from exc
+    if not isinstance(value, dict) or "packages" not in value or "cold" not in value:
+        raise ValueError("monorepo summary JSON must include 'packages' and 'cold'")
+    return value
+
+
+def monorepo_peak_rss_mib(report: Mapping[str, Any]) -> tuple[float, dict[str, float]]:
+    per_scenario: dict[str, float] = {}
+    for scenario in MONOREPO_SCENARIOS:
+        entry = report.get(scenario)
+        if isinstance(entry, Mapping) and "peak_rss_mib" in entry:
+            per_scenario[scenario] = number(entry, "peak_rss_mib")
+    top_level = number(report, "peak_rss_mib", 0.0) if "peak_rss_mib" in report else 0.0
+    if not per_scenario and top_level <= 0.0:
+        raise ValueError("monorepo summary JSON is missing numeric 'peak_rss_mib'")
+    peak = max([top_level, *per_scenario.values()])
+    return peak, per_scenario
+
+
+def format_monorepo_summary(
+    report: Mapping[str, Any],
+    *,
+    source: str,
+    peak_rss_mib: float,
+    per_scenario: Mapping[str, float],
+    max_rss_mib: float,
+) -> str:
+    packages = int(number(report, "packages", 0))
+    source_lines = int(number(report, "source_lines", 0))
+    lines = [
+        "### Kova monorepo RSS ratchet",
+        "",
+        f"Source | `{source}`",
+        "--- | ---",
+        f"Packages | {packages} ({source_lines} LOC)",
+        f"Peak RSS | {peak_rss_mib:.1f} MiB (limit {max_rss_mib:.1f} MiB)",
+        "",
+        "Scenario | Wall (ms) | Peak RSS (MiB)",
+        "--- | --- | ---",
+    ]
+    for scenario in MONOREPO_SCENARIOS:
+        entry = report.get(scenario)
+        if not isinstance(entry, Mapping):
+            continue
+        wall_ms = number(entry, "wall_ms", 0.0)
+        rss = per_scenario.get(scenario, 0.0)
+        lines.append(f"{scenario} | {wall_ms:.1f} | {rss:.1f}")
+    return "\n".join(lines) + "\n"
+
+
+def _sample_proc_tree_rss_mib(root_pid: int) -> float:
+    """Return aggregate VmRSS (MiB) of `root_pid` and all descendants on Linux."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return 0.0
+    children: dict[int, list[int]] = {}
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat_text[rparen + 2 :].split()
+            if len(fields) < 2:
+                continue
+            ppid = int(fields[1])
+            children.setdefault(ppid, []).append(pid)
+        except (OSError, ValueError):
+            continue
+
+    tree_pids: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        tree_pids.append(current)
+        stack.extend(children.get(current, ()))
+
+    total_kb = 0
+    for pid in tree_pids:
+        try:
+            status_text = (proc / str(pid) / "status").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            continue
+        for line in status_text.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    total_kb += int(parts[1])
+                break
+    return total_kb / 1024.0
+
+
+def run_aggregate_rss_command(
+    command: Sequence[str],
+    *,
+    poll_interval_s: float = 0.2,
+) -> tuple[int, float, float]:
+    """Run `command` transparently while tracking peak aggregate process-tree RSS (MiB)."""
+    started = time.monotonic()
+    process = subprocess.Popen(command)
+    stop_event = threading.Event()
+    peak_tree_mib = 0.0
+
+    def monitor() -> None:
+        nonlocal peak_tree_mib
+        while not stop_event.is_set():
+            rss = _sample_proc_tree_rss_mib(process.pid)
+            if rss > peak_tree_mib:
+                peak_tree_mib = rss
+            stop_event.wait(poll_interval_s)
+
+    sampler = threading.Thread(target=monitor, daemon=True)
+    sampler.start()
+    wait4_rss_mib = 0.0
+    try:
+        if hasattr(os, "wait4"):
+            _, wait_status, usage = os.wait4(process.pid, 0)
+            returncode = os.waitstatus_to_exitcode(wait_status)
+            wait4_rss_mib = usage.ru_maxrss / (
+                1024 * 1024 if sys.platform == "darwin" else 1024
+            )
+        else:
+            returncode = process.wait()
+    finally:
+        stop_event.set()
+        sampler.join(timeout=2.0)
+
+    elapsed = time.monotonic() - started
+    return returncode, max(peak_tree_mib, wait4_rss_mib), elapsed
+
+
+def format_aggregate_summary(
+    *,
+    source: str,
+    peak_rss_mib: float,
+    max_rss_mib: float,
+    elapsed_s: float,
+) -> str:
+    lines = [
+        "### Kova build aggregate RSS ratchet",
+        "",
+        f"Command | `{source}`",
+        "--- | ---",
+        f"Elapsed | {elapsed_s:.1f} s",
+        f"Peak aggregate RSS | {peak_rss_mib:.1f} MiB (limit {max_rss_mib:.1f} MiB)",
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def run_build(command: Sequence[str]) -> tuple[dict[str, Any], float]:
@@ -96,21 +284,109 @@ def format_summary(report: Mapping[str, Any], *, source: str = "timings report")
     return "\n".join(lines) + "\n"
 
 
+def _write_summary(summary: str, summary_out: Path | None) -> None:
+    destination = summary_out or (
+        Path(os.environ["GITHUB_STEP_SUMMARY"])
+        if os.environ.get("GITHUB_STEP_SUMMARY")
+        else None
+    )
+    if destination:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("a", encoding="utf-8") as handle:
+            handle.write(summary)
+    sys.stdout.write(summary)
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    passthrough_cmd: list[str] | None = None
+    if "--aggregate-rss-cmd" in raw:
+        idx = raw.index("--aggregate-rss-cmd")
+        tail = raw[idx + 1 :]
+        if tail and tail[0] == "--":
+            tail = tail[1:]
+        passthrough_cmd = tail
+        raw = raw[: idx + 1]
+
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--timings-json", type=Path, help="timings JSON file")
     source.add_argument("--build-cmd", nargs="+", help="command that emits timings JSON on stdout")
+    source.add_argument(
+        "--monorepo-json",
+        type=Path,
+        help="summary JSON file written by scripts/bench_incremental_monorepo.py",
+    )
+    source.add_argument(
+        "--aggregate-rss-cmd",
+        action="store_true",
+        help="run the command following --aggregate-rss-cmd (or --) while enforcing aggregate RSS ceiling",
+    )
     parser.add_argument("--max-rss-mib", type=float, default=1024.0)
+    parser.add_argument("--poll-interval-s", type=float, default=0.2)
     parser.add_argument("--summary-out", type=Path, help="summary file, defaulting to GITHUB_STEP_SUMMARY")
     parser.add_argument("--allow-missing-timings", action="store_true",
                         help="succeed without a report when the requested source is unavailable")
-    return parser.parse_args(argv)
+    args = parser.parse_args(raw)
+    if args.aggregate_rss_cmd:
+        if not passthrough_cmd:
+            parser.error("--aggregate-rss-cmd requires a command to execute")
+        args.aggregate_rss_cmd = passthrough_cmd
+    else:
+        args.aggregate_rss_cmd = None
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
+        if args.monorepo_json:
+            if not args.monorepo_json.exists() and args.allow_missing_timings:
+                return 0
+            report = load_monorepo_report(args.monorepo_json)
+            rss, per_scenario = monorepo_peak_rss_mib(report)
+            summary = format_monorepo_summary(
+                report,
+                source=str(args.monorepo_json),
+                peak_rss_mib=rss,
+                per_scenario=per_scenario,
+                max_rss_mib=args.max_rss_mib,
+            )
+            _write_summary(summary, args.summary_out)
+            if rss > args.max_rss_mib:
+                print(
+                    f"Monorepo Peak RSS ratchet exceeded: {rss:.1f} MiB > {args.max_rss_mib:.1f} MiB",
+                    file=sys.stderr,
+                )
+                return 1
+            return 0
+
+        if args.aggregate_rss_cmd:
+            returncode, rss, elapsed = run_aggregate_rss_command(
+                args.aggregate_rss_cmd,
+                poll_interval_s=args.poll_interval_s,
+            )
+            summary = format_aggregate_summary(
+                source=" ".join(args.aggregate_rss_cmd),
+                peak_rss_mib=rss,
+                max_rss_mib=args.max_rss_mib,
+                elapsed_s=elapsed,
+            )
+            _write_summary(summary, args.summary_out)
+            if returncode != 0:
+                print(
+                    f"aggregate RSS command failed with exit code {returncode}",
+                    file=sys.stderr,
+                )
+                return returncode
+            if rss > args.max_rss_mib:
+                print(
+                    f"Aggregate Peak RSS ratchet exceeded: {rss:.1f} MiB > {args.max_rss_mib:.1f} MiB",
+                    file=sys.stderr,
+                )
+                return 1
+            return 0
+
         if args.timings_json:
             if not args.timings_json.exists() and args.allow_missing_timings:
                 return 0
@@ -120,13 +396,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report, elapsed = run_build(args.build_cmd)
             source = f"{args.build_cmd[0]} ({elapsed:.1f}s)"
         summary = format_summary(report, source=source)
-        destination = args.summary_out or (Path(os.environ["GITHUB_STEP_SUMMARY"])
-                                           if os.environ.get("GITHUB_STEP_SUMMARY") else None)
-        if destination:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with destination.open("a", encoding="utf-8") as handle:
-                handle.write(summary)
-        sys.stdout.write(summary)
+        _write_summary(summary, args.summary_out)
         rss = number(report, "peak_rss_mib")
         if rss > args.max_rss_mib:
             print(f"Peak RSS ratchet exceeded: {rss:.1f} MiB > {args.max_rss_mib:.1f} MiB", file=sys.stderr)

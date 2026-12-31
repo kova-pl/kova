@@ -85,6 +85,11 @@ def parse_args() -> argparse.Namespace:
         help="check cache reuse and bound the leaf edit and second worktree wall time in milliseconds",
     )
     parser.add_argument(
+        "--summary-json",
+        type=Path,
+        help="optional file path to write the benchmark summary JSON",
+    )
+    parser.add_argument(
         "--verify-cache",
         action="store_true",
         help=(
@@ -313,17 +318,30 @@ def run_build(
     environment["KEEL_CACHE_DIR"] = str(cache_dir)
     environment.pop("KEEL_GLOBAL_CACHE_DIR", None)
     environment.update(env_extra or {})
-    completed = subprocess.run(command, capture_output=True, text=True, env=environment)
-    wall_ms = (time.perf_counter() - started) * 1000.0
-    if completed.returncode != 0:
-        sys.stderr.write(completed.stdout)
-        sys.stderr.write(completed.stderr)
+    wait4_rss_mib: float | None = None
+    with tempfile.TemporaryFile(mode="w+b") as out_f, tempfile.TemporaryFile(mode="w+b") as err_f:
+        proc = subprocess.Popen(command, stdout=out_f, stderr=err_f, env=environment)
+        if hasattr(os, "wait4"):
+            _, wait_status, usage = os.wait4(proc.pid, 0)
+            returncode = os.waitstatus_to_exitcode(wait_status)
+            wait4_rss_mib = usage.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+        else:
+            returncode = proc.wait()
+        wall_ms = (time.perf_counter() - started) * 1000.0
+        out_f.seek(0)
+        err_f.seek(0)
+        stdout_text = out_f.read().decode("utf-8", errors="replace")
+        stderr_text = err_f.read().decode("utf-8", errors="replace")
+    if returncode != 0:
+        sys.stderr.write(stdout_text)
+        sys.stderr.write(stderr_text)
         raise SystemExit(
-            f"kova build failed with exit {completed.returncode} "
+            f"kova build failed with exit {returncode} "
             f"({' '.join(command)})"
         )
-    timings: dict[str, int] = {}
-    for line in reversed(completed.stdout.splitlines() + completed.stderr.splitlines()):
+    timings: dict[str, int | float] = {}
+    json_rss_mib: float | None = None
+    for line in reversed(stdout_text.splitlines() + stderr_text.splitlines()):
         line = line.strip()
         if not line.startswith("{"):
             continue
@@ -331,15 +349,21 @@ def run_build(
             candidate = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(candidate, dict) and "project_resolve_us" in candidate:
-            timings = {
-                phase: int(candidate[phase])
-                for phase in PHASES
-                if phase in candidate
-            }
-            break
+        if isinstance(candidate, dict):
+            if "peak_rss_mib" in candidate and isinstance(candidate["peak_rss_mib"], (int, float)):
+                json_rss_mib = float(candidate["peak_rss_mib"])
+            if "project_resolve_us" in candidate:
+                timings = {
+                    phase: int(candidate[phase])
+                    for phase in PHASES
+                    if phase in candidate
+                }
+                break
     if not timings:
         timings = {"total_us": int(wall_ms * 1000)}
+    rss_candidates = [v for v in (wait4_rss_mib, json_rss_mib) if v is not None]
+    if rss_candidates:
+        timings["peak_rss_mib"] = round(max(rss_candidates), 2)
     return wall_ms, timings
 
 
@@ -350,9 +374,14 @@ def median_build(
     if repeat == 1:
         return runs[0]
     walls = [wall for wall, _ in runs]
-    timings = {
-        phase: int(statistics.median([run[phase] for _, run in runs])) for phase in PHASES
+    timings: dict[str, int | float] = {
+        phase: int(statistics.median([run[phase] for _, run in runs]))
+        for phase in PHASES
+        if all(phase in run for _, run in runs)
     }
+    rss_vals = [float(run["peak_rss_mib"]) for _, run in runs if "peak_rss_mib" in run]
+    if rss_vals:
+        timings["peak_rss_mib"] = round(max(rss_vals), 2)
     return statistics.median(walls), timings
 
 
@@ -943,9 +972,32 @@ def main() -> int:
                 if worktree2_warm is None
                 else {"wall_ms": round(worktree2_warm[0], 3), **worktree2_warm[1]}
             ),
+            "peak_rss_mib": round(
+                max(
+                    (
+                        float(entry[1]["peak_rss_mib"])
+                        for entry in (
+                            cold,
+                            leaf_result,
+                            leaf_warm,
+                            root_result,
+                            root_warm,
+                            worktree2,
+                            worktree2_warm,
+                        )
+                        if entry is not None and "peak_rss_mib" in entry[1]
+                    ),
+                    default=0.0,
+                ),
+                2,
+            ),
             "cache_dir": str(cache),
         }
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        summary_text = json.dumps(summary, indent=2, sort_keys=True)
+        if args.summary_json is not None:
+            args.summary_json.parent.mkdir(parents=True, exist_ok=True)
+            args.summary_json.write_text(summary_text + "\n", encoding="utf-8")
+        print(summary_text)
 
         if args.max_wall_ms is not None:
             if "frontend_whole_hits" in leaf_result[1]:

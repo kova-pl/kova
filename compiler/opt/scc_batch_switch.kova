@@ -4,7 +4,9 @@
 
 package kova_stage1
 
+import std.collections.{Vec}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.owned.{OwnedDomainBytes, OwnedDomainVec}
 import stage1.storage.vec.{DomainVec}
 
 pub enum SccBatchError {
@@ -107,10 +109,9 @@ pub fn scc_dependency_batches(dependencies: DomainVec[DomainVec[i64]], roots: Do
 
 // ABI changes reach direct callers. Each selected function brings its whole
 // SCC into the batch. Callers of an unchanged ABI can keep their existing code.
-pub fn scc_recompile_closure(functions: DomainVec[SccFunction], calls: DomainVec[SccCall]) -> Result[DomainVec[i64], SccBatchError] {
+pub fn scc_recompile_closure(functions: DomainVec[SccFunction], calls: DomainVec[SccCall]) -> Result[OwnedDomainVec[i64], SccBatchError] {
     let count = functions.len()
-    let Some(selected) = DomainVec[bool].try_owned_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
-    defer selected.drop()
+    let Some(mut selected) = OwnedDomainVec[bool].try_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
     let mut i = 0
     while i < count { selected.push(false); i += 1 }
     for function in functions {
@@ -126,13 +127,13 @@ pub fn scc_recompile_closure(functions: DomainVec[SccFunction], calls: DomainVec
             selected.set(caller.component, true)
         }
     }
-    let Some(closure) = DomainVec[i64].try_owned_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
+    let Some(mut closure) = OwnedDomainVec[i64].try_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
     i = 0
     while i < count {
         if selected.index_get(functions.index_get(i).component) { closure.push(i) }
         i += 1
     }
-    return Ok(closure)
+    return Ok(move closure)
 }
 
 pub enum StateRootKind { I32, I64, RawHandle }
@@ -210,7 +211,17 @@ pub fn classify_state_root(old: StateRootLayout, next: StateRootLayout,
     return Ok(if same { StateRootTier.InPlace } else { StateRootTier.Projected })
 }
 
-fn state_root_read(bytes: DomainBytes, offset: i64, width: i64) -> u64 {
+fn state_root_field_owned(fields: OwnedDomainVec[StateRootField], id: u64) -> Option[StateRootField] {
+    let mut i: i64 = 0
+    while i < fields.len() {
+        let field = fields.index_get(i)
+        if field.id == id { return Some(field) }
+        i += 1
+    }
+    return None
+}
+
+fn state_root_read_owned(bytes: OwnedDomainBytes, offset: i64, width: i64) -> u64 {
     let mut word: u64 = 0
     let mut i = width
     while i > 0 {
@@ -221,7 +232,7 @@ fn state_root_read(bytes: DomainBytes, offset: i64, width: i64) -> u64 {
     return word
 }
 
-fn state_root_write(bytes: DomainBytes, offset: i64, width: i64, mut word: u64) {
+fn state_root_write_owned(mut bytes: OwnedDomainBytes, offset: i64, width: i64, mut word: u64) {
     let mut i = 0
     while i < width {
         bytes.set(offset + i, builtin.truncate[u8](word)) catch { assert_msg(false, "state root field out of bounds") }
@@ -230,20 +241,43 @@ fn state_root_write(bytes: DomainBytes, offset: i64, width: i64, mut word: u64) 
     }
 }
 
+fn classify_state_root_owned(old_id: u64, old_size: i64, old_fields: OwnedDomainVec[StateRootField],
+        next: StateRootLayout, pinned_c_abi_changed: bool) -> Result[StateRootTier, SccBatchError] {
+    if pinned_c_abi_changed { return Err(SccBatchError.PinnedCAbiBreak) }
+    if old_id != next.id || !state_root_layout_valid(next) {
+        return Err(SccBatchError.InvalidLayout)
+    }
+    let mut same = old_size == next.size && old_fields.len() == next.fields.len()
+    for field in next.fields {
+        if let Some(prior) = state_root_field_owned(old_fields, field.id) {
+            if prior.kind != field.kind && (prior.kind != StateRootKind.I32 || field.kind != StateRootKind.I64) {
+                return Err(SccBatchError.IncompatibleFieldType)
+            }
+            if prior.kind != field.kind || prior.offset != field.offset { same = false }
+        } else {
+            if field.kind == StateRootKind.RawHandle || field.default_value.is_none() {
+                return Err(SccBatchError.NonDefaultResourceField)
+            }
+            same = false
+        }
+    }
+    return Ok(if same { StateRootTier.InPlace } else { StateRootTier.Projected })
+}
+
 // StateRoot uses little-endian scalar fields. Padding in a projected root is
 // zero. A retained raw handle is an opaque word whose ownership is external.
-fn project_state_root(old: StateRootLayout, next: StateRootLayout, bytes: DomainBytes,
-        tier: StateRootTier) -> Result[DomainBytes, SccBatchError] {
+fn project_state_root_owned(old_fields: OwnedDomainVec[StateRootField], next: StateRootLayout,
+        bytes: OwnedDomainBytes, tier: StateRootTier) -> Result[OwnedDomainBytes, SccBatchError] {
     if tier == StateRootTier.InPlace {
         let copy = bytes.slice_owned(0, bytes.len()) catch { return Err(SccBatchError.OutOfMemory) }
-        return Ok(copy)
+        return Ok(move copy)
     }
-    let mut output = DomainBytes.try_with_capacity(next.size) catch { return Err(SccBatchError.OutOfMemory) }
+    let mut output = OwnedDomainBytes.owned_with_capacity(next.size) catch { return Err(SccBatchError.OutOfMemory) }
     output.set_len(next.size)
     for field in next.fields {
         let mut value: u64 = 0
-        if let Some(prior) = state_root_field(old.fields, field.id) {
-            value = state_root_read(bytes, prior.offset, state_root_width(prior.kind))
+        if let Some(prior) = state_root_field_owned(old_fields, field.id) {
+            value = state_root_read_owned(bytes, prior.offset, state_root_width(prior.kind))
             if prior.kind == StateRootKind.I32 && field.kind == StateRootKind.I64 {
                 let signed = builtin.bitcast[i32](builtin.truncate[u32](value))
                 value = builtin.bitcast[u64](builtin.to[i64](signed))
@@ -251,9 +285,9 @@ fn project_state_root(old: StateRootLayout, next: StateRootLayout, bytes: Domain
         } else if let Some(default_value) = field.default_value {
             value = builtin.bitcast[u64](default_value)
         }
-        state_root_write(output, field.offset, state_root_width(field.kind), value)
+        state_root_write_owned(output, field.offset, state_root_width(field.kind), value)
     }
-    return Ok(output)
+    return Ok(move output)
 }
 
 const BATCH_SLOT_COUNT: i64 = 16
@@ -279,23 +313,15 @@ pub struct SccBatch {
     pub pinned_c_abi_changed: bool,
 }
 
+@unique
 struct SccSnapshot {
     epoch: u64,
     pins: u64,
-    slots: DomainVec[SccSlotBinding],
-    layout: StateRootLayout,
-    state: DomainBytes,
-}
-
-impl SccSnapshot {
-    fn destroy(self) {
-        let slots = self.slots
-        let fields = self.layout.fields
-        let state = self.state
-        slots.drop()
-        fields.drop()
-        state.drop()
-    }
+    slots: OwnedDomainVec[SccSlotBinding],
+    layout_id: u64,
+    layout_size: i64,
+    fields: OwnedDomainVec[StateRootField],
+    state: OwnedDomainBytes,
 }
 
 fn scc_slot_mask(updates: DomainVec[SccSlotUpdate]) -> Result[u64, SccBatchError] {
@@ -312,34 +338,29 @@ fn scc_slot_mask(updates: DomainVec[SccSlotUpdate]) -> Result[u64, SccBatchError
     return Ok(mask)
 }
 
-fn scc_bind(slots: DomainVec[SccSlotBinding], updates: DomainVec[SccSlotUpdate], slab_id: u64) {
+fn scc_bind_owned(mut slots: OwnedDomainVec[SccSlotBinding], updates: DomainVec[SccSlotUpdate], slab_id: u64) {
     for update in updates {
         slots.set(update.slot, SccSlotBinding { slab_id: slab_id, entry: update.entry })
     }
 }
 
+@unique
 pub struct SccBatchSwitch {
-    snapshots: DomainVec[SccSnapshot],
+    snapshots: Vec[SccSnapshot],
 }
 
 impl SccBatchSwitch {
     pub fn create(layout: StateRootLayout, state: DomainBytes, boot: DomainVec[SccSlotUpdate]) -> Result[SccBatchSwitch, SccBatchError] {
         if !state_root_layout_valid(layout) || state.len() != layout.size { return Err(SccBatchError.InvalidLayout) }
         let _ = scc_slot_mask(boot)?
-        let state_copy = state.slice_owned(0, state.len()) catch { return Err(SccBatchError.OutOfMemory) }
-        let Some(fields) = layout.fields.try_clone_owned() else {
-            state_copy.drop()
+        let state_copy = OwnedDomainBytes.try_from_domain(state) catch { return Err(SccBatchError.OutOfMemory) }
+        let Some(fields) = OwnedDomainVec[StateRootField].try_clone_from(layout.fields) else {
             return Err(SccBatchError.OutOfMemory)
         }
-        let Some(slots) = DomainVec[SccSlotBinding].try_owned_with_capacity(BATCH_SLOT_COUNT) else {
-            fields.drop()
-            state_copy.drop()
+        let Some(mut slots) = OwnedDomainVec[SccSlotBinding].try_with_capacity(BATCH_SLOT_COUNT) else {
             return Err(SccBatchError.OutOfMemory)
         }
-        let Some(snapshots) = DomainVec[SccSnapshot].try_owned_with_capacity(BATCH_EPOCH_COUNT) else {
-            slots.drop()
-            fields.drop()
-            state_copy.drop()
+        let mut snapshots = Vec[SccSnapshot].try_with_capacity(BATCH_EPOCH_COUNT) catch {
             return Err(SccBatchError.OutOfMemory)
         }
         let mut i = 0
@@ -347,126 +368,148 @@ impl SccBatchSwitch {
             slots.push(SccSlotBinding { slab_id: 0, entry: 0 })
             i += 1
         }
-        scc_bind(slots, boot, 0)
-        snapshots.push(SccSnapshot {
-            epoch: 0, pins: 0, slots: slots, layout: StateRootLayout { id: layout.id, size: layout.size, fields: fields },
-            state: state_copy,
+        scc_bind_owned(slots, boot, 0)
+        snapshots.push(move SccSnapshot {
+            epoch: 0, pins: 0, slots: move slots,
+            layout_id: layout.id, layout_size: layout.size, fields: move fields,
+            state: move state_copy,
         })
-        return Ok(SccBatchSwitch { snapshots: snapshots })
+        return Ok(SccBatchSwitch { snapshots: move snapshots })
     }
 
-    pub fn destroy(self) {
-        for snapshot in self.snapshots { snapshot.destroy() }
-        self.snapshots.drop()
+    pub fn destroy(mut self) {
+        self.snapshots.clear()
     }
 
-    fn active(self) -> SccSnapshot {
-        return self.snapshots.index_get(self.snapshots.len() - 1)
+    pub fn active_epoch(self) -> u64 {
+        let s = self.snapshots.as_slice()
+        return s[s.len() - 1].epoch
     }
 
-    pub fn active_epoch(self) -> u64 { return self.active().epoch }
     pub fn live_epochs(self) -> i64 { return self.snapshots.len() }
 
     fn epoch_index(self, epoch: u64) -> i64 {
+        let s = self.snapshots.as_slice()
         let mut i = 0
-        while i < self.snapshots.len() {
-            if self.snapshots.index_get(i).epoch == epoch { return i }
+        while i < s.len() {
+            if s[i].epoch == epoch { return i }
             i += 1
         }
         return -1
     }
 
-    pub fn acquire(self) -> Option[u64] {
-        let mut snapshot = self.active()
-        if snapshot.pins == 0xffffffffffffffff { return None }
-        snapshot.pins += 1
-        self.snapshots.set(self.snapshots.len() - 1, snapshot)
-        return Some(snapshot.epoch)
+    pub fn acquire(mut self) -> Option[u64] {
+        let last = self.snapshots.len() - 1
+        let mut s = self.snapshots.as_mut_slice()
+        if s[last].pins == 0xffffffffffffffff { return None }
+        s[last].pins += 1
+        return Some(s[last].epoch)
     }
 
-    pub fn release(self, epoch: u64) -> bool {
+    pub fn release(mut self, epoch: u64) -> bool {
         let index = self.epoch_index(epoch)
-        let Some(mut snapshot) = self.snapshots.get(index) else { return false }
-        if snapshot.pins == 0 { return false }
-        snapshot.pins -= 1
-        if snapshot.pins == 0 && index != self.snapshots.len() - 1 {
+        if index < 0 { return false }
+        let last = self.snapshots.len() - 1
+        let mut should_remove = false
+        {
+            let mut s = self.snapshots.as_mut_slice()
+            if s[index].pins == 0 { return false }
+            s[index].pins -= 1
+            if s[index].pins == 0 && index != last {
+                should_remove = true
+            }
+        }
+        if should_remove {
             let _ = self.snapshots.remove(index)
-            snapshot.destroy()
-        } else {
-            self.snapshots.set(index, snapshot)
         }
         return true
     }
 
     pub fn binding(self, epoch: u64, slot: i64) -> Option[SccSlotBinding] {
-        let Some(snapshot) = self.snapshots.get(self.epoch_index(epoch)) else { return None }
-        let Some(bind) = snapshot.slots.get(slot) else { return None }
-        if snapshot.pins == 0 || bind.entry == 0 { return None }
+        let index = self.epoch_index(epoch)
+        if index < 0 { return None }
+        let s = self.snapshots.as_slice()
+        let Some(bind) = s[index].slots.get(slot) else { return None }
+        if s[index].pins == 0 || bind.entry == 0 { return None }
         return Some(bind)
     }
 
     pub fn state_word(self, epoch: u64, id: u64) -> Option[u64] {
-        let Some(snapshot) = self.snapshots.get(self.epoch_index(epoch)) else { return None }
-        if snapshot.pins == 0 { return None }
-        let Some(field) = state_root_field(snapshot.layout.fields, id) else { return None }
-        return Some(state_root_read(snapshot.state, field.offset, state_root_width(field.kind)))
+        let index = self.epoch_index(epoch)
+        if index < 0 { return None }
+        let s = self.snapshots.as_slice()
+        if s[index].pins == 0 { return None }
+        let Some(field) = state_root_field_owned(s[index].fields, id) else { return None }
+        return Some(state_root_read_owned(s[index].state, field.offset, state_root_width(field.kind)))
     }
 
     // Writes remain in the caller's pinned StateRoot. Publication projects the
     // active contents at that point in the owner's serialized request stream.
-    pub fn set_state_word(self, epoch: u64, id: u64, value: u64) -> bool {
-        let Some(snapshot) = self.snapshots.get(self.epoch_index(epoch)) else { return false }
-        if snapshot.pins == 0 { return false }
-        let Some(field) = state_root_field(snapshot.layout.fields, id) else { return false }
+    pub fn set_state_word(mut self, epoch: u64, id: u64, value: u64) -> bool {
+        let index = self.epoch_index(epoch)
+        if index < 0 { return false }
+        let mut s = self.snapshots.as_mut_slice()
+        if s[index].pins == 0 { return false }
+        let Some(field) = state_root_field_owned(s[index].fields, id) else { return false }
         if field.kind == StateRootKind.I32 && value > 0xffffffff { return false }
-        state_root_write(snapshot.state, field.offset, state_root_width(field.kind), value)
+        state_root_write_owned(s[index].state, field.offset, state_root_width(field.kind), value)
         return true
     }
 
     pub fn slab_live(self, slab_id: u64) -> bool {
         if slab_id == 0 { return false }
-        for snapshot in self.snapshots {
-            for bind in snapshot.slots {
-                if bind.slab_id == slab_id { return true }
+        let s = self.snapshots.as_slice()
+        let mut i: i64 = 0
+        while i < s.len() {
+            let mut j: i64 = 0
+            while j < s[i].slots.len() {
+                if s[i].slots.index_get(j).slab_id == slab_id { return true }
+                j += 1
             }
+            i += 1
         }
         return false
     }
 
-    pub fn publish(self, batch: SccBatch) -> Result[u64, SccBatchError] {
-        let current = self.active()
-        if batch.base_epoch != current.epoch { return Err(SccBatchError.StaleEpoch) }
-        if current.epoch == 0xffffffffffffffff || (current.pins != 0 && self.snapshots.len() == BATCH_EPOCH_COUNT) {
+    pub fn publish(mut self, batch: SccBatch) -> Result[u64, SccBatchError] {
+        let last = self.snapshots.len() - 1
+        let cur_epoch = self.snapshots.as_slice()[last].epoch
+        let cur_pins = self.snapshots.as_slice()[last].pins
+        if batch.base_epoch != cur_epoch { return Err(SccBatchError.StaleEpoch) }
+        if cur_epoch == 0xffffffffffffffff || (cur_pins != 0 && self.snapshots.len() == BATCH_EPOCH_COUNT) {
             return Err(SccBatchError.EpochLimit)
         }
         let mask = scc_slot_mask(batch.updates)?
         if mask != batch.required_slots || (mask == 0) != (batch.slab_id == 0) || self.slab_live(batch.slab_id) {
             return Err(SccBatchError.InvalidSlots)
         }
-        let tier = classify_state_root(current.layout, batch.layout, batch.pinned_c_abi_changed)?
-        let state = project_state_root(current.layout, batch.layout, current.state, tier)?
-        let Some(fields) = batch.layout.fields.try_clone_owned() else {
-            state.drop()
+        let tier = {
+            let s = self.snapshots.as_slice()
+            classify_state_root_owned(s[last].layout_id, s[last].layout_size, s[last].fields, batch.layout, batch.pinned_c_abi_changed)?
+        }
+        let state = {
+            let s = self.snapshots.as_slice()
+            project_state_root_owned(s[last].fields, batch.layout, s[last].state, tier)?
+        }
+        let Some(fields) = OwnedDomainVec[StateRootField].try_clone_from(batch.layout.fields) else {
             return Err(SccBatchError.OutOfMemory)
         }
-        let Some(slots) = current.slots.try_clone_owned() else {
-            fields.drop()
-            state.drop()
+        let Some(mut slots) = self.snapshots.as_slice()[last].slots.try_clone() else {
             return Err(SccBatchError.OutOfMemory)
         }
-        scc_bind(slots, batch.updates, batch.slab_id)
-        let epoch = current.epoch + 1
+        scc_bind_owned(slots, batch.updates, batch.slab_id)
+        let epoch = cur_epoch + 1
         let next = SccSnapshot {
-            epoch: epoch, pins: 0, slots: slots, state: state,
-            layout: StateRootLayout { id: batch.layout.id, size: batch.layout.size, fields: fields },
+            epoch: epoch, pins: 0, slots: move slots,
+            layout_id: batch.layout.id, layout_size: batch.layout.size, fields: move fields,
+            state: move state,
         }
         // Readers of a pinned epoch keep its entire slot table and StateRoot.
         // Carrying a slot forward also carries the owning slab forward.
-        if current.pins == 0 {
-            self.snapshots.set(self.snapshots.len() - 1, next)
-            current.destroy()
+        if cur_pins == 0 {
+            let _ = self.snapshots.replace(last, move next)
         } else {
-            self.snapshots.push(next)
+            self.snapshots.push(move next)
         }
         return Ok(epoch)
     }
