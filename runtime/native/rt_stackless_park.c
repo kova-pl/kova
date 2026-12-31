@@ -279,7 +279,18 @@ static void sl_io_retire(sl_io_binding_t** binding) {
         kova_sl_ctx_park_unlink(b->local.ctx);
     } else {
         void* task = (void*)atomic_load_explicit(&b->result.task, memory_order_acquire);
-        if (b->result.sample) kova_sl_sample_end(task, phase == KOVA_IO_RESULT_PUBLISHED);
+        kova_latency_sample_t* sample = (void*)b->result.sample;
+        if (sample && phase == KOVA_IO_RESULT_PUBLISHED) {
+            int32_t status = b->result.status;
+            if (status == KEEL_IO_CANCELED) sample->source = KOVA_COMPLETION_CANCEL;
+            else if (status == KEEL_IO_CLOSED) sample->source = KOVA_COMPLETION_CLOSED;
+            else if (status == KEEL_IO_WOULD_BLOCK) sample->source = KOVA_COMPLETION_DEADLINE;
+            /* A withdrawn timer has no successful deadline-to-return pair. */
+            if (b->result.source == KOVA_COMPLETION_TIMER && status != KEEL_IO_OK)
+                atomic_fetch_and_explicit(&sample->valid_mask, (uint8_t)~(1u << KOVA_T0_ARRIVAL),
+                                          memory_order_relaxed);
+        }
+        if (sample) kova_sl_sample_end(task, phase == KOVA_IO_RESULT_PUBLISHED);
         kova_sl_registration(task, false);
         kova_sl_delivery_release(task, b->result.wait_generation);
     }
@@ -580,6 +591,9 @@ static int32_t sl_reactor_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx
     return KEEL_POLL_READY;
 }
 
+extern keel_io_err_t kova_reactor_sleep_timed(keel_reactor_t*, uint64_t, keel_cancel_state_t*,
+    keel_io_waker_cb_t, void*, keel_reactor_timer_t**, uint64_t*);
+
 keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* reactor, uint64_t ns,
                                                   void* cancel, int32_t* out) {
     if (!reactor) reactor = sl_default_reactor();
@@ -596,10 +610,11 @@ keel_coro_frame_hdr_t* keel_sl_reactor_sleep_init(keel_task_ctx_t* ctx, void* re
     f->out = out;
     keel_reactor_timer_t* timer = NULL;
     f->binding = sl_io_begin(ctx, KOVA_COMPLETION_TIMER, f->shielded);
-    if (f->binding && f->binding->result.sample)
-        kova_latency_stamp((void*)f->binding->result.sample, KOVA_T0_ARRIVAL, keel_monotonic_now_ns() + ns);
-    keel_io_err_t st = !f->binding ? KEEL_IO_OTHER : keel_reactor_sleep_async((keel_reactor_t*)reactor, ns, (keel_cancel_state_t*)cancel,
-                                                reactor_io_notify_cb, f->binding, &timer);
+    uint64_t raw = 0;
+    keel_io_err_t st = !f->binding ? KEEL_IO_OTHER :
+        kova_reactor_sleep_timed(reactor, ns, cancel, reactor_io_notify_cb, f->binding, &timer, &raw);
+    if (timer && f->binding->result.sample)
+        kova_latency_stamp((void*)f->binding->result.sample, KOVA_T0_ARRIVAL, raw);
     if (!timer) {
         sl_io_retire(&f->binding);
         keel_task_frame_free(ctx, f, sizeof(*f), flags);

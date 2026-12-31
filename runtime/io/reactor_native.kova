@@ -558,23 +558,33 @@ pub fn reactor_sleep_async(reactor: usize, ns: u64, cancel: usize, cb: usize,
                            ctx: usize, out: usize) -> i32 {
     if out == 0 { return IO_OTHER }
     unsafe { put[usize](out, 0) }
-    return arm_sleep(reactor, ns, cancel, cb, ctx, 0, out)
+    return arm_sleep(reactor, ns, cancel, cb, ctx, 0, out, 0)
+}
+
+// The stackless owner reads the selected raw deadline after arm returns.
+// Keep it independent of driver callback timing and timer handle lifetime.
+@export("kova_reactor_sleep_timed")
+pub fn sleep_timed(reactor: usize, ns: u64, cancel: usize, cb: usize,
+                   ctx: usize, out: usize, raw: usize) -> i32 {
+    put[usize](out, 0)
+    return arm_sleep(reactor, ns, cancel, cb, ctx, 0, out, raw)
 }
 
 @export("kova_reactor_sleep_completion")
 pub fn sleep_completion(reactor: usize, ns: u64, cancel: usize, c: usize, out: usize) -> i32 {
     if out == 0 { return IO_OTHER }
     put[usize](out, 0)
-    return arm_sleep(reactor, ns, cancel, 0, 0, c, out)
+    return arm_sleep(reactor, ns, cancel, 0, 0, c, out, 0)
 }
 
-fn arm_sleep(reactor: usize, ns: u64, cancel: usize, cb: usize, ctx: usize, c: usize, out: usize) -> i32 {
+fn arm_sleep(reactor: usize, ns: u64, cancel: usize, cb: usize, ctx: usize, c: usize, out: usize, raw: usize) -> i32 {
     if !accessible(reactor) || (cb == 0 && c == 0) { return IO_OTHER }
     let deadline = relative_deadline(ns)
     unsafe {
         let cancel_deadline = kova_pal_cancel_deadline(cancel)
         let earlier = cancel_deadline > 0 && (cancel_deadline as u64) < deadline
         let until = if earlier { cancel_deadline as u64 } else { deadline }
+        if raw != 0 { put[u64](raw, until) }
         let shard = shard_for_timer(reactor)
         let gate = (*shard).gate
         keel_os_mutex_lock(gate)

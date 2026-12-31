@@ -71,6 +71,33 @@ static uint64_t count(unsigned source, unsigned metric) {
     return n;
 }
 
+typedef struct {
+    keel_coro_frame_hdr_t frame;
+    keel_cancel_state_t cancel;
+    int32_t result;
+} sleep_probe_t;
+
+static int32_t sleep_poll(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
+    sleep_probe_t* p = (void*)frame;
+    if (!frame->state++) {
+        keel_cancel_init(&p->cancel, NULL, keel_monotonic_now_ns()+50000000);
+        assert(keel_sl_reactor_sleep_init(ctx, NULL, 60000000000ULL, &p->cancel, &p->result));
+        return KEEL_POLL_TAILCALL;
+    }
+    if (frame->state == 2) {
+        assert(p->result == KEEL_IO_WOULD_BLOCK);
+        assert(keel_sl_reactor_sleep_init(ctx, NULL, 2000000, NULL, &p->result));
+        return KEEL_POLL_TAILCALL;
+    }
+    assert(p->result == KEEL_IO_OK);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sleep_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    keel_coro_frame_link(ctx, arg, sleep_poll, NULL, "rt053.deadline", sizeof(sleep_probe_t), 0);
+    return arg;
+}
+
 static kova_tw_entry_t blockers[KOVA_PRECISE_DEFAULT_CAPACITY];
 
 static int32_t fallback_poll(keel_coro_frame_hdr_t* frame, keel_task_ctx_t* ctx) {
@@ -113,6 +140,16 @@ static void wheel_fallback(void) {
     /* Atomic sleeps have no separate settlement or result. */
     for (unsigned m = KOVA_LAT_QUEUE; m < KOVA_LAT_METRICS; ++m)
         assert(count(KOVA_COMPLETION_TIMER, m) == 1);
+    stats = (kova_latency_snapshot_t){0};
+    sleep_probe_t probe = {0};
+    assert(!keel_sl_sched_spawn_frame(sl, sleep_init, &probe, NULL));
+    assert(keel_sl_sched_wait_idle(sl, keel_monotonic_now_ns()+5000000000ULL));
+    assert(kova_latency_snapshot(diag, &stats, true));
+    assert(stats.samples == 2 && !stats.dropped && !stats.clock_errors);
+    assert(count(KOVA_COMPLETION_DEADLINE, KOVA_LAT_INTERNAL) == 1);
+    assert(!count(KOVA_COMPLETION_DEADLINE, KOVA_LAT_END_TO_END));
+    assert(count(KOVA_COMPLETION_TIMER, KOVA_LAT_END_TO_END) == 1);
+    assert(count(KOVA_COMPLETION_TIMER, KOVA_LAT_DETECTION) == 1);
     keel_sl_sched_destroy(sl);
     keel_ws_sched_destroy(pool);
 }
