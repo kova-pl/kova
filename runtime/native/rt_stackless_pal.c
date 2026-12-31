@@ -1836,12 +1836,7 @@ static void sync_wait_retain(keel_wake_target_t* target) {
 }
 
 static void sync_wait_release(keel_wake_target_t* target) {
-    keel_sl_sync_wait_t* sw = (keel_sl_sync_wait_t*)(void*)target;
-    if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
-        keel_os_cond_destroy(&sw->cond);
-        keel_os_mutex_destroy(&sw->gate);
-        free(sw);
-    }
+    keel_sl_sync_wait_release((keel_sl_sync_wait_t*)(void*)target);
 }
 
 static void sync_wait_wake(keel_wake_target_t* target) {

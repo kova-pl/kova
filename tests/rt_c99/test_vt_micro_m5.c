@@ -1070,9 +1070,11 @@ static void test_p1_6_sl_offload_post_completion_cancel(void) {
         keel_wait_spin_yield();
     }
     atomic_store_explicit(&g_p1_6_allow_return, true, memory_order_release);
-    /* Give worker time to transition DONE && IO_OK (and poll wait_phase via small sleep). */
-    uint64_t pause_until = keel_monotonic_now_ns() + 15000000ULL;
-    while (keel_monotonic_now_ns() < pause_until) keel_wait_spin_yield();
+    /* R2 P1 #4: Wait deterministically until worker publishes DONE && READY. */
+    while (atomic_load_explicit(&ctx.wait_phase, memory_order_acquire) != KEEL_SL_WAIT_READY) {
+        CHECK(keel_monotonic_now_ns() < deadline);
+        keel_wait_spin_yield();
+    }
 
     atomic_store_explicit(&ctx.canceled, 1u, memory_order_release);
     keel_sl_block_on_frame(&ctx, frame);
@@ -1116,6 +1118,119 @@ static void test_p1_7_timer_uint64_max_boundary(void) {
     printf("  [OK] p1_7_timer_uint64_max_boundary\n");
 }
 
+static int64_t r2_fast_77(void* arg) {
+    (void)arg;
+    return 77;
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int done;
+    int64_t sum;
+    int iters;
+} r2_nested_offload_frame_t;
+
+static int32_t r2_nested_offload_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    r2_nested_offload_frame_t* f = (r2_nested_offload_frame_t*)h;
+    void* pool = kova_offload_default_pool();
+    CHECK(pool != NULL);
+    for (int i = 0; i < f->iters; ++i) {
+        int64_t res = 0;
+        int32_t st = -1;
+        keel_coro_frame_hdr_t* inner = keel_sl_offload_run_init(
+            ctx, pool, r2_fast_77, NULL, NULL, &res, &st);
+        CHECK(inner != NULL);
+        /* Nested block_on installs & drops inner sync_wait on the SAME ctx while
+         * the offload worker completes and notifies via keel_sl_sync_wait_acquire. */
+        keel_sl_block_on_frame(ctx, inner);
+        CHECK(st == (int32_t)KEEL_IO_OK);
+        CHECK(res == 77);
+        f->sum += res;
+    }
+    f->done = 1;
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t r2_nested_noop_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h;
+    (void)ctx;
+    return KEEL_POLL_READY;
+}
+
+static void test_r2_p0_2_nested_block_on_offload_lifetime(void) {
+    keel_task_ctx_t ctx;
+    keel_task_ctx_init(&ctx, 4096);
+    r2_nested_offload_frame_t root = {0};
+    root.hdr.resume_fn = r2_nested_offload_resume;
+    root.hdr.destroy_fn = r2_nested_noop_destroy;
+    root.iters = 64;
+    keel_sl_block_on_frame(&ctx, &root.hdr);
+    CHECK(root.done == 1);
+    CHECK(root.sum == 64LL * 77LL);
+    keel_task_ctx_destroy(&ctx);
+    printf("  [OK] r2_p0_2_nested_block_on_offload_lifetime (iters=64)\n");
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    keel_mutex_t* mtx;
+    keel_rwlock_t* rw;
+    bool mtx_ok;
+    bool rw_ok;
+} r2_nested_lock_frame_t;
+
+static int32_t r2_nested_lock_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    r2_nested_lock_frame_t* f = (r2_nested_lock_frame_t*)h;
+    /* Outer block_on has ALREADY installed ctx->sync_wait! Initialize contended
+     * lock frames on the SAME ctx and drive each via a nested block_on_frame. */
+    unlock_later_arg_t ua = {.lock = f->mtx, .is_rw = false, .held = false};
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, unlock_later_thread, &ua) == 0);
+    while (!atomic_load_explicit(&ua.held, memory_order_acquire)) keel_wait_spin_yield();
+    keel_coro_frame_hdr_t* child = keel_sl_mutex_lock_init(ctx, f->mtx, &f->mtx_ok);
+    CHECK(child != NULL);
+    keel_sl_block_on_frame(ctx, child);
+    pthread_join(th, NULL);
+    CHECK(f->mtx_ok);
+    CHECK(atomic_load_explicit(&f->mtx->locked, memory_order_acquire) == 0);
+
+    unlock_later_arg_t rwa = {.lock = f->rw, .is_rw = true, .held = false};
+    CHECK(pthread_create(&th, NULL, unlock_later_thread, &rwa) == 0);
+    while (!atomic_load_explicit(&rwa.held, memory_order_acquire)) keel_wait_spin_yield();
+    child = keel_sl_rwlock_write_lock_init(ctx, f->rw, &f->rw_ok);
+    CHECK(child != NULL);
+    keel_sl_block_on_frame(ctx, child);
+    pthread_join(th, NULL);
+    CHECK(f->rw_ok);
+    CHECK(atomic_load_explicit(&f->rw->state, memory_order_acquire) == 0);
+
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static void test_r2_p0_3_nested_block_on_contended_lock(void) {
+    keel_mutex_t mtx;
+    keel_mutex_init(&mtx);
+    keel_rwlock_t rw;
+    keel_rwlock_init(&rw);
+    keel_task_ctx_t ctx;
+    keel_task_ctx_init(&ctx, 4096);
+    r2_nested_lock_frame_t root = {0};
+    root.hdr.resume_fn = r2_nested_lock_resume;
+    root.hdr.destroy_fn = r2_nested_noop_destroy;
+    root.mtx = &mtx;
+    root.rw = &rw;
+    keel_sl_block_on_frame(&ctx, &root.hdr);
+    CHECK(root.mtx_ok && root.rw_ok);
+    keel_task_ctx_destroy(&ctx);
+    printf("  [OK] r2_p0_3_nested_block_on_contended_lock\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -1133,6 +1248,8 @@ int main(void) {
     test_p1_5_reader_cohort_over_32();
     test_p1_6_sl_offload_post_completion_cancel();
     test_p1_7_timer_uint64_max_boundary();
+    test_r2_p0_2_nested_block_on_offload_lifetime();
+    test_r2_p0_3_nested_block_on_contended_lock();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }

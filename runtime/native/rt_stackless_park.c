@@ -189,7 +189,7 @@ static void sl_park_notify_gen(keel_task_ctx_t* ctx, int64_t status, int64_t res
         return;
     }
     if (!keel_sl_wait_try_publish(ctx, status, result)) return;
-    keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+    keel_sl_sync_wait_t* sw = keel_sl_sync_wait_acquire(ctx);
     if (sw) {
         keel_os_mutex_lock(&sw->gate);
         sw->notified = true;
@@ -198,6 +198,7 @@ static void sl_park_notify_gen(keel_task_ctx_t* ctx, int64_t status, int64_t res
         if (sw->carrier.target) keel_waker_wake(sw->carrier);
         else keel_os_cond_signal(&sw->cond);
         keel_os_mutex_unlock(&sw->gate);
+        keel_sl_sync_wait_release(sw);
     }
 }
 
@@ -1480,6 +1481,35 @@ int32_t kova_slock_acquire_sync(void* lock, int32_t kind) {
     }
     keel_wait_outcome_t outcome = keel_wait_op_park_resource(&op, 0, true, 3, lock);
     uint8_t wst = atomic_load_explicit(&w.state, memory_order_acquire);
+    if (wst == KOVA_WAITER_WAITING && outcome == KEEL_WAIT_OK) {
+        /* R2 P0 #1: slock_claim_waiter_locked() settles op while holding shard->gate
+         * before writing the terminal state as its final touch to w. Re-read under
+         * shard->gate so a successful handoff is never mistaken for cancellation. */
+        slock_shard_t* shard = slock_shard_for(lock);
+        slock_wake_batch_t wakes;
+        slock_wake_batch_init(&wakes);
+        bool more = false;
+        keel_lightlock_lock(&shard->gate);
+        wst = atomic_load_explicit(&w.state, memory_order_acquire);
+        if (wst == KOVA_WAITER_WAITING) {
+            atomic_store_explicit(&w.state, KOVA_WAITER_CANCELED, memory_order_release);
+            slock_unlink_locked(shard, &w);
+            if (atomic_load_explicit(slock_state_ptr(lock), memory_order_acquire) == 0) {
+                more = slock_grant_batch_locked(shard, lock, kind, false, &wakes);
+            }
+            keel_lightlock_unlock(&shard->gate);
+            slock_wake_batch_flush(&wakes);
+            while (more) {
+                keel_lightlock_lock(&shard->gate);
+                more = slock_grant_batch_locked(shard, lock, kind, false, &wakes);
+                keel_lightlock_unlock(&shard->gate);
+                slock_wake_batch_flush(&wakes);
+            }
+            keel_wait_op_destroy(&op);
+            return 0;
+        }
+        keel_lightlock_unlock(&shard->gate);
+    }
     int32_t res = -1;
     if (wst == KOVA_WAITER_WAITING) {
         int32_t cr = slock_cancel_waiter(lock, &w);
@@ -1646,8 +1676,10 @@ static keel_coro_frame_hdr_t* sl_shared_lock_init_impl(keel_task_ctx_t* ctx, voi
     f->lock = lock;
     f->bool_out = out;
     f->kind = kind;
-    if (!ctx->sched_task_view && !atomic_load_explicit(&ctx->sync_wait, memory_order_acquire)) {
-        /* P1 #4: Defer registration until first resume inside block_on_frame. */
+    if (!ctx->sched_task_view) {
+        /* P1 #4 / R2 P0 #3: Defer registration for ALL non-scheduled contexts so
+         * standalone and nested block_on_frame drivers always enroll with their
+         * own live sync_wait waker on first resume rather than an outer driver's. */
         f->deferred_enroll = true;
         f->armed = false;
         keel_coro_frame_link(ctx, &f->hdr, sl_lock_wait_resume, sl_lock_wait_destroy,
@@ -2708,13 +2740,14 @@ static void sl_scope_child_cancel_cb(void* arg) {
         kova_sl_wait_wake(ctx->sched_task_view, SL_CANCEL_WAKE_STATUS);
         return;
     }
-    keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+    keel_sl_sync_wait_t* sw = keel_sl_sync_wait_acquire(ctx);
     if (sw) {
         keel_os_mutex_lock(&sw->gate);
         sw->notified = true;
         if (sw->carrier.target) keel_waker_wake(sw->carrier);
         else keel_os_cond_signal(&sw->cond);
         keel_os_mutex_unlock(&sw->gate);
+        keel_sl_sync_wait_release(sw);
     }
 }
 

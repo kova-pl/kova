@@ -441,6 +441,9 @@ _Static_assert(offsetof(keel_sl_reactor_node_layout_t, next) == 16, "ReactorNode
 #endif
 
 keel_scope_stacks_t* keel_task_ctx_scopes(keel_task_ctx_t* ctx);
+keel_sl_sync_wait_t* keel_sl_sync_wait_acquire(keel_task_ctx_t* ctx);
+void keel_sl_sync_wait_release(keel_sl_sync_wait_t* sw);
+void keel_sl_sync_wait_set(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw);
 keel_carrier_waker_t kova_sl_ctx_waker(keel_task_ctx_t* ctx);
 void kova_sl_ctx_wait_reset(keel_task_ctx_t* ctx);
 void kova_sl_ctx_park_link(keel_task_ctx_t* ctx);

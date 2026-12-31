@@ -5,6 +5,7 @@
 #include "kova/runtime/rt_internal.h"
 #include "kova/runtime/rt_keel_abi.h"
 #include "kova/runtime/rt_perf_counters.h"
+#include "rt_lightlock.h"
 #include "rt_stackless_internal.h"
 
 #include <stdlib.h>
@@ -231,13 +232,45 @@ static keel_sl_sync_wait_t* sync_wait_create(void) {
     return sw;
 }
 
-static void sync_wait_drop(keel_sl_sync_wait_t* sw) {
+#define KEEL_SL_SYNC_WAIT_SHARDS 64u
+static keel_lightlock_t g_sync_wait_gates[KEEL_SL_SYNC_WAIT_SHARDS];
+
+static keel_lightlock_t* sync_wait_gate_for(const keel_task_ctx_t* ctx) {
+    uintptr_t h = (uintptr_t)ctx;
+    h ^= h >> 16;
+    h *= 0x9e3779b9u;
+    return &g_sync_wait_gates[(h >> 6) & (KEEL_SL_SYNC_WAIT_SHARDS - 1u)];
+}
+
+keel_sl_sync_wait_t* keel_sl_sync_wait_acquire(keel_task_ctx_t* ctx) {
+    if (!ctx) return NULL;
+    keel_lightlock_t* gate = sync_wait_gate_for(ctx);
+    keel_lightlock_lock(gate);
+    keel_sl_sync_wait_t* sw = atomic_load_explicit(&ctx->sync_wait, memory_order_acquire);
+    if (sw) atomic_fetch_add_explicit(&sw->refs, 1, memory_order_relaxed);
+    keel_lightlock_unlock(gate);
+    return sw;
+}
+
+void keel_sl_sync_wait_release(keel_sl_sync_wait_t* sw) {
     if (!sw) return;
     if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
         keel_os_cond_destroy(&sw->cond);
         keel_os_mutex_destroy(&sw->gate);
         free(sw);
     }
+}
+
+void keel_sl_sync_wait_set(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw) {
+    if (!ctx) return;
+    keel_lightlock_t* gate = sync_wait_gate_for(ctx);
+    keel_lightlock_lock(gate);
+    atomic_store_explicit(&ctx->sync_wait, sw, memory_order_release);
+    keel_lightlock_unlock(gate);
+}
+
+static void sync_wait_drop(keel_sl_sync_wait_t* sw) {
+    keel_sl_sync_wait_release(sw);
 }
 
 static void copy_trap_message(char* dst, size_t capacity, const char* src) {
@@ -496,7 +529,7 @@ static void block_on_guard_cleanup(void* raw, keel_cleanup_reason_t reason) {
     }
 
     if (ctx) {
-        atomic_store_explicit(&ctx->sync_wait, g->prev_sw, memory_order_release);
+        keel_sl_sync_wait_set(ctx, g->prev_sw);
         ctx->is_sync_block_on = g->prev_is_sync;
     }
 
@@ -690,7 +723,7 @@ static void block_on_run_guarded(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
         }
     }
 
-    atomic_store_explicit(&ctx->sync_wait, sw, memory_order_release);
+    keel_sl_sync_wait_set(ctx, sw);
     ctx->is_sync_block_on = 1;
     if (root_frame) {
         root_frame->async_hdr.parent = NULL;
