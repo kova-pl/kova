@@ -1,0 +1,460 @@
+//! Foundation tests for Direct Native Wave 1-C:
+//! - Callee-saved GPR `x19..x28` & FP/SIMD `v8..v15` encodings (incl. D-reg STP/LDP & GOT PIC)
+//! - Canonical `Arm64FramePlan` for `(G,F) = (0,0), (1,0), (2,1), (5,4)` with `ObjFrameEvent`s
+//! - Large frame offsets (`> 4096B`, `> 32768B`, unscaled imm9) & long imm19 branch relaxation
+//! - `LocalStorage` (`Stack`/`Gpr`/`Fpr`) accessors
+//! - Linux ARM64 target populating `ObjUnit.frame_events` & `ObjUnit.debug_files`
+
+package compiler_opt_arm64_frame_foundation_tests
+
+import stage1.direct_aarch64.arm64_frame.{
+    Arm64FramePlan, callee_fp_dwarf_pair, callee_fp_pair, callee_gpr_dwarf_pair, callee_gpr_pair,
+}
+import stage1.direct_aarch64.arm64_isa.{
+    CodeBuf, Cond, FP, LR, SP, V8, V9, V10, V11, V12, V13, V14, V15,
+    X0, X1, X16, X17, X19, X20, X21, X22, X23, X24, X25, X26, X27, X28,
+}
+import stage1.direct_aarch64.arm64_lower.{arm64_lower_to_unit}
+import stage1.direct_aarch64.arm64_regalloc.{LocalStorage, Operand, RegAlloc, local_slot_storage}
+import stage1.direct_common.direct_frame.{
+    ARM64_FP_CFA_OFFSET, ARM64_FRAME_CFA_FP_OFFSET, ARM64_LR_CFA_OFFSET,
+    DWARF_ARM64_FP, DWARF_ARM64_LR, DWARF_ARM64_SP,
+    ObjFrameEvent, ObjFrameEventKind, arm64_compact_unwind_encoding,
+}
+import stage1.direct_common.direct_obj.{ObjRelocKind}
+import stage1.direct_common.direct_types.{DirectLowerOptions, DirectTarget}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_NONE, CBPIR_OP_CONST, CBPIR_OP_RETURN,
+    CBPIR_TY_I64, CBPIR_TY_VOID, CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst,
+    CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+fn le_u32(bytes: DomainBytes, off: i64) -> u32 {
+    let mut val: u32 = 0
+    for i in 0..4 {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u32](b) << builtin.truncate[u32](i * 8))
+    }
+    return val
+}
+
+fn reloc_tag(kind: ObjRelocKind) -> i32 {
+    return match kind {
+        ObjRelocKind.Arm64Branch26 => 1,
+        ObjRelocKind.Arm64Page21 => 2,
+        ObjRelocKind.Arm64PageOff12 => 3,
+        ObjRelocKind.Arm64Jump26 => 12,
+        ObjRelocKind.Arm64AdrGotPage => 14,
+        ObjRelocKind.Arm64Ld64GotLo12Nc => 15,
+        _ => -1,
+    }
+}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+@test("x19..x28, v8..v15, D-reg STP/LDP, GOT PIC, and jump26 encodings are exact")
+fn test_callee_saved_and_pic_encodings() -> Result[void, String] {
+    assert_eq(X19.raw, 19)
+    assert_eq(X28.raw, 28)
+    assert_eq(V8.raw, 8)
+    assert_eq(V15.raw, 15)
+
+    let code = CodeBuf.with_capacity(128) catch e { return Err(e.message()) }
+    defer code.destroy()
+
+    // GPR pre/post pairs: stp x19, x20, [sp, #-16]!; ldp x27, x28, [sp], #16
+    code.stp_pre(X19, X20, SP, -16)
+    code.ldp_post(X27, X28, SP, 16)
+    // D-reg 64-bit pair encodings: stp d8, d9, [sp, #-16]!; ldp d14, d15, [sp], #16
+    code.stp_d_pre(V8, V9, SP, -16)
+    code.ldp_d_post(V14, V15, SP, 16)
+    // D-reg signed offset pair encodings: stp d10, d11, [fp, #-48]; ldp d12, d13, [fp, #-64]
+    code.stp_d_off(V10, V11, FP, -48)
+    code.ldp_d_off(V12, V13, FP, -64)
+    // Unscaled imm9 LDUR/STUR: ldur x0, [fp, #-8]; stur x1, [fp, #-16]
+    code.ldur_i9(X0, FP, -8, 8, false)
+    code.stur_i9(X1, FP, -16, 8)
+    // PIC GOT page + lo12 and tail-call jump26
+    code.adrp_ldr_got_sym(X19, 7, 0)
+    code.b_sym_jump26(9)
+
+    assert_eq(code.buf.len(), 44)
+    // stp x19, x20, [sp, #-16]! -> imm7=-2 (0x7e), rt2=20, rn=31, rt1=19
+    assert_eq(le_u32(code.buf, 0), 0xa9bf53f3)
+    // ldp x27, x28, [sp], #16 -> imm7=2, rt2=28, rn=31, rt1=27
+    assert_eq(le_u32(code.buf, 4), 0xa8c173fb)
+    // stp d8, d9, [sp, #-16]! -> 0x6d800000 | (0x7e<<15) | (9<<10) | (31<<5) | 8
+    assert_eq(le_u32(code.buf, 8), 0x6dbf27e8)
+    // ldp d14, d15, [sp], #16 -> 0x6cc00000 | (2<<15) | (15<<10) | (31<<5) | 14
+    assert_eq(le_u32(code.buf, 12), 0x6cc13fee)
+    // stp d10, d11, [fp, #-48] -> 0x6d000000 | (0x7a<<15) | (11<<10) | (29<<5) | 10
+    assert_eq(le_u32(code.buf, 16), 0x6d3d2faa)
+    // ldp d12, d13, [fp, #-64] -> 0x6d400000 | (0x78<<15) | (13<<10) | (29<<5) | 12
+    assert_eq(le_u32(code.buf, 20), 0x6d7c37ac)
+    // ldur x0, [fp, #-8] -> 0xf8400000 | (0x1f8<<12) | (29<<5) | 0
+    assert_eq(le_u32(code.buf, 24), 0xf85f83a0)
+    // stur x1, [fp, #-16] -> 0xf8000000 | (0x1f0<<12) | (29<<5) | 1
+    assert_eq(le_u32(code.buf, 28), 0xf81f03a1)
+    // adrp x19, #0; ldr x19, [x19, #0]; b #0
+    assert_eq(le_u32(code.buf, 32), 0x90000013)
+    assert_eq(le_u32(code.buf, 36), 0xf9400273)
+    assert_eq(le_u32(code.buf, 40), 0x14000000)
+
+    assert_eq(code.relocs.len(), 3)
+    assert_eq(reloc_tag(code.relocs.index_get(0).kind), 14)
+    assert_eq(code.relocs.index_get(0).offset, 32)
+    assert_eq(code.relocs.index_get(0).sym_id, 7)
+    assert_eq(reloc_tag(code.relocs.index_get(1).kind), 15)
+    assert_eq(code.relocs.index_get(1).offset, 36)
+    assert_eq(code.relocs.index_get(1).sym_id, 7)
+    assert_eq(reloc_tag(code.relocs.index_get(2).kind), 12)
+    assert_eq(code.relocs.index_get(2).offset, 40)
+    assert_eq(code.relocs.index_get(2).sym_id, 9)
+    return Ok(void)
+}
+
+fn verify_frame_plan_case(g: i32, f: i32, local_bytes: i64) -> Result[void, String] {
+    let plan = Arm64FramePlan.create(g, f, local_bytes) catch e { return Err(e.message()) }
+    let expected_save = 16 * (1 + g + f)
+    assert_eq(plan.save_area_bytes, expected_save)
+    assert_eq(plan.total_frame_bytes, builtin.to[i64](expected_save) + ((local_bytes + 15) & -16))
+    assert_eq(plan.compact_unwind, arm64_compact_unwind_encoding(g, f))
+
+    let code = CodeBuf.with_capacity(256) catch e { return Err(e.message()) }
+    defer code.destroy()
+    let events = DomainVec[ObjFrameEvent].new()
+    defer events.drop()
+
+    let prolog_size = plan.emit_prologue(code, events) catch e { return Err(e.message()) }
+    let body_start = code.pos()
+    assert_eq(body_start, prolog_size)
+    // Verify prologue starts with stp x29, x30, [sp, #-16]!; mov x29, sp
+    assert_eq(le_u32(code.buf, 0), 0xa9bf7bfd)
+    assert_eq(le_u32(code.buf, 4), 0x910003fd)
+
+    // Verify GPR & FP pair saves in exact canonical order.
+    let mut off: i64 = 8
+    for gi in 0..g {
+        let (r1, r2) = callee_gpr_pair(builtin.truncate[i32](gi))
+        let exp = 0xa9bf03e0 | (r2.code() << 10) | r1.code()
+        assert_eq(le_u32(code.buf, off), exp)
+        off += 4
+    }
+    for fi in 0..f {
+        let (v1, v2) = callee_fp_pair(builtin.truncate[i32](fi))
+        let exp = 0x6dbf03e0 | (v2.code() << 10) | v1.code()
+        assert_eq(le_u32(code.buf, off), exp)
+        off += 4
+    }
+
+    // Verify first 4 prologue CFI events.
+    assert_msg(events.len() >= builtin.to[i64](4 + 2 * (g + f)), "prologue frame events emitted")
+    match events.index_get(0).kind {
+        ObjFrameEventKind.DefCfaOffset(v) => assert_eq(v, ARM64_FRAME_CFA_FP_OFFSET),
+        _ => return Err("event[0] must be DefCfaOffset"),
+    }
+    assert_eq(events.index_get(0).code_off, 4)
+    match events.index_get(1).kind {
+        ObjFrameEventKind.SaveReg(r, o) => {
+            assert_eq(r, DWARF_ARM64_FP)
+            assert_eq(o, ARM64_FP_CFA_OFFSET)
+        },
+        _ => return Err("event[1] must be SaveReg(FP)"),
+    }
+    match events.index_get(2).kind {
+        ObjFrameEventKind.SaveReg(r, o) => {
+            assert_eq(r, DWARF_ARM64_LR)
+            assert_eq(o, ARM64_LR_CFA_OFFSET)
+        },
+        _ => return Err("event[2] must be SaveReg(LR)"),
+    }
+    match events.index_get(3).kind {
+        ObjFrameEventKind.DefCfaRegister(r) => assert_eq(r, DWARF_ARM64_FP),
+        _ => return Err("event[3] must be DefCfaRegister(FP)"),
+    }
+    assert_eq(events.index_get(3).code_off, 8)
+
+    // Verify pair SaveReg events match exact canonical CFA offsets.
+    let mut ei: i64 = 4
+    let mut j: i32 = 0
+    for gi in 0..g {
+        let (d1, d2) = callee_gpr_dwarf_pair(builtin.truncate[i32](gi))
+        let (cfa_hi, cfa_lo) = plan.pair_cfa_offsets(j)
+        match events.index_get(ei).kind {
+            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, d1); assert_eq(o, cfa_lo) },
+            _ => return Err("expected GPR SaveReg lo"),
+        }
+        match events.index_get(ei + 1).kind {
+            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, d2); assert_eq(o, cfa_hi) },
+            _ => return Err("expected GPR SaveReg hi"),
+        }
+        ei += 2
+        j += 1
+    }
+    for fi in 0..f {
+        let (df1, df2) = callee_fp_dwarf_pair(builtin.truncate[i32](fi))
+        let (cfa_hi, cfa_lo) = plan.pair_cfa_offsets(j)
+        match events.index_get(ei).kind {
+            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, df1); assert_eq(o, cfa_lo) },
+            _ => return Err("expected FP SaveReg lo"),
+        }
+        match events.index_get(ei + 1).kind {
+            ObjFrameEventKind.SaveReg(r, o) => { assert_eq(r, df2); assert_eq(o, cfa_hi) },
+            _ => return Err("expected FP SaveReg hi"),
+        }
+        ei += 2
+        j += 1
+    }
+
+    // Emit epilogue and verify exact reverse symmetry.
+    let epi_start = code.pos()
+    plan.emit_epilogue(code, events)
+    let mut eoff = epi_start + 4
+    let mut fi = f - 1
+    while fi >= 0 {
+        let (v1, v2) = callee_fp_pair(fi)
+        let exp = 0x6cc103e0 | (v2.code() << 10) | v1.code()
+        assert_eq(le_u32(code.buf, eoff), exp)
+        eoff += 4
+        fi -= 1
+    }
+    let mut gi = g - 1
+    while gi >= 0 {
+        let (r1, r2) = callee_gpr_pair(gi)
+        let exp = 0xa8c103e0 | (r2.code() << 10) | r1.code()
+        assert_eq(le_u32(code.buf, eoff), exp)
+        eoff += 4
+        gi -= 1
+    }
+    // ldp x29, x30, [sp], #16; ret
+    assert_eq(le_u32(code.buf, eoff), 0xa8c17bfd)
+    assert_eq(le_u32(code.buf, eoff + 4), 0xd65f03c0)
+
+    let last = events.index_get(events.len() - 1)
+    match last.kind {
+        ObjFrameEventKind.DefCfa(r, o) => { assert_eq(r, DWARF_ARM64_SP); assert_eq(o, 0) },
+        _ => return Err("last event must restore DefCfa(SP, 0)"),
+    }
+    assert_eq(events.len(), builtin.to[i64](4 + 4 * (g + f) + 3))
+
+    let info = plan.to_unwind_info(0, 0, code.pos(), prolog_size)
+    assert_eq(info.frame_bytes, plan.total_frame_bytes)
+    assert_msg(info.uses_frame_ptr, "frame pointer enabled")
+    assert_eq(info.frame_reg, 29)
+    return Ok(void)
+}
+
+@test("Arm64FramePlan emits symmetric prologue/epilogue and ObjFrameEvents for (0,0), (1,0), (2,1), (5,4)")
+fn test_frame_plan_matrix() -> Result[void, String] {
+    verify_frame_plan_case(0, 0, 0)?
+    verify_frame_plan_case(1, 0, 32)?
+    verify_frame_plan_case(2, 1, 64)?
+    verify_frame_plan_case(5, 4, 4112)?
+
+    // Reject out-of-range pair counts.
+    assert_msg(Arm64FramePlan.create(6, 0, 0).is_err(), "reject g=6")
+    assert_msg(Arm64FramePlan.create(0, 5, 0).is_err(), "reject f=5")
+    assert_msg(Arm64FramePlan.create(-1, 0, 0).is_err(), "reject g=-1")
+    return Ok(void)
+}
+
+@test("Large frame offsets and unscaled immediates materialize cleanly without truncation")
+fn test_large_frame_offsets_no_truncation() -> Result[void, String] {
+    let code = CodeBuf.with_capacity(256) catch e { return Err(e.message()) }
+    defer code.destroy()
+
+    // Strict pre/post validators reject out-of-range & misaligned imm7 offsets.
+    assert_msg(code.try_stp_pre(X19, X20, SP, -528).is_err(), "reject imm7 < -512")
+    assert_msg(code.try_ldp_post(X19, X20, SP, 512).is_err(), "reject imm7 > 504")
+    assert_msg(code.try_stp_d_pre(V8, V9, SP, -12).is_err(), "reject unaligned D pair offset")
+    assert_msg(code.try_ldp_d_post(V8, V9, SP, 4).is_err(), "reject unaligned D pair offset")
+
+    // Offset > 4096B (5000) and > 32768B (40000) on add_imm / sub_imm must emit multi-inst (never truncate).
+    let p0 = code.pos()
+    code.sub_imm(SP, SP, 5000, false, true)
+    assert_msg(code.pos() - p0 >= 8, "sub sp #5000 must split/materialize")
+    assert_eq(le_u32(code.buf, p0), 0xd14007ff)     // sub sp, sp, #1, lsl #12 (4096)
+    assert_eq(le_u32(code.buf, p0 + 4), 0xd10e23ff) // sub sp, sp, #904
+
+    let p1 = code.pos()
+    code.ldr_uoff(X0, SP, 40000, 8, false)
+    assert_msg(code.pos() - p1 >= 8, "ldr [sp, #40000] must materialize addr")
+    let p2 = code.pos()
+    code.str_uoff(X1, SP, 40000, 8)
+    assert_msg(code.pos() - p2 >= 8, "str [sp, #40000] must materialize addr")
+
+    // Unscaled imm9 outside [-256, 255] must materialize via scratch instead of truncating.
+    let p3 = code.pos()
+    code.ldur_i9(X0, FP, -300, 8, false)
+    assert_msg(code.pos() - p3 >= 8, "ldur [fp, #-300] must materialize addr")
+    let p4 = code.pos()
+    code.stur_i9(X1, FP, 300, 8)
+    assert_msg(code.pos() - p4 >= 8, "stur [fp, #300] must materialize addr")
+
+    // D-reg pair offset outside [-512, 504] must materialize via scratch.
+    let p5 = code.pos()
+    code.stp_d_off(V8, V9, SP, 600)
+    assert_msg(code.pos() - p5 >= 8, "stp d8, d9, [sp, #600] must materialize addr")
+    let p6 = code.pos()
+    code.ldp_d_off(V8, V9, SP, 600)
+    assert_msg(code.pos() - p6 >= 8, "ldp d8, d9, [sp, #600] must materialize addr")
+
+    // Oversized cmp_imm (> 4095) must materialize in scratch reg.
+    let p7 = code.pos()
+    code.cmp_imm(X0, 50000, true)
+    assert_msg(code.pos() - p7 >= 8, "cmp x0, #50000 must materialize")
+    return Ok(void)
+}
+
+@test("Long conditional branches (> 1 MiB) relax to inverted branch over B without truncation")
+fn test_long_branch_relaxation() -> Result[void, String] {
+    let n_nops: i64 = 262200 // > 262143 instructions (exceeds imm19 forward range)
+    let code = CodeBuf.with_capacity((n_nops + 16) * 4) catch e { return Err(e.message()) }
+    defer code.destroy()
+
+    let far_lbl = code.new_label()
+    code.b_cond_label(Cond.Eq, far_lbl) // at 0
+    code.cbz_label(X0, far_lbl, true)   // at 4
+    code.cbnz_label(X1, far_lbl, false) // at 8
+
+    for _ in 0..n_nops {
+        code.nop()
+    }
+    let orig_reloc_off = code.pos()
+    code.bl_sym(42)
+    let orig_far_off = code.pos()
+    code.bind_label(far_lbl)
+    code.ret()
+
+    let pc_locs = DomainVec[i64].new()
+    defer pc_locs.drop()
+    pc_locs.push(0)             // stays at 0
+    pc_locs.push(orig_far_off)  // shifts by +12 (3 relaxed branches)
+
+    let relaxed = code.patch_branches_shifting(pc_locs) catch e { return Err(e.message()) }
+    assert_eq(relaxed, 3)
+    assert_eq(pc_locs.index_get(0), 0)
+    assert_eq(pc_locs.index_get(1), orig_far_off + 12)
+    assert_eq(code.relocs.index_get(0).offset, orig_reloc_off + 12)
+
+    // b.eq far -> b.ne +8; b far
+    assert_eq(le_u32(code.buf, 0), 0x54000041) // b.ne +2 insts
+    let b0 = le_u32(code.buf, 4)
+    assert_eq(b0 & 0xfc000000, 0x14000000)
+    let imm26_0 = builtin.to[i64](b0 & 0x03ffffff)
+    assert_eq(4 + imm26_0 * 4, orig_far_off + 12)
+
+    // cbz x0, far -> cbnz x0, +8; b far
+    assert_eq(le_u32(code.buf, 8), 0xb5000040)
+    let b1 = le_u32(code.buf, 12)
+    assert_eq(b1 & 0xfc000000, 0x14000000)
+    assert_eq(12 + builtin.to[i64](b1 & 0x03ffffff) * 4, orig_far_off + 12)
+
+    // cbnz w1, far -> cbz w1, +8; b far
+    assert_eq(le_u32(code.buf, 16), 0x34000041)
+    let b2 = le_u32(code.buf, 20)
+    assert_eq(b2 & 0xfc000000, 0x14000000)
+    assert_eq(20 + builtin.to[i64](b2 & 0x03ffffff) * 4, orig_far_off + 12)
+    return Ok(void)
+}
+
+@test("LocalStorage abstraction handles Stack, Gpr, and Fpr homes cleanly")
+fn test_local_storage_abstraction() -> Result[void, String] {
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+    let code = CodeBuf.with_capacity(64) catch e { return Err(e.message()) }
+    defer code.destroy()
+
+    let s = local_slot_storage(32)
+    assert_msg(s.is_stack(), "stack storage")
+    assert_eq(s.stack_offset(), Some(32))
+    assert_msg(ra.local_addr_operand(s).is_some(), "stack has addr")
+    match ra.load_local(s, 8, true, false) {
+        Operand.Slot(off, w, sg, fl) => {
+            assert_eq(off, 32); assert_eq(w, 8); assert_msg(sg, "signed"); assert_msg(!fl, "int")
+        },
+        _ => return Err("expected Operand.Slot"),
+    }
+
+    let g = LocalStorage.Gpr(X19)
+    assert_msg(g.is_reg(), "gpr storage")
+    assert_msg(ra.local_addr_operand(g).is_none(), "gpr has no stack addr")
+    ra.store_local(code, Operand.Imm(42, 8, true), g, 8, false)
+    assert_msg(code.pos() > 0, "store_local into Gpr emitted code")
+    match ra.load_local(g, 8, true, false) {
+        Operand.Reg(r, _, _) => assert_eq(r.raw, X19.raw),
+        _ => return Err("expected Operand.Reg"),
+    }
+
+    let f = LocalStorage.Fpr(V8)
+    assert_msg(f.is_reg(), "fpr storage")
+    assert_msg(ra.local_addr_operand(f).is_none(), "fpr has no stack addr")
+    match ra.load_local(f, 8, true, true) {
+        Operand.FReg(fr, is64) => { assert_eq(fr.raw, V8.raw); assert_msg(is64, "f64") },
+        _ => return Err("expected Operand.FReg"),
+    }
+    return Ok(void)
+}
+
+@test("Linux ARM64 lowering populates ObjUnit.frame_events and ObjUnit.debug_files")
+fn test_linux_arm64_frame_events_and_debug_files() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let s_fn = pool.intern_sym("linux_frame_fn")?
+    let c_ret = pool.intern_const_scalar(7, CBPIR_CONST_INT, t_i64)?
+
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64,
+        op0: c_ret, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    pool.insts.push(CbpirInst {
+        opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void,
+        op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+    })
+    let blk_insts = pool.push_extra(0)?
+    let _ = pool.push_extra(1)?
+    pool.blocks.push(CbpirBlock {
+        insts_start: blk_insts, insts_len: 2, tail_inst: CBPIR_NONE,
+        cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 2,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+
+    let unit = arm64_lower_to_unit(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.LinuxAarch64, source_name: "linux_probe.kova",
+        emit_entry: false, export_only: false, shard_fns: None,
+    }) catch e { return Err(e.message()) }
+    defer unit.destroy()
+
+    assert_msg(unit.debug_files.len() > 0, "Linux ARM64 must populate debug_files")
+    assert_eq(unit.debug_files.index_get(0), "linux_probe.kova")
+    assert_eq(unit.unwind_infos.len(), 1)
+    let ui = unit.unwind_infos.index_get(0)
+    assert_msg(ui.frame_events_len >= 7, "Linux ARM64 unwind info must reference emitted frame_events")
+    assert_eq(builtin.to[i64](ui.frame_events_len), unit.frame_events.len())
+    assert_msg(ui.uses_frame_ptr, "frame pointer enabled")
+    return Ok(void)
+}
