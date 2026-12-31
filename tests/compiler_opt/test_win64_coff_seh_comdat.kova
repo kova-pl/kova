@@ -11,7 +11,7 @@ import stage1.direct_common.direct_frame.{
 }
 import stage1.direct_common.direct_obj.{
     ObjRelocEntry, ObjRelocKind, ObjUnit, ObjUnwindInfo, ObjUnwindOp,
-    UNWIND_OP_ALLOC_LARGE, UNWIND_OP_PUSH_NONVOL,
+    UNWIND_OP_ALLOC_LARGE, UNWIND_OP_PUSH_NONVOL, UNWIND_OP_SET_FPREG,
 }
 import stage1.direct_common.direct_types.{DirectError, DirectTarget}
 import stage1.direct_x86_64.x64_obj.{
@@ -27,7 +27,7 @@ import stage1.opt.coff_x86_64_writer.{
     build_coff_x86_64_relocatable_full,
 }
 import stage1.opt.elf64_direct_writer.{
-    ELF_ALLOC, ELF_EXEC, ElfError, ElfRelocation, R_X86_64_32,
+    ELF_ALLOC, ELF_EXEC, ElfError, ElfRelocation, R_X86_64_32, R_X86_64_GOTPCREL,
     binary_buffer, binary_zeroes,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -720,4 +720,201 @@ fn test_coff_comdat_and_weak_rejections() {
         Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSection for assoc chain") },
         Err(e) => { assert_eq(e, ElfError.InvalidSection) },
     }
+
+    // 6. [P1 #5] Leaderless non-associative COMDAT section -> InvalidSymbol
+    extras.clear()
+    extras.push(CoffExtraSection {
+        name: ".text$noleader", flags: ELF_ALLOC | ELF_EXEC, alignment: 16, data: text, relocations: empty_relocs,
+        comdat: Some(CoffComdatSpec {
+            selection: IMAGE_COMDAT_SELECT_NODUPLICATES, assoc_section: "", checksum: 0,
+        }),
+    })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weaks, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSymbol for leaderless COMDAT") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
+    }
+
+    // 7. [P1 #5] COMDAT symbol at non-zero offset (not a valid leader) -> InvalidSymbol
+    defs.push(CoffSymbolDef {
+        name: "late_sym", section: ".text$noleader", offset: 4, size: 4, kind: 2 as u8, is_local: false,
+    })
+    match build_coff_x86_64_relocatable_full(text, defs, externs, weaks, empty_relocs, extras, xdata, unwinds) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected InvalidSymbol for non-zero offset COMDAT sym") },
+        Err(e) => { assert_eq(e, ElfError.InvalidSymbol) },
+    }
+}
+
+@test("R1 P1s: leaf COMDAT + vtable reloc, export alias, legacy SET_FPREG, volatile FrameReg, orphaned reloc, X64GotPcRel")
+fn test_r1_p1_regressions() {
+    // [P1 #1 & #2] Multi-function unit with:
+    //   - primary_fn [0, 8) WITH unwind info + export alias `primary_alias` at offset 0
+    //   - leaf_thunk [8, 16) WITHOUT unwind info (e.g. vtable thunk) + text reloc + .data ptr table entry
+    let unit = ObjUnit.create() catch { assert_msg(false, "create unit"); return }
+    defer unit.destroy()
+    // primary_fn: nop*7 + ret
+    for _ in 0..7 { unit.text.push_byte(0x90 as u8) catch { return } }
+    unit.text.push_byte(0xC3 as u8) catch { return }
+    // leaf_thunk: jmp ext_thunk_target (E9 00 00 00 00) + nop*3
+    unit.text.push_byte(0xE9 as u8) catch { return }
+    for _ in 0..4 { unit.text.push_byte(0x00 as u8) catch { return } }
+    for _ in 0..3 { unit.text.push_byte(0x90 as u8) catch { return } }
+
+    let f_primary = unit.define_func("primary_fn", true, 0, 8)
+    let _f_alias = unit.define_func("primary_alias", true, 0, 8)
+    let f_leaf = unit.define_func("leaf_thunk", true, 8, 8)
+    let ext_thunk = unit.intern_sym("ext_thunk_target")
+    unit.text_relocs.push(ObjRelocEntry { offset: 9, sym_id: ext_thunk, kind: ObjRelocKind.X64Plt32, addend: -4 })
+
+    // Pointer table in .data referencing both leaf_thunk and primary_alias
+    let ptrs = DomainVec[u32].new()
+    defer ptrs.drop()
+    ptrs.push(f_leaf)
+    let _vt = unit.define_ptr_table("my_vtable", true, ptrs) catch {
+        assert_msg(false, "define_ptr_table"); return
+    }
+
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+    let ev = DomainVec[ObjFrameEvent].new()
+    defer ev.drop()
+    ev.push(ObjFrameEvent { code_off: 1, kind: ObjFrameEventKind.PushNonVol(DWARF_X64_RBX) })
+    unit.add_unwind_with_events(ObjUnwindInfo {
+        func_sym_id: f_primary, begin_offset: 0, end_offset: 8, prolog_size: 1, frame_bytes: 0,
+        saved_gpr_mask: 0x08, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, empty_ops, ev)
+
+    let weaks = DomainVec[CoffWeakExternal].new()
+    defer weaks.drop()
+    let obj = emit_win64_coff_comdat_object(unit, weaks) catch err {
+        assert_msg(false, "emit comdat with leaf & alias: " + err.message()); return
+    }
+    defer obj.drop()
+    maybe_dump_obj("win64_comdat_r1.obj", obj)
+
+    // Expect 5 sections: .text$primary_fn, .xdata$primary_fn, .pdata$primary_fn, .text$leaf_thunk, .data
+    assert_eq(field(obj, 2, 2), 5)
+    let Some((pt_num, _)) = find_coff_section(obj, ".text$primary_fn") else { assert_msg(false, "missing .text$primary_fn"); return }
+    let Some((lt_num, lt_hdr)) = find_coff_section(obj, ".text$leaf_thunk") else { assert_msg(false, "missing .text$leaf_thunk"); return }
+    assert_msg(find_coff_section(obj, ".xdata$leaf_thunk") == None, "leaf omits .xdata")
+    assert_msg(find_coff_section(obj, ".pdata$leaf_thunk") == None, "leaf omits .pdata")
+    assert_eq(field(obj, lt_hdr + 32, 2), 1) // leaf relocation preserved & rebased
+    let lt_rel = field(obj, lt_hdr + 24, 4)
+    assert_eq(field(obj, lt_rel, 4), 1)
+
+    // Primary COMDAT leader symbol MUST appear immediately after .text$primary_fn section sym + aux!
+    let Some((psec_idx, _)) = find_coff_symbol(obj, ".text$primary_fn") else { assert_msg(false, "missing psec sym"); return }
+    let Some((plead_idx, plead_at)) = find_coff_symbol(obj, "primary_fn") else { assert_msg(false, "missing primary_fn sym"); return }
+    assert_eq(plead_idx, psec_idx + 2)
+    assert_eq(field(obj, plead_at + 12, 2), pt_num)
+    let Some((_, alias_at)) = find_coff_symbol(obj, "primary_alias") else { assert_msg(false, "missing primary_alias sym"); return }
+    assert_eq(field(obj, alias_at + 12, 2), pt_num)
+    assert_eq(field(obj, alias_at + 8, 4), 0)
+    let Some((lsec_idx, _)) = find_coff_symbol(obj, ".text$leaf_thunk") else { assert_msg(false, "missing lsec sym"); return }
+    let Some((llead_idx, llead_at)) = find_coff_symbol(obj, "leaf_thunk") else { assert_msg(false, "missing leaf_thunk sym"); return }
+    assert_eq(llead_idx, lsec_idx + 2)
+    assert_eq(field(obj, llead_at + 12, 2), lt_num)
+
+    // [P1 #1] Orphaned .text relocation outside all function ranges must fail closed.
+    let orph_u = ObjUnit.create() catch { assert_msg(false, "alloc orph_u"); return }
+    defer orph_u.destroy()
+    binary_zeroes(orph_u.text, 24) catch { return }
+    let _of = orph_u.define_func("only_fn", true, 0, 8)
+    let oext = orph_u.intern_sym("ext_orphan")
+    orph_u.text_relocs.push(ObjRelocEntry { offset: 16, sym_id: oext, kind: ObjRelocKind.X64Plt32, addend: -4 })
+    match emit_win64_coff_comdat_object(orph_u, weaks) {
+        Ok(b) => { b.drop(); assert_msg(false, "expected Encode on orphaned text reloc") },
+        Err(DirectError.Encode(_)) => {},
+        Err(other) => { assert_msg(false, "expected Encode, got: " + other.message()) },
+    }
+
+    // [P1 #3] Legacy SET_FPREG mismatch & duplicate SET_FPREG rejected.
+    let xdata = binary_buffer(32) catch { return }
+    defer xdata.drop()
+    let recs = DomainVec[CoffUnwindRecord].new()
+    defer recs.drop()
+    let leg_u = ObjUnit.create() catch { return }
+    defer leg_u.destroy()
+    let lf = leg_u.define_func("leg_fp", true, 0, 32)
+    let leg_ops = DomainVec[ObjUnwindOp].new()
+    defer leg_ops.drop()
+    // (a) uses_frame_ptr=true without SET_FPREG
+    leg_ops.push(ObjUnwindOp { code_offset: 1, op: UNWIND_OP_PUSH_NONVOL, reg_or_info: 5, imm: 0 })
+    leg_u.add_unwind_info(ObjUnwindInfo {
+        func_sym_id: lf, begin_offset: 0, end_offset: 32, prolog_size: 4, frame_bytes: 0,
+        saved_gpr_mask: 0x20, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 5, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, leg_ops)
+    expect_encode_err(encode_win64_xdata(leg_u, xdata, recs), "legacy uses_frame_ptr without SET_FPREG")
+
+    // (b) uses_frame_ptr=false WITH legacy SET_FPREG
+    leg_u.unwind_infos.clear()
+    leg_ops.push(ObjUnwindOp { code_offset: 4, op: UNWIND_OP_SET_FPREG, reg_or_info: 5, imm: 0 })
+    leg_u.add_unwind_info(ObjUnwindInfo {
+        func_sym_id: lf, begin_offset: 0, end_offset: 32, prolog_size: 8, frame_bytes: 0,
+        saved_gpr_mask: 0x20, saved_xmm_mask: 0, uses_frame_ptr: false, frame_reg: 0, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, leg_ops)
+    expect_encode_err(encode_win64_xdata(leg_u, xdata, recs), "legacy SET_FPREG with uses_frame_ptr=false")
+
+    // (c) duplicate SET_FPREG
+    leg_u.unwind_infos.clear()
+    leg_ops.push(ObjUnwindOp { code_offset: 6, op: UNWIND_OP_SET_FPREG, reg_or_info: 5, imm: 0 })
+    leg_u.add_unwind_info(ObjUnwindInfo {
+        func_sym_id: lf, begin_offset: 0, end_offset: 32, prolog_size: 8, frame_bytes: 0,
+        saved_gpr_mask: 0x20, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 5, frame_offset: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, leg_ops)
+    expect_encode_err(encode_win64_xdata(leg_u, xdata, recs), "duplicate SET_FPREG")
+
+    // [P1 #4] Volatile/RSP FrameRegister rejected for both derived events and explicit headers.
+    let bad_ev = DomainVec[ObjFrameEvent].new()
+    defer bad_ev.drop()
+    let out_ops = DomainVec[ObjUnwindOp].new()
+    defer out_ops.drop()
+    bad_ev.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SetFpReg(0, 0) }) // RAX (volatile)
+    expect_encode_err(translate_frame_events_to_win64_ops(bad_ev, 0, 1, out_ops), "volatile RAX frame reg")
+    bad_ev.clear()
+    bad_ev.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SetFpReg(DWARF_X64_RSP, 0) }) // RSP
+    expect_encode_err(translate_frame_events_to_win64_ops(bad_ev, 0, 1, out_ops), "RSP frame reg")
+    bad_ev.clear()
+    bad_ev.push(ObjFrameEvent { code_off: 4, kind: ObjFrameEventKind.SetFpReg(8, 0) }) // R8 (volatile)
+    expect_encode_err(translate_frame_events_to_win64_ops(bad_ev, 0, 1, out_ops), "volatile R8 frame reg")
+
+    leg_u.unwind_infos.clear()
+    let one_fp = DomainVec[ObjUnwindOp].new()
+    defer one_fp.drop()
+    one_fp.push(ObjUnwindOp { code_offset: 4, op: UNWIND_OP_SET_FPREG, reg_or_info: 0, imm: 0 })
+    leg_u.add_unwind_info(ObjUnwindInfo {
+        func_sym_id: lf, begin_offset: 0, end_offset: 32, prolog_size: 4, frame_bytes: 0,
+        saved_gpr_mask: 0, saved_xmm_mask: 0, uses_frame_ptr: true, frame_reg: 4, frame_offset: 0, // RSP
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    }, one_fp)
+    expect_encode_err(encode_win64_xdata(leg_u, xdata, recs), "header FrameRegister=RSP")
+
+    // [Bonus] Verify Linux ELF64 translates ObjRelocKind.X64GotPcRel -> R_X86_64_GOTPCREL (9).
+    let elf_u = ObjUnit.create() catch { return }
+    defer elf_u.destroy()
+    binary_zeroes(elf_u.text, 16) catch { return }
+    let _ef = elf_u.define_func("elf_got_fn", true, 0, 16)
+    let eext = elf_u.intern_sym("ext_fn_got")
+    elf_u.text_relocs.push(ObjRelocEntry { offset: 3, sym_id: eext, kind: ObjRelocKind.X64GotPcRel, addend: -4 })
+    let elf_obj = serialize_x64_object(DirectTarget.LinuxX86_64, elf_u, "got.kova") catch err {
+        assert_msg(false, "emit elf got: " + err.message()); return
+    }
+    defer elf_obj.drop()
+    // Find .rela.text and confirm r_type == R_X86_64_GOTPCREL (9)
+    let shoff = field(elf_obj, 40, 8)
+    let shnum = field(elf_obj, 60, 2)
+    let mut found_gotpcrel = false
+    for si in 0..shnum {
+        let shdr = shoff + si * 64
+        if field(elf_obj, shdr + 4, 4) == 4 { // SHT_RELA
+            let roff = field(elf_obj, shdr + 24, 8)
+            if read_le(elf_obj, roff + 8, 4) == builtin.to[u64](R_X86_64_GOTPCREL) {
+                found_gotpcrel = true
+            }
+        }
+    }
+    assert_msg(found_gotpcrel, "Linux ELF64 must emit R_X86_64_GOTPCREL (9) for X64GotPcRel")
 }

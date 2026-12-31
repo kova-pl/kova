@@ -933,7 +933,46 @@ fn encode_coff_full(
         i += 1
     }
 
-    // 1. Static section symbols (+ 1 aux section definition entry each).
+    // 1. Validate non-associative COMDAT sections have a leader symbol (offset == 0).
+    let def_emitted = DomainVec[bool].new()
+    defer def_emitted.drop()
+    i = 0
+    while i < definitions.len() {
+        let def = definitions.index_get(i)
+        if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
+        def_emitted.push(false)
+        i += 1
+    }
+    let sec_leader_def = DomainVec[i64].new()
+    defer sec_leader_def.drop()
+    i = 0
+    while i < sections.len() {
+        let sec = sections.index_get(i)
+        let mut leader_idx: i64 = -1
+        let is_nonassoc_comdat = (sec.characteristics & IMAGE_SCN_LNK_COMDAT) != 0 &&
+            sec.comdat_selection != IMAGE_COMDAT_SELECT_ASSOCIATIVE
+        if is_nonassoc_comdat {
+            let mut di = 0
+            while di < definitions.len() {
+                let def = definitions.index_get(di)
+                let mapped_sec = coff_map_section_name(def.section)
+                if mapped_sec == sec.name && def.offset == 0 {
+                    leader_idx = di
+                    break
+                }
+                di += 1
+            }
+            if leader_idx < 0 {
+                return Err(ElfError.InvalidSymbol)
+            }
+        }
+        sec_leader_def.push(leader_idx)
+        i += 1
+    }
+
+    // 2. Static section symbols (+ 1 aux section definition entry each).
+    //    For non-associative COMDAT sections, emit the leader symbol immediately
+    //    after the section symbol + aux record per PE/COFF spec Section 5.5.6.
     i = 0
     while i < sections.len() {
         let sec = sections.index_get(i)
@@ -955,14 +994,45 @@ fn encode_coff_full(
             sec.comdat_selection,
         )?
         let _ins = sym_indices.insert(sec.name, sym_idx)
+
+        let leader_idx = sec_leader_def.index_get(i)
+        if leader_idx >= 0 {
+            let def = definitions.index_get(leader_idx)
+            if sym_indices.contains(def.name) || weak_names.contains(def.name) {
+                return Err(ElfError.DuplicateSymbol)
+            }
+            if def.kind > ELF_FUNC || def.offset < 0 || def.size < 0 ||
+                def.offset > sec.data.len() || def.size > sec.data.len() - def.offset {
+                return Err(ElfError.InvalidSymbol)
+            }
+            let stype = if def.kind == ELF_FUNC { IMAGE_SYM_DTYPE_FUNCTION } else { 0 }
+            let sclass = if def.is_local { IMAGE_SYM_CLASS_STATIC } else { IMAGE_SYM_CLASS_EXTERNAL }
+            let lsym_idx = coff_append_symbol(
+                symtab,
+                strtab,
+                strtab_cache,
+                def.name,
+                0,
+                sec_num,
+                stype,
+                sclass,
+                0,
+            )?
+            let _lins = sym_indices.insert(def.name, lsym_idx)
+            let mut m_em = def_emitted
+            m_em.index_set(leader_idx, true)
+        }
         i += 1
     }
 
-    // 2. Defined symbols (functions & objects).
+    // 3. Remaining defined symbols (functions, aliases, & objects).
     i = 0
     while i < definitions.len() {
+        if def_emitted.index_get(i) {
+            i += 1
+            continue
+        }
         let def = definitions.index_get(i)
-        if !binary_name_valid(def.name) { return Err(ElfError.InvalidName) }
         if sym_indices.contains(def.name) || weak_names.contains(def.name) {
             return Err(ElfError.DuplicateSymbol)
         }

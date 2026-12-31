@@ -227,6 +227,13 @@ pub fn translate_win64_ops_to_frame_events(info: ObjUnwindInfo, ops: DomainVec[O
     return Ok(void)
 }
 
+// Microsoft x64 SEH FrameRegister must be a nonvolatile GPR excluding RSP:
+// RBX(3), RBP(5), RSI(6), RDI(7), R12(12), R13(13), R14(14), R15(15).
+fn is_valid_win64_frame_reg(wreg: u8) -> bool {
+    return wreg == 3 || wreg == 5 || wreg == 6 || wreg == 7 ||
+        wreg == 12 || wreg == 13 || wreg == 14 || wreg == 15
+}
+
 // Translate ordered `ObjFrameEvent` Win64 SEH events into `ObjUnwindOp` entries.
 // DWARF-only events (`DefCfa*`, `SaveReg`, `RestoreReg`, `RememberState`, `RestoreState`)
 // are filtered BEFORE checking Win64's u8 prologue code_offset limit.
@@ -274,8 +281,8 @@ pub fn translate_frame_events_to_win64_ops(events: DomainVec[ObjFrameEvent], sta
                 }
                 let code_off = builtin.truncate[u8](builtin.bitcast[u64](builtin.to[i64](ev.code_off)))
                 let wreg = dwarf_x64_reg_to_win64(dreg)?
-                if wreg == 0 || wreg > 15 {
-                    return Err(DirectError.Encode("win64 SetFpReg register invalid"))
+                if !is_valid_win64_frame_reg(wreg) {
+                    return Err(DirectError.Encode("win64 SetFpReg register must be a nonvolatile GPR excluding RSP"))
                 }
                 let scaled = builtin.truncate[u32](builtin.bitcast[u64](builtin.to[i64](off / 16)))
                 out_ops.push(ObjUnwindOp { code_offset: code_off, op: UNWIND_OP_SET_FPREG, reg_or_info: wreg, imm: scaled })
@@ -396,13 +403,16 @@ fn encode_win64_single_unwind_info(
                 push_u32_le(codes, uop.imm)?
             }
         } else if uop.op == UNWIND_OP_SET_FPREG {
+            if saw_set_fpreg {
+                return Err(DirectError.Encode("win64 duplicate SET_FPREG unwind op"))
+            }
+            saw_set_fpreg = true
             if use_derived {
-                if uop.reg_or_info == 0 || uop.reg_or_info > 15 || uop.imm > 15 {
+                if !is_valid_win64_frame_reg(uop.reg_or_info) || uop.imm > 15 {
                     return Err(DirectError.Encode("win64 SetFpReg register or scaled offset out of range"))
                 }
                 derived_fp_reg = uop.reg_or_info
                 derived_fp_off = builtin.truncate[u8](u32_to_i64(uop.imm))
-                saw_set_fpreg = true
             }
             push_u8(codes, uop.code_offset)?
             push_u8(codes, UNWIND_OP_SET_FPREG)?
@@ -454,18 +464,24 @@ fn encode_win64_single_unwind_info(
     let mut hdr_fp_reg: u8 = 0
     let mut hdr_fp_off: u8 = 0
     if info.uses_frame_ptr {
-        if info.frame_reg == 0 || info.frame_reg > 15 {
-            return Err(DirectError.Encode("win64 UNWIND_INFO FrameRegister out of range [1, 15]"))
+        if !is_valid_win64_frame_reg(info.frame_reg) {
+            return Err(DirectError.Encode("win64 UNWIND_INFO FrameRegister must be a nonvolatile GPR excluding RSP"))
         }
         if info.frame_offset > 15 {
             return Err(DirectError.Encode("win64 UNWIND_INFO FrameOffset out of range [0, 15]"))
         }
-        if saw_set_fpreg && (derived_fp_reg != info.frame_reg || derived_fp_off != info.frame_offset) {
+        if !saw_set_fpreg {
+            return Err(DirectError.Encode("win64 UNWIND_INFO uses_frame_ptr requires a SET_FPREG unwind op"))
+        }
+        if use_derived && (derived_fp_reg != info.frame_reg || derived_fp_off != info.frame_offset) {
             return Err(DirectError.Encode("win64 SetFpReg event disagrees with ObjUnwindInfo frame header"))
         }
         hdr_fp_reg = info.frame_reg
         hdr_fp_off = info.frame_offset
     } else if saw_set_fpreg {
+        if !use_derived {
+            return Err(DirectError.Encode("win64 legacy SET_FPREG unwind op requires uses_frame_ptr header"))
+        }
         hdr_fp_reg = derived_fp_reg
         hdr_fp_off = derived_fp_off
     }
@@ -861,36 +877,121 @@ fn slice_bytes(src: DomainBytes, begin: i64, end: i64) -> Result[DomainBytes, Di
     return Ok(out)
 }
 
-fn sort_unwind_infos_by_begin(src: DomainVec[ObjUnwindInfo], out: DomainVec[ObjUnwindInfo]) {
-    out.clear()
-    for i in 0..src.len() {
-        out.push(src.index_get(i))
-        let mut j = out.len() - 1
+struct ComdatFuncRange {
+    begin_offset: i64,
+    end_offset: i64,
+    primary_sym_idx: i64,
+    unwind_idx: i64,
+}
+
+fn is_text_func_sym(sym: stage1.direct_common.direct_obj.ObjSymDef) -> bool {
+    return match sym.section {
+        ObjSection.Text => match sym.kind {
+            ObjSymKind.LocalFunc => true,
+            ObjSymKind.GlobalFunc => true,
+            ObjSymKind.WeakFunc => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn sort_comdat_ranges(ranges: DomainVec[ComdatFuncRange]) {
+    let mut i = 1
+    while i < ranges.len() {
+        let mut j = i
         while j > 0 {
-            let prev = out.index_get(j - 1)
-            let curr = out.index_get(j)
+            let prev = ranges.index_get(j - 1)
+            let curr = ranges.index_get(j)
             if curr.begin_offset >= prev.begin_offset { break }
-            let mut m_out = out
-            m_out.index_set(j - 1, curr)
-            m_out.index_set(j, prev)
+            let mut m_r = ranges
+            m_r.index_set(j - 1, curr)
+            m_r.index_set(j, prev)
             j -= 1
         }
+        i += 1
     }
 }
 
 // Emit a Windows x86_64 PE/COFF object with per-function COMDAT `.text$<fn>`,
 // associative `.xdata$<fn>` and `.pdata$<fn>` sections (safe under MSVC `/OPT:REF`
-// and `/OPT:ICF`), plus optional COFF Weak External symbol records.
+// and `/OPT:ICF`), leaf functions without SEH metadata, export aliases at the
+// same range (primary leader emitted first), plus optional COFF Weak Externals.
 pub fn emit_win64_coff_comdat_object(
     unit: ObjUnit,
     weak_externals: DomainVec[CoffWeakExternal],
 ) -> Result[DomainBytes, DirectError] {
-    if unit.unwind_infos.len() == 0 {
-        return Err(DirectError.Encode("win64 COMDAT emitter requires unwind_infos"))
+    let ranges = DomainVec[ComdatFuncRange].new()
+    defer ranges.drop()
+
+    // 1. Seed ranges from all unwind_infos.
+    for ui in 0..unit.unwind_infos.len() {
+        let info = unit.unwind_infos.index_get(ui)
+        let sidx = u32_to_i64(info.func_sym_id)
+        if sidx < 0 || sidx >= unit.syms.len() {
+            return Err(DirectError.Encode("win64 COMDAT func_sym_id out of range"))
+        }
+        let sym = unit.syms.index_get(sidx)
+        if !is_text_func_sym(sym) {
+            return Err(DirectError.Encode("win64 COMDAT unwind func_sym_id must refer to a .text function"))
+        }
+        if info.begin_offset < 0 || info.end_offset <= info.begin_offset || info.end_offset > unit.text.len() {
+            return Err(DirectError.Encode("win64 COMDAT function range out of bounds"))
+        }
+        if sym.offset != info.begin_offset {
+            return Err(DirectError.Encode("win64 COMDAT unwind primary symbol offset disagrees with begin_offset"))
+        }
+        ranges.push(ComdatFuncRange {
+            begin_offset: info.begin_offset,
+            end_offset: info.end_offset,
+            primary_sym_idx: sidx,
+            unwind_idx: ui,
+        })
     }
-    let sorted_infos = DomainVec[ObjUnwindInfo].new()
-    defer sorted_infos.drop()
-    sort_unwind_infos_by_begin(unit.unwind_infos, sorted_infos)
+
+    // 2. Include leaf functions (defined .text function symbols without unwind records).
+    for si in 0..unit.syms.len() {
+        let sym = unit.syms.index_get(si)
+        if !is_text_func_sym(sym) { continue }
+        if sym.offset < 0 || sym.size < 0 || sym.offset > unit.text.len() || sym.size > unit.text.len() - sym.offset {
+            return Err(DirectError.Encode("win64 COMDAT function symbol range out of bounds"))
+        }
+        let mut covered = false
+        for ri in 0..ranges.len() {
+            let r = ranges.index_get(ri)
+            if sym.offset >= r.begin_offset && sym.offset < r.end_offset {
+                if sym.size > 0 && sym.offset + sym.size > r.end_offset {
+                    return Err(DirectError.Encode("win64 COMDAT function ranges overlap"))
+                }
+                covered = true
+                break
+            }
+        }
+        if !covered {
+            if sym.size <= 0 {
+                return Err(DirectError.Encode("win64 COMDAT leaf function requires positive size"))
+            }
+            ranges.push(ComdatFuncRange {
+                begin_offset: sym.offset,
+                end_offset: sym.offset + sym.size,
+                primary_sym_idx: si,
+                unwind_idx: -1,
+            })
+        }
+    }
+
+    if ranges.len() == 0 {
+        return Err(DirectError.Encode("win64 COMDAT emitter requires at least one function"))
+    }
+    sort_comdat_ranges(ranges)
+    let mut prev_end: i64 = -1
+    for ri in 0..ranges.len() {
+        let r = ranges.index_get(ri)
+        if prev_end >= 0 && r.begin_offset < prev_end {
+            return Err(DirectError.Encode("win64 COMDAT function ranges overlap"))
+        }
+        prev_end = r.end_offset
+    }
 
     let empty_text = DomainBytes.try_with_capacity(0) catch {
         return Err(DirectError.Encode("oom coff empty text"))
@@ -932,50 +1033,43 @@ pub fn emit_win64_coff_comdat_object(
     let text_relocs = DomainVec[ElfRelocation].new()
     defer text_relocs.drop()
     convert_relocs(unit, unit.text_relocs, text_relocs)?
+    let reloc_claimed = DomainVec[bool].new()
+    defer reloc_claimed.drop()
+    for _ in 0..text_relocs.len() {
+        reloc_claimed.push(false)
+    }
 
-    let mut prev_end: i64 = -1
-    for i in 0..sorted_infos.len() {
-        let info = sorted_infos.index_get(i)
-        let sidx = u32_to_i64(info.func_sym_id)
-        if sidx < 0 || sidx >= unit.syms.len() {
-            return Err(DirectError.Encode("win64 COMDAT func_sym_id out of range"))
-        }
-        if info.begin_offset < 0 || info.end_offset <= info.begin_offset || info.end_offset > unit.text.len() {
-            return Err(DirectError.Encode("win64 COMDAT function range out of bounds"))
-        }
-        if prev_end >= 0 && info.begin_offset < prev_end {
-            return Err(DirectError.Encode("win64 COMDAT function ranges overlap"))
-        }
-        prev_end = info.end_offset
-        let sym = unit.syms.index_get(sidx)
-        let fn_name = sym.name
-        let fn_size = info.end_offset - info.begin_offset
+    for i in 0..ranges.len() {
+        let r = ranges.index_get(i)
+        let primary_sym = unit.syms.index_get(r.primary_sym_idx)
+        let fn_name = primary_sym.name
+        let fn_size = r.end_offset - r.begin_offset
         let text_sec_name = ".text$" + fn_name
-        let xdata_sec_name = ".xdata$" + fn_name
-        let pdata_sec_name = ".pdata$" + fn_name
-        let text_sel: u8 = if obj_sym_is_weak(sym.kind) {
+        let text_sel: u8 = if obj_sym_is_weak(primary_sym.kind) {
             IMAGE_COMDAT_SELECT_ANY
         } else {
             IMAGE_COMDAT_SELECT_NODUPLICATES
         }
 
         // 1. `.text$<fn>` COMDAT section
-        let fn_bytes = slice_bytes(unit.text, info.begin_offset, info.end_offset)?
+        let fn_bytes = slice_bytes(unit.text, r.begin_offset, r.end_offset)?
         let fn_relocs = DomainVec[ElfRelocation].new()
         for ri in 0..text_relocs.len() {
             let rel = text_relocs.index_get(ri)
-            if rel.offset >= info.begin_offset && rel.offset < info.end_offset {
+            if rel.offset >= r.begin_offset && rel.offset < r.end_offset {
                 if rel.target == ".text" {
                     fn_bytes.drop()
                     fn_relocs.drop()
                     return Err(DirectError.Encode("win64 COMDAT cannot rebase section-relative .text relocation"))
                 }
                 fn_relocs.push(ElfRelocation {
-                    offset: rel.offset - info.begin_offset,
+                    offset: rel.offset - r.begin_offset,
                     target: rel.target,
                     kind: rel.kind,
                     addend: rel.addend,
                 })
+                let mut m_rc = reloc_claimed
+                m_rc.index_set(ri, true)
             }
         }
         owned.push(ComdatOwnedBuf { buf: fn_bytes, relocs: fn_relocs })
@@ -987,62 +1081,93 @@ pub fn emit_win64_coff_comdat_object(
             relocations: fn_relocs,
             comdat: Some(CoffComdatSpec { selection: text_sel, assoc_section: "", checksum: 0 }),
         })
+        // Primary COMDAT leader symbol FIRST (offset 0 in `.text$<fn>`).
         defs.push(CoffSymbolDef {
             name: fn_name,
             section: text_sec_name,
             offset: 0,
             size: fn_size,
             kind: ELF_FUNC,
-            is_local: obj_sym_is_local(sym.kind),
+            is_local: obj_sym_is_local(primary_sym.kind),
         })
-
-        // 2. `.xdata$<fn>` associative COMDAT section
-        let fn_xdata = DomainBytes.try_with_capacity(32) catch {
-            return Err(DirectError.Encode("oom win64 COMDAT xdata"))
-        }
-        let xdata_relocs = DomainVec[ElfRelocation].new()
-        owned.push(ComdatOwnedBuf { buf: fn_xdata, relocs: xdata_relocs })
-        encode_win64_single_unwind_info(unit, info, codes, derived_ops, sorted_ops, fn_xdata)?
-        extras.push(CoffExtraSection {
-            name: xdata_sec_name,
-            flags: ELF_ALLOC,
-            alignment: 4,
-            data: fn_xdata,
-            relocations: xdata_relocs,
-            comdat: Some(CoffComdatSpec {
-                selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE,
-                assoc_section: text_sec_name,
-                checksum: 0,
-            }),
-        })
-
-        // 3. `.pdata$<fn>` associative COMDAT section (12-byte RUNTIME_FUNCTION)
-        let fn_pdata = DomainBytes.try_with_capacity(12) catch {
-            return Err(DirectError.Encode("oom win64 COMDAT pdata"))
-        }
-        for _ in 0..12 {
-            fn_pdata.push_byte(0) catch {
-                fn_pdata.drop()
-                return Err(DirectError.Encode("oom win64 COMDAT pdata zero"))
+        // Emit all alias / secondary function symbols falling in this range with rebased offsets.
+        for si in 0..unit.syms.len() {
+            if si == r.primary_sym_idx { continue }
+            let asym = unit.syms.index_get(si)
+            if !is_text_func_sym(asym) { continue }
+            if asym.offset >= r.begin_offset && asym.offset < r.end_offset {
+                let rebased = asym.offset - r.begin_offset
+                let asize = if asym.size == 0 && asym.offset == r.begin_offset { fn_size } else { asym.size }
+                defs.push(CoffSymbolDef {
+                    name: asym.name,
+                    section: text_sec_name,
+                    offset: rebased,
+                    size: asize,
+                    kind: ELF_FUNC,
+                    is_local: obj_sym_is_local(asym.kind),
+                })
             }
         }
-        let pdata_relocs = DomainVec[ElfRelocation].new()
-        pdata_relocs.push(ElfRelocation { offset: 0, target: text_sec_name, kind: R_X86_64_32, addend: 0 })
-        pdata_relocs.push(ElfRelocation { offset: 4, target: text_sec_name, kind: R_X86_64_32, addend: fn_size })
-        pdata_relocs.push(ElfRelocation { offset: 8, target: xdata_sec_name, kind: R_X86_64_32, addend: 0 })
-        owned.push(ComdatOwnedBuf { buf: fn_pdata, relocs: pdata_relocs })
-        extras.push(CoffExtraSection {
-            name: pdata_sec_name,
-            flags: ELF_ALLOC,
-            alignment: 4,
-            data: fn_pdata,
-            relocations: pdata_relocs,
-            comdat: Some(CoffComdatSpec {
-                selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE,
-                assoc_section: text_sec_name,
-                checksum: 0,
-            }),
-        })
+
+        // 2 & 3. Associative `.xdata$<fn>` and `.pdata$<fn>` when SEH metadata exists.
+        if r.unwind_idx >= 0 {
+            let info = unit.unwind_infos.index_get(r.unwind_idx)
+            let xdata_sec_name = ".xdata$" + fn_name
+            let pdata_sec_name = ".pdata$" + fn_name
+
+            let fn_xdata = DomainBytes.try_with_capacity(32) catch {
+                return Err(DirectError.Encode("oom win64 COMDAT xdata"))
+            }
+            let xdata_relocs = DomainVec[ElfRelocation].new()
+            owned.push(ComdatOwnedBuf { buf: fn_xdata, relocs: xdata_relocs })
+            encode_win64_single_unwind_info(unit, info, codes, derived_ops, sorted_ops, fn_xdata)?
+            extras.push(CoffExtraSection {
+                name: xdata_sec_name,
+                flags: ELF_ALLOC,
+                alignment: 4,
+                data: fn_xdata,
+                relocations: xdata_relocs,
+                comdat: Some(CoffComdatSpec {
+                    selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE,
+                    assoc_section: text_sec_name,
+                    checksum: 0,
+                }),
+            })
+
+            let fn_pdata = DomainBytes.try_with_capacity(12) catch {
+                return Err(DirectError.Encode("oom win64 COMDAT pdata"))
+            }
+            for _ in 0..12 {
+                fn_pdata.push_byte(0) catch {
+                    fn_pdata.drop()
+                    return Err(DirectError.Encode("oom win64 COMDAT pdata zero"))
+                }
+            }
+            let pdata_relocs = DomainVec[ElfRelocation].new()
+            pdata_relocs.push(ElfRelocation { offset: 0, target: text_sec_name, kind: R_X86_64_32, addend: 0 })
+            pdata_relocs.push(ElfRelocation { offset: 4, target: text_sec_name, kind: R_X86_64_32, addend: fn_size })
+            pdata_relocs.push(ElfRelocation { offset: 8, target: xdata_sec_name, kind: R_X86_64_32, addend: 0 })
+            owned.push(ComdatOwnedBuf { buf: fn_pdata, relocs: pdata_relocs })
+            extras.push(CoffExtraSection {
+                name: pdata_sec_name,
+                flags: ELF_ALLOC,
+                alignment: 4,
+                data: fn_pdata,
+                relocations: pdata_relocs,
+                comdat: Some(CoffComdatSpec {
+                    selection: IMAGE_COMDAT_SELECT_ASSOCIATIVE,
+                    assoc_section: text_sec_name,
+                    checksum: 0,
+                }),
+            })
+        }
+    }
+
+    // Fail closed if any .text relocation was orphaned outside all emitted function ranges.
+    for ri in 0..reloc_claimed.len() {
+        if !reloc_claimed.index_get(ri) {
+            return Err(DirectError.Encode("win64 COMDAT orphaned .text relocation outside function ranges"))
+        }
     }
 
     // Collect non-function symbols (externs, rodata/data definitions).
