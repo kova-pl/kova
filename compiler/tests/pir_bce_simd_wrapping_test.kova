@@ -49,8 +49,8 @@ fn mk_inst(opcode: u16, result_id: u32, type_id: u32, op0: u32, op1: u32, op2: u
 //       }
 //   }
 // Returns (simd_load_flags, cond_add_flags) after running cbpir_opt_bce_pool.
-fn run_simd_while_bce_cfg(elem_kind: u8, idx_kind: u8, head_offset: u64, step: u64,
-                          mutate_buf: bool) -> (u16, u16) {
+fn run_simd_while_bce_cfg_full(elem_kind: u8, idx_kind: u8, head_offset: u64, step: u64,
+                               mutate_buf: bool, mutate_n: bool) -> (u16, u16) {
     let pool = match CbpirInternPool.create() {
         Ok(p) => p,
         Err(_) => { assert(false); return (0, 0) },
@@ -115,6 +115,13 @@ fn run_simd_while_bce_cfg(elem_kind: u8, idx_kind: u8, head_offset: u64, step: u
     pool.extra_u32.push(CBPIR_XTAG_VALUE)
     pool.extra_u32.push(19)
 
+    // 5b) optional set(n_sym, const=0)
+    let set_n_extra = builtin.truncate[u32](pool.extra_u32.len())
+    pool.extra_u32.push(CBPIR_XTAG_SYM)
+    pool.extra_u32.push(n_sym)
+    pool.extra_u32.push(CBPIR_XTAG_VALUE)
+    pool.extra_u32.push(19)
+
     // 6) while(cond=9, body_blk=1)
     let while_extra = builtin.truncate[u32](pool.extra_u32.len())
     pool.extra_u32.push(CBPIR_XTAG_VALUE)
@@ -129,11 +136,11 @@ fn run_simd_while_bce_cfg(elem_kind: u8, idx_kind: u8, head_offset: u64, step: u
 
     let b1_start = builtin.truncate[u32](pool.extra_u32.len())
     pool.extra_u32.push(13) // expr_stmt(simd.load)
-    if mutate_buf {
-        pool.extra_u32.push(20) // set buf
+    if mutate_buf || mutate_n {
+        pool.extra_u32.push(20) // set buf or set n
     }
     pool.extra_u32.push(17) // set pos
-    let b1_len: u32 = if mutate_buf { 3 } else { 2 }
+    let b1_len: u32 = if mutate_buf || mutate_n { 3 } else { 2 }
 
     // Instructions (local result_id = 0..18, plus optional 19..20)
     pool.insts.push(mk_inst(CBPIR_OP_VAR, 0, tid_slice, buf_sym, 0, 0))
@@ -162,6 +169,10 @@ fn run_simd_while_bce_cfg(elem_kind: u8, idx_kind: u8, head_offset: u64, step: u
     if mutate_buf {
         pool.insts.push(mk_inst(CBPIR_OP_VAR, 19, tid_slice, buf_sym, 0, 0))
         pool.insts.push(mk_inst(CBPIR_OP_SET, 20, tid_void, set_buf_extra, 4, 0))
+    } else if mutate_n {
+        pool.consts.push(CbpirConst { bits_or_off: 0x7fffffffffffffff, len_or_hi: 0, type_id: tid_idx })
+        pool.insts.push(mk_inst(CBPIR_OP_CONST, 19, tid_idx, 4, CBPIR_CONST_INT, 0))
+        pool.insts.push(mk_inst(CBPIR_OP_SET, 20, tid_void, set_n_extra, 4, 0))
     }
 
     pool.blocks.push(CbpirBlock {
@@ -191,6 +202,11 @@ fn run_simd_while_bce_cfg(elem_kind: u8, idx_kind: u8, head_offset: u64, step: u
     let simd_flags = pool.insts.index_get(simd_load_gi).flags
     let add_flags = pool.insts.index_get(cond_add_gi).flags
     return (simd_flags, add_flags)
+}
+
+fn run_simd_while_bce_cfg(elem_kind: u8, idx_kind: u8, head_offset: u64, step: u64,
+                          mutate_buf: bool) -> (u16, u16) {
+    return run_simd_while_bce_cfg_full(elem_kind, idx_kind, head_offset, step, mutate_buf, false)
 }
 
 fn run_simd_while_bce(head_offset: u64, step: u64) -> (u16, u16) {
@@ -380,6 +396,14 @@ fn test_m2_bug2_zst_slice_does_not_stamp_no_overflow() {
 fn test_m2_bug2_mutated_slice_does_not_stamp_no_overflow() {
     let (_, add_flags) = run_simd_while_bce_cfg(CBPIR_TY_U8, CBPIR_TY_U64, 16, 16, true)
     assert((add_flags & CBPIR_FLAG_NO_OVERFLOW) == 0, f"mutated buf add={add_flags}")
+}
+
+@test
+fn test_m2_bug2_mutated_cached_len_does_not_stamp_no_overflow() {
+    // Trigger: n = buf.len(); while pos + 16 <= n { ... n = I64_MAX; pos = pos.wrapping_add(16) }
+    // Even though buf is unmutated, mutating cached n invalidates the NO_OVERFLOW proof.
+    let (_, add_flags) = run_simd_while_bce_cfg_full(CBPIR_TY_U8, CBPIR_TY_U64, 16, 16, false, true)
+    assert((add_flags & CBPIR_FLAG_NO_OVERFLOW) == 0, f"mutated cached n add={add_flags}")
 }
 
 @test

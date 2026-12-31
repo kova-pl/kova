@@ -123,6 +123,7 @@ struct ObWhileIv {
     cond_add_gi: i64,
     cond_add_offset: i64,
     rhs_term: ObTerm,
+    rhs_sym: u32,
     rhs_is_slice_len: bool,
 }
 
@@ -1687,7 +1688,7 @@ fn ob_term_slice_len_bound(env: ObEnv, term: ObTerm) -> ObTerm {
 fn ob_none_while_iv() -> ObWhileIv {
     return ObWhileIv {
         valid: false, iv_sym: CBPIR_NONE, iv_tid: CBPIR_NONE, strict_upper: false,
-        head_slack: 0, cond_add_gi: -1, cond_add_offset: 0, rhs_term: ob_term_none(), rhs_is_slice_len: false,
+        head_slack: 0, cond_add_gi: -1, cond_add_offset: 0, rhs_term: ob_term_none(), rhs_sym: CBPIR_NONE, rhs_is_slice_len: false,
     }
 }
 
@@ -1825,6 +1826,7 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
                 cond_add_gi: chosen.cond_add_gi,
                 cond_add_offset: chosen.cond_add_offset,
                 rhs_term: chosen.rhs_term,
+                rhs_sym: chosen.rhs_sym,
                 rhs_is_slice_len: chosen.rhs_is_slice_len,
             }
         }
@@ -1855,6 +1857,7 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
     let mut cond_add_gi: i64 = -1
     let mut cond_add_offset: i64 = 0
     let mut rhs_term = ob_term_none()
+    let mut rhs_sym: u32 = CBPIR_NONE
     let mut rhs_is_slice_len = false
     if la.offset > 0 && la.offset <= 1024 && ra.valid && ra.offset == 0 {
         let lins = pool.insts.index_get(li)
@@ -1864,6 +1867,7 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
                 cond_add_gi = li
                 cond_add_offset = la.offset
                 rhs_term = bound
+                rhs_sym = if ra.term.kind == OB_TERM_SYM { ra.term.id } else { CBPIR_NONE }
                 rhs_is_slice_len = true
             }
         }
@@ -1871,7 +1875,7 @@ fn ob_find_while_iv(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod, index: Dom
     return ObWhileIv {
         valid: true, iv_sym: la.term.id, iv_tid: la.tid, strict_upper: strict,
         head_slack: head_slack, cond_add_gi: cond_add_gi, cond_add_offset: cond_add_offset,
-        rhs_term: rhs_term, rhs_is_slice_len: rhs_is_slice_len,
+        rhs_term: rhs_term, rhs_sym: rhs_sym, rhs_is_slice_len: rhs_is_slice_len,
     }
 }
 
@@ -2706,7 +2710,9 @@ fn ob_handle_while_stmt(env: ObEnv, pool: CbpirInternPool, pod: CbpirPod,
         scan = ob_scan_iv_updates_blk(pool, pod, index, body_blk, iv.iv_sym, iv.head_slack, scan, 0)
     }
     let iv_ok = iv.valid && scan.bad_writes == 0 && scan.step1_count == 1
-    if iv_ok && iv.cond_add_gi >= 0 && iv.rhs_is_slice_len &&
+    let rhs_sym_ok = iv.rhs_sym == CBPIR_NONE ||
+        (!eff.mutated.contains(iv.rhs_sym) && !env.escaped.contains(iv.rhs_sym))
+    if iv_ok && iv.cond_add_gi >= 0 && iv.rhs_is_slice_len && rhs_sym_ok &&
        !eff.mutated.contains(iv.rhs_term.id) && !env.escaped.contains(iv.rhs_term.id) {
         if ob_prove_slack(env, ob_term_sym(iv.iv_sym), iv.rhs_term) >= 0 &&
            ob_rhs_bounded_for_add(env, pool, pod, iv) {

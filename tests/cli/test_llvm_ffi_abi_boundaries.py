@@ -1084,6 +1084,37 @@ fn main() {
             _compile_c_obj(self.cc, c_file, c_obj, opt="-O2")
             env = _build_env(work, self.kova)
 
+            ir = self._run_kova(["check", str(k_file), "--emit-llvm", "--opt=0"], work, env).stdout
+            # Narrow extension attrs must be preserved on indirect extern "C" calls:
+            # bool/u8/u16 zeroext, i8/i16 signext.
+            self.assertRegex(
+                ir,
+                r"call i64 %\w+\(i1 zeroext true, i8 zeroext -1, i16 zeroext -1, i8 signext (-1|%\w+), i16 signext (-1|%\w+)\)",
+                f"Expected zeroext/signext attrs on indirect C-ABI fnptr call:\n{ir}",
+            )
+
+            # Mismatched arity on indirect extern "C" fnptr call must be rejected.
+            bad_file = work / "c_abi_indirect_bad_arity.kova"
+            bad_file.write_text(
+                'package bad_arity\n'
+                'type NarrowCb = extern "C" fn(bool, u8, u16, i8, i16) -> i64\n'
+                'extern "C" fn c_get_narrow_cb() -> NarrowCb\n'
+                'fn main() {\n'
+                '    let cb: NarrowCb = unsafe { c_get_narrow_cb() }\n'
+                '    let _ = unsafe { cb(true, 1) }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            bad_res = subprocess.run(
+                [str(self.kova), "check", str(bad_file)],
+                cwd=work,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(bad_res.returncode, 0, "mismatched-arity C-ABI fnptr call must be rejected")
+
             for opt in ("0", "2", "3"):
                 out_bin = work / f"narrow_cb_O{opt}{EXE}"
                 self._run_kova(

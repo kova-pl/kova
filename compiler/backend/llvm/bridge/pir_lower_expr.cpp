@@ -1616,13 +1616,11 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
             err = "cbpir: c-abi fnptr argument count mismatch"; return false;
         }
         llvm::SmallVector<llvm::Value*, 12> call_args;
-        llvm::SmallVector<bool, 12> arg_signed;
-        auto push_arg = [&](llvm::Value* v, bool s = false) { call_args.push_back(v); arg_signed.push_back(s); };
         PirPlace sret_slot{};
         if (ret_abi.mode == CAbiPass::Sret) {
             sret_slot = alloc_local(fctx, c_ret_tid, err, "cabi.sret");
             if (!sret_slot.ptr) return false;
-            push_arg(sret_slot.ptr);
+            call_args.push_back(sret_slot.ptr);
         }
         const bool ret_is_text = ret_abi.is_text;
         const CAbiFamily fam = c_abi_family();
@@ -1646,9 +1644,13 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                                   : emit_string_as_cstr(fctx, av, p, err))) {
                     return false;
                 }
-                push_arg(p);
+                call_args.push_back(p);
             } else if (pa.enum_tag_ty) {
-                push_arg(builder_.CreateExtractValue(av.v, {0u}));
+                llvm::Value* tag = builder_.CreateExtractValue(av.v, {0u});
+                if (tag->getType() != pa.enum_tag_ty) {
+                    tag = builder_.CreateIntCast(tag, pa.enum_tag_ty, false);
+                }
+                call_args.push_back(tag);
             } else if (pa.mode != CAbiPass::Direct) {
                 uint64_t al = (pa.mode == CAbiPass::Byval)
                                   ? (fam == CAbiFamily::SysV ? std::max<uint64_t>(8u, pa.layout.align)
@@ -1658,9 +1660,9 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 if (!vty) return false;
                 llvm::Value* slot = create_entry_alloca(fctx, vty, al, "cabi.arg");
                 builder_.CreateAlignedStore(av.v, slot, llvm::Align(al));
-                push_arg(slot);
+                call_args.push_back(slot);
             } else if (pa.pieces.size() == 1u && av.v && pa.pieces[0].llvm_ty == av.v->getType()) {
-                push_arg(av.v, types_.is_integer(av.type_id) && !types_.is_unsigned(av.type_id));
+                call_args.push_back(av.v);
             } else if (!pa.pieces.empty()) {
                 uint64_t buf_sz = pa.layout.size;
                 for (const auto& pc : pa.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
@@ -1669,9 +1671,8 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
                 llvm::Value* slot = create_entry_alloca(fctx, buf_ty, al, "cabi.pack");
                 builder_.CreateAlignedStore(llvm::ConstantAggregateZero::get(buf_ty), slot, llvm::Align(al));
                 builder_.CreateAlignedStore(av.v, slot, llvm::Align(pa.layout.align));
-                const bool psigned = pa.pieces.size() == 1u && pa.extend == llvm::Attribute::SExt;
                 for (const auto& pc : pa.pieces) {
-                    push_arg(builder_.CreateAlignedLoad(pc.llvm_ty, gep_off(slot, pc.offset), llvm::Align(1)), psigned);
+                    call_args.push_back(builder_.CreateAlignedLoad(pc.llvm_ty, gep_off(slot, pc.offset), llvm::Align(1)));
                 }
             }
         }
@@ -1682,7 +1683,7 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
             llvm::Type* ety = expected_ft->getParamType(pi);
             if (call_args[pi]->getType() == ety) continue;
             if (call_args[pi]->getType()->isIntegerTy() && ety->isIntegerTy()) {
-                call_args[pi] = builder_.CreateIntCast(call_args[pi], ety, arg_signed[pi]);
+                call_args[pi] = builder_.CreateIntCast(call_args[pi], ety, false);
             } else if (call_args[pi]->getType()->isPointerTy() && ety->isIntegerTy()) {
                 call_args[pi] = builder_.CreatePtrToInt(call_args[pi], ety);
             } else if (call_args[pi]->getType()->isIntegerTy() && ety->isPointerTy()) {
