@@ -1,0 +1,140 @@
+//! Offline collector for completed, generation-scoped scheduler windows.
+package kova_stage1
+
+import std.collections.{Vec}
+import std.obs.fairness.{FairnessWindow, FairnessPolicy, FairnessState, FairnessFinding,
+    empty_state, evaluate_fairness, CONVOY, INEFFECTIVE_YIELD, LockSample, capacity_report}
+import std.obs.signals.{Reading, UnknownReason, SignalRegistry, ManagerSignals, RegistryErr, RegistrySnapshot}
+import std.obs.capacity.{CapacityPolicy, CapacityWindow, CapacityReport}
+import std.obs.capture_index.{row_numbers, radix_word, TaskKey, same_task, ResourceKey, same_resource}
+
+pub struct LockWait {
+    pub lock: ResourceKey, pub waiter: TaskKey, pub hold_gen: u64, pub start: u64, pub end: u64,
+}
+
+pub fn lock_window(lock: ResourceKey, end: u64, waits: []LockWait) -> Reading[LockSample] {
+    if lock.incarnation == 0 || end < 1000000000 { return Reading.Unknown(UnknownReason.Incomplete) }
+    let mut ns = Vec[u64].with_capacity(waits.len())
+    defer ns.drop()
+    let mut distinct = Vec[TaskKey].new()
+    defer distinct.drop()
+    for w in waits {
+        if !same_resource(lock,w.lock) || w.end <= end-1000000000 || w.end > end { continue }
+        if w.start > w.end || w.hold_gen == 0 || w.waiter.incarnation == 0 || w.waiter.task == 0 {
+            return Reading.Unknown(UnknownReason.Incomplete)
+        }
+        ns.push(w.end-w.start)
+        distinct.push(w.waiter)
+    }
+    if ns.len() == 0 { return Reading.Unknown(UnknownReason.Incomplete) }
+    let mut order = row_numbers(ns.len())
+    defer order.drop()
+    let mut tmp = row_numbers(ns.len())
+    defer tmp.drop()
+    let mut keys = Vec[u64].with_capacity(ns.len())
+    defer keys.drop()
+    for field in 0..3 {
+        keys.clear()
+        for t in distinct.as_slice() {
+            keys.push(if field == 0 { t.task } else if field == 1 { t.incarnation } else { t.process })
+        }
+        radix_word(order.as_mut_slice(),tmp.as_mut_slice(),keys.as_slice())
+    }
+    let mut count: u64 = 1
+    let sorted = order.as_slice()
+    for i in 1..sorted.len() {
+        if !same_task(distinct.as_slice()[sorted[i-1]],distinct.as_slice()[sorted[i]]) { count += 1 }
+    }
+    radix_word(order.as_mut_slice(),tmp.as_mut_slice(),ns.as_slice())
+    let rank = ns.len()-ns.len()/20-1
+    return Reading.Known(LockSample { completed: builtin.lossy_to[u64](ns.len()),
+        distinct: count, p95_ns: ns.as_slice()[order.as_slice()[rank]],
+        horizon_ns: 1000000000 })
+}
+
+pub struct FairnessEntry {
+    pub kind: u16, pub subject: u64, pub incarnation: u64, pub state: FairnessState,
+    pub sent: bool, pub last_sent: u64,
+}
+
+pub struct FairnessCollector {
+    pub entries: Vec[FairnessEntry],
+    pub emitted: i64, pub aggregated: i64, pub truncation: String,
+    pub counts: [3]i64,
+}
+
+pub fn new_collector() -> FairnessCollector {
+    return FairnessCollector { entries: Vec[FairnessEntry].new(), emitted: 0,
+        aggregated: 0, truncation: "", counts: [0; 3] }
+}
+
+fn subject_class(kind: u16) -> i64 {
+    if kind <= INEFFECTIVE_YIELD { return 0 }
+    if kind == CONVOY { return 1 }
+    return 2
+}
+
+impl FairnessCollector {
+    pub fn begin_evaluation(mut self, now: u64) {
+        self.emitted = 0
+        self.aggregated = 0
+        self.truncation = ""
+        let mut i = self.entries.len()
+        while i > 0 {
+            i -= 1
+            let e = self.entries.as_slice()[i]
+            if now > e.state.last_end && now-e.state.last_end > 5000000000 {
+                self.counts[subject_class(e.kind)] -= 1
+                let _ = self.entries.swap_remove(i)
+            }
+        }
+    }
+
+    pub fn observe(mut self, kind: u16, w: FairnessWindow, policy: FairnessPolicy) -> Option[FairnessFinding] {
+        let class = subject_class(kind)
+        let mut i = self.entries.len()
+        while i > 0 {
+            let e = self.entries.as_slice()[i-1]
+            if e.kind == kind && e.subject == w.subject && e.incarnation == w.incarnation { break }
+            i -= 1
+        }
+        if i == 0 {
+            if self.counts[class] >= 4096 {
+                self.aggregated += 1
+                self.truncation = "active_class_limit"
+                return None
+            }
+            self.entries.push(FairnessEntry { kind: kind, subject: w.subject, incarnation: w.incarnation,
+                state: empty_state(), sent: false, last_sent: 0 })
+            self.counts[class] += 1
+            i = self.entries.len()
+        }
+        let mut entry = self.entries.as_slice()[i-1]
+        if entry.state.generation != w.generation { entry.sent = false }
+        let f = evaluate_fairness(kind,w,policy,mut entry.state)
+        let duplicate = entry.sent && w.end_ns >= entry.last_sent && w.end_ns-entry.last_sent < 5000000000
+        let emit = f.active && !duplicate && self.emitted < 128
+        if emit {
+            self.emitted += 1
+            entry.sent = true
+            entry.last_sent = w.end_ns
+        } else if f.active && !duplicate {
+            self.aggregated += 1
+            self.truncation = "evaluation_limit"
+        }
+        self.entries.as_mut_slice()[i-1] = entry
+        if emit { return Some(move f) }
+        f.evidence.drop()
+        return None
+    }
+}
+
+pub fn pressure_snapshot(mut registry: SignalRegistry, samples: []ManagerSignals, end: u64) -> Result[RegistrySnapshot, RegistryErr] {
+    if samples.len() != 7 { return Err(RegistryErr.UnknownSource) }
+    for i in 0..7 { registry.record(builtin.lossy_to[u64](i+1),samples[i])? }
+    return Ok(registry.snapshot(end))
+}
+
+pub fn collector_capacity(policy: CapacityPolicy, windows: []CapacityWindow, now: u64) -> CapacityReport {
+    return capacity_report(policy,windows,now)
+}

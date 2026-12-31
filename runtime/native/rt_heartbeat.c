@@ -148,6 +148,18 @@ void keel_carrier_hb128_record_io_poll(keel_carrier_heartbeat_128b_t* slot,
     }
 }
 
+/* Classify existing deltas without publishing another sample. Divide the
+ * two addends separately so even a 65-bit sum is compared exactly. */
+static int32_t classify_poll(uint64_t tasks, uint64_t zero, uint64_t empty,
+                             uint64_t median, uint32_t carriers) {
+    uint64_t groups = zero / 16u + empty / 16u + (zero % 16u + empty % 16u) / 16u;
+    if (groups >= 4u && groups >= tasks)
+        return KEEL_WD_STATE_HIGH_EMPTY_SPIN;
+    if (carriers >= 2u && tasks >= 256u && tasks / 4u >= (median ? median : 1u))
+        return KEEL_WD_STATE_CARRIER_LOAD_SKEW;
+    return KEEL_WD_STATE_RUNNING;
+}
+
 int32_t keel_carrier_hb128_record_poll(keel_carrier_heartbeat_128b_t* slot,
                                        uint64_t tasks_delta,
                                        uint64_t zero_timeout_delta,
@@ -162,17 +174,8 @@ int32_t keel_carrier_hb128_record_poll(keel_carrier_heartbeat_128b_t* slot,
         uint64_t e = atomic_load_explicit(&slot->io_poll_empty_wake_total, memory_order_relaxed);
         atomic_store_explicit(&slot->io_poll_empty_wake_total, e + empty_wake_delta, memory_order_relaxed);
     }
-    uint64_t empty_polls = zero_timeout_delta + empty_wake_delta;
-    if (empty_polls >= 64u && (tasks_delta == 0u || empty_polls >= tasks_delta * 16u)) {
-        return KEEL_WD_STATE_HIGH_EMPTY_SPIN;
-    }
-    if (active_carriers >= 2u && tasks_delta >= 256u) {
-        uint64_t base = peer_median_tasks_delta > 0u ? peer_median_tasks_delta : 1u;
-        if (tasks_delta >= base * 4u) {
-            return KEEL_WD_STATE_CARRIER_LOAD_SKEW;
-        }
-    }
-    return KEEL_WD_STATE_RUNNING;
+    return classify_poll(tasks_delta, zero_timeout_delta, empty_wake_delta,
+                         peer_median_tasks_delta, active_carriers);
 }
 
 /* One writer per physical carrier. Odd generations invalidate a sample
