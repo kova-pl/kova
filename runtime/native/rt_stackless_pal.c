@@ -32,12 +32,28 @@ typedef struct sl_task_slab_bucket {
 
 _Static_assert(_Alignof(sl_task_slab_bucket_t) == 64, "slab bucket cacheline alignment");
 
+typedef struct sl_task_slab_ext_mag {
+    _Alignas(64) keel_lightlock_t gate;
+    void* head;
+    size_t count;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t frees;
+    uint64_t refills;
+    uint64_t flushes;
+} sl_task_slab_ext_mag_t;
+
+_Static_assert(_Alignof(sl_task_slab_ext_mag_t) == 64, "ext mag cacheline alignment");
+
 typedef struct sl_task_slab_pool {
     void* ws_pool;
     uint64_t owner_tid;
     size_t num_buckets;
+    size_t num_ext_mags;
+    size_t ext_mag_mask;
     size_t allocation_bytes;
     sl_task_slab_bucket_t* buckets;
+    sl_task_slab_ext_mag_t* ext_mags;
     keel_lightlock_t spill_gate;
     void* spill_head;
     size_t spill_count;
@@ -108,7 +124,12 @@ typedef struct {
     bool isolated;
     _Atomic bool shutdown;
     bool draining, pump_sl, retiring, drained;
-    uint64_t owner, id, next, users, cleanup_failure, offloads;
+    uint64_t owner;
+    int64_t id;
+    uintptr_t next;
+    _Atomic uint64_t admission;
+    _Atomic uint64_t cleanup_failure;
+    _Atomic uint64_t offloads;
     keel_os_mutex_t* sl_gate;
 } sl_manager_view_t;
 
@@ -140,6 +161,10 @@ _Static_assert(sizeof(sl_manager_view_t) == KOVA_M_BYTES && _Alignof(sl_manager_
 CHECK_OFFSET(sl_manager_view_t, cpu_gate, M_CPU_GATE);
 CHECK_OFFSET(sl_manager_view_t, stackless, M_STACKLESS);
 CHECK_OFFSET(sl_manager_view_t, shutdown, M_SHUTDOWN);
+CHECK_OFFSET(sl_manager_view_t, id, M_ID);
+CHECK_OFFSET(sl_manager_view_t, admission, M_ADMISSION);
+CHECK_OFFSET(sl_manager_view_t, cleanup_failure, M_CLEANUP_FAILURE);
+CHECK_OFFSET(sl_manager_view_t, offloads, M_OFFLOADS);
 CHECK_OFFSET(sl_manager_view_t, sl_gate, M_SL_GATE);
 #undef CHECK_OFFSET
 
@@ -697,30 +722,88 @@ void* kova_sl_sched_raw_ptr(uintptr_t handle) {
 #define TASK_ALLOCATION(n) (TASK_PLATFORM_OFFSET(n) + sizeof(sl_task_platform_t))
 _Static_assert(TASK_ALLOCATION(KOVA_T_BYTES) == TASK_ALLOCATION(232), "preserve task allocation size");
 
+#define KEEL_TASK_SLAB_EXT_MAG_CAP 64u
+#define KEEL_TASK_SLAB_EXT_REFILL  32u
+#define KEEL_TASK_SLAB_EXT_FLUSH   32u
+
+static KEEL_THREAD_LOCAL uint8_t g_sl_ext_mag_tls_anchor;
+
+static size_t sl_next_pow2(size_t n) {
+    if (n <= 1u) return 1u;
+    size_t p = 1u;
+    while (p < n && p <= (SIZE_MAX >> 1)) {
+        p <<= 1;
+    }
+    return p;
+}
+
+static inline size_t sl_ext_mag_index(const sl_task_slab_pool_t* pool) {
+    uint64_t h = (uint64_t)(uintptr_t)&g_sl_ext_mag_tls_anchor;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return (size_t)(h & (uint64_t)pool->ext_mag_mask);
+}
+
+static void* sl_aligned_alloc_zero(size_t alignment, size_t bytes) {
+    void* ptr = NULL;
+#if defined(_WIN32)
+    ptr = _aligned_malloc(bytes, alignment);
+#else
+    if (posix_memalign(&ptr, alignment, bytes) != 0) ptr = NULL;
+#endif
+    if (ptr) memset(ptr, 0, bytes);
+    return ptr;
+}
+
+static void sl_aligned_free_mem(void* ptr) {
+    if (!ptr) return;
+#if defined(_WIN32)
+    _aligned_free(ptr);
+#else
+    free(ptr);
+#endif
+}
+
 static sl_task_slab_pool_t* sl_task_slab_pool_create(size_t workers, size_t allocation_bytes) {
     sl_task_slab_pool_t* pool = calloc(1, sizeof(*pool));
     if (!pool) return NULL;
     size_t num_buckets = workers ? workers : 1u;
     size_t bsize = num_buckets * sizeof(sl_task_slab_bucket_t);
-    void* buckets = NULL;
-#if defined(_WIN32)
-    buckets = _aligned_malloc(bsize, _Alignof(sl_task_slab_bucket_t));
-#else
-    if (posix_memalign(&buckets, _Alignof(sl_task_slab_bucket_t), bsize) != 0) buckets = NULL;
-#endif
+    void* buckets = sl_aligned_alloc_zero(_Alignof(sl_task_slab_bucket_t), bsize);
     if (!buckets) {
         free(pool);
         return NULL;
     }
-    memset(buckets, 0, bsize);
-    if (!keel_lightlock_init(&pool->spill_gate)) {
-#if defined(_WIN32)
-        _aligned_free(buckets);
-#else
-        free(buckets);
-#endif
+    size_t num_ext_mags = sl_next_pow2(num_buckets);
+    size_t msize = num_ext_mags * sizeof(sl_task_slab_ext_mag_t);
+    sl_task_slab_ext_mag_t* ext_mags =
+        (sl_task_slab_ext_mag_t*)sl_aligned_alloc_zero(_Alignof(sl_task_slab_ext_mag_t), msize);
+    if (!ext_mags) {
+        sl_aligned_free_mem(buckets);
         free(pool);
         return NULL;
+    }
+    if (!keel_lightlock_init(&pool->spill_gate)) {
+        sl_aligned_free_mem(ext_mags);
+        sl_aligned_free_mem(buckets);
+        free(pool);
+        return NULL;
+    }
+    for (size_t i = 0; i < num_ext_mags; ++i) {
+        if (!keel_lightlock_init(&ext_mags[i].gate)) {
+            while (i > 0u) {
+                --i;
+                keel_lightlock_destroy(&ext_mags[i].gate);
+            }
+            keel_lightlock_destroy(&pool->spill_gate);
+            sl_aligned_free_mem(ext_mags);
+            sl_aligned_free_mem(buckets);
+            free(pool);
+            return NULL;
+        }
     }
     pool->buckets = (sl_task_slab_bucket_t*)buckets;
     for (size_t i = 0; i < num_buckets; ++i) {
@@ -728,7 +811,10 @@ static sl_task_slab_pool_t* sl_task_slab_pool_create(size_t workers, size_t allo
         atomic_init(&pool->buckets[i].remote_count, 0u);
         atomic_init(&pool->buckets[i].remote_frees, 0u);
     }
+    pool->ext_mags = ext_mags;
     pool->num_buckets = num_buckets;
+    pool->num_ext_mags = num_ext_mags;
+    pool->ext_mag_mask = num_ext_mags - 1u;
     pool->allocation_bytes = allocation_bytes;
     pool->owner_tid = kova_core_os_thread_id();
     return pool;
@@ -767,6 +853,19 @@ static void sl_task_slab_pool_destroy(sl_task_slab_pool_t* pool) {
         drained += sl_free_task_chain(remote);
         atomic_store_explicit(&b->remote_count, 0u, memory_order_relaxed);
     }
+    if (pool->ext_mags) {
+        for (size_t i = 0; i < pool->num_ext_mags; ++i) {
+            sl_task_slab_ext_mag_t* m = &pool->ext_mags[i];
+            hits += m->hits;
+            misses += m->misses;
+            drained += sl_free_task_chain(m->head);
+            m->head = NULL;
+            m->count = 0u;
+            keel_lightlock_destroy(&m->gate);
+        }
+        sl_aligned_free_mem(pool->ext_mags);
+        pool->ext_mags = NULL;
+    }
     drained += sl_free_task_chain(pool->spill_head);
     pool->spill_head = NULL;
     pool->spill_count = 0;
@@ -776,11 +875,7 @@ static void sl_task_slab_pool_destroy(sl_task_slab_pool_t* pool) {
     if (remote_frees) atomic_fetch_add_explicit(&g_slab_remote_frees, remote_frees, memory_order_relaxed);
     if (drained) atomic_fetch_add_explicit(&g_slab_drain_frees, drained, memory_order_relaxed);
     keel_lightlock_destroy(&pool->spill_gate);
-#if defined(_WIN32)
-    _aligned_free(pool->buckets);
-#else
-    free(pool->buckets);
-#endif
+    sl_aligned_free_mem(pool->buckets);
     free(pool);
 }
 
@@ -911,6 +1006,83 @@ static sl_task_view_t* sl_task_slab_alloc_raw(sl_task_slab_pool_t* pool, int32_t
         ++b->misses;
         return NULL;
     }
+    if (pool->ext_mags && pool->num_ext_mags > 0u) {
+        sl_task_slab_ext_mag_t* m = &pool->ext_mags[sl_ext_mag_index(pool)];
+        keel_lightlock_lock(&m->gate);
+        if (m->head) {
+            sl_task_view_t* view = (sl_task_view_t*)m->head;
+            sl_task_platform_t* p = sl_task_platform_of(view);
+            m->head = p->slab_next;
+            --m->count;
+            ++m->hits;
+            keel_lightlock_unlock(&m->gate);
+            p->slab_next = NULL;
+            if (p->slab_in_cache != 1u) keel_rt_fatal_trap("corrupt task slab ext mag state");
+            p->slab_in_cache = 0u;
+            return view;
+        }
+        keel_lightlock_unlock(&m->gate);
+        /* Refill in a batch without nesting m->gate and pool->spill_gate. */
+        size_t got = 0;
+        void* batch = sl_spill_pop_batch(pool, KEEL_TASK_SLAB_EXT_REFILL, &got);
+        if (batch) {
+            sl_task_view_t* view = (sl_task_view_t*)batch;
+            sl_task_platform_t* p = sl_task_platform_of(view);
+            void* rest = p->slab_next;
+            size_t rest_n = got - 1u;
+            p->slab_next = NULL;
+            if (rest && rest_n > 0u) {
+                void* overflow = NULL;
+                void* overflow_tail = NULL;
+                size_t overflow_n = 0u;
+                keel_lightlock_lock(&m->gate);
+                size_t room = (m->count < KEEL_TASK_SLAB_EXT_MAG_CAP)
+                    ? (KEEL_TASK_SLAB_EXT_MAG_CAP - m->count)
+                    : 0u;
+                if (room == 0u) {
+                    overflow = rest;
+                    overflow_n = rest_n;
+                } else if (rest_n <= room) {
+                    void* rest_tail = rest;
+                    for (size_t i = 1u; i < rest_n; ++i) {
+                        rest_tail = sl_task_platform_of((sl_task_view_t*)rest_tail)->slab_next;
+                    }
+                    sl_task_platform_of((sl_task_view_t*)rest_tail)->slab_next = m->head;
+                    m->head = rest;
+                    m->count += rest_n;
+                    ++m->refills;
+                } else {
+                    void* keep_tail = rest;
+                    for (size_t i = 1u; i < room; ++i) {
+                        keep_tail = sl_task_platform_of((sl_task_view_t*)keep_tail)->slab_next;
+                    }
+                    overflow = sl_task_platform_of((sl_task_view_t*)keep_tail)->slab_next;
+                    overflow_n = rest_n - room;
+                    sl_task_platform_of((sl_task_view_t*)keep_tail)->slab_next = m->head;
+                    m->head = rest;
+                    m->count += room;
+                    ++m->refills;
+                }
+                ++m->hits;
+                keel_lightlock_unlock(&m->gate);
+                if (overflow) {
+                    overflow_tail = overflow;
+                    for (size_t i = 1u; i < overflow_n; ++i) {
+                        overflow_tail = sl_task_platform_of((sl_task_view_t*)overflow_tail)->slab_next;
+                    }
+                    sl_task_platform_of((sl_task_view_t*)overflow_tail)->slab_next = NULL;
+                    sl_spill_push_chain(pool, overflow, overflow_tail, overflow_n);
+                }
+            } else {
+                atomic_fetch_add_explicit(&g_slab_hits, 1u, memory_order_relaxed);
+            }
+            if (p->slab_in_cache != 1u) keel_rt_fatal_trap("corrupt task slab spill state");
+            p->slab_in_cache = 0u;
+            return view;
+        }
+        atomic_fetch_add_explicit(&g_slab_misses, 1u, memory_order_relaxed);
+        return NULL;
+    }
     size_t got = 0;
     void* single = sl_spill_pop_batch(pool, 1u, &got);
     if (single) {
@@ -978,6 +1150,36 @@ static bool sl_task_slab_free_raw(sl_task_slab_pool_t* pool, sl_task_view_t* vie
                 return true;
             }
         }
+    }
+    if (owner_idx < 0 && pool->ext_mags && pool->num_ext_mags > 0u) {
+        sl_task_slab_ext_mag_t* m = &pool->ext_mags[sl_ext_mag_index(pool)];
+        void* flush_head = NULL;
+        void* flush_tail = NULL;
+        size_t flush_n = 0u;
+        keel_lightlock_lock(&m->gate);
+        if (m->count >= KEEL_TASK_SLAB_EXT_MAG_CAP && m->head) {
+            flush_head = m->head;
+            flush_tail = flush_head;
+            flush_n = 1u;
+            while (flush_n < KEEL_TASK_SLAB_EXT_FLUSH &&
+                   sl_task_platform_of((sl_task_view_t*)flush_tail)->slab_next) {
+                flush_tail = sl_task_platform_of((sl_task_view_t*)flush_tail)->slab_next;
+                ++flush_n;
+            }
+            m->head = sl_task_platform_of((sl_task_view_t*)flush_tail)->slab_next;
+            sl_task_platform_of((sl_task_view_t*)flush_tail)->slab_next = NULL;
+            m->count -= flush_n;
+            ++m->flushes;
+        }
+        p->slab_next = m->head;
+        m->head = view;
+        ++m->count;
+        ++m->frees;
+        keel_lightlock_unlock(&m->gate);
+        if (flush_head) {
+            sl_spill_push_chain(pool, flush_head, flush_tail, flush_n);
+        }
+        return true;
     }
     p->slab_next = NULL;
     sl_spill_push_chain(pool, view, view, 1u);
@@ -2032,6 +2234,9 @@ void* kova_vthread_alloc(size_t bytes) {
     view->sl_gate = &gates[1];
     atomic_init(&view->stackless, 0);
     atomic_init(&view->shutdown, false);
+    atomic_init(&view->admission, 0);
+    atomic_init(&view->cleanup_failure, 0);
+    atomic_init(&view->offloads, 0);
     return manager;
 }
 
@@ -2043,6 +2248,202 @@ void* kova_vthread_stackless_gate(void) {
 void* kova_vthread_registry(void) {
     static struct { int64_t last; uintptr_t bucket[64]; } registry;
     return &registry;
+}
+
+/* Lock-free generation-protected manager slot table. Hot-path handle lookup,
+ * acquire, and release never take a process-wide spinlock or per-manager mutex.
+ * Slots are cache-line padded so unrelated managers never false-share. */
+#define VT_MGR_SLOT_BITS        16u
+#define VT_MGR_MAX_SLOTS        (1u << VT_MGR_SLOT_BITS)
+#define VT_MGR_BLOCK_SLOTS      64u
+#define VT_MGR_MAX_BLOCKS       (VT_MGR_MAX_SLOTS / VT_MGR_BLOCK_SLOTS)
+#define VT_MGR_REF_MASK         0x1FFFFFFFULL
+#define VT_MGR_OPEN_BIT         (1ULL << 29)
+#define VT_MGR_REG_BIT          (1ULL << 30)
+#define VT_MGR_GEN_SHIFT        32u
+#define VT_MGR_MAX_GEN          0x7FFFFFFEULL
+#define VT_MGR_HANDLE_GEN_SHIFT VT_MGR_SLOT_BITS
+#define VT_MGR_HANDLE_IDX_MASK  ((uint64_t)(VT_MGR_MAX_SLOTS - 1u))
+
+typedef struct {
+    _Alignas(64) _Atomic uint64_t state;
+    _Atomic(void*) manager;
+} vt_mgr_reg_slot_t;
+
+_Static_assert(sizeof(vt_mgr_reg_slot_t) == 64, "manager registry slot cacheline stride");
+
+typedef struct {
+    vt_mgr_reg_slot_t slots[VT_MGR_BLOCK_SLOTS];
+} vt_mgr_reg_block_t;
+
+static _Atomic uint32_t g_vt_mgr_reg_gate;
+static _Atomic uint32_t g_vt_mgr_reg_count;
+static _Atomic(vt_mgr_reg_block_t*) g_vt_mgr_reg_blocks[VT_MGR_MAX_BLOCKS];
+
+static void vt_mgr_reg_lock(void) {
+    while (atomic_exchange_explicit(&g_vt_mgr_reg_gate, 1u, memory_order_acq_rel) != 0u) {
+        while (atomic_load_explicit(&g_vt_mgr_reg_gate, memory_order_relaxed) != 0u) {
+            keel_wait_spin_yield();
+        }
+    }
+}
+
+static void vt_mgr_reg_unlock(void) {
+    atomic_store_explicit(&g_vt_mgr_reg_gate, 0u, memory_order_release);
+}
+
+static vt_mgr_reg_slot_t* vt_mgr_reg_lookup_handle(int64_t handle, uint64_t* out_gen) {
+    if (handle <= 0) return NULL;
+    uint64_t raw = (uint64_t)handle;
+    uint64_t enc_idx = raw & VT_MGR_HANDLE_IDX_MASK;
+    uint64_t gen = raw >> VT_MGR_HANDLE_GEN_SHIFT;
+    if (enc_idx == 0ULL || gen == 0ULL || gen > VT_MGR_MAX_GEN) return NULL;
+    uint32_t idx = (uint32_t)(enc_idx - 1ULL);
+    if (idx >= atomic_load_explicit(&g_vt_mgr_reg_count, memory_order_acquire)) return NULL;
+    vt_mgr_reg_block_t* block = atomic_load_explicit(
+        &g_vt_mgr_reg_blocks[idx / VT_MGR_BLOCK_SLOTS], memory_order_acquire);
+    if (!block) return NULL;
+    if (out_gen) *out_gen = gen;
+    return &block->slots[idx % VT_MGR_BLOCK_SLOTS];
+}
+
+int64_t kova_vt_mgr_reg_insert(void* manager) {
+    if (!manager) return 0;
+    vt_mgr_reg_lock();
+    uint32_t count = atomic_load_explicit(&g_vt_mgr_reg_count, memory_order_relaxed);
+    for (uint32_t idx = 0u; idx < VT_MGR_MAX_SLOTS - 1u; ++idx) {
+        uint32_t blk_idx = idx / VT_MGR_BLOCK_SLOTS;
+        uint32_t slot_idx = idx % VT_MGR_BLOCK_SLOTS;
+        vt_mgr_reg_block_t* block = atomic_load_explicit(
+            &g_vt_mgr_reg_blocks[blk_idx], memory_order_relaxed);
+        if (!block) {
+            block = (vt_mgr_reg_block_t*)sl_aligned_alloc_zero(
+                _Alignof(vt_mgr_reg_slot_t), sizeof(vt_mgr_reg_block_t));
+            if (!block) {
+                vt_mgr_reg_unlock();
+                return 0;
+            }
+            atomic_store_explicit(&g_vt_mgr_reg_blocks[blk_idx], block, memory_order_release);
+        }
+        vt_mgr_reg_slot_t* slot = &block->slots[slot_idx];
+        uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+        uint64_t cur_gen = cur >> VT_MGR_GEN_SHIFT;
+        if (atomic_load_explicit(&slot->manager, memory_order_relaxed) == NULL &&
+            (cur & (VT_MGR_REG_BIT | VT_MGR_OPEN_BIT | VT_MGR_REF_MASK)) == 0ULL &&
+            cur_gen < VT_MGR_MAX_GEN) {
+            uint64_t next_gen = cur_gen + 1ULL;
+            int64_t handle = (int64_t)((next_gen << VT_MGR_HANDLE_GEN_SHIFT) |
+                                       (uint64_t)(idx + 1u));
+            ((sl_manager_view_t*)manager)->id = handle;
+            atomic_store_explicit(&slot->manager, manager, memory_order_release);
+            atomic_store_explicit(&slot->state,
+                                  (next_gen << VT_MGR_GEN_SHIFT) | VT_MGR_REG_BIT | VT_MGR_OPEN_BIT,
+                                  memory_order_release);
+            if (idx + 1u > count) {
+                atomic_store_explicit(&g_vt_mgr_reg_count, idx + 1u, memory_order_release);
+            }
+            vt_mgr_reg_unlock();
+            return handle;
+        }
+    }
+    vt_mgr_reg_unlock();
+    return 0;
+}
+
+static void* vt_mgr_reg_acquire_with_mask(int64_t handle, uint64_t required_bits) {
+    uint64_t gen = 0;
+    vt_mgr_reg_slot_t* slot = vt_mgr_reg_lookup_handle(handle, &gen);
+    if (!slot) return NULL;
+    uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+    for (;;) {
+        if ((cur >> VT_MGR_GEN_SHIFT) != gen) return NULL;
+        if ((cur & required_bits) != required_bits) return NULL;
+        if ((cur & VT_MGR_REF_MASK) >= VT_MGR_REF_MASK) return NULL;
+        if (atomic_compare_exchange_weak_explicit(&slot->state, &cur, cur + 1ULL,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            void* manager = atomic_load_explicit(&slot->manager, memory_order_acquire);
+            if (!manager) {
+                atomic_fetch_sub_explicit(&slot->state, 1ULL, memory_order_release);
+                return NULL;
+            }
+            return manager;
+        }
+    }
+}
+
+void* kova_vt_mgr_reg_acquire(int64_t handle) {
+    return vt_mgr_reg_acquire_with_mask(handle, VT_MGR_REG_BIT | VT_MGR_OPEN_BIT);
+}
+
+void* kova_vt_mgr_reg_acquire_registered(int64_t handle) {
+    return vt_mgr_reg_acquire_with_mask(handle, VT_MGR_REG_BIT);
+}
+
+void kova_vt_mgr_reg_release(int64_t handle) {
+    uint64_t gen = 0;
+    vt_mgr_reg_slot_t* slot = vt_mgr_reg_lookup_handle(handle, &gen);
+    if (!slot) return;
+    atomic_fetch_sub_explicit(&slot->state, 1ULL, memory_order_release);
+}
+
+bool kova_vt_mgr_reg_begin_retire(int64_t handle) {
+    uint64_t gen = 0;
+    vt_mgr_reg_slot_t* slot = vt_mgr_reg_lookup_handle(handle, &gen);
+    if (!slot) return false;
+    uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+    for (;;) {
+        if ((cur >> VT_MGR_GEN_SHIFT) != gen) return false;
+        if ((cur & (VT_MGR_REG_BIT | VT_MGR_OPEN_BIT)) != (VT_MGR_REG_BIT | VT_MGR_OPEN_BIT)) {
+            return false;
+        }
+        if (atomic_compare_exchange_weak_explicit(&slot->state, &cur, cur & ~VT_MGR_OPEN_BIT,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
+bool kova_vt_mgr_reg_is_quiet(int64_t handle) {
+    uint64_t gen = 0;
+    vt_mgr_reg_slot_t* slot = vt_mgr_reg_lookup_handle(handle, &gen);
+    if (!slot) return true;
+    uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+    if ((cur >> VT_MGR_GEN_SHIFT) != gen) return true;
+    return (cur & VT_MGR_REF_MASK) == 0ULL;
+}
+
+bool kova_vt_mgr_reg_is_registered(int64_t handle) {
+    uint64_t gen = 0;
+    vt_mgr_reg_slot_t* slot = vt_mgr_reg_lookup_handle(handle, &gen);
+    if (!slot) return false;
+    uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+    return (cur >> VT_MGR_GEN_SHIFT) == gen && (cur & VT_MGR_REG_BIT) != 0ULL;
+}
+
+bool kova_vt_mgr_reg_is_retired(int64_t handle) {
+    uint64_t gen = 0;
+    vt_mgr_reg_slot_t* slot = vt_mgr_reg_lookup_handle(handle, &gen);
+    if (!slot) return false;
+    uint64_t cur = atomic_load_explicit(&slot->state, memory_order_acquire);
+    uint64_t cur_gen = cur >> VT_MGR_GEN_SHIFT;
+    if (cur_gen < gen) return false;
+    return cur_gen > gen || (cur & VT_MGR_REG_BIT) == 0ULL;
+}
+
+void kova_vt_mgr_reg_unlink(int64_t handle) {
+    uint64_t gen = 0;
+    vt_mgr_reg_slot_t* slot = vt_mgr_reg_lookup_handle(handle, &gen);
+    if (!slot) return;
+    atomic_fetch_and_explicit(&slot->state, ~VT_MGR_REG_BIT, memory_order_acq_rel);
+    while ((atomic_load_explicit(&slot->state, memory_order_acquire) & VT_MGR_REF_MASK) != 0ULL) {
+        keel_wait_spin_yield();
+    }
+    vt_mgr_reg_lock();
+    atomic_store_explicit(&slot->manager, NULL, memory_order_release);
+    atomic_store_explicit(&slot->state, gen << VT_MGR_GEN_SHIFT, memory_order_release);
+    vt_mgr_reg_unlock();
 }
 
 void kova_vthread_stackful_stats(void* sched, bool isolated, keel_task_stats_t* out) {
