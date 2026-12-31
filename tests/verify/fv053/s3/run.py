@@ -52,3 +52,18 @@ with log.open('a') as f:
         assert active == 0 and 1 <= peak <= workers
         if workers > 1:
             assert peak >= 2 and starts[5] < ends[2]
+
+    model = Path(tmp) / "model"
+    model.write_text("""#!/bin/sh
+script=$(cat)
+case "$script" in
+  *extract*get-value*|*shrink*minimize*|*replay*assert*) sleep 1 ;;
+  *diverge*assert*) echo unsat ;;
+  *minimize*) echo sat; echo '((x #x01))' ;;
+  *get-value*) echo sat; echo '((x #x80))' ;;
+  *) echo sat ;;
+esac
+""")
+    model.chmod(0o755)
+    subprocess.run([KOVA, "test", HERE / "witness_test.kova"], timeout=240,
+                   env=dict(os.environ, S3_MODEL=str(model)), check=True)
