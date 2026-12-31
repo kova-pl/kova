@@ -1,6 +1,7 @@
 package kova_stage1
 
 import runtime_abi
+import obs_replay_runner
 import session_config.{compile_session_config_from_env}
 import platform_errno
 import process
@@ -25,7 +26,7 @@ import stage1.kova_obs_profile_sim.{
 }
 import stage1.diagnostics.incident_bundle.{BundleRedactionPolicy}
 import stage1.diagnostics.replay_capsule.{
-    REPLAY_CAPSULE_SCHEMA_V1,
+    REPLAY_CAPSULE_SCHEMA_V1, replay_validate_json, replay_field,
     replay_capsule_status_name,
     verify_replay_capsule_json,
 }
@@ -96,7 +97,7 @@ fn hoc_usage() {
     println("  verify <file.kobs> --symbols <file.kova_sym>")
     println("  export-profile <file.kobs|file.kbnd|file.kova-capsule> [--worker <id>] [--out <profile.json>] [--build-id <id>] [--platform <os-arch>] [--scenario <file.json>] [--format json|text]")
     println("  profile-diff <baseline.json> <candidate.json> [--enable-baseline-gate | --baseline-gate=on|off] [--allow-cross-build] [--min-samples <n>] [--max-peak-growth-pct <n>] [--max-bucket-shift-pct <n>] [--max-drift-pct <n>] [--format text|json]")
-    println("  replay <file.kova-capsule> [--format text|json|agent] [--json] [--emit-regression <out.kova>]")
+    println("  replay <file.kova-capsule> [--format text|json|agent] [--json] [--emit-regression <out.kova>] [--fidelity R0..R4] [--adapter <id> --sut-artifact <path> --repeat <n>]")
     println("  profile-to-sim <profile.json> [--diff <diff.json> | --baseline <base.json>] [--envelope <replay_envelope.json>] [--seed <u64>] [--latency-sla-us <n>] [--mem-budget-bytes <n>] [--min-samples <n>] [--host-platform <os-arch>] [--strict] [--format text|json|agent] [--json] [--out <file>]")
     println("  Decode and file cards accept --symbols auto|off|file:<path> and repeatable --symbol-store <dir>")
     println("  incident [--capture <id>]")
@@ -999,7 +1000,7 @@ fn hoc_replay_canonical_without_digest(raw_text: String) -> Result[String, Strin
         let fk = cursor.next_object_field() catch { return Err("invalid capsule JSON field") }
         let Some(k) = fk else { break }
         let raw_val = cursor.read_raw_value() catch { return Err("invalid capsule JSON value") }
-        if k == "digest" || k == "sha256" || k == "content_sha256" { continue }
+        if k == "content_digest" || k == "digest" || k == "sha256" || k == "content_sha256" { continue }
         if !first { out = out + "," }
         first = false
         out = out + hoc_replay_json_quote_str(k) + ":" + hoc_replay_strip_json_ws(raw_val)
@@ -1518,6 +1519,7 @@ fn hoc_replay_causal_slice(raw_text: String, digest: String, format: String, emi
         b.field_str("content_sha256", content_digest)
         b.field_bool("embedded_digest_verified", embedded_digest_verified)
         b.field_str("replay_status", replay_status)
+        b.field_str("achieved", if lossless { "R2" } else { "R0" })
         b.field_str("replay_artifact_kind", artifact_kind)
         b.field_bool("external_writes_disabled", true)
         b.field_bool("lossless", lossless)
@@ -1588,6 +1590,7 @@ fn hoc_replay_causal_slice(raw_text: String, digest: String, format: String, emi
         b.field_str("content_sha256", content_digest)
         b.field_bool("embedded_digest_verified", embedded_digest_verified)
         b.field_str("replay_status", replay_status)
+        b.field_str("achieved", if lossless { "R2" } else { "R0" })
         b.field_str("replay_artifact_kind", artifact_kind)
         b.field_bool("lossless", lossless)
         b.field_u64("slice_id", slice_id)
@@ -1768,6 +1771,7 @@ fn hoc_replay_v1_capsule(raw_text: String, digest: String, format: String, emit_
         b.field_str("capsule_schema", REPLAY_CAPSULE_SCHEMA_V1)
         b.field_str("capsule_sha256", digest)
         b.field_str("status", status)
+        b.field_str("achieved", if replay_executable { "R2" } else { "R0" })
         b.field_str("replay_artifact_kind", v1_artifact_kind)
         b.field_bool("replay_executable", replay_executable)
         b.field_str("status_reason", status_reason)
@@ -1808,6 +1812,7 @@ fn hoc_replay_v1_capsule(raw_text: String, digest: String, format: String, emit_
 }
 
 fn kova_obs_replay_cmd(argv: DomainVec[String]) -> Result[i64, String] {
+    let mut options = ReplayOptions {}
     let argc = argv.len()
     let mut index = 3
     let mut capsule_path = ""
@@ -1831,7 +1836,8 @@ fn kova_obs_replay_cmd(argv: DomainVec[String]) -> Result[i64, String] {
         }
         let equals = hoc_split(arg, 61)
         let key = if equals < 0 { arg } else { str_slice(arg, 0, equals) }
-        if key != "--format" && key != "--emit-regression" {
+        if key != "--format" && key != "--emit-regression" && key != "--fidelity" &&
+            key != "--adapter" && key != "--sut-artifact" && key != "--repeat" {
             return Err("invalid replay option " + key)
         }
         for prior in seen { if prior == key { return Err("duplicate " + key) } }
@@ -1844,6 +1850,10 @@ fn kova_obs_replay_cmd(argv: DomainVec[String]) -> Result[i64, String] {
         }
         seen.push(key)
         if key == "--format" { format = value }
+        else if key == "--adapter" { options.adapter = value }
+        else if key == "--sut-artifact" { options.artifact = value }
+        else if key == "--repeat" { options.repeats = hoc_number(value, 16)? }
+        else if key == "--fidelity" { options.requested = value }
         else if key == "--emit-regression" { emit_path = value }
     }
     if capsule_path == "" { return Err("replay requires a .kova-capsule file path") }
@@ -1851,7 +1861,12 @@ fn kova_obs_replay_cmd(argv: DomainVec[String]) -> Result[i64, String] {
         return Err("expected --format text|json|agent")
     }
 
-    let raw_text = driver_tool_read(capsule_path)?
+    if options.repeats < 2 || (options.requested != "R0" && options.requested != "R1" &&
+        options.requested != "R2" && options.requested != "R3" && options.requested != "R4") {
+        return Err("expected --repeat 2..16 and --fidelity R0..R4")
+    }
+    let raw_text = hfc_read_text(capsule_path, 8388608)?
+    replay_validate_json(raw_text)?
     let digest = sha256_hex(raw_text)
 
     let probe = JsonCursor.create(raw_text)
@@ -1868,6 +1883,12 @@ fn kova_obs_replay_cmd(argv: DomainVec[String]) -> Result[i64, String] {
     }
     probe.expect_eof() catch { return Err("trailing content in capsule JSON") }
 
+    if schema == "kov.replay-capsule.v2" {
+        let identity = sha256_hex(hoc_replay_canonical_without_digest(raw_text)?)
+        if replay_field(raw_text, "content_digest") != identity { return Ok(3) }
+        return run_wake(raw_text, identity, options, emit_path)
+    }
+    if options.requested == "R3" || options.requested == "R4" { return Ok(4) }
     if schema == "kova.causal-slice/1" {
         return hoc_replay_causal_slice(raw_text, digest, format, emit_path)
     }
