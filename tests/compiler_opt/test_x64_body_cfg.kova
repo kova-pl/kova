@@ -39,6 +39,7 @@ import stage1.direct_x86_64.x64_lower_ops.{
 }
 import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_AUX_A,
+    CBPIR_IF_NSW, CBPIR_IF_NUW, CBPIR_IF_UNSIGNED,
     CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_MUL, CBPIR_INTOP_CHECKED_SUB,
     CBPIR_INTOP_WRAPPING_ADD, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ATOMIC_CMPXCHG,
     CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_SPIN_HINT,
@@ -447,9 +448,11 @@ fn test_x64_lower_ops_suite() -> Result[void, String] {
     let checked_i128_mul = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, 0, t_i128, 0, 0, 0), v128_a, v128_b)
     assert_msg(match checked_i128_mul { Err(DirectError.Fallback(_)) => true, _ => false }, "checked i128 mul fails closed")
     let vu128_a = X64Val { loc: X64ValLoc.StackSlot(s128_a, 16, false, false), type_id: t_i128 }
-    let checked_u128_mul = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, 0x1000, t_i128, 0, 0, 0), vu128_a, v128_b)
+    let checked_u128_mul = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, CBPIR_IF_UNSIGNED, t_i128, 0, 0, 0), vu128_a, v128_b)
     assert_msg(match checked_u128_mul { Err(DirectError.Fallback(_)) => true, _ => false }, "checked u128 mul fails closed")
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, CBPIR_FLAG_NO_OVERFLOW, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, CBPIR_IF_NSW, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
+    let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_MUL, CBPIR_IF_UNSIGNED | CBPIR_IF_NUW, t_i128, 0, 0, 0), vu128_a, v128_b) catch err { return Err(err.message()) }
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_LT, 0, t_bool, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_BIT_AND, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
     let _ = x64_emit_binary(cur, unit, code, frame, DirectAbi.SysVAmd64, mk_inst(CBPIR_OP_SHL, 0, t_i128, 0, 0, 0), v128_a, v128_b) catch err { return Err(err.message()) }
@@ -930,7 +933,7 @@ fn test_r1_body_fixes() -> Result[void, String] {
         flags: 0, pod_index: p3, effect_mask: 0,
     })
 
-    // Function 4: returns zero-sized non-void struct -> MUST Fallback (R2 P1)
+    // Function 4: returns zero-sized non-void struct with a clean trivial body (no errdefer) -> MUST Fallback on return ABI
     let s_f4 = add_sym(pool, "zst_struct_ret_fn")?
     let t_zst = builtin.truncate[u32](builtin.bitcast[u64](pool.types.len()))
     pool.types.push(CbpirType {
@@ -938,10 +941,22 @@ fn test_r1_body_fixes() -> Result[void, String] {
         pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
         extra_start: 0, extra_len: 0,
     })
+    let z_istart = builtin.truncate[u32](builtin.bitcast[u64](pool.insts.len()))
+    let z_bstart = builtin.truncate[u32](builtin.bitcast[u64](pool.blocks.len()))
+    let i_zret = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, CBPIR_NONE, 0, 0))
+    let z_ids = DomainVec[u32].new(); defer z_ids.drop(); z_ids.push(i_zret - z_istart)
+    let _ = push_blk(pool, z_ids, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+    let p4 = builtin.truncate[u32](builtin.bitcast[u64](pool.pods.len()))
+    pool.pods.push(CbpirPod {
+        fn_id: 4, blocks_start: z_bstart, blocks_len: 1,
+        insts_start: z_istart, insts_len: 1,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
     pool.funcs.push(CbpirFuncDecl {
         name_sym: s_f4, link_sym: s_f4, export_sym: CBPIR_NONE, ret_type: t_zst,
         params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
-        flags: 0, pod_index: p3, effect_mask: 0,
+        flags: 0, pod_index: p4, effect_mask: 0,
     })
 
     let blob = pool.serialize(0, CBPIR_NONE, 0, false)?
@@ -976,8 +991,11 @@ fn test_r1_body_fixes() -> Result[void, String] {
     let r_ed = x64_lower_func_body(cur, u_sysv, DirectAbi.SysVAmd64, 3, "errdefer_fn", true, X64PlaceholderCallEmitter {})
     assert_msg(match r_ed { Err(DirectError.Fallback(_)) => true, _ => false }, "errdefer fails closed")
 
-    // zero-sized non-void struct return -> Fallback (R2 P1)
+    // zero-sized non-void struct return -> Fallback specifically on return ABI (R2 P1 / R3 test fix)
     let r_zst = x64_lower_func_body(cur, u_sysv, DirectAbi.SysVAmd64, 4, "zst_struct_ret_fn", true, X64PlaceholderCallEmitter {})
-    assert_msg(match r_zst { Err(DirectError.Fallback(_)) => true, _ => false }, "zero-sized non-void struct return fails closed")
+    assert_msg(match r_zst {
+        Err(DirectError.Fallback(msg)) => msg == "direct_x86_64: unsupported return ABI shape pending W2-A",
+        _ => false,
+    }, "zero-sized non-void struct return fails closed with return ABI message")
     return Ok(void)
 }
