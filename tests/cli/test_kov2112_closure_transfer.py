@@ -18,6 +18,13 @@ def source(name):
     return (FIXTURES / (name + ".kova")).read_text(encoding="utf-8")
 
 
+def copy_task_sdk(root):
+    # The runtime atomics imported by task and sync are SDK sources too.
+    (root / "runtime").mkdir()
+    shutil.copyfile(ROOT / "runtime/atomic.kova", root / "runtime/atomic.kova")
+    return shutil.copytree(ROOT / "std", root / "std")
+
+
 def invoke(program, *args, module=None, cancel_at_dispatch=False):
     with tempfile.TemporaryDirectory(prefix="kov2112-") as directory:
         path = Path(directory) / "main.kova"
@@ -30,13 +37,13 @@ def invoke(program, *args, module=None, cancel_at_dispatch=False):
         if cancel_at_dispatch:
             # Cancel the queued worker before its cancellation check.
             # The submitter and worker have independent cancellation state.
-            std = shutil.copytree(std, path.parent / "std")
+            std = copy_task_sdk(path.parent)
             task = std / "task/task.kova"
             code = task.read_text(encoding="utf-8")
-            dispatch = "let job = unsafe { ptr_load[TaskBody](address, 0) }"
-            if code.count(dispatch) != 1:
-                raise AssertionError("expected one task dispatch")
-            task.write_text(code.replace(dispatch, dispatch + "\n    if limiter != 0 { cancel_current() }"), encoding="utf-8")
+            start = code.index("fn run_task(")
+            check = code.index("    if is_cancelled()", start, code.index("fn run_task_always("))
+            task.write_text(code[:check] + "    if limiter != 0 { cancel_current() }\n" + code[check:],
+                            encoding="utf-8")
         return subprocess.run(
             [BIN, *args, path], cwd=directory, capture_output=True, text=True,
             timeout=120, env=dict(os.environ, KOVA_SOURCE_ROOT=str(path.parent if cancel_at_dispatch else ROOT),

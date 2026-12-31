@@ -1362,7 +1362,10 @@ class TestKov1906VerifyObsConflict(unittest.TestCase):
             self.assertEqual(q_doc["verdict"], "QUARANTINED")
             qfmap = self.fact_map(q_doc)
             self.assertEqual(qfmap["fn:safe_clamp"]["status"], "quarantined_direct")
-            self.assertEqual(qfmap["fn:safe_double"]["status"], "active")
+            emitted = json.loads(f1_path.read_text(encoding="utf-8"))["functions"]
+            double, = [f for f in emitted if f["function"] == "safe_double"]
+            self.assertTrue(double["function_identity"])
+            self.assertEqual(qfmap["fn:" + double["function_identity"]]["status"], "active")
 
             # Trying to recover with the OLD real receipt r1.json on same build_id -> REJECTED!
             bad_rec = self.run_kova([

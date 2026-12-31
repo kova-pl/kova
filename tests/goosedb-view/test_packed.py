@@ -56,7 +56,8 @@ def allocator_flags():
             flags.append("--link-lib=--wrap=" + name)
         else:
             return []
-    return flags
+    # Static musl otherwise prefers mimalloc, bypassing libc interception.
+    return ["--allocator=system", *flags]
 
 
 def compare(binary, native):

@@ -1094,6 +1094,7 @@ static void test_host_cache_publish(void) {
     CHECK(keel_fs_os_cache_publish(fs, blob, "invalid", data) == KEEL_IO_INVALID_PATH);
     CHECK(keel_fs_os_exists(fs, blob) == 0);
     CHECK(keel_fs_os_cache_publish(fs, blob, digest, data) == KEEL_IO_OK);
+    CHECK(keel_fs_os_cache_publish(fs, blob, digest, data) == KEEL_IO_OK);
     CHECK(bounded_read_equals(keel_osfs_as_fs(&fixture.os), blob, "cache payload"));
     CHECK(keel_fs_os_materialize(fs, blob, fs, "copy", 2, 0644) == -1);
     CHECK(keel_fs_os_exists(fs, "copy") == 0);

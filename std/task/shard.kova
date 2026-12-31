@@ -67,7 +67,7 @@ impl ShardGroup {
         if bound != 0 && monotonic_now_ns() >= bound { return None }
         let handle = unsafe { keel_vthread_scope_create(manager, bound) }
         if handle == 0 { return None }
-        let children = TaskScope { handle: handle, manager: manager, guarded: false }
+        let children = TaskScope { handle: handle, manager: manager, guarded: false, completion: false }
         return Some(ShardScope {
             limiter: LimitMgr.from_scope(move children, capacity as i64),
             scope: handle,
@@ -170,13 +170,9 @@ impl ShardScope {
 
 impl Drop for ShardScope {
     fn drop(move self) {
-        let ShardScope { limiter: limiter, scope: scope } = move self
-        if scope != 0 {
-            unsafe { keel_vthread_scope_cancel(scope) }
-            let _ = unsafe { keel_vthread_scope_join(scope) }
-        }
-        // The scope is already drained, so LimitMgr.inner() destroys it and
-        // retires the bounded counter without pumping the shard manager.
+        // LimitMgr owns this scope. Its synchronous teardown cancels and
+        // pumps local children to completion without suspending in Drop.
+        let ShardScope { limiter: limiter, scope: _ } = move self
         let _ = limiter.inner()
     }
 }

@@ -114,10 +114,10 @@ static void threshold_race(unsigned delay_us, unsigned limit) {
     CHECK(!keel_ws_sched_spawn(pool, once, claims));
     uint64_t resume = keel_monotonic_now_ns() + delay_us * 1000;
     while (keel_monotonic_now_ns() < resume) {}
-    if (!limit) CHECK(!atomic_load(claims));
+    if (!limit) CHECK(!atomic_load(&claims[0]));
     atomic_store(&release_workers, true);
     keel_ws_sched_destroy(pool);
-    CHECK(atomic_exchange(claims, 0) == 1);
+    CHECK(atomic_exchange(&claims[0], 0) == 1);
 }
 
 int main(void) {

@@ -317,7 +317,9 @@ class BoundedBudgetTest(unittest.TestCase):
         self.assertTrue(self.succeeds(STD_BASELINE, 6, "std-6"))
         proc, _ = self.build(STD_BASELINE, budget=5, label="std-msg")
         text = proc.stdout + proc.stderr
-        self.assertRegex(text, r"std/math/math\.kova:1815:34: error\[E0202\]:")
+        source = (ROOT / "std/math/math.kova").read_text(encoding="utf-8").splitlines()
+        line, = [i for i, code in enumerate(source, 1) if "builtin.bitcast[i128](decode_be[16](bytes))" in code]
+        self.assertRegex(text, rf"std/math/math\.kova:{line}:34: error\[E0202\]:")
         self.assertIn("specialization limit (5) exceeded", text)
         self.assertRegex(text, "instantiating `(encode|decode)_be`")
         self.facts["budgets"]["std_baseline_specs"] = STD_BASELINE_SPECS
@@ -380,14 +382,16 @@ class BoundedBudgetTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIsNotNone(document)
         self.assertEqual(len([s for s in document["symbols"] if s.get("synthetic")]), 2)
-        # The host API is reachable and compiled into the specialization's KIR body when called.
+        # Count declarations owned by the fixture, excluding imports such as std.cmp.memcmp.
+        externs = [s["link_name"] for s in document["symbols"]
+                   if s.get("is_extern") and s["package"] == "kov1990.counterfactuals.host_import"]
+        self.assertEqual(externs, ["keel_env_get"])
         self.assertNotIn("keel_env_get", "".join(
             json.dumps(s.get("kir_body")) for s in document["symbols"] if s.get("synthetic")))
-        self.assertGreaterEqual(len([s for s in document["symbols"] if s.get("is_extern")]), 1)
         self.facts["counterfactuals"]["host_import"] = {
             "specializations": 2,
             "host_symbol_in_bodies": 0,
-            "extern_symbols": len([s for s in document["symbols"] if s.get("is_extern")]),
+            "extern_symbols": len(externs),
         }
 
     def test_16_direct_host_read_is_build_rejected(self) -> None:

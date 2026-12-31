@@ -2,9 +2,8 @@ package goosedb.view
 
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.{PoolMgr}
+import std.mem.{ArenaMgr, ByteSize, PoolMgr}
 import std.text.{copy_string}
-import std.mem.scope_arena.{ScopeArena}
 import std.os.{args}
 import std.time.{now_mono_ns}
 
@@ -85,13 +84,9 @@ fn borrowed(page: PackedLanes, verify: bool) -> Stats {
     return Stats { checksum: sum, copied: 0, buffers: 0 }
 }
 
-fn materialize(bytes: []u8, lane: i64, verify: bool, arena: bool) -> Stats {
-    if arena {
-        // Only this fallible constructor binds the ambient scope.
-        let mut scratch = Bytes.try_with_capacity(STRIDE) catch {
-            assert(false)
-            return Stats { checksum: 0, copied: 0, buffers: 0 }
-        }
+fn materialize(bytes: []u8, lane: i64, verify: bool, arena: Option[ArenaMgr]) -> Stats {
+    if let Some(mgr) = arena {
+        let mut scratch = Bytes.with_capacity_in(STRIDE, mgr)
         assert(scratch.is_arena_backed())
         scratch.append_slice(bytes) catch { assert(false) }
         return Stats { checksum: scan(scratch.as_slice(), lane, verify), copied: scratch.len(), buffers: 1 }
@@ -101,7 +96,7 @@ fn materialize(bytes: []u8, lane: i64, verify: bool, arena: bool) -> Stats {
     return Stats { checksum: scan(owned.as_slice(), lane, verify), copied: owned.len(), buffers: 1 }
 }
 
-fn materialized(page: PackedLanes, verify: bool, arena: bool) -> Stats {
+fn materialized(page: PackedLanes, verify: bool, arena: Option[ArenaMgr]) -> Stats {
     let mut sum: i64 = 0
     let mut copied: i64 = 0
     let mut buffers: i64 = 0
@@ -117,11 +112,11 @@ fn materialized(page: PackedLanes, verify: bool, arena: bool) -> Stats {
 }
 
 fn pass(page: PackedLanes, mode: i64, verify: bool) -> Stats {
-    if mode == 0 { return materialized(page, verify, false) }
+    if mode == 0 { return materialized(page, verify, None) }
     if mode == 2 {
-        return ScopeArena.scoped[Stats](32768, || -> Stats {
-            return materialized(page, verify, true)
-        })
+        let arena = ArenaMgr.new(ByteSize.b(32768))
+        defer arena.destroy()
+        return materialized(page, verify, Some(arena))
     }
     return borrowed(page, verify)
 }

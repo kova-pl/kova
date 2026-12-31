@@ -143,7 +143,7 @@ let mut GLOBAL_STATE: i64 = 0
 @pure
 @no_alloc
 @no_panic
-extern "C" fn kova_coro_yield() -> void
+extern "C" fn keel_coro_yield() -> void
 @io
 fn io_leaf() -> i64 { return 1 }
 """
@@ -174,7 +174,7 @@ fn io_leaf() -> i64 { return 1 }
             ),
             (
                 "suspend",
-                "unsafe { kova_coro_yield() }",
+                "unsafe { keel_coro_yield() }",
                 "@no_suspend",
                 "E0971",
                 ["@no_io", "@pure", "@no_alloc", "@no_panic"],
@@ -208,7 +208,7 @@ let mut GLOBAL_STATE: i64 = 0
 @pure
 @no_alloc
 @no_panic
-extern "C" fn kova_coro_yield() -> void
+extern "C" fn keel_coro_yield() -> void
 @io
 fn io_leaf() -> i64 { return 1 }
 """
@@ -216,7 +216,7 @@ fn io_leaf() -> i64 { return 1 }
             ("io", "@no_io", "E0238", "let _io = io_leaf()"),
             ("global_write", "@pure", "E0209", "GLOBAL_STATE = GLOBAL_STATE + 1"),
             ("alloc", "@no_alloc", "E0219", 'let _s = "a" + "b"'),
-            ("suspend", "@no_suspend", "E0971", "unsafe { kova_coro_yield() }"),
+            ("suspend", "@no_suspend", "E0971", "unsafe { keel_coro_yield() }"),
             ("panic", "@no_panic", "E0239", "trap()"),
         ]
         for (n1, ann1, code1, stmt1), (n2, ann2, code2, stmt2) in itertools.combinations(dims, 2):
@@ -1212,18 +1212,18 @@ fn main() -> i64 { return 0 }
 @pure
 @no_alloc
 @no_panic
-extern "C" fn kova_coro_yield() -> void
+extern "C" fn keel_coro_yield() -> void
 @no_suspend
 fn bad() -> void {
-    unsafe { kova_coro_yield() }
+    unsafe { keel_coro_yield() }
     yield()
 }
 """
         res_ext, diags_ext = check_json(ext_susp_src)
         self.assertEqual(res_ext.returncode, 1, diags_ext)
         self.assertEqual([d["code"] for d in diags_ext], ["E0971"], diags_ext)
-        self.assertEqual(diags_ext[0]["line"], line_of(ext_susp_src, "unsafe { kova_coro_yield() }"), diags_ext)
-        self.assertIn("bad -> kova_coro_yield", diags_ext[0]["message"], diags_ext)
+        self.assertEqual(diags_ext[0]["line"], line_of(ext_susp_src, "unsafe { keel_coro_yield() }"), diags_ext)
+        self.assertIn("bad -> keel_coro_yield", diags_ext[0]["message"], diags_ext)
 
 
 if __name__ == "__main__":

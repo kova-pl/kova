@@ -38,12 +38,12 @@ All checksums were 128466100224. Timing and RSS are observations, not gates.
 | Pool-backed page | 0 | 0 | 0 | 959794965 | 2015232 |
 
 - Timing and thread-local malloc/calloc/realloc counts cover the scan loop
-  with native benchmark wrapping enabled. The copy path must register at
+  with the system allocator and native benchmark wrapping enabled. The copy path must register at
   least one allocation per lane. The generic runtime audit counter misses
   direct Vec allocations. Payload accounting sums materialized lengths and
   counts one pre-sized scratch buffer per construction.
-- Each arena pass includes scope creation and teardown. Fallible Bytes
-  construction binds the ambient scope and checks its backing per lane.
+- Each arena pass creates and destroys one 32 KiB arena. Each lane uses
+  Bytes.with_capacity_in and checks its backing before copying.
 - The pool owns two 16 KiB slots for the manager header and page storage.
   The Vec retains the page across passes and releases its slots before pool
   destruction. Both pool and ordinary source construction precede timing.
