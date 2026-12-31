@@ -3067,16 +3067,24 @@ fn eff_cap_label(mask: u64) -> String {
     return out
 }
 
-fn eff_cap_for_imported_link(link: String) -> u64 {
-    if str_starts_with(link, "kova_fn_std_fs__") {
-        if str_starts_with(link, "kova_fn_std_fs__path_") { return 0 }
+fn eff_cap_for_imported(f: HirFunc, link: String) -> u64 {
+    let has_io = (f.effect_flags & (HIR_EFF_MAY_IO | HIR_EFF_IO)) != 0
+    let declared_no_io = (f.effect_flags & (HIR_EFF_NO_IO | HIR_EFF_PURE)) != 0 &&
+        (f.effect_flags & HIR_EFF_IO) == 0
+    // Pure / in-memory imported helpers (e.g. `std.http.format_http_host`,
+    // `std.fs.path_join`) carry neither HIR_EFF_IO nor HIR_EFF_MAY_IO and must
+    // remain usable under empty or restricted [capabilities] ceilings.
+    if !has_io || declared_no_io { return 0 }
+    if str_starts_with(link, "kova_fn_std_fs__") ||
+       str_starts_with(link, "kova_fn_std_fs_capability__") {
         return EFF_CAP_FS
     }
-    if str_starts_with(link, "kova_fn_std_fs_capability__") { return EFF_CAP_FS }
-    if str_starts_with(link, "kova_fn_std_net__") { return EFF_CAP_NET }
-    if str_starts_with(link, "kova_fn_std_net_unix__") { return EFF_CAP_NET }
-    if str_starts_with(link, "kova_fn_std_http__") { return EFF_CAP_NET }
-    if str_starts_with(link, "kova_fn_std_tls__") { return EFF_CAP_NET }
+    if str_starts_with(link, "kova_fn_std_net__") ||
+       str_starts_with(link, "kova_fn_std_net_unix__") ||
+       str_starts_with(link, "kova_fn_std_http__") ||
+       str_starts_with(link, "kova_fn_std_tls__") {
+        return EFF_CAP_NET
+    }
     if str_starts_with(link, "kova_fn_std_process__") {
         if str_eq(link, "kova_fn_std_process__env_get") ||
            str_eq(link, "kova_fn_std_process__env_or") ||
@@ -3109,20 +3117,42 @@ fn eff_cap_for_extern(name: String) -> u64 {
        str_eq(name, "stat") || str_eq(name, "fstat") ||
        str_eq(name, "lstat") || str_eq(name, "fsync") ||
        str_eq(name, "getcwd") || str_eq(name, "remove") ||
-       str_starts_with(name, "keel_fs_") || eff_str_contains(name, "_fs_") {
+       str_eq(name, "symlink") || str_eq(name, "readlink") ||
+       str_eq(name, "chmod") || str_eq(name, "chown") ||
+       str_eq(name, "flock") ||
+       str_starts_with(name, "keel_fs_") ||
+       str_starts_with(name, "keel_osfs_") ||
+       str_starts_with(name, "kova_rt_fs_") ||
+       str_eq(name, "kova_pal_flock") ||
+       str_eq(name, "kova_pal_unlock") ||
+       str_eq(name, "kova_pal_readlink") ||
+       str_eq(name, "kova_pal_symlink") {
         return EFF_CAP_FS | EFF_CAP_FFI
     }
     if str_eq(name, "socket") || str_eq(name, "connect") ||
        str_eq(name, "bind") || str_eq(name, "listen") ||
        str_eq(name, "accept") || str_eq(name, "send") ||
        str_eq(name, "recv") || str_eq(name, "sendto") ||
-       str_eq(name, "recvfrom") ||
-       eff_str_contains(name, "_net_") || eff_str_contains(name, "_socket_") ||
-       eff_str_contains(name, "_http_") || eff_str_contains(name, "_tls_") {
+       str_eq(name, "recvfrom") || str_eq(name, "setsockopt") ||
+       str_eq(name, "getsockopt") || str_eq(name, "getaddrinfo") ||
+       str_eq(name, "freeaddrinfo") ||
+       str_starts_with(name, "keel_net_") ||
+       str_starts_with(name, "keel_tcp_") ||
+       str_starts_with(name, "keel_udp_") ||
+       str_starts_with(name, "keel_http_") ||
+       (str_starts_with(name, "keel_tls_") && !str_starts_with(name, "keel_tls_sansio_")) ||
+       str_starts_with(name, "kova_dns_") ||
+       str_starts_with(name, "kova_http_") ||
+       str_starts_with(name, "kova_rt_net_") ||
+       str_starts_with(name, "kova_rt_http_") ||
+       str_starts_with(name, "kova_rt_tls_") ||
+       str_starts_with(name, "kova_pal_http_") ||
+       str_eq(name, "kova_pal_unix_bind") ||
+       str_starts_with(name, "kova_pal_host_unix_") {
         return EFF_CAP_NET | EFF_CAP_FFI
     }
     if str_eq(name, "getenv") || str_eq(name, "setenv") ||
-       str_eq(name, "unsetenv") ||
+       str_eq(name, "unsetenv") || str_eq(name, "putenv") ||
        str_starts_with(name, "keel_env_") ||
        str_starts_with(name, "keel_rt_get_env") ||
        str_starts_with(name, "keel_rt_set_env") ||
@@ -3131,10 +3161,18 @@ fn eff_cap_for_extern(name: String) -> u64 {
         return EFF_CAP_ENV | EFF_CAP_FFI
     }
     if str_eq(name, "system") || str_eq(name, "popen") ||
-       str_eq(name, "fork") || str_eq(name, "execve") ||
+       str_eq(name, "fork") || str_eq(name, "vfork") ||
+       str_eq(name, "execve") || str_eq(name, "execv") ||
+       str_eq(name, "execvp") || str_eq(name, "execl") ||
+       str_eq(name, "execlp") || str_eq(name, "posix_spawn") ||
+       str_eq(name, "posix_spawnp") || str_eq(name, "waitpid") ||
+       str_eq(name, "kill") || str_eq(name, "exit") || str_eq(name, "_exit") ||
+       str_starts_with(name, "keel_proc_") ||
        str_starts_with(name, "keel_process_") ||
+       str_starts_with(name, "kova_proc_") ||
+       str_starts_with(name, "kova_rt_proc_") ||
        str_starts_with(name, "kova_rt_process_") ||
-       eff_str_contains(name, "_process_") {
+       str_starts_with(name, "kova_pal_child_") {
         return EFF_CAP_PROC | EFF_CAP_FFI
     }
     return EFF_CAP_FFI
@@ -3157,7 +3195,7 @@ pub fn hir_validate_capability_ceiling(hir: TypedHir, restricted: bool, ceiling:
             req = eff_cap_for_extern(hir.pool.sym_text(f.name_sym))
         } else if f.is_imported {
             let link = if f.link_sym != HIR_NONE { hir.pool.sym_text(f.link_sym) } else { "" }
-            req = eff_cap_for_imported_link(link)
+            req = eff_cap_for_imported(f, link)
         }
         fn_caps.push(req)
         fi += 1

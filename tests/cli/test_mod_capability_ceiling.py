@@ -333,3 +333,38 @@ def test_legacy_manifest_without_capabilities_unaffected(tmp_path):
     )
     res = run_kova(tmp_path, "check", "main.kova")
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_offline_http_format_host_allowed_under_empty_ceiling(tmp_path):
+    (tmp_path / "mod.kova").write_text(
+        'Mod { name: "offline_http", allow_experimental: ["std.http"], capabilities: {} }\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "main.kova").write_text(
+        "package main\n"
+        "import std.http.{format_http_host}\n\n"
+        "fn main() -> void {\n"
+        '    let _ = format_http_host("example.com", 443, true)\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_kova(tmp_path, "check", "main.kova")
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+def test_extern_audio_process_frame_allowed_without_proc_cap(tmp_path):
+    (tmp_path / "mod.kova").write_text(
+        'Mod { name: "audio_dsp" }\n\n'
+        "[capabilities]\nffi = true\nunsafe = true\nproc = false\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.kova").write_text(
+        "package main\n\n"
+        'extern "C" fn audio_process_frame(sample: i64) -> i64\n\n'
+        "fn main() -> void {\n"
+        "    let _ = unsafe(ffi) { audio_process_frame(42) }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_kova(tmp_path, "check", "main.kova")
+    assert res.returncode == 0, res.stdout + res.stderr
