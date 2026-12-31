@@ -231,11 +231,56 @@ fn test_owned_copy_and_capacity_limits() {
     emit_bool("owned_after_clear_contains", flat_cas_store_contains(store, "o1"))
 }
 
+fn test_overwrite_larger_blob_enforces_limit() {
+    let store = flat_cas_new()
+    // 16 entries * 65536 bytes == 1048576 bytes (exact bytes_limit).
+    let small: i64 = 65536
+    let quarter: i64 = 262144
+    let mut i: i64 = 0
+    while i < 16 {
+        let key = "ow_" + i64_text(i)
+        let ok = put_sized(store, key, small, builtin.lossy_to[u8](i + 1))
+        if !ok { emit_bool("ow_fill_ok", false) }
+        i += 1
+    }
+    emit_bool("ow_fill_ok", true)
+    emit_stats("ow_before", flat_cas_store_stats(store))
+
+    // Overwrite existing key ow_2 with a larger blob (quarter = 262144 bytes).
+    // Must evict 3 oldest remaining entries (ow_0, ow_1, ow_3) to stay <= bytes_limit.
+    emit_bool("ow_put_larger", put_sized(store, "ow_2", quarter, 77))
+    emit_stats("ow_after", flat_cas_store_stats(store))
+
+    emit_bool("ow_has_0", flat_cas_store_contains(store, "ow_0"))
+    emit_bool("ow_has_1", flat_cas_store_contains(store, "ow_1"))
+    emit_bool("ow_has_3", flat_cas_store_contains(store, "ow_3"))
+    emit_bool("ow_has_4", flat_cas_store_contains(store, "ow_4"))
+    emit_bool("ow_has_15", flat_cas_store_contains(store, "ow_15"))
+
+    let got = flat_cas_store_get(store, "ow_2")
+    match got {
+        Some(move blob) => {
+            emit_bool("ow_2_hit", true)
+            emit_i64("ow_2_len", blob.len())
+            let first = blob.at(0) ?? { 0 }
+            let last = blob.at(blob.len() - 1) ?? { 0 }
+            emit_i64("ow_2_first", builtin.to[i64](first))
+            emit_i64("ow_2_last", builtin.to[i64](last))
+            blob.drop()
+        },
+        None => {
+            emit_bool("ow_2_hit", false)
+        },
+    }
+    flat_cas_store_clear(store)
+}
+
 fn run_cases() -> i64 {
     test_get_refreshes_lru()
     test_contains_refreshes_lru()
     test_mixed_hits_misses_and_overwrite()
     test_owned_copy_and_capacity_limits()
+    test_overwrite_larger_blob_enforces_limit()
     return 0
 }
 
@@ -441,6 +486,23 @@ class FlatCasLruRuntimeTests(unittest.TestCase):
 
         self.assertEqual(self.stats["owned_after_clear"], (0, 0, 1048576, 3, 0, 3, 0))
         self.assertFalse(self.bools["owned_after_clear_contains"])
+
+    def test_overwrite_larger_blob_enforces_limit_and_evicts_oldest(self) -> None:
+        self.assertTrue(self.bools["ow_fill_ok"])
+        self.assertEqual(self.stats["ow_before"], (16, 1048576, 1048576, 0, 0, 16, 0))
+        self.assertTrue(self.bools["ow_put_larger"])
+        entries, used, limit, hits, misses, puts, evictions = self.stats["ow_after"]
+        self.assertLessEqual(used, limit)
+        self.assertEqual((entries, used, limit, hits, misses, puts, evictions), (13, 1048576, 1048576, 0, 0, 17, 3))
+        self.assertFalse(self.bools["ow_has_0"])
+        self.assertFalse(self.bools["ow_has_1"])
+        self.assertFalse(self.bools["ow_has_3"])
+        self.assertTrue(self.bools["ow_has_4"])
+        self.assertTrue(self.bools["ow_has_15"])
+        self.assertTrue(self.bools["ow_2_hit"])
+        self.assertEqual(self.ints["ow_2_len"], 262144)
+        self.assertEqual(self.ints["ow_2_first"], 77)
+        self.assertEqual(self.ints["ow_2_last"], 77)
 
 
 if __name__ == "__main__":
