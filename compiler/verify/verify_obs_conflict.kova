@@ -28,6 +28,7 @@
 //!      receipts MUST NOT clear quarantine.
 package stage1.verify.verify_obs_conflict
 
+import stage1.verify.evidence_graph.{VerificationEvidenceGraph, quarantine}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.verify_receipt.{
@@ -3544,4 +3545,26 @@ pub fn adjudicate_tripartite(f: FrameworkEvidence, bound: bool, fresh: bool, rev
         f.uncovered != "" || f.counterexample != "" || f.model == "" || f.version == "" ||
         f.rule == "" || f.rule_version == "" || f.premises == "" || f.definitions == "" { return "Partial" }
     return "WithPremises"
+}
+
+// Apply a validated graph to the same fact ledger used by OBS reconciliation.
+// The operation key is the published fact ID. Preserve historical witnesses.
+pub fn conflict_apply_graph(ledger: ConflictLedger, graph: VerificationEvidenceGraph,
+                            verified_maps: []String) -> Result[void, String] {
+    let blocked = quarantine(graph, verified_maps)?
+    for i in 0..ledger.facts.len() {
+        let mut fact = ledger.facts.index_get(i)
+        for j in 0..blocked.len() {
+            if !blocked[j] { continue }
+            let b = graph.nodes[j].binding
+            if fact.fact_id == b.operation_id && fact.build_id == b.build_id && fact.build_generation == b.code_epoch {
+                fact.status = "quarantined_direct"
+                fact.quarantine_reason = "verification graph " + graph.graph_digest
+                let _ = ledger.facts.set(i, fact)
+                break
+            }
+        }
+    }
+    conflict_propagate_quarantine(ledger)
+    return Ok(())
 }
