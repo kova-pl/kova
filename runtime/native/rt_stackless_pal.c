@@ -104,6 +104,18 @@ typedef struct sl_live_task_shard {
 } sl_live_task_shard_t;
 _Static_assert(_Alignof(sl_live_task_shard_t) == 64, "live task shard alignment");
 
+struct kova_task_slot {
+    kova_task_sched_sidecar_t hot;
+    kova_task_slot_meta_t meta;
+    kova_task_slot_t* next;
+    void* task;
+};
+
+typedef struct sl_slot_page {
+    struct sl_slot_page* next;
+    kova_task_slot_t slots[1024];
+} sl_slot_page_t;
+
 typedef struct {
     keel_os_mutex_t gate;
     kova_sched_park_t park;
@@ -114,6 +126,11 @@ typedef struct {
     size_t tw_pool_count;
     sl_live_task_shard_t* live_shards;
     size_t live_shard_count;
+    keel_lightlock_t slot_gate;
+    sl_slot_page_t* pages;
+    uint32_t page_count;
+    kova_task_slot_t* free_slots;
+    kova_task_slot_t* reclaim;
 } sl_sched_platform_t;
 
 typedef struct {
@@ -137,7 +154,10 @@ typedef struct {
             _Atomic(void*) tw_sleep_entry;                                    /* 720..727 */
             /* Wave 2/3: 64-bit generation-protected atomic task control word. */
             _Alignas(8) _Atomic uint64_t ctrl;                                /* 728..735 */
-            void* slab_next;                                                  /* 736..743 */
+            union { /* Live slot and allocator linkage never coexist. */
+                void* slab_next;
+                kova_task_slot_t* sched_slot;
+            };
             _Atomic uint8_t wait_mode;                                        /* 744 */
             uint8_t ever_atomic;                                              /* 745 */
             _Atomic uint8_t force_destroy;                                    /* 746 */
@@ -155,6 +175,7 @@ typedef struct {
 } sl_task_platform_t;
 _Static_assert(offsetof(sl_task_platform_t, inline_frame) == KEEL_TASK_CTX_PAYLOAD_BYTES,
                "inline_frame must immediately follow keel_task_ctx_t payload (480B)");
+_Static_assert(offsetof(sl_task_platform_t, sched_slot) == 736, "live slot");
 _Static_assert(sizeof(sl_task_platform_t) == 768u,
                "sl_task_platform_t fits 12 cache lines (1024B total task alloc)");
 
@@ -1687,6 +1708,14 @@ void* kova_sl_sched_alloc(size_t bytes, size_t workers) {
         free(view);
         return NULL;
     }
+    if (!keel_lightlock_init(&platform->slot_gate)) {
+        sl_live_shards_destroy(platform);
+        sl_tw_pools_destroy(platform->tw_pools, platform->tw_pool_count);
+        sl_task_slab_pool_destroy(platform->slab_pool);
+        keel_os_mutex_destroy(&platform->gate);
+        free(view);
+        return NULL;
+    }
     atomic_init(&platform->park.epoch, 0);
     atomic_init(&platform->park.sleepers, 0);
     atomic_init(&platform->handle, 0u);
@@ -1700,9 +1729,72 @@ void kova_sl_sched_bind_pool(void* sched, void* pool) {
     if (platform->slab_pool) platform->slab_pool->ws_pool = pool;
 }
 
+static void sl_recycle_final(sl_task_view_t* view);
+
+static void sl_reclaim_slots(sl_sched_platform_t* sp, size_t limit) {
+    while (limit--) {
+        keel_lightlock_lock(&sp->slot_gate);
+        kova_task_slot_t* slot = sp->reclaim;
+        if (slot) sp->reclaim = slot->next;
+        keel_lightlock_unlock(&sp->slot_gate);
+        if (!slot) break;
+        sl_recycle_final(slot->task);
+    }
+}
+
+static kova_task_slot_t* sl_slot_take(sl_sched_platform_t* sp) {
+    sl_reclaim_slots(sp, 2);
+    keel_lightlock_lock(&sp->slot_gate);
+    if (!sp->free_slots && sp->page_count < (1u << 22)) {
+        sl_slot_page_t* page = calloc(1, sizeof(*page));
+        if (page) {
+            page->next = sp->pages;
+            sp->pages = page;
+            uint32_t base = sp->page_count++ << 10;
+            for (unsigned i = 0; i < 1024; ++i) {
+                kova_task_slot_t* slot = &page->slots[i];
+                slot->meta.slot_index = base + i;
+                slot->next = sp->free_slots;
+                sp->free_slots = slot;
+            }
+        }
+    }
+    kova_task_slot_t* slot = sp->free_slots;
+    if (slot) sp->free_slots = slot->next;
+    keel_lightlock_unlock(&sp->slot_gate);
+    if (slot) {
+        uint64_t gen = slot->hot.slot_generation + 1;
+        slot->hot = (kova_task_sched_sidecar_t){.slot_generation = gen,
+            .home_worker = KOVA_WORKER_INVALID, .last_worker = KOVA_WORKER_INVALID};
+        atomic_init(&slot->meta.incarnation, gen);
+        atomic_init(&slot->meta.refs, 1); /* poll owner */
+        atomic_init(&slot->meta.delivery_refs, 0);
+        atomic_init(&slot->meta.flags, 0);
+        slot->meta.meter = slot->meta.completion = NULL;
+        slot->meta.resource_ticket = slot->meta.sample = NULL;
+    }
+    return slot;
+}
+
+static void sl_slot_put(sl_sched_platform_t* sp, kova_task_slot_t* slot) {
+    slot->task = NULL;
+    if (slot->hot.slot_generation == UINT64_MAX) return;
+    keel_lightlock_lock(&sp->slot_gate);
+    slot->next = sp->free_slots;
+    sp->free_slots = slot;
+    keel_lightlock_unlock(&sp->slot_gate);
+}
+
 void kova_sl_sched_free(void* sched) {
     if (!sched) return;
     sl_sched_platform_t* platform = sl_sched_platform_from_view(sched);
+    sl_reclaim_slots(platform, SIZE_MAX);
+    while (platform->pages) {
+        sl_slot_page_t* page = platform->pages;
+        platform->pages = page->next;
+        free(page);
+    }
+    keel_lightlock_destroy(&platform->slot_gate);
     sl_live_shards_destroy(platform);
     sl_tw_pools_destroy(platform->tw_pools, platform->tw_pool_count);
     platform->tw_pools = NULL;
@@ -1787,6 +1879,9 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     if (sched && bytes <= KOVA_T_BYTES) {
         pool = sl_sched_platform_from_view(sched)->slab_pool;
     }
+    sl_sched_platform_t* sp = sched ? sl_sched_platform_from_view(sched) : NULL;
+    kova_task_slot_t* slot = sp ? sl_slot_take(sp) : NULL;
+    if (sp && !slot) return NULL;
     int32_t owner_idx = -1;
     sl_task_view_t* view = NULL;
     if (pool) {
@@ -1795,7 +1890,10 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
     bool from_slab = (view != NULL);
     if (!view) {
         view = keel_task_aligned_alloc(allocation);
-        if (!view) return NULL;
+        if (!view) {
+            if (slot) sl_slot_put(sp, slot);
+            return NULL;
+        }
     }
     sl_task_platform_t* platform = (void*)((char*)view + offset);
     bool linked_reuse = from_slab && (platform->live_linked != 0u);
@@ -1811,7 +1909,8 @@ void* kova_sl_task_alloc_for_sched(void* sched, size_t bytes) {
         atomic_init(&((keel_sl_task_layout_t*)view)->mail_next, 0);
     }
     ((keel_sl_task_layout_t*)view)->sched = (uint64_t)(uintptr_t)sched;
-    platform->slab_next = NULL;
+    platform->sched_slot = slot;
+    if (slot) slot->task = view;
     platform->slab_owner_idx = (int16_t)owner_idx;
     platform->slab_in_cache = 0u;
     if (!from_slab) {
@@ -1906,11 +2005,15 @@ void kova_sl_task_release(sl_task_view_t* view) {
     keel_task_ctx_release_cold(ctx, false);
 }
 
-void kova_sl_task_recycle(sl_task_view_t* view) {
-    if (!view) return;
+static void sl_recycle_final(sl_task_view_t* view) {
+    RT053_HOOK(RT053_H_PRE_RECYCLE, view, kova_tc_gen(kova_sl_tc_load(view)));
     sl_task_platform_t* platform = view->platform;
     void* sched = (void*)(uintptr_t)((keel_sl_task_layout_t*)view)->sched;
     sl_task_slab_pool_t* pool = sched ? sl_sched_platform_from_view(sched)->slab_pool : NULL;
+    if (platform->sched_slot) {
+        sl_slot_put(sl_sched_platform_from_view(sched), platform->sched_slot);
+        platform->sched_slot = NULL;
+    }
     if (pool && platform && platform->live_linked) {
         /* P0-2(b): Gate on sticky ever_atomic (never cleared until recycle)
          * because sl_chan1_wait_resume resets wait_mode to LEGACY before exit. */
@@ -1936,6 +2039,13 @@ void kova_sl_task_recycle(sl_task_view_t* view) {
         if (sched) kova_sl_live_reg_remove(sched, view);
     }
     keel_task_aligned_free(view);
+}
+
+void kova_sl_task_recycle(sl_task_view_t* view) {
+    if (!view) return;
+    kova_task_slot_t* slot = view->platform->sched_slot;
+    if (!slot || atomic_fetch_sub_explicit(&slot->meta.refs, 1, memory_order_acq_rel) == 1)
+        sl_recycle_final(view);
 }
 
 void kova_sl_task_free(sl_task_view_t* view) {
