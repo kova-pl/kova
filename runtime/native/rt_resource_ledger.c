@@ -13,6 +13,16 @@ struct kova_resource_ledger {
 struct kova_resource_txn {
   kova_resource_ticket_t tickets[CELLS];
 };
+extern kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *);
+static void sync_frames(kova_resource_group_t *g, unsigned kind) {
+  if (kind != KOVA_RES_FRAME_BYTES && kind != KOVA_RES_HEAP_FALLBACK)
+    return;
+  kova_frame_counters_t *f = kova_rg_frames(g);
+  kova_resource_cell_t *c = g->ledger->cells;
+  f->heap_live = c[KOVA_RES_HEAP_FALLBACK].logical_live;
+  f->frame_live = c[KOVA_RES_FRAME_BYTES].logical_live;
+  f->frame_peak = c[KOVA_RES_FRAME_BYTES].peak;
+}
 static uint64_t serial;
 
 kova_resource_ledger_t *kova_ledger_new(uint32_t parallelism, bool root) {
@@ -155,8 +165,10 @@ void kova_resource_commit(kova_resource_txn_t *t) {
     kova_resource_ticket_t *q = &t->tickets[i];
     if (q->state != KOVA_TICKET_RESERVED)
       continue;
-    for (kova_resource_group_t *g = q->owner; g; g = g->parent)
+    for (kova_resource_group_t *g = q->owner; g; g = g->parent) {
       publish(&g->ledger->cells[i], q->amount);
+      sync_frames(g, i);
+    }
     atomic_store_explicit(&q->state, KOVA_TICKET_COMMITTED,
                           memory_order_release);
   }
@@ -183,6 +195,7 @@ static bool finish(kova_resource_ticket_t *q, uint64_t actual, bool rollback) {
     else
       c->logical_live -= q->amount;
     c->settled += actual;
+    sync_frames(g, q->kind);
   }
   kova_rg_unlock();
   kova_rg_release(q->resource_id, q->generation);
@@ -217,4 +230,44 @@ void kova_txn_end(kova_resource_txn_t *t) {
       finish(q, 0, true);
   }
   free(t);
+}
+
+// A slab token or task binding pins the whole path for these grouped deltas.
+// Inline bytes overlap the task allocation and never touch PHYSICAL.
+
+bool kova_frame_delta(kova_resource_group_t *g, size_t n, bool add,
+                      bool inlined) {
+  kova_rg_lock();
+  if (add) {
+    if (!kova_rg_open_locked(g))
+      goto reject;
+    for (kova_resource_group_t *p = g; p; p = p->parent) {
+      kova_resource_cell_t *c = &p->ledger->cells[KOVA_RES_FRAME_BYTES];
+      if (!fits(c, n)) {
+        c->rejected++;
+        p->ledger->pressure = KOVA_PRESSURE_HARD;
+        goto reject;
+      }
+    }
+  }
+  for (; g; g = g->parent) {
+    kova_resource_cell_t *c = &g->ledger->cells[KOVA_RES_FRAME_BYTES];
+    kova_frame_counters_t *f = kova_rg_frames(g);
+    if (add) {
+      c->reserved += n;
+      publish(c, n);
+    } else {
+      c->logical_live -= n;
+      c->settled += n;
+    }
+    f->frame_live = c->logical_live;
+    f->frame_peak = c->peak;
+    if (inlined)
+      f->inline_live += add ? n : 0 - n;
+  }
+  kova_rg_unlock();
+  return true;
+reject:
+  kova_rg_unlock();
+  return false;
 }

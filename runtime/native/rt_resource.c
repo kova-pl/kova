@@ -211,3 +211,24 @@ void **kova_rg_pages(kova_resource_group_t *g) {
     g = g->parent;
   return &g->shared->pages;
 }
+
+kova_frame_counters_t *kova_rg_frames(kova_resource_group_t *g) {
+  return &g->shared->frames;
+}
+struct kova_resource_owner *kova_rg_owner(kova_resource_group_t *g) {
+  return (struct kova_resource_owner *)g;
+}
+kova_resource_group_t *kova_rg_root(void *scheduler) {
+  kova_rg_lock();
+  kova_resource_group_t *root = NULL;
+  for (size_t i = 0; i < capacity; i++) {
+    kova_resource_group_t *g = registry[i].group;
+    if (g && !g->parent && g->shared->scheduler == scheduler &&
+        (!root || kova_rg_open_locked(g)))
+      root = g;
+  }
+  if (root)
+    atomic_fetch_add(&root->refs, 1);
+  kova_rg_unlock();
+  return root;
+}

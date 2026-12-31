@@ -12,7 +12,133 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
-extern keel_async_slab_t* kova_sl_current_slab(void);
+#include "rt_resource_internal.h"
+extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
+extern kova_resource_group_t *kova_rg_root(void *);
+extern bool kova_frame_delta(kova_resource_group_t *, size_t, bool, bool);
+extern kova_task_sched_sidecar_t *kova_slot_bind(kova_resource_group_t *, void **, uint16_t);
+extern bool kova_slot_unbind(void **, uint64_t);
+extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *, const kova_resource_request_t *);
+extern void kova_txn_end(kova_resource_txn_t *);
+
+// Key the binding by arena, never carrier TLS. Only the task owner uses a
+// borrowed binding. Retirement removes it before the task can be recycled.
+typedef struct binding {
+    struct binding *next;
+    keel_async_slab_t *arena;
+    void *slot;
+    void **word;
+    kova_task_sched_sidecar_t *hot;
+    kova_resource_txn_t *task;
+    size_t inline_bytes;
+} binding_t;
+static binding_t *bindings[256];
+static keel_lightlock_t binding_lock = KEEL_LIGHTLOCK_INIT;
+static _Atomic size_t bound;
+static binding_t *binding_find(keel_async_slab_t *arena, bool take) {
+    if (!atomic_load(&bound))
+        return NULL;
+    keel_lightlock_lock(&binding_lock);
+    binding_t **link = &bindings[((uintptr_t)arena >> 6) & 255];
+    while (*link && (*link)->arena != arena)
+        link = &(*link)->next;
+    binding_t *b = *link;
+    if (b && take) {
+        *link = b->next;
+        atomic_fetch_sub(&bound, 1);
+    }
+    keel_lightlock_unlock(&binding_lock);
+    return b;
+}
+static binding_t *bind_group(keel_task_ctx_t *ctx, kova_resource_group_t *g) {
+    binding_t *b = calloc(1, sizeof(*b));
+    if (!b)
+        return NULL;
+    b->arena = &ctx->arena;
+    b->word = &b->slot;
+    // The platform word at +736 is slab_next only while cached.
+    if (ctx->sched_task_view)
+        b->word = (void **)((char *)ctx + 736);
+    kova_resource_request_t r = {.amount = {[KOVA_RES_TASK_RECORD] = 1, [KOVA_RES_LIVE_TASK] = 1}};
+    b->task = kova_txn_new(g, &r);
+    if (!b->task || !(b->hot = kova_slot_bind(g, b->word, 0))) {
+        kova_txn_end(b->task);
+        free(b);
+        return NULL;
+    }
+    kova_resource_commit(b->task);
+    keel_lightlock_lock(&binding_lock);
+    binding_t **head = &bindings[((uintptr_t)b->arena >> 6) & 255];
+    b->next = *head;
+    *head = b;
+    atomic_fetch_add(&bound, 1);
+    keel_lightlock_unlock(&binding_lock);
+    return b;
+}
+bool kova_rg_bind_current(uint64_t id, uint64_t gen) {
+    keel_task_ctx_t *ctx = keel_sl_current_ctx();
+    if (!ctx || binding_find(&ctx->arena, false) || ctx->arena.current || ctx->inline_frame_in_use)
+        return false;
+    kova_resource_group_t *g = kova_rg_get(id, gen);
+    if (!g)
+        return false;
+    bool ok = bind_group(ctx, g) != NULL;
+    kova_rg_release(id, gen);
+    return ok;
+}
+kova_resource_group_t *kova_rg_current(void) {
+    keel_task_ctx_t *ctx = keel_sl_current_ctx();
+    if (!ctx)
+        return NULL;
+    binding_t *b = binding_find(&ctx->arena, false);
+    if (!b && ctx->sched_task_view) {
+        keel_sl_task_layout_t *t = ctx->sched_task_view;
+        kova_resource_group_t *g = kova_rg_root((void *)(uintptr_t)t->sched);
+        if (g) {
+            b = bind_group(ctx, g);
+            kova_rg_release(g->id, g->generation);
+            if (!b)
+                keel_rt_fatal_trap("resource group task admission failed");
+        }
+    }
+    return b ? b->hot->group : NULL;
+}
+void kova_arena_retire(keel_async_slab_t *arena) {
+    binding_t *b = binding_find(arena, true);
+    if (!b)
+        return;
+    if (b->inline_bytes)
+        kova_frame_delta(b->hot->group, b->inline_bytes, false, true);
+    if (!kova_slot_unbind(b->word, b->hot->slot_generation))
+        keel_rt_fatal_trap("busy resource slot");
+    kova_txn_end(b->task);
+    free(b);
+}
+
+void *kova_heap_frame_alloc(kova_resource_group_t *g, size_t bytes, kova_resource_txn_t **out) {
+    if (!out || bytes > SIZE_MAX - 15)
+        return NULL;
+    size_t n = ((bytes ? bytes : 1) + 15) & ~(size_t)15;
+    kova_resource_request_t r = {.amount = {[KOVA_RES_FRAME_BYTES] = n, [KOVA_RES_HEAP_FALLBACK] = n},
+                                 .physical_bytes = n};
+    kova_resource_txn_t *t = kova_txn_new(g, &r);
+    if (!t)
+        return NULL;
+    void *ptr = malloc(n);
+    if (!ptr) {
+        kova_txn_end(t);
+        return NULL;
+    }
+    kova_resource_commit(t);
+    *out = t;
+    return ptr;
+}
+void kova_heap_frame_free(void *ptr, kova_resource_txn_t *t) {
+    free(ptr);
+    kova_txn_end(t);
+}
+
+extern keel_async_slab_t *kova_sl_current_slab(void);
 
 /* Read the process setting once. No scheduler locks or extra frame fields.
  * The active leaf may belong to a nested child, so emit its header and
@@ -60,8 +186,18 @@ KEEL_WASM_ABI void* keel_async_frame_alloc(size_t bytes) {
 #if !defined(__wasm__)
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (ctx) {
+        if (bytes > SIZE_MAX - 15) keel_rt_fatal_trap("frame size overflow");
+        kova_resource_group_t *g = kova_rg_current();
+        bool inlined = g && keel_task_ctx_inline_frame(ctx) && !ctx->inline_frame_in_use &&
+                       minimum <= KEEL_TASK_INLINE_FRAME_BYTES;
+        size_t n = (minimum + 15) & ~(size_t)15;
+        if (inlined && !kova_frame_delta(g, n, true, true)) keel_rt_fatal_trap("inline frame budget");
         uint32_t flags = 0;
         frame = keel_task_frame_alloc(ctx, bytes, &flags);
+        if (inlined) {
+            if (frame == keel_task_ctx_inline_frame(ctx)) binding_find(&ctx->arena, false)->inline_bytes = n;
+            else kova_frame_delta(g, n, false, true);
+        }
     } else {
         keel_async_slab_t* slab = kova_sl_current_slab();
         if (slab) frame = keel_async_slab_alloc(slab, bytes);
@@ -84,6 +220,13 @@ KEEL_WASM_ABI void keel_async_frame_free(void* ptr, size_t bytes) {
     keel_task_ctx_t* ctx = keel_sl_current_ctx();
     if (ctx) {
         keel_task_frame_free(ctx, ptr, bytes, 0);
+        if (ptr == keel_task_ctx_inline_frame(ctx)) {
+            binding_t *b = binding_find(&ctx->arena, false);
+            if (b && b->inline_bytes) {
+                kova_frame_delta(b->hot->group, b->inline_bytes, false, true);
+                b->inline_bytes = 0;
+            }
+        }
         return;
     }
     keel_async_slab_t* slab = kova_sl_current_slab();
