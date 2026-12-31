@@ -800,7 +800,16 @@ endfunction()
 
 function(kova_register_rt053_tests)
     add_custom_target(rt053_all)
-    add_custom_target(rt053_bench)
+    add_executable(rt053_bench EXCLUDE_FROM_ALL
+        benchmarks/runtime/rt053_driver.c
+        benchmarks/runtime/rt053_open_loop.c
+        benchmarks/runtime/rt053_workloads.c)
+    target_compile_features(rt053_bench PRIVATE c_std_11)
+    target_include_directories(rt053_bench PRIVATE runtime/native runtime/obs runtime/abi/include)
+    kova_link_test_runtime(rt053_bench)
+    if(TARGET Threads::Threads)
+        target_link_libraries(rt053_bench PRIVATE Threads::Threads)
+    endif()
     add_custom_target(rt053_existing)
     add_dependencies(rt053_all rt053_existing)
     foreach(n RANGE 0 8)
