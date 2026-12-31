@@ -431,3 +431,20 @@ bool kova_vthread_can_wait_bounded(int64_t handle) {
     (void)handle;
     return false;
 }
+
+SEED_WEAK void keel_arena_set_label(uintptr_t arena, const char* label);
+void keel_arena_set_label(uintptr_t arena, const char* label) {
+    (void)arena;
+    (void)label;
+}
+
+SEED_WEAK bool kova_mem_arena_census(const void* mgr, void* out_report,
+    void* out_sites, size_t sites_cap);
+bool kova_mem_arena_census(const void* mgr, void* out_report,
+    void* out_sites, size_t sites_cap) {
+    (void)mgr;
+    (void)out_report;
+    (void)out_sites;
+    (void)sites_cap;
+    return false;
+}
