@@ -1,0 +1,47 @@
+//! Immutable during lowering. Catalog indices are sorted independently of FuncId.
+package stage1.direct_common.direct_pgo
+
+import stage1.pir.cbpir_pgo.{PgoCatalog, PGO_FN_ENTRY, PGO_COND_BRANCH}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan}
+import stage1.storage.map.{DomainMap}
+
+pub struct NativePlan {
+    pub plan: CbpirPgoPlan,
+    index: DomainMap[u64, i64],
+}
+
+fn coordinate(id: u32, inst: u32) -> u64 {
+    return (builtin.to[u64](id) << 32) | builtin.to[u64](inst)
+}
+
+impl NativePlan {
+    // The caller retains ownership of the matched plan and its counter storage.
+    pub fn create(cat: PgoCatalog, plan: CbpirPgoPlan) -> Result[NativePlan, String] {
+        if cat.digest != plan.catalog_digest { return Err("direct: profile catalog mismatch") }
+        let index = DomainMap[u64, i64].new()
+        for i in 0..plan.evidence.len() {
+            let e = plan.evidence.index_get(i)
+            if e.absent || e.lost != 0 { continue }
+            let site = e.site
+            if site.kind != PGO_FN_ENTRY && site.kind != PGO_COND_BRANCH { continue }
+            let fi = builtin.to[i64](site.function_index)
+            if fi >= cat.functions.len() { continue }
+            let f = cat.functions.index_get(fi)
+            let ordinal = builtin.to[i64](site.ordinal)
+            if ordinal >= f.count || e.count != (if site.kind == PGO_FN_ENTRY { 1 } else { 2 }) ||
+                e.first < 0 || e.first > plan.counts.len() - e.count { continue }
+            let matched = cat.sites.index_get(f.first + ordinal)
+            if matched.kind != site.kind || matched.key != site.key ||
+                matched.pod_local_inst != site.pod_local_inst { continue }
+            let key = coordinate(f.id, site.pod_local_inst)
+            if index.contains(key) {
+                index.drop()
+                return Err("direct: duplicate profile coordinate")
+            }
+            let _ = index.insert(key, e.first)
+        }
+        return Ok(NativePlan { plan: plan, index: index })
+    }
+
+    pub fn destroy(self) { self.index.drop() }
+}
