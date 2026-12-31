@@ -14,7 +14,7 @@ pub struct ResourceGroupConfig {
 }
 
 @repr(.c)
-pub struct ResourceGroupHandle {
+pub struct ResourceGroupId {
     pub id: u64,
     pub generation: u64,
 }
@@ -75,25 +75,51 @@ pub fn default_config(workers: u32) -> ResourceGroupConfig {
     }
 }
 
-pub fn create(scheduler: usize, parent: ResourceGroupHandle, config: ResourceGroupConfig) -> Option[ResourceGroupHandle] {
+/// One public reference. Copy identity() for observation or retain() for
+/// an independent lifetime. Closing admission is separate from retirement.
+@unique
+pub struct ResourceGroup {
+    key: ResourceGroupId,
+}
+
+impl Drop for ResourceGroup {
+    @no_suspend
+    fn drop(move self) {
+        unsafe { kova_rg_release(self.key.id, self.key.generation) }
+    }
+}
+
+pub fn create(scheduler: usize, parent: ResourceGroupId, config: ResourceGroupConfig) -> Option[ResourceGroup] {
     let mut input = config
-    let mut result = ResourceGroupHandle { id: 0, generation: 0 }
+    let mut result = ResourceGroupId { id: 0, generation: 0 }
     let rc = unsafe { kova_rg_create(scheduler, parent.id, parent.generation,
         builtin.addr(builtin.stack_addr(input)), builtin.addr(builtin.stack_addr(result))) }
     if rc != 0 { return None }
-    return Some(result)
+    return Some(ResourceGroup { key: result })
 }
 
-impl ResourceGroupHandle {
-    pub fn root(scheduler: usize, workers: u32) -> Option[ResourceGroupHandle] {
-        return create(scheduler, ResourceGroupHandle { id: 0, generation: 0 }, default_config(workers))
+impl ResourceGroup {
+    pub fn root(scheduler: usize, workers: u32) -> Option[ResourceGroup] {
+        return create(scheduler, ResourceGroupId { id: 0, generation: 0 }, default_config(workers))
     }
 
-    pub fn retain(self) -> bool { return unsafe { kova_rg_retain(self.id, self.generation) } }
-    pub fn release(self) { unsafe { kova_rg_release(self.id, self.generation) } }
-    pub fn close(self) -> bool { return unsafe { kova_rg_close(self.id, self.generation) == 0 } }
-    pub fn bind_current(self) -> bool { return unsafe { kova_rg_bind_current(self.id, self.generation) } }
+    pub fn identity(self) -> ResourceGroupId { return self.key }
 
+    pub fn retain(self) -> Option[ResourceGroup] {
+        if !unsafe { kova_rg_retain(self.key.id, self.key.generation) } { return None }
+        return Some(ResourceGroup { key: self.key })
+    }
+
+    // Consuming the owner runs Drop on return.
+    pub fn release(move self) {}
+    pub fn close(self) -> bool { return unsafe { kova_rg_close(self.key.id, self.key.generation) == 0 } }
+    pub fn bind_current(self) -> bool { return unsafe { kova_rg_bind_current(self.key.id, self.key.generation) } }
+    pub fn set_limit(self, kind: u32, hard: u64) -> bool { return self.key.set_limit(kind, hard) }
+    pub fn pressure(self) -> Option[i32] { return self.key.pressure() }
+    pub fn snapshot(self) -> Option[ResourceGroupSnapshot] { return self.key.snapshot() }
+}
+
+impl ResourceGroupId {
     pub fn set_limit(self, kind: u32, hard: u64) -> bool {
         return unsafe { kova_rg_set_limit(self.id, self.generation, kind, hard) }
     }

@@ -20,6 +20,7 @@ extern kova_resource_txn_t *kova_txn_new(kova_resource_group_t *, const kova_res
 extern void kova_txn_end(kova_resource_txn_t *);
 extern kova_resource_ticket_t *kova_txn_ticket(kova_resource_txn_t *, unsigned);
 extern int kova_io_reserve(kova_resource_group_t *, int32_t *, bool, void **);
+extern void kova_rg_put(uint64_t, uint64_t);
 extern int64_t kova_io_end(void *, int64_t);
 
 typedef struct fd_owner {
@@ -96,7 +97,7 @@ int kova_io_begin(int64_t fd, int32_t *size, bool datagram, void **out) {
     keel_lightlock_unlock(&fd_gate);
     int status = kova_io_reserve(g, size, datagram, out);
     if (g)
-        kova_rg_release(g->id, g->generation);
+        kova_rg_put(g->id, g->generation);
     return status;
 }
 

@@ -5,6 +5,7 @@
 #include <assert.h>
 extern void kova_reclaim_drain(void);
 extern bool kova_rg_bind_current(uint64_t, uint64_t);
+extern void kova_rg_put(uint64_t, uint64_t);
 extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
 extern struct kova_resource_owner *kova_rg_owner(kova_resource_group_t *);
 extern bool kova_rg_limit(kova_resource_group_t *, unsigned, uint64_t);
@@ -58,7 +59,7 @@ static void test_pal(kova_resource_group_handle_t a) {
   assert(kova_io_end(io, 3) == 3);
   assert(!kova_io_begin(-1, &n, false, &io) && n >= 13);
   kova_io_end(io, -1);
-  kova_rg_release(a.id, a.generation);
+  kova_rg_put(a.id, a.generation);
 }
 extern void kova_rg_task_depths(kova_resource_group_t *,
                                 kova_resource_group_snapshot_t *, uint64_t *,
@@ -103,7 +104,7 @@ static void test_park(kova_resource_group_handle_t h) {
   s = (kova_resource_group_snapshot_t){0};
   kova_rg_task_depths(g, &s, NULL, &held);
   assert(!s.parked && held == 1);
-  kova_rg_release(h.id, h.generation);
+  kova_rg_put(h.id, h.generation);
   assert(kova_sl_tc_cancel_lease_release(t, gen));
   kova_sl_task_free((struct sl_task_view *)t);
 }
@@ -183,6 +184,6 @@ int main(void) {
   kova_reclaim_drain();
   assert(kova_rg_snapshot(b.id, b.generation, &s) && !s.frame_bytes_live &&
          !s.physical_committed);
-  kova_rg_release(b.id, b.generation);
+  kova_rg_put(b.id, b.generation);
   kova_rg_release(b.id, b.generation);
 }

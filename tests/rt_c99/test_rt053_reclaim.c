@@ -1,6 +1,7 @@
 #include "rt_resource_internal.h"
 #undef NDEBUG
 #include <assert.h>
+extern void kova_rg_put(uint64_t, uint64_t);
 extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
 extern struct kova_resource_owner *kova_rg_owner(kova_resource_group_t *);
 extern void kova_reclaim_drain(void);
@@ -27,7 +28,7 @@ int main(void) {
   keel_async_slab_destroy(&s);
   kova_resource_group_snapshot_t snap;
   assert(kova_rg_snapshot(h.id, h.generation, &snap) && !snap.frame_bytes_live);
-  kova_rg_release(h.id, h.generation);
+  kova_rg_put(h.id, h.generation);
   kova_rg_release(h.id, h.generation);
 #ifdef KOVA_RT_TEST_HOOKS
   assert(snap.pending_reclaim > 0 &&

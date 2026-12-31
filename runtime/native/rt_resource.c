@@ -25,6 +25,7 @@ extern void kova_slots_destroy(void *);
 typedef struct {
   kova_resource_group_t *group;
   uint64_t generation;
+  uint64_t handles;
 } entry_t;
 static entry_t *registry;
 static size_t capacity;
@@ -49,7 +50,15 @@ kova_resource_group_t *kova_rg_get(uint64_t id, uint64_t gen) {
   return g;
 }
 bool kova_rg_retain(uint64_t id, uint64_t gen) {
-  return kova_rg_get(id, gen) != NULL;
+  // Only create/retain issue public references. Each permits one release.
+  kova_rg_lock();
+  kova_resource_group_t *g = lookup(id, gen);
+  if (g) {
+    registry[id - 1].handles++;
+    atomic_fetch_add(&g->refs, 1);
+  }
+  kova_rg_unlock();
+  return g != NULL;
 }
 
 static void dispose(kova_resource_group_t *g) {
@@ -67,9 +76,16 @@ static void dispose(kova_resource_group_t *g) {
   keel_task_aligned_free(g);
 }
 
-void kova_rg_release(uint64_t id, uint64_t gen) {
+static void release_ref(uint64_t id, uint64_t gen, bool handle) {
   kova_rg_lock();
   kova_resource_group_t *g = lookup(id, gen);
+  if (g && handle) {
+    if (!registry[id - 1].handles) {
+      kova_rg_unlock();
+      return;
+    }
+    registry[id - 1].handles--;
+  }
   while (g &&
          atomic_fetch_sub_explicit(&g->refs, 1, memory_order_acq_rel) == 1) {
     registry[g->id - 1].group = NULL;
@@ -83,6 +99,15 @@ void kova_rg_release(uint64_t id, uint64_t gen) {
     g = parent;
   }
   kova_rg_unlock();
+}
+
+void kova_rg_release(uint64_t id, uint64_t gen) {
+  release_ref(id, gen, true);
+}
+
+// Internal pins (get, root, child, slot and ticket) never consume handles.
+void kova_rg_put(uint64_t id, uint64_t gen) {
+  release_ref(id, gen, false);
 }
 
 bool kova_rg_open_locked(kova_resource_group_t *g) {
@@ -157,6 +182,7 @@ int32_t kova_rg_create(void *scheduler, uint64_t id, uint64_t gen,
   g->id = i + 1;
   g->generation = ++registry[i].generation;
   registry[i].group = g;
+  registry[i].handles = 1;
   if (!p)
     atomic_fetch_add(&roots, 1);
   *(kova_resource_group_handle_t *)out =
@@ -169,7 +195,7 @@ fail:
   if (g)
     dispose(g);
   if (p)
-    kova_rg_release(id, gen);
+    kova_rg_put(id, gen);
   return -1;
 }
 
@@ -199,7 +225,7 @@ bool kova_rg_snapshot(uint64_t id, uint64_t gen, void *out) {
   snap.pending_reclaim = g->shared->frames.pending_reclaim;
   kova_rg_unlock();
   *(kova_resource_group_snapshot_t *)out = snap;
-  kova_rg_release(id, gen);
+  kova_rg_put(id, gen);
   return true;
 }
 

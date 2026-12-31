@@ -6,6 +6,7 @@ extern void **kova_rg_pages(kova_resource_group_t *);
 extern void kova_rg_lock(void);
 extern void kova_rg_unlock(void);
 extern bool kova_rg_open_locked(kova_resource_group_t *);
+extern void kova_rg_put(uint64_t, uint64_t);
 extern kova_worker_group_state_t *kova_rg_worker(kova_resource_group_t *,
                                                  uint32_t);
 
@@ -97,6 +98,6 @@ bool kova_slot_unbind(void **word, uint64_t generation) {
   if (generation != UINT64_MAX)
     p->head = i;
   kova_rg_unlock();
-  kova_rg_release(g->id, g->generation);
+  kova_rg_put(g->id, g->generation);
   return true;
 }

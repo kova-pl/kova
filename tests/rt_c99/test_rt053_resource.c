@@ -1,6 +1,7 @@
 #include "rt_resource_internal.h"
 #undef NDEBUG
 #include <assert.h>
+extern void kova_rg_put(uint64_t, uint64_t);
 extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
 extern kova_task_sched_sidecar_t *kova_slot_bind(kova_resource_group_t *,
                                                  void **, uint16_t);
@@ -65,6 +66,11 @@ int main(void) {
   }
   assert(kova_rg_create(h, id, gen, &c, &h[8]));
   kova_resource_group_t *g = kova_rg_get(id, gen);
+  // A duplicate public release must not steal the child's parent pin.
+  kova_rg_release(h[0].id, h[0].generation);
+  kova_rg_release(h[0].id, h[0].generation);
+  kova_resource_group_snapshot_t snap;
+  assert(kova_rg_snapshot(h[0].id, h[0].generation, &snap));
   test_ledger(g);
   void *words[1025] = {0};
   for (int i = 0; i < 1025; i++)
@@ -78,7 +84,8 @@ int main(void) {
   for (int i = 0; i < 1025; i++)
     assert(kova_slot_unbind(words + i, i == 1024 ? 2 : 1));
   assert(!kova_slot_bind(g, words, 0));
-  kova_rg_release(id, gen);
+  kova_rg_put(id, gen);
+  assert(!kova_rg_snapshot(h[0].id, h[0].generation, &snap));
   assert(!kova_rg_create(h, 0, 0, &c, &h[8]));
   assert(h[8].id == h[0].id && !kova_rg_retain(h[0].id, h[0].generation));
   kova_rg_release(h[8].id, h[8].generation);

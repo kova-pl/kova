@@ -47,6 +47,7 @@ kova_resource_ledger_t *kova_ledger_new(uint32_t parallelism, bool root) {
   }
   return l;
 }
+extern void kova_rg_put(uint64_t, uint64_t);
 extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
 // One adapter per scheduler tree. Install before the first physical
 // reservation. A child pins the root, including its immutable callbacks.
@@ -72,7 +73,7 @@ bool kova_rg_install(uint64_t id, uint64_t gen, uint64_t capacity, int64_t ctrl,
       c->hard_limit = capacity;
   }
   kova_rg_unlock();
-  kova_rg_release(id, gen);
+  kova_rg_put(id, gen);
   return ok;
 }
 void kova_ledger_retire(kova_resource_ledger_t *l) {
@@ -178,7 +179,7 @@ bool kova_rg_set_limit(uint64_t id, uint64_t gen, uint32_t kind,
   if (!g)
     return false;
   bool ok = kova_rg_limit(g, kind, hard);
-  kova_rg_release(id, gen);
+  kova_rg_put(id, gen);
   return ok;
 }
 int32_t kova_rg_read_pressure(uint64_t id, uint64_t gen) {
@@ -186,7 +187,7 @@ int32_t kova_rg_read_pressure(uint64_t id, uint64_t gen) {
   if (!g)
     return -1;
   int32_t pressure = (int32_t)kova_rg_pressure(g);
-  kova_rg_release(id, gen);
+  kova_rg_put(id, gen);
   return pressure;
 }
 static uint64_t amount(const kova_resource_request_t *r, unsigned i) {
@@ -241,7 +242,7 @@ int32_t kova_resource_reserve(kova_resource_group_t *g,
       path[d]->ledger->cells[PHYSICAL].reserved -= r->physical_bytes;
     t->tickets[PHYSICAL].state = KOVA_TICKET_ROLLED_BACK;
     kova_rg_unlock();
-    kova_rg_release(g->id, g->generation);
+    kova_rg_put(g->id, g->generation);
     kova_resource_rollback(t);
     return -1;
   }
@@ -275,7 +276,7 @@ void kova_commit_chunk(kova_resource_txn_t *t) {
           &q->state, &state, KOVA_TICKET_SETTLED, memory_order_acq_rel,
           memory_order_acquire))
     abort();
-  kova_rg_release(q->resource_id, q->generation);
+  kova_rg_put(q->resource_id, q->generation);
 }
 static bool finish(kova_resource_ticket_t *q, uint64_t actual, bool rollback) {
   if (!q || actual > q->amount)
@@ -309,7 +310,7 @@ static bool finish(kova_resource_ticket_t *q, uint64_t actual, bool rollback) {
     if (l->uncharge)
       l->uncharge(l->ctrl, q->amount);
   }
-  kova_rg_release(q->resource_id, q->generation);
+  kova_rg_put(q->resource_id, q->generation);
   return true;
 }
 bool kova_resource_settle(kova_resource_ticket_t *q, uint64_t actual) {

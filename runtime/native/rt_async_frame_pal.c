@@ -42,6 +42,7 @@ typedef struct {
     binding_t *head;
 } park_bucket_t;
 extern void *kova_rg_parking(kova_resource_group_t *);
+extern void kova_rg_put(uint64_t, uint64_t);
 extern uint32_t kova_slot_index(kova_task_sched_sidecar_t *);
 void *kova_parking_new(void) {
     size_t bytes = sizeof(park_bucket_t) * KOVA_PARK_STRIPES;
@@ -164,7 +165,7 @@ bool kova_rg_bind_current(uint64_t id, uint64_t gen) {
     if (!g)
         return false;
     bool ok = bind_group(ctx, g) != NULL;
-    kova_rg_release(id, gen);
+    kova_rg_put(id, gen);
     return ok;
 }
 kova_resource_group_t *kova_rg_current(void) {
@@ -177,7 +178,7 @@ kova_resource_group_t *kova_rg_current(void) {
         kova_resource_group_t *g = kova_rg_root((void *)(uintptr_t)t->sched);
         if (g) {
             b = bind_group(ctx, g);
-            kova_rg_release(g->id, g->generation);
+            kova_rg_put(g->id, g->generation);
             if (!b)
                 keel_rt_fatal_trap("resource group task admission failed");
         }
