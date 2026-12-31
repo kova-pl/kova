@@ -14,6 +14,8 @@ import stage1.kova_hir_pool.{
     HIR_TY_U128, HIR_TY_U16, HIR_TY_U32, HIR_TY_U64, HIR_TY_U8, HIR_TY_USIZE, HIR_TY_VOID,
     TypeId, hir_i64,
 }
+import stage1.verify.smt_dag.{FormulaArena, parse_formula, render_formula, frame}
+import std.crypto.{blake3_hex}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{Buf, fmt_i64, fmt_u64}
@@ -812,6 +814,13 @@ struct SmtFunDecl {
 }
 
 pub struct SmtScript {
+    dag: FormulaArena,
+    fragments: DomainMap[String, String],
+    pub fallback_fragments: DomainVec[String],
+    prefix: DomainVec[String],
+    decl_index: DomainMap[String, i64],
+    fun_decl_index: DomainMap[String, i64],
+    pub declaration_error: DomainVec[String],
     products: DomainVec[SmtProduct],
     max_quotients: DomainVec[String],
     pub uses_arrays: bool,
@@ -827,6 +836,13 @@ pub struct SmtScript {
 impl SmtScript {
     pub fn new() -> SmtScript {
         return SmtScript {
+            dag: FormulaArena.new(),
+            fragments: DomainMap[String, String].new(),
+            fallback_fragments: DomainVec[String].new(),
+            prefix: DomainVec[String].new(),
+            decl_index: DomainMap[String, i64].new(),
+            fun_decl_index: DomainMap[String, i64].new(),
+            declaration_error: DomainVec[String].new(),
             products: DomainVec[SmtProduct].with_capacity(4),
             max_quotients: DomainVec[String].with_capacity(2),
             uses_arrays: false,
@@ -841,6 +857,39 @@ impl SmtScript {
     }
 
     pub fn destroy(self) -> void {
+        self.dag.destroy()
+        self.fragments.drop()
+        self.fallback_fragments.drop()
+        self.prefix.drop()
+        self.decl_index.drop()
+        self.fun_decl_index.drop()
+        self.declaration_error.drop()
+        self.products.drop()
+        self.max_quotients.drop()
+        self.decls.drop()
+        self.fun_decls.drop()
+        self.comments.drop()
+        self.asserts.drop()
+        self.params.drop()
+    }
+
+    fn formula(self, text: String) -> String {
+        if let Some(rendered) = self.fragments.get(text) { return rendered }
+        if self.fragments.len() >= 262144 { return text }
+        let rendered = parse_formula(self.dag, text) catch {
+            self.fallback_fragments.push(text)
+            let _ = self.fragments.insert(text, text)
+            return text
+        }
+        let term = render_formula(self.dag, rendered) catch { text }
+        let _ = self.fragments.insert(text, term)
+        return term
+    }
+
+    fn conflict(self, name: String) -> void {
+        if self.declaration_error.len() == 0 {
+            self.declaration_error.push("conflicting SMT declaration: " + name)
+        }
     }
 
     // Instantiate only ground BV identities, never facts about which path
@@ -893,26 +942,38 @@ impl SmtScript {
     }
 
     pub fn add_decl(self, name: String, sort: String) -> void {
-        let mut i: i64 = 0
-        while i < self.decls.len() {
-            if self.decls.index_get(i).name == name { return }
-            i += 1
+        if self.fun_decl_index.contains(name) { self.conflict(name); return }
+        if let Some(i) = self.decl_index.get(name) {
+            if self.decls.index_get(i).sort != sort { self.conflict(name) }
+            return
         }
+        let _ = self.decl_index.insert(name, self.decls.len())
         self.decls.push(SmtDecl { name: name, sort: sort })
     }
 
     pub fn add_fun_decl(self, name: String, arg_sorts: String, ret_sort: String) -> void {
-        let mut i: i64 = 0
-        while i < self.fun_decls.len() {
-            if self.fun_decls.index_get(i).name == name { return }
-            i += 1
+        if self.decl_index.contains(name) { self.conflict(name); return }
+        if let Some(i) = self.fun_decl_index.get(name) {
+            let prior = self.fun_decls.index_get(i)
+            if prior.arg_sorts != arg_sorts || prior.ret_sort != ret_sort { self.conflict(name) }
+            return
         }
+        let _ = self.fun_decl_index.insert(name, self.fun_decls.len())
         self.fun_decls.push(SmtFunDecl { name: name, arg_sorts: arg_sorts, ret_sort: ret_sort })
     }
 
     pub fn add_assert(self, expr: String) -> void {
         if expr == "true" { return }
-        self.asserts.push(expr)
+        let term = self.formula(expr)
+        let prior = self.prefix.last() ?? blake3_hex("assert-prefix-v1")
+        self.prefix.push(blake3_hex(frame(prior) + frame(blake3_hex(term))))
+        self.asserts.push(term)
+    }
+
+    pub fn formula_digest(self, count: i64, goal: String, theory_digest: String) -> String {
+        let limit = if count < 0 || count > self.prefix.len() { self.prefix.len() } else { count }
+        let prefix = self.prefix.get(limit - 1) ?? blake3_hex("assert-prefix-v1")
+        return blake3_hex(frame(prefix) + frame(blake3_hex(self.formula(goal))) + frame(theory_digest))
     }
 
     pub fn add_param(self, info: SmtParamInfo) -> void {
@@ -938,6 +999,7 @@ impl SmtScript {
     // complete declared atoms, never substrings, quoted symbols or literals.
     pub fn render_semantic_prefix(self, goal_expr: String, assert_limit: i64) -> String {
         let names = DomainMap[String, String].new()
+        defer names.drop()
         let mut out = Buf.new()
         for i in 0..self.decls.len() {
             let _ = names.insert(self.decls.index_get(i).name, "$decl" + fmt_i64(i))
@@ -973,6 +1035,9 @@ impl SmtScript {
     fn render_commands(self, goal_expr: String, assert_limit: i64, display: bool) -> String {
         let mut out = ""
         let mut i: i64 = 0
+        if let Some(err) = self.declaration_error.first() {
+            return "; encoding error: " + err + "\n(kova-encoding-error)\n"
+        }
         let mut needs_abv = self.uses_arrays
         while i < self.decls.len() {
             if contains(self.decls.index_get(i).sort, "(Array ") {
@@ -1037,7 +1102,7 @@ impl SmtScript {
             i += 1
         }
         if display { out = out + "; Verification condition (unsat => proved, sat => counterexample)\n" }
-        out = out + "(assert (not " + goal_expr + "))\n"
+        out = out + "(assert (not " + self.formula(goal_expr) + "))\n"
         out = out + "(check-sat)\n"
         return out
     }

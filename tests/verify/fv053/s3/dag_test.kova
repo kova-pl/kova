@@ -1,0 +1,47 @@
+package dag_test
+
+import stage1.verify.smt_emit.{SmtScript}
+import stage1.verify.smt_dag.{FormulaArena, parse_formula, render_formula}
+import std.text.{contains}
+
+@test("repeated typed terms share nodes and deterministic lets")
+fn repeated() {
+    let a = FormulaArena.new()
+    defer a.destroy()
+    let expr = "(= (bvadd x y) (bvadd x y))"
+    let root = parse_formula(a, expr) catch { assert(false); return }
+    for i in 0..100000 {
+        let again = parse_formula(a, "(bvadd x y)") catch { assert(false); return }
+        assert(again != root)
+    }
+    assert_eq(a.nodes.len(), 4)
+    let rendered = render_formula(a, root) catch { assert(false); return }
+    assert_eq(rendered, "(let (($kova.dag.0 (bvadd x y))) (= $kova.dag.0 $kova.dag.0))")
+}
+
+@test("prefix and binder boundaries")
+fn prefix() {
+    let s = SmtScript.new()
+    defer s.destroy()
+    s.add_decl("x", "Bool")
+    s.add_decl("x", "Bool")
+    assert_eq(s.decls.len(), 1)
+    s.add_assert("x")
+    let before = s.render_base_prefix("false", 1)
+    let digest = s.formula_digest(1, "false", "bv")
+    s.add_assert("(not x)")
+    assert_eq(before, s.render_base_prefix("false", 1))
+    assert_eq(digest, s.formula_digest(1, "false", "bv"))
+    let shadow = "(forall ((x Bool)) (exists ((x Bool)) (and x x)))"
+    assert(contains(s.render_base(shadow), shadow))
+    s.add_fun_decl("f", "(Bool)", "Bool")
+    s.add_fun_decl("f", "(Bool)", "Bool")
+    assert(!contains(s.render_base("x"), "encoding error"))
+    s.add_fun_decl("f", "(Int)", "Bool")
+    assert(contains(s.render_base("x"), "encoding error"))
+    let other = SmtScript.new()
+    defer other.destroy()
+    other.add_decl("x", "Bool")
+    other.add_decl("x", "Int")
+    assert(contains(other.render_base("false"), "encoding error"))
+}
