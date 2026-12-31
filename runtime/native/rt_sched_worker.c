@@ -1031,6 +1031,14 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
         uint64_t deadline = tick_stackless_locked(sched);
         keel_os_mutex_unlock(&sched->admission.gate);
         uint64_t tw_deadline = tick_worker_wheel(worker);
+        /* P0 #3: Never enter OS idle wait with a zero re-tick deadline while
+         * budgeted wheel work remains pending (0 means infinite wait in PAL). */
+        if ((worker->timer_wheel && worker->timer_wheel->initialized &&
+             worker->timer_wheel->more_due) ||
+            tw_deadline == 0ULL) {
+            kova_sched_idle_cancel(worker);
+            continue;
+        }
         deadline = merge_deadlines(deadline, tw_deadline);
         ready_task_t* task = worker_take(worker, &stolen, true);
         if (!task) {

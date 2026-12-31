@@ -1644,6 +1644,10 @@ void kova_sl_bind_ctx(sl_task_view_t* view) {
     }
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
+    /* P0 #4: Retire/reset any completed atomic timer state at the common
+     * dispatch boundary before ANY coroutine body runs (including direct
+     * keel_sl_park_commit(..., KEEL_SL_PARK_TIMER, ...) callers). */
+    kova_sl_task_tw_resume_atomic(ctx);
     platform->bound_carrier = keel_task_current_exec();
     ctx->saved_ctx = keel_sl_swap_ctx(ctx);
     platform->saved_envelope = keel_task_envelope_swap(&ctx->envelope);
@@ -2211,11 +2215,18 @@ bool kova_sl_task_tw_detach_locked(void* task) {
                                                 SL_TW_DETACH_DETACHED,
                                                 memory_order_acq_rel,
                                                 memory_order_acquire)) {
+        uint64_t wake_gen = e->wake_gen;
         atomic_store_explicit(&p->tw_sleep_entry, NULL, memory_order_release);
         if (kova_timer_wheel_cancel(&e->tw)) {
             atomic_fetch_add_explicit(&g_sl_tw_canceled, 1u, memory_order_relaxed);
         }
         sl_tw_sleep_drop(e);
+        /* P0 #1: If a legacy S_GATE cancel detached an atomic-mode timer,
+         * wake the task through the atomic control protocol so it can never
+         * stay stranded in KOVA_TC_PARKED. */
+        if ((wake_gen & SL_TW_GEN_ATOMIC_BIT) != 0ULL) {
+            kova_sl_wait_wake_ctrl(task, wake_gen & ~SL_TW_GEN_ATOMIC_BIT, 0);
+        }
         return true;
     }
     if (expected == SL_TW_DETACH_DONE) {
@@ -3267,6 +3278,25 @@ void kova_sl_tc_force_notified_locked(void* task) {
     uint64_t cur = atomic_load_explicit(&p->ctrl, memory_order_acquire);
     for (;;) {
         uint32_t ph = kova_tc_phase(cur);
+        /* P0 #1: If legacy sl_wake_locked raced with atomic timer park and
+         * observes KOVA_TC_PARKED, transition PARKED -> SCHEDULED/READY_HELD
+         * and publish once (legacy T_STATE is RUNNING so sl_wake_locked will
+         * not push it separately). */
+        if (ph == KOVA_TC_PARKED) {
+            uint32_t inflight = kova_tc_inflight(cur);
+            uint32_t next_phase = (inflight == 0u) ? KOVA_TC_SCHEDULED : KOVA_TC_READY_HELD;
+            uint64_t desired = kova_tc_pack(next_phase, true, inflight, kova_tc_gen(cur));
+            if (atomic_compare_exchange_weak_explicit(&p->ctrl, &cur, desired,
+                                                      memory_order_acq_rel,
+                                                      memory_order_acquire)) {
+                if (next_phase == KOVA_TC_SCHEDULED) {
+                    void* sched = (void*)(uintptr_t)((keel_sl_task_layout_t*)task)->sched;
+                    if (sched) kova_sl_ready_publish_atomic(sched, task, true);
+                }
+                return;
+            }
+            continue;
+        }
         if (ph != KOVA_TC_RUNNING && ph != KOVA_TC_ARMING) return;
         uint64_t desired = kova_tc_pack(KOVA_TC_EARLY_NOTIFIED, kova_tc_cancel_req(cur),
                                         kova_tc_inflight(cur), kova_tc_gen(cur));
@@ -3400,6 +3430,60 @@ bool kova_sl_task_cancel_atomic(void* task, bool force_destroy) {
     return true;
 }
 
+/* P0 #2: Atomically close cancel-lease admission via abort_arm loop BEFORE
+ * clearing park_cancel_fn/arg, detaching the timer, or resetting wait_mode.
+ * Returns true if the task was rescheduled/handled, false only on fallback. */
+static bool sl_tw_abort_arm_safe(void* sched, void* task, uint64_t gen,
+                                 keel_task_ctx_t* ctx, bool has_timer,
+                                 uint64_t fallback_deadline, bool reschedule_on_ok) {
+    for (;;) {
+        int32_t ar = kova_sl_tc_abort_arm(task, gen);
+        if (ar == KOVA_TC_ABORT_OK) {
+            if (has_timer) {
+                uintptr_t pending = kova_sl_task_tw_take_locked(task);
+                if (pending) kova_sl_task_tw_finish_detach(pending);
+                ctx->park_cancel_fn = NULL;
+                ctx->park_cancel_arg = NULL;
+                kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
+            }
+            if (reschedule_on_ok) {
+                int32_t yr = kova_sl_tc_yield_to_scheduled(task);
+                if (yr == KOVA_TC_PARK_RESCHEDULE) {
+                    kova_sl_ready_publish_atomic(sched, task, true);
+                }
+                return true;
+            }
+            if (fallback_deadline != 0ULL) {
+                ctx->park_kind = KEEL_SL_PARK_TIMER;
+                ctx->park_deadline_ns = fallback_deadline;
+            }
+            return false;
+        }
+        if (ar == KOVA_TC_ABORT_HELD) {
+            /* Active cancel lease still holds callback access — keep callback,
+             * timer entry, and ATOMIC mode valid until the lease exits! */
+            keel_wait_spin_yield();
+            continue;
+        }
+        if (ar == KOVA_TC_ABORT_EXHAUSTED) {
+            kova_sl_tc_drain_leases(task);
+            if (has_timer) {
+                uintptr_t pending = kova_sl_task_tw_take_locked(task);
+                if (pending) kova_sl_task_tw_finish_detach(pending);
+                ctx->park_cancel_fn = NULL;
+                ctx->park_cancel_arg = NULL;
+                kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
+            }
+            if (fallback_deadline != 0ULL) {
+                ctx->park_kind = KEEL_SL_PARK_TIMER;
+                ctx->park_deadline_ns = fallback_deadline;
+            }
+            return false;
+        }
+        return true;
+    }
+}
+
 bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
     if (!sched || !task) return false;
     sl_task_platform_t* p = sl_plat(task);
@@ -3435,10 +3519,13 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
         }
         return false;
     }
-    /* Wave 3: Atomic (zero-S_GATE) timer sleep park on owner worker's 256ms wheel. */
+    /* Wave 3: Atomic (zero-S_GATE) timer sleep park on owner worker's 256ms wheel.
+     * P1 #5: Never overwrite a caller-provided park_cancel_fn. */
     if (park_kind == KEEL_SL_PARK_TIMER && deadline != 0ULL &&
         mode == KOVA_WAIT_MODE_LEGACY &&
+        !keel_task_ctx_has_park_cancel(ctx) &&
         ctx->cancel_shield_depth == 0u && ctx->cleanup_depth == 0u &&
+        atomic_load_explicit(&ctx->canceled, memory_order_acquire) == 0u &&
         !kova_sl_tc_is_cancel_requested(task) &&
         !kova_sl_task_is_force_destroy(task)) {
         keel_sl_task_layout_t* t = (keel_sl_task_layout_t*)task;
@@ -3460,9 +3547,8 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                         if (gen != 0ULL && !cancel_req) {
                             sl_tw_sleep_entry_t* e = sl_tw_sleep_alloc(sp->tw_pools[widx]);
                             if (!e) {
-                                int32_t ar = kova_sl_tc_abort_arm(task, gen);
-                                if (ar == KOVA_TC_ABORT_HELD) return true;
-                                return false;
+                                return sl_tw_abort_arm_safe(sched, task, gen, ctx, false,
+                                                            deadline, false);
                             }
                             e->tw = (kova_tw_entry_t){0};
                             e->tw.on_fire = sl_tw_sleep_fire;
@@ -3492,32 +3578,18 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                                 atomic_store_explicit(&p->force_destroy, 1u, memory_order_release);
                                 atomic_store_explicit(&ctx->canceled, 1u, memory_order_release);
                             }
-                            if (shutdown_now || kova_sl_tc_is_cancel_requested(task)) {
-                                kova_sl_tc_drain_leases(task);
-                                uintptr_t pending = kova_sl_task_tw_take_locked(task);
-                                if (pending) kova_sl_task_tw_finish_detach(pending);
-                                ctx->park_cancel_fn = NULL;
-                                ctx->park_cancel_arg = NULL;
-                                kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
-                                int32_t ar = kova_sl_tc_abort_arm(task, gen);
-                                if (ar == KOVA_TC_ABORT_OK) {
-                                    int32_t yr = kova_sl_tc_yield_to_scheduled(task);
-                                    if (yr == KOVA_TC_PARK_RESCHEDULE) {
-                                        kova_sl_ready_publish_atomic(sched, task, true);
-                                    }
-                                    return true;
-                                }
-                                if (ar == KOVA_TC_ABORT_HELD || ar == KOVA_TC_ABORT_STALE) {
-                                    return true;
-                                }
-                                return false;
+                            if (shutdown_now ||
+                                kova_sl_tc_is_cancel_requested(task) ||
+                                atomic_load_explicit(&ctx->canceled, memory_order_acquire) != 0u) {
+                                return sl_tw_abort_arm_safe(sched, task, gen, ctx, true,
+                                                            deadline, true);
                             }
                             int32_t res = kova_sl_tc_commit_park(task, gen);
                             if (res == KOVA_TC_PARK_PARKED || res == KOVA_TC_PARK_HELD) {
                                 return true;
                             }
                             if (res == KOVA_TC_PARK_RESCHEDULE) {
-                                kova_sl_tc_drain_leases(task);
+                                /* Phase is now SCHEDULED with inflight == 0; no new lease possible. */
                                 uintptr_t pending = kova_sl_task_tw_take_locked(task);
                                 if (pending) kova_sl_task_tw_finish_detach(pending);
                                 ctx->park_cancel_fn = NULL;
@@ -3526,18 +3598,12 @@ bool kova_sl_task_try_park_atomic(void* sched, void* task, uint32_t park_kind) {
                                 kova_sl_ready_publish_atomic(sched, task, true);
                                 return true;
                             }
-                            kova_sl_tc_drain_leases(task);
-                            uintptr_t pending = kova_sl_task_tw_take_locked(task);
-                            if (pending) kova_sl_task_tw_finish_detach(pending);
-                            ctx->park_cancel_fn = NULL;
-                            ctx->park_cancel_arg = NULL;
-                            kova_sl_task_set_wait_mode(task, KOVA_WAIT_MODE_LEGACY, 0ULL);
-                            ctx->park_kind = KEEL_SL_PARK_TIMER;
-                            ctx->park_deadline_ns = deadline;
-                            return false;
+                            return sl_tw_abort_arm_safe(sched, task, gen, ctx, true,
+                                                        deadline, false);
                         }
                         if (gen != 0ULL) {
-                            (void)kova_sl_tc_abort_arm(task, gen);
+                            (void)sl_tw_abort_arm_safe(sched, task, gen, ctx, false,
+                                                       deadline, false);
                         }
                     }
                 }

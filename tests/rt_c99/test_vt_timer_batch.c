@@ -2,7 +2,6 @@
 #include "rt_stackless_internal.h"
 
 #include <inttypes.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -268,10 +267,155 @@ static void test_task_allocation_1024b(void) {
 #endif
 }
 
+/* P1 #6: Partial cyclic-mask advances (1, 5, 64, 130 ticks across word & wrap boundaries). */
+static void test_bitmap_partial_cyclic_advances(void) {
+    kova_timer_wheel_t* tw = calloc(1, sizeof(*tw));
+    CHECK(tw != NULL);
+    uint64_t base = 252ULL * KOVA_TW_TICK_NS; /* slot 252 -> wraps across 255 -> 0 */
+    CHECK(kova_timer_wheel_init(tw, base));
+
+    const uint64_t offsets_ms[] = {1, 4, 5, 6, 63, 64, 65, 130, 199, 200};
+    enum { M = sizeof(offsets_ms) / sizeof(offsets_ms[0]) };
+    kova_tw_entry_t entries[M];
+    memset(entries, 0, sizeof(entries));
+    raw_tw_ctx_t ctx = {0};
+    for (size_t i = 0; i < M; ++i) {
+        entries[i].on_fire = raw_fire_cb;
+        entries[i].on_reclaim = raw_reclaim_cb;
+        entries[i].arg = &ctx;
+        kova_timer_wheel_insert_owner(tw, &entries[i], base + offsets_ms[i] * KOVA_TW_TICK_NS, base);
+    }
+
+    const struct { uint64_t delta_ms; size_t expect_total; } steps[] = {
+        {1, 1},   /* +1   -> 253 (offset 1) */
+        {5, 4},   /* +6   -> 258 (wrapped across 255->0, offsets 1,4,5,6) */
+        {64, 7},  /* +70  -> 322 (crossed 64-bit word boundary, offsets 1,4,5,6,63,64,65) */
+        {130, 10},/* +200 -> 452 (offsets 130,199,200) */
+    };
+    size_t prev_ms = 0;
+    for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); ++s) {
+        prev_ms += (size_t)steps[s].delta_ms;
+        ctx.tick_now = base + (uint64_t)prev_ms * KOVA_TW_TICK_NS;
+        (void)kova_timer_wheel_tick(tw, ctx.tick_now);
+        CHECK(atomic_load_explicit(&ctx.fired, memory_order_acquire) == steps[s].expect_total);
+        CHECK(atomic_load_explicit(&ctx.early, memory_order_acquire) == 0u);
+    }
+    CHECK(atomic_load_explicit(&ctx.reclaimed, memory_order_acquire) == M);
+    CHECK(tw->count == 0u && kova_timer_wheel_next_deadline(tw) == UINT64_MAX);
+    kova_timer_wheel_destroy(tw);
+    free(tw);
+    printf("  [OK] bitmap_partial_cyclic_advances (steps=+1,+5,+64,+130 across wrap)\n");
+}
+
+/* P0 #3: 257 simultaneously due wheel timers whose callbacks only increment a
+ * counter (zero runnable tasks!). Must NOT park forever with deadline==0. */
+static void test_worker_257_due_timers_no_hang(void) {
+    keel_ws_sched_t* pool = keel_ws_sched_create(1, 32);
+    CHECK(pool != NULL);
+    kova_timer_wheel_t* tw = kova_ws_worker_timer_wheel(pool, 0);
+    CHECK(tw != NULL);
+
+    enum { N = 257 };
+    kova_tw_entry_t* entries = calloc(N, sizeof(*entries));
+    CHECK(entries != NULL);
+    raw_tw_ctx_t ctx = {.tick_now = UINT64_MAX};
+    uint64_t dl = keel_monotonic_now_ns() + 2000000ULL; /* 2 ms */
+    for (size_t i = 0; i < N; ++i) {
+        entries[i].on_fire = raw_fire_cb;
+        entries[i].on_reclaim = raw_reclaim_cb;
+        entries[i].arg = &ctx;
+        kova_ws_timer_wheel_schedule_remote(pool, 0, &entries[i], dl);
+    }
+    uint64_t until = keel_monotonic_now_ns() + 5000000000ULL;
+    while (atomic_load_explicit(&ctx.reclaimed, memory_order_acquire) < N) {
+        CHECK(keel_monotonic_now_ns() < until);
+        keel_rt_host_sleep_ms(1);
+    }
+    CHECK(atomic_load_explicit(&ctx.fired, memory_order_acquire) == N);
+    keel_ws_sched_destroy(pool);
+    free(entries);
+    printf("  [OK] worker_257_due_timers_no_hang (all 257 fired & reclaimed)\n");
+}
+
+/* P0 #4 + P1 #5: Direct keel_sl_park_commit(..., KEEL_SL_PARK_TIMER, ...) resets
+ * ATOMIC mode cleanly at common dispatch boundary, and custom park_cancel_fn
+ * forces legacy fallback without overwriting the caller's hook. */
+static _Atomic int g_custom_cancel_calls;
+static void custom_cancel_hook(void* arg) {
+    (void)arg;
+    atomic_fetch_add_explicit(&g_custom_cancel_calls, 1, memory_order_relaxed);
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int step;
+    bool with_custom_hook;
+    _Atomic bool* done;
+    bool saw_legacy_on_resume;
+} direct_timer_t;
+
+static int32_t direct_timer_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    direct_timer_t* t = (direct_timer_t*)h;
+    void* task = ctx->sched_task_view;
+    if (t->step == 0) {
+        t->step = 1;
+        uint64_t dl = keel_monotonic_now_ns() + 2000000ULL;
+        return keel_sl_park_commit(ctx, KEEL_SL_PARK_TIMER, dl,
+                                   t->with_custom_hook ? custom_cancel_hook : NULL,
+                                   t->with_custom_hook ? t : NULL);
+    }
+    if (t->step == 1) {
+        /* P0 #4: Common dispatch boundary MUST already have reset ATOMIC -> LEGACY! */
+        t->saw_legacy_on_resume = (kova_sl_task_get_wait_mode(task) == KOVA_WAIT_MODE_LEGACY);
+        if (t->with_custom_hook) {
+            CHECK(ctx->park_cancel_fn == custom_cancel_hook);
+            ctx->park_cancel_fn = NULL;
+            ctx->park_cancel_arg = NULL;
+        }
+        t->step = 2;
+        uint64_t dl2 = keel_monotonic_now_ns() + 2000000ULL;
+        return keel_sl_park_commit(ctx, KEEL_SL_PARK_TIMER, dl2, NULL, NULL);
+    }
+    CHECK(kova_sl_task_get_wait_mode(task) == KOVA_WAIT_MODE_LEGACY);
+    atomic_store_explicit(t->done, true, memory_order_release);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* direct_timer_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)out;
+    direct_timer_t* t = (direct_timer_t*)arg;
+    t->step = 0;
+    keel_coro_frame_link(ctx, &t->hdr, direct_timer_resume, noop_destroy,
+                         "w3_direct_timer", sizeof(t->hdr), 0);
+    return &t->hdr;
+}
+
+static void test_direct_timer_park_and_custom_cancel_hook(void) {
+    atomic_store_explicit(&g_custom_cancel_calls, 0, memory_order_release);
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 16);
+    CHECK(sched != NULL);
+    _Atomic bool d1 = false, d2 = false;
+    direct_timer_t t1 = {.with_custom_hook = false, .done = &d1};
+    direct_timer_t t2 = {.with_custom_hook = true, .done = &d2};
+    CHECK(keel_sl_sched_spawn_frame(sched, direct_timer_init, &t1, NULL) == 0);
+    CHECK(keel_sl_sched_spawn_frame(sched, direct_timer_init, &t2, NULL) == 0);
+    CHECK(keel_sl_sched_wait_idle(sched, keel_monotonic_now_ns() + 5000000000ULL) == 1);
+    CHECK(atomic_load_explicit(&d1, memory_order_acquire) && t1.saw_legacy_on_resume);
+    CHECK(atomic_load_explicit(&d2, memory_order_acquire) && t2.saw_legacy_on_resume);
+    keel_sl_sched_destroy(sched);
+    printf("  [OK] direct_timer_park_and_custom_cancel_hook\n");
+}
+
 int main(void) {
     printf("test_vt_timer_batch:\n");
     test_task_allocation_1024b();
     test_bitmap_wrap_and_budgeted_tick();
+    test_bitmap_partial_cyclic_advances();
+    test_worker_257_due_timers_no_hang();
+    test_direct_timer_park_and_custom_cancel_hook();
     test_atomic_timer_zero_sgate_burst();
     test_atomic_timer_cancel_and_shutdown();
     printf("ALL test_vt_timer_batch PASS\n");
