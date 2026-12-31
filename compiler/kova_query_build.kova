@@ -936,7 +936,7 @@ fn qbuild_compute_topo_order(db: QueryDb) -> Result[DomainVec[u32], String] {
     return Err(msg)
 }
 
-fn qbuild_is_kova_checkout(dist: String) -> bool {
+pub fn qbuild_is_kova_checkout(dist: String) -> bool {
     if str_eq(dist, "") { return false }
     return scan_file_exists(scan_path_join(dist, "CMakeLists.txt")) &&
            scan_file_exists(scan_path_join(dist, "compiler/kova_s1.kova")) &&
@@ -968,7 +968,7 @@ fn qbuild_push_trusted_root(dist_raw: String, out: DomainVec[String]) -> void {
     }
 }
 
-fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
+pub fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
                                trusted_out: DomainVec[String], std_env_out: DomainVec[String]) -> void {
     let sess = compile_session_config_from_env()
     let explicit_sdk_root = !str_eq(sess.std_dir, "") || !str_eq(sess.source_root, "") || !str_eq(sess.installed_root, "")
@@ -1045,7 +1045,7 @@ fn qbuild_collect_trusted_dirs(compiler_exe: String, roots: QuerySearchRoots,
 
 // Environment roots are search locations. Authorize only a distribution
 // file or a byte-identical copy at its original distribution-relative name.
-fn qbuild_is_trusted_source(path: String, content: String, reference: String,
+pub fn qbuild_is_trusted_source(path: String, content: String, reference: String,
                             trusted_dirs: DomainVec[String], std_env_dirs: DomainVec[String]) -> bool {
     if ends_with(path, ".bmeta") { return false }
     let real = unsafe { keel_rt_host_realpath(path) }
@@ -1275,7 +1275,7 @@ fn qbuild_fallback_allowed(db: QueryDb, pid: u32, providers: DomainMap[String, b
     return true
 }
 
-fn qbuild_package_has_main(db: QueryDb, files: DomainVec[u32]) -> bool {
+pub fn qbuild_package_has_main(db: QueryDb, files: DomainVec[u32]) -> bool {
     for fid in files {
         if scan_file_defines_top_level_main(db.files.index_get(qdb_i64(fid)).path) { return true }
     }
@@ -3597,7 +3597,7 @@ fn qbuild_worker_count(pkg_count: i64, sess: CompileSessionConfig) -> i64 {
     return if w < 1 { 1 } else { w }
 }
 
-fn qbuild_is_sysroot_pkg(db: QueryDb, pid: u32) -> bool {
+pub fn qbuild_is_sysroot_pkg(db: QueryDb, pid: u32) -> bool {
     let rec = db.pkgs.index_get(qdb_i64(pid))
     if rec.file_ids.len() == 0 { return true }
     return starts_with(db.files.index_get(qdb_i64(rec.file_ids.index_get(0))).path, "<sysroot>:")
@@ -5258,11 +5258,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let producer = db.pkgs.index_get(qdb_i64(graph.entry_pkg_id))
         scan_bind_files(db, producer.file_ids, producer.pkg_name, "#abi=" + package_abi + "\n")
     }
-    if !str_eq(graph.trusted_pure_ffi_csv, "") {
+    if !str_eq(graph.trusted_pure_ffi_csv, "") || graph.has_allow_unsafe {
         let mut st_cfg = db.state.index_get(0)
         st_cfg.config.target.trusted_pure_ffi_csv = graph.trusted_pure_ffi_csv
+        st_cfg.config.has_allow_unsafe = graph.has_allow_unsafe
+        st_cfg.config.allow_unsafe_ffi = graph.allow_unsafe_ffi
+        st_cfg.config.allow_unsafe_mem = graph.allow_unsafe_mem
+        let allow_unsafe_salt = if graph.has_allow_unsafe {
+            "\nallow_unsafe=1:" + (if graph.allow_unsafe_ffi { "1" } else { "0" }) +
+                ":" + (if graph.allow_unsafe_mem { "1" } else { "0" })
+        } else { "" }
         st_cfg.config.cache_salt = query_hash_fnv64(
-            cache_target + "\n" + graph.trusted_pure_ffi_csv
+            cache_target + "\n" + graph.trusted_pure_ffi_csv + allow_unsafe_salt
         )
         let mut st_box = db.state
         st_box.index_set(0, st_cfg)
@@ -5318,7 +5325,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // Cross-backend CBPIR comparisons need the complete declaration table. Sparse
     // cached exports can omit or reorder otherwise unused imported methods.
     let parity_dump = emit_cbpir_path != "" && direct_backend != ""
-    let needs_hir = parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir
+    let needs_hir = parity_dump || lint_std || !str_eq(emit_analysis_path, "") || validate_tv || inspect || metadata || ends_with(input, ".bmeta") || need_comptime_check_hir || graph.has_allow_unsafe
     if !str_eq(qdb_cache_dir, "") && !needs_hir {
         let _hydrated = hydrate_db_from_cache(qdb_cache_dir, db, graph.topo_order) catch { 0 }
     }
@@ -5473,8 +5480,16 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             let rec = db.pkgs.index_get(qdb_i64(pid))
             if starts_with(rec.pkg_name, "std.") || starts_with(rec.pkg_name, "rt.") ||
                 starts_with(rec.pkg_name, "core.") || starts_with(rec.pkg_name, "x.") { continue }
-            let he = db.pkg_hirs.index_get(qdb_i64(pid))
-            if !he.has_hir { continue }
+            let mut he = db.pkg_hirs.index_get(qdb_i64(pid))
+            if !he.has_hir {
+                let _ok = db.query_pkg_hir(pid)
+                he = db.pkg_hirs.index_get(qdb_i64(pid))
+            }
+            if !he.has_hir {
+                let _ = stage1_stderr(rec.pkg_name + ": [E0980] unable to validate allow_unsafe policy: missing package HIR\n")
+                policy_errors += 1
+                continue
+            }
             let before_count = he.hir.diags.items.len()
             hir_validate_unsafe_policy(he.hir, true, graph.allow_unsafe_ffi, graph.allow_unsafe_mem)
             let mut di: i64 = before_count
