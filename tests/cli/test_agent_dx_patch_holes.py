@@ -309,7 +309,7 @@ class AgentDxPatchAndHolesTests(unittest.TestCase):
         self.assertEqual(json.loads(bad_res.stdout)["status"], "validation_failed")
         self.assertEqual(src.read_text(encoding="utf-8"), orig)
 
-    def test_patch_rollback_on_syntax_broken_replacement(self) -> None:
+    def test_patch_prewrite_validation_rejects_broken_replacement(self) -> None:
         fn_old = "pub fn safe() -> i64 { return 42 }"
         orig = f"package rb\n{fn_old}\n"
         src = self.write("rb.kova", orig)
@@ -326,7 +326,8 @@ class AgentDxPatchAndHolesTests(unittest.TestCase):
         payload = json.loads(res.stdout)
         self.assertFalse(payload["ok"])
         self.assertFalse(payload["applied"])
-        self.assertTrue(payload["rolled_back"])
+        # Pre-write validation rejects the candidate before publication.
+        self.assertFalse(payload["rolled_back"])
         self.assertEqual(payload["status"], "validation_failed")
         self.assertEqual(src.read_text(encoding="utf-8"), orig)
 
@@ -342,6 +343,137 @@ class AgentDxPatchAndHolesTests(unittest.TestCase):
         self.assertEqual(bypass.returncode, 0, (bypass.stdout, bypass.stderr))
         self.assertTrue(json.loads(bypass.stdout)["applied"])
         self.assertIn("pub fn safe( -> i64", src.read_text(encoding="utf-8"))
+
+    def test_patch_chained_new_sha256_without_trailing_newline_and_crlf_neighbor(self) -> None:
+        fn_old = "pub fn last() -> i64 { return 1 }"
+        src = self.write("chain.kova", f"package ch\n{fn_old}", newline="")
+        repl1 = self.write("chain_r1.kova", "pub fn last() -> i64 { return 2 }\n", newline="")
+        repl2 = self.write("chain_r2.kova", "pub fn last() -> i64 { return 3 }\n", newline="")
+
+        p1 = self.run_kova(
+            "patch", str(src),
+            "--symbol", "last",
+            "--expected-sha256", sha256_hex(fn_old),
+            "--replacement-file", str(repl1),
+            "--json",
+        )
+        self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        j1 = json.loads(p1.stdout)
+        self.assertEqual(j1["new_sha256"], sha256_hex("pub fn last() -> i64 { return 2 }"))
+
+        # Chain directly using returned new_sha256 without re-hashing manually.
+        p2 = self.run_kova(
+            "patch", str(src),
+            "--symbol", "last",
+            "--expected-sha256", j1["new_sha256"],
+            "--replacement-file", str(repl2),
+            "--json",
+        )
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        j2 = json.loads(p2.stdout)
+        self.assertEqual(j2["previous_sha256"], j1["new_sha256"])
+        self.assertEqual(j2["new_sha256"], sha256_hex("pub fn last() -> i64 { return 3 }"))
+        self.assertIn("return 3", src.read_text(encoding="utf-8"))
+
+        # CRLF immediately following declaration must not defeat trailing-LF trimming.
+        crlf_old = "pub fn first() -> i64 { return 10 }"
+        crlf_src = self.write("crlf_chain.kova", f"package ch2\r\n{crlf_old}\r\npub fn second() -> i64 {{ return 20 }}\r\n", newline="")
+        crlf_r1 = self.write("crlf_r1.kova", "pub fn first() -> i64 { return 11 }\n", newline="")
+        c1 = self.run_kova(
+            "patch", str(crlf_src),
+            "--symbol", "first",
+            "--expected-sha256", sha256_hex(crlf_old),
+            "--replacement-file", str(crlf_r1),
+            "--json",
+        )
+        self.assertEqual(c1.returncode, 0, (c1.stdout, c1.stderr))
+        jc1 = json.loads(c1.stdout)
+        self.assertEqual(jc1["new_sha256"], sha256_hex("pub fn first() -> i64 { return 11 }"))
+        self.assertNotIn("return 11 }\n\r\npub fn second", crlf_src.read_bytes().decode("utf-8"))
+
+    def test_patch_concurrent_different_entities_never_silently_lost(self) -> None:
+        fn_a = "pub fn alpha() -> i64 { return 1 }"
+        fn_b = "pub fn beta() -> i64 { return 2 }"
+        src = self.write("race.kova", f"package race_dx\n{fn_a}\n{fn_b}\n")
+        repl_a = self.write("race_a.kova", "pub fn alpha() -> i64 { return 101 }")
+        repl_b = self.write("race_b.kova", "pub fn beta() -> i64 { return 202 }")
+
+        pa = subprocess.Popen(
+            [str(self.kova), "patch", str(src), "--symbol", "alpha",
+             "--expected-sha256", sha256_hex(fn_a), "--replacement-file", str(repl_a), "--json"],
+            cwd=self.dir, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        pb = subprocess.Popen(
+            [str(self.kova), "patch", str(src), "--symbol", "beta",
+             "--expected-sha256", sha256_hex(fn_b), "--replacement-file", str(repl_b), "--json"],
+            cwd=self.dir, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        out_a, err_a = pa.communicate(timeout=30)
+        out_b, err_b = pb.communicate(timeout=30)
+        text = src.read_text(encoding="utf-8")
+        # Every patch returning 0 MUST be present in the final file (no silent overwrite).
+        self.assertTrue(pa.returncode == 0 or pb.returncode == 0, ((pa.returncode, out_a, err_a), (pb.returncode, out_b, err_b)))
+        if pa.returncode == 0:
+            self.assertIn("return 101", text, (out_a, out_b, text))
+        else:
+            self.assertIn(json.loads(out_a)["status"], {"cas_conflict", "hash_mismatch"}, out_a)
+        if pb.returncode == 0:
+            self.assertIn("return 202", text, (out_a, out_b, text))
+        else:
+            self.assertIn(json.loads(out_b)["status"], {"cas_conflict", "hash_mismatch"}, out_b)
+
+    def test_typed_holes_enum_ctor_and_unary_operands(self) -> None:
+        src = self.write(
+            "nested_holes.kova",
+            "package nested_dx\n"
+            "pub fn maybe_hole() -> Option[i64] {\n"
+            '    return Some(std.todo("option payload"))\n'
+            "}\n"
+            "pub fn neg_hole() -> bool {\n"
+            '    return !std.todo("negated hole")\n'
+            "}\n",
+        )
+        res = self.run_kova("check", "--json", str(src))
+        self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+        payload = json.loads(res.stdout)
+        by_sym = {h["symbol"]: h for h in payload["typed_holes"]}
+        self.assertEqual(set(by_sym.keys()), {"maybe_hole", "neg_hole"}, payload)
+        self.assertEqual(by_sym["maybe_hole"]["message"], "option payload")
+        self.assertEqual(by_sym["neg_hole"]["message"], "negated hole")
+
+        agent_res = self.run_kova("check", "--format=agent", str(src))
+        self.assertEqual(agent_res.returncode, 0, (agent_res.stdout, agent_res.stderr))
+        records, summary = parse_ndjson(agent_res.stdout)
+        self.assertFalse(summary["clean"])
+        self.assertEqual(summary["warning_count"], 2, (records, summary))
+        self.assertEqual({r.get("symbol") for r in records}, {"maybe_hole", "neg_hole"}, records)
+
+    def test_typed_holes_sibling_file_in_agent_format(self) -> None:
+        pkg_dir = self.dir / "multi_pkg"
+        pkg_dir.mkdir()
+        entry = pkg_dir / "entry.kova"
+        sibling = pkg_dir / "sibling.kova"
+        entry.write_text("package multi_dx\npub fn main() -> i64 { return helper() }\n", encoding="utf-8")
+        sibling.write_text('package multi_dx\npub fn helper() -> i64 { return std.todo("sibling hole") }\n', encoding="utf-8")
+
+        json_res = self.run_kova("check", "--json", str(entry))
+        self.assertEqual(json_res.returncode, 0, (json_res.stdout, json_res.stderr))
+        payload = json.loads(json_res.stdout)
+        self.assertEqual(len(payload["typed_holes"]), 1, payload)
+        self.assertEqual(payload["typed_holes"][0]["symbol"], "helper")
+        self.assertEqual(payload["typed_holes"][0]["message"], "sibling hole")
+        self.assertIn("sibling.kova", payload["typed_holes"][0]["file"])
+
+        agent_res = self.run_kova("check", "--format=agent", str(entry))
+        self.assertEqual(agent_res.returncode, 0, (agent_res.stdout, agent_res.stderr))
+        records, summary = parse_ndjson(agent_res.stdout)
+        self.assertTrue(summary["ok"], summary)
+        self.assertFalse(summary["clean"], (records, summary))
+        self.assertEqual(summary["warning_count"], 1, (records, summary))
+        self.assertEqual(records[0]["code"], "E0242")
+        self.assertIs(records[0]["typed_hole"], True)
+        self.assertEqual(records[0]["symbol"], "helper")
+        self.assertIn("sibling.kova", records[0]["loc"])
 
     def test_patch_invalid_sha256_usage_error(self) -> None:
         src = self.write("usage.kova", "pub fn u() -> i64 { return 0 }\n")

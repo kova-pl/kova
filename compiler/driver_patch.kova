@@ -5,7 +5,7 @@
 package kova_stage1
 
 import driver_cli
-import host_platform.{driver_tool_read, driver_tool_write}
+import host_platform.{driver_tool_read, driver_tool_replace, driver_tool_snapshot, driver_tool_snapshot_drop}
 import kova_syntax_arena
 import kova_syntax_decl.{parse_syntax_tokens}
 import stage1.storage.vec.{DomainVec}
@@ -94,11 +94,65 @@ fn patch_normalize_lf(text: String) -> String {
 
 fn patch_trim_trailing_lf_if_followed(replacement: String, source: String, end_byte: i64) -> String {
     let rlen = byte_len(replacement)
-    if rlen > 0 && byte_at(replacement, rlen - 1) == 10 &&
-       end_byte < byte_len(source) && byte_at(source, end_byte) == 10 {
-        return byte_slice(replacement, 0, rlen - 1)
+    let slen = byte_len(source)
+    if rlen > 0 && byte_at(replacement, rlen - 1) == 10 && end_byte < slen {
+        let next = byte_at(source, end_byte)
+        if next == 10 || (next == 13 && end_byte + 1 < slen && byte_at(source, end_byte + 1) == 10) {
+            return byte_slice(replacement, 0, rlen - 1)
+        }
     }
     return replacement
+}
+
+fn patch_replace_error(path: String, status: i32) -> String {
+    if status == 9 || status == -9 { return "concurrent change in `" + path + "`" }
+    if status == 15 { return "atomic exchange unavailable for `" + path + "`" }
+    if status < 0 { return "cannot finish publication of `" + path + "`" }
+    return "cannot replace `" + path + "`"
+}
+
+fn patch_reparsed_entity_sha256(updated: String, file: String, target: String, fallback_name: String,
+                                start_byte: i64, fallback_text: String) -> String {
+    let stream = lex_syntax_source(updated, file, 0)
+    let arena = parse_syntax_tokens(stream, 0, 0)
+    let mut resolved = ""
+    if arena.root != AST_NONE && arena.error_count() == 0 {
+        let root = arena.node(arena.root)
+        if root.kind == AST_FILE {
+            let decl_start = syn_to_i64(root.data1)
+            let decl_count = syn_to_i64(root.data2)
+            let mut match_count: i64 = 0
+            let mut match_sha = ""
+            let mut start_match_count: i64 = 0
+            let mut start_match_sha = ""
+            let mut di: i64 = 0
+            while di < decl_count {
+                let decl_id = arena.extra_at(builtin.truncate[u32](decl_start + di))
+                di += 1
+                if let Some(ent) = patch_decl_entity(arena, stream, decl_id) {
+                    if ent.start_byte >= 0 && ent.end_byte >= ent.start_byte && ent.end_byte <= byte_len(updated) {
+                        if patch_entity_matches(ent, target) || patch_entity_matches(ent, fallback_name) {
+                            match_count += 1
+                            match_sha = sha256_hex(byte_slice(updated, ent.start_byte, ent.end_byte))
+                        }
+                        if ent.start_byte == start_byte {
+                            start_match_count += 1
+                            start_match_sha = sha256_hex(byte_slice(updated, ent.start_byte, ent.end_byte))
+                        }
+                    }
+                }
+            }
+            if match_count == 1 {
+                resolved = match_sha
+            } else if start_match_count == 1 {
+                resolved = start_match_sha
+            }
+        }
+    }
+    arena.destroy()
+    stream.destroy()
+    if resolved != "" { return resolved }
+    return sha256_hex(fallback_text)
 }
 
 fn patch_type_name(arena: AstArena, ty_id: u32) -> String {
@@ -384,6 +438,12 @@ pub fn driver_patch_cli(argv: DomainVec[String], out: fn(String) -> bool, err: f
     }
     opts.expected_sha256 = expected_sha
 
+    let snapshot = driver_tool_snapshot(opts.file) catch failure {
+        return patch_emit_error(opts.as_json, "snapshot_error", opts.file, opts.symbol, opts.expected_sha256, "",
+            failure, false, out, err, DRIVER_FAILURE)
+    }
+    defer driver_tool_snapshot_drop(snapshot)
+
     let source = driver_tool_read(opts.file) catch failure {
         return patch_emit_error(opts.as_json, "read_error", opts.file, opts.symbol, opts.expected_sha256, "",
             failure, false, out, err, DRIVER_FAILURE)
@@ -447,40 +507,65 @@ pub fn driver_patch_cli(argv: DomainVec[String], out: fn(String) -> bool, err: f
     let normalized_rep = patch_normalize_lf(replacement_raw)
     let final_rep = patch_trim_trailing_lf_if_followed(normalized_rep, source, entity.end_byte)
     let updated = byte_slice(source, 0, entity.start_byte) + final_rep + byte_slice(source, entity.end_byte, src_len)
-    let new_sha = sha256_hex(final_rep)
+
+    if !opts.no_verify {
+        patch_validate_syntax(updated, opts.file) catch diag {
+            return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
+                opts.expected_sha256, actual_sha, "replacement syntax validation failed: " + diag,
+                false, out, err, DRIVER_FAILURE)
+        }
+    }
+
+    let new_sha = patch_reparsed_entity_sha256(updated, opts.file, opts.symbol, entity.name, entity.start_byte, final_rep)
 
     if opts.dry_run {
-        if !opts.no_verify {
-            patch_validate_syntax(updated, opts.file) catch diag {
-                return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
-                    opts.expected_sha256, actual_sha, "replacement syntax validation failed: " + diag,
-                    false, out, err, DRIVER_FAILURE)
-            }
-        }
         return patch_emit_ok(opts, entity, actual_sha, new_sha, false, out)
     }
 
-    driver_tool_write(opts.file, updated) catch failure {
-        return patch_emit_error(opts.as_json, "write_error", opts.file, entity.name,
-            opts.expected_sha256, actual_sha, failure, false, out, err, DRIVER_FAILURE)
+    let replace_status = driver_tool_replace(opts.file, snapshot, source, updated)
+    if replace_status != 0 {
+        let base_err = patch_replace_error(opts.file, replace_status)
+        if replace_status < 0 {
+            let rb_status = driver_tool_replace(opts.file, snapshot, updated, source)
+            if rb_status == 0 {
+                return patch_emit_error(opts.as_json, "write_error", opts.file, entity.name,
+                    opts.expected_sha256, actual_sha, base_err + " (rolled back)",
+                    true, out, err, DRIVER_FAILURE)
+            }
+            return patch_emit_error(opts.as_json, "write_error", opts.file, entity.name,
+                opts.expected_sha256, actual_sha,
+                base_err + "; rollback failed: " + patch_replace_error(opts.file, rb_status),
+                false, out, err, DRIVER_FAILURE)
+        }
+        let code = if replace_status == 9 { "cas_conflict" } else { "write_error" }
+        return patch_emit_error(opts.as_json, code, opts.file, entity.name,
+            opts.expected_sha256, actual_sha, base_err, false, out, err, DRIVER_FAILURE)
     }
 
     if !opts.no_verify {
         let verified_src = driver_tool_read(opts.file) catch failure {
-            let _ = driver_tool_write(opts.file, source)
-            return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
-                opts.expected_sha256, actual_sha, "post-write read failed (rolled back): " + failure,
-                true, out, err, DRIVER_FAILURE)
-        }
-        patch_validate_syntax(verified_src, opts.file) catch diag {
-            let mut rolled_back = true
-            let mut msg = "syntax validation failed after patch (rolled back): " + diag
-            driver_tool_write(opts.file, source) catch rb_err {
-                rolled_back = false
-                msg = "syntax validation failed after patch and rollback failed: " + diag + "; " + rb_err
+            let rb_status = driver_tool_replace(opts.file, snapshot, updated, source)
+            if rb_status == 0 {
+                return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
+                    opts.expected_sha256, actual_sha, "post-write read failed (rolled back): " + failure,
+                    true, out, err, DRIVER_FAILURE)
             }
             return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
-                opts.expected_sha256, actual_sha, msg, rolled_back, out, err, DRIVER_FAILURE)
+                opts.expected_sha256, actual_sha,
+                "post-write read failed: " + failure + "; rollback failed: " + patch_replace_error(opts.file, rb_status),
+                false, out, err, DRIVER_FAILURE)
+        }
+        patch_validate_syntax(verified_src, opts.file) catch diag {
+            let rb_status = driver_tool_replace(opts.file, snapshot, updated, source)
+            if rb_status == 0 {
+                return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
+                    opts.expected_sha256, actual_sha, "syntax validation failed after patch (rolled back): " + diag,
+                    true, out, err, DRIVER_FAILURE)
+            }
+            return patch_emit_error(opts.as_json, "validation_failed", opts.file, entity.name,
+                opts.expected_sha256, actual_sha,
+                "syntax validation failed after patch: " + diag + "; rollback failed: " + patch_replace_error(opts.file, rb_status),
+                false, out, err, DRIVER_FAILURE)
         }
     }
 
