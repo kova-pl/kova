@@ -155,6 +155,8 @@ fn windows_poll(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait) -> boo
 // windows_poll instead.
 pub fn poll_ready(shard: *mut Shard, ns: u64, storage: *mut PollStorage) -> i32 {
     unsafe {
+        (*shard).drained = false
+        let timeout: u64 = if builtin.addr((*shard).drain_head) != 0 { 0 } else { ns }
         let base = builtin.addr(storage)
         let pending = base + (builtin.offset_of[PollStorage](changes) as usize)
         let handles = at[i64](builtin.addr(shard))
@@ -162,6 +164,7 @@ pub fn poll_ready(shard: *mut Shard, ns: u64, storage: *mut PollStorage) -> i32 
         while builtin.addr((*shard).changes) != 0 && count < 64 {
             let watch = (*shard).changes
             remove_change(shard, watch)
+            if (*watch).drain_queued { continue }
             let arm = watch_events(watch) & ~(*watch).events
             if arm != 0 {
                 put[PollChange](pending + count as usize * builtin.size_of[PollChange]() as usize,
@@ -180,8 +183,8 @@ pub fn poll_ready(shard: *mut Shard, ns: u64, storage: *mut PollStorage) -> i32 
         put[bool](builtin.addr(shard) + SHARD_POLLING, true)
         let gate = (*shard).gate
         keel_os_mutex_unlock(gate)
-        let ready = kova_pal_poll_wait(handles, nil[PollChange](), 0, at[PollEvent](base), ns)
-        kova_pal_io_record_poll(ns == 0, ready == 0)
+        let ready = kova_pal_poll_wait(handles, nil[PollChange](), 0, at[PollEvent](base), timeout)
+        kova_pal_io_record_poll(timeout == 0, ready == 0)
         keel_os_mutex_lock(gate)
         put[bool](builtin.addr(shard) + SHARD_POLLING, false)
         put[bool](builtin.addr(shard) + SHARD_CONTROL_PENDING, false)
@@ -193,7 +196,11 @@ pub fn poll_ready(shard: *mut Shard, ns: u64, storage: *mut PollStorage) -> i32 
 pub fn poll_turn(shard: *mut Shard, ns: u64, wakes: *mut *mut ReactorWait,
                  storage: *mut PollStorage) -> bool {
     unsafe {
-        if (*shard).kind == WSAPOLL { return windows_poll(shard, ns, wakes) }
+        if (*shard).kind == WSAPOLL {
+            (*shard).drained = false
+            let delay: u64 = if builtin.addr((*shard).drain_head) != 0 { 0 } else { ns }
+            return windows_poll(shard, delay, wakes)
+        }
         let ready = poll_ready(shard, ns, storage)
         if ready == POLL_INTERRUPTED { return true }
         if ready < 0 { return false }

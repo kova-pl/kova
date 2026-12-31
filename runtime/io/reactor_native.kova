@@ -18,7 +18,7 @@ import rt.io.watch.{put, park_io,
     ReactorWait, Shard, Timer, Watch, CloseWait, Wake,
     IO_OK, IO_CLOSED, IO_CANCELED, IO_WOULD_BLOCK, IO_OTHER, KQUEUE, WSAPOLL, INFINITE,
     add_timer, admit, at, complete, fail_all_watches, fail_watch, fd_closing,
-    find_fd, finish_closes, has_timer, nil, refresh, rehash, remove_timer, signal,
+    find_fd, finish_closes, has_timer, nil, refresh, rehash, remove_timer, signal, unlink_wait,
     timer_free, wait_init, wake_waiters, abort, keel_cancel_is_canceled,
     keel_cancel_subscribe, keel_cancel_unsubscribe,
     keel_coro_arm_waker, keel_coro_disarm_waker, keel_coro_park_with_waker,
@@ -138,6 +138,7 @@ pub fn finish_driver(shard: *mut Shard, batch: *mut *mut ReactorWait) {
 
 fn dispose_backend(shard: *mut Shard) {
     unsafe {
+        free((*shard).heap)
         kova_pal_poll_close(at[i64](builtin.addr(shard)))
         if (*shard).kind == WSAPOLL {
             keel_os_cond_destroy((*shard).close_done)
@@ -434,7 +435,7 @@ fn run_wait(wait: *mut ReactorWait, fd: i64, cancel: usize) -> i32 {
             if (*shard).kind == WSAPOLL && fd_closing(shard, fd) { complete(wait, IO_CLOSED, batch) }
             else { admit(shard, fd, wait, batch) }
         } else {
-            add_timer(shard, wait)
+            if !add_timer(shard, wait) { complete(wait, IO_OTHER, batch) }
         }
         let pending = builtin.addr((*wait).watch) != 0 || has_timer(wait)
         if ((*shard).kind == WSAPOLL && pending) || builtin.addr(wait) == builtin.addr((*shard).timers) {
@@ -547,7 +548,7 @@ fn arm_timer(shard: *mut Shard, deadline: u64, status: i32, cb: usize, ctx: usiz
                 put[usize](address + REACTOR_WAIT_CONTEXT, ctx)
                 put[usize](address + REACTOR_WAIT_TIMER, address)
                 let wait = at[ReactorWait](address)
-                add_timer(shard, wait)
+                if !add_timer(shard, wait) { timer_free(timer); return nil[Timer]() }
                 if builtin.addr(wait) == builtin.addr((*shard).timers) { signal(shard) }
                 return timer
             }
@@ -795,18 +796,7 @@ pub fn reactor_wait_fd_release(address: usize) {
             if active {
                 if has_timer(wait) { remove_timer(wait) }
                 if builtin.addr(watch) != 0 {
-                    let mut cursor = (*watch).waiters
-                    let mut previous = nil[ReactorWait]()
-                    while builtin.addr(cursor) != builtin.addr(wait) {
-                        previous = cursor
-                        cursor = (*cursor).watch_next
-                    }
-                    if builtin.addr(previous) != 0 {
-                        put[*mut ReactorWait](builtin.addr(previous) + 56, (*wait).watch_next)
-                    } else {
-                        put[*mut ReactorWait](builtin.addr(watch), (*wait).watch_next)
-                    }
-                    put[*mut Watch](builtin.addr(wait) + 48, nil[Watch]())
+                    unlink_wait(wait)
                     refresh(shard, watch, batch)
                 }
                 put[*mut Shard](builtin.addr(wait) + REACTOR_WAIT_SHARD, nil[Shard]())
