@@ -40,6 +40,13 @@ static int count_recorder_trylock(pthread_mutex_t* mutex) {
 #define pthread_mutex_trylock count_recorder_trylock
 #undef atomic_flag_test_and_set_explicit
 #define atomic_flag_test_and_set_explicit observe_fatal_guard
+static atomic_bool stop_copy, copying;
+static void pause_copy(void) {
+    if (!stop_copy) return;
+    copying = true;
+    while (stop_copy) sched_yield();
+}
+#define KEEL_FLIGHT_TEST_EDGE_COPY pause_copy
 #include "../../native/flight_recorder.inc"
 #undef pthread_mutex_trylock
 #undef atomic_flag_test_and_set_explicit
@@ -300,6 +307,27 @@ static void test_bounded_owners(keel_obs_shm_header_t* mapping) {
     assert(!mapping->lock_edge_count);
 }
 
+static void* project(void* unused) {
+    (void)unused;
+    flight_collect_edges();
+    return NULL;
+}
+
+static void test_fatal_during_projection(keel_obs_shm_header_t* mapping) {
+    mapping->fatal_packet.valid = 0;
+    stop_copy = true;
+    pthread_t watcher;
+    assert(!pthread_create(&watcher, NULL, project, NULL));
+    while (!copying) sched_yield();
+    assert(mapping->edge_sequence & 1);
+    flight_record_process_fatal(KEEL_OBS_TRAP_SIGABRT, 777);
+    keel_obs_shm_fatal_v1_t fatal;
+    assert(keel_flight_read_fatal(mapping, &fatal) && fatal.valid && fatal.task_id_gen == 777);
+    stop_copy = false;
+    assert(!pthread_join(watcher, NULL));
+    assert(!(mapping->edge_sequence & 1));
+}
+
 static void test_process_recorder(const char* dir, const char* path) {
     assert(unsetenv("KEEL_OBS_FLIGHT_RECORDER") == 0);
     keel_obs_flight_start();
@@ -310,6 +338,7 @@ static void test_process_recorder(const char* dir, const char* path) {
     test_fatal_during_secondary_close(mapping);
     test_edge_removal_during_fatal(mapping);
     test_bounded_owners(mapping);
+    test_fatal_during_projection(mapping);
     flight_start_watchdog(mapping);
     const int wake = flight_watchdog_wake;
     assert(wake >= 0);

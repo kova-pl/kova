@@ -311,6 +311,7 @@ static int flight_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     out->hdr->restart_gen = restart_gen;
     out->hdr->recovery_class = out->recovery_class;
     out->hdr->capacity_slots = KEEL_OBS_SHM_EVENT_SLOTS;
+    atomic_init(&out->hdr->edge_sequence, 0);
     atomic_store_explicit(&out->hdr->seqlock, 0u, memory_order_release);
     atomic_store_explicit(&out->hdr->write_cursor, 0u, memory_order_release);
     atomic_store_explicit(&out->hdr->dropped_events, 0u, memory_order_release);
@@ -625,11 +626,7 @@ static void flight_collect_edges(void) {
     if (pthread_mutex_trylock(&flight_lock)) return;
     flight_writer_t* w = process_flight_writer;
     flight_registry_t* r = w ? w->registry : NULL;
-    if (!r || !flight_try_fatal()) goto done;
-    if (atomic_flag_test_and_set_explicit(&flight_process_fatal_busy, memory_order_acquire)) {
-        flight_release_fatal();
-        goto done;
-    }
+    if (!r) goto done;
     unsigned count = atomic_load(&r->registered);
     for (unsigned i = 0; i < count && i < r->capacity; ++i) {
         flight_queue_t* q = &r->queues[i];
@@ -649,9 +646,8 @@ static void flight_collect_edges(void) {
         r->observed_loss = loss;
     }
     keel_obs_shm_header_t* hdr = w->handle->hdr;
-    atomic_fetch_add(&hdr->seqlock, 1);
-    hdr->lock_edge_count = 0;
-    memset(hdr->lock_edges, 0, sizeof(hdr->lock_edges));
+    keel_obs_shm_lock_edge_t edges[KEEL_OBS_MAX_LOCK_EDGES];
+    uint32_t n = 0;
     for (unsigned i = 0; i < FLIGHT_WAITS; ++i) {
         obs_lock_lifecycle_t* e = &r->graph[i];
         if (!e->wait_gen) continue;
@@ -664,14 +660,29 @@ static void flight_collect_edges(void) {
             continue;
         }
         if (r->parked[i] != e->wait_gen) continue;
-        if (hdr->lock_edge_count < KEEL_OBS_MAX_LOCK_EDGES)
-            hdr->lock_edges[hdr->lock_edge_count++] = (keel_obs_shm_lock_edge_t){
+        if (n < KEEL_OBS_MAX_LOCK_EDGES)
+            edges[n++] = (keel_obs_shm_lock_edge_t){
                 .valid=1, .resource_id=(uint32_t)e->resource_id, .hold_site_id=held.site_id,
                 .wait_site_id=e->site_id, .owner_task_id_gen=e->observed_owner, .waiter_task_id_gen=e->task_id};
     }
-    atomic_fetch_add(&hdr->seqlock, 1);
-    atomic_flag_clear_explicit(&flight_process_fatal_busy, memory_order_release);
-    flight_release_fatal();
+    // The watchdog is the only edge writer. Even a signal interrupting
+    // this copy must be able to publish a readable fatal packet.
+    atomic_fetch_add(&hdr->edge_sequence, 1);
+#ifdef KEEL_FLIGHT_TEST_EDGE_COPY
+    KEEL_FLIGHT_TEST_EDGE_COPY();
+#endif
+    __atomic_store_n(&hdr->lock_edge_count, n, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < n; ++i) {
+#define STORE_EDGE(field) __atomic_store_n(&hdr->lock_edges[i].field, edges[i].field, __ATOMIC_RELAXED)
+        STORE_EDGE(valid);
+        STORE_EDGE(resource_id);
+        STORE_EDGE(hold_site_id);
+        STORE_EDGE(wait_site_id);
+        STORE_EDGE(owner_task_id_gen);
+        STORE_EDGE(waiter_task_id_gen);
+#undef STORE_EDGE
+    }
+    atomic_fetch_add_explicit(&hdr->edge_sequence, 1, memory_order_release);
 done:
     pthread_mutex_unlock(&flight_lock);
 }

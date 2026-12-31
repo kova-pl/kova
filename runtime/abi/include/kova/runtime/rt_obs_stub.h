@@ -554,6 +554,7 @@ typedef struct keel_obs_shm_lock_edge {
     uint32_t lock_edge_count; \
     keel_obs_shm_fatal_v1_t fatal_packet; \
     keel_obs_shm_lock_edge_t lock_edges[KEEL_OBS_MAX_LOCK_EDGES]; \
+    KEEL_OBS_ATOMIC(uint64_t) edge_sequence; /* previously alignment padding */ \
     alignas(128) keel_carrier_heartbeat_128b_t carriers[KEEL_OBS_MAX_CARRIERS]; \
     keel_obs_shm_event64_t ring[KEEL_OBS_SHM_EVENT_SLOTS];
 
@@ -573,6 +574,7 @@ typedef struct keel_obs_shm_header {
 #endif
 } keel_obs_shm_header_t;
 #undef KEEL_OBS_SHM_PAYLOAD_FIELDS
+KEEL_OBS_STATIC_ASSERT(offsetof(keel_obs_shm_payload_t, carriers) == 1408, "SHM carrier offset");
 
 KEEL_OBS_STATIC_ASSERT(offsetof(keel_obs_shm_header_t, payload) == 512, "SHM v2 payload offset");
 KEEL_OBS_STATIC_ASSERT(sizeof(keel_obs_shm_header_t) == 512 + sizeof(keel_obs_shm_payload_t),
