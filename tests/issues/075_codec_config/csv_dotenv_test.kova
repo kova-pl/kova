@@ -12,6 +12,20 @@ import std.time.{Duration}
 @pure
 extern "C" fn keel_rt_audit_alloc_total() -> u64
 
+pub struct RowMeta {
+    pub env: String,
+    pub tier: i64,
+}
+
+pub struct BracketScalarRow {
+    pub title: String,
+    pub payload: String,
+    pub list_like: String,
+    pub note: Option[String],
+    pub secret: SecretString,
+    pub meta: RowMeta,
+}
+
 pub struct AuditRow {
     @json(rename: "user_id", aliases: ["uid"])
     pub id: i64,
@@ -161,6 +175,47 @@ fn csv_SerializeShape_and_DeserializeShape_struct_slice_round_trip() -> void {
     assert(!contains(exported, "ingest_seq"))
     assert(!contains(exported, "tok_live_999"))
     assert(contains(exported, "[REDACTED]"))
+}
+
+@test("csv decodes and round-trips scalar text fields starting with [ or { while keeping JSON composites")
+fn csv_scalar_text_brackets_and_json_composite_round_trip() -> void {
+    let input_csv = "title,payload,list_like,note,secret,meta\n" +
+        "[urgent] fix,{id},\"[1,2,3]\",\"{k:1}\",[sec]{1},\"{\"\"env\"\":\"\"prod\"\",\"\"tier\"\":2}\"\n"
+    let decoded: Vec[BracketScalarRow] = csv_decode_rows[BracketScalarRow](input_csv, CsvReadOptions.defaults()) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    defer decoded.drop()
+    assert_eq(decoded.len(), 1)
+    let row = decoded[0]
+    assert_eq(row.title, "[urgent] fix")
+    assert_eq(row.payload, "{id}")
+    assert_eq(row.list_like, "[1,2,3]")
+    assert_eq(row.note ?? "", "{k:1}")
+    assert_eq(row.secret.expose(), "[sec]{1}")
+    assert_eq(row.meta.env, "prod")
+    assert_eq(row.meta.tier, 2)
+
+    let rows_slice: []BracketScalarRow = [row]
+    let encoded = csv_encode_rows[BracketScalarRow](rows_slice, CsvWriteOptions.defaults()) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    let round_tripped: Vec[BracketScalarRow] = csv_decode_rows[BracketScalarRow](encoded, CsvReadOptions.defaults()) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    defer round_tripped.drop()
+    assert_eq(round_tripped.len(), 1)
+    let rt = round_tripped[0]
+    assert_eq(rt.title, "[urgent] fix")
+    assert_eq(rt.payload, "{id}")
+    assert_eq(rt.list_like, "[1,2,3]")
+    assert_eq(rt.note ?? "", "{k:1}")
+    // SecretString serializes as `[REDACTED]`, which itself starts with `[` and must decode cleanly as SecretString.
+    assert_eq(rt.secret.expose(), "[REDACTED]")
+    assert_eq(rt.meta.env, "prod")
+    assert_eq(rt.meta.tier, 2)
 }
 
 @test("dotenv parses multiline quotes, wraps secrets, builds EnvSnapshot without setenv, and blocks $(...)")
