@@ -20,7 +20,7 @@ import stage1.direct_aarch64.arm64_lower_ops.{
     normalize_int_width, update_kind_to_binop,
 }
 import stage1.direct_aarch64.arm64_regalloc.{
-    LocalStorage, Operand, encode_local_storage, is_callee_saved_fp, is_callee_saved_gp,
+    LocalStorage, Operand, encode_local_storage, is_callee_saved_gp,
     is_callee_saved_op, local_slot_storage,
 }
 import stage1.pir.cbpir_format.{
@@ -342,33 +342,11 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_CONST { return emit_const_op(cur, fctx, unit, ins) }
     if op == CBPIR_OP_COPY {
         // A VAR load can still denote the original stack slot or promoted callee-saved
-        // register. Freeze the value here, before a sibling runs and before ABI packing.
+        // register. Freeze the value to a safe stack snapshot here before a sibling runs
+        // (including clobbering calls) and before ABI packing.
         let value = eval_val(cur, unit, fctx, ins.op0)?
         if let Operand.Slot(_, _, _, _) = value.op { return snapshot(cur, fctx, value) }
-        if is_callee_saved_op(value.op) {
-            return match value.op {
-                Operand.Reg(r, w, s) => {
-                    if let Some(tmp) = fctx.ra.alloc_gp() {
-                        fctx.ra.clobber_gp(tmp)
-                        fctx.code.mov_reg(tmp, r, true)
-                        Ok(EvalVal { op: Operand.Reg(tmp, w, s), type_id: value.type_id })
-                    } else {
-                        snapshot(cur, fctx, value)
-                    }
-                },
-                Operand.FReg(fr, is64) => {
-                    if is_callee_saved_fp(fr) {
-                        if let Some(tmp) = fctx.ra.alloc_fp() {
-                            fctx.code.fmov_reg(tmp, fr, is64)
-                            Ok(EvalVal { op: Operand.FReg(tmp, is64), type_id: value.type_id })
-                        } else {
-                            snapshot(cur, fctx, value)
-                        }
-                    } else { Ok(value) }
-                },
-                _ => Ok(value),
-            }
-        }
+        if is_callee_saved_op(value.op) { return snapshot(cur, fctx, value) }
         return Ok(value)
     }
     if op == CBPIR_OP_BRANCH_HINT { return eval_val(cur, unit, fctx, ins.op0) }
@@ -1104,7 +1082,11 @@ fn lower_for_loop(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 
     if targs.len() >= 5 && targs.index_get(3).tag == CBPIR_XTAG_BINDING && targs.index_get(4).tag == CBPIR_XTAG_BLOCK {
         start_v = eval_val(cur, unit, fctx, targs.index_get(0).payload)?
-        end_v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
+        let end_id = targs.index_get(1).payload
+        if !is_leaf_expr(cur, fctx, end_id) {
+            start_v = snapshot(cur, fctx, start_v)?
+        }
+        end_v = eval_val(cur, unit, fctx, end_id)?
         let inc_arg = targs.index_get(2)
         if inc_arg.tag == CBPIR_XTAG_CONST {
             inclusive = (cur.const_row(inc_arg.payload)?).bits_or_off != 0
@@ -1119,7 +1101,11 @@ fn lower_for_loop(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         bind_sym = targs.index_get(0).payload
         bind_tid = targs.index_get(0).extra
         start_v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
-        end_v = eval_val(cur, unit, fctx, targs.index_get(2).payload)?
+        let end_id = targs.index_get(2).payload
+        if !is_leaf_expr(cur, fctx, end_id) {
+            start_v = snapshot(cur, fctx, start_v)?
+        }
+        end_v = eval_val(cur, unit, fctx, end_id)?
         body_blk = targs.index_get(3).payload
     } else {
         bind_sym = targs.index_get(0).payload
