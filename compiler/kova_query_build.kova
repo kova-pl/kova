@@ -10,8 +10,8 @@ import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint}
 import stage1.pgo.kpgo_ir.{kpgo_instrument, kpgo_annotate}
 import direct_backend.{
-    direct_emit_cgu_bytes_with_cache, direct_host_default_triple, direct_resolve_mode,
-    direct_resolve_target, direct_supported_target,
+    direct_aarch64_debug_enabled, direct_emit_cgu_bytes_with_cache, direct_host_default_triple,
+    direct_resolve_mode, direct_resolve_target, direct_supported_target,
 }
 import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_expand_helpers, hotpatch_linked, hotpatch_snapshot}
 import host_hotpatch_uds
@@ -152,6 +152,7 @@ struct QbuildBackendConfig {
     pgo_build_id: String, pgo_use: Option[KpgoIndex],
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
+    direct_debug_info: bool = true,
     wasm_layered: bool, wasm_bridge: bool, wasm_debug: bool, freestanding_archive: String,
     is_test: bool,
     compiler_id: String,
@@ -354,6 +355,7 @@ fn qbuild_shard_cache_key_ext(cfg: QbuildBackendConfig, pkg_name: String, digest
         "\nself=" + (if cfg.self_link { "1" } else { "0" }) +
         "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }) +
         "\nbackend=" + qbuild_direct_tag(cfg) +
+        (if qbuild_direct_mode(cfg) != DirectMode.Off { "\ndirect-debug=" + (if cfg.direct_debug_info { "1" } else { "0" }) } else { "" }) +
         "\nsplit-dwarf=" + (if split_dwarf { "1" } else { "0" }) +
         "\npruned=" + (if is_pruned { "1\nfns=" + query_u64_hex(shard_fn_digest) } else { "0" }) +
         "\ncompiler=" + cfg.compiler_id
@@ -2657,6 +2659,10 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     buf_push_str(b, "\nobs_mode=" + cfg.obs_mode)
     buf_push_str(b, "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }))
     buf_push_str(b, "\ncoro=" + cfg.coro_mode + "\nbackend=" + qbuild_direct_tag(cfg))
+    if qbuild_direct_mode(cfg) != DirectMode.Off {
+        buf_push_str(b, "\ndirect-debug=" + (if cfg.direct_debug_info { "1" } else { "0" }))
+    }
+    buf_push_str(b, "\nsplit-dwarf=" + (if qbuild_want_split_dwarf(cfg) { "1" } else { "0" }))
     buf_push_str(b, "\nlibs=" + libraries_str + "\nlibc=" + libc_mode)
     buf_push_str(b, "\ne_kstd=" + cfg.session.std_dir)
     buf_push_str(b, "\ne_std=" + cfg.session.std_dir)
@@ -5027,6 +5033,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let keep_obj_path = driver_option(plan, "--keep-obj") ?? { "" }
     let emit_depfile_path = driver_option(plan, "--emit-depfile") ?? { "" }
     let release_symbols = (driver_option(plan, "--release-symbols") ?? { "" }) == "line-tables"
+    let direct_debug_info = (driver_option(plan, "--release-symbols") ?? { "" }) != "none" && direct_aarch64_debug_enabled()
     let coro_mode = driver_option(plan, "--coro-mode") ?? { "auto" }
     let hot_reload = driver_has_option(plan, "--hot-reload")
     if hot_reload && (self_link || shared || sanitizer_str != "") { return qbuild_err("--hot-reload requires unsanitized native executable or object") }
@@ -5171,7 +5178,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         wasm_layered: wasm_layered, wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, size_opt: size_opt, strip_diagnostics: strip_diagnostics, compact_rt: compact_rt, crt_mode: crt_mode, allocator_mode: allocator_mode, libc_mode: libc_mode, rt_cache_id: rt_cache_id, rt_compact_path: rt_compact_path, sanitizer: sanitizer, sanitize_mem: sanitize_mem,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
-        hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
+        hot_reload: hot_reload, coro_mode: coro_mode, direct_backend: direct_backend, direct_debug_info: direct_debug_info, no_cache: no_cache, fallback_obj_dir: "",
         is_test: is_test_cmd,
         compiler_id: compiler_id,
         env: backend_env,

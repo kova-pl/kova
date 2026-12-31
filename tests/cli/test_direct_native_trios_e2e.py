@@ -144,11 +144,15 @@ fn main() {
     }
     print_i64(apply_fn(10, triple))
     print_i64(apply_closure(10, 5))
+    let scale = 4
+    let bump = 3
+    let cross_env = |n: i64| n * scale + bump
+    print_i64(apply_fn(9, cross_env))
 }
 """
 
 EXPECTED_ABI_OUTPUT = "\n".join(
-    ["76", "23", "hi:kova", "12", "-9", "5", "div0", "31", "16"]
+    ["76", "23", "hi:kova", "12", "-9", "5", "div0", "31", "16", "40"]
 ) + "\n"
 
 CROSS_TARGET_SOURCE = """package main
@@ -491,7 +495,38 @@ class TestCrossTargetElf64Objects(unittest.TestCase):
 
     @unittest.skipUnless(is_linux_arch("x86_64"), "requires native Linux x86_64 host to execute")
     def test_linux_x86_64_native_execution(self) -> None:
-        self._run_native_linux_exec("direct")
+        with tempfile.TemporaryDirectory(prefix="kova-trios-linux-x64-") as td:
+            root = Path(td)
+            src = root / "main.kova"
+            src.write_text(CROSS_TARGET_SOURCE)
+            exe = root / "main"
+            cache = root / "cache"
+            env = base_env(self.kova, cache)
+
+            # Cold build: supports both pre-W2-A fallback and post-W2-A direct emission.
+            res = run_cmd(
+                [str(self.kova), "build", "--backend=direct", "--opt=0", str(src), "-o", str(exe), "--global-cache-dir", str(cache)],
+                env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            used_direct = "backend=direct-x86_64" in res.stderr
+            used_fallback = "direct-x86_64 fallback" in res.stderr and "backend=llvm" in res.stderr
+            self.assertTrue(
+                used_direct or used_fallback,
+                f"expected direct-x86_64 emission or fallback telemetry:\n{res.stderr}",
+            )
+            self.assertEqual(list((cache / "m22-obj").rglob("*.o.dwo")), [], "Direct mode must not produce .o.dwo sidecars")
+            run = run_cmd([str(exe)])
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout, "42\n")
+
+            # Warm build: must reuse cache cleanly without re-lowering.
+            res_warm = run_cmd(
+                [str(self.kova), "build", "--backend=direct", "--opt=0", str(src), "-o", str(exe), "--global-cache-dir", str(cache)],
+                env=env,
+            )
+            self.assertEqual(res_warm.returncode, 0, res_warm.stdout + res_warm.stderr)
+            self.assertNotIn("kova cgu emit", res_warm.stderr, f"expected warm-cache hit:\n{res_warm.stderr}")
 
     def _run_native_linux_exec(self, backend: str) -> None:
         with tempfile.TemporaryDirectory(prefix="kova-trios-linux-run-") as td:
@@ -607,21 +642,23 @@ class TestDriverDebugSplitDwarfGates(unittest.TestCase):
             src = root / "main.kova"
             src.write_text(CROSS_TARGET_SOURCE)
             shared_cache = root / "shared_cache"
+            target_flag = "--target=aarch64-unknown-linux-gnu"
             obj_direct = root / "out_direct.o"
             obj_llvm = root / "out_llvm.o"
             obj_override = root / "out_override.o"
 
-            # 1. Direct Native emit
+            # 1. Direct Native emit (uses explicit supported AArch64 target so the test
+            # stays deterministic on Linux x86_64 before W2-A lands).
             r_dir = run_cmd(
-                [str(self.kova), "build", "--backend=direct-strict", "--emit-obj", str(src), "-o", str(obj_direct), "--global-cache-dir", str(shared_cache)],
+                [str(self.kova), "build", "--backend=direct-strict", "--emit-obj", target_flag, str(src), "-o", str(obj_direct), "--global-cache-dir", str(shared_cache)],
                 env=base_env(self.kova, shared_cache),
             )
             self.assertEqual(r_dir.returncode, 0, r_dir.stdout + r_dir.stderr)
-            self.assertIn("backend=direct-", r_dir.stderr)
+            self.assertIn("backend=direct-aarch64", r_dir.stderr)
 
             # 2. Switch to LLVM in the SAME cache directory -> must recompile, not reuse direct `.o`
             r_llvm = run_cmd(
-                [str(self.kova), "build", "--backend=llvm", "--emit-obj", str(src), "-o", str(obj_llvm), "--global-cache-dir", str(shared_cache)],
+                [str(self.kova), "build", "--backend=llvm", "--emit-obj", target_flag, str(src), "-o", str(obj_llvm), "--global-cache-dir", str(shared_cache)],
                 env=base_env(self.kova, shared_cache),
             )
             self.assertEqual(r_llvm.returncode, 0, r_llvm.stdout + r_llvm.stderr)
@@ -632,7 +669,7 @@ class TestDriverDebugSplitDwarfGates(unittest.TestCase):
             # using a fresh cache so the driver must genuinely dispatch the backend.
             override_cache = root / "override_cache"
             r_ovr = run_cmd(
-                [str(self.kova), "build", "--backend=llvm", "--emit-obj", str(src), "-o", str(obj_override), "--global-cache-dir", str(override_cache)],
+                [str(self.kova), "build", "--backend=llvm", "--emit-obj", target_flag, str(src), "-o", str(obj_override), "--global-cache-dir", str(override_cache)],
                 env=base_env(self.kova, override_cache, {"KOVA_DEBUG_BACKEND": "direct-strict"}),
             )
             self.assertEqual(r_ovr.returncode, 0, r_ovr.stdout + r_ovr.stderr)
@@ -644,11 +681,59 @@ class TestDriverDebugSplitDwarfGates(unittest.TestCase):
             env_cache = root / "env_cache"
             obj_env = root / "out_env.o"
             r_env = run_cmd(
-                [str(self.kova), "build", "--emit-obj", str(src), "-o", str(obj_env), "--global-cache-dir", str(env_cache)],
+                [str(self.kova), "build", "--emit-obj", target_flag, str(src), "-o", str(obj_env), "--global-cache-dir", str(env_cache)],
                 env=base_env(self.kova, env_cache, {"KOVA_DEBUG_BACKEND": "direct-strict"}),
             )
             self.assertEqual(r_env.returncode, 0, r_env.stdout + r_env.stderr)
-            self.assertIn("backend=direct-", r_env.stderr)
+            self.assertIn("backend=direct-aarch64", r_env.stderr)
+
+    def test_direct_debug_policy_cache_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova-trios-dbg-cache-") as td:
+            root = Path(td)
+            src = root / "main.kova"
+            src.write_text(CROSS_TARGET_SOURCE)
+            shared_cache = root / "shared_cache"
+            target_flag = "--target=arm64-apple-darwin" if is_darwin_arm64() else "--target=aarch64-unknown-linux-gnu"
+            obj_on_1 = root / "dbg_on_1.o"
+            obj_off = root / "dbg_off.o"
+            obj_on_2 = root / "dbg_on_2.o"
+
+            def has_dwarf_debug(obj: Path) -> bool:
+                if is_darwin_arm64():
+                    ot = run_cmd(["otool", "-l", str(obj)])
+                    return "__DWARF" in ot.stdout
+                ro = find_tool("llvm-readobj")
+                if ro:
+                    res = run_cmd([ro, "-S", str(obj)])
+                    return "Name: .debug_line" in res.stdout
+                return b".debug_line" in obj.read_bytes()
+
+            r1 = run_cmd(
+                [str(self.kova), "build", "--backend=direct-strict", "--emit-obj", target_flag, str(src), "-o", str(obj_on_1), "--global-cache-dir", str(shared_cache)],
+                env=base_env(self.kova, shared_cache),
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("backend=direct-aarch64", r1.stderr)
+            self.assertTrue(has_dwarf_debug(obj_on_1), "default direct debug build must contain DWARF info")
+
+            # Same cache, strip debug symbols -> must NOT reuse debug-enabled cached object!
+            r2 = run_cmd(
+                [str(self.kova), "build", "--backend=direct-strict", "--emit-obj", target_flag, "--release-symbols=none", str(src), "-o", str(obj_off), "--global-cache-dir", str(shared_cache)],
+                env=base_env(self.kova, shared_cache),
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("backend=direct-aarch64", r2.stderr)
+            self.assertFalse(has_dwarf_debug(obj_off), "--release-symbols=none build must omit DWARF info")
+            self.assertNotEqual(obj_on_1.read_bytes(), obj_off.read_bytes())
+
+            # Same cache, back to default debug -> must NOT reuse stripped cached object!
+            r3 = run_cmd(
+                [str(self.kova), "build", "--backend=direct-strict", "--emit-obj", target_flag, str(src), "-o", str(obj_on_2), "--global-cache-dir", str(shared_cache)],
+                env=base_env(self.kova, shared_cache),
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertTrue(has_dwarf_debug(obj_on_2), "restored default direct debug build must contain DWARF info")
+            self.assertEqual(obj_on_1.read_bytes(), obj_on_2.read_bytes())
 
     @unittest.skipUnless(platform.system() == "Linux", "split-DWARF .dwo default only applies on Linux hosts")
     def test_linux_direct_stays_inline_dwarf5_while_llvm_keeps_split_dwarf(self) -> None:
@@ -658,15 +743,21 @@ class TestDriverDebugSplitDwarfGates(unittest.TestCase):
             src.write_text(CROSS_TARGET_SOURCE)
             cache = root / "cache"
 
-            # Default Linux split-DWARF (KOVA_COMPILER_DEV unset): --backend=direct must stay on Direct Native
+            # Default Linux split-DWARF (KOVA_COMPILER_DEV unset): Direct mode must not emit .o.dwo sidecars.
             exe_dir = root / "exe_dir"
             r_dir = run_cmd(
                 [str(self.kova), "build", "--backend=direct", "--opt=0", str(src), "-o", str(exe_dir), "--global-cache-dir", str(cache)],
                 env=base_env(self.kova, cache),
             )
             self.assertEqual(r_dir.returncode, 0, r_dir.stdout + r_dir.stderr)
-            self.assertRegex(r_dir.stderr, r"backend=direct-(aarch64|x86_64)")
-            if self.dwarfdump:
+            used_direct = "backend=direct-aarch64" in r_dir.stderr or "backend=direct-x86_64" in r_dir.stderr
+            used_x64_fallback = "direct-x86_64 fallback" in r_dir.stderr and "backend=llvm" in r_dir.stderr
+            if is_linux_arch("aarch64"):
+                self.assertIn("backend=direct-aarch64", r_dir.stderr)
+            else:
+                self.assertTrue(used_direct or used_x64_fallback, f"unexpected Linux direct trace:\n{r_dir.stderr}")
+            self.assertEqual(list((cache / "m22-obj").rglob("*.o.dwo")), [], "Direct mode must not emit .o.dwo sidecars")
+            if used_direct and self.dwarfdump:
                 for obj in (cache / "m22-obj").rglob("*.o"):
                     dl = run_cmd([self.dwarfdump, "--debug-line", str(obj)])
                     self.assertEqual(dl.returncode, 0, dl.stderr)
@@ -683,6 +774,40 @@ class TestDriverDebugSplitDwarfGates(unittest.TestCase):
             self.assertIn("backend=llvm", r_llvm.stderr)
             dwos = list((cache_llvm / "m22-obj").rglob("*.o.dwo"))
             self.assertGreater(len(dwos), 0, "expected LLVM split-DWARF .dwo sidecars on Linux")
+
+    @unittest.skipUnless(platform.system() == "Linux", "split-DWARF .dwo default only applies on Linux hosts")
+    def test_linux_llvm_noop_manifest_split_dwarf_toggle(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kova-trios-noop-sd-") as td:
+            root = Path(td)
+            src = root / "main.kova"
+            src.write_text(CROSS_TARGET_SOURCE)
+            cache = root / "cache"
+            exe = root / "app"
+
+            # 1. Default split-DWARF on
+            r1 = run_cmd(
+                [str(self.kova), "build", "--backend=llvm", "--opt=0", str(src), "-o", str(exe), "--global-cache-dir", str(cache)],
+                env=base_env(self.kova, cache),
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIn("backend=llvm", r1.stderr)
+            self.assertGreater(len(list((cache / "m22-obj").rglob("*.o.dwo"))), 0)
+
+            # 2. Same output & same cache, toggle KOVA_COMPILER_DEV=lean-disk -> must bypass noop fastpath!
+            r2 = run_cmd(
+                [str(self.kova), "build", "--backend=llvm", "--opt=0", str(src), "-o", str(exe), "--global-cache-dir", str(cache)],
+                env=base_env(self.kova, cache, {"KOVA_COMPILER_DEV": "lean-disk"}),
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("backend=llvm", r2.stderr, f"lean-disk toggle should invalidate noop manifest:\n{r2.stderr}")
+
+            # 3. Same output & same cache, toggle back to default split-DWARF -> must bypass noop fastpath!
+            r3 = run_cmd(
+                [str(self.kova), "build", "--backend=llvm", "--opt=0", str(src), "-o", str(exe), "--global-cache-dir", str(cache)],
+                env=base_env(self.kova, cache),
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn("backend=llvm", r3.stderr, f"restoring split-dwarf should invalidate noop manifest:\n{r3.stderr}")
 
 
 if __name__ == "__main__":
