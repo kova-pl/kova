@@ -1,0 +1,42 @@
+#pragma once
+
+#include "rt_sched_fair.h"
+
+enum {
+    KOVA_CPU_BASE_NS = 50000,
+    KOVA_CPU_MIN_NS = 2000,
+    KOVA_CPU_MAX_NS = 100000,
+    KOVA_CPU_CLEANUP_NS = 10000,
+    KOVA_CPU_PERIOD_NS = 1000000000
+};
+
+typedef enum {
+    KOVA_CPU_ORDINARY, KOVA_CPU_CLEANUP, KOVA_CPU_DEADLINE
+} kova_cpu_lane_t;
+
+typedef struct {
+    uint64_t cpu_reserved_ns, cpu_actual_ns, cpu_overshoot_ns, cpu_refunded_ns;
+    uint64_t throttle_count, throttle_ns, throttle_start_ns;
+    bool throttled;
+} kova_credit_stats_t;
+
+/* One gate (cpu.gate) covers all three buckets, counters and admission.
+ * cpu_debt_ns is the live debt_ns of the corresponding authority. */
+struct kova_group_shared {
+    kova_cpu_authority_t cpu;
+    kova_cpu_authority_t cleanup;
+    kova_cpu_authority_t deadline;
+    kova_credit_stats_t stats[3];
+    uint64_t next_lease_id;
+    uint64_t cleanup_rate_ns;
+};
+
+bool kova_credit_init(kova_resource_group_t *group, kova_group_shared_t *shared,
+                      uint64_t now_ns);
+void kova_credit_destroy(kova_resource_group_t *group);
+
+/* Caller owns a live group reference. A successful grant transfers a separate
+ * reference to the single dispatch owner. Never copy or requeue a live lease. */
+bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
+                         uint64_t quantum_ns, uint64_t now_ns, kova_run_lease_t *out);
+void kova_credit_settle(kova_run_lease_t *lease, uint64_t now_ns, uint64_t actual_ns);
