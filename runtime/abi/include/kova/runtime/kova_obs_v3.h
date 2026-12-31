@@ -252,4 +252,11 @@ _Static_assert(offsetof(kova_obs_header_v3_t, identity_count) == 240, "identity_
 _Static_assert(offsetof(kova_obs_header_v3_t, extension_count) == 244, "extension_count offset");
 _Static_assert(offsetof(kova_obs_header_v3_t, extension_flags) == 248, "extension_flags offset");
 _Static_assert(offsetof(kova_obs_header_v3_t, header_crc32) == 252, "header_crc32 offset");
+// A snapshot pins only immutable, sealed frames until release.
+int kova_obs_reader_acquire(kova_obs_reader_t **reader);
+void kova_obs_reader_release(kova_obs_reader_t *reader);
+size_t kova_obs_reader_count(const kova_obs_reader_t *reader);
+const kova_obs_header_v3_t *kova_obs_reader_frame(const kova_obs_reader_t *reader, size_t index);
+bool kova_obs_reader_record(const kova_obs_reader_t *reader, size_t index, uint32_t ordinal,
+                            kova_obs_record_t *out);
 #endif

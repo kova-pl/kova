@@ -44,4 +44,36 @@ static inline uint32_t obs_index(const obs_segment_t *s, uint32_t ordinal) {
     uint32_t i = s->head + ordinal;
     return i >= obs.slots ? i - obs.slots : i;
 }
+typedef struct {
+    uint64_t retired;
+    uint32_t count;
+    obs_segment_t **items;
+} obs_directory_t;
+
+struct kova_obs_reader {
+    atomic_bool used;
+    _Atomic uint64_t announced;
+    obs_directory_t *dir;
+};
+
+enum { OBS_IDLE, OBS_RESERVED, OBS_REQUESTED, OBS_COLLECTING, OBS_PERSISTING };
+
+typedef struct {
+    _Atomic uint64_t epoch, request, coalesced;
+    _Atomic uint32_t state;
+    _Atomic(obs_directory_t *) directory;
+    obs_directory_t dirs[67];
+    struct kova_obs_reader readers[65];
+    kova_obs_capture_ticket_t ticket;
+    kova_obs_capture_result_t results[64];
+    atomic_bool result_busy, stopping;
+    char output[4096];
+    uint64_t first_cut, last_cut;
+} obs_control_t;
+
+extern obs_control_t ctrl;
+bool obs_start(void);
+void obs_stop(void);
+int obs_request(uint32_t kind, uint64_t task, const char *path, kova_obs_capture_ticket_t *out);
+bool obs_pending(void);
 #endif

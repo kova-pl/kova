@@ -723,6 +723,7 @@ int kova_obs_init_v3(const kova_obs_config_v3_t *cfg, uint64_t incarnation, cons
             atomic_init(&s->state, OBS_SEG_FREE);
         }
     }
+    if (!obs_start()) { free_pool(); return KOVA_OBS_NO_BUDGET; }
     atomic_fetch_add(&lifetime, 1);
     atomic_store(&online, true);
     return KOVA_OBS_OK;
@@ -748,6 +749,39 @@ static void seal(obs_writer_t *w, obs_segment_t *s, uint64_t epoch) {
     atomic_store_explicit(&s->state, OBS_SEG_SEALED, memory_order_release);
 }
 
+static bool rotate(obs_writer_t *w, uint64_t request) {
+    bool cut = request != w->seen;
+    uint32_t j = w->active;
+    for (uint32_t n = 1; n < obs.depth; ++n) {
+        if (++j == obs.depth) j = 0;
+        obs_segment_t *next = w->segments[j];
+        if (atomic_load_explicit(&next->state, memory_order_acquire) != OBS_SEG_FREE) continue;
+        obs_segment_t *old = w->segments[w->active];
+        prepare(w, next);
+        w->active = j;
+        w->seen = request;
+        seal(w, old, cut ? request : 0);
+        if (cut) atomic_store_explicit(&w->ack, request, memory_order_release);
+        return true;
+    }
+    if (cut) {
+        w->seen = request;
+        atomic_store_explicit(&w->failed, request, memory_order_release);
+    }
+    return false;
+}
+
+void kova_obs_rotate_if_requested(void) {
+    if (!local.writer || local.busy || !obs_enter()) return;
+    if (live()) {
+        local.busy = true;
+        uint64_t request = atomic_load_explicit(&ctrl.request, memory_order_acquire);
+        if (local.writer->seen != request) rotate(local.writer, request);
+        local.busy = false;
+    }
+    obs_leave();
+}
+
 static bool live(void) {
     return local.writer && local.lifetime == atomic_load(&lifetime) && atomic_load(&online);
 }
@@ -756,7 +790,11 @@ void kova_obs_unbind_v3(void) {
     if (obs_enter()) {
         if (live()) {
             obs_writer_t *w = local.writer;
-            seal(w, w->segments[w->active], 0);
+            uint64_t request = atomic_load(&ctrl.request);
+            bool cut = request != w->seen;
+            seal(w, w->segments[w->active], cut ? request : 0);
+            if (cut) atomic_store(&w->ack, request);
+            w->seen = request;
             kova_obs_install_safepoint(0, 0);
             atomic_store(&w->owner, 0);
         }
@@ -786,6 +824,7 @@ int kova_obs_bind_v3(uint32_t id, kova_obs_producer_key_t *out) {
         }
         atomic_fetch_add(&w->generation, 1);
         w->active = j;
+        w->seen = atomic_load(&ctrl.request);
         prepare(w, w->segments[j]);
         local.lifetime = atomic_load(&lifetime);
         local.cookie = cookie;
@@ -841,6 +880,9 @@ static void emit_at(uint64_t now, kova_obs_record_t r, const obs_identity_v3_t *
         goto done;
     }
     local.busy = true;
+    uint64_t request = atomic_load_explicit(&ctrl.request, memory_order_acquire);
+    if (request != w->seen || w->segments[w->active]->frame.record_count == obs.slots)
+        rotate(w, request);
     bool regression = !now || now < w->last || now < w->ticks;
     if (regression || !w->ticks || now - w->ticks >= 0xf0000000u) {
         w->epoch_seq = w->header.next_seq;
@@ -867,6 +909,7 @@ void kova_obs_emit_at(uint64_t now, const kova_obs_record_t *r, const obs_identi
 static void close_pool(void) {
     atomic_store(&online, false);
     while (atomic_load(&users)) obs_sleep();
+    obs_stop();
     local.writer = NULL;
     kova_obs_install_safepoint(0, 0);
     free_pool();
