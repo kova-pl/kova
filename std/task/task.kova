@@ -179,6 +179,17 @@ impl[Payload] Drop for SpawnPermit[Payload] {
     }
 }
 
+// Keep the callback address and its generated entry in the same package.
+// Payload specializations in callers only need the opaque reservation.
+fn reserve_job(owner: i64, scoped: bool, address: i64) -> i32 {
+    let root: RootInit = |ctx: *mut void, arg: i64, out: *mut void| {
+        let start: send fn(i64) -> void = run_reserved
+        let entry = unsafe { ptr_load[JobInit](builtin.lossy_to[i64](builtin.addr(&start)), 0) }
+        return unsafe { entry(0, ctx, arg, out) }
+    }
+    return unsafe { kova_sl_permit_reserve(owner, scoped, root, address) }
+}
+
 fn reserve_permit[Payload](owner: i64, scoped: bool, limiter: i64) -> Result[SpawnPermit[Payload], SpawnErr] {
     if is_cancelled() { return Err(SpawnErr.Canceled) }
     let address = __alloc_state(builtin.size_of[ReservedJob]() + builtin.size_of[TaskBody]())
@@ -187,12 +198,7 @@ fn reserve_permit[Payload](owner: i64, scoped: bool, limiter: i64) -> Result[Spa
     unsafe { ptr_store[ReservedJob](address, 0, ReservedJob {
         task: 0, descriptor: 0, done: done, limiter: limiter, claimed: false
     }) }
-    let root: RootInit = |ctx: *mut void, arg: i64, out: *mut void| {
-        let start: send fn(i64) -> void = run_reserved
-        let entry = unsafe { ptr_load[JobInit](builtin.lossy_to[i64](builtin.addr(&start)), 0) }
-        return unsafe { entry(0, ctx, arg, out) }
-    }
-    let status = unsafe { kova_sl_permit_reserve(owner, scoped, root, address) }
+    let status = reserve_job(owner, scoped, address)
     if status != 0 {
         __free_state(address)
         spawn_result(status as i64)?
