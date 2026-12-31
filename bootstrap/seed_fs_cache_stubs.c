@@ -439,7 +439,6 @@ static int64_t seed_open_parent(keel_osfs_t *fs, const char *path, char *buf, si
 }
 
 int64_t keel_fs_os_rename(int64_t fs, const char *from, const char *to) {
-<<<<<<< HEAD
     if (!from || !to || !keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
     keel_osfs_t *view = keel_osfs_acquire_handle(fs);
     if (!view) return KEEL_IO_CLOSED;
@@ -462,32 +461,6 @@ int64_t keel_fs_os_rename(int64_t fs, const char *from, const char *to) {
     if (src_dir != view->root->fd) seed_close(src_dir);
     if (dst_dir != view->root->fd) seed_close(dst_dir);
     return st;
-=======
-    keel_osfs_t *view = keel_osfs_acquire_handle(fs);
-    if (!view || !from || !to) return KEEL_IO_INVALID_PATH;
-    char from_base[1024];
-    char to_base[1024];
-    int64_t from_parent = seed_open_parent_dir(view, from, strlen(from), from_base, 0);
-    if (from_parent < 0) return -from_parent;
-    int64_t to_parent = seed_open_parent_dir(view, to, strlen(to), to_base, 0);
-    if (to_parent < 0) {
-        if (from_parent != view->root->fd) seed_close(from_parent);
-        return -to_parent;
-    }
-#if defined(_WIN32)
-    int64_t src_file = keel_pal_fs_open_child(from_parent, from_base, PAL_FS_DELETE);
-    int status = KEEL_IO_NOT_FOUND;
-    if (src_file >= 0) {
-        status = keel_pal_fs_rename(src_file, from_parent, from_base, to_parent, to_base, false);
-        seed_close(src_file);
-    }
-#else
-    int status = renameat((int)from_parent, from_base, (int)to_parent, to_base) == 0 ? 0 : keel_pal_fs_errno();
-#endif
-    if (from_parent != view->root->fd) seed_close(from_parent);
-    if (to_parent != view->root->fd) seed_close(to_parent);
-    return (int64_t)status;
->>>>>>> feat/053-arch-obs-s7
 }
 int64_t keel_fs_cache_crc32(int64_t bytes) { (void)bytes; return -1; }
 int64_t keel_fs_os_cache_publish(int64_t fs, const char *path, const char *digest, int64_t bytes) {
@@ -572,7 +545,6 @@ int64_t keel_fs_os_materialize(int64_t from, const char *source, int64_t to, con
     (void)from; (void)source; (void)to; (void)path; (void)limit; (void)mode; return -1;
 }
 int64_t keel_fs_os_cache_lock(int64_t fs, const char *path, int64_t exclusive) {
-<<<<<<< HEAD
     if (!path || !keel_cap_require(KEEL_CAP_FS_WRITE)) return 0;
     int64_t fd = seed_open(keel_osfs_acquire_handle(fs), (keel_path_view_t){path, strlen(path)},
                            PAL_FS_READ | PAL_FS_WRITE | PAL_FS_CREATE | PAL_FS_LOCK);
@@ -588,36 +560,6 @@ int64_t keel_fs_os_cache_lock(int64_t fs, const char *path, int64_t exclusive) {
 #endif
     seed_close(fd);
     return 0;
-=======
-    keel_osfs_t *view = keel_osfs_acquire_handle(fs);
-    if (!view || !path || !*path) return 0;
-    char base[1024];
-    int64_t parent = seed_open_parent_dir(view, path, strlen(path), base, 1);
-    if (parent < 0) return 0;
-#if defined(_WIN32)
-    int64_t handle = keel_pal_fs_open_child(parent, base, PAL_FS_READ | PAL_FS_WRITE | PAL_FS_CREATE | PAL_FS_LOCK);
-    if (parent != view->root->fd) seed_close(parent);
-    if (handle < 0) return 0;
-    if (keel_pal_fs_lock(handle, exclusive ? 1 : 0) != 0) {
-        seed_close(handle);
-        return 0;
-    }
-    return handle;
-#else
-    int fd = openat((int)parent, base, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
-    if (parent != view->root->fd) seed_close(parent);
-    if (fd < 0) return 0;
-    int res;
-    do {
-        res = flock(fd, exclusive ? LOCK_EX : LOCK_SH);
-    } while (res != 0 && errno == EINTR);
-    if (res != 0) {
-        close(fd);
-        return 0;
-    }
-    return (int64_t)fd + 1;
-#endif
->>>>>>> feat/053-arch-obs-s7
 }
 void keel_fs_os_cache_touch(int64_t fs, const char *path, int64_t debounce) {
     (void)fs; (void)path; (void)debounce;
