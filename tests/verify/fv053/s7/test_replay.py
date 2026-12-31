@@ -40,6 +40,18 @@ class Replay(unittest.TestCase):
             self.assertEqual(r["states_checked"], 3 if divergence is None else 2)
             self.assertEqual(r, self.invoke("sim-replay", MODEL, LOG, path))
 
+    def test_protect_mapping(self):
+        original = (HERE / "broken.json").read_bytes()
+        for name in ("binding.json", "evidence.json", "replay.json", "receipt.json"):
+            path = self.out / name
+            path.write_bytes(original)
+            self.invoke("check", MODEL, "--out", self.out, "--sut-map", path, "--emit-only", code=2)
+            self.assertEqual(path.read_bytes(), original)
+        path = self.out / "user-map.json"
+        path.write_bytes(original)
+        self.invoke("check", MODEL, "--out", self.out, "--sut-map", path, "--emit-sim-repro", path, code=2)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_liveness_and_mutants(self):
         log = self.out / "trace"
         text = LOG.read_text()
