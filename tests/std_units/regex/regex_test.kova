@@ -966,3 +966,43 @@ fn test_large_alternation_and_nested_repeat_tail_pointer() {
     assert(rx_empty2.is_match("a"))
     assert(!rx_empty2.is_match("b"))
 }
+
+@test("compile rejects invalid UTF-8, unclosed range, repeated anchors, and accepts max open repeat")
+fn test_compile_rejects_invalid_utf8_unclosed_range_repeated_anchors_and_max_open_repeat() {
+    // Invalid UTF-8 bytes in literal and negated character class must be rejected.
+    let bad_e9 = byte_slice("退", 0, 1)
+    let bad_a9 = byte_slice("é", 1, 2)
+    let bad_c3 = byte_slice("é", 0, 1)
+    assert_rejected(bad_e9, RegexErr.InvalidEscape)
+    assert_rejected(bad_a9, RegexErr.InvalidEscape)
+    assert_rejected(bad_c3, RegexErr.InvalidEscape)
+    assert_rejected("[^" + bad_e9 + "]", RegexErr.InvalidEscape)
+    assert_rejected("[" + bad_a9 + "]", RegexErr.InvalidEscape)
+
+    // Unclosed class ending with a range hyphen must report UnclosedClass, not InvalidRange.
+    assert_rejected("[a-", RegexErr.UnclosedClass)
+
+    // Pure anchor sequences and alternations must remain non-repeatable.
+    assert_rejected("(^|$)*", RegexErr.InvalidQuantifier)
+    assert_rejected("(^^)*", RegexErr.InvalidQuantifier)
+    assert_rejected("($^)+", RegexErr.InvalidQuantifier)
+
+    // Mixed anchor + consuming patterns must still compile and match accurately.
+    let Some(move rx_alt) = compile_expected("(^|a)*") else { return }
+    defer rx_alt.drop()
+    assert_span(rx_alt.find("aa"), 0, 2, "aa")
+    assert_span(rx_alt.find("bbb"), 0, 0, "")
+
+    let Some(move rx_seq) = compile_expected("(^a)*") else { return }
+    defer rx_seq.drop()
+    assert_span(rx_seq.find("ab"), 0, 1, "a")
+    assert_span(rx_seq.find("ba"), 0, 0, "")
+
+    // Open upper bound at max_repeat_count() (1000) is valid; 1001 is rejected.
+    let Some(move rx_1000) = compile_expected("^a{1000,}$") else { return }
+    defer rx_1000.drop()
+    assert(rx_1000.is_match(repeat("a", 1000)))
+    assert(rx_1000.is_match(repeat("a", 1001)))
+    assert(!rx_1000.is_match(repeat("a", 999)))
+    assert_rejected("a{1001,}", RegexErr.PatternTooComplex)
+}
