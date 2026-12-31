@@ -1024,6 +1024,63 @@ static void test_crash_handlers(void) {
 }
 #endif
 
+extern void kova_debug_expand_packet(keel_crash_packet_v2_t* out, const keel_crash_packet_t* base);
+
+static void test_expand_packet_bounds(void) {
+    keel_crash_packet_t v1 = {0};
+    v1.magic = KEEL_CRASH_PACKET_MAGIC;
+    v1.version = KEEL_CRASH_PACKET_VERSION;
+    v1.domain_id = 7;
+    v1.task_id = 11;
+    v1.thread_id = 13;
+    v1.carrier_kind = KEEL_CRASH_CARRIER_OS;
+    v1.frame_count = 64;
+    v1.timestamp_ns = UINT64_C(123456789);
+    memcpy(v1.kind, "BoundsTest", 11);
+    memcpy(v1.message, "oversized frame_count", 22);
+    for (size_t i = 0; i < KEEL_CRASH_MAX_FRAMES; ++i) {
+        v1.frames[i] = UINT64_C(0x100000) + (uint64_t)(i * 16);
+    }
+    v1.module_base = UINT64_C(0x123456789abcdef0);
+
+    struct {
+        keel_crash_packet_v2_t pkt;
+        uint8_t canary[64];
+    } guarded;
+    memset(&guarded, 0, sizeof(guarded));
+    memset(guarded.canary, 0xa5, sizeof(guarded.canary));
+
+    kova_debug_expand_packet(NULL, &v1);
+    kova_debug_expand_packet(&guarded.pkt, NULL);
+
+    kova_debug_expand_packet(&guarded.pkt, &v1);
+    require(guarded.pkt.frame_count == KEEL_CRASH_MAX_FRAMES,
+            "expand_packet did not clamp frame_count to KEEL_CRASH_MAX_FRAMES");
+    require(guarded.pkt.module_base == v1.module_base,
+            "expand_packet overwrote module_base past the 32nd frame");
+    require(guarded.pkt.frames[0].pc == v1.frames[0] &&
+                guarded.pkt.frames[KEEL_CRASH_MAX_FRAMES - 1].pc ==
+                    v1.frames[KEEL_CRASH_MAX_FRAMES - 1],
+            "expand_packet did not preserve the first 32 frames");
+    for (size_t i = 0; i < sizeof(guarded.canary); ++i) {
+        require(guarded.canary[i] == 0xa5,
+                "expand_packet wrote past sizeof(keel_crash_packet_v2_t)");
+    }
+
+    wire_v2_t wire = {0};
+    require(keel_debug_packet_v2_encode(&guarded.pkt, wire, sizeof(wire)),
+            "clamped v2 packet failed wire encoding validation");
+
+    keel_crash_packet_v2_t* exact = (keel_crash_packet_v2_t*)malloc(sizeof(*exact));
+    require(exact != NULL, "could not allocate exact v2 packet");
+    kova_debug_expand_packet(exact, &v1);
+    require(exact->frame_count == KEEL_CRASH_MAX_FRAMES &&
+                exact->module_base == v1.module_base &&
+                keel_debug_packet_v2_encode(exact, wire, sizeof(wire)),
+            "heap-allocated exact v2 packet failed expand_packet bounds check");
+    free(exact);
+}
+
 static void test_images_and_v2(void) {
     const uint64_t kAlphaBase = UINT64_C(0x700000000000);
     const uint64_t kBetaBase = UINT64_C(0x700010000000);
@@ -1303,6 +1360,7 @@ int main(int argc, char** argv) {
     test_wire(&native);
     test_wire(&virtual_packet);
     test_images_and_v2();
+    test_expand_packet_bounds();
     test_v2_golden_wire();
     test_v2_format_non_nul_image_name();
 #if !defined(_WIN32)
