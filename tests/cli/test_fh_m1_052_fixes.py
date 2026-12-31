@@ -112,6 +112,48 @@ fn main() { req(Unwitnessed { v: 1 }) }
                     self.assertIn("error[E0946]", out, out)
                     self.assertIn(needle, out, out)
 
+            # 3) Generic layout witness derive accepts valid concrete specialization
+            #    and rejects invalid concrete specialization.
+            gen_ok = root / "gen_lw_ok.kova"
+            gen_ok.write_text(
+                """package main
+import std.mem.{NoPadding, AnyBitPattern}
+@packed
+@derive(NoPadding)
+struct Wrap[T] { x: T }
+@repr(.c)
+@derive(AnyBitPattern)
+struct Bits[T] { x: T }
+fn need_np[T: NoPadding](v: T) { let _ = v }
+fn need_abp[T: AnyBitPattern](v: T) { let _ = v }
+fn main() {
+    need_np(Wrap[u32] { x: 1u32 })
+    need_abp(Bits[u32] { x: 2u32 })
+}
+""",
+                encoding="utf-8",
+            )
+            r_ok = self._run_kova(["check", str(gen_ok)], root)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            gen_bad = root / "gen_lw_bad.kova"
+            gen_bad.write_text(
+                """package main
+import std.mem.{AnyBitPattern}
+@repr(.c)
+@derive(AnyBitPattern)
+struct Bits[T] { x: T }
+fn need_abp[T: AnyBitPattern](v: T) { let _ = v }
+fn main() {
+    need_abp(Bits[bool] { x: true })
+}
+""",
+                encoding="utf-8",
+            )
+            r_bad = self._run_kova(["check", str(gen_bad)], root)
+            self.assertNotEqual(r_bad.returncode, 0, r_bad.stdout + r_bad.stderr)
+            self.assertIn("error[E0210]", r_bad.stdout + r_bad.stderr)
+
     def test_m1_bug2_ctfe_rodata_struct_abi_layout(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fh_m1_bug2_") as td:
             root = Path(td)
@@ -130,8 +172,38 @@ struct PackedRec {
     word: u32,
 }
 
+@packed
+struct PackedArr {
+    tag: u8,
+    pair: [2]u32,
+}
+
+@repr(.c)
+struct PaddedInner {
+    a: u32,
+    b: u8,
+}
+
+@packed
+struct PackedNested {
+    tag: u8,
+    inner: PaddedInner,
+    tail: u8,
+}
+
+@repr(.c)
+struct AlignedArr {
+    @align(8) buf: [2]u8,
+    after: u8,
+}
+
+struct GhostAgg {
+    x: i64,
+    y: i64,
+}
+
 struct WithGhost[T] {
-    @ghost note: i64,
+    @ghost note: GhostAgg,
     val: T,
 }
 
@@ -149,13 +221,36 @@ const fn make_packed() -> [2]PackedRec {
     ]
 }
 
+const fn make_packed_arr() -> PackedArr {
+    return PackedArr { tag: 11u8, pair: [0x11223344u32, 0x55667788u32] }
+}
+
+const fn make_packed_nested() -> PackedNested {
+    return PackedNested { tag: 13u8, inner: PaddedInner { a: 0x01020304u32, b: 0x7fu8 }, tail: 0x55u8 }
+}
+
+const fn make_aligned_arr() -> [2]AlignedArr {
+    return [
+        AlignedArr { buf: [1u8, 2u8], after: 3u8 },
+        AlignedArr { buf: [4u8, 5u8], after: 6u8 },
+    ]
+}
+
 const fn make_ghost() -> WithGhost[u32] {
-    return WithGhost[u32] { note: 42, val: 99u32 }
+    return WithGhost[u32] { note: GhostAgg { x: 1, y: 2 }, val: 99u32 }
+}
+
+const fn read_ghost_val(w: WithGhost[u32]) -> u32 {
+    return w.val
 }
 
 const MIXED_TBL: [2]Mixed = make_mixed()
 const PACKED_TBL: [2]PackedRec = make_packed()
+const PACKED_ARR: PackedArr = make_packed_arr()
+const PACKED_NESTED: PackedNested = make_packed_nested()
+const ALIGNED_ARR: [2]AlignedArr = make_aligned_arr()
 const GHOST_ITEM: WithGhost[u32] = make_ghost()
+const GHOST_VAL: u32 = read_ghost_val(GHOST_ITEM)
 
 fn main() {
     assert_eq(MIXED_TBL[0].a, 7u8)
@@ -168,7 +263,21 @@ fn main() {
     assert_eq(PACKED_TBL[0].word, 0xaabbccddu32)
     assert_eq(PACKED_TBL[1].tag, 5u8)
     assert_eq(PACKED_TBL[1].word, 0x11223344u32)
+    assert_eq(PACKED_ARR.tag, 11u8)
+    assert_eq(PACKED_ARR.pair[0], 0x11223344u32)
+    assert_eq(PACKED_ARR.pair[1], 0x55667788u32)
+    assert_eq(PACKED_NESTED.tag, 13u8)
+    assert_eq(PACKED_NESTED.inner.a, 0x01020304u32)
+    assert_eq(PACKED_NESTED.inner.b, 0x7fu8)
+    assert_eq(PACKED_NESTED.tail, 0x55u8)
+    assert_eq(ALIGNED_ARR[0].buf[0], 1u8)
+    assert_eq(ALIGNED_ARR[0].buf[1], 2u8)
+    assert_eq(ALIGNED_ARR[0].after, 3u8)
+    assert_eq(ALIGNED_ARR[1].buf[0], 4u8)
+    assert_eq(ALIGNED_ARR[1].buf[1], 5u8)
+    assert_eq(ALIGNED_ARR[1].after, 6u8)
     assert_eq(GHOST_ITEM.val, 99u32)
+    assert_eq(GHOST_VAL, 99u32)
 }
 """,
                 encoding="utf-8",
@@ -176,21 +285,74 @@ fn main() {
             res = self._run_kova(["run", str(src)], root)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
-    def test_m1_bug3_lifetime_flow_source_invariants(self) -> None:
-        lf_src = (ROOT / "compiler" / "hir_facts" / "lifetime_flow.kova").read_text(encoding="utf-8")
-        self.assertIn("saw_incomplete = true", lf_src)
-        self.assertIn("complete: !saw_incomplete", lf_src)
-        borrow_src = (ROOT / "compiler" / "kova_hir_borrow.kova").read_text(encoding="utf-8")
-        self.assertIn("} else if type_may_hold_callable(hir, cap.type_id) {", borrow_src)
-        self.assertIn("let record_assign_def = has_new_owners || records_callable", borrow_src)
+    def test_m1_bug3_projected_write_preserves_live_loan(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fh_m1_bug3_") as td:
+            root = Path(td)
+            src = root / "proj_loan.kova"
+            src.write_text(
+                """package main
+import std.collections.vec.{Vec}
+struct Flag { ok: bool }
+struct Holder { view: []i64, flag: Flag }
+fn main() {
+    let mut xs = Vec[i64].new()
+    xs.push(1)
+    let mut h = Holder { view: xs.as_slice(), flag: Flag { ok: false } }
+    h.flag = Flag { ok: true }
+    xs.push(2)
+    assert_eq(h.view[0], 1)
+}
+""",
+                encoding="utf-8",
+            )
+            res = self._run_kova(["check", str(src)], root)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("cannot move or modify an owner while its slice is borrowed", res.stdout + res.stderr)
 
-    def test_m1_bug4_slice_send_sync_source_and_generics(self) -> None:
-        pool_src = (ROOT / "compiler" / "kova_hir_pool.kova").read_text(encoding="utf-8")
-        # Verify []T Send comes from T: Sync while []mut T preserves T: Sync for Sync.
-        self.assertIn("tparam_send_via_sync_masks", pool_src)
-        resolve_src = (ROOT / "compiler" / "kova_hir_resolve.kova").read_text(encoding="utf-8")
-        self.assertIn("if r.kind == HIR_TY_SLICE {\n        return hir_type_preserves_sync(", resolve_src)
-        self.assertIn("fn hir_type_send_tparam_mask(", resolve_src)
+    def test_m1_bug4_slice_send_sync_deep_wrapper_chain(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fh_m1_bug4_") as td:
+            root = Path(td)
+            decls = "\n".join(f"struct W{i}[T] {{ next: W{i + 1}[T] }}" for i in range(18))
+            src = root / "deep_send.kova"
+            src.write_text(
+                f"""package main
+{decls}
+struct W18[T] {{ view: []T }}
+struct Boxed {{ w: W0[send once fn() -> void] }}
+fn require_send[T: Send](v: T) {{ let _ = v }}
+fn bad(b: Boxed) {{ require_send(b) }}
+fn main() {{}}
+""",
+                encoding="utf-8",
+            )
+            res = self._run_kova(["check", str(src)], root)
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            out = res.stdout + res.stderr
+            self.assertTrue("error[E0905]" in out or "error[E0210]" in out, out)
+
+            slice_ok = root / "mut_slice_send_ok.kova"
+            slice_ok.write_text(
+                """package main
+fn require_send[T: Send](v: T) { let _ = v }
+fn ok(s: []mut send once fn() -> void) { require_send(s) }
+fn main() {}
+""",
+                encoding="utf-8",
+            )
+            r_ok = self._run_kova(["check", str(slice_ok)], root)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+
+            slice_sync = root / "mut_slice_sync_ok.kova"
+            slice_sync.write_text(
+                """package main
+fn require_sync[T: Sync](v: T) { let _ = v }
+fn ok(s: []mut i64) { require_sync(s) }
+fn main() {}
+""",
+                encoding="utf-8",
+            )
+            r_sy = self._run_kova(["check", str(slice_sync)], root)
+            self.assertEqual(r_sy.returncode, 0, r_sy.stdout + r_sy.stderr)
 
     def test_m1_bug5_generic_field_proj_unique_get_rejected(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fh_m1_bug5_") as td:

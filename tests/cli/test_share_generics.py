@@ -244,7 +244,7 @@ pub fn select_value[T](p: Pair, tag: T) -> i64 { return p.b }
         sidecar, = (self.cache / "m22-qdb-rel").glob("provider-*.exports")
         data = sidecar.read_bytes()
         self.assertEqual(data[:6], b"KQEX\x08\x00")
-        self.assertIn(b"KGT2", data)
+        self.assertIn(b"KGT3", data)
         main = (self.root / "main.kova").read_text()
         self.write("main.kova", main.replace("b: 22", "b: 33"))
         trace = self.build(flags, ["33"])
@@ -253,6 +253,27 @@ pub fn select_value[T](p: Pair, tag: T) -> i64 { return p.b }
         self.write("provider/lib.kova", source.replace("pub a: i64, pub b: i64", "pub b: i64, pub a: i64"))
         self.build(flags, ["33"])
         self.assertEqual(len(self.objects() - seen), 1)
+
+    def test_kgt3_high_expression_flag_round_trip(self):
+        self.write("main.kova", """package main
+import provider.{repeat_sum}
+fn main() {
+    print_i64(repeat_sum[bool](7, true))
+}
+""")
+        self.write("provider/lib.kova", """package provider
+pub fn repeat_sum[T](x: i64, tag: T) -> i64 {
+    let arr: [4]i64 = [x; 4]
+    let _ = tag
+    return arr[0] + arr[1] + arr[2] + arr[3]
+}
+""")
+        flags = ("--backend=llvm", "--release")
+        self.build(flags, ["28"])
+        sidecar, = (self.cache / "m22-qdb-rel").glob("provider-*.exports")
+        data = sidecar.read_bytes()
+        self.assertEqual(data[:6], b"KQEX\x08\x00")
+        self.assertIn(b"KGT3", data)
 
     def test_fallback_body_invalidation(self):
         self.write("main.kova", """package main

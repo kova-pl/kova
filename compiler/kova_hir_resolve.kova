@@ -3244,6 +3244,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         shead = hir.pool.intern_generic_inst(std_td.type_id, tp_args)
                         tp_args.destroy()
                         let _ = hir.impl_head_types.insert(hir_i64(sim.def_id), shead)
+                        let _ = hir.impl_type_param_lens.insert(hir_i64(sim.def_id), std_td.type_param_len)
                     }
                 }
             }
@@ -3653,17 +3654,23 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     }
     hir_disambiguate_colliding_method_links(hir)
 
-    // Compute exact Copy/Unique value-sensitive type-parameter masks for all generic structs/enums
-    // with hydrated fields/variants before propagating Copy/Unique across instantiations.
+    // Compute exact Copy/Unique and Send-direct/Send-via-Sync type-parameter masks
+    // for all generic structs/enums. Alternate sweep direction so deep chains
+    // converge rapidly; fail closed to non-Send if the safety cap is ever hit.
     let mask_cache = DomainMap[i64, u64].with_capacity(32)
     defer mask_cache.destroy()
     let mut mask_changed = true
     let mut mask_iter: i64 = 0
-    while mask_changed && mask_iter < 16 {
+    let max_mask_iters: i64 = hir.types.len() * 2 + 32
+    while mask_changed && mask_iter < max_mask_iters {
         mask_changed = false
         mask_iter += 1
-        let mut ti: i64 = 0
-        while ti < hir.types.len() {
+        let reverse_pass = (mask_iter & 1) == 0
+        let total_types = hir.types.len()
+        let mut step: i64 = 0
+        while step < total_types {
+            let ti = if reverse_pass { total_types - 1 - step } else { step }
+            step += 1
             let td = hir.types.index_get(ti)
             if td.type_param_len > 0 &&
                ((td.kind == HIR_TY_STRUCT && td.field_len > 0) ||
@@ -3734,7 +3741,21 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     mask_changed = true
                 }
             }
-            ti += 1
+        }
+    }
+    if mask_changed {
+        let mut ti_fc: i64 = 0
+        while ti_fc < hir.types.len() {
+            let mut td_fc = hir.types.index_get(ti_fc)
+            if td_fc.type_param_len > 0 && (td_fc.sema_flags & HIR_TSEMA_SEND) != 0 {
+                td_fc.sema_flags = td_fc.sema_flags & ~HIR_TSEMA_SEND
+                let mut ts_fc = hir.types
+                ts_fc.index_set(ti_fc, td_fc)
+                let mut trow_fc = hir.pool.type_row(td_fc.type_id)
+                trow_fc.sema_flags = td_fc.sema_flags
+                hir.pool.update_type_row(td_fc.type_id, trow_fc)
+            }
+            ti_fc += 1
         }
     }
 
