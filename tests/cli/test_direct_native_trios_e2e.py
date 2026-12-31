@@ -661,6 +661,8 @@ class TestDriverDebugSplitDwarfGates(unittest.TestCase):
                 [str(self.kova), "build", "--backend=llvm", "--emit-obj", target_flag, str(src), "-o", str(obj_llvm), "--global-cache-dir", str(shared_cache)],
                 env=base_env(self.kova, shared_cache),
             )
+            if r_llvm.returncode and "No available targets are compatible with triple" in r_llvm.stderr:
+                self.skipTest("LLVM SDK lacks the AArch64 target")
             self.assertEqual(r_llvm.returncode, 0, r_llvm.stdout + r_llvm.stderr)
             self.assertIn("backend=llvm", r_llvm.stderr)
             self.assertNotEqual(obj_direct.read_bytes(), obj_llvm.read_bytes())
@@ -793,6 +795,8 @@ class TestDriverDebugSplitDwarfGates(unittest.TestCase):
             self.assertIn("backend=llvm", r1.stderr)
             self.assertGreater(len(list((cache / "m22-obj").rglob("*.o.dwo"))), 0)
 
+            split_image = exe.read_bytes()
+
             # 2. Same output & same cache, toggle KOVA_COMPILER_DEV=lean-disk -> must bypass noop fastpath!
             r2 = run_cmd(
                 [str(self.kova), "build", "--backend=llvm", "--opt=0", str(src), "-o", str(exe), "--global-cache-dir", str(cache)],
@@ -801,13 +805,17 @@ class TestDriverDebugSplitDwarfGates(unittest.TestCase):
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertIn("backend=llvm", r2.stderr, f"lean-disk toggle should invalidate noop manifest:\n{r2.stderr}")
 
+            self.assertNotEqual(exe.read_bytes(), split_image)
+
             # 3. Same output & same cache, toggle back to default split-DWARF -> must bypass noop fastpath!
             r3 = run_cmd(
                 [str(self.kova), "build", "--backend=llvm", "--opt=0", str(src), "-o", str(exe), "--global-cache-dir", str(cache)],
                 env=base_env(self.kova, cache),
             )
             self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
-            self.assertIn("backend=llvm", r3.stderr, f"restoring split-dwarf should invalidate noop manifest:\n{r3.stderr}")
+            # The original split object may still be in the CAS, so a correct
+            # relink need not emit another CGU or print a backend trace.
+            self.assertEqual(exe.read_bytes(), split_image)
 
 
 if __name__ == "__main__":
