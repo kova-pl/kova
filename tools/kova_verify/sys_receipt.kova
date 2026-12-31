@@ -3,21 +3,27 @@
 package kova_verify
 
 import std.json.{JsonBuilder}
-import std.crypto.{sha256_hex}
+import std.crypto.{sha256_hex, blake3_hex}
+import evidence_graph.{tlc_graph}
 import std.fs.{OsFs, FileLock, path_join, try_lock_exclusive}
 import std.fmt.{fmt_i64}
 import sys_model.{SystemModel}
-import tla_emit.{Artifacts, ensure_dir}
+import tla_emit.{Artifacts, ensure_dir, model_sections}
 import tlc_runner.{Budget, Outcome, state_counts}
 
 pub fn prepare(dir: String) -> Result[FileLock, String] {
+    return prepare_keeping(dir, "")
+}
+
+pub fn prepare_keeping(dir: String, keep_name: String) -> Result[FileLock, String] {
     ensure_dir(dir)?
     let guard = try_lock_exclusive(path_join(dir, ".kova-verify.lock")) catch { return Err("cannot lock output") }
     if let Some(move lock) = move guard {
         let fs = OsFs.open(dir) catch { return Err("cannot open output") }
         defer fs.destroy()
-        let stale: []String = ["receipt.json", "diagnostics.json", "tlc.log", "manifest.json"]
+        let stale: []String = ["receipt.json", "binding.json", "evidence.json", "diagnostics.json", "tlc.log", "manifest.json", "smir.json"]
         for i in 0..stale.len() {
+            if keep_name != "" && stale[i] == keep_name { continue }
             if fs.exists(stale[i]) {
                 fs.remove(stale[i]) catch { return Err("cannot retire " + stale[i]) }
             }
@@ -28,6 +34,11 @@ pub fn prepare(dir: String) -> Result[FileLock, String] {
 }
 
 pub fn receipt(m: SystemModel, files: Artifacts, budget: Budget, outcome: Outcome, diagnostic: String) -> String {
+    return receipt_with_repro(m, files, budget, outcome, diagnostic, "", "")
+}
+
+pub fn receipt_with_repro(m: SystemModel, files: Artifacts, budget: Budget, outcome: Outcome,
+                          diagnostic: String, sim_repro_path: String, sim_repro_text: String) -> String {
     let manifest_hash = sha256_hex(files.manifest)
     let key = sha256_hex("kova.system.receipt.v1\n" + manifest_hash + "\n" + outcome.level + "\n" +
         outcome.version + "\n" + fmt_i64(budget.workers) + "\n" + fmt_i64(budget.timeout_ms))
@@ -59,7 +70,43 @@ pub fn receipt(m: SystemModel, files: Artifacts, budget: Budget, outcome: Outcom
         json.field_str("diagnostics_sha256", sha256_hex(diagnostic))
         json.field_raw("diagnostic", diagnostic)
     }
+    if sim_repro_path != "" && sim_repro_text != "" {
+        json.field_str("sim_repro_path", sim_repro_path)
+        json.field_str("sim_repro_sha256", sha256_hex(sim_repro_text))
+    }
     if outcome.log != "" { json.field_str("log_sha256", sha256_hex(outcome.log)) }
     json.end_object()
     return json.finish()
+}
+
+// Publish the sealed receipt unchanged. The companion digest covers the exact
+// bytes written to disk, including any skeleton hash in the original receipt.
+pub fn bind_receipt(m: SystemModel, files: Artifacts, budget: Budget, result: Outcome,
+                    diag: String, record: String, refinement: String) -> (String, String) {
+    let (domain, fairness, property) = model_sections(m)
+    let mut j = JsonBuilder.new()
+    defer j.close()
+    j.begin_object()
+    j.field_str("schema","kova.tlc.binding.v1")
+    j.field_str("system_receipt_digest",blake3_hex(record))
+    j.field_str("input_sha256",m.input_sha256)
+    j.field_str("analysis_sha256",m.analysis_sha256)
+    j.field_str("model_sha256",sha256_hex(files.module))
+    j.field_str("config_sha256",sha256_hex(files.config))
+    j.field_str("manifest_sha256",sha256_hex(files.manifest))
+    j.field_str("sourcemap_sha256",sha256_hex(files.mapping))
+    j.field_str("tlc_jar_sha256",result.jar_sha256)
+    j.field_str("tlc_version",result.version)
+    j.field_i64("workers",budget.workers)
+    j.field_i64("timeout_ms",budget.timeout_ms)
+    j.field_str("state_domain_digest",domain)
+    j.field_str("fairness_digest",fairness)
+    j.field_str("property_digest",property)
+    j.field_str("cover_digest",blake3_hex(files.manifest + result.covers))
+    j.field_str("diagnostic_digest",blake3_hex(diag))
+    j.field_str("refinement_map_digest",refinement)
+    j.end_object()
+    let binding = j.finish()
+    let graph = tlc_graph(result.level, blake3_hex(files.module), binding, domain, fairness, property, result.jar_sha256)
+    return (binding,graph)
 }

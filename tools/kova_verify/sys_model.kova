@@ -6,7 +6,8 @@ import std.collections.{Vec}
 import std.fs.{OsFs, read_to_string, path_join}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder}
-import json_ast.{JsonArena, json_parse_doc, j_get, j_at, j_len, j_str, j_get_str, j_get_int, j_get_bool, j_kind, j_int, J_STR, J_INT, J_BOOL, J_ARR, J_OBJ, str_byte, str_has_suffix}
+import json_ast.{JsonArena, json_parse_doc, j_get, j_at, j_len, j_str, j_get_str, j_get_int, j_get_bool, j_kind, j_int, J_NULL, J_STR, J_INT, J_BOOL, J_ARR, J_OBJ, str_byte, str_has_suffix}
+import smir_bridge.{is_smir_doc, lower_smir_to_system_json}
 
 pub struct Location {
     pub file: String,
@@ -127,7 +128,11 @@ fn resolve(a: JsonArena, node: i64, analysis: JsonArena) -> Result[Location, Str
             return Err("expected either a qualified symbol or an explicit source")
         }
     }
-    let mut span = location(a, j_get(a, node, "source"))
+    let src_node = j_get(a, node, "source")
+    if symbol == "" && src_node >= 0 && j_kind(a, src_node) == J_NULL {
+        return Ok(Location { file: "", line: 0, col: 0 })
+    }
+    let mut span = location(a, src_node)
     if symbol != "" {
         let functions = j_get(analysis, analysis.root, "functions")
         let mut found = false
@@ -175,6 +180,10 @@ fn add_rules(a: JsonArena, root: i64, vars: i64, analysis: JsonArena, kind: Stri
     return Ok(void)
 }
 
+pub fn resolve_descriptor_path(path: String) -> Result[String, String] {
+    return descriptor(path)
+}
+
 fn descriptor(path: String) -> Result[String, String] {
     if str_has_suffix(path, ".json") { return Ok(path) }
     let fs = OsFs.open(path) catch { return Err("cannot open " + path) }
@@ -193,9 +202,20 @@ fn descriptor(path: String) -> Result[String, String] {
 }
 
 pub fn load_model(path: String, analysis_path: String) -> Result[SystemModel, String] {
+    return load_model_with_opts(path, analysis_path, "", "")
+}
+
+pub fn load_model_with_opts(path: String, analysis_path: String, machine_name: String,
+                            source_file: String) -> Result[SystemModel, String] {
     let file = descriptor(path)?
     let raw = read_to_string(file) catch { return Err("cannot read " + file) }
-    let a = json_parse_doc(raw)?
+    let parsed_raw = json_parse_doc(raw)?
+    let effective = if is_smir_doc(parsed_raw) {
+        lower_smir_to_system_json(raw, machine_name, source_file)?
+    } else {
+        raw + ""
+    }
+    let a = json_parse_doc(effective)?
     let embedded = j_get_str(a, a.root, "schema") == "keel.analysis.v1"
     let root = if embedded { j_get(a, a.root, "system_model") } else { a.root }
     if j_get_str(a, root, "schema") != "kova.system.v1" { return Err("expected kova.system.v1 descriptor") }
