@@ -3,6 +3,15 @@
 //! Orchestrates module/decl/vtable/pod emission and exposes `hir_emit_cbpir*`.
 package stage1.pir.hir_to_cbpir
 
+import stage1.pir.pco_plan.{EntryVariantPlan, EntryVariant}
+import stage1.pir.cbpir_emit.{PCO_VIEW}
+import stage1.pir.pco_verified_facts.{pco_hir_fn_fingerprint}
+import stage1.kova_hir_region_effect.{HirVisit, WriteSetSummary, effect_walk, empty_write_set, walk_hir_effects}
+import stage1.kova_hir_model.{HIR_CONTRACT_REQUIRES, HIR_EXPR_CALL, HIR_EFLAG_BUILTIN}
+import stage1.pir.cbpir_format.{CBPIR_FN_MULTIVERSION, CBPIR_FN_SL_ENTRY, CBPIR_FN_NOINLINE,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CALL, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_CLOSURE, CBPIR_OP_ADDRESS_OF, CBPIR_IF_AUX_A}
+import std.crypto.{blake3_hex}
 import stage1.pir.cbpir_places.{cbpir_index_writes}
 import stage1.pir.abi_table.{abi_wire_flags}
 import stage1.kova_hir_model.{
@@ -856,31 +865,15 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead]) 
             bi += 1
             continue
         }
-        let mut pb = PodBuilder.create(cb_fn_id)
-        pb.hir_fn_id = body.fn_id
-        if ctx.emit_contract_checks && ctx.hir.contracts.len() > 0 {
-            let mut hci: i64 = 0
-            while hci < ctx.hir.contracts.len() {
-                let hc = ctx.hir.contracts.index_get(hci)
-                if hc.kind == HIR_CONTRACT_ENSURES && hc.owner_id == body.fn_id && !h2c_expr_mentions_ghost(ctx.hir, hc.expr_id, 0) {
-                    pb.has_ensures = true
-                    break
-                }
-                hci += 1
-            }
+        if let Some(clone) = ctx.discharged.get(hir_i64(body.fn_id)) {
+            // Hide single-use slots while lowering the checked entry.
+            let marker = ctx.hir.attributes.remove(PCO_VIEW) ?? { return Err("missing admission view") }
+            h2c_regular_body(mut ctx, guards, bi, cb_fn_id)?
+            let _ = ctx.hir.attributes.insert(PCO_VIEW, marker)
+            h2c_regular_body(mut ctx, guards, bi, clone)?
+        } else {
+            h2c_regular_body(mut ctx, guards, bi, cb_fn_id)?
         }
-        pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
-        if body.has_defer || body.has_errdefer || body.drop_len > 0 { pb.has_defer = true }
-        if body.may_suspend { pb.may_suspend = true; pb.has_coro = true }
-        h2c_infer_incomplete_locals(ctx, pb, body.root_block, f.ret_type)
-        let rb = h2c_lower_block(mut ctx, pb, body.root_block, CBPIR_BLKF_ENTRY, f.ret_type) catch err {
-            pb.destroy()
-            return Err(err)
-        }
-        pb = rb.1
-        let commit_res = h2c_commit_places(mut ctx, pb, f.span, guards)
-        pb.destroy()
-        commit_res?
         bi += 1
     }
 
@@ -1103,6 +1096,9 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
         pool: pool,
         type_map: DomainVec[u32].with_capacity(hir.pool.types.len() + 8),
         type_is_affine: DomainVec[bool].with_capacity(hir.pool.types.len() + hir.traits.len() + 8),
+        discharged: DomainMap[i64, u32].new(),
+        routes: DomainMap[String, u32].new(),
+        routed: DomainMap[String, u32].new(),
         fn_map: DomainVec[u32].with_capacity(hir.funcs.len() + 8),
         fn_by_name: DomainMap[String, u32].with_capacity(hir.funcs.len() + 8),
         trait_type_map: DomainMap[String, u32].with_capacity(hir.traits.len() + 4),
@@ -1132,6 +1128,9 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
         ctx.pool.destroy()
         ctx.type_map.drop()
         ctx.type_is_affine.drop()
+        ctx.discharged.drop()
+        ctx.routes.drop()
+        ctx.routed.drop()
         ctx.fn_map.drop()
         ctx.fn_by_name.drop()
         ctx.trait_type_map.drop()
@@ -1159,6 +1158,7 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
     h2c_emit_files(mut ctx, file_paths)?
     let guards = DomainMap[i64, CoPlaceHead].new()
     defer guards.drop()
+    h2c_plan_entries(ctx, entry_fn_id)?
     h2c_emit_function_pods(mut ctx, guards)?
     cbpir_preopt_pool(ctx.pool)?
     pir_range_bce_pool(ctx.pool)?
@@ -1222,6 +1222,7 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
         pi += 1
     }
 
+    h2c_check_routes(ctx)?
     return ctx.pool.serialize(ctx.mod_flags, pkg_name_sym, entry_fn_id, compute_blake3)
 }
 
@@ -1233,4 +1234,162 @@ pub fn hir_emit_cbpir(hir: TypedHir, compute_blake3: bool) -> Result[DomainBytes
     let empty_files = DomainVec[String].new()
     defer empty_files.drop()
     return hir_emit_cbpir_with_options(hir, empty_files, compute_blake3, true)
+}
+
+// Keep the complete concrete wire ABI, including hidden result parameters.
+pub fn h2c_private_entry(original: CbpirFuncDecl, symbol: u32) -> CbpirFuncDecl {
+    let mut clone = original
+    clone.name_sym = symbol
+    clone.link_sym = symbol
+    clone.export_sym = CBPIR_NONE
+    clone.pod_index = CBPIR_NONE
+    clone.flags = original.flags & ~(CBPIR_FN_IS_PUB | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED |
+        CBPIR_FN_PACKAGE_ABI | CBPIR_FN_WEAK_ODR)
+    return clone
+}
+
+fn h2c_regular_body(mut ctx: H2cCtx, guards: DomainMap[i64, CoPlaceHead], bi: i64, target: u32) -> Result[void, String] {
+    let body = ctx.hir.bodies.index_get(bi)
+    let f = ctx.hir.funcs.index_get(hir_i64(body.fn_id))
+    let mut pb = PodBuilder.create(target)
+    pb.hir_fn_id = body.fn_id
+    if ctx.emit_contract_checks && ctx.hir.contracts.len() > 0 {
+        let mut hci: i64 = 0
+        while hci < ctx.hir.contracts.len() {
+            let hc = ctx.hir.contracts.index_get(hci)
+            if hc.kind == HIR_CONTRACT_ENSURES && hc.owner_id == body.fn_id && !h2c_expr_mentions_ghost(ctx.hir, hc.expr_id, 0) {
+                pb.has_ensures = true
+                break
+            }
+            hci += 1
+        }
+    }
+    pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
+    if body.has_defer || body.has_errdefer || body.drop_len > 0 { pb.has_defer = true }
+    if body.may_suspend { pb.may_suspend = true; pb.has_coro = true }
+    h2c_infer_incomplete_locals(ctx, pb, body.root_block, f.ret_type)
+    let rb = h2c_lower_block(mut ctx, pb, body.root_block, CBPIR_BLKF_ENTRY, f.ret_type) catch err {
+        pb.destroy()
+        return Err(err)
+    }
+    pb = rb.1
+    let commit_res = h2c_commit_places(mut ctx, pb, f.span, guards)
+    pb.destroy()
+    commit_res?
+    return Ok(void)
+}
+
+// S5 publishes only a private single-use slot map. For a private @requires
+// entry without runtime guards its admission covers every incoming direct
+// call. Reconstruct that set from the very same authenticated HIR view.
+fn h2c_plan_entries(ctx: H2cCtx, entry: u32) -> Result[void, String] {
+    let hir = ctx.hir
+    if ctx.emit_contract_checks || !hir.attributes.contains(PCO_VIEW) { return Ok(void) }
+    for c in hir.contracts {
+        let fid = c.owner_id
+        if c.kind != HIR_CONTRACT_REQUIRES || ctx.discharged.contains(hir_i64(fid)) { continue }
+        let ops = DomainVec[String].new()
+        defer ops.drop()
+        for i in 0..hir.attributes.iter_len() {
+            let item = hir.attributes.iter_get(i)
+            if starts_with(item.key, PCO_VIEW + hir_fmt_u32(fid) + "/") { ops.push(item.key) }
+        }
+        if ops.len() == 0 { continue }
+        let original = ctx.fn_map.index_get(hir_i64(fid))
+        let fd = ctx.pool.funcs.index_get(hir_i64(original))
+        let f = hir.funcs.index_get(hir_i64(fid))
+        if original == entry || f.is_method || f.is_poly_witness || fd.export_sym != CBPIR_NONE ||
+           (fd.flags & (CBPIR_FN_MULTIVERSION | CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY |
+            CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_IMPORTED | CBPIR_FN_EXTERN |
+            CBPIR_FN_PINNED | CBPIR_FN_NOINLINE)) != 0 { return Err("unsupported discharged entry") }
+        let edges = DomainVec[String].new()
+        defer edges.drop()
+        let summaries = DomainVec[WriteSetSummary].new()
+        defer summaries.drop()
+        let mut digest = pco_hir_fn_fingerprint(hir, hir.contracts, fid)
+        for body in hir.bodies {
+            let walk = effect_walk()
+            let mut effects = empty_write_set()
+            walk_hir_effects(hir, body.fn_id, walk, HirVisit { kind: 1, id: body.root_block }, summaries, mut effects)
+            for node in walk.trace {
+                if node.kind != 0 { continue }
+                let ex = hir.exprs.index_get(hir_i64(node.id))
+                if ex.data0 != fid { continue }
+                if ex.kind == HIR_EXPR_FN_REF { return Err("escaping discharged entry") }
+                if ex.kind != HIR_EXPR_CALL || (ex.flags & HIR_EFLAG_BUILTIN) != 0 { continue }
+                edges.push(f"{body.fn_id}/{node.id}/{original}")
+                digest = blake3_hex(digest + pco_hir_fn_fingerprint(hir, hir.contracts, body.fn_id))
+            }
+        }
+        let link = ctx.pool.sym_str(fd.link_sym)
+        let abi = blake3_hex(link + f"/{fd.params_start}/{fd.params_len}/{fd.ret_type}/{fd.flags}")
+        let symbol = link + "$fv$" + byte_slice(blake3_hex(abi + digest), 0, 24)
+        let plan = EntryVariantPlan { hir_fn_id: fid, variant: EntryVariant.DischargedInternal,
+            original_symbol: link, variant_symbol: symbol, argument_abi_digest: abi,
+            assumptions_digest: digest, guard_digest: "", allowed_call_sites: edges, authorized_operations: ops }
+        h2c_install_entry(ctx, plan)?
+    }
+    return Ok(void)
+}
+
+fn h2c_install_entry(ctx: H2cCtx, plan: EntryVariantPlan) -> Result[void, String] {
+    let original = ctx.fn_map.index_get(hir_i64(plan.hir_fn_id))
+    let fd = ctx.pool.funcs.index_get(hir_i64(original))
+    if plan.variant != EntryVariant.DischargedInternal || plan.allowed_call_sites.len() == 0 ||
+        plan.authorized_operations.len() == 0 ||
+        ctx.pool.sym_str(fd.link_sym) != plan.original_symbol { return Err("invalid entry variant plan") }
+    let target = h2c_u32(ctx.pool.funcs.len())
+    let count = ctx.pool.syms.len()
+    let sid = ctx.pool.intern_sym(plan.variant_symbol)?
+    if hir_i64(sid) < count { return Err("entry symbol collision") }
+    let mut clone = h2c_private_entry(fd, sid)
+    // B2 replicates internal inline bodies into each consuming CGU.
+    clone.flags = clone.flags | CBPIR_FN_ALWAYSINLINE
+    ctx.pool.funcs.push(clone)
+    let _ = ctx.discharged.insert(hir_i64(plan.hir_fn_id), target)
+    for edge in plan.allowed_call_sites {
+        if ctx.routes.insert(edge, target).is_some() { return Err("duplicate discharged edge") }
+    }
+    return Ok(void)
+}
+
+fn h2c_check_routes(ctx: H2cCtx) -> Result[void, String] {
+    if ctx.discharged.len() == 0 { return Ok(void) }
+    if ctx.routes.len() != 0 { return Err("unconsumed discharged edge") }
+    for i in 0..ctx.discharged.iter_len() {
+        let target = ctx.discharged.iter_get(i).value
+        let clone = ctx.pool.funcs.index_get(hir_i64(target))
+        let sym = clone.link_sym
+        for fd in ctx.pool.funcs {
+            if fd.tls_dtor_fn == target || fd.export_sym == sym { return Err("published discharged entry") }
+        }
+        for g in ctx.pool.globals {
+            if g.target_sym == sym { return Err("global discharged entry") }
+            if g.kind != CBPIR_GLOBAL_VTABLE { continue }
+            for j in 0..hir_i64(g.extra_len) {
+                if ctx.pool.extra_u32.index_get(hir_i64(g.extra_start) + j) == target { return Err("vtable discharged entry") }
+            }
+        }
+        for pod in ctx.pool.pods {
+            for j in 0..hir_i64(pod.insts_len) {
+                let ins = ctx.pool.insts.index_get(hir_i64(pod.insts_start) + j)
+                let op = ins.opcode
+                if (op == CBPIR_OP_ADDRESS_OF && ins.op0 == sym) ||
+                   ((op == CBPIR_OP_FN_ADDR || op == CBPIR_OP_CLOSURE) && ins.op0 == target) {
+                    return Err("discharged callback")
+                }
+                if op != CBPIR_OP_CALL_RESOLVED && op != CBPIR_OP_CALL && op != CBPIR_OP_MUST_TAIL_CALL { continue }
+                if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                    if ins.op2 == sym { return Err("symbolic discharged edge") }
+                    continue
+                }
+                if ins.op2 != target { continue }
+                if op != CBPIR_OP_CALL_RESOLVED || ctx.routed.remove(f"{pod.fn_id}/{j}") != Some(target) {
+                    return Err("unauthorized discharged edge")
+                }
+            }
+        }
+    }
+    if ctx.routed.len() != 0 { return Err("lost discharged edge") }
+    return Ok(void)
 }
