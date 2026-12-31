@@ -215,8 +215,20 @@ impl Allocator for SystemAllocator {
         let Some(total) = layout.size.checked_add(slack) else { return Err(AllocErr.InvalidLayout) }
         let raw = unsafe { malloc(total) }
         if raw == 0 { return Err(AllocErr.OutOfMemory) }
-        let aligned = layout_round_up(raw + ALIGN_HEADER_BYTES, layout.align)
-        if aligned <= 0 || aligned + layout.size > raw + total {
+        let Some(header_end) = raw.checked_add(ALIGN_HEADER_BYTES) else {
+            unsafe { free(raw) }
+            return Err(AllocErr.InvalidLayout)
+        }
+        let aligned = layout_round_up(header_end, layout.align)
+        let Some(aligned_end) = aligned.checked_add(layout.size) else {
+            unsafe { free(raw) }
+            return Err(AllocErr.InvalidLayout)
+        }
+        let Some(raw_end) = raw.checked_add(total) else {
+            unsafe { free(raw) }
+            return Err(AllocErr.InvalidLayout)
+        }
+        if aligned <= 0 || aligned_end > raw_end {
             unsafe { free(raw) }
             return Err(AllocErr.InvalidLayout)
         }
@@ -227,14 +239,23 @@ impl Allocator for SystemAllocator {
 
     pub fn free(mut self, ptr: i64, layout: Layout) -> void {
         if ptr == 0 { return }
+        assert_msg(layout.is_valid(), "invalid layout in SystemAllocator.free")
         if layout.align <= SYSTEM_MAX_ALIGN {
             unsafe { free(ptr) }
             self.live_bytes -= layout.size
             return
         }
+        let Some(slack) = layout.align.checked_add(ALIGN_HEADER_BYTES) else {
+            assert_msg(false, "layout overflow in SystemAllocator.free")
+            return
+        }
+        let Some(total) = layout.size.checked_add(slack) else {
+            assert_msg(false, "layout overflow in SystemAllocator.free")
+            return
+        }
         let raw = unsafe { ptr_load[i64](ptr - ALIGN_HEADER_BYTES, 0) }
         unsafe { free(raw) }
-        self.live_bytes -= layout.size + layout.align + ALIGN_HEADER_BYTES
+        self.live_bytes -= total
     }
 }
 

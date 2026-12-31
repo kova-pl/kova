@@ -139,6 +139,12 @@ static int child_command(int argc, char** argv) {
         fputs(argv[2], stdout);
         return 0;
     }
+    if (strcmp(mode, "--show-env") == 0) {
+        if (argc != 3) return 20;
+        const char* val = getenv(argv[2]);
+        if (val != NULL) fputs(val, stdout);
+        return 0;
+    }
     if (strcmp(mode, "--sleep") == 0) {
 #if defined(_WIN32)
         Sleep(15000);
@@ -467,9 +473,69 @@ static bool test_host_os(void) {
                    "quiet spawn returns the child exit status");
 }
 
+static bool test_process_capture_abi(const char* exe) {
+    bool passed = false;
+    int64_t cap = 0;
+    int64_t options = 0;
+    int64_t buf = keel_bytes_create(64);
+    if (!require(buf != 0, "allocate capture copy buffer")) return false;
+
+    /* Null handle and null buffer guards must return safe sentinels without crashing. */
+    if (!require(keel_process_capture_length(0, 0) == KEEL_OS_INVALID, "null handle length") ||
+        !require(keel_process_capture_copy(0, 0, buf) == KEEL_OS_INVALID, "null handle copy") ||
+        !require(keel_process_capture_exit_code(0) == -1, "null handle exit_code") ||
+        !require(keel_process_capture_signal(0) == 0, "null handle signal") ||
+        !require(keel_process_capture_timed_out(0) == 0, "null handle timed_out")) goto cleanup;
+
+    cap = keel_process_capture_create(3);
+    options = keel_process_capture_create(3);
+    if (!require(cap != 0 && options != 0, "allocate capture and options handles")) goto cleanup;
+
+    const char* mode = "--show-env";
+    const char* env_key = "KOVA_CAPTURE_TEST_VAR";
+    const char* env_val = "expected_val";
+    const char* env_override = "KOVA_CAPTURE_TEST_VAR=expected_val";
+    const char* env_other = "KOVA_CAPTURE_OTHER_VAR=ok";
+    if (!require(keel_process_capture_arg(cap, 0, exe, (int64_t)strlen(exe)) == 0 &&
+                 keel_process_capture_arg(cap, 1, mode, (int64_t)strlen(mode)) == 0 &&
+                 keel_process_capture_arg(cap, 2, env_key, (int64_t)strlen(env_key)) == 0,
+                 "populate capture argv")) goto cleanup;
+
+    /* Unset middle env slot (slot 1 left NULL, slot 2 populated) must fail with KEEL_OS_INVALID. */
+    if (!require(keel_process_capture_arg(options, 0, "", 0) == 0 &&
+                 keel_process_capture_arg(options, 2, env_override, (int64_t)strlen(env_override)) == 0,
+                 "populate options with gap")) goto cleanup;
+    if (!require(keel_process_capture_run_with(cap, options, 1024, 3000000000LL) == KEEL_OS_INVALID,
+                 "reject unset env slot in options")) goto cleanup;
+
+    /* Fill slot 1 and verify full env override capture plus null buffer guard on valid handle. */
+    if (!require(keel_process_capture_arg(options, 1, env_other, (int64_t)strlen(env_other)) == 0,
+                 "fill middle env slot")) goto cleanup;
+    if (!require(keel_process_capture_run_with(cap, options, 1024, 3000000000LL) == 0,
+                 "run capture with valid env overrides") ||
+        !require(keel_process_capture_exit_code(cap) == 0, "capture child exit_code == 0") ||
+        !require(keel_process_capture_signal(cap) == 0, "capture child signal == 0") ||
+        !require(keel_process_capture_timed_out(cap) == 0, "capture child timed_out == 0") ||
+        !require(keel_process_capture_length(cap, 0) == (int64_t)strlen(env_val), "capture stdout length") ||
+        !require(keel_process_capture_copy(cap, 0, 0) == KEEL_OS_INVALID, "valid handle null buffer copy")) goto cleanup;
+
+    int64_t copied = keel_process_capture_copy(cap, 0, buf);
+    if (!require(copied == (int64_t)strlen(env_val), "copy stdout bytes") ||
+        !require(keel_bytes_len(buf) == copied, "committed bytes length") ||
+        !require(memcmp(keel_bytes_data(buf), env_val, (size_t)copied) == 0, "exact env override output")) goto cleanup;
+
+    passed = true;
+cleanup:
+    keel_process_capture_destroy(options);
+    keel_process_capture_destroy(cap);
+    keel_bytes_destroy(buf);
+    return passed;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) return child_command(argc, argv);
-    bool passed = test_signals() && test_process(argv[0]) && test_host_os() && test_random() && test_hkdf() &&
+    bool passed = test_signals() && test_process(argv[0]) && test_process_capture_abi(argv[0]) &&
+                  test_host_os() && test_random() && test_hkdf() &&
                   test_hkdf_max_output() && test_hs256() && test_aead();
     return passed ? 0 : 1;
 }
