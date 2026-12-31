@@ -2517,36 +2517,43 @@ fn qbuild_write_link_cache_verified(cas_root: String, output: String, output_abs
 }
 
 struct QbuildOutputLock {
-    has_fs: bool,
     fs: BuildCacheFs,
     lock: i64,
 }
 
-fn qbuild_output_lock_acquire(cas_root: String, output: String, out_abs: String) -> QbuildOutputLock {
+fn qbuild_output_lock_root() -> String {
+    let mut tmp = unsafe { keel_env_get("TMPDIR") }
+    if str_eq(tmp, "") { tmp = unsafe { keel_env_get("TEMP") } }
+    if str_eq(tmp, "") { tmp = unsafe { keel_env_get("TMP") } }
+    if str_eq(tmp, "") { tmp = if host_os() == "windows" { "." } else { "/tmp" } }
+    return host_path_join(tmp, "kova-pub-locks")
+}
+
+// Single canonical lock path keyed solely by canonical output path inside the host temp dir,
+// independent of `KOVA_CACHE_DIR`, and without polluting the output directory. Fails closed.
+fn qbuild_output_lock_acquire(out_abs: String) -> Result[QbuildOutputLock, String] {
+    if str_eq(out_abs, "") {
+        return Err("failed to acquire output publication lock: empty canonical output path")
+    }
+    let lock_root = qbuild_output_lock_root()
+    if !qbuild_ensure_dir(lock_root) {
+        return Err("failed to acquire output publication lock directory: " + lock_root)
+    }
+    let fs = BuildCacheFs.open(lock_root) catch {
+        return Err("failed to acquire output publication lock directory: " + lock_root)
+    }
     let key = blake3_hex(out_abs)
-    if !str_eq(cas_root, "") {
-        let link_dir = host_path_join(cas_root, "m22-link")
-        if qbuild_ensure_dir(link_dir) {
-            if let Ok(fs) = BuildCacheFs.open(cas_root) {
-                let lock = unsafe { keel_fs_os_cache_lock(fs.handle, "m22-link/" + key + ".lock", 1) }
-                if lock != 0 { return QbuildOutputLock { has_fs: true, fs: fs, lock: lock } }
-                fs.destroy()
-            }
-        }
+    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, key + ".lock", 1) }
+    if lock == 0 {
+        fs.destroy()
+        return Err("failed to acquire output publication lock for " + out_abs)
     }
-    let parent_raw = scan_path_dirname(output)
-    let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
-    if let Ok(dir_fs) = BuildCacheFs.open(parent) {
-        let lock = unsafe { keel_fs_os_cache_lock(dir_fs.handle, ".kova-pub-" + str_slice(key, 0, 16) + ".lock", 1) }
-        if lock != 0 { return QbuildOutputLock { has_fs: true, fs: dir_fs, lock: lock } }
-        dir_fs.destroy()
-    }
-    return QbuildOutputLock { has_fs: false, fs: BuildCacheFs { handle: 0 }, lock: 0 }
+    return Ok(QbuildOutputLock { fs: fs, lock: lock })
 }
 
 fn qbuild_output_lock_release(lk: QbuildOutputLock) -> void {
     if lk.lock != 0 { unsafe { keel_rt_host_unlock_file(lk.lock) } }
-    if lk.has_fs { lk.fs.destroy() }
+    lk.fs.destroy()
 }
 
 fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String, String), String] {
@@ -6101,7 +6108,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
-        let pub_lock = qbuild_output_lock_acquire(cas_root, output, out_abs)
+        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         if let Some(verified_out_st) = qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
             host_set_build_timing_metric(timings, 7, total_hits)
@@ -6171,13 +6178,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         let (stage_dir, tmp_out) = qbuild_make_staged_output(output, link_fp) catch serr { return qbuild_err(serr) }
         defer qbuild_cleanup_staged_dir(stage_dir)
         qbuild_write_file_bytes(tmp_out, obj_bytes) catch werr { return qbuild_err(werr) }
-        let pub_lock = qbuild_output_lock_acquire(cas_root, output, out_abs)
+        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr { return qbuild_err(ierr) }
         allow_cache_publish = installed_out_st.is_some()
+        // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
+        qbuild_cleanup_staged_dir(stage_dir)
         if let Some(built_st) = installed_out_st {
-            // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
-            qbuild_cleanup_staged_dir(stage_dir)
             if !str_eq(link_fp, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs, link_fp, built_st) }
             if !str_eq(noop_mf_key, "") {
                 let out_abs_post = qbuild_canonical_output_path(output)
@@ -6203,13 +6210,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 return qbuild_err(merr)
             }
         }
-        let pub_lock = qbuild_output_lock_acquire(cas_root, output, out_abs)
+        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr { return qbuild_err(ierr) }
         allow_cache_publish = installed_out_st.is_some()
+        // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
+        qbuild_cleanup_staged_dir(stage_dir)
         if let Some(built_st) = installed_out_st {
-            // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
-            qbuild_cleanup_staged_dir(stage_dir)
             if !str_eq(link_fp, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs, link_fp, built_st) }
             if !str_eq(noop_mf_key, "") {
                 let out_abs_post = qbuild_canonical_output_path(output)
@@ -6240,33 +6247,34 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         // Hold the per-canonical-output publication lock across executable install,
         // sidecar/sym swaps, identity verification, and cache/manifest writes.
-        let pub_lock = qbuild_output_lock_acquire(cas_root, output, out_abs)
+        let pub_lock = qbuild_output_lock_acquire(out_abs) catch lerr { return qbuild_err(lerr) }
         defer qbuild_output_lock_release(pub_lock)
         installed_out_st = qbuild_atomic_install_output(stage_dir, tmp_out, output) catch ierr {
             return qbuild_err(ierr)
         }
         allow_cache_publish = installed_out_st.is_some()
-        if let Some(built_st) = installed_out_st {
-            qbuild_install_staged_sym(stage_dir, tmp_out, output) catch serr {
+        // Always install sidecars, clean up the staging dir, and refresh obs index once the
+        // locked executable swap succeeds; gate only cache/manifest writes on trusted stat identity.
+        qbuild_install_staged_sym(stage_dir, tmp_out, output) catch serr {
+            return qbuild_err(serr)
+        }
+        if want_sidecar {
+            qbuild_install_staged_sidecar(stage_dir, output) catch serr {
                 return qbuild_err(serr)
             }
-            if want_sidecar {
-                qbuild_install_staged_sidecar(stage_dir, output) catch serr {
-                    return qbuild_err(serr)
-                }
+        }
+        qbuild_cleanup_staged_dir(stage_dir)
+        if link_kind == 1 {
+            if obs_mode == "off" {
+                kova_obs_emit_symbols(output, "off")
+            } else {
+                let obs_suffix = if !want_sidecar { "" }
+                    else if host_os() == "macos" || host_os() == "darwin" { ".dSYM" }
+                    else { ".debug" }
+                kova_obs_index_header(output, obs_suffix)
             }
-            // Remove the sibling staging dir before recording parent dir mtimes in the no-op manifest.
-            qbuild_cleanup_staged_dir(stage_dir)
-            if link_kind == 1 {
-                if obs_mode == "off" {
-                    kova_obs_emit_symbols(output, "off")
-                } else {
-                    let obs_suffix = if !want_sidecar { "" }
-                        else if host_os() == "macos" || host_os() == "darwin" { ".dSYM" }
-                        else { ".debug" }
-                    kova_obs_index_header(output, obs_suffix)
-                }
-            }
+        }
+        if let Some(built_st) = installed_out_st {
             if !str_eq(link_fp, "") { qbuild_write_link_cache_verified(cas_root, output, out_abs, link_fp, built_st) }
             if !str_eq(noop_mf_key, "") {
                 let out_abs_post = qbuild_canonical_output_path(output)
