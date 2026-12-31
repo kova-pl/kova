@@ -1,0 +1,588 @@
+package m3_fh_query_driver_lsp_tests
+
+import stage1.driver_daemon_query.{
+    daemon_query_check_entry,
+    daemon_query_state_destroy,
+    daemon_query_state_new,
+}
+import stage1.driver_lsp.{lsp_path_for, lsp_path_uri}
+import stage1.driver_lsp_query.{LspQueryEngine}
+import stage1.driver_verify.{replay_remove_tree, verify_wave_a_evict_cache_dir}
+import stage1.kova_hir_borrow.{hir_validate_unsafe_policy}
+import stage1.kova_hir_model.{HIR_SOURCE_STD, HIR_SOURCE_USER, HirDependencyImport}
+import stage1.kova_query_cache.{compute_pkg_cache_input_digest}
+import stage1.kova_query_dag.{DagExecOptions, execute_dag_incremental}
+import stage1.kova_query_graph.{QueryDb}
+import stage1.kova_query_model.{QueryDbConfig, query_policy_cache_salt}
+import stage1.kova_query_scan.{
+    scan_file_exists,
+    scan_is_abs_path,
+    scan_list_dir_names,
+    scan_normalize_path,
+    scan_parse_mod_kova,
+    scan_trust_path,
+}
+import stage1.runtime_abi.{
+    host_path_join,
+    keel_fs_os_destroy,
+    keel_fs_os_open,
+    keel_make_temp_dir,
+    keel_rt_host_os,
+    keel_write_file,
+}
+import stage1.storage.vec.{DomainVec}
+import std.mem.{ArenaMgr}
+import std.process.{Cmd}
+import std.text.{contains, ends_with}
+
+extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+
+fn test_mkdir_all(root: String, rel: String) -> bool {
+    let fs = unsafe { keel_fs_os_open(root) }
+    if fs == 0 { return false }
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    return unsafe { keel_fs_os_mkdir_all(fs, rel) } == 0
+}
+
+@test("M3-BUG-1: allow_unsafe policy participates in cache salt and input digest")
+fn test_m3_bug1_allow_unsafe_cache_digest() {
+    let mut cfg_none = QueryDbConfig.default_config()
+    let mut cfg_empty = QueryDbConfig.default_config()
+    cfg_empty.has_allow_unsafe = true
+    let mut cfg_ffi = QueryDbConfig.default_config()
+    cfg_ffi.has_allow_unsafe = true
+    cfg_ffi.allow_unsafe_ffi = true
+    let mut cfg_mem = QueryDbConfig.default_config()
+    cfg_mem.has_allow_unsafe = true
+    cfg_mem.allow_unsafe_mem = true
+    let mut cfg_both = QueryDbConfig.default_config()
+    cfg_both.has_allow_unsafe = true
+    cfg_both.allow_unsafe_ffi = true
+    cfg_both.allow_unsafe_mem = true
+
+    let s_none = query_policy_cache_salt(cfg_none)
+    let s_empty = query_policy_cache_salt(cfg_empty)
+    let s_ffi = query_policy_cache_salt(cfg_ffi)
+    let s_mem = query_policy_cache_salt(cfg_mem)
+    let s_both = query_policy_cache_salt(cfg_both)
+
+    assert_msg(s_none != s_empty, "explicit empty allow_unsafe differs from absent policy")
+    assert_msg(s_empty != s_ffi, "empty allow_unsafe differs from ffi")
+    assert_msg(s_ffi != s_mem, "ffi differs from mem")
+    assert_msg(s_mem != s_both, "mem differs from ffi+mem")
+
+    let db_a = QueryDb.with_config(cfg_empty); defer db_a.destroy()
+    let db_b = QueryDb.with_config(cfg_mem); defer db_b.destroy()
+    let src = "package app\nfn f() -> i64 { return 1 }\n"
+    let fa = db_a.register_file("/virtual/m3_b1.kova", src, 0, -1)
+    let fb = db_b.register_file("/virtual/m3_b1.kova", src, 0, -1)
+    let files_a = DomainVec[u32].new(); defer files_a.destroy(); files_a.push(fa)
+    let files_b = DomainVec[u32].new(); defer files_b.destroy(); files_b.push(fb)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+    let pa = db_a.register_package("app", files_a, empty_deps)
+    let pb = db_b.register_package("app", files_b, empty_deps)
+
+    let da = compute_pkg_cache_input_digest(db_a, pa) ?? { 0 }
+    let db_val = compute_pkg_cache_input_digest(db_b, pb) ?? { 0 }
+    assert_msg(da != 0 && db_val != 0 && da != db_val, "pkg cache input digest must vary with allow_unsafe policy")
+}
+
+@test("M3-BUG-1: allow_unsafe validation still catches E0980 when HIR is re-materialized")
+fn test_m3_bug1_validate_unsafe_after_eviction() {
+    let db = QueryDb.new(); defer db.destroy()
+    let src = "package app\nfn f() -> i64 {\n    return unsafe(mem) { 42 }\n}\n"
+    let fid = db.register_file("/virtual/m3_b1_evict.kova", src, 0, -1)
+    let files = DomainVec[u32].new(); defer files.destroy(); files.push(fid)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+    let pid = db.register_package("app", files, empty_deps)
+
+    let _ok = db.query_pkg_hir(pid)
+    // Simulate cold-cache hydration / HIR eviction where has_hir == false
+    let mut he = db.pkg_hirs.index_get(0)
+    if he.has_hir {
+        he.hir.destroy()
+        he.has_hir = false
+        let mut hm = db.pkg_hirs
+        hm.index_set(0, he)
+    }
+    assert_msg(!db.pkg_hirs.index_get(0).has_hir, "HIR cleared before policy check")
+
+    let _ok2 = db.query_pkg_hir(pid)
+    let he2 = db.pkg_hirs.index_get(0)
+    assert_msg(he2.has_hir, "HIR re-materialized for allow_unsafe check")
+    let before = he2.hir.diags.items.len()
+    hir_validate_unsafe_policy(he2.hir, true, false, false)
+    assert_msg(he2.hir.diags.items.len() > before, "E0980 emitted after HIR re-materialization")
+}
+
+@test("M3-BUG-2: daemon query_check enforces allow_unsafe, internal module E0925, and trusted_pure_ffi_csv")
+fn test_m3_bug2_daemon_policy_parity() {
+    let tmp = unsafe { keel_make_temp_dir("kova-m3-bug2-") }
+    assert_msg(tmp != "", "temp dir created")
+    defer replay_remove_tree(tmp)
+
+    let mod_path = host_path_join(tmp, "mod.kova")
+    let mod_src = "Mod {\n    name: \"m3_b2_app\",\n    entry: \"main.kova\",\n    allow_unsafe: [],\n    trusted_pure_ffi: [\"c_pure_fn\"],\n}\n"
+    assert_eq(unsafe { keel_write_file(mod_path, mod_src) }, 0)
+
+    let main_path = host_path_join(tmp, "main.kova")
+    let unsafe_src = "package main\nfn main() -> i64 {\n    return unsafe(mem) { 1 }\n}\n"
+    assert_eq(unsafe { keel_write_file(main_path, unsafe_src) }, 0)
+
+    let arena = ArenaMgr.unbounded()
+    defer arena.destroy()
+    let mut state = with (mem: arena) { daemon_query_state_new("") }
+    defer daemon_query_state_destroy(state)
+
+    // 1. allow_unsafe: [] must reject unsafe(mem) on both cold and repeated warm query_check
+    let r1 = daemon_query_check_entry(arena, mut state, "", tmp, main_path, "", "")
+    assert_eq(r1.exit_code, 1)
+    assert_msg(r1.total_errors >= 1, "unsafe policy error reported on first check")
+    let mut saw_e0980 = false
+    let mut diag_dump = "error=" + r1.error
+    for d in r1.diagnostics {
+        diag_dump = diag_dump + " | " + d
+        if contains(d, "E0980") { saw_e0980 = true }
+    }
+    assert_msg(saw_e0980, "expected E0980 in daemon query_check diagnostics: " + diag_dump)
+    assert_eq(state.db.config().target.trusted_pure_ffi_csv, "|c_pure_fn|")
+
+    let r2 = daemon_query_check_entry(arena, mut state, "", tmp, main_path, "", "")
+    assert_eq(r2.exit_code, 1)
+    assert_eq(r2.total_errors, r1.total_errors)
+
+    // 2. Untrusted user code importing an internal module must fail with E0925
+    let internal_src = "package main\nimport std.internal.secret\nfn main() -> i64 { return 0 }\n"
+    assert_eq(unsafe { keel_write_file(main_path, internal_src) }, 0)
+    let r3 = daemon_query_check_entry(arena, mut state, "", tmp, main_path, "", "")
+    assert_eq(r3.exit_code, 1)
+    let mut saw_e0925 = false
+    for d in r3.diagnostics {
+        if contains(d, "E0925") { saw_e0925 = true }
+    }
+    assert_msg(saw_e0925, "expected E0925 for untrusted internal module import")
+}
+
+@test("M3-BUG-3: parallel DAG lowering preserves per-file sdk_origins on mixed packages")
+fn test_m3_bug3_parallel_dag_per_file_sdk_origins() {
+    let db = QueryDb.new(); defer db.destroy()
+    db.set_sdk_roots("/sdk/std", "/sdk/x", "/sdk/compiler", "/sdk/runtime")
+    let f_sdk = db.register_file("/sdk/std/mixed_a.kova", "package mixed\npub fn a() -> i64 { return 1 }\n", 0, -1)
+    let f_usr = db.register_file("/user/mixed_b.kova", "package mixed\npub fn b() -> i64 { return a() + 1 }\n", 0, -1)
+    let files = DomainVec[u32].new(); defer files.destroy()
+    files.push(f_sdk)
+    files.push(f_usr)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+    let pid = db.register_package("mixed", files, empty_deps)
+
+    let rec = db.pkgs.index_get(0)
+    assert_eq(db.sdk_origin(rec), HIR_SOURCE_STD)
+    let origins = db.file_sdk_origins(rec)
+    defer origins.destroy()
+    assert_eq(origins.len(), 2)
+    assert_eq(origins.index_get(0), HIR_SOURCE_STD)
+    assert_eq(origins.index_get(1), HIR_SOURCE_USER)
+
+    let mut opts = DagExecOptions.parallel(1)
+    opts.emit_artifacts = false
+    let rep = execute_dag_incremental(db, opts) catch msg {
+        assert_msg(false, "dag failed: " + msg)
+        return
+    }
+    defer rep.destroy()
+    assert_eq(rep.total_errors, 0)
+    assert_eq(rep.recomputed_pkgs, 1)
+    let _pid = pid
+}
+
+@test("M3-BUG-4: replay_remove_tree unlinks symlinks without recursing and cache eviction counts removed==0")
+fn test_m3_bug4_symlink_cleanup_and_eviction() {
+    let tmp = unsafe { keel_make_temp_dir("kova-m3-bug4-") }
+    assert_msg(tmp != "", "temp dir created")
+    defer replay_remove_tree(tmp)
+
+    // 1. Symlink safety: target_dir must survive replay_remove_tree(scratch_dir)
+    let target_dir = host_path_join(tmp, "target")
+    let scratch_dir = host_path_join(tmp, "scratch")
+    let sentinel = host_path_join(target_dir, "keep.txt")
+    let link_path = host_path_join(scratch_dir, "link_to_target")
+    assert_msg(test_mkdir_all(tmp, "target"), "create target_dir")
+    assert_msg(test_mkdir_all(tmp, "scratch"), "create scratch_dir")
+    let ln_cmd = Cmd.new("ln") catch { assert_msg(false, "cannot start ln"); return }
+    let ln_res = ln_cmd.arg("-s").arg(target_dir).arg(link_path).output() catch {
+        assert_msg(false, "cannot run ln")
+        return
+    }
+    defer ln_res.drop()
+    assert_msg(ln_res.success(), "create symlink to target_dir")
+    assert_eq(unsafe { keel_write_file(sentinel, "safe") }, 0)
+
+    replay_remove_tree(scratch_dir)
+    assert_msg(scan_file_exists(sentinel), "symlink target file must NOT be deleted by replay_remove_tree")
+
+    // 2. Eviction count: keel_remove_file returns 0 on success, so excess must stop at max_entries=2
+    let cache_dir = host_path_join(tmp, "cache")
+    assert_msg(test_mkdir_all(tmp, "cache"), "create cache_dir")
+    assert_eq(unsafe { keel_write_file(host_path_join(cache_dir, "fwa_keep.json"), "{}") }, 0)
+    assert_eq(unsafe { keel_write_file(host_path_join(cache_dir, "fwa_1.json"), "{}") }, 0)
+    assert_eq(unsafe { keel_write_file(host_path_join(cache_dir, "fwa_2.json"), "{}") }, 0)
+    assert_eq(unsafe { keel_write_file(host_path_join(cache_dir, "fwa_3.json"), "{}") }, 0)
+    assert_eq(unsafe { keel_write_file(host_path_join(cache_dir, "fwa_4.json"), "{}") }, 0)
+
+    verify_wave_a_evict_cache_dir(cache_dir, "keep", 2)
+    let remaining = DomainVec[String].new()
+    defer remaining.destroy()
+    assert_msg(scan_list_dir_names(cache_dir, remaining), "list cache dir")
+    assert_eq(remaining.len(), 2)
+    assert_msg(scan_file_exists(host_path_join(cache_dir, "fwa_keep.json")), "keep entry preserved")
+}
+
+@test("M3-BUG-5: file_order_changed latches across register_package and DAG checks file_order_changed + dependency_imports")
+fn test_m3_bug5_latch_and_dag_green_invalidation() {
+    let db = QueryDb.new(); defer db.destroy()
+    let f1 = db.register_file("/virtual/m3_b5_a.kova", "package p\npub fn a() -> i64 { return 1 }\n", 0, -1)
+    let f2 = db.register_file("/virtual/m3_b5_b.kova", "package p\npub fn b() -> i64 { return 2 }\n", 0, -1)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+
+    let order1 = DomainVec[u32].new(); defer order1.destroy()
+    order1.push(f1); order1.push(f2)
+    let pid = db.register_package("p", order1, empty_deps)
+
+    let mut opts = DagExecOptions.parallel(1)
+    opts.emit_artifacts = false
+    let r1 = execute_dag_incremental(db, opts) catch { assert_msg(false, "r1 failed"); return }
+    defer r1.destroy()
+    assert_eq(r1.recomputed_pkgs, 1)
+
+    // Reorder [f2, f1], then call register_package AGAIN with [f2, f1] before running DAG
+    let order2 = DomainVec[u32].new(); defer order2.destroy()
+    order2.push(f2); order2.push(f1)
+    let _p1 = db.register_package("p", order2, empty_deps)
+    let _p2 = db.register_package("p", order2, empty_deps)
+    assert_msg(db.pkgs.index_get(0).file_order_changed, "file_order_changed must remain latched across consecutive register_package calls")
+
+    let r2 = execute_dag_incremental(db, opts) catch { assert_msg(false, "r2 failed"); return }
+    defer r2.destroy()
+    assert_eq(r2.recomputed_pkgs, 1)
+    assert_eq(r2.green_skipped_pkgs, 0)
+    assert_msg(!db.pkgs.index_get(0).file_order_changed, "file_order_changed cleared after DAG recompute")
+
+    // Now steady-state DAG should be green
+    let r3 = execute_dag_incremental(db, opts) catch { assert_msg(false, "r3 failed"); return }
+    defer r3.destroy()
+    assert_eq(r3.green_skipped_pkgs, 1)
+
+    // Mutate dependency_imports on the package -> DAG must NOT declare green
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "dep_alias",
+        package: "ki_1.dep"
+    })
+    let r4 = execute_dag_incremental(db, opts) catch { assert_msg(false, "r4 failed"); return }
+    defer r4.destroy()
+    assert_eq(r4.recomputed_pkgs, 1)
+    assert_eq(r4.green_skipped_pkgs, 0)
+    let _pid = pid
+}
+
+@test("M3-BUG-6: Windows/UNC path normalization, mod.kova abs paths, and LspQueryEngine case parity")
+fn test_m3_bug6_path_and_lsp_parity() {
+    // 1. Extended //?/ and //?/UNC/ handled in both normal and trust modes
+    assert_eq(scan_normalize_path("//?/C:/a/b/../c.kova"), "C:/a/c.kova")
+    assert_eq(scan_trust_path("//?/C:/a/b/../c.kova"), "c:/a/c.kova")
+    assert_eq(scan_normalize_path("//?/UNC/server/share/a/b.kova"), "//server/share/a/b.kova")
+    assert_eq(scan_trust_path("//?/UNC/server/share/a/b.kova"), "//server/share/a/b.kova")
+
+    // 2. Drive-relative C:foo must NOT be treated as rooted
+    assert_eq(scan_normalize_path("C:foo/bar.kova"), "C:foo/bar.kova")
+    assert_eq(scan_normalize_path("C:a/../.."), "C:..")
+    assert_msg(!scan_is_abs_path("C:foo/bar.kova"), "drive-relative is not absolute")
+    assert_msg(scan_is_abs_path("C:/foo/bar.kova"), "drive-rooted slash is absolute")
+    assert_msg(scan_is_abs_path("C:\\foo\\bar.kova"), "drive-rooted backslash is absolute")
+    assert_msg(scan_is_abs_path("//server/share/src"), "UNC slash is absolute")
+    assert_msg(scan_is_abs_path("\\\\server\\share\\src"), "UNC backslash is absolute")
+
+    // 3. scan_parse_mod_kova recognizes Windows absolute paths
+    let man = scan_parse_mod_kova("Mod {\n    name: \"win\",\n    paths: [\"C:/abs/src\", \"//server/share/lib\", \"rel\"],\n}\n", "/workspace/proj")
+    defer man.destroy()
+    let mut has_c_abs = false
+    let mut has_unc_abs = false
+    let mut has_rel = false
+    for d in man.source_dirs {
+        if d == "C:/abs/src" { has_c_abs = true }
+        if d == "//server/share/lib" { has_unc_abs = true }
+        if d == "/workspace/proj/rel" { has_rel = true }
+    }
+    assert_msg(has_c_abs, "Windows drive path kept absolute in mod.kova")
+    assert_msg(has_unc_abs, "UNC path kept absolute in mod.kova")
+    assert_msg(has_rel, "relative path joined under root_dir")
+
+    // 4. UNC URIs and drive-letter casing in driver_lsp
+    assert_eq(lsp_path_for("file://server/share/pkg/main.kova"), "//server/share/pkg/main.kova")
+    assert_eq(lsp_path_for("file://server/share/pkg/../../other/main.kova"), "//server/share/other/main.kova")
+    assert_eq(lsp_path_uri("//server/share/pkg/main.kova"), "file://server/share/pkg/main.kova")
+    assert_eq(lsp_path_for("file:///c:/proj/main.kova"), "C:/proj/main.kova")
+
+    // 5. LspQueryEngine normalizes paths consistently with QueryDb (no re-did_open or immediate did_close)
+    let eng = LspQueryEngine.new()
+    defer eng.destroy()
+    let lower_path = "c:/proj/main.kova"
+    let uri = "file:///c:/proj/main.kova"
+    eng.did_open(lower_path, uri, 1, "package main\nfn main() {}\n")
+    assert_eq(eng.uri_for_path(lower_path), uri)
+
+    let changed = eng.did_change(lower_path, 2, "package main\nfn main() { let x: i64 = 1 }\n")
+    assert_msg(changed, "did_change updates existing normalized entry")
+    assert_eq(eng.uri_for_path(lower_path), uri)
+
+    let paths = DomainVec[String].new(); defer paths.destroy(); paths.push(lower_path)
+    let uris = DomainVec[String].new(); defer uris.destroy(); uris.push(uri)
+    let vers = DomainVec[i64].new(); defer vers.destroy(); vers.push(3)
+    let texts = DomainVec[String].new(); defer texts.destroy(); texts.push("package main\nfn main() { let x: i64 = 2 }\n")
+    eng.sync_overlays(paths, uris, vers, texts)
+    assert_msg(contains(eng.file_text(lower_path), "let x: i64 = 2"), "sync_overlays must not close document on drive-letter case difference")
+}
+
+@test("M3-R1-P1: serial query_pkg_exports and query_pkg_artifact honor file-order and dependency-import changes")
+fn test_r1_serial_file_order_and_dep_imports_invalidation() {
+    let db = QueryDb.new(); defer db.destroy()
+    let f1 = db.register_file("/virtual/r1_s_a.kova", "package sp\npub fn a() -> i64 { return 1 }\n", 0, -1)
+    let f2 = db.register_file("/virtual/r1_s_b.kova", "package sp\npub fn b() -> i64 { return 2 }\n", 0, -1)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+
+    let order1 = DomainVec[u32].new(); defer order1.destroy()
+    order1.push(f1); order1.push(f2)
+    let pid = db.register_package("sp", order1, empty_deps)
+
+    let _exp1 = db.query_pkg_exports(pid)
+    let _art1 = db.query_pkg_artifact(pid) catch msg {
+        assert_msg(false, "initial artifact failed: " + msg)
+        return
+    }
+    let rev_before_reorder = db.revision()
+
+    // Reorder [f2, f1] with identical membership -> revision must advance and serial queries must recompute.
+    let order2 = DomainVec[u32].new(); defer order2.destroy()
+    order2.push(f2); order2.push(f1)
+    let _p2 = db.register_package("sp", order2, empty_deps)
+    assert_msg(db.revision() > rev_before_reorder, "reordering package files must advance revision")
+    assert_msg(db.pkgs.index_get(0).file_order_changed, "file_order_changed latched before serial query")
+
+    db.reset_stats()
+    let _exp2 = db.query_pkg_exports(pid)
+    assert_msg(db.stats().exports_recomputes >= 1, "serial query_pkg_exports must recompute after file reorder")
+    assert_msg(!db.pkgs.index_get(0).file_order_changed, "file_order_changed cleared after serial recompute")
+
+    let _art2 = db.query_pkg_artifact(pid) catch msg {
+        assert_msg(false, "reordered artifact failed: " + msg)
+        return
+    }
+    assert_msg(db.stats().artifact_recomputes >= 1, "serial query_pkg_artifact must recompute after file reorder")
+
+    // Mutate dependency_imports directly at the same revision -> serial exports/artifact must invalidate!
+    db.reset_stats()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "serial_dep",
+        package: "ki_2.serial_dep"
+    })
+    let _exp3 = db.query_pkg_exports(pid)
+    assert_msg(db.stats().exports_recomputes >= 1, "serial query_pkg_exports must recompute after dependency_imports mutation")
+    let _art3 = db.query_pkg_artifact(pid) catch msg {
+        assert_msg(false, "dep-mutated artifact failed: " + msg)
+        return
+    }
+    assert_msg(db.stats().artifact_recomputes >= 1, "serial query_pkg_artifact must recompute after dependency_imports mutation")
+}
+
+@test("M3-R2-P1: upstream dependency_imports mutation invalidates downstream B serial exports and artifact")
+fn test_r2_upstream_dep_imports_invalidation() {
+    let db = QueryDb.new(); defer db.destroy()
+    let fa = db.register_file("/virtual/r2_up_a.kova", "package up_a\npub fn val() -> i64 { return 7 }\n", 0, -1)
+    let fb = db.register_file("/virtual/r2_dn_b.kova", "package dn_b\nimport up_a\npub fn use_val() -> i64 { return up_a.val() }\n", 0, -1)
+
+    let files_a = DomainVec[u32].new(); defer files_a.destroy(); files_a.push(fa)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+    let pid_a = db.register_package("up_a", files_a, empty_deps)
+
+    let files_b = DomainVec[u32].new(); defer files_b.destroy(); files_b.push(fb)
+    let deps_b = DomainVec[u32].new(); defer deps_b.destroy(); deps_b.push(pid_a)
+    let pid_b = db.register_package("dn_b", files_b, deps_b)
+
+    let _ea = db.query_pkg_exports(pid_a)
+    let _eb = db.query_pkg_exports(pid_b)
+    let _ab = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "initial B artifact failed: " + msg)
+        return
+    }
+    let rev_before = db.revision()
+
+    // 1. Mutate upstream A's dependency_imports at the same revision -> querying B exports must invalidate both A and B.
+    db.reset_stats()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "up_alias_1",
+        package: "ki_10.up_alias_1"
+    })
+    assert_eq(db.revision(), rev_before)
+    let _eb2 = db.query_pkg_exports(pid_b)
+    assert_msg(db.stats().exports_recomputes >= 2, "mutating upstream A dependency_imports must recompute both A and B exports")
+    let _ab2 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "recomputed B artifact after exports failed: " + msg)
+        return
+    }
+    assert_msg(db.stats().artifact_recomputes >= 1, "B artifact must recompute after upstream A exports invalidation")
+
+    // 2. Mutate upstream A's dependency_imports again at the same revision -> querying B artifact directly must also invalidate!
+    let rev_mid = db.revision()
+    db.reset_stats()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "up_alias_2",
+        package: "ki_11.up_alias_2"
+    })
+    assert_eq(db.revision(), rev_mid)
+    let _ab3 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "direct B artifact after upstream mutation failed: " + msg)
+        return
+    }
+    assert_msg(db.stats().exports_recomputes >= 2, "direct B artifact query must recompute both A and B exports")
+    assert_msg(db.stats().artifact_recomputes >= 1, "direct B artifact query must recompute B artifact")
+}
+
+@test("M3-R3-P1: upstream-first query after dependency_imports mutation still invalidates downstream B")
+fn test_r3_upstream_first_mutation_invalidates_downstream() {
+    let db = QueryDb.new(); defer db.destroy()
+    let fa = db.register_file("/virtual/r3_up_a.kova", "package r3_a\npub fn val() -> i64 { return 1 }\n", 0, -1)
+    let fb = db.register_file("/virtual/r3_dn_b.kova", "package r3_b\nimport r3_a\npub fn use_val() -> i64 { return r3_a.val() }\n", 0, -1)
+
+    let files_a = DomainVec[u32].new(); defer files_a.destroy(); files_a.push(fa)
+    let empty_deps = DomainVec[u32].new(); defer empty_deps.destroy()
+    let pid_a = db.register_package("r3_a", files_a, empty_deps)
+
+    let files_b = DomainVec[u32].new(); defer files_b.destroy(); files_b.push(fb)
+    let deps_b = DomainVec[u32].new(); defer deps_b.destroy(); deps_b.push(pid_a)
+    let pid_b = db.register_package("r3_b", files_b, deps_b)
+
+    let _ea = db.query_pkg_exports(pid_a)
+    let _eb = db.query_pkg_exports(pid_b)
+    let _hb = db.query_pkg_hir(pid_b)
+    let _ab = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "initial R3 B artifact failed: " + msg)
+        return
+    }
+    let rev_before = db.revision()
+
+    // Mutate A's dependency_imports at the same revision, then query A FIRST.
+    db.reset_stats()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "r3_alias",
+        package: "ki_20.r3_alias"
+    })
+    assert_eq(db.revision(), rev_before)
+    let _ea2 = db.query_pkg_exports(pid_a)
+    assert_msg(db.revision() > rev_before, "recomputing A for !meta_ok must bump revision so downstream B cannot take stale fast path")
+    assert_msg(db.stats().exports_recomputes >= 1, "A exports must recompute")
+    let rev_after_a = db.revision()
+
+    // B's serial exports, hir, and artifact must all revalidate past rev_before.
+    let _eb2 = db.query_pkg_exports(pid_b)
+    assert_eq(db.pkg_exports.index_get(1).meta.verified_at, rev_after_a)
+    let _hb2 = db.query_pkg_hir(pid_b)
+    assert_eq(db.pkg_hirs.index_get(1).meta.verified_at, rev_after_a)
+    let _ab2 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "revalidated R3 B artifact failed: " + msg)
+        return
+    }
+    assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, rev_after_a)
+
+    // Also verify that if A's export digest actually changes on an upstream-first recompute
+    // at the same revision, B's exports, HIR, and artifact all recompute (never returning stale),
+    // and that a subsequent query_pkg_artifact(B) hits the same-revision fast path (0 recomputes).
+    let mut a_ee = db.pkg_exports.index_get(0)
+    a_ee.meta.value_digest = a_ee.meta.value_digest + 1
+    let mut em = db.pkg_exports
+    em.index_set(0, a_ee)
+    db.reset_stats()
+    let _eb3 = db.query_pkg_exports(pid_b)
+    assert_eq(db.stats().exports_recomputes, 1)
+    let _hb3 = db.query_pkg_hir(pid_b)
+    assert_eq(db.stats().hir_recomputes, 1)
+    let _ab3 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "R3 B artifact after export digest change failed: " + msg)
+        return
+    }
+    assert_eq(db.stats().artifact_recomputes, 1)
+    assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, db.revision())
+
+    // Follow-up artifact query at the same revision must hit the fast path with 0 extra recomputations.
+    let rev_settled = db.revision()
+    db.reset_stats()
+    let _ab4 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "R4 B artifact fast-path query failed: " + msg)
+        return
+    }
+    assert_eq(db.revision(), rev_settled)
+    assert_eq(db.stats().artifact_recomputes, 0)
+    assert_eq(db.stats().artifact_green_hits, 1)
+    assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, rev_settled)
+
+    // R4 direct artifact recompute after !meta_ok must stamp fresh post-bump revision so next call hits fast path.
+    let rev_before_r4 = db.revision()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "r4_alias",
+        package: "ki_21.r4_alias"
+    })
+    db.reset_stats()
+    let _ab5 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "R4 B artifact after upstream mutation failed: " + msg)
+        return
+    }
+    assert_msg(db.revision() > rev_before_r4, "R4 mutation must bump revision")
+    assert_eq(db.stats().artifact_recomputes, 1)
+    let rev_after_r4 = db.revision()
+    assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, rev_after_r4)
+    assert_eq(db.pkg_artifacts.index_get(1).meta.revision, rev_after_r4)
+
+    db.reset_stats()
+    let _ab6 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "R4 B artifact follow-up failed: " + msg)
+        return
+    }
+    assert_eq(db.revision(), rev_after_r4)
+    assert_eq(db.stats().artifact_recomputes, 0)
+    assert_eq(db.stats().artifact_green_hits, 1)
+}
+
+@test("M3-R1-P1: POSIX literal backslash filenames remain distinct from slash paths in LSP and QueryDb")
+fn test_r1_posix_backslash_filename_distinct() {
+    if unsafe { keel_rt_host_os() } == "windows" { return }
+    let bs_path = "/tmp/m3_r1_posix/a\\b.kova"
+    let sl_path = "/tmp/m3_r1_posix/a/b.kova"
+    let bs_uri = "file:///tmp/m3_r1_posix/a%5Cb.kova"
+    let sl_uri = "file:///tmp/m3_r1_posix/a/b.kova"
+
+    assert_msg(scan_normalize_path(bs_path) != scan_normalize_path(sl_path), "scan_normalize_path must not conflate POSIX backslash and slash paths")
+    let lsp_bs = lsp_path_for(bs_uri)
+    let lsp_sl = lsp_path_for(sl_uri)
+    assert_msg(lsp_bs != lsp_sl, "lsp_path_for must keep POSIX backslash and slash paths distinct")
+    assert_msg(ends_with(lsp_bs, "/m3_r1_posix/a\\b.kova"), "lsp_path_for must preserve literal backslash on POSIX")
+    assert_msg(ends_with(lsp_sl, "/m3_r1_posix/a/b.kova"), "lsp_path_for must preserve slash path on POSIX")
+
+    let eng = LspQueryEngine.new()
+    defer eng.destroy()
+    eng.did_open(bs_path, bs_uri, 1, "package bs\npub fn who() -> i64 { return 1 }\n")
+    eng.did_open(sl_path, sl_uri, 1, "package sl\npub fn who() -> i64 { return 2 }\n")
+
+    assert_msg(contains(eng.file_text(bs_path), "return 1"), "backslash doc retains its own text")
+    assert_msg(contains(eng.file_text(sl_path), "return 2"), "slash doc retains its own text")
+
+    let _ch = eng.did_change(bs_path, 2, "package bs\npub fn who() -> i64 { return 11 }\n")
+    assert_msg(contains(eng.file_text(bs_path), "return 11"), "backslash doc updated")
+    assert_msg(contains(eng.file_text(sl_path), "return 2"), "slash doc unaffected by backslash doc edit")
+
+    eng.did_close(bs_path)
+    assert_msg(contains(eng.file_text(sl_path), "return 2"), "closing backslash doc must not clear slash doc")
+}

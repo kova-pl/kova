@@ -183,6 +183,7 @@ struct DagFileInput {
     resolved_package: String,
     resolved_imports: String,
     verified_source: bool,
+    sdk_origin: u8,
     file_id: u32,
     path: String,
     content: String,
@@ -204,6 +205,8 @@ struct DagPkgInput {
     pco: Option[QueryPcoPlan],
     verified_std_mem: bool,
     dependency_imports: DomainVec[HirDependencyImport],
+    dep_imports_digest: u64,
+    file_order_changed: bool,
     sdk_origin: u8,
     pkg_id: u32,
     pkg_name: String,
@@ -334,9 +337,10 @@ fn dag_try_claim_job(slots_addr: i64, head_addr: usize, tail_addr: usize) -> i64
 
 fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     // Green results carry no diagnostics. Recompute failed checks even after HIR eviction.
-    if inp.prev_hir_errors > 0 || !inp.had_prev_exports { return false }
+    if inp.prev_hir_errors > 0 || !inp.had_prev_exports || inp.file_order_changed { return false }
     let proof_edges: i64 = if shared.emit_artifacts && inp.pco.is_some() { 2 } else { 0 }
-    let expected_deps = inp.file_len + inp.upstream_len + proof_edges
+    let dep_import_edges: i64 = if inp.dep_imports_digest != 0 { 1 } else { 0 }
+    let expected_deps = inp.file_len + inp.upstream_len + proof_edges + dep_import_edges
     if expected_deps <= 0 || inp.prev_dep_len != expected_deps { return false }
     if shared.emit_artifacts && !inp.had_prev_artifact { return false }
     let file_stride = builtin.size_of[DagFileInput]()
@@ -350,6 +354,7 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
     let mut matched_up = DomainVec[bool].with_capacity(inp.upstream_len)
     defer matched_up.destroy()
     while matched_up.len() < inp.upstream_len { matched_up.push(false) }
+    let mut matched_dep_imports = false
 
     let mut i: i64 = 0
     while i < inp.prev_dep_len {
@@ -359,6 +364,9 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
             if dep.key.id != inp.pkg_id { return false }
             if dep.key.kind == QK_PROOF_FACTS && dep.digest != p.facts_digest { return false }
             if dep.key.kind == QK_PCO_PLAN && dep.digest != p.plan_digest { return false }
+        } else if dep.key.kind == QK_DEPENDENCY_IMPORTS {
+            if dep.key.id != inp.pkg_id || inp.dep_imports_digest == 0 || dep.digest != inp.dep_imports_digest { return false }
+            matched_dep_imports = true
         } else if dep.key.kind == QK_FILE_TEXT {
             // Find unmatched matching file in this package's file inputs
             let mut found = false
@@ -398,6 +406,7 @@ fn dag_pkg_is_green_worker(shared: DagSharedContext, inp: DagPkgInput) -> bool {
         }
         i += 1
     }
+    if dep_import_edges > 0 && !matched_dep_imports { return false }
 
     // 2. Every active file in the current package must be covered by prev_deps
     //    with a matching content hash.
@@ -578,7 +587,7 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
         loaded
     }
 
-    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len)
+    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len + 1)
     fi = 0
     let mut verified_source = inp.file_len > 0 && sidecar.exports.pkg_name == inp.pkg_name
     while fi < inp.file_len {
@@ -594,6 +603,9 @@ fn dag_try_hydrate_from_disk_worker(shared: DagSharedContext, inp: DagPkgInput,
         let dep_out = unsafe { ptr_load[DagPkgFrontendOutput](shared.pkg_fe_outputs_addr + qdb_i64(dep_pid) * fe_out_stride, 0) }
         deps.push(QueryDep { key: DepKey { kind: QK_PKG_EXPORTS, id: dep_pid }, digest: dep_out.final_exports_digest })
         di += 1
+    }
+    if inp.dep_imports_digest != 0 {
+        deps.push(QueryDep { key: DepKey { kind: QK_DEPENDENCY_IMPORTS, id: inp.pkg_id }, digest: inp.dep_imports_digest })
     }
 
     let mut be_out = unsafe { ptr_load[DagPkgBackendOutput](be_out_addr, 0) }
@@ -854,8 +866,21 @@ fn dag_hydrate_template_hir_on_demand(shared: DagSharedContext, target_pid: u32)
 
     let empty_up = DomainVec[TypedHir].new()
     defer empty_up.destroy()
-    return Some(lower_package_hir_with_imports(u_asts, u_merged, empty_up, shared.target_layout, u_in.sdk_origin,
-        u_in.dependency_imports))
+    let u_origins = dag_collect_file_sdk_origins(shared, u_in)
+    return Some(lower_package_hir_with_file_origins(u_asts, u_merged, empty_up, shared.target_layout, u_in.sdk_origin,
+        u_origins, Some(u_in.dependency_imports)))
+}
+
+fn dag_collect_file_sdk_origins(shared: DagSharedContext, inp: DagPkgInput) -> DomainVec[u8] {
+    let file_in_stride = builtin.size_of[DagFileInput]()
+    let origins = DomainVec[u8].with_capacity(inp.file_len)
+    let mut fi: i64 = 0
+    while fi < inp.file_len {
+        let f = unsafe { ptr_load[DagFileInput](shared.file_inputs_addr + (inp.file_start + fi) * file_in_stride, 0) }
+        origins.push(f.sdk_origin)
+        fi += 1
+    }
+    return origins
 }
 
 fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64) -> void {
@@ -921,7 +946,7 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
     defer asts.destroy()
     let ast_digests = DomainVec[u64].with_capacity(inp.file_len)
     defer ast_digests.destroy()
-    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len)
+    let deps = DomainVec[QueryDep].with_capacity(inp.file_len + inp.upstream_len + 1)
 
     let mut fi: i64 = 0
     while fi < inp.file_len {
@@ -970,6 +995,9 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
             digest: dep_out.final_exports_digest
         })
     }
+    if inp.dep_imports_digest != 0 {
+        deps.push(QueryDep { key: DepKey { kind: QK_DEPENDENCY_IMPORTS, id: inp.pkg_id }, digest: inp.dep_imports_digest })
+    }
     // Merge deepest transitive dependencies first, then direct dependencies
     let upstream_hirs = DomainVec[TypedHir].with_capacity(dep_q.len() + 1)
     defer upstream_hirs.destroy()
@@ -1001,8 +1029,9 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
 
     // Isolated per-package HIR lowering with on-demand generic template hydration
     // for green/disk-hydrated upstream providers (ZERO shared mutable state!)
-    let mut hir = lower_package_hir_with_imports(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin,
-        inp.dependency_imports)
+    let file_origins = dag_collect_file_sdk_origins(shared, inp)
+    let mut hir = lower_package_hir_with_file_origins(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin,
+        file_origins, Some(inp.dependency_imports))
     let on_demand_hirs = DomainVec[TypedHir].with_capacity(4)
     let mut tpl_iter: i64 = 0
     while tpl_iter < dep_q.len() + 1 {
@@ -1030,8 +1059,9 @@ fn dag_exec_frontend_job(shared: DagSharedContext, pkg_id: i64, worker_idx: i64)
         missing_pids.destroy()
         if !added_any { break }
         hir.destroy()
-        hir = lower_package_hir_with_imports(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin,
-            inp.dependency_imports)
+        let file_origins2 = dag_collect_file_sdk_origins(shared, inp)
+        hir = lower_package_hir_with_file_origins(asts, merged_deps, upstream_hirs, shared.target_layout, inp.sdk_origin,
+            file_origins2, Some(inp.dependency_imports))
         tpl_iter += 1
     }
     let mut odi: i64 = 0
@@ -1541,6 +1571,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 ptr_store[DagFileInput](file_inputs_addr + f_cursor * file_in_stride, 0, DagFileInput {
                     file_id: fid,
                     verified_source: ft.verified_source,
+                    sdk_origin: db.file_sdk_origin(fid),
                     path: ft.path,
                     resolved_package: ft.resolved_package,
                     resolved_imports: ft.resolved_imports,
@@ -1611,6 +1642,8 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 pco: db.query_pco_plan(rec.pkg_id),
                 sdk_origin: db.sdk_origin(rec),
                 dependency_imports: rec.dependency_imports,
+                dep_imports_digest: query_dependency_imports_digest(rec.dependency_imports),
+                file_order_changed: rec.file_order_changed,
                 pkg_id: rec.pkg_id,
                 pkg_name: rec.pkg_name,
                 file_start: f_start,
@@ -1711,7 +1744,7 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
             lower_ctx: opts.lower_ctx,
             entry_pkg_id: opts.entry_pkg_id,
             cache_dir: opts.cache_dir,
-            cache_salt: cfg.cache_salt,
+            cache_salt: query_policy_cache_salt(cfg),
             frontend_delay_pkg_id: opts.frontend_delay_pkg_id,
             frontend_delay_iters: opts.frontend_delay_iters,
             hdr_addr: hdr_addr,
@@ -1797,6 +1830,12 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                         fe_out.cached_body_hashes,
                     )
                 }
+                if rec.file_order_changed {
+                    let mut updated = rec
+                    updated.file_order_changed = false
+                    let mut pm = db.pkgs
+                    pm.index_set(i, updated)
+                }
             } else {
                 db.mark_pkg_verified_green(rec.pkg_id)
             }
@@ -1837,6 +1876,12 @@ pub fn execute_dag_incremental(db: QueryDb, opts: DagExecOptions) -> Result[DagE
                 be_out.cbpir_digest,
                 cgus_to_commit,
             )
+            if rec.file_order_changed {
+                let mut updated = rec
+                updated.file_order_changed = false
+                let mut pm = db.pkgs
+                pm.index_set(i, updated)
+            }
             db.add_stats(
                 fe_out.parsed_files,
                 fe_out.reused_ast_files,
