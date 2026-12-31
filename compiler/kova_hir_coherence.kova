@@ -1283,11 +1283,26 @@ fn siv_encode_term_json(hir: TypedHir, tid: TypeId, impl_pkg: String,
             if ai > 0 { build_buf_push_byte(out, 44) }
             let arg_tid = hir.pool.extra_at(r.extra_start + hir_u32(ai))
             let mut arg_scalar = ""
-            if ai < tp_len && (tp_start + ai) < hir.extra_u32.len() {
+            if ai < tp_len && (tp_start + ai) < hir.extra_u32.len() && (tp_start + ai) > 0 {
                 let decl_pid = hir.extra_u32.index_get(tp_start + ai)
                 let decl_prow = hir.pool.type_row(decl_pid)
                 if decl_prow.kind == HIR_TY_PARAM && decl_prow.tag_bits == 1 && decl_prow.second != HIR_NONE {
                     arg_scalar = hir.pool.canonical_type_key(decl_prow.second)
+                }
+            } else if ai < tp_len && tp_start == 0 && (ai) < hir.extra_u32.len() {
+                // Only inspect local extra_u32 when the type is NOT imported.
+                if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() &&
+                   !hir.types.index_get(hir_i64(r.def_id)).is_imported {
+                    let decl_pid = hir.extra_u32.index_get(ai)
+                    let decl_prow = hir.pool.type_row(decl_pid)
+                    if decl_prow.kind == HIR_TY_PARAM && decl_prow.tag_bits == 1 && decl_prow.second != HIR_NONE {
+                        arg_scalar = hir.pool.canonical_type_key(decl_prow.second)
+                    }
+                }
+            }
+            if build_str_eq(arg_scalar, "") {
+                if let Some(attr_sc) = hir.attributes.get("#const_scalar." + raw_pkg + "." + tname + "." + build_i64_text(ai)) {
+                    arg_scalar = attr_sc
                 }
             }
             build_buf_push_str(out, siv_encode_term_json(hir, arg_tid, impl_pkg, pkg_id_map, root_ns_map, vars, depth + 1, arg_scalar)?)
@@ -1468,6 +1483,32 @@ pub fn siv_collect_hir_impls_json(hir: TypedHir, impl_pkg: String,
     }
     build_buf_push_byte(out, 93)
     return Ok(build_buf_as_str(out))
+}
+
+/// Validate a header summary while allowing foreign-owned records (`impl_pkg != expected_impl_pkg`)
+/// through registration as pending forwarded records subject to mandatory two-pass
+/// equality verification against the independently authenticated defining artifact.
+pub fn siv_validate_summary_coherence_pending(summary: String, expected_impl_pkg: String) -> Result[void, String] {
+    let (has_ext, recs) = siv_decode_summary_impls(summary, false)?
+    defer recs.drop()
+    if !has_ext || recs.len() == 0 { return Ok(void) }
+    let local_only = DomainVec[SivImplRecord].new()
+    defer local_only.drop()
+    let mut ri: i64 = 0
+    while ri < recs.len() {
+        let rec = recs.index_get(ri)
+        if build_str_eq(expected_impl_pkg, "") || build_str_eq(rec.impl_pkg, expected_impl_pkg) {
+            local_only.push(rec)
+        }
+        ri += 1
+    }
+    if local_only.len() == 0 { return Ok(void) }
+    let res = siv_audit_impl_records(local_only)?
+    res.legal_impls.drop()
+    if res.orphan_count > 0 || res.overlap_count > 0 {
+        return Err(res.diagnostics)
+    }
+    return Ok(void)
 }
 
 /// Validate `summary.required_extensions`, `summary.impls`, ownership symbols (E0891),

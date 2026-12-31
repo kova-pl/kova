@@ -8,7 +8,7 @@ import build_workspace_resolver.{workspace_is_source_module}
 import host_project_build.{LockedDependency, host_load_locked_dependency_instances, hpb_import_name, hpb_check_manifest_error}
 import session_config.{compile_session_config_from_env}
 import kova_query_model
-import kova_hir_coherence.{siv_validate_required_extensions, siv_validate_summary_coherence_bound}
+import kova_hir_coherence.{siv_validate_required_extensions, siv_validate_summary_coherence_pending}
 import kova_syntax_decl.{parse_source}
 import kova_syntax_arena.{AST_NONE, AST_STRUCT_DECL, AST_ENUM_DECL, AST_FLAG_PUB}
 import stage1.kova_openness_wire.{scan_wire_openness}
@@ -3145,19 +3145,26 @@ pub fn scan_register_input(db: QueryDb, path: String, raw: String, mtime: i64,
     let has_coh = siv_validate_required_extensions(summary)?
     let summary_pkg_id = build_json_text(summary, "package_id")
     if has_coh && summary_pkg_id == "" {
-        return Err("E0891: coherence-enabled metadata is missing required `summary.package_id`")
+        return Err("E0891: coherence-enabled metadata is missing required `summary.package_id` [" + path + "]")
     }
     let summary_root_ns = build_json_text(summary, "root_namespace")
     let auth_pkg_id = if summary_pkg_id != "" { summary_pkg_id } else { pkg }
     let auth_root_ns = if summary_root_ns != "" { summary_root_ns } else { pkg }
-    // On defining-artifact admission, require every record's impl_pkg to match the
-    // authenticated producer identity (do not accept arbitrary dependency claims).
-    let empty_allowed = DomainMap[String, bool].new()
-    defer empty_allowed.destroy()
-    siv_validate_summary_coherence_bound(summary, auth_pkg_id, empty_allowed)?
+    // Independently check `summary.package_id` agrees with `summary.package` namespace
+    // (either exact match or SIV major-version suffix `<pkg>/v...`) so artifact C cannot
+    // self-assert unrelated package A as its defining identity.
+    if has_coh && summary_pkg_id != pkg && !scan_starts_with(summary_pkg_id, pkg + "/") {
+        return Err("E0891: header package_id `" + summary_pkg_id + "` conflicts with declared package `" + pkg + "` [" + path + "]")
+    }
+    // Validate defining records immediately; defer foreign records (`impl_pkg != auth_pkg_id`)
+    // to mandatory two-pass equality verification against the defining artifact.
+    siv_validate_summary_coherence_pending(summary, auth_pkg_id) catch err {
+        return Err(err + " [" + path + "]")
+    }
     let locations = build_json_array(build_json_raw(summary, "definition_locations"))?
     defer locations.drop()
-    let mut bindings = "#header=1\n#abi=" + abi + "\n#pkg_id=" + auth_pkg_id + "\n#root_ns=" + auth_root_ns + "\n"
+    let coh_tag = if has_coh { "#coh=1\n" } else { "" }
+    let mut bindings = "#header=1\n#abi=" + abi + "\n" + coh_tag + "#pkg_id=" + auth_pkg_id + "\n#declared_pkg=" + pkg + "\n#root_ns=" + auth_root_ns + "\n"
     let types = build_json_raw(build_json_raw(summary, "wire"), "types")
     bindings = bindings + scan_openness_bindings(content, types, path)?
     for loc in locations {
@@ -3438,6 +3445,21 @@ fn scan_mark_verified_std_package(db: QueryDb, fids: DomainVec[u32], std_dir: St
     }
 }
 
+fn scan_binding_value(bindings: String, key_prefix: String) -> String {
+    let n = str_len(bindings)
+    let plen = str_len(key_prefix)
+    let mut i: i64 = 0
+    while i < n {
+        let mut end = i
+        while end < n && str_at(bindings, end) != 10 { end += 1 }
+        if end - i >= plen && str_slice(bindings, i, i + plen) == key_prefix {
+            return str_slice(bindings, i + plen, end)
+        }
+        i = end + 1
+    }
+    return ""
+}
+
 pub fn scan_load_package_graph_into_db(
     db: QueryDb,
     target_input: String,
@@ -3492,6 +3514,24 @@ pub fn scan_load_package_graph_into_db(
         let hdr = scan_package_imports_detailed(content)
         let declared = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if q_head == 1 { "main" } else { cur_path })
         let owner = scan_owner(cur_path, locked_deps)
+        if scan_ends_with(cur_path, ".bmeta") {
+            if let Some(dep) = owner {
+                let mut files = db.files
+                let mut f_ent = files.index_get(qdb_i64(fid))
+                let is_coh = scan_csv_contains(f_ent.resolved_imports, "#coh=1\n")
+                let auth_id = scan_binding_value(f_ent.resolved_imports, "#pkg_id=")
+                let matches_dep = auth_id == dep.package || scan_starts_with(auth_id, dep.package + "/")
+                if is_coh && !matches_dep {
+                    hdr.destroy()
+                    std_demand.destroy()
+                    roots.destroy()
+                    return Err("E0891: header package_id `" + auth_id + "` does not match resolver-selected dependency `" + dep.package + "` [" + cur_path + "]")
+                }
+                let selected_id = if auth_id != "" && matches_dep { auth_id } else { dep.package }
+                f_ent.resolved_imports = f_ent.resolved_imports + "#selected_pkg_id=" + selected_id + "\n"
+                files.index_set(qdb_i64(fid), f_ent)
+            }
+        }
         let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
         let pname = match owner {
             Some(dep) => "ki_" + dep.instance + "." + declared,
@@ -3819,6 +3859,24 @@ pub fn scan_load_workspace_packages_into_db(
         let hdr = scan_package_imports_detailed(content)
         let declared = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else if entry_set.contains(cur_path) { "main" } else { cur_path })
         let owner = scan_owner(cur_path, locked_deps)
+        if scan_ends_with(cur_path, ".bmeta") {
+            if let Some(dep) = owner {
+                let mut files = db.files
+                let mut f_ent = files.index_get(qdb_i64(fid))
+                let is_coh = scan_csv_contains(f_ent.resolved_imports, "#coh=1\n")
+                let auth_id = scan_binding_value(f_ent.resolved_imports, "#pkg_id=")
+                let matches_dep = auth_id == dep.package || scan_starts_with(auth_id, dep.package + "/")
+                if is_coh && !matches_dep {
+                    hdr.destroy()
+                    std_demand.destroy()
+                    roots.destroy()
+                    return Err("E0891: header package_id `" + auth_id + "` does not match resolver-selected dependency `" + dep.package + "` [" + cur_path + "]")
+                }
+                let selected_id = if auth_id != "" && matches_dep { auth_id } else { dep.package }
+                f_ent.resolved_imports = f_ent.resolved_imports + "#selected_pkg_id=" + selected_id + "\n"
+                files.index_set(qdb_i64(fid), f_ent)
+            }
+        }
         let importer = match owner { Some(dep) => dep.package, None => roots.mod_name }
         let pname = match owner {
             Some(dep) => "ki_" + dep.instance + "." + declared,

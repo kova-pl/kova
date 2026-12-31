@@ -442,6 +442,26 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
                 timings.get("frontend_whole_hits", 0) >= 1 or timings.get("frontend_package_hits", 0) >= 1,
                 f"expected actual cache hit on run 2, got: {timings}",
             )
+            # Run 3: touch only app so whole-build cache misses and dep MUST hydrate from `.exports`.
+            (app / "src/main.kova").write_text(
+                "package app\n"
+                "import dep.{Tr, T}\n"
+                "pub fn use_dep(t: T) -> i64 { return t.f() + 1 }\n"
+                "fn main() -> i64 { return use_dep(T { x: 0 }) }\n",
+                encoding="utf-8",
+            )
+            res3 = subprocess.run(
+                [str(COMPILER), "build", str(app), "--emit-obj", "-o", str(out_obj), "--timings", "--format=json"],
+                cwd=app, env=env, capture_output=True, text=True, timeout=90,
+            )
+            self.assertEqual(res3.returncode, 0, f"run 3: {res3.stdout}{res3.stderr}")
+            combined3 = res3.stdout + res3.stderr
+            hit_line3 = next(line for line in combined3.splitlines() if "keel.build-timings.v1" in line)
+            timings3 = json.loads(hit_line3)
+            self.assertGreaterEqual(
+                timings3.get("frontend_package_hits", 0), 1,
+                f"expected dep package .exports hydration hit on run 3, got: {timings3}",
+            )
 
     def test_shared_array_length_constraints_do_not_false_overlap(self):
         # [P1 #6] `(N, N, 1)` vs `(M, 2, M)` share no consistent assignment and must NOT emit E0721.
@@ -477,12 +497,12 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
             self.assertIn("E0721", r1.stderr)
             self.assertNotIn(" file ", r1.stderr, f"leaked numeric file id: {r1.stderr}")
 
-            (root / "b.kova").write_text(a_src.replace("return 1", "return 2"), encoding="utf-8")
-            (root / "a.kova").write_text(b_src.replace("return 2", "return 1"), encoding="utf-8")
-            r2 = self.run_kova("check", str(root / "a.kova"), cwd=root)
+            r2 = self.run_kova("check", str(root / "b.kova"), cwd=root)
             self.assertNotEqual(r2.returncode, 0)
             self.assertIn("E0721", r2.stderr)
-            self.assertEqual(r1.stderr.count("error[E0721]"), r2.stderr.count("error[E0721]"))
+            norm1 = r1.stderr.replace(str(root), "<ROOT>")
+            norm2 = r2.stderr.replace(str(root), "<ROOT>")
+            self.assertEqual(norm1, norm2, f"canonical E0721 bytes differed:\n--- r1 ---\n{norm1}\n--- r2 ---\n{norm2}")
             self.assertIn("a.kova:4:1", r1.stderr)
             self.assertIn("b.kova:2:1", r1.stderr)
 
@@ -547,6 +567,118 @@ class SivTraitCoherenceCliTests(unittest.TestCase):
             self.assertEqual(rec["impl_pkg"], "app")
             self.assertEqual(rec["canonical_key"][0], oracle.package_symbol("pkg/v2", "Tr"))
             self.assertNotIn("ki_", json.dumps(rec))
+
+    def test_imported_nominal_receiver_preserves_declared_const_scalar(self):
+        # [R4 P1 #3] Implementing a local trait for an imported `Buffer[4]` (`const N: usize`)
+        # must emit exact `["const", [["usize", []], ["4", []]]]` rather than falling back to u64.
+        with tempfile.TemporaryDirectory(prefix="siv-imp-const-") as tmp:
+            root = Path(tmp)
+            dep = root / "dep_buf"
+            (dep / "src").mkdir(parents=True)
+            (dep / "mod.kova").write_text('Mod { name: "dep_buf", version: "1.0.0" }\n', encoding="utf-8")
+            (dep / "src/lib.kova").write_text(
+                "package dep_buf\n"
+                "pub struct Buffer[const N: usize] { pub data: [u8; N] }\n",
+                encoding="utf-8",
+            )
+            app = root / "app"
+            (app / "src").mkdir(parents=True)
+            (app / "mod.kova").write_text(
+                'Mod {\n'
+                '  name: "app",\n'
+                '  version: "1.0.0",\n'
+                '  deps: { dep_buf: { package: "dep_buf", version: "1.0.0", path: "../dep_buf" } }\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (app / "src/lib.kova").write_text(
+                "package app\n"
+                "import dep_buf.{Buffer}\n"
+                "pub trait Tag { fn tag(self) -> i64 }\n"
+                "impl Tag for Buffer[4] { fn tag(self) -> i64 { return 4 } }\n",
+                encoding="utf-8",
+            )
+            res = self.run_kova("check", str(app / "src/lib.kova"), "--emit-bmeta", cwd=app, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            doc = json.loads(res.stdout)
+            impls = doc["summary"]["impls"]
+            self.assertEqual(len(impls), 1)
+            rec = impls[0]
+            self.assertEqual(
+                rec["canonical_key"][1],
+                [oracle.package_symbol("dep_buf", "Buffer"), [["const", [["usize", []], ["4", []]]]]],
+                rec,
+            )
+
+    def test_implicit_source_dirs_entry_sets_root_namespace(self):
+        # [R4 P1 #4] When manifest omits `entry` and configures `source_dirs: ["custom"]`,
+        # `custom/main.kova`'s package name must serve as the canonical root namespace.
+        with tempfile.TemporaryDirectory(prefix="siv-src-dirs-") as tmp:
+            root = Path(tmp)
+            (root / "custom").mkdir(parents=True)
+            (root / "mod.kova").write_text(
+                'Mod { name: "custom_pkg", version: "1.0.0", paths: ["custom"] }\n',
+                encoding="utf-8",
+            )
+            (root / "custom/main.kova").write_text(
+                "package custom_root\n"
+                "pub trait RootTr { fn r(self) -> i64 }\n"
+                "pub struct Local { pub x: i64 }\n"
+                "impl RootTr for Local { fn r(self) -> i64 { return self.x } }\n"
+                "fn main() -> i64 { return 0 }\n",
+                encoding="utf-8",
+            )
+            (root / "custom/sub.kova").write_text(
+                "package custom_root.sub\n"
+                "pub trait SubTr { fn s(self) -> i64 }\n"
+                "pub struct SubT { pub y: i64 }\n"
+                "impl SubTr for SubT { fn s(self) -> i64 { return self.y } }\n",
+                encoding="utf-8",
+            )
+            res = self.run_kova("check", str(root / "custom/main.kova"), "--emit-bmeta", cwd=root, timeout=60)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            doc = json.loads(res.stdout)
+            impls = doc["summary"]["impls"]
+            self.assertEqual(len(impls), 1)
+            self.assertEqual(impls[0]["trait"], "RootTr")
+            self.assertEqual(impls[0]["canonical_key"][0], oracle.package_symbol("custom_pkg", "RootTr"))
+            res_sub = self.run_kova("check", str(root / "custom/sub.kova"), "--emit-bmeta", cwd=root, timeout=60)
+            self.assertEqual(res_sub.returncode, 0, res_sub.stdout + res_sub.stderr)
+            doc_sub = json.loads(res_sub.stdout)
+            impls_sub = doc_sub["summary"]["impls"]
+            self.assertEqual(len(impls_sub), 1)
+            self.assertEqual(impls_sub[0]["canonical_key"][0], oracle.package_symbol("custom_pkg", "custom_root.sub.SubTr"))
+
+    def test_json_check_reports_bmeta_missing_package_id_e0891(self):
+        # [R4 P1 #6] Coherence-enabled header missing `summary.package_id` must emit
+        # structured JSON diagnostics containing `E0891` and the artifact path.
+        import importlib
+        if not importlib.util.find_spec("blake3"):
+            self.skipTest("python blake3 package not installed")
+        import blake3
+        base_doc = self.emit_bmeta({
+            "upstream.kova": (
+                "package upstream\n"
+                "pub trait Label { fn label(self) -> i64 }\n"
+                "pub struct Local { pub n: i64 }\n"
+                "impl Label for Local { fn label(self) -> i64 { return 1 } }\n"
+            ),
+        }, "upstream.kova")
+        del base_doc["summary"]["package_id"]
+        canon = json.dumps(base_doc["summary"], separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+        dh = blake3.blake3(base_doc["declarations"].encode("utf-8")).hexdigest()
+        base_doc["digest"] = blake3.blake3(f"kova.public.v1\n{dh}\n{canon}".encode("utf-8")).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="siv-json-pid-") as tmp:
+            root = Path(tmp)
+            bmeta = root / "upstream.bmeta"
+            bmeta.write_text(json.dumps(base_doc, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+            consumer = root / "consumer.kova"
+            consumer.write_text("package consumer\nimport upstream.{Local}\nfn main() -> i64 { return 0 }\n", encoding="utf-8")
+            res = self.run_kova("check", str(consumer), "--format=json", cwd=root)
+            self.assertNotEqual(res.returncode, 0)
+            payload = json.loads(res.stdout)
+            diags = payload["targets"][0]["diagnostics"]
+            self.assertTrue(any(d["code"] == "E0891" and "upstream.bmeta" in d["file"] for d in diags), payload)
 
     def test_bmeta_load_validates_coherence_extensions_and_records(self):
         # Verify E0890/E0891/E0720/E0721 through the real compiler bmeta loader
