@@ -143,7 +143,14 @@ fn run_lane(solver: String, jobs: DomainVec[SolverJob], lane: Lane, timeout_ms: 
         let b = lane.budget
         let ms = if timeout_ms < b.solve_ms { timeout_ms } else { b.solve_ms }
         let waited = (Instant.now().as_ns() - start_ns) / 1000000
-        if waited >= b.queue_ms { return }
+        if waited >= b.queue_ms {
+            let timeout = Z3RunResult { status: VERIFY_STATUS_TIMEOUT, raw_verdict: "queue_timeout",
+                raw_output: "", error_msg: "solver queue deadline exceeded", elapsed_ms: waited,
+                counterexample: DomainVec[CounterexampleBinding].new() }
+            let _ = slots.set(job.ordinal, Some(timeout))
+            pos += lane.stride
+            continue
+        }
         let mut deadline = VcDeadline.new(ms)
         let result = dispatch(solver, job, mut deadline, b)
         let _ = slots.set(job.ordinal, Some(result))
@@ -156,7 +163,16 @@ pub fn schedule(solver: String, timeout_ms: i64, config: SolverSchedulerConfig,
     if config.jobs < 1 || config.jobs > 8 { return Err("invalid solver concurrency") }
     let start = Instant.now().as_ns()
     let slots = DomainVec[Option[Z3RunResult]].new()
-    defer slots.drop()
+    // Slots own all published buffers until the complete batch transfers.
+    let mut transferred = false
+    defer {
+        if !transferred {
+            for slot in slots {
+                if let Some(result) = slot { result.destroy() }
+            }
+        }
+        slots.drop()
+    }
     let queues = DomainVec[DomainVec[i64]].new()
     defer {
         for queue in queues { queue.drop() }
@@ -252,12 +268,13 @@ pub fn schedule(solver: String, timeout_ms: i64, config: SolverSchedulerConfig,
     }
     let results = DomainVec[Z3RunResult].new()
     for slot in slots {
-        let Some(result) = slot else { results.drop(); return Err("solver queue deadline exceeded") }
-        stats.launched += 1
+        let Some(result) = slot else { results.drop(); return Err("missing solver result") }
+        if result.raw_verdict != "queue_timeout" { stats.launched += 1 }
         stats.completed += 1
         if result.status == VERIFY_STATUS_TIMEOUT { stats.timed_out += 1 }
         if result.status == VERIFY_STATUS_SOLVER_ERROR { stats.poisoned += 1 }
         results.push(result)
     }
+    transferred = true
     return Ok(results)
 }

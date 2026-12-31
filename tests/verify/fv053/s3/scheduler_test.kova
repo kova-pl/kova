@@ -74,3 +74,28 @@ fn commented_limit() {
     defer result.destroy()
     assert_eq(result.raw_verdict, "sat")
 }
+
+@test("an expired class preserves completed SAT evidence")
+fn queue_timeout() {
+    let params = DomainVec[SmtParamInfo].new()
+    defer params.drop()
+    params.push(SmtParamInfo { smt_name: "x", kova_name: "x", kova_type: "bool",
+        bits: 1, signed: false, is_bool: true, kind: "param", file: "", line: 1, col: 1 })
+    let jobs = DomainVec[SolverJob].new()
+    defer jobs.drop()
+    jobs.push(SolverJob { ordinal: 1, smt2: "(declare-const x Bool)(assert x)(check-sat)",
+        params: params, needs_model: true, definitions: "", shrink: false })
+    jobs.push(SolverJob { ordinal: 0, smt2: "(assert (forall ((x Bool)) x))(check-sat)",
+        params: params, needs_model: false, definitions: "", shrink: false })
+    let mut config = scheduler_config(1)
+    config.expensive.queue_ms = 0
+    let pool = z3_pool_open(z3_pool_config("z3", "live", "test", 1, 3000))
+    let mut stats = solver_telemetry()
+    let results = run_solver_batch(pool, config, jobs, mut stats) catch { assert(false); return }
+    defer results.drop()
+    defer { for result in results { result.destroy() } }
+    assert_eq(stats.launched, 1)
+    assert_eq(stats.timed_out, 1)
+    assert_eq(results.index_get(0).raw_verdict, "queue_timeout")
+    assert_eq(results.index_get(1).counterexample.index_get(0).value, "true")
+}
