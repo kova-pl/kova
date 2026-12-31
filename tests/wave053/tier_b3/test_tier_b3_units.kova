@@ -1,0 +1,300 @@
+//! Unit tests for 0.5.3 Tier B-3 (`053-b3-direct-native-cov-coff`):
+//! - COFF COMDAT linear-scaling bucketing (`emit_win64_coff_comdat_object`):
+//!   1,000 functions x 10 relocs/symbols (< 500ms, valid PE/COFF, deterministic bytes),
+//!   plus unsorted unwinds/aliases/relocs and fail-closed error checks.
+//! - Spill-slot reuse & frame compaction:
+//!   ARM64 `RegAlloc.alloc_temp_slot`/`free_temp_slot` and x86-64 `X64FramePlan.alloc_temp_slot`/`free_temp_slot`
+//!   (best-fit reuse, alignment preservation, cache invalidation on free, reduced frame size).
+// verify_cmd: KOVA_SOURCE_ROOT="$PWD" KOVA_STD_DIR="$PWD/std" "${KOVA_BIN:-./build/kova}" test tests/wave053/tier_b3/test_tier_b3_units.kova --opt=0
+package tier_b3_unit_tests
+
+import stage1.direct_aarch64.arm64_isa.{CodeBuf, X9, X10}
+import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
+import stage1.direct_common.direct_obj.{
+    ObjRelocEntry, ObjRelocKind, ObjSymKind, ObjUnit, ObjUnwindInfo, ObjUnwindOp,
+}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError}
+import stage1.direct_x86_64.x64_frame.{X64FramePlan}
+import stage1.direct_x86_64.x64_obj.{emit_win64_coff_comdat_object}
+import stage1.opt.coff_x86_64_writer.{CoffWeakExternal}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+import std.time.{now_mono_ns}
+
+fn assert_true(cond: bool, msg: String) -> Result[void, String] {
+    if !cond { return Err(msg) }
+    return Ok(void)
+}
+
+fn read_u16_le(bytes: DomainBytes, off: i64) -> u16 {
+    let b0 = builtin.to[u16](bytes.at(off) ?? 0)
+    let b1 = builtin.to[u16](bytes.at(off + 1) ?? 0)
+    return b0 | (b1 << 8)
+}
+
+fn bytes_equal(a: DomainBytes, b: DomainBytes) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if (a.at(i) ?? 0) != (b.at(i) ?? 0) { return false }
+    }
+    return true
+}
+
+fn append_zeros(bytes: DomainBytes, count: i64) -> Result[void, String] {
+    for _ in 0..count {
+        bytes.push_byte(0) catch { return Err("oom zero bytes") }
+    }
+    return Ok(void)
+}
+
+fn build_synthetic_comdat_unit(num_funcs: i64, relocs_per_fn: i64,
+                               reverse_order: bool) -> Result[ObjUnit, String] {
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    let fn_size: i64 = 64
+    let ext_sym = unit.intern_sym("ext_helper")
+    let empty_ops = DomainVec[ObjUnwindOp].new()
+    defer empty_ops.drop()
+    empty_ops.push(ObjUnwindOp { code_offset: 1, op: 0, reg_or_info: 5, imm: 0 }) // PUSH_NONVOL RBP
+    empty_ops.push(ObjUnwindOp { code_offset: 4, op: 3, reg_or_info: 5, imm: 0 }) // SET_FPREG RBP
+
+    append_zeros(unit.text, num_funcs * fn_size)?
+
+    for k in 0..num_funcs {
+        let fi = if reverse_order { num_funcs - 1 - k } else { k }
+        let begin = fi * fn_size
+        let end = begin + fn_size
+        let is_leaf = (fi % 4) == 3
+        let fname = "fn_" + fmt_i64(fi)
+        let sym_id = unit.define_func(fname, true, begin, fn_size)
+        if (fi % 3) == 0 {
+            unit.mark_weak(sym_id, true)
+        }
+        // Alias symbol inside the same range (zero size at begin_offset, or secondary offset).
+        let aname = "alias_" + fmt_i64(fi)
+        let aoff = if (fi % 2) == 0 { begin } else { begin + 16 }
+        let _ = unit.define_func(aname, true, aoff, 0)
+        if !is_leaf {
+            unit.add_unwind_info(ObjUnwindInfo {
+                func_sym_id: sym_id,
+                begin_offset: begin,
+                end_offset: end,
+                prolog_size: 4,
+                frame_bytes: 32,
+                saved_gpr_mask: 0x0020,
+                saved_xmm_mask: 0,
+                uses_frame_ptr: true,
+                frame_reg: 5,
+                frame_offset: 0,
+                uses_chkstk: false,
+                ops_start: 0,
+                ops_len: 0,
+            }, empty_ops)
+        }
+        for r in 0..relocs_per_fn {
+            let roff = begin + 4 + r * 4
+            unit.text_relocs.push(ObjRelocEntry {
+                offset: roff,
+                sym_id: ext_sym,
+                kind: ObjRelocKind.X64Pc32,
+                addend: -4,
+            })
+        }
+    }
+    return Ok(unit)
+}
+
+fn test_coff_comdat_determinism_and_unsorted_inputs() -> Result[void, String] {
+    let weak_exts = DomainVec[CoffWeakExternal].new()
+    defer weak_exts.drop()
+
+    let u1 = build_synthetic_comdat_unit(16, 4, false)?
+    defer u1.destroy()
+    let b1 = emit_win64_coff_comdat_object(u1, weak_exts) catch err { return Err(err.message()) }
+    defer b1.drop()
+
+    let b2 = emit_win64_coff_comdat_object(u1, weak_exts) catch err { return Err(err.message()) }
+    defer b2.drop()
+
+    assert_true(b1.len() > 20, "COFF output must be non-empty")?
+    assert_true(read_u16_le(b1, 0) == 0x8664, "COFF machine must be IMAGE_FILE_MACHINE_AMD64 (0x8664)")?
+    assert_true(bytes_equal(b1, b2), "COFF COMDAT emission must be byte-identical across runs")?
+    // Verify number of sections: 16 `.text$` + 12 `.xdata$` + 12 `.pdata$` = 40 sections.
+    assert_true(read_u16_le(b1, 2) == 40, "expected 40 COMDAT sections for 16 funcs (12 unwind + 4 leaf)")?
+
+    // Unsorted insertion order (reverse unwind_infos, aliases, relocs) must also succeed cleanly.
+    let u_rev = build_synthetic_comdat_unit(16, 4, true)?
+    defer u_rev.destroy()
+    let b_rev = emit_win64_coff_comdat_object(u_rev, weak_exts) catch err { return Err(err.message()) }
+    defer b_rev.drop()
+    assert_true(read_u16_le(b_rev, 0) == 0x8664, "reversed COFF machine must be 0x8664")?
+    assert_true(read_u16_le(b_rev, 2) == 40, "reversed COFF must emit all 40 COMDAT sections")?
+    return Ok(void)
+}
+
+fn test_coff_comdat_error_checks() -> Result[void, String] {
+    let weak_exts = DomainVec[CoffWeakExternal].new()
+    defer weak_exts.drop()
+
+    // Orphaned relocation outside all function ranges must fail closed.
+    let u_orph = ObjUnit.create() catch err { return Err(err.message()) }
+    defer u_orph.destroy()
+    append_zeros(u_orph.text, 64)?
+    let _ = u_orph.define_func("f0", true, 0, 32)
+    let ext = u_orph.intern_sym("ext_fn")
+    u_orph.text_relocs.push(ObjRelocEntry {
+        offset: 48, sym_id: ext, kind: ObjRelocKind.X64Pc32, addend: -4,
+    })
+    let mut got_orph = false
+    let r_orph = emit_win64_coff_comdat_object(u_orph, weak_exts) catch {
+        got_orph = true
+        DomainBytes.owned_with_capacity(0) catch { return Err("oom") }
+    }
+    r_orph.drop()
+    assert_true(got_orph, "orphaned relocation must fail closed")?
+
+    // Zero-size uncovered leaf function must fail closed.
+    let u_zero = ObjUnit.create() catch err { return Err(err.message()) }
+    defer u_zero.destroy()
+    append_zeros(u_zero.text, 64)?
+    let _ = u_zero.define_func("zero_leaf", true, 0, 0)
+    let mut got_zero = false
+    let r_zero = emit_win64_coff_comdat_object(u_zero, weak_exts) catch {
+        got_zero = true
+        DomainBytes.owned_with_capacity(0) catch { return Err("oom") }
+    }
+    r_zero.drop()
+    assert_true(got_zero, "zero-size uncovered leaf function must fail closed")?
+
+    // Overlapping leaf range must fail closed.
+    let u_ov = ObjUnit.create() catch err { return Err(err.message()) }
+    defer u_ov.destroy()
+    append_zeros(u_ov.text, 64)?
+    let _ = u_ov.define_func("f_a", true, 0, 32)
+    let _ = u_ov.define_func("f_b", true, 16, 32)
+    let mut got_ov = false
+    let r_ov = emit_win64_coff_comdat_object(u_ov, weak_exts) catch {
+        got_ov = true
+        DomainBytes.owned_with_capacity(0) catch { return Err("oom") }
+    }
+    r_ov.drop()
+    assert_true(got_ov, "overlapping leaf function ranges must fail closed")?
+    return Ok(void)
+}
+
+fn test_coff_comdat_linear_scale_1000_funcs() -> Result[void, String] {
+    let weak_exts = DomainVec[CoffWeakExternal].new()
+    defer weak_exts.drop()
+
+    let unit = build_synthetic_comdat_unit(1000, 10, true)?
+    defer unit.destroy()
+
+    let t0 = now_mono_ns()
+    let out = emit_win64_coff_comdat_object(unit, weak_exts) catch err { return Err(err.message()) }
+    let t1 = now_mono_ns()
+    defer out.drop()
+
+    let elapsed_ms = (t1 - t0) / 1000000
+    println("COFF_COMDAT_1000x10_MS=" + fmt_i64(elapsed_ms) + " BYTES=" + fmt_i64(out.len()))
+    assert_true(read_u16_le(out, 0) == 0x8664, "1000-func COFF machine must be 0x8664")?
+    assert_true(read_u16_le(out, 2) == 2500, "1000 funcs (750 unwind + 250 leaf) => 2500 sections")?
+    assert_true(elapsed_ms < 500, "1000x10 COFF COMDAT emission must complete in < 500ms, got " + fmt_i64(elapsed_ms) + "ms")?
+    return Ok(void)
+}
+
+fn test_arm64_regalloc_spill_slot_reuse() -> Result[void, String] {
+    let mut ra = RegAlloc.new()
+    defer ra.destroy()
+
+    // 20 sequential non-overlapping 24B temporaries must reuse a single 24B slot (aligned 32B).
+    let first = ra.alloc_temp_slot(24, 8)
+    ra.free_temp_slot(first, 24, 8)
+    for _ in 1..20 {
+        let s = ra.alloc_temp_slot(24, 8)
+        assert_true(s == first, "sequential 24B temp must reuse slot " + fmt_i64(builtin.to[i64](first)))?
+        ra.free_temp_slot(s, 24, 8)
+    }
+    assert_true(ra.aligned_frame_size() == 32, "20 sequential 24B temps must compact to 32B frame, got " + fmt_i64(ra.aligned_frame_size()))?
+    assert_true(ra.slots_reused() == 19, "expected 19 reused slots")?
+    assert_true(ra.bytes_reused() == 456, "expected 456 reused bytes")?
+
+    // Best-fit selection & alignment preservation.
+    let s8 = ra.alloc_temp_slot(8, 8)
+    let s16 = ra.alloc_temp_slot(16, 16)
+    assert_true((s16 % 16) == 0, "16B-aligned temp must stay 16B aligned")?
+    ra.free_temp_slot(s16, 16, 16)
+    ra.free_temp_slot(s8, 8, 8)
+    let pick_small = ra.alloc_temp_slot(8, 8)
+    assert_true(pick_small == s8, "best-fit must prefer exact 8B slot over 16B slot")?
+    let pick_aligned = ra.alloc_temp_slot(16, 16)
+    assert_true(pick_aligned == s16, "16B temp must reuse 16B-aligned slot")?
+
+    // Freeing a cached slot must invalidate the single-slot store->load cache.
+    let cb = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer cb.destroy()
+    ra.record_slot_cache(pick_small, X9, 8, false)
+    let hit_before = cb.pos()
+    ra.load_into_gp(cb, Operand.Slot(pick_small, 8, false, false), X10)
+    let _ = hit_before
+    let cb_hit = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer cb_hit.destroy()
+    ra.load_into_gp(cb_hit, Operand.Slot(pick_small, 8, false, false), X9)
+    assert_true(cb_hit.pos() == 0, "cache hit into X9 must emit 0 bytes")?
+    ra.free_temp_slot(pick_small, 8, 8)
+    let cb_miss = CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer cb_miss.destroy()
+    ra.load_into_gp(cb_miss, Operand.Slot(pick_small, 8, false, false), X9)
+    assert_true(cb_miss.pos() > 0, "free_temp_slot must invalidate cache so reload emits ldr")?
+
+    // Duplicate free must not double-insert the same slot into the free list.
+    let fc_before = ra.free_slot_count()
+    ra.free_temp_slot(pick_small, 8, 8)
+    assert_true(ra.free_slot_count() == fc_before, "duplicate free must be ignored")?
+    return Ok(void)
+}
+
+fn test_x64_frame_spill_slot_reuse() -> Result[void, String] {
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    let f_sym = unit.intern_sym("frame_reuse_test")
+    let plan = X64FramePlan.create(DirectAbi.SysVAmd64, f_sym) catch err { return Err(err.message()) }
+    defer plan.destroy()
+
+    let base_locals = plan.locals_bytes() // 16B initial PHI cycle-breaker scratch
+    let first = plan.alloc_temp_slot(24, 8)
+    plan.free_temp_slot(first, 24, 8)
+    for _ in 1..20 {
+        let s = plan.alloc_temp_slot(24, 8)
+        assert_true(s == first, "x64 sequential 24B temp must reuse first slot")?
+        plan.free_temp_slot(s, 24, 8)
+    }
+    assert_true(plan.locals_bytes() == base_locals + 24, "x64 locals_bytes must compact to base + 24")?
+    assert_true(plan.slots_reused() == 19, "x64 expected 19 reused slots")?
+    assert_true(plan.bytes_reused() == 456, "x64 expected 456 reused bytes")?
+
+    // Alignment invariant on negative RBP offsets.
+    let s16 = plan.alloc_temp_slot(16, 16)
+    assert_true(((-s16) % 16) == 0, "x64 16B-aligned slot must satisfy (-off) % 16 == 0")?
+    plan.free_temp_slot(s16, 16, 16)
+    let s16_2 = plan.alloc_temp_slot(16, 16)
+    assert_true(s16_2 == s16, "x64 16B temp must reuse freed 16B-aligned slot")?
+    return Ok(void)
+}
+
+pub fn run_all() -> Result[void, String] {
+    test_coff_comdat_determinism_and_unsorted_inputs()?
+    test_coff_comdat_error_checks()?
+    test_coff_comdat_linear_scale_1000_funcs()?
+    test_arm64_regalloc_spill_slot_reuse()?
+    test_x64_frame_spill_slot_reuse()?
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    run_all() catch e {
+        eprintln("FAIL: " + e)
+        return 1
+    }
+    println("PASS: tier_b3_units")
+    return 0
+}
