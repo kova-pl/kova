@@ -173,12 +173,8 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
 
     snapshot.solved = batch.solved
     snapshot.reused = batch.reused
+    defer batch.accepted_components.drop()
     if batch.admitted.len() == 0 { return Ok(snapshot) }
-    // Each accepted evaluation corresponds to a complete, resolved component.
-    // A missing provider or caller cannot count as a discharged edge.
-    let mut complete = batch.evaluations.len() == wanted.len() &&
-        batch.rejected.len() == index.components.len() - wanted.len()
-    for result in batch.evaluations { if !result.optimization_authority { complete = false } }
     let accepted = DomainMap[String, VerifiedFactV1].new()
     defer accepted.drop()
     for fact in batch.admitted {
@@ -190,7 +186,14 @@ pub fn admit_operations(hir: TypedHir, contracts: DomainVec[HirContract], env: C
             let row = index.functions.index_get(hir_i64(fid))
             let f = hir.funcs.index_get(hir_i64(fid))
             let entry = candidates.get(hir_i64(fid)) ?? { continue }
-            if entry.callers.len() > 0 && !complete { continue }
+            // Certificate acceptance covers a component's provider dependencies.
+            // Entry discharge additionally requires each incoming caller component.
+            if !batch.accepted_components.contains(hir_i64(row.scc_id)) { continue }
+            let mut discharged = true
+            for caller in entry.callers {
+                if !batch.accepted_components.contains(caller) { discharged = false; break }
+            }
+            if !discharged { continue }
             let key = proof_key(session, row.instance.package_id, row.instance.concrete_fn_id,
                 row.instance.concrete_symbol, plan.implementation, plan.identity.contract_digest,
                 plan.measure, blake3_hex(plan.assumptions + plan.expanded + context_key(ctx)), plan.frame)

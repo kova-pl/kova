@@ -182,6 +182,11 @@ def entry(project):
     project.src.write_text(ENTRY)
     good, ir, _ = project.build(LIVE, elided=1)
     assert "add nsw i64" in ir and "llvm.sadd.with.overflow" not in ir
+    project.src.write_text(ENTRY + "pub fn unrelated(x: i64) -> i64 { return x + 1 }\n")
+    for args in ([], [LIVE]):
+        mixed, ir, _ = project.build("--opt=0", *args, elided=1)
+        assert mixed == good
+        assert ir.count("call { i64, i1 } @llvm.sadd.with.overflow") == 1
     project.src.write_text(ENTRY.replace("inc(5)", "inc(101)"))
     for args in ([], [LIVE]):
         _, ir, _ = project.build(*args, elided=0)
