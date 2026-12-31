@@ -14,6 +14,7 @@ import stage1.pir.cbpir_pgo_hash.{pgo_digest}
 import std.internal.rt.{byte_slice_raw}
 import std.collections.{Vec}
 import std.fmt.{fmt_u64, fmt_i64}
+import driver_main.{driver_session_path}
 import driver_cli
 import driver_stdio
 import driver_verify.{replay_remove_tree}
@@ -60,7 +61,7 @@ fn pgo_against(compiler: String, source: String, wire: String) -> Result[String,
     }
     let cat = pgo_catalog_file(path)?
     defer cat.destroy()
-    return profile_match_report(wire, cat, false, 70, false)
+    return profile_match_report(wire, cat, false, 70, false, "safe")
 }
 
 fn pgo_number(value: String) -> Result[i64, String] {
@@ -134,7 +135,7 @@ fn pgo_merge_files(argv: DomainVec[String], mut recover: bool) -> Result[String,
     defer group.drop()
     for j in 0..inputs.len() {
         let path = paths.index_get(j)
-        if path == out || hfc_canonical(out) == hfc_canonical(path) { return Err("kpgo: output aliases input") }
+        if pgo_alias(path, out) { return Err("kpgo: output aliases input") }
         let mut input = inputs.index_get(j)
         if recover { input.wire = reduce_raw(input.wire, true)? }
         // V2 requires unique run digests. Fold repeated identical captures into
@@ -182,14 +183,33 @@ pub fn host_pgo_cli(argv: DomainVec[String]) -> Option[i64] {
     return Some(0)
 }
 
+fn pgo_alias(a: String, b: String) -> bool {
+    if a == "" || b == "" { return false }
+    if a == b { return true }
+    // realpath returns an empty string for outputs that do not exist yet.
+    let resolved = hfc_canonical(a)
+    return resolved != "" && resolved == hfc_canonical(b)
+}
+
 // The driver already has an entry-package CBPIR export path. Reuse the
 // artifact from this compilation, including cache hits, then join final RVAs.
 pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64) -> Result[i64, String] {
-    let Some(path) = driver_option(plan, "--pgo-map") else { return Ok(compile(plan)) }
-    let output = if plan.output_specified { driver_output_path(plan) } else { "a.out" }
-    if path == output || path == output + ".kova_sym" || driver_has_option(plan, "--emit-obj") ||
-        driver_has_option(plan, "--emit-llvm") || driver_option(plan, "--obs") == Some("off") {
-        return Err("kpgo: map requires a distinct path and native OBS executable")
+    let map = driver_option(plan, "--pgo-map") ?? { "" }
+    let report = driver_option(plan, "--pgo-report") ?? { "" }
+    let strict = driver_has_option(plan, "--pgo-strict")
+    let runtime = driver_has_option(plan, "--pgo-require-runtime")
+    if driver_option(plan, "--pgo-layout") == Some("required") {
+        return Err("kpgo: required linker ordering unavailable on this backend")
+    }
+    if map == "" && report == "" && !strict && !runtime { return Ok(compile(plan)) }
+    let cwd = plan.session.cwd
+    let output = driver_session_path(cwd, driver_output_path(plan))
+    let path = driver_session_path(cwd, map)
+    let result = driver_session_path(cwd, report)
+    if (map != "" && (pgo_alias(path, output) || pgo_alias(path, output + ".kova_sym") || driver_has_option(plan, "--emit-obj") ||
+        driver_has_option(plan, "--emit-llvm") || driver_option(plan, "--obs") == Some("off"))) ||
+        (report != "" && (pgo_alias(result, output) || pgo_alias(result, output + ".kova_sym") || pgo_alias(result, path))) {
+        return Err("kpgo: expected distinct output paths and native OBS executable")
     }
     let dir = unsafe { keel_make_temp_dir("kova-map-") }
     if dir == "" { return Err("kpgo: temporary directory") }
@@ -197,14 +217,41 @@ pub fn pgo_build(plan: DriverCommandPlan, compile: fn(DriverCommandPlan) -> i64)
     if !driver_has_option(plan, "--emit-cbpir") {
         plan.options.push(DriverOption { name: "--emit-cbpir", value: dir + "/catalog.cbpir" })
     }
-    let status = compile(plan)
-    if status != 0 { return Ok(status) }
-    let cat = pgo_catalog_file(driver_option(plan, "--emit-cbpir") ?? { "" })?
-    defer cat.destroy()
     let (triple, width) = tv_resolve_effective_target(driver_option(plan, "--target") ?? { "" })?
     let target = kpgo_target(triple, "1", width, "", "", "", "", "")
-    let wire = kova_obs_pgo_map(read_raw(output)?, read_raw(output + ".kova_sym")?, cat, target)?
-    pgo_publish(path, wire)?
+    let mut profile = ""
+    if report != "" || strict || runtime {
+        let source = driver_option(plan, "--pgo-use") ?? { return Err("kpgo: match reporting requires --pgo-use") }
+        let input = driver_session_path(cwd, source)
+        if pgo_alias(input, result) || pgo_alias(input, path) || pgo_alias(input, output) { return Err("kpgo: output aliases profile") }
+        profile = read_raw(input)?
+        let checked = kpgo_decode_v2(profile, Some(target))?
+        checked.destroy()
+        // S2's backend consumes only v1. Preserve that path for normal builds.
+        // Explicit report builds can analyze v2 without passing it to the v1 parser.
+        if report == "" { return Err("kpgo: v2 analysis requires --pgo-report on this backend") }
+        let _ = stage1_stderr("kpgo: reporting v2 decisions only. This backend does not apply v2 code generation.\n")
+        for j in 0..plan.options.len() {
+            if plan.options.index_get(j).name == "--pgo-use" {
+                let _ = plan.options.remove(j)
+                break
+            }
+        }
+    }
+    let status = compile(plan)
+    if status != 0 { return Ok(status) }
+    let cat = pgo_catalog_file(driver_session_path(cwd, driver_option(plan, "--emit-cbpir") ?? { "" }))?
+    defer cat.destroy()
+    if profile != "" {
+        let minimum = driver_unsigned(driver_option(plan, "--pgo-min-match") ?? { "70" }) ?? { 70 }
+        let level = driver_option(plan, "--pgo-feedback") ?? { "safe" }
+        let json = profile_match_report(profile, cat, strict, builtin.lossy_to[i64](minimum), runtime, level)?
+        pgo_publish(result, json + "\n")?
+    }
+    if map != "" {
+        let wire = kova_obs_pgo_map(read_raw(output)?, read_raw(output + ".kova_sym")?, cat, target)?
+        pgo_publish(path, wire)?
+    }
     return Ok(0)
 }
 
@@ -276,11 +323,10 @@ fn pgo_from_obs(argv: DomainVec[String]) -> Result[String, String] {
     let path = opts.get("--map") ?? { return Err(PGO_HELP) }
     let hardware = opts.get("--perf-script").is_some() || opts.get("--lbr-json").is_some() || opts.get("--spe-json").is_some()
     if !hardware && opts.get("--kobs").is_none() { return Err(PGO_HELP) }
-    if out == report { return Err("kpgo: report aliases profile") }
+    if pgo_alias(out, report) { return Err("kpgo: report aliases profile") }
     for name in ["--map", "--binary", "--kobs", "--symbols", "--lbr-json", "--spe-json", "--perf-script"] {
         if let Some(input) = opts.get(name) {
-            if out == input || report == input || hfc_canonical(out) == hfc_canonical(input) ||
-                (report != "" && hfc_canonical(report) == hfc_canonical(input)) { return Err("kpgo: output aliases input") }
+            if pgo_alias(out, input) || pgo_alias(report, input) { return Err("kpgo: output aliases input") }
         }
     }
     let map = attribution_open(read_raw(path)?)?

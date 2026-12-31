@@ -1,0 +1,59 @@
+"""Exercise the v2 report boundary and the native runtime producer."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+BUILD = Path(os.environ.get("KOVA_BUILD_DIR", ROOT / "build")).resolve()
+KOVA = Path(os.environ.get("KOVA_BIN", BUILD / "kova")).resolve()
+HINTS = ("evaluate_growth", "early_oversized", "cold_error", "resume_locality",
+         "investigate_fallback")
+
+
+class Feedback(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(dir=os.environ.get("KOVA_TEST_TMPDIR"))
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+
+    def invoke(self, *args):
+        result = subprocess.run(
+            args, cwd=self.work, capture_output=True, timeout=270,
+            env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KEEL_SOURCE_ROOT=str(ROOT),
+                     KOVA_CGU_COUNT="1", KOVA_CGU_JOBS="2"),
+        )
+        self.assertEqual(result.returncode, 0, (result.stdout + result.stderr)[-4000:])
+        return result.stdout
+
+    def test_native_feedback(self):
+        exe = self.work / "runtime"
+        libs = [BUILD / f"libkova_{name}.a" for name in ("rt", "rt_core", "rt", "crypto_rt")]
+        self.invoke(os.environ.get("CC", "cc"), "-std=c99", "-Wall", "-Wextra", "-Werror",
+                    HERE / "runtime.c", *libs, "-lpthread", "-lm", "-o", exe)
+        (self.work / "counters").write_bytes(self.invoke(exe))
+
+        exe = self.work / "feedback"
+        self.invoke(KOVA, "build", "--opt=0", HERE / "feedback.kova", "-o", exe)
+        obs, summary, match, off, stale, lost = map(json.loads, self.invoke(exe).splitlines())
+        self.assertEqual((obs["attributed"], obs["unknown"]), (0, 2))
+        self.assertEqual((obs["poll_elapsed_ns"], obs["unknown_poll_elapsed_ns"]), (0, 165))
+        for key in ("cpu_ns", "entries", "branch_probability"):
+            self.assertIsNone(obs[key])
+        self.assertEqual(summary["slow"][3]["values"], [None] * 12)
+        self.assertEqual(summary["feedback"], match["feedback"])
+        self.assertFalse(match["feedback"]["release"]["certified"])
+        # Process, exact function, exact site, sampled site.
+        for report, expected in [(match["feedback"], [False, True, True, False]),
+                                 (off["feedback"], [False] * 4),
+                                 (stale, [False, True, False, False]),
+                                 (lost, [False] * 4)]:
+            for hint in HINTS:
+                self.assertEqual([row[hint] for row in report["decisions"]], expected, hint)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2972,8 +2972,15 @@ void kova_sl_heartbeat_leave(const keel_heartbeat_snapshot_t* previous) {
     keel_heartbeat_leave(*previous);
 }
 
-void kova_sl_perf_suspend(void) { keel_perf_count(KEEL_PERF_stackless_suspends, 1); }
-void kova_sl_perf_fallback(void) { keel_perf_count(KEEL_PERF_stackless_fallbacks, 1); }
+extern void kova_pgo_slow_event(uint32_t field, uint64_t amount);
+void kova_sl_perf_suspend(void) {
+    keel_perf_count(KEEL_PERF_stackless_suspends, 1);
+    kova_pgo_slow_event(3, 1);
+}
+void kova_sl_perf_fallback(void) {
+    keel_perf_count(KEEL_PERF_stackless_fallbacks, 1);
+    kova_pgo_slow_event(4, 1);
+}
 
 /* Keep the target C structure-return convention at the exported boundary. */
 extern void kova_sl_read_stats(keel_sl_sched_t*, keel_sl_stats_t*, bool global);

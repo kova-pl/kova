@@ -6,6 +6,8 @@
 #endif
 #if !defined(__wasm__)
 #include "carrier_heartbeat.h"
+#include "kova/runtime/rt_keel_abi.h"
+#include "kova/runtime/rt_types.h"
 #include "kova_pal_debug_os.h"
 #include <errno.h>
 #include <inttypes.h>
@@ -13,6 +15,69 @@
 #include <stdlib.h>
 
 extern keel_async_slab_t* kova_sl_current_slab(void);
+
+/* Native training adapter. Install only at quiescence. A sink must not
+ * allocate, suspend or re-enter the runtime. Site IDs are compact catalog
+ * indices; UINT32_MAX is the unknown owner, never a per-function sample.
+ * Roles 1/6/7 are B2 init/resume/destroy, 8 allocation, 9 error. */
+typedef void (*pgo_slow_sink_t)(uint32_t, uint32_t, uint32_t, uint64_t);
+static _Atomic(pgo_slow_sink_t) pgo_sink;
+static int64_t pgo_local;
+
+void kova_pgo_slow_install(pgo_slow_sink_t sink) {
+    if (sink && !pgo_local) pgo_local = keel_task_local_create();
+    atomic_store_explicit(&pgo_sink, sink, memory_order_release);
+}
+
+/* Task-local values are immutable and inherited. Include the logical owner
+ * so a spawned child cannot charge events to its parent's active scope.
+ * Encode in 7-bit groups to stay within the inline UTF-8 representation. */
+static uint64_t pgo_owner(void) {
+    /* The slot travels with either a stackless task or a bound carrier
+     * record. Its address differs even when a child inherits the value. */
+    return (uint64_t)(uintptr_t)keel_task_local_current();
+}
+
+void kova_pgo_slow_event(uint32_t field, uint64_t amount) {
+    pgo_slow_sink_t sink = atomic_load_explicit(&pgo_sink, memory_order_acquire);
+    if (!sink) return;
+    keel_str_t s;
+    uint32_t site = UINT32_MAX, role = 0;
+    if (keel_task_local_get(pgo_local, (int64_t)(intptr_t)&s) && keel_str_len(s) == 16) {
+        const uint8_t* bytes = keel_str_data(&s);
+        uint64_t owner = 0;
+        for (unsigned i = 0; i < 10; ++i) owner |= (uint64_t)bytes[i] << (7 * i);
+        if (owner == pgo_owner()) {
+            role = bytes[15];
+            if ((role == 8 && (field == 0 || field == 1 || field == 5 || field == 11)) ||
+                (role == 9 && (field == 2 || field == 6)) ||
+                ((role == 1 || role == 6 || role == 7) && (field == 3 || field == 4 || field == 7))) {
+                site = 0;
+                for (unsigned i = 0; i < 5; ++i) site |= (uint32_t)bytes[10 + i] << (7 * i);
+            }
+        }
+    }
+    sink(site, site == UINT32_MAX ? 0 : role, field, amount);
+}
+
+int64_t kova_pgo_site_enter(uint32_t site, uint32_t role) {
+    if (!atomic_load_explicit(&pgo_sink, memory_order_acquire)) return 0;
+    const uint64_t owner = pgo_owner();
+    uint8_t bytes[16];
+    for (unsigned i = 0; i < 10; ++i) bytes[i] = (owner >> (7 * i)) & 127;
+    for (unsigned i = 0; i < 5; ++i) bytes[10 + i] = (site >> (7 * i)) & 127;
+    bytes[15] = role <= 9 ? (uint8_t)role : 0;
+    keel_str_t value;
+    keel_str_value_copy(&value, bytes, sizeof(bytes), 0);
+    const int64_t token = keel_task_local_push(pgo_local, (int64_t)(intptr_t)&value);
+    if (role == 9) kova_pgo_slow_event(6, 1);
+    if (role == 1) kova_pgo_slow_event(7, 1);
+    return token;
+}
+
+void kova_pgo_site_leave(int64_t token) {
+    if (token) keel_task_local_pop(token);
+}
 
 /* Read the process setting once. No scheduler locks or extra frame fields.
  * The active leaf may belong to a nested child, so emit its header and
@@ -41,6 +106,12 @@ static void frame_trace(const char* event, const void* handle) {
 #endif
 
 #if defined(__wasm__)
+/* Shared arena code also builds for wasm, which has no native sink. */
+void kova_pgo_slow_event(uint32_t field, uint64_t amount) {
+    (void)field;
+    (void)amount;
+}
+
 static KEEL_WASM_TLS keel_async_frame_hdr_t* sl_frame_head;
 
 KEEL_WASM_ABI keel_async_frame_hdr_t* keel_wasm_swap_frame_head(keel_async_frame_hdr_t* head) {

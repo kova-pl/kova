@@ -31,6 +31,7 @@ void kova_cold_lock_store(void) { keel_wasm_lock(&kova_cold_gate); }
 void kova_cold_unlock_store(void) { keel_wasm_unlock(&kova_cold_gate); }
 #else
 #include "kova/runtime/rt_internal.h"
+extern void kova_pgo_slow_event(uint32_t field, uint64_t amount);
 static keel_wait_gate_t kova_cold_gate;
 void kova_cold_lock_store(void) { keel_wait_gate_lock(&kova_cold_gate); }
 void kova_cold_unlock_store(void) { keel_wait_gate_unlock(&kova_cold_gate); }
@@ -38,7 +39,12 @@ void kova_cold_unlock_store(void) { keel_wait_gate_unlock(&kova_cold_gate); }
 
 void kova_cold_track_alloc(uintptr_t address, size_t size, bool root) {
 #if !defined(KEEL_WASM_MINIMAL)
-    if (root) keel_perf_count(KEEL_PERF_cold_err_allocs_total, 1);
+    if (root) {
+        keel_perf_count(KEEL_PERF_cold_err_allocs_total, 1);
+#if !defined(__wasm__)
+        kova_pgo_slow_event(2, 1);
+#endif
+    }
     keel_alloc_track_domain_record((void*)address, KEEL_ALLOC_TRACK_COLD_ERR, size);
 #else
     (void)address;

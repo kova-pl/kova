@@ -1,7 +1,8 @@
 //! Keep each evidence channel in its native unit, including in comparisons.
 package stage1.pgo.kpgo_inspect
 
-import stage1.pgo.kpgo_codec_v2.{Profile, Site, compatible, function_less, kpgo_decode_v2, le}
+import stage1.pgo.kpgo_codec_v2.{Profile, Site, function_less, kpgo_decode_v2, le}
+import stage1.pgo.kpgo_feedback.{feedback_report}
 import stage1.pgo.kpgo_match.{Coverage, kpgo_match}
 import stage1.pir.cbpir_pgo.{PgoCatalog}
 import stage1.pir.cbpir_pgo_hash.{Frame}
@@ -48,7 +49,7 @@ pub fn profile_summary(p: Profile, top: i64, quote: fn(String) -> String) -> Str
         }
         f.raw("]}")
     }
-    f.raw("]}")
+    f.raw("],\"feedback\":" + feedback_report(p, "safe", None) + "}")
     return f.snapshot()
 }
 
@@ -94,16 +95,22 @@ fn coverage(c: Coverage) -> String {
         ",\"cfg_changed\":" + fmt_i64(c.cfg_changed) + "}"
 }
 
-pub fn profile_match_report(wire: String, cat: PgoCatalog, strict: bool, minimum: i64, runtime: bool) -> Result[String, String] {
+pub fn profile_match_report(wire: String, cat: PgoCatalog, strict: bool, minimum: i64, runtime: bool, level: String) -> Result[String, String] {
     let p = kpgo_decode_v2(wire, None)?
     defer p.destroy()
     let missing = DomainMap[String, bool].new()
     defer missing.drop()
     let m = kpgo_match(wire, p.target, cat, missing, strict, minimum)?
     defer m.destroy()
+    let overall = m.summaries.index_get(0)
+    if strict && (overall.eligible == 0 || overall.matched == 0 || overall.matched_edges == 0) {
+        return Err("kpgo: no matched evidence")
+    }
     let rt = m.summaries.index_get(2)
     if runtime && (rt.matched == 0 || rt.matched != rt.current) { return Err("kpgo: runtime coverage unavailable") }
     return Ok("{\"schema\":\"kova.kpgo-match.v2\",\"overall\":" + coverage(m.summaries.index_get(0)) +
         ",\"std\":" + coverage(m.summaries.index_get(1)) + ",\"rt\":" + coverage(rt) +
-        ",\"application\":" + coverage(m.summaries.index_get(3)) + "}")
+        ",\"application\":" + coverage(m.summaries.index_get(3)) +
+        ",\"warning\":" + (if overall.warn() { "true" } else { "false" }) +
+        ",\"feedback\":" + feedback_report(p, level, Some(cat)) + "}")
 }
