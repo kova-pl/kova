@@ -171,9 +171,68 @@ static void half_open_coverage(void) {
     assert(!cursor);
 }
 
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static int pause_enabled, captured, resume;
+static keel_obs_emit_result_t stale_result;
+
+/* The PAL calls this after its fast-path load, before announcing a reader. */
+void keel_obs_test_after_capture(void) {
+    if (!pause_enabled) return;
+    assert(!pthread_mutex_lock(&lock));
+    captured = 1;
+    assert(!pthread_cond_signal(&changed));
+    while (!resume) assert(!pthread_cond_wait(&changed, &lock));
+    assert(!pthread_mutex_unlock(&lock));
+}
+
+static void *paused_producer(void *tagged) {
+    keel_obs_event_rec_t event = {.site_id = 1, .fields = {0, 1, 1}};
+    stale_result = tagged ? keel_obs_emit_tagged(stub, 1, 0, 1) : keel_obs_emit(stub, 1, event);
+    return NULL;
+}
+
+static void replace_same_site(int tagged) {
+    stub = keel_obs_init(&config);
+    assert(stub);
+    keel_obs_payload_t p = request(1);
+    assert(install(&p) == KEEL_OBS_OK);
+    assert(p.lease.lease_id == 1);
+    /* Field 0 rejects the paused event, field 1 accepts it. */
+    assert(keel_obs_emit_tagged(stub, 1, 0, 1) == KEEL_OBS_EMIT_FILTERED);
+
+    pthread_t thread;
+    captured = resume = 0;
+    pause_enabled = 1;
+    assert(!pthread_mutex_lock(&lock));
+    assert(!pthread_create(&thread, NULL, paused_producer, tagged ? &tagged : NULL));
+    while (!captured) assert(!pthread_cond_wait(&changed, &lock));
+    __atomic_add_fetch(&ticks, 11, __ATOMIC_SEQ_CST);
+    p = request(2);
+    p.open_v1.plan[0].field_idx = 1;
+    assert(install(&p) == KEEL_OBS_OK);
+    const uint64_t lease = p.lease.lease_id;
+    assert(lease == 2);
+    resume = 1;
+    assert(!pthread_cond_signal(&changed));
+    assert(!pthread_mutex_unlock(&lock));
+    assert(!pthread_join(thread, NULL));
+    pause_enabled = 0;
+
+    p.poll = (keel_obs_poll_req_t){config.auth, lease, 1, 1};
+    uint32_t n = sizeof(p.poll);
+    assert(keel_obs_request(stub, KEEL_OBS_OP_POLL_RING, &p, &n) == KEEL_OBS_OK);
+    assert(p.page.count == 0 && p.page.dropped == 0);
+    assert(stale_result == KEEL_OBS_EMIT_INACTIVE);
+    /* A stale evaluation must not spend any of the replacement's attempts. */
+    for (uint32_t i = 0; i < config.attempts_per_worker; ++i)
+        assert(keel_obs_emit_tagged(stub, 1, 0, 1) == KEEL_OBS_EMIT_RECORDED);
+    keel_obs_destroy(stub);
+}
+
 static int stop;
 static void *producer(void *unused) {
-    while (!__atomic_load_n(&stop,__ATOMIC_ACQUIRE)) keel_obs_emit_tagged(stub,1,1,1);
+    while (!__atomic_load_n(&stop,__ATOMIC_ACQUIRE)) keel_obs_emit_tagged(stub,1,0,1);
     return unused;
 }
 static void race(void) {
@@ -182,12 +241,20 @@ static void race(void) {
     for (unsigned i = 2; i < 130; ++i) {
         __atomic_add_fetch(&ticks,11,__ATOMIC_SEQ_CST);
         uint32_t status;
+        keel_obs_payload_t p;
         do {
-            keel_obs_payload_t p = request(i);
+            p = request(i);
             p.open_v1.plan[0].field_idx = i%2;
             status = install(&p);
         } while (status == KEEL_OBS_UNAVAILABLE);
         assert(status == KEEL_OBS_OK);
+        if ((i % 2) == 0) {
+            const uint64_t lease = p.lease.lease_id;
+            p.poll = (keel_obs_poll_req_t){config.auth, lease, 1, 16};
+            uint32_t n = sizeof(p.poll);
+            assert(keel_obs_request(stub, KEEL_OBS_OP_POLL_RING, &p, &n) == KEEL_OBS_OK);
+            assert(p.page.count == 0 && p.page.dropped == 0);
+        }
     }
     __atomic_store_n(&stop,1,__ATOMIC_RELEASE);
     assert(!pthread_join(thread,NULL));
@@ -201,6 +268,8 @@ int main(void) {
     race();
     half_open_coverage();
     keel_obs_destroy(stub);
+    replace_same_site(0);
+    replace_same_site(1);
     puts("S6 native OK");
     return 0;
 }

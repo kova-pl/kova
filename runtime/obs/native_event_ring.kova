@@ -1,7 +1,7 @@
 // Native SPSC rings and worker-side lease publication.
 package rt.obs.native_event_ring
 
-import rt.atomic.{atomic_exchange_u32, atomic_load_u32, atomic_store_u32, atomic_load_u64, atomic_store_u64, atomic_fence_acq_rel}
+import rt.atomic.{atomic_exchange_u32, atomic_load_u32, atomic_store_u32, atomic_load_u64, atomic_store_u64, atomic_cmpxchg_u64_seq_cst}
 import rt.obs.pred_vm.{NativePredInsn, eval_verified_plan}
 
 @repr(.c)
@@ -21,7 +21,8 @@ pub struct NativeEvent {
 // owns its attempts and publication; the control thread owns tail and pages.
 pub const WORKER_COUNT: i64 = 72
 pub const RING_CAPACITY: i64 = 76
-pub const ACTIVE_SITE: i64 = 184
+pub const ACTIVE_LEASE: i64 = 184
+const BUSY_PLAN: u64 = 0xffffffffffffffff
 pub const EXPIRES: i64 = 200
 pub const PLAN_COUNT: i64 = 240
 pub const PROJECTION: i64 = 244
@@ -62,12 +63,29 @@ pub fn native_now(stub: i64) -> u64 {
     return unsafe { keel_obs_pal_now(stub) }
 }
 
-pub fn active_site(stub: i64) -> u32 {
-    return atomic_load_u32(builtin.lossy_to[usize](stub + ACTIVE_SITE), .SeqCst)
+pub fn lease_site(lease: u64) -> u32 {
+    return builtin.truncate[u32](lease)
 }
 
-pub fn publish_site(stub: i64, site: u32) -> void {
-    atomic_store_u32(builtin.lossy_to[usize](stub + ACTIVE_SITE), site, .SeqCst)
+pub fn active_lease(stub: i64) -> u64 {
+    return atomic_load_u64(builtin.lossy_to[usize](stub + ACTIVE_LEASE), .SeqCst)
+}
+
+pub fn active_site(stub: i64) -> u32 {
+    return lease_site(active_lease(stub))
+}
+
+pub fn publish_lease(stub: i64, lease: u32, site: u32) -> void {
+    let packed: u64 = if lease == 0 || site == 0 { 0 } else { (builtin.to[u64](lease) << 32) | builtin.to[u64](site) }
+    atomic_store_u64(builtin.lossy_to[usize](stub + ACTIVE_LEASE), packed, .SeqCst)
+}
+
+pub fn clear_lease(stub: i64) -> void {
+    atomic_store_u64(builtin.lossy_to[usize](stub + ACTIVE_LEASE), 0, .SeqCst)
+}
+
+fn clear_lease_if(stub: i64, expected: u64) -> void {
+    let _ = atomic_cmpxchg_u64_seq_cst(builtin.lossy_to[usize](stub + ACTIVE_LEASE), expected, 0)
 }
 
 pub fn worker_count(stub: i64) -> u32 {
@@ -114,11 +132,11 @@ pub fn reset_worker(worker: i64, attempts: u32, pages: u32, units: u32) -> void 
     atomic_store_u32(builtin.lossy_to[usize](worker + EXHAUSTED), 0, .Relaxed)
 }
 
-fn enter_plan(stub: i64, worker: i64) -> u32 {
+fn enter_plan(stub: i64, worker: i64) -> u64 {
     // An overlapping producer must never clear another reader's announcement.
-    if atomic_exchange_u32(builtin.lossy_to[usize](worker + READING_PLAN),1) != 0 { return 0xffffffff }
+    if atomic_exchange_u32(builtin.lossy_to[usize](worker + READING_PLAN), 1) != 0 { return BUSY_PLAN }
     atomic_store_u32(builtin.lossy_to[usize](worker + READING_PLAN), 1, .SeqCst)
-    return active_site(stub)
+    return active_lease(stub)
 }
 
 fn leave_plan(worker: i64) -> void {
@@ -126,19 +144,20 @@ fn leave_plan(worker: i64) -> void {
 }
 
 pub fn tick_native_worker(stub: i64, id: u32) -> void {
-    if atomic_load_u32(builtin.lossy_to[usize](stub.wrapping_add(ACTIVE_SITE)), .Relaxed) == 0 { return }
-    tick_active_worker(stub, id)
+    if atomic_load_u64(builtin.lossy_to[usize](stub.wrapping_add(ACTIVE_LEASE)), .Relaxed) == 0 { return }
+    tick_active_worker(stub, id, 0)
 }
 
 @cold
 @inline(never)
-fn tick_active_worker(stub: i64, id: u32) -> void {
+fn tick_active_worker(stub: i64, id: u32, expected: u64) -> void {
     if id >= worker_count(stub) { return }
     let worker = worker_address(stub, id)
-    let site = enter_plan(stub,worker)
-    if site == 0xffffffff { return }
-    if site != 0 && native_now(stub) >= unsafe { ptr_load[u64](stub + EXPIRES, 0) } {
-        publish_site(stub, 0)
+    let current = enter_plan(stub, worker)
+    if current == BUSY_PLAN { return }
+    if current != 0 && (expected == 0 || current == expected) &&
+       native_now(stub) >= unsafe { ptr_load[u64](stub + EXPIRES, 0) } {
+        clear_lease_if(stub, current)
     }
     leave_plan(worker)
 }
@@ -148,13 +167,13 @@ fn ring_slot(stub: i64, capacity: u32, worker: u32, sequence: u32) -> i64 {
     return unsafe { ptr_load[i64](stub + RINGS, 0) } + builtin.to[i64](index) * 64
 }
 
-fn emit_to_ring(stub: i64, worker: i64, id: u32, initial_event: NativeEvent) -> u32 {
+fn emit_to_ring(stub: i64, worker: i64, id: u32, lease: u64, initial_event: NativeEvent) -> u32 {
     let mut event = initial_event
     let attempts = unsafe { ptr_load[u32](worker + ATTEMPTS, 0) }
     if attempts == 0 { return INACTIVE }
     event.mono_ns = native_now(stub)
     if event.mono_ns >= unsafe { ptr_load[u64](stub + EXPIRES, 0) } {
-        publish_site(stub, 0)
+        clear_lease_if(stub, lease)
         return INACTIVE
     }
     let cost = builtin.to[u64](unsafe { ptr_load[u32](worker+PLAN_UNITS,0) })
@@ -200,30 +219,28 @@ fn emit_to_ring(stub: i64, worker: i64, id: u32, initial_event: NativeEvent) -> 
     return RECORDED
 }
 
-pub fn emit_active_event(stub: i64, id: u32, event: NativeEvent, site: u32) -> u32 {
-    if site != event.site_id || id >= worker_count(stub) { return INACTIVE }
-    // Pair with lease publication before checking the reset worker budget.
-    atomic_fence_acq_rel()
+pub fn emit_active_event(stub: i64, id: u32, event: NativeEvent, lease: u64) -> u32 {
+    if lease == 0 || lease_site(lease) != event.site_id || id >= worker_count(stub) { return INACTIVE }
     let worker = worker_address(stub, id)
-    if worker_exhausted(worker) { return THROTTLED }
-    let current = enter_plan(stub,worker)
-    if current == 0xffffffff { return THROTTLED }
-    let result = if current != 0 && current == event.site_id { emit_to_ring(stub, worker, id, event) } else { INACTIVE }
+    let current = enter_plan(stub, worker)
+    if current == BUSY_PLAN { return THROTTLED }
+    let result = if current == lease {
+        if worker_exhausted(worker) { THROTTLED } else { emit_to_ring(stub, worker, id, lease, event) }
+    } else { INACTIVE }
     leave_plan(worker)
     return result
 }
 
-pub fn emit_tagged_active_event(stub: i64, worker: i64, tag: i64, site_id: u32) -> u32 {
-    if worker < 0 || worker >= builtin.to[i64](worker_count(stub)) { return INACTIVE }
+pub fn emit_tagged_active_event(stub: i64, worker: i64, tag: i64, site_id: u32, lease: u64) -> u32 {
+    if lease == 0 || worker < 0 || worker >= builtin.to[i64](worker_count(stub)) { return INACTIVE }
     let id = builtin.lossy_to[u32](worker)
-    tick_active_worker(stub, id)
-    let site = active_site(stub)
-    if site == 0 || site != site_id { return INACTIVE }
+    tick_active_worker(stub, id, lease)
+    if lease_site(lease) != site_id { return INACTIVE }
     let event = NativeEvent {
         mono_ns: 0, entity_id: builtin.lossy_to[u64](tag), request_tag: builtin.lossy_to[u64](tag),
         generation: 1, site_id: site_id, worker_id: 0, event_kind: 0, flags: 0, fields: [tag, worker, 1],
     }
-    return emit_active_event(stub, id, event, site)
+    return emit_active_event(stub, id, event, lease)
 }
 
 pub struct NativeReadWindow {

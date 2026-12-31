@@ -11,7 +11,7 @@ for mode in c99 address thread; do
         thread) kflags=--sanitize=thread cflags=-fsanitize=thread ;;
     esac
     "$k" build runtime/obs/c_abi_exports.kova --emit-obj --export-only --release $kflags -o "$b/vm-$mode.o"
-    "${CC:-clang}" -std=c99 -O1 -g -fno-omit-frame-pointer -pthread $cflags -Iruntime/abi/include \
+    "${CC:-clang}" -std=c99 -DKEEL_OBS_TEST_CAPTURE -O1 -g -fno-omit-frame-pointer -pthread $cflags -Iruntime/abi/include \
         runtime/native/rt_obs_stub.c tests/obs053/s6/native.c "$b/vm-$mode.o" -o "$b/native-$mode"
     "$b/native-$mode"
 done
