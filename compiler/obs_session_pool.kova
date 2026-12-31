@@ -166,3 +166,80 @@ impl ObsdSessions {
         self.monitor.destroy(); __free_state(self.slots)
     }
 }
+
+pub struct RequestBudget {
+    pub deadline_ns: u64, pub max_response_bytes: u32, pub remaining_pages: u32,
+    pub remaining_targets: u32, pub request_class: u8,
+}
+const OBS_INTERACTIVE: u8 = 0
+const OBS_CAPTURE: u8 = 1
+const OBS_BULK: u8 = 2
+const OBS_CONTROL: u8 = 3
+
+// Only these small descriptors cross workers. Each payload has one fixed
+// 64 KiB slot. CN is read again from the authenticated handle on the receiver.
+struct ObsdRequest { handle: i64, opcode: i64, flags: u32, id: u64, status: i64, length: i64, budget: RequestBudget, }
+struct ObsdRoutes {
+    interactive: i64, capture: i64, bulk: i64, control: i64, requests: i64, payloads: i64,
+}
+impl ObsdRoutes {
+    fn lane(self, kind: u8) -> i64 {
+        if kind == OBS_CAPTURE { return self.capture }
+        if kind == OBS_BULK { return self.bulk }
+        if kind == OBS_CONTROL { return self.control }
+        return self.interactive
+    }
+    fn destroy(self) {
+        obsd_lane_join(self.control, -1)
+        obsd_lane_join(self.capture, -1)
+        obsd_lane_join(self.bulk, -1)
+        obsd_lane_join(self.interactive, -1)
+        __free_state(self.requests); __free_state(self.payloads)
+    }
+}
+
+// Active mailboxes are keyed by the pinned native socket. Only mutations
+// contend with mutations, and only snapshots contend with snapshots. Polling
+// and public manifests never hold either permit.
+struct ObsdPermit { device: u64, inode: u64, mutation: bool, active: bool, }
+struct ObsdTargets { monitor: ObsdMonitor, permits: i64, }
+fn obsd_targets() -> ObsdTargets {
+    let permits = __alloc_state(64 * builtin.size_of[ObsdPermit]())
+    assert_msg(permits != 0, "obsd mailboxes")
+    for i in 0..64 {
+        unsafe { ptr_store[ObsdPermit](permits, i, ObsdPermit { device: 0, inode: 0, mutation: false, active: false }) }
+    }
+    return ObsdTargets { monitor: obsd_monitor(), permits: permits }
+}
+impl ObsdTargets {
+    fn acquire(self, device: u64, inode: u64, opcode: i64, until: u64) -> i64 {
+        if opcode == 1 || opcode == 7 { return -1 }
+        let mutation = opcode == 3 || opcode == 6
+        self.monitor.lock(); defer self.monitor.unlock()
+        while obsd_now() < until {
+            let mut available = -1
+            for i in 0..64 {
+                let permit = unsafe { ptr_load[ObsdPermit](self.permits, i) }
+                if !permit.active { available = i; continue }
+                if permit.device == device && permit.inode == inode && permit.mutation == mutation {
+                    available = -1
+                    break
+                }
+            }
+            if available >= 0 {
+                unsafe { ptr_store[ObsdPermit](self.permits, available, ObsdPermit {
+                    device: device, inode: inode, mutation: mutation, active: true }) }
+                return available
+            }
+            self.monitor.wait(until)
+        }
+        return -2
+    }
+    fn release(self, index: i64) {
+        if index < 0 { return }
+        self.monitor.lock(); defer self.monitor.unlock()
+        unsafe { ptr_store[ObsdPermit](self.permits, index, ObsdPermit { device: 0, inode: 0, mutation: false, active: false }) }
+        self.monitor.wake()
+    }
+    fn destroy(self) { self.monitor.destroy(); __free_state(self.permits) }
+}

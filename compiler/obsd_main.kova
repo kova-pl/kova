@@ -219,7 +219,8 @@ fn obsd_route_once(move config: ObsServerConfig, peer: String, mut request: ObsF
     defer obs_server_destroy(move server)
     return Ok(kova_obs_server_route(mut server, peer, mut request, maximum))
 }
-fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, mut request: ObsFrame, deadline: u64) -> Option[ObsFrame] {
+fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, mut request: ObsFrame, deadline: u64, targets: ObsdTargets) -> Option[ObsFrame] {
+    let Some(permission) = obsd_authorize(peer) else { return None }
     let id = ObsRequestId { opcode: request.opcode, request_id: request.request_id }
     let exchange: fn(String, ObsFrame) -> Option[ObsFrame] = |name: String, frame: ObsFrame| -> Option[ObsFrame] {
         let exchange_deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000
@@ -233,8 +234,12 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, m
         let _logged = audit(obs_server_audit_record(peer, "", id, obs_status_name(status)))
         return obs_server_reply(id, status)
     }
+    if !obs_server_allowed(permission, request.opcode) { return finish(OBS_DENIED) }
     if request.flags == OBS_SERVER_CLUSTER_OVERVIEW {
-        let mut discovery = obsd_discover(directory, options.max_instances) catch { return finish(OBS_UNAVAILABLE) }; defer discovery.names.drop()
+        targets.monitor.lock()
+        let found = obsd_discover(directory, options.max_instances)
+        targets.monitor.unlock()
+        let mut discovery = move found catch { return finish(OBS_UNAVAILABLE) }; defer discovery.names.drop()
         return obs_server_catalog(mut config, mut discovery, peer, mut request, options.max_tokens, deadline)
     }
     if request.flags != OBS_SERVER_INSTANCE_ROUTE || request.payload.len() < 2 { return finish(OBS_BAD_REQUEST) }
@@ -242,6 +247,10 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, m
     let bytes = request.payload.slice_copy(1, 1 + size) catch { return None }; defer bytes.drop()
     let name = bytes.to_str() catch { return finish(OBS_BAD_REQUEST) }
     if !obs_server_instance(name) { return finish(OBS_BAD_REQUEST) }
+    let Some(move socket) = obsd_socket_identity(directory, name) else { return finish(OBS_UNAVAILABLE) }
+    let permit = targets.acquire(obs_read_le(socket.as_slice(), 0, 8), obs_read_le(socket.as_slice(), 8, 8), request.opcode, deadline)
+    if permit == -2 { return finish(OBS_UNAVAILABLE) }
+    defer targets.release(permit)
     let mut empty = Bytes.try_with_capacity(0) catch { return None }
     let mut manifest_req = ObsFrame { opcode: 1, flags: 0, request_id: request.request_id, status: OBS_OK, payload: move empty }
     let Some(move manifest) = kova_obs_server_dispatch(name, mut manifest_req, options.max_tokens, exchange) else { return finish(OBS_UNAVAILABLE) }; defer manifest.payload.drop()
@@ -253,12 +262,33 @@ fn obsd_accept_recoverable(error: ObsMtlsErr) -> bool {
     return error == ObsMtlsErr.Idle || error == ObsMtlsErr.AcceptRetry || error == ObsMtlsErr.Rejected || error == ObsMtlsErr.Identity
 }
 struct ObsdService {
-    sessions: ObsdSessions, directory: ObsdDirectory, options: ObsdOptions, routing: ObsdMonitor,
+    sessions: ObsdSessions, directory: ObsdDirectory, options: ObsdOptions, targets: ObsdTargets, routes: ObsdRoutes,
+}
+extern "C" fn memcpy(dst: i64, src: i64, n: i64) -> i64
+fn obsd_budget(request: ObsFrame, expires: u64) -> RequestBudget {
+    let mut kind = OBS_INTERACTIVE
+    if request.opcode >= 3 && request.opcode <= 5 { kind = OBS_CAPTURE }
+    if request.opcode == 6 { kind = OBS_CONTROL }
+    if request.opcode == 7 {
+        let body = 1 + builtin.lossy_to[i64](obs_read_le(request.payload.as_slice(), 0, 1))
+        let page = obs_read_le(request.payload.as_slice(), body + 76, 4)
+        if page == 0 || page > 4 { kind = OBS_BULK }
+    }
+    let duration: u64 = if kind == OBS_INTERACTIVE { 250000000 } else { if kind == OBS_BULK { 5000000000 } else { 1000000000 } }
+    let until = obsd_now() + duration
+    return RequestBudget { request_class: kind, deadline_ns: if until < expires { until } else { expires },
+        max_response_bytes: 65536, remaining_pages: 1, remaining_targets: if request.flags == OBS_SERVER_CLUSTER_OVERVIEW { 64 } else { 1 } }
+}
+fn obsd_overload(mut session: ObsMtlsSession, opcode: i64, id: u64, until: u64) {
+    let payload = Bytes.from_str("{\"error\":\"overload\"}") catch { return }
+    let mut reply = ObsFrame { opcode: opcode, flags: 0, request_id: id, status: OBS_UNAVAILABLE, payload: move payload }
+    obs_mtls_send(mut session, mut reply, until) catch { return }
 }
 fn obsd_handshake(context: i64, token: SessionToken, cancel: bool) {
     let service = unsafe { ptr_load[ObsdService](context, 0) }
     let Some(slot) = service.sessions.lookup(token) else { return }
-    defer service.sessions.release(token)
+    let mut transferred = false
+    defer { if !transferred { service.sessions.release(token) } }
     let now = obsd_now()
     if cancel || now >= slot.expires { unsafe { keel_tcp_close(slot.stream) }; return }
     let deadline = if now + 1000000000 < slot.expires { now + 1000000000 } else { slot.expires }
@@ -266,13 +296,44 @@ fn obsd_handshake(context: i64, token: SessionToken, cancel: bool) {
     defer obs_mtls_session_destroy(mut session)
     let mut request = obs_mtls_receive(mut session, deadline) catch { return }
     defer request.payload.drop()
-    // Serialize the shared directory cursor until routing owns distinct lanes.
-    service.routing.lock()
-    let response = obsd_dispatch(service.directory, service.options, session.peer_cn, mut request, slot.expires)
-    service.routing.unlock()
-    let Some(move reply_owner) = move response else { return }
-    let mut reply = move reply_owner
-    obs_mtls_send(mut session, mut reply, slot.expires) catch { return }
+    let Some(_permission) = obsd_authorize(session.peer_cn) else { return }
+    let budget = obsd_budget(request, slot.expires)
+    let index = builtin.to[i64](token.slot)
+    let handle = session.handle.index_get(0)
+    let length = request.payload.len()
+    if length > 0 {
+        let _ = unsafe { memcpy(service.routes.payloads + index * 65536, builtin.lossy_to[i64](builtin.addr(request.payload.as_mut_ptr())), length) }
+    }
+    unsafe { ptr_store[ObsdRequest](service.routes.requests, index, ObsdRequest { handle: handle,
+        opcode: request.opcode, flags: request.flags, id: request.request_id, status: request.status, length: length, budget: budget }) }
+    // Detach before publication. A fast consumer may close and recycle this
+    // slot as soon as the lane mutex is released.
+    let _ = session.handle.set(0, 0)
+    if obsd_submit(service.routes.lane(budget.request_class), token) { transferred = true; return }
+    let _ = session.handle.set(0, handle)
+    obsd_overload(mut session, request.opcode, request.request_id, budget.deadline_ns)
+}
+fn obsd_request(context: i64, token: SessionToken, cancel: bool) {
+    let service = unsafe { ptr_load[ObsdService](context, 0) }
+    let Some(slot) = service.sessions.lookup(token) else { return }
+    defer service.sessions.release(token)
+    let index = builtin.to[i64](token.slot)
+    let job = unsafe { ptr_load[ObsdRequest](service.routes.requests, index) }
+    let mut session = obs_mtls_session(job.handle, true) catch { return }
+    defer obs_mtls_session_destroy(mut session)
+    if cancel { return }
+    let until = job.budget.deadline_ns
+    if obsd_now() >= until { obsd_overload(mut session, job.opcode, job.id, slot.expires); return }
+    let mut payload = Bytes.try_with_capacity(job.length) catch { return }
+    if job.length > 0 {
+        let _ = unsafe { memcpy(builtin.lossy_to[i64](builtin.addr(payload.as_mut_ptr())), service.routes.payloads + index * 65536, job.length) }
+        payload.set_len(job.length)
+    }
+    let mut request = ObsFrame { opcode: job.opcode, flags: job.flags, status: job.status, request_id: job.id, payload: move payload }
+    let Some(move owner) = obsd_dispatch(service.directory, service.options, session.peer_cn, mut request, until, service.targets) else { return }
+    let mut reply = move owner
+    if reply.payload.len() > builtin.to[i64](job.budget.max_response_bytes) { return }
+    obs_mtls_send(mut session, mut reply, until) catch { return }
 }
 fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: ObsdOptions, watcher: i64) -> i64 {
     let limits = obsd_pool_defaults()
@@ -283,9 +344,19 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     if context == 0 { return 1 }
     defer __free_state(context)
     let sessions = obsd_sessions(builtin.to[i64](limits.sessions)); defer sessions.destroy()
-    let routing = obsd_monitor(); defer routing.destroy()
-    unsafe { ptr_store[ObsdService](context, 0, ObsdService { sessions: sessions, directory: directory, options: options, routing: routing }) }
-    let handshakes = obsd_lane(builtin.to[i64](limits.handshakes), sessions.count, context, 8388608, obsd_handshake)
+    let targets = obsd_targets(); defer targets.destroy()
+    let routes = ObsdRoutes {
+        interactive: obsd_lane(builtin.to[i64](limits.interactive_workers), 32, context, 8388608, obsd_request),
+        capture: obsd_lane(builtin.to[i64](limits.capture_workers) - 1, 11, context, 8388608, obsd_request),
+        control: obsd_lane(1, 1, context, 8388608, obsd_request),
+        bulk: obsd_lane(builtin.to[i64](limits.bulk_workers), 6, context, 8388608, obsd_request),
+        requests: __alloc_state(sessions.count * builtin.size_of[ObsdRequest]()), payloads: __alloc_state(sessions.count * 65536),
+    }
+    defer routes.destroy()
+    if routes.interactive == 0 || routes.capture == 0 || routes.control == 0 || routes.bulk == 0 ||
+        routes.requests == 0 || routes.payloads == 0 { return 1 }
+    unsafe { ptr_store[ObsdService](context, 0, ObsdService { sessions: sessions, directory: directory, options: options, routes: routes, targets: targets }) }
+    let handshakes = obsd_lane(builtin.to[i64](limits.handshakes), sessions.count, context, limits.session_bytes, obsd_handshake)
     if handshakes == 0 { return 1 }
     defer obsd_lane_join(handshakes, -1)
     while true {
