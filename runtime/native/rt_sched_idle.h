@@ -11,7 +11,7 @@ struct keel_sched_idle {
     _Alignas(64) _Atomic uint32_t word;
     uint32_t generation;
     bool waited, spin_enabled, woke, redirect_pending;
-    bool is_searching, in_sleep_mask;
+    bool is_searching, in_sleep_mask, was_last_searcher;
     unsigned misses;
     uint64_t dispatches;
     _Atomic uint64_t successful_spins, empty_spins, wake_calls, empty_wakeups, parks;

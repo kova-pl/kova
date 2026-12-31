@@ -332,6 +332,7 @@ bool kova_sched_idle_cancel_for_loop(ws_worker_t* worker);
 bool kova_sched_idle_try_search(ws_worker_t* worker);
 void kova_sched_idle_stop_searching(ws_worker_t* worker);
 void kova_sched_idle_leave_search_for_work(ws_worker_t* worker);
+bool kova_sched_idle_take_was_last_searcher(ws_worker_t* worker);
 uint64_t kova_sched_idle_state_load(const ready_sched_t* sched);
 uint64_t kova_sched_idle_linear_scans(const ready_sched_t* sched);
 void kova_sched_idle_destroy(ws_worker_t* worker);

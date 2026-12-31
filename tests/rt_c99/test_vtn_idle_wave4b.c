@@ -167,7 +167,17 @@ static void test_batch_inject_fairness(void) {
 /* ============================================================
  * 3. EWMA adaptive global-queue poll interval bounds
  * ============================================================ */
+static _Atomic uint32_t g_ewma_sampled_iv;
+
 static void ewma_short_fn(void* arg) {
+    atomic_fetch_add_explicit((_Atomic uint64_t*)arg, 1u, memory_order_release);
+}
+
+static void ewma_sample_fn(void* arg) {
+    ws_worker_t* cw = kova_sched_active_worker();
+    if (cw) {
+        atomic_store_explicit(&g_ewma_sampled_iv, cw->global_poll_interval, memory_order_release);
+    }
     atomic_fetch_add_explicit((_Atomic uint64_t*)arg, 1u, memory_order_release);
 }
 
@@ -180,23 +190,29 @@ static void ewma_long_fn(void* arg) {
 static void test_ewma_adaptive_poll(void) {
     keel_ws_sched_t* pool = keel_ws_sched_create(1, 0);
     CHECK(pool != NULL);
-    ws_worker_t* w = &pool->ready.workers[0];
-    CHECK(w->global_poll_interval == KOVA_GLOBAL_POLL_INIT);
+    atomic_store_explicit(&g_ewma_sampled_iv, 0u, memory_order_release);
 
     _Atomic uint64_t done = 0u;
+    CHECK(keel_ws_sched_spawn(pool, ewma_sample_fn, &done) == KEEL_SPAWN_OK);
+    CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 10000000000ULL));
+    CHECK(atomic_load_explicit(&g_ewma_sampled_iv, memory_order_acquire) == KOVA_GLOBAL_POLL_INIT);
+
+    atomic_store(&done, 0u);
     for (int i = 0; i < 600; ++i) {
         CHECK(keel_ws_sched_spawn(pool, ewma_short_fn, &done) == KEEL_SPAWN_OK);
     }
+    CHECK(keel_ws_sched_spawn(pool, ewma_sample_fn, &done) == KEEL_SPAWN_OK);
     CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 10000000000ULL));
-    uint32_t short_iv = w->global_poll_interval;
+    uint32_t short_iv = atomic_load_explicit(&g_ewma_sampled_iv, memory_order_acquire);
     CHECK(short_iv >= KOVA_GLOBAL_POLL_MIN && short_iv <= KOVA_GLOBAL_POLL_MAX);
 
     atomic_store(&done, 0u);
     for (int i = 0; i < 400; ++i) {
         CHECK(keel_ws_sched_spawn(pool, ewma_long_fn, &done) == KEEL_SPAWN_OK);
     }
+    CHECK(keel_ws_sched_spawn(pool, ewma_sample_fn, &done) == KEEL_SPAWN_OK);
     CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 10000000000ULL));
-    uint32_t long_iv = w->global_poll_interval;
+    uint32_t long_iv = atomic_load_explicit(&g_ewma_sampled_iv, memory_order_acquire);
     CHECK(long_iv >= KOVA_GLOBAL_POLL_MIN && long_iv <= KOVA_GLOBAL_POLL_MAX);
     CHECK(long_iv <= short_iv);
     keel_ws_sched_destroy(pool);
@@ -320,6 +336,169 @@ static void test_sysmon_and_edf_compat(void) {
     printf("  [OK] sysmon_and_edf_compat\n");
 }
 
+/* ============================================================
+ * 7. R1 Regression: P0-1 final-probe last-searcher handoff (W=2)
+ * ============================================================ */
+typedef struct {
+    keel_ws_sched_t* pool;
+    _Atomic bool task2_ran;
+    _Atomic uint64_t done;
+} p01_ctx_t;
+
+static void p01_task2(void* arg) {
+    p01_ctx_t* ctx = (p01_ctx_t*)arg;
+    atomic_store_explicit(&ctx->task2_ran, true, memory_order_release);
+    atomic_fetch_add_explicit(&ctx->done, 1u, memory_order_release);
+}
+
+static void p01_task1(void* arg) {
+    p01_ctx_t* ctx = (p01_ctx_t*)arg;
+    uint64_t limit = keel_monotonic_now_ns() + 3000000000ULL;
+    while (!atomic_load_explicit(&ctx->task2_ran, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    atomic_fetch_add_explicit(&ctx->done, 1u, memory_order_release);
+}
+
+static void p01_driver(void* arg) {
+    p01_ctx_t* ctx = (p01_ctx_t*)arg;
+    ws_worker_t* self = kova_sched_active_worker();
+    ws_worker_t* peer = &ctx->pool->ready.workers[1u - self->index];
+    uint64_t limit = keel_monotonic_now_ns() + 3000000000ULL;
+    /* Wait until peer is genuinely parked in sleeping_mask. */
+    while (!(kova_sched_idle_state_load(&ctx->pool->ready) & (1ULL << peer->index))) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    /* Acquire sole search token, inject task #2 (producer skips wake because
+     * num_searching == 1), then enter prepare() (drops 1 -> 0). This mirrors
+     * self taking task #1 on its final probe without waking peer, then
+     * blocking on task #2. */
+    CHECK(kova_sched_idle_try_search(self));
+    CHECK(keel_ws_sched_spawn(ctx->pool, p01_task2, ctx) == KEEL_SPAWN_OK);
+    uint32_t epoch = kova_sched_idle_prepare(self);
+    (void)epoch;
+    CHECK(self->idle->was_last_searcher);
+    /* Simulate final probe returning task #1 without waking peer. */
+    bool last = self->idle->was_last_searcher;
+    self->idle->was_last_searcher = false;
+    (void)kova_sched_idle_cancel_for_loop(self);
+    if (last) {
+        uint64_t s = kova_sched_idle_state_load(&ctx->pool->ready);
+        if (KOVA_IDLE_SEARCHING(s) == 0u && KOVA_IDLE_SLEEPING(s) > 0u) {
+            kova_sched_idle_publish(&ctx->pool->ready, NULL, false);
+        }
+    }
+    kova_sched_idle_leave_search_for_work(self);
+    /* Now execute task #1 (blocks on task #2) — peer MUST wake and run task #2! */
+    p01_task1(ctx);
+}
+
+static void test_p0_1_final_probe_last_searcher_handoff(void) {
+    /* Also run the exact end-to-end 2-task blocking dependency on W=2. */
+    for (int round = 0; round < 32; ++round) {
+        keel_ws_sched_t* pool = keel_ws_sched_create(2, 0);
+        CHECK(pool != NULL);
+        p01_ctx_t ctx = {.pool = pool};
+        atomic_init(&ctx.task2_ran, false);
+        atomic_init(&ctx.done, 0u);
+        CHECK(keel_ws_sched_spawn(pool, p01_driver, &ctx) == KEEL_SPAWN_OK);
+        CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 5000000000ULL));
+        CHECK(atomic_load(&ctx.task2_ran));
+        CHECK(atomic_load(&ctx.done) == 2u);
+        check_idle_invariants(&pool->ready);
+        keel_ws_sched_destroy(pool);
+    }
+    printf("  [OK] p0_1_final_probe_last_searcher_handoff (32 rounds)\n");
+}
+
+/* ============================================================
+ * 8. R1 Regression: P0-2 help_one miss replacement wake (W=2)
+ * ============================================================ */
+typedef struct {
+    keel_ws_sched_t* pool;
+    _Atomic bool ran_on_peer;
+} p02_ctx_t;
+
+static void p02_peer_task(void* arg) {
+    p02_ctx_t* ctx = (p02_ctx_t*)arg;
+    atomic_store_explicit(&ctx->ran_on_peer, true, memory_order_release);
+}
+
+static void p02_holder(void* arg) {
+    p02_ctx_t* ctx = (p02_ctx_t*)arg;
+    ws_worker_t* self = kova_sched_active_worker();
+    ws_worker_t* peer = &ctx->pool->ready.workers[1u - self->index];
+    uint64_t limit = keel_monotonic_now_ns() + 3000000000ULL;
+    while (!(kova_sched_idle_state_load(&ctx->pool->ready) & (1ULL << peer->index))) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    /* Acquire sole search token, inject work (publish skips wake since
+     * num_searching == 1), then release via leave_search_for_work (matching
+     * kova_sched_help_one miss path). Peer MUST wake while self blocks! */
+    CHECK(kova_sched_idle_try_search(self));
+    CHECK(keel_ws_sched_spawn(ctx->pool, p02_peer_task, ctx) == KEEL_SPAWN_OK);
+    kova_sched_idle_leave_search_for_work(self);
+    while (!atomic_load_explicit(&ctx->ran_on_peer, memory_order_acquire)) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+}
+
+static void test_p0_2_help_one_miss_replacement_wake(void) {
+    for (int round = 0; round < 32; ++round) {
+        keel_ws_sched_t* pool = keel_ws_sched_create(2, 0);
+        CHECK(pool != NULL);
+        p02_ctx_t ctx = {.pool = pool};
+        atomic_init(&ctx.ran_on_peer, false);
+        CHECK(keel_ws_sched_spawn(pool, p02_holder, &ctx) == KEEL_SPAWN_OK);
+        CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 5000000000ULL));
+        CHECK(atomic_load(&ctx.ran_on_peer));
+        check_idle_invariants(&pool->ready);
+        keel_ws_sched_destroy(pool);
+    }
+    printf("  [OK] p0_2_help_one_miss_replacement_wake (32 rounds)\n");
+}
+
+/* ============================================================
+ * 9. R1 Regression: P0-3 compensation spare must NOT clear victim sleep bit
+ * ============================================================ */
+static void test_p0_3_compensation_spare_targeted_wake(void) {
+    keel_ws_sched_t* pool = keel_ws_sched_create(2, 0);
+    CHECK(pool != NULL);
+    uint64_t limit = keel_monotonic_now_ns() + 3000000000ULL;
+    while (KOVA_IDLE_SLEEPING(kova_sched_idle_state_load(&pool->ready)) < 2u) {
+        CHECK(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    ws_worker_t* victim = &pool->ready.workers[0];
+    uint64_t wakes_before = atomic_load(&victim->idle->wake_calls);
+    uint64_t state_before = kova_sched_idle_state_load(&pool->ready);
+    CHECK((state_before & 1ULL) != 0ULL);
+
+    /* Construct a stack compensation spare reusing victim->index == 0,
+     * identical to rt_sched_compensate.c. */
+    ws_worker_t spare;
+    memset(&spare, 0, sizeof(spare));
+    spare.sched = &pool->ready;
+    spare.index = victim->index;
+    CHECK(kova_sched_idle_init(&spare));
+
+    kova_sched_idle_publish(&pool->ready, &spare, true);
+    uint64_t state_after = kova_sched_idle_state_load(&pool->ready);
+    /* Victim's sleep bit MUST stay intact and victim MUST NOT be woken! */
+    CHECK((state_after & 1ULL) != 0ULL);
+    CHECK(KOVA_IDLE_SLEEPING(state_after) == KOVA_IDLE_SLEEPING(state_before));
+    CHECK(atomic_load(&victim->idle->wake_calls) == wakes_before);
+    check_idle_invariants(&pool->ready);
+
+    kova_sched_idle_destroy(&spare);
+    keel_ws_sched_destroy(pool);
+    printf("  [OK] p0_3_compensation_spare_targeted_wake\n");
+}
+
 int main(void) {
     printf("test_vtn_idle_wave4b:\n");
     test_sparse_wake_torture(2, 100000u);
@@ -330,6 +509,9 @@ int main(void) {
     test_shutdown_modes();
     test_zero_lock_miss_path();
     test_sysmon_and_edf_compat();
+    test_p0_1_final_probe_last_searcher_handoff();
+    test_p0_2_help_one_miss_replacement_wake();
+    test_p0_3_compensation_spare_targeted_wake();
     printf("ALL test_vtn_idle_wave4b PASS\n");
     return 0;
 }

@@ -984,8 +984,18 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker) {
             kova_sched_idle_wait(worker, epoch, kova_sched_obs_wait_deadline(&worker->obs, deadline));
             atomic_store_explicit(&worker->sleeping, false, memory_order_relaxed);
         }
+        bool last_searcher = kova_sched_idle_take_was_last_searcher(worker);
         (void)kova_sched_idle_cancel_for_loop(worker);
         if (task) {
+            /* P0-1 fix: if prepare() dropped the sole search token (1 -> 0) and
+             * our final probe found work (leaving potentially more work queued),
+             * wake a replacement sleeper before dispatching. */
+            if (last_searcher) {
+                uint64_t s = kova_sched_idle_state_load(sched);
+                if (KOVA_IDLE_SEARCHING(s) == 0u && KOVA_IDLE_SLEEPING(s) > 0u) {
+                    kova_sched_idle_publish(sched, NULL, false);
+                }
+            }
             kova_sched_idle_leave_search_for_work(worker);
             worker_count_dispatch(worker, stolen);
             return task;
@@ -1136,8 +1146,9 @@ bool kova_sched_help_one(void) {
     bool saturated = atomic_load_explicit(&sched->native_workers, memory_order_relaxed) == sched->num_workers;
     ready_task_t* task = worker ? worker_take(worker, &stolen, saturated, false) : kova_sched_local_take(sched);
     if (worker) {
-        if (task) kova_sched_idle_leave_search_for_work(worker);
-        else kova_sched_idle_stop_searching(worker);
+        /* P0-2 fix: always perform last-searcher handoff on both hit AND miss
+         * so help_one() never silently drops the sole search token. */
+        kova_sched_idle_leave_search_for_work(worker);
     }
     if (!task) {
         void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
