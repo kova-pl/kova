@@ -1,13 +1,16 @@
 //! Structured CBPIR lowering for Windows AMD64.
 package stage1.direct_x86_64.win64_body
 
+import stage1.direct_common.direct_pgo.{arm_order, ColdRange, guided_layout, record_cold}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, StructPhysicalField, TaggedArg, direct_shard_contains, enum_tag_size,
 }
 import stage1.direct_common.direct_obj.{
     ObjUnit,
 }
+import stage1.direct_x86_64.x64_cfg.{x64_place_cold, x64_relax}
 import stage1.direct_common.direct_types.{
+    NativePlan,
     DirectAbi, DirectError, DirectLowerOptions, align_up, i64_to_u32,
     str_starts_with_ascii, u32_to_i64,
 }
@@ -75,6 +78,8 @@ struct Win64Binding {
 }
 
 struct Win64Body {
+    profile: Option[NativePlan],
+    cold: DomainVec[ColdRange],
     cur: CbpirCursor,
     unit: ObjUnit,
     code: X64CodeBuf,
@@ -384,6 +389,17 @@ fn block(b: Win64Body, id: u32) -> Result[Win64Slot, DirectError] {
     let tail = value(b, row.tail_inst)?
     while b.locals.len() > depth { let _ = b.locals.pop() }
     return Ok(tail)
+}
+
+fn entry_terminated(b: Win64Body) -> Result[bool, DirectError] {
+    let row = b.cur.block_row(u32_to_i64(b.pod.blocks_start) + u32_to_i64(b.pod.entry_block))?
+    let last = if row.tail_inst != CBPIR_NONE {
+        result_index(b.values, row.tail_inst)
+    } else if row.insts_len != 0 {
+        u32_to_i64(b.cur.extra_at(u32_to_i64(row.insts_start) + u32_to_i64(row.insts_len) - 1)?)
+    } else { return Ok(false) }
+    let op = (b.cur.inst_row(u32_to_i64(b.pod.insts_start) + last)?).opcode
+    return Ok(op == CBPIR_OP_RETURN || op == CBPIR_OP_UNREACHABLE)
 }
 
 fn win64_trap_if(b: Win64Body, fault: X64Cond, kind: u64, message: String) -> Result[void, DirectError] {
@@ -902,17 +918,25 @@ fn instruction(b: Win64Body, idx: i64) -> Result[Win64Slot, DirectError] {
         let end = c.new_label()
         load(c, a, cond)
         c.cmp_ri(a, 0, 64)
-        c.jcc_label(X64Cond.E, no)
-        let yes_val = if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_AUX_A) != 0 {
-            value(b, ins.op1)?
-        } else { block(b, ins.op1)? }
+        let layout = arm_order(b.profile, b.pod.fn_id, i64_to_u32(idx), ins.op1, ins.op2)
+        c.jcc_label(if layout.inverted { X64Cond.Ne } else { X64Cond.E }, no)
+        let first_flag = if layout.inverted { CBPIR_IF_SCOPED } else { CBPIR_IF_AUX_A }
+        let second_flag = if layout.inverted { CBPIR_IF_AUX_A } else { CBPIR_IF_SCOPED }
+        let yes_val = if op == CBPIR_OP_IF_EXPR && (ins.flags & first_flag) != 0 {
+            value(b, layout.first)?
+        } else { block(b, layout.first)? }
         if dst.size > 0 && yes_val.size == dst.size { copy_bytes(c, sp, dst.off, sp, yes_val.off, dst.size) }
         c.jmp_label(end)
         c.bind_label(no)
-        let no_val = if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_SCOPED) != 0 {
-            value(b, ins.op2)?
-        } else { block(b, ins.op2)? }
+        let start = c.pos()
+        let no_val = if op == CBPIR_OP_IF_EXPR && (ins.flags & second_flag) != 0 {
+            value(b, layout.second)?
+        } else { block(b, layout.second)? }
         if dst.size > 0 && no_val.size == dst.size { copy_bytes(c, sp, dst.off, sp, no_val.off, dst.size) }
+        if layout.cold && c.pos() > start {
+            c.jmp_label(end)
+            record_cold(b.cold, start, c.pos())
+        }
         c.bind_label(end)
     } else if op == CBPIR_OP_LOG_AND || op == CBPIR_OP_LOG_OR {
         let x = value(b, ins.op0)?
@@ -1244,7 +1268,7 @@ fn finish(unit: ObjUnit, c: X64CodeBuf, plan: X64ProloguePlan, name: String, is_
     return Ok(void)
 }
 
-fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, allow_internal_weak: bool, defines_vtables: bool) -> Result[void, DirectError] {
+fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, allow_internal_weak: bool, defines_vtables: bool, profile: Option[NativePlan]) -> Result[void, DirectError] {
     supported(cur, pod.fn_id, f, allow_internal_weak)?
     let name = link_name(cur, f)?
     let ret = x64_assign_func_plan(cur, DirectAbi.Win64, f)?
@@ -1312,11 +1336,17 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod, al
     for i in 0..locals.len() {
         transfer(c, ret.param_locs.index_get(i), locals.index_get(i).slot, true, false)?
     }
-    let b = Win64Body { cur: cur, unit: unit, code: c, pod: pod, homes: homes, values: values,
+    let cold = DomainVec[ColdRange].new(); defer cold.drop()
+    let b = Win64Body { cold: cold, profile: if guided_layout(cur, pod, profile)? { profile } else { None },
+        cur: cur, unit: unit, code: c, pod: pod, homes: homes, values: values,
         locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden, failure: failure,
         allow_internal_weak: allow_internal_weak, sl_entry: (f.flags & CBPIR_FN_SL_ENTRY) != 0 }
     let _ = block(b, pod.entry_block)?
+    // Outlining inserts the cold arms between the continuation and epilogue.
+    if cold.len() > 0 && !(entry_terminated(b)?) { c.jmp_label(b.exit_label) }
+    x64_place_cold(c, cold)?
     c.bind_label(b.exit_label)
+    if b.profile.is_some() { x64_relax(c)? }
     let replica = !defines_vtables && (f.flags & CBPIR_FN_WEAK_ODR) != 0
     let local = replica || is_internal_body(cur, pod.fn_id, f, allow_internal_weak)
     finish(unit, c, plan, name, !local)?
@@ -1423,7 +1453,7 @@ pub fn win64_lower(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions, de
         let f = cur.func_row(id)?
         if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
         let allow_internal_weak = single_entry || (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0
-        function(cur, unit, f, pod, allow_internal_weak, defines_vtables) catch err {
+        function(cur, unit, f, pod, allow_internal_weak, defines_vtables, opts.pgo_plan) catch err {
             if let DirectError.Fallback(reason) = err {
                 return Err(DirectError.Fallback(reason + " in " + (cur.sym_str(f.name_sym)?)))
             }

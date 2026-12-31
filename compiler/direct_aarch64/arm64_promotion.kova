@@ -16,16 +16,17 @@
 
 package stage1.direct_aarch64.arm64_promotion
 
+import stage1.direct_common.direct_pgo.{add_score, promotion_weights}
 import stage1.direct_aarch64.arm64_abi.{kova_copy}
 import stage1.direct_aarch64.arm64_frame.{
-    arm64_fp_pair_count, arm64_gpr_pair_count,
+    arm64_promotion_cost, arm64_fp_pair_count, arm64_gpr_pair_count,
     callee_fp_dwarf, callee_fp_reg, callee_gpr_dwarf, callee_gpr_reg,
 }
 import stage1.direct_aarch64.arm64_ir.{a64_u32_i64}
 import stage1.direct_aarch64.arm64_regalloc.{LocalStorage, RegAlloc}
 import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg}
 import stage1.direct_common.direct_frame.{arm64_compact_unwind_encoding}
-import stage1.direct_common.direct_types.{DirectError, str_starts_with_ascii}
+import stage1.direct_common.direct_types.{NativePlan, DirectError, str_starts_with_ascii}
 import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_IF_AUX_A, CBPIR_IF_SCOPED,
     CBPIR_NONE,
@@ -254,7 +255,7 @@ fn add_sym_score(cands: DomainVec[PromoCand], sym_map: Option[DomainMap[u32, i64
     let idx = get_or_add_sym_cand(cands, sym_map, sym)
     let mut c = cands
     let mut e = c.index_get(idx)
-    e.score += delta
+    e.score = add_score(e.score, delta)
     c.index_set(idx, e)
 }
 
@@ -528,6 +529,12 @@ fn compute_inst_depths(cur: CbpirCursor, pod: CbpirPod,
 pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirPod,
                                 is_raw_ssa: bool, large_abi: bool,
                                 result_to_inst: DomainVec[u32]) -> Result[Arm64PromotionPlan, DirectError] {
+    return analyze_arm64_profiled(cur, fd, pod, is_raw_ssa, large_abi, result_to_inst, None)
+}
+
+pub fn analyze_arm64_profiled(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirPod,
+                                is_raw_ssa: bool, large_abi: bool,
+                                result_to_inst: DomainVec[u32], profile: Option[NativePlan]) -> Result[Arm64PromotionPlan, DirectError] {
     if is_raw_ssa || pod.blocks_len == 0 || pod.insts_len == 0 {
         return Ok(Arm64PromotionPlan.empty())
     }
@@ -554,7 +561,9 @@ pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirP
     defer targs.drop()
 
     // Stage 1: Single-pass O(N) loop-depth tagging & candidate/escape analysis.
-    let inst_depth = if has_loop {
+    let weights = DomainVec[i64].new(); defer weights.drop()
+    let weighted = promotion_weights(cur, pod, profile, result_to_inst, weights)?
+    let inst_depth = if has_loop && !weighted {
         compute_inst_depths(cur, pod, result_to_inst, targs)
     } else {
         DomainVec[i32].new()
@@ -600,8 +609,8 @@ pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirP
     for i in 0..insts_len {
         let ins = cur.inst_row(insts_start + i)?
         let op = ins.opcode
-        let d: i32 = if has_loop { inst_depth.index_get(i) } else { 0 }
-        let w = loop_depth_weight(d)
+        let d: i32 = if has_loop && !weighted { inst_depth.index_get(i) } else { 0 }
+        let w = if weighted { weights.index_get(i) } else { loop_depth_weight(d) }
 
         if op == CBPIR_OP_LET {
             let sym = ins.op0
@@ -609,7 +618,7 @@ pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirP
             let mut cm = cands
             let mut e = cm.index_get(idx)
             e.decl_count += 1
-            e.score += w
+            e.score = add_score(e.score, if weighted { 2 * w } else { w })
             if !is_valid_local_name(cur, sym) {
                 e.disqualified = true
             } else {
@@ -645,7 +654,7 @@ pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirP
             if targs.len() >= 1 {
                 let t0 = targs.index_get(0)
                 if t0.tag == CBPIR_XTAG_SYM || t0.tag == CBPIR_XTAG_BINDING {
-                    add_sym_score(cands, sym_map, t0.payload, w)
+                    add_sym_score(cands, sym_map, t0.payload, if weighted { 2 * w } else { w })
                 } else {
                     disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, t0.payload)
                 }
@@ -660,7 +669,7 @@ pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirP
             if targs.len() > idx_off {
                 let tgt = targs.index_get(idx_off)
                 if tgt.tag == CBPIR_XTAG_SYM || tgt.tag == CBPIR_XTAG_BINDING {
-                    add_sym_score(cands, sym_map, tgt.payload, 2 * w)
+                    add_sym_score(cands, sym_map, tgt.payload, if weighted { 3 * w } else { 2 * w })
                 } else {
                     disqualify_place_root(cur, pod, result_to_inst, cands, sym_map, targs, tgt.payload)
                 }
@@ -694,13 +703,13 @@ pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirP
                 let sidx = resolve_inst_idx(result_to_inst, insts_len, start_id)
                 if sidx >= 0 { bind_tid = (cur.inst_row(insts_start + sidx)?).type_id }
             }
-            let body_w = loop_depth_weight(d + 1)
+            let body_w = if weighted { w } else { loop_depth_weight(d + 1) }
             if bind_sym != CBPIR_NONE {
                 let cidx = get_or_add_sym_cand(cands, sym_map, bind_sym)
                 let mut cm = cands
                 let mut e = cm.index_get(cidx)
                 e.decl_count += 1
-                e.score += 2 * body_w
+                e.score = add_score(e.score, 2 * body_w)
                 if !is_valid_local_name(cur, bind_sym) {
                     e.disqualified = true
                 } else if let Some(info) = scalar_promo_info(cur, bind_tid) {
@@ -833,6 +842,21 @@ pub fn analyze_arm64_promotions(cur: CbpirCursor, fd: CbpirFuncDecl, pod: CbpirP
                 }
             }
             continue
+        }
+    }
+
+    if weighted {
+        let mut gp: i64 = 0
+        let mut fp: i64 = 0
+        for i in 0..cands.len() {
+            let e = cands.index_get(i)
+            if e.disqualified || e.decl_count != 1 || e.type_id == CBPIR_NONE { continue }
+            if e.is_float { fp += 1 } else { gp += 1 }
+        }
+        for i in 0..cands.len() {
+            let mut e = cands.index_get(i)
+            e.score -= arm64_promotion_cost(e.is_param, e.is_float, if e.is_float { fp } else { gp })
+            let _ = cands.set(i, e)
         }
     }
 

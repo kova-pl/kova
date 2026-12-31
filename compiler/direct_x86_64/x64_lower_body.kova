@@ -12,12 +12,14 @@
 
 package stage1.direct_x86_64.x64_lower_body
 
+import stage1.direct_common.direct_pgo.{ColdRange, guided_layout, trace_order, arm_order, record_cold}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, StructPhysicalField, TaggedArg,
 }
 import stage1.direct_common.direct_obj.{ObjRelocEntry, ObjUnit}
-import stage1.direct_common.direct_types.{DirectAbi, DirectError, i64_to_u32, u32_to_i64}
+import stage1.direct_common.direct_types.{NativePlan, DirectAbi, DirectError, i64_to_u32, u32_to_i64}
 import stage1.direct_x86_64.x64_cfg.{
+    x64_place_cold, x64_relax,
     X64CfgPlan, X64CfgStats, X64ParallelCopy, X64PhiTransfer, X64Val, X64ValLoc,
     x64_emit_parallel_copies, x64_void_val,
 }
@@ -112,6 +114,8 @@ pub struct X64Place {
 }
 
 pub struct X64BodyCtx {
+    pub pgo_plan: Option[NativePlan] = None,
+    pub cold: Option[DomainVec[ColdRange]] = None,
     pub cur: CbpirCursor,
     pub unit: ObjUnit,
     pub code: X64CodeBuf,
@@ -221,6 +225,7 @@ impl X64BodyCtx {
     }
 
     pub fn destroy(self) {
+        if let Some(ranges) = self.cold { ranges.drop() }
         self.locals.drop()
         self.loops.drop()
         self.cleanups.drop()
@@ -1143,17 +1148,23 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if op == CBPIR_OP_BRANCH {
         let cond = eval_val(ctx, call_em, ins.op0)?
         if ctx.is_terminated() { return Ok(x64_void_val()) }
+        let layout = arm_order(ctx.pgo_plan, ctx.pod.fn_id, inst_local, ins.op1, ins.op2)
         let no_lbl = c.new_label()
         let end_lbl = c.new_label()
         x64_val_load_gp(c, ctx.unit, ctx.abi, cond, reg_rax())
         c.cmp_ri(reg_rax(), 0, 8)
-        c.jcc_label(X64Cond.E, no_lbl)
-        if ins.op1 != CBPIR_NONE { let _ = lower_structured_block(ctx, call_em, ins.op1, false)? }
+        c.jcc_label(if layout.inverted { X64Cond.Ne } else { X64Cond.E }, no_lbl)
+        if layout.first != CBPIR_NONE { let _ = lower_structured_block(ctx, call_em, layout.first, false)? }
         let yes_live = !ctx.is_terminated()
         if yes_live { c.jmp_label(end_lbl) }
         ctx.set_terminated(false)
         c.bind_label(no_lbl)
-        if ins.op2 != CBPIR_NONE { let _ = lower_structured_block(ctx, call_em, ins.op2, false)? }
+        let cold_start = c.pos()
+        if layout.second != CBPIR_NONE { let _ = lower_structured_block(ctx, call_em, layout.second, false)? }
+        if layout.cold && c.pos() > cold_start {
+            if !ctx.is_terminated() { c.jmp_label(end_lbl) }
+            if let Some(ranges) = ctx.cold { record_cold(ranges, cold_start, c.pos()) }
+        }
         if yes_live || !ctx.is_terminated() { ctx.set_terminated(false); c.bind_label(end_lbl) }
         return Ok(x64_void_val())
     }
@@ -1162,14 +1173,15 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         if ctx.is_terminated() { return Ok(x64_void_val()) }
         let rl = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
         let res_slot: Option[i64] = if rl.is_void { None } else { Some(ctx.frame.alloc_slot(rl.size, rl.align)) }
+        let layout = arm_order(ctx.pgo_plan, ctx.pod.fn_id, inst_local, ins.op1, ins.op2)
         let no_lbl = c.new_label()
         let end_lbl = c.new_label()
         x64_val_load_gp(c, ctx.unit, ctx.abi, cond, reg_rax())
         c.cmp_ri(reg_rax(), 0, 8)
-        c.jcc_label(X64Cond.E, no_lbl)
-        if ins.op1 != CBPIR_NONE {
-            let yv = if (ins.flags & CBPIR_IF_AUX_A) != 0 { eval_val(ctx, call_em, ins.op1)? }
-                else { lower_structured_block(ctx, call_em, ins.op1, true)? }
+        c.jcc_label(if layout.inverted { X64Cond.Ne } else { X64Cond.E }, no_lbl)
+        if layout.first != CBPIR_NONE {
+            let yv = if (ins.flags & (if layout.inverted { CBPIR_IF_SCOPED } else { CBPIR_IF_AUX_A })) != 0 { eval_val(ctx, call_em, layout.first)? }
+                else { lower_structured_block(ctx, call_em, layout.first, true)? }
             if !ctx.is_terminated() {
                 if let Some(rs) = res_slot {
                     x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, yv, rs, rl.size, rl.is_float)
@@ -1180,14 +1192,19 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         if yes_live { c.jmp_label(end_lbl) }
         ctx.set_terminated(false)
         c.bind_label(no_lbl)
-        if ins.op2 != CBPIR_NONE {
-            let nv = if (ins.flags & CBPIR_IF_SCOPED) != 0 { eval_val(ctx, call_em, ins.op2)? }
-                else { lower_structured_block(ctx, call_em, ins.op2, true)? }
+        let cold_start = c.pos()
+        if layout.second != CBPIR_NONE {
+            let nv = if (ins.flags & (if layout.inverted { CBPIR_IF_AUX_A } else { CBPIR_IF_SCOPED })) != 0 { eval_val(ctx, call_em, layout.second)? }
+                else { lower_structured_block(ctx, call_em, layout.second, true)? }
             if !ctx.is_terminated() {
                 if let Some(rs) = res_slot {
                     x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, nv, rs, rl.size, rl.is_float)
                 }
             }
+        }
+        if layout.cold && c.pos() > cold_start {
+            if !ctx.is_terminated() { c.jmp_label(end_lbl) }
+            if let Some(ranges) = ctx.cold { record_cold(ranges, cold_start, c.pos()) }
         }
         if yes_live || !ctx.is_terminated() {
             ctx.set_terminated(false)
@@ -1397,12 +1414,16 @@ pub fn x64_lower_raw_ssa_pod[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C) -> 
     }
     ctx.cfg.build_phi_index()
 
-    if ctx.pod.entry_block != 0 && u32_to_i64(ctx.pod.entry_block) < blocks_len {
+    let order = DomainVec[i64].new(); defer order.drop()
+    trace_order(cur, ctx.pod, ctx.pgo_plan, order)?
+    if order.len() == 0 && ctx.pod.entry_block != 0 && u32_to_i64(ctx.pod.entry_block) < blocks_len {
         c.jmp_label(ctx.cfg.labels.index_get(u32_to_i64(ctx.pod.entry_block)))
     }
 
     // Pass 2: Emit basic blocks with parallel-copy PHI transfers & critical-edge trampolines.
-    for bi in 0..blocks_len {
+    for pos in 0..blocks_len {
+        let bi = order.get(pos) ?? { pos }
+        let next = order.get(pos + 1) ?? { -1 }
         ctx.inc_raw_blocks()
         ctx.set_terminated(false)
         c.bind_label(ctx.cfg.labels.index_get(bi))
@@ -1417,7 +1438,9 @@ pub fn x64_lower_raw_ssa_pod[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C) -> 
             if ins.opcode == CBPIR_OP_PHI { continue }
             if ins.opcode == CBPIR_OP_JUMP {
                 emit_phi_edge_transfers(ctx, call_em, pred, ins.op0)?
-                c.jmp_label(ctx.cfg.labels.index_get(u32_to_i64(ins.op0)))
+                if next != u32_to_i64(ins.op0) {
+                    c.jmp_label(ctx.cfg.labels.index_get(u32_to_i64(ins.op0)))
+                }
                 ctx.set_terminated(true)
                 continue
             }
@@ -1429,7 +1452,13 @@ pub fn x64_lower_raw_ssa_pod[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C) -> 
                 let f_has = ctx.cfg.has_phi_edge(pred, f_blk)
                 x64_val_load_gp(c, ctx.unit, ctx.abi, cond, reg_rax())
                 c.cmp_ri(reg_rax(), 0, 8)
-                if !t_has && !f_has {
+                if !f_has && next == u32_to_i64(t_blk) {
+                    c.jcc_label(X64Cond.E, ctx.cfg.labels.index_get(u32_to_i64(f_blk)))
+                    if t_has { emit_phi_edge_transfers(ctx, call_em, pred, t_blk)? }
+                } else if !t_has && next == u32_to_i64(f_blk) {
+                    c.jcc_label(X64Cond.Ne, ctx.cfg.labels.index_get(u32_to_i64(t_blk)))
+                    if f_has { emit_phi_edge_transfers(ctx, call_em, pred, f_blk)? }
+                } else if !t_has && !f_has {
                     c.jcc_label(X64Cond.Ne, ctx.cfg.labels.index_get(u32_to_i64(t_blk)))
                     c.jmp_label(ctx.cfg.labels.index_get(u32_to_i64(f_blk)))
                 } else {
@@ -1569,7 +1598,11 @@ pub fn x64_lower_func_body_full[C: X64CallEmitter](
 
     let body_code = X64CodeBuf.with_capacity(512)?
     defer body_code.destroy()
-    let ctx = X64BodyCtx.create_ex(cur, unit, body_code, frame, abi, pod, fd.ret_type, is_raw, true, promo)?
+    let mut ctx = X64BodyCtx.create_ex(cur, unit, body_code, frame, abi, pod, fd.ret_type, is_raw, true, promo)?
+    if guided_layout(cur, pod, promote_cfg.pgo_plan)? {
+        ctx.pgo_plan = promote_cfg.pgo_plan
+        ctx.cold = Some(DomainVec[ColdRange].new())
+    }
     defer ctx.destroy()
 
     // Allocate hidden `sret` pointer home if needed.
@@ -1639,7 +1672,9 @@ pub fn x64_lower_func_body_full[C: X64CallEmitter](
     }
 
     // Bind exit label and emit symmetric return marshaling via `X64UnifiedCallPlan`.
+    if let Some(ranges) = ctx.cold { x64_place_cold(body_code, ranges)? }
     body_code.bind_label(ctx.exit_lbl)
+    if ctx.pgo_plan.is_some() { x64_relax(body_code)? }
     let ret_lay = cur.type_layout_for_abi(fd.ret_type, abi)?
     x64_emit_plan_return(body_code, fn_plan, ctx.ret_slot, ret_lay.size, sret_ptr_slot)
 
