@@ -11,6 +11,8 @@ import stage1.pir.cbpir_format.{
 }
 import stage1.pir.cleanup_verify.{verify_manager_cleanup, verify_manager_split_cleanup}
 import stage1.pir.pir_coro_split.{split_with_evidence}
+import stage1.pir.coro_certificate.{certify_coro, validate_coro, check_emission}
+import stage1.verify.proof_api.{Verdict}
 
 fn instruction(id: u32, op: u16, a: u32, b: u32, c: u32) -> CbpirInst {
     return CbpirInst { opcode: op, flags: 0, result_id: id, type_id: 0,
@@ -102,6 +104,10 @@ fn check_split() -> Result[void, String] {
     assert_eq(batch.entries.len(), 1)
     let evidence = batch.entries.index_get(0)
     verify_manager_split_cleanup(evidence)?
+    let original = evidence.originals.index_get(evidence.plan.fn_id)
+    let cert = certify_coro(original, evidence.plan, evidence)
+    assert(cert.verified_independent_cfg)
+    assert(match validate_coro(cert, evidence).verdict { Verdict.Proved => true, _ => false })
     let destroy = pool.funcs.index_get(builtin.to[i64](evidence.destroy))
     let pod = pool.pods.index_get(builtin.to[i64](destroy.pod_index))
     let mut insts = pool.insts
@@ -119,6 +125,10 @@ fn check_split() -> Result[void, String] {
             replaced.op2 = builtin.truncate[u32](builtin.bitcast[u64](pool.funcs.len()))
             pool.funcs.push(other)
             insts.index_set(at, replaced)
+            assert(check_emission(evidence).is_err())
+            let rejected = certify_coro(original, evidence.plan, evidence)
+            assert(!rejected.verified_independent_cfg)
+            assert(match validate_coro(cert, evidence).verdict { Verdict.Unsupported => true, _ => false })
             assert(verify_manager_split_cleanup(evidence).is_err())
             return Ok(void)
         }

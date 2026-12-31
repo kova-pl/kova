@@ -8,7 +8,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_UNREACHABLE, CBPIR_OP_VAR, CBPIR_TY_ARRAY, CBPIR_XTAG_VALUE, CbpirInst, CbpirInternPool, CbpirPod,
 }
 import stage1.pir.pir_coro_frame.{
-    CORO_CLEANUP_DEFER, CORO_FLD_FIRST_PAYLOAD, CORO_HDR_DESTROY_FN, CORO_HDR_STATE,
+    CORO_CLEANUP_MEM_POP, CORO_CLEANUP_DEFER, CORO_FLD_FIRST_PAYLOAD, CORO_HDR_DESTROY_FN, CORO_HDR_STATE,
     PirCoroPlan, cf_i64, cf_u32,
 }
 import stage1.pir.pir_coro_layout.{cleanup_bit, cleanup_word_count, storage_fits, storage_shape}
@@ -191,6 +191,14 @@ fn ccv_cancel_site(pool: CbpirInternPool, pod: CbpirPod, reachable: DomainVec[bo
     return None
 }
 
+fn ccv_manager_pop(pool: CbpirInternPool, ins: CbpirInst) -> bool {
+    if (ins.opcode != CBPIR_OP_CALL && ins.opcode != CBPIR_OP_CALL_RESOLVED) ||
+       cf_i64(ins.op2) >= pool.funcs.len() { return false }
+    let target = pool.funcs.index_get(cf_i64(ins.op2))
+    return target.link_sym != CBPIR_NONE && cf_i64(target.link_sym) < pool.syms.len() &&
+        pool.sym_str(target.link_sym) == "keel_mem_pop"
+}
+
 pub fn cleanup_verify_coro_frame(pool: CbpirInternPool, plan: PirCoroPlan, init: u32, resume: u32,
                                 destroy: u32) -> Result[void, String] {
     return check_original_cleanup(pool, pool.pods.index_get(cf_i64(plan.pod_idx)), plan, init, resume, destroy)
@@ -262,6 +270,15 @@ pub fn check_original_cleanup(pool: CbpirInternPool, orig: CbpirPod, plan: PirCo
             }
         }
         if !installed { return Err(loc + " resume never installs the capture cleanup") }
+        if site.kind == CORO_CLEANUP_MEM_POP {
+            let arm = pool.blocks.index_get(cf_i64(destroy_pod.blocks_start) + cf_i64(run))
+            let mut pops: i64 = 0
+            for j in 0..cf_i64(arm.insts_len) {
+                let ins = ccv_inst(pool, destroy_pod, ccv_extra(pool, arm.insts_start, j)) ?? { continue }
+                if ccv_manager_pop(pool, ins) { pops += 1 }
+            }
+            if pops != 1 { return Err("E1829 manager_cleanup_unverified: invalid cancellation pop") }
+        }
         if site.kind != CORO_CLEANUP_DEFER { continue }
         let drops = ccv_original_drops(pool, plan, orig, site.blk_local)
         defer drops.drop()
