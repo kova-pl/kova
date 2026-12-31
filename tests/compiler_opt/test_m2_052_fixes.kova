@@ -1,0 +1,324 @@
+//! Focused regression tests for 0.5.2 Carbon M2 fixes:
+//! - M2-BUG-5: AArch64 narrow operand normalization into scratch X16/X17,
+//!   i128 variable shift rhs normalization before comparing against 128, and
+//!   raw SSA SWITCH selector store/reload width matching `sl.size`.
+//! - M2-BUG-6: Win64 unary NEG overflow trap gated on signedness and NSW/NO_OVERFLOW.
+//! - M2-BUG-7: `color_frame` preserves explicit field alignments higher than shape alignment.
+
+package compiler_opt_m2_052_fixes_tests
+
+import stage1.direct_aarch64.arm64_lower.{direct_aarch64_lower_raw}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_types.{DirectError, DirectLowerOptions, DirectTarget}
+import stage1.direct_x86_64.win64_body.{win64_lower}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FLAG_NO_OVERFLOW, CBPIR_IF_NSW,
+    CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_CONST, CBPIR_OP_LET, CBPIR_OP_NEG, CBPIR_OP_RETURN,
+    CBPIR_OP_SHL, CBPIR_OP_SWITCH, CBPIR_OP_VAR,
+    CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I128, CBPIR_TY_STRUCT, CBPIR_TY_U8,
+    CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_VOID,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.pir.pir_coro_layout.{StorageShape, color_frame}
+import stage1.pir.pir_coro_liveness.{CoroLive}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+fn le_word(bytes: DomainBytes, off: i64, width: i64) -> u64 {
+    let mut val: u64 = 0
+    for i in 0..width {
+        let b = bytes.at(off + i) ?? 0
+        val = val | (builtin.to[u64](b) << builtin.bitcast[u64](i * 8))
+    }
+    return val
+}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn elf64_text_range(elf: DomainBytes) -> (i64, i64) {
+    let shoff = builtin.bitcast[i64](le_word(elf, 40, 8))
+    let text_off = builtin.bitcast[i64](le_word(elf, shoff + 64 + 24, 8))
+    let text_sz = builtin.bitcast[i64](le_word(elf, shoff + 64 + 32, 8))
+    return (text_off, text_sz)
+}
+
+fn lower_arm64_u8_add_elf() -> Result[DomainBytes, DirectError] {
+    let pool = CbpirInternPool.create() catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_fn = pool.intern_sym("u8_add") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_a = pool.intern_sym("a") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_b = pool.intern_sym("b") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_t = pool.intern_sym("t") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_u8, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_b, type_id: t_u8, align: 0, flags: 0 })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_u8, op0: s_a, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_u8, op0: s_b, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_ADD, flags: 0, result_id: 2, type_id: t_u8, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LET, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: s_t, op1: 2, op2: t_u8, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 4, type_id: t_u8, op0: s_t, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 4, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let b0 = pool.push_extra(3) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(5) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_u8,
+        params_start: 0, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 6,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    return direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.LinuxAarch64, source_name: "u8_add.kova", emit_entry: false,
+        export_only: false, shard_fns: None,
+    })
+}
+
+fn lower_arm64_i128_shl_elf(rhs_kind: u8) -> Result[DomainBytes, DirectError] {
+    let pool = CbpirInternPool.create() catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_i128 = pool.intern_type("i128", prim_type(CBPIR_TY_I128)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_rhs = pool.intern_type("rhs", prim_type(rhs_kind)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_fn = pool.intern_sym("shl_i128") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_x = pool.intern_sym("x") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_s = pool.intern_sym("s") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_i128, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_s, type_id: t_rhs, align: 0, flags: 0 })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_i128, op0: s_x, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_rhs, op0: s_s, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SHL, flags: 0, result_id: 2, type_id: t_i128, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let b0 = pool.push_extra(3) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i128,
+        params_start: 0, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 4,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    return direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.LinuxAarch64, source_name: "shl128.kova", emit_entry: false,
+        export_only: false, shard_fns: None,
+    })
+}
+
+fn lower_arm64_raw_switch_elf(sel_kind: u8) -> Result[DomainBytes, DirectError] {
+    let pool = CbpirInternPool.create() catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_sel = pool.intern_type("sel", prim_type(sel_kind)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let t_i32 = pool.intern_type("i32", prim_type(CBPIR_TY_I32)) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_fn = pool.intern_sym("sw_narrow") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let s_x = pool.intern_sym("x") catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let c1 = pool.intern_const_scalar(1, CBPIR_CONST_INT, t_sel) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let cr1 = pool.intern_const_scalar(10, CBPIR_CONST_INT, t_i32) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let cr0 = pool.intern_const_scalar(20, CBPIR_CONST_INT, t_i32) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.fields.push(CbpirField { name_sym: s_x, type_id: t_sel, align: 0, flags: 0 })
+    // Raw SSA switch: block 0 switches on param x; block 1 returns 10; block 2 returns 20.
+    let sw_start = pool.push_extra(2) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(c1) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let _ = pool.push_extra(1) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_sel, op0: s_x, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SWITCH, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: sw_start, op1: 3, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 2, type_id: t_i32, op0: cr1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 2, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 4, type_id: t_i32, op0: cr0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 4, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let b0 = pool.push_extra(1) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let b1 = pool.push_extra(3) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    let b2 = pool.push_extra(5) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: b1, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.blocks.push(CbpirBlock { insts_start: b2, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i32,
+        params_start: 0, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 3, insts_start: 0, insts_len: 6,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false) catch err { return Err(DirectError.InvalidCbpir(err)) }
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    return direct_aarch64_lower_raw(addr, blob.len(), DirectLowerOptions {
+        target: DirectTarget.LinuxAarch64, source_name: "sw.kova", emit_entry: false,
+        export_only: false, shard_fns: None,
+    })
+}
+
+fn lower_win64_neg_text(ty_kind: u8, neg_flags: u16) -> Result[DomainBytes, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID))?
+    let t_val = pool.intern_type("v", prim_type(ty_kind))?
+    let s_fn = pool.intern_sym("neg_fn")?
+    let s_a = pool.intern_sym("a")?
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_val, align: 0, flags: 0 })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_val, op0: s_a, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_NEG, flags: neg_flags, result_id: 1, type_id: t_val, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let b0 = pool.push_extra(2)?
+    pool.blocks.push(CbpirBlock { insts_start: b0, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_val,
+        params_start: 0, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 3,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    let cur = CbpirCursor.open_raw(addr, blob.len()) catch err { return Err(err.message()) }
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+    win64_lower(cur, unit, DirectLowerOptions {
+        target: DirectTarget.WindowsX86_64, source_name: "win64_neg.kova", emit_entry: false,
+        export_only: false, shard_fns: None,
+    }, true) catch err { return Err(err.message()) }
+    let out = DomainBytes.new()
+    out.append_bytes(unit.text) catch { out.drop(); return Err("oom") }
+    return Ok(out)
+}
+
+@test("M2-BUG-5: AArch64 normalizes narrow binary lhs into X16, i128 shift rhs into X2, and raw SWITCH width")
+fn test_m2_bug5_arm64() -> Result[void, String] {
+    let elf_u8 = lower_arm64_u8_add_elf() catch err { return Err(err.message()) }
+    defer elf_u8.drop()
+    let (o1, s1) = elf64_text_range(elf_u8)
+    let mut saw_uxtb_x16 = false
+    let mut p = 0
+    while p + 4 <= s1 {
+        let w = le_word(elf_u8, o1 + p, 4)
+        if (w & 0xfffffc1f) == 0x53001c10 { saw_uxtb_x16 = true }
+        p += 4
+    }
+    assert_msg(saw_uxtb_x16, "u8 binary op must normalize lhs into scratch X16 via uxtb")
+
+    let elf_shl_u32 = lower_arm64_i128_shl_elf(CBPIR_TY_U32) catch err { return Err(err.message()) }
+    defer elf_shl_u32.drop()
+    let (o2, s2) = elf64_text_range(elf_shl_u32)
+    let mut saw_uxtw_x2 = false
+    let mut saw_cmp_x2_128 = false
+    p = 0
+    while p + 4 <= s2 {
+        let w = le_word(elf_shl_u32, o2 + p, 4)
+        if w == 0x2a0203e2 { saw_uxtw_x2 = true }
+        if w == 0xf102005f { saw_cmp_x2_128 = true }
+        p += 4
+    }
+    assert_msg(saw_uxtw_x2, "i128 << u32 must zero-extend rhs X2 via uxtw (mov w2, w2)")
+    assert_msg(saw_cmp_x2_128, "i128 << u32 must compare x2 against #128")
+
+    let elf_shl_i32 = lower_arm64_i128_shl_elf(CBPIR_TY_I32) catch err { return Err(err.message()) }
+    defer elf_shl_i32.drop()
+    let (o3, s3) = elf64_text_range(elf_shl_i32)
+    let mut saw_sxtw_x2 = false
+    p = 0
+    while p + 4 <= s3 {
+        let w = le_word(elf_shl_i32, o3 + p, 4)
+        if w == 0x93407c42 { saw_sxtw_x2 = true }
+        p += 4
+    }
+    assert_msg(saw_sxtw_x2, "i128 << i32 must sign-extend rhs X2 via sxtw x2, w2")
+
+    let elf_sw_u8 = lower_arm64_raw_switch_elf(CBPIR_TY_U8) catch err { return Err(err.message()) }
+    defer elf_sw_u8.drop()
+    let (o4, s4) = elf64_text_range(elf_sw_u8)
+    let mut saw_strb = false
+    let mut saw_ldrb = false
+    p = 0
+    while p + 4 <= s4 {
+        let w = le_word(elf_sw_u8, o4 + p, 4)
+        if (w & 0xffc00000) == 0x39000000 { saw_strb = true }
+        if (w & 0xffc00000) == 0x39400000 { saw_ldrb = true }
+        p += 4
+    }
+    assert_msg(saw_strb && saw_ldrb, "raw SSA SWITCH on u8 must store/reload 1B via strb/ldrb")
+
+    let elf_sw_i16 = lower_arm64_raw_switch_elf(CBPIR_TY_I16) catch err { return Err(err.message()) }
+    defer elf_sw_i16.drop()
+    let (o5, s5) = elf64_text_range(elf_sw_i16)
+    let mut saw_strh = false
+    let mut saw_ldrsh = false
+    p = 0
+    while p + 4 <= s5 {
+        let w = le_word(elf_sw_i16, o5 + p, 4)
+        if (w & 0xffc00000) == 0x79000000 { saw_strh = true }
+        if (w & 0xffc00000) == 0x79800000 { saw_ldrsh = true }
+        p += 4
+    }
+    assert_msg(saw_strh && saw_ldrsh, "raw SSA SWITCH on i16 must store/reload 2B via strh/ldrsh")
+    return Ok(void)
+}
+
+@test("M2-BUG-6: Win64 unary NEG gates overflow trap on signed && !(NSW|NO_OVERFLOW)")
+fn test_m2_bug6_win64_neg_trap_gating() -> Result[void, String] {
+    let checked = lower_win64_neg_text(CBPIR_TY_I32, 0)?
+    defer checked.drop()
+    let nsw = lower_win64_neg_text(CBPIR_TY_I32, CBPIR_IF_NSW)?
+    defer nsw.drop()
+    let noov = lower_win64_neg_text(CBPIR_TY_I32, CBPIR_FLAG_NO_OVERFLOW)?
+    defer noov.drop()
+    let uns = lower_win64_neg_text(CBPIR_TY_U32, 0)?
+    defer uns.drop()
+    assert_msg(checked.len() > nsw.len(), "checked signed NEG must emit overflow trap sequence")
+    assert_msg(checked.len() > noov.len(), "NO_OVERFLOW signed NEG must omit overflow trap")
+    assert_msg(checked.len() > uns.len(), "unsigned NEG must omit overflow trap")
+    return Ok(void)
+}
+
+@test("M2-BUG-7: color_frame preserves explicit field alignment higher than StorageShape alignment")
+fn test_m2_bug7_color_frame_preserves_align() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_u64 = pool.intern_type("u64", prim_type(CBPIR_TY_U64))?
+    let s_f = pool.intern_sym("aligned_slot")?
+    let fstart = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_f, type_id: t_u64, align: 64, flags: 0 })
+    let frame = pool.intern_type("frame", CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: fstart, extra_len: 1,
+    })?
+    let live = CoroLive.create(1); defer live.destroy()
+    let _ = live.resume_read.set(0, true)
+    let physical = DomainVec[u32].with_capacity(1); defer physical.drop()
+    let shapes = DomainMap[u32, StorageShape].new(); defer shapes.drop()
+    color_frame(pool, frame, 0, live, physical, shapes)
+    let out_ty = pool.types.index_get(builtin.to[i64](frame))
+    let out_f = pool.fields.index_get(builtin.to[i64](out_ty.extra_start))
+    assert_msg(out_f.align == 64, "explicit 64B field alignment must survive color_frame")
+    assert_msg(out_ty.align >= 64, "frame alignment must be raised to explicit 64B field alignment")
+    return Ok(void)
+}

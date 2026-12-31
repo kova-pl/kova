@@ -18,7 +18,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_ADD, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_DYN_CALL, CBPIR_OP_FN_ADDR,
     CBPIR_OP_INVOKE,
-    CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SIZEOF, CBPIR_OP_STORE,
+    CBPIR_OP_LE, CBPIR_OP_LOAD, CBPIR_OP_NE, CBPIR_OP_PARAM, CBPIR_OP_SIZEOF, CBPIR_OP_STORE,
     CBPIR_OP_SELECT_WAIT, CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV,
     CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
     CBPIR_OP_UNREACHABLE,
@@ -249,8 +249,12 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
         b.c_scalar(pool, ~mask15, abi.t_u64)?, 0)
 
     let ty = pool.types.index_get(cf_i64(plan.frame_type_id))
+    let align_pad: u64 = if ty.align > 16 { builtin.to[u64](ty.align) } else { 0 }
+    if 15 + align_pad >= 0xFFFFFFFF {
+        return Err("pir_coro_split: coroutine frame alignment exceeds u32::MAX")
+    }
     let reservation = if ty.align > 16 {
-        b.emit(CBPIR_OP_ADD, 0, abi.t_u64, sz_aligned, b.c_scalar(pool, builtin.to[u64](ty.align), abi.t_u64)?, 0)
+        b.emit(CBPIR_OP_ADD, 0, abi.t_u64, sz_aligned, b.c_scalar(pool, align_pad, abi.t_u64)?, 0)
     } else { sz_aligned }
     let c0_u32 = b.c_scalar(pool, 0, abi.t_u32)?
     let c_null = b.c_scalar(pool, 0, abi.t_ptr_void)?
@@ -315,6 +319,17 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let ptr_ptr_u8 = coro_intern_ptr_mut(pool, abi.t_ptr_u8)?
     b.store_field(fp, CORO_HDR_FN_NAME, abi.t_ptr_u8, ptr_ptr_u8, b.c_cstr(pool, fn_name, abi.t_ptr_u8)?, abi.t_void)
     b.store_field(fp, CORO_HDR_SUSPEND_PT, abi.t_u32, abi.t_ptr_u32, c0_u32, abi.t_void)
+    let max_u32 = b.c_scalar(pool, 0xFFFFFFFF, abi.t_u64)?
+    let size_chk_bb = b.new_block(); let size_ok_bb = b.new_block(); let size_fail_bb = b.new_block()
+    b.branch(b.emit(CBPIR_OP_LE, 0, abi.t_bool, sz_raw, max_u32, 0), size_chk_bb, size_fail_bb, abi.t_void)
+
+    b.set_block(size_chk_bb)
+    b.branch(b.emit(CBPIR_OP_LE, 0, abi.t_bool, reservation, max_u32, 0), size_ok_bb, size_fail_bb, abi.t_void)
+
+    b.set_block(size_fail_bb)
+    emit_alloc_fail_trap(pool, abi, b, fatal_trap_fn, "coroutine frame size exceeds u32::MAX")?
+
+    b.set_block(size_ok_bb)
     b.store_field(fp, CORO_HDR_FRAME_SIZE, abi.t_u32, abi.t_ptr_u32, b.emit(CBPIR_OP_CAST, 0, abi.t_u32, reservation, 0, 0), abi.t_void)
     b.store_field(fp, CORO_HDR_STATE, abi.t_u32, abi.t_ptr_u32, c0_u32, abi.t_void)
 
