@@ -123,6 +123,21 @@ static inline uint64_t hp_win_load_u64(const KEEL_HP_ATOMIC(uint64_t) *p) {
 #endif
 }
 
+static inline int hp_win_cas_u64(KEEL_HP_ATOMIC(uint64_t) *p, uint64_t *expected, uint64_t desired) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    uint64_t prev = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)p,
+                                                           (LONG64)desired, (LONG64)*expected);
+    if (prev == *expected) return 1;
+    *expected = prev;
+    return 0;
+#else
+    return atomic_compare_exchange_weak_explicit(p, expected, desired,
+                                                 memory_order_acq_rel, memory_order_acquire)
+               ? 1
+               : 0;
+#endif
+}
+
 static inline void hp_win_cpu_yield(void) {
 #if defined(KEEL_HP_WIN_HEADERS_PROVIDED)
     sched_yield();
@@ -397,6 +412,10 @@ void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
     if (!ctx) return;
     hp_win_lock(ctx);
 
+    /* Close admission unconditionally so neither new commits nor new lookups
+     * can enter while shutdown is active or deferred by outstanding pins. */
+    (void)hp_win_fetch_or_u64(&ctx->win_lookup_state, HP_WIN_LOOKUP_SHUTDOWN_BIT);
+
     /* Phase 1: Unpublish ALL callable entries (direct slot + all table cells)
      * BEFORE releasing ownership refs or destroying any executable slab. */
     if (ctx->direct_slot) {
@@ -436,9 +455,8 @@ void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path) {
         }
     }
     if (!any_active) {
-        /* Close the lock-free lookup gate, detach ctx->blocks, and wait for
-         * any in-flight keel_hp_slot_entry callers to drain before freeing. */
-        (void)hp_win_fetch_or_u64(&ctx->win_lookup_state, HP_WIN_LOOKUP_SHUTDOWN_BIT);
+        /* Detach ctx->blocks and wait for any in-flight keel_hp_slot_entry
+         * callers admitted prior to SHUTDOWN_BIT to drain before freeing. */
         struct hp_block *blocks = hp_win_load_block_ptr(&ctx->blocks);
         hp_win_store_block_ptr(&ctx->blocks, NULL);
         while ((hp_win_load_u64(&ctx->win_lookup_state) & ~HP_WIN_LOOKUP_SHUTDOWN_BIT) != 0u) {
@@ -506,15 +524,15 @@ int keel_hp_release_slab_scc(keel_dev_ctx_t *ctx, uint32_t slab_id) {
     return rc;
 }
 
-/* Lock-free fast path guarded by win_lookup_state admission counter so
- * concurrent quiescent shutdown cannot free ctx->blocks during traversal. */
+/* Lock-free fast path guarded by CAS admission on win_lookup_state so once
+ * SHUTDOWN_BIT is set no rejected lookup increments the active reader count. */
 uintptr_t keel_hp_slot_entry(const keel_dev_ctx_t *ctx, uint32_t slot_idx) {
     if (!ctx) return 0;
     KEEL_HP_ATOMIC(uint64_t) *gate = &((keel_dev_ctx_t *)ctx)->win_lookup_state;
-    uint64_t prev = hp_win_fetch_add_u64(gate, 1u);
-    if ((prev & HP_WIN_LOOKUP_SHUTDOWN_BIT) != 0u) {
-        (void)hp_win_fetch_add_u64(gate, (uint64_t)-1);
-        return 0;
+    uint64_t cur = hp_win_load_u64(gate);
+    for (;;) {
+        if ((cur & HP_WIN_LOOKUP_SHUTDOWN_BIT) != 0u) return 0;
+        if (hp_win_cas_u64(gate, &cur, cur + 1u)) break;
     }
     uintptr_t entry = 0;
     uint32_t index = slot_idx / KEEL_HP_BLOCK_SIZE;

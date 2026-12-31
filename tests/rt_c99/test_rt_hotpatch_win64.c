@@ -742,7 +742,7 @@ static void test_win64_shutdown_respects_scc_pin(void) {
     uint32_t pin = keel_hp_pin_slot_scc(&ctx, 4u);
     assert(pin == sid);
 
-    /* Shutdown unpublishes slot 4, but MUST NOT unregister or free pinned slab. */
+    /* Shutdown unpublishes slot 4, rejects new commits, and MUST NOT free pinned slab. */
     reset_mock();
     keel_hp_shutdown(&ctx, NULL);
     assert(keel_hp_slot_entry(&ctx, 4u) == 0u);
@@ -750,6 +750,11 @@ static void test_win64_shutdown_respects_scc_pin(void) {
     assert(g_live_allocs == 1 && g_live_fts == 1);
     assert(ctx.reclaimed_slabs_count == 0u);
     assert(ctx.mapped_bytes == sizeof(img));
+
+    /* New commits must be rejected while shutdown is deferred by the active SCC pin. */
+    req.transaction = 9001u;
+    assert(keel_hp_win_commit_slab(&ctx, &req, NULL, NULL, NULL) == KEEL_HP_INVALID);
+    assert(g_event_count == 0u && g_live_allocs == 1 && g_live_fts == 1);
 
     /* Once the SCC pin is released, slab is unregistered and freed immediately. */
     reset_mock();
