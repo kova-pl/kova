@@ -53,7 +53,8 @@ static void gap(pool_t* p) {
     CHECK(w->idle->word != epoch);
     kova_sched_idle_cancel(w);
     CHECK(!kova_completion_drain(w));
-    CHECK(q->depth == 2);
+    CHECK(q->depth == 2 && !q->pending && !q->consumed);
+    /* Resume the paused publisher. Only its release link closes the gap. */
     kova_mail_link(prev, link);
     atomic_store(&q->pending, 1);
     while (q->depth) CHECK(kova_completion_drain(w));
@@ -86,9 +87,7 @@ static void concurrent(pool_t* p) {
         args[i] = (producer_t){&p->sched, items + i*BATCH, i*BATCH};
         CHECK(keel_os_thread_start(&threads[i], publish, args+i));
     }
-    while (w->completion_inbox.depth < 64) keel_wait_spin_yield();
-    size_t n = kova_completion_drain(w);
-    CHECK(n <= 32 && w->completion_inbox.pending);
+    size_t n = 0;
     while (n < PRODUCERS*BATCH) {
         size_t batch = kova_completion_drain(w);
         CHECK(batch <= 32);
@@ -105,6 +104,22 @@ static void concurrent(pool_t* p) {
     }
     CHECK(!kova_mail_depth(w, KEEL_MAIL_STEALABLE));
     free(items);
+    p->sched.policy = NULL;
+}
+
+/* Depth includes publishers still between exchange and link. Exercise the
+ * drain budget only after every publication in this batch has completed. */
+static void budget_rearm(pool_t* p) {
+    p->sched.policy = &policy;
+    ws_worker_t* w = p->w+1;
+    keel_sl_task_layout_t items[COMPLETION_DRAIN_MAX + 1] = {0};
+    for (unsigned i = 0; i <= COMPLETION_DRAIN_MAX; ++i)
+        CHECK(kova_completion_route(&p->sched, items+i));
+    size_t n = kova_completion_drain(w);
+    CHECK(n && n <= COMPLETION_DRAIN_MAX && w->completion_inbox.pending);
+    while (w->completion_inbox.depth) CHECK(kova_completion_drain(w));
+    for (unsigned i = 0; i <= COMPLETION_DRAIN_MAX; ++i)
+        CHECK(kova_sched_mail_try_pop(w, KEEL_MAIL_STEALABLE) == items+i);
     p->sched.policy = NULL;
 }
 
@@ -221,6 +236,7 @@ int main(void) {
     init(&p);
     gap(&p);
     concurrent(&p);
+    budget_rearm(&p);
     directed(&p);
     registered_group(&p);
     p.w->precise.next_ns = 150;
