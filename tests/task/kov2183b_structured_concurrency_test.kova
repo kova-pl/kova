@@ -514,3 +514,219 @@ fn test_supervisor_policies_and_restarts() {
     let rep4 = sup4.drain()
     assert_eq(rep4.completed, 1)
 }
+
+@test("R1: local(1) non-blocking Drop/detach for JoinHandle, JoinSet, Supervisor")
+fn test_r1_local_manager_nonblocking_drop_and_detach() {
+    // 1. JoinHandle drop before pumping local(1) must not deadlock
+    let m1 = TaskMgr.local(1)
+    let g1 = Channel[i64].new(1)
+    defer g1.destroy()
+    let h1 = m1.spawn_handle(move || { let _ = g1.recv(); return 1 }) catch { assert_msg(false, "spawn_handle local(1)"); return }
+    drop(move h1)
+    assert(m1.join(Deadline.after(Duration.from_ms(2000))))
+    m1.destroy()
+
+    // 2. JoinHandle detach before pumping local(1) must not deadlock or cancel
+    let m2 = TaskMgr.local(1)
+    let done = Channel[i64].new(1)
+    defer done.destroy()
+    let h2 = m2.spawn_handle(move || { let _ = done.send(42); return 42 }) catch { assert_msg(false, "spawn_handle detach local(1)"); return }
+    h2.detach()
+    assert(m2.join(Deadline.after(Duration.from_ms(2000))))
+    assert_eq(done.try_recv() ?? 0, 42)
+    m2.destroy()
+
+    // 3. JoinSet drop before pumping local(1) must not deadlock
+    let m3 = TaskMgr.local(1)
+    let g3 = Channel[i64].new(1)
+    defer g3.destroy()
+    {
+        let js = JoinSet[i64].new(m3)
+        assert(js.spawn(move || { let _ = g3.recv(); return 99 }).is_ok())
+    }
+    assert(m3.join(Deadline.after(Duration.from_ms(2000))))
+    m3.destroy()
+
+    // 4. Supervisor drop before pumping local(1) must not deadlock
+    let m4 = TaskMgr.local(1)
+    let g4 = Channel[i64].new(1)
+    defer g4.destroy()
+    {
+        let sup = Supervisor.new(m4, SupervisorPolicy.IsolateFailures) catch { assert_msg(false, "Supervisor local(1)"); return }
+        assert(sup.spawn(move || { let _ = g4.recv() }).is_ok())
+    }
+    assert(m4.join(Deadline.after(Duration.from_ms(2000))))
+    m4.destroy()
+}
+
+@test("R1: ScopedJoinHandle cancel interrupts parked child without canceling sibling")
+fn test_r1_scoped_handle_cancels_parked_child() {
+    let mgr = TaskMgr.isolated(4, 32)
+    defer mgr.destroy()
+    let gate = Channel[i64].new(1)
+    defer gate.destroy()
+    let started = Channel[i64].new(1)
+    defer started.destroy()
+    let s = TaskScope.new(mgr, Deadline.none())
+    defer s.destroy()
+
+    let parked = s.spawn_handle(move || {
+        let _ = started.send(1)
+        let _ = gate.recv()
+        return 11
+    }) catch { assert_msg(false, "scoped parked spawn_handle failed"); return }
+    let sibling = s.spawn_handle(move || {
+        spin_ms(15)
+        return 77
+    }) catch { assert_msg(false, "scoped sibling spawn_handle failed"); return }
+
+    assert(started.recv().is_ok())
+    parked.cancel()
+    match parked.join() {
+        Err(JoinErr.Canceled) => {},
+        _ => assert_msg(false, "expected canceled parked scoped handle"),
+    }
+    match sibling.join() {
+        Ok(v) => assert_eq(v, 77),
+        _ => assert_msg(false, "sibling must not be canceled"),
+    }
+    assert(s.join().is_ok())
+}
+
+@test("R1: canceled consuming joins genuinely park on 1-worker manager")
+fn test_r1_canceled_consuming_joins_no_spin() {
+    let mgr = TaskMgr.isolated(1, 16)
+    defer mgr.destroy()
+
+    // 1. Canceled parent calling JoinHandle.join() on 1 worker
+    let gate1 = Channel[i64].new(1)
+    defer gate1.destroy()
+    let s1 = TaskScope.new(mgr, Deadline.none())
+    let p1 = s1.handle()
+    let j1_started = Channel[i64].new(1)
+    defer j1_started.destroy()
+    assert(s1.spawn(move || {
+        let h = mgr.spawn_handle(move || {
+            let _ = j1_started.send(1)
+            let _ = gate1.recv()
+            return 7
+        }) catch { return }
+        match h.join() {
+            Err(JoinErr.Canceled) => {},
+            _ => {},
+        }
+    }).is_ok())
+    assert(j1_started.recv().is_ok())
+    p1.cancel()
+    let _ = s1.join()
+    s1.destroy()
+
+    // 2. Canceled parent calling JoinSet.join_all() on 1 worker
+    let gate2 = Channel[i64].new(1)
+    defer gate2.destroy()
+    let s2 = TaskScope.new(mgr, Deadline.none())
+    let p2 = s2.handle()
+    let j2_started = Channel[i64].new(1)
+    defer j2_started.destroy()
+    assert(s2.spawn(move || {
+        let js = JoinSet[i64].new(mgr)
+        let _ = js.spawn(move || {
+            let _ = j2_started.send(1)
+            let _ = gate2.recv()
+            return 9
+        })
+        let _ = js.join_all()
+    }).is_ok())
+    assert(j2_started.recv().is_ok())
+    p2.cancel()
+    let _ = s2.join()
+    s2.destroy()
+
+    // 3. Canceled parent calling Supervisor.drain() on 1 worker
+    let gate3 = Channel[i64].new(1)
+    defer gate3.destroy()
+    let s3 = TaskScope.new(mgr, Deadline.none())
+    let p3 = s3.handle()
+    let j3_started = Channel[i64].new(1)
+    defer j3_started.destroy()
+    assert(s3.spawn(move || {
+        let sup = Supervisor.new(mgr, SupervisorPolicy.IsolateFailures) catch { return }
+        let _ = sup.spawn(move || {
+            let _ = j3_started.send(1)
+            let _ = gate3.recv()
+        })
+        let _ = sup.drain()
+    }).is_ok())
+    assert(j3_started.recv().is_ok())
+    p3.cancel()
+    let _ = s3.join()
+    s3.destroy()
+}
+
+@test("R1: race_ok late dual-error timeout, JoinSet abort_all stress, Supervisor ring bound")
+fn test_r1_race_ok_deadline_and_supervisor_ring() {
+    let mgr = TaskMgr.isolated(4, 64)
+    defer mgr.destroy()
+
+    // 1. First Err before deadline, second Err AFTER deadline -> TimedOut (not Ok(Err))
+    let late = race_ok[i64, i64](
+        mgr,
+        Deadline.after(Duration.from_ms(20)),
+        move || { return Err(1) },
+        move || {
+            spin_ms(50)
+            return Err(2)
+        },
+    )
+    match late {
+        Err(RaceErr.TimedOut) => {},
+        _ => assert_msg(false, "expected RaceErr.TimedOut for late dual error"),
+    }
+
+    // 2. Concurrent race_ok rounds ensuring sibling cancel never clobbers Ok winner
+    let mut r: i64 = 0
+    while r < 40 {
+        let res = race_ok[i64, i64](
+            mgr,
+            Deadline.none(),
+            move || { return Ok(100) },
+            move || { return Ok(200) },
+        )
+        match res {
+            Ok(Ok(v)) => assert(v == 100 || v == 200),
+            _ => assert_msg(false, "expected Ok winner in race_ok stress"),
+        }
+        r += 1
+    }
+
+    // 3. Concurrent JoinSet spawn + abort_all rounds
+    let mut round: i64 = 0
+    while round < 20 {
+        let js = JoinSet[i64].new(mgr)
+        let mut k: i64 = 0
+        while k < 4 {
+            assert(js.spawn(move || { spin_ms(2); return 1 }).is_ok())
+            k += 1
+        }
+        js.abort_all()
+        assert(js.spawn(move || { return 9 }).is_ok())
+        let _ = js.join_all()
+        round += 1
+    }
+
+    // 4. Supervisor circular ring buffer: repeated expired-window restarts stay bounded
+    let sup = Supervisor.new(mgr, SupervisorPolicy.IsolateFailures) catch { assert_msg(false, "sup"); return }
+    let tick_ch = Channel[i64].new(64)
+    defer tick_ch.destroy()
+    // window=1ms, backoff=3ms -> every timestamp expires before next restart
+    let cfg = RestartConfig.always(2, 1000000, 3000000)
+    assert(sup.spawn_supervised(cfg, move || {
+        let _ = tick_ch.send(1)
+        return Ok(void)
+    }).is_ok())
+    spin_ms(30)
+    sup.stop()
+    let rep = sup.drain()
+    assert(rep.restarts >= 4)
+    assert(!rep.exhausted)
+}

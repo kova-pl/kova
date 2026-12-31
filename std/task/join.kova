@@ -1,4 +1,5 @@
-//! Linear typed task join handles and shared TaskResultCell[T] completion layer.
+//! Linear typed task join handles, shared TaskResultCell[T] completion layer,
+//! and non-blocking deferred scope reclamation for local/canceled destructors.
 
 package std.task
 
@@ -19,6 +20,10 @@ extern "C" fn keel_completion_wait(completion: i64, cancel: *mut void, deadline_
 extern "C" fn keel_cancel_is_canceled(cancel: *mut void) -> bool
 @no_suspend
 extern "C" fn keel_task_is_canceled() -> bool
+@no_suspend
+extern "C" fn kova_cancel_shield_begin_unconditional(out_prev_depth: *mut u32) -> u64
+@no_suspend
+extern "C" fn kova_cancel_shield_end_unconditional(prev_deadline_ns: u64, prev_depth: u32) -> void
 
 /// Terminal execution failure reported when joining a task.
 @derive(PartialEq, Eq)
@@ -36,6 +41,209 @@ pub enum WaitErr {
     Other,
 }
 
+// ============================================================================
+// Non-blocking deferred scope reclamation (prevents blocking/deadlock in Drop
+// and detach on TaskMgr.local(1), full managers, or canceled callers).
+//
+// Each node holds either:
+//   - a raw native TaskScopeWord (gen == 0, scope != 0), OR
+//   - a refcounted JoinSet ScopeGen pointer (gen != 0, scope == 0).
+// A ScopeGen node is destroyed only once gen.refs == 1 && poll(gen.scope).
+// ============================================================================
+@repr(.c)
+struct DeferredScopeNode {
+    next: i64,
+    mgr: i64,
+    scope: i64,
+    gen: i64,
+}
+
+@thread_local
+let mut deferred_scope_head: i64 = 0
+
+@no_suspend
+fn deferred_scope_enqueue(mgr_handle: i64, scope: i64, gen: i64) -> void {
+    let node = __alloc_state(builtin.size_of[DeferredScopeNode]())
+    assert_msg(node != 0, "cannot allocate deferred scope node")
+    unsafe {
+        ptr_store[DeferredScopeNode](node, 0, DeferredScopeNode {
+            next: deferred_scope_head,
+            mgr: mgr_handle,
+            scope: scope,
+            gen: gen,
+        })
+    }
+    deferred_scope_head = node
+}
+
+@no_suspend
+fn deferred_scope_has(mgr_handle: i64) -> bool {
+    let mut cur = deferred_scope_head
+    while cur != 0 {
+        let node = unsafe { ptr_load[DeferredScopeNode](cur, 0) }
+        if node.mgr == mgr_handle { return true }
+        cur = node.next
+    }
+    return false
+}
+
+// Strictly non-blocking poll-and-destroy pass for scopes belonging to `mgr_handle`.
+// Pass `mgr_handle == 0` to check all managers registered on this thread.
+@no_suspend
+fn reap_deferred_scopes(mgr_handle: i64) -> void {
+    if deferred_scope_head == 0 { return }
+    let mut keep_head: i64 = 0
+    let mut cur = deferred_scope_head
+    deferred_scope_head = 0
+    while cur != 0 {
+        let mut node = unsafe { ptr_load[DeferredScopeNode](cur, 0) }
+        let next = node.next
+        let matches = mgr_handle == 0 || node.mgr == mgr_handle
+        let mut reaped = false
+        if matches {
+            if node.gen != 0 {
+                let g = node.gen
+                let g_refs = atomic_load_u64(builtin.lossy_to[usize](g + 16), .Acquire)
+                let g_scope = unsafe { ptr_load[i64](g + 8, 0) }
+                if g_refs == 1 && (g_scope == 0 || unsafe { keel_vthread_scope_poll(g_scope) }) {
+                    if g_scope != 0 {
+                        unsafe { keel_vthread_scope_destroy(g_scope) }
+                    }
+                    __free_state(g)
+                    __free_state(cur)
+                    reaped = true
+                }
+            } else if node.scope != 0 {
+                if unsafe { keel_vthread_scope_poll(node.scope) } {
+                    unsafe { keel_vthread_scope_destroy(node.scope) }
+                    __free_state(cur)
+                    reaped = true
+                }
+            } else {
+                __free_state(cur)
+                reaped = true
+            }
+        }
+        if !reaped {
+            node.next = keep_head
+            unsafe { ptr_store[DeferredScopeNode](cur, 0, node) }
+            keep_head = cur
+        }
+        cur = next
+    }
+    deferred_scope_head = keep_head
+}
+
+// Invoked from TaskMgr.destroy / destroy_checked. Fast-paths in 1 TLS load
+// when no deferred scopes exist for this manager.
+fn reap_deferred_scopes_on_destroy(mgr_handle: i64) -> void {
+    if deferred_scope_head == 0 { return }
+    reap_deferred_scopes(mgr_handle)
+    if !deferred_scope_has(mgr_handle) { return }
+    // Cooperatively drain this manager under an unconditional shield so even a
+    // canceled owner pumps local/isolated children to exit before freeing.
+    let mut prev_depth: u32 = 0
+    let prev_deadline = unsafe {
+        kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+    }
+    let _ = unsafe { keel_vthread_join(mgr_handle, 0) }
+    reap_deferred_scopes(mgr_handle)
+    unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+}
+
+// Retires a raw native TaskScopeWord without EVER blocking the caller.
+//   - If already drained (`poll == true`), frees immediately.
+//   - If on an isolated manager (`keel_vthread_pump(mgr, 0) < 0`) and a
+//     reaper task can be admitted without blocking, spawns a shielded reaper.
+//   - Otherwise (local manager, full max_tasks, or manager shutting down),
+//     enqueues onto the non-blocking deferred-reap list for later reaping.
+fn deferred_scope_retire(mgr_handle: i64, scope: i64, cancel_first: bool) -> void {
+    if scope == 0 { return }
+    if cancel_first {
+        unsafe { keel_vthread_scope_cancel(scope) }
+    }
+    if unsafe { keel_vthread_scope_poll(scope) } {
+        unsafe { keel_vthread_scope_destroy(scope) }
+        return
+    }
+    if mgr_handle != 0 && unsafe { keel_vthread_pump(mgr_handle, 0) } < 0 {
+        let mut prev_depth: u32 = 0
+        let prev_deadline = unsafe {
+            kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+        }
+        let spawned = if cancel_first {
+            let reap: send once fn() -> void = move || {
+                let mut d: u32 = 0
+                let pd = unsafe { kova_cancel_shield_begin_unconditional(builtin.stack_addr(d)) }
+                unsafe { keel_vthread_scope_destroy(scope) }
+                unsafe { kova_cancel_shield_end_unconditional(pd, d) }
+            }
+            spawn_owned_always(mgr_handle, false, 0, move reap)
+        } else {
+            let reap: send once fn() -> void = move || {
+                let mut d: u32 = 0
+                let pd = unsafe { kova_cancel_shield_begin_unconditional(builtin.stack_addr(d)) }
+                let _ = unsafe { keel_vthread_scope_join(scope) }
+                unsafe { keel_vthread_scope_destroy(scope) }
+                unsafe { kova_cancel_shield_end_unconditional(pd, d) }
+            }
+            spawn_owned_always(mgr_handle, false, 0, move reap)
+        }
+        unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+        if spawned.is_ok() {
+            return
+        }
+    }
+    deferred_scope_enqueue(mgr_handle, scope, 0)
+}
+
+// Retires a JoinSet ScopeGen without blocking. Caller transfers 1 reference.
+fn deferred_gen_retire(mgr_handle: i64, gen: i64, cancel_first: bool) -> void {
+    if gen == 0 { return }
+    let g_scope = unsafe { ptr_load[i64](gen + 8, 0) }
+    if cancel_first && g_scope != 0 {
+        unsafe { keel_vthread_scope_cancel(g_scope) }
+    }
+    let refs = atomic_load_u64(builtin.lossy_to[usize](gen + 16), .Acquire)
+    if refs == 1 && (g_scope == 0 || unsafe { keel_vthread_scope_poll(g_scope) }) {
+        if g_scope != 0 {
+            unsafe { keel_vthread_scope_destroy(g_scope) }
+        }
+        __free_state(gen)
+        return
+    }
+    if mgr_handle != 0 && unsafe { keel_vthread_pump(mgr_handle, 0) } < 0 {
+        let mut prev_depth: u32 = 0
+        let prev_deadline = unsafe {
+            kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+        }
+        let reap: send once fn() -> void = move || {
+            let mut d: u32 = 0
+            let pd = unsafe { kova_cancel_shield_begin_unconditional(builtin.stack_addr(d)) }
+            while atomic_load_u64(builtin.lossy_to[usize](gen + 16), .Acquire) > 1 {
+                unsafe { keel_coro_yield() }
+            }
+            if g_scope != 0 {
+                if cancel_first {
+                    unsafe { keel_vthread_scope_destroy(g_scope) }
+                } else {
+                    let _ = unsafe { keel_vthread_scope_join(g_scope) }
+                    unsafe { keel_vthread_scope_destroy(g_scope) }
+                }
+            }
+            __free_state(gen)
+            unsafe { kova_cancel_shield_end_unconditional(pd, d) }
+        }
+        let spawned = spawn_owned_always(mgr_handle, false, 0, move reap)
+        unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+        if spawned.is_ok() {
+            return
+        }
+    }
+    deferred_scope_enqueue(mgr_handle, 0, gen)
+}
+
+// ============================================================================
 // TaskResultCell[T] single-allocation layout (naturally >= 8-byte aligned):
 //   offset 0:  state: u64 (atomic)
 //                bits 0..2: phase (EMPTY/WRITING/VALUE/CANCELED/TRAPPED/CONSUMED)
@@ -43,10 +251,11 @@ pub enum WaitErr {
 //                bit 4:     TR_WAITER_ARMED (sticky flag set before parking)
 //                bit 5:     TR_CANCEL_REQ   (sticky cooperative cancellation request)
 //   offset 8:  refs: u64 (atomic handle + producer refcount, initialized to 2)
-//   offset 16: cancel_scope: u64 (atomic private TaskScopeWord for owned JoinHandle, else 0)
+//   offset 16: cancel_scope: u64 (atomic child TaskScopeWord for owned OR scoped handle)
 //   offset 24: completion (32-byte keel_completion_t, offsets 24..56)
 //   offset 56: cancel_busy: u64 (atomic in-flight canceler guard for cancel_scope)
 //   offset 64: payload: T (aligned up for align_of[T]() > 8)
+// ============================================================================
 const TR_REFS_OFF: i64 = 8
 const TR_SCOPE_OFF: i64 = 16
 const TR_COMP_OFF: i64 = 24
@@ -63,6 +272,7 @@ const TR_CONSUMED: u64 = 5
 const TR_ABANDONED: u64 = 8
 const TR_WAITER_ARMED: u64 = 16
 const TR_CANCEL_REQ: u64 = 32
+const TR_PRODUCER_DONE: u64 = 64
 
 // Heap-allocated cleanup node used to publish TR_TRAPPED if a task unwinds
 // through an ErrorManager / isolation trap boundary.
@@ -162,43 +372,13 @@ fn tr_cell_take_scope(base: i64) -> i64 {
 fn tr_cell_destroy_scope(base: i64) -> void {
     let scope = tr_cell_take_scope(base)
     if scope != 0 {
-        unsafe { keel_vthread_scope_destroy(scope) }
-    }
-}
-
-fn tr_cell_retire_scope_nonblocking(base: i64, mgr_handle: i64, cancel_first: bool) -> void {
-    let scope = tr_cell_take_scope(base)
-    if scope == 0 { return }
-    if cancel_first {
-        unsafe { keel_vthread_scope_cancel(scope) }
-    }
-    if unsafe { keel_vthread_scope_poll(scope) } {
-        unsafe { keel_vthread_scope_destroy(scope) }
-        return
-    }
-    if mgr_handle != 0 {
-        if cancel_first {
-            let reap: send once fn() -> void = move || {
-                unsafe { keel_vthread_scope_destroy(scope) }
-            }
-            if spawn_owned_always(mgr_handle, false, 0, move reap).is_ok() {
-                return
-            }
-        } else {
-            let reap: send once fn() -> void = move || {
-                let _ = unsafe { keel_vthread_scope_join(scope) }
-                unsafe { keel_vthread_scope_destroy(scope) }
-            }
-            if spawn_owned_always(mgr_handle, false, 0, move reap).is_ok() {
-                return
-            }
+        let mut prev_depth: u32 = 0
+        let prev_deadline = unsafe {
+            kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
         }
+        unsafe { keel_vthread_scope_destroy(scope) }
+        unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
     }
-    // Last-resort drain only if manager cannot accept a reaper task.
-    if !cancel_first {
-        let _ = unsafe { keel_vthread_scope_join(scope) }
-    }
-    unsafe { keel_vthread_scope_destroy(scope) }
 }
 
 @no_suspend
@@ -383,8 +563,9 @@ fn tr_cell_arm_wait(base: i64) -> void {
 }
 
 // Completion-preserving blocking wait: if caller is canceled or ambient
-// deadline expires, requests child cancellation and continues draining until
-// terminal outcome so a previously committed value is never lost.
+// deadline expires, requests child cancellation and enters an unconditional
+// cancellation shield so stackless workers genuinely park instead of spinning
+// on their sticky cancellation bit.
 fn tr_cell_wait_consuming[T](base: i64) -> Result[T, JoinErr] {
     let mut canceling = false
     while true {
@@ -404,10 +585,20 @@ fn tr_cell_wait_consuming[T](base: i64) -> Result[T, JoinErr] {
             if status == 2 || status == 3 {
                 canceling = true
                 tr_cell_request_cancel(base)
+            } else if status != 1 {
+                unsafe { keel_coro_yield() }
             }
         } else {
-            let _ = unsafe {
+            let mut prev_depth: u32 = 0
+            let prev_deadline = unsafe {
+                kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+            }
+            let status = unsafe {
                 keel_completion_wait(base + TR_COMP_OFF, ptr.from_addr[*mut void](0), 0)
+            }
+            unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+            if status != 1 {
+                unsafe { keel_coro_yield() }
             }
         }
     }
@@ -450,7 +641,10 @@ fn tr_cleanup_on_unwind(address: i64, _reason: i32) -> void {
     __free_state(address)
     if node.cell != 0 {
         tr_cell_publish_terminal_err(node.cell, TR_TRAPPED)
-        tr_cell_release(node.cell)
+        let prev = atomic_fetch_or_u64(builtin.lossy_to[usize](node.cell), TR_PRODUCER_DONE)
+        if (prev & TR_PRODUCER_DONE) == 0 {
+            tr_cell_release(node.cell)
+        }
     }
 }
 
@@ -468,7 +662,6 @@ fn tr_push_trap_guard(cell: i64) -> i64 {
     unsafe {
         ptr_store[extern "C" fn(i64, i32) -> void](node, 0, entry)
         let code = ptr_load[i64](node, 0)
-        // KEEL_CLEANUP_KIND_DEFER = 0
         keel_cleanup_push(node, 0, code, node)
     }
     return node
@@ -480,10 +673,17 @@ fn tr_pop_trap_guard(node: i64) -> void {
     __free_state(node)
 }
 
+fn tr_cell_release_producer_once(cell: i64) -> void {
+    let prev = atomic_fetch_or_u64(builtin.lossy_to[usize](cell), TR_PRODUCER_DONE)
+    if (prev & TR_PRODUCER_DONE) == 0 {
+        tr_cell_release(cell)
+    }
+}
+
 fn tr_run_body[T: Send](cell: i64, move body: send once fn() -> T) -> void {
     if tr_cell_cancel_requested(cell) || is_cancelled() {
         tr_cell_publish_terminal_err(cell, TR_CANCELED)
-        tr_cell_release(cell)
+        tr_cell_release_producer_once(cell)
         return
     }
     let guard = tr_push_trap_guard(cell)
@@ -495,14 +695,33 @@ fn tr_run_body[T: Send](cell: i64, move body: send once fn() -> T) -> void {
     } else {
         tr_cell_publish_value[T](cell, move value)
     }
-    tr_cell_release(cell)
+    tr_cell_release_producer_once(cell)
+}
+
+@scoped(body)
+fn tr_run_scoped_body[T: Send](cell: i64, move body: send once fn() -> T) -> void {
+    if tr_cell_cancel_requested(cell) || is_cancelled() {
+        tr_cell_publish_terminal_err(cell, TR_CANCELED)
+        tr_cell_release_producer_once(cell)
+        return
+    }
+    let guard = tr_push_trap_guard(cell)
+    let value = body()
+    tr_pop_trap_guard(guard)
+    if tr_cell_cancel_requested(cell) {
+        drop(move value)
+        tr_cell_publish_terminal_err(cell, TR_CANCELED)
+    } else {
+        tr_cell_publish_value[T](cell, move value)
+    }
+    tr_cell_release_producer_once(cell)
 }
 
 /// Linear handle to an owned background task spawned via `TaskMgr.spawn_handle`.
 ///
 /// Dropping a `JoinHandle[T]` without calling `join` or `detach` requests
-/// cooperative cancellation and abandons result ownership without blocking on
-/// a full join.
+/// cooperative cancellation, abandons result ownership, and schedules scope
+/// reclamation without blocking the caller.
 @unique
 pub struct JoinHandle[T] {
     cell: i64,
@@ -515,10 +734,11 @@ impl[T] JoinHandle[T] {
     /// child and the terminal outcome is still awaited so committed values are
     /// never discarded.
     pub fn join(move self) -> Result[T, JoinErr] {
-        let JoinHandle { cell: cell, mgr_handle: _ } = move self
+        let JoinHandle { cell: cell, mgr_handle: mgr_handle } = move self
         let res = tr_cell_wait_consuming[T](cell)
         tr_cell_destroy_scope(cell)
         tr_cell_release(cell)
+        reap_deferred_scopes(mgr_handle)
         return move res
     }
 
@@ -531,6 +751,7 @@ impl[T] JoinHandle[T] {
             Ok(move outcome) => {
                 tr_cell_destroy_scope(cell)
                 tr_cell_release(cell)
+                reap_deferred_scopes(mgr_handle)
                 return Ok(move outcome)
             },
             Err(wait_err) => {
@@ -544,7 +765,8 @@ impl[T] JoinHandle[T] {
         let JoinHandle { cell: cell, mgr_handle: mgr_handle } = move self
         match tr_cell_try_take[T](cell) {
             Some(move outcome) => {
-                tr_cell_retire_scope_nonblocking(cell, mgr_handle, false)
+                let scope = tr_cell_take_scope(cell)
+                deferred_scope_retire(mgr_handle, scope, false)
                 tr_cell_release(cell)
                 return Ok(move outcome)
             },
@@ -573,11 +795,12 @@ impl[T] JoinHandle[T] {
         tr_cell_request_cancel(self.cell)
     }
 
-    /// Relinquishes result ownership without canceling the task.
+    /// Relinquishes result ownership without canceling the task or blocking.
     pub fn detach(move self) -> void {
         let JoinHandle { cell: cell, mgr_handle: mgr_handle } = move self
         tr_cell_abandon[T](cell, false)
-        tr_cell_retire_scope_nonblocking(cell, mgr_handle, false)
+        let scope = tr_cell_take_scope(cell)
+        deferred_scope_retire(mgr_handle, scope, false)
         tr_cell_release(cell)
     }
 }
@@ -588,7 +811,8 @@ impl[T] Drop for JoinHandle[T] {
         if cell == 0 { return }
         let mgr_handle = self.mgr_handle
         tr_cell_abandon[T](cell, true)
-        tr_cell_retire_scope_nonblocking(cell, mgr_handle, true)
+        let scope = tr_cell_take_scope(cell)
+        deferred_scope_retire(mgr_handle, scope, true)
         tr_cell_release(cell)
     }
 }
@@ -597,6 +821,9 @@ impl[T] Drop for JoinHandle[T] {
 ///
 /// Unlike `JoinHandle[T]`, `ScopedJoinHandle[T]` intentionally omits `detach`
 /// so a scoped child can never outlive its enclosing `TaskScope`.
+/// Each scoped handle owns an independently cancelable child `TaskScope`
+/// linked to the enclosing `TaskScope` so `cancel`, `abort`, and `Drop` wake
+/// even a parked child without canceling siblings.
 @unique
 pub struct ScopedJoinHandle[T] {
     cell: i64,
@@ -659,6 +886,7 @@ impl[T] Drop for ScopedJoinHandle[T] {
         let cell = self.cell
         if cell == 0 { return }
         tr_cell_abandon[T](cell, true)
+        tr_cell_request_cancel(cell)
         tr_cell_release(cell)
     }
 }
@@ -666,6 +894,7 @@ impl[T] Drop for ScopedJoinHandle[T] {
 impl TaskMgr {
     /// Spawns an owned task returning a typed linear `JoinHandle[T]`.
     pub fn spawn_handle[T: Send](self, move body: send once fn() -> T) -> Result[JoinHandle[T], SpawnErr] {
+        reap_deferred_scopes(self.handle)
         if is_cancelled() { return Err(SpawnErr.Canceled) }
         let scope = unsafe { keel_vthread_scope_create(self.handle, 0) }
         if scope == 0 { return Err(SpawnErr.ShuttingDown) }
@@ -689,14 +918,64 @@ impl TaskMgr {
 
 impl TaskScope {
     /// Spawns a scoped child returning a typed linear `ScopedJoinHandle[T]`
-    /// that cannot be detached from this `TaskScope`.
+    /// that cannot be detached from this `TaskScope`. The child runs in a
+    /// nested `TaskScope` inheriting this scope's cancellation and deadline so
+    /// per-handle `cancel`/`abort`/`Drop` wakes even parked children without
+    /// canceling siblings.
+    @scoped(body)
     pub fn spawn_handle[T: Send](self, move body: send once fn() -> T) -> Result[ScopedJoinHandle[T], SpawnErr] {
         if is_cancelled() { return Err(SpawnErr.Canceled) }
+        let mgr_handle = self.manager
         let cell = tr_cell_new[T](2, 0)
-        let job: send once fn() -> void = move || {
-            tr_run_body[T](cell, move body)
+        // Wrapper runs inside `self.handle`, so `keel_vthread_scope_create`
+        // inherits the enclosing TaskScope's cancel token and deadline.
+        let wrapper: scoped send once fn() -> void = move || {
+            if tr_cell_cancel_requested(cell) || is_cancelled() {
+                tr_cell_publish_terminal_err(cell, TR_CANCELED)
+                tr_cell_release_producer_once(cell)
+                return
+            }
+            let child_scope = unsafe { keel_vthread_scope_create(mgr_handle, 0) }
+            if child_scope == 0 {
+                tr_cell_publish_terminal_err(cell, TR_CANCELED)
+                tr_cell_release_producer_once(cell)
+                return
+            }
+            // Publish child_scope atomically before checking cancel so any
+            // concurrent cancel()/abort()/Drop sees either the flag or scope.
+            atomic_store_u64(builtin.lossy_to[usize](cell + TR_SCOPE_OFF), builtin.lossy_to[u64](child_scope), .Release)
+            if tr_cell_cancel_requested(cell) || is_cancelled() {
+                tr_cell_destroy_scope(cell)
+                tr_cell_publish_terminal_err(cell, TR_CANCELED)
+                tr_cell_release_producer_once(cell)
+                return
+            }
+            let inner: scoped send once fn() -> void = move || {
+                tr_run_scoped_body[T](cell, move body)
+            }
+            let mut child_s = TaskScope { handle: child_scope, manager: mgr_handle, guarded: true }
+            let spawned = child_s.spawn(move inner)
+            child_s.handle = 0
+            if spawned.is_err() {
+                tr_cell_destroy_scope(cell)
+                tr_cell_publish_terminal_err(cell, TR_CANCELED)
+                tr_cell_release_producer_once(cell)
+                return
+            }
+            // Shield the drain join so parent/handle cancellation genuinely
+            // parks this wrapper until the inner child finishes cleanup.
+            let mut prev_depth: u32 = 0
+            let prev_deadline = unsafe {
+                kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+            }
+            let _ = unsafe { keel_vthread_scope_join(child_scope) }
+            unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+            tr_cell_destroy_scope(cell)
+            // Idempotent fallback in case run_task skipped a pre-canceled inner task.
+            tr_cell_publish_terminal_err(cell, TR_CANCELED)
+            tr_cell_release_producer_once(cell)
         }
-        let spawned = spawn_owned_always(self.handle, true, 0, move job)
+        let spawned = self.spawn(move wrapper)
         match spawned {
             Ok(_) => {
                 return Ok(ScopedJoinHandle[T] { cell: cell })

@@ -1,4 +1,5 @@
-//! Structured concurrent race combinators with mandatory loser drainage.
+//! Structured concurrent race combinators with mandatory loser drainage,
+//! immutable terminal arbitration, and parent-cancel / deadline precedence.
 
 package std.task
 
@@ -25,17 +26,19 @@ pub enum RaceErr {
     Other,
 }
 
-// Race2 shared state:
-//   offset 0:  state: u64 (atomic: RS_OPEN=0, RS_LEFT=1, RS_RIGHT=2, RS_TIMED_OUT=3, RS_CANCELED=4, RS_TRAPPED=5)
+// Race2 / RaceOk shared state:
+//   offset 0:  state: u64 (atomic)
 //   offset 8:  comp: keel_completion_t (32 bytes, 8..40)
 //   offset 40: left_scope: i64
 //   offset 48: right_scope: i64
 //   offset 56: bound_ns: i64 (0 = unbounded)
+//   offset 64: parent_cancel: i64 (ambient cancel pointer captured at entry)
 const RS_COMP_OFF: i64 = 8
 const RS_LEFT_SCOPE_OFF: i64 = 40
 const RS_RIGHT_SCOPE_OFF: i64 = 48
 const RS_BOUND_OFF: i64 = 56
-const RS_SIZE: i64 = 64
+const RS_PARENT_CANCEL_OFF: i64 = 64
+const RS_SIZE: i64 = 72
 
 const RS_OPEN: u64 = 0
 const RS_LEFT: u64 = 1
@@ -100,7 +103,7 @@ fn race_slot_destroy[T](storage: i64) -> void {
     drop(move val)
 }
 
-fn race_state_new(left_scope: i64, right_scope: i64, bound_ns: i64) -> i64 {
+fn race_state_new(left_scope: i64, right_scope: i64, bound_ns: i64, parent_cancel: i64) -> i64 {
     let st = __alloc_state(RS_SIZE)
     assert_msg(st != 0, "cannot allocate race state")
     atomic_store_u64(builtin.lossy_to[usize](st), RS_OPEN, .Relaxed)
@@ -109,8 +112,24 @@ fn race_state_new(left_scope: i64, right_scope: i64, bound_ns: i64) -> i64 {
         ptr_store[i64](st + RS_LEFT_SCOPE_OFF, 0, left_scope)
         ptr_store[i64](st + RS_RIGHT_SCOPE_OFF, 0, right_scope)
         ptr_store[i64](st + RS_BOUND_OFF, 0, bound_ns)
+        ptr_store[i64](st + RS_PARENT_CANCEL_OFF, 0, parent_cancel)
     }
     return st
+}
+
+@no_suspend
+fn race_parent_canceled(st: i64) -> bool {
+    let pc = unsafe { ptr_load[i64](st + RS_PARENT_CANCEL_OFF, 0) }
+    if pc != 0 && unsafe { keel_cancel_is_canceled(ptr.from_addr[*mut void](builtin.lossy_to[usize](pc))) } {
+        return true
+    }
+    return false
+}
+
+@no_suspend
+fn race_deadline_expired(st: i64) -> bool {
+    let bound = unsafe { ptr_load[i64](st + RS_BOUND_OFF, 0) }
+    return bound != 0 && monotonic_now_ns() >= bound
 }
 
 @no_suspend
@@ -121,23 +140,87 @@ fn race_cancel_other(st: i64, loser_off: i64) -> void {
     }
 }
 
+// Cancel BOTH scopes, JOIN BOTH scopes under an unconditional shield, and
+// ONLY THEN destroy either scope. This guarantees neither branch can ever
+// execute `race_cancel_other` against a freed scope pointer (fixes P0 #1).
+fn race_drain_and_destroy_both(left_scope: i64, right_scope: i64) -> void {
+    let mut prev_depth: u32 = 0
+    let prev_deadline = unsafe {
+        kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+    }
+    unsafe {
+        keel_vthread_scope_cancel(left_scope)
+        keel_vthread_scope_cancel(right_scope)
+        let _ = keel_vthread_scope_join(left_scope)
+        let _ = keel_vthread_scope_join(right_scope)
+        keel_vthread_scope_destroy(left_scope)
+        keel_vthread_scope_destroy(right_scope)
+    }
+    unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+}
+
+// Centralized Race2 arbitration: parent cancellation and effective deadline
+// always take precedence over accepting a branch outcome.
 @no_suspend
 fn race_claim_winner(st: i64, winner: u64, loser_off: i64) -> bool {
     let mut effective = winner
+    let mut cancel_both = false
     if winner == RS_LEFT || winner == RS_RIGHT {
-        let bound = unsafe { ptr_load[i64](st + RS_BOUND_OFF, 0) }
-        if bound != 0 && monotonic_now_ns() >= bound {
+        if race_parent_canceled(st) {
+            effective = RS_CANCELED
+            cancel_both = true
+        } else if race_deadline_expired(st) {
             effective = RS_TIMED_OUT
+            cancel_both = true
         }
     }
     let mut observed: u64 = 0
     let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
     if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), RS_OPEN, effective, out) {
-        if loser_off != 0 {
+        if cancel_both {
+            race_cancel_other(st, RS_LEFT_SCOPE_OFF)
+            race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
+        } else if loser_off != 0 {
             race_cancel_other(st, loser_off)
         }
         unsafe { keel_completion_signal(st + RS_COMP_OFF) }
         return effective == winner
+    }
+    return false
+}
+
+// Centralized RaceOk arbitration: open-phase-only CAS preserves error bits,
+// leaves every terminal phase immutable, and checks parent cancellation and
+// effective deadline before accepting either success OR dual error.
+@no_suspend
+fn ro_try_claim_outcome(st: i64, desired_phase: u64, loser_off: i64, check_limits: bool) -> bool {
+    let mut effective = desired_phase
+    let mut cancel_both = false
+    if check_limits {
+        if race_parent_canceled(st) {
+            effective = RO_CANCELED
+            cancel_both = true
+        } else if race_deadline_expired(st) {
+            effective = RO_TIMED_OUT
+            cancel_both = true
+        }
+    }
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
+    while (cur & RO_PHASE_MASK) == RO_OPEN {
+        let next = (cur & RO_ERR_MASK) | effective
+        if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
+            if cancel_both {
+                race_cancel_other(st, RS_LEFT_SCOPE_OFF)
+                race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
+            } else if loser_off != 0 {
+                race_cancel_other(st, loser_off)
+            }
+            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+            return effective == desired_phase
+        }
+        cur = observed
     }
     return false
 }
@@ -147,19 +230,8 @@ fn race_cleanup_on_unwind(address: i64, _reason: i32) -> void {
     __free_state(address)
     if guard.race_state == 0 { return }
     if guard.is_ok_race != 0 {
-        let mut observed: u64 = 0
-        let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
-        let mut cur = atomic_load_u64(builtin.lossy_to[usize](guard.race_state), .Acquire)
-        while (cur & RO_PHASE_MASK) == RO_OPEN {
-            let next = (cur & RO_ERR_MASK) | RO_TRAPPED
-            if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](guard.race_state), cur, next, out) {
-                race_cancel_other(guard.race_state, RS_LEFT_SCOPE_OFF)
-                race_cancel_other(guard.race_state, RS_RIGHT_SCOPE_OFF)
-                unsafe { keel_completion_signal(guard.race_state + RS_COMP_OFF) }
-                return
-            }
-            cur = observed
-        }
+        let _ = ro_try_claim_outcome(guard.race_state, RO_TRAPPED, RS_LEFT_SCOPE_OFF, false)
+        race_cancel_other(guard.race_state, RS_RIGHT_SCOPE_OFF)
     } else {
         if race_claim_winner(guard.race_state, RS_TRAPPED, RS_LEFT_SCOPE_OFF) {
             race_cancel_other(guard.race_state, RS_RIGHT_SCOPE_OFF)
@@ -224,36 +296,47 @@ pub fn race[A: Send, B: Send](
         return Err(RaceErr.Spawn(SpawnErr.Overloaded))
     }
 
-    let st = race_state_new(left_scope, right_scope, bound)
+    let parent_cancel = unsafe { builtin.lossy_to[i64](builtin.addr(keel_task_ambient_cancel())) }
+    let st = race_state_new(left_scope, right_scope, bound, parent_cancel)
     let left_slot = race_slot_new[A]()
     let right_slot = race_slot_new[B]()
 
     let left_job: scoped send once fn() -> void = move || {
         start.wait() catch {
-            if race_claim_winner(st, RS_CANCELED, RS_RIGHT_SCOPE_OFF) {}
+            if race_parent_canceled(st) {
+                let _ = race_claim_winner(st, RS_CANCELED, RS_RIGHT_SCOPE_OFF)
+            } else if race_deadline_expired(st) {
+                let _ = race_claim_winner(st, RS_TIMED_OUT, RS_RIGHT_SCOPE_OFF)
+            } else {
+                let _ = race_claim_winner(st, RS_CANCELED, RS_RIGHT_SCOPE_OFF)
+            }
             return
         }
-        if is_cancelled() || atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) != RS_OPEN {
+        if is_cancelled() || race_parent_canceled(st) ||
+            atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) != RS_OPEN {
             return
         }
         let guard = race_push_trap_guard(st, false)
         let val = left()
         race_pop_trap_guard(guard)
-        // Store before CAS so the winner slot is always initialized before the
-        // parent wakes and drains. Only a single writer ever touches left_slot.
         let cell = race_slot_cell[A](left_slot)
         unsafe { *cell = Some(move val) }
-        if !race_claim_winner(st, RS_LEFT, RS_RIGHT_SCOPE_OFF) {
-            // Lost the race; parent will drain and destroy left_slot once.
-        }
+        let _ = race_claim_winner(st, RS_LEFT, RS_RIGHT_SCOPE_OFF)
     }
 
     let right_job: scoped send once fn() -> void = move || {
         start.wait() catch {
-            if race_claim_winner(st, RS_CANCELED, RS_LEFT_SCOPE_OFF) {}
+            if race_parent_canceled(st) {
+                let _ = race_claim_winner(st, RS_CANCELED, RS_LEFT_SCOPE_OFF)
+            } else if race_deadline_expired(st) {
+                let _ = race_claim_winner(st, RS_TIMED_OUT, RS_LEFT_SCOPE_OFF)
+            } else {
+                let _ = race_claim_winner(st, RS_CANCELED, RS_LEFT_SCOPE_OFF)
+            }
             return
         }
-        if is_cancelled() || atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) != RS_OPEN {
+        if is_cancelled() || race_parent_canceled(st) ||
+            atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) != RS_OPEN {
             return
         }
         let guard = race_push_trap_guard(st, false)
@@ -261,9 +344,7 @@ pub fn race[A: Send, B: Send](
         race_pop_trap_guard(guard)
         let cell = race_slot_cell[B](right_slot)
         unsafe { *cell = Some(move val) }
-        if !race_claim_winner(st, RS_RIGHT, RS_LEFT_SCOPE_OFF) {
-            // Lost the race; parent will drain and destroy right_slot once.
-        }
+        let _ = race_claim_winner(st, RS_RIGHT, RS_LEFT_SCOPE_OFF)
     }
 
     let mut left_s = TaskScope { handle: left_scope, manager: mgr.handle, guarded: true }
@@ -276,10 +357,7 @@ pub fn race[A: Send, B: Send](
             start.complete()
             left_s.handle = 0
             right_s.handle = 0
-            unsafe {
-                keel_vthread_scope_destroy(left_scope)
-                keel_vthread_scope_destroy(right_scope)
-            }
+            race_drain_and_destroy_both(left_scope, right_scope)
             start.destroy()
             race_slot_destroy[A](left_slot)
             race_slot_destroy[B](right_slot)
@@ -292,14 +370,10 @@ pub fn race[A: Send, B: Send](
     match r_res {
         Ok(_) => {},
         Err(err) => {
-            unsafe { keel_vthread_scope_cancel(left_scope) }
             start.complete()
             left_s.handle = 0
             right_s.handle = 0
-            unsafe {
-                keel_vthread_scope_destroy(left_scope)
-                keel_vthread_scope_destroy(right_scope)
-            }
+            race_drain_and_destroy_both(left_scope, right_scope)
             start.destroy()
             race_slot_destroy[A](left_slot)
             race_slot_destroy[B](right_slot)
@@ -310,7 +384,6 @@ pub fn race[A: Send, B: Send](
     left_s.handle = 0
     right_s.handle = 0
 
-    // Both branches are admitted; release them concurrently.
     start.complete()
 
     while atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) == RS_OPEN {
@@ -329,14 +402,8 @@ pub fn race[A: Send, B: Send](
         }
     }
 
-    // Mandatory structured drainage: cancel and join BOTH scopes before
-    // releasing slots or returning so borrowed captures cannot dangle.
-    unsafe {
-        keel_vthread_scope_cancel(left_scope)
-        keel_vthread_scope_cancel(right_scope)
-        keel_vthread_scope_destroy(left_scope)
-        keel_vthread_scope_destroy(right_scope)
-    }
+    // Cancel both -> join both (shielded) -> destroy both (fixes P0 #1 & P0 #5).
+    race_drain_and_destroy_both(left_scope, right_scope)
     start.destroy()
 
     let winner = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
@@ -411,7 +478,8 @@ pub fn race_ok[T: Send, E: Send](
         return Err(RaceErr.Spawn(SpawnErr.Overloaded))
     }
 
-    let st = race_state_new(left_scope, right_scope, bound)
+    let parent_cancel = unsafe { builtin.lossy_to[i64](builtin.addr(keel_task_ambient_cancel())) }
+    let st = race_state_new(left_scope, right_scope, bound, parent_cancel)
     let left_ok_slot = race_slot_new[T]()
     let right_ok_slot = race_slot_new[T]()
     let left_err_slot = race_slot_new[E]()
@@ -419,11 +487,14 @@ pub fn race_ok[T: Send, E: Send](
 
     let left_job: scoped send once fn() -> void = move || {
         start.wait() catch {
-            let _ = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_CANCELED)
-            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+            let reason = if race_parent_canceled(st) { RO_CANCELED }
+                else if race_deadline_expired(st) { RO_TIMED_OUT }
+                else { RO_CANCELED }
+            let _ = ro_try_claim_outcome(st, reason, RS_RIGHT_SCOPE_OFF, false)
             return
         }
-        if is_cancelled() || (atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK) != RO_OPEN {
+        if is_cancelled() || race_parent_canceled(st) ||
+            (atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK) != RO_OPEN {
             return
         }
         let guard = race_push_trap_guard(st, true)
@@ -431,38 +502,16 @@ pub fn race_ok[T: Send, E: Send](
         race_pop_trap_guard(guard)
         match move res {
             Ok(move v) => {
-                let bnd = unsafe { ptr_load[i64](st + RS_BOUND_OFF, 0) }
-                let win_phase = if bnd != 0 && monotonic_now_ns() >= bnd { RO_TIMED_OUT } else { RO_LEFT_OK }
                 let cell = race_slot_cell[T](left_ok_slot)
                 unsafe { *cell = Some(move v) }
-                let mut observed: u64 = 0
-                let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
-                let mut cur = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
-                while (cur & RO_PHASE_MASK) == RO_OPEN {
-                    let next = (cur & RO_ERR_MASK) | win_phase
-                    if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
-                        race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
-                        unsafe { keel_completion_signal(st + RS_COMP_OFF) }
-                        return
-                    }
-                    cur = observed
-                }
+                let _ = ro_try_claim_outcome(st, RO_LEFT_OK, RS_RIGHT_SCOPE_OFF, true)
             },
             Err(move e) => {
                 let cell = race_slot_cell[E](left_err_slot)
                 unsafe { *cell = Some(move e) }
-                let mut cur = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_LEFT_ERR) | RO_LEFT_ERR
+                let cur = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_LEFT_ERR) | RO_LEFT_ERR
                 if (cur & RO_RIGHT_ERR) != 0 && (cur & RO_PHASE_MASK) == RO_OPEN {
-                    let mut observed: u64 = 0
-                    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
-                    while (cur & RO_PHASE_MASK) == RO_OPEN {
-                        let next = (cur & RO_ERR_MASK) | RO_BOTH_ERR
-                        if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
-                            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
-                            return
-                        }
-                        cur = observed
-                    }
+                    let _ = ro_try_claim_outcome(st, RO_BOTH_ERR, 0, true)
                 }
             },
         }
@@ -470,11 +519,14 @@ pub fn race_ok[T: Send, E: Send](
 
     let right_job: scoped send once fn() -> void = move || {
         start.wait() catch {
-            let _ = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_CANCELED)
-            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
+            let reason = if race_parent_canceled(st) { RO_CANCELED }
+                else if race_deadline_expired(st) { RO_TIMED_OUT }
+                else { RO_CANCELED }
+            let _ = ro_try_claim_outcome(st, reason, RS_LEFT_SCOPE_OFF, false)
             return
         }
-        if is_cancelled() || (atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK) != RO_OPEN {
+        if is_cancelled() || race_parent_canceled(st) ||
+            (atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK) != RO_OPEN {
             return
         }
         let guard = race_push_trap_guard(st, true)
@@ -482,38 +534,16 @@ pub fn race_ok[T: Send, E: Send](
         race_pop_trap_guard(guard)
         match move res {
             Ok(move v) => {
-                let bnd = unsafe { ptr_load[i64](st + RS_BOUND_OFF, 0) }
-                let win_phase = if bnd != 0 && monotonic_now_ns() >= bnd { RO_TIMED_OUT } else { RO_RIGHT_OK }
                 let cell = race_slot_cell[T](right_ok_slot)
                 unsafe { *cell = Some(move v) }
-                let mut observed: u64 = 0
-                let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
-                let mut cur = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
-                while (cur & RO_PHASE_MASK) == RO_OPEN {
-                    let next = (cur & RO_ERR_MASK) | win_phase
-                    if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
-                        race_cancel_other(st, RS_LEFT_SCOPE_OFF)
-                        unsafe { keel_completion_signal(st + RS_COMP_OFF) }
-                        return
-                    }
-                    cur = observed
-                }
+                let _ = ro_try_claim_outcome(st, RO_RIGHT_OK, RS_LEFT_SCOPE_OFF, true)
             },
             Err(move e) => {
                 let cell = race_slot_cell[E](right_err_slot)
                 unsafe { *cell = Some(move e) }
-                let mut cur = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_RIGHT_ERR) | RO_RIGHT_ERR
+                let cur = atomic_fetch_or_u64(builtin.lossy_to[usize](st), RO_RIGHT_ERR) | RO_RIGHT_ERR
                 if (cur & RO_LEFT_ERR) != 0 && (cur & RO_PHASE_MASK) == RO_OPEN {
-                    let mut observed: u64 = 0
-                    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
-                    while (cur & RO_PHASE_MASK) == RO_OPEN {
-                        let next = (cur & RO_ERR_MASK) | RO_BOTH_ERR
-                        if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
-                            unsafe { keel_completion_signal(st + RS_COMP_OFF) }
-                            return
-                        }
-                        cur = observed
-                    }
+                    let _ = ro_try_claim_outcome(st, RO_BOTH_ERR, 0, true)
                 }
             },
         }
@@ -529,10 +559,7 @@ pub fn race_ok[T: Send, E: Send](
             start.complete()
             left_s.handle = 0
             right_s.handle = 0
-            unsafe {
-                keel_vthread_scope_destroy(left_scope)
-                keel_vthread_scope_destroy(right_scope)
-            }
+            race_drain_and_destroy_both(left_scope, right_scope)
             start.destroy()
             race_slot_destroy[T](left_ok_slot)
             race_slot_destroy[T](right_ok_slot)
@@ -547,14 +574,10 @@ pub fn race_ok[T: Send, E: Send](
     match r_res {
         Ok(_) => {},
         Err(err) => {
-            unsafe { keel_vthread_scope_cancel(left_scope) }
             start.complete()
             left_s.handle = 0
             right_s.handle = 0
-            unsafe {
-                keel_vthread_scope_destroy(left_scope)
-                keel_vthread_scope_destroy(right_scope)
-            }
+            race_drain_and_destroy_both(left_scope, right_scope)
             start.destroy()
             race_slot_destroy[T](left_ok_slot)
             race_slot_destroy[T](right_ok_slot)
@@ -575,29 +598,14 @@ pub fn race_ok[T: Send, E: Send](
         }
         if wait_st == 2 || wait_st == 3 {
             let term = if wait_st == 3 { RO_TIMED_OUT } else { RO_CANCELED }
-            let mut observed: u64 = 0
-            let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
-            let mut cur = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire)
-            while (cur & RO_PHASE_MASK) == RO_OPEN {
-                let next = (cur & RO_ERR_MASK) | term
-                if atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](st), cur, next, out) {
-                    break
-                }
-                cur = observed
-            }
-            race_cancel_other(st, RS_LEFT_SCOPE_OFF)
+            let _ = ro_try_claim_outcome(st, term, RS_LEFT_SCOPE_OFF, false)
             race_cancel_other(st, RS_RIGHT_SCOPE_OFF)
             break
         }
     }
 
-    // Drain both branches unconditionally before returning or dropping slots.
-    unsafe {
-        keel_vthread_scope_cancel(left_scope)
-        keel_vthread_scope_cancel(right_scope)
-        keel_vthread_scope_destroy(left_scope)
-        keel_vthread_scope_destroy(right_scope)
-    }
+    // Cancel both -> join both (shielded) -> destroy both (fixes P0 #1 & P0 #5).
+    race_drain_and_destroy_both(left_scope, right_scope)
     start.destroy()
 
     let phase = atomic_load_u64(builtin.lossy_to[usize](st), .Acquire) & RO_PHASE_MASK

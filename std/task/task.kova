@@ -432,13 +432,17 @@ impl TaskMgr {
     // or exits. This bounds steps, not elapsed time. Returns -1 on a negative
     // limit, isolated manager, foreign thread or recursive drive.
     pub fn pump(self, limit: i64) -> i64 {
-        return unsafe { keel_vthread_pump(self.handle, limit) }
+        let stepped = unsafe { keel_vthread_pump(self.handle, limit) }
+        reap_deferred_scopes(self.handle)
+        return stepped
     }
 
     // Join from outside the manager's tasks. For a local manager, the creating
     // thread runs its tasks here. Use Deadline.none() for an unbounded wait.
     pub fn join(self, deadline: Deadline) -> bool {
-        return unsafe { keel_vthread_join(self.handle, deadline.as_ns()) } == 1
+        let joined = unsafe { keel_vthread_join(self.handle, deadline.as_ns()) } == 1
+        reap_deferred_scopes(self.handle)
+        return joined
     }
 
     pub fn spawned(self) -> i64 {
@@ -475,6 +479,7 @@ impl TaskMgr {
     /// Structured scopes must still join even when this call returns.
     pub fn drain_until(self, limit: Deadline) -> Result[CleanupDrain, DrainErr] {
         let status = unsafe { keel_vthread_join_cleanup(self.handle, effective_deadline_ns(limit)) }
+        reap_deferred_scopes(self.handle)
         if status == 0 { return Ok(CleanupDrain.Drained) }
         if status == -2 { return Ok(CleanupDrain.Pending) }
         if status == -3 { return Err(DrainErr.Canceled) }
@@ -486,6 +491,7 @@ impl TaskMgr {
     /// failure, including failures already observed via drain_until.
     /// Invalid means the caller cannot destroy the manager.
     pub fn destroy_checked(self) -> Result[void, DrainErr] {
+        reap_deferred_scopes_on_destroy(self.handle)
         let status = unsafe { keel_vthread_destroy_checked(self.handle) }
         if status == 0 { return Ok(void) }
         if status > 0 { return Err(DrainErr.Failed(status)) }
@@ -498,6 +504,7 @@ impl TaskMgr {
     // With cleanup reporting, call destroy_checked or observe the terminal
     // drain result first. Unobserved cleanup failures abort on destroy.
     pub fn destroy(move self) -> void {
+        reap_deferred_scopes_on_destroy(self.handle)
         unsafe { keel_vthread_destroy(self.handle) }
     }
 }
