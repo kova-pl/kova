@@ -120,6 +120,99 @@ fn eff_field_access_is_secret(hir: TypedHir, recv_tid: TypeId, fname: String) ->
     return false
 }
 
+fn eff_const_nonneg_i64(hir: TypedHir, expr_id: u32) -> Option[i64] {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return None }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind != HIR_EXPR_INT { return None }
+    let text = hir.pool.sym_text(e.data0)
+    let n = str_len(text)
+    if n == 0 { return None }
+    let mut base: i64 = 10
+    let mut i: i64 = 0
+    if n >= 2 && str_at(text, 0) == 48 {
+        let p = str_at(text, 1)
+        if p == 120 || p == 88 { base = 16; i = 2 }
+        else if p == 98 || p == 66 { base = 2; i = 2 }
+        else if p == 111 || p == 79 { base = 8; i = 2 }
+    }
+    let mut val: i64 = 0
+    let mut saw_digit = false
+    while i < n {
+        let ch = str_at(text, i)
+        if ch == 95 { i += 1; continue }
+        let d = if ch >= 48 && ch <= 57 { ch - 48 }
+            else if ch >= 97 && ch <= 102 { ch - 87 }
+            else if ch >= 65 && ch <= 70 { ch - 55 }
+            else { return None }
+        if d >= base { return None }
+        if val > (9223372036854775807 - d) / base { return None }
+        val = val * base + d
+        saw_digit = true
+        i += 1
+    }
+    if !saw_digit { return None }
+    return Some(val)
+}
+
+fn eff_index_is_proven_inbounds(hir: TypedHir, e: HirExpr) -> bool {
+    if (e.flags & HIR_EFLAG_SUBSLICE) != 0 { return false }
+    if e.data0 == HIR_NONE || hir_i64(e.data0) >= hir.exprs.len() { return false }
+    let base_ty = hir.exprs.index_get(hir_i64(e.data0)).type_id
+    if base_ty == HIR_NONE { return false }
+    let mut brow = hir.pool.type_row(base_ty)
+    let mut d: i64 = 0
+    while d < 4 && brow.kind == HIR_TY_REF && brow.first != HIR_NONE {
+        brow = hir.pool.type_row(brow.first)
+        d += 1
+    }
+    if brow.kind != HIR_TY_ARRAY || (brow.second & 2147483648) != 0 { return false }
+    let arr_len = hir_i64(brow.second)
+    if let Some(idx_val) = eff_const_nonneg_i64(hir, e.data1) {
+        return idx_val >= 0 && idx_val < arr_len
+    }
+    return false
+}
+
+fn eff_type_contains_mut_view(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if tid == HIR_NONE || depth > 8 { return false }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_SLICE_MUT || row.kind == HIR_TY_PTR_MUT { return true }
+    if row.kind == HIR_TY_REF || row.kind == HIR_TY_OPT || row.kind == HIR_TY_SLICE ||
+       row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_MAYBE_UNINIT {
+        return row.first != HIR_NONE && eff_type_contains_mut_view(hir, row.first, depth + 1)
+    }
+    return false
+}
+
+fn eff_assign_mutates_caller_state(hir: TypedHir, lhs_id: u32) -> bool {
+    let mut cur = lhs_id
+    let mut d: i64 = 0
+    while d < 16 && cur != HIR_NONE && hir_i64(cur) < hir.exprs.len() {
+        let e = hir.exprs.index_get(hir_i64(cur))
+        if e.kind == HIR_EXPR_FIELD || e.kind == HIR_EXPR_INDEX {
+            cur = e.data0
+            d += 1
+            continue
+        }
+        if e.kind == HIR_EXPR_UNARY {
+            // Dereference assignment writes through a caller-supplied pointer/reference.
+            if hir_i64(e.data0) == TOK_STAR { return true }
+            cur = e.data1
+            d += 1
+            continue
+        }
+        if e.kind == HIR_EXPR_LOCAL {
+            let lidx = hir_i64(e.data0)
+            if lidx >= 0 && lidx < hir.locals.len() {
+                let loc = hir.locals.index_get(lidx)
+                return loc.is_param
+            }
+        }
+        return false
+    }
+    return false
+}
+
 fn eff_is_generic_template(hir: TypedHir, fn_idx: i64) -> bool {
     if fn_idx < 0 || fn_idx >= hir.funcs.len() { return false }
     let f = hir.funcs.index_get(fn_idx)
@@ -1485,9 +1578,22 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                         }
                         if s.data3 != HIR_NONE { block_work.push(s.data3) }
                     } else if s.kind == HIR_STMT_ASSIGN {
+                        let aop = hir_i64(s.data0)
+                        if (aop == TOK_DIV_EQ || aop == TOK_MOD_EQ) {
+                            let safe_div = if let Some(rv) = eff_const_nonneg_i64(hir, s.data2) { rv > 0 } else { false }
+                            if !safe_div {
+                                eff_mark_panic(st, owner_idx, "checked division/modulo assignment", s.span)
+                            }
+                        }
                         if s.data1 != HIR_NONE && hir_i64(s.data1) < hir.exprs.len() {
+                            if (hir.funcs.index_get(owner_idx).effect_flags & HIR_EFF_OBS_PROBE) != 0 &&
+                               eff_assign_mutates_caller_state(hir, s.data1) {
+                                hir.diags.error("E0300", s.span,
+                                    "`@obs_probe` function `" + eff_display_fn_name(hir, owner_idx) +
+                                    "` cannot mutate caller-owned business state")
+                            }
                             let lhs_ty = hir.exprs.index_get(hir_i64(s.data1)).type_id
-                            if hir_i64(s.data0) == TOK_PLUS_EQ && lhs_ty == HIR_TID_STRING {
+                            if aop == TOK_PLUS_EQ && lhs_ty == HIR_TID_STRING {
                                 eff_mark_alloc(st, owner_idx, "string concatenation (+=)", s.span)
                             }
                             if s.data2 != HIR_NONE {
@@ -1532,8 +1638,15 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
                 eff_mark_alloc(st, owner_idx, "new allocation", e.span)
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_BINARY {
-                if hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
+                let bop = hir_i64(e.data0)
+                if bop == TOK_PLUS && e.type_id == HIR_TID_STRING {
                     eff_mark_alloc(st, owner_idx, "string concatenation (+)", e.span)
+                }
+                if bop == 47 || bop == 37 {
+                    let safe_rhs = if let Some(rv) = eff_const_nonneg_i64(hir, e.data2) { rv > 0 } else { false }
+                    if !safe_rhs {
+                        eff_mark_panic(st, owner_idx, "checked division/modulo", e.span)
+                    }
                 }
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
                 if e.data2 != HIR_NONE { expr_work.push(e.data2) }
@@ -1867,6 +1980,9 @@ fn eff_scan_body_from(hir: TypedHir, st: EffScanState, owner_idx: i64,
             } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST {
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
             } else if e.kind == HIR_EXPR_INDEX {
+                if !eff_index_is_proven_inbounds(hir, e) {
+                    eff_mark_panic(st, owner_idx, "bounds-checked indexing", e.span)
+                }
                 if e.data0 != HIR_NONE { expr_work.push(e.data0) }
                 if e.data1 != HIR_NONE { expr_work.push(e.data1) }
                 if (e.flags & HIR_EFLAG_SUBSLICE) != 0 && e.data2 != HIR_NONE {
@@ -2911,7 +3027,7 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                 let mut ra = reported_alloc
                 ra.index_set(i, true)
             }
-            if (f.effect_flags & HIR_EFF_PURE) != 0 && impure.index_get(i) && !orig_impure_reported {
+            if !is_obs_probe && (f.effect_flags & HIR_EFF_PURE) != 0 && impure.index_get(i) && !orig_impure_reported {
                 let (chain, diag_span) = eff_build_call_chain_and_span(
                     hir, i, f.span, st.direct_impure, st.direct_impure_reason, st.direct_impure_span,
                     impure, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
@@ -3030,6 +3146,15 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     let mut ra = reported_alloc
                     ra.index_set(i, true)
                 }
+                if impure.index_get(i) && !orig_impure_reported && !reported_impure.index_get(i) {
+                    let (chain, diag_span) = eff_build_call_chain_and_span(
+                        hir, i, f.span, st.direct_impure, st.direct_impure_reason, st.direct_impure_span,
+                        impure, fwd_head, fwd_next, fwd_dst, fwd_span, st.edge_via)
+                    hir.diags.error("E0300", diag_span,
+                        "`@obs_probe` function `" + probe_name + "` must be pure (no global mutation; call chain: " + chain + ")")
+                    let mut ri = reported_impure
+                    ri.index_set(i, true)
+                }
                 if may_io.index_get(i) && !orig_io_reported && !reported_io.index_get(i) {
                     let (chain, diag_span) = eff_build_call_chain_and_span(
                         hir, i, f.span, st.direct_io, st.direct_io_reason, st.direct_io_span,
@@ -3067,8 +3192,23 @@ pub fn hir_propagate_alloc_and_purity_effects(mut hir: TypedHir) -> TypedHir {
                     let pidx = hir_i64(f.param_start) + pi
                     if pidx >= hir.params.len() { break }
                     let pm = hir.params.index_get(pidx)
+                    let pname = hir.pool.sym_text(pm.name_sym)
+                    if pm.is_mut {
+                        if pm.is_self {
+                            hir.diags.error("E0300", f.span,
+                                "`@obs_probe` method `" + probe_name + "` cannot take `mut self`; probes are strictly read-only")
+                        } else {
+                            hir.diags.error("E0300", f.span,
+                                "`@obs_probe` function `" + probe_name + "` parameter `" + pname +
+                                "` cannot be `mut`; probes are strictly read-only")
+                        }
+                    }
+                    if eff_type_contains_mut_view(hir, pm.type_id, 0) {
+                        hir.diags.error("E0300", f.span,
+                            "`@obs_probe` function `" + probe_name + "` parameter `" + pname +
+                            "` cannot expose a mutable view (`[]mut T` / `*mut T`); probes are strictly read-only")
+                    }
                     if eff_type_contains_secret(hir, pm.type_id, 0) {
-                        let pname = hir.pool.sym_text(pm.name_sym)
                         hir.diags.error("E0295", f.span,
                             "`@obs_probe` function `" + probe_name + "` parameter `" + pname +
                             "` carries @secret data; probes cannot observe secret fields or types")
