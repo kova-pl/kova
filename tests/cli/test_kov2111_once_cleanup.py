@@ -222,24 +222,36 @@ fn main() {
                                 cwd=ROOT, capture_output=True, text=True, timeout=180,
                                 env=dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std")), encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # Resolve the actual discard thunk without pinning its closure ordinal.
-        target = re.search(r'store ptr @"([^"]+)\.cabi_thunk", ptr %"discard\$', result.stdout)
-        self.assertIsNotNone(target)
-        body = result.stdout.split('void @"' + target[1] + '"(', 1)[1].split("\n}", 1)[0]
-        self.assertIn("@keel_vthread_spawn_permit_storage", body)
-        # LLVM can print the join before the guarded indirect call. Follow
-        # its outgoing edges to verify that the permit is still live there.
-        blocks = dict(re.findall(r"(?ms)^([\w.]+):(.*?)(?=^[\w.]+:|\Z)", body))
-        calls = [block for block in blocks.values() if re.search(r"call void %", block)]
-        self.assertEqual(len(calls), 1)
-        path = calls[0].split("call void %", 1)[1]
-        for _ in range(len(blocks)):
-            if "@kova_fn_std_mem____free_state" in path:
-                break
-            jump = re.search(r"br label %([\w.]+)", path)
-            self.assertIsNotNone(jump, path)
-            path = blocks[jump[1]]
-        self.assertIn("@kova_fn_std_mem____free_state", path)
+        for name in ("release_permit", "release_permit_canceled"):
+            with self.subTest(name=name):
+                target = re.search(r"(?m)^define .*void @kova_fn_std_task__" + name + r"\(", result.stdout)
+                self.assertIsNotNone(target)
+                body = result.stdout[target.end():].split("\n}", 1)[0]
+                self.assertIn("load %struct.ReservedJob", body)
+                self.assertIn("load %struct.TaskBody", body)
+                blocks = dict(re.findall(r"(?ms)^([\w.]+):(.*?)(?=^[\w.]+:|\Z)", body))
+                # Follow both limiter branches. Every normal return must free
+                # storage once, and the indirect discard must see it live.
+                pending = [("entry", False)]
+                visited = set()
+                discarded = returned = False
+                while pending:
+                    label, freed = pending.pop()
+                    if (label, freed) in visited:
+                        continue
+                    visited.add((label, freed))
+                    for line in blocks[label].splitlines():
+                        if "call void %" in line:
+                            self.assertFalse(freed, line)
+                            discarded = True
+                        if "@kova_fn_std_mem____free_state" in line:
+                            self.assertFalse(freed, line)
+                            freed = True
+                        if "ret void" in line:
+                            self.assertTrue(freed, line)
+                            returned = True
+                        pending.extend((dest, freed) for dest in re.findall(r"label %([\w.]+)", line))
+                self.assertTrue(discarded and returned)
 
     def test_spawn_rejection(self):
         for flags in BACKENDS:

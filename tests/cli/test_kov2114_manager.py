@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from tests.cli.test_kov2112_closure_transfer import BIN, ROOT, invoke
+from tests.cli.test_kov2112_closure_transfer import BIN, ROOT, copy_task_sdk, invoke
 
 
 FIXTURES = ROOT / "tests/fixtures/kov2114"
@@ -84,12 +84,25 @@ def instrument(std):
     """Observe actual limiter mutations. Cancel only the marked queue at dispatch."""
     path = std / "task/task.kova"
     source = path.read_text(encoding="utf-8")
-    dispatch = "let job = unsafe { ptr_load[TaskBody](address, 0) }"
+    counter = "(builtin.lossy_to[usize](address + counter_off), 1)"
+    debit = "let _ = atomic_fetch_add_u64" + counter
+    release = "let _ = atomic_fetch_sub_u64" + counter
+    start = source.index("fn run_task(")
+    end = source.index("fn run_task_always(", start)
+    worker = source[start:end]
+    notify = "limit_release_held(limiter)"
+    check = "if is_cancelled()"
     for needle, replacement in [
-        ("state.inflight += 1", 'state.inflight += 1\n    println("slot-debit")'),
-        ("state.inflight -= 1", 'state.inflight -= 1\n    println("slot-release")'),
-        ("limit_release_slot(limiter)", 'println("notify"); limit_release_slot(limiter)'),
-        (dispatch, dispatch + '\n    if limiter != 0 && limit_state(limiter).max_concurrent == 2 { cancel_current(); println("cancel 3") }'),
+        (notify, 'println("notify"); ' + notify),
+        (check, 'if limiter != 0 && limit_max(limiter) == 2 { cancel_current(); println("cancel 3") }\n    ' + check),
+    ]:
+        if worker.count(needle) != 1:
+            raise AssertionError(f"missing or ambiguous worker hook {needle}")
+        worker = worker.replace(needle, replacement)
+    source = source[:start] + worker + source[end:]
+    for needle, replacement in [
+        (debit, debit + '\n    println("slot-debit")'),
+        (release, release + '\n    println("slot-release")'),
     ]:
         if source.count(needle) != 1:
             raise AssertionError(f"missing or ambiguous limiter hook {needle}")
@@ -104,7 +117,7 @@ class Protocol(unittest.TestCase):
             src = shutil.copytree(FIXTURES, root / "src")
             std = ROOT / "std"
             if name == "limit":
-                std = shutil.copytree(std, root / "std")
+                std = copy_task_sdk(root)
                 instrument(std)
             result = subprocess.run(
                 [BIN, "run", level, "--verify-llvm", "--sanitize=mem", src / (name + ".kova")],
