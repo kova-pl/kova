@@ -2498,8 +2498,38 @@ fn qbuild_write_link_cache(cas_root: String, output: String, output_abs: String,
 
 const QBUILD_NOOP_MAGIC: u32 = 0x464e514b // "KQNF"
 const QBUILD_NOOP_VERSION: u32 = 3
+const QBUILD_NOOP_ID_MAGIC: u32 = 0x3144494b // "KID1" full (dev, ino, ctime, mode) identity trailer
 const QBUILD_NOOP_MAX_BYTES: i64 = 4194304 // 4 MiB
 const QBUILD_RACY_CLEAN_NS: i64 = 2000000000 // 2s racy-clean content hash guard
+
+fn qnoop_put_stamp(out: DomainBytes, st: QueryFileStat) -> bool {
+    if !qnoop_put_u64(out, st.device) { return false }
+    if !qnoop_put_u64(out, st.inode) { return false }
+    if !qnoop_put_u64(out, builtin.bitcast[u64](st.ctime_ns)) { return false }
+    if !qnoop_put_u32(out, st.mode) { return false }
+    let flag: u32 = if query_stat_has_trusted_identity(st) { 1 } else { 0 }
+    if !qnoop_put_u32(out, flag) { return false }
+    return true
+}
+
+fn qnoop_read_stamp(base: i64, pos: i64, limit: i64, size: i64, mtime_ns: i64) -> Option[(QueryFileStat, i64)] {
+    let Some(dev) = qnoop_read_u64(base, pos, limit) else { return None }
+    let Some(ino) = qnoop_read_u64(base, pos + 8, limit) else { return None }
+    let Some(ctime_u) = qnoop_read_u64(base, pos + 16, limit) else { return None }
+    let Some(mode) = qnoop_read_u32(base, pos + 24, limit) else { return None }
+    let Some(flag) = qnoop_read_u32(base, pos + 28, limit) else { return None }
+    let st = QueryFileStat {
+        exists: true,
+        size: size,
+        mtime_ns: mtime_ns,
+        device: dev,
+        inode: ino,
+        ctime_ns: builtin.bitcast[i64](ctime_u),
+        mode: mode,
+        has_identity: flag != 0,
+    }
+    return Some((st, pos + 32))
+}
 
 fn qnoop_put_u32(out: DomainBytes, v: u32) -> bool {
     let u = builtin.to[u64](v)
@@ -2601,13 +2631,16 @@ fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: Str
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
     buf_push_str(b, "kova-m31-noop-v6\n" + cfg.codegen_mode + "\n")
-    let strict = unsafe { keel_env_get("KOVA_REQUIRE_TYPE_OPENNESS") } == "1"
+    let strict_env = env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? ""
+    let aspect_env = env_get("KOVA_ASPECT_MODE") ?? ""
+    let strict = strict_env == "1"
     buf_push_str(b, if strict { "openness=strict\n" } else { "openness=compat\n" })
     if query_cleanup_verify_enabled() { buf_push_str(b, "cleanup-verified-v1\n") }
+    buf_push_str(b, query_semantic_policy_fingerprint(aspect_env, strict_env, query_cleanup_verify_enabled(), cfg.session.share_generics) + "\n")
     buf_push_str(b, "share=" + cfg.session.share_generics + "\n")
     buf_push_str(b, "in=" + input_canon + "\nout=" + output_abs)
-    buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns) + ":" + cfg.compiler_id)
-    buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
+    buf_push_str(b, "\nexe=" + exe_path + ":" + query_stat_format_identity(exe_st) + ":" + cfg.compiler_id)
+    buf_push_str(b, "\nsys=" + bundle + ":" + query_stat_format_identity(bundle_st))
     buf_push_str(b, "\nkind=" + i64_text(builtin.to[i64](link_kind)))
     if cfg.wasm_bridge { buf_push_str(b, "\nwasm-bridge=full") }
     buf_push_str(b, "\ntarget=" + qbuild_resolve_direct_triple(cfg.target_triple) + "\nhot_reload=" + (if cfg.hot_reload { "1" } else { "0" }) + "\nopt=" + i64_text(cfg.opt_level))
@@ -2700,26 +2733,26 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
 
     let Some(file_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
     pos += 4
-    let racy_cutoff = if mf_st.mtime_ns > QBUILD_RACY_CLEAN_NS { mf_st.mtime_ns - QBUILD_RACY_CLEAN_NS } else { 0 }
+    let file_cnt = qdb_i64(file_cnt_u)
+    let src_paths = DomainVec[String].with_capacity(file_cnt)
+    defer src_paths.drop()
+    let src_sizes = DomainVec[i64].with_capacity(file_cnt)
+    defer src_sizes.drop()
+    let src_mtimes = DomainVec[i64].with_capacity(file_cnt)
+    defer src_mtimes.drop()
+    let src_hashes = DomainVec[u64].with_capacity(file_cnt)
+    defer src_hashes.drop()
     let mut fi: i64 = 0
-    while fi < qdb_i64(file_cnt_u) {
+    while fi < file_cnt {
         let Some((fpath, next_pos)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
         let Some(fsz_u) = qnoop_read_u64(base, next_pos, payload_end) else { return None }
         let Some(fmt_u) = qnoop_read_u64(base, next_pos + 8, payload_end) else { return None }
         let Some(fhash) = qnoop_read_u64(base, next_pos + 16, payload_end) else { return None }
         pos = next_pos + 24
-        let fst = query_stat_file(fpath)
-        if !fst.exists || fst.size != builtin.bitcast[i64](fsz_u) || fst.mtime_ns != builtin.bitcast[i64](fmt_u) {
-            return None
-        }
-        // Racy-clean guard: if a source file was modified near the manifest write timestamp,
-        // verify its content hash so same-tick / coarse-mtime edits can never be missed.
-        if fst.mtime_ns >= racy_cutoff {
-            let fbytes = qbuild_read_file_bytes(fpath) catch { return None }
-            let cur_hash = query_hash_bytes_fnv64(fbytes)
-            fbytes.drop()
-            if cur_hash != fhash { return None }
-        }
+        src_paths.push(fpath)
+        src_sizes.push(builtin.bitcast[i64](fsz_u))
+        src_mtimes.push(builtin.bitcast[i64](fmt_u))
+        src_hashes.push(fhash)
         fi += 1
     }
     let Some(arch_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
@@ -2748,6 +2781,36 @@ fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String, cf
         if !str_eq(live_digest, stored_digest) { return None }
         ai += 1
     }
+    // Fail closed if the manifest lacks the full (dev, ino, ctime, mode) identity trailer.
+    let Some(id_magic) = qnoop_read_u32(base, pos, payload_end) else { return None }
+    if id_magic != QBUILD_NOOP_ID_MAGIC { return None }
+    pos += 4
+    let Some((stored_out_st, next_out_pos)) = qnoop_read_stamp(base, pos, payload_end, builtin.bitcast[i64](out_sz_u), builtin.bitcast[i64](out_mt_u)) else { return None }
+    pos = next_out_pos
+    if !query_stat_same_identity(out_st, stored_out_st) { return None }
+
+    let racy_cutoff = if mf_st.mtime_ns > QBUILD_RACY_CLEAN_NS { mf_st.mtime_ns - QBUILD_RACY_CLEAN_NS } else { 0 }
+    fi = 0
+    while fi < file_cnt {
+        let fpath = src_paths.index_get(fi)
+        let fsz = src_sizes.index_get(fi)
+        let fmt = src_mtimes.index_get(fi)
+        let fhash = src_hashes.index_get(fi)
+        let Some((stored_fst, next_fst_pos)) = qnoop_read_stamp(base, pos, payload_end, fsz, fmt) else { return None }
+        pos = next_fst_pos
+        let fst = query_stat_file(fpath)
+        if !fst.exists || fst.size != fsz || fst.mtime_ns != fmt { return None }
+        // Share QueryDb's (dev, ino, ctime, mode) identity check; if identity is
+        // unavailable or uncertain (e.g. symlink / coarse FS), always re-hash content.
+        let id_ok = query_stat_same_identity(fst, stored_fst)
+        if !id_ok || fst.mtime_ns >= racy_cutoff {
+            let fbytes = qbuild_read_file_bytes(fpath) catch { return None }
+            let cur_hash = query_hash_bytes_fnv64(fbytes)
+            fbytes.drop()
+            if cur_hash != fhash { return None }
+        }
+        fi += 1
+    }
     if pos != payload_end { return None }
     return Some((builtin.bitcast[i64](pkgs_u), builtin.bitcast[i64](hits_u)))
 }
@@ -2773,6 +2836,8 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
     file_mtimes.reserve(db.files.len() + 4)
     let file_hashes = DomainVec[u64].new()
     file_hashes.reserve(db.files.len() + 4)
+    let file_stamps = DomainVec[QueryFileStat].new()
+    file_stamps.reserve(db.files.len() + 4)
 
     let mut i: i64 = 0
     while i < db.files.len() {
@@ -2787,6 +2852,16 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
         file_sizes.push(f.size)
         file_mtimes.push(f.mtime_ns)
         file_hashes.push(fhash_bytes)
+        file_stamps.push(QueryFileStat {
+            exists: true,
+            size: f.size,
+            mtime_ns: f.mtime_ns,
+            device: f.device,
+            inode: f.inode,
+            ctime_ns: f.ctime_ns,
+            mode: f.mode,
+            has_identity: f.has_identity,
+        })
         let pdir = scan_path_dirname(f.path)
         if !str_eq(pdir, "") && !dir_seen.contains(pdir) {
             let _ = dir_seen.insert(pdir, true)
@@ -2811,6 +2886,7 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
                 file_sizes.push(mst.size)
                 file_mtimes.push(mst.mtime_ns)
                 file_hashes.push(mhash)
+                file_stamps.push(mst)
             }
         }
     }
@@ -2910,6 +2986,14 @@ fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, 
     while i < all_archives.len() {
         if !qnoop_put_str(bytes, all_archives.index_get(i)) { return }
         if !qnoop_put_str(bytes, arch_digests.index_get(i)) { return }
+        i += 1
+    }
+
+    if !qnoop_put_u32(bytes, QBUILD_NOOP_ID_MAGIC) { return }
+    if !qnoop_put_stamp(bytes, out_st) { return }
+    i = 0
+    while i < file_stamps.len() {
+        if !qnoop_put_stamp(bytes, file_stamps.index_get(i)) { return }
         i += 1
     }
 
@@ -5165,8 +5249,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         max_copy_bytes: 64
     }
     let cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
-        "\naspect=" + (env_get("KOVA_ASPECT_MODE") ?? "") +
-        "\nopenness=" + (env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "")
+        "\n" + query_semantic_policy_fingerprint(
+            env_get("KOVA_ASPECT_MODE") ?? "",
+            env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "",
+            query_cleanup_verify_enabled(),
+            sess.share_generics,
+        )
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
     if !str_eq(emit_analysis_path, "") || validate_tv {
         qdb_cfg.max_artifact_entries = 0

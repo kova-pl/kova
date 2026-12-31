@@ -23,9 +23,10 @@ import kova_query_scan
 import kova_std_sysroot
 import runtime_abi
 import stage1.storage.map.{DomainMap}
-import stage1.storage.region.{ScopeArena}
+import stage1.storage.region.{ScopeArena, REGION_BUDGET_REQUEST}
 import stage1.storage.vec.{DomainVec}
 import std.alloc.{Layout, SystemAllocator}
+import std.bytes.bytesize.{ByteSize}
 import std.mem.{ArenaMgr}
 import std.process.{env_get}
 import std.text.{copy_string, ends_with, replace_all, starts_with}
@@ -53,13 +54,23 @@ fn daemon_worker_layout() -> Layout {
 }
 
 // The DAG joins before returning, but installs worker-backed ASTs, HIR and
-// exports in QueryDb. Reuse one exclusive arena per slot until the DB retires.
-fn daemon_worker_arenas() -> Result[i64, String] {
+// exports in QueryDb. Reuse one bounded exclusive arena per slot until the DB retires.
+fn daemon_worker_arenas(max_memory_bytes: i64) -> Result[i64, String] {
     let mut alloc = SystemAllocator.create()
     let layout = daemon_worker_layout()
     let addr = alloc.alloc(layout) catch { return Err("daemon: cannot allocate worker slots") }
+    let base_budget = if max_memory_bytes > 0 { max_memory_bytes } else { 268435456 }
+    let max_req = builtin.lossy_to[i64](REGION_BUDGET_REQUEST)
+    let per_worker = if base_budget < 67108864 {
+        67108864
+    } else if base_budget > max_req {
+        max_req
+    } else {
+        base_budget
+    }
+    let worker_budget = ByteSize.b(builtin.lossy_to[u64](per_worker))
     for i in 0..DAEMON_QUERY_WORKERS {
-        let Some(arena) = ArenaMgr.try_unbounded() else {
+        let Some(arena) = ArenaMgr.try_create(worker_budget) else {
             for j in 0..i {
                 let prior = unsafe { ptr_load[ArenaMgr](addr, j) }
                 prior.destroy()
@@ -70,6 +81,27 @@ fn daemon_worker_arenas() -> Result[i64, String] {
         unsafe { ptr_store[ArenaMgr](addr, i, arena) }
     }
     return Ok(addr)
+}
+
+fn daemon_worker_arenas_used(state: DaemonQueryState) -> i64 {
+    if state.worker_arenas_addr == 0 { return 0 }
+    let mut total: i64 = 0
+    for i in 0..DAEMON_QUERY_WORKERS {
+        let arena = unsafe { ptr_load[ArenaMgr](state.worker_arenas_addr, i) }
+        total += arena.used()
+    }
+    return total
+}
+
+fn daemon_worker_arenas_limit(state: DaemonQueryState) -> i64 {
+    if state.worker_arenas_addr == 0 { return 0 }
+    let mut total: i64 = 0
+    for i in 0..DAEMON_QUERY_WORKERS {
+        let arena = unsafe { ptr_load[ArenaMgr](state.worker_arenas_addr, i) }
+        let lim = arena.limit_bytes()
+        if lim > 0 { total += lim }
+    }
+    return total
 }
 
 pub struct DaemonQueryState {
@@ -99,10 +131,23 @@ pub struct WorkspaceDb {
 }
 
 fn workspace_should_retire(ws: WorkspaceDb) -> bool {
+    let ws_used = ws.arena.used()
+    let worker_used = daemon_worker_arenas_used(ws.state)
     let limit = ws.arena.limit_bytes()
-    if limit <= 0 { return false }
-    let reserve = limit / 4
-    return ws.arena.used() >= limit - reserve
+    if limit > 0 {
+        let reserve = limit / 4
+        if ws_used + worker_used >= limit - reserve { return true }
+    }
+    let worker_limit = daemon_worker_arenas_limit(ws.state)
+    if worker_limit > 0 {
+        let w_reserve = worker_limit / 4
+        if worker_used >= worker_limit - w_reserve { return true }
+    }
+    if !ws.dehydrated {
+        let db_limit = ws.state.db.config().max_memory_bytes
+        if db_limit > 0 && worker_used >= db_limit { return true }
+    }
+    return false
 }
 
 pub fn workspace_drop(ws: WorkspaceDb) {
@@ -324,7 +369,7 @@ pub fn daemon_query_status(state: DaemonQueryState) -> DaemonQueryStatus {
         live_asts: state.db.live_ast_count(),
         live_hirs: state.db.live_hir_count(),
         live_artifacts: state.db.live_artifact_count(),
-        estimated_bytes: state.db.estimated_memory_bytes(),
+        estimated_bytes: state.db.estimated_memory_bytes() + daemon_worker_arenas_used(state),
         max_memory_bytes: cfg.max_memory_bytes,
         sysroot_loaded: m.sysroot_loaded,
         sysroot_path: m.sysroot_path,
@@ -357,18 +402,71 @@ fn daemon_query_resolve_entry(cwd: String, raw: String) -> String {
     return if abs != "" { abs } else { entry_path }
 }
 
-fn daemon_query_detect_cycle(db: QueryDb) -> Option[String] {
+fn daemon_query_compute_reachable(db: QueryDb, roots: DomainVec[u32]) -> DomainVec[bool] {
+    let n = db.pkgs.len()
+    let mut active = DomainVec[bool].with_capacity(n)
+    let mut i: i64 = 0
+    while i < n { active.push(false); i += 1 }
+    let queue = DomainVec[u32].with_capacity(roots.len() + 8)
+    defer queue.drop()
+    i = 0
+    while i < roots.len() {
+        let rpid = roots.index_get(i)
+        let ridx = qdb_i64(rpid)
+        if ridx >= 0 && ridx < n && !active.index_get(ridx) {
+            active.index_set(ridx, true)
+            queue.push(rpid)
+        }
+        i += 1
+    }
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let pid = queue.index_get(head)
+        head += 1
+        let rec = db.pkgs.index_get(qdb_i64(pid))
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let dpid = rec.dep_pkg_ids.index_get(di)
+            let didx = qdb_i64(dpid)
+            if didx >= 0 && didx < n && !active.index_get(didx) {
+                active.index_set(didx, true)
+                queue.push(dpid)
+            }
+            di += 1
+        }
+    }
+    return active
+}
+
+fn daemon_query_detect_cycle_active(db: QueryDb, active_roots: DomainVec[u32]) -> Option[String] {
     let n = db.pkgs.len()
     if n <= 1 { return None }
+    let reachable = daemon_query_compute_reachable(db, active_roots)
+    defer reachable.drop()
     let in_deg = DomainVec[i64].with_capacity(n)
     let ready = DomainVec[i64].with_capacity(n)
+    let mut active_total: i64 = 0
     let mut i: i64 = 0
     while i < n {
-        let deg = db.pkgs.index_get(i).dep_pkg_ids.len()
+        if !reachable.index_get(i) {
+            in_deg.push(0)
+            i += 1
+            continue
+        }
+        active_total += 1
+        let deps = db.pkgs.index_get(i).dep_pkg_ids
+        let mut deg: i64 = 0
+        let mut di: i64 = 0
+        while di < deps.len() {
+            let didx = qdb_i64(deps.index_get(di))
+            if didx >= 0 && didx < n && reachable.index_get(didx) { deg += 1 }
+            di += 1
+        }
         in_deg.push(deg)
         if deg == 0 { ready.push(i) }
         i += 1
     }
+    if active_total <= 1 { return None }
     let mut idm = in_deg
     let mut visited: i64 = 0
     let mut head: i64 = 0
@@ -381,15 +479,16 @@ fn daemon_query_detect_cycle(db: QueryDb) -> Option[String] {
         while rj < rec.rdep_pkg_ids.len() {
             let v = qdb_i64(rec.rdep_pkg_ids.index_get(rj))
             rj += 1
+            if v < 0 || v >= n || !reachable.index_get(v) { continue }
             let nd = in_deg.index_get(v) - 1
             idm.index_set(v, nd)
             if nd == 0 { ready.push(v) }
         }
     }
-    if visited == n { return None }
+    if visited == active_total { return None }
     let active = DomainVec[bool].with_capacity(n)
     i = 0
-    while i < n { active.push(in_deg.index_get(i) > 0); i += 1 }
+    while i < n { active.push(reachable.index_get(i) && in_deg.index_get(i) > 0); i += 1 }
     let cycle_ids = find_deterministic_cycle(n, db, active)
     let mut msg = "[E0152] cyclic package import:"
     i = 0
@@ -972,7 +1071,22 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             state.db.rebuild_reverse_deps()
         }
 
-        if let Some(cycle_msg) = daemon_query_detect_cycle(state.db) {
+        // Compute the active reachable package set from the current request entrypoint
+        // BEFORE cycle checking or scheduling DAG execution. Historical packages stay
+        // in QueryDb as reusable cache entries and are never re-executed or surfaced.
+        let active_roots = DomainVec[u32].with_capacity(discovered.len() + 1)
+        defer active_roots.drop()
+        if let Some(entry_pid) = state.db.pkg_by_name.get(entry_pkg_name) {
+            active_roots.push(entry_pid)
+        } else {
+            for dp in discovered {
+                if let Some(pid) = state.db.pkg_by_name.get(dp.pkg_name) {
+                    active_roots.push(pid)
+                }
+            }
+        }
+
+        if let Some(cycle_msg) = daemon_query_detect_cycle_active(state.db, active_roots) {
             return with (mem: server_arena) {
                 daemon_query_make_error_resp(copy_string(entry_abs), copy_string(cycle_msg), state, started_ns)
             }
@@ -982,7 +1096,7 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
         let mut exec_opts = DagExecOptions.parallel(workers)
         if workers > 1 {
             if state.worker_arenas_addr == 0 {
-                state.worker_arenas_addr = daemon_worker_arenas() catch msg {
+                state.worker_arenas_addr = daemon_worker_arenas(state.db.config().max_memory_bytes) catch msg {
                     return with (mem: server_arena) {
                         daemon_query_make_error_resp(copy_string(entry_abs), copy_string(msg), state, started_ns)
                     }
@@ -991,6 +1105,8 @@ pub fn daemon_query_check_entry(server_arena: ArenaMgr, mut state: DaemonQuerySt
             exec_opts.worker_arenas_addr = state.worker_arenas_addr
         }
         exec_opts.emit_artifacts = false
+        exec_opts.has_active_filter = true
+        exec_opts.active_roots = active_roots
         let rep = with (mem: server_arena) {
             execute_dag_incremental(state.db, exec_opts)
         } catch err_msg {
@@ -1178,8 +1294,14 @@ pub fn daemon_query_memory_stats_json(workspaces: DomainVec[WorkspaceDb]) -> Str
     let mut flat_hits: i64 = 0
     let mut flat_misses: i64 = 0
     let mut flat_evictions: i64 = 0
+    let mut worker_bytes_used: i64 = 0
+    let mut worker_bytes_limit: i64 = 0
     for ws in workspaces {
-        if ws.dehydrated { dehydrated += 1 } else { hydrated += 1 }
+        if ws.dehydrated { dehydrated += 1 } else {
+            hydrated += 1
+            worker_bytes_used += daemon_worker_arenas_used(ws.state)
+            worker_bytes_limit += daemon_worker_arenas_limit(ws.state)
+        }
         shared_loads += ws.shared_sysroot_loads
         shared_hits += ws.shared_sysroot_hits
         if ws.shared_sysroot_modules > shared_modules { shared_modules = ws.shared_sysroot_modules }
@@ -1215,7 +1337,9 @@ pub fn daemon_query_memory_stats_json(workspaces: DomainVec[WorkspaceDb]) -> Str
         ",\"flat_cas_bytes_limit\":" + i64_text(flat_bytes_limit) +
         ",\"flat_cas_hits\":" + i64_text(flat_hits) +
         ",\"flat_cas_misses\":" + i64_text(flat_misses) +
-        ",\"flat_cas_evictions\":" + i64_text(flat_evictions) + "}"
+        ",\"flat_cas_evictions\":" + i64_text(flat_evictions) +
+        ",\"worker_arena_bytes_used\":" + i64_text(worker_bytes_used) +
+        ",\"worker_arena_bytes_limit\":" + i64_text(worker_bytes_limit) + "}"
 }
 
 pub fn daemon_query_render_check_output(resp: DaemonQueryCheckResponse, json_mode: bool,
