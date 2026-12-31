@@ -1,0 +1,853 @@
+//! Linear typed task join handles, shared TaskResultCell[T] completion layer,
+//! and OwnedCancel (frame-installed child cancel tokens with zero TaskScope
+//! destruction, zero deferred reapers, and zero TLS fallback leaks).
+
+package std.task
+
+import rt.atomic.{atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64, atomic_fetch_sub_u64,
+                  atomic_fetch_or_u64, atomic_cmpxchg_u64_raw}
+import std.internal.rt.{keel_monotonic_now_ns, keel_task_ambient_cancel}
+import std.internal.task.{deadline_ns as task_deadline_ns}
+import std.mem.{__alloc_state, __free_state}
+import std.time.{Deadline}
+
+@no_suspend
+@no_alloc
+extern "C" fn keel_completion_init(completion: i64) -> void
+@no_suspend
+extern "C" fn keel_completion_signal(completion: i64) -> void
+extern "C" fn keel_completion_wait(completion: i64, cancel: *mut void, deadline_ns: i64) -> i32
+@no_suspend
+extern "C" fn keel_cancel_is_canceled(cancel: *mut void) -> bool
+@no_suspend
+extern "C" fn keel_task_is_canceled() -> bool
+@no_suspend
+extern "C" fn kova_cancel_shield_begin_unconditional(out_prev_depth: *mut u32) -> u64
+@no_suspend
+extern "C" fn kova_cancel_shield_end_unconditional(prev_deadline_ns: u64, prev_depth: u32) -> void
+@no_suspend
+extern "C" fn keel_current_frame() -> i64
+@no_suspend
+extern "C" fn keel_cancel_init(cs: *mut void, parent: *mut void, deadline_ns: i64) -> void
+@no_suspend
+extern "C" fn keel_cancel_trigger(cs: *mut void) -> void
+@no_suspend
+extern "C" fn keel_cancel_owner_retain(cs: *const void) -> i64
+@no_suspend
+extern "C" fn keel_cancel_owner_release(owner: i64) -> void
+@no_suspend
+extern "C" fn keel_cancel_subscribe(cs: *mut void, notify: extern "C" fn(i64) -> void, arg: i64) -> i64
+@no_suspend
+extern "C" fn keel_cancel_unsubscribe(sub: i64) -> void
+
+// Offset of `cancel_state` inside `keel_context_frame_t` (shared with rt_conc.h
+// and runtime/sync/task_groups.kova:66).
+const FRAME_CANCEL_OFF: i64 = 24
+
+// ============================================================================
+// OwnedCancel: standalone heap-allocated `keel_cancel_state_t` with optional
+// subscription forwarding from a parent cancel token (unlimited fanout, zero
+// fixed KEEL_CANCEL_MAX_CHILDREN cap, safe unsubscribe before reclaim).
+//
+// Layout (single allocation):
+//   0..192:   keel_cancel_state_t (native size is 176 bytes; padded to 192)
+//   192..200: parent_sub: i64 (keel_cancel_subscription_t*, or 0)
+//   200..208: parent_owner: i64 (retained keel_cancel_owner_t*, or 0)
+//   208..216: attached: u64 (atomic once-guard preventing double-attachment)
+// ============================================================================
+const CS_DEADLINE_OFF: i64 = 8
+const OC_PARENT_SUB_OFF: i64 = 192
+const OC_PARENT_OWNER_OFF: i64 = 200
+const OC_ATTACHED_OFF: i64 = 208
+const OC_SIZE: i64 = 216
+
+@no_suspend
+fn oc_new(deadline_ns: i64) -> i64 {
+    let oc = __alloc_state(OC_SIZE)
+    assert_msg(oc != 0, "cannot allocate owned cancel state")
+    unsafe {
+        keel_cancel_init(ptr.from_addr[*mut void](builtin.lossy_to[usize](oc)),
+                         ptr.from_addr[*mut void](0),
+                         deadline_ns)
+        ptr_store[i64](oc + OC_PARENT_SUB_OFF, 0, 0)
+        ptr_store[i64](oc + OC_PARENT_OWNER_OFF, 0, 0)
+    }
+    atomic_store_u64(builtin.lossy_to[usize](oc + OC_ATTACHED_OFF), 0, .Relaxed)
+    return oc
+}
+
+// Subscribes `oc` ONCE to receive cancellation from `parent_cancel` (if
+// non-zero), inheriting the tighter nonzero deadline at CS_DEADLINE_OFF and
+// retaining `parent_cancel`'s owner so `parent_cancel` cannot be freed before
+// `oc_destroy` unsubscribes.
+@no_suspend
+fn oc_attach_parent(oc: i64, parent_cancel: i64) -> void {
+    if oc == 0 || parent_cancel == 0 { return }
+    let attached_addr = builtin.lossy_to[usize](oc + OC_ATTACHED_OFF)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    if !atomic_cmpxchg_u64_raw(attached_addr, 0, 1, out) {
+        return
+    }
+    // Inherit tighter nonzero deadline before checking parent_owner so
+    // stack-borrowed parents also preserve deadline visibility and wakeups.
+    let parent_dl = unsafe { ptr_load[i64](parent_cancel + CS_DEADLINE_OFF, 0) }
+    let cur_dl = unsafe { ptr_load[i64](oc + CS_DEADLINE_OFF, 0) }
+    if parent_dl > 0 && (cur_dl <= 0 || parent_dl < cur_dl) {
+        unsafe { ptr_store[i64](oc + CS_DEADLINE_OFF, 0, parent_dl) }
+    }
+    let parent_owner = unsafe { keel_cancel_owner_retain(ptr.from_addr[*const void](builtin.lossy_to[usize](parent_cancel))) }
+    if parent_owner == 0 {
+        // Parent token has no heap owner (stack-borrowed); check immediate state.
+        if unsafe { keel_cancel_is_canceled(ptr.from_addr[*mut void](builtin.lossy_to[usize](parent_cancel))) } {
+            unsafe { keel_cancel_trigger(ptr.from_addr[*mut void](builtin.lossy_to[usize](oc))) }
+        }
+        return
+    }
+    unsafe { ptr_store[i64](oc + OC_PARENT_OWNER_OFF, 0, parent_owner) }
+    let fwd: extern "C" fn(i64) -> void = |child_addr: i64| {
+        unsafe { keel_cancel_trigger(ptr.from_addr[*mut void](builtin.lossy_to[usize](child_addr))) }
+    }
+    let sub = unsafe { keel_cancel_subscribe(ptr.from_addr[*mut void](builtin.lossy_to[usize](parent_cancel)), fwd, oc) }
+    unsafe { ptr_store[i64](oc + OC_PARENT_SUB_OFF, 0, sub) }
+}
+
+@no_suspend
+fn oc_trigger(oc: i64) -> void {
+    if oc == 0 { return }
+    unsafe { keel_cancel_trigger(ptr.from_addr[*mut void](builtin.lossy_to[usize](oc))) }
+}
+
+@no_suspend
+fn oc_destroy(oc: i64) -> void {
+    if oc == 0 { return }
+    let sub = unsafe { ptr_load[i64](oc + OC_PARENT_SUB_OFF, 0) }
+    if sub != 0 {
+        unsafe { keel_cancel_unsubscribe(sub) }
+    }
+    let owner = unsafe { ptr_load[i64](oc + OC_PARENT_OWNER_OFF, 0) }
+    if owner != 0 {
+        unsafe { keel_cancel_owner_release(owner) }
+    }
+    __free_state(oc)
+}
+
+// Swaps `frame->cancel_state` with `oc` WITHOUT mutating `oc`. Required for
+// shared `OwnedCancel` instances (`Supervisor` and `JoinSet`) so concurrent
+// children never race on or overwrite `(parent_sub, parent_owner)` (R3 P0).
+@no_suspend
+fn oc_install_frame_only(oc: i64) -> i64 {
+    let frame = unsafe { keel_current_frame() }
+    if frame == 0 { return 0 }
+    let prev = unsafe { ptr_load[i64](frame + FRAME_CANCEL_OFF, 0) }
+    unsafe { ptr_store[i64](frame + FRAME_CANCEL_OFF, 0, oc) }
+    return prev
+}
+
+// For 1:1 handles (`JoinHandle` / `ScopedJoinHandle`) only: attaches `prev`
+// once (inheriting deadline & cancellation) and installs `oc` on the frame.
+@no_suspend
+fn oc_install_frame(oc: i64) -> i64 {
+    let frame = unsafe { keel_current_frame() }
+    if frame == 0 { return 0 }
+    let prev = unsafe { ptr_load[i64](frame + FRAME_CANCEL_OFF, 0) }
+    if prev != 0 {
+        oc_attach_parent(oc, prev)
+    }
+    unsafe { ptr_store[i64](frame + FRAME_CANCEL_OFF, 0, oc) }
+    return prev
+}
+
+@no_suspend
+fn oc_restore_frame(prev: i64) -> void {
+    let frame = unsafe { keel_current_frame() }
+    if frame == 0 { return }
+    unsafe { ptr_store[i64](frame + FRAME_CANCEL_OFF, 0, prev) }
+}
+
+/// Terminal execution failure reported when joining a task.
+@derive(PartialEq, Eq)
+pub enum JoinErr {
+    Canceled,
+    Trapped,
+}
+
+/// Waiting interruption reported by ownership-preserving timed joins/drains.
+@derive(PartialEq, Eq)
+pub enum WaitErr {
+    TimedOut,
+    Canceled,
+    Unsupported,
+    Other,
+}
+
+// ============================================================================
+// TaskResultCell[T] single-allocation layout (naturally >= 8-byte aligned):
+//   offset 0:  state: u64 (atomic)
+//                bits 0..2: phase (EMPTY/WRITING/VALUE/CANCELED/TRAPPED/CONSUMED)
+//                bit 3:     TR_ABANDONED    (sticky orthogonal receiver abandonment)
+//                bit 4:     TR_WAITER_ARMED (sticky flag set before parking)
+//                bit 5:     TR_CANCEL_REQ   (sticky cooperative cancellation request)
+//   offset 8:  refs: u64 (atomic handle + producer refcount, initialized to 2)
+//   offset 16: cancel_oc: i64 (OwnedCancel pointer — alive for entire cell lifetime!)
+//   offset 24: completion (32-byte keel_completion_t, offsets 24..56)
+//   offset 56: reserved: u64
+//   offset 64: payload: T (aligned up for align_of[T]() > 8)
+// ============================================================================
+const TR_REFS_OFF: i64 = 8
+const TR_OC_OFF: i64 = 16
+const TR_COMP_OFF: i64 = 24
+const TR_HEADER_SIZE: i64 = 64
+
+const TR_PHASE_MASK: u64 = 7
+const TR_EMPTY: u64 = 0
+const TR_WRITING: u64 = 1
+const TR_VALUE: u64 = 2
+const TR_CANCELED: u64 = 3
+const TR_TRAPPED: u64 = 4
+const TR_CONSUMED: u64 = 5
+const TR_ABANDONED: u64 = 8
+const TR_WAITER_ARMED: u64 = 16
+const TR_CANCEL_REQ: u64 = 32
+
+// Heap-allocated cleanup node used to publish TR_TRAPPED and restore frame
+// cancel state if a task unwinds through an ErrorManager / isolation trap.
+@repr(.c)
+struct TaskResultCleanup {
+    previous: i64,
+    callback: i64,
+    context_address: i64,
+    kind: u32,
+    armed: u32,
+    cell: i64,
+    prev_cancel: i64,
+}
+
+@no_suspend
+@no_alloc
+fn tr_payload_addr[T](base: i64) -> i64 {
+    let align = builtin.align_of[T]()
+    if align <= 8 {
+        return base + TR_HEADER_SIZE
+    }
+    return (base + TR_HEADER_SIZE + align - 1) & -align
+}
+
+@no_suspend
+fn tr_cell_new[T](initial_refs: u64, oc: i64) -> i64 {
+    let align = builtin.align_of[T]()
+    let pad = if align <= 8 { 0 } else { align }
+    let size = if builtin.size_of[T]() == 0 { 0 } else { builtin.size_of[T]() }
+    let base = __alloc_state(TR_HEADER_SIZE + size + pad)
+    assert_msg(base != 0, "cannot allocate task result cell")
+    atomic_store_u64(builtin.lossy_to[usize](base), TR_EMPTY, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](base + TR_REFS_OFF), initial_refs, .Relaxed)
+    unsafe { ptr_store[i64](base + TR_OC_OFF, 0, oc) }
+    unsafe { keel_completion_init(base + TR_COMP_OFF) }
+    atomic_store_u64(builtin.lossy_to[usize](base + 56), 0, .Relaxed)
+    return base
+}
+
+@no_suspend
+fn tr_cell_release(base: i64) -> void {
+    if atomic_fetch_sub_u64(builtin.lossy_to[usize](base + TR_REFS_OFF), 1) == 1 {
+        let oc = unsafe { ptr_load[i64](base + TR_OC_OFF, 0) }
+        if oc != 0 {
+            oc_destroy(oc)
+        }
+        __free_state(base)
+    }
+}
+
+@no_suspend
+fn tr_cell_is_terminal(base: i64) -> bool {
+    let phase = atomic_load_u64(builtin.lossy_to[usize](base), .Acquire) & TR_PHASE_MASK
+    return phase == TR_VALUE || phase == TR_CANCELED || phase == TR_TRAPPED || phase == TR_CONSUMED
+}
+
+@no_suspend
+fn tr_cell_cancel_requested(base: i64) -> bool {
+    return (atomic_load_u64(builtin.lossy_to[usize](base), .Acquire) & TR_CANCEL_REQ) != 0
+}
+
+@no_suspend
+fn tr_cell_signal_waiter(base: i64, state_word: u64) -> void {
+    if (state_word & TR_WAITER_ARMED) != 0 {
+        unsafe { keel_completion_signal(base + TR_COMP_OFF) }
+    }
+}
+
+// Always safe while caller holds either the handle ref or producer ref on `base`
+// because `oc` lives until `base.refs` drops to 0.
+@no_suspend
+fn tr_cell_request_cancel(base: i64) -> void {
+    let _ = atomic_fetch_or_u64(builtin.lossy_to[usize](base), TR_CANCEL_REQ)
+    let oc = unsafe { ptr_load[i64](base + TR_OC_OFF, 0) }
+    if oc != 0 {
+        oc_trigger(oc)
+    }
+}
+
+@no_suspend
+fn tr_cell_publish_terminal_err(base: i64, terminal_phase: u64) -> void {
+    let state_addr = builtin.lossy_to[usize](base)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(state_addr, .Acquire)
+    while (cur & TR_PHASE_MASK) == TR_EMPTY {
+        let next = (cur & ~TR_PHASE_MASK) | terminal_phase
+        if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+            tr_cell_signal_waiter(base, cur)
+            return
+        }
+        cur = observed
+    }
+}
+
+@no_suspend
+fn tr_cell_publish_value[T](base: i64, move value: T) -> void {
+    let state_addr = builtin.lossy_to[usize](base)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(state_addr, .Acquire)
+    while true {
+        if (cur & TR_PHASE_MASK) != TR_EMPTY {
+            drop(move value)
+            return
+        }
+        if (cur & TR_ABANDONED) != 0 {
+            let next = (cur & ~TR_PHASE_MASK) | TR_CONSUMED
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                drop(move value)
+                tr_cell_signal_waiter(base, cur)
+                return
+            }
+            cur = observed
+            continue
+        }
+        let next = (cur & ~TR_PHASE_MASK) | TR_WRITING
+        if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+            break
+        }
+        cur = observed
+    }
+    if builtin.size_of[T]() > 0 {
+        unsafe { ptr_store[T](tr_payload_addr[T](base), 0, move value) }
+    } else {
+        drop(move value)
+    }
+    cur = atomic_load_u64(state_addr, .Acquire)
+    while true {
+        if (cur & TR_ABANDONED) != 0 {
+            let next = (cur & ~TR_PHASE_MASK) | TR_CONSUMED
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                if builtin.size_of[T]() > 0 {
+                    let unused = unsafe { ptr_load[T](tr_payload_addr[T](base), 0) }
+                    drop(move unused)
+                }
+                tr_cell_signal_waiter(base, cur)
+                return
+            }
+            cur = observed
+        } else {
+            let next = (cur & ~TR_PHASE_MASK) | TR_VALUE
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                tr_cell_signal_waiter(base, cur)
+                return
+            }
+            cur = observed
+        }
+    }
+}
+
+@no_suspend
+fn tr_cell_try_take[T](base: i64) -> Option[Result[T, JoinErr]] {
+    let state_addr = builtin.lossy_to[usize](base)
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_load_u64(state_addr, .Acquire)
+    while true {
+        let phase = cur & TR_PHASE_MASK
+        if phase == TR_VALUE {
+            let next = (cur & ~TR_PHASE_MASK) | TR_CONSUMED
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                let value = unsafe { ptr_load[T](tr_payload_addr[T](base), 0) }
+                return Some(Ok(move value))
+            }
+            cur = observed
+        } else if phase == TR_CANCELED {
+            let next = (cur & ~TR_PHASE_MASK) | TR_CONSUMED
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                return Some(Err(JoinErr.Canceled))
+            }
+            cur = observed
+        } else if phase == TR_TRAPPED {
+            let next = (cur & ~TR_PHASE_MASK) | TR_CONSUMED
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                return Some(Err(JoinErr.Trapped))
+            }
+            cur = observed
+        } else {
+            return None
+        }
+    }
+    return None
+}
+
+@no_suspend
+fn tr_cell_abandon[T](base: i64, request_cancel: bool) -> void {
+    let state_addr = builtin.lossy_to[usize](base)
+    let flags = if request_cancel { TR_ABANDONED | TR_CANCEL_REQ } else { TR_ABANDONED }
+    let mut observed: u64 = 0
+    let out = unsafe { builtin.addr(builtin.stack_addr(observed)) }
+    let mut cur = atomic_fetch_or_u64(state_addr, flags) | flags
+    while true {
+        let phase = cur & TR_PHASE_MASK
+        if phase == TR_EMPTY {
+            let next_phase = if request_cancel { TR_CANCELED } else { TR_CONSUMED }
+            let next = (cur & ~TR_PHASE_MASK) | next_phase
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                tr_cell_signal_waiter(base, cur)
+                return
+            }
+            cur = observed
+        } else if phase == TR_VALUE {
+            let next = (cur & ~TR_PHASE_MASK) | TR_CONSUMED
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                if builtin.size_of[T]() > 0 {
+                    let unused = unsafe { ptr_load[T](tr_payload_addr[T](base), 0) }
+                    drop(move unused)
+                }
+                tr_cell_signal_waiter(base, cur)
+                return
+            }
+            cur = observed
+        } else if phase == TR_CANCELED || phase == TR_TRAPPED {
+            let next = (cur & ~TR_PHASE_MASK) | TR_CONSUMED
+            if atomic_cmpxchg_u64_raw(state_addr, cur, next, out) {
+                tr_cell_signal_waiter(base, cur)
+                return
+            }
+            cur = observed
+        } else {
+            // TR_WRITING: producer observes TR_ABANDONED and destroys T.
+            // TR_CONSUMED: already terminal.
+            return
+        }
+    }
+}
+
+@no_suspend
+fn tr_check_interrupted(limit: Deadline) -> Option[WaitErr] {
+    if unsafe { keel_task_is_canceled() } {
+        return Some(WaitErr.Canceled)
+    }
+    let cancel = unsafe { keel_task_ambient_cancel() }
+    if unsafe { builtin.addr(cancel) } != 0 && unsafe { keel_cancel_is_canceled(cancel) } {
+        return Some(WaitErr.Canceled)
+    }
+    let ambient = task_deadline_ns()
+    let now = unsafe { keel_monotonic_now_ns() }
+    if ambient > 0 && now >= ambient {
+        return Some(WaitErr.TimedOut)
+    }
+    let requested = limit.as_ns()
+    if requested > 0 && now >= requested {
+        return Some(WaitErr.TimedOut)
+    }
+    return None
+}
+
+fn tr_wait_status_err(status: i32) -> WaitErr {
+    if status == 2 { return WaitErr.Canceled }
+    if status == 3 { return WaitErr.TimedOut }
+    return WaitErr.Other
+}
+
+fn tr_cell_arm_wait(base: i64) -> void {
+    let state_addr = builtin.lossy_to[usize](base)
+    let _ = atomic_fetch_or_u64(state_addr, TR_WAITER_ARMED)
+}
+
+// Completion-preserving blocking wait: if caller is canceled or ambient
+// deadline expires, requests child cancellation and enters an unconditional
+// cancellation shield so stackless workers genuinely park instead of spinning.
+fn tr_cell_wait_consuming[T](base: i64) -> Result[T, JoinErr] {
+    let mut canceling = false
+    while true {
+        match tr_cell_try_take[T](base) {
+            Some(move res) => { return move res },
+            None => {},
+        }
+        tr_cell_arm_wait(base)
+        match tr_cell_try_take[T](base) {
+            Some(move res) => { return move res },
+            None => {},
+        }
+        if !canceling {
+            let status = unsafe {
+                keel_completion_wait(base + TR_COMP_OFF, keel_task_ambient_cancel(), 0)
+            }
+            if status == 2 || status == 3 {
+                canceling = true
+                tr_cell_request_cancel(base)
+            } else if status != 1 {
+                unsafe { keel_coro_yield() }
+            }
+        } else {
+            let mut prev_depth: u32 = 0
+            let prev_deadline = unsafe {
+                kova_cancel_shield_begin_unconditional(builtin.stack_addr(prev_depth))
+            }
+            let status = unsafe {
+                keel_completion_wait(base + TR_COMP_OFF, ptr.from_addr[*mut void](0), 0)
+            }
+            unsafe { kova_cancel_shield_end_unconditional(prev_deadline, prev_depth) }
+            if status != 1 {
+                unsafe { keel_coro_yield() }
+            }
+        }
+    }
+    return Err(JoinErr.Canceled)
+}
+
+// Ownership-preserving timed wait: returns Err(WaitErr) without abandoning
+// the cell or canceling the child.
+fn tr_cell_wait_until[T](base: i64, limit: Deadline) -> Result[Result[T, JoinErr], WaitErr] {
+    while true {
+        match tr_cell_try_take[T](base) {
+            Some(move res) => { return Ok(move res) },
+            None => {},
+        }
+        match tr_check_interrupted(limit) {
+            Some(err) => { return Err(err) },
+            None => {},
+        }
+        tr_cell_arm_wait(base)
+        match tr_cell_try_take[T](base) {
+            Some(move res) => { return Ok(move res) },
+            None => {},
+        }
+        let status = unsafe {
+            keel_completion_wait(base + TR_COMP_OFF, keel_task_ambient_cancel(), limit.as_ns())
+        }
+        if status != 1 {
+            match tr_cell_try_take[T](base) {
+                Some(move res) => { return Ok(move res) },
+                None => { return Err(tr_wait_status_err(status)) },
+            }
+        }
+    }
+    return Err(WaitErr.Other)
+}
+
+fn tr_cleanup_on_unwind(address: i64, _reason: i32) -> void {
+    let node = unsafe { ptr_load[TaskResultCleanup](address, 0) }
+    __free_state(address)
+    oc_restore_frame(node.prev_cancel)
+    if node.cell != 0 {
+        tr_cell_publish_terminal_err(node.cell, TR_TRAPPED)
+        tr_cell_release(node.cell)
+    }
+}
+
+fn tr_push_trap_guard(cell: i64, prev_cancel: i64) -> i64 {
+    let node = __alloc_state(builtin.size_of[TaskResultCleanup]())
+    if node == 0 { return 0 }
+    unsafe {
+        ptr_store[TaskResultCleanup](node, 0, TaskResultCleanup {
+            previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0,
+            cell: cell, prev_cancel: prev_cancel
+        })
+    }
+    let entry: extern "C" fn(i64, i32) -> void = |ctx_addr: i64, reason: i32| {
+        tr_cleanup_on_unwind(ctx_addr, reason)
+    }
+    unsafe {
+        ptr_store[extern "C" fn(i64, i32) -> void](node, 0, entry)
+        let code = ptr_load[i64](node, 0)
+        keel_cleanup_push(node, 0, code, node)
+    }
+    return node
+}
+
+fn tr_pop_trap_guard(node: i64) -> void {
+    if node == 0 { return }
+    unsafe { keel_cleanup_pop(node) }
+    __free_state(node)
+}
+
+fn tr_run_body[T: Send](cell: i64, move body: send once fn() -> T) -> void {
+    let oc = unsafe { ptr_load[i64](cell + TR_OC_OFF, 0) }
+    if tr_cell_cancel_requested(cell) || is_cancelled() {
+        tr_cell_publish_terminal_err(cell, TR_CANCELED)
+        tr_cell_release(cell)
+        return
+    }
+    let prev_cancel = oc_install_frame(oc)
+    if tr_cell_cancel_requested(cell) || is_cancelled() {
+        oc_restore_frame(prev_cancel)
+        tr_cell_publish_terminal_err(cell, TR_CANCELED)
+        tr_cell_release(cell)
+        return
+    }
+    let guard = tr_push_trap_guard(cell, prev_cancel)
+    let value = body()
+    tr_pop_trap_guard(guard)
+    oc_restore_frame(prev_cancel)
+    if tr_cell_cancel_requested(cell) || is_cancelled() {
+        drop(move value)
+        tr_cell_publish_terminal_err(cell, TR_CANCELED)
+    } else {
+        tr_cell_publish_value[T](cell, move value)
+    }
+    tr_cell_release(cell)
+}
+
+@scoped(body)
+fn tr_run_scoped_body[T: Send](cell: i64, move body: send once fn() -> T) -> void {
+    let oc = unsafe { ptr_load[i64](cell + TR_OC_OFF, 0) }
+    if tr_cell_cancel_requested(cell) || is_cancelled() {
+        tr_cell_publish_terminal_err(cell, TR_CANCELED)
+        tr_cell_release(cell)
+        return
+    }
+    let prev_cancel = oc_install_frame(oc)
+    if tr_cell_cancel_requested(cell) || is_cancelled() {
+        oc_restore_frame(prev_cancel)
+        tr_cell_publish_terminal_err(cell, TR_CANCELED)
+        tr_cell_release(cell)
+        return
+    }
+    let guard = tr_push_trap_guard(cell, prev_cancel)
+    let value = body()
+    tr_pop_trap_guard(guard)
+    oc_restore_frame(prev_cancel)
+    if tr_cell_cancel_requested(cell) || is_cancelled() {
+        drop(move value)
+        tr_cell_publish_terminal_err(cell, TR_CANCELED)
+    } else {
+        tr_cell_publish_value[T](cell, move value)
+    }
+    tr_cell_release(cell)
+}
+
+/// Linear handle to an owned background task spawned via `TaskMgr.spawn_handle`.
+///
+/// Dropping a `JoinHandle[T]` without calling `join` or `detach` triggers
+/// cooperative cancellation immediately and releases result ownership without
+/// blocking, spawning a reaper, or leaking across threads.
+@unique
+pub struct JoinHandle[T] {
+    cell: i64,
+    mgr_handle: i64,
+}
+
+impl[T] JoinHandle[T] {
+    /// Consumes the handle and waits until the task reaches a terminal outcome.
+    /// If the caller is canceled while waiting, cancellation is requested on the
+    /// child and the terminal outcome is still awaited so committed values are
+    /// never discarded.
+    pub fn join(move self) -> Result[T, JoinErr] {
+        let JoinHandle { cell: cell, mgr_handle: _ } = move self
+        let res = tr_cell_wait_consuming[T](cell)
+        tr_cell_release(cell)
+        return move res
+    }
+
+    /// Waits until `limit` for the task to finish. If waiting times out or is
+    /// canceled, returns the original handle alongside the `WaitErr` so the
+    /// caller can retry, cancel, or detach.
+    pub fn join_until(move self, limit: Deadline) -> Result[Result[T, JoinErr], (JoinHandle[T], WaitErr)] {
+        let JoinHandle { cell: cell, mgr_handle: mgr_handle } = move self
+        match tr_cell_wait_until[T](cell, limit) {
+            Ok(move outcome) => {
+                tr_cell_release(cell)
+                return Ok(move outcome)
+            },
+            Err(wait_err) => {
+                return Err((JoinHandle[T] { cell: cell, mgr_handle: mgr_handle }, wait_err))
+            },
+        }
+    }
+
+    /// Non-blocking poll. Returns the original handle when still running.
+    @no_suspend
+    pub fn try_join(move self) -> Result[Result[T, JoinErr], JoinHandle[T]] {
+        let JoinHandle { cell: cell, mgr_handle: mgr_handle } = move self
+        match tr_cell_try_take[T](cell) {
+            Some(move outcome) => {
+                tr_cell_release(cell)
+                return Ok(move outcome)
+            },
+            None => {
+                return Err(JoinHandle[T] { cell: cell, mgr_handle: mgr_handle })
+            },
+        }
+    }
+
+    /// Returns true once the task has published a terminal outcome.
+    @no_suspend
+    pub fn is_finished(self) -> bool {
+        return tr_cell_is_terminal(self.cell)
+    }
+
+    /// Requests cooperative cancellation of the task without relinquishing
+    /// ownership of the handle.
+    @no_suspend
+    pub fn cancel(self) -> void {
+        tr_cell_request_cancel(self.cell)
+    }
+
+    /// Alias for `cancel()` matching common structured-concurrency terminology.
+    @no_suspend
+    pub fn abort(self) -> void {
+        tr_cell_request_cancel(self.cell)
+    }
+
+    /// Relinquishes result ownership without canceling the task or blocking.
+    @no_suspend
+    pub fn detach(move self) -> void {
+        let JoinHandle { cell: cell, mgr_handle: _ } = move self
+        tr_cell_abandon[T](cell, false)
+        tr_cell_release(cell)
+    }
+}
+
+impl[T] Drop for JoinHandle[T] {
+    @no_suspend
+    fn drop(move self) -> void {
+        let cell = self.cell
+        if cell == 0 { return }
+        tr_cell_abandon[T](cell, true)
+        tr_cell_request_cancel(cell)
+        tr_cell_release(cell)
+    }
+}
+
+/// Linear handle to a scoped child spawned via `TaskScope.spawn_handle`.
+///
+/// Runs in a SINGLE admitted task (works on `TaskMgr.local(1)`), preserves
+/// `@scoped(body)` borrowed-capture enforcement, omits `detach`, and installs
+/// an independently cancelable `OwnedCancel` token linked to the enclosing
+/// `TaskScope` so `cancel`, `abort`, and `Drop` wake parked children without
+/// canceling siblings.
+@unique
+pub struct ScopedJoinHandle[T] {
+    cell: i64,
+}
+
+impl[T] ScopedJoinHandle[T] {
+    pub fn join(move self) -> Result[T, JoinErr] {
+        let ScopedJoinHandle { cell: cell } = move self
+        let res = tr_cell_wait_consuming[T](cell)
+        tr_cell_release(cell)
+        return move res
+    }
+
+    pub fn join_until(move self, limit: Deadline) -> Result[Result[T, JoinErr], (ScopedJoinHandle[T], WaitErr)] {
+        let ScopedJoinHandle { cell: cell } = move self
+        match tr_cell_wait_until[T](cell, limit) {
+            Ok(move outcome) => {
+                tr_cell_release(cell)
+                return Ok(move outcome)
+            },
+            Err(wait_err) => {
+                return Err((ScopedJoinHandle[T] { cell: cell }, wait_err))
+            },
+        }
+    }
+
+    @no_suspend
+    pub fn try_join(move self) -> Result[Result[T, JoinErr], ScopedJoinHandle[T]] {
+        let ScopedJoinHandle { cell: cell } = move self
+        match tr_cell_try_take[T](cell) {
+            Some(move outcome) => {
+                tr_cell_release(cell)
+                return Ok(move outcome)
+            },
+            None => {
+                return Err(ScopedJoinHandle[T] { cell: cell })
+            },
+        }
+    }
+
+    @no_suspend
+    pub fn is_finished(self) -> bool {
+        return tr_cell_is_terminal(self.cell)
+    }
+
+    @no_suspend
+    pub fn cancel(self) -> void {
+        tr_cell_request_cancel(self.cell)
+    }
+
+    @no_suspend
+    pub fn abort(self) -> void {
+        tr_cell_request_cancel(self.cell)
+    }
+}
+
+impl[T] Drop for ScopedJoinHandle[T] {
+    @no_suspend
+    fn drop(move self) -> void {
+        let cell = self.cell
+        if cell == 0 { return }
+        tr_cell_abandon[T](cell, true)
+        tr_cell_request_cancel(cell)
+        tr_cell_release(cell)
+    }
+}
+
+impl TaskMgr {
+    /// Spawns an owned task directly on this manager (1 admission slot, zero
+    /// per-handle TaskScope) returning a linear `JoinHandle[T]`.
+    pub fn spawn_handle[T: Send](self, move body: send once fn() -> T) -> Result[JoinHandle[T], SpawnErr] {
+        if is_cancelled() { return Err(SpawnErr.Canceled) }
+        let oc = oc_new(0)
+        let cell = tr_cell_new[T](2, oc)
+        let job: send once fn() -> void = move || {
+            tr_run_body[T](cell, move body)
+        }
+        let spawned = spawn_owned_always(self.handle, false, 0, move job)
+        match spawned {
+            Ok(_) => {
+                return Ok(JoinHandle[T] { cell: cell, mgr_handle: self.handle })
+            },
+            Err(err) => {
+                oc_destroy(oc)
+                __free_state(cell)
+                return Err(err)
+            },
+        }
+    }
+}
+
+impl TaskScope {
+    /// Spawns a scoped child in a single admitted task (1 slot, compatible with
+    /// `TaskMgr.local(1)`) returning a linear `ScopedJoinHandle[T]` that cannot
+    /// be detached from this `TaskScope`. Always executes its internal completion
+    /// wrapper even when canceled before first dispatch.
+    @scoped(body)
+    pub fn spawn_handle[T: Send](self, move body: send once fn() -> T) -> Result[ScopedJoinHandle[T], SpawnErr] {
+        if is_cancelled() { return Err(SpawnErr.Canceled) }
+        let oc = oc_new(0)
+        let cell = tr_cell_new[T](2, oc)
+        let job: scoped send once fn() -> void = move || {
+            tr_run_scoped_body[T](cell, move body)
+        }
+        scope_spawn_always_set(true)
+        defer scope_spawn_always_set(false)
+        let spawned = self.spawn(move job)
+        match spawned {
+            Ok(_) => {
+                return Ok(ScopedJoinHandle[T] { cell: cell })
+            },
+            Err(err) => {
+                oc_destroy(oc)
+                __free_state(cell)
+                return Err(err)
+            },
+        }
+    }
+}
