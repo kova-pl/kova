@@ -121,7 +121,8 @@ fn flight_apply(call_address: usize, head: *mut usize) -> bool {
 fn flight_unlink(source: usize, address: usize) {
     unsafe {
         let mut link = ptr.from_addr[*mut usize](source + SOURCE_FLIGHTS)
-        while *link != address { link = ptr.from_addr[*mut usize](*link) }
+        while *link != 0 && *link != address { link = ptr.from_addr[*mut usize](*link) }
+        if *link == 0 { return }
         *link = read[FlightEntry](address).next
     }
 }
@@ -293,11 +294,14 @@ fn execute_flight(flight: usize, key: i64, loader: usize, ctx: usize, cache: boo
             let mut cleanup_node: [4]usize = [0; 4]
             let cleanup: FlightCleanup = |call: usize, _reason: i32| { flight_abandon(call) }
             let node = unsafe { builtin.addr(builtin.stack_addr(cleanup_node)) }
-            let mark = unsafe { keel_cleanup_top() }
+            let mut mark = unsafe { keel_cleanup_top() }
             unsafe { keel_cleanup_push(node, CLEANUP_DEFER, cleanup, address) }
             defer { unsafe { keel_cleanup_unwind_to(mark, CLEANUP_NORMAL) } }
-            flight_publish(address, flight, load_value(loader, key, ctx))
-            unsafe { keel_cleanup_disarm(node) }
+            let value = load_value(loader, key, ctx)
+            // Leave any loader cleanups above the removed rollback live.
+            unsafe { keel_cleanup_remove(node) }
+            mark = unsafe { keel_cleanup_top() }
+            flight_publish(address, flight, value)
         }
         let result = read[FlightCall](address)
         if out != 0 { write[i64](out, result.entry.value) }

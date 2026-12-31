@@ -843,6 +843,112 @@ static void test_once_live_cleanup(bool use_map) {
     keel_once_map_destroy(map);
 }
 
+typedef struct {
+    keel_cleanup_node_t node;
+    keel_cleanup_kind_t kind;
+    unsigned calls;
+    unsigned cleanups;
+    bool trap;
+} FlightLiveCleanup;
+
+static void run_flight_live_cleanup(void* arg, keel_cleanup_reason_t reason) {
+    FlightLiveCleanup* test = arg;
+    CHECK(0, test->trap ? (reason == KEEL_CLEANUP_TRAP) : (reason == KEEL_CLEANUP_NORMAL));
+    ++test->cleanups;
+}
+
+static int64_t load_flight_with_live_cleanup(int64_t key, void* arg) {
+    FlightLiveCleanup* test = arg;
+    ++test->calls;
+    keel_cleanup_push(&test->node, test->kind, run_flight_live_cleanup, test);
+    if (test->trap) {
+        keel_trap("single-flight cleanup trap");
+    }
+    return key + 1;
+}
+
+typedef struct {
+    keel_singleflight_t* flight;
+    FlightLiveCleanup* cleanup;
+} FlightTrapCleanupCall;
+
+static int64_t run_flight_trap_cleanup_call(void* arg) {
+    FlightTrapCleanupCall* call = arg;
+    int64_t value = 0;
+    bool shared = false;
+    (void)keel_singleflight_do_wait(call->flight, 41, load_flight_with_live_cleanup, call->cleanup,
+                                    &value, &shared, NULL, 0);
+    return value;
+}
+
+static void test_singleflight_live_cleanup(void) {
+    // (a) Loader pushes CLEANUP_DEFER: must stay live after normal return and unwind cleanly in caller.
+    for (int use_wait = 0; use_wait < 2; ++use_wait) {
+        FlightLiveCleanup test = {.kind = KEEL_CLEANUP_KIND_DEFER};
+        keel_cleanup_node_t* mark = keel_cleanup_top();
+        keel_singleflight_t flight;
+        keel_singleflight_init(&flight);
+        bool shared = true;
+        if (use_wait) {
+            int64_t value = 0;
+            CHECK(0, keel_singleflight_do_wait(&flight, 41, load_flight_with_live_cleanup, &test,
+                                               &value, &shared, NULL, 0) == KEEL_WAIT_OK &&
+                     value == 42 && !shared);
+        } else {
+            CHECK(0, keel_singleflight_do(&flight, 41, load_flight_with_live_cleanup, &test,
+                                          &shared) == 42 && !shared);
+        }
+        CHECK(0, keel_cleanup_top() == &test.node && test.node.prev == mark);
+        CHECK(0, test.calls == 1 && test.cleanups == 0);
+        keel_cleanup_unwind_to(mark, KEEL_CLEANUP_NORMAL);
+        CHECK(0, keel_cleanup_top() == mark && test.cleanups == 1);
+    }
+
+    // (b) Loader pushes CLEANUP_ERRDEFER: must remain in cleanup chain so caller keel_cleanup_remove does not trap.
+    for (int use_wait = 0; use_wait < 2; ++use_wait) {
+        FlightLiveCleanup test = {.kind = KEEL_CLEANUP_KIND_ERRDEFER};
+        keel_cleanup_node_t* mark = keel_cleanup_top();
+        keel_singleflight_t flight;
+        keel_singleflight_init(&flight);
+        bool shared = true;
+        if (use_wait) {
+            int64_t value = 0;
+            CHECK(0, keel_singleflight_do_wait(&flight, 41, load_flight_with_live_cleanup, &test,
+                                               &value, &shared, NULL, 0) == KEEL_WAIT_OK &&
+                     value == 42 && !shared);
+        } else {
+            CHECK(0, keel_singleflight_do(&flight, 41, load_flight_with_live_cleanup, &test,
+                                          &shared) == 42 && !shared);
+        }
+        CHECK(0, keel_cleanup_top() == &test.node && test.node.prev == mark);
+        CHECK(0, test.calls == 1 && test.cleanups == 0);
+        keel_cleanup_remove(&test.node);
+        CHECK(0, keel_cleanup_top() == mark && test.cleanups == 0);
+    }
+
+    // (c) Loader traps after pushing CLEANUP_ERRDEFER: errdefer runs and flight_abandon leaves flight reusable.
+    {
+        FlightLiveCleanup test = {.kind = KEEL_CLEANUP_KIND_ERRDEFER, .trap = true};
+        keel_singleflight_t flight;
+        keel_singleflight_init(&flight);
+        FlightTrapCleanupCall call = {.flight = &flight, .cleanup = &test};
+        keel_trap_info_t trap = {0};
+        CHECK(0, !keel_rt_isolate_call(run_flight_trap_cleanup_call, &call, NULL, NULL, NULL, &trap));
+        CHECK(0, strcmp(trap.message, "single-flight cleanup trap") == 0);
+        CHECK(0, test.calls == 1 && test.cleanups == 1);
+        FlightLiveCleanup retry = {.kind = KEEL_CLEANUP_KIND_DEFER};
+        keel_cleanup_node_t* mark = keel_cleanup_top();
+        int64_t value = 0;
+        bool shared = true;
+        CHECK(0, keel_singleflight_do_wait(&flight, 41, load_flight_with_live_cleanup, &retry,
+                                           &value, &shared, NULL, 0) == KEEL_WAIT_OK &&
+                 value == 42 && !shared);
+        CHECK(0, keel_cleanup_top() == &retry.node && retry.node.prev == mark && retry.cleanups == 0);
+        keel_cleanup_unwind_to(mark, KEEL_CLEANUP_NORMAL);
+        CHECK(0, keel_cleanup_top() == mark && retry.cleanups == 1);
+    }
+}
+
 typedef struct { keel_singleflight_t flight; keel_once_map_t* map; bool legacy_follower; keel_completion_t started, parked; TEST_ATOMIC(int) calls; } FlightTest;
 static int64_t load_flight(int64_t key, void* arg) { FlightTest* test = arg;
     if (test_fetch_add(&test->calls, 1) == 0) {
@@ -2744,6 +2850,7 @@ int main(void) {
     test_channel_families(); test_lock_handoffs(); test_comutex_contention();
     test_once_retry(false, false); test_once_retry(true, false); test_once_retry(true, true);
     test_once_live_cleanup(false); test_once_live_cleanup(true);
+    test_singleflight_live_cleanup();
     test_singleflight_and_once_map();
     test_suspended_singleflight(false); test_suspended_singleflight(true);
     test_scope_cleanup(false); test_scope_deadlines(); test_scope_exit_races(); test_scope_cleanup(true);
