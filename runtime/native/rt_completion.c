@@ -1,5 +1,9 @@
 #include "rt_completion.h"
 #include <stdlib.h>
+#include "kova/runtime/rt_io.h"
+#include "rt_stackless_internal.h"
+
+extern int32_t kova_sl_wait_wake_gen(void *, int32_t, uint32_t);
 
 void completion_retain(kova_io_completion_t *c) {
     uint32_t refs = atomic_load_explicit(&c->refs, memory_order_relaxed);
@@ -14,9 +18,6 @@ void completion_release(kova_io_completion_t *c) {
     if (!refs) abort();
     if (refs == 1) kova_completion_retire(c);
 }
-
-#include "kova/runtime/rt_io.h"
-#include "rt_stackless_internal.h"
 
 void kova_completion_bind(kova_io_completion_t *c, void *task, void *scheduler,
                           uint32_t slot, const kova_completion_binding_t *binding) {
@@ -83,6 +84,11 @@ kova_publish_result_t publish_completion(kova_io_completion_t *c, uint64_t slot,
     const kova_completion_binding_t *binding = (void *)c->registration;
     int32_t wake = KOVA_TC_WAKE_STALE;
     if (binding->validate(c, task)) {
+        if (binding->deliver) {
+            bool delivered = binding->deliver(c, task);
+            kova_completion_unpin(c);
+            return delivered ? KOVA_PUBLISH_QUEUED : KOVA_PUBLISH_STALE;
+        }
         wake = kova_sl_tc_wake_gen(task, wait);
         if (wake == KOVA_TC_WAKE_PUBLISH)
             kova_sl_ready_publish_atomic((void *)c->scheduler, task, true);
@@ -92,4 +98,103 @@ kova_publish_result_t publish_completion(kova_io_completion_t *c, uint64_t slot,
     if (wake == KOVA_TC_WAKE_EARLY) return KOVA_PUBLISH_EARLY;
     if (wake == KOVA_TC_WAKE_HELD) return KOVA_PUBLISH_HELD;
     return KOVA_PUBLISH_STALE;
+}
+
+/* The gated scheduler still owns the deadline and cancellation hooks for
+ * M23. Capture its cookie once. Only the winner holds a platform lease:
+ * retaining it from arm until resume would deadlock pre-destruction drain. */
+typedef struct {
+    kova_completion_binding_t binding;
+    keel_carrier_waker_t lease;
+    kova_io_completion_t *record;
+    _Atomic uint32_t refs;
+    uint32_t cookie;
+    int32_t status;
+    int64_t value;
+} channel_wake_t;
+
+static bool channel_valid(kova_io_completion_t *c, void *task) {
+    channel_wake_t *w = (void *)c->registration;
+    return w->record == c && kova_sl_task_wait_gen(task) == w->cookie;
+}
+
+static bool channel_deliver(kova_io_completion_t *c, void *task) {
+    channel_wake_t *w = (void *)c->registration;
+    return kova_sl_wait_wake_gen(task, c->status, w->cookie) != 0;
+}
+
+static void channel_drop(kova_io_completion_t *c, void *task) {
+    /* The retained winner drops the platform lease after its last unpin. */
+    (void)c;
+    (void)task;
+}
+
+static void channel_retain(keel_wake_target_t *target) {
+    channel_wake_t *w = (void *)target;
+    keel_waker_retain(w->lease);
+    atomic_fetch_add_explicit(&w->refs, 1, memory_order_relaxed);
+}
+
+static void channel_unref(channel_wake_t *w) {
+    if (atomic_fetch_sub_explicit(&w->refs, 1, memory_order_acq_rel) == 1) {
+        completion_release(w->record);
+        free(w);
+    }
+}
+
+static void channel_release(keel_wake_target_t *target) {
+    channel_wake_t *w = (void *)target;
+    keel_waker_release(w->lease);
+    channel_unref(w);
+}
+
+static void channel_publish(keel_wake_target_t *target) {
+    channel_wake_t *w = (void *)target;
+    kova_io_completion_t *c = w->record;
+    kova_completion_source_t source = w->status == 2 ? KOVA_COMPLETION_CANCEL :
+        w->status == 3 ? KOVA_COMPLETION_DEADLINE : KOVA_COMPLETION_CHANNEL;
+    publish_completion(c, c->slot_generation, c->wait_generation, w->status, w->value, source);
+}
+
+static const keel_wake_ops_t channel_ops = {channel_retain, channel_release, channel_publish};
+
+/* Compatibility schedulers have no worker-owned completion pool yet. */
+static keel_lightlock_t pool_gate = KEEL_LIGHTLOCK_INIT;
+static kova_completion_pool_t *shared_pool;
+
+bool kova_channel_completion_arm(keel_wait_op_t *op, keel_task_ctx_t *ctx) {
+    void *task = ctx->sched_task_view;
+    if (!task) return true; /* independent synchronous waker */
+    channel_wake_t *w = calloc(1, sizeof(*w));
+    if (!w) return false;
+    keel_lightlock_lock(&pool_gate);
+    if (!shared_pool) shared_pool = kova_completion_pool_create(KOVA_WORKER_INVALID, 1);
+    w->record = kova_completion_alloc(shared_pool, op->token, op->token, false);
+    keel_lightlock_unlock(&pool_gate);
+    if (!w->record) {
+        free(w);
+        return false;
+    }
+    atomic_init(&w->refs, 1);
+    w->binding = (kova_completion_binding_t){channel_valid, channel_drop, channel_deliver};
+    w->lease = op->waker;
+    w->cookie = kova_sl_task_wait_gen(task);
+    kova_completion_bind(w->record, task, NULL, 0, &w->binding);
+    op->waker = (keel_carrier_waker_t){(void *)w, &channel_ops};
+    return true;
+}
+
+void kova_channel_completion_claim(keel_carrier_waker_t wake, int32_t status, int64_t value) {
+    if (wake.ops != &channel_ops) return;
+    channel_wake_t *w = (void *)wake.target;
+    w->status = status;
+    w->value = value;
+}
+
+void kova_channel_completion_finish(keel_wait_op_t *op) {
+    if (op->waker.ops != &channel_ops) return;
+    channel_wake_t *w = (void *)op->waker.target;
+    op->waker = (keel_carrier_waker_t){0};
+    kova_completion_detach(w->record);
+    channel_unref(w);
 }

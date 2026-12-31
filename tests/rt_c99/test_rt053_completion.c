@@ -35,7 +35,7 @@ int main(void) {
     CHECK(publish_completion(c, 3, 1, 0, 0, KOVA_COMPLETION_CHANNEL) == KOVA_PUBLISH_STALE);
     CHECK(publish_completion(c, 2, wait, 0, 0, KOVA_COMPLETION_CANCEL) == KOVA_PUBLISH_STALE);
     CHECK(!kova_completion_read(c, NULL, NULL));
-    static const kova_completion_binding_t ops = {validate, drop};
+    static const kova_completion_binding_t ops = {validate, drop, NULL};
     kova_completion_bind(c, &dropped, NULL, 7, &ops);
     completion_retain(c);
 #ifndef _WIN32

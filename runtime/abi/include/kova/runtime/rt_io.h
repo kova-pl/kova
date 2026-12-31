@@ -30,6 +30,9 @@ void kova_completion_detach(kova_io_completion_t *c);
 typedef struct {
     bool (*validate)(kova_io_completion_t *, void *);
     void (*drop)(kova_io_completion_t *, void *);
+    /* Null selects the 48-bit ctrl protocol. Gated schedulers provide
+     * their own validation and delivery under the scheduler gate. */
+    bool (*deliver)(kova_io_completion_t *, void *);
 } kova_completion_binding_t;
 void kova_completion_bind(kova_io_completion_t *c, void *task, void *scheduler,
                           uint32_t slot, const kova_completion_binding_t *binding);

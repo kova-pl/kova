@@ -61,6 +61,8 @@ pub extern "C" fn keel_task_is_canceled() -> bool
 pub extern "C" fn keel_task_stackless_cancel() -> usize
 pub extern "C" fn keel_wait_op_init(op: usize) -> bool
 pub extern "C" fn keel_wait_op_destroy(op: usize)
+extern "C" fn kova_channel_completion_arm(op: usize, ctx: usize) -> bool
+extern "C" fn kova_channel_completion_finish(op: usize)
 pub extern "C" fn keel_wait_op_begin_park(op: usize) -> bool
 pub extern "C" fn keel_wait_op_arm_stackless(op: usize, ctx: usize) -> bool
 pub extern "C" fn keel_wait_op_finish_stackless(op: usize, timed_out: bool, canceled: bool) -> i32
@@ -200,7 +202,13 @@ pub fn sl_wait_state_size() -> usize {
 // Non-blocking stackless arm/finish over caller's pinned SlWaitState (inside TaskFrameArena).
 pub fn wait_arm_stackless(state: usize, limits: WaitLimits, op: usize, ctx: usize, register: WaitRegister,
                           out_deadline: usize) -> i32 {
+    return arm_registration(state, limits, op, ctx, register, out_deadline, false)
+}
+
+pub fn arm_registration(state: usize, limits: WaitLimits, op: usize, ctx: usize, register: WaitRegister,
+                        out_deadline: usize, channel: bool) -> i32 {
     if !unsafe { keel_wait_op_arm_stackless(op, ctx) } { return WAIT_CLOSED }
+    if channel && !unsafe { kova_channel_completion_arm(op, ctx) } { return WAIT_CLOSED }
     let request = state + SL_STATE_REQUEST
     let cancel_reg = state + SL_STATE_CANCEL
     let task_cancel_reg = state + SL_STATE_TASK_CANCEL
@@ -224,6 +232,7 @@ pub fn wait_arm_stackless(state: usize, limits: WaitLimits, op: usize, ctx: usiz
         unregister(state)
         unsubscribe_wait(task_cancel_reg)
         unsubscribe_wait(cancel_reg)
+        unsafe { kova_channel_completion_finish(op) }
         return outcome
     }
     if out_deadline != 0 { write[u64](out_deadline, limits.deadline) }
@@ -252,6 +261,7 @@ fn finish_stackless_with_policy(state: usize, op: usize, timed_out: bool, cancel
     unregister(state)
     unsubscribe_wait(state + SL_STATE_TASK_CANCEL)
     unsubscribe_wait(state + SL_STATE_CANCEL)
+    unsafe { kova_channel_completion_finish(op) }
     return outcome
 }
 
