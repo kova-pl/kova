@@ -73,6 +73,50 @@ static void channel_wake(void) {
     keel_vthread_slot_destroy(slot);
 }
 
+extern int32_t kova_vthread_prepare_native(int64_t, keel_coro_fn_t, void*, void**);
+
+static _Atomic int64_t carrier_manager;
+static atomic_uint native_calls;
+
+static void capture_manager(void* unused) {
+    atomic_store(&carrier_manager, kova_tpc_local_manager());
+}
+
+static void native_task(void* unused) {
+    assert(kova_tpc_current_id() == 0);
+    atomic_fetch_add(&native_calls, 1);
+}
+
+static void native_wake(void) {
+    kova_tpc_group_t* g = kova_tpc_start_with_signal(1, 1, false, signal_owner);
+    assert(g && !kova_tpc_send(g, 0, capture_manager, NULL, NULL));
+    keel_sched_tpc_t* endpoint = kova_tpc_endpoint(g, 0);
+    uint64_t limit = keel_monotonic_now_ns() + 5000000000ULL;
+    while (!atomic_load(&carrier_manager)) {
+        assert(keel_monotonic_now_ns() < limit);
+        keel_wait_spin_yield();
+    }
+    int64_t manager = atomic_load(&carrier_manager);
+    for (unsigned i = 0; i < 2; ++i) {
+        void* reservation = NULL;
+        if (i) assert(!kova_vthread_prepare_native(manager, native_task, NULL, &reservation));
+        while (!kova_tpc_waiting(endpoint)) {
+            assert(keel_monotonic_now_ns() < limit);
+            keel_wait_spin_yield();
+        }
+        unsigned before = atomic_load(&signals);
+        if (i) keel_sched_commit_spawn(reservation);
+        else assert(!keel_vthread_spawn_native(manager, native_task, NULL));
+        assert(atomic_load(&signals) > before);
+        while (atomic_load(&native_calls) != i + 1) {
+            assert(keel_monotonic_now_ns() < limit);
+            keel_wait_spin_yield();
+        }
+    }
+    assert(kova_tpc_join(g));
+    kova_tpc_destroy(g);
+}
+
 static atomic_bool entered, unbinding, returned;
 static atomic_uint forwards;
 
@@ -140,6 +184,7 @@ int main(void) {
     kova_tpc_release_endpoint(shard);
     keel_local_sched_destroy(owner);
     endpoint_lifetime();
+    native_wake();
     channel_wake();
     puts("manager deadline, legacy pump and bounded mail turns passed");
 }

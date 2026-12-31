@@ -1,4 +1,5 @@
 #include "rt_sched_internal.h"
+#include "rt_sched_tpc.h"
 #include "rt_sched_credit.h"
 
 #include <stdlib.h>
@@ -360,6 +361,12 @@ static void ready_sched_commit_locked(ready_task_t* task) {
     if (task->admission_lane) kova_sched_ready_push(&sched->cleanup, task, false);
     else kova_sched_queue_task(sched, task);
     kova_sched_publish_work_fast(sched, false);
+    // Direct and prepared spawns both publish here. A TPC owner waits
+    // in its reactor, so notify the leased endpoint after queue publication.
+    if (sched->local_obs) {
+        void* peer = atomic_load_explicit(&sched->local_peer, memory_order_acquire);
+        if (peer) kova_sl_local_submitted(peer);
+    }
 }
 
 static keel_spawn_err_t ready_sched_spawn_impl(kova_resource_group_t* group,
