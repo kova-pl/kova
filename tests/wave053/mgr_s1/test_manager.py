@@ -142,6 +142,14 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(any(r["goal"] == f"manager_ensures_{edge}" and r["status"] == "failed"
                             and r["counterexample"] for r in results), results)
 
+    def test_callback_boundary(self):
+        path = HERE / "invalid_provider.kova"
+        results = verify(path, "--fn", "valid_callback")
+        self.assertTrue(any(r["goal"].startswith("invoke_body_manager_exit_") for r in results), results)
+        results = verify(path, "--fn", "invalid_callback", expected=10)
+        self.assertTrue(any(r["goal"] == "invoke_body_ensures_1" and r["status"] == "failed"
+                            and r["counterexample"] for r in results), results)
+
     def test_from_conversion(self):
         results = verify(HERE / "exits.kova", "--fn", "converted_code")
         for prefix in ("manager_exit_error_", "call_requires_", "ensures_"):

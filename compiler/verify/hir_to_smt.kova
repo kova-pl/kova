@@ -13,7 +13,7 @@ import stage1.verify.manager_boundary.{
 }
 import stage1.verify.manager_smt.{manager_writable, manager_merge, manager_return_tag, manager_pop_goal, manager_remaining}
 import stage1.kova_hir_model.{
-    HIR_EXPR_SUSPEND, HIR_EXPR_TRY,
+    HIR_EXPR_SUSPEND, HIR_EXPR_TRY, HIR_EXPR_INDIRECT_CALL,
     HirBlock, HirContract, HirExpr, HirFunc, HirParam, HirPattern, HirStmt,
     HirTypeDef, TypedHir,
     HIR_CONTRACT_ENSURES, HIR_CONTRACT_INVARIANT, HIR_CONTRACT_REQUIRES,
@@ -361,7 +361,17 @@ fn copy_state_into(mut dst: SymState, src: SymState) -> void {
     dst.ret_val = src.ret_val
 }
 
+// Each resolved callback gets its own provider proof. Never assume that
+// two applications of the same higher-order operation share a target.
+struct ManagerCallback {
+    provider: u32 = HIR_NONE,
+    param: u32 = HIR_NONE,
+    target: u32 = HIR_NONE,
+}
+
 struct VerifyCtx {
+    callback: ManagerCallback,
+    callback_work: DomainVec[ManagerCallback],
     hir: TypedHir,
     contracts: DomainVec[HirContract],
     script: SmtScript,
@@ -3054,10 +3064,42 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     // Flush any deferred field-update invariant before calling another function.
     ctx = flush_deferred_update_inv(ctx, mut caller_st)
     if ctx.unsupported != "" { return (sym_void(), ctx) }
-    if !schedule_manager(ctx.hir, site, callee_id, ctx.obligations) {
-        return (sym_void(), ctx.fail_unsupported("E1824 manager_incomplete_provider: unresolved operation"))
-    }
     let callee = ctx.hir.funcs.index_get(hir_i64(callee_id))
+    let mut binding = ManagerCallback {}
+    let indirect = ctx.hir.exprs.index_get(hir_i64(site)).kind == HIR_EXPR_INDIRECT_CALL
+    if let Some(contract) = ctx.hir.manager_contracts.get(hir_i64(callee_id)) {
+        if contract.callback_param != HIR_NONE {
+            let Some(boundary) = ctx.hir.manager_boundaries.get(hir_i64(site)) else {
+                return (sym_void(), ctx.fail_unsupported("missing Manager callback boundary"))
+            }
+            if boundary.contract_id != callee_id || boundary.owner_identity == "" ||
+               hir_i64(contract.callback_param) >= alen || hir_i64(boundary.callback_expr_id) >= ctx.hir.exprs.len() {
+                return (sym_void(), ctx.fail_unsupported("invalid Manager callback boundary"))
+            }
+            let arg = ctx.hir.exprs.index_get(hir_i64(boundary.callback_expr_id))
+            let param = ctx.hir.params.index_get(hir_i64(callee.param_start + contract.callback_param))
+            let mut target = HIR_NONE
+            if arg.kind == HIR_EXPR_FN_REF { target = arg.data0 }
+            if arg.kind == HIR_EXPR_CLOSURE && hir_i64(arg.data0) < ctx.hir.closures.len() &&
+               ctx.hir.closures.index_get(hir_i64(arg.data0)).capture_len == 0 { target = arg.data3 }
+            if hir_i64(target) >= ctx.hir.funcs.len() {
+                return (sym_void(), ctx.fail_unsupported("unresolved Manager callback or capture environment"))
+            }
+            binding = ManagerCallback { provider: callee_id, param: param.local_id, target: target }
+            let mut known = false
+            for task in ctx.callback_work {
+                if task.provider == callee_id && task.target == target { known = true }
+            }
+            if !known { ctx.callback_work.push(binding) }
+        } else if !indirect && !schedule_manager(ctx.hir, site, callee_id, ctx.obligations) {
+            return (sym_void(), ctx.fail_unsupported("E1824 manager_incomplete_provider: unresolved operation"))
+        }
+    }
+    if indirect {
+        let mut known = false
+        for id in ctx.obligations { if id == callee_id { known = true } }
+        if !known { ctx.obligations.push(callee_id) }
+    }
     let cname = ctx.hir.pool.sym_text(callee.name_sym)
     if callee.is_extern || callee.body_id == HIR_NONE || hir_i64(callee.body_id) >= ctx.hir.bodies.len() {
         return (sym_void(), ctx.fail_unsupported("cannot verify call to extern/bodyless function `" + cname + "`"))
@@ -3066,6 +3108,9 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     let is_mutual_or_self_rec = ctx.in_call_stack(callee_id) || can_reach_root
     let is_nonmutual_rec = !is_mutual_or_self_rec && hir_fn_is_recursive(ctx.hir, callee_id)
     let is_modular_rec = is_mutual_or_self_rec || is_nonmutual_rec
+    if is_modular_rec && binding.target != HIR_NONE {
+        return (sym_void(), ctx.fail_unsupported("recursive callback boundary has no closed summary"))
+    }
     if !is_modular_rec && ctx.inline_depth >= 6 {
         return (sym_void(), ctx.fail_unsupported("deeply nested call to `" + cname + "` exceeds inline limit"))
     }
@@ -3085,6 +3130,10 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
         if hir_i64(arg_eid) >= ctx.hir.exprs.len() { return (sym_void(), ctx.fail_unsupported("missing argument")) }
         let ae = ctx.hir.exprs.index_get(hir_i64(arg_eid))
         let pm = ctx.hir.params.index_get(hir_i64(callee.param_start) + ai)
+        if pm.local_id == binding.param && binding.target != HIR_NONE {
+            arg_vals.push(sym_void())
+            continue
+        }
         let prow = ctx.hir.pool.type_row(pm.type_id)
         let mut input = arg_eid
         let mut lo = ""
@@ -3407,6 +3456,8 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
             }
         }
     }
+    let saved_callback = ctx.callback
+    ctx.callback = binding
     ctx.callers.push(caller)
     ctx.inline_depth += 1
     if slots.len() > 0 { ctx.frame_depth += 1 }
@@ -3417,6 +3468,7 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     let _ = ctx.call_stack.pop()
     ctx.inline_depth -= 1
     let _ = ctx.callers.pop()
+    ctx.callback = saved_callback
     ctx.entry_state = caller.entry
     ctx.old_vals = caller.olds
     if slots.len() > 0 { ctx.frame_depth -= 1 }
@@ -4335,6 +4387,18 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
     }
     if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN) != 0 {
         return eval_builtin_call(ctx, mut st, e)
+    }
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        let frame = ctx.callback
+        let owner = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
+        if frame.provider != owner || hir_i64(e.data0) >= ctx.hir.exprs.len() {
+            return (sym_void(), ctx.fail_unsupported("indirect call outside a resolved Manager body"))
+        }
+        let local = ctx.hir.exprs.index_get(hir_i64(e.data0))
+        if local.kind != HIR_EXPR_LOCAL || local.data0 != frame.param {
+            return (sym_void(), ctx.fail_unsupported("indirect target is not the declared Manager body"))
+        }
+        return eval_inline_call(ctx, mut st, expr_id, frame.target, hir_i64(e.data1), hir_i64(e.data2), None)
     }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let (sc_handled, sc_val, nsc) = eval_std_contract_call(ctx, mut st, expr_id, e)
@@ -5530,6 +5594,13 @@ fn hash_hir_expr(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: 
         }
         return h
     }
+    if e.kind == HIR_EXPR_INDIRECT_CALL {
+        h = hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        for i in 0..hir_i64(e.data2) {
+            h = hash_hir_expr(hir, contracts, visited_fns, hir.extra_u32.index_get(hir_i64(e.data1) + i), h, depth + 1)
+        }
+        return h
+    }
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL || e.kind == HIR_EXPR_STRUCT_LIT {
         h = fnv64_mix(h, builtin.to[u64](e.data0))
         h = fnv64_mix(h, builtin.to[u64](e.data2))
@@ -6298,12 +6369,23 @@ pub fn hir_build_fn_vcs_with_target(hir: TypedHir, contracts: DomainVec[HirContr
     // Keep its VCs in the same all-or-nothing target as the modular caller.
     let work = DomainVec[u32].with_capacity(4)
     work.push(fn_id)
-    let mut root = build_body_vcs(hir, contracts, fn_id, file_path, unroll_bound, rlimit, ptr_bits, work)
+    let callbacks = DomainVec[ManagerCallback].new()
+    let mut root = build_body_vcs(hir, contracts, fn_id, file_path, unroll_bound, rlimit, ptr_bits, work, callbacks, ManagerCallback {})
     let mut i: i64 = 1
-    while i < work.len() && root.unsupported_reason == "" {
-        let dep = build_body_vcs(hir, contracts, work.index_get(i), file_path, unroll_bound, rlimit, ptr_bits, work)
+    let mut j: i64 = 0
+    while (i < work.len() || j < callbacks.len()) && root.unsupported_reason == "" {
+        let mut binding = ManagerCallback {}
+        let mut id = HIR_NONE
+        if i < work.len() {
+            id = work.index_get(i)
+            i += 1
+        } else {
+            binding = callbacks.index_get(j)
+            id = binding.provider
+            j += 1
+        }
+        let dep = build_body_vcs(hir, contracts, id, file_path, unroll_bound, rlimit, ptr_bits, work, callbacks, binding)
         defer dep.destroy()
-        i += 1
         if dep.unsupported_reason != "" {
             root.unsupported_reason = dep.fn_name + ": " + dep.unsupported_reason
             break
@@ -6327,7 +6409,8 @@ pub fn hir_build_fn_vcs_with_target(hir: TypedHir, contracts: DomainVec[HirContr
 }
 
 fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, file_path: String,
-                  unroll_bound: i64, rlimit: i64, target_ptr_bits: i64, obligations: DomainVec[u32]) -> FnVerifyBundle {
+                  unroll_bound: i64, rlimit: i64, target_ptr_bits: i64, obligations: DomainVec[u32],
+                  callbacks: DomainVec[ManagerCallback], binding: ManagerCallback) -> FnVerifyBundle {
     let f = hir.funcs.index_get(hir_i64(fn_id))
     let fn_name = hir.pool.sym_text(f.name_sym)
     let fn_fp = hir_fn_fingerprint(hir, contracts, fn_id)
@@ -6371,6 +6454,8 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
         frames: DomainVec[ManagerFrame].new(),
         callers: DomainVec[InterruptedCaller].new(),
         obligations: obligations,
+        callback_work: callbacks,
+        callback: binding,
         entry_measure: DomainVec[String].with_capacity(2),
         evaluating_measure: false,
         frame_depth: 0,
@@ -6413,6 +6498,7 @@ fn build_body_vcs(hir: TypedHir, contracts: DomainVec[HirContract], fn_id: u32, 
     let mut pi: i64 = 0
     while pi < hir_i64(f.param_len) {
         let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        if binding.target != HIR_NONE && pm.local_id == binding.param { pi += 1; continue }
         let pname = hir.pool.sym_text(pm.name_sym)
         let pspan = if pm.local_id != HIR_NONE && hir_i64(pm.local_id) < hir.locals.len() {
             let ls = hir.locals.index_get(hir_i64(pm.local_id)).span
