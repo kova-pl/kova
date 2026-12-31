@@ -1,13 +1,42 @@
 C s8_shutdown
-(* A delivery pin and a shutdown that observes no pins cannot both
-   succeed from OPEN with zero references. CLOSED is bit 1. *)
+(* An active task guards registration until the retained delivery has
+   acquired both references. Shutdown closes registration, waits for the
+   last active task, then acquires the final drain decrement before free. *)
 {
-atomic_int gate = 0;
+atomic_int closed = 0;
+atomic_int active = 1;
+atomic_int drain_wakes = 0;
+atomic_int task_refs = 1;
+atomic_int delivery_refs = 0;
+atomic_int published = 0;
 }
-P0(atomic_int *gate) {
-  int delivery = atomic_fetch_add_explicit(gate, 1, memory_order_acq_rel);
+P0(atomic_int *closed, atomic_int *active, atomic_int *drain_wakes,
+   atomic_int *task_refs, atomic_int *delivery_refs, atomic_int *published) {
+  int stop = atomic_load_explicit(closed, memory_order_acquire);
+  if (stop == 0) {
+    atomic_fetch_add_explicit(drain_wakes, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(task_refs, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(delivery_refs, 1, memory_order_relaxed);
+    atomic_store_explicit(published, 1, memory_order_release);
+  }
+  atomic_fetch_sub_explicit(task_refs, 1, memory_order_acq_rel);
+  atomic_store_explicit(active, 0, memory_order_release);
 }
-P1(atomic_int *gate) {
-  int shutdown = atomic_fetch_or_explicit(gate, 2, memory_order_acq_rel);
+P1(atomic_int *published, atomic_int *delivery_refs, atomic_int *task_refs,
+   atomic_int *drain_wakes) {
+  int pin = atomic_load_explicit(published, memory_order_acquire);
+  if (pin == 1) {
+    atomic_fetch_sub_explicit(delivery_refs, 1, memory_order_release);
+    atomic_fetch_sub_explicit(task_refs, 1, memory_order_acq_rel);
+    atomic_fetch_sub_explicit(drain_wakes, 1, memory_order_release);
+  }
 }
-exists (0:delivery=0 /\ 1:shutdown=0)
+P2(atomic_int *closed, atomic_int *active, atomic_int *drain_wakes,
+   atomic_int *task_refs, atomic_int *delivery_refs) {
+  atomic_store_explicit(closed, 1, memory_order_release);
+  int live = atomic_load_explicit(active, memory_order_acquire);
+  int pending = atomic_load_explicit(drain_wakes, memory_order_acquire);
+  int tasks = atomic_load_explicit(task_refs, memory_order_relaxed);
+  int deliveries = atomic_load_explicit(delivery_refs, memory_order_relaxed);
+}
+exists (0:stop=0 /\ 1:pin=1 /\ 2:live=0 /\ 2:pending=0 /\ (2:tasks=1 \/ 2:deliveries=1))
