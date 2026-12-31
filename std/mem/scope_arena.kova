@@ -2,6 +2,8 @@
 //! handle that outlives its arena never has to dereference a freed header.
 package std.mem
 
+import std.contracts.{old}
+import std.contracts.manager_lemmas
 import std.mem.region_core
 
 import std.mem.{BitwiseCopy, RetainPolicy, __alloc_state, __arena_from_handle, __free_state}
@@ -211,6 +213,7 @@ fn scope_align(address: i64, alignment: i64) -> i64 {
 // Drop records and ambient allocations can require stricter alignment than T.
 @inline(always)
 fn scope_state_bump[T](st: *mut ScopeArenaState, bytes: i64, min_alignment: i64) -> Result[i64, ArenaErr] {
+    if !unsafe { (*st).alive } { return Err(ArenaErr.StaleHandle) }
     if bytes < 0 || !scope_valid_alignment(min_alignment) { return Err(ArenaErr.InvalidLayout) }
     let type_align = builtin.align_of[T]()
     if !scope_valid_alignment(type_align) { return Err(ArenaErr.InvalidLayout) }
@@ -232,7 +235,7 @@ fn scope_state_bump[T](st: *mut ScopeArenaState, bytes: i64, min_alignment: i64)
 @inline(never)
 fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -> Result[i64, ArenaErr] {
     unsafe {
-        let remaining = (*st).limit - (*st).activated
+        let remaining = region_core.release_bytes((*st).limit, (*st).activated)
         if bytes > remaining { return Err(ArenaErr.BudgetExceeded) }
         let mut next = ptr_load[i64]((*st).head, 0)
         let mut size: i64 = 0
@@ -269,7 +272,7 @@ fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -
             ptr_store[i64](next, 1, alloc_bytes)
             ptr_store[i64]((*st).head, 0, next)
             (*st).upstream += backing.upstream
-            (*st).reserved += size
+            (*st).reserved = region_core.activate((*st).reserved, size, (*st).limit)
             kova_obs_memory(KOVA_OBS_EV_ARENA_CHUNK_BORROW, (*st).kova_obs_arena_id, kova_obs_ledger_id((*st).ledger), alloc_bytes, 0)
         }
         let chunk_start = next.wrapping_add(SCOPE_CHUNK_HDR)
@@ -296,7 +299,7 @@ fn kova_obs_trim_reset(st: *mut ScopeArenaState, target: i64, hard: bool) {
         let after = scope_trim((*st).kova_obs_arena_id, (*st).first, (*st).initial, target, (*st).ledger, hard)
         (*st).reserved = after
         match (*st).policy {
-            .Adaptive => { kova_obs_memory(KOVA_OBS_EV_ARENA_ADAPTIVE_SHRINK, (*st).kova_obs_arena_id, kova_obs_ledger_id((*st).ledger), before - after, 0) },
+            .Adaptive => { kova_obs_memory(KOVA_OBS_EV_ARENA_ADAPTIVE_SHRINK, (*st).kova_obs_arena_id, kova_obs_ledger_id((*st).ledger), region_core.release_bytes(before, after), 0) },
             .FirstChunkOnly => {},
             .KeepAll => {},
         }
@@ -308,7 +311,10 @@ fn kova_obs_trim_reset(st: *mut ScopeArenaState, target: i64, hard: bool) {
 // the live arena in a half-reset dirty state.
 fn scope_state_reset(st: *mut ScopeArenaState) -> void {
     unsafe {
-        (*st).generation = keel_resource_next_incarnation()
+        let generation = keel_resource_next_incarnation()
+        assert_msg(manager_lemmas.can_advance((*st).generation, generation, (*st).reset_count),
+            "ScopeArena: exhausted incarnation or epoch")
+        (*st).generation = generation
         let drops = (*st).drops
         (*st).drops = 0
         let finish_cb: extern "C" fn(usize, i32) = |st_addr: usize, _reason: i32| {
@@ -447,6 +453,7 @@ impl ScopeArena {
 
     /// Bind `self` as the active `mem` manager, run `f()`, and automatically
     /// call `self.reset()` on exit. The arena owns its dispatch slot until drop.
+    @manager_exit_lemma(kind: "reset", owner: "self", body: "f", writes: "self.state")
     pub fn step[R](mut self, f: fn() -> R) -> R {
         let state = self.state
         let handle = scope_arena_bind_handle(state)
@@ -532,6 +539,7 @@ impl ScopeArena {
         return Ok(ScopeView { state: self.state, generation: generation })
     }
 
+    @manager_exit_lemma(kind: "reset", owner: "self", writes: "self.state")
     pub fn reset(mut self) -> void {
         scope_state_reset(self.state)
     }
@@ -549,10 +557,7 @@ impl ScopeArena {
 
 impl Drop for ScopeArena {
     fn drop(move self) -> void {
-        unsafe {
-            (*self.state).generation = 0
-            (*self.state).alive = false
-        }
+        unsafe { scope_invalidate(mut *self.state) }
         let drops = unsafe { (*self.state).drops }
         unsafe { (*self.state).drops = 0 }
         let ambient_handle = unsafe { (*self.state).ambient_handle }
@@ -580,35 +585,37 @@ impl Drop for ScopeArena {
 impl ScopeArena {
     @inline(always)
     @no_suspend
+    @manager_exit_lemma(kind: "borrow_read", owner: "self")
     pub fn get[T: BitwiseCopy](self, item: ScopeRef[T]) -> Result[T, ArenaErr] {
-        if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
+        if !region_core.valid_ref(unsafe { (*self.state).generation }, item.generation) { return Err(ArenaErr.StaleHandle) }
         return Ok(unsafe { ptr_load[T](item.address, 0) })
     }
 
     /// Borrow a value without copying the complete payload.
     pub fn get_ref[T: BitwiseCopy](self, item: ScopeRef[T]) -> Result[*const T, ArenaErr] {
-        if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
+        if !region_core.valid_ref(unsafe { (*self.state).generation }, item.generation) { return Err(ArenaErr.StaleHandle) }
         return Ok(unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](item.address)) })
     }
 
     @inline(always)
     pub fn set[T: BitwiseCopy](mut self, item: ScopeRef[T], value: T) -> Result[void, ArenaErr] {
-        if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
+        if !region_core.valid_ref(unsafe { (*self.state).generation }, item.generation) { return Err(ArenaErr.StaleHandle) }
         unsafe { ptr_store[T](item.address, 0, value) }
         return Ok(void)
     }
 
     @inline(always)
     pub fn read[T, R](self, item: ScopeRef[T], f: fn(T) -> R) -> Result[R, ArenaErr] {
-        if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
+        if !region_core.valid_ref(unsafe { (*self.state).generation }, item.generation) { return Err(ArenaErr.StaleHandle) }
         let slot = unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](item.address)) }
         return unsafe { Ok(f(*slot)) }
     }
 
     @inline(always)
     @no_suspend
+    @manager_exit_lemma(kind: "borrow_read", owner: "self")
     pub fn get_at[T: BitwiseCopy](self, item: ScopeSlice[T], index: i64) -> Result[T, ArenaErr] {
-        if unsafe { (*self.state).generation } != item.first.generation { return Err(ArenaErr.StaleHandle) }
+        if !region_core.valid_ref(unsafe { (*self.state).generation }, item.first.generation) { return Err(ArenaErr.StaleHandle) }
         if builtin.bitcast[u64](index) >= builtin.bitcast[u64](item.count) { return Err(ArenaErr.OutOfBounds) }
         return Ok(unsafe { ptr_load[T](item.first.address, index) })
     }
@@ -617,7 +624,7 @@ impl ScopeArena {
     @inline(always)
     @no_suspend
     pub fn copy_to[T: BitwiseCopy](self, item: ScopeSlice[T], start: i64, dst: []mut T) -> Result[void, ArenaErr] {
-        if unsafe { (*self.state).generation } != item.first.generation { return Err(ArenaErr.StaleHandle) }
+        if !region_core.valid_ref(unsafe { (*self.state).generation }, item.first.generation) { return Err(ArenaErr.StaleHandle) }
         let count = builtin.lossy_to[i64](dst.len())
         if start < 0 || start > item.count || count > item.count - start { return Err(ArenaErr.OutOfBounds) }
         if count > 0 && builtin.size_of[T]() > 0 {
@@ -684,6 +691,26 @@ fn scope_aligned_pad(base: i64, bytes: i64, size: i64, alignment: i64) -> Option
     return Some(builtin.bitcast[i64](pad_u))
 }
 
+@manager_exit_lemma(kind: "reset", owner: "state", writes: "state.head,state.capacity,state.activated,state.chunk_start,state.cur_ptr,state.end_ptr,state.completed_used,state.chunks,state.reset_count")
+@requires(state.reset_count < 18446744073709551615)
+@requires(state.first >= 0 && state.first <= 9223372036854775791)
+@requires(state.initial > 0 && state.initial <= 9223372036854775791 - state.first)
+@requires(state.initial <= state.reserved && state.reserved <= state.limit)
+@ensures(state.completed_used == 0 && state.cur_ptr == state.chunk_start)
+@ensures(state.chunks == 1 && state.activated == state.initial && state.activated <= state.reserved)
+@ensures(state.reset_count == old(state.reset_count) + 1 && state.reserved == old(state.reserved))
+fn scope_rewind(mut state: ScopeArenaState) {
+    state.head = state.first
+    state.capacity = state.initial
+    state.activated = state.initial
+    state.chunk_start = state.first + 16
+    state.cur_ptr = state.chunk_start
+    state.end_ptr = state.chunk_start + state.initial
+    state.completed_used = 0
+    state.chunks = 1
+    state.reset_count = state.reset_count + 1
+}
+
 fn scope_state_finish_reset(st: *mut ScopeArenaState) -> void {
     unsafe {
         (*st).peak = scope_peak(st)
@@ -692,15 +719,7 @@ fn scope_state_finish_reset(st: *mut ScopeArenaState) -> void {
         if target < (*st).reserved {
             kova_obs_trim_reset(st, target, pressure == PressureLevel.HardLimitExceeded)
         }
-        (*st).head = (*st).first
-        (*st).capacity = (*st).initial
-        (*st).activated = (*st).initial
-        (*st).chunk_start = (*st).first + SCOPE_CHUNK_HDR
-        (*st).cur_ptr = (*st).chunk_start
-        (*st).end_ptr = (*st).chunk_start + (*st).initial
-        (*st).completed_used = 0
-        (*st).chunks = 1
-        (*st).reset_count += 1
+        scope_rewind(mut *st)
         if audit_arena_tracking_active() {
             if (*st).peak > 0 { audit_record_arena_peak(builtin.lossy_to[u64]((*st).peak)) }
             audit_record_arena_reset()
@@ -729,6 +748,13 @@ fn scope_arena_drop_audit(name: String, state: *mut ScopeArenaState) -> void {
     }
 }
 
+@manager_exit_lemma(kind: "destroy", owner: "state", writes: "state.generation,state.alive")
+@ensures(state.generation == 0 && !state.alive)
+fn scope_invalidate(mut state: ScopeArenaState) {
+    state.generation = 0
+    state.alive = false
+}
+
 fn scope_state_destroy_storage(state: *mut ScopeArenaState) -> void {
     unsafe {
         let ledger = (*state).ledger
@@ -738,6 +764,12 @@ fn scope_state_destroy_storage(state: *mut ScopeArenaState) -> void {
         let hard = scope_pressure(ledger) == PressureLevel.HardLimitExceeded
         let _ = scope_trim(arena_id, first, initial, initial, ledger, hard)
         __pool_release(arena_id, ledger, first, initial + SCOPE_CHUNK_HDR, hard)
+        (*state).reserved = 0
+        (*state).activated = 0
+        (*state).completed_used = 0
+        (*state).cur_ptr = 0
+        (*state).chunk_start = 0
+        (*state).ledger = 0
         __ledger_raw_release(ledger)
         (*state).alive = false
         (*state).refcount -= 1
@@ -749,8 +781,7 @@ fn scope_state_destroy_storage(state: *mut ScopeArenaState) -> void {
 
 fn scope_arena_drop_unwind(state: *mut ScopeArenaState) -> void {
     unsafe {
-        (*state).generation = 0
-        (*state).alive = false
+        scope_invalidate(mut *state)
         let drops = (*state).drops
         (*state).drops = 0
         let ambient_handle = (*state).ambient_handle

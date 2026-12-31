@@ -1,0 +1,56 @@
+package std.contracts.manager_models
+
+import std.contracts.axioms.GhostSet
+
+// Indexed by the owner, shared by all copies of its Manager handle.
+@ghost
+@invariant(
+    self.live_bytes <= self.reserved_bytes &&
+    self.reserved_bytes <= self.budget_bytes
+)
+pub struct ArenaModel {
+    pub owner: u64,
+    pub alive: bool,
+    pub incarnation: u64,
+    pub logical_epoch: u64,
+    pub live_bytes: u64,
+    pub live_objects: u64,
+    pub reserved_bytes: u64,
+    pub budget_bytes: u64,
+    pub active_borrows: u64,
+    pub dma_pins: u64,
+    pub ledger_charge: u64,
+    pub allocations: GhostSet[u64],
+}
+
+// Charge is local to the owner. Chunk headers are charged to its ledger
+// but excluded from the payload budget.
+@ghost
+@requires(a.alive && !a.allocations.contains(id))
+@requires(used >= a.live_bytes && used <= reserved && reserved <= a.budget_bytes)
+@ensures(a.allocations.contains(id) && a.live_bytes == used)
+pub fn arena_allocate(mut a: ArenaModel, id: u64, used: u64, reserved: u64, charge: u64) {
+    a.allocations = a.allocations.insert(id)
+    a.live_objects += 1
+    a.live_bytes = used
+    a.reserved_bytes = reserved
+    a.ledger_charge = charge
+}
+
+@ghost
+@requires(a.alive && a.active_borrows == 0 && a.dma_pins == 0)
+@requires(incarnation != a.incarnation && retained <= a.reserved_bytes && returned <= a.ledger_charge)
+@requires(incarnation != 0 || (retained == 0 && returned == a.ledger_charge))
+@requires(a.logical_epoch < 18446744073709551615)
+@ensures(a.live_objects == 0 && a.live_bytes == 0 && a.allocations.is_empty())
+@ensures(a.incarnation == incarnation && a.alive == (incarnation != 0))
+pub fn arena_reclaim(mut a: ArenaModel, incarnation: u64, retained: u64, returned: u64) {
+    a.live_bytes = 0
+    a.live_objects = 0
+    a.allocations = GhostSet[u64].empty()
+    a.reserved_bytes = retained
+    a.ledger_charge -= returned
+    a.incarnation = incarnation
+    a.alive = incarnation != 0
+    if a.alive { a.logical_epoch += 1 }
+}

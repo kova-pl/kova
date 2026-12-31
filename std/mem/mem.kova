@@ -25,6 +25,8 @@ pub fn __drain_scope_pool() -> void {
 // Current modal lowering reads ArenaMgr.handle as a runtime ABI word.
 type ArenaWord = i64
 
+extern "C" fn keel_cleanup_register_owned(node: usize, cleanup: extern "C" fn(usize, i32), owner: usize)
+extern "C" fn keel_cleanup_remove(node: usize)
 extern "C" fn keel_mem_current() -> usize
 extern "C" fn keel_arena_create(budget: i64) -> ArenaWord
 @no_suspend
@@ -110,15 +112,27 @@ impl ArenaMgr {
     /// Allocate scratch storage for one synchronous computation. Only plain
     /// results may outlive the arena. Pure callbacks cannot publish scratch
     /// values through external state. Use an explicit arena for evacuation.
+    @manager_exit_lemma(kind: "drain", owner: "$fresh", body: "action", writes: "scope")
     pub fn scoped[R](
         budget: ByteSize,
         action: @pure @no_suspend fn() -> R,
     ) -> R {
         let arena = ArenaMgr.new(budget)
-        defer arena.destroy()
+        // Registered below the ambient push so unwind restores the parent first.
+        let cleanup: extern "C" fn(usize, i32) = |handle: usize, _reason: i32| {
+            unsafe { keel_arena_destroy(builtin.lossy_to[i64](handle)) }
+        }
+        let mut guard: [4]u64 = [0; 4]
+        let node = unsafe { builtin.addr(builtin.stack_addr(guard)) }
+        unsafe { keel_cleanup_register_owned(node, cleanup, builtin.lossy_to[usize](arena.handle)) }
+        defer {
+            unsafe { keel_cleanup_remove(node) }
+            arena.destroy()
+        }
         return with (mem: arena) { action() }
     }
 
+    @manager_exit_lemma(kind: "create", owner: "$fresh")
     pub fn new(budget: ByteSize) -> ArenaMgr {
         return ArenaMgr { handle: unsafe { keel_arena_create(budget_bytes(budget)) } }
     }
@@ -132,6 +146,7 @@ impl ArenaMgr {
     @doc(hidden)
     pub fn create(budget: ByteSize) -> ArenaMgr { return ArenaMgr.new(budget) }
 
+    @manager_exit_lemma(kind: "create", owner: "$fresh")
     pub fn try_create(budget: ByteSize) -> Option[ArenaMgr] {
         let handle = unsafe { keel_chunk_mgr_create(budget_bytes(budget)) }
         if handle == 0 { return None }
@@ -139,6 +154,7 @@ impl ArenaMgr {
     }
 
     @no_suspend
+    @manager_exit_lemma(kind: "destroy", owner: "self")
     pub fn destroy(self) -> void {
         unsafe { keel_arena_destroy(self.handle) }
     }
