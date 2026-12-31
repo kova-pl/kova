@@ -8,8 +8,10 @@ import stage1.kova_hir_pool
 import stage1.kova_hir_proof_index
 import stage1.kova_hir_region_effect
 import stage1.kova_syntax_arena.{AstSpan}
+import stage1.storage.artifact.{ArtifactRoot}
 import stage1.storage.vec.{DomainVec}
 import stage1.verify.semantic_hir.{component_plans, ComponentPlan}
+import stage1.verify.proof_store.{proof_object, put_object, publish_graph, lookup_graph, read_graph}
 import stage1.verify.proof_registry
 import stage1.verify.proof_service
 import stage1.verify.proof_session.{ProofSession}
@@ -437,4 +439,33 @@ fn loop_entry_mutant() {
     let after = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
     let failed = evaluate_incremental(ws, h, h.contracts, after, request(), streams, session()) catch { assert(false); return }
     assert(failed.partial && failed.reused == 0 && failed.solved > 0 && failed.evaluations.len() == 0)
+}
+
+@test("revoking one refinement permits a new generation at the same provider name")
+fn generation_revocation() {
+    let h = forwarding_module(0)
+    let mut s = session()
+    s.root = env_get("S4_STORE") ?? "/tmp"
+    s.policy = "checked-generation"
+    let fs = ArtifactRoot.open(s.root) catch { assert(false); return }
+    defer fs.destroy()
+    let streams = DomainVec[SyntaxTokenStream].new()
+    let ws = ProofWorkspace.new()
+    let before = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let key = blake3_hex(component_plans(h, h.contracts, before).index_get(0).identity.key())
+    let first = evaluate_incremental(ws, h, h.contracts, before, request(), streams, s) catch { assert(false); return }
+    assert(!first.partial)
+    let old = lookup_graph(s.root, "provider-reference", key) ?? { assert(false); return }
+    let rev = put_object(s.root, proof_object("revocation", old.data, "withdrawn")) ?? { assert(false); return }
+    assert(publish_graph(s.root, rev))
+    defer { let _ = fs.remove("fv053-v1/revocations/" + old.data + ".ref") }
+    assert(lookup_graph(s.root, "provider-reference", key).is_none())
+    let withdrawn = evaluate_incremental(ws, h, h.contracts, before, request(), streams, s) catch { assert(false); return }
+    assert(withdrawn.partial && withdrawn.reused == 0)
+    edit_provider(h)
+    let after = build_module_proof_index(h, h.contracts, target()) catch { assert(false); return }
+    let fresh = evaluate_incremental(ws, h, h.contracts, after, request(), streams, s) catch { assert(false); return }
+    assert(!fresh.partial && fresh.solved > 0 && fresh.evaluations.index_get(0).optimization_authority)
+    let current = lookup_graph(s.root, "provider-reference", key) ?? { assert(false); return }
+    assert(current.data != old.data && read_graph(s.root, old.children.index_get(0)).is_none())
 }
