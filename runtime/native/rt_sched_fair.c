@@ -388,24 +388,32 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
                         bool direct, claim_t* c) {
     group_t* g = (*src)->group;
     local_t* source[NONE] = {0};
-    bool pinned = (*src)->worker == w->index && (*src)->queue[1].count;
+    queue_t* selected[NONE] = {0};
     unsigned mask = 0;
-    for (size_t k = 0; k < (pinned ? 1 : p->workers); ++k) {
-        local_t* l = &g->local[(w->index + k) % p->workers];
-        queue_t* q = &l->queue[pinned];
+    /* Scan local pins once, then every movable queue. Pinning only limits
+     * eligibility, so the best source can be different for each lane. */
+    for (size_t k = 0; k <= p->workers; ++k) {
+        local_t* l = &g->local[(w->index + (k ? k-1 : 0)) % p->workers];
+        queue_t* q = &l->queue[k == 0];
         if (!q->count) continue;
         for (unsigned i = 0; i < EDF; ++i) {
             if (!q->head[i]) continue;
-            if (!source[i] || (i >= BG && waiting_since(q->head[i]) <
-                waiting_since(source[i]->queue[pinned].head[i]))) source[i] = l;
-            if (i < BG+1) mask |= 1u << i;
+            if (!selected[i] || (i >= BG && waiting_since(q->head[i]) <
+                waiting_since(selected[i]->head[i]))) {
+                source[i] = l;
+                selected[i] = q;
+            }
+            if (i <= BG) mask |= 1u << i;
         }
-        if (q->deadlines && (!source[EDF] ||
-            sooner(*entry(q,0), *entry(&source[EDF]->queue[pinned],0)))) source[EDF] = l;
+        if (q->deadlines && (!selected[EDF] ||
+            sooner(*entry(q,0), *entry(selected[EDF],0)))) {
+            source[EDF] = l;
+            selected[EDF] = q;
+        }
     }
     bool contested = g->backlog[0] || g->backlog[1] || g->backlog[2] || g->backlog[CLEAN];
     bool due = source[CLEAN] && (g->cleanup >= 0 || atomic_load(&w->sched->stopped) ||
-        overdue(source[CLEAN]->queue[pinned].head[CLEAN], now, 250000));
+        overdue(selected[CLEAN]->head[CLEAN], now, 250000));
     kova_resource_group_t* policy = g->policy.shared ? &g->policy : g->owner;
     g->next_refill = UINT64_MAX;
     for (unsigned pass = 0; pass < 4; ++pass) {
@@ -422,13 +430,14 @@ static bool select_lane(fair_pool_t* p, ws_worker_t* w, local_t** src, uint64_t 
             if (contested && g->deadline_credit < (int64_t)quantum) quantum = g->deadline_credit;
         } else {
             if (!mask) continue;
-            promoted = source[BG] && overdue(source[BG]->queue[pinned].head[BG], now, 500000);
+            promoted = source[BG] && overdue(selected[BG]->head[BG], now, 500000);
             lane = promoted ? BG : ordinary(g, mask);
             if (lane == NONE) continue;
             if (!promoted && g->deficit[lane] < (int64_t)quantum) quantum = g->deficit[lane];
         }
         local_t* l = source[lane];
-        queue_t* q = &l->queue[pinned];
+        queue_t* q = selected[lane];
+        bool pinned = q == &l->queue[1];
         ready_task_t* item = lane == EDF ? entry(q,0)->item : q->head[lane];
         uint64_t left = kova_lifo_budget(p->worker[w->index].streak, q->lifo_start, now);
         bool lifo = !promoted && lane < CLEAN && !pinned && l->worker == w->index &&
@@ -563,7 +572,7 @@ static bool earlier(local_t* x, local_t* y) {
 static unsigned rank_local(local_t* l, size_t dest, uint64_t turn) {
     group_t* g = l->group;
     if (g->blocked_turn == turn) return 3;
-    if (l->worker == dest && l->queue[1].count) return 0;
+    if (l->worker == dest && l->queue[1].count) return 1;
     size_t word = l->worker / 64;
     uint64_t mask = g->eligible[word] & ~g->pinned_only[word];
     return (mask >> (l->worker % 64)) & 1 ? 1 : 3;

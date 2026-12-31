@@ -229,6 +229,26 @@ static void deadline_pages(void) {
     teardown(&f);
 }
 
+static void pinned_deadline_credit(void) {
+    fixture_t f = {0};
+    setup(&f);
+    f.sched.num_workers = 1;
+    managed_t deadline = {0}, ordinary = {0};
+    init_task(&deadline, f.g, 0, 1, false);
+    init_task(&ordinary, f.g, 0, 0, false);
+    deadline.task.run.pin = (uintptr_t)f.w;
+    ready_task_t *d = sl_item(&deadline.task), *o = sl_item(&ordinary.task);
+    CHECK(kova_fair_ingest(f.w, d, 1));
+    CHECK(turn(f.w, 1, KOVA_CPU_BASE_NS) == d);
+    CHECK(kova_fair_ingest(f.w, d, 50001));
+    CHECK(kova_fair_ingest(f.w, o, 50001));
+    CHECK(turn(f.w, 50001, KOVA_CPU_MIN_NS) == o);
+    CHECK(kova_fair_ingest(f.w, o, 52001));
+    CHECK(turn(f.w, 52001, KOVA_CPU_MIN_NS) == d);
+    CHECK(turn(f.w, 54001, KOVA_CPU_MIN_NS) == o);
+    teardown(&f);
+}
+
 static void deadline_rate(void) {
     fixture_t f = {0};
     setup(&f);
@@ -252,6 +272,7 @@ int main(void) {
     CHECK(!kova_lifo_budget(3, 1, 2));
     CHECK(!kova_lifo_budget(0, 1, 20001));
     bandwidth();
+    pinned_deadline_credit();
     deadline_rate();
     deadline_pages();
     promotion();
