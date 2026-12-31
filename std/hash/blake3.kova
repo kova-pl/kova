@@ -53,9 +53,10 @@ extern "C" fn kova_rt_blake3_free(handle: u64) -> void
 
 const B3_BLOCK_LEN: i64 = 64
 const B3_CHUNK_LEN: i64 = 1024
-// 32 chaining values supports up to 2^31 chunks (2 TiB) with a compact Wasm32-safe stack frame.
-const B3_STACK_DEPTH: i64 = 32
-const B3_STACK_WORDS: i64 = 256
+// 54 chaining values covers the full BLAKE3 2^64-byte specification ceiling
+// while keeping B3FallbackState (~1.9 KiB) safely within Wasm32 stack budgets.
+const B3_STACK_DEPTH: i64 = 54
+const B3_STACK_WORDS: i64 = 432
 
 const B3_FLAG_CHUNK_START: u32 = 1
 const B3_FLAG_CHUNK_END: u32 = 2
@@ -341,7 +342,7 @@ struct B3FallbackState {
     buf_len: i64,
     blocks_compressed: i64,
     flags: u32,
-    cv_stack: [256]u32,
+    cv_stack: [432]u32,
     cv_stack_len: i64,
 }
 
@@ -358,7 +359,7 @@ impl B3FallbackState {
             buf_len: 0,
             blocks_compressed: 0,
             flags: 0,
-            cv_stack: [0; 256],
+            cv_stack: [0; 432],
             cv_stack_len: 0,
         }
     }
@@ -375,7 +376,7 @@ impl B3FallbackState {
             buf_len: 0,
             blocks_compressed: 0,
             flags: flags,
-            cv_stack: [0; 256],
+            cv_stack: [0; 432],
             cv_stack_len: 0,
         }
     }
@@ -411,13 +412,12 @@ impl B3FallbackState {
                     merged_cv = b3_output_cv(b3_parent_output(left, merged_cv, self.key, self.flags))
                     count >>= 1
                 }
-                if self.cv_stack_len < B3_STACK_DEPTH {
-                    let base = self.cv_stack_len * 8
-                    for i in 0..8 {
-                        self.cv_stack[base + i] = merged_cv[i]
-                    }
-                    self.cv_stack_len += 1
+                assert(self.cv_stack_len < B3_STACK_DEPTH)
+                let base = self.cv_stack_len * 8
+                for i in 0..8 {
+                    self.cv_stack[base + i] = merged_cv[i]
                 }
+                self.cv_stack_len += 1
                 self.cv = self.key
                 self.chunk_counter = total_chunks
                 for i in 0..64 {
