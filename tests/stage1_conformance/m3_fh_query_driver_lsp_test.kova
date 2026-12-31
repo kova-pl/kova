@@ -498,21 +498,62 @@ fn test_r3_upstream_first_mutation_invalidates_downstream() {
     assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, rev_after_a)
 
     // Also verify that if A's export digest actually changes on an upstream-first recompute
-    // at the same revision, B's exports, HIR, and artifact all recompute (never returning stale).
+    // at the same revision, B's exports, HIR, and artifact all recompute (never returning stale),
+    // and that a subsequent query_pkg_artifact(B) hits the same-revision fast path (0 recomputes).
     let mut a_ee = db.pkg_exports.index_get(0)
     a_ee.meta.value_digest = a_ee.meta.value_digest + 1
     let mut em = db.pkg_exports
     em.index_set(0, a_ee)
     db.reset_stats()
     let _eb3 = db.query_pkg_exports(pid_b)
-    assert_msg(db.stats().exports_recomputes >= 1, "B exports must recompute when upstream A export digest changes at same revision")
+    assert_eq(db.stats().exports_recomputes, 1)
     let _hb3 = db.query_pkg_hir(pid_b)
-    assert_msg(db.stats().hir_recomputes >= 1, "B HIR must recompute when upstream A export digest changes at same revision")
+    assert_eq(db.stats().hir_recomputes, 1)
     let _ab3 = db.query_pkg_artifact(pid_b) catch msg {
         assert_msg(false, "R3 B artifact after export digest change failed: " + msg)
         return
     }
-    assert_msg(db.stats().artifact_recomputes >= 1, "B artifact must recompute when upstream A export digest changes at same revision")
+    assert_eq(db.stats().artifact_recomputes, 1)
+    assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, db.revision())
+
+    // Follow-up artifact query at the same revision must hit the fast path with 0 extra recomputations.
+    let rev_settled = db.revision()
+    db.reset_stats()
+    let _ab4 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "R4 B artifact fast-path query failed: " + msg)
+        return
+    }
+    assert_eq(db.revision(), rev_settled)
+    assert_eq(db.stats().artifact_recomputes, 0)
+    assert_eq(db.stats().artifact_green_hits, 1)
+    assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, rev_settled)
+
+    // R4 direct artifact recompute after !meta_ok must stamp fresh post-bump revision so next call hits fast path.
+    let rev_before_r4 = db.revision()
+    db.pkgs.index_get(0).dependency_imports.push(HirDependencyImport {
+        file_id: 0,
+        path: "r4_alias",
+        package: "ki_21.r4_alias"
+    })
+    db.reset_stats()
+    let _ab5 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "R4 B artifact after upstream mutation failed: " + msg)
+        return
+    }
+    assert_msg(db.revision() > rev_before_r4, "R4 mutation must bump revision")
+    assert_eq(db.stats().artifact_recomputes, 1)
+    let rev_after_r4 = db.revision()
+    assert_eq(db.pkg_artifacts.index_get(1).meta.verified_at, rev_after_r4)
+    assert_eq(db.pkg_artifacts.index_get(1).meta.revision, rev_after_r4)
+
+    db.reset_stats()
+    let _ab6 = db.query_pkg_artifact(pid_b) catch msg {
+        assert_msg(false, "R4 B artifact follow-up failed: " + msg)
+        return
+    }
+    assert_eq(db.revision(), rev_after_r4)
+    assert_eq(db.stats().artifact_recomputes, 0)
+    assert_eq(db.stats().artifact_green_hits, 1)
 }
 
 @test("M3-R1-P1: POSIX literal backslash filenames remain distinct from slash paths in LSP and QueryDb")
