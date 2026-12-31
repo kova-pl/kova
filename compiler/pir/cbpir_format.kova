@@ -162,7 +162,11 @@ pub const CBPIR_FN_MV_ARM64_DOTPROD: u32 = 0x10000000
 pub const CBPIR_FN_MV_ARM64_CRC32: u32 = 0x20000000
 pub const CBPIR_FN_MV_ARM64_SVE: u32 = 0x40000000
 pub const CBPIR_FN_MV_TARGET_MASK: u32 = 0x7F000000
-pub const CBPIR_FN_OBS_PROBE: u32 = 0x00400000
+// The flags word is full. These two metadata bits live in the effect
+// word, below the wire-only shared-mono bit. Only marked declarations
+// register a descriptor, even when an identical literal is interned.
+pub const CBPIR_FN_OBS_PROBE: u64 = 0x4000000000000000
+pub const CBPIR_FN_OBS_DESCRIPTOR: u64 = 0x2000000000000000
 pub const CBPIR_FN_OPTSIZE: u32 = 0x00800000
 
 // Bit 22 is the in-memory shared-monomorphization marker. On the LLVM
@@ -2106,18 +2110,20 @@ pub fn cbpir_probe_fingerprint(pool: CbpirInternPool, id: u32, header: String) -
 pub fn cbpir_validate_probes(pool: CbpirInternPool) -> Result[void,String] {
     let seen = DomainMap[i64,bool].new()
     defer seen.drop()
-    for i in 0..pool.syms.len() {
-        let row = pool.syms.index_get(i)
-        if builtin.to[i64](row.str_len) < byte_len(PROBE_PREFIX) ||
-           (pool.strtab.at(builtin.to[i64](row.str_off)) ?? 0) != 10 { continue }
-        let text = pool.sym_str(builtin.lossy_to[u32](i))
-        if !starts_with(text,PROBE_PREFIX) { continue }
+    for i in 0..pool.funcs.len() {
+        let marker = pool.funcs.index_get(i)
+        if (marker.effect_mask & CBPIR_FN_OBS_DESCRIPTOR) == 0 { continue }
+        let text = pool.sym_str(marker.link_sym)
+        if marker.name_sym != marker.link_sym || !starts_with(text,PROBE_PREFIX) {
+            return Err("cbpir: invalid probe marker")
+        }
+        let row = pool.syms.index_get(builtin.to[i64](marker.link_sym))
         let p = byte_slice(text,byte_len(PROBE_PREFIX),byte_len(text))
         if !probe_payload_valid(p) || abi_hash_str(text) != row.hash { return Err("cbpir: malformed probe descriptor") }
         let id = builtin.truncate[u32](probe_word(p,12,4))
         let idx = builtin.to[i64](id)
         if idx >= pool.funcs.len() || seen.contains(idx) ||
-           (pool.funcs.index_get(idx).flags & CBPIR_FN_OBS_PROBE) == 0 { return Err("cbpir: ambiguous probe identity") }
+           (pool.funcs.index_get(idx).effect_mask & CBPIR_FN_OBS_PROBE) == 0 { return Err("cbpir: ambiguous probe identity") }
         let _ = seen.insert(idx,true)
         let decl = pool.funcs.index_get(idx)
         if (abi_hash_str(pool.sym_str(decl.link_sym)) & 0xffffffff) != probe_word(p,8,4) {
@@ -2131,7 +2137,7 @@ pub fn cbpir_validate_probes(pool: CbpirInternPool) -> Result[void,String] {
         }
     }
     for i in 0..pool.funcs.len() {
-        if (pool.funcs.index_get(i).flags & CBPIR_FN_OBS_PROBE) != 0 && !seen.contains(i) {
+        if (pool.funcs.index_get(i).effect_mask & CBPIR_FN_OBS_PROBE) != 0 && !seen.contains(i) {
             return Err("cbpir: missing probe descriptor")
         }
     }

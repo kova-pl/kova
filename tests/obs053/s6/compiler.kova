@@ -2,7 +2,8 @@ package probe_certificate_test
 
 import stage1.pir.cbpir_format
 import stage1.pir.cbpir_probe_cost.{PROBE_PREFIX, probe_le, probe_payload_valid}
-import std.text.{byte_len, byte_slice, starts_with}
+import stage1.pir.cbpir_cgu.{CbpirCguOptions, cbpir_partition_cgus, cbpir_destroy_cgu_shards}
+import std.text.{byte_len, byte_slice}
 
 @test("probe cost survives pool round trip, tampering fails validation")
 fn certificate() {
@@ -11,7 +12,7 @@ fn certificate() {
     let name = src.intern_sym("bounded") catch { assert(false); return }
     src.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: CBPIR_NONE,
         ret_type: 0, params_start: 0, params_len: 0, decl_span: CBPIR_NONE,
-        tls_dtor_fn: CBPIR_NONE, flags: CBPIR_FN_OBS_PROBE, pod_index: 0, effect_mask: 0 })
+        tls_dtor_fn: CBPIR_NONE, flags: CBPIR_FN_IS_PUB, pod_index: 0, effect_mask: CBPIR_FN_OBS_PROBE })
     src.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: 0, insts_start: 0,
         insts_len: 1, spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
         decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 7 })
@@ -22,7 +23,25 @@ fn certificate() {
         "00000000010000000000000000000000000000000100000000000100"+
         "00000000000000000000000000000000"
     let fp = cbpir_probe_fingerprint(src,0,header) catch { assert(false); return }
-    let _ = src.intern_sym(PROBE_PREFIX+header+fp) catch { assert(false); return }
+    let _ = src.intern_const_str(PROBE_PREFIX,0) catch { assert(false); return }
+    let _ = src.intern_const_str(PROBE_PREFIX+"invalid",0) catch { assert(false); return }
+    let marker = src.intern_sym(PROBE_PREFIX+header+fp) catch { assert(false); return }
+    let mut decl = src.funcs.index_get(0)
+    decl.name_sym = marker
+    decl.link_sym = marker
+    decl.effect_mask = CBPIR_FN_OBS_DESCRIPTOR
+    decl.pod_index = CBPIR_NONE
+    src.funcs.push(decl)
+    let shared = src.intern_sym("shared$m$Packet") catch { assert(false); return }
+    decl.name_sym = shared
+    decl.link_sym = shared
+    decl.flags = CBPIR_LOCAL_SHARED_MONO | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_WEAK_ODR
+    decl.effect_mask = 0
+    decl.pod_index = 1
+    src.funcs.push(decl)
+    let mut body = src.pods.index_get(0)
+    body.fn_id = 2
+    src.pods.push(body)
     let blob = src.serialize(0,CBPIR_NONE,CBPIR_NONE,false) catch err { assert_msg(false,err); return }
     defer blob.drop()
     let (pool,h) = cbpir_decode_to_pool(blob) catch err { assert_msg(false,err); return }
@@ -34,14 +53,23 @@ fn certificate() {
     let mut found = 0
     for i in 0..restored.funcs.len() {
         let f = restored.funcs.index_get(i)
-        if (f.flags & CBPIR_FN_OBS_PROBE) != 0 { found += 1 }
+        if (f.effect_mask & CBPIR_FN_OBS_PROBE) != 0 { found += 1; assert_eq(i,0) }
+        assert(((f.flags & CBPIR_LOCAL_SHARED_MONO) != 0) == (i == 2))
     }
     assert_eq(found,1)
+    let shards = cbpir_partition_cgus(copy,4,CbpirCguOptions.defaults()) catch err { assert_msg(false,err); return }
+    defer cbpir_destroy_cgu_shards(shards)
+    let mut owners = 0
+    for i in 0..shards.len() {
+        let ids = shards.index_get(i).fn_ids
+        for j in 0..ids.len() { owners |= 1 << ids.index_get(j) }
+    }
+    assert_eq(owners,5)
     let strings = cbpir_read_section_dir(copy,0) catch { assert(false); return }
     let mut descriptors = 0
     for i in 0..pool.syms.len() {
         let text = pool.sym_str(builtin.lossy_to[u32](i))
-        if !starts_with(text,PROBE_PREFIX) { continue }
+        if builtin.lossy_to[u32](i) != marker { continue }
         descriptors += 1
         let p = byte_slice(text,byte_len(PROBE_PREFIX),byte_len(text))
         assert(probe_payload_valid(p))
@@ -55,7 +83,7 @@ fn certificate() {
     }
     assert_eq(descriptors,1)
     let mut f = pool.funcs.index_get(0)
-    f.flags &= ~CBPIR_FN_OBS_PROBE
+    f.effect_mask &= ~CBPIR_FN_OBS_PROBE
     let mut funcs = pool.funcs
     funcs.index_set(0,f)
     assert(cbpir_validate_probes(pool).is_err())

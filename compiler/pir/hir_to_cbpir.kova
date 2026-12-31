@@ -19,7 +19,7 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_OBS_PROBE, cbpir_probe_fingerprint, cbpir_hash_str, CbpirCleanupBinding, cbpir_emit_cleanup, CBPIR_BIND_GUARD, CBPIR_BIND_INIT, CBPIR_BIND_MOVE,
+    CBPIR_FN_OBS_PROBE, CBPIR_FN_OBS_DESCRIPTOR, cbpir_probe_fingerprint, cbpir_hash_str, CbpirCleanupBinding, cbpir_emit_cleanup, CBPIR_BIND_GUARD, CBPIR_BIND_INIT, CBPIR_BIND_MOVE,
     CBPIR_BIND_WRITE, CBPIR_OP_SET,
     CbpirBlock, CbpirFile, CbpirFuncDecl, CbpirGlobal, CbpirInternPool,
     CbpirPod, CbpirSpan, CbpirVariant,
@@ -180,7 +180,7 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
         }
 
         let mut flags = f.cbpir_flags
-        if !f.is_imported && (f.effect_flags & HIR_EFF_OBS_PROBE) != 0 { flags |= CBPIR_FN_OBS_PROBE }
+        let is_probe = !f.is_imported && (f.effect_flags & HIR_EFF_OBS_PROBE) != 0
         if f.is_extern { flags = flags | CBPIR_FN_EXTERN }
         if f.is_imported {
             flags = flags | CBPIR_FN_IMPORTED
@@ -256,7 +256,7 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
             tls_dtor_fn: CBPIR_NONE,
             flags: flags,
             pod_index: CBPIR_NONE,
-            effect_mask: f.effect_flags & (~HIR_EFF_FRONTEND_ONLY_MASK)
+            effect_mask: (f.effect_flags & (~HIR_EFF_FRONTEND_ONLY_MASK)) | (if is_probe { CBPIR_FN_OBS_PROBE } else { 0 })
         }) catch { return Err("hir_to_cbpir: oom func decls") }
         i += 1
     }
@@ -1225,17 +1225,16 @@ pub fn hir_emit_cbpir_with_cleanup_check(hir: TypedHir, file_paths: DomainVec[St
             "0000010000000000000000000000000000000000"
         let fingerprint = cbpir_probe_fingerprint(ctx.pool,id,header)?
         let payload = header + fingerprint
-        let _ = ctx.pool.intern_sym(PROBE_PREFIX + payload)?
         // Carry the certificate through native package linking without
         // changing the probe's calling convention or its public name.
-        let marker = ctx.pool.intern_sym("kova_kprb_v1_" + payload)?
+        let marker = ctx.pool.intern_sym(PROBE_PREFIX + payload)?
         let marker_id = h2c_u32(ctx.pool.funcs.len())
         ctx.pool.funcs.push(CbpirFuncDecl {
             name_sym: marker, link_sym: marker, export_sym: CBPIR_NONE,
             ret_type: ctx.void_tid, params_start: 0, params_len: 0,
             decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
             flags: CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_PINNED,
-            pod_index: CBPIR_NONE, effect_mask: 0
+            pod_index: CBPIR_NONE, effect_mask: CBPIR_FN_OBS_DESCRIPTOR
         })
         let pb = PodBuilder.create(marker_id)
         defer pb.destroy()
