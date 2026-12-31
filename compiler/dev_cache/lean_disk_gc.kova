@@ -80,11 +80,32 @@ pub fn select_cow_materialization_mode(
 }
 
 // Fixed-point GDSF priority score: `gdsf_clock + (hit_count * recompute_us * 1024) / max(1, size_bytes)`.
+// Uses quotient-remainder decomposition in u128 with saturation at i64::MAX so
+// large hit_count / recompute_us values never wrap or trap.
 @no_suspend
 pub fn compute_chunk_gdsf_score(c: StoredChunkMeta) -> i64 {
-    let denom = if c.size_bytes > 0 { c.size_bytes } else { 1 }
-    let numer = c.hit_count.wrapping_mul(c.recompute_us).wrapping_mul(1024)
-    return c.gdsf_clock.wrapping_add(numer / denom)
+    let max_i64: u128 = 9223372036854775807
+    let hits: u128 = if c.hit_count > 0 { builtin.lossy_to[u128](c.hit_count) } else { 0 }
+    let recompute: u128 = if c.recompute_us > 0 { builtin.lossy_to[u128](c.recompute_us) } else { 0 }
+    let clock: u128 = if c.gdsf_clock > 0 { builtin.lossy_to[u128](c.gdsf_clock) } else { 0 }
+    let denom: u128 = if c.size_bytes > 0 { builtin.lossy_to[u128](c.size_bytes) } else { 1 }
+
+    // hits <= i64::MAX and recompute <= i64::MAX => prod < 2^126 < u128::MAX.
+    let prod: u128 = hits * recompute
+    let q: u128 = prod / denom
+    let r: u128 = prod % denom
+    if q > max_i64 / 1024 {
+        return 9223372036854775807
+    }
+    // r < denom <= i64::MAX => r * 1024 < 2^73 << u128::MAX.
+    let term: u128 = q * 1024 + (r * 1024) / denom
+    if term >= max_i64 {
+        return 9223372036854775807
+    }
+    if clock >= max_i64 - term {
+        return 9223372036854775807
+    }
+    return builtin.lossy_to[i64](clock + term)
 }
 
 // Evaporate 100% of `Stage-1` transient self-hosting chunks once `Stage-2` determinism check succeeds.

@@ -508,3 +508,109 @@ fn w3_large_scale_dedup_and_lease_indexing_stays_linearithmic() {
     verify_scale_case(8192)
     verify_scale_case(16384)
 }
+
+@test("w3_published_entries_match_leases_by_action_key_not_digest")
+fn w3_published_entries_match_leases_by_action_key_not_digest() {
+    let published = DomainVec[CasPublishedAction].new()
+    defer published.drop()
+    published.push(CasPublishedAction {
+        action_key_hi: 1001,
+        action_key_lo: 2001,
+        digest_hi: 9001,
+        digest_lo: 8001,
+        category_bit: CAS_CAT_SHARED_PERSISTENT,
+        logical_bytes: 200,
+        physical_bytes: 200,
+        dedup_group: 0,
+        last_access_epoch: 10,
+        recompute_cost_ms: 50,
+    })
+    published.push(CasPublishedAction {
+        action_key_hi: 1002,
+        action_key_lo: 2002,
+        digest_hi: 9002,
+        digest_lo: 8002,
+        category_bit: CAS_CAT_SHARED_PERSISTENT,
+        logical_bytes: 200,
+        physical_bytes: 200,
+        dedup_group: 0,
+        last_access_epoch: 20,
+        recompute_cost_ms: 50,
+    })
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+    leases.push(CasWorktreeLease { lease_id: 1, action_key_hi: 1001, action_key_lo: 2001, deadline_epoch_ms: 0 })
+    leases.push(CasWorktreeLease { lease_id: 2, action_key_hi: 1002, action_key_lo: 2002, deadline_epoch_ms: 500 })
+
+    let entries = cas_entries_from_published(published, leases, 100)
+    defer entries.drop()
+    assert_eq(entries.len(), 2)
+    assert_eq(entries.index_get(0).action_key_hi, 1001)
+    assert_eq(entries.index_get(0).action_key_lo, 2001)
+    assert_eq(entries.index_get(0).active_lease_readers, 1)
+    assert_eq(entries.index_get(0).pin_reason, CAS_PIN_ACTIVE_WORKTREE_LEASE)
+    assert_eq(entries.index_get(1).action_key_hi, 1002)
+    assert_eq(entries.index_get(1).action_key_lo, 2002)
+    assert_eq(entries.index_get(1).active_lease_readers, 1)
+    assert_eq(entries.index_get(1).pin_reason, CAS_PIN_ACTIVE_WORKTREE_LEASE)
+
+    let gc_all_pinned = cas_sliding_gc(entries, leases, 100, 100, false)
+    assert_eq(gc_all_pinned.status, CAS_GC_BUDGET_EXCEEDED_ACTIVE_LEASES)
+    assert_eq(gc_all_pinned.evicted_count, 0)
+    assert_eq(gc_all_pinned.protected_entries, 2)
+    assert_msg(!entries.index_get(0).retired, "active leased entry 0 must not retire")
+    assert_msg(!entries.index_get(1).retired, "active leased entry 1 must not retire")
+
+    // Add an unleased / expired-lease entry and verify only it gets evicted.
+    published.push(CasPublishedAction {
+        action_key_hi: 1003,
+        action_key_lo: 2003,
+        digest_hi: 9003,
+        digest_lo: 8003,
+        category_bit: CAS_CAT_SHARED_PERSISTENT,
+        logical_bytes: 200,
+        physical_bytes: 200,
+        dedup_group: 0,
+        last_access_epoch: 5,
+        recompute_cost_ms: 10,
+    })
+    leases.push(CasWorktreeLease { lease_id: 3, action_key_hi: 1003, action_key_lo: 2003, deadline_epoch_ms: 50 })
+
+    let mixed_entries = cas_entries_from_published(published, leases, 100)
+    defer mixed_entries.drop()
+    assert_eq(mixed_entries.index_get(2).active_lease_readers, 0)
+    assert_eq(mixed_entries.index_get(2).pin_reason, CAS_PIN_NONE)
+
+    let gc_mixed = cas_sliding_gc(mixed_entries, leases, 400, 100, false)
+    assert_eq(gc_mixed.status, CAS_GC_OK)
+    assert_eq(gc_mixed.evicted_count, 1)
+    assert_eq(gc_mixed.protected_entries, 2)
+    assert_msg(!mixed_entries.index_get(0).retired, "leased entry 0 survives")
+    assert_msg(!mixed_entries.index_get(1).retired, "leased entry 1 survives")
+    assert_msg(mixed_entries.index_get(2).retired, "expired-lease entry 2 is evicted")
+}
+
+@test("w3_audit_quota_low_disk_fail_closed_at_zero_and_negative_available_bytes")
+fn w3_audit_quota_low_disk_fail_closed_at_zero_and_negative_available_bytes() {
+    let entries = DomainVec[CasQuotaEntry].new()
+    defer entries.drop()
+    entries.push(make_entry(1, 10, 20, 100, 1, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    let leases = DomainVec[CasWorktreeLease].new()
+    defer leases.drop()
+
+    let a_zero = cas_audit_quota(entries, leases, 100, 0, 0, 1048576)
+    defer cas_quota_audit_destroy(a_zero)
+    assert_msg(a_zero.prefetch_halted, "full disk (0 B) must halt prefetch when min_free_space_bytes > 0")
+
+    let a_neg = cas_audit_quota(entries, leases, 100, 0, -1, 1048576)
+    defer cas_quota_audit_destroy(a_neg)
+    assert_msg(a_neg.prefetch_halted, "unknown disk (< 0) must fail closed and halt prefetch")
+
+    let a_exact = cas_audit_quota(entries, leases, 100, 0, 1048576, 1048576)
+    defer cas_quota_audit_destroy(a_exact)
+    assert_msg(!a_exact.prefetch_halted, "available == min_free_space_bytes allows prefetch")
+
+    let a_disabled = cas_audit_quota(entries, leases, 100, 0, 0, 0)
+    defer cas_quota_audit_destroy(a_disabled)
+    assert_msg(!a_disabled.prefetch_halted, "min_free_space_bytes == 0 disables low-disk halting")
+}

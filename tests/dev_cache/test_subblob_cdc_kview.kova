@@ -1,10 +1,10 @@
 package dev_cache
 
 import chunk_kview
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
-fn make_deterministic_payload(len: i64) -> Vec[i64] {
-    let v = Vec[i64].new()
+fn make_deterministic_payload(len: i64) -> DomainVec[i64] {
+    let v = DomainVec[i64].new()
     let mut state: i64 = 0x123456789ABCDEF
     let mut i: i64 = 0
     while i < len {
@@ -17,7 +17,7 @@ fn make_deterministic_payload(len: i64) -> Vec[i64] {
 
 @test("d4_kview_binary_search_and_multi_worktree_isolation")
 fn d4_kview_binary_search_and_multi_worktree_isolation() {
-    let view_a = Vec[KviewEntry].new()
+    let view_a = DomainVec[KviewEntry].new()
     defer view_a.drop()
     view_a.push(KviewEntry { action_key_hi: 50, action_key_lo: 2, recipe_digest_hi: 500, recipe_digest_lo: 20, artifact_kind: 1 })
     view_a.push(KviewEntry { action_key_hi: 10, action_key_lo: 9, recipe_digest_hi: 100, recipe_digest_lo: 90, artifact_kind: 1 })
@@ -48,7 +48,7 @@ fn d4_fastcdc_resync_after_13_byte_header_insertion() {
     defer base_stream.drop()
 
     // Insert 13 bytes right at offset 0 (shifting every single subsequent byte offset by +13!)
-    let shifted_stream = Vec[i64].new()
+    let shifted_stream = DomainVec[i64].new()
     defer shifted_stream.drop()
     let mut p: i64 = 0
     while p < 13 {
@@ -66,9 +66,9 @@ fn d4_fastcdc_resync_after_13_byte_header_insertion() {
     let c2 = fastcdc_cut_stream(shifted_stream, 256, 511, 2048)
     defer c2.drop()
 
-    let pool_hi = Vec[i64].new()
+    let pool_hi = DomainVec[i64].new()
     defer pool_hi.drop()
-    let pool_lo = Vec[i64].new()
+    let pool_lo = DomainVec[i64].new()
     defer pool_lo.drop()
 
     let initial_bytes = ingest_chunks_into_pool(pool_hi, pool_lo, c1)
@@ -78,4 +78,77 @@ fn d4_fastcdc_resync_after_13_byte_header_insertion() {
     // FastCDC re-aligns immediately inside the first ~1 KiB, writing < 2,500 bytes (> 96% hit rate)!
     let delta_bytes = ingest_chunks_into_pool(pool_hi, pool_lo, c2)
     assert_msg(delta_bytes < 2500, "FastCDC re-aligned after 13B insertion with >96% chunk reuse")
+}
+
+@test("d4_fastcdc_normalizes_nonpositive_and_inverted_bounds")
+fn d4_fastcdc_normalizes_nonpositive_and_inverted_bounds() {
+    let total: i64 = 37
+    let payload = make_deterministic_payload(total)
+    defer payload.drop()
+
+    // (min=0, max=0) -> normalized to (1, 1), producing `total` 1-byte chunks with exact coverage.
+    let c_zero = fastcdc_cut_stream(payload, 0, 7, 0)
+    defer c_zero.drop()
+    assert_eq(c_zero.len(), total)
+    let mut i: i64 = 0
+    let mut sum: i64 = 0
+    while i < c_zero.len() {
+        let sl = c_zero.index_get(i)
+        assert_eq(sl.start_offset, i)
+        assert_eq(sl.length, 1)
+        sum += sl.length
+        i += 1
+    }
+    assert_eq(sum, total)
+
+    // (min=-4, max=16) -> normalized to (1, 16), terminates with contiguous coverage.
+    let c_neg_min = fastcdc_cut_stream(payload, -4, 7, 16)
+    defer c_neg_min.drop()
+    let mut cursor: i64 = 0
+    i = 0
+    while i < c_neg_min.len() {
+        let sl = c_neg_min.index_get(i)
+        assert_eq(sl.start_offset, cursor)
+        assert_msg(sl.length >= 1 && sl.length <= 16, "chunk length within normalized [1, 16]")
+        cursor += sl.length
+        i += 1
+    }
+    assert_eq(cursor, total)
+
+    // (min=4, max=-8) -> normalized to (4, 4), terminates with contiguous coverage.
+    let c_neg_max = fastcdc_cut_stream(payload, 4, 7, -8)
+    defer c_neg_max.drop()
+    cursor = 0
+    i = 0
+    while i < c_neg_max.len() {
+        let sl = c_neg_max.index_get(i)
+        assert_eq(sl.start_offset, cursor)
+        if i + 1 < c_neg_max.len() {
+            assert_eq(sl.length, 4)
+        } else {
+            assert_msg(sl.length >= 1 && sl.length <= 4, "tail chunk bounded by eff_max")
+        }
+        cursor += sl.length
+        i += 1
+    }
+    assert_eq(cursor, total)
+
+    // (min=8, max=4) -> normalized to (8, 8), every non-tail chunk has exact length == 8.
+    let c_inv = fastcdc_cut_stream(payload, 8, 7, 4)
+    defer c_inv.drop()
+    assert_eq(c_inv.len(), 5)
+    cursor = 0
+    i = 0
+    while i < c_inv.len() {
+        let sl = c_inv.index_get(i)
+        assert_eq(sl.start_offset, cursor)
+        if i + 1 < c_inv.len() {
+            assert_eq(sl.length, 8)
+        } else {
+            assert_eq(sl.length, 5)
+        }
+        cursor += sl.length
+        i += 1
+    }
+    assert_eq(cursor, total)
 }
