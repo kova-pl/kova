@@ -626,7 +626,8 @@ static void prepare(obs_writer_t *w, obs_segment_t *s) {
     atomic_store_explicit(&s->state, OBS_SEG_ACTIVE, memory_order_relaxed);
 }
 
-static void seal(obs_writer_t *w, obs_segment_t *s, uint64_t epoch) {
+static void seal(obs_writer_t *w, obs_segment_t *s, uint64_t epoch, bool final_cut) {
+    s->final_cut = final_cut;
     s->frame.capture_epoch = epoch;
     s->frame.seal_mono_ns = kova_obs_mono_ns();
     s->frame.base.flags |= KOVA_OBS_FLAG_FROZEN;
@@ -646,7 +647,7 @@ static bool rotate(obs_writer_t *w, uint64_t request) {
         prepare(w, next);
         w->active = j;
         w->seen = request;
-        seal(w, old, cut ? request : 0);
+        seal(w, old, cut ? request : 0, false);
         if (cut) atomic_store_explicit(&w->ack, request, memory_order_release);
         return true;
     }
@@ -678,7 +679,7 @@ void kova_obs_unbind_v3(void) {
             obs_writer_t *w = local.writer;
             uint64_t request = atomic_load(&ctrl.request);
             bool cut = request != w->seen;
-            seal(w, w->segments[w->active], cut ? request : 0);
+            seal(w, w->segments[w->active], cut ? request : 0, true);
             if (cut) atomic_store(&w->ack, request);
             w->seen = request;
             kova_obs_install_safepoint(0, 0);

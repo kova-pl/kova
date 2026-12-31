@@ -43,4 +43,24 @@ int main(void) {
     kova_obs_capture_result_t result = capture(KOVA_OBS_OK);
     assert(result.retained + result.overwritten == 1027);
     kova_obs_ring_test_reset();
+
+    assert(!kova_obs_init_v3(&cfg, 13, NULL));
+    assert(!kova_obs_bind_v3(0, NULL));
+    kova_obs_emit(2, 0, 1, 0, 42, 0);
+    capture(KOVA_OBS_OK);
+    assert(!kova_obs_reader_acquire(&r));
+    capture(KOVA_OBS_OK);
+    capture(KOVA_OBS_OK);
+    kova_obs_emit(2, 0, 1, 0, 43, 0);
+    kova_obs_capture_ticket_t ticket;
+    assert(!kova_obs_request_capture(1, 0, &ticket));
+    assert(atomic_load(&obs.writers->failed) == ticket.capture_epoch);
+    kova_obs_unbind_v3();
+    assert(kova_obs_wait_persisted(ticket.capture_epoch, ticket.requested_mono_ns + 2000000000,
+                                    &result) == KOVA_OBS_PARTIAL);
+    assert(!result.participating && ctrl.rows[0].status == KOVA_OBS_NO_SPARE);
+    kova_obs_reader_release(r);
+    // The next request starts after unbind, so its final seal is usable.
+    assert(capture(KOVA_OBS_OK).participating == 1);
+    kova_obs_ring_test_reset();
 }

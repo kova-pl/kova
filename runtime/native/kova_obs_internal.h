@@ -9,6 +9,7 @@ enum { OBS_SEG_FREE, OBS_SEG_ACTIVE, OBS_SEG_SEALED, OBS_SEG_HELD, OBS_SEG_RETIR
 typedef struct obs_segment {
     _Atomic uint32_t state;
     uint32_t head, writer_index;
+    bool final_cut;
     uint64_t retire_epoch;
     kova_obs_header_v3_t frame;
     kova_obs_record_t *records;

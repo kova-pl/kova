@@ -246,12 +246,14 @@ static void collect(void) {
         if (atomic_load(&w->failed) == e) row->status = KOVA_OBS_NO_SPARE;
         uint32_t start = at, stop = at;
         while (at < d->count && d->items[at]->writer_index == i) {
-            const kova_obs_header_v3_t *f = &d->items[at++]->frame;
-            if (f->seal_mono_ns <= end && (f->capture_epoch == e ||
-                (!atomic_load(&w->owner) && f->seal_mono_ns <= ctrl.ticket.requested_mono_ns)))
-                stop = at;
+            const obs_segment_t *s = d->items[at++];
+            const kova_obs_header_v3_t *f = &s->frame;
+            // Only a final seal proves quiescence at the request boundary.
+            bool historical = s->final_cut && f->binding_gen == gen && f->seal_mono_ns &&
+                              f->seal_mono_ns <= ctrl.ticket.requested_mono_ns;
+            if (f->seal_mono_ns <= end && (f->capture_epoch == e || historical)) stop = at;
         }
-        if (stop == start) continue;
+        if (stop == start || row->status == KOVA_OBS_NO_SPARE) continue;
         obs_segment_t *last = d->items[stop-1];
         const kova_obs_header_v3_t *f = &last->frame;
         ++r.participating;
