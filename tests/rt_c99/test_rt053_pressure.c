@@ -3,6 +3,7 @@
 #include "rt_stackless_internal.h"
 #undef NDEBUG
 #include <assert.h>
+extern void kova_reclaim_drain(void);
 extern bool kova_rg_bind_current(uint64_t, uint64_t);
 extern kova_resource_group_t *kova_rg_get(uint64_t, uint64_t);
 extern struct kova_resource_owner *kova_rg_owner(kova_resource_group_t *);
@@ -103,7 +104,9 @@ int main(void) {
   assert(kova_rg_snapshot(b.id, b.generation, &s) &&
          s.frame_bytes_live == 12288 && s.physical_committed == physical);
   keel_async_slab_destroy(&slab);
+  kova_reclaim_drain();
   keel_async_slab_destroy(&slab);
+  kova_reclaim_drain();
   assert(kova_rg_snapshot(b.id, b.generation, &s) && !s.frame_bytes_live &&
          !s.physical_committed);
   kova_rg_release(b.id, b.generation);
