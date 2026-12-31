@@ -239,9 +239,25 @@ pub fn str_ends_with_ascii(s: String, suffix: String) -> bool {
     return true
 }
 
+pub const MIN_OBSERVATIONS: u64 = 64
+
+struct NativeChannel {
+    rank: i64,
+    offset: i64,
+}
+
+// v2 sources are independent measurements. Never add sample counts to
+// instrumentation counters, or use partial recovery over intact counters.
+fn channel_rank(source: u8, observations: u64) -> i64 {
+    if source == 1 { return 3 } // exact
+    if source == 5 { return 2 } // recovered exact
+    if source >= 2 && source <= 4 && observations >= MIN_OBSERVATIONS { return 1 }
+    return 0
+}
+
 pub struct NativePlan {
     pub plan: CbpirPgoPlan,
-    index: DomainMap[u64, i64],
+    index: DomainMap[u64, NativeChannel],
 }
 
 fn coordinate(id: u32, inst: u32) -> u64 {
@@ -252,7 +268,7 @@ impl NativePlan {
     // The caller retains ownership of the matched plan and its counter storage.
     pub fn create(cat: PgoCatalog, plan: CbpirPgoPlan) -> Result[NativePlan, String] {
         if cat.digest != plan.catalog_digest { return Err("direct: profile catalog mismatch") }
-        let index = DomainMap[u64, i64].new()
+        let index = DomainMap[u64, NativeChannel].new()
         for i in 0..plan.evidence.len() {
             let e = plan.evidence.index_get(i)
             if e.absent || e.lost != 0 { continue }
@@ -267,19 +283,26 @@ impl NativePlan {
             let matched = cat.sites.index_get(f.first + ordinal)
             if matched.kind != site.kind || matched.key != site.key ||
                 matched.pod_local_inst != site.pod_local_inst { continue }
+            let rank = channel_rank(e.source, e.observations)
+            if rank == 0 { continue }
             let key = coordinate(f.id, site.pod_local_inst)
-            if index.contains(key) {
-                index.drop()
-                return Err("direct: duplicate profile coordinate")
+            if let Some(prev) = index.get(key) {
+                if prev.rank > rank { continue }
+                if prev.rank == rank {
+                    // Ambiguous peers stay disabled unless better evidence arrives.
+                    let _ = index.insert(key, NativeChannel { rank: rank, offset: -1 })
+                    continue
+                }
             }
-            let _ = index.insert(key, e.first)
+            let _ = index.insert(key, NativeChannel { rank: rank, offset: e.first })
         }
         return Ok(NativePlan { plan: plan, index: index })
     }
 
     pub fn count(self, id: u32, inst: u32, edge: i64) -> Option[u64] {
-        let Some(offset) = self.index.get(coordinate(id, inst)) else { return None }
-        return self.plan.counts.get(offset + edge)
+        let Some(channel) = self.index.get(coordinate(id, inst)) else { return None }
+        if channel.offset < 0 { return None }
+        return self.plan.counts.get(channel.offset + edge)
     }
 
     pub fn destroy(self) { self.index.drop() }

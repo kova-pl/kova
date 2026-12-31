@@ -6,7 +6,7 @@ import stage1.direct_aarch64.arm64_lower.{direct_aarch64_lower_raw}
 import stage1.direct_aarch64.arm64_promotion.{analyze_arm64_profiled}
 import stage1.direct_x86_64.x64_lower.{direct_x86_64_lower_raw}
 import stage1.direct_x86_64.x64_promote.{x64_promote_default_config, x64_analyze_and_select_promotions}
-import stage1.pgo.kpgo_codec_v2.{Target, Profile, Site, kpgo_encode_v2}
+import stage1.pgo.kpgo_codec_v2.{Target, Profile, Site, kpgo_encode_v2, kpgo_decode_v2}
 import stage1.pgo.kpgo_catalog.{kpgo_function, kpgo_target}
 import stage1.pgo.kpgo_match.{kpgo_match}
 import stage1.pir.cbpir_pgo_hash.{Frame}
@@ -48,6 +48,37 @@ fn profile_wire(cat: PgoCatalog, t: Target, entry: u64, yes: u64, no: u64) -> Re
             source: 1, quality: 0, shape: site.shape_hash, observations: if i == 0 { entry } else { yes + no }, lost: 0, payload: payload.snapshot() })
     }
     return kpgo_encode_v2(profile)
+}
+
+fn check_multi_source(cat: PgoCatalog, t: Target) -> Result[void, String] {
+    let profile = kpgo_decode_v2(profile_wire(cat, t, 1000, 995, 5)?, Some(t))?
+    defer profile.destroy()
+    let mut f = profile.functions.index_get(0)
+    f.count += 1
+    let _ = profile.functions.set(0, f)
+    let mut sample = profile.sites.index_get(1)
+    sample.source = 4
+    let reversed = Frame.start(""); defer reversed.drop()
+    reversed.number(5, 8)
+    reversed.number(995, 8)
+    sample.payload = reversed.snapshot()
+    profile.sites.push(sample)
+    let absent = DomainMap[String, bool].new(); defer absent.drop()
+    let report = kpgo_match(kpgo_encode_v2(profile)?, t, cat, absent, true, 100)?
+    defer report.destroy()
+    let rows = report.plan.evidence
+    assert(rows.len() == 3)
+    let inst = cat.sites.index_get(1).pod_local_inst
+    for _ in 0..2 {
+        let plan = NativePlan.create(cat, report.plan)?
+        defer plan.destroy()
+        assert((plan.count(0, inst, 0) ?? { 0 }) == 995)
+        assert((plan.count(0, inst, 1) ?? { 0 }) == 5)
+        let exact = rows.index_get(1)
+        let _ = rows.set(1, rows.index_get(2))
+        let _ = rows.set(2, exact)
+    }
+    return Ok(void)
 }
 
 // choose(flag, left, right) = (if flag { left + left + 111 } else { right + right + 222 }) + 333
@@ -115,6 +146,7 @@ fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, raw: boo
     assert(cat.sites.len() == 2)
     let t = kpgo_target(triple, "abi", 8, "", "pco", "", "", "")
     let absent = DomainMap[String, bool].new(); defer absent.drop()
+    check_multi_source(cat, t)?
     let wire = profile_wire(cat, t, 1000, if hot { 995 } else { 5 }, if hot { 5 } else { 995 })?
     let report = kpgo_match(wire, t, cat, absent, true, 100)?
     defer report.destroy()
