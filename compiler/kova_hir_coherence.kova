@@ -8,6 +8,7 @@
 package stage1.kova_hir_coherence
 
 import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_u64}
 import std.collections.{Vec}
 import stage1.verify.proof_api.{key_field, key_list}
 import kova_syntax_arena.{AstSpan}
@@ -613,6 +614,58 @@ fn siv_term_to_canonical(idx: i64, nodes: DomainVec[SivTermNode], children: Doma
 
 // ── Canonical Impl Record Representation & Wire Codec ────────────────────────
 
+pub fn siv_signature_type(hir: TypedHir, tid: TypeId, template: bool) -> Result[String, String] {
+    if hir_i64(tid) >= hir.pool.type_count() { return Err("missing concrete type") }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_UNKNOWN || row.kind == HIR_TY_ERROR || row.kind == HIR_TY_INVALID ||
+       row.kind == HIR_TY_INFER || (!template && hir_type_contains_param(hir.pool, tid)) {
+        return Err("unresolved concrete type")
+    }
+    return Ok(hir.pool.canonical_type_key(tid))
+}
+
+pub fn siv_signature_digest(hir: TypedHir, f: HirFunc, specialized: bool, template: bool) -> Result[String, String] {
+    let mut sig = Buf.new()
+    defer sig.drop()
+    sig.append(key_field(fmt_u64(f.effect_flags)) + key_field(fmt_u64(f.effects_of_param_mask)))
+    sig.append(if specialized { "1" } else { "0" })
+    sig.append(key_field(if f.owner_type_id == HIR_NONE { "" } else { siv_signature_type(hir, f.owner_type_id, template)? }))
+    sig.append(key_field(siv_signature_type(hir, f.ret_type, template)?))
+    for i in 0..hir_i64(f.param_len) {
+        let pm = hir.params.get(hir_i64(f.param_start) + i) ?? { return Err("missing parameter") }
+        sig.append(if pm.is_mut { "1" } else { "0" })
+        sig.append(if pm.is_move { "1" } else { "0" })
+        sig.append(if pm.is_self { "1" } else { "0" })
+        sig.append(key_field(siv_signature_type(hir, pm.type_id, template)?))
+    }
+    return Ok(blake3_hex(sig.finish()))
+}
+
+pub fn siv_contract_digest(signature: String, origin: DefId, concrete: DefId, contracts: DomainVec[HirContract]) -> String {
+    let mut contract = Buf.new()
+    defer contract.drop()
+    contract.append(key_field(signature))
+    for i in 0..contracts.len() {
+        let c = contracts.index_get(i)
+        if c.kind == HIR_CONTRACT_INVARIANT || (c.owner_id != origin && c.owner_id != concrete) { continue }
+        contract.append(key_field(hir_fmt_u32(c.kind)) + key_field(c.source_text) + key_field(c.reason))
+    }
+    return blake3_hex(contract.finish())
+}
+
+fn siv_template_contract(hir: TypedHir, f: HirFunc, contracts: DomainVec[HirContract]) -> Result[String, String] {
+    let signature = siv_signature_digest(hir, f, false, true)?
+    return Ok(siv_contract_digest(signature, f.def_id, f.def_id, contracts))
+}
+
+// Local proof evidence. The v1 coherence wire format carries only impl heads.
+struct SivMethod {
+    pub name: String,
+    pub origin_fn: DefId,
+    pub is_generic: bool,
+    pub template_contract_digest: String,
+}
+
 pub struct SivImplRecord {
     pub name: String,
     pub trait_disp: String,
@@ -630,6 +683,7 @@ pub struct SivImplRecord {
     pub canonical_key_hash: String,
     pub trait_sym: String,
     pub receiver_term_json: String,
+    methods: DomainVec[SivMethod],
 }
 
 pub fn siv_make_impl_record(name: String, trait_disp: String, type_disp: String,
@@ -657,6 +711,7 @@ pub fn siv_make_impl_record(name: String, trait_disp: String, type_disp: String,
         canonical_key_hash: key_hash,
         trait_sym: trait_sym,
         receiver_term_json: receiver_term_json,
+        methods: DomainVec[SivMethod].new(),
     }
 }
 
@@ -890,6 +945,7 @@ pub fn siv_decode_impl_record(raw: String) -> Result[SivImplRecord, String] {
         canonical_key_hash: expected_hash,
         trait_sym: trait_sym,
         receiver_term_json: recv_json,
+        methods: DomainVec[SivMethod].new(),
     })
 }
 
@@ -951,6 +1007,7 @@ pub fn siv_decode_summary_impls(summary: String, require_canonical: bool) -> Res
         file: "", line: 1, column: 1, end_line: 1, end_column: 1,
         canonical_impl_id: "", canonical_key: "", canonical_key_hash: "",
         trait_sym: "", receiver_term_json: "",
+        methods: DomainVec[SivMethod].new(),
     }
     while c.next_array_elem() catch { out.drop(); return Err("E0891: malformed `summary.impls` array") } {
         let elem = c.read_raw_value() catch { out.drop(); return Err("E0891: malformed `summary.impls` entry") }
@@ -1449,10 +1506,24 @@ pub fn siv_collect_hir_impls_recs(hir: TypedHir, impl_pkg: String,
             (line, col)
         }
         let disp_name = trait_name + " for " + type_name
-        recs.push(siv_make_impl_record(disp_name, trait_name, type_name,
+        let record = siv_make_impl_record(disp_name, trait_name, type_name,
             trait_pkg, type_pkg, impl_pkg,
             file, line, col, end_line, end_col,
-            trait_sym, recv_json))
+            trait_sym, recv_json)
+        // Only the impl's method slots confer membership. Lowered instances also
+        // carry impl_id, but are not themselves declarations in this table.
+        for mi in 0..hir_i64(im.method_len) {
+            let fid = hir.extra_u32.get(hir_i64(im.method_start) + mi) ?? { return Err("missing impl method slot") }
+            let f = hir.funcs.get(hir_i64(fid)) ?? { return Err("missing impl method") }
+            if f.def_id != fid || f.impl_id != im.def_id || f.name_sym == HIR_NONE {
+                return Err("invalid impl method")
+            }
+            record.methods.push(SivMethod {
+                name: hir.pool.sym_text(f.name_sym), origin_fn: fid, is_generic: f.is_generic,
+                template_contract_digest: siv_template_contract(hir, f, hir.contracts)?,
+            })
+        }
+        recs.push(record)
     }
     siv_sort_records_by_sort_key(recs)
     ok = true

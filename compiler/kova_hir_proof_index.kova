@@ -73,16 +73,6 @@ pub struct ModuleProofIndex {
     pub target: ProofTarget,
 }
 
-fn proof_type(hir: TypedHir, tid: TypeId) -> Result[String, String] {
-    if hir_i64(tid) >= hir.pool.type_count() { return Err("missing concrete type") }
-    let row = hir.pool.type_row(tid)
-    if row.kind == HIR_TY_UNKNOWN || row.kind == HIR_TY_ERROR || row.kind == HIR_TY_INVALID ||
-       row.kind == HIR_TY_INFER || hir_type_contains_param(hir.pool, tid) {
-        return Err("unresolved concrete type")
-    }
-    return Ok(hir.pool.canonical_type_key(tid))
-}
-
 fn proof_audit(hir: TypedHir, deps: DomainVec[SivDependency]) -> Result[SivAuditResult, String] {
     let names = DomainMap[String, String].new()
     let files = DomainMap[i64, String].new()
@@ -122,7 +112,7 @@ fn audited_identity(hir: TypedHir, f: HirFunc, package_id: String, module_id: St
         specialized = meta.has_effect_specialization
         for i in 0..hir_i64(meta.type_arg_len) {
             let tid = hir.concrete_instance_args.get(hir_i64(meta.type_arg_start) + i) ?? { return Err("missing argument") }
-            let key = proof_type(hir, tid)?
+            let key = siv_signature_type(hir, tid, false)?
             types.push(tid)
             args.push(key)
             encoded.append(key_field(key))
@@ -130,20 +120,7 @@ fn audited_identity(hir: TypedHir, f: HirFunc, package_id: String, module_id: St
     } else if hir.mono_origin_fn.contains(hir_i64(f.def_id)) {
         return Err("missing specialization metadata")
     }
-    let mut sig = Buf.new()
-    defer sig.drop()
-    sig.append(key_field(fmt_u64(f.effect_flags)) + key_field(fmt_u64(f.effects_of_param_mask)))
-    sig.append(if specialized { "1" } else { "0" })
-    sig.append(key_field(if f.owner_type_id == HIR_NONE { "" } else { proof_type(hir, f.owner_type_id)? }))
-    sig.append(key_field(proof_type(hir, f.ret_type)?))
-    for i in 0..hir_i64(f.param_len) {
-        let pm = hir.params.get(hir_i64(f.param_start) + i) ?? { return Err("missing parameter") }
-        sig.append(if pm.is_mut { "1" } else { "0" })
-        sig.append(if pm.is_move { "1" } else { "0" })
-        sig.append(if pm.is_self { "1" } else { "0" })
-        sig.append(key_field(proof_type(hir, pm.type_id)?))
-    }
-    let signature = blake3_hex(sig.finish())
+    let signature = siv_signature_digest(hir, f, specialized, false)?
     let mut binding = ""
     let mut requires_binding = false
     if base.impl_id != HIR_NONE || f.impl_id != HIR_NONE {
@@ -151,15 +128,8 @@ fn audited_identity(hir: TypedHir, f: HirFunc, package_id: String, module_id: St
         let im = hir.impls.get(hir_i64(base.impl_id)) ?? { return Err("missing implementation") }
         requires_binding = im.trait_sym != HIR_NONE
         if requires_binding && !f.is_generic {
-            let mut contract = Buf.new()
-            defer contract.drop()
-            contract.append(key_field(signature))
-            for i in 0..contracts.len() {
-                let c = contracts.index_get(i)
-                if c.kind == HIR_CONTRACT_INVARIANT || (c.owner_id != base.def_id && c.owner_id != f.def_id) { continue }
-                contract.append(key_field(hir_fmt_u32(c.kind)) + key_field(c.source_text) + key_field(c.reason))
-            }
-            if let Ok(resolved) = siv_bind_hir_method(hir, audit, im, types, origin, blake3_hex(contract.finish())) {
+            let contract = siv_contract_digest(signature, base.def_id, f.def_id, contracts)
+            if let Ok(resolved) = siv_bind_hir_method(hir, audit, im, types, origin, contract) {
                 binding = resolved.binding_digest
             }
             if let Some(instance) = hir.concrete_instances.get(hir_i64(f.def_id)) {
