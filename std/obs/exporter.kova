@@ -17,6 +17,7 @@ import std.obs.causal_graph.{
     CausalSlice, CausalSliceHeader, CausalSliceView, OBS_FLAG_FROZEN_TRIGGER,
     ObsBatchView, ObsEventKind, ObsEventRecord, ObsMapSnapshot, TaskId,
 }
+import std.obs.projected_event.{ProjectedEvent, SiteDictionary, Suppression}
 import std.obs.control_plane.{ObsControlPlane, TriggerAction}
 import std.obs.redaction.{
     RedactionPolicy, sanitize_event_record, sanitize_message,
@@ -3194,54 +3195,121 @@ impl Drop for IsolatedSinkHandle {
     }
 }
 
+
+pub struct DrainReport {
+    pub consumed: i64,
+    pub dropped: u64,
+    pub remaining: i64,
+}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_monotonic_now_ns() -> i64
+
+// The producer and collector each own a reference. A release store publishes
+// a fully initialized slot, the reverse release retires it before reuse.
+// Refcount at 0, closed at 8, head at 128, tail at 256, slots from 384.
+@unique
+pub struct ObsProducer {
+    cell: i64,
+    capacity: u64,
+    dictionary: SiteDictionary,
+    audit: Suppression,
+    enabled: bool,
+    seq: u64,
+    drops: u64,
+    peak: u64,
+    total: u64,
+}
+
+impl ObsProducer {
+    fn new(cap: i64) -> ObsProducer {
+        assert(builtin.size_of[ProjectedEvent]() == 256)
+        let cell = __alloc_state(384 + cap * 256)
+        assert(cell != 0)
+        atomic_store_u64(sink_spin_word(cell,0),1,.Relaxed)
+        atomic_store_u64(sink_spin_word(cell,8),0,.Relaxed)
+        atomic_store_u64(sink_spin_word(cell,128),0,.Relaxed)
+        atomic_store_u64(sink_spin_word(cell,256),0,.Relaxed)
+        return ObsProducer { cell: cell, capacity: builtin.lossy_to[u64](cap),
+            dictionary: SiteDictionary.new(), audit: Suppression.empty(), enabled: true,
+            seq: 0, drops: 0, peak: 0, total: 0 }
+    }
+
+    pub fn suppression(self) -> Suppression { return self.audit }
+
+    @no_alloc
+    @no_suspend
+    pub fn emit(mut self, record: ObsEventRecord) -> ObsEmitOutcome {
+        let p = self.dictionary.project(record,mut self.audit)
+        return self.emit_projected(p)
+    }
+
+    /// For trusted instrumentation that has already applied the site schema.
+    @hot
+    @no_alloc
+    @no_suspend
+    pub fn emit_projected(mut self, record: ProjectedEvent) -> ObsEmitOutcome {
+        let now = unsafe { builtin.lossy_to[u64](keel_monotonic_now_ns()) }
+        let tail = atomic_load_u64(sink_spin_word(self.cell,256),.Relaxed)
+        let head = atomic_load_u64(sink_spin_word(self.cell,128),.Acquire)
+        let mut depth = tail.wrapping_sub(head)
+        let ok = self.enabled && depth < self.capacity && atomic_load_u64(sink_spin_word(self.cell,8),.Acquire) == 0
+        self.seq = self.seq.wrapping_add(1)
+        if ok {
+            let mut p = record
+            p.seq = self.seq
+            if p.mono_ns == 0 { p.mono_ns = now }
+            let pos = self.cell + 384 + builtin.lossy_to[i64](tail % self.capacity) * 256
+            unsafe { ptr_store[ProjectedEvent](pos,0,p) }
+            atomic_store_u64(sink_spin_word(self.cell,256),tail.wrapping_add(1),.Release)
+            depth += 1
+        } else { self.drops = self.drops.wrapping_add(1) }
+        let dt = unsafe { builtin.lossy_to[u64](keel_monotonic_now_ns()) }.saturating_sub(now)
+        self.total = self.total.wrapping_add(dt)
+        if dt > self.peak { self.peak = dt }
+        return ObsEmitOutcome { admitted: ok, seq: self.seq, action: TriggerAction.Record,
+            ring_depth: builtin.lossy_to[i64](depth), dropped_events: self.drops,
+            freeze_triggered: false, trap_requested: false }
+    }
+}
+
+impl Drop for ObsProducer {
+    fn drop(move self) { sink_drops_release(self.cell) }
+}
+
 /// Concurrent multi-sink fan-out hub where every `ObsExporter` runs behind its own
 /// independent bounded queue and lock so slow, blocking, hung, or failing sinks
 /// NEVER stall business `emit()` or fast sibling sinks.
 @unique
 pub struct IsolatedObsHub {
-    ring: RecordRing,
-    ring_cap: i64,
+    producer: ObsProducer,
     redaction: RedactionPolicy,
     sinks: Vec[IsolatedSinkHandle],
-    next_seq: u64,
-    emitted_events: u64,
-    obs_dropped_events: u64,
-    ring_overwritten_events: u64,
-    emit_peak_ns: u64,
-    emit_total_ns: u64,
-    redacted_fields: u64,
-    truncated_payloads: u64,
-    depth_rejected_fields: u64,
+    downstream_drops: u64,
 }
 
-/// Enqueue contention strategy for `IsolatedObsHub`.
-pub enum ObsEmitMode {
-    /// Strict non-blocking enqueue via `try_with_lock`: immediately drops and
-    /// accounts a contention drop instead of waiting on a busy sink queue lock.
-    NonBlocking,
-    /// Cooperative enqueue via `with_lock` over the O(1) sink queue lock (never
-    /// held across downstream `export_batch` calls) to avoid spurious drops.
-    Backpressure,
-}
+/// Both compatibility modes use nonwaiting DropNewest ingress.
+pub enum ObsEmitMode { NonBlocking, Backpressure }
 
 impl IsolatedObsHub {
     pub fn new(ring_capacity: i64) -> IsolatedObsHub {
-        let cap = if ring_capacity > 0 { ring_capacity } else { 256 }
-        return IsolatedObsHub {
-            ring: RecordRing.new(cap),
-            ring_cap: cap,
-            redaction: RedactionPolicy.default(),
-            sinks: Vec[IsolatedSinkHandle].new(),
-            next_seq: 0,
-            emitted_events: 0,
-            obs_dropped_events: 0,
-            ring_overwritten_events: 0,
-            emit_peak_ns: 0,
-            emit_total_ns: 0,
-            redacted_fields: 0,
-            truncated_payloads: 0,
-            depth_rejected_fields: 0,
-        }
+        let cap = if ring_capacity > 0 && ring_capacity <= 1048576 { ring_capacity } else { 1024 }
+        return IsolatedObsHub { producer: ObsProducer.new(cap), redaction: RedactionPolicy.default(),
+            sinks: Vec[IsolatedSinkHandle].new(), downstream_drops: 0 }
+    }
+
+    pub fn register_site(mut self, id: u32, label: String, keys: []String) -> bool {
+        return self.producer.enabled && self.producer.dictionary.register(id,label,keys)
+    }
+
+    /// Transfer the sole writer to another task. The hub remains the reader.
+    pub fn take_producer(mut self) -> Option[ObsProducer] {
+        if !self.producer.enabled { return None }
+        self.producer.enabled = false
+        return Some(ObsProducer { cell: sink_drops_clone(self.producer.cell), capacity: self.producer.capacity,
+            dictionary: self.producer.dictionary, audit: self.producer.audit, enabled: true,
+            seq: self.producer.seq, drops: self.producer.drops, peak: self.producer.peak, total: self.producer.total })
     }
 
     pub fn set_redaction_policy(mut self, policy: RedactionPolicy) -> void {
@@ -3314,99 +3382,94 @@ impl IsolatedObsHub {
     @pure
     @no_alloc
     @no_suspend
-    pub fn emit_peak_ns(self) -> u64 { return self.emit_peak_ns }
+    pub fn emit_peak_ns(self) -> u64 { return self.producer.peak }
 
     @pure
     @no_alloc
     @no_suspend
-    pub fn emit_total_ns(self) -> u64 { return self.emit_total_ns }
+    pub fn emit_total_ns(self) -> u64 { return self.producer.total }
 
     @pure
     @no_alloc
     @no_suspend
-    pub fn emitted_events(self) -> u64 { return self.emitted_events }
+    pub fn emitted_events(self) -> u64 { return self.producer.seq }
 
     @pure
     @no_alloc
     @no_suspend
-    pub fn dropped_events(self) -> u64 { return self.obs_dropped_events }
+    pub fn dropped_events(self) -> u64 { return self.producer.drops.wrapping_add(self.downstream_drops) }
 
-    /// Cooperative hot-path emit: scrubs with default redaction, records into Hindsight ring,
-    /// and enqueues into every sink's independent queue via `with_lock` (O(1) ring push/pop,
-    /// NEVER held across downstream `export_batch`). Use `try_emit` / `emit_with_mode(...,
-    /// ObsEmitMode.NonBlocking)` when contention must drop immediately via `try_with_lock`.
+    pub fn suppression(self) -> Suppression { return self.producer.audit }
+
+    @no_alloc
+    @no_suspend
     pub fn emit(mut self, record: ObsEventRecord) -> ObsEmitOutcome {
-        return self.emit_with_mode(record, ObsEmitMode.Backpressure)
+        return self.producer.emit(record)
     }
 
-    /// Strict non-blocking emit: enqueues into every sink's independent queue via
-    /// `try_with_lock`, immediately recording a drop on lock contention without waiting.
+    @no_alloc
+    @no_suspend
     pub fn try_emit(mut self, record: ObsEventRecord) -> ObsEmitOutcome {
-        return self.emit_with_mode(record, ObsEmitMode.NonBlocking)
+        return self.producer.emit(record)
     }
 
-    /// Emit with an explicit enqueue contention mode (`NonBlocking` uses `try_with_lock`
-    /// and counts contention drops; `Backpressure` uses cooperative `with_lock` over the
-    /// O(1) queue lock and never holds the lock across `export_batch`).
+    @no_alloc
+    @no_suspend
     pub fn emit_with_mode(mut self, record: ObsEventRecord, mode: ObsEmitMode) -> ObsEmitOutcome {
-        let t0 = monotonic_u64()
-        let (mut stamped, red_audit) = sanitize_event_record(record, self.redaction)
-        if red_audit.redacted_count > 0 {
-            self.redacted_fields = self.redacted_fields.wrapping_add(red_audit.redacted_count)
-        }
-        if red_audit.truncated_count > 0 {
-            self.truncated_payloads = self.truncated_payloads.wrapping_add(red_audit.truncated_count)
-        }
-        if red_audit.depth_rejected_count > 0 {
-            self.depth_rejected_fields = self.depth_rejected_fields.wrapping_add(red_audit.depth_rejected_count)
-        }
-        if stamped.mono_ns == 0 { stamped.mono_ns = t0 }
+        return self.producer.emit(record)
+    }
 
-        self.next_seq = self.next_seq.wrapping_add(1)
-        stamped.seq = self.next_seq
-        let (_admitted, ring_over) = self.ring.push_policy(stamped, ObsOverflowPolicy.DropOldest)
-        if ring_over {
-            self.ring_overwritten_events = self.ring_overwritten_events.wrapping_add(1)
-            self.obs_dropped_events = self.obs_dropped_events.wrapping_add(1)
-        }
-        self.emitted_events = self.emitted_events.wrapping_add(1)
+    @hot
+    @no_alloc
+    @no_suspend
+    pub fn emit_projected(mut self, record: ProjectedEvent) -> ObsEmitOutcome {
+        return self.producer.emit_projected(record)
+    }
 
+    fn depth(self) -> i64 {
+        let cell = self.producer.cell
+        let head = atomic_load_u64(sink_spin_word(cell,128),.Relaxed)
+        return builtin.lossy_to[i64](atomic_load_u64(sink_spin_word(cell,256),.Acquire).wrapping_sub(head))
+    }
+
+    /// One collector turn. Each attached handle runs its own run_worker_loop.
+    pub fn drain_ingress(mut self, max_records: i64, deadline_ns: u64) -> DrainReport {
+        let mut n = 0
+        let mut lost: u64 = 0
+        let cell = self.producer.cell
+        while n < max_records && n < 256 && self.depth() > 0 {
+            if deadline_ns != 0 && monotonic_u64() >= deadline_ns { break }
+            let head = atomic_load_u64(sink_spin_word(cell,128),.Relaxed)
+            let pos = cell + 384 + builtin.lossy_to[i64](head % self.producer.capacity) * 256
+            let p = unsafe { ptr_load[ProjectedEvent](pos,0) }
+            atomic_store_u64(sink_spin_word(cell,128),head.wrapping_add(1),.Release)
+            let (stamped, _) = sanitize_event_record(self.producer.dictionary.resolve(p),self.redaction)
+            lost += self.dispatch(stamped)
+            n += 1
+        }
+        self.downstream_drops = self.downstream_drops.wrapping_add(lost)
+        return DrainReport { consumed: n, dropped: lost, remaining: self.depth() }
+    }
+
+    fn dispatch(self, stamped: ObsEventRecord) -> u64 {
         let mut drops: u64 = 0
         let mut i: i64 = 0
         while i < self.sinks.len() {
-            // Clone the handle before locking so no slice borrow of `self.sinks`
-            // remains live across the cooperative lock suspension point.
             let sink = self.sinks.as_slice()[i].clone_handle()
-            let enq_res = match mode {
-                ObsEmitMode.NonBlocking => sink.queue.try_with_lock(|mut q| -> bool {
-                    if q.cancelled || q.closed {
-                        q.dropped = q.dropped.wrapping_add(1)
-                        return false
-                    }
-                    let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
-                    let cur = q.pending.len()
-                    if cur > q.peak_pending { q.peak_pending = cur }
-                    if overflowed {
-                        q.dropped = q.dropped.wrapping_add(1)
-                        return false
-                    }
-                    return true
-                }),
-                ObsEmitMode.Backpressure => sink.queue.with_lock(|mut q| -> bool {
-                    if q.cancelled || q.closed {
-                        q.dropped = q.dropped.wrapping_add(1)
-                        return false
-                    }
-                    let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
-                    let cur = q.pending.len()
-                    if cur > q.peak_pending { q.peak_pending = cur }
-                    if overflowed {
-                        q.dropped = q.dropped.wrapping_add(1)
-                        return false
-                    }
-                    return true
-                }),
-            }
+            let enq_res = sink.queue.try_with_lock(|mut q| -> bool {
+                if q.cancelled || q.closed {
+                    q.dropped = q.dropped.wrapping_add(1)
+                    return false
+                }
+                let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
+                let cur = q.pending.len()
+                if cur > q.peak_pending { q.peak_pending = cur }
+                if overflowed {
+                    q.dropped = q.dropped.wrapping_add(1)
+                    return false
+                }
+                return true
+            })
             match enq_res {
                 Ok(true) => {},
                 Ok(false) => { drops = drops.wrapping_add(1) },
@@ -3418,23 +3481,7 @@ impl IsolatedObsHub {
             sink.drop()
             i += 1
         }
-        if drops > 0 {
-            self.obs_dropped_events = self.obs_dropped_events.wrapping_add(drops)
-        }
-
-        let dt = monotonic_u64().saturating_sub(t0)
-        self.emit_total_ns = self.emit_total_ns.wrapping_add(dt)
-        if dt > self.emit_peak_ns { self.emit_peak_ns = dt }
-
-        return ObsEmitOutcome {
-            admitted: true,
-            seq: stamped.seq,
-            action: TriggerAction.Record,
-            ring_depth: self.ring.len(),
-            dropped_events: self.obs_dropped_events,
-            freeze_triggered: false,
-            trap_requested: false,
-        }
+        return drops
     }
 
     pub fn cancel_sink(self, index: i64) -> u64 {
@@ -3456,10 +3503,10 @@ impl IsolatedObsHub {
 
     /// Wait up to `timeout_ns` for background sink workers to drain & flush all pending events.
     /// Never deadlocks on a hung sink or an early-exited worker; reports exact exported vs unexported counts.
-    pub fn flush_with_timeout(self, reason: FlushReason, timeout_ns: u64) -> BoundedFlushReport {
+    pub fn flush_with_timeout(mut self, reason: FlushReason, timeout_ns: u64) -> BoundedFlushReport {
         match reason {
             FlushReason.ForcedTermination => {
-                let mut unexp: u64 = 0
+                let mut unexp = builtin.lossy_to[u64](self.depth())
                 let sinks = self.sinks.as_slice()
                 let mut i: i64 = 0
                 while i < sinks.len() {
@@ -3491,6 +3538,7 @@ impl IsolatedObsHub {
 
         let start_ns = monotonic_u64()
         let deadline_ns = if timeout_ns > 0 { start_ns.saturating_add(timeout_ns) } else { start_ns }
+        while self.depth() > 0 && monotonic_u64() < deadline_ns { let _ = self.drain_ingress(256,deadline_ns) }
         let is_panic = match reason {
             FlushReason.FatalPanic => true,
             _ => false,
@@ -3516,7 +3564,7 @@ impl IsolatedObsHub {
         }
 
         let sinks = self.sinks.as_slice()
-        let mut timed_out = false
+        let mut timed_out = self.depth() > 0
         while true {
             let mut all_settled = true
             i = 0
@@ -3549,7 +3597,7 @@ impl IsolatedObsHub {
         }
 
         let mut exported: u64 = 0
-        let mut unexported: u64 = 0
+        let mut unexported = builtin.lossy_to[u64](self.depth())
         let mut succeeded: i64 = 0
         let mut failed: i64 = 0
         i = 0
@@ -3606,8 +3654,11 @@ impl IsolatedObsHub {
 
     /// Close all sink queues atomically with `flush_requested = true`, wait up to `timeout_ns`
     /// for graceful drain & flush, then cancel any remaining pending batches so shutdown never leaks or deadlocks.
-    pub fn shutdown_with_timeout(self, timeout_ns: u64) -> ShutdownReport {
+    pub fn shutdown_with_timeout(mut self, timeout_ns: u64) -> ShutdownReport {
+        atomic_store_u64(sink_spin_word(self.producer.cell,8),1,.Release)
         let start_ns = monotonic_u64()
+        let deadline = start_ns.saturating_add(timeout_ns)
+        while self.depth() > 0 && monotonic_u64() < deadline { let _ = self.drain_ingress(256,deadline) }
         let mut i: i64 = 0
         while i < self.sinks.len() {
             let sink = self.sinks.as_slice()[i].clone_handle()
@@ -3620,7 +3671,7 @@ impl IsolatedObsHub {
             sink.drop()
             i += 1
         }
-        let flush_rep = self.flush_with_timeout(FlushReason.GracefulExit, timeout_ns)
+        let flush_rep = self.flush_with_timeout(FlushReason.GracefulExit, deadline.saturating_sub(monotonic_u64()))
         let mut dropped_pending: u64 = 0
         let mut in_flight: i64 = 0
         i = 0
@@ -3644,7 +3695,8 @@ impl IsolatedObsHub {
 
 impl Drop for IsolatedObsHub {
     fn drop(move self) -> void {
-        let IsolatedObsHub { ring: move ring, sinks: move sinks, .. } = move self
+        atomic_store_u64(sink_spin_word(self.producer.cell,8),1,.Release)
+        let IsolatedObsHub { producer: move ring, sinks: move sinks, .. } = move self
         ring.drop()
         sinks.drop()
     }
