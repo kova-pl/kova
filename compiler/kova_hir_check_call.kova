@@ -2396,6 +2396,61 @@ fn check_call_arity(hir: TypedHir, span: AstSpan, label: String, expected: i64, 
 
 // Validate after substitution, retaining the pre-inference type for scoped
 // escape checks. A generic parameter must not erase a callback qualifier.
+// Verify that a mutable loan does not implicitly coerce a concrete (or
+// differently typed) `dyn Trait` anywhere inside compound storage types.
+fn hir_mut_loan_dyn_compatible(hir: TypedHir, expected: TypeId, actual: TypeId, depth: i64) -> bool {
+    if depth > 16 || expected == actual { return true }
+    if expected == HIR_NONE || actual == HIR_NONE { return true }
+    if hir.pool.is_error_or_unknown(expected) || hir.pool.is_error_or_unknown(actual) { return true }
+    let er = hir.pool.type_row(expected)
+    let ar = hir.pool.type_row(actual)
+    if er.kind == HIR_TY_PARAM || ar.kind == HIR_TY_PARAM { return true }
+    if er.kind == HIR_TY_DYN {
+        if ar.kind != HIR_TY_DYN { return false }
+        if er.def_id != HIR_NONE && ar.def_id != HIR_NONE && er.def_id != ar.def_id {
+            return false
+        }
+        return true
+    }
+    if (er.kind == HIR_TY_SLICE || er.kind == HIR_TY_SLICE_MUT) &&
+       (ar.kind == HIR_TY_SLICE || ar.kind == HIR_TY_SLICE_MUT || ar.kind == HIR_TY_ARRAY) {
+        return hir_mut_loan_dyn_compatible(hir, er.first, ar.first, depth + 1)
+    }
+    if er.kind != ar.kind { return true }
+    if er.kind == HIR_TY_OPT || er.kind == HIR_TY_ARRAY ||
+       er.kind == HIR_TY_PTR || er.kind == HIR_TY_PTR_MUT ||
+       er.kind == HIR_TY_REF || er.kind == HIR_TY_MAYBE_UNINIT {
+        return hir_mut_loan_dyn_compatible(hir, er.first, ar.first, depth + 1)
+    }
+    if er.kind == HIR_TY_RES {
+        return hir_mut_loan_dyn_compatible(hir, er.first, ar.first, depth + 1) &&
+            hir_mut_loan_dyn_compatible(hir, er.second, ar.second, depth + 1)
+    }
+    if er.kind == HIR_TY_TUPLE || er.kind == HIR_TY_ERRUNION {
+        if er.extra_len != ar.extra_len { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(er.extra_len) {
+            let ea = hir.pool.extra_at(er.extra_start + hir_u32(i))
+            let aa = hir.pool.extra_at(ar.extra_start + hir_u32(i))
+            if !hir_mut_loan_dyn_compatible(hir, ea, aa, depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if er.kind == HIR_TY_STRUCT || er.kind == HIR_TY_ENUM {
+        if er.extra_len == 0 || ar.extra_len == 0 || er.extra_len != ar.extra_len { return true }
+        let mut i: i64 = 0
+        while i < hir_i64(er.extra_len) {
+            let ea = hir.pool.extra_at(er.extra_start + hir_u32(i))
+            let aa = hir.pool.extra_at(ar.extra_start + hir_u32(i))
+            if !hir_mut_loan_dyn_compatible(hir, ea, aa, depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    return true
+}
+
 fn check_slot_type(hir: TypedHir, ae: ExprId, ai: i64, label: String,
                    declared: TypeId, expected: TypeId) -> bool {
     if expected == HIR_NONE || ae == HIR_NONE { return false }
@@ -2412,16 +2467,12 @@ fn check_slot_type(hir: TypedHir, ae: ExprId, ai: i64, label: String,
         return false
     }
     if (arg.flags & HIR_EFLAG_MUT_ARG) != 0 &&
-       hir.pool.type_row(expected).kind == HIR_TY_DYN {
-        let er = hir.pool.type_row(expected)
-        let ar = hir.pool.type_row(actual)
-        if ar.kind != HIR_TY_DYN || (er.def_id != HIR_NONE && ar.def_id != HIR_NONE && er.def_id != ar.def_id) {
-            hir.diags.error("E0202", arg.span, "argument " + hir_fmt_i64(ai + 1) + " of " + label +
-                " cannot mutably borrow `" + hir.pool.canonical_type_key(actual) +
-                "` as `" + hir.pool.canonical_type_key(expected) + "`; bind a `mut` `" +
-                hir.pool.canonical_type_key(expected) + "` value first")
-            return false
-        }
+       !hir_mut_loan_dyn_compatible(hir, expected, actual, 0) {
+        hir.diags.error("E0202", arg.span, "argument " + hir_fmt_i64(ai + 1) + " of " + label +
+            " cannot mutably borrow `" + hir.pool.canonical_type_key(actual) +
+            "` as `" + hir.pool.canonical_type_key(expected) + "`; bind a `mut` `" +
+            hir.pool.canonical_type_key(expected) + "` value first")
+        return false
     }
     if hir_type_contains_scoped_fn(hir, actual, 0) &&
        (declared == HIR_NONE || !hir_type_contains_scoped_fn(hir, declared, 0)) {
