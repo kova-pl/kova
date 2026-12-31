@@ -41,17 +41,23 @@ class Permissions(unittest.TestCase):
 }""", "E0712")
 
     def test_permit_is_only_admission(self):
+        # Publishing is synchronous. Suspension belongs to the admitted child.
+        submit = """@no_suspend
+fn submit(m: TaskMgr) {
+    let p = m.try_spawn_permit[i64]() catch { return }
+    """
+        child = "p.spawn_with_permit(move || { yield() })"
+        result = invoke("import std.task.{TaskMgr}\n" + submit + child + "\n}\nfn main() {}", "check")
+        self.assertEqual(result.returncode, 0, result.stderr)
         for op, code in [
             ("let _ = p.handle", "E0961"),
             ("p.bind()", "E0201"),
-            ("p.spawn_with_permit(move || { yield() })", "E0971"),
+            ("yield(); " + child, "E0971"),
             ("unsafe { p.spawn_with_permit(move || { let _ = ptr_load[i64](0, 0) }) }",
              "E0224"),
         ]:
             with self.subTest(op=op):
-                self.reject("""fn submit(m: TaskMgr) {
-    let p = m.try_spawn_permit[i64]() catch { return }
-    """ + op + "\n}", code)
+                self.reject(submit + op + "\n}", code)
 
     def test_relay_requires_owned_capture(self):
         self.reject("""fn relay(m: TaskMgr, move job: send @no_suspend once fn() -> void) {
