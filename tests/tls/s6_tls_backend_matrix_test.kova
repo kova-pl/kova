@@ -183,7 +183,7 @@ fn assert_expected_backend(transport_ok: bool, sansio_ok: bool, bname: String) {
     let expect = env_or("KEEL_TLS_EXPECT_BACKEND", "")
     let requested = env_or("KEEL_TLS_PROVIDER", "")
 
-    if tls_disabled_by_env() || expect == "none" {
+    if tls_disabled_by_env() {
         expect_unavailable(transport_ok, sansio_ok, bname)
         return
     }
@@ -193,7 +193,15 @@ fn assert_expected_backend(transport_ok: bool, sansio_ok: bool, bname: String) {
     assert_msg(sansio_ok, "Sans-IO TLS backend failed to initialize without KEEL_TLS_DISABLE=1")
     assert_msg(bname != "none", "TLS backend reported \"none\" without KEEL_TLS_DISABLE=1")
 
-    if expect == "openssl" || expect == "openssl3" || requested == "openssl" {
+    // Validate KEEL_TLS_PROVIDER and KEEL_TLS_EXPECT_BACKEND independently so
+    // neither shadows a conflicting expectation.
+    if requested == "openssl" {
+        assert_msg(
+            bname == "openssl3" || bname == "aws-lc",
+            "KEEL_TLS_PROVIDER=openssl expected OpenSSL/AWS-LC TLS backend, got: " + bname,
+        )
+    }
+    if expect == "openssl" {
         assert_msg(
             bname == "openssl3" || bname == "aws-lc",
             "expected OpenSSL/AWS-LC TLS backend, got: " + bname,
@@ -206,13 +214,29 @@ fn assert_expected_backend(transport_ok: bool, sansio_ok: bool, bname: String) {
 fn verify_loopback_peer_cert(label: String, require_env: bool) -> bool {
     let invalid_host = env_or("KEEL_TLS_TEST_INVALID_HOST", "")
     let invalid_port_raw = env_or("KEEL_TLS_TEST_INVALID_PORT", "")
-    if invalid_host == "" || invalid_port_raw == "" {
+    let valid_host = env_or("KEEL_TLS_TEST_VALID_HOST", "")
+    let valid_port_raw = env_or("KEEL_TLS_TEST_VALID_PORT", "")
+    let valid_ca = env_or("KEEL_TLS_TEST_VALID_CA", "")
+
+    let any_set = invalid_host != "" || invalid_port_raw != "" ||
+        valid_host != "" || valid_port_raw != "" || valid_ca != ""
+    let all_set = invalid_host != "" && invalid_port_raw != "" &&
+        valid_host != "" && valid_port_raw != "" && valid_ca != ""
+
+    if !any_set {
         if !require_env || env_or("KEEL_TLS_SKIP_SCHANNEL_LOOPBACK", "") == "1" {
             return false
         }
         assert_msg(
             false,
-            label + " peer-certificate rejection requires KEEL_TLS_TEST_INVALID_HOST and KEEL_TLS_TEST_INVALID_PORT (run via tests/tls/test_s6_schannel_loopback.py or set KEEL_TLS_SKIP_SCHANNEL_LOOPBACK=1)",
+            label + " peer-certificate verification requires KEEL_TLS_TEST_INVALID_HOST, KEEL_TLS_TEST_INVALID_PORT, KEEL_TLS_TEST_VALID_HOST, KEEL_TLS_TEST_VALID_PORT, and KEEL_TLS_TEST_VALID_CA (run via tests/tls/test_s6_schannel_loopback.py or set KEEL_TLS_SKIP_SCHANNEL_LOOPBACK=1)",
+        )
+        return false
+    }
+    if !all_set {
+        assert_msg(
+            false,
+            "partial loopback TLS env vars set; provide all of KEEL_TLS_TEST_INVALID_HOST, KEEL_TLS_TEST_INVALID_PORT, KEEL_TLS_TEST_VALID_HOST, KEEL_TLS_TEST_VALID_PORT, and KEEL_TLS_TEST_VALID_CA",
         )
         return false
     }
@@ -221,6 +245,11 @@ fn verify_loopback_peer_cert(label: String, require_env: bool) -> bool {
         assert_msg(false, "invalid KEEL_TLS_TEST_INVALID_PORT value: " + invalid_port_raw)
         return false
     }
+    let Some(valid_port) = parse_port(valid_port_raw) else {
+        assert_msg(false, "invalid KEEL_TLS_TEST_VALID_PORT value: " + valid_port_raw)
+        return false
+    }
+
     let mut bad_sock = TcpStream.connect(invalid_host, invalid_port) catch {
         assert_msg(false, "failed to connect to " + label + " invalid-cert loopback server")
         return false
@@ -236,28 +265,18 @@ fn verify_loopback_peer_cert(label: String, require_env: bool) -> bool {
         },
     }
 
-    // Optional positive control against a trusted loopback TLS server.
-    let valid_host = env_or("KEEL_TLS_TEST_VALID_HOST", "")
-    let valid_port_raw = env_or("KEEL_TLS_TEST_VALID_PORT", "")
-    let valid_ca = env_or("KEEL_TLS_TEST_VALID_CA", "")
-    if valid_host != "" && valid_port_raw != "" && valid_ca != "" {
-        let Some(valid_port) = parse_port(valid_port_raw) else {
-            assert_msg(false, "invalid KEEL_TLS_TEST_VALID_PORT value: " + valid_port_raw)
-            return false
-        }
-        let mut ok_sock = TcpStream.connect(valid_host, valid_port) catch {
-            assert_msg(false, "failed to connect to " + label + " valid-cert loopback server")
-            return false
-        }
-        match TlsStream.connect(ok_sock, TlsClientConfig.new(valid_host).with_ca(valid_ca)) {
-            Ok(stream) => {
-                stream.abort()
-            },
-            Err(_) => {
-                ok_sock.close()
-                assert_msg(false, label + " rejected valid trusted loopback server certificate")
-            },
-        }
+    let mut ok_sock = TcpStream.connect(valid_host, valid_port) catch {
+        assert_msg(false, "failed to connect to " + label + " valid-cert loopback server")
+        return false
+    }
+    match TlsStream.connect(ok_sock, TlsClientConfig.new(valid_host).with_ca(valid_ca)) {
+        Ok(stream) => {
+            stream.abort()
+        },
+        Err(_) => {
+            ok_sock.close()
+            assert_msg(false, label + " rejected valid trusted loopback server certificate")
+        },
     }
     return true
 }
@@ -314,7 +333,7 @@ fn test_invalid_config_and_cert_rejection() {
     let empty = ""
     let version = SansIoTlsVersion.Tls13
 
-    if tls_disabled_by_env() || env_or("KEEL_TLS_EXPECT_BACKEND", "") == "none" {
+    if tls_disabled_by_env() {
         match SansIoTlsClientConfig.from_pem(bad_pem.as_bytes(), version, empty.as_bytes(), true) {
             Ok(_) => assert(false),
             Err(err) => assert(is_sansio_unavailable(err)),
