@@ -1091,19 +1091,19 @@ pub fn validate_coro(certificate: CoroCertificateV1, emitted_pods: EmittedPods) 
 
 // Only a fixed header displacement into a checked frame allocation is
 // covered. A CFG/storage receipt alone cannot justify dynamic index math.
-pub fn certify_frame_offsets(e: EmittedPods, cert: CoroCertificateV1) {
-    if e.pool.check_certificates.contains(-1) || !cert.verified_independent_cfg || cert.emitted_pod_digests.len() != 3 { return }
+fn collect_frame_offsets(e: EmittedPods, cert: CoroCertificateV1, pending: DomainMap[i64, String]) {
     for id in [e.resume, e.destroy] {
         let pod = pod_for(e.pool, id) ?? { continue }
         let start = cf_i64(pod.insts_start)
         for i in 0..cf_i64(pod.insts_len) {
-            let mut add = e.pool.insts.index_get(start + i)
+            let add = e.pool.insts.index_get(start + i)
             if add.opcode != CBPIR_OP_ADD || cf_i64(add.op0) >= i || cf_i64(add.op1) >= i ||
                e.pool.types.index_get(cf_i64(add.type_id)).kind != CBPIR_TY_U64 { continue }
             let offset = e.pool.insts.index_get(start + cf_i64(add.op1))
             let ptr = e.pool.insts.index_get(start + cf_i64(add.op0))
             if offset.opcode != CBPIR_OP_CONST || offset.type_id != add.type_id ||
                ptr.opcode != CBPIR_OP_CAST || ptr.op0 >= add.op0 { continue }
+            if cf_i64(offset.op0) >= e.pool.consts.len() || ptr.type_id != add.type_id { continue }
             let c = e.pool.consts.index_get(cf_i64(offset.op0))
             if c.len_or_hi != CBPIR_CONST_INT || c.bits_or_off != 16 { continue }
             let cast = e.pool.insts.index_get(start + cf_i64(ptr.op0))
@@ -1111,15 +1111,54 @@ pub fn certify_frame_offsets(e: EmittedPods, cert: CoroCertificateV1) {
             let addr = e.pool.insts.index_get(start + cf_i64(cast.op0))
             if addr.opcode != CBPIR_OP_ADDR_LOCAL || addr.op1 != 1 || addr.op0 >= cast.op0 { continue }
             let field = e.pool.insts.index_get(start + cf_i64(addr.op0))
-            if field.opcode != CBPIR_OP_FIELD { continue }
+            if field.opcode != CBPIR_OP_FIELD || field.op0 >= addr.op0 { continue }
+            let base = inst(e.pool, pod, field.op0) ?? { continue }
+            if base.opcode != CBPIR_OP_BITCAST || base.type_id != e.plan.frame_ptr_type_id ||
+                base.op0 >= field.op0 { continue }
+            let param = inst(e.pool, pod, base.op0) ?? { continue }
+            if param.opcode != CBPIR_OP_PARAM || param.op0 != 0 { continue }
+            let owner = location(e, pod, addr.op0, CBPIR_NONE) catch { continue }
+            if owner == CBPIR_NONE || owner < CORO_FLD_FIRST_PAYLOAD { continue }
+            let mut header = false
+            for site in e.plan.cleanups {
+                if site.kind == CORO_CLEANUP_CTX_POP && site.blk_local == owner { header = true }
+            }
+            if !header { continue }
             let shape = storage_shape(e.pool, e.plan.shapes, field.type_id, 0)
             if !shape.exact || shape.bytes < 16 { continue }
             let digest = blake3_hex(cert.original_pod_digest + cert.emitted_pod_digests.as_slice()[1] +
-                cert.emitted_pod_digests.as_slice()[2] + f"/{id}/{i}/16")
-            let _ = e.pool.check_certificates.insert(start + i, "CoroCert/" + digest)
-            add.flags = add.flags | CBPIR_FLAG_NO_OVERFLOW
-            let mut table = e.pool.insts
-            table.index_set(start + i, add)
+                cert.emitted_pod_digests.as_slice()[2] + f"/{e.plan.fn_id}/{id}/{i}/{owner}/{field.op1}/16")
+            let _ = pending.insert(start + i, "CoroCert/" + digest)
         }
     }
+}
+
+// Validate the complete batch while all emitted pods still describe the
+// same image. A stale receipt invalidates the batch before the first write.
+pub fn certify_frame_offsets(entries: DomainVec[EmittedPods], certs: Vec[CoroCertificateV1]) -> bool {
+    if entries.len() != certs.len() { return false }
+    if entries.is_empty() { return true }
+    let pool = entries.index_get(0).pool
+    let image = coro_image_digest(pool)
+    if image == "" { return false }
+    let pending = DomainMap[i64, String].new()
+    defer pending.drop()
+    for i in 0..entries.len() {
+        let e = entries.index_get(i)
+        let result = validate_coro(certs.as_slice()[i], e)
+        if result.dep_digest != image { return false }
+        if let Verdict.Proved = result.verdict {
+            collect_frame_offsets(e, certs.as_slice()[i], pending)
+        } else { return false }
+    }
+    if pool.check_certificates.contains(-1) { return true }
+    let mut table = pool.insts
+    for i in 0..pending.iter_len() {
+        let mark = pending.iter_get(i)
+        let mut add = table.index_get(mark.key)
+        add.flags = add.flags | CBPIR_FLAG_NO_OVERFLOW
+        let _ = pool.check_certificates.insert(mark.key, mark.value)
+        table.index_set(mark.key, add)
+    }
+    return true
 }
