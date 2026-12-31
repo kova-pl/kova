@@ -181,6 +181,7 @@ static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
             keel_obs_flight_comutex(&locks[0], 3, KEEL_FLIGHT_MUTEX_WAIT);
             keel_obs_flight_comutex(&locks[1], 4, KEEL_FLIGHT_MUTEX_ACQUIRE);
             keel_obs_flight_comutex(&locks[1], 5, KEEL_FLIGHT_MUTEX_WAIT);
+            flight_collect_edges();
             assert(mapping->lock_edge_count == 3);
 
             assert(!observe_fatal_guard(guards[guard], memory_order_acquire));
@@ -188,14 +189,11 @@ static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
             edge_removal_t removal = {.lock = &locks[0], .action = actions[action]};
             pthread_t remover;
             assert(pthread_create(&remover, NULL, remove_mutex_edges, &removal) == 0);
-            // Wait until removal actually attempts the held fatal guard. The
-            // old best-effort path drops the update after this failed attempt.
-            for (unsigned i = 0; i < 1000 && !atomic_load_explicit(&fatal_guard_contended, memory_order_acquire); ++i)
-                usleep(1000);
-            assert(atomic_load_explicit(&fatal_guard_contended, memory_order_acquire));
+            assert(pthread_join(remover, NULL) == 0);
+            assert(!atomic_load(&fatal_guard_contended));
             flight_publish_fatal(mapping, (keel_obs_shm_fatal_v1_t){.site_id = 97});
             atomic_flag_clear_explicit(guards[guard], memory_order_release);
-            assert(pthread_join(remover, NULL) == 0);
+            flight_collect_edges();
 
             assert(mapping->lock_edge_count == (action == 0 ? 2u : 1u));
             bool other_waiter = false;
@@ -210,6 +208,7 @@ static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
             assert(!(atomic_load_explicit(&mapping->seqlock, memory_order_acquire) & 1u));
             keel_obs_flight_comutex(&locks[0], 1, KEEL_FLIGHT_MUTEX_RELEASE);
             keel_obs_flight_comutex(&locks[1], 4, KEEL_FLIGHT_MUTEX_RELEASE);
+            flight_collect_edges();
             assert(mapping->lock_edge_count == 0);
         }
     }
