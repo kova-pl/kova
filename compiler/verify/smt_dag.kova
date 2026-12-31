@@ -106,6 +106,19 @@ fn parse_term(a: FormulaArena, text: String, mut pos: i64, depth: i64, sort: u32
     let list = byte_at(text, pos) == 40
     if list { pos += 1 }
     let start = pos
+    // Indexed operators are heads, never terms eligible for let binding.
+    if list && pos + 3 <= byte_len(text) && byte_slice(text, pos, pos + 3) == "(_ " {
+        pos += 3
+        while pos < byte_len(text) && byte_at(text, pos) != 41 {
+            let c = byte_at(text, pos)
+            if c != 32 && c != 95 && (c < 48 || c > 57) && (c < 97 || c > 122) {
+                return Err("unsupported indexed operator")
+            }
+            pos += 1
+        }
+        if pos >= byte_len(text) { return Err("unclosed indexed operator") }
+        pos += 1
+    }
     while pos < byte_len(text) {
         let c = byte_at(text, pos)
         if c <= 32 || c == 41 { break }
@@ -152,38 +165,40 @@ fn visit(a: FormulaArena, id: u32, counts: DomainMap[u32, i64], order: DomainVec
     return Ok(void)
 }
 
+// Stream single-use paths straight to the output. Materializing a string
+// for every node would retain quadratic intermediate data on a deep chain.
+fn emit_term(a: FormulaArena, id: u32, names: DomainMap[u32, String], mut out: Buf) -> void {
+    if let Some(name) = names.get(id) { out.append(name); return }
+    let node = a.nodes.index_get(id as i64)
+    if node.opcode != 0 { out.append("(") }
+    out.append(a.atoms.index_get(node.atom_id as i64))
+    for i in 0..node.child_len as i64 {
+        out.append(" ")
+        emit_term(a, a.children.index_get(node.child_start as i64 + i), names, mut out)
+    }
+    if node.opcode != 0 { out.append(")") }
+}
+
 pub fn render_formula(a: FormulaArena, root: u32) -> Result[String, String] {
     if root as i64 >= a.nodes.len() { return Err("invalid SMT root") }
     let counts = DomainMap[u32, i64].new()
     let order = DomainVec[u32].new()
-    let terms = DomainMap[u32, String].new()
+    let names = DomainMap[u32, String].new()
     defer counts.drop()
     defer order.drop()
-    defer terms.drop()
+    defer names.drop()
     visit(a, root, counts, order, 0)?
     let mut out = Buf.new()
-    let mut bindings: i64 = 0
     for id in order {
         let node = a.nodes.index_get(id as i64)
-        let head = a.atoms.index_get(node.atom_id as i64)
-        let mut body = Buf.new()
-        if node.opcode != 0 { body.append("(") }
-        body.append(head)
-        for i in 0..node.child_len as i64 {
-            let child = a.children.index_get(node.child_start as i64 + i)
-            body.append(" " + (terms.get(child) ?? ""))
-        }
-        if node.opcode != 0 { body.append(")") }
-        let mut term = body.finish()
-        if node.child_len > 0 && node.scope_id == 0 && (counts.get(id) ?? 0) > 1 {
-            let name = "$kova.dag." + fmt_i64(bindings)
-            out.append("(let ((" + name + " " + term + ")) ")
-            term = name
-            bindings += 1
-        }
-        let _ = terms.insert(id, term)
+        if node.child_len == 0 || node.scope_id != 0 || (counts.get(id) ?? 0) <= 1 { continue }
+        let name = "$kova.dag." + fmt_i64(names.len())
+        out.append("(let ((" + name + " ")
+        emit_term(a, id, names, mut out)
+        out.append(")) ")
+        let _ = names.insert(id, name)
     }
-    out.append(terms.get(root) ?? "")
-    for i in 0..bindings { out.append(")") }
+    emit_term(a, root, names, mut out)
+    for i in 0..names.len() { out.append(")") }
     return Ok(out.finish())
 }

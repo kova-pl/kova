@@ -836,9 +836,14 @@ struct SmtFunDecl {
     ret_sort: String,
 }
 
+struct FormulaFragment {
+    term: String,
+    digest: String,
+}
+
 pub struct SmtScript {
     dag: FormulaArena,
-    fragments: DomainMap[String, String],
+    fragments: DomainMap[String, FormulaFragment],
     pub fallback_fragments: DomainVec[String],
     prefix: DomainVec[String],
     decl_index: DomainMap[String, i64],
@@ -859,7 +864,7 @@ impl SmtScript {
     pub fn new() -> SmtScript {
         return SmtScript {
             dag: FormulaArena.new(),
-            fragments: DomainMap[String, String].new(),
+            fragments: DomainMap[String, FormulaFragment].new(),
             fallback_fragments: DomainVec[String].new(),
             prefix: DomainVec[String].new(),
             decl_index: DomainMap[String, i64].new(),
@@ -903,17 +908,19 @@ impl SmtScript {
         self.params.drop()
     }
 
-    fn formula(self, text: String) -> String {
-        if let Some(rendered) = self.fragments.get(text) { return rendered }
-        if self.fragments.len() >= 262144 { return text }
-        let rendered = parse_formula(self.dag, text) catch {
-            self.fallback_fragments.push(text)
-            let _ = self.fragments.insert(text, text)
-            return text
+    fn formula(self, text: String) -> FormulaFragment {
+        if let Some(fragment) = self.fragments.get(text) { return fragment }
+        if self.fragments.len() >= 262144 { return FormulaFragment { term: text, digest: blake3_hex(text) } }
+        if let Ok(root) = parse_formula(self.dag, text) {
+            let term = render_formula(self.dag, root) catch { text }
+            let fragment = FormulaFragment { term: term, digest: self.dag.nodes.index_get(root as i64).structural_hash }
+            let _ = self.fragments.insert(text, fragment)
+            return fragment
         }
-        let term = render_formula(self.dag, rendered) catch { text }
-        let _ = self.fragments.insert(text, term)
-        return term
+        self.fallback_fragments.push(text)
+        let opaque = FormulaFragment { term: text, digest: blake3_hex("opaque:" + text) }
+        let _ = self.fragments.insert(text, opaque)
+        return opaque
     }
 
     fn conflict(self, name: String) -> void {
@@ -1013,14 +1020,14 @@ impl SmtScript {
         if expr == "true" { return }
         let term = self.formula(expr)
         let prior = self.prefix.last() ?? blake3_hex("assert-prefix-v1")
-        self.prefix.push(blake3_hex(frame(prior) + frame(blake3_hex(term))))
-        self.asserts.push(term)
+        self.prefix.push(blake3_hex(frame(prior) + frame(term.digest)))
+        self.asserts.push(term.term)
     }
 
     pub fn formula_digest(self, count: i64, goal: String, theory_digest: String) -> String {
         let limit = if count < 0 || count > self.prefix.len() { self.prefix.len() } else { count }
         let prefix = self.prefix.get(limit - 1) ?? blake3_hex("assert-prefix-v1")
-        return blake3_hex(frame(prefix) + frame(blake3_hex(self.formula(goal))) + frame(theory_digest))
+        return blake3_hex(frame(prefix) + frame(self.formula(goal).digest) + frame(theory_digest))
     }
 
     pub fn add_param(self, info: SmtParamInfo) -> void {
@@ -1150,7 +1157,7 @@ impl SmtScript {
             i += 1
         }
         if display { out = out + "; Verification condition (unsat => proved, sat => counterexample)\n" }
-        out = out + "(assert (not " + self.formula(goal_expr) + "))\n"
+        out = out + "(assert (not " + self.formula(goal_expr).term + "))\n"
         out = out + "(check-sat)\n"
         return out
     }

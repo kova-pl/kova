@@ -2,6 +2,9 @@ package dag_test
 
 import stage1.verify.smt_emit.{SmtScript}
 import stage1.verify.smt_dag.{FormulaArena, parse_formula, render_formula}
+import stage1.storage.vec.{DomainVec}
+import stage1.verify.smt_emit.{SmtParamInfo}
+import stage1.verify.z3_runner.{z3_run_smt2, VERIFY_STATUS_PROVED}
 import std.text.{contains}
 
 @test("repeated typed terms share nodes and deterministic lets")
@@ -61,4 +64,22 @@ fn arithmetic() {
         assert_eq(s.asserts.len(), 2)
         s.destroy()
     }
+}
+
+@test("indexed arithmetic preserves signedness and width under sharing")
+fn differential() {
+    let a = FormulaArena.new()
+    defer a.destroy()
+    let params = DomainVec[SmtParamInfo].new()
+    defer params.drop()
+    let x = "((_ sign_extend 8) (bvadd x y))"
+    let expr = "(bvmul " + x + " " + x + ")"
+    let id = parse_formula(a, expr) catch { assert(false); return }
+    let term = render_formula(a, id) catch { assert(false); return }
+    assert(contains(term, "(let "))
+    let script = "(set-logic QF_BV)\n(declare-const x (_ BitVec 8))\n(declare-const y (_ BitVec 8))\n" +
+        "(assert (distinct " + expr + " " + term + "))\n(check-sat)\n"
+    let result = z3_run_smt2("z3", script, false, params, 2000)
+    defer result.destroy()
+    assert_eq(result.status, VERIFY_STATUS_PROVED)
 }
