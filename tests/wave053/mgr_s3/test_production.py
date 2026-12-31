@@ -89,6 +89,8 @@ MUTANTS = [
 # Break the concrete call sites while leaving the proved functions intact.
 # Require a specific failed assertion or test result at the witness.
 RUNTIME_MUTANTS = [
+    ("io/manager_transfer", "let mut node = unsafe { *head }", "let mut node: i64 = 0",
+     "dma", "orphan_across_workers: missing completion"),
     ("mem/scope_arena", "scope_rewind(mut *st)", "(*st).completed_used = 0",
      "arena", "(arena_history): assertion failed"),
     ("mem/object_pool", "(*saved).index, (*saved).previous)", "(*saved).index, 3)",
@@ -264,6 +266,18 @@ pub fn duplicate(l: LimitModel) -> LimitModel {
                     for row in failures:
                         self.assertTrue(row["goal"].startswith("ensures"), row["goal"])
                         self.assertTrue(row["counterexample"])
+
+    def test_runtime(self):
+        env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(ROOT / "std"))
+        for test in sorted(Path(__file__).parent.glob("*_test.kova")):
+            with self.subTest(fixture=test.name):
+                result = subprocess.run([KOVA, "test", test.resolve()], cwd=ROOT, env=env,
+                                        capture_output=True, text=True, timeout=300)
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output[-1200:])
+                self.assertIn("[PASS]", output)
+                if test.name == "dma_test.kova":
+                    self.assertIn("[PASS] orphan_across_workers", output)
 
     def test_runtime_mutations(self):
         with tempfile.TemporaryDirectory() as directory:

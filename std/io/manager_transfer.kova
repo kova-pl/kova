@@ -1,6 +1,6 @@
 //! A submitted buffer lives in a stable completion node. The adapter can
 //! move its unique transfer to any worker before kernel submission. Should
-//! it abandon that owner, the dropping worker inherits the final receipt.
+//! it abandon that owner, any worker can deliver the final receipt.
 package std.io
 
 import rt.atomic.{atomic_exchange_u64, atomic_store_u64}
@@ -13,8 +13,14 @@ struct DmaOwner {
     buffer: ArenaDmaBuffer,
 }
 
-@thread_local
-let mut dma_orphans: i64 = 0
+// Process lifetime. Every link and the head are protected by the same
+// chunk gate. Nodes are detached before running destructors or unpinning.
+@no_suspend
+extern "C" fn kova_mem_dma_orphans() -> *mut i64
+@no_suspend
+extern "C" fn keel_mem_lock_chunks()
+@no_suspend
+extern "C" fn keel_mem_unlock_chunks()
 
 @inline(always) @pure @no_suspend
 @manager_exit_lemma(kind: "complete", owner: "operation")
@@ -24,26 +30,32 @@ fn dma_matches(operation: u64, receipt: u64) -> bool {
     return receipt == operation
 }
 
-// No allocation, yield or user code during handoff. Only the adapter thread
-// that inherited the orphan can take it from this fallback list.
+// Only the links are touched under the lock. Worker retirement has no
+// effect on the registry, and taking the last receipt leaves an empty list.
 @no_suspend
 fn dma_abandon(node: i64) {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let head = unsafe { kova_mem_dma_orphans() }
     unsafe {
         let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](node))
-        (*entry).next = dma_orphans
-        dma_orphans = node
+        (*entry).next = *head
+        *head = node
     }
 }
 
 @no_suspend
 fn dma_take_orphan(receipt: DmaCompletion) -> i64 {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let head = unsafe { kova_mem_dma_orphans() }
     let mut previous: i64 = 0
-    let mut node = dma_orphans
+    let mut node = unsafe { *head }
     while node != 0 {
         unsafe {
             let entry = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](node))
             if dma_matches((*entry).operation, receipt.operation) {
-                if previous == 0 { dma_orphans = (*entry).next }
+                if previous == 0 { *head = (*entry).next }
                 else {
                     let prev = ptr.from_addr[*mut DmaOwner](builtin.lossy_to[usize](previous))
                     (*prev).next = (*entry).next

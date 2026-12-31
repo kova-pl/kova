@@ -1,7 +1,8 @@
 package manager_dma_test
 
 import std.io.{ArenaDmaBuffer, DmaTransfer, IoErr, kova_arena_dma_final_completion}
-import std.mem.{ArenaMgr, ByteSize, __arena_handle}
+import std.mem.{ArenaMgr, ByteSize, __arena_handle, __arena_from_handle}
+import std.sync.atomic.{SyncAtomicU64, SyncMemoryOrder}
 import std.task.{TaskMgr}
 import std.time.{Deadline}
 
@@ -80,4 +81,48 @@ fn cross_worker() {
     }).is_ok())
     assert(mgr.join(Deadline.none()))
     assert_eq(pins(arena), 0)
+}
+
+extern "C" fn kova_core_os_thread_id() -> u64
+
+@test("orphan survives the submitting worker and completes on a different worker")
+fn orphan_across_workers() -> Result[void, String] {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    defer arena.destroy()
+    let sender = TaskMgr.isolated(1, 4)
+    let receiver = TaskMgr.isolated(1, 4)
+    defer receiver.destroy()
+    let operation = SyncAtomicU64.new(0)
+    let origin = SyncAtomicU64.new(0)
+    let op = operation.retain()
+    let tid = origin.retain()
+    // The parent retains the arena through both joins.
+    let handle = __arena_handle(arena)
+    assert(sender.spawn(move || {
+        let buf = ArenaDmaBuffer.allocate(__arena_from_handle(handle), 64) catch { assert(false); return }
+        let owner = (move buf).submit()
+        let id = owner.operation_id()
+        drop(move owner)
+        assert(tid.store(unsafe { kova_core_os_thread_id() }, .Release).is_ok())
+        assert(op.store(id, .Release).is_ok())
+    }).is_ok())
+    assert(sender.join(Deadline.none()))
+    sender.destroy()
+    assert_eq(pins(arena), 1)
+    let id = operation.load(.Acquire) catch { return Err("missing operation") }
+    let first = origin.load(.Acquire) catch { return Err("missing worker") }
+    assert(id != 0 && first != 0)
+    let completed = SyncAtomicU64.new(0)
+    let result = completed.retain()
+    assert(receiver.spawn(move || {
+        let second = unsafe { kova_core_os_thread_id() }
+        let done = unsafe { kova_arena_dma_final_completion(id) }
+        if second != first && DmaTransfer.complete_orphan(done) && !DmaTransfer.complete_orphan(done) {
+            assert(result.store(1, .Release).is_ok())
+        }
+    }).is_ok())
+    assert(receiver.join(Deadline.none()))
+    if (completed.load(.Acquire) catch { 0 }) != 1 { return Err("orphan_across_workers: missing completion") }
+    assert_eq(pins(arena), 0)
+    return Ok(void)
 }
