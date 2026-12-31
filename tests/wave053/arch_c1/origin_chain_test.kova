@@ -1,0 +1,253 @@
+//! KOV-2173: DiagnosticOriginChain formatting, JSON roundtrip, and depth cap tests.
+package wave053_arch_c1_origin_chain_test
+
+import stage1.diagnostics.origin.{
+    DIAGNOSTIC_ORIGIN_DEFAULT_MAX_DEPTH,
+    DiagnosticOriginChain,
+    diagnostic_origin_chain_from_json,
+    diagnostic_origin_chain_json,
+    diagnostic_origin_chain_new,
+    diagnostic_origin_chain_push,
+    diagnostic_origin_chain_render,
+    diagnostic_origin_chain_render_with_files,
+    diagnostic_origin_chain_single,
+    diagnostic_origin_chain_try_with_cap,
+    diagnostic_origin_chain_with_cap,
+    diagnostic_origin_frame_with_file,
+}
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.storage.vec.{DomainVec}
+import stage1.runtime_abi.{str_len, str_at, str_slice}
+
+fn origin_span(file_id: u16, line: u32, col: u16) -> AstSpan {
+    return AstSpan {
+        tok_start: 10, tok_end: 18, file_id: file_id, col: col, line: line,
+    }
+}
+
+fn origin_args(values: String) -> DomainVec[String] {
+    let args = DomainVec[String].new()
+    if values != "" {
+        let mut start: i64 = 0
+        let mut index: i64 = 0
+        let length = str_len(values)
+        while index <= length {
+            if index == length || str_at(values, index) == 44 {
+                let item = if index > start { str_slice(values, start, index) } else { "" }
+                if item != "" { args.push(item) }
+                start = index + 1
+            }
+            index += 1
+        }
+    }
+    return args
+}
+
+fn origin_single_frame_json() -> String {
+    let chain = diagnostic_origin_chain_single(
+        "dep.generics",
+        "identity",
+        origin_span(2, 12, 5),
+        origin_args("i64,dep.Item"),
+        "/workspace/dep/generics.kova",
+        4,
+    )
+    defer chain.destroy()
+    return diagnostic_origin_chain_json(chain)
+}
+
+@test("origin chain renders deterministic human instantiation chain")
+fn test_origin_chain_render() {
+    let files = DomainVec[String].new()
+    files.push("main.kova")
+    files.push("dep/lib.kova")
+    let mut chain = diagnostic_origin_chain_new()
+    let outer = diagnostic_origin_frame_with_file(
+        "dep.generics",
+        "boxed",
+        origin_span(1, 21, 7),
+        origin_args("dep.Item"),
+        "",
+    )
+    let inner = diagnostic_origin_frame_with_file(
+        "app.main",
+        "run",
+        origin_span(0, 4, 3),
+        origin_args(""),
+        "",
+    )
+    assert(diagnostic_origin_chain_push(chain, outer))
+    assert(diagnostic_origin_chain_push(chain, inner))
+    let rendered = diagnostic_origin_chain_render_with_files(chain, files)
+    assert_eq(
+        rendered,
+        "in instantiation of boxed[dep.Item] from dep.generics::boxed at dep/lib.kova:21:7\n" +
+        "in instantiation of run from app.main::run at main.kova:4:3",
+    )
+    chain.destroy()
+    files.destroy()
+}
+
+@test("origin chain JSON roundtrips all frame fields")
+fn test_origin_chain_json_roundtrip() {
+    let json = origin_single_frame_json()
+    assert(str_contains(json, "\"schema\":\"kova.diagnostic.origin-chain.v1\""))
+    assert(str_contains(json, "\"generic_args\":[\"i64\",\"dep.Item\"]"))
+    assert(str_contains(json, "\"file_path\":\"/workspace/dep/generics.kova\""))
+    let decoded = diagnostic_origin_chain_from_json(json) catch {
+        assert(false)
+        return
+    }
+    assert_eq(decoded.frames.len(), 1)
+    let frame = decoded.frames.index_get(0)
+    assert_eq(frame.package_id, "dep.generics")
+    assert_eq(frame.symbol_name, "identity")
+    assert_eq(frame.span.file_id, 2)
+    assert_eq(frame.span.line, 12)
+    assert_eq(frame.span.col, 5)
+    assert_eq(frame.span.tok_start, 10)
+    assert_eq(frame.span.tok_end, 18)
+    assert_eq(frame.generic_args.len(), 2)
+    assert_eq(frame.generic_args.index_get(0), "i64")
+    assert_eq(frame.generic_args.index_get(1), "dep.Item")
+    assert_eq(frame.file_path, "/workspace/dep/generics.kova")
+    assert_eq(diagnostic_origin_chain_json(decoded), json)
+    decoded.destroy()
+}
+
+@test("origin chain depth cap truncates deterministically")
+fn test_origin_chain_depth_cap() {
+    let mut chain = diagnostic_origin_chain_with_cap(2)
+    assert(diagnostic_origin_chain_push(chain, diagnostic_origin_frame_with_file(
+        "pkg.one", "f1", origin_span(0, 1, 1), origin_args(""), "one.kova")))
+    assert(diagnostic_origin_chain_push(chain, diagnostic_origin_frame_with_file(
+        "pkg.two", "f2", origin_span(0, 2, 2), origin_args("i64"), "two.kova")))
+    assert(!diagnostic_origin_chain_push(chain, diagnostic_origin_frame_with_file(
+        "pkg.three", "f3", origin_span(0, 3, 3), origin_args(""), "three.kova")))
+    assert(!diagnostic_origin_chain_push(chain, diagnostic_origin_frame_with_file(
+        "pkg.four", "f4", origin_span(0, 4, 4), origin_args(""), "four.kova")))
+    assert_eq(chain.frames.len(), 2)
+    assert_eq(chain.truncated, 2)
+    assert_eq(chain.max_depth, 2)
+    let json = diagnostic_origin_chain_json(chain)
+    assert(str_contains(json, "\"truncated_frames\":2"))
+    let decoded = diagnostic_origin_chain_from_json(json) catch {
+        chain.destroy()
+        assert(false)
+        return
+    }
+    assert_eq(decoded.frames.len(), 2)
+    assert_eq(decoded.truncated, 2)
+    assert_eq(decoded.max_depth, 2)
+    let rendered = diagnostic_origin_chain_render(decoded)
+    assert(str_contains(rendered, "in instantiation chain truncated: 2 frame(s) omitted at depth limit 2"))
+    assert_eq(DIAGNOSTIC_ORIGIN_DEFAULT_MAX_DEPTH, 8)
+    decoded.destroy()
+    chain.destroy()
+}
+
+@test("origin chain JSON decoder enforces max_depth regardless of field order")
+fn test_origin_chain_json_enforces_max_depth() {
+    match diagnostic_origin_chain_try_with_cap(0) {
+        Ok(c) => { c.destroy(); assert(false) },
+        Err(_) => { assert(true) },
+    }
+    match diagnostic_origin_chain_try_with_cap(-2) {
+        Ok(c) => { c.destroy(); assert(false) },
+        Err(_) => { assert(true) },
+    }
+    let bad_cap = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"max_depth\":0,\"truncated_frames\":0,\"frames\":[]}"
+    match diagnostic_origin_chain_from_json(bad_cap) {
+        Ok(c) => { c.destroy(); assert(false) },
+        Err(_) => { assert(true) },
+    }
+    let neg_trunc = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"max_depth\":2,\"truncated_frames\":-1,\"frames\":[]}"
+    match diagnostic_origin_chain_from_json(neg_trunc) {
+        Ok(c) => { c.destroy(); assert(false) },
+        Err(_) => { assert(true) },
+    }
+    let frames_json =
+        "[{\"package_id\":\"p1\",\"symbol_name\":\"f1\",\"span\":{\"file_id\":0,\"tok_start\":1,\"tok_end\":2,\"line\":1,\"col\":1},\"generic_args\":[\"T\"],\"file_path\":\"a.kova\"}," +
+        "{\"package_id\":\"p2\",\"symbol_name\":\"f2\",\"span\":{\"file_id\":0,\"tok_start\":3,\"tok_end\":4,\"line\":2,\"col\":1},\"generic_args\":[\"U\"],\"file_path\":\"b.kova\"}," +
+        "{\"package_id\":\"p3\",\"symbol_name\":\"f3\",\"span\":{\"file_id\":0,\"tok_start\":5,\"tok_end\":6,\"line\":3,\"col\":1},\"generic_args\":[\"V\"],\"file_path\":\"c.kova\"}]"
+    let cap_first = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"max_depth\":2,\"truncated_frames\":0,\"frames\":" + frames_json + "}"
+    let frames_first = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"frames\":" + frames_json + ",\"truncated_frames\":0,\"max_depth\":2}"
+    let truncated_last = "{\"schema\":\"kova.diagnostic.origin-chain.v1\",\"max_depth\":2,\"frames\":" + frames_json + ",\"truncated_frames\":0}"
+    let c1 = diagnostic_origin_chain_from_json(cap_first) catch {
+        assert(false)
+        return
+    }
+    let c2 = diagnostic_origin_chain_from_json(frames_first) catch {
+        c1.destroy()
+        assert(false)
+        return
+    }
+    let c3 = diagnostic_origin_chain_from_json(truncated_last) catch {
+        c1.destroy()
+        c2.destroy()
+        assert(false)
+        return
+    }
+    assert_eq(c1.frames.len(), 2)
+    assert_eq(c1.truncated, 1)
+    assert_eq(c2.frames.len(), 2)
+    assert_eq(c2.truncated, 1)
+    assert_eq(c3.frames.len(), 2)
+    assert_eq(c3.truncated, 1)
+    assert_eq(c1.frames.index_get(0).package_id, "p1")
+    assert_eq(c2.frames.index_get(1).package_id, "p2")
+    assert_eq(diagnostic_origin_chain_json(c1), diagnostic_origin_chain_json(c2))
+    assert_eq(diagnostic_origin_chain_json(c1), diagnostic_origin_chain_json(c3))
+    c1.destroy()
+    c2.destroy()
+    c3.destroy()
+}
+
+@test("origin chain JSON escapes quotes, backslashes, and control chars")
+fn test_origin_chain_json_escaping() {
+    let args = DomainVec[String].new()
+    args.push("Key\"Val\\1\n\t")
+    let chain = diagnostic_origin_chain_single(
+        "dep.\"quoted\"",
+        "fn\\name",
+        origin_span(1, 7, 3),
+        args,
+        "C:\\ws\\a \"b\".kova",
+        4,
+    )
+    defer chain.destroy()
+    let encoded = diagnostic_origin_chain_json(chain)
+    let decoded = diagnostic_origin_chain_from_json(encoded) catch {
+        assert(false)
+        return
+    }
+    let frame = decoded.frames.index_get(0)
+    assert_eq(frame.package_id, "dep.\"quoted\"")
+    assert_eq(frame.symbol_name, "fn\\name")
+    assert_eq(frame.generic_args.index_get(0), "Key\"Val\\1\n\t")
+    assert_eq(frame.file_path, "C:\\ws\\a \"b\".kova")
+    assert_eq(diagnostic_origin_chain_json(decoded), encoded)
+    decoded.destroy()
+}
+
+fn str_contains(haystack: String, needle: String) -> bool {
+    let hay_len = str_len(haystack)
+    let needle_len = str_len(needle)
+    if needle_len == 0 { return true }
+    if needle_len > hay_len { return false }
+    let mut index: i64 = 0
+    while index + needle_len <= hay_len {
+        let mut offset: i64 = 0
+        let mut matched = true
+        while offset < needle_len {
+            if str_at(haystack, index + offset) != str_at(needle, offset) {
+                matched = false
+                break
+            }
+            offset += 1
+        }
+        if matched { return true }
+        index += 1
+    }
+    return false
+}

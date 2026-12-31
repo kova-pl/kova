@@ -5,6 +5,11 @@ package kova_stage1
 
 import runtime_abi
 import std.process.{env_get}
+import stage1.diagnostics.origin.{
+    diagnostic_origin_chain_from_json,
+    diagnostic_origin_chain_primary_span,
+    diagnostic_origin_chain_render_with_files,
+}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint, diagnostic_hint_suffix}
 import kova_syntax_arena
 import kova_syntax_decl
@@ -1580,11 +1585,44 @@ fn dag_extract_source_line(content: String, target_line: i64) -> String {
     return ""
 }
 
+fn dag_origin_primary_span(origin_json: String) -> Option[AstSpan] {
+    if origin_json == "" { return None }
+    match diagnostic_origin_chain_from_json(origin_json) {
+        Ok(chain) => {
+            let span = diagnostic_origin_chain_primary_span(chain)
+            chain.destroy()
+            return span
+        },
+        Err(_) => { return None },
+    }
+}
+
+fn dag_format_origin_suffix(db: QueryDb, d: HirDiag) -> String {
+    if d.origin == "" { return "" }
+    let chain = diagnostic_origin_chain_from_json(d.origin) catch { return "" }
+    let files = DomainVec[String].with_capacity(db.files.len())
+    let mut i: i64 = 0
+    while i < db.files.len() {
+        files.push(db.files.index_get(i).path)
+        i += 1
+    }
+    let rendered = diagnostic_origin_chain_render_with_files(chain, files)
+    files.destroy()
+    chain.destroy()
+    if rendered == "" { return "" }
+    return "\n" + rendered
+}
+
 pub fn dag_format_diagnostic(db: QueryDb, rec: PkgRecord, hir: TypedHir, d: HirDiag) -> String {
-    let eff_span = if hir_is_synthetic_span(d.span) {
+    let mut eff_span = if hir_is_synthetic_span(d.span) {
         hir.resolve_synthetic_origin(d.span) ?? { d.span }
     } else {
         d.span
+    }
+    if d.origin != "" && (eff_span.line == 0 || hir_is_synthetic_span(eff_span)) {
+        if let Some(origin_span) = dag_origin_primary_span(d.origin) {
+            eff_span = origin_span
+        }
     }
     let dfid = builtin.to[i64](eff_span.file_id)
     let mut file_path = ""
@@ -1606,9 +1644,10 @@ pub fn dag_format_diagnostic(db: QueryDb, rec: PkgRecord, hir: TypedHir, d: HirD
     let col = if has_exact_file && eff_span.col > 0 { builtin.to[i64](eff_span.col) } else { 1 }
     let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
     let header = file_path + ":" + hir_fmt_i64(line) + ":" + hir_fmt_i64(col) + ": " + sev + "[" + d.code + "]: " + d.msg
-    if !has_exact_file || str_eq(file_content, "") { return header }
+    let origin_sfx = dag_format_origin_suffix(db, d)
+    if !has_exact_file || str_eq(file_content, "") { return header + origin_sfx }
     let src_line = dag_extract_source_line(file_content, line)
-    if str_eq(src_line, "") { return header }
+    if str_eq(src_line, "") { return header + origin_sfx }
     let line_num_str = hir_fmt_i64(line)
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
@@ -1632,7 +1671,7 @@ pub fn dag_format_diagnostic(db: QueryDb, rec: PkgRecord, hir: TypedHir, d: HirD
         ci += 1
     }
     buf_push_byte(b, 94)
-    return copy_string(buf_as_str(b))
+    return copy_string(buf_as_str(b)) + origin_sfx
 }
 
 // ── Top-Level Parallel DAG Incremental Executor ───────────────────────────────

@@ -1,0 +1,521 @@
+//! KOV-2173: Cross-package generic diagnostic origin chains.
+//!
+//! The chain is an immutable-value record after construction: frames are only
+//! appended through a bounded builder whose depth cap prevents runaway generic
+//! instantiation stacks. JSON output is a single object compatible with the
+//! `--format=agent` diagnostic envelope (unknown fields are ignored by the
+//! agent compactor).
+package stage1.diagnostics.origin
+
+import stage1.storage.vec.{DomainVec}
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.runtime_abi.{buf_new, buf_push_str, buf_as_str, buf_free}
+import std.fmt.{fmt_i64}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.{copy_string}
+
+pub const DIAGNOSTIC_ORIGIN_SCHEMA: String = "kova.diagnostic.origin-chain.v1"
+pub const DIAGNOSTIC_ORIGIN_DEFAULT_MAX_DEPTH: i64 = 8
+
+pub struct InstantiationFrame {
+    pub package_id: String,
+    pub symbol_name: String,
+    pub span: AstSpan,
+    pub generic_args: DomainVec[String],
+    pub file_path: String = "",
+}
+
+pub struct DiagnosticOriginChain {
+    pub frames: DomainVec[InstantiationFrame],
+    pub max_depth: i64 = DIAGNOSTIC_ORIGIN_DEFAULT_MAX_DEPTH,
+    pub truncated: i64 = 0,
+}
+
+pub fn diagnostic_origin_chain_new() -> DiagnosticOriginChain {
+    return DiagnosticOriginChain {
+        frames: DomainVec[InstantiationFrame].new(),
+        max_depth: DIAGNOSTIC_ORIGIN_DEFAULT_MAX_DEPTH,
+        truncated: 0,
+    }
+}
+
+pub fn diagnostic_origin_chain_with_cap(max_depth: i64) -> DiagnosticOriginChain {
+    let cap = if max_depth <= 0 { 1 } else { max_depth }
+    return DiagnosticOriginChain {
+        frames: DomainVec[InstantiationFrame].new(),
+        max_depth: cap,
+        truncated: 0,
+    }
+}
+
+pub fn diagnostic_origin_chain_try_with_cap(max_depth: i64) -> Result[DiagnosticOriginChain, String] {
+    if max_depth <= 0 {
+        return Err(poc_decode_error("max_depth must be positive"))
+    }
+    return Ok(DiagnosticOriginChain {
+        frames: DomainVec[InstantiationFrame].new(),
+        max_depth: max_depth,
+        truncated: 0,
+    })
+}
+
+pub fn diagnostic_origin_frame(
+    package_id: String,
+    symbol_name: String,
+    span: AstSpan,
+    generic_args: DomainVec[String],
+) -> InstantiationFrame {
+    return InstantiationFrame {
+        package_id: package_id,
+        symbol_name: symbol_name,
+        span: span,
+        generic_args: generic_args,
+        file_path: "",
+    }
+}
+
+pub fn diagnostic_origin_frame_with_file(
+    package_id: String,
+    symbol_name: String,
+    span: AstSpan,
+    generic_args: DomainVec[String],
+    file_path: String,
+) -> InstantiationFrame {
+    return InstantiationFrame {
+        package_id: package_id,
+        symbol_name: symbol_name,
+        span: span,
+        generic_args: generic_args,
+        file_path: file_path,
+    }
+}
+
+pub fn diagnostic_origin_frame_destroy(frame: InstantiationFrame) -> void {
+    frame.generic_args.destroy()
+}
+
+/// Consume `frame`. Returns false when the bounded depth cap drops it.
+pub fn diagnostic_origin_chain_push(
+    mut chain: DiagnosticOriginChain,
+    frame: InstantiationFrame,
+) -> bool {
+    if chain.max_depth <= 0 || chain.frames.len() >= chain.max_depth {
+        frame.generic_args.destroy()
+        chain.truncated += 1
+        return false
+    }
+    chain.frames.push(frame)
+    return true
+}
+
+/// Build a one-shot chain carrying a single instantiation frame.
+pub fn diagnostic_origin_chain_single(
+    package_id: String,
+    symbol_name: String,
+    span: AstSpan,
+    generic_args: DomainVec[String],
+    file_path: String,
+    max_depth: i64,
+) -> DiagnosticOriginChain {
+    let mut chain = diagnostic_origin_chain_with_cap(max_depth)
+    let frame = diagnostic_origin_frame_with_file(package_id, symbol_name, span, generic_args, file_path)
+    let _inserted = diagnostic_origin_chain_push(chain, frame)
+    return chain
+}
+
+pub fn diagnostic_origin_chain_depth(chain: DiagnosticOriginChain) -> i64 {
+    return chain.frames.len()
+}
+
+pub fn diagnostic_origin_chain_is_truncated(chain: DiagnosticOriginChain) -> bool {
+    return chain.truncated > 0
+}
+
+pub fn diagnostic_origin_chain_primary_span(chain: DiagnosticOriginChain) -> Option[AstSpan] {
+    if chain.frames.len() == 0 { return None }
+    return Some(chain.frames.index_get(chain.frames.len() - 1).span)
+}
+
+fn poc_span_line(span: AstSpan) -> i64 {
+    if span.line == 0 { return 1 }
+    return builtin.to[i64](span.line)
+}
+
+fn poc_span_col(span: AstSpan) -> i64 {
+    if span.col == 0 { return 1 }
+    return builtin.to[i64](span.col)
+}
+
+fn poc_frame_symbol(frame: InstantiationFrame) -> String {
+    if frame.generic_args.len() == 0 { return frame.symbol_name }
+    let buffer = buf_new()
+    defer buf_free(buffer)
+    buf_push_str(buffer, frame.symbol_name)
+    buf_push_str(buffer, "[")
+    let mut index: i64 = 0
+    while index < frame.generic_args.len() {
+        if index > 0 { buf_push_str(buffer, ", ") }
+        buf_push_str(buffer, frame.generic_args.index_get(index))
+        index += 1
+    }
+    buf_push_str(buffer, "]")
+    return copy_string(buf_as_str(buffer))
+}
+
+fn poc_frame_file(frame: InstantiationFrame, file_paths: DomainVec[String]) -> String {
+    if frame.file_path != "" { return frame.file_path }
+    let file_id = builtin.to[i64](frame.span.file_id)
+    if file_id >= 0 && file_id < file_paths.len() {
+        let path = file_paths.index_get(file_id)
+        if path != "" { return path }
+    }
+    return "<file:" + fmt_i64(file_id) + ">"
+}
+
+pub fn diagnostic_origin_frame_file(frame: InstantiationFrame, file_paths: DomainVec[String]) -> String {
+    return poc_frame_file(frame, file_paths)
+}
+
+pub fn diagnostic_origin_frame_render(frame: InstantiationFrame) -> String {
+    let empty = DomainVec[String].new()
+    defer empty.destroy()
+    return diagnostic_origin_frame_render_with_files(frame, empty)
+}
+
+pub fn diagnostic_origin_frame_render_with_files(
+    frame: InstantiationFrame,
+    file_paths: DomainVec[String],
+) -> String {
+    let buffer = buf_new()
+    defer buf_free(buffer)
+    buf_push_str(buffer, "in instantiation of ")
+    buf_push_str(buffer, poc_frame_symbol(frame))
+    buf_push_str(buffer, " from ")
+    buf_push_str(buffer, frame.package_id)
+    buf_push_str(buffer, "::")
+    buf_push_str(buffer, frame.symbol_name)
+    buf_push_str(buffer, " at ")
+    buf_push_str(buffer, poc_frame_file(frame, file_paths))
+    buf_push_str(buffer, ":")
+    buf_push_str(buffer, fmt_i64(poc_span_line(frame.span)))
+    buf_push_str(buffer, ":")
+    buf_push_str(buffer, fmt_i64(poc_span_col(frame.span)))
+    return copy_string(buf_as_str(buffer))
+}
+
+pub fn diagnostic_origin_chain_render(chain: DiagnosticOriginChain) -> String {
+    let empty = DomainVec[String].new()
+    defer empty.destroy()
+    return diagnostic_origin_chain_render_with_files(chain, empty)
+}
+
+pub fn diagnostic_origin_chain_render_with_files(
+    chain: DiagnosticOriginChain,
+    file_paths: DomainVec[String],
+) -> String {
+    let buffer = buf_new()
+    defer buf_free(buffer)
+    let mut index: i64 = 0
+    while index < chain.frames.len() {
+        if index > 0 { buf_push_str(buffer, "\n") }
+        buf_push_str(buffer, diagnostic_origin_frame_render_with_files(
+            chain.frames.index_get(index), file_paths))
+        index += 1
+    }
+    if chain.truncated > 0 {
+        if index > 0 { buf_push_str(buffer, "\n") }
+        buf_push_str(buffer, "in instantiation chain truncated: ")
+        buf_push_str(buffer, fmt_i64(chain.truncated))
+        buf_push_str(buffer, " frame(s) omitted at depth limit ")
+        buf_push_str(buffer, fmt_i64(chain.max_depth))
+    }
+    return copy_string(buf_as_str(buffer))
+}
+
+fn poc_push_span_json(mut json: JsonBuilder, span: AstSpan) -> void {
+    json.begin_field_object("span")
+    json.field_i64("file_id", builtin.to[i64](span.file_id))
+    json.field_i64("tok_start", builtin.to[i64](span.tok_start))
+    json.field_i64("tok_end", builtin.to[i64](span.tok_end))
+    json.field_i64("line", builtin.to[i64](span.line))
+    json.field_i64("col", builtin.to[i64](span.col))
+    json.end_object()
+}
+
+fn poc_push_frame_fields(mut json: JsonBuilder, frame: InstantiationFrame, file_path: String) -> void {
+    json.field_str("package_id", frame.package_id)
+    json.field_str("symbol_name", frame.symbol_name)
+    poc_push_span_json(mut json, frame.span)
+    json.begin_field_array("generic_args")
+    let mut index: i64 = 0
+    while index < frame.generic_args.len() {
+        json.elem_str(frame.generic_args.index_get(index))
+        index += 1
+    }
+    json.end_array()
+    json.field_str("file_path", file_path)
+}
+
+pub fn diagnostic_origin_frame_json(frame: InstantiationFrame) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    poc_push_frame_fields(mut json, frame, frame.file_path)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn diagnostic_origin_chain_json(chain: DiagnosticOriginChain) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", DIAGNOSTIC_ORIGIN_SCHEMA)
+    json.field_i64("max_depth", chain.max_depth)
+    json.field_i64("truncated_frames", chain.truncated)
+    json.begin_field_array("frames")
+    let mut index: i64 = 0
+    while index < chain.frames.len() {
+        let frame = chain.frames.index_get(index)
+        json.begin_object()
+        poc_push_frame_fields(mut json, frame, frame.file_path)
+        json.end_object()
+        index += 1
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+pub fn diagnostic_origin_chain_json_with_files(chain: DiagnosticOriginChain, file_paths: DomainVec[String]) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("schema", DIAGNOSTIC_ORIGIN_SCHEMA)
+    json.field_i64("max_depth", chain.max_depth)
+    json.field_i64("truncated_frames", chain.truncated)
+    json.begin_field_array("frames")
+    let mut index: i64 = 0
+    while index < chain.frames.len() {
+        let frame = chain.frames.index_get(index)
+        json.begin_object()
+        poc_push_frame_fields(mut json, frame, poc_frame_file(frame, file_paths))
+        json.end_object()
+        index += 1
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+fn poc_decode_error(message: String) -> String {
+    return "diagnostic origin chain: " + message
+}
+
+fn poc_unsupported_schema_error(schema: String) -> String {
+    return poc_decode_error("unsupported schema `" + schema + "`")
+}
+
+fn poc_decode_span(cursor: JsonCursor) -> Result[AstSpan, String] {
+    cursor.expect_object_start() catch { return Err(poc_decode_error("invalid span object")) }
+    let mut span = AstSpan {
+        tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0,
+    }
+    while true {
+        let field = cursor.next_object_field() catch { return Err(poc_decode_error("invalid span field")) }
+        let Some(key) = field else { break }
+        if key == "file_id" {
+            let value = cursor.read_i64() catch { return Err(poc_decode_error("invalid span file_id")) }
+            span.file_id = builtin.truncate[u16](value)
+        } else if key == "tok_start" {
+            let value = cursor.read_i64() catch { return Err(poc_decode_error("invalid span tok_start")) }
+            span.tok_start = builtin.truncate[u32](value)
+        } else if key == "tok_end" {
+            let value = cursor.read_i64() catch { return Err(poc_decode_error("invalid span tok_end")) }
+            span.tok_end = builtin.truncate[u32](value)
+        } else if key == "line" {
+            let value = cursor.read_i64() catch { return Err(poc_decode_error("invalid span line")) }
+            span.line = builtin.truncate[u32](value)
+        } else if key == "col" {
+            let value = cursor.read_i64() catch { return Err(poc_decode_error("invalid span col")) }
+            span.col = builtin.truncate[u16](value)
+        } else {
+            cursor.skip_value() catch { return Err(poc_decode_error("invalid span field value")) }
+        }
+    }
+    return Ok(span)
+}
+
+fn poc_decode_args(cursor: JsonCursor, out: DomainVec[String]) -> Result[void, String] {
+    cursor.expect_array_start() catch { return Err(poc_decode_error("invalid generic_args array")) }
+    while true {
+        let more = cursor.next_array_elem() catch { return Err(poc_decode_error("invalid generic_args element")) }
+        if !more { break }
+        let value = cursor.read_string() catch { return Err(poc_decode_error("generic_args entry is not a string")) }
+        out.push(value)
+    }
+    return Ok(void)
+}
+
+fn poc_decode_frame(cursor: JsonCursor) -> Result[InstantiationFrame, String] {
+    cursor.expect_object_start() catch { return Err(poc_decode_error("invalid frame object")) }
+    let mut package_id = ""
+    let mut symbol_name = ""
+    let mut span = AstSpan {
+        tok_start: 0, tok_end: 0, file_id: 0, col: 0, line: 0,
+    }
+    let args = DomainVec[String].new()
+    let mut file_path = ""
+    while true {
+        let field = cursor.next_object_field() catch {
+            args.destroy()
+            return Err(poc_decode_error("invalid frame field"))
+        }
+        let Some(key) = field else { break }
+        if key == "package_id" {
+            package_id = cursor.read_string() catch {
+                args.destroy()
+                return Err(poc_decode_error("invalid frame package_id"))
+            }
+        } else if key == "symbol_name" {
+            symbol_name = cursor.read_string() catch {
+                args.destroy()
+                return Err(poc_decode_error("invalid frame symbol_name"))
+            }
+        } else if key == "span" {
+            span = poc_decode_span(cursor) catch error {
+                args.destroy()
+                return Err(error)
+            }
+        } else if key == "generic_args" {
+            poc_decode_args(cursor, args) catch error {
+                args.destroy()
+                return Err(error)
+            }
+        } else if key == "file_path" {
+            file_path = cursor.read_string() catch {
+                args.destroy()
+                return Err(poc_decode_error("invalid frame file_path"))
+            }
+        } else {
+            cursor.skip_value() catch {
+                args.destroy()
+                return Err(poc_decode_error("invalid frame field value"))
+            }
+        }
+    }
+    return Ok(InstantiationFrame {
+        package_id: package_id,
+        symbol_name: symbol_name,
+        span: span,
+        generic_args: args,
+        file_path: file_path,
+    })
+}
+
+pub fn diagnostic_origin_chain_from_json(json_text: String) -> Result[DiagnosticOriginChain, String] {
+    let cursor = JsonCursor.create(json_text)
+    cursor.expect_object_start() catch { return Err(poc_decode_error("expected object")) }
+    let mut chain = diagnostic_origin_chain_new()
+    let mut saw_schema = false
+    let mut saw_max_depth = false
+    let mut serialized_truncated: i64 = 0
+    let mut dropped_frames: i64 = 0
+    while true {
+        let field = cursor.next_object_field() catch {
+            chain.destroy()
+            return Err(poc_decode_error("invalid object field"))
+        }
+        let Some(key) = field else { break }
+        if key == "schema" {
+            let schema = cursor.read_string() catch {
+                chain.destroy()
+                return Err(poc_decode_error("invalid schema field"))
+            }
+            if schema != DIAGNOSTIC_ORIGIN_SCHEMA {
+                chain.destroy()
+                return Err(poc_unsupported_schema_error(schema))
+            }
+            saw_schema = true
+        } else if key == "max_depth" {
+            let cap = cursor.read_i64() catch {
+                chain.destroy()
+                return Err(poc_decode_error("invalid max_depth"))
+            }
+            if cap <= 0 {
+                chain.destroy()
+                return Err(poc_decode_error("max_depth must be positive"))
+            }
+            chain.max_depth = cap
+            saw_max_depth = true
+        } else if key == "truncated_frames" {
+            let truncated = cursor.read_i64() catch {
+                chain.destroy()
+                return Err(poc_decode_error("invalid truncated_frames"))
+            }
+            if truncated < 0 {
+                chain.destroy()
+                return Err(poc_decode_error("truncated_frames must be non-negative"))
+            }
+            serialized_truncated = truncated
+        } else if key == "frames" {
+            cursor.expect_array_start() catch {
+                chain.destroy()
+                return Err(poc_decode_error("invalid frames array"))
+            }
+            while true {
+                let more = cursor.next_array_elem() catch {
+                    chain.destroy()
+                    return Err(poc_decode_error("invalid frames element"))
+                }
+                if !more { break }
+                let frame = poc_decode_frame(cursor) catch error {
+                    chain.destroy()
+                    return Err(error)
+                }
+                if saw_max_depth && chain.frames.len() >= chain.max_depth {
+                    frame.generic_args.destroy()
+                    dropped_frames += 1
+                } else {
+                    chain.frames.push(frame)
+                }
+            }
+        } else {
+            cursor.skip_value() catch {
+                chain.destroy()
+                return Err(poc_decode_error("invalid field value"))
+            }
+        }
+    }
+    cursor.expect_eof() catch {
+        chain.destroy()
+        return Err(poc_decode_error("trailing data"))
+    }
+    if !saw_schema {
+        chain.destroy()
+        return Err(poc_decode_error("missing schema"))
+    }
+    // Enforce cap even when "frames" appeared before "max_depth" in JSON input.
+    while chain.frames.len() > chain.max_depth {
+        let dropped = chain.frames.index_get(chain.frames.len() - 1)
+        let _ = chain.frames.pop()
+        dropped.generic_args.destroy()
+        dropped_frames += 1
+    }
+    chain.truncated = serialized_truncated + dropped_frames
+    return Ok(chain)
+}
+
+pub fn diagnostic_origin_chain_destroy(chain: DiagnosticOriginChain) -> void {
+    chain.destroy()
+}
+
+impl DiagnosticOriginChain {
+    pub fn destroy(self) -> void {
+        let mut index: i64 = 0
+        while index < self.frames.len() {
+            self.frames.index_get(index).generic_args.destroy()
+            index += 1
+        }
+        self.frames.destroy()
+    }
+}
