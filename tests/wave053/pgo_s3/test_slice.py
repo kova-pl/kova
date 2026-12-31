@@ -78,6 +78,38 @@ class Consumption(unittest.TestCase):
         pcs = [addresses[name] for name in desired]
         self.assertEqual(pcs, sorted(set(pcs)))
 
+    @unittest.skipUnless(shutil.which("nm") and os.name != "nt", "requires native nm")
+    def test_icf_order(self):
+        source = self.work / "twins.kova"
+        source.write_text("""
+@inline(.never)
+fn zebra(x: i64) -> i64 { return x ^ 7 }
+@inline(.never)
+fn alpha(x: i64) -> i64 { return x ^ 7 }
+fn main() {
+    for i in 0..1000 { assert(zebra(i) >= 0) }
+    for i in 0..200 { assert(alpha(i) >= 0) }
+}
+""")
+        self.train(source, "-O3")
+        flags = ("-O3", "--pgo-use=test.kpgo", "--pgo-layout=required")
+        self.invoke(self.build(source, "twins", *flags))
+        # Force reverse tie order even on hosts whose linker keeps both bodies.
+        order, = (self.work / "cache/kpgo-layout").glob("*.order")
+        names = [n for n in order.read_text().splitlines() if n.endswith(("alpha", "zebra"))]
+        self.assertEqual(len(names), 2)
+        self.env["PATH"] = str(self.work) + os.pathsep + self.env["PATH"]
+        nm = self.work / "nm"
+        nm.write_text(f"""#!/bin/sh
+[ "$1" = "-n" ] && [ "$2" = "--" ] || exit 1
+printf '00af T {names[1]}  \r\n%s t {names[0]}\t\r\n' "$TEST_PC"
+""")
+        nm.chmod(0o755)
+        self.env["TEST_PC"] = "AF"
+        self.invoke(self.build(source, "equal", *flags))
+        self.env["TEST_PC"] = "b0"
+        self.compile(source, "inverted", *flags, error="linker order mismatch")
+
     def test_uncached_required_order(self):
         source = ROOT / "tests/pgo/use.kova"
         self.train(source)

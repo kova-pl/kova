@@ -13,7 +13,7 @@ import std.process.{Cmd}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.text.{domain_split}
-import std.text.{replace_all, contains, ends_with, parse_i64}
+import std.text.{replace_all, contains, ends_with, parse_i64, trim, byte_at}
 import opt.scratch_arena.{ScratchArena}
 
 // Build-time paths are injected by the stage1 integration. The executable
@@ -1489,13 +1489,27 @@ pub fn kova_obs_cached_symbols(output: String, mode: String, release_symbols: bo
     kova_obs_index_header(output, suffix)
 }
 
+fn lil_nm_address(hex: String) -> Option[u64] {
+    if hex.len() == 0 || hex.len() > 16 { return None }
+    let mut address: u64 = 0
+    for i in 0..hex.len() {
+        let c = byte_at(hex, i)
+        let digit = if c >= 48 && c <= 57 { c - 48 }
+            else if c >= 65 && c <= 70 { c - 55 }
+            else if c >= 97 && c <= 102 { c - 87 }
+            else { return None }
+        address = (address << 4) | builtin.lossy_to[u64](digit)
+    }
+    return Some(address)
+}
+
 // Compare only surviving text definitions. Dead stripping and inlining
 // can legitimately remove requested atoms. nm -n sorts by final address.
 fn lil_verify_order(output: String, options: LilBackendOptions) -> Result[void, String] {
     let Some(names) = options.order_symbols else { return Ok(void) }
     if names.len() < 2 { return Ok(void) }
     let cmd = Cmd.new("nm") catch { return Ok(void) }
-    let result = cmd.arg("-n").arg(output).output() catch { return Ok(void) }
+    let result = cmd.arg("-n").arg("--").arg(lil_symbol_tool_path(output)).output() catch { return Ok(void) }
     defer result.drop()
     if result.signaled || result.exit_code != 0 { return Ok(void) }
     let text = result.stdout_str() catch { return Ok(void) }
@@ -1504,16 +1518,23 @@ fn lil_verify_order(output: String, options: LilBackendOptions) -> Result[void, 
     let ranks = DomainMap[String, i64].new()
     defer ranks.drop()
     for i in 0..names.len() { let _ = ranks.insert(names.index_get(i), i) }
-    let mut previous: i64 = -1
+    // ICF aliases may appear in any order within a single address group.
+    let mut address: u64 = 0
+    let mut previous_max: i64 = -1
+    let mut group_max: i64 = -1
     for line in lines {
         if !contains(line, " T ") && !contains(line, " t ") { continue }
-        let fields = domain_split(line, " ")
+        let fields = domain_split(trim(line), " ")
         defer fields.drop()
         let symbol = fields.index_get(fields.len() - 1)
-        if let Some(rank) = ranks.get(symbol) {
-            if rank < previous { return Err("kpgo: linker order mismatch at " + symbol) }
-            previous = rank
+        let rank = ranks.get(symbol) ?? { continue }
+        let pc = lil_nm_address(fields.index_get(0)) ?? { continue }
+        if pc > address {
+            previous_max = group_max
+            address = pc
         }
+        if rank < previous_max { return Err("kpgo: linker order mismatch at " + symbol) }
+        if rank > group_max { group_max = rank }
     }
     return Ok(void)
 }
