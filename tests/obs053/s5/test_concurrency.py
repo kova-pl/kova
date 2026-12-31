@@ -200,6 +200,33 @@ class ConcurrentDaemon(wire.ObsdMtlsTests):
             self.assertLess(self.timed(wire.catalog_request(1, 8192)), 0.200)
             self.assertFalse(select.select(stalled, [], [], 0)[0])
 
+    def test_s5_complete_client_hellos_leave_room_for_rpc(self):
+        self.port = self.start_daemon(self.work / "complete-hellos")
+        with ExitStack() as stack:
+            stalled = []
+            for _ in range(8):
+                outgoing = ssl.MemoryBIO()
+                client = self.trusted_tls.wrap_bio(ssl.MemoryBIO(), outgoing, server_hostname=wire.HOST)
+                with self.assertRaises(ssl.SSLWantReadError):
+                    client.do_handshake()
+                peer = stack.enter_context(socket.create_connection((wire.HOST, self.port), timeout=1))
+                peer.sendall(outgoing.read())
+                stalled.append(peer)
+            # Confirm every server sent a ServerHello, then withhold the
+            # client flight. Include a fresh TLS handshake in the RPC time.
+            for peer in stalled:
+                hello = wire.receive_exact(peer, 6, time.monotonic() + 1)
+                self.assertEqual((hello[0], hello[5]), (22, 2))
+            self.assertLess(self.timed(wire.catalog_request(1, 8192)), 0.200)
+
+    def test_s5_idle_authenticated_peers_release_handshake_permits(self):
+        self.port = self.start_daemon(self.work / "idle-authenticated")
+        with ExitStack() as stack:
+            for _ in range(8):
+                peer = stack.enter_context(socket.create_connection((wire.HOST, self.port), timeout=1))
+                stack.enter_context(self.trusted_tls.wrap_socket(peer, server_hostname=wire.HOST))
+            self.assertLess(self.timed(wire.catalog_request(1, 8192)), 0.200)
+
     def test_s5_stalled_handshakes_and_shutdown(self):
         self.port, daemon = self.launch_daemon(self.work / "sessions")
         with ExitStack() as stack:
