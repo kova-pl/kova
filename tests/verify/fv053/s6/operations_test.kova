@@ -2,7 +2,11 @@ package fv053_operations_test
 
 import stage1.direct_aarch64.arm64_lower.{arm64_object_bytes}
 import stage1.direct_common.direct_types.{DirectLowerOptions, DirectTarget}
-import stage1.direct_backend.{direct_emit_recorded}
+import stage1.direct_aarch64.arm64_lower.{arm64_lower_to_unit}
+import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
+import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_x86_64.x64_lower.{x64_emit_unit}
 import stage1.direct_common.direct_tv
 import stage1.pir.cbpir_format
 import stage1.pir.optimization_evidence.{EvidenceTrace}
@@ -32,7 +36,7 @@ fn direct_bytes() {
         function_offset: 0, registers: direct_registers(0, 0, 10), section: ".text",
         offset: 0, end: 11, opcode: CBPIR_OP_ADD, width: 64, signed: true, checked: true }
     // Correct instruction bytes without an object owner cannot earn a receipt.
-    assert(direct_record_operation(obj, site).validation == TvCoverage.Uncovered)
+    if let TvCoverage.Uncovered = direct_record_operation(obj, site).validation {} else { assert(false) }
 }
 
 @test("ARM64 add and sub have distinct encodings and register widths")
@@ -438,20 +442,35 @@ fn x64_intervals() -> Result[void, String] {
     for target in [DirectTarget.LinuxX86_64, DirectTarget.WindowsX86_64, DirectTarget.LinuxAarch64, DirectTarget.MacOsArm64] {
         let receipts = DomainVec[DirectOperationReceipt].new()
         defer receipts.drop()
-        let obj = direct_emit_recorded(blob, DirectLowerOptions { target: target, source_name: "sample.kova",
-            emit_entry: false, export_only: false, shard_fns: None }, receipts) catch err {
-            return Err(err.message_for(target.error_prefix()))
-        }
+        let opts = DirectLowerOptions { target: target, source_name: "sample.kova",
+            emit_entry: false, export_only: false, shard_fns: None }
+        let arm = match target { DirectTarget.LinuxAarch64 => true, DirectTarget.MacOsArm64 => true, _ => false }
+        let addr = builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr()))
+        let unit = if arm { arm64_lower_to_unit(addr, blob.len(), opts) catch { return Err("arm unit") } }
+            else { ObjUnit.create() catch { return Err("x64 unit") } }
+        defer unit.destroy()
+        let cur = CbpirCursor.open_bytes(blob) catch { return Err("cursor") }
+        let res = if arm { serialize_arm64_object(target, unit, opts.source_name) }
+            else { x64_emit_unit(cur, unit, opts, true) }
+        let obj = res catch err { return Err(err.message_for(target.error_prefix())) }
         defer obj.drop()
+        let base = direct_text_offset(obj, unit.text) ?? { return Err("missing text") }
+        let mut index: i64 = 1
+        while index < unit.counters.len() {
+            let site = direct_unit_site(unit, if arm { "aarch64" } else { "x86_64" },
+                if target.is_macho() { "__text" } else { ".text" }, base, index) ?? { return Err("missing site") }
+            receipts.push(direct_record_operation(obj, site))
+            index += DIRECT_INTERVAL_SIZE
+        }
         assert_eq(receipts.len(), 2)
         for r in receipts {
-            assert_msg(r.validation == TvCoverage.Validated, target.error_prefix() + " unvalidated")
+            if let TvCoverage.Validated = r.validation {} else { assert_msg(false, target.error_prefix() + " unvalidated") }
             let mut site = DirectSite { architecture: r.architecture, operation_id: r.operation_id,
                 function_offset: r.function_offset, registers: r.registers, symbol: r.symbol, section: r.section,
                 offset: r.start_offset, end: r.end_offset, opcode: CBPIR_OP_SUB, width: 64, signed: true, checked: false }
             assert(direct_validate_operation(obj, site, r))
             site.registers = site.registers ^ 65536
-            assert(direct_record_operation(obj, site).validation == TvCoverage.Uncovered)
+            if let TvCoverage.Uncovered = direct_record_operation(obj, site).validation {} else { assert(false) }
             site.registers = r.registers
             if target.is_macho() {
                 let mutant = obj.slice_copy(0, obj.len()) catch { return Err("cannot copy object") }
@@ -462,10 +481,10 @@ fn x64_intervals() -> Result[void, String] {
                 write_word(mutant, 164, 1)
                 write_word(mutant, reloc, site.offset - le(mutant, 152, 4))
                 write_word(mutant, reloc + 4, 0x04000001)
-                assert(direct_record_operation(mutant, site).validation == TvCoverage.Uncovered)
+                if let TvCoverage.Uncovered = direct_record_operation(mutant, site).validation {} else { assert(false) }
             }
             site.symbol = "unrelated"
-            assert(direct_record_operation(obj, site).validation == TvCoverage.Uncovered)
+            if let TvCoverage.Uncovered = direct_record_operation(obj, site).validation {} else { assert(false) }
         }
         assert(receipts.index_get(0).operation_id != receipts.index_get(1).operation_id)
         assert(receipts.index_get(0).end_offset <= receipts.index_get(1).start_offset)
