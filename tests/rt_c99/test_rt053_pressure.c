@@ -16,6 +16,8 @@ extern void kova_heap_frame_free(void *, kova_resource_txn_t *);
 #include "kova_pal_io.h"
 extern uint64_t kova_fd_generation(int64_t);
 extern int32_t kova_fd_close_generation(int64_t, uint64_t);
+extern void *kova_owned_chan1_create(bool);
+extern void kova_owned_chan1_destroy(void *);
 extern void *kova_ring_alloc(size_t, size_t);
 extern void kova_ring_free(void *);
 extern int kova_io_begin(int32_t *, bool, void **);
@@ -36,6 +38,12 @@ static void test_pal(kova_resource_group_handle_t a) {
   void *ring = kova_ring_alloc(96, 80);
   assert(ring && !kova_ring_alloc(16, 1));
   kova_ring_free(ring);
+  assert(!kova_owned_chan1_create(false));
+  assert(kova_rg_limit(g, KOVA_RES_CHANNEL_STORAGE, 128));
+  void *ch = kova_owned_chan1_create(true);
+  assert(ch && kova_chan1_is(ch) && !kova_owned_chan1_create(false));
+  kova_owned_chan1_destroy(ch);
+  assert(kova_rg_limit(g, KOVA_RES_CHANNEL_STORAGE, 0));
   void *io = NULL;
   int32_t n = 17;
   assert(kova_io_begin(&n, true, &io) == -3);

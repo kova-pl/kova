@@ -481,3 +481,70 @@ void kova_ring_free(void *ptr) {
   free(base);
   kova_txn_end(t);
 }
+
+// The compact channel owns its allocation and cannot carry a prefix.
+// Match kova_chan1_t in rt_stackless_park.c, including the platform lock.
+// Keep ownership out of its frozen Ring prefix and waiter links.
+typedef struct {
+  uint64_t ring[5];
+  keel_lightlock_t lock;
+  uint32_t flags;
+  uint64_t slot, reserved;
+  void *peer, *queues[4];
+} compact_layout_t;
+typedef struct compact_owner {
+  struct compact_owner *next;
+  void *channel;
+  kova_resource_txn_t ticket;
+} compact_owner_t;
+static compact_owner_t *compact[256];
+static keel_lightlock_t compact_gate = KEEL_LIGHTLOCK_INIT;
+extern void *kova_chan1_create(bool);
+extern void kova_chan1_destroy(void *);
+void *kova_owned_chan1_create(bool permits) {
+  kova_resource_group_t *g = kova_rg_current();
+  if (!g)
+    return kova_chan1_create(permits);
+  compact_owner_t *o = malloc(sizeof(*o));
+  if (!o)
+    return NULL;
+  kova_resource_request_t r = {
+      .amount = {[KOVA_RES_CHANNEL_STORAGE] = sizeof(compact_layout_t)},
+      .physical_bytes = sizeof(compact_layout_t)};
+  if (kova_resource_reserve(g, &r, &o->ticket)) {
+    free(o);
+    return NULL;
+  }
+  o->channel = kova_chan1_create(permits);
+  if (!o->channel) {
+    kova_resource_rollback(&o->ticket);
+    free(o);
+    return NULL;
+  }
+  kova_resource_commit(&o->ticket);
+  unsigned i = ((uintptr_t)o->channel >> 4) & 255;
+  keel_lightlock_lock(&compact_gate);
+  o->next = compact[i];
+  compact[i] = o;
+  keel_lightlock_unlock(&compact_gate);
+  return o->channel;
+}
+void kova_owned_chan1_destroy(void *ptr) {
+  unsigned i = ((uintptr_t)ptr >> 4) & 255;
+  keel_lightlock_lock(&compact_gate);
+  compact_owner_t **link = &compact[i];
+  while (*link && (*link)->channel != ptr)
+    link = &(*link)->next;
+  compact_owner_t *o = *link;
+  if (o)
+    *link = o->next;
+  keel_lightlock_unlock(&compact_gate);
+  kova_chan1_destroy(ptr);
+  if (o) {
+    kova_resource_settle(&o->ticket.tickets[KOVA_RES_CHANNEL_STORAGE],
+                         sizeof(compact_layout_t));
+    kova_resource_settle(&o->ticket.tickets[PHYSICAL],
+                         sizeof(compact_layout_t));
+    free(o);
+  }
+}
