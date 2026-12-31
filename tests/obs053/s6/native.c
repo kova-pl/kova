@@ -146,6 +146,31 @@ static void coverage(void) {
     assert(keel_obs_emit_tagged(stub,0,10,1) == KEEL_OBS_EMIT_THROTTLED);
 }
 
+static void half_open_coverage(void) {
+    assert(keel_obs_health(stub, config.hard_pressure) == KEEL_OBS_OPEN);
+    __atomic_add_fetch(&ticks, config.cooldown_ns, __ATOMIC_SEQ_CST);
+    assert(keel_obs_health(stub, 0) == KEEL_OBS_HALF_OPEN);
+    keel_obs_payload_t p = request(130);
+    assert(install(&p) == KEEL_OBS_OK);
+    assert(keel_obs_emit_tagged(stub, 0, 1, 1) == KEEL_OBS_EMIT_RECORDED);
+    assert(keel_obs_emit_tagged(stub, 1, 1, 1) == KEEL_OBS_EMIT_INACTIVE);
+
+    uint64_t cursor = 0;
+    for (uint32_t first = 0; first < 256; first += 16) {
+        keel_obs_coverage_page_t result;
+        assert(page(3, first, cursor, &result) == KEEL_OBS_PARTIAL);
+        assert(result.partial && result.expected_workers == 256 && result.count == 16);
+        for (uint32_t j = 0; j < result.count; ++j) {
+            const keel_obs_ring_coverage_t *row = &result.rows[j];
+            assert(row->worker_id == first + j && row->lease_generation == p.lease.lease_id);
+            assert(row->flags == (first + j == 0 ? KEEL_OBS_COVERAGE_ACTIVE : 0));
+            assert(row->end_seq == (first + j == 0 ? 1 : 0));
+        }
+        cursor = result.next_cursor;
+    }
+    assert(!cursor);
+}
+
 static int stop;
 static void *producer(void *unused) {
     while (!__atomic_load_n(&stop,__ATOMIC_ACQUIRE)) keel_obs_emit_tagged(stub,1,1,1);
@@ -174,6 +199,7 @@ int main(void) {
     invalid_plans();
     coverage();
     race();
+    half_open_coverage();
     keel_obs_destroy(stub);
     puts("S6 native OK");
     return 0;
