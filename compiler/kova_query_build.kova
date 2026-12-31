@@ -7,16 +7,24 @@
 package kova_stage1
 
 import std.fs.{OsFs}
-import stage1.pgo.kpgo_codec.{kpgo_index, KpgoCounts, KpgoIndex}
 import stage1.diagnostics.origin.{
     diagnostic_origin_chain_from_json,
     diagnostic_origin_chain_json_with_files,
     diagnostic_origin_chain_primary_span,
 }
+import std.text.{to_lower}
+import llvm_ir_tv.{tv_resolve_effective_target}
+import stage1.pgo.kpgo_catalog.{kpgo_target, kpgo_add_runtime}
+import stage1.pgo.kpgo_codec_v2.{Profile, kpgo_encode_v2}
+import stage1.pgo.kpgo_codec_v2.{Target, kpgo_decode_v2}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, cbpir_pgo_layout}
+import stage1.pgo.kpgo_ir.{match_image, PackagePgo, image_catalog, add_package, index_catalog, training_catalog, distribute}
+import stage1.opt.compiler_pgo_layout.{NativePgoLayout, native_linker, native_pgo_order}
+import stage1.direct_common.direct_types.{NativePlan}
+import llvm_pgo_plan.{PgoImage, LlvmPgoPlan, llvm_pgo_shard, llvm_profile_summary}
 import stage1.diagnostics.repair.{diagnostic_recipe_hint}
-import stage1.pgo.kpgo_ir.{kpgo_instrument, kpgo_annotate}
 import direct_backend.{
-    direct_aarch64_debug_enabled, direct_emit_cgu_bytes_with_cache, direct_host_default_triple,
+    direct_aarch64_debug_enabled, direct_emit_cgu_bytes_with_cache_and_plan, direct_host_default_triple,
     direct_resolve_mode, direct_resolve_target, direct_supported_target,
 }
 import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_expand_helpers, hotpatch_linked, hotpatch_snapshot}
@@ -77,7 +85,7 @@ import stage1.rts.hir_capture.{rts_analyze_hir_with_body_hashes, RtsBodyHash}
 import stage1.rts.sidecars.{digest_to_hex, RtsNodeDigest, RtsSidecarV1}
 import stage1.rts.dep_graph.{rts_pir_body_digest}
 import stage1.rts.test_cas.{IoManifestDigestEntry, ShadowTestOutcome, TestCasStore, hash_toolchain_id, load_package_rts, load_shadow_counters, parse_shadow_test_outcomes, persist_package_rts}
-import driver_build.{build_load_obs_quarantine, build_lock_and_revalidate_obs_quarantine, build_prove_package, build_prove_packages, build_validate_pgo_translation, build_validate_translation}
+import driver_build.{build_load_obs_quarantine, build_lock_and_revalidate_obs_quarantine, build_prove_package, build_prove_packages, build_validate_pgo_translation, build_validate_translation, tv_validate_llvm}
 import llvm_ir_tv.{PgoReplayMode}
 import stage1.verify.obs_quarantine.{QuarantineStoreLock}
 import stage1.verify.z3_runner.{z3_resolve_solver}
@@ -1630,7 +1638,7 @@ fn qbuild_link_runtime_plan(cfg: QbuildBackendConfig, backend_opts: LilBackendOp
     if compact { pre.push(libs.compact) }
     let format = unsafe { keel_rt_host_os() }
     let is_macos = format == "macos" || format == "darwin"
-    if is_macos && link_kind == 1 && !backend_opts.self_link && backend_opts.opt_level == 0 &&
+    if backend_opts.pgo_core == "" && is_macos && link_kind == 1 && !backend_opts.self_link && backend_opts.opt_level == 0 &&
        backend_opts.sanitizer == 0 && !backend_opts.test_heap_budget &&
        str_eq(libs.alloc, "") &&
        str_eq(cfg.freestanding_archive, "") && !cfg.session.static_toolchain && !cfg.session.debug_static_rt {
@@ -1659,7 +1667,7 @@ fn qbuild_resolve_all_link_archives(cfg: QbuildBackendConfig, link_kind: u32, li
                                     rt_lib: String) -> Result[(DomainVec[String], DomainVec[String], String, bool), String] {
     let target = qbuild_resolve_direct_triple(cfg.target_triple)
     let backend_opts = LilBackendOptions {
-        target: target,
+        pgo_core: cfg.pgo_core, target: target,
         cpu: cfg.env.cpu,
         opt_level: cfg.opt_level,
         size_opt: cfg.size_opt,
@@ -1783,6 +1791,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
         ";self_link=" + (if backend_opts.self_link { "1" } else { "0" }) +
         ";release_symbols=" + (if backend_opts.release_symbols { "1" } else { "0" }) +
         ";compiler=" + cfg.compiler_id +
+        ";native-order=" + backend_opts.order_digest +
         ";libraries=" + backend_opts.libraries + ";libc=" + backend_opts.libc_mode +
         ";os=" + host_os + ";crt=" + crt_profile + ";runtime=" + runtime_profile +
         (if host_os == "windows" { ";lib_env=" + unsafe { keel_env_get("LIB") } } else { "" }) +
@@ -1871,7 +1880,19 @@ fn qbuild_output_lock_release(lk: QbuildOutputLock) -> void {
     lk.fs.destroy()
 }
 
-fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String, String), String] {
+pub fn pgo_alias(a: String, b: String) -> bool {
+    if a == "" || b == "" { return false }
+    if a == b { return true }
+    // Resolve symlinked parents even before a destination has a leaf.
+    let x = host_weak_path(a)
+    let y = host_weak_path(b)
+    if x == y { return true }
+    let os = host_os()
+    if (os == "windows" || os == "macos" || os == "darwin") && to_lower(x) == to_lower(y) { return true }
+    return query_stat_same_identity(query_stat_file(x), query_stat_file(y))
+}
+
+pub fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String, String), String] {
     let parent_raw = scan_path_dirname(output)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
     let out_name = scan_path_basename(output)
@@ -1886,7 +1907,7 @@ fn qbuild_make_staged_output(output: String, link_fp: String) -> Result[(String,
     return Ok((stage_dir, host_path_join(stage_dir, out_name)))
 }
 
-fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
+pub fn qbuild_cleanup_staged_dir(stage_dir: String) -> void {
     if str_eq(stage_dir, "") { return }
     let parent_raw = scan_path_dirname(stage_dir)
     let parent = if str_eq(parent_raw, "") { "." } else { parent_raw }
@@ -2042,6 +2063,78 @@ fn qbuild_atomic_install_output(stage_dir: String, tmp_out: String, output: Stri
         return Ok(Some(installed_st))
     }
     return Ok(None)
+}
+
+pub struct PgoArtifact {
+    pub stage: String,
+    pub dest: String,
+    pub directory: bool = false,
+    pub remove_only: bool = false,
+}
+
+// The bundle has at most six entries. Each frame holds its directory open
+// until all later installs succeed, or unwinds its own change in reverse.
+fn qbuild_swap_pgo(files: DomainVec[PgoArtifact], i: i64, retained: DomainVec[String]) -> Result[void, String] {
+    if i == files.len() { return Ok(void) }
+    let file = files.index_get(i)
+    let parent = scan_path_dirname(file.stage)
+    let fs = OsFs.open(if parent == "" { "." } else { parent }) catch {
+        return Err("kpgo: cannot open output directory for " + file.dest)
+    }
+    defer fs.destroy()
+    let name = scan_path_basename(file.dest)
+    let prefix = scan_path_basename(file.stage) + "/"
+    let src = prefix + name
+    let backup = prefix + ".previous-" + i64_text(i)
+    let existing = fs.exists(name)
+    if existing {
+        if fs.is_dir(name) != file.directory || fs.exists(backup) {
+            return Err("kpgo: conflicting destination: " + file.dest)
+        }
+        fs.rename(name, backup) catch { return Err("kpgo: cannot back up " + file.dest) }
+    }
+    let mut failure = ""
+    if !file.remove_only {
+        fs.rename(src, name) catch { failure = "kpgo: cannot install " + file.dest }
+    }
+    if failure == "" {
+        qbuild_swap_pgo(files, i + 1, retained) catch err { failure = err }
+        if failure == "" { return Ok(void) }
+        if !file.remove_only {
+            fs.rename(name, src) catch {
+                fs.remove_all(name) catch { failure = failure + "; cannot remove " + file.dest }
+            }
+        }
+    }
+    if existing {
+        fs.rename(backup, name) catch {
+            retained.push(file.stage)
+            return Err(failure + "; recover " + file.dest + " from " + host_path_join(parent, backup))
+        }
+    }
+    return Err(failure)
+}
+
+// Keep the ordinary native link lock through both publication and rollback.
+pub fn qbuild_publish_pgo(stage: String, tmp: String, output: String, extras: DomainVec[PgoArtifact],
+                          retained: DomainVec[String]) -> Result[void, String] {
+    let lock = qbuild_output_lock_acquire(qbuild_canonical_output_path(output))?
+    defer qbuild_output_lock_release(lock)
+    let built = query_stat_file(tmp)
+    if !built.exists || built.size <= 0 { return Err("linked output missing: " + tmp) }
+    let suffix = if host_os() == "macos" || host_os() == "darwin" { ".dSYM" } else { ".debug" }
+    let debug = scan_dir_exists(tmp + suffix) || scan_file_exists(tmp + suffix)
+    let symbols = scan_file_exists(tmp + ".kova_sym")
+    let files = DomainVec[PgoArtifact].new()
+    defer files.drop()
+    if debug { files.push(PgoArtifact { stage: stage, dest: output + suffix, directory: suffix == ".dSYM" }) }
+    files.push(PgoArtifact { stage: stage, dest: output + ".kova_sym", remove_only: !symbols })
+    files.push(PgoArtifact { stage: stage, dest: output })
+    files.extend(extras)
+    qbuild_swap_pgo(files, 0, retained)?
+    if symbols { kova_obs_index_header(output, if debug { suffix } else { "" }) }
+    else { kova_obs_clear_index(output) }
+    return Ok(void)
 }
 
 // ── Top-Level Build-Manifest No-op Fastpath (Uniform for Direct & LLVM) ───────
@@ -4806,40 +4899,6 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
     let art = db.pkg_artifacts.index_get(qdb_i64(pid))
     if !art.has_artifact { return Err("missing CBPIR artifact for --emit-llvm") }
     let pkg = db.pkgs.index_get(qdb_i64(pid)).pkg_name
-    if let Some(profile) = cfg.pgo_use {
-        let options = qbuild_llvm_options(cfg, is_entry)
-        let storage = DomainVec[DomainBytes].new()
-        defer lil_free_storage(storage)
-        if validate {
-            let ref_opts = LilLowerOptions {
-                target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
-                entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
-                wasm_layered: cfg.wasm_layered, freestanding_archive: cfg.freestanding_archive,
-                line_tables: cfg.wasm_debug || cfg.sanitizer != 0, sanitizer: cfg.sanitizer,
-                coro_mode: cfg.coro_mode,
-                optimized: false, size_level: 0,
-                split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
-                coff_executable: false, bench_profile: false, tls_pic: false,
-            }
-            let raw_res = lil_lower_pir_blob_to_ll(art.cbpir_bytes, ref_opts)
-            if raw_res.diagnostic != "" { return Err(raw_res.diagnostic) }
-            let annotated = kpgo_annotate(raw_res.ll, pkg, profile, None)?
-            let pgo_plan = blake3_hex("kpgo-use-v2/" + pkg + "/" + cfg.codegen_mode)
-            let pgo_receipt = build_validate_pgo_translation(db, pid, art.cbpir_bytes, ref_opts,
-                raw_res.ll, pgo_plan, PgoReplayMode.AnnotationOnly, annotated, None)?
-            let _ = stage1_stderr("pgo-translation-receipt: " + pgo_receipt + "\n")
-            let loaded = lil_cgu_open(options, false, storage)?
-            defer { unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) } }
-            lil_cgu_parse(loaded, "; kova.pgo.v1\n" + annotated, compile_session_config_resolve(options.session).llvm_ir_trace)?
-            if cfg.opt_level > 0 || cfg.sanitizer != 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
-            return lil_cgu_render_ir(loaded)
-        }
-        let raw = lil_render_unoptimized(art.cbpir_bytes, options, cfg.shared, cfg.coro_mode == "stackless")?
-        let loaded = qbuild_profile_cgu(raw, options, storage, pkg, profile, false)?
-        defer { unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) } }
-        if cfg.opt_level > 0 || cfg.sanitizer != 0 { lil_cgu_optimize(loaded, cfg.opt_level, cfg.sanitizer)? }
-        return lil_cgu_render_ir(loaded)
-    }
     let opts = LilLowerOptions {
         target: target, cpu: cfg.env.cpu, obs_mode: cfg.obs_mode,
         entry: is_entry && !cfg.shared && !cfg.export_only && cfg.freestanding_archive == "",
@@ -4850,23 +4909,171 @@ fn qbuild_render_package_ll(db: QueryDb, pid: u32, is_entry: bool, target: LilTa
         split_dwarf_name: "", export_only: cfg.export_only, package_object: !is_entry,
         coff_executable: false, bench_profile: false, tls_pic: false,
     }
-    let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, opts)
-    if result.diagnostic != "" { return Err(result.diagnostic) }
-    if cfg.obs_mode != "train" {
+    if cfg.image.is_none() || validate {
+        let mut reference = opts
+        if cfg.image.is_some() { reference.optimized = false; reference.size_level = 0 }
+        let result = lil_lower_pir_blob_to_ll(art.cbpir_bytes, reference)
+        if result.diagnostic != "" { return Err(result.diagnostic) }
         if validate {
-            let receipt = build_validate_translation(db, pid, art.cbpir_bytes, opts, result.ll)?
+            if cfg.validate_pgo {
+                let checked = tv_validate_llvm(db, pid, art.cbpir_bytes, reference, result.ll)?
+                if checked.consumed_fact_count > 0 && !checked.passed {
+                    return Err("TV: incomplete coverage in proof-consuming package " + pkg)
+                }
+            }
+            let receipt = build_validate_translation(db, pid, art.cbpir_bytes, reference, result.ll)?
             let _ = stage1_stderr("translation-receipt: " + receipt + "\n")
         }
-        return Ok(result.ll)
+        if cfg.image.is_none() { return Ok(result.ll) }
     }
-    let trained = kpgo_instrument(result.ll, pkg, cfg.pgo_profile, target.triple, cfg.pgo_build_id)?
+    let typed = qbuild_profile(cfg, pkg, None, is_entry)?
+    let Some(p) = typed else { return Err("kpgo: missing validation plan") }
+    defer p.bytes.drop()
+    let options = qbuild_llvm_options(cfg, is_entry)
+    let storage = DomainVec[DomainBytes].new()
+    defer lil_free_storage(storage)
+    let cgu = lil_cgu_open(options, false, storage)?
+    defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let blob = art.cbpir_bytes
+    let need_opt = lil_cgu_lower_profiled(cgu, lil_bytes_addr(blob), blob.len(), opts, options,
+        cfg.shared, cfg.coro_mode == "stackless", true, None, typed)?
     if validate {
-        let pgo_plan = blake3_hex("kpgo-train-v1/" + pkg + "/" + cfg.pgo_profile + "/" + cfg.pgo_build_id)
-        let pgo_receipt = build_validate_pgo_translation(db, pid, art.cbpir_bytes, opts,
-            result.ll, pgo_plan, PgoReplayMode.TrainingInstrumented, trained, None)?
-        let _ = stage1_stderr("pgo-translation-receipt: " + pgo_receipt + "\n")
+        let actual = lil_cgu_render_ir(cgu)?
+        let replay = lil_cgu_open(options, false, storage)?
+        defer { unsafe { kova_llvm_bridge_cgu_destroy(replay.handle) } }
+        let _ = lil_cgu_lower_profiled(replay, lil_bytes_addr(blob), blob.len(), opts, options,
+            cfg.shared, cfg.coro_mode == "stackless", true, None, typed)?
+        if actual != lil_cgu_render_ir(replay)? { return Err("TV: profiled LLVM differs from replay") }
+        let _ = stage1_stderr("kpgo-receipt: plan=" + qbuild_link_content_digest(p.bytes) +
+            " input=" + qbuild_link_content_digest(blob) + " output=" + blake3_hex(actual) +
+            " mode=" + i64_text(qdb_i64(p.mode)) + "\n")
     }
-    return Ok(trained)
+    if need_opt { lil_cgu_optimize(cgu, cfg.opt_level, cfg.sanitizer)? }
+    return lil_cgu_render_ir(cgu)
+}
+
+// Freeze the same semantic inputs for maps, profile consumers and
+// comparison builds. Never include scratch paths, mtimes or the profile.
+fn qbuild_pgo_target(cfg: QbuildBackendConfig, cpu_profile: String,
+                       policy: String, proofs: DomainVec[String], live: bool) -> Result[Target, String] {
+    let (triple, width) = tv_resolve_effective_target(cfg.target_triple)?
+    if cfg.env.cpu == "native" && cpu_profile == "" { return Err("kpgo: unresolved native CPU features") }
+    let mut opts = qbuild_llvm_options(cfg, true)
+    // Fingerprint the stable runtime ABI. Link keys separately cover the
+    // selected collector, backend, optimization level and shard count.
+    opts.obs_mode = "lite"
+    opts.opt_level = 0
+    opts.libc_mode = cfg.libc_mode
+    let roots = host_llvm_default_roots_for(cfg.session)
+    let (pre, post, runtime) = qbuild_link_runtime_plan(cfg, opts, if cfg.shared { 2 } else { 1 }, roots)?
+    defer pre.drop()
+    defer post.drop()
+    let mut abi = "kova.runtime.v2\n" + runtime + "\ncrt=" + cfg.crt_mode + "\nlibc=" + cfg.libc_mode
+    for paths in [pre, post] {
+        for path in paths {
+            let (_, digest) = qbuild_link_archive_content(path)?
+            if digest == "" { return Err("kpgo: missing runtime content digest") }
+            abi = abi + "\n" + digest
+        }
+    }
+    let libs = lil_resolve_native_runtime_libs(roots, opts, cfg.shared, cfg.session)?
+    let manager = policy + "\nallocator=" + libs.allocator + "\nruntime=" + runtime +
+        "\nsan_mem=" + (if cfg.sanitize_mem { "1" } else { "0" })
+    scan_sort_str_vec(proofs)
+    let mut pco = if live { "pco-live-v1" } else { "pco-off" }
+    for proof in proofs { pco = pco + "\n" + proof }
+    let coroutine = "stackless\nmode=" + cfg.coro_mode + "\ncleanup=" + (if query_cleanup_verify_enabled() { "verified" } else { "default" })
+    let calling = "native-v2\nshared=" + (if cfg.shared { "1" } else { "0" }) +
+        "\nexport=" + (if cfg.export_only { "1" } else { "0" })
+    let features = "cpu=" + cfg.env.cpu + "\nhost=" + cpu_profile + "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer))
+    return Ok(kpgo_target(triple, blake3_hex(abi), width, manager, blake3_hex(pco), coroutine, calling, features))
+}
+
+fn qbuild_pgo_manifest(out: DomainBytes, target: Target) -> Result[void, String] {
+    if out.len() != 0 { return Err("kpgo: expected one compilation target") }
+    // Reuse the checked v2 wire to carry binary digests past arena teardown.
+    let snapshot = Profile.create(target, target.compatibility)
+    defer snapshot.destroy()
+    out.append_str(kpgo_encode_v2(snapshot)?) catch { return Err("kpgo: target snapshot allocation") }
+    return Ok(void)
+
+fn qbuild_prepare_pgo(mut cfg: QbuildBackendConfig, db: QueryDb, graph: QbuildGraphInfo, target: Target,
+                      packages: DomainMap[String, PackagePgo], offsets: DomainMap[String, i64],
+                      indices: DomainMap[String, i64], tiers: DomainMap[String, i64],
+                      symbols: DomainMap[String, String], layout: bool) -> Result[Option[NativePgoLayout], String] {
+    let mut all = image_catalog()
+    defer all.destroy()
+    for pid in graph.user_pkg_ids {
+        if qbuild_is_sysroot_pkg(db, pid) { continue }
+        let art = db.pkg_artifacts.index_get(qdb_i64(pid))
+        if !art.has_artifact { return Err("kpgo: missing CBPIR") }
+        let name = db.pkgs.index_get(qdb_i64(pid)).pkg_name
+        let _ = packages.insert(name, add_package(all, art.cbpir_bytes)?)
+    }
+    // Installed runtime variants carry a separately validated root catalog.
+    // Relocate those roots into the image before assigning any app counters.
+    if !cfg.session.bootstrap_without_rt_core {
+        let libs = lil_find_native_runtime_libs_for(host_llvm_default_roots_for(cfg.session), false, cfg.session)?
+        let dir = host_path_dirname(libs.full)
+        let mode = if cfg.pgo_use.is_some() { "use" } else { "train" }
+        let archive = host_path_join(dir, "libkova_rt_core_" + mode + ".a")
+        let core = if scan_file_exists(archive) { archive } else { host_path_join(dir, "kova_rt_core_" + mode + ".lib") }
+        if scan_file_exists(core) {
+            let bundle = qbuild_read_profile(host_path_join(dir, "kpgo/" + mode + "/runtime.kpgo"))?
+            kpgo_add_runtime(mut all, bundle, target)?
+            cfg.pgo_core = core
+        }
+    }
+    let relocations = index_catalog(mut all, indices)?
+    let mut image = PgoImage { mode: 1, offsets: offsets, indices: indices, tiers: tiers, symbols: symbols, path: cfg.pgo_profile,
+        counters: qdb_i64(all.counters), caches: 0, catalog: "", summary: "" }
+    let mut order: Option[NativePgoLayout] = None
+    cfg.packages = Some(packages)
+    if let Some(wire) = cfg.pgo_use {
+        let matched = match_image(wire, target, all)?
+        defer matched.destroy()
+        image.mode = 3
+        for e in matched.evidence {
+            if !e.absent && e.lost == 0 && e.source == 1 { image.mode = 2; break }
+        }
+        let placements = cbpir_pgo_layout(all, matched, CBPIR_NONE)?
+        defer placements.drop()
+        for row in placements {
+            let f = all.functions.index_get(qdb_i64(row.id))
+            let _ = tiers.insert(f.sym_hash, row.tier)
+            let _ = symbols.insert(f.sym_hash, f.symbol)
+        }
+        distribute(matched, packages, image.mode)
+        let parts = DomainVec[CbpirPgoPlan].new()
+        defer parts.drop()
+        for i in 0..packages.iter_len() { parts.push(packages.iter_get(i).value.plan) }
+        image.summary = llvm_profile_summary(parts, image.mode, all.functions.len())?
+        if layout {
+            order = Some(native_pgo_order(all, placements, target.triple, native_linker(target.triple, false)))
+        }
+    } else {
+        let (catalog, caches) = training_catalog(all, offsets, target, cfg.pgo_build_id)?
+        image.catalog = catalog
+        image.relocations = relocations
+        image.caches = caches
+    }
+    cfg.image = Some(image)
+    cfg.codegen_mode = cfg.codegen_mode + "\nkpgo-bridge=2.1\nmatched=" +
+        blake3_hex(all.digest + image.summary + image.catalog + target.compatibility)
+    return Ok(order)
+}
+
+fn qbuild_publish_order(layout: NativePgoLayout, dir: String) -> Result[String, String] {
+    if dir == "" { return Err("kpgo: missing layout directory") }
+    if !qbuild_ensure_dir(dir) { return Err("kpgo: cannot create layout directory") }
+    let fs = BuildCacheFs.open(dir) catch { return Err("kpgo: cannot open layout directory") }
+    defer fs.destroy()
+    let name = layout.symbol_file_digest + ".order"
+    let bytes = DomainBytes.from_str(layout.contents) catch { return Err("kpgo: layout allocation") }
+    defer bytes.drop()
+    fs.write_bytes_atomic(name, bytes) catch { return Err("kpgo: cannot publish order") }
+    return Ok(qbuild_canonical_output_path(host_path_join(dir, name)))
+}
 }
 
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings: HostBuildTimings, started_ns: i64, progress: ReplayProgress) -> i64 {
@@ -4958,7 +5165,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let opt_level = if plan.opt_level < 0 { 0 } else { plan.opt_level }
     // codegen_mode feeds object, link and early no-op keys. Older bridges
     // cannot identify native features, so bypass reuse in that case.
-    let sess = compile_session_config_resolve(plan.session.config)
+    let mut sess = compile_session_config_resolve(plan.session.config)
+    if driver_has_option(plan, "--no-cache") { sess.no_cache = true }
     let cpu_profile = if resolved_cpu == "native" { lil_host_cpu_profile() } else { "" }
     let opt_remarks_val = driver_option(plan, "--opt-remarks") ?? { sess.opt_remarks }
     let opt_remarks_active = opt_remarks_val != "" && opt_remarks_val != "none"
@@ -4983,25 +5191,22 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             buf_push_str(libraries_buf, archive + "\n")
         }
     }
-    let mut pgo_use: Option[KpgoIndex] = None
+    let mut pgo_use: Option[String] = None
     let mut pgo_key = ""
     if let Some(path) = driver_option(plan, "--pgo-use") {
-        if starts_with(target_triple, "wasm") || hot_reload || direct_backend == "direct-strict" {
-            return qbuild_err("--pgo-use requires native LLVM")
+        if starts_with(target_triple, "wasm") || hot_reload {
+            return qbuild_err("--pgo-use requires native code generation")
         }
         let resolved = qbuild_session_path(plan, path)
         let raw = qbuild_read_profile(qbuild_canonical_output_path(resolved)) catch err {
             return qbuild_err("--pgo-use " + path + ": " + err)
         }
-        let sites = DomainMap[String, KpgoCounts].new()
-        let profile = kpgo_index(raw.as_bytes(), sites) catch err {
-            sites.drop()
-            return qbuild_err("--pgo-use " + path + ": " + err)
-        }
-        pgo_use = Some(profile)
+        let profile = kpgo_decode_v2(raw, None) catch err { return qbuild_err("--pgo-use " + path + ": " + err) }
+        profile.destroy()
+        pgo_use = Some(raw)
         pgo_key = "\nkpgo-use-v2=" + blake3_hex(raw)
     }
-    defer { if let Some(profile) = pgo_use { profile.sites.drop() } }
+    let profiling = pgo_use.is_some() || obs_mode == "train"
     // JSON remains diagnostic interchange. Only live typed evidence may
     // authorize a rewrite. Never derive an optimization key from the file.
     let has_pco_facts = driver_option(plan, "--use-verified-facts") == Some("live")
@@ -5091,8 +5296,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         (if compact_rt { "\ncompact_rt=1" } else { "" }) +
         (if crt_mode != "" { "\ncrt=" + crt_mode } else { "" }) +
         (if allocator_mode != "" { "\nalloc=" + allocator_mode } else { "" }) +
-        "\ncpu=" + resolved_cpu + (if cpu_profile == "" { "" } else { ":" + cpu_profile }) + "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v1-r5=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + sess.no_merge_functions +
-        pgo_key + pco_key + obs_q_key + obs_cm_key +
+        "\ncpu=" + resolved_cpu + (if cpu_profile == "" { "" } else { ":" + cpu_profile }) + "\nobs_mode=" + obs_mode + (if obs_mode == "off" { "\nobs_elision=2" } else if obs_mode == "train" { "\nkpgo-v2=" + blake3_hex(pgo_profile) } else { "" }) + "\nsan_mode=" + sanitizer_str + "\nmerge_off=" + sess.no_merge_functions +
+        pgo_key + pco_key + obs_q_key + obs_cm_key + "\nlto=" + unsafe { keel_env_get("KOVA_THINLTO") } +
         "\nprofile=" + sess.bench_profile_build +
         "\ncgus=" + sess.cgu_count +
         (if is_wasm_target { "\nwasm-chunks=" + chunks + "\nwasm-archive=" + archive + (if wasm_debug { "\nwasm-debug" } else { "" }) } else { "" })
@@ -5110,7 +5315,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     let cfg_early = QbuildBackendConfig {
         pgo_build_id: "",
-        pgo_use: pgo_use,
+        pgo_use: pgo_use, validate_pgo: validate_tv && profiling,
         wasm_layered: wasm_layered, wasm_bridge: wasm_bridge, wasm_debug: wasm_debug, freestanding_archive: archive,
         obs_mode: obs_mode, pgo_profile: pgo_profile, codegen_mode: codegen_mode, cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, size_opt: size_opt, strip_diagnostics: strip_diagnostics, compact_rt: compact_rt, crt_mode: crt_mode, allocator_mode: allocator_mode, libc_mode: libc_mode, rt_cache_id: rt_cache_id, rt_compact_path: rt_compact_path, sanitizer: sanitizer, sanitize_mem: sanitize_mem,
         shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
@@ -5122,8 +5327,11 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     }
     // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
     // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
-    let cache_single_output = !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
-    if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_single_output &&
+    // Profile use must match the catalog and compute the order digest before
+    // consulting the link cache. Only unprofiled builds can skip discovery.
+    let cache_link = obs_mode != "train" && !validate_tv && link_kind_early != 4 && !no_cache && !str_eq(cas_root, "")
+    let cache_manifest = cache_link && !profiling
+    if plan.command == "build" && !prove_stats && !driver_has_option(plan, "--emit-llvm") && cache_manifest &&
        str_eq(emit_analysis_path, "") &&
        str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
         let out_abs_early = qbuild_canonical_output_path(output_early)
@@ -5183,13 +5391,13 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         ptr_align: qdb_u32(resolved_ptr_bytes),
         max_copy_bytes: 64
     }
-    let proof_cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) +
-        "\n" + query_semantic_policy_fingerprint(
+    let policy = query_semantic_policy_fingerprint(
             env_get("KOVA_ASPECT_MODE") ?? "",
             env_get("KOVA_REQUIRE_TYPE_OPENNESS") ?? "",
             query_cleanup_verify_enabled(),
             sess.share_generics,
         )
+    let proof_cache_target = compiler_id + "\n" + qbuild_resolve_direct_triple(target_triple) + "\n" + policy
     let cache_target = proof_cache_target + obs_q_key + obs_cm_key
     qdb_cfg.cache_salt = query_hash_fnv64(cache_target)
     qdb_cfg.proof_config_salt = query_hash_fnv64(proof_cache_target)
@@ -5248,6 +5456,17 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
         return qbuild_err(err_msg)
+    }
+    // Check the original destinations before emitting even auxiliary files.
+    if let Some(outputs) = plan.pgo_outputs {
+        for fi in 0..db.files.len() {
+            let source = db.files.index_get(fi).path
+            if starts_with(source, "<sysroot>:") { continue }
+            for oi in 0..outputs.len() {
+                let dest = outputs.index_get(oi)
+                if pgo_alias(dest, source) { return qbuild_err("kpgo: output aliases input: " + dest) }
+            }
+        }
     }
     let abi_target = qbuild_resolve_direct_triple(target_triple)
     let mut package_abi = ""
@@ -5416,7 +5635,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // to cold recompilation instead of failing late during object collection,
     // while keeping lazy BPIR hydration for pure check commands.
     exec_opts.lazy_bpir = !need_artifacts
-    if need_objects && !whole_program_prune && !validate_tv {
+    if need_objects && !whole_program_prune && !validate_tv && !profiling {
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
         exec_opts.lower_ctx = cfg_addr
@@ -5563,6 +5782,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             return 1
         }
     }
+    let proofs = DomainVec[String].new()
+    defer proofs.drop()
     if has_pco_facts {
         if obs_q_state.active || obs_check_mode != "" {
             db.set_obs_quarantine(obs_q_state.policy, obs_q_state.invalid, obs_check_mode)
@@ -5590,6 +5811,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
             for pid in prove_pids {
                 if let Some(snapshot) = db.query_pco_plan(pid) {
                     cfg.codegen_mode = cfg.codegen_mode + "\npco=" + snapshot.receipt
+                    proofs.push(snapshot.receipt)
                 }
             }
             if emit_op_dict_path != "" {
@@ -5727,6 +5949,43 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         }
         q_pub_lock = Some(qlk)
     }
+    let packages_pgo = DomainMap[String, PackagePgo].new()
+    let offsets = DomainMap[String, i64].new()
+    let indices = DomainMap[String, i64].new()
+    let tiers = DomainMap[String, i64].new()
+    defer tiers.drop()
+    let pgo_symbols = DomainMap[String, String].new()
+    defer pgo_symbols.drop()
+    let mut order: Option[NativePgoLayout] = None
+    defer {
+        if let Some(layout) = order { layout.ordered_symbols.drop() }
+        for i in 0..packages_pgo.iter_len() {
+            let part = packages_pgo.iter_get(i).value
+            part.cat.destroy()
+            part.plan.destroy()
+        }
+        packages_pgo.drop()
+        offsets.drop()
+        indices.drop()
+    }
+    if plan.pgo_manifest.is_some() || (profiling && (emit_llvm || need_objects)) {
+        let semantic = qbuild_pgo_target(cfg, cpu_profile, policy, proofs, has_pco_facts) catch err { return qbuild_err(err) }
+        if let Some(out) = plan.pgo_manifest {
+            qbuild_pgo_manifest(out, semantic) catch err { return qbuild_err(err) }
+        }
+        if profiling {
+            let layout = driver_option(plan, "--pgo-layout") != Some("off") && !emit_llvm && !emit_obj
+            order = qbuild_prepare_pgo(mut cfg, db, graph, semantic, packages_pgo, offsets, indices, tiers, pgo_symbols, layout) catch err {
+                return qbuild_err(if pgo_use.is_some() { "--pgo-use: " + err } else { err })
+            }
+        }
+    }
+    if driver_option(plan, "--pgo-layout") == Some("required") {
+        let Some(layout) = order else { return qbuild_err("kpgo: required linker ordering needs a native --pgo-use link") }
+        if !layout.supported || layout.ordered_symbols.len() == 0 {
+            return qbuild_err("kpgo: required linker ordering unavailable for this target or profile")
+        }
+    }
     if !str_eq(emit_cbpir_path, "") {
         let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
         if !entry_art.has_artifact { return qbuild_err("missing CBPIR artifact for --emit-cbpir") }
@@ -5741,6 +6000,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     // live dependencies too, even when only the entry IR is being saved.
     if validate_tv && (emit_llvm || need_objects) {
         if !emit_llvm && qbuild_direct_tag(cfg) != "llvm" {
+            if profiling { return qbuild_err("TV: profiled direct object output is uncovered") }
             let _ = stage1_stderr("TV: direct object output is uncovered\n")
         } else if !emit_llvm || sess.emit_llvm_dir == "" {
             for pid in graph.user_pkg_ids {
@@ -5769,6 +6029,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
                 let pid = graph.topo_order.index_get(ti)
                 ti += 1
                 if !vec_contains_u32(graph.user_pkg_ids, pid) && !emit_bootstrap_runtime { continue }
+                if profiling && qbuild_is_sysroot_pkg(db, pid) { continue }
                 let rendered = qbuild_render_package_ll(db, pid, pid == graph.entry_pkg_id, ll_target, cfg, validate_tv) catch err { return qbuild_err(err) }
                 let index_text = i64_text(package_index)
                 let padded_index = if package_index < 10 { "000" + index_text } else if package_index < 100 { "00" + index_text } else if package_index < 1000 { "0" + index_text } else { index_text }
@@ -5846,8 +6107,8 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id)).cbpir_bytes,
     ) catch err { return qbuild_err(err) })
     let android_ndk = driver_option(plan, "--ndk") ?? { "" }
-    let backend_opts = LilBackendOptions {
-        test_heap_budget: test_budget,
+    let mut backend_opts = LilBackendOptions {
+        pgo_core: cfg.pgo_core, test_heap_budget: test_budget,
         target: target_triple, android_ndk: android_ndk, cpu: resolved_cpu, opt_level: opt_level,
         size_opt: size_opt, strip_diagnostics: strip_diagnostics, compact_rt: compact_rt, crt_mode: crt_mode, allocator_mode: allocator_mode,
         sanitizer: sanitizer, sanitize_mem: sanitize_mem, obs_mode: obs_mode, self_link: self_link,
@@ -5859,10 +6120,18 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
         package_object: false, retain_debug_object: false, split_dwarf_name: "", split_dwarf_output: "",
         verify_llvm: true, require_materialization: false, release_cgus: false, macho_hotpatch: false
     }
+    if let Some(layout) = order {
+        if layout.supported && layout.ordered_symbols.len() > 0 {
+            let dir = if cas_root != "" { host_path_join(cas_root, "kpgo-layout") } else { cfg.fallback_obj_dir }
+            backend_opts.order_file = qbuild_publish_order(layout, dir) catch err { return qbuild_err(err) }
+            backend_opts.order_digest = layout.symbol_file_digest
+            backend_opts.order_symbols = Some(layout.ordered_symbols)
+        }
+    }
 
     if plan.command == "run" || is_test_cmd {
         let need_obs_env_inject = sess.obs_runtime_dir != "" && ((sess.obs_runtime_dir_injected && sess.daemon_sock != "") || sess.from_daemon)
-        if !need_obs_env_inject && !hot_reload && !is_test_cmd && opt_level == 0 && !size_opt && !strip_diagnostics && !compact_rt && crt_mode == "" && allocator_mode != "mimalloc" && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
+        if !profiling && !need_obs_env_inject && !hot_reload && !is_test_cmd && opt_level == 0 && !size_opt && !strip_diagnostics && !compact_rt && crt_mode == "" && allocator_mode != "mimalloc" && sanitizer == 0 && !sanitize_mem && !shared && !self_link && str_eq(target_triple, "") && str_eq(libraries_str, "") {
             if let Some(rc) = qbuild_try_jit_run(objects, roots, graph.entry_file, plan.program_args, sess) {
                 qbuild_emit_trace("run", "jit", rep, total_hits, total_misses, sess.zero_kir_trace)
                 return rc
@@ -6011,10 +6280,10 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String, timings:
     let output = output_early
     let link_kind: u32 = link_kind_early
     let out_abs = qbuild_canonical_output_path(output)
-    let noop_mf_key = if cache_single_output {
+    let noop_mf_key = if cache_manifest {
         qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode, dep_roots)
     } else { "" }
-    let link_fp = if cache_single_output {
+    let link_fp = if cache_link {
         qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), cfg, objects) catch err {
             return qbuild_err(err)
         }

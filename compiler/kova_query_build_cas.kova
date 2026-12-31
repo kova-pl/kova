@@ -3,9 +3,11 @@
 //! Extracted from `kova_query_build.kova` to separate lowering/CAS from DAG orchestration.
 package kova_stage1
 
-import stage1.pgo.kpgo_codec.{KpgoIndex}
+import stage1.pgo.kpgo_ir.{PackagePgo}
+import stage1.direct_common.direct_types.{NativePlan}
+import llvm_pgo_plan.{PgoImage, LlvmPgoPlan, llvm_pgo_shard}
 import direct_backend.{
-    direct_aarch64_debug_enabled, direct_emit_cgu_bytes_with_cache, direct_host_default_triple,
+    direct_aarch64_debug_enabled, direct_emit_cgu_bytes_with_cache_and_plan, direct_host_default_triple,
     direct_resolve_mode, direct_resolve_target, direct_supported_target,
 }
 import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpatch_expand_helpers, hotpatch_linked, hotpatch_snapshot}
@@ -102,7 +104,11 @@ extern "C" fn kova_llvm_bridge_jit_run_objects(
 
 struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, size_opt: bool = false, strip_diagnostics: bool = false, compact_rt: bool = false, crt_mode: String = "", allocator_mode: String = "", libc_mode: String = "", rt_cache_id: String = "", rt_compact_path: String = "", sanitizer: u32, sanitize_mem: bool = false,
-    pgo_build_id: String, pgo_use: Option[KpgoIndex],
+    pgo_build_id: String, pgo_use: Option[String],
+    packages: Option[DomainMap[String, PackagePgo]] = None,
+    image: Option[PgoImage] = None,
+    validate_pgo: bool = false,
+    pgo_core: String = "",
     codegen_mode: String, obs_mode: String, pgo_profile: String, shared: bool, self_link: bool, export_only: bool, release_symbols: bool, max_cgus: i64,
     hot_reload: bool, coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
     direct_debug_info: bool = true,
@@ -225,7 +231,7 @@ fn qbuild_write_file_bytes(path: String, data: DomainBytes) -> Result[void, Stri
 // ── Per-Package Parallel LLVM Lowering & BuildCas `.o` Cache ──────────────────
 
 fn qbuild_direct_mode(cfg: QbuildBackendConfig) -> DirectMode {
-    if cfg.obs_mode == "train" || cfg.pgo_use.is_some() { return DirectMode.Off }
+    if cfg.obs_mode == "train" { return DirectMode.Off }
     return direct_resolve_mode(cfg.direct_backend, cfg.env.debug_backend)
 }
 
@@ -270,7 +276,7 @@ fn qbuild_want_split_dwarf(cfg: QbuildBackendConfig) -> bool {
 fn qbuild_training_id(db: QueryDb, graph: QbuildGraphInfo, target: String) -> String {
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
-    buf_push_str(b, "kova.pgo.build.v1\n" + qbuild_resolve_direct_triple(target) + "\n")
+    buf_push_str(b, "kova.pgo.build.v2\n" + qbuild_resolve_direct_triple(target) + "\n")
     for i in 0..graph.user_pkg_ids.len() {
         let pid = graph.user_pkg_ids.index_get(i)
         let pkg = db.pkgs.index_get(qdb_i64(pid))
@@ -452,28 +458,25 @@ fn qbuild_llvm_options(cfg: QbuildBackendConfig, is_entry: bool) -> LilBackendOp
     }
 }
 
-// K1 hashes the rendered module before optimization. Reload into a fresh
-// context so profile hints are applied before either optimization or dumping.
-fn qbuild_profile_cgu(raw: String, options: LilBackendOptions, storage: DomainVec[DomainBytes],
-                   pkg: String, profile: KpgoIndex, pic: bool) -> Result[LilCgu, String] {
-    let ir = kpgo_annotate(raw, pkg, profile, None)?
-    let loaded = lil_cgu_open(options, pic, storage)?
-    lil_cgu_parse(loaded, "; kova.pgo.v1\n" + ir, compile_session_config_resolve(options.session).llvm_ir_trace) catch err {
-        unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) }
-        return Err(err)
-    }
-    return Ok(loaded)
+fn qbuild_profile(cfg: QbuildBackendConfig, pkg: String, ids: Option[DomainVec[u32]],
+                  entry: bool) -> Result[Option[LlvmPgoPlan], String] {
+    let Some(image) = cfg.image else { return Ok(None) }
+    let Some(packages) = cfg.packages else { return Err("kpgo: missing image packages") }
+    let part = packages.get(pkg) ?? { return Err("kpgo: missing package " + pkg) }
+    return Ok(Some(llvm_pgo_shard(image, part.cat, part.plan, ids, entry)?))
 }
 
 fn qbuild_cluster(cfg: QbuildBackendConfig, pkg: String, is_entry: bool, blob: DomainBytes,
                   shards: DomainVec[CbpirCguShard]) -> Result[void, String] {
-    let Some(profile) = cfg.pgo_use else { return Ok(void) }
-    if shards.len() < 2 || starts_with(pkg, "std.") || starts_with(pkg, "rt.") { return Ok(void) }
+    let Some(packages) = cfg.packages else { return Ok(void) }
+    if shards.len() < 2 || cfg.obs_mode == "train" { return Ok(void) }
+    let part = packages.get(pkg) ?? { return Err("kpgo: missing package " + pkg) }
     let hot = DomainMap[String, bool].new()
     defer hot.drop()
-    // K1 stores LLVM signature and body hashes, so resolve names before partitioning.
-    let raw = lil_render_unoptimized(blob, qbuild_llvm_options(cfg, is_entry), cfg.shared, cfg.coro_mode == "stackless")?
-    let _ = kpgo_annotate(raw, pkg, profile, Some(hot))?
+    let Some(image) = cfg.image else { return Err("kpgo: missing image tiers") }
+    for f in part.cat.functions {
+        if image.tiers.index_get(f.sym_hash) == 0 { let _ = hot.insert(f.symbol, true) }
+    }
     return cbpir_cluster_hot(blob, shards, hot)
 }
 
@@ -502,15 +505,21 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
                     let tag = dt.backend_tag()
                     let err_prefix = dt.error_prefix()
                     let t_dir0 = unsafe { keel_monotonic_now_ns() }
+                    let mut native: Option[NativePlan] = None
+                    if let Some(packages) = cfg.packages {
+                        let part = packages.get(pkg_name) ?? { return Err("kpgo: missing Direct Native plan") }
+                        native = Some(NativePlan.create(part.cat, part.plan)?)
+                    }
+                    defer { if let Some(n) = native { n.destroy() } }
                     let emitted = if cfg.hot_reload {
                         if dt != DirectTarget.MacOsArm64 { return Err("--hot-reload requires macOS arm64") }
                         arm64_object_bytes_with_cache(lil_bytes_addr(blob), blob.len(), DirectLowerOptions {
                             target: dt, source_name: "cgu.kova", emit_entry: is_entry && defines_vtables,
                             export_only: false, shard_fns: shard_fns
                         }, true, debug_cache)
-                    } else { direct_emit_cgu_bytes_with_cache(
+                    } else { direct_emit_cgu_bytes_with_cache_and_plan(
                         lil_bytes_addr(blob), blob.len(), eff_triple, is_entry && defines_vtables, false, shard_fns,
-                        debug_cache, defines_vtables
+                        debug_cache, defines_vtables, native
                     ) }
                     match emitted {
                         Ok(obj) => {
@@ -548,28 +557,28 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
     let t_low0 = unsafe { keel_monotonic_now_ns() }
-    let need_opt = lil_cgu_lower_pir_raw(
-        cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
-        cfg.shared, legacy_spawn, defines_vtables, shard_fns,
-    )?
-    if let Some(profile) = cfg.pgo_use {
-        let loaded = qbuild_profile_cgu(lil_cgu_render_ir(cgu)?, backend_opts, storage, pkg_name, profile, true)?
-        defer { unsafe { kova_llvm_bridge_cgu_destroy(loaded.handle) } }
-        if need_opt { lil_cgu_optimize(loaded, backend_opts.opt_level, backend_opts.sanitizer)? }
-        return lil_emit_loaded_object(loaded, backend_opts, out_obj_path, storage)
-    }
-    if cfg.obs_mode == "train" {
-        let ir = kpgo_instrument(lil_cgu_render_ir(cgu)?, pkg_name, cfg.pgo_profile, cgu.target.triple, cfg.pgo_build_id)?
-        let trained = lil_cgu_open(backend_opts, true, storage)?
-        defer { unsafe { kova_llvm_bridge_cgu_destroy(trained.handle) } }
-        lil_cgu_parse(trained, ir, cfg.session.llvm_ir_trace)?
-        if need_opt { lil_cgu_optimize(trained, backend_opts.opt_level, backend_opts.sanitizer)? }
-        return lil_emit_loaded_object(trained, backend_opts, out_obj_path, storage)
+    let typed = qbuild_profile(cfg, pkg_name, shard_fns, is_entry && defines_vtables)?
+    defer { if let Some(p) = typed { p.bytes.drop() } }
+    let need_opt = lil_cgu_lower_profiled(cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
+        cfg.shared, legacy_spawn, defines_vtables, shard_fns, typed)?
+    if cfg.validate_pgo {
+        let expected = qbuild_profile(cfg, pkg_name, shard_fns, is_entry && defines_vtables)?
+        defer { if let Some(p) = expected { p.bytes.drop() } }
+        let replay = lil_cgu_open(backend_opts, pic, storage)?
+        defer { unsafe { kova_llvm_bridge_cgu_destroy(replay.handle) } }
+        let _ = lil_cgu_lower_profiled(replay, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
+            cfg.shared, legacy_spawn, defines_vtables, shard_fns, expected)?
+        if lil_cgu_render_ir(cgu)? != lil_cgu_render_ir(replay)? { return Err("TV: object shard differs from replay") }
     }
     let t_opt0 = unsafe { keel_monotonic_now_ns() }
     if need_opt { lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer)? }
     let t_obj0 = unsafe { keel_monotonic_now_ns() }
     let res = lil_emit_loaded_object(cgu, backend_opts, out_obj_path, storage)
+    if res.is_ok() && cfg.validate_pgo {
+        let object = qbuild_read_file_bytes(out_obj_path)?
+        defer object.drop()
+        let _ = stage1_stderr("kpgo-object: " + qbuild_link_content_digest(object) + " plans=" + blake3_hex(cfg.codegen_mode) + "\n")
+    }
     let t_end = unsafe { keel_monotonic_now_ns() }
     if res.is_ok() && direct_trace {
         let low_us = (t_opt0 - t_low0) / 1000

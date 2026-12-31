@@ -560,3 +560,166 @@ if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
     add_dependencies(kova kova_rt_shared)
     install(FILES "$<TARGET_FILE:kova_rt_shared>" DESTINATION lib)
 endif()
+
+# Package the Kova-produced core independently of the native PAL. The
+# bootstrap compiler only exposes CBPIR for the root of each object build.
+function(kova_profile_runtime mode)
+    set(objects "")
+    set(inputs "")
+    set(reports "")
+    set(patches "")
+    set(profile_input "")
+    if(NOT mode MATCHES "^(train|use)$" OR CMAKE_CROSSCOMPILING)
+        message(FATAL_ERROR "Expected a native train or use runtime")
+    endif()
+    if(KOVA_PGO_REQUIRE_RUNTIME OR KEEL_PREBUILT_RUNTIME_DIR)
+        message(FATAL_ERROR "Partial runtime coverage: compatible full training bundle unavailable")
+    endif()
+    message(STATUS "Partial runtime PGO coverage: eligible root CBPIR function entries only")
+    find_program(KOVA_PGO_CLANG clang HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin" REQUIRED)
+    find_program(KOVA_PGO_LINK llvm-link HINTS "${LLVM_TOOLS_BINARY_DIR}" "${LLVM_DIR}/../../../bin" REQUIRED)
+    set(dir "${CMAKE_CURRENT_BINARY_DIR}/kpgo/${mode}")
+    file(MAKE_DIRECTORY "${dir}")
+    set(tool "${dir}/plan${CMAKE_EXECUTABLE_SUFFIX}")
+    set(producer "${_keel_stage1_exe}")
+    set(tool_deps kova_rt_core kova_rt kova_rt_obs_stub)
+    if(KEEL_PREBUILT_STAGE1_COMPILER)
+        set(producer "${KEEL_PREBUILT_STAGE1_COMPILER}")
+        set(tool_deps)
+    endif()
+    set(env "${CMAKE_COMMAND}" -E env "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+        "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KOVA_CGU_JOBS=2")
+    set(profile_code "let profile = \"\"")
+    if(mode STREQUAL "use")
+        if(NOT EXISTS "${KOVA_PGO_RUNTIME_PROFILE}")
+            message(FATAL_ERROR "KOVA_PGO_RUNTIME_PROFILE must name a complete v2 profile")
+        endif()
+        configure_file("${KOVA_PGO_RUNTIME_PROFILE}" "${dir}/input.kpgo" COPYONLY)
+        set(profile_code "let profile = read_raw(\"input.kpgo\")?")
+        set(profile_input "${dir}/input.kpgo")
+    endif()
+    # The native planner is built by the application compiler. Use its
+    # resolved target, or the deployment map for non-default build flags.
+    set(KOVA_PGO_TARGET_MAP "" CACHE FILEPATH "Application attribution map for runtime training and use")
+    set(map_args)
+    set(map_output)
+    if(KOVA_PGO_TARGET_MAP)
+        configure_file("${KOVA_PGO_TARGET_MAP}" "${dir}/target.map" COPYONLY)
+    else()
+        set(map_args "--pgo-map=target.map")
+        set(map_output "${dir}/target.map")
+    endif()
+    set(units "")
+    set(manifest "coverage=partial root-entries-only\narchive=libkova_rt_core_${mode}.a\n")
+    set(roots "${_kova_rt_wait_exports}" ${_kova_rt_subsystem_roots})
+    list(REMOVE_DUPLICATES roots)
+    list(SORT roots)
+    # Capture the root IR separately from imported modules. Reassemble the
+    # entire object after instrumentation so no imported definitions are lost.
+    file(CONFIGURE OUTPUT "${dir}/link.cmake" CONTENT [=[
+file(GLOB modules "${name}.ir/pkg_*.ll")
+list(SORT modules COMPARE NATURAL)
+if(NOT modules)
+    message(FATAL_ERROR "No LLVM modules for ${name}")
+endif()
+list(POP_BACK modules root)
+if(NOT compile)
+    configure_file("${root}" "${name}.ll" COPYONLY)
+else()
+    execute_process(COMMAND "${link}" ${modules} "${name}.patched.ll" -o "${name}.bc"
+        COMMAND_ERROR_IS_FATAL ANY)
+    execute_process(COMMAND "${clang}" -O3 -fPIC -c "${name}.bc" -o "${object}"
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
+]=] @ONLY)
+    foreach(piece IN LISTS roots)
+        file(RELATIVE_PATH path "${_kova_rt_root}" "${piece}")
+        string(REPLACE "/" "_" name "${path}")
+        string(REGEX REPLACE "\\.(kova|keel)$" "" name "${name}")
+        if(KOVA_PGO_RUNTIME_MODULES AND NOT name IN_LIST KOVA_PGO_RUNTIME_MODULES)
+            continue()
+        endif()
+        set(excluded false)
+        # Until typed annotation metadata is available fail closed on any
+        # protected root instead of dropping individual source attributes.
+        file(STRINGS "${piece}" protected REGEX "@(no_pgo|constant_time|sensitive)")
+        if(protected OR name STREQUAL "obs_kpgo")
+            set(excluded true)
+        endif()
+        set(launch)
+        if(piece IN_LIST _kova_native_debug_os_roots)
+            set(launch ${_kova_native_debug_os_launch})
+        endif()
+        set(object "${dir}/${name}${CMAKE_C_OUTPUT_EXTENSION}")
+        add_custom_command(OUTPUT "${dir}/${name}.pir" "${dir}/${name}.ll"
+            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${dir}/${name}.ir"
+            COMMAND ${env} ${launch} "KOVA_EMIT_LLVM_DIR=${dir}/${name}.ir" "${producer}" build "${piece}"
+                --emit-obj --export-only --shared --opt=0 ${_kova_rt_target_args}
+                --emit-cbpir "${name}.pir" --emit-llvm -o "${name}.unpatched.o"
+            COMMAND "${CMAKE_COMMAND}" "-Dname=${name}" -P link.cmake
+            DEPENDS "${producer}" "${dir}/link.cmake" ${_kova_rt_sources} ${tool_deps}
+            WORKING_DIRECTORY "${dir}" VERBATIM)
+        list(APPEND inputs "${dir}/${name}.pir" "${dir}/${name}.ll")
+        string(APPEND units "    runtime_unit(\"${name}\", read_raw(\"${name}.pir\")?, t, profile, ${excluded})?\n"
+            "    parts.push(read_raw(\"${name}.kpgo\")?)\n")
+        string(APPEND manifest "${name}${CMAKE_C_OUTPUT_EXTENSION} ${path} ${name}.kpgo ${name}.coverage\n")
+        list(APPEND reports "${dir}/${name}.kpgo" "${dir}/${name}.coverage")
+        list(APPEND patches "${dir}/${name}.patched.ll")
+        add_custom_command(OUTPUT "${object}"
+            COMMAND "${CMAKE_COMMAND}" "-Dname=${name}" "-Dobject=${object}" "-Dlink=${KOVA_PGO_LINK}"
+                "-Dclang=${KOVA_PGO_CLANG}" -Dcompile=ON -P link.cmake
+            DEPENDS "${dir}/${name}.patched.ll" "${dir}/link.cmake"
+            WORKING_DIRECTORY "${dir}" VERBATIM)
+        list(APPEND objects "${object}")
+    endforeach()
+    if(NOT objects)
+        message(FATAL_ERROR "No runtime modules selected")
+    endif()
+    file(CONFIGURE OUTPUT "${dir}/members.txt" CONTENT "@manifest@" @ONLY)
+    file(CONFIGURE OUTPUT "${dir}/plan.kova" CONTENT [=[
+import stage1.pgo.kpgo_attribution.{attribution_open}
+import stage1.pgo.kpgo_raw.{runtime_unit, runtime_catalog}
+import stage1.pgo.kpgo_recover.{read_raw}
+import stage1.storage.vec.{DomainVec}
+
+fn plan() -> Result[void, String] {
+    let deployment = attribution_open(read_raw("target.map")?)?
+    defer deployment.destroy()
+    let t = deployment.catalog.target
+    @profile_code@
+    let parts = DomainVec[String].new()
+    defer parts.drop()
+@units@
+    return runtime_catalog(parts, t)
+}
+
+pub fn main() -> i32 {
+    plan() catch err { println(err); return 1 }
+    return 0
+}
+]=] @ONLY)
+    add_custom_command(OUTPUT "${tool}" ${map_output}
+        COMMAND ${env} "${producer}" build --opt=0 plan.kova ${map_args} -o "${tool}"
+        DEPENDS "${producer}" "${dir}/plan.kova" ${_keel_stage1_sources} ${tool_deps}
+        WORKING_DIRECTORY "${dir}" VERBATIM)
+    add_custom_command(OUTPUT "${dir}/runtime.kpgo" "${dir}/offsets.c" ${reports} ${patches}
+        COMMAND "${tool}" DEPENDS "${tool}" "${dir}/target.map" ${inputs} ${profile_input}
+        WORKING_DIRECTORY "${dir}" VERBATIM)
+    set_source_files_properties(${objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    set(lib "kova_rt_core_${mode}")
+    add_library(${lib} STATIC ${objects} ${_keel_flight_objects})
+    set_target_properties(${lib} PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
+    if(mode STREQUAL "train")
+        target_sources(${lib} PRIVATE "${dir}/offsets.c")
+        target_link_libraries(${lib} INTERFACE kova_train)
+    endif()
+    add_library(kova_rt_selected_core ALIAS ${lib})
+    install(TARGETS ${lib} ARCHIVE DESTINATION lib)
+    install(FILES "${dir}/members.txt" "${dir}/runtime.kpgo" ${reports} DESTINATION lib/kpgo/${mode})
+endfunction()
+
+if(KOVA_PGO_RUNTIME STREQUAL "normal")
+    add_library(kova_rt_selected_core ALIAS kova_rt_core)
+else()
+    kova_profile_runtime("${KOVA_PGO_RUNTIME}")
+endif()

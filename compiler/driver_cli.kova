@@ -3,6 +3,7 @@ package kova_stage1
 
 import build_options.{build_pgo_profile, build_pgo_use}
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{DomainBytes}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, ends_with, contains, split}
 import dev_cache.feature_gate.{DEV_MIN_MAX_DISK_BYTES, dev_parse_mode_token}
 
@@ -45,6 +46,7 @@ pub enum Command {
     Bench,
     Debug,
     Obs,
+    Pgo,
     Profile,
     Resources,
     Explain,
@@ -72,13 +74,15 @@ pub fn driver_option_schema() -> DomainVec[DriverOptionSchema] {
     for name in ["-o", "-p", "--package", "--format", "--emit-c-header", "--check", "--global-cache-dir", "--backend", "--target", "--ndk",
         "--keep-obj", "--emit-depfile", "--hotpatch-sock", "--emit-analysis", "--analysis-filter", "--link-lib", "--seed", "--replay", "--track-alloc", "--filter",
         "--release-symbols", "--obs-anchors", "--probe", "--wasm-chunks", "--wasm-bridge", "--wasm-split-plan",
-        "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs", "--pgo-profile", "--pgo-use", "--use-verified-facts", "--quarantine-store", "--obs-check-mode", "--emit-op-dict", "--sanitize", "--timings-chrome", "--watch-cycles",
+        "--wasm-static-manifest", "--wasm-base-url", "--coro-mode", "--obs", "--pgo-profile", "--pgo-use",
+        "--pgo-report", "--pgo-runtime-catalog", "--pgo-min-match", "--pgo-layout", "--pgo-feedback", "--pgo-map",
+        "--use-verified-facts", "--quarantine-store", "--obs-check-mode", "--emit-op-dict", "--sanitize", "--timings-chrome", "--watch-cycles",
         "--compiler", "--base-ref", "--governance-base", "--governance-evidence", "--internal-agent-test-diagnostics",
         "--diagnostic-page", "--explain-trace", "--compiler-dev", "--dev-cache-max-bytes", "--emit-ir-diff", "--libc", "--cpu", "--emit-cbpir",
         "--emit-mgr-graph", "--freestanding-archive", "--opt", "-D", "--opt-remarks", "--crt", "--allocator"] {
         schema.push(DriverOptionSchema { name: name, kind: DriverOptionKind.Value, cmd_mask: driver_option_schema_cmd_mask(name) })
     }
-    for name in ["--syntax-only", "--warn-serial-suspend", "--json", "--dump-ast", "--dump-ir", "--emit-llvm", "--emit-bmeta",
+    for name in ["--no-cache", "--pgo-strict", "--pgo-require-runtime", "--syntax-only", "--warn-serial-suspend", "--json", "--dump-ast", "--dump-ir", "--emit-llvm", "--emit-bmeta",
         "--emit-sema-json", "--hot-reload", "--release", "--size", "--strip-diagnostics", "--compact-rt", "--emit-obj", "--export-only", "--wasm-debug", "--wasm-trace",
         "--apply-plan", "--dry-run", "--verify-perf-lock", "--self-link", "--system-libs", "--shared", "--eject-build", "--sim",
         "--shrink", "--doc", "--workspace", "--all-targets", "--lint-std", "--watch", "--watch-once", "--batch", "--daemon", "--timings", "--prove-stats",
@@ -115,6 +119,7 @@ pub fn driver_command_type(name: String) -> Option[Command] {
     if name == "wasm" { return Some(Command.Wasm) }
     if name == "bench" { return Some(Command.Bench) }
     if name == "debug" { return Some(Command.Debug) }
+    if name == "pgo" { return Some(Command.Pgo) }
     if name == "obs" { return Some(Command.Obs) }
     if name == "profile" { return Some(Command.Profile) }
     if name == "resources" { return Some(Command.Resources) }
@@ -153,6 +158,9 @@ pub struct DriverCommandPlan {
     pub syntax_only: bool,
     pub args_start: i64,
     pub session: CompileSession,
+    // Optional caller-owned v2 target snapshot, outside the query arena.
+    pub pgo_outputs: Option[DomainVec[String]] = None,
+    pub pgo_manifest: Option[DomainBytes] = None,
 }
 
 pub fn driver_plan_new(argc: i64) -> DriverCommandPlan {
@@ -300,7 +308,7 @@ pub fn driver_command_known(command: String) -> bool {
     return driver_compile_command(command) || command == "fmt" || command == "lint" || command == "doc" || command == "lsp" || command == "print-link-args" ||
         command == "init" || command == "update" || command == "fetch" || command == "add" || command == "install" || command == "bindgen" || command == "inspect" || command == "holes" || command == "std" || command == "query" ||
         command == "tidy" || command == "cache" || command == "wasm" || command == "bench" ||
-        command == "debug" || command == "obs" || command == "profile" || command == "resources" || command == "explain" || command == "diff" || command == "api-diff" ||
+        command == "debug" || command == "pgo" || command == "obs" || command == "profile" || command == "resources" || command == "explain" || command == "diff" || command == "api-diff" ||
         command == "daemon" || command == "dev" || command == "sysroot" || command == "verify" || command == "patch" ||
         command == "inspect-public-api" || command == "inspect-iteration" ||
         command == "inspect-permissions" || command == "inspect-captures"
@@ -329,6 +337,7 @@ fn driver_flag_option(name: String) -> bool {
 }
 
 fn driver_option_allowed(command: String, name: String) -> bool {
+    if starts_with(name, "--pgo-") && name != "--pgo-use" && name != "--pgo-profile" { return command == "build" }
     if name == "--cpu" { return driver_compile_command(command) || command == "bench" }
     if name == "--check" || name == "--emit-layout-asserts" { return command == "emit-header" }
     if name == "--hot-reload" { return command == "build" || command == "run" }
@@ -337,7 +346,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--internal-agent-test-diagnostics" { return command == "test" }
     if name == "--lint-std" || name == "--diagnostic-page" || name == "--explain-trace" { return command == "check" }
     if name == "--experimental-doc-diag" { return command == "check" || command == "lint" }
-    if name == "--emit-obj" || name == "--emit-depfile" || name == "--export-only" { return command == "build" }
+    if name == "--no-cache" || name == "--emit-obj" || name == "--emit-depfile" || name == "--export-only" { return command == "build" }
     if name == "--workspace" || name == "-p" || name == "--package" {
         return command == "build" || command == "run" || command == "test"
     }
@@ -358,12 +367,13 @@ fn driver_option_allowed(command: String, name: String) -> bool {
 }
 
 fn driver_option_schema_cmd_mask(name: String) -> u64 {
+    if starts_with(name, "--pgo-") && name != "--pgo-use" && name != "--pgo-profile" { return CMD_BUILD }
     if name == "--backend" || name == "--obs" || name == "--pgo-use" || name == "--pgo-profile" || name == "--use-verified-facts" || name == "--quarantine-store" || name == "--obs-check-mode" || name == "--emit-op-dict" || name == "--sanitize" ||
         name == "--opt-remarks" || name == "--size" || name == "--strip-diagnostics" || name == "--compact-rt" || name == "--crt" || name == "--allocator" { return CMD_COMPILE }
     if name == "--daemon" || name == "--prove-stats" { return CMD_COMPILE }
     if name == "--internal-agent-test-diagnostics" || name == "--seed" || name == "--replay" || name == "--filter" || name == "--sim" { return CMD_TEST }
     if name == "--lint-std" || name == "--diagnostic-page" || name == "--explain-trace" { return CMD_CHECK }
-    if name == "--emit-obj" || name == "--emit-depfile" || name == "--export-only" { return CMD_BUILD }
+    if name == "--no-cache" || name == "--emit-obj" || name == "--emit-depfile" || name == "--export-only" { return CMD_BUILD }
     if name == "--probe" { return CMD_RUN | CMD_TEST }
     if name == "--shared" || name == "--ndk" { return CMD_BUILD | CMD_CHECK }
     return CMD_ALL
@@ -474,6 +484,12 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
     }
     if name == "--backend" { return value == "llvm" || value == "direct" || value == "direct-strict" }
     if name == "--release-symbols" { return value == "none" || value == "line-tables" }
+    if name == "--pgo-min-match" {
+        let Some(n) = driver_unsigned(value) else { return false }
+        return n <= 100
+    }
+    if name == "--pgo-layout" { return value == "auto" || value == "off" || value == "required" }
+    if name == "--pgo-feedback" { return value == "safe" || value == "off" || value == "experimental" }
     if name == "--obs" { return value == "off" || value == "lite" || value == "train" }
     if name == "--obs-anchors" { return value == "explicit" }
     if name == "--wasm-chunks" { return value == "single" || value == "layered" }
@@ -705,6 +721,10 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: DomainVec[String]) -> Dr
                 else { "invalid value for " + name }
             driver_bad(plan, at, msg)
         }
+        if starts_with(name, "--pgo-") && driver_has_option(plan, name) {
+            driver_bad(plan, at, "duplicate option " + name)
+            break
+        }
         plan.options.push(DriverOption { name: name, value: value })
         if name == "-o" { plan.output = value; plan.output_specified = true }
         if lint_host { plan.action = "host" }
@@ -859,6 +879,10 @@ pub fn driver_parse_cli(argv: DomainVec[String]) -> DriverCommandPlan {
                     else { "invalid value for " + name }
                 driver_bad(plan, at, message)
             }
+        }
+        if starts_with(name, "--pgo-") && driver_has_option(plan, name) {
+            driver_bad(plan, at, "duplicate option " + name)
+            break
         }
         plan.options.push(DriverOption { name: name, value: value })
         if name == "-o" { plan.output = value; plan.output_specified = true }

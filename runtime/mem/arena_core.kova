@@ -16,7 +16,7 @@ import rt.mem.arena_pool.{acquire_arena_chunk, append, arena_id, asan_active, as
     keel_mem_current_cache, keel_mem_lock_chunks, keel_mem_unlock_chunks, keel_perf_count,
     pool_global, quarantine_enabled, release_lease, remove, return_arena_chunk, return_borrowed_chunk, sanitize_enabled,
     set_cache_count, take_cached_chunk, take_cached_manager, thread_cache}
-import rt.mem.arena_observation.{PC_OVERFLOW, depot_used_slots, get_obs_mode, observe_growth,
+import rt.mem.arena_observation.{PC_OVERFLOW, depot_used_slots, get_obs_mode, observe_growth, observe_slow,
     set_obs_mode, warn_high_watermark, warn_arena_bloat}
 
 const ARENA_CACHE_CHUNKS_OFFSET: usize = 8
@@ -599,6 +599,7 @@ fn grow(mgr: *mut Manager, entry: *mut ChunkRecord, start: usize, bytes: usize,
             if next_chunk == 0 { return allocated(empty_ref()) }
         }
         keel_perf_count(if oversized { 4 } else { 3 }, 1)
+        observe_slow(if oversized { 1 } else { 0 }, 1)
         bind_chunk(mgr, next_chunk, shared)
         let next = at[ChunkRecord](next_chunk)
         let mut offset = observe_growth((*next).base, (*mgr).arena, slack, caller_pc)
@@ -655,6 +656,8 @@ fn alloc_from(manager: usize, size: usize, alignment: usize, caller_pc: u64) -> 
     let address = lease_addr(manager)
     let state = admit_manager(mgr)
     if !live(state) { return empty_ref() }
+    // One opportunity per admitted request, including a possible gate retry.
+    observe_slow(5, 1)
     let result = allocate(mgr, size, alignment, state == SHARED_BUSY, false, caller_pc)
     leave(address, state)
     if !result.needs_gate { return result.value }

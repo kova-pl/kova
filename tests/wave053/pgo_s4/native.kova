@@ -1,0 +1,286 @@
+// Direct entry points have no LLVM recovery path. Propagate every DirectError.
+import stage1.direct_common.direct_cbpir.{CbpirCursor}
+import stage1.direct_common.direct_types.{DirectTarget, DirectLowerOptions, NativePlan}
+import stage1.direct_common.direct_pgo.{decisive, cold_edge, frequency_weight, add_score}
+import stage1.direct_aarch64.arm64_lower.{direct_aarch64_lower_raw}
+import stage1.direct_aarch64.arm64_promotion.{analyze_arm64_profiled}
+import stage1.direct_x86_64.x64_lower.{direct_x86_64_lower_raw}
+import stage1.direct_x86_64.x64_promote.{x64_promote_default_config, x64_analyze_and_select_promotions}
+import stage1.pgo.kpgo_codec_v2.{Target, Profile, Site, kpgo_encode_v2, kpgo_decode_v2}
+import stage1.pgo.kpgo_catalog.{kpgo_function, kpgo_target}
+import stage1.pgo.kpgo_match.{kpgo_match}
+import stage1.pir.cbpir_pgo_hash.{Frame}
+import stage1.pir.cbpir_format.{
+    CBPIR_NONE, CBPIR_CONST_INT, CBPIR_OP_CONST, CBPIR_OP_VAR, CBPIR_OP_ADD, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_PARAM, CBPIR_OP_BRANCH, CBPIR_OP_CALL_RESOLVED, CBPIR_FN_EXTERN, CBPIR_OP_UNREACHABLE, CBPIR_OP_JUMP,
+    CBPIR_OP_RETURN, CBPIR_TY_I64, CBPIR_TY_VOID,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirSpan, CbpirType,
+}
+import stage1.pir.cbpir_pgo.{PgoCatalog, PgoDeclaration, cbpir_pgo_catalog}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.encoding.{hex_encode}
+
+fn ty(kind: u8) -> CbpirType {
+    return CbpirType { kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 }
+}
+
+fn ins(op: u16, id: u32, a: u32, b: u32, c: u32) -> CbpirInst {
+    return CbpirInst { opcode: op, result_id: id, type_id: if op == CBPIR_OP_RETURN { 0 } else { 1 },
+        flags: 0, op0: a, op1: b, op2: c, span_id: CBPIR_NONE, scope_id: CBPIR_NONE }
+}
+
+fn profile_wire(cat: PgoCatalog, t: Target, entry: u64, yes: u64, no: u64) -> Result[String, String] {
+    let profile = Profile.create(t, cat.digest)
+    defer profile.destroy()
+    profile.functions.push(kpgo_function(cat.functions.index_get(0)))
+    for i in 0..2 {
+        let site = cat.sites.index_get(i)
+        let payload = Frame.start(""); defer payload.drop()
+        if i == 0 { payload.number(entry, 8) }
+        else {
+            payload.number(yes, 8)
+            payload.number(no, 8)
+        }
+        profile.sites.push(Site { function: 0, ordinal: i, kind: builtin.to[i64](site.kind),
+            source: 1, quality: 0, shape: site.shape_hash, observations: if i == 0 { entry } else { yes + no }, lost: 0, payload: payload.snapshot() })
+    }
+    return kpgo_encode_v2(profile)
+}
+
+fn check_multi_source(cat: PgoCatalog, t: Target) -> Result[void, String] {
+    let profile = kpgo_decode_v2(profile_wire(cat, t, 1000, 995, 5)?, Some(t))?
+    defer profile.destroy()
+    let mut f = profile.functions.index_get(0)
+    f.count += 1
+    let _ = profile.functions.set(0, f)
+    let mut sample = profile.sites.index_get(1)
+    sample.source = 4
+    let reversed = Frame.start(""); defer reversed.drop()
+    reversed.number(5, 8)
+    reversed.number(995, 8)
+    sample.payload = reversed.snapshot()
+    profile.sites.push(sample)
+    let absent = DomainMap[String, bool].new(); defer absent.drop()
+    let report = kpgo_match(kpgo_encode_v2(profile)?, t, cat, absent, true, 100)?
+    defer report.destroy()
+    let rows = report.plan.evidence
+    assert(rows.len() == 3)
+    let inst = cat.sites.index_get(1).pod_local_inst
+    for _ in 0..2 {
+        let plan = NativePlan.create(cat, report.plan)?
+        defer plan.destroy()
+        assert((plan.count(0, inst, 0) ?? { 0 }) == 995)
+        assert((plan.count(0, inst, 1) ?? { 0 }) == 5)
+        let exact = rows.index_get(1)
+        let _ = rows.set(1, rows.index_get(2))
+        let _ = rows.set(2, exact)
+    }
+    return Ok(void)
+}
+
+const CHOOSE: u8 = 0
+const TRAP: u8 = 1
+const IMPLICIT_VOID: u8 = 2
+const CROSS_BLOCK: u8 = 3
+const DEBUG_LINES: u8 = 4
+
+// choose(flag, left, right) = (if flag { left + left + 111 } else { right + right + 222 }) + 333
+fn exercise(target: DirectTarget, triple: String, arm: bool, hot: bool, fixture: u8) -> Result[void, String] {
+    let cross = fixture == CROSS_BLOCK
+    let raw = fixture == TRAP || cross
+    let implicit = fixture == IMPLICIT_VOID
+    let p = CbpirInternPool.create()?
+    defer p.destroy()
+    let pkg = p.intern_sym("app")?
+    let name = p.intern_sym("choose")?
+    let flag = p.intern_sym("flag")?
+    let left = p.intern_sym("left")?
+    let right = p.intern_sym("right")?
+    let _ = p.intern_type("void", ty(CBPIR_TY_VOID))?
+    let _ = p.intern_type("i64", ty(CBPIR_TY_I64))?
+    for i in 0..3 {
+        let sym = if i == 0 { flag } else if i == 1 { left } else { right }
+        p.fields.push(CbpirField { name_sym: sym, type_id: 1, align: 0, flags: 0 })
+    }
+    if cross {
+        // Block 1 is cold. Its unmeasured successor 3 must consume the original
+        // call result even though block 3 sorts before block 1 by temperature.
+        p.insts.push(ins(CBPIR_OP_PARAM, 0, 0, 0, 0))
+        p.insts.push(ins(CBPIR_OP_BRANCH, CBPIR_NONE, 0, 1, 2))
+        p.insts.push(ins(CBPIR_OP_CALL_RESOLVED, 2, 0, 0, 1))
+        p.insts.push(ins(CBPIR_OP_JUMP, CBPIR_NONE, 3, 0, 0))
+        p.insts.push(ins(CBPIR_OP_CONST, 4, p.intern_const_scalar(222, CBPIR_CONST_INT, 1)?, 0, 0))
+        p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 4, 0, 0))
+        p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 2, 0, 0))
+        for j in 0..7 { let _ = p.push_extra(builtin.lossy_to[u32](j))? }
+        for j in 0..4 {
+            p.blocks.push(CbpirBlock { insts_start: builtin.lossy_to[u32](2 * j),
+                insts_len: if j == 3 { 1 } else { 2 }, tail_inst: CBPIR_NONE,
+                flags: if j == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
+        }
+    } else if raw {
+        // Entry -> trap or hot -> exit. Source order deliberately puts trap first.
+        p.insts.push(ins(CBPIR_OP_PARAM, 0, 0, 0, 0))
+        p.insts.push(ins(CBPIR_OP_BRANCH, CBPIR_NONE, 0, 1, 2))
+        p.insts.push(ins(CBPIR_OP_UNREACHABLE, CBPIR_NONE, 0, 0, 0))
+        p.insts.push(ins(CBPIR_OP_CONST, 3, p.intern_const_scalar(222, CBPIR_CONST_INT, 1)?, 0, 0))
+        p.insts.push(ins(CBPIR_OP_JUMP, CBPIR_NONE, 3, 0, 0))
+        p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 3, 0, 0))
+        for j in 0..6 { let _ = p.push_extra(builtin.lossy_to[u32](j))? }
+        for j in 0..4 {
+            p.blocks.push(CbpirBlock { insts_start: if j == 0 { 0 } else if j == 1 { 2 } else if j == 2 { 3 } else { 5 },
+                insts_len: if j % 2 == 0 { 2 } else { 1 }, tail_inst: CBPIR_NONE,
+                flags: if j == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
+        }
+    } else {
+        p.insts.push(ins(CBPIR_OP_VAR, 0, flag, 0, 0))
+        for i in 0..2 {
+            let id: u32 = if i == 0 { 1 } else { 6 }
+            let sym = if i == 0 { left } else { right }
+            let k = p.intern_const_scalar(if i == 0 { 111 } else { 222 }, CBPIR_CONST_INT, 1)?
+            p.insts.push(ins(CBPIR_OP_VAR, id, sym, 0, 0))
+            p.insts.push(ins(CBPIR_OP_VAR, id + 1, sym, 0, 0))
+            p.insts.push(ins(CBPIR_OP_ADD, id + 2, id, id + 1, 0))
+            p.insts.push(ins(CBPIR_OP_CONST, id + 3, k, 0, 0))
+            p.insts.push(ins(CBPIR_OP_ADD, id + 4, id + 2, id + 3, 0))
+        }
+        p.insts.push(ins(CBPIR_OP_IF_EXPR, 11, 0, 1, 2))
+        p.insts.push(ins(CBPIR_OP_CONST, 12, p.intern_const_scalar(333, CBPIR_CONST_INT, 1)?, 0, 0))
+        p.insts.push(ins(CBPIR_OP_ADD, 13, 11, 12, 0))
+        // The void variant ends with the addition as a continuation statement.
+        if !implicit { p.insts.push(ins(CBPIR_OP_RETURN, CBPIR_NONE, 13, 0, 0)) }
+        if fixture == DEBUG_LINES {
+            // Record each arm at its first statement and the continuation at
+            // the return. The first few tokens of choose.kova are all on line 1.
+            for i in 0..3 {
+                let index: i64 = if i == 0 { 4 } else if i == 1 { 9 } else { 14 }
+                let mut stmt = p.insts.index_get(index)
+                stmt.span_id = builtin.lossy_to[u32](i)
+                let _ = p.insts.set(index, stmt)
+                p.spans.push(CbpirSpan { line: builtin.lossy_to[u32](2 + i), col: 1, file_id: 0 })
+            }
+            let _ = p.push_extra(11)?
+            let _ = p.push_extra(14)?
+            let _ = p.push_extra(4)?
+            let _ = p.push_extra(9)?
+            for i in 0..3 {
+                p.blocks.push(CbpirBlock { insts_start: if i == 0 { 0 } else if i == 1 { 2 } else { 3 },
+                    insts_len: if i == 0 { 2 } else { 1 }, tail_inst: if i == 0 { CBPIR_NONE } else if i == 1 { 5 } else { 10 },
+                    flags: if i == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
+            }
+        } else {
+            let start = p.push_extra(if implicit { 13 } else { 14 })?
+            for i in 0..3 {
+                p.blocks.push(CbpirBlock { insts_start: start, insts_len: if i == 0 { 1 } else { 0 },
+                    tail_inst: if i == 0 { CBPIR_NONE } else if i == 1 { 5 } else { 10 },
+                    flags: if i == 0 { 1 } else { 0 }, cleanups_start: 0, cleanups_len: 0 })
+            }
+        }
+    }
+    p.funcs.push(CbpirFuncDecl { name_sym: name, link_sym: name, export_sym: name, ret_type: if implicit { 0 } else { 1 },
+        params_start: 0, params_len: 3, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0 })
+    if cross {
+        let tick = p.intern_sym("tick")?
+        p.funcs.push(CbpirFuncDecl { name_sym: tick, link_sym: tick, export_sym: CBPIR_NONE, ret_type: 1,
+            params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+            flags: CBPIR_FN_EXTERN, pod_index: CBPIR_NONE, effect_mask: 0 })
+    }
+    p.pods.push(CbpirPod { fn_id: 0, blocks_start: 0, blocks_len: if raw { 4 } else { 3 }, insts_start: 0, insts_len: builtin.lossy_to[u32](p.insts.len()),
+        spans_start: 0, spans_len: builtin.lossy_to[u32](p.spans.len()), scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0 })
+    let blob = p.serialize(0, pkg, CBPIR_NONE, false)?
+    defer blob.drop()
+    let meta = DomainMap[i64, PgoDeclaration].new(); defer meta.drop()
+    let cat = cbpir_pgo_catalog(blob, meta)?
+    defer cat.destroy()
+    assert(cat.sites.len() == 2)
+    let t = kpgo_target(triple, "abi", 8, "", "pco", "", "", "")
+    let absent = DomainMap[String, bool].new(); defer absent.drop()
+    check_multi_source(cat, t)?
+    let wire = profile_wire(cat, t, 1000, if hot { 995 } else { 5 }, if hot { 5 } else { 995 })?
+    let report = kpgo_match(wire, t, cat, absent, true, 100)?
+    defer report.destroy()
+    let plan = NativePlan.create(cat, report.plan)?
+    defer plan.destroy()
+    let cur = CbpirCursor.open_bytes(blob) catch e { return Err(e.message()) }
+    let fd = p.funcs.index_get(0)
+    let pod = p.pods.index_get(0)
+    let expected = if hot { left } else { right }
+    if !raw && arm {
+        let map = DomainVec[u32].new(); defer map.drop()
+        let a = analyze_arm64_profiled(cur, fd, pod, false, false, map, Some(plan)) catch e { return Err(e.message()) }
+        defer a.destroy()
+        assert(a.entries.len() == 2 && a.entries.index_get(0).name_sym == expected)
+    } else if !raw {
+        let mut cfg = x64_promote_default_config()
+        cfg.pgo_plan = Some(plan)
+        let x = x64_analyze_and_select_promotions(cur, target.abi(), fd, pod, cfg) catch e { return Err(e.message()) }
+        defer x.destroy()
+        assert(x.bindings.len() == 2 && x.bindings.index_get(0).name_sym == expected)
+    }
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    // A single right-arm hit must not reorder the static promotion candidates,
+    // even if the entry counter alone would qualify for weighting.
+    let one = kpgo_match(profile_wire(cat, t, 1, 0, 1)?, t, cat, absent, true, 100)?
+    defer one.destroy()
+    let low = NativePlan.create(cat, one.plan)?
+    defer low.destroy()
+    let rare = kpgo_match(profile_wire(cat, t, 1000, 0, 1)?, t, cat, absent, true, 100)?
+    defer rare.destroy()
+    let sparse = NativePlan.create(cat, rare.plan)?
+    defer sparse.destroy()
+    // An absent branch has no counter range even though its entry matched.
+    let _ = absent.insert(cat.sites.index_get(1).key, true)
+    let partial = kpgo_match(wire, t, cat, absent, true, 100)?
+    defer partial.destroy()
+    let incomplete = NativePlan.create(cat, partial.plan)?
+    defer incomplete.destroy()
+    let baseline = DomainBytes.new(); defer baseline.drop()
+    for pass in 0..5 {
+        let opts = DirectLowerOptions { target: target, source_name: "choose.kova", emit_entry: false,
+            export_only: false, shard_fns: None, pgo_plan: if pass == 0 { None } else if pass == 1 { Some(plan) } else if pass == 2 {
+                Some(incomplete)
+            } else if pass == 3 { Some(low) } else { Some(sparse) } }
+        let obj = if arm { direct_aarch64_lower_raw(addr, blob.len(), opts) catch e { return Err(e.message()) } }
+            else { direct_x86_64_lower_raw(addr, blob.len(), opts) catch e { return Err(e.message()) } }
+        defer obj.drop()
+        if pass == 0 { baseline.append_bytes(obj) catch { return Err("baseline copy") } }
+        if pass >= 2 {
+            if !obj.eq(baseline) { return Err("missing or low-confidence profile changed " + triple) }
+            continue
+        }
+        println(hex_encode(obj.to_str_raw() catch { return Err("object bytes") }))
+    }
+    return Ok(void)
+}
+
+fn verify() -> Result[void, String] {
+    assert(!decisive(63, 0) && decisive(39, 25) && !decisive(38, 26))
+    assert(decisive(60, 40) && !decisive(59, 41))
+    assert(cold_edge(5, 1000) && !cold_edge(6, 1000) && !cold_edge(0, 999))
+    assert(frequency_weight(0, 1000) == 1 && frequency_weight(1001, 1000) == 17)
+    assert(frequency_weight(18446744073709551615, 1) == 4096)
+    assert(add_score(9223372036854775806, 7) == 9223372036854775807)
+    for i in 0..2 {
+        exercise(DirectTarget.MacOsArm64, "aarch64-apple-darwin", true, i == 0, CHOOSE)?
+        exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, i == 0, CHOOSE)?
+        exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, i == 0, CHOOSE)?
+        exercise(DirectTarget.WindowsX86_64, "x86_64-pc-windows-msvc", false, i == 0, CHOOSE)?
+    }
+    exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, false, TRAP)?
+    exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, false, TRAP)?
+    exercise(DirectTarget.WindowsX86_64, "x86_64-pc-windows-msvc", false, true, IMPLICIT_VOID)?
+    exercise(DirectTarget.LinuxAarch64, "aarch64-unknown-linux-gnu", true, false, CROSS_BLOCK)?
+    exercise(DirectTarget.LinuxX86_64, "x86_64-unknown-linux-gnu", false, false, CROSS_BLOCK)?
+    exercise(DirectTarget.MacOsArm64, "aarch64-apple-darwin", true, false, CROSS_BLOCK)?
+    exercise(DirectTarget.MacOsArm64, "aarch64-apple-darwin", true, true, DEBUG_LINES)?
+    return Ok(void)
+}
+
+pub fn main() -> i32 {
+    verify() catch err { println(err); return 1 }
+    return 0
+}

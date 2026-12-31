@@ -1,0 +1,201 @@
+//! The same reduction runs at orderly shutdown and in the offline reader.
+//! Only a finalizing owner can request ordinary exact provenance.
+package stage1.pgo.kpgo_recover
+
+import stage1.pgo.kpgo_raw.{Training, RawView, raw_open, raw_icp, Distribution, poisoned}
+import stage1.pgo.kpgo_codec_v2.{
+    Profile, Site, Run, Slow, ABSENT, edge_count, le, put, checked_sum, kpgo_encode_v2, kpgo_decode_v2,
+}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
+import stage1.storage.artifact.{publish_profile}
+import stage1.storage.bytes.{DomainBytes}
+import std.mem.buffer.{buffer_copy}
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{OsFs, ScopedTempFile}
+import std.text.{byte_slice}
+import std.internal.rt.{byte_slice_raw, keel_argc, keel_argv}
+
+fn ordinary(v: RawView, r: Site, offset: i64) -> Result[Distribution, String] {
+    let f = Frame.start("")
+    defer f.drop()
+    let n = edge_count(r)
+    if r.kind == 3 { put(f, n, 4) }
+    for j in 0..n {
+        if r.kind == 6 && j == 3 { put(f, 65, 2) }
+        let mut value: u64 = 0
+        for i in 0..v.workers {
+            let shard = v.first + v.stride * i
+            if le(v.data, shard, 8) == 0 { continue }
+            if r.kind == 6 && (le(v.data, shard + 16, 8) & 1) != 0 { return Err("kpgo: interrupted update") }
+            let x = le(v.data, shard + offset + 8 * j, 8)
+            // Legacy allocation poison was the observation count alone.
+            if poisoned(v, shard, offset + 8 * j, r.kind != 6 || j == 0) {
+                return Err("kpgo: counter overflow")
+            }
+            // Check each shard before summing. Entries on another worker
+            // must not conceal an interrupted loop or a torn legacy sample.
+            if r.kind == 5 && j == 2 && x > le(v.data, shard + offset, 8) {
+                return Err("kpgo: interrupted update")
+            }
+            if r.kind == 6 && j == 2 {
+                if x > value { value = x }
+            } else { value = checked_sum(value, x)? }
+        }
+        f.number(value, 8)
+    }
+    return Ok(Distribution { payload: f.snapshot(), approximate: false })
+}
+
+fn reduce_site(t: Training, r: Site, offset: i64) -> Result[Site, String] {
+    let distribution = if r.kind == 4 { raw_icp(t.view, t.catalog, offset)? }
+        else { ordinary(t.view, r, offset)? }
+    let mut row = r
+    row.payload = distribution.payload
+    if distribution.approximate { row.quality = 64 }
+    if r.kind == 2 || r.kind == 3 {
+        let start: i64 = if r.kind == 3 { 4 } else { 0 }
+        for j in 0..edge_count(r) {
+            row.observations = checked_sum(row.observations, le(row.payload, start + j * 8, 8))?
+        }
+    } else { row.observations = le(row.payload, 0, 8) }
+    return Ok(row)
+}
+
+pub fn reduce_raw(data: String, recovering: bool) -> Result[String, String] {
+    let t = raw_open(data, recovering)?
+    let cat = t.catalog
+    defer cat.destroy()
+    let mut p = Profile.create(cat.target, cat.builds)
+    defer p.destroy()
+    let source: i64 = if recovering { 5 } else { 1 }
+    if recovering || t.loss { p.flags = 16 }
+    let mut ordinary_pos: i64 = 24
+    let mut icp_pos = 24 + t.counters * 8
+    for i in 0..cat.functions.len() {
+        let mut func = cat.functions.index_get(i)
+        let start = func.first
+        func.first = p.sites.len()
+        for j in start..start + func.count {
+            let r = cat.sites.index_get(j)
+            let pos = if r.kind == 4 { icp_pos } else { ordinary_pos }
+            if r.kind == 4 { icp_pos += 80 }
+            ordinary_pos += edge_count(r) * 8
+            let mut row = reduce_site(t, r, pos) catch err {
+                // Omit unusable evidence entirely. Never substitute a zero row.
+                if err == "kpgo: counter overflow" { p.flags = p.flags | 48 }
+                else if err == "kpgo: interrupted update" { p.flags = p.flags | 16 }
+                else { return Err(err) }
+                continue
+            }
+            row.source = source
+            if row.quality == 64 { p.flags = p.flags | 64 }
+            if recovering || t.loss { row.quality = row.quality | 16 }
+            p.sites.push(row)
+        }
+        func.count = p.sites.len() - func.first
+        p.functions.push(func)
+    }
+    if t.snapshot != 0 {
+        let values = Frame.start(byte_slice_raw(data, t.snapshot + 24, t.snapshot + 64))
+        defer values.drop()
+        for i in 0..7 { values.number(0, 8) }
+        p.slow.push(Slow { scope: 0, source: source, known: 31, function: ABSENT, ordinal: ABSENT,
+            values: values.snapshot() })
+    }
+    let run = Frame.start("kova.kpgo.run.v2")
+    defer run.drop()
+    run.raw(cat.builds)
+    run.raw(byte_slice_raw(data, 144, 152))
+    p.runs.push(Run { digest: run.digest(), build: cat.builds, workload: pgo_digest("kova.workload.unknown"),
+        weight: 1, source: source, quality: p.flags & 48, duration: 0 })
+    return kpgo_encode_v2(p)
+}
+
+fn split_at(path: String) -> i64 {
+    let s = path.as_bytes()
+    let mut i = s.len()
+    while i > 0 && s[i - 1] != 47 && s[i - 1] != 92 { i -= 1 }
+    return i
+}
+
+fn directory(path: String) -> String {
+    let i = split_at(path)
+    return if i == 0 { "." } else { byte_slice(path, 0, i) }
+}
+
+pub fn read_raw(path: String) -> Result[String, String] {
+    let fs = OsFs.new(directory(path)) catch { return Err("kpgo: cannot open directory") }
+    defer fs.destroy()
+    let bytes = fs.read_bytes(byte_slice(path, split_at(path), path.len()), ByteSize.new(536870912))
+        catch { return Err("kpgo: cannot read training file") }
+    // Do not grow an arena buffer one byte at a time for a 256 MiB image.
+    // The source is a live, immutable byte slice for the duration of the copy.
+    let src = bytes.as_slice()
+    if src.len() == 0 { return Err("kpgo: empty training file") }
+    let buf = DomainBytes.owned_with_capacity(src.len()) catch { return Err("kpgo: raw allocation") }
+    defer buf.drop()
+    let dst = unsafe { builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr())) }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(src.as_ptr())) }
+    buffer_copy(dst, base, src.len())
+    buf.set_len(src.len())
+    return Ok(buf.to_str_raw() catch { return Err("kpgo: raw snapshot") })
+}
+
+extern "C" fn kpgo_absolute_path(name: String, out: i64, capacity: i32) -> i32
+extern "C" fn kpgo_distinct_files(input: String, output: String) -> i32
+
+fn absolute_path(path: String) -> Result[String, String] {
+    for b in path.as_bytes() {
+        if b == 0 { return Err("kpgo: invalid path") }
+    }
+    let buf = DomainBytes.owned_with_capacity(4096) catch { return Err("kpgo: path buffer") }
+    defer buf.drop()
+    let dst = unsafe { builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr())) }
+    let n = unsafe { kpgo_absolute_path(path, dst, 4096) }
+    if n <= 0 { return Err("kpgo: cannot resolve parent directory") }
+    buf.set_len(builtin.to[i64](n))
+    return Ok(buf.to_str() catch { return Err("kpgo: invalid path encoding") })
+}
+
+pub fn publish_raw(raw: String, destination: String, recovering: bool) -> Result[void, String] {
+    let input = absolute_path(raw)?
+    let output = absolute_path(destination)?
+    if input == output || unsafe { kpgo_distinct_files(input, output) } == 0 {
+        return Err("kpgo: cannot establish distinct raw and profile files")
+    }
+    let wire = reduce_raw(read_raw(input)?, recovering)?
+    let mut bytes = Bytes.from_slice(wire.as_bytes())
+    let stage = ScopedTempFile.new(directory(output)) catch { return Err("kpgo: staging file") }
+    defer stage.close()
+    stage.write_bytes_atomic(mut bytes) catch { return Err("kpgo: staging write") }
+    let back = stage.read_bytes(ByteSize.new(536870912)) catch { return Err("kpgo: staging read") }
+    if back.len() != wire.len() { return Err("kpgo: short staging file") }
+    let actual = back.as_slice()
+    let expected = wire.as_bytes()
+    for i in 0..wire.len() {
+        if actual[i] != expected[i] { return Err("kpgo: staging mismatch") }
+    }
+    let checked = kpgo_decode_v2(wire, None)?
+    checked.destroy()
+    if !publish_profile(output, back) { return Err("kpgo: atomic publication") }
+    return Ok(void)
+}
+
+pub fn kpgo_recover(input: String, output: String) -> Result[void, String] {
+    return publish_raw(input, output, true)
+}
+
+// Direct entry for operators with a raw file and a Stage-1 compiler. The
+// driver can call kpgo_recover with its already parsed and resolved paths.
+pub fn recover_command() -> i32 {
+    if unsafe { keel_argc() } != 5 || unsafe { keel_argv(1) } != "--input" ||
+        unsafe { keel_argv(3) } != "--out" {
+        println("usage: kpgo-recover --input <file.raw.id> --out <file.kpgo>")
+        return 2
+    }
+    let input = unsafe { keel_argv(2) }
+    let output = unsafe { keel_argv(4) }
+    kpgo_recover(input, output) catch err { println(err); return 1 }
+    return 0
+}

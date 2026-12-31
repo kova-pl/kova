@@ -4,6 +4,7 @@
 
 package stage1.direct_aarch64.arm64_lower
 
+import stage1.direct_common.direct_pgo.{ColdRange, trace_order, movable, place_cold, placed_pc}
 import stage1.runtime_abi.{keel_read_file}
 import std.process.{current_args}
 import stage1.kova_syntax_arena.{lex_syntax_source}
@@ -11,15 +12,15 @@ import stage1.direct_common.direct_cbpir.{
     CbpirCursor, direct_expand_coro_shard, direct_shard_contains,
 }
 import stage1.direct_common.direct_frame.{ObjFrameEvent, ObjFrameEventKind}
-import stage1.direct_common.direct_obj.{ObjUnit, ObjUnwindOp}
-import stage1.direct_common.direct_types.{DirectError, DirectLowerOptions, DirectTarget, str_starts_with_ascii}
+import stage1.direct_common.direct_obj.{ObjDebugLine, ObjUnit, ObjUnwindOp}
+import stage1.direct_common.direct_types.{NativePlan, DirectError, DirectLowerOptions, DirectTarget, str_starts_with_ascii}
 import stage1.direct_aarch64.arm64_abi.{
     AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, fn_uses_large_agg_abi, is_large_kova_agg, kova_copy,
 }
 import stage1.direct_aarch64.arm64_frame.{Arm64FramePlan}
 import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
-    CodeBuf, Cond, SP, V0, X0, X1, X8, X16, X17, XZR,
+    BranchFixup, CodeBuf, Cond, SP, V0, X0, X1, X8, X16, X17, XZR,
 }
 import stage1.direct_aarch64.arm64_lower_body.{
     closure_thunk_name, eval_val, lower_inst, lower_structured_block, record_line, record_slot, record_slot_reg,
@@ -29,7 +30,7 @@ import stage1.direct_aarch64.arm64_lower_ops.{
 }
 import stage1.direct_aarch64.arm64_hotpatch.{indirect_externals}
 import stage1.direct_aarch64.arm64_obj.{serialize_arm64_object}
-import stage1.direct_aarch64.arm64_promotion.{analyze_arm64_promotions}
+import stage1.direct_aarch64.arm64_promotion.{analyze_arm64_profiled}
 import stage1.direct_aarch64.arm64_regalloc.{LocalStorage, Operand, RegAlloc, encode_local_storage, local_slot_storage}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
@@ -612,13 +613,9 @@ pub fn resolve_debug_lines(unit: ObjUnit) {
     resolve_debug_lines_shared(unit, 0)
 }
 
-fn resolve_lines(unit: ObjUnit) {
-    resolve_debug_lines_shared(unit, 0)
-}
-
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
                                 opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, 0)
+    return arm64_object_bytes(blob_addr, blob_len, opts, false)
 }
 
 pub fn direct_aarch64_lower_raw_with_cache(blob_addr: i64, blob_len: i64,
@@ -633,12 +630,9 @@ pub fn direct_aarch64_lower_raw_shared(blob_addr: i64, blob_len: i64,
     return arm64_object_bytes_shared(blob_addr, blob_len, opts, false, debug_lines_addr)
 }
 
+// CBPIR spans already carry source line numbers. Resolving them as lexer
+// token indices here would change their meaning after PC rebasing.
 pub fn arm64_object_bytes(addr: i64, len: i64, opts: DirectLowerOptions, hot_reload: bool) -> Result[DomainBytes, DirectError] {
-    return arm64_object_bytes_shared(addr, len, opts, hot_reload, 0)
-}
-
-pub fn arm64_object_bytes_with_cache(addr: i64, len: i64, opts: DirectLowerOptions,
-                                     hot_reload: bool, mut cache: DebugLineCache) -> Result[DomainBytes, DirectError] {
     let unit = ObjUnit.create()?
     defer unit.destroy()
     lower_unit(unit, addr, len, opts, hot_reload, false)?
@@ -647,14 +641,15 @@ pub fn arm64_object_bytes_with_cache(addr: i64, len: i64, opts: DirectLowerOptio
     return serialize_arm64_object(opts.target, unit, opts.source_name)
 }
 
+pub fn arm64_object_bytes_with_cache(addr: i64, len: i64, opts: DirectLowerOptions,
+                                     hot_reload: bool, mut _cache: DebugLineCache) -> Result[DomainBytes, DirectError] {
+    return arm64_object_bytes(addr, len, opts, hot_reload)
+}
+
 pub fn arm64_object_bytes_shared(addr: i64, len: i64, opts: DirectLowerOptions,
                                  hot_reload: bool, debug_lines_addr: i64) -> Result[DomainBytes, DirectError] {
     let _ = debug_lines_addr
-    let unit = ObjUnit.create()?
-    defer unit.destroy()
-    lower_unit(unit, addr, len, opts, hot_reload, false)?
-    // `SPAN_SCOPE` entries already carry resolved 1-based source line numbers.
-    return serialize_arm64_object(opts.target, unit, opts.source_name)
+    return arm64_object_bytes(addr, len, opts, hot_reload)
 }
 
 pub fn arm64_lower_to_unit(addr: i64, len: i64, opts: DirectLowerOptions) -> Result[ObjUnit, DirectError] {
@@ -756,7 +751,7 @@ fn lower_unit(unit: ObjUnit, blob_addr: i64, blob_len: i64, opts: DirectLowerOpt
         if (fd.flags & CBPIR_FN_DPS_SRET) != 0 || (fd.flags & CBPIR_FN_COMPACT_RESULT) != 0 {
             return Err(DirectError.Fallback("function uses dps_sret or compact_result ABI"))
         }
-        lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only, hot_reload) catch err {
+        lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only, hot_reload, opts.pgo_plan) catch err {
             if let DirectError.Fallback(reason) = err {
                 return Err(DirectError.Fallback(reason + " in " + (cur.sym_str(fd.name_sym)?)))
             }
@@ -987,7 +982,8 @@ fn emit_vtable_global(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32
 // ---------------------------------------------------------------------------
 fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
              vtable_sym_ids: DomainVec[u32], is_macos: bool,
-             fn_id: i64, pod: CbpirPod, export_only: bool, hot_reload: bool) -> Result[void, DirectError] {
+             fn_id: i64, pod: CbpirPod, export_only: bool, hot_reload: bool,
+             profile: Option[NativePlan]) -> Result[void, DirectError] {
     let fd = cur.func_row(fn_id)?
     let mut link = cur.sym_str(fd.link_sym)?
     if link == "" { link = cur.sym_str(fd.name_sym)? }
@@ -1026,6 +1022,8 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     let fn_state = DomainVec[i64].new()
     fn_state.push(0)
     let mut fctx = FnLowerCtx {
+        cold: if profile.is_some() { Some(DomainVec[ColdRange].new()) } else { None },
+        pgo_plan: if profile.is_some() && (movable(cur, pod)?) { profile } else { None },
         fn_id: fn_id,
         pod: pod,
         ret_type: fd.ret_type,
@@ -1073,7 +1071,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
 
     // One-way pipeline: Value Analysis -> Promotion Select -> Frame Plan -> Emit -> Unwind.
     let large_abi = fn_uses_large_agg_abi(cur, fd)?
-    let promo_plan = analyze_arm64_promotions(cur, fd, pod, is_raw_ssa, large_abi, fctx.result_to_inst)?
+    let promo_plan = analyze_arm64_profiled(cur, fd, pod, is_raw_ssa, large_abi, fctx.result_to_inst, profile)?
     defer promo_plan.destroy()
     promo_plan.apply_to_regalloc(fctx.ra)
 
@@ -1207,6 +1205,28 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         let _ = lower_structured_block(cur, unit, fctx, pod.entry_block, false)?
     }
 
+    if let Some(ranges) = fctx.cold {
+        if ranges.len() > 0 {
+            if !fctx.is_terminated() { fctx.code.b_label(fctx.epilogue_lbl) }
+            let c = fctx.code
+            place_cold(ranges, c.buf, c.base_offset, c.labels, c.relocs)?
+            for i in 0..c.fixups.len() {
+                let mut fx = c.fixups.index_get(i)
+                fx.inst_off = placed_pc(ranges, c.pos(), fx.inst_off)
+                let _ = c.fixups.set(i, fx)
+            }
+            c.fixups.sort_by(fixup_before)
+            let rows = DomainVec[ObjDebugLine].new(); defer rows.drop()
+            for i in first_line..unit.debug_lines.len() {
+                let mut row = unit.debug_lines.index_get(i)
+                row.pc = c.base_offset + placed_pc(ranges, c.pos(), row.pc - c.base_offset)
+                rows.push(row)
+            }
+            rows.sort_by(line_before)
+            for i in 0..rows.len() { let _ = unit.debug_lines.set(first_line + i, rows.index_get(i)) }
+        }
+    }
+
     // Epilogue
     fctx.code.bind_label(fctx.epilogue_lbl)
     if let Some(rs) = fctx.ret_slot {
@@ -1320,11 +1340,15 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
 
     build_phi_edge_index(fctx, blocks_len)
 
-    if fctx.pod.entry_block != 0 {
+    let order = DomainVec[i64].new(); defer order.drop()
+    trace_order(cur, fctx.pod, fctx.pgo_plan, order)?
+    if order.len() == 0 && fctx.pod.entry_block != 0 {
         fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(fctx.pod.entry_block)))
     }
 
-    for bi in 0..blocks_len {
+    for pos in 0..blocks_len {
+        let bi = order.get(pos) ?? { pos }
+        let next = order.get(pos + 1) ?? { -1 }
         fctx.ra.invalidate_cache()
         fctx.set_terminated(false)
         fctx.code.bind_label(fctx.cfg_labels.index_get(bi))
@@ -1339,7 +1363,9 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
             if ins.opcode == CBPIR_OP_JUMP {
                 emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op0)?
                 fctx.spill_ssa_temps()
-                fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op0)))
+                if next != a64_u32_i64(ins.op0) {
+                    fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op0)))
+                }
                 fctx.set_terminated(true)
                 continue
             }
@@ -1352,7 +1378,13 @@ fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> R
                 fctx.code.str_uoff(cr, SP, builtin.to[i64](tmp_s), 8)
                 fctx.spill_ssa_temps()
                 fctx.code.ldr_uoff(X16, SP, builtin.to[i64](tmp_s), 8, false)
-                if !t_has && !f_has {
+                if !f_has && next == a64_u32_i64(ins.op1) {
+                    fctx.code.cbz_label(X16, fctx.cfg_labels.index_get(a64_u32_i64(ins.op2)), false)
+                    if t_has { emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op1)? }
+                } else if !t_has && next == a64_u32_i64(ins.op2) {
+                    fctx.code.cbnz_label(X16, fctx.cfg_labels.index_get(a64_u32_i64(ins.op1)), false)
+                    if f_has { emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op2)? }
+                } else if !t_has && !f_has {
                     fctx.code.cbnz_label(X16, fctx.cfg_labels.index_get(a64_u32_i64(ins.op1)), false)
                     fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op2)))
                 } else {
@@ -1504,3 +1536,6 @@ fn emit_phi_edge_copies(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
     return Ok(void)
 }
+
+fn fixup_before(a: BranchFixup, b: BranchFixup) -> bool { return a.inst_off < b.inst_off }
+fn line_before(a: ObjDebugLine, b: ObjDebugLine) -> bool { return a.pc < b.pc }

@@ -55,6 +55,7 @@
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/MergeFunctions.h>
 #include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
+#include <llvm/Transforms/Instrumentation/PGOInstrumentation.h>
 #include <llvm/Transforms/Utils/AssignGUID.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
 #include <llvm/Transforms/Utils/Cloning.h>
@@ -1286,6 +1287,8 @@ void optimize_module(kova_llvm_bridge_cgu& cgu, uint32_t opt, uint32_t sanitizer
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
     cgu.thin_lto &= (opt >= 2) && !sanitizer;
+    if (opt && cgu.module->getProfileSummary(false))
+        pipeline.addPass(llvm::PGOIndirectCallPromotion());
     pipeline.addPass(cgu.thin_lto ? builder.buildThinLTOPreLinkDefaultPipeline(level)
         : level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
@@ -1559,7 +1562,6 @@ Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
-        if (bytes.starts_with("; kova.pgo.v1\n")) kova::pir::apply_kpgo(*module);
         const auto status = verify_loaded_module(*cgu, *module, error);
         if (status != KOVA_LLVM_BRIDGE_OK)
             return status;
@@ -1571,7 +1573,7 @@ Status kova_llvm_bridge_cgu_load_ir(kova_llvm_bridge_cgu* cgu, const char* ir, s
 
 Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
                       const kova_llvm_bridge_pir_options* options,
-                      const CguAnalysisV1* analysis, Error* error) {
+                      const CguAnalysisV1* analysis, const kova_llvm_bridge_pgo_plan_v2* pgo, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
             return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
@@ -1594,6 +1596,7 @@ Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t
 
         kova::pir::PirLowerConfig cfg;
         cfg.analysis = analysis;
+        cfg.pgo = pgo;
         cfg.opt_level = options->opt_level;
         cfg.flags = options->flags;
         cfg.sanitizer = options->sanitizer;
@@ -1616,9 +1619,9 @@ Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t
         if (thin && std::strcmp(thin, "1") == 0 && options->shard_fn_count && !cfg.is_wasm &&
             (cfg.opt_level >= 2) && !options->sanitizer &&
             !(cfg.flags & KOVA_LLVM_BRIDGE_PIR_FLAG_SANITIZE_MEM) && cfg.split_dwarf_name.empty()) {
-            // The frontend object key does not encode this bridge-only option.
+            // Profiled shards bind ThinLTO and the matched plan in their key.
             const char* uncached = std::getenv("KOVA_NO_CACHE");
-            if (!uncached || std::strcmp(uncached, "1") != 0)
+            if (!pgo && (!uncached || std::strcmp(uncached, "1") != 0))
                 return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "KOVA_THINLTO=1 requires KOVA_NO_CACHE=1");
             cgu->thin_lto = true;
         }
@@ -1660,12 +1663,21 @@ Status lower_pir_impl(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t
 }
 Status kova_llvm_bridge_cgu_lower_pir(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
                                       const kova_llvm_bridge_pir_options* options, Error* error) {
-    return lower_pir_impl(cgu, pir_blob, pir_size, options, nullptr, error);
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, nullptr, nullptr, error);
+}
+kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    const kova_llvm_bridge_pgo_plan_v2 *pgo,
+    kova_llvm_bridge_error *error) {
+    if (!pgo || pgo->abi_version != 2 || pgo->mode > 3 || (pgo->mode && (!pgo->plan_bytes || !pgo->plan_size)))
+        return fail(error, KOVA_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PGO plan");
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, pgo->mode ? pgo : nullptr, error);
 }
 Status kova_llvm_bridge_cgu_lower_pir_analyzed(kova_llvm_bridge_cgu* cgu, const uint8_t* pir_blob,
                                                size_t pir_size, const kova_llvm_bridge_pir_options* options,
                                                const CguAnalysisV1* analysis, Error* error) {
-    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, error);
+    return lower_pir_impl(cgu, pir_blob, pir_size, options, analysis, nullptr, error);
 }
 
 Status kova_llvm_bridge_cgu_load_portable_bitcode(kova_llvm_bridge_cgu* cgu, const char* path, Error* error) {

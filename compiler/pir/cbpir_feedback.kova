@@ -1,0 +1,68 @@
+//! Advisory choices only. None of these authorize a change to a budget,
+//! an ABI layout, a cleanup action or resource admission.
+package stage1.pir.cbpir_feedback
+
+pub struct SlowHints {
+    pub evaluate_growth: bool = false,
+    pub early_oversized: bool = false,
+    pub cold_error: bool = false,
+    pub resume_locality: bool = false,
+    pub investigate_fallback: bool = false,
+}
+
+// Exact ceil(d/divisor), including UINT64_MAX. Multiple suspensions per
+// invocation are valid. Allocation and error rates use distinct exposures.
+fn threshold(d: u64, divisor: u64) -> u64 {
+    return d / divisor + (if d % divisor == 0 { 0u64 } else { 1u64 })
+}
+
+pub fn slow_hints(known: i64, v: [8]u64) -> SlowHints {
+    // A successful growth is either normal or oversized. Reject conflicting
+    // counts without adding two potentially full-width counters.
+    let alloc = (known & 32) != 0 && v[5] >= 2000 && v[0] <= v[5] && v[1] <= v[5] - v[0]
+    let coro = (known & 128) != 0 && v[7] >= 1000
+    return SlowHints {
+        evaluate_growth: alloc && (known & 1) != 0 && v[0] >= threshold(v[5], 50),
+        early_oversized: alloc && (known & 2) != 0 && v[1] >= threshold(v[5], 100),
+        cold_error: (known & 68) == 68 && v[6] >= 1000 && v[2] <= v[6] / 200,
+        resume_locality: coro && (known & 8) != 0 && v[3] >= threshold(v[7], 2),
+        investigate_fallback: coro && (known & 16) != 0 && v[4] >= threshold(v[7], 100),
+    }
+}
+
+// Only aggregate *scope demand* belongs here. The histogram consists of
+// sorted, inclusive byte bounds and their individual frequencies.
+pub fn initial_chunk(hints: SlowHints, experimental: bool, automatic: bool, initial: u64,
+                     budget: u64, ledger_limit: u64, reserved: bool, bounds: []u64, counts: []u64) -> u64 {
+    if !experimental || !hints.evaluate_growth || !automatic || !reserved || initial == 0 ||
+       bounds.len() == 0 || bounds.len() != counts.len() { return initial }
+    let mut total: u64 = 0
+    for i in 0..counts.len() {
+        if (i > 0 && bounds[i] <= bounds[i - 1]) || counts[i] > 18446744073709551615 - total { return initial }
+        total += counts[i]
+    }
+    if total == 0 { return initial }
+    let mut cap = if ledger_limit < budget { ledger_limit } else { budget }
+    if initial <= cap / 4 { cap = initial * 4 }
+    let mut rank = total - total / 10
+    for i in 0..counts.len() {
+        if counts[i] < rank { rank -= counts[i]; continue }
+        let n = bounds[i]
+        if n > 18446744073709551600 { return initial }
+        let aligned = ((n + 15) / 16) * 16
+        let candidate = if aligned < cap { aligned } else { cap }
+        if candidate > initial { return candidate }
+        break
+    }
+    return initial
+}
+
+// Frame layout has already accounted for the ABI header, all spills and
+// cleanup scopes. A pool class is optional and cannot replace that layout.
+pub fn inline_class(required: u64, percentile: u64, supported: bool, reason_known: bool) -> Option[u64] {
+    if !supported || !reason_known || percentile == 0 { return None }
+    for size in [256u64, 512u64, 1024u64, 2048u64, 4096u64] {
+        if size >= required && size >= percentile { return Some(size) }
+    }
+    return None
+}

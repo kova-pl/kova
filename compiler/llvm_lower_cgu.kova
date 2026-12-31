@@ -1,6 +1,7 @@
 //! LLVM code generation, CBPIR v1 -> C++ IRBuilder lowering, object emission, and parallel CGU builds.
 package kova_stage1
 
+import llvm_pgo_plan.{LlvmPgoPlan}
 import runtime_abi
 import session_config.{CompileSessionConfig, compile_session_config_from_env, compile_session_config_resolve}
 import build_dag
@@ -120,6 +121,13 @@ extern "C" fn kova_llvm_bridge_cgu_get_target_info(cgu: *mut void, out: *mut Lil
 extern "C" fn kova_llvm_bridge_cgu_load_ir(cgu: *mut void, ir: *mut u8, count: usize, error: *mut u8) -> i32
 extern "C" fn kova_llvm_bridge_cgu_lower_pir(cgu: *mut void, pir_blob: *const u8, pir_size: usize,
                                              options: *const LilBridgePirOptions, error: *mut u8) -> i32
+@repr(.c)
+struct LilPgoPlanV2 {
+    abi_version: u32, mode: u32, plan_bytes: *const u8, plan_size: u64,
+}
+
+extern "C" fn kova_llvm_bridge_cgu_lower_pir_profiled(cgu: *mut void, pir_blob: *const u8, pir_size: usize,
+    options: *const LilBridgePirOptions, analysis: *const CguAnalysisV1, pgo: *const LilPgoPlanV2, error: *mut u8) -> i32
 extern "C" fn kova_llvm_bridge_cgu_lower_pir_analyzed(cgu: *mut void, pir_blob: *const u8, pir_size: usize,
                                                       options: *const LilBridgePirOptions,
                                                       analysis: *const CguAnalysisV1, error: *mut u8) -> i32
@@ -332,16 +340,23 @@ pub fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                          lowering: LilLowerOptions, options: LilBackendOptions,
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
                          shard_fns: Option[DomainVec[u32]]) -> Result[bool, String] {
+    return lil_cgu_lower_profiled(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, None)
+}
+
+pub fn lil_cgu_lower_profiled(cgu: LilCgu, blob_addr: i64, blob_len: i64,
+                         lowering: LilLowerOptions, options: LilBackendOptions,
+                         shared: bool, legacy_spawn: bool, defines_vtables: bool,
+                         shard_fns: Option[DomainVec[u32]], profile: Option[LlvmPgoPlan]) -> Result[bool, String] {
     lil_check_link_abi(blob_addr, blob_len, lowering, shared, shard_fns.is_some())?
     let analysis = build_cgu_analysis(blob_addr, blob_len)?
     defer analysis.drop()
-    return lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, analysis.ptr_addr())
+    return lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options, shared, legacy_spawn, defines_vtables, shard_fns, analysis.ptr_addr(), profile)
 }
 
 fn lil_lower_checked_pir(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                          lowering: LilLowerOptions, options: LilBackendOptions,
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
-                         shard_fns: Option[DomainVec[u32]], analysis_addr: i64) -> Result[bool, String] {
+                         shard_fns: Option[DomainVec[u32]], analysis_addr: i64, profile: Option[LlvmPgoPlan]) -> Result[bool, String] {
     let opt_level = builtin.lossy_to[u32](options.opt_level)
     let mut flags = lil_pir_flags(lowering, shared, legacy_spawn, defines_vtables)
     if options.obs_mode == "off" { flags = flags | KOVA_OBS_PIR_FLAG_OFF }
@@ -377,9 +392,21 @@ fn lil_lower_checked_pir(cgu: LilCgu, blob_addr: i64, blob_len: i64,
     let opts_buf = lil_bytes(builtin.size_of[LilBridgePirOptions]())?
     defer opts_buf.drop()
     let opts_addr = lil_bytes_addr(opts_buf)
+    let plan_buf = lil_bytes(builtin.size_of[LilPgoPlanV2]())?
+    defer plan_buf.drop()
     let status = unsafe {
         ptr_store[LilBridgePirOptions](opts_addr, 0, pir_opts)
-        if analysis_addr != 0 {
+        if let Some(pgo) = profile {
+            let addr = lil_bytes_addr(plan_buf)
+            ptr_store[LilPgoPlanV2](addr, 0, LilPgoPlanV2 { abi_version: 2, mode: pgo.mode,
+                plan_bytes: ptr.from_addr[*const u8](builtin.addr(pgo.bytes.as_mut_ptr())),
+                plan_size: builtin.lossy_to[u64](pgo.bytes.len()) })
+            kova_llvm_bridge_cgu_lower_pir_profiled(cgu.handle,
+                ptr.from_addr[*const u8](builtin.lossy_to[usize](blob_addr)), builtin.lossy_to[usize](blob_len),
+                ptr.from_addr[*const LilBridgePirOptions](builtin.lossy_to[usize](opts_addr)),
+                ptr.from_addr[*const CguAnalysisV1](builtin.lossy_to[usize](analysis_addr)),
+                ptr.from_addr[*const LilPgoPlanV2](builtin.lossy_to[usize](addr)), cgu.error.as_mut_ptr())
+        } else if analysis_addr != 0 {
             kova_llvm_bridge_cgu_lower_pir_analyzed(
                 cgu.handle,
                 ptr.from_addr[*const u8](builtin.lossy_to[usize](blob_addr)),
@@ -494,7 +521,7 @@ fn lil_emit_pir_object_llvm(backend: LilBackend, cgu: LilCgu, blob_addr: i64, bl
     let t0 = if cgu_trace { lil_now() } else { 0 }
     let lower_start = lil_now()
     let need_opt = lil_lower_checked_pir(cgu, blob_addr, blob_len, lowering, options,
-        shared, legacy_spawn, defines_vtables, shard_fns, analysis_addr)?
+        shared, legacy_spawn, defines_vtables, shard_fns, analysis_addr, None)?
     lil_tick(backend, 1, lower_start)
     let t1 = if cgu_trace { lil_now() } else { 0 }
     let cg_start = lil_now()

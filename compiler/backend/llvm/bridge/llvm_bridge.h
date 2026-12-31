@@ -180,6 +180,12 @@ typedef struct kova_llvm_bridge_pir_options {
     const uint32_t *shard_fn_ids; /* sorted FuncId subset to define in this CGU */
     const char *module_name;      /* nullable -> "<pir>" */
 } kova_llvm_bridge_pir_options;
+typedef struct {
+    uint32_t abi_version, mode;
+    const uint8_t *plan_bytes;
+    uint64_t plan_size;
+} kova_llvm_bridge_pgo_plan_v2;
+
 
 enum {
     KOVA_CGU_AN_FLAG_ADDRESS_TAKEN = 1u << 0, KOVA_CGU_AN_FLAG_MONO_SPEC = 1u << 1,
@@ -238,6 +244,11 @@ kova_llvm_bridge_status kova_llvm_bridge_cgu_load_ir(
 kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir(
     kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
     const kova_llvm_bridge_pir_options *options, kova_llvm_bridge_error *error);
+kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    const kova_llvm_bridge_pgo_plan_v2 *pgo,
+    kova_llvm_bridge_error *error);
 kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(
     kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
     const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
@@ -396,6 +407,12 @@ static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir(
     return kova_llvm_bridge_stub_error(error);
 }
 
+static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    const kova_llvm_bridge_pgo_plan_v2 *pgo,
+    kova_llvm_bridge_error *error)
+{ (void)analysis; (void)pgo; return kova_llvm_bridge_cgu_lower_pir(cgu, pir_blob, pir_size, options, error); }
 static inline kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(
     kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
     const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,

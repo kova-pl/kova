@@ -1,7 +1,12 @@
 package stage1.opt.compiler_pgo_layout
 
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.map.{DomainSet}
+import stage1.storage.map.{DomainSet, DomainMap}
+import stage1.pir.cbpir_pgo.{PgoCatalog}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoPlacement, cbpir_pgo_layout}
+import stage1.pir.cbpir_pgo_hash.{Frame}
+import std.crypto.{blake3_hex}
+import std.text.{contains}
 
 pub enum PgoLinker {
     LldElf,
@@ -88,4 +93,84 @@ pub fn plan_compiler_pgo_layout(linker: PgoLinker, profile: Option[String]) -> R
         linker_flag: linker_flag,
         release_link_flags: release_link_flags,
     })
+}
+
+pub enum NativePgoLinker { LldElf, LldMachO, AppleLd64, LldCoff, Unsupported }
+
+pub struct NativePgoLayout {
+    pub ordered_symbols: DomainVec[String],
+    pub symbol_file_digest: String,
+    pub hot_functions: u32,
+    pub cold_functions: u32,
+    pub supported: bool,
+    pub contents: String,
+}
+
+pub fn native_linker(target: String, external: bool) -> NativePgoLinker {
+    if contains(target, "apple") || contains(target, "darwin") || contains(target, "macos") {
+        return if external { NativePgoLinker.AppleLd64 } else { NativePgoLinker.LldMachO }
+    }
+    if contains(target, "linux") { return NativePgoLinker.LldElf }
+    if contains(target, "windows") { return NativePgoLinker.LldCoff }
+    return NativePgoLinker.Unsupported
+}
+
+fn safe_order_symbol(name: String) -> bool {
+    return name != "" && !contains(name, "\0") && !contains(name, " ") && !contains(name, "\t") &&
+        !contains(name, "\r") && !contains(name, "\n") && !contains(name, ":") &&
+        !contains(name, "#") && !contains(name, ";") && !contains(name, "@")
+}
+
+// The merged catalog uses dense image IDs. Share the bounded (64 KiB)
+// directed call-chain pass with Direct Native, including digest tie breaks.
+pub fn native_pgo_layout(cat: PgoCatalog, plan: CbpirPgoPlan, target: String,
+                         linker: NativePgoLinker) -> Result[NativePgoLayout, String] {
+    let placements = cbpir_pgo_layout(cat, plan, 0xffffffff)?
+    defer placements.drop()
+    return Ok(native_pgo_order(cat, placements, target, linker))
+}
+
+pub fn native_pgo_order(cat: PgoCatalog, placements: DomainVec[PgoPlacement], target: String,
+                        linker: NativePgoLinker) -> NativePgoLayout {
+    let unique = DomainMap[String, bool].new()
+    defer unique.drop()
+    for f in cat.functions { let _ = unique.insert(f.symbol, !unique.contains(f.symbol)) }
+    let kind = match linker {
+        NativePgoLinker.LldElf => "elf",
+        NativePgoLinker.LldMachO => "macho",
+        NativePgoLinker.AppleLd64 => "ld64",
+        NativePgoLinker.LldCoff => "coff",
+        _ => "",
+    }
+    let symbols = DomainVec[String].new()
+    let file = Frame.start("")
+    defer file.drop()
+    let mut hot: u32 = 0
+    let mut cold: u32 = 0
+    for row in placements {
+        if row.tier == 2 || kind == "" { continue }
+        let f = cat.functions.get(builtin.to[i64](row.id)) ?? { continue }
+        if f.id != row.id { continue }
+        if !unique.index_get(f.symbol) || !safe_order_symbol(f.symbol) { continue }
+        let name = if kind == "macho" || kind == "ld64" { "_" + f.symbol } else { f.symbol }
+        if row.tier == 0 { hot += 1 }
+        if row.tier == 3 { cold += 1 }
+        symbols.push(name)
+        file.raw(name)
+        file.raw("\n")
+    }
+    let text = file.snapshot()
+    let digest = blake3_hex("kpgo-layout-v2:65536\n" + target + "\n" + kind + "\n" + text)
+    return NativePgoLayout { ordered_symbols: symbols, contents: text, symbol_file_digest: digest,
+        hot_functions: hot, cold_functions: cold, supported: kind != "" }
+}
+
+pub fn native_order_args(args: DomainVec[String], linker: NativePgoLinker, path: String, driver: bool) {
+    if path == "" || linker == NativePgoLinker.Unsupported { return }
+    if linker == NativePgoLinker.LldCoff { args.push("/ORDER:@" + path); return }
+    if driver { args.push("-Xlinker") }
+    if linker == NativePgoLinker.LldElf { args.push("--symbol-ordering-file=" + path); return }
+    args.push("-order_file")
+    if driver { args.push("-Xlinker") }
+    args.push(path)
 }

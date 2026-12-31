@@ -1,0 +1,133 @@
+import stage1.pgo.kpgo_codec_v2.{
+    checksum, Profile, Run, Function, Site, Slow, Target, ABSENT, MAX_COUNTER, le, kpgo_encode_v2, kpgo_decode_v2,
+}
+import stage1.pgo.kpgo_merge.{WeightedProfile, kpgo_merge}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
+import stage1.storage.vec.{DomainVec}
+import std.internal.rt.{byte_slice_raw}
+import std.encoding.{hex_encode}
+
+fn sample(name: String, value: u64) -> Result[String, String] {
+    let d = pgo_digest(name)
+    let t = Target { triple: "aarch64", abi: "v1", compatibility: pgo_digest("abi"), pointer_bytes: 8 }
+    let p = Profile.create(t, d)
+    defer p.destroy()
+    p.runs.push(Run { digest: d, build: d, workload: d, weight: 1, source: 1, quality: 0, duration: 100 })
+    p.functions.push(Function { pkg: "app", symbol: "entry", signature: pgo_digest("sig"), cfg: pgo_digest("cfg"),
+        sym_hash: pgo_digest("entry"), first: 0, count: 6 })
+    for k in 1..7 {
+        let f = Frame.start("")
+        defer f.drop()
+        if k == 3 { f.word(2) }
+        f.number(value, 8)
+        if k == 2 || k == 3 { f.number(0, 8) }
+        if k == 4 {
+            f.number(0, 8)
+            f.number(1, 8)
+            f.raw(d)
+            f.number(value, 8)
+        }
+        if k == 5 { f.number(0, 8); f.number(value, 8) }
+        if k == 6 {
+            f.number(value, 8)
+            f.number(1, 8)
+            f.number(65, 2)
+            for j in 0..65 { f.number(if j == 1 { value } else { 0 }, 8) }
+        }
+        p.sites.push(Site { function: 0, ordinal: k - 1, kind: k, source: 1, quality: 0,
+            shape: "0123456789abcdef", observations: value, lost: 0, payload: f.snapshot() })
+    }
+    let slow = Frame.start("")
+    defer slow.drop()
+    for j in 0..12 { slow.number(if j == 0 && name != "b" { value } else { 0 }, 8) }
+    p.slow.push(Slow { scope: 0, source: 1, known: if name == "b" { 0 } else { 1 },
+        function: ABSENT, ordinal: ABSENT, values: slow.snapshot() })
+    return kpgo_encode_v2(p)
+}
+
+fn pair(a: String, w: i64, b: String, x: i64) -> Result[String, String] {
+    let inputs = DomainVec[WeightedProfile].new()
+    defer inputs.drop()
+    inputs.push(WeightedProfile { wire: a, weight: w })
+    inputs.push(WeightedProfile { wire: b, weight: x })
+    return kpgo_merge(inputs)
+}
+
+fn rejects(a: String, w: i64, b: String) {
+    let _ = pair(a, w, b, 1) catch { return }
+    assert(false)
+}
+
+fn corrupt(wire: String, pos: i64, bytes: String) {
+    let bad = byte_slice_raw(wire, 0, pos) + bytes + byte_slice_raw(wire, pos + bytes.len(), wire.len())
+    let signed = byte_slice_raw(bad, 0, 80) + checksum(bad) + byte_slice_raw(bad, 112, bad.len())
+    let invalid = kpgo_decode_v2(signed, None) catch { return }
+    invalid.destroy()
+    assert(false)
+}
+
+fn verify() -> Result[void, String] {
+    let a = sample("a", 2)?
+    let b = sample("b", 3)?
+    let c = sample("c", 4)?
+    let ab = pair(a, 3, b, 1)?
+    let ba = pair(b, 1, a, 3)?
+    assert(ab == ba)
+    let left = pair(ab, 1, c, 1)?
+    let right = pair(a, 3, pair(b, 1, c, 1)?, 1)?
+    assert(left == right)
+    let p = kpgo_decode_v2(ab, None)?
+    defer p.destroy()
+    assert(p.slow.index_get(0).known == 0)
+    assert(le(p.sites.index_get(0).payload, 0, 8) == 9)
+    assert(le(p.sites.index_get(5).payload, 16, 8) == 1)
+    rejects(a, 1, a)
+    rejects(a, 0, b)
+    rejects(sample("huge", MAX_COUNTER)?, 2, b)
+    let five = pair(left, 1, pair(sample("d", 5)?, 1, sample("e", 6)?, 1)?, 1)?
+    let q = kpgo_decode_v2(five, None)?
+    defer q.destroy()
+    let s = q.sites.index_get(3).payload
+    assert(le(s, 0, 8) == 24 && le(s, 8, 8) == 3 && le(s, 16, 8) == 4)
+    assert(le(a, 8, 4) == 1 && p.flags == 9 && q.flags == 73)
+    corrupt(five, 8, "H") // missing exact
+    corrupt(five, 8, "K") // spurious sampled
+    corrupt(five, 8, "A") // missing merged
+    corrupt(five, 8, byte_slice_raw(ab, 8, 9)) // missing approximation
+    let mut sampled = p.sites.index_get(0)
+    sampled.source = 2
+    let _ = p.sites.set(0, sampled)
+    assert(le(kpgo_encode_v2(p)?, 8, 4) == 11)
+    // Recompute the checksum to exercise the record validators.
+    corrupt(five, 169 + 112, byte_slice_raw(five, 169, 201))
+    let function = 169 + 5 * 112
+    let site = function + 108 + 8
+    corrupt(five, function + 104, "xx")
+    corrupt(five, site + 12, "xxxx")
+    corrupt(five, site + 56, byte_slice_raw(five, site, site + 10))
+    let icp = site + 56 + 64 + 68 + 48
+    corrupt(five, icp + 24 + 40, byte_slice_raw(five, icp + 24, icp + 56))
+    corrupt(five, icp + 8, "x")
+    // Last payload precedes the 112-byte slow row. Only size 1 is possible.
+    let unit = sample("unit", 1)?
+    corrupt(unit, unit.len() - 112 - 546 + 8, "d") // sum = 100
+    corrupt(five, five.len() - 1, "x")
+    // A site-scoped slow lookup used to index past the site table.
+    let mut owner = q.functions.index_get(0)
+    owner.first = q.sites.len()
+    owner.count = 1
+    let _ = q.functions.set(0, owner)
+    let mut reading = q.slow.index_get(0)
+    reading.scope = 3
+    reading.function = 0
+    reading.ordinal = 0
+    let _ = q.slow.set(0, reading)
+    assert(kpgo_encode_v2(q).is_err())
+    println(hex_encode(five))
+    return Ok(void)
+}
+
+pub fn main() -> i32 {
+    verify() catch err { println(err); return 1 }
+    return 0
+}

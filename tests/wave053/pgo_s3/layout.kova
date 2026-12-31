@@ -1,0 +1,100 @@
+import stage1.opt.compiler_pgo_layout.{
+    NativePgoLinker, native_linker, native_order_args, native_pgo_layout,
+}
+import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog, PgoFunction, PGO_FN_ENTRY, pgo_symbol_hash}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoAffinity, PgoEvidence, cbpir_pgo_layout}
+import stage1.storage.vec.{DomainVec}
+
+fn check_args(target: String, driver: bool, expected: String) {
+    let args = DomainVec[String].new()
+    defer args.drop()
+    native_order_args(args, native_linker(target, driver), "/tmp/hot list", driver)
+    let mut actual = ""
+    for arg in args { actual = actual + "[" + arg + "]" }
+    assert(actual == expected)
+}
+
+fn add(cat: PgoCatalog, plan: CbpirPgoPlan, name: String, size: i64, hits: u64) {
+    let i = cat.functions.len()
+    let id = builtin.lossy_to[u32](i)
+    cat.functions.push(PgoFunction { id: id, pkg: "app", symbol: name, signature: "", cfg: "",
+        sym_hash: pgo_symbol_hash(name), first: i, count: 1, text_bytes: size, flags: 0 })
+    let site = CbpirPgoSite { function_index: id, ordinal: 0, kind: PGO_FN_ENTRY, pod_local_inst: 0,
+        subsite: 0, edge_count: 1, shape_hash: "", key: "", counter_offset: id, permutation_start: 0 }
+    cat.sites.push(site)
+    plan.counts.push(hits)
+    plan.evidence.push(PgoEvidence { site: site, source: 1, quality: 0, observations: hits, lost: 0,
+        first: i, count: 1, target_offset: 0, target_count: 0, absent: false })
+}
+
+fn layout(size: i64) -> Result[String, String] {
+    let cat = PgoCatalog { functions: DomainVec[PgoFunction].new(), sites: DomainVec[CbpirPgoSite].new(),
+        permutation: DomainVec[u32].new(), digest: "test", counters: 3 }
+    defer cat.destroy()
+    let plan = CbpirPgoPlan.create(cat.digest)
+    defer plan.destroy()
+    // Without merging, entry counts put the independent function between the two.
+    add(cat, plan, "caller", 32768, 900)
+    add(cat, plan, "other", 100, 950)
+    add(cat, plan, "callee", size, 1000)
+    plan.affinity.push(PgoAffinity { caller: pgo_symbol_hash("caller"), callee: pgo_symbol_hash("callee"),
+        calls: 800, estimated: false })
+    let order = cbpir_pgo_layout(cat, plan, 0xffffffff)?
+    defer order.drop()
+    assert((order.index_get(0).cluster == order.index_get(1).cluster) == (size == 32768))
+    let target = "arm64-apple-darwin"
+    let macho = native_pgo_layout(cat, plan, target, NativePgoLinker.LldMachO)?
+    defer macho.ordered_symbols.drop()
+    let apple = native_pgo_layout(cat, plan, target, NativePgoLinker.AppleLd64)?
+    defer apple.ordered_symbols.drop()
+    assert(apple.contents == macho.contents && apple.symbol_file_digest != macho.symbol_file_digest)
+    let elf = native_pgo_layout(cat, plan, "aarch64-linux-gnu", NativePgoLinker.LldElf)?
+    defer elf.ordered_symbols.drop()
+    let x86 = native_pgo_layout(cat, plan, "x86_64-linux-gnu", NativePgoLinker.LldElf)?
+    defer x86.ordered_symbols.drop()
+    assert(elf.contents == x86.contents && elf.symbol_file_digest != x86.symbol_file_digest)
+    if size == 32768 {
+        assert(macho.contents == "_caller\n_callee\n_other\n")
+        assert(elf.contents == "caller\ncallee\nother\n")
+    } else {
+        assert(macho.contents == "_callee\n_other\n_caller\n")
+    }
+    return Ok(macho.symbol_file_digest)
+}
+
+fn check_symbols() -> Result[void, String] {
+    let cat = PgoCatalog { functions: DomainVec[PgoFunction].new(), sites: DomainVec[CbpirPgoSite].new(),
+        permutation: DomainVec[u32].new(), digest: "test", counters: 0 }
+    defer cat.destroy()
+    let plan = CbpirPgoPlan.create(cat.digest)
+    defer plan.destroy()
+    for sep in ["\0", " ", "\t", "\n", "\r", ":", "#", ";", "@"] {
+        add(cat, plan, "bad" + sep + "name", 8, 100)
+    }
+    add(cat, plan, "valid", 8, 100)
+    add(cat, plan, "sparse", 8, 100)
+    let last = cat.functions.len() - 1
+    let mut sparse = cat.functions.index_get(last)
+    sparse.id = 9999
+    let _ = cat.functions.set(last, sparse)
+    let result = native_pgo_layout(cat, plan, "macos", native_linker("macos", true))?
+    defer result.ordered_symbols.drop()
+    assert(result.contents == "_valid\n")
+    return Ok(void)
+}
+
+fn main() -> i32 {
+    check_symbols() catch err { println(err); return 1 }
+    check_args("macos", true, "[-Xlinker][-order_file][-Xlinker][/tmp/hot list]")
+    check_args("arm64-apple-darwin", false, "[-order_file][/tmp/hot list]")
+    check_args("arm64-apple-darwin", true, "[-Xlinker][-order_file][-Xlinker][/tmp/hot list]")
+    check_args("aarch64-linux-gnu", false, "[--symbol-ordering-file=/tmp/hot list]")
+    check_args("aarch64-linux-gnu", true, "[-Xlinker][--symbol-ordering-file=/tmp/hot list]")
+    check_args("x86_64-windows-msvc", false, "[/ORDER:@/tmp/hot list]")
+    check_args("wasm32-wasi", false, "")
+    let merged = layout(32768) catch err { println(err); return 1 }
+    let split = layout(32769) catch err { println(err); return 1 }
+    let again = layout(32768) catch err { println(err); return 1 }
+    assert(merged == again && merged != split)
+    return 0
+}

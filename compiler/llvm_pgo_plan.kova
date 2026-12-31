@@ -1,0 +1,237 @@
+//! The wire is little endian u64 words followed by two length-delimited
+//! byte strings. No pointers into the matcher survive synchronous lowering.
+package kova_stage1
+
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.pir.cbpir_format.{CBPIR_FN_SL_ENTRY, CBPIR_FN_ALWAYSINLINE}
+import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog}
+import stage1.pir.cbpir_pgo_hash.{Frame}
+import stage1.pir.cbpir_pgo_plan.{CbpirPgoPlan, PgoEvidence}
+fn put(out: Frame, n: i64, width: i64) {
+    out.number(builtin.bitcast[u64](n), width)
+}
+
+pub struct LlvmPgoPlan {
+    pub mode: u32,
+    pub bytes: DomainBytes,
+}
+
+// Global offsets in canonical catalog order, shared by all package plans.
+pub struct PgoImage {
+    pub mode: u32,
+    pub offsets: DomainMap[String, i64],
+    pub symbols: DomainMap[String, String],
+    pub tiers: DomainMap[String, i64],
+    pub indices: DomainMap[String, i64],
+    pub counters: i64,
+    pub caches: i64,
+    pub path: String,
+    pub catalog: String,
+    pub summary: String,
+    pub relocations: String = "",
+}
+
+fn row(out: Frame, id: u32, site: CbpirPgoSite, aux: i64, size: i64) {
+    out.number(builtin.to[u64](id), 8)
+    out.number(builtin.to[u64](site.pod_local_inst), 8)
+    out.number(builtin.to[u64](site.kind) | (builtin.to[u64](site.subsite) << 8), 8)
+    put(out, aux, 8)
+    put(out, size, 8)
+}
+
+// Invert canonical-to-source order. A switch has its default first,
+// a folded literal match has its default last in the CBPIR arm vector.
+fn edge_order(cat: PgoCatalog, site: CbpirPgoSite) -> DomainVec[i64] {
+    let order = DomainVec[i64].new()
+    let n = builtin.to[i64](site.edge_count)
+    for i in 0..n { order.push(i) }
+    if site.kind == 3 {
+        let folded = cat.permutation.index_get(site.permutation_start) != 0
+        for i in 0..n {
+            let raw = builtin.to[i64](cat.permutation.index_get(site.permutation_start + i))
+            let _ = order.set(if folded { (raw + 1) % n } else { raw }, i)
+        }
+    }
+    return order
+}
+
+fn weighted(out: Frame, cat: PgoCatalog, plan: CbpirPgoPlan, e: PgoEvidence, id: u32) {
+    let mut peak: u64 = 0
+    for i in 0..e.count {
+        let n = plan.counts.index_get(e.first + i)
+        if n > peak { peak = n }
+    }
+    if peak == 0 { return }
+    let divisor = (peak - 1) / 4294967295 + 1
+    let order = edge_order(cat, e.site)
+    defer order.drop()
+    row(out, id, e.site, 0, e.count)
+    for i in 0..e.count {
+        let n = plan.counts.index_get(e.first + order.index_get(i))
+        out.number(if n > 0 && n < divisor { 1 } else { n / divisor }, 8)
+    }
+}
+
+pub fn llvm_pgo_shard(image: PgoImage, cat: PgoCatalog, plan: CbpirPgoPlan,
+                      ids: Option[DomainVec[u32]], entry: bool) -> Result[LlvmPgoPlan, String] {
+    if plan.catalog_digest != cat.digest { return Err("kpgo: stale shard plan") }
+    let members = DomainMap[i64, bool].new()
+    defer members.drop()
+    if let Some(shard) = ids {
+        for id in shard { let _ = members.insert(builtin.to[i64](id), true) }
+    }
+    // LLVM expands the shard with stackless children and inline bodies after
+    // partitioning. Only the CGU emitting a body will consume its site rows.
+    if ids.is_some() {
+        for f in cat.functions {
+            if (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0 {
+                let _ = members.insert(builtin.to[i64](f.id), true)
+            }
+        }
+    }
+    let path = if entry { image.path } else { "" }
+    // Use the training catalog slot for a shard-local string table in use mode.
+    // Local targets retain their FuncId and the bridge's ABI checks. Remote
+    // targets have no FuncId here, so carry their link name for LLVM's VP GUID.
+    let targets = DomainMap[String, u64].new()
+    defer targets.drop()
+    let names = Frame.start("")
+    defer names.drop()
+    if image.mode != 1 {
+        for f in cat.functions { let _ = targets.insert(f.sym_hash, builtin.to[u64](f.id)) }
+        for t in plan.targets {
+            if targets.contains(t.sym_hash) { continue }
+            let symbol = image.symbols.get(t.sym_hash) ?? { continue }
+            if symbol == "" { continue }
+            let span = (builtin.bitcast[u64](symbol.len()) << 32) | builtin.bitcast[u64](names.bytes.len())
+            let _ = targets.insert(t.sym_hash, span)
+            names.raw(symbol)
+        }
+    }
+    let catalog = if image.mode != 1 { names.snapshot() } else if entry { image.catalog } else { "" }
+    let out = Frame.start("")
+    put(out, image.counters, 8)
+    put(out, image.caches, 8)
+    put(out, path.len(), 8)
+    put(out, catalog.len(), 8)
+    put(out, image.summary.len() / 8, 4)
+    put(out, if entry { image.relocations.len() / 40 } else { 0 }, 4)
+    out.raw(image.summary)
+    if entry { out.raw(image.relocations) }
+    if image.mode == 1 {
+        for site in cat.sites {
+            let f = cat.functions.index_get(builtin.to[i64](site.function_index))
+            // Address references and vtables may live outside the defining shard.
+            if ids.is_some() && !members.contains(builtin.to[i64](f.id)) &&
+                !(site.kind == 1 && image.caches > 0) { continue }
+            let offset = image.offsets.get(site.key) ?? { continue }
+            let order = edge_order(cat, site)
+            defer order.drop()
+            row(out, f.id, site, offset, order.len())
+            if site.kind == 1 { put(out, image.indices.index_get(f.sym_hash), 8) }
+            else { for edge in order { put(out, edge, 8) } }
+        }
+    } else {
+        for e in plan.evidence {
+            if !eligible(e, image.mode) { continue }
+            let site = e.site
+            let f = cat.functions.index_get(builtin.to[i64](site.function_index))
+            if ids.is_some() && !members.contains(builtin.to[i64](f.id)) { continue }
+            if site.kind == 1 {
+                row(out, f.id, site, image.tiers.index_get(f.sym_hash), 1)
+                out.number(plan.counts.index_get(e.first), 8)
+            } else if site.kind == 2 || site.kind == 3 {
+                if e.count != builtin.to[i64](site.edge_count) {
+                    out.drop()
+                    return Err("kpgo: edge shape changed")
+                }
+                weighted(out, cat, plan, e, f.id)
+            } else if site.kind == 4 && e.target_count > 0 {
+                let total = plan.counts.index_get(e.first)
+                let unknown = plan.counts.index_get(e.first + 1)
+                if total < 1000 || unknown > total / 10 || plan.targets.index_get(e.target_offset).calls < total - total / 5 { continue }
+                let values = Frame.start("")
+                defer values.drop()
+                for j in e.target_offset..e.target_offset + e.target_count {
+                    let t = plan.targets.index_get(j)
+                    if let Some(id) = targets.get(t.sym_hash) {
+                        values.number(id, 8)
+                        values.number(t.calls, 8)
+                    }
+                }
+                if values.bytes.len() == 0 { continue }
+                row(out, f.id, site, 0, 1 + values.bytes.len() / 8)
+                out.number(plan.counts.index_get(e.first), 8)
+                out.raw(values.snapshot())
+            }
+        }
+    }
+    out.raw(path)
+    out.raw(catalog)
+    return Ok(LlvmPgoPlan { mode: image.mode, bytes: out.bytes })
+}
+
+fn eligible(e: PgoEvidence, mode: u32) -> bool {
+    if e.absent || e.count == 0 || e.lost != 0 { return false }
+    if mode == 2 { return e.source == 1 }
+    return e.source == 2 && e.observations > 0
+}
+
+fn higher(a: u64, b: u64) -> bool { return a > b }
+
+// Branch successors partition their source. Do not count loop totals or
+// indirect histograms again. All CGUs receive this identical distribution.
+pub fn llvm_profile_summary(plans: DomainVec[CbpirPgoPlan], mode: u32, expected: i64) -> Result[String, String] {
+    let counts = DomainVec[u64].new()
+    defer counts.drop()
+    let mut entries: i64 = 0
+    let mut peak: u64 = 0
+    let mut internal: u64 = 0
+    let mut total: u64 = 0
+    for plan in plans {
+        for e in plan.evidence {
+            if !eligible(e, mode) || e.site.kind > 3 { continue }
+            if e.site.kind == 1 { entries += 1 }
+            for j in 0..e.count {
+                let n = plan.counts.index_get(e.first + j)
+                if e.site.kind != 1 && n > internal { internal = n }
+                if e.site.kind == 1 && n > peak { peak = n }
+                if n > 18446744073709551615 - total { return Err("kpgo: summary overflow") }
+                total += n
+                counts.push(n)
+            }
+        }
+    }
+    if total == 0 { return Ok("") }
+    counts.sort_by(higher)
+    let out = Frame.start("")
+    defer out.drop()
+    out.number(total, 8)
+    out.number(counts.index_get(0), 8)
+    out.number(internal, 8)
+    out.number(peak, 8)
+    put(out, counts.len(), 8)
+    put(out, entries, 8)
+    put(out, if entries < expected { 1 } else { 0 }, 8)
+    let mut mass: u64 = 0
+    let mut end: i64 = 0
+    for cutoff in [10000, 100000, 500000, 900000, 950000, 990000, 999000, 999900, 999999] {
+        let c = builtin.lossy_to[u64](cutoff)
+        let goal = (total / 1000000) * c + ((total % 1000000) * c + 999999) / 1000000
+        while mass < goal {
+            mass += counts.index_get(end)
+            end += 1
+        }
+        let threshold = counts.index_get(end - 1)
+        while end < counts.len() && counts.index_get(end) == threshold {
+            mass += threshold
+            end += 1
+        }
+        out.number(c, 8)
+        out.number(threshold, 8)
+        put(out, end, 8)
+    }
+    return Ok(out.snapshot())
+}

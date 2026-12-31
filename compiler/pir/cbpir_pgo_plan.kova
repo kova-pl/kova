@@ -1,0 +1,172 @@
+//! Lowering consumes only matched evidence. A missing guard keeps its logical
+//! key and coordinates, but has no counter range in the feedback plan.
+package stage1.pir.cbpir_pgo_plan
+
+import stage1.pir.cbpir_pgo.{CbpirPgoSite, PgoCatalog, PGO_FN_ENTRY}
+import stage1.pir.cbpir_format.{CBPIR_FN_HOT, CBPIR_FN_COLD}
+import stage1.pir.cbpir_pgo_hash.{pgo_before}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+pub struct PgoIndirectTarget {
+    pub sym_hash: String,
+    pub calls: u64,
+}
+
+pub struct PgoEvidence {
+    pub site: CbpirPgoSite,
+    pub source: u8,
+    pub quality: u16,
+    pub observations: u64,
+    pub lost: u64,
+    pub first: i64,
+    pub count: i64,
+    pub target_offset: i64,
+    pub target_count: i64,
+    pub absent: bool,
+}
+
+pub struct PgoAffinity {
+    pub caller: String,
+    pub callee: String,
+    pub calls: u64,
+    pub estimated: bool,
+}
+
+pub struct CbpirPgoPlan {
+    pub catalog_digest: String,
+    pub evidence: DomainVec[PgoEvidence],
+    pub counts: DomainVec[u64],
+    pub targets: DomainVec[PgoIndirectTarget],
+    pub affinity: DomainVec[PgoAffinity],
+}
+
+impl CbpirPgoPlan {
+    pub fn create(digest: String) -> CbpirPgoPlan {
+        return CbpirPgoPlan { catalog_digest: digest, evidence: DomainVec[PgoEvidence].new(),
+            counts: DomainVec[u64].new(), targets: DomainVec[PgoIndirectTarget].new(),
+            affinity: DomainVec[PgoAffinity].new() }
+    }
+    pub fn destroy(self) {
+        self.evidence.drop()
+        self.counts.drop()
+        self.targets.drop()
+        self.affinity.drop()
+    }
+}
+
+pub struct PgoPlacement {
+    pub id: u32,
+    pub cluster: i64,
+    pub tier: i64,
+    pub conflict: bool,
+}
+
+struct Chain {
+    head: i64,
+    tail: i64,
+    bytes: i64,
+    tier: i64,
+    peak: u64,
+    seed: String,
+    pinned: bool,
+}
+
+fn seed_less(a: Chain, b: Chain) -> bool {
+    if a.tier != b.tier { return a.tier < b.tier }
+    if a.peak != b.peak { return a.peak > b.peak }
+    return pgo_before(a.seed, b.seed)
+}
+
+fn affinity_less(a: PgoAffinity, b: PgoAffinity) -> bool {
+    if a.calls != b.calls { return a.calls > b.calls }
+    if a.caller != b.caller { return pgo_before(a.caller, b.caller) }
+    return pgo_before(a.callee, b.callee)
+}
+
+fn temperature(count: u64, peak: u64) -> i64 {
+    if count >= 100 && count > (peak - 1) / 10 { return 0 }
+    if count <= peak / 100 { return 3 }
+    return 1
+}
+
+// Preserve directed adjacency by joining only a chain tail to a chain head.
+// Each endpoint stores its chain's current descriptor. Interior nodes cannot
+// participate again. Thus the pass after edge sorting is linear.
+pub fn cbpir_pgo_layout(cat: PgoCatalog, plan: CbpirPgoPlan, entry: u32) -> Result[DomainVec[PgoPlacement], String] {
+    if cat.digest != plan.catalog_digest { return Err("pgo: stale layout plan") }
+    let hits = DomainMap[i64, u64].new()
+    defer hits.drop()
+    let mut peak: u64 = 0
+    for i in 0..plan.evidence.len() {
+        let e = plan.evidence.index_get(i)
+        if e.absent || e.lost != 0 || e.source != 1 || e.site.kind != PGO_FN_ENTRY { continue }
+        let n = plan.counts.get(e.first) ?? { return Err("pgo: missing entry count") }
+        let _ = hits.insert(builtin.to[i64](e.site.function_index), n)
+        if n > peak { peak = n }
+    }
+    let indices = DomainMap[String, i64].new()
+    defer indices.drop()
+    let chains = DomainVec[Chain].new()
+    defer chains.drop()
+    let prev = DomainVec[i64].new()
+    defer prev.drop()
+    let next = DomainVec[i64].new()
+    defer next.drop()
+    let conflicts = DomainVec[bool].new()
+    defer conflicts.drop()
+    for i in 0..cat.functions.len() {
+        let r = cat.functions.index_get(i)
+        let _ = indices.insert(r.sym_hash, i)
+        let n = hits.get(i) ?? { 0 }
+        let inferred: i64 = if hits.contains(i) { temperature(n, peak) } else { 2 }
+        let tier: i64 = if (r.flags & CBPIR_FN_HOT) != 0 { 0 }
+            else if (r.flags & CBPIR_FN_COLD) != 0 { 3 } else { inferred }
+        conflicts.push(inferred != 2 && inferred != tier)
+        chains.push(Chain { head: i, tail: i, bytes: r.text_bytes, tier: tier, peak: n,
+            seed: r.sym_hash, pinned: r.id == entry || r.symbol == "main" })
+        prev.push(-1)
+        next.push(-1)
+    }
+    let edges = plan.affinity.clone()
+    defer edges.drop()
+    edges.sort_by(affinity_less)
+    for i in 0..edges.len() {
+        let edge = edges.index_get(i)
+        if edge.calls == 0 || edge.estimated { continue }
+        let x = indices.get(edge.caller) ?? { continue }
+        let y = indices.get(edge.callee) ?? { continue }
+        if next.index_get(x) >= 0 || prev.index_get(y) >= 0 { continue }
+        let mut a = chains.index_get(x)
+        let b = chains.index_get(y)
+        if a.head == b.head || a.tier != b.tier || a.tier == 2 || a.bytes + b.bytes > 65536 { continue }
+        let _ = next.set(x, y)
+        let _ = prev.set(y, x)
+        a.tail = b.tail
+        a.bytes += b.bytes
+        a.pinned = a.pinned || b.pinned
+        if seed_less(b, a) { a.seed = b.seed; a.peak = b.peak }
+        let _ = chains.set(a.head, a)
+        let _ = chains.set(a.tail, a)
+    }
+    let heads = DomainVec[Chain].new()
+    defer heads.drop()
+    for i in 0..chains.len() {
+        if prev.index_get(i) == -1 { heads.push(chains.index_get(i)) }
+    }
+    heads.sort_by(seed_less)
+    let result = DomainVec[PgoPlacement].new()
+    let mut rank: i64 = 1
+    for i in 0..heads.len() {
+        let chain = heads.index_get(i)
+        let cluster: i64 = if chain.pinned { 0 } else { rank }
+        if !chain.pinned && chain.tier != 2 { rank += 1 }
+        let mut j = chain.head
+        while j >= 0 {
+            result.push(PgoPlacement { id: cat.functions.index_get(j).id, cluster: cluster,
+                tier: chain.tier, conflict: conflicts.index_get(j) })
+            j = next.index_get(j)
+        }
+    }
+    return Ok(result)
+}

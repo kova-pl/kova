@@ -1,0 +1,74 @@
+package kova_stage1
+
+import kova_obs_sidecar
+import stage1.pgo.kpgo_attribution.{attribution_catalog, attribution_open}
+import stage1.pgo.kpgo_codec_v2.{ABSENT, Target, put, small}
+import stage1.pir.cbpir_pgo.{PgoCatalog}
+import stage1.pir.cbpir_pgo_hash.{Frame, pgo_digest}
+import stage1.storage.map.{DomainMap}
+import std.internal.rt.{byte_slice_raw}
+
+pub fn kova_obs_pgo_map(image: String, symbols: String, cat: PgoCatalog, target: Target) -> Result[String, String] {
+    let layout = kova_obs_sidecar_layout(symbols.as_bytes())?
+    let hdr = layout.hdr
+    if hdr.build_id_len == 0 || hdr.build_id_kind == 0 { return Err("kpgo: no image identity") }
+    let doc = kova_obs_extract_image(image.as_bytes(), "")?
+    defer kova_obs_sym_drop(move doc)
+    if hdr.machine != doc.hdr.machine || !kova_obs_sidecar_matches_build_id(hdr, doc.hdr.build_id_kind,
+        doc.hdr.build_id_len, doc.hdr.build_id[..]) { return Err("kpgo: stale symbols") }
+    let names = DomainMap[String, i64].new()
+    defer names.drop()
+    for i in 0..cat.functions.len() {
+        let name = cat.functions.index_get(i).symbol
+        let _ = names.insert(name, if names.get(name).is_some() { ABSENT } else { i })
+    }
+    // These are the exact orig_link + suffix names from declare_sl_step.
+    // A collision is unknown, including a separately catalogued role.
+    for i in 0..cat.functions.len() {
+        let parent = cat.functions.index_get(i).symbol
+        for role in 6..8 {
+            let dispatch = parent + (if role == 6 { "$sl_resume" } else { "$sl_destroy" })
+            let _ = names.insert(dispatch, if names.get(dispatch).is_some() { ABSENT } else { i + role * 16777216 })
+        }
+    }
+    let image_hash = pgo_digest(image)
+    let catalog = attribution_catalog(cat, target, image_hash)?
+    let out = Frame.start("KPMAP002")
+    defer out.drop()
+    put(out, 2, 4)
+    put(out, kova_obs_text_rva(image.as_bytes())?, 4)
+    out.raw(byte_slice_raw(symbols, 10, 14))
+    out.raw(byte_slice_raw(symbols, 16, 48))
+    out.raw(cat.digest)
+    out.raw(pgo_digest(symbols))
+    out.raw(image_hash)
+    put(out, layout.rva_count, 4)
+    put(out, layout.loc_count, 4)
+    put(out, catalog.len(), 4)
+    // Recheck the final image too. Older sidecars could name only the
+    // first alias in a folded range, even with a matching build ID.
+    let mut j = 0
+    for i in 0..layout.rva_count {
+        let at = layout.rvas + 20 * i
+        let name = kova_obs_sidecar_function(symbols.as_bytes(), layout, at + 12)
+        out.raw(byte_slice_raw(symbols, at, at + 8))
+        let start = small(symbols, at, 4)
+        while j < doc.rvas.len() && builtin.to[i64](doc.rvas[j].rva_start) < start { j += 1 }
+        let unique = name != "" && j < doc.rvas.len() && builtin.to[i64](doc.rvas[j].rva_start) == start &&
+            builtin.to[i64](doc.rvas[j].rva_end) == small(symbols, at + 4, 4) &&
+            doc.functions[builtin.to[i64](doc.rvas[j].fn_idx)] == name
+        put(out, if unique { names.get(name) ?? { ABSENT } } else { ABSENT }, 4)
+    }
+    for i in 0..layout.loc_count {
+        let at = 80 + i * 20
+        let name = kova_obs_sidecar_function(symbols.as_bytes(), layout, at + 4)
+        // Inline stacks require explicit provenance. Never choose the nearest line.
+        let owner = if small(symbols, at + 16, 4) == 0 { names.get(name) ?? { ABSENT } } else { ABSENT }
+        put(out, owner, 4)
+    }
+    out.raw(catalog)
+    let wire = out.snapshot() + out.digest()
+    let checked = attribution_open(wire)?
+    checked.destroy()
+    return Ok(wire)
+}

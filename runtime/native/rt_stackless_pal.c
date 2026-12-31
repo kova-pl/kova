@@ -2326,6 +2326,54 @@ void kova_sl_task_set_m23(sl_task_view_t* view, keel_sl_init_fn_t init_fn, void*
     ctx->init_out = out;
 }
 
+/* The optional recorder must stay out of off-mode links. Read both ABIs
+ * before calling user code: even a pending cleanup can release this frame. */
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
+static uint32_t sl_dispatch_rva(uintptr_t pc) {
+    if (!pc) return 0;
+#if defined(__APPLE__)
+    // The runtime can itself be a dylib. Dispatch RVAs belong to the main image.
+    const struct mach_header_64* image = (const void*)_dyld_get_image_header(0);
+    if (!image) return 0;
+    const uintptr_t base = (uintptr_t)image;
+    unsigned long length = 0;
+    if (!getsegmentdata(image, "__TEXT", &length) ||
+        pc < base || pc - base >= length) return 0;
+#elif defined(_WIN32)
+    const uintptr_t base = (uintptr_t)GetModuleHandleW(NULL);
+    if (!base) return 0;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
+    if (pc < base || pc - base >= nt->OptionalHeader.SizeOfImage) return 0;
+#elif defined(__ELF__)
+    extern char __executable_start[] __attribute__((weak));
+    extern char etext[] __attribute__((weak));
+    const uintptr_t base = (uintptr_t)__executable_start;
+    if (!base || pc < base || pc >= (uintptr_t)etext) return 0;
+#else
+    const uintptr_t base = 0;
+    return 0;
+#endif
+    return pc - base < 0x80000000u ? 0x80000000u | (uint32_t)(pc - base) : 0;
+}
+
+uint32_t kova_sl_poll_location(sl_task_view_t* view, void* handle, bool destroying) {
+    if (!view || !view->platform) return 0;
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    uintptr_t pc = 0;
+    if (ctx->is_m23_frame) {
+        const keel_coro_frame_hdr_t* frame = ctx->active_frame;
+        if (frame) pc = destroying ? (uintptr_t)frame->destroy_fn : (uintptr_t)frame->resume_fn;
+    } else if (handle) {
+        memcpy(&pc, (unsigned char*)handle + (destroying ? sizeof(pc) : 0), sizeof(pc));
+    }
+    return sl_dispatch_rva(pc);
+}
+
 bool kova_sl_task_is_m23(sl_task_view_t* view) {
     return view && view->platform->ctx.is_m23_frame != 0;
 }
@@ -3230,8 +3278,15 @@ void kova_sl_heartbeat_leave(const keel_heartbeat_snapshot_t* previous) {
     keel_heartbeat_leave(*previous);
 }
 
-void kova_sl_perf_suspend(void) { keel_perf_count(KEEL_PERF_stackless_suspends, 1); }
-void kova_sl_perf_fallback(void) { keel_perf_count(KEEL_PERF_stackless_fallbacks, 1); }
+extern void kova_pgo_slow_event(uint32_t field, uint64_t amount);
+void kova_sl_perf_suspend(void) {
+    keel_perf_count(KEEL_PERF_stackless_suspends, 1);
+    kova_pgo_slow_event(3, 1);
+}
+void kova_sl_perf_fallback(void) {
+    keel_perf_count(KEEL_PERF_stackless_fallbacks, 1);
+    kova_pgo_slow_event(4, 1);
+}
 
 /* Keep the target C structure-return convention at the exported boundary. */
 extern void kova_sl_read_stats(keel_sl_sched_t*, keel_sl_stats_t*, bool global);

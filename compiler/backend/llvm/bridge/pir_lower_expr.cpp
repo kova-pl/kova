@@ -1,12 +1,11 @@
 // verify_cmd: bash scripts/verify_assert_eq.sh
 #include "pir_lower_internal.h"
-#include <llvm/IR/Attributes.h>
+#include <llvm/ProfileData/InstrProf.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
-#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
@@ -16,15 +15,9 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <functional>
 #include <limits>
 #include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 namespace kova::pir {
 
@@ -1665,6 +1658,7 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         }
         auto* call = builder_.CreateCall(expected_ft, entry, call_args);
         if (!apply_c_abi_call_attrs(call, sret_slot.align, ret_abi, param_abis, err)) return false;
+        profile_call(fctx, call);
         if (ins.flags & CBPIR_IF_DYN_SYNC) call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
         call->addFnAttr(llvm::Attribute::get(ctx_, "keel.c_abi_indirect"));
 
@@ -1780,6 +1774,7 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
     auto invoke = [&] {
         auto* ft = llvm::FunctionType::get(ret_ty, arg_tys, false);
         auto* call = builder_.CreateCall(ft, entry, args);
+        profile_call(fctx, call);
         if (ins.flags & CBPIR_IF_DYN_SYNC) call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
         if (is_c_fnptr) call->addFnAttr(llvm::Attribute::get(ctx_, "keel.c_abi_indirect"));
         return call;
@@ -1796,17 +1791,19 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         builder_.CreateCondBr(builder_.CreateIsNull(env), plain, captured);
         builder_.SetInsertPoint(plain);
         auto* plain_call = invoke();
+        auto* plain_end = builder_.GetInsertBlock();
         builder_.CreateBr(join);
         builder_.SetInsertPoint(captured);
         args.insert(args.begin(), env);
         arg_tys.insert(arg_tys.begin(), types_.ptr_type());
         auto* cap_call = invoke();
+        auto* cap_end = builder_.GetInsertBlock();
         builder_.CreateBr(join);
         builder_.SetInsertPoint(join);
         if (!ret_ty->isVoidTy()) {
             auto* phi = builder_.CreatePHI(ret_ty, 2);
-            phi->addIncoming(plain_call, plain);
-            phi->addIncoming(cap_call, captured);
+            phi->addIncoming(plain_call, plain_end);
+            phi->addIncoming(cap_call, cap_end);
             result = phi;
         }
     }
@@ -1816,6 +1813,66 @@ bool PirLowerer::emit_invoke(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std
         return coerce_val(fctx, raw, ins.type_id, out, err);
     out = raw;
     return true;
+}
+
+void PirLowerer::profile_call(FnCtx& f, llvm::CallInst* call) {
+    auto* r = site(f, f.cur_inst_local, 4);
+    if (!r || !call->isIndirectCall()) return;
+    if (!f.counters) {
+        llvm::SmallVector<InstrProfValueData, 4> values;
+        for (unsigned i = 3; i < 2 + r[1]; i += 2) {
+            if (auto length = r[i] >> 32) {
+                const auto& plan = *config_.pgo;
+                auto* names = reinterpret_cast<const char*>(plan.plan_bytes + plan.plan_size - profile_[3]);
+                values.push_back({llvm::IndexedInstrProf::ComputeHash({names + uint32_t(r[i]), length}), r[i+1]});
+                continue;
+            }
+            auto* fn = funcs_[r[i]];
+            if (view_.insts[f.pod->insts_start + f.cur_inst_local].opcode == CBPIR_OP_DYN_CALL) {
+                auto thunk = profile_thunks_.find(r[i]);
+                if (thunk == profile_thunks_.end()) continue;
+                fn = thunk->second;
+            }
+            if (!fn || fn->getFunctionType() != call->getFunctionType() || fn->getCallingConv() != call->getCallingConv() ||
+                fn->isInterposable() || fn->getFnAttribute("target-features") != f.fn->getFnAttribute("target-features")) continue;
+            values.push_back({llvm::IndexedInstrProf::ComputeHash(llvm::getIRPGOFuncName(*fn)), r[i+1]});
+        }
+        llvm::annotateValueSite(mod_, *call, values, r[2], llvm::IPVK_IndirectCallTarget, 4);
+        return;
+    }
+    // The worker owns this cache. Bracket compound updates for snapshot readers.
+    auto& b = builder_;
+    auto* update = llvm::BasicBlock::Create(ctx_, "kpgo.icp", f.fn);
+    auto* done = llvm::BasicBlock::Create(ctx_, "kpgo.done", f.fn);
+    b.CreateCondBr(b.CreateIsNull(f.counters), done, update);
+    b.SetInsertPoint(update);
+    auto* ty = b.getInt64Ty();
+    auto* base = b.CreateConstGEP1_64(ty, f.counters, profile_[0] + 10 * r[0]);
+    auto* rev = b.CreateLoad(b.getPtrTy(), b.CreateConstGEP1_64(ty, mod_.getNamedGlobal("kpgo_tls"), 4));
+    auto load = [&](llvm::Value* p) { auto* v = b.CreateLoad(ty, p); v->setAtomic(llvm::AtomicOrdering::Monotonic); return v; };
+    auto store = [&](llvm::Value* p, llvm::Value* v) { b.CreateStore(v, p)->setAtomic(llvm::AtomicOrdering::Release); };
+    auto* version = load(rev);
+    store(rev, b.CreateAdd(version, b.getInt64(1)));
+    b.CreateFence(llvm::AtomicOrdering::Release);
+    store(base, b.CreateAdd(load(base), b.getInt64(1)));
+    auto* target = b.CreatePtrToInt(call->getCalledOperand(), ty);
+    llvm::Value* hit = b.getFalse();
+    for (unsigned i = 1; i < 9; i += 2) {
+        auto* match = b.CreateICmpEQ(target, load(b.CreateConstGEP1_64(ty, base, i)));
+        auto* count = b.CreateConstGEP1_64(ty, base, i + 1);
+        store(count, b.CreateAdd(load(count), b.CreateZExt(match, ty)));
+        hit = b.CreateOr(hit, match);
+    }
+    auto* miss = llvm::BasicBlock::Create(ctx_, "kpgo.miss", f.fn);
+    auto* publish = llvm::BasicBlock::Create(ctx_, "kpgo.publish", f.fn);
+    b.CreateCondBr(hit, publish, miss);
+    b.SetInsertPoint(miss);
+    b.CreateCall(get_runtime_fn("kpgo_icp_miss", b.getVoidTy(), {b.getPtrTy(), ty}), {base, target});
+    b.CreateBr(publish);
+    b.SetInsertPoint(publish);
+    store(rev, b.CreateAdd(version, b.getInt64(2)));
+    b.CreateBr(done);
+    b.SetInsertPoint(done);
 }
 
 bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_local,
@@ -2042,6 +2099,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
         auto* br = is_and ? builder_.CreateCondBr(lhs.v, rhs_bb, short_bb)
                           : builder_.CreateCondBr(lhs.v, short_bb, rhs_bb);
         attach_branch_weights(br, lhs.likelihood);
+        profile_branch(fctx, inst_local, br);
 
         builder_.SetInsertPoint(short_bb);
         builder_.CreateBr(exit_bb);

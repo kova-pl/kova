@@ -7,12 +7,14 @@
 
 package stage1.direct_x86_64.x64_cfg
 
+import stage1.direct_common.direct_pgo.{ColdRange, placed_pc, place_cold, record_cold}
 import stage1.direct_common.direct_types.{DirectError, u32_to_i64}
 import stage1.direct_x86_64.x64_frame.{X64FramePlan}
 import stage1.direct_x86_64.x64_isa.{
-    X64CodeBuf, X64Reg, X64Xmm, reg_r11, reg_rax, reg_rbp,
+    X64Fixup, x64_fits_i8, X64CodeBuf, X64Reg, X64Xmm, reg_r11, reg_rax, reg_rbp,
 }
 import stage1.pir.cbpir_format.{CBPIR_NONE}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 
 // Canonical value location abstraction (stack-home canonical in Wave 1;
@@ -384,5 +386,79 @@ pub fn x64_emit_parallel_copies(
         stats.add_copies(1)
     }
     stats.add_phi_transfers(n)
+    return Ok(void)
+}
+
+fn fixup_before(a: X64Fixup, b: X64Fixup) -> bool { return a.patch_offset < b.patch_offset }
+
+pub fn x64_place_cold(c: X64CodeBuf, ranges: DomainVec[ColdRange]) -> Result[void, DirectError] {
+    if ranges.len() == 0 { return Ok(void) }
+    place_cold(ranges, c.buf, c.base_offset, c.labels, c.relocs)?
+    for i in 0..c.fixups.len() {
+        let mut fx = c.fixups.index_get(i)
+        fx.patch_offset = placed_pc(ranges, c.pos(), fx.patch_offset)
+        fx.next_ip = fx.patch_offset + 4
+        let _ = c.fixups.set(i, fx)
+    }
+    c.fixups.sort_by(fixup_before)
+    return Ok(void)
+}
+
+// A shortening can only bring intervening targets closer. Retain near
+// fixups for the ordinary rel32 validator. No frame PCs have been frozen yet.
+pub fn x64_relax(c: X64CodeBuf) -> Result[void, DirectError] {
+    let cuts = DomainVec[ColdRange].new(); defer cuts.drop()
+    let offsets = DomainVec[i64].new(); defer offsets.drop()
+    let tmp = DomainBytes.new(); defer tmp.drop()
+    let mut cursor: i64 = 0
+    let size = c.pos() + 1
+    for i in 0..c.fixups.len() {
+        let fx = c.fixups.index_get(i)
+        let Some(target) = c.labels.index_get(u32_to_i64(fx.label_id)) else {
+            return Err(DirectError.Encode("unbound profile branch"))
+        }
+        let op = c.buf.at(fx.patch_offset - 1) ?? { return Err(DirectError.Encode("missing branch opcode")) }
+        let start = fx.patch_offset - (if op == 0xe9 { 1 } else { 2 })
+        let dest = builtin.to[i64](target)
+        let rel = if dest < fx.next_ip { dest - start - 2 } else { dest - fx.next_ip }
+        if !x64_fits_i8(rel) { offsets.push(-1); continue }
+        tmp.append_range(c.buf, cursor, start) catch { return Err(DirectError.Encode("short branch")) }
+        tmp.push_byte(if op == 0xe9 { 0xeb } else { op - 16 }) catch { return Err(DirectError.Encode("short opcode")) }
+        offsets.push(tmp.len())
+        tmp.push_byte(0) catch { return Err(DirectError.Encode("short displacement")) }
+        record_cold(cuts, start + 2, fx.next_ip)
+        cursor = fx.next_ip
+    }
+    if cursor == 0 { return Ok(void) }
+    tmp.append_range(c.buf, cursor, c.pos()) catch { return Err(DirectError.Encode("short tail")) }
+    for i in 0..c.labels.len() {
+        if let Some(pc) = c.labels.index_get(i) {
+            let _ = c.labels.set(i, Some(builtin.truncate[i32](placed_pc(cuts, size, builtin.to[i64](pc)))))
+        }
+    }
+    for i in 0..c.relocs.len() {
+        let mut r = c.relocs.index_get(i)
+        r.offset = c.base_offset + placed_pc(cuts, size, r.offset - c.base_offset)
+        let _ = c.relocs.set(i, r)
+    }
+    let mut kept: i64 = 0
+    for i in 0..c.fixups.len() {
+        let mut fx = c.fixups.index_get(i)
+        let offset = offsets.index_get(i)
+        if offset < 0 {
+            fx.patch_offset = placed_pc(cuts, size, fx.patch_offset)
+            fx.next_ip = fx.patch_offset + 4
+            let _ = c.fixups.set(kept, fx)
+            kept += 1
+        } else {
+            let target = c.labels.index_get(u32_to_i64(fx.label_id)) ?? { return Err(DirectError.Encode("lost label")) }
+            let rel = builtin.to[i64](target) - offset - 1
+            if !x64_fits_i8(rel) { return Err(DirectError.Encode("short branch range")) }
+            tmp.set(offset, builtin.truncate[u8](builtin.bitcast[u64](rel))) catch { return Err(DirectError.Encode("patch rel8")) }
+        }
+    }
+    while c.fixups.len() > kept { let _ = c.fixups.pop() }
+    c.buf.clear()
+    c.buf.append_bytes(tmp) catch { return Err(DirectError.Encode("relaxed body")) }
     return Ok(void)
 }

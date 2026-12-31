@@ -24,12 +24,64 @@ if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
             compiler/pgo/kpgo_export.kova --emit-obj --export-only --release -o "${kpgo_export_obj}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" compiler/pgo/kpgo_export.kova compiler/pgo/kpgo_codec.kova
+            compiler/pgo/kpgo_raw.kova compiler/pgo/kpgo_recover.kova compiler/pgo/kpgo_codec_v2.kova
+            compiler/pgo/kpgo_catalog.kova compiler/pir/cbpir_pgo.kova compiler/pir/cbpir_pgo_hash.kova
+            compiler/storage/artifact.kova compiler/storage/bytes.kova
         VERBATIM)
-    add_library(kova_train STATIC runtime/obs/kpgo.c "${kpgo_export_obj}")
-    target_include_directories(kova_train PRIVATE runtime/abi/include)
+    if(WIN32)
+        set(kpgo_mapping runtime/obs/kpgo_mapping_win.c)
+    else()
+        set(kpgo_mapping runtime/obs/kpgo_mapping.c)
+    endif()
+    add_library(kova_train STATIC runtime/obs/kpgo.c runtime/obs/kpgo_icp.c
+        runtime/obs/kpgo_checkpoint.c ${kpgo_mapping} "${kpgo_export_obj}")
+    target_compile_features(kova_train PRIVATE c_std_11)
+    if(WIN32)
+        target_link_libraries(kova_train PRIVATE advapi32)
+    else()
+        find_package(Threads REQUIRED)
+        target_link_libraries(kova_train PRIVATE Threads::Threads)
+    endif()
+    target_include_directories(kova_train PUBLIC runtime/abi/include)
     set_target_properties(kova_train PROPERTIES PREFIX "lib" SUFFIX ".a")
     add_dependencies(kova kova_train)
     install(TARGETS kova_train ARCHIVE DESTINATION lib)
+
+    # A main in the shared module makes --export-only omit its definitions.
+    set(kpgo_tool_compiler "${_keel_public_alias}")
+    set(kpgo_tool_dep kova)
+    if(KEEL_PREBUILT_STAGE1_COMPILER)
+        set(kpgo_tool_compiler "${KEEL_PREBUILT_STAGE1_COMPILER}")
+        set(kpgo_tool_dep "${kpgo_tool_compiler}")
+    endif()
+    # The offline reader needs filesystem identity, without the collector,
+    # its domain hooks or any instrumented runtime dependencies.
+    add_library(kpgo_paths STATIC ${kpgo_mapping})
+    target_compile_definitions(kpgo_paths PRIVATE KPGO_PATHS_ONLY)
+    target_compile_features(kpgo_paths PRIVATE c_std_11)
+    target_include_directories(kpgo_paths PRIVATE runtime/abi/include)
+    set_target_properties(kpgo_paths PROPERTIES PREFIX "lib" SUFFIX ".a")
+    set(kpgo_entry "${CMAKE_CURRENT_BINARY_DIR}/kpgo_recover_main.kova")
+    set(kpgo_recover_bin "${CMAKE_CURRENT_BINARY_DIR}/kpgo-recover${CMAKE_EXECUTABLE_SUFFIX}")
+    file(CONFIGURE OUTPUT "${kpgo_entry}" CONTENT [=[
+import stage1.pgo.kpgo_recover.{recover_command}
+fn main() -> i32 { return recover_command() }
+]=] @ONLY)
+    add_custom_command(OUTPUT "${kpgo_recover_bin}"
+        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+            "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}" "KOVA_CGU_JOBS=2"
+            "${kpgo_tool_compiler}" build "${kpgo_entry}" --release "--link-lib=$<TARGET_FILE:kpgo_paths>" -o "${kpgo_recover_bin}"
+        DEPENDS kpgo_paths "${kpgo_entry}" ${kpgo_tool_dep} ${_keel_stage1_sources}
+        VERBATIM)
+    add_custom_target(kpgo_recover DEPENDS "${kpgo_recover_bin}")
+    install(PROGRAMS "${kpgo_recover_bin}" DESTINATION bin OPTIONAL)
+    add_test(NAME wave053_pgo_s2
+        COMMAND "${CMAKE_COMMAND}" -E env "KOVA_BIN=${kpgo_tool_compiler}"
+            "KOVA_TEST_TMPDIR=${CMAKE_CURRENT_BINARY_DIR}"
+            "KPGO_LLVM_DIR=${LLVM_DIR}" "KPGO_LLD_DIR=${LLD_DIR}"
+            "KPGO_GENERATOR=${CMAKE_GENERATOR}"
+            "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/wave053/pgo_s2/test_slice.py" -v)
+    set_tests_properties(wave053_pgo_s2 PROPERTIES TIMEOUT 290 LABELS "pgo;runtime")
 endif()
 
 if(TARGET test_vtn_abi)

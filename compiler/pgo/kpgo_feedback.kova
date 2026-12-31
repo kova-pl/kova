@@ -1,0 +1,73 @@
+//! Only complete, exact, attributable measurements may select policies.
+package stage1.pgo.kpgo_feedback
+
+import stage1.pgo.kpgo_codec_v2.{Profile, Slow, le, function_less}
+import stage1.pgo.kpgo_catalog.{kpgo_function}
+import stage1.pir.cbpir_pgo.{PgoCatalog}
+import stage1.pir.cbpir_pgo_hash.{Frame}
+import stage1.pir.cbpir_feedback.{SlowHints, slow_hints}
+import std.fmt.{fmt_i64}
+
+pub fn feedback(row: Slow, flags: i64, level: String) -> SlowHints {
+    if (level != "safe" && level != "experimental") || row.source != 1 || (row.scope != 2 && row.scope != 3) ||
+        row.values.len() != 96 || (flags & 48) != 0 ||
+        (row.known & 512) == 0 || le(row.values, 72, 8) != 0 { return SlowHints {} }
+    let mut values: [8]u64 = [0; 8]
+    for i in 0..8 { values[i] = le(row.values, 8 * i, 8) }
+    return slow_hints(row.known, values)
+}
+
+// Sites are ordered by ordinal, kind and source. A sampled anchor or a
+// lost observation cannot validate an exact site, even during inspection.
+fn matches(p: Profile, row: Slow, cat: Option[PgoCatalog]) -> bool {
+    if row.scope != 2 && row.scope != 3 { return false }
+    let owner = p.functions.index_get(row.function)
+    let mut lo = owner.first
+    let mut hi = owner.first + owner.count
+    if row.scope == 3 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if p.sites.index_get(mid).ordinal < row.ordinal { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == owner.first + owner.count { return false }
+        let anchor = p.sites.index_get(lo)
+        if anchor.ordinal != row.ordinal || anchor.source != 1 || anchor.lost != 0 { return false }
+    }
+    let Some(current) = cat else { return true }
+    let mut left = 0
+    let mut right = current.functions.len()
+    while left < right {
+        let mid = (left + right) / 2
+        let f = current.functions.index_get(mid)
+        let key = kpgo_function(f)
+        if function_less(owner, key) { right = mid; continue }
+        if function_less(key, owner) { left = mid + 1; continue }
+        if f.sym_hash != owner.sym_hash { return false }
+        if row.scope == 2 { return true }
+        if row.ordinal >= f.count { return false }
+        let site = current.sites.index_get(f.first + row.ordinal)
+        let anchor = p.sites.index_get(lo)
+        return builtin.to[i64](site.kind) == anchor.kind && anchor.shape == site.shape_hash
+    }
+    return false
+}
+
+fn flag(v: bool) -> String { return if v { "true" } else { "false" } }
+
+pub fn feedback_report(p: Profile, level: String, cat: Option[PgoCatalog]) -> String {
+    let f = Frame.start("{\"level\":\"" + level + "\",\"decisions\":[")
+    defer f.drop()
+    for i in 0..p.slow.len() {
+        let row = p.slow.index_get(i)
+        if i > 0 { f.raw(",") }
+        let eligible = p.dropped == 0 && matches(p, row, cat)
+        let h = if eligible { feedback(row, p.flags, level) } else { SlowHints {} }
+        f.raw("{\"scope\":" + fmt_i64(row.scope) + ",\"source\":" + fmt_i64(row.source) +
+            ",\"function\":" + fmt_i64(row.function) + ",\"ordinal\":" + fmt_i64(row.ordinal) +
+            ",\"known_mask\":" + fmt_i64(row.known) + ",\"evaluate_growth\":" + flag(h.evaluate_growth) +
+            ",\"early_oversized\":" + flag(h.early_oversized) + ",\"cold_error\":" + flag(h.cold_error) +
+            ",\"resume_locality\":" + flag(h.resume_locality) + ",\"investigate_fallback\":" + flag(h.investigate_fallback) + "}")
+    }
+    f.raw("],\"release\":{\"evaluate_capacity\":null,\"certify_load_grid\":null,\"disjoint_holdout\":null,\"certified\":false}}")
+    return f.snapshot()
+}

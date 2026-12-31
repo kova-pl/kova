@@ -63,6 +63,10 @@ typedef struct kova_llvm_bridge_vtable {
     kova_llvm_bridge_status (*cgu_lower_pir)(
         kova_llvm_bridge_cgu *, const uint8_t *, size_t,
         const kova_llvm_bridge_pir_options *, kova_llvm_bridge_error *);
+    kova_llvm_bridge_status (*cgu_lower_pir_profiled)(
+        kova_llvm_bridge_cgu *, const uint8_t *, size_t,
+        const kova_llvm_bridge_pir_options *, const CguAnalysisV1 *,
+        const kova_llvm_bridge_pgo_plan_v2 *, kova_llvm_bridge_error *);
     kova_llvm_bridge_status (*cgu_lower_pir_analyzed)(
         kova_llvm_bridge_cgu *, const uint8_t *, size_t,
         const kova_llvm_bridge_pir_options *, const CguAnalysisV1 *,
@@ -280,6 +284,8 @@ static void bridge_init_once(void)
     load_optional_symbol(handle, "kova_llvm_bridge_host_cpu_profile", &g_bridge_vt.host_cpu_profile);
     load_optional_symbol(handle, "kova_llvm_bridge_cgu_create_with_cpu",
                          &g_bridge_vt.cgu_create_with_cpu);
+    load_optional_symbol(handle, "kova_llvm_bridge_cgu_lower_pir_profiled",
+                         &g_bridge_vt.cgu_lower_pir_profiled);
     load_optional_symbol(handle, "kova_llvm_bridge_cgu_lower_pir_analyzed",
                          &g_bridge_vt.cgu_lower_pir_analyzed);
 
@@ -452,6 +458,17 @@ kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir(
         return report_unavailable(error);
     }
     return g_bridge_vt.cgu_lower_pir(cgu, pir_blob, pir_size, options, error);
+}
+
+kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_profiled(
+    kova_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const kova_llvm_bridge_pir_options *options, const CguAnalysisV1 *analysis,
+    const kova_llvm_bridge_pgo_plan_v2 *pgo,
+    kova_llvm_bridge_error *error)
+{
+    if (!ensure_bridge_loaded() || !g_bridge_vt.cgu_lower_pir_profiled)
+        return report_unavailable(error);
+    return g_bridge_vt.cgu_lower_pir_profiled(cgu, pir_blob, pir_size, options, analysis, pgo, error);
 }
 
 kova_llvm_bridge_status kova_llvm_bridge_cgu_lower_pir_analyzed(

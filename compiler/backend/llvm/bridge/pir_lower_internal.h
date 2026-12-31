@@ -26,7 +26,7 @@
 
 namespace kova::pir {
 
-void apply_kpgo(llvm::Module& module);
+
 
 inline bool vectorization_remarks_requested(const char* value) noexcept {
     if (!value || !*value) return false;
@@ -47,6 +47,7 @@ inline bool vectorization_remarks_requested(const char* value) noexcept {
 }
 
 struct PirLowerConfig {
+    const kova_llvm_bridge_pgo_plan_v2* pgo = nullptr;
     uint32_t opt_level = 0;
     uint32_t flags = 0;
     uint32_t sanitizer = KOVA_LLVM_BRIDGE_SANITIZER_NONE;
@@ -379,7 +380,21 @@ private:
     void attach_branch_weights(llvm::Instruction* br, int8_t likelihood);
 
     // Per-function lowering context
+    using PgoRows = std::unordered_map<uint64_t, const uint64_t*>;
+    std::unordered_map<uint32_t, PgoRows> sites_;
+    std::vector<uint64_t> profile_;
+    bool read_profile();
+    const uint64_t* site(FnCtx&, uint32_t, unsigned);
+    void profile_entry(FnCtx&);
+    void profile_start();
+    void profile_targets();
+    std::unordered_map<uint32_t, llvm::Function*> profile_thunks_;
+    void profile_call(FnCtx&, llvm::CallInst*);
+    void profile_switch(FnCtx&, uint32_t, llvm::SwitchInst*);
+    void increment(FnCtx&, llvm::IRBuilder<>&, llvm::Value*);
+    void profile_branch(FnCtx&, uint32_t, llvm::CondBrInst*);
     struct FnCtx {
+        llvm::Value *counters = nullptr, *discard = nullptr;
         uint32_t fn_id = cbpir::CBPIR_NONE;
         const cbpir::CbpirPod* pod = nullptr;
         llvm::Function* fn = nullptr;

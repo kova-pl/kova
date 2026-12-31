@@ -3,14 +3,12 @@
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/Analysis/ValueTracking.h>
-#include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
-#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
@@ -19,14 +17,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 namespace kova::pir {
 using namespace kova::cbpir;
 namespace {
@@ -514,6 +506,7 @@ bool PirLowerer::emit_dyn_call(FnCtx& fctx, const CbpirInst& ins, PirVal& out, s
             types_.ptr_type(), slot_ptr, llvm::Align(config_.pointer_bits / 8u));
         attach_vtable_load_md(fn_ptr);
         call = builder_.CreateCall(ft, fn_ptr, call_args);
+        profile_call(fctx, call);
         if ((ins.flags & CBPIR_IF_DYN_SYNC) != 0u) {
             call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
         }
