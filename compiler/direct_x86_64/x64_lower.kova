@@ -54,6 +54,38 @@ pub fn direct_x86_64_lower_shard(blob_addr: i64, blob_len: i64, opts: DirectLowe
 //   `x64_lower_body_full` + `x64_promote` (`RBX, R12..R15`) + `x64_lower_calls` (`x64_sysv_plan`).
 fn linux_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOptions,
                         defines_vtables: bool) -> Result[void, DirectError] {
+    // P1 #9: Populate debug source file table so W1-B `x64_obj.kova` emits DWARF5
+    // (`.debug_info`, `.debug_abbrev`, `.debug_line`) alongside `.eh_frame`, carrying
+    // promoted GPR `ObjDebugLoc.DwarfReg(...)` entries.
+    let src_name = if opts.source_name != "" { opts.source_name } else { "module.kova" }
+    unit.debug_files.push(src_name)
+
+    let single_entry = opts.emit_entry && !opts.export_only && opts.shard_fns.is_none()
+
+    // P1 #8: Pre-register all shard-defined function symbols before lowering bodies so
+    // forward same-shard `FN_ADDR` / `ADDRESS_OF` uses local `PC32` instead of `@GOTPCREL`.
+    for i in 0..cur.pod_count {
+        let pod = cur.pod_row(i)?
+        let id = u32_to_i64(pod.fn_id)
+        if !direct_shard_contains(opts.shard_fns, id) { continue }
+        let f = cur.func_row(id)?
+        if (f.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) != 0 { continue }
+        let name = x64_func_link_name(cur, f)?
+        let inline_body = (f.flags & CBPIR_FN_ALWAYSINLINE) != 0
+        let internal_weak = (single_entry || (f.flags & (CBPIR_FN_SL_ENTRY | CBPIR_FN_ALWAYSINLINE)) != 0) &&
+            (f.flags & CBPIR_FN_WEAK_ODR) != 0
+        let is_internal = (inline_body || internal_weak) && pod.fn_id != cur.entry_fn_id &&
+            (f.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
+            f.export_sym == CBPIR_NONE
+        let is_replica = !defines_vtables && (f.flags & CBPIR_FN_WEAK_ODR) != 0
+        let is_weak = !is_internal && !is_replica && (f.flags & CBPIR_FN_WEAK_ODR) != 0
+        let is_global = !is_internal && !is_replica
+        let sid = unit.define_func(name, is_global || is_weak, 0, 0)
+        if is_weak {
+            unit.mark_weak(sid, true)
+        }
+    }
+
     if defines_vtables {
         for i in 0..cur.global_count {
             let g = cur.global_row(i)?
@@ -78,7 +110,6 @@ fn linux_x64_lower_unit(cur: CbpirCursor, unit: ObjUnit, opts: DirectLowerOption
 
     let call_em = X64AbiCallEmitter {}
     let promo_cfg = x64_promote_default_config()
-    let single_entry = opts.emit_entry && !opts.export_only && opts.shard_fns.is_none()
 
     for i in 0..cur.pod_count {
         let pod = cur.pod_row(i)?

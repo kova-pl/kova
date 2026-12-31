@@ -39,7 +39,7 @@ import stage1.direct_x86_64.x64_lower_ops.{
     x64_emit_cast, x64_emit_const, x64_emit_extract, x64_emit_insert,
     x64_emit_intop, x64_emit_unary, x64_load_i128, x64_materialize_to_slot,
     x64_memcpy_reg, x64_ptr_elem_type, x64_store_gp_slot, x64_store_i128_slot,
-    x64_update_kind_to_binop, x64_val_load_gp,
+    x64_update_kind_to_binop, x64_val_load_gp, x64_zst_val,
 }
 import stage1.direct_x86_64.x64_promote.{
     X64PromoteConfig, X64PromotePlan, X64PromoteStats,
@@ -406,7 +406,10 @@ fn eval_place[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C, val_or_inst: u32) 
         if (bt.kind == CBPIR_TY_PTR || bt.kind == CBPIR_TY_PTR_MUT || bt.kind == CBPIR_TY_REF) && bt.first != CBPIR_NONE {
             stid = bt.first
             let p_slot = ctx.frame.alloc_slot(8, 8)
-            if let Some(off) = base_off {
+            // P0 #3: Handle promoted GPR pointer locals explicitly (NEVER fall back to [RBP + 0]!).
+            if let Some(pr) = base_pl.promoted_reg {
+                ctx.code.mov_rr64(reg_rax(), pr)
+            } else if let Some(off) = base_off {
                 ctx.code.load_mem(reg_rax(), reg_rbp(), off, 8, false)
             } else {
                 let ps = base_ptr ?? 0
@@ -731,7 +734,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         let pidx = u32_to_i64(ins.op0)
         let lay = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
         if lay.is_void || lay.size <= 0 {
-            let v = x64_void_val()
+            let v = x64_zst_val(ins.type_id)
             cache_ssa(ctx, inst_local, v)
             return Ok(v)
         }
@@ -765,7 +768,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if op == CBPIR_OP_COPY {
         let v = eval_val(ctx, call_em, ins.op0)?
         let lay = cur.type_layout_for_abi(v.type_id, ctx.abi)?
-        if lay.is_void || lay.size <= 0 { return Ok(x64_void_val()) }
+        if lay.is_void || lay.size <= 0 { return Ok(x64_zst_val(v.type_id)) }
         let slot = ctx.frame.alloc_slot(lay.size, lay.align)
         x64_materialize_to_slot(c, ctx.unit, ctx.abi, ctx.frame, v, slot, lay.size, lay.is_float)
         let out = X64Val { loc: X64ValLoc.StackSlot(slot, lay.size, lay.is_signed, lay.is_float), type_id: v.type_id }
@@ -917,7 +920,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
     if op == CBPIR_OP_LOAD {
         let addr = eval_val(ctx, call_em, ins.op0)?
         let tl = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
-        if tl.is_void || tl.size <= 0 { return Ok(x64_void_val()) }
+        if tl.is_void || tl.size <= 0 { return Ok(x64_zst_val(ins.type_id)) }
         let slot = ctx.frame.alloc_slot(tl.size, tl.align)
         x64_val_load_gp(c, ctx.unit, ctx.abi, addr, reg_r10())
         x64_memcpy_reg(c, reg_rbp(), slot, reg_r10(), 0, tl.size)
@@ -954,6 +957,8 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         let pl = eval_place(ctx, call_em, ins.op0)?
         let out = if let Some(off) = pl.rbp_off {
             X64Val { loc: X64ValLoc.StackAddr(off), type_id: ins.type_id }
+        } else if pl.promoted_reg.is_some() {
+            return Err(DirectError.Encode("x64: cannot take address of promoted GPR local"))
         } else {
             X64Val { loc: X64ValLoc.StackSlot(pl.ptr_slot ?? 0, 8, false, false), type_id: ins.type_id }
         }
@@ -1027,7 +1032,7 @@ fn lower_inst[C: X64CallEmitter](ctx: X64BodyCtx, call_em: C,
         if st.kind != CBPIR_TY_STRUCT { return Err(DirectError.Fallback("non-struct AGGREGATE")) }
         let al = cur.type_layout_for_abi(ins.type_id, ctx.abi)?
         if al.size <= 0 {
-            let out = x64_void_val()
+            let out = x64_zst_val(ins.type_id)
             cache_ssa(ctx, inst_local, out)
             return Ok(out)
         }

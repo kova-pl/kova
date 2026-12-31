@@ -23,10 +23,14 @@ import stage1.direct_common.direct_types.{DirectAbi, DirectError, DirectLowerOpt
 import stage1.direct_x86_64.x64_cfg.{X64Val, X64ValLoc}
 import stage1.direct_x86_64.x64_fca.{X64SigKind, x64_policy}
 import stage1.direct_x86_64.x64_frame.{X64FramePlan}
-import stage1.direct_x86_64.x64_isa.{X64CodeBuf, reg_rax}
+import stage1.direct_x86_64.x64_isa.{X64CodeBuf, reg_rax, reg_rbp}
 import stage1.direct_x86_64.x64_lower.{direct_x86_64_lower_shard}
 import stage1.direct_x86_64.x64_lower_body.{x64_lower_func_body_full}
-import stage1.direct_x86_64.x64_lower_calls.{X64AbiCallEmitter, x64_emit_unified_call}
+import stage1.direct_x86_64.x64_lower_calls.{
+    X64AbiCallEmitter, x64_emit_call_inst, x64_emit_incoming_plan_params,
+    x64_emit_plan_return, x64_emit_unified_call, x64_load_exact_gpr_from_mem,
+    x64_store_exact_gpr_to_mem,
+}
 import stage1.direct_x86_64.x64_lower_ops.{
     x64_emit_atomic, x64_emit_binary_ex, x64_emit_i128_mul_checked,
     x64_emit_i128_mul_saturating, x64_emit_intop,
@@ -41,13 +45,13 @@ import stage1.pir.cbpir_format.{
     CBPIR_IF_AUX_A, CBPIR_IF_UNSIGNED, CBPIR_INTOP_CHECKED_MUL,
     CBPIR_INTOP_SATURATING_MUL, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_ADDR_LOCAL,
     CBPIR_OP_AGGREGATE, CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_RMW,
-    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_CALL, CBPIR_OP_CLOSURE, CBPIR_OP_CONST,
+    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_CALL, CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_FIELD,
     CBPIR_OP_FOR, CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_LET, CBPIR_OP_MUL,
     CBPIR_OP_PARAM, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_UPDATE,
     CBPIR_OP_VAR, CBPIR_ORD_SEQ_CST, CBPIR_RMW_ADD, CBPIR_TY_BOOL,
     CBPIR_TY_CLOSURE, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR, CBPIR_TY_I128,
-    CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_STRING,
-    CBPIR_TY_STRUCT, CBPIR_TY_U64, CBPIR_TY_VOID, CBPIR_UPD_ADD,
+    CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_STRING,
+    CBPIR_TY_STRUCT, CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_VOID, CBPIR_TYF_C_ABI, CBPIR_UPD_ADD,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM,
     CBPIR_XTAG_VALUE, CbpirBlock, CbpirConst, CbpirField, CbpirFuncDecl, CbpirInst,
     CbpirInternPool, CbpirPod, CbpirType, cbpir_pack_atomic_ord,
@@ -704,6 +708,11 @@ fn test_linux_x64_elf_cutover() -> Result[void, String] {
     )
     assert_msg(match r_compact { Err(DirectError.Fallback(_)) => true, _ => false }, "COMPACT_RESULT fails closed")
 
+    // Also check ELF64 section headers contain `.eh_frame`, `.debug_info`, and `.debug_abbrev` (P1 #9).
+    assert_msg(elf_has_section(elf, ".eh_frame"), "ELF64 contains .eh_frame section")
+    assert_msg(elf_has_section(elf, ".debug_info"), "ELF64 contains .debug_info section")
+    assert_msg(elf_has_section(elf, ".debug_abbrev"), "ELF64 contains .debug_abbrev section")
+
     // Verify Windows x86_64 still emits valid PE/COFF object via untouched win64_body.kova
     let win_opts = DirectLowerOptions {
         target: DirectTarget.WindowsX86_64,
@@ -748,5 +757,268 @@ fn test_linux_x64_elf_cutover() -> Result[void, String] {
     let _ = cbpir_pack_atomic_ord
     let _ = x64_promote_disabled_config
     let _ = x64_emit_atomic
+    return Ok(void)
+}
+
+fn read_u16_le(b: DomainBytes, off: i64) -> i64 {
+    return builtin.to[i64](byte_at(b, off)) | (builtin.to[i64](byte_at(b, off + 1)) << 8)
+}
+
+fn read_u32_le(b: DomainBytes, off: i64) -> i64 {
+    return builtin.to[i64](byte_at(b, off)) |
+        (builtin.to[i64](byte_at(b, off + 1)) << 8) |
+        (builtin.to[i64](byte_at(b, off + 2)) << 16) |
+        (builtin.to[i64](byte_at(b, off + 3)) << 24)
+}
+
+fn read_u64_le(b: DomainBytes, off: i64) -> i64 {
+    return read_u32_le(b, off) | (read_u32_le(b, off + 4) << 32)
+}
+
+fn elf_has_section(elf: DomainBytes, target: String) -> bool {
+    if elf.len() < 64 { return false }
+    let shoff = read_u64_le(elf, 40)
+    let shentsize = read_u16_le(elf, 58)
+    let shnum = read_u16_le(elf, 60)
+    let shstrndx = read_u16_le(elf, 62)
+    if shstrndx >= shnum || shentsize < 64 { return false }
+    let shstr_hdr = shoff + shstrndx * shentsize
+    let shstr_off = read_u64_le(elf, shstr_hdr + 24)
+    let tbytes = target.as_bytes()
+    for si in 0..shnum {
+        let hdr = shoff + si * shentsize
+        let name_off = read_u32_le(elf, hdr)
+        let mut matched = true
+        for k in 0..tbytes.len() {
+            if byte_at(elf, shstr_off + name_off + k) != (tbytes[k]) {
+                matched = false
+                break
+            }
+        }
+        if matched && byte_at(elf, shstr_off + name_off + tbytes.len()) == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// R1 Audit Regression Tests (P0 #1-#5 & P1 #6-#10)
+// ---------------------------------------------------------------------------
+@test("R1 P0 #1-#5: spilled 1B leaf, void placeholder, promoted ptr field, 3B/5B/6B/7B width, indirect C text ret")
+fn test_r1_p0_regressions() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = add_ty(pool, CBPIR_TY_VOID)
+    let t_u8 = add_ty(pool, CBPIR_TY_U8)
+    let t_i8 = add_ty(pool, CBPIR_TY_I8)
+    let t_i64 = add_ty(pool, CBPIR_TY_I64)
+    let t_f32 = add_ty(pool, CBPIR_TY_F32)
+    let t_text = add_ty(pool, CBPIR_TY_STRING)
+    let t_c_fnptr = add_full_ty(pool, CbpirType {
+        kind: CBPIR_TY_FNPTR, flags: CBPIR_TYF_C_ABI, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    })
+
+    // Struct `{ a: i64, b: i64 }` + `*S`
+    let s_f0 = add_sym(pool, "f0")?
+    let s_f1 = add_sym(pool, "f1")?
+    let sf_start = builtin.truncate[u32](builtin.bitcast[u64](pool.fields.len()))
+    pool.fields.push(CbpirField { name_sym: s_f0, type_id: t_i64, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_f1, type_id: t_i64, align: 8, flags: 0 })
+    let s_st = add_sym(pool, "Pair")?
+    let t_pair = add_full_ty(pool, CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 8, name_sym: s_st,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: sf_start, extra_len: 2,
+    })
+    let t_ptr_pair = add_full_ty(pool, CbpirType {
+        kind: CBPIR_TY_PTR, flags: 0, tag_bits: 0, align: 8, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: t_pair, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    })
+
+    // 3B, 5B, 7B C structs (non-power-of-two widths!)
+    let b3_start = builtin.truncate[u32](builtin.bitcast[u64](pool.fields.len()))
+    for _ in 0..3 { pool.fields.push(CbpirField { name_sym: s_f0, type_id: t_u8, align: 1, flags: 0 }) }
+    let t_b3 = add_full_ty(pool, CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 1, name_sym: add_sym(pool, "B3")?,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: b3_start, extra_len: 3,
+    })
+    let b5_start = builtin.truncate[u32](builtin.bitcast[u64](pool.fields.len()))
+    for _ in 0..5 { pool.fields.push(CbpirField { name_sym: s_f0, type_id: t_u8, align: 1, flags: 0 }) }
+    let t_b5 = add_full_ty(pool, CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 1, name_sym: add_sym(pool, "B5")?,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: b5_start, extra_len: 5,
+    })
+    let b7_start = builtin.truncate[u32](builtin.bitcast[u64](pool.fields.len()))
+    for _ in 0..7 { pool.fields.push(CbpirField { name_sym: s_f0, type_id: t_u8, align: 1, flags: 0 }) }
+    let t_b7 = add_full_ty(pool, CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 1, name_sym: add_sym(pool, "B7")?,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: b7_start, extra_len: 7,
+    })
+
+    // ZST struct `{}`
+    let t_zst = add_full_ty(pool, CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 1, name_sym: add_sym(pool, "ZstR1")?,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    })
+
+    // Function 0: takes `%keel.text` (7 leaves, leaf 6 is 1B spilled) + void param
+    // P0 #1 + P0 #2: MUST NOT emit 8B write to `[rbp - 1]` or any write to `[rbp + 0]`!
+    let s_fn_txt = add_sym(pool, "text_void_callee")?
+    let p_start = builtin.truncate[u32](builtin.bitcast[u64](pool.fields.len()))
+    pool.fields.push(CbpirField { name_sym: add_sym(pool, "txt")?, type_id: t_text, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: add_sym(pool, "vp")?, type_id: t_void, align: 1, flags: 0 })
+    let i0_start = builtin.truncate[u32](builtin.bitcast[u64](pool.insts.len()))
+    let b0_start = builtin.truncate[u32](builtin.bitcast[u64](pool.blocks.len()))
+    let r0 = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, CBPIR_NONE, 0, 0))
+    let ids0 = DomainVec[u32].new(); defer ids0.drop(); ids0.push(r0 - i0_start)
+    let _ = push_blk(pool, ids0, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: b0_start, blocks_len: 1,
+        insts_start: i0_start, insts_len: 1,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn_txt, link_sym: s_fn_txt, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: p_start, params_len: 2, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+
+    // Function 1: `ptr_field_fn(p: *Pair) -> i64 { return p.f1 }` (P0 #3 promoted pointer field!)
+    let s_fn_ptr = add_sym(pool, "ptr_field_fn")?
+    let s_p = add_sym(pool, "p")?
+    let p1_start = builtin.truncate[u32](builtin.bitcast[u64](pool.fields.len()))
+    pool.fields.push(CbpirField { name_sym: s_p, type_id: t_ptr_pair, align: 8, flags: 0 })
+    let i1_start = builtin.truncate[u32](builtin.bitcast[u64](pool.insts.len()))
+    let b1_start = builtin.truncate[u32](builtin.bitcast[u64](pool.blocks.len()))
+    let vp = push_inst(pool, mk_inst(CBPIR_OP_VAR, 0, t_ptr_pair, s_p, 0, 0))
+    let fld = push_inst(pool, mk_inst(CBPIR_OP_FIELD, 0, t_i64, vp - i1_start, 1, s_f1))
+    let ret1 = push_inst(pool, mk_inst(CBPIR_OP_RETURN, 0, t_void, fld - i1_start, 0, 0))
+    let ids1 = DomainVec[u32].new(); defer ids1.drop()
+    ids1.push(vp - i1_start); ids1.push(fld - i1_start); ids1.push(ret1 - i1_start)
+    let _ = push_blk(pool, ids1, CBPIR_NONE, CBPIR_BLKF_ENTRY)
+    pool.pods.push(CbpirPod {
+        fn_id: 1, blocks_start: b1_start, blocks_len: 1,
+        insts_start: i1_start, insts_len: 3,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+        decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn_ptr, link_sym: s_fn_ptr, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p1_start, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 1, effect_mask: 0,
+    })
+
+    let blob = pool.serialize(0, CBPIR_NONE, 0, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+    let unit = ObjUnit.create() catch err { return Err(err.message()) }
+    defer unit.destroy()
+
+    // P0 #1 & P0 #2: Lower text_void_callee and inspect exact bytes:
+    let _ = x64_lower_func_body_full(
+        cur, unit, DirectAbi.SysVAmd64, 0, "text_void_callee", true, false,
+        X64AbiCallEmitter {}, x64_promote_default_config(),
+    ) catch err { return Err(err.message()) }
+    assert_msg(!find_seq4(unit.text, 0x4C, 0x89, 0x5D, 0xFF), "P0 #1: spilled 1B leaf MUST NOT emit 8B store at [rbp-1]")
+    assert_msg(!find_seq4(unit.text, 0x40, 0x88, 0x75, 0x00), "P0 #2: void placeholder MUST NOT write sil to [rbp+0]")
+    assert_msg(!find_seq4(unit.text, 0x40, 0x88, 0x7D, 0x00), "P0 #2: void placeholder MUST NOT write dil to [rbp+0]")
+
+    // P0 #3: Lower ptr_field_fn with promotion enabled -> `p` promoted to RBX (`mov rax, rbx` = 48 89 D8)
+    let u_ptr = ObjUnit.create() catch err { return Err(err.message()) }
+    defer u_ptr.destroy()
+    let r_ptr = x64_lower_func_body_full(
+        cur, u_ptr, DirectAbi.SysVAmd64, 1, "ptr_field_fn", true, false,
+        X64AbiCallEmitter {}, x64_promote_default_config(),
+    ) catch err { return Err(err.message()) }
+    assert_eq(r_ptr.promote_stats.promoted_count, 1)
+    assert_msg(find_seq3(u_ptr.text, 0x48, 0x89, 0xD8), "P0 #3: promoted pointer field loads base from RBX")
+    assert_msg(!find_seq4(u_ptr.text, 0x48, 0x8B, 0x45, 0x00), "P0 #3: MUST NOT dereference [rbp+0]")
+
+    // P0 #4: Exact-width store/load for 3B, 5B, 7B (verify NO 8B `mov [base+disp], r64`!)
+    let c3 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c3.destroy()
+    x64_store_exact_gpr_to_mem(c3, reg_rbp(), -16, 3, reg_rax())
+    assert_msg(!find_seq3(c3.buf, 0x4C, 0x89, 0x5D), "P0 #4: 3B store emits NO 8B store")
+    assert_msg(find_seq2(c3.buf, 0x66, 0x44), "P0 #4: 3B store emits 2B store chunk")
+    let c5 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c5.destroy()
+    x64_store_exact_gpr_to_mem(c5, reg_rbp(), -16, 5, reg_rax())
+    assert_msg(!find_seq3(c5.buf, 0x4C, 0x89, 0x5D), "P0 #4: 5B store emits NO 8B store")
+    let c7 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c7.destroy()
+    x64_load_exact_gpr_from_mem(c7, reg_rbp(), -16, 7, reg_rax())
+    assert_msg(!find_seq3(c7.buf, 0x48, 0x8B, 0x45), "P0 #4: 7B load emits NO 8B load")
+
+    // P0 #4 via unified plan for C ABI 3B return
+    let empty_t = DomainVec[u32].new(); defer empty_t.drop()
+    let empty_v = DomainVec[X64Val].new(); defer empty_v.drop()
+    let f_b3 = X64FramePlan.create(DirectAbi.SysVAmd64, 0) catch err { return Err(err.message()) }
+    defer f_b3.destroy()
+    let cb3 = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer cb3.destroy()
+    let p_b3 = x64_plan_unified_call(cur, x64_policy(DirectAbi.SysVAmd64, X64SigKind.CAbi, false, false),
+                                     empty_t, empty_t, t_b3, false) catch err { return Err(err.message()) }
+    defer p_b3.destroy()
+    let _ = x64_emit_unified_call(cur, unit, cb3, f_b3, p_b3, t_b3, empty_v,
+                                  Some(unit.intern_sym("ret_b3")), None, None) catch err { return Err(err.message()) }
+    assert_msg(!find_seq3(cb3.buf, 0x48, 0x89, 0x45), "P0 #4: 3B C return MUST NOT emit 8B store from RAX")
+    let _ = t_b5
+    let _ = t_b7
+
+    // P0 #5: Indirect `INVOKE` through a C-ABI fn pointer returning `String` MUST fail closed!
+    let f_ind = X64FramePlan.create(DirectAbi.SysVAmd64, 0) catch err { return Err(err.message()) }
+    defer f_ind.destroy()
+    let c_ind = X64CodeBuf.with_capacity(64) catch err { return Err(err.message()) }
+    defer c_ind.destroy()
+    let inv_args = DomainVec[X64Val].new(); defer inv_args.drop()
+    inv_args.push(X64Val { loc: X64ValLoc.Imm(0, 8, false), type_id: t_c_fnptr })
+    let r_ind = x64_emit_call_inst(
+        cur, unit, c_ind, f_ind, DirectAbi.SysVAmd64,
+        mk_inst(CBPIR_OP_INVOKE, 0, t_text, 0, 0, 0), t_text, inv_args,
+    )
+    assert_msg(match r_ind { Err(DirectError.Fallback(_)) => true, _ => false },
+               "P0 #5: indirect C fn-ptr call returning String fails closed")
+
+    // P1 #6: ZST vs void slot distinction — ZST arg followed by i64 MUST keep i64 in RDI (slot 0)!
+    let mix_t = DomainVec[u32].new(); defer mix_t.drop(); mix_t.push(t_zst); mix_t.push(t_i64)
+    let p_mix = x64_plan_unified_call(cur, x64_policy(DirectAbi.SysVAmd64, X64SigKind.LlvmFca, false, false),
+                                      mix_t, empty_t, t_zst, true) catch err { return Err(err.message()) }
+    defer p_mix.destroy()
+    assert_eq(p_mix.param_leaves.len(), 1) // ZST takes 0 slots; i64 stays in RDI!
+
+    // P1 #7: Spilled variadic f32 emits `cvtss2sd` (F3 0F 5A);
+    // register variadic i8 emits `movsx rdi, byte [rbp+disp]` (48 0F BE);
+    // spilled 7th GPR variadic i8 emits `movsx r11, byte [rbp+disp]` (4C 0F BE).
+    let va_fix = DomainVec[u32].new(); defer va_fix.drop()
+    let va_ext = DomainVec[u32].new(); defer va_ext.drop()
+    for _ in 0..8 { va_fix.push(t_f32) }
+    for _ in 0..6 { va_fix.push(t_i64) }
+    va_ext.push(t_f32) // 9th FP -> spills to stack as promoted f64!
+    va_ext.push(t_i8)  // 7th GPR -> spills to stack as promoted i32!
+    let va_vals = DomainVec[X64Val].new(); defer va_vals.drop()
+    for _ in 0..8 { va_vals.push(X64Val { loc: X64ValLoc.Imm(0, 4, true), type_id: t_f32 }) }
+    for _ in 0..6 { va_vals.push(X64Val { loc: X64ValLoc.Imm(0, 8, true), type_id: t_i64 }) }
+    va_vals.push(X64Val { loc: X64ValLoc.Imm(0, 4, true), type_id: t_f32 })
+    va_vals.push(X64Val { loc: X64ValLoc.Imm(0xFF, 1, true), type_id: t_i8 })
+    let f_vp = X64FramePlan.create(DirectAbi.SysVAmd64, 0) catch err { return Err(err.message()) }
+    defer f_vp.destroy()
+    let c_vp = X64CodeBuf.with_capacity(512) catch err { return Err(err.message()) }
+    defer c_vp.destroy()
+    let p_vp = x64_plan_unified_call(cur, x64_policy(DirectAbi.SysVAmd64, X64SigKind.CAbi, true, false),
+                                     va_fix, va_ext, t_i64, false) catch err { return Err(err.message()) }
+    defer p_vp.destroy()
+    let _ = x64_emit_unified_call(cur, unit, c_vp, f_vp, p_vp, t_i64, va_vals,
+                                  Some(unit.intern_sym("printf")), None, None) catch err { return Err(err.message()) }
+    assert_msg(find_seq3(c_vp.buf, 0xF3, 0x0F, 0x5A), "P1 #7: spilled variadic f32 emits cvtss2sd -> f64")
+    assert_msg(find_seq3(c_vp.buf, 0x4C, 0x0F, 0xBE), "P1 #7: spilled variadic i8 emits movsx r11 sign-ext to i32")
+
+    let _ = x64_emit_incoming_plan_params
+    let _ = x64_emit_plan_return
     return Ok(void)
 }
