@@ -3047,7 +3047,7 @@ fn apply_frame(mut ctx: VerifyCtx, mut caller: SymState, post: SymState,
 }
 
 fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, callee_id: u32,
-                    astart: i64, alen: i64) -> (SymVal, VerifyCtx) {
+                    astart: i64, alen: i64, converted_input: Option[SymVal]) -> (SymVal, VerifyCtx) {
     if callee_id == HIR_NONE || hir_i64(callee_id) >= ctx.hir.funcs.len() {
         return (sym_void(), ctx.fail_unsupported("unresolved function call"))
     }
@@ -3073,6 +3073,14 @@ fn eval_inline_call(mut ctx: VerifyCtx, mut caller_st: SymState, site: ExprId, c
     let arg_vals = DomainVec[SymVal].with_capacity(alen)
     if alen != hir_i64(callee.param_len) { return (sym_void(), ctx.fail_unsupported("call arity mismatch")) }
     for ai in 0..alen {
+        if let Some(payload) = converted_input {
+            let param = ctx.hir.params.index_get(hir_i64(callee.param_start))
+            if alen != 1 || param.is_mut || param.type_id != payload.hir_tid {
+                return (sym_void(), ctx.fail_unsupported("invalid From conversion input"))
+            }
+            arg_vals.push(payload)
+            continue
+        }
         let arg_eid = ctx.hir.extra_u32.index_get(astart + ai)
         if hir_i64(arg_eid) >= ctx.hir.exprs.len() { return (sym_void(), ctx.fail_unsupported("missing argument")) }
         let ae = ctx.hir.exprs.index_get(hir_i64(arg_eid))
@@ -3961,20 +3969,39 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         let (rv, next) = eval_expr(ctx, mut st, e.data0)
         ctx = next
         if ctx.unsupported != "" { return (sym_void(), ctx) }
-        if e.data1 != HIR_NONE || (!rv.ty.is_result && !rv.ty.is_option) || missing_variant_payload(ctx.hir, st, rv) {
+        if (!rv.ty.is_result && !rv.ty.is_option) || missing_variant_payload(ctx.hir, st, rv) {
             return (sym_void(), ctx.fail_unsupported("unresolved error conversion or propagation payload"))
         }
         let fid = ctx.call_stack.index_get(ctx.call_stack.len() - 1)
         let tid = ctx.hir.funcs.index_get(hir_i64(fid)).ret_type
         let tag = st.get(rv.prefix + ".tag") ?? { sym_bool(rv.expr) }
-        let failed = smt_and(st.active(), smt_not(tag.expr))
+        let mut failed = smt_and(st.active(), smt_not(tag.expr))
+        let mut payload = st.get(rv.prefix + ".err")
+        if failed != "false" && e.data1 != HIR_NONE {
+            let Some(input) = payload else {
+                return (sym_void(), ctx.fail_unsupported("missing From conversion payload"))
+            }
+            // The operand was evaluated once. Invoke the resolved conversion
+            // with its symbolic Err field while the binding is still active.
+            let saved_path = st.path_cond
+            st.path_cond = failed
+            let (converted, nc) = eval_inline_call(ctx, mut st, expr_id, e.data1, 0, 1, Some(input))
+            ctx = nc
+            st.path_cond = saved_path
+            if ctx.unsupported != "" { return (sym_void(), ctx) }
+            if !rv.ty.is_result || converted.hir_tid != ctx.hir.pool.type_row(tid).second {
+                return (sym_void(), ctx.fail_unsupported("invalid From conversion result"))
+            }
+            payload = Some(converted)
+            failed = smt_and(st.active(), smt_not(tag.expr))
+        }
         if failed != "false" {
             ctx = drain_manager(ctx, st, EXIT_ERROR, failed, st.manager.call_base, e.span)
             st.manager.exit_tag = manager_return_tag(st.manager.exit_tag, failed, "true", false)
             let (prefix, nc) = ctx.fresh_name("propagate")
             ctx = nc
             st.set(prefix + ".tag", sym_bool("false"))
-            if let Some(err) = st.get(rv.prefix + ".err") {
+            if let Some(err) = payload {
                 if err.prefix != "" { copy_aggregate_fields(st, prefix + ".err", err.prefix) }
                 st.set(prefix + ".err", rebase_sym_val_prefix(err, err.prefix, prefix + ".err"))
             }
@@ -4314,7 +4341,7 @@ fn eval_expr(mut ctx: VerifyCtx, mut st: SymState, expr_id: u32) -> (SymVal, Ver
         if sc_handled { return (sc_val, nsc) }
         let (handled, gval, ng) = eval_ghost_or_axiom_call(nsc, mut st, e)
         if handled { return (gval, ng) }
-        return eval_inline_call(ng, mut st, expr_id, e.data0, hir_i64(e.data1), hir_i64(e.data2))
+        return eval_inline_call(ng, mut st, expr_id, e.data0, hir_i64(e.data1), hir_i64(e.data2), None)
     }
     return (sym_void(), ctx.fail_unsupported("unsupported HIR expression kind " + fmt_i64(builtin.to[i64](e.kind))))
 }
@@ -5363,7 +5390,6 @@ fn hash_hir_expr(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: 
     if e.kind == HIR_EXPR_GHOST && e.data0 == HIR_NONE && e.data3 == HIR_NONE {
         return fnv64_mix(h, builtin.to[u64](e.data1))
     }
-    if e.kind == HIR_EXPR_TRY { return hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1) }
     if e.kind == HIR_EXPR_WITH && e.data1 != 0 {
         h = hash_hir_expr(hir, contracts, visited_fns, e.data2, h, depth + 1)
     }
@@ -5476,12 +5502,16 @@ fn hash_hir_expr(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: 
     if e.kind == HIR_EXPR_CLOSURE {
         return hash_hir_expr(hir, contracts, visited_fns, e.data1, h, depth + 1)
     }
-    if e.kind == HIR_EXPR_FN_REF {
-        h = fnv64_mix(h, builtin.to[u64](e.data0))
-        if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() &&
-           visited_fns.len() < 16 && !fn_vec_contains(visited_fns, e.data0) {
-            visited_fns.push(e.data0)
-            let cf = hir.funcs.index_get(hir_i64(e.data0))
+    if e.kind == HIR_EXPR_FN_REF || e.kind == HIR_EXPR_TRY {
+        if e.kind == HIR_EXPR_TRY {
+            h = hash_hir_expr(hir, contracts, visited_fns, e.data0, h, depth + 1)
+        }
+        let target = if e.kind == HIR_EXPR_TRY { e.data1 } else { e.data0 }
+        h = fnv64_mix(h, builtin.to[u64](target))
+        if target != HIR_NONE && hir_i64(target) < hir.funcs.len() &&
+           visited_fns.len() < 16 && !fn_vec_contains(visited_fns, target) {
+            visited_fns.push(target)
+            let cf = hir.funcs.index_get(hir_i64(target))
             h = fnv64_str(h, hir.pool.sym_text(cf.link_sym))
             if cf.body_id != HIR_NONE && hir_i64(cf.body_id) < hir.bodies.len() {
                 let cbody = hir.bodies.index_get(hir_i64(cf.body_id))
@@ -5490,7 +5520,7 @@ fn hash_hir_expr(hir: TypedHir, contracts: DomainVec[HirContract], visited_fns: 
             let mut ci: i64 = 0
             while ci < contracts.len() {
                 let c = contracts.index_get(ci)
-                if c.owner_id == e.data0 {
+                if c.owner_id == target {
                     h = fnv64_mix(h, builtin.to[u64](c.kind))
                     h = fnv64_str(h, c.source_text)
                     h = hash_hir_expr(hir, contracts, visited_fns, c.expr_id, h, depth + 1)

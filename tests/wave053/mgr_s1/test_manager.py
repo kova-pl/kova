@@ -142,6 +142,11 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(any(r["goal"] == f"manager_ensures_{edge}" and r["status"] == "failed"
                             and r["counterexample"] for r in results), results)
 
+    def test_from_conversion(self):
+        results = verify(HERE / "exits.kova", "--fn", "converted_code")
+        for prefix in ("manager_exit_error_", "call_requires_", "ensures_"):
+            self.assertTrue(any(r["goal"].startswith(prefix) for r in results), results)
+
     def test_recursive_error_is_consistent(self):
         results = verify(HERE / "invalid_provider.kova", "--fn", "recursive_client", expected=10)
         self.assertTrue(any(r["goal"] == "ensures_1" and r["status"] == "failed"
