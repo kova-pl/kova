@@ -8,6 +8,7 @@ HERE = Path(__file__).resolve().parent
 KOVA = os.environ["KOVA_BIN"]
 
 with tempfile.TemporaryDirectory() as tmp:
+    subprocess.run([KOVA, "test", HERE / "dag_test.kova"], timeout=240, check=True)
     solver = Path(tmp) / "solver"
     solver.write_text("""#!/usr/bin/env python3
 import sys, time

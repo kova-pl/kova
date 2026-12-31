@@ -12,7 +12,7 @@ import stage1.verify.smt_emit.{SmtParamInfo, smt_append_model_query}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.process.{Cmd, ProcessErr, env_get}
-import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with, trim}
+import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, starts_with, ends_with, trim}
 import std.time.{Duration, Instant}
 
 pub const VERIFY_STATUS_PROVED: i64 = 0
@@ -854,6 +854,21 @@ fn objectives(params: DomainVec[SmtParamInfo], numeric: bool) -> String {
     return trace + "(minimize (bvadd (_ bv0 128)" + sum + "))\n(minimize (bvadd (_ bv0 64)" + nonzero + "))\n" + tuple
 }
 
+// Large aggregate objectives can exhaust Z3's resource limit. Try a
+// concrete small input under the same formula and remaining shrink budget.
+// A one-element slice exercises its first select without requiring an
+// unbounded search for an array model.
+fn small_inputs(params: DomainVec[SmtParamInfo]) -> String {
+    let mut constraints = ""
+    for p in params {
+        if p.kind == "result" || p.kind == "trace" { continue }
+        let n = if ends_with(p.kova_name, ".len") { "1" } else { "0" }
+        let value = if p.is_bool { "false" } else { "(_ bv" + n + " " + fmt_i64(p.bits) + ")" }
+        constraints = constraints + "(assert (= " + p.smt_name + " " + value + "))\n"
+    }
+    return constraints
+}
+
 fn minimize_witness(solver: String, prefix: String, params: DomainVec[SmtParamInfo], numeric: bool,
     original: ModelScore, budget: WitnessBudget, memory: i64, selected: DomainVec[CounterexampleBinding],
     mut evidence: WitnessEvidence) -> void {
@@ -867,7 +882,12 @@ fn minimize_witness(solver: String, prefix: String, params: DomainVec[SmtParamIn
     let mut score = ModelScore { tuple: DomainVec[u64].new() }
     defer score.tuple.drop()
     evidence.shrink_queries = 1
-    let state = read_model(solver, prefix + opts + "(check-sat)\n", params, shrink, candidate, mut score)
+    let mut state = read_model(solver, prefix + opts + "(check-sat)\n", params, shrink, candidate, mut score)
+    if state == "unavailable" && numeric && params.len() > 8 &&
+        budget.max_shrink_queries > 1 && shrink.remaining_ms() > 0 {
+        evidence.shrink_queries += 1
+        state = read_model(solver, prefix + small_inputs(params) + "(check-sat)\n", params, shrink, candidate, mut score)
+    }
     evidence.shrink_ms = shrink.elapsed_ms()
     if state == "timeout" || shrink.remaining_ms() == 0 { evidence.minimization = "timeout"; return }
     if state != "available" { evidence.minimization = "unknown"; return }
