@@ -1,7 +1,7 @@
 //! Routing preferences for isolated task managers.
 package std.task.policy
 
-import std.task.{TaskMgr}
+import std.task.{TaskMgr, is_canceled}
 import std.collections.{Vec}
 
 pub type BatchJob = send once fn() -> void
@@ -72,9 +72,18 @@ impl TaskMgr {
     }
 
     /// Consume all jobs, returning the length of the admitted prefix.
+    /// Validates batch emptiness and cancellation upfront before reversing
+    /// jobs or allocating per-task records; on overload, runtime admission
+    /// checks reject before task initialization (`sl_submit_inflight`).
     pub fn submit_batch(self, move jobs: Vec[BatchJob]) -> i64 {
         let mut pending = move jobs
         defer pending.drop()
+        let total = pending.len()
+        if total == 0 || is_canceled() { return 0 }
+        if total == 1 {
+            let Some(move job) = pending.pop() else { return 0 }
+            return if self.spawn(move job).is_ok() { 1 } else { 0 }
+        }
         pending.reverse()
         let mut accepted: i64 = 0
         while let Some(move job) = pending.pop() {

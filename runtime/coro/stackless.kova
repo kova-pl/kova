@@ -407,6 +407,13 @@ fn sl_wait_until(sched: usize, deadline: u64) {
     unsafe {
         let park = sl_read[usize](sched, S_PARK)
         let epoch = kova_sched_park_begin(park)
+        // Recheck active count and ready queue AFTER registering the park epoch
+        // so a concurrent sl_retire_active rollback (1 -> 0 + signal) or ready push
+        // cannot lose its wakeup between the caller's check and park registration.
+        if sl_active_count(sched) == 0 || sl_read[usize](sched, S_READY_HEAD) != 0 {
+            kova_sched_park_end(park)
+            return
+        }
         sl_unlock(sched)
         kova_sched_park_wait(park, epoch, deadline)
         kova_sched_park_end(park)
@@ -1773,53 +1780,70 @@ fn sl_task_init(sched: usize, entry: usize, arg: usize, out: usize, frame: bool)
     return task
 }
 
-fn sl_rollback_submit(task: usize, attached: bool, ledger_admitted: bool, slots: i64) {
-    if ledger_admitted {
-        let released = cleanup_reserve_release(slots, ADMISSION_NORMAL)
-        assert(released)
-    }
-    if attached {
-        unsafe { kova_execution_free(ptr.from_addr[*mut SlTaskOpaque](task)) }
-    } else if task != 0 {
-        unsafe { sl_ffi_kova_sl_task_free(task) }
-    }
-}
-
 fn sl_submit_inflight(sched: usize, entry: usize, arg: usize, out: usize,
                        frame: bool, permit: usize, meter: usize) -> i32 {
     if sl_shutdown(sched) { return SPAWN_SHUTTING_DOWN }
     let pool = sl_read[usize](sched, S_POOL)
     let slots = sl_read[i64](sched, S_ADMISSION)
     let limit = sl_read[usize](sched, S_LIMIT)
+    // Reserve cleanup-ledger quota and active-task capacity BEFORE allocating
+    // or initializing the task record so rejected submissions pay zero init cost.
+    let mut ledger_admitted = false
+    if slots != 0 {
+        if cleanup_reserve_admit(slots, ADMISSION_NORMAL) != ADMIT_OK {
+            let _ = atomic_fetch_add_usize(sched + S_REJECTED_CAP, 1)
+            return SPAWN_OVERLOADED
+        }
+        ledger_admitted = true
+    }
+    let mut status: i32 = 0
+    if pool != 0 {
+        status = sl_admit(sched, limit, slots != 0)
+    } else {
+        sl_lock(sched)
+        status = if sl_shutdown(sched) { SPAWN_SHUTTING_DOWN } else { sl_admit(sched, limit, slots != 0) }
+        sl_unlock(sched)
+    }
+    if status != 0 {
+        if status == SPAWN_OVERLOADED {
+            let _ = atomic_fetch_add_usize(sched + S_REJECTED_CAP, 1)
+        }
+        if ledger_admitted {
+            let released = cleanup_reserve_release(slots, ADMISSION_NORMAL)
+            assert(released)
+        }
+        return status
+    }
+    // From here on, both ledger_admitted (when slots != 0) and S_ACTIVE hold
+    // a reservation; sl_retire_active releases both atomically on failure.
     let task = sl_task_init(sched, entry, arg, out, frame)
-    if task == 0 { return SPAWN_OVERLOADED }
+    if task == 0 {
+        if pool == 0 {
+            sl_lock(sched)
+            sl_retire_active(sched)
+            sl_unlock(sched)
+        } else {
+            sl_retire_active(sched)
+        }
+        return SPAWN_OVERLOADED
+    }
     let mut attached = false
     if METERED && meter != 0 {
         attached = unsafe { kova_execution_attach(task, meter) }
         if !attached {
             let _ = atomic_fetch_add_usize(sched + S_REJECTED_CAP, 1)
             unsafe { sl_ffi_kova_sl_task_free(task) }
+            if pool == 0 {
+                sl_lock(sched)
+                sl_retire_active(sched)
+                sl_unlock(sched)
+            } else {
+                sl_retire_active(sched)
+            }
             return SPAWN_OVERLOADED
         }
-    }
-    let mut ledger_admitted = false
-    if slots != 0 {
-        if cleanup_reserve_admit(slots, ADMISSION_NORMAL) != ADMIT_OK {
-            let _ = atomic_fetch_add_usize(sched + S_REJECTED_CAP, 1)
-            sl_rollback_submit(task, attached, false, slots)
-            return SPAWN_OVERLOADED
-        }
-        ledger_admitted = true
     }
     if pool != 0 {
-        let status = sl_admit(sched, limit, slots != 0)
-        if status != 0 {
-            if status == SPAWN_OVERLOADED {
-                let _ = atomic_fetch_add_usize(sched + S_REJECTED_CAP, 1)
-            }
-            sl_rollback_submit(task, attached, ledger_admitted, slots)
-            return status
-        }
         if permit != 0 {
             sl_write[usize](task, T_ARG, permit)
             sl_write[usize](permit, 0, task)
@@ -1829,15 +1853,15 @@ fn sl_submit_inflight(sched: usize, entry: usize, arg: usize, out: usize,
         return 0
     }
     sl_lock(sched)
-    let mut status = SPAWN_SHUTTING_DOWN
-    if !sl_shutdown(sched) { status = sl_admit(sched, limit, slots != 0) }
-    if status != 0 {
+    if sl_shutdown(sched) {
+        sl_retire_active(sched)
         sl_unlock(sched)
-        if status == SPAWN_OVERLOADED {
-            let _ = atomic_fetch_add_usize(sched + S_REJECTED_CAP, 1)
+        if attached {
+            unsafe { kova_execution_free(ptr.from_addr[*mut SlTaskOpaque](task)) }
+        } else {
+            unsafe { sl_ffi_kova_sl_task_free(task) }
         }
-        sl_rollback_submit(task, attached, ledger_admitted, slots)
-        return status
+        return SPAWN_SHUTTING_DOWN
     }
     if permit != 0 {
         sl_write[usize](task, T_ARG, permit)

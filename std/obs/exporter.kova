@@ -2790,12 +2790,52 @@ impl Drop for PoppedSinkBatch {
     }
 }
 
+@no_suspend
+fn sink_drops_alloc() -> i64 {
+    let cell = __alloc_state(16)
+    assert_msg(cell != 0, "IsolatedSinkHandle contention counter allocation failed")
+    atomic_store_u64(builtin.lossy_to[usize](cell), 1, .Relaxed)
+    atomic_store_u64(builtin.lossy_to[usize](cell + 8), 0, .Relaxed)
+    return cell
+}
+
+@no_alloc
+@no_suspend
+fn sink_drops_clone(cell: i64) -> i64 {
+    if cell == 0 { return 0 }
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](cell), 1)
+    return cell
+}
+
+@no_alloc
+@no_suspend
+fn sink_drops_add(cell: i64) -> void {
+    if cell == 0 { return }
+    let _ = atomic_fetch_add_u64(builtin.lossy_to[usize](cell + 8), 1)
+}
+
+@no_alloc
+@no_suspend
+fn sink_drops_load(cell: i64) -> u64 {
+    if cell == 0 { return 0 }
+    return atomic_load_u64(builtin.lossy_to[usize](cell + 8), .Acquire)
+}
+
+@no_suspend
+fn sink_drops_release(cell: i64) -> void {
+    if cell == 0 { return }
+    if atomic_fetch_add_u64(builtin.lossy_to[usize](cell), SINK_SPIN_U64_DEC_ONE) == 1 {
+        __free_state(cell)
+    }
+}
+
 /// Independent per-sink handle allowing a worker task (or caller) to drain, flush,
 /// cancel, or inspect a single exporter completely isolated from sibling sinks and producer `emit()`.
 @unique
 pub struct IsolatedSinkHandle {
     queue: SharedHandle[IsolatedSinkQueue],
     exporter: SharedHandle[ExporterBox],
+    contention_drops: i64,
 }
 
 impl IsolatedSinkHandle {
@@ -2803,10 +2843,27 @@ impl IsolatedSinkHandle {
         return IsolatedSinkHandle {
             queue: self.queue.clone_handle(),
             exporter: self.exporter.clone_handle(),
+            contention_drops: sink_drops_clone(self.contention_drops),
+        }
+    }
+
+    @internal
+    pub fn __hold_queue_lock_for_test(self, entered_addr: i64, release_addr: i64) -> bool {
+        let res = self.queue.with_lock(|mut _q| -> bool {
+            atomic_store_u64(builtin.lossy_to[usize](entered_addr), 1, .Release)
+            while atomic_load_u64(builtin.lossy_to[usize](release_addr), .Acquire) == 0 {
+                unsafe { kova_carrier_yield_once() }
+            }
+            return true
+        })
+        return match res {
+            Ok(v) => v,
+            Err(_) => false,
         }
     }
 
     pub fn stats(self) -> ExporterChannelStats {
+        let c_drops = sink_drops_load(self.contention_drops)
         return self.queue.with_lock(|mut q| -> ExporterChannelStats {
             return ExporterChannelStats {
                 name: q.name,
@@ -2814,7 +2871,7 @@ impl IsolatedSinkHandle {
                 peak_pending_events: q.peak_pending,
                 channel_capacity: q.channel_cap,
                 overflow_policy: q.overflow,
-                dropped_events: q.dropped,
+                dropped_events: q.dropped.wrapping_add(c_drops),
                 exported_batches: q.exported_batches,
                 exported_events: q.exported_events,
                 exported_slices: q.exported_slices,
@@ -2834,7 +2891,7 @@ impl IsolatedSinkHandle {
                 peak_pending_events: 0,
                 channel_capacity: 0,
                 overflow_policy: ObsOverflowPolicy.DropNewest,
-                dropped_events: 0,
+                dropped_events: c_drops,
                 exported_batches: 0,
                 exported_events: 0,
                 exported_slices: 0,
@@ -2898,12 +2955,13 @@ impl IsolatedSinkHandle {
         let limit = if max_batch_size > 0 { max_batch_size } else { 64 }
 
         let pop_res = self.queue.with_lock(|mut q| -> PoppedSinkBatch {
+            let c_drops = sink_drops_load(self.contention_drops)
             if q.cancelled {
                 return PoppedSinkBatch {
                     records: Vec[ObsEventRecord].new(),
                     maps: Vec[ObsMapSnapshot].new(),
                     batch_seq: 0,
-                    dropped: q.dropped,
+                    dropped: q.dropped.wrapping_add(c_drops),
                     cancelled: true,
                     do_flush: false,
                 }
@@ -2943,7 +3001,7 @@ impl IsolatedSinkHandle {
                 records: move recs,
                 maps: move maps,
                 batch_seq: bseq,
-                dropped: q.dropped,
+                dropped: q.dropped.wrapping_add(c_drops),
                 cancelled: false,
                 do_flush: do_fl,
             }
@@ -3129,9 +3187,10 @@ impl IsolatedSinkHandle {
 
 impl Drop for IsolatedSinkHandle {
     fn drop(move self) -> void {
-        let IsolatedSinkHandle { queue: move q, exporter: move e } = move self
+        let IsolatedSinkHandle { queue: move q, exporter: move e, contention_drops: c_drops } = move self
         q.drop()
         e.drop()
+        sink_drops_release(c_drops)
     }
 }
 
@@ -3153,6 +3212,16 @@ pub struct IsolatedObsHub {
     redacted_fields: u64,
     truncated_payloads: u64,
     depth_rejected_fields: u64,
+}
+
+/// Enqueue contention strategy for `IsolatedObsHub`.
+pub enum ObsEmitMode {
+    /// Strict non-blocking enqueue via `try_with_lock`: immediately drops and
+    /// accounts a contention drop instead of waiting on a busy sink queue lock.
+    NonBlocking,
+    /// Cooperative enqueue via `with_lock` over the O(1) sink queue lock (never
+    /// held across downstream `export_batch` calls) to avoid spurious drops.
+    Backpressure,
 }
 
 impl IsolatedObsHub {
@@ -3219,6 +3288,7 @@ impl IsolatedObsHub {
         let handle = IsolatedSinkHandle {
             queue: SharedHandle[IsolatedSinkQueue].new(move q),
             exporter: SharedHandle[ExporterBox].new(ExporterBox { exporter: move exporter }),
+            contention_drops: sink_drops_alloc(),
         }
         let ret = handle.clone_handle()
         self.sinks.push(move handle)
@@ -3261,10 +3331,24 @@ impl IsolatedObsHub {
     @no_suspend
     pub fn dropped_events(self) -> u64 { return self.obs_dropped_events }
 
-    /// Non-blocking hot-path emit: scrubs with default redaction, records into Hindsight ring,
-    /// and enqueues into every sink's independent queue via `try_with_lock` so a slow/blocked
-    /// exporter NEVER blocks business `emit()`.
+    /// Cooperative hot-path emit: scrubs with default redaction, records into Hindsight ring,
+    /// and enqueues into every sink's independent queue via `with_lock` (O(1) ring push/pop,
+    /// NEVER held across downstream `export_batch`). Use `try_emit` / `emit_with_mode(...,
+    /// ObsEmitMode.NonBlocking)` when contention must drop immediately via `try_with_lock`.
     pub fn emit(mut self, record: ObsEventRecord) -> ObsEmitOutcome {
+        return self.emit_with_mode(record, ObsEmitMode.Backpressure)
+    }
+
+    /// Strict non-blocking emit: enqueues into every sink's independent queue via
+    /// `try_with_lock`, immediately recording a drop on lock contention without waiting.
+    pub fn try_emit(mut self, record: ObsEventRecord) -> ObsEmitOutcome {
+        return self.emit_with_mode(record, ObsEmitMode.NonBlocking)
+    }
+
+    /// Emit with an explicit enqueue contention mode (`NonBlocking` uses `try_with_lock`
+    /// and counts contention drops; `Backpressure` uses cooperative `with_lock` over the
+    /// O(1) queue lock and never holds the lock across `export_batch`).
+    pub fn emit_with_mode(mut self, record: ObsEventRecord, mode: ObsEmitMode) -> ObsEmitOutcome {
         let t0 = monotonic_u64()
         let (mut stamped, red_audit) = sanitize_event_record(record, self.redaction)
         if red_audit.redacted_count > 0 {
@@ -3293,28 +3377,45 @@ impl IsolatedObsHub {
             // Clone the handle before locking so no slice borrow of `self.sinks`
             // remains live across the cooperative lock suspension point.
             let sink = self.sinks.as_slice()[i].clone_handle()
-            // Queue lock is ONLY held for O(1) ring push/pop (never across export_batch),
-            // so `with_lock` avoids spurious producer/consumer contention drops without
-            // ever blocking on a slow, hung, or failing downstream exporter.
-            let enq_res = sink.queue.with_lock(|mut q| -> bool {
-                if q.cancelled || q.closed {
-                    q.dropped = q.dropped.wrapping_add(1)
-                    return false
-                }
-                let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
-                let cur = q.pending.len()
-                if cur > q.peak_pending { q.peak_pending = cur }
-                if overflowed {
-                    q.dropped = q.dropped.wrapping_add(1)
-                    return false
-                }
-                return true
-            })
-            sink.drop()
+            let enq_res = match mode {
+                ObsEmitMode.NonBlocking => sink.queue.try_with_lock(|mut q| -> bool {
+                    if q.cancelled || q.closed {
+                        q.dropped = q.dropped.wrapping_add(1)
+                        return false
+                    }
+                    let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
+                    let cur = q.pending.len()
+                    if cur > q.peak_pending { q.peak_pending = cur }
+                    if overflowed {
+                        q.dropped = q.dropped.wrapping_add(1)
+                        return false
+                    }
+                    return true
+                }),
+                ObsEmitMode.Backpressure => sink.queue.with_lock(|mut q| -> bool {
+                    if q.cancelled || q.closed {
+                        q.dropped = q.dropped.wrapping_add(1)
+                        return false
+                    }
+                    let (_ok, overflowed) = q.pending.push_policy(stamped, q.overflow)
+                    let cur = q.pending.len()
+                    if cur > q.peak_pending { q.peak_pending = cur }
+                    if overflowed {
+                        q.dropped = q.dropped.wrapping_add(1)
+                        return false
+                    }
+                    return true
+                }),
+            }
             match enq_res {
                 Ok(true) => {},
-                _ => { drops = drops.wrapping_add(1) },
+                Ok(false) => { drops = drops.wrapping_add(1) },
+                Err(_) => {
+                    sink_drops_add(sink.contention_drops)
+                    drops = drops.wrapping_add(1)
+                },
             }
+            sink.drop()
             i += 1
         }
         if drops > 0 {
