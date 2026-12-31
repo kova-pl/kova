@@ -253,7 +253,7 @@ foreach(source IN LISTS _keel_obs_roots)
     endif()
     add_custom_command(OUTPUT "${object}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_runtime_compiler}" build "${source}"
+        COMMAND ${_keel_stage1_bootstrap_env} "KOVA_NO_CACHE=1" "${_keel_runtime_compiler}" build "${source}"
             --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
         ${rewrite}
         DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
@@ -459,7 +459,7 @@ else()
         endif()
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-            COMMAND ${_keel_stage1_bootstrap_env} ${runtime_launch} "${_keel_runtime_compiler}" build "${piece}"
+            COMMAND ${_keel_stage1_bootstrap_env} "KOVA_NO_CACHE=1" ${runtime_launch} "${_keel_runtime_compiler}" build "${piece}"
                     --emit-obj --export-only ${runtime_opt} ${runtime_target_args} -o "${object}" ${depfile_arg}
             ${rewrite}
             DEPENDS "${_keel_runtime_compiler}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
