@@ -182,9 +182,7 @@ impl[V] SingleFlight[V] {
         }
         let value_index = self.entry_word(slot, flight_value_word())
         if value_index >= 0 {
-            let mut retired = self.value_free.replace(Vec[i64].new())
-            retired.push(value_index)
-            self.value_free.set(move retired)
+            self.value_free.write[void](|mut retired| { retired.push(value_index) })
         }
         self.set_entry_word(slot, flight_signal_word(), 0)
         self.set_entry_word(slot, flight_value_word(), -1)
@@ -192,9 +190,7 @@ impl[V] SingleFlight[V] {
         self.set_entry_word(slot, flight_active_word(), 0)
         self.set_entry_word(slot, flight_done_word(), 0)
         self.set_entry_word(slot, flight_failed_word(), 0)
-        let mut slots = self.free.replace(Vec[i64].new())
-        slots.push(slot)
-        self.free.set(move slots)
+        self.free.write[void](|mut slots| { slots.push(slot) })
     }
 
     fn signal_waiters(self, slot: i64, count: i64) -> void {
@@ -211,19 +207,18 @@ impl[V] SingleFlight[V] {
     }
 
     fn store_value(self, slot: i64, value: V) -> void {
-        let mut index = 0
-        let mut values = self.values.replace(Vec[V].new())
-        match self.value_free.write[Option[i64]](|mut items| { return items.pop() }) {
-            Some(reused) => {
-                index = reused
-                let _ = values.set(reused, value)
-            },
-            None => {
-                index = values.len()
+        let reused = self.value_free.write[Option[i64]](|mut items| { return items.pop() })
+        let index = match reused {
+            Some(existing) => self.values.write[i64](|mut values| {
+                let _ = values.set(existing, value)
+                return existing
+            }),
+            None => self.values.write[i64](|mut values| {
+                let next = values.len()
                 values.push(value)
-            },
+                return next
+            }),
         }
-        self.values.set(move values)
         self.set_entry_word(slot, flight_value_word(), index)
     }
 
@@ -237,9 +232,9 @@ impl[V] SingleFlight[V] {
         }
         self.set_entry_word(slot, flight_done_word(), 1)
         self.set_entry_word(slot, flight_active_word(), 0)
-        let mut calls = self.calls.replace(HashMap[String, i64].new())
-        let _ = calls.remove(key)
-        self.calls.set(move calls)
+        self.calls.write[void](|mut calls| {
+            let _ = calls.remove(key)
+        })
         let waiters = self.entry_word(slot, flight_waiters_word())
         if waiters == 0 {
             self.release_entry(slot)
@@ -282,12 +277,13 @@ impl[V] SingleFlight[V] {
         let slot = {
             self.gate.lock()
             defer self.gate.unlock()
-            let mut calls = self.calls.replace(HashMap[String, i64].new())
-            let found: Option[i64] = match calls.get(key) {
-                Some(item) => Some(item[0]),
-                None => None,
-            }
-            let selected = match found {
+            let found = self.calls.read[Option[i64]](|calls| {
+                return match calls.get(key) {
+                    Some(item) => Some(item[0]),
+                    None => None,
+                }
+            })
+            match found {
                 Some(existing) => {
                     let waiters = self.entry_word(existing, flight_waiters_word()) + 1
                     self.set_entry_word(existing, flight_waiters_word(), waiters)
@@ -297,14 +293,21 @@ impl[V] SingleFlight[V] {
                 None => {
                     let new_slot = self.alloc_entry()
                     let _ = self.start_entry(new_slot)
-                    let slot_index = new_slot
-                    let _ = calls.insert(key, move slot_index)
+                    let mut inserted = false
+                    defer {
+                        if !inserted {
+                            self.release_entry(new_slot)
+                        }
+                    }
+                    self.calls.write[void](|mut calls| {
+                        let slot_index = new_slot
+                        let _ = calls.insert(key, move slot_index)
+                    })
+                    inserted = true
                     leader = true
                     new_slot
                 },
             }
-            self.calls.set(move calls)
-            selected
         }
 
         if leader {
