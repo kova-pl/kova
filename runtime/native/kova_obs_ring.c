@@ -396,7 +396,6 @@ static bool kova_obs_map(kova_obs_mapping_t *m, uint32_t id, size_t bytes) {
 
 // Keep the producer dependency in this optional archive member. The
 // producer itself never references the ring or pulls its TLS into off builds.
-extern void kova_obs_install_timed(uintptr_t);
 extern void kova_obs_install_safepoint(uintptr_t, uint32_t);
 extern void keel_mem_warn_arena_bloat(uintptr_t, int64_t, int64_t);
 
@@ -413,7 +412,6 @@ static void forward_timed(uint64_t now, uintptr_t record, uintptr_t identity, ui
     kova_obs_emit_at(now, (const kova_obs_record_t *)record, (const obs_identity_v3_t *)identity,
                      (const obs_extension_v3_t *)extension);
 }
-static void (*const timed_sink)(uint64_t, uintptr_t, uintptr_t, uintptr_t) = forward_timed;
 
 static void kova_obs_forward(uintptr_t address) {
     if (!kova_obs_ring_binding_live()) {
@@ -431,7 +429,14 @@ static void kova_obs_forward(uintptr_t address) {
     kova_obs_emit(slot.event_kind, slot.flags, slot.task_id, slot.loc_id, slot.arg0, slot.arg1);
 }
 
-static void (*const kova_obs_sink)(uintptr_t) = kova_obs_forward;
+// Seed runtimes see only the original first callback. Bit 31 advertises
+// the second callback to v3 producers without a new seed link dependency.
+typedef struct {
+    void (*write)(uintptr_t);
+    void (*write_at)(uint64_t, uintptr_t, uintptr_t, uintptr_t);
+} obs_sink_table_t;
+_Static_assert(offsetof(obs_sink_table_t, write_at) == sizeof(uintptr_t), "timed callback offset");
+static const obs_sink_table_t kova_obs_sink = {kova_obs_forward, forward_timed};
 
 kova_obs_pool_t obs;
 static _Atomic uint64_t lifetime, cookies;
@@ -709,8 +714,7 @@ static int bind_index(uint32_t id, kova_obs_producer_key_t *out) {
         local.lifetime = atomic_load(&lifetime);
         local.cookie = cookie;
         local.writer = w;
-        kova_obs_install_safepoint((uintptr_t)&kova_obs_sink, 0);
-        kova_obs_install_timed((uintptr_t)&timed_sink);
+        kova_obs_install_safepoint((uintptr_t)&kova_obs_sink, UINT32_C(0x80000000));
     }
     if (out) *out = (kova_obs_producer_key_t){id, atomic_load(&w->generation), obs.incarnation};
     rc = KOVA_OBS_OK;
