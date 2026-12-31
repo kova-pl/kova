@@ -172,7 +172,7 @@ impl[T] PinnedBuffer[T] {
     @no_alloc
     @no_suspend
     pub fn byte_len(self) -> i64 {
-        return self.len * pinned_elem_stride[T]()
+        return if builtin.size_of[T]() == 0 { 0 } else { self.len * pinned_elem_stride[T]() }
     }
 
     @inline(always)
@@ -362,7 +362,7 @@ impl[T: BitwiseCopy] PinnedBuffer[T] {
             Err(is_budget) => { return Err(if is_budget { BufError.BudgetExceeded } else { BufError.OutOfMemory }) },
         }
         let new_data = (new_raw + self.align - 1) & (-self.align)
-        if self.len > 0 {
+        if self.len > 0 && builtin.size_of[T]() > 0 {
             __buffer_copy(new_data, self.data_addr, self.len * stride)
         }
         if self.raw_addr != 0 {
@@ -422,11 +422,25 @@ impl[T: BitwiseCopy] PinnedBuffer[T] {
         if count <= 0 {
             return Ok(void)
         }
-        self.try_reserve(count)?
-        let stride = pinned_elem_stride[T]()
-        let dst = self.data_addr + self.len * stride
-        let src = unsafe { builtin.lossy_to[i64](builtin.addr(items.as_ptr())) }
-        __buffer_copy(dst, src, count * stride)
+        if builtin.size_of[T]() > 0 {
+            let stride = pinned_elem_stride[T]()
+            let old_data = self.data_addr
+            let old_used_bytes = self.len * stride
+            let mut src_u = unsafe { builtin.addr(items.as_ptr()) }
+            self.try_reserve(count)?
+            if old_data != 0 && self.data_addr != old_data {
+                let old_u = builtin.lossy_to[usize](old_data)
+                let used_u = builtin.lossy_to[usize](old_used_bytes)
+                if src_u >= old_u && src_u - old_u < used_u {
+                    src_u = builtin.lossy_to[usize](self.data_addr) + (src_u - old_u)
+                }
+            }
+            let dst = self.data_addr + self.len * stride
+            let src = builtin.lossy_to[i64](src_u)
+            __buffer_copy(dst, src, count * stride)
+        } else {
+            self.try_reserve(count)?
+        }
         self.len += count
         return Ok(void)
     }
@@ -532,7 +546,9 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
                 Err(is_budget) => { return Err(if is_budget { BufError.BudgetExceeded } else { BufError.OutOfMemory }) },
             }
             let data = (raw + buf.align - 1) & (-buf.align)
-            let _ = unsafe { memset(data, 0, payload_bytes) }
+            if builtin.size_of[T]() > 0 {
+                let _ = unsafe { memset(data, 0, payload_bytes) }
+            }
             buf.raw_addr = raw
             buf.data_addr = data
             buf.cap = count
@@ -561,8 +577,9 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
     /// Zero-fill all initialized bytes in place with a single `memset`.
     @no_suspend
     pub fn zero_fill(mut self) -> void {
-        if self.len > 0 {
-            let _ = unsafe { memset(self.data_addr, 0, self.byte_len()) }
+        let bytes = self.byte_len()
+        if bytes > 0 {
+            let _ = unsafe { memset(self.data_addr, 0, bytes) }
         }
     }
 
@@ -592,7 +609,7 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
                 Err(is_budget) => { return Err(if is_budget { BufError.BudgetExceeded } else { BufError.OutOfMemory }) },
             }
             let new_data = (new_raw + self.align - 1) & (-self.align)
-            if old_len > 0 {
+            if old_len > 0 && builtin.size_of[T]() > 0 {
                 __buffer_copy(new_data, self.data_addr, old_len * stride)
             }
             if self.raw_addr != 0 {
@@ -602,8 +619,10 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
             self.data_addr = new_data
             self.cap = next
         }
-        let delta_bytes = (new_len - old_len) * stride
-        let _ = unsafe { memset(self.data_addr + old_len * stride, 0, delta_bytes) }
+        if builtin.size_of[T]() > 0 {
+            let delta_bytes = (new_len - old_len) * stride
+            let _ = unsafe { memset(self.data_addr + old_len * stride, 0, delta_bytes) }
+        }
         self.len = new_len
         return Ok(void)
     }

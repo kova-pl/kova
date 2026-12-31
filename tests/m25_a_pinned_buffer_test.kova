@@ -2,8 +2,10 @@
 
 package m25_a_pinned_buffer_test
 
+import std.bytes.bytesize.{ByteSize}
 import std.io.{println}
 import std.mem.{AnyBitPattern, BitwiseCopy}
+import std.mem.ledger.{MemLedger}
 import std.mem.pinned_buffer.{BufError, FfiSpan, FfiSpanMut, PinnedBuffer}
 
 @repr(.c)
@@ -159,9 +161,182 @@ fn test_zeroed_budget_custom_align_and_ffi_roundtrip() -> void {
     assert(bad_align)
 }
 
+@derive(BitwiseCopy, AnyBitPattern)
+struct Unit {}
+
+fn test_self_aliasing_extend_from_slice() -> void {
+    // 1. Exact growth-reallocation UAF regression on i64:
+    //    cap == 3, len == 3 -> extend_from_slice(buf.as_slice()[1..3]) triggers grow_to(5)
+    let mut buf = PinnedBuffer[i64].with_capacity(3)
+    buf.push(8)
+    buf.push(9)
+    buf.push(10)
+    assert(buf.extend_from_slice(buf.as_slice()[1..3]).is_ok())
+    assert_eq(buf.len(), 5)
+    assert_eq(buf.byte_len(), 40)
+    assert_eq(buf.ptr_addr() & 63, 0)
+    assert_eq(buf.get(0) ?? { -1 }, 8)
+    assert_eq(buf.get(1) ?? { -1 }, 9)
+    assert_eq(buf.get(2) ?? { -1 }, 10)
+    assert_eq(buf.get(3) ?? { -1 }, 9)
+    assert_eq(buf.get(4) ?? { -1 }, 10)
+
+    // 2. Non-growth self-aliasing append (spare capacity, no reallocation)
+    let mut spare = PinnedBuffer[i64].with_capacity(16)
+    spare.push(100)
+    spare.push(200)
+    spare.push(300)
+    let addr_before = spare.ptr_addr()
+    assert(spare.extend_from_slice(spare.as_slice()[0..2]).is_ok())
+    assert_eq(spare.ptr_addr(), addr_before)
+    assert_eq(spare.len(), 5)
+    assert_eq(spare.byte_len(), 40)
+    assert_eq(spare.get(0) ?? { -1 }, 100)
+    assert_eq(spare.get(1) ?? { -1 }, 200)
+    assert_eq(spare.get(2) ?? { -1 }, 300)
+    assert_eq(spare.get(3) ?? { -1 }, 100)
+    assert_eq(spare.get(4) ?? { -1 }, 200)
+
+    // 3. Full-slice self-append across multiple consecutive growths
+    let mut dbl = PinnedBuffer[i64].with_capacity(2)
+    dbl.push(11)
+    dbl.push(22)
+    assert(dbl.extend_from_slice(dbl.as_slice()).is_ok())
+    assert(dbl.extend_from_slice(dbl.as_slice()).is_ok())
+    assert(dbl.extend_from_slice(dbl.as_slice()).is_ok())
+    assert_eq(dbl.len(), 16)
+    assert_eq(dbl.byte_len(), 128)
+    assert_eq(dbl.ptr_addr() & 63, 0)
+    let mut i: i64 = 0
+    while i < 16 {
+        let expected: i64 = if (i & 1) == 0 { 11 } else { 22 }
+        assert_eq(dbl.get(i) ?? { -1 }, expected)
+        i += 1
+    }
+
+    // 4. Custom POD struct Vertex4 self-aliasing append across growth
+    let mut verts = PinnedBuffer[Vertex4].with_capacity(2)
+    verts.push(Vertex4 { x: 1.0, y: 2.0, z: 3.0, w: 4.0 })
+    verts.push(Vertex4 { x: 5.0, y: 6.0, z: 7.0, w: 8.0 })
+    assert(verts.extend_from_slice(verts.as_slice()[0..2]).is_ok())
+    assert_eq(verts.len(), 4)
+    assert_eq(verts.byte_len(), 64)
+    assert_eq(verts.ptr_addr() & 63, 0)
+    let Some(v0) = verts.get(0) else { assert(false); return }
+    let Some(v1) = verts.get(1) else { assert(false); return }
+    let Some(v2) = verts.get(2) else { assert(false); return }
+    let Some(v3) = verts.get(3) else { assert(false); return }
+    assert_eq(v0.x, 1.0)
+    assert_eq(v0.w, 4.0)
+    assert_eq(v1.x, 5.0)
+    assert_eq(v1.w, 8.0)
+    assert_eq(v2.x, 1.0)
+    assert_eq(v2.y, 2.0)
+    assert_eq(v2.z, 3.0)
+    assert_eq(v2.w, 4.0)
+    assert_eq(v3.x, 5.0)
+    assert_eq(v3.y, 6.0)
+    assert_eq(v3.z, 7.0)
+    assert_eq(v3.w, 8.0)
+
+    // 5. Bounded budget failure on self-aliasing append preserves len and elements
+    let mut bounded = PinnedBuffer[i64].bounded(3, 4) catch {
+        assert(false)
+        PinnedBuffer[i64].new()
+    }
+    bounded.push(41)
+    bounded.push(42)
+    bounded.push(43)
+    let budget_err = match bounded.extend_from_slice(bounded.as_slice()[1..3]) {
+        Err(BufError.BudgetExceeded) => true,
+        _ => false,
+    }
+    assert(budget_err)
+    assert_eq(bounded.len(), 3)
+    assert_eq(bounded.byte_len(), 24)
+    assert_eq(bounded.get(0) ?? { -1 }, 41)
+    assert_eq(bounded.get(1) ?? { -1 }, 42)
+    assert_eq(bounded.get(2) ?? { -1 }, 43)
+}
+
+fn test_zst_boundary_ffi_and_ledger_symmetry() -> void {
+    assert_eq(builtin.size_of[Unit](), 0)
+
+    let items: [16]Unit = [Unit {}; 16]
+    let mut buf = PinnedBuffer[Unit].new()
+    assert(buf.extend_from_slice(items[0..16]).is_ok())
+    assert_eq(buf.len(), 16)
+    assert_eq(buf.byte_len(), 0)
+    assert_eq(buf.ptr_addr() & 63, 0)
+
+    let span = buf.as_ffi_span()
+    assert_eq(span.len, 16)
+    assert_eq(span.byte_len, 0)
+    assert(span.is_aligned_64())
+
+    let mspan = buf.as_ffi_span_mut()
+    assert_eq(mspan.len, 16)
+    assert_eq(mspan.byte_len, 0)
+    assert(mspan.is_aligned_64())
+
+    // push, resize, zero_fill, resize_zeroed on ZST
+    buf.push(Unit {})
+    assert_eq(buf.len(), 17)
+    assert_eq(buf.byte_len(), 0)
+    assert(buf.resize(20, Unit {}).is_ok())
+    assert_eq(buf.len(), 20)
+    assert_eq(buf.byte_len(), 0)
+    buf.zero_fill()
+    assert_eq(buf.len(), 20)
+    assert_eq(buf.byte_len(), 0)
+    assert(buf.resize_zeroed(24).is_ok())
+    assert_eq(buf.len(), 24)
+    assert_eq(buf.byte_len(), 0)
+    assert_eq(buf.as_ffi_span().len, 24)
+    assert_eq(buf.as_ffi_span().byte_len, 0)
+    assert_eq(buf.as_ffi_span_mut().byte_len, 0)
+
+    // zeroed(8) on ZST
+    let mut z = PinnedBuffer[Unit].zeroed(8)
+    assert_eq(z.len(), 8)
+    assert_eq(z.byte_len(), 0)
+    assert_eq(z.ptr_addr() & 63, 0)
+    assert_eq(z.as_ffi_span().len, 8)
+    assert_eq(z.as_ffi_span().byte_len, 0)
+    assert_eq(z.as_ffi_span_mut().byte_len, 0)
+    z.zero_fill()
+    assert(z.resize_zeroed(24).is_ok())
+    assert_eq(z.len(), 24)
+    assert_eq(z.byte_len(), 0)
+
+    // MemLedger accounting symmetry for ZST growth + drop (no leak, no underflow)
+    let root = MemLedger.root("zst.pinned.root", ByteSize.b(65536)) catch {
+        assert(false)
+        return
+    }
+    root.scope[void](|| -> void {
+        let mut lb = PinnedBuffer[Unit].new()
+        assert(lb.extend_from_slice(items[0..16]).is_ok())
+        assert(lb.extend_from_slice(lb.as_slice()).is_ok())
+        assert(lb.resize_zeroed(64).is_ok())
+        assert_eq(lb.len(), 64)
+        assert_eq(lb.byte_len(), 0)
+        assert(root.used_bytes() > 0)
+        let lz = PinnedBuffer[Unit].zeroed(8)
+        assert_eq(lz.len(), 8)
+        assert_eq(lz.byte_len(), 0)
+        drop(move lz)
+        drop(move lb)
+        assert_eq(root.used_bytes(), 0)
+    })
+    assert_eq(root.used_bytes(), 0)
+}
+
 fn main() -> i64 {
     test_alignment_growth_and_basic_ops()
     test_zeroed_budget_custom_align_and_ffi_roundtrip()
+    test_self_aliasing_extend_from_slice()
+    test_zst_boundary_ffi_and_ledger_symmetry()
     println("m25_a_pinned_buffer_test PASS")
     return 0
 }
