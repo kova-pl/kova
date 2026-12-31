@@ -584,6 +584,10 @@ static void drain_cancel_frames(keel_task_ctx_t* ctx, keel_sl_sync_wait_t* sw,
      * async destroy_fn never resumes an ancestor frame's resume_fn. */
     for (keel_coro_frame_hdr_t* f = ctx->active_frame; f != NULL; f = frame_parent(f)) {
         f->flags |= KEEL_CORO_HDR_CANCELLING;
+        /* A trap has already unwound through the block_on guard. Saved
+         * bases can now point into the caller's chain. Leave those defers
+         * to the original unwind and let destroy record fresh marks. */
+        if (passthrough) keel_task_ctx_drop_frame_cleanup_mark(ctx, f);
     }
 
     bool first_step = true;
