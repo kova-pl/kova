@@ -274,7 +274,39 @@ fn hpb_load_dependencies(root: String, parsed: FetchManifest,
     return hpb_walk_dependencies(state, root, parsed, "", fetch, parsed.manifest)
 }
 
+pub struct HostFetchOutcome {
+    pub root: String,
+    pub lock_path: String,
+    pub lock_exists: bool,
+    pub lock_changed: bool,
+    pub lock_text: String,
+    pub package_count: i64,
+}
+
+fn hpb_refresh_lock_entries(lock: FetchLock, package_name: String) -> FetchLock {
+    if package_name == "" { return lock }
+    let kept = DomainVec[FetchLockEntry].new()
+    let mut i = 0
+    while i < lock.entries.len() {
+        let entry = lock.entries.index_get(i)
+        if entry.name == package_name {
+            fetch_lock_entry_destroy(entry)
+        } else {
+            kept.push(entry)
+        }
+        i += 1
+    }
+    lock.entries.drop()
+    return FetchLock { entries: kept }
+}
+
 pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, String] {
+    let _ = host_fetch_project_mode(input, options, !options.offline, "")?
+    return Ok(void)
+}
+
+pub fn host_fetch_project_mode(input: String, options: FetchOptions, write_lock: bool,
+    refresh_package: String) -> Result[HostFetchOutcome, String] {
     if options.update && options.offline { return Err("--update and --offline cannot be combined") }
     let dir = hpb_real(input)
     if dir == "" { return Err("cannot find project directory") }
@@ -287,8 +319,10 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     let owner = match workspace { Some(w) => w.root, None => location.root }
     if let Some(w) = workspace { hpb_workspace_scope(w, HpbWorkspaceScope { libc_mode: "", all: true, packages: "" }, roots)? }
     else { roots.push(owner) }
-    let lock = fetch_prior(owner)?
+    let prior = fetch_prior(owner)?
+    let lock = hpb_refresh_lock_entries(prior, refresh_package)
     defer fetch_lock_destroy(lock)
+    fetch_validate_lock_oids(lock)?
     let mut state = hpb_fetch_state(owner, lock, options)?
     defer fetch_state_destroy(state)
     state.load_manifest = Some(|root: String| {
@@ -303,13 +337,22 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
         dependencies.drop()
     }
     fetch_solver_apply(state)?
-    if !options.offline {
-        let path = host_path_join(owner, "kova.lock")
-        let next = serialize_fetch_lock(state.result)
-        let previous = if hpb_is_file(path) { hpb_read(path, HPB_FILE_LIMIT)? } else { "" }
-        if previous != next { fetch_write_named_lock(owner, "kova.lock", state.result)? }
+    let lock_path = host_path_join(owner, "kova.lock")
+    let lock_exists = hpb_is_file(lock_path)
+    let next = serialize_fetch_lock(state.result)
+    let previous = if lock_exists { hpb_read(lock_path, HPB_FILE_LIMIT)? } else { "" }
+    let changed = previous != next
+    if write_lock && !options.offline && changed {
+        fetch_write_named_lock(owner, "kova.lock", state.result)?
     }
-    return Ok(void)
+    return Ok(HostFetchOutcome {
+        root: owner,
+        lock_path: lock_path,
+        lock_exists: lock_exists || (write_lock && !options.offline && changed),
+        lock_changed: changed,
+        lock_text: next,
+        package_count: state.result.entries.len(),
+    })
 }
 
 pub fn hpb_import_name(name: String) -> String {
