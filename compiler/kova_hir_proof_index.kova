@@ -1,0 +1,136 @@
+package stage1.kova_hir_proof_index
+
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf, fmt_u64}
+import stage1.verify.proof_api.{key_field}
+import kova_hir_model
+import kova_hir_pool
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import kova_hir_region_effect
+import kova_hir_invariant_index
+
+pub struct ProofTarget {
+    pub triple: String,
+    pub pointer_bytes: u32,
+    pub pointer_bits: i64,
+    pub pointer_align: u32,
+    pub byte_order: String,
+    pub data_layout_digest: String,
+    pub arithmetic_semantics: String,
+    pub assertion_profile: String,
+    pub abi_digest: String,
+}
+
+pub struct ConcreteFnIdentity {
+    pub package_id: String,
+    pub module_id: String,
+    pub origin_symbol: String,
+    pub concrete_symbol: String,
+    pub concrete_type_args: DomainVec[String],
+    pub effect_mask: u64,
+    pub impl_digest: String,
+    pub signature_digest: String,
+    pub concrete_fn_id: String,
+    pub complete: bool,
+}
+
+pub struct FunctionAnalysis {
+    pub fn_id: u32,
+    pub instance: ConcreteFnIdentity,
+    pub expressions: DomainVec[u32],
+    pub statements: DomainVec[u32],
+    pub callees: DomainVec[u32],
+    pub callers: DomainVec[u32],
+    pub scc_id: u32,
+    pub recursive: bool,
+    pub effects: WriteSetSummary,
+    pub invariant_dependencies: DomainVec[String],
+    pub direct_logical_dependencies: DomainVec[String],
+    pub body_digest: String,
+    pub complete: bool,
+}
+
+pub struct SccSummary {
+    pub id: u32,
+    pub members: DomainVec[u32],
+    pub outgoing: DomainVec[u32],
+    pub incoming: DomainVec[u32],
+    pub recursive: bool,
+    pub component_key: String,
+    pub complete: bool,
+}
+
+pub struct ModuleProofIndex {
+    pub functions: DomainVec[FunctionAnalysis],
+    pub components: DomainVec[SccSummary],
+    pub invariants: InvariantIndex,
+    pub concrete_by_id: DomainMap[String, u32],
+    pub expr_owner: DomainMap[i64, u32],
+    pub stmt_owner: DomainMap[i64, u32],
+    pub target: ProofTarget,
+}
+
+fn proof_type(hir: TypedHir, tid: TypeId) -> Result[String, String] {
+    if hir_i64(tid) >= hir.pool.type_count() { return Err("missing concrete type") }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_UNKNOWN || row.kind == HIR_TY_ERROR || row.kind == HIR_TY_INVALID ||
+       row.kind == HIR_TY_INFER || hir_type_contains_param(hir.pool, tid) {
+        return Err("unresolved concrete type")
+    }
+    return Ok(hir.pool.canonical_type_key(tid))
+}
+
+pub fn concrete_fn_identity(hir: TypedHir, f: HirFunc, package_id: String,
+                            module_id: String, binding_digest: String) -> Result[ConcreteFnIdentity, String] {
+    let symbol = hir.pool.sym_text(f.link_sym)
+    let mut origin = symbol
+    let mut mask: u64 = 0
+    let mut specialized = false
+    let mut binding = binding_digest
+    let args = DomainVec[String].new()
+    let mut encoded = Buf.new()
+    defer encoded.drop()
+    if let Some(meta) = hir.concrete_instances.get(hir_i64(f.def_id)) {
+        if !meta.complete || meta.concrete_fn != f.def_id { return Err("invalid concrete instance") }
+        let base = hir.funcs.get(hir_i64(meta.origin_fn)) ?? { return Err("missing origin") }
+        origin = hir.pool.sym_text(base.link_sym)
+        mask = meta.effect_mask
+        specialized = meta.has_effect_specialization
+        if meta.implementation_id != "" {
+            if binding != "" && binding != meta.implementation_id { return Err("conflicting binding") }
+            binding = meta.implementation_id
+        }
+        for i in 0..hir_i64(meta.type_arg_len) {
+            let tid = hir.concrete_instance_args.get(hir_i64(meta.type_arg_start) + i) ?? { return Err("missing argument") }
+            let key = proof_type(hir, tid)?
+            args.push(key)
+            encoded.append(key_field(key))
+        }
+    } else if hir.mono_origin_fn.contains(hir_i64(f.def_id)) {
+        return Err("missing specialization metadata")
+    }
+    let mut sig = Buf.new()
+    defer sig.drop()
+    sig.append(key_field(fmt_u64(f.effect_flags)) + key_field(fmt_u64(f.effects_of_param_mask)))
+    sig.append(if specialized { "1" } else { "0" })
+    sig.append(key_field(if f.owner_type_id == HIR_NONE { "" } else { proof_type(hir, f.owner_type_id)? }))
+    sig.append(key_field(proof_type(hir, f.ret_type)?))
+    for i in 0..hir_i64(f.param_len) {
+        let pm = hir.params.get(hir_i64(f.param_start) + i) ?? { return Err("missing parameter") }
+        sig.append(if pm.is_mut { "1" } else { "0" })
+        sig.append(if pm.is_move { "1" } else { "0" })
+        sig.append(if pm.is_self { "1" } else { "0" })
+        sig.append(key_field(proof_type(hir, pm.type_id)?))
+    }
+    let signature = blake3_hex(sig.finish())
+    let id = blake3_hex("kova.fv053.instance.v1" + key_field(package_id) + key_field(module_id) +
+        key_field(origin) + key_field(symbol) + key_field(encoded.finish()) + key_field(fmt_u64(mask)) +
+        key_field(binding) + key_field(signature))
+    return Ok(ConcreteFnIdentity {
+        package_id: package_id, module_id: module_id, origin_symbol: origin, concrete_symbol: symbol,
+        concrete_type_args: args, effect_mask: mask, impl_digest: binding, signature_digest: signature,
+        concrete_fn_id: id, complete: !f.is_generic && symbol != "" && origin != "" &&
+            package_id != "" && module_id != "" && (!f.is_method || binding != ""),
+    })
+}

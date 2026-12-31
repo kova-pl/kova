@@ -1,0 +1,92 @@
+package fv_s1_identity_test
+
+import stage1.kova_hir_model
+import stage1.kova_hir_pool
+import stage1.kova_hir_proof_index
+import stage1.kova_hir_coherence
+import stage1.kova_syntax_arena.{AstSpan}
+import stage1.storage.vec.{DomainVec}
+import std.collections.{Vec}
+
+fn identity(arg: u32, reorder: bool) -> String {
+    let hir = TypedHir.new("pkg")
+    if reorder { let _ = hir.pool.intern_ref(HIR_TID_BOOL, HIR_REF_MUT) }
+    let name_sym = hir.pool.intern_sym("id")
+    let link_sym = name_sym
+    let f = HirFunc {
+        is_header: false,
+        def_id: 0,
+        name_sym: name_sym,
+        link_sym: link_sym,
+        export_sym: HIR_NONE,
+        owner_type_id: HIR_NONE,
+        impl_id: HIR_NONE,
+        is_pub: true,
+        is_imported: false,
+        is_method: false,
+        is_extern: false,
+        is_const_fn: false,
+        is_comptime: false,
+        is_generic: false,
+        is_poly_witness: false,
+        type_param_start: 0,
+        type_param_len: 0,
+        param_start: 0,
+        param_len: 0,
+        ret_type: HIR_TID_I64,
+        cbpir_flags: 0,
+        effect_flags: 0,
+        effects_of_param_mask: 0,
+        body_id: HIR_NONE,
+        span: AstSpan { file_id: 0, tok_start: 0, tok_end: 1, line: 1, col: 1 },
+    }
+    hir.funcs.push(f)
+    hir.concrete_instance_args.push(hir.pool.intern_ref(arg, HIR_REF_SHARED))
+    let _ = hir.concrete_instances.insert(0, HirConcreteInstance {
+        origin_fn: 0, concrete_fn: 0, type_arg_start: 0, type_arg_len: 1, effect_mask: 0,
+        has_effect_specialization: false, implementation_id: "", complete: true,
+    })
+    let id = concrete_fn_identity(hir, f, "pkg", "mod", "") catch { return "" }
+    return id.concrete_fn_id
+}
+
+@test("instance arguments are ordered canonical types")
+fn distinct() {
+    let a = identity(HIR_TID_I32, false)
+    let b = identity(HIR_TID_U32, false)
+    let c = identity(HIR_TID_I64, false)
+    let d = identity(HIR_TID_USIZE, false)
+    assert(a != "" && b != "" && c != "" && d != "")
+    assert(a != b && a != c && a != d && b != c && b != d && c != d)
+    assert(a == identity(HIR_TID_I32, true))
+}
+
+fn record(line: i64) -> SivImplRecord {
+    return siv_make_impl_record("Tr for T", "Tr", "T", "pkg", "pkg", "pkg",
+        "src/lib.kova", line, 1, line, 10, siv_package_symbol("pkg", "Tr"),
+        "[\"$pkg.3_pkg1_T\",[]]")
+}
+
+fn bind(line: i64) -> Result[SivBinding, String] {
+    let records = DomainVec[SivImplRecord].new()
+    let r = record(line)
+    records.push(r)
+    let audit = siv_proof_closure(records, DomainVec[SivDependency].new())?
+    return siv_bind_method(audit, r.canonical_key, r.receiver_term_json, "T.f", Vec[String].new(), "contract")
+}
+
+@test("SIV separates provenance and rejects forgery and overlap")
+fn coherence() {
+    let a = bind(2) catch { assert(false); return }
+    let b = bind(3) catch { assert(false); return }
+    assert(a.binding_digest == b.binding_digest && a.provenance_digest != b.provenance_digest)
+    let records = DomainVec[SivImplRecord].new()
+    let mut forged = record(2)
+    forged.canonical_key = "forged"
+    records.push(forged)
+    if let Ok(_) = siv_audit_impl_records(records) { assert(false) }
+    records.clear()
+    records.push(record(2))
+    records.push(record(3))
+    if let Ok(_) = siv_proof_closure(records, DomainVec[SivDependency].new()) { assert(false) }
+}
