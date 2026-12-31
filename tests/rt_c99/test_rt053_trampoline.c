@@ -96,12 +96,25 @@ static int32_t count(Frame* f, Ctx* ctx) {
     return KEEL_POLL_READY;
 }
 
+static int32_t cleanup_child(Frame* f, Ctx* ctx) {
+    if (attached) {
+        CHECK(attached->phase == KOVA_CLEANUP);
+        uint64_t cleanup = attached->view.cleanup_ns;
+        uint64_t drop = attached->view.cascade_drop_ns;
+        /* Close a deterministic CPU interval inside the continuation. */
+        kova_meter_transition(attached, KOVA_CLEANUP, 0, attached->start + 100);
+        CHECK(attached->view.cleanup_ns == cleanup + 100);
+        CHECK(attached->view.cascade_drop_ns == drop);
+    }
+    return count(f, ctx);
+}
+
 static int32_t pending(Frame* f, Ctx* ctx) {
     CHECK(!attached || attached->phase == KOVA_DROP);
     ++drops;
     if (!f->state++) return KEEL_POLL_PENDING;
     if (f->state == 2) {
-        keel_coro_frame_link(ctx, f + 1, count, NULL, "cleanup", sizeof(*f), 0);
+        keel_coro_frame_link(ctx, f + 1, cleanup_child, NULL, "cleanup", sizeof(*f), 0);
         return KEEL_POLL_TAILCALL;
     }
     return KEEL_POLL_READY;
@@ -141,7 +154,10 @@ static void exercise(int mode) {
     CHECK(status == KEEL_POLL_PENDING && drops == 2 && callbacks == 1);
     CHECK(inner.trapped && !outer.trapped && !ctx->park_kind && !resumes);
     CHECK(!attached || meter.phase == KOVA_RUNNING);
+    kova_execution_phase((uintptr_t)task, KOVA_DROP);
     CHECK(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY);
+    CHECK(!attached || meter.phase == KOVA_DROP);
+    kova_execution_phase((uintptr_t)task, KOVA_RUNNING);
     CHECK(resumes == 1 && drops == 4 && !ctx->active_frame && !ctx->frame_head);
     keel_task_timeout_trap_unregister(key);
     keel_task_timeout_trap_unregister((uintptr_t)&outer);

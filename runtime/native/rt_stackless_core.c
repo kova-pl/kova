@@ -417,9 +417,22 @@ typedef struct {
     kova_m23_mode_t mode;
     const kova_m23_hooks_t* hooks;
     kova_run_budget_t* budget;
+    KovaExecutionMeter* cleanup_meter;
+    KovaExecutionPhase saved_phase;
     bool dropping;
     bool was_unsafe;
 } sl_drive_state_t;
+
+/* The scheduler also uses Drop for legacy destruction. Narrow the M23
+ * interval to individual destructor calls, including after a scoped trap. */
+static void sl_cancel_enter(sl_drive_state_t* state) {
+    if (!state->hooks || state->cleanup_meter) return;
+    KovaExecutionMeter* m = kova_execution_meter(state->ctx);
+    if (!m || m->phase == KOVA_CLEANUP) return;
+    state->cleanup_meter = m;
+    state->saved_phase = m->phase;
+    kova_meter_transition(m, KOVA_CLEANUP, 0, kova_execution_clock(true));
+}
 
 static void sl_drop_leave(sl_drive_state_t* state) {
     const kova_m23_hooks_t* hooks = state->hooks;
@@ -481,6 +494,7 @@ static int64_t drive_frames(void* raw) {
                         cur->flags |= KEEL_CORO_HDR_CANCELLING;
                     }
                     mode = KOVA_M23_CANCEL;
+                    sl_cancel_enter(state);
                     continue;
                 }
                 st = (int32_t)iso_st;
@@ -548,6 +562,7 @@ int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
     int64_t status;
     bool ok = true;
     keel_trap_info_t trap;
+    if (mode == KOVA_M23_CANCEL) sl_cancel_enter(&state);
     if ((hooks || state.budget) && cold && cold->isolation.isolation_top) {
         ok = keel_rt_isolate_poll_step(drive_frames, &state, sl_iso_step_decide, NULL,
                                        &status, &trap, cold->block_on_cleanup_floor);
@@ -555,6 +570,8 @@ int32_t kova_sl_m23_drive(keel_task_ctx_t* ctx, kova_m23_mode_t mode,
         status = drive_frames(&state);
     }
     if (state.dropping) sl_drop_leave(&state);
+    if (state.cleanup_meter)
+        kova_meter_transition(state.cleanup_meter, state.saved_phase, 0, kova_execution_clock(true));
     if (state.budget == &local) kova_run_leave(&local, previous);
     if (!ok) keel_trap_rethrow(&trap);
     return (int32_t)status;
