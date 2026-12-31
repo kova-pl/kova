@@ -2427,9 +2427,16 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         " types_len=" + i64_text(hir.types.len()))
                 }
                 // Record @derive(...) trait impls (consumed & stripped!)
+                // Layout witness traits (`BitwiseCopy`, `AnyBitPattern`, `NoPadding`) are
+                // structurally validated and registered in `kova_hir_derive` (E0946 on failure).
                 let mut di_tr: i64 = 0
                 while di_tr < ann.derived_traits.len() {
                     let tr_name = ann.derived_traits.index_get(di_tr)
+                    let tr_short = hir_last_dot_segment(tr_name)
+                    if str_eq(tr_short, "BitwiseCopy") || str_eq(tr_short, "AnyBitPattern") || str_eq(tr_short, "NoPadding") {
+                        di_tr += 1
+                        continue
+                    }
                     let impl_id = hir_u32(hir.impls.len())
                     hir.impls.push(HirImplDef {
                         defining_pkg_sym: HIR_NONE,
@@ -2503,6 +2510,11 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let mut di_etr: i64 = 0
                 while di_etr < ann.derived_traits.len() {
                     let tr_name = ann.derived_traits.index_get(di_etr)
+                    let tr_short = hir_last_dot_segment(tr_name)
+                    if str_eq(tr_short, "BitwiseCopy") || str_eq(tr_short, "AnyBitPattern") || str_eq(tr_short, "NoPadding") {
+                        di_etr += 1
+                        continue
+                    }
                     let impl_id = hir_u32(hir.impls.len())
                     hir.impls.push(HirImplDef {
                         defining_pkg_sym: HIR_NONE,
@@ -3657,6 +3669,8 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
     // with hydrated fields/variants before propagating Copy/Unique across instantiations.
     let mask_cache = DomainMap[i64, u64].with_capacity(32)
     defer mask_cache.destroy()
+    let sync_send_cache = DomainMap[i64, u64].with_capacity(32)
+    defer sync_send_cache.destroy()
     let mut mask_changed = true
     let mut mask_iter: i64 = 0
     while mask_changed && mask_iter < 16 {
@@ -3669,12 +3683,14 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                ((td.kind == HIR_TY_STRUCT && td.field_len > 0) ||
                 (td.kind == HIR_TY_ENUM && td.variant_len > 0)) {
                 let mut mask: u64 = 0
+                let mut sync_for_send: u64 = 0
                 if td.kind == HIR_TY_STRUCT {
                     let mut fk: i64 = 0
                     while fk < hir_i64(td.field_len) {
                         let fd = hir.fields.index_get(hir_i64(td.field_start) + fk)
                         if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) == 0 {
                             mask = mask | hir_type_value_tparam_mask(hir, fd.type_id, 0)
+                            sync_for_send = sync_for_send | hir_type_sync_for_send_tparam_mask(hir, fd.type_id, false, 0)
                         }
                         fk += 1
                     }
@@ -3686,6 +3702,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         while pk < hir_i64(vd.payload_len) {
                             let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pk)
                             mask = mask | hir_type_value_tparam_mask(hir, pty, 0)
+                            sync_for_send = sync_for_send | hir_type_sync_for_send_tparam_mask(hir, pty, false, 0)
                             pk += 1
                         }
                         vk += 1
@@ -3697,6 +3714,13 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 if diff {
                     let _ = mask_cache.insert(tkey, mask)
                     hir.pool.set_tparam_value_mask(td.type_id, mask)
+                    mask_changed = true
+                }
+                let prev_ss = sync_send_cache.get(tkey)
+                let diff_ss = if let Some(prev) = prev_ss { prev != sync_for_send } else { sync_for_send != 0 }
+                if diff_ss {
+                    let _ = sync_send_cache.insert(tkey, sync_for_send)
+                    hir.pool.set_tparam_sync_for_send_mask(td.type_id, sync_for_send)
                     mask_changed = true
                 }
             }
@@ -4489,6 +4513,56 @@ fn hir_type_uses_tparam(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     return false
 }
 
+fn hir_type_sync_for_send_tparam_mask(hir: TypedHir, tid: TypeId, in_shared: bool, depth: i64) -> u64 {
+    if tid == HIR_NONE || depth > 16 { return 0 }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM {
+        if !in_shared { return 0 }
+        let pidx = hir_i64(r.first)
+        if pidx < 0 || pidx >= 64 { return 0 }
+        return 1 << builtin.bitcast[u64](pidx)
+    }
+    if r.kind == HIR_TY_SLICE {
+        return hir_type_sync_for_send_tparam_mask(hir, r.first, true, depth + 1)
+    }
+    if r.kind == HIR_TY_REF {
+        if r.tag_bits == HIR_REF_SHARED || r.tag_bits == HIR_REF_FROZEN {
+            return hir_type_sync_for_send_tparam_mask(hir, r.first, true, depth + 1)
+        }
+        return 0
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
+       r.kind == HIR_TY_SLICE_MUT {
+        return hir_type_sync_for_send_tparam_mask(hir, r.first, in_shared, depth + 1)
+    }
+    if r.kind == HIR_TY_RES {
+        return hir_type_sync_for_send_tparam_mask(hir, r.first, in_shared, depth + 1) |
+            hir_type_sync_for_send_tparam_mask(hir, r.second, in_shared, depth + 1)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut mask: u64 = 0
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            let elem = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            mask = mask | hir_type_sync_for_send_tparam_mask(hir, elem, in_shared, depth + 1)
+            i += 1
+        }
+        return mask
+    }
+    if (r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM) && r.extra_len > 0 && r.first != HIR_NONE {
+        let mut mask: u64 = 0
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
+            let shared_arg = in_shared || hir.pool.tparam_requires_sync_for_send(r.first, i)
+            mask = mask | hir_type_sync_for_send_tparam_mask(hir, arg, shared_arg, depth + 1)
+            i += 1
+        }
+        return mask
+    }
+    return 0
+}
+
 fn hir_type_preserves_send(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
     if tid == HIR_NONE || depth > 16 { return true }
     let r = hir.pool.type_row(tid)
@@ -4496,8 +4570,11 @@ fn hir_type_preserves_send(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
         return false
     }
     if r.kind == HIR_TY_PARAM { return true }
+    if r.kind == HIR_TY_SLICE {
+        return hir_type_preserves_sync(hir, r.first, depth + 1)
+    }
     if r.kind == HIR_TY_OPT || r.kind == HIR_TY_ARRAY || r.kind == HIR_TY_MAYBE_UNINIT ||
-       r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT {
+       r.kind == HIR_TY_SLICE_MUT {
         return hir_type_preserves_send(hir, r.first, depth + 1)
     }
     if r.kind == HIR_TY_RES {
@@ -4527,6 +4604,8 @@ fn hir_type_preserves_send(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
             while i < hir_i64(r.extra_len) {
                 let arg = hir.pool.extra_at(r.extra_start + hir_u32(i))
                 if !hir_type_preserves_send(hir, arg, depth + 1) { return false }
+                if hir.pool.tparam_requires_sync_for_send(r.first, i) &&
+                   !hir_type_preserves_sync(hir, arg, depth + 1) { return false }
                 i += 1
             }
         }

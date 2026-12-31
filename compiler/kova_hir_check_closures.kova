@@ -827,7 +827,19 @@ pub fn check_field_proj_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStre
             is_cross_pkg = true
         }
         if let Some(fd) = hir_find_field_on_def(hir, def_id, hop_name) {
-            if !st.in_ghost && ((fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 || hir_type_contains_ghost(hir, fd.type_id, 0)) {
+            let cur_row = hir.pool.type_row(cur_tid)
+            let mut next_tid = fd.type_id
+            if cur_row.extra_len > 0 {
+                let targs = DomainVec[u32].with_capacity(hir_i64(cur_row.extra_len))
+                defer targs.destroy()
+                let mut tai: i64 = 0
+                while tai < hir_i64(cur_row.extra_len) {
+                    targs.push(hir.pool.extra_at(cur_row.extra_start + hir_u32(tai)))
+                    tai += 1
+                }
+                next_tid = hir_subst_type_list(hir, fd.type_id, targs)
+            }
+            if !st.in_ghost && ((fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 || hir_type_contains_ghost(hir, next_tid, 0)) {
                 hir.diags.error("E0988", node.span,
                     "cannot project @ghost field `" + hop_name + "` in non-ghost runtime code")
             }
@@ -837,7 +849,7 @@ pub fn check_field_proj_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStre
                     "field `" + hop_name + "` of imported struct `" + hir.pool.sym_text(td.name_sym) +
                     "` is private and cannot be projected across packages")
             }
-            cur_tid = fd.type_id
+            cur_tid = next_tid
         } else {
             hir.diags.error("E0204", node.span,
                 "struct `" + hir.pool.sym_text(td.name_sym) + "` has no field `" + hop_name + "`")
@@ -1180,7 +1192,7 @@ pub fn check_field_method_call(arena: AstArena, stream_opt: Option[SyntaxTokenSt
         }
         let fop = if str_eq(mname, "set") { HIR_FOP_SET } else if str_eq(mname, "write") { HIR_FOP_WRITE } else { HIR_FOP_BORROW_MUT }
         let r_ty = if str_eq(mname, "borrow_mut") { hir.pool.intern_ref(rrow.second, HIR_REF_MUT) } else { HIR_TID_VOID }
-        let ef: u16 = if str_eq(mname, "borrow_mut") { HIR_EFLAG_BORROW_LOAN } else if str_eq(mname, "write") { HIR_EFLAG_CALLBACK_LOAN } else { HIR_EFLAG_NONE }
+        let ef: u32 = if str_eq(mname, "borrow_mut") { HIR_EFLAG_BORROW_LOAN } else if str_eq(mname, "write") { HIR_EFLAG_CALLBACK_LOAN } else { HIR_EFLAG_NONE }
         let eid = hir.alloc_expr(HIR_EXPR_FIELD_OP, ef, r_ty, node.span, recv_e, root_e, arg1_e, fop)
         return Some((eid, st2))
     }

@@ -12,11 +12,11 @@ import kova_syntax_arena
 import kova_syntax_decl
 import kova_hir_pool
 import kova_hir_model
-import kova_hir_check_closures.{hir_type_contains_borrowed_slice}
+import kova_hir_check_closures.{hir_type_contains_borrowed_slice, hir_base_type_def_id}
 import kova_hir_resolve_exports
 import kova_hir_resolve
 import kova_hir_mono
-import kova_hir_check_call.{impl_satisfies_trait_bound}
+import kova_hir_check_call.{impl_satisfies_trait_bound, builtin_layout_of_target}
 import kova_hir_aspect.{hir_lower_legacy_aspects}
 import stage1.hir_facts.fact_contract.{
     HirTypeOwnershipSummary,
@@ -3604,7 +3604,12 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
                                 else if dname == "Validate" { 2 } else if dname == "SqlRow" { 3 } else { 4 }
                             if order != phase || seen.contains(dname) { continue }
                             let _ = seen.insert(dname)
-                            if phase == 4 && derive_builtin_recipe(dname) { continue }
+                            let short_dname = hir_last_dot_segment(dname)
+                            if phase == 4 && layout_witness_recipe(short_dname) {
+                                hdrv_validate_and_register_layout_witness(hir, ctx, td, dname, short_dname, requests.index_get(j))
+                                continue
+                            }
+                            if phase == 4 && derive_builtin_recipe(short_dname) { continue }
                             let out = buf_new()
                             if dname == "Json" {
                                 let _ = hir.attributes.insert(hir_attr_prefix(hir, td, "") + "=json_derive", "true")
@@ -4070,6 +4075,328 @@ pub fn hir_run_derive_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxT
 
 fn layout_witness_recipe(name: String) -> bool {
     return name == "BitwiseCopy" || name == "AnyBitPattern" || name == "NoPadding"
+}
+
+fn hdrv_type_is_bitwise_copy(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 32 { return false }
+    if hir.pool.is_error_or_unknown(tid) { return true }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_PARAM { return true }
+    if tid == HIR_TID_VOID || tid == HIR_TID_BOOL || tid == HIR_TID_CHAR ||
+       hir.pool.is_int(tid) || hir.pool.is_float(tid) ||
+       row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT ||
+       (row.kind == HIR_TY_FNPTR && (row.sema_flags & HIR_TSEMA_COPY) != 0) ||
+       row.kind == HIR_TY_FIELD_PROJ {
+        return true
+    }
+    if row.kind == HIR_TY_ARRAY || row.kind == HIR_TY_OPT {
+        return hdrv_type_is_bitwise_copy(hir, row.first, depth + 1)
+    }
+    if row.kind == HIR_TY_RES {
+        return hdrv_type_is_bitwise_copy(hir, row.first, depth + 1) &&
+            hdrv_type_is_bitwise_copy(hir, row.second, depth + 1)
+    }
+    if row.kind == HIR_TY_TUPLE {
+        for i in 0..hir_i64(row.extra_len) {
+            if !hdrv_type_is_bitwise_copy(hir, hir.pool.extra_at(row.extra_start + hir_u32(i)), depth + 1) {
+                return false
+            }
+        }
+        return true
+    }
+    if row.kind == HIR_TY_STRUCT {
+        if (row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return false }
+        let def_id = hir_base_type_def_id(hir, tid)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
+        let td = hir.types.index_get(hir_i64(def_id))
+        if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return false }
+        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+        defer args.destroy()
+        for i in 0..hir_i64(row.extra_len) {
+            args.push(hir.pool.extra_at(row.extra_start + hir_u32(i)))
+        }
+        for i in 0..hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
+            if !hdrv_type_is_bitwise_copy(hir, fty, depth + 1) { return false }
+        }
+        return true
+    }
+    if row.kind == HIR_TY_ENUM {
+        if (row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return false }
+        let def_id = hir_base_type_def_id(hir, tid)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
+        let td = hir.types.index_get(hir_i64(def_id))
+        if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return false }
+        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+        defer args.destroy()
+        for i in 0..hir_i64(row.extra_len) {
+            args.push(hir.pool.extra_at(row.extra_start + hir_u32(i)))
+        }
+        for vi in 0..hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            for pi in 0..hir_i64(vd.payload_len) {
+                let pty0 = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                let pty = if args.len() > 0 { hir_subst_type_list(hir, pty0, args) } else { pty0 }
+                if !hdrv_type_is_bitwise_copy(hir, pty, depth + 1) { return false }
+            }
+        }
+        return true
+    }
+    return false
+}
+
+fn hdrv_type_is_any_bit_pattern(hir: TypedHir, tid: TypeId, depth: i64) -> bool {
+    if depth > 32 { return false }
+    if hir.pool.is_error_or_unknown(tid) { return true }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_PARAM { return true }
+    if tid == HIR_TID_VOID || hir.pool.is_int(tid) || hir.pool.is_float(tid) { return true }
+    if row.kind == HIR_TY_ARRAY {
+        return hdrv_type_is_any_bit_pattern(hir, row.first, depth + 1)
+    }
+    if row.kind == HIR_TY_STRUCT {
+        if (row.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return false }
+        let def_id = hir_base_type_def_id(hir, tid)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
+        let td = hir.types.index_get(hir_i64(def_id))
+        if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 { return false }
+        if (td.cbpir_flags & (CBPIR_TYF_STRUCT_C | CBPIR_TYF_PACKED | CBPIR_TYF_TRANSPARENT)) == 0 {
+            return false
+        }
+        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+        defer args.destroy()
+        for i in 0..hir_i64(row.extra_len) {
+            args.push(hir.pool.extra_at(row.extra_start + hir_u32(i)))
+        }
+        for i in 0..hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
+            if !hdrv_type_is_any_bit_pattern(hir, fty, depth + 1) { return false }
+        }
+        return true
+    }
+    return false
+}
+
+fn hdrv_type_has_no_padding(hir: TypedHir, ctx: HirResolveContext, tid: TypeId, depth: i64) -> bool {
+    if depth > 32 { return false }
+    if hir.pool.is_error_or_unknown(tid) { return true }
+    let row = hir.pool.type_row(tid)
+    if row.kind == HIR_TY_PARAM { return true }
+    if tid == HIR_TID_VOID || tid == HIR_TID_BOOL || tid == HIR_TID_CHAR ||
+       hir.pool.is_int(tid) || hir.pool.is_float(tid) ||
+       row.kind == HIR_TY_PTR || row.kind == HIR_TY_PTR_MUT || row.kind == HIR_TY_FNPTR {
+        return true
+    }
+    if row.kind == HIR_TY_ARRAY {
+        return hdrv_type_has_no_padding(hir, ctx, row.first, depth + 1)
+    }
+    if row.kind == HIR_TY_STRUCT {
+        let def_id = hir_base_type_def_id(hir, tid)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
+        let td = hir.types.index_get(hir_i64(def_id))
+        let args = DomainVec[u32].with_capacity(hir_i64(row.extra_len))
+        defer args.destroy()
+        for i in 0..hir_i64(row.extra_len) {
+            args.push(hir.pool.extra_at(row.extra_start + hir_u32(i)))
+        }
+        let mut sum_size: i64 = 0
+        let mut has_param = false
+        let mut non_ghost: i64 = 0
+        let mut has_field_align = false
+        for i in 0..hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            non_ghost += 1
+            if hir_i64(fd.align) > 1 { has_field_align = true }
+            let fty = if args.len() > 0 { hir_subst_type_list(hir, fd.type_id, args) } else { fd.type_id }
+            if !hdrv_type_has_no_padding(hir, ctx, fty, depth + 1) { return false }
+            let (fs, fa) = builtin_layout_of_target(hir, ctx.target, fty, depth + 1)
+            if fa <= 0 {
+                if hir_type_has_param(hir, fty) {
+                    has_param = true
+                } else {
+                    return false
+                }
+            } else {
+                sum_size += fs
+            }
+        }
+        if has_param {
+            if hir_i64(td.align) > 1 || has_field_align { return false }
+            if non_ghost > 1 && (td.cbpir_flags & CBPIR_TYF_PACKED) == 0 { return false }
+            return true
+        }
+        let (total_size, total_align) = builtin_layout_of_target(hir, ctx.target, tid, depth + 1)
+        return total_align > 0 && total_size == sum_size
+    }
+    if row.kind == HIR_TY_ENUM {
+        let def_id = hir_base_type_def_id(hir, tid)
+        if def_id == HIR_NONE || hir_i64(def_id) >= hir.types.len() { return false }
+        let td = hir.types.index_get(hir_i64(def_id))
+        let mut has_payload = false
+        for vi in 0..hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            if vd.payload_len > 0 { has_payload = true }
+        }
+        if has_payload { return false }
+        let tag_size = if hir_i64(td.variant_len) <= 256 { 1 } else if hir_i64(td.variant_len) <= 65536 { 2 } else { 4 }
+        let (total_size, total_align) = builtin_layout_of_target(hir, ctx.target, tid, depth + 1)
+        return total_align > 0 && total_size == tag_size
+    }
+    return false
+}
+
+fn hdrv_layout_witness_require_params(hir: TypedHir, ctx: HirResolveContext, im: HirImplDef, tid: TypeId,
+                                      trait_id: DefId, trait_sym: u32, short_dname: String, depth: i64) {
+    if depth > 16 || tid == HIR_NONE { return }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM {
+        hdrv_require(hir, ctx, im, tid, trait_id, trait_sym, depth)
+        return
+    }
+    if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_FNPTR { return }
+    if r.kind == HIR_TY_ARRAY {
+        hdrv_layout_witness_require_params(hir, ctx, im, r.first, trait_id, trait_sym, short_dname, depth + 1)
+        return
+    }
+    if str_eq(short_dname, "BitwiseCopy") {
+        if r.kind == HIR_TY_OPT {
+            hdrv_layout_witness_require_params(hir, ctx, im, r.first, trait_id, trait_sym, short_dname, depth + 1)
+            return
+        }
+        if r.kind == HIR_TY_RES {
+            hdrv_layout_witness_require_params(hir, ctx, im, r.first, trait_id, trait_sym, short_dname, depth + 1)
+            hdrv_layout_witness_require_params(hir, ctx, im, r.second, trait_id, trait_sym, short_dname, depth + 1)
+            return
+        }
+        if r.kind == HIR_TY_TUPLE {
+            for i in 0..hir_i64(r.extra_len) {
+                hdrv_layout_witness_require_params(hir, ctx, im, hir.pool.extra_at(r.extra_start + hir_u32(i)),
+                    trait_id, trait_sym, short_dname, depth + 1)
+            }
+            return
+        }
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM {
+        hdrv_require(hir, ctx, im, tid, trait_id, trait_sym, depth)
+    }
+}
+
+fn hdrv_validate_and_register_layout_witness(hir: TypedHir, ctx: HirResolveContext, td: HirTypeDef,
+                                             dname: String, short_dname: String, req_span: AstSpan) {
+    let name = hir.pool.sym_text(td.name_sym)
+    let span = if req_span.tok_end > req_span.tok_start { req_span } else { td.span }
+    if str_eq(short_dname, "BitwiseCopy") {
+        if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+            hir.diags.error("E0946", span, "cannot derive BitwiseCopy for @unique type `" + name + "`")
+            return
+        }
+        if td.kind == HIR_TY_STRUCT {
+            for i in 0..hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+                if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                if !hdrv_type_is_bitwise_copy(hir, fd.type_id, 0) {
+                    hir.diags.error("E0946", span, "cannot derive BitwiseCopy for `" + name +
+                        "`: field of type `" + hdrv_type_spelling(hir, fd.type_id) + "` is not BitwiseCopy")
+                    return
+                }
+            }
+        } else if td.kind == HIR_TY_ENUM {
+            for vi in 0..hir_i64(td.variant_len) {
+                let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                for pi in 0..hir_i64(vd.payload_len) {
+                    let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                    if !hdrv_type_is_bitwise_copy(hir, pty, 0) {
+                        hir.diags.error("E0946", span, "cannot derive BitwiseCopy for `" + name +
+                            "`: variant payload of type `" + hdrv_type_spelling(hir, pty) + "` is not BitwiseCopy")
+                        return
+                    }
+                }
+            }
+        } else {
+            hir.diags.error("E0946", span, "cannot derive BitwiseCopy for `" + name + "`")
+            return
+        }
+    } else if str_eq(short_dname, "AnyBitPattern") {
+        if td.kind != HIR_TY_STRUCT {
+            hir.diags.error("E0946", span, "cannot derive AnyBitPattern for `" + name + "`: enums have invalid discriminant bit patterns")
+            return
+        }
+        if (td.cbpir_flags & (CBPIR_TYF_STRUCT_C | CBPIR_TYF_PACKED | CBPIR_TYF_TRANSPARENT)) == 0 {
+            hir.diags.error("E0946", span, "cannot derive AnyBitPattern for `" + name +
+                "`: add `@repr(.c)` for a guaranteed memory layout")
+            return
+        }
+        if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 {
+            hir.diags.error("E0946", span, "cannot derive AnyBitPattern for @unique type `" + name + "`")
+            return
+        }
+        for i in 0..hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+            if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+            if !hdrv_type_is_any_bit_pattern(hir, fd.type_id, 0) {
+                hir.diags.error("E0946", span, "cannot derive AnyBitPattern for `" + name +
+                    "`: field of type `" + hdrv_type_spelling(hir, fd.type_id) + "` has invalid bit patterns")
+                return
+            }
+        }
+    } else if str_eq(short_dname, "NoPadding") {
+        if !hdrv_type_has_no_padding(hir, ctx, td.type_id, 0) {
+            hir.diags.error("E0946", span, "cannot derive NoPadding for `" + name + "`: layout contains padding")
+            return
+        }
+    } else {
+        return
+    }
+
+    let impl_id = hir_u32(hir.impls.len())
+    let trait_id = hir_resolve_trait_id(ctx, dname)
+    let trait_sym = if trait_id != HIR_NONE {
+        hir.traits.index_get(hir_i64(trait_id)).name_sym
+    } else {
+        hir.pool.intern_sym(short_dname)
+    }
+    let im = HirImplDef {
+        defining_pkg_sym: hir.module.pkg_sym,
+        def_id: impl_id,
+        trait_sym: trait_sym,
+        trait_arg_type_id: HIR_NONE,
+        trait_arg_start: 0,
+        trait_arg_len: 0,
+        target_type_id: td.type_id,
+        is_no_suspend: false,
+        is_imported: false,
+        method_start: 0,
+        method_len: 0,
+        span: span,
+    }
+    hir.impls.push(im)
+    let _ = hir.impl_head_types.insert(hir_i64(impl_id), td.type_id)
+    if trait_id != HIR_NONE {
+        let _ = hir.impl_trait_ids.insert(hir_i64(impl_id), trait_id)
+    }
+    if td.type_param_len > 0 {
+        let _ = hir.impl_type_param_lens.insert(hir_i64(impl_id), td.type_param_len)
+        if td.kind == HIR_TY_STRUCT {
+            for i in 0..hir_i64(td.field_len) {
+                let fd = hir.fields.index_get(hir_i64(td.field_start) + i)
+                if (fd.cbpir_flags & HIR_FIELD_FLAG_GHOST) != 0 { continue }
+                hdrv_layout_witness_require_params(hir, ctx, im, fd.type_id, trait_id, trait_sym, short_dname, 0)
+            }
+        } else if td.kind == HIR_TY_ENUM {
+            for vi in 0..hir_i64(td.variant_len) {
+                let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                for pi in 0..hir_i64(vd.payload_len) {
+                    let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pi)
+                    hdrv_layout_witness_require_params(hir, ctx, im, pty, trait_id, trait_sym, short_dname, 0)
+                }
+            }
+        }
+    }
 }
 
 fn hdrv_test_runner_fn(name: String) -> bool {
