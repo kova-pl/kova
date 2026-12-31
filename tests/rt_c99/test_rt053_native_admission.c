@@ -114,6 +114,55 @@ static void single_slot_dependency(void) {
     kova_credit_destroy(&g);
 }
 
+typedef struct {
+    kova_run_lease_t held[2];
+    bool ordinary, cleanup;
+} deferred_t;
+
+static void release_cleanup_credit(void *arg) {
+    deferred_t *test = arg;
+    CHECK(!test->cleanup);
+    test->ordinary = true;
+    for (unsigned i = 0; i < 2; ++i)
+        kova_credit_settle(&test->held[i], keel_monotonic_now_ns(), 0);
+}
+
+static void after_refund(void *arg) {
+    deferred_t *test = arg;
+    CHECK(test->ordinary);
+    test->cleanup = true;
+}
+
+static void deferred_cleanup(void) {
+    kova_group_shared_t state;
+    kova_resource_group_t g = policy(NULL, 1);
+    g.max_parallelism = 4;
+    CHECK(kova_credit_init(&g, &state, 0));
+    deferred_t test = {0};
+    for (unsigned i = 0; i < 2; ++i)
+        CHECK(kova_credit_reserve(&g, KOVA_CPU_CLEANUP, KOVA_CPU_CLEANUP_NS, 0, &test.held[i]));
+    keel_ws_sched_t *pool = keel_ws_sched_create(1, 2);
+    void *cleanup, *ordinary;
+    CHECK(pool && kova_sched_prepare_group(pool, NULL, &g, KEEL_CLEANUP_IO_DRAIN,
+                                          after_refund, &test, &cleanup) == KEEL_SPAWN_OK);
+    CHECK(kova_sched_prepare_group(pool, NULL, &g, 0, release_cleanup_credit, &test,
+                                   &ordinary) == KEEL_SPAWN_OK);
+    keel_sched_commit_spawn(cleanup);
+    for (;;) {
+        keel_lightlock_lock(&state.cpu.gate);
+        bool deferred = state.stats[KOVA_CPU_CLEANUP].throttle_count != 0;
+        keel_lightlock_unlock(&state.cpu.gate);
+        if (deferred) break;
+        keel_wait_spin_yield();
+    }
+    keel_sched_commit_spawn(ordinary);
+    CHECK(keel_ws_sched_wait_idle(pool, keel_monotonic_now_ns() + 2ULL * KOVA_CPU_PERIOD_NS));
+    CHECK(test.ordinary && test.cleanup && state.stats[KOVA_CPU_CLEANUP].throttle_count);
+    CHECK(!state.active_running && !state.cleanup.outstanding_ns);
+    keel_ws_sched_destroy(pool);
+    kova_credit_destroy(&g);
+}
+
 static void cleanup_under_zero_credit(void) {
     kova_group_shared_t root_state, state;
     kova_resource_group_t root = policy(NULL, 1), g = policy(&root, 2);
@@ -237,6 +286,7 @@ static void compensation(void) {
 }
 
 int main(void) {
+    deferred_cleanup();
     single_slot_dependency();
     compensation();
     admission_and_reuse();

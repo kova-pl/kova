@@ -148,17 +148,16 @@ static void throttle(kova_credit_stats_t *stats, uint64_t now, bool blocked) {
     stats->throttled = blocked;
 }
 
-bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
-                         uint64_t quantum_ns, uint64_t now, kova_run_lease_t *out) {
-    if (!group || !group->shared || !out || (unsigned)lane > KOVA_CPU_DEADLINE) return false;
+/* Called with the full path locked. A queue probe can refill but never
+ * owns a grant. Dispatch must still validate and debit atomically. */
+static uint64_t eligible_grant(credit_path_t *path, kova_cpu_lane_t lane,
+                               uint64_t quantum_ns, uint64_t now) {
     bool deadline = lane == KOVA_CPU_DEADLINE;
     kova_cpu_lane_t primary = deadline ? KOVA_CPU_ORDINARY : lane;
     uint64_t grant = quantum_ns < KOVA_CPU_MAX_NS ? quantum_ns : KOVA_CPU_MAX_NS;
     uint64_t minimum = KOVA_CPU_MIN_NS;
-    credit_path_t path;
-    path_lock(&path, group);
-    for (unsigned i = 0; i < path.count; ++i) {
-        kova_resource_group_t *g = path.nodes[i];
+    for (unsigned i = 0; i < path->count; ++i) {
+        kova_resource_group_t *g = path->nodes[i];
         bucket_t b = bucket(g, primary);
         constrain(b, now, &grant, &minimum);
         if (deadline) constrain(bucket(g, lane), now, &grant, &minimum);
@@ -166,7 +165,31 @@ bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
             atomic_load_explicit(&g->lifecycle, memory_order_acquire) == KOVA_GROUP_RETIRED)
             grant = 0;
     }
-    bool admitted = grant && grant >= minimum;
+    return grant >= minimum ? grant : 0;
+}
+
+bool kova_credit_cleanup_ready(kova_resource_group_t *group) {
+    credit_path_t path;
+    path_lock(&path, group);
+    uint64_t now = keel_monotonic_now_ns();
+    bool ready = eligible_grant(&path, KOVA_CPU_CLEANUP, KOVA_CPU_CLEANUP_NS, now) != 0;
+    for (unsigned i = 0; !ready && i < path.count; ++i) {
+        kova_credit_stats_t *stats = &path.nodes[i]->shared->stats[KOVA_CPU_CLEANUP];
+        if (!stats->throttled) throttle(stats, now, true);
+    }
+    path_unlock(&path);
+    return ready;
+}
+
+bool kova_credit_reserve(kova_resource_group_t *group, kova_cpu_lane_t lane,
+                         uint64_t quantum_ns, uint64_t now, kova_run_lease_t *out) {
+    if (!group || !group->shared || !out || (unsigned)lane > KOVA_CPU_DEADLINE) return false;
+    bool deadline = lane == KOVA_CPU_DEADLINE;
+    kova_cpu_lane_t primary = deadline ? KOVA_CPU_ORDINARY : lane;
+    credit_path_t path;
+    path_lock(&path, group);
+    uint64_t grant = eligible_grant(&path, lane, quantum_ns, now);
+    bool admitted = grant != 0;
     for (unsigned i = 0; i < path.count; ++i) {
         kova_resource_group_t *g = path.nodes[i];
         kova_credit_stats_t *stats = &g->shared->stats[lane];

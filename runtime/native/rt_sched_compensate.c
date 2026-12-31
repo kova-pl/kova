@@ -121,6 +121,7 @@ void kova_sched_compensate(void* arg) {
             }
             /* A steal is only a queue claim. A denied lease is returned to
              * ingress and must not keep an otherwise idle spare spinning. */
+            bool cleanup = !((uintptr_t)task & SL_TAG) && task->admission_lane;
             bool ran = kova_sched_dispatch_spare(&physical, task);
             spare->dispatch_envelope = NULL;
             spare->dispatch_pinned = false;
@@ -130,6 +131,9 @@ void kova_sched_compensate(void* arg) {
                 continue;
             }
             remaining = 0;
+            /* A raced cleanup denial must not delay ordinary work. The
+             * next queue probe skips all still-throttled callbacks. */
+            if (cleanup) continue;
         }
         uint64_t now = keel_monotonic_now_ns();
         if (!quiet) quiet = now;

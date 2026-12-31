@@ -52,6 +52,7 @@ void kova_credit_settle(kova_run_lease_t *lease, uint64_t now_ns, uint64_t actua
  * this owner, including on a compensation carrier. */
 keel_spawn_err_t kova_sched_prepare_group(keel_ws_sched_t *ws, keel_local_sched_t *local,
     kova_resource_group_t *group, uint8_t lane, keel_coro_fn_t fn, void *arg, void **reservation);
+bool kova_credit_cleanup_ready(kova_resource_group_t *group);
 bool kova_credit_admit(ready_task_t *task, kova_resource_group_t *group);
 void kova_credit_retire(ready_task_t *task, bool completed);
 uint64_t kova_credit_thread_cpu_ns(void);

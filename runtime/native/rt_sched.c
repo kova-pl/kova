@@ -153,6 +153,14 @@ ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head) {
     if (!atomic_load_explicit(&queue->has_tasks, memory_order_acquire)) return NULL;
     keel_lightlock_lock(&queue->gate);
     ready_task_t* task = at_head ? queue->head : queue->tail;
+    /* The cleanup queue also holds deferred callbacks. Skip them in place
+     * until settlement or refill, including on compensation carriers. */
+    ready_sched_t* deferred = NULL;
+    while (task && task->admission_lane && task->group &&
+           !kova_credit_cleanup_ready(task->group)) {
+        deferred = task->sched;
+        task = at_head ? task->next : task->prev;
+    }
     if (task) {
         if (task->prev) task->prev->next = task->next;
         else queue->head = task->next;
@@ -164,6 +172,19 @@ ready_task_t* kova_sched_ready_pop(ready_queue_t* queue, bool at_head) {
         if (!queue->head) atomic_store_explicit(&queue->has_tasks, false, memory_order_relaxed);
     }
     keel_lightlock_unlock(&queue->gate);
+    if (!task && deferred && deferred->workers) {
+        /* Refill is clock-driven. Cancel an indefinite sleep on the final
+         * worker probe, without waking the rest of the pool. Spares have
+         * their own timed wait. */
+        ws_worker_t* worker = kova_sched_active_worker();
+        if (worker && worker->sched == deferred &&
+            (deferred->num_workers > KOVA_IDLE_HIER_MAX_WORKERS ||
+             kova_sched_idle_hier_is_sleeping(deferred, worker->index))) {
+            kova_sched_idle_publish(deferred, worker, true);
+            uint32_t idle = 0;
+            kova_sched_os_wait(&idle, 0, keel_monotonic_now_ns() + KOVA_CPU_CLEANUP_NS);
+        }
+    }
     return task;
 }
 
@@ -264,6 +285,10 @@ static void ready_sched_destroy(ready_sched_t* sched) {
 }
 
 void kova_sched_park_locked(ready_sched_t* sched, uint32_t epoch, uint64_t deadline_ns) {
+    if (sched->local_obs && atomic_load_explicit(&sched->cleanup.has_tasks, memory_order_acquire)) {
+        uint64_t retry = keel_monotonic_now_ns() + KOVA_CPU_BASE_NS;
+        if (!deadline_ns || retry < deadline_ns) deadline_ns = retry;
+    }
     keel_os_mutex_unlock(&sched->admission.gate);
     kova_sched_park_wait(&sched->park, epoch, deadline_ns);
     keel_os_mutex_lock(&sched->admission.gate);
