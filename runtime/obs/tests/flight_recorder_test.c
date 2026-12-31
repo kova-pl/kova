@@ -182,6 +182,11 @@ static void test_edge_removal_during_fatal(keel_obs_shm_header_t* mapping) {
             keel_obs_flight_comutex(&locks[1], 4, KEEL_FLIGHT_MUTEX_ACQUIRE);
             keel_obs_flight_comutex(&locks[1], 5, KEEL_FLIGHT_MUTEX_WAIT);
             flight_collect_edges();
+            assert(mapping->lock_edge_count == 0);
+            keel_obs_flight_comutex(&locks[0], 2, KEEL_FLIGHT_MUTEX_PARK);
+            keel_obs_flight_comutex(&locks[0], 3, KEEL_FLIGHT_MUTEX_PARK);
+            keel_obs_flight_comutex(&locks[1], 5, KEEL_FLIGHT_MUTEX_PARK);
+            flight_collect_edges();
             assert(mapping->lock_edge_count == 3);
 
             assert(!observe_fatal_guard(guards[guard], memory_order_acquire));

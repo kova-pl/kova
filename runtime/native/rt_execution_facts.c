@@ -214,6 +214,8 @@ void kova_execution_phase_v2(uintptr_t task, uint64_t incarnation, KovaExecution
     if (!slot) return;
     KovaExecutionMeter* m = slot->meter;
     if (next == KOVA_RUNNING && slot->deferred) next = KOVA_CLEANUP;
+    if (next == KOVA_CLEANUP && m->phase != KOVA_CLEANUP && m->phase != KOVA_DROP)
+        obs_runtime_event(OBS_CLEANUP, slot->generation, 0, 0, 0, 0);
     bool wall = waiting(m->phase) || waiting(next);
     bool thread = (m->phase && !waiting(m->phase)) || (next && !waiting(next));
     uint64_t cpu = thread ? sample(true) : UINT64_MAX;
@@ -250,6 +252,8 @@ void kova_execution_free(struct sl_task_view* task) {
 static void deferred_cleanup(uintptr_t task, bool entering) {
     Slot* slot = lookup(task, false);
     if (!slot) return;
+    if (entering && !slot->deferred)
+        obs_runtime_event(OBS_CLEANUP, slot->generation, 0, 0, 0, 0);
     slot->deferred = entering;
     KovaExecutionMeter* m = slot->meter;
     // Drop already includes cleanup. Keep its narrower interval intact.

@@ -182,3 +182,133 @@ void obs_transfer(uint16_t index, uint32_t victim, uint32_t thief, uint32_t ordi
     e.flags |= OBS_TERMINAL | OBS_WIN;
     obs_edge(OBS_STEAL + 1, &d->id, victim, thief, e);
 }
+
+void obs_operation(uint16_t kind, uint64_t resource, uint64_t ticket, uint64_t task,
+                   uint64_t a, uint64_t b, uint64_t aux, uint16_t detail, uint16_t outcome) {
+    if (!resource || !kova_obs_active()) return;
+    obs_identity_v3_t id = obs_task_identity(task, keel_obs_task_envelope_current());
+    obs_extension_v3_t e = {.op_ticket=ticket, .resource_id=resource, .resource_incarnation=resource,
+        .aux=aux, .detail=detail, .flags=OBS_RESOURCE | OBS_TICKET};
+    if (kind & 1) {
+        e.flags |= OBS_TERMINAL;
+        if (outcome == OBS_OK) e.flags |= OBS_WIN;
+        if (outcome == OBS_CANCELED) e.flags |= OBS_CANCELLED;
+    }
+    obs_edge(kind, &id, a, b, e);
+}
+
+/* A collision loses evidence only. No callbacks while a bucket is reserved.
+ * Entries store values only, including when a task resumes on another worker. */
+typedef struct {
+    uint64_t resource, task, ticket, started, hold, owner;
+    uint16_t kind, detail;
+} obs_interval_t;
+typedef struct {
+    atomic_bool busy;
+    obs_interval_t ways[4];
+} obs_interval_bucket_t;
+static obs_interval_bucket_t intervals[4096];
+
+static bool interval(uint16_t kind, uint64_t resource, uint64_t task, bool start,
+                     obs_interval_t* data) {
+    obs_interval_bucket_t* b = &intervals[(resource ^ task ^ (task >> 32)) % 4096];
+    bool available = false;
+    if (!atomic_compare_exchange_strong(&b->busy, &available, true)) return false;
+    obs_interval_t* empty = NULL;
+    bool emit = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        obs_interval_t* v = &b->ways[i];
+        if (!v->kind) empty = v;
+        if (v->kind != kind || v->resource != resource || v->task != task) continue;
+        if (!start) {
+            *data = *v;
+            v->kind = 0;
+            emit = true;
+        }
+        empty = NULL;
+        break;
+    }
+    if (start && empty) {
+        data->kind = kind;
+        data->resource = resource;
+        data->task = task;
+        data->ticket = obs_next_incarnation();
+        *empty = *data;
+        emit = true;
+    }
+    atomic_store(&b->busy, false);
+    return emit;
+}
+
+void obs_episode(uint16_t kind, uint64_t resource, uint64_t task,
+                 uint64_t bytes, uint64_t budget, uint16_t detail) {
+    bool start = !(kind & 1);
+    if (!resource || (start && !kova_obs_active())) return;
+    uint64_t now = keel_monotonic_now_ns();
+    obs_interval_t data = {.started=now, .detail=detail};
+    bool arena = (kind & ~1) == OBS_ARENA;
+    if (!interval(kind & ~1, resource, arena ? 0 : task, start, &data)) return;
+    uint64_t elapsed = now >= data.started ? now - data.started : 0;
+    if (arena) {
+        obs_operation(kind, resource, data.ticket, task, bytes, budget, elapsed, detail, OBS_OK);
+    } else {
+        obs_operation(kind, resource, data.ticket, task, resource, elapsed, bytes, data.detail, OBS_OK);
+    }
+}
+
+/* Address is a private lookup key only. INIT replaces the entire lease. */
+typedef struct {
+    atomic_bool busy;
+    struct { uintptr_t key; uint64_t resource, generation, hold, owner; } ways[4];
+} obs_mutex_bucket_t;
+static obs_mutex_bucket_t mutexes[16384];
+
+void obs_mutex(uintptr_t key, uint64_t task, uint64_t generation, uint32_t site,
+               int action, uint64_t wait) {
+    if (!key || !kova_obs_active()) return;
+    obs_mutex_bucket_t* b = &mutexes[((key >> 3) ^ (key >> 17)) % 16384];
+    bool available = false;
+    if (!atomic_compare_exchange_strong(&b->busy, &available, true)) return;
+    unsigned i = 0, empty = 4;
+    for (; i < 4 && b->ways[i].key != key; ++i)
+        if (!b->ways[i].owner) empty = i;
+    if (i == 4) i = empty;
+    if (i == 4) {
+        atomic_store(&b->busy, false);
+        return;
+    }
+    if (action == 4 || b->ways[i].key != key || (generation && b->ways[i].generation != generation)) {
+        b->ways[i].key = key;
+        b->ways[i].resource = obs_next_incarnation();
+        b->ways[i].generation = generation;
+        b->ways[i].hold = b->ways[i].owner = 0;
+    }
+    uint64_t resource = b->ways[i].resource;
+    obs_interval_t data = {.owner=b->ways[i].owner, .hold=b->ways[i].hold,
+                           .started=wait, .detail=generation ? 2 : 1};
+    if (action == 0) {
+        b->ways[i].owner = task;
+        b->ways[i].hold = obs_next_incarnation();
+    } else if (action == 3) {
+        b->ways[i].owner = b->ways[i].hold = 0;
+    }
+    atomic_store(&b->busy, false);
+    if (action == 4) return;
+    obs_identity_v3_t id = obs_task_identity(task, keel_obs_task_envelope_current());
+    if (action != 2)
+        obs_runtime_event(action == 0 ? 0x100a : action == 1 ? 0x1009 : 0x100b,
+                          task, site, resource, generation, 0);
+    obs_extension_v3_t e = {.resource_id=resource, .resource_incarnation=resource, .flags=OBS_RESOURCE};
+    if (action != 3) {
+        if (!task || !interval(OBS_LOCK, resource, task, action == 1, &data)) return;
+        e.op_ticket = data.ticket;
+        e.wait_gen = data.started ? data.started : data.ticket;
+        e.flags |= OBS_TICKET | OBS_WAIT;
+        if (action != 1) e.flags |= OBS_TERMINAL | (action == 0 ? OBS_WIN : OBS_CANCELLED);
+    }
+    e.aux = data.owner;
+    e.detail = data.detail;
+    if (data.owner) e.flags |= OBS_OWNER;
+    uint16_t kind = action == 3 ? OBS_RELEASE : action == 2 ? OBS_RETIRE : OBS_LOCK + (action == 0);
+    obs_edge(kind, &id, data.hold, data.owner, e);
+}

@@ -74,4 +74,12 @@ void obs_dequeue(uint16_t index);
 void obs_transfer(uint16_t index, uint32_t victim, uint32_t thief, uint32_t ordinal, uint16_t method);
 void obs_sl_enqueue(void* task, uint64_t admission, uint16_t reason);
 void obs_sl_dequeue(void* task);
+
+enum { OBS_OK, OBS_CANCELED, OBS_FAILED };
+void obs_operation(uint16_t kind, uint64_t resource, uint64_t ticket, uint64_t task,
+                   uint64_t a, uint64_t b, uint64_t aux, uint16_t detail, uint16_t outcome);
+void obs_episode(uint16_t kind, uint64_t resource, uint64_t task,
+                 uint64_t bytes, uint64_t budget, uint16_t detail);
+void obs_mutex(uintptr_t key, uint64_t task, uint64_t generation, uint32_t site,
+               int action, uint64_t wait);
 #endif

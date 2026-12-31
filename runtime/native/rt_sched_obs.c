@@ -5,6 +5,9 @@
 
 extern bool kova_obs_active(void);
 #include "obs_runtime_hooks.h"
+#if defined(__linux__)
+#include "flight_recorder.h"
+#endif
 
 bool kova_sched_obs_init(keel_sched_obs_worker_t* worker, ready_sched_t* sched, uint32_t id) {
     worker->sched = sched;
@@ -479,9 +482,13 @@ static void ready_task_parked(void* owner) {
     kova_sched_phase_locked(task, kind == KEEL_OBS_WAIT_IO || kind == KEEL_OBS_WAIT_CHANNEL ? kind : KEEL_OBS_WAIT_PARKED);
     task->progress.since_mono_ns = keel_monotonic_now_ns();
     kova_sched_obs_publish(task);
+#if defined(__linux__)
+    if (obs_kind == KEEL_OBS_WAIT_LOCK && resource_addr && keel_obs_flight_lock_tracking())
+        keel_obs_flight_comutex((const void*)resource_addr, task_id, KEEL_FLIGHT_MUTEX_PARK);
+#endif
     if (kova_obs_active() && task_id) {
         if (obs_kind == KEEL_OBS_WAIT_LOCK && resource_addr) {
-            obs_runtime_event(0x1009, task_id, 0, target_id, wait_gen, 0);
+            obs_mutex(resource_addr, task_id, 0, 0, 1, wait_gen);
         }
         obs_runtime_event(0x1003, task_id, 0, target_id, wait_gen, obs_kind);
     }

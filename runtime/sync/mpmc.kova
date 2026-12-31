@@ -2,6 +2,7 @@
 // publication and reuse remain distinct even at capacity one.
 package rt.sync.mpmc
 
+import rt.sync.obs.{kova_obs_enabled, kova_obs_owner, kova_obs_generation, obs_operation}
 import rt.atomic.{atomic_cmpxchg_weak_u64_raw, kova_atomic_cmpxchg_weak_u64_relaxed_failure,
                   atomic_load_u32, atomic_load_u64, atomic_store_u32, atomic_store_u64}
 import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_mutex_lock, keel_os_mutex_unlock}
@@ -44,10 +45,10 @@ struct KovaChannelHeader {
 struct KovaChannelCursor { position: u64 }
 
 @repr(.c, align: 64)
-struct KovaChannelClosed { closed: u32 }
+struct KovaChannelClosed { closed: u32, incarnation: u64 }
 
 @repr(.c, align: 64)
-struct KovaChannelSlot { sequence: u64, value: i64 }
+struct KovaChannelSlot { sequence: u64, value: i64, detail: u64 }
 
 @repr(.c)
 struct KovaChannelQueue { head: usize, tail: usize, count: usize }
@@ -135,6 +136,30 @@ fn slot_for(r: Ring, position: u64) -> usize {
     return r.slots + builtin.lossy_to[usize](position & r.mask) * (builtin.size_of[KovaChannelSlot]() as usize)
 }
 
+// The position belongs to the producer until publication and to the
+// consumer until recycling. The generation distinguishes successive wraps.
+fn observe_slot(ch: usize, r: Ring, slot: usize, position: u64, send: bool, permit: bool) {
+    if send { atomic_store_u64(slot + 16, if permit { 3 } else { 1 }, .Relaxed) }
+    if !kova_obs_enabled() { return }
+    let gen = atomic_load_u64(kova_channel_closed_cell(ch) + 8, .Relaxed)
+    let detail = builtin.lossy_to[u16](atomic_load_u64(slot + 16, .Relaxed))
+    unsafe {
+        obs_operation(if send { 0x110e } else { 0x110f }, gen, position, kova_obs_owner(),
+            position, r.capacity, position / r.size + 1, detail, 0)
+    }
+}
+
+pub fn observe_direct(ch: usize) {
+    if !kova_obs_enabled() { return }
+    let gen = atomic_load_u64(kova_channel_closed_cell(ch) + 8, .Relaxed)
+    let ticket = kova_obs_generation() | PERMITS_ACTIVE_BIT
+    let capacity = mpmc_ring(ch).capacity
+    unsafe {
+        obs_operation(0x110e, gen, ticket, 0, 0, capacity, ticket, 2, 0)
+        obs_operation(0x110f, gen, ticket, 0, 0, capacity, ticket, 2, 0)
+    }
+}
+
 fn store_value(slot: usize, value: i64) {
     unsafe {
         let cell = ptr.from_addr[*mut i64](slot + builtin.size_of[u64]() as usize)
@@ -178,6 +203,7 @@ pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
     if ch == 0 { return 0 }
     unsafe {
         let _cleared = memset(ch, 0, prefix)
+        atomic_store_u64(kova_channel_closed_cell(ch) + 8, kova_obs_generation(), .Relaxed)
         let gate = keel_os_mutex_create()
         if builtin.addr(gate) == 0 {
             channel_free(ch)
@@ -257,6 +283,7 @@ fn mpmc_publish_inner(ch: usize, value: i64, permitted: bool, reject_permits: bo
         if difference == 0 {
             if atomic_cmpxchg_weak_u64_raw(cursor, head, head.wrapping_add(2), 0) {
                 store_value(slot, value)
+                observe_slot(ch, r, slot, position, true, permitted)
                 atomic_store_u64(slot, (position << 1) | 1, .SeqCst)
                 return true
             }
@@ -291,6 +318,7 @@ fn pop(ch: usize, r: Ring, out: usize) -> Pop {
                         ptr_store[i64](builtin.lossy_to[i64](out), 0, value)
                     }
                 }
+                observe_slot(ch, r, slot, position, false, false)
                 atomic_store_u64(slot, position.wrapping_add(r.size) << 1, .SeqCst)
                 return Pop { taken: true, position: position }
             }
@@ -368,6 +396,7 @@ pub fn mpmc_claim_direct(ch: usize, value: i64) -> i32 {
     if !atomic_cmpxchg_weak_u64_raw(enqueue, head, head.wrapping_add(2), 0) { return 0 }
     if !kova_atomic_cmpxchg_weak_u64_relaxed_failure(dequeue, position, position.wrapping_add(1), .AcqRel) {
         store_value(slot, value)
+        observe_slot(ch, r, slot, position, true, false)
         atomic_store_u64(slot, (position << 1) | 1, .SeqCst)
         return 1
     }

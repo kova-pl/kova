@@ -35,7 +35,7 @@ typedef struct {
     _Atomic unsigned registered;
     _Atomic uint64_t lock_tracking_overflow;
     obs_lock_cell_t cells[65536];
-    _Atomic uint64_t waits[FLIGHT_WAITS];
+    _Atomic uint64_t waits[FLIGHT_WAITS], parked[FLIGHT_WAITS], waiter[FLIGHT_WAITS];
     obs_lock_lifecycle_t graph[FLIGHT_WAITS];
     flight_queue_t queues[];
 } flight_registry_t;
@@ -531,20 +531,29 @@ static void flight_track(flight_registry_t* r, uintptr_t key, uint64_t task,
     if (!c) { flight_loss(r); return; }
     obs_lock_lifecycle_t e = {.mono_ns=flight_monotonic_now(), .task_id=task, .task_incarnation=task,
         .resource_id=(uint64_t)(c - r->cells) + 1, .action=action, .site_id=site};
-    if (action == KEEL_FLIGHT_MUTEX_WAIT || action == KEEL_FLIGHT_MUTEX_RETIRE) {
+    if (action == KEEL_FLIGHT_MUTEX_WAIT || action == KEEL_FLIGHT_MUTEX_RETIRE ||
+        action == KEEL_FLIGHT_MUTEX_PARK) {
         if (!task) return;
         _Atomic uint64_t* wait = &r->waits[task % FLIGHT_WAITS];
+        unsigned index = task % FLIGHT_WAITS;
+        if (action != KEEL_FLIGHT_MUTEX_WAIT && r->waiter[index] != task) return;
         if (action == KEEL_FLIGHT_MUTEX_RETIRE) {
             e.wait_gen = atomic_exchange(wait, 0);
             if (e.wait_gen) flight_enqueue(r, e);
             return;
         }
+        if (action == KEEL_FLIGHT_MUTEX_PARK) {
+            e.wait_gen = *wait;
+            if (!e.wait_gen) return;
+            r->parked[index] = e.wait_gen;
+            flight_enqueue(r, e);
+            return;
+        }
         if (!flight_held(c, key, &e) || (generation && e.resource_gen != generation) ||
             (expected && expected != e.observed_owner)) return;
         e.wait_gen = flight_next_id();
+        r->waiter[index] = task;
         atomic_store(wait, e.wait_gen);
-        flight_enqueue(r, e);
-        e.action = KEEL_FLIGHT_MUTEX_PARK;
         flight_enqueue(r, e);
         return;
     }
@@ -580,7 +589,6 @@ static void flight_track(flight_registry_t* r, uintptr_t key, uint64_t task,
     c->state = acquire ? OBS_LOCK_HELD : OBS_LOCK_FREE;
     c->version = v + 2;
     if (!init) flight_enqueue(r, e);
-
 }
 
 bool keel_obs_flight_lock_tracking(void) {
@@ -597,7 +605,6 @@ bool keel_obs_flight_lock_wait(const keel_mutex_holder64_t* lock, uint64_t waite
         flight_track(w->registry, (uintptr_t)lock, waiter, action, site, lock->resource_gen, *owner);
     flight_unpin(w);
     return true;
-
 }
 
 void keel_obs_flight_comutex(const void* lock, uint64_t task, keel_flight_mutex_action_t action) {
@@ -628,8 +635,9 @@ static void flight_collect_edges(void) {
         unsigned head = atomic_load_explicit(&q->head, memory_order_acquire);
         while (tail != head) {
             obs_lock_lifecycle_t e = q->events[tail++ % 256];
-            if (e.action == KEEL_FLIGHT_MUTEX_PARK)
-                r->graph[e.task_id % FLIGHT_WAITS] = e;
+            unsigned index = e.task_id % FLIGHT_WAITS;
+            if (e.action == KEEL_FLIGHT_MUTEX_WAIT && r->waits[index] == e.wait_gen)
+                r->graph[index] = e;
         }
         atomic_store_explicit(&q->tail, tail, memory_order_release);
     }
@@ -647,12 +655,13 @@ static void flight_collect_edges(void) {
         if (!e->wait_gen) continue;
         obs_lock_cell_t* c = &r->cells[e->resource_id - 1];
         obs_lock_lifecycle_t held;
-        if (r->waits[i] != e->wait_gen || !flight_held(c, c->key, &held) ||
+        if (r->waits[i] != e->wait_gen || r->waiter[i] != e->task_id || !flight_held(c, c->key, &held) ||
             held.resource_gen != e->resource_gen || held.hold_gen != e->hold_gen ||
             held.observed_owner != e->observed_owner) {
             *e = (obs_lock_lifecycle_t){0};
             continue;
         }
+        if (r->parked[i] != e->wait_gen) continue;
         if (hdr->lock_edge_count < KEEL_OBS_MAX_LOCK_EDGES)
             hdr->lock_edges[hdr->lock_edge_count++] = (keel_obs_shm_lock_edge_t){
                 .valid=1, .resource_id=(uint32_t)e->resource_id, .hold_site_id=c->hold_site,
@@ -663,7 +672,6 @@ static void flight_collect_edges(void) {
     flight_release_fatal();
 done:
     pthread_mutex_unlock(&flight_lock);
-
 }
 
 #if defined(KEEL_FLIGHT_TASK_CAUSAL)
