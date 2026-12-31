@@ -91,7 +91,7 @@ class Verification(unittest.TestCase):
         self.assertTrue(COMPILER, "Set KOVA_BIN to the Stage-1 compiler")
         env = dict(os.environ, KOVA_SOURCE_ROOT=str(ROOT), KOVA_STD_DIR=str(STD))
         proc = subprocess.run(
-            [COMPILER, "verify", "--json", *options, str(path)],
+            [COMPILER, "verify", "--json", "--timeout-ms", "30000", *options, str(path)],
             cwd=ROOT, env=env, capture_output=True, encoding="utf-8", timeout=280,
         )
         try:

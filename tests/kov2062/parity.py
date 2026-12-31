@@ -99,19 +99,22 @@ def check_pir(path):
 
 def check_windows_emissions(log):
     records = re.findall(r"^kova cgu emit pkg=(\S+) backend=(\S+)", log, re.M)
-    reasons = {"main": "record", "std.ffi": "out_i64"}
-    assert {"std.cmp", *reasons} <= {pkg for pkg, _ in records}, log
+    # Only these definitions still require LLVM's COFF COMDAT support.
+    fallback = {"main": "record", "std.ffi": "out_i64"}
+    assert ("std.cmp", "direct-x86_64") in records, log
+    assert fallback.keys() <= {pkg for pkg, _ in records}, log
     expected = Counter()
     for pkg, backend in records:
         if backend == "direct-x86_64":
             continue
-        assert backend == "llvm" and pkg in reasons, log
-        expected[pkg, f"direct_x86_64_fallback: Win64 COFF weak_odr COMDAT in {reasons[pkg]}"] += 1
+        assert backend == "llvm" and pkg in fallback, log
+        reason = f"direct_x86_64_fallback: Win64 COFF weak_odr COMDAT in {fallback[pkg]}"
+        expected[pkg, reason] += 1
 
-    # Timings and fallback diagnostics can interleave across CGUs of one package.
-    actual = re.findall(r"^kova direct-x86_64 fallback pkg=(\S+): (.*)$", log, re.M)
-    assert Counter(actual) == expected, log
-    for pkg, reason in actual:
+    # Diagnostics can interleave across CGUs. Require one reason per LLVM emission.
+    reasons = re.findall(r"^kova direct-x86_64 fallback pkg=(\S+): (.*)$", log, re.M)
+    assert Counter(reasons) == expected, log
+    for pkg, reason in reasons:
         print("UNCOVERED direct-strict", pkg, reason)
 
 

@@ -54,7 +54,7 @@ class GateTests(unittest.TestCase):
 
     def commit(self) -> str:
         self.git("add", ".")
-        self.git("commit", "-qm", "fixture")
+        self.git("-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD")
 
     def run_gate(self, *args: str) -> tuple[int, dict]:

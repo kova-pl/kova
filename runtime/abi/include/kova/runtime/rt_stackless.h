@@ -254,6 +254,12 @@ keel_coro_frame_hdr_t* keel_sl_upgradable_rwlock_upgrade_wait_init(keel_task_ctx
                                                                    void* cancel, int64_t deadline, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_completion_wait_init(keel_task_ctx_t* ctx, void* completion, void* cancel,
                                                     int64_t deadline, int32_t* out);
+keel_coro_frame_hdr_t* keel_sl_sync_wait_resource_init(keel_task_ctx_t* ctx, uintptr_t owner,
+                                                       uintptr_t callback, uintptr_t first,
+                                                       uintptr_t second, uintptr_t third,
+                                                       void* cancel, int64_t deadline,
+                                                       bool fast, bool lock_wait, bool pin_data,
+                                                       int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_shutdown_wait_init(keel_task_ctx_t* ctx, void* shutdown, void* cancel,
                                                   int64_t deadline, int32_t* out);
 keel_coro_frame_hdr_t* keel_sl_oneshot_i64_recv_wait_init(keel_task_ctx_t* ctx, void* ch, int64_t* value_out,

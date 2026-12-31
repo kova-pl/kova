@@ -166,7 +166,8 @@ fn patch_u32(b: DomainBytes, at: i64, v: u64) {
     let _ = b.set(at + 2, builtin.lossy_to[u8]((v >> 16) & 0xff))
     let _ = b.set(at + 3, builtin.lossy_to[u8]((v >> 24) & 0xff))
 }
-fn push_uleb(b: DomainBytes, mut v: u64) {
+fn push_uleb(b: DomainBytes, v: u64) {
+    let mut v = v
     while true {
         let mut byte = v & 0x7f
         v >>= 7
@@ -175,7 +176,8 @@ fn push_uleb(b: DomainBytes, mut v: u64) {
         if v == 0 { break }
     }
 }
-fn push_sleb(b: DomainBytes, mut v: i64) {
+fn push_sleb(b: DomainBytes, v: i64) {
+    let mut v = v
     while true {
         let mut byte = v & 0x7f
         v >>= 7

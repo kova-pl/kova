@@ -27,7 +27,14 @@ int keel_pal_fs_stat(int64_t fd, const char *name, keel_pal_fs_info *out);
 keel_pal_fs_info keel_pal_fs_info_at(int64_t fd, const char *name);
 int keel_pal_fs_errno(void);
 int keel_pal_fs_getpath(int64_t fd, char path[1024]);
-int keel_pal_fs_exchange(int64_t parent, const char *stage, const char *target);
+/* Windows returns the backup name in stage (39 bytes) on success or
+ * negative (original displaced, restore failed). On positive failure an
+ * empty stage indicates that held was consumed and cleanup attempted. */
+#ifdef _WIN32
+int keel_pal_fs_restore_missing(int64_t parent, const char *backup, const char *target,
+                                uint64_t device, uint64_t inode);
+#endif
+int keel_pal_fs_exchange_held(int64_t parent, int64_t held, char *stage, const char *target);
 int keel_pal_fs_sync(int64_t fd, int kind);
 int keel_pal_fs_append_mode(int64_t fd, bool append);
 int keel_pal_fs_clone(int64_t fd, int64_t parent, const char *name);

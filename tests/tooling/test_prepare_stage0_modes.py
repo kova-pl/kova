@@ -17,9 +17,10 @@ class BootstrapSourceModesTest(unittest.TestCase):
     def assert_seed_0_5_0_staging(self, staged, *, operator_equality):
         workspace = Path("std/sys/workspace/workspace.kova")
         source = (staged / workspace).read_text(encoding="utf-8")
-        self.assertIn("return BuildManifest { lint: None,", source)
-        self.assertEqual(source.replace(" lint: None,", "", 1),
-                         (ROOT / workspace).read_text(encoding="utf-8"))
+        # The 0.5.2 manifest already supplies the default. Staging must
+        # preserve the constructor, including the single lint initializer.
+        self.assertEqual(source.count("lint: None"), 1)
+        self.assertEqual(source, (ROOT / workspace).read_text(encoding="utf-8"))
         for name in ("compiler/kova_s1.kova", "runtime/atomic.kova"):
             self.assertEqual((staged / name).read_bytes(), (ROOT / name).read_bytes())
         for name, original, adapted in (
@@ -27,9 +28,7 @@ class BootstrapSourceModesTest(unittest.TestCase):
             ("std/fs/mem/mem.kova", b".name.eq(name.as_bytes())", b".name.eq_slice(name.as_bytes())"),
             ("std/compress/lz4.kova", b"out.eq(expected)", b"out.eq_slice(expected)"),
         ):
-            expected = (ROOT / name).read_bytes()
-            if operator_equality:
-                expected = expected.replace(original, adapted)
+            expected = (ROOT / name).read_bytes().replace(original, adapted)
             self.assertEqual((staged / name).read_bytes(), expected, name)
         self.assertTrue((staged / "rt/atomic.kova").is_file())
         self.assertTrue((staged / "stage1/kova_s1.kova").is_file())
@@ -52,7 +51,7 @@ class BootstrapSourceModesTest(unittest.TestCase):
         self.assertIn("let start: fn(i64) -> void", task_source)
         self.assertIn("body: @no_suspend fn() -> T", task_source)
         self.assertIn("@scoped(body)", task_source)
-        self.assertEqual(task_source.count("let _ = move body; return Err(SpawnErr."), 4)
+        self.assertEqual(task_source.count("let _ = move body; return Err(SpawnErr."), 6)
         admission = (staged / "std/task/admission.kova").read_text(encoding="utf-8")
         self.assertNotIn("if pressure > 0\n        &&", admission)
         keys = (staged / "std/collections/key.kova").read_text(encoding="utf-8")
@@ -143,6 +142,8 @@ class BootstrapSourceModesTest(unittest.TestCase):
                 self.assertNotIn("import std.time.{Duration}", (seed / path).read_text(encoding="utf-8"))
             self.assertIn("defer lines.destroy()", (seed / "compiler/driver_doc_render.kova").read_text(encoding="utf-8"))
             self.assertIn("defer lines.drop()", (native / "compiler/driver_doc_render.kova").read_text(encoding="utf-8"))
+            self.assertIn("let candidate_buf = Bytes.create() catch { continue }",
+                          (seed / "compiler/lint/autofix.kova").read_text(encoding="utf-8"))
             obs_server = (seed / "compiler/obs_server.kova").read_text(encoding="utf-8")
             self.assertIn("payload: Bytes.create() catch { return None }", obs_server)
             self.assertNotIn("Bytes.new()", obs_server)

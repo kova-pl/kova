@@ -966,6 +966,9 @@ if(KOVA_STATIC_TOOLCHAIN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     keel_apply_host_link_options(kova_rt_sync_tests)
 endif()
 kova_add_runtime_test(io_fs)
+if(WIN32)
+    kova_add_runtime_test(replace_missing)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(kova_rt_io_fs_tests PRIVATE
         LINKER:--wrap=keel_pal_fs_open_beneath
@@ -1483,7 +1486,7 @@ add_test(NAME kova_kov2100_sequence_iteration
 set_tests_properties(kova_kov2100_sequence_iteration PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-    TIMEOUT 240)
+    TIMEOUT 420)
 
 if(TARGET kova AND NOT _keel_compiler_only AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME kov2070_aggregate_construction

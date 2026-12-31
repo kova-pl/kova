@@ -10,7 +10,7 @@ import rt.fs.root.{acquire_handle, release_handle, root_of}
 import rt.fs.beneath.{Root}
 import rt.fs.views.{
     BUSY, CLOSED, DENIED, FS_WRITE, INVALID, LIMIT, MISSING, OK, OTHER, PathView, READ_ONLY,
-    FS_READ, c_path, free, memcmp, strlen, keel_cap_require, load, malloc, store, strcmp,
+    FS_READ, c_path, free, memcmp, strlen, keel_cap_require, load, malloc, memcpy, store, strcmp,
 }
 import rt.fs.walk.{Walk, confined, kind, walk, walk_close}
 
@@ -243,13 +243,35 @@ pub fn write_atomic(fs: usize, readonly: bool, path: PathView, data: usize, size
 }
 
 @no_suspend
-extern "C" fn keel_pal_fs_exchange(parent: i64, stage: usize, target: usize) -> i32
+extern "C" fn keel_pal_fs_exchange_held(parent: i64, held: i64, stage: usize, target: usize) -> i32
+
+// Windows consumes the exclusive handle and updates temp.name to the
+// retained backup. A reverse replacement must still target the live path.
+@cfg(target_os: "windows")
+fn published_info(at: Walk, _temp: Temporary) -> Info { return info(at.parent, at.leaf) }
+@cfg(target_family: "unix")
+fn published_info(_at: Walk, temp: Temporary) -> Info { return info(temp.fd, 0) }
+
+@cfg(target_os: "windows")
+fn restore_displaced(at: Walk, temp: Temporary) -> i32 {
+    return unsafe { keel_pal_fs_exchange_held(at.parent, -1, temp.name, at.leaf) }
+}
+@cfg(target_family: "unix")
+fn restore_displaced(at: Walk, temp: Temporary) -> i32 {
+    return unsafe { keel_pal_fs_exchange_held(at.parent, temp.fd, at.leaf, temp.name) }
+}
+
+@cfg(target_os: "windows")
+fn release_published(temp: Temporary) { unsafe { free(temp.name) } }
+@cfg(target_family: "unix")
+fn release_published(temp: Temporary) { release_temp(temp) }
 
 // An exchange can change ctime. If the first post-exchange stat fails,
 // rollback must still check the staged identity, mode, mtime and bytes.
 struct CheckedSnapshot {
     state: Info,
     pending_stat: bool,
+    backup_name: usize,
 }
 
 pub fn snapshot(fs: usize, path: PathView) -> usize {
@@ -258,9 +280,11 @@ pub fn snapshot(fs: usize, path: PathView) -> usize {
     defer close_fd(fd)
     let state = info(fd, 0)
     if state.kind != 1 { return 0 }
-    let address = unsafe { malloc(builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())) }
+    // Reserve the recovery name inline so a failed exchange needs no allocation.
+    let size = builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())
+    let address = unsafe { malloc(size + TEMP_FILE_BYTES) }
     if address != 0 {
-        store[CheckedSnapshot](address, CheckedSnapshot { state: state, pending_stat: false })
+        store[CheckedSnapshot](address, CheckedSnapshot { state: state, pending_stat: false, backup_name: 0 })
     }
     return address
 }
@@ -297,6 +321,15 @@ fn entry_status(at: Walk, name: usize, expected: Info, text: usize, exchanged: b
     return if version(first, last) && first.changed == last.changed { OK } else { BUSY }
 }
 
+@cfg(target_os: "windows")
+@no_suspend
+extern "C" fn keel_pal_fs_restore_missing(parent: i64, backup: usize, target: usize, device: u64, inode: u64) -> i32
+
+@cfg(target_family: "unix")
+fn keel_pal_fs_restore_missing(_parent: i64, _backup: usize, _target: usize, _device: u64, _inode: u64) -> i32 {
+    return UNSUPPORTED
+}
+
 pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize, after: usize) -> i32 {
     if address == 0 || before == 0 || after == 0 { return INVALID }
     if !unsafe { keel_cap_require(FS_READ) } { return DENIED }
@@ -304,12 +337,24 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
     defer walk_close(at)
     let saved = load[CheckedSnapshot](address)
     let expected = saved.state
+    if saved.backup_name != 0 {
+        // Guarded rollback reverses the arguments, so after is the original.
+        if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
+        if kind(at) != -MISSING { return BUSY }
+        let verified = entry_status(at, saved.backup_name, expected, after, true)
+        if verified != OK { return verified }
+        let restored = unsafe {
+            keel_pal_fs_restore_missing(at.parent, saved.backup_name, at.leaf, expected.device, expected.inode)
+        }
+        if restored != OK { return restored }
+        store[CheckedSnapshot](address, CheckedSnapshot { state: expected, pending_stat: true, backup_name: 0 })
+        return sync_parent_dir_fd(at.parent)
+    }
     let mut status = entry_status(at, at.leaf, expected, before, saved.pending_stat)
     if status != OK { return status }
     if unsafe { strcmp(before, after) } == 0 { return OK }
     if !unsafe { keel_cap_require(FS_WRITE) } { return DENIED }
     let temp = create_temporary(at, at.leaf, true) catch error { return error }
-    defer release_temp(temp)
     status = transfer(temp.fd, 0, after, unsafe { strlen(after) }, true, 0)
     // Restore access permissions after writing and before syncing the inode.
     // Never propagate set-id bits to replacement content.
@@ -321,19 +366,32 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
     if status == OK { status = entry_status(at, at.leaf, expected, before, saved.pending_stat) }
     if status == OK { status = entry_status(at, temp.name, staged, after, false) }
     if status == OK { status = verify_temp(at, temp) }
-    if status == OK { status = unsafe { keel_pal_fs_exchange(at.parent, temp.name, at.leaf) } }
-    if status != OK {
+    if status == OK { status = unsafe { keel_pal_fs_exchange_held(at.parent, temp.fd, temp.name, at.leaf) } }
+    if status > OK {
+        if load[u8](temp.name) == 0 {
+            release_published(temp)
+            return status
+        }
         let _ = discard(at, temp)
+        release_temp(temp)
+        return status
+    }
+    defer release_published(temp)
+
+    if status < OK {
+        // ReplaceFileW displaced the original and immediate restoration failed.
+        let name = address + builtin.lossy_to[usize](builtin.size_of[CheckedSnapshot]())
+        unsafe { let _ = memcpy(name, temp.name, TEMP_FILE_BYTES) }
+        store[CheckedSnapshot](address, CheckedSnapshot { state: expected, pending_stat: true, backup_name: name })
         return status
     }
 
-    // A negative status tells fix_publish to include this file in guarded
-    // rollback. Record what we published before any fallible operation.
-    store[CheckedSnapshot](address, CheckedSnapshot { state: staged, pending_stat: true })
-    let live = info(temp.fd, 0)
+    // Record the published identity before any fallible operation.
+    store[CheckedSnapshot](address, CheckedSnapshot { state: staged, pending_stat: true, backup_name: 0 })
+    let live = published_info(at, temp)
     if live.kind < 0 { return -OTHER }
     if !version(staged, live) { return -BUSY }
-    store[CheckedSnapshot](address, CheckedSnapshot { state: live, pending_stat: false })
+    store[CheckedSnapshot](address, CheckedSnapshot { state: live, pending_stat: false, backup_name: 0 })
     status = entry_status(at, at.leaf, live, after, false)
     if status != OK { return -status }
 
@@ -349,7 +407,8 @@ pub fn replace_checked(fs: usize, path: PathView, address: usize, before: usize,
         if status != BUSY { return -status }
         status = entry_status(at, at.leaf, live, after, false)
         if status != OK { return -status }
-        status = unsafe { keel_pal_fs_exchange(at.parent, temp.name, at.leaf) }
+        status = restore_displaced(at, temp)
+        if status < OK { return status }
         if status != OK { return -status }
         status = entry_status(at, temp.name, live, after, true)
         if status != OK { return -status }

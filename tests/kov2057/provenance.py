@@ -61,13 +61,13 @@ enum Second { A = 90, B { id: i64 } }
     for row, (recipe, methods, line, col) in zip(subject, expected):
         assert row["recipe"] == recipe and row["methods"] == methods
         assert row["trait"] == ("std.hash." if recipe == "Hash" else "std.cmp.") + recipe
-        assert row["file"] == str(path) and row["owner_visibility"] == "public"
+        assert Path(row["file"]).resolve() == path.resolve() and row["owner_visibility"] == "public"
         assert (row["line"], row["column"]) == (line, col)
         assert row["members"] == [dict(name="field", index=0, line=5, column=25)]
     hidden = next(row for row in rows if row["owner"] == "main.Hidden")
     assert hidden["line"] == 6 and hidden["owner_visibility"] == "private"
     second = next(row for row in rows if row["owner"] == "main.Second")
-    assert second["file"] == str(other)
+    assert Path(second["file"]).resolve() == other.resolve()
     assert second["members"] == [dict(name="id", variant="B", index=0, line=3, column=27)]
     method = query(path, "Subject.eq")
     assert (method["origin"], method["recipe"], method["line"], method["column"]) == (
@@ -75,7 +75,9 @@ enum Second { A = 90, B { id: i64 } }
     path.write_text("package main\n@derive(Hash)\nstruct Bad {\n    invalid: f64,\n}\n", encoding="utf-8")
     output = invoke("check", "--format=agent", path, status=1)
     errors = [json.loads(line) for line in output.splitlines()]
-    assert any(d.get("code") == "E0210" and d["loc"] == f"{path}:4:5" for d in errors), output
+    assert any(d.get("code") == "E0210" and d["loc"].endswith(":4:5") and
+               Path(d["loc"].rsplit(":", 2)[0]).resolve() == path.resolve()
+               for d in errors), output
 
     other.unlink()
     path.write_text("""package main

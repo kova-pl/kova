@@ -55,7 +55,7 @@ class RepositoryFixture(unittest.TestCase):
             }),
         )
         git(self.root, "add", ".")
-        git(self.root, "commit", "-q", "-m", "fixture")
+        git(self.root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture")
 
     def write(self, relative: str, contents: str | bytes) -> Path:
         path = self.root / relative

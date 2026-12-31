@@ -42,6 +42,10 @@ extern int32_t kova_sl_arm_rwlock(void* rw, size_t mode, void* cancel, int64_t d
 extern void kova_sl_rwlock_republish_exclusive(void* rw);
 extern int32_t kova_sl_arm_completion(void* owner, void* cancel, int64_t deadline,
                                       void* op, void* ctx, void* state, uint64_t* out_deadline);
+extern int32_t kova_sl_arm_resource_predicate(uintptr_t owner, uintptr_t callback, uintptr_t first,
+                                              uintptr_t second, uintptr_t third,
+                                              void* cancel, int64_t deadline, bool fast, bool lock_wait,
+                                              void* op, void* ctx, void* state, uint64_t* out_deadline);
 extern int32_t kova_sl_arm_oneshot(void* ch, int64_t* out_slot, void* cancel, int64_t deadline,
                                    void* op, void* ctx, void* state, uint64_t* out_deadline);
 extern int32_t kova_sl_arm_watch(const void* ch, uint64_t* cursor, int64_t* out_slot,
@@ -909,6 +913,22 @@ keel_coro_frame_hdr_t* keel_sl_completion_wait_init(keel_task_ctx_t* ctx, void* 
     if (!f) { if (out) *out = SL_WAIT_CLOSED; return NULL; }
     int32_t st = kova_sl_arm_completion(completion, cancel, deadline, &ctx->wait_op, ctx, f->state, &f->deadline_ns);
     return waitop_finish_or_link(ctx, f, flags, st, out, "keel.sl.completion_wait");
+}
+
+keel_coro_frame_hdr_t* keel_sl_sync_wait_resource_init(keel_task_ctx_t* ctx, uintptr_t owner,
+                                                       uintptr_t callback, uintptr_t first,
+                                                       uintptr_t second, uintptr_t third,
+                                                       void* cancel, int64_t deadline,
+                                                       bool fast, bool lock_wait, bool pin_data,
+                                                       int32_t* out) {
+    (void)pin_data;
+    uint32_t flags = 0;
+    sl_waitop_frame_t* f = waitop_frame_alloc(ctx, &flags);
+    if (!f) { if (out) *out = SL_WAIT_CLOSED; return NULL; }
+    int32_t st = kova_sl_arm_resource_predicate(owner, callback, first, second, third,
+                                                cancel, deadline, fast, lock_wait,
+                                                &ctx->wait_op, ctx, f->state, &f->deadline_ns);
+    return waitop_finish_or_link(ctx, f, flags, st, out, "keel.sl.wait_resource");
 }
 
 keel_coro_frame_hdr_t* keel_sl_shutdown_wait_init(keel_task_ctx_t* ctx, void* shutdown, void* cancel,

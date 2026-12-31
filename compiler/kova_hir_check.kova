@@ -31,6 +31,7 @@ import stage1.abi_flags.{
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
     CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_EXPLICIT_TAG,
 }
+import stage1.storage.region.{ScopeArena}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
@@ -2440,27 +2441,67 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
         i += 1
     }
 
-    // Unified backward summary propagation. Each newly suspending callee is
-    // processed once, which reaches the same SCC fixpoint without rescanning
-    // the whole graph for every iteration.
-    let work = DomainVec[i64].with_capacity(n + 1)
-    let mut seed_i: i64 = 0
-    while seed_i < n {
-        if may_susp.index_get(seed_i) { work.push(seed_i) }
-        seed_i += 1
-    }
-    while let Some(callee) = work.pop() {
-        let mut ei: i64 = 0
-        while ei < hir.call_edges.len() {
-            let edge = hir.call_edges.index_get(ei)
-            let caller = hir_i64(edge.caller_fn_id)
+    let reverse_graph = ScopeArena.new_pass("hir.suspend.reverse")
+    with (mem: reverse_graph.mgr()) {
+        // Unified backward summary propagation over a CSR reverse call graph.
+        // Processes each newly suspending callee once in O(V + E) time instead of
+        // rescanning `hir.call_edges` for every popped callee.
+        let mut rev_deg = DomainVec[i64].with_capacity(n + 1)
+        let mut rdi: i64 = 0
+        while rdi <= n { rev_deg.push(0); rdi += 1 }
+        let mut edge_i: i64 = 0
+        while edge_i < hir.call_edges.len() {
+            let edge = hir.call_edges.index_get(edge_i)
             let target = hir_i64(edge.callee_fn_id)
-            if target == callee && caller >= 0 && caller < n && !may_susp.index_get(caller) {
-                let mut ms = may_susp
-                ms.index_set(caller, true)
-                work.push(caller)
+            let caller = hir_i64(edge.caller_fn_id)
+            if target >= 0 && target < n && caller >= 0 && caller < n {
+                rev_deg.index_set(target + 1, rev_deg.index_get(target + 1) + 1)
             }
-            ei += 1
+            edge_i += 1
+        }
+        let mut rpi: i64 = 1
+        while rpi <= n {
+            rev_deg.index_set(rpi, rev_deg.index_get(rpi) + rev_deg.index_get(rpi - 1))
+            rpi += 1
+        }
+        let mut rev_cursor = DomainVec[i64].with_capacity(n + 1)
+        rdi = 0
+        while rdi <= n { rev_cursor.push(rev_deg.index_get(rdi)); rdi += 1 }
+        let total_rev = rev_deg.index_get(n)
+        let mut rev_callers = DomainVec[i64].with_capacity(total_rev + 1)
+        let mut rfi: i64 = 0
+        while rfi < total_rev { rev_callers.push(0); rfi += 1 }
+        edge_i = 0
+        while edge_i < hir.call_edges.len() {
+            let edge = hir.call_edges.index_get(edge_i)
+            let target = hir_i64(edge.callee_fn_id)
+            let caller = hir_i64(edge.caller_fn_id)
+            if target >= 0 && target < n && caller >= 0 && caller < n {
+                let slot = rev_cursor.index_get(target)
+                rev_cursor.index_set(target, slot + 1)
+                rev_callers.index_set(slot, caller)
+            }
+            edge_i += 1
+        }
+        let work = DomainVec[i64].with_capacity(n + 1)
+        let mut seed_i: i64 = 0
+        while seed_i < n {
+            if may_susp.index_get(seed_i) { work.push(seed_i) }
+            seed_i += 1
+        }
+        while let Some(callee) = work.pop() {
+            let start = rev_deg.index_get(callee)
+            let end = rev_deg.index_get(callee + 1)
+            let mut ki = start
+            while ki < end {
+                let caller = rev_callers.index_get(ki)
+                if !may_susp.index_get(caller) {
+                    let mut ms = may_susp
+                    ms.index_set(caller, true)
+                    work.push(caller)
+                }
+                ki += 1
+            }
         }
     }
 
