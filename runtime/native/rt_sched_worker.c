@@ -63,7 +63,25 @@ static inline uint64_t tw_overflow_next(kova_timer_wheel_t* tw) {
     return next ? next : UINT64_MAX;
 }
 
-static void tw_slot_push(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry) {
+static inline uint64_t tw_ceil_tick(uint64_t ns) {
+    uint64_t q = ns / KOVA_TW_TICK_NS;
+    uint64_t r = ns % KOVA_TW_TICK_NS;
+    return (r != 0ULL && q < UINT64_MAX) ? (q + 1ULL) : q;
+}
+
+static inline uint64_t tw_tick_boundary_ns(uint64_t tick) {
+    return tick <= (UINT64_MAX / KOVA_TW_TICK_NS)
+        ? (tick * KOVA_TW_TICK_NS)
+        : UINT64_MAX;
+}
+
+static inline uint64_t tw_entry_wake_ns(const kova_tw_entry_t* e) {
+    uint64_t b = tw_tick_boundary_ns(tw_ceil_tick(e->deadline_ns));
+    return b >= e->deadline_ns ? b : e->deadline_ns;
+}
+
+static void tw_slot_push(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry,
+                         uint64_t wake_ns) {
     kova_tw_slot_t* s = &tw->slots[slot_idx];
     entry->slot = (uint16_t)slot_idx;
     entry->prev = s->tail;
@@ -75,7 +93,7 @@ static void tw_slot_push(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entr
     s->tail = entry;
     tw->occupied[slot_idx >> 6] |= (1ULL << (slot_idx & 63u));
     ++tw->count;
-    if (entry->deadline_ns < tw->wheel_min_ns) tw->wheel_min_ns = entry->deadline_ns;
+    if (wake_ns < tw->wheel_min_ns) tw->wheel_min_ns = wake_ns;
 }
 
 static void tw_slot_unlink(kova_timer_wheel_t* tw, unsigned slot_idx, kova_tw_entry_t* entry) {
@@ -100,7 +118,8 @@ static uint64_t tw_recompute_wheel_min(const kova_timer_wheel_t* tw) {
             bits &= bits - 1ULL;
             unsigned slot_idx = (w << 6) | bit;
             for (const kova_tw_entry_t* e = tw->slots[slot_idx].head; e; e = e->next) {
-                if (e->deadline_ns < best) best = e->deadline_ns;
+                uint64_t wake_ns = tw_entry_wake_ns(e);
+                if (wake_ns < best) best = wake_ns;
             }
         }
     }
@@ -114,16 +133,31 @@ static void tw_insert_owner_inner(kova_timer_wheel_t* tw, kova_tw_entry_t* entry
     entry->in_wheel = 0u;
     entry->in_overflow = 0u;
     uint64_t delta = deadline_ns > now_ns ? (deadline_ns - now_ns) : 0ULL;
-    if (delta <= KOVA_TW_HORIZON_NS) {
-        uint64_t target_tick = (delta == 0ULL ? now_ns : deadline_ns) / KOVA_TW_TICK_NS;
+    if (delta == 0ULL) {
+        uint64_t target_tick = now_ns / KOVA_TW_TICK_NS;
         unsigned slot_idx = (unsigned)(target_tick & (KOVA_TW_SLOTS - 1u));
-        tw_slot_push(tw, slot_idx, entry);
-    } else {
-        entry->in_overflow = 1u;
-        kova_timer_insert(&tw->overflow, &entry->overflow_node, deadline_ns);
-        ++tw->overflow_count;
-        ++tw->overflow_inserts;
+        tw_slot_push(tw, slot_idx, entry, deadline_ns);
+        tw_atomic_store_min(&tw->next_deadline_ns, deadline_ns);
+        return;
     }
+    if (delta <= KOVA_TW_HORIZON_NS) {
+        uint64_t min_tick = tw->current_tick < UINT64_MAX ? (tw->current_tick + 1ULL) : UINT64_MAX;
+        uint64_t ceil_tick = tw_ceil_tick(deadline_ns);
+        uint64_t target_tick = ceil_tick > min_tick ? ceil_tick : min_tick;
+        uint64_t tick_dist = target_tick > tw->current_tick ? (target_tick - tw->current_tick) : 0ULL;
+        if (tick_dist < KOVA_TW_SLOTS) {
+            unsigned slot_idx = (unsigned)(target_tick & (KOVA_TW_SLOTS - 1u));
+            uint64_t wake_ns = tw_tick_boundary_ns(target_tick);
+            if (wake_ns < deadline_ns) wake_ns = deadline_ns;
+            tw_slot_push(tw, slot_idx, entry, wake_ns);
+            tw_atomic_store_min(&tw->next_deadline_ns, wake_ns);
+            return;
+        }
+    }
+    entry->in_overflow = 1u;
+    kova_timer_insert(&tw->overflow, &entry->overflow_node, deadline_ns);
+    ++tw->overflow_count;
+    ++tw->overflow_inserts;
     tw_atomic_store_min(&tw->next_deadline_ns, deadline_ns);
 }
 

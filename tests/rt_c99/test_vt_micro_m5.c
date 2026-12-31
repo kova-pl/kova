@@ -683,6 +683,62 @@ static void test_vt_opt2a_timer_sleep_pool(void) {
            armed, hits, slab_allocs, remote_frees, retained);
 }
 
+/* ============================================================
+ * Checkpoint 9: VT-Opt 2b sub-tick deadlines (no early fire)
+ * ============================================================ */
+static void subtick_fire_cb(kova_tw_entry_t* entry, void* arg) {
+    (void)entry;
+    atomic_fetch_add_explicit((_Atomic int*)arg, 1, memory_order_release);
+}
+
+static void test_vt_opt2b_subtick_deadlines(void) {
+    kova_timer_wheel_t* tw = calloc(1, sizeof(*tw));
+    CHECK(tw != NULL);
+    uint64_t base = 1000ULL * KOVA_TW_TICK_NS; /* tick 1000 */
+    CHECK(kova_timer_wheel_init(tw, base));
+
+    /* Case A: 250 us delta within tick 1000 -> target_tick = 1001, wake = 1001 ms */
+    _Atomic int fired_a = 0;
+    kova_tw_entry_t ea = {.on_fire = subtick_fire_cb, .arg = &fired_a};
+    uint64_t dl_a = base + 250000ULL;
+    kova_timer_wheel_insert_owner(tw, &ea, dl_a, base);
+    CHECK(ea.in_wheel == 1u && ea.slot == (1001u & (KOVA_TW_SLOTS - 1u)));
+    CHECK(kova_timer_wheel_next_deadline(tw) == 1001ULL * KOVA_TW_TICK_NS);
+    CHECK(kova_timer_wheel_tick(tw, dl_a - 1ULL) == 0u);
+    CHECK(atomic_load_explicit(&fired_a, memory_order_acquire) == 0);
+    CHECK(kova_timer_wheel_tick(tw, 1001ULL * KOVA_TW_TICK_NS) == 1u);
+    CHECK(atomic_load_explicit(&fired_a, memory_order_acquire) == 1);
+
+    /* Case B: 300 us delta crossing 1002 ms boundary -> target_tick = 1003 (NOT clamped to 1002!) */
+    _Atomic int fired_b = 0;
+    kova_tw_entry_t eb = {.on_fire = subtick_fire_cb, .arg = &fired_b};
+    uint64_t now_b = 1001ULL * KOVA_TW_TICK_NS + 900000ULL;
+    uint64_t dl_b = 1002ULL * KOVA_TW_TICK_NS + 200000ULL;
+    kova_timer_wheel_insert_owner(tw, &eb, dl_b, now_b);
+    CHECK(eb.in_wheel == 1u && eb.slot == (1003u & (KOVA_TW_SLOTS - 1u)));
+    CHECK(kova_timer_wheel_next_deadline(tw) == 1003ULL * KOVA_TW_TICK_NS);
+    CHECK(kova_timer_wheel_tick(tw, 1002ULL * KOVA_TW_TICK_NS) == 0u);
+    CHECK(kova_timer_wheel_tick(tw, dl_b - 1ULL) == 0u);
+    CHECK(atomic_load_explicit(&fired_b, memory_order_acquire) == 0);
+    CHECK(kova_timer_wheel_tick(tw, 1003ULL * KOVA_TW_TICK_NS) == 1u);
+    CHECK(atomic_load_explicit(&fired_b, memory_order_acquire) == 1);
+
+    /* Case C: horizon edge routes safely to overflow instead of slot aliasing. */
+    _Atomic int fired_c = 0;
+    kova_tw_entry_t ec = {.on_fire = subtick_fire_cb, .arg = &fired_c};
+    uint64_t now_c = 1003ULL * KOVA_TW_TICK_NS + 500000ULL;
+    uint64_t dl_c = now_c + KOVA_TW_HORIZON_NS;
+    kova_timer_wheel_insert_owner(tw, &ec, dl_c, now_c);
+    CHECK(ec.in_overflow == 1u && ec.in_wheel == 0u);
+    CHECK(kova_timer_wheel_tick(tw, dl_c - 1ULL) == 0u);
+    CHECK(kova_timer_wheel_tick(tw, dl_c) == 1u);
+    CHECK(atomic_load_explicit(&fired_c, memory_order_acquire) == 1);
+
+    kova_timer_wheel_destroy(tw);
+    free(tw);
+    printf("  [OK] vt_opt2b_subtick_deadlines\n");
+}
+
 int main(void) {
     printf("test_vt_micro_m5:\n");
     test_m5_bug9_completion_latch_race();
@@ -693,6 +749,7 @@ int main(void) {
     test_m5_bug11b_chan_i64_sync();
     test_vt_opt1_decoupled_single_wait();
     test_vt_opt2a_timer_sleep_pool();
+    test_vt_opt2b_subtick_deadlines();
     printf("ALL test_vt_micro_m5 PASS\n");
     return 0;
 }

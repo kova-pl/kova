@@ -1599,7 +1599,7 @@ bool kova_sl_task_tw_arm(void* sched, void* task, uint64_t deadline_ns) {
     uint64_t now = keel_monotonic_now_ns();
     if (deadline_ns <= now) return false;
     uint64_t delta = deadline_ns - now;
-    if (delta < KOVA_TW_TICK_NS || delta > KOVA_TW_HORIZON_NS) return false;
+    if (delta > KOVA_TW_HORIZON_NS) return false;
     sl_task_view_t* view = (sl_task_view_t*)task;
     sl_task_platform_t* p = view->platform;
     if (!p || atomic_load_explicit(&p->tw_sleep_entry, memory_order_acquire) != NULL)
