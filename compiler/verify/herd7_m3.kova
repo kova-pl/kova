@@ -1,0 +1,1190 @@
+//! Herd7 M3: Compiled target instruction parser, target-to-M2 atomic-event
+//! extractor, and formal memory-model refinement checker (`T_A ⊆ S`).
+
+package stage1.verify.herd7_m3
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fmt.{Buf, fmt_i64}
+import stage1.verify.herd7_m2.{
+    AtomicEvent,
+    AtomicOp,
+    BitWidth,
+    DepEdge,
+    DepKind,
+    EvalBounds,
+    EvalResult,
+    EvalStatus,
+    ExtractResult,
+    FenceKind,
+    LitmusProgram,
+    LocationDecl,
+    MemoryOrder,
+    ModelId,
+    ObservationCheck,
+    ObservationSet,
+    ThreadGraph,
+    ValueExpr,
+    empty_litmus,
+    evaluate_outcomes,
+    make_cas,
+    make_fence,
+    make_load,
+    make_rmw,
+    make_store,
+    model_version_name,
+    validate_litmus_program,
+    width_eq,
+}
+
+pub enum TargetArch {
+    AArch64,
+    X86_64,
+}
+
+pub enum TargetOpKind {
+    ArmLdr,
+    ArmStr,
+    ArmLdar,
+    ArmStlr,
+    ArmDmbIsh,
+    ArmDmbIshld,
+    ArmDmbIshst,
+    ArmDmbSy,
+    ArmIsb,
+    ArmLdaxr,
+    ArmStlxr,
+    ArmLdxr,
+    ArmStxr,
+    ArmCasal,
+    ArmLdaddal,
+    ArmSwpal,
+    ArmMov,
+    ArmAdd,
+    ArmEor,
+    ArmCmp,
+    ArmCondBranch,
+    X86MovLoad,
+    X86MovStore,
+    X86MovImm,
+    X86Xchg,
+    X86LockXadd,
+    X86LockCmpxchg,
+    X86Mfence,
+    X86Lfence,
+    X86Sfence,
+    X86Cmp,
+    X86CondBranch,
+}
+
+pub struct TargetInst {
+    pub op: TargetOpKind,
+    pub loc_name: String,
+    pub width: BitWidth,
+    pub dst_reg: String,
+    pub src_reg: String,
+    pub imm_val: i64,
+    pub has_imm: bool,
+    pub provenance_event_id: i64,
+    pub cond_reg_name: String,
+    pub cond_val: i64,
+    pub addr_dep_reg_name: String,
+}
+
+pub struct TargetThread {
+    pub thread_id: i64,
+    pub name: String,
+    pub instructions: Vec[TargetInst],
+}
+
+pub struct ObsMapping {
+    pub source_reg_id: i64,
+    pub target_thread_id: i64,
+    pub target_reg_name: String,
+}
+
+pub struct TargetProgram {
+    pub arch: TargetArch,
+    pub name: String,
+    pub locations: Vec[LocationDecl],
+    pub threads: Vec[TargetThread],
+    pub obs_map: Vec[ObsMapping],
+    pub has_unsupported_inst: bool,
+    pub unsupported_reason: String,
+}
+
+pub enum RefinementVerdict {
+    Refined(String),
+    Counterexample(String, String),
+    Unsupported(String),
+    Inconclusive(String),
+}
+
+pub fn target_arch_name(arch: TargetArch) -> String {
+    match arch {
+        TargetArch.AArch64 => { return "aarch64" }
+        TargetArch.X86_64 => { return "x86_64" }
+    }
+}
+
+pub fn model_for_arch(arch: TargetArch) -> ModelId {
+    match arch {
+        TargetArch.AArch64 => { return ModelId.ARM64_v8_v1 }
+        TargetArch.X86_64 => { return ModelId.X86_TSO_v1 }
+    }
+}
+
+pub fn arch_eq(a: TargetArch, b: TargetArch) -> bool {
+    match a {
+        TargetArch.AArch64 => {
+            match b {
+                TargetArch.AArch64 => { return true }
+                TargetArch.X86_64 => { return false }
+            }
+        }
+        TargetArch.X86_64 => {
+            match b {
+                TargetArch.AArch64 => { return false }
+                TargetArch.X86_64 => { return true }
+            }
+        }
+    }
+}
+
+pub fn make_target_inst(
+    op: TargetOpKind,
+    loc_name: String,
+    width: BitWidth,
+    dst_reg: String,
+    src_reg: String,
+    imm_val: i64,
+    has_imm: bool,
+    provenance_event_id: i64,
+) -> TargetInst {
+    return TargetInst {
+        op: op,
+        loc_name: loc_name,
+        width: width,
+        dst_reg: dst_reg,
+        src_reg: src_reg,
+        imm_val: imm_val,
+        has_imm: has_imm,
+        provenance_event_id: provenance_event_id,
+        cond_reg_name: "",
+        cond_val: 0,
+        addr_dep_reg_name: "",
+    }
+}
+
+pub fn empty_target_program(arch: TargetArch, name: String) -> TargetProgram {
+    return TargetProgram {
+        arch: arch,
+        name: name,
+        locations: Vec[LocationDecl].new(),
+        threads: Vec[TargetThread].new(),
+        obs_map: Vec[ObsMapping].new(),
+        has_unsupported_inst: false,
+        unsupported_reason: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte-level string utilities (0.5.0 cold-seed safe)
+// ---------------------------------------------------------------------------
+
+fn byte_at(s: String, idx: i64) -> i64 {
+    return builtin.to[i64](s.bytes()[idx])
+}
+
+fn ascii_lower(b: i64) -> i64 {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+fn is_ws(b: i64) -> bool {
+    return b == 32 || b == 9 || b == 13 || b == 10
+}
+
+fn is_delim(b: i64) -> bool {
+    return is_ws(b) || b == 44 || b == 91 || b == 93 || b == 59
+}
+
+fn slice_lower(s: String, lo: i64, hi: i64) -> String {
+    if lo >= hi { return "" }
+    let mut b = Bytes.try_with_capacity(hi - lo) catch { return "" }
+    let mut i = lo
+    while i < hi {
+        let ch = ascii_lower(byte_at(s, i))
+        b.push_byte(builtin.lossy_to[u8](ch)) catch {}
+        i += 1
+    }
+    return b.to_str() catch { return "" }
+}
+
+fn parse_i64_token(s: String) -> Option[i64] {
+    let n = s.len()
+    if n == 0 { return None }
+    let mut i: i64 = 0
+    if byte_at(s, 0) == 35 || byte_at(s, 0) == 36 {
+        i = 1
+    }
+    if i >= n { return None }
+    let mut neg = false
+    if byte_at(s, i) == 45 {
+        neg = true
+        i += 1
+    }
+    if i >= n { return None }
+    let mut acc: i64 = 0
+    while i < n {
+        let c = byte_at(s, i)
+        if c < 48 || c > 57 { return None }
+        acc = acc * 10 + (c - 48)
+        i += 1
+    }
+    if neg { return Some(0 - acc) }
+    return Some(acc)
+}
+
+fn split_tokens(line: String) -> Vec[String] {
+    let mut toks = Vec[String].new()
+    let n = line.len()
+    let mut i: i64 = 0
+    while i < n {
+        while i < n && is_delim(byte_at(line, i)) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_delim(byte_at(line, i)) { i += 1 }
+        if i > start {
+            toks.push(slice_lower(line, start, i))
+        }
+    }
+    return move toks
+}
+
+fn split_lines(text: String) -> Vec[String] {
+    let mut lines = Vec[String].new()
+    let n = text.len()
+    let mut start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let c = byte_at(text, i)
+        if c == 10 || c == 59 {
+            lines.push(slice_lower(text, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        lines.push(slice_lower(text, start, n))
+    }
+    return move lines
+}
+
+/// Parse a simplified AArch64 or x86_64 instruction sequence into a `TargetThread`.
+/// Returns `Err` for any unrecognized/unsupported instruction (fail-closed).
+pub fn parse_target_thread_text(
+    arch: TargetArch,
+    thread_id: i64,
+    name: String,
+    asm_text: String,
+) -> Result[TargetThread, String] {
+    let mut insts = Vec[TargetInst].new()
+    let lines = split_lines(asm_text)
+    let mut li = 0
+    while li < lines.len() {
+        let toks = split_tokens(lines.as_slice()[li])
+        if toks.len() == 0 {
+            li += 1
+            continue
+        }
+        let ts = toks.as_slice()
+        let mn = ts[0]
+        match arch {
+            TargetArch.AArch64 => {
+                if mn == "dmb" {
+                    if ts.len() < 2 { return Err("dmb missing barrier scope") }
+                    let sc = ts[1]
+                    if sc == "ish" { insts.push(make_target_inst(TargetOpKind.ArmDmbIsh, "", BitWidth.B32, "", "", 0, false, -1)) }
+                    else if sc == "sy" { insts.push(make_target_inst(TargetOpKind.ArmDmbSy, "", BitWidth.B32, "", "", 0, false, -1)) }
+                    else if sc == "ishld" { insts.push(make_target_inst(TargetOpKind.ArmDmbIshld, "", BitWidth.B32, "", "", 0, false, -1)) }
+                    else if sc == "ishst" { insts.push(make_target_inst(TargetOpKind.ArmDmbIshst, "", BitWidth.B32, "", "", 0, false, -1)) }
+                    else { return Err("unsupported dmb scope: " + sc) }
+                } else if mn == "isb" {
+                    insts.push(make_target_inst(TargetOpKind.ArmIsb, "", BitWidth.B32, "", "", 0, false, -1))
+                } else if mn == "mov" {
+                    if ts.len() < 3 { return Err("mov expects 2 operands") }
+                    match parse_i64_token(ts[2]) {
+                        Option.Some(v) => {
+                            insts.push(make_target_inst(TargetOpKind.ArmMov, "", BitWidth.B32, ts[1], "", v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(TargetOpKind.ArmMov, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                        }
+                    }
+                } else if mn == "eor" {
+                    if ts.len() < 4 { return Err("eor expects 3 operands") }
+                    insts.push(make_target_inst(TargetOpKind.ArmEor, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                } else if mn == "add" {
+                    if ts.len() < 4 { return Err("add expects 3 operands") }
+                    match parse_i64_token(ts[3]) {
+                        Option.Some(v) => {
+                            insts.push(make_target_inst(TargetOpKind.ArmAdd, "", BitWidth.B32, ts[1], ts[2], v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(TargetOpKind.ArmAdd, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                        }
+                    }
+                } else if mn == "ldr" || mn == "ldar" || mn == "ldaxr" || mn == "ldxr" {
+                    if ts.len() < 3 { return Err(mn + " expects dst and location") }
+                    let op = if mn == "ldr" { TargetOpKind.ArmLdr }
+                        else if mn == "ldar" { TargetOpKind.ArmLdar }
+                        else if mn == "ldaxr" { TargetOpKind.ArmLdaxr }
+                        else { TargetOpKind.ArmLdxr }
+                    let mut ti = make_target_inst(op, ts[2], BitWidth.B32, ts[1], "", 0, false, -1)
+                    if ts.len() >= 4 {
+                        ti.addr_dep_reg_name = ts[3]
+                    }
+                    insts.push(ti)
+                } else if mn == "str" || mn == "stlr" || mn == "stlxr" || mn == "stxr" {
+                    if ts.len() < 3 { return Err(mn + " expects src and location") }
+                    let op = if mn == "str" { TargetOpKind.ArmStr }
+                        else if mn == "stlr" { TargetOpKind.ArmStlr }
+                        else if mn == "stlxr" { TargetOpKind.ArmStlxr }
+                        else { TargetOpKind.ArmStxr }
+                    let loc_tok = if (mn == "stlxr" || mn == "stxr") && ts.len() >= 4 { ts[3] } else { ts[2] }
+                    let val_tok = if (mn == "stlxr" || mn == "stxr") && ts.len() >= 4 { ts[2] } else { ts[1] }
+                    match parse_i64_token(val_tok) {
+                        Option.Some(v) => {
+                            insts.push(make_target_inst(op, loc_tok, BitWidth.B32, "", "", v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(op, loc_tok, BitWidth.B32, "", val_tok, 0, false, -1))
+                        }
+                    }
+                } else if mn == "casal" {
+                    if ts.len() < 4 { return Err("casal expects expected, desired, location") }
+                    match parse_i64_token(ts[2]) {
+                        Option.Some(des_v) => {
+                            insts.push(make_target_inst(TargetOpKind.ArmCasal, ts[3], BitWidth.B32, ts[1], "", des_v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(TargetOpKind.ArmCasal, ts[3], BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                        }
+                    }
+                } else if mn == "ldaddal" || mn == "swpal" {
+                    if ts.len() < 4 { return Err(mn + " expects value, dst, location") }
+                    let op = if mn == "ldaddal" { TargetOpKind.ArmLdaddal } else { TargetOpKind.ArmSwpal }
+                    match parse_i64_token(ts[1]) {
+                        Option.Some(v) => {
+                            insts.push(make_target_inst(op, ts[3], BitWidth.B32, ts[2], "", v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(op, ts[3], BitWidth.B32, ts[2], ts[1], 0, false, -1))
+                        }
+                    }
+                } else if mn == "cmp" {
+                    if ts.len() < 3 { return Err("cmp expects 2 operands") }
+                    match parse_i64_token(ts[2]) {
+                        Option.Some(v) => {
+                            insts.push(make_target_inst(TargetOpKind.ArmCmp, "", BitWidth.B32, ts[1], "", v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(TargetOpKind.ArmCmp, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                        }
+                    }
+                } else if mn == "cbz" || mn == "cbnz" || mn == "b.eq" || mn == "b.ne" {
+                    let mut ti = make_target_inst(TargetOpKind.ArmCondBranch, "", BitWidth.B32, "", "", 0, false, -1)
+                    if mn == "cbz" && ts.len() >= 2 { ti.cond_reg_name = ts[1]; ti.cond_val = 0 }
+                    if mn == "cbnz" && ts.len() >= 2 { ti.cond_reg_name = ts[1]; ti.cond_val = 1 }
+                    insts.push(ti)
+                } else {
+                    return Err("unsupported AArch64 instruction: " + mn)
+                }
+            }
+            TargetArch.X86_64 => {
+                if mn == "mfence" {
+                    insts.push(make_target_inst(TargetOpKind.X86Mfence, "", BitWidth.B32, "", "", 0, false, -1))
+                } else if mn == "lfence" {
+                    insts.push(make_target_inst(TargetOpKind.X86Lfence, "", BitWidth.B32, "", "", 0, false, -1))
+                } else if mn == "sfence" {
+                    insts.push(make_target_inst(TargetOpKind.X86Sfence, "", BitWidth.B32, "", "", 0, false, -1))
+                } else if mn == "lock" {
+                    if ts.len() < 4 { return Err("lock expects xadd/cmpxchg loc val") }
+                    let sub = ts[1]
+                    let op = if sub == "xadd" { TargetOpKind.X86LockXadd }
+                        else if sub == "cmpxchg" { TargetOpKind.X86LockCmpxchg }
+                        else { return Err("unsupported lock instruction: " + sub) }
+                    match parse_i64_token(ts[3]) {
+                        Option.Some(v) => {
+                            insts.push(make_target_inst(op, ts[2], BitWidth.B32, "eax", "", v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(op, ts[2], BitWidth.B32, "eax", ts[3], 0, false, -1))
+                        }
+                    }
+                } else if mn == "xchg" {
+                    if ts.len() < 3 { return Err("xchg expects loc, reg/imm") }
+                    match parse_i64_token(ts[2]) {
+                        Option.Some(v) => {
+                            insts.push(make_target_inst(TargetOpKind.X86Xchg, ts[1], BitWidth.B32, "eax", "", v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(TargetOpKind.X86Xchg, ts[1], BitWidth.B32, ts[2], ts[2], 0, false, -1))
+                        }
+                    }
+                } else if mn == "mov" {
+                    if ts.len() < 3 { return Err("mov expects 2 operands") }
+                    // Detect load vs store vs imm via location naming convention or `store`/`load` tokens.
+                    match parse_i64_token(ts[2]) {
+                        Option.Some(v) => {
+                            // `mov [x], $1` (store imm) vs `mov eax, $1` (reg imm)
+                            if ts[1] == "eax" || ts[1] == "ebx" || ts[1] == "ecx" || ts[1] == "edx" ||
+                               ts[1] == "r0" || ts[1] == "r1" || ts[1] == "r2" || ts[1] == "r3" {
+                                insts.push(make_target_inst(TargetOpKind.X86MovImm, "", BitWidth.B32, ts[1], "", v, true, -1))
+                            } else {
+                                insts.push(make_target_inst(TargetOpKind.X86MovStore, ts[1], BitWidth.B32, "", "", v, true, -1))
+                            }
+                        }
+                        Option.None => {
+                            if ts[1] == "eax" || ts[1] == "ebx" || ts[1] == "ecx" || ts[1] == "edx" ||
+                               ts[1] == "r0" || ts[1] == "r1" || ts[1] == "r2" || ts[1] == "r3" {
+                                insts.push(make_target_inst(TargetOpKind.X86MovLoad, ts[2], BitWidth.B32, ts[1], "", 0, false, -1))
+                            } else {
+                                insts.push(make_target_inst(TargetOpKind.X86MovStore, ts[1], BitWidth.B32, "", ts[2], 0, false, -1))
+                            }
+                        }
+                    }
+                } else if mn == "cmp" {
+                    if ts.len() < 3 { return Err("cmp expects 2 operands") }
+                    match parse_i64_token(ts[2]) {
+                        Option.Some(v) => {
+                            insts.push(make_target_inst(TargetOpKind.X86Cmp, "", BitWidth.B32, ts[1], "", v, true, -1))
+                        }
+                        Option.None => {
+                            insts.push(make_target_inst(TargetOpKind.X86Cmp, "", BitWidth.B32, ts[1], ts[2], 0, false, -1))
+                        }
+                    }
+                } else if mn == "je" || mn == "jne" {
+                    insts.push(make_target_inst(TargetOpKind.X86CondBranch, "", BitWidth.B32, "", "", 0, false, -1))
+                } else {
+                    return Err("unsupported x86_64 instruction: " + mn)
+                }
+            }
+        }
+        li += 1
+    }
+    return Ok(TargetThread { thread_id: thread_id, name: name, instructions: move insts })
+}
+
+// ---------------------------------------------------------------------------
+// Target-to-M2 extraction
+// ---------------------------------------------------------------------------
+
+struct RegBinding {
+    name: String,
+    is_const: bool,
+    const_val: i64,
+    is_event_reg: bool,
+    event_reg_id: i64,
+    src_event_id: i64,
+}
+
+fn find_reg_binding(regs: []RegBinding, name: String) -> i64 {
+    let mut i = regs.len() - 1
+    while i >= 0 {
+        if regs[i].name == name { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn find_loc_id_by_name(locs: []LocationDecl, name: String) -> i64 {
+    let mut i = 0
+    while i < locs.len() {
+        if locs[i].name == name { return locs[i].id }
+        i += 1
+    }
+    return -1
+}
+
+fn target_op_is_arm(op: TargetOpKind) -> bool {
+    match op {
+        TargetOpKind.ArmLdr => { return true }
+        TargetOpKind.ArmStr => { return true }
+        TargetOpKind.ArmLdar => { return true }
+        TargetOpKind.ArmStlr => { return true }
+        TargetOpKind.ArmDmbIsh => { return true }
+        TargetOpKind.ArmDmbIshld => { return true }
+        TargetOpKind.ArmDmbIshst => { return true }
+        TargetOpKind.ArmDmbSy => { return true }
+        TargetOpKind.ArmIsb => { return true }
+        TargetOpKind.ArmLdaxr => { return true }
+        TargetOpKind.ArmStlxr => { return true }
+        TargetOpKind.ArmLdxr => { return true }
+        TargetOpKind.ArmStxr => { return true }
+        TargetOpKind.ArmCasal => { return true }
+        TargetOpKind.ArmLdaddal => { return true }
+        TargetOpKind.ArmSwpal => { return true }
+        TargetOpKind.ArmMov => { return true }
+        TargetOpKind.ArmAdd => { return true }
+        TargetOpKind.ArmEor => { return true }
+        TargetOpKind.ArmCmp => { return true }
+        TargetOpKind.ArmCondBranch => { return true }
+        _ => { return false }
+    }
+}
+
+struct TargetExtractOutput {
+    program: LitmusProgram,
+    mapped_reg_ids: Vec[i64],
+}
+
+fn extract_target_internal(target: TargetProgram) -> Result[TargetExtractOutput, String] {
+    if target.has_unsupported_inst {
+        let r = if target.unsupported_reason != "" { target.unsupported_reason } else { "unsupported target instruction" }
+        return Err(r)
+    }
+
+    let mut prog = empty_litmus(target.name)
+    let locs = target.locations.as_slice()
+    let mut li = 0
+    while li < locs.len() {
+        prog.locations.push(locs[li])
+        li += 1
+    }
+
+    let mut next_ev_id: i64 = 1000
+    let mut next_reg_id: i64 = 1000
+    let mut all_thread_reg_tid = Vec[i64].new()
+    let mut all_thread_reg_name = Vec[String].new()
+    let mut all_thread_reg_id = Vec[i64].new()
+
+    let threads = target.threads.as_slice()
+    let mut ti = 0
+    while ti < threads.len() {
+        let tt_id = threads[ti].thread_id
+        let tt_name = threads[ti].name
+        let mut tg = ThreadGraph {
+            thread_id: tt_id,
+            name: tt_name,
+            events: Vec[AtomicEvent].new(),
+        }
+        let mut regs = Vec[RegBinding].new()
+        let mut pending_ctrl_ev: i64 = -1
+        let mut pending_ctrl_reg: i64 = -1
+        let mut pending_ctrl_val: i64 = 0
+        let mut has_pending_ctrl = false
+        let mut cmp_reg_name = ""
+        let mut cmp_val: i64 = 0
+        let mut pending_ll_loc: i64 = -1
+        let mut pending_ll_reg: i64 = -1
+        let mut pending_ll_acq = false
+        let mut pending_ll_ev: i64 = -1
+
+        let insts = threads[ti].instructions.as_slice()
+        let mut ii = 0
+        while ii < insts.len() {
+            let inst = insts[ii]
+            let is_arm = target_op_is_arm(inst.op)
+            if arch_eq(target.arch, TargetArch.AArch64) && !is_arm {
+                return Err("x86_64 instruction found in AArch64 target thread " + tt_name)
+            }
+            if arch_eq(target.arch, TargetArch.X86_64) && is_arm {
+                return Err("AArch64 instruction found in x86_64 target thread " + tt_name)
+            }
+
+            match inst.op {
+                TargetOpKind.ArmMov => {
+                    if inst.has_imm {
+                        regs.push(RegBinding { name: inst.dst_reg, is_const: true, const_val: inst.imm_val, is_event_reg: false, event_reg_id: -1, src_event_id: -1 })
+                    } else {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi < 0 { return Err("mov reads undefined register " + inst.src_reg) }
+                        let b = regs.as_slice()[bi]
+                        regs.push(RegBinding { name: inst.dst_reg, is_const: b.is_const, const_val: b.const_val, is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id })
+                    }
+                }
+                TargetOpKind.X86MovImm => {
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: true, const_val: inst.imm_val, is_event_reg: false, event_reg_id: -1, src_event_id: -1 })
+                }
+                TargetOpKind.ArmEor => {
+                    let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                    if bi < 0 { return Err("eor reads undefined register " + inst.src_reg) }
+                    let b = regs.as_slice()[bi]
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id })
+                }
+                TargetOpKind.ArmAdd => {
+                    let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                    if bi < 0 { return Err("add reads undefined register " + inst.src_reg) }
+                    let b = regs.as_slice()[bi]
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: b.is_const && inst.has_imm, const_val: b.const_val + inst.imm_val, is_event_reg: b.is_event_reg, event_reg_id: b.event_reg_id, src_event_id: b.src_event_id })
+                }
+                TargetOpKind.ArmCmp => {
+                    cmp_reg_name = inst.dst_reg
+                    cmp_val = if inst.has_imm { inst.imm_val } else { 0 }
+                }
+                TargetOpKind.X86Cmp => {
+                    cmp_reg_name = inst.dst_reg
+                    cmp_val = if inst.has_imm { inst.imm_val } else { 0 }
+                }
+                TargetOpKind.ArmCondBranch => {
+                    let rname = if inst.cond_reg_name != "" { inst.cond_reg_name } else { cmp_reg_name }
+                    let bi = find_reg_binding(regs.as_slice(), rname)
+                    if bi >= 0 && regs.as_slice()[bi].is_event_reg {
+                        pending_ctrl_ev = regs.as_slice()[bi].src_event_id
+                        pending_ctrl_reg = regs.as_slice()[bi].event_reg_id
+                        pending_ctrl_val = if inst.cond_reg_name != "" { inst.cond_val } else { cmp_val }
+                        has_pending_ctrl = true
+                    }
+                }
+                TargetOpKind.X86CondBranch => {
+                    let bi = find_reg_binding(regs.as_slice(), cmp_reg_name)
+                    if bi >= 0 && regs.as_slice()[bi].is_event_reg {
+                        pending_ctrl_ev = regs.as_slice()[bi].src_event_id
+                        pending_ctrl_reg = regs.as_slice()[bi].event_reg_id
+                        pending_ctrl_val = cmp_val
+                        has_pending_ctrl = true
+                    }
+                }
+                TargetOpKind.ArmDmbIsh => {
+                    let ev = make_fence(next_ev_id, tt_id, MemoryOrder.SeqCst, FenceKind.Full)
+                    if has_pending_ctrl { prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl }) }
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmDmbSy => {
+                    let ev = make_fence(next_ev_id, tt_id, MemoryOrder.SeqCst, FenceKind.Full)
+                    if has_pending_ctrl { prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl }) }
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmDmbIshld => {
+                    let ev = make_fence(next_ev_id, tt_id, MemoryOrder.Acquire, FenceKind.LoadOnly)
+                    if has_pending_ctrl { prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl }) }
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmDmbIshst => {
+                    let ev = make_fence(next_ev_id, tt_id, MemoryOrder.Release, FenceKind.StoreOnly)
+                    if has_pending_ctrl { prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl }) }
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmIsb => {
+                    let ev = make_fence(next_ev_id, tt_id, MemoryOrder.Acquire, FenceKind.Isb)
+                    if has_pending_ctrl { prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl }) }
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.X86Mfence => {
+                    tg.events.push(make_fence(next_ev_id, tt_id, MemoryOrder.SeqCst, FenceKind.Full))
+                    next_ev_id += 1
+                }
+                TargetOpKind.X86Lfence => {
+                    tg.events.push(make_target_fence_x86(next_ev_id, tt_id, MemoryOrder.Acquire, FenceKind.LoadOnly))
+                    next_ev_id += 1
+                }
+                TargetOpKind.X86Sfence => {
+                    tg.events.push(make_target_fence_x86(next_ev_id, tt_id, MemoryOrder.Release, FenceKind.StoreOnly))
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmLdr => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let mut ev = make_load(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Relaxed, rid)
+                    ev.is_plain = true
+                    if has_pending_ctrl {
+                        ev.cond_reg = Some(pending_ctrl_reg)
+                        ev.cond_val = pending_ctrl_val
+                        prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
+                    }
+                    if inst.addr_dep_reg_name != "" {
+                        let abi = find_reg_binding(regs.as_slice(), inst.addr_dep_reg_name)
+                        if abi >= 0 && regs.as_slice()[abi].is_event_reg {
+                            ev.addr_dep_reg = Some(regs.as_slice()[abi].event_reg_id)
+                            prog.dependencies.push(DepEdge { from_event: regs.as_slice()[abi].src_event_id, to_event: ev.id, kind: DepKind.Addr })
+                        }
+                    }
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmLdar => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let mut ev = make_load(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Acquire, rid)
+                    if has_pending_ctrl {
+                        ev.cond_reg = Some(pending_ctrl_reg)
+                        ev.cond_val = pending_ctrl_val
+                        prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
+                    }
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmStr => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let mut val = ValueExpr.Const(inst.imm_val)
+                    if !inst.has_imm {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi < 0 { return Err("str reads undefined register " + inst.src_reg) }
+                        let b = regs.as_slice()[bi]
+                        if b.is_const { val = ValueExpr.Const(b.const_val) }
+                        else {
+                            val = ValueExpr.FromReg(b.event_reg_id)
+                            prog.dependencies.push(DepEdge { from_event: b.src_event_id, to_event: next_ev_id, kind: DepKind.Data })
+                        }
+                    }
+                    let mut ev = make_store(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Relaxed, val)
+                    ev.is_plain = true
+                    if has_pending_ctrl {
+                        ev.cond_reg = Some(pending_ctrl_reg)
+                        ev.cond_val = pending_ctrl_val
+                        prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
+                    }
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmStlr => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let mut val = ValueExpr.Const(inst.imm_val)
+                    if !inst.has_imm {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi < 0 { return Err("stlr reads undefined register " + inst.src_reg) }
+                        let b = regs.as_slice()[bi]
+                        if b.is_const { val = ValueExpr.Const(b.const_val) }
+                        else {
+                            val = ValueExpr.FromReg(b.event_reg_id)
+                            prog.dependencies.push(DepEdge { from_event: b.src_event_id, to_event: next_ev_id, kind: DepKind.Data })
+                        }
+                    }
+                    let mut ev = make_store(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Release, val)
+                    if has_pending_ctrl {
+                        ev.cond_reg = Some(pending_ctrl_reg)
+                        ev.cond_val = pending_ctrl_val
+                        prog.dependencies.push(DepEdge { from_event: pending_ctrl_ev, to_event: ev.id, kind: DepKind.Ctrl })
+                    }
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmLdaxr => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    pending_ll_loc = loc_id
+                    pending_ll_reg = rid
+                    pending_ll_acq = true
+                    pending_ll_ev = next_ev_id
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: next_ev_id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    // Tentative load in case stlxr does not follow immediately; replaced if stlxr matches.
+                    tg.events.push(make_load(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Acquire, rid))
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmLdxr => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    pending_ll_loc = loc_id
+                    pending_ll_reg = rid
+                    pending_ll_acq = false
+                    pending_ll_ev = next_ev_id
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: next_ev_id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(make_load(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Relaxed, rid))
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmStlxr => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    if pending_ll_loc != loc_id { return Err("unmatched stlxr without preceding ldaxr/ldxr on " + inst.loc_name) }
+                    let mut val = ValueExpr.Const(inst.imm_val)
+                    if !inst.has_imm {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi < 0 { return Err("stlxr reads undefined register " + inst.src_reg) }
+                        val = if regs.as_slice()[bi].is_const { ValueExpr.Const(regs.as_slice()[bi].const_val) } else { ValueExpr.FromReg(regs.as_slice()[bi].event_reg_id) }
+                    }
+                    let ord = if pending_ll_acq { MemoryOrder.AcqRel } else { MemoryOrder.Release }
+                    // Upgrade the preceding LL load into an atomic weak RMW (Exchange) event.
+                    let last_idx = tg.events.len() - 1
+                    if last_idx >= 0 && tg.events.as_slice()[last_idx].id == pending_ll_ev {
+                        tg.events.set(last_idx, make_rmw(pending_ll_ev, tt_id, AtomicOp.Exchange, loc_id, inst.width, ord, val, pending_ll_reg))
+                    } else {
+                        return Err("non-adjacent ldaxr/stlxr pair not yet supported")
+                    }
+                    pending_ll_loc = -1
+                }
+                TargetOpKind.ArmStxr => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    if pending_ll_loc != loc_id { return Err("unmatched stxr without preceding ldxr on " + inst.loc_name) }
+                    let mut val = ValueExpr.Const(inst.imm_val)
+                    if !inst.has_imm {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi < 0 { return Err("stxr reads undefined register " + inst.src_reg) }
+                        val = if regs.as_slice()[bi].is_const { ValueExpr.Const(regs.as_slice()[bi].const_val) } else { ValueExpr.FromReg(regs.as_slice()[bi].event_reg_id) }
+                    }
+                    let ord = if pending_ll_acq { MemoryOrder.Acquire } else { MemoryOrder.Relaxed }
+                    let last_idx = tg.events.len() - 1
+                    if last_idx >= 0 && tg.events.as_slice()[last_idx].id == pending_ll_ev {
+                        tg.events.set(last_idx, make_rmw(pending_ll_ev, tt_id, AtomicOp.Exchange, loc_id, inst.width, ord, val, pending_ll_reg))
+                    } else {
+                        return Err("non-adjacent ldxr/stxr pair not yet supported")
+                    }
+                    pending_ll_loc = -1
+                }
+                TargetOpKind.ArmCasal => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let exp_v = ValueExpr.Const(0)
+                    let mut des_v = ValueExpr.Const(inst.imm_val)
+                    if !inst.has_imm {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi < 0 { return Err("casal reads undefined register " + inst.src_reg) }
+                        des_v = if regs.as_slice()[bi].is_const { ValueExpr.Const(regs.as_slice()[bi].const_val) } else { ValueExpr.FromReg(regs.as_slice()[bi].event_reg_id) }
+                    }
+                    let ev = make_cas(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.AcqRel, MemoryOrder.Acquire, exp_v, des_v, rid, false)
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmLdaddal => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let val = if inst.has_imm { ValueExpr.Const(inst.imm_val) } else { ValueExpr.Const(1) }
+                    let ev = make_rmw(next_ev_id, tt_id, AtomicOp.FetchAdd, loc_id, inst.width, MemoryOrder.AcqRel, val, rid)
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.ArmSwpal => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let val = if inst.has_imm { ValueExpr.Const(inst.imm_val) } else { ValueExpr.Const(1) }
+                    let ev = make_rmw(next_ev_id, tt_id, AtomicOp.Exchange, loc_id, inst.width, MemoryOrder.AcqRel, val, rid)
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.X86MovLoad => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let mut ev = make_load(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Relaxed, rid)
+                    ev.is_plain = true
+                    if has_pending_ctrl {
+                        ev.cond_reg = Some(pending_ctrl_reg)
+                        ev.cond_val = pending_ctrl_val
+                    }
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.X86MovStore => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let mut val = ValueExpr.Const(inst.imm_val)
+                    if !inst.has_imm {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi < 0 { return Err("mov store reads undefined register " + inst.src_reg) }
+                        val = if regs.as_slice()[bi].is_const { ValueExpr.Const(regs.as_slice()[bi].const_val) } else { ValueExpr.FromReg(regs.as_slice()[bi].event_reg_id) }
+                    }
+                    let mut ev = make_store(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.Relaxed, val)
+                    ev.is_plain = true
+                    if has_pending_ctrl {
+                        ev.cond_reg = Some(pending_ctrl_reg)
+                        ev.cond_val = pending_ctrl_val
+                    }
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.X86Xchg => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let mut val = ValueExpr.Const(inst.imm_val)
+                    if !inst.has_imm {
+                        let bi = find_reg_binding(regs.as_slice(), inst.src_reg)
+                        if bi >= 0 && regs.as_slice()[bi].is_const { val = ValueExpr.Const(regs.as_slice()[bi].const_val) }
+                    }
+                    let ev = make_rmw(next_ev_id, tt_id, AtomicOp.Exchange, loc_id, inst.width, MemoryOrder.SeqCst, val, rid)
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.X86LockXadd => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let val = if inst.has_imm { ValueExpr.Const(inst.imm_val) } else { ValueExpr.Const(1) }
+                    let ev = make_rmw(next_ev_id, tt_id, AtomicOp.FetchAdd, loc_id, inst.width, MemoryOrder.SeqCst, val, rid)
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+                TargetOpKind.X86LockCmpxchg => {
+                    let loc_id = find_loc_id_by_name(locs, inst.loc_name)
+                    if loc_id < 0 { return Err("unknown target location " + inst.loc_name) }
+                    let rid = next_reg_id; next_reg_id += 1
+                    let val = if inst.has_imm { ValueExpr.Const(inst.imm_val) } else { ValueExpr.Const(1) }
+                    let ev = make_cas(next_ev_id, tt_id, loc_id, inst.width, MemoryOrder.SeqCst, MemoryOrder.SeqCst, ValueExpr.Const(0), val, rid, false)
+                    regs.push(RegBinding { name: inst.dst_reg, is_const: false, const_val: 0, is_event_reg: true, event_reg_id: rid, src_event_id: ev.id })
+                    all_thread_reg_tid.push(tt_id); all_thread_reg_name.push(inst.dst_reg); all_thread_reg_id.push(rid)
+                    tg.events.push(ev)
+                    next_ev_id += 1
+                }
+            }
+            ii += 1
+        }
+        prog.threads.push(move tg)
+        ti += 1
+    }
+
+    // Resolve observation mappings (last write to each target reg name on target_thread_id).
+    let mut mapped_ids = Vec[i64].new()
+    let omap = target.obs_map.as_slice()
+    let mut oi = 0
+    while oi < omap.len() {
+        let m = omap[oi]
+        let mut found_rid: i64 = -1
+        let mut k = all_thread_reg_id.len() - 1
+        while k >= 0 {
+            if all_thread_reg_tid.as_slice()[k] == m.target_thread_id &&
+               all_thread_reg_name.as_slice()[k] == m.target_reg_name {
+                found_rid = all_thread_reg_id.as_slice()[k]
+                break
+            }
+            k -= 1
+        }
+        if found_rid < 0 {
+            return Err("observation mapping missing target register " + m.target_reg_name + " on thread " + fmt_i64(m.target_thread_id))
+        }
+        prog.observations.reg_ids.push(found_rid)
+        prog.observations.reg_names.push(m.target_reg_name)
+        mapped_ids.push(found_rid)
+        oi += 1
+    }
+
+    return Ok(TargetExtractOutput { program: move prog, mapped_reg_ids: move mapped_ids })
+}
+
+fn make_target_fence_x86(id: i64, thread_id: i64, ord: MemoryOrder, fk: FenceKind) -> AtomicEvent {
+    return make_fence(id, thread_id, ord, fk)
+}
+
+pub fn extract_target_to_litmus(target: TargetProgram) -> ExtractResult {
+    match extract_target_internal(target) {
+        Result.Ok(out) => { return validate_litmus_program(out.program) }
+        Result.Err(msg) => { return ExtractResult.Unsupported(msg) }
+    }
+}
+
+fn initial_states_match(src: []LocationDecl, tgt: []LocationDecl) -> bool {
+    if src.len() != tgt.len() { return false }
+    let mut i = 0
+    while i < src.len() {
+        let s = src[i]
+        let mut found = false
+        let mut j = 0
+        while j < tgt.len() {
+            let t = tgt[j]
+            if s.name == t.name {
+                if !width_eq(s.width, t.width) || s.init_value != t.init_value {
+                    return false
+                }
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found { return false }
+        i += 1
+    }
+    return true
+}
+
+fn format_projected_key(src_reg_ids: []i64, vals: []i64) -> String {
+    let mut b = Buf.new()
+    defer b.drop()
+    let mut i = 0
+    while i < src_reg_ids.len() {
+        if i > 0 { b.append(",") }
+        b.append("r")
+        b.append(fmt_i64(src_reg_ids[i]))
+        b.append("=")
+        b.append(fmt_i64(vals[i]))
+        i += 1
+    }
+    return b.finish()
+}
+
+/// Core M3 refinement check: verifies `T_A = Project(Outcomes(Binary_A, M_A)) ⊆ S = Outcomes(Source, KovaSourceC11_v1)`.
+/// Fails closed on unsupported inputs, initial-state mismatch, missing observation mapping,
+/// empty valid execution sets, or insufficient exploration bounds.
+pub fn check_target_refinement(
+    move source_prog: LitmusProgram,
+    target_arch: TargetArch,
+    target_prog: TargetProgram,
+    bounds: EvalBounds,
+) -> RefinementVerdict {
+    if !arch_eq(target_arch, target_prog.arch) {
+        return RefinementVerdict.Unsupported("target architecture mismatch")
+    }
+
+    // 1. Validate source litmus program.
+    let src_valid = match validate_litmus_program(move source_prog) {
+        ExtractResult.Valid(p) => { move p }
+        ExtractResult.Unsupported(r) => { return RefinementVerdict.Unsupported("source: " + r) }
+    }
+
+    // 2. Check initial states match before extracting target.
+    if !initial_states_match(src_valid.locations.as_slice(), target_prog.locations.as_slice()) {
+        return RefinementVerdict.Inconclusive("initial states do not match between source and target")
+    }
+
+    // 3. Copy source observation register IDs and check unique coverage in obs_map.
+    let mut src_obs_regs_vec = Vec[i64].new()
+    let raw_src_obs = src_valid.observations.reg_ids.as_slice()
+    let mut cp_i = 0
+    while cp_i < raw_src_obs.len() {
+        src_obs_regs_vec.push(raw_src_obs[cp_i])
+        cp_i += 1
+    }
+    let src_obs_regs = src_obs_regs_vec.as_slice()
+    if src_obs_regs.len() == 0 {
+        return RefinementVerdict.Inconclusive("source program has no observable registers")
+    }
+    let omap = target_prog.obs_map.as_slice()
+    if omap.len() != src_obs_regs.len() {
+        return RefinementVerdict.Inconclusive("observation map length mismatch with source observables")
+    }
+    let mut oi = 0
+    while oi < src_obs_regs.len() {
+        let sr = src_obs_regs[oi]
+        let mut count = 0
+        let mut mi = 0
+        while mi < omap.len() {
+            if omap[mi].source_reg_id == sr { count += 1 }
+            mi += 1
+        }
+        if count != 1 {
+            return RefinementVerdict.Inconclusive("source register r" + fmt_i64(sr) + " must appear exactly once in obs_map")
+        }
+        oi += 1
+    }
+
+    // 4. Extract target instructions into M2 representation.
+    let tgt_out = match extract_target_internal(target_prog) {
+        Result.Ok(o) => { move o }
+        Result.Err(msg) => { return RefinementVerdict.Unsupported("target: " + msg) }
+    }
+
+    // 5. Evaluate source model S = Outcomes(Source, KovaSourceC11_v1).
+    let src_res = evaluate_outcomes(move src_valid, ModelId.KovaSourceC11_v1, bounds)
+    match src_res.status {
+        EvalStatus.Unsupported(r) => { return RefinementVerdict.Unsupported("source eval: " + r) }
+        EvalStatus.Inconclusive(r) => { return RefinementVerdict.Inconclusive("source eval: " + r) }
+        EvalStatus.Complete => {}
+    }
+    if src_res.valid_executions == 0 {
+        return RefinementVerdict.Inconclusive("source valid execution set is empty")
+    }
+
+    // 6. Evaluate target model T_A = Outcomes(Target, M_A).
+    let tgt_model = model_for_arch(target_arch)
+    let tgt_res = evaluate_outcomes(move tgt_out.program, tgt_model, bounds)
+    match tgt_res.status {
+        EvalStatus.Unsupported(r) => { return RefinementVerdict.Unsupported("target eval: " + r) }
+        EvalStatus.Inconclusive(r) => { return RefinementVerdict.Inconclusive("target eval: " + r) }
+        EvalStatus.Complete => {}
+    }
+    if tgt_res.valid_executions == 0 {
+        return RefinementVerdict.Inconclusive("target valid execution set is empty")
+    }
+
+    // 7. Build canonical source outcome keys.
+    let mut src_keys = Vec[String].new()
+    let so = src_res.outcomes.as_slice()
+    let mut si = 0
+    while si < so.len() {
+        src_keys.push(format_projected_key(so[si].reg_ids.as_slice(), so[si].values.as_slice()))
+        si += 1
+    }
+
+    // 8. Project every target outcome back into source observation register order and check T_A ⊆ S.
+    let to = tgt_res.outcomes.as_slice()
+    let mapped_ids = tgt_out.mapped_reg_ids.as_slice()
+    let mut ti = 0
+    while ti < to.len() {
+        let t_rids = to[ti].reg_ids.as_slice()
+        let t_vals = to[ti].values.as_slice()
+        let mut proj_vals = Vec[i64].new()
+        let mut sri = 0
+        while sri < src_obs_regs.len() {
+            let sr = src_obs_regs[sri]
+            let mut tgt_rid: i64 = -1
+            let mut mi = 0
+            while mi < omap.len() {
+                if omap[mi].source_reg_id == sr {
+                    tgt_rid = mapped_ids[mi]
+                    break
+                }
+                mi += 1
+            }
+            let mut v: i64 = 0
+            let mut ri = 0
+            while ri < t_rids.len() {
+                if t_rids[ri] == tgt_rid {
+                    v = t_vals[ri]
+                    break
+                }
+                ri += 1
+            }
+            proj_vals.push(v)
+            sri += 1
+        }
+        let pkey = format_projected_key(src_obs_regs, proj_vals.as_slice())
+        let mut allowed = false
+        let mut ski = 0
+        while ski < src_keys.len() {
+            if src_keys.as_slice()[ski] == pkey {
+                allowed = true
+                break
+            }
+            ski += 1
+        }
+        if !allowed {
+            let msg = "refinement violation on " + target_arch_name(target_arch) +
+                " (" + model_version_name(tgt_model) + " vs " +
+                model_version_name(ModelId.KovaSourceC11_v1) +
+                "): target allows outcome (" + pkey + ") forbidden by source"
+            return RefinementVerdict.Counterexample(pkey, msg)
+        }
+        ti += 1
+    }
+
+    let summary = "refined " + target_arch_name(target_arch) +
+        " (" + model_version_name(tgt_model) + " <= " +
+        model_version_name(ModelId.KovaSourceC11_v1) +
+        "): |T_A|=" + fmt_i64(to.len()) +
+        ", |S|=" + fmt_i64(so.len()) +
+        ", src_valid=" + fmt_i64(src_res.valid_executions) +
+        ", tgt_valid=" + fmt_i64(tgt_res.valid_executions)
+    return RefinementVerdict.Refined(summary)
+}
