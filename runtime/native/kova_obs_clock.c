@@ -7,6 +7,35 @@
 #include "kova_obs_internal.h"
 #include <string.h>
 
+atomic_bool obs_clock_unavailable;
+
+// Zero is unavailable. Observation must never enter the scheduler's fatal
+// clock path, even while servicing an application safepoint.
+uint64_t obs_now_ns(bool wall) {
+    if (atomic_load_explicit(&obs_clock_unavailable, memory_order_relaxed)) return 0;
+#ifdef _WIN32
+    if (wall) {
+        FILETIME ft;
+        GetSystemTimePreciseAsFileTime(&ft);
+        uint64_t t = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+        if (t < 116444736000000000ull) return 0;
+        t -= 116444736000000000ull;
+        return t <= UINT64_MAX / 100 ? t * 100 : 0;
+    }
+    LARGE_INTEGER counter, frequency;
+    if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&frequency) ||
+        counter.QuadPart < 0 || frequency.QuadPart <= 0) return 0;
+    uint64_t ticks = (uint64_t)counter.QuadPart, hz = (uint64_t)frequency.QuadPart;
+    uint64_t seconds = ticks / hz;
+    uint64_t ns = (uint64_t)((long double)(ticks % hz) * 1000000000 / hz);
+#else
+    struct timespec ts;
+    if (clock_gettime(wall ? CLOCK_REALTIME : CLOCK_MONOTONIC, &ts) || ts.tv_sec < 0) return 0;
+    uint64_t seconds = (uint64_t)ts.tv_sec, ns = (uint64_t)ts.tv_nsec;
+#endif
+    return seconds <= (UINT64_MAX - ns) / 1000000000 ? seconds * 1000000000 + ns : 0;
+}
+
 static bool translate(const ClockDomainCalibration *c, uint64_t mono, uint64_t *unix_ns) {
     if (!c || !mono || !c->anchor_mono_ns || !c->anchor_unix_ns || !unix_ns) return false;
     if (mono >= c->anchor_mono_ns) {
@@ -56,15 +85,7 @@ ClockDomainCalibration obs_calibrate(void) {
 #endif
     for (unsigned i = 0; i < 5; ++i) {
         uint64_t m0 = kova_obs_mono_ns();
-#ifdef _WIN32
-        FILETIME ft;
-        GetSystemTimePreciseAsFileTime(&ft);
-        uint64_t wall = ((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) * 100;
-#else
-        struct timespec ts;
-        if (clock_gettime(CLOCK_REALTIME, &ts) || ts.tv_sec < 0) continue;
-        uint64_t wall = (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-#endif
+        uint64_t wall = obs_now_ns(true);
         uint64_t m1 = kova_obs_mono_ns();
         if (!m0 || m1 < m0 || !wall) continue;
         uint64_t u = (m1 - m0 + 1) / 2 + resolution;

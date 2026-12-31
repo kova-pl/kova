@@ -77,7 +77,7 @@ typedef struct {
     kova_obs_capture_result_t pending;
     obs_coverage_row_t *rows;
     obs_segment_t **frames;
-    uint32_t frame_count, registered;
+    uint32_t frame_count, registered, untimed_retries;
     atomic_bool collector_done;
     kova_obs_bundle_entry_t *entries;
     char *buffer;
@@ -98,6 +98,9 @@ bool obs_start(void);
 void obs_stop(void);
 int obs_request(uint32_t kind, uint64_t task, const char *path, kova_obs_capture_ticket_t *out);
 bool obs_pending(void);
+// Fault injection for the native clock tests, set before starting the pool.
+extern atomic_bool obs_clock_unavailable;
+uint64_t obs_now_ns(bool wall);
 ClockDomainCalibration obs_calibrate(void);
 void obs_clock_update(void);
 bool obs_clock_step(const ClockDomainCalibration *old, const ClockDomainCalibration *sample);

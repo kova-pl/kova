@@ -6,7 +6,33 @@
 
 extern void kova_obs_poll(uint32_t task, uint64_t start, uint64_t end);
 
+static void clock_failure(void) {
+    atomic_store(&obs_clock_unavailable, true);
+    assert(!kova_obs_mono_ns() && !obs_now_ns(true));
+    assert(kova_obs_ring_init(8, NULL) && kova_obs_ring_acquire_worker(0));
+    kova_obs_emit(3, 0, 1, 0, 7, 0);
+    kova_obs_probe_lease_t lease = {.lease_id=1, .site_mask=1, .expires_mono_ns=UINT64_MAX,
+        .max_events=1, .max_bytes=32, .rate_limit_per_sec=1};
+    assert(!kova_obs_probe_install(&lease));
+    kova_exec_request(kova_exec_current_flags(), KOVA_EXEC_OBS_FLUSH | KOVA_EXEC_CANCEL);
+    kova_exec_safepoint_poll();
+    assert(kova_exec_take(kova_exec_current_flags()) == KOVA_EXEC_CANCEL);
+    uint64_t epoch = atomic_load(&ctrl.request);
+    int rc = kova_obs_wait_persisted(epoch, UINT64_MAX, NULL);
+    assert(rc == KOVA_OBS_BUSY || rc == KOVA_OBS_PARTIAL);
+    for (unsigned i = 0; i < 2000 && obs_pending(); ++i) obs_sleep();
+    assert(kova_obs_capture_status(epoch, NULL) == KOVA_OBS_PARTIAL);
+    kova_obs_record_t rec[2];
+    kova_obs_decoded_snapshot_t out = {.slots=rec, .capacity=2};
+    assert(kova_obs_ring_decode_file(obs.path, &out) && out.count == 2);
+    assert(rec[0].event_kind == KOVA_OBS_EV_TIME_EPOCH && (rec[0].flags & KOVA_OBS_TIME_UNKNOWN));
+    assert(rec[1].arg0 == 7 && (rec[1].flags & KOVA_OBS_TIME_UNKNOWN));
+    kova_obs_ring_test_reset();
+    atomic_store(&obs_clock_unavailable, false);
+}
+
 int main(void) {
+    clock_failure();
     ClockDomainCalibration a = {1234567, 1700000000000000000ull, 10, 1};
     ClockDomainCalibration b = a;
     uint64_t u, err;

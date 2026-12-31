@@ -1077,7 +1077,8 @@ void kova_obs_crash_publish(uint32_t trap, uint64_t task) {
 int kova_obs_crash_flush_best_effort(uint64_t deadline) {
     if (!obs_enter()) return KOVA_OBS_CLOSED;
     int status = KOVA_OBS_PARTIAL;
-    if (atomic_load(&ctrl.fatal_state) == 2 && kova_obs_mono_ns() < deadline) {
+    uint64_t now = kova_obs_mono_ns();
+    if (atomic_load(&ctrl.fatal_state) == 2 && now && now < deadline) {
 #ifdef _WIN32
         DWORD bytes;
         bool ok = WriteFile(fatal_file, &ctrl.fatal, sizeof(ctrl.fatal), &bytes, NULL) &&

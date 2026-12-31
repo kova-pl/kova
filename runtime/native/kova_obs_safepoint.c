@@ -1,7 +1,6 @@
 #include <kova/runtime/kova_obs_safepoint.h>
 #include "kova_obs_internal.h"
 
-extern uint64_t keel_monotonic_now_ns(void);
 extern void kova_obs_install(uintptr_t, uint32_t);
 extern bool kova_obs_ring_binding_live(void);
 
@@ -26,7 +25,7 @@ static _Thread_local kova_obs_probe_lease_t kova_obs_lease;
 static _Thread_local uint64_t kova_obs_window_start, kova_obs_window_count;
 
 KOVA_OBS_ENTRY uint64_t kova_obs_mono_ns(void) {
-    return keel_monotonic_now_ns();
+    return obs_now_ns(false);
 }
 
 static void kova_obs_disarm(void) {
@@ -68,7 +67,7 @@ static bool kova_obs_live(uint64_t now, bool taken) {
         return false;
     if (!kova_obs_lease.lease_id)
         return false;
-    if (now < kova_obs_window_start || now >= kova_obs_lease.expires_mono_ns ||
+    if (!now || now < kova_obs_window_start || now >= kova_obs_lease.expires_mono_ns ||
         kova_obs_ring_is_frozen()) {
         // An exchange already consumed CONTROL on the cold path. Leave any
         // subsequent request, even a new CONTROL, for the next poll.

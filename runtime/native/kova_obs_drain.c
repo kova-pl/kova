@@ -102,6 +102,7 @@ int obs_request(uint32_t kind, uint64_t task, const char *path, kova_obs_capture
     uint64_t e = atomic_fetch_add(&next_capture, 1) + 1;
     ctrl.ticket = (kova_obs_capture_ticket_t){e, kova_obs_mono_ns(), task, kind, KOVA_OBS_OK};
     if (out) *out = ctrl.ticket;
+    ctrl.untimed_retries = 0;
     ctrl.output[0] = 0;
     if (path) strcpy(ctrl.output, path);
     atomic_store(&ctrl.state, OBS_REQUESTED);
@@ -132,8 +133,11 @@ int kova_obs_capture_status(uint64_t e, kova_obs_capture_result_t *out) {
 
 int kova_obs_wait_persisted(uint64_t e, uint64_t end, kova_obs_capture_result_t *out) {
     int rc;
-    while ((rc = kova_obs_capture_status(e, out)) == KOVA_OBS_BUSY && kova_obs_mono_ns() < end)
+    while ((rc = kova_obs_capture_status(e, out)) == KOVA_OBS_BUSY) {
+        uint64_t now = kova_obs_mono_ns();
+        if (!now || now >= end) break;
         obs_sleep();
+    }
     return rc;
 }
 
@@ -218,7 +222,9 @@ static void collect(void) {
     }
     uint64_t e = ctrl.ticket.capture_epoch;
     uint64_t end = ctrl.ticket.requested_mono_ns + 10000000;
-    if (kova_obs_mono_ns() < end) {
+    uint64_t now = kova_obs_mono_ns();
+    bool timed = now && ctrl.ticket.requested_mono_ns;
+    if (timed ? now < end : ctrl.untimed_retries++ < 10) {
         for (uint32_t i = 0; i < obs.workers; ++i) {
             obs_writer_t *w = obs.writers + i;
             if (atomic_load(&w->owner) && atomic_load(&w->ack) != e && atomic_load(&w->failed) != e) {
@@ -272,7 +278,7 @@ static void collect(void) {
         r.overwritten += f->base.next_seq - retained;
         r.admission_lost += last->admission_loss;
     }
-    r.status = r.participating == r.expected ? KOVA_OBS_OK : KOVA_OBS_PARTIAL;
+    r.status = timed && r.participating == r.expected ? KOVA_OBS_OK : KOVA_OBS_PARTIAL;
     ctrl.samples = obs.samples;
     memcpy(ctrl.history, obs.history, sizeof(ctrl.history));
     ctrl.pending = r;
@@ -419,7 +425,9 @@ static bool persist(void) {
 #else
     ok = ok && !fsync(fd);
 #endif
-    if (fclose(file) || kova_obs_mono_ns() - ctrl.ticket.requested_mono_ns > 2000000000) ok = false;
+    uint64_t now = kova_obs_mono_ns();
+    if (fclose(file) || (now && ctrl.ticket.requested_mono_ns &&
+        now - ctrl.ticket.requested_mono_ns > 2000000000)) ok = false;
 #ifdef _WIN32
     ok = ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
 #else
