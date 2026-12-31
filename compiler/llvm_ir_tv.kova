@@ -11,7 +11,9 @@ import stage1.pir.cbpir_format
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
-import stage1.verify.proof_api.{TranslationReceiptV1}
+import stage1.verify.proof_api.{TranslationReceiptV1, OptimizationEvidenceRow, OperationTranslationReceipt,
+    RemovedCheck, TvCoverage, key_field}
+import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
 import std.text.{byte_len, byte_slice, contains, split, find_byte_offset, parse_i64, starts_with, trim}
@@ -198,7 +200,7 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
     let f = pool.funcs.index_get(builtin.to[i64](pod.fn_id))
     let symbol = pool.sym_str(f.link_sym)
     let ret = tv_type(pool, f.ret_type)
-    if ret == "" || !starts_with(ret, "i") || contains(symbol, "$") { return Ok(0) }
+    if ret == "" || !starts_with(ret, "i") { return Ok(0) }
     for i in 0..builtin.to[i64](f.params_len) {
         let param = pool.fields.index_get(builtin.to[i64](f.params_start) + i)
         if (param.flags & (CBPIR_FIELDF_BORROW_REF | CBPIR_FIELDF_SCOPED_MUT | CBPIR_FIELDF_BORROW_MUT_SELF)) != 0 ||
@@ -214,6 +216,9 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
     let indexes = DomainVec[bool].new()
     defer indexes.drop()
     let mut extracts: i64 = 0
+    let mut updates: i64 = 0
+    let neg = DomainVec[bool].new()
+    defer neg.drop()
     let result_to_local = DomainMap[u32, u32].with_capacity(builtin.to[i64](pod.insts_len) + 1)
     defer result_to_local.drop()
     for i in 0..builtin.to[i64](pod.insts_len) {
@@ -225,7 +230,7 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
     for i in 0..builtin.to[i64](pod.insts_len) {
         let ins = pool.insts.index_get(builtin.to[i64](pod.insts_start) + i)
         let op = ins.opcode
-        if op == CBPIR_OP_VAR || op == CBPIR_OP_CONST || op == CBPIR_OP_RETURN || op == CBPIR_OP_WITH_EXPR { continue }
+        if op == CBPIR_OP_LET || op == CBPIR_OP_VAR || op == CBPIR_OP_CONST || op == CBPIR_OP_RETURN || op == CBPIR_OP_WITH_EXPR { continue }
         if op == CBPIR_OP_SLICE_INDEX || op == CBPIR_OP_ARRAY_GET {
             let needs_check = (ins.flags & CBPIR_FLAG_INBOUNDS) == 0
             let idx = pool.extra_u32.index_get(builtin.to[i64](ins.op0) + 3)
@@ -237,17 +242,35 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
         } else if op == CBPIR_OP_ORELSE {
             options += 1
         } else if op == CBPIR_OP_EXTRACT && (ins.flags & CBPIR_IF_VERIFIED) != 0 && ins.op1 == 1 {
+            if cbpir_removed_operation(ins) != "option.some" || builtin.to[i64](ins.op0) >= i {
+                return Err("TV: malformed option extraction")
+            }
+            let lhs = pool.insts.index_get(builtin.to[i64](pod.insts_start) + builtin.to[i64](ins.op0))
+            let opt = pool.types.index_get(builtin.to[i64](lhs.type_id))
+            if opt.kind != CBPIR_TY_OPT || opt.first != ins.type_id { return Err("TV: option payload type") }
             extracts += 1
-        } else if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL || op == CBPIR_OP_NEG {
-            let kind = pool.types.index_get(builtin.to[i64](ins.type_id)).kind
+        } else if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL || op == CBPIR_OP_NEG || op == CBPIR_OP_UPDATE {
+            let mut ty_id = ins.type_id
+            let mut arithmetic = op
+            if op == CBPIR_OP_UPDATE {
+                let at = builtin.to[i64](ins.op0)
+                if ins.op1 != 4 || pool.extra_u32.index_get(at) != CBPIR_XTAG_SYM ||
+                   cbpir_operation_kind(op, ins.op2) == "" { return Ok(0) }
+                let rhs = pool.extra_u32.index_get(at + 3)
+                ty_id = pool.insts.index_get(builtin.to[i64](pod.insts_start) + builtin.to[i64](rhs)).type_id
+                arithmetic = if ins.op2 == CBPIR_UPD_ADD { CBPIR_OP_ADD } else if ins.op2 == CBPIR_UPD_SUB { CBPIR_OP_SUB } else { CBPIR_OP_MUL }
+                updates += 1
+            }
+            neg.push(op == CBPIR_OP_NEG)
+            let kind = pool.types.index_get(builtin.to[i64](ty_id)).kind
             let ty = tv_scalar(kind)
             if ty == "" { return Ok(0) }
             let unsigned = kind >= CBPIR_TY_U8 && kind <= CBPIR_TY_U64
             if unsigned != ((ins.flags & CBPIR_IF_UNSIGNED) != 0) { return Err("TV: signedness mismatch in " + symbol) }
-            let name = if op == CBPIR_OP_ADD { "add" } else if op == CBPIR_OP_SUB || op == CBPIR_OP_NEG { "sub" } else { "mul" }
+            let name = if arithmetic == CBPIR_OP_ADD { "add" } else if arithmetic == CBPIR_OP_SUB || op == CBPIR_OP_NEG { "sub" } else { "mul" }
             if (ins.flags & CBPIR_FLAG_NO_OVERFLOW) != 0 {
                 expected.push(" = " + name + (if unsigned { " nuw " } else { " nsw " }) + ty + " ")
-                let const_only = if op == CBPIR_OP_NEG {
+                let const_only = if op == CBPIR_OP_UPDATE { false } else if op == CBPIR_OP_NEG {
                     tv_operand_is_const(pool, pod, result_to_local, ins.op0)
                 } else {
                     tv_operand_is_const(pool, pod, result_to_local, ins.op0) &&
@@ -288,6 +311,7 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
             n += 1
         }
         if n >= expected.len() || !contains(line, expected.index_get(n)) { return Err("TV: wrong overflow operation in " + symbol) }
+        if neg.index_get(n) && !contains(line, " 0, ") { return Err("TV: negation minuend") }
         if checked {
             let token = expected.index_get(n)
             let pos = find_byte_offset(token, ".overflow.", 0) ?? { return Err("TV: unexpected overflow intrinsic") }
@@ -308,6 +332,14 @@ fn tv_observe(pool: CbpirInternPool, pod: CbpirPod, bodies: DomainMap[String, St
         tv_count(lines, " = extractvalue { i1, ") != options * 2 + extracts ||
         tv_count(lines, "ret " + ret + " ") != 1 {
         return Err("TV: check, trap or return mismatch in " + symbol)
+    }
+    if updates > 0 && !tv_update_chains(lines, updates) { return Ok(0) }
+    if extracts > 0 {
+        let mut payloads: i64 = 0
+        for line in lines {
+            if contains(line, " = extractvalue { i1, ") && contains(line, ", 1") { payloads += 1 }
+        }
+        if payloads != options + extracts { return Err("TV: wrong option field") }
     }
     if folded_seen { return Ok(0) }
     return Ok(count)
@@ -352,4 +384,92 @@ pub fn tv_validate_artifact(expected: DomainBytes, plan: String, facts: i64,
     return Ok(TranslationReceiptV1 { input_digest: tv_input(blob, plan), output_digest: blake3_hex(ir),
         target_abi: abi.triple + "/" + abi.data_layout, checked_ops: checked, uncovered_ops: uncovered,
         consumed_fact_count: facts, passed: checked > 0 && uncovered == 0 })
+}
+
+fn tv_update_chains(lines: DomainVec[String], wanted: i64) -> bool {
+    let mut seen: i64 = 0
+    for i in 0..lines.len() {
+        let line = lines.index_get(i)
+        if !starts_with(line, "store ") { continue }
+        let ptr_pos = find_byte_offset(line, ", ptr ", 0) ?? { continue }
+        let dst = byte_slice(line, ptr_pos, byte_len(line))
+        let mut j = i
+        while j > 0 {
+            j -= 1
+            let calc = lines.index_get(j)
+            if starts_with(calc, "store ") { break }
+            if !contains(calc, " nsw ") && !contains(calc, " nuw ") { continue }
+            let eq = find_byte_offset(calc, " = ", 0) ?? { break }
+            if !contains(line, " " + byte_slice(calc, 0, eq) + ",") { break }
+            while j > 0 {
+                j -= 1
+                let load = lines.index_get(j)
+                if starts_with(load, "store ") { break }
+                let from = find_byte_offset(load, " = load ", 0) ?? { continue }
+                if contains(load, dst) && contains(calc, " " + byte_slice(load, 0, from) + ",") {
+                    seen += 1
+                    break
+                }
+            }
+            break
+        }
+    }
+    return seen == wanted
+}
+
+pub fn tv_emission_id(input: String, plan: String, operation: String, fid: u32, local: u32) -> String {
+    return blake3_hex("emission/v1/" + key_field(input) + key_field(plan) + key_field(operation) + f"{fid}/{local}")
+}
+
+// Replay checks exact operands, evaluation multiplicity, branch destinations
+// and siblings. Only independently observed operations earn lowered coverage.
+pub fn tv_validate_operations(expected: DomainBytes, actual: DomainBytes, plan_digest: String,
+                              rows: Vec[OptimizationEvidenceRow], opts: LilLowerOptions,
+                              ir: String) -> Result[Vec[OperationTranslationReceipt], String] {
+    if !expected.eq(actual) || (rows.len() > 0 && plan_digest == "") { return Err("TV: stale input or plan") }
+    let module = tv_validate_artifact(expected, plan_digest, rows.len(), actual, opts, ir)?
+    let lowered = if opts.optimized { lil_tv_lowered_ir(expected, opts)? } else { ir }
+    let output = blake3_hex(lowered)
+    let input = blake3_hex_bytes(domain_byte_string(actual))
+    let abi = blake3_hex(module.target_abi)
+    let (pool, _) = cbpir_decode_to_pool(actual)?
+    defer pool.destroy()
+    let bodies = DomainMap[String, String].new()
+    let seen = DomainMap[String, bool].new()
+    defer bodies.drop()
+    defer seen.drop()
+    tv_definitions(lowered, bodies)?
+    let mut receipts = Vec[OperationTranslationReceipt].new()
+    for row in rows.as_slice() {
+        let fid = row.cbpir_function_id
+        let local = row.cbpir_instruction_id
+        let fd = pool.funcs.get(builtin.to[i64](fid)) ?? { return Err("TV: unknown function") }
+        let pod = pool.pods.get(builtin.to[i64](fd.pod_index)) ?? { return Err("TV: missing body") }
+        if pod.fn_id != fid || local >= pod.insts_len || row.operation_id == "" ||
+           row.emitted_operation_id != tv_emission_id(input, plan_digest, row.operation_id, fid, local) ||
+           row.target_abi_digest != abi || seen.insert(f"{fid}/{local}", true).is_some() {
+            return Err("TV: stale or duplicate operation")
+        }
+        let ins = pool.insts.index_get(builtin.to[i64](pod.insts_start) + builtin.to[i64](local))
+        let kind = cbpir_removed_operation(ins)
+        let check = if kind == "index" { RemovedCheck.InBounds } else if kind == "option.some" {
+            RemovedCheck.IsSome
+        } else { RemovedCheck.NoOverflow }
+        if kind == "" || kind != row.opt_kind || check != row.original_check { return Err("TV: operation mismatch") }
+        let symbol = pool.sym_str(fd.link_sym)
+        let body = bodies.get(symbol) ?? ""
+        let mut observed: i64 = 0
+        if opts.sanitizer == 0 && opts.target.kind == 1 && body != "" { observed = tv_observe(pool, pod, bodies)? }
+        let ok = observed > 0
+        receipts.push(OperationTranslationReceipt {
+            operation_id: row.operation_id, emitted_operation_id: row.emitted_operation_id,
+            input_digest: module.input_digest, output_digest: output, target_abi_digest: abi,
+            expected_opcode: kind, observed_opcode: if ok { kind } else { "" },
+            operand_digest: blake3_hex(input + f"/{fid}/{local}/{ins.type_id}/{ins.op0}/{ins.op1}/{ins.op2}"),
+            guard_digest: blake3_hex(key_field(row.entry_authority_digest) + body),
+            coverage: if ok { TvCoverage.Validated } else { TvCoverage.Uncovered },
+            reason: if ok { "lowered_llvm_ir" } else { "unsupported lowered function" },
+        })
+    }
+    return Ok(move receipts)
 }

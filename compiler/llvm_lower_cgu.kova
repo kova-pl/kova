@@ -1129,3 +1129,26 @@ pub fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: 
         kind != 0 && !lil_retain_cgu_archive(options)
     return lil_backend_status(0, "")
 }
+
+// Observe the same ABI-gated lowering before running the optimizer. Turning
+// off optimization in LilLowerOptions also changes lowering and the ABI gate.
+pub fn lil_tv_lowered_ir(blob: DomainBytes, opts: LilLowerOptions) -> Result[String, String] {
+    let storage = DomainVec[DomainBytes].new()
+    defer lil_free_storage(storage)
+    let backend = LilBackendOptions {
+        obs_mode: opts.obs_mode, target: opts.target.triple, cpu: opts.cpu,
+        opt_level: if opts.optimized { if opts.size_level >= 2 { opts.size_level } else { 2 } } else { 0 },
+        sanitizer: opts.sanitizer, split_dwarf_name: opts.split_dwarf_name,
+        export_only: opts.export_only, package_object: opts.package_object,
+        freestanding_archive: opts.freestanding_archive,
+        wasm_debug: opts.target.kind != 1 && opts.line_tables,
+        session: compile_session_config_resolve(compile_session_config_default()),
+    }
+    let cgu = lil_cgu_open(backend, opts.wasm_layered || opts.freestanding_archive == "layered", storage)?
+    defer { unsafe { kova_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let mode = if opts.coro_mode != "" { opts.coro_mode } else { backend.session.coro_mode }
+    let legacy = cbpir_coro_mode_enables_stackless(mode, backend.opt_level, false)
+    let _ = lil_cgu_lower_pir_raw(cgu, lil_bytes_addr(blob), blob.len(), opts, backend,
+        false, legacy, true, None)?
+    return lil_cgu_render_ir(cgu)
+}
