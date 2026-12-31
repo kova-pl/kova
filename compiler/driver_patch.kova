@@ -116,6 +116,7 @@ fn patch_reparsed_entity_sha256(updated: String, file: String, target: String, f
     let stream = lex_syntax_source(updated, file, 0)
     let arena = parse_syntax_tokens(stream, 0, 0)
     let mut resolved = ""
+    let inserted_end = start_byte + byte_len(fallback_text)
     if arena.root != AST_NONE && arena.error_count() == 0 {
         let root = arena.node(arena.root)
         if root.kind == AST_FILE {
@@ -123,8 +124,8 @@ fn patch_reparsed_entity_sha256(updated: String, file: String, target: String, f
             let decl_count = syn_to_i64(root.data2)
             let mut match_count: i64 = 0
             let mut match_sha = ""
-            let mut start_match_count: i64 = 0
-            let mut start_match_sha = ""
+            let mut range_match_count: i64 = 0
+            let mut range_match_sha = ""
             let mut di: i64 = 0
             while di < decl_count {
                 let decl_id = arena.extra_at(builtin.truncate[u32](decl_start + di))
@@ -135,17 +136,17 @@ fn patch_reparsed_entity_sha256(updated: String, file: String, target: String, f
                             match_count += 1
                             match_sha = sha256_hex(byte_slice(updated, ent.start_byte, ent.end_byte))
                         }
-                        if ent.start_byte == start_byte {
-                            start_match_count += 1
-                            start_match_sha = sha256_hex(byte_slice(updated, ent.start_byte, ent.end_byte))
+                        if ent.start_byte >= start_byte && ent.end_byte <= inserted_end {
+                            range_match_count += 1
+                            range_match_sha = sha256_hex(byte_slice(updated, ent.start_byte, ent.end_byte))
                         }
                     }
                 }
             }
             if match_count == 1 {
                 resolved = match_sha
-            } else if start_match_count == 1 {
-                resolved = start_match_sha
+            } else if range_match_count == 1 {
+                resolved = range_match_sha
             }
         }
     }
@@ -525,19 +526,19 @@ pub fn driver_patch_cli(argv: DomainVec[String], out: fn(String) -> bool, err: f
     let replace_status = driver_tool_replace(opts.file, snapshot, source, updated)
     if replace_status != 0 {
         let base_err = patch_replace_error(opts.file, replace_status)
+        let code = if replace_status == 9 || replace_status == -9 { "cas_conflict" } else { "write_error" }
         if replace_status < 0 {
             let rb_status = driver_tool_replace(opts.file, snapshot, updated, source)
             if rb_status == 0 {
-                return patch_emit_error(opts.as_json, "write_error", opts.file, entity.name,
+                return patch_emit_error(opts.as_json, code, opts.file, entity.name,
                     opts.expected_sha256, actual_sha, base_err + " (rolled back)",
                     true, out, err, DRIVER_FAILURE)
             }
-            return patch_emit_error(opts.as_json, "write_error", opts.file, entity.name,
+            return patch_emit_error(opts.as_json, code, opts.file, entity.name,
                 opts.expected_sha256, actual_sha,
                 base_err + "; rollback failed: " + patch_replace_error(opts.file, rb_status),
                 false, out, err, DRIVER_FAILURE)
         }
-        let code = if replace_status == 9 { "cas_conflict" } else { "write_error" }
         return patch_emit_error(opts.as_json, code, opts.file, entity.name,
             opts.expected_sha256, actual_sha, base_err, false, out, err, DRIVER_FAILURE)
     }

@@ -391,6 +391,38 @@ class AgentDxPatchAndHolesTests(unittest.TestCase):
         self.assertEqual(jc1["new_sha256"], sha256_hex("pub fn first() -> i64 { return 11 }"))
         self.assertNotIn("return 11 }\n\r\npub fn second", crlf_src.read_bytes().decode("utf-8"))
 
+    def test_patch_chained_rename_with_leading_doc_comment(self) -> None:
+        old_fn = "pub fn before_rename() -> i64 { return 5 }"
+        src = self.write("rename_chain.kova", f"package ren\n{old_fn}\n")
+        renamed_decl = "pub fn after_rename() -> i64 { return 6 }"
+        repl1 = self.write("ren_r1.kova", f"/// Renamed helper.\n{renamed_decl}\n")
+        repl2 = self.write("ren_r2.kova", "pub fn after_rename() -> i64 { return 7 }\n")
+
+        p1 = self.run_kova(
+            "patch", str(src),
+            "--symbol", "before_rename",
+            "--expected-sha256", sha256_hex(old_fn),
+            "--replacement-file", str(repl1),
+            "--json",
+        )
+        self.assertEqual(p1.returncode, 0, (p1.stdout, p1.stderr))
+        j1 = json.loads(p1.stdout)
+        self.assertEqual(j1["new_sha256"], sha256_hex(renamed_decl))
+
+        p2 = self.run_kova(
+            "patch", str(src),
+            "--symbol", "after_rename",
+            "--expected-sha256", j1["new_sha256"],
+            "--replacement-file", str(repl2),
+            "--json",
+        )
+        self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
+        j2 = json.loads(p2.stdout)
+        self.assertEqual(j2["previous_sha256"], j1["new_sha256"])
+        self.assertEqual(j2["new_sha256"], sha256_hex("pub fn after_rename() -> i64 { return 7 }"))
+        self.assertIn("/// Renamed helper.", src.read_text(encoding="utf-8"))
+        self.assertIn("return 7", src.read_text(encoding="utf-8"))
+
     def test_patch_concurrent_different_entities_never_silently_lost(self) -> None:
         fn_a = "pub fn alpha() -> i64 { return 1 }"
         fn_b = "pub fn beta() -> i64 { return 2 }"
