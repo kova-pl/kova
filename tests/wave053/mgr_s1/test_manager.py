@@ -137,6 +137,19 @@ class ManagerTests(unittest.TestCase):
         for edge in ("break", "continue", "cancel"):
             self.assertTrue(any(r["goal"] == f"manager_ensures_{edge}" for r in results), edge)
 
+    def test_loop_counterexamples(self):
+        results = verify(HERE / "invalid_provider.kova", "--fn", "unprotected_loop", expected=10)
+        failures = {r["goal"] for r in results if r["status"] == "failed" and r["counterexample"]}
+        self.assertEqual(failures, {"manager_ensures_break", "manager_ensures_continue"})
+
+    def test_unwind_counterexample(self):
+        results = verify(HERE / "invalid_provider.kova", "--fn", "unprotected_unwind", expected=10)
+        # An unreachable_trap failure alone does not demonstrate cleanup or contract checking.
+        self.assertTrue(any(r["goal"].startswith("manager_exit_unwind_") and r["status"] == "proved"
+                            for r in results), results)
+        self.assertTrue(any(r["goal"] == "manager_ensures_unwind" and r["status"] == "failed"
+                            and r["counterexample"] for r in results), results)
+
     def test_provider(self):
         verify(HERE / "provider.kova")
         for fn, goal in (("skipped_reset", "ensures"), ("client", "skipped_reset_ensures"),
